@@ -1,28 +1,28 @@
 # Session-master kit
- 
+
 Coordination for many Claude Code sessions and sub-agents working on one project: one master session, older sessions that finish their own work and stand down, sub-agents that follow the project's rules, and fewer tokens spent.
- 
+
 **Version 6.** Python 3 and zsh. Tested with Claude Code on macOS (CLI and the IntelliJ plugin).
- 
+
 ## Why
- 
+
 Long Claude Code sessions get expensive, so it pays to start a new session once the context grows large. But the old session usually still has background agents running. Without rules, two sessions then act at once. Work is duplicated, builds clash, the handover file is rewritten twice and reports go missing.
- 
+
 This kit makes the newest session the **master**. Older sessions finish their own work, report to the master and go idle. Rules for sub-agents are enforced by hooks, not left to the model to remember.
- 
+
 ## What it does
- 
+
 **Coordination**
 - **Master lock and election.** The newest session claims the master lock. If no master is alive, the youngest live session in the project is elected.
 - **Durable inbox.** Older sessions post their reports and questions to a file-backed inbox as well as by message, so nothing is lost when a session closes.
 - **Process and agent registry.** Long-running processes and sub-agents are registered by PID plus start time, so the master can see which are running, finished, orphaned (their owner session died) or quiet (no status update for over an hour). Reused PIDs are detected.
 - **Safe close.** `session-procs.sh` lists what a session still has running, so it only reports "safe to close this tab" when nothing is left.
- 
+
 **Rules that are enforced**
 - **Master-only files and commands.** A PreToolUse hook stops non-master sessions from writing protected files (such as the handover) or running commands reserved for the master (shared builds, demos, deploys).
 - **Hard rules in every agent brief.** A hook blocks any sub-agent whose brief doesn't tell it to read the project's hard-rules file first. Each agent confirms in its status file that it read them.
 - **Optional install gate.** Writes into important output folders are allowed only through the project's install script, which can back up, verify and log.
- 
+
 **Token controls**
 - **Fresh sessions** once context passes about 200k tokens, with a hand-over through status files.
 - **One owner agent per job** while its history stays under about 150k tokens, so corrections don't pay for re-reading the docs.
@@ -30,53 +30,55 @@ This kit makes the newest session the **master**. Older sessions finish their ow
 - **Debounced batching.** Related user messages wait 20 seconds, and each new related message resets the timer, so they reach an agent as one message. Stop and cancel messages go out at once.
 - **Six-line reports** (done, checks, judgement calls, rules, questions, cost), because reports stay in the master's context for the rest of the session.
 - **Token ledger.** Each finished agent's token count is recorded, and `master.py tokens` shows totals by kind and model and the biggest agents.
- 
+
 **Smaller tools**
 - **After-demo queue.** Commands that run automatically once the user closes the open demo or app.
 - **Open-questions file.** Unanswered questions for the user are kept in one place, with the next one to ask.
 - **Brief generator.** `master.py brief JOB` fills in the brief template with the rules, status file and known pitfalls.
 - **Build staleness check.** `build-stale.py` reports whether sources are newer than the last build, so a demo never shows an old build.
 - **Keep-awake (macOS).** The Mac stays awake for an hour after the master's last action.
- 
+
 ## Requirements
- 
+
 - Claude Code with hooks, and `ListAgents` / `SendMessage` for messages between sessions on the same machine.
 - Python 3, zsh, `ps`, `lsof`.
 - macOS for the keep-awake feature (`caffeinate`). It is skipped elsewhere.
- 
+
 ## Install
- 
+
 1. Copy `tools/session-master/` into your project. Copy `templates/hard-rules.md` to `docs/hard-rules.md` and fill in your project's rules. Keep `templates/brief-template.md` where briefs can find it.
 2. Optionally copy `session-master.example.json` to `.claude/session-master.json` and set protected files, master-only commands, the hard-rules file and the install gate.
 3. Merge the hooks from `settings.hooks.example.json` into `.claude/settings.json`. Sessions that are already running may not pick up new hooks until restarted.
 4. Paste the rules from `INSTRUCTIONS.md` into your project's `AGENTS.md` or `CLAUDE.md`, and the session-start lines into your start routine.
- 
+
 State is kept in `~/.cache/claude-master/<project folder name>/`. Set `CLAUDE_MASTER_DIR` to change it.
- 
+
 ## Quick start
- 
+
 ```bash
 # In the new session: become master, read the inbox, check running work
 python3 -I tools/session-master/master.py claim <this-session-name>
 python3 -I tools/session-master/master.py inbox
 python3 -I tools/session-master/master.py procs
- 
+
 # In an older session: find the master and report to it
 python3 -I tools/session-master/master.py who --me <own-name>
 python3 -I tools/session-master/master.py post --from <own-name> "3-line summary"
- 
+
 # Token use
 python3 -I tools/session-master/master.py agent-done <agent> --tokens 120000 --model sonnet --kind review
 python3 -I tools/session-master/master.py tokens --days 7
 ```
- 
+
 `INSTRUCTIONS.md` has the full command list and the rules to paste into your project.
- 
+
 ## Contents
- 
+
 | Path | What it is |
 |---|---|
 | `INSTRUCTIONS.md` | Full guide: commands, rules to paste, token practices, known limits |
+| `CHANGELOG.md` | What each version added |
+| `LICENSE` | MIT licence |
 | `tools/session-master/master.py` | Master lock, election, inbox, registry, ledger, queue, briefs, hook |
 | `tools/session-master/agent-brief-hook.py` | Blocks sub-agents whose brief omits the hard-rules file |
 | `tools/session-master/write-gate-hook.py` | Optional install gate for important output folders |
@@ -86,11 +88,10 @@ python3 -I tools/session-master/master.py tokens --days 7
 | `templates/brief-template.md` | Template for sub-agent briefs and the six-line report |
 | `session-master.example.json` | Example configuration |
 | `settings.hooks.example.json` | Example hook settings for `.claude/settings.json` |
- 
+
 ## Known limits
- 
+
 - Rules are followed by the models. The hooks enforce only protected files, master-only commands, the hard-rules line in briefs and the optional install gate. An unusual write command can slip past them.
 - Sessions are identified by their `claude` process. Election picks the youngest live session whose working folder is in the project, including one-off sessions.
 - Archiving a session doesn't end its process. The user closes the tab.
 - The brief hook only checks that the hard-rules file is named in the brief. The status-file line and the master's own checks catch agents that skip reading it.
- 

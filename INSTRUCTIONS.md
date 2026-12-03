@@ -1,4 +1,4 @@
-# Session-master kit v5: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
+# Session-master kit v6: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
 
 **Why:** long sessions get expensive. Start a NEW session whenever context gets big (~200k tokens), but leave the old one open until its
 background agents finish. Without rules, two sessions then act at once: duplicated work, clashing builds, two rewrites of the handover,
@@ -18,6 +18,8 @@ install gate. Why: sub-agents sometimes missed absolute rules buried in long doc
 
 Tested with Claude Code on macOS (IntelliJ plugin + CLI), 2026-12-01/02. Needs python3, zsh, ps, lsof. Cross-session messages need Claude
 Code's `ListAgents` / `SendMessage` (sessions on the same machine).
+
+**Terms from the first project:** the kit grew out of a project whose work items were image "boards" addressed by x,y coordinates. `--board` (in `q-add` and `brief`) is simply an optional label for the work area a question or job is about, and `--where` its location; use them for any named area (a module, a page, a file and line) or leave them out. In the `busy` rules, `"game": true` marks a real running app the user is looking at, as opposed to a script that launches one.
 
 ## Install into a project
 1. Copy `tools/session-master/` into the project (`master.py`, `session-procs.sh`, `agent-brief-hook.py`, `write-gate-hook.py`) and

@@ -2,7 +2,7 @@
 # List work processes left by a Claude session before closing it (INSTRUCTIONS.md of the session-master kit).
 # Usage: tools/session-procs.sh SESSION_PID [JOB ...]
 #   SESSION_PID = the old session's `claude` process (its cross-session socket is /tmp/cc-socks/<PID>.sock).
-#   JOB = agent job names (status file names, e.g. board-paint-village-20261201); also finds DETACHED processes
+#   JOB = agent job names (status file names, e.g. my-job-20261201); also finds DETACHED processes
 #         (parent 1) whose command line or environment mentions <JOB> (any env/command mention).
 # Prints descendants of the session (minus its own MCP servers) and orphaned project work processes. Exit 0 = nothing left.
 setopt null_glob
