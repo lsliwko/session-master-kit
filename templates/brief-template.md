@@ -1,0 +1,65 @@
+# Agent brief template
+
+Copy, fill every section, keep it tight. The master checks the result against sections 2-3 before any demo or "done".
+
+**Token rules (save tokens, keep decision quality):**
+- MODEL: master + design / user-correction / judgement agents = top model (default). Reviewers, measurement and check runs, translations,
+  demo scripts, doc slimming, mechanical batch work = `model: "sonnet"` (or `"haiku"` for pure scripted runs). Write it in the brief.
+- ONE OWNER AGENT PER JOB while its feedback loop lasts: send the user's next correction to that agent (SendMessage) while its history is
+  < ~150k tokens and the job is the same; FRESH agent (pointing at the status file) above that, when orphaned, or for a different job.
+- NUMBERS FIRST: run the numeric/automatic checks before looking at pictures/output; look only at flagged parts (small crops, one contact
+  sheet, short diffs), never whole large outputs at full size.
+- BOARD / EXPENSIVE AGENTS (v5): the top model keeps the DECISIONS (what to change, which result is acceptable, what to ask the user); repeated MEASURING loops (verify scripts, seam/lint checks, re-running a check after each tweak, contact sheets) go to a sonnet helper agent that reports numbers only. One owner per job still applies.
+- Short HOW TOs: each topic doc starts with a short rule list (<= ~60 lines), details below; briefs say "read the HOW TO section, grep the
+  details for your topic".
+- **Batch user messages, debounced per group (v4):** when a user message arrives that will be forwarded to an agent (or acted on), wait 20 s; every further RELATED message (same agent/job/topic) RESETS that group's 20 s timer; when 20 s pass with no new related message, send the whole group as ONE message. Each group has its own timer (an unrelated message starts its own group and never delays or resets another group). Urgent stop/cancel messages go out at once.
+- Master: `master.py agent-done AGENT --tokens N --model M --kind K` (N from the agent's completion notice); `master.py tokens` shows
+  where tokens go (per kind/model, biggest agents).
+
+```
+<Project> repo <absolute path>.
+0. RULES: Read docs/hard-rules.md first (whole) and write `Hard rules read: docs/hard-rules.md` at the top of your status file.
+   Then read: <the matching HOW TO(s); earlier status files of this job/area>.
+   Status file: docs/agent-status/<job>-<yyyymmdd>.md (log as you go: steps, numbers, decisions).
+
+1. USER'S WORDS (verbatim, with date; screenshots / marked pictures / feedback files by path):
+   "<exact quote>"  (<paths>)
+
+2. GOAL in one sentence + what DONE looks like.
+
+3. ACCEPTANCE CHECKS (commands + pass thresholds; all must pass; paste the result lines into the status file):
+   - <check command>  -> <threshold>
+   - <tests>          -> all green
+   - <visual/quality check: what to look at, at what zoom>
+
+4. OUT OF SCOPE (do not touch): <other files/areas, things other agents work on>.
+
+5. INSTALL: <only via the install script / with backup>; never while the user has it open. No demo. Budget: <$ / none>.
+
+6. ENV: <OWN_CACHE_VAR>=$HOME/.cache/<project>/agents/<job> ($HOME not ~); never the shared output folder; nice -n 20; one heavy job
+   at a time. Search big docs, don't read them whole. Review items only for the user into <review folder>/<job>/.
+
+7. REPORT: exactly this 6-line format, one line each, no extra prose (details go into the status file):
+   DONE: <what changed / installed, files>
+   CHECKS: <acceptance results with numbers>
+   JUDGEMENT CALLS: <every decision the user did not make (feedback ignored, things moved, rules interpreted, defaults kept) + reason>
+   RULES: <hard rules read; any rule broken: which, why>
+   QUESTIONS: <for the user, numbered; or none>
+   COST: <paid API calls / $; or none>
+   Rules/pitfalls learned -> the HOW TO now.
+8. MODEL: <top | sonnet | haiku> (see token rules).
+```
+
+## Master side (before any demo or "done" to the user)
+- Rerun at least one key acceptance check yourself and look at the result (picture, output, diff) - never relay "passed" unchecked.
+- Read the JUDGEMENT CALLS against the user's words; anything doubtful -> ask the user (numbered questions).
+- When the user finds a problem a check missed: fix the CHECK the same day (stricter rule), not only the result.
+- Agent orphaned (its session died) or resumed 2-3 times already -> a FRESH agent with this template, pointing at the status file.
+
+## Reviewer agent (big or risky jobs only, e.g. whole regenerations)
+```
+Read docs/hard-rules.md first (whole). You review, you change nothing. Job: <job>, status file <path>.
+User's words: "<quote>". Check the installed result against them and against the hard rules: look at the output closely (zoomed crops /
+diffs / test runs), read the status file's steps for forbidden steps, rerun the acceptance checks. Report 5-10 lines: PASS/FAIL per
+point with evidence (coordinates, numbers, file:line).
+```

@@ -1,0 +1,15 @@
+{
+  "protected_files": ["docs/handover.md"],
+  "master_only_commands": ["tools/build\\.sh", "tools/deploy\\.sh", "npm run (dev|start)"],
+  "private_marker": "BUILD_DIR=",
+  "hard_rules_file": "docs/hard-rules.md",
+  "brief_hook_exempt_types": ["web-fetch", "claude-code-guide", "statusline-setup", "Explore"],
+  "gate_dirs": [],
+  "gate_install_command": "tools/install.py",
+  "tooling": {
+    "busy": [{"exe": "node", "regex": "dev-server[.]js"}],
+    "template": "templates/brief-template.md",
+    "status_dir": "docs/agent-status",
+    "questions_file": "docs/open-questions.md"
+  }
+}

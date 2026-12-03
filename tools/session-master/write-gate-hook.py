@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Optional PreToolUse hook (session-master kit v2): an INSTALL GATE for important output folders.
+
+Blocks direct writes (Edit/Write/MultiEdit paths, or write-looking Bash commands: cp, mv, rsync, tee, >, >>, ln, install, python -c
+with open(..,'w')) into configured folders, unless the Bash command runs the project's install script (which does the checks:
+backup, nothing open/running, verification, provenance...). OFF unless the flag file exists, so running agents are not cut off
+mid-job: switch on with `touch <flag>` when nobody is installing the old way.
+
+Config in <project>/.claude/session-master.json:
+  "gate_dirs": ["assets/images/", "data/boards/"]         (path fragments, relative to the project)
+  "gate_install_command": "tools/install.py"              (the only command allowed to write there)
+  "gate_flag": "~/.cache/claude-master/<project>/install-gate.on"   (default; env WRITE_GATE_FLAG overrides, for tests)
+Fails open on bad input. Exit 2 = blocked.
+"""
+import json, os, re, sys
+
+PROJECT = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+CONFIG = {}
+try:
+	with open(os.path.join(PROJECT, ".claude", "session-master.json")) as f:
+		CONFIG = json.load(f)
+except Exception:
+	pass
+DIRS = [d for d in CONFIG.get("gate_dirs", []) if d]
+INSTALL = CONFIG.get("gate_install_command", "tools/install.py")
+FLAG = os.path.expanduser(os.environ.get("WRITE_GATE_FLAG") or CONFIG.get("gate_flag") or
+	os.path.join("~/.cache/claude-master", os.path.basename(PROJECT.rstrip("/")), "install-gate.on"))
+WRITE_RE = re.compile(r"(^|[;&|\s])(cp|mv|rsync|tee|ln|install|dd)\s|>>?|open\([^)]*['\"][wa]")
+
+try:
+	data = json.load(sys.stdin)
+except Exception:
+	sys.exit(0)
+if not DIRS or not os.path.exists(FLAG):
+	sys.exit(0)
+tool = data.get("tool_name")
+inp = data.get("tool_input") or {}
+
+def hits(text):
+	return [d for d in DIRS if d in (text or "")]
+
+blocked = []
+if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+	blocked = hits(inp.get("file_path") or inp.get("notebook_path"))
+elif tool == "Bash":
+	cmd = inp.get("command") or ""
+	if INSTALL not in cmd and WRITE_RE.search(cmd):
+		blocked = hits(cmd)
+if blocked:
+	sys.stderr.write("Blocked by the install gate: writes into %s go only through %s (it checks backup, verification and provenance). "
+		"Gate flag: %s\n" % (", ".join(blocked), INSTALL, FLAG))
+	sys.exit(2)
+sys.exit(0)

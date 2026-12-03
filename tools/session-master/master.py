@@ -1,0 +1,992 @@
+#!/usr/bin/env python3
+"""Master session lock for parallel Claude Code sessions on one project (see INSTRUCTIONS.md of the session-master kit).
+
+A session is identified by its `claude` process PID (Bash tool: $PPID; hooks: nearest `claude` ancestor).
+State dir: $CLAUDE_MASTER_DIR or ~/.cache/claude-master/<project folder name>/ (master.json lock, inbox, procs registry).
+Project config (optional): <project>/.claude/session-master.json, see INSTRUCTIONS.md.
+
+  python3 -I tools/session-master/master.py claim NAME   # this session becomes master (run at session start)
+  python3 -I tools/session-master/master.py status       # who is master, alive?, older sessions
+  python3 -I tools/session-master/master.py who [--me NAME]  # live master name; no live master -> youngest repo session elected (--me: claim if it is me)
+  python3 -I tools/session-master/master.py am-i         # exit 0 = this session is master (or no live master)
+  python3 -I tools/session-master/master.py hook         # PreToolUse hook (.claude/settings.json): blocks master-only actions
+  python3 -I tools/session-master/master.py post --from NAME "TEXT"   # durable copy of a report/question for the master; prints master name
+  python3 -I tools/session-master/master.py inbox        # master: unread posts (numbered); survives master crashes/changes
+  python3 -I tools/session-master/master.py ack N        # master: posts up to N are handled (cursor in the state dir)
+  python3 -I tools/session-master/master.py proc-add --from NAME PID "WHAT IT DOES" [--log FILE] [--status FILE]
+                                                 # register a long-running process (registry procs.json in the state dir)
+  python3 -I tools/session-master/master.py agent-add --from NAME AGENT "WHAT IT DOES" --status FILE   # register a sub-agent
+  python3 -I tools/session-master/master.py agent-done AGENT [--tokens N --model M --kind K]   # finished (+ token ledger line)
+  python3 -I tools/session-master/master.py tokens [--days D]   # token ledger: per kind/model totals, biggest agents
+  python3 -I tools/session-master/master.py procs [--all] # registered processes + agents: owner, state, what, log tail
+  python3 -I tools/session-master/master.py proc-wait [PID ...]  # blocks until one (default: any registered live) process ends; run with
+                                                 # Bash run_in_background -> the harness wakes the session when it ends
+
+python3 -I tools/session-master/master.py after-demo [--pid N] [--from NAME] "COMMAND"   # queue: runs when the open demo/process (TOOLING busy rules) is gone, or PID N ends
+python3 -I tools/session-master/master.py after-demo-list | after-demo-clear | demo-open [--any]
+python3 -I tools/session-master/master.py q-add [--board B] [--where "x,y"] [--title T] [--asked D] "QUESTION"   # docs/open-questions.md
+python3 -I tools/session-master/master.py q-list [--all] [--full] | q-asked N | q-answer N "ANSWER" [--date D]
+python3 -I tools/session-master/master.py brief JOB [--model M] [--board B]   # filled agent-brief skeleton from the brief template
+
+Master-only (blocked for other sessions while the master's process lives):
+  - Edit/Write of docs/handover.md; Bash commands that write it (>, sed -i, open(...,'w'), write)
+  - Bash commands matching "master_only_commands" of the project config (unless they contain "private_marker")
+Fails open: no lock, dead master, unreadable lock or any hook error -> allowed.
+"""
+import fcntl
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+def find_project():
+	p = os.environ.get("CLAUDE_PROJECT_DIR")
+	if p:
+		return os.path.abspath(p)
+	d = os.getcwd()
+	while d != os.path.dirname(d):
+		if os.path.isdir(os.path.join(d, ".git")) or os.path.isdir(os.path.join(d, ".claude")):
+			return d
+		d = os.path.dirname(d)
+	return os.getcwd()
+
+
+PROJECT = find_project()
+STATE = os.environ.get("CLAUDE_MASTER_DIR") or os.path.expanduser("~/.cache/claude-master/" + os.path.basename(PROJECT))
+LOCK = os.path.join(STATE, "master.json")
+GUARD = LOCK + ".flock"
+INBOX = os.path.join(STATE, "master-inbox.jsonl")
+CURSOR = INBOX.replace(".jsonl", ".cursor")
+try:
+	with open(os.path.join(PROJECT, ".claude", "session-master.json")) as _f:
+		CONFIG = json.load(_f)
+except Exception:
+	CONFIG = {}
+PROTECTED_FILES = tuple(CONFIG.get("protected_files", ["docs/handover.md"]))
+_cmds = CONFIG.get("master_only_commands", [])
+MAIN_CACHE_TOOLS = re.compile("|".join("(?:%s)" % c for c in _cmds)) if _cmds else None
+PRIVATE_MARKER = CONFIG.get("private_marker", "")
+WRITE_HINT = re.compile(r">|sed\s+-i|open\([^)]*['\"][wa]|\.write|tee\s|cp\s|mv\s|python3?\s+-\s*<<")
+
+
+def ps(pid):
+	try:
+		out = subprocess.run(["ps", "-o", "ppid=,command=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout.strip()
+	except Exception:
+		return None
+	if not out:
+		return None
+	ppid, _, cmd = out.partition(" ")
+	return int(ppid), cmd.strip()
+
+
+def alive(pid):
+	return pid and ps(pid) is not None
+
+
+def session_pid(start=None):
+	"""Nearest ancestor whose command is the claude CLI."""
+	pid = start or os.getppid()
+	for _ in range(30):
+		info = ps(pid)
+		if not info:
+			return None
+		ppid, cmd = info
+		exe = os.path.basename(cmd.split()[0]) if cmd else ""
+		if exe == "claude":
+			return pid
+		if pid <= 1:
+			return None
+		pid = ppid
+	return None
+
+
+def read_lock():
+	try:
+		with open(LOCK) as f:
+			return json.load(f)
+	except Exception:
+		return None
+
+
+def write_lock(data):
+	os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+	tmp = LOCK + ".tmp"
+	with open(tmp, "w") as f:
+		json.dump(data, f, indent=1)
+	os.replace(tmp, LOCK)
+
+
+def claim(name):
+	me = session_pid()
+	if not me:
+		sys.exit("cannot find this session's claude process")
+	os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+	with open(GUARD, "w") as g:
+		fcntl.flock(g, fcntl.LOCK_EX)
+		old = read_lock() or {}
+		prev = [p for p in old.get("previous", []) if alive(p.get("pid"))]
+		if old.get("pid") and old.get("pid") != me and alive(old["pid"]):
+			prev.insert(0, {"name": old.get("name"), "pid": old["pid"], "since": old.get("since")})
+		prev = [p for p in prev if p.get("pid") != me]
+		write_lock({"name": name, "pid": me, "since": time.strftime("%Y-%m-%d %H:%M:%S"), "previous": prev})
+	print(f"MASTER = {name} (pid {me})")
+	for p in prev:
+		print(f"older session still alive: {p['name']} pid {p['pid']} -> tell it you are master; close it via tools/session-procs.sh {p['pid']}")
+	posts, cur = read_inbox()
+	if len(posts) > cur:
+		print(f"INBOX: {len(posts) - cur} unread post(s) from older sessions -> master.py inbox")
+	live = adopt(name)
+	if live:
+		print(f"ADOPTED {len(live)} running process(es)/agent(s) -> `master.py procs`; watch: Bash run_in_background `master.py proc-wait`")
+
+
+PROCS = os.path.join(STATE, "procs.json")
+
+
+def read_procs():
+	try:
+		with open(PROCS) as f:
+			return json.load(f)
+	except Exception:
+		return []
+
+
+def write_procs(procs):
+	tmp = PROCS + ".tmp"
+	with open(tmp, "w") as f:
+		json.dump(procs, f, indent=1)
+	os.replace(tmp, PROCS)
+
+
+def proc_start_time(pid):
+	try:
+		return subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout.strip()
+	except Exception:
+		return ""
+
+
+def proc_alive(e):
+	# same PID AND same start time (PIDs are reused)
+	return alive(e["pid"]) and proc_start_time(e["pid"]) == e.get("lstart")
+
+
+def proc_add(owner, pid, what, log=None, status=None):
+	if not alive(pid):
+		sys.exit(f"pid {pid} is not running")
+	os.makedirs(os.path.dirname(PROCS), exist_ok=True)
+	with open(GUARD, "w") as g:
+		fcntl.flock(g, fcntl.LOCK_EX)
+		procs = [e for e in read_procs() if e["pid"] != pid or not proc_alive(e)]
+		cmd = (ps(pid) or (0, ""))[1]
+		procs.append({"pid": pid, "lstart": proc_start_time(pid), "owner": owner, "what": what, "cmd": cmd[:200],
+		              "log": os.path.abspath(log) if log else None, "status": status, "added": time.strftime("%Y-%m-%d %H:%M:%S"),
+		              "detached": (ps(pid) or (0,))[0] == 1})
+		write_procs(procs)
+	print(f"registered pid {pid} for {owner}: {what}")
+
+
+def agent_add(owner, name, what, status):
+	me = session_pid()
+	with open(GUARD, "w") as g:
+		fcntl.flock(g, fcntl.LOCK_EX)
+		procs = [e for e in read_procs() if not (e.get("kind") == "agent" and e.get("agent") == name)]
+		procs.append({"kind": "agent", "agent": name, "pid": me, "lstart": proc_start_time(me), "owner": owner, "what": what,
+		              "status": status, "added": time.strftime("%Y-%m-%d %H:%M:%S")})
+		write_procs(procs)
+	print(f"registered agent {name} of {owner} (session pid {me}): {what}")
+
+
+LEDGER = os.path.join(STATE, "token-ledger.jsonl")	# one line per finished agent (token ledger, kit v3)
+
+
+def agent_done(name, tokens=None, model=None, kind=None):
+	if tokens is not None:
+		with open(LEDGER, "a") as f:
+			f.write(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "agent": name, "tokens": int(tokens),
+			                    "model": model or "?", "kind": kind or "?"}) + "\n")
+	with open(GUARD, "w") as g:
+		fcntl.flock(g, fcntl.LOCK_EX)
+		procs = read_procs()
+		for e in procs:
+			if e.get("kind") == "agent" and e.get("agent") == name and not e.get("ended"):
+				e["ended"] = time.strftime("%Y-%m-%d %H:%M:%S")
+				e["done"] = True
+		write_procs(procs)
+	print(f"agent {name} marked done" + (f" ({int(tokens):,} tokens, {model or '?'}, {kind or '?'})" if tokens is not None else ""))
+
+
+def tokens_report(days=None):
+	"""Token ledger: total per kind and per model, and the 10 biggest agents."""
+	rows = []
+	try:
+		with open(LEDGER) as f:
+			rows = [json.loads(l) for l in f if l.strip()]
+	except FileNotFoundError:
+		pass
+	if days:
+		cut = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - float(days) * 86400))
+		rows = [r for r in rows if r.get("time", "") >= cut]
+	if not rows:
+		print("token ledger empty (master.py agent-done AGENT --tokens N [--model M] [--kind K])")
+		return
+	for key in ("kind", "model"):
+		agg = {}
+		for r in rows:
+			a = agg.setdefault(r.get(key, "?"), [0, 0])
+			a[0] += 1; a[1] += r.get("tokens", 0)
+		print(f"by {key}:")
+		for k, (n, t) in sorted(agg.items(), key=lambda kv: -kv[1][1]):
+			print(f"  {k:24s} agents={n:3d} tokens={t:>12,} avg={t // n:>10,}")
+	print("biggest:")
+	for r in sorted(rows, key=lambda r: -r.get("tokens", 0))[:10]:
+		print(f"  {r.get('tokens', 0):>10,}  {r.get('agent')}  ({r.get('kind')}, {r.get('model')}, {r.get('time')})")
+	print(f"TOTAL agents={len(rows)} tokens={sum(r.get('tokens', 0) for r in rows):,}")
+
+
+def agent_state(e):
+	"""RUNNING (owner session alive, not done), DONE, or ORPHANED (owner session gone before done)."""
+	if e.get("done"):
+		return "DONE"
+	return "RUNNING" if proc_alive(e) else "ORPHANED"
+
+
+def adopt(master):
+	"""Master takes over every live registered process; prints them."""
+	with open(GUARD, "w") as g:
+		fcntl.flock(g, fcntl.LOCK_EX)
+		procs = read_procs()
+		live = []
+		for e in procs:
+			if e.get("kind") == "agent":
+				if agent_state(e) != "DONE":
+					live.append(e)
+				continue
+			if proc_alive(e):
+				if e["owner"] != master:
+					e.setdefault("adopted_from", []).append(e["owner"])
+					e["owner"] = master
+				live.append(e)
+			else:
+				e["ended"] = e.get("ended") or time.strftime("%Y-%m-%d %H:%M:%S")
+		write_procs(procs)
+	return live
+
+
+def tail(path, n=2):
+	try:
+		with open(path, errors="replace") as f:
+			return [l.rstrip()[:140] for l in f.readlines()[-n:]]
+	except Exception:
+		return []
+
+
+def procs_list(show_all=False):
+	procs = read_procs()
+	if not procs:
+		print("no registered processes")
+	for e in procs:
+		if e.get("kind") == "agent":
+			st = agent_state(e)
+			if st == "DONE" and not show_all:
+				continue
+			hint = " -> owner session gone: start a FRESH agent from its status file" if st == "ORPHANED" else ""
+			if st == "RUNNING" and e.get("status") and os.path.exists(e["status"]) and time.time() - os.path.getmtime(e["status"]) > 3600:
+				hint = " -> QUIET > 1 h: ask the owner session"
+			mt = ""
+			if e.get("status") and os.path.exists(e["status"]):
+				mt = f", status file updated {int((time.time() - os.path.getmtime(e['status'])) / 60)} min ago"
+			print(f"agent {e['agent']} {st} owner {e['owner']} (session pid {e['pid']}){mt}: {e['what']}{hint}")
+			if e.get("status"):
+				print(f"    status file: {e['status']}")
+			continue
+		up = proc_alive(e)
+		if not up and not show_all:
+			continue
+		state = "RUNNING" if up else f"ended {e.get('ended', '?')}"
+		print(f"pid {e['pid']} {state} owner {e['owner']}{' (adopted from ' + ','.join(e['adopted_from']) + ')' if e.get('adopted_from') else ''}"
+		      f"{' detached' if e.get('detached') else ' CHILD of a session (dies with it)'}: {e['what']}")
+		for l in tail(e["log"]) if e.get("log") else []:
+			print(f"    log| {l}")
+		if e.get("status"):
+			print(f"    status file: {e['status']}")
+
+
+def proc_wait(pids):
+	"""Block until one of the processes ends (default: all live registered ones); print which."""
+	while True:
+		procs = read_procs()
+		watch = [e for e in procs if (not pids or e["pid"] in pids) and not e.get("ended")]
+		ended = [e for e in watch if (agent_state(e) != "RUNNING" if e.get("kind") == "agent" else not proc_alive(e))]
+		if pids and not watch:
+			ended = [{"pid": p, "what": "(unregistered)", "owner": "?"} for p in pids if not alive(p)]
+		if ended or not watch:
+			with open(GUARD, "w") as g:
+				fcntl.flock(g, fcntl.LOCK_EX)
+				cur = read_procs()
+				for e in cur:
+					if e.get("kind") == "agent":
+						if agent_state(e) == "ORPHANED" and not e.get("ended"):
+							e["ended"] = time.strftime("%Y-%m-%d %H:%M:%S")
+							e["orphaned"] = True
+						continue
+					if not proc_alive(e) and not e.get("ended"):
+						e["ended"] = time.strftime("%Y-%m-%d %H:%M:%S")
+				write_procs(cur)
+			for e in ended:
+				if e.get("kind") == "agent":
+					print(f"AGENT {e['agent']} {agent_state(e)} ({e.get('owner')}): {e['what']}"
+					      f"{' -> start a FRESH agent from its status file' if agent_state(e) == 'ORPHANED' else ''}")
+				else:
+					print(f"ENDED pid {e['pid']} ({e.get('owner')}): {e['what']}")
+				for l in tail(e.get("log"), 5) if e.get("log") else []:
+					print(f"    log| {l}")
+				if e.get("status"):
+					print(f"    -> read status file {e['status']}")
+			if not watch:
+				print("nothing to watch")
+			return
+		time.sleep(30)
+
+
+def read_inbox():
+	try:
+		with open(INBOX) as f:
+			posts = [json.loads(l) for l in f if l.strip()]
+	except FileNotFoundError:
+		posts = []
+	try:
+		with open(CURSOR) as f:
+			cur = int(f.read().strip() or 0)
+	except Exception:
+		cur = 0
+	return posts, cur
+
+
+def post(sender, text):
+	os.makedirs(os.path.dirname(INBOX), exist_ok=True)
+	entry = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "from": sender, "pid": session_pid(), "text": text}
+	with open(GUARD, "w") as g:
+		fcntl.flock(g, fcntl.LOCK_EX)
+		with open(INBOX, "a") as f:
+			f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+		n = sum(1 for _ in open(INBOX))
+	lock = live_lock()
+	print(f"posted #{n}; now SendMessage the same text to: {lock_label(lock) if lock else 'NONE'}")
+
+
+def inbox():
+	posts, cur = read_inbox()
+	unread = posts[cur:]
+	if not unread:
+		print(f"inbox empty ({len(posts)} handled)")
+		return
+	for i, e in enumerate(unread, cur + 1):
+		print(f"#{i} {e['ts']} {e['from']}: {e['text']}")
+	print(f"-> act on them (handover 'Running'/'Open author items'), then: master.py ack {len(posts)}")
+
+
+def ack(n):
+	posts, cur = read_inbox()
+	n = max(cur, min(n, len(posts)))
+	with open(CURSOR, "w") as f:
+		f.write(str(n))
+	print(f"handled up to #{n}; unread {len(posts) - n}")
+
+
+def status():
+	lock = read_lock()
+	if not lock:
+		print("no master lock")
+		return
+	print(f"master: {lock['name']} pid {lock['pid']} since {lock['since']} {'ALIVE' if alive(lock['pid']) else 'DEAD (lock void)'}")
+	for p in lock.get("previous", []):
+		print(f"older: {p['name']} pid {p['pid']} {'alive' if alive(p['pid']) else 'gone'}")
+	me = session_pid()
+	print(f"this session pid {me}: {'MASTER' if me == lock['pid'] else 'not master'}")
+
+
+REPO = PROJECT
+
+
+def etime_seconds(s):
+	days, _, rest = s.strip().rpartition("-")
+	parts = [int(x) for x in rest.split(":")]
+	while len(parts) < 3:
+		parts.insert(0, 0)
+	return (int(days) if days else 0) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
+
+
+def repo_sessions():
+	"""Live claude processes working in this repo: [(age_seconds, pid)], youngest first."""
+	out = subprocess.run(["ps", "-axo", "pid=,etime=,command="], capture_output=True, text=True, timeout=10).stdout
+	found = []
+	for line in out.splitlines():
+		f = line.split(None, 2)
+		if len(f) < 3 or os.path.basename(f[2].split()[0]) != "claude":
+			continue
+		cwd = subprocess.run(["lsof", "-a", "-p", f[0], "-d", "cwd", "-Fn"], capture_output=True, text=True, timeout=10).stdout
+		cwd = next((l[1:] for l in cwd.splitlines() if l.startswith("n")), "")
+		if cwd == REPO or cwd.startswith(REPO + "/"):
+			found.append((etime_seconds(f[1]), int(f[0])))
+	return sorted(found)
+
+
+def live_lock():
+	"""The live master lock; with no live master, ELECT the youngest repo session (author 2026-12-01) and record it."""
+	lock = read_lock()
+	if lock and alive(lock.get("pid")):
+		return lock
+	os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+	with open(GUARD, "w") as g:
+		fcntl.flock(g, fcntl.LOCK_EX)
+		lock = read_lock()
+		if lock and alive(lock.get("pid")):
+			return lock
+		sessions = repo_sessions()
+		if not sessions:
+			return None
+		pid = sessions[0][1]
+		dead = [{"name": lock.get("name"), "pid": lock.get("pid"), "since": lock.get("since")}] if lock and lock.get("pid") else []
+		lock = {"name": None, "pid": pid, "since": time.strftime("%Y-%m-%d %H:%M:%S"), "elected": True,
+		        "previous": [p for p in (lock or {}).get("previous", []) if alive(p.get("pid")) and p.get("pid") != pid],
+		        "dead": dead}
+		write_lock(lock)
+		return lock
+
+
+def lock_label(lock):
+	return lock.get("name") or f"UNNAMED pid {lock['pid']} (elected youngest session; it must run `claim NAME`)"
+
+
+def master_blocks(me):
+	"""Return the master's name if a live master other than `me` exists."""
+	lock = live_lock()
+	if not lock or not lock.get("pid") or lock["pid"] == me or not alive(lock["pid"]):
+		return None
+	return lock_label(lock)
+
+
+def hook():
+	try:
+		data = json.load(sys.stdin)
+	except Exception:
+		return 0
+	tool = data.get("tool_name", "")
+	inp = data.get("tool_input", {}) or {}
+	reason = None
+	if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+		path = inp.get("file_path", "") or inp.get("notebook_path", "")
+		if any(path.endswith(p) for p in PROTECTED_FILES):
+			reason = f"{path} is written only by the master session"
+	elif tool == "Bash":
+		cmd = inp.get("command", "")
+		if any(p in cmd for p in PROTECTED_FILES) and WRITE_HINT.search(cmd):
+			reason = "protected files are written only by the master session"
+		elif MAIN_CACHE_TOOLS and MAIN_CACHE_TOOLS.search(cmd) and not (PRIVATE_MARKER and PRIVATE_MARKER in cmd):
+			reason = "this command is master-only" + (f" (allowed with {PRIVATE_MARKER} = your own build folder)" if PRIVATE_MARKER else "")
+	if not reason:
+		return 0
+	me = session_pid()
+	owner = master_blocks(me)
+	if not owner:
+		return 0
+	print(f"BLOCKED (master lock): {reason}. Master is {owner}. Send it what you need (SendMessage) instead. "
+	      f"see the project's AGENTS.md/CLAUDE.md 'Master session' rules.", file=sys.stderr)
+	return 2
+
+
+# per-project settings of the v5 tooling region below; override in .claude/session-master.json under "tooling" (see INSTRUCTIONS.md)
+TOOLING = {
+	"busy": [],	# processes that mean "a demo/dev server/long run is open": [{"exe": "java", "regex": "...", "game": true}, {"exe": "bash|sh", "arg": 1, "regex": "run-demos[.]sh$"}]
+	"template": "templates/brief-template.md",
+	"status_dir": "docs/agent-status",
+	"questions_file": "docs/open-questions.md",
+	"pitfalls": [
+		"PITFALL: never wait for a process with `pgrep -f PATTERN` inside a `bash -c`/zsh command line: the waiting shell matches itself. Wait on a PID, or ask the master for `master.py after-demo`.",
+		"Never open a visible window or demo; only the master shows things to the user.",
+		"Never build into the shared output folder; only into your own.",
+		"Prompts, rules and tools live in the repo, never only in ~/.cache, scratchpad or agent folders; new rules go into the matching docs HOW TO.",
+		"Report exactly the 6 lines below (details in the status file); leave no processes running; tell the master which long processes you registered (master.py proc-add).",
+	],
+}
+TOOLING.update(CONFIG.get("tooling", {}))
+
+
+# ==== session tooling v5 (GENERIC region; copied from the AOF project) ====
+# after-demo queue, open-questions file, brief skeleton. Per-project settings come from the dict TOOLING defined above this region.
+STATE_DIR = os.path.dirname(PROCS)
+AFTER_Q = os.path.join(STATE_DIR, "after-demo-queue.json")
+AFTER_SEQ = os.path.join(STATE_DIR, "after-demo.seq")
+AFTER_LOG = os.path.join(STATE_DIR, "after-demo.log")
+AFTER_DONE = os.path.join(STATE_DIR, "after-demo-done.jsonl")
+AFTER_WATCH_LOCK = os.path.join(STATE_DIR, "after-demo-watcher.lock")
+
+
+def _read_json(path, default):
+	try:
+		with open(path) as f:
+			return json.load(f)
+	except Exception:
+		return default
+
+
+def _write_json(path, data):
+	tmp = path + ".tmp"
+	with open(tmp, "w") as f:
+		json.dump(data, f, indent=1)
+	os.replace(tmp, path)
+
+
+BUSY_RULES = json.loads(os.environ["AFTER_DEMO_BUSY"]) if os.environ.get("AFTER_DEMO_BUSY") else TOOLING.get("busy", [])	# env: tests only
+
+
+def busy_matches(games_only=False):
+	"""Live processes that mean 'a demo is open' (TOOLING['busy']: {exe, regex, arg?}). Matched HERE on parsed `ps` output, never by a
+	pgrep pattern inside a shell command line: such a pattern matches the waiting shell itself (PITFALL 2026-12-02, deadlock)."""
+	out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=10).stdout
+	found = []
+	for line in out.splitlines():
+		f = line.strip().split(None, 1)
+		if len(f) < 2 or int(f[0]) == os.getpid():
+			continue
+		toks = f[1].split()
+		exe = os.path.basename(toks[0])
+		for b in BUSY_RULES:
+			if (games_only and not b.get("game")) or not re.fullmatch(b.get("exe", ".*"), exe):
+				continue
+			arg = b.get("arg")
+			text = " ".join(toks[1:]) if arg is None else (toks[arg] if len(toks) > arg else "")
+			if re.search(b["regex"], text):
+				found.append((int(f[0]), f[1][:110]))
+				break
+	return found
+
+
+def _log(msg):
+	with open(AFTER_LOG, "a") as f:
+		f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+
+
+def _watcher_running():
+	fd = open(AFTER_WATCH_LOCK, "a+")
+	try:
+		fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+		fcntl.flock(fd, fcntl.LOCK_UN)
+		return False
+	except OSError:
+		return True
+	finally:
+		fd.close()
+
+
+def after_demo_add(cmd, pid=None, owner="master"):
+	os.makedirs(STATE_DIR, exist_ok=True)
+	if pid is not None and not alive(pid):
+		sys.exit(f"pid {pid} is not running")
+	with open(GUARD, "w") as g:
+		fcntl.flock(g, fcntl.LOCK_EX)
+		q = _read_json(AFTER_Q, [])
+		try:
+			seq = int(open(AFTER_SEQ).read().strip() or 0) + 1
+		except Exception:
+			seq = 1
+		open(AFTER_SEQ, "w").write(str(seq))
+		q.append({"id": seq, "cmd": cmd, "cwd": os.getcwd(), "pid": pid, "lstart": proc_start_time(pid) if pid else None,
+		          "from": owner, "added": time.strftime("%Y-%m-%d %H:%M:%S")})
+		_write_json(AFTER_Q, q)
+		pos = len(q)
+	spawned = None
+	if not _watcher_running():
+		spawned = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "after-demo-watch"], start_new_session=True,
+		                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+		time.sleep(0.5)
+		try:
+			proc_add(owner, spawned.pid, "after-demo queue watcher (runs queued commands when the open demo closes)", log=AFTER_LOG)
+		except SystemExit:
+			pass
+	wait = f"pid {pid} ends" if pid else "no demo is open (" + ("a demo is open now" if busy_matches() else "none open now: starts at once") + ")"
+	print(f"queued #{seq} (position {pos}): {cmd!r}; runs when {wait}; log {AFTER_LOG}; watcher {'started pid ' + str(spawned.pid) if spawned else 'already running'}")
+
+
+def after_demo_watch():
+	"""Detached watcher: runs queued commands in order. Head entry waits for its PID, else for 'no demo open' for 2 polls in a row.
+	No time limit. Ends when the queue is empty (the next `after-demo` starts a new one)."""
+	poll = float(os.environ.get("AFTER_DEMO_POLL", "3"))
+	wfd = open(AFTER_WATCH_LOCK, "a+")
+	for _ in range(10):
+		try:
+			fcntl.flock(wfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+			break
+		except OSError:
+			time.sleep(0.3)
+	else:
+		return
+	_log(f"watcher pid {os.getpid()} started")
+	while True:
+		with open(GUARD, "w") as g:
+			fcntl.flock(g, fcntl.LOCK_EX)
+			q = _read_json(AFTER_Q, [])
+			if not q:
+				fcntl.flock(wfd, fcntl.LOCK_UN)	# released under the guard: an add that comes later starts a new watcher
+				wfd.close()
+				_log("queue empty, watcher ends")
+				return
+			e = q[0]
+		if e.get("pid"):
+			while alive(e["pid"]) and proc_start_time(e["pid"]) == e.get("lstart"):
+				time.sleep(poll)
+		else:
+			quiet = 0
+			while quiet < 2:
+				quiet = 0 if busy_matches() else quiet + 1
+				time.sleep(poll)
+		_log(f"#{e['id']} start: {e['cmd']}")
+		cwd = e["cwd"] if os.path.isdir(e.get("cwd", "")) else REPO
+		with open(AFTER_LOG, "a") as lf:
+			rc = subprocess.run(["/bin/bash", "-c", e["cmd"]], cwd=cwd, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
+		_log(f"#{e['id']} finished rc={rc}")
+		with open(GUARD, "w") as g:
+			fcntl.flock(g, fcntl.LOCK_EX)
+			q = [x for x in _read_json(AFTER_Q, []) if x["id"] != e["id"]]
+			_write_json(AFTER_Q, q)
+			with open(AFTER_DONE, "a") as f:
+				f.write(json.dumps({"id": e["id"], "cmd": e["cmd"], "rc": rc, "finished": time.strftime("%Y-%m-%d %H:%M:%S")}) + "\n")
+
+
+def after_demo_list():
+	q = _read_json(AFTER_Q, [])
+	print(f"watcher: {'RUNNING' if _watcher_running() else 'not running'}; demo open now: {'YES ' + str(busy_matches()[:2]) if busy_matches() else 'no'}")
+	for e in q:
+		print(f"#{e['id']} (added {e['added']}, from {e['from']}) waits for {'pid ' + str(e['pid']) if e.get('pid') else 'no demo open'}: {e['cmd']}")
+	if not q:
+		print("queue empty")
+	for l in tail(AFTER_LOG, 4):
+		print(f"    log| {l}")
+
+
+def after_demo_clear():
+	with open(GUARD, "w") as g:
+		fcntl.flock(g, fcntl.LOCK_EX)
+		n = len(_read_json(AFTER_Q, []))
+		_write_json(AFTER_Q, [])
+	print(f"cleared {n} queued command(s) (a command already running continues)")
+
+
+# ---- open-questions file (user 2026-12-02: numbered, board + marker coordinates, date asked, status; master re-asks the oldest) ----
+Q_HEAD = ("# Open questions for the user\n\n"
+          "Numbered; each entry: question, board + marker coordinates, date asked, status. Master: after every closed demo re-ask the next one\n"
+          "(`master.py q-list` shows ASK NEXT = least recently asked), then `q-asked N`; when the user answers: `q-answer N \"answer\"`\n"
+          "(moves it to Answered). New: `q-add --board B --where \"x,y\" --title T \"question\"`. Edit by hand is fine; keep the `### Q<n> | title` headers.\n")
+
+
+def q_path():
+	return os.environ.get("MASTER_QUESTIONS_FILE") or os.path.join(REPO, TOOLING.get("questions_file", "docs/open-questions.md"))
+
+
+def q_load():
+	try:
+		text = open(q_path(), newline="").read()
+	except FileNotFoundError:
+		text = Q_HEAD
+	head, _, rest = text.partition("\n## Open\n")
+	open_txt, _, ans_txt = rest.partition("\n## Answered\n")
+	split = lambda t: [x.strip("\n") + "\n" for x in re.split(r"(?m)^(?=### Q\d+ )", t) if x.startswith("### Q")]
+	return head.rstrip("\n") + "\n", split(open_txt), split(ans_txt)
+
+
+def q_save(head, opn, ans):
+	with open(q_path(), "w", newline="") as f:
+		f.write(head + "\n## Open\n\n" + "\n".join(opn) + "\n## Answered\n\n" + "\n".join(ans))
+
+
+def q_num(e):
+	return int(re.match(r"### Q(\d+) ", e).group(1))
+
+
+def q_field(e, name):
+	m = re.search(r"(?m)^- " + name + r": (.*)$", e)
+	return m.group(1).strip() if m else ""
+
+
+def q_title(e):
+	return e.split("\n", 1)[0].split("|", 1)[1].strip()
+
+
+def q_asked_dates(e):
+	m = re.match(r"(\S+) \(last: (\S+)\)", q_field(e, "Asked"))
+	return (m.group(1), m.group(2)) if m else ("?", "?")
+
+
+def q_add(question, board="-", where="-", title=None, asked=None):
+	head, opn, ans = q_load()
+	n = max([q_num(e) for e in opn + ans] + [0]) + 1
+	d = asked or time.strftime("%Y-%m-%d")
+	title = title or (board + ": " + question[:50]).strip(": ")
+	opn.append(f"### Q{n} | {title}\n- Asked: {d} (last: {d})\n- Board: {board}\n- Where: {where}\n- Question: {question}\n- Status: open\n")
+	q_save(head, opn, ans)
+	print(f"added Q{n}: {title}")
+
+
+def q_list(show_all=False, full=False):
+	head, opn, ans = q_load()
+	if not opn:
+		print("no open questions")
+	for e in sorted(opn, key=lambda e: (q_asked_dates(e)[1], q_num(e))):
+		a, l = q_asked_dates(e)
+		if full:
+			print(e)
+		else:
+			print(f"Q{q_num(e)} [asked {a}, last {l}] {q_title(e)} | board {q_field(e, 'Board')} | where {q_field(e, 'Where')} | {q_field(e, 'Question')[:110]}")
+	if opn:
+		nxt = min(opn, key=lambda e: (q_asked_dates(e)[1], q_num(e)))
+		print(f"ASK NEXT: Q{q_num(nxt)} {q_title(nxt)}  (then: master.py q-asked {q_num(nxt)})")
+	if show_all:
+		for e in ans:
+			print(f"Q{q_num(e)} ANSWERED {q_field(e, 'Status')}: {q_title(e)} -> {q_field(e, 'Answer')[:110]}")
+
+
+def q_find(n, opn):
+	for e in opn:
+		if q_num(e) == n:
+			return e
+	sys.exit(f"Q{n} is not open (see q-list)")
+
+
+def q_asked(n):
+	head, opn, ans = q_load()
+	e = q_find(n, opn)
+	d = time.strftime("%Y-%m-%d")
+	opn[opn.index(e)] = re.sub(r"(?m)^- Asked: (\S+) \(last: \S+\)$", lambda m: f"- Asked: {m.group(1)} (last: {d})", e)
+	q_save(head, opn, ans)
+	print(f"Q{n}: last asked {d}")
+
+
+def q_answer(n, text, date=None):
+	head, opn, ans = q_load()
+	e = q_find(n, opn)
+	d = date or time.strftime("%Y-%m-%d")
+	opn.remove(e)
+	e = re.sub(r"(?m)^- Status: .*$", f"- Status: answered {d}", e).rstrip("\n") + f"\n- Answer: {text}\n"
+	ans.append(e)
+	q_save(head, opn, ans)
+	print(f"Q{n} answered {d} and moved to Answered")
+
+
+# ---- brief skeleton (user 2026-12-02: briefs written from the template by a script) ----
+def _norm(s):
+	return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def brief(job, model="top", board=None):
+	tpl_path = os.path.join(REPO, TOOLING.get("template", "templates/brief-template.md"))
+	text = open(tpl_path).read()
+	m = re.search(r"(?s)```\n(.*?)\n```", text)
+	if not m:
+		sys.exit(f"no ``` block in {tpl_path}")
+	b = m.group(1)
+	b = b.replace("<job>", job).replace("<yyyymmdd>", time.strftime("%Y%m%d"))
+	b = re.sub(r"<top \| sonnet \| haiku>", model, b)
+	# earlier status files of this job / board
+	sdir = os.path.join(REPO, TOOLING.get("status_dir", "docs/agent-status"))
+	toks = {_norm(job), _norm(job.split("-")[0])} | ({_norm(board)} if board else set())
+	toks = {t for t in toks if len(t) >= 4}
+	files = sorted((p for p in glob.glob(os.path.join(sdir, "*.md")) if any(t in _norm(os.path.basename(p)) for t in toks)),
+	               key=os.path.getmtime, reverse=True)[:15]
+	earlier = ("; earlier status files of this job/board (newest first, read the newest 2-3): " +
+	           ", ".join(os.path.relpath(p, REPO) for p in files)) if files else "; no earlier status file found for this job/board"
+	b = re.sub(r"(?m)^(   Then read: .*)$", lambda mm: mm.group(1).rstrip().rstrip(".") + earlier + ".", b, count=1)
+	if board and TOOLING.get("install_board_line"):
+		b = re.sub(r"(?m)^5\. INSTALL:.*$", lambda mm: TOOLING["install_board_line"].format(board=board, job=job), b, count=1)
+	pit = TOOLING.get("pitfalls", [])
+	if pit:
+		extra = "\n   PITFALLS (filled by master.py brief):\n" + "\n".join("   - " + p for p in pit) + "\n"
+		b = re.sub(r"(?m)^7\. REPORT:", lambda mm: extra.lstrip("\n") + "\n7. REPORT:", b, count=1)
+	print(b)
+	left = sorted(set(re.findall(r"<[^<>\n]{2,60}>", b)))
+	print(f"\n# master.py brief: now fill sections 1 (user's words), 2 goal, 3 acceptance checks, 4 out of scope; placeholders left: {len(left)}", file=sys.stderr)
+
+
+def _opt(args, name, default=None):
+	if name in args:
+		i = args.index(name)
+		v = args[i + 1]
+		del args[i:i + 2]
+		return v
+	return default
+
+
+CAFFEINE = os.path.join(STATE_DIR, "caffeine.json")
+# commands that mean "work is going on": each one keeps the Mac awake for the next hour (user 2026-12-02: "Start caffeine for next
+# hour when any action is required"; "master session manages caffeine")
+CAFFEINE_ACTIONS = ("claim", "agent-add", "proc-add", "after-demo", "brief", "proc-wait", "post")
+
+
+def caffeine(minutes=60, quiet=False):
+	"""(Re)start ONE detached `caffeinate -dimsu -t` owned by the master for MINUTES from now (0 = stop). macOS only; no-op elsewhere.
+	Never shortens a longer caffeinate the master already holds."""
+	import shutil
+	import subprocess
+	if not shutil.which("caffeinate"):
+		return
+	st = _read_json(CAFFEINE, {})
+	pid, until = st.get("pid"), st.get("until", 0)
+	alive = False
+	if pid:
+		try:
+			alive = "caffeinate" in subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True).stdout
+		except Exception:
+			alive = False
+	want = time.time() + minutes * 60
+	if minutes and alive and until >= want - 120:	# already covers the next MINUTES (2 min slack: no restart on every call)
+		return
+	if alive:
+		try:
+			os.kill(pid, 15)
+		except Exception:
+			pass
+	if not minutes:
+		_write_json(CAFFEINE, {})
+		if not quiet:
+			print("caffeine: stopped")
+		return
+	p = subprocess.Popen(["caffeinate", "-dimsu", "-t", str(int(minutes * 60))], start_new_session=True,
+		stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+	_write_json(CAFFEINE, {"pid": p.pid, "until": want})
+	if not quiet:
+		print(f"caffeine: Mac kept awake until {time.strftime('%H:%M', time.localtime(want))} (pid {p.pid})")
+
+
+def caffeine_status():
+	st = _read_json(CAFFEINE, {})
+	if st.get("until", 0) > time.time():
+		print(f"caffeine: on until {time.strftime('%H:%M', time.localtime(st['until']))} (pid {st.get('pid')})")
+	else:
+		print("caffeine: off")
+
+
+def tooling_main(cmd, args):
+	"""Dispatch for the v5 commands; True when handled."""
+	args = list(args)
+	if cmd in CAFFEINE_ACTIONS and os.environ.get("MASTER_NO_CAFFEINE") != "1":
+		try:
+			caffeine(60, quiet=True)
+		except Exception:
+			pass
+	if cmd == "caffeine":	# caffeine [MINUTES|stop|status]
+		a = args[0] if args else "60"
+		if a == "status":
+			caffeine_status()
+		else:
+			caffeine(0 if a == "stop" else float(a))
+	elif cmd == "after-demo":
+		pid = _opt(args, "--pid")
+		owner = _opt(args, "--from", "master")
+		if not args:
+			sys.exit('usage: master.py after-demo [--pid N] [--from NAME] "command"')
+		after_demo_add(" ".join(args), int(pid) if pid else None, owner)
+	elif cmd == "after-demo-watch":
+		after_demo_watch()
+	elif cmd == "after-demo-list":
+		after_demo_list()
+	elif cmd == "demo-open":	# exit 0 = a demo GAME process is open (not just a demo script); prints it
+		m = busy_matches(games_only="--any" not in args)
+		print(f"open: {m[0][1]}" if m else "none open")
+		sys.exit(0 if m else 1)
+	elif cmd == "after-demo-clear":
+		after_demo_clear()
+	elif cmd == "q-add":
+		kw = {k: _opt(args, "--" + k) for k in ("board", "where", "title", "asked")}
+		if not args:
+			sys.exit('usage: master.py q-add [--board B] [--where "x,y"] [--title T] [--asked YYYY-MM-DD] "question"')
+		q_add(" ".join(args), **{k: v for k, v in kw.items() if v})
+	elif cmd == "q-list":
+		q_list("--all" in args, "--full" in args)
+	elif cmd == "q-asked" and len(args) == 1:
+		q_asked(int(args[0]))
+	elif cmd == "q-answer" and len(args) >= 2:
+		date = _opt(args, "--date")
+		q_answer(int(args[0]), " ".join(args[1:]), date)
+	elif cmd == "brief" and args:
+		job = args.pop(0)
+		brief(job, _opt(args, "--model", "top"), _opt(args, "--board"))
+	else:
+		return False
+	return True
+# ==== end session tooling v5 ====
+
+def main():
+	args = sys.argv[1:]
+	if not args:
+		sys.exit(__doc__)
+	cmd = args[0]
+	if tooling_main(cmd, args[1:]):
+		return
+	if cmd == "claim" and len(args) == 2:
+		claim(args[1])
+	elif cmd == "status":
+		status()
+	elif cmd == "who":
+		# who [--me NAME]: live master's name. No live master -> youngest repo session is elected; if that is the
+		# caller and --me is given, it claims at once. Exit 0 = name printed, 3 = elected but unnamed, 1 = no session.
+		me_name = args[2] if len(args) == 3 and args[1] == "--me" else None
+		lock = live_lock()
+		if not lock:
+			print("NONE")
+			sys.exit(1)
+		if not lock.get("name") and me_name and lock["pid"] == session_pid():
+			claim(me_name)
+			return
+		print(lock_label(lock))
+		if not lock.get("name"):
+			print("-> SendMessage the ListAgents row with the most recent 'started' (youngest): "
+			      "'no master lock: you are elected (youngest), run tools/session-master/master.py claim <your name>'")
+			sys.exit(3)
+	elif cmd == "post" and len(args) >= 4 and args[1] == "--from":
+		post(args[2], " ".join(args[3:]))
+	elif cmd == "proc-add" and len(args) >= 5 and args[1] == "--from":
+		opts = {}
+		rest = args[5:]
+		while len(rest) >= 2 and rest[0] in ("--log", "--status"):
+			opts[rest[0][2:]] = rest[1]
+			rest = rest[2:]
+		proc_add(args[2], int(args[3]), args[4], **opts)
+	elif cmd == "agent-add" and len(args) == 7 and args[1] == "--from" and args[5] == "--status":
+		agent_add(args[2], args[3], args[4], args[6])
+	elif cmd == "agent-done" and len(args) >= 2:
+		opts = {}
+		rest = args[2:]
+		while len(rest) >= 2 and rest[0] in ("--tokens", "--model", "--kind"):
+			opts[rest[0][2:]] = rest[1]
+			rest = rest[2:]
+		agent_done(args[1], **opts)
+	elif cmd == "tokens":
+		tokens_report(args[args.index("--days") + 1] if "--days" in args else None)
+	elif cmd == "procs":
+		procs_list("--all" in args)
+	elif cmd == "proc-wait":
+		proc_wait([int(a) for a in args[1:]])
+	elif cmd == "inbox":
+		inbox()
+	elif cmd == "ack" and len(args) == 2:
+		ack(int(args[1]))
+	elif cmd == "am-i":
+		owner = master_blocks(session_pid())
+		print("yes" if not owner else f"no, master is {owner}")
+		sys.exit(0 if not owner else 1)
+	elif cmd == "hook":
+		try:
+			sys.exit(hook())
+		except SystemExit:
+			raise
+		except Exception:
+			sys.exit(0)
+	else:
+		sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+	main()
