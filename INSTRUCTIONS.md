@@ -1,4 +1,4 @@
-# Session-master kit 9.1.0: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
+# Session-master kit 9.2.0: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
 
 **Why:** long sessions get expensive. Start a NEW session whenever context gets big (~200k tokens), but leave the old one open until its
 background agents finish. Without rules, two sessions then act at once: duplicated work, clashing builds, two rewrites of the handover,
@@ -7,6 +7,8 @@ lost reports. This kit makes the newest session the **master** and turns older o
 **Version numbers (from 9.1.0; file `VERSION`, `master.py version`):** MAJOR.MINOR.PATCH. MAJOR = breaking (state file format, commands or
 arguments removed or changed, hook configuration the user must change, a migration step is needed); MINOR = new features, commands or hooks
 that are backward compatible (old state + settings keep working); PATCH = fixes and docs only. Earlier releases v1-v9 = 1.0.0-9.0.0.
+
+**9.2.0 (2026-12-07)** adds `code-search.py` (symbol and call-graph search over source code, configured in `.claude/session-master.json` `code_search`; see "9.2.0: code search"). Backward compatible.
 
 **9.1.0 (2026-12-07)** adds token statistics (`stats`), section search for docs (`doc-search.py`), an opt-in context-cap hook for sub-agents
 and advice for a short agent base context. Backward compatible. See "9.1.0: fewer tokens".
@@ -178,6 +180,26 @@ Measured in the first project: 10 agents in one morning = 1.7M tokens, ~170k eac
 - **Board/expensive agents:** the top model keeps the decisions; repeated measuring loops (verify scripts, seam/lint checks after every tweak, contact
   sheets) go to a sonnet helper that reports numbers only (also in `templates/brief-template.md`).
 
+## 9.2.0: code search (2026-12-07)
+`python3 -I tools/session-master/code-search.py index` once per session (0.2 s when nothing changed), then use it BEFORE `grep -rn` over source or
+Reading a class > 1k lines:
+
+| Question | Command |
+|---|---|
+| who calls `foo`? | `callers foo [-n 30] [--module PATH]` (call sites by enclosing method; comments and strings are not calls) |
+| where is `Foo` / `Foo.bar` defined? | `def Foo`, `def Foo.bar` |
+| what does class `Foo` contain? | `outline Foo [REGEX]` (line + signature per member) |
+| what does `Foo.bar` call? | `callees Foo.bar` |
+| who uses class `Foo`? | `uses Foo` (`Foo.TYPE`, `new Foo(`, `Foo.member`, plus data-file references) |
+| subclasses / interfaces? | `hier Foo` |
+| words in names/docs | `q "token ledger"` (lexical; identifier words work, paraphrases do not) |
+
+Configuration (all optional) in `.claude/session-master.json`: `"code_search": {"roots": ["src", "services/*/src"], "exclude_regex": ["generated/"],
+"skip_fts_owners": ["Strings"], "data_files": {"extensions": [".xml"], "ref_regex": "<plugin>\\s*([A-Z]\\w*)"}}`. Defaults scan the whole project for
+java py js jsx ts tsx kt cs go rs c cpp h hpp swift php rb scala and skip `.git`, `node_modules`, `build`, `dist`, `target`, `bin`, `vendor`, venvs.
+Changing the configuration makes the next `index` rebuild. Put in the rules: "`code-search` before grep over source; grep only for text inside bodies or strings".
+Weak spots: `callers` is by name (receiver type not resolved); non-Java languages are scanned by keyword and indentation, not parsed.
+
 ## 9.1.0: fewer tokens (2026-12-07)
 Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers are from the project the kit grew out of (547 transcripts:
 29 sessions, 518 sub-agents; most input tokens are cache re-reads, so what matters is context size x number of requests).
@@ -295,7 +317,7 @@ Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers ar
 5. Tell agents: last line `STATUS: DONE`. Old orphaned agents: `master.py archive --orphaned-before <date>`.
 
 ### Upgrade from v9
-Copy the new `tools/session-master/` (adds `session-stats.py`, `doc-search.py`, `context-cap-hook.py`, `VERSION`), `VERSION`, `templates/brief-template.md`
+Copy the new `tools/session-master/` (9.2.0 adds `code-search.py`; 9.1.0 adds `session-stats.py`, `doc-search.py`, `context-cap-hook.py`, `VERSION`), `VERSION`, `templates/brief-template.md`
 and the new example files. Nothing is required: state files, config and hooks stay valid. Opt in to the context cap by merging
 `settings.context-cap.example.json`. `STATUS: PARTIAL ...` is recognised as a final status.
 

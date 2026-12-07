@@ -13,6 +13,7 @@ Copy, fill every section, keep it tight. The master checks the result against se
   sheet, short diffs), never whole large outputs at full size.
 - BOARD / EXPENSIVE AGENTS (v5): the top model keeps the DECISIONS (what to change, which result is acceptable, what to ask the user); repeated MEASURING loops (verify scripts, seam/lint checks, re-running a check after each tweak, contact sheets) go to a sonnet helper agent that reports numbers only. One owner per job still applies.
 - Section search (9.1.0): briefs say "`doc-search q` before Read of docs > 20 KB"; agents past ~150k context finish and a fresh agent continues (opt-in hook `context-cap-hook.py`).
+- Code search (9.2.0): briefs say "`code-search` (callers/def/outline/uses/hier) before grep over source"; grep stays for text inside bodies and strings.
 - Short HOW TOs: each topic doc starts with a short rule list (<= ~60 lines), details below; briefs say "read the HOW TO section, grep the
   details for your topic".
 - **Batch user messages, debounced per group (v4):** when a user message arrives that will be forwarded to an agent (or acted on), wait 20 s; every further RELATED message (same agent/job/topic) RESETS that group's 20 s timer; when 20 s pass with no new related message, send the whole group as ONE message. Each group has its own timer (an unrelated message starts its own group and never delays or resets another group). Urgent stop/cancel messages go out at once.
@@ -22,7 +23,7 @@ Copy, fill every section, keep it tight. The master checks the result against se
 ```
 <Project> repo <absolute path>.
 0. RULES: Read docs/hard-rules.md first (whole) and write `Hard rules read: docs/hard-rules.md` at the top of your status file.
-   Then read: <the matching HOW TO(s); earlier status files of this job/area>. For any other doc use `python3 -I tools/session-master/doc-search.py q "question"` (or `section FILE "Heading"`) BEFORE reading it; never Read a doc > 20 KB whole.
+   Then read: <the matching HOW TO(s); earlier status files of this job/area>. For any other doc use `python3 -I tools/session-master/doc-search.py q "question"` (or `section FILE "Heading"`) BEFORE reading it; never Read a doc > 20 KB whole. For source code: `python3 -I tools/session-master/code-search.py callers|def|outline|uses|hier ...` BEFORE `grep -rn` over source or Reading a class > 1k lines (9.2.0).
    Status file: docs/agent-status/<job>-<yyyymmdd>.md. Log as you go: one dated line per milestone (`- YYYY-MM-DD HH:MM what`;
    numbers, decisions). When you finish, the LAST line of the status file is `STATUS: DONE` (or `STATUS: FAILED <why>`): the
    master's registry marks you done from it (master.py procs/proc-wait/status-all).

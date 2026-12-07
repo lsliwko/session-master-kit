@@ -2,7 +2,7 @@
 
 Coordination for many Claude Code sessions and sub-agents working on one project: one master session, older sessions that finish their own work and stand down, sub-agents that follow the project's rules, and fewer tokens spent.
 
-**Version 9.1.1** (see `VERSION`; `CHANGELOG.md` explains the numbering). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts.
+**Version 9.2.0** (see `VERSION`; `CHANGELOG.md` explains the numbering). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts.
 
 ## Quick install
 
@@ -22,14 +22,15 @@ Measured on a real multi-module project (many sessions, hundreds of sub-agents);
 
 | | before the kit's token rules | since (9.1.0) |
 |---|---|---|
-| sessions / sub-agents measured | 29 / 520 | 0 / 0 |
-| average input per sub-agent | 15,634k | not enough data yet |
-| median peak context of a sub-agent | 195k | not enough data yet |
+| sessions / sub-agents measured | 30 / 530 | 0 / 0 |
+| average input per sub-agent | 15,507k | not enough data yet |
+| median peak context of a sub-agent | 194k | not enough data yet |
 | share of agent input from agents past 200k context | 84 % | not enough data yet |
 | fixed start context x requests, share of all input | 22 % | not enough data yet |
 | input on the top model | 97 % | not enough data yet |
 
 Doc search instead of reading whole docs (20 real lookups from agent work, 2026-12-07): whole-doc reads 500k tokens, the agents' own grep 26k (first step only, then more reads), `doc-search.py q` top-3 sections 21k (**-96 %** vs whole docs); the needed rule was in the top 3 in 19/20.
+Code search instead of grep and whole-file reads (20 real lookups, 2026-12-07): whole-file reads (capped at 25k per file) 227k tokens, the agents' own grep 18k, `code-search.py` 7k (**-61 %** vs grep); the needed symbol or file was in the output in 20/20.
 Biggest levers found: long-running sub-agents (context cap + fresh agent), whole-doc reads (doc search), big early outputs (re-read on every later request), top model for routine checks (tiering). `master.py stats` measures your own project.
 <!-- token-stats:end -->
 
@@ -57,6 +58,7 @@ Biggest levers found: long-running sub-agents (context cap + fresh agent), whole
 - **Token ledger.** Each finished agent's token count is recorded, and `master.py tokens` shows totals by kind and model and the biggest agents.
 - **Token statistics (9.1.0).** `master.py stats` reads the session and sub-agent transcripts and shows where tokens go: base context, peak context, which tools return the costly results, files read again and again. `claim` and `agent-done` run it automatically.
 - **Section search (9.1.0).** `doc-search.py q "question"` returns the 3 best matching doc sections instead of a whole file (SQLite full-text search, no server). In a 20-lookup test it used about 4 % of the tokens of whole-file reads.
+- **Code search (9.2.0).** `code-search.py q|def|outline|callers|callees|uses|hier` answers "who calls X", "where is Y defined", "what are the members of class Z" from a local SQLite index (Java, Python, and a generic scanner for TypeScript/JavaScript/Kotlin/C#/Go/Rust/C/C++ and more) instead of grep output and whole-file reads. No server, no packages; project specifics (source roots, excluded folders, files to leave out of free-text search, data-file references) are configuration in `.claude/session-master.json` under `code_search`. In a 20-lookup test it used 39 % of the tokens of the agents' own grep and found the answer 20 times out of 20.
 - **Context cap for sub-agents (9.1.0, opt-in).** A hook tells a sub-agent to write its status file and finish when its context passes 150k tokens, so a fresh agent continues instead of re-reading a huge history on every request.
 
 **Smaller tools**
@@ -119,6 +121,7 @@ python3 -I tools/session-master/master.py tokens --days 7
 | `VERSION` | Kit version (`master.py version`) |
 | `tools/session-master/session-stats.py` | Token statistics from the transcripts (`master.py stats`) |
 | `tools/session-master/doc-search.py` | Section search over the project's markdown docs |
+| `tools/session-master/code-search.py` | Symbol and call-graph search over the project's source code (9.2.0) |
 | `tools/session-master/context-cap-hook.py` | Opt-in hook: sub-agent context cap |
 | `tests/` | Test scripts for macOS, Linux (Docker) and Windows |
 | `tools/session-master/session-procs.py` | Lists what a session still has running (`session-procs.sh` is a thin wrapper) |

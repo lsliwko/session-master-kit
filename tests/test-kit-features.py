@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Session-master kit 9.1.0 feature tests, any OS (Python 3.8+, stdlib only): VERSION, stats, agent-done tokens from the ledger,
-doc-search, context-cap hook (agent vs main transcripts), claude fixtures from test-kit-fixture.py.
+"""Session-master kit 9.2.0 feature tests, any OS (Python 3.8+, stdlib only): VERSION, stats, agent-done tokens from the ledger,
+doc-search, code-search, context-cap hook (agent vs main transcripts), claude fixtures from test-kit-fixture.py.
 Usage: python3 test-kit-features.py KIT_FOLDER_OR_ZIP"""
 import json, os, shutil, subprocess, sys, tempfile, zipfile
 
@@ -120,6 +120,73 @@ rc, out = run("doc-search.py", "index")
 rc, out = run("doc-search.py", "q", "migration")
 ok("no match" in out, "doc-search honours doc_search.globs in .claude/session-master.json")
 os.remove(os.path.join(P, ".claude", "session-master.json"))
+
+# ---- code-search (9.2.0) ----
+CS = "code-search.py"
+CSE = dict(BASE, CODE_SEARCH_DB=os.path.join(T, "cs", "code.sqlite"))
+os.makedirs(os.path.join(P, "svc", "src", "a"), exist_ok=True)
+os.makedirs(os.path.join(P, "web", "node_modules", "x"), exist_ok=True)
+os.makedirs(os.path.join(P, "gen"), exist_ok=True)
+open(os.path.join(P, "svc", "src", "a", "Base.java"), "w").write('package a;\n/** Base thing. Second. */\npublic abstract class Base implements Runnable {\n\tfinal static public String TYPE = "b";\n\t/** Does the work. */\n\tpublic void work(final int n) {\n\t\thelper(n); // fake( in comment\n\t\tString s = "fake(call) {";\n\t}\n\tprotected abstract int size();\n}\n')
+open(os.path.join(P, "svc", "src", "a", "Sub.java"), "w").write('package a;\npublic class Sub extends Base {\n\tpublic int size() { return Slowed.TYPE.length(); }\n}\n')
+open(os.path.join(P, "svc", "src", "a", "Strings.java"), "w").write('package a;\npublic class Strings {\n\tpublic static String HELLO_WORLD_CONSTANT = "x";\n}\n')
+open(os.path.join(P, "svc", "tool.py"), "w").write('class Shape(Base):\n    """Draws a shape. More."""\n    def __init__(self, n):\n        self.n = n\n\n    def render_shape(self, canvas):\n        """Render onto canvas."""\n        helper(canvas)\n        return len(canvas)\n\n\ndef top_level(x):\n    return render_shape(x)\n')
+open(os.path.join(P, "web", "app.ts"), "w").write('export class Widget extends Component {\n}\nexport function mountWidget(el) {\n  return createRoot(el);\n}\n')
+open(os.path.join(P, "web", "node_modules", "x", "skip.ts"), "w").write("export function skipped() {}\n")
+open(os.path.join(P, "gen", "out.java"), "w").write("class Generated { void gone() {} }\n")
+open(os.path.join(P, "svc", "levels.xml"), "w").write("<unit><attributes>Slowed,2</attributes></unit>\n")
+rc, out = run(CS, "index", env=CSE)
+ok(rc == 0 and "indexed" in out and "symbols" in out, "code-search index (defaults: Java, Python, TypeScript)")
+rc, out = run(CS, "def", "Base", env=CSE)
+ok("class Base implements Runnable" in out and "Base.java:3" in out, "code-search def: Java class with implements")
+rc, out = run(CS, "outline", "Base", env=CSE)
+ok("work(final int n)" in out and "size()" in out, "code-search outline")
+rc, out = run(CS, "callers", "helper", env=CSE)
+ok("Base.work" in out and "Shape.render_shape" in out, "code-search callers (Java + Python), comments and strings ignored")
+rc, out = run(CS, "callers", "fake", env=CSE)
+ok("0 call sites" in out, "code-search: calls in comments/strings not indexed")
+rc, out = run(CS, "hier", "Base", env=CSE)
+ok("Sub" in out and "Shape" in out, "code-search hier (Java subclass + Python subclass)")
+rc, out = run(CS, "def", "mountWidget", env=CSE)
+ok("app.ts" in out, "code-search def: TypeScript function (generic scanner)")
+rc, out = run(CS, "q", "render onto canvas", env=CSE)
+ok("render_shape" in out, "code-search q finds a Python method by its docstring")
+rc, out = run(CS, "def", "skipped", env=CSE)
+ok("no definition" in out, "code-search skips node_modules by default")
+rc, out = run(CS, "uses", "Slowed", env=CSE)
+ok("Sub.size" in out and "0 XML files" in out, "code-search uses: TYPE use; no data files without config")
+rc, out = run(CS, "stats", env=CSE)
+ok("symbols" in out and "files" in out, "code-search stats")
+cfg = {"code_search": {"roots": ["svc"], "extensions": [".java", ".py"], "exclude_regex": ["tool\\.py$"], "skip_fts_owners": ["Strings"],
+                       "data_files": {"extensions": [".xml"], "ref_regex": "<attributes>\\s*([A-Z]\\w*)"}}}
+json.dump(cfg, open(os.path.join(P, ".claude", "session-master.json"), "w"))
+rc, out = run(CS, "index", env=CSE)
+ok("indexed" in out, "code-search index with config in .claude/session-master.json")
+rc, out = run(CS, "def", "mountWidget", env=CSE)
+ok("no definition" in out, "config: roots limit the scan (web/ no longer indexed)")
+rc, out = run(CS, "def", "render_shape", env=CSE)
+ok("no definition" in out, "config: exclude_regex drops a file")
+rc, out = run(CS, "q", "hello world constant", env=CSE)
+ok("no match" in out, "config: skip_fts_owners keeps fields out of q" + ("" if "no match" in out else " GOT " + out))
+rc, out = run(CS, "def", "Strings.HELLO_WORLD_CONSTANT", env=CSE)
+ok("HELLO_WORLD_CONSTANT" in out, "config: skip_fts_owners symbols still found by def")
+rc, out = run(CS, "uses", "Slowed", env=CSE)
+ok("1 XML files" in out and "levels.xml" in out, "config: data_files refs shown by uses")
+os.remove(os.path.join(P, ".claude", "session-master.json"))
+alt = os.path.join(T, "alt.json")
+json.dump({"roots": ["web"], "extensions": [".ts"]}, open(alt, "w"))
+rc, out = run(CS, "index", "--config", alt, env=CSE)
+rc2, out2 = run(CS, "def", "Widget", env=CSE)
+ok("app.ts" in out2 and "no definition" in run(CS, "def", "Base", env=CSE)[1], "code-search index --config FILE (bare keys)")
+rc, out = run(CS, "index", "--config", alt, env=CSE)
+ok("indexed 0/" in out, "code-search incremental: nothing changed, 0 files")
+rc, out = run(CS, "index", "--config", os.path.join(T, "missing.json"), env=CSE)
+ok(rc != 0, "code-search: missing --config file is an error")
+CSS = dict(BASE)
+CSS.pop("CODE_SEARCH_DB", None)
+run(CS, "index", env=CSS)
+rc, out = run(CS, "stats", env=CSS)
+ok(os.path.join(ST, "rag") in out, "code-search db defaults to the kit state dir")
 
 # ---- context-cap hook ----
 hk = "context-cap-hook.py"

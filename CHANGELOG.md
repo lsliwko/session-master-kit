@@ -8,6 +8,14 @@ All versions were developed and tested with Claude Code on macOS, 1–7 December
 - **PATCH** = fixes and docs only.
 Releases before 9.1.0 were numbered v1–v9 (v9 = 9.0.0).
 
+## 9.2.0 (7 December 2026): code search
+Backward compatible (minor): nothing to migrate; no new hook, no change to state files.
+- **`tools/session-master/code-search.py`** (SQLite FTS5, standard library only, no server): `index`, `q "words"`, `def NAME`, `outline CLASS [REGEX]`, `callers NAME`, `callees SYMBOL`, `uses TYPE`, `hier CLASS`, `stats`. Per symbol: file:line, signature, first doc sentence; a small graph of call names, `new T`, `T.member` uses and class hierarchy. Java has a brace parser (comments and strings blanked, so `fake(` in a comment is no call), Python an indent parser (def/class/docstrings), and a generic line scanner covers js/ts/tsx/jsx/kt/cs/go/rs/c/cpp/h/hpp/swift/php/rb/scala. Incremental by file mtime (also re-reads everything when the configuration changed).
+- **Configuration instead of project rules.** `.claude/session-master.json` key `code_search` (or `index --config FILE`): `roots` (globs), `extensions`, `exclude_dirs` (default: VCS, IDE, build, vendor and cache folders), `exclude_regex`, `include_regex`, `skip_fts_owners` (e.g. a class with thousands of string constants stays out of `q`; `def` still finds it), `data_files` (scan non-code files such as XML or JSON and record a regex capture as a reference to a class, shown by `uses`), `db`. Index file: `<state dir>/rag/code.sqlite` (state dir as for `doc-search.py`; `$CODE_SEARCH_DB` overrides it).
+- Brief template and INSTRUCTIONS: "`code-search` before grep over source or Reading a class > 1k lines".
+- Measured in the project it came from (45.6k symbols in 4.9k files: full build 6 s, incremental 0.2 s, 55 MB): 20 real lookups taken from agent transcripts, whole-file reads 227k tokens (capped at 25k per file), the agents' own grep 17.8k, `code-search` 6.9k (-61 % vs grep), needed symbol in the output 20/20. Same numbers from this generic version with the project's rules given as configuration. Weak spots: callers are matched by name only (common names are noisy); `q` is lexical, a paraphrase finds little.
+- Tests: `tests/test-kit-features.py` (Java, Python, TypeScript fixtures, config, incremental, state dir).
+
 ## 9.1.1 (7 December 2026): measured token savings in the README
 Docs only (patch).
 - README "Measured token savings": before/after table (sub-agent input, peak context, share of input from agents past 200k context, fixed start context, top-model share) and the doc-search lookup test. Refreshed with every release from the stats ledger, so the trend since the kit's token rules becomes visible.
