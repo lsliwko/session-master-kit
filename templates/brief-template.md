@@ -1,5 +1,7 @@
 # Agent brief template
 
+Master: start every brief with `master.py brief JOB [--model M]` (fills the block below), then edit sections 1-4; never from
+memory. Agents started with the Agent tool are registered automatically (`agent-hook`) when the brief names the status file.
 Copy, fill every section, keep it tight. The master checks the result against sections 2-3 before any demo or "done".
 
 **Token rules (save tokens, keep decision quality):**
@@ -20,7 +22,9 @@ Copy, fill every section, keep it tight. The master checks the result against se
 <Project> repo <absolute path>.
 0. RULES: Read docs/hard-rules.md first (whole) and write `Hard rules read: docs/hard-rules.md` at the top of your status file.
    Then read: <the matching HOW TO(s); earlier status files of this job/area>.
-   Status file: docs/agent-status/<job>-<yyyymmdd>.md (log as you go: steps, numbers, decisions).
+   Status file: docs/agent-status/<job>-<yyyymmdd>.md. Log as you go: one dated line per milestone (`- YYYY-MM-DD HH:MM what`;
+   numbers, decisions). When you finish, the LAST line of the status file is `STATUS: DONE` (or `STATUS: FAILED <why>`): the
+   master's registry marks you done from it (master.py procs/proc-wait/status-all).
 
 1. USER'S WORDS (verbatim, with date; screenshots / marked pictures / feedback files by path):
    "<exact quote>"  (<paths>)
@@ -38,6 +42,8 @@ Copy, fill every section, keep it tight. The master checks the result against se
 
 6. ENV: <OWN_CACHE_VAR>=$HOME/.cache/<project>/agents/<job> ($HOME not ~); never the shared output folder; nice -n 20; one heavy job
    at a time. Search big docs, don't read them whole. Review items only for the user into <review folder>/<job>/.
+   PITFALL: source edits go through the Edit tool (keeps line endings and exact bytes); scripted rewrites (python/sed) only for
+   byte-safe data files (an inline rewrite once cut a wrong brace -> hundreds of compile errors).
 
 7. REPORT: exactly this 6-line format, one line each, no extra prose (details go into the status file):
    DONE: <what changed / installed, files>

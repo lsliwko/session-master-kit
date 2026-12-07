@@ -2,7 +2,7 @@
 
 Coordination for many Claude Code sessions and sub-agents working on one project: one master session, older sessions that finish their own work and stand down, sub-agents that follow the project's rules, and fewer tokens spent.
 
-**Version 6.** Python 3 and zsh. Tested with Claude Code on macOS (CLI and the IntelliJ plugin).
+**Version 8.** Python 3 and zsh. Tested with Claude Code on macOS (CLI and the IntelliJ plugin).
 
 ## Why
 
@@ -17,9 +17,11 @@ This kit makes the newest session the **master**. Older sessions finish their ow
 - **Durable inbox.** Older sessions post their reports and questions to a file-backed inbox as well as by message, so nothing is lost when a session closes.
 - **Process and agent registry.** Long-running processes and sub-agents are registered by PID plus start time, so the master can see which are running, finished, orphaned (their owner session died) or quiet (no status update for over an hour). Reused PIDs are detected.
 - **Safe close.** `session-procs.sh` lists what a session still has running, so it only reports "safe to close this tab" when nothing is left.
+- **Finished agents are noticed.** Agents end their status file with `STATUS: DONE`; a hook registers every agent the master starts, and `status-all` gives one line per running agent.
 
 **Rules that are enforced**
-- **Master-only files and commands.** A PreToolUse hook stops non-master sessions from writing protected files (such as the handover) or running commands reserved for the master (shared builds, demos, deploys).
+- **Master-only files and commands.** A PreToolUse hook stops non-master sessions from writing protected files (by default the handover, the open-questions file and the tasks file) or running commands reserved for the master (shared builds, demos, deploys). The question and task commands refuse to write from a non-master session too.
+- **Numbered questions.** A Stop hook reminds the master when it asks the user a question that has no `Q<n>` number in the open-questions file.
 - **Hard rules in every agent brief.** A hook blocks any sub-agent whose brief doesn't tell it to read the project's hard-rules file first. Each agent confirms in its status file that it read them.
 - **Optional install gate.** Writes into important output folders are allowed only through the project's install script, which can back up, verify and log.
 
@@ -34,6 +36,8 @@ This kit makes the newest session the **master**. Older sessions finish their ow
 **Smaller tools**
 - **After-demo queue.** Commands that run automatically once the user closes the open demo or app.
 - **Open-questions file.** Unanswered questions for the user are kept in one place, with the next one to ask.
+- **Tasks file.** The user's open work, numbered `T1`, `T2`… in `docs/open-tasks.md`, with status kept current by the master (`t-add`, `t-list`, `t-status`, `t-done`).
+- **Stale handover warning.** `handover-age` (also shown by `claim` and `procs`) says when the handover is older than the work done since.
 - **Brief generator.** `master.py brief JOB` fills in the brief template with the rules, status file and known pitfalls.
 - **Build staleness check.** `build-stale.py` reports whether sources are newer than the last build, so a demo never shows an old build.
 - **Keep-awake (macOS).** The Mac stays awake for an hour after the master's last action.
@@ -60,6 +64,8 @@ State is kept in `~/.cache/claude-master/<project folder name>/`. Set `CLAUDE_MA
 python3 -I tools/session-master/master.py claim <this-session-name>
 python3 -I tools/session-master/master.py inbox
 python3 -I tools/session-master/master.py procs
+python3 -I tools/session-master/master.py t-list
+python3 -I tools/session-master/master.py q-list
 
 # In an older session: find the master and report to it
 python3 -I tools/session-master/master.py who --me <own-name>

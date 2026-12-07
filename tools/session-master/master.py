@@ -24,10 +24,20 @@ Project config (optional): <project>/.claude/session-master.json, see INSTRUCTIO
 
 python3 -I tools/session-master/master.py after-demo [--pid N] [--from NAME] "COMMAND"   # queue: runs when the open demo/process (TOOLING busy rules) is gone, or PID N ends
 python3 -I tools/session-master/master.py after-demo-list | after-demo-clear | demo-open [--any]
-python3 -I tools/session-master/master.py q-add [--board B] [--where "x,y"] [--title T] [--asked D] "QUESTION"   # docs/open-questions.md
+python3 -I tools/session-master/master.py q-add --title T [--board B] [--where "x,y"] [--asked D] "QUESTION"   # docs/open-questions.md
 python3 -I tools/session-master/master.py q-list [--all] [--full] | q-asked N | q-answer N "ANSWER" [--date D]
+python3 -I tools/session-master/master.py t-add --title T [--source S] "TASK"   # tasks file (numbered T<n>, master-only)
+python3 -I tools/session-master/master.py t-list [--all] [--full] | t-status N "doing: ..." | t-done N "RESULT" [--date D]
 python3 -I tools/session-master/master.py brief JOB [--model M] [--board B]   # filled agent-brief skeleton from the brief template
+python3 -I tools/session-master/master.py status-all   # every not-done agent: status-file age + last STATUS/log line (1 line each)
+python3 -I tools/session-master/master.py archive AGENT... | archive --orphaned-before YYYY-MM-DD   # hide old/orphaned agents (kept; procs --all shows them)
+python3 -I tools/session-master/master.py handover-age # minutes since the handover changed + files changed after it (HANDOVER STALE)
+python3 -I tools/session-master/master.py agent-hook   # PostToolUse hook on the Agent tool: auto agent-add (fails open)
+python3 -I tools/session-master/master.py stop-hook    # Stop hook: question to the user without a Q<n> -> reminder (fails open)
+Agents finish by writing `STATUS: DONE` (or `STATUS: FAILED <why>`) as the LAST line of their status file: procs/proc-wait/status-all
+then mark them done ("DONE (status file)") like agent-done.
 
+Master-only (v8): the protected files (default handover, questions file, tasks file) and master.py's q-/t- writes.
 Master-only (blocked for other sessions while the master's process lives):
   - Edit/Write of docs/handover.md; Bash commands that write it (>, sed -i, open(...,'w'), write)
   - Bash commands matching "master_only_commands" of the project config (unless they contain "private_marker")
@@ -65,7 +75,7 @@ try:
 		CONFIG = json.load(_f)
 except Exception:
 	CONFIG = {}
-PROTECTED_FILES = tuple(CONFIG.get("protected_files", ["docs/handover.md"]))
+PROTECTED_FILES = tuple(CONFIG.get("protected_files", ["docs/handover.md", "docs/open-questions.md", "docs/open-tasks.md"]))
 _cmds = CONFIG.get("master_only_commands", [])
 MAIN_CACHE_TOOLS = re.compile("|".join("(?:%s)" % c for c in _cmds)) if _cmds else None
 PRIVATE_MARKER = CONFIG.get("private_marker", "")
@@ -142,6 +152,7 @@ def claim(name):
 	live = adopt(name)
 	if live:
 		print(f"ADOPTED {len(live)} running process(es)/agent(s) -> `master.py procs`; watch: Bash run_in_background `master.py proc-wait`")
+	handover_stale_line()
 
 
 PROCS = os.path.join(STATE, "procs.json")
@@ -189,18 +200,46 @@ def proc_add(owner, pid, what, log=None, status=None):
 	print(f"registered pid {pid} for {owner}: {what}")
 
 
-def agent_add(owner, name, what, status):
-	me = session_pid()
+def _same_agent(e, name, status, agent_id=None):
+	"""Registry entry that is this agent: same name, same agent id, or (not done) same status file. Keeps agent-add idempotent when the
+	Agent-tool hook registered it first (2026-12-03)."""
+	if e.get("kind") != "agent":
+		return False
+	if e.get("agent") == name or (agent_id and e.get("agent_id") == agent_id) or (e.get("agent_id") and e.get("agent_id") == name):
+		return True
+	return bool(status) and not e.get("done") and _norm_status(e.get("status")) == _norm_status(status)
+
+
+def _norm_status(p):
+	if not p:
+		return None
+	return os.path.normpath(p if os.path.isabs(p) else os.path.join(REPO, p))
+
+
+def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False):
+	me = me or session_pid()
+	os.makedirs(os.path.dirname(PROCS), exist_ok=True)
 	with open(GUARD, "w") as g:
 		fcntl.flock(g, fcntl.LOCK_EX)
-		procs = [e for e in read_procs() if not (e.get("kind") == "agent" and e.get("agent") == name)]
-		procs.append({"kind": "agent", "agent": name, "pid": me, "lstart": proc_start_time(me), "owner": owner, "what": what,
-		              "status": status, "added": time.strftime("%Y-%m-%d %H:%M:%S")})
+		old = read_procs()
+		prev = [e for e in old if _same_agent(e, name, status, agent_id)]
+		procs = [e for e in old if not _same_agent(e, name, status, agent_id)]
+		entry = {"kind": "agent", "agent": name, "pid": me, "lstart": proc_start_time(me), "owner": owner, "what": what,
+		         "status": status, "added": time.strftime("%Y-%m-%d %H:%M:%S")}
+		aid = agent_id or next((p.get("agent_id") for p in prev if p.get("agent_id")), None)
+		if aid:
+			entry["agent_id"] = aid
+		if prev:
+			entry["added"] = prev[0].get("added", entry["added"])
+		if by:
+			entry["by"] = by
+		procs.append(entry)
 		write_procs(procs)
-	print(f"registered agent {name} of {owner} (session pid {me}): {what}")
+	if not quiet:
+		print(f"registered agent {name} of {owner} (session pid {me}): {what}" + (f" (replaced {len(prev)} earlier entry)" if prev else ""))
 
 
-LEDGER = os.path.join(STATE, "token-ledger.jsonl")	# one line per finished agent (token ledger, kit v3)
+LEDGER = os.path.join(os.path.dirname(PROCS), "token-ledger.jsonl")	# one line per finished agent (user 2026-12-02: token ledger)
 
 
 def agent_done(name, tokens=None, model=None, kind=None):
@@ -212,7 +251,7 @@ def agent_done(name, tokens=None, model=None, kind=None):
 		fcntl.flock(g, fcntl.LOCK_EX)
 		procs = read_procs()
 		for e in procs:
-			if e.get("kind") == "agent" and e.get("agent") == name and not e.get("ended"):
+			if e.get("kind") == "agent" and (e.get("agent") == name or e.get("agent_id") == name) and not e.get("ended"):
 				e["ended"] = time.strftime("%Y-%m-%d %H:%M:%S")
 				e["done"] = True
 		write_procs(procs)
@@ -249,9 +288,125 @@ def tokens_report(days=None):
 
 def agent_state(e):
 	"""RUNNING (owner session alive, not done), DONE, or ORPHANED (owner session gone before done)."""
-	if e.get("done"):
+	if e.get("done") or status_final(e.get("status")):
 		return "DONE"
 	return "RUNNING" if proc_alive(e) else "ORPHANED"
+
+
+# ---- status-file driven state (2026-12-03 master kit: finished agents were left RUNNING/QUIET) ----
+STATUS_FINAL = re.compile(r"^STATUS: (DONE|FAILED)\b.*$")
+
+
+def status_abspath(p):
+	if not p:
+		return None
+	return p if os.path.isabs(p) else os.path.join(REPO, p)
+
+
+def _status_lines(p, nbytes=16384):
+	"""Last lines of a status file (reads only its tail)."""
+	p = status_abspath(p)
+	if not p:
+		return []
+	try:
+		with open(p, "rb") as f:
+			f.seek(0, 2)
+			size = f.tell()
+			f.seek(max(0, size - nbytes))
+			return [l.rstrip() for l in f.read().decode("utf-8", "replace").splitlines()]
+	except Exception:
+		return []
+
+
+def status_final(p):
+	"""The `STATUS: DONE|FAILED ...` line when it is the LAST non-empty line of the status file, else None."""
+	lines = [l for l in _status_lines(p) if l.strip()]
+	if lines and STATUS_FINAL.match(lines[-1].strip()):
+		return lines[-1].strip()
+	return None
+
+
+def status_last(p):
+	"""Last `STATUS:` line, else last non-empty (log) line of the status file."""
+	lines = [l.strip() for l in _status_lines(p) if l.strip()]
+	st = [l for l in lines if l.startswith("STATUS:")]
+	return (st[-1] if st else (lines[-1] if lines else "")) [:140]
+
+
+def sync_status_done():
+	"""Mark agents whose status file ends with `STATUS: DONE|FAILED` as done (like agent-done); returns the newly marked entries."""
+	cand = [e for e in read_procs() if e.get("kind") == "agent" and not e.get("done") and not e.get("archived")
+	        and status_final(e.get("status"))]
+	if not cand:
+		return []
+	newly = []
+	with open(GUARD, "w") as g:
+		fcntl.flock(g, fcntl.LOCK_EX)
+		procs = read_procs()
+		for e in procs:
+			if e.get("kind") == "agent" and not e.get("done") and not e.get("archived"):
+				fin = status_final(e.get("status"))
+				if fin:
+					e["done"] = True
+					e["ended"] = e.get("ended") or time.strftime("%Y-%m-%d %H:%M:%S")
+					e["done_by"] = "status file"
+					e["final"] = fin
+					newly.append(e)
+		write_procs(procs)
+	return newly
+
+
+def _skip_dirs():
+	"""Top-level repo folders never looked into (TOOLING["skip_dirs"])."""
+	return tuple(TOOLING.get("skip_dirs", ()))
+
+
+def recent_files(e, n=3):
+	"""Newest N files of an agent's work: tools/<job>/ (job = agent name and status-file stem) and repo files named in its status
+	file. mtime only; no repo-wide walk; never walks TOOLING["skip_dirs"] (single files named in the status file are only stat-ed)."""
+	jobs = {e.get("agent") or ""}
+	if e.get("status"):
+		jobs.add(os.path.splitext(os.path.basename(e["status"]))[0])
+	files = set()
+	for j in jobs:
+		d = os.path.join(REPO, "tools", j)
+		if j and os.path.isdir(d):
+			k = 0
+			for root, dirs, fs in os.walk(d):
+				dirs[:] = [x for x in dirs if x not in ("__pycache__", ".git")]
+				for f in fs:
+					files.add(os.path.join(root, f))
+					k += 1
+				if k > 2000:
+					break
+	text = "\n".join(_status_lines(e.get("status"), 65536))
+	for m in list(re.finditer(r"(?<![\w/.~-])((?:[\w.-]+/)+[\w.-]+\.\w{1,10})\b", text))[:300]:
+		rel = m.group(1)
+		if rel.split("/", 1)[0] in _skip_dirs():
+			continue
+		p = os.path.join(REPO, rel)
+		if os.path.isfile(p):
+			files.add(p)
+	st = status_abspath(e.get("status"))
+	files.discard(st)
+	try:	# only files changed since the agent was registered
+		since = time.mktime(time.strptime(e.get("added", ""), "%Y-%m-%d %H:%M:%S"))
+	except Exception:
+		since = 0
+	out = []
+	for p in files:
+		try:
+			t = os.path.getmtime(p)
+		except OSError:
+			continue
+		if t >= since:
+			out.append((t, p))
+	return [(t, os.path.relpath(p, REPO)) for t, p in sorted(out, reverse=True)[:n]]
+
+
+def _ago(t):
+	m = int((time.time() - t) / 60)
+	return f"{m} min" if m < 120 else f"{m // 60} h"
 
 
 def adopt(master):
@@ -262,7 +417,7 @@ def adopt(master):
 		live = []
 		for e in procs:
 			if e.get("kind") == "agent":
-				if agent_state(e) != "DONE":
+				if agent_state(e) != "DONE" and not e.get("archived"):
 					live.append(e)
 				continue
 			if proc_alive(e):
@@ -285,23 +440,34 @@ def tail(path, n=2):
 
 
 def procs_list(show_all=False):
+	for e in sync_status_done():
+		print(f"agent {e['agent']} DONE (status file): {e.get('final')} -> master.py agent-done {e['agent']} --tokens N --model M --kind K (ledger)")
 	procs = read_procs()
 	if not procs:
 		print("no registered processes")
 	for e in procs:
+		if e.get("archived") and not show_all:
+			continue
 		if e.get("kind") == "agent":
 			st = agent_state(e)
 			if st == "DONE" and not show_all:
 				continue
+			sp = status_abspath(e.get("status"))
 			hint = " -> owner session gone: start a FRESH agent from its status file" if st == "ORPHANED" else ""
-			if st == "RUNNING" and e.get("status") and os.path.exists(e["status"]) and time.time() - os.path.getmtime(e["status"]) > 3600:
+			if st == "RUNNING" and sp and os.path.exists(sp) and time.time() - os.path.getmtime(sp) > 3600:
 				hint = " -> QUIET > 1 h: ask the owner session"
+			if e.get("archived"):
+				hint += f" [archived {e['archived']}]"
 			mt = ""
-			if e.get("status") and os.path.exists(e["status"]):
-				mt = f", status file updated {int((time.time() - os.path.getmtime(e['status'])) / 60)} min ago"
+			if sp and os.path.exists(sp):
+				mt = f", status file updated {int((time.time() - os.path.getmtime(sp)) / 60)} min ago"
 			print(f"agent {e['agent']} {st} owner {e['owner']} (session pid {e['pid']}){mt}: {e['what']}{hint}")
 			if e.get("status"):
 				print(f"    status file: {e['status']}")
+			if st == "RUNNING":
+				rf = recent_files(e)
+				if rf:
+					print("    recent: " + ", ".join(f"{p} ({_ago(t)} ago)" for t, p in rf))
 			continue
 		up = proc_alive(e)
 		if not up and not show_all:
@@ -313,13 +479,124 @@ def procs_list(show_all=False):
 			print(f"    log| {l}")
 		if e.get("status"):
 			print(f"    status file: {e['status']}")
+	handover_stale_line()
+
+
+def status_all():
+	"""One line per not-done, not-archived agent: name, state, status-file age, last STATUS line or last log line."""
+	for e in sync_status_done():
+		print(f"{e['agent']}: DONE (status file) | {e.get('final')}")
+	rows = [e for e in read_procs() if e.get("kind") == "agent" and not e.get("archived") and agent_state(e) != "DONE"]
+	if not rows:
+		print("no running agents")
+	for e in rows:
+		st = agent_state(e)
+		sp = status_abspath(e.get("status"))
+		if sp and os.path.exists(sp):
+			age = time.time() - os.path.getmtime(sp)
+			if st == "RUNNING" and age > 3600:
+				st = "QUIET"
+			print(f"{e['agent']} {st} ({e['owner']}), status {_ago(os.path.getmtime(sp))} old | {status_last(e['status'])}")
+		else:
+			print(f"{e['agent']} {st} ({e['owner']}), no status file{' ' + e['status'] if e.get('status') else ''}")
+
+
+def archive(names=(), before=None):
+	"""Mark agents archived (kept in the registry; procs/status-all/proc-wait skip them, `procs --all` shows them).
+	names: agent names/ids; before: archive every ORPHANED agent added before this date (YYYY-MM-DD[ HH:MM])."""
+	stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+	done = []
+	matched = set()
+	with open(GUARD, "w") as g:
+		fcntl.flock(g, fcntl.LOCK_EX)
+		procs = read_procs()
+		for e in procs:
+			if e.get("kind") != "agent" or e.get("archived"):
+				continue
+			nm = e.get("agent", "")
+			base = re.sub(r"-\d{8}$", "", nm)	# "job" also matches "job-YYYYMMDD"
+			hit = nm in names or base in names or (e.get("agent_id") and e.get("agent_id") in names)
+			if hit:
+				matched.update(n for n in names if n in (nm, base, e.get("agent_id")))
+			if not hit and before and e.get("added", "9999") < before and agent_state(e) == "ORPHANED":
+				hit = True
+			if hit:
+				e["archived"] = stamp
+				done.append(e["agent"])
+		write_procs(procs)
+	missing = [n for n in names if n not in matched]
+	print(f"archived {len(done)} agent(s): {', '.join(done) or '-'}" + (f"; not found/already archived: {', '.join(missing)}" if missing else ""))
+
+
+# ---- handover age (2026-12-03: handover rewrite was forgotten after big changes) ----
+HANDOVER = PROTECTED_FILES[0] if PROTECTED_FILES else "docs/handover.md"
+STALE_FILES, STALE_HOURS = 25, 3
+
+
+def handover_age():
+	"""(minutes since docs/handover.md changed, tracked files changed after it, untracked files changed after it) or None.
+	Read-only git (GIT_OPTIONAL_LOCKS=0: no index refresh write)."""
+	hp = os.path.join(REPO, HANDOVER)
+	try:
+		ht = os.path.getmtime(hp)
+	except OSError:
+		return None
+	try:
+		out = subprocess.run(["git", "-C", REPO, "status", "--porcelain=v1", "-z"], capture_output=True, text=True, timeout=30,
+		                     env=dict(os.environ, GIT_OPTIONAL_LOCKS="0")).stdout
+	except Exception:
+		out = ""
+	tracked = untracked = 0
+	items = out.split("\0")
+	i = 0
+	while i < len(items):
+		it = items[i]
+		i += 1
+		if len(it) < 4:
+			continue
+		code, path = it[:2], it[3:]
+		if code[0] in "RC":
+			i += 1	# -z: the rename source follows as its own item
+		if "D" in code or (_skip_dirs() and path.startswith(_skip_dirs())):
+			continue
+		p = os.path.join(REPO, path)
+		try:
+			if os.path.getmtime(p) <= ht or path.rstrip("/") == HANDOVER:
+				continue
+		except OSError:
+			continue
+		if code == "??":
+			untracked += 1
+		else:
+			tracked += 1
+	return int((time.time() - ht) / 60), tracked, untracked
+
+
+def handover_stale_line(always=False):
+	try:
+		a = handover_age()
+	except Exception:
+		return
+	if not a:
+		return
+	mins, tracked, untracked = a
+	if tracked > STALE_FILES or mins > STALE_HOURS * 60:
+		print(f"HANDOVER STALE: {HANDOVER} changed {mins} min ago, {tracked} tracked (+{untracked} untracked) files changed after it -> rewrite it")
+	elif always:
+		print(f"handover ok: {HANDOVER} changed {mins} min ago, {tracked} tracked (+{untracked} untracked) files changed after it")
 
 
 def proc_wait(pids):
 	"""Block until one of the processes ends (default: all live registered ones); print which."""
 	while True:
+		newly = [e for e in sync_status_done() if not pids or e["pid"] in pids]
+		if newly:
+			for e in newly:
+				print(f"AGENT {e['agent']} DONE (status file) ({e.get('owner')}): {e['what']} | {e.get('final')}")
+				print(f"    -> read status file {e['status']}; master.py agent-done {e['agent']} --tokens N --model M --kind K")
+			return
 		procs = read_procs()
-		watch = [e for e in procs if (not pids or e["pid"] in pids) and not e.get("ended")]
+		watch = [e for e in procs if (not pids or e["pid"] in pids) and not e.get("ended") and not e.get("archived")]
 		ended = [e for e in watch if (agent_state(e) != "RUNNING" if e.get("kind") == "agent" else not proc_alive(e))]
 		if pids and not watch:
 			ended = [{"pid": p, "what": "(unregistered)", "owner": "?"} for p in pids if not alive(p)]
@@ -386,7 +663,7 @@ def inbox():
 		return
 	for i, e in enumerate(unread, cur + 1):
 		print(f"#{i} {e['ts']} {e['from']}: {e['text']}")
-	print(f"-> act on them (handover 'Running'/'Open author items'), then: master.py ack {len(posts)}")
+	print(f"-> act on them (handover 'Running'/'Open user items'), then: master.py ack {len(posts)}")
 
 
 def ack(n):
@@ -436,7 +713,7 @@ def repo_sessions():
 
 
 def live_lock():
-	"""The live master lock; with no live master, ELECT the youngest repo session (author 2026-12-01) and record it."""
+	"""The live master lock; with no live master, ELECT the youngest repo session (user 2026-12-01) and record it."""
 	lock = read_lock()
 	if lock and alive(lock.get("pid")):
 		return lock
@@ -499,13 +776,146 @@ def hook():
 	return 2
 
 
+# ---- hooks (kit v7): both FAIL OPEN, never block, never error the tool call ----
+AGENT_HOOK_EXEMPT = {"web-fetch", "claude-code-guide", "statusline-setup", "Explore"}
+def _status_res():
+	"""(after 'Status file:', anywhere) regexes for <status_dir>/<job>.md in a brief (TOOLING["status_dir"])."""
+	sd = re.escape(TOOLING.get("status_dir", "docs/agent-status").strip("/"))
+	return (re.compile(r"[Ss]tatus file:?\s*`?((?:\S+/)?" + sd + r"/[\w.\-]+\.md)"), re.compile(r"((?:\S+/)?" + sd + r"/[\w.\-]+\.md)"))
+
+
+def _find_agent_id(resp):
+	"""Agent id from the Agent tool's response (shape not documented: search dict keys, then the text)."""
+	if isinstance(resp, dict):
+		for k in ("agentId", "agent_id", "agentID", "taskId", "task_id", "name"):
+			v = resp.get(k)
+			if isinstance(v, str) and v.strip():
+				return v.strip()
+		for v in resp.values():
+			if isinstance(v, (dict, list)):
+				r = _find_agent_id(v)
+				if r:
+					return r
+	elif isinstance(resp, list):
+		for v in resp:
+			r = _find_agent_id(v)
+			if r:
+				return r
+	elif isinstance(resp, str):
+		m = re.search(r"agent[ _-]?id[\"'\s:=]+([\w-]{4,})", resp, re.I)
+		if m:
+			return m.group(1)
+	return None
+
+
+def session_owner_name(me):
+	"""Session name for a claude PID from the master lock (master or one of its `previous`), else 'session-pid-N'."""
+	lock = read_lock() or {}
+	if lock.get("pid") == me and lock.get("name"):
+		return lock["name"]
+	for p in lock.get("previous", []) + lock.get("dead", []):
+		if p.get("pid") == me and p.get("name"):
+			return p["name"]
+	return f"session-pid-{me}"
+
+
+def agent_hook():
+	"""PostToolUse hook on the Agent tool: registers the started agent (agent-add) when its brief names a status file
+	docs/agent-status/<job>.md. Name = <job>; agent id kept as agent_id. A sync agent that already completed is not registered."""
+	data = json.load(sys.stdin)
+	if data.get("tool_name") != "Agent":
+		return
+	inp = data.get("tool_input") or {}
+	if inp.get("subagent_type") in AGENT_HOOK_EXEMPT:
+		return
+	prompt = inp.get("prompt") or ""
+	r_named, r_any = _status_res()
+	m = r_named.search(prompt) or r_any.search(prompt)
+	if not m:
+		return
+	status = m.group(1)
+	if os.path.isabs(status) and status.startswith(REPO + "/"):
+		status = os.path.relpath(status, REPO)
+	resp = data.get("tool_response")
+	if isinstance(resp, dict) and str(resp.get("status", "")).lower() in ("completed", "complete", "done"):
+		return
+	job = os.path.splitext(os.path.basename(status))[0]
+	me = session_pid()
+	agent_add(session_owner_name(me), job, (inp.get("description") or job)[:120], status, agent_id=_find_agent_id(resp), me=me,
+	          by="agent-hook", quiet=True)
+	if os.environ.get("MASTER_NO_CAFFEINE") != "1":
+		try:
+			caffeine(60, quiet=True)
+		except Exception:
+			pass
+
+
+Q_REF = re.compile(r"\bQ\d+\b")
+
+
+def _last_assistant_text(path, nbytes=262144):
+	"""Text of the last assistant message with text in a Claude Code transcript (.jsonl); reads only the file's tail."""
+	with open(path, "rb") as f:
+		f.seek(0, 2)
+		size = f.tell()
+		f.seek(max(0, size - nbytes))
+		lines = f.read().decode("utf-8", "replace").splitlines()
+	for line in reversed(lines):
+		try:
+			e = json.loads(line)
+		except Exception:
+			continue
+		if e.get("type") != "assistant":
+			continue
+		content = (e.get("message") or {}).get("content")
+		if isinstance(content, str):
+			return content
+		texts = [c.get("text", "") for c in content or [] if isinstance(c, dict) and c.get("type") == "text"]
+		if any(t.strip() for t in texts):
+			return "\n".join(texts)
+	return ""
+
+
+def asks_unnumbered_question(text):
+	"""True when the text has a question line (outside code blocks / quotes) and no Q<n> anywhere."""
+	if not text or Q_REF.search(text):
+		return False
+	fence = False
+	for line in text.splitlines():
+		s = line.strip()
+		if s.startswith("```"):
+			fence = not fence
+			continue
+		if fence or s.startswith(">") or len(s) < 8:
+			continue
+		if s.rstrip("*_`) ").endswith("?"):
+			return True
+	return False
+
+
+def stop_hook():
+	"""Stop hook: the last assistant text asks the user something without a Q<n> -> systemMessage reminder (the open-questions rule)."""
+	data = json.load(sys.stdin)
+	if data.get("stop_hook_active"):
+		return
+	path = data.get("transcript_path")
+	if not path or not os.path.exists(os.path.expanduser(path)):
+		return
+	if asks_unnumbered_question(_last_assistant_text(os.path.expanduser(path))):
+		print(json.dumps({"systemMessage": "q-add before asking (the last message asks the user a question without a "
+		                                   "Q<n> number: master.py q-add --title T \"question\", then name it by number)"}))
+
+
 # per-project settings of the v5 tooling region below; override in .claude/session-master.json under "tooling" (see INSTRUCTIONS.md)
 TOOLING = {
 	"busy": [],	# processes that mean "a demo/dev server/long run is open": [{"exe": "java", "regex": "...", "game": true}, {"exe": "bash|sh", "arg": 1, "regex": "run-demos[.]sh$"}]
 	"template": "templates/brief-template.md",
 	"status_dir": "docs/agent-status",
 	"questions_file": "docs/open-questions.md",
+	"tasks_file": "docs/open-tasks.md",
+	"skip_dirs": [],	# top-level folders never looked into (procs "recent:", handover-age), e.g. ["backup", "assets"]
 	"pitfalls": [
+		"PITFALL: source edits go through the Edit tool (keeps line endings and exact bytes); scripted rewrites (python/sed) only for byte-safe data files: an inline rewrite once cut a wrong brace -> hundreds of compile errors.",
 		"PITFALL: never wait for a process with `pgrep -f PATTERN` inside a `bash -c`/zsh command line: the waiting shell matches itself. Wait on a PID, or ask the master for `master.py after-demo`.",
 		"Never open a visible window or demo; only the master shows things to the user.",
 		"Never build into the shared output folder; only into your own.",
@@ -516,7 +926,7 @@ TOOLING = {
 TOOLING.update(CONFIG.get("tooling", {}))
 
 
-# ==== session tooling v5 (GENERIC region; copied from the AOF project) ====
+# ==== session tooling v5 (GENERIC region; generic region of the session-master kit) ====
 # after-demo queue, open-questions file, brief skeleton. Per-project settings come from the dict TOOLING defined above this region.
 STATE_DIR = os.path.dirname(PROCS)
 AFTER_Q = os.path.join(STATE_DIR, "after-demo-queue.json")
@@ -680,7 +1090,9 @@ def after_demo_clear():
 Q_HEAD = ("# Open questions for the user\n\n"
           "Numbered; each entry: question, board + marker coordinates, date asked, status. Master: after every closed demo re-ask the next one\n"
           "(`master.py q-list` shows ASK NEXT = least recently asked), then `q-asked N`; when the user answers: `q-answer N \"answer\"`\n"
-          "(moves it to Answered). New: `q-add --board B --where \"x,y\" --title T \"question\"`. Edit by hand is fine; keep the `### Q<n> | title` headers.\n")
+          "(moves it to Answered). New: `q-add --board B --where \"x,y\" --title T \"question\"`. Edit by hand is fine; keep the `### Q<n> | title` headers.\n"
+          "EVERY unanswered user question lives here with its Q number (user 2026-12-03): q-add BEFORE asking (chat, demo,\n"
+          "review README, agent QUESTIONS), name it by number, q-answer when answered. Each entry self-contained: what, where, options, review path.\n")
 
 
 def q_path():
@@ -698,7 +1110,19 @@ def q_load():
 	return head.rstrip("\n") + "\n", split(open_txt), split(ans_txt)
 
 
+def master_only_write(what):
+	"""Questions/tasks files are written only by the master session (user 2026-12-07). Fails open like the hook."""
+	try:
+		owner = master_blocks(session_pid())
+	except Exception:
+		owner = None
+	if owner:
+		sys.exit(f"BLOCKED (master lock): {what} is written only by the master session. Master is {owner}: "
+		         f"`master.py post --from YOU \"...\"` + SendMessage it instead.")
+
+
 def q_save(head, opn, ans):
+	master_only_write(os.path.relpath(q_path(), REPO))
 	with open(q_path(), "w", newline="") as f:
 		f.write(head + "\n## Open\n\n" + "\n".join(opn) + "\n## Answered\n\n" + "\n".join(ans))
 
@@ -774,6 +1198,85 @@ def q_answer(n, text, date=None):
 	ans.append(e)
 	q_save(head, opn, ans)
 	print(f"Q{n} answered {d} and moved to Answered")
+
+
+# ---- open-tasks file (user 2026-12-07: numbered tasks file in the repo, master-only, like the questions file) ----
+T_HEAD = ("# Open tasks\n\n"
+          "Numbered T<n>; written ONLY by the master session (hook + master.py). The master copies the user's TODO items in (`t-add`),\n"
+          "marks progress (`t-status N \"doing: ...\"`) and closes them (`t-done N \"result\"`, moves to Done). Agents report to the master,\n"
+          "never edit this file. `master.py t-list [--all] [--full]`. Each entry self-contained: what, source, status, where the work is.\n")
+
+
+def t_path():
+	return os.environ.get("MASTER_TASKS_FILE") or os.path.join(REPO, TOOLING.get("tasks_file", "docs/open-tasks.md"))
+
+
+def t_load():
+	try:
+		text = open(t_path(), newline="").read()
+	except FileNotFoundError:
+		text = T_HEAD
+	head, _, rest = text.partition("\n## Open\n")
+	open_txt, _, done_txt = rest.partition("\n## Done\n")
+	split = lambda t: [x.strip("\n") + "\n" for x in re.split(r"(?m)^(?=### T\d+ )", t) if x.startswith("### T")]
+	return head.rstrip("\n") + "\n", split(open_txt), split(done_txt)
+
+
+def t_save(head, opn, done):
+	master_only_write(os.path.relpath(t_path(), REPO))
+	with open(t_path(), "w", newline="") as f:
+		f.write(head + "\n## Open\n\n" + "\n".join(opn) + "\n## Done\n\n" + "\n".join(done))
+
+
+def t_num(e):
+	return int(re.match(r"### T(\d+) ", e).group(1))
+
+
+def t_find(n, opn):
+	for e in opn:
+		if t_num(e) == n:
+			return e
+	sys.exit(f"T{n} is not open (see t-list)")
+
+
+def t_add(task, title, source="user", added=None):
+	head, opn, done = t_load()
+	n = max([t_num(e) for e in opn + done] + [0]) + 1
+	d = added or time.strftime("%Y-%m-%d")
+	opn.append(f"### T{n} | {title}\n- Added: {d}\n- Source: {source}\n- Task: {task}\n- Status: open ({d})\n")
+	t_save(head, opn, done)
+	print(f"added T{n}: {title}")
+
+
+def t_list(show_all=False, full=False):
+	head, opn, done = t_load()
+	if not opn:
+		print("no open tasks")
+	for e in sorted(opn, key=t_num):
+		print(e if full else f"T{t_num(e)} [{q_field(e, 'Status')}] {q_title(e)} | {q_field(e, 'Task')[:110]}")
+	if show_all:
+		for e in done:
+			print(f"T{t_num(e)} DONE {q_title(e)} -> {q_field(e, 'Result')[:110]}")
+
+
+def t_status(n, text):
+	head, opn, done = t_load()
+	e = t_find(n, opn)
+	d = time.strftime("%Y-%m-%d")
+	opn[opn.index(e)] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: {text} ({d})", e)
+	t_save(head, opn, done)
+	print(f"T{n}: {text}")
+
+
+def t_done(n, text, date=None):
+	head, opn, done = t_load()
+	e = t_find(n, opn)
+	d = date or time.strftime("%Y-%m-%d")
+	opn.remove(e)
+	e = re.sub(r"(?m)^- Status: .*$", f"- Status: done {d}", e).rstrip("\n") + f"\n- Result: {text}\n"
+	done.append(e)
+	t_save(head, opn, done)
+	print(f"T{n} done {d} and moved to Done")
 
 
 # ---- brief skeleton (user 2026-12-02: briefs written from the template by a script) ----
@@ -899,9 +1402,14 @@ def tooling_main(cmd, args):
 	elif cmd == "after-demo-clear":
 		after_demo_clear()
 	elif cmd == "q-add":
-		kw = {k: _opt(args, "--" + k) for k in ("board", "where", "title", "asked")}
-		if not args:
-			sys.exit('usage: master.py q-add [--board B] [--where "x,y"] [--title T] [--asked YYYY-MM-DD] "question"')
+		usage = ('usage: master.py q-add --title "short title" [--board B] [--where "x,y"] [--asked YYYY-MM-DD] "question"\n'
+		         '(--title is required since 2026-12-03; nothing was added)')
+		try:
+			kw = {k: _opt(args, "--" + k) for k in ("board", "where", "title", "asked")}
+		except IndexError:
+			sys.exit(usage)
+		if not args or not kw.get("title") or args[0].startswith("-"):
+			sys.exit(usage)
 		q_add(" ".join(args), **{k: v for k, v in kw.items() if v})
 	elif cmd == "q-list":
 		q_list("--all" in args, "--full" in args)
@@ -910,6 +1418,39 @@ def tooling_main(cmd, args):
 	elif cmd == "q-answer" and len(args) >= 2:
 		date = _opt(args, "--date")
 		q_answer(int(args[0]), " ".join(args[1:]), date)
+	elif cmd == "t-add":
+		usage = 'usage: master.py t-add --title "short title" [--source S] [--added YYYY-MM-DD] "task"'
+		try:
+			title, source, added = _opt(args, "--title"), _opt(args, "--source", "user"), _opt(args, "--added")
+		except IndexError:
+			sys.exit(usage)
+		if not args or not title or args[0].startswith("-"):
+			sys.exit(usage)
+		t_add(" ".join(args), title, source, added)
+	elif cmd == "t-list":
+		t_list("--all" in args, "--full" in args)
+	elif cmd == "t-status" and len(args) >= 2:
+		t_status(int(args[0]), " ".join(args[1:]))
+	elif cmd == "t-done" and len(args) >= 2:
+		date = _opt(args, "--date")
+		t_done(int(args[0]), " ".join(args[1:]), date)
+	elif cmd == "status-all":
+		status_all()
+	elif cmd == "handover-age":
+		a = handover_age()
+		if not a:
+			print("no handover file")
+		else:
+			handover_stale_line(always=True)
+	elif cmd == "archive" and args:
+		before = _opt(args, "--orphaned-before")
+		archive(tuple(args), before)
+	elif cmd in ("agent-hook", "stop-hook"):	# hooks: fail open, always exit 0
+		try:
+			agent_hook() if cmd == "agent-hook" else stop_hook()
+		except Exception:
+			pass
+		sys.exit(0)
 	elif cmd == "brief" and args:
 		job = args.pop(0)
 		brief(job, _opt(args, "--model", "top"), _opt(args, "--board"))

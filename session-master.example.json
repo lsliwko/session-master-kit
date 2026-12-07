@@ -1,5 +1,5 @@
 {
-  "protected_files": ["docs/handover.md"],
+  "protected_files": ["docs/handover.md", "docs/open-questions.md", "docs/open-tasks.md"],
   "master_only_commands": ["tools/build\\.sh", "tools/deploy\\.sh", "npm run (dev|start)"],
   "private_marker": "BUILD_DIR=",
   "hard_rules_file": "docs/hard-rules.md",
@@ -10,6 +10,7 @@
     "busy": [{"exe": "node", "regex": "dev-server[.]js"}],
     "template": "templates/brief-template.md",
     "status_dir": "docs/agent-status",
-    "questions_file": "docs/open-questions.md"
+    "questions_file": "docs/open-questions.md",
+    "tasks_file": "docs/open-tasks.md"
   }
 }

@@ -1,8 +1,16 @@
-# Session-master kit v6: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
+# Session-master kit v8: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
 
 **Why:** long sessions get expensive. Start a NEW session whenever context gets big (~200k tokens), but leave the old one open until its
 background agents finish. Without rules, two sessions then act at once: duplicated work, clashing builds, two rewrites of the handover,
 lost reports. This kit makes the newest session the **master** and turns older ones into "finish your own work, report, go idle".
+
+**v8 (2026-12-07)** keeps the user's open work in the repo next to the questions: a numbered TASKS file (`T<n>`, `t-add` / `t-list` /
+`t-status` / `t-done`), and makes the questions + tasks files master-only (hook + master.py itself). See "v8 changes".
+
+**v7 (2026-12-03)** closes the gaps found in a long master session: finished agents left RUNNING, quiet status files, questions asked
+without a number, a stale handover, briefs written from memory. Agents end their status file with `STATUS: DONE`; a hook registers every
+agent the master starts; `status-all`, `archive`, `handover-age`; `q-add` needs `--title`; a Stop hook reminds about unnumbered questions.
+See "v7 changes" (with the upgrade steps from v6).
 
 **v5 (2026-12-02)** adds small tools that remove recurring manual work: an **after-demo queue** (`master.py after-demo "cmd"`: one detached
 watcher runs queued commands when the open demo/process is gone), an **open-questions file** (`docs/open-questions.md` + `q-add/q-list/q-asked/q-answer`),
@@ -16,7 +24,7 @@ numbers before pictures, short HOW TOs, a fixed 6-line report and a token ledger
 with verbatim user words, acceptance commands and JUDGEMENT CALLS, master re-checks, a reviewer agent for risky jobs and an optional
 install gate. Why: sub-agents sometimes missed absolute rules buried in long docs, and checks passed while the result was still wrong.
 
-Tested with Claude Code on macOS (IntelliJ plugin + CLI), 2026-12-01/02. Needs python3, zsh, ps, lsof. Cross-session messages need Claude
+Tested with Claude Code on macOS (IntelliJ plugin + CLI), 2026-12-01..07. Needs python3, zsh, ps, lsof. Cross-session messages need Claude
 Code's `ListAgents` / `SendMessage` (sessions on the same machine).
 
 **Terms from the first project:** the kit grew out of a project whose work items were image "boards" addressed by x,y coordinates. `--board` (in `q-add` and `brief`) is simply an optional label for the work area a question or job is about, and `--where` its location; use them for any named area (a module, a page, a file and line) or leave them out. In the `busy` rules, `"game": true` marks a real running app the user is looking at, as opposed to a script that launches one.
@@ -59,8 +67,14 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
 | `proc-wait [PID ...]` | master | blocks until a registered process ends or an agent's session dies; run it with Bash `run_in_background` so the harness wakes the master |
 | `after-demo [--pid N] [--from NAME] "COMMAND"` | master | queue a command that runs when the open demo (a process matching the config `tooling.busy` rules) is gone for 2 polls, or when PID N ends; queue order kept; ONE detached watcher (registered with `proc-add`, no time limit, ends when the queue is empty; log `after-demo.log` in the state dir). Matching is done in Python on parsed `ps` output, never with a `pgrep -f` pattern inside a shell command line (the waiting shell matches itself: deadlock) |
 | `after-demo-list` / `after-demo-clear` / `demo-open [--any]` | master | show the queue + watcher / empty it / exit 0 when a `game: true` busy rule matches (`--any`: any busy rule) |
-| `q-add [--board B --where "x,y" --title T --asked D] "QUESTION"`, `q-list [--all\|--full]`, `q-asked N`, `q-answer N "ANSWER" [--date D]` | master | `docs/open-questions.md`: numbered entries (asked / last asked, board, where = coordinates, question, status), Open + Answered sections. `q-list` ends with `ASK NEXT` = least recently asked; re-ask it after every closed demo, `q-asked N`; when answered `q-answer` moves it to Answered |
+| `q-add --title T [--board B --where "x,y" --asked D] "QUESTION"` (v7: `--title` required), `q-list [--all\|--full]`, `q-asked N`, `q-answer N "ANSWER" [--date D]` | master | `docs/open-questions.md`: numbered entries (asked / last asked, board, where = coordinates, question, status), Open + Answered sections. `q-list` ends with `ASK NEXT` = least recently asked; re-ask it after every closed demo, `q-asked N`; when answered `q-answer` moves it to Answered |
 | `brief JOB [--model M] [--board B]` | master | prints the brief template filled: hard-rules line, status file, own-cache path, earlier status files of the job/board, pitfalls from config, 6-line report; the master then fills in the user's words, goal, checks, out of scope |
+| `status-all` (v7) | master | one line per not-done agent: name, RUNNING/QUIET/ORPHANED, status-file age, last `STATUS:` line or last log line |
+| `archive AGENT...` / `archive --orphaned-before YYYY-MM-DD` (v7) | master | hide old/orphaned agents from procs/status-all/proc-wait/claim; kept with an `archived` stamp, `procs --all` shows them; `job` also matches `job-YYYYMMDD` |
+| `handover-age` (v7) | master | minutes since the handover (first `protected_files` entry) changed + tracked/untracked files changed after it (`git status`, read-only); `claim`/`procs` print `HANDOVER STALE` when > 25 files or > 3 h |
+| `agent-hook` / `stop-hook` (v7) | settings.json | PostToolUse on `Agent`: auto `agent-add`; Stop: reminder when the last message asks an unnumbered question. Both fail open |
+| `t-add --title T [--source S] "TASK"` (v8) | master | new numbered task `T<n>` in the tasks file (`tooling.tasks_file`, default `docs/open-tasks.md`; env `MASTER_TASKS_FILE`) |
+| `t-list [--all] [--full]` / `t-status N "doing: ..."` / `t-done N "RESULT" [--date D]` (v8) | master | open tasks with status; update status; close (moves to `## Done` with the result) |
 | `hook` | settings.json | blocks non-masters from writing protected files and from master-only commands; fails open when no master is alive |
 
 `tools/session-master/session-procs.sh SESSION_PID [JOB ...]`: child processes of a session (minus its MCP servers) and detached processes
@@ -149,10 +163,63 @@ Measured in the first project: 10 agents in one morning = 1.7M tokens, ~170k eac
 - **Board/expensive agents:** the top model keeps the decisions; repeated measuring loops (verify scripts, seam/lint checks after every tweak, contact
   sheets) go to a sonnet helper that reports numbers only (also in `templates/brief-template.md`).
 
+## v8 changes (2026-12-07)
+- **Tasks file** (`docs/open-tasks.md`, numbered `### T<n> | title`, sections `## Open` / `## Done`; fields Added, Source, Task, Status,
+  Result). The user keeps writing free notes (e.g. a TODO.md); the master copies each item in with `t-add`, keeps `Status` current
+  (`t-status N "doing: ... / blocked: ..."`) and closes it with `t-done N "result"`. Handover "Next steps" can then just name T-numbers.
+- **Master-only questions + tasks:** default `protected_files` = handover, questions file, tasks file (the PreToolUse `hook` blocks
+  Edit/Write and writing Bash commands on them in non-master sessions), and `q-add/q-asked/q-answer/t-add/t-status/t-done` exit with
+  "BLOCKED (master lock)" when run from a non-master session (fails open: no lock / dead master = allowed). Non-masters `post` to the
+  master instead. Limit: sub-agents run inside the master's own process, so the lock cannot tell them from the master: the brief says
+  "agents never edit the questions/tasks files".
+
+### Upgrade from v7
+1. Replace `tools/session-master/master.py` with the v8 file (state files unchanged).
+2. Config: add `"docs/open-questions.md", "docs/open-tasks.md"` to `protected_files` (only if you set the key; the default has them) and
+   optionally `"tasks_file"` under `tooling`.
+3. Create the tasks file with the first `t-add` (it writes the header), copy your open TODO items in.
+4. Brief template / hard rules: "agents never edit the questions or tasks files; report to the master".
+
+## v7 changes (2026-12-03)
+- **`STATUS: DONE`:** every agent ends its status file with the line `STATUS: DONE` (or `STATUS: FAILED <why>`) as the LAST line (brief
+  template). `procs`, `proc-wait` and `status-all` then mark it done ("DONE (status file)") as if `agent-done` ran; `agent-done --tokens`
+  is still needed for the token ledger. Before v7, finished agents stayed RUNNING/QUIET until someone ran agent-done.
+- **Auto-register (PostToolUse hook on `Agent`, `master.py agent-hook`):** when a brief names `<status_dir>/<job>.md`, the hook runs
+  `agent-add` (name `<job>`, owner = the session's name from the master lock, else `session-pid-N`, agent id from the tool response when
+  it carries one). Agents without a status file in the brief are not registered. `agent-add` is idempotent (same name, same agent id, or
+  same not-done status file = one entry), so a manual `agent-add` after the hook does not duplicate; `agent-done` accepts the agent id.
+  The hook always exits 0 (never blocks the tool call). The Agent tool's response shape is not documented: the id is searched under
+  `agentId`/`agent_id`/... keys; check `procs` after the first agent start in a new Claude Code version.
+- **`procs` shows `recent:`** for each RUNNING agent: the newest 3 files changed since it was registered, under `tools/<job>/` and among
+  the repo files named in its status file (mtime only; `tooling.skip_dirs` never walked). A quiet status file with fresh files = working.
+- **`status-all`**, **`archive`**, **`handover-age`**: see the command table. Brief template asks for one dated log line per milestone.
+- **Questions:** `q-add` refuses a call without `--title` (and `--help`): before v7 such a call turned the flag/first words into a broken
+  title. Stop hook `master.py stop-hook`: if the last assistant message has a line ending in "?" (outside code blocks/quotes) and no `Q<n>`
+  anywhere, it prints a `systemMessage` "q-add before asking". Shown to the user; it does not block. Reads only the transcript's tail.
+- **Edit-tool pitfall** in the brief template and in the default `tooling.pitfalls`: source edits through the Edit tool, scripted
+  rewrites only for byte-safe data files.
+- **Privacy pitfall worth adding to your hard rules:** on the user's own devices (phones, consoles, VMs) grep for the one thing needed,
+  never dump user files (a `strings` of a config file once printed the user's whole game library).
+
+### Upgrade from v6
+1. Replace `tools/session-master/master.py` and `tools/session-master/build-stale.py` with the v7 files (state files in the state dir stay
+   compatible: new registry fields `agent_id`, `archived`, `done_by` are optional).
+2. Merge into `.claude/settings.json` (keep your existing hooks; validate with `jq -e . .claude/settings.json` - a broken file silently
+   disables every hook):
+   `"PostToolUse": [{"matcher": "Agent", "hooks": [{"type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/tools/session-master/master.py\" agent-hook", "timeout": 10}]}]`
+   and `"Stop": [{"hooks": [{"type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/tools/session-master/master.py\" stop-hook", "timeout": 5}]}]`
+   (full example `settings.hooks.example.json`). Sessions started before the change may not run the new hooks.
+3. Brief template: copy the new status-file lines (milestone log, `STATUS: DONE`) and the Edit-tool PITFALL from
+   `templates/brief-template.md` into your project's template; then `master.py brief JOB` prints them.
+4. Optional config: `tooling.skip_dirs` (folders never looked into). Scripts that call `q-add` without `--title` must add one.
+5. Tell agents: last line `STATUS: DONE`. Old orphaned agents: `master.py archive --orphaned-before <date>`.
+
 ## Session start (paste into the start skill / handover instructions)
 - `python3 -I tools/session-master/master.py claim <this session's name>` (name: ListAgents "This session is ..."), then `inbox`/`ack`,
   `procs` + `proc-wait` in the background, then message the busy older sessions that you are master (rules above).
-- Read `docs/hard-rules.md` whole. Brief every agent from `templates/brief-template.md`; check `Hard rules read:` in its status file.
+- `master.py t-list` (open tasks) and `q-list` (open questions).
+- `master.py status-all` (one line per running agent); `HANDOVER STALE` in claim/procs = rewrite the handover.
+- Read `docs/hard-rules.md` whole. Brief every agent with `master.py brief JOB` (from `templates/brief-template.md`), then edit it; check `Hard rules read:` in its status file.
 
 ## Known limits
 - Rules are followed by the models; the hook enforces only protected files (by Edit/Write path or a write-looking Bash command mentioning

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Is the compiled build older than its sources? (generic; AOF: tools/demo-build.sh wraps it for the demo scripts)
+"""Is the compiled build older than its sources? (generic; wrap it in the demo scripts)
 
-  python3 -I build-stale.py --src DIR [--src DIR ...] --out DIR [--ext .java,.kt] [--stamp .build-stamp] [--skip bin,AOF-BAK] [--list N]
+  python3 -I build-stale.py --src DIR [--src DIR ...] --out DIR [--ext .java,.kt] [--stamp .build-stamp] [--skip bin,backup] [--list N]
 
 Build time = mtime of OUT/<stamp> (the build script touches it when a build finished), else the newest file under OUT.
 Prints one line and exits 0 = FRESH, 1 = STALE (a source file is newer than the build, or OUT is missing/empty). Reads timestamps only.
