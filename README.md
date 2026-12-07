@@ -4,6 +4,12 @@ Coordination for many Claude Code sessions and sub-agents working on one project
 
 **Version 8.** Python 3 and zsh. Tested with Claude Code on macOS (CLI and the IntelliJ plugin).
 
+## Quick install
+
+Ask your agent: "Install the session-master kit from https://github.com/lsliwko/session-master-kit."
+
+The agent follows "Install into a project" in `INSTRUCTIONS.md`: it copies the tools and templates, merges the hooks into `.claude/settings.json` and pastes the rules into your `AGENTS.md` or `CLAUDE.md`.
+
 ## Why
 
 Long Claude Code sessions get expensive, so it pays to start a new session once the context grows large. But the old session usually still has background agents running. Without rules, two sessions then act at once. Work is duplicated, builds clash, the handover file is rewritten twice and reports go missing.
