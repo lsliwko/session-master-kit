@@ -17,16 +17,20 @@ import json, os, re, sys
 PROJECT = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
 CONFIG = {}
 try:
-	with open(os.path.join(PROJECT, ".claude", "session-master.json")) as f:
+	with open(os.path.join(PROJECT, ".claude", "session-master.json"), encoding="utf-8") as f:
 		CONFIG = json.load(f)
 except Exception:
 	pass
 DIRS = [d for d in CONFIG.get("gate_dirs", []) if d]
 INSTALL = CONFIG.get("gate_install_command", "tools/install.py")
 FLAG = os.path.expanduser(os.environ.get("WRITE_GATE_FLAG") or CONFIG.get("gate_flag") or
-	os.path.join("~/.cache/claude-master", os.path.basename(PROJECT.rstrip("/")), "install-gate.on"))
+	os.path.join("~/.cache/claude-master", os.path.basename(PROJECT.rstrip("/\\")), "install-gate.on"))
 WRITE_RE = re.compile(r"(^|[;&|\s])(cp|mv|rsync|tee|ln|install|dd)\s|>>?|open\([^)]*['\"][wa]")
 
+try:
+	sys.stdin.reconfigure(encoding="utf-8")
+except Exception:
+	pass
 try:
 	data = json.load(sys.stdin)
 except Exception:

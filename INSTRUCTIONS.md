@@ -1,8 +1,11 @@
-# Session-master kit v8: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
+# Session-master kit v9: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
 
 **Why:** long sessions get expensive. Start a NEW session whenever context gets big (~200k tokens), but leave the old one open until its
 background agents finish. Without rules, two sessions then act at once: duplicated work, clashing builds, two rewrites of the handover,
 lost reports. This kit makes the newest session the **master** and turns older ones into "finish your own work, report, go idle".
+
+**v9 (2026-12-07)** makes the kit OS-independent: macOS, Linux and Windows, Python 3.8+ standard library only (no zsh, `lsof`, `psutil`).
+All OS differences are in the "PLATFORM HELPERS" section of `master.py`; `session-procs.sh` became `session-procs.py`. See "v9 changes".
 
 **v8 (2026-12-07)** keeps the user's open work in the repo next to the questions: a numbered TASKS file (`T<n>`, `t-add` / `t-list` /
 `t-status` / `t-done`), and makes the questions + tasks files master-only (hook + master.py itself). See "v8 changes".
@@ -29,13 +32,13 @@ numbers before pictures, short HOW TOs, a fixed 6-line report and a token ledger
 with verbatim user words, acceptance commands and JUDGEMENT CALLS, master re-checks, a reviewer agent for risky jobs and an optional
 install gate. Why: sub-agents sometimes missed absolute rules buried in long docs, and checks passed while the result was still wrong.
 
-Tested with Claude Code on macOS (IntelliJ plugin + CLI), 2026-12-01..07. Needs python3, zsh, ps, lsof. Cross-session messages need Claude
+Developed with Claude Code on macOS (IntelliJ plugin + CLI), 2026-12-01..07; Linux and Windows paths tested by `test-kit-v9.sh` (Docker) and `test-kit-v9-windows.py`. Needs Python 3.8+ only. Cross-session messages need Claude
 Code's `ListAgents` / `SendMessage` (sessions on the same machine).
 
 **Terms from the first project:** the kit grew out of a project whose work items were image "boards" addressed by x,y coordinates. `--board` (in `q-add` and `brief`) is simply an optional label for the work area a question or job is about, and `--where` its location; use them for any named area (a module, a page, a file and line) or leave them out. In the `busy` rules, `"game": true` marks a real running app the user is looking at, as opposed to a script that launches one.
 
 ## Install into a project
-1. Copy `tools/session-master/` into the project (`master.py`, `session-procs.sh`, `agent-brief-hook.py`, `write-gate-hook.py`) and
+1. Copy `tools/session-master/` into the project (`master.py`, `session-procs.py`, `session-procs.sh`, `agent-brief-hook.py`, `write-gate-hook.py`) and
    `templates/` (copy `templates/hard-rules.md` to `docs/hard-rules.md` and fill it in; keep `brief-template.md` where briefs can find it,
    e.g. `templates/` or `tools/session-master/`).
 2. Optional config `.claude/session-master.json` (copy `session-master.example.json`):
@@ -82,9 +85,8 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
 | `t-list [--all] [--full]` / `t-status N "doing: ..."` / `t-done N "RESULT" [--date D]` (v8) | master | open tasks with status; update status; close (moves to `## Done` with the result) |
 | `hook` | settings.json | blocks non-masters from writing protected files and from master-only commands; fails open when no master is alive |
 
-`tools/session-master/session-procs.sh SESSION_PID [JOB ...]`: child processes of a session (minus its MCP servers) and detached processes
-(parent 1) of the project; exit 0 = nothing left. SESSION_PID = the `claude` process (in a session's own Bash: `$PPID`; in a cross-session
-message: the number in `/tmp/cc-socks/<PID>.sock`). It skips its own process chain, so a session can check itself.
+`python3 -I tools/session-master/session-procs.py SESSION_PID [JOB ...]` (or the `session-procs.sh` wrapper): child processes of a session (minus its MCP servers) and detached processes
+(parent 1; Windows: parent gone) of the project; exit 0 = nothing left, 1 = something left, 2 = usage. SESSION_PID = the `claude` process (in a session's own Bash: `$PPID`; or the PID shown for the session in `ListAgents`/`master.py status`). It skips its own process chain, so a session can check itself.
 
 ## Rules for AGENTS.md / CLAUDE.md (paste and adapt)
 - **Master session.** The session that ran the session-start routine last is the master: it runs `master.py claim <its name>`. Only the
@@ -103,10 +105,10 @@ message: the number in `/tmp/cc-socks/<PID>.sock`). It skips its own process cha
   outlive its session is started detached (`nohup ... &`, own log file); sub-agents live inside their session's process and cannot move:
   an ORPHANED agent is restarted by the master as a fresh agent from its status file. Agents write results to status files, not only chat.
 - **"SAFE TO CLOSE THIS TAB"**: an old session tells the user exactly this ONLY when (1) all its agents finished and wrote status files,
-  (2) `session-procs.sh $PPID` exits 0 (registered DETACHED processes are allowed: the master owns them), (3) its summary with EVERY open
+  (2) `session-procs.py $PPID` exits 0 (registered DETACHED processes are allowed: the master owns them), (3) its summary with EVERY open
   user question went to the master (post + SendMessage), (4) nothing waits for a user answer. After that it never asks the user anything.
   Closing a busy tab did NOT stop the session in the IntelliJ plugin (tested), but the user waits for this line anyway.
-- **Closing old sessions (master):** after the summary AND an idle notice: `session-procs.sh <PID>` exit 0 -> archive the session
+- **Closing old sessions (master):** after the summary AND an idle notice: `session-procs.py <PID>` exit 0 -> archive the session
   (session-manager `archive_session`; it marks only, the process stays idle at no token cost). Anything left -> wait or ask; never kill
   another session's work.
 - **Master change while old sessions are busy:** before the user opens the next session, the master writes every received summary and open
@@ -168,6 +170,27 @@ Measured in the first project: 10 agents in one morning = 1.7M tokens, ~170k eac
 - **Board/expensive agents:** the top model keeps the decisions; repeated measuring loops (verify scripts, seam/lint checks after every tweak, contact
   sheets) go to a sonnet helper that reports numbers only (also in `templates/brief-template.md`).
 
+## v9 changes (2026-12-07)
+- **One platform section.** `master.py` "PLATFORM HELPERS": `lock_ex/lock_try/lock_un` (`fcntl.flock` | `msvcrt.locking` on one byte of the
+  guard file), `proc_rows/proc_row/ps/alive/proc_start_time/proc_cwd/is_detached/terminate`, `is_claude_cmd`, `detach_kwargs`, `run_shell`,
+  `keepawake_argv`. Process data: macOS `ps -axo pid=,ppid=,etime=,lstart=,command=`; Linux `/proc` (works without `ps`, e.g. slim
+  containers); Windows ONE PowerShell `Get-CimInstance Win32_Process` call returning JSON, cached for ~1 s.
+- **Session detection:** nearest ancestor whose command is `claude` / `claude.exe` (quoted paths with spaces handled) or `node`/`bun`
+  running a claude-code script. Fallback: `$CLAUDE_SESSION_PID` (a live PID) when a shell was started outside the session.
+- **`session-procs.py`** (same output and exit codes as the zsh script); `session-procs.sh` is a 2-line wrapper.
+- **`master.py platform-check`**: self-test of locks, process table, own process, cwd; exit 0 = OK. Run it first on a new machine.
+- **`settings.hooks.windows.example.json`**: `python` instead of `python3`.
+- Text files and stdin/stdout are UTF-8 on every OS. The guard file is opened `a+` (not `w`) so Windows byte-range locking never truncates it.
+- Queued `after-demo` commands run through `$MASTER_SHELL -c` if set, else `bash` (POSIX) / `cmd.exe` via `shell=True` (Windows).
+
+### Upgrade from v8
+1. Replace `tools/session-master/` with the v9 folder (adds `session-procs.py`; `master.py` and the hook scripts are drop-in; state files and
+   the config are unchanged and keep working). Delete nothing: `session-procs.sh` still works.
+2. Windows only: use `settings.hooks.windows.example.json` (or replace `python3` by `python` / `py -3` in your hook commands) and run
+   `python -I tools/session-master/master.py platform-check`.
+3. Replace `session-procs.sh` with `session-procs.py` in the project's rules text. Registries written on another OS are not shared: a
+   registered PID's start-time token differs per OS (ps text / Linux ticks / Windows epoch), so a copied `procs.json` shows its entries ended.
+
 ## v8 changes (2026-12-07)
 - **Tasks file** (`docs/open-tasks.md`, numbered `### T<n> | title`, sections `## Open` / `## Done`; fields Added, Source, Task, Status,
   Result). The user keeps writing free notes (e.g. a TODO.md); the master copies each item in with `t-add`, keeps `Status` current
@@ -227,6 +250,20 @@ Measured in the first project: 10 agents in one morning = 1.7M tokens, ~170k eac
 - Read `docs/hard-rules.md` whole. Brief every agent with `master.py brief JOB` (from `templates/brief-template.md`), then edit it; check `Hard rules read:` in its status file.
 
 ## Known limits
+- **macOS:** all features. Working folders of other processes come from `lsof` (needs it on PATH; it ships with macOS).
+- **Linux:** all features; process data from `/proc` (no `ps` needed). Keep-awake needs `systemd-inhibit` on PATH (not in slim containers:
+  then it is a no-op). A zombie counts as ended.
+- **Windows:** PowerShell (`powershell`, else `pwsh`) must be available; the process table costs one call (~0.5-1 s, cached 1 s), so loops
+  such as `proc-wait` and the after-demo watcher are a bit slower. A process's working folder cannot be read cheaply: session election
+  then matches the project path in the `claude` command line, and finds nothing if the path is not there (election fails open; use
+  `claim NAME` explicitly, or set `CLAUDE_SESSION_PID`). `session-procs.py` matches DETACHED processes by command line only (no environment
+  text). Queued commands run through `cmd.exe` unless `MASTER_SHELL` points to a bash (a `bash` on PATH is NOT used by default: it may be the WSL
+  stub). Hook commands run in the shell Claude Code uses on Windows: `$CLAUDE_PROJECT_DIR` works in Git Bash; for PowerShell write
+  `$env:CLAUDE_PROJECT_DIR`, for cmd `%CLAUDE_PROJECT_DIR%`. Use `python` or `py -3` (there is often no `python3`). Keep-awake starts a Python
+  child that holds `ES_SYSTEM_REQUIRED|ES_DISPLAY_REQUIRED` for the period; `os.kill(pid, SIGTERM)` ends it (TerminateProcess).
+  Tested for real on Windows 11 (ARM VM, Python 3.12.8): `python test-kit-v9-windows.py session-master-kit-v9.zip --real` = ALL PASS.
+  (v9 fix found there: a state folder that does not exist yet made `caffeine` fail; JSON writes now create it.)
+- A process is "the same one" when PID and start-time token match (PIDs get reused); the token format differs per OS.
 - Rules are followed by the models; the hook enforces only protected files (by Edit/Write path or a write-looking Bash command mentioning
   them) and master-only commands. An unusual write command can slip through.
 - Sessions are identified by their `claude` process PID; election picks the youngest `claude` process whose working folder is in the
@@ -238,8 +275,9 @@ Measured in the first project: 10 agents in one morning = 1.7M tokens, ~170k eac
 
 
 ## Caffeine (v6)
-The master keeps the Mac awake while work is going on: `master.py caffeine [MINUTES|stop|status]` starts ONE detached
-`caffeinate -dimsu -t` (macOS only, no-op elsewhere; state in the kit's state dir `caffeine.json`). Every action command
+The master keeps the machine awake while work is going on: `master.py caffeine [MINUTES|stop|status]` starts ONE detached
+keep-awake process (macOS `caffeinate -dimsu -t`; Linux `systemd-inhibit --what=idle:sleep sleep N`; Windows a Python child calling
+`SetThreadExecutionState`; no-op where none is available; state in the kit's state dir `caffeine.json`). Every action command
 (claim, agent-add, proc-add, after-demo, brief, proc-wait, post) renews it to one hour from now, so the Mac stays awake for an hour
 after the last action and then may sleep again. `MASTER_NO_CAFFEINE=1` turns the auto-renew off (tests).
 Agents running hidden test windows also keep the display awake for the length of one run (`caffeinate -d -u -t SECONDS`): a sleeping

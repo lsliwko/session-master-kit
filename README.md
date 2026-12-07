@@ -2,7 +2,7 @@
 
 Coordination for many Claude Code sessions and sub-agents working on one project: one master session, older sessions that finish their own work and stand down, sub-agents that follow the project's rules, and fewer tokens spent.
 
-**Version 8.** Python 3 and zsh. Tested with Claude Code on macOS (CLI and the IntelliJ plugin).
+**Version 9.** Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts.
 
 ## Quick install
 
@@ -22,7 +22,7 @@ This kit makes the newest session the **master**. Older sessions finish their ow
 - **Master lock and election.** The newest session claims the master lock. If no master is alive, the youngest live session in the project is elected.
 - **Durable inbox.** Older sessions post their reports and questions to a file-backed inbox as well as by message, so nothing is lost when a session closes.
 - **Process and agent registry.** Long-running processes and sub-agents are registered by PID plus start time, so the master can see which are running, finished, orphaned (their owner session died) or quiet (no status update for over an hour). Reused PIDs are detected.
-- **Safe close.** `session-procs.sh` lists what a session still has running, so it only reports "safe to close this tab" when nothing is left.
+- **Safe close.** `session-procs.py` lists what a session still has running, so it only reports "safe to close this tab" when nothing is left.
 - **Finished agents are noticed.** Agents end their status file with `STATUS: DONE`; a hook registers every agent the master starts, and `status-all` gives one line per running agent.
 
 **Rules that are enforced**
@@ -46,19 +46,20 @@ This kit makes the newest session the **master**. Older sessions finish their ow
 - **Stale handover warning.** `handover-age` (also shown by `claim` and `procs`) says when the handover is older than the work done since.
 - **Brief generator.** `master.py brief JOB` fills in the brief template with the rules, status file and known pitfalls.
 - **Build staleness check.** `build-stale.py` reports whether sources are newer than the last build, so a demo never shows an old build.
-- **Keep-awake (macOS).** The Mac stays awake for an hour after the master's last action.
+- **Keep-awake.** The machine stays awake for an hour after the master's last action (macOS `caffeinate`, Linux `systemd-inhibit`, Windows `SetThreadExecutionState`; skipped where no tool exists).
 
 ## Requirements
 
 - Claude Code with hooks, and `ListAgents` / `SendMessage` for messages between sessions on the same machine.
-- Python 3, zsh, `ps`, `lsof`.
-- macOS for the keep-awake feature (`caffeinate`). It is skipped elsewhere.
+- Python 3.8 or newer, standard library only. macOS, Linux or Windows 10/11 (Windows uses PowerShell, which ships with it). `zsh`, `lsof` and `psutil` are not needed.
+- Keep-awake needs `caffeinate` (macOS), `systemd-inhibit` (Linux) or nothing extra (Windows); it is skipped where unavailable.
+- Windows: use `python` (or `py -3`) instead of `python3` in commands, and `settings.hooks.windows.example.json` for the hooks. See `INSTRUCTIONS.md` "Known limits".
 
 ## Install
 
 1. Copy `tools/session-master/` into your project. Copy `templates/hard-rules.md` to `docs/hard-rules.md` and fill in your project's rules. Keep `templates/brief-template.md` where briefs can find it.
 2. Optionally copy `session-master.example.json` to `.claude/session-master.json` and set protected files, master-only commands, the hard-rules file and the install gate.
-3. Merge the hooks from `settings.hooks.example.json` into `.claude/settings.json`. Sessions that are already running may not pick up new hooks until restarted.
+3. Merge the hooks from `settings.hooks.example.json` (Windows: `settings.hooks.windows.example.json`) into `.claude/settings.json`. Sessions that are already running may not pick up new hooks until restarted.
 4. Paste the rules from `INSTRUCTIONS.md` into your project's `AGENTS.md` or `CLAUDE.md`, and the session-start lines into your start routine.
 
 State is kept in `~/.cache/claude-master/<project folder name>/`. Set `CLAUDE_MASTER_DIR` to change it.
@@ -95,15 +96,17 @@ python3 -I tools/session-master/master.py tokens --days 7
 | `tools/session-master/agent-brief-hook.py` | Blocks sub-agents whose brief omits the hard-rules file |
 | `tools/session-master/write-gate-hook.py` | Optional install gate for important output folders |
 | `tools/session-master/build-stale.py` | Reports whether a build is older than its sources |
-| `tools/session-master/session-procs.sh` | Lists what a session still has running |
+| `tools/session-master/session-procs.py` | Lists what a session still has running (`session-procs.sh` is a thin wrapper) |
 | `templates/hard-rules.md` | Template for the project's short list of absolute rules |
 | `templates/brief-template.md` | Template for sub-agent briefs and the six-line report |
 | `session-master.example.json` | Example configuration |
 | `settings.hooks.example.json` | Example hook settings for `.claude/settings.json` |
+| `settings.hooks.windows.example.json` | The same with `python` instead of `python3` |
 
 ## Known limits
 
 - Rules are followed by the models. The hooks enforce only protected files, master-only commands, the hard-rules line in briefs and the optional install gate. An unusual write command can slip past them.
 - Sessions are identified by their `claude` process. Election picks the youngest live session whose working folder is in the project, including one-off sessions.
 - Archiving a session doesn't end its process. The user closes the tab.
+- Windows: a process's working folder cannot be read cheaply, so session election matches the project path in the `claude` command line and may find no session (the lock then fails open). More per-OS limits in `INSTRUCTIONS.md`.
 - The brief hook only checks that the hard-rules file is named in the brief. The status-file line and the master's own checks catch agents that skip reading it.

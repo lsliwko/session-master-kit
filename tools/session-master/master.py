@@ -34,6 +34,8 @@ python3 -I tools/session-master/master.py archive AGENT... | archive --orphaned-
 python3 -I tools/session-master/master.py handover-age # minutes since the handover changed + files changed after it (HANDOVER STALE)
 python3 -I tools/session-master/master.py agent-hook   # PostToolUse hook on the Agent tool: auto agent-add (fails open)
 python3 -I tools/session-master/master.py stop-hook    # Stop hook: question to the user without a Q<n> -> reminder (fails open)
+python3 -I tools/session-master/master.py platform-check   # v9: self-test of the OS helpers (locks, process table, keep-awake); exit 0 = OK
+Works on macOS, Linux and Windows (Python 3.8+, stdlib only); all OS differences are in the PLATFORM HELPERS section below.
 Agents finish by writing `STATUS: DONE` (or `STATUS: FAILED <why>`) as the LAST line of their status file: procs/proc-wait/status-all
 then mark them done ("DONE (status file)") like agent-done.
 
@@ -43,14 +45,315 @@ Master-only (blocked for other sessions while the master's process lives):
   - Bash commands matching "master_only_commands" of the project config (unless they contain "private_marker")
 Fails open: no lock, dead master, unreadable lock or any hook error -> allowed.
 """
-import fcntl
 import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
+
+# ======================================================================================================================
+# PLATFORM HELPERS (v9): every difference between macOS, Linux and Windows lives in this section. Python 3 stdlib only.
+#   locks:     lock_ex / lock_try / lock_un          (fcntl.flock | msvcrt.locking)
+#   processes: proc_rows / proc_row / ps / alive / proc_start_time / proc_cwd / is_detached / terminate
+#              (macOS: `ps`; Linux: /proc; Windows: ONE PowerShell Get-CimInstance Win32_Process call, cached ~1 s)
+#   spawn:     detach_kwargs / run_shell / keepawake_argv
+# ======================================================================================================================
+PLATFORM = sys.platform  # tests monkeypatch this ("win32", "linux", "darwin")
+
+
+def is_windows():
+	return PLATFORM.startswith("win")
+
+
+for _s in (sys.stdin, sys.stdout, sys.stderr):  # hook JSON and output are UTF-8 on every OS (Windows default is cp1252)
+	try:
+		_s.reconfigure(encoding="utf-8", errors="replace")
+	except Exception:
+		pass
+
+if is_windows():  # text files are UTF-8 on every OS: shadow the builtin open() in this module only
+	import builtins as _builtins
+
+	def open(file, mode="r", buffering=-1, encoding=None, errors=None, newline=None, **k):
+		return _builtins.open(file, mode, buffering, None if "b" in mode else (encoding or "utf-8"), errors, newline, **k)
+
+
+def lock_ex(f):
+	"""Exclusive lock on the open file F (blocks). Windows: one byte at offset 0 via msvcrt.locking, polled."""
+	if is_windows():
+		import msvcrt
+		while True:
+			try:
+				f.seek(0)
+				msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+				return
+			except OSError:
+				time.sleep(0.05)
+	else:
+		import fcntl
+		fcntl.flock(f, fcntl.LOCK_EX)
+
+
+def lock_try(f):
+	"""Non-blocking exclusive lock: True = got it, False = somebody else holds it."""
+	if is_windows():
+		import msvcrt
+		try:
+			f.seek(0)
+			msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+			return True
+		except OSError:
+			return False
+	import fcntl
+	try:
+		fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+		return True
+	except OSError:
+		return False
+
+
+def lock_un(f):
+	if is_windows():
+		import msvcrt
+		try:
+			f.seek(0)
+			msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+		except OSError:
+			pass
+	else:
+		import fcntl
+		fcntl.flock(f, fcntl.LOCK_UN)
+
+
+_PS_RE = re.compile(r"^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s+(.*)$")
+_WIN_PS_SCRIPT = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8;$ErrorActionPreference='SilentlyContinue';"
+                  "Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{p=[int]$_.ProcessId;pp=[int]$_.ParentProcessId;"
+                  "c=$(if($_.CommandLine){$_.CommandLine}else{$_.Name});"
+                  "s=$(if($_.CreationDate){([DateTimeOffset]$_.CreationDate).ToUnixTimeSeconds()}else{0})} } | ConvertTo-Json -Compress")
+_WIN_CACHE = [0.0, []]
+
+
+def etime_seconds(s):
+	days, _, rest = s.strip().rpartition("-")
+	parts = [int(x) for x in rest.split(":")]
+	while len(parts) < 3:
+		parts.insert(0, 0)
+	return (int(days) if days else 0) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
+
+
+def _rows_ps(pid=None):
+	"""macOS (and Linux without /proc): rows from `ps`. Row = {pid, ppid, cmd, start (ps lstart text), age (seconds)}."""
+	args = ["ps", "-o", "pid=,ppid=,etime=,lstart=,command=", "-p", str(pid)] if pid else ["ps", "-axo", "pid=,ppid=,etime=,lstart=,command="]
+	try:
+		out = subprocess.run(args, capture_output=True, text=True, timeout=15).stdout
+	except Exception:
+		return []
+	rows = []
+	for line in out.splitlines():
+		m = _PS_RE.match(line)
+		if m:
+			try:
+				age = etime_seconds(m.group(3))
+			except Exception:
+				age = 0
+			rows.append({"pid": int(m.group(1)), "ppid": int(m.group(2)), "cmd": m.group(5).strip(), "start": m.group(4), "age": age})
+	return rows
+
+
+def _row_proc(pid, hz=None, up=None):
+	"""Linux: one row from /proc/PID (None = gone or zombie)."""
+	try:
+		with open("/proc/%d/stat" % pid, "rb") as f:
+			s = f.read().decode("utf-8", "replace")
+		with open("/proc/%d/cmdline" % pid, "rb") as f:
+			raw = f.read().decode("utf-8", "replace")
+	except OSError:
+		return None
+	rest = s[s.rfind(")") + 2:].split()
+	if len(rest) < 20 or rest[0] == "Z":
+		return None
+	hz = hz or os.sysconf("SC_CLK_TCK")
+	if up is None:
+		try:
+			with open("/proc/uptime") as f:
+				up = float(f.read().split()[0])
+		except Exception:
+			up = 0.0
+	cmd = raw.replace("\0", " ").strip() or "[" + s[s.find("(") + 1:s.rfind(")")] + "]"
+	return {"pid": pid, "ppid": int(rest[1]), "cmd": cmd, "start": rest[19], "age": max(0, int(up - int(rest[19]) / float(hz)))}
+
+
+def _rows_win():
+	"""Windows: one PowerShell call, cached ~1 s per invocation."""
+	if time.time() - _WIN_CACHE[0] < 1.0 and _WIN_CACHE[1]:
+		return _WIN_CACHE[1]
+	rows = []
+	for exe in ("powershell", "pwsh"):
+		try:
+			out = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-Command", _WIN_PS_SCRIPT], capture_output=True, timeout=60).stdout
+			data = json.loads(out.decode("utf-8", "replace").strip() or "[]")
+		except Exception:
+			continue
+		if isinstance(data, dict):
+			data = [data]
+		now = time.time()
+		for d in data:
+			rows.append({"pid": int(d["p"]), "ppid": int(d["pp"]), "cmd": str(d.get("c") or ""), "start": str(d.get("s", 0)),
+			             "age": max(0, int(now - float(d.get("s") or now)))})
+		break
+	_WIN_CACHE[0], _WIN_CACHE[1] = time.time(), rows
+	return rows
+
+
+def _has_proc():
+	return PLATFORM.startswith("linux") and os.path.isdir("/proc/self")
+
+
+def proc_rows():
+	"""All processes: list of {pid, ppid, cmd, start, age}."""
+	if is_windows():
+		return _rows_win()
+	if _has_proc():
+		try:
+			with open("/proc/uptime") as f:
+				up = float(f.read().split()[0])
+		except Exception:
+			up = 0.0
+		hz = os.sysconf("SC_CLK_TCK")
+		rows = (_row_proc(int(n), hz, up) for n in os.listdir("/proc") if n.isdigit())
+		return [r for r in rows if r]
+	return _rows_ps()
+
+
+def proc_row(pid):
+	try:
+		pid = int(pid)
+	except Exception:
+		return None
+	if is_windows():
+		return next((r for r in _rows_win() if r["pid"] == pid), None)
+	if _has_proc():
+		return _row_proc(pid)
+	rows = _rows_ps(pid)
+	return rows[0] if rows else None
+
+
+def ps(pid):
+	"""(ppid, command) of a live process, else None."""
+	r = proc_row(pid)
+	return (r["ppid"], r["cmd"]) if r else None
+
+
+def alive(pid):
+	return bool(pid) and proc_row(pid) is not None
+
+
+def proc_start_time(pid):
+	"""Identity token of a process incarnation (PIDs are reused): ps lstart text (macOS), /proc start ticks (Linux), epoch seconds (Windows)."""
+	r = proc_row(pid)
+	return r["start"] if r else ""
+
+
+def is_detached(pid):
+	"""Parent is init (POSIX) or gone (Windows)."""
+	r = proc_row(pid)
+	if not r:
+		return False
+	if is_windows():
+		return not any(x["pid"] == r["ppid"] for x in _rows_win())
+	return r["ppid"] == 1
+
+
+def proc_cwd(pid):
+	"""Working directory of a process; None when unknown (Windows has no cheap way)."""
+	if is_windows():
+		return None
+	if _has_proc():
+		try:
+			return os.readlink("/proc/%d/cwd" % int(pid))
+		except OSError:
+			return None
+	try:
+		out = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True, text=True, timeout=10).stdout
+	except Exception:
+		return None
+	return next((l[1:] for l in out.splitlines() if l.startswith("n")), None)
+
+
+def terminate(pid):
+	"""SIGTERM (POSIX) / TerminateProcess (Windows, via os.kill)."""
+	import signal
+	os.kill(int(pid), signal.SIGTERM)
+
+
+def cmd_tokens(cmd):
+	"""Command line -> tokens. Windows: quote-aware (paths with spaces); POSIX: plain split."""
+	if is_windows():
+		return [t.strip('"') for t in re.findall(r'"[^"]*"|\S+', cmd)]
+	return cmd.split()
+
+
+def exe_name(cmd):
+	"""Executable name of a command line (basename; Windows: lower case without .exe)."""
+	toks = cmd_tokens(cmd)
+	if not toks:
+		return ""
+	if not is_windows():
+		return os.path.basename(toks[0])
+	n = re.split(r"[\\/]", toks[0])[-1].lower()
+	return n[:-4] if n.endswith(".exe") else n
+
+
+def is_claude_cmd(cmd):
+	"""The claude CLI: executable `claude` (claude.exe on Windows), or node/bun running a claude-code script."""
+	n = exe_name(cmd)
+	if n == "claude":
+		return True
+	if n in ("node", "bun"):
+		return any(re.search(r"claude-code|[\\/]claude[\\/.]|[\\/]claude$", t) for t in cmd_tokens(cmd)[1:4])
+	return False
+
+
+def detach_kwargs():
+	"""Popen kwargs that detach the child from this process/terminal."""
+	if is_windows():
+		return {"creationflags": 0x00000008 | 0x00000200 | 0x08000000}  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+	return {"start_new_session": True}
+
+
+def run_shell(cmd, cwd, out):
+	"""Run a queued command line, output into file OUT; returns the exit code. $MASTER_SHELL (path to bash) wins; else bash/sh on POSIX,
+	cmd.exe (shell=True) on Windows."""
+	kw = dict(cwd=cwd, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+	sh = os.environ.get("MASTER_SHELL")
+	if sh:
+		return subprocess.run([sh, "-c", cmd], **kw).returncode
+	if is_windows():
+		return subprocess.run(cmd, shell=True, **kw).returncode
+	return subprocess.run([shutil.which("bash") or "/bin/sh", "-c", cmd], **kw).returncode
+
+
+KEEPAWAKE_MARKER = "master-keep-awake"
+_WIN_AWAKE = ("import ctypes,time;ctypes.windll.kernel32.SetThreadExecutionState(0x80000000|0x1|0x2);time.sleep(%d)  # " + KEEPAWAKE_MARKER)
+
+
+def keepawake_argv(seconds):
+	"""Command that keeps the machine awake for SECONDS, or None when this OS has no tool (then keep-awake is a no-op)."""
+	if is_windows():
+		return [sys.executable, "-I", "-c", _WIN_AWAKE % seconds]
+	if shutil.which("caffeinate"):
+		return ["caffeinate", "-dimsu", "-t", str(seconds)]
+	if shutil.which("systemd-inhibit") and shutil.which("sleep"):
+		return ["systemd-inhibit", "--what=idle:sleep", "--who=session-master", "--why=agents working", "sleep", str(seconds)]
+	return None
+
+
+def keepawake_alive(pid):
+	r = proc_row(pid) if pid else None
+	return bool(r) and any(k in r["cmd"] for k in ("caffeinate", "systemd-inhibit", KEEPAWAKE_MARKER))
 
 def find_project():
 	p = os.environ.get("CLAUDE_PROJECT_DIR")
@@ -82,36 +385,22 @@ PRIVATE_MARKER = CONFIG.get("private_marker", "")
 WRITE_HINT = re.compile(r">|sed\s+-i|open\([^)]*['\"][wa]|\.write|tee\s|cp\s|mv\s|python3?\s+-\s*<<")
 
 
-def ps(pid):
-	try:
-		out = subprocess.run(["ps", "-o", "ppid=,command=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout.strip()
-	except Exception:
-		return None
-	if not out:
-		return None
-	ppid, _, cmd = out.partition(" ")
-	return int(ppid), cmd.strip()
-
-
-def alive(pid):
-	return pid and ps(pid) is not None
-
-
 def session_pid(start=None):
-	"""Nearest ancestor whose command is the claude CLI."""
+	"""Nearest ancestor whose command is the claude CLI (Windows: claude.exe, or node running claude-code). Fallback when none is found:
+	$CLAUDE_SESSION_PID (a live pid), for shells started outside the session."""
 	pid = start or os.getppid()
 	for _ in range(30):
 		info = ps(pid)
 		if not info:
-			return None
+			break
 		ppid, cmd = info
-		exe = os.path.basename(cmd.split()[0]) if cmd else ""
-		if exe == "claude":
+		if is_claude_cmd(cmd):
 			return pid
 		if pid <= 1:
-			return None
+			break
 		pid = ppid
-	return None
+	env = os.environ.get("CLAUDE_SESSION_PID", "")
+	return int(env) if env.isdigit() and alive(int(env)) else None
 
 
 def read_lock():
@@ -135,8 +424,8 @@ def claim(name):
 	if not me:
 		sys.exit("cannot find this session's claude process")
 	os.makedirs(os.path.dirname(LOCK), exist_ok=True)
-	with open(GUARD, "w") as g:
-		fcntl.flock(g, fcntl.LOCK_EX)
+	with open(GUARD, "a+") as g:
+		lock_ex(g)
 		old = read_lock() or {}
 		prev = [p for p in old.get("previous", []) if alive(p.get("pid"))]
 		if old.get("pid") and old.get("pid") != me and alive(old["pid"]):
@@ -145,7 +434,7 @@ def claim(name):
 		write_lock({"name": name, "pid": me, "since": time.strftime("%Y-%m-%d %H:%M:%S"), "previous": prev})
 	print(f"MASTER = {name} (pid {me})")
 	for p in prev:
-		print(f"older session still alive: {p['name']} pid {p['pid']} -> tell it you are master; close it via tools/session-procs.sh {p['pid']}")
+		print(f"older session still alive: {p['name']} pid {p['pid']} -> tell it you are master; close it via session-procs.py {p['pid']}")
 	posts, cur = read_inbox()
 	if len(posts) > cur:
 		print(f"INBOX: {len(posts) - cur} unread post(s) from older sessions -> master.py inbox")
@@ -173,13 +462,6 @@ def write_procs(procs):
 	os.replace(tmp, PROCS)
 
 
-def proc_start_time(pid):
-	try:
-		return subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout.strip()
-	except Exception:
-		return ""
-
-
 def proc_alive(e):
 	# same PID AND same start time (PIDs are reused)
 	return alive(e["pid"]) and proc_start_time(e["pid"]) == e.get("lstart")
@@ -189,13 +471,13 @@ def proc_add(owner, pid, what, log=None, status=None):
 	if not alive(pid):
 		sys.exit(f"pid {pid} is not running")
 	os.makedirs(os.path.dirname(PROCS), exist_ok=True)
-	with open(GUARD, "w") as g:
-		fcntl.flock(g, fcntl.LOCK_EX)
+	with open(GUARD, "a+") as g:
+		lock_ex(g)
 		procs = [e for e in read_procs() if e["pid"] != pid or not proc_alive(e)]
 		cmd = (ps(pid) or (0, ""))[1]
 		procs.append({"pid": pid, "lstart": proc_start_time(pid), "owner": owner, "what": what, "cmd": cmd[:200],
 		              "log": os.path.abspath(log) if log else None, "status": status, "added": time.strftime("%Y-%m-%d %H:%M:%S"),
-		              "detached": (ps(pid) or (0,))[0] == 1})
+		              "detached": is_detached(pid)})
 		write_procs(procs)
 	print(f"registered pid {pid} for {owner}: {what}")
 
@@ -219,8 +501,8 @@ def _norm_status(p):
 def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False):
 	me = me or session_pid()
 	os.makedirs(os.path.dirname(PROCS), exist_ok=True)
-	with open(GUARD, "w") as g:
-		fcntl.flock(g, fcntl.LOCK_EX)
+	with open(GUARD, "a+") as g:
+		lock_ex(g)
 		old = read_procs()
 		prev = [e for e in old if _same_agent(e, name, status, agent_id)]
 		procs = [e for e in old if not _same_agent(e, name, status, agent_id)]
@@ -247,8 +529,8 @@ def agent_done(name, tokens=None, model=None, kind=None):
 		with open(LEDGER, "a") as f:
 			f.write(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "agent": name, "tokens": int(tokens),
 			                    "model": model or "?", "kind": kind or "?"}) + "\n")
-	with open(GUARD, "w") as g:
-		fcntl.flock(g, fcntl.LOCK_EX)
+	with open(GUARD, "a+") as g:
+		lock_ex(g)
 		procs = read_procs()
 		for e in procs:
 			if e.get("kind") == "agent" and (e.get("agent") == name or e.get("agent_id") == name) and not e.get("ended"):
@@ -340,8 +622,8 @@ def sync_status_done():
 	if not cand:
 		return []
 	newly = []
-	with open(GUARD, "w") as g:
-		fcntl.flock(g, fcntl.LOCK_EX)
+	with open(GUARD, "a+") as g:
+		lock_ex(g)
 		procs = read_procs()
 		for e in procs:
 			if e.get("kind") == "agent" and not e.get("done") and not e.get("archived"):
@@ -411,8 +693,8 @@ def _ago(t):
 
 def adopt(master):
 	"""Master takes over every live registered process; prints them."""
-	with open(GUARD, "w") as g:
-		fcntl.flock(g, fcntl.LOCK_EX)
+	with open(GUARD, "a+") as g:
+		lock_ex(g)
 		procs = read_procs()
 		live = []
 		for e in procs:
@@ -507,8 +789,8 @@ def archive(names=(), before=None):
 	stamp = time.strftime("%Y-%m-%d %H:%M:%S")
 	done = []
 	matched = set()
-	with open(GUARD, "w") as g:
-		fcntl.flock(g, fcntl.LOCK_EX)
+	with open(GUARD, "a+") as g:
+		lock_ex(g)
 		procs = read_procs()
 		for e in procs:
 			if e.get("kind") != "agent" or e.get("archived"):
@@ -601,8 +883,8 @@ def proc_wait(pids):
 		if pids and not watch:
 			ended = [{"pid": p, "what": "(unregistered)", "owner": "?"} for p in pids if not alive(p)]
 		if ended or not watch:
-			with open(GUARD, "w") as g:
-				fcntl.flock(g, fcntl.LOCK_EX)
+			with open(GUARD, "a+") as g:
+				lock_ex(g)
 				cur = read_procs()
 				for e in cur:
 					if e.get("kind") == "agent":
@@ -646,8 +928,8 @@ def read_inbox():
 def post(sender, text):
 	os.makedirs(os.path.dirname(INBOX), exist_ok=True)
 	entry = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "from": sender, "pid": session_pid(), "text": text}
-	with open(GUARD, "w") as g:
-		fcntl.flock(g, fcntl.LOCK_EX)
+	with open(GUARD, "a+") as g:
+		lock_ex(g)
 		with open(INBOX, "a") as f:
 			f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 		n = sum(1 for _ in open(INBOX))
@@ -689,26 +971,21 @@ def status():
 REPO = PROJECT
 
 
-def etime_seconds(s):
-	days, _, rest = s.strip().rpartition("-")
-	parts = [int(x) for x in rest.split(":")]
-	while len(parts) < 3:
-		parts.insert(0, 0)
-	return (int(days) if days else 0) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
+def _under(path, root):
+	a, b = os.path.normcase(os.path.normpath(path)), os.path.normcase(os.path.normpath(root))
+	return a == b or a.startswith(b.rstrip("/\\") + os.sep) or a.startswith(b.rstrip("/\\") + "/")
 
 
 def repo_sessions():
-	"""Live claude processes working in this repo: [(age_seconds, pid)], youngest first."""
-	out = subprocess.run(["ps", "-axo", "pid=,etime=,command="], capture_output=True, text=True, timeout=10).stdout
+	"""Live claude processes working in this repo: [(age_seconds, pid)], youngest first. Working directory: lsof (macOS), /proc (Linux);
+	Windows has none -> the repo path must appear in the command line (known limit)."""
 	found = []
-	for line in out.splitlines():
-		f = line.split(None, 2)
-		if len(f) < 3 or os.path.basename(f[2].split()[0]) != "claude":
+	for r in proc_rows():
+		if not is_claude_cmd(r["cmd"]):
 			continue
-		cwd = subprocess.run(["lsof", "-a", "-p", f[0], "-d", "cwd", "-Fn"], capture_output=True, text=True, timeout=10).stdout
-		cwd = next((l[1:] for l in cwd.splitlines() if l.startswith("n")), "")
-		if cwd == REPO or cwd.startswith(REPO + "/"):
-			found.append((etime_seconds(f[1]), int(f[0])))
+		cwd = proc_cwd(r["pid"])
+		if (cwd and _under(cwd, REPO)) or (cwd is None and os.path.normcase(REPO) in os.path.normcase(r["cmd"])):
+			found.append((r["age"], r["pid"]))
 	return sorted(found)
 
 
@@ -718,8 +995,8 @@ def live_lock():
 	if lock and alive(lock.get("pid")):
 		return lock
 	os.makedirs(os.path.dirname(LOCK), exist_ok=True)
-	with open(GUARD, "w") as g:
-		fcntl.flock(g, fcntl.LOCK_EX)
+	with open(GUARD, "a+") as g:
+		lock_ex(g)
 		lock = read_lock()
 		if lock and alive(lock.get("pid")):
 			return lock
@@ -757,7 +1034,7 @@ def hook():
 	reason = None
 	if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
 		path = inp.get("file_path", "") or inp.get("notebook_path", "")
-		if any(path.endswith(p) for p in PROTECTED_FILES):
+		if any(path.replace("\\", "/").endswith(p) for p in PROTECTED_FILES):	# Windows paths use backslashes
 			reason = f"{path} is written only by the master session"
 	elif tool == "Bash":
 		cmd = inp.get("command", "")
@@ -834,8 +1111,8 @@ def agent_hook():
 	if not m:
 		return
 	status = m.group(1)
-	if os.path.isabs(status) and status.startswith(REPO + "/"):
-		status = os.path.relpath(status, REPO)
+	if os.path.isabs(status) and _under(status, REPO):
+		status = os.path.relpath(status, REPO).replace("\\", "/")
 	resp = data.get("tool_response")
 	if isinstance(resp, dict) and str(resp.get("status", "")).lower() in ("completed", "complete", "done"):
 		return
@@ -946,6 +1223,7 @@ def _read_json(path, default):
 
 def _write_json(path, data):
 	tmp = path + ".tmp"
+	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
 	with open(tmp, "w") as f:
 		json.dump(data, f, indent=1)
 	os.replace(tmp, path)
@@ -957,21 +1235,22 @@ BUSY_RULES = json.loads(os.environ["AFTER_DEMO_BUSY"]) if os.environ.get("AFTER_
 def busy_matches(games_only=False):
 	"""Live processes that mean 'a demo is open' (TOOLING['busy']: {exe, regex, arg?}). Matched HERE on parsed `ps` output, never by a
 	pgrep pattern inside a shell command line: such a pattern matches the waiting shell itself (PITFALL 2026-12-02, deadlock)."""
-	out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=10).stdout
 	found = []
-	for line in out.splitlines():
-		f = line.strip().split(None, 1)
-		if len(f) < 2 or int(f[0]) == os.getpid():
+	flags = re.IGNORECASE if is_windows() else 0
+	for r in proc_rows():
+		if r["pid"] == os.getpid() or not r["cmd"]:
 			continue
-		toks = f[1].split()
-		exe = os.path.basename(toks[0])
+		toks = cmd_tokens(r["cmd"])
+		if not toks:
+			continue
+		exe = exe_name(r["cmd"])
 		for b in BUSY_RULES:
-			if (games_only and not b.get("game")) or not re.fullmatch(b.get("exe", ".*"), exe):
+			if (games_only and not b.get("game")) or not re.fullmatch(b.get("exe", ".*"), exe, flags):
 				continue
 			arg = b.get("arg")
 			text = " ".join(toks[1:]) if arg is None else (toks[arg] if len(toks) > arg else "")
 			if re.search(b["regex"], text):
-				found.append((int(f[0]), f[1][:110]))
+				found.append((r["pid"], r["cmd"][:110]))
 				break
 	return found
 
@@ -984,10 +1263,9 @@ def _log(msg):
 def _watcher_running():
 	fd = open(AFTER_WATCH_LOCK, "a+")
 	try:
-		fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-		fcntl.flock(fd, fcntl.LOCK_UN)
-		return False
-	except OSError:
+		if lock_try(fd):
+			lock_un(fd)
+			return False
 		return True
 	finally:
 		fd.close()
@@ -997,8 +1275,8 @@ def after_demo_add(cmd, pid=None, owner="master"):
 	os.makedirs(STATE_DIR, exist_ok=True)
 	if pid is not None and not alive(pid):
 		sys.exit(f"pid {pid} is not running")
-	with open(GUARD, "w") as g:
-		fcntl.flock(g, fcntl.LOCK_EX)
+	with open(GUARD, "a+") as g:
+		lock_ex(g)
 		q = _read_json(AFTER_Q, [])
 		try:
 			seq = int(open(AFTER_SEQ).read().strip() or 0) + 1
@@ -1011,7 +1289,7 @@ def after_demo_add(cmd, pid=None, owner="master"):
 		pos = len(q)
 	spawned = None
 	if not _watcher_running():
-		spawned = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "after-demo-watch"], start_new_session=True,
+		spawned = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "after-demo-watch"], **detach_kwargs(),
 		                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
 		time.sleep(0.5)
 		try:
@@ -1028,20 +1306,18 @@ def after_demo_watch():
 	poll = float(os.environ.get("AFTER_DEMO_POLL", "3"))
 	wfd = open(AFTER_WATCH_LOCK, "a+")
 	for _ in range(10):
-		try:
-			fcntl.flock(wfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+		if lock_try(wfd):
 			break
-		except OSError:
-			time.sleep(0.3)
+		time.sleep(0.3)
 	else:
 		return
 	_log(f"watcher pid {os.getpid()} started")
 	while True:
-		with open(GUARD, "w") as g:
-			fcntl.flock(g, fcntl.LOCK_EX)
+		with open(GUARD, "a+") as g:
+			lock_ex(g)
 			q = _read_json(AFTER_Q, [])
 			if not q:
-				fcntl.flock(wfd, fcntl.LOCK_UN)	# released under the guard: an add that comes later starts a new watcher
+				lock_un(wfd)	# released under the guard: an add that comes later starts a new watcher
 				wfd.close()
 				_log("queue empty, watcher ends")
 				return
@@ -1057,10 +1333,10 @@ def after_demo_watch():
 		_log(f"#{e['id']} start: {e['cmd']}")
 		cwd = e["cwd"] if os.path.isdir(e.get("cwd", "")) else REPO
 		with open(AFTER_LOG, "a") as lf:
-			rc = subprocess.run(["/bin/bash", "-c", e["cmd"]], cwd=cwd, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
+			rc = run_shell(e["cmd"], cwd, lf)
 		_log(f"#{e['id']} finished rc={rc}")
-		with open(GUARD, "w") as g:
-			fcntl.flock(g, fcntl.LOCK_EX)
+		with open(GUARD, "a+") as g:
+			lock_ex(g)
 			q = [x for x in _read_json(AFTER_Q, []) if x["id"] != e["id"]]
 			_write_json(AFTER_Q, q)
 			with open(AFTER_DONE, "a") as f:
@@ -1079,8 +1355,8 @@ def after_demo_list():
 
 
 def after_demo_clear():
-	with open(GUARD, "w") as g:
-		fcntl.flock(g, fcntl.LOCK_EX)
+	with open(GUARD, "a+") as g:
+		lock_ex(g)
 		n = len(_read_json(AFTER_Q, []))
 		_write_json(AFTER_Q, [])
 	print(f"cleared {n} queued command(s) (a command already running continues)")
@@ -1329,26 +1605,21 @@ CAFFEINE_ACTIONS = ("claim", "agent-add", "proc-add", "after-demo", "brief", "pr
 
 
 def caffeine(minutes=60, quiet=False):
-	"""(Re)start ONE detached `caffeinate -dimsu -t` owned by the master for MINUTES from now (0 = stop). macOS only; no-op elsewhere.
-	Never shortens a longer caffeinate the master already holds."""
-	import shutil
-	import subprocess
-	if not shutil.which("caffeinate"):
+	"""(Re)start ONE detached keep-awake process owned by the master for MINUTES from now (0 = stop). macOS: `caffeinate -dimsu`;
+	Linux: `systemd-inhibit --what=idle:sleep sleep`; Windows: a Python child calling SetThreadExecutionState; no tool = no-op.
+	Never shortens a longer keep-awake the master already holds."""
+	argv = keepawake_argv(max(1, int(minutes * 60)))
+	if not argv:
 		return
 	st = _read_json(CAFFEINE, {})
 	pid, until = st.get("pid"), st.get("until", 0)
-	alive = False
-	if pid:
-		try:
-			alive = "caffeinate" in subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True).stdout
-		except Exception:
-			alive = False
+	running = keepawake_alive(pid)
 	want = time.time() + minutes * 60
-	if minutes and alive and until >= want - 120:	# already covers the next MINUTES (2 min slack: no restart on every call)
+	if minutes and running and until >= want - 120:	# already covers the next MINUTES (2 min slack: no restart on every call)
 		return
-	if alive:
+	if running:
 		try:
-			os.kill(pid, 15)
+			terminate(pid)
 		except Exception:
 			pass
 	if not minutes:
@@ -1356,11 +1627,10 @@ def caffeine(minutes=60, quiet=False):
 		if not quiet:
 			print("caffeine: stopped")
 		return
-	p = subprocess.Popen(["caffeinate", "-dimsu", "-t", str(int(minutes * 60))], start_new_session=True,
-		stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+	p = subprocess.Popen(argv, **detach_kwargs(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 	_write_json(CAFFEINE, {"pid": p.pid, "until": want})
 	if not quiet:
-		print(f"caffeine: Mac kept awake until {time.strftime('%H:%M', time.localtime(want))} (pid {p.pid})")
+		print(f"caffeine: machine kept awake until {time.strftime('%H:%M', time.localtime(want))} (pid {p.pid})")
 
 
 def caffeine_status():
@@ -1371,6 +1641,47 @@ def caffeine_status():
 		print("caffeine: off")
 
 
+def platform_check():
+	"""`master.py platform-check`: exercises the OS helpers (lock, process table, own process, parent chain, keep-awake command).
+	Prints one line each; returns 0 when everything works."""
+	import tempfile
+	bad = 0
+
+	def line(ok, what):
+		nonlocal bad
+		bad += 0 if ok else 1
+		print(("OK   " if ok else "FAIL ") + what)
+
+	print(f"platform {PLATFORM}, python {sys.version.split()[0]}, state dir {STATE}")
+	with tempfile.TemporaryDirectory() as d:
+		p = os.path.join(d, "x.lock")
+		f1, f2 = open(p, "a+"), open(p, "a+")
+		lock_ex(f1)
+		line(not lock_try(f2), "lock: second handle cannot take a held lock")
+		lock_un(f1)
+		line(lock_try(f2), "lock: free after unlock")
+		lock_un(f2)
+		f1.close()
+		f2.close()
+	rows = proc_rows()
+	line(len(rows) > 3, f"process table: {len(rows)} processes")
+	me = proc_row(os.getpid())
+	line(bool(me) and me["start"] != "" and "python" in me["cmd"].lower(), "own process found with command line and start time")
+	line(alive(os.getpid()) and not alive(2 ** 22 + 12345), "alive(): own pid yes, bogus pid no")
+	line(ps(os.getppid()) is not None, "parent process found")
+	line(bool(exe_name(me["cmd"])) if me else False, "exe_name of own command")
+	cwd = proc_cwd(os.getpid())
+	if is_windows():
+		line(cwd is None, "cwd: unknown on Windows (command-line match is used instead)")
+	else:
+		line(bool(cwd) and os.path.samefile(cwd, os.getcwd()), "cwd of own process")
+	sp = session_pid()
+	print(f"INFO session pid (claude ancestor or $CLAUDE_SESSION_PID): {sp}")
+	argv = keepawake_argv(5)
+	print("INFO keep-awake command: " + (" ".join(argv[:3]) if argv else "none on this system (no-op)"))
+	return 1 if bad else 0
+
+
 def tooling_main(cmd, args):
 	"""Dispatch for the v5 commands; True when handled."""
 	args = list(args)
@@ -1379,7 +1690,9 @@ def tooling_main(cmd, args):
 			caffeine(60, quiet=True)
 		except Exception:
 			pass
-	if cmd == "caffeine":	# caffeine [MINUTES|stop|status]
+	if cmd == "platform-check":	# self-test of the OS helpers; exit 0 = all OK
+		sys.exit(platform_check())
+	elif cmd == "caffeine":	# caffeine [MINUTES|stop|status]
 		a = args[0] if args else "60"
 		if a == "status":
 			caffeine_status()

@@ -12,13 +12,17 @@ import json, os, sys
 PROJECT = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
 CONFIG = {}
 try:
-	with open(os.path.join(PROJECT, ".claude", "session-master.json")) as f:
+	with open(os.path.join(PROJECT, ".claude", "session-master.json"), encoding="utf-8") as f:
 		CONFIG = json.load(f)
 except Exception:
 	pass
 RULES = CONFIG.get("hard_rules_file", "docs/hard-rules.md")
 EXEMPT = set(CONFIG.get("brief_hook_exempt_types", ["web-fetch", "claude-code-guide", "statusline-setup", "Explore"]))
 
+try:
+	sys.stdin.reconfigure(encoding="utf-8")
+except Exception:
+	pass
 try:
 	data = json.load(sys.stdin)
 except Exception:
