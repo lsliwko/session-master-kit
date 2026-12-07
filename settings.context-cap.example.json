@@ -1,0 +1,10 @@
+{
+  "_comment": "Opt-in (9.1.0): merge into .claude/settings.json. Warns sub-agents whose context passes the cap (default 150k tokens) to write their status file and finish. Cap: .claude/session-master.json \"context_cap\": {\"tokens\": 150000} or env CONTEXT_CAP_TOKENS.",
+  "hooks": {
+    "PostToolUse": [
+      { "hooks": [
+          { "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/tools/session-master/context-cap-hook.py\"", "timeout": 10 }
+        ] }
+    ]
+  }
+}

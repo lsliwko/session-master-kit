@@ -1,8 +1,15 @@
-# Session-master kit v9: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
+# Session-master kit 9.1.0: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
 
 **Why:** long sessions get expensive. Start a NEW session whenever context gets big (~200k tokens), but leave the old one open until its
 background agents finish. Without rules, two sessions then act at once: duplicated work, clashing builds, two rewrites of the handover,
 lost reports. This kit makes the newest session the **master** and turns older ones into "finish your own work, report, go idle".
+
+**Version numbers (from 9.1.0; file `VERSION`, `master.py version`):** MAJOR.MINOR.PATCH. MAJOR = breaking (state file format, commands or
+arguments removed or changed, hook configuration the user must change, a migration step is needed); MINOR = new features, commands or hooks
+that are backward compatible (old state + settings keep working); PATCH = fixes and docs only. Earlier releases v1-v9 = 1.0.0-9.0.0.
+
+**9.1.0 (2026-12-07)** adds token statistics (`stats`), section search for docs (`doc-search.py`), an opt-in context-cap hook for sub-agents
+and advice for a short agent base context. Backward compatible. See "9.1.0: fewer tokens".
 
 **v9 (2026-12-07)** makes the kit OS-independent: macOS, Linux and Windows, Python 3.8+ standard library only (no zsh, `lsof`, `psutil`).
 All OS differences are in the "PLATFORM HELPERS" section of `master.py`; `session-procs.sh` became `session-procs.py`. See "v9 changes".
@@ -32,7 +39,7 @@ numbers before pictures, short HOW TOs, a fixed 6-line report and a token ledger
 with verbatim user words, acceptance commands and JUDGEMENT CALLS, master re-checks, a reviewer agent for risky jobs and an optional
 install gate. Why: sub-agents sometimes missed absolute rules buried in long docs, and checks passed while the result was still wrong.
 
-Developed with Claude Code on macOS (IntelliJ plugin + CLI), 2026-12-01..07; Linux and Windows paths tested by `test-kit-v9.sh` (Docker) and `test-kit-v9-windows.py`. Needs Python 3.8+ only. Cross-session messages need Claude
+Developed with Claude Code on macOS (IntelliJ plugin + CLI), 2026-12-01..07; Linux and Windows paths tested by `tests/test-kit.sh`, `tests/test-kit-linux.sh` (Docker) and `tests/test-kit-windows.py` + `tests/test-kit-features.py`. Needs Python 3.8+ only. Cross-session messages need Claude
 Code's `ListAgents` / `SendMessage` (sessions on the same machine).
 
 **Terms from the first project:** the kit grew out of a project whose work items were image "boards" addressed by x,y coordinates. `--board` (in `q-add` and `brief`) is simply an optional label for the work area a question or job is about, and `--where` its location; use them for any named area (a module, a page, a file and line) or leave them out. In the `busy` rules, `"game": true` marks a real running app the user is looking at, as opposed to a script that launches one.
@@ -83,6 +90,7 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
 | `agent-hook` / `stop-hook` (v7) | settings.json | PostToolUse on `Agent`: auto `agent-add`; Stop: reminder when the last message asks an unnumbered question. Both fail open |
 | `t-add --title T [--source S] "TASK"` (v8) | master | new numbered task `T<n>` in the tasks file (`tooling.tasks_file`, default `docs/open-tasks.md`; env `MASTER_TASKS_FILE`) |
 | `t-list [--all] [--full]` / `t-status N "doing: ..."` / `t-done N "RESULT" [--date D]` (v8) | master | open tasks with status; update status; close (moves to `## Done` with the result) |
+| `version` / `stats [show\|record\|summary\|brief\|agent-tokens AGENT]` (9.1.0) | anyone | kit version / token statistics, see "9.1.0: fewer tokens" |
 | `hook` | settings.json | blocks non-masters from writing protected files and from master-only commands; fails open when no master is alive |
 
 `python3 -I tools/session-master/session-procs.py SESSION_PID [JOB ...]` (or the `session-procs.sh` wrapper): child processes of a session (minus its MCP servers) and detached processes
@@ -170,6 +178,50 @@ Measured in the first project: 10 agents in one morning = 1.7M tokens, ~170k eac
 - **Board/expensive agents:** the top model keeps the decisions; repeated measuring loops (verify scripts, seam/lint checks after every tweak, contact
   sheets) go to a sonnet helper that reports numbers only (also in `templates/brief-template.md`).
 
+## 9.1.0: fewer tokens (2026-12-07)
+Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers are from the project the kit grew out of (547 transcripts:
+29 sessions, 518 sub-agents; most input tokens are cache re-reads, so what matters is context size x number of requests).
+| Saving | What it is worth (measured) | Kit part |
+|---|---|---|
+| Stop long agents | agents past 200k context = 47 % of agents, 84 % of all agent input; worst ones 770k-970k context, 770 requests | context-cap hook, "one owner agent while < 150k" |
+| Short agent base context | the fixed start context was ~50k tokens per request = 22 % of all input (system prompt + CLAUDE.md + handover + memory index) | see "Short agent base context" below |
+| Section search instead of whole-doc reads | whole topic docs of 130-200 KB (35-50k tokens) were read again and again; 20 real lookups: whole-doc 500k tokens, own greps 26k, `doc-search q` 21k; needed rule in the top 3 for 18-19 of 20; fewer round trips (each re-reads the whole context) | `doc-search.py` |
+| Small tool outputs | Read and Bash results were ~95 % of the "cost weight"; one 8k-token file read at request 4 of 186 cost 1.5M re-read tokens; a start-up `cat` of three files (2.9k) was re-read 224 times | `stats` shows the biggest results; read by line range |
+| Right model | 94 % of the input ran on the top model, 2 % on the cheaper one | brief template, `stats summary` |
+
+- **`master.py stats`** (`session-stats.py`): `stats` = record the newest session and its agents + 3 summary lines; `stats show [SESSION]`,
+  `stats record [--all]`, `stats summary [--days N]` (tools by cost weight, biggest results, heaviest agents, base-context share),
+  `stats agent-tokens AGENT`. Ledger: `session-stats.jsonl` in the state dir. Runs by itself in `claim` and `agent-done` (best effort,
+  `MASTER_NO_STATS=1` = off). `agent-done AGENT` without `--tokens` reads them from the ledger (input + cache creation + output tokens;
+  cache re-reads are not counted). Needs the transcripts under `~/.claude/projects/<project path>/` (`$CLAUDE_CONFIG_DIR`, or
+  `$CLAUDE_TRANSCRIPTS_DIR` for the exact folder). Look at `stats summary` weekly and change the rules where the weight is.
+- **`doc-search.py`**: `index` (also automatic, 0.01 s when nothing changed), `q "question" [-k 3] [--cap 1500]`, `section FILE "Heading"`,
+  `toc FILE`, `stats`. Put in the rules: "`python3 -I tools/session-master/doc-search.py q "question"` BEFORE reading any doc > 20 KB; use
+  `section` for a known heading". Config: `doc_search.globs` / `doc_search.exclude` in `.claude/session-master.json`. Weak spots: question
+  words that do not occur in the doc (retry with the identifier); one-line table rows come back whole. Embeddings or graph search did not
+  look worth it for this data (the waste is whole-doc reads and long histories, not finding code); revisit if recall on paraphrased questions
+  drops below ~80 % on a larger test.
+- **Context-cap hook (opt-in).** Merge `settings.context-cap.example.json` (Windows: the `.windows.` file) into `.claude/settings.json`. It runs
+  after every tool call; for a SUB-AGENT whose last request context (input + cache read + cache creation) is above the cap it adds a message:
+  at the cap "finish the step, write the status file, `STATUS: DONE` or `STATUS: PARTIAL <left>`, report", at 1.5 x the cap "STOP NOW", each
+  once per agent (state `context-cap.json`). Cap: `context_cap.tokens` in the config (default 150000), env `CONTEXT_CAP_TOKENS`;
+  `CONTEXT_CAP_OFF=1` or `context_cap.enabled=false` turns it off. The main session is never touched. The master then starts a fresh agent
+  from the status file.
+  - *Verified* (on real transcripts, Claude Code 2.1.x): agents have their own transcript `<session>/subagents/agent-<id>.jsonl`; their
+    records carry `isSidechain: true` and `agentId`, the main session's do not; every assistant record has `message.usage`.
+  - *Assumed* (not testable without a paid run): the hook input carries `agent_id` for hooks fired inside a sub-agent, and `transcript_path`
+    is then either the agent's file or the main file. The hook handles both (agent_id -> looks up the agent's file; an `agent_id` with no
+    such file -> silent) and falls back to `isSidechain` in the first record. If none of this applies the hook stays silent (no false
+    alarms); check once with a long agent that the message arrives.
+- **Short agent base context.** Every sub-agent loads the same CLAUDE.md / AGENTS.md as the master, on every request. Keep that file small
+  (< ~5k tokens): rules every agent needs, a map, pointers. Move what only the master uses (memory index, handover text, kit administration:
+  master lock, inbox, question and task files, token ledger) into a file agents are not told to read and the project's start skill loads for
+  the master only (e.g. `docs/master-handoff.md`), and put "master only: do not read" in the pointer. Hard rules live in one short file
+  every brief names. Details in topic docs reached through `doc-search`, not by `@`-includes. A 50k base x 700 requests = 35M tokens; every 10k
+  removed from the base saves ~7M in that project.
+- **Brief template** now has: "`doc-search q` before Read of docs > 20 KB" and "context < 150k tokens: if you get there, write the status
+  file with what is left and finish".
+
 ## v9 changes (2026-12-07)
 - **One platform section.** `master.py` "PLATFORM HELPERS": `lock_ex/lock_try/lock_un` (`fcntl.flock` | `msvcrt.locking` on one byte of the
   guard file), `proc_rows/proc_row/ps/alive/proc_start_time/proc_cwd/is_detached/terminate`, `is_claude_cmd`, `detach_kwargs`, `run_shell`,
@@ -242,9 +294,15 @@ Measured in the first project: 10 agents in one morning = 1.7M tokens, ~170k eac
 4. Optional config: `tooling.skip_dirs` (folders never looked into). Scripts that call `q-add` without `--title` must add one.
 5. Tell agents: last line `STATUS: DONE`. Old orphaned agents: `master.py archive --orphaned-before <date>`.
 
+### Upgrade from v9
+Copy the new `tools/session-master/` (adds `session-stats.py`, `doc-search.py`, `context-cap-hook.py`, `VERSION`), `VERSION`, `templates/brief-template.md`
+and the new example files. Nothing is required: state files, config and hooks stay valid. Opt in to the context cap by merging
+`settings.context-cap.example.json`. `STATUS: PARTIAL ...` is recognised as a final status.
+
 ## Session start (paste into the start skill / handover instructions)
 - `python3 -I tools/session-master/master.py claim <this session's name>` (name: ListAgents "This session is ..."), then `inbox`/`ack`,
   `procs` + `proc-wait` in the background, then message the busy older sessions that you are master (rules above).
+- `master.py claim` also prints the token statistics lines (`stats`); `master.py version` shows the kit version.
 - `master.py t-list` (open tasks) and `q-list` (open questions).
 - `master.py status-all` (one line per running agent); `HANDOVER STALE` in claim/procs = rewrite the handover.
 - Read `docs/hard-rules.md` whole. Brief every agent with `master.py brief JOB` (from `templates/brief-template.md`), then edit it; check `Hard rules read:` in its status file.
@@ -261,7 +319,7 @@ Measured in the first project: 10 agents in one morning = 1.7M tokens, ~170k eac
   stub). Hook commands run in the shell Claude Code uses on Windows: `$CLAUDE_PROJECT_DIR` works in Git Bash; for PowerShell write
   `$env:CLAUDE_PROJECT_DIR`, for cmd `%CLAUDE_PROJECT_DIR%`. Use `python` or `py -3` (there is often no `python3`). Keep-awake starts a Python
   child that holds `ES_SYSTEM_REQUIRED|ES_DISPLAY_REQUIRED` for the period; `os.kill(pid, SIGTERM)` ends it (TerminateProcess).
-  Tested for real on Windows 11 (ARM VM, Python 3.12.8): `python test-kit-v9-windows.py session-master-kit-v9.zip --real` = ALL PASS.
+  Tested for real on Windows 11 (ARM VM, Python 3.12.8): `python tests\test-kit-windows.py KIT_FOLDER --real` and `python tests\test-kit-features.py KIT_FOLDER` = ALL PASS.
   (v9 fix found there: a state folder that does not exist yet made `caffeine` fail; JSON writes now create it.)
 - A process is "the same one" when PID and start-time token match (PIDs get reused); the token format differs per OS.
 - Rules are followed by the models; the hook enforces only protected files (by Edit/Write path or a write-looking Bash command mentioning

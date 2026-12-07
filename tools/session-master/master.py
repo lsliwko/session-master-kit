@@ -34,6 +34,8 @@ python3 -I tools/session-master/master.py archive AGENT... | archive --orphaned-
 python3 -I tools/session-master/master.py handover-age # minutes since the handover changed + files changed after it (HANDOVER STALE)
 python3 -I tools/session-master/master.py agent-hook   # PostToolUse hook on the Agent tool: auto agent-add (fails open)
 python3 -I tools/session-master/master.py stop-hook    # Stop hook: question to the user without a Q<n> -> reminder (fails open)
+python3 -I tools/session-master/master.py version      # 9.1.0: kit version (VERSION file)
+python3 -I tools/session-master/master.py stats [show|record|summary [--days N]|brief|agent-tokens AGENT]   # 9.1.0: token statistics of sessions + agents (session-stats.py); no args = record + 3-line summary; `claim` and `agent-done` run it automatically
 python3 -I tools/session-master/master.py platform-check   # v9: self-test of the OS helpers (locks, process table, keep-awake); exit 0 = OK
 Works on macOS, Linux and Windows (Python 3.8+, stdlib only); all OS differences are in the PLATFORM HELPERS section below.
 Agents finish by writing `STATUS: DONE` (or `STATUS: FAILED <why>`) as the LAST line of their status file: procs/proc-wait/status-all
@@ -442,6 +444,8 @@ def claim(name):
 	if live:
 		print(f"ADOPTED {len(live)} running process(es)/agent(s) -> `master.py procs`; watch: Bash run_in_background `master.py proc-wait`")
 	handover_stale_line()
+	if os.environ.get("MASTER_NO_STATS") != "1":
+		run_stats(["brief"])	# 9.1.0: record the token statistics of the newest session + its agents (best effort)
 
 
 PROCS = os.path.join(STATE, "procs.json")
@@ -524,7 +528,51 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 LEDGER = os.path.join(os.path.dirname(PROCS), "token-ledger.jsonl")	# one line per finished agent (user 2026-12-02: token ledger)
 
 
+VERSION_FALLBACK = "9.1.0"
+
+
+def kit_version():
+	"""Contents of the VERSION file next to this script (or two folders up = kit root), else the built-in fallback."""
+	here = os.path.dirname(os.path.abspath(__file__))
+	for p in (os.path.join(here, "VERSION"), os.path.join(here, "..", "..", "VERSION")):
+		try:
+			with open(p, encoding="utf-8") as f:
+				v = f.read().strip()
+			if v:
+				return v
+		except Exception:
+			pass
+	return VERSION_FALLBACK
+
+
+def run_stats(args, quiet=False):
+	"""Run session-stats.py (same folder) with ARGS; returns its stdout. Best effort: never raises, never fails the caller.
+	Not quiet: prints the output (prefixed lines `stats: ...`)."""
+	try:
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "session-stats.py")
+		r = subprocess.run([sys.executable, "-I", path] + list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=90,
+		                   env=dict(os.environ, CLAUDE_PROJECT_DIR=PROJECT, CLAUDE_MASTER_DIR=STATE))
+		out = r.stdout.decode("utf-8", "replace")
+	except Exception:
+		return ""
+	if not quiet and out.strip():
+		print(out.rstrip())
+	return out
+
+
 def agent_done(name, tokens=None, model=None, kind=None):
+	from_stats = False
+	if tokens is None:	# 9.1.0: no --tokens -> take them from the session-stats ledger (best effort)
+		try:
+			ids = [e.get("agent_id") for e in read_procs() if e.get("kind") == "agent" and name in (e.get("agent"), e.get("agent_id")) and e.get("agent_id")]
+			run_stats(["record"], quiet=True)
+			for key in ids + [name]:
+				out = run_stats(["agent-tokens", str(key)], quiet=True).split()
+				if len(out) >= 1 and out[0].isdigit():
+					tokens, model, from_stats = int(out[0]), model or (out[1] if len(out) > 1 else None), True
+					break
+		except Exception:
+			pass
 	if tokens is not None:
 		with open(LEDGER, "a") as f:
 			f.write(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "agent": name, "tokens": int(tokens),
@@ -537,7 +585,12 @@ def agent_done(name, tokens=None, model=None, kind=None):
 				e["ended"] = time.strftime("%Y-%m-%d %H:%M:%S")
 				e["done"] = True
 		write_procs(procs)
-	print(f"agent {name} marked done" + (f" ({int(tokens):,} tokens, {model or '?'}, {kind or '?'})" if tokens is not None else ""))
+	print(f"agent {name} marked done" + (f" ({int(tokens):,} tokens{' from the stats ledger' if from_stats else ''}, {model or '?'}, {kind or '?'})" if tokens is not None else ""))
+	if os.environ.get("MASTER_NO_STATS") != "1":
+		try:
+			run_stats(["brief"])
+		except Exception:
+			pass
 
 
 def tokens_report(days=None):
@@ -576,7 +629,7 @@ def agent_state(e):
 
 
 # ---- status-file driven state (2026-12-03 master kit: finished agents were left RUNNING/QUIET) ----
-STATUS_FINAL = re.compile(r"^STATUS: (DONE|FAILED)\b.*$")
+STATUS_FINAL = re.compile(r"^STATUS: (DONE|FAILED|PARTIAL)\b.*$")
 
 
 def status_abspath(p):
@@ -1690,7 +1743,11 @@ def tooling_main(cmd, args):
 			caffeine(60, quiet=True)
 		except Exception:
 			pass
-	if cmd == "platform-check":	# self-test of the OS helpers; exit 0 = all OK
+	if cmd == "version":
+		print(kit_version())
+	elif cmd == "stats":	# stats [show|record|summary|brief|agent-tokens ...]; no args = record newest session + 3-line summary
+		run_stats(args or ["brief"])
+	elif cmd == "platform-check":	# self-test of the OS helpers; exit 0 = all OK
 		sys.exit(platform_check())
 	elif cmd == "caffeine":	# caffeine [MINUTES|stop|status]
 		a = args[0] if args else "60"

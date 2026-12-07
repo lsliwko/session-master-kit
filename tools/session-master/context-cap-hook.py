@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Context-cap hook for SUB-AGENTS (session-master kit 9.1.0, opt-in). PostToolUse hook, no matcher.
+
+A sub-agent whose history grows past the cap re-reads all of it from cache on every request: the longest agents were ~84 % of all
+agent input in the measured project. When the LAST request's context (input + cache_read + cache_creation tokens) is above the cap,
+the hook adds a message to the agent's context: write the status file, finish, a fresh agent continues. Once at the cap, a stronger
+message once at 1.5x the cap. The main session is never touched.
+
+How an agent is told from the main session (checked in this order):
+  1. transcript_path lies in a ".../subagents/..." folder (agents' own transcripts live there)      [verified on real transcripts]
+  2. the hook input has agent_id (Claude Code adds it for hooks fired inside a sub-agent) -> the agent's transcript is
+     <dir of transcript_path>/<session_id>/subagents/agent-<agent_id>.jsonl, used when it exists    [agent_id ASSUMED from the hooks docs]
+  3. first record of transcript_path has "isSidechain": true                                         [verified on real transcripts]
+Nothing matches (main session, unknown layout) -> no output. Fails open: any error -> exit 0, no output.
+
+Config (optional) <project>/.claude/session-master.json: "context_cap": {"tokens": 150000, "enabled": true, "strong_factor": 1.5}
+Env: CONTEXT_CAP_TOKENS overrides the cap, CONTEXT_CAP_OFF=1 disables. State (what was warned): <state dir>/context-cap.json.
+State dir = $CLAUDE_MASTER_DIR or ~/.cache/claude-master/<project folder name>.
+"""
+import json, os, sys
+
+PROJECT = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+STATE = os.environ.get("CLAUDE_MASTER_DIR") or os.path.expanduser("~/.cache/claude-master/" + os.path.basename(os.path.abspath(PROJECT)))
+try:
+	with open(os.path.join(PROJECT, ".claude", "session-master.json"), encoding="utf-8") as _f:
+		CFG = json.load(_f).get("context_cap", {})
+except Exception:
+	CFG = {}
+CAP = int(os.environ.get("CONTEXT_CAP_TOKENS") or CFG.get("tokens", 150000))
+FACTOR = float(CFG.get("strong_factor", 1.5))
+
+
+def is_agent_transcript(data):
+	"""-> (agent transcript path or None, key). Never returns the main session's file."""
+	tp = os.path.expanduser(data.get("transcript_path") or "")
+	if not tp or not os.path.exists(tp):
+		return None, None
+	parts = tp.replace("\\", "/").split("/")
+	if "subagents" in parts[:-1]:
+		return tp, os.path.basename(tp)
+	aid = data.get("agent_id")
+	if aid:
+		aid = str(aid)
+		name = aid if aid.startswith("agent-") else "agent-" + aid
+		cand = os.path.join(os.path.dirname(tp), data.get("session_id") or os.path.splitext(os.path.basename(tp))[0], "subagents", name + ".jsonl")
+		if os.path.exists(cand):
+			return cand, name + ".jsonl"
+		return None, None
+	try:
+		with open(tp, encoding="utf-8", errors="replace") as f:
+			first = json.loads(f.readline())
+		if first.get("isSidechain") is True:
+			return tp, os.path.basename(tp)
+	except Exception:
+		pass
+	return None, None
+
+
+def last_context(path, nbytes=262144):
+	with open(path, "rb") as f:
+		f.seek(0, 2)
+		size = f.tell()
+		f.seek(max(0, size - nbytes))
+		lines = f.read().decode("utf-8", "replace").splitlines()
+	for line in reversed(lines):
+		try:
+			r = json.loads(line)
+		except Exception:
+			continue
+		u = (r.get("message") or {}).get("usage") if r.get("type") == "assistant" else None
+		if u:
+			return (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0)
+	return 0
+
+
+def main():
+	if os.environ.get("CONTEXT_CAP_OFF") == "1" or CFG.get("enabled") is False:
+		return
+	try:
+		sys.stdin.reconfigure(encoding="utf-8")
+	except Exception:
+		pass
+	data = json.load(sys.stdin)
+	path, key = is_agent_transcript(data)
+	if not path:
+		return
+	ctx = last_context(path)
+	if ctx < CAP:
+		return
+	level = 2 if ctx >= CAP * FACTOR else 1
+	sf = os.path.join(STATE, "context-cap.json")
+	try:
+		with open(sf, encoding="utf-8") as f:
+			st = json.load(f)
+	except Exception:
+		st = {}
+	key = (data.get("session_id") or "") + "/" + key
+	if st.get(key, 0) >= level:
+		return
+	st[key] = level
+	os.makedirs(STATE, exist_ok=True)
+	with open(sf + ".tmp", "w", encoding="utf-8") as f:
+		json.dump(st, f)
+	os.replace(sf + ".tmp", sf)
+	k = int(round(ctx / 1000.0))
+	if level == 1:
+		msg = ("CONTEXT CAP: your context is %dk tokens (cap %dk). Every further request re-reads all of it. Finish the step you are in, "
+		       "write what is done and what is left to your status file, end it with `STATUS: DONE` (or `STATUS: PARTIAL <what is left>`), "
+		       "and give your report now. A fresh agent continues from the status file." % (k, CAP // 1000))
+	else:
+		msg = ("CONTEXT CAP EXCEEDED (%dk tokens, %.1fx the cap of %dk): STOP NOW. Do not start another step. Write the status file "
+		       "(done / left / next command), the last line `STATUS: PARTIAL <what is left>`, and report in the brief's format." % (k, ctx / CAP, CAP // 1000))
+	print(json.dumps({"hookSpecificOutput": {"hookEventName": data.get("hook_event_name") or "PostToolUse", "additionalContext": msg}}))
+
+
+if __name__ == "__main__":
+	try:
+		main()
+	except Exception:
+		pass
+	sys.exit(0)

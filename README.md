@@ -2,7 +2,7 @@
 
 Coordination for many Claude Code sessions and sub-agents working on one project: one master session, older sessions that finish their own work and stand down, sub-agents that follow the project's rules, and fewer tokens spent.
 
-**Version 9.** Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts.
+**Version 9.1.0** (see `VERSION`; `CHANGELOG.md` explains the numbering). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts.
 
 ## Quick install
 
@@ -38,6 +38,9 @@ This kit makes the newest session the **master**. Older sessions finish their ow
 - **Debounced batching.** Related user messages wait 20 seconds, and each new related message resets the timer, so they reach an agent as one message. Stop and cancel messages go out at once.
 - **Six-line reports** (done, checks, judgement calls, rules, questions, cost), because reports stay in the master's context for the rest of the session.
 - **Token ledger.** Each finished agent's token count is recorded, and `master.py tokens` shows totals by kind and model and the biggest agents.
+- **Token statistics (9.1.0).** `master.py stats` reads the session and sub-agent transcripts and shows where tokens go: base context, peak context, which tools return the costly results, files read again and again. `claim` and `agent-done` run it automatically.
+- **Section search (9.1.0).** `doc-search.py q "question"` returns the 3 best matching doc sections instead of a whole file (SQLite full-text search, no server). In a 20-lookup test it used about 4 % of the tokens of whole-file reads.
+- **Context cap for sub-agents (9.1.0, opt-in).** A hook tells a sub-agent to write its status file and finish when its context passes 150k tokens, so a fresh agent continues instead of re-reading a huge history on every request.
 
 **Smaller tools**
 - **After-demo queue.** Commands that run automatically once the user closes the open demo or app.
@@ -59,7 +62,7 @@ This kit makes the newest session the **master**. Older sessions finish their ow
 
 1. Copy `tools/session-master/` into your project. Copy `templates/hard-rules.md` to `docs/hard-rules.md` and fill in your project's rules. Keep `templates/brief-template.md` where briefs can find it.
 2. Optionally copy `session-master.example.json` to `.claude/session-master.json` and set protected files, master-only commands, the hard-rules file and the install gate.
-3. Merge the hooks from `settings.hooks.example.json` (Windows: `settings.hooks.windows.example.json`) into `.claude/settings.json`. Sessions that are already running may not pick up new hooks until restarted.
+3. Merge the hooks (optional, 9.1.0: also `settings.context-cap.example.json`) from `settings.hooks.example.json` (Windows: `settings.hooks.windows.example.json`) into `.claude/settings.json`. Sessions that are already running may not pick up new hooks until restarted.
 4. Paste the rules from `INSTRUCTIONS.md` into your project's `AGENTS.md` or `CLAUDE.md`, and the session-start lines into your start routine.
 
 State is kept in `~/.cache/claude-master/<project folder name>/`. Set `CLAUDE_MASTER_DIR` to change it.
@@ -96,12 +99,18 @@ python3 -I tools/session-master/master.py tokens --days 7
 | `tools/session-master/agent-brief-hook.py` | Blocks sub-agents whose brief omits the hard-rules file |
 | `tools/session-master/write-gate-hook.py` | Optional install gate for important output folders |
 | `tools/session-master/build-stale.py` | Reports whether a build is older than its sources |
+| `VERSION` | Kit version (`master.py version`) |
+| `tools/session-master/session-stats.py` | Token statistics from the transcripts (`master.py stats`) |
+| `tools/session-master/doc-search.py` | Section search over the project's markdown docs |
+| `tools/session-master/context-cap-hook.py` | Opt-in hook: sub-agent context cap |
+| `tests/` | Test scripts for macOS, Linux (Docker) and Windows |
 | `tools/session-master/session-procs.py` | Lists what a session still has running (`session-procs.sh` is a thin wrapper) |
 | `templates/hard-rules.md` | Template for the project's short list of absolute rules |
 | `templates/brief-template.md` | Template for sub-agent briefs and the six-line report |
 | `session-master.example.json` | Example configuration |
 | `settings.hooks.example.json` | Example hook settings for `.claude/settings.json` |
 | `settings.hooks.windows.example.json` | The same with `python` instead of `python3` |
+| `settings.context-cap.example.json` (+ `.windows.`) | Opt-in context-cap hook to merge into `.claude/settings.json` |
 
 ## Known limits
 

@@ -12,6 +12,7 @@ Copy, fill every section, keep it tight. The master checks the result against se
 - NUMBERS FIRST: run the numeric/automatic checks before looking at pictures/output; look only at flagged parts (small crops, one contact
   sheet, short diffs), never whole large outputs at full size.
 - BOARD / EXPENSIVE AGENTS (v5): the top model keeps the DECISIONS (what to change, which result is acceptable, what to ask the user); repeated MEASURING loops (verify scripts, seam/lint checks, re-running a check after each tweak, contact sheets) go to a sonnet helper agent that reports numbers only. One owner per job still applies.
+- Section search (9.1.0): briefs say "`doc-search q` before Read of docs > 20 KB"; agents past ~150k context finish and a fresh agent continues (opt-in hook `context-cap-hook.py`).
 - Short HOW TOs: each topic doc starts with a short rule list (<= ~60 lines), details below; briefs say "read the HOW TO section, grep the
   details for your topic".
 - **Batch user messages, debounced per group (v4):** when a user message arrives that will be forwarded to an agent (or acted on), wait 20 s; every further RELATED message (same agent/job/topic) RESETS that group's 20 s timer; when 20 s pass with no new related message, send the whole group as ONE message. Each group has its own timer (an unrelated message starts its own group and never delays or resets another group). Urgent stop/cancel messages go out at once.
@@ -21,7 +22,7 @@ Copy, fill every section, keep it tight. The master checks the result against se
 ```
 <Project> repo <absolute path>.
 0. RULES: Read docs/hard-rules.md first (whole) and write `Hard rules read: docs/hard-rules.md` at the top of your status file.
-   Then read: <the matching HOW TO(s); earlier status files of this job/area>.
+   Then read: <the matching HOW TO(s); earlier status files of this job/area>. For any other doc use `python3 -I tools/session-master/doc-search.py q "question"` (or `section FILE "Heading"`) BEFORE reading it; never Read a doc > 20 KB whole.
    Status file: docs/agent-status/<job>-<yyyymmdd>.md. Log as you go: one dated line per milestone (`- YYYY-MM-DD HH:MM what`;
    numbers, decisions). When you finish, the LAST line of the status file is `STATUS: DONE` (or `STATUS: FAILED <why>`): the
    master's registry marks you done from it (master.py procs/proc-wait/status-all).
@@ -42,6 +43,7 @@ Copy, fill every section, keep it tight. The master checks the result against se
 
 6. ENV: <OWN_CACHE_VAR>=$HOME/.cache/<project>/agents/<job> ($HOME not ~); never the shared output folder; nice -n 20; one heavy job
    at a time. Search big docs, don't read them whole. Review items only for the user into <review folder>/<job>/.
+   CONTEXT: when your context passes ~150k tokens (a hook may tell you), write what is done / left to the status file, end it with `STATUS: DONE` or `STATUS: PARTIAL <left>` and report; a fresh agent continues. Read code by line range, keep command outputs small.
    PITFALL: source edits go through the Edit tool (keeps line endings and exact bytes); scripted rewrites (python/sed) only for
    byte-safe data files (an inline rewrite once cut a wrong brace -> hundreds of compile errors).
 

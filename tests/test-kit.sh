@@ -1,0 +1,95 @@
+#!/bin/bash
+# Checks the session-master kit (9.1.0; the kit folder, or a zip of it) in a temp folder: usage, commands against a temp registry, hook pipe-tests,
+# platform helpers (locks, process table, keep-awake, after-demo, session-procs.py), Windows code paths (mock), no names.
+# Usage: tests/test-kit.sh [KIT_FOLDER|ZIP]   (default: the folder above tests/)   (touches nothing outside its temp folder; Linux: also runs in Docker)
+HERE="$(cd "$(dirname "$0")" && pwd)"
+SRC="${1:-$HERE/..}"
+T=$(mktemp -d); P="$T/proj"; mkdir -p "$P/.claude" "$P/docs/agent-status"
+if [ -d "$SRC" ]; then
+	(cd "$SRC" && tar -c --exclude=.git --exclude=.DS_Store --exclude=__pycache__ .) | tar -x -C "$P" || exit 1
+else
+	python3 -c "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$SRC" "$P" || exit 1
+fi
+export CLAUDE_SESSION_PID=$$ CLAUDE_PROJECT_DIR="$P" CLAUDE_MASTER_DIR="$T/state" MASTER_NO_CAFFEINE=1 MASTER_QUESTIONS_FILE="$T/q.md"
+M() { python3 -I "$P/tools/session-master/master.py" "$@"; }
+fail=0; ok() { if [ "$1" = 0 ]; then echo "PASS $2"; else echo "FAIL $2"; fail=1; fi; }
+M --help 2>&1 | grep -q "status-all"; ok $? "usage lists v7 commands"
+M --help 2>&1 | grep -q "t-add"; ok $? "usage lists v8 t-add"
+python3 -I -c "import json,sys; json.load(open(sys.argv[1]))" "$P/settings.hooks.example.json"; ok $? "settings example is valid JSON"
+grep -q '"Stop"' "$P/settings.hooks.example.json" && grep -q 'agent-hook' "$P/settings.hooks.example.json"; ok $? "settings example has Stop + agent-hook"
+M q-add "untitled?" >/dev/null 2>&1; [ $? != 0 ]; ok $? "q-add without --title refused"
+M q-add --title "first" "is it ok?" | grep -q "added Q1: first"; ok $? "q-add --title"
+printf 'Hard rules read: docs/hard-rules.md\n- 2026-12-03 10:00 step one\n' > "$P/docs/agent-status/job-a.md"
+echo '{"tool_name":"Agent","tool_input":{"description":"job a","prompt":"Read docs/hard-rules.md first. Status file: docs/agent-status/job-a.md"},"tool_response":{"status":"async_launched","agentId":"abc123"}}' | M agent-hook; ok $? "agent-hook exit 0"
+M procs | grep -q "agent job-a RUNNING"; ok $? "agent-hook registered job-a"
+M agent-add --from me job-a "manual" --status docs/agent-status/job-a.md >/dev/null
+[ "$(grep -c '"agent": "job-a"' "$T/state/procs.json")" = 1 ]; ok $? "agent-add after hook: one entry"
+M status-all | grep -q "job-a RUNNING.*step one"; ok $? "status-all"
+printf 'STATUS: DONE\n' >> "$P/docs/agent-status/job-a.md"
+M procs | grep -q "job-a DONE (status file)"; ok $? "STATUS: DONE -> done"
+M agent-add --from me old-job "old" --status docs/agent-status/old.md >/dev/null
+M archive old-job | grep -q "archived 1"; ok $? "archive"
+M procs --all | grep -q "old-job.*archived"; ok $? "procs --all shows archived"
+M handover-age >/dev/null 2>&1; ok $? "handover-age runs (no handover file, no git)"
+printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done.\nShould I deploy it?"}]}}' > "$T/tr.jsonl"
+echo '{"transcript_path":"'"$T"'/tr.jsonl"}' | M stop-hook | grep -q "q-add before asking"; ok $? "stop-hook reminder"
+echo 'garbage' | M stop-hook; ok $? "stop-hook fails open"
+M brief jobx 2>/dev/null | grep -q "STATUS: DONE"; ok $? "brief has STATUS: DONE rule"
+M brief jobx 2>/dev/null | grep -q "Edit tool"; ok $? "brief has Edit-tool pitfall"
+export MASTER_TASKS_FILE="$T/t.md"
+M t-add "untitled" >/dev/null 2>&1; [ $? != 0 ]; ok $? "t-add without --title refused"
+M t-add --title "ship it" --source TODO "release the build" | grep -q "added T1: ship it"; ok $? "t-add"
+M t-add --title "second" "more work" >/dev/null
+M t-status 1 "doing: packaging" >/dev/null; M t-list | grep -q "T1 \[doing: packaging"; ok $? "t-status + t-list"
+M t-done 2 "finished" | grep -q "T2 done"; ok $? "t-done"
+M t-list --all | grep -q "T2 DONE second -> finished"; ok $? "t-list --all shows done"
+grep -q "^## Done" "$T/t.md" && grep -q "^### T1 | ship it" "$T/t.md"; ok $? "tasks file format"
+# a live master that is not this session -> q-/t- writes and protected-file edits blocked
+sleep 60 & SPID=$!
+mkdir -p "$T/state"; echo '{"name": "other-master", "pid": '$SPID', "since": "2026-12-07 10:00:00"}' > "$T/state/master.json"
+M t-add --title "x" "y" 2>&1 | grep -q "BLOCKED (master lock)"; ok $? "t-add blocked for non-master"
+M q-add --title "x" "y?" 2>&1 | grep -q "BLOCKED (master lock)"; ok $? "q-add blocked for non-master"
+echo '{"tool_name":"Edit","tool_input":{"file_path":"'"$P"'/docs/open-tasks.md"}}' | M hook 2>/dev/null; [ $? = 2 ]; ok $? "hook blocks Edit of tasks file"
+echo '{"tool_name":"Write","tool_input":{"file_path":"'"$P"'/docs/open-questions.md"}}' | M hook 2>/dev/null; [ $? = 2 ]; ok $? "hook blocks Write of questions file"
+echo '{"tool_name":"Edit","tool_input":{"file_path":"C:\\proj\\docs\\open-tasks.md"}}' | M hook 2>/dev/null; [ $? = 2 ]; ok $? "hook blocks Edit with a Windows backslash path"
+grep -c "^### T" "$T/t.md" | grep -q '^2$'; ok $? "blocked t-add wrote nothing"
+kill $SPID 2>/dev/null
+M t-add --title "after" "master gone" | grep -q "added T3"; ok $? "dead master -> fails open"
+# ---- v9: platform helpers ----
+M platform-check >"$T/pc.txt" 2>&1; ok $? "platform-check (locks, process table, own process, cwd)"
+grep -q "^FAIL" "$T/pc.txt" && cat "$T/pc.txt"
+M --help 2>&1 | grep -q "platform-check"; ok $? "usage lists platform-check"
+python3 -I -c "import json,sys; json.load(open(sys.argv[1]))" "$P/settings.hooks.windows.example.json"; ok $? "windows settings example is valid JSON"
+grep -q '"python -I' "$P/settings.hooks.windows.example.json"; ok $? "windows settings example uses python"
+[ -x "$P/tools/session-master/session-procs.sh" ] || chmod +x "$P/tools/session-master/session-procs.sh"
+python3 -I "$P/tools/session-master/session-procs.py" >/dev/null 2>&1; [ $? = 2 ]; ok $? "session-procs.py usage exit 2"
+"$P/tools/session-master/session-procs.sh" >/dev/null 2>&1; [ $? = 2 ]; ok $? "session-procs.sh wrapper usage exit 2"
+sleep 30 & CPID=$!
+python3 -I "$P/tools/session-master/session-procs.py" $$ >"$T/sp.txt" 2>&1; SPRC=$?
+grep -q "CHILD  $CPID " "$T/sp.txt" && [ $SPRC = 1 ]; ok $? "session-procs.py lists a child process of the session, exit 1"
+kill $CPID 2>/dev/null; wait $CPID 2>/dev/null
+python3 -I "$P/tools/session-master/session-procs.py" 2147483 >"$T/sp2.txt" 2>&1
+grep -q "is gone" "$T/sp2.txt"; ok $? "session-procs.py: dead session pid reported"
+M caffeine 1 >"$T/caf.txt" 2>&1; ok $? "caffeine 1 runs"
+M caffeine status | grep -qE "caffeine: (on until|off)"; ok $? "caffeine status"
+CAFPID=$(python3 -I -c "import json,sys; print(json.load(open(sys.argv[1])).get('pid',''))" "$T/state/caffeine.json" 2>/dev/null)
+M caffeine stop >/dev/null 2>&1; ok $? "caffeine stop runs"
+sleep 1
+if [ -n "$CAFPID" ]; then ! kill -0 "$CAFPID" 2>/dev/null; ok $? "keep-awake process gone after stop"; fi
+sleep 3 & WPID=$!
+M after-demo --pid $WPID "echo ran > '$T/ran.txt'" | grep -q "queued #1"; ok $? "after-demo queued"
+export AFTER_DEMO_POLL=0.5
+for i in $(seq 1 40); do [ -f "$T/ran.txt" ] && break; sleep 0.5; done
+[ -f "$T/ran.txt" ]; ok $? "after-demo watcher ran the command after the PID ended"
+sleep 2
+M after-demo-list | grep -q "queue empty"; ok $? "after-demo queue empty afterwards"
+M procs --all >/dev/null 2>&1; ok $? "procs --all"
+python3 "$HERE/test-kit-windows.py" "$P" --mock >"$T/win.txt" 2>&1; ok $? "Windows code paths (mock, test-kit-windows.py)"
+grep -q "^FAIL" "$T/win.txt" && cat "$T/win.txt"
+PAT="A""OF|ao""f-dev|Age"" of Fear|sli""wko|lesz""ek"
+! grep -r -i -n -E "$PAT" "$P" | grep -v "github.com/lsliwko/session-master-kit" >"$T/names.txt"; ok $? "no project or author names in the kit (README GitHub URL excepted)"
+cat "$T/names.txt"
+python3 "$HERE/test-kit-features.py" "$P" >"$T/feat.txt" 2>&1; ok $? "9.1.0 features (version, stats, doc-search, context-cap hook; test-kit-features.py)"
+grep -v "^PASS" "$T/feat.txt"
+rm -rf "$T"
+[ $fail = 0 ] && echo "ALL PASS" || { echo "SOME FAILED"; exit 1; }

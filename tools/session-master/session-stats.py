@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Token + tool statistics of Claude Code sessions and their sub-agents, read from the transcripts (session-master kit 9.1.0).
+
+Usage (project root; normally through `master.py stats`):
+  session-stats.py brief                       record the newest session + its sub-agents and print 3 summary lines
+  session-stats.py show [SESSION_ID]           one session (default: newest) + its sub-agents, nothing written
+  session-stats.py record [SESSION_ID|--all]   as show, and upsert rows into the ledger
+  session-stats.py summary [--days N]          where the tokens go, over the whole ledger (tools, files, agents)
+  session-stats.py agent-tokens AGENT          tokens of one sub-agent from the ledger: "<tokens> <model>" (AGENT = agent id or a word of its
+                                               description); prints nothing when unknown
+Ledger: <state dir>/session-stats.jsonl; state dir = $CLAUDE_MASTER_DIR or ~/.cache/claude-master/<project folder name>
+(the same folder master.py uses). One row per transcript (session or sub-agent); rerun replaces the row.
+Transcripts: $CLAUDE_TRANSCRIPTS_DIR, else ($CLAUDE_CONFIG_DIR or ~/.claude)/projects/<project path with every non-alphanumeric char -> "-">.
+
+Per transcript: API requests (deduped by message id), input / cache_read / cache_creation / output tokens, peak + last context,
+model, duration; tool calls per tool with the size of what they returned (chars/4 ~ tokens: that is what lands in context and is
+re-read from cache on every later request); the biggest results; files Read more than once; sub-agent briefs' size.
+"cost weight" = result tokens x requests that followed it (each later request re-reads it from cache): the real price of a big output.
+"""
+import glob, json, os, re, sys, time
+from collections import Counter, defaultdict
+
+
+def find_project():
+	p = os.environ.get("CLAUDE_PROJECT_DIR")
+	if p:
+		return os.path.abspath(p)
+	d = os.getcwd()
+	while d != os.path.dirname(d):
+		if os.path.isdir(os.path.join(d, ".git")) or os.path.isdir(os.path.join(d, ".claude")):
+			return d
+		d = os.path.dirname(d)
+	return os.getcwd()
+
+
+CWD = find_project()
+PROJ = os.environ.get("CLAUDE_TRANSCRIPTS_DIR") or os.path.join(
+	os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects", re.sub(r"[^A-Za-z0-9]", "-", CWD))
+STATE = os.environ.get("CLAUDE_MASTER_DIR") or os.path.expanduser("~/.cache/claude-master/" + os.path.basename(CWD))
+LEDGER = os.path.join(STATE, "session-stats.jsonl")
+
+
+def short(inp, name):
+	if not isinstance(inp, dict):
+		return ""
+	for k in ("file_path", "command", "pattern", "query", "url", "description", "prompt", "skill", "to"):
+		if k in inp and inp[k]:
+			v = str(inp[k]).replace(CWD + "/", "").replace("\n", " ")
+			return v[:90]
+	return json.dumps(inp)[:90]
+
+
+def result_len(content):
+	if isinstance(content, str):
+		return len(content)
+	n = 0
+	if isinstance(content, list):
+		for c in content:
+			if isinstance(c, dict):
+				if c.get("type") == "text":
+					n += len(c.get("text") or "")
+				elif c.get("type") == "image":
+					n += 6000  # ~1.5k tokens per screenshot, counted as chars*4
+				else:
+					n += len(json.dumps(c))
+	return n
+
+
+def analyse(path, kind):
+	seen_ids, usage = set(), Counter()
+	peak = last = first = 0
+	model, t0, t1 = "", None, None
+	tools = {}  # tool_use id -> (name, summary, request index)
+	per_tool = defaultdict(lambda: [0, 0, 0])  # calls, result chars, cost weight
+	big, reads = [], Counter()
+	req_index = 0
+	results = []  # (request index at result, chars, name, summary)
+	brief_chars = 0
+	for line in open(path, encoding="utf-8", errors="replace"):
+		try:
+			r = json.loads(line)
+		except ValueError:
+			continue
+		if not isinstance(r, dict):
+			continue
+		ts = r.get("timestamp")
+		if ts:
+			t0 = t0 or ts
+			t1 = ts
+		m = r.get("message") or {}
+		if r.get("type") == "assistant":
+			mid = m.get("id")
+			u = m.get("usage")
+			if u and mid not in seen_ids:
+				seen_ids.add(mid)
+				req_index += 1
+				for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"):
+					usage[k] += u.get(k) or 0
+				ctx = (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0)
+				peak, last = max(peak, ctx), ctx
+				first = first or ctx
+				model = m.get("model") or model
+			for c in m.get("content") or []:
+				if isinstance(c, dict) and c.get("type") == "tool_use":
+					tools[c.get("id")] = (c.get("name"), short(c.get("input"), c.get("name")), req_index)
+					if c.get("name") == "Read":
+						reads[short(c.get("input"), "Read")] += 1
+					if c.get("name") == "Agent":
+						brief_chars += len(str((c.get("input") or {}).get("prompt") or ""))
+		elif r.get("type") == "user" and isinstance(m.get("content"), list):
+			for c in m["content"]:
+				if isinstance(c, dict) and c.get("type") == "tool_result":
+					name, summ, _ = tools.get(c.get("tool_use_id"), ("?", "", 0))
+					n = result_len(c.get("content"))
+					results.append((req_index, n, name, summ))
+	for (ri, n, name, summ) in results:
+		later = max(req_index - ri, 1)
+		pt = per_tool[name]
+		pt[0] += 1
+		pt[1] += n
+		pt[2] += (n // 4) * later
+		big.append((n // 4, later, name, summ))
+	big.sort(reverse=True)
+	dur = 0
+	try:
+		f = lambda s: time.mktime(time.strptime(s[:19], "%Y-%m-%dT%H:%M:%S"))
+		dur = int(f(t1) - f(t0)) if t0 and t1 else 0
+	except Exception:
+		pass
+	total_in = usage["input_tokens"] + usage["cache_read_input_tokens"] + usage["cache_creation_input_tokens"]
+	return {
+		"file": os.path.relpath(path, PROJ), "kind": kind, "model": model, "start": (t0 or "")[:16], "duration_s": dur,
+		"requests": req_index, "input": usage["input_tokens"], "cache_read": usage["cache_read_input_tokens"],
+		"cache_creation": usage["cache_creation_input_tokens"], "output": usage["output_tokens"], "total_in": total_in,
+		"peak_context": peak, "last_context": last, "base_context": first, "brief_chars": brief_chars,
+		"tools": {k: {"calls": v[0], "result_tokens": v[1] // 4, "cost_weight": v[2]} for k, v in per_tool.items()},
+		"biggest": [{"tokens": b[0], "later_requests": b[1], "tool": b[2], "what": b[3]} for b in big[:8]],
+		"reread": {k: v for k, v in reads.items() if v > 1},
+	}
+
+
+def session_files(sid):
+	main = os.path.join(PROJ, sid + ".jsonl")
+	out = [(main, "session")] if os.path.exists(main) else []
+	for p in sorted(glob.glob(os.path.join(PROJ, sid, "subagents", "*.jsonl"))):
+		kind = "agent"
+		meta = p[:-6] + ".meta.json"
+		try:
+			mj = json.load(open(meta, encoding="utf-8"))
+			kind = "agent:" + (mj.get("description") or "")[:40] + ":" + (mj.get("model") or "")
+		except Exception:
+			pass
+		out.append((p, kind))
+	return out
+
+
+def fmt(row):
+	k = lambda n: f"{n/1000:,.0f}k"
+	lines = [f"{row['kind'][:60]:60} {row['model']:18} req={row['requests']:4} in={k(row['total_in']):>8} (cache_read {k(row['cache_read'])}) "
+	         f"out={k(row['output'])} base_ctx={k(row['base_context'])} peak_ctx={k(row['peak_context'])} {row['duration_s']//60} min"]
+	tw = sorted(row["tools"].items(), key=lambda kv: -kv[1]["cost_weight"])[:6]
+	lines.append("   tools by cost weight: " + ", ".join(f"{n} {v['calls']}x {k(v['result_tokens'])}/w{k(v['cost_weight'])}" for n, v in tw))
+	for b in row["biggest"][:3]:
+		lines.append(f"   big: {b['tokens']:>6} tok x{b['later_requests']:<4} {b['tool']}: {b['what']}")
+	if row["reread"]:
+		lines.append("   re-read: " + ", ".join(f"{p} x{n}" for p, n in list(row["reread"].items())[:5]))
+	return "\n".join(lines)
+
+
+def upsert(rows):
+	old = []
+	if os.path.exists(LEDGER):
+		for l in open(LEDGER):
+			try:
+				old.append(json.loads(l))
+			except ValueError:
+				pass
+	keys = {r["file"] for r in rows}
+	old = [o for o in old if o.get("file") not in keys] + rows
+	os.makedirs(STATE, exist_ok=True)
+	with open(LEDGER + ".tmp", "w", encoding="utf-8") as f:
+		for o in old:
+			f.write(json.dumps(o) + "\n")
+	os.replace(LEDGER + ".tmp", LEDGER)
+
+
+def summary(days):
+	rows = [json.loads(l) for l in open(LEDGER, encoding="utf-8")] if os.path.exists(LEDGER) else []
+	if days:
+		cut = time.strftime("%Y-%m-%dT%H:%M", time.localtime(time.time() - days * 86400))
+		rows = [r for r in rows if r.get("start", "") >= cut]
+	if not rows:
+		print("ledger empty:", LEDGER); return
+	tot = Counter(); tw = defaultdict(Counter); files = Counter()
+	for r in rows:
+		grp = "session" if r["kind"] == "session" else "agent"
+		tot[grp + "_in"] += r["total_in"]; tot[grp + "_out"] += r["output"]; tot[grp + "_n"] += 1
+		for n, v in r["tools"].items():
+			tw[n]["calls"] += v["calls"]; tw[n]["result_tokens"] += v["result_tokens"]; tw[n]["cost_weight"] += v["cost_weight"]
+		for b in r["biggest"]:
+			files[(b["tool"], b["what"][:70])] += b["tokens"]
+	k = lambda n: f"{n/1e6:,.2f}M"
+	print(f"transcripts {len(rows)}: sessions {tot['session_n']} in {k(tot['session_in'])} out {k(tot['session_out'])}; "
+	      f"agents {tot['agent_n']} in {k(tot['agent_in'])} out {k(tot['agent_out'])}")
+	print("tools by cost weight (result tokens x later requests):")
+	for n, v in sorted(tw.items(), key=lambda kv: -kv[1]["cost_weight"])[:12]:
+		print(f"  {n:28} calls {v['calls']:6} result {v['result_tokens']/1000:8,.0f}k  weight {v['cost_weight']/1e6:8,.1f}M")
+	print("biggest results (summed per tool+target over all transcripts):")
+	for (t, w), n in files.most_common(10):
+		print(f"  {n:>7} tok  {t}: {w}")
+	print("heaviest agents (input tokens):")
+	for r in sorted([r for r in rows if r["kind"] != "session"], key=lambda r: -r["total_in"])[:8]:
+		print(f"  {r['total_in']/1000:8,.0f}k req {r['requests']:4} base {r.get('base_context',0)/1000:4,.0f}k peak {r['peak_context']/1000:5,.0f}k  {r['kind'][:70]}")
+	base = [r.get("base_context", 0) for r in rows if r.get("base_context")]
+	if base:
+		print(f"base context (first request): avg {sum(base)/len(base)/1000:,.0f}k over {len(base)} transcripts; "
+		      f"x requests = {sum(r.get('base_context',0)*r['requests'] for r in rows)/1e6:,.1f}M of {sum(r['total_in'] for r in rows)/1e6:,.1f}M input")
+
+
+def newest_session():
+	files = glob.glob(os.path.join(PROJ, "*.jsonl"))
+	return os.path.basename(max(files, key=os.path.getmtime))[:-6] if files else None
+
+
+def collect(sids, echo):
+	rows = []
+	for sid in sids:
+		for p, kind in session_files(sid):
+			row = analyse(p, kind)
+			row["session"] = sid
+			rows.append(row)
+			if echo:
+				print(fmt(row))
+	return rows
+
+
+def brief():
+	sid = newest_session()
+	if not sid:
+		print("stats: no transcript found in " + PROJ)
+		return
+	rows = collect([sid], False)
+	upsert(rows)
+	k = lambda n: f"{n/1000:,.0f}k"
+	ses = [r for r in rows if r["kind"] == "session"]
+	ags = [r for r in rows if r["kind"] != "session"]
+	if ses:
+		r = ses[0]
+		print(f"stats: session {sid[:8]} req={r['requests']} in={k(r['total_in'])} out={k(r['output'])} base_ctx={k(r['base_context'])} peak_ctx={k(r['peak_context'])}")
+	if ags:
+		big = max(ags, key=lambda r: r["peak_context"])
+		print(f"stats: {len(ags)} agent(s) in={k(sum(r['total_in'] for r in ags))}; largest peak {k(big['peak_context'])} ({big['kind'][:40]})"
+		      + ("; OVER 150k: " + str(sum(1 for r in ags if r['peak_context'] > 150000)) if any(r['peak_context'] > 150000 for r in ags) else ""))
+	tw = Counter()
+	for r in rows:
+		for n, v in r["tools"].items():
+			tw[n] += v["cost_weight"]
+	if tw:
+		print("stats: tool cost weight (result tokens x later requests): " + ", ".join(f"{n} {v/1e6:,.1f}M" for n, v in tw.most_common(3)) + f"  -> {LEDGER}")
+
+
+def agent_tokens(key):
+	rows = [json.loads(l) for l in open(LEDGER, encoding="utf-8")] if os.path.exists(LEDGER) else []
+	key = key.lower()
+	best = None
+	for r in rows:
+		if r["kind"] == "session":
+			continue
+		base = os.path.basename(r["file"]).lower()
+		if key in base or key in r["kind"].lower():
+			if not best or r.get("start", "") > best.get("start", ""):
+				best = r
+	if best:
+		# fresh tokens: input + cache creation + output (cache reads are re-reads of context, not new tokens)
+		print(f"{best['input'] + best['cache_creation'] + best['output']} {best['model']}")
+
+
+def main():
+	try:
+		sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+	except Exception:
+		pass
+	a = sys.argv[1:]
+	cmd = a[0] if a else "show"
+	if cmd == "summary":
+		summary(int(a[a.index("--days") + 1]) if "--days" in a else 0); return
+	if cmd == "brief":
+		brief(); return
+	if cmd == "agent-tokens" and len(a) > 1:
+		agent_tokens(a[1]); return
+	if cmd not in ("show", "record"):
+		print(__doc__); sys.exit(1)
+	if len(a) > 1 and a[1] == "--all":
+		sids = [os.path.basename(p)[:-6] for p in glob.glob(PROJ + "/*.jsonl")]
+	elif len(a) > 1:
+		sids = [a[1]]
+	else:
+		sids = [newest_session()]
+	if not sids or not sids[0]:
+		print("no transcript found in " + PROJ); return
+	rows = collect(sids, len(sids) == 1)
+	if cmd == "record":
+		upsert(rows)
+		print(f"recorded {len(rows)} transcript(s) of {len(sids)} session(s) -> {LEDGER}")
+
+
+if __name__ == "__main__":
+	main()

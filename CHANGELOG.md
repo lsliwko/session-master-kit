@@ -2,6 +2,22 @@
 
 All versions were developed and tested with Claude Code on macOS, 1–7 December 2026. v9 adds Linux and Windows.
 
+**Versioning (from 9.1.0, `VERSION` file, `master.py version`):** MAJOR.MINOR.PATCH.
+- **MAJOR** = breaking: state file format changes, commands or arguments removed or changed, hook configuration the user must change, any upgrade that needs a migration step.
+- **MINOR** = new features, commands or hooks that are backward compatible: old state files and old `settings.json` hooks keep working.
+- **PATCH** = fixes and docs only.
+Releases before 9.1.0 were numbered v1–v9 (v9 = 9.0.0).
+
+## 9.1.0 (7 December 2026): token statistics, section search, context cap
+Backward compatible (minor): nothing to migrate; old state and hooks keep working.
+- **Token statistics.** `tools/session-master/session-stats.py` reads the Claude Code transcripts of the project (main session and every sub-agent) and keeps a ledger in the kit's state dir: requests, input / cache-read / cache-creation / output tokens, base context, peak context, tools with result size and "cost weight" (result tokens x later requests), biggest results, files read more than once. New `master.py stats` (no arguments = record + 3 summary lines; also `show`, `record [--all]`, `summary [--days N]`, `agent-tokens AGENT`). `claim` and `agent-done` run it automatically (best effort, never fail the command; `MASTER_NO_STATS=1` turns it off). `agent-done AGENT` without `--tokens` takes the agent's tokens from the stats ledger (input + cache creation + output).
+- **Section search for docs.** `tools/session-master/doc-search.py` (SQLite FTS5, BM25, standard library, no server): `q "question"` returns the top 3 matching doc sections instead of whole files; `section FILE "Heading"`, `toc FILE`, `index`, `stats`. Index = `AGENTS.md`, `CLAUDE.md`, `README.md`, `docs/**/*.md` (configurable under `doc_search` in `.claude/session-master.json`), stored in the kit's state dir, refreshed automatically.
+- **Context-cap hook (opt-in).** `context-cap-hook.py` + `settings.context-cap.example.json`: when a SUB-AGENT's last request has more context than the cap (default 150k tokens) it is told once to write its status file and finish; at 1.5 x the cap, once more and firmer. The main session is never touched. `STATUS: PARTIAL <what is left>` now counts as a final status line, like `DONE` and `FAILED`.
+- **Smaller agent base context.** INSTRUCTIONS "v9.1: fewer tokens" (keep CLAUDE.md/AGENTS.md small, move master-only parts out); the brief template says "q before Read of docs > 20 KB" and "context < 150k, else status file and finish".
+- **Versioning.** `VERSION` file, `master.py version`, this header.
+- Tests moved into the kit: `tests/` (`test-kit.sh`, `test-kit-features.py`, `test-kit-windows.py`, `test-kit-linux.sh`).
+- Measured in the project this came from (547 transcripts, 29 sessions, 518 sub-agents): agents that went past 200k context were 47 % of the agents but 84 % of all agent input; the fixed start context (~50k tokens: system prompt + CLAUDE.md + handover + memory index) was 22 % of all input; whole-doc reads and long command outputs were the biggest cost; 94 % of the input ran on the top model. Doc lookup test (20 real lookups): whole-doc reads 500k tokens, the agents' own greps 26k, `doc-search q` 21k, with the needed rule in the top 3 for 18-19 of 20.
+
 ## v9 (7 December 2026)
 - **OS-independent.** `master.py` and the hooks run on macOS, Linux and Windows with Python 3.8+ and the standard library only. All OS differences sit in one section of `master.py` ("PLATFORM HELPERS"): file locks (`fcntl.flock` or `msvcrt.locking`), the process table (`ps` on macOS, `/proc` on Linux, one cached PowerShell call on Windows), working folder lookup, session detection (`claude`, `claude.exe`, or node running claude-code), detached processes, the shell for queued commands and keep-awake.
 - **`session-procs.py`** replaces the zsh script (same output and exit codes); `session-procs.sh` stays as a thin wrapper.
