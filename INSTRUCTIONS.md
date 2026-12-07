@@ -12,10 +12,15 @@ without a number, a stale handover, briefs written from memory. Agents end their
 agent the master starts; `status-all`, `archive`, `handover-age`; `q-add` needs `--title`; a Stop hook reminds about unnumbered questions.
 See "v7 changes" (with the upgrade steps from v6).
 
+**v6 (2026-12-02)** adds keep-awake: `master.py caffeine [MINUTES|stop|status]`; every master action renews it to one hour, so the
+machine sleeps again an hour after the last action. See "Caffeine (v6)".
+
 **v5 (2026-12-02)** adds small tools that remove recurring manual work: an **after-demo queue** (`master.py after-demo "cmd"`: one detached
 watcher runs queued commands when the open demo/process is gone), an **open-questions file** (`docs/open-questions.md` + `q-add/q-list/q-asked/q-answer`),
 **briefs from a script** (`master.py brief JOB`), and a **build-staleness check** (`tools/session-master/build-stale.py`, pattern below).
 See "v5: tools".
+
+**v4 (2026-12-02)** adds debounced batching of user messages before they go to an agent (see "v3: tokens").
 
 **v3 (2026-12-02)** adds token savings that keep decision quality: model tiering, one owner agent per job while its loop lasts,
 numbers before pictures, short HOW TOs, a fixed 6-line report and a token ledger (`agent-done --tokens`, `tokens`). See "v3: tokens".
