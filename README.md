@@ -2,7 +2,7 @@
 
 Coordination for many Claude Code sessions and sub-agents working on one project: one master session, older sessions that finish their own work and stand down, sub-agents that follow the project's rules, and fewer tokens spent.
 
-**Version 9.2.0** (see `VERSION`; `CHANGELOG.md` explains the numbering). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts.
+**Version 9.3.0** (see `VERSION`; `CHANGELOG.md` explains the numbering). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts.
 
 ## Quick install
 
@@ -22,12 +22,12 @@ Measured on a real multi-module project (many sessions, hundreds of sub-agents);
 
 | | before the kit's token rules | since (9.1.0) |
 |---|---|---|
-| sessions / sub-agents measured | 30 / 530 | 0 / 0 |
-| average input per sub-agent | 15,507k | not enough data yet |
-| median peak context of a sub-agent | 194k | not enough data yet |
-| share of agent input from agents past 200k context | 84 % | not enough data yet |
-| fixed start context x requests, share of all input | 22 % | not enough data yet |
-| input on the top model | 97 % | not enough data yet |
+| sessions / sub-agents measured | 31 / 537 | 3 / 89 |
+| average input per sub-agent | 15,614k | 10,598k |
+| median peak context of a sub-agent | 195k | 175k |
+| share of agent input from agents past 200k context | 84 % | 67 % |
+| fixed start context x requests, share of all input | 22 % | 31 % |
+| input on the top model | 97 % | 94 % |
 
 Doc search instead of reading whole docs (20 real lookups from agent work, 2026-12-07): whole-doc reads 500k tokens, the agents' own grep 26k (first step only, then more reads), `doc-search.py q` top-3 sections 21k (**-96 %** vs whole docs); the needed rule was in the top 3 in 19/20.
 Code search instead of grep and whole-file reads (20 real lookups, 2026-12-07): whole-file reads (capped at 25k per file) 227k tokens, the agents' own grep 18k, `code-search.py` 7k (**-61 %** vs grep); the needed symbol or file was in the output in 20/20.
@@ -42,6 +42,7 @@ Biggest levers found: long-running sub-agents (context cap + fresh agent), whole
 - **Process and agent registry.** Long-running processes and sub-agents are registered by PID plus start time, so the master can see which are running, finished, orphaned (their owner session died) or quiet (no status update for over an hour). Reused PIDs are detected.
 - **Safe close.** `session-procs.py` lists what a session still has running, so it only reports "safe to close this tab" when nothing is left.
 - **Finished agents are noticed.** Agents end their status file with `STATUS: DONE`; a hook registers every agent the master starts, and `status-all` gives one line per running agent.
+- **No invisible agents (9.3.0).** `brief` registers the agent it writes the brief for; `claim` and `status-all` also list recent status files without a final `STATUS:` line that nobody registered (`UNREGISTERED`) or that were marked done without one (`NO STATUS LINE`), and `QUIET > 1 h` when such an agent went silent. `brief` and `agent-add` warn when the machine's load or the number of running agents is already high.
 
 **Rules that are enforced**
 - **Master-only files and commands.** A PreToolUse hook stops non-master sessions from writing protected files (by default the handover, the open-questions file and the tasks file) or running commands reserved for the master (shared builds, demos, deploys). The question and task commands refuse to write from a non-master session too.
@@ -62,7 +63,7 @@ Biggest levers found: long-running sub-agents (context cap + fresh agent), whole
 - **Context cap for sub-agents (9.1.0, opt-in).** A hook tells a sub-agent to write its status file and finish when its context passes 150k tokens, so a fresh agent continues instead of re-reading a huge history on every request.
 
 **Smaller tools**
-- **After-demo queue.** Commands that run automatically once the user closes the open demo or app.
+- **After-demo queue.** Commands that run automatically once the user closes the open demo or app (one detached watcher that outlives the session that queued it).
 - **Open-questions file.** Unanswered questions for the user are kept in one place, with the next one to ask.
 - **Tasks file.** The user's open work, numbered `T1`, `T2`… in `docs/open-tasks.md`, with status kept current by the master (`t-add`, `t-list`, `t-status`, `t-done`).
 - **Stale handover warning.** `handover-age` (also shown by `claim` and `procs`) says when the handover is older than the work done since.

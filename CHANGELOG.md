@@ -8,6 +8,17 @@ All versions were developed and tested with Claude Code on macOS, 1–7 December
 - **PATCH** = fixes and docs only.
 Releases before 9.1.0 were numbered v1–v9 (v9 = 9.0.0).
 
+## 9.3.0 (7 December 2026): no invisible agents, safer queue, load warnings
+Backward compatible (minor): no new hook, no change to state files (new optional config keys `tooling.max_load`, `tooling.max_heavy_agents`).
+Gaps found when a new master took over from a session whose agents had never been registered:
+- **Unregistered agents are shown.** `claim` and `status-all` also scan the agent status files (`tooling.status_dir`) changed in the last 24 h whose last line is not `STATUS: DONE|FAILED`; those that no registry entry names are listed as `UNREGISTERED` (with the `agent-add` command to register them).
+- **Silently dead agents are shown.** A status file whose agent the registry marks done but that never got its `STATUS:` line is listed as `NO STATUS LINE`; either kind not updated for over an hour is `QUIET > 1 h` (an agent that wrote only "started" and died). A last line like `...; STATUS: DONE`, or `STATUS:` followed only by `TOKENS:` lines, counts as finished for this scan.
+- **`brief JOB` registers the agent** (`agent-add` with the brief's status file; owner = `--from` or the master's name; `--no-register` to only print). The Agent-tool hook merges into the same entry. A job name that already ends in `-YYYYMMDD` no longer gets a second date in its status file name.
+- **Flag-like text is refused.** `after-demo --list` used to queue "--list" as a command; `after-demo`, `post`, `q-add`, `t-add` and `brief` now exit with a usage error and write nothing when the text starts with `-` (hint: `after-demo-list`).
+- **The after-demo watcher is detached.** It is started through a short-lived middle process (new session, parent = init; Windows: detached process group) with its own log (`after-demo.log`), and registered as detached, so it outlives the session that queued it and `claim` adopts it like other detached processes.
+- **Load warnings.** `brief` and `agent-add` print a `WARNING` (never block) when the 1-minute load is above `tooling.max_load` (default 12) or at least `tooling.max_heavy_agents` (default 4) registered agents are RUNNING. Windows has no load average: the load check is skipped with a note.
+- Tests: `tests/test-kit-gaps.py` (31 checks), called by `tests/test-kit.sh`; it can also test a project's own copy of `master.py` (`KIT_TEST_MASTER`, `KIT_TEST_STATE`, `KIT_TEST_COPY`).
+
 ## 9.2.0 (7 December 2026): code search
 Backward compatible (minor): nothing to migrate; no new hook, no change to state files.
 - **`tools/session-master/code-search.py`** (SQLite FTS5, standard library only, no server): `index`, `q "words"`, `def NAME`, `outline CLASS [REGEX]`, `callers NAME`, `callees SYMBOL`, `uses TYPE`, `hier CLASS`, `stats`. Per symbol: file:line, signature, first doc sentence; a small graph of call names, `new T`, `T.member` uses and class hierarchy. Java has a brace parser (comments and strings blanked, so `fake(` in a comment is no call), Python an indent parser (def/class/docstrings), and a generic line scanner covers js/ts/tsx/jsx/kt/cs/go/rs/c/cpp/h/hpp/swift/php/rb/scala. Incremental by file mtime (also re-reads everything when the configuration changed).

@@ -23,18 +23,21 @@ Project config (optional): <project>/.claude/session-master.json, see INSTRUCTIO
                                                  # Bash run_in_background -> the harness wakes the session when it ends
 
 python3 -I tools/session-master/master.py after-demo [--pid N] [--from NAME] "COMMAND"   # queue: runs when the open demo/process (TOOLING busy rules) is gone, or PID N ends
+                                               # (9.3.0: the watcher runs DETACHED, own log; a COMMAND starting with "-" is refused)
 python3 -I tools/session-master/master.py after-demo-list | after-demo-clear | demo-open [--any]
 python3 -I tools/session-master/master.py q-add --title T [--board B] [--where "x,y"] [--asked D] "QUESTION"   # docs/open-questions.md
 python3 -I tools/session-master/master.py q-list [--all] [--full] | q-asked N | q-answer N "ANSWER" [--date D]
 python3 -I tools/session-master/master.py t-add --title T [--source S] "TASK"   # tasks file (numbered T<n>, master-only)
 python3 -I tools/session-master/master.py t-list [--all] [--full] | t-status N "doing: ..." | t-done N "RESULT" [--date D]
-python3 -I tools/session-master/master.py brief JOB [--model M] [--board B]   # filled agent-brief skeleton from the brief template
-python3 -I tools/session-master/master.py status-all   # every not-done agent: status-file age + last STATUS/log line (1 line each)
+python3 -I tools/session-master/master.py brief JOB [--model M] [--board B] [--from OWNER] [--no-register]   # filled agent-brief skeleton
+                                               # from the brief template; 9.3.0: also registers the agent (agent-add) + load WARNING
+python3 -I tools/session-master/master.py status-all   # every not-done agent: status-file age + last STATUS/log line (1 line each);
+                                               # 9.3.0: + UNREGISTERED status files (24 h, no final STATUS line), QUIET > 1 h
 python3 -I tools/session-master/master.py archive AGENT... | archive --orphaned-before YYYY-MM-DD   # hide old/orphaned agents (kept; procs --all shows them)
 python3 -I tools/session-master/master.py handover-age # minutes since the handover changed + files changed after it (HANDOVER STALE)
 python3 -I tools/session-master/master.py agent-hook   # PostToolUse hook on the Agent tool: auto agent-add (fails open)
 python3 -I tools/session-master/master.py stop-hook    # Stop hook: question to the user without a Q<n> -> reminder (fails open)
-python3 -I tools/session-master/master.py version      # 9.1.0: kit version (VERSION file)
+python3 -I tools/session-master/master.py version      # kit version (VERSION file; 9.3.0)
 python3 -I tools/session-master/master.py stats [show|record|summary [--days N]|brief|agent-tokens AGENT]   # 9.1.0: token statistics of sessions + agents (session-stats.py); no args = record + 3-line summary; `claim` and `agent-done` run it automatically
 python3 -I tools/session-master/master.py platform-check   # v9: self-test of the OS helpers (locks, process table, keep-awake); exit 0 = OK
 Works on macOS, Linux and Windows (Python 3.8+, stdlib only); all OS differences are in the PLATFORM HELPERS section below.
@@ -357,6 +360,34 @@ def keepawake_alive(pid):
 	r = proc_row(pid) if pid else None
 	return bool(r) and any(k in r["cmd"] for k in ("caffeinate", "systemd-inhibit", KEEPAWAKE_MARKER))
 
+
+def load_1min():
+	"""1-minute load average; None where the OS has none (Windows). $MASTER_TEST_LOAD overrides (tests)."""
+	v = os.environ.get("MASTER_TEST_LOAD")
+	if v:
+		return float(v)
+	try:
+		return os.getloadavg()[0]
+	except (AttributeError, OSError):
+		return None
+
+
+_SPAWN_DETACHED = ("import subprocess,sys\n"
+                   "kw={'creationflags':0x00000008|0x00000200|0x08000000} if sys.platform.startswith('win') else {'start_new_session':True}\n"
+                   "log=open(sys.argv[1],'a')\n"
+                   "p=subprocess.Popen(sys.argv[2:],stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,close_fds=True,**kw)\n"
+                   "print(p.pid)\n")
+
+
+def spawn_detached(argv, log):
+	"""9.3.0: start ARGV fully DETACHED from this session: a short-lived middle process starts it in a new session (Windows: detached
+	process group) and exits at once, so its parent is init (POSIX) / gone (Windows) and it outlives the session that queued it.
+	Output -> LOG (appended). Returns the pid."""
+	os.makedirs(os.path.dirname(os.path.abspath(log)), exist_ok=True)
+	r = subprocess.run([sys.executable, "-I", "-c", _SPAWN_DETACHED, log] + list(argv), stdin=subprocess.DEVNULL,
+	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+	return int(r.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+
 def find_project():
 	p = os.environ.get("CLAUDE_PROJECT_DIR")
 	if p:
@@ -443,6 +474,7 @@ def claim(name):
 	live = adopt(name)
 	if live:
 		print(f"ADOPTED {len(live)} running process(es)/agent(s) -> `master.py procs`; watch: Bash run_in_background `master.py proc-wait`")
+	unreg_lines(claim_view=True)
 	handover_stale_line()
 	if os.environ.get("MASTER_NO_STATS") != "1":
 		run_stats(["brief"])	# 9.1.0: record the token statistics of the newest session + its agents (best effort)
@@ -471,7 +503,7 @@ def proc_alive(e):
 	return alive(e["pid"]) and proc_start_time(e["pid"]) == e.get("lstart")
 
 
-def proc_add(owner, pid, what, log=None, status=None):
+def proc_add(owner, pid, what, log=None, status=None, detached=None):
 	if not alive(pid):
 		sys.exit(f"pid {pid} is not running")
 	os.makedirs(os.path.dirname(PROCS), exist_ok=True)
@@ -481,7 +513,7 @@ def proc_add(owner, pid, what, log=None, status=None):
 		cmd = (ps(pid) or (0, ""))[1]
 		procs.append({"pid": pid, "lstart": proc_start_time(pid), "owner": owner, "what": what, "cmd": cmd[:200],
 		              "log": os.path.abspath(log) if log else None, "status": status, "added": time.strftime("%Y-%m-%d %H:%M:%S"),
-		              "detached": is_detached(pid)})
+		              "detached": is_detached(pid) if detached is None else bool(detached)})
 		write_procs(procs)
 	print(f"registered pid {pid} for {owner}: {what}")
 
@@ -528,7 +560,7 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 LEDGER = os.path.join(os.path.dirname(PROCS), "token-ledger.jsonl")	# one line per finished agent (user 2026-12-02: token ledger)
 
 
-VERSION_FALLBACK = "9.1.1"
+VERSION_FALLBACK = "9.3.0"
 
 
 def kit_version():
@@ -822,7 +854,8 @@ def status_all():
 	for e in sync_status_done():
 		print(f"{e['agent']}: DONE (status file) | {e.get('final')}")
 	rows = [e for e in read_procs() if e.get("kind") == "agent" and not e.get("archived") and agent_state(e) != "DONE"]
-	if not rows:
+	unreg = unreg_lines()
+	if not rows and not unreg:
 		print("no running agents")
 	for e in rows:
 		st = agent_state(e)
@@ -834,6 +867,89 @@ def status_all():
 			print(f"{e['agent']} {st} ({e['owner']}), status {_ago(os.path.getmtime(sp))} old | {status_last(e['status'])}")
 		else:
 			print(f"{e['agent']} {st} ({e['owner']}), no status file{' ' + e['status'] if e.get('status') else ''}")
+
+
+_STATUS_ANY = re.compile(r"\bSTATUS: (DONE|FAILED|PARTIAL)\b")
+
+
+def _looks_finished(p):
+	"""Scan only (status_final stays strict): the last non-empty line, ignoring trailing `TOKENS:` lines (written by agent-done), names
+	`STATUS: DONE|FAILED|PARTIAL` anywhere (agents sometimes write `...; STATUS: DONE`)."""
+	lines = [l.strip() for l in _status_lines(p) if l.strip()]
+	while lines and lines[-1].startswith("TOKENS:"):
+		lines.pop()
+	return bool(lines) and bool(_STATUS_ANY.search(lines[-1]))
+
+
+def unregistered_status_files(hours=24):
+	"""9.3.0 (kit gap 1+2): agent status files (TOOLING["status_dir"]/*.md) changed in the last HOURS without a final
+	`STATUS: DONE|FAILED ...` line and with no live registry entry: "UNREGISTERED" (no entry at all: an agent started without agent-add
+	was invisible to claim/status-all) or "NO STATUS LINE" (the registry marks it done, the agent never wrote STATUS: died silently?).
+	Returns [(path, mtime, quiet, kind)], newest first; quiet = not updated for over 1 h."""
+	sdir = os.path.join(REPO, TOOLING.get("status_dir", "docs/agent-status"))
+	entries = {}
+	for e in read_procs():
+		if e.get("kind") == "agent" and e.get("status"):
+			entries.setdefault(_norm_status(e["status"]), []).append(e)
+	now = time.time()
+	out = []
+	for p in glob.glob(os.path.join(sdir, "*.md")):
+		try:
+			t = os.path.getmtime(p)
+		except OSError:
+			continue
+		if now - t > hours * 3600 or _looks_finished(p):
+			continue
+		es = entries.get(os.path.normpath(p), [])
+		if any(not e.get("done") and not e.get("archived") for e in es):
+			continue	# registered and not done: status-all shows it as RUNNING/QUIET/ORPHANED
+		if es and all(e.get("archived") for e in es):
+			continue
+		out.append((p, t, now - t > 3600, "NO STATUS LINE" if es else "UNREGISTERED"))
+	return sorted(out, key=lambda x: x[1], reverse=True)
+
+
+def unreg_lines(claim_view=False):
+	"""Print the unregistered / no-STATUS status files (status-all: one line each; claim: one summary line). Returns how many."""
+	rows = unregistered_status_files()
+	if not rows:
+		return 0
+	stem = lambda p: os.path.splitext(os.path.basename(p))[0]
+	if claim_view:
+		unreg = [stem(p) for p, t, q, k in rows if k == "UNREGISTERED"]
+		nost = [stem(p) for p, t, q, k in rows if k != "UNREGISTERED"]
+		quiet = [stem(p) for p, t, q, k in rows if q]
+		print(f"UNREGISTERED: {len(unreg)} agent status file(s) changed in 24 h without a final STATUS line and not in the registry"
+		      + (": " + ", ".join(unreg[:12]) + (" ..." if len(unreg) > 12 else "") if unreg else "")
+		      + (f"; marked done but NO STATUS LINE: {', '.join(nost[:12])}" if nost else "")
+		      + (f"; QUIET > 1 h: {', '.join(quiet[:12])}" if quiet else "") + " -> `master.py status-all`; register live ones with agent-add")
+		return len(rows)
+	for p, t, q, k in rows:
+		rel = os.path.relpath(p, REPO).replace("\\", "/")
+		how = (f"not in the registry: `master.py agent-add --from OWNER JOB \"what\" --status {rel}`" if k == "UNREGISTERED" else
+		       "registry says done, but the agent never wrote its STATUS line: died silently? check its result, start a fresh agent if needed")
+		print(f"{stem(p)} {'QUIET > 1 h ' if q else ''}{k} ({how}), status {_ago(t)} old | {status_last(p)}")
+	return len(rows)
+
+
+def load_warnings(skip_agent=None):
+	"""9.3.0 (kit gap 5): WARNING lines on stderr when the 1-minute load is over TOOLING["max_load"] (default 12) or at least
+	TOOLING["max_heavy_agents"] (default 4) registered agents are RUNNING (every RUNNING agent counts as heavy). Never blocks."""
+	lim = float(TOOLING.get("max_load", 12))
+	maxa = int(TOOLING.get("max_heavy_agents", 4))
+	ld = load_1min()
+	if ld is None:
+		print("# load check: this OS has no load average (Windows): skipped", file=sys.stderr)
+	elif ld > lim:
+		print(f"WARNING: 1-minute load {ld:.1f} > {lim:g}: start no further heavy agent now (wait, or nice -n 20 + one heavy job)", file=sys.stderr)
+	try:
+		run = [e for e in read_procs() if e.get("kind") == "agent" and not e.get("archived") and e.get("agent") != skip_agent
+		       and agent_state(e) == "RUNNING"]
+	except Exception:
+		run = []
+	if len(run) >= maxa:
+		print(f"WARNING: {len(run)} agents registered RUNNING (limit {maxa} heavy agents): "
+		      + ", ".join(e.get("agent", "?") for e in run[:8]) + " -> wait for one to finish", file=sys.stderr)
 
 
 def archive(names=(), before=None):
@@ -1244,6 +1360,8 @@ TOOLING = {
 	"questions_file": "docs/open-questions.md",
 	"tasks_file": "docs/open-tasks.md",
 	"skip_dirs": [],	# top-level folders never looked into (procs "recent:", handover-age), e.g. ["backup", "assets"]
+	"max_load": 12,	# 9.3.0: brief/agent-add WARN when the 1-minute load is higher (no load average on Windows: skipped)
+	"max_heavy_agents": 4,	# 9.3.0: brief/agent-add WARN when this many registered agents are RUNNING
 	"pitfalls": [
 		"PITFALL: source edits go through the Edit tool (keeps line endings and exact bytes); scripted rewrites (python/sed) only for byte-safe data files: an inline rewrite once cut a wrong brace -> hundreds of compile errors.",
 		"PITFALL: never wait for a process with `pgrep -f PATTERN` inside a `bash -c`/zsh command line: the waiting shell matches itself. Wait on a PID, or ask the master for `master.py after-demo`.",
@@ -1342,15 +1460,16 @@ def after_demo_add(cmd, pid=None, owner="master"):
 		pos = len(q)
 	spawned = None
 	if not _watcher_running():
-		spawned = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "after-demo-watch"], **detach_kwargs(),
-		                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+		# 9.3.0 (kit gap 4): DETACHED (new session, parent = init, own log), so it outlives the session that queued it; registered as
+		# detached -> `claim` adopts it like other detached processes
+		spawned = spawn_detached([sys.executable, "-I", os.path.abspath(__file__), "after-demo-watch"], AFTER_LOG)
 		time.sleep(0.5)
 		try:
-			proc_add(owner, spawned.pid, "after-demo queue watcher (runs queued commands when the open demo closes)", log=AFTER_LOG)
+			proc_add(owner, spawned, "after-demo queue watcher (runs queued commands when the open demo closes)", log=AFTER_LOG, detached=True)
 		except SystemExit:
 			pass
 	wait = f"pid {pid} ends" if pid else "no demo is open (" + ("a demo is open now" if busy_matches() else "none open now: starts at once") + ")"
-	print(f"queued #{seq} (position {pos}): {cmd!r}; runs when {wait}; log {AFTER_LOG}; watcher {'started pid ' + str(spawned.pid) if spawned else 'already running'}")
+	print(f"queued #{seq} (position {pos}): {cmd!r}; runs when {wait}; log {AFTER_LOG}; watcher {'started DETACHED pid ' + str(spawned) if spawned else 'already running'}")
 
 
 def after_demo_watch():
@@ -1613,13 +1732,15 @@ def _norm(s):
 	return re.sub(r"[^a-z0-9]", "", s.lower())
 
 
-def brief(job, model="top", board=None):
+def brief(job, model="top", board=None, owner=None, register=True):
 	tpl_path = os.path.join(REPO, TOOLING.get("template", "templates/brief-template.md"))
 	text = open(tpl_path).read()
 	m = re.search(r"(?s)```\n(.*?)\n```", text)
 	if not m:
 		sys.exit(f"no ``` block in {tpl_path}")
 	b = m.group(1)
+	if re.search(r"-\d{8}$", job):	# job already dated: no doubled date in the status file name
+		b = b.replace("<job>-<yyyymmdd>", job)
 	b = b.replace("<job>", job).replace("<yyyymmdd>", time.strftime("%Y%m%d"))
 	b = re.sub(r"<top \| sonnet \| haiku>", model, b)
 	# earlier status files of this job / board
@@ -1640,6 +1761,20 @@ def brief(job, model="top", board=None):
 	print(b)
 	left = sorted(set(re.findall(r"<[^<>\n]{2,60}>", b)))
 	print(f"\n# master.py brief: now fill sections 1 (user's words), 2 goal, 3 acceptance checks, 4 out of scope; placeholders left: {len(left)}", file=sys.stderr)
+	if not register:
+		return
+	# 9.3.0 (kit gap 1): register the agent now, so a forgotten agent-add cannot hide it (the Agent-tool hook later merges into this
+	# entry through the same status file)
+	r_named, r_any = _status_res()
+	sm = r_named.search(b) or r_any.search(b)
+	status = sm.group(1) if sm else os.path.join(TOOLING.get("status_dir", "docs/agent-status"), job + ".md").replace("\\", "/")
+	owner = owner or (read_lock() or {}).get("name") or "master"
+	load_warnings(skip_agent=job)
+	try:
+		agent_add(owner, job, f"brief {job} (registered by master.py brief, model {model})", status, quiet=True)
+		print(f"# master.py brief: registered agent {job} (owner {owner}, status file {status}); `agent-done {job}` when it finishes", file=sys.stderr)
+	except Exception as ex:
+		print(f"# master.py brief: could not register {job} ({ex}): run agent-add by hand", file=sys.stderr)
 
 
 def _opt(args, name, default=None):
@@ -1758,8 +1893,8 @@ def tooling_main(cmd, args):
 	elif cmd == "after-demo":
 		pid = _opt(args, "--pid")
 		owner = _opt(args, "--from", "master")
-		if not args:
-			sys.exit('usage: master.py after-demo [--pid N] [--from NAME] "command"')
+		if not args or args[0].startswith("-"):	# 9.3.0 (kit gap 3): `after-demo --list` once queued "--list" as a command
+			sys.exit('usage: master.py after-demo [--pid N] [--from NAME] "command"  (nothing queued; to see the queue: master.py after-demo-list)')
 		after_demo_add(" ".join(args), int(pid) if pid else None, owner)
 	elif cmd == "after-demo-watch":
 		after_demo_watch()
@@ -1821,9 +1956,11 @@ def tooling_main(cmd, args):
 		except Exception:
 			pass
 		sys.exit(0)
-	elif cmd == "brief" and args:
+	elif cmd == "brief" and args and not args[0].startswith("-"):
 		job = args.pop(0)
-		brief(job, _opt(args, "--model", "top"), _opt(args, "--board"))
+		reg = "--no-register" not in args
+		args = [a for a in args if a != "--no-register"]
+		brief(job, _opt(args, "--model", "top"), _opt(args, "--board"), _opt(args, "--from"), reg)
 	else:
 		return False
 	return True
@@ -1857,6 +1994,8 @@ def main():
 			      "'no master lock: you are elected (youngest), run tools/session-master/master.py claim <your name>'")
 			sys.exit(3)
 	elif cmd == "post" and len(args) >= 4 and args[1] == "--from":
+		if args[3].startswith("-"):	# 9.3.0: an unknown flag is a usage error, not the post text
+			sys.exit('usage: master.py post --from NAME "TEXT"  (unknown flag ' + args[3] + '; nothing posted)')
 		post(args[2], " ".join(args[3:]))
 	elif cmd == "proc-add" and len(args) >= 5 and args[1] == "--from":
 		opts = {}
@@ -1866,6 +2005,7 @@ def main():
 			rest = rest[2:]
 		proc_add(args[2], int(args[3]), args[4], **opts)
 	elif cmd == "agent-add" and len(args) == 7 and args[1] == "--from" and args[5] == "--status":
+		load_warnings(skip_agent=args[3])
 		agent_add(args[2], args[3], args[4], args[6])
 	elif cmd == "agent-done" and len(args) >= 2:
 		opts = {}

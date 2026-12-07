@@ -14,6 +14,8 @@
     "template": "templates/brief-template.md",
     "status_dir": "docs/agent-status",
     "questions_file": "docs/open-questions.md",
-    "tasks_file": "docs/open-tasks.md"
+    "tasks_file": "docs/open-tasks.md",
+    "max_load": 12,
+    "max_heavy_agents": 4
   }
 }

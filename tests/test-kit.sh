@@ -1,5 +1,5 @@
 #!/bin/bash
-# Checks the session-master kit (9.2.0; the kit folder, or a zip of it) in a temp folder: usage, commands against a temp registry, hook pipe-tests,
+# Checks the session-master kit (9.3.0; the kit folder, or a zip of it) in a temp folder: usage, commands against a temp registry, hook pipe-tests,
 # platform helpers (locks, process table, keep-awake, after-demo, session-procs.py), Windows code paths (mock), no names.
 # Usage: tests/test-kit.sh [KIT_FOLDER|ZIP]   (default: the folder above tests/)   (touches nothing outside its temp folder; Linux: also runs in Docker)
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -91,5 +91,7 @@ PAT="A""OF|ao""f-dev|Age"" of Fear|sli""wko|lesz""ek"
 cat "$T/names.txt"
 python3 "$HERE/test-kit-features.py" "$P" >"$T/feat.txt" 2>&1; ok $? "9.2.0 features (version, stats, doc-search, code-search, context-cap hook; test-kit-features.py)"
 grep -v "^PASS" "$T/feat.txt"
+python3 "$HERE/test-kit-gaps.py" "$P" >"$T/gaps.txt" 2>&1; ok $? "9.3.0 gaps (unregistered/quiet status files, brief registers, flag text refused, detached watcher, load warnings; test-kit-gaps.py)"
+grep -v "^PASS" "$T/gaps.txt"
 rm -rf "$T"
 [ $fail = 0 ] && echo "ALL PASS" || { echo "SOME FAILED"; exit 1; }

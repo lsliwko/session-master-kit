@@ -1,4 +1,4 @@
-# Session-master kit 9.2.0: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
+# Session-master kit 9.3.0: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
 
 **Why:** long sessions get expensive. Start a NEW session whenever context gets big (~200k tokens), but leave the old one open until its
 background agents finish. Without rules, two sessions then act at once: duplicated work, clashing builds, two rewrites of the handover,
@@ -7,6 +7,10 @@ lost reports. This kit makes the newest session the **master** and turns older o
 **Version numbers (from 9.1.0; file `VERSION`, `master.py version`):** MAJOR.MINOR.PATCH. MAJOR = breaking (state file format, commands or
 arguments removed or changed, hook configuration the user must change, a migration step is needed); MINOR = new features, commands or hooks
 that are backward compatible (old state + settings keep working); PATCH = fixes and docs only. Earlier releases v1-v9 = 1.0.0-9.0.0.
+
+**9.3.0 (2026-12-07)** closes gaps seen at a master handover: `claim`/`status-all` list UNREGISTERED and QUIET agent status files,
+`brief` registers the agent, flag-like text is refused (`after-demo --list`), the after-demo watcher runs detached, `brief`/`agent-add`
+warn at high load. Backward compatible. See "9.3.0: no invisible agents".
 
 **9.2.0 (2026-12-07)** adds `code-search.py` (symbol and call-graph search over source code, configured in `.claude/session-master.json` `code_search`; see "9.2.0: code search"). Backward compatible.
 
@@ -85,8 +89,8 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
 | `after-demo [--pid N] [--from NAME] "COMMAND"` | master | queue a command that runs when the open demo (a process matching the config `tooling.busy` rules) is gone for 2 polls, or when PID N ends; queue order kept; ONE detached watcher (registered with `proc-add`, no time limit, ends when the queue is empty; log `after-demo.log` in the state dir). Matching is done in Python on parsed `ps` output, never with a `pgrep -f` pattern inside a shell command line (the waiting shell matches itself: deadlock) |
 | `after-demo-list` / `after-demo-clear` / `demo-open [--any]` | master | show the queue + watcher / empty it / exit 0 when a `game: true` busy rule matches (`--any`: any busy rule) |
 | `q-add --title T [--board B --where "x,y" --asked D] "QUESTION"` (v7: `--title` required), `q-list [--all\|--full]`, `q-asked N`, `q-answer N "ANSWER" [--date D]` | master | `docs/open-questions.md`: numbered entries (asked / last asked, board, where = coordinates, question, status), Open + Answered sections. `q-list` ends with `ASK NEXT` = least recently asked; re-ask it after every closed demo, `q-asked N`; when answered `q-answer` moves it to Answered |
-| `brief JOB [--model M] [--board B]` | master | prints the brief template filled: hard-rules line, status file, own-cache path, earlier status files of the job/board, pitfalls from config, 6-line report; the master then fills in the user's words, goal, checks, out of scope |
-| `status-all` (v7) | master | one line per not-done agent: name, RUNNING/QUIET/ORPHANED, status-file age, last `STATUS:` line or last log line |
+| `brief JOB [--model M] [--board B] [--from OWNER] [--no-register]` | master | prints the brief template filled: hard-rules line, status file, own-cache path, earlier status files of the job/board, pitfalls from config, 6-line report; the master then fills in the user's words, goal, checks, out of scope. 9.3.0: also registers the agent (`agent-add`, owner `--from` or the master; `--no-register` = print only) and warns at high load (see "9.3.0") |
+| `status-all` (v7) | master | one line per not-done agent: name, RUNNING/QUIET/ORPHANED, status-file age, last `STATUS:` line or last log line; 9.3.0: also `UNREGISTERED` status files (changed in 24 h, no final `STATUS:` line, in no registry entry) and `NO STATUS LINE` ones (registry says done), `QUIET > 1 h` when not updated for an hour |
 | `archive AGENT...` / `archive --orphaned-before YYYY-MM-DD` (v7) | master | hide old/orphaned agents from procs/status-all/proc-wait/claim; kept with an `archived` stamp, `procs --all` shows them; `job` also matches `job-YYYYMMDD` |
 | `handover-age` (v7) | master | minutes since the handover (first `protected_files` entry) changed + tracked/untracked files changed after it (`git status`, read-only); `claim`/`procs` print `HANDOVER STALE` when > 25 files or > 3 h |
 | `agent-hook` / `stop-hook` (v7) | settings.json | PostToolUse on `Agent`: auto `agent-add`; Stop: reminder when the last message asks an unnumbered question. Both fail open |
@@ -179,6 +183,27 @@ Measured in the first project: 10 agents in one morning = 1.7M tokens, ~170k eac
   Example wrapper: `build-stale.py --src app/src --out build/classes || ./build.sh`. Reads timestamps only.
 - **Board/expensive agents:** the top model keeps the decisions; repeated measuring loops (verify scripts, seam/lint checks after every tweak, contact
   sheets) go to a sonnet helper that reports numbers only (also in `templates/brief-template.md`).
+
+## 9.3.0: no invisible agents (2026-12-07)
+Found when a new master took over from a session whose three running agents were never registered (`claim` said "no running agents")
+and one agent had died after writing only "started":
+- `claim` prints one `UNREGISTERED: ...` line and `status-all` one line per status file in `tooling.status_dir` that changed in the last
+  24 h, does not end with `STATUS: DONE|FAILED`, and is named by no registry entry (`UNREGISTERED`) or only by entries marked done
+  (`NO STATUS LINE`: the agent never wrote its STATUS line). Not updated for over an hour -> `QUIET > 1 h`.
+  Register the live ones with `agent-add`, start a fresh agent for the dead ones, or let them write their final `STATUS:` line.
+- `brief JOB` registers the agent itself (status file from the brief, owner = `--from` or the master's name), so a forgotten `agent-add`
+  cannot happen; `--no-register` only prints. Running `brief` twice keeps one entry; the Agent-tool hook merges into it.
+- `after-demo`, `post`, `q-add`, `t-add` and `brief` refuse text that starts with `-` (unknown flag): usage error, nothing written.
+- The after-demo watcher is started DETACHED (middle process, new session, parent = init; Windows: detached process group) with its own
+  log and registered as detached: it no longer dies with the session that queued the command. A watcher already running keeps running;
+  the new start applies the next time the queue starts.
+- Load gate: `brief` and `agent-add` print `WARNING:` lines (they never block) when the 1-minute load is above `tooling.max_load`
+  (default 12) or `tooling.max_heavy_agents` (default 4) registered agents are already RUNNING (every RUNNING agent counts). Windows has
+  no load average: skipped with a note.
+
+### Upgrade from 9.2.0
+Copy `tools/session-master/master.py` and both `VERSION` files. Optional: `tooling.max_load` / `tooling.max_heavy_agents` in
+`.claude/session-master.json`. Nothing else changes.
 
 ## 9.2.0: code search (2026-12-07)
 `python3 -I tools/session-master/code-search.py index` once per session (0.2 s when nothing changed), then use it BEFORE `grep -rn` over source or
