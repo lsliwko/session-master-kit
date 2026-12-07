@@ -2,7 +2,7 @@
 
 Coordination for many Claude Code sessions and sub-agents working on one project: one master session, older sessions that finish their own work and stand down, sub-agents that follow the project's rules, and fewer tokens spent.
 
-**Version 9.1.0** (see `VERSION`; `CHANGELOG.md` explains the numbering). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts.
+**Version 9.1.1** (see `VERSION`; `CHANGELOG.md` explains the numbering). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts.
 
 ## Quick install
 
@@ -15,6 +15,23 @@ The agent follows "Install into a project" in `INSTRUCTIONS.md`: it copies the t
 Long Claude Code sessions get expensive, so it pays to start a new session once the context grows large. But the old session usually still has background agents running. Without rules, two sessions then act at once. Work is duplicated, builds clash, the handover file is rewritten twice and reports go missing.
 
 This kit makes the newest session the **master**. Older sessions finish their own work, report to the master and go idle. Rules for sub-agents are enforced by hooks, not left to the model to remember.
+
+<!-- token-stats:start -->
+## Measured token savings
+Measured on a real multi-module project (many sessions, hundreds of sub-agents); updated with every kit release (2026-12-07). Input tokens include cache reads.
+
+| | before the kit's token rules | since (9.1.0) |
+|---|---|---|
+| sessions / sub-agents measured | 29 / 520 | 0 / 0 |
+| average input per sub-agent | 15,634k | not enough data yet |
+| median peak context of a sub-agent | 195k | not enough data yet |
+| share of agent input from agents past 200k context | 84 % | not enough data yet |
+| fixed start context x requests, share of all input | 22 % | not enough data yet |
+| input on the top model | 97 % | not enough data yet |
+
+Doc search instead of reading whole docs (20 real lookups from agent work, 2026-12-07): whole-doc reads 500k tokens, the agents' own grep 26k (first step only, then more reads), `doc-search.py q` top-3 sections 21k (**-96 %** vs whole docs); the needed rule was in the top 3 in 19/20.
+Biggest levers found: long-running sub-agents (context cap + fresh agent), whole-doc reads (doc search), big early outputs (re-read on every later request), top model for routine checks (tiering). `master.py stats` measures your own project.
+<!-- token-stats:end -->
 
 ## What it does
 

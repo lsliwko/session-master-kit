@@ -46,9 +46,11 @@ def fixture(ctx):
 # ---- VERSION ----
 v1 = open(os.path.join(P, "VERSION"), encoding="utf-8").read().strip()
 v2 = open(os.path.join(TOOLS, "VERSION"), encoding="utf-8").read().strip()
-ok(v1 == v2 == "9.1.0", "VERSION files (kit root, tools/session-master) = 9.1.0")
+import re as _re
+ok(v1 == v2 and _re.fullmatch(r"\d+\.\d+\.\d+", v1) is not None, "VERSION files (kit root, tools/session-master) equal, MAJOR.MINOR.PATCH")
 rc, out = run("master.py", "version")
-ok(rc == 0 and out.strip() == "9.1.0", "master.py version prints 9.1.0")
+ok(rc == 0 and out.strip() == v1, "master.py version prints the VERSION file")
+ok(("## " + v1 + " ") in open(os.path.join(P, "CHANGELOG.md"), encoding="utf-8").read() and ("**Version " + v1 + "**") in open(os.path.join(P, "README.md"), encoding="utf-8").read(), "CHANGELOG + README name the VERSION")
 ok("version" in run("master.py", "--help")[1] and "stats" in run("master.py", "--help")[1], "usage lists version + stats")
 
 # ---- stats ----

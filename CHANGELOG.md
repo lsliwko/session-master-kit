@@ -8,6 +8,10 @@ All versions were developed and tested with Claude Code on macOS, 1–7 December
 - **PATCH** = fixes and docs only.
 Releases before 9.1.0 were numbered v1–v9 (v9 = 9.0.0).
 
+## 9.1.1 (7 December 2026): measured token savings in the README
+Docs only (patch).
+- README "Measured token savings": before/after table (sub-agent input, peak context, share of input from agents past 200k context, fixed start context, top-model share) and the doc-search lookup test. Refreshed with every release from the stats ledger, so the trend since the kit's token rules becomes visible.
+
 ## 9.1.0 (7 December 2026): token statistics, section search, context cap
 Backward compatible (minor): nothing to migrate; old state and hooks keep working.
 - **Token statistics.** `tools/session-master/session-stats.py` reads the Claude Code transcripts of the project (main session and every sub-agent) and keeps a ledger in the kit's state dir: requests, input / cache-read / cache-creation / output tokens, base context, peak context, tools with result size and "cost weight" (result tokens x later requests), biggest results, files read more than once. New `master.py stats` (no arguments = record + 3 summary lines; also `show`, `record [--all]`, `summary [--days N]`, `agent-tokens AGENT`). `claim` and `agent-done` run it automatically (best effort, never fail the command; `MASTER_NO_STATS=1` turns it off). `agent-done AGENT` without `--tokens` takes the agent's tokens from the stats ledger (input + cache creation + output).

@@ -528,7 +528,7 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 LEDGER = os.path.join(os.path.dirname(PROCS), "token-ledger.jsonl")	# one line per finished agent (user 2026-12-02: token ledger)
 
 
-VERSION_FALLBACK = "9.1.0"
+VERSION_FALLBACK = "9.1.1"
 
 
 def kit_version():
