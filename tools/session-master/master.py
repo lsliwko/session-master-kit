@@ -33,6 +33,7 @@ python3 -I tools/session-master/master.py brief JOB [--model M] [--board B] [--f
 python3 -I tools/session-master/master.py brief-check JOB   # exit 1 while the brief file still has <placeholders>
                                                # from the brief template; 9.3.0: also registers the agent (agent-add) + load WARNING
 python3 -I tools/session-master/master.py keep-list [--names]   # 9.6.0: jobs no cleanup may delete (named in an OPEN question; status says NOT installed / ready to install / waiting)
+python3 -I tools/session-master/master.py close-status --all "REASON" [--min-hours 24] [--dry]   # 9.7.0: close every --list row quiet that long
 python3 -I tools/session-master/master.py close-status JOB "REASON" | close-status --list   # 9.6.0: append a dated line + STATUS: DONE (claim/status-all print it for finished jobs without a STATUS line)
 python3 -I tools/session-master/master.py q-note N[,N]   # 9.6.0: demo turn-log text: options + what a bare OK means (q-add --default a|TEXT)
 python3 -I tools/session-master/master.py code-agents [FILE ...]   # 9.6.0: RUNNING agents whose status/brief names FILE (build-stale.py prints WAIT for them)
@@ -2091,7 +2092,7 @@ def close_lines(claim_view=False, show=None):
 	if claim_view:
 		print("NO STATUS LINE but over: %d status file(s) (T-task done or quiet > 24 h); look at the end of each, then e.g. %s"
 		      % (len(rows), " | ".join('master.py close-status %s "why"' % j for j, p, w in rows[:3]))
-		      + (" ... (all: master.py close-status --list)" if len(rows) > 3 else ""))
+		      + (" ... (all: master.py close-status --list; close them all: close-status --all \"why\")" if len(rows) > 3 else ""))
 		return len(rows)
 	show = int(TOOLING.get("close_show", 10)) if show is None else show
 	for j, p, w in rows[:show]:
@@ -2099,6 +2100,22 @@ def close_lines(claim_view=False, show=None):
 	if len(rows) > show:
 		print("... %d more status files without a STATUS line whose work looks over: master.py close-status --list" % (len(rows) - show))
 	return len(rows)
+
+
+def close_all(reason, min_hours=24.0, dry=False):
+	"""9.7.0: close-status for every close_candidates() row not updated for MIN_HOURS or more. Returns how many."""
+	now = time.time()
+	n = 0
+	for j, p, w in close_candidates():
+		if now - os.path.getmtime(p) < min_hours * 3600:
+			continue
+		if dry:
+			print("would close %s (%s)" % (j, ", ".join(w)))
+		else:
+			close_status(j, reason)
+		n += 1
+	print("%s %d status file(s)" % ("would close" if dry else "closed", n))
+	return n
 
 
 _CODE_EXTS = (".java", ".kt", ".scala", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".cs", ".c", ".cpp", ".h", ".hpp", ".swift", ".m", ".py")
@@ -2156,6 +2173,15 @@ def build_hint():
 	if run:
 		print("build: not checked, code agent(s) still RUNNING: %s (compile the main build when the last one finishes)"
 		      % ", ".join(a for a, k, n in run[:5]))
+		return
+	try:	# 9.7.0: an agent nobody registered is invisible to code_agents(); a fresh UNREGISTERED status file may be one editing code
+		active = [os.path.splitext(os.path.basename(p))[0] for p, t, quiet, k in unregistered_status_files()
+		          if k == "UNREGISTERED" and not quiet]
+	except Exception:
+		active = []
+	if active:
+		print("build: not checked, UNREGISTERED agent status file(s) updated in the last hour: %s (agent-add them, or wait until they "
+		      "end with STATUS:, then compile)" % ", ".join(active[:5]))
 		return
 	try:
 		r = subprocess.run(list(cmd), cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
@@ -2407,6 +2433,18 @@ def tooling_main(cmd, args):
 	elif cmd == "close-status" and args == ["--list"]:	# 9.6.0: every status file without a STATUS line whose work looks over
 		if not close_lines(show=10 ** 6):
 			print("no status file to close")
+	elif cmd == "close-status" and args[:1] == ["--all"]:	# 9.7.0: close every --list row quiet for >= --min-hours (default 24)
+		rest = [a for a in args[1:]]
+		mh = 24.0
+		if "--min-hours" in rest:
+			i = rest.index("--min-hours")
+			mh = float(rest[i + 1])
+			del rest[i:i + 2]
+		dry = "--dry" in rest
+		rest = [a for a in rest if a != "--dry"]
+		if not rest or rest[0].startswith("-"):
+			sys.exit('usage: master.py close-status --all "REASON" [--min-hours H] [--dry]')
+		close_all(" ".join(rest), mh, dry)
 	elif cmd == "close-status" and len(args) >= 2 and not args[0].startswith("-"):	# 9.6.0: append a dated line + STATUS: DONE
 		close_status(args[0], " ".join(args[1:]))
 	elif cmd == "q-note" and args:	# 9.6.0: demo turn-log text: options + what OK means, e.g. q-note 12,14

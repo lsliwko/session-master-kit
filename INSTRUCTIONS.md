@@ -203,6 +203,8 @@ Everything auto-loaded at session start (CLAUDE.md chain, handover, start skill,
    `handover-age` print `HANDOVER TOO BIG` over `"handover": {"max_lines": 60, "max_chars": 5000}`.
 6. **TODO file:** the master reads `python3 -I tools/session-master/todo-open.py [--file F] [--all]` (no AUDIT lines; done items one line;
    config `todo_file`); the file itself is never edited by the tool.
+7. **Bulk close:** `master.py close-status --all "reason" [--min-hours 24] [--dry]` closes every `close-status --list` row quiet that long.
+8. **Compile hint:** no "compile now" while an `UNREGISTERED` status file changed in the last hour; register it (`agent-add`) or wait.
 Upgrade from 9.6.0: copy `master.py`, `todo-open.py`, `quotes-check.py`, `templates/*`, both `VERSION` files. Nothing is required.
 
 ## 9.6.0: keep-list, close-status, option defaults, build and context checks (2026-12-08)

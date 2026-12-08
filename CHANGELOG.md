@@ -15,7 +15,9 @@ Backward compatible (minor): new commands, tools, templates and optional config 
 - **Templates.** `templates/handover-template.md` (replace, never append; <= 60 lines), `templates/master-handoff.md` (a ~1.5k-char "Claim checklist" on top, the reference below: the start skill reads only the checklist, e.g. `doc-search.py section FILE "Claim checklist"`), `templates/skill-template.md` (start steps + pointers, < 3.5k chars).
 - **`todo-open.py`.** Prints the user's TODO file (`--file`, config `todo_file`, default `TODO.md`) without AUDIT blocks; items whose last AUDIT says `done`/`closed` become one `done:` line; `--all` prints it unchanged. The file is never edited.
 - **`quotes-check.py --before DIR`.** For moving rules safely: keep copies of the files you slim, move long text VERBATIM into a reference doc, then check that every `"quoted text"` (>= 6 chars) and every date of the old copies still exists in the docs (`missing=0`, exit 1 otherwise).
-- Tests: `tests/test-kit-slim.py` (23 checks), called by `tests/test-kit.sh`.
+- **`close-status --all "REASON" [--min-hours H] [--dry]`.** Closes every `close-status --list` row not updated for H hours (default 24) in one call; `--dry` lists them only. `claim` names the command when more than three files are offered.
+- **Compile hint sees unregistered agents.** `agent-done` / `claim` print no "compile now" while an `UNREGISTERED` status file was updated in the last hour (an agent started without `agent-add` is invisible to `code-agents`); the line names those files.
+- Tests: `tests/test-kit-slim.py` (23 checks), 6 new checks in `tests/test-kit-lessons.py`, both called by `tests/test-kit.sh`.
 
 ## 9.6.0 (8 December 2026): keep-list, close-status, option defaults, build and context checks
 Backward compatible (minor): new commands and optional config keys (`tooling.agent_cache_dir`, `keep_days`, `close_scan_days`, `close_show`, `code_exts`, `build_check`, `build_cmd`, `keep_patterns`); old state files, question files and hooks keep working.

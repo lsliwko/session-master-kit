@@ -121,6 +121,17 @@ rc, out = run("close-status", "no-such-job", "x")
 ok(rc != 0, "close-status of a missing status file -> error")
 rc, out = run("close-status", "--list")
 ok("task-job-20261208" in out and "quiet-job-20261205" not in out, "close-status --list lists the remaining ones")
+status_file("quiet-two-20261205", "- installed\n", age_s=30 * 3600)
+rc, out = run("close-status", "--all", "--dry", "bulk")
+ok("would close quiet-two-20261205" in out and "task-job-20261208" not in out and "STATUS: DONE" not in open(os.path.join(SD, "quiet-two-20261205.md")).read(),
+   "9.7.0 close-status --all --dry: lists rows quiet >= 24 h, writes nothing")
+rc, out = run("close-status", "--all", "bulk close")
+ok(rc == 0 and "closed 1 status file(s)" in out and open(os.path.join(SD, "quiet-two-20261205.md")).read().rstrip().endswith("STATUS: DONE"),
+   "9.7.0 close-status --all closes the quiet rows")
+rc, out = run("close-status", "--all", "--min-hours", "0", "--dry", "x")
+ok("would close task-job-20261208" in out, "9.7.0 close-status --all --min-hours 0 includes fresh T-done rows")
+rc, out = run("close-status", "--all")
+ok(rc != 0, "9.7.0 close-status --all without a reason -> usage error")
 
 # ---- lesson 4: code-agents, build-stale WAIT, build hint ----
 src = os.path.join(T, "src")
@@ -152,6 +163,11 @@ if not COPY:	# the kit's config decides the build check; a project copy has its 
 	env = dict(BASE, MASTER_NO_BUILD_CHECK="0")
 	rc, out = run("agent-done", "docs-20261208", env=env)
 	ok("code agent(s) still RUNNING: coder-20261208" in out and "BUILD STALE" not in out, "agent-done while a code agent runs: no compile hint, names it")
+	rc, out = run("agent-done", "coder-20261208", env=env)
+	ok("UNREGISTERED agent status file(s) updated in the last hour: fresh-job-20261208" in out and "BUILD STALE" not in out,
+	   "9.7.0 build hint waits for a fresh UNREGISTERED status file (agent nobody registered)")
+	run("close-status", "fresh-job-20261208", "test")
+	run("close-status", "task-job-20261208", "test")
 	rc, out = run("agent-done", "coder-20261208", env=env)
 	ok("BUILD STALE and no code agent RUNNING -> compile the main build now (make build)" in out, "last code agent done + stale build -> 'compile now'")
 	open(os.path.join(out_dir, ".build-stamp"), "w").write("")
