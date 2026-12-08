@@ -17,8 +17,8 @@ Config (optional) <project>/.claude/session-master.json: "context_cap": {"tokens
 Env: CONTEXT_CAP_TOKENS overrides the cap, CONTEXT_CAP_OFF=1 disables. State (what was warned): <state dir>/context-cap.json.
 State dir = $CLAUDE_MASTER_DIR or ~/.cache/claude-master/<project folder name>.
 Dry run (9.6.0): context-cap-hook.py --check TRANSCRIPT  -> last context + "WOULD FIRE level N" / "would not fire" (exit 0 / 1).
-Not firing? (9.6.0, measured in the project it came from: agents reached 221k-235k) The hook is OPT-IN: it fires only when a
-PostToolUse entry for it is in .claude/settings.json (that project had never merged it). `master.py claim` now prints
+Not firing? (9.6.0) The hook is OPT-IN: it fires only when a
+PostToolUse entry for it is in .claude/settings.json. `master.py claim` prints
 "CONTEXT CAP hook NOT installed" until it is. Hooks inside a sub-agent receive agent_id + agent_type (verified 2026-12-08 in a
 PreToolUse log); the agent's own transcript is <projects dir>/<session_id>/subagents/agent-<agent_id>.jsonl (verified).
 """

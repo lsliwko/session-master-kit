@@ -50,7 +50,7 @@ install gate. Why: sub-agents sometimes missed absolute rules buried in long doc
 Developed with Claude Code on macOS (IntelliJ plugin + CLI), 2026-12-01..07; Linux and Windows paths tested by `tests/test-kit.sh`, `tests/test-kit-linux.sh` (Docker) and `tests/test-kit-windows.py` + `tests/test-kit-features.py`. Needs Python 3.8+ only. Cross-session messages need Claude
 Code's `ListAgents` / `SendMessage` (sessions on the same machine).
 
-**Terms from the first project:** the kit grew out of a project whose work items were image "boards" addressed by x,y coordinates. `--board` (in `q-add` and `brief`) is simply an optional label for the work area a question or job is about, and `--where` its location; use them for any named area (a module, a page, a file and line) or leave them out. In the `busy` rules, `"game": true` marks a real running app the user is looking at, as opposed to a script that launches one.
+**Option names:** `--board` (in `q-add` and `brief`) is simply an optional label for the work area a question or job is about, and `--where` its location; use them for any named area (a module, a page, a file and line) or leave them out. In the `busy` rules, `"game": true` marks a real running app the user is looking at, as opposed to a script that launches one.
 
 ## Install into a project
 1. Copy `tools/session-master/` into the project (`master.py`, `session-procs.py`, `session-procs.sh`, `agent-brief-hook.py`, `write-gate-hook.py`) and
@@ -205,7 +205,7 @@ Everything auto-loaded at session start (CLAUDE.md chain, handover, start skill,
    config `todo_file`); the file itself is never edited by the tool.
 Upgrade from 9.6.0: copy `master.py`, `todo-open.py`, `quotes-check.py`, `templates/*`, both `VERSION` files. Nothing is required.
 
-## 9.6.0: six lessons from one long working day (2026-12-08)
+## 9.6.0: keep-list, close-status, option defaults, build and context checks (2026-12-08)
 - Cleanups: `master.py keep-list [--names]` = jobs an OPEN question names or whose recent status says NOT installed / ready to install /
   waiting. Any script that deletes agent work folders must skip them (import `keep_match(name)` from master.py, or read `--names`).
   `tooling.agent_cache_dir` (folder with one work folder per job) adds "cache: ..." to the list.
@@ -230,8 +230,6 @@ keys above in `.claude/session-master.json` under `tooling`. Merge `settings.con
 and the `UserPromptSubmit` entry of `settings.hooks.example.json` (Windows: `.windows.`) for the main-session check.
 
 ## 9.3.0: no invisible agents (2026-12-07)
-Found when a new master took over from a session whose three running agents were never registered (`claim` said "no running agents")
-and one agent had died after writing only "started":
 - `claim` prints one `UNREGISTERED: ...` line and `status-all` one line per status file in `tooling.status_dir` that changed in the last
   24 h, does not end with `STATUS: DONE|FAILED`, and is named by no registry entry (`UNREGISTERED`) or only by entries marked done
   (`NO STATUS LINE`: the agent never wrote its STATUS line). Not updated for over an hour -> `QUIET > 1 h`.

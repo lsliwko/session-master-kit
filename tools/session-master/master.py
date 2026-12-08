@@ -1938,7 +1938,7 @@ def brief_check(job):
 	print(f"{os.path.relpath(bpath, REPO)}: OK (no placeholders)")
 
 
-# ---- 9.6.0 lessons (2026-12-08): keep-list, close-status, build hints, option questions with a default, context-cap check ----
+# ---- 9.6.0 (2026-12-08): keep-list, close-status, build hints, option questions with a default, context-cap check ----
 _JOB_DATED = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*?-20\d{6}\b")
 
 
@@ -1953,7 +1953,7 @@ def _agent_cache_dir():
 
 
 def keep_jobs():
-	"""9.6.0 (lesson 1: a disk cleanup deleted a not-installed draft that an open question waited on). Jobs whose work files must
+	"""9.6.0. Jobs whose work files must
 	survive any cleanup -> {job: [reasons]}:
 	  - every job named in an OPEN question of the questions file (dated names like foo-20261208, also inside paths; undated names of
 	    known jobs = status files and agent cache folders, as whole words);
@@ -2020,7 +2020,7 @@ def keep_list(names_only=False):
 
 
 def close_status(job, reason):
-	"""9.6.0 (lesson 6): close a status file whose agent never wrote its final line: append a dated line + `STATUS: DONE`."""
+	"""9.6.0: close a status file whose agent never wrote its final line: append a dated line + `STATUS: DONE`."""
 	sdir = os.path.join(REPO, TOOLING.get("status_dir", "docs/agent-status"))
 	p = job if os.path.isfile(job) else os.path.join(sdir, job + ".md")
 	if not os.path.isfile(p):
@@ -2041,7 +2041,7 @@ _OLD_FINAL = re.compile(r"(?i)\bstatus:?\s*\**\s*(done|failed|partial)\b")
 
 
 def close_candidates(days=None):
-	"""9.6.0 (lesson 6: status files without a final STATUS line stayed open for days). Status files changed in the last
+	"""9.6.0. Status files changed in the last
 	TOOLING["close_scan_days"] days (default 14) without a final STATUS line and without a RUNNING registry entry, where the work
 	looks over: a DONE task in the tasks file names the job, or the file has been quiet for over 24 h. -> [(job, path, [why])]."""
 	days = float(TOOLING.get("close_scan_days", 14)) if days is None else days
@@ -2120,7 +2120,7 @@ def _agent_texts(e):
 
 
 def code_agents(paths=()):
-	"""9.6.0 (lesson 4: a main build was compiled from an agent's half-edited sources). RUNNING agents whose status file or brief
+	"""9.6.0. RUNNING agents whose status file or brief
 	names one of PATHS (file name or class name) -> (agent, "touch", names); other RUNNING agents that name any source file with a
 	TOOLING["code_exts"] extension -> (agent, "code", names)."""
 	exts = tuple(TOOLING.get("code_exts") or _CODE_EXTS)
@@ -2168,7 +2168,7 @@ def build_hint():
 
 
 def context_cap_installed():
-	"""9.6.0 (lesson 5: the opt-in context-cap hook was never merged into the project's settings, so it never fired)."""
+	"""9.6.0: True when a settings file names context-cap-hook.py (the hook is opt-in)."""
 	for f in (os.path.join(REPO, ".claude", "settings.json"), os.path.join(REPO, ".claude", "settings.local.json"),
 	          os.path.expanduser("~/.claude/settings.json")):
 		try:
@@ -2213,7 +2213,7 @@ def q_default(e):
 
 
 def q_ok(e):
-	"""9.6.0 (lesson 2: a terse "OK" on a question with options was ambiguous): what a bare OK means for this question."""
+	"""9.6.0: what a bare OK means for this question."""
 	d = q_default(e)
 	if d:
 		return "OK = " + d

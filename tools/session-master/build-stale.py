@@ -79,7 +79,7 @@ def main():
 
 
 def who_edits(paths):
-	"""9.6.0 (lesson 4: a demo compiled an agent's half-edited sources): RUNNING agents (master.py registry next to this file) whose
+	"""9.6.0: RUNNING agents (master.py registry next to this file) whose
 	status file or brief names one of the newer files -> "WAIT for agent X"; other RUNNING code agents -> "NOTE". Best effort."""
 	try:
 		import importlib.util

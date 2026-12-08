@@ -5,8 +5,7 @@ The master session itself grows expensive too. On EVERY user message this hook r
 session (input + cache_read + cache_creation tokens) and, once it is over the soft limit, adds a line to the session's context:
   soft (default 200k): suggest a new session at the next natural break (nothing running).
   hard (default 300k): end EVERY output with the banner line (default `TIME FOR NEW SESSION!`) and hand over now.
-Checking on every user message (not only at tool calls) was the fix in the project it came from: a 250k check that ran rarely let the
-master drift far past it; the author raised the limit to 300k and asked for a check on every message (2026-12-08).
+Runs on every user message (UserPromptSubmit), not only at tool calls.
 Sub-agents are skipped (agent_id in the hook input or a sidechain/subagents transcript): context-cap-hook.py handles them.
 
 Config (optional) <project>/.claude/session-master.json:
