@@ -8,6 +8,13 @@ All versions were developed and tested with Claude Code on macOS, 1–7 December
 - **PATCH** = fixes and docs only.
 Releases before 9.1.0 were numbered v1–v9 (v9 = 9.0.0).
 
+## 9.5.0 (8 December 2026): one search index for the master and every agent
+Backward compatible (minor): same index location for normal checkouts; new optional env `CLAUDE_RAG_DIR`, new flag `index --force-root`.
+- **One shared index per project.** `code-search.py` and `doc-search.py` resolve their SQLite files through one rule: `$CLAUDE_RAG_DIR`, else `<state dir>/rag` with state dir = `$CLAUDE_MASTER_DIR` or `~/.cache/claude-master/<main checkout folder name>`. The index lives outside the repo; nothing is committed.
+- **Worktrees share it.** A git worktree (`.git` is a file pointing to `<main>/.git/worktrees/<name>`) resolves to its main checkout, so agents started with worktree isolation search the main project's index and `index` refreshes that index from the main checkout instead of building a second one.
+- **Root guard.** Each index remembers the folder it was built from; `index` for another folder into the same index exits 2 with a hint (`CLAUDE_RAG_DIR` for a separate index, `--force-root` to replace it). In a project using these tools, a unit test with a temporary repo had replaced the whole shared index this way.
+- Tests: 7 new checks in `tests/test-kit.sh` (worktree mapping, root guard for both tools, `CLAUDE_RAG_DIR`).
+
 ## 9.4.0 (8 December 2026): clean handover between sessions, brief files, CI
 Backward compatible (minor): old lock files keep working (the new fields are optional); new optional config key `tooling.briefs_dir`.
 Lessons from a master handover where the old master showed up under a different name:

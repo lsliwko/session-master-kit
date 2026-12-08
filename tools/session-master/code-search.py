@@ -61,10 +61,35 @@ def find_project():
         return os.path.abspath(p)
     d = os.getcwd()
     while d != os.path.dirname(d):
-        if os.path.isdir(os.path.join(d, ".git")) or os.path.isdir(os.path.join(d, ".claude")):
+        if os.path.exists(os.path.join(d, ".git")) or os.path.isdir(os.path.join(d, ".claude")):	# .git is a FILE in a worktree
             return d
         d = os.path.dirname(d)
     return os.getcwd()
+
+
+def main_repo(root):
+    """9.4.0: a git worktree (`.git` file "gitdir: <main>/.git/worktrees/<name>") maps to its main checkout, so agents started in a
+    worktree share the main project's index instead of building their own."""
+    try:
+        with open(os.path.join(root, ".git"), encoding="utf-8") as f:
+            g = f.read().strip()
+        if g.startswith("gitdir:"):
+            gd = os.path.normpath(os.path.join(root, g[7:].strip()))
+            parts = gd.replace("\\", "/").split("/.git/worktrees/")
+            if len(parts) == 2:
+                return os.path.normpath(parts[0])
+    except OSError:
+        pass
+    return root
+
+
+def rag_dir(root):
+    """9.4.0: ONE index per project, shared by the master and every agent: $CLAUDE_RAG_DIR, else <state dir>/rag; state dir =
+    $CLAUDE_MASTER_DIR or ~/.cache/claude-master/<main checkout folder name> (worktrees resolve to the main checkout)."""
+    if os.environ.get("CLAUDE_RAG_DIR"):
+        return os.environ["CLAUDE_RAG_DIR"]
+    st = os.environ.get("CLAUDE_MASTER_DIR") or os.path.expanduser("~/.cache/claude-master/" + os.path.basename(main_repo(root)))
+    return os.path.join(st, "rag")
 
 
 def load_config(root, cfg_file=None):
@@ -87,8 +112,7 @@ def db_path():
     elif CFG.get("db"):
         p = os.path.join(ROOT, CFG["db"])
     else:
-        st = os.environ.get("CLAUDE_MASTER_DIR") or os.path.expanduser("~/.cache/claude-master/" + os.path.basename(ROOT))
-        p = os.path.join(st, "rag", "code.sqlite")
+        p = os.path.join(rag_dir(os.path.abspath(ROOT)), "code.sqlite")
     os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
     return p
 
@@ -527,9 +551,17 @@ def store_data(c, rel, src):
 
 
 def cmd_index(a):
-    root = os.path.abspath(a.root or find_project())
+    root = os.path.abspath(a.root or main_repo(find_project()))	# 9.4.0: a worktree agent refreshes the shared main index
     load_config(root, a.config)
     c = connect()
+    # 9.4.0: the shared index belongs to one root; indexing another folder into it would drop every file of the project (a test
+    # with a temp repo once replaced a whole project index this way)
+    had = c.execute("select v from meta where k='root'").fetchone()
+    if had and os.path.normpath(had[0]) != os.path.normpath(root) and not getattr(a, "force_root", False):
+        print(f"refused: the shared index {db_path()} belongs to {had[0]}, not {root}. Index that project, set CLAUDE_RAG_DIR "
+              f"(or CODE_SEARCH_DB) for a separate index, or pass --force-root to replace it.", file=sys.stderr)
+        sys.exit(2)
+    c.execute("insert or replace into meta values('root', ?)", (root,))
     t0 = time.time()
     sig = json.dumps(CFG, sort_keys=True) + "|1"
     old = c.execute("select v from meta where k='config'").fetchone()
@@ -712,7 +744,7 @@ def cmd_stats(a):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
-    p = sp.add_parser("index"); p.add_argument("--root"); p.add_argument("--config"); p.set_defaults(f=cmd_index)
+    p = sp.add_parser("index"); p.add_argument("--root"); p.add_argument("--config"); p.add_argument("--force-root", action="store_true"); p.set_defaults(f=cmd_index)
     p = sp.add_parser("q"); p.add_argument("text"); p.add_argument("-k", type=int, default=12); p.set_defaults(f=cmd_q)
     p = sp.add_parser("def"); p.add_argument("name"); p.add_argument("-n", type=int, default=15); p.set_defaults(f=cmd_def)
     p = sp.add_parser("outline"); p.add_argument("cls"); p.add_argument("regex", nargs="?"); p.set_defaults(f=cmd_outline)

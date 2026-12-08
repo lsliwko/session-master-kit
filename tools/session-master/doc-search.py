@@ -29,14 +29,30 @@ def find_project():
         return os.path.abspath(p)
     d = os.getcwd()
     while d != os.path.dirname(d):
-        if os.path.isdir(os.path.join(d, ".git")) or os.path.isdir(os.path.join(d, ".claude")):
+        if os.path.exists(os.path.join(d, ".git")) or os.path.isdir(os.path.join(d, ".claude")):	# .git is a FILE in a worktree
             return d
         d = os.path.dirname(d)
     return os.getcwd()
 
 
-PROJECT = find_project()
+def main_repo(root):
+    """9.4.0: a git worktree (`.git` file "gitdir: <main>/.git/worktrees/<name>") maps to its main checkout (shared index)."""
+    try:
+        with open(os.path.join(root, ".git"), encoding="utf-8") as f:
+            g = f.read().strip()
+        if g.startswith("gitdir:"):
+            gd = os.path.normpath(os.path.join(root, g[7:].strip()))
+            parts = gd.replace("\\", "/").split("/.git/worktrees/")
+            if len(parts) == 2:
+                return os.path.normpath(parts[0])
+    except OSError:
+        pass
+    return root
+
+
+PROJECT = main_repo(find_project())	# 9.4.0: worktree agents index and search the main checkout's shared index
 STATE = os.environ.get("CLAUDE_MASTER_DIR") or os.path.expanduser("~/.cache/claude-master/" + os.path.basename(PROJECT))
+RAG_DIR = os.environ.get("CLAUDE_RAG_DIR") or os.path.join(STATE, "rag")	# 9.4.0: ONE index shared by the master and every agent
 try:
     with open(os.path.join(PROJECT, ".claude", "session-master.json"), encoding="utf-8") as _f:
         CFG = json.load(_f).get("doc_search", {})
@@ -47,7 +63,7 @@ EXCLUDE = tuple(CFG.get("exclude", ["docs/agent-status/", "docs/open-questions.m
 
 
 def db_path():
-    d = os.path.join(STATE, "rag")
+    d = RAG_DIR
     os.makedirs(d, exist_ok=True)
     return os.path.join(d, "docs.sqlite")
 
@@ -123,6 +139,13 @@ def find_files(root, globs):
 def cmd_index(a):
     root = os.path.abspath(a.root)
     c = connect()
+    # 9.4.0: the shared index belongs to one root; indexing another folder into it would drop every doc of the project
+    c.execute("create table if not exists meta(k text primary key, v text)")
+    had = c.execute("select v from meta where k='root'").fetchone()
+    if had and os.path.normpath(had[0]) != os.path.normpath(root) and not getattr(a, "force_root", False):
+        print(f"refused: the shared index {db_path()} belongs to {had[0]}, not {root}. Index that project, set CLAUDE_RAG_DIR "
+              f"for a separate index, or pass --force-root to replace it.", file=sys.stderr)
+        sys.exit(2)
     files = find_files(root, a.glob or DEFAULT_GLOBS)
     t0 = time.time()
     known = {r[0]: r[1] for r in c.execute("select path, mtime from files")}
@@ -256,7 +279,7 @@ def main():
         pass
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
-    p = sp.add_parser("index"); p.add_argument("--root", default=PROJECT); p.add_argument("--glob", action="append"); p.set_defaults(f=cmd_index)
+    p = sp.add_parser("index"); p.add_argument("--root", default=PROJECT); p.add_argument("--glob", action="append"); p.add_argument("--force-root", action="store_true"); p.set_defaults(f=cmd_index)
     p = sp.add_parser("q"); p.add_argument("question"); p.add_argument("-k", type=int, default=3); p.add_argument("--cap", type=int, default=1500); p.set_defaults(f=cmd_q)
     p = sp.add_parser("section"); p.add_argument("file"); p.add_argument("heading"); p.add_argument("--cap", type=int, default=6000); p.set_defaults(f=cmd_section)
     p = sp.add_parser("toc"); p.add_argument("file"); p.set_defaults(f=cmd_toc)

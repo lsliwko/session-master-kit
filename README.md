@@ -2,7 +2,7 @@
 
 Coordination for many Claude Code sessions and sub-agents working on one project: one master session, older sessions that finish their own work and stand down, sub-agents that follow the project's rules, and fewer tokens spent.
 
-**Version 9.4.0** (see `VERSION`; `CHANGELOG.md` explains the numbering). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts, which GitHub Actions runs on every push (Ubuntu with Python 3.12 and 3.8, macOS, real Windows).
+**Version 9.5.0** (see `VERSION`; `CHANGELOG.md` explains the numbering). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts, which GitHub Actions runs on every push (Ubuntu with Python 3.12 and 3.8, macOS, real Windows).
 
 ## Quick install
 
@@ -44,6 +44,7 @@ Biggest levers found: long-running sub-agents (context cap + fresh agent), whole
 - **Finished agents are noticed.** Agents end their status file with `STATUS: DONE`; a hook registers every agent the master starts, and `status-all` gives one line per running agent.
 - **No invisible agents (9.3.0).** `brief` registers the agent it writes the brief for; `claim` and `status-all` also list recent status files without a final `STATUS:` line that nobody registered (`UNREGISTERED`) or that were marked done without one (`NO STATUS LINE`), and `QUIET > 1 h` when such an agent went silent. `brief` and `agent-add` warn when the machine's load or the number of running agents is already high.
 - **Clean handover between sessions (9.4.0).** `claim` records each session's Claude Code session id and messaging socket, so an older session is found and archived exactly, even when it now appears under another name. `brief` writes the brief file itself (`brief-check` refuses a half-filled one; `--continues JOB` puts the job being continued first), and every brief carries a showcase rule: screenshots and demos show only what a real user can do. Agent search indexes are safe to share (SQLite WAL).
+- **One search index for everyone (9.5.0).** The master and every agent use the same SQLite search indexes per project (`~/.cache/claude-master/<project>/rag/`, outside the repo; `CLAUDE_RAG_DIR` overrides). Agents in a git worktree use the main checkout's index, `index` only re-reads changed files, and indexing a different folder into the shared index is refused, so a test or a stray run can't wipe it.
 
 **Rules that are enforced**
 - **Master-only files and commands.** A PreToolUse hook stops non-master sessions from writing protected files (by default the handover, the open-questions file and the tasks file) or running commands reserved for the master (shared builds, demos, deploys). The question and task commands refuse to write from a non-master session too.
