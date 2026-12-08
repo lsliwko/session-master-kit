@@ -17,6 +17,11 @@
           { "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/tools/session-master/master.py\" agent-hook", "timeout": 10 }
         ] }
     ],
+    "UserPromptSubmit": [
+      { "hooks": [
+          { "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/tools/session-master/main-context-hook.py\"", "timeout": 10 }
+        ] }
+    ],
     "Stop": [
       { "hooks": [
           { "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/tools/session-master/master.py\" stop-hook", "timeout": 5 }

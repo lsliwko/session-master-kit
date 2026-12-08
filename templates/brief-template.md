@@ -57,6 +57,7 @@ Copy, fill every section, keep it tight. The master checks the result against se
    JUDGEMENT CALLS: <every decision the user did not make (feedback ignored, things moved, rules interpreted, defaults kept) + reason>
    RULES: <hard rules read; any rule broken: which, why>
    QUESTIONS: <for the user, numbered; or none>
+   (each question with options names them (a)/(b) and the DEFAULT a bare "OK" means; the master adds it with q-add --default)
    COST: <paid API calls / $; or none>
    Rules/pitfalls learned -> the HOW TO now.
 8. MODEL: <top | sonnet | haiku> (see token rules).

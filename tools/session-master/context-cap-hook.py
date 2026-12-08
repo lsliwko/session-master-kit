@@ -16,6 +16,11 @@ Nothing matches (main session, unknown layout) -> no output. Fails open: any err
 Config (optional) <project>/.claude/session-master.json: "context_cap": {"tokens": 150000, "enabled": true, "strong_factor": 1.5}
 Env: CONTEXT_CAP_TOKENS overrides the cap, CONTEXT_CAP_OFF=1 disables. State (what was warned): <state dir>/context-cap.json.
 State dir = $CLAUDE_MASTER_DIR or ~/.cache/claude-master/<project folder name>.
+Dry run (9.6.0): context-cap-hook.py --check TRANSCRIPT  -> last context + "WOULD FIRE level N" / "would not fire" (exit 0 / 1).
+Not firing? (9.6.0, measured in the project it came from: agents reached 221k-235k) The hook is OPT-IN: it fires only when a
+PostToolUse entry for it is in .claude/settings.json (that project had never merged it). `master.py claim` now prints
+"CONTEXT CAP hook NOT installed" until it is. Hooks inside a sub-agent receive agent_id + agent_type (verified 2026-12-08 in a
+PreToolUse log); the agent's own transcript is <projects dir>/<session_id>/subagents/agent-<agent_id>.jsonl (verified).
 """
 import json, os, sys
 
@@ -73,7 +78,27 @@ def last_context(path, nbytes=262144):
 	return 0
 
 
+def check(path):
+	"""9.6.0 dry run (no state written): --check TRANSCRIPT prints its last context and whether the hook would fire for it.
+	Exit 0 = would fire, 1 = would not (main-session transcript or under the cap), 2 = unreadable."""
+	try:
+		ctx = last_context(path)
+		with open(path, encoding="utf-8", errors="replace") as f:
+			first = json.loads(f.readline() or "{}")
+	except Exception as ex:
+		print("cannot read %s: %s" % (path, ex))
+		return 2
+	agent = "subagents" in os.path.abspath(path).replace("\\", "/").split("/")[:-1] or first.get("isSidechain") is True
+	level = 0 if ctx < CAP else (2 if ctx >= CAP * FACTOR else 1)
+	fire = agent and level > 0
+	print("%s: %s transcript, last context %dk tokens, cap %dk -> %s" % (os.path.basename(path), "sub-agent" if agent else "main-session",
+	      ctx // 1000, CAP // 1000, ("WOULD FIRE level %d (%s)" % (level, "finish now" if level == 1 else "STOP NOW")) if fire else "would not fire"))
+	return 0 if fire else 1
+
+
 def main():
+	if len(sys.argv) == 3 and sys.argv[1] == "--check":
+		sys.exit(check(sys.argv[2]))
 	if os.environ.get("CONTEXT_CAP_OFF") == "1" or CFG.get("enabled") is False:
 		return
 	try:

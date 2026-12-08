@@ -79,7 +79,8 @@ ok("died-job QUIET > 1 h NO STATUS LINE" in out, "status-all: agent marked done 
 rc, out = run("status-all")
 ok(rc == 0 and "ghost-live UNREGISTERED" in out and "step one" in out, "status-all lists an unregistered status file")
 ok("ghost-dead QUIET > 1 h UNREGISTERED" in out, "status-all: unregistered + not updated for 2 h -> QUIET > 1 h")
-ok("ghost-done" not in out and "ghost-old" not in out, "status-all skips STATUS: DONE files and files older than 24 h")
+ok("ghost-done" not in out and "ghost-old UNREGISTERED" not in out and "ghost-old QUIET" not in out,
+   "status-all skips STATUS: DONE files and files older than 24 h (9.6.0: an old one only gets a close-status hint)")
 ok("reg-job RUNNING" in out and "reg-job UNREGISTERED" not in out, "registered agent is not UNREGISTERED")
 ok("no running agents" not in out, "status-all with unregistered files does not say 'no running agents'")
 rc, out = run("claim", "tester")

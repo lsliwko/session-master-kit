@@ -5,6 +5,8 @@
 
 Build time = mtime of OUT/<stamp> (the build script touches it when a build finished), else the newest file under OUT.
 Prints one line and exits 0 = FRESH, 1 = STALE (a source file is newer than the build, or OUT is missing/empty). Reads timestamps only.
+9.6.0: when STALE, also one line per RUNNING agent of the master.py registry next to this file: "WAIT for agent X" (its status file
+or brief names a newer file: it is still editing them, do not compile) or "NOTE: RUNNING code agent X". --no-agents turns it off.
 """
 import os
 import sys
@@ -34,9 +36,11 @@ def newest(root, exts, skip):
 def main():
 	a = sys.argv[1:]
 	srcs, out, exts, stamp, skip, lst = [], None, (".java",), ".build-stamp", {".git", "node_modules", "bin", "build", "target", "__pycache__"}, 3
+	agents = True
 	while a:
 		k = a.pop(0)
-		if k == "--src": srcs.append(a.pop(0))
+		if k == "--no-agents": agents = False
+		elif k == "--src": srcs.append(a.pop(0))
 		elif k == "--out": out = a.pop(0)
 		elif k == "--ext": exts = tuple(x if x.startswith(".") else "." + x for x in a.pop(0).split(","))
 		elif k == "--stamp": stamp = a.pop(0)
@@ -69,7 +73,27 @@ def main():
 	stale.sort(reverse=True)
 	names = ", ".join(f"{os.path.basename(p)} (+{int((m - build) / 60)} min)" for m, p in stale[:lst])
 	print(f"STALE {len(stale)} source file(s) newer than the build ({how}): newest {names}")
+	if agents:
+		who_edits([p for m, p in stale])
 	sys.exit(1)
+
+
+def who_edits(paths):
+	"""9.6.0 (lesson 4: a demo compiled an agent's half-edited sources): RUNNING agents (master.py registry next to this file) whose
+	status file or brief names one of the newer files -> "WAIT for agent X"; other RUNNING code agents -> "NOTE". Best effort."""
+	try:
+		import importlib.util
+		spec = importlib.util.spec_from_file_location("session_master", os.path.join(os.path.dirname(os.path.abspath(__file__)), "master.py"))
+		m = importlib.util.module_from_spec(spec)
+		spec.loader.exec_module(m)
+		rows = m.code_agents(paths)
+	except Exception:
+		return
+	for a, kind, n in rows:
+		if kind == "touch":
+			print(f"WAIT for agent {a}: RUNNING and its status/brief names {', '.join(n)}; do not compile the shared build until it finishes")
+		else:
+			print(f"NOTE: RUNNING code agent {a} ({', '.join(n)}): a build now may compile its half-done edits")
 
 
 main()

@@ -32,6 +32,10 @@ python3 -I tools/session-master/master.py t-list [--all] [--full] | t-status N "
 python3 -I tools/session-master/master.py brief JOB [--model M] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]]   # writes the filled agent-brief skeleton to tooling.briefs_dir/JOB.md
 python3 -I tools/session-master/master.py brief-check JOB   # exit 1 while the brief file still has <placeholders>
                                                # from the brief template; 9.3.0: also registers the agent (agent-add) + load WARNING
+python3 -I tools/session-master/master.py keep-list [--names]   # 9.6.0: jobs no cleanup may delete (named in an OPEN question; status says NOT installed / ready to install / waiting)
+python3 -I tools/session-master/master.py close-status JOB "REASON" | close-status --list   # 9.6.0: append a dated line + STATUS: DONE (claim/status-all print it for finished jobs without a STATUS line)
+python3 -I tools/session-master/master.py q-note N[,N]   # 9.6.0: demo turn-log text: options + what a bare OK means (q-add --default a|TEXT)
+python3 -I tools/session-master/master.py code-agents [FILE ...]   # 9.6.0: RUNNING agents whose status/brief names FILE (build-stale.py prints WAIT for them)
 python3 -I tools/session-master/master.py status-all   # every not-done agent: status-file age + last STATUS/log line (1 line each);
                                                # 9.3.0: + UNREGISTERED status files (24 h, no final STATUS line), QUIET > 1 h
 python3 -I tools/session-master/master.py archive AGENT... | archive --orphaned-before YYYY-MM-DD   # hide old/orphaned agents (kept; procs --all shows them)
@@ -496,6 +500,7 @@ def claim(name):
 		print(f"ADOPTED {len(live)} running process(es)/agent(s) -> `master.py procs`; watch: Bash run_in_background `master.py proc-wait`")
 	unreg_lines(claim_view=True)
 	handover_stale_line()
+	lessons_claim_lines()	# 9.6.0: close-status hints, context-cap check, build hint
 	if os.environ.get("MASTER_NO_STATS") != "1":
 		run_stats(["brief"])	# 9.1.0: record the token statistics of the newest session + its agents (best effort)
 
@@ -643,6 +648,10 @@ def agent_done(name, tokens=None, model=None, kind=None):
 			run_stats(["brief"])
 		except Exception:
 			pass
+	try:
+		build_hint()	# 9.6.0: last code agent done + build stale -> "compile now"
+	except Exception:
+		pass
 
 
 def tokens_report(days=None):
@@ -887,6 +896,10 @@ def status_all():
 			print(f"{e['agent']} {st} ({e['owner']}), status {_ago(os.path.getmtime(sp))} old | {status_last(e['status'])}")
 		else:
 			print(f"{e['agent']} {st} ({e['owner']}), no status file{' ' + e['status'] if e.get('status') else ''}")
+	try:
+		close_lines()	# 9.6.0: NO STATUS LINE files whose work is over -> close-status command
+	except Exception:
+		pass
 
 
 _STATUS_ANY = re.compile(r"\bSTATUS: (DONE|FAILED|PARTIAL)\b")
@@ -1383,6 +1396,12 @@ TOOLING = {
 	"skip_dirs": [],	# top-level folders never looked into (procs "recent:", handover-age), e.g. ["backup", "assets"]
 	"max_load": 12,	# 9.3.0: brief/agent-add WARN when the 1-minute load is higher (no load average on Windows: skipped)
 	"max_heavy_agents": 4,	# 9.3.0: brief/agent-add WARN when this many registered agents are RUNNING
+	"agent_cache_dir": None,	# 9.6.0: folder with one work folder per agent job (keep-list shows which exist), e.g. "~/.cache/myproj/agents"
+	"keep_days": 14,	# 9.6.0: keep-list reads status files changed in the last N days
+	"close_scan_days": 14,	# 9.6.0: claim/status-all offer close-status for status files changed in the last N days
+	"code_exts": None,	# 9.6.0: source extensions that make an agent a code agent (None = common languages)
+	"build_check": None,	# 9.6.0: argv whose exit 1 = build stale, e.g. ["python3", "-I", "tools/session-master/build-stale.py", "--src", "src", "--out", "build"]
+	"build_cmd": None,	# 9.6.0: how to compile, shown in the "compile now" hint
 	"pitfalls": [
 		"PITFALL: source edits go through the Edit tool (keeps line endings and exact bytes); scripted rewrites (python/sed) only for byte-safe data files: an inline rewrite once cut a wrong brace -> hundreds of compile errors.",
 		"PITFALL: never wait for a process with `pgrep -f PATTERN` inside a `bash -c`/zsh command line: the waiting shell matches itself. Wait on a PID, or ask the master for `master.py after-demo`.",
@@ -1614,12 +1633,19 @@ def q_asked_dates(e):
 	return (m.group(1), m.group(2)) if m else ("?", "?")
 
 
-def q_add(question, board="-", where="-", title=None, asked=None):
+def q_add(question, board="-", where="-", title=None, asked=None, default=None):
 	head, opn, ans = q_load()
 	n = max([q_num(e) for e in opn + ans] + [0]) + 1
 	d = asked or time.strftime("%Y-%m-%d")
 	title = title or (board + ": " + question[:50]).strip(": ")
-	opn.append(f"### Q{n} | {title}\n- Asked: {d} (last: {d})\n- Board: {board}\n- Where: {where}\n- Question: {question}\n- Status: open\n")
+	opts = q_options(question)
+	dline = ""
+	if default:	# 9.6.0: what a bare "OK" means; a letter picks that option
+		k = default.strip().strip("()").lower()
+		dline = "- Default (OK =): " + ("(%s) %s" % (k, opts[k]) if k in opts else default.strip()) + "\n"
+	elif opts:
+		print("WARNING: Q%d has options %s but no --default: a bare OK will be ambiguous (q-add --default a|TEXT)" % (n, "/".join(sorted(opts))), file=sys.stderr)
+	opn.append(f"### Q{n} | {title}\n- Asked: {d} (last: {d})\n- Board: {board}\n- Where: {where}\n- Question: {question}\n{dline}- Status: open\n")
 	q_save(head, opn, ans)
 	print(f"added Q{n}: {title}")
 
@@ -1633,7 +1659,8 @@ def q_list(show_all=False, full=False):
 		if full:
 			print(e)
 		else:
-			print(f"Q{q_num(e)} [asked {a}, last {l}] {q_title(e)} | board {q_field(e, 'Board')} | where {q_field(e, 'Where')} | {q_field(e, 'Question')[:110]}")
+			ok = q_ok(e)
+			print(f"Q{q_num(e)} [asked {a}, last {l}] {q_title(e)} | board {q_field(e, 'Board')} | where {q_field(e, 'Where')} | {q_field(e, 'Question')[:110]}" + (f" | {ok}" if ok else ""))
 	if opn:
 		nxt = min(opn, key=lambda e: (q_asked_dates(e)[1], q_num(e)))
 		print(f"ASK NEXT: Q{q_num(nxt)} {q_title(nxt)}  (then: master.py q-asked {q_num(nxt)})")
@@ -1655,7 +1682,8 @@ def q_asked(n):
 	d = time.strftime("%Y-%m-%d")
 	opn[opn.index(e)] = re.sub(r"(?m)^- Asked: (\S+) \(last: \S+\)$", lambda m: f"- Asked: {m.group(1)} (last: {d})", e)
 	q_save(head, opn, ans)
-	print(f"Q{n}: last asked {d}")
+	ok = q_ok(e)
+	print(f"Q{n}: last asked {d}" + (f" | {ok}" if ok else ""))
 
 
 def q_answer(n, text, date=None):
@@ -1829,6 +1857,308 @@ def brief_check(job):
 	print(f"{os.path.relpath(bpath, REPO)}: OK (no placeholders)")
 
 
+# ---- 9.6.0 lessons (2026-12-08): keep-list, close-status, build hints, option questions with a default, context-cap check ----
+_JOB_DATED = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*?-20\d{6}\b")
+
+
+def _job_key(name):
+	"""Job name without a trailing -YYYYMMDD (a cache folder `foo` and a status file `foo-20261208` are the same job)."""
+	return re.sub(r"-20\d{6}$", "", os.path.basename(str(name)).rstrip("/"))
+
+
+def _agent_cache_dir():
+	d = TOOLING.get("agent_cache_dir")
+	return os.path.expanduser(d) if d else None
+
+
+def keep_jobs():
+	"""9.6.0 (lesson 1: a disk cleanup deleted a not-installed draft that an open question waited on). Jobs whose work files must
+	survive any cleanup -> {job: [reasons]}:
+	  - every job named in an OPEN question of the questions file (dated names like foo-20261208, also inside paths; undated names of
+	    known jobs = status files and agent cache folders, as whole words);
+	  - every job whose status file (changed in the last TOOLING["keep_days"] days, default 14) says in its last 15 lines
+	    TOOLING["keep_patterns"] (default: NOT installed / ready to install / waiting)."""
+	sdir = os.path.join(REPO, TOOLING.get("status_dir", "docs/agent-status"))
+	known = {os.path.splitext(os.path.basename(p))[0] for p in glob.glob(os.path.join(sdir, "*.md"))}
+	cd = _agent_cache_dir()
+	if cd and os.path.isdir(cd):
+		known |= {n for n in os.listdir(cd) if os.path.isdir(os.path.join(cd, n))}
+	keep = {}
+	try:
+		opn = q_load()[1]
+	except Exception:
+		opn = []
+	for e in opn:
+		qn = "Q%d" % q_num(e)
+		names = set(_JOB_DATED.findall(e))
+		names |= {k for k in known if len(_job_key(k)) >= 8 and "-" in k and re.search(r"(?<![\w-])" + re.escape(k) + r"(?![\w-])", e)}
+		for n in names:
+			r = keep.setdefault(n, [])
+			if "open " + qn not in r:
+				r.append("open " + qn)
+	pat = re.compile(TOOLING.get("keep_patterns", r"\bnot installed\b|\bready to install\b|\bwaiting\b"), re.I)
+	days = float(TOOLING.get("keep_days", 14))
+	now = time.time()
+	for p in glob.glob(os.path.join(sdir, "*.md")):
+		try:
+			if now - os.path.getmtime(p) > days * 86400:
+				continue
+		except OSError:
+			continue
+		lines = [l.strip() for l in _status_lines(p) if l.strip()][-15:]
+		hit = next((m.group(0) for m in (pat.search(l) for l in lines) if m), None)
+		if hit:
+			keep.setdefault(os.path.splitext(os.path.basename(p))[0], []).append('status says "%s"' % hit)
+	return keep
+
+
+def keep_match(name, keep=None):
+	"""Reasons to keep a folder/job NAME (dated or not), [] = not kept. For cleanup tools: never delete when this is not empty."""
+	keep = keep_jobs() if keep is None else keep
+	k = _job_key(name)
+	return [r for j, rs in sorted(keep.items()) if j == name or _job_key(j) == k for r in rs]
+
+
+def keep_list(names_only=False):
+	keep = keep_jobs()
+	if not keep:
+		print("keep-list: nothing (no open question names a job, no status file says NOT installed/ready to install/waiting)")
+		return
+	cd = _agent_cache_dir()
+	for j in sorted(keep):
+		if names_only:
+			print(j)
+			continue
+		cache = ""
+		if cd:
+			hits = [n for n in (os.listdir(cd) if os.path.isdir(cd) else []) if n == j or _job_key(n) == _job_key(j)]
+			cache = " | cache: " + (", ".join(hits) if hits else "none")
+		print("%-45s keep (%s)%s" % (j, "; ".join(keep[j]), cache))
+	print("# cleanup tools must not delete these (they import keep_match() from master.py or read `master.py keep-list --names`)",
+	      file=sys.stderr)
+
+
+def close_status(job, reason):
+	"""9.6.0 (lesson 6): close a status file whose agent never wrote its final line: append a dated line + `STATUS: DONE`."""
+	sdir = os.path.join(REPO, TOOLING.get("status_dir", "docs/agent-status"))
+	p = job if os.path.isfile(job) else os.path.join(sdir, job + ".md")
+	if not os.path.isfile(p):
+		sys.exit("close-status: no status file %s" % os.path.relpath(p, REPO))
+	if _looks_finished(p):
+		print("close-status: %s already ends with a STATUS line: unchanged" % os.path.relpath(p, REPO))
+		return
+	with open(p, "rb") as f:
+		raw = f.read()
+	nl = "\r\n" if b"\r\n" in raw else "\n"
+	lead = "" if not raw or raw.endswith(b"\n") else nl
+	with open(p, "a", encoding="utf-8", newline="") as f:
+		f.write(lead + "- %s closed by the master (close-status): %s%sSTATUS: DONE%s" % (time.strftime("%Y-%m-%d %H:%M"), reason, nl, nl))
+	print("closed %s (STATUS: DONE)" % os.path.relpath(p, REPO))
+
+
+_OLD_FINAL = re.compile(r"(?i)\bstatus:?\s*\**\s*(done|failed|partial)\b")
+
+
+def close_candidates(days=None):
+	"""9.6.0 (lesson 6: status files without a final STATUS line stayed open for days). Status files changed in the last
+	TOOLING["close_scan_days"] days (default 14) without a final STATUS line and without a RUNNING registry entry, where the work
+	looks over: a DONE task in the tasks file names the job, or the file has been quiet for over 24 h. -> [(job, path, [why])]."""
+	days = float(TOOLING.get("close_scan_days", 14)) if days is None else days
+	sdir = os.path.join(REPO, TOOLING.get("status_dir", "docs/agent-status"))
+	entries = {}
+	for e in read_procs():
+		if e.get("kind") == "agent" and e.get("status"):
+			entries.setdefault(_norm_status(e["status"]), []).append(e)
+	try:
+		done = t_load()[2]
+	except Exception:
+		done = []
+	now = time.time()
+	out = []
+	for p in glob.glob(os.path.join(sdir, "*.md")):
+		try:
+			t = os.path.getmtime(p)
+		except OSError:
+			continue
+		if now - t > days * 86400 or _looks_finished(p):
+			continue
+		tail = [l.strip() for l in _status_lines(p) if l.strip()][-3:]
+		if any(_OLD_FINAL.search(l) for l in tail):
+			continue	# older files end with "Status: DONE" / "## Status: DONE ..." (before the STATUS: rule): finished
+		es = entries.get(os.path.normpath(p), [])
+		if any(not e.get("archived") and agent_state(e) == "RUNNING" for e in es):
+			continue
+		if es and all(e.get("archived") for e in es):
+			continue
+		job = os.path.splitext(os.path.basename(p))[0]
+		why = []
+		for e in done:
+			if re.search(r"(?<![\w-])(" + re.escape(job) + "|" + re.escape(_job_key(job)) + r")(?![\w-])", e) and len(_job_key(job)) >= 6:
+				why.append("T%d done" % t_num(e))
+		if now - t > 86400:
+			why.append("quiet %d h" % ((now - t) // 3600))
+		if why:
+			out.append((job, p, why))
+	return sorted(out, key=lambda x: os.path.getmtime(x[1]), reverse=True)
+
+
+def close_lines(claim_view=False, show=None):
+	"""claim: one summary line; status-all: one line per file (newest TOOLING["close_show"], default 10); close-status --list: all."""
+	rows = close_candidates()
+	if not rows:
+		return 0
+	if claim_view:
+		print("NO STATUS LINE but over: %d status file(s) (T-task done or quiet > 24 h); look at the end of each, then e.g. %s"
+		      % (len(rows), " | ".join('master.py close-status %s "why"' % j for j, p, w in rows[:3]))
+		      + (" ... (all: master.py close-status --list)" if len(rows) > 3 else ""))
+		return len(rows)
+	show = int(TOOLING.get("close_show", 10)) if show is None else show
+	for j, p, w in rows[:show]:
+		print('%s NO STATUS LINE (%s) | %s -> master.py close-status %s "reason"' % (j, ", ".join(w), status_last(p)[:90], j))
+	if len(rows) > show:
+		print("... %d more status files without a STATUS line whose work looks over: master.py close-status --list" % (len(rows) - show))
+	return len(rows)
+
+
+_CODE_EXTS = (".java", ".kt", ".scala", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".cs", ".c", ".cpp", ".h", ".hpp", ".swift", ".m", ".py")
+
+
+def _agent_texts(e):
+	out = []
+	paths = [status_abspath(e.get("status"))]
+	bd = TOOLING.get("briefs_dir", "tools/session-master/briefs")
+	if bd and e.get("agent"):
+		paths.append(os.path.join(REPO, bd, e["agent"] + ".md"))
+	for p in paths:
+		try:
+			with open(p, encoding="utf-8", errors="replace") as f:
+				out.append(f.read()[-200000:])
+		except Exception:
+			pass
+	return "\n".join(out)
+
+
+def code_agents(paths=()):
+	"""9.6.0 (lesson 4: a main build was compiled from an agent's half-edited sources). RUNNING agents whose status file or brief
+	names one of PATHS (file name or class name) -> (agent, "touch", names); other RUNNING agents that name any source file with a
+	TOOLING["code_exts"] extension -> (agent, "code", names)."""
+	exts = tuple(TOOLING.get("code_exts") or _CODE_EXTS)
+	ext_re = re.compile(r"[\w$-]+(?:%s)(?![\w])" % "|".join(re.escape(x) for x in exts))
+	names = set()
+	for p in paths:
+		b = os.path.basename(p)
+		names.add(b)
+		if len(os.path.splitext(b)[0]) >= 6:
+			names.add(os.path.splitext(b)[0])
+	out = []
+	for e in read_procs():
+		if e.get("kind") != "agent" or e.get("archived") or agent_state(e) != "RUNNING":
+			continue
+		txt = _agent_texts(e)
+		hit = sorted(n for n in names if re.search(r"(?<![\w$])" + re.escape(n) + r"(?![\w$])", txt))
+		if hit:
+			out.append((e.get("agent", "?"), "touch", hit[:5]))
+		else:
+			code = sorted(set(ext_re.findall(txt)))
+			if code:
+				out.append((e.get("agent", "?"), "code", code[:3]))
+	return out
+
+
+def build_hint():
+	"""After agent-done / claim: no code agent RUNNING and the build check (TOOLING["build_check"], argv run in the project) says
+	stale (exit 1) -> one line "compile now". Silent when not configured, fresh, a code agent still runs, or MASTER_NO_BUILD_CHECK=1."""
+	cmd = TOOLING.get("build_check")
+	if not cmd or os.environ.get("MASTER_NO_BUILD_CHECK") == "1":
+		return
+	run = code_agents()
+	if run:
+		print("build: not checked, code agent(s) still RUNNING: %s (compile the main build when the last one finishes)"
+		      % ", ".join(a for a, k, n in run[:5]))
+		return
+	try:
+		r = subprocess.run(list(cmd), cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+	except Exception as ex:
+		print("build: check failed to run (%s)" % ex)
+		return
+	if r.returncode == 1:
+		first = (r.stdout.decode("utf-8", "replace").strip().splitlines() or ["stale"])[0][:160]
+		print("BUILD STALE and no code agent RUNNING -> compile the main build now (%s) | %s" % (TOOLING.get("build_cmd") or "your build", first))
+
+
+def context_cap_installed():
+	"""9.6.0 (lesson 5: the opt-in context-cap hook was never merged into the project's settings, so it never fired)."""
+	for f in (os.path.join(REPO, ".claude", "settings.json"), os.path.join(REPO, ".claude", "settings.local.json"),
+	          os.path.expanduser("~/.claude/settings.json")):
+		try:
+			with open(f, encoding="utf-8") as fh:
+				if "context-cap-hook" in fh.read():
+					return True
+		except Exception:
+			pass
+	return False
+
+
+def context_cap_line():
+	if not context_cap_installed():
+		print("CONTEXT CAP hook NOT installed (no context-cap-hook.py in .claude/settings*.json): sub-agents are never told to finish "
+		      "at the cap; merge settings.context-cap.example.json of the kit into .claude/settings.json")
+
+
+def lessons_claim_lines():
+	"""claim: 9.6.0 lines (each best effort)."""
+	for fn in (lambda: close_lines(claim_view=True), context_cap_line, build_hint):
+		try:
+			fn()
+		except Exception:
+			pass
+
+
+_Q_OPT = re.compile(r"\(([a-e])\)\s*(.+?)(?=\s*[;,.]?\s*\([a-e]\)\s|$)", re.S)
+
+
+def q_options(text):
+	"""{letter: option text} from "(a) ... (b) ..." in a question (first line of each option, max 70 chars)."""
+	out = {}
+	for m in _Q_OPT.finditer(text or ""):
+		if m.group(1) not in out:
+			out[m.group(1)] = m.group(2).strip().rstrip(";,.")[:70]
+	return out if len(out) >= 2 else {}
+
+
+def q_default(e):
+	m = re.search(r"(?m)^- Default \(OK =\): (.*)$", e)
+	return m.group(1).strip() if m else ""
+
+
+def q_ok(e):
+	"""9.6.0 (lesson 2: a terse "OK" on a question with options was ambiguous): what a bare OK means for this question."""
+	d = q_default(e)
+	if d:
+		return "OK = " + d
+	if q_options(q_field(e, "Question")):
+		return "OK = ? (options, no default: ask for the letter)"
+	return ""
+
+
+def q_note(nums):
+	"""Short text for a demo turn log: per question its options and what OK means."""
+	head, opn, ans = q_load()
+	parts = []
+	for n in nums:
+		e = next((x for x in opn if q_num(x) == n), None)
+		if not e:
+			continue
+		o = q_options(q_field(e, "Question"))
+		d = q_default(e)
+		letters = "/".join("(%s)" % k for k in sorted(o))
+		if d:
+			parts.append("Q%d %sOK = %s" % (n, letters + "; " if letters else "", d))
+		elif letters:
+			parts.append("Q%d %s: say the letter" % (n, letters))
+	print(" | ".join(parts))
+
+
 def _opt(args, name, default=None):
 	if name in args:
 		i = args.index(name)
@@ -1962,7 +2292,7 @@ def tooling_main(cmd, args):
 		usage = ('usage: master.py q-add --title "short title" [--board B] [--where "x,y"] [--asked YYYY-MM-DD] "question"\n'
 		         '(--title is required since 2026-12-03; nothing was added)')
 		try:
-			kw = {k: _opt(args, "--" + k) for k in ("board", "where", "title", "asked")}
+			kw = {k: _opt(args, "--" + k) for k in ("board", "where", "title", "asked", "default")}
 		except IndexError:
 			sys.exit(usage)
 		if not args or not kw.get("title") or args[0].startswith("-"):
@@ -1991,6 +2321,18 @@ def tooling_main(cmd, args):
 	elif cmd == "t-done" and len(args) >= 2:
 		date = _opt(args, "--date")
 		t_done(int(args[0]), " ".join(args[1:]), date)
+	elif cmd == "keep-list":	# 9.6.0: jobs whose work files no cleanup may delete (open questions, not installed, waiting)
+		keep_list("--names" in args)
+	elif cmd == "close-status" and args == ["--list"]:	# 9.6.0: every status file without a STATUS line whose work looks over
+		if not close_lines(show=10 ** 6):
+			print("no status file to close")
+	elif cmd == "close-status" and len(args) >= 2 and not args[0].startswith("-"):	# 9.6.0: append a dated line + STATUS: DONE
+		close_status(args[0], " ".join(args[1:]))
+	elif cmd == "q-note" and args:	# 9.6.0: demo turn-log text: options + what OK means, e.g. q-note 12,14
+		q_note([int(x) for x in re.findall(r"\d+", " ".join(args))])
+	elif cmd == "code-agents":	# 9.6.0: RUNNING agents whose status/brief names FILE... (or any source file)
+		for a, k, n in code_agents(args):
+			print("%s %s %s" % (a, k, ", ".join(n)))
 	elif cmd == "status-all":
 		status_all()
 	elif cmd == "handover-age":

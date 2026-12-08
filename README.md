@@ -2,7 +2,7 @@
 
 Coordination for many Claude Code sessions and sub-agents working on one project: one master session, older sessions that finish their own work and stand down, sub-agents that follow the project's rules, and fewer tokens spent.
 
-**Version 9.5.0** (see `VERSION`; `CHANGELOG.md` explains the numbering). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts, which GitHub Actions runs on every push (Ubuntu with Python 3.12 and 3.8, macOS, real Windows).
+**Version 9.6.0** (see `VERSION`; `CHANGELOG.md` explains the numbering). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts, which GitHub Actions runs on every push (Ubuntu with Python 3.12 and 3.8, macOS, real Windows).
 
 ## Quick install
 
@@ -22,11 +22,11 @@ Measured on a real multi-module project (many sessions, hundreds of sub-agents);
 
 | | before the kit's token rules | since (9.1.0) |
 |---|---|---|
-| sessions / sub-agents measured | 31 / 537 | 7 / 127 |
-| average input per sub-agent | 15,614k | 11,114k |
-| median peak context of a sub-agent | 195k | 175k |
+| sessions / sub-agents measured | 31 / 537 | 12 / 165 |
+| average input per sub-agent | 15,614k | 10,942k |
+| median peak context of a sub-agent | 195k | 173k |
 | share of agent input from agents past 200k context | 84 % | 66 % |
-| fixed start context x requests, share of all input | 22 % | 31 % |
+| fixed start context x requests, share of all input | 22 % | 32 % |
 | input on the top model | 97 % | 93 % |
 
 Doc search instead of reading whole docs (20 real lookups from agent work, 2026-12-07): whole-doc reads 500k tokens, the agents' own grep 26k (first step only, then more reads), `doc-search.py q` top-3 sections 21k (**-96 %** vs whole docs); the needed rule was in the top 3 in 19/20.
@@ -44,6 +44,7 @@ Biggest levers found: long-running sub-agents (context cap + fresh agent), whole
 - **Finished agents are noticed.** Agents end their status file with `STATUS: DONE`; a hook registers every agent the master starts, and `status-all` gives one line per running agent.
 - **No invisible agents (9.3.0).** `brief` registers the agent it writes the brief for; `claim` and `status-all` also list recent status files without a final `STATUS:` line that nobody registered (`UNREGISTERED`) or that were marked done without one (`NO STATUS LINE`), and `QUIET > 1 h` when such an agent went silent. `brief` and `agent-add` warn when the machine's load or the number of running agents is already high.
 - **Clean handover between sessions (9.4.0).** `claim` records each session's Claude Code session id and messaging socket, so an older session is found and archived exactly, even when it now appears under another name. `brief` writes the brief file itself (`brief-check` refuses a half-filled one; `--continues JOB` puts the job being continued first), and every brief carries a showcase rule: screenshots and demos show only what a real user can do. Agent search indexes are safe to share (SQLite WAL).
+- **Lessons from a long day (9.6.0).** `keep-list` names every job an open question or a "NOT installed" status still waits on, so cleanup tools never delete that work. `close-status JOB "why"` closes a status file whose agent never wrote its last line, and `claim`/`status-all` offer it when the job's task is done or the file has been quiet for a day. `q-add --default` records what a bare "OK" means for a question with options (`q-list`, `q-asked` and `q-note` for demo notes show it). `build-stale.py` names the running agent still editing the newer sources ("WAIT for agent X"), and `agent-done` says "compile now" once the last code agent is done. `claim` warns while the opt-in context-cap hook is not installed.
 - **One search index for everyone (9.5.0).** The master and every agent use the same SQLite search indexes per project (`~/.cache/claude-master/<project>/rag/`, outside the repo; `CLAUDE_RAG_DIR` overrides). Agents in a git worktree use the main checkout's index, `index` only re-reads changed files, and indexing a different folder into the shared index is refused, so a test or a stray run can't wipe it.
 
 **Rules that are enforced**
@@ -62,7 +63,7 @@ Biggest levers found: long-running sub-agents (context cap + fresh agent), whole
 - **Token statistics (9.1.0).** `master.py stats` reads the session and sub-agent transcripts and shows where tokens go: base context, peak context, which tools return the costly results, files read again and again. `claim` and `agent-done` run it automatically.
 - **Section search (9.1.0).** `doc-search.py q "question"` returns the 3 best matching doc sections instead of a whole file (SQLite full-text search, no server). In a 20-lookup test it used about 4 % of the tokens of whole-file reads.
 - **Code search (9.2.0).** `code-search.py q|def|outline|callers|callees|uses|hier` answers "who calls X", "where is Y defined", "what are the members of class Z" from a local SQLite index (Java, Python, and a generic scanner for TypeScript/JavaScript/Kotlin/C#/Go/Rust/C/C++ and more) instead of grep output and whole-file reads. No server, no packages; project specifics (source roots, excluded folders, files to leave out of free-text search, data-file references) are configuration in `.claude/session-master.json` under `code_search`. In a 20-lookup test it used 39 % of the tokens of the agents' own grep and found the answer 20 times out of 20.
-- **Context cap for sub-agents (9.1.0, opt-in).** A hook tells a sub-agent to write its status file and finish when its context passes 150k tokens, so a fresh agent continues instead of re-reading a huge history on every request.
+- **Context cap for sub-agents (9.1.0, opt-in).** A hook tells a sub-agent to write its status file and finish when its context passes 150k tokens, so a fresh agent continues instead of re-reading a huge history on every request. It only works once merged into `.claude/settings.json` (`settings.context-cap.example.json`); `claim` says so while it is missing, and `context-cap-hook.py --check TRANSCRIPT` shows whether it would fire (9.6.0).
 
 **Smaller tools**
 - **After-demo queue.** Commands that run automatically once the user closes the open demo or app (one detached watcher that outlives the session that queued it).

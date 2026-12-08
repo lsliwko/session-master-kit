@@ -1,4 +1,4 @@
-# Session-master kit 9.3.0: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
+# Session-master kit 9.6.0: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
 
 **Why:** long sessions get expensive. Start a NEW session whenever context gets big (~200k tokens), but leave the old one open until its
 background agents finish. Without rules, two sessions then act at once: duplicated work, clashing builds, two rewrites of the handover,
@@ -184,6 +184,30 @@ Measured in the first project: 10 agents in one morning = 1.7M tokens, ~170k eac
   Example wrapper: `build-stale.py --src app/src --out build/classes || ./build.sh`. Reads timestamps only.
 - **Board/expensive agents:** the top model keeps the decisions; repeated measuring loops (verify scripts, seam/lint checks after every tweak, contact
   sheets) go to a sonnet helper that reports numbers only (also in `templates/brief-template.md`).
+
+## 9.6.0: six lessons from one long working day (2026-12-08)
+- Cleanups: `master.py keep-list [--names]` = jobs an OPEN question names or whose recent status says NOT installed / ready to install /
+  waiting. Any script that deletes agent work folders must skip them (import `keep_match(name)` from master.py, or read `--names`).
+  `tooling.agent_cache_dir` (folder with one work folder per job) adds "cache: ..." to the list.
+- Option questions: `q-add --default "keep as is"` or `--default b` (picks option "(b) ..." of the question text). `q-list` / `q-asked`
+  print `OK = ...`; options without a default print `OK = ?` and `q-add` warns. `q-note 12,14` = one line for demo notes / turn logs.
+- Shared builds: `build-stale.py` prints `WAIT for agent X` when a RUNNING agent's status file or brief (`tooling.briefs_dir`) names a newer
+  source file: do not compile until it finishes (demo wrappers should show the old build instead of rebuilding). `master.py code-agents
+  [FILE...]`. With `tooling.build_check` (argv, exit 1 = stale) and `tooling.build_cmd`, `agent-done` and `claim` print "compile now"
+  when no code agent (status/brief names a `tooling.code_exts` file) is RUNNING and the build is stale.
+- Context cap: the hook is opt-in and does nothing until merged into `.claude/settings.json`; `claim` prints `CONTEXT CAP hook NOT
+  installed` until a settings file names `context-cap-hook.py`. Dry run: `context-cap-hook.py --check TRANSCRIPT`.
+- Main-session context: `main-context-hook.py` (UserPromptSubmit, in `settings.hooks*.example.json`) checks the master's context on EVERY
+  user message: >= `main_context.soft` (200000) "suggest a new session at the next break", >= `main_context.hard` (300000) "end every
+  output with `TIME FOR NEW SESSION!` and hand over". Sub-agents skipped. Dry run: `main-context-hook.py --check TRANSCRIPT`.
+- Status files: `close-status JOB "reason"` appends a dated line + `STATUS: DONE`. `claim` (summary) and `status-all` (newest
+  `tooling.close_show`, default 10; `close-status --list` = all) offer it for files changed in the last `tooling.close_scan_days` (14)
+  without a STATUS line, not RUNNING, whose task in the tasks file is done or that have been quiet > 24 h. Read the file's end first.
+
+### Upgrade from 9.5.0
+Copy `tools/session-master/master.py`, `build-stale.py`, `context-cap-hook.py`, `main-context-hook.py` and both `VERSION` files. Optional
+keys above in `.claude/session-master.json` under `tooling`. Merge `settings.context-cap.example.json` if `claim` says the hook is missing,
+and the `UserPromptSubmit` entry of `settings.hooks.example.json` (Windows: `.windows.`) for the main-session check.
 
 ## 9.3.0: no invisible agents (2026-12-07)
 Found when a new master took over from a session whose three running agents were never registered (`claim` said "no running agents")

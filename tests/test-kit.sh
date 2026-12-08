@@ -114,5 +114,7 @@ python3 "$HERE/test-kit-features.py" "$P" >"$T/feat.txt" 2>&1; ok $? "9.2.0 feat
 grep -v "^PASS" "$T/feat.txt"
 python3 "$HERE/test-kit-gaps.py" "$P" >"$T/gaps.txt" 2>&1; ok $? "9.3.0 gaps (unregistered/quiet status files, brief registers, flag text refused, detached watcher, load warnings; test-kit-gaps.py)"
 grep -v "^PASS" "$T/gaps.txt"
+python3 "$HERE/test-kit-lessons.py" "$P" >"$T/lessons.txt" 2>&1; ok $? "9.6.0 lessons (keep-list, close-status, q-add --default/q-note, build-stale WAIT + compile hint, context-cap check; test-kit-lessons.py)"
+grep -v "^PASS" "$T/lessons.txt"
 rm -rf "$T"
 [ $fail = 0 ] && echo "ALL PASS" || { echo "SOME FAILED"; exit 1; }
