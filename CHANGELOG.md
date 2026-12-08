@@ -17,6 +17,7 @@ Backward compatible (minor): new commands, tools, templates and optional config 
 - **`quotes-check.py --before DIR`.** For moving rules safely: keep copies of the files you slim, move long text VERBATIM into a reference doc, then check that every `"quoted text"` (>= 6 chars) and every date of the old copies still exists in the docs (`missing=0`, exit 1 otherwise).
 - **`close-status --all "REASON" [--min-hours H] [--dry]`.** Closes every `close-status --list` row not updated for H hours (default 24) in one call; `--dry` lists them only. `claim` names the command when more than three files are offered.
 - **Compile hint sees unregistered agents.** `agent-done` / `claim` print no "compile now" while an `UNREGISTERED` status file was updated in the last hour (an agent started without `agent-add` is invisible to `code-agents`); the line names those files.
+- **VERSION check.** `tests/test-kit.sh` (run by CI) fails when `VERSION` and `tools/session-master/VERSION` differ or `master.py version` prints another number.
 - Tests: `tests/test-kit-slim.py` (23 checks), 6 new checks in `tests/test-kit-lessons.py`, both called by `tests/test-kit.sh`.
 
 ## 9.6.0 (8 December 2026): keep-list, close-status, option defaults, build and context checks
