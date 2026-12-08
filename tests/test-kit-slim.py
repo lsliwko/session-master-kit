@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Session-master kit 9.7.0 tests, any OS (Python 3.8+, stdlib only): handover size check (claim + handover-age), start-load meter,
+todo-open.py, quotes-check.py, templates for the slim handover.
+Usage: python3 test-kit-slim.py KIT_FOLDER"""
+import json, os, shutil, subprocess, sys, tempfile
+
+SRC = sys.argv[1]
+T = tempfile.mkdtemp(prefix="kit97-")
+P = os.path.join(T, "proj")
+shutil.copytree(SRC, P, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store"))
+for d in ("docs", ".claude/skills/start", "before"):
+	os.makedirs(os.path.join(P, d), exist_ok=True)
+BASE = dict(os.environ, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=os.path.join(T, "state"), CLAUDE_SESSION_PID=str(os.getpid()),
+            MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_BUILD_CHECK="1", PYTHONIOENCODING="utf-8", HOME=T)
+TD = os.path.join(P, "tools", "session-master")
+fails = 0
+
+
+def ok(cond, what):
+	global fails
+	print(("PASS " if cond else "FAIL ") + what)
+	fails += 0 if cond else 1
+
+
+def run(script, *args):
+	r = subprocess.run([sys.executable, "-I", os.path.join(TD, script)] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=BASE, cwd=P, timeout=120)
+	return r.returncode, r.stdout.decode("utf-8", "replace")
+
+
+def w(rel, text):
+	with open(os.path.join(P, rel), "w", encoding="utf-8") as f:
+		f.write(text)
+
+
+w("CLAUDE.md", "@AGENTS.md\n@docs/handover.md\nmore\n")
+w("AGENTS.md", "a" * 1000)
+w("docs/handover.md", "# Handover\n" + "line\n" * 10)
+w("docs/hard-rules.md", "r" * 500)
+w(".claude/skills/start/SKILL.md", "s" * 300)
+
+# handover size
+rc, out = run("master.py", "handover-age")
+ok("handover size ok: 11 lines" in out and "TOO BIG" not in out, "handover-age: small handover -> size ok")
+w("docs/handover.md", "# Handover\n" + "line\n" * 80)
+rc, out = run("master.py", "handover-age")
+ok("HANDOVER TOO BIG" in out and "81 lines" in out, "handover-age: 81 lines -> HANDOVER TOO BIG")
+w("docs/handover.md", "x" * 6000 + "\n")
+rc, out = run("master.py", "handover-age")
+ok("HANDOVER TOO BIG" in out and "6001 chars" in out, "handover-age: 6001 chars -> HANDOVER TOO BIG")
+json.dump({"handover": {"max_lines": 500, "max_chars": 10000}}, open(os.path.join(P, ".claude", "session-master.json"), "w"))
+rc, out = run("master.py", "handover-age")
+ok("TOO BIG" not in out, "config handover limits raise the limit")
+os.remove(os.path.join(P, ".claude", "session-master.json"))
+rc, out = run("master.py", "claim", "slim-test")
+ok("HANDOVER TOO BIG" in out, "claim prints HANDOVER TOO BIG")
+ok("start load: ~" in out, "claim prints the start-load line")
+
+# start-load
+w("docs/handover.md", "h" * 400)
+rc, out = run("master.py", "start-load")
+ok(rc == 0 and "START LOAD TOTAL" in out, "start-load prints a total")
+ok("AGENTS.md" in out and "docs/handover.md" in out and "docs/hard-rules.md" in out and "SKILL.md" in out, "start-load lists CLAUDE.md chain, handover, hard rules, skill")
+tot = int([l for l in out.splitlines() if "START LOAD TOTAL" in l][0].split()[0])
+ok(tot == len("@AGENTS.md\n@docs/handover.md\nmore\n") + 1000 + 400 + 500 + 300, "start-load total = sum of the file sizes (%d)" % tot)
+ok("~%6d tokens" % (tot // 4) in out, "start-load tokens = chars/4")
+
+# todo-open
+w("TODO.md", "# Todo\n- open item one\n  note\n- done item A\n  AUDIT 2026-12-01: done - built it\n    more audit\n- open item two\n  AUDIT 2026-12-02: not verified yet\n- done item B\n  AUDIT 2026-12-03: closed - nope\n")
+rc, out = run("todo-open.py")
+ok("open item one" in out and "open item two" in out, "todo-open keeps open items")
+ok("done: done item A" in out and "done: done item B" in out, "todo-open shows done items as one line")
+ok("built it" not in out and "more audit" not in out and "not verified" not in out, "todo-open drops AUDIT blocks")
+rc, out = run("todo-open.py", "--all")
+ok("built it" in out and "more audit" in out, "todo-open --all = whole file")
+w("MYLIST.md", "- item x\n  AUDIT 2026-12-01: done - z\n")
+rc, out = run("todo-open.py", "--file", "MYLIST.md")
+ok("done: item x" in out, "todo-open --file")
+
+# quotes-check
+w("before/old.md", 'Rule "never delete the backup folder" since 2026-11-30 and "short"\n')
+w("docs/ref.md", "Reference: never  delete the backup folder (2026-11-30)\n")
+rc, out = run("quotes-check.py", "--before", os.path.join(P, "before"))
+ok(rc == 0 and "missing=0" in out, "quotes-check: quote moved to docs -> missing=0")
+w("docs/ref.md", "Reference: nothing here\n")
+rc, out = run("quotes-check.py", "--before", os.path.join(P, "before"))
+ok(rc == 1 and "MISSING: never delete the backup folder" in out and "MISSING: 2026-11-30" in out, "quotes-check: removed quote and date -> MISSING, exit 1")
+
+# templates
+for f in ("templates/handover-template.md", "templates/master-handoff.md", "templates/skill-template.md"):
+	ok(os.path.isfile(os.path.join(P, f)), f + " exists")
+ok("## Claim checklist" in open(os.path.join(P, "templates/master-handoff.md"), encoding="utf-8").read(), "master-handoff template has a Claim checklist section")
+ok(len(open(os.path.join(P, "templates/skill-template.md"), encoding="utf-8").read()) < 3500, "skill template < 3.5k chars")
+ok("start-load" in run("master.py", "--help")[1], "usage lists start-load")
+
+shutil.rmtree(T, ignore_errors=True)
+print("ALL PASS" if not fails else "%d FAILED" % fails)
+sys.exit(1 if fails else 0)

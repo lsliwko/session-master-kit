@@ -8,6 +8,16 @@ All versions were developed and tested with Claude Code on macOS, 1–7 December
 - **PATCH** = fixes and docs only.
 Releases before 9.1.0 were numbered v1–v9 (v9 = 9.0.0).
 
+## 9.7.0 (8 December 2026): slim handover
+Backward compatible (minor): new commands, tools, templates and optional config keys (`handover`, `start_load`, `todo_file`); nothing existing changes.
+Lessons from a project whose session start loaded 65k characters (author: "can you minimise tokens loaded on handover?"); after trimming it was 36k (-44 %).
+- **Handover size check.** `claim` and `handover-age` print `HANDOVER TOO BIG` when the handover file has more than 60 lines or 5000 chars (config `"handover": {"max_lines", "max_chars"}`); `handover-age` also prints `handover size ok` otherwise. The handover is loaded into every session and every sub-agent.
+- **`master.py start-load`.** Characters and ~tokens (chars/4) of every file auto-loaded at start: the `CLAUDE.md` / `AGENTS.md` chain (`@file` lines followed recursively), the handover, the hard-rules file, `.claude/skills/*/SKILL.md`, the memory index (`~/.claude/projects/<project>/memory/MEMORY.md` or config) and `start_load.files`, biggest first, with a total. `claim` prints the total line.
+- **Templates.** `templates/handover-template.md` (replace, never append; <= 60 lines), `templates/master-handoff.md` (a ~1.5k-char "Claim checklist" on top, the reference below: the start skill reads only the checklist, e.g. `doc-search.py section FILE "Claim checklist"`), `templates/skill-template.md` (start steps + pointers, < 3.5k chars).
+- **`todo-open.py`.** Prints the user's TODO file (`--file`, config `todo_file`, default `TODO.md`) without AUDIT blocks; items whose last AUDIT says `done`/`closed` become one `done:` line; `--all` prints it unchanged. The file is never edited.
+- **`quotes-check.py --before DIR`.** For moving rules safely: keep copies of the files you slim, move long text VERBATIM into a reference doc, then check that every `"quoted text"` (>= 6 chars) and every date of the old copies still exists in the docs (`missing=0`, exit 1 otherwise).
+- Tests: `tests/test-kit-slim.py` (23 checks), called by `tests/test-kit.sh`.
+
 ## 9.6.0 (8 December 2026): six lessons from one long working day
 Backward compatible (minor): new commands and optional config keys (`tooling.agent_cache_dir`, `keep_days`, `close_scan_days`, `close_show`, `code_exts`, `build_check`, `build_cmd`, `keep_patterns`); old state files, question files and hooks keep working.
 - **`keep-list [--names]`.** A disk cleanup in the project this came from deleted a not-installed draft that an open question was waiting on (a paid repaint lost). `keep-list` names every job that an OPEN question mentions (dated job names, also inside paths, and known undated job names) or whose recent status file says "NOT installed", "ready to install" or "waiting"; `keep_match(name)` gives cleanup scripts the reasons to keep a folder. Cleanup tools must refuse to delete those.

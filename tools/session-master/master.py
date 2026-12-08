@@ -39,6 +39,7 @@ python3 -I tools/session-master/master.py code-agents [FILE ...]   # 9.6.0: RUNN
 python3 -I tools/session-master/master.py status-all   # every not-done agent: status-file age + last STATUS/log line (1 line each);
                                                # 9.3.0: + UNREGISTERED status files (24 h, no final STATUS line), QUIET > 1 h
 python3 -I tools/session-master/master.py archive AGENT... | archive --orphaned-before YYYY-MM-DD   # hide old/orphaned agents (kept; procs --all shows them)
+python3 -I tools/session-master/master.py start-load    # 9.7.0: chars / ~tokens of every file loaded at session start (CLAUDE.md chain, handover, hard rules, skills, memory index) + total
 python3 -I tools/session-master/master.py handover-age # minutes since the handover changed + files changed after it (HANDOVER STALE)
 python3 -I tools/session-master/master.py agent-hook   # PostToolUse hook on the Agent tool: auto agent-add (fails open)
 python3 -I tools/session-master/master.py stop-hook    # Stop hook: question to the user without a Q<n> -> reminder (fails open)
@@ -500,6 +501,7 @@ def claim(name):
 		print(f"ADOPTED {len(live)} running process(es)/agent(s) -> `master.py procs`; watch: Bash run_in_background `master.py proc-wait`")
 	unreg_lines(claim_view=True)
 	handover_stale_line()
+	start_load_line()
 	lessons_claim_lines()	# 9.6.0: close-status hints, context-cap check, build hint
 	if os.environ.get("MASTER_NO_STATS") != "1":
 		run_stats(["brief"])	# 9.1.0: record the token statistics of the newest session + its agents (best effort)
@@ -1069,6 +1071,85 @@ def handover_stale_line(always=False):
 		print(f"HANDOVER STALE: {HANDOVER} changed {mins} min ago, {tracked} tracked (+{untracked} untracked) files changed after it -> rewrite it")
 	elif always:
 		print(f"handover ok: {HANDOVER} changed {mins} min ago, {tracked} tracked (+{untracked} untracked) files changed after it")
+	handover_size_line(always)
+
+
+# ---- 9.7.0: handover size check + start-load meter (the handover is loaded into EVERY session and agent) ----
+HANDOVER_LIMITS = {"max_lines": 60, "max_chars": 5000}
+HANDOVER_LIMITS.update(CONFIG.get("handover", {}))
+
+
+def handover_size_line(always=False):
+	"""Warn when the handover file is over ~60 lines or ~5k chars (config "handover": {"max_lines", "max_chars"})."""
+	try:
+		txt = open(os.path.join(REPO, HANDOVER), encoding="utf-8", errors="replace").read()
+	except OSError:
+		return
+	n, c = len(txt.splitlines()), len(txt)
+	if n > HANDOVER_LIMITS["max_lines"] or c > HANDOVER_LIMITS["max_chars"]:
+		print(f"HANDOVER TOO BIG: {HANDOVER} has {n} lines / {c} chars (limit {HANDOVER_LIMITS['max_lines']} lines / "
+		      f"{HANDOVER_LIMITS['max_chars']} chars; it is loaded into every session and agent) -> rewrite it from templates/handover-template.md, "
+		      f"history goes to the topic docs / status files")
+	elif always:
+		print(f"handover size ok: {n} lines / {c} chars")
+
+
+def _start_imports(path, seen, out):
+	"""CLAUDE.md style chain: the file plus every line `@relative/path` (recursively)."""
+	path = os.path.normpath(path)
+	if path in seen or not os.path.isfile(path):
+		return
+	seen.add(path)
+	out.append(path)
+	try:
+		lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+	except OSError:
+		return
+	for l in lines:
+		m = re.match(r"^@(\S+)\s*$", l.strip())
+		if m:
+			_start_imports(os.path.join(os.path.dirname(path), os.path.expanduser(m.group(1))), seen, out)
+
+
+def start_load():
+	"""Characters / ~tokens (chars/4) of every file auto-loaded at session start, with a total. Config "start_load":
+	{"files": [extra paths], "memory_index": path, "token_chars": 4}."""
+	cfg = CONFIG.get("start_load", {})
+	paths, seen = [], set()
+	for f in ("CLAUDE.md", "AGENTS.md"):
+		_start_imports(os.path.join(REPO, f), seen, paths)
+	for f in [HANDOVER, CONFIG.get("hard_rules_file", "docs/hard-rules.md")] + list(cfg.get("files", [])):
+		_start_imports(os.path.join(REPO, f), seen, paths)
+	for f in sorted(glob.glob(os.path.join(REPO, ".claude", "skills", "*", "SKILL.md"))):
+		_start_imports(f, seen, paths)
+	mem = cfg.get("memory_index") or os.path.join(os.path.expanduser("~"), ".claude", "projects", REPO.replace(os.sep, "-").replace(":", "-"), "memory", "MEMORY.md")
+	_start_imports(os.path.expanduser(mem), seen, paths)
+	per = int(cfg.get("token_chars", 4))
+	total = 0
+	rows = []
+	for p in paths:
+		c = len(open(p, encoding="utf-8", errors="replace").read())
+		total += c
+		rows.append((c, os.path.relpath(p, REPO) if p.startswith(REPO) else p))
+	for c, name in sorted(rows, reverse=True):
+		print(f"{c:8d} chars ~{c // per:6d} tokens  {name}")
+	print(f"{total:8d} chars ~{total // per:6d} tokens  START LOAD TOTAL ({len(rows)} files; the master reads more: claim checklist, todo-open)")
+	return total
+
+
+def start_load_line():
+	try:
+		cfg = CONFIG.get("start_load", {})
+		saved = sys.stdout
+		import io
+		sys.stdout = io.StringIO()
+		try:
+			total = start_load()
+		finally:
+			sys.stdout = saved
+		print(f"start load: ~{total // int(cfg.get('token_chars', 4))} tokens in files loaded at session start -> master.py start-load")
+	except Exception:
+		pass
 
 
 def proc_wait(pids):
@@ -2335,6 +2416,8 @@ def tooling_main(cmd, args):
 			print("%s %s %s" % (a, k, ", ".join(n)))
 	elif cmd == "status-all":
 		status_all()
+	elif cmd == "start-load":	# 9.7.0
+		start_load()
 	elif cmd == "handover-age":
 		a = handover_age()
 		if not a:

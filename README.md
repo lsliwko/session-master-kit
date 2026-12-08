@@ -2,7 +2,7 @@
 
 Coordination for many Claude Code sessions and sub-agents working on one project: one master session, older sessions that finish their own work and stand down, sub-agents that follow the project's rules, and fewer tokens spent.
 
-**Version 9.6.0** (see `VERSION`; `CHANGELOG.md` explains the numbering). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts, which GitHub Actions runs on every push (Ubuntu with Python 3.12 and 3.8, macOS, real Windows).
+**Version 9.7.0** (see `VERSION`; `CHANGELOG.md` explains the numbering). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts, which GitHub Actions runs on every push (Ubuntu with Python 3.12 and 3.8, macOS, real Windows).
 
 ## Quick install
 
@@ -18,7 +18,7 @@ This kit makes the newest session the **master**. Older sessions finish their ow
 
 <!-- token-stats:start -->
 ## Measured token savings
-Measured on a real multi-module project (many sessions, hundreds of sub-agents); updated with every kit release (2026-12-08). Input tokens include cache reads.
+Measured on a real multi-module project (many sessions, hundreds of sub-agents); table last recomputed 2026-12-08 (9.6.0); 9.7.0 adds the start-load meter (`master.py start-load`) to measure the fixed start context in your own project. Input tokens include cache reads.
 
 | | before the kit's token rules | since (9.1.0) |
 |---|---|---|
@@ -44,6 +44,7 @@ Biggest levers found: long-running sub-agents (context cap + fresh agent), whole
 - **Finished agents are noticed.** Agents end their status file with `STATUS: DONE`; a hook registers every agent the master starts, and `status-all` gives one line per running agent.
 - **No invisible agents (9.3.0).** `brief` registers the agent it writes the brief for; `claim` and `status-all` also list recent status files without a final `STATUS:` line that nobody registered (`UNREGISTERED`) or that were marked done without one (`NO STATUS LINE`), and `QUIET > 1 h` when such an agent went silent. `brief` and `agent-add` warn when the machine's load or the number of running agents is already high.
 - **Clean handover between sessions (9.4.0).** `claim` records each session's Claude Code session id and messaging socket, so an older session is found and archived exactly, even when it now appears under another name. `brief` writes the brief file itself (`brief-check` refuses a half-filled one; `--continues JOB` puts the job being continued first), and every brief carries a showcase rule: screenshots and demos show only what a real user can do. Agent search indexes are safe to share (SQLite WAL).
+- **Slim handover (9.7.0).** Everything loaded at session start is paid on every request, so the kit now measures and trims it. `master.py start-load` prints characters and ~tokens of every file auto-loaded at start (the `CLAUDE.md` `@`-chain, handover, hard rules, skills, memory index) with a total, and `claim` shows the total. `claim` and `handover-age` warn `HANDOVER TOO BIG` over ~60 lines / 5k chars. New: `templates/handover-template.md`, a `templates/master-handoff.md` whose "Claim checklist" section is all a new master reads, a trimmed `templates/skill-template.md` (start steps + pointers), `todo-open.py` (the user's TODO file without AUDIT lines, finished items as one line) and `quotes-check.py` (proves that no quoted rule or date was lost when text moved to a reference doc). In the project this came from the start load fell from 64.9k to 36.4k characters (-44 %).
 - **Lessons from a long day (9.6.0).** `keep-list` names every job an open question or a "NOT installed" status still waits on, so cleanup tools never delete that work. `close-status JOB "why"` closes a status file whose agent never wrote its last line, and `claim`/`status-all` offer it when the job's task is done or the file has been quiet for a day. `q-add --default` records what a bare "OK" means for a question with options (`q-list`, `q-asked` and `q-note` for demo notes show it). `build-stale.py` names the running agent still editing the newer sources ("WAIT for agent X"), and `agent-done` says "compile now" once the last code agent is done. `claim` warns while the opt-in context-cap hook is not installed.
 - **One search index for everyone (9.5.0).** The master and every agent use the same SQLite search indexes per project (`~/.cache/claude-master/<project>/rag/`, outside the repo; `CLAUDE_RAG_DIR` overrides). Agents in a git worktree use the main checkout's index, `index` only re-reads changed files, and indexing a different folder into the shared index is refused, so a test or a stray run can't wipe it.
 
@@ -127,10 +128,13 @@ python3 -I tools/session-master/master.py tokens --days 7
 | `tools/session-master/doc-search.py` | Section search over the project's markdown docs |
 | `tools/session-master/code-search.py` | Symbol and call-graph search over the project's source code (9.2.0) |
 | `tools/session-master/context-cap-hook.py` | Opt-in hook: sub-agent context cap |
+| `tools/session-master/todo-open.py` | The TODO file without AUDIT lines, done items as one line (9.7.0) |
+| `tools/session-master/quotes-check.py` | Checks that quotes and dates of old file copies still exist after slimming (9.7.0) |
 | `tests/` | Test scripts for macOS, Linux (Docker) and Windows |
 | `tools/session-master/session-procs.py` | Lists what a session still has running (`session-procs.sh` is a thin wrapper) |
 | `templates/hard-rules.md` | Template for the project's short list of absolute rules |
 | `templates/brief-template.md` | Template for sub-agent briefs and the six-line report |
+| `templates/handover-template.md`, `master-handoff.md`, `skill-template.md` | Slim handover, claim checklist and start skill (9.7.0) |
 | `session-master.example.json` | Example configuration |
 | `settings.hooks.example.json` | Example hook settings for `.claude/settings.json` |
 | `settings.hooks.windows.example.json` | The same with `python` instead of `python3` |

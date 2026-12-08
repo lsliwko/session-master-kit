@@ -1,4 +1,4 @@
-# Session-master kit 9.6.0: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
+# Session-master kit 9.7.0: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
 
 **Why:** long sessions get expensive. Start a NEW session whenever context gets big (~200k tokens), but leave the old one open until its
 background agents finish. Without rules, two sessions then act at once: duplicated work, clashing builds, two rewrites of the handover,
@@ -7,6 +7,8 @@ lost reports. This kit makes the newest session the **master** and turns older o
 **Version numbers (from 9.1.0; file `VERSION`, `master.py version`):** MAJOR.MINOR.PATCH. MAJOR = breaking (state file format, commands or
 arguments removed or changed, hook configuration the user must change, a migration step is needed); MINOR = new features, commands or hooks
 that are backward compatible (old state + settings keep working); PATCH = fixes and docs only. Earlier releases v1-v9 = 1.0.0-9.0.0.
+
+**9.7.0 (2026-12-08)** adds the slim-handover tools (`start-load`, `HANDOVER TOO BIG`, `todo-open.py`, `quotes-check.py`, templates). Backward compatible. See "9.7.0: slim handover".
 
 **9.3.0 (2026-12-07)** closes gaps seen at a master handover: `claim`/`status-all` list UNREGISTERED and QUIET agent status files,
 `brief` registers the agent, flag-like text is refused (`after-demo --list`), the after-demo watcher runs detached, `brief`/`agent-add`
@@ -184,6 +186,24 @@ Measured in the first project: 10 agents in one morning = 1.7M tokens, ~170k eac
   Example wrapper: `build-stale.py --src app/src --out build/classes || ./build.sh`. Reads timestamps only.
 - **Board/expensive agents:** the top model keeps the decisions; repeated measuring loops (verify scripts, seam/lint checks after every tweak, contact
   sheets) go to a sonnet helper that reports numbers only (also in `templates/brief-template.md`).
+
+## 9.7.0: slim handover (2026-12-08)
+Everything auto-loaded at session start (CLAUDE.md chain, handover, start skill, memory index) is re-read on every request of the master and
+(CLAUDE.md chain + handover) of every sub-agent. HOW TO slim it:
+1. **Measure:** `master.py start-load` (chars, ~tokens, biggest first, total; `claim` prints the total). Extra files via config
+   `"start_load": {"files": [...], "memory_index": "path", "token_chars": 4}`.
+2. **Keep copies** of every file you will slim: `mkdir /tmp/before && cp AGENTS.md ... /tmp/before/`.
+3. **Move, don't delete:** long dated detail goes VERBATIM into a reference doc (`docs/agents-reference.md`, `docs/session-start-reference.md`),
+   leaving a pointer line; the rule and the user's key quote stay in the short file. Master-only text goes into `templates/master-handoff.md`
+   style file with a ~1.5k-char "Claim checklist" on top; the start skill reads only that section
+   (`doc-search.py section docs/master-handoff.md "Claim checklist"`). Start skill: `templates/skill-template.md` (< 3.5k chars).
+4. **Prove nothing was lost:** `python3 -I tools/session-master/quotes-check.py --before /tmp/before` -> `missing=0` (every `"quoted text"`
+   of >= 6 chars and every date of the old copies must still exist in the docs; `--search GLOB` widens where it looks).
+5. **Handover <= 60 lines / 5k chars** (`templates/handover-template.md`): replace, never append; done items one line; `claim` /
+   `handover-age` print `HANDOVER TOO BIG` over `"handover": {"max_lines": 60, "max_chars": 5000}`.
+6. **TODO file:** the master reads `python3 -I tools/session-master/todo-open.py [--file F] [--all]` (no AUDIT lines; done items one line;
+   config `todo_file`); the file itself is never edited by the tool.
+Upgrade from 9.6.0: copy `master.py`, `todo-open.py`, `quotes-check.py`, `templates/*`, both `VERSION` files. Nothing is required.
 
 ## 9.6.0: six lessons from one long working day (2026-12-08)
 - Cleanups: `master.py keep-list [--names]` = jobs an OPEN question names or whose recent status says NOT installed / ready to install /
@@ -375,7 +395,7 @@ and the new example files. Nothing is required: state files, config and hooks st
 - `python3 -I tools/session-master/master.py claim <this session's name>` (name: ListAgents "This session is ..."), then `inbox`/`ack`,
   `procs` + `proc-wait` in the background, then message the busy older sessions that you are master (rules above).
 - `master.py claim` also prints the token statistics lines (`stats`); `master.py version` shows the kit version.
-- `master.py t-list` (open tasks) and `q-list` (open questions).
+- `master.py t-list` (open tasks) and `q-list` (open questions); `todo-open.py` for the user's TODO file; `master.py start-load` = what the start costs.
 - `master.py status-all` (one line per running agent); `HANDOVER STALE` in claim/procs = rewrite the handover.
 - Read `docs/hard-rules.md` whole. Brief every agent with `master.py brief JOB` (from `templates/brief-template.md`), then edit it; check `Hard rules read:` in its status file.
 
