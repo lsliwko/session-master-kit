@@ -53,7 +53,9 @@ def db_path():
 
 
 def connect():
-    c = sqlite3.connect(db_path())
+    c = sqlite3.connect(db_path(), timeout=30)
+    # 9.4.0: one index shared by the master and all agents: WAL lets searches read while another agent re-indexes
+    c.execute("pragma journal_mode=wal")
     c.execute("create table if not exists files(path text primary key, mtime real, size int)")
     c.execute("create table if not exists chunks(id integer primary key, path text, l1 int, l2 int, heading text, text text)")
     c.execute("create index if not exists chunks_path on chunks(path)")

@@ -39,6 +39,9 @@ Copy, fill every section, keep it tight. The master checks the result against se
    - <visual/quality check: what to look at, at what zoom>
 
 4. OUT OF SCOPE (do not touch): <other files/areas, things other agents work on>.
+   SHOWCASE RULE (screenshots, demos, trailers, store/marketing material): show only what a real user can do in the real product; never
+   add test data, test abilities/items, cheats or fake states to get a better picture. If the wanted shot is impossible without one,
+   stop and put it under QUESTIONS (or, if you still did it, name it in JUDGEMENT CALLS).
 
 5. INSTALL: <only via the install script / with backup>; never while the user has it open. No demo. Budget: <$ / none>.
 

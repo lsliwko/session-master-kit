@@ -96,7 +96,9 @@ def db_path():
 def connect(create=True):
     if not CFG and ROOT == ".":
         load_config(find_project())
-    c = sqlite3.connect(db_path())
+    c = sqlite3.connect(db_path(), timeout=30)
+    # 9.4.0: one index shared by the master and all agents: WAL lets searches read while another agent re-indexes
+    c.execute("pragma journal_mode=wal")
     c.executescript("""
     create table if not exists files(path text primary key, mtime real, kind text);
     create table if not exists sym(id integer primary key, path text, module text, line int, kind text, name text, owner text, sig text, doc text);

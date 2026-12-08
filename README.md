@@ -2,7 +2,7 @@
 
 Coordination for many Claude Code sessions and sub-agents working on one project: one master session, older sessions that finish their own work and stand down, sub-agents that follow the project's rules, and fewer tokens spent.
 
-**Version 9.3.0** (see `VERSION`; `CHANGELOG.md` explains the numbering). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts.
+**Version 9.4.0** (see `VERSION`; `CHANGELOG.md` explains the numbering). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts, which GitHub Actions runs on every push (Ubuntu with Python 3.12 and 3.8, macOS, real Windows).
 
 ## Quick install
 
@@ -18,16 +18,16 @@ This kit makes the newest session the **master**. Older sessions finish their ow
 
 <!-- token-stats:start -->
 ## Measured token savings
-Measured on a real multi-module project (many sessions, hundreds of sub-agents); updated with every kit release (2026-12-07). Input tokens include cache reads.
+Measured on a real multi-module project (many sessions, hundreds of sub-agents); updated with every kit release (2026-12-08). Input tokens include cache reads.
 
 | | before the kit's token rules | since (9.1.0) |
 |---|---|---|
-| sessions / sub-agents measured | 31 / 537 | 3 / 89 |
-| average input per sub-agent | 15,614k | 10,598k |
+| sessions / sub-agents measured | 31 / 537 | 7 / 127 |
+| average input per sub-agent | 15,614k | 11,114k |
 | median peak context of a sub-agent | 195k | 175k |
-| share of agent input from agents past 200k context | 84 % | 67 % |
+| share of agent input from agents past 200k context | 84 % | 66 % |
 | fixed start context x requests, share of all input | 22 % | 31 % |
-| input on the top model | 97 % | 94 % |
+| input on the top model | 97 % | 93 % |
 
 Doc search instead of reading whole docs (20 real lookups from agent work, 2026-12-07): whole-doc reads 500k tokens, the agents' own grep 26k (first step only, then more reads), `doc-search.py q` top-3 sections 21k (**-96 %** vs whole docs); the needed rule was in the top 3 in 19/20.
 Code search instead of grep and whole-file reads (20 real lookups, 2026-12-07): whole-file reads (capped at 25k per file) 227k tokens, the agents' own grep 18k, `code-search.py` 7k (**-61 %** vs grep); the needed symbol or file was in the output in 20/20.
@@ -43,6 +43,7 @@ Biggest levers found: long-running sub-agents (context cap + fresh agent), whole
 - **Safe close.** `session-procs.py` lists what a session still has running, so it only reports "safe to close this tab" when nothing is left.
 - **Finished agents are noticed.** Agents end their status file with `STATUS: DONE`; a hook registers every agent the master starts, and `status-all` gives one line per running agent.
 - **No invisible agents (9.3.0).** `brief` registers the agent it writes the brief for; `claim` and `status-all` also list recent status files without a final `STATUS:` line that nobody registered (`UNREGISTERED`) or that were marked done without one (`NO STATUS LINE`), and `QUIET > 1 h` when such an agent went silent. `brief` and `agent-add` warn when the machine's load or the number of running agents is already high.
+- **Clean handover between sessions (9.4.0).** `claim` records each session's Claude Code session id and messaging socket, so an older session is found and archived exactly, even when it now appears under another name. `brief` writes the brief file itself (`brief-check` refuses a half-filled one; `--continues JOB` puts the job being continued first), and every brief carries a showcase rule: screenshots and demos show only what a real user can do. Agent search indexes are safe to share (SQLite WAL).
 
 **Rules that are enforced**
 - **Master-only files and commands.** A PreToolUse hook stops non-master sessions from writing protected files (by default the handover, the open-questions file and the tasks file) or running commands reserved for the master (shared builds, demos, deploys). The question and task commands refuse to write from a non-master session too.

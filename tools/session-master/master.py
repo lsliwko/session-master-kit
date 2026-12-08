@@ -29,7 +29,8 @@ python3 -I tools/session-master/master.py q-add --title T [--board B] [--where "
 python3 -I tools/session-master/master.py q-list [--all] [--full] | q-asked N | q-answer N "ANSWER" [--date D]
 python3 -I tools/session-master/master.py t-add --title T [--source S] "TASK"   # tasks file (numbered T<n>, master-only)
 python3 -I tools/session-master/master.py t-list [--all] [--full] | t-status N "doing: ..." | t-done N "RESULT" [--date D]
-python3 -I tools/session-master/master.py brief JOB [--model M] [--board B] [--from OWNER] [--no-register]   # filled agent-brief skeleton
+python3 -I tools/session-master/master.py brief JOB [--model M] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]]   # writes the filled agent-brief skeleton to tooling.briefs_dir/JOB.md
+python3 -I tools/session-master/master.py brief-check JOB   # exit 1 while the brief file still has <placeholders>
                                                # from the brief template; 9.3.0: also registers the agent (agent-add) + load WARNING
 python3 -I tools/session-master/master.py status-all   # every not-done agent: status-file age + last STATUS/log line (1 line each);
                                                # 9.3.0: + UNREGISTERED status files (24 h, no final STATUS line), QUIET > 1 h
@@ -452,6 +453,19 @@ def write_lock(data):
 	os.replace(tmp, LOCK)
 
 
+def session_ids(pid):
+	"""9.4.0: this session's Claude Code session id and cross-session messaging socket (env of the claude CLI; empty when the
+	CLI sets none). The socket file is named after the session's pid, so a socket that does not name this pid is ignored."""
+	out = {}
+	sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+	if sid:
+		out["session_id"] = sid
+	sock = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET", "")
+	if sock and str(pid) in os.path.basename(sock):
+		out["socket"] = sock
+	return out
+
+
 def claim(name):
 	me = session_pid()
 	if not me:
@@ -462,12 +476,18 @@ def claim(name):
 		old = read_lock() or {}
 		prev = [p for p in old.get("previous", []) if alive(p.get("pid"))]
 		if old.get("pid") and old.get("pid") != me and alive(old["pid"]):
-			prev.insert(0, {"name": old.get("name"), "pid": old["pid"], "since": old.get("since")})
+			prev.insert(0, {k: old.get(k) for k in ("name", "pid", "since", "session_id", "socket")})
 		prev = [p for p in prev if p.get("pid") != me]
-		write_lock({"name": name, "pid": me, "since": time.strftime("%Y-%m-%d %H:%M:%S"), "previous": prev})
+		write_lock({"name": name, "pid": me, "since": time.strftime("%Y-%m-%d %H:%M:%S"), "previous": prev, **session_ids(me)})
 	print(f"MASTER = {name} (pid {me})")
 	for p in prev:
-		print(f"older session still alive: {p['name']} pid {p['pid']} -> tell it you are master; close it via session-procs.py {p['pid']}")
+		# 9.4.0 (2026-12-08): a resumed/restarted session keeps its pid but ListAgents may show it under ANOTHER name than the one
+		# it claimed with; match it by pid/socket (cross-session messages show from="uds:<socket>"), archive it by session id.
+		ids = (f"; messaging socket {p['socket']} (= the from=\"uds:...\" of its messages; its ListAgents name may differ from "
+		       f"'{p['name']}')" if p.get("socket") else f"; its ListAgents name may differ from '{p['name']}': match it by pid")
+		arch = f"; archive target session id {p['session_id']}" if p.get("session_id") else ""
+		print(f"older session still alive: {p['name']} pid {p['pid']}{ids}{arch} -> tell it you are master; close it via "
+		      f"session-procs.py {p['pid']}")
 	posts, cur = read_inbox()
 	if len(posts) > cur:
 		print(f"INBOX: {len(posts) - cur} unread post(s) from older sessions -> master.py inbox")
@@ -922,7 +942,8 @@ def unreg_lines(claim_view=False):
 		print(f"UNREGISTERED: {len(unreg)} agent status file(s) changed in 24 h without a final STATUS line and not in the registry"
 		      + (": " + ", ".join(unreg[:12]) + (" ..." if len(unreg) > 12 else "") if unreg else "")
 		      + (f"; marked done but NO STATUS LINE: {', '.join(nost[:12])}" if nost else "")
-		      + (f"; QUIET > 1 h: {', '.join(quiet[:12])}" if quiet else "") + " -> `master.py status-all`; register live ones with agent-add")
+		      + (f"; QUIET > 1 h: {', '.join(quiet[:12])}" if quiet else "") + " -> `master.py status-all`; register live ones with agent-add"
+		      + (f"; after checking their results close the dead ones: `master.py archive {' '.join(nost[:12])}`" if nost else ""))
 		return len(rows)
 	for p, t, q, k in rows:
 		rel = os.path.relpath(p, REPO).replace("\\", "/")
@@ -1732,7 +1753,7 @@ def _norm(s):
 	return re.sub(r"[^a-z0-9]", "", s.lower())
 
 
-def brief(job, model="top", board=None, owner=None, register=True):
+def brief(job, model="top", board=None, owner=None, register=True, continues=None):
 	tpl_path = os.path.join(REPO, TOOLING.get("template", "templates/brief-template.md"))
 	text = open(tpl_path).read()
 	m = re.search(r"(?s)```\n(.*?)\n```", text)
@@ -1749,6 +1770,13 @@ def brief(job, model="top", board=None, owner=None, register=True):
 	toks = {t for t in toks if len(t) >= 4}
 	files = sorted((p for p in glob.glob(os.path.join(sdir, "*.md")) if any(t in _norm(os.path.basename(p)) for t in toks)),
 	               key=os.path.getmtime, reverse=True)[:15]
+	# 9.4.0 (2026-12-08: a name match put an unrelated job first and missed the job being continued): --continues JOB puts that
+	# job's status file first
+	for c in reversed([x for x in (continues or "").split(",") if x]):
+		cp = os.path.join(sdir, c if c.endswith(".md") else c + ".md")
+		if not os.path.exists(cp):
+			sys.exit(f"--continues {c}: no status file {os.path.relpath(cp, REPO)}")
+		files = [cp] + [p for p in files if os.path.normpath(p) != os.path.normpath(cp)]
 	earlier = ("; earlier status files of this job/board (newest first, read the newest 2-3): " +
 	           ", ".join(os.path.relpath(p, REPO) for p in files)) if files else "; no earlier status file found for this job/board"
 	b = re.sub(r"(?m)^(   Then read: .*)$", lambda mm: mm.group(1).rstrip().rstrip(".") + earlier + ".", b, count=1)
@@ -1758,9 +1786,21 @@ def brief(job, model="top", board=None, owner=None, register=True):
 	if pit:
 		extra = "\n   PITFALLS (filled by master.py brief):\n" + "\n".join("   - " + p for p in pit) + "\n"
 		b = re.sub(r"(?m)^7\. REPORT:", lambda mm: extra.lstrip("\n") + "\n7. REPORT:", b, count=1)
-	print(b)
 	left = sorted(set(re.findall(r"<[^<>\n]{2,60}>", b)))
-	print(f"\n# master.py brief: now fill sections 1 (user's words), 2 goal, 3 acceptance checks, 4 out of scope; placeholders left: {len(left)}", file=sys.stderr)
+	# 9.4.0 (2026-12-08: the skeleton was only printed, the master retyped the whole brief): write it to the briefs dir, so the
+	# master only edits sections 1-4 in place; an existing brief is never overwritten
+	bdir = os.path.join(REPO, TOOLING.get("briefs_dir", "tools/session-master/briefs"))
+	bpath = os.path.join(bdir, job + ".md")
+	if os.path.exists(bpath):
+		print(b)
+		print(f"\n# master.py brief: {os.path.relpath(bpath, REPO)} already exists: NOT overwritten (skeleton printed above)", file=sys.stderr)
+	else:
+		os.makedirs(bdir, exist_ok=True)
+		with open(bpath, "w") as f:
+			f.write(b + "\n")
+		print(f"# master.py brief: skeleton written to {os.path.relpath(bpath, REPO)}")
+	print(f"# master.py brief: now fill sections 1 (user's words), 2 goal, 3 acceptance checks, 4 out of scope in that file; "
+	      f"placeholders left: {len(left)} (`master.py brief-check {job}` before starting the agent)", file=sys.stderr)
 	if not register:
 		return
 	# 9.3.0 (kit gap 1): register the agent now, so a forgotten agent-add cannot hide it (the Agent-tool hook later merges into this
@@ -1775,6 +1815,18 @@ def brief(job, model="top", board=None, owner=None, register=True):
 		print(f"# master.py brief: registered agent {job} (owner {owner}, status file {status}); `agent-done {job}` when it finishes", file=sys.stderr)
 	except Exception as ex:
 		print(f"# master.py brief: could not register {job} ({ex}): run agent-add by hand", file=sys.stderr)
+
+
+def brief_check(job):
+	"""9.4.0: exit 1 while the brief file still has template placeholders (<...>), so an agent is never started on a half-filled brief."""
+	bpath = os.path.join(REPO, TOOLING.get("briefs_dir", "tools/session-master/briefs"), job + ".md")
+	if not os.path.exists(bpath):
+		sys.exit(f"no brief {os.path.relpath(bpath, REPO)}: run `master.py brief {job}` first")
+	left = sorted(set(re.findall(r"<[^<>\n]{2,60}>", open(bpath).read())))
+	if left:
+		print(f"{os.path.relpath(bpath, REPO)}: {len(left)} placeholder(s) left: " + ", ".join(left[:10]))
+		sys.exit(1)
+	print(f"{os.path.relpath(bpath, REPO)}: OK (no placeholders)")
 
 
 def _opt(args, name, default=None):
@@ -1960,7 +2012,9 @@ def tooling_main(cmd, args):
 		job = args.pop(0)
 		reg = "--no-register" not in args
 		args = [a for a in args if a != "--no-register"]
-		brief(job, _opt(args, "--model", "top"), _opt(args, "--board"), _opt(args, "--from"), reg)
+		brief(job, _opt(args, "--model", "top"), _opt(args, "--board"), _opt(args, "--from"), reg, _opt(args, "--continues"))
+	elif cmd == "brief-check" and len(args) == 1:
+		brief_check(args[0])
 	else:
 		return False
 	return True

@@ -8,6 +8,18 @@ All versions were developed and tested with Claude Code on macOS, 1–7 December
 - **PATCH** = fixes and docs only.
 Releases before 9.1.0 were numbered v1–v9 (v9 = 9.0.0).
 
+## 9.4.0 (8 December 2026): clean handover between sessions, brief files, CI
+Backward compatible (minor): old lock files keep working (the new fields are optional); new optional config key `tooling.briefs_dir`.
+Lessons from a master handover where the old master showed up under a different name:
+- **Sessions are identified exactly.** `claim` stores the Claude Code session id (`CLAUDE_CODE_SESSION_ID`) and the cross-session messaging socket (`CLAUDE_CODE_MESSAGING_SOCKET`) in the lock. For an older live session it prints both: the socket matches the `from="uds:..."` of its messages (a resumed session can appear in `ListAgents` under another name than it claimed with), and the session id is the exact archive target.
+- **`brief` writes the brief file** to `tooling.briefs_dir`/JOB.md instead of only printing it, so the master edits sections 1-4 in place instead of retyping the whole brief; an existing brief is never overwritten. **`brief-check JOB`** exits 1 while `<placeholders>` are left.
+- **`brief --continues JOB2[,JOB3]`** puts the status file of the job being continued first in "earlier status files" (the name match alone listed an unrelated job first).
+- **Showcase rule in the brief template:** screenshots, demos, trailers and store material show only what a real user can do; no test data, test abilities or cheats for a better picture (an agent had given a unit a test ability for marketing shots).
+- **Stale registry entries:** the `claim` line for agents marked done without a `STATUS:` line now prints the `archive` command that closes them.
+- **Shared search indexes:** `code-search.py` and `doc-search.py` open SQLite in WAL mode with a 30 s busy timeout, so the master and its agents can share one index while one of them re-indexes.
+- **GitHub Actions** (`.github/workflows/tests.yml`): `tests/test-kit.sh` on Ubuntu (Python 3.12 and 3.8) and macOS, `tests/test-kit-windows.py --real` on Windows, on every push and pull request.
+- Tests: 7 new checks in `tests/test-kit.sh`.
+
 ## 9.3.0 (7 December 2026): no invisible agents, safer queue, load warnings
 Backward compatible (minor): no new hook, no change to state files (new optional config keys `tooling.max_load`, `tooling.max_heavy_agents`).
 Gaps found when a new master took over from a session whose agents had never been registered:
