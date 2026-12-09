@@ -44,3 +44,47 @@ jobs:
           python-version: "3.12"
       - name: Windows tests (locks, process table, PowerShell, keep-awake)
         run: python tests/test-kit-windows.py . --real
+
+  release:
+    # After all tests pass on a push to main: if tag v<VERSION> does not exist yet, create it and a GitHub
+    # release with the kit zip attached and the matching CHANGELOG.md section as release notes.
+    name: Tag + release v<VERSION>
+    needs: [unix, windows]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Read version, skip if already released
+        id: ver
+        run: |
+          v="$(tr -d ' \r\n' < VERSION)"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/v$v" >/dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Tag v$v already exists: nothing to release."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build zip and release notes
+        if: steps.ver.outputs.exists == 'false'
+        run: |
+          v="${{ steps.ver.outputs.version }}"
+          git archive --format=zip --prefix="session-master-kit-$v/" -o "session-master-kit-$v.zip" HEAD
+          awk -v v="$v" '
+            index($0, "## " v " ") == 1 || $0 == "## " v { on = 1; next }
+            on && /^## / { exit }
+            on { print }
+          ' CHANGELOG.md > release-notes.md
+          [ -s release-notes.md ] || echo "Version $v (no CHANGELOG.md section found)." > release-notes.md
+      - name: Create tag and release
+        if: steps.ver.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${{ steps.ver.outputs.version }}"
+          gh release create "v$v" "session-master-kit-$v.zip" \
+            --target "$GITHUB_SHA" --title "Session-master kit $v" --notes-file release-notes.md

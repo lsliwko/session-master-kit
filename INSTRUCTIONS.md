@@ -1,4 +1,4 @@
-# Session-master kit 9.7.1: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
+# Session-master kit 9.7.2: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
 
 **Why:** long sessions get expensive. Start a NEW session whenever context gets big (~200k tokens), but leave the old one open until its
 background agents finish. Without rules, two sessions then act at once: duplicated work, clashing builds, two rewrites of the handover,

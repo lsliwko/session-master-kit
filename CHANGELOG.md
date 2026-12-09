@@ -8,6 +8,12 @@ All versions were developed and tested with Claude Code on macOS, 1–7 December
 - **PATCH** = fixes and docs only.
 Releases before 9.1.0 were numbered v1–v9 (v9 = 9.0.0).
 
+## 9.7.2 (9 December 2026): automatic tag and release
+Patch (CI only): new `release` job in `.github/workflows/tests.yml`. On a push to `main`, after the `unix` and `windows` jobs pass, it
+reads `VERSION`; if tag `v<VERSION>` does not exist it creates the tag and a GitHub release titled "Session-master kit <VERSION>"
+with `session-master-kit-<VERSION>.zip` (`git archive` of the commit) attached and this file's section for that version as the
+release notes. An existing tag means nothing is released, so only a `VERSION` increase publishes a new release.
+
 ## 9.7.1 (9 December 2026): optional macOS CI job
 Patch (CI only): in `.github/workflows/tests.yml` the `macos-latest` matrix entry is marked `optional: true`. Its test step runs with
 `continue-on-error`, so a failure there no longer marks the job or the workflow run as failed; a follow-up step emits a
