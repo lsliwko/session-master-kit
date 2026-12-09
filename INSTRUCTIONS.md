@@ -8,46 +8,46 @@ lost reports. This kit makes the newest session the **master** and turns older o
 arguments removed or changed, hook configuration the user must change, a migration step is needed); MINOR = new features, commands or hooks
 that are backward compatible (old state + settings keep working); PATCH = fixes and docs only. Earlier releases v1-v9 = 1.0.0-9.0.0.
 
-**9.7.0 (2026-12-08)** adds the slim-handover tools (`start-load`, `HANDOVER TOO BIG`, `todo-open.py`, `quotes-check.py`, templates). Backward compatible. See "9.7.0: slim handover".
+**9.7.0** adds the slim-handover tools (`start-load`, `HANDOVER TOO BIG`, `todo-open.py`, `quotes-check.py`, templates). Backward compatible. See "9.7.0: slim handover".
 
-**9.3.0 (2026-12-07)** closes gaps seen at a master handover: `claim`/`status-all` list UNREGISTERED and QUIET agent status files,
+**9.3.0** closes gaps seen at a master handover: `claim`/`status-all` list UNREGISTERED and QUIET agent status files,
 `brief` registers the agent, flag-like text is refused (`after-demo --list`), the after-demo watcher runs detached, `brief`/`agent-add`
 warn at high load. Backward compatible. See "9.3.0: no invisible agents".
 
-**9.2.0 (2026-12-07)** adds `code-search.py` (symbol and call-graph search over source code, configured in `.claude/session-master.json` `code_search`; see "9.2.0: code search"). Backward compatible.
+**9.2.0** adds `code-search.py` (symbol and call-graph search over source code, configured in `.claude/session-master.json` `code_search`; see "9.2.0: code search"). Backward compatible.
 
-**9.1.0 (2026-12-07)** adds token statistics (`stats`), section search for docs (`doc-search.py`), an opt-in context-cap hook for sub-agents
+**9.1.0** adds token statistics (`stats`), section search for docs (`doc-search.py`), an opt-in context-cap hook for sub-agents
 and advice for a short agent base context. Backward compatible. See "9.1.0: fewer tokens".
 
-**9.0.0 (2026-12-07)** makes the kit OS-independent: macOS, Linux and Windows, Python 3.8+ standard library only (no zsh, `lsof`, `psutil`).
+**9.0.0** makes the kit OS-independent: macOS, Linux and Windows, Python 3.8+ standard library only (no zsh, `lsof`, `psutil`).
 All OS differences are in the "PLATFORM HELPERS" section of `master.py`; `session-procs.sh` became `session-procs.py`. See "9.0.0 changes".
 
-**8.0.0 (2026-12-07)** keeps the user's open work in the repo next to the questions: a numbered TASKS file (`T<n>`, `t-add` / `t-list` /
+**8.0.0** keeps the user's open work in the repo next to the questions: a numbered TASKS file (`T<n>`, `t-add` / `t-list` /
 `t-status` / `t-done`), and makes the questions + tasks files master-only (hook + master.py itself). See "8.0.0 changes".
 
-**7.0.0 (2026-12-03)** closes the gaps found in a long master session: finished agents left RUNNING, quiet status files, questions asked
+**7.0.0** closes the gaps found in a long master session: finished agents left RUNNING, quiet status files, questions asked
 without a number, a stale handover, briefs written from memory. Agents end their status file with `STATUS: DONE`; a hook registers every
 agent the master starts; `status-all`, `archive`, `handover-age`; `q-add` needs `--title`; a Stop hook reminds about unnumbered questions.
 See "7.0.0 changes" (with the upgrade steps from 6.0.0).
 
-**6.0.0 (2026-12-02)** adds keep-awake: `master.py caffeine [MINUTES|stop|status]`; every master action renews it to one hour, so the
+**6.0.0** adds keep-awake: `master.py caffeine [MINUTES|stop|status]`; every master action renews it to one hour, so the
 machine sleeps again an hour after the last action. See "Caffeine (6.0.0)".
 
-**5.0.0 (2026-12-02)** adds small tools that remove recurring manual work: an **after-demo queue** (`master.py after-demo "cmd"`: one detached
+**5.0.0** adds small tools that remove recurring manual work: an **after-demo queue** (`master.py after-demo "cmd"`: one detached
 watcher runs queued commands when the open demo/process is gone), an **open-questions file** (`docs/open-questions.md` + `q-add/q-list/q-asked/q-answer`),
 **briefs from a script** (`master.py brief JOB`), and a **build-staleness check** (`tools/session-master/build-stale.py`, pattern below).
 See "5.0.0: tools".
 
-**4.0.0 (2026-12-02)** adds debounced batching of user messages before they go to an agent (see "3.0.0: tokens").
+**4.0.0** adds debounced batching of user messages before they go to an agent (see "3.0.0: tokens").
 
-**3.0.0 (2026-12-02)** adds token savings that keep decision quality: model tiering, one owner agent per job while its loop lasts,
+**3.0.0** adds token savings that keep decision quality: model tiering, one owner agent per job while its loop lasts,
 numbers before pictures, short HOW TOs, a fixed 6-line report and a token ledger (`agent-done --tokens`, `tokens`). See "3.0.0: tokens".
 
-**2.0.0 (2026-12-02)** adds correctness of delegated work: a hard-rules file every agent must read (hook-enforced), a brief template
+**2.0.0** adds correctness of delegated work: a hard-rules file every agent must read (hook-enforced), a brief template
 with verbatim user words, acceptance commands and JUDGEMENT CALLS, master re-checks, a reviewer agent for risky jobs and an optional
 install gate. Why: sub-agents sometimes missed absolute rules buried in long docs, and checks passed while the result was still wrong.
 
-Developed with Claude Code on macOS (IntelliJ plugin + CLI), 2026-12-01..07; Linux and Windows paths tested by `tests/test-kit.sh`, `tests/test-kit-linux.sh` (Docker) and `tests/test-kit-windows.py` + `tests/test-kit-features.py`. Needs Python 3.8+ only. Cross-session messages need Claude
+Developed with Claude Code on macOS (IntelliJ plugin + CLI); Linux and Windows paths tested by `tests/test-kit.sh`, `tests/test-kit-linux.sh` (Docker) and `tests/test-kit-windows.py` + `tests/test-kit-features.py`. Needs Python 3.8+ only. Cross-session messages need Claude
 Code's `ListAgents` / `SendMessage` (sessions on the same machine).
 
 **Option names:** `--board` (in `q-add` and `brief`) is simply an optional label for the work area a question or job is about, and `--where` its location; use them for any named area (a module, a page, a file and line) or leave them out. In the `busy` rules, `"game": true` marks a real running app the user is looking at, as opposed to a script that launches one.
@@ -167,7 +167,7 @@ Measured in the first project: 10 agents in one morning = 1.7M tokens, ~170k eac
 - **6-line reports** (DONE / CHECKS / JUDGEMENT CALLS / RULES / QUESTIONS / COST): reports stay in the master's context for good.
 - **Token ledger:** record every finished agent (`agent-done --tokens`), look at `master.py tokens` weekly and tune where it is big.
 
-## 5.0.0: tools (2026-12-02)
+## 5.0.0: tools
 - **After-demo queue:** the master often wants "do X when the user closes this demo" (install a picture, rebuild, start the next demo, edit a
   script that is running). `after-demo "cmd"` (or `--pid N` for a specific process) appends to a queue; one detached watcher runs the commands in
   order. Never write your own `until ! pgrep -f ...` loop in a `bash -c`: the loop's own command line contains the pattern and matches itself.
@@ -187,7 +187,7 @@ Measured in the first project: 10 agents in one morning = 1.7M tokens, ~170k eac
 - **Board/expensive agents:** the top model keeps the decisions; repeated measuring loops (verify scripts, seam/lint checks after every tweak, contact
   sheets) go to a sonnet helper that reports numbers only (also in `templates/brief-template.md`).
 
-## 9.7.0: slim handover (2026-12-08)
+## 9.7.0: slim handover
 Everything auto-loaded at session start (CLAUDE.md chain, handover, start skill, memory index) is re-read on every request of the master and
 (CLAUDE.md chain + handover) of every sub-agent. HOW TO slim it:
 1. **Measure:** `master.py start-load` (chars, ~tokens, biggest first, total; `claim` prints the total). Extra files via config
@@ -207,7 +207,7 @@ Everything auto-loaded at session start (CLAUDE.md chain, handover, start skill,
 8. **Compile hint:** no "compile now" while an `UNREGISTERED` status file changed in the last hour; register it (`agent-add`) or wait.
 Upgrade from 9.6.0: copy `master.py`, `todo-open.py`, `quotes-check.py`, `templates/*`, both `VERSION` files. Nothing is required.
 
-## 9.6.0: keep-list, close-status, option defaults, build and context checks (2026-12-08)
+## 9.6.0: keep-list, close-status, option defaults, build and context checks
 - Cleanups: `master.py keep-list [--names]` = jobs an OPEN question names or whose recent status says NOT installed / ready to install /
   waiting. Any script that deletes agent work folders must skip them (import `keep_match(name)` from master.py, or read `--names`).
   `tooling.agent_cache_dir` (folder with one work folder per job) adds "cache: ..." to the list.
@@ -231,7 +231,7 @@ Copy `tools/session-master/master.py`, `build-stale.py`, `context-cap-hook.py`, 
 keys above in `.claude/session-master.json` under `tooling`. Merge `settings.context-cap.example.json` if `claim` says the hook is missing,
 and the `UserPromptSubmit` entry of `settings.hooks.example.json` (Windows: `.windows.`) for the main-session check.
 
-## 9.3.0: no invisible agents (2026-12-07)
+## 9.3.0: no invisible agents
 - `claim` prints one `UNREGISTERED: ...` line and `status-all` one line per status file in `tooling.status_dir` that changed in the last
   24 h, does not end with `STATUS: DONE|FAILED`, and is named by no registry entry (`UNREGISTERED`) or only by entries marked done
   (`NO STATUS LINE`: the agent never wrote its STATUS line). Not updated for over an hour -> `QUIET > 1 h`.
@@ -250,7 +250,7 @@ and the `UserPromptSubmit` entry of `settings.hooks.example.json` (Windows: `.wi
 Copy `tools/session-master/master.py` and both `VERSION` files. Optional: `tooling.max_load` / `tooling.max_heavy_agents` in
 `.claude/session-master.json`. Nothing else changes.
 
-## 9.2.0: code search (2026-12-07)
+## 9.2.0: code search
 `python3 -I tools/session-master/code-search.py index` once per session (0.2 s when nothing changed), then use it BEFORE `grep -rn` over source or
 Reading a class > 1k lines:
 
@@ -270,7 +270,7 @@ java py js jsx ts tsx kt cs go rs c cpp h hpp swift php rb scala and skip `.git`
 Changing the configuration makes the next `index` rebuild. Put in the rules: "`code-search` before grep over source; grep only for text inside bodies or strings".
 Weak spots: `callers` is by name (receiver type not resolved); non-Java languages are scanned by keyword and indentation, not parsed.
 
-## 9.1.0: fewer tokens (2026-12-07)
+## 9.1.0: fewer tokens
 Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers are from the project the kit grew out of (547 transcripts:
 29 sessions, 518 sub-agents; most input tokens are cache re-reads, so what matters is context size x number of requests).
 | Saving | What it is worth (measured) | Kit part |
@@ -314,7 +314,7 @@ Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers ar
 - **Brief template** now has: "`doc-search q` before Read of docs > 20 KB" and "context < 150k tokens: if you get there, write the status
   file with what is left and finish".
 
-## 9.0.0 changes (2026-12-07)
+## 9.0.0 changes
 - **One platform section.** `master.py` "PLATFORM HELPERS": `lock_ex/lock_try/lock_un` (`fcntl.flock` | `msvcrt.locking` on one byte of the
   guard file), `proc_rows/proc_row/ps/alive/proc_start_time/proc_cwd/is_detached/terminate`, `is_claude_cmd`, `detach_kwargs`, `run_shell`,
   `keepawake_argv`. Process data: macOS `ps -axo pid=,ppid=,etime=,lstart=,command=`; Linux `/proc` (works without `ps`, e.g. slim
@@ -335,7 +335,7 @@ Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers ar
 3. Replace `session-procs.sh` with `session-procs.py` in the project's rules text. Registries written on another OS are not shared: a
    registered PID's start-time token differs per OS (ps text / Linux ticks / Windows epoch), so a copied `procs.json` shows its entries ended.
 
-## 8.0.0 changes (2026-12-07)
+## 8.0.0 changes
 - **Tasks file** (`docs/open-tasks.md`, numbered `### T<n> | title`, sections `## Open` / `## Done`; fields Added, Source, Task, Status,
   Result). The user keeps writing free notes (e.g. a TODO.md); the master copies each item in with `t-add`, keeps `Status` current
   (`t-status N "doing: ... / blocked: ..."`) and closes it with `t-done N "result"`. Handover "Next steps" can then just name T-numbers.
@@ -352,7 +352,7 @@ Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers ar
 3. Create the tasks file with the first `t-add` (it writes the header), copy your open TODO items in.
 4. Brief template / hard rules: "agents never edit the questions or tasks files; report to the master".
 
-## 7.0.0 changes (2026-12-03)
+## 7.0.0 changes
 - **`STATUS: DONE`:** every agent ends its status file with the line `STATUS: DONE` (or `STATUS: FAILED <why>`) as the LAST line (brief
   template). `procs`, `proc-wait` and `status-all` then mark it done ("DONE (status file)") as if `agent-done` ran; `agent-done --tokens`
   is still needed for the token ledger. Before 7.0.0, finished agents stayed RUNNING/QUIET until someone ran agent-done.

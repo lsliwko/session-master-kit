@@ -1,6 +1,6 @@
 # Changelog
 
-All versions were developed and tested with Claude Code on macOS, 1–7 December 2026. 9.0.0 adds Linux and Windows.
+All versions were developed and tested with Claude Code on macOS. 9.0.0 adds Linux and Windows.
 
 **Versioning (from 9.1.0, `VERSION` file, `master.py version`):** MAJOR.MINOR.PATCH.
 - **MAJOR** = breaking: state file format changes, commands or arguments removed or changed, hook configuration the user must change, any upgrade that needs a migration step.
