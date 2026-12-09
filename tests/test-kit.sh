@@ -13,7 +13,7 @@ fi
 export CLAUDE_SESSION_PID=$$ CLAUDE_PROJECT_DIR="$P" CLAUDE_MASTER_DIR="$T/state" MASTER_NO_CAFFEINE=1 MASTER_QUESTIONS_FILE="$T/q.md"
 M() { python3 -I "$P/tools/session-master/master.py" "$@"; }
 fail=0; ok() { if [ "$1" = 0 ]; then echo "PASS $2"; else echo "FAIL $2"; fail=1; fi; }
-cmp -s "$P/VERSION" "$P/tools/session-master/VERSION" && [ "$(M version 2>&1 | grep -o '[0-9]*\.[0-9]*\.[0-9]*' | head -1)" = "$(tr -d ' \r\n' <"$P/VERSION")" ]; ok $? "VERSION files equal and master.py version matches (9.7.0)"
+cmp -s "$P/VERSION" "$P/tools/session-master/VERSION" && [ "$(M version 2>&1 | grep -o '[0-9]*\.[0-9]*\.[0-9]*' | head -1)" = "$(tr -d ' \r\n' <"$P/VERSION")" ]; ok $? "VERSION files equal and master.py version matches (9.7.1)"
 M --help 2>&1 | grep -q "status-all"; ok $? "usage lists v7 commands"
 M --help 2>&1 | grep -q "t-add"; ok $? "usage lists v8 t-add"
 python3 -I -c "import json,sys; json.load(open(sys.argv[1]))" "$P/settings.hooks.example.json"; ok $? "settings example is valid JSON"

@@ -8,6 +8,11 @@ All versions were developed and tested with Claude Code on macOS, 1–7 December
 - **PATCH** = fixes and docs only.
 Releases before 9.1.0 were numbered v1–v9 (v9 = 9.0.0).
 
+## 9.7.1 (9 December 2026): optional macOS CI job
+Patch (CI only): in `.github/workflows/tests.yml` the `macos-latest` matrix entry is marked `optional: true`. Its test step runs with
+`continue-on-error`, so a failure there no longer marks the job or the workflow run as failed; a follow-up step emits a
+`::warning` annotation instead. Ubuntu and Windows jobs are unchanged and still fail the run.
+
 ## 9.7.0 (8 December 2026): slim handover
 Backward compatible (minor): new commands, tools, templates and optional config keys (`handover`, `start_load`, `todo_file`); nothing existing changes.
 - **Handover size check.** `claim` and `handover-age` print `HANDOVER TOO BIG` when the handover file has more than 60 lines or 5000 chars (config `"handover": {"max_lines", "max_chars"}`); `handover-age` also prints `handover size ok` otherwise. The handover is loaded into every session and every sub-agent.

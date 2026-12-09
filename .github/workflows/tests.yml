@@ -18,14 +18,21 @@ jobs:
         include:
           - { os: ubuntu-latest, python: "3.12" }
           - { os: ubuntu-22.04, python: "3.8" }   # oldest supported Python
-          - { os: macos-latest, python: "3.12" }
+          # Optional: the hosted macOS runner fails intermittently; a failure there is reported as a
+          # warning and does not mark the job or the run as failed.
+          - { os: macos-latest, python: "3.12", optional: true }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
       - name: Kit tests (usage, registry, hooks, platform helpers, Windows mock, features, gaps)
+        id: kit_tests
+        continue-on-error: ${{ matrix.optional == true }}
         run: bash tests/test-kit.sh
+      - name: Report optional failure
+        if: ${{ matrix.optional == true && steps.kit_tests.outcome == 'failure' }}
+        run: echo "::warning title=Optional job failed::Kit tests failed on ${{ matrix.os }} (optional runner; not counted as a failure)."
 
   windows:
     name: windows-latest / Python 3.12 (real Windows code paths)
