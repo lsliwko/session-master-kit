@@ -50,7 +50,7 @@ import re as _re
 ok(v1 == v2 and _re.fullmatch(r"\d+\.\d+\.\d+", v1) is not None, "VERSION files (kit root, tools/session-master) equal, MAJOR.MINOR.PATCH")
 rc, out = run("master.py", "version")
 ok(rc == 0 and out.strip() == v1, "master.py version prints the VERSION file")
-ok(("## " + v1 + " ") in open(os.path.join(P, "CHANGELOG.md"), encoding="utf-8").read() and ("**Version " + v1 + "**") in open(os.path.join(P, "README.md"), encoding="utf-8").read(), "CHANGELOG + README name the VERSION")
+ok(_re.search(r"^## " + _re.escape(v1) + r"(\s|$)", open(os.path.join(P, "CHANGELOG.md"), encoding="utf-8").read(), _re.M) is not None and ("**Version " + v1 + "**") in open(os.path.join(P, "README.md"), encoding="utf-8").read(), "CHANGELOG + README name the VERSION")
 ok("version" in run("master.py", "--help")[1] and "stats" in run("master.py", "--help")[1], "usage lists version + stats")
 
 # ---- stats ----

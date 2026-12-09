@@ -2206,7 +2206,15 @@ def context_cap_installed():
 	return False
 
 
+def context_cap_off():
+	"""9.8.0: True when the project config switches the cap off on purpose ("context_cap": false or {"enabled": false})."""
+	c = CONFIG.get("context_cap")
+	return c is False or (isinstance(c, dict) and c.get("enabled") is False)
+
+
 def context_cap_line():
+	if context_cap_off():
+		return
 	if not context_cap_installed():
 		print("CONTEXT CAP hook NOT installed (no context-cap-hook.py in .claude/settings*.json): sub-agents are never told to finish "
 		      "at the cap; merge settings.context-cap.example.json of the kit into .claude/settings.json")
@@ -2483,11 +2491,75 @@ def tooling_main(cmd, args):
 	return True
 # ==== end session tooling v5 ====
 
+# ==== short usage errors (9.8.0) ====
+def _has_int(v):
+	try:
+		int(v)
+		return True
+	except (TypeError, ValueError):
+		return False
+
+
+def _usage_missing(cmd, a):
+	"""(usage line, what is missing) when the arguments of a subcommand are incomplete or wrong, else None."""
+	if cmd == "claim":
+		return ("claim NAME", "NAME") if len(a) != 1 else None
+	if cmd == "post":
+		u = 'post --from NAME "TEXT"'
+		if a[:1] != ["--from"]:
+			return (u, "--from NAME")
+		if len(a) < 2:
+			return (u, "NAME")
+		return (u, "TEXT") if len(a) < 3 else None
+	if cmd == "proc-add":
+		u = 'proc-add --from NAME PID "WHAT IT DOES" [--log FILE] [--status FILE]'
+		for i, w in enumerate(("--from", "NAME", "PID", "WHAT IT DOES")):
+			if len(a) <= i or (i == 0 and a[0] != "--from"):
+				return (u, w)
+		return (u, "PID must be a number, got " + a[2]) if not _has_int(a[2]) else None
+	if cmd == "agent-add":
+		u = 'agent-add --from NAME AGENT "WHAT IT DOES" --status FILE'
+		if a[:1] != ["--from"]:
+			return (u, "--from NAME")
+		for i, w in ((1, "NAME"), (2, "AGENT"), (3, "WHAT IT DOES")):
+			if len(a) <= i:
+				return (u, w)
+		if len(a) < 5 or a[4] != "--status":
+			return (u, "--status FILE")
+		return (u, "FILE after --status") if len(a) < 6 else (None if len(a) == 6 else (u, "too many arguments (quote the text)"))
+	if cmd == "agent-done":
+		return ("agent-done AGENT [--tokens N] [--model M] [--kind K]", "AGENT") if not a else None
+	if cmd == "ack":
+		return ("ack N", "N (a number)") if len(a) != 1 or not _has_int(a[0]) else None
+	if cmd in ("q-asked", "q-answer", "t-status", "t-done"):
+		u = {"q-asked": "q-asked N", "q-answer": 'q-answer N "ANSWER" [--date YYYY-MM-DD]', "t-status": 't-status N "STATUS TEXT"',
+		     "t-done": 't-done N "RESULT" [--date YYYY-MM-DD]'}[cmd]
+		if not a or not _has_int(a[0]):
+			return (u, "N (a number)")
+		return (u, "the text") if cmd != "q-asked" and len(a) < 2 else None
+	if cmd in ("brief", "brief-check"):
+		return (cmd + " JOB" + (" [--model M] [--board B] [--from OWNER] [--no-register] [--continues JOB2]" if cmd == "brief" else ""), "JOB") \
+			if not a or a[0].startswith("-") else None
+	if cmd == "archive":
+		return ("archive JOB [JOB ...] | archive --orphaned-before DATE", "JOB") if not a else None
+	return None
+
+
+def usage_gate(cmd, args):
+	"""Wrong or missing arguments: ONE usage line plus what is missing, exit 2 (not the whole module help)."""
+	m = _usage_missing(cmd, list(args))
+	if m:
+		sys.stderr.write("usage: master.py %s\n  missing or wrong: %s (full help: master.py --help)\n" % m)
+		sys.exit(2)
+# ==== end short usage errors ====
+
+
 def main():
 	args = sys.argv[1:]
 	if not args:
 		sys.exit(__doc__)
 	cmd = args[0]
+	usage_gate(cmd, args[1:])
 	if tooling_main(cmd, args[1:]):
 		return
 	if cmd == "claim" and len(args) == 2:

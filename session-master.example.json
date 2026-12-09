@@ -10,6 +10,9 @@
   "gate_dirs": [],
   "gate_install_command": "tools/install.py",
   "context_cap": {"tokens": 150000, "enabled": true, "strong_factor": 1.5},
+  "feedback_ledger": {"dir": ".claude/feedback", "glob": "*.json", "target_field": "target", "saved_field": "saved",
+                      "actionable_fields": ["issues"], "question_fields": ["questions"],
+                      "verify": "python3 tools/check.py {target} {files}", "verify_timeout": 600},
   "code_search": {"roots": ["."], "exclude_regex": ["generated/"], "skip_fts_owners": []},
   "doc_search": {"globs": ["AGENTS.md", "CLAUDE.md", "README.md", "docs/**/*.md"], "exclude": ["docs/agent-status/"]},
   "tooling": {

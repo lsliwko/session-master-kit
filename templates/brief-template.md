@@ -5,8 +5,10 @@ memory. Agents started with the Agent tool are registered automatically (`agent-
 Copy, fill every section, keep it tight. The master checks the result against sections 2-3 before any demo or "done".
 
 **Token rules (save tokens, keep decision quality):**
-- MODEL: master + design / user-correction / judgement agents = top model (default). Reviewers, measurement and check runs, translations,
-  demo scripts, doc slimming, mechanical batch work = `model: "sonnet"` (or `"haiku"` for pure scripted runs). Write it in the brief.
+- MODEL: top model = master, design, judgement, user corrections (default). `sonnet` = reviewers, check runs, translations, scripted fixes,
+  demo scripts, doc slimming, mechanical batch work. `haiku` = read-only mechanical sweeps with a clear pass/fail (inventories, grep/count/scan
+  reports, log and status summaries, ledger and registry bookkeeping, link and key checks); never judgement, design, code edits or questions
+  to the user. Write the model in the brief.
 - ONE OWNER AGENT PER JOB while its feedback loop lasts: send the user's next correction to that agent (SendMessage) while its history is
   < ~150k tokens and the job is the same; FRESH agent (pointing at the status file) above that, when orphaned, or for a different job.
 - NUMBERS FIRST: run the numeric/automatic checks before looking at pictures/output; look only at flagged parts (small crops, one contact

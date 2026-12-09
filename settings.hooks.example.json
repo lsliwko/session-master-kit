@@ -24,7 +24,8 @@
     ],
     "Stop": [
       { "hooks": [
-          { "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/tools/session-master/master.py\" stop-hook", "timeout": 5 }
+          { "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/tools/session-master/master.py\" stop-hook", "timeout": 5 },
+          { "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/tools/session-master/feedback-ledger.py\" stop-hook", "timeout": 5 }
         ] }
     ]
   }

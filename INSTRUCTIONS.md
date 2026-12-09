@@ -1,4 +1,4 @@
-# Session-master kit 9.7.2: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
+# Session-master kit 9.8.0: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
 
 **Why:** long sessions get expensive. Start a NEW session whenever context gets big (~200k tokens), but leave the old one open until its
 background agents finish. Without rules, two sessions then act at once: duplicated work, clashing builds, two rewrites of the handover,
@@ -155,8 +155,10 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
 
 ## 3.0.0: tokens (paste and adapt into AGENTS.md / CLAUDE.md)
 Measured in the first project: 10 agents in one morning = 1.7M tokens, ~170k each, mostly re-reading long docs and looking at pictures.
-- **Model tiering:** master + design / user-correction / judgement agents on the top model; reviewers, check runs, translations, demo
-  scripts, doc work and mechanical batches on `sonnet` (`haiku` for pure scripted runs). The reviewer only checks evidence, so quality holds.
+- **Model tiering:** top model = master, design, judgement, user corrections; `sonnet` = reviewers, check runs, translations, scripted
+  fixes, demo scripts, doc work, mechanical batches; `haiku` = read-only mechanical sweeps with a clear pass/fail (inventories,
+  grep/count/scan reports, log and status summaries, ledger and registry bookkeeping, link and key checks), never judgement, design, code
+  edits or questions to the user. The reviewer only checks evidence, so quality holds. `master.py agent-done ... --model haiku` and `tokens` take any model name.
 - **One owner agent per job** while the user's feedback loop on it lasts: corrections go to that agent by SendMessage while its history
   is < ~150k tokens; above that, orphaned, or a different job -> fresh agent from the status file. (Five fresh agents on one board = five
   times the doc reading.)
@@ -186,6 +188,25 @@ Measured in the first project: 10 agents in one morning = 1.7M tokens, ~170k eac
   Example wrapper: `build-stale.py --src app/src --out build/classes || ./build.sh`. Reads timestamps only.
 - **Board/expensive agents:** the top model keeps the decisions; repeated measuring loops (verify scripts, seam/lint checks after every tweak, contact
   sheets) go to a sonnet helper that reports numbers only (also in `templates/brief-template.md`).
+
+## 9.8.0: feedback ledger, usage errors, context cap off
+- **Feedback ledger.** Copy `tools/session-master/feedback-ledger.py`; add the second Stop hook entry from `settings.hooks.example.json`
+  (Windows: the `.windows.` file). Config key `feedback_ledger` in `.claude/session-master.json`: `dir` (feedback JSON files, default
+  `.claude/feedback`), `glob`, `target_field` / `saved_field` (dotted JSON paths), `actionable_fields` (lists or numbers, any > 0 = OPEN),
+  `question_fields` (only these > 0 = QUESTION), `verify` (command template with `{target}`, `{file}`, `{files}`; exit 0 = pass, optional
+  stdout lines `FAIL <item file name> ...` fail single items; a string, or an object mapping target to template with `"*"` as fallback).
+  Statuses OPEN, FAIL, PASS, QUESTION, WAIVED, LEGACY, EMPTY. Commands: `scan`, `verify [TARGET...|--open]`, `assign TARGET|FILE JOB`,
+  `waive FILE "reason"`, `ack FILE "answer"`, `waive-before "YYYY-MM-DD HH:MM" "reason"`, `baseline "YYYY-MM-DD HH:MM"`, `open [--all]`,
+  `report`, `installed TARGET JOB [--superseded=FILE]`, `stop-hook`. The ledger is `<dir>/ledger.json` (atomic save). The Stop hook blocks
+  once per new unassigned item (never while `stop_hook_active`), otherwise adds a one-line systemMessage (counts and up to 8 targets
+  without a job); it fails open on any error.
+- **Short usage errors.** `master.py` subcommands (`claim`, `post`, `proc-add`, `agent-add`, `agent-done`, `ack`, `q-asked`, `q-answer`,
+  `t-status`, `t-done`, `brief`, `brief-check`, `archive`) print one usage line plus what is missing or wrong to stderr and exit 2.
+- **Context cap off on purpose.** `"context_cap": false` (or `{"enabled": false}`) in `.claude/session-master.json` silences the
+  `CONTEXT CAP hook NOT installed` line of `claim`; `context-cap-hook.py` treats it as disabled.
+- **Haiku tier.** See "Model tiering" below and `templates/brief-template.md`.
+- Upgrade from 9.7.x: copy `master.py`, `context-cap-hook.py`, `feedback-ledger.py`, `templates/brief-template.md`, both `VERSION` files and the
+  example files. Nothing is required.
 
 ## 9.7.0: slim handover
 Everything auto-loaded at session start (CLAUDE.md chain, handover, start skill, memory index) is re-read on every request of the master and

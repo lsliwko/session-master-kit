@@ -8,6 +8,14 @@ All versions were developed and tested with Claude Code on macOS. 9.0.0 adds Lin
 - **PATCH** = fixes and docs only.
 Releases before 9.1.0 were first numbered v1–v9; they are listed here as 1.0.0–9.0.0.
 
+## 9.8.0
+Backward compatible (minor): new tool and optional config keys; nothing existing changes.
+- **`feedback-ledger.py`.** Generic ledger for feedback items (one JSON file each): statuses OPEN/FAIL/PASS/QUESTION/WAIVED/LEGACY/EMPTY, commands `scan`, `verify`, `assign`, `waive`, `ack`, `waive-before`, `baseline`, `open`, `report`, `installed`, `stop-hook`. Config key `feedback_ledger` (`dir`, `glob`, `target_field`, `saved_field`, `target_file_field`, `actionable_fields`, `question_fields`, `verify` command template, `verify_timeout`). The Stop hook blocks once per new unassigned item (not while `stop_hook_active`), else prints a one-line systemMessage; fails open. Hook entry added to `settings.hooks.example.json` and the Windows variant.
+- **Context cap off on purpose.** `"context_cap": false` (or `"enabled": false`) silences the `CONTEXT CAP hook NOT installed` line of `claim`; `context-cap-hook.py` accepts the boolean.
+- **Short usage errors.** `master.py` subcommands with missing or wrong arguments print one usage line and what is missing, exit 2, instead of the whole module help.
+- **Haiku tier.** Model tiering text (README, INSTRUCTIONS, `templates/brief-template.md`): top model = master, design, judgement, user corrections; sonnet = reviewers, checks, translations, scripted fixes; haiku = read-only mechanical sweeps with a clear pass/fail, never judgement, design, code edits or user questions. The token ledger accepts any model name, including `haiku`.
+- Tests: `tests/test-kit-feedback.py`.
+
 ## 9.7.2
 Patch (CI only): new `release` job in `.github/workflows/tests.yml`. On a push to `main`, after the `unix` and `windows` jobs pass, it
 reads `VERSION`; if tag `v<VERSION>` does not exist it creates the tag and a GitHub release titled "Session-master kit <VERSION>"

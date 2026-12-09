@@ -13,7 +13,7 @@ fi
 export CLAUDE_SESSION_PID=$$ CLAUDE_PROJECT_DIR="$P" CLAUDE_MASTER_DIR="$T/state" MASTER_NO_CAFFEINE=1 MASTER_QUESTIONS_FILE="$T/q.md"
 M() { python3 -I "$P/tools/session-master/master.py" "$@"; }
 fail=0; ok() { if [ "$1" = 0 ]; then echo "PASS $2"; else echo "FAIL $2"; fail=1; fi; }
-cmp -s "$P/VERSION" "$P/tools/session-master/VERSION" && [ "$(M version 2>&1 | grep -o '[0-9]*\.[0-9]*\.[0-9]*' | head -1)" = "$(tr -d ' \r\n' <"$P/VERSION")" ]; ok $? "VERSION files equal and master.py version matches (9.7.2)"
+cmp -s "$P/VERSION" "$P/tools/session-master/VERSION" && [ "$(M version 2>&1 | grep -o '[0-9]*\.[0-9]*\.[0-9]*' | head -1)" = "$(tr -d ' \r\n' <"$P/VERSION")" ]; ok $? "VERSION files equal and master.py version matches (9.8.0)"
 M --help 2>&1 | grep -q "status-all"; ok $? "usage lists v7 commands"
 M --help 2>&1 | grep -q "t-add"; ok $? "usage lists v8 t-add"
 python3 -I -c "import json,sys; json.load(open(sys.argv[1]))" "$P/settings.hooks.example.json"; ok $? "settings example is valid JSON"
@@ -119,5 +119,7 @@ python3 "$HERE/test-kit-lessons.py" "$P" >"$T/lessons.txt" 2>&1; ok $? "9.6.0 le
 grep -v "^PASS" "$T/lessons.txt"
 python3 "$HERE/test-kit-slim.py" "$P" >"$T/slim.txt" 2>&1; ok $? "9.7.0 slim handover (size check, start-load, todo-open, quotes-check, templates; test-kit-slim.py)"
 grep -v "^PASS" "$T/slim.txt"
+python3 "$HERE/test-kit-feedback.py" "$P" >"$T/feedback.txt" 2>&1; ok $? "9.8.0 (feedback-ledger.py, short usage errors, context_cap off, haiku in the token ledger; test-kit-feedback.py)"
+grep -v "^PASS" "$T/feedback.txt"
 rm -rf "$T"
 [ $fail = 0 ] && echo "ALL PASS" || { echo "SOME FAILED"; exit 1; }

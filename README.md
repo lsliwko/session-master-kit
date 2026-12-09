@@ -2,7 +2,7 @@
 
 Coordination for many Claude Code sessions and sub-agents working on one project: one master session, older sessions that finish their own work and stand down, sub-agents that follow the project's rules, and fewer tokens spent.
 
-**Version 9.7.2** (see `VERSION`; `CHANGELOG.md` explains the numbering). Download: every version is tagged `v<VERSION>` and published as a GitHub release with `session-master-kit-<VERSION>.zip` attached (Releases page). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts, which GitHub Actions runs on every push (Ubuntu with Python 3.12 and 3.8, real Windows, and an optional macOS job whose failures show as warnings only).
+**Version 9.8.0** (see `VERSION`; `CHANGELOG.md` explains the numbering). Download: every version is tagged `v<VERSION>` and published as a GitHub release with `session-master-kit-<VERSION>.zip` attached (Releases page). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts, which GitHub Actions runs on every push (Ubuntu with Python 3.12 and 3.8, real Windows, and an optional macOS job whose failures show as warnings only).
 
 ## Quick install
 
@@ -18,7 +18,7 @@ This kit makes the newest session the **master**. Older sessions finish their ow
 
 <!-- token-stats:start -->
 ## Measured token savings
-Measured on a real multi-module project (many sessions, hundreds of sub-agents); table last recomputed 2026-12-08 (9.6.0); 9.7.0 adds the start-load meter (`master.py start-load`) to measure the fixed start context in your own project. Input tokens include cache reads.
+Measured on a real multi-module project (many sessions, hundreds of sub-agents); 9.7.0 adds the start-load meter (`master.py start-load`) to measure the fixed start context in your own project. Input tokens include cache reads.
 
 | | before the kit's token rules | since (9.1.0) |
 |---|---|---|
@@ -29,8 +29,8 @@ Measured on a real multi-module project (many sessions, hundreds of sub-agents);
 | fixed start context x requests, share of all input | 22 % | 32 % |
 | input on the top model | 97 % | 93 % |
 
-Doc search instead of reading whole docs (20 real lookups from agent work, 2026-12-07): whole-doc reads 500k tokens, the agents' own grep 26k (first step only, then more reads), `doc-search.py q` top-3 sections 21k (**-96 %** vs whole docs); the needed rule was in the top 3 in 19/20.
-Code search instead of grep and whole-file reads (20 real lookups, 2026-12-07): whole-file reads (capped at 25k per file) 227k tokens, the agents' own grep 18k, `code-search.py` 7k (**-61 %** vs grep); the needed symbol or file was in the output in 20/20.
+Doc search instead of reading whole docs (20 real lookups from agent work): whole-doc reads 500k tokens, the agents' own grep 26k (first step only, then more reads), `doc-search.py q` top-3 sections 21k (**-96 %** vs whole docs); the needed rule was in the top 3 in 19/20.
+Code search instead of grep and whole-file reads (20 real lookups): whole-file reads (capped at 25k per file) 227k tokens, the agents' own grep 18k, `code-search.py` 7k (**-61 %** vs grep); the needed symbol or file was in the output in 20/20.
 Biggest levers found: long-running sub-agents (context cap + fresh agent), whole-doc reads (doc search), big early outputs (re-read on every later request), top model for routine checks (tiering). `master.py stats` measures your own project.
 <!-- token-stats:end -->
 
@@ -57,14 +57,14 @@ Biggest levers found: long-running sub-agents (context cap + fresh agent), whole
 **Token controls**
 - **Fresh sessions** once context passes about 200k tokens, with a hand-over through status files.
 - **One owner agent per job** while its history stays under about 150k tokens, so corrections don't pay for re-reading the docs.
-- **Model tiering.** The top model for decisions; Sonnet or Haiku for checks, reviews and scripted batches.
+- **Model tiering.** The top model for the master, design, judgement and user corrections; Sonnet for reviewers, checks, translations and scripted fixes; Haiku for read-only mechanical sweeps with a clear pass/fail (inventories, grep/count/scan reports, log and status summaries, ledger and registry bookkeeping, link and key checks), never for judgement, design, code edits or questions to the user.
 - **Debounced batching.** Related user messages wait 20 seconds, and each new related message resets the timer, so they reach an agent as one message. Stop and cancel messages go out at once.
 - **Six-line reports** (done, checks, judgement calls, rules, questions, cost), because reports stay in the master's context for the rest of the session.
 - **Token ledger.** Each finished agent's token count is recorded, and `master.py tokens` shows totals by kind and model and the biggest agents.
 - **Token statistics (9.1.0).** `master.py stats` reads the session and sub-agent transcripts and shows where tokens go: base context, peak context, which tools return the costly results, files read again and again. `claim` and `agent-done` run it automatically.
 - **Section search (9.1.0).** `doc-search.py q "question"` returns the 3 best matching doc sections instead of a whole file (SQLite full-text search, no server). In a 20-lookup test it used about 4 % of the tokens of whole-file reads.
 - **Code search (9.2.0).** `code-search.py q|def|outline|callers|callees|uses|hier` answers "who calls X", "where is Y defined", "what are the members of class Z" from a local SQLite index (Java, Python, and a generic scanner for TypeScript/JavaScript/Kotlin/C#/Go/Rust/C/C++ and more) instead of grep output and whole-file reads. No server, no packages; project specifics (source roots, excluded folders, files to leave out of free-text search, data-file references) are configuration in `.claude/session-master.json` under `code_search`. In a 20-lookup test it used 39 % of the tokens of the agents' own grep and found the answer 20 times out of 20.
-- **Context cap for sub-agents (9.1.0, opt-in).** A hook tells a sub-agent to write its status file and finish when its context passes 150k tokens, so a fresh agent continues instead of re-reading a huge history on every request. It only works once merged into `.claude/settings.json` (`settings.context-cap.example.json`); `claim` says so while it is missing, and `context-cap-hook.py --check TRANSCRIPT` shows whether it would fire (9.6.0).
+- **Context cap for sub-agents (9.1.0, opt-in).** A hook tells a sub-agent to write its status file and finish when its context passes 150k tokens, so a fresh agent continues instead of re-reading a huge history on every request. It only works once merged into `.claude/settings.json` (`settings.context-cap.example.json`); `claim` says so while it is missing (silent when the config has `"context_cap": false`), and `context-cap-hook.py --check TRANSCRIPT` shows whether it would fire (9.6.0).
 
 **Smaller tools**
 - **After-demo queue.** Commands that run automatically once the user closes the open demo or app (one detached watcher that outlives the session that queued it).
@@ -72,6 +72,8 @@ Biggest levers found: long-running sub-agents (context cap + fresh agent), whole
 - **Tasks file.** The user's open work, numbered `T1`, `T2`… in `docs/open-tasks.md`, with status kept current by the master (`t-add`, `t-list`, `t-status`, `t-done`).
 - **Stale handover warning.** `handover-age` (also shown by `claim` and `procs`) says when the handover is older than the work done since.
 - **Brief generator.** `master.py brief JOB` fills in the brief template with the rules, status file and known pitfalls.
+- **Feedback ledger (9.8.0).** `feedback-ledger.py` tracks every feedback item (one JSON file each) until a configured check proves it was respected: statuses OPEN, FAIL, PASS, QUESTION, WAIVED, LEGACY, EMPTY; commands `scan`, `verify`, `assign`, `waive`, `ack`, `waive-before`, `baseline`, `open`, `report`, `installed`; a Stop hook blocks once per new unassigned item and otherwise adds a one-line summary. Config key `feedback_ledger`.
+- **Short usage errors (9.8.0).** `master.py` subcommands with missing or wrong arguments print one usage line and what is missing, exit 2.
 - **Build staleness check.** `build-stale.py` reports whether sources are newer than the last build, so a demo never shows an old build.
 - **Keep-awake.** The machine stays awake for an hour after the master's last action (macOS `caffeinate`, Linux `systemd-inhibit`, Windows `SetThreadExecutionState`; skipped where no tool exists).
 
@@ -127,6 +129,7 @@ python3 -I tools/session-master/master.py tokens --days 7
 | `tools/session-master/session-stats.py` | Token statistics from the transcripts (`master.py stats`) |
 | `tools/session-master/doc-search.py` | Section search over the project's markdown docs |
 | `tools/session-master/code-search.py` | Symbol and call-graph search over the project's source code (9.2.0) |
+| `tools/session-master/feedback-ledger.py` | Feedback item ledger with verify command and Stop hook (9.8.0) |
 | `tools/session-master/context-cap-hook.py` | Opt-in hook: sub-agent context cap |
 | `tools/session-master/todo-open.py` | The TODO file without AUDIT lines, done items as one line (9.7.0) |
 | `tools/session-master/quotes-check.py` | Checks that quotes and dates of old file copies still exist after slimming (9.7.0) |

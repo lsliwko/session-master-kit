@@ -13,7 +13,7 @@ How an agent is told from the main session (checked in this order):
   3. first record of transcript_path has "isSidechain": true                                         [verified on real transcripts]
 Nothing matches (main session, unknown layout) -> no output. Fails open: any error -> exit 0, no output.
 
-Config (optional) <project>/.claude/session-master.json: "context_cap": {"tokens": 150000, "enabled": true, "strong_factor": 1.5}
+Config (optional) <project>/.claude/session-master.json: "context_cap": {"tokens": 150000, "enabled": true, "strong_factor": 1.5}  (or `"context_cap": false` = off)
 Env: CONTEXT_CAP_TOKENS overrides the cap, CONTEXT_CAP_OFF=1 disables. State (what was warned): <state dir>/context-cap.json.
 State dir = $CLAUDE_MASTER_DIR or ~/.cache/claude-master/<project folder name>.
 Dry run (9.6.0): context-cap-hook.py --check TRANSCRIPT  -> last context + "WOULD FIRE level N" / "would not fire" (exit 0 / 1).
@@ -30,6 +30,10 @@ try:
 	with open(os.path.join(PROJECT, ".claude", "session-master.json"), encoding="utf-8") as _f:
 		CFG = json.load(_f).get("context_cap", {})
 except Exception:
+	CFG = {}
+if CFG is False:	# "context_cap": false = cap switched off on purpose
+	CFG = {"enabled": False}
+elif not isinstance(CFG, dict):
 	CFG = {}
 CAP = int(os.environ.get("CONTEXT_CAP_TOKENS") or CFG.get("tokens", 150000))
 FACTOR = float(CFG.get("strong_factor", 1.5))
