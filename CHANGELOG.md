@@ -8,18 +8,18 @@ All versions were developed and tested with Claude Code on macOS, 1–7 December
 - **PATCH** = fixes and docs only.
 Releases before 9.1.0 were numbered v1–v9 (v9 = 9.0.0).
 
-## 9.7.2 (9 December 2026): automatic tag and release
+## 9.7.2: automatic tag and release
 Patch (CI only): new `release` job in `.github/workflows/tests.yml`. On a push to `main`, after the `unix` and `windows` jobs pass, it
 reads `VERSION`; if tag `v<VERSION>` does not exist it creates the tag and a GitHub release titled "Session-master kit <VERSION>"
 with `session-master-kit-<VERSION>.zip` (`git archive` of the commit) attached and this file's section for that version as the
 release notes. An existing tag means nothing is released, so only a `VERSION` increase publishes a new release.
 
-## 9.7.1 (9 December 2026): optional macOS CI job
+## 9.7.1: optional macOS CI job
 Patch (CI only): in `.github/workflows/tests.yml` the `macos-latest` matrix entry is marked `optional: true`. Its test step runs with
 `continue-on-error`, so a failure there no longer marks the job or the workflow run as failed; a follow-up step emits a
 `::warning` annotation instead. Ubuntu and Windows jobs are unchanged and still fail the run.
 
-## 9.7.0 (8 December 2026): slim handover
+## 9.7.0: slim handover
 Backward compatible (minor): new commands, tools, templates and optional config keys (`handover`, `start_load`, `todo_file`); nothing existing changes.
 - **Handover size check.** `claim` and `handover-age` print `HANDOVER TOO BIG` when the handover file has more than 60 lines or 5000 chars (config `"handover": {"max_lines", "max_chars"}`); `handover-age` also prints `handover size ok` otherwise. The handover is loaded into every session and every sub-agent.
 - **`master.py start-load`.** Characters and ~tokens (chars/4) of every file auto-loaded at start: the `CLAUDE.md` / `AGENTS.md` chain (`@file` lines followed recursively), the handover, the hard-rules file, `.claude/skills/*/SKILL.md`, the memory index (`~/.claude/projects/<project>/memory/MEMORY.md` or config) and `start_load.files`, biggest first, with a total. `claim` prints the total line.
@@ -31,7 +31,7 @@ Backward compatible (minor): new commands, tools, templates and optional config 
 - **VERSION check.** `tests/test-kit.sh` (run by CI) fails when `VERSION` and `tools/session-master/VERSION` differ or `master.py version` prints another number.
 - Tests: `tests/test-kit-slim.py` (23 checks), 6 new checks in `tests/test-kit-lessons.py`, both called by `tests/test-kit.sh`.
 
-## 9.6.0 (8 December 2026): keep-list, close-status, option defaults, build and context checks
+## 9.6.0: keep-list, close-status, option defaults, build and context checks
 Backward compatible (minor): new commands and optional config keys (`tooling.agent_cache_dir`, `keep_days`, `close_scan_days`, `close_show`, `code_exts`, `build_check`, `build_cmd`, `keep_patterns`); old state files, question files and hooks keep working.
 - **`keep-list [--names]`.** Names every job that an OPEN question mentions (dated job names, also inside paths, and known undated job names) or whose recent status file says "NOT installed", "ready to install" or "waiting"; `keep_match(name)` gives cleanup scripts the reasons to keep a folder. Cleanup tools must refuse to delete those.
 - **Option questions carry a default.** `q-add --default "keep as is"` (or `--default b` to name an option) stores `- Default (OK =): ...`; `q-list` and `q-asked` print `OK = ...` (or `OK = ?` for options without a default), `q-add` warns when a question has options but no default, and `q-note N[,N]` prints a one-line text for demo/turn-log notes.
@@ -41,14 +41,14 @@ Backward compatible (minor): new commands and optional config keys (`tooling.age
 - **Main-session context check on every message.** New `main-context-hook.py` (UserPromptSubmit, in both `settings.hooks*.example.json`): over the soft limit (200k) it suggests a new session at the next break, over the hard limit (300k) it tells the session to end every output with `TIME FOR NEW SESSION!` and hand over. Sub-agents are skipped. Optional config `main_context` (`soft`, `hard`, `banner`, `enabled`), env `MAIN_CONTEXT_SOFT/HARD/OFF`; `--check TRANSCRIPT` dry run.
 - Tests: `tests/test-kit-lessons.py` (44 checks, also runs against a project's own copy of `master.py`), called by `tests/test-kit.sh`; one 9.3.0 gap check now allows the close-status hint for a status file older than 24 h.
 
-## 9.5.0 (8 December 2026): one search index for the master and every agent
+## 9.5.0: one search index for the master and every agent
 Backward compatible (minor): same index location for normal checkouts; new optional env `CLAUDE_RAG_DIR`, new flag `index --force-root`.
 - **One shared index per project.** `code-search.py` and `doc-search.py` resolve their SQLite files through one rule: `$CLAUDE_RAG_DIR`, else `<state dir>/rag` with state dir = `$CLAUDE_MASTER_DIR` or `~/.cache/claude-master/<main checkout folder name>`. The index lives outside the repo; nothing is committed.
 - **Worktrees share it.** A git worktree (`.git` is a file pointing to `<main>/.git/worktrees/<name>`) resolves to its main checkout, so agents started with worktree isolation search the main project's index and `index` refreshes that index from the main checkout instead of building a second one.
 - **Root guard.** Each index remembers the folder it was built from; `index` for another folder into the same index exits 2 with a hint (`CLAUDE_RAG_DIR` for a separate index, `--force-root` to replace it).
 - Tests: 7 new checks in `tests/test-kit.sh` (worktree mapping, root guard for both tools, `CLAUDE_RAG_DIR`).
 
-## 9.4.0 (8 December 2026): clean handover between sessions, brief files, CI
+## 9.4.0: clean handover between sessions, brief files, CI
 Backward compatible (minor): old lock files keep working (the new fields are optional); new optional config key `tooling.briefs_dir`.
 - **Sessions are identified exactly.** `claim` stores the Claude Code session id (`CLAUDE_CODE_SESSION_ID`) and the cross-session messaging socket (`CLAUDE_CODE_MESSAGING_SOCKET`) in the lock. For an older live session it prints both: the socket matches the `from="uds:..."` of its messages (a resumed session can appear in `ListAgents` under another name than it claimed with), and the session id is the exact archive target.
 - **`brief` writes the brief file** to `tooling.briefs_dir`/JOB.md instead of only printing it, so the master edits sections 1-4 in place instead of retyping the whole brief; an existing brief is never overwritten. **`brief-check JOB`** exits 1 while `<placeholders>` are left.
@@ -59,7 +59,7 @@ Backward compatible (minor): old lock files keep working (the new fields are opt
 - **GitHub Actions** (`.github/workflows/tests.yml`): `tests/test-kit.sh` on Ubuntu (Python 3.12 and 3.8) and macOS, `tests/test-kit-windows.py --real` on Windows, on every push and pull request.
 - Tests: 7 new checks in `tests/test-kit.sh`.
 
-## 9.3.0 (7 December 2026): no invisible agents, safer queue, load warnings
+## 9.3.0: no invisible agents, safer queue, load warnings
 Backward compatible (minor): no new hook, no change to state files (new optional config keys `tooling.max_load`, `tooling.max_heavy_agents`).
 - **Unregistered agents are shown.** `claim` and `status-all` also scan the agent status files (`tooling.status_dir`) changed in the last 24 h whose last line is not `STATUS: DONE|FAILED`; those that no registry entry names are listed as `UNREGISTERED` (with the `agent-add` command to register them).
 - **Silently dead agents are shown.** A status file whose agent the registry marks done but that never got its `STATUS:` line is listed as `NO STATUS LINE`; either kind not updated for over an hour is `QUIET > 1 h`. A last line like `...; STATUS: DONE`, or `STATUS:` followed only by `TOKENS:` lines, counts as finished for this scan.
@@ -69,7 +69,7 @@ Backward compatible (minor): no new hook, no change to state files (new optional
 - **Load warnings.** `brief` and `agent-add` print a `WARNING` (never block) when the 1-minute load is above `tooling.max_load` (default 12) or at least `tooling.max_heavy_agents` (default 4) registered agents are RUNNING. Windows has no load average: the load check is skipped with a note.
 - Tests: `tests/test-kit-gaps.py` (31 checks), called by `tests/test-kit.sh`; it can also test a project's own copy of `master.py` (`KIT_TEST_MASTER`, `KIT_TEST_STATE`, `KIT_TEST_COPY`).
 
-## 9.2.0 (7 December 2026): code search
+## 9.2.0: code search
 Backward compatible (minor): nothing to migrate; no new hook, no change to state files.
 - **`tools/session-master/code-search.py`** (SQLite FTS5, standard library only, no server): `index`, `q "words"`, `def NAME`, `outline CLASS [REGEX]`, `callers NAME`, `callees SYMBOL`, `uses TYPE`, `hier CLASS`, `stats`. Per symbol: file:line, signature, first doc sentence; a small graph of call names, `new T`, `T.member` uses and class hierarchy. Java has a brace parser (comments and strings blanked, so `fake(` in a comment is no call), Python an indent parser (def/class/docstrings), and a generic line scanner covers js/ts/tsx/jsx/kt/cs/go/rs/c/cpp/h/hpp/swift/php/rb/scala. Incremental by file mtime (also re-reads everything when the configuration changed).
 - **Configuration instead of project rules.** `.claude/session-master.json` key `code_search` (or `index --config FILE`): `roots` (globs), `extensions`, `exclude_dirs` (default: VCS, IDE, build, vendor and cache folders), `exclude_regex`, `include_regex`, `skip_fts_owners` (e.g. a class with thousands of string constants stays out of `q`; `def` still finds it), `data_files` (scan non-code files such as XML or JSON and record a regex capture as a reference to a class, shown by `uses`), `db`. Index file: `<state dir>/rag/code.sqlite` (state dir as for `doc-search.py`; `$CODE_SEARCH_DB` overrides it).
@@ -77,11 +77,11 @@ Backward compatible (minor): nothing to migrate; no new hook, no change to state
 - Measured on a codebase of 45.6k symbols in 4.9k files ( full build 6 s, incremental 0.2 s, 55 MB): 20 real lookups taken from agent transcripts, whole-file reads 227k tokens (capped at 25k per file), the agents' own grep 17.8k, `code-search` 6.9k (-61 % vs grep), needed symbol in the output 20/20. Same numbers from this generic version with the project's rules given as configuration. Weak spots: callers are matched by name only (common names are noisy); `q` is lexical, a paraphrase finds little.
 - Tests: `tests/test-kit-features.py` (Java, Python, TypeScript fixtures, config, incremental, state dir).
 
-## 9.1.1 (7 December 2026): measured token savings in the README
+## 9.1.1: measured token savings in the README
 Docs only (patch).
 - README "Measured token savings": before/after table (sub-agent input, peak context, share of input from agents past 200k context, fixed start context, top-model share) and the doc-search lookup test. Refreshed with every release from the stats ledger, so the trend since the kit's token rules becomes visible.
 
-## 9.1.0 (7 December 2026): token statistics, section search, context cap
+## 9.1.0: token statistics, section search, context cap
 Backward compatible (minor): nothing to migrate; old state and hooks keep working.
 - **Token statistics.** `tools/session-master/session-stats.py` reads the Claude Code transcripts of the project (main session and every sub-agent) and keeps a ledger in the kit's state dir: requests, input / cache-read / cache-creation / output tokens, base context, peak context, tools with result size and "cost weight" (result tokens x later requests), biggest results, files read more than once. New `master.py stats` (no arguments = record + 3 summary lines; also `show`, `record [--all]`, `summary [--days N]`, `agent-tokens AGENT`). `claim` and `agent-done` run it automatically (best effort, never fail the command; `MASTER_NO_STATS=1` turns it off). `agent-done AGENT` without `--tokens` takes the agent's tokens from the stats ledger (input + cache creation + output).
 - **Section search for docs.** `tools/session-master/doc-search.py` (SQLite FTS5, BM25, standard library, no server): `q "question"` returns the top 3 matching doc sections instead of whole files; `section FILE "Heading"`, `toc FILE`, `index`, `stats`. Index = `AGENTS.md`, `CLAUDE.md`, `README.md`, `docs/**/*.md` (configurable under `doc_search` in `.claude/session-master.json`), stored in the kit's state dir, refreshed automatically.
@@ -91,45 +91,45 @@ Backward compatible (minor): nothing to migrate; old state and hooks keep workin
 - Tests moved into the kit: `tests/` (`test-kit.sh`, `test-kit-features.py`, `test-kit-windows.py`, `test-kit-linux.sh`).
 - Measured on 547 transcripts (29 sessions, 518 sub-agents): agents that went past 200k context were 47 % of the agents but 84 % of all agent input; the fixed start context (~50k tokens: system prompt + CLAUDE.md + handover + memory index) was 22 % of all input; whole-doc reads and long command outputs were the biggest cost; 94 % of the input ran on the top model. Doc lookup test (20 real lookups): whole-doc reads 500k tokens, the agents' own greps 26k, `doc-search q` 21k, with the needed rule in the top 3 for 18-19 of 20.
 
-## v9 (7 December 2026)
+## v9
 - **OS-independent.** `master.py` and the hooks run on macOS, Linux and Windows with Python 3.8+ and the standard library only. All OS differences sit in one section of `master.py` ("PLATFORM HELPERS"): file locks (`fcntl.flock` or `msvcrt.locking`), the process table (`ps` on macOS, `/proc` on Linux, one cached PowerShell call on Windows), working folder lookup, session detection (`claude`, `claude.exe`, or node running claude-code), detached processes, the shell for queued commands and keep-awake.
 - **`session-procs.py`** replaces the zsh script (same output and exit codes); `session-procs.sh` stays as a thin wrapper.
 - **Keep-awake everywhere.** `caffeinate` (macOS), `systemd-inhibit` (Linux), `SetThreadExecutionState` from a small Python child (Windows). No tool, no keep-awake.
 - **New:** `master.py platform-check` (self-test of the OS helpers), `settings.hooks.windows.example.json`, `$CLAUDE_SESSION_PID` fallback when no `claude` ancestor is found, `$MASTER_SHELL` for queued commands.
 - Text files are always UTF-8. The licence line no longer names a person.
 
-## v8 (7 December 2026)
+## v8
 - **Tasks file.** `t-add`, `t-list`, `t-status` and `t-done` keep the user's open work in `docs/open-tasks.md`, numbered `T1`, `T2`… with a status line and the result when done.
 - **Master-only questions and tasks.** The open-questions and tasks files are protected by default, and the question and task commands refuse to write from a non-master session. Sub-agents run inside the master's process, so for them the rule is in the brief.
 
-## v7 (3 December 2026)
+## v7
 - **`STATUS: DONE`.** Agents end their status file with `STATUS: DONE` (or `STATUS: FAILED <why>`); `procs`, `proc-wait` and `status-all` then mark them done.
 - **Auto-register hook.** A PostToolUse hook on the Agent tool registers every agent whose brief names a status file. `agent-add` is idempotent.
 - **New commands.** `status-all` (one line per running agent), `archive` (hide old or orphaned agents), `handover-age` (`HANDOVER STALE` warning in `claim` and `procs`); `procs` shows the files each agent changed recently.
 - **Numbered questions.** `q-add` needs `--title`; a Stop hook reminds about questions asked without a `Q<n>` number.
 - **Brief template.** Milestone log lines, the `STATUS:` line and an Edit-tool pitfall.
 
-## v6 (2 December 2026)
+## v6
 - **Keep-awake.** `master.py caffeine [MINUTES|stop|status]` keeps the Mac awake while work is going on. Every master action renews it to one hour, so the Mac may sleep again an hour after the last action. `MASTER_NO_CAFFEINE=1` turns the auto-renew off.
 
-## v5 (2 December 2026)
+## v5
 - **After-demo queue.** `after-demo "cmd"` queues commands that one detached watcher runs once the open demo or app has closed.
 - **Open-questions file.** `q-add`, `q-list`, `q-asked` and `q-answer` keep unanswered questions for the user in `docs/open-questions.md`, with the next one to ask.
 - **Brief generator.** `brief JOB` fills in the brief template with the hard-rules line, status file, own cache, earlier status files and known pitfalls.
 - **Build staleness check.** `build-stale.py` reports whether sources are newer than the last build.
 
-## v4 (2 December 2026)
+## v4
 - **Debounced batching.** Related user messages wait 20 seconds, and each new related message resets that group's timer, so they reach an agent as one message. Unrelated messages form their own groups; stop and cancel messages go out at once.
 
-## v3 (2 December 2026)
+## v3
 - **Token savings.** Model tiering, one owner agent per job while its history stays under about 150k tokens, numbers before pictures, short HOW TO sections, and a fixed six-line report.
 - **Token ledger.** `agent-done --tokens` records each finished agent; `tokens` shows totals by kind and model and the biggest agents.
 
-## v2 (2 December 2026)
+## v2
 - **Correctness of delegated work.** A hard-rules file every agent must read, enforced by `agent-brief-hook.py`; a brief template with the user's words verbatim, acceptance checks and a judgement-calls section; master re-checks; and a reviewer agent for risky jobs.
 - **Optional install gate.** `write-gate-hook.py` allows writes into important output folders only through the project's install script.
 
-## v1 (1 December 2026)
+## v1
 - **Master session.** The newest session claims a master lock; older sessions finish their own work, report and go idle. If no master is alive, the youngest live session is elected.
 - **Durable inbox** for reports and questions from older sessions.
 - **Process and agent registry** with orphan and quiet detection.
