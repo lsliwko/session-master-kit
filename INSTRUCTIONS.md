@@ -19,31 +19,31 @@ warn at high load. Backward compatible. See "9.3.0: no invisible agents".
 **9.1.0 (2026-12-07)** adds token statistics (`stats`), section search for docs (`doc-search.py`), an opt-in context-cap hook for sub-agents
 and advice for a short agent base context. Backward compatible. See "9.1.0: fewer tokens".
 
-**v9 (2026-12-07)** makes the kit OS-independent: macOS, Linux and Windows, Python 3.8+ standard library only (no zsh, `lsof`, `psutil`).
-All OS differences are in the "PLATFORM HELPERS" section of `master.py`; `session-procs.sh` became `session-procs.py`. See "v9 changes".
+**9.0.0 (2026-12-07)** makes the kit OS-independent: macOS, Linux and Windows, Python 3.8+ standard library only (no zsh, `lsof`, `psutil`).
+All OS differences are in the "PLATFORM HELPERS" section of `master.py`; `session-procs.sh` became `session-procs.py`. See "9.0.0 changes".
 
-**v8 (2026-12-07)** keeps the user's open work in the repo next to the questions: a numbered TASKS file (`T<n>`, `t-add` / `t-list` /
-`t-status` / `t-done`), and makes the questions + tasks files master-only (hook + master.py itself). See "v8 changes".
+**8.0.0 (2026-12-07)** keeps the user's open work in the repo next to the questions: a numbered TASKS file (`T<n>`, `t-add` / `t-list` /
+`t-status` / `t-done`), and makes the questions + tasks files master-only (hook + master.py itself). See "8.0.0 changes".
 
-**v7 (2026-12-03)** closes the gaps found in a long master session: finished agents left RUNNING, quiet status files, questions asked
+**7.0.0 (2026-12-03)** closes the gaps found in a long master session: finished agents left RUNNING, quiet status files, questions asked
 without a number, a stale handover, briefs written from memory. Agents end their status file with `STATUS: DONE`; a hook registers every
 agent the master starts; `status-all`, `archive`, `handover-age`; `q-add` needs `--title`; a Stop hook reminds about unnumbered questions.
-See "v7 changes" (with the upgrade steps from v6).
+See "7.0.0 changes" (with the upgrade steps from 6.0.0).
 
-**v6 (2026-12-02)** adds keep-awake: `master.py caffeine [MINUTES|stop|status]`; every master action renews it to one hour, so the
-machine sleeps again an hour after the last action. See "Caffeine (v6)".
+**6.0.0 (2026-12-02)** adds keep-awake: `master.py caffeine [MINUTES|stop|status]`; every master action renews it to one hour, so the
+machine sleeps again an hour after the last action. See "Caffeine (6.0.0)".
 
-**v5 (2026-12-02)** adds small tools that remove recurring manual work: an **after-demo queue** (`master.py after-demo "cmd"`: one detached
+**5.0.0 (2026-12-02)** adds small tools that remove recurring manual work: an **after-demo queue** (`master.py after-demo "cmd"`: one detached
 watcher runs queued commands when the open demo/process is gone), an **open-questions file** (`docs/open-questions.md` + `q-add/q-list/q-asked/q-answer`),
 **briefs from a script** (`master.py brief JOB`), and a **build-staleness check** (`tools/session-master/build-stale.py`, pattern below).
-See "v5: tools".
+See "5.0.0: tools".
 
-**v4 (2026-12-02)** adds debounced batching of user messages before they go to an agent (see "v3: tokens").
+**4.0.0 (2026-12-02)** adds debounced batching of user messages before they go to an agent (see "3.0.0: tokens").
 
-**v3 (2026-12-02)** adds token savings that keep decision quality: model tiering, one owner agent per job while its loop lasts,
-numbers before pictures, short HOW TOs, a fixed 6-line report and a token ledger (`agent-done --tokens`, `tokens`). See "v3: tokens".
+**3.0.0 (2026-12-02)** adds token savings that keep decision quality: model tiering, one owner agent per job while its loop lasts,
+numbers before pictures, short HOW TOs, a fixed 6-line report and a token ledger (`agent-done --tokens`, `tokens`). See "3.0.0: tokens".
 
-**v2 (2026-12-02)** adds correctness of delegated work: a hard-rules file every agent must read (hook-enforced), a brief template
+**2.0.0 (2026-12-02)** adds correctness of delegated work: a hard-rules file every agent must read (hook-enforced), a brief template
 with verbatim user words, acceptance commands and JUDGEMENT CALLS, master re-checks, a reviewer agent for risky jobs and an optional
 install gate. Why: sub-agents sometimes missed absolute rules buried in long docs, and checks passed while the result was still wrong.
 
@@ -62,7 +62,7 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
    - `private_marker`: text that makes such a command OK for anyone (e.g. `BUILD_DIR=` = the session's own output folder).
    - `hard_rules_file`: text every agent brief must contain (default `docs/hard-rules.md`); `brief_hook_exempt_types`: read-only agent
      types that need no brief rules.
-   - `tooling` (v5): `busy` = rules for "a demo is open": `{"exe": "java|node|...", "regex": "...", "arg": N?, "game": true?}` (`exe` = basename of the
+   - `tooling` (5.0.0): `busy` = rules for "a demo is open": `{"exe": "java|node|...", "regex": "...", "arg": N?, "game": true?}` (`exe` = basename of the
      program, `regex` searched in its arguments, or only in argument N; `game` = a real running app, as opposed to a script that starts them), `template`
      (brief template path), `status_dir`, `questions_file`, `pitfalls` (lines added to every `brief`), see `session-master.example.json`.
    - `gate_dirs` / `gate_install_command`: optional install gate (see below); empty = off.
@@ -85,20 +85,20 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
 | `inbox` / `ack N` | master | unread posts / mark handled up to N |
 | `proc-add --from NAME PID "what" [--log F] [--status F]` | anyone | register a long-running process (PID + start time, so reused PIDs are detected) |
 | `agent-add --from NAME AGENT "what" --status F` / `agent-done AGENT` | anyone | register / finish a sub-agent |
-| `agent-done AGENT --tokens N --model M --kind K` / `tokens [--days D]` | master | v3 token ledger (`token-ledger.jsonl` in the state dir): per kind/model totals and the biggest agents |
+| `agent-done AGENT --tokens N --model M --kind K` / `tokens [--days D]` | master | 3.0.0 token ledger (`token-ledger.jsonl` in the state dir): per kind/model totals and the biggest agents |
 | `procs [--all]` | master | RUNNING / DONE / ORPHANED (owner session died first) / QUIET (status file > 1 h old), log tails |
 | `proc-wait [PID ...]` | master | blocks until a registered process ends or an agent's session dies; run it with Bash `run_in_background` so the harness wakes the master |
 | `after-demo [--pid N] [--from NAME] "COMMAND"` | master | queue a command that runs when the open demo (a process matching the config `tooling.busy` rules) is gone for 2 polls, or when PID N ends; queue order kept; ONE detached watcher (registered with `proc-add`, no time limit, ends when the queue is empty; log `after-demo.log` in the state dir). Matching is done in Python on parsed `ps` output, never with a `pgrep -f` pattern inside a shell command line (the waiting shell matches itself: deadlock) |
 | `after-demo-list` / `after-demo-clear` / `demo-open [--any]` | master | show the queue + watcher / empty it / exit 0 when a `game: true` busy rule matches (`--any`: any busy rule) |
-| `q-add --title T [--board B --where "x,y" --asked D] "QUESTION"` (v7: `--title` required), `q-list [--all\|--full]`, `q-asked N`, `q-answer N "ANSWER" [--date D]` | master | `docs/open-questions.md`: numbered entries (asked / last asked, board, where = coordinates, question, status), Open + Answered sections. `q-list` ends with `ASK NEXT` = least recently asked; re-ask it after every closed demo, `q-asked N`; when answered `q-answer` moves it to Answered |
+| `q-add --title T [--board B --where "x,y" --asked D] "QUESTION"` (7.0.0: `--title` required), `q-list [--all\|--full]`, `q-asked N`, `q-answer N "ANSWER" [--date D]` | master | `docs/open-questions.md`: numbered entries (asked / last asked, board, where = coordinates, question, status), Open + Answered sections. `q-list` ends with `ASK NEXT` = least recently asked; re-ask it after every closed demo, `q-asked N`; when answered `q-answer` moves it to Answered |
 | `brief JOB [--model M] [--board B] [--from OWNER] [--no-register]` | master | prints the brief template filled: hard-rules line, status file, own-cache path, earlier status files of the job/board, pitfalls from config, 6-line report; the master then fills in the user's words, goal, checks, out of scope. 9.3.0: also registers the agent (`agent-add`, owner `--from` or the master; `--no-register` = print only) and warns at high load (see "9.3.0"). 9.4.0: writes the skeleton to `tooling.briefs_dir` (default `tools/session-master/briefs`)/JOB.md, never overwrites an existing one; `--continues JOB2` lists JOB2's status file first |
 | `brief-check JOB` | master | 9.4.0: exit 1 and lists the `<placeholders>` still in the brief file; run it before starting the agent |
-| `status-all` (v7) | master | one line per not-done agent: name, RUNNING/QUIET/ORPHANED, status-file age, last `STATUS:` line or last log line; 9.3.0: also `UNREGISTERED` status files (changed in 24 h, no final `STATUS:` line, in no registry entry) and `NO STATUS LINE` ones (registry says done), `QUIET > 1 h` when not updated for an hour |
-| `archive AGENT...` / `archive --orphaned-before YYYY-MM-DD` (v7) | master | hide old/orphaned agents from procs/status-all/proc-wait/claim; kept with an `archived` stamp, `procs --all` shows them; `job` also matches `job-YYYYMMDD` |
-| `handover-age` (v7) | master | minutes since the handover (first `protected_files` entry) changed + tracked/untracked files changed after it (`git status`, read-only); `claim`/`procs` print `HANDOVER STALE` when > 25 files or > 3 h |
-| `agent-hook` / `stop-hook` (v7) | settings.json | PostToolUse on `Agent`: auto `agent-add`; Stop: reminder when the last message asks an unnumbered question. Both fail open |
-| `t-add --title T [--source S] "TASK"` (v8) | master | new numbered task `T<n>` in the tasks file (`tooling.tasks_file`, default `docs/open-tasks.md`; env `MASTER_TASKS_FILE`) |
-| `t-list [--all] [--full]` / `t-status N "doing: ..."` / `t-done N "RESULT" [--date D]` (v8) | master | open tasks with status; update status; close (moves to `## Done` with the result) |
+| `status-all` (7.0.0) | master | one line per not-done agent: name, RUNNING/QUIET/ORPHANED, status-file age, last `STATUS:` line or last log line; 9.3.0: also `UNREGISTERED` status files (changed in 24 h, no final `STATUS:` line, in no registry entry) and `NO STATUS LINE` ones (registry says done), `QUIET > 1 h` when not updated for an hour |
+| `archive AGENT...` / `archive --orphaned-before YYYY-MM-DD` (7.0.0) | master | hide old/orphaned agents from procs/status-all/proc-wait/claim; kept with an `archived` stamp, `procs --all` shows them; `job` also matches `job-YYYYMMDD` |
+| `handover-age` (7.0.0) | master | minutes since the handover (first `protected_files` entry) changed + tracked/untracked files changed after it (`git status`, read-only); `claim`/`procs` print `HANDOVER STALE` when > 25 files or > 3 h |
+| `agent-hook` / `stop-hook` (7.0.0) | settings.json | PostToolUse on `Agent`: auto `agent-add`; Stop: reminder when the last message asks an unnumbered question. Both fail open |
+| `t-add --title T [--source S] "TASK"` (8.0.0) | master | new numbered task `T<n>` in the tasks file (`tooling.tasks_file`, default `docs/open-tasks.md`; env `MASTER_TASKS_FILE`) |
+| `t-list [--all] [--full]` / `t-status N "doing: ..."` / `t-done N "RESULT" [--date D]` (8.0.0) | master | open tasks with status; update status; close (moves to `## Done` with the result) |
 | `version` / `stats [show\|record\|summary\|brief\|agent-tokens AGENT]` (9.1.0) | anyone | kit version / token statistics, see "9.1.0: fewer tokens" |
 | `hook` | settings.json | blocks non-masters from writing protected files and from master-only commands; fails open when no master is alive |
 
@@ -132,7 +132,7 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
   question into the handover; a replaced master forwards late messages to the new one and registers its still-running agents.
 - **Quiet sessions:** an agent's status file not updated for > 1 h (`procs` shows QUIET) -> ask its owner session.
 
-## v2: correctness of delegated work (paste and adapt into AGENTS.md / CLAUDE.md)
+## 2.0.0: correctness of delegated work (paste and adapt into AGENTS.md / CLAUDE.md)
 - **Hard rules file** (`docs/hard-rules.md`, template `templates/hard-rules.md`): the SHORT list of absolute rules (one screen). Every
   session reads it whole at start; every agent brief says "Read docs/hard-rules.md first (whole) and write `Hard rules read: docs/hard-rules.md`
   at the top of your status file". `agent-brief-hook.py` blocks Agent calls whose prompt lacks it; the master checks the status-file line.
@@ -153,21 +153,21 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
   write-looking Bash), but only while the flag file exists (`~/.cache/claude-master/<project>/install-gate.on`, env `WRITE_GATE_FLAG`
   for tests): switch it on (`touch`) only when no agent is still installing the old way. The install script itself is project-specific.
 
-## v3: tokens (paste and adapt into AGENTS.md / CLAUDE.md)
+## 3.0.0: tokens (paste and adapt into AGENTS.md / CLAUDE.md)
 Measured in the first project: 10 agents in one morning = 1.7M tokens, ~170k each, mostly re-reading long docs and looking at pictures.
 - **Model tiering:** master + design / user-correction / judgement agents on the top model; reviewers, check runs, translations, demo
   scripts, doc work and mechanical batches on `sonnet` (`haiku` for pure scripted runs). The reviewer only checks evidence, so quality holds.
 - **One owner agent per job** while the user's feedback loop on it lasts: corrections go to that agent by SendMessage while its history
   is < ~150k tokens; above that, orphaned, or a different job -> fresh agent from the status file. (Five fresh agents on one board = five
   times the doc reading.)
-- **Batch user messages, debounced per group (v4):** when a user message arrives that will be forwarded to an agent (or acted on), wait 20 s; every further RELATED message (same agent/job/topic) RESETS that group's 20 s timer; when 20 s pass with no new related message, send the whole group as ONE message. Each group has its own timer (an unrelated message starts its own group and never delays or resets another group). Urgent stop/cancel messages go out at once.
+- **Batch user messages, debounced per group (4.0.0):** when a user message arrives that will be forwarded to an agent (or acted on), wait 20 s; every further RELATED message (same agent/job/topic) RESETS that group's 20 s timer; when 20 s pass with no new related message, send the whole group as ONE message. Each group has its own timer (an unrelated message starts its own group and never delays or resets another group). Urgent stop/cancel messages go out at once.
 - **Numbers first:** automatic checks before looking; look only at flagged parts.
 - **Short HOW TOs:** a short rule list at the top of each topic doc, details below (verify nothing was lost with a line-presence check
   against git HEAD); briefs: "read the HOW TO section, grep the details for your topic".
 - **6-line reports** (DONE / CHECKS / JUDGEMENT CALLS / RULES / QUESTIONS / COST): reports stay in the master's context for good.
 - **Token ledger:** record every finished agent (`agent-done --tokens`), look at `master.py tokens` weekly and tune where it is big.
 
-## v5: tools (2026-12-02)
+## 5.0.0: tools (2026-12-02)
 - **After-demo queue:** the master often wants "do X when the user closes this demo" (install a picture, rebuild, start the next demo, edit a
   script that is running). `after-demo "cmd"` (or `--pid N` for a specific process) appends to a queue; one detached watcher runs the commands in
   order. Never write your own `until ! pgrep -f ...` loop in a `bash -c`: the loop's own command line contains the pattern and matches itself.
@@ -314,7 +314,7 @@ Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers ar
 - **Brief template** now has: "`doc-search q` before Read of docs > 20 KB" and "context < 150k tokens: if you get there, write the status
   file with what is left and finish".
 
-## v9 changes (2026-12-07)
+## 9.0.0 changes (2026-12-07)
 - **One platform section.** `master.py` "PLATFORM HELPERS": `lock_ex/lock_try/lock_un` (`fcntl.flock` | `msvcrt.locking` on one byte of the
   guard file), `proc_rows/proc_row/ps/alive/proc_start_time/proc_cwd/is_detached/terminate`, `is_claude_cmd`, `detach_kwargs`, `run_shell`,
   `keepawake_argv`. Process data: macOS `ps -axo pid=,ppid=,etime=,lstart=,command=`; Linux `/proc` (works without `ps`, e.g. slim
@@ -327,15 +327,15 @@ Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers ar
 - Text files and stdin/stdout are UTF-8 on every OS. The guard file is opened `a+` (not `w`) so Windows byte-range locking never truncates it.
 - Queued `after-demo` commands run through `$MASTER_SHELL -c` if set, else `bash` (POSIX) / `cmd.exe` via `shell=True` (Windows).
 
-### Upgrade from v8
-1. Replace `tools/session-master/` with the v9 folder (adds `session-procs.py`; `master.py` and the hook scripts are drop-in; state files and
+### Upgrade from 8.0.0
+1. Replace `tools/session-master/` with the 9.0.0 folder (adds `session-procs.py`; `master.py` and the hook scripts are drop-in; state files and
    the config are unchanged and keep working). Delete nothing: `session-procs.sh` still works.
 2. Windows only: use `settings.hooks.windows.example.json` (or replace `python3` by `python` / `py -3` in your hook commands) and run
    `python -I tools/session-master/master.py platform-check`.
 3. Replace `session-procs.sh` with `session-procs.py` in the project's rules text. Registries written on another OS are not shared: a
    registered PID's start-time token differs per OS (ps text / Linux ticks / Windows epoch), so a copied `procs.json` shows its entries ended.
 
-## v8 changes (2026-12-07)
+## 8.0.0 changes (2026-12-07)
 - **Tasks file** (`docs/open-tasks.md`, numbered `### T<n> | title`, sections `## Open` / `## Done`; fields Added, Source, Task, Status,
   Result). The user keeps writing free notes (e.g. a TODO.md); the master copies each item in with `t-add`, keeps `Status` current
   (`t-status N "doing: ... / blocked: ..."`) and closes it with `t-done N "result"`. Handover "Next steps" can then just name T-numbers.
@@ -345,17 +345,17 @@ Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers ar
   master instead. Limit: sub-agents run inside the master's own process, so the lock cannot tell them from the master: the brief says
   "agents never edit the questions/tasks files".
 
-### Upgrade from v7
-1. Replace `tools/session-master/master.py` with the v8 file (state files unchanged).
+### Upgrade from 7.0.0
+1. Replace `tools/session-master/master.py` with the 8.0.0 file (state files unchanged).
 2. Config: add `"docs/open-questions.md", "docs/open-tasks.md"` to `protected_files` (only if you set the key; the default has them) and
    optionally `"tasks_file"` under `tooling`.
 3. Create the tasks file with the first `t-add` (it writes the header), copy your open TODO items in.
 4. Brief template / hard rules: "agents never edit the questions or tasks files; report to the master".
 
-## v7 changes (2026-12-03)
+## 7.0.0 changes (2026-12-03)
 - **`STATUS: DONE`:** every agent ends its status file with the line `STATUS: DONE` (or `STATUS: FAILED <why>`) as the LAST line (brief
   template). `procs`, `proc-wait` and `status-all` then mark it done ("DONE (status file)") as if `agent-done` ran; `agent-done --tokens`
-  is still needed for the token ledger. Before v7, finished agents stayed RUNNING/QUIET until someone ran agent-done.
+  is still needed for the token ledger. Before 7.0.0, finished agents stayed RUNNING/QUIET until someone ran agent-done.
 - **Auto-register (PostToolUse hook on `Agent`, `master.py agent-hook`):** when a brief names `<status_dir>/<job>.md`, the hook runs
   `agent-add` (name `<job>`, owner = the session's name from the master lock, else `session-pid-N`, agent id from the tool response when
   it carries one). Agents without a status file in the brief are not registered. `agent-add` is idempotent (same name, same agent id, or
@@ -365,7 +365,7 @@ Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers ar
 - **`procs` shows `recent:`** for each RUNNING agent: the newest 3 files changed since it was registered, under `tools/<job>/` and among
   the repo files named in its status file (mtime only; `tooling.skip_dirs` never walked). A quiet status file with fresh files = working.
 - **`status-all`**, **`archive`**, **`handover-age`**: see the command table. Brief template asks for one dated log line per milestone.
-- **Questions:** `q-add` refuses a call without `--title` (and `--help`): before v7 such a call turned the flag/first words into a broken
+- **Questions:** `q-add` refuses a call without `--title` (and `--help`): before 7.0.0 such a call turned the flag/first words into a broken
   title. Stop hook `master.py stop-hook`: if the last assistant message has a line ending in "?" (outside code blocks/quotes) and no `Q<n>`
   anywhere, it prints a `systemMessage` "q-add before asking". Shown to the user; it does not block. Reads only the transcript's tail.
 - **Edit-tool pitfall** in the brief template and in the default `tooling.pitfalls`: source edits through the Edit tool, scripted
@@ -373,8 +373,8 @@ Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers ar
 - **Privacy pitfall worth adding to your hard rules:** on the user's own devices (phones, consoles, VMs) grep for the one thing needed,
   never dump user files (a `strings` of a config file once printed the user's whole game library).
 
-### Upgrade from v6
-1. Replace `tools/session-master/master.py` and `tools/session-master/build-stale.py` with the v7 files (state files in the state dir stay
+### Upgrade from 6.0.0
+1. Replace `tools/session-master/master.py` and `tools/session-master/build-stale.py` with the 7.0.0 files (state files in the state dir stay
    compatible: new registry fields `agent_id`, `archived`, `done_by` are optional).
 2. Merge into `.claude/settings.json` (keep your existing hooks; validate with `jq -e . .claude/settings.json` - a broken file silently
    disables every hook):
@@ -386,7 +386,7 @@ Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers ar
 4. Optional config: `tooling.skip_dirs` (folders never looked into). Scripts that call `q-add` without `--title` must add one.
 5. Tell agents: last line `STATUS: DONE`. Old orphaned agents: `master.py archive --orphaned-before <date>`.
 
-### Upgrade from v9
+### Upgrade from 9.0.0
 Copy the new `tools/session-master/` (9.2.0 adds `code-search.py`; 9.1.0 adds `session-stats.py`, `doc-search.py`, `context-cap-hook.py`, `VERSION`), `VERSION`, `templates/brief-template.md`
 and the new example files. Nothing is required: state files, config and hooks stay valid. Opt in to the context cap by merging
 `settings.context-cap.example.json`. `STATUS: PARTIAL ...` is recognised as a final status.
@@ -412,7 +412,7 @@ and the new example files. Nothing is required: state files, config and hooks st
   `$env:CLAUDE_PROJECT_DIR`, for cmd `%CLAUDE_PROJECT_DIR%`. Use `python` or `py -3` (there is often no `python3`). Keep-awake starts a Python
   child that holds `ES_SYSTEM_REQUIRED|ES_DISPLAY_REQUIRED` for the period; `os.kill(pid, SIGTERM)` ends it (TerminateProcess).
   Tested for real on Windows 11 (ARM VM, Python 3.12.8): `python tests\test-kit-windows.py KIT_FOLDER --real` and `python tests\test-kit-features.py KIT_FOLDER` = ALL PASS.
-  (v9 fix found there: a state folder that does not exist yet made `caffeine` fail; JSON writes now create it.)
+  (9.0.0 fix found there: a state folder that does not exist yet made `caffeine` fail; JSON writes now create it.)
 - A process is "the same one" when PID and start-time token match (PIDs get reused); the token format differs per OS.
 - Rules are followed by the models; the hook enforces only protected files (by Edit/Write path or a write-looking Bash command mentioning
   them) and master-only commands. An unusual write command can slip through.
@@ -424,7 +424,7 @@ and the new example files. Nothing is required: state files, config and hooks st
   skip reading it. The write gate matches path fragments and common write commands; an unusual write can slip through.
 
 
-## Caffeine (v6)
+## Caffeine (6.0.0)
 The master keeps the machine awake while work is going on: `master.py caffeine [MINUTES|stop|status]` starts ONE detached
 keep-awake process (macOS `caffeinate -dimsu -t`; Linux `systemd-inhibit --what=idle:sleep sleep N`; Windows a Python child calling
 `SetThreadExecutionState`; no-op where none is available; state in the kit's state dir `caffeine.json`). Every action command
