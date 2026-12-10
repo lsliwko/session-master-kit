@@ -329,7 +329,7 @@ def is_claude_cmd(cmd):
 	if n == "claude":
 		return True
 	if n in ("node", "bun"):
-		return any(re.search(r"claude-code|[\\/]claude[\\/.]|[\\/]claude$", t) for t in cmd_tokens(cmd)[1:4])
+		return any(re.search(r"[\\/]claude-code[\\/]|[\\/]claude[\\/.]|[\\/]claude$", t) for t in cmd_tokens(cmd)[1:4])
 	return False
 
 
@@ -1792,7 +1792,7 @@ def _t_block(n, title, added, source, task):
 
 def ledger_replay(kind, events):
 	"""(open blocks by id, closed blocks in closing order) of one kind, the same markdown entries the commands used to write."""
-	blocks, base, state, closed = {}, {}, {}, []
+	blocks, base, state, closed, rawc = {}, {}, {}, [], set()
 	for ev in events:
 		if ev.get("kind") != kind:
 			continue
@@ -1809,6 +1809,10 @@ def ledger_replay(kind, events):
 			else:
 				blocks[n] = _t_block(n, ev.get("title", ""), ev.get("added") or d, ev.get("source", "user"), ev.get("text", ""))
 			state[n] = "open"
+			if ev.get("raw"):	# imported entry kept verbatim (ledger_import)
+				blocks[n] = ev["raw"]
+				if ev.get("raw_closed"):
+					rawc.add(n)
 		elif n not in blocks:
 			continue
 		elif state[n] == "open":
@@ -1817,6 +1821,11 @@ def ledger_replay(kind, events):
 				blocks[n] = re.sub(r"(?m)^- Asked: (\S+) \(last: \S+\)$", lambda m: f"- Asked: {m.group(1)} (last: {d})", b)
 			elif kind == "t" and e == "status":
 				blocks[n] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: {ev.get('text', '')} ({d})", b)
+			elif n in rawc and e in ("answer", "superseded", "done"):	# verbatim closed entry: close it unchanged
+				rawc.discard(n)
+				base[n] = _raw_open_form(kind, b)
+				state[n] = "closed"
+				closed.append(n)
 			elif kind == "q" and e in ("answer", "superseded"):
 				text = ev.get("text", "") if e == "answer" else f"superseded by Q{ev.get('by')}"
 				base[n] = b
@@ -1833,6 +1842,16 @@ def ledger_replay(kind, events):
 			state[n] = "open"
 			closed.remove(n)
 	return [blocks[n] for n in sorted(blocks) if state[n] == "open"], [blocks[n] for n in closed]
+
+
+def _raw_open_form(kind, b):
+	"""The open form of a verbatim closed entry (for reopen): result line dropped, status open."""
+	if kind == "q":
+		b = re.sub(r"(?m)^- Answer: .*\n?", "", b)
+		return re.sub(r"(?m)^- Status: .*$", "- Status: open", b)
+	b = re.sub(r"(?m)^- Result: .*\n?", "", b)
+	m = re.search(r"(?m)^- Added: (\S+)", b)
+	return re.sub(r"(?m)^- Status: .*$", lambda mm: "- Status: open (%s)" % (m.group(1) if m else time.strftime("%Y-%m-%d")), b)
 
 
 def _view_head(path, default):
@@ -1933,6 +1952,16 @@ def ledger_import():
 				evs.append({"kind": "t", "id": n, "event": "status", "date": m.group(2), "text": m.group(1), "imported": True})
 	for e in td:
 		evs.append({"kind": "t", "id": t_num(e), "event": "done", "date": _field_date(e, "Status"), "text": q_field(e, "Result"), "imported": True})
+	# an entry the add/state events cannot rebuild byte for byte (sub-bullet lines, trailing blank lines) keeps its text verbatim in the add event
+	orig = {("q", q_num(e)): (e, e in qa) for e in qo + qa}
+	orig.update({("t", t_num(e)): (e, e in td) for e in to + td})
+	for key, (e, is_closed) in orig.items():
+		mine = [x for x in evs if (x["kind"], x["id"]) == key]
+		o, c = ledger_replay(key[0], mine)
+		if (o + c + [""])[0] != e:
+			mine[0]["raw"] = e
+			if is_closed:
+				mine[0]["raw_closed"] = True
 	before = {p: open(p, newline="").read() for p in files}
 	if evs:
 		ledger_append(evs)
@@ -1946,7 +1975,7 @@ def ledger_import():
 			write_view(k)
 			if open(p, newline="").read() != before[p]:
 				print(f"WARNING: {os.path.relpath(p, REPO)} differs from the old file after the import "
-				      f"(extra lines in entries are not kept); the old file is {os.path.basename(p)}.pre-ledger.bak", file=sys.stderr)
+				      f"(the entries could not be rebuilt exactly); the old file is {os.path.basename(p)}.pre-ledger.bak", file=sys.stderr)
 	print(f"imported {len(evs)} event(s) into {os.path.relpath(ledger_path(), REPO)}; backups: *.pre-ledger.bak")
 
 
@@ -1980,7 +2009,7 @@ def ledger_stats():
 			elif e["event"] == "asked":
 				asked[n] = asked.get(n, 0) + 1
 			elif e["event"] in closers:
-				if str(e.get("ts", ""))[:10] == today:
+				if str(e.get("ts", ""))[:10] == today and not e.get("imported"):
 					today_n += 1
 				a = added.get(n)
 				if a and not a.get("imported") and not e.get("imported"):

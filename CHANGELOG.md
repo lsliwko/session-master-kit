@@ -8,6 +8,13 @@ All versions were developed and tested with Claude Code on macOS. 9.0.0 adds Lin
 - **PATCH** = fixes and docs only.
 Releases before 9.1.0 were first numbered v1–v9; they are listed here as 1.0.0–9.0.0.
 
+## 9.10.1
+Fixes only (patch); no new commands, no format changes.
+- **`ledger-import` keeps multi-line entries word for word.** An entry that the add/state events cannot rebuild byte for byte (extra sub-bullet lines, trailing blank lines) is stored verbatim in its `add` event (`"raw"`, plus `"raw_closed"` for an answered/done entry). The views regenerated after the import, and after later writes, are byte-identical to the source markdown; verbatim entries can still be answered, done, reopened and noted. The "differs from the old file" warning no longer appears for such entries.
+- **`ledger-stats`: imported closes are not "closed today".** Close events marked `"imported": true` are excluded from the "closed today" count (they were already excluded from the time-to-close median).
+- **Session detection ignores MCP node servers.** `is_claude_cmd` matches `node`/`bun` only when a script path has a path part named `claude-code` (e.g. `.../@anthropic-ai/claude-code/cli.js`), not any path containing the text `claude-code` (e.g. an MCP server script under `~/.claude-code-<name>/`, a child of a session), so such servers are no longer listed as sessions by `who` and the older-session lines. Same on Linux, macOS and Windows.
+- Tests: `tests/test-kit-9101.py`, wired into `tests/test-kit.sh`.
+
 ## 9.10.0
 Backward compatible (minor): one new command, one optional config key; nothing existing changes. Projects without plugins see no difference.
 - **Plugins.** Every `tools/session-master/plugins/*.py` (config `"plugins": {"dirs", "files"}`) with a `register(api)` function is loaded in name order; files starting with `_` are skipped. `"enabled"` / `"disabled"` lists in `.claude/session-master.json`, env `MASTER_NO_PLUGINS=1` loads none. A plugin that fails to load (exception, no `register`, unknown event, invalid name, duplicate name) is reported in one stderr line `plugin NAME: failed: <error>` and skipped; a `requires` that does not match the plugin API version is `skipped` with a message. The kit never downloads plugins.
