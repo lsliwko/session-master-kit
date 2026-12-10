@@ -8,6 +8,11 @@ All versions were developed and tested with Claude Code on macOS. 9.0.0 adds Lin
 - **PATCH** = fixes and docs only.
 Releases before 9.1.0 were first numbered v1–v9; they are listed here as 1.0.0–9.0.0.
 
+## 9.10.2
+Docs only (patch); no code changes.
+- **`PLUGINS.md`: plugin development and adoption guide.** Purpose and trust model, quick start, folder layout and config keys, skeleton, API reference table, events table with payload fields, `hook_check` decision format, error isolation, load order, `requires`, the three example plugins walked through, a test template, adoption checklist and mapping table for a forked `master.py`, upgrading, troubleshooting, best practices. INSTRUCTIONS "Plugins" keeps the install steps and points to PLUGINS.md for the reference parts.
+- Tests: doc checks in `tests/test-kit.sh` also require `PLUGINS.md` (plugins folder path, `plugins --check`, migration heading).
+
 ## 9.10.1
 Fixes only (patch); no new commands, no format changes.
 - **`ledger-import` keeps multi-line entries word for word.** An entry that the add/state events cannot rebuild byte for byte (extra sub-bullet lines, trailing blank lines) is stored verbatim in its `add` event (`"raw"`, plus `"raw_closed"` for an answered/done entry). The views regenerated after the import, and after later writes, are byte-identical to the source markdown; verbatim entries can still be answered, done, reopened and noted. The "differs from the old file" warning no longer appears for such entries.

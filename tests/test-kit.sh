@@ -13,7 +13,7 @@ fi
 export CLAUDE_SESSION_PID=$$ CLAUDE_PROJECT_DIR="$P" CLAUDE_MASTER_DIR="$T/state" MASTER_NO_CAFFEINE=1 MASTER_QUESTIONS_FILE="$T/q.md"
 M() { python3 -I "$P/tools/session-master/master.py" "$@"; }
 fail=0; ok() { if [ "$1" = 0 ]; then echo "PASS $2"; else echo "FAIL $2"; fail=1; fi; }
-cmp -s "$P/VERSION" "$P/tools/session-master/VERSION" && [ "$(M version 2>&1 | grep -o '[0-9]*\.[0-9]*\.[0-9]*' | head -1)" = "$(tr -d ' \r\n' <"$P/VERSION")" ]; ok $? "VERSION files equal and master.py version matches (9.10.1)"
+cmp -s "$P/VERSION" "$P/tools/session-master/VERSION" && [ "$(M version 2>&1 | grep -o '[0-9]*\.[0-9]*\.[0-9]*' | head -1)" = "$(tr -d ' \r\n' <"$P/VERSION")" ]; ok $? "VERSION files equal and master.py version matches (9.10.2)"
 M --help 2>&1 | grep -q "status-all"; ok $? "usage lists v7 commands"
 M --help 2>&1 | grep -q "t-add"; ok $? "usage lists v8 t-add"
 python3 -I -c "import json,sys; json.load(open(sys.argv[1]))" "$P/settings.hooks.example.json"; ok $? "settings example is valid JSON"
@@ -133,5 +133,6 @@ python3 "$HERE/test-kit-9101.py" "$P" >"$T/k9101.txt" 2>&1; ok $? "9.10.1 fixes 
 grep -v "^PASS" "$T/k9101.txt"
 grep -q "tools/session-master/plugins/" "$P/README.md" && grep -q "plugins --check" "$P/README.md" && grep -q "INSTRUCTIONS.md#plugins" "$P/README.md"; ok $? "README: plugins folder path, plugins --check, link to the INSTRUCTIONS section (9.10.0)"
 grep -q "tools/session-master/plugins/" "$P/INSTRUCTIONS.md" && grep -q "plugins --check" "$P/INSTRUCTIONS.md" && grep -q "^### Migrating a forked master.py to plugins" "$P/INSTRUCTIONS.md"; ok $? "INSTRUCTIONS: plugins folder path, plugins --check, migration section (9.10.0)"
+grep -q "tools/session-master/plugins/" "$P/PLUGINS.md" && grep -q "plugins --check" "$P/PLUGINS.md" && grep -q "^## 7. Adopting plugins in an existing project" "$P/PLUGINS.md" && grep -q "PLUGINS.md" "$P/README.md" && grep -q "PLUGINS.md" "$P/INSTRUCTIONS.md"; ok $? "PLUGINS.md: plugins folder path, plugins --check, adoption heading, linked from README and INSTRUCTIONS (9.10.2)"
 rm -rf "$T"
 [ $fail = 0 ] && echo "ALL PASS" || { echo "SOME FAILED"; exit 1; }

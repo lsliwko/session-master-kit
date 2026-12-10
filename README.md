@@ -2,7 +2,7 @@
 
 Coordination for many Claude Code sessions and sub-agents working on one project: one master session, older sessions that finish their own work and stand down, sub-agents that follow the project's rules, and fewer tokens spent.
 
-**Version 9.10.1** (see `VERSION`; `CHANGELOG.md` explains the numbering). Download: every version is tagged `v<VERSION>` and published as a GitHub release with `session-master-kit-<VERSION>.zip` attached (Releases page). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts, which GitHub Actions runs on every push (Ubuntu with Python 3.12 and 3.8, real Windows, and an optional macOS job whose failures show as warnings only).
+**Version 9.10.2** (see `VERSION`; `CHANGELOG.md` explains the numbering). Download: every version is tagged `v<VERSION>` and published as a GitHub release with `session-master-kit-<VERSION>.zip` attached (Releases page). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts, which GitHub Actions runs on every push (Ubuntu with Python 3.12 and 3.8, real Windows, and an optional macOS job whose failures show as warnings only).
 
 ## Quick install
 
@@ -97,7 +97,7 @@ cp <kit>/examples/plugins/deploy_gate.py tools/session-master/plugins/
 python3 -I tools/session-master/master.py plugins           # LOADED deploy_gate 1.0.0 | commands: deploy-gate; ...
 python3 -I tools/session-master/master.py plugins --check   # exit 0 = every plugin loads
 ```
-The `"enabled"` list is optional (without it every plugin in the folder loads; `"disabled"` turns single plugins off). Examples in `examples/plugins/`: `deploy_gate` (blocks writes into configured folders until opened), `keep_awake` (keep-awake process, claim/status line), `activity_log` (records lifecycle events). Folder layout, API reference, events, moving commands out of a forked `master.py` and troubleshooting: [INSTRUCTIONS.md "Plugins"](INSTRUCTIONS.md#plugins).
+The `"enabled"` list is optional (without it every plugin in the folder loads; `"disabled"` turns single plugins off). Examples in `examples/plugins/`: `deploy_gate` (blocks writes into configured folders until opened), `keep_awake` (keep-awake process, claim/status line), `activity_log` (records lifecycle events). Complete guide (folder layout, API reference, events, worked examples, testing, moving commands out of a forked `master.py`, troubleshooting): [PLUGINS.md](PLUGINS.md); short summary: [INSTRUCTIONS.md "Plugins"](INSTRUCTIONS.md#plugins).
 
 ## Requirements
 
@@ -155,6 +155,7 @@ python3 -I tools/session-master/master.py tokens --days 7
 | `tools/session-master/context-cap-hook.py` | Opt-in hook: sub-agent context cap |
 | `tools/session-master/todo-open.py` | The TODO file without AUDIT lines, done items as one line (9.7.0) |
 | `tools/session-master/quotes-check.py` | Checks that quotes and dates of old file copies still exist after slimming (9.7.0) |
+| `PLUGINS.md` | Plugin development and adoption guide (9.10.2) |
 | `examples/plugins/` | Example plugins: `deploy_gate`, `keep_awake`, `activity_log` (9.10.0) |
 | `tests/` | Test scripts for macOS, Linux (Docker) and Windows |
 | `tools/session-master/session-procs.py` | Lists what a session still has running (`session-procs.sh` is a thin wrapper) |
