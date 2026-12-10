@@ -8,6 +8,18 @@ All versions were developed and tested with Claude Code on macOS. 9.0.0 adds Lin
 - **PATCH** = fixes and docs only.
 Releases before 9.1.0 were first numbered v1–v9; they are listed here as 1.0.0–9.0.0.
 
+## 10.5.0
+Backward compatible (minor): token optimization, cross-provider orchestration, efficiency & USD reporting, live dashboard, and auto diff-sizing.
+- **Duplicate-read guard (`session-master-kit/reread-guard-hook.py`).** Opt-in `PostToolUse` hook tracking `(file_path, mtime)` per session in `<state_dir>/reread-guard.json`; nudges the agent to use `code-search.py` / `doc-search.py` when an unchanged file is read `>= threshold` times (default `3`, configurable via `reread_guard`).
+- **Per-provider context thresholds.** `main-context-hook.py` and `context-cap-hook.py` now read optional `by_provider.{claude,gemini,gpt}` overrides in `main_context` and `context_cap` based on transcript format.
+- **Cross-provider mailbox (`post --to TARGET`, `inbox --for TARGET`).** Durable addressed messaging in `master-inbox.jsonl` so Claude, Gemini/Antigravity, and GPT/Codex sessions can coordinate on one repo without vendor-specific messaging APIs.
+- **Advisory file claim leases (`lock-files JOB PATH...`, `unlock-files JOB`, `file-locks`).** Stored in `<state_dir>/file-locks.json` (auto-prunes dead PIDs; auto-releases on `agent-done JOB`). `master.py hook` blocks edits/writes by other live sessions to locked files.
+- **Safe Antigravity shell default (`antigravity_shell_default`).** Optional config key (e.g. `"ask"`) so `master.py hook` can guard `master_only_commands` on Antigravity `run_command` without auto-allowing non-blocked shell commands.
+- **Efficiency scorecard, estimated USD & `--by provider`.** `providers.estimate_usd()` (configurable via `pricing` in `session-master.json`, built-in defaults for Claude, Gemini, and GPT) adds `efficiency: cache hit X%, re-reads N, est. spend $Y` and `providers` (`--by provider`, including `--metric usd`) to `master.py report`.
+- **Live local dashboard (`session-master-kit/dashboard.py` / `master.py dashboard [--port 8765] [--once] [--html FILE] [--json]`).** Zero-dependency stdlib HTTP server / standalone HTML snapshot displaying live context meter, efficiency & estimated spend, provider comparison, top activities, open tasks/questions, active agents, and file locks.
+- **Automatic diff sizing (`t-done N --auto-size`).** Computes `--files`/`--plus`/`--minus` from `git diff --numstat` and appends a `size` ledger event automatically.
+- **Windows CI coverage.** `tests/test-kit-1040.py` and `tests/test-kit-1050.py` run in both Unix (`tests/test-kit.sh`) and Windows CI jobs.
+
 ## 10.4.0
 Backward compatible (minor): adds native multi-provider support for **Gemini (Antigravity IDE/App/CLI + Gemini CLI)** and **GPT (OpenAI Codex)** alongside **Claude Code**. Existing Claude Code configs, hooks, transcripts, and state files keep working unchanged.
 - **Provider layer (`session-master-kit/providers.py`).** Stdlib-only adapter module installed alongside `master.py`:

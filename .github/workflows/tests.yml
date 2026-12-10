@@ -42,8 +42,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Windows tests (locks, process table, PowerShell, keep-awake)
-        run: python tests/test-kit-windows.py . --real
+      - name: Windows tests (locks, process table, PowerShell, keep-awake, multi-provider & v10.5.0)
+        run: |
+          python tests/test-kit-windows.py . --real
+          python tests/test-kit-1040.py .
+          python tests/test-kit-1050.py .
 
   release:
     # After all tests pass on a push to main: if tag v<VERSION> does not exist yet, create it and a GitHub

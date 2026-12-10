@@ -748,10 +748,18 @@ def run_stats(args, quiet=False):
 	return out
 
 
+def _agent_done_unlock_files(name):
+	try:
+		unlock_files(name, quiet=True)
+	except Exception:
+		pass
+
+
 def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None, duration_ms=None, files=None, plus=None, minus=None, assets=None):
 	"""task (10.2.0): "N[,N]" task numbers; explicit wins, else the tasks of the registry entry (agent-add/brief --task). With known
 	tokens or time, every linked task gets a "tokens" event in the tasks ledger (task_tokens_add). Time (10.2.0): --seconds /
 	--duration-ms, else registration -> now of the registry entry. Model (10.2.0): the exact id is resolved when only an alias is given."""
+	_agent_done_unlock_files(name)
 	tasks = parse_tasks(task) if task else []
 	if tokens is not None:
 		tokens = parse_count(tokens)
@@ -877,7 +885,7 @@ def tokens_report(days=None):
 # token ledger (token-ledger.jsonl: agents, kind, model, seconds), the tasks/questions ledger (task tokens/time/spend/waits/rework,
 # question provenance and answer types) and the stats ledger (session-stats.jsonl: per transcript tools, activities, targets with
 # cost weight = result tokens x later requests, and tool-call seconds). With --days D every table compares with the D days before.
-REPORT_SECTIONS = ("task", "category", "kind", "model", "kit", "activity", "tool", "file", "questions")
+REPORT_SECTIONS = ("task", "category", "kind", "model", "provider", "kit", "activity", "tool", "file", "questions")
 
 
 def _utc_epoch(s):
@@ -949,16 +957,26 @@ def report_data(lo, hi):
 			add("model", m, r.get("model_id") or r.get("model") or "?", v)
 		add("kind", "count", r.get("kind") or "?", 1)
 		add("model", "count", r.get("model_id") or r.get("model") or "?", 1)
-	ov = {"transcripts": 0, "sessions": 0, "agents": 0, "requests": 0, "fresh": 0, "cache_read": 0, "base": [], "peak": [], "base_x_req": 0, "in": 0}
+	ov = {"transcripts": 0, "sessions": 0, "agents": 0, "requests": 0, "fresh": 0, "cache_read": 0, "base": [], "peak": [], "base_x_req": 0, "in": 0, "rereads": 0, "est_usd": 0.0}
+	pricing_cfg = CONFIG.get("pricing")
 	for r in _jsonl(os.path.join(STATE_DIR, "session-stats.jsonl")):	# stats ledger: transcripts
 		if not inw(_utc_epoch(r.get("start"))):
 			continue
 		ov["transcripts"] += 1
 		ov["sessions" if r.get("kind") == "session" else "agents"] += 1
 		ov["requests"] += int(_num(r.get("requests")))
-		ov["fresh"] += int(_num(r.get("fresh"))) or int(_num(r.get("input")) + _num(r.get("cache_creation")) + _num(r.get("output")))
+		fresh_val = int(_num(r.get("fresh"))) or int(_num(r.get("input")) + _num(r.get("cache_creation")) + _num(r.get("output")))
+		ov["fresh"] += fresh_val
 		ov["cache_read"] += int(_num(r.get("cache_read")))
 		ov["in"] += int(_num(r.get("total_in")))
+		ov["rereads"] += sum(max(int(_num(c)) - 1, 0) for c in (r.get("reread") or {}).values())
+		row_usd = P.estimate_usd(r, pricing_cfg)
+		ov["est_usd"] += row_usd
+		prov = r.get("provider") or "claude"
+		add("provider", "tokens", prov, fresh_val)
+		add("provider", "time", prov, int(_num(r.get("duration_s"))))
+		add("provider", "usd", prov, row_usd)
+		add("provider", "count", prov, 1)
 		if r.get("base_context"):
 			ov["base"].append(int(r["base_context"]))
 			ov["base_x_req"] += int(r["base_context"]) * int(_num(r.get("requests")))
@@ -1056,7 +1074,7 @@ def _trend(v, p):
 	return f"{(v - p) * 100.0 / p:+.0f}%"
 
 
-REPORT_TITLES = {"task": "tasks", "category": "task categories", "kind": "agent kinds", "model": "models", "kit": "kit versions",
+REPORT_TITLES = {"task": "tasks", "category": "task categories", "kind": "agent kinds", "model": "models", "provider": "providers", "kit": "kit versions",
                  "activity": "activities (tool calls)", "tool": "tools", "file": "files and commands", "questions": "questions"}
 METRIC_NOTE = {"tokens": "tokens", "time": "time", "usd": "spend", "count": "count"}
 
@@ -1083,13 +1101,19 @@ def report(days=None, by=None, metric="tokens", top=10, md=False):
 		tw = rates["wait"] + rates["work"]
 		ws = f"author wait {fmt_dur(rates['wait'])} vs agent time {fmt_dur(rates['work'])}" + (f" ({rates['wait'] * 100.0 / tw:.0f}% waiting)" if tw else "")
 		out.append(f"rates: rework {rr}, {rates['rework_events']} rework events; {dk}; {ws}")
+		if ov["in"] or ov["rereads"] or ov["est_usd"]:
+			chr_pct = (ov["cache_read"] * 100.0 / ov["in"]) if ov["in"] else 0.0
+			eff = f"efficiency: cache hit {chr_pct:.0f}%, re-reads {ov['rereads']}"
+			if ov["est_usd"] > 0:
+				eff += f", est. spend ${ov['est_usd']:,.2f}"
+			out.append(eff)
 		if ov.get("old_rows"):
 			out.append(f"note: {ov['old_rows']} transcript row(s) recorded before 10.2.0 have activities by tool name only; "
 			           "`master.py stats record --all` re-reads the transcripts that still exist")
 	tables = []
 	for s in sections:
 		m = "count" if s == "questions" else metric
-		if m == "usd" and s not in ("task", "category"):
+		if m == "usd" and s not in ("task", "category", "provider"):
 			continue
 		vals = cur[s][m] if m in cur[s] else {}
 		if not vals and m != "count":	# a section without data for this metric: try the call counts (tools, activities)
@@ -1694,28 +1718,121 @@ def read_inbox():
 	return posts, cur
 
 
-def post(sender, text):
+FILE_LOCKS = os.path.join(STATE, "file-locks.json")
+
+
+def _norm_lock_path(p):
+	ap = p if os.path.isabs(p) else os.path.join(REPO, p)
+	ap = os.path.normpath(ap)
+	if _under(ap, REPO):
+		return os.path.relpath(ap, REPO).replace("\\", "/")
+	return ap.replace("\\", "/")
+
+
+def read_file_locks(prune=True):
+	"""10.5.0: advisory file claim leases {rel_path: {owner, pid, since}}. Prunes dead PIDs."""
+	try:
+		with open(FILE_LOCKS, encoding="utf-8") as f:
+			locks = json.load(f)
+		if not isinstance(locks, dict):
+			locks = {}
+	except Exception:
+		locks = {}
+	if prune and locks:
+		live = {k: v for k, v in locks.items() if not v.get("pid") or alive(v.get("pid"))}
+		if len(live) != len(locks):
+			write_file_locks(live)
+		return live
+	return locks
+
+
+def write_file_locks(locks):
+	os.makedirs(os.path.dirname(FILE_LOCKS), exist_ok=True)
+	tmp = FILE_LOCKS + ".tmp"
+	with open(tmp, "w", encoding="utf-8") as f:
+		json.dump(locks, f, indent=1)
+	os.replace(tmp, FILE_LOCKS)
+
+
+def lock_files(owner, paths, session_id=None):
+	me = session_pid() or os.getppid()
+	sid = session_id or P.env_session_ids(me).get("session_id") or ""
+	locks = read_file_locks(prune=True)
+	conflicts = []
+	for raw_p in paths:
+		rp = _norm_lock_path(raw_p)
+		cur = locks.get(rp)
+		same_holder = cur and cur.get("owner") == owner and (not sid or cur.get("session_id") == sid)
+		if cur and not same_holder:
+			if (sid and cur.get("session_id") and cur["session_id"] != sid) or (cur.get("pid") and cur.get("pid") != me):
+				conflicts.append(f"{rp} (held by {cur.get('owner')} pid {cur.get('pid')})")
+	if conflicts:
+		sys.exit("file lock conflict: " + "; ".join(conflicts))
+	now_s = time.strftime("%Y-%m-%d %H:%M:%S")
+	for raw_p in paths:
+		rp = _norm_lock_path(raw_p)
+		rec = {"owner": owner, "pid": me, "since": now_s}
+		if sid:
+			rec["session_id"] = sid
+		locks[rp] = rec
+	write_file_locks(locks)
+	print(f"locked {len(paths)} file(s) for {owner}")
+
+
+def unlock_files(owner, paths=None, quiet=False):
+	locks = read_file_locks(prune=True)
+	if not locks:
+		if not quiet:
+			print("no file locks")
+		return
+	targets = {_norm_lock_path(p) for p in paths} if paths else None
+	removed = 0
+	for rp in list(locks.keys()):
+		if locks[rp].get("owner") == owner and (targets is None or rp in targets):
+			locks.pop(rp, None)
+			removed += 1
+	write_file_locks(locks)
+	if not quiet:
+		print(f"unlocked {removed} file(s) for {owner}")
+
+
+def file_locks_list():
+	locks = read_file_locks(prune=True)
+	if not locks:
+		print("no active file locks")
+		return
+	for rp, info in sorted(locks.items()):
+		print(f"{rp}  owner={info.get('owner')}  pid={info.get('pid')}  since={info.get('since')}")
+
+
+def post(sender, text, to=None):
 	os.makedirs(os.path.dirname(INBOX), exist_ok=True)
 	entry = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "from": sender, "pid": session_pid(), "text": text}
+	if to:
+		entry["to"] = to
 	with open(GUARD, "a+") as g:
 		lock_ex(g)
 		with open(INBOX, "a") as f:
 			f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 		n = sum(1 for _ in open(INBOX))
 	lock = live_lock()
-	print(f"posted #{n}; now SendMessage the same text to: {lock_label(lock) if lock else 'NONE'}")
+	target = to or (lock_label(lock) if lock else "NONE")
+	print(f"posted #{n}" + (f" (to {to})" if to else "") + f"; now message the same text to: {target}")
 	plugin_event("inbox_post", n=n, sender=sender, text=text, master=(lock or {}).get("name"), inbox_path=INBOX)	# 10.1.0
 	return n
 
 
-def inbox():
+def inbox(recipient=None):
 	posts, cur = read_inbox()
-	unread = posts[cur:]
+	unread = list(enumerate(posts[cur:], cur + 1))
+	if recipient:
+		unread = [(i, e) for i, e in unread if e.get("to") == recipient]
 	if not unread:
-		print(f"inbox empty ({len(posts)} handled)")
+		print(f"inbox empty ({len(posts)} handled)" + (f" for {recipient}" if recipient else ""))
 		return
-	for i, e in enumerate(unread, cur + 1):
-		print(f"#{i} {e['ts']} {e['from']}: {e['text']}")
+	for i, e in unread:
+		to_tag = f" [to {e['to']}]" if e.get("to") else ""
+		print(f"#{i} {e['ts']} {e['from']}{to_tag}: {e['text']}")
 	print(msg("inbox_act", n=len(posts)))
 
 
@@ -1812,7 +1929,10 @@ def hook():
 	blocked = _hook_builtin_reason(data)
 	if blocked:
 		return P.emit_pre_tool_result(proto, denied_reason=blocked)
-	return P.emit_pre_tool_result(proto, allow_reason=("plugin " + "; ".join(allow)) if allow else None)
+	default_dec = "allow"
+	if proto == "antigravity" and data.get("raw_tool_name") == "run_command" and CONFIG.get("antigravity_shell_default"):
+		default_dec = str(CONFIG["antigravity_shell_default"])
+	return P.emit_pre_tool_result(proto, allow_reason=("plugin " + "; ".join(allow)) if allow else None, default_decision=default_dec)
 
 
 def _hook_builtin_reason(data):
@@ -1821,6 +1941,17 @@ def _hook_builtin_reason(data):
 	reason = None
 	if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
 		path = inp.get("file_path", "") or inp.get("notebook_path", "")
+		if path:
+			rp = _norm_lock_path(path)
+			flocks = read_file_locks(prune=True)
+			fl = flocks.get(rp)
+			me_fl = session_pid()
+			hook_sid = str(data.get("session_id") or "")
+			if fl:
+				diff_sid = bool(fl.get("session_id") and hook_sid and fl["session_id"] != hook_sid)
+				diff_pid = bool(fl.get("pid") and me_fl and fl["pid"] != me_fl)
+				if diff_sid or diff_pid:
+					return f"BLOCKED (file lock): {rp} is claimed by {fl.get('owner')} (pid {fl.get('pid')}). Coordinate via master.py post or unlock-files."
 		if any(path.replace("\\", "/").endswith(p) for p in PROTECTED_FILES):	# Windows paths use backslashes
 			reason = f"{path} is written only by the master session"
 	elif tool == "Bash":
@@ -3472,16 +3603,47 @@ def t_status(n, text):
 	print(f"T{n}: {text}")
 
 
-def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=None):
-	"""outcome (10.2.0): done|failed|superseded|cancelled|duplicate (stored only when given; --superseded-by / --duplicate-of imply it)."""
+def _git_diff_numstat():
+	"""10.5.0: return (files, plus, minus) from git diff --numstat HEAD (fallback --cached), or None."""
+	for git_args in (["diff", "--numstat", "HEAD"], ["diff", "--numstat", "--cached"]):
+		try:
+			r = subprocess.run(["git", "-C", REPO] + git_args, capture_output=True, text=True, timeout=15)
+			if r.returncode != 0:
+				continue
+			files = plus = minus = 0
+			for line in r.stdout.splitlines():
+				parts = line.split("\t")
+				if len(parts) < 3:
+					continue
+				files += 1
+				if parts[0].isdigit():
+					plus += int(parts[0])
+				if parts[1].isdigit():
+					minus += int(parts[1])
+			if files:
+				return files, plus, minus
+		except Exception:
+			pass
+	return None
+
+
+def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=None, auto_size=False):
+	"""outcome (10.2.0): done|failed|superseded|cancelled|duplicate (stored only when given; --superseded-by / --duplicate-of imply it).
+	auto_size (10.5.0): when True, computes git diff --numstat (files/plus/minus) and records a size event."""
 	head, opn, done = t_load()
 	e = t_find(n, opn)
 	d = date or time.strftime("%Y-%m-%d")
 	outcome = outcome or ("superseded" if superseded_by else "duplicate" if duplicate_of else None)
 	if ledger_mode():
+		evs_to_add = []
+		if auto_size:
+			sz = _git_diff_numstat()
+			if sz:
+				evs_to_add.append({"kind": "t", "id": n, "event": "size", "files": sz[0], "plus": sz[1], "minus": sz[2], "date": d})
 		ev = {"kind": "t", "id": n, "event": "done", "date": d, "text": text}
 		ev.update({k: v for k, v in (("outcome", outcome), ("superseded_by", superseded_by), ("duplicate_of", duplicate_of)) if v})
-		ledger_append([ev])
+		evs_to_add.append(ev)
+		ledger_append(evs_to_add)
 	opn.remove(e)
 	e = re.sub(r"(?m)^- Status: .*$", f"- Status: done {d}", e).rstrip("\n") + f"\n- Result: {text}\n"
 	done.append(e)
@@ -4128,10 +4290,24 @@ def tooling_main(cmd, args):
 	elif cmd == "t-status" and len(args) >= 2:
 		t_status(int(args[0]), " ".join(args[1:]))
 	elif cmd == "t-done" and len(args) >= 2:
+		auto_size = "--auto-size" in args
+		args = [a for a in args if a != "--auto-size"]
 		date = _opt(args, "--date")
 		outcome, sup, dup = _opt(args, "--outcome"), _opt(args, "--superseded-by"), _opt(args, "--duplicate-of")	# 10.2.0
 		t_done(int(args[0]), " ".join(args[1:]), date, check_choice(outcome, T_OUTCOMES, "--outcome"),
-		       parse_tasks(sup)[0] if sup else None, parse_tasks(dup)[0] if dup else None)
+		       parse_tasks(sup)[0] if sup else None, parse_tasks(dup)[0] if dup else None, auto_size=auto_size)
+	elif cmd == "lock-files" and len(args) >= 2:
+		sid = _opt(args, "--session")
+		lock_files(args[0], args[1:], session_id=sid)
+	elif cmd == "unlock-files" and len(args) >= 1:
+		unlock_files(args[0], args[1:] or None)
+	elif cmd == "file-locks":
+		file_locks_list()
+	elif cmd == "dashboard":
+		dash = os.path.join(KIT_DIR, "dashboard.py")
+		sys.exit(subprocess.run([sys.executable, "-I", dash] + args,
+		                        env=dict(os.environ, SESSION_MASTER_PROJECT_DIR=PROJECT, CLAUDE_PROJECT_DIR=PROJECT,
+		                                 SESSION_MASTER_DIR=STATE, CLAUDE_MASTER_DIR=STATE)).returncode)
 	elif cmd == "t-tokens":	# 10.2.0: t-tokens N[,N] TOKENS [--seconds S] [--model M] [--agent A] [--kind K] [--note TEXT]
 		usage = "usage: master.py t-tokens N[,N] TOKENS [--seconds S] [--model M] [--agent A] [--kind K] [--note TEXT]"
 		try:
@@ -4233,7 +4409,9 @@ BUILTIN_COMMANDS = frozenset((
 	"handover-age", "agent-hook", "stop-hook", "version", "stats", "platform-check", "caffeine", "plugins", "help", "install", "migrate",
 	"prompt-hook", "post-hook", "session-hook", "event-hook",
 	# 10.2.0
-	"t-tokens", "t-set", "t-redo", "t-spend", "t-wait", "t-link", "t-size", "t-check", "q-cost", "q-rule", "report"))
+	"t-tokens", "t-set", "t-redo", "t-spend", "t-wait", "t-link", "t-size", "t-check", "q-cost", "q-rule", "report",
+	# 10.5.0
+	"lock-files", "unlock-files", "file-locks", "dashboard"))
 _PLUGIN_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _PLUGIN_EVENT_CUSTOM = re.compile(r"^plugin\.[A-Za-z][A-Za-z0-9_]*\.[a-z][a-z0-9_]*$")	# 10.1.0: api.emit / api.on custom events
 _EMIT_DEPTH = [0]
@@ -5421,9 +5599,14 @@ def main():
 			      + msg("elected"))
 			sys.exit(3)
 	elif cmd == "post" and len(args) >= 4 and args[1] == "--from":
-		if args[3].startswith("-"):	# 9.3.0: an unknown flag is a usage error, not the post text
-			sys.exit('usage: master.py post --from NAME "TEXT"  (unknown flag ' + args[3] + '; nothing posted)')
-		post(args[2], " ".join(args[3:]))
+		rest = list(args[3:])
+		to_target = None
+		if len(rest) >= 2 and rest[0] == "--to":
+			to_target = rest[1]
+			rest = rest[2:]
+		if not rest or rest[0].startswith("-"):	# 9.3.0: an unknown flag is a usage error, not the post text
+			sys.exit('usage: master.py post --from NAME [--to TARGET] "TEXT"  (unknown flag ' + (rest[0] if rest else "--to") + '; nothing posted)')
+		post(args[2], " ".join(rest), to=to_target)
 	elif cmd == "proc-add" and len(args) >= 5 and args[1] == "--from":
 		opts = {}
 		rest = args[5:]
@@ -5449,7 +5632,8 @@ def main():
 	elif cmd == "proc-wait":
 		proc_wait([int(a) for a in args[1:]])
 	elif cmd == "inbox":
-		inbox()
+		rec = args[args.index("--for") + 1] if "--for" in args and args.index("--for") + 1 < len(args) else None
+		inbox(recipient=rec)
 	elif cmd == "ack" and len(args) == 2:
 		ack(int(args[1]))
 	elif cmd == "am-i":

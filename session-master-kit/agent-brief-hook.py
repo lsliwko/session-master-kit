@@ -11,9 +11,12 @@ Fails open on bad input. Exit 2 = blocked (stderr goes back to the model).
 import importlib.util, json, os, sys
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
+_prev_bc = sys.dont_write_bytecode
+sys.dont_write_bytecode = True
 _pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers.py"))
 P = importlib.util.module_from_spec(_pspec)
 _pspec.loader.exec_module(P)
+sys.dont_write_bytecode = _prev_bc
 
 # 10.0.0: installed in <project>/session-master-kit/ -> the project is the folder above it
 PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (P.env_project_dir() or os.getcwd())

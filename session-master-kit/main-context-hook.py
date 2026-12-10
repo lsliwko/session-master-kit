@@ -16,9 +16,12 @@ Manual: main-context-hook.py --check TRANSCRIPT  -> "context Nk soft/hard -> ok|
 import importlib.util, json, os, sys
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
+_prev_bc = sys.dont_write_bytecode
+sys.dont_write_bytecode = True
 _pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers.py"))
 P = importlib.util.module_from_spec(_pspec)
 _pspec.loader.exec_module(P)
+sys.dont_write_bytecode = _prev_bc
 
 # 10.0.0: installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
 PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (P.env_project_dir() or os.getcwd())
@@ -43,17 +46,28 @@ def last_context(path, nbytes=524288):
 	return P.last_context_tokens(path, main_only=True, nbytes=nbytes)
 
 
-def level_of(ctx):
-	return 2 if ctx >= HARD else (1 if ctx >= SOFT else 0)
+def limits_for(path=None):
+	lim = P.resolve_provider_limits(CFG, path=path, defaults={"soft": 200000, "hard": 300000, "banner": BANNER})
+	soft = int(os.environ.get("MAIN_CONTEXT_SOFT") or lim.get("soft", SOFT))
+	hard = int(os.environ.get("MAIN_CONTEXT_HARD") or lim.get("hard", HARD))
+	banner = lim.get("banner", BANNER)
+	return soft, hard, banner
 
 
-def message(ctx):
-	lvl = level_of(ctx)
+def level_of(ctx, soft=None, hard=None):
+	soft = SOFT if soft is None else soft
+	hard = HARD if hard is None else hard
+	return 2 if ctx >= hard else (1 if ctx >= soft else 0)
+
+
+def message(ctx, path=None):
+	soft, hard, banner = limits_for(path)
+	lvl = level_of(ctx, soft, hard)
 	if lvl == 2:
 		return ("CONTEXT %dk >= %dk (main-context-hook): end EVERY output with the line `%s` and hand over now "
-		        "(nothing running, rules written down, handover rewritten)." % (ctx // 1000, HARD // 1000, BANNER))
+		        "(nothing running, rules written down, handover rewritten)." % (ctx // 1000, hard // 1000, banner))
 	if lvl == 1:
-		return "CONTEXT %dk (soft %dk, hard %dk): suggest a new session at the next natural break." % (ctx // 1000, SOFT // 1000, HARD // 1000)
+		return "CONTEXT %dk (soft %dk, hard %dk): suggest a new session at the next natural break." % (ctx // 1000, soft // 1000, hard // 1000)
 	return None
 
 
@@ -63,8 +77,9 @@ def check(path):
 	except Exception as ex:
 		print("cannot read %s: %s" % (path, ex))
 		return 3
-	lvl = level_of(ctx)
-	print("%s: context %dk, soft %dk, hard %dk -> %s" % (os.path.basename(path), ctx // 1000, SOFT // 1000, HARD // 1000, ("ok", "SOFT", "HARD")[lvl]))
+	soft, hard, _ = limits_for(path)
+	lvl = level_of(ctx, soft, hard)
+	print("%s: context %dk, soft %dk, hard %dk -> %s" % (os.path.basename(path), ctx // 1000, soft // 1000, hard // 1000, ("ok", "SOFT", "HARD")[lvl]))
 	return lvl
 
 
@@ -90,7 +105,7 @@ def main():
 	if not tp or not os.path.isfile(tp) or "subagents" in tp.replace("\\", "/").split("/")[:-1]:
 		P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", None)
 		return
-	msg = message(last_context(tp))
+	msg = message(last_context(tp), path=tp)
 	P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", msg)
 
 

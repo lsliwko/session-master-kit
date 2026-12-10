@@ -8,6 +8,8 @@ lost reports. This kit makes the newest session the **master** and turns older o
 arguments removed or changed, hook configuration the user must change, a migration step is needed); MINOR = new features, commands or hooks
 that are backward compatible (old state + settings keep working); PATCH = fixes and docs only. Earlier releases v1-v9 = 1.0.0-9.0.0.
 
+**10.5.0** adds token optimizations (`reread-guard-hook.py`, per-provider context thresholds), cross-provider orchestration (`post --to`/`inbox --for`, advisory `lock-files`/`unlock-files`/`file-locks`, `antigravity_shell_default`), efficiency & estimated USD reporting (`--by provider`), `t-done --auto-size`, and a zero-dependency live dashboard (`dashboard.py` / `master.py dashboard`). Backward compatible. See "10.5.0: token optimization, orchestration, dashboard".
+
 **10.4.0** adds native multi-provider support (**Claude Code**, **Gemini / Antigravity**, and **GPT / Codex**) via `session-master-kit/providers.py`: process/session detection (`claude`, `agy`, `gemini`, `codex`), multi-protocol hook I/O, multi-provider transcript parsing in `session-stats.py` and context hooks, and `model_tiers`. Backward compatible. See "10.4.0: multi-provider".
 
 **10.2.0** adds reporting: tokens, time and exact model per task (agents linked with `brief`/`agent-add --task`, `agent-done`
@@ -294,6 +296,13 @@ A plugin is a module with optional `version`, `requires` and a required `registe
 `brief_written`, `after_demo_queued`, `after_demo_done`, `stop`, `session_start`, `subagent_stop`, `pre_compact`, `notification`,
 `session_end`, custom `plugin.<plugin>.<event>`. Plugins never start agents. Signatures, payload fields, decision format, worked
 examples, a test template and troubleshooting: [PLUGINS.md](PLUGINS.md) (complete events table: section 4.3).
+
+## 10.5.0: token optimization, orchestration, dashboard
+MINOR, backward compatible:
+- **Duplicate-read guard (`reread-guard-hook.py`).** Opt-in `PostToolUse` hook (`reread_guard`: `{"enabled": true, "threshold": 3}`) that nudges agents toward `code-search.py` / `doc-search.py` after repeated unchanged reads of the same file.
+- **Per-provider context thresholds.** Optional `by_provider.{claude,gemini,gpt}` inside `main_context` and `context_cap`.
+- **Cross-provider mailbox & advisory file locks.** `master.py post --from A --to B "TEXT"` / `master.py inbox --for B`; `master.py lock-files JOB PATH...` / `unlock-files JOB` / `file-locks` (enforced by `master.py hook`, auto-released by `agent-done`). Optional `"antigravity_shell_default": "ask"` guards `run_command` without auto-allowing shell commands.
+- **Efficiency scorecard, USD & live dashboard.** `report` adds `efficiency: cache hit X%, re-reads N, est. spend $Y` and `--by provider` (configurable `pricing` table). `master.py dashboard [--port 8765] [--once] [--html FILE] [--json]` serves a zero-dependency live HTML/JSON tracker. `t-done N --auto-size` computes git diff size automatically.
 
 ## 10.4.0: multi-provider (Claude Code, Gemini / Antigravity, GPT / Codex)
 MINOR, backward compatible: existing Claude Code state, hooks, transcripts, and configs work unchanged.

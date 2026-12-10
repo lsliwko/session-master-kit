@@ -22,6 +22,23 @@ DEFAULT_MODEL_TIERS = {
 	"gpt": {"top": "gpt-5", "mid": "gpt-5-mini", "light": "gpt-5-nano", "deep": "o3"},
 }
 
+# Approximate USD per 1M tokens (input, cache_read, cache_creation, output). Override via config "pricing".
+DEFAULT_PRICING = {
+	"opus": (15.0, 1.5, 18.75, 75.0),
+	"sonnet": (3.0, 0.3, 3.75, 15.0),
+	"haiku": (0.8, 0.08, 1.0, 4.0),
+	"gemini-4": (2.5, 0.25, 2.5, 15.0),
+	"gemini-2.5-pro": (1.25, 0.31, 1.25, 10.0),
+	"gemini-2.5-flash": (0.15, 0.0375, 0.15, 0.6),
+	"flash-lite": (0.075, 0.019, 0.075, 0.3),
+	"flash": (0.3, 0.075, 0.3, 1.2),
+	"pro": (2.5, 0.25, 2.5, 15.0),
+	"gpt-5-mini": (0.25, 0.025, 0.25, 2.0),
+	"gpt-5-nano": (0.05, 0.005, 0.05, 0.4),
+	"gpt-5": (1.25, 0.125, 1.25, 10.0),
+	"o3": (2.0, 0.5, 2.0, 8.0),
+}
+
 # Canonical tool-name mapping across providers -> Claude-style canonical names used by hooks & activity rules
 _TOOL_ALIASES = {
 	# Antigravity (Gemini)
@@ -281,13 +298,14 @@ def normalize_hook_payload(data):
 	return proto, norm
 
 
-def emit_pre_tool_result(protocol, denied_reason=None, allow_reason=None):
+def emit_pre_tool_result(protocol, denied_reason=None, allow_reason=None, default_decision="allow"):
 	"""Write PreToolUse response in PROTOCOL's native format and return process exit code."""
 	if protocol == "antigravity":
 		if denied_reason:
 			print(json.dumps({"decision": "deny", "reason": denied_reason}))
 		else:
-			out = {"decision": "allow"}
+			decision = default_decision if default_decision in ("allow", "ask", "force_ask") else "allow"
+			out = {"decision": decision}
 			if allow_reason:
 				out["reason"] = allow_reason
 			print(json.dumps(out))
@@ -526,6 +544,62 @@ def detect_transcript_format(path):
 	except Exception:
 		pass
 	return "claude"
+
+
+def provider_of_transcript(path):
+	"""Map transcript file format to provider ('claude' | 'gemini' | 'gpt')."""
+	fmt = detect_transcript_format(path)
+	if fmt in ("antigravity", "gemini-cli"):
+		return "gemini"
+	if fmt == "codex":
+		return "gpt"
+	return "claude"
+
+
+def resolve_provider_limits(cfg, path=None, defaults=None):
+	"""Merge base CFG with CFG['by_provider'][provider] when present (10.5.0)."""
+	out = dict(defaults or {})
+	if isinstance(cfg, dict):
+		for k, v in cfg.items():
+			if k != "by_provider":
+				out[k] = v
+		bp = cfg.get("by_provider")
+		if isinstance(bp, dict):
+			prov = provider_of_transcript(path) if path else (env_provider_hint() or "claude")
+			sub = bp.get(prov)
+			if isinstance(sub, dict):
+				out.update(sub)
+	return out
+
+
+def estimate_usd(row, pricing_cfg=None):
+	"""Estimate USD spend for a session-stats ledger row using config 'pricing' or DEFAULT_PRICING (10.5.0)."""
+	if not isinstance(row, dict):
+		return 0.0
+	model = str(row.get("model") or "").lower()
+	rates = None
+	if isinstance(pricing_cfg, dict):
+		for k in sorted(pricing_cfg.keys(), key=len, reverse=True):
+			if k.lower() in model:
+				v = pricing_cfg[k]
+				if isinstance(v, dict):
+					rates = (float(v.get("input", 0)), float(v.get("cache_read", 0)),
+					         float(v.get("cache_creation", v.get("input", 0))), float(v.get("output", 0)))
+				elif isinstance(v, (list, tuple)) and len(v) >= 4:
+					rates = tuple(float(x) for x in v[:4])
+				break
+	if rates is None:
+		for k in sorted(DEFAULT_PRICING.keys(), key=len, reverse=True):
+			if k in model:
+				rates = DEFAULT_PRICING[k]
+				break
+	if rates is None:
+		return 0.0
+	r_in, r_cr, r_cc, r_out = rates
+	return ((float(row.get("input") or 0) * r_in
+	         + float(row.get("cache_read") or 0) * r_cr
+	         + float(row.get("cache_creation") or 0) * r_cc
+	         + float(row.get("output") or 0) * r_out) / 1_000_000.0)
 
 
 def _unquote_arg(v):

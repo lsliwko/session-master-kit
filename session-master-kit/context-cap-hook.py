@@ -25,9 +25,12 @@ PreToolUse log); the agent's own transcript is <projects dir>/<session_id>/subag
 import importlib.util, json, os, sys
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
+_prev_bc = sys.dont_write_bytecode
+sys.dont_write_bytecode = True
 _pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers.py"))
 P = importlib.util.module_from_spec(_pspec)
 _pspec.loader.exec_module(P)
+sys.dont_write_bytecode = _prev_bc
 
 # 10.0.0: installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
 PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (P.env_project_dir() or os.getcwd())
@@ -84,6 +87,13 @@ def last_context(path, nbytes=262144):
 	return P.last_context_tokens(path, main_only=False, nbytes=nbytes)
 
 
+def cap_for(path=None):
+	lim = P.resolve_provider_limits(CFG, path=path, defaults={"tokens": CAP, "strong_factor": FACTOR})
+	cap = int(os.environ.get("CONTEXT_CAP_TOKENS") or lim.get("tokens", CAP))
+	factor = float(lim.get("strong_factor", FACTOR))
+	return cap, factor
+
+
 def check(path):
 	"""9.6.0 dry run (no state written): --check TRANSCRIPT prints its last context and whether the hook would fire for it.
 	Exit 0 = would fire, 1 = would not (main-session transcript or under the cap), 2 = unreadable."""
@@ -94,11 +104,12 @@ def check(path):
 	except Exception as ex:
 		print("cannot read %s: %s" % (path, ex))
 		return 2
+	cap, factor = cap_for(path)
 	agent = "subagents" in os.path.abspath(path).replace("\\", "/").split("/")[:-1] or first.get("isSidechain") is True
-	level = 0 if ctx < CAP else (2 if ctx >= CAP * FACTOR else 1)
+	level = 0 if ctx < cap else (2 if ctx >= cap * factor else 1)
 	fire = agent and level > 0
 	print("%s: %s transcript, last context %dk tokens, cap %dk -> %s" % (os.path.basename(path), "sub-agent" if agent else "main-session",
-	      ctx // 1000, CAP // 1000, ("WOULD FIRE level %d (%s)" % (level, "finish now" if level == 1 else "STOP NOW")) if fire else "would not fire"))
+	      ctx // 1000, cap // 1000, ("WOULD FIRE level %d (%s)" % (level, "finish now" if level == 1 else "STOP NOW")) if fire else "would not fire"))
 	return 0 if fire else 1
 
 
@@ -118,10 +129,11 @@ def main():
 		P.emit_post_tool_noop(proto)
 		return
 	ctx = last_context(path)
-	if ctx < CAP:
+	cap, factor = cap_for(path)
+	if ctx < cap:
 		P.emit_post_tool_noop(proto)
 		return
-	level = 2 if ctx >= CAP * FACTOR else 1
+	level = 2 if ctx >= cap * factor else 1
 	sf = os.path.join(STATE, "context-cap.json")
 	try:
 		with open(sf, encoding="utf-8") as f:
@@ -141,10 +153,10 @@ def main():
 	if level == 1:
 		msg = ("CONTEXT CAP: your context is %dk tokens (cap %dk). Every further request re-reads all of it. Finish the step you are in, "
 		       "write what is done and what is left to your status file, end it with `STATUS: DONE` (or `STATUS: PARTIAL <what is left>`), "
-		       "and give your report now. A fresh agent continues from the status file." % (k, CAP // 1000))
+		       "and give your report now. A fresh agent continues from the status file." % (k, cap // 1000))
 	else:
 		msg = ("CONTEXT CAP EXCEEDED (%dk tokens, %.1fx the cap of %dk): STOP NOW. Do not start another step. Write the status file "
-		       "(done / left / next command), the last line `STATUS: PARTIAL <what is left>`, and report in the brief's format." % (k, ctx / CAP, CAP // 1000))
+		       "(done / left / next command), the last line `STATUS: PARTIAL <what is left>`, and report in the brief's format." % (k, ctx / cap, cap // 1000))
 	if proto == "antigravity":
 		print("{}")
 	else:
