@@ -126,7 +126,7 @@ def register(api):
 
 rc, out, err = run("plugins", "--check")
 ok(rc == 0 and "plugins --check: OK" in out, "all test plugins load (plugins --check)")
-ok("plugin API 10.1.0" in out, "plugin API version 10.1.0")
+ok("plugin API 10.2.0" in out, "plugin API version 10.2.0 (10.2.0 adds t_tokens)")
 ok("prompt: 1" in out and "post-tool: 1" in out and "session-start: 1" in out, "plugins lists prompt / post-tool / session-start callbacks")
 
 # ---- prompt-hook ----

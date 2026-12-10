@@ -130,7 +130,7 @@ Module-level metadata (all optional):
 | `api.state_path(name)` | - | any time | path `<state dir>/plugins/<plugin>/<basename of name>`; the folder is created |
 | `api.log(*parts)` | - | any time | appends a timestamped line to `<state dir>/plugins/<plugin>/plugin.log`; write errors are swallowed |
 
-Attributes: `api.name` (plugin name), `api.version` (plugin API version, `10.1.0`), `api.kit_version` (the kit `VERSION`), `api.project_dir`, `api.state_dir`, `api.platform` (`sys.platform`).
+Attributes: `api.name` (plugin name), `api.version` (plugin API version, `10.2.0`), `api.kit_version` (the kit `VERSION`), `api.project_dir`, `api.state_dir`, `api.platform` (`sys.platform`).
 
 `on_claim`, `on_status`, `brief_pitfalls`, `hook_check`, `on_prompt`, `on_session_start`, `on_post_tool` may be registered several times per plugin; all callbacks run, in registration order, plugins in name order. A callback that is not callable raises `TypeError` at registration (plugin `FAILED`).
 
@@ -142,8 +142,8 @@ Effect: **observe** = return value ignored; **context** = returned text is added
 
 | Event / callback | When it fires | Payload fields (`*_path` = file path, `*_size` added) | Effect | Since | Example use |
 |---|---|---|---|---|---|
-| `agent_add` | `agent-add`, `brief` (registration), `agent-hook` | `agent`, `owner`, `what`, `status` (as given), `agent_id`, `replaced`, `status_path` | observe | 9.10.0 (`status_path` 10.1.0) | start a keep-awake process |
-| `agent_done` | `agent-done` | `agent`, `tokens`, `model`, `kind`, `ledger_path` (token ledger) | observe | 9.10.0 (`ledger_path` 10.1.0) | add a line to the agent's status file |
+| `agent_add` | `agent-add`, `brief` (registration), `agent-hook` | `agent`, `owner`, `what`, `status` (as given), `agent_id`, `replaced`, `status_path`; `tasks` (task numbers) only when linked | observe | 9.10.0 (`status_path` 10.1.0, `tasks` 10.2.0) | start a keep-awake process |
+| `agent_done` | `agent-done` | `agent`, `tokens`, `model`, `kind`, `ledger_path` (token ledger); `tasks` only when linked | observe | 9.10.0 (`ledger_path` 10.1.0, `tasks` 10.2.0) | add a line to the agent's status file |
 | `proc_add` | `proc-add`, `api.spawn` | `pid`, `owner`, `what`, `log`, `status`, `log_path`, `status_path` | observe | 9.10.0 (paths 10.1.0) | keep-awake while long jobs run |
 | `proc_end` | `proc-wait` (a process ended, an agent stopped running or its status file says DONE) | `kind` (`proc` or `agent`), `pid`, `agent`, `owner`, `what`, `state`, `status`, `log` or `final`, `status_path`, `log_path` | observe | 9.10.0 (paths 10.1.0) | notify the user, tail the log |
 | `q_add` | `q-add`, `api.ask` | `id`, `title`, `board`, `where`, `asked`, `text`, `default`, `supersedes`, `questions_path`, `ledger_path` (ledger mode) | observe | 9.10.0 (paths 10.1.0) | mirror questions to a chat channel |
@@ -151,6 +151,8 @@ Effect: **observe** = return value ignored; **context** = returned text is added
 | `q_answer` | `q-answer` | `id`, `title`, `date`, `text`, `questions_path`, `ledger_path` | observe | 9.10.0 (paths 10.1.0) | apply a config change chosen by the answer |
 | `t_add` | `t-add`, `api.task` | `id`, `title`, `source`, `added`, `text`, `tasks_path`, `ledger_path` | observe | 9.10.0 (paths 10.1.0) | mirror tasks to an issue tracker |
 | `t_done` | `t-done` | `id`, `title`, `date`, `text`, `tasks_path`, `ledger_path` | observe | 9.10.0 (paths 10.1.0) | release-note line |
+| `t_tokens` | `agent-done` of an agent linked to tasks, `t-tokens` (one event per task) | `id`, `title`, `tokens`, `seconds` (this share, None when unknown), `total`, `total_seconds` (task totals so far), `agents` (distinct agents on the task), `split` (tasks sharing the count), `agent`, `model`, `model_id`, `kind`, `note`, `tasks_path`, `ledger_path` | observe | 10.2.0 | budget warning when a task passes a limit |
+| `ledger_event` | `t-set`, `t-redo`, `t-spend`, `t-wait`, `t-link`, `t-size`, `t-check`, `q-cost`, `q-rule`, the size flags of `agent-done` | `kind` (`t`/`q`), `id`, `type` (ledger event name: `set`, `rework`, `spend`, `wait`, `link`, `size`, `check`, `cost`, `rule`), `fields` (JSON of the event fields), `tasks_path` or `questions_path`, `ledger_path` | observe | 10.2.0 | spend alarm, mirror checks to CI |
 | `handover_check` | `claim`, `procs`, `handover-age` | `file`, `handover_path`, `minutes`, `tracked`, `untracked`, `stale` | observe | 9.10.0 (`handover_path` 10.1.0) | warn when the handover is stale |
 | `master_claim` | `claim` (after the lock is written) | `name`, `pid`, `previous_master`, `older_sessions` (names), `lock_path`, `inbox_path` | observe | 10.1.0 | log master changes, notify |
 | `inbox_post` | `post`, `api.post` | `n`, `sender`, `text`, `master`, `inbox_path` | observe | 10.1.0 | desktop notification for a new post |
@@ -230,7 +232,7 @@ api.on_status(lambda: None)                                        # None or "" 
 
 ### 4.9 API versioning and requires
 
-The plugin API version is `api.version` (currently `10.1.0`; a plugin that uses a 10.1.0 call declares `requires = ">=10.1"`) and follows the kit versioning: MINOR releases only add to the API, a MAJOR release may change it (the CHANGELOG lists what to adapt). `requires` is a comma-separated list of clauses with the operators `>=`, `>`, `<=`, `<`, `==`, `!=` and a version of one to three numbers; a bare version means `>=`. A malformed clause makes the plugin `FAILED` (`bad requires clause`). Declare the lowest API version your plugin needs, e.g. `requires = ">=9.10"`.
+The plugin API version is `api.version` (currently `10.2.0`; a plugin that uses a 10.1.0 call declares `requires = ">=10.1"`, one that subscribes to `t_tokens` `requires = ">=10.2"`) and follows the kit versioning: MINOR releases only add to the API, a MAJOR release may change it (the CHANGELOG lists what to adapt). `requires` is a comma-separated list of clauses with the operators `>=`, `>`, `<=`, `<`, `==`, `!=` and a version of one to three numbers; a bare version means `>=`. A malformed clause makes the plugin `FAILED` (`bad requires clause`). Declare the lowest API version your plugin needs, e.g. `requires = ">=9.10"`.
 
 ## 5. Worked examples
 

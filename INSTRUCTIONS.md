@@ -1,4 +1,4 @@
-# Session-master kit 10.1.0: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
+# Session-master kit 10.2.0: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
 
 **Why:** long sessions get expensive. Start a NEW session whenever context gets big (~200k tokens), but leave the old one open until its
 background agents finish. Without rules, two sessions then act at once: duplicated work, clashing builds, two rewrites of the handover,
@@ -7,6 +7,11 @@ lost reports. This kit makes the newest session the **master** and turns older o
 **Version numbers (from 9.1.0; file `VERSION`, `master.py version`):** MAJOR.MINOR.PATCH. MAJOR = breaking (state file format, commands or
 arguments removed or changed, hook configuration the user must change, a migration step is needed); MINOR = new features, commands or hooks
 that are backward compatible (old state + settings keep working); PATCH = fixes and docs only. Earlier releases v1-v9 = 1.0.0-9.0.0.
+
+**10.2.0** adds reporting: tokens, time and exact model per task (agents linked with `brief`/`agent-add --task`, `agent-done`
+events, `t-tokens`), more task and question fields in the ledger (category, outcome, rework, spend, waits, links, size, checks;
+question provenance, answer type, cost, rules; UTC offset, kit version and batch id on every new event) and `master.py report`
+(what consumes tokens, time and spend). Backward compatible. See "10.2.0: tokens per task, ledger fields, report".
 
 **10.1.0** adds plugin hooks (`prompt-hook` UserPromptSubmit context, `session-hook` SessionStart context, `post-hook` PostToolUse,
 `event-hook` SubagentStop/PreCompact/Notification/SessionEnd), new plugin events, `*_path` payload fields, plugin actions and storage
@@ -104,7 +109,7 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
 | `inbox` / `ack N` | master | unread posts / mark handled up to N |
 | `proc-add --from NAME PID "what" [--log F] [--status F]` | anyone | register a long-running process (PID + start time, so reused PIDs are detected) |
 | `agent-add --from NAME AGENT "what" --status F` / `agent-done AGENT` | anyone | register / finish a sub-agent |
-| `agent-done AGENT --tokens N --model M --kind K` / `tokens [--days D]` | master | 3.0.0 token ledger (`token-ledger.jsonl` in the state dir): per kind/model totals and the biggest agents |
+| `agent-done AGENT --tokens N --model M --kind K` / `tokens [--days D]` | master | 3.0.0 token ledger (`token-ledger.jsonl` in the state dir): per kind/model totals and the biggest agents; 10.2.0: `agent-add`/`brief`/`agent-done --task N[,N]` + per-task section |
 | `procs [--all]` | master | RUNNING / DONE / ORPHANED (owner session died first) / QUIET (status file > 1 h old), log tails |
 | `proc-wait [PID ...]` | master | blocks until a registered process ends or an agent's session dies; run it with Bash `run_in_background` and `timeout` 7200000 (the default background limit is 30 min) so the harness wakes the master; start it again after any other exit (9.9.0) |
 | `after-demo [--pid N] [--from NAME] "COMMAND"` | master | queue a command that runs when the open demo (a process matching the config `tooling.busy` rules) is gone for 2 polls, or when PID N ends; queue order kept; ONE detached watcher (registered with `proc-add`, no time limit, ends when the queue is empty; log `after-demo.log` in the state dir). Matching is done in Python on parsed `ps` output, never with a `pgrep -f` pattern inside a shell command line (the waiting shell matches itself: deadlock) |
@@ -119,6 +124,9 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
 | `q-history N`, `t-history N`, `q-reopen N`, `t-reopen N`, `ledger-stats`, `ledger-import` (9.9.0) | master | ledger commands, see "9.9.0" |
 | `t-add --title T [--source S] "TASK"` (8.0.0) | master | new numbered task `T<n>` in the tasks file (`tooling.tasks_file`, default `docs/open-tasks.md`; env `MASTER_TASKS_FILE`) |
 | `t-list [--all] [--full]` / `t-status N "doing: ..."` / `t-done N "RESULT" [--date D]` (8.0.0) | master | open tasks with status; update status; close (moves to `## Done` with the result) |
+| `t-tokens N[,N] TOKENS [--seconds S] [--model ID] [--agent A] [--kind K] [--note TEXT]` (10.2.0) | master | tokens + time spent on a task (manual entry); `brief`/`agent-add --task N[,N]` link an agent, `agent-done` then records its tokens and time; see "10.2.0" |
+| `t-set`, `t-redo`, `t-spend`, `t-wait`, `t-link`, `t-size`, `t-check`, `q-cost`, `q-rule` (10.2.0) | master | ledger fields of a task / question; see "10.2.0" |
+| `report [--days D] [--by SECTION] [--metric tokens\|time\|usd] [--top N] [--md]` (10.2.0) | anyone | what consumes tokens, time and spend; see "10.2.0" |
 | `version` / `stats [show\|record\|summary\|brief\|agent-tokens AGENT]` (9.1.0) | anyone | kit version / token statistics, see "9.1.0: fewer tokens" |
 | `hook` | settings.json | blocks non-masters from writing protected files and from master-only commands; fails open when no master is alive; 9.10.0: plus plugin `hook_check` decisions |
 | `prompt-hook` / `session-hook` / `post-hook` / `event-hook` (10.1.0) | settings.json | plugin hooks: UserPromptSubmit and SessionStart context from plugins, PostToolUse observers, SubagentStop/PreCompact/Notification/SessionEnd events (`settings.plugin-hooks.example.json`). All fail open, exit 0 |
@@ -389,6 +397,48 @@ Upgrade from 9.9.x: copy `tools/session-master/` (both `VERSION` files); nothing
   - `docs/ledger.jsonl` is in the default `protected_files` (master-only writes).
 - Upgrade from 9.8.x: copy `master.py`, `context-cap-hook.py`, `session-master-kit/templates/brief-template.md`, both `VERSION` files and the example config.
   Nothing is required; run `ledger-import` to move an existing questions/tasks file to the ledger.
+
+## 10.2.0: tokens per task, ledger fields, report
+- **Event.** Tokens and time spent on a task are `tokens` events of kind `t` in the ledger: `{"kind": "t", "id": N, "event": "tokens",
+  "tokens"?, "seconds"?, "date", "agent"?, "model"?, "model_id"?, "agent_kind"?, "note"?, "total"?, "total_seconds"?, "split"?}`. The
+  token ledger (`token-ledger.jsonl`, per agent) stays as it is; its rows get `tasks`, `seconds`, `model_id` when known.
+- **Every new event** has `ts` with the UTC offset and `kit` (kit version); new items have `batch` (same session within 20 s = same id;
+  `--batch ID` on `q-add`/`t-add`). Not shown in views.
+- **Link an agent to tasks** when it starts: `master.py brief JOB --task 3` or `agent-add --from NAME AGENT "WHAT" --status FILE --task 3,5`
+  (stored in the agent registry; a later registration of the same agent, e.g. by the Agent-tool hook, keeps the link).
+- **Record when it finishes:** `master.py agent-done AGENT --tokens N --model ID --kind K [--seconds S | --duration-ms MS]` (without
+  `--tokens`: taken from the stats ledger; without a time: registration -> done of the registry entry; a model alias is resolved to the
+  exact id from the stats ledger when possible). `--task N[,N]` wins over the registry link. Every linked task gets a `tokens` event;
+  one count over K tasks is split evenly (integer shares, remainder to the first task), so task totals add up to agent totals. Unknown
+  task numbers are skipped with a warning. `--files F --plus P --minus M --assets A` write a `size` event on the first linked task.
+- **Manual entries:** `master.py t-tokens N[,N] TOKENS [--seconds S] [--model ID] [--agent A] [--kind K] [--note TEXT]`. TOKENS: `1200`,
+  `1,200`, `340k`, `1.2M`; S: seconds or `45s`, `30m`, `1.5h`, `2h10m`, `1d4h`. An unknown task is refused.
+- **Task fields:** `t-add --category C`, `t-set N --category C` (list: config `task_categories`, default art, board, code, ui, story,
+  voice, video, kit, test, docs, ops); `t-done N "RESULT" --outcome done|failed|superseded|cancelled|duplicate [--superseded-by N]
+  [--duplicate-of N]`; rework `t-reopen N --reason markup|taste|bug|misread|other [--note T]` or `t-redo N --reason R` (task stays as it
+  is); `t-spend N --usd X [--provider P] [--requests R] [--redos K]`; author waits `t-wait N start|end [--reason question|demo|review|other]`
+  (automatic for `q-add --blocks N` until `q-answer`); `t-link N [--q N[,N]] [--demo ID] [--review PATH]`; `t-size N [--files F] [--plus P]
+  [--minus M] [--assets A]`; `t-check N [--run R] [--passed P] [--failed F] [--recheck yes|no]`.
+- **Question fields:** `q-add ... [--task N] [--agent JOB] [--session NAME] [--model ID] [--source chat|demo|review|agent-report]
+  [--category taste|story|technical|rules|spend|release] [--blocks N[,N]]` (session from the master lock, model from env `MASTER_MODEL` /
+  config `master_model` when not given; `asked_at` recorded); `q-asked N [--reason TEXT]`; `q-answer` records `answered_at` and the
+  `answer_type` (default-ok / option / free-text, `--type` overrides); `q-cost N [--tokens T] [--usd X]`; `q-rule N --doc PATH`.
+- **Where it shows:** only for items with data, after the Status line: `- Tokens: 1.2M, agent time: 2h10m (3 agents, 1 manual), open 1d4h;
+  models: ...` (open tasks: `open since DATE`), `- Ledger: ...` (task and question fields), `- Created: ...` (questions with explicit
+  provenance flags). `t-list` / `t-list --all` (`| tokens: ...`), `t-list --full`, `q-list --full`, `t-history N` (totals + open time),
+  `q-history N` (`created:` line), `ledger-stats` (tokens per task, unlinked agents), `tokens [--days D]` (`by task:`). Items without
+  data look exactly as before.
+- **Report:** `master.py report [--days D] [--by task|category|kind|model|kit|activity|tool|file|questions] [--metric tokens|time|usd]
+  [--top N] [--md]`: overview, rates (rework, default-OK answers, author wait vs agent time) and ranked tables with share and trend vs
+  the previous D days. Activities come from `session-stats.py` (tool calls classified by rules; config `"report": {"activities": [...],
+  "activities_add": [...]}`, a rule = `{"name", "tools"?, "tools_match"?, "match"?}`); agent kinds map to task categories (config
+  `kind_categories`, `kind_aliases`). `--md` writes a markdown file into config `report_dir` (default `<state dir>/reports`).
+- **Master-only:** all new writes are blocked in other sessions like every `t-`/`q-` write. `agent-done` there still marks the agent
+  done, writes no task event and prints the `t-tokens ...` line to post to the master. Legacy mode (markdown, no ledger): run
+  `ledger-import` first. `report` reads only.
+- **Plugins:** events `t_tokens` and `ledger_event` (fields in PLUGINS.md); `agent_add` / `agent_done` payloads carry `tasks` when linked.
+  Plugin API 10.2.0 (`requires = ">=10.2"` for the new events).
+- Upgrade from 10.1.x: `master.py install PROJECT` from the kit checkout. Nothing else is required.
 
 ## 9.8.0: feedback ledger, usage errors, context cap off
 - **Feedback ledger.** Copy `session-master-kit/feedback-ledger.py`; add the second Stop hook entry from `settings.hooks.example.json`

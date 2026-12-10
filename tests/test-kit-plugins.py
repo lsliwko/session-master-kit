@@ -153,7 +153,7 @@ ok(not os.path.exists(os.path.join(PD, "__pycache__")), "no __pycache__ written 
 rc, out, err = run("first-cmd", "x", "y")
 ok(rc == 0 and "first-cmd args=x,y" in out, "plugin command runs with its arguments")
 ok('config={"k": "v"}' in out and 'other={"s": 1}' in out, "api.config(): own section and a named section")
-ok("api=10.1.0" in out, "api.version is the plugin API version (10.1.0)")
+ok("api=10.2.0" in out, "api.version is the plugin API version (10.2.0)")
 rc, out, err = run("first-cmd", "fail")
 ok(rc == 3, "plugin command return value is the exit code")
 rc, out, err = run("c-cmd")

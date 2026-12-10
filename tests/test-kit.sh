@@ -13,7 +13,7 @@ fi
 export CLAUDE_SESSION_PID=$$ CLAUDE_PROJECT_DIR="$P" CLAUDE_MASTER_DIR="$T/state" MASTER_NO_CAFFEINE=1 MASTER_QUESTIONS_FILE="$T/q.md"
 M() { python3 -I "$P/session-master-kit/master.py" "$@"; }
 fail=0; ok() { if [ "$1" = 0 ]; then echo "PASS $2"; else echo "FAIL $2"; fail=1; fi; }
-cmp -s "$P/VERSION" "$P/session-master-kit/VERSION" && [ "$(M version 2>&1 | grep -o '[0-9]*\.[0-9]*\.[0-9]*' | head -1)" = "$(tr -d ' \r\n' <"$P/VERSION")" ]; ok $? "VERSION files equal and master.py version matches (10.1.0)"
+cmp -s "$P/VERSION" "$P/session-master-kit/VERSION" && [ "$(M version 2>&1 | grep -o '[0-9]*\.[0-9]*\.[0-9]*' | head -1)" = "$(tr -d ' \r\n' <"$P/VERSION")" ]; ok $? "VERSION files equal and master.py version matches (10.2.0)"
 M --help 2>&1 | grep -q "status-all"; ok $? "usage lists v7 commands"
 M --help 2>&1 | grep -q "t-add"; ok $? "usage lists v8 t-add"
 python3 -I -c "import json,sys; json.load(open(sys.argv[1]))" "$P/settings.hooks.example.json"; ok $? "settings example is valid JSON"
@@ -135,6 +135,9 @@ python3 "$HERE/test-kit-10.py" "$P" >"$T/k10.txt" 2>&1; ok $? "10.0.0 (install i
 grep -v "^PASS" "$T/k10.txt"
 python3 "$HERE/test-kit-1010.py" "$P" >"$T/k1010.txt" 2>&1; ok $? "10.1.0 (plugin hooks prompt-hook/post-hook/session-hook/event-hook, new kit events, *_path payload fields + 4 KB cap, api.emit, api.sqlite, api.post/ask/task/spawn/after_demo/lock/notify; test-kit-1010.py)"
 grep -v "^PASS" "$T/k1010.txt"
+python3 "$HERE/test-kit-1020.py" "$P" >"$T/k1020.txt" 2>&1; ok $? "10.2.0 (tokens/time/model per task, task + question ledger fields, ts offset/kit/batch, views only when present, report, session-stats activities, master-only; test-kit-1020.py)"
+grep -v "^PASS" "$T/k1020.txt"
+grep -q "^## 10.2.0" "$P/CHANGELOG.md" && grep -q "^## 10.2.0: tokens per task" "$P/INSTRUCTIONS.md" && grep -q "t-tokens" "$P/README.md" && grep -q '`t_tokens`' "$P/PLUGINS.md"; ok $? "CHANGELOG/INSTRUCTIONS/README/PLUGINS document 10.2.0 (tokens per task)"
 grep -q "^## 13. Data in events" "$P/PLUGINS.md" && grep -q "plugins never start agents" "$P/PLUGINS.md" && grep -q "prompt-hook" "$P/INSTRUCTIONS.md" && grep -q "^## 10.1.0" "$P/CHANGELOG.md"; ok $? "PLUGINS/INSTRUCTIONS/CHANGELOG document 10.1.0 (data in events, no agents from plugins, plugin hooks)"
 grep -q "master.py install" "$P/README.md" && grep -q "master.py migrate" "$P/README.md" && grep -q "^## 10.0.0" "$P/INSTRUCTIONS.md" && grep -q "master.py migrate" "$P/INSTRUCTIONS.md" && grep -q "session-master-kit/master.py" "$P/PLUGINS.md"; ok $? "README/INSTRUCTIONS/PLUGINS: install + migrate documented, 10.0.0 section (10.0.0)"
 grep -q "session-master-kit/plugins/" "$P/README.md" && grep -q "plugins --check" "$P/README.md" && grep -q "INSTRUCTIONS.md#plugins" "$P/README.md"; ok $? "README: plugins folder path, plugins --check, link to the INSTRUCTIONS section (9.10.0)"

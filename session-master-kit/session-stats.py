@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Token + tool statistics of Claude Code sessions and their sub-agents, read from the transcripts (session-master kit 9.1.0).
+"""Token + tool statistics of Claude Code sessions and their sub-agents, read from the transcripts (session-master kit 9.1.0;
+10.2.0: per-row "activities" (tool calls classified by DEFAULT_ACTIVITIES / config "report"), "targets" (top 15 tool+target by cost
+weight), "fresh" tokens and seconds per tool call (tool_use -> tool_result); read by `master.py report`).
 
 Usage (project root; normally through `master.py stats`):
   session-stats.py brief                       record the newest session + its sub-agents and print 3 summary lines
@@ -51,7 +53,72 @@ def _state_dir_config(project):
 	return os.path.join(project, os.path.expanduser(v)) if v else None
 
 
+def _config(project):
+	"""Merged config (.claude/session-master.json, then session-master-kit/session-master.json; later keys win)."""
+	cfg = {}
+	for p in (os.path.join(project, ".claude", "session-master.json"), os.path.join(KIT_DIR, "session-master.json")):
+		try:
+			with open(p, encoding="utf-8") as f:
+				d = json.load(f)
+			if isinstance(d, dict):
+				cfg.update(d)
+		except Exception:
+			pass
+	return cfg
+
+
+# 10.2.0: activity of a tool call = the first rule that matches (tools: tool names; tools_match: regex on the tool name; match: regex on
+# the call summary = file path / command / pattern, case-insensitive). Config "report": {"activities": [...]} replaces these rules,
+# "activities_add": [...] puts rules in front of them. No rule matches -> "other".
+DEFAULT_ACTIVITIES = [
+	{"name": "agent spawning", "tools": ["Agent", "Task", "SendMessage", "TaskStop"]},
+	{"name": "waiting/monitoring", "tools": ["Monitor", "TaskOutput", "BashOutput", "KillShell"]},
+	{"name": "waiting/monitoring", "tools": ["Bash"], "match": r"\b(sleep|proc-wait|wait|watch|pgrep|tail\s+-f|status-all|procs|ps)\b"},
+	{"name": "compile/test runs", "tools": ["Bash"], "match": r"\b(compile|javac|gradle|gradlew|mvn|ant|make|cmake|pytest|unittest|junit|"
+	                                                           r"tests?|build|tsc|cargo|npm\s+(run|test|ci)|yarn|go\s+(build|test))\b"},
+	{"name": "image work", "match": r"\.(png|jpe?g|gif|webp|bmp|tiff?)\b|screenshot|\b(sips|magick|convert|ffmpeg|img)\b"},
+	{"name": "image work", "tools_match": r"screenshot|image"},
+	{"name": "editing", "tools": ["Edit", "Write", "MultiEdit", "NotebookEdit"]},
+	{"name": "reading docs", "tools": ["Read", "Grep", "Glob", "Bash"], "match": r"\.(md|txt|rst|adoc|html?)\b|doc-search"},
+	{"name": "reading code", "tools": ["Read"], "match": r"\.(java|kt|scala|py|js|mjs|ts|tsx|jsx|go|rs|c|cc|cpp|h|hpp|cs|swift|m|rb|php|sh|"
+	                                                     r"xml|json|ya?ml|toml|gradle|properties|sql)\b"},
+	{"name": "searching", "tools": ["Grep", "Glob", "ToolSearch"]},
+	{"name": "searching", "tools": ["Bash"], "match": r"^\s*(grep|rg|find|ls|fd|ag)\b|code-search"},
+	{"name": "web", "tools": ["WebFetch", "WebSearch"]},
+	{"name": "reading other", "tools": ["Read"]},
+	{"name": "shell other", "tools": ["Bash"]},
+]
+
+
+def activity_rules(cfg):
+	rep = cfg.get("report") if isinstance(cfg.get("report"), dict) else {}
+	rules = list(rep.get("activities_add") or []) + list(rep.get("activities") or DEFAULT_ACTIVITIES)
+	out = []
+	for r in rules:	# a rule with a bad regex or no condition is skipped
+		try:
+			if not isinstance(r, dict) or not r.get("name") or not (r.get("tools") or r.get("tools_match") or r.get("match")):
+				continue
+			out.append((r["name"], set(r.get("tools") or []), re.compile(r["tools_match"], re.I) if r.get("tools_match") else None,
+			            re.compile(r["match"], re.I) if r.get("match") else None))
+		except (re.error, TypeError):
+			continue
+	return out
+
+
+def classify(tool, summary, rules=None):
+	for name, tools, tm, m in (ACTIVITY_RULES if rules is None else rules):
+		if tools and tool not in tools:
+			continue
+		if tm and not tm.search(tool or ""):
+			continue
+		if m and not m.search(summary or ""):
+			continue
+		return name
+	return "other"
+
+
 CWD = find_project()
+ACTIVITY_RULES = activity_rules(_config(CWD))
 PROJ = os.environ.get("CLAUDE_TRANSCRIPTS_DIR") or os.path.join(
 	os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects", re.sub(r"[^A-Za-z0-9]", "-", CWD))
 STATE = os.environ.get("CLAUDE_MASTER_DIR") or _state_dir_config(CWD) or os.path.expanduser("~/.cache/claude-master/" + os.path.basename(CWD))
@@ -84,12 +151,25 @@ def result_len(content):
 	return n
 
 
+def _ts(s):
+	"""Transcript timestamp (ISO, UTC 'Z' or offset) -> epoch seconds, else None."""
+	if not s:
+		return None
+	try:
+		import calendar
+		base = calendar.timegm(time.strptime(str(s)[:19], "%Y-%m-%dT%H:%M:%S"))
+		frac = re.match(r"^\.(\d+)", str(s)[19:])
+		return base + (float("0." + frac.group(1)) if frac else 0.0)
+	except Exception:
+		return None
+
+
 def analyse(path, kind):
 	seen_ids, usage = set(), Counter()
 	peak = last = first = 0
 	model, t0, t1 = "", None, None
 	tools = {}  # tool_use id -> (name, summary, request index)
-	per_tool = defaultdict(lambda: [0, 0, 0])  # calls, result chars, cost weight
+	per_tool = defaultdict(lambda: [0, 0, 0, 0])  # calls, result chars, cost weight, seconds (10.2.0: tool_use -> tool_result)
 	big, reads = [], Counter()
 	req_index = 0
 	results = []  # (request index at result, chars, name, summary)
@@ -120,7 +200,7 @@ def analyse(path, kind):
 				model = m.get("model") or model
 			for c in m.get("content") or []:
 				if isinstance(c, dict) and c.get("type") == "tool_use":
-					tools[c.get("id")] = (c.get("name"), short(c.get("input"), c.get("name")), req_index)
+					tools[c.get("id")] = (c.get("name"), short(c.get("input"), c.get("name")), req_index, _ts(ts))
 					if c.get("name") == "Read":
 						reads[short(c.get("input"), "Read")] += 1
 					if c.get("name") == "Agent":
@@ -128,15 +208,25 @@ def analyse(path, kind):
 		elif r.get("type") == "user" and isinstance(m.get("content"), list):
 			for c in m["content"]:
 				if isinstance(c, dict) and c.get("type") == "tool_result":
-					name, summ, _ = tools.get(c.get("tool_use_id"), ("?", "", 0))
+					name, summ, _, t_use = tools.get(c.get("tool_use_id"), ("?", "", 0, None))
 					n = result_len(c.get("content"))
-					results.append((req_index, n, name, summ))
-	for (ri, n, name, summ) in results:
+					t_res = _ts(ts)
+					sec = max(t_res - t_use, 0) if t_use is not None and t_res is not None else 0
+					results.append((req_index, n, name, summ, sec))
+	acts = defaultdict(lambda: [0, 0, 0, 0])	# 10.2.0: per activity: calls, result chars, cost weight, seconds
+	targets = defaultdict(lambda: [0, 0, 0, 0])	# 10.2.0: per (tool, target)
+	for (ri, n, name, summ, sec) in results:
 		later = max(req_index - ri, 1)
 		pt = per_tool[name]
 		pt[0] += 1
 		pt[1] += n
 		pt[2] += (n // 4) * later
+		pt[3] += sec
+		for agg in (acts[classify(name, summ)], targets[(name, summ)]):
+			agg[0] += 1
+			agg[1] += n
+			agg[2] += (n // 4) * later
+			agg[3] += sec
 		big.append((n // 4, later, name, summ))
 	big.sort(reverse=True)
 	dur = 0
@@ -151,7 +241,11 @@ def analyse(path, kind):
 		"requests": req_index, "input": usage["input_tokens"], "cache_read": usage["cache_read_input_tokens"],
 		"cache_creation": usage["cache_creation_input_tokens"], "output": usage["output_tokens"], "total_in": total_in,
 		"peak_context": peak, "last_context": last, "base_context": first, "brief_chars": brief_chars,
-		"tools": {k: {"calls": v[0], "result_tokens": v[1] // 4, "cost_weight": v[2]} for k, v in per_tool.items()},
+		"tools": {k: {"calls": v[0], "result_tokens": v[1] // 4, "cost_weight": v[2], "seconds": v[3]} for k, v in per_tool.items()},
+		"activities": {k: {"calls": v[0], "result_tokens": v[1] // 4, "cost_weight": v[2], "seconds": v[3]} for k, v in acts.items()},
+		"targets": [{"tool": k[0], "what": k[1], "calls": v[0], "result_tokens": v[1] // 4, "cost_weight": v[2], "seconds": v[3]}
+		            for k, v in sorted(targets.items(), key=lambda kv: -kv[1][2])[:15]],
+		"fresh": usage["input_tokens"] + usage["cache_creation_input_tokens"] + usage["output_tokens"],
 		"biggest": [{"tokens": b[0], "later_requests": b[1], "tool": b[2], "what": b[3]} for b in big[:8]],
 		"reread": {k: v for k, v in reads.items() if v > 1},
 	}
