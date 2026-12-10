@@ -1,0 +1,40 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [
+          { "type": "command", "command": "python -I \"$CLAUDE_PROJECT_DIR/session-master-kit/master.py\" prompt-hook", "timeout": 10 }
+        ] }
+    ],
+    "PostToolUse": [
+      { "matcher": "Edit|Write|MultiEdit|Bash",
+        "hooks": [
+          { "type": "command", "command": "python -I \"$CLAUDE_PROJECT_DIR/session-master-kit/master.py\" post-hook", "timeout": 10 }
+        ] }
+    ],
+    "SessionStart": [
+      { "hooks": [
+          { "type": "command", "command": "python -I \"$CLAUDE_PROJECT_DIR/session-master-kit/master.py\" session-hook", "timeout": 10 }
+        ] }
+    ],
+    "SubagentStop": [
+      { "hooks": [
+          { "type": "command", "command": "python -I \"$CLAUDE_PROJECT_DIR/session-master-kit/master.py\" event-hook", "timeout": 10 }
+        ] }
+    ],
+    "PreCompact": [
+      { "hooks": [
+          { "type": "command", "command": "python -I \"$CLAUDE_PROJECT_DIR/session-master-kit/master.py\" event-hook", "timeout": 10 }
+        ] }
+    ],
+    "Notification": [
+      { "hooks": [
+          { "type": "command", "command": "python -I \"$CLAUDE_PROJECT_DIR/session-master-kit/master.py\" event-hook", "timeout": 10 }
+        ] }
+    ],
+    "SessionEnd": [
+      { "hooks": [
+          { "type": "command", "command": "python -I \"$CLAUDE_PROJECT_DIR/session-master-kit/master.py\" event-hook", "timeout": 10 }
+        ] }
+    ]
+  }
+}

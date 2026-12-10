@@ -1,4 +1,4 @@
-# Session-master kit 10.0.0: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
+# Session-master kit 10.1.0: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
 
 **Why:** long sessions get expensive. Start a NEW session whenever context gets big (~200k tokens), but leave the old one open until its
 background agents finish. Without rules, two sessions then act at once: duplicated work, clashing builds, two rewrites of the handover,
@@ -7,6 +7,10 @@ lost reports. This kit makes the newest session the **master** and turns older o
 **Version numbers (from 9.1.0; file `VERSION`, `master.py version`):** MAJOR.MINOR.PATCH. MAJOR = breaking (state file format, commands or
 arguments removed or changed, hook configuration the user must change, a migration step is needed); MINOR = new features, commands or hooks
 that are backward compatible (old state + settings keep working); PATCH = fixes and docs only. Earlier releases v1-v9 = 1.0.0-9.0.0.
+
+**10.1.0** adds plugin hooks (`prompt-hook` UserPromptSubmit context, `session-hook` SessionStart context, `post-hook` PostToolUse,
+`event-hook` SubagentStop/PreCompact/Notification/SessionEnd), new plugin events, `*_path` payload fields, plugin actions and storage
+(`api.post/ask/task/spawn/after_demo/lock/sqlite/notify/emit`). Backward compatible. See "10.1.0" and [PLUGINS.md](PLUGINS.md).
 
 **10.0.0** installs the kit as ONE folder, `<project>/session-master-kit/` (scripts, `session-master-kit/templates/`, the project's `plugins/`, `briefs/`
 and `session-master.json`): `master.py install PROJECT`, `master.py migrate` for older installs (forwarders at the old paths), the project
@@ -117,6 +121,7 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
 | `t-list [--all] [--full]` / `t-status N "doing: ..."` / `t-done N "RESULT" [--date D]` (8.0.0) | master | open tasks with status; update status; close (moves to `## Done` with the result) |
 | `version` / `stats [show\|record\|summary\|brief\|agent-tokens AGENT]` (9.1.0) | anyone | kit version / token statistics, see "9.1.0: fewer tokens" |
 | `hook` | settings.json | blocks non-masters from writing protected files and from master-only commands; fails open when no master is alive; 9.10.0: plus plugin `hook_check` decisions |
+| `prompt-hook` / `session-hook` / `post-hook` / `event-hook` (10.1.0) | settings.json | plugin hooks: UserPromptSubmit and SessionStart context from plugins, PostToolUse observers, SubagentStop/PreCompact/Notification/SessionEnd events (`settings.plugin-hooks.example.json`). All fail open, exit 0 |
 | `plugins [--check]` (9.10.0) | anyone | loaded / failed / skipped / disabled plugins with versions and registrations; `--check` exits 1 on any problem. See "Plugins" |
 | `install PROJECT [--dry-run]` / `migrate [--from DIR] [--update-settings] [--dry-run]` (10.0.0) | user / master | install or upgrade the kit into `PROJECT/session-master-kit/` (run it from a kit checkout) / move an older install into the kit folder, forwarders at the old paths. See "10.0.0" |
 
@@ -270,9 +275,27 @@ Details: [PLUGINS.md section 8](PLUGINS.md#8-upgrading-the-kit-with-plugins-inst
 ### API, events, testing, troubleshooting
 A plugin is a module with optional `version`, `requires` and a required `register(api)`. API: `api.command`, `api.on_claim`,
 `api.on_status`, `api.on`, `api.brief_pitfalls`, `api.hook_check` (any deny blocks, deny wins over allow), `api.config`,
-`api.state_path`, `api.log`. Events: `agent_add`, `agent_done`, `proc_add`, `proc_end`, `q_add`, `q_answer`, `t_add`, `t_done`,
-`handover_check`. Signatures, payload fields, decision format, worked examples, a test template and troubleshooting:
-[PLUGINS.md](PLUGINS.md).
+`api.state_path`, `api.log`; 10.1.0: `api.on_prompt`, `api.on_session_start`, `api.on_post_tool`, `api.emit`, `api.post`, `api.ask`,
+`api.task`, `api.spawn`, `api.after_demo`, `api.lock`, `api.sqlite`, `api.notify`, `api.run`. Events: `agent_add`, `agent_done`, `proc_add`,
+`proc_end`, `q_add`, `q_answer`, `t_add`, `t_done`, `handover_check`; 10.1.0: `master_claim`, `inbox_post`, `q_asked`,
+`brief_written`, `after_demo_queued`, `after_demo_done`, `stop`, `session_start`, `subagent_stop`, `pre_compact`, `notification`,
+`session_end`, custom `plugin.<plugin>.<event>`. Plugins never start agents. Signatures, payload fields, decision format, worked
+examples, a test template and troubleshooting: [PLUGINS.md](PLUGINS.md) (complete events table: section 4.3).
+
+## 10.1.0: plugin hooks, events, actions
+MINOR, backward compatible: nothing existing changes; projects without the new hook entries see no difference.
+- **Hook entries** (optional; copy from `settings.plugin-hooks.example.json`, Windows `.windows.`): UserPromptSubmit
+  `master.py prompt-hook` (plugin `on_prompt` texts -> `additionalContext`), SessionStart `master.py session-hook`
+  (`on_session_start` texts), PostToolUse `master.py post-hook` (`on_post_tool`, observe only), SubagentStop/PreCompact/
+  Notification/SessionEnd `master.py event-hook`. `stop-hook` fires the `stop` event. All fail open, exit 0. PLUGINS.md section 11.
+- **Events** `master_claim`, `inbox_post`, `q_asked`, `brief_written`, `after_demo_queued`, `after_demo_done` and the Claude Code
+  events above; existing events gain `*_path` fields (absolute) with `*_size`; string fields over 4096 characters are cut with a
+  marker. PLUGINS.md sections 4.3 and 13.
+- **Actions** `api.post`, `api.ask`, `api.task` (master-only like the CLI), `api.spawn`, `api.after_demo`, `api.lock`,
+  `api.notify`, `api.emit`, `api.run` (short commands, no shell, timeout kill, capped output; optional config key
+  `"plugin_command_log": "path/YYYY-MM-DD.jsonl"` logs every call); storage `api.sqlite` (private WAL database per plugin).
+  PLUGINS.md section 12.
+- Plugin API version 10.1.0 (`requires = ">=10.1"` for plugins that use these calls).
 
 ## 10.0.0: one kit folder, install, migrate
 MAJOR: the default install location changed (the hook paths in `.claude/settings.json` change); `migrate` moves older installs.
