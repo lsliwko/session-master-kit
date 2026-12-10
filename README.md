@@ -2,7 +2,7 @@
 
 Coordination for many Claude Code sessions and sub-agents working on one project: one master session, older sessions that finish their own work and stand down, sub-agents that follow the project's rules, and fewer tokens spent.
 
-**Version 9.8.0** (see `VERSION`; `CHANGELOG.md` explains the numbering). Download: every version is tagged `v<VERSION>` and published as a GitHub release with `session-master-kit-<VERSION>.zip` attached (Releases page). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts, which GitHub Actions runs on every push (Ubuntu with Python 3.12 and 3.8, real Windows, and an optional macOS job whose failures show as warnings only).
+**Version 9.9.0** (see `VERSION`; `CHANGELOG.md` explains the numbering). Download: every version is tagged `v<VERSION>` and published as a GitHub release with `session-master-kit-<VERSION>.zip` attached (Releases page). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts, which GitHub Actions runs on every push (Ubuntu with Python 3.12 and 3.8, real Windows, and an optional macOS job whose failures show as warnings only).
 
 ## Quick install
 
@@ -18,16 +18,16 @@ This kit makes the newest session the **master**. Older sessions finish their ow
 
 <!-- token-stats:start -->
 ## Measured token savings
-Measured on a real multi-module project (many sessions, hundreds of sub-agents); 9.7.0 adds the start-load meter (`master.py start-load`) to measure the fixed start context in your own project. Input tokens include cache reads.
+Measured on a real multi-module project (many sessions, hundreds of sub-agents); updated with every kit release. Input tokens include cache reads.
 
 | | before the kit's token rules | since (9.1.0) |
 |---|---|---|
-| sessions / sub-agents measured | 31 / 537 | 12 / 165 |
-| average input per sub-agent | 15,614k | 10,942k |
-| median peak context of a sub-agent | 195k | 173k |
-| share of agent input from agents past 200k context | 84 % | 66 % |
-| fixed start context x requests, share of all input | 22 % | 32 % |
-| input on the top model | 97 % | 93 % |
+| sessions / sub-agents measured | 31 / 537 | 38 / 331 |
+| average input per sub-agent | 15,614k | 10,277k |
+| median peak context of a sub-agent | 195k | 158k |
+| share of agent input from agents past 200k context | 84 % | 65 % |
+| fixed start context x requests, share of all input | 22 % | 31 % |
+| input on the top model | 97 % | 94 % |
 
 Doc search instead of reading whole docs (20 real lookups from agent work): whole-doc reads 500k tokens, the agents' own grep 26k (first step only, then more reads), `doc-search.py q` top-3 sections 21k (**-96 %** vs whole docs); the needed rule was in the top 3 in 19/20.
 Code search instead of grep and whole-file reads (20 real lookups): whole-file reads (capped at 25k per file) 227k tokens, the agents' own grep 18k, `code-search.py` 7k (**-61 %** vs grep); the needed symbol or file was in the output in 20/20.
@@ -74,6 +74,10 @@ Biggest levers found: long-running sub-agents (context cap + fresh agent), whole
 - **Brief generator.** `master.py brief JOB` fills in the brief template with the rules, status file and known pitfalls.
 - **Feedback ledger (9.8.0).** `feedback-ledger.py` tracks every feedback item (one JSON file each) until a configured check proves it was respected: statuses OPEN, FAIL, PASS, QUESTION, WAIVED, LEGACY, EMPTY; commands `scan`, `verify`, `assign`, `waive`, `ack`, `waive-before`, `baseline`, `open`, `report`, `installed`; a Stop hook blocks once per new unassigned item and otherwise adds a one-line summary. Config key `feedback_ledger`.
 - **Short usage errors (9.8.0).** `master.py` subcommands with missing or wrong arguments print one usage line and what is missing, exit 2.
+- **Question hygiene (9.9.0).** `q-add` warns when option `(b)` is labelled but option `(a)` is not (label every option, the default too, so a reply "a" is unambiguous); `q-add --supersedes N` closes Q N as "superseded by Q<new>".
+- **Long waits (9.9.0).** Start `proc-wait` with Bash `run_in_background` and `timeout 7200000`; the harness stops a background command at its default 30-minute limit. A stop by signal prints a re-arm hint.
+- **Ledger (9.9.0).** Questions and tasks are an append-only JSONL log (`docs/ledger.jsonl`, one event per line: add, asked, note, status, answer, superseded, done, reopen); `open-questions.md` and `open-tasks.md` are views regenerated from it in the previous layout. JSONL because it gives readable diffs in git, can be searched with grep and is safe to append under one lock; no binary file is stored. Commands `q-history`, `t-history`, `q-reopen`, `t-reopen`, `ledger-stats`, `ledger-import`. Projects with markdown only keep working until `ledger-import` is run.
+- **Context cap off on purpose.** `"context_cap_hook": "off"` (or `"context_cap": false`) in `.claude/session-master.json` silences the `claim` warning and disables the hook.
 - **Build staleness check.** `build-stale.py` reports whether sources are newer than the last build, so a demo never shows an old build.
 - **Keep-awake.** The machine stays awake for an hour after the master's last action (macOS `caffeinate`, Linux `systemd-inhibit`, Windows `SetThreadExecutionState`; skipped where no tool exists).
 

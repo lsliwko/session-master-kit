@@ -28,7 +28,10 @@ PROJECT = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
 STATE = os.environ.get("CLAUDE_MASTER_DIR") or os.path.expanduser("~/.cache/claude-master/" + os.path.basename(os.path.abspath(PROJECT)))
 try:
 	with open(os.path.join(PROJECT, ".claude", "session-master.json"), encoding="utf-8") as _f:
-		CFG = json.load(_f).get("context_cap", {})
+		_cfg = json.load(_f)
+	CFG = _cfg.get("context_cap", {})
+	if str(_cfg.get("context_cap_hook", "")).strip().lower() in ("off", "false", "no", "disabled"):	# 9.9.0
+		CFG = False
 except Exception:
 	CFG = {}
 if CFG is False:	# "context_cap": false = cap switched off on purpose

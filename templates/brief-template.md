@@ -11,6 +11,9 @@ Copy, fill every section, keep it tight. The master checks the result against se
   to the user. Write the model in the brief.
 - ONE OWNER AGENT PER JOB while its feedback loop lasts: send the user's next correction to that agent (SendMessage) while its history is
   < ~150k tokens and the job is the same; FRESH agent (pointing at the status file) above that, when orphaned, or for a different job.
+- ONE OWNER PER SHARED ARTIFACT (9.9.0): while an agent is editing a file or asset (one large picture, one data file), follow-up requests
+  for it go to that running agent (SendMessage), never to a second agent. When two agents must touch the same source file, each re-reads
+  the exact lines right before every edit and edits only its own lines.
 - NUMBERS FIRST: run the numeric/automatic checks before looking at pictures/output; look only at flagged parts (small crops, one contact
   sheet, short diffs), never whole large outputs at full size.
 - BOARD / EXPENSIVE AGENTS (v5): the top model keeps the DECISIONS (what to change, which result is acceptable, what to ask the user); repeated MEASURING loops (verify scripts, seam/lint checks, re-running a check after each tweak, contact sheets) go to a sonnet helper agent that reports numbers only. One owner per job still applies.
@@ -39,6 +42,10 @@ Copy, fill every section, keep it tight. The master checks the result against se
    - <check command>  -> <threshold>
    - <tests>          -> all green
    - <visual/quality check: what to look at, at what zoom>
+
+3a. STOP POINT (optional, 9.9.0; delete this field when unused): <an assumption this job rests on>. MEASURE it first (<how>). If the measurement contradicts it, stop
+   BEFORE the costly part and report the measurement + options to the master as a question: (a) ... (b) ... (c) ..., cost of each,
+   default (what a bare OK means). Label every option, the default too.
 
 4. OUT OF SCOPE (do not touch): <other files/areas, things other agents work on>.
    SHOWCASE RULE (screenshots, demos, trailers, store/marketing material): show only what a real user can do in the real product; never

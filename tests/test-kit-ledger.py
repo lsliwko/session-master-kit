@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Session-master kit 9.9.0 ledger tests, any OS (Python 3.8+, stdlib only): append-only JSONL ledger for questions and tasks,
+markdown views identical to the pre-ledger layout, history, stats, reopen, ledger-import (idempotent, backups), hand-edit warning,
+corrupt last line, concurrent appends.
+Usage: python3 test-kit-ledger.py KIT_FOLDER"""
+import json, os, shutil, subprocess, sys, tempfile
+
+SRC = sys.argv[1]
+T = tempfile.mkdtemp(prefix="kit99l-")
+fails = 0
+EMPTY_Q = "# Open questions\n\n## Open\n\n## Answered\n\n"
+EMPTY_T = "# Open tasks\n\n## Open\n\n## Done\n\n"
+
+
+def ok(cond, what):
+	global fails
+	print(("PASS " if cond else "FAIL ") + what)
+	if not cond:
+		fails += 1
+
+
+def project(name, md=True):
+	"""-> env + paths of a fresh project copy; md=True pre-creates empty markdown files (no ledger = legacy mode)."""
+	p = os.path.join(T, name)
+	shutil.copytree(SRC, os.path.join(p, "proj"), ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store"))
+	P = os.path.join(p, "proj")
+	os.makedirs(os.path.join(P, ".claude"), exist_ok=True)
+	d = os.path.join(p, "docs")
+	os.makedirs(d)
+	q, t, led = os.path.join(d, "q.md"), os.path.join(d, "t.md"), os.path.join(d, "ledger.jsonl")
+	if md:
+		open(q, "w").write(EMPTY_Q)
+		open(t, "w").write(EMPTY_T)
+	env = dict(os.environ, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=os.path.join(p, "state"), CLAUDE_SESSION_PID=str(os.getpid()),
+	           MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_QUESTIONS_FILE=q, MASTER_TASKS_FILE=t, MASTER_LEDGER_FILE=led,
+	           PYTHONIOENCODING="utf-8")
+	return P, env, q, t, led
+
+
+def run(P, env, *args):
+	r = subprocess.run([sys.executable, "-I", os.path.join(P, "tools", "session-master", "master.py")] + list(args),
+	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=P, timeout=120)
+	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
+
+
+SEQ = [
+	("q-add", "--title", "Rocks", "--asked", "2026-01-01", "--default", "a", "Keep the rocks? (a) keep (b) remove"),
+	("q-add", "--title", "Plain", "--asked", "2026-01-02", "--board", "B1", "--where", "10,20", "Is it fine?"),
+	("q-asked", "1"),
+	("q-answer", "2", "yes, fine", "--date", "2026-01-05"),
+	("q-add", "--title", "Rocks v2", "--asked", "2026-01-06", "--supersedes", "1", "Keep? (a) keep (b) remove", "--default", "b"),
+	("t-add", "--title", "Build", "--added", "2026-01-03", "--source", "user", "Build the thing"),
+	("t-add", "--title", "Test", "--added", "2026-01-04", "Test the thing"),
+	("t-status", "1", "doing: compile"),
+	("t-done", "2", "tested ok", "--date", "2026-01-07"),
+]
+
+
+def play(P, env):
+	for a in SEQ:
+		rc, out, err = run(P, env, *a)
+		if rc != 0:
+			print("command failed:", a, out, err)
+
+
+# ---- round trip: a legacy (markdown only) project and a ledger project give byte-identical views
+PL, EL, QL, TL, LL = project("legacy")
+play(PL, EL)
+ok(not os.path.exists(LL), "legacy mode (markdown present, no ledger) never creates a ledger")
+PN, EN, QN, TN, LN = project("ledger", md=False)
+play(PN, EN)
+ok(os.path.exists(LN), "fresh project: commands write the ledger")
+ql, qn = open(QL, newline="").read(), open(QN, newline="").read()
+ok(ql.split("## Open")[1] == qn.split("## Open")[1], "questions view: same entries and layout as the markdown-only commands")
+ok(open(TL, newline="").read().split("## Open")[1] == open(TN, newline="").read().split("## Open")[1], "tasks view: same entries and layout as the markdown-only commands")
+ok("Answer: superseded by Q3" in qn and "Answer: yes, fine" in qn, "--supersedes and q-answer end up in Answered")
+lines = [json.loads(l) for l in open(LN, encoding="utf-8") if l.strip()]
+ok(all({"ts", "session", "kind", "id", "event"} <= set(e) for e in lines) and len(lines) == 10, "ledger: 10 events, each with ts/session/kind/id/event")
+ok([e["event"] for e in lines if e["kind"] == "q" and e["id"] == 1] == ["add", "asked", "superseded"], "Q1 events: add, asked, superseded")
+# ---- history, stats, note
+rc, out, err = run(PN, EN, "q-history", "1")
+ok(rc == 0 and out.index(" add ") < out.index(" asked") < out.index(" superseded"), "q-history lists events oldest first")
+rc, out, err = run(PN, EN, "t-history", "2")
+ok(rc == 0 and " add " in out and " done " in out, "t-history shows add and done")
+rc, out, err = run(PN, EN, "q-note", "3")
+ok(rc == 0 and "Q3" in out and "note" in run(PN, EN, "q-history", "3")[1], "q-note records a note event")
+rc, out, err = run(PN, EN, "ledger-stats")
+ok(rc == 0 and "questions: 1 open, 2 answered" in out and "tasks: 1 open, 1 done" in out and "most re-asked: Q1 (1x)" in out and "events: " in out,
+   "ledger-stats: counts, re-asked, events")
+# ---- reopen
+rc, out, err = run(PN, EN, "q-reopen", "2")
+ok(rc == 0 and "Q2 [" in run(PN, EN, "q-list")[1], "q-reopen puts the question back into Open")
+ok("Answer: yes, fine" not in open(QN, newline="").read(), "reopened entry has no Answer line in the view")
+# ---- hand edit of a view
+with open(QN, "a", newline="") as f:
+	f.write("\nhand written line\n")
+rc, out, err = run(PN, EN, "q-list")
+ok("edited by hand" in err, "q-list warns about a hand-edited view")
+rc, out, err = run(PN, EN, "q-asked", "2")
+ok("hand written line" not in open(QN, newline="").read() and os.path.exists(QN + ".hand-edit.bak"), "next write regenerates the view and keeps the hand edit as .hand-edit.bak")
+rc, out, err = run(PN, EN, "q-list")
+ok("edited by hand" not in err, "no warning after the regeneration")
+# ---- corrupt / partial last line
+with open(LN, "ab") as f:
+	f.write(b'{"ts": "2026-01-09T10:00:00", "kind": "q", "id": 9, "ev')
+rc, out, err = run(PN, EN, "q-list")
+ok(rc == 0 and "WARNING: ledger line" in err and "Q3 [" in out, "partial last line: skipped with a warning, the rest is read")
+rc, out, err = run(PN, EN, "q-add", "--title", "After", "Next question")
+ok(rc == 0 and "added Q4" in out, "append after a partial line works (new line started)")
+rc, out, err = run(PN, EN, "q-list")
+ok("Q4 [" in out and "Q3 [" in out, "both questions readable after the partial line")
+# ---- concurrent appends get unique ids
+PC, EC, QC, TC, LC = project("conc", md=False)
+procs = [subprocess.Popen([sys.executable, "-I", os.path.join(PC, "tools", "session-master", "master.py"), "q-add", "--title", "c%d" % i, "q%d" % i],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=EC, cwd=PC) for i in range(8)]
+for pr in procs:
+	pr.communicate(timeout=120)
+ids = sorted(json.loads(l)["id"] for l in open(LC, encoding="utf-8") if l.strip())
+ok(ids == list(range(1, 9)), "8 concurrent q-add: ids 1..8, no duplicates, 8 valid lines")
+# ---- import
+PI, EI, QI, TI, LI = project("import")
+shutil.copy(QL, QI)
+shutil.copy(TL, TI)
+before_q, before_t = open(QI, newline="").read(), open(TI, newline="").read()
+rc, out, err = run(PI, EI, "q-list")
+ok("LEDGER:" in err and "ledger-import" in err, "markdown without ledger: q-list prints the import hint")
+rc, out, err = run(PI, EI, "claim", "tester")
+ok("ledger-import" in out + err, "claim prints the import hint")
+rc, out, err = run(PI, EI, "ledger-import")
+ok(rc == 0 and "imported" in out and os.path.exists(QI + ".pre-ledger.bak") and os.path.exists(TI + ".pre-ledger.bak"), "ledger-import seeds the ledger and keeps backups")
+imp = [json.loads(l) for l in open(LI, encoding="utf-8") if l.strip()]
+ok(imp and all(e.get("imported") for e in imp), 'imported events are marked "imported": true')
+ok(open(QI, newline="").read() == before_q and open(TI, newline="").read() == before_t, "views after the import are identical to the old files")
+if open(QI, newline="").read() != before_q:
+	import difflib
+	print("".join(difflib.unified_diff(before_q.splitlines(True), open(QI, newline="").read().splitlines(True))))
+if open(TI, newline="").read() != before_t:
+	import difflib
+	print("".join(difflib.unified_diff(before_t.splitlines(True), open(TI, newline="").read().splitlines(True))))
+n1 = len(imp)
+rc, out, err = run(PI, EI, "ledger-import")
+ok(rc == 0 and "nothing imported" in out and len(open(LI, encoding="utf-8").read().splitlines()) == n1, "second import is a no-op")
+rc, out, err = run(PI, EI, "q-add", "--title", "New", "After import")
+ok(rc == 0 and "added Q4" in out, "numbering continues after the import")
+shutil.rmtree(T, ignore_errors=True)
+print("ALL PASS" if not fails else "%d FAILED" % fails)
+sys.exit(1 if fails else 0)

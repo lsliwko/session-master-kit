@@ -1,4 +1,4 @@
-# Session-master kit 9.8.0: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
+# Session-master kit 9.9.0: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
 
 **Why:** long sessions get expensive. Start a NEW session whenever context gets big (~200k tokens), but leave the old one open until its
 background agents finish. Without rules, two sessions then act at once: duplicated work, clashing builds, two rewrites of the handover,
@@ -87,16 +87,17 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
 | `agent-add --from NAME AGENT "what" --status F` / `agent-done AGENT` | anyone | register / finish a sub-agent |
 | `agent-done AGENT --tokens N --model M --kind K` / `tokens [--days D]` | master | 3.0.0 token ledger (`token-ledger.jsonl` in the state dir): per kind/model totals and the biggest agents |
 | `procs [--all]` | master | RUNNING / DONE / ORPHANED (owner session died first) / QUIET (status file > 1 h old), log tails |
-| `proc-wait [PID ...]` | master | blocks until a registered process ends or an agent's session dies; run it with Bash `run_in_background` so the harness wakes the master |
+| `proc-wait [PID ...]` | master | blocks until a registered process ends or an agent's session dies; run it with Bash `run_in_background` and `timeout` 7200000 (the default background limit is 30 min) so the harness wakes the master; start it again after any other exit (9.9.0) |
 | `after-demo [--pid N] [--from NAME] "COMMAND"` | master | queue a command that runs when the open demo (a process matching the config `tooling.busy` rules) is gone for 2 polls, or when PID N ends; queue order kept; ONE detached watcher (registered with `proc-add`, no time limit, ends when the queue is empty; log `after-demo.log` in the state dir). Matching is done in Python on parsed `ps` output, never with a `pgrep -f` pattern inside a shell command line (the waiting shell matches itself: deadlock) |
 | `after-demo-list` / `after-demo-clear` / `demo-open [--any]` | master | show the queue + watcher / empty it / exit 0 when a `game: true` busy rule matches (`--any`: any busy rule) |
-| `q-add --title T [--board B --where "x,y" --asked D] "QUESTION"` (7.0.0: `--title` required), `q-list [--all\|--full]`, `q-asked N`, `q-answer N "ANSWER" [--date D]` | master | `docs/open-questions.md`: numbered entries (asked / last asked, board, where = coordinates, question, status), Open + Answered sections. `q-list` ends with `ASK NEXT` = least recently asked; re-ask it after every closed demo, `q-asked N`; when answered `q-answer` moves it to Answered |
+| `q-add --title T [--board B --where "x,y" --asked D --default D --supersedes N] "QUESTION"` (7.0.0: `--title` required; 9.9.0: label every option "(a) ... (b) ...", `--supersedes N` closes Q N), `q-list [--all\|--full]`, `q-asked N`, `q-answer N "ANSWER" [--date D]` | master | `docs/open-questions.md`: numbered entries (asked / last asked, board, where = coordinates, question, status), Open + Answered sections. `q-list` ends with `ASK NEXT` = least recently asked; re-ask it after every closed demo, `q-asked N`; when answered `q-answer` moves it to Answered |
 | `brief JOB [--model M] [--board B] [--from OWNER] [--no-register]` | master | prints the brief template filled: hard-rules line, status file, own-cache path, earlier status files of the job/board, pitfalls from config, 6-line report; the master then fills in the user's words, goal, checks, out of scope. 9.3.0: also registers the agent (`agent-add`, owner `--from` or the master; `--no-register` = print only) and warns at high load (see "9.3.0"). 9.4.0: writes the skeleton to `tooling.briefs_dir` (default `tools/session-master/briefs`)/JOB.md, never overwrites an existing one; `--continues JOB2` lists JOB2's status file first |
 | `brief-check JOB` | master | 9.4.0: exit 1 and lists the `<placeholders>` still in the brief file; run it before starting the agent |
 | `status-all` (7.0.0) | master | one line per not-done agent: name, RUNNING/QUIET/ORPHANED, status-file age, last `STATUS:` line or last log line; 9.3.0: also `UNREGISTERED` status files (changed in 24 h, no final `STATUS:` line, in no registry entry) and `NO STATUS LINE` ones (registry says done), `QUIET > 1 h` when not updated for an hour |
 | `archive AGENT...` / `archive --orphaned-before YYYY-MM-DD` (7.0.0) | master | hide old/orphaned agents from procs/status-all/proc-wait/claim; kept with an `archived` stamp, `procs --all` shows them; `job` also matches `job-YYYYMMDD` |
 | `handover-age` (7.0.0) | master | minutes since the handover (first `protected_files` entry) changed + tracked/untracked files changed after it (`git status`, read-only); `claim`/`procs` print `HANDOVER STALE` when > 25 files or > 3 h |
 | `agent-hook` / `stop-hook` (7.0.0) | settings.json | PostToolUse on `Agent`: auto `agent-add`; Stop: reminder when the last message asks an unnumbered question. Both fail open |
+| `q-history N`, `t-history N`, `q-reopen N`, `t-reopen N`, `ledger-stats`, `ledger-import` (9.9.0) | master | ledger commands, see "9.9.0" |
 | `t-add --title T [--source S] "TASK"` (8.0.0) | master | new numbered task `T<n>` in the tasks file (`tooling.tasks_file`, default `docs/open-tasks.md`; env `MASTER_TASKS_FILE`) |
 | `t-list [--all] [--full]` / `t-status N "doing: ..."` / `t-done N "RESULT" [--date D]` (8.0.0) | master | open tasks with status; update status; close (moves to `## Done` with the result) |
 | `version` / `stats [show\|record\|summary\|brief\|agent-tokens AGENT]` (9.1.0) | anyone | kit version / token statistics, see "9.1.0: fewer tokens" |
@@ -188,6 +189,43 @@ Measured in the first project: 10 agents in one morning = 1.7M tokens, ~170k eac
   Example wrapper: `build-stale.py --src app/src --out build/classes || ./build.sh`. Reads timestamps only.
 - **Board/expensive agents:** the top model keeps the decisions; repeated measuring loops (verify scripts, seam/lint checks after every tweak, contact
   sheets) go to a sonnet helper that reports numbers only (also in `templates/brief-template.md`).
+
+## 9.9.0: long waits, one owner per artifact, stop points, option labels, cap switch, drop folders
+- **Long waits.** The harness stops a `run_in_background` command at its default 30-minute background limit, so a plain `proc-wait`
+  ends while an agent still runs. Start it as Bash `run_in_background` with `timeout` 7200000 (the maximum); when it ends for any reason
+  other than a registered process ending (`nothing to watch`, or a stop by signal, which prints `re-arm: start proc-wait again`), check
+  `master.py procs` and start it again.
+- **One owner per shared artifact.** While an agent is editing a file or asset (one large picture, one data file), follow-up requests for
+  the same artifact go to that running agent (SendMessage), never to a second agent. When two agents must touch the same source file,
+  each re-reads the exact lines right before every edit and edits only its own lines.
+- **STOP POINT in briefs** (optional field of `templates/brief-template.md`): an assumption the job rests on, which the agent measures
+  first. If the measurement contradicts it, the agent stops before the costly part and reports the measurement and the options to the
+  master (a question with options (a)/(b)/(c), costs, default).
+- **Option labels.** Label EVERY option of a question, the default too: "(a) keep ... (b) ...". `q-add` warns (the question is still
+  added) when option (b) or later is labelled but (a) is not. `q-add --supersedes N` adds the new question and moves Q N to Answered
+  as "superseded by Q<new>" (a warning when Q N is not open).
+- **Context cap off on purpose.** `"context_cap_hook": "off"` in `.claude/session-master.json` (default `"on"`) silences the
+  `CONTEXT CAP hook NOT installed` line of `claim` and makes `context-cap-hook.py` do nothing. `"context_cap": false` works the same.
+- **Files dropped outside the project folders** (e.g. screenshots on the desktop) make every Read ask for permission. Add the folder to
+  `additionalDirectories` in `.claude/settings.json` (or `settings.local.json`), or add an allow rule such as
+  `Read(//<home>/Desktop/Screenshot*)` (`//` = absolute path; `<home>` = the user's home folder; on Windows `Read(//C:/Users/<user>/Desktop/Screenshot*)`).
+- **Ledger (questions and tasks).** `docs/ledger.jsonl` (config `tooling.ledger_file`, env `MASTER_LEDGER_FILE`; default: next to the
+  questions file) is an append-only JSONL log and the source of truth; `docs/open-questions.md` and `docs/open-tasks.md` are views
+  regenerated from it after every `q-add|q-asked|q-answer|q-note|q-reopen` and `t-add|t-status|t-done|t-reopen`, in the same layout as
+  before. Line format: `{"ts","session","kind":"q"|"t","id","event", ...}`; events `add` (title, board, where, asked, text, default),
+  `asked`, `note`, `status`, `answer`, `superseded` (by), `done`, `reopen`; `"imported": true` on seeded events. Why JSONL: text diffs in
+  git, greppable, append-safe under one lock, no binary file; a database would only ever be a rebuildable cache.
+  - `q-history N` / `t-history N`: the events of one item, oldest first. `ledger-stats`: open and closed counts, median time to close,
+    most re-asked questions, closed today (items imported from markdown have no real timestamps and are left out of the median).
+  - `q-reopen N` / `t-reopen N`: an answered question or done task goes back to Open.
+  - `ledger-import` (once): seeds the ledger from the existing markdown files and keeps `<file>.pre-ledger.bak`; a ledger that already
+    has events is left alone. Until then a project with markdown and no ledger runs in legacy mode (the commands edit the markdown) and
+    `claim`, `q-list`, `t-list` print `LEDGER: ... run ledger-import`.
+  - Do not edit the two markdown files by hand: the next command warns and the next write regenerates them (the edited copy is kept as
+    `<file>.hand-edit.bak`). Use the commands. A partial or corrupt ledger line is skipped with a warning and never repaired in place.
+  - `docs/ledger.jsonl` is in the default `protected_files` (master-only writes).
+- Upgrade from 9.8.x: copy `master.py`, `context-cap-hook.py`, `templates/brief-template.md`, both `VERSION` files and the example config.
+  Nothing is required; run `ledger-import` to move an existing questions/tasks file to the ledger.
 
 ## 9.8.0: feedback ledger, usage errors, context cap off
 - **Feedback ledger.** Copy `tools/session-master/feedback-ledger.py`; add the second Stop hook entry from `settings.hooks.example.json`

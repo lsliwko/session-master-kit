@@ -1,5 +1,5 @@
 {
-  "protected_files": ["docs/handover.md", "docs/open-questions.md", "docs/open-tasks.md"],
+  "protected_files": ["docs/handover.md", "docs/open-questions.md", "docs/open-tasks.md", "docs/ledger.jsonl"],
   "master_only_commands": ["tools/build\\.sh", "tools/deploy\\.sh", "npm run (dev|start)"],
   "private_marker": "BUILD_DIR=",
   "hard_rules_file": "docs/hard-rules.md",
@@ -9,6 +9,7 @@
   "brief_hook_exempt_types": ["web-fetch", "claude-code-guide", "statusline-setup", "Explore"],
   "gate_dirs": [],
   "gate_install_command": "tools/install.py",
+  "context_cap_hook": "on",
   "context_cap": {"tokens": 150000, "enabled": true, "strong_factor": 1.5},
   "feedback_ledger": {"dir": ".claude/feedback", "glob": "*.json", "target_field": "target", "saved_field": "saved",
                       "actionable_fields": ["issues"], "question_fields": ["questions"],
@@ -21,6 +22,7 @@
     "status_dir": "docs/agent-status",
     "questions_file": "docs/open-questions.md",
     "tasks_file": "docs/open-tasks.md",
+    "ledger_file": "docs/ledger.jsonl",
     "max_load": 12,
     "max_heavy_agents": 4
   }

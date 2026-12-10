@@ -99,8 +99,10 @@ status_file("quiet-job-20261205", "Hard rules read\n- did the work, installed\n"
 status_file("task-job-20261208", "- done step\n")
 status_file("fresh-job-20261208", "- working\n")
 status_file("oldstyle-20261205", "- x\n## Status: DONE 2026-12-05\n", age_s=30 * 3600)
-open(TK, "w", encoding="utf-8").write("# Open tasks\n\n## Open\n\n## Done\n\n### T7 | thing\n- Added: x\n- Source: user\n- Task: t\n"
-                                      "- Status: done 2026-12-08\n- Result: task-job-20261208 finished\n")
+for _i in range(6):
+	run("t-add", "--title", "filler", "x")
+run("t-add", "--title", "thing", "--added", "2026-12-08", "t")	# T7 (the questions ledger already exists: tasks go through the commands)
+run("t-done", "7", "task-job-20261208 finished", "--date", "2026-12-08")
 rc, out = run("status-all")
 ok("quiet-job-20261205 NO STATUS LINE (quiet 30 h)" in out and 'close-status quiet-job-20261205 "reason"' in out, "status-all: quiet > 24 h -> close-status command")
 ok("task-job-20261208 NO STATUS LINE (T7 done)" in out, "status-all: T-task done names the job -> close-status command")
