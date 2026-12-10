@@ -8,6 +8,10 @@ All versions were developed and tested with Claude Code on macOS. 9.0.0 adds Lin
 - **PATCH** = fixes and docs only.
 Releases before 9.1.0 were first numbered v1–v9; they are listed here as 1.0.0–9.0.0.
 
+## 10.3.1
+Fix (CI only; no kit code changes).
+- **Release job race.** Two pushes in quick succession ran two release jobs in parallel; both saw no tag `v<VERSION>` and the second `gh release create` failed. The release job now runs in concurrency group `release-main` (one at a time, none cancelled), and the skip check also asks the remote (`git ls-remote --tags origin`) for the tag, not only the checkout.
+
 ## 10.3.0
 Backward compatible (minor): one new `brief` option; nothing existing changes.
 - **`fable` model tier.** Exception tier for agents where extended thinking is clearly needed and the top model is not enough (deep multi-step reasoning, hard algorithm or analysis work); never a default. `brief JOB --model fable` is refused without `--fable-reason "TEXT"` (at least 20 characters); with it the brief's MODEL line reads `fable (reason: TEXT)`. The default model stays `top` (opus). Template token rules, MODEL placeholder (`<top | sonnet | haiku | fable>`; the old three-option placeholder is still filled) and INSTRUCTIONS "Model tiering" updated.

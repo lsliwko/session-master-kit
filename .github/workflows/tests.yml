@@ -51,6 +51,10 @@ jobs:
     name: Tag + release v<VERSION>
     needs: [unix, windows]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # One release job at a time: two quick pushes otherwise both see "no tag" and the second create fails.
+    concurrency:
+      group: release-main
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -63,7 +67,8 @@ jobs:
         run: |
           v="$(tr -d ' \r\n' < VERSION)"
           echo "version=$v" >> "$GITHUB_OUTPUT"
-          if git rev-parse -q --verify "refs/tags/v$v" >/dev/null; then
+          # Check the remote, not only the checkout: a tag created by a parallel run after checkout counts too.
+          if git rev-parse -q --verify "refs/tags/v$v" >/dev/null || git ls-remote --exit-code --tags origin "refs/tags/v$v" >/dev/null; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
             echo "Tag v$v already exists: nothing to release."
           else
