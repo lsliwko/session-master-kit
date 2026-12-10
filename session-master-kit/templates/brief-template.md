@@ -8,7 +8,10 @@ Copy, fill every section, keep it tight. The master checks the result against se
 - MODEL: top model = master, design, judgement, user corrections (default). `sonnet` = reviewers, check runs, translations, scripted fixes,
   demo scripts, doc slimming, mechanical batch work. `haiku` = read-only mechanical sweeps with a clear pass/fail (inventories, grep/count/scan
   reports, log and status summaries, ledger and registry bookkeeping, link and key checks); never judgement, design, code edits or questions
-  to the user. Write the model in the brief.
+  to the user. `fable` = exception tier, NOT a default: only when extended thinking is clearly needed and the top model is not enough
+  (deep multi-step reasoning or proofs the top model failed at or cannot do in one pass, e.g. a hard algorithm/AI-planning design,
+  a subtle concurrency or save-compatibility analysis). Never for routine code, UI, art, boards, docs or checks. `brief --model fable`
+  requires `--fable-reason "..."`, which is written into the brief. Write the model in the brief.
 - ONE OWNER AGENT PER JOB while its feedback loop lasts: send the user's next correction to that agent (SendMessage) while its history is
   < ~150k tokens and the job is the same; FRESH agent (pointing at the status file) above that, when orphaned, or for a different job.
 - ONE OWNER PER SHARED ARTIFACT (9.9.0): while an agent is editing a file or asset (one large picture, one data file), follow-up requests
@@ -69,7 +72,7 @@ Copy, fill every section, keep it tight. The master checks the result against se
    (each question with options names them (a)/(b) and the DEFAULT a bare "OK" means; the master adds it with q-add --default)
    COST: <paid API calls / $; or none>
    Rules/pitfalls learned -> the HOW TO now.
-8. MODEL: <top | sonnet | haiku> (see token rules).
+8. MODEL: <top | sonnet | haiku | fable> (see token rules; default top = opus; fable only with a stated reason).
 ```
 
 ## Master side (before any demo or "done" to the user)

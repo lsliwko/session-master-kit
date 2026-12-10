@@ -2,7 +2,7 @@
 
 Coordination for many Claude Code sessions and sub-agents working on one project: one master session, older sessions that finish their own work and stand down, sub-agents that follow the project's rules, and fewer tokens spent.
 
-**Version 10.2.0** (see `VERSION`; `CHANGELOG.md` explains the numbering). Download: every version is tagged `v<VERSION>` and published as a GitHub release with `session-master-kit-<VERSION>.zip` attached (Releases page). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts, which GitHub Actions runs on every push (Ubuntu with Python 3.12 and 3.8, real Windows, and an optional macOS job whose failures show as warnings only).
+**Version 10.3.0** (see `VERSION`; `CHANGELOG.md` explains the numbering). Download: every version is tagged `v<VERSION>` and published as a GitHub release with `session-master-kit-<VERSION>.zip` attached (Releases page). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts, which GitHub Actions runs on every push (Ubuntu with Python 3.12 and 3.8, real Windows, and an optional macOS job whose failures show as warnings only).
 
 ## Quick install
 
@@ -58,7 +58,7 @@ Biggest levers found: long-running sub-agents (context cap + fresh agent), whole
 **Token controls**
 - **Fresh sessions** once context passes about 200k tokens, with a hand-over through status files.
 - **One owner agent per job** while its history stays under about 150k tokens, so corrections don't pay for re-reading the docs.
-- **Model tiering.** The top model for the master, design, judgement and user corrections; Sonnet for reviewers, checks, translations and scripted fixes; Haiku for read-only mechanical sweeps with a clear pass/fail (inventories, grep/count/scan reports, log and status summaries, ledger and registry bookkeeping, link and key checks), never for judgement, design, code edits or questions to the user.
+- **Model tiering.** The top model for the master, design, judgement and user corrections; Sonnet for reviewers, checks, translations and scripted fixes; Haiku for read-only mechanical sweeps with a clear pass/fail (inventories, grep/count/scan reports, log and status summaries, ledger and registry bookkeeping, link and key checks), never for judgement, design, code edits or questions to the user. Fable (10.3.0) is an exception tier, never a default: only where extended thinking is clearly needed and the top model is not enough; `brief --model fable` is refused without `--fable-reason "..."`. The default stays the top model (Opus).
 - **Debounced batching.** Related user messages wait 20 seconds, and each new related message resets the timer, so they reach an agent as one message. Stop and cancel messages go out at once.
 - **Six-line reports** (done, checks, judgement calls, rules, questions, cost), because reports stay in the master's context for the rest of the session.
 - **Token ledger.** Each finished agent's token count is recorded, and `master.py tokens` shows totals by kind and model and the biggest agents.
@@ -84,6 +84,29 @@ Biggest levers found: long-running sub-agents (context cap + fresh agent), whole
 - **Reporting (10.2.0).** `brief JOB --task N` / `agent-add ... --task N[,N]` link an agent to tasks; `agent-done` then appends tokens, time and the exact model id to the tasks ledger (split evenly over several tasks); `t-tokens N TOKENS --seconds S` records master-session work. Further ledger fields: task category, outcome, rework reasons, external spend (`t-spend`), author waits (`t-wait`, automatic for blocking questions), links, change size, checks; question provenance (task, agent, session, model, source), answer type, preparation cost, the rule an answer became; UTC offset, kit version and batch id on every new event. Task entries show `- Tokens: 1.2M, agent time: 2h10m (3 agents), open 1d4h` and a `- Ledger:` line only when they have such data. `master.py report [--days D] [--by ...] [--metric tokens|time|usd] [--md]` ranks tasks, categories, agent kinds, models, kit versions, activities (reading docs, reading code, compile/test runs, image work, waiting, editing, agent spawning, ...), tools and files with share and trend, plus rework, default-OK and author-wait rates.
 - **Build staleness check.** `build-stale.py` reports whether sources are newer than the last build, so a demo never shows an old build.
 - **Keep-awake.** The machine stays awake for an hour after the master's last action (macOS `caffeinate`, Linux `systemd-inhibit`, Windows `SetThreadExecutionState`; skipped where no tool exists).
+
+## Reporting (10.2.0+)
+The kit answers "where do the tokens, time and money go?" from three append-only sources: the task and question ledger
+(`docs/ledger.jsonl`), the agent token ledger, and per-transcript session statistics (`session-stats.py`).
+
+- **Daily, weekly and monthly reports.** `master.py report --daily`, `--weekly`, `--monthly` (or `--days D`) cover the last 1, 7 or
+  30 days; every ranked row shows its share of the total and the trend against the previous period of the same length.
+  `--md` writes the report as a Markdown file in the state folder, ready to keep or share.
+- **Grouping.** `--by task | category | kind | model | kit | activity | tool | file | questions`: per task (T-number), per task
+  category (fixed configurable list, free agent kinds mapped onto it), per agent kind, per exact model id, per kit version (compare
+  token use between kit releases), per activity (reading docs, reading code, compile/test runs, image work, waiting/monitoring,
+  editing, agent spawning; configurable classification), per tool, per file read.
+- **Metrics.** `--metric tokens | time | usd`: Claude tokens, agent wall time, external spend (`t-spend`, e.g. image or voice APIs).
+- **Rates.** Rework rate (reopened/redone tasks and their reasons), default-OK rate of questions (how often a bare "OK" answered
+  a question), author-wait share (time blocked on the user versus working time), questions per task.
+- **Detailed tracing.** Every ledger event carries a timestamp with UTC offset, the session, the kit version and a batch id;
+  `t-history N` / `q-history N` replay one item event by event (who created it, which agents worked on it with which model,
+  tokens, time, spend, checks, rework, links to questions, demos and review folders). Questions record how they were created
+  (task, agent, session, model, source) and how they were answered (answer type, asked/answered times, re-ask reasons, the rule
+  an answer became). `master.py stats` and `tokens [--days D]` give the per-transcript and per-agent views (base and peak
+  context, requests, biggest results, re-reads).
+- **Linking work to tasks.** `brief JOB --task N`, `agent-add ... --task N`, `agent-done AGENT --tokens N --model ID --task N`,
+  `t-tokens N TOKENS --seconds S` for master-session work.
 
 ## Plugins (9.10.0)
 

@@ -13,7 +13,7 @@ fi
 export CLAUDE_SESSION_PID=$$ CLAUDE_PROJECT_DIR="$P" CLAUDE_MASTER_DIR="$T/state" MASTER_NO_CAFFEINE=1 MASTER_QUESTIONS_FILE="$T/q.md"
 M() { python3 -I "$P/session-master-kit/master.py" "$@"; }
 fail=0; ok() { if [ "$1" = 0 ]; then echo "PASS $2"; else echo "FAIL $2"; fail=1; fi; }
-cmp -s "$P/VERSION" "$P/session-master-kit/VERSION" && [ "$(M version 2>&1 | grep -o '[0-9]*\.[0-9]*\.[0-9]*' | head -1)" = "$(tr -d ' \r\n' <"$P/VERSION")" ]; ok $? "VERSION files equal and master.py version matches (10.2.0)"
+cmp -s "$P/VERSION" "$P/session-master-kit/VERSION" && [ "$(M version 2>&1 | grep -o '[0-9]*\.[0-9]*\.[0-9]*' | head -1)" = "$(tr -d ' \r\n' <"$P/VERSION")" ]; ok $? "VERSION files equal and master.py version matches (10.3.0)"
 M --help 2>&1 | grep -q "status-all"; ok $? "usage lists v7 commands"
 M --help 2>&1 | grep -q "t-add"; ok $? "usage lists v8 t-add"
 python3 -I -c "import json,sys; json.load(open(sys.argv[1]))" "$P/settings.hooks.example.json"; ok $? "settings example is valid JSON"
@@ -41,6 +41,13 @@ grep -q "Edit tool" "$P/session-master-kit/briefs/jobx.md"; ok $? "brief has Edi
 grep -q "SHOWCASE RULE" "$P/session-master-kit/briefs/jobx.md"; ok $? "brief has showcase rule (9.4.0)"
 M brief jobx 2>&1 | grep -q "NOT overwritten"; ok $? "brief never overwrites an existing brief (9.4.0)"
 M brief-check jobx >/dev/null 2>&1; [ $? = 1 ]; ok $? "brief-check fails while placeholders are left (9.4.0)"
+grep -q "MODEL: top" "$P/session-master-kit/briefs/jobx.md"; ok $? "brief default model is top (10.3.0)"
+M brief jobf --no-register --model fable 2>&1 | grep -q "needs --fable-reason"; ok $? "brief --model fable without a reason refused (10.3.0)"
+[ ! -f "$P/session-master-kit/briefs/jobf.md" ]; ok $? "refused fable brief wrote nothing (10.3.0)"
+M brief jobg --no-register --model fable --fable-reason "proof of save compatibility across 4 versions" >/dev/null 2>&1
+grep -q "MODEL: fable (reason: proof of save compatibility" "$P/session-master-kit/briefs/jobg.md"; ok $? "brief --model fable with a reason writes it into MODEL (10.3.0)"
+M report --weekly >/dev/null 2>&1; ok $? "report --weekly runs (10.3.0)"
+M report --daily --monthly >/dev/null 2>&1; [ $? = 2 ]; ok $? "report with two period flags refused (10.3.0)"
 printf '%s\n' "# x" "STATUS: DONE" > "$P/docs/agent-status/older-job.md"
 M brief jobz --continues older-job --no-register 2>/dev/null; grep -q "read the newest 2-3): docs/agent-status/older-job.md" "$P/session-master-kit/briefs/jobz.md"; ok $? "brief --continues puts that status file first (9.4.0)"
 export MASTER_TASKS_FILE="$T/t.md"

@@ -189,7 +189,10 @@ Measured in the first project: 10 agents in one morning = 1.7M tokens, ~170k eac
 - **Model tiering:** top model = master, design, judgement, user corrections; `sonnet` = reviewers, check runs, translations, scripted
   fixes, demo scripts, doc work, mechanical batches; `haiku` = read-only mechanical sweeps with a clear pass/fail (inventories,
   grep/count/scan reports, log and status summaries, ledger and registry bookkeeping, link and key checks), never judgement, design, code
-  edits or questions to the user. The reviewer only checks evidence, so quality holds. `master.py agent-done ... --model haiku` and `tokens` take any model name.
+  edits or questions to the user; `fable` = exception tier for work where extended thinking is clearly needed and the top model
+  is not enough (deep multi-step reasoning, hard algorithm or analysis work); never a default: `brief --model fable` is refused
+  without `--fable-reason "..."` (>= 20 characters), which is written into the brief's MODEL line. Default model: top (opus).
+  The reviewer only checks evidence, so quality holds. `master.py agent-done ... --model haiku` and `tokens` take any model name.
 - **One owner agent per job** while the user's feedback loop on it lasts: corrections go to that agent by SendMessage while its history
   is < ~150k tokens; above that, orphaned, or a different job -> fresh agent from the status file. (Five fresh agents on one board = five
   times the doc reading.)

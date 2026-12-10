@@ -47,9 +47,9 @@ python3 -I session-master-kit/master.py q-cost N [--tokens T] [--usd X] | q-rule
                                                # also: t-add --category C --batch ID; t-done --outcome O [--superseded-by N] [--duplicate-of N];
                                                # t-reopen N --reason R; q-add --task N --agent JOB --session NAME --model ID --source S --category C --blocks N
                                                # --batch ID; q-asked N --reason TEXT; q-answer N TEXT --type default-ok|option|free-text|superseded
-python3 -I session-master-kit/master.py report [--days D] [--by task|category|kind|model|kit|activity|tool|file|questions] [--metric tokens|time|usd] [--top N] [--md]
+python3 -I session-master-kit/master.py report [--daily|--weekly|--monthly|--days D] [--by task|category|kind|model|kit|activity|tool|file|questions] [--metric tokens|time|usd] [--top N] [--md]
                                                # 10.2.0: what consumes tokens / time / spend; trend vs the previous D days; --md writes a file
-python3 -I session-master-kit/master.py brief JOB [--model M] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]]   # writes the filled agent-brief skeleton to tooling.briefs_dir/JOB.md
+python3 -I session-master-kit/master.py brief JOB [--model M] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]]   # writes the filled agent-brief skeleton to tooling.briefs_dir/JOB.md
 python3 -I session-master-kit/master.py brief-check JOB   # exit 1 while the brief file still has <placeholders>
                                                # from the brief template; 9.3.0: also registers the agent (agent-add) + load WARNING
 python3 -I session-master-kit/master.py keep-list [--names]   # 9.6.0: jobs no cleanup may delete (named in an OPEN question; status says NOT installed / ready to install / waiting)
@@ -1092,11 +1092,19 @@ def report(days=None, by=None, metric="tokens", top=10, md=False):
 
 def report_cmd(args):
 	args = list(args)
-	usage = ("usage: master.py report [--days D] [--by " + "|".join(REPORT_SECTIONS) + "] [--metric tokens|time|usd] [--top N] [--md]")
+	usage = ("usage: master.py report [--daily|--weekly|--monthly|--days D] [--by " + "|".join(REPORT_SECTIONS) + "] [--metric tokens|time|usd] [--top N] [--md]")
 	md = "--md" in args
 	args = [a for a in args if a != "--md"]
+	period = {"--daily": "1", "--weekly": "7", "--monthly": "30"}	# 10.3.0: period shortcuts (trend = the previous period of the same length)
+	chosen = [p for p in period if p in args]
+	if len(chosen) > 1 or (chosen and "--days" in args):
+		sys.stderr.write(usage + "\n  missing or wrong: use one of --daily, --weekly, --monthly, --days D\n")
+		sys.exit(2)
+	args = [a for a in args if a not in period]
 	try:
 		days, by, metric, top = _opt(args, "--days"), _opt(args, "--by"), _opt(args, "--metric", "tokens"), _opt(args, "--top", "10")
+		if chosen:
+			days = period[chosen[0]]
 	except IndexError:
 		sys.stderr.write(usage + "\n  missing or wrong: a value after a --flag\n")
 		sys.exit(2)
@@ -3459,7 +3467,7 @@ def brief(job, model="top", board=None, owner=None, register=True, continues=Non
 	if re.search(r"-\d{8}$", job):	# job already dated: no doubled date in the status file name
 		b = b.replace("<job>-<yyyymmdd>", job)
 	b = b.replace("<job>", job).replace("<yyyymmdd>", time.strftime("%Y%m%d"))
-	b = re.sub(r"<top \| sonnet \| haiku>", model, b)
+	b = re.sub(r"<top \| sonnet \| haiku(?: \| fable)?>", lambda _m: model, b)
 	# earlier status files of this job / board
 	sdir = os.path.join(REPO, TOOLING.get("status_dir", "docs/agent-status"))
 	toks = {_norm(job), _norm(job.split("-")[0])} | ({_norm(board)} if board else set())
@@ -4140,7 +4148,15 @@ def tooling_main(cmd, args):
 		reg = "--no-register" not in args
 		args = [a for a in args if a != "--no-register"]
 		task = _opt(args, "--task")	# 10.2.0
-		brief(job, _opt(args, "--model", "top"), _opt(args, "--board"), _opt(args, "--from"), reg, _opt(args, "--continues"),
+		model = _opt(args, "--model", "top")
+		if "fable" in (model or "").lower():	# 10.3.0: fable tier only with a stated reason (extended thinking clearly needed)
+			reason = _opt(args, "--fable-reason")
+			if not reason or len(reason.strip()) < 20:
+				sys.exit("--model fable needs --fable-reason \"why extended thinking is clearly needed (>= 20 chars)\"; "
+				         "default is the top model (opus): use fable only for deep multi-step reasoning the top model failed at "
+				         "or cannot do in one pass (see templates/brief-template.md MODEL)")
+			model = f"{model} (reason: {reason.strip()})"
+		brief(job, model, _opt(args, "--board"), _opt(args, "--from"), reg, _opt(args, "--continues"),
 		      parse_tasks(task) if task else None)
 	elif cmd == "brief-check" and len(args) == 1:
 		brief_check(args[0])
@@ -5282,7 +5298,7 @@ def _usage_missing(cmd, a):
 			return (u, "N (a number)")
 		return (u, "the text") if cmd != "q-asked" and len(a) < 2 else None
 	if cmd in ("brief", "brief-check"):
-		return (cmd + " JOB" + (" [--model M] [--board B] [--from OWNER] [--no-register] [--continues JOB2] [--task N[,N]]" if cmd == "brief" else ""), "JOB") \
+		return (cmd + " JOB" + (" [--model M] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2] [--task N[,N]]" if cmd == "brief" else ""), "JOB") \
 			if not a or a[0].startswith("-") else None
 	if cmd == "archive":
 		return ("archive JOB [JOB ...] | archive --orphaned-before DATE", "JOB") if not a else None

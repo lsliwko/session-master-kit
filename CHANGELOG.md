@@ -8,6 +8,13 @@ All versions were developed and tested with Claude Code on macOS. 9.0.0 adds Lin
 - **PATCH** = fixes and docs only.
 Releases before 9.1.0 were first numbered v1–v9; they are listed here as 1.0.0–9.0.0.
 
+## 10.3.0
+Backward compatible (minor): one new `brief` option; nothing existing changes.
+- **`fable` model tier.** Exception tier for agents where extended thinking is clearly needed and the top model is not enough (deep multi-step reasoning, hard algorithm or analysis work); never a default. `brief JOB --model fable` is refused without `--fable-reason "TEXT"` (at least 20 characters); with it the brief's MODEL line reads `fable (reason: TEXT)`. The default model stays `top` (opus). Template token rules, MODEL placeholder (`<top | sonnet | haiku | fable>`; the old three-option placeholder is still filled) and INSTRUCTIONS "Model tiering" updated.
+- **Report periods.** `master.py report --daily | --weekly | --monthly` = `--days 1 | 7 | 30` (trend against the previous period of the same length); combining them with each other or with `--days` is refused.
+- README "Reporting" section (periods, grouping, metrics, rates, detailed tracing, linking work to tasks).
+- Tests: `tests/test-kit.sh` (default model top, fable refused without a reason and writes nothing, fable reason written into MODEL, report period flags).
+
 ## 10.2.0
 Backward compatible (minor): new options, commands, ledger events and fields, two plugin events and the `report` command. Old ledger lines are read as before; view entries of items without 10.2.0 data are unchanged byte for byte; payloads of unlinked agents are unchanged.
 - **Every new ledger event** gets `ts` with the UTC offset (`2026-12-10T19:45:00+01:00`) and `kit` (the kit `VERSION`). New items (`add` events) get `batch`: the batch of the same session's previous add when it is at most 20 s old, else a new id (`--batch ID` on `q-add` / `t-add` sets it). These fields are never shown in views (history and `report` use them).
