@@ -13,11 +13,15 @@ Config (optional) session-master-kit/session-master.json (or the older .claude/s
 Env: MAIN_CONTEXT_SOFT / MAIN_CONTEXT_HARD override, MAIN_CONTEXT_OFF=1 disables. Fails open: any error -> exit 0, no output.
 Manual: main-context-hook.py --check TRANSCRIPT  -> "context Nk soft/hard -> ok|SOFT|HARD" (exit 0 = under soft, 1 = soft, 2 = hard).
 """
-import json, os, sys
+import importlib.util, json, os, sys
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
+_pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers.py"))
+P = importlib.util.module_from_spec(_pspec)
+_pspec.loader.exec_module(P)
+
 # 10.0.0: installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
-PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (P.env_project_dir() or os.getcwd())
 CFG = {}
 for _p in (os.path.join(PROJECT, ".claude", "session-master.json"), os.path.join(KIT_DIR, "session-master.json")):
 	try:
@@ -35,23 +39,8 @@ BANNER = CFG.get("banner", "TIME FOR NEW SESSION!")
 
 
 def last_context(path, nbytes=524288):
-	"""Last main-session (non-sidechain) assistant usage near the end of the transcript."""
-	with open(path, "rb") as f:
-		f.seek(0, 2)
-		size = f.tell()
-		f.seek(max(0, size - nbytes))
-		lines = f.read().decode("utf-8", "replace").splitlines()
-	for line in reversed(lines):
-		try:
-			r = json.loads(line)
-		except Exception:
-			continue
-		if not isinstance(r, dict) or r.get("type") != "assistant" or r.get("isSidechain"):
-			continue
-		u = (r.get("message") or {}).get("usage")
-		if u:
-			return (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0)
-	return 0
+	"""Last main-session (non-sidechain) usage near the end of the transcript (Claude, Antigravity/Gemini, Codex/GPT)."""
+	return P.last_context_tokens(path, main_only=True, nbytes=nbytes)
 
 
 def level_of(ctx):
@@ -88,15 +77,21 @@ def main():
 		sys.stdin.reconfigure(encoding="utf-8")
 	except Exception:
 		pass
-	data = json.load(sys.stdin)
+	raw = json.load(sys.stdin)
+	proto, data = P.normalize_hook_payload(raw)
+	# Antigravity PreInvocation fires before every model call in a turn; only evaluate once per user turn (invocationNum == 0)
+	if proto == "antigravity" and int(raw.get("invocationNum") or 0) != 0:
+		P.emit_context_injection(proto, "PreInvocation", None)
+		return
 	if data.get("agent_id"):
+		P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", None)
 		return
 	tp = os.path.expanduser(data.get("transcript_path") or "")
 	if not tp or not os.path.isfile(tp) or "subagents" in tp.replace("\\", "/").split("/")[:-1]:
+		P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", None)
 		return
 	msg = message(last_context(tp))
-	if msg:
-		print(json.dumps({"hookSpecificOutput": {"hookEventName": data.get("hook_event_name") or "UserPromptSubmit", "additionalContext": msg}}))
+	P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", msg)
 
 
 if __name__ == "__main__":

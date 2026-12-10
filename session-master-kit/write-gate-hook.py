@@ -13,11 +13,15 @@ Config in session-master-kit/session-master.json (or the older .claude/session-m
                                                            env WRITE_GATE_FLAG overrides, for tests)
 Fails open on bad input. Exit 2 = blocked.
 """
-import json, os, re, sys
+import importlib.util, json, os, re, sys
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
+_pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers.py"))
+P = importlib.util.module_from_spec(_pspec)
+_pspec.loader.exec_module(P)
+
 # 10.0.0: installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
-PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (P.env_project_dir() or os.getcwd())
 CONFIG = {}
 for _p in (os.path.join(PROJECT, ".claude", "session-master.json"), os.path.join(KIT_DIR, "session-master.json")):
 	try:
@@ -27,8 +31,8 @@ for _p in (os.path.join(PROJECT, ".claude", "session-master.json"), os.path.join
 		pass
 DIRS = [d for d in CONFIG.get("gate_dirs", []) if d]
 INSTALL = CONFIG.get("gate_install_command", "tools/install.py")
-_STATE = os.path.join(PROJECT, os.path.expanduser(CONFIG["state_dir"])) if CONFIG.get("state_dir") else \
-	os.path.join("~/.cache/claude-master", os.path.basename(PROJECT.rstrip("/\\")))
+_STATE = P.env_state_dir() or (os.path.join(PROJECT, os.path.expanduser(CONFIG["state_dir"])) if CONFIG.get("state_dir") else
+                               os.path.join("~/.cache/claude-master", os.path.basename(PROJECT.rstrip("/\\"))))
 FLAG = os.path.expanduser(os.environ.get("WRITE_GATE_FLAG") or CONFIG.get("gate_flag") or os.path.join(_STATE, "install-gate.on"))
 WRITE_RE = re.compile(r"(^|[;&|\s])(cp|mv|rsync|tee|ln|install|dd)\s|>>?|open\([^)]*['\"][wa]")
 
@@ -37,11 +41,12 @@ try:
 except Exception:
 	pass
 try:
-	data = json.load(sys.stdin)
+	raw = json.load(sys.stdin)
 except Exception:
 	sys.exit(0)
+proto, data = P.normalize_hook_payload(raw)
 if not DIRS or not os.path.exists(FLAG):
-	sys.exit(0)
+	sys.exit(P.emit_pre_tool_result(proto))
 tool = data.get("tool_name")
 inp = data.get("tool_input") or {}
 
@@ -56,7 +61,7 @@ elif tool == "Bash":
 	if INSTALL not in cmd and WRITE_RE.search(cmd):
 		blocked = hits(cmd)
 if blocked:
-	sys.stderr.write("Blocked by the install gate: writes into %s go only through %s (it checks backup, verification and provenance). "
-		"Gate flag: %s\n" % (", ".join(blocked), INSTALL, FLAG))
-	sys.exit(2)
-sys.exit(0)
+	reason = ("Blocked by the install gate: writes into %s go only through %s (it checks backup, verification and provenance). "
+	          "Gate flag: %s" % (", ".join(blocked), INSTALL, FLAG))
+	sys.exit(P.emit_pre_tool_result(proto, denied_reason=reason))
+sys.exit(P.emit_pre_tool_result(proto))

@@ -22,11 +22,15 @@ PostToolUse entry for it is in .claude/settings.json. `master.py claim` prints
 "CONTEXT CAP hook NOT installed" until it is. Hooks inside a sub-agent receive agent_id + agent_type (verified 2026-12-08 in a
 PreToolUse log); the agent's own transcript is <projects dir>/<session_id>/subagents/agent-<agent_id>.jsonl (verified).
 """
-import json, os, sys
+import importlib.util, json, os, sys
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
+_pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers.py"))
+P = importlib.util.module_from_spec(_pspec)
+_pspec.loader.exec_module(P)
+
 # 10.0.0: installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
-PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (P.env_project_dir() or os.getcwd())
 _cfg = {}
 for _p in (os.path.join(PROJECT, ".claude", "session-master.json"), os.path.join(KIT_DIR, "session-master.json")):
 	try:
@@ -34,8 +38,8 @@ for _p in (os.path.join(PROJECT, ".claude", "session-master.json"), os.path.join
 			_cfg.update(json.load(_f))
 	except Exception:
 		pass
-STATE = os.environ.get("CLAUDE_MASTER_DIR") or (os.path.join(PROJECT, os.path.expanduser(_cfg["state_dir"])) if _cfg.get("state_dir") else
-                                                 os.path.expanduser("~/.cache/claude-master/" + os.path.basename(os.path.abspath(PROJECT))))
+STATE = P.env_state_dir() or (os.path.join(PROJECT, os.path.expanduser(_cfg["state_dir"])) if _cfg.get("state_dir") else
+                              os.path.expanduser("~/.cache/claude-master/" + os.path.basename(os.path.abspath(PROJECT))))
 try:
 	CFG = _cfg.get("context_cap", {})
 	if str(_cfg.get("context_cap_hook", "")).strip().lower() in ("off", "false", "no", "disabled"):	# 9.9.0
@@ -77,20 +81,7 @@ def is_agent_transcript(data):
 
 
 def last_context(path, nbytes=262144):
-	with open(path, "rb") as f:
-		f.seek(0, 2)
-		size = f.tell()
-		f.seek(max(0, size - nbytes))
-		lines = f.read().decode("utf-8", "replace").splitlines()
-	for line in reversed(lines):
-		try:
-			r = json.loads(line)
-		except Exception:
-			continue
-		u = (r.get("message") or {}).get("usage") if r.get("type") == "assistant" else None
-		if u:
-			return (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0)
-	return 0
+	return P.last_context_tokens(path, main_only=False, nbytes=nbytes)
 
 
 def check(path):
@@ -120,12 +111,15 @@ def main():
 		sys.stdin.reconfigure(encoding="utf-8")
 	except Exception:
 		pass
-	data = json.load(sys.stdin)
+	raw = json.load(sys.stdin)
+	proto, data = P.normalize_hook_payload(raw)
 	path, key = is_agent_transcript(data)
 	if not path:
+		P.emit_post_tool_noop(proto)
 		return
 	ctx = last_context(path)
 	if ctx < CAP:
+		P.emit_post_tool_noop(proto)
 		return
 	level = 2 if ctx >= CAP * FACTOR else 1
 	sf = os.path.join(STATE, "context-cap.json")
@@ -136,6 +130,7 @@ def main():
 		st = {}
 	key = (data.get("session_id") or "") + "/" + key
 	if st.get(key, 0) >= level:
+		P.emit_post_tool_noop(proto)
 		return
 	st[key] = level
 	os.makedirs(STATE, exist_ok=True)
@@ -150,7 +145,10 @@ def main():
 	else:
 		msg = ("CONTEXT CAP EXCEEDED (%dk tokens, %.1fx the cap of %dk): STOP NOW. Do not start another step. Write the status file "
 		       "(done / left / next command), the last line `STATUS: PARTIAL <what is left>`, and report in the brief's format." % (k, ctx / CAP, CAP // 1000))
-	print(json.dumps({"hookSpecificOutput": {"hookEventName": data.get("hook_event_name") or "PostToolUse", "additionalContext": msg}}))
+	if proto == "antigravity":
+		print("{}")
+	else:
+		P.emit_context_injection(proto, data.get("hook_event_name") or "PostToolUse", msg)
 
 
 if __name__ == "__main__":

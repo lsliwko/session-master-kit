@@ -19,23 +19,29 @@ model, duration; tool calls per tool with the size of what they returned (chars/
 re-read from cache on every later request); the biggest results; files Read more than once; sub-agent briefs' size.
 "cost weight" = result tokens x requests that followed it (each later request re-reads it from cache): the real price of a big output.
 """
-import glob, json, os, re, sys, time
+import glob, importlib.util, json, os, re, sys, time
 from collections import Counter, defaultdict
 
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
+_prev_bc = sys.dont_write_bytecode
+sys.dont_write_bytecode = True
+_pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers.py"))
+P = importlib.util.module_from_spec(_pspec)
+_pspec.loader.exec_module(P)
+sys.dont_write_bytecode = _prev_bc
 
 
 def find_project():
-	"""10.0.0: in <project>/session-master-kit/ -> <project>; else $CLAUDE_PROJECT_DIR, else the nearest folder with .git/.claude."""
+	"""10.0.0 / 10.4.0: in <project>/session-master-kit/ -> <project>; else project env var or nearest VCS/agent root."""
 	if os.path.basename(KIT_DIR) == "session-master-kit":
 		return os.path.dirname(KIT_DIR)
-	p = os.environ.get("CLAUDE_PROJECT_DIR")
+	p = P.env_project_dir()
 	if p:
-		return os.path.abspath(p)
+		return p
 	d = os.getcwd()
 	while d != os.path.dirname(d):
-		if os.path.isdir(os.path.join(d, ".git")) or os.path.isdir(os.path.join(d, ".claude")):
+		if any(os.path.isdir(os.path.join(d, m)) for m in (".git", ".claude", ".agents", ".gemini", ".codex")):
 			return d
 		d = os.path.dirname(d)
 	return os.getcwd()
@@ -121,7 +127,7 @@ CWD = find_project()
 ACTIVITY_RULES = activity_rules(_config(CWD))
 PROJ = os.environ.get("CLAUDE_TRANSCRIPTS_DIR") or os.path.join(
 	os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects", re.sub(r"[^A-Za-z0-9]", "-", CWD))
-STATE = os.environ.get("CLAUDE_MASTER_DIR") or _state_dir_config(CWD) or os.path.expanduser("~/.cache/claude-master/" + os.path.basename(CWD))
+STATE = P.env_state_dir() or _state_dir_config(CWD) or os.path.expanduser("~/.cache/claude-master/" + os.path.basename(CWD))
 LEDGER = os.path.join(STATE, "session-stats.jsonl")
 
 
@@ -164,55 +170,97 @@ def _ts(s):
 		return None
 
 
-def analyse(path, kind):
+def analyse(path, kind, provider=None):
+	fmt = P.detect_transcript_format(path)
+	prov = provider or ("gemini" if fmt in ("antigravity", "gemini-cli") else ("gpt" if fmt == "codex" else "claude"))
 	seen_ids, usage = set(), Counter()
 	peak = last = first = 0
 	model, t0, t1 = "", None, None
-	tools = {}  # tool_use id -> (name, summary, request index)
+	tools = {}  # tool_use id -> (name, summary, request index, t_use)
 	per_tool = defaultdict(lambda: [0, 0, 0, 0])  # calls, result chars, cost weight, seconds (10.2.0: tool_use -> tool_result)
 	big, reads = [], Counter()
 	req_index = 0
-	results = []  # (request index at result, chars, name, summary)
+	results = []  # (request index at result, chars, name, summary, sec)
 	brief_chars = 0
-	for line in open(path, encoding="utf-8", errors="replace"):
-		try:
-			r = json.loads(line)
-		except ValueError:
-			continue
-		if not isinstance(r, dict):
-			continue
-		ts = r.get("timestamp")
-		if ts:
-			t0 = t0 or ts
-			t1 = ts
-		m = r.get("message") or {}
-		if r.get("type") == "assistant":
-			mid = m.get("id")
-			u = m.get("usage")
-			if u and mid not in seen_ids:
-				seen_ids.add(mid)
+
+	if fmt in ("antigravity", "gemini-cli", "codex"):
+		parser = {"antigravity": P.parse_antigravity_transcript,
+		          "gemini-cli": P.parse_gemini_cli_transcript,
+		          "codex": P.parse_codex_transcript}[fmt]
+		for ev in parser(path):
+			ts = ev.get("ts")
+			if ts:
+				t0 = t0 or ts
+				t1 = ts
+			ek = ev.get("kind")
+			if ek == "request":
 				req_index += 1
-				for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"):
-					usage[k] += u.get(k) or 0
-				ctx = (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0)
+				usage["input_tokens"] += ev.get("input") or 0
+				usage["cache_read_input_tokens"] += ev.get("cache_read") or 0
+				usage["cache_creation_input_tokens"] += ev.get("cache_creation") or 0
+				usage["output_tokens"] += ev.get("output") or 0
+				ctx = (ev.get("input") or 0) + (ev.get("cache_read") or 0) + (ev.get("cache_creation") or 0)
 				peak, last = max(peak, ctx), ctx
 				first = first or ctx
-				model = m.get("model") or model
-			for c in m.get("content") or []:
-				if isinstance(c, dict) and c.get("type") == "tool_use":
-					tools[c.get("id")] = (c.get("name"), short(c.get("input"), c.get("name")), req_index, _ts(ts))
-					if c.get("name") == "Read":
-						reads[short(c.get("input"), "Read")] += 1
-					if c.get("name") == "Agent":
-						brief_chars += len(str((c.get("input") or {}).get("prompt") or ""))
-		elif r.get("type") == "user" and isinstance(m.get("content"), list):
-			for c in m["content"]:
-				if isinstance(c, dict) and c.get("type") == "tool_result":
-					name, summ, _, t_use = tools.get(c.get("tool_use_id"), ("?", "", 0, None))
-					n = result_len(c.get("content"))
-					t_res = _ts(ts)
-					sec = max(t_res - t_use, 0) if t_use is not None and t_res is not None else 0
-					results.append((req_index, n, name, summ, sec))
+				model = ev.get("model") or model
+				for cname, cargs in ev.get("tool_uses") or []:
+					if cname == "Read":
+						reads[short(cargs, "Read")] += 1
+					if cname == "Agent":
+						brief_chars += len(str((cargs or {}).get("prompt") or ""))
+			elif ek == "tool_use_only":
+				cname, cargs = ev.get("tool"), ev.get("args") or {}
+				if cname == "Read":
+					reads[short(cargs, "Read")] += 1
+				if cname == "Agent":
+					brief_chars += len(str(cargs.get("prompt") or ""))
+			elif ek == "tool_result":
+				cname = ev.get("tool") or "?"
+				summ = short(ev.get("args") or {}, cname)
+				t_use = _ts(ev.get("t_use"))
+				t_res = _ts(ts)
+				sec = max(t_res - t_use, 0) if t_use is not None and t_res is not None else 0
+				results.append((req_index, ev.get("chars") or 0, cname, summ, sec))
+	else:
+		for line in open(path, encoding="utf-8", errors="replace"):
+			try:
+				r = json.loads(line)
+			except ValueError:
+				continue
+			if not isinstance(r, dict):
+				continue
+			ts = r.get("timestamp")
+			if ts:
+				t0 = t0 or ts
+				t1 = ts
+			m = r.get("message") or {}
+			if r.get("type") == "assistant":
+				mid = m.get("id")
+				u = m.get("usage")
+				if u and mid not in seen_ids:
+					seen_ids.add(mid)
+					req_index += 1
+					for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"):
+						usage[k] += u.get(k) or 0
+					ctx = (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0)
+					peak, last = max(peak, ctx), ctx
+					first = first or ctx
+					model = m.get("model") or model
+				for c in m.get("content") or []:
+					if isinstance(c, dict) and c.get("type") == "tool_use":
+						tools[c.get("id")] = (c.get("name"), short(c.get("input"), c.get("name")), req_index, _ts(ts))
+						if c.get("name") == "Read":
+							reads[short(c.get("input"), "Read")] += 1
+						if c.get("name") == "Agent":
+							brief_chars += len(str((c.get("input") or {}).get("prompt") or ""))
+			elif r.get("type") == "user" and isinstance(m.get("content"), list):
+				for c in m["content"]:
+					if isinstance(c, dict) and c.get("type") == "tool_result":
+						name, summ, _, t_use = tools.get(c.get("tool_use_id"), ("?", "", 0, None))
+						n = result_len(c.get("content"))
+						t_res = _ts(ts)
+						sec = max(t_res - t_use, 0) if t_use is not None and t_res is not None else 0
+						results.append((req_index, n, name, summ, sec))
 	acts = defaultdict(lambda: [0, 0, 0, 0])	# 10.2.0: per activity: calls, result chars, cost weight, seconds
 	targets = defaultdict(lambda: [0, 0, 0, 0])	# 10.2.0: per (tool, target)
 	for (ri, n, name, summ, sec) in results:
@@ -236,8 +284,12 @@ def analyse(path, kind):
 	except Exception:
 		pass
 	total_in = usage["input_tokens"] + usage["cache_read_input_tokens"] + usage["cache_creation_input_tokens"]
+	try:
+		rel = os.path.relpath(path, PROJ) if os.path.abspath(path).startswith(os.path.abspath(PROJ)) else path
+	except ValueError:
+		rel = path
 	return {
-		"file": os.path.relpath(path, PROJ), "kind": kind, "model": model, "start": (t0 or "")[:16], "duration_s": dur,
+		"file": rel, "provider": prov, "kind": kind, "model": model, "start": (t0 or "")[:16], "duration_s": dur,
 		"requests": req_index, "input": usage["input_tokens"], "cache_read": usage["cache_read_input_tokens"],
 		"cache_creation": usage["cache_creation_input_tokens"], "output": usage["output_tokens"], "total_in": total_in,
 		"peak_context": peak, "last_context": last, "base_context": first, "brief_chars": brief_chars,
@@ -329,16 +381,33 @@ def summary(days):
 		      f"x requests = {sum(r.get('base_context',0)*r['requests'] for r in rows)/1e6:,.1f}M of {sum(r['total_in'] for r in rows)/1e6:,.1f}M input")
 
 
-def newest_session():
-	files = glob.glob(os.path.join(PROJ, "*.jsonl"))
-	return os.path.basename(max(files, key=os.path.getmtime))[:-6] if files else None
+def all_sessions(provider=None):
+	return P.discover_sessions(CWD, provider=provider)
+
+
+def newest_session(provider=None):
+	ss = all_sessions(provider=provider)
+	return ss[0] if ss else None
+
+
+def collect_sessions(sess_list, echo):
+	rows = []
+	for s in sess_list:
+		for p, kind in s["files"]:
+			row = analyse(p, kind, provider=s["provider"])
+			row["session"] = s["sid"]
+			rows.append(row)
+			if echo:
+				print(fmt(row))
+	return rows
 
 
 def collect(sids, echo):
+	"""Backward-compatible helper taking Claude session id strings."""
 	rows = []
 	for sid in sids:
 		for p, kind in session_files(sid):
-			row = analyse(p, kind)
+			row = analyse(p, kind, provider="claude")
 			row["session"] = sid
 			rows.append(row)
 			if echo:
@@ -346,19 +415,21 @@ def collect(sids, echo):
 	return rows
 
 
-def brief():
-	sid = newest_session()
-	if not sid:
-		print("stats: no transcript found in " + PROJ)
+def brief(provider=None):
+	s = newest_session(provider=provider)
+	if not s:
+		print("stats: no transcript found (checked Claude, Gemini/Antigravity, GPT/Codex)")
 		return
-	rows = collect([sid], False)
+	sid = s["sid"]
+	rows = collect_sessions([s], False)
 	upsert(rows)
 	k = lambda n: f"{n/1000:,.0f}k"
 	ses = [r for r in rows if r["kind"] == "session"]
 	ags = [r for r in rows if r["kind"] != "session"]
 	if ses:
 		r = ses[0]
-		print(f"stats: session {sid[:8]} req={r['requests']} in={k(r['total_in'])} out={k(r['output'])} base_ctx={k(r['base_context'])} peak_ctx={k(r['peak_context'])}")
+		extra = f" [{r.get('provider')}:{r['model']}]" if r.get("provider") and r.get("provider") != "claude" else ""
+		print(f"stats: session {sid[:8]} req={r['requests']} in={k(r['total_in'])} out={k(r['output'])} base_ctx={k(r['base_context'])} peak_ctx={k(r['peak_context'])}{extra}")
 	if ags:
 		big = max(ags, key=lambda r: r["peak_context"])
 		print(f"stats: {len(ags)} agent(s) in={k(sum(r['total_in'] for r in ags))}; largest peak {k(big['peak_context'])} ({big['kind'][:40]})"
@@ -392,28 +463,40 @@ def main():
 		sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 	except Exception:
 		pass
-	a = sys.argv[1:]
+	a = list(sys.argv[1:])
+	prov = None
+	if "--provider" in a:
+		idx = a.index("--provider")
+		if idx + 1 < len(a):
+			prov = a[idx + 1].lower()
+			if prov == "all":
+				prov = None
+			del a[idx:idx + 2]
 	cmd = a[0] if a else "show"
 	if cmd == "summary":
 		summary(int(a[a.index("--days") + 1]) if "--days" in a else 0); return
 	if cmd == "brief":
-		brief(); return
+		brief(provider=prov); return
 	if cmd == "agent-tokens" and len(a) > 1:
 		agent_tokens(a[1]); return
 	if cmd not in ("show", "record"):
 		print(__doc__); sys.exit(1)
+	ss = all_sessions(provider=prov)
 	if len(a) > 1 and a[1] == "--all":
-		sids = [os.path.basename(p)[:-6] for p in glob.glob(PROJ + "/*.jsonl")]
+		picked = ss
 	elif len(a) > 1:
-		sids = [a[1]]
+		target = a[1]
+		picked = [s for s in ss if s["sid"] == target or s["sid"].startswith(target)]
+		if not picked and os.path.isfile(target):
+			picked = [{"provider": prov, "sid": os.path.splitext(os.path.basename(target))[0], "main_path": target, "mtime": 0, "files": [(target, "session")]}]
 	else:
-		sids = [newest_session()]
-	if not sids or not sids[0]:
-		print("no transcript found in " + PROJ); return
-	rows = collect(sids, len(sids) == 1)
+		picked = ss[:1]
+	if not picked:
+		print("no transcript found (checked Claude, Gemini/Antigravity, GPT/Codex)"); return
+	rows = collect_sessions(picked, len(picked) == 1)
 	if cmd == "record":
 		upsert(rows)
-		print(f"recorded {len(rows)} transcript(s) of {len(sids)} session(s) -> {LEDGER}")
+		print(f"recorded {len(rows)} transcript(s) of {len(picked)} session(s) -> {LEDGER}")
 
 
 if __name__ == "__main__":

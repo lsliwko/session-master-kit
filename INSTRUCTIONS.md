@@ -8,6 +8,8 @@ lost reports. This kit makes the newest session the **master** and turns older o
 arguments removed or changed, hook configuration the user must change, a migration step is needed); MINOR = new features, commands or hooks
 that are backward compatible (old state + settings keep working); PATCH = fixes and docs only. Earlier releases v1-v9 = 1.0.0-9.0.0.
 
+**10.4.0** adds native multi-provider support (**Claude Code**, **Gemini / Antigravity**, and **GPT / Codex**) via `session-master-kit/providers.py`: process/session detection (`claude`, `agy`, `gemini`, `codex`), multi-protocol hook I/O, multi-provider transcript parsing in `session-stats.py` and context hooks, and `model_tiers`. Backward compatible. See "10.4.0: multi-provider".
+
 **10.2.0** adds reporting: tokens, time and exact model per task (agents linked with `brief`/`agent-add --task`, `agent-done`
 events, `t-tokens`), more task and question fields in the ledger (category, outcome, rework, spend, waits, links, size, checks;
 question provenance, answer type, cost, rules; UTC offset, kit version and batch id on every new event) and `master.py report`
@@ -292,6 +294,13 @@ A plugin is a module with optional `version`, `requires` and a required `registe
 `brief_written`, `after_demo_queued`, `after_demo_done`, `stop`, `session_start`, `subagent_stop`, `pre_compact`, `notification`,
 `session_end`, custom `plugin.<plugin>.<event>`. Plugins never start agents. Signatures, payload fields, decision format, worked
 examples, a test template and troubleshooting: [PLUGINS.md](PLUGINS.md) (complete events table: section 4.3).
+
+## 10.4.0: multi-provider (Claude Code, Gemini / Antigravity, GPT / Codex)
+MINOR, backward compatible: existing Claude Code state, hooks, transcripts, and configs work unchanged.
+- **Provider module (`session-master-kit/providers.py`).** Stdlib-only adapter auto-detecting `claude` / `claude-code`, `agy` / `gemini` / `antigravity` (including `--add-dir=<repo>`), and `codex` / `@openai/codex`. Supports neutral env aliases (`$SESSION_MASTER_PROJECT_DIR`, `$SESSION_MASTER_DIR`, `$SESSION_MASTER_PID`, `$SESSION_MASTER_PROVIDER`) alongside `$CLAUDE_*`, `$GEMINI_*`, and `$CODEX_*`.
+- **Hook protocols.** All kit hooks auto-detect Antigravity camelCase protojson (`.agents/hooks.json`, example `hooks.antigravity.example.json`), Gemini CLI (`.gemini/settings.json`, example `settings.hooks.gemini-cli.example.json`), Codex/GPT (`settings.hooks.codex.example.json`), and Claude Code (`.claude/settings.json`).
+- **Transcript stats & context hooks.** `session-stats.py` (`--provider claude|gemini|gpt|all`), `main-context-hook.py`, `context-cap-hook.py`, and `master.py stop-hook` read Claude JSONL, Antigravity `transcript.jsonl`, Gemini CLI session JSON, and Codex/GPT JSONL transcripts.
+- **Model tiering.** Configure `model_tiers` in `session-master.json` to map `top` / `mid` / `light` / `deep` per provider (explicit model names pass through unchanged).
 
 ## 10.1.0: plugin hooks, events, actions
 MINOR, backward compatible: nothing existing changes; projects without the new hook entries see no difference.

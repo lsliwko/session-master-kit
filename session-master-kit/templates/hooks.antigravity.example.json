@@ -1,0 +1,50 @@
+{
+  "session-master": {
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ../session-master-kit/master.py hook",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "python3 -I ../session-master-kit/write-gate-hook.py",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ../session-master-kit/agent-brief-hook.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ../session-master-kit/master.py agent-hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 -I ../session-master-kit/main-context-hook.py",
+        "timeout": 10
+      }
+    ]
+  }
+}

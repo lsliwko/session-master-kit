@@ -7,7 +7,12 @@
   "handover": {"max_lines": 60, "max_chars": 5000},
   "start_load": {"files": [], "token_chars": 4},
   "todo_file": "TODO.md",
-  "brief_hook_exempt_types": ["web-fetch", "claude-code-guide", "statusline-setup", "Explore"],
+  "brief_hook_exempt_types": ["web-fetch", "claude-code-guide", "statusline-setup", "Explore", "research", "browser", "image-generator", "explorer", "read-only"],
+  "model_tiers": {
+    "claude": {"top": "opus", "mid": "sonnet", "light": "haiku", "deep": "fable"},
+    "gemini": {"top": "pro", "mid": "flash", "light": "flash_lite", "deep": "pro-high"},
+    "gpt": {"top": "gpt-5", "mid": "gpt-5-mini", "light": "gpt-5-nano", "deep": "o3"}
+  },
   "gate_dirs": [],
   "gate_install_command": "tools/install.py",
   "context_cap_hook": "on",

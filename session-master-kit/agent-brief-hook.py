@@ -8,11 +8,15 @@ Config (optional) in session-master-kit/session-master.json (or the older .claud
   "messages": {"brief_hook_blocked": "..."}                (10.0.0: own block text; {rules} = hard_rules_file, {template} = brief template)
 Fails open on bad input. Exit 2 = blocked (stderr goes back to the model).
 """
-import json, os, sys
+import importlib.util, json, os, sys
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
+_pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers.py"))
+P = importlib.util.module_from_spec(_pspec)
+_pspec.loader.exec_module(P)
+
 # 10.0.0: installed in <project>/session-master-kit/ -> the project is the folder above it
-PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (P.env_project_dir() or os.getcwd())
 CONFIG = {}
 for _p in (os.path.join(PROJECT, ".claude", "session-master.json"), os.path.join(KIT_DIR, "session-master.json")):
 	try:
@@ -21,7 +25,7 @@ for _p in (os.path.join(PROJECT, ".claude", "session-master.json"), os.path.join
 	except Exception:
 		pass
 RULES = CONFIG.get("hard_rules_file", "docs/hard-rules.md")
-EXEMPT = set(CONFIG.get("brief_hook_exempt_types", ["web-fetch", "claude-code-guide", "statusline-setup", "Explore"]))
+EXEMPT = set(CONFIG.get("brief_hook_exempt_types", P.DEFAULT_EXEMPT_AGENT_TYPES))
 TEMPLATE = (CONFIG.get("tooling") or {}).get("template") or "session-master-kit/templates/brief-template.md"
 BLOCKED = ('Blocked: every agent brief must start with "Read {rules} first (whole) and write `Hard rules read: {rules}` at the top of '
            'your status file." (template: {template}). Add it and start the agent again.')
@@ -31,20 +35,20 @@ try:
 except Exception:
 	pass
 try:
-	data = json.load(sys.stdin)
+	raw = json.load(sys.stdin)
 except Exception:
 	sys.exit(0)
+proto, data = P.normalize_hook_payload(raw)
 if data.get("tool_name") != "Agent":
-	sys.exit(0)
+	sys.exit(P.emit_pre_tool_result(proto))
 inp = data.get("tool_input") or {}
 if inp.get("subagent_type") in EXEMPT:
-	sys.exit(0)
+	sys.exit(P.emit_pre_tool_result(proto))
 if RULES in (inp.get("prompt") or ""):
-	sys.exit(0)
+	sys.exit(P.emit_pre_tool_result(proto))
 text = BLOCKED.format(rules=RULES, template=TEMPLATE)
 try:
 	text = (CONFIG.get("messages") or {}).get("brief_hook_blocked", BLOCKED).format(rules=RULES, template=TEMPLATE)
 except Exception:
 	pass
-sys.stderr.write(text + "\n")
-sys.exit(2)
+sys.exit(P.emit_pre_tool_result(proto, denied_reason=text))

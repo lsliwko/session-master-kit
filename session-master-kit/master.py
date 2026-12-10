@@ -356,6 +356,33 @@ def is_claude_cmd(cmd):
 	return False
 
 
+def _load_providers():
+	import importlib.util
+	prev = sys.dont_write_bytecode
+	sys.dont_write_bytecode = True
+	try:
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers.py")
+		spec = importlib.util.spec_from_file_location("session_master_providers", path)
+		mod = importlib.util.module_from_spec(spec)
+		spec.loader.exec_module(mod)
+		return mod
+	finally:
+		sys.dont_write_bytecode = prev
+
+
+P = _load_providers()
+
+
+def detect_provider_cmd(cmd):
+	"""10.4.0: provider of CMD ('claude' | 'gemini' | 'gpt' | None)."""
+	return P.detect_provider_cmd(cmd, win=is_windows())
+
+
+def is_agent_session_cmd(cmd):
+	"""10.4.0: True for any supported AI session process (Claude, Gemini/Antigravity, GPT/Codex)."""
+	return detect_provider_cmd(cmd) is not None
+
+
 def detach_kwargs():
 	"""Popen kwargs that detach the child from this process/terminal."""
 	if is_windows():
@@ -428,16 +455,16 @@ KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 def find_project():
 	"""10.0.0: master.py in <project>/session-master-kit/ -> <project> (whatever the cwd or $CLAUDE_PROJECT_DIR, so tools that import
-	this file from other folders see the same project). Other locations: $CLAUDE_PROJECT_DIR, else the nearest folder above the cwd
-	with .git or .claude, else the cwd."""
+	this file from other folders see the same project). Other locations: $SESSION_MASTER_PROJECT_DIR / $CLAUDE_PROJECT_DIR /
+	$GEMINI_PROJECT_DIR / $CODEX_PROJECT_DIR, else the nearest folder above the cwd with .git/.claude/.agents/.gemini/.codex."""
 	if os.path.basename(KIT_DIR) == KIT_FOLDER:
 		return os.path.dirname(KIT_DIR)
-	p = os.environ.get("CLAUDE_PROJECT_DIR")
+	p = P.env_project_dir()
 	if p:
-		return os.path.abspath(p)
+		return p
 	d = os.getcwd()
 	while d != os.path.dirname(d):
-		if os.path.isdir(os.path.join(d, ".git")) or os.path.isdir(os.path.join(d, ".claude")):
+		if any(os.path.isdir(os.path.join(d, m)) for m in (".git", ".claude", ".agents", ".gemini", ".codex")):
 			return d
 		d = os.path.dirname(d)
 	return os.getcwd()
@@ -465,9 +492,9 @@ def load_config():
 PROJECT = find_project()
 KIT_REL = os.path.relpath(KIT_DIR, PROJECT).replace(os.sep, "/") if os.path.splitdrive(KIT_DIR)[0] == os.path.splitdrive(PROJECT)[0] else KIT_DIR
 CONFIG = load_config()
-STATE = os.environ.get("CLAUDE_MASTER_DIR") or (os.path.normpath(os.path.join(PROJECT, os.path.expanduser(CONFIG["state_dir"])))
-                                                 if CONFIG.get("state_dir") else
-                                                 os.path.expanduser("~/.cache/claude-master/" + os.path.basename(PROJECT)))
+STATE = P.env_state_dir() or (os.path.normpath(os.path.join(PROJECT, os.path.expanduser(CONFIG["state_dir"])))
+                              if CONFIG.get("state_dir") else
+                              os.path.expanduser("~/.cache/claude-master/" + os.path.basename(PROJECT)))
 LOCK = os.path.join(STATE, "master.json")
 GUARD = LOCK + ".flock"
 INBOX = os.path.join(STATE, "master-inbox.jsonl")
@@ -505,22 +532,37 @@ PRIVATE_MARKER = CONFIG.get("private_marker", "")
 WRITE_HINT = re.compile(r">|sed\s+-i|open\([^)]*['\"][wa]|\.write|tee\s|cp\s|mv\s|python3?\s+-\s*<<")
 
 
-def session_pid(start=None):
-	"""Nearest ancestor whose command is the claude CLI (Windows: claude.exe, or node running claude-code). Fallback when none is found:
-	$CLAUDE_SESSION_PID (a live pid), for shells started outside the session."""
+def session_pid_and_provider(start=None):
+	"""10.4.0: nearest ancestor matching Claude, Gemini/Antigravity, or GPT/Codex -> (pid, provider).
+	Fallback: $SESSION_MASTER_PID / $CLAUDE_SESSION_PID / $GEMINI_SESSION_PID / $CODEX_SESSION_PID."""
 	pid = start or os.getppid()
 	for _ in range(30):
 		info = ps(pid)
 		if not info:
 			break
 		ppid, cmd = info
-		if is_claude_cmd(cmd):
-			return pid
+		prov = detect_provider_cmd(cmd)
+		if prov:
+			return pid, prov
 		if pid <= 1:
 			break
 		pid = ppid
-	env = os.environ.get("CLAUDE_SESSION_PID", "")
-	return int(env) if env.isdigit() and alive(int(env)) else None
+	env_pid = P.env_session_pid()
+	if env_pid and alive(env_pid):
+		info = ps(env_pid)
+		prov = detect_provider_cmd(info[1]) if info else None
+		return env_pid, prov or P.env_provider_hint()
+	return None, P.env_provider_hint()
+
+
+def session_pid(start=None):
+	"""Nearest ancestor whose command is a supported agent session (claude, agy/gemini, codex), or session PID env var."""
+	return session_pid_and_provider(start)[0]
+
+
+def session_provider(start=None):
+	"""10.4.0: detected provider of the current session ('claude' | 'gemini' | 'gpt' | None)."""
+	return session_pid_and_provider(start)[1]
 
 
 def read_lock():
@@ -540,22 +582,14 @@ def write_lock(data):
 
 
 def session_ids(pid):
-	"""9.4.0: this session's Claude Code session id and cross-session messaging socket (env of the claude CLI; empty when the
-	CLI sets none). The socket file is named after the session's pid, so a socket that does not name this pid is ignored."""
-	out = {}
-	sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-	if sid:
-		out["session_id"] = sid
-	sock = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET", "")
-	if sock and str(pid) in os.path.basename(sock):
-		out["socket"] = sock
-	return out
+	"""9.4.0 / 10.4.0: this session's provider, session id, and optional messaging socket."""
+	return P.env_session_ids(pid, provider=session_provider())
 
 
 def claim(name):
-	me = session_pid()
+	me, prov = session_pid_and_provider()
 	if not me:
-		sys.exit("cannot find this session's claude process")
+		sys.exit("cannot find this session's agent process (claude / agy / gemini / codex; or set $SESSION_MASTER_PID)")
 	os.makedirs(os.path.dirname(LOCK), exist_ok=True)
 	with open(GUARD, "a+") as g:
 		lock_ex(g)
@@ -565,7 +599,7 @@ def claim(name):
 			prev.insert(0, {k: old.get(k) for k in ("name", "pid", "since", "session_id", "socket")})
 		prev = [p for p in prev if p.get("pid") != me]
 		write_lock({"name": name, "pid": me, "since": time.strftime("%Y-%m-%d %H:%M:%S"), "previous": prev, **session_ids(me)})
-	print(f"MASTER = {name} (pid {me})")
+	print(f"MASTER = {name} (pid {me}" + (f", provider {prov}" if prov else "") + ")")
 	plugin_event("master_claim", name=name, pid=me, previous_master=old.get("name") if old.get("pid") != me else None,
 	             older_sessions=[p.get("name") for p in prev], lock_path=LOCK, inbox_path=INBOX)	# 10.1.0
 	for p in prev:
@@ -1549,12 +1583,13 @@ def start_load():
 	{"files": [extra paths], "memory_index": path, "token_chars": 4}."""
 	cfg = CONFIG.get("start_load", {})
 	paths, seen = [], set()
-	for f in ("CLAUDE.md", "AGENTS.md"):
+	for f in ("CLAUDE.md", "GEMINI.md", "AGENTS.md"):
 		_start_imports(os.path.join(REPO, f), seen, paths)
 	for f in [HANDOVER, CONFIG.get("hard_rules_file", "docs/hard-rules.md")] + list(cfg.get("files", [])):
 		_start_imports(os.path.join(REPO, f), seen, paths)
-	for f in sorted(glob.glob(os.path.join(REPO, ".claude", "skills", "*", "SKILL.md"))):
-		_start_imports(f, seen, paths)
+	for skill_root in (".claude", ".agents", ".gemini", ".codex"):
+		for f in sorted(glob.glob(os.path.join(REPO, skill_root, "skills", "*", "SKILL.md"))):
+			_start_imports(f, seen, paths)
 	mem = cfg.get("memory_index") or os.path.join(os.path.expanduser("~"), ".claude", "projects", REPO.replace(os.sep, "-").replace(":", "-"), "memory", "MEMORY.md")
 	_start_imports(os.path.expanduser(mem), seen, paths)
 	per = int(cfg.get("token_chars", 4))
@@ -1713,14 +1748,13 @@ def _under(path, root):
 
 
 def repo_sessions():
-	"""Live claude processes working in this repo: [(age_seconds, pid)], youngest first. Working directory: lsof (macOS), /proc (Linux);
-	Windows has none -> the repo path must appear in the command line (known limit)."""
+	"""Live agent sessions (Claude, Gemini/Antigravity, GPT/Codex) working in this repo: [(age_seconds, pid)], youngest first."""
 	found = []
 	for r in proc_rows():
-		if not is_claude_cmd(r["cmd"]):
+		if not is_agent_session_cmd(r["cmd"]):
 			continue
 		cwd = proc_cwd(r["pid"])
-		if (cwd and _under(cwd, REPO)) or (cwd is None and os.path.normcase(REPO) in os.path.normcase(r["cmd"])):
+		if (cwd and _under(cwd, REPO)) or P.cmd_mentions_repo(r["cmd"], REPO):
 			found.append((r["age"], r["pid"]))
 	return sorted(found)
 
@@ -1762,27 +1796,26 @@ def master_blocks(me):
 
 def hook():
 	try:
-		data = json.load(sys.stdin)
+		raw = json.load(sys.stdin)
 	except Exception:
 		return 0
-	if not isinstance(data, dict):
+	if not isinstance(raw, dict):
 		return 0
+	proto, data = P.normalize_hook_payload(raw)
 	deny, allow = [], []
 	try:	# 9.10.0: plugin hook_check decisions; a deny blocks for every session, deny wins over allow
 		deny, allow = plugin_hook_checks(data)
 	except Exception:
 		pass
 	if deny:
-		print("BLOCKED (plugin): " + "; ".join(deny), file=sys.stderr)
-		return 2
-	rc = _hook_builtin(data)
-	if rc == 0 and allow:
-		print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
-		                                         "permissionDecisionReason": "plugin " + "; ".join(allow)}}))
-	return rc
+		return P.emit_pre_tool_result(proto, denied_reason="BLOCKED (plugin): " + "; ".join(deny))
+	blocked = _hook_builtin_reason(data)
+	if blocked:
+		return P.emit_pre_tool_result(proto, denied_reason=blocked)
+	return P.emit_pre_tool_result(proto, allow_reason=("plugin " + "; ".join(allow)) if allow else None)
 
 
-def _hook_builtin(data):
+def _hook_builtin_reason(data):
 	tool = data.get("tool_name", "")
 	inp = data.get("tool_input", {}) or {}
 	reason = None
@@ -1799,18 +1832,17 @@ def _hook_builtin(data):
 			reason = msg("blocked_master_only", marker=PRIVATE_MARKER) + (
 				f" (allowed with {PRIVATE_MARKER} = your own build folder)" if PRIVATE_MARKER and not custom else "")
 	if not reason:
-		return 0
+		return None
 	me = session_pid()
 	owner = master_blocks(me)
 	if not owner:
-		return 0
-	print(f"BLOCKED (master lock): {reason}. Master is {owner}. Send it what you need (SendMessage) instead. "
-	      + msg("blocked_rules"), file=sys.stderr)
-	return 2
+		return None
+	return (f"BLOCKED (master lock): {reason}. Master is {owner}. Send it what you need instead. "
+	        + msg("blocked_rules"))
 
 
-# ---- hooks (kit v7): both FAIL OPEN, never block, never error the tool call ----
-AGENT_HOOK_EXEMPT = {"web-fetch", "claude-code-guide", "statusline-setup", "Explore"}
+# ---- hooks (kit v7 / 10.4.0 multi-provider): both FAIL OPEN, never block, never error the tool call ----
+AGENT_HOOK_EXEMPT = set(P.DEFAULT_EXEMPT_AGENT_TYPES)
 def _status_res():
 	"""(after 'Status file:', anywhere) regexes for <status_dir>/<job>.md in a brief (TOOLING["status_dir"])."""
 	sd = re.escape(TOOLING.get("status_dir", "docs/agent-status").strip("/"))
@@ -1853,24 +1885,29 @@ def session_owner_name(me):
 
 
 def agent_hook():
-	"""PostToolUse hook on the Agent tool: registers the started agent (agent-add) when its brief names a status file
+	"""PostToolUse hook on Agent/invoke_subagent: registers the started agent when its brief names a status file
 	docs/agent-status/<job>.md. Name = <job>; agent id kept as agent_id. A sync agent that already completed is not registered."""
-	data = json.load(sys.stdin)
+	raw = json.load(sys.stdin)
+	proto, data = P.normalize_hook_payload(raw)
 	if data.get("tool_name") != "Agent":
+		P.emit_post_tool_noop(proto)
 		return
 	inp = data.get("tool_input") or {}
 	if inp.get("subagent_type") in AGENT_HOOK_EXEMPT:
+		P.emit_post_tool_noop(proto)
 		return
 	prompt = inp.get("prompt") or ""
 	r_named, r_any = _status_res()
 	m = r_named.search(prompt) or r_any.search(prompt)
 	if not m:
+		P.emit_post_tool_noop(proto)
 		return
 	status = m.group(1)
 	if os.path.isabs(status) and _under(status, REPO):
 		status = os.path.relpath(status, REPO).replace("\\", "/")
 	resp = data.get("tool_response")
 	if isinstance(resp, dict) and str(resp.get("status", "")).lower() in ("completed", "complete", "done"):
+		P.emit_post_tool_noop(proto)
 		return
 	job = os.path.splitext(os.path.basename(status))[0]
 	me = session_pid()
@@ -1881,6 +1918,7 @@ def agent_hook():
 			caffeine(60, quiet=True)
 		except Exception:
 			pass
+	P.emit_post_tool_noop(proto)
 
 
 Q_REF = re.compile(r"\bQ\d+\b")
@@ -1927,17 +1965,22 @@ def asks_unnumbered_question(text):
 
 
 def stop_hook():
-	"""Stop hook: the last assistant text asks the user something without a Q<n> -> systemMessage reminder (the open-questions rule)."""
-	data = json.load(sys.stdin)
+	"""Stop hook: the last assistant text asks the user something without a Q<n> -> reminder (the open-questions rule)."""
+	raw = json.load(sys.stdin)
+	proto, data = P.normalize_hook_payload(raw)
 	if isinstance(data, dict):
 		plugin_hook_event("stop", data)	# 10.1.0: observe-only plugin event, before the built-in reminder
 	if data.get("stop_hook_active"):
+		P.emit_stop_reminder(proto, None)
 		return
 	path = data.get("transcript_path")
 	if not path or not os.path.exists(os.path.expanduser(path)):
+		P.emit_stop_reminder(proto, None)
 		return
-	if asks_unnumbered_question(_last_assistant_text(os.path.expanduser(path))):
-		print(json.dumps({"systemMessage": msg("stop_hook")}))
+	if asks_unnumbered_question(P.last_assistant_text(os.path.expanduser(path))):
+		P.emit_stop_reminder(proto, msg("stop_hook"))
+	else:
+		P.emit_stop_reminder(proto, None)
 
 
 # per-project settings of the v5 tooling region below; override in session-master-kit/session-master.json under "tooling" (see INSTRUCTIONS.md)
@@ -3458,6 +3501,8 @@ def briefs_dir():
 
 
 def brief(job, model="top", board=None, owner=None, register=True, continues=None, tasks=None):
+	if isinstance(CONFIG.get("model_tiers"), dict) and model in ("top", "mid", "light", "deep"):
+		model = P.resolve_model_tier(model, provider=session_provider(), config=CONFIG)
 	tpl_path = os.path.join(REPO, TOOLING.get("template") or KIT_REL + "/templates/brief-template.md")
 	text = open(tpl_path).read()
 	m = re.search(r"(?s)```\n(.*?)\n```", text)
@@ -3972,8 +4017,8 @@ def platform_check():
 		line(cwd is None, "cwd: unknown on Windows (command-line match is used instead)")
 	else:
 		line(bool(cwd) and os.path.samefile(cwd, os.getcwd()), "cwd of own process")
-	sp = session_pid()
-	print(f"INFO session pid (claude ancestor or $CLAUDE_SESSION_PID): {sp}")
+	sp, prov = session_pid_and_provider()
+	print(f"INFO session pid (claude / agy / gemini / codex or $SESSION_MASTER_PID): {sp} (provider: {prov or 'none'})")
 	argv = keepawake_argv(5)
 	print("INFO keep-awake command: " + (" ".join(argv[:3]) if argv else "none on this system (no-op)"))
 	return 1 if bad else 0
@@ -4837,11 +4882,12 @@ def plugin_hook_event(event, data):
 	plugin_event(event, **{k: v for k, v in data.items() if isinstance(k, str) and k not in ("event", "time")})
 
 
-def _context_hook(kind, hook_event, first_arg, data):
-	"""Run every loaded plugin's KIND callbacks (func(FIRST_ARG, data)); print the joined texts as additionalContext of HOOK_EVENT."""
+def _context_hook(kind, hook_event, first_arg, data, protocol="claude"):
+	"""Run every loaded plugin's KIND callbacks (func(FIRST_ARG, data)); emit joined texts in PROTOCOL's native format."""
 	import types
 	recs = [r for r in _loaded_plugins() if r[kind]]
 	if not recs:
+		P.emit_context_injection(protocol, hook_event, None)
 		return
 	ro = types.MappingProxyType(dict(data))
 	texts = []
@@ -4850,53 +4896,56 @@ def _context_hook(kind, hook_event, first_arg, data):
 			t = _prompt_text(_plugin_call(rec, "on_" + {"prompt": "prompt", "session": "session_start"}[kind], f, first_arg, ro))
 			if t:
 				texts.append(t)
-	if texts:
-		print(json.dumps({"hookSpecificOutput": {"hookEventName": hook_event, "additionalContext": "\n".join(texts)}}))
+	P.emit_context_injection(protocol, hook_event, "\n".join(texts) if texts else None)
 
 
 def prompt_hook():
-	"""10.1.0: UserPromptSubmit hook. Every loaded plugin's on_prompt(prompt, data) runs (plugins in name order); non-empty texts are
-	joined with newlines and printed as {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": TEXT}}.
-	No text = no output. Exceptions in a callback: one stderr line, skipped. Always exit 0."""
-	data = _read_hook_json()
-	if data is None:
+	"""10.1.0 / 10.4.0: UserPromptSubmit / PreInvocation hook. Runs plugin on_prompt callbacks and emits native context."""
+	raw = _read_hook_json()
+	if raw is None:
 		return 0
-	_context_hook("prompt", "UserPromptSubmit", data.get("prompt") if isinstance(data.get("prompt"), str) else "", data)
+	proto, data = P.normalize_hook_payload(raw)
+	if proto == "antigravity" and int(raw.get("invocationNum") or 0) != 0:
+		P.emit_context_injection(proto, "PreInvocation", None)
+		return 0
+	_context_hook("prompt", data.get("hook_event_name") or "UserPromptSubmit", data.get("prompt") if isinstance(data.get("prompt"), str) else "", data, protocol=proto)
 	return 0
 
 
 def session_hook():
-	"""10.1.0: SessionStart hook. Fires the plugin event session_start, then every on_session_start(source, data); texts are printed
-	as additionalContext of SessionStart (same rules as prompt_hook). Always exit 0."""
-	data = _read_hook_json()
-	if data is None:
+	"""10.1.0 / 10.4.0: SessionStart hook. Fires session_start plugin event + on_session_start callbacks."""
+	raw = _read_hook_json()
+	if raw is None:
 		return 0
+	proto, data = P.normalize_hook_payload(raw)
 	plugin_hook_event("session_start", data)
-	_context_hook("session", "SessionStart", data.get("source") if isinstance(data.get("source"), str) else "", data)
+	_context_hook("session", "SessionStart", data.get("source") if isinstance(data.get("source"), str) else "", data, protocol=proto)
 	return 0
 
 
 def event_hook():
-	"""10.1.0: observe-only hook for any Claude Code event in HOOK_EVENT_NAMES (hook_event_name of the JSON): fires that plugin event
-	with the JSON fields as payload. Unknown events: nothing. Prints nothing, always exit 0."""
-	data = _read_hook_json()
-	if data is None:
+	"""10.1.0 / 10.4.0: observe-only hook for lifecycle events in HOOK_EVENT_NAMES."""
+	raw = _read_hook_json()
+	if raw is None:
 		return 0
+	proto, data = P.normalize_hook_payload(raw)
 	ev = HOOK_EVENT_NAMES.get(str(data.get("hook_event_name", "")))
 	if ev:
 		plugin_hook_event(ev, data)
+	P.emit_post_tool_noop(proto)
 	return 0
 
 
 def post_hook():
-	"""10.1.0: PostToolUse hook. Every loaded plugin's on_post_tool(tool_name, tool_input, data) runs (plugins in name order); return
-	values are ignored, nothing is printed. Exceptions in a callback: one stderr line, skipped. Always exit 0."""
+	"""10.1.0 / 10.4.0: PostToolUse hook. Runs plugin on_post_tool callbacks (observe only)."""
 	import types
-	data = _read_hook_json()
-	if data is None:
+	raw = _read_hook_json()
+	if raw is None:
 		return 0
+	proto, data = P.normalize_hook_payload(raw)
 	recs = [r for r in _loaded_plugins() if r["post"]]
 	if not recs:
+		P.emit_post_tool_noop(proto)
 		return 0
 	tool = data.get("tool_name", "")
 	ti = data.get("tool_input", {})
@@ -4905,6 +4954,7 @@ def post_hook():
 	for rec in recs:
 		for f in rec["post"]:
 			_plugin_call(rec, "on_post_tool", f, tool, inp, ro)
+	P.emit_post_tool_noop(proto)
 	return 0
 
 
@@ -4986,7 +5036,7 @@ def usage_text():
 # session-master.json, which an install or upgrade never touches). `migrate` moves an older install (tools/session-master/ or a forked
 # folder) into it and leaves a thin forwarder at every old script path, so hooks, docs and scripts that name the old path keep working.
 FORWARDER_MARK = "SESSION-MASTER-KIT FORWARDER"
-_PROJECT_OWNED = ("plugins", "briefs", "session-master.json")	# in the kit folder, owned by the project: never copied or replaced
+_PROJECT_OWNED = ("plugins", "briefs", "session-master.json", ".state")	# in the kit folder, owned by the project: never copied or replaced
 _NOT_PAYLOAD = ("__pycache__", ".DS_Store")
 
 

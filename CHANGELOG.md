@@ -8,6 +8,16 @@ All versions were developed and tested with Claude Code on macOS. 9.0.0 adds Lin
 - **PATCH** = fixes and docs only.
 Releases before 9.1.0 were first numbered v1–v9; they are listed here as 1.0.0–9.0.0.
 
+## 10.4.0
+Backward compatible (minor): adds native multi-provider support for **Gemini (Antigravity IDE/App/CLI + Gemini CLI)** and **GPT (OpenAI Codex)** alongside **Claude Code**. Existing Claude Code configs, hooks, transcripts, and state files keep working unchanged.
+- **Provider layer (`session-master-kit/providers.py`).** Stdlib-only adapter module installed alongside `master.py`:
+  - **Session & process detection:** `session_pid()` / `repo_sessions()` / `platform-check` detect Claude (`claude`, `claude-code`), Gemini/Antigravity (`agy`, `gemini`, `antigravity`, including Antigravity's `--add-dir=<repo>` flag), and GPT/Codex (`codex`, `@openai/codex`), plus neutral env aliases (`$SESSION_MASTER_PROJECT_DIR`, `$SESSION_MASTER_DIR`, `$SESSION_MASTER_PID`, `$SESSION_MASTER_PROVIDER`) alongside `$CLAUDE_*`, `$GEMINI_*`, and `$CODEX_*`.
+  - **Multi-protocol hooks:** `master.py hook` / `agent-hook` / `stop-hook` / `prompt-hook` / `session-hook` / `post-hook`, `agent-brief-hook.py`, `write-gate-hook.py`, `main-context-hook.py`, and `context-cap-hook.py` auto-detect Antigravity camelCase protojson (`toolCall`, `PreInvocation`, `injectSteps`, `{"decision":"allow"|"deny"}`), Gemini CLI (`BeforeTool`/`BeforeAgent`), Codex/GPT, and Claude Code, normalizing tool names (`run_command`/`run_shell_command`/`shell` → `Bash`, `edit_file`/`replace`/`apply_patch` → `Edit`, `invoke_subagent`/`spawn_agent` → `Agent`).
+  - **Multi-provider transcripts & usage stats:** `session-stats.py` (with optional `--provider claude|gemini|gpt|all`), `main-context-hook.py`, `context-cap-hook.py`, and `master.py stop-hook` discover and parse Claude Code JSONL (`~/.claude/projects/`), Antigravity `transcript.jsonl` (`~/.gemini/antigravity*/brain/*/.system_generated/logs/`), Gemini CLI session JSON (`~/.gemini/tmp/`), and Codex/GPT JSONL (`~/.codex/sessions/`).
+  - **Model tiering & config:** canonical tiers (`top`, `mid`, `light`, `deep`) map per provider via `model_tiers` in `session-master.json` (Claude: `opus`/`sonnet`/`haiku`/`fable`; Gemini: `pro`/`flash`/`flash_lite`/`pro-high`; GPT: `gpt-5`/`gpt-5-mini`/`gpt-5-nano`/`o3`) while explicit model names pass through unchanged. `start-load` also checks `GEMINI.md` and `.agents`/`.gemini`/`.codex` skills; `_PROJECT_OWNED` adds `.state` so workspace-local state dirs are never copied by `master.py install`.
+- **Hook examples:** `hooks.antigravity.example.json`, `settings.hooks.gemini-cli.example.json`, `settings.hooks.codex.example.json` (also in `session-master-kit/templates/`).
+- **Tests:** `tests/test-kit-1040.py` (provider detection, model tiers, Claude/Antigravity/Gemini CLI/Codex hooks & transcript parsing), wired into `tests/test-kit.sh`.
+
 ## 10.3.1
 Fix (CI only; no kit code changes).
 - **Release job race.** Two pushes in quick succession ran two release jobs in parallel; both saw no tag `v<VERSION>` and the second `gh release create` failed. The release job now runs in concurrency group `release-main` (one at a time, none cancelled), and the skip check also asks the remote (`git ls-remote --tags origin`) for the tag, not only the checkout.

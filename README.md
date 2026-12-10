@@ -5,7 +5,7 @@ new session once the context grows large, but the old session often still has ag
 **master**: older sessions finish their own work, report to it and go idle, sub-agents follow the project's rules (enforced by hooks,
 not left to the model to remember), and every task, question and token is recorded.
 
-**Version 10.3.1** (see `VERSION`; every version is tagged `v<VERSION>` and published as a GitHub release with a zip). What each
+**Version 10.4.0** (see `VERSION`; every version is tagged `v<VERSION>` and published as a GitHub release with a zip). What each
 version added: [CHANGELOG.md](CHANGELOG.md). Full guide: [INSTRUCTIONS.md](INSTRUCTIONS.md). Plugins: [PLUGINS.md](PLUGINS.md).
 
 ## Quick install
@@ -66,6 +66,7 @@ python3 -I session-master-kit/master.py report --weekly --by task
 - **Plugins.** Project features in `session-master-kit/plugins/*.py` beside an unmodified `master.py`: commands, hook events, kit
   actions; `master.py plugins --check`. Guide: [PLUGINS.md](PLUGINS.md), summary: [INSTRUCTIONS.md "Plugins"](INSTRUCTIONS.md#plugins).
 - **Smaller tools.** Feedback ledger, build staleness check, keep-awake, TODO view, quote check after doc slimming.
+- **Multi-provider (10.4.0).** Native support for **Claude Code**, **Gemini (Antigravity IDE/App/CLI + Gemini CLI)**, and **GPT (OpenAI Codex)** via `session-master-kit/providers.py`: session detection, multi-protocol hooks (`hooks.antigravity.example.json`, `settings.hooks.gemini-cli.example.json`, `settings.hooks.codex.example.json`), multi-provider transcript stats (`session-stats.py`), and `model_tiers`.
 - **Cross-platform.** macOS, Linux and Windows; tests run in GitHub Actions on every push.
 
 ## Measured token savings

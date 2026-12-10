@@ -1,0 +1,814 @@
+#!/usr/bin/env python3
+"""Multi-provider adapter layer for session-master-kit (Claude Code, Gemini / Antigravity, GPT / Codex).
+
+Python 3.8+ standard library only. Keeps Claude Code 100% backward compatible while enabling:
+  - Process & session detection for Claude (`claude`), Gemini/Antigravity (`agy`, `gemini`, `antigravity`), and GPT/Codex (`codex`)
+  - Hook wire-protocol auto-detection, tool-call normalization, and native response formatting
+  - Transcript discovery and parsing (Claude JSONL, Antigravity `transcript.jsonl`, Gemini CLI JSON, Codex/GPT JSONL)
+  - Provider-aware model tiering (`top`, `mid`, `light`, `deep`) and neutral environment variable aliases
+"""
+import glob
+import hashlib
+import json
+import os
+import re
+import sys
+
+PROVIDERS = ("claude", "gemini", "gpt")
+
+DEFAULT_MODEL_TIERS = {
+	"claude": {"top": "opus", "mid": "sonnet", "light": "haiku", "deep": "fable"},
+	"gemini": {"top": "pro", "mid": "flash", "light": "flash_lite", "deep": "pro-high"},
+	"gpt": {"top": "gpt-5", "mid": "gpt-5-mini", "light": "gpt-5-nano", "deep": "o3"},
+}
+
+# Canonical tool-name mapping across providers -> Claude-style canonical names used by hooks & activity rules
+_TOOL_ALIASES = {
+	# Antigravity (Gemini)
+	"run_command": "Bash",
+	"edit_file": "Edit",
+	"write_file": "Write",
+	"read_file": "Read",
+	"invoke_subagent": "Agent",
+	"send_message": "SendMessage",
+	"search_web": "WebSearch",
+	"manage_task": "TaskOutput",
+	"manage_subagents": "TaskOutput",
+	# Gemini CLI
+	"run_shell_command": "Bash",
+	"replace": "Edit",
+	"read_many_files": "Read",
+	"google_web_search": "WebSearch",
+	"web_fetch": "WebFetch",
+	"search_file_content": "Grep",
+	"list_directory": "Glob",
+	# OpenAI Codex / GPT
+	"shell": "Bash",
+	"local_shell": "Bash",
+	"exec_command": "Bash",
+	"apply_patch": "Edit",
+	"spawn_agent": "Agent",
+}
+
+DEFAULT_EXEMPT_AGENT_TYPES = (
+	# Claude Code
+	"web-fetch", "claude-code-guide", "statusline-setup", "Explore",
+	# Antigravity / Gemini
+	"research", "browser", "image-generator",
+	# Codex / GPT
+	"explorer", "read-only",
+)
+
+
+# ---- Environment helpers (neutral aliases + full Claude backward compatibility) ----
+
+def env_project_dir():
+	for k in ("SESSION_MASTER_PROJECT_DIR", "CLAUDE_PROJECT_DIR", "GEMINI_PROJECT_DIR", "CODEX_PROJECT_DIR"):
+		v = os.environ.get(k)
+		if v:
+			return os.path.abspath(v)
+	return None
+
+
+def env_state_dir():
+	for k in ("SESSION_MASTER_DIR", "CLAUDE_MASTER_DIR", "GEMINI_MASTER_DIR", "CODEX_MASTER_DIR"):
+		v = os.environ.get(k)
+		if v:
+			return os.path.abspath(os.path.expanduser(v))
+	return None
+
+
+def env_session_pid():
+	for k in ("SESSION_MASTER_PID", "CLAUDE_SESSION_PID", "GEMINI_SESSION_PID", "CODEX_SESSION_PID", "OPENAI_SESSION_PID"):
+		v = os.environ.get(k, "")
+		if v.isdigit():
+			return int(v)
+	return None
+
+
+def env_provider_hint():
+	p = (os.environ.get("SESSION_MASTER_PROVIDER") or "").strip().lower()
+	if p in PROVIDERS:
+		return p
+	if os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CLAUDE_SESSION_PID"):
+		return "claude"
+	if os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or os.environ.get("GEMINI_SESSION_ID") or os.environ.get("GEMINI_SESSION_PID"):
+		return "gemini"
+	if os.environ.get("CODEX_SESSION_ID") or os.environ.get("OPENAI_SESSION_ID") or os.environ.get("CODEX_SESSION_PID"):
+		return "gpt"
+	return None
+
+
+def env_session_ids(pid, provider=None):
+	"""Return session metadata dict (provider, session_id, socket) from environment."""
+	out = {}
+	if provider:
+		out["provider"] = provider
+	sid = (os.environ.get("SESSION_MASTER_SESSION_ID")
+	       or os.environ.get("CLAUDE_CODE_SESSION_ID")
+	       or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+	       or os.environ.get("GEMINI_SESSION_ID")
+	       or os.environ.get("CODEX_SESSION_ID")
+	       or os.environ.get("OPENAI_SESSION_ID")
+	       or "")
+	if sid:
+		out["session_id"] = sid
+	sock = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET", "")
+	if sock and pid and str(pid) in os.path.basename(sock):
+		out["socket"] = sock
+	return out
+
+
+# ---- Process & Session Detection ----
+
+def _cmd_tokens(cmd, win=None):
+	if win is None:
+		win = sys.platform.startswith("win")
+	if win:
+		return [t.strip('"') for t in re.findall(r'"[^"]*"|\S+', cmd or "")]
+	return (cmd or "").split()
+
+
+def _exe_name(cmd, win=None):
+	if win is None:
+		win = sys.platform.startswith("win")
+	toks = _cmd_tokens(cmd, win=win)
+	if not toks:
+		return ""
+	if not win:
+		return os.path.basename(toks[0])
+	n = re.split(r"[\\/]", toks[0])[-1].lower()
+	return n[:-4] if n.endswith(".exe") else n
+
+
+def detect_provider_cmd(cmd, win=None):
+	"""Identify which AI coding agent CLI/hub owns CMD -> 'claude' | 'gemini' | 'gpt' | None."""
+	if not cmd:
+		return None
+	n = _exe_name(cmd, win=win)
+	toks = _cmd_tokens(cmd, win=win)
+	tail = toks[1:5]
+
+	# Claude Code
+	if n == "claude":
+		return "claude"
+	if n in ("node", "bun"):
+		if any(re.search(r"[\\/]claude-code[\\/]|[\\/]claude[\\/.]|[\\/]claude$", t) for t in tail):
+			return "claude"
+
+	# Gemini / Antigravity (agy CLI/hub, gemini CLI)
+	if n in ("agy", "gemini", "antigravity"):
+		return "gemini"
+	if n in ("node", "bun", "python", "python3"):
+		if any(re.search(r"[\\/](@google[\\/])?gemini-cli[\\/]|[\\/]gemini(\.js|\.mjs)?$|[\\/]antigravity([\\/]|$)", t) for t in tail):
+			return "gemini"
+
+	# GPT / OpenAI Codex CLI
+	if n in ("codex", "codex-cli"):
+		return "gpt"
+	if n in ("node", "bun", "python", "python3"):
+		if any(re.search(r"[\\/](@openai[\\/])?codex([\\/.]|$)", t) for t in tail):
+			return "gpt"
+
+	return None
+
+
+def is_agent_session_cmd(cmd, win=None):
+	return detect_provider_cmd(cmd, win=win) is not None
+
+
+def cmd_mentions_repo(cmd, repo):
+	"""True when CMD explicitly targets REPO (e.g. Antigravity's --add-dir=<repo> or workspace path)."""
+	if not cmd or not repo:
+		return False
+	norm_repo = os.path.normcase(os.path.normpath(repo))
+	norm_cmd = os.path.normcase(cmd)
+	return norm_repo in norm_cmd
+
+
+# ---- Model Tiering ----
+
+def resolve_model_tier(model, provider=None, config=None):
+	"""Resolve canonical tier ('top'|'mid'|'light'|'deep') for PROVIDER, or pass explicit model names through."""
+	if not model:
+		model = "top"
+	key = model.strip().lower()
+	tiers = {p: dict(v) for p, v in DEFAULT_MODEL_TIERS.items()}
+	if isinstance(config, dict) and isinstance(config.get("model_tiers"), dict):
+		for p, mapping in config["model_tiers"].items():
+			if isinstance(mapping, dict):
+				tiers.setdefault(p, {}).update(mapping)
+	prov = (provider or env_provider_hint() or "claude").lower()
+	if prov in tiers and key in tiers[prov]:
+		return tiers[prov][key]
+	return model
+
+
+# ---- Hook Wire-Protocol Adapter (Claude Code, Antigravity, Gemini CLI, Codex/GPT) ----
+
+def detect_hook_protocol(data):
+	"""Detect the caller's hook wire format from its JSON payload."""
+	if not isinstance(data, dict):
+		return "claude"
+	if "toolCall" in data or "hookEventName" in data or "conversationId" in data or "workspacePaths" in data:
+		return "antigravity"
+	if data.get("hook_event_name") in ("BeforeTool", "AfterTool", "BeforeAgent", "AfterAgent"):
+		return "gemini-cli"
+	if "codex_session_id" in data or data.get("provider") == "gpt":
+		return "codex"
+	return "claude"
+
+
+def canonical_tool_name(name):
+	if not name:
+		return ""
+	return _TOOL_ALIASES.get(name, name)
+
+
+def normalize_hook_payload(data):
+	"""Return (protocol, normalized_dict) with Claude-compatible keys plus original fields preserved."""
+	if not isinstance(data, dict):
+		return "claude", {}
+	proto = detect_hook_protocol(data)
+	norm = dict(data)
+	norm["_protocol"] = proto
+
+	if proto == "antigravity":
+		tc = data.get("toolCall") if isinstance(data.get("toolCall"), dict) else {}
+		raw_tool = tc.get("name") or data.get("tool_name") or ""
+		raw_args = tc.get("args") if isinstance(tc.get("args"), dict) else (data.get("tool_input") or {})
+		canon = canonical_tool_name(raw_tool)
+		inp = dict(raw_args)
+		if raw_tool == "run_command":
+			inp.setdefault("command", raw_args.get("CommandLine") or "")
+		elif raw_tool in ("edit_file", "write_file", "read_file"):
+			inp.setdefault("file_path", raw_args.get("Path") or "")
+		elif raw_tool == "invoke_subagent":
+			inp.setdefault("subagent_type", raw_args.get("TypeName") or "")
+			inp.setdefault("prompt", raw_args.get("Prompt") or "")
+			inp.setdefault("description", raw_args.get("Role") or "")
+		if canon:
+			norm["tool_name"] = canon
+			norm["raw_tool_name"] = raw_tool
+			norm["tool_input"] = inp
+		if "transcriptPath" in data:
+			norm.setdefault("transcript_path", data.get("transcriptPath"))
+		if "conversationId" in data:
+			norm.setdefault("session_id", data.get("conversationId"))
+		if "lastUserInput" in data:
+			norm.setdefault("prompt", data.get("lastUserInput"))
+		if "continuationActive" in data:
+			norm.setdefault("stop_hook_active", bool(data.get("continuationActive")))
+		if "hookEventName" in data:
+			norm.setdefault("hook_event_name", data.get("hookEventName"))
+		return proto, norm
+
+	if proto in ("gemini-cli", "codex"):
+		raw_tool = data.get("tool_name") or ""
+		raw_inp = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
+		canon = canonical_tool_name(raw_tool)
+		inp = dict(raw_inp)
+		if raw_tool in ("run_shell_command", "shell", "local_shell", "exec_command"):
+			inp.setdefault("command", raw_inp.get("command") or raw_inp.get("cmd") or "")
+		elif raw_tool in ("replace", "write_file", "read_file", "apply_patch"):
+			inp.setdefault("file_path", raw_inp.get("file_path") or raw_inp.get("path") or raw_inp.get("file") or "")
+		if canon:
+			norm["tool_name"] = canon
+			norm["raw_tool_name"] = raw_tool
+			norm["tool_input"] = inp
+		return proto, norm
+
+	return proto, norm
+
+
+def emit_pre_tool_result(protocol, denied_reason=None, allow_reason=None):
+	"""Write PreToolUse response in PROTOCOL's native format and return process exit code."""
+	if protocol == "antigravity":
+		if denied_reason:
+			print(json.dumps({"decision": "deny", "reason": denied_reason}))
+		else:
+			out = {"decision": "allow"}
+			if allow_reason:
+				out["reason"] = allow_reason
+			print(json.dumps(out))
+		return 0
+	if protocol == "gemini-cli":
+		if denied_reason:
+			print(json.dumps({"decision": "deny", "reason": denied_reason}))
+		else:
+			print(json.dumps({"decision": "allow"}))
+		return 0
+	# Claude Code & Codex default
+	if denied_reason:
+		sys.stderr.write(denied_reason.rstrip("\n") + "\n")
+		return 2
+	if allow_reason:
+		print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+		                                         "permissionDecisionReason": allow_reason}}))
+	return 0
+
+
+def emit_post_tool_noop(protocol):
+	if protocol == "antigravity":
+		print("{}")
+	return 0
+
+
+def emit_context_injection(protocol, event_name, text):
+	"""Emit injected context for SessionStart / UserPromptSubmit / PreInvocation / PostToolUse."""
+	if not text:
+		if protocol == "antigravity":
+			print("{}")
+		return 0
+	if protocol == "antigravity":
+		print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": text}}]}))
+		return 0
+	print(json.dumps({"hookSpecificOutput": {"hookEventName": event_name, "additionalContext": text}}))
+	return 0
+
+
+def emit_stop_reminder(protocol, text):
+	if not text:
+		if protocol == "antigravity":
+			print("{}")
+		return 0
+	if protocol == "antigravity":
+		print(json.dumps({"decision": "continue", "reason": text}))
+		return 0
+	print(json.dumps({"systemMessage": text}))
+	return 0
+
+
+# ---- Multi-Provider Transcript Discovery & Normalization ----
+
+def _claude_projects_dir(project_dir):
+	return os.environ.get("CLAUDE_TRANSCRIPTS_DIR") or os.path.join(
+		os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"),
+		"projects", re.sub(r"[^A-Za-z0-9]", "-", project_dir))
+
+
+def _antigravity_brain_dirs():
+	env = os.environ.get("ANTIGRAVITY_BRAIN_DIR") or os.environ.get("GEMINI_TRANSCRIPTS_DIR")
+	if env:
+		return [os.path.expanduser(env)]
+	home = os.path.expanduser("~")
+	out = []
+	for sub in ("antigravity", "antigravity-ide", "antigravity-cli"):
+		d = os.path.join(home, ".gemini", sub, "brain")
+		if os.path.isdir(d):
+			out.append(d)
+	return out
+
+
+def _gemini_cli_chat_dirs():
+	env = os.environ.get("GEMINI_CLI_TRANSCRIPTS_DIR")
+	if env:
+		return [os.path.expanduser(env)]
+	root = os.path.join(os.path.expanduser("~"), ".gemini", "tmp")
+	return [root] if os.path.isdir(root) else []
+
+
+def _codex_sessions_dir():
+	env = os.environ.get("CODEX_TRANSCRIPTS_DIR")
+	if env:
+		return os.path.expanduser(env)
+	d = os.path.join(os.path.expanduser("~"), ".codex", "sessions")
+	return d if os.path.isdir(d) else None
+
+
+def _file_mentions_project(path, project_dir, head_bytes=131072):
+	try:
+		with open(path, "rb") as f:
+			chunk = f.read(head_bytes).decode("utf-8", "replace")
+	except OSError:
+		return False
+	norm_p = os.path.abspath(project_dir).rstrip("/\\")
+	return norm_p in chunk or norm_p.replace("\\", "/") in chunk
+
+
+def _antigravity_subagent_ids(path):
+	"""Find subagent conversationIds launched via invoke_subagent in an Antigravity transcript."""
+	found = []
+	try:
+		with open(path, encoding="utf-8", errors="replace") as f:
+			text = f.read()
+	except OSError:
+		return found
+	# Look for conversationId values returned after invoke_subagent
+	for m in re.finditer(r'"conversationId"\s*:\s*\\?"([0-9a-f-]{8,})\\?"', text):
+		cid = m.group(1)
+		if cid not in found:
+			found.append(cid)
+	return found
+
+
+def discover_sessions(project_dir, provider=None):
+	"""Discover session transcripts for PROJECT_DIR across providers.
+
+	Returns list of dicts: {provider, sid, main_path, mtime, files: [(path, kind), ...]}.
+	"""
+	if provider in PROVIDERS:
+		wanted = {provider}
+	elif os.environ.get("CLAUDE_TRANSCRIPTS_DIR") and not any(
+			os.environ.get(k) for k in ("ANTIGRAVITY_BRAIN_DIR", "GEMINI_TRANSCRIPTS_DIR", "GEMINI_CLI_TRANSCRIPTS_DIR", "CODEX_TRANSCRIPTS_DIR")):
+		wanted = {"claude"}
+	else:
+		wanted = set(PROVIDERS)
+	sessions = []
+
+	# 1. Claude Code
+	if "claude" in wanted:
+		cdir = _claude_projects_dir(project_dir)
+		if os.path.isdir(cdir):
+			for p in glob.glob(os.path.join(cdir, "*.jsonl")):
+				sid = os.path.basename(p)[:-6]
+				files = [(p, "session")]
+				for sp in sorted(glob.glob(os.path.join(cdir, sid, "subagents", "*.jsonl"))):
+					kind = "agent"
+					meta = sp[:-6] + ".meta.json"
+					try:
+						mj = json.load(open(meta, encoding="utf-8"))
+						kind = "agent:" + (mj.get("description") or "")[:40] + ":" + (mj.get("model") or "")
+					except Exception:
+						pass
+					files.append((sp, kind))
+				try:
+					mt = os.path.getmtime(p)
+				except OSError:
+					mt = 0
+				sessions.append({"provider": "claude", "sid": sid, "main_path": p, "mtime": mt, "files": files})
+
+	# 2. Antigravity / Gemini
+	if "gemini" in wanted:
+		subagent_cids = set()
+		by_cid = {}
+		for bdir in _antigravity_brain_dirs():
+			for p in glob.glob(os.path.join(bdir, "*", ".system_generated", "logs", "transcript.jsonl")):
+				cid = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(p))))
+				by_cid[cid] = p
+		# Identify subagent transcripts referenced by parent conversations
+		parent_subs = {}
+		for cid, p in by_cid.items():
+			if not _file_mentions_project(p, project_dir):
+				continue
+			subs = [s for s in _antigravity_subagent_ids(p) if s != cid and s in by_cid]
+			if subs:
+				parent_subs[cid] = subs
+				subagent_cids.update(subs)
+		for cid, p in by_cid.items():
+			if cid in subagent_cids:
+				continue
+			if not _file_mentions_project(p, project_dir):
+				continue
+			files = [(p, "session")]
+			for scid in parent_subs.get(cid, []):
+				files.append((by_cid[scid], "agent:" + scid[:8]))
+			try:
+				mt = os.path.getmtime(p)
+			except OSError:
+				mt = 0
+			sessions.append({"provider": "gemini", "sid": cid, "main_path": p, "mtime": mt, "files": files})
+
+		# Gemini CLI JSON sessions (~/.gemini/tmp/<hash>/chats/session-*.json)
+		proj_hash = hashlib.sha256(os.path.abspath(project_dir).encode("utf-8")).hexdigest()
+		for gdir in _gemini_cli_chat_dirs():
+			for p in glob.glob(os.path.join(gdir, "*", "chats", "session-*.json")):
+				parent_hash = os.path.basename(os.path.dirname(os.path.dirname(p)))
+				if parent_hash != proj_hash and not _file_mentions_project(p, project_dir):
+					continue
+				sid = os.path.splitext(os.path.basename(p))[0]
+				try:
+					mt = os.path.getmtime(p)
+				except OSError:
+					mt = 0
+				sessions.append({"provider": "gemini", "sid": sid, "main_path": p, "mtime": mt, "files": [(p, "session")]})
+
+	# 3. OpenAI Codex / GPT
+	if "gpt" in wanted:
+		xdir = _codex_sessions_dir()
+		if xdir:
+			for p in glob.glob(os.path.join(xdir, "**", "*.jsonl"), recursive=True):
+				if not _file_mentions_project(p, project_dir, head_bytes=32768):
+					continue
+				sid = os.path.splitext(os.path.basename(p))[0]
+				try:
+					mt = os.path.getmtime(p)
+				except OSError:
+					mt = 0
+				sessions.append({"provider": "gpt", "sid": sid, "main_path": p, "mtime": mt, "files": [(p, "session")]})
+
+	sessions.sort(key=lambda s: s["mtime"], reverse=True)
+	return sessions
+
+
+def detect_transcript_format(path):
+	"""Sniff transcript file format: 'antigravity' | 'gemini-cli' | 'codex' | 'claude'."""
+	if path.endswith(".json"):
+		return "gemini-cli"
+	try:
+		with open(path, encoding="utf-8", errors="replace") as f:
+			for _ in range(10):
+				line = f.readline()
+				if not line:
+					break
+				line = line.strip()
+				if not line:
+					continue
+				r = json.loads(line)
+				if not isinstance(r, dict):
+					continue
+				if "step_index" in r or r.get("type") in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC"):
+					return "antigravity"
+				if r.get("type") in ("session_meta", "event_msg", "response_item"):
+					return "codex"
+				if r.get("type") in ("assistant", "user", "system", "progress", "file-history-snapshot"):
+					return "claude"
+	except Exception:
+		pass
+	return "claude"
+
+
+def _unquote_arg(v):
+	if isinstance(v, str) and len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+		try:
+			return json.loads(v)
+		except Exception:
+			return v[1:-1]
+	return v
+
+
+def _clean_agy_args(args):
+	if not isinstance(args, dict):
+		return {}
+	return {k: _unquote_arg(v) for k, v in args.items()}
+
+
+def last_context_tokens(path, main_only=False, nbytes=524288):
+	"""Return the last request's total context tokens (input + cache_read + cache_creation) for any provider."""
+	fmt = detect_transcript_format(path)
+	if fmt == "gemini-cli":
+		try:
+			with open(path, encoding="utf-8", errors="replace") as f:
+				doc = json.load(f)
+			for m in reversed(doc.get("messages") or []):
+				t = m.get("tokens") or {}
+				if t:
+					return int(t.get("input") or 0) + int(t.get("cached") or 0)
+		except Exception:
+			pass
+		return 0
+
+	try:
+		with open(path, "rb") as f:
+			f.seek(0, 2)
+			size = f.tell()
+			f.seek(max(0, size - nbytes))
+			lines = f.read().decode("utf-8", "replace").splitlines()
+	except OSError:
+		return 0
+
+	for line in reversed(lines):
+		try:
+			r = json.loads(line)
+		except Exception:
+			continue
+		if not isinstance(r, dict):
+			continue
+		if fmt == "antigravity":
+			if r.get("type") == "PLANNER_RESPONSE" and (r.get("input_tokens") or r.get("cache_read_tokens")):
+				return int(r.get("input_tokens") or 0) + int(r.get("cache_read_tokens") or 0)
+		elif fmt == "codex":
+			payload = r.get("payload") if isinstance(r.get("payload"), dict) else {}
+			info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
+			u = info.get("last_token_usage") or info.get("total_token_usage") or r.get("usage")
+			if isinstance(u, dict) and (u.get("input_tokens") or u.get("cached_input_tokens")):
+				return int(u.get("input_tokens") or 0) + int(u.get("cached_input_tokens") or 0)
+		else:
+			if r.get("type") != "assistant":
+				continue
+			if main_only and r.get("isSidechain"):
+				continue
+			u = (r.get("message") or {}).get("usage")
+			if u:
+				return int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
+	return 0
+
+
+def last_assistant_text(path, nbytes=262144):
+	"""Return text of the last assistant message across Claude, Antigravity, Gemini CLI, and Codex transcripts."""
+	fmt = detect_transcript_format(path)
+	if fmt == "gemini-cli":
+		try:
+			with open(path, encoding="utf-8", errors="replace") as f:
+				doc = json.load(f)
+			for m in reversed(doc.get("messages") or []):
+				if m.get("type") in ("gemini", "assistant") and m.get("content"):
+					return str(m["content"])
+		except Exception:
+			pass
+		return ""
+
+	try:
+		with open(path, "rb") as f:
+			f.seek(0, 2)
+			size = f.tell()
+			f.seek(max(0, size - nbytes))
+			lines = f.read().decode("utf-8", "replace").splitlines()
+	except OSError:
+		return ""
+
+	for line in reversed(lines):
+		try:
+			r = json.loads(line)
+		except Exception:
+			continue
+		if not isinstance(r, dict):
+			continue
+		if fmt == "antigravity":
+			if r.get("type") == "PLANNER_RESPONSE" and r.get("content"):
+				return str(r["content"])
+		elif fmt == "codex":
+			payload = r.get("payload") if isinstance(r.get("payload"), dict) else {}
+			if payload.get("type") == "message" and payload.get("role") == "assistant":
+				parts = [c.get("text", "") for c in payload.get("content") or [] if isinstance(c, dict)]
+				if any(t.strip() for t in parts):
+					return "\n".join(parts)
+		else:
+			if r.get("type") != "assistant":
+				continue
+			content = (r.get("message") or {}).get("content")
+			if isinstance(content, str):
+				return content
+			texts = [c.get("text", "") for c in content or [] if isinstance(c, dict) and c.get("type") == "text"]
+			if any(t.strip() for t in texts):
+				return "\n".join(texts)
+	return ""
+
+
+def parse_antigravity_transcript(path):
+	"""Yield normalized events from an Antigravity transcript.jsonl for session-stats.py."""
+	events = []
+	pending_calls = []  # queue of (name, args, ts) awaiting GENERIC result steps
+	try:
+		f = open(path, encoding="utf-8", errors="replace")
+	except OSError:
+		return events
+	with f:
+		for line in f:
+			try:
+				r = json.loads(line)
+			except ValueError:
+				continue
+			if not isinstance(r, dict):
+				continue
+			ts = r.get("created_at") or r.get("timestamp")
+			rtype = r.get("type")
+			if rtype == "PLANNER_RESPONSE":
+				calls = []
+				for tc in r.get("tool_calls") or []:
+					if not isinstance(tc, dict):
+						continue
+					raw_name = tc.get("name") or ""
+					canon = canonical_tool_name(raw_name)
+					args = _clean_agy_args(tc.get("args"))
+					if raw_name == "run_command":
+						args.setdefault("command", args.get("CommandLine") or "")
+					elif raw_name in ("read_file", "edit_file", "write_file"):
+						args.setdefault("file_path", args.get("Path") or "")
+					elif raw_name == "invoke_subagent":
+						args.setdefault("prompt", args.get("Prompt") or "")
+						args.setdefault("description", args.get("Role") or "")
+					calls.append((canon, args))
+					pending_calls.append((canon, args, ts))
+				events.append({
+					"kind": "request",
+					"ts": ts,
+					"model": r.get("model") or "",
+					"input": int(r.get("input_tokens") or 0),
+					"cache_read": int(r.get("cache_read_tokens") or 0),
+					"cache_creation": 0,
+					"output": int(r.get("output_tokens") or 0),
+					"tool_uses": calls,
+				})
+			elif rtype == "GENERIC" and pending_calls:
+				canon, args, t_use = pending_calls.pop(0)
+				content = r.get("content") or ""
+				events.append({
+					"kind": "tool_result",
+					"ts": ts,
+					"t_use": t_use,
+					"tool": canon,
+					"args": args,
+					"chars": len(content) if isinstance(content, str) else len(json.dumps(content)),
+				})
+	return events
+
+
+def parse_gemini_cli_transcript(path):
+	"""Yield normalized events from a Gemini CLI session-*.json file."""
+	events = []
+	try:
+		with open(path, encoding="utf-8", errors="replace") as f:
+			doc = json.load(f)
+	except Exception:
+		return events
+	for m in doc.get("messages") or []:
+		if not isinstance(m, dict):
+			continue
+		ts = m.get("timestamp")
+		if m.get("type") in ("gemini", "assistant"):
+			t = m.get("tokens") or {}
+			calls = []
+			for tc in m.get("toolCalls") or []:
+				if not isinstance(tc, dict):
+					continue
+				canon = canonical_tool_name(tc.get("name") or "")
+				args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+				calls.append((canon, args))
+				res = tc.get("result") or ""
+				events.append({
+					"kind": "tool_result",
+					"ts": ts,
+					"t_use": ts,
+					"tool": canon,
+					"args": args,
+					"chars": len(res) if isinstance(res, str) else len(json.dumps(res)),
+				})
+			events.append({
+				"kind": "request",
+				"ts": ts,
+				"model": m.get("model") or "",
+				"input": int(t.get("input") or 0),
+				"cache_read": int(t.get("cached") or 0),
+				"cache_creation": 0,
+				"output": int(t.get("output") or 0) + int(t.get("thoughts") or 0),
+				"tool_uses": calls,
+			})
+	return events
+
+
+def parse_codex_transcript(path):
+	"""Yield normalized events from an OpenAI Codex / GPT session JSONL file."""
+	events = []
+	calls_by_id = {}
+	model = ""
+	try:
+		f = open(path, encoding="utf-8", errors="replace")
+	except OSError:
+		return events
+	with f:
+		for line in f:
+			try:
+				r = json.loads(line)
+			except ValueError:
+				continue
+			if not isinstance(r, dict):
+				continue
+			ts = r.get("timestamp")
+			rtype = r.get("type")
+			payload = r.get("payload") if isinstance(r.get("payload"), dict) else {}
+			if rtype == "session_meta":
+				model = payload.get("model") or model
+			elif rtype == "event_msg" and payload.get("type") == "token_count":
+				info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
+				u = info.get("last_token_usage") or {}
+				if u:
+					events.append({
+						"kind": "request",
+						"ts": ts,
+						"model": model or payload.get("model") or "gpt",
+						"input": int(u.get("input_tokens") or 0),
+						"cache_read": int(u.get("cached_input_tokens") or 0),
+						"cache_creation": 0,
+						"output": int(u.get("output_tokens") or 0) + int(u.get("reasoning_output_tokens") or 0),
+						"tool_uses": [],
+					})
+			elif rtype == "response_item":
+				ptype = payload.get("type")
+				if ptype == "function_call":
+					canon = canonical_tool_name(payload.get("name") or "")
+					try:
+						args = json.loads(payload.get("arguments") or "{}")
+					except Exception:
+						args = {"raw": payload.get("arguments") or ""}
+					cid = payload.get("call_id") or ""
+					calls_by_id[cid] = (canon, args, ts)
+					events.append({
+						"kind": "tool_use_only",
+						"ts": ts,
+						"tool": canon,
+						"args": args,
+					})
+				elif ptype == "function_call_output":
+					cid = payload.get("call_id") or ""
+					canon, args, t_use = calls_by_id.get(cid, ("?", {}, ts))
+					out = payload.get("output") or ""
+					events.append({
+						"kind": "tool_result",
+						"ts": ts,
+						"t_use": t_use,
+						"tool": canon,
+						"args": args,
+						"chars": len(out) if isinstance(out, str) else len(json.dumps(out)),
+					})
+	return events
