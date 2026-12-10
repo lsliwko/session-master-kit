@@ -1,0 +1,75 @@
+"""Activity log: records every lifecycle event in a JSONL file and shows the newest ones (`master.py activity [N]`).
+
+Install: copy this file to tools/session-master/plugins/activity_log.py. Optional config in .claude/session-master.json:
+  "plugins": {"activity_log": {"max_lines": 2000, "events": ["agent_add", "agent_done", "q_add", "t_done"]}}
+("events" omitted = all events). The log lives in the kit state dir: <state dir>/plugins/activity_log/events.jsonl.
+`claim` prints how many events were recorded since the previous claim.
+"""
+import json
+import os
+
+version = "1.0.0"
+requires = ">=9.10"
+
+EVENTS = ("agent_add", "agent_done", "proc_add", "proc_end", "q_add", "q_answer", "t_add", "t_done", "handover_check")
+
+
+def register(api):
+	cfg = api.config()
+	max_lines = int(cfg.get("max_lines", 2000))
+	wanted = [e for e in (cfg.get("events") or EVENTS) if e in EVENTS]
+	path = api.state_path("events.jsonl")
+	mark = api.state_path("claim-mark")
+
+	def read():
+		try:
+			with open(path, encoding="utf-8") as f:
+				return [json.loads(l) for l in f if l.strip()]
+		except (OSError, ValueError):
+			return []
+
+	def record(payload):
+		with open(path, "a", encoding="utf-8") as f:
+			f.write(json.dumps(dict(payload), ensure_ascii=False, default=str) + "\n")
+		rows = read()
+		if len(rows) > max_lines:	# keep the newest max_lines
+			tmp = path + ".tmp"
+			with open(tmp, "w", encoding="utf-8") as f:
+				for r in rows[-max_lines:]:
+					f.write(json.dumps(r, ensure_ascii=False, default=str) + "\n")
+			os.replace(tmp, path)
+
+	def short(r):
+		keys = [k for k in ("id", "agent", "pid", "title", "state", "what", "text") if r.get(k) not in (None, "")]
+		return "%s %s %s" % (r.get("time", "?"), r.get("event", "?"), " ".join("%s=%s" % (k, str(r[k])[:60]) for k in keys[:3]))
+
+	def command(args):
+		n = int(args[0]) if args and args[0].isdigit() else 20
+		rows = read()
+		for r in rows[-n:]:
+			print(short(r))
+		if not rows:
+			print("activity log empty (%s)" % path)
+		return 0
+
+	def on_claim():
+		rows = read()
+		try:
+			with open(mark) as f:
+				seen = int(f.read().strip() or 0)
+		except (OSError, ValueError):
+			seen = 0
+		with open(mark, "w") as f:
+			f.write(str(len(rows)))
+		new = max(0, len(rows) - seen) if len(rows) >= seen else len(rows)
+		return "activity log: %d event(s) since the previous claim (`master.py activity`)" % new if new else None
+
+	def on_status():
+		rows = read()
+		return "last activity: " + short(rows[-1]) if rows else None
+
+	for ev in wanted:
+		api.on(ev, record)
+	api.command("activity", command, help="newest lifecycle events (default 20)", args="[N]")
+	api.on_claim(on_claim)
+	api.on_status(on_status)

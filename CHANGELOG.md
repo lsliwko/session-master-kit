@@ -8,6 +8,15 @@ All versions were developed and tested with Claude Code on macOS. 9.0.0 adds Lin
 - **PATCH** = fixes and docs only.
 Releases before 9.1.0 were first numbered v1–v9; they are listed here as 1.0.0–9.0.0.
 
+## 9.10.0
+Backward compatible (minor): one new command, one optional config key; nothing existing changes. Projects without plugins see no difference.
+- **Plugins.** Every `tools/session-master/plugins/*.py` (config `"plugins": {"dirs", "files"}`) with a `register(api)` function is loaded in name order; files starting with `_` are skipped. `"enabled"` / `"disabled"` lists in `.claude/session-master.json`, env `MASTER_NO_PLUGINS=1` loads none. A plugin that fails to load (exception, no `register`, unknown event, invalid name, duplicate name) is reported in one stderr line `plugin NAME: failed: <error>` and skipped; a `requires` that does not match the plugin API version is `skipped` with a message. The kit never downloads plugins.
+- **Plugin API** (`api.version` = 9.10.0): `command(name, func, help, args, min_args)` (listed in `--help`; built-in names and names taken by an earlier plugin are refused with a warning), `on_claim`, `on_status` (`status`, `status-all`), `on(event, func)` for `agent_add`, `agent_done`, `proc_add`, `proc_end`, `q_add`, `q_answer`, `t_add`, `t_done`, `handover_check` (read-only payloads with `event` and `time`), `brief_pitfalls` (lines added to `brief JOB`), `hook_check` (PreToolUse allow/deny; any deny blocks with the plugin's reason, deny wins, allow prints `permissionDecision: "allow"`), `config(section)`, `state_path(name)` (`<state dir>/plugins/<plugin>/`), `log(...)`. Exceptions in callbacks are reported in one line and never change a command's result.
+- **`master.py plugins [--check]`**: loaded / failed / skipped / disabled plugins with version and registrations; `--check` loads and registers without running any plugin command or callback, exit 1 on any problem.
+- **Examples** in `examples/plugins/`: `deploy_gate` (denies writes into configured folders until `deploy-gate open`), `keep_awake` (keep-awake process with claim/status line, no-op where unsupported), `activity_log` (records lifecycle events, `activity [N]`).
+- INSTRUCTIONS "Plugins": folder layout, installing, migrating a forked `master.py`, upgrading with plugins, API reference, events table, troubleshooting. README "Plugins" section.
+- Tests: `tests/test-kit-plugins.py` (unit), `tests/test-kit-plugins-e2e.py` (adoption steps end to end in a temp project), doc checks in `tests/test-kit.sh`.
+
 ## 9.9.0
 Backward compatible (minor): new warnings, one new flag, one optional config key; nothing existing changes.
 - **Long waits.** `proc-wait` docs and INSTRUCTIONS: start it with Bash `run_in_background` and `timeout` 7200000 (the harness stops background commands at its default 30-minute limit). `proc-wait` prints `re-arm: start proc-wait again` when it is stopped by SIGTERM (exit 143) and a re-arm note on `nothing to watch`.

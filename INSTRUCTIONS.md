@@ -1,4 +1,4 @@
-# Session-master kit 9.9.0: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
+# Session-master kit 9.10.0: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
 
 **Why:** long sessions get expensive. Start a NEW session whenever context gets big (~200k tokens), but leave the old one open until its
 background agents finish. Without rules, two sessions then act at once: duplicated work, clashing builds, two rewrites of the handover,
@@ -7,6 +7,9 @@ lost reports. This kit makes the newest session the **master** and turns older o
 **Version numbers (from 9.1.0; file `VERSION`, `master.py version`):** MAJOR.MINOR.PATCH. MAJOR = breaking (state file format, commands or
 arguments removed or changed, hook configuration the user must change, a migration step is needed); MINOR = new features, commands or hooks
 that are backward compatible (old state + settings keep working); PATCH = fixes and docs only. Earlier releases v1-v9 = 1.0.0-9.0.0.
+
+**9.10.0** adds plugins: project features in `tools/session-master/plugins/*.py` beside an unmodified `master.py`
+(`master.py plugins [--check]`). Backward compatible. See "Plugins".
 
 **9.7.0** adds the slim-handover tools (`start-load`, `HANDOVER TOO BIG`, `todo-open.py`, `quotes-check.py`, templates). Backward compatible. See "9.7.0: slim handover".
 
@@ -73,6 +76,7 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
    project's start skill / handover instructions.
 5. State lives in `~/.cache/claude-master/<project folder name>/` (override: `CLAUDE_MASTER_DIR`): `master.json` (lock),
    `master-inbox.jsonl` + `.cursor` (durable inbox), `procs.json` (process/agent registry).
+6. Optional (9.10.0): project features as plugins in `tools/session-master/plugins/` instead of edits to `master.py`; see "Plugins".
 
 ## Commands (`python3 -I tools/session-master/master.py ...`)
 | Command | Who | What |
@@ -101,7 +105,8 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
 | `t-add --title T [--source S] "TASK"` (8.0.0) | master | new numbered task `T<n>` in the tasks file (`tooling.tasks_file`, default `docs/open-tasks.md`; env `MASTER_TASKS_FILE`) |
 | `t-list [--all] [--full]` / `t-status N "doing: ..."` / `t-done N "RESULT" [--date D]` (8.0.0) | master | open tasks with status; update status; close (moves to `## Done` with the result) |
 | `version` / `stats [show\|record\|summary\|brief\|agent-tokens AGENT]` (9.1.0) | anyone | kit version / token statistics, see "9.1.0: fewer tokens" |
-| `hook` | settings.json | blocks non-masters from writing protected files and from master-only commands; fails open when no master is alive |
+| `hook` | settings.json | blocks non-masters from writing protected files and from master-only commands; fails open when no master is alive; 9.10.0: plus plugin `hook_check` decisions |
+| `plugins [--check]` (9.10.0) | anyone | loaded / failed / skipped / disabled plugins with versions and registrations; `--check` exits 1 on any problem. See "Plugins" |
 
 `python3 -I tools/session-master/session-procs.py SESSION_PID [JOB ...]` (or the `session-procs.sh` wrapper): child processes of a session (minus its MCP servers) and detached processes
 (parent 1; Windows: parent gone) of the project; exit 0 = nothing left, 1 = something left, 2 = usage. SESSION_PID = the `claude` process (in a session's own Bash: `$PPID`; or the PID shown for the session in `ListAgents`/`master.py status`). It skips its own process chain, so a session can check itself.
@@ -189,6 +194,149 @@ Measured in the first project: 10 agents in one morning = 1.7M tokens, ~170k eac
   Example wrapper: `build-stale.py --src app/src --out build/classes || ./build.sh`. Reads timestamps only.
 - **Board/expensive agents:** the top model keeps the decisions; repeated measuring loops (verify scripts, seam/lint checks after every tweak, contact
   sheets) go to a sonnet helper that reports numbers only (also in `templates/brief-template.md`).
+
+## Plugins
+9.10.0. A plugin is a Python file that adds a project's own features beside an UNMODIFIED `master.py`: commands, lines printed by
+`claim` / `status` / `status-all`, handlers for lifecycle events, extra pitfall lines in `brief JOB`, and allow/deny decisions in the
+PreToolUse hook. Projects keep `master.py` identical to the kit copy, so a kit upgrade is a plain copy.
+
+**Trust.** Plugins are local project code with the same trust as `master.py` (they run in the same Python process, with the same
+permissions). The kit never downloads, fetches or updates plugins; only files in the configured folders/files are loaded. Review a
+plugin like any other script in the repo.
+
+### Folder layout
+```
+<project>/
+  tools/session-master/
+    master.py, VERSION, ...         # kit files: replaced as a whole by a kit upgrade
+    plugins/                        # project plugins (default folder; not part of the kit, never overwritten by an upgrade)
+      deploy_gate.py
+      my_feature.py
+      _helpers.py                   # names starting with "_" are not loaded as plugins
+  .claude/session-master.json       # "plugins": {...} (folders, enabled/disabled lists, one config section per plugin)
+~/.cache/claude-master/<project folder name>/   # state dir (CLAUDE_MASTER_DIR overrides)
+  plugins/<plugin>/                 # per-plugin state: api.state_path(NAME) files + plugin.log (api.log)
+```
+The kit ships examples in `examples/plugins/` (not loaded until copied): `deploy_gate.py`, `keep_awake.py`, `activity_log.py`.
+
+### Installing a plugin
+1. Create the folder `tools/session-master/plugins/` and copy (or write) a `.py` file there, e.g.
+   `cp <kit>/examples/plugins/deploy_gate.py tools/session-master/plugins/`.
+2. Configure it in `.claude/session-master.json` (all keys optional):
+   ```json
+   "plugins": {
+     "enabled": ["deploy_gate"],
+     "disabled": [],
+     "dirs": ["tools/session-master/plugins"],
+     "files": [],
+     "deploy_gate": {"folders": ["dist"]}
+   }
+   ```
+   - Without `"enabled"` every plugin in the folders loads; with it, only the listed ones. `"disabled"` turns single plugins off
+     (never imported). `"dirs"` replaces the default folder (paths relative to the project); `"files"` adds single plugin files.
+     `dirs`, `files`, `enabled`, `disabled` are reserved and cannot be plugin names.
+   - `"<plugin name>": {...}` is that plugin's config section (`api.config()`).
+   - Env `MASTER_NO_PLUGINS=1` loads no plugin (one command, e.g. to rule a plugin out while debugging).
+3. Verify: `python3 -I tools/session-master/master.py plugins --check` (exit 0 = every plugin loaded; exit 1 lists each problem) and
+   `master.py plugins` (one line per plugin: `LOADED name version | commands, claim/status/brief/hook counts, events`, `FAILED`,
+   `SKIPPED`, `DISABLED`, `WARNING`). `--check` imports the plugins and calls `register(api)`; it runs no plugin command or callback.
+4. Plugin commands appear at the end of `master.py --help`. Hook checks need the existing `master.py hook` PreToolUse entry from
+   `settings.hooks.example.json` (no new hook entry).
+
+### Migrating a forked master.py to plugins
+For a project whose `master.py` was edited locally (own commands, extra claim warnings, extra hook checks):
+1. List the local changes: `diff -u <kit>/tools/session-master/master.py tools/session-master/master.py` (or `git diff` against the
+   commit that installed the kit). Write down each change as one line.
+2. Map each change to a plugin hook:
+   | Local change in master.py | Plugin API |
+   |---|---|
+   | new subcommand (`elif cmd == "x"`) | `api.command("x", func, help, args, min_args)` |
+   | extra lines/warnings printed by `claim` | `api.on_claim(func)` |
+   | extra lines in `status` / `status-all` | `api.on_status(func)` |
+   | code added after `agent-add`, `agent-done`, `proc-add`, `proc-wait`, `q-add`, `q-answer`, `t-add`, `t-done`, handover check | `api.on(event, func)` (events table below) |
+   | extra pitfall lines in briefs | `api.brief_pitfalls(func)` (or config `tooling.pitfalls` for fixed lines) |
+   | extra allow/deny rules in `hook` | `api.hook_check(func)` |
+   | own state/flag files | `api.state_path(name)` |
+   | own config keys | `"plugins": {"<plugin>": {...}}` + `api.config()` |
+3. Move ONE change at a time into a plugin file in `tools/session-master/plugins/`; keep the plugin command's name and arguments the
+   same as the fork's command, so scripts and docs that call it keep working.
+4. After each move: `master.py plugins --check`, then the project's own tests or a manual run of the moved command, comparing its
+   output with the fork's.
+5. When every change is moved: replace `tools/session-master/master.py` with the kit copy (unmodified) and run `plugins --check` and
+   the tests again. Changes that no plugin hook can express are kit feature requests, not fork edits.
+
+### Upgrading the kit with plugins installed
+- Copy the new kit's `tools/session-master/` over the installed one: the `plugins/` folder is not part of the kit and is left as it is.
+- Each plugin may declare `requires` (e.g. `">=9.10"` or `">=9.10, <10"`). A plugin whose `requires` does not match the plugin API
+  version (`api.version`, currently 9.10.0) is SKIPPED with a message; the other plugins keep working. Run `plugins --check` after
+  every upgrade.
+- The plugin API follows the kit versioning: MINOR releases only add to it; a MAJOR release may change it (the CHANGELOG lists what to
+  adapt). A new built-in command with the same name as a plugin command takes precedence; the plugin command is refused with a
+  warning (`plugins --check` exit 1) and needs a new name.
+
+### API reference
+A plugin is a module with an optional docstring (first line shown by `plugins`), optional `version = "1.0.0"`, optional
+`requires = ">=9.10"`, and `register(api)`. `register` only registers; if it raises, nothing of that plugin stays registered.
+| Call | What |
+|---|---|
+| `api.command(name, func, help="", args="", min_args=0)` | subcommand `master.py name ...`; `func(args_list)` returns the exit code (None = 0); fewer than `min_args` arguments -> one usage line, exit 2; an exception -> one line, exit 1. Names: lower-case letters, digits, `-`. A built-in name or one taken by an earlier plugin is refused with a warning (returns False; the rest of the plugin loads) |
+| `api.on_claim(func)` | `func()` returns a string or a list of lines; printed by `claim` with a `[plugin]` prefix |
+| `api.on_status(func)` | the same for `status` and `status-all` |
+| `api.on(event, func)` | `func(payload)` for a lifecycle event; unknown event names raise (plugin FAILED) |
+| `api.brief_pitfalls(func)` | `func(job, model, board)` returns lines appended to the PITFALLS block of `brief JOB` (after `tooling.pitfalls`) |
+| `api.hook_check(func)` | `func(tool_name, tool_input, data)` in `master.py hook` returns None, `("deny", reason)`, `("allow", reason)` or `{"decision": ..., "reason": ...}`. Any deny -> exit 2, `BLOCKED (plugin): <plugin>: <reason>` (for every session, master or not). Deny wins over allow and runs before the built-in master-lock checks. An allow (and no built-in block) prints the PreToolUse JSON `permissionDecision: "allow"`, which skips the permission prompt: use it only for narrowly matched calls |
+| `api.config(section=None)` | copy of `"plugins": {section: {...}}` (default: the plugin's own name); `{}` when missing |
+| `api.state_path(name)` | `<state dir>/plugins/<plugin>/<name>` (folder created) |
+| `api.log(*parts)` | appends a timestamped line to `<state dir>/plugins/<plugin>/plugin.log` |
+| `api.name`, `api.version`, `api.kit_version`, `api.project_dir`, `api.state_dir`, `api.platform` | plugin name, plugin API version, kit `VERSION`, project folder, state dir, `sys.platform` |
+
+Payloads are read-only mappings; every payload has `event` and `time` (`YYYY-MM-DD HH:MM:SS`). Callbacks run after the action
+succeeded; an exception is reported in one stderr line (`plugin NAME: event X failed: ...`) and never changes the command's result.
+| Event | Fired by | Payload fields |
+|---|---|---|
+| `agent_add` | `agent-add`, `brief` (registration), `agent-hook` | `agent`, `owner`, `what`, `status`, `agent_id`, `replaced` |
+| `agent_done` | `agent-done` | `agent`, `tokens`, `model`, `kind` |
+| `proc_add` | `proc-add` | `pid`, `owner`, `what`, `log`, `status` |
+| `proc_end` | `proc-wait` (a process ended, an agent stopped running or its status file says DONE) | `kind` (`proc`/`agent`), `pid`, `agent`, `owner`, `what`, `state`, `status`, `log` or `final` |
+| `q_add` | `q-add` | `id`, `title`, `board`, `where`, `asked`, `text`, `default`, `supersedes` |
+| `q_answer` | `q-answer` | `id`, `title`, `date`, `text` |
+| `t_add` | `t-add` | `id`, `title`, `source`, `added`, `text` |
+| `t_done` | `t-done` | `id`, `title`, `date`, `text` |
+| `handover_check` | `claim`, `procs`, `handover-age` | `file`, `minutes`, `tracked`, `untracked`, `stale` |
+
+Minimal plugin:
+```python
+"""Release notes: master.py release-note TEXT."""
+version = "1.0.0"
+requires = ">=9.10"
+
+def register(api):
+	def note(args):
+		with open(api.state_path("notes.txt"), "a") as f:
+			f.write(" ".join(args) + "\n")
+		print("noted")
+	api.command("release-note", note, help="append a release note", args="TEXT", min_args=1)
+	api.on("t_done", lambda p: api.log("task done", p["id"], p["title"]))
+```
+Plugins are loaded with `python3 -I` (isolated mode: the plugin folder is not on `sys.path`); a plugin that imports a helper module
+adds its own folder to `sys.path`. Plugins must stay OS-neutral like `master.py` (stdlib only; check `api.platform` for OS paths).
+
+### Troubleshooting
+- **`plugin NAME: failed: <error>`** (stderr of every command, `FAILED` in `plugins`): the file raised while loading (syntax error,
+  import error, exception in `register`), has no `register(api)`, uses an unknown event, or its name is invalid/reserved. Fix the file
+  and run `plugins --check`. `master.py` works without it meanwhile.
+- **`command 'x' refused: ...`** (`WARNING` in `plugins`): the name belongs to a built-in command or to a plugin loaded earlier (name
+  order), or is not a valid name. Rename the plugin command.
+- **`plugin NAME: skipped: requires ..., plugin API is ...`** (`SKIPPED`): `requires` does not match this kit; upgrade the kit or adapt
+  the plugin and its `requires`.
+- **`DISABLED`**: listed in `"disabled"` or missing from `"enabled"`.
+- **Nothing listed**: wrong folder (the first line of `plugins` shows the folders and `(missing)`), or `MASTER_NO_PLUGINS=1` is set.
+- **A callback error** (`plugin NAME: on_claim failed: ...`, `event X failed`, `hook_check failed`): the command itself still worked;
+  fix the plugin.
+
+## 9.10.0: plugins
+See "Plugins" above. `master.py plugins [--check]`; new optional config key `plugins`; examples in `examples/plugins/`.
+Upgrade from 9.9.x: copy `tools/session-master/` (both `VERSION` files); nothing else is required.
 
 ## 9.9.0: long waits, one owner per artifact, stop points, option labels, cap switch, drop folders
 - **Long waits.** The harness stops a `run_in_background` command at its default 30-minute background limit, so a plain `proc-wait`

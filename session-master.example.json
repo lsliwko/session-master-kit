@@ -15,6 +15,7 @@
                       "actionable_fields": ["issues"], "question_fields": ["questions"],
                       "verify": "python3 tools/check.py {target} {files}", "verify_timeout": 600},
   "code_search": {"roots": ["."], "exclude_regex": ["generated/"], "skip_fts_owners": []},
+  "plugins": {"dirs": ["tools/session-master/plugins"], "disabled": [], "deploy_gate": {"folders": ["dist"]}},
   "doc_search": {"globs": ["AGENTS.md", "CLAUDE.md", "README.md", "docs/**/*.md"], "exclude": ["docs/agent-status/"]},
   "tooling": {
     "busy": [{"exe": "node", "regex": "dev-server[.]js"}],

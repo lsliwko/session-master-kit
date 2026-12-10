@@ -2,7 +2,7 @@
 
 Coordination for many Claude Code sessions and sub-agents working on one project: one master session, older sessions that finish their own work and stand down, sub-agents that follow the project's rules, and fewer tokens spent.
 
-**Version 9.9.0** (see `VERSION`; `CHANGELOG.md` explains the numbering). Download: every version is tagged `v<VERSION>` and published as a GitHub release with `session-master-kit-<VERSION>.zip` attached (Releases page). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts, which GitHub Actions runs on every push (Ubuntu with Python 3.12 and 3.8, real Windows, and an optional macOS job whose failures show as warnings only).
+**Version 9.10.0** (see `VERSION`; `CHANGELOG.md` explains the numbering). Download: every version is tagged `v<VERSION>` and published as a GitHub release with `session-master-kit-<VERSION>.zip` attached (Releases page). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts, which GitHub Actions runs on every push (Ubuntu with Python 3.12 and 3.8, real Windows, and an optional macOS job whose failures show as warnings only).
 
 ## Quick install
 
@@ -22,8 +22,8 @@ Measured on a real multi-module project (many sessions, hundreds of sub-agents);
 
 | | before the kit's token rules | since (9.1.0) |
 |---|---|---|
-| sessions / sub-agents measured | 31 / 537 | 38 / 331 |
-| average input per sub-agent | 15,614k | 10,277k |
+| sessions / sub-agents measured | 31 / 537 | 38 / 333 |
+| average input per sub-agent | 15,614k | 10,275k |
 | median peak context of a sub-agent | 195k | 158k |
 | share of agent input from agents past 200k context | 84 % | 65 % |
 | fixed start context x requests, share of all input | 22 % | 31 % |
@@ -78,8 +78,26 @@ Biggest levers found: long-running sub-agents (context cap + fresh agent), whole
 - **Long waits (9.9.0).** Start `proc-wait` with Bash `run_in_background` and `timeout 7200000`; the harness stops a background command at its default 30-minute limit. A stop by signal prints a re-arm hint.
 - **Ledger (9.9.0).** Questions and tasks are an append-only JSONL log (`docs/ledger.jsonl`, one event per line: add, asked, note, status, answer, superseded, done, reopen); `open-questions.md` and `open-tasks.md` are views regenerated from it in the previous layout. JSONL because it gives readable diffs in git, can be searched with grep and is safe to append under one lock; no binary file is stored. Commands `q-history`, `t-history`, `q-reopen`, `t-reopen`, `ledger-stats`, `ledger-import`. Projects with markdown only keep working until `ledger-import` is run.
 - **Context cap off on purpose.** `"context_cap_hook": "off"` (or `"context_cap": false`) in `.claude/session-master.json` silences the `claim` warning and disables the hook.
+- **Plugins (9.10.0).** Project features in `tools/session-master/plugins/*.py` beside an unmodified `master.py`; `master.py plugins [--check]`. See "Plugins" below.
 - **Build staleness check.** `build-stale.py` reports whether sources are newer than the last build, so a demo never shows an old build.
 - **Keep-awake.** The machine stays awake for an hour after the master's last action (macOS `caffeinate`, Linux `systemd-inhibit`, Windows `SetThreadExecutionState`; skipped where no tool exists).
+
+## Plugins (9.10.0)
+
+A plugin is a Python file that adds a project's own features (commands, `claim`/`status` lines, lifecycle event handlers, brief pitfalls, PreToolUse allow/deny checks) beside an unmodified `master.py`, so a kit upgrade never has to be merged into a fork. Plugins are local project code with the same trust as `master.py`; the kit never downloads them.
+
+- Folder: `tools/session-master/plugins/` (a fresh install has none; create it). Every `*.py` there with a `register(api)` function is loaded in name order. Other folders or single files: `"plugins": {"dirs": [...], "files": [...]}` in `.claude/session-master.json`.
+- A plugin that fails to load is reported in one line and skipped; `master.py` keeps working.
+
+Add your first plugin:
+```bash
+mkdir -p tools/session-master/plugins
+cp <kit>/examples/plugins/deploy_gate.py tools/session-master/plugins/
+# .claude/session-master.json: "plugins": {"enabled": ["deploy_gate"], "deploy_gate": {"folders": ["dist"]}}
+python3 -I tools/session-master/master.py plugins           # LOADED deploy_gate 1.0.0 | commands: deploy-gate; ...
+python3 -I tools/session-master/master.py plugins --check   # exit 0 = every plugin loads
+```
+The `"enabled"` list is optional (without it every plugin in the folder loads; `"disabled"` turns single plugins off). Examples in `examples/plugins/`: `deploy_gate` (blocks writes into configured folders until opened), `keep_awake` (keep-awake process, claim/status line), `activity_log` (records lifecycle events). Folder layout, API reference, events, moving commands out of a forked `master.py` and troubleshooting: [INSTRUCTIONS.md "Plugins"](INSTRUCTIONS.md#plugins).
 
 ## Requirements
 
@@ -137,6 +155,7 @@ python3 -I tools/session-master/master.py tokens --days 7
 | `tools/session-master/context-cap-hook.py` | Opt-in hook: sub-agent context cap |
 | `tools/session-master/todo-open.py` | The TODO file without AUDIT lines, done items as one line (9.7.0) |
 | `tools/session-master/quotes-check.py` | Checks that quotes and dates of old file copies still exist after slimming (9.7.0) |
+| `examples/plugins/` | Example plugins: `deploy_gate`, `keep_awake`, `activity_log` (9.10.0) |
 | `tests/` | Test scripts for macOS, Linux (Docker) and Windows |
 | `tools/session-master/session-procs.py` | Lists what a session still has running (`session-procs.sh` is a thin wrapper) |
 | `templates/hard-rules.md` | Template for the project's short list of absolute rules |

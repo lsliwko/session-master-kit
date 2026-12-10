@@ -49,6 +49,7 @@ python3 -I tools/session-master/master.py stop-hook    # Stop hook: question to 
 python3 -I tools/session-master/master.py version      # kit version (VERSION file; 9.3.0)
 python3 -I tools/session-master/master.py stats [show|record|summary [--days N]|brief|agent-tokens AGENT]   # 9.1.0: token statistics of sessions + agents (session-stats.py); no args = record + 3-line summary; `claim` and `agent-done` run it automatically
 python3 -I tools/session-master/master.py platform-check   # v9: self-test of the OS helpers (locks, process table, keep-awake); exit 0 = OK
+python3 -I tools/session-master/master.py plugins [--check]   # 9.10.0: loaded/failed/disabled plugins (tools/session-master/plugins/*.py); --check: exit 1 on any problem
 Works on macOS, Linux and Windows (Python 3.8+, stdlib only); all OS differences are in the PLATFORM HELPERS section below.
 Agents finish by writing `STATUS: DONE` (or `STATUS: FAILED <why>`) as the LAST line of their status file: procs/proc-wait/status-all
 then mark them done ("DONE (status file)") like agent-done.
@@ -507,6 +508,7 @@ def claim(name):
 	handover_stale_line()
 	start_load_line()
 	lessons_claim_lines()	# 9.6.0: close-status hints, context-cap check, build hint
+	plugin_print("claim")	# 9.10.0: plugin claim lines (load problems: stderr, printed by main)
 	if os.environ.get("MASTER_NO_STATS") != "1":
 		run_stats(["brief"])	# 9.1.0: record the token statistics of the newest session + its agents (best effort)
 
@@ -547,6 +549,7 @@ def proc_add(owner, pid, what, log=None, status=None, detached=None):
 		              "detached": is_detached(pid) if detached is None else bool(detached)})
 		write_procs(procs)
 	print(f"registered pid {pid} for {owner}: {what}")
+	plugin_event("proc_add", pid=pid, owner=owner, what=what, log=os.path.abspath(log) if log else None, status=status)
 
 
 def _same_agent(e, name, status, agent_id=None):
@@ -586,6 +589,7 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 		write_procs(procs)
 	if not quiet:
 		print(f"registered agent {name} of {owner} (session pid {me}): {what}" + (f" (replaced {len(prev)} earlier entry)" if prev else ""))
+	plugin_event("agent_add", agent=name, owner=owner, what=what, status=status, agent_id=entry.get("agent_id"), replaced=len(prev))
 
 
 LEDGER = os.path.join(os.path.dirname(PROCS), "token-ledger.jsonl")	# one line per finished agent (user 2026-12-02: token ledger)
@@ -649,6 +653,7 @@ def agent_done(name, tokens=None, model=None, kind=None):
 				e["done"] = True
 		write_procs(procs)
 	print(f"agent {name} marked done" + (f" ({int(tokens):,} tokens{' from the stats ledger' if from_stats else ''}, {model or '?'}, {kind or '?'})" if tokens is not None else ""))
+	plugin_event("agent_done", agent=name, tokens=int(tokens) if tokens is not None else None, model=model, kind=kind)
 	if os.environ.get("MASTER_NO_STATS") != "1":
 		try:
 			run_stats(["brief"])
@@ -1071,6 +1076,8 @@ def handover_stale_line(always=False):
 	if not a:
 		return
 	mins, tracked, untracked = a
+	plugin_event("handover_check", file=HANDOVER, minutes=mins, tracked=tracked, untracked=untracked,
+	             stale=bool(tracked > STALE_FILES or mins > STALE_HOURS * 60))
 	if tracked > STALE_FILES or mins > STALE_HOURS * 60:
 		print(f"HANDOVER STALE: {HANDOVER} changed {mins} min ago, {tracked} tracked (+{untracked} untracked) files changed after it -> rewrite it")
 	elif always:
@@ -1175,6 +1182,8 @@ def proc_wait(pids):
 			for e in newly:
 				print(f"AGENT {e['agent']} DONE (status file) ({e.get('owner')}): {e['what']} | {e.get('final')}")
 				print(f"    -> read status file {e['status']}; master.py agent-done {e['agent']} --tokens N --model M --kind K")
+				plugin_event("proc_end", kind="agent", pid=e.get("pid"), agent=e.get("agent"), owner=e.get("owner"), what=e.get("what"),
+				             state="DONE", status=e.get("status"), final=e.get("final"))
 			return
 		procs = read_procs()
 		watch = [e for e in procs if (not pids or e["pid"] in pids) and not e.get("ended") and not e.get("archived")]
@@ -1204,6 +1213,9 @@ def proc_wait(pids):
 					print(f"    log| {l}")
 				if e.get("status"):
 					print(f"    -> read status file {e['status']}")
+				ag = e.get("kind") == "agent"
+				plugin_event("proc_end", kind="agent" if ag else "proc", pid=e.get("pid"), agent=e.get("agent"), owner=e.get("owner"),
+				             what=e.get("what"), state=agent_state(e) if ag else "ENDED", status=e.get("status"), log=e.get("log"))
 			if not watch:
 				print("nothing to watch (register processes/agents first, then start proc-wait again: re-arm)")
 			return
@@ -1328,6 +1340,24 @@ def hook():
 		data = json.load(sys.stdin)
 	except Exception:
 		return 0
+	if not isinstance(data, dict):
+		return 0
+	deny, allow = [], []
+	try:	# 9.10.0: plugin hook_check decisions; a deny blocks for every session, deny wins over allow
+		deny, allow = plugin_hook_checks(data)
+	except Exception:
+		pass
+	if deny:
+		print("BLOCKED (plugin): " + "; ".join(deny), file=sys.stderr)
+		return 2
+	rc = _hook_builtin(data)
+	if rc == 0 and allow:
+		print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+		                                         "permissionDecisionReason": "plugin " + "; ".join(allow)}}))
+	return rc
+
+
+def _hook_builtin(data):
 	tool = data.get("tool_name", "")
 	inp = data.get("tool_input", {}) or {}
 	reason = None
@@ -2093,6 +2123,8 @@ def q_add(question, board="-", where="-", title=None, asked=None, default=None, 
 			ans.append(old)
 	q_save(head, opn, ans)
 	print(f"added Q{n}: {title}" + (f" (Q{supersedes} superseded)" if supersedes and old is not None else ""))
+	plugin_event("q_add", id=n, title=title, board=board, where=where, asked=d, text=question, default=dval,
+	             supersedes=supersedes if old is not None else None)
 
 
 def q_list(show_all=False, full=False):
@@ -2145,6 +2177,7 @@ def q_answer(n, text, date=None):
 	ans.append(e)
 	q_save(head, opn, ans)
 	print(f"Q{n} answered {d} and moved to Answered")
+	plugin_event("q_answer", id=n, title=q_title(e), date=d, text=text)
 
 
 # ---- open-tasks file (user 2026-12-07: numbered tasks file in the repo, master-only, like the questions file) ----
@@ -2207,6 +2240,7 @@ def t_add(task, title, source="user", added=None):
 		opn.append(_t_block(n, title, d, source, task))
 	t_save(head, opn, done)
 	print(f"added T{n}: {title}")
+	plugin_event("t_add", id=n, title=title, source=source, added=d, text=task)
 
 
 def t_list(show_all=False, full=False):
@@ -2243,6 +2277,7 @@ def t_done(n, text, date=None):
 	done.append(e)
 	t_save(head, opn, done)
 	print(f"T{n} done {d} and moved to Done")
+	plugin_event("t_done", id=n, title=q_title(e), date=d, text=text)
 
 
 # ---- brief skeleton (user 2026-12-02: briefs written from the template by a script) ----
@@ -2279,7 +2314,7 @@ def brief(job, model="top", board=None, owner=None, register=True, continues=Non
 	b = re.sub(r"(?m)^(   Then read: .*)$", lambda mm: mm.group(1).rstrip().rstrip(".") + earlier + ".", b, count=1)
 	if board and TOOLING.get("install_board_line"):
 		b = re.sub(r"(?m)^5\. INSTALL:.*$", lambda mm: TOOLING["install_board_line"].format(board=board, job=job), b, count=1)
-	pit = TOOLING.get("pitfalls", [])
+	pit = list(TOOLING.get("pitfalls", [])) + plugin_lines("pitfalls", job, model, board, prefix=False)	# 9.10.0: + plugin pitfalls
 	if pit:
 		extra = "\n   PITFALLS (filled by master.py brief):\n" + "\n".join("   - " + p for p in pit) + "\n"
 		b = re.sub(r"(?m)^7\. REPORT:", lambda mm: extra.lstrip("\n") + "\n7. REPORT:", b, count=1)
@@ -2873,6 +2908,7 @@ def tooling_main(cmd, args):
 			print("%s %s %s" % (a, k, ", ".join(n)))
 	elif cmd == "status-all":
 		status_all()
+		plugin_print("status")
 	elif cmd == "start-load":	# 9.7.0
 		start_load()
 	elif cmd == "handover-age":
@@ -2901,6 +2937,412 @@ def tooling_main(cmd, args):
 		return False
 	return True
 # ==== end session tooling v5 ====
+
+# ==== plugins (9.10.0) ====
+# Project features beside an unmodified master.py: every <plugin folder>/*.py with a register(api) function (INSTRUCTIONS.md
+# "Plugins"). Plugins are local project code with the same trust as master.py; the kit never downloads plugins. A plugin that fails to
+# load is reported in one line (name + error) and skipped; an exception in a plugin callback is reported and never fails master.py.
+PLUGIN_API_VERSION = "9.10.0"
+PLUGIN_EVENTS = ("agent_add", "agent_done", "proc_add", "proc_end", "q_add", "q_answer", "t_add", "t_done", "handover_check")
+PLUGIN_RESERVED = ("dirs", "files", "enabled", "disabled")	# keys of the "plugins" config object, never plugin names
+BUILTIN_COMMANDS = frozenset((
+	"claim", "status", "who", "am-i", "hook", "post", "inbox", "ack", "proc-add", "agent-add", "agent-done", "tokens", "procs",
+	"proc-wait", "after-demo", "after-demo-watch", "after-demo-list", "after-demo-clear", "demo-open", "q-add", "q-list", "q-asked",
+	"q-answer", "q-history", "t-history", "q-reopen", "t-reopen", "ledger-stats", "ledger-import", "t-add", "t-list", "t-status",
+	"t-done", "brief", "brief-check", "keep-list", "close-status", "q-note", "code-agents", "status-all", "archive", "start-load",
+	"handover-age", "agent-hook", "stop-hook", "version", "stats", "platform-check", "caffeine", "plugins", "help"))
+_PLUGIN_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+_PLUGIN_CMD = re.compile(r"^[a-z][a-z0-9-]*$")
+_PLUGINS = None	# list of plugin records after load_plugins()
+_PLUGIN_CMDS = {}	# command name -> {"func", "help", "args", "min_args", "rec"}
+_PLUGINS_REPORTED = [False]
+
+
+def _plugin_conf():
+	c = CONFIG.get("plugins", {})
+	return c if isinstance(c, dict) else {}
+
+
+def plugin_dirs():
+	"""Plugin folders: config "plugins": {"dirs": [...]} (relative to the project), default <folder of master.py>/plugins."""
+	dirs = _plugin_conf().get("dirs") or [os.path.join(os.path.dirname(os.path.abspath(__file__)), "plugins")]
+	return [os.path.normpath(os.path.join(PROJECT, os.path.expanduser(d))) for d in dirs]
+
+
+def _vtuple(v):
+	n = [int(x) for x in re.findall(r"\d+", str(v))[:3]]
+	return tuple(n + [0] * (3 - len(n)))
+
+
+def plugin_requires_ok(requires, have=PLUGIN_API_VERSION):
+	"""`requires` = comma-separated clauses like ">=9.10" or ">=9.10, <10" (operators >= > <= < == !=; bare version = >=)."""
+	ops = {">=": lambda a, b: a >= b, ">": lambda a, b: a > b, "<=": lambda a, b: a <= b, "<": lambda a, b: a < b,
+	       "==": lambda a, b: a == b, "!=": lambda a, b: a != b}
+	for clause in str(requires).split(","):
+		clause = clause.strip()
+		if not clause:
+			continue
+		m = re.match(r"^(>=|<=|==|!=|>|<)?\s*(\d+(?:\.\d+){0,2})$", clause)
+		if not m:
+			raise ValueError("bad requires clause %r" % clause)
+		if not ops[m.group(1) or ">="](_vtuple(have), _vtuple(m.group(2))):
+			return False
+	return True
+
+
+def _oneline(ex):
+	return ("%s: %s" % (type(ex).__name__, ex)).replace("\n", " ")[:300]
+
+
+def _as_lines(r):
+	if r is None:
+		return []
+	if isinstance(r, str):
+		return [l for l in r.splitlines() if l.strip()]
+	return [str(x) for x in r if x is not None and str(x).strip()]
+
+
+class PluginAPI:
+	"""The object passed to a plugin's register(api). Registrations take effect only when register() returns without an error."""
+
+	def __init__(self, rec):
+		self.name = rec["name"]
+		self.version = PLUGIN_API_VERSION
+		self.kit_version = kit_version()
+		self.project_dir = PROJECT
+		self.state_dir = STATE
+		self.platform = PLATFORM
+		self._rec = rec
+
+	def command(self, name, func, help="", args="", min_args=0):
+		"""New subcommand `master.py NAME ARGS...`: func(list_of_args) -> exit code (None = 0). Refused (warning, plugin still
+		loads) when NAME is a built-in command, already taken by another plugin, or not lower-case letters/digits/'-'."""
+		why = None
+		if not isinstance(name, str) or not _PLUGIN_CMD.match(name):
+			why = "not a valid command name (lower-case letters, digits, '-')"
+		elif name in BUILTIN_COMMANDS:
+			why = "a built-in master.py command has this name"
+		elif name in _PLUGIN_CMDS:
+			why = "already registered by plugin " + _PLUGIN_CMDS[name]["rec"]["name"]
+		elif name in self._rec["pending_cmds"]:
+			why = "registered twice by this plugin"
+		elif not callable(func):
+			why = "func is not callable"
+		if why:
+			self._rec["warnings"].append("command '%s' refused: %s" % (name, why))
+			return False
+		self._rec["pending_cmds"][name] = {"func": func, "help": str(help or ""), "args": str(args or ""), "min_args": int(min_args)}
+		return True
+
+	def _add(self, kind, func):
+		if not callable(func):
+			raise TypeError(kind + ": func is not callable")
+		self._rec[kind].append(func)
+		return func
+
+	def on_claim(self, func):
+		"""func() -> str or list of lines, printed by `claim` (prefixed [plugin])."""
+		return self._add("claim", func)
+
+	def on_status(self, func):
+		"""func() -> str or list of lines, printed by `status` and `status-all` (prefixed [plugin])."""
+		return self._add("status", func)
+
+	def brief_pitfalls(self, func):
+		"""func(job, model, board) -> str or list of lines, appended to the PITFALLS of `brief JOB`."""
+		return self._add("pitfalls", func)
+
+	def hook_check(self, func):
+		"""func(tool_name, tool_input, data) -> None, ("deny", reason), ("allow", reason) or {"decision": ..., "reason": ...}.
+		Runs in `master.py hook` (PreToolUse) before the built-in checks; any deny blocks the call (deny wins over allow)."""
+		return self._add("hooks", func)
+
+	def on(self, event, func):
+		"""func(payload) for a lifecycle event (PLUGIN_EVENTS); payload is a read-only mapping with "event" and "time"."""
+		if event not in PLUGIN_EVENTS:
+			raise ValueError("unknown event %r (known: %s)" % (event, ", ".join(PLUGIN_EVENTS)))
+		if not callable(func):
+			raise TypeError("on(%s): func is not callable" % event)
+		self._rec["events"].setdefault(event, []).append(func)
+		return func
+
+	def config(self, section=None):
+		"""Copy of session-master.json "plugins": {SECTION: {...}} (default SECTION = this plugin's name); {} when missing."""
+		v = _plugin_conf().get(section or self.name, {})
+		return json.loads(json.dumps(v)) if isinstance(v, dict) else {}
+
+	def state_path(self, name):
+		"""Path of a file of this plugin under <state dir>/plugins/<plugin>/ (the folder is created)."""
+		d = os.path.join(STATE, "plugins", self.name)
+		os.makedirs(d, exist_ok=True)
+		return os.path.join(d, os.path.basename(str(name)))
+
+	def log(self, *parts):
+		"""Append one timestamped line to <state dir>/plugins/<plugin>/plugin.log."""
+		try:
+			with open(self.state_path("plugin.log"), "a", encoding="utf-8") as f:
+				f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + " ".join(str(p) for p in parts).replace("\n", " ") + "\n")
+		except Exception:
+			pass
+
+
+def _new_plugin_rec(name, path):
+	return {"name": name, "path": path, "state": "?", "version": "?", "description": "", "error": None, "warnings": [],
+	        "pending_cmds": {}, "commands": [], "claim": [], "status": [], "pitfalls": [], "hooks": [], "events": {}}
+
+
+def _load_plugin(rec):
+	import importlib.util
+	modname = "session_master_plugin_" + rec["name"]
+	old_bc = sys.dont_write_bytecode
+	sys.dont_write_bytecode = True	# no __pycache__ in the project's plugin folder
+	try:
+		spec = importlib.util.spec_from_file_location(modname, rec["path"])
+		mod = importlib.util.module_from_spec(spec)
+		sys.modules[modname] = mod
+		spec.loader.exec_module(mod)
+		rec["version"] = str(getattr(mod, "version", None) or getattr(mod, "__version__", None) or "?")
+		rec["description"] = ((getattr(mod, "__doc__", None) or "").strip().splitlines() or [""])[0][:120]
+		req = getattr(mod, "requires", None)
+		if req and not plugin_requires_ok(req):
+			rec["state"], rec["error"] = "skipped", "requires %s, plugin API is %s" % (req, PLUGIN_API_VERSION)
+			return
+		reg = getattr(mod, "register", None)
+		if not callable(reg):
+			raise TypeError("no register(api) function")
+		reg(PluginAPI(rec))
+	except (Exception, SystemExit) as ex:
+		sys.modules.pop(modname, None)
+		rec["state"], rec["error"] = "failed", _oneline(ex)
+		for k in ("claim", "status", "pitfalls", "hooks"):
+			rec[k] = []
+		rec["events"], rec["pending_cmds"] = {}, {}
+		return
+	finally:
+		sys.dont_write_bytecode = old_bc
+	for name, c in rec["pending_cmds"].items():
+		if name in _PLUGIN_CMDS:	# taken by a plugin loaded earlier: the first one (by name) keeps it
+			rec["warnings"].append("command '%s' refused: already registered by plugin %s" % (name, _PLUGIN_CMDS[name]["rec"]["name"]))
+			continue
+		_PLUGIN_CMDS[name] = dict(c, rec=rec)
+		rec["commands"].append(name)
+	rec["pending_cmds"] = {}
+	rec["state"] = "loaded"
+
+
+def load_plugins(force=False):
+	"""Load every plugin once per process, in name order. Config "plugins": {"dirs": [...], "files": [...], "enabled": [...],
+	"disabled": [...], "<plugin>": {...}}; env MASTER_NO_PLUGINS=1 loads none."""
+	global _PLUGINS
+	if _PLUGINS is not None and not force:
+		return _PLUGINS
+	_PLUGINS = []
+	_PLUGIN_CMDS.clear()
+	if os.environ.get("MASTER_NO_PLUGINS") == "1":
+		return _PLUGINS
+	c = _plugin_conf()
+	enabled = c.get("enabled")
+	disabled = set(c.get("disabled") or [])
+	paths = []
+	for d in plugin_dirs():
+		paths += sorted(glob.glob(os.path.join(d, "*.py")))
+	paths += [os.path.normpath(os.path.join(PROJECT, os.path.expanduser(f))) for f in (c.get("files") or [])]
+	found, dups = {}, []
+	for p in paths:
+		name = os.path.splitext(os.path.basename(p))[0]
+		if name.startswith("_"):	# helper modules (_common.py, __init__.py) are not plugins
+			continue
+		if name in found:
+			if os.path.normcase(found[name]) != os.path.normcase(p):
+				dups.append((name, p))
+			continue
+		found[name] = p
+	for name in sorted(found):
+		rec = _new_plugin_rec(name, found[name])
+		if name in PLUGIN_RESERVED or not _PLUGIN_NAME.match(name):
+			rec["state"], rec["error"] = "failed", "invalid plugin name (letters, digits, '_'; not %s)" % "/".join(PLUGIN_RESERVED)
+		elif name in disabled or (isinstance(enabled, list) and name not in enabled):
+			rec["state"] = "disabled"
+		elif not os.path.isfile(found[name]):
+			rec["state"], rec["error"] = "failed", "file not found"
+		else:
+			_load_plugin(rec)
+		_PLUGINS.append(rec)
+	for name, p in dups:
+		rec = _new_plugin_rec(name, p)
+		rec["state"], rec["error"] = "failed", "duplicate plugin name (loaded from %s)" % found[name]
+		_PLUGINS.append(rec)
+	return _PLUGINS
+
+
+def _loaded_plugins():
+	try:
+		return [r for r in load_plugins() if r["state"] == "loaded"]
+	except Exception:
+		return []
+
+
+def _plugin_call(rec, what, func, *a):
+	try:
+		return func(*a)
+	except (Exception, SystemExit) as ex:
+		print("plugin %s: %s failed: %s" % (rec["name"], what, _oneline(ex)), file=sys.stderr)
+		return None
+
+
+def plugin_problems():
+	"""One line per failed/skipped plugin and per refused registration."""
+	out = []
+	for r in load_plugins():
+		if r["state"] in ("failed", "skipped"):
+			out.append("plugin %s: %s: %s" % (r["name"], r["state"], r["error"]))
+		out += ["plugin %s: %s" % (r["name"], w) for w in r["warnings"]]
+	return out
+
+
+def plugin_report():
+	"""Print plugin_problems() to stderr once per process (every command except the hooks and `plugins`)."""
+	if _PLUGINS_REPORTED[0]:
+		return
+	_PLUGINS_REPORTED[0] = True
+	try:
+		for l in plugin_problems():
+			print(l, file=sys.stderr)
+	except Exception:
+		pass
+
+
+def plugin_lines(kind, *a, prefix=True):
+	"""Lines of every loaded plugin's KIND callbacks ("claim", "status", "pitfalls")."""
+	out = []
+	for rec in _loaded_plugins():
+		for f in rec[kind]:
+			for l in _as_lines(_plugin_call(rec, "on_" + kind if kind != "pitfalls" else "brief_pitfalls", f, *a)):
+				out.append(("[%s] " % rec["name"] if prefix else "") + l)
+	return out
+
+
+def plugin_print(kind):
+	for l in plugin_lines(kind):
+		print(l)
+
+
+def plugin_event(event, **payload):
+	"""Call every plugin's callbacks for EVENT with a read-only payload; never raises."""
+	try:
+		import types
+		recs = [r for r in _loaded_plugins() if r["events"].get(event)]
+		if not recs:
+			return
+		data = types.MappingProxyType(dict(payload, event=event, time=time.strftime("%Y-%m-%d %H:%M:%S")))
+		for rec in recs:
+			for f in rec["events"][event]:
+				_plugin_call(rec, "event " + event, f, data)
+	except Exception:
+		pass
+
+
+def _plugin_decision(r):
+	if r is None:
+		return None
+	if isinstance(r, str):
+		r = (r, "")
+	if isinstance(r, dict):
+		r = (r.get("decision"), r.get("reason", ""))
+	if isinstance(r, (tuple, list)) and r and str(r[0]).lower() in ("deny", "allow"):
+		return str(r[0]).lower(), (str(r[1]) if len(r) > 1 and r[1] else "")
+	return None
+
+
+def plugin_hook_checks(data):
+	"""(deny reasons, allow reasons) of every loaded plugin's hook_check for one PreToolUse call."""
+	import types
+	deny, allow = [], []
+	recs = [r for r in _loaded_plugins() if r["hooks"]]
+	if not recs:
+		return deny, allow
+	tool = data.get("tool_name", "")
+	inp = types.MappingProxyType(dict(data.get("tool_input", {}) or {}))
+	ro = types.MappingProxyType(dict(data))
+	for rec in recs:
+		for f in rec["hooks"]:
+			d = _plugin_decision(_plugin_call(rec, "hook_check", f, tool, inp, ro))
+			if d:
+				(deny if d[0] == "deny" else allow).append("%s: %s" % (rec["name"], d[1] or d[0]))
+	return deny, allow
+
+
+def plugin_command(cmd, args):
+	"""Run a plugin command; False when CMD is not one."""
+	if cmd in BUILTIN_COMMANDS:
+		return False
+	load_plugins()
+	c = _PLUGIN_CMDS.get(cmd)
+	if not c:
+		return False
+	if len(args) < c["min_args"]:
+		sys.stderr.write("usage: master.py %s %s\n  missing arguments (plugin %s)\n" % (cmd, c["args"], c["rec"]["name"]))
+		sys.exit(2)
+	try:
+		rc = c["func"](list(args))
+	except SystemExit:
+		raise
+	except Exception as ex:
+		print("plugin %s: command %s failed: %s" % (c["rec"]["name"], cmd, _oneline(ex)), file=sys.stderr)
+		sys.exit(1)
+	if isinstance(rc, int) and not isinstance(rc, bool) and rc:
+		sys.exit(rc)
+	return True
+
+
+def plugins_cmd(check=False):
+	"""`plugins [--check]`: one line per plugin (state, version, what it registered). --check: exit 1 when a plugin failed, was
+	skipped or had a registration refused (loads and registers the plugins, runs none of their commands or callbacks)."""
+	recs = load_plugins()
+	dirs = plugin_dirs()
+	rp = os.path.realpath(PROJECT)
+	print("plugin API %s; folders: %s" % (PLUGIN_API_VERSION, ", ".join(
+		"%s%s" % (os.path.relpath(os.path.realpath(d), rp).replace("\\", "/") if _under(os.path.realpath(d), rp) else d,
+		          "" if os.path.isdir(d) else " (missing)") for d in dirs)))
+	if os.environ.get("MASTER_NO_PLUGINS") == "1":
+		print("MASTER_NO_PLUGINS=1: no plugin loaded")
+	if not recs:
+		print("no plugins")
+	bad = 0
+	for r in recs:
+		if r["state"] == "loaded":
+			ev = sorted(r["events"])
+			parts = ["commands: " + (", ".join(r["commands"]) or "-")]
+			for k, label in (("claim", "claim"), ("status", "status"), ("pitfalls", "brief"), ("hooks", "hook")):
+				if r[k]:
+					parts.append("%s: %d" % (label, len(r[k])))
+			if ev:
+				parts.append("events: " + ", ".join(ev))
+			print("LOADED   %s %s | %s%s" % (r["name"], r["version"], "; ".join(parts), (" | " + r["description"]) if r["description"] else ""))
+		elif r["state"] == "disabled":
+			print("DISABLED %s (config plugins.disabled / plugins.enabled)" % r["name"])
+		else:
+			bad += 1
+			print("%s %s %s | %s" % (r["state"].upper().ljust(8), r["name"], r["version"], r["error"]))
+		for w in r["warnings"]:
+			bad += 1
+			print("WARNING  %s: %s" % (r["name"], w))
+	if check:
+		print("plugins --check: %s" % ("OK" if not bad else "%d problem(s)" % bad))
+		return 1 if bad else 0
+	return 0
+
+
+def usage_text():
+	"""Module help plus the commands of the loaded plugins."""
+	try:
+		load_plugins()
+	except Exception:
+		pass
+	rows = ["python3 -I tools/session-master/master.py %s%s   # %s (plugin %s)" % (n, (" " + c["args"]) if c["args"] else "", c["help"] or "-",
+	        c["rec"]["name"]) for n, c in sorted(_PLUGIN_CMDS.items())]
+	return __doc__ + (("\nPlugin commands:\n" + "\n".join(rows) + "\n") if rows else "")
+# ==== end plugins ====
 
 # ==== short usage errors (9.8.0) ====
 def _has_int(v):
@@ -2968,8 +3410,14 @@ def usage_gate(cmd, args):
 def main():
 	args = sys.argv[1:]
 	if not args:
-		sys.exit(__doc__)
+		sys.exit(usage_text())
 	cmd = args[0]
+	if cmd == "plugins":	# 9.10.0: plugins [--check]
+		sys.exit(plugins_cmd("--check" in args[1:]))
+	if cmd not in ("hook", "agent-hook", "stop-hook"):
+		plugin_report()	# 9.10.0: one line per failed/skipped plugin (stderr)
+	if plugin_command(cmd, args[1:]):
+		return
 	usage_gate(cmd, args[1:])
 	if tooling_main(cmd, args[1:]):
 		return
@@ -2977,6 +3425,7 @@ def main():
 		claim(args[1])
 	elif cmd == "status":
 		status()
+		plugin_print("status")
 	elif cmd == "who":
 		# who [--me NAME]: live master's name. No live master -> youngest repo session is elected; if that is the
 		# caller and --me is given, it claims at once. Exit 0 = name printed, 3 = elected but unnamed, 1 = no session.
@@ -3036,7 +3485,7 @@ def main():
 		except Exception:
 			sys.exit(0)
 	else:
-		sys.exit(__doc__)
+		sys.exit(usage_text())
 
 
 if __name__ == "__main__":

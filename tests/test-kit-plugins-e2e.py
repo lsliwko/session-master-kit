@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Session-master kit 9.10.0 plugin end-to-end tests, any OS (Python 3.8+, stdlib only). Follows the documented adoption steps in a
+temp project with a temp HOME and real `python3 -I tools/session-master/master.py ...` calls (no mocks):
+1 install + example plugins, 2 plugin commands / state files / claim and status-all lines, 3 hook mode deny -> toggle -> allow,
+4 a custom plugin on events + brief pitfalls, 5 broken / incompatible / disabled plugins, 6 a forked command moved into a plugin,
+7 kit upgrade keeps the plugins folder.
+Usage: python3 test-kit-plugins-e2e.py KIT_FOLDER_OR_ZIP"""
+import hashlib, json, os, shutil, subprocess, sys, tempfile, time, zipfile
+
+SRC = sys.argv[1]
+T = tempfile.mkdtemp(prefix="kitplug-e2e-")
+KIT = os.path.join(T, "kit")
+if os.path.isdir(SRC):
+	shutil.copytree(SRC, KIT, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store"))
+else:
+	zipfile.ZipFile(SRC).extractall(KIT)
+HOME = os.path.join(T, "home")
+R = os.path.join(T, "repo")	# the project
+os.makedirs(HOME)
+os.makedirs(os.path.join(R, ".git"))
+os.makedirs(os.path.join(R, ".claude"))
+os.makedirs(os.path.join(R, "docs", "agent-status"))
+ENV = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_", "MASTER_"))}
+ENV.update(HOME=HOME, USERPROFILE=HOME, CLAUDE_SESSION_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1",
+           PYTHONIOENCODING="utf-8")
+M = os.path.join(R, "tools", "session-master", "master.py")
+PD = os.path.join(R, "tools", "session-master", "plugins")
+STATE = os.path.join(HOME, ".cache", "claude-master", "repo")	# documented default: ~/.cache/claude-master/<project folder name>/
+CFG = os.path.join(R, ".claude", "session-master.json")
+fails = 0
+
+
+def ok(cond, what):
+	global fails
+	print(("PASS " if cond else "FAIL ") + what)
+	if not cond:
+		fails += 1
+
+
+def run(*args, stdin=None):
+	r = subprocess.run([sys.executable, "-I", M] + list(args), input=stdin.encode() if stdin else None, stdout=subprocess.PIPE,
+	                   stderr=subprocess.PIPE, env=ENV, cwd=R, timeout=120)
+	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
+
+
+def config(c):
+	with open(CFG, "w", encoding="utf-8") as f:
+		json.dump(c, f, indent=1)
+
+
+def sha(p):
+	with open(p, "rb") as f:
+		return hashlib.sha256(f.read()).hexdigest()
+
+
+def hook(tool, inp):	# the PreToolUse JSON Claude Code pipes into `master.py hook`
+	return run("hook", stdin=json.dumps({"session_id": "s1", "hook_event_name": "PreToolUse", "cwd": R, "tool_name": tool, "tool_input": inp}))
+
+
+# ---- 1. fresh install (INSTRUCTIONS "Install into a project" + "Plugins"), copy both example plugins, enable them
+shutil.copytree(os.path.join(KIT, "tools", "session-master"), os.path.join(R, "tools", "session-master"))
+shutil.copytree(os.path.join(KIT, "templates"), os.path.join(R, "templates"))
+ok(not os.path.isdir(PD), "fresh install has no plugins folder (kit ships examples only)")
+os.makedirs(PD)
+for n in ("keep_awake.py", "deploy_gate.py"):
+	shutil.copy(os.path.join(KIT, "examples", "plugins", n), PD)
+BASE = {"plugins": {"enabled": ["keep_awake", "deploy_gate"], "deploy_gate": {"folders": ["dist"]}, "keep_awake": {"on_events": []}}}
+config(BASE)
+rc, out, err = run("plugins")
+ok(rc == 0 and "LOADED   keep_awake 1.0.0" in out and "LOADED   deploy_gate 1.0.0" in out, "1 `plugins` lists both example plugins as loaded with versions")
+ok("folders: tools/session-master/plugins" in out, "1 default plugins folder is tools/session-master/plugins")
+rc, out, err = run("plugins", "--check")
+ok(rc == 0 and "plugins --check: OK" in out, "1 `plugins --check` exit 0")
+# ---- 2. commands, state files, claim and status-all lines
+rc, out, err = run("keep-awake", "1")
+ka_state = os.path.join(STATE, "plugins", "keep_awake", "keep-awake.json")
+ok(rc == 0 and out.startswith("keep-awake: ") and os.path.exists(ka_state), "2 keep-awake command runs; state file under <state>/plugins/keep_awake/")
+rc, out, err = run("claim", "e2e")
+ok(rc == 0 and "[keep_awake] keep-awake: " in out, "2 claim prints the keep_awake claim line")
+rc, out, err = run("status-all")
+ok("[keep_awake] keep-awake: " in out, "2 status-all prints the keep_awake status line")
+rc, out, err = run("keep-awake", "stop")
+st = json.load(open(ka_state))
+ok(rc == 0 and "stopped" in out and not st.get("pid"), "2 keep-awake stop clears the state")
+rc, out, err = run("deploy-gate", "status")
+ok(rc == 0 and "deploy gate closed (folders: dist)" in out, "2 deploy-gate status")
+rc, out, err = run("deploy-gate", "open")
+ok(rc == 0 and os.path.exists(os.path.join(STATE, "plugins", "deploy_gate", "open")), "2 deploy-gate open writes its flag under <state>/plugins/deploy_gate/")
+rc, out, err = run("claim", "e2e")
+ok("[deploy_gate] deploy gate is OPEN" in out, "2 claim prints the deploy_gate line while open")
+rc, out, err = run("status-all")
+ok("[deploy_gate] deploy gate is OPEN" in out, "2 status-all prints the deploy_gate line while open")
+run("deploy-gate", "close")
+# ---- 3. hook mode
+target = os.path.join(R, "dist", "bundle.js")
+rc, out, err = hook("Write", {"file_path": target, "content": "x"})
+ok(rc == 2 and "BLOCKED (plugin): deploy_gate: deploy gate closed" in err, "3 hook: Write into the gated folder denied with the plugin's reason")
+rc, out, err = hook("Bash", {"command": "rm -rf dist/old"})
+ok(rc == 2, "3 hook: Bash write into the gated folder denied")
+run("deploy-gate", "open")
+rc, out, err = hook("Write", {"file_path": target, "content": "x"})
+ok(rc == 0 and "BLOCKED" not in err, "3 hook: allowed after `deploy-gate open`")
+run("deploy-gate", "close")
+rc, out, err = hook("Write", {"file_path": target, "content": "x"})
+ok(rc == 2, "3 hook: denied again after `deploy-gate close`")
+# ---- 4. a custom plugin written by the user: events + brief pitfalls
+with open(os.path.join(PD, "my_events.py"), "w", encoding="utf-8") as f:
+	f.write('''"""Records selected lifecycle events."""
+import json
+version = "0.1.0"
+requires = ">=9.10"
+def register(api):
+	path = api.state_path("events.jsonl")
+	def rec(p):
+		with open(path, "a") as fh:
+			fh.write(json.dumps(dict(p)) + "\\n")
+	for e in ("q_add", "q_answer", "t_add", "t_done", "agent_add", "agent_done"):
+		api.on(e, rec)
+	api.brief_pitfalls(lambda job, model, board: "Run the smoke test before reporting " + job + ".")
+''')
+config(dict(BASE, plugins=dict(BASE["plugins"], enabled=["keep_awake", "deploy_gate", "my_events"])))
+rc, out, err = run("plugins", "--check")
+ok(rc == 0 and "LOADED   my_events 0.1.0" in out, "4 custom plugin loads after adding it to the enabled list")
+run("q-add", "--title", "Colour", "--default", "a", "Which colour? (a) blue (b) red")
+run("q-answer", "1", "blue")
+run("t-add", "--title", "Ship", "ship the build")
+run("t-done", "1", "shipped")
+run("agent-add", "--from", "e2e", "job-e", "e2e job", "--status", "docs/agent-status/job-e.md")
+run("agent-done", "job-e", "--tokens", "500", "--model", "haiku", "--kind", "sweep")
+evp = os.path.join(STATE, "plugins", "my_events", "events.jsonl")
+evs = [json.loads(l) for l in open(evp)] if os.path.exists(evp) else []
+ok([e["event"] for e in evs] == ["q_add", "q_answer", "t_add", "t_done", "agent_add", "agent_done"], "4 events recorded in order (%s)" % [e.get("event") for e in evs])
+ok(len(evs) == 6 and evs[0]["id"] == 1 and evs[0]["title"] == "Colour" and evs[1]["text"] == "blue" and evs[2]["title"] == "Ship"
+   and evs[3]["text"] == "shipped" and evs[4]["agent"] == "job-e" and evs[5]["tokens"] == 500 and evs[5]["model"] == "haiku",
+   "4 payloads carry the expected fields")
+ok(all(e.get("time") for e in evs), "4 every payload has a time")
+rc, out, err = run("brief", "e2ejob", "--no-register")
+bt = open(os.path.join(R, "tools", "session-master", "briefs", "e2ejob.md"), encoding="utf-8").read()
+ok("- Run the smoke test before reporting e2ejob." in bt, "4 brief JOB contains the plugin's pitfall line")
+# ---- 5. robustness
+with open(os.path.join(PD, "broken_syntax.py"), "w") as f:
+	f.write("def register(api)\n\tpass\n")
+with open(os.path.join(PD, "future_only.py"), "w") as f:
+	f.write('requires = ">=99"\ndef register(api):\n\tpass\n')
+config(dict(BASE, plugins=dict({k: v for k, v in BASE["plugins"].items() if k != "enabled"}, disabled=["keep_awake"])))
+for args in (["version"], ["status"], ["status-all"], ["q-list"], ["t-list"], ["procs"], ["claim", "e2e"], ["handover-age"], ["deploy-gate", "status"]):
+	rc, out, err = run(*args)
+	ok(rc == 0, "5 `%s` still runs with a broken plugin in the folder" % " ".join(args))
+rc, out, err = run("version")
+ok(len([l for l in err.splitlines() if "broken_syntax" in l]) == 1 and "plugin broken_syntax: failed: SyntaxError" in err, "5 broken plugin: one stderr line with name + error")
+rc, out, err = run("plugins")
+ok("FAILED   broken_syntax" in out and "SyntaxError" in out, "5 plugins shows the syntax error as failed")
+ok("SKIPPED  future_only" in out and "requires >=99" in out, "5 plugins shows the requires mismatch as skipped")
+ok("DISABLED keep_awake" in out and "LOADED   deploy_gate" in out and "LOADED   my_events" in out, "5 disabled plugin not loaded, the others keep working")
+rc, out, err = run("keep-awake", "status")
+ok(rc != 0 and "keep-awake: " not in out, "5 a disabled plugin's command is not available")
+rc, out, err = hook("Write", {"file_path": target, "content": "x"})
+ok(rc == 2, "5 deploy_gate hook still works next to broken plugins")
+rc, out, err = run("plugins", "--check")
+ok(rc == 1, "5 plugins --check exit 1 while a plugin is broken")
+os.remove(os.path.join(PD, "broken_syntax.py"))
+os.remove(os.path.join(PD, "future_only.py"))
+# ---- 6. migration: a command of a forked master.py moves into a plugin
+kit_master = open(M, encoding="utf-8").read()
+fork = kit_master.replace('\telif cmd == "hook":\n', '\telif cmd == "release-note" and len(args) >= 2:\t# local fork command\n'
+                          '\t\tprint("RELEASE NOTE: " + " ".join(args[1:]))\n\telif cmd == "hook":\n', 1)
+ok(fork != kit_master, "6 forked master.py prepared")
+with open(M, "w", encoding="utf-8") as f:
+	f.write(fork)
+rc_f, out_f, err_f = run("release-note", "fixed", "the", "build")
+with open(M, "w", encoding="utf-8") as f:	# back to the unmodified kit master.py
+	f.write(kit_master)
+with open(os.path.join(PD, "release_note.py"), "w", encoding="utf-8") as f:
+	f.write('version = "1.0.0"\nrequires = ">=9.10"\ndef register(api):\n\tdef cmd(args):\n'
+	        '\t\tprint("RELEASE NOTE: " + " ".join(args))\n'
+	        '\tapi.command("release-note", cmd, help="print a release note", args="TEXT", min_args=1)\n')
+rc_p, out_p, err_p = run("release-note", "fixed", "the", "build")
+ok(rc_f == 0 and out_f == "RELEASE NOTE: fixed the build\n", "6 fork command works in the forked master.py")
+ok(rc_p == rc_f and out_p == out_f, "6 the plugin command gives the same output and exit code from the unmodified master.py")
+ok(open(M, encoding="utf-8").read() == open(os.path.join(KIT, "tools", "session-master", "master.py"), encoding="utf-8").read(), "6 master.py equals the kit copy")
+# ---- 7. kit upgrade: copy a newer kit tools/session-master/ over the installed one
+before = {n: sha(os.path.join(PD, n)) for n in os.listdir(PD) if n.endswith(".py")}
+newer = os.path.join(T, "kit-newer")
+shutil.copytree(KIT, newer)
+with open(os.path.join(newer, "tools", "session-master", "master.py"), "a", encoding="utf-8") as f:
+	f.write("\n# newer kit build\n")
+for p in (os.path.join(newer, "VERSION"), os.path.join(newer, "tools", "session-master", "VERSION")):
+	with open(p) as f:
+		v = f.read().strip().split(".")
+	with open(p, "w") as f:
+		f.write("%s.%s.%d\n" % (v[0], v[1], int(v[2]) + 1))
+shutil.copytree(os.path.join(newer, "tools", "session-master"), os.path.join(R, "tools", "session-master"), dirs_exist_ok=True)
+after = {n: sha(os.path.join(PD, n)) for n in os.listdir(PD) if n.endswith(".py")}
+ok(before == after and "# newer kit build" in open(M, encoding="utf-8").read(), "7 kit upgrade replaced master.py and left the plugins folder untouched")
+rc, out, err = run("plugins", "--check")
+ok(rc == 0 and "LOADED   deploy_gate" in out and "LOADED   my_events" in out and "LOADED   release_note" in out, "7 plugins still load after the upgrade")
+rc, out, err = run("release-note", "after", "upgrade")
+ok(rc == 0 and "RELEASE NOTE: after upgrade" in out, "7 plugin command works after the upgrade")
+run("keep-awake", "stop")
+shutil.rmtree(T, ignore_errors=True)
+print("ALL PASS" if not fails else "%d FAILED" % fails)
+sys.exit(1 if fails else 0)
