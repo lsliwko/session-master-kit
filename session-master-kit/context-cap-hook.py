@@ -13,9 +13,9 @@ How an agent is told from the main session (checked in this order):
   3. first record of transcript_path has "isSidechain": true                                         [verified on real transcripts]
 Nothing matches (main session, unknown layout) -> no output. Fails open: any error -> exit 0, no output.
 
-Config (optional) <project>/.claude/session-master.json: "context_cap": {"tokens": 150000, "enabled": true, "strong_factor": 1.5}  (or `"context_cap": false` = off)
+Config (optional) session-master-kit/session-master.json (or .claude/session-master.json): "context_cap": {"tokens": 150000, "enabled": true, "strong_factor": 1.5}  (or `"context_cap": false` = off)
 Env: CONTEXT_CAP_TOKENS overrides the cap, CONTEXT_CAP_OFF=1 disables. State (what was warned): <state dir>/context-cap.json.
-State dir = $CLAUDE_MASTER_DIR or ~/.cache/claude-master/<project folder name>.
+State dir = $CLAUDE_MASTER_DIR, else config "state_dir", else ~/.cache/claude-master/<project folder name>.
 Dry run (9.6.0): context-cap-hook.py --check TRANSCRIPT  -> last context + "WOULD FIRE level N" / "would not fire" (exit 0 / 1).
 Not firing? (9.6.0) The hook is OPT-IN: it fires only when a
 PostToolUse entry for it is in .claude/settings.json. `master.py claim` prints
@@ -24,11 +24,19 @@ PreToolUse log); the agent's own transcript is <projects dir>/<session_id>/subag
 """
 import json, os, sys
 
-PROJECT = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
-STATE = os.environ.get("CLAUDE_MASTER_DIR") or os.path.expanduser("~/.cache/claude-master/" + os.path.basename(os.path.abspath(PROJECT)))
+KIT_DIR = os.path.dirname(os.path.abspath(__file__))
+# 10.0.0: installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
+PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+_cfg = {}
+for _p in (os.path.join(PROJECT, ".claude", "session-master.json"), os.path.join(KIT_DIR, "session-master.json")):
+	try:
+		with open(_p, encoding="utf-8") as _f:
+			_cfg.update(json.load(_f))
+	except Exception:
+		pass
+STATE = os.environ.get("CLAUDE_MASTER_DIR") or (os.path.join(PROJECT, os.path.expanduser(_cfg["state_dir"])) if _cfg.get("state_dir") else
+                                                 os.path.expanduser("~/.cache/claude-master/" + os.path.basename(os.path.abspath(PROJECT))))
 try:
-	with open(os.path.join(PROJECT, ".claude", "session-master.json"), encoding="utf-8") as _f:
-		_cfg = json.load(_f)
 	CFG = _cfg.get("context_cap", {})
 	if str(_cfg.get("context_cap_hook", "")).strip().lower() in ("off", "false", "no", "disabled"):	# 9.9.0
 		CFG = False

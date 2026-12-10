@@ -38,7 +38,7 @@ def project(name, md=True):
 
 
 def run(P, env, *args):
-	r = subprocess.run([sys.executable, "-I", os.path.join(P, "tools", "session-master", "master.py")] + list(args),
+	r = subprocess.run([sys.executable, "-I", os.path.join(P, "session-master-kit", "master.py")] + list(args),
 	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=P, timeout=120)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
@@ -111,7 +111,7 @@ rc, out, err = run(PN, EN, "q-list")
 ok("Q4 [" in out and "Q3 [" in out, "both questions readable after the partial line")
 # ---- concurrent appends get unique ids
 PC, EC, QC, TC, LC = project("conc", md=False)
-procs = [subprocess.Popen([sys.executable, "-I", os.path.join(PC, "tools", "session-master", "master.py"), "q-add", "--title", "c%d" % i, "q%d" % i],
+procs = [subprocess.Popen([sys.executable, "-I", os.path.join(PC, "session-master-kit", "master.py"), "q-add", "--title", "c%d" % i, "q%d" % i],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=EC, cwd=PC) for i in range(8)]
 for pr in procs:
 	pr.communicate(timeout=120)

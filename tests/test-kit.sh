@@ -1,5 +1,5 @@
 #!/bin/bash
-# Checks the session-master kit (9.3.0; the kit folder, or a zip of it) in a temp folder: usage, commands against a temp registry, hook pipe-tests,
+# Checks the session-master kit (10.0.0; the kit checkout, or a zip of it; the installable folder is session-master-kit/) in a temp folder: usage, commands against a temp registry, hook pipe-tests,
 # platform helpers (locks, process table, keep-awake, after-demo, session-procs.py), Windows code paths (mock), no names.
 # Usage: tests/test-kit.sh [KIT_FOLDER|ZIP]   (default: the folder above tests/)   (touches nothing outside its temp folder; Linux: also runs in Docker)
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -11,9 +11,9 @@ else
 	python3 -c "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$SRC" "$P" || exit 1
 fi
 export CLAUDE_SESSION_PID=$$ CLAUDE_PROJECT_DIR="$P" CLAUDE_MASTER_DIR="$T/state" MASTER_NO_CAFFEINE=1 MASTER_QUESTIONS_FILE="$T/q.md"
-M() { python3 -I "$P/tools/session-master/master.py" "$@"; }
+M() { python3 -I "$P/session-master-kit/master.py" "$@"; }
 fail=0; ok() { if [ "$1" = 0 ]; then echo "PASS $2"; else echo "FAIL $2"; fail=1; fi; }
-cmp -s "$P/VERSION" "$P/tools/session-master/VERSION" && [ "$(M version 2>&1 | grep -o '[0-9]*\.[0-9]*\.[0-9]*' | head -1)" = "$(tr -d ' \r\n' <"$P/VERSION")" ]; ok $? "VERSION files equal and master.py version matches (9.10.2)"
+cmp -s "$P/VERSION" "$P/session-master-kit/VERSION" && [ "$(M version 2>&1 | grep -o '[0-9]*\.[0-9]*\.[0-9]*' | head -1)" = "$(tr -d ' \r\n' <"$P/VERSION")" ]; ok $? "VERSION files equal and master.py version matches (10.0.0)"
 M --help 2>&1 | grep -q "status-all"; ok $? "usage lists v7 commands"
 M --help 2>&1 | grep -q "t-add"; ok $? "usage lists v8 t-add"
 python3 -I -c "import json,sys; json.load(open(sys.argv[1]))" "$P/settings.hooks.example.json"; ok $? "settings example is valid JSON"
@@ -35,14 +35,14 @@ M handover-age >/dev/null 2>&1; ok $? "handover-age runs (no handover file, no g
 printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done.\nShould I deploy it?"}]}}' > "$T/tr.jsonl"
 echo '{"transcript_path":"'"$T"'/tr.jsonl"}' | M stop-hook | grep -q "q-add before asking"; ok $? "stop-hook reminder"
 echo 'garbage' | M stop-hook; ok $? "stop-hook fails open"
-M brief jobx 2>/dev/null | grep -q "skeleton written to tools/session-master/briefs/jobx.md"; ok $? "brief writes the brief file (9.4.0)"
-grep -q "STATUS: DONE" "$P/tools/session-master/briefs/jobx.md"; ok $? "brief has STATUS: DONE rule"
-grep -q "Edit tool" "$P/tools/session-master/briefs/jobx.md"; ok $? "brief has Edit-tool pitfall"
-grep -q "SHOWCASE RULE" "$P/tools/session-master/briefs/jobx.md"; ok $? "brief has showcase rule (9.4.0)"
+M brief jobx 2>/dev/null | grep -q "skeleton written to session-master-kit/briefs/jobx.md"; ok $? "brief writes the brief file (9.4.0)"
+grep -q "STATUS: DONE" "$P/session-master-kit/briefs/jobx.md"; ok $? "brief has STATUS: DONE rule"
+grep -q "Edit tool" "$P/session-master-kit/briefs/jobx.md"; ok $? "brief has Edit-tool pitfall"
+grep -q "SHOWCASE RULE" "$P/session-master-kit/briefs/jobx.md"; ok $? "brief has showcase rule (9.4.0)"
 M brief jobx 2>&1 | grep -q "NOT overwritten"; ok $? "brief never overwrites an existing brief (9.4.0)"
 M brief-check jobx >/dev/null 2>&1; [ $? = 1 ]; ok $? "brief-check fails while placeholders are left (9.4.0)"
 printf '%s\n' "# x" "STATUS: DONE" > "$P/docs/agent-status/older-job.md"
-M brief jobz --continues older-job --no-register 2>/dev/null; grep -q "read the newest 2-3): docs/agent-status/older-job.md" "$P/tools/session-master/briefs/jobz.md"; ok $? "brief --continues puts that status file first (9.4.0)"
+M brief jobz --continues older-job --no-register 2>/dev/null; grep -q "read the newest 2-3): docs/agent-status/older-job.md" "$P/session-master-kit/briefs/jobz.md"; ok $? "brief --continues puts that status file first (9.4.0)"
 export MASTER_TASKS_FILE="$T/t.md"
 M t-add "untitled" >/dev/null 2>&1; [ $? != 0 ]; ok $? "t-add without --title refused"
 M t-add --title "ship it" --source TODO "release the build" | grep -q "added T1: ship it"; ok $? "t-add"
@@ -68,14 +68,14 @@ grep -q "^FAIL" "$T/pc.txt" && cat "$T/pc.txt"
 M --help 2>&1 | grep -q "platform-check"; ok $? "usage lists platform-check"
 python3 -I -c "import json,sys; json.load(open(sys.argv[1]))" "$P/settings.hooks.windows.example.json"; ok $? "windows settings example is valid JSON"
 grep -q '"python -I' "$P/settings.hooks.windows.example.json"; ok $? "windows settings example uses python"
-[ -x "$P/tools/session-master/session-procs.sh" ] || chmod +x "$P/tools/session-master/session-procs.sh"
-python3 -I "$P/tools/session-master/session-procs.py" >/dev/null 2>&1; [ $? = 2 ]; ok $? "session-procs.py usage exit 2"
-"$P/tools/session-master/session-procs.sh" >/dev/null 2>&1; [ $? = 2 ]; ok $? "session-procs.sh wrapper usage exit 2"
+[ -x "$P/session-master-kit/session-procs.sh" ] || chmod +x "$P/session-master-kit/session-procs.sh"
+python3 -I "$P/session-master-kit/session-procs.py" >/dev/null 2>&1; [ $? = 2 ]; ok $? "session-procs.py usage exit 2"
+"$P/session-master-kit/session-procs.sh" >/dev/null 2>&1; [ $? = 2 ]; ok $? "session-procs.sh wrapper usage exit 2"
 sleep 30 & CPID=$!
-python3 -I "$P/tools/session-master/session-procs.py" $$ >"$T/sp.txt" 2>&1; SPRC=$?
+python3 -I "$P/session-master-kit/session-procs.py" $$ >"$T/sp.txt" 2>&1; SPRC=$?
 grep -q "CHILD  $CPID " "$T/sp.txt" && [ $SPRC = 1 ]; ok $? "session-procs.py lists a child process of the session, exit 1"
 kill $CPID 2>/dev/null; wait $CPID 2>/dev/null
-python3 -I "$P/tools/session-master/session-procs.py" 2147483 >"$T/sp2.txt" 2>&1
+python3 -I "$P/session-master-kit/session-procs.py" 2147483 >"$T/sp2.txt" 2>&1
 grep -q "is gone" "$T/sp2.txt"; ok $? "session-procs.py: dead session pid reported"
 M caffeine 1 >"$T/caf.txt" 2>&1; ok $? "caffeine 1 runs"
 M caffeine status | grep -qE "caffeine: (on until|off)"; ok $? "caffeine status"
@@ -97,7 +97,7 @@ PAT="A""OF|ao""f-dev|Age"" of Fear|sli""wko|lesz""ek"
 ! grep -r -i -n -E "$PAT" "$P" | grep -v "github.com/lsliwko/session-master-kit" >"$T/names.txt"; ok $? "no project or author names in the kit (README GitHub URL excepted)"
 cat "$T/names.txt"
 # 9.4.0: one shared search index per project (worktrees resolve to the main checkout; another root never replaces it)
-CS="$P/tools/session-master/code-search.py"; DS="$P/tools/session-master/doc-search.py"
+CS="$P/session-master-kit/code-search.py"; DS="$P/session-master-kit/doc-search.py"
 mkdir -p "$T/main/.git/worktrees/wt1" "$T/wt1" "$T/main/src" "$T/main/docs" "$T/other/src"
 echo "gitdir: $T/main/.git/worktrees/wt1" > "$T/wt1/.git"
 printf 'class Shared { void hello() {} }\n' > "$T/main/src/Shared.java"; printf 'class Other {}\n' > "$T/other/src/Other.java"
@@ -131,8 +131,11 @@ python3 "$HERE/test-kit-plugins-e2e.py" "$P" >"$T/plugins-e2e.txt" 2>&1; ok $? "
 grep -v "^PASS" "$T/plugins-e2e.txt"
 python3 "$HERE/test-kit-9101.py" "$P" >"$T/k9101.txt" 2>&1; ok $? "9.10.1 fixes (verbatim ledger-import, imported closes not counted today, MCP node servers are not sessions; test-kit-9101.py)"
 grep -v "^PASS" "$T/k9101.txt"
-grep -q "tools/session-master/plugins/" "$P/README.md" && grep -q "plugins --check" "$P/README.md" && grep -q "INSTRUCTIONS.md#plugins" "$P/README.md"; ok $? "README: plugins folder path, plugins --check, link to the INSTRUCTIONS section (9.10.0)"
-grep -q "tools/session-master/plugins/" "$P/INSTRUCTIONS.md" && grep -q "plugins --check" "$P/INSTRUCTIONS.md" && grep -q "^### Migrating a forked master.py to plugins" "$P/INSTRUCTIONS.md"; ok $? "INSTRUCTIONS: plugins folder path, plugins --check, migration section (9.10.0)"
-grep -q "tools/session-master/plugins/" "$P/PLUGINS.md" && grep -q "plugins --check" "$P/PLUGINS.md" && grep -q "^## 7. Adopting plugins in an existing project" "$P/PLUGINS.md" && grep -q "PLUGINS.md" "$P/README.md" && grep -q "PLUGINS.md" "$P/INSTRUCTIONS.md"; ok $? "PLUGINS.md: plugins folder path, plugins --check, adoption heading, linked from README and INSTRUCTIONS (9.10.2)"
+python3 "$HERE/test-kit-10.py" "$P" >"$T/k10.txt" 2>&1; ok $? "10.0.0 (install into <project>/session-master-kit/, project from the script location, kit-folder config + state_dir + messages, brief_write, migrate with forwarders; test-kit-10.py)"
+grep -v "^PASS" "$T/k10.txt"
+grep -q "master.py install" "$P/README.md" && grep -q "master.py migrate" "$P/README.md" && grep -q "^## 10.0.0" "$P/INSTRUCTIONS.md" && grep -q "master.py migrate" "$P/INSTRUCTIONS.md" && grep -q "session-master-kit/master.py" "$P/PLUGINS.md"; ok $? "README/INSTRUCTIONS/PLUGINS: install + migrate documented, 10.0.0 section (10.0.0)"
+grep -q "session-master-kit/plugins/" "$P/README.md" && grep -q "plugins --check" "$P/README.md" && grep -q "INSTRUCTIONS.md#plugins" "$P/README.md"; ok $? "README: plugins folder path, plugins --check, link to the INSTRUCTIONS section (9.10.0)"
+grep -q "session-master-kit/plugins/" "$P/INSTRUCTIONS.md" && grep -q "plugins --check" "$P/INSTRUCTIONS.md" && grep -q "^### Migrating a forked master.py to plugins" "$P/INSTRUCTIONS.md"; ok $? "INSTRUCTIONS: plugins folder path, plugins --check, migration section (9.10.0)"
+grep -q "session-master-kit/plugins/" "$P/PLUGINS.md" && grep -q "plugins --check" "$P/PLUGINS.md" && grep -q "^## 7. Adopting plugins in an existing project" "$P/PLUGINS.md" && grep -q "PLUGINS.md" "$P/README.md" && grep -q "PLUGINS.md" "$P/INSTRUCTIONS.md"; ok $? "PLUGINS.md: plugins folder path, plugins --check, adoption heading, linked from README and INSTRUCTIONS (9.10.2)"
 rm -rf "$T"
 [ $fail = 0 ] && echo "ALL PASS" || { echo "SOME FAILED"; exit 1; }

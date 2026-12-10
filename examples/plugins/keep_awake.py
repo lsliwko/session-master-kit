@@ -1,6 +1,6 @@
 """Keep awake: holds one keep-awake process while work runs (`master.py keep-awake [MINUTES|stop|status]`).
 
-Install: copy this file to tools/session-master/plugins/keep_awake.py. Optional config in .claude/session-master.json:
+Install: copy this file to session-master-kit/plugins/keep_awake.py. Optional config in session-master-kit/session-master.json:
   "plugins": {"keep_awake": {"minutes": 60, "on_events": ["agent_add", "proc_add"]}}
 macOS: `caffeinate -dimsu -t SECONDS`; Linux: `systemd-inhibit --what=idle:sleep sleep SECONDS`; Windows: a Python child that calls
 SetThreadExecutionState. Systems without such a tool: the command reports "unsupported" and does nothing.

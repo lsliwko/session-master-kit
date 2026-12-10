@@ -4,11 +4,11 @@ A plugin is a Python file that adds a project's own features beside an unmodifie
 
 Contents: 1 Purpose and trust model, 2 Quick start, 3 Folder layout, 4 Developing a plugin, 5 Worked examples, 6 Testing a plugin, 7 Adopting plugins in an existing project, 8 Upgrading the kit, 9 Troubleshooting, 10 Best practices.
 
-All commands below run from the project root as `python3 -I tools/session-master/master.py ...` (written `master.py ...` in the text).
+All commands below run from the project root as `python3 -I session-master-kit/master.py ...` (written `master.py ...` in the text).
 
 ## 1. Purpose and trust model
 
-- **Purpose.** Project-specific behaviour (a deploy gate, a keep-awake process, an activity log, an extra claim warning, a project pitfall in every brief) lives in `tools/session-master/plugins/*.py`. `master.py` stays untouched.
+- **Purpose.** Project-specific behaviour (a deploy gate, a keep-awake process, an activity log, an extra claim warning, a project pitfall in every brief) lives in `session-master-kit/plugins/*.py`. `master.py` stays untouched.
 - **Trust.** A plugin is local project code. It runs inside the `master.py` Python process with the same permissions as `master.py` itself. The kit never downloads, fetches or updates plugins; only files in the configured folders or `files` list are loaded. Review a plugin like any other script of the repository.
 - **Isolation.** A plugin that fails to load is reported in one line and skipped. An exception inside a callback is reported in one line and never changes the result of the command that triggered it. `master.py` keeps working with a broken plugin.
 
@@ -16,26 +16,26 @@ All commands below run from the project root as `python3 -I tools/session-master
 
 1. Create the plugins folder and copy an example into it:
    ```
-   mkdir -p tools/session-master/plugins
-   cp <kit>/examples/plugins/deploy_gate.py tools/session-master/plugins/
+   mkdir -p session-master-kit/plugins
+   cp <kit>/examples/plugins/deploy_gate.py session-master-kit/plugins/
    ```
-2. Enable and configure it in `.claude/session-master.json` (all keys optional; without `"enabled"` every plugin in the folder loads):
+2. Enable and configure it in `session-master-kit/session-master.json` (all keys optional; without `"enabled"` every plugin in the folder loads):
    ```json
    "plugins": {"enabled": ["deploy_gate"], "deploy_gate": {"folders": ["dist"]}}
    ```
    Disable a plugin without deleting it: `"disabled": ["deploy_gate"]`.
 3. List what loaded:
    ```
-   python3 -I tools/session-master/master.py plugins
+   python3 -I session-master-kit/master.py plugins
    ```
    Expected: `LOADED   deploy_gate 1.0.0 | commands: deploy-gate; claim: 1; status: 1; brief: 1; hook: 1 | Deploy gate: ...`
 4. Check that every plugin loads (exit 0 = all fine, exit 1 = each problem listed):
    ```
-   python3 -I tools/session-master/master.py plugins --check
+   python3 -I session-master-kit/master.py plugins --check
    ```
 5. Run the plugin's command:
    ```
-   python3 -I tools/session-master/master.py deploy-gate status
+   python3 -I session-master-kit/master.py deploy-gate status
    ```
    Plugin commands are also listed at the end of `master.py --help`.
 
@@ -45,24 +45,24 @@ Hook checks (`hook_check`) work through the existing `master.py hook` PreToolUse
 
 ```
 <project>/
-  tools/session-master/
+  session-master-kit/
     master.py, VERSION, ...         # kit files: replaced as a whole by a kit upgrade
     plugins/                        # default plugins folder; not part of the kit, never overwritten by an upgrade
       deploy_gate.py
       my_feature.py
       _helpers.py                   # names starting with "_" are not loaded as plugins
-  .claude/session-master.json       # "plugins": {...}
+    session-master.json             # "plugins": {...}
 ~/.cache/claude-master/<project folder name>/     # state dir (env CLAUDE_MASTER_DIR overrides)
   plugins/<plugin>/                 # per-plugin state: api.state_path(NAME) files and plugin.log (api.log)
 <kit>/examples/plugins/             # example plugins, not loaded until copied
   deploy_gate.py, keep_awake.py, activity_log.py
 ```
 
-Config keys in `.claude/session-master.json`, object `"plugins"`:
+Config keys in `session-master-kit/session-master.json`, object `"plugins"`:
 
 | Key | Meaning |
 |---|---|
-| `"dirs"` | list of plugin folders, relative to the project; replaces the default `tools/session-master/plugins` |
+| `"dirs"` | list of plugin folders, relative to the project; replaces the default `session-master-kit/plugins` |
 | `"files"` | list of single plugin files (relative to the project), loaded in addition to the folders |
 | `"enabled"` | optional list; when present only these plugins load, the others show as `DISABLED` |
 | `"disabled"` | list of plugins that are never imported (shown as `DISABLED`) |
@@ -183,7 +183,7 @@ api.on_status(lambda: None)                                        # None or "" 
 
 ### 4.8 Load order and discovery
 
-- Folders from `dirs` (default `tools/session-master/plugins`) are scanned for `*.py` (sorted), then the `files` entries are added.
+- Folders from `dirs` (default `session-master-kit/plugins`) are scanned for `*.py` (sorted), then the `files` entries are added.
 - Files whose name starts with `_` are skipped (helper modules).
 - Plugins load in name order, once per process. The first plugin (by name) that registers a command name keeps it.
 - Two files with the same plugin name: the first is loaded, the second is `FAILED` as `duplicate plugin name`.
@@ -276,7 +276,7 @@ Points: `dict(payload)` copies the read-only mapping before JSON encoding; unkno
 
 The kit's tests (`tests/test-kit-plugins.py`, `tests/test-kit-plugins-e2e.py`) use real `python3 -I master.py` calls in a temporary project; nothing is mocked. The recipe:
 
-1. Create a temp directory with a project folder (`.claude/`, `docs/agent-status/`), copy `tools/session-master/` into it, put the plugin under `tools/session-master/plugins/`.
+1. Create a temp directory with a project folder (`.claude/`, `docs/agent-status/`), copy the kit's `session-master-kit/` into it (or `master.py install`), put the plugin under `session-master-kit/plugins/`.
 2. Use a temp state dir so the real one is untouched: environment `CLAUDE_PROJECT_DIR` (project), `CLAUDE_MASTER_DIR` (state dir), `CLAUDE_SESSION_PID` (any live pid, e.g. the test's own), `MASTER_NO_CAFFEINE=1`, `MASTER_NO_STATS=1`; remove `MASTER_NO_PLUGINS` from the environment.
 3. Call `master.py` with `subprocess` and assert on exit code, stdout and stderr.
 4. For `hook_check`, pipe a PreToolUse JSON into `master.py hook`: exit 2 and `BLOCKED (plugin)` on stderr = denied; exit 0 = not denied; stdout containing `permissionDecision` = allowed.
@@ -329,11 +329,11 @@ Adjust the three last checks to your plugin. To test a callback event, run the c
 For a project whose `master.py` was edited locally (own commands, extra claim warnings, extra hook checks) the goal is: unmodified `master.py` + the same behaviour from plugins.
 
 Checklist:
-1. **Diff the fork against the kit.** `diff -u <kit>/tools/session-master/master.py tools/session-master/master.py` (or `git diff` against the commit that installed the kit). Write each change down as one line.
+1. **Diff the fork against the kit.** `diff -u <kit>/session-master-kit/master.py <fork folder>/master.py` (or `git diff` against the commit that installed the kit). Write each change down as one line.
 2. **Map each change to a hook** (table below).
-3. **Move one change at a time** into a file in `tools/session-master/plugins/`. Keep the command's name and arguments the same as in the fork, so scripts and docs that call it keep working.
+3. **Move one change at a time** into a file in `session-master-kit/plugins/`. Keep the command's name and arguments the same as in the fork, so scripts and docs that call it keep working.
 4. **After each move:** `master.py plugins --check`, then the project's own tests or a manual run of the moved command, comparing its output with the fork's.
-5. **When every change is moved:** replace `tools/session-master/master.py` (and the other kit files) with the kit copy, unmodified; run `plugins --check` and the tests again.
+5. **When every change is moved:** replace `session-master-kit/master.py` (and the other kit files) with the kit copy, unmodified; run `plugins --check` and the tests again.
 6. A change that no hook can express is a feature request for the kit, not a reason to edit `master.py` again.
 
 ### Migrating a forked master.py to plugins: mapping table
@@ -357,7 +357,7 @@ Notes for the move:
 
 ## 8. Upgrading the kit with plugins installed
 
-- Copy the new kit's `tools/session-master/` over the installed one (both `VERSION` files). The `plugins/` folder is not part of the kit and stays as it is.
+- Run `python3 -I <new kit>/session-master-kit/master.py install <project>` (10.0.0; it replaces the kit files, both `VERSION` files included). The `plugins/` folder is not part of the kit and stays as it is.
 - Run `master.py plugins --check` after every upgrade. A plugin whose `requires` does not match the new `api.version` is `SKIPPED` with a message; the other plugins keep working.
 - A new built-in command with the same name as a plugin command takes precedence; the plugin command is refused with a warning (`plugins --check` exits 1) and needs a new name.
 - MINOR kit releases only add to the plugin API; read the CHANGELOG of a MAJOR release for changes to adapt.
@@ -377,7 +377,7 @@ Notes for the move:
 | a plugin allow skips a prompt you wanted | `allow` decisions print `permissionDecision: "allow"`; narrow the match or return None |
 | a hook check never fires | the PreToolUse matcher in `settings.json` does not include that tool (default: `Edit|Write|MultiEdit|Bash`), or the `master.py hook` entry is missing |
 | module not found inside a plugin | `python3 -I` does not put the plugin folder on `sys.path`; add it before the import |
-| config change has no effect | check the JSON syntax of `.claude/session-master.json` and that the section name equals the plugin name |
+| config change has no effect | check the JSON syntax of `session-master-kit/session-master.json` and that the section name equals the plugin name |
 
 First debugging steps: `master.py plugins` (state and registrations per plugin), `MASTER_NO_PLUGINS=1 master.py <command>` (does the problem go away?), the plugin's `plugin.log` in `<state dir>/plugins/<plugin>/`.
 

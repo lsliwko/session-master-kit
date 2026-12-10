@@ -8,7 +8,7 @@ status files and the topic docs). Never the only copy of a rule. Details go into
 # Handover (rewrite after every major change)
 
 Updated: YYYY-MM-DD HH:MM by master <session> (context Nk). Other sessions: <idle/closable>.
-Open work = `master.py t-list` + `master.py q-list`; todo file via `python3 -I tools/session-master/todo-open.py`.
+Open work = `master.py t-list` + `master.py q-list`; todo file via `python3 -I session-master-kit/todo-open.py`.
 
 ## Running
 - <process/agent, owner, status file, what to do when it ends> (or "Nothing")

@@ -1,4 +1,5 @@
 {
+  "state_dir": "~/.cache/claude-master/myproject",
   "protected_files": ["docs/handover.md", "docs/open-questions.md", "docs/open-tasks.md", "docs/ledger.jsonl"],
   "master_only_commands": ["tools/build\\.sh", "tools/deploy\\.sh", "npm run (dev|start)"],
   "private_marker": "BUILD_DIR=",
@@ -15,11 +16,15 @@
                       "actionable_fields": ["issues"], "question_fields": ["questions"],
                       "verify": "python3 tools/check.py {target} {files}", "verify_timeout": 600},
   "code_search": {"roots": ["."], "exclude_regex": ["generated/"], "skip_fts_owners": []},
-  "plugins": {"dirs": ["tools/session-master/plugins"], "disabled": [], "deploy_gate": {"folders": ["dist"]}},
+  "plugins": {"dirs": ["session-master-kit/plugins"], "disabled": [], "deploy_gate": {"folders": ["dist"]}},
   "doc_search": {"globs": ["AGENTS.md", "CLAUDE.md", "README.md", "docs/**/*.md"], "exclude": ["docs/agent-status/"]},
+  "messages": {"blocked_rules": "see AGENTS.md 'Master session'.", "inbox_act": "-> act on them, then: master.py ack {n}"},
   "tooling": {
     "busy": [{"exe": "node", "regex": "dev-server[.]js"}],
-    "template": "templates/brief-template.md",
+    "template": "session-master-kit/templates/brief-template.md",
+    "handover_template": "session-master-kit/templates/handover-template.md",
+    "briefs_dir": "session-master-kit/briefs",
+    "brief_write": true,
     "status_dir": "docs/agent-status",
     "questions_file": "docs/open-questions.md",
     "tasks_file": "docs/open-tasks.md",

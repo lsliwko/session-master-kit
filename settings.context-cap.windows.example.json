@@ -3,7 +3,7 @@
   "hooks": {
     "PostToolUse": [
       { "hooks": [
-          { "type": "command", "command": "python -I \"$CLAUDE_PROJECT_DIR/tools/session-master/context-cap-hook.py\"", "timeout": 10 }
+          { "type": "command", "command": "python -I \"$CLAUDE_PROJECT_DIR/session-master-kit/context-cap-hook.py\"", "timeout": 10 }
         ] }
     ]
   }

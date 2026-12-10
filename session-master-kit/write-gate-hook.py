@@ -6,25 +6,30 @@ with open(..,'w')) into configured folders, unless the Bash command runs the pro
 backup, nothing open/running, verification, provenance...). OFF unless the flag file exists, so running agents are not cut off
 mid-job: switch on with `touch <flag>` when nobody is installing the old way.
 
-Config in <project>/.claude/session-master.json:
+Config in session-master-kit/session-master.json (or the older .claude/session-master.json):
   "gate_dirs": ["assets/images/", "data/boards/"]         (path fragments, relative to the project)
   "gate_install_command": "tools/install.py"              (the only command allowed to write there)
-  "gate_flag": "~/.cache/claude-master/<project>/install-gate.on"   (default; env WRITE_GATE_FLAG overrides, for tests)
+  "gate_flag": "<state dir>/install-gate.on"              (default; state dir = config "state_dir" or ~/.cache/claude-master/<project>;
+                                                           env WRITE_GATE_FLAG overrides, for tests)
 Fails open on bad input. Exit 2 = blocked.
 """
 import json, os, re, sys
 
-PROJECT = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+KIT_DIR = os.path.dirname(os.path.abspath(__file__))
+# 10.0.0: installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
+PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
 CONFIG = {}
-try:
-	with open(os.path.join(PROJECT, ".claude", "session-master.json"), encoding="utf-8") as f:
-		CONFIG = json.load(f)
-except Exception:
-	pass
+for _p in (os.path.join(PROJECT, ".claude", "session-master.json"), os.path.join(KIT_DIR, "session-master.json")):
+	try:
+		with open(_p, encoding="utf-8") as f:
+			CONFIG.update(json.load(f))
+	except Exception:
+		pass
 DIRS = [d for d in CONFIG.get("gate_dirs", []) if d]
 INSTALL = CONFIG.get("gate_install_command", "tools/install.py")
-FLAG = os.path.expanduser(os.environ.get("WRITE_GATE_FLAG") or CONFIG.get("gate_flag") or
-	os.path.join("~/.cache/claude-master", os.path.basename(PROJECT.rstrip("/\\")), "install-gate.on"))
+_STATE = os.path.join(PROJECT, os.path.expanduser(CONFIG["state_dir"])) if CONFIG.get("state_dir") else \
+	os.path.join("~/.cache/claude-master", os.path.basename(PROJECT.rstrip("/\\")))
+FLAG = os.path.expanduser(os.environ.get("WRITE_GATE_FLAG") or CONFIG.get("gate_flag") or os.path.join(_STATE, "install-gate.on"))
 WRITE_RE = re.compile(r"(^|[;&|\s])(cp|mv|rsync|tee|ln|install|dd)\s|>>?|open\([^)]*['\"][wa]")
 
 try:

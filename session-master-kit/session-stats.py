@@ -8,7 +8,7 @@ Usage (project root; normally through `master.py stats`):
   session-stats.py summary [--days N]          where the tokens go, over the whole ledger (tools, files, agents)
   session-stats.py agent-tokens AGENT          tokens of one sub-agent from the ledger: "<tokens> <model>" (AGENT = agent id or a word of its
                                                description); prints nothing when unknown
-Ledger: <state dir>/session-stats.jsonl; state dir = $CLAUDE_MASTER_DIR or ~/.cache/claude-master/<project folder name>
+Ledger: <state dir>/session-stats.jsonl; state dir = $CLAUDE_MASTER_DIR, else config "state_dir", else ~/.cache/claude-master/<project folder name>
 (the same folder master.py uses). One row per transcript (session or sub-agent); rerun replaces the row.
 Transcripts: $CLAUDE_TRANSCRIPTS_DIR, else ($CLAUDE_CONFIG_DIR or ~/.claude)/projects/<project path with every non-alphanumeric char -> "-">.
 
@@ -21,7 +21,13 @@ import glob, json, os, re, sys, time
 from collections import Counter, defaultdict
 
 
+KIT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
 def find_project():
+	"""10.0.0: in <project>/session-master-kit/ -> <project>; else $CLAUDE_PROJECT_DIR, else the nearest folder with .git/.claude."""
+	if os.path.basename(KIT_DIR) == "session-master-kit":
+		return os.path.dirname(KIT_DIR)
 	p = os.environ.get("CLAUDE_PROJECT_DIR")
 	if p:
 		return os.path.abspath(p)
@@ -33,10 +39,22 @@ def find_project():
 	return os.getcwd()
 
 
+def _state_dir_config(project):
+	"""Config "state_dir" (session-master-kit/session-master.json wins over .claude/session-master.json), else None."""
+	v = None
+	for p in (os.path.join(project, ".claude", "session-master.json"), os.path.join(KIT_DIR, "session-master.json")):
+		try:
+			with open(p, encoding="utf-8") as f:
+				v = json.load(f).get("state_dir") or v
+		except Exception:
+			pass
+	return os.path.join(project, os.path.expanduser(v)) if v else None
+
+
 CWD = find_project()
 PROJ = os.environ.get("CLAUDE_TRANSCRIPTS_DIR") or os.path.join(
 	os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects", re.sub(r"[^A-Za-z0-9]", "-", CWD))
-STATE = os.environ.get("CLAUDE_MASTER_DIR") or os.path.expanduser("~/.cache/claude-master/" + os.path.basename(CWD))
+STATE = os.environ.get("CLAUDE_MASTER_DIR") or _state_dir_config(CWD) or os.path.expanduser("~/.cache/claude-master/" + os.path.basename(CWD))
 LEDGER = os.path.join(STATE, "session-stats.jsonl")
 
 

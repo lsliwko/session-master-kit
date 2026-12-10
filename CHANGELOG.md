@@ -8,6 +8,19 @@ All versions were developed and tested with Claude Code on macOS. 9.0.0 adds Lin
 - **PATCH** = fixes and docs only.
 Releases before 9.1.0 were first numbered v1–v9; they are listed here as 1.0.0–9.0.0.
 
+## 10.0.0
+Major: the install location changed, so the hook paths in `.claude/settings.json` change; `migrate` moves older installs.
+- **One kit folder per project.** The kit installs into `<project>/session-master-kit/`: scripts, `VERSION`, `templates/`, plus the project's own `plugins/`, `briefs/` and `session-master.json`. The kit checkout has the same folder (`tools/session-master/` and `templates/` moved into `session-master-kit/`).
+- **`master.py install PROJECT [--dry-run]`.** Installs or upgrades from a kit checkout: copies changed kit files atomically, skips unchanged ones, never touches `plugins/`, `briefs/`, `session-master.json`; names an older `tools/session-master/` install; refuses to install into its own folder.
+- **`master.py migrate [--from DIR] [--update-settings] [--dry-run]`.** Moves an older install (default `tools/session-master/`, or a forked folder) into the kit folder: plugins, briefs, config merged into `session-master-kit/session-master.json` (paths into DIR rewritten), kit scripts at the old paths replaced by forwarders, kit data files removed, other files kept, every change backed up under `<state dir>/migrate-backup/<timestamp>/`; lists hook commands naming the old paths, `--update-settings` rewrites them. Idempotent.
+- **Forwarders.** `NAME.py` at an old path runs `session-master-kit/NAME.py` in-process (`runpy`; same arguments, stdin, stdout, exit code, target `__file__`); imported, it loads the target's names. `NAME.sh` forwarders `exec` the target.
+- **Project from the script location.** Scripts in `<project>/session-master-kit/` use `<project>` regardless of the cwd or `$CLAUDE_PROJECT_DIR`; other locations keep `$CLAUDE_PROJECT_DIR` / nearest `.git`/`.claude`. `doc-search.py` and `code-search.py` still follow the cwd (worktrees).
+- **Config file in the kit folder.** `session-master-kit/session-master.json`, read after `.claude/session-master.json` (kit-folder keys win), by every kit script.
+- **New config keys.** `state_dir` (state folder; `CLAUDE_MASTER_DIR` still wins), `messages` (rewording of hook, inbox, Stop-hook, election, brief and agent-brief-hook texts with `{fields}`; bad templates fall back to the default), `questions_head` / `tasks_head`, `tooling.brief_write` (false = print the brief skeleton only), `tooling.handover_template`. Defaults `tooling.template`, `tooling.briefs_dir` and the handover template now point into the kit folder.
+- `agent-brief-hook.py` names the configured brief template in its block text (`messages.brief_hook_blocked` replaces it).
+- Tests: `tests/test-kit-10.py` (install, upgrade, project resolution, config precedence, state_dir, messages, brief_write, helper scripts, migrate with forwarders, fork migration); the plugin end-to-end test installs and upgrades with `master.py install`.
+- Plugin API unchanged (`api.version` 9.10.0).
+
 ## 9.10.2
 Docs only (patch); no code changes.
 - **`PLUGINS.md`: plugin development and adoption guide.** Purpose and trust model, quick start, folder layout and config keys, skeleton, API reference table, events table with payload fields, `hook_check` decision format, error isolation, load order, `requires`, the three example plugins walked through, a test template, adoption checklist and mapping table for a forked `master.py`, upgrading, troubleshooting, best practices. INSTRUCTIONS "Plugins" keeps the install steps and points to PLUGINS.md for the reference parts.

@@ -17,7 +17,7 @@ Q = os.path.join(T, "q.md")
 ENV = dict(os.environ, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=os.path.join(T, "state"), CLAUDE_SESSION_PID=str(os.getpid()),
            MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_QUESTIONS_FILE=Q,
            MASTER_TASKS_FILE=os.path.join(T, "t.md"), PYTHONIOENCODING="utf-8")
-M = os.path.join(P, "tools", "session-master", "master.py")
+M = os.path.join(P, "session-master-kit", "master.py")
 fails = 0
 
 
@@ -77,7 +77,7 @@ tr = os.path.join(T, "tr.jsonl")
 with open(tr, "w") as f:
 	f.write(json.dumps({"type": "assistant", "isSidechain": True, "agentId": "a1",
 	                    "message": {"usage": {"input_tokens": 900000, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}}) + "\n")
-hook = os.path.join(P, "tools", "session-master", "context-cap-hook.py")
+hook = os.path.join(P, "session-master-kit", "context-cap-hook.py")
 hin = json.dumps({"session_id": "s1", "transcript_path": tr}).encode()
 
 
@@ -107,7 +107,7 @@ else:
 	print("SKIP proc-wait SIGTERM (Windows)")
 # ---- texts
 ok("7200000" in text(M) and "7200000" in text(os.path.join(P, "INSTRUCTIONS.md")), "proc-wait usage and INSTRUCTIONS name timeout 7200000")
-bt = text(os.path.join(P, "templates", "brief-template.md"))
+bt = text(os.path.join(P, "session-master-kit", "templates", "brief-template.md"))
 ok("STOP POINT" in bt and "ONE OWNER PER SHARED ARTIFACT" in bt, "brief template has STOP POINT and the shared-artifact owner rule")
 ins = text(os.path.join(P, "INSTRUCTIONS.md"))
 ok("additionalDirectories" in ins and "Read(//<home>/Desktop/Screenshot*)" in ins, "INSTRUCTIONS names additionalDirectories and a Read allow rule for drop folders")

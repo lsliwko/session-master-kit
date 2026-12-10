@@ -2,13 +2,13 @@
 
 Coordination for many Claude Code sessions and sub-agents working on one project: one master session, older sessions that finish their own work and stand down, sub-agents that follow the project's rules, and fewer tokens spent.
 
-**Version 9.10.2** (see `VERSION`; `CHANGELOG.md` explains the numbering). Download: every version is tagged `v<VERSION>` and published as a GitHub release with `session-master-kit-<VERSION>.zip` attached (Releases page). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts, which GitHub Actions runs on every push (Ubuntu with Python 3.12 and 3.8, real Windows, and an optional macOS job whose failures show as warnings only).
+**Version 10.0.0** (see `VERSION`; `CHANGELOG.md` explains the numbering). Download: every version is tagged `v<VERSION>` and published as a GitHub release with `session-master-kit-<VERSION>.zip` attached (Releases page). Python 3 only (no extra packages). Works on macOS, Linux and Windows. Developed with Claude Code on macOS (CLI and the IntelliJ plugin); the Linux and Windows code paths are covered by the test scripts, which GitHub Actions runs on every push (Ubuntu with Python 3.12 and 3.8, real Windows, and an optional macOS job whose failures show as warnings only).
 
 ## Quick install
 
 Ask your agent: "Install the session-master kit from https://github.com/lsliwko/session-master-kit."
 
-The agent follows "Install into a project" in `INSTRUCTIONS.md`: it copies the tools and templates, merges the hooks into `.claude/settings.json` and pastes the rules into your `AGENTS.md` or `CLAUDE.md`.
+The agent follows "Install into a project" in `INSTRUCTIONS.md`: `python3 -I <kit>/session-master-kit/master.py install <project>` puts the whole kit into ONE folder, `<project>/session-master-kit/` (next to `docs/`, `tools/`), then it merges the hooks into `.claude/settings.json` and pastes the rules into your `AGENTS.md` or `CLAUDE.md`. A project with an older install in `tools/session-master/` runs `python3 -I session-master-kit/master.py migrate` afterwards.
 
 ## Why
 
@@ -22,8 +22,8 @@ Measured on a real multi-module project (many sessions, hundreds of sub-agents);
 
 | | before the kit's token rules | since (9.1.0) |
 |---|---|---|
-| sessions / sub-agents measured | 31 / 537 | 38 / 333 |
-| average input per sub-agent | 15,614k | 10,275k |
+| sessions / sub-agents measured | 31 / 537 | 39 / 337 |
+| average input per sub-agent | 15,614k | 10,283k |
 | median peak context of a sub-agent | 195k | 158k |
 | share of agent input from agents past 200k context | 84 % | 65 % |
 | fixed start context x requests, share of all input | 22 % | 31 % |
@@ -37,6 +37,7 @@ Biggest levers found: long-running sub-agents (context cap + fresh agent), whole
 ## What it does
 
 **Coordination**
+- **One folder per project (10.0.0).** The kit lives in `<project>/session-master-kit/` (scripts, `templates/`, and the project's own `plugins/`, `briefs/`, `session-master.json`). `master.py install <project>` installs and upgrades it (project files are never touched); the project is found from the script's location, so any cwd works. `master.py migrate` moves an older `tools/session-master/` (or a forked copy, `--from DIR`) into it and leaves thin forwarders at the old paths; `--update-settings` rewrites the hook paths in `.claude/settings.json`.
 - **Master lock and election.** The newest session claims the master lock. If no master is alive, the youngest live session in the project is elected.
 - **Durable inbox.** Older sessions post their reports and questions to a file-backed inbox as well as by message, so nothing is lost when a session closes.
 - **Process and agent registry.** Long-running processes and sub-agents are registered by PID plus start time, so the master can see which are running, finished, orphaned (their owner session died) or quiet (no status update for over an hour). Reused PIDs are detected.
@@ -44,7 +45,7 @@ Biggest levers found: long-running sub-agents (context cap + fresh agent), whole
 - **Finished agents are noticed.** Agents end their status file with `STATUS: DONE`; a hook registers every agent the master starts, and `status-all` gives one line per running agent.
 - **No invisible agents (9.3.0).** `brief` registers the agent it writes the brief for; `claim` and `status-all` also list recent status files without a final `STATUS:` line that nobody registered (`UNREGISTERED`) or that were marked done without one (`NO STATUS LINE`), and `QUIET > 1 h` when such an agent went silent. `brief` and `agent-add` warn when the machine's load or the number of running agents is already high.
 - **Clean handover between sessions (9.4.0).** `claim` records each session's Claude Code session id and messaging socket, so an older session is found and archived exactly, even when it now appears under another name. `brief` writes the brief file itself (`brief-check` refuses a half-filled one; `--continues JOB` puts the job being continued first), and every brief carries a showcase rule: screenshots and demos show only what a real user can do. Agent search indexes are safe to share (SQLite WAL).
-- **Slim handover (9.7.0).** Everything loaded at session start is paid on every request, so the kit now measures and trims it. `master.py start-load` prints characters and ~tokens of every file auto-loaded at start (the `CLAUDE.md` `@`-chain, handover, hard rules, skills, memory index) with a total, and `claim` shows the total. `claim` and `handover-age` warn `HANDOVER TOO BIG` over ~60 lines / 5k chars. New: `templates/handover-template.md`, a `templates/master-handoff.md` whose "Claim checklist" section is all a new master reads, a trimmed `templates/skill-template.md` (start steps + pointers), `todo-open.py` (the user's TODO file without AUDIT lines, finished items as one line) and `quotes-check.py` (proves that no quoted rule or date was lost when text moved to a reference doc). `close-status --all` closes every finished status file in one call, and the compile hint also waits for recently active unregistered agents.
+- **Slim handover (9.7.0).** Everything loaded at session start is paid on every request, so the kit now measures and trims it. `master.py start-load` prints characters and ~tokens of every file auto-loaded at start (the `CLAUDE.md` `@`-chain, handover, hard rules, skills, memory index) with a total, and `claim` shows the total. `claim` and `handover-age` warn `HANDOVER TOO BIG` over ~60 lines / 5k chars. New: `session-master-kit/templates/handover-template.md`, a `templates/master-handoff.md` whose "Claim checklist" section is all a new master reads, a trimmed `templates/skill-template.md` (start steps + pointers), `todo-open.py` (the user's TODO file without AUDIT lines, finished items as one line) and `quotes-check.py` (proves that no quoted rule or date was lost when text moved to a reference doc). `close-status --all` closes every finished status file in one call, and the compile hint also waits for recently active unregistered agents.
 - **Keep-list, close-status, build and context checks (9.6.0).** `keep-list` names every job an open question or a "NOT installed" status still waits on, so cleanup tools never delete that work. `close-status JOB "why"` closes a status file whose agent never wrote its last line, and `claim`/`status-all` offer it when the job's task is done or the file has been quiet for a day. `q-add --default` records what a bare "OK" means for a question with options (`q-list`, `q-asked` and `q-note` for demo notes show it). `build-stale.py` names the running agent still editing the newer sources ("WAIT for agent X"), and `agent-done` says "compile now" once the last code agent is done. `claim` warns while the opt-in context-cap hook is not installed.
 - **One search index for everyone (9.5.0).** The master and every agent use the same SQLite search indexes per project (`~/.cache/claude-master/<project>/rag/`, outside the repo; `CLAUDE_RAG_DIR` overrides). Agents in a git worktree use the main checkout's index, `index` only re-reads changed files, and indexing a different folder into the shared index is refused, so a test or a stray run can't wipe it.
 
@@ -63,7 +64,7 @@ Biggest levers found: long-running sub-agents (context cap + fresh agent), whole
 - **Token ledger.** Each finished agent's token count is recorded, and `master.py tokens` shows totals by kind and model and the biggest agents.
 - **Token statistics (9.1.0).** `master.py stats` reads the session and sub-agent transcripts and shows where tokens go: base context, peak context, which tools return the costly results, files read again and again. `claim` and `agent-done` run it automatically.
 - **Section search (9.1.0).** `doc-search.py q "question"` returns the 3 best matching doc sections instead of a whole file (SQLite full-text search, no server). In a 20-lookup test it used about 4 % of the tokens of whole-file reads.
-- **Code search (9.2.0).** `code-search.py q|def|outline|callers|callees|uses|hier` answers "who calls X", "where is Y defined", "what are the members of class Z" from a local SQLite index (Java, Python, and a generic scanner for TypeScript/JavaScript/Kotlin/C#/Go/Rust/C/C++ and more) instead of grep output and whole-file reads. No server, no packages; project specifics (source roots, excluded folders, files to leave out of free-text search, data-file references) are configuration in `.claude/session-master.json` under `code_search`. In a 20-lookup test it used 39 % of the tokens of the agents' own grep and found the answer 20 times out of 20.
+- **Code search (9.2.0).** `code-search.py q|def|outline|callers|callees|uses|hier` answers "who calls X", "where is Y defined", "what are the members of class Z" from a local SQLite index (Java, Python, and a generic scanner for TypeScript/JavaScript/Kotlin/C#/Go/Rust/C/C++ and more) instead of grep output and whole-file reads. No server, no packages; project specifics (source roots, excluded folders, files to leave out of free-text search, data-file references) are configuration in `session-master-kit/session-master.json` under `code_search`. In a 20-lookup test it used 39 % of the tokens of the agents' own grep and found the answer 20 times out of 20.
 - **Context cap for sub-agents (9.1.0, opt-in).** A hook tells a sub-agent to write its status file and finish when its context passes 150k tokens, so a fresh agent continues instead of re-reading a huge history on every request. It only works once merged into `.claude/settings.json` (`settings.context-cap.example.json`); `claim` says so while it is missing (silent when the config has `"context_cap": false`), and `context-cap-hook.py --check TRANSCRIPT` shows whether it would fire (9.6.0).
 
 **Smaller tools**
@@ -77,8 +78,8 @@ Biggest levers found: long-running sub-agents (context cap + fresh agent), whole
 - **Question hygiene (9.9.0).** `q-add` warns when option `(b)` is labelled but option `(a)` is not (label every option, the default too, so a reply "a" is unambiguous); `q-add --supersedes N` closes Q N as "superseded by Q<new>".
 - **Long waits (9.9.0).** Start `proc-wait` with Bash `run_in_background` and `timeout 7200000`; the harness stops a background command at its default 30-minute limit. A stop by signal prints a re-arm hint.
 - **Ledger (9.9.0).** Questions and tasks are an append-only JSONL log (`docs/ledger.jsonl`, one event per line: add, asked, note, status, answer, superseded, done, reopen); `open-questions.md` and `open-tasks.md` are views regenerated from it in the previous layout. JSONL because it gives readable diffs in git, can be searched with grep and is safe to append under one lock; no binary file is stored. Commands `q-history`, `t-history`, `q-reopen`, `t-reopen`, `ledger-stats`, `ledger-import`. Projects with markdown only keep working until `ledger-import` is run.
-- **Context cap off on purpose.** `"context_cap_hook": "off"` (or `"context_cap": false`) in `.claude/session-master.json` silences the `claim` warning and disables the hook.
-- **Plugins (9.10.0).** Project features in `tools/session-master/plugins/*.py` beside an unmodified `master.py`; `master.py plugins [--check]`. See "Plugins" below.
+- **Context cap off on purpose.** `"context_cap_hook": "off"` (or `"context_cap": false`) in `session-master-kit/session-master.json` silences the `claim` warning and disables the hook.
+- **Plugins (9.10.0).** Project features in `session-master-kit/plugins/*.py` beside an unmodified `master.py`; `master.py plugins [--check]`. See "Plugins" below.
 - **Build staleness check.** `build-stale.py` reports whether sources are newer than the last build, so a demo never shows an old build.
 - **Keep-awake.** The machine stays awake for an hour after the master's last action (macOS `caffeinate`, Linux `systemd-inhibit`, Windows `SetThreadExecutionState`; skipped where no tool exists).
 
@@ -86,16 +87,16 @@ Biggest levers found: long-running sub-agents (context cap + fresh agent), whole
 
 A plugin is a Python file that adds a project's own features (commands, `claim`/`status` lines, lifecycle event handlers, brief pitfalls, PreToolUse allow/deny checks) beside an unmodified `master.py`, so a kit upgrade never has to be merged into a fork. Plugins are local project code with the same trust as `master.py`; the kit never downloads them.
 
-- Folder: `tools/session-master/plugins/` (a fresh install has none; create it). Every `*.py` there with a `register(api)` function is loaded in name order. Other folders or single files: `"plugins": {"dirs": [...], "files": [...]}` in `.claude/session-master.json`.
+- Folder: `session-master-kit/plugins/` (a fresh install has none; create it). Every `*.py` there with a `register(api)` function is loaded in name order. Other folders or single files: `"plugins": {"dirs": [...], "files": [...]}` in `session-master-kit/session-master.json`.
 - A plugin that fails to load is reported in one line and skipped; `master.py` keeps working.
 
 Add your first plugin:
 ```bash
-mkdir -p tools/session-master/plugins
-cp <kit>/examples/plugins/deploy_gate.py tools/session-master/plugins/
-# .claude/session-master.json: "plugins": {"enabled": ["deploy_gate"], "deploy_gate": {"folders": ["dist"]}}
-python3 -I tools/session-master/master.py plugins           # LOADED deploy_gate 1.0.0 | commands: deploy-gate; ...
-python3 -I tools/session-master/master.py plugins --check   # exit 0 = every plugin loads
+mkdir -p session-master-kit/plugins
+cp <kit>/examples/plugins/deploy_gate.py session-master-kit/plugins/
+# session-master-kit/session-master.json: "plugins": {"enabled": ["deploy_gate"], "deploy_gate": {"folders": ["dist"]}}
+python3 -I session-master-kit/master.py plugins           # LOADED deploy_gate 1.0.0 | commands: deploy-gate; ...
+python3 -I session-master-kit/master.py plugins --check   # exit 0 = every plugin loads
 ```
 The `"enabled"` list is optional (without it every plugin in the folder loads; `"disabled"` turns single plugins off). Examples in `examples/plugins/`: `deploy_gate` (blocks writes into configured folders until opened), `keep_awake` (keep-awake process, claim/status line), `activity_log` (records lifecycle events). Complete guide (folder layout, API reference, events, worked examples, testing, moving commands out of a forked `master.py`, troubleshooting): [PLUGINS.md](PLUGINS.md); short summary: [INSTRUCTIONS.md "Plugins"](INSTRUCTIONS.md#plugins).
 
@@ -108,30 +109,31 @@ The `"enabled"` list is optional (without it every plugin in the folder loads; `
 
 ## Install
 
-1. Copy `tools/session-master/` into your project. Copy `templates/hard-rules.md` to `docs/hard-rules.md` and fill in your project's rules. Keep `templates/brief-template.md` where briefs can find it.
-2. Optionally copy `session-master.example.json` to `.claude/session-master.json` and set protected files, master-only commands, the hard-rules file and the install gate.
+1. `python3 -I <kit>/session-master-kit/master.py install <project>` (add `--dry-run` to see the file list first). Everything goes into `<project>/session-master-kit/`: the scripts, `VERSION` and `templates/`. Run the same command from a newer kit to upgrade; `plugins/`, `briefs/` and `session-master.json` in that folder belong to the project and are never replaced. Copy `session-master-kit/templates/hard-rules.md` to `docs/hard-rules.md` and fill in your project's rules.
+2. Optionally copy `session-master.example.json` to `session-master-kit/session-master.json` and set protected files, master-only commands, the hard-rules file and the install gate. (`.claude/session-master.json`, the 9.x location, is still read; the kit-folder file wins per key.)
 3. Merge the hooks (optional, 9.1.0: also `settings.context-cap.example.json`) from `settings.hooks.example.json` (Windows: `settings.hooks.windows.example.json`) into `.claude/settings.json`. Sessions that are already running may not pick up new hooks until restarted.
 4. Paste the rules from `INSTRUCTIONS.md` into your project's `AGENTS.md` or `CLAUDE.md`, and the session-start lines into your start routine.
+5. Older install in `tools/session-master/` (9.x) or a forked copy elsewhere: `python3 -I session-master-kit/master.py migrate [--from DIR] [--dry-run]`, see `INSTRUCTIONS.md` "10.0.0".
 
-State is kept in `~/.cache/claude-master/<project folder name>/`. Set `CLAUDE_MASTER_DIR` to change it.
+State is kept in `~/.cache/claude-master/<project folder name>/`. Set `"state_dir"` in the config or `CLAUDE_MASTER_DIR` to change it.
 
 ## Quick start
 
 ```bash
 # In the new session: become master, read the inbox, check running work
-python3 -I tools/session-master/master.py claim <this-session-name>
-python3 -I tools/session-master/master.py inbox
-python3 -I tools/session-master/master.py procs
-python3 -I tools/session-master/master.py t-list
-python3 -I tools/session-master/master.py q-list
+python3 -I session-master-kit/master.py claim <this-session-name>
+python3 -I session-master-kit/master.py inbox
+python3 -I session-master-kit/master.py procs
+python3 -I session-master-kit/master.py t-list
+python3 -I session-master-kit/master.py q-list
 
 # In an older session: find the master and report to it
-python3 -I tools/session-master/master.py who --me <own-name>
-python3 -I tools/session-master/master.py post --from <own-name> "3-line summary"
+python3 -I session-master-kit/master.py who --me <own-name>
+python3 -I session-master-kit/master.py post --from <own-name> "3-line summary"
 
 # Token use
-python3 -I tools/session-master/master.py agent-done <agent> --tokens 120000 --model sonnet --kind review
-python3 -I tools/session-master/master.py tokens --days 7
+python3 -I session-master-kit/master.py agent-done <agent> --tokens 120000 --model sonnet --kind review
+python3 -I session-master-kit/master.py tokens --days 7
 ```
 
 `INSTRUCTIONS.md` has the full command list and the rules to paste into your project.
@@ -143,25 +145,26 @@ python3 -I tools/session-master/master.py tokens --days 7
 | `INSTRUCTIONS.md` | Full guide: commands, rules to paste, token practices, known limits |
 | `CHANGELOG.md` | What each version added |
 | `LICENSE` | MIT licence |
-| `tools/session-master/master.py` | Master lock, election, inbox, registry, ledger, queue, briefs, hook |
-| `tools/session-master/agent-brief-hook.py` | Blocks sub-agents whose brief omits the hard-rules file |
-| `tools/session-master/write-gate-hook.py` | Optional install gate for important output folders |
-| `tools/session-master/build-stale.py` | Reports whether a build is older than its sources |
-| `VERSION` | Kit version (`master.py version`) |
-| `tools/session-master/session-stats.py` | Token statistics from the transcripts (`master.py stats`) |
-| `tools/session-master/doc-search.py` | Section search over the project's markdown docs |
-| `tools/session-master/code-search.py` | Symbol and call-graph search over the project's source code (9.2.0) |
-| `tools/session-master/feedback-ledger.py` | Feedback item ledger with verify command and Stop hook (9.8.0) |
-| `tools/session-master/context-cap-hook.py` | Opt-in hook: sub-agent context cap |
-| `tools/session-master/todo-open.py` | The TODO file without AUDIT lines, done items as one line (9.7.0) |
-| `tools/session-master/quotes-check.py` | Checks that quotes and dates of old file copies still exist after slimming (9.7.0) |
+| `session-master-kit/` | The folder that installs into `<project>/session-master-kit/` (10.0.0) |
+| `session-master-kit/master.py` | Master lock, election, inbox, registry, ledger, queue, briefs, hook, `install`, `migrate` |
+| `session-master-kit/agent-brief-hook.py` | Blocks sub-agents whose brief omits the hard-rules file |
+| `session-master-kit/write-gate-hook.py` | Optional install gate for important output folders |
+| `session-master-kit/build-stale.py` | Reports whether a build is older than its sources |
+| `VERSION`, `session-master-kit/VERSION` | Kit version (`master.py version`) |
+| `session-master-kit/session-stats.py` | Token statistics from the transcripts (`master.py stats`) |
+| `session-master-kit/doc-search.py` | Section search over the project's markdown docs |
+| `session-master-kit/code-search.py` | Symbol and call-graph search over the project's source code (9.2.0) |
+| `session-master-kit/feedback-ledger.py` | Feedback item ledger with verify command and Stop hook (9.8.0) |
+| `session-master-kit/context-cap-hook.py` | Opt-in hook: sub-agent context cap |
+| `session-master-kit/todo-open.py` | The TODO file without AUDIT lines, done items as one line (9.7.0) |
+| `session-master-kit/quotes-check.py` | Checks that quotes and dates of old file copies still exist after slimming (9.7.0) |
 | `PLUGINS.md` | Plugin development and adoption guide (9.10.2) |
 | `examples/plugins/` | Example plugins: `deploy_gate`, `keep_awake`, `activity_log` (9.10.0) |
 | `tests/` | Test scripts for macOS, Linux (Docker) and Windows |
-| `tools/session-master/session-procs.py` | Lists what a session still has running (`session-procs.sh` is a thin wrapper) |
-| `templates/hard-rules.md` | Template for the project's short list of absolute rules |
-| `templates/brief-template.md` | Template for sub-agent briefs and the six-line report |
-| `templates/handover-template.md`, `master-handoff.md`, `skill-template.md` | Slim handover, claim checklist and start skill (9.7.0) |
+| `session-master-kit/session-procs.py` | Lists what a session still has running (`session-procs.sh` is a thin wrapper) |
+| `session-master-kit/templates/hard-rules.md` | Template for the project's short list of absolute rules |
+| `session-master-kit/templates/brief-template.md` | Template for sub-agent briefs and the six-line report |
+| `session-master-kit/templates/handover-template.md`, `master-handoff.md`, `skill-template.md` | Slim handover, claim checklist and start skill (9.7.0) |
 | `session-master.example.json` | Example configuration |
 | `settings.hooks.example.json` | Example hook settings for `.claude/settings.json` |
 | `settings.hooks.windows.example.json` | The same with `python` instead of `python3` |

@@ -20,7 +20,7 @@ BASE = dict(os.environ, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=ST, CLAUDE_TRANS
             MASTER_NO_CAFFEINE="1", MASTER_QUESTIONS_FILE=os.path.join(T, "q.md"), PYTHONIOENCODING="utf-8")
 for k in ("CONTEXT_CAP_TOKENS", "CONTEXT_CAP_OFF"):
 	BASE.pop(k, None)
-TOOLS = os.path.join(P, "tools", "session-master")
+TOOLS = os.path.join(P, "session-master-kit")
 PY = sys.executable
 fails = 0
 
@@ -47,7 +47,7 @@ def fixture(ctx):
 v1 = open(os.path.join(P, "VERSION"), encoding="utf-8").read().strip()
 v2 = open(os.path.join(TOOLS, "VERSION"), encoding="utf-8").read().strip()
 import re as _re
-ok(v1 == v2 and _re.fullmatch(r"\d+\.\d+\.\d+", v1) is not None, "VERSION files (kit root, tools/session-master) equal, MAJOR.MINOR.PATCH")
+ok(v1 == v2 and _re.fullmatch(r"\d+\.\d+\.\d+", v1) is not None, "VERSION files (kit root, session-master-kit) equal, MAJOR.MINOR.PATCH")
 rc, out = run("master.py", "version")
 ok(rc == 0 and out.strip() == v1, "master.py version prints the VERSION file")
 ok(_re.search(r"^## " + _re.escape(v1) + r"(\s|$)", open(os.path.join(P, "CHANGELOG.md"), encoding="utf-8").read(), _re.M) is not None and ("**Version " + v1 + "**") in open(os.path.join(P, "README.md"), encoding="utf-8").read(), "CHANGELOG + README name the VERSION")

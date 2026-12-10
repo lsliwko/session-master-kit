@@ -16,7 +16,7 @@ if os.path.isdir(SRC):
 else:
 	zipfile.ZipFile(SRC).extractall(P)
 if os.environ.get("KIT_TEST_MASTER"):
-	shutil.copy(os.environ["KIT_TEST_MASTER"], os.path.join(P, "tools", "session-master", "master.py"))
+	shutil.copy(os.environ["KIT_TEST_MASTER"], os.path.join(P, "session-master-kit", "master.py"))
 for pair in filter(None, os.environ.get("KIT_TEST_COPY", "").split(";")):
 	s, d = pair.split("=", 1)
 	os.makedirs(os.path.dirname(os.path.join(P, d)), exist_ok=True)
@@ -25,7 +25,7 @@ ST = os.environ.get("KIT_TEST_STATE") or os.path.join(T, "state")
 BASE = dict(os.environ, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=ST, CLAUDE_SESSION_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1",
             MASTER_NO_STATS="1", MASTER_QUESTIONS_FILE=os.path.join(T, "q.md"), MASTER_TASKS_FILE=os.path.join(T, "t.md"),
             PYTHONIOENCODING="utf-8", MASTER_TEST_LOAD="1", AFTER_DEMO_POLL="0.3", AFTER_DEMO_BUSY="[]")
-M = os.path.join(P, "tools", "session-master", "master.py")
+M = os.path.join(P, "session-master-kit", "master.py")
 SD = os.path.join(P, "docs", "agent-status")
 fails = 0
 

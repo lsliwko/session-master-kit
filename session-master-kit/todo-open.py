@@ -3,17 +3,20 @@
 The file is never edited. An item starts at a line beginning with "- " (or a "### " heading); everything up to the next such line
 belongs to it. AUDIT block = a line starting with "  AUDIT" plus the following lines indented by 2+ spaces. An item is DONE when its
 LAST AUDIT block starts with "AUDIT <date>: done" or "closed" (case-insensitive); done items become titles in one line "done: ...".
-Usage: python3 -I tools/session-master/todo-open.py [--file TODO.md] [--all]
-  file name: --file, else config .claude/session-master.json "todo_file", else TODO.md (relative to the project root)
+Usage: python3 -I session-master-kit/todo-open.py [--file TODO.md] [--all]
+  file name: --file, else config "todo_file" (session-master-kit/session-master.json or .claude/session-master.json), else TODO.md
+  (relative to the project root; 10.0.0: project = the folder above session-master-kit/)
   --all = print the whole file unchanged."""
 import json, os, re, sys
 
-root = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+KIT_DIR = os.path.dirname(os.path.abspath(__file__))
+root = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
 name = "TODO.md"
-try:
-	name = json.load(open(os.path.join(root, ".claude", "session-master.json"))).get("todo_file", name)
-except Exception:
-	pass
+for _p in (os.path.join(root, ".claude", "session-master.json"), os.path.join(KIT_DIR, "session-master.json")):
+	try:
+		name = json.load(open(_p, encoding="utf-8")).get("todo_file", name)
+	except Exception:
+		pass
 if "--file" in sys.argv:
 	name = sys.argv[sys.argv.index("--file") + 1]
 path = name if os.path.isabs(name) else os.path.join(root, name)

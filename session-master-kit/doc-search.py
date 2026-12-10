@@ -12,9 +12,10 @@ Part of the session-master kit 9.1.0. Generic: the root is the project folder (C
   doc-search.py stats                                     db path, size, chunk count
 
 Default indexed files: AGENTS.md, CLAUDE.md, README.md, docs/**/*.md except docs/agent-status/ and the questions/tasks files.
-Configure in <project>/.claude/session-master.json: "doc_search": {"globs": ["docs/**/*.md", "AGENTS.md"], "exclude": ["docs/agent-status/"]}
+Configure in <project>/session-master-kit/session-master.json (or .claude/session-master.json): "doc_search": {"globs": ["docs/**/*.md", "AGENTS.md"], "exclude": ["docs/agent-status/"]}
 (--glob on the command line overrides the globs). The root is also searched when `q`/`section` run from a sub folder.
-DB: <state dir>/rag/docs.sqlite; state dir = $CLAUDE_MASTER_DIR or ~/.cache/claude-master/<project folder name> (the kit's state dir).
+DB: <state dir>/rag/docs.sqlite; state dir = $CLAUDE_MASTER_DIR, else config "state_dir", else ~/.cache/claude-master/<project folder
+name> (the kit's state dir).
 Run with `python3 -I`.
 """
 import argparse, glob, json, os, re, sqlite3, sys, time
@@ -51,13 +52,17 @@ def main_repo(root):
 
 
 PROJECT = main_repo(find_project())	# 9.4.0: worktree agents index and search the main checkout's shared index
-STATE = os.environ.get("CLAUDE_MASTER_DIR") or os.path.expanduser("~/.cache/claude-master/" + os.path.basename(PROJECT))
+_CONF = {}
+for _p in (os.path.join(PROJECT, ".claude", "session-master.json"), os.path.join(PROJECT, "session-master-kit", "session-master.json")):
+    try:	# 10.0.0: the project's session-master-kit/session-master.json wins over the older .claude/ location
+        with open(_p, encoding="utf-8") as _f:
+            _CONF.update(json.load(_f))
+    except Exception:
+        pass
+STATE = os.environ.get("CLAUDE_MASTER_DIR") or (os.path.join(PROJECT, os.path.expanduser(_CONF["state_dir"])) if _CONF.get("state_dir") else
+                                                 os.path.expanduser("~/.cache/claude-master/" + os.path.basename(PROJECT)))
 RAG_DIR = os.environ.get("CLAUDE_RAG_DIR") or os.path.join(STATE, "rag")	# 9.4.0: ONE index shared by the master and every agent
-try:
-    with open(os.path.join(PROJECT, ".claude", "session-master.json"), encoding="utf-8") as _f:
-        CFG = json.load(_f).get("doc_search", {})
-except Exception:
-    CFG = {}
+CFG = _CONF.get("doc_search", {}) if isinstance(_CONF.get("doc_search", {}), dict) else {}
 DEFAULT_GLOBS = CFG.get("globs", ["AGENTS.md", "CLAUDE.md", "README.md", "docs/**/*.md"])
 EXCLUDE = tuple(CFG.get("exclude", ["docs/agent-status/", "docs/open-questions.md", "docs/open-tasks.md"]))  # status files, master-only logs: noise
 

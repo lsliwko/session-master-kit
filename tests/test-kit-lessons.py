@@ -14,9 +14,9 @@ P = os.path.join(T, "proj")
 shutil.copytree(SRC, P, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store"))
 COPY = bool(os.environ.get("KIT_TEST_MASTER"))
 if COPY:
-	shutil.copy(os.environ["KIT_TEST_MASTER"], os.path.join(P, "tools", "session-master", "master.py"))
+	shutil.copy(os.environ["KIT_TEST_MASTER"], os.path.join(P, "session-master-kit", "master.py"))
 SDREL = os.environ.get("KIT_TEST_STATUS_DIR", "docs/agent-status")
-BDREL = os.environ.get("KIT_TEST_BRIEFS_DIR", "tools/session-master/briefs")
+BDREL = os.environ.get("KIT_TEST_BRIEFS_DIR", "session-master-kit/briefs")
 SD = os.path.join(P, SDREL)
 BD = os.path.join(P, BDREL)
 for d in (SD, BD, os.path.join(P, ".claude")):
@@ -29,7 +29,7 @@ TK = os.path.join(T, "t.md")
 BASE = dict(os.environ, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=ST, CLAUDE_SESSION_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1",
             MASTER_NO_STATS="1", MASTER_QUESTIONS_FILE=Q, MASTER_TASKS_FILE=TK, PYTHONIOENCODING="utf-8", MASTER_TEST_LOAD="1",
             MASTER_NO_BUILD_CHECK="1", AFTER_DEMO_BUSY="[]")
-M = os.path.join(P, "tools", "session-master", "master.py")
+M = os.path.join(P, "session-master-kit", "master.py")
 fails = 0
 if not COPY:	# kit: project config for the cache folder
 	json.dump({"tooling": {"agent_cache_dir": CACHE}}, open(os.path.join(P, ".claude", "session-master.json"), "w"))
@@ -110,7 +110,7 @@ ok("fresh-job-20261208 NO STATUS LINE" not in out and "oldstyle-20261205 NO STAT
 rc, out = run("claim", "tester")
 ok("NO STATUS LINE but over: 2 status file(s)" in out, "claim prints the close-status summary line")
 ok("CONTEXT CAP hook NOT installed" in out, "claim: context-cap hook missing from .claude/settings.json -> NOT installed line")
-json.dump({"hooks": {"PostToolUse": [{"hooks": [{"type": "command", "command": "python3 -I tools/session-master/context-cap-hook.py"}]}]}},
+json.dump({"hooks": {"PostToolUse": [{"hooks": [{"type": "command", "command": "python3 -I session-master-kit/context-cap-hook.py"}]}]}},
           open(os.path.join(P, ".claude", "settings.json"), "w"))
 rc, out = run("claim", "tester")
 ok("CONTEXT CAP hook NOT installed" not in out, "claim: no context-cap line once the hook is in settings.json")
@@ -153,7 +153,7 @@ status_file("docs-20261208", "- writing docs only\n")
 run("agent-add", "--from", "tester", "docs-20261208", "docs job", "--status", SDREL + "/docs-20261208.md")
 rc, out = run("code-agents", os.path.join(src, "GameEngine.java"))
 ok("coder-20261208 touch GameEngine" in out and "docs-20261208" not in out, "code-agents: RUNNING agent naming the newer file = touch")
-BS = os.path.join(P, "tools", "session-master", "build-stale.py")
+BS = os.path.join(P, "session-master-kit", "build-stale.py")
 rc, out = run("--src", src, "--out", out_dir, script=BS)
 ok(rc == 1 and out.startswith("STALE 1 source file") and "WAIT for agent coder-20261208" in out, "build-stale: STALE + WAIT for agent coder-20261208")
 rc, out = run("--src", src, "--out", out_dir, "--no-agents", script=BS)
@@ -177,7 +177,7 @@ if not COPY:	# the kit's config decides the build check; a project copy has its 
 	ok("BUILD STALE" not in out, "fresh build -> no hint")
 
 # ---- lesson 5: context-cap hook --check dry run ----
-HOOKP = os.path.join(P, "tools", "session-master", "context-cap-hook.py")
+HOOKP = os.path.join(P, "session-master-kit", "context-cap-hook.py")
 def transcript(path, ctx, side=False):
 	os.makedirs(os.path.dirname(path), exist_ok=True)
 	with open(path, "w", encoding="utf-8") as f:
@@ -201,7 +201,7 @@ r = subprocess.run([sys.executable, "-I", HOOKP], input=json.dumps({"session_id"
 ok(b"CONTEXT CAP" in r.stdout, "hook input from inside a sub-agent (agent_id + main transcript_path) fires on the agent's own transcript")
 
 # ---- lesson 7: main-session context hook (every user message) ----
-MCH = os.path.join(P, "tools", "session-master", "main-context-hook.py")
+MCH = os.path.join(P, "session-master-kit", "main-context-hook.py")
 def mhook(tp, **extra):
 	d = dict({"session_id": "sess", "transcript_path": tp, "hook_event_name": "UserPromptSubmit"}, **extra)
 	return subprocess.run([sys.executable, "-I", MCH], input=json.dumps(d).encode(), stdout=subprocess.PIPE, env=BASE, timeout=30).stdout.decode()

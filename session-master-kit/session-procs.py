@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """List work processes left by a Claude session before closing it (INSTRUCTIONS.md of the session-master kit). macOS, Linux, Windows.
 
-Usage: python3 -I tools/session-master/session-procs.py SESSION_PID [JOB ...]
+Usage: python3 -I session-master-kit/session-procs.py SESSION_PID [JOB ...]
   SESSION_PID = the old session's `claude` process.
   JOB = agent job names (status file names, e.g. my-job-20261201); also finds DETACHED processes
         (parent 1 / parent gone) whose command line or environment mentions <JOB> (any env/command mention).

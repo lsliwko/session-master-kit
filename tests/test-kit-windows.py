@@ -32,13 +32,14 @@ os.makedirs(os.path.join(P, ".claude"))
 os.makedirs(os.path.join(P, "docs", "agent-status"))
 src = ARGS[0]
 if os.path.isdir(src):
-	shutil.copytree(os.path.join(src, "tools"), os.path.join(P, "tools"))
+	shutil.copytree(os.path.join(src, "session-master-kit"), os.path.join(P, "session-master-kit"),
+	                ignore=shutil.ignore_patterns("__pycache__", "session-master.json", "plugins", "briefs"))
 	for n in ("settings.hooks.example.json", "settings.hooks.windows.example.json", "session-master.example.json"):
 		if os.path.exists(os.path.join(src, n)):
 			shutil.copy(os.path.join(src, n), P)
 else:
 	zipfile.ZipFile(src).extractall(P)
-MASTER = os.path.join(P, "tools", "session-master", "master.py")
+MASTER = os.path.join(P, "session-master-kit", "master.py")
 STATE = os.path.join(T, "state")
 ENV = dict(os.environ, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=STATE, MASTER_NO_CAFFEINE="1", MASTER_QUESTIONS_FILE=os.path.join(T, "q.md"),
            MASTER_TASKS_FILE=os.path.join(T, "t.md"), AFTER_DEMO_POLL="0.5")
@@ -154,7 +155,7 @@ def real_tests():
 	time.sleep(2)
 	ok("queue empty" in M("after-demo-list")[1], "after-demo queue empty afterwards")
 	# session-procs.py
-	rc, out = subprocess.run([PY, "-I", os.path.join(P, "tools", "session-master", "session-procs.py")], capture_output=True, text=True).returncode, ""
+	rc, out = subprocess.run([PY, "-I", os.path.join(P, "session-master-kit", "session-procs.py")], capture_output=True, text=True).returncode, ""
 	ok(rc == 2, "session-procs.py without args -> exit 2")
 
 

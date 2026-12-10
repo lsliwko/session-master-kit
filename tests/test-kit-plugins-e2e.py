@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Session-master kit 9.10.0 plugin end-to-end tests, any OS (Python 3.8+, stdlib only). Follows the documented adoption steps in a
-temp project with a temp HOME and real `python3 -I tools/session-master/master.py ...` calls (no mocks):
+temp project with a temp HOME and real `python3 -I session-master-kit/master.py ...` calls (no mocks):
 1 install + example plugins, 2 plugin commands / state files / claim and status-all lines, 3 hook mode deny -> toggle -> allow,
 4 a custom plugin on events + brief pitfalls, 5 broken / incompatible / disabled plugins, 6 a forked command moved into a plugin,
 7 kit upgrade keeps the plugins folder.
@@ -23,8 +23,8 @@ os.makedirs(os.path.join(R, "docs", "agent-status"))
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_", "MASTER_"))}
 ENV.update(HOME=HOME, USERPROFILE=HOME, CLAUDE_SESSION_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1",
            PYTHONIOENCODING="utf-8")
-M = os.path.join(R, "tools", "session-master", "master.py")
-PD = os.path.join(R, "tools", "session-master", "plugins")
+M = os.path.join(R, "session-master-kit", "master.py")
+PD = os.path.join(R, "session-master-kit", "plugins")
 STATE = os.path.join(HOME, ".cache", "claude-master", "repo")	# documented default: ~/.cache/claude-master/<project folder name>/
 CFG = os.path.join(R, ".claude", "session-master.json")
 fails = 0
@@ -58,8 +58,10 @@ def hook(tool, inp):	# the PreToolUse JSON Claude Code pipes into `master.py hoo
 
 
 # ---- 1. fresh install (INSTRUCTIONS "Install into a project" + "Plugins"), copy both example plugins, enable them
-shutil.copytree(os.path.join(KIT, "tools", "session-master"), os.path.join(R, "tools", "session-master"))
-shutil.copytree(os.path.join(KIT, "templates"), os.path.join(R, "templates"))
+_r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "session-master-kit", "master.py"), "install", R], stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, env=ENV, cwd=T, timeout=120)
+ok(_r.returncode == 0 and os.path.isfile(M) and os.path.isfile(os.path.join(R, "session-master-kit", "templates", "brief-template.md")),
+   "1 `master.py install PROJECT` (10.0.0) puts the kit into PROJECT/session-master-kit/ with templates/")
 ok(not os.path.isdir(PD), "fresh install has no plugins folder (kit ships examples only)")
 os.makedirs(PD)
 for n in ("keep_awake.py", "deploy_gate.py"):
@@ -68,7 +70,7 @@ BASE = {"plugins": {"enabled": ["keep_awake", "deploy_gate"], "deploy_gate": {"f
 config(BASE)
 rc, out, err = run("plugins")
 ok(rc == 0 and "LOADED   keep_awake 1.0.0" in out and "LOADED   deploy_gate 1.0.0" in out, "1 `plugins` lists both example plugins as loaded with versions")
-ok("folders: tools/session-master/plugins" in out, "1 default plugins folder is tools/session-master/plugins")
+ok("folders: session-master-kit/plugins" in out, "1 default plugins folder is session-master-kit/plugins")
 rc, out, err = run("plugins", "--check")
 ok(rc == 0 and "plugins --check: OK" in out, "1 `plugins --check` exit 0")
 # ---- 2. commands, state files, claim and status-all lines
@@ -135,7 +137,7 @@ ok(len(evs) == 6 and evs[0]["id"] == 1 and evs[0]["title"] == "Colour" and evs[1
    "4 payloads carry the expected fields")
 ok(all(e.get("time") for e in evs), "4 every payload has a time")
 rc, out, err = run("brief", "e2ejob", "--no-register")
-bt = open(os.path.join(R, "tools", "session-master", "briefs", "e2ejob.md"), encoding="utf-8").read()
+bt = open(os.path.join(R, "session-master-kit", "briefs", "e2ejob.md"), encoding="utf-8").read()
 ok("- Run the smoke test before reporting e2ejob." in bt, "4 brief JOB contains the plugin's pitfall line")
 # ---- 5. robustness
 with open(os.path.join(PD, "broken_syntax.py"), "w") as f:
@@ -177,19 +179,21 @@ with open(os.path.join(PD, "release_note.py"), "w", encoding="utf-8") as f:
 rc_p, out_p, err_p = run("release-note", "fixed", "the", "build")
 ok(rc_f == 0 and out_f == "RELEASE NOTE: fixed the build\n", "6 fork command works in the forked master.py")
 ok(rc_p == rc_f and out_p == out_f, "6 the plugin command gives the same output and exit code from the unmodified master.py")
-ok(open(M, encoding="utf-8").read() == open(os.path.join(KIT, "tools", "session-master", "master.py"), encoding="utf-8").read(), "6 master.py equals the kit copy")
-# ---- 7. kit upgrade: copy a newer kit tools/session-master/ over the installed one
+ok(open(M, encoding="utf-8").read() == open(os.path.join(KIT, "session-master-kit", "master.py"), encoding="utf-8").read(), "6 master.py equals the kit copy")
+# ---- 7. kit upgrade: copy a newer kit session-master-kit/ over the installed one
 before = {n: sha(os.path.join(PD, n)) for n in os.listdir(PD) if n.endswith(".py")}
 newer = os.path.join(T, "kit-newer")
 shutil.copytree(KIT, newer)
-with open(os.path.join(newer, "tools", "session-master", "master.py"), "a", encoding="utf-8") as f:
+with open(os.path.join(newer, "session-master-kit", "master.py"), "a", encoding="utf-8") as f:
 	f.write("\n# newer kit build\n")
-for p in (os.path.join(newer, "VERSION"), os.path.join(newer, "tools", "session-master", "VERSION")):
+for p in (os.path.join(newer, "VERSION"), os.path.join(newer, "session-master-kit", "VERSION")):
 	with open(p) as f:
 		v = f.read().strip().split(".")
 	with open(p, "w") as f:
 		f.write("%s.%s.%d\n" % (v[0], v[1], int(v[2]) + 1))
-shutil.copytree(os.path.join(newer, "tools", "session-master"), os.path.join(R, "tools", "session-master"), dirs_exist_ok=True)
+_r = subprocess.run([sys.executable, "-I", os.path.join(newer, "session-master-kit", "master.py"), "install", R], stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, env=ENV, cwd=T, timeout=120)
+ok(_r.returncode == 0 and b"plugins/, briefs/, session-master.json kept" in _r.stdout, "7 `install` from the newer kit = upgrade (10.0.0)")
 after = {n: sha(os.path.join(PD, n)) for n in os.listdir(PD) if n.endswith(".py")}
 ok(before == after and "# newer kit build" in open(M, encoding="utf-8").read(), "7 kit upgrade replaced master.py and left the plugins folder untouched")
 rc, out, err = run("plugins", "--check")

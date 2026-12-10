@@ -18,7 +18,8 @@ hpp swift php rb scala (declarations by keyword; calls by name attributed to the
   code-search.py stats
 
 Root: --root, else CLAUDE_PROJECT_DIR, else the nearest folder with .git or .claude above the current directory.
-Configuration (optional): <project>/.claude/session-master.json "code_search" (or --config FILE with the same keys, or the object itself):
+Configuration (optional): <project>/session-master-kit/session-master.json (or .claude/session-master.json) "code_search" (or --config
+FILE with the same keys, or the object itself):
   "roots":              ["."]            folders (globs, relative to the root) to scan, e.g. ["services/*/src", "lib"]
   "extensions":         [".java", ".py", ".ts", ...]   file types to index (default: all languages above)
   "exclude_dirs":       ["node_modules", ".git", "build", ...]   directory NAMES never entered (default list: build/vendor/VCS/IDE dirs)
@@ -28,7 +29,8 @@ Configuration (optional): <project>/.claude/session-master.json "code_search" (o
   "data_files":         {"include_regex": "\\.xml$", "exclude_regex": "", "roots": ["."], "ref_regex": "<[\\w-]*attribute[\\w-]*\\b[^>]*>\\s*([A-Z]\\w*)"}
                         optional: scan non-code files and record every first capture group as a reference (shown by `uses TYPE`)
   "db":                 "path"           index file (default <state dir>/rag/code.sqlite)
-State dir = $CLAUDE_MASTER_DIR or ~/.cache/claude-master/<project folder name> (the kit's state dir; $CODE_SEARCH_DB overrides the file).
+State dir = $CLAUDE_MASTER_DIR, else config "state_dir", else ~/.cache/claude-master/<project folder name> (the kit's state dir;
+$CODE_SEARCH_DB overrides the file).
 Run with `python3 -I`.
 """
 import argparse, bisect, fnmatch, glob, json, os, re, sqlite3, sys, time
@@ -88,22 +90,41 @@ def rag_dir(root):
     $CLAUDE_MASTER_DIR or ~/.cache/claude-master/<main checkout folder name> (worktrees resolve to the main checkout)."""
     if os.environ.get("CLAUDE_RAG_DIR"):
         return os.environ["CLAUDE_RAG_DIR"]
-    st = os.environ.get("CLAUDE_MASTER_DIR") or os.path.expanduser("~/.cache/claude-master/" + os.path.basename(main_repo(root)))
+    main = main_repo(root)
+    sd = project_config(main).get("state_dir")	# 10.0.0: config "state_dir"
+    st = os.environ.get("CLAUDE_MASTER_DIR") or (os.path.join(main, os.path.expanduser(sd)) if sd else
+                                                 os.path.expanduser("~/.cache/claude-master/" + os.path.basename(main)))
     return os.path.join(st, "rag")
+
+
+def project_config(root):
+    """10.0.0: <root>/.claude/session-master.json, then <root>/session-master-kit/session-master.json on top (that one wins per key)."""
+    d = {}
+    for p in (os.path.join(root, ".claude", "session-master.json"), os.path.join(root, "session-master-kit", "session-master.json")):
+        try:
+            with open(p, encoding="utf-8") as f:
+                v = json.load(f)
+            if isinstance(v, dict):
+                d.update(v)
+        except Exception:
+            pass
+    return d
 
 
 def load_config(root, cfg_file=None):
     global CFG, ROOT
     ROOT = root
     CFG = {}
+    if not cfg_file:
+        CFG = project_config(root).get("code_search", {})
+        return
     try:
-        with open(cfg_file or os.path.join(root, ".claude", "session-master.json"), encoding="utf-8") as f:
+        with open(cfg_file, encoding="utf-8") as f:
             d = json.load(f)
-        CFG = d.get("code_search", d if cfg_file else {})
+        CFG = d.get("code_search", d)
     except Exception:
-        if cfg_file:
-            print("cannot read config", cfg_file, file=sys.stderr)
-            sys.exit(2)
+        print("cannot read config", cfg_file, file=sys.stderr)
+        sys.exit(2)
 
 
 def db_path():

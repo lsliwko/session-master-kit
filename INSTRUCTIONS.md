@@ -1,4 +1,4 @@
-# Session-master kit 9.10.2: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
+# Session-master kit 10.0.0: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
 
 **Why:** long sessions get expensive. Start a NEW session whenever context gets big (~200k tokens), but leave the old one open until its
 background agents finish. Without rules, two sessions then act at once: duplicated work, clashing builds, two rewrites of the handover,
@@ -8,7 +8,11 @@ lost reports. This kit makes the newest session the **master** and turns older o
 arguments removed or changed, hook configuration the user must change, a migration step is needed); MINOR = new features, commands or hooks
 that are backward compatible (old state + settings keep working); PATCH = fixes and docs only. Earlier releases v1-v9 = 1.0.0-9.0.0.
 
-**9.10.0** adds plugins: project features in `tools/session-master/plugins/*.py` beside an unmodified `master.py`
+**10.0.0** installs the kit as ONE folder, `<project>/session-master-kit/` (scripts, `session-master-kit/templates/`, the project's `plugins/`, `briefs/`
+and `session-master.json`): `master.py install PROJECT`, `master.py migrate` for older installs (forwarders at the old paths), the project
+found from the script location, config keys `state_dir`, `messages`, `tooling.brief_write`. MAJOR: hook paths change. See "10.0.0".
+
+**9.10.0** adds plugins: project features in `session-master-kit/plugins/*.py` beside an unmodified `master.py`
 (`master.py plugins [--check]`). Backward compatible. See "Plugins" and [PLUGINS.md](PLUGINS.md) (development and adoption guide).
 
 **9.7.0** adds the slim-handover tools (`start-load`, `HANDOVER TOO BIG`, `todo-open.py`, `quotes-check.py`, templates). Backward compatible. See "9.7.0: slim handover".
@@ -17,7 +21,7 @@ that are backward compatible (old state + settings keep working); PATCH = fixes 
 `brief` registers the agent, flag-like text is refused (`after-demo --list`), the after-demo watcher runs detached, `brief`/`agent-add`
 warn at high load. Backward compatible. See "9.3.0: no invisible agents".
 
-**9.2.0** adds `code-search.py` (symbol and call-graph search over source code, configured in `.claude/session-master.json` `code_search`; see "9.2.0: code search"). Backward compatible.
+**9.2.0** adds `code-search.py` (symbol and call-graph search over source code, configured in `session-master-kit/session-master.json` `code_search`; see "9.2.0: code search"). Backward compatible.
 
 **9.1.0** adds token statistics (`stats`), section search for docs (`doc-search.py`), an opt-in context-cap hook for sub-agents
 and advice for a short agent base context. Backward compatible. See "9.1.0: fewer tokens".
@@ -38,7 +42,7 @@ machine sleeps again an hour after the last action. See "Caffeine (6.0.0)".
 
 **5.0.0** adds small tools that remove recurring manual work: an **after-demo queue** (`master.py after-demo "cmd"`: one detached
 watcher runs queued commands when the open demo/process is gone), an **open-questions file** (`docs/open-questions.md` + `q-add/q-list/q-asked/q-answer`),
-**briefs from a script** (`master.py brief JOB`), and a **build-staleness check** (`tools/session-master/build-stale.py`, pattern below).
+**briefs from a script** (`master.py brief JOB`), and a **build-staleness check** (`session-master-kit/build-stale.py`, pattern below).
 See "5.0.0: tools".
 
 **4.0.0** adds debounced batching of user messages before they go to an agent (see "3.0.0: tokens").
@@ -56,10 +60,14 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
 **Option names:** `--board` (in `q-add` and `brief`) is simply an optional label for the work area a question or job is about, and `--where` its location; use them for any named area (a module, a page, a file and line) or leave them out. In the `busy` rules, `"game": true` marks a real running app the user is looking at, as opposed to a script that launches one.
 
 ## Install into a project
-1. Copy `tools/session-master/` into the project (`master.py`, `session-procs.py`, `session-procs.sh`, `agent-brief-hook.py`, `write-gate-hook.py`) and
-   `templates/` (copy `templates/hard-rules.md` to `docs/hard-rules.md` and fill it in; keep `brief-template.md` where briefs can find it,
-   e.g. `templates/` or `tools/session-master/`).
-2. Optional config `.claude/session-master.json` (copy `session-master.example.json`):
+1. `python3 -I <kit checkout>/session-master-kit/master.py install <project>` (10.0.0; `--dry-run` lists the files first). The kit goes
+   into ONE folder, `<project>/session-master-kit/`, next to `docs/` and `tools/`: the scripts (`master.py`, `session-procs.py`,
+   `session-procs.sh`, `agent-brief-hook.py`, `write-gate-hook.py`, ...), `VERSION` and `session-master-kit/templates/`. Copy
+   `session-master-kit/templates/hard-rules.md` to `docs/hard-rules.md` and fill it in. The same command run from a newer kit upgrades;
+   `plugins/`, `briefs/` and `session-master.json` in that folder belong to the project and are never replaced. Older install in
+   `tools/session-master/` or a forked copy: see "10.0.0" (`migrate`).
+2. Optional config `session-master-kit/session-master.json` (copy `session-master.example.json`; the 9.x location
+   `.claude/session-master.json` is still read, the kit-folder file wins per key):
    - `protected_files`: files only the master writes (default `docs/handover.md`).
    - `master_only_commands`: regexes of Bash commands only the master may run (builds into the shared output folder, demos, deploys).
    - `private_marker`: text that makes such a command OK for anyone (e.g. `BUILD_DIR=` = the session's own output folder).
@@ -67,18 +75,21 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
      types that need no brief rules.
    - `tooling` (5.0.0): `busy` = rules for "a demo is open": `{"exe": "java|node|...", "regex": "...", "arg": N?, "game": true?}` (`exe` = basename of the
      program, `regex` searched in its arguments, or only in argument N; `game` = a real running app, as opposed to a script that starts them), `template`
-     (brief template path), `status_dir`, `questions_file`, `pitfalls` (lines added to every `brief`), see `session-master.example.json`.
+     (brief template path, default `session-master-kit/templates/brief-template.md`), `briefs_dir`, `brief_write`, `status_dir`,
+     `questions_file`, `pitfalls` (lines added to every `brief`), see `session-master.example.json`.
+   - `state_dir`, `messages`, `questions_head`, `tasks_head` (10.0.0): see "10.0.0".
    - `gate_dirs` / `gate_install_command`: optional install gate (see below); empty = off.
-3. Hooks into `.claude/settings.json` (merge with existing settings; full example `settings.hooks.example.json`):
-   `master.py hook` (master-only files/commands) and `write-gate-hook.py` on `Edit|Write|MultiEdit|Bash`, `agent-brief-hook.py` on `Agent`.
+3. Hooks into `.claude/settings.json` (merge with existing settings; full example `settings.hooks.example.json`, paths
+   `$CLAUDE_PROJECT_DIR/session-master-kit/...`): `master.py hook` (master-only files/commands) and `write-gate-hook.py` on
+   `Edit|Write|MultiEdit|Bash`, `agent-brief-hook.py` on `Agent`.
    Already-running sessions may not pick the hook up until restarted; tell them the rules by message.
 4. Paste "Rules for AGENTS.md / CLAUDE.md" below into the project's AGENTS.md or CLAUDE.md, and the "Session start" lines into the
    project's start skill / handover instructions.
-5. State lives in `~/.cache/claude-master/<project folder name>/` (override: `CLAUDE_MASTER_DIR`): `master.json` (lock),
-   `master-inbox.jsonl` + `.cursor` (durable inbox), `procs.json` (process/agent registry).
-6. Optional (9.10.0): project features as plugins in `tools/session-master/plugins/` instead of edits to `master.py`; see "Plugins".
+5. State lives in `~/.cache/claude-master/<project folder name>/` (override: config `state_dir`, or env `CLAUDE_MASTER_DIR`): `master.json`
+   (lock), `master-inbox.jsonl` + `.cursor` (durable inbox), `procs.json` (process/agent registry).
+6. Optional (9.10.0): project features as plugins in `session-master-kit/plugins/` instead of edits to `master.py`; see "Plugins".
 
-## Commands (`python3 -I tools/session-master/master.py ...`)
+## Commands (`python3 -I session-master-kit/master.py ...`)
 | Command | Who | What |
 |---|---|---|
 | `claim NAME` | new master | take the lock (NAME = this session's name from ListAgents "This session is ..."); lists older live sessions, unread inbox posts, adopts registered processes/agents |
@@ -95,7 +106,7 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
 | `after-demo [--pid N] [--from NAME] "COMMAND"` | master | queue a command that runs when the open demo (a process matching the config `tooling.busy` rules) is gone for 2 polls, or when PID N ends; queue order kept; ONE detached watcher (registered with `proc-add`, no time limit, ends when the queue is empty; log `after-demo.log` in the state dir). Matching is done in Python on parsed `ps` output, never with a `pgrep -f` pattern inside a shell command line (the waiting shell matches itself: deadlock) |
 | `after-demo-list` / `after-demo-clear` / `demo-open [--any]` | master | show the queue + watcher / empty it / exit 0 when a `game: true` busy rule matches (`--any`: any busy rule) |
 | `q-add --title T [--board B --where "x,y" --asked D --default D --supersedes N] "QUESTION"` (7.0.0: `--title` required; 9.9.0: label every option "(a) ... (b) ...", `--supersedes N` closes Q N), `q-list [--all\|--full]`, `q-asked N`, `q-answer N "ANSWER" [--date D]` | master | `docs/open-questions.md`: numbered entries (asked / last asked, board, where = coordinates, question, status), Open + Answered sections. `q-list` ends with `ASK NEXT` = least recently asked; re-ask it after every closed demo, `q-asked N`; when answered `q-answer` moves it to Answered |
-| `brief JOB [--model M] [--board B] [--from OWNER] [--no-register]` | master | prints the brief template filled: hard-rules line, status file, own-cache path, earlier status files of the job/board, pitfalls from config, 6-line report; the master then fills in the user's words, goal, checks, out of scope. 9.3.0: also registers the agent (`agent-add`, owner `--from` or the master; `--no-register` = print only) and warns at high load (see "9.3.0"). 9.4.0: writes the skeleton to `tooling.briefs_dir` (default `tools/session-master/briefs`)/JOB.md, never overwrites an existing one; `--continues JOB2` lists JOB2's status file first |
+| `brief JOB [--model M] [--board B] [--from OWNER] [--no-register]` | master | prints the brief template filled: hard-rules line, status file, own-cache path, earlier status files of the job/board, pitfalls from config, 6-line report; the master then fills in the user's words, goal, checks, out of scope. 9.3.0: also registers the agent (`agent-add`, owner `--from` or the master; `--no-register` = print only) and warns at high load (see "9.3.0"). 9.4.0: writes the skeleton to `tooling.briefs_dir` (default `session-master-kit/briefs`)/JOB.md, never overwrites an existing one; `--continues JOB2` lists JOB2's status file first |
 | `brief-check JOB` | master | 9.4.0: exit 1 and lists the `<placeholders>` still in the brief file; run it before starting the agent |
 | `status-all` (7.0.0) | master | one line per not-done agent: name, RUNNING/QUIET/ORPHANED, status-file age, last `STATUS:` line or last log line; 9.3.0: also `UNREGISTERED` status files (changed in 24 h, no final `STATUS:` line, in no registry entry) and `NO STATUS LINE` ones (registry says done), `QUIET > 1 h` when not updated for an hour |
 | `archive AGENT...` / `archive --orphaned-before YYYY-MM-DD` (7.0.0) | master | hide old/orphaned agents from procs/status-all/proc-wait/claim; kept with an `archived` stamp, `procs --all` shows them; `job` also matches `job-YYYYMMDD` |
@@ -107,8 +118,9 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
 | `version` / `stats [show\|record\|summary\|brief\|agent-tokens AGENT]` (9.1.0) | anyone | kit version / token statistics, see "9.1.0: fewer tokens" |
 | `hook` | settings.json | blocks non-masters from writing protected files and from master-only commands; fails open when no master is alive; 9.10.0: plus plugin `hook_check` decisions |
 | `plugins [--check]` (9.10.0) | anyone | loaded / failed / skipped / disabled plugins with versions and registrations; `--check` exits 1 on any problem. See "Plugins" |
+| `install PROJECT [--dry-run]` / `migrate [--from DIR] [--update-settings] [--dry-run]` (10.0.0) | user / master | install or upgrade the kit into `PROJECT/session-master-kit/` (run it from a kit checkout) / move an older install into the kit folder, forwarders at the old paths. See "10.0.0" |
 
-`python3 -I tools/session-master/session-procs.py SESSION_PID [JOB ...]` (or the `session-procs.sh` wrapper): child processes of a session (minus its MCP servers) and detached processes
+`python3 -I session-master-kit/session-procs.py SESSION_PID [JOB ...]` (or the `session-procs.sh` wrapper): child processes of a session (minus its MCP servers) and detached processes
 (parent 1; Windows: parent gone) of the project; exit 0 = nothing left, 1 = something left, 2 = usage. SESSION_PID = the `claude` process (in a session's own Bash: `$PPID`; or the PID shown for the session in `ListAgents`/`master.py status`). It skips its own process chain, so a session can check itself.
 
 ## Rules for AGENTS.md / CLAUDE.md (paste and adapt)
@@ -139,11 +151,11 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
 - **Quiet sessions:** an agent's status file not updated for > 1 h (`procs` shows QUIET) -> ask its owner session.
 
 ## 2.0.0: correctness of delegated work (paste and adapt into AGENTS.md / CLAUDE.md)
-- **Hard rules file** (`docs/hard-rules.md`, template `templates/hard-rules.md`): the SHORT list of absolute rules (one screen). Every
+- **Hard rules file** (`docs/hard-rules.md`, template `session-master-kit/templates/hard-rules.md`): the SHORT list of absolute rules (one screen). Every
   session reads it whole at start; every agent brief says "Read docs/hard-rules.md first (whole) and write `Hard rules read: docs/hard-rules.md`
   at the top of your status file". `agent-brief-hook.py` blocks Agent calls whose prompt lacks it; the master checks the status-file line.
   A new absolute rule from the user goes into that file the same day. Running agents: SendMessage them to read it.
-- **Brief template** (`templates/brief-template.md`): user's words VERBATIM (+ screenshot/feedback paths), goal + definition of done,
+- **Brief template** (`session-master-kit/templates/brief-template.md`): user's words VERBATIM (+ screenshot/feedback paths), goal + definition of done,
   ACCEPTANCE CHECKS as commands with thresholds (results pasted into the status file), OUT OF SCOPE, install rules, env (own cache), and a
   5-10 line report with a **JUDGEMENT CALLS** section: every decision the user did not make, with the reason (where agents drift).
 - **Master re-check:** before any demo or "done" to the user, the master reruns one key check itself and looks at the result; reads the
@@ -186,14 +198,14 @@ Measured in the first project: 10 agents in one morning = 1.7M tokens, ~170k eac
 - **Briefs from a script:** `brief JOB --model sonnet [--board B]` removes the copy/fill chores and the easy-to-forget lines (hard rules, status file,
   own cache, pitfalls, report format, earlier status files). The master fills only what needs judgement: the user's exact words, goal, acceptance
   checks, out of scope.
-- **Build staleness pattern (demos must not show an old build):** `python3 -I tools/session-master/build-stale.py --src SRC_DIR [--src ...] --out BUILD_DIR
+- **Build staleness pattern (demos must not show an old build):** `python3 -I session-master-kit/build-stale.py --src SRC_DIR [--src ...] --out BUILD_DIR
   [--ext .java,.kt] [--stamp .build-stamp] [--skip bin,vendor] [--list N]` prints `FRESH` (exit 0) or `STALE n source file(s) newer than the build`
   (exit 1; also when BUILD_DIR is missing/empty). Build time = mtime of `BUILD_DIR/<stamp>` (make your build script `touch` a temp file at the START of
   the build and `mv` it to `BUILD_DIR/.build-stamp` when the build succeeded), else the newest file under BUILD_DIR. In every script that opens a demo:
   stale and nothing open -> rebuild first; stale and the demo/app is open (cannot rebuild) -> say "OLD BUILD" in the message the user sees.
   Example wrapper: `build-stale.py --src app/src --out build/classes || ./build.sh`. Reads timestamps only.
 - **Board/expensive agents:** the top model keeps the decisions; repeated measuring loops (verify scripts, seam/lint checks after every tweak, contact
-  sheets) go to a sonnet helper that reports numbers only (also in `templates/brief-template.md`).
+  sheets) go to a sonnet helper that reports numbers only (also in `session-master-kit/templates/brief-template.md`).
 
 ## Plugins
 9.10.0. A plugin is a Python file that adds a project's own features beside an UNMODIFIED `master.py`: commands, lines printed by
@@ -207,27 +219,27 @@ plugin like any other script in the repo.
 ### Folder layout
 ```
 <project>/
-  tools/session-master/
-    master.py, VERSION, ...         # kit files: replaced as a whole by a kit upgrade
+  session-master-kit/
+    master.py, VERSION, session-master-kit/templates/, ...   # kit files: replaced by `master.py install` (upgrade)
     plugins/                        # project plugins (default folder; not part of the kit, never overwritten by an upgrade)
       deploy_gate.py
       my_feature.py
       _helpers.py                   # names starting with "_" are not loaded as plugins
-  .claude/session-master.json       # "plugins": {...} (folders, enabled/disabled lists, one config section per plugin)
+    session-master.json             # "plugins": {...} (folders, enabled/disabled lists, one config section per plugin)
 ~/.cache/claude-master/<project folder name>/   # state dir (CLAUDE_MASTER_DIR overrides)
   plugins/<plugin>/                 # per-plugin state: api.state_path(NAME) files + plugin.log (api.log)
 ```
 The kit ships examples in `examples/plugins/` (not loaded until copied): `deploy_gate.py`, `keep_awake.py`, `activity_log.py`.
 
 ### Installing a plugin
-1. Create the folder `tools/session-master/plugins/` and copy (or write) a `.py` file there, e.g.
-   `cp <kit>/examples/plugins/deploy_gate.py tools/session-master/plugins/`.
-2. Configure it in `.claude/session-master.json` (all keys optional):
+1. Create the folder `session-master-kit/plugins/` and copy (or write) a `.py` file there, e.g.
+   `cp <kit>/examples/plugins/deploy_gate.py session-master-kit/plugins/`.
+2. Configure it in `session-master-kit/session-master.json` (all keys optional):
    ```json
    "plugins": {
      "enabled": ["deploy_gate"],
      "disabled": [],
-     "dirs": ["tools/session-master/plugins"],
+     "dirs": ["session-master-kit/plugins"],
      "files": [],
      "deploy_gate": {"folders": ["dist"]}
    }
@@ -237,7 +249,7 @@ The kit ships examples in `examples/plugins/` (not loaded until copied): `deploy
      `dirs`, `files`, `enabled`, `disabled` are reserved and cannot be plugin names.
    - `"<plugin name>": {...}` is that plugin's config section (`api.config()`).
    - Env `MASTER_NO_PLUGINS=1` loads no plugin (one command, e.g. to rule a plugin out while debugging).
-3. Verify: `python3 -I tools/session-master/master.py plugins --check` (exit 0 = every plugin loaded; exit 1 lists each problem) and
+3. Verify: `python3 -I session-master-kit/master.py plugins --check` (exit 0 = every plugin loaded; exit 1 lists each problem) and
    `master.py plugins` (one line per plugin: `LOADED name version | commands, claim/status/brief/hook counts, events`, `FAILED`,
    `SKIPPED`, `DISABLED`, `WARNING`). `--check` imports the plugins and calls `register(api)`; it runs no plugin command or callback.
 4. Plugin commands appear at the end of `master.py --help`. Hook checks need the existing `master.py hook` PreToolUse entry from
@@ -246,12 +258,12 @@ The kit ships examples in `examples/plugins/` (not loaded until copied): `deploy
 ### Migrating a forked master.py to plugins
 For a project whose `master.py` was edited locally (own commands, extra claim warnings, extra hook checks): diff the fork against the
 kit copy, map each change to a plugin hook (`api.command`, `api.on_claim`, `api.on_status`, `api.on`, `api.brief_pitfalls`,
-`api.hook_check`, `api.state_path`, `api.config`), move ONE change at a time into `tools/session-master/plugins/`, run
+`api.hook_check`, `api.state_path`, `api.config`), move ONE change at a time into `session-master-kit/plugins/`, run
 `master.py plugins --check` after each move, then replace `master.py` with the kit copy. Checklist and mapping table:
 [PLUGINS.md section 7](PLUGINS.md#7-adopting-plugins-in-an-existing-project).
 
 ### Upgrading the kit with plugins installed
-Copy the new kit's `tools/session-master/` over the installed one: the `plugins/` folder is not part of the kit and is left as it is.
+Run `python3 -I <new kit>/session-master-kit/master.py install <project>`: the `plugins/` folder is not part of the kit and is left as it is.
 A plugin whose `requires` does not match the plugin API version is SKIPPED; run `plugins --check` after every upgrade.
 Details: [PLUGINS.md section 8](PLUGINS.md#8-upgrading-the-kit-with-plugins-installed).
 
@@ -261,6 +273,58 @@ A plugin is a module with optional `version`, `requires` and a required `registe
 `api.state_path`, `api.log`. Events: `agent_add`, `agent_done`, `proc_add`, `proc_end`, `q_add`, `q_answer`, `t_add`, `t_done`,
 `handover_check`. Signatures, payload fields, decision format, worked examples, a test template and troubleshooting:
 [PLUGINS.md](PLUGINS.md).
+
+## 10.0.0: one kit folder, install, migrate
+MAJOR: the default install location changed (the hook paths in `.claude/settings.json` change); `migrate` moves older installs.
+- **Layout.**
+  ```
+  <project>/session-master-kit/
+    master.py, session-stats.py, ... , VERSION   kit files (install/upgrade replaces them)
+    templates/            brief-template.md, handover-template.md, hard-rules.md, master-handoff.md, skill-template.md
+    plugins/              the project's plugins (never shipped or replaced by the kit)
+    briefs/               briefs written by `master.py brief` (default `tooling.briefs_dir`)
+    session-master.json   the project's config (optional)
+  ```
+  The kit checkout has the same folder: `<kit>/session-master-kit/` is what gets installed.
+- **Install / upgrade.** `python3 -I <kit checkout>/session-master-kit/master.py install <project> [--dry-run]` copies the kit files
+  (changed ones replaced atomically, unchanged ones skipped) and never touches `plugins/`, `briefs/`, `session-master.json`. It names an
+  older `tools/session-master/` install when there is one. Installing into the folder the command runs from is refused (exit 2).
+- **Project and config.** A script in `<project>/session-master-kit/` uses `<project>`, whatever the cwd or `$CLAUDE_PROJECT_DIR`, so tools
+  that import `master.py` from other folders see the same project. Elsewhere (a kit checkout, a test copy): `$CLAUDE_PROJECT_DIR`, else
+  the nearest folder with `.git`/`.claude`, else the cwd. `doc-search.py` and `code-search.py` keep following the cwd (worktrees share
+  the main checkout's index). Config: `<project>/.claude/session-master.json` is read first, `session-master-kit/session-master.json`
+  on top (that file wins per key).
+- **New config keys.**
+  - `state_dir`: the state folder (`~` and paths relative to the project work; env `CLAUDE_MASTER_DIR` still wins). Read by
+    `master.py`, `session-stats.py`, `context-cap-hook.py`, `doc-search.py`, `code-search.py` and `write-gate-hook.py` (gate flag default).
+  - `messages`: own wording, `{"KEY": "text with {fields}"}`. Keys: `blocked_protected` {file}, `blocked_master_only` {marker} (the
+    "(allowed with ...)" suffix is added only to the default text), `blocked_rules`, `stop_hook`, `inbox_act` {n}, `older_session_close`
+    {kit} {pid}, `elected` {kit}, `brief_fill`; `brief_hook_blocked` {rules} {template} in `agent-brief-hook.py`. {kit} = the kit folder
+    relative to the project. A text with an unknown field falls back to the default.
+  - `questions_head` / `tasks_head`: head of a NEW questions/tasks view (an existing file keeps its own head).
+  - `tooling.brief_write`: `false` = `brief` prints the skeleton and writes no file. `tooling.handover_template`: the file named in
+    `HANDOVER TOO BIG`. Defaults now inside the kit folder: `tooling.template` = `session-master-kit/templates/brief-template.md`,
+    `tooling.briefs_dir` = `session-master-kit/briefs`, handover template `session-master-kit/templates/handover-template.md`.
+- **Migrate.** Run the INSTALLED copy: `python3 -I session-master-kit/master.py migrate [--from DIR] [--update-settings] [--dry-run]`.
+  Default source `tools/session-master/`; `--from DIR` names a forked folder (e.g. `tools/master/`). Steps:
+  1. `DIR/plugins/*` move to `session-master-kit/plugins/`; `DIR/briefs/*` too when `tooling.briefs_dir` is unset or points there. A
+     different file with the same name already in the kit folder is KEPT where it is and reported.
+  2. `.claude/session-master.json` and `DIR/session-master.json` are merged into `session-master-kit/session-master.json` (keys already
+     there win); string values that point into DIR are rewritten to `session-master-kit/...`; the old files are removed.
+  3. Every kit script in DIR (`*.py`, `*.sh` with a kit name) becomes a forwarder; kit data files (`VERSION`) in DIR are removed; all
+     other files in DIR stay (project tools of a fork).
+  4. Hook commands in `.claude/settings.json` / `settings.local.json` that name DIR's kit scripts are listed; `--update-settings`
+     rewrites them to `session-master-kit/` (only when the result is valid JSON).
+  Every changed file is first copied to `<state dir>/migrate-backup/<timestamp>/`. `--dry-run` prints the same list and changes nothing.
+  Running it again is safe (forwarders are recognised: "already a forwarder").
+- **Forwarders.** `DIR/NAME.py` runs `session-master-kit/NAME.py` in the same process (`runpy`): same arguments, stdin, stdout, exit code,
+  and the target's `__file__`, so the project and the state dir stay the same. Imported (`importlib`), it loads the target's names.
+  `NAME.sh` forwarders `exec` the target. They are for one transition: switch hooks, docs and scripts to `session-master-kit/`, then
+  delete them.
+- **Upgrade from 9.10.x.** 1. `python3 -I <kit>/session-master-kit/master.py install <project>`. 2. `python3 -I
+  session-master-kit/master.py migrate --dry-run`, then without `--dry-run`. 3. `python3 -I session-master-kit/master.py plugins --check`.
+  4. Hook paths: `migrate --update-settings` or by hand from `settings.hooks.example.json`; then the paths in AGENTS.md / CLAUDE.md, the
+  start skill and project scripts. 5. Delete the forwarders once nothing calls them. The plugin API is unchanged (`api.version` 9.10.0).
 
 ## 9.10.0: plugins
 See "Plugins" above. `master.py plugins [--check]`; new optional config key `plugins`; examples in `examples/plugins/`.
@@ -274,13 +338,13 @@ Upgrade from 9.9.x: copy `tools/session-master/` (both `VERSION` files); nothing
 - **One owner per shared artifact.** While an agent is editing a file or asset (one large picture, one data file), follow-up requests for
   the same artifact go to that running agent (SendMessage), never to a second agent. When two agents must touch the same source file,
   each re-reads the exact lines right before every edit and edits only its own lines.
-- **STOP POINT in briefs** (optional field of `templates/brief-template.md`): an assumption the job rests on, which the agent measures
+- **STOP POINT in briefs** (optional field of `session-master-kit/templates/brief-template.md`): an assumption the job rests on, which the agent measures
   first. If the measurement contradicts it, the agent stops before the costly part and reports the measurement and the options to the
   master (a question with options (a)/(b)/(c), costs, default).
 - **Option labels.** Label EVERY option of a question, the default too: "(a) keep ... (b) ...". `q-add` warns (the question is still
   added) when option (b) or later is labelled but (a) is not. `q-add --supersedes N` adds the new question and moves Q N to Answered
   as "superseded by Q<new>" (a warning when Q N is not open).
-- **Context cap off on purpose.** `"context_cap_hook": "off"` in `.claude/session-master.json` (default `"on"`) silences the
+- **Context cap off on purpose.** `"context_cap_hook": "off"` in `session-master-kit/session-master.json` (default `"on"`) silences the
   `CONTEXT CAP hook NOT installed` line of `claim` and makes `context-cap-hook.py` do nothing. `"context_cap": false` works the same.
 - **Files dropped outside the project folders** (e.g. screenshots on the desktop) make every Read ask for permission. Add the folder to
   `additionalDirectories` in `.claude/settings.json` (or `settings.local.json`), or add an allow rule such as
@@ -300,12 +364,12 @@ Upgrade from 9.9.x: copy `tools/session-master/` (both `VERSION` files); nothing
   - Do not edit the two markdown files by hand: the next command warns and the next write regenerates them (the edited copy is kept as
     `<file>.hand-edit.bak`). Use the commands. A partial or corrupt ledger line is skipped with a warning and never repaired in place.
   - `docs/ledger.jsonl` is in the default `protected_files` (master-only writes).
-- Upgrade from 9.8.x: copy `master.py`, `context-cap-hook.py`, `templates/brief-template.md`, both `VERSION` files and the example config.
+- Upgrade from 9.8.x: copy `master.py`, `context-cap-hook.py`, `session-master-kit/templates/brief-template.md`, both `VERSION` files and the example config.
   Nothing is required; run `ledger-import` to move an existing questions/tasks file to the ledger.
 
 ## 9.8.0: feedback ledger, usage errors, context cap off
-- **Feedback ledger.** Copy `tools/session-master/feedback-ledger.py`; add the second Stop hook entry from `settings.hooks.example.json`
-  (Windows: the `.windows.` file). Config key `feedback_ledger` in `.claude/session-master.json`: `dir` (feedback JSON files, default
+- **Feedback ledger.** Copy `session-master-kit/feedback-ledger.py`; add the second Stop hook entry from `settings.hooks.example.json`
+  (Windows: the `.windows.` file). Config key `feedback_ledger` in `session-master-kit/session-master.json`: `dir` (feedback JSON files, default
   `.claude/feedback`), `glob`, `target_field` / `saved_field` (dotted JSON paths), `actionable_fields` (lists or numbers, any > 0 = OPEN),
   `question_fields` (only these > 0 = QUESTION), `verify` (command template with `{target}`, `{file}`, `{files}`; exit 0 = pass, optional
   stdout lines `FAIL <item file name> ...` fail single items; a string, or an object mapping target to template with `"*"` as fallback).
@@ -316,10 +380,10 @@ Upgrade from 9.9.x: copy `tools/session-master/` (both `VERSION` files); nothing
   without a job); it fails open on any error.
 - **Short usage errors.** `master.py` subcommands (`claim`, `post`, `proc-add`, `agent-add`, `agent-done`, `ack`, `q-asked`, `q-answer`,
   `t-status`, `t-done`, `brief`, `brief-check`, `archive`) print one usage line plus what is missing or wrong to stderr and exit 2.
-- **Context cap off on purpose.** `"context_cap": false` (or `{"enabled": false}`) in `.claude/session-master.json` silences the
+- **Context cap off on purpose.** `"context_cap": false` (or `{"enabled": false}`) in `session-master-kit/session-master.json` silences the
   `CONTEXT CAP hook NOT installed` line of `claim`; `context-cap-hook.py` treats it as disabled.
-- **Haiku tier.** See "Model tiering" below and `templates/brief-template.md`.
-- Upgrade from 9.7.x: copy `master.py`, `context-cap-hook.py`, `feedback-ledger.py`, `templates/brief-template.md`, both `VERSION` files and the
+- **Haiku tier.** See "Model tiering" below and `session-master-kit/templates/brief-template.md`.
+- Upgrade from 9.7.x: copy `master.py`, `context-cap-hook.py`, `feedback-ledger.py`, `session-master-kit/templates/brief-template.md`, both `VERSION` files and the
   example files. Nothing is required.
 
 ## 9.7.0: slim handover
@@ -329,18 +393,18 @@ Everything auto-loaded at session start (CLAUDE.md chain, handover, start skill,
    `"start_load": {"files": [...], "memory_index": "path", "token_chars": 4}`.
 2. **Keep copies** of every file you will slim: `mkdir /tmp/before && cp AGENTS.md ... /tmp/before/`.
 3. **Move, don't delete:** long dated detail goes VERBATIM into a reference doc (`docs/agents-reference.md`, `docs/session-start-reference.md`),
-   leaving a pointer line; the rule and the user's key quote stay in the short file. Master-only text goes into `templates/master-handoff.md`
+   leaving a pointer line; the rule and the user's key quote stay in the short file. Master-only text goes into `session-master-kit/templates/master-handoff.md`
    style file with a ~1.5k-char "Claim checklist" on top; the start skill reads only that section
-   (`doc-search.py section docs/master-handoff.md "Claim checklist"`). Start skill: `templates/skill-template.md` (< 3.5k chars).
-4. **Prove nothing was lost:** `python3 -I tools/session-master/quotes-check.py --before /tmp/before` -> `missing=0` (every `"quoted text"`
+   (`doc-search.py section docs/master-handoff.md "Claim checklist"`). Start skill: `session-master-kit/templates/skill-template.md` (< 3.5k chars).
+4. **Prove nothing was lost:** `python3 -I session-master-kit/quotes-check.py --before /tmp/before` -> `missing=0` (every `"quoted text"`
    of >= 6 chars and every date of the old copies must still exist in the docs; `--search GLOB` widens where it looks).
-5. **Handover <= 60 lines / 5k chars** (`templates/handover-template.md`): replace, never append; done items one line; `claim` /
+5. **Handover <= 60 lines / 5k chars** (`session-master-kit/templates/handover-template.md`): replace, never append; done items one line; `claim` /
    `handover-age` print `HANDOVER TOO BIG` over `"handover": {"max_lines": 60, "max_chars": 5000}`.
-6. **TODO file:** the master reads `python3 -I tools/session-master/todo-open.py [--file F] [--all]` (no AUDIT lines; done items one line;
+6. **TODO file:** the master reads `python3 -I session-master-kit/todo-open.py [--file F] [--all]` (no AUDIT lines; done items one line;
    config `todo_file`); the file itself is never edited by the tool.
 7. **Bulk close:** `master.py close-status --all "reason" [--min-hours 24] [--dry]` closes every `close-status --list` row quiet that long.
 8. **Compile hint:** no "compile now" while an `UNREGISTERED` status file changed in the last hour; register it (`agent-add`) or wait.
-Upgrade from 9.6.0: copy `master.py`, `todo-open.py`, `quotes-check.py`, `templates/*`, both `VERSION` files. Nothing is required.
+Upgrade from 9.6.0: copy `master.py`, `todo-open.py`, `quotes-check.py`, `session-master-kit/templates/*`, both `VERSION` files. Nothing is required.
 
 ## 9.6.0: keep-list, close-status, option defaults, build and context checks
 - Cleanups: `master.py keep-list [--names]` = jobs an OPEN question names or whose recent status says NOT installed / ready to install /
@@ -386,7 +450,7 @@ Copy `tools/session-master/master.py` and both `VERSION` files. Optional: `tooli
 `.claude/session-master.json`. Nothing else changes.
 
 ## 9.2.0: code search
-`python3 -I tools/session-master/code-search.py index` once per session (0.2 s when nothing changed), then use it BEFORE `grep -rn` over source or
+`python3 -I session-master-kit/code-search.py index` once per session (0.2 s when nothing changed), then use it BEFORE `grep -rn` over source or
 Reading a class > 1k lines:
 
 | Question | Command |
@@ -399,7 +463,7 @@ Reading a class > 1k lines:
 | subclasses / interfaces? | `hier Foo` |
 | words in names/docs | `q "token ledger"` (lexical; identifier words work, paraphrases do not) |
 
-Configuration (all optional) in `.claude/session-master.json`: `"code_search": {"roots": ["src", "services/*/src"], "exclude_regex": ["generated/"],
+Configuration (all optional) in `session-master-kit/session-master.json`: `"code_search": {"roots": ["src", "services/*/src"], "exclude_regex": ["generated/"],
 "skip_fts_owners": ["Strings"], "data_files": {"extensions": [".xml"], "ref_regex": "<plugin>\\s*([A-Z]\\w*)"}}`. Defaults scan the whole project for
 java py js jsx ts tsx kt cs go rs c cpp h hpp swift php rb scala and skip `.git`, `node_modules`, `build`, `dist`, `target`, `bin`, `vendor`, venvs.
 Changing the configuration makes the next `index` rebuild. Put in the rules: "`code-search` before grep over source; grep only for text inside bodies or strings".
@@ -423,8 +487,8 @@ Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers ar
   cache re-reads are not counted). Needs the transcripts under `~/.claude/projects/<project path>/` (`$CLAUDE_CONFIG_DIR`, or
   `$CLAUDE_TRANSCRIPTS_DIR` for the exact folder). Look at `stats summary` weekly and change the rules where the weight is.
 - **`doc-search.py`**: `index` (also automatic, 0.01 s when nothing changed), `q "question" [-k 3] [--cap 1500]`, `section FILE "Heading"`,
-  `toc FILE`, `stats`. Put in the rules: "`python3 -I tools/session-master/doc-search.py q "question"` BEFORE reading any doc > 20 KB; use
-  `section` for a known heading". Config: `doc_search.globs` / `doc_search.exclude` in `.claude/session-master.json`. Weak spots: question
+  `toc FILE`, `stats`. Put in the rules: "`python3 -I session-master-kit/doc-search.py q "question"` BEFORE reading any doc > 20 KB; use
+  `section` for a known heading". Config: `doc_search.globs` / `doc_search.exclude` in `session-master-kit/session-master.json`. Weak spots: question
   words that do not occur in the doc (retry with the identifier); one-line table rows come back whole. Embeddings or graph search did not
   look worth it for this data (the waste is whole-doc reads and long histories, not finding code); revisit if recall on paraphrased questions
   drops below ~80 % on a larger test.
@@ -527,12 +591,12 @@ and the new example files. Nothing is required: state files, config and hooks st
 `settings.context-cap.example.json`. `STATUS: PARTIAL ...` is recognised as a final status.
 
 ## Session start (paste into the start skill / handover instructions)
-- `python3 -I tools/session-master/master.py claim <this session's name>` (name: ListAgents "This session is ..."), then `inbox`/`ack`,
+- `python3 -I session-master-kit/master.py claim <this session's name>` (name: ListAgents "This session is ..."), then `inbox`/`ack`,
   `procs` + `proc-wait` in the background, then message the busy older sessions that you are master (rules above).
 - `master.py claim` also prints the token statistics lines (`stats`); `master.py version` shows the kit version.
 - `master.py t-list` (open tasks) and `q-list` (open questions); `todo-open.py` for the user's TODO file; `master.py start-load` = what the start costs.
 - `master.py status-all` (one line per running agent); `HANDOVER STALE` in claim/procs = rewrite the handover.
-- Read `docs/hard-rules.md` whole. Brief every agent with `master.py brief JOB` (from `templates/brief-template.md`), then edit it; check `Hard rules read:` in its status file.
+- Read `docs/hard-rules.md` whole. Brief every agent with `master.py brief JOB` (from `session-master-kit/templates/brief-template.md`), then edit it; check `Hard rules read:` in its status file.
 
 ## Known limits
 - **macOS:** all features. Working folders of other processes come from `lsof` (needs it on PATH; it ships with macOS).

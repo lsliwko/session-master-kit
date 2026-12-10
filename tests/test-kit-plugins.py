@@ -19,8 +19,8 @@ ENV = dict(os.environ, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=STATE, CLAUDE_SES
            MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_QUESTIONS_FILE=os.path.join(T, "q.md"),
            MASTER_TASKS_FILE=os.path.join(T, "t.md"), PYTHONIOENCODING="utf-8")
 ENV.pop("MASTER_NO_PLUGINS", None)
-M = os.path.join(P, "tools", "session-master", "master.py")
-PD = os.path.join(P, "tools", "session-master", "plugins")
+M = os.path.join(P, "session-master-kit", "master.py")
+PD = os.path.join(P, "session-master-kit", "plugins")
 os.makedirs(PD, exist_ok=True)
 CFG = os.path.join(P, ".claude", "session-master.json")
 fails = 0
@@ -207,7 +207,7 @@ ok(ev.get("handover_check", {}).get("file") == "docs/handover.md" and "stale" in
 ok(all(e.get("readonly") for e in events()) and all(e.get("time") for e in events()), "payloads are read-only and carry a time")
 # ---- brief pitfalls
 rc, out, err = run("brief", "plugjob", "--model", "sonnet", "--no-register")
-bp = os.path.join(P, "tools", "session-master", "briefs", "plugjob.md")
+bp = os.path.join(P, "session-master-kit", "briefs", "plugjob.md")
 bt = open(bp, encoding="utf-8").read() if os.path.exists(bp) else ""
 ok("- PLUGIN PITFALL for plugjob (sonnet)" in bt, "brief_pitfalls lines appended to the brief PITFALLS")
 ok("Edit tool" in bt, "built-in pitfalls kept")
@@ -281,7 +281,7 @@ rc, out, err = run("claim", "tester")
 ok("[deploy_gate] deploy gate is OPEN" in out, "deploy_gate: claim line while open")
 run("deploy-gate", "close")
 rc, out, err = run("brief", "gatejob", "--no-register")
-ok("blocked while the deploy gate is closed" in open(os.path.join(P, "tools", "session-master", "briefs", "gatejob.md"), encoding="utf-8").read(), "deploy_gate: brief pitfall")
+ok("blocked while the deploy gate is closed" in open(os.path.join(P, "session-master-kit", "briefs", "gatejob.md"), encoding="utf-8").read(), "deploy_gate: brief pitfall")
 run("t-add", "--title", "Logged", "log me")
 rc, out, err = run("activity", "5")
 ok(rc == 0 and "t_add" in out and "title=Logged" in out, "activity_log: records events, `activity` shows them")

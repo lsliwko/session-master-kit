@@ -12,7 +12,7 @@ for d in ("docs", ".claude/skills/start", "before"):
 	os.makedirs(os.path.join(P, d), exist_ok=True)
 BASE = dict(os.environ, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=os.path.join(T, "state"), CLAUDE_SESSION_PID=str(os.getpid()),
             MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_BUILD_CHECK="1", PYTHONIOENCODING="utf-8", HOME=T)
-TD = os.path.join(P, "tools", "session-master")
+TD = os.path.join(P, "session-master-kit")
 fails = 0
 
 
@@ -86,10 +86,10 @@ rc, out = run("quotes-check.py", "--before", os.path.join(P, "before"))
 ok(rc == 1 and "MISSING: never delete the backup folder" in out and "MISSING: 2026-11-30" in out, "quotes-check: removed quote and date -> MISSING, exit 1")
 
 # templates
-for f in ("templates/handover-template.md", "templates/master-handoff.md", "templates/skill-template.md"):
+for f in ("session-master-kit/templates/handover-template.md", "session-master-kit/templates/master-handoff.md", "session-master-kit/templates/skill-template.md"):
 	ok(os.path.isfile(os.path.join(P, f)), f + " exists")
-ok("## Claim checklist" in open(os.path.join(P, "templates/master-handoff.md"), encoding="utf-8").read(), "master-handoff template has a Claim checklist section")
-ok(len(open(os.path.join(P, "templates/skill-template.md"), encoding="utf-8").read()) < 3500, "skill template < 3.5k chars")
+ok("## Claim checklist" in open(os.path.join(P, "session-master-kit/templates/master-handoff.md"), encoding="utf-8").read(), "master-handoff template has a Claim checklist section")
+ok(len(open(os.path.join(P, "session-master-kit/templates/skill-template.md"), encoding="utf-8").read()) < 3500, "skill template < 3.5k chars")
 ok("start-load" in run("master.py", "--help")[1], "usage lists start-load")
 
 shutil.rmtree(T, ignore_errors=True)

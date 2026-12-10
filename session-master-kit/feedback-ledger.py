@@ -11,7 +11,7 @@ Status:
   LEGACY    older than the ledger baseline, not tracked            -> `baseline` only
   EMPTY     nothing actionable and no question
 
-Config: <project>/.claude/session-master.json, key "feedback_ledger" (all optional):
+Config: session-master-kit/session-master.json (or the older .claude/session-master.json), key "feedback_ledger" (all optional):
   {"dir": ".claude/feedback", "glob": "*.json",
    "target_field": "target",              dotted JSON path of the item's target (what the feedback is about); default: file name up to the last "-"
    "saved_field": "saved",                dotted path of the save time ("YYYY-MM-DD HH:MM[:SS]", text compare)
@@ -22,7 +22,8 @@ Config: <project>/.claude/session-master.json, key "feedback_ledger" (all option
    "verify_timeout": 600}
   {target} = the target, {file} = target file, {files} = the item files of the target (OPEN/FAIL/PASS, space separated).
   Exit 0 = pass. Optional per-file lines `FAIL <item file name> ...` on stdout mark single items; exit != 0 without such lines fails all.
-  Env FEEDBACK_DIR overrides "dir". Paths are relative to $CLAUDE_PROJECT_DIR (default: the current directory).
+  Env FEEDBACK_DIR overrides "dir". Paths are relative to the project (the folder above session-master-kit/; elsewhere
+  $CLAUDE_PROJECT_DIR, default: the current directory).
 
 Usage:
   feedback-ledger.py scan                          add new item files (also done by every other command and the Stop hook)
@@ -41,12 +42,18 @@ FILE = item file name (with or without .json) or full path.
 """
 import datetime, glob, json, os, shlex, subprocess, sys
 
-PROJECT = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
-try:
-	with open(os.path.join(PROJECT, ".claude", "session-master.json"), encoding="utf-8") as _f:
-		CFG = json.load(_f).get("feedback_ledger") or {}
-except Exception:
-	CFG = {}
+KIT_DIR = os.path.dirname(os.path.abspath(__file__))
+# 10.0.0: installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
+PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+CFG = {}
+for _p in (os.path.join(PROJECT, ".claude", "session-master.json"), os.path.join(KIT_DIR, "session-master.json")):
+	try:
+		with open(_p, encoding="utf-8") as _f:
+			_v = json.load(_f).get("feedback_ledger")
+		if _v is not None:
+			CFG = _v or {}
+	except Exception:
+		pass
 if not isinstance(CFG, dict):
 	CFG = {}
 FDIR = os.path.join(PROJECT, os.environ.get("FEEDBACK_DIR") or CFG.get("dir", ".claude/feedback"))

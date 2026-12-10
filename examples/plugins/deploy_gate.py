@@ -1,6 +1,6 @@
 """Deploy gate: blocks writes into configured folders unless the gate is open (`master.py deploy-gate open|close|status`).
 
-Install: copy this file to tools/session-master/plugins/deploy_gate.py. Config in .claude/session-master.json:
+Install: copy this file to session-master-kit/plugins/deploy_gate.py. Config in session-master-kit/session-master.json:
   "plugins": {"deploy_gate": {"folders": ["dist", "release"]}}
 The PreToolUse hook (`master.py hook`) then denies Edit/Write/MultiEdit/NotebookEdit of files under those folders, and Bash commands
 that name such a folder together with a write hint (>, cp, mv, rm, tee, sed -i, rsync), while the gate is closed.

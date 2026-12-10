@@ -1,6 +1,6 @@
 """Activity log: records every lifecycle event in a JSONL file and shows the newest ones (`master.py activity [N]`).
 
-Install: copy this file to tools/session-master/plugins/activity_log.py. Optional config in .claude/session-master.json:
+Install: copy this file to session-master-kit/plugins/activity_log.py. Optional config in session-master-kit/session-master.json:
   "plugins": {"activity_log": {"max_lines": 2000, "events": ["agent_add", "agent_done", "q_add", "t_done"]}}
 ("events" omitted = all events). The log lives in the kit state dir: <state dir>/plugins/activity_log/events.jsonl.
 `claim` prints how many events were recorded since the previous claim.

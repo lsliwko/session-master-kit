@@ -1,11 +1,11 @@
 # Master session lock, handoff, inbox, registry (master only; agents do not read this)
 
-Normal session start: read only "Claim checklist" (`python3 -I tools/session-master/doc-search.py section docs/master-handoff.md "Claim checklist"`,
+Normal session start: read only "Claim checklist" (`python3 -I session-master-kit/doc-search.py section docs/master-handoff.md "Claim checklist"`,
 or the first ~25 lines). Read the whole file when you hand over, close an old session, or something in the checklist is unclear.
 Keep the checklist SHORT (~1.5k chars): it is read at every session start.
 
 ## Claim checklist
-1. `python3 -I tools/session-master/master.py claim <this session's name from ListAgents "This session is ...">`. It lists older live
+1. `python3 -I session-master-kit/master.py claim <this session's name from ListAgents "This session is ...">`. It lists older live
    sessions, unread inbox posts (`master.py inbox`, act, `ack N`), registered processes/agents, UNREGISTERED/NO STATUS LINE files,
    HANDOVER STALE / HANDOVER TOO BIG, the start-load size, CONTEXT CAP hook state and "compile now".
 2. Start `master.py proc-wait` with Bash `run_in_background` (wakes you when a process ends or an agent's session dies).

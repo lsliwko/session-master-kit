@@ -57,7 +57,7 @@ def project(name):
 
 
 def run(P, env, *args):
-	r = subprocess.run([sys.executable, "-I", os.path.join(P, "tools", "session-master", "master.py")] + list(args),
+	r = subprocess.run([sys.executable, "-I", os.path.join(P, "session-master-kit", "master.py")] + list(args),
 	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=P, timeout=120)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
@@ -109,7 +109,7 @@ cmds = ["node /Users/u/.claude-code-gui/mcp/server.mjs",
         "node /home/u/.local/share/claude/versions/1.0/cli.js",
         "claude --resume",
         "node /srv/app/server.js"]
-r = subprocess.run([sys.executable, "-I", "-c", code, os.path.join(P, "tools", "session-master", "master.py")] + cmds,
+r = subprocess.run([sys.executable, "-I", "-c", code, os.path.join(P, "session-master-kit", "master.py")] + cmds,
                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=E, cwd=P, timeout=60)
 got = r.stdout.decode().strip().split(",")
 ok(got[:2] == ["0", "0"], "is_claude_cmd: MCP server scripts under a `.claude-code-*` folder are not sessions")

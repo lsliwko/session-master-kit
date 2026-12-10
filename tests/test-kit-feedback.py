@@ -17,8 +17,8 @@ ENV = dict(os.environ, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=os.path.join(T, "
            MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_QUESTIONS_FILE=os.path.join(T, "q.md"),
            MASTER_TASKS_FILE=os.path.join(T, "t.md"), PYTHONIOENCODING="utf-8")
 ENV.pop("FEEDBACK_DIR", None)
-M = os.path.join(P, "tools", "session-master", "master.py")
-FL = os.path.join(P, "tools", "session-master", "feedback-ledger.py")
+M = os.path.join(P, "session-master-kit", "master.py")
+FL = os.path.join(P, "session-master-kit", "feedback-ledger.py")
 FB = os.path.join(P, ".claude", "feedback")
 os.makedirs(FB)
 fails = 0
@@ -43,6 +43,7 @@ def item(name, target, saved, issues=0, questions=0):
 
 # fake check: exit 1 and `FAIL <file>` lines for every item file whose name contains "bad"; exit 0 otherwise
 check = os.path.join(P, "tools", "check.py")
+os.makedirs(os.path.dirname(check), exist_ok=True)
 open(check, "w").write("import sys, os\nbad = [os.path.basename(f) for f in sys.argv[2:] if 'bad' in f]\n"
                        "[print('FAIL', b, 'broken') for b in bad]\nsys.exit(1 if bad else 0)\n")
 json.dump({"context_cap": False, "feedback_ledger": {"verify": "python3 tools/check.py {target} {files}"}},

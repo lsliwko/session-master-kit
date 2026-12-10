@@ -2,54 +2,61 @@
 """Master session lock for parallel Claude Code sessions on one project (see INSTRUCTIONS.md of the session-master kit).
 
 A session is identified by its `claude` process PID (Bash tool: $PPID; hooks: nearest `claude` ancestor).
-State dir: $CLAUDE_MASTER_DIR or ~/.cache/claude-master/<project folder name>/ (master.json lock, inbox, procs registry).
-Project config (optional): <project>/.claude/session-master.json, see INSTRUCTIONS.md.
+Install (10.0.0): this folder is <project>/session-master-kit/ (master.py, tools, templates/, plugins/, session-master.json);
+`master.py install PROJECT` copies it there, `master.py migrate` moves an older tools/session-master/ (or a fork) into it.
+Project: the folder above <project>/session-master-kit/; other locations: $CLAUDE_PROJECT_DIR, else the nearest folder with .git/.claude.
+State dir: $CLAUDE_MASTER_DIR, else config "state_dir", else ~/.cache/claude-master/<project folder name>/ (lock, inbox, procs registry).
+Project config (optional): session-master-kit/session-master.json (older location .claude/session-master.json is read too; the
+kit-folder file wins per key), see INSTRUCTIONS.md.
 
-  python3 -I tools/session-master/master.py claim NAME   # this session becomes master (run at session start)
-  python3 -I tools/session-master/master.py status       # who is master, alive?, older sessions
-  python3 -I tools/session-master/master.py who [--me NAME]  # live master name; no live master -> youngest repo session elected (--me: claim if it is me)
-  python3 -I tools/session-master/master.py am-i         # exit 0 = this session is master (or no live master)
-  python3 -I tools/session-master/master.py hook         # PreToolUse hook (.claude/settings.json): blocks master-only actions
-  python3 -I tools/session-master/master.py post --from NAME "TEXT"   # durable copy of a report/question for the master; prints master name
-  python3 -I tools/session-master/master.py inbox        # master: unread posts (numbered); survives master crashes/changes
-  python3 -I tools/session-master/master.py ack N        # master: posts up to N are handled (cursor in the state dir)
-  python3 -I tools/session-master/master.py proc-add --from NAME PID "WHAT IT DOES" [--log FILE] [--status FILE]
+  python3 -I session-master-kit/master.py claim NAME   # this session becomes master (run at session start)
+  python3 -I session-master-kit/master.py status       # who is master, alive?, older sessions
+  python3 -I session-master-kit/master.py who [--me NAME]  # live master name; no live master -> youngest repo session elected (--me: claim if it is me)
+  python3 -I session-master-kit/master.py am-i         # exit 0 = this session is master (or no live master)
+  python3 -I session-master-kit/master.py hook         # PreToolUse hook (.claude/settings.json): blocks master-only actions
+  python3 -I session-master-kit/master.py post --from NAME "TEXT"   # durable copy of a report/question for the master; prints master name
+  python3 -I session-master-kit/master.py inbox        # master: unread posts (numbered); survives master crashes/changes
+  python3 -I session-master-kit/master.py ack N        # master: posts up to N are handled (cursor in the state dir)
+  python3 -I session-master-kit/master.py proc-add --from NAME PID "WHAT IT DOES" [--log FILE] [--status FILE]
                                                  # register a long-running process (registry procs.json in the state dir)
-  python3 -I tools/session-master/master.py agent-add --from NAME AGENT "WHAT IT DOES" --status FILE   # register a sub-agent
-  python3 -I tools/session-master/master.py agent-done AGENT [--tokens N --model M --kind K]   # finished (+ token ledger line)
-  python3 -I tools/session-master/master.py tokens [--days D]   # token ledger: per kind/model totals, biggest agents
-  python3 -I tools/session-master/master.py procs [--all] # registered processes + agents: owner, state, what, log tail
-  python3 -I tools/session-master/master.py proc-wait [PID ...]  # blocks until one (default: any registered live) process ends; run with
+  python3 -I session-master-kit/master.py agent-add --from NAME AGENT "WHAT IT DOES" --status FILE   # register a sub-agent
+  python3 -I session-master-kit/master.py agent-done AGENT [--tokens N --model M --kind K]   # finished (+ token ledger line)
+  python3 -I session-master-kit/master.py tokens [--days D]   # token ledger: per kind/model totals, biggest agents
+  python3 -I session-master-kit/master.py procs [--all] # registered processes + agents: owner, state, what, log tail
+  python3 -I session-master-kit/master.py proc-wait [PID ...]  # blocks until one (default: any registered live) process ends; run with
                                                  # Bash run_in_background AND timeout 7200000 (max; the default background limit is 30 min)
                                                  # -> the harness wakes the session when it ends; after a stop by a signal: start it again (9.9.0)
 
-python3 -I tools/session-master/master.py after-demo [--pid N] [--from NAME] "COMMAND"   # queue: runs when the open demo/process (TOOLING busy rules) is gone, or PID N ends
+python3 -I session-master-kit/master.py after-demo [--pid N] [--from NAME] "COMMAND"   # queue: runs when the open demo/process (TOOLING busy rules) is gone, or PID N ends
                                                # (9.3.0: the watcher runs DETACHED, own log; a COMMAND starting with "-" is refused)
-python3 -I tools/session-master/master.py after-demo-list | after-demo-clear | demo-open [--any]
-python3 -I tools/session-master/master.py q-add --title T [--board B] [--where "x,y"] [--asked D] [--default a|TEXT] [--supersedes N] "QUESTION"   # docs/open-questions.md; 9.9.0: label EVERY option "(a) ... (b) ..."; --supersedes N closes Q N as superseded
-python3 -I tools/session-master/master.py q-list [--all] [--full] | q-asked N | q-answer N "ANSWER" [--date D]
-python3 -I tools/session-master/master.py q-history N | t-history N | q-reopen N | t-reopen N | ledger-stats | ledger-import   # 9.9.0: append-only ledger (docs/ledger.jsonl) is the source of truth; the .md files are views
-python3 -I tools/session-master/master.py t-add --title T [--source S] "TASK"   # tasks file (numbered T<n>, master-only)
-python3 -I tools/session-master/master.py t-list [--all] [--full] | t-status N "doing: ..." | t-done N "RESULT" [--date D]
-python3 -I tools/session-master/master.py brief JOB [--model M] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]]   # writes the filled agent-brief skeleton to tooling.briefs_dir/JOB.md
-python3 -I tools/session-master/master.py brief-check JOB   # exit 1 while the brief file still has <placeholders>
+python3 -I session-master-kit/master.py after-demo-list | after-demo-clear | demo-open [--any]
+python3 -I session-master-kit/master.py q-add --title T [--board B] [--where "x,y"] [--asked D] [--default a|TEXT] [--supersedes N] "QUESTION"   # docs/open-questions.md; 9.9.0: label EVERY option "(a) ... (b) ..."; --supersedes N closes Q N as superseded
+python3 -I session-master-kit/master.py q-list [--all] [--full] | q-asked N | q-answer N "ANSWER" [--date D]
+python3 -I session-master-kit/master.py q-history N | t-history N | q-reopen N | t-reopen N | ledger-stats | ledger-import   # 9.9.0: append-only ledger (docs/ledger.jsonl) is the source of truth; the .md files are views
+python3 -I session-master-kit/master.py t-add --title T [--source S] "TASK"   # tasks file (numbered T<n>, master-only)
+python3 -I session-master-kit/master.py t-list [--all] [--full] | t-status N "doing: ..." | t-done N "RESULT" [--date D]
+python3 -I session-master-kit/master.py brief JOB [--model M] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]]   # writes the filled agent-brief skeleton to tooling.briefs_dir/JOB.md
+python3 -I session-master-kit/master.py brief-check JOB   # exit 1 while the brief file still has <placeholders>
                                                # from the brief template; 9.3.0: also registers the agent (agent-add) + load WARNING
-python3 -I tools/session-master/master.py keep-list [--names]   # 9.6.0: jobs no cleanup may delete (named in an OPEN question; status says NOT installed / ready to install / waiting)
-python3 -I tools/session-master/master.py close-status --all "REASON" [--min-hours 24] [--dry]   # 9.7.0: close every --list row quiet that long
-python3 -I tools/session-master/master.py close-status JOB "REASON" | close-status --list   # 9.6.0: append a dated line + STATUS: DONE (claim/status-all print it for finished jobs without a STATUS line)
-python3 -I tools/session-master/master.py q-note N[,N]   # 9.6.0: demo turn-log text: options + what a bare OK means (q-add --default a|TEXT)
-python3 -I tools/session-master/master.py code-agents [FILE ...]   # 9.6.0: RUNNING agents whose status/brief names FILE (build-stale.py prints WAIT for them)
-python3 -I tools/session-master/master.py status-all   # every not-done agent: status-file age + last STATUS/log line (1 line each);
+python3 -I session-master-kit/master.py keep-list [--names]   # 9.6.0: jobs no cleanup may delete (named in an OPEN question; status says NOT installed / ready to install / waiting)
+python3 -I session-master-kit/master.py close-status --all "REASON" [--min-hours 24] [--dry]   # 9.7.0: close every --list row quiet that long
+python3 -I session-master-kit/master.py close-status JOB "REASON" | close-status --list   # 9.6.0: append a dated line + STATUS: DONE (claim/status-all print it for finished jobs without a STATUS line)
+python3 -I session-master-kit/master.py q-note N[,N]   # 9.6.0: demo turn-log text: options + what a bare OK means (q-add --default a|TEXT)
+python3 -I session-master-kit/master.py code-agents [FILE ...]   # 9.6.0: RUNNING agents whose status/brief names FILE (build-stale.py prints WAIT for them)
+python3 -I session-master-kit/master.py status-all   # every not-done agent: status-file age + last STATUS/log line (1 line each);
                                                # 9.3.0: + UNREGISTERED status files (24 h, no final STATUS line), QUIET > 1 h
-python3 -I tools/session-master/master.py archive AGENT... | archive --orphaned-before YYYY-MM-DD   # hide old/orphaned agents (kept; procs --all shows them)
-python3 -I tools/session-master/master.py start-load    # 9.7.0: chars / ~tokens of every file loaded at session start (CLAUDE.md chain, handover, hard rules, skills, memory index) + total
-python3 -I tools/session-master/master.py handover-age # minutes since the handover changed + files changed after it (HANDOVER STALE)
-python3 -I tools/session-master/master.py agent-hook   # PostToolUse hook on the Agent tool: auto agent-add (fails open)
-python3 -I tools/session-master/master.py stop-hook    # Stop hook: question to the user without a Q<n> -> reminder (fails open)
-python3 -I tools/session-master/master.py version      # kit version (VERSION file; 9.3.0)
-python3 -I tools/session-master/master.py stats [show|record|summary [--days N]|brief|agent-tokens AGENT]   # 9.1.0: token statistics of sessions + agents (session-stats.py); no args = record + 3-line summary; `claim` and `agent-done` run it automatically
-python3 -I tools/session-master/master.py platform-check   # v9: self-test of the OS helpers (locks, process table, keep-awake); exit 0 = OK
-python3 -I tools/session-master/master.py plugins [--check]   # 9.10.0: loaded/failed/disabled plugins (tools/session-master/plugins/*.py); --check: exit 1 on any problem
+python3 -I session-master-kit/master.py archive AGENT... | archive --orphaned-before YYYY-MM-DD   # hide old/orphaned agents (kept; procs --all shows them)
+python3 -I session-master-kit/master.py start-load    # 9.7.0: chars / ~tokens of every file loaded at session start (CLAUDE.md chain, handover, hard rules, skills, memory index) + total
+python3 -I session-master-kit/master.py handover-age # minutes since the handover changed + files changed after it (HANDOVER STALE)
+python3 -I session-master-kit/master.py agent-hook   # PostToolUse hook on the Agent tool: auto agent-add (fails open)
+python3 -I session-master-kit/master.py stop-hook    # Stop hook: question to the user without a Q<n> -> reminder (fails open)
+python3 -I session-master-kit/master.py version      # kit version (VERSION file; 9.3.0)
+python3 -I session-master-kit/master.py stats [show|record|summary [--days N]|brief|agent-tokens AGENT]   # 9.1.0: token statistics of sessions + agents (session-stats.py); no args = record + 3-line summary; `claim` and `agent-done` run it automatically
+python3 -I session-master-kit/master.py platform-check   # v9: self-test of the OS helpers (locks, process table, keep-awake); exit 0 = OK
+python3 -I session-master-kit/master.py plugins [--check]   # 9.10.0: loaded/failed/disabled plugins (session-master-kit/plugins/*.py); --check: exit 1 on any problem
+python3 -I <kit checkout>/session-master-kit/master.py install PROJECT [--dry-run]   # 10.0.0: install/upgrade into PROJECT/session-master-kit/ (keeps plugins/, briefs/, session-master.json)
+python3 -I session-master-kit/master.py migrate [--from DIR] [--update-settings] [--dry-run]   # 10.0.0: move an older install (tools/session-master/ or
+                                               # a forked folder) here: plugins, briefs, config; thin forwarders at the old paths
 Works on macOS, Linux and Windows (Python 3.8+, stdlib only); all OS differences are in the PLATFORM HELPERS section below.
 Agents finish by writing `STATUS: DONE` (or `STATUS: FAILED <why>`) as the LAST line of their status file: procs/proc-wait/status-all
 then mark them done ("DONE (status file)") like agent-done.
@@ -399,7 +406,16 @@ def spawn_detached(argv, log):
 	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
 	return int(r.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
 
+KIT_FOLDER = "session-master-kit"	# 10.0.0: installed folder name, <project>/session-master-kit/
+KIT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
 def find_project():
+	"""10.0.0: master.py in <project>/session-master-kit/ -> <project> (whatever the cwd or $CLAUDE_PROJECT_DIR, so tools that import
+	this file from other folders see the same project). Other locations: $CLAUDE_PROJECT_DIR, else the nearest folder above the cwd
+	with .git or .claude, else the cwd."""
+	if os.path.basename(KIT_DIR) == KIT_FOLDER:
+		return os.path.dirname(KIT_DIR)
 	p = os.environ.get("CLAUDE_PROJECT_DIR")
 	if p:
 		return os.path.abspath(p)
@@ -411,17 +427,61 @@ def find_project():
 	return os.getcwd()
 
 
+def config_paths(project=None, kit_dir=None):
+	"""10.0.0: config files in load order: <project>/.claude/session-master.json (older location), then
+	<kit folder>/session-master.json; keys of a later file replace the same keys of an earlier one."""
+	return [os.path.join(project or PROJECT, ".claude", "session-master.json"), os.path.join(kit_dir or KIT_DIR, "session-master.json")]
+
+
+def load_config():
+	cfg = {}
+	for p in config_paths():
+		try:
+			with open(p, encoding="utf-8") as _f:
+				d = json.load(_f)
+			if isinstance(d, dict):
+				cfg.update(d)
+		except Exception:
+			pass
+	return cfg
+
+
 PROJECT = find_project()
-STATE = os.environ.get("CLAUDE_MASTER_DIR") or os.path.expanduser("~/.cache/claude-master/" + os.path.basename(PROJECT))
+KIT_REL = os.path.relpath(KIT_DIR, PROJECT).replace(os.sep, "/") if os.path.splitdrive(KIT_DIR)[0] == os.path.splitdrive(PROJECT)[0] else KIT_DIR
+CONFIG = load_config()
+STATE = os.environ.get("CLAUDE_MASTER_DIR") or (os.path.normpath(os.path.join(PROJECT, os.path.expanduser(CONFIG["state_dir"])))
+                                                 if CONFIG.get("state_dir") else
+                                                 os.path.expanduser("~/.cache/claude-master/" + os.path.basename(PROJECT)))
 LOCK = os.path.join(STATE, "master.json")
 GUARD = LOCK + ".flock"
 INBOX = os.path.join(STATE, "master-inbox.jsonl")
 CURSOR = INBOX.replace(".jsonl", ".cursor")
-try:
-	with open(os.path.join(PROJECT, ".claude", "session-master.json")) as _f:
-		CONFIG = json.load(_f)
-except Exception:
-	CONFIG = {}
+# 10.0.0: texts a project may reword (config "messages": {KEY: "text with {fields}"}); a bad template falls back to the default
+MESSAGES = {
+	"blocked_protected": "protected files are written only by the master session",	# {file}
+	"blocked_master_only": "this command is master-only",	# {marker}; " (allowed with ...)" is added when private_marker is set
+	"blocked_rules": "see the project's AGENTS.md/CLAUDE.md 'Master session' rules.",
+	"stop_hook": "q-add before asking (the last message asks the user a question without a Q<n> number: master.py q-add --title T "
+	             "\"question\", then name it by number)",
+	"inbox_act": "-> act on them (handover 'Running'/'Open user items'), then: master.py ack {n}",
+	"older_session_close": "{kit}/session-procs.py {pid}",	# {kit} = this folder relative to the project, {pid}
+	"elected": "'no master lock: you are elected (youngest), run {kit}/master.py claim <your name>'",
+	"brief_fill": "now fill sections 1 (user's words), 2 goal, 3 acceptance checks, 4 out of scope",
+}
+
+
+def msg(key, **fields):
+	"""MESSAGES[key] (or config "messages"[key]) formatted with FIELDS (+ kit = KIT_REL)."""
+	fields.setdefault("kit", KIT_REL)
+	custom = (CONFIG.get("messages") or {}).get(key) if isinstance(CONFIG.get("messages"), dict) else None
+	for t in ([custom] if isinstance(custom, str) else []) + [MESSAGES[key]]:
+		try:
+			return t.format(**fields)
+		except Exception:
+			continue
+	return MESSAGES[key]
+
+
 PROTECTED_FILES = tuple(CONFIG.get("protected_files", ["docs/handover.md", "docs/open-questions.md", "docs/open-tasks.md", "docs/ledger.jsonl"]))
 _cmds = CONFIG.get("master_only_commands", [])
 MAIN_CACHE_TOOLS = re.compile("|".join("(?:%s)" % c for c in _cmds)) if _cmds else None
@@ -497,7 +557,7 @@ def claim(name):
 		       f"'{p['name']}')" if p.get("socket") else f"; its ListAgents name may differ from '{p['name']}': match it by pid")
 		arch = f"; archive target session id {p['session_id']}" if p.get("session_id") else ""
 		print(f"older session still alive: {p['name']} pid {p['pid']}{ids}{arch} -> tell it you are master; close it via "
-		      f"session-procs.py {p['pid']}")
+		      + msg("older_session_close", pid=p["pid"]))
 	posts, cur = read_inbox()
 	if len(posts) > cur:
 		print(f"INBOX: {len(posts) - cur} unread post(s) from older sessions -> master.py inbox")
@@ -595,13 +655,13 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 LEDGER = os.path.join(os.path.dirname(PROCS), "token-ledger.jsonl")	# one line per finished agent (user 2026-12-02: token ledger)
 
 
-VERSION_FALLBACK = "9.3.0"
+VERSION_FALLBACK = "10.0.0"
 
 
 def kit_version():
-	"""Contents of the VERSION file next to this script (or two folders up = kit root), else the built-in fallback."""
+	"""Contents of the VERSION file next to this script (or one folder up = kit checkout root), else the built-in fallback."""
 	here = os.path.dirname(os.path.abspath(__file__))
-	for p in (os.path.join(here, "VERSION"), os.path.join(here, "..", "..", "VERSION")):
+	for p in (os.path.join(here, "VERSION"), os.path.join(here, "..", "VERSION")):
 		try:
 			with open(p, encoding="utf-8") as f:
 				v = f.read().strip()
@@ -1099,7 +1159,7 @@ def handover_size_line(always=False):
 	n, c = len(txt.splitlines()), len(txt)
 	if n > HANDOVER_LIMITS["max_lines"] or c > HANDOVER_LIMITS["max_chars"]:
 		print(f"HANDOVER TOO BIG: {HANDOVER} has {n} lines / {c} chars (limit {HANDOVER_LIMITS['max_lines']} lines / "
-		      f"{HANDOVER_LIMITS['max_chars']} chars; it is loaded into every session and agent) -> rewrite it from templates/handover-template.md, "
+		      f"{HANDOVER_LIMITS['max_chars']} chars; it is loaded into every session and agent) -> rewrite it from {HANDOVER_TEMPLATE}, "
 		      f"history goes to the topic docs / status files")
 	elif always:
 		print(f"handover size ok: {n} lines / {c} chars")
@@ -1256,7 +1316,7 @@ def inbox():
 		return
 	for i, e in enumerate(unread, cur + 1):
 		print(f"#{i} {e['ts']} {e['from']}: {e['text']}")
-	print(f"-> act on them (handover 'Running'/'Open user items'), then: master.py ack {len(posts)}")
+	print(msg("inbox_act", n=len(posts)))
 
 
 def ack(n):
@@ -1368,9 +1428,11 @@ def _hook_builtin(data):
 	elif tool == "Bash":
 		cmd = inp.get("command", "")
 		if any(p in cmd for p in PROTECTED_FILES) and WRITE_HINT.search(cmd):
-			reason = "protected files are written only by the master session"
+			reason = msg("blocked_protected", file=next(p for p in PROTECTED_FILES if p in cmd))
 		elif MAIN_CACHE_TOOLS and MAIN_CACHE_TOOLS.search(cmd) and not (PRIVATE_MARKER and PRIVATE_MARKER in cmd):
-			reason = "this command is master-only" + (f" (allowed with {PRIVATE_MARKER} = your own build folder)" if PRIVATE_MARKER else "")
+			custom = "blocked_master_only" in (CONFIG.get("messages") or {})
+			reason = msg("blocked_master_only", marker=PRIVATE_MARKER) + (
+				f" (allowed with {PRIVATE_MARKER} = your own build folder)" if PRIVATE_MARKER and not custom else "")
 	if not reason:
 		return 0
 	me = session_pid()
@@ -1378,7 +1440,7 @@ def _hook_builtin(data):
 	if not owner:
 		return 0
 	print(f"BLOCKED (master lock): {reason}. Master is {owner}. Send it what you need (SendMessage) instead. "
-	      f"see the project's AGENTS.md/CLAUDE.md 'Master session' rules.", file=sys.stderr)
+	      + msg("blocked_rules"), file=sys.stderr)
 	return 2
 
 
@@ -1508,14 +1570,16 @@ def stop_hook():
 	if not path or not os.path.exists(os.path.expanduser(path)):
 		return
 	if asks_unnumbered_question(_last_assistant_text(os.path.expanduser(path))):
-		print(json.dumps({"systemMessage": "q-add before asking (the last message asks the user a question without a "
-		                                   "Q<n> number: master.py q-add --title T \"question\", then name it by number)"}))
+		print(json.dumps({"systemMessage": msg("stop_hook")}))
 
 
-# per-project settings of the v5 tooling region below; override in .claude/session-master.json under "tooling" (see INSTRUCTIONS.md)
+# per-project settings of the v5 tooling region below; override in session-master-kit/session-master.json under "tooling" (see INSTRUCTIONS.md)
 TOOLING = {
 	"busy": [],	# processes that mean "a demo/dev server/long run is open": [{"exe": "java", "regex": "...", "game": true}, {"exe": "bash|sh", "arg": 1, "regex": "run-demos[.]sh$"}]
-	"template": "templates/brief-template.md",
+	"template": KIT_REL + "/templates/brief-template.md",	# 10.0.0: default = the kit folder's templates/
+	"handover_template": KIT_REL + "/templates/handover-template.md",	# 10.0.0: named in the HANDOVER TOO BIG line
+	"briefs_dir": KIT_REL + "/briefs",	# 9.4.0 brief files; 10.0.0 default = <kit folder>/briefs
+	"brief_write": True,	# 10.0.0: False = `brief` prints the skeleton instead of writing briefs_dir/JOB.md
 	"status_dir": "docs/agent-status",
 	"questions_file": "docs/open-questions.md",
 	"tasks_file": "docs/open-tasks.md",
@@ -1526,7 +1590,7 @@ TOOLING = {
 	"keep_days": 14,	# 9.6.0: keep-list reads status files changed in the last N days
 	"close_scan_days": 14,	# 9.6.0: claim/status-all offer close-status for status files changed in the last N days
 	"code_exts": None,	# 9.6.0: source extensions that make an agent a code agent (None = common languages)
-	"build_check": None,	# 9.6.0: argv whose exit 1 = build stale, e.g. ["python3", "-I", "tools/session-master/build-stale.py", "--src", "src", "--out", "build"]
+	"build_check": None,	# 9.6.0: argv whose exit 1 = build stale, e.g. ["python3", "-I", "session-master-kit/build-stale.py", "--src", "src", "--out", "build"]
 	"build_cmd": None,	# 9.6.0: how to compile, shown in the "compile now" hint
 	"pitfalls": [
 		"PITFALL: source edits go through the Edit tool (keeps line endings and exact bytes); scripted rewrites (python/sed) only for byte-safe data files: an inline rewrite once cut a wrong brace -> hundreds of compile errors.",
@@ -1538,6 +1602,7 @@ TOOLING = {
 	],
 }
 TOOLING.update(CONFIG.get("tooling", {}))
+HANDOVER_TEMPLATE = TOOLING.get("handover_template") or KIT_REL + "/templates/handover-template.md"
 
 
 # ==== session tooling v5 (GENERIC region; generic region of the session-master kit) ====
@@ -2048,6 +2113,7 @@ Q_HEAD = ("# Open questions for the user\n\n"
           "(moves it to Answered). New: `q-add --board B --where \"x,y\" --title T \"question\"`. Edit by hand is fine; keep the `### Q<n> | title` headers.\n"
           "EVERY unanswered user question lives here with its Q number (user 2026-12-03): q-add BEFORE asking (chat, demo,\n"
           "review README, agent QUESTIONS), name it by number, q-answer when answered. Each entry self-contained: what, where, options, review path.\n")
+Q_HEAD = CONFIG.get("questions_head") or Q_HEAD	# 10.0.0: head of a NEW questions view (an existing file keeps its own head)
 
 
 def q_path():
@@ -2214,6 +2280,7 @@ T_HEAD = ("# Open tasks\n\n"
           "Numbered T<n>; written ONLY by the master session (hook + master.py). The master copies the user's TODO items in (`t-add`),\n"
           "marks progress (`t-status N \"doing: ...\"`) and closes them (`t-done N \"result\"`, moves to Done). Agents report to the master,\n"
           "never edit this file. `master.py t-list [--all] [--full]`. Each entry self-contained: what, source, status, where the work is.\n")
+T_HEAD = CONFIG.get("tasks_head") or T_HEAD	# 10.0.0: head of a NEW tasks view
 
 
 def t_path():
@@ -2314,8 +2381,13 @@ def _norm(s):
 	return re.sub(r"[^a-z0-9]", "", s.lower())
 
 
+def briefs_dir():
+	"""tooling.briefs_dir (relative to the project), default <kit folder>/briefs (10.0.0; was tools/session-master/briefs)."""
+	return TOOLING.get("briefs_dir") or KIT_REL + "/briefs"
+
+
 def brief(job, model="top", board=None, owner=None, register=True, continues=None):
-	tpl_path = os.path.join(REPO, TOOLING.get("template", "templates/brief-template.md"))
+	tpl_path = os.path.join(REPO, TOOLING.get("template") or KIT_REL + "/templates/brief-template.md")
 	text = open(tpl_path).read()
 	m = re.search(r"(?s)```\n(.*?)\n```", text)
 	if not m:
@@ -2350,18 +2422,22 @@ def brief(job, model="top", board=None, owner=None, register=True, continues=Non
 	left = sorted(set(re.findall(r"<[^<>\n]{2,60}>", b)))
 	# 9.4.0 (2026-12-08: the skeleton was only printed, the master retyped the whole brief): write it to the briefs dir, so the
 	# master only edits sections 1-4 in place; an existing brief is never overwritten
-	bdir = os.path.join(REPO, TOOLING.get("briefs_dir", "tools/session-master/briefs"))
+	bdir = os.path.join(REPO, briefs_dir())
 	bpath = os.path.join(bdir, job + ".md")
-	if os.path.exists(bpath):
+	if not TOOLING.get("brief_write", True):	# 10.0.0: tooling.brief_write false = print only (the master saves/edits it)
 		print(b)
-		print(f"\n# master.py brief: {os.path.relpath(bpath, REPO)} already exists: NOT overwritten (skeleton printed above)", file=sys.stderr)
+		print(f"\n# master.py brief: {msg('brief_fill')}; placeholders left: {len(left)}", file=sys.stderr)
 	else:
-		os.makedirs(bdir, exist_ok=True)
-		with open(bpath, "w") as f:
-			f.write(b + "\n")
-		print(f"# master.py brief: skeleton written to {os.path.relpath(bpath, REPO)}")
-	print(f"# master.py brief: now fill sections 1 (user's words), 2 goal, 3 acceptance checks, 4 out of scope in that file; "
-	      f"placeholders left: {len(left)} (`master.py brief-check {job}` before starting the agent)", file=sys.stderr)
+		if os.path.exists(bpath):
+			print(b)
+			print(f"\n# master.py brief: {os.path.relpath(bpath, REPO)} already exists: NOT overwritten (skeleton printed above)", file=sys.stderr)
+		else:
+			os.makedirs(bdir, exist_ok=True)
+			with open(bpath, "w") as f:
+				f.write(b + "\n")
+			print(f"# master.py brief: skeleton written to {os.path.relpath(bpath, REPO)}")
+		print(f"# master.py brief: {msg('brief_fill')} in that file; "
+		      f"placeholders left: {len(left)} (`master.py brief-check {job}` before starting the agent)", file=sys.stderr)
 	if not register:
 		return
 	# 9.3.0 (kit gap 1): register the agent now, so a forgotten agent-add cannot hide it (the Agent-tool hook later merges into this
@@ -2380,7 +2456,7 @@ def brief(job, model="top", board=None, owner=None, register=True, continues=Non
 
 def brief_check(job):
 	"""9.4.0: exit 1 while the brief file still has template placeholders (<...>), so an agent is never started on a half-filled brief."""
-	bpath = os.path.join(REPO, TOOLING.get("briefs_dir", "tools/session-master/briefs"), job + ".md")
+	bpath = os.path.join(REPO, briefs_dir(), job + ".md")
 	if not os.path.exists(bpath):
 		sys.exit(f"no brief {os.path.relpath(bpath, REPO)}: run `master.py brief {job}` first")
 	left = sorted(set(re.findall(r"<[^<>\n]{2,60}>", open(bpath).read())))
@@ -2575,7 +2651,7 @@ _CODE_EXTS = (".java", ".kt", ".scala", ".ts", ".tsx", ".js", ".jsx", ".go", ".r
 def _agent_texts(e):
 	out = []
 	paths = [status_abspath(e.get("status"))]
-	bd = TOOLING.get("briefs_dir", "tools/session-master/briefs")
+	bd = briefs_dir()
 	if bd and e.get("agent"):
 		paths.append(os.path.join(REPO, bd, e["agent"] + ".md"))
 	for p in paths:
@@ -2979,7 +3055,7 @@ BUILTIN_COMMANDS = frozenset((
 	"proc-wait", "after-demo", "after-demo-watch", "after-demo-list", "after-demo-clear", "demo-open", "q-add", "q-list", "q-asked",
 	"q-answer", "q-history", "t-history", "q-reopen", "t-reopen", "ledger-stats", "ledger-import", "t-add", "t-list", "t-status",
 	"t-done", "brief", "brief-check", "keep-list", "close-status", "q-note", "code-agents", "status-all", "archive", "start-load",
-	"handover-age", "agent-hook", "stop-hook", "version", "stats", "platform-check", "caffeine", "plugins", "help"))
+	"handover-age", "agent-hook", "stop-hook", "version", "stats", "platform-check", "caffeine", "plugins", "help", "install", "migrate"))
 _PLUGIN_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _PLUGIN_CMD = re.compile(r"^[a-z][a-z0-9-]*$")
 _PLUGINS = None	# list of plugin records after load_plugins()
@@ -3368,10 +3444,274 @@ def usage_text():
 		load_plugins()
 	except Exception:
 		pass
-	rows = ["python3 -I tools/session-master/master.py %s%s   # %s (plugin %s)" % (n, (" " + c["args"]) if c["args"] else "", c["help"] or "-",
+	rows = ["python3 -I session-master-kit/master.py %s%s   # %s (plugin %s)" % (n, (" " + c["args"]) if c["args"] else "", c["help"] or "-",
 	        c["rec"]["name"]) for n, c in sorted(_PLUGIN_CMDS.items())]
 	return __doc__ + (("\nPlugin commands:\n" + "\n".join(rows) + "\n") if rows else "")
 # ==== end plugins ====
+
+# ==== install / migrate (10.0.0) ====
+# The kit installs as ONE folder, <project>/session-master-kit/ (scripts, templates/, plus the project's own plugins/, briefs/ and
+# session-master.json, which an install or upgrade never touches). `migrate` moves an older install (tools/session-master/ or a forked
+# folder) into it and leaves a thin forwarder at every old script path, so hooks, docs and scripts that name the old path keep working.
+FORWARDER_MARK = "SESSION-MASTER-KIT FORWARDER"
+_PROJECT_OWNED = ("plugins", "briefs", "session-master.json")	# in the kit folder, owned by the project: never copied or replaced
+_NOT_PAYLOAD = ("__pycache__", ".DS_Store")
+
+
+def kit_payload(kit_dir=None):
+	"""Relative paths of the kit files in KIT_DIR (scripts, VERSION, templates/...), without the project-owned entries."""
+	kit_dir = kit_dir or KIT_DIR
+	out = []
+	for root, dirs, files in os.walk(kit_dir):
+		rel_root = os.path.relpath(root, kit_dir)
+		if rel_root == ".":
+			dirs[:] = [d for d in dirs if d not in _PROJECT_OWNED and d not in _NOT_PAYLOAD]
+		else:
+			dirs[:] = [d for d in dirs if d not in _NOT_PAYLOAD]
+		for f in files:
+			if f in _NOT_PAYLOAD or f.endswith((".pyc", ".pyo")) or (rel_root == "." and f in _PROJECT_OWNED):
+				continue
+			out.append(os.path.normpath(os.path.join(rel_root, f)))
+	return sorted(out)
+
+
+def _same_file(a, b):
+	try:
+		with open(a, "rb") as fa, open(b, "rb") as fb:
+			return fa.read() == fb.read()
+	except OSError:
+		return False
+
+
+def _atomic_write(path, data, mode=None):
+	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+	tmp = path + ".tmp-%d" % os.getpid()
+	with open(tmp, "wb") as f:
+		f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+	if mode is not None:
+		os.chmod(tmp, mode)
+	os.replace(tmp, path)
+
+
+def install_kit(target, dry=False):
+	"""Install or upgrade the kit into TARGET/session-master-kit/ from this folder. Kit files are copied (changed ones replaced
+	atomically); plugins/, briefs/ and session-master.json of the target are never touched. Exit code 0, 2 on a usage error."""
+	target = os.path.abspath(os.path.expanduser(target))
+	if not os.path.isdir(target):
+		print("install: no such project folder: " + target, file=sys.stderr)
+		return 2
+	dest = os.path.join(target, KIT_FOLDER)
+	if os.path.normcase(os.path.abspath(dest)) == os.path.normcase(KIT_DIR):
+		print("install: %s is this kit folder itself (run install from a kit checkout)" % dest, file=sys.stderr)
+		return 2
+	counts = {"new": 0, "updated": 0, "same": 0}
+	for rel in kit_payload():
+		src, dst = os.path.join(KIT_DIR, rel), os.path.join(dest, rel)
+		if os.path.exists(dst) and _same_file(src, dst):
+			counts["same"] += 1
+			continue
+		kind = "updated" if os.path.exists(dst) else "new"
+		counts[kind] += 1
+		print("%s %s/%s" % ("would copy" if dry else kind, KIT_FOLDER, rel.replace(os.sep, "/")))
+		if not dry:
+			with open(src, "rb") as f:
+				_atomic_write(dst, f.read(), os.stat(src).st_mode & 0o777)
+	print("install%s: %s -> %s (%d new, %d updated, %d unchanged; plugins/, briefs/, session-master.json kept)" % (
+		" --dry-run" if dry else "", KIT_DIR, dest, counts["new"], counts["updated"], counts["same"]))
+	old = [d for d in ("tools/session-master",) if os.path.isfile(os.path.join(target, d, "master.py"))
+	       and not is_forwarder(os.path.join(target, d, "master.py"))]
+	if old:
+		print("OLDER INSTALL found: %s/ -> python3 -I %s/master.py migrate   (plugins, briefs, config move; forwarders at the old paths)"
+		      % (old[0], KIT_FOLDER))
+	print("hooks: merge settings.hooks.example.json of the kit into %s/.claude/settings.json (paths $CLAUDE_PROJECT_DIR/%s/...)"
+	      % (target, KIT_FOLDER))
+	return 0
+
+
+def _read_text(path):
+	try:
+		with open(path, encoding="utf-8", errors="replace") as f:
+			return f.read()
+	except OSError:
+		return ""
+
+
+def is_forwarder(path):
+	"""True when PATH is a forwarder written by migrate (the mark is in its first two lines)."""
+	return FORWARDER_MARK in "\n".join(_read_text(path).split("\n")[:3])
+
+
+def forwarder_text(name, rel_target):
+	"""Source of a forwarder at an old path; REL_TARGET = new file relative to the forwarder's folder (forward slashes)."""
+	if name.endswith(".sh"):
+		return ("#!/bin/sh\n# %s (session-master-kit 10.0.0 `master.py migrate`): %s moved to %s.\n"
+		        "# Runs that file with the same arguments; remove it when nothing calls this path any more.\n"
+		        "exec \"$(dirname \"$0\")/%s\" \"$@\"\n" % (FORWARDER_MARK, name, KIT_FOLDER + "/" + name, rel_target))
+	return ('#!/usr/bin/env python3\n'
+	        '"""%s (session-master-kit 10.0.0 `master.py migrate`): %s moved to %s.\n'
+	        'Run: runs that file with the same arguments, stdin, stdout and exit code. Imported: loads that file\'s names.\n'
+	        'Remove it when nothing calls this path any more."""\n'
+	        'import os, runpy, sys\n'
+	        '_T = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), %r))\n'
+	        'if __name__ == "__main__":\n'
+	        '\tsys.argv[0] = _T\n'
+	        '\trunpy.run_path(_T, run_name="__main__")\n'
+	        'else:\n'
+	        '\tglobals().update({k: v for k, v in runpy.run_path(_T, run_name=__name__).items() if not k.startswith("__")})\n'
+	        % (FORWARDER_MARK, name, KIT_FOLDER + "/" + name, rel_target))
+
+
+def _settings_files():
+	return [os.path.join(PROJECT, ".claude", n) for n in ("settings.json", "settings.local.json")]
+
+
+def migrate(src=None, update_settings=False, dry=False):
+	"""Move an older install (default tools/session-master/; --from DIR for a forked folder such as tools/master/) into this kit
+	folder: plugins/ and briefs/ files, session-master.json (+ .claude/session-master.json) merged into session-master-kit/
+	session-master.json, kit scripts at the old paths replaced by forwarders, every replaced file backed up under the state dir.
+	Files of the old folder that are not kit files stay where they are. Exit 0 = done (or nothing to do), 2 = usage error."""
+	if os.path.basename(KIT_DIR) != KIT_FOLDER:
+		print("migrate: run it with the installed %s/master.py (this one is in %s)" % (KIT_FOLDER, KIT_DIR), file=sys.stderr)
+		return 2
+	srcs = [src] if src else [d for d in ("tools/session-master",) if os.path.isdir(os.path.join(PROJECT, d))]
+	if not srcs:
+		print("migrate: no older install found (tools/session-master/); --from DIR names another folder")
+		return 0
+	rel_src = os.path.relpath(os.path.join(PROJECT, srcs[0]), PROJECT).replace(os.sep, "/").rstrip("/")
+	old = os.path.join(PROJECT, rel_src)
+	if not os.path.isdir(old) or os.path.normcase(os.path.abspath(old)) == os.path.normcase(KIT_DIR):
+		print("migrate: not a folder (or this kit folder): " + rel_src, file=sys.stderr)
+		return 2
+	stamp = time.strftime("%Y%m%d-%H%M%S")
+	bak = os.path.join(STATE, "migrate-backup", stamp)
+	acts = []	# (verb, detail) lines
+
+	def backup(path):
+		if dry or not os.path.exists(path):
+			return
+		dst = os.path.join(bak, os.path.relpath(path, PROJECT))
+		os.makedirs(os.path.dirname(dst), exist_ok=True)
+		shutil.copy2(path, dst)
+
+	def move_tree(name):
+		s, d = os.path.join(old, name), os.path.join(KIT_DIR, name)
+		if not os.path.isdir(s):
+			return
+		for root, dirs, files in os.walk(s):
+			dirs[:] = [x for x in dirs if x not in _NOT_PAYLOAD]
+			for f in files:
+				if f in _NOT_PAYLOAD or f.endswith((".pyc", ".pyo")):
+					continue
+				a = os.path.join(root, f)
+				b = os.path.join(d, os.path.relpath(a, s))
+				r = os.path.relpath(a, PROJECT).replace(os.sep, "/")
+				if os.path.exists(b) and not _same_file(a, b):
+					acts.append(("KEPT", "%s (a different %s exists; compare by hand)" % (r, os.path.relpath(b, PROJECT).replace(os.sep, "/"))))
+					continue
+				acts.append(("move", "%s -> %s" % (r, os.path.relpath(b, PROJECT).replace(os.sep, "/"))))
+				if not dry:
+					backup(a)
+					os.makedirs(os.path.dirname(b), exist_ok=True)
+					if not os.path.exists(b):
+						shutil.copy2(a, b)
+					os.remove(a)
+
+	move_tree("plugins")
+	cbd = (CONFIG.get("tooling") or {}).get("briefs_dir") if isinstance(CONFIG.get("tooling"), dict) else None
+	if not cbd or cbd.replace("\\", "/").rstrip("/") == rel_src + "/briefs":	# briefs in the old default place -> kit folder
+		move_tree("briefs")
+	# config: old folder's session-master.json and .claude/session-master.json -> kit folder (kit-folder keys win); paths into the
+	# old folder are rewritten to the kit folder
+	new_cfg_path = os.path.join(KIT_DIR, "session-master.json")
+	merged = {}
+	sources = [p for p in (os.path.join(PROJECT, ".claude", "session-master.json"), os.path.join(old, "session-master.json"), new_cfg_path)
+	           if os.path.isfile(p)]
+	for p in sources:
+		try:
+			with open(p, encoding="utf-8") as f:
+				d = json.load(f)
+			if isinstance(d, dict):
+				merged.update(d)
+		except Exception as ex:
+			acts.append(("KEPT", "%s (not valid JSON: %s; merge by hand)" % (os.path.relpath(p, PROJECT), _oneline(ex))))
+			sources = [x for x in sources if x != p]
+
+	def repath(v):
+		if isinstance(v, str) and (v.replace("\\", "/") == rel_src or v.replace("\\", "/").startswith(rel_src + "/")):
+			return KIT_FOLDER + v.replace("\\", "/")[len(rel_src):]
+		if isinstance(v, list):
+			return [repath(x) for x in v]
+		if isinstance(v, dict):
+			return {k: repath(x) for k, x in v.items()}
+		return v
+	merged = repath(merged)
+	old_cfgs = [p for p in sources if p != new_cfg_path]
+	if old_cfgs:
+		acts.append(("config", "%s -> %s" % (" + ".join(os.path.relpath(p, PROJECT).replace(os.sep, "/") for p in sources),
+		                                      os.path.relpath(new_cfg_path, PROJECT).replace(os.sep, "/"))))
+		if not dry:
+			backup(new_cfg_path)
+			_atomic_write(new_cfg_path, json.dumps(merged, indent=2) + "\n")
+			for p in old_cfgs:
+				backup(p)
+				os.remove(p)
+	# kit scripts at the old path -> forwarders; kit data files (VERSION) at the old path -> removed; other files stay
+	payload = set(kit_payload())
+	for f in sorted(os.listdir(old)):
+		p = os.path.join(old, f)
+		if not os.path.isfile(p):
+			continue
+		r = rel_src + "/" + f
+		if f not in payload:
+			if f != "session-master.json":
+				acts.append(("stays", r + " (not a kit file)"))
+			continue
+		if is_forwarder(p):
+			acts.append(("same", r + " (already a forwarder)"))
+			continue
+		if f.endswith((".py", ".sh")):
+			rel_t = os.path.relpath(os.path.join(KIT_DIR, f), old).replace(os.sep, "/")
+			acts.append(("forward", "%s -> %s/%s" % (r, KIT_FOLDER, f)))
+			if not dry:
+				backup(p)
+				_atomic_write(p, forwarder_text(f, rel_t), os.stat(p).st_mode & 0o777)
+		else:
+			acts.append(("remove", r + " (kit file, now in %s/)" % KIT_FOLDER))
+			if not dry:
+				backup(p)
+				os.remove(p)
+	# hook commands that name the old folder
+	pat = re.compile(re.escape(rel_src) + r"/([A-Za-z0-9_.-]+)")
+	for sp in _settings_files():
+		txt = _read_text(sp)
+		hits = [m for m in pat.finditer(txt) if m.group(1) in payload]
+		if not hits:
+			continue
+		names = sorted(set(m.group(1) for m in hits))
+		if update_settings:
+			acts.append(("settings", "%s: %d path(s) %s/{%s} -> %s/" % (os.path.relpath(sp, PROJECT), len(hits), rel_src, ",".join(names), KIT_FOLDER)))
+			if not dry:
+				new = pat.sub(lambda m: (KIT_FOLDER + "/" + m.group(1)) if m.group(1) in payload else m.group(0), txt)
+				try:
+					json.loads(new)
+				except Exception as ex:
+					acts.append(("KEPT", "%s (result would not be valid JSON: %s)" % (os.path.relpath(sp, PROJECT), _oneline(ex))))
+					continue
+				backup(sp)
+				_atomic_write(sp, new)
+		else:
+			acts.append(("hint", "%s names %d old path(s) (%s): forwarders keep them working; --update-settings rewrites them" %
+			             (os.path.relpath(sp, PROJECT), len(hits), ", ".join(names))))
+	for verb, detail in acts:
+		print("%-8s %s" % (verb, detail))
+	if not acts:
+		print("nothing to migrate in " + rel_src)
+	print("migrate%s: %s -> %s/%s" % (" --dry-run (nothing changed)" if dry else "", rel_src, KIT_FOLDER,
+	                                  ("; backups: " + bak) if not dry and os.path.isdir(bak) else ""))
+	if not dry:
+		print("next: python3 -I %s/master.py plugins --check; then search docs/scripts for %s/ and switch them to %s/" % (KIT_FOLDER, rel_src, KIT_FOLDER))
+	return 0
+# ==== end install / migrate ====
 
 # ==== short usage errors (9.8.0) ====
 def _has_int(v):
@@ -3441,6 +3781,21 @@ def main():
 	if not args:
 		sys.exit(usage_text())
 	cmd = args[0]
+	if cmd == "install":	# 10.0.0: install PROJECT [--dry-run]
+		rest = [a for a in args[1:] if a != "--dry-run"]
+		if len(rest) != 1 or rest[0].startswith("-"):
+			sys.stderr.write("usage: master.py install PROJECT [--dry-run]\n  missing or wrong: PROJECT (the project folder)\n")
+			sys.exit(2)
+		sys.exit(install_kit(rest[0], dry="--dry-run" in args))
+	if cmd == "migrate":	# 10.0.0: migrate [--from DIR] [--update-settings] [--dry-run]
+		rest = [a for a in args[1:] if a not in ("--dry-run", "--update-settings")]
+		src = None
+		if rest[:1] == ["--from"] and len(rest) == 2:
+			src = rest[1]
+		elif rest:
+			sys.stderr.write("usage: master.py migrate [--from DIR] [--update-settings] [--dry-run]\n  missing or wrong: %s\n" % " ".join(rest))
+			sys.exit(2)
+		sys.exit(migrate(src, update_settings="--update-settings" in args, dry="--dry-run" in args))
 	if cmd == "plugins":	# 9.10.0: plugins [--check]
 		sys.exit(plugins_cmd("--check" in args[1:]))
 	if cmd not in ("hook", "agent-hook", "stop-hook"):
@@ -3469,7 +3824,7 @@ def main():
 		print(lock_label(lock))
 		if not lock.get("name"):
 			print("-> SendMessage the ListAgents row with the most recent 'started' (youngest): "
-			      "'no master lock: you are elected (youngest), run tools/session-master/master.py claim <your name>'")
+			      + msg("elected"))
 			sys.exit(3)
 	elif cmd == "post" and len(args) >= 4 and args[1] == "--from":
 		if args[3].startswith("-"):	# 9.3.0: an unknown flag is a usage error, not the post text
