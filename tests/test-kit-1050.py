@@ -291,6 +291,9 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("Token Usage (Last 24h)", dash_html.stdout)
 		self.assertIn("smk-chart-fresh", dash_html.stdout)
 		self.assertIn("smk_panel_order", dash_html.stdout)
+		self.assertIn("smk_hidden_panels", dash_html.stdout)
+		self.assertIn("smk-panels-btn", dash_html.stdout)
+		self.assertIn("panel-close", dash_html.stdout)
 		self.assertIn('data-panel-id="chart-24h" draggable="true"', dash_html.stdout)
 
 	def test_t_done_auto_size(self):

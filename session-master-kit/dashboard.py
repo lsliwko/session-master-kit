@@ -1000,7 +1000,7 @@ def render_html(snap, auto_refresh=True):
   h1 {{ font-size:16px; margin:0 0 12px; display:flex; justify-content:space-between; align-items:center; }}
   h2 {{ font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:0 0 8px; }}
   .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:12px; }}
-  .card {{ background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px; }}
+  .card {{ background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px; position:relative; }}
   .kpi {{ font-size:22px; font-weight:600; }}
   .muted {{ color:var(--muted); }}
   .meter {{ height:10px; background:#222736; border-radius:5px; overflow:hidden; margin:6px 0; }}
@@ -1067,13 +1067,22 @@ def render_html(snap, auto_refresh=True):
   .card[draggable="true"]:hover > h2::before, .card[draggable="true"]:hover .chart-head h2::before {{ color:var(--muted); }}
   .card.dragging {{ opacity:.42; cursor:grabbing; }}
   .card.drag-over {{ border:1px dashed var(--accent); box-shadow:0 0 0 2px rgba(88,166,255,.18); }}
-  .hdr-right {{ display:inline-flex; align-items:center; gap:8px; }}
+  .hdr-right {{ display:inline-flex; align-items:center; gap:8px; position:relative; }}
   .reset-btn {{ background:#222736; color:var(--muted); border:1px solid var(--border); border-radius:4px; padding:2px 7px; font-size:11px; cursor:pointer; }}
   .reset-btn:hover {{ color:var(--fg); border-color:var(--accent); }}
+  .panels-menu {{ position:absolute; top:28px; left:0; min-width:220px; background:var(--card); border:1px solid var(--border); border-radius:8px; padding:8px 10px; box-shadow:0 12px 32px rgba(0,0,0,.6); z-index:900; display:none; }}
+  .panels-menu.open {{ display:block; }}
+  .panels-menu-title {{ font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin-bottom:6px; display:flex; justify-content:space-between; align-items:center; }}
+  .panels-menu label {{ display:flex; align-items:center; gap:7px; padding:3px 2px; font-size:12px; cursor:pointer; color:var(--fg); }}
+  .panels-menu label:hover {{ color:var(--accent); }}
+  .panel-close {{ position:absolute; top:8px; right:8px; background:transparent; color:var(--muted); border:1px solid transparent; border-radius:4px; width:20px; height:20px; line-height:16px; text-align:center; font-size:14px; cursor:pointer; padding:0; }}
+  .panel-close:hover {{ color:var(--fg); background:#222736; border-color:var(--border); }}
+  .card[data-panel-id] > h2, .card[data-panel-id] .chart-head {{ padding-right:24px; }}
+  .card.panel-hidden {{ display:none; }}
 </style>
 </head>
 <body>
-<h1><span>Session Master — {e(snap['project'])}</span><span class="hdr-right"><button type="button" id="smk-reset-layout" class="reset-btn" title="Reset panel order to default">Reset layout</button><span id="smk-refresh-badge" class="badge">kit {e(snap['kit_version'])} · auto-refresh 5s · {e(snap['generated_at'])}</span></span></h1>
+<h1><span>Session Master — {e(snap['project'])}</span><span class="hdr-right"><button type="button" id="smk-panels-btn" class="reset-btn" aria-expanded="false" aria-controls="smk-panels-menu">Panels ▾</button><div id="smk-panels-menu" class="panels-menu" role="menu"></div><button type="button" id="smk-reset-layout" class="reset-btn" title="Reset panel order and visibility to default">Reset layout</button><span id="smk-refresh-badge" class="badge">kit {e(snap['kit_version'])} · auto-refresh 5s · {e(snap['generated_at'])}</span></span></h1>
 <div class="grid" id="smk-grid">
   <div class="card" data-panel-id="context" draggable="true">
     <h2>Context Window ({e(ctx['provider'] or 'n/a')} · {e(ctx['model'] or 'n/a')})</h2>
@@ -1154,6 +1163,7 @@ def render_html(snap, auto_refresh=True):
   const badgeEl = document.getElementById('smk-refresh-badge');
   const origBadge = badgeEl ? badgeEl.textContent : '';
   let modalOpen = false;
+  let panelsMenuOpen = false;
   let draggingCard = null;
   let refreshTimer = null;
 
@@ -1185,7 +1195,7 @@ def render_html(snap, auto_refresh=True):
   function startRefresh() {{
     if (!data.auto_refresh || refreshTimer) return;
     refreshTimer = setInterval(function() {{
-      if (!modalOpen && !draggingCard) window.location.reload();
+      if (!modalOpen && !draggingCard && !panelsMenuOpen) window.location.reload();
     }}, (data.refresh_seconds || 5) * 1000);
   }}
 
@@ -1316,13 +1326,97 @@ def render_html(snap, auto_refresh=True):
 
   // Drag-and-drop panel reordering persisted in cookie `smk_panel_order`
   const COOKIE_NAME = 'smk_panel_order';
+  const HIDDEN_COOKIE = 'smk_hidden_panels';
   const grid = document.getElementById('smk-grid');
+  const panelsBtn = document.getElementById('smk-panels-btn');
+  const panelsMenu = document.getElementById('smk-panels-menu');
   function readCookie(name) {{
     const m = document.cookie.match(new RegExp('(?:^|; )' + name.replace(/[.$?*|{{}}()[\]\\/+^]/g, '\\$&') + '=([^;]*)'));
     return m ? decodeURIComponent(m[1]) : '';
   }}
   function writeCookie(name, val, maxAgeSec) {{
     document.cookie = name + '=' + encodeURIComponent(val) + '; path=/; max-age=' + maxAgeSec + '; SameSite=Lax';
+  }}
+  function readHiddenSet() {{
+    const raw = readCookie(HIDDEN_COOKIE);
+    return new Set(raw ? raw.split(',').filter(Boolean) : []);
+  }}
+  function saveHiddenSet(set) {{
+    writeCookie(HIDDEN_COOKIE, Array.from(set).join(','), 31536000);
+  }}
+  function panelLabel(card) {{
+    const h = card.querySelector('h2');
+    if (!h) return card.dataset.panelId || 'Panel';
+    const clone = h.cloneNode(true);
+    clone.querySelectorAll('span.muted').forEach(function(s) {{ s.remove(); }});
+    return (clone.textContent || card.dataset.panelId || 'Panel').trim();
+  }}
+  function applyHiddenPanels(hiddenSet) {{
+    if (!grid) return;
+    Array.from(grid.querySelectorAll(':scope > .card[data-panel-id]')).forEach(function(card) {{
+      const hide = hiddenSet.has(card.dataset.panelId);
+      card.classList.toggle('panel-hidden', hide);
+    }});
+    if (panelsBtn) {{
+      panelsBtn.textContent = hiddenSet.size ? ('Panels (' + hiddenSet.size + ' hidden) ▾') : 'Panels ▾';
+    }}
+  }}
+  function renderPanelsMenu() {{
+    if (!grid || !panelsMenu) return;
+    const hiddenSet = readHiddenSet();
+    const cards = Array.from(grid.querySelectorAll(':scope > .card[data-panel-id]'));
+    let html = '<div class="panels-menu-title"><span>Visible panels</span><button type="button" class="reset-btn" id="smk-show-all-panels">Show all</button></div>';
+    cards.forEach(function(card) {{
+      const id = card.dataset.panelId;
+      const checked = hiddenSet.has(id) ? '' : ' checked';
+      html += '<label><input type="checkbox" data-toggle-panel="' + esc(id) + '"' + checked + '><span>' + esc(panelLabel(card)) + '</span></label>';
+    }});
+    panelsMenu.innerHTML = html;
+    const showAllBtn = document.getElementById('smk-show-all-panels');
+    if (showAllBtn) {{
+      showAllBtn.addEventListener('click', function() {{
+        const empty = new Set();
+        saveHiddenSet(empty);
+        applyHiddenPanels(empty);
+        renderPanelsMenu();
+      }});
+    }}
+    panelsMenu.querySelectorAll('input[data-toggle-panel]').forEach(function(cb) {{
+      cb.addEventListener('change', function() {{
+        const hs = readHiddenSet();
+        if (cb.checked) hs.delete(cb.dataset.togglePanel);
+        else hs.add(cb.dataset.togglePanel);
+        saveHiddenSet(hs);
+        applyHiddenPanels(hs);
+      }});
+    }});
+  }}
+  function setPanelsMenuOpen(open) {{
+    panelsMenuOpen = !!open;
+    if (panelsMenu) panelsMenu.classList.toggle('open', panelsMenuOpen);
+    if (panelsBtn) panelsBtn.setAttribute('aria-expanded', panelsMenuOpen ? 'true' : 'false');
+    if (panelsMenuOpen) renderPanelsMenu();
+  }}
+  function attachCloseButtons() {{
+    if (!grid) return;
+    Array.from(grid.querySelectorAll(':scope > .card[data-panel-id]')).forEach(function(card) {{
+      if (card.querySelector(':scope > .panel-close')) return;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'panel-close';
+      btn.title = 'Hide panel';
+      btn.setAttribute('aria-label', 'Hide ' + panelLabel(card));
+      btn.innerHTML = '&times;';
+      btn.addEventListener('click', function(ev) {{
+        ev.stopPropagation();
+        const hs = readHiddenSet();
+        hs.add(card.dataset.panelId);
+        saveHiddenSet(hs);
+        applyHiddenPanels(hs);
+        if (panelsMenuOpen) renderPanelsMenu();
+      }});
+      card.appendChild(btn);
+    }});
   }}
   function savePanelOrder() {{
     if (!grid) return;
@@ -1344,6 +1438,8 @@ def render_html(snap, auto_refresh=True):
   }}
   if (grid) {{
     restorePanelOrder();
+    attachCloseButtons();
+    applyHiddenPanels(readHiddenSet());
     grid.addEventListener('dragstart', function(ev) {{
       const card = ev.target.closest(':scope > .card[data-panel-id]');
       if (!card) return;
@@ -1386,10 +1482,25 @@ def render_html(snap, auto_refresh=True):
       draggingCard = null;
     }});
   }}
+  if (panelsBtn) {{
+    panelsBtn.addEventListener('click', function(ev) {{
+      ev.stopPropagation();
+      setPanelsMenuOpen(!panelsMenuOpen);
+    }});
+  }}
+  document.addEventListener('click', function(ev) {{
+    if (panelsMenuOpen && panelsMenu && !panelsMenu.contains(ev.target) && ev.target !== panelsBtn) {{
+      setPanelsMenuOpen(false);
+    }}
+  }});
+  document.addEventListener('keydown', function(ev) {{
+    if (ev.key === 'Escape' && panelsMenuOpen) setPanelsMenuOpen(false);
+  }});
   const resetBtn = document.getElementById('smk-reset-layout');
   if (resetBtn) {{
     resetBtn.addEventListener('click', function() {{
       writeCookie(COOKIE_NAME, '', 0);
+      writeCookie(HIDDEN_COOKIE, '', 0);
       window.location.reload();
     }});
   }}
