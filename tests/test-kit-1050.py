@@ -229,6 +229,24 @@ class TestV1050Enhancements(unittest.TestCase):
 		r_q = self.run_kit("master.py", "q-add", "--title", "Auth mode", "--default", "(a) OAuth2", "Choose (a) OAuth2 or (b) Service Account?")
 		self.assertEqual(r_q.returncode, 0, r_q.stderr)
 
+		# Record a subagent row in session-stats.jsonl to verify Context Window displays subagent meters
+		stats_file = os.path.join(self.state, "session-stats.jsonl")
+		os.makedirs(self.state, exist_ok=True)
+		with open(stats_file, "a", encoding="utf-8") as sf:
+			sf.write(json.dumps({
+				"file": "subagents/gdrive-worker.jsonl",
+				"provider": "gemini",
+				"kind": "agent:gdrive-worker:flash",
+				"model": "gemini-2.5-flash",
+				"start": "2026-12-11T09:00",
+				"requests": 8,
+				"total_in": 95000,
+				"fresh": 30000,
+				"cache_read": 65000,
+				"last_context": 88000,
+				"peak_context": 92000,
+			}) + "\n")
+
 		dash_json = self.run_kit("master.py", "dashboard", "--json")
 		self.assertEqual(dash_json.returncode, 0, dash_json.stderr)
 		snap = json.loads(dash_json.stdout)
@@ -240,12 +258,16 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertGreaterEqual(len(td["history"]), 2)
 		self.assertEqual(len(snap["questions_detail"]), 1)
 		self.assertEqual(snap["questions_detail"][0]["title"], "Auth mode")
+		sub_ctxs = snap["context"]["subagents"]
+		self.assertTrue(any("gdrive-worker" in s["name"] and s["last_tokens"] == 88000 for s in sub_ctxs), sub_ctxs)
 
 		dash_html = self.run_kit("master.py", "dashboard", "--once")
 		self.assertEqual(dash_html.returncode, 0, dash_html.stderr)
 		self.assertIn("data-kind='task'", dash_html.stdout)
 		self.assertIn("data-kind='question'", dash_html.stdout)
 		self.assertIn("gdrive-agent", dash_html.stdout)
+		self.assertIn("gdrive-worker", dash_html.stdout)
+		self.assertIn("Subagents (", dash_html.stdout)
 
 	def test_t_done_auto_size(self):
 		subprocess.run(["git", "-C", self.proj, "init", "-q"], check=True)

@@ -383,6 +383,77 @@ def collect_snapshot():
 
 	mc = M.CONFIG.get("main_context") if isinstance(M.CONFIG.get("main_context"), dict) else {}
 	lim = P.resolve_provider_limits(mc, defaults={"soft": 200000, "hard": 300000})
+
+	cc = M.CONFIG.get("context_cap") if isinstance(M.CONFIG.get("context_cap"), dict) else {}
+	def _subagent_cap(prov_name):
+		base_cap = int(cc.get("tokens") or 150000)
+		bp_cfg = cc.get("by_provider") if isinstance(cc.get("by_provider"), dict) else {}
+		p_cfg = bp_cfg.get(prov_name) if isinstance(bp_cfg.get(prov_name), dict) else {}
+		return int(p_cfg.get("tokens") or base_cap)
+
+	# Build per-subagent context window entries from session-stats.jsonl + active procs
+	proc_agents = {p["name"]: p for p in procs if p.get("kind") == "agent" and p.get("name")}
+	subagents_by_key = {}
+	for r in stats_rows:
+		kind = r.get("kind") or "session"
+		if kind == "session":
+			continue
+		prov = r.get("provider") or "claude"
+		cap = _subagent_cap(prov)
+		last_c = int(r.get("last_context") or r.get("peak_context") or 0)
+		peak_c = int(r.get("peak_context") or last_c)
+		raw_name = kind[6:] if kind.startswith("agent:") else kind
+		raw_name = raw_name.strip(":") or os.path.splitext(os.path.basename(r.get("file") or "agent"))[0]
+		key = r.get("file") or f"{raw_name}:{r.get('start') or ''}"
+		matched_state = "RECORDED"
+		for pname, pinfo in proc_agents.items():
+			if pname == raw_name or pname in (r.get("file") or "") or pname in raw_name:
+				matched_state = pinfo.get("state") or "RUNNING"
+				break
+		subagents_by_key[key] = {
+			"name": raw_name[:48],
+			"provider": prov,
+			"model": r.get("model") or "",
+			"last_tokens": last_c,
+			"peak_tokens": peak_c,
+			"soft": int(cap * 0.75),
+			"cap": cap,
+			"pct": min(100, int(last_c * 100 / max(cap, 1))),
+			"requests": int(r.get("requests") or 0),
+			"start": r.get("start") or "",
+			"state": matched_state,
+		}
+
+	# Also surface any live RUNNING registered subagents whose transcripts aren't recorded yet
+	recorded_names = {s["name"] for s in subagents_by_key.values()}
+	for pname, pinfo in proc_agents.items():
+		if pinfo.get("state") == "RUNNING" and not any(pname in rn or rn in pname for rn in recorded_names):
+			prov = latest_prov or (lock.get("provider") or "claude")
+			cap = _subagent_cap(prov)
+			subagents_by_key["proc:" + pname] = {
+				"name": pname[:48],
+				"provider": prov,
+				"model": "",
+				"last_tokens": 0,
+				"peak_tokens": 0,
+				"soft": int(cap * 0.75),
+				"cap": cap,
+				"pct": 0,
+				"requests": 0,
+				"start": "",
+				"state": "RUNNING",
+			}
+
+	subagent_contexts = sorted(
+		subagents_by_key.values(),
+		key=lambda s: (0 if s["state"] == "RUNNING" else 1, s["start"] or "", s["last_tokens"]),
+		reverse=False,
+	)
+	# Running first, then newest start descending
+	running_sub = [s for s in subagent_contexts if s["state"] == "RUNNING"]
+	other_sub = sorted([s for s in subagent_contexts if s["state"] != "RUNNING"], key=lambda s: (s["start"] or "", s["last_tokens"]), reverse=True)
+	subagent_contexts = (running_sub + other_sub)[:16]
+
 	file_locks = M.read_file_locks(prune=True) if hasattr(M, "read_file_locks") else {}
 	usage_reports = _collect_window_breakdowns(stats_rows)
 
@@ -404,6 +475,7 @@ def collect_snapshot():
 			"hard": int(lim.get("hard", 300000)),
 			"model": latest_model,
 			"provider": latest_prov,
+			"subagents": subagent_contexts,
 		},
 		"totals": {
 			"transcripts": len(stats_rows),
@@ -568,6 +640,33 @@ def render_html(snap, auto_refresh=True):
 		for k, v in snap["by_activity"]
 	) or "<p class='muted'>No activity stats recorded yet.</p>"
 
+	sub_ctxs = ctx.get("subagents") or []
+	if sub_ctxs:
+		sub_rows = []
+		for sc in sub_ctxs:
+			sc_pct = min(100, max(0, int(sc.get("pct") or 0)))
+			sc_cap = int(sc.get("cap") or 150000)
+			sc_soft = int(sc.get("soft") or int(sc_cap * 0.75))
+			sc_last = int(sc.get("last_tokens") or 0)
+			sc_peak = int(sc.get("peak_tokens") or sc_last)
+			sc_cls = "danger" if sc_last >= sc_cap else ("warn" if sc_last >= sc_soft else "ok")
+			sc_st = (sc.get("state") or "RECORDED").upper()
+			sc_pill = "in_progress" if sc_st == "RUNNING" else "idle"
+			sc_meta = " · ".join(x for x in (sc.get("provider"), sc.get("model")) if x)
+			peak_note = f" (peak {_fmt_k(sc_peak)})" if sc_peak > sc_last else ""
+			sub_rows.append(
+				f"<div class='subctx-row'>"
+				f"<div class='subctx-head'><span><b>{e(sc.get('name') or 'agent')}</b>"
+				f"{' <span class=\"muted\">' + e(sc_meta) + '</span>' if sc_meta else ''}</span>"
+				f"<span><span class='muted'>{_fmt_k(sc_last)} / {_fmt_k(sc_cap)}{peak_note}</span> "
+				f"<span class='pill pill-{sc_pill}'>{e(sc_st)}</span></span></div>"
+				f"<div class='meter meter-sm'><div class='{sc_cls}' style='width:{max(2, sc_pct) if sc_last else 0}%'></div></div>"
+				f"</div>"
+			)
+		subctx_html = f"<div class='subctx-wrap'><div class='subctx-title muted'>Subagents ({len(sub_ctxs)})</div>{''.join(sub_rows)}</div>"
+	else:
+		subctx_html = "<div class='subctx-wrap muted' style='font-size:11px'>Subagents: none active or recorded yet</div>"
+
 	task_html = _render_task_cards(snap.get("tasks_detail") or [], snap["open_tasks"], e)
 	q_html = _render_question_cards(snap.get("questions_detail") or [], snap["open_questions"], e)
 	embedded_data = _safe_json_for_script({
@@ -616,7 +715,12 @@ def render_html(snap, auto_refresh=True):
   .kpi {{ font-size:22px; font-weight:600; }}
   .muted {{ color:var(--muted); }}
   .meter {{ height:10px; background:#222736; border-radius:5px; overflow:hidden; margin:6px 0; }}
+  .meter-sm {{ height:6px; margin:3px 0 0; }}
   .meter > div {{ height:100%; }}
+  .subctx-wrap {{ margin-top:10px; padding-top:8px; border-top:1px solid var(--border); }}
+  .subctx-title {{ font-size:11px; text-transform:uppercase; letter-spacing:.04em; margin-bottom:4px; }}
+  .subctx-row {{ padding:4px 0; }}
+  .subctx-head {{ display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:11px; }}
   .meter .ok {{ background:var(--ok); }} .meter .warn {{ background:var(--warn); }} .meter .danger {{ background:var(--danger); }} .meter .accent {{ background:var(--accent); }} .meter .idle {{ background:#484f58; }}
   .card-wide {{ grid-column:span 2; }}
   @media (max-width:720px) {{ .card-wide {{ grid-column:span 1; }} }}
@@ -668,6 +772,7 @@ def render_html(snap, auto_refresh=True):
     <div class="kpi">{_fmt_k(ctx['last_tokens'])} <span class="muted" style="font-size:12px">/ {_fmt_k(ctx['hard'])} hard</span></div>
     <div class="meter"><div class="{bar_cls}" style="width:{pct}%"></div></div>
     <div class="muted">Soft {_fmt_k(ctx['soft'])} · Hard {_fmt_k(ctx['hard'])} · Master: {e(m['name'])} ({'ALIVE' if m['alive'] else 'idle'})</div>
+    {subctx_html}
   </div>
   <div class="card">
     <h2>Efficiency &amp; Spend</h2>
