@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 REPO_ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -247,8 +248,10 @@ class TestV1050Enhancements(unittest.TestCase):
 				"provider": "gemini",
 				"kind": "agent:gdrive-worker:flash",
 				"model": "gemini-2.5-flash",
-				"start": "2026-12-11T09:00",
+				"start": time.strftime("%Y-%m-%dT%H:%M", time.gmtime()),
 				"requests": 8,
+				"input": 22000,
+				"output": 8000,
 				"total_in": 95000,
 				"fresh": 30000,
 				"cache_read": 65000,
@@ -283,6 +286,10 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("gdrive-agent", dash_html.stdout)
 		self.assertIn("gdrive-worker", dash_html.stdout)
 		self.assertIn("Subagents (", dash_html.stdout)
+		self.assertEqual(len(snap["hourly_tokens_24h"]), 24)
+		self.assertGreater(sum(b["input"] + b["output"] for b in snap["hourly_tokens_24h"]), 0)
+		self.assertIn("Token Usage (Last 24h)", dash_html.stdout)
+		self.assertIn("smk-chart-fresh", dash_html.stdout)
 
 	def test_t_done_auto_size(self):
 		subprocess.run(["git", "-C", self.proj, "init", "-q"], check=True)

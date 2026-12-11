@@ -388,6 +388,220 @@ def _collect_window_breakdowns(stats_rows):
 	}
 
 
+_HOURLY_CACHE = {"ts": 0.0, "data": None}
+
+
+def _iso_to_utc_epoch(s):
+	if not s:
+		return None
+	raw = str(s).strip()
+	import calendar
+	for fmt, n in (("%Y-%m-%dT%H:%M:%S", 19), ("%Y-%m-%d %H:%M:%S", 19), ("%Y-%m-%dT%H:%M", 16), ("%Y-%m-%d %H:%M", 16)):
+		if len(raw) >= n:
+			try:
+				return float(calendar.timegm(time.strptime(raw[:n], fmt)))
+			except ValueError:
+				pass
+	return None
+
+
+def _collect_hourly_tokens_24h(stats_rows, now=None):
+	"""Return 24 hourly token buckets (input, cache_creation, output, cache_read, requests) over the last 24h."""
+	now_ts = time.time() if now is None else float(now)
+	if now is None and _HOURLY_CACHE["data"] is not None and (now_ts - _HOURLY_CACHE["ts"]) < 15.0:
+		return _HOURLY_CACHE["data"]
+
+	end_hour = int(now_ts // 3600) * 3600
+	start_hour = end_hour - 23 * 3600
+	buckets = {}
+	for i in range(24):
+		h = start_hour + i * 3600
+		buckets[h] = {
+			"epoch": h,
+			"hour": time.strftime("%H:00", time.localtime(h)),
+			"iso": time.strftime("%Y-%m-%dT%H:00Z", time.gmtime(h)),
+			"input": 0,
+			"cache_creation": 0,
+			"output": 0,
+			"cache_read": 0,
+			"fresh": 0,
+			"requests": 0,
+		}
+
+	def _add(ts_epoch, inp, cc, out, cr, reqs=1):
+		if ts_epoch is None:
+			return
+		h = int(ts_epoch // 3600) * 3600
+		b = buckets.get(h)
+		if b is None:
+			return
+		inp, cc, out, cr = int(inp or 0), int(cc or 0), int(out or 0), int(cr or 0)
+		b["input"] += inp
+		b["cache_creation"] += cc
+		b["output"] += out
+		b["cache_read"] += cr
+		b["fresh"] += inp + cc + out
+		b["requests"] += int(reqs or 0)
+
+	parsed_paths = set()
+	try:
+		sessions = P.discover_sessions(M.PROJECT)
+	except Exception:
+		sessions = []
+
+	for s in sessions:
+		for path, _kind in s.get("files") or []:
+			try:
+				if os.path.getmtime(path) < start_hour - 3600:
+					continue
+			except OSError:
+				continue
+			parsed_paths.add(os.path.abspath(path))
+			fmt = P.detect_transcript_format(path)
+			try:
+				if fmt in ("antigravity", "gemini-cli", "codex"):
+					parser = {
+						"antigravity": P.parse_antigravity_transcript,
+						"gemini-cli": P.parse_gemini_cli_transcript,
+						"codex": P.parse_codex_transcript,
+					}[fmt]
+					for ev in parser(path):
+						if ev.get("kind") == "request":
+							_add(_iso_to_utc_epoch(ev.get("ts")),
+							     ev.get("input"), ev.get("cache_creation"),
+							     ev.get("output"), ev.get("cache_read"), 1)
+				else:
+					seen = set()
+					with open(path, encoding="utf-8", errors="replace") as f:
+						for line in f:
+							try:
+								r = json.loads(line)
+							except ValueError:
+								continue
+							if not isinstance(r, dict) or r.get("type") != "assistant":
+								continue
+							m = r.get("message") or {}
+							mid = m.get("id")
+							u = m.get("usage")
+							if u and mid not in seen:
+								seen.add(mid)
+								_add(_iso_to_utc_epoch(r.get("timestamp")),
+								     u.get("input_tokens"), u.get("cache_creation_input_tokens"),
+								     u.get("output_tokens"), u.get("cache_read_input_tokens"), 1)
+			except Exception:
+				continue
+
+	# Fallback for stats_rows whose transcript file was not parsed on disk (e.g. synthetic fixtures or moved logs)
+	for r in stats_rows or []:
+		fp = r.get("file") or ""
+		if fp and os.path.abspath(fp) in parsed_paths:
+			continue
+		if fp and os.path.abspath(os.path.join(M.PROJECT, fp)) in parsed_paths:
+			continue
+		st_ep = _iso_to_utc_epoch(r.get("start"))
+		if st_ep is None and r.get("start"):
+			try:
+				st_ep = float(M._utc_epoch(r.get("start")))
+			except Exception:
+				st_ep = None
+		if st_ep is not None and st_ep >= start_hour:
+			r_in = r.get("input")
+			r_cc = r.get("cache_creation")
+			r_out = r.get("output")
+			if r_in is None and r_cc is None and r_out is None and r.get("fresh"):
+				r_in = r.get("fresh")
+			_add(st_ep, r_in, r_cc, r_out, r.get("cache_read"), r.get("requests") or 1)
+
+	result = [buckets[start_hour + i * 3600] for i in range(24)]
+	if now is None:
+		_HOURLY_CACHE["ts"] = now_ts
+		_HOURLY_CACHE["data"] = result
+	return result
+
+
+def _render_token_chart_24h(buckets, e):
+	"""Render a zero-dependency dark-theme SVG stacked bar chart for the last 24h (Fresh In/Out vs All + Cache Read)."""
+	if not buckets:
+		return "<p class='muted'>No token usage in the last 24h</p>"
+	tot_in = sum(b.get("input") or 0 for b in buckets)
+	tot_cc = sum(b.get("cache_creation") or 0 for b in buckets)
+	tot_out = sum(b.get("output") or 0 for b in buckets)
+	tot_cr = sum(b.get("cache_read") or 0 for b in buckets)
+	tot_req = sum(b.get("requests") or 0 for b in buckets)
+
+	def _build_svg(include_cache):
+		w, h = 720, 172
+		pad_l, pad_r, pad_t, pad_b = 46, 12, 12, 26
+		plot_w = w - pad_l - pad_r
+		plot_h = h - pad_t - pad_b
+		vals = [
+			(b.get("input") or 0) + (b.get("cache_creation") or 0) + (b.get("output") or 0) + ((b.get("cache_read") or 0) if include_cache else 0)
+			for b in buckets
+		]
+		ymax = max(vals) if any(vals) else 1000
+		# Gridlines at 0%, 50%, 100%
+		grid = []
+		for frac in (0.0, 0.5, 1.0):
+			y = pad_t + plot_h * (1.0 - frac)
+			yv = int(round(ymax * frac))
+			grid.append(f"<line x1='{pad_l}' y1='{y:.1f}' x2='{w - pad_r}' y2='{y:.1f}' stroke='#2b313f' stroke-dasharray='2,3'/>")
+			grid.append(f"<text x='{pad_l - 6}' y='{y + 3:.1f}' text-anchor='end' fill='#8b949e' font-size='10'>{e(_fmt_k(yv))}</text>")
+		slot_w = plot_w / float(len(buckets))
+		bar_w = max(6.0, slot_w - 6.0)
+		bars = []
+		labels = []
+		for idx, b in enumerate(buckets):
+			x = pad_l + idx * slot_w + (slot_w - bar_w) / 2.0
+			segs = []
+			if include_cache:
+				segs.append(("cache_read", b.get("cache_read") or 0, "#d29922"))
+			segs.append(("input", b.get("input") or 0, "#58a6ff"))
+			segs.append(("cache_creation", b.get("cache_creation") or 0, "#a371f7"))
+			segs.append(("output", b.get("output") or 0, "#3fb950"))
+			tip = (
+				f"{b.get('hour', '')} ({b.get('requests', 0)} reqs)\n"
+				f"Input: {_fmt_k(b.get('input') or 0)} · Cache create: {_fmt_k(b.get('cache_creation') or 0)}\n"
+				f"Output: {_fmt_k(b.get('output') or 0)} · Cache read: {_fmt_k(b.get('cache_read') or 0)}"
+			)
+			cur_y = pad_t + plot_h
+			group_rects = []
+			for _name, val, color in segs:
+				if val <= 0:
+					continue
+				sh = max(1.5, (val / float(ymax)) * plot_h)
+				cur_y -= sh
+				group_rects.append(f"<rect x='{x:.1f}' y='{cur_y:.1f}' width='{bar_w:.1f}' height='{sh:.1f}' fill='{color}' rx='1.5'/>")
+			if not group_rects:
+				group_rects.append(f"<rect x='{x:.1f}' y='{pad_t + plot_h - 1.5:.1f}' width='{bar_w:.1f}' height='1.5' fill='#2b313f'/>")
+			bars.append(f"<g><title>{e(tip)}</title>{''.join(group_rects)}</g>")
+			if idx % 3 == 0 or idx == len(buckets) - 1:
+				lx = x + bar_w / 2.0
+				labels.append(f"<text x='{lx:.1f}' y='{h - 6}' text-anchor='middle' fill='#8b949e' font-size='10'>{e(b.get('hour', ''))}</text>")
+		return (
+			f"<svg viewBox='0 0 {w} {h}' style='width:100%;height:auto;display:block' role='img' aria-label='Token usage last 24 hours'>"
+			f"{''.join(grid)}{''.join(bars)}{''.join(labels)}</svg>"
+		)
+
+	svg_fresh = _build_svg(False)
+	svg_all = _build_svg(True)
+	legend = (
+		"<div class='chart-legend'>"
+		f"<span><i style='background:#58a6ff'></i>Input <b>{_fmt_k(tot_in)}</b></span>"
+		f"<span><i style='background:#3fb950'></i>Output <b>{_fmt_k(tot_out)}</b></span>"
+		f"{f'<span><i style=\"background:#a371f7\"></i>Cache create <b>{_fmt_k(tot_cc)}</b></span>' if tot_cc else ''}"
+		f"<span><i style='background:#d29922'></i>Cache read <b>{_fmt_k(tot_cr)}</b></span>"
+		f"<span class='muted'>{tot_req:,} reqs</span>"
+		"</div>"
+	)
+	return (
+		f"<div class='chart-wrap'>"
+		f"<div id='smk-chart-fresh'>{svg_fresh}</div>"
+		f"<div id='smk-chart-all' style='display:none'>{svg_all}</div>"
+		f"{legend}"
+		f"</div>"
+	)
+
+
 def collect_snapshot():
 	"""Assemble live project snapshot from master.json, procs.json, ledger.jsonl, file-locks.json, and session-stats.jsonl."""
 	_maybe_refresh_stats()
@@ -550,6 +764,7 @@ def collect_snapshot():
 		"by_provider": by_provider,
 		"by_activity": sorted(by_activity.items(), key=lambda kv: -kv[1])[:10],
 		"usage_windows": usage_reports["windows"],
+		"hourly_tokens_24h": _collect_hourly_tokens_24h(stats_rows),
 		"tokens_by_task_group": usage_reports["by_task_group"],
 		"tokens_by_agent": usage_reports["by_agent"],
 		"procs": procs,
@@ -732,6 +947,7 @@ def render_html(snap, auto_refresh=True):
 		subctx_html = "<div class='subctx-wrap muted' style='font-size:11px'>Subagents: none active or recorded yet</div>"
 
 	task_html = _render_task_cards(snap.get("tasks_detail") or [], snap["open_tasks"], e)
+	chart_24h_html = _render_token_chart_24h(snap.get("hourly_tokens_24h") or [], e)
 	recent_done = snap.get("recent_done_tasks") or []
 	if recent_done:
 		done_cards = _render_task_cards(recent_done, [], e)
@@ -840,6 +1056,12 @@ def render_html(snap, auto_refresh=True):
   .bar-row .val {{ width:48px; text-align:right; color:var(--muted); }}
   ul {{ margin:0; padding-left:18px; }}
   .badge {{ padding:2px 6px; border-radius:4px; font-size:11px; background:#222736; }}
+  .chart-head {{ display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px; }}
+  .chart-tabs {{ display:inline-flex; gap:4px; }}
+  .chart-tab {{ background:#222736; color:var(--muted); border:1px solid var(--border); border-radius:6px; padding:2px 8px; font-size:11px; cursor:pointer; }}
+  .chart-tab.active {{ background:#16304d; color:var(--accent); border-color:#2b5a8a; }}
+  .chart-legend {{ display:flex; flex-wrap:wrap; gap:12px; margin-top:6px; font-size:11px; align-items:center; }}
+  .chart-legend i {{ display:inline-block; width:9px; height:9px; border-radius:2px; margin-right:4px; vertical-align:middle; }}
 </style>
 </head>
 <body>
@@ -862,6 +1084,16 @@ def render_html(snap, auto_refresh=True):
   <div class="card">
     <h2>By Provider</h2>
     <table><tr><th>Provider</th><th>Rows</th><th>Fresh</th><th>Total In</th><th>Est USD</th></tr>{prov_rows}</table>
+  </div>
+  <div class="card card-wide">
+    <div class="chart-head">
+      <h2 style="margin:0">Token Usage (Last 24h)</h2>
+      <div class="chart-tabs">
+        <button type="button" class="chart-tab active" data-chart-mode="fresh">Fresh (In / Out)</button>
+        <button type="button" class="chart-tab" data-chart-mode="all">All (+ Cache Read)</button>
+      </div>
+    </div>
+    {chart_24h_html}
   </div>
   <div class="card">
     <h2>Daily / Weekly Tokens by Task Group</h2>
@@ -1053,6 +1285,25 @@ def render_html(snap, auto_refresh=True):
   }});
   closeBtn.addEventListener('click', closeModal);
   modal.addEventListener('click', function(ev) {{ if (ev.target === modal) closeModal(); }});
+  function setChartMode(mode) {{
+    const elF = document.getElementById('smk-chart-fresh');
+    const elA = document.getElementById('smk-chart-all');
+    if (!elF || !elA) return;
+    const isAll = mode === 'all';
+    elF.style.display = isAll ? 'none' : '';
+    elA.style.display = isAll ? '' : 'none';
+    document.querySelectorAll('.chart-tab').forEach(function(btn) {{
+      btn.classList.toggle('active', btn.dataset.chartMode === (isAll ? 'all' : 'fresh'));
+    }});
+    try {{ sessionStorage.setItem('smk_chart_mode', isAll ? 'all' : 'fresh'); }} catch (e) {{}}
+  }}
+  document.querySelectorAll('.chart-tab').forEach(function(btn) {{
+    btn.addEventListener('click', function() {{ setChartMode(btn.dataset.chartMode); }});
+  }});
+  try {{
+    const savedMode = sessionStorage.getItem('smk_chart_mode');
+    if (savedMode) setChartMode(savedMode);
+  }} catch (e) {{}}
   startRefresh();
 }})();
 </script>
