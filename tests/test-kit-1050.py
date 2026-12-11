@@ -215,11 +215,20 @@ class TestV1050Enhancements(unittest.TestCase):
 			df.write(sf.read())
 
 		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
-		r_reg = self.run_kit("master.py", "t-reg", "--title", "Drive Store", "--est", "2h", "--state", "idle", "Add Google Drive connector")
+		r_reg = self.run_kit("master.py", "t-reg", "--title", "Drive Store", "--est", "2h", "--importance", "low", "--state", "idle", "Add Google Drive connector")
 		self.assertEqual(r_reg.returncode, 0, r_reg.stderr)
-		self.assertIn("T1 [IDLE", r_reg.stdout)
+		self.assertIn("LOW", r_reg.stdout)
+		self.assertIn("T1 [LOW", r_reg.stdout)
 
-		# Sub-agent updates estimate & progress
+		r_reg2 = self.run_kit("master.py", "t-reg", "--title", "Critical Fix", "--est", "30m", "--importance", "critical", "--state", "idle", "Fix urgent bug")
+		self.assertEqual(r_reg2.returncode, 0, r_reg2.stderr)
+
+		# Verify --next picks the highest-importance pending task (T2 critical before T1 low)
+		r_next = self.run_kit("master.py", "t-progress", "--next")
+		self.assertEqual(r_next.returncode, 0, r_next.stderr)
+		self.assertIn("T2 [CRITICAL]", r_next.stdout)
+
+		# Sub-agent updates estimate & progress on T1
 		r_est = self.run_kit("master.py", "t-est", "1", "--state", "in_progress", "--pct", "45", "--remaining", "1h15m", "--by", "gdrive-agent", "--note", "Auth complete")
 		self.assertEqual(r_est.returncode, 0, r_est.stderr)
 		self.assertIn("IN_PROGRESS", r_est.stdout)
@@ -250,8 +259,13 @@ class TestV1050Enhancements(unittest.TestCase):
 		dash_json = self.run_kit("master.py", "dashboard", "--json")
 		self.assertEqual(dash_json.returncode, 0, dash_json.stderr)
 		snap = json.loads(dash_json.stdout)
-		self.assertEqual(len(snap["tasks_detail"]), 1)
-		td = snap["tasks_detail"][0]
+		self.assertEqual(len(snap["tasks_detail"]), 2)
+		# Highest-importance task (T2 critical) must appear first in dashboard tasks_detail
+		self.assertEqual(snap["tasks_detail"][0]["id"], 2)
+		self.assertEqual(snap["tasks_detail"][0]["importance"], "critical")
+		td = snap["tasks_detail"][1]
+		self.assertEqual(td["id"], 1)
+		self.assertEqual(td["importance"], "low")
 		self.assertEqual(td["state"], "in_progress")
 		self.assertEqual(td["progress_pct"], 45)
 		self.assertEqual(td["updated_by"], "gdrive-agent")
@@ -265,6 +279,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertEqual(dash_html.returncode, 0, dash_html.stderr)
 		self.assertIn("data-kind='task'", dash_html.stdout)
 		self.assertIn("data-kind='question'", dash_html.stdout)
+		self.assertIn("imp-critical", dash_html.stdout)
 		self.assertIn("gdrive-agent", dash_html.stdout)
 		self.assertIn("gdrive-worker", dash_html.stdout)
 		self.assertIn("Subagents (", dash_html.stdout)

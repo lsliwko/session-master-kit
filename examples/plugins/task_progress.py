@@ -24,6 +24,35 @@ CANONICAL_STATES = ("idle", "in_progress", "blocked", "review", "done", "failed"
 ACTIVE_STATES = frozenset(("in_progress", "review"))
 TERMINAL_STATES = frozenset(("done", "failed"))
 
+IMPORTANCE_RANKS = {
+	"critical": 4,
+	"high": 3,
+	"medium": 2,
+	"low": 1,
+}
+IMPORTANCE_ALIASES = {
+	"critical": "critical",
+	"crit": "critical",
+	"urgent": "critical",
+	"blocker": "critical",
+	"p0": "critical",
+	"4": "critical",
+	"high": "high",
+	"hi": "high",
+	"p1": "high",
+	"3": "high",
+	"medium": "medium",
+	"med": "medium",
+	"normal": "medium",
+	"p2": "medium",
+	"2": "medium",
+	"low": "low",
+	"lo": "low",
+	"minor": "low",
+	"p3": "low",
+	"1": "low",
+}
+
 STATE_ALIASES = {
 	"idle": "idle",
 	"open": "idle",
@@ -62,7 +91,21 @@ STATE_ALIASES = {
 
 _DUR_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(days|day|d|hours|hour|hrs|hr|h|minutes|minute|mins|min|m|seconds|second|secs|sec|s)(?![a-zA-Z])", re.IGNORECASE)
 _INLINE_EST_RE = re.compile(r"(?:\[\s*est\s*[:=]\s*([^\]]+)\]|(?<!\w)est\s*[:=]\s*([0-9][0-9a-zA-Z.]*))", re.IGNORECASE)
+_INLINE_IMP_RE = re.compile(r"(?:\[\s*(?:imp|importance|priority)\s*[:=]\s*([^\]]+)\]|(?<!\w)(?:imp|importance|priority)\s*[:=]\s*([a-zA-Z0-9]+))", re.IGNORECASE)
 _ADDED_TASK_RE = re.compile(r"\badded T(\d+):", re.IGNORECASE)
+
+
+def normalize_importance(raw):
+	if raw is None:
+		return None
+	key = str(raw).strip().lower()
+	if key in IMPORTANCE_ALIASES:
+		return IMPORTANCE_ALIASES[key]
+	raise ValueError(f"unknown importance '{raw}' (expected one of: critical, high, medium, low, or P0..P3)")
+
+
+def importance_rank(imp):
+	return IMPORTANCE_RANKS.get((imp or "medium").lower(), 2)
 
 
 def normalize_state(raw):
@@ -144,6 +187,7 @@ def _init_db(conn):
 		CREATE TABLE IF NOT EXISTS task_progress (
 			task_id INTEGER PRIMARY KEY,
 			state TEXT NOT NULL DEFAULT 'idle',
+			importance TEXT NOT NULL DEFAULT 'medium',
 			progress_pct INTEGER,
 			est_seconds INTEGER,
 			initial_est_seconds INTEGER,
@@ -165,6 +209,7 @@ def _init_db(conn):
 			ts REAL NOT NULL,
 			actor TEXT NOT NULL,
 			state TEXT NOT NULL,
+			importance TEXT,
 			progress_pct INTEGER,
 			est_seconds INTEGER,
 			remaining_seconds INTEGER,
@@ -172,6 +217,13 @@ def _init_db(conn):
 		)
 		"""
 	)
+	# Idempotent schema upgrade for existing DBs created before importance column
+	tp_cols = {r[1] for r in conn.execute("PRAGMA table_info(task_progress)").fetchall()}
+	if "importance" not in tp_cols:
+		conn.execute("ALTER TABLE task_progress ADD COLUMN importance TEXT NOT NULL DEFAULT 'medium'")
+	tph_cols = {r[1] for r in conn.execute("PRAGMA table_info(task_progress_history)").fetchall()}
+	if "importance" not in tph_cols:
+		conn.execute("ALTER TABLE task_progress_history ADD COLUMN importance TEXT")
 	conn.execute("CREATE INDEX IF NOT EXISTS idx_tph_task ON task_progress_history(task_id, ts)")
 
 
@@ -255,9 +307,12 @@ def compute_view(row, now=None):
 		eta_iso = None
 		eta_display = "not started" if state == "idle" else ("paused" if state == "blocked" else "—")
 
+	imp = row.get("importance") or "medium"
 	return {
 		"task_id": int(row["task_id"]),
 		"state": state,
+		"importance": imp,
+		"importance_rank": importance_rank(imp),
 		"progress_pct": pct,
 		"progress_source": pct_source,
 		"est_seconds": est,
@@ -279,6 +334,7 @@ def upsert_task_progress(
 	task_id,
 	*,
 	state=None,
+	importance=None,
 	est_seconds=None,
 	remaining_seconds=None,
 	progress_pct=None,
@@ -293,6 +349,8 @@ def upsert_task_progress(
 
 	prev_state = cur_row["state"] if cur_row else "idle"
 	new_state = normalize_state(state) if state is not None else prev_state
+	prev_imp = (cur_row.get("importance") or "medium") if cur_row else "medium"
+	new_imp = normalize_importance(importance) if importance is not None else prev_imp
 
 	acc = float(cur_row["accumulated_seconds"]) if cur_row else 0.0
 	started_at = cur_row["started_at"] if cur_row else None
@@ -359,11 +417,12 @@ def upsert_task_progress(
 		conn.execute(
 			"""
 			INSERT INTO task_progress
-				(task_id, state, progress_pct, est_seconds, initial_est_seconds,
+				(task_id, state, importance, progress_pct, est_seconds, initial_est_seconds,
 				 accumulated_seconds, started_at, completed_at, eta_epoch, updated_at, updated_by, note)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(task_id) DO UPDATE SET
 				state = excluded.state,
+				importance = excluded.importance,
 				progress_pct = excluded.progress_pct,
 				est_seconds = excluded.est_seconds,
 				initial_est_seconds = excluded.initial_est_seconds,
@@ -376,17 +435,17 @@ def upsert_task_progress(
 				note = excluded.note
 			""",
 			(
-				tid, new_state, new_pct, new_est, new_init_est,
+				tid, new_state, new_imp, new_pct, new_est, new_init_est,
 				acc, started_at, completed_at, eta_epoch, now, str(actor or "master"), str(new_note or ""),
 			),
 		)
 		conn.execute(
 			"""
 			INSERT INTO task_progress_history
-				(task_id, ts, actor, state, progress_pct, est_seconds, remaining_seconds, note)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+				(task_id, ts, actor, state, importance, progress_pct, est_seconds, remaining_seconds, note)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 			""",
-			(tid, now, str(actor or "master"), new_state, new_pct, new_est, rem_for_hist, str(new_note or "")),
+			(tid, now, str(actor or "master"), new_state, new_imp, new_pct, new_est, rem_for_hist, str(new_note or "")),
 		)
 		conn.execute("COMMIT")
 	except Exception:
@@ -447,6 +506,7 @@ def _load_ledger_titles(project_dir):
 def _format_task_line(view, title=""):
 	tid = view["task_id"]
 	st = view["state"].upper()
+	imp = (view.get("importance") or "medium").upper()
 	bar = ascii_bar(view["progress_pct"])
 	est_str = format_duration(view["est_seconds"])
 	if view["initial_est_seconds"] is not None and view["est_seconds"] is not None and view["initial_est_seconds"] != view["est_seconds"]:
@@ -464,7 +524,7 @@ def _format_task_line(view, title=""):
 	by_part = f" | by {view['updated_by']}" if view.get("updated_by") else ""
 	note_part = f" — {view['note']}" if view.get("note") else ""
 	title_part = f" {title}" if title else ""
-	return f"T{tid} [{st:11s}] {bar} {view['progress_pct']:3d}% | {time_part}{by_part}{title_part}{note_part}"
+	return f"T{tid} [{imp:8s}] [{st:11s}] {bar} {view['progress_pct']:3d}% | {time_part}{by_part}{title_part}{note_part}"
 
 
 def register(api):
@@ -480,13 +540,14 @@ def register(api):
 	def cmd_t_reg(raw_args):
 		usage = (
 			'usage: master.py t-reg --title "short title" --est <duration> '
-			'[--state idle|in_progress|blocked|review] [--pct 0..100] [--category C] [--source S] '
-			'[--batch ID] [--by NAME] [--note "..."] "task description"'
+			'[--importance critical|high|medium|low] [--state idle|in_progress|blocked|review] '
+			'[--pct 0..100] [--category C] [--source S] [--batch ID] [--by NAME] [--note "..."] "task description"'
 		)
 		args = list(raw_args)
 		try:
 			title = _pop_opt(args, "--title")
 			est_raw = _pop_opt(args, "--est")
+			imp_raw = _pop_opt(args, "--importance") or _pop_opt(args, "--priority") or "medium"
 			state_raw = _pop_opt(args, "--state", "idle")
 			pct_raw = _pop_opt(args, "--pct")
 			category = _pop_opt(args, "--category")
@@ -505,6 +566,7 @@ def register(api):
 
 		try:
 			est_sec = parse_duration(est_raw)
+			norm_imp = normalize_importance(imp_raw)
 			norm_state = normalize_state(state_raw)
 			pct_val = int(pct_raw) if pct_raw is not None else None
 		except ValueError as ex:
@@ -542,6 +604,7 @@ def register(api):
 			conn,
 			tid,
 			state=norm_state,
+			importance=norm_imp,
 			est_seconds=est_sec,
 			progress_pct=pct_val,
 			actor=actor,
@@ -554,7 +617,8 @@ def register(api):
 	def cmd_t_est(raw_args):
 		usage = (
 			"usage: master.py t-est N [--est <dur> | --remaining <dur>] [--pct 0..100] "
-			"[--state idle|in_progress|blocked|review|done|failed] [--by NAME] [--note '...']"
+			"[--importance critical|high|medium|low] [--state idle|in_progress|blocked|review|done|failed] "
+			"[--by NAME] [--note '...']"
 		)
 		args = list(raw_args)
 		if not args:
@@ -564,6 +628,7 @@ def register(api):
 			est_raw = _pop_opt(args, "--est")
 			rem_raw = _pop_opt(args, "--remaining") or _pop_opt(args, "--rem")
 			pct_raw = _pop_opt(args, "--pct")
+			imp_raw = _pop_opt(args, "--importance") or _pop_opt(args, "--priority")
 			state_raw = _pop_opt(args, "--state")
 			actor = _pop_opt(args, "--by") or os.environ.get("SMK_ACTOR") or "agent"
 			note = _pop_opt(args, "--note")
@@ -577,13 +642,14 @@ def register(api):
 			est_sec = parse_duration(est_raw) if est_raw is not None else None
 			rem_sec = parse_duration(rem_raw) if rem_raw is not None else None
 			pct_val = int(pct_raw) if pct_raw is not None else None
+			norm_imp = normalize_importance(imp_raw) if imp_raw is not None else None
 			norm_state = normalize_state(state_raw) if state_raw is not None else None
 		except ValueError as ex:
 			sys.stderr.write(f"error: {ex}\n{usage}\n")
 			return 2
 
-		if est_sec is None and rem_sec is None and pct_val is None and norm_state is None and note is None:
-			sys.stderr.write(f"error: provide at least one of --est, --remaining, --pct, --state, or --note\n{usage}\n")
+		if est_sec is None and rem_sec is None and pct_val is None and norm_imp is None and norm_state is None and note is None:
+			sys.stderr.write(f"error: provide at least one of --est, --remaining, --pct, --importance, --state, or --note\n{usage}\n")
 			return 2
 
 		conn = _db()
@@ -591,6 +657,7 @@ def register(api):
 			conn,
 			tid,
 			state=norm_state,
+			importance=norm_imp,
 			est_seconds=est_sec,
 			remaining_seconds=rem_sec,
 			progress_pct=pct_val,
@@ -606,7 +673,8 @@ def register(api):
 		args = list(raw_args)
 		show_all = "--all" in args
 		as_json = "--json" in args
-		args = [a for a in args if a not in ("--all", "--json")]
+		next_only = "--next" in args
+		args = [a for a in args if a not in ("--all", "--json", "--next")]
 		try:
 			hist_raw = _pop_opt(args, "--history")
 		except ValueError as ex:
@@ -623,7 +691,7 @@ def register(api):
 				sys.stderr.write(f"error: {ex}\n")
 				return 2
 			cur = conn.execute(
-				"SELECT ts, actor, state, progress_pct, est_seconds, remaining_seconds, note "
+				"SELECT ts, actor, state, importance, progress_pct, est_seconds, remaining_seconds, note "
 				"FROM task_progress_history WHERE task_id = ? ORDER BY id ASC",
 				(tid,),
 			)
@@ -635,10 +703,11 @@ def register(api):
 						"time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r[0])),
 						"actor": r[1],
 						"state": r[2],
-						"progress_pct": r[3],
-						"est_seconds": r[4],
-						"remaining_seconds": r[5],
-						"note": r[6],
+						"importance": r[3] or "medium",
+						"progress_pct": r[4],
+						"est_seconds": r[5],
+						"remaining_seconds": r[6],
+						"note": r[7],
 					}
 					for r in rows
 				]
@@ -648,11 +717,11 @@ def register(api):
 				print(f"T{tid}: no estimate/progress history recorded")
 				return 0
 			print(f"T{tid} history ({(titles.get(tid) or {}).get('title', '')}):")
-			for ts, actor, st, pct, est_s, rem_s, note in rows:
+			for ts, actor, st, imp, pct, est_s, rem_s, note in rows:
 				tstr = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
 				pstr = f"{pct:3d}%" if pct is not None else "  — "
 				nstr = f" — {note}" if note else ""
-				print(f"  {tstr} | {actor:16s} | {st:11s} | {pstr} | est {format_duration(est_s):>7s} | rem {format_duration(rem_s):>7s}{nstr}")
+				print(f"  {tstr} | {actor:16s} | {(imp or 'medium'):8s} | {st:11s} | {pstr} | est {format_duration(est_s):>7s} | rem {format_duration(rem_s):>7s}{nstr}")
 			return 0
 
 		stored = {r["task_id"]: r for r in _all_rows(conn)}
@@ -667,6 +736,7 @@ def register(api):
 			row = stored.get(tid) or {
 				"task_id": tid,
 				"state": "idle" if is_open else "done",
+				"importance": "medium",
 				"progress_pct": 0 if is_open else 100,
 				"est_seconds": None,
 				"initial_est_seconds": None,
@@ -681,6 +751,15 @@ def register(api):
 			v["title"] = (meta or {}).get("title", "")
 			v["open"] = is_open
 			views.append(v)
+
+		# Order by importance descending (critical > high > medium > low), then oldest task id first
+		views.sort(key=lambda v: (0 if v["open"] else 1, -v["importance_rank"], v["task_id"]))
+
+		if next_only:
+			pending = [v for v in views if v["open"] and v["state"] == "idle"]
+			if not pending:
+				pending = [v for v in views if v["open"] and v["state"] not in TERMINAL_STATES]
+			views = pending[:1]
 
 		if as_json:
 			print(json.dumps(views, indent=2))
@@ -705,12 +784,21 @@ def register(api):
 				est_sec = parse_duration(raw)
 			except ValueError:
 				est_sec = None
+		imp_val = "medium"
+		mi = _INLINE_IMP_RE.search(text)
+		if mi:
+			raw_i = (mi.group(1) or mi.group(2) or "").strip()
+			try:
+				imp_val = normalize_importance(raw_i) or "medium"
+			except ValueError:
+				imp_val = "medium"
 		conn = _db()
 		if _get_row(conn, tid) is None:
 			upsert_task_progress(
 				conn,
 				tid,
 				state="idle",
+				importance=imp_val,
 				est_seconds=est_sec,
 				progress_pct=0,
 				actor="master",
@@ -754,7 +842,7 @@ def register(api):
 		titles = _load_ledger_titles(project_dir)
 		stored = {r["task_id"]: r for r in _all_rows(conn)}
 		now = time.time()
-		parts = []
+		active = []
 		for tid in sorted(stored):
 			meta = titles.get(tid)
 			if meta is not None and not meta["open"]:
@@ -762,13 +850,17 @@ def register(api):
 			v = compute_view(stored[tid], now=now)
 			if v["state"] in TERMINAL_STATES:
 				continue
+			active.append(v)
+		active.sort(key=lambda v: (-v["importance_rank"], v["task_id"]))
+		parts = []
+		for v in active:
 			eta = f"OVERDUE +{format_duration(abs(v['remaining_seconds']))}" if v["overdue"] else (
 				f"ETA {v['eta_display']}" if v["eta_epoch"] else f"est {format_duration(v['est_seconds'])}"
 			)
-			parts.append(f"T{tid}:{v['state']} {v['progress_pct']}% ({eta})")
+			parts.append(f"T{v['task_id']}[{v['importance']}]:{v['state']} {v['progress_pct']}% ({eta})")
 		if not parts:
 			return None
-		return "tasks: " + " | ".join(parts)
+		return "tasks (by importance): " + " | ".join(parts)
 
 	def brief_pitfall(job, _model, _board):
 		return (
@@ -780,22 +872,22 @@ def register(api):
 	api.command(
 		"t-reg",
 		cmd_t_reg,
-		help="register a new task with an initial time estimate and status (wraps t-add)",
-		args='--title T --est DUR [--state S] [--pct P] [--category C] "TASK"',
+		help="register a new task with an initial time estimate, importance, and status (wraps t-add)",
+		args='--title T --est DUR [--importance critical|high|medium|low] [--state S] [--pct P] [--category C] "TASK"',
 		min_args=1,
 	)
 	api.command(
 		"t-est",
 		cmd_t_est,
-		help="update a task's time estimate, remaining time, progress %, or status (master or sub-agent)",
-		args="N [--est DUR | --remaining DUR] [--pct 0..100] [--state S] [--by NAME] [--note TEXT]",
+		help="update a task's time estimate, remaining time, importance, progress %, or status (master or sub-agent)",
+		args="N [--est DUR | --remaining DUR] [--importance I] [--pct 0..100] [--state S] [--by NAME] [--note TEXT]",
 		min_args=1,
 	)
 	api.command(
 		"t-progress",
 		cmd_t_progress,
-		help="show task progress bars, status, elapsed/remaining time, and ETA",
-		args="[--all] [--json] [--history N]",
+		help="show tasks ordered by importance with progress bars, status, elapsed/remaining time, and ETA",
+		args="[--all] [--json] [--next] [--history N]",
 		min_args=0,
 	)
 	api.on("t_add", on_t_add)

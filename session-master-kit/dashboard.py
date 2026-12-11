@@ -135,6 +135,8 @@ def _collect_tasks_detail():
 				view = {
 					"task_id": tid,
 					"state": inferred,
+					"importance": "medium",
+					"importance_rank": 2,
 					"progress_pct": 0,
 					"progress_source": "none",
 					"est_seconds": None,
@@ -160,6 +162,8 @@ def _collect_tasks_detail():
 			item["fields"] = [{"key": k, "value": fields[k]} for k in field_order]
 			item["history"] = history_by_id.get(tid, [])
 			tasks_detail.append(item)
+		# Order open tasks by importance descending (critical > high > medium > low), then task id ascending
+		tasks_detail.sort(key=lambda t: (-int(t.get("importance_rank") or 2), int(t.get("id") or 0)))
 	except Exception:
 		pass
 	return open_tasks, tasks_detail
@@ -533,6 +537,8 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e):
 		title = t.get("title") or ""
 		state = t.get("state") or "idle"
 		state_label = state.replace("_", " ").upper()
+		imp = (t.get("importance") or "medium").lower()
+		imp_label = imp.upper()
 		pct = max(0, min(100, int(t.get("progress_pct") or 0)))
 		est = t.get("est_seconds")
 		init_est = t.get("initial_est_seconds")
@@ -579,7 +585,7 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e):
 		items.append(
 			f"<div class='task-item clickable' role='button' tabindex='0' data-kind='task' data-id='{e(str(tid))}' title='Click for task details'>"
 			f"<div class='task-head'><span class='task-title'><b>T{e(str(tid))}</b> · {e(title)}</span>"
-			f"<span class='pill pill-{e(state)}'>{e(state_label)}</span></div>"
+			f"<span class='pill-group'><span class='pill imp-{e(imp)}'>{e(imp_label)}</span><span class='pill pill-{e(state)}'>{e(state_label)}</span></span></div>"
 			f"<div class='meter'><div class='{bar_cls}' style='width:{bar_w}%'></div></div>"
 			f"<div class='task-meta muted'>{' · '.join(meta_parts)}</div>"
 			f"{note_html}"
@@ -747,6 +753,11 @@ def render_html(snap, auto_refresh=True):
   .task-note {{ font-size:11px; margin-top:2px; font-style:italic; }}
   .overdue {{ color:var(--danger); font-weight:600; }}
   .pill {{ padding:1px 7px; border-radius:10px; font-size:10px; font-weight:600; letter-spacing:.03em; white-space:nowrap; }}
+  .pill-group {{ display:inline-flex; gap:4px; align-items:center; flex-shrink:0; }}
+  .imp-critical {{ background:#4a151b; color:#ff7b72; border:1px solid #9e2a2b; }}
+  .imp-high {{ background:#3d2511; color:#ffa657; border:1px solid #7d4e1d; }}
+  .imp-medium {{ background:#1b2638; color:#8ecae6; border:1px solid #304766; }}
+  .imp-low {{ background:#1f232c; color:var(--muted); border:1px solid var(--border); }}
   .pill-idle {{ background:#222736; color:var(--muted); border:1px solid var(--border); }}
   .pill-in_progress {{ background:#16304d; color:var(--accent); border:1px solid #2b5a8a; }}
   .pill-blocked {{ background:#3d2f14; color:var(--warn); border:1px solid #6e521b; }}
@@ -880,16 +891,18 @@ def render_html(snap, auto_refresh=True):
     const t = (data.tasks || []).find(function(x) {{ return String(x.id) === String(id); }});
     if (!t) return;
     const state = t.state || 'idle';
+    const imp = (t.importance || 'medium').toLowerCase();
     const pct = Math.max(0, Math.min(100, Number(t.progress_pct || 0)));
     const barCls = (t.overdue || state === 'failed') ? 'danger' : (state === 'blocked' ? 'warn' : ((state === 'done' || state === 'review') ? 'ok' : (state === 'in_progress' ? 'accent' : 'idle')));
     const estTxt = t.est_seconds != null ? fmtDur(t.est_seconds) + (t.initial_est_seconds != null && t.initial_est_seconds !== t.est_seconds ? ' (initial ' + fmtDur(t.initial_est_seconds) + ')' : '') : 'no estimate';
     const remTxt = t.overdue && t.remaining_seconds != null ? '<span class="overdue">Overdue +' + esc(fmtDur(Math.abs(t.remaining_seconds))) + '</span>' : esc(fmtDur(t.remaining_seconds));
 
-    titleEl.innerHTML = 'T' + esc(t.id) + ' · ' + esc(t.title) + ' <span class="pill pill-' + esc(state) + '">' + esc(state.replace('_', ' ').toUpperCase()) + '</span>';
+    titleEl.innerHTML = 'T' + esc(t.id) + ' · ' + esc(t.title) + ' <span class="pill imp-' + esc(imp) + '">' + esc(imp.toUpperCase()) + '</span> <span class="pill pill-' + esc(state) + '">' + esc(state.replace('_', ' ').toUpperCase()) + '</span>';
     subEl.textContent = 'Ledger status: ' + (t.ledger_status || 'open') + (t.updated_by ? ' · last updated by ' + t.updated_by : '');
 
     let html = '<div class="meter"><div class="' + barCls + '" style="width:' + (pct > 0 ? pct : (state === 'in_progress' ? 2 : 0)) + '%"></div></div>';
     html += '<div class="kv-grid" style="margin-top:8px">';
+    html += '<div class="kv-k">Importance</div><div><span class="pill imp-' + esc(imp) + '">' + esc(imp.toUpperCase()) + '</span></div>';
     html += '<div class="kv-k">Progress</div><div><b>' + pct + '%</b> <span class="muted">(' + esc(t.progress_source || 'none') + ')</span></div>';
     html += '<div class="kv-k">Estimate</div><div>' + esc(estTxt) + '</div>';
     html += '<div class="kv-k">Elapsed</div><div>' + esc(fmtDur(t.elapsed_seconds || 0)) + '</div>';
