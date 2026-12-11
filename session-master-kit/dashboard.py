@@ -6,6 +6,7 @@ Usage:
   python3 -I session-master-kit/dashboard.py --once [--html FILE]   # generate standalone HTML snapshot
   python3 -I session-master-kit/dashboard.py --json                 # print live JSON snapshot to stdout
 """
+import base64
 import html
 import importlib.util
 import json
@@ -946,8 +947,31 @@ _FAVICON_DATA_URI = (
 )
 
 
+def _load_favicon():
+	"""Return (raw_bytes, mime_type, data_uri) from configured dashboard.favicon, kit favicon.png, or fallback SVG."""
+	dcfg = M.CONFIG.get("dashboard") if isinstance(M.CONFIG.get("dashboard"), dict) else {}
+	candidates = []
+	if dcfg.get("favicon"):
+		p = str(dcfg["favicon"])
+		candidates.append(p if os.path.isabs(p) else os.path.join(M.PROJECT, p))
+	candidates.append(os.path.join(KIT_DIR, "favicon.png"))
+	for p in candidates:
+		if os.path.isfile(p):
+			try:
+				with open(p, "rb") as f:
+					raw = f.read()
+				ext = os.path.splitext(p)[1].lower()
+				mime = {".png": "image/png", ".ico": "image/x-icon", ".svg": "image/svg+xml"}.get(ext, "image/png")
+				uri = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+				return raw, mime, uri
+			except OSError:
+				pass
+	return _FAVICON_SVG.encode("utf-8"), "image/svg+xml; charset=utf-8", _FAVICON_DATA_URI
+
+
 def render_html(snap, auto_refresh=True):
 	e = html.escape
+	_fav_raw, fav_mime, fav_uri = _load_favicon()
 	ctx = snap["context"]
 	tot = snap["totals"]
 	pct = min(100, int(ctx["last_tokens"] * 100 / max(ctx["hard"], 1)))
@@ -1042,7 +1066,7 @@ def render_html(snap, auto_refresh=True):
 <head>
 <meta charset="utf-8">
 <title>Session Master — {e(snap['project'])}</title>
-<link rel="icon" type="image/svg+xml" href="{_FAVICON_DATA_URI}">
+<link rel="icon" type="{e(fav_mime.split(';')[0])}" href="{fav_uri}">
 <style>
   :root {{ --bg:#0f1117; --card:#171a23; --fg:#e6edf3; --muted:#8b949e; --ok:#3fb950; --warn:#d29922; --danger:#f85149; --accent:#58a6ff; --border:#2b313f; }}
   body {{ margin:0; padding:16px; background:var(--bg); color:var(--fg); font:13px/1.5 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif; }}
@@ -1752,10 +1776,10 @@ def serve(port=8765):
 			self.wfile.write(body)
 
 		def do_GET(self):
-			if self.path in ("/favicon.ico", "/favicon.svg"):
-				body = _FAVICON_SVG.encode("utf-8")
+			if self.path in ("/favicon.ico", "/favicon.png", "/favicon.svg"):
+				body, mime, _uri = _load_favicon()
 				self.send_response(200)
-				self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+				self.send_header("Content-Type", mime)
 				self.send_header("Cache-Control", "public, max-age=86400")
 				self.send_header("Content-Length", str(len(body)))
 				self.end_headers()
