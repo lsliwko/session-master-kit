@@ -8,6 +8,8 @@ lost reports. This kit makes the newest session the **master** and turns older o
 arguments removed or changed, hook configuration the user must change, a migration step is needed); MINOR = new features, commands or hooks
 that are backward compatible (old state + settings keep working); PATCH = fixes and docs only. Earlier releases v1-v9 = 1.0.0-9.0.0.
 
+**10.6.0** adds 8 more coding-agent providers (11 total: Cursor, Windsurf/Cascade, Cline/Roo Code, OpenCode, Aider, GitHub Copilot CLI, Kiro/Amazon Q, Ollama/local), provider token/quota availability checks before cross-provider delegation (`provider_quota.py` + `master.py quota`), interactive dashboard actions (`Start`, `Prioritize`, `+ Add Task`, `Close`, per-panel settings, General Settings), monotonic fencing tokens (`master.py fence`), `archive-state`, and atomic multi-provider ledger writes. Backward compatible. See "10.6.0".
+
 **10.5.0** adds token optimizations (`reread-guard-hook.py`, per-provider context thresholds), cross-provider orchestration (`post --to`/`inbox --for`, advisory `lock-files`/`unlock-files`/`file-locks`, `antigravity_shell_default`), efficiency & estimated USD reporting (`--by provider`), `t-done --auto-size`, and a zero-dependency live dashboard (`dashboard.py` / `master.py dashboard`). Backward compatible. See "10.5.0: token optimization, orchestration, dashboard".
 
 **10.4.0** adds native multi-provider support (**Claude Code**, **Gemini / Antigravity**, and **GPT / Codex**) via `session-master-kit/providers.py`: process/session detection (`claude`, `agy`, `gemini`, `codex`), multi-protocol hook I/O, multi-provider transcript parsing in `session-stats.py` and context hooks, and `model_tiers`. Backward compatible. See "10.4.0: multi-provider".
@@ -318,6 +320,13 @@ A plugin is a module with optional `version`, `requires` and a required `registe
 `brief_written`, `after_demo_queued`, `after_demo_done`, `stop`, `session_start`, `subagent_stop`, `pre_compact`, `notification`,
 `session_end`, custom `plugin.<plugin>.<event>`. Plugins never start agents. Signatures, payload fields, decision format, worked
 examples, a test template and troubleshooting: [PLUGINS.md](PLUGINS.md) (complete events table: section 4.3).
+
+## 10.6.0: 11 providers, provider quota checks, interactive dashboard, fencing tokens & archiver
+MINOR, backward compatible:
+- **Expanded coding-agent providers (`providers.py`).** Supports **11 providers** (`claude`, `gemini`, `gpt`, `cursor`, `windsurf`, `cline`, `opencode`, `aider`, `copilot`, `kiro`, `ollama`) with CLI/process/env detection, `PROVIDER_METADATA`, `DEFAULT_MODEL_TIERS`, `$0` local Ollama pricing, tool aliases, and hook wire-protocol adapters (`hooks.cursor.example.json`, `hooks.windsurf.example.json`, `hooks.copilot.example.json`).
+- **Provider quota checks (`provider_quota.py` + `examples/plugins/provider_quota_plugin.py`).** Run `python3 -I session-master-kit/provider_quota.py status|check <prov>|set <prov> --remaining-pct N [--window weekly|daily|5h] [--resets-at ISO]|clear <prov>` (or `master.py quota ...` with the plugin installed). Probes native Codex rollout `rate_limits`, recent transcript rate-limit errors, optional `provider_quotas.probe_commands`, local 24h/7d budgets (`provider_quotas.budgets`), and manual/dashboard overrides. `main-context-hook.py` automatically surfaces `QUOTA SKIP` / `QUOTA LOW WARNING` when an enabled provider falls below configured thresholds (default: warn <= 20%, skip <= 5%).
+- **Interactive dashboard (`dashboard.py`).** Open tasks support **`Start`** (`POST /api/t-start`: marks `in_progress` + triggers master inbox/nudge), **`Prioritize`** (`POST /api/t-prioritize`: bumps `low -> medium -> high -> critical`), **`Close`** (`POST /api/t-close`), and **`+ Add Task`** (`POST /api/t-add`). Open questions support inline **Answer** & **Close**. Every panel has a **`⚙`** settings popover (persisted in cookie `smk_panel_settings`), scrollable body, and **General Settings** manages allowed session providers & quota thresholds (`POST /api/general-settings`, `POST /api/provider-quota`).
+- **Monotonic fencing tokens & state archiver (`master.py fence`, `master.py archive-state`, `archiver.py`, `ledger.py`).** Prevents multi-tab shared-PID split-brain writes, writes `docs/ledger.jsonl` atomically with `flock` + `fsync` + `os.replace()`, and archives old state/ledger items while preserving `T<n>`/`Q<n>` watermarks and monthly stats rollups.
 
 ## 10.5.0: token optimization, orchestration, dashboard
 MINOR, backward compatible:

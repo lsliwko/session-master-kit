@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      { "type": "command", "bash": "python3 -I session-master-kit/main-context-hook.py" }
+    ],
+    "preToolUse": [
+      { "type": "command", "bash": "python3 -I session-master-kit/master.py hook" },
+      { "type": "command", "bash": "python3 -I session-master-kit/agent-brief-hook.py" },
+      { "type": "command", "bash": "python3 -I session-master-kit/write-gate-hook.py" }
+    ],
+    "postToolUse": [
+      { "type": "command", "bash": "python3 -I session-master-kit/master.py post-hook" }
+    ]
+  }
+}

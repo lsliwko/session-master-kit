@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Multi-provider adapter layer for session-master-kit (Claude Code, Gemini / Antigravity, GPT / Codex).
+"""Multi-provider adapter layer for session-master-kit.
+
+Supports: Claude Code, Gemini / Antigravity, GPT / Codex, Cursor, Windsurf / Cascade,
+Cline / Roo Code, OpenCode, Aider, GitHub Copilot CLI, Kiro / Amazon Q, and Ollama / local OpenAI-compatible.
 
 Python 3.8+ standard library only. Keeps Claude Code 100% backward compatible while enabling:
-  - Process & session detection for Claude (`claude`), Gemini/Antigravity (`agy`, `gemini`, `antigravity`), and GPT/Codex (`codex`)
+  - Process, CLI, and environment detection across all 11 coding-agent providers
   - Hook wire-protocol auto-detection, tool-call normalization, and native response formatting
   - Transcript discovery and parsing (Claude JSONL, Antigravity `transcript.jsonl`, Gemini CLI JSON, Codex/GPT JSONL)
   - Provider-aware model tiering (`top`, `mid`, `light`, `deep`) and neutral environment variable aliases
@@ -13,15 +16,116 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import time
 
-PROVIDERS = ("claude", "gemini", "gpt")
+PROVIDERS = (
+	"claude",
+	"gemini",
+	"gpt",
+	"cursor",
+	"windsurf",
+	"cline",
+	"opencode",
+	"aider",
+	"copilot",
+	"kiro",
+	"ollama",
+)
+
+PROVIDER_METADATA = {
+	"claude": {
+		"label": "Claude Code",
+		"hooks_file": ".claude/settings.json",
+		"bins": ("claude",),
+		"dirs": ("~/.claude",),
+		"envs": ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_PID", "ANTHROPIC_API_KEY"),
+	},
+	"gemini": {
+		"label": "Gemini / Antigravity",
+		"hooks_file": ".agents/hooks.json",
+		"bins": ("agy", "gemini", "antigravity"),
+		"dirs": ("~/.gemini",),
+		"envs": ("ANTIGRAVITY_CONVERSATION_ID", "GEMINI_SESSION_ID", "GEMINI_API_KEY"),
+	},
+	"gpt": {
+		"label": "GPT / Codex",
+		"hooks_file": ".codex/hooks.json",
+		"bins": ("codex", "codex-cli"),
+		"dirs": ("~/.codex",),
+		"envs": ("CODEX_SESSION_ID", "OPENAI_SESSION_ID", "OPENAI_API_KEY"),
+	},
+	"cursor": {
+		"label": "Cursor Agent",
+		"hooks_file": ".cursor/hooks.json",
+		"bins": ("cursor-agent", "cursor"),
+		"dirs": ("~/.cursor",),
+		"envs": ("CURSOR_SESSION_ID", "CURSOR_TRACE_ID"),
+	},
+	"windsurf": {
+		"label": "Windsurf / Cascade",
+		"hooks_file": ".windsurf/hooks.json",
+		"bins": ("windsurf",),
+		"dirs": ("~/.codeium/windsurf", "~/.windsurf"),
+		"envs": ("WINDSURF_SESSION_ID", "CASCADE_SESSION_ID"),
+	},
+	"cline": {
+		"label": "Cline / Roo Code",
+		"hooks_file": ".clinerules / VS Code",
+		"bins": ("cline", "roo"),
+		"dirs": ("~/.cline", "~/.roo-code"),
+		"envs": ("CLINE_TASK_ID", "ROO_TASK_ID"),
+	},
+	"opencode": {
+		"label": "OpenCode",
+		"hooks_file": ".opencode/opencode.json",
+		"bins": ("opencode",),
+		"dirs": ("~/.local/share/opencode", "~/.config/opencode"),
+		"envs": ("OPENCODE_SESSION_ID",),
+	},
+	"aider": {
+		"label": "Aider",
+		"hooks_file": ".aider.conf.yml",
+		"bins": ("aider",),
+		"dirs": ("~/.aider",),
+		"envs": ("AIDER_SESSION_ID",),
+	},
+	"copilot": {
+		"label": "GitHub Copilot CLI",
+		"hooks_file": ".github/hooks/session-master.json",
+		"bins": ("copilot",),
+		"dirs": ("~/.copilot", "~/.config/gh-copilot"),
+		"envs": ("COPILOT_SESSION_ID", "GITHUB_COPILOT_SESSION_ID"),
+	},
+	"kiro": {
+		"label": "Kiro / Amazon Q",
+		"hooks_file": ".kiro/hooks/",
+		"bins": ("kiro", "kiro-cli", "q"),
+		"dirs": ("~/.kiro", "~/.aws/amazonq"),
+		"envs": ("KIRO_SESSION_ID", "AMAZON_Q_SESSION_ID"),
+	},
+	"ollama": {
+		"label": "Ollama / Local",
+		"hooks_file": "OpenAI-compatible local endpoint",
+		"bins": ("ollama", "llama-server", "lms"),
+		"dirs": ("~/.ollama",),
+		"envs": ("OLLAMA_HOST", "OLLAMA_MODELS"),
+	},
+}
 
 DEFAULT_MODEL_TIERS = {
 	"claude": {"top": "opus", "mid": "sonnet", "light": "haiku", "deep": "fable"},
 	"gemini": {"top": "pro", "mid": "flash", "light": "flash_lite", "deep": "pro-high"},
 	"gpt": {"top": "gpt-5", "mid": "gpt-5-mini", "light": "gpt-5-nano", "deep": "o3"},
+	"cursor": {"top": "claude-4-sonnet", "mid": "cursor-fast", "light": "cursor-small", "deep": "claude-4-opus"},
+	"windsurf": {"top": "swe-1", "mid": "swe-1-lite", "light": "swe-1-mini", "deep": "claude-4-opus"},
+	"cline": {"top": "claude-sonnet-4", "mid": "deepseek-chat", "light": "claude-haiku-4", "deep": "claude-opus-4"},
+	"opencode": {"top": "claude-sonnet-4", "mid": "gpt-5-mini", "light": "gemini-2.5-flash", "deep": "o3"},
+	"aider": {"top": "sonnet", "mid": "deepseek-chat", "light": "gpt-5-mini", "deep": "opus"},
+	"copilot": {"top": "claude-sonnet-4", "mid": "gpt-5", "light": "gpt-5-mini", "deep": "claude-opus-4"},
+	"kiro": {"top": "claude-sonnet-4", "mid": "claude-sonnet-4", "light": "claude-haiku-4", "deep": "claude-opus-4"},
+	"ollama": {"top": "qwen2.5-coder:32b", "mid": "qwen2.5-coder:14b", "light": "qwen2.5-coder:7b", "deep": "deepseek-r1:32b"},
 }
 
 # Approximate USD per 1M tokens (input, cache_read, cache_creation, output). Override via config "pricing".
@@ -39,6 +143,12 @@ DEFAULT_PRICING = {
 	"gpt-5-nano": (0.05, 0.005, 0.05, 0.4),
 	"gpt-5": (1.25, 0.125, 1.25, 10.0),
 	"o3": (2.0, 0.5, 2.0, 8.0),
+	"deepseek-chat": (0.27, 0.07, 0.27, 1.1),
+	"deepseek-r1": (0.55, 0.14, 0.55, 2.19),
+	"swe-1": (1.5, 0.15, 1.5, 6.0),
+	"qwen": (0.0, 0.0, 0.0, 0.0),
+	"llama": (0.0, 0.0, 0.0, 0.0),
+	"ollama": (0.0, 0.0, 0.0, 0.0),
 }
 
 # Canonical tool-name mapping across providers -> Claude-style canonical names used by hooks & activity rules
@@ -67,7 +177,47 @@ _TOOL_ALIASES = {
 	"exec_command": "Bash",
 	"apply_patch": "Edit",
 	"spawn_agent": "Agent",
+	# Cursor / Windsurf / Cascade
+	"run_terminal_cmd": "Bash",
+	"beforeShellExecution": "Bash",
+	"pre_run_command": "Bash",
+	"pre_write_code": "Edit",
+	"post_write_code": "Edit",
+	"afterFileEdit": "Edit",
+	"beforeReadFile": "Read",
+	# Cline / Roo Code
+	"execute_command": "Bash",
+	"replace_in_file": "Edit",
+	"write_to_file": "Write",
+	"new_task": "Agent",
+	"search_files": "Grep",
+	# OpenCode / Copilot / Kiro
+	"bash": "Bash",
+	"edit": "Edit",
+	"write": "Write",
+	"create": "Write",
+	"read": "Read",
+	"glob": "Glob",
+	"grep": "Grep",
+	"task": "Agent",
+	"execute_bash": "Bash",
+	"fs_write": "Write",
+	"fs_read": "Read",
 }
+
+
+def detect_provider_available(provider):
+	"""Best-effort local availability check for any provider in PROVIDERS."""
+	meta = PROVIDER_METADATA.get(provider)
+	if not meta:
+		return False
+	for b in meta.get("bins") or ():
+		if shutil.which(b):
+			return True
+	for d in meta.get("dirs") or ():
+		if os.path.isdir(os.path.expanduser(d)):
+			return True
+	return False
 
 DEFAULT_EXEMPT_AGENT_TYPES = (
 	# Claude Code
@@ -115,6 +265,22 @@ def env_provider_hint():
 		return "gemini"
 	if os.environ.get("CODEX_SESSION_ID") or os.environ.get("OPENAI_SESSION_ID") or os.environ.get("CODEX_SESSION_PID"):
 		return "gpt"
+	if os.environ.get("CURSOR_SESSION_ID") or os.environ.get("CURSOR_TRACE_ID"):
+		return "cursor"
+	if os.environ.get("WINDSURF_SESSION_ID") or os.environ.get("CASCADE_SESSION_ID"):
+		return "windsurf"
+	if os.environ.get("CLINE_TASK_ID") or os.environ.get("ROO_TASK_ID"):
+		return "cline"
+	if os.environ.get("OPENCODE_SESSION_ID"):
+		return "opencode"
+	if os.environ.get("AIDER_SESSION_ID"):
+		return "aider"
+	if os.environ.get("COPILOT_SESSION_ID") or os.environ.get("GITHUB_COPILOT_SESSION_ID"):
+		return "copilot"
+	if os.environ.get("KIRO_SESSION_ID") or os.environ.get("AMAZON_Q_SESSION_ID"):
+		return "kiro"
+	if os.environ.get("OLLAMA_SESSION_ID"):
+		return "ollama"
 	return None
 
 
@@ -129,6 +295,18 @@ def env_session_ids(pid, provider=None):
 	       or os.environ.get("GEMINI_SESSION_ID")
 	       or os.environ.get("CODEX_SESSION_ID")
 	       or os.environ.get("OPENAI_SESSION_ID")
+	       or os.environ.get("CURSOR_SESSION_ID")
+	       or os.environ.get("WINDSURF_SESSION_ID")
+	       or os.environ.get("CASCADE_SESSION_ID")
+	       or os.environ.get("CLINE_TASK_ID")
+	       or os.environ.get("ROO_TASK_ID")
+	       or os.environ.get("OPENCODE_SESSION_ID")
+	       or os.environ.get("AIDER_SESSION_ID")
+	       or os.environ.get("COPILOT_SESSION_ID")
+	       or os.environ.get("GITHUB_COPILOT_SESSION_ID")
+	       or os.environ.get("KIRO_SESSION_ID")
+	       or os.environ.get("AMAZON_Q_SESSION_ID")
+	       or os.environ.get("OLLAMA_SESSION_ID")
 	       or "")
 	if sid:
 		out["session_id"] = sid
@@ -189,6 +367,57 @@ def detect_provider_cmd(cmd, win=None):
 		if any(re.search(r"[\\/](@openai[\\/])?codex([\\/.]|$)", t) for t in tail):
 			return "gpt"
 
+	# Cursor Agent / CLI
+	if n in ("cursor-agent", "cursor"):
+		return "cursor"
+	if n in ("node", "bun"):
+		if any(re.search(r"[\\/]cursor-agent([\\/.]|$)", t) for t in tail):
+			return "cursor"
+
+	# Windsurf / Cascade
+	if n in ("windsurf", "cascade"):
+		return "windsurf"
+
+	# Cline / Roo Code
+	if n in ("cline", "roo", "roo-code"):
+		return "cline"
+	if n in ("node", "bun"):
+		if any(re.search(r"[\\/](cline|roo-code)([\\/.]|$)", t) for t in tail):
+			return "cline"
+
+	# OpenCode
+	if n == "opencode":
+		return "opencode"
+	if n in ("node", "bun"):
+		if any(re.search(r"[\\/]opencode([\\/.]|$)", t) for t in tail):
+			return "opencode"
+
+	# Aider
+	if n == "aider":
+		return "aider"
+	if n in ("python", "python3"):
+		if any(t == "aider" or re.search(r"[\\/]aider([\\/.]|$)", t) for t in tail):
+			return "aider"
+
+	# GitHub Copilot CLI
+	if n == "copilot":
+		return "copilot"
+	if n == "gh" and tail and tail[0] == "copilot":
+		return "copilot"
+	if n in ("node", "bun"):
+		if any(re.search(r"[\\/](@github[\\/])?copilot([\\/.]|$)", t) for t in tail):
+			return "copilot"
+
+	# Kiro / Amazon Q CLI
+	if n in ("kiro", "kiro-cli"):
+		return "kiro"
+	if n == "q" and tail and tail[0] in ("chat", "agent", "translate"):
+		return "kiro"
+
+	# Ollama / Local OpenAI-compatible server/CLI
+	if n in ("ollama", "llama-server", "lms"):
+		return "ollama"
+
 	return None
 
 
@@ -233,6 +462,14 @@ def detect_hook_protocol(data):
 		return "antigravity"
 	if data.get("hook_event_name") in ("BeforeTool", "AfterTool", "BeforeAgent", "AfterAgent"):
 		return "gemini-cli"
+	if "cursor_version" in data or data.get("hook_event_name") in (
+		"beforeShellExecution", "beforeReadFile", "afterFileEdit", "beforeSubmitPrompt", "beforeMCPExecution",
+	):
+		return "cursor"
+	if "agent_action_name" in data or data.get("agent_action_name") in ("pre_run_command", "pre_write_code", "post_write_code"):
+		return "windsurf"
+	if "copilot_version" in data or data.get("hook_event_name") in ("preToolUse", "postToolUse", "sessionStart"):
+		return "copilot"
 	if "codex_session_id" in data or data.get("provider") == "gpt":
 		return "codex"
 	return "claude"
@@ -282,14 +519,57 @@ def normalize_hook_payload(data):
 			norm.setdefault("hook_event_name", data.get("hookEventName"))
 		return proto, norm
 
-	if proto in ("gemini-cli", "codex"):
-		raw_tool = data.get("tool_name") or ""
+	if proto == "cursor":
+		ev = data.get("hook_event_name") or ""
+		raw_tool = data.get("tool_name") or ev
+		canon = canonical_tool_name(raw_tool)
+		inp = dict(data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {})
+		if data.get("command"):
+			inp.setdefault("command", data.get("command"))
+		if data.get("file_path"):
+			inp.setdefault("file_path", data.get("file_path"))
+		if canon:
+			norm["tool_name"] = canon
+			norm["raw_tool_name"] = raw_tool
+			norm["tool_input"] = inp
+		if data.get("conversation_id"):
+			norm.setdefault("session_id", data.get("conversation_id"))
+		if data.get("prompt"):
+			norm.setdefault("prompt", data.get("prompt"))
+		return proto, norm
+
+	if proto == "windsurf":
+		ev = data.get("agent_action_name") or ""
+		ti = data.get("tool_info") if isinstance(data.get("tool_info"), dict) else {}
+		canon = canonical_tool_name(ev)
+		inp = dict(ti)
+		if ti.get("command_line"):
+			inp.setdefault("command", ti.get("command_line"))
+		if ti.get("file_path"):
+			inp.setdefault("file_path", ti.get("file_path"))
+		if canon:
+			norm["tool_name"] = canon
+			norm["raw_tool_name"] = ev
+			norm["tool_input"] = inp
+		if data.get("trajectory_id"):
+			norm.setdefault("session_id", data.get("trajectory_id"))
+		return proto, norm
+
+	if proto in ("gemini-cli", "codex", "copilot"):
+		raw_tool = data.get("tool_name") or data.get("toolName") or ""
 		raw_inp = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
+		if not raw_inp and isinstance(data.get("toolArgs"), str):
+			try:
+				raw_inp = json.loads(data["toolArgs"])
+			except Exception:
+				raw_inp = {}
+		elif not raw_inp and isinstance(data.get("toolArgs"), dict):
+			raw_inp = data["toolArgs"]
 		canon = canonical_tool_name(raw_tool)
 		inp = dict(raw_inp)
-		if raw_tool in ("run_shell_command", "shell", "local_shell", "exec_command"):
+		if raw_tool in ("run_shell_command", "shell", "local_shell", "exec_command", "bash", "execute_bash", "execute_command"):
 			inp.setdefault("command", raw_inp.get("command") or raw_inp.get("cmd") or "")
-		elif raw_tool in ("replace", "write_file", "read_file", "apply_patch"):
+		elif raw_tool in ("replace", "write_file", "read_file", "apply_patch", "edit", "write", "create", "read", "fs_write", "fs_read"):
 			inp.setdefault("file_path", raw_inp.get("file_path") or raw_inp.get("path") or raw_inp.get("file") or "")
 		if canon:
 			norm["tool_name"] = canon
@@ -318,7 +598,19 @@ def emit_pre_tool_result(protocol, denied_reason=None, allow_reason=None, defaul
 		else:
 			print(json.dumps({"decision": "allow"}))
 		return 0
-	# Claude Code & Codex default
+	if protocol == "cursor":
+		if denied_reason:
+			print(json.dumps({"permission": "deny", "userMessage": denied_reason, "agentMessage": denied_reason}))
+		else:
+			print(json.dumps({"permission": "allow"}))
+		return 0
+	if protocol == "copilot":
+		if denied_reason:
+			print(json.dumps({"permissionDecision": "deny", "permissionDecisionReason": denied_reason}))
+		else:
+			print(json.dumps({"permissionDecision": "allow"}))
+		return 0
+	# Claude Code, Codex, Windsurf, Kiro, OpenCode default
 	if denied_reason:
 		sys.stderr.write(denied_reason.rstrip("\n") + "\n")
 		return 2

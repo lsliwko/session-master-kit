@@ -42,6 +42,17 @@ class TestProviderDetection(unittest.TestCase):
 		self.assertEqual(P.detect_provider_cmd("node /usr/lib/@google/gemini-cli/dist/index.js"), "gemini")
 		self.assertEqual(P.detect_provider_cmd("/opt/homebrew/bin/codex --full-auto"), "gpt")
 		self.assertEqual(P.detect_provider_cmd("node /usr/lib/@openai/codex/bin/codex.js"), "gpt")
+		# Additional coding-agent providers (10.6.0)
+		self.assertEqual(P.detect_provider_cmd("/usr/local/bin/cursor-agent --print"), "cursor")
+		self.assertEqual(P.detect_provider_cmd("/usr/local/bin/windsurf ."), "windsurf")
+		self.assertEqual(P.detect_provider_cmd("node /opt/cline/cli.js"), "cline")
+		self.assertEqual(P.detect_provider_cmd("/opt/homebrew/bin/opencode"), "opencode")
+		self.assertEqual(P.detect_provider_cmd("python3 -m aider --model sonnet"), "aider")
+		self.assertEqual(P.detect_provider_cmd("/opt/homebrew/bin/gh copilot suggest"), "copilot")
+		self.assertEqual(P.detect_provider_cmd("/usr/local/bin/copilot"), "copilot")
+		self.assertEqual(P.detect_provider_cmd("/usr/local/bin/kiro-cli chat"), "kiro")
+		self.assertEqual(P.detect_provider_cmd("q chat --trust-all-tools"), "kiro")
+		self.assertEqual(P.detect_provider_cmd("/opt/homebrew/bin/ollama serve"), "ollama")
 		self.assertIsNone(P.detect_provider_cmd("/usr/bin/python3 server.py"))
 
 	def test_model_tiers(self):
@@ -53,8 +64,57 @@ class TestProviderDetection(unittest.TestCase):
 		self.assertEqual(P.resolve_model_tier("light", provider="gemini"), "flash_lite")
 		self.assertEqual(P.resolve_model_tier("top", provider="gpt"), "gpt-5")
 		self.assertEqual(P.resolve_model_tier("deep", provider="gpt"), "o3")
+		self.assertEqual(P.resolve_model_tier("top", provider="cursor"), "claude-4-sonnet")
+		self.assertEqual(P.resolve_model_tier("top", provider="windsurf"), "swe-1")
+		self.assertEqual(P.resolve_model_tier("top", provider="ollama"), "qwen2.5-coder:32b")
 		# Explicit model names pass through untouched
 		self.assertEqual(P.resolve_model_tier("sonnet", provider="gemini"), "sonnet")
+		# Every provider in PROVIDERS has metadata and model tiers
+		for pid in P.PROVIDERS:
+			self.assertIn(pid, P.PROVIDER_METADATA)
+			self.assertIn(pid, P.DEFAULT_MODEL_TIERS)
+
+	def test_cursor_windsurf_copilot_hook_protocols(self):
+		# Cursor beforeShellExecution
+		proto, norm = P.normalize_hook_payload({
+			"cursor_version": "0.50.0",
+			"hook_event_name": "beforeShellExecution",
+			"conversation_id": "cur-123",
+			"command": "echo hi",
+		})
+		self.assertEqual(proto, "cursor")
+		self.assertEqual(norm["tool_name"], "Bash")
+		self.assertEqual(norm["tool_input"]["command"], "echo hi")
+		self.assertEqual(norm["session_id"], "cur-123")
+
+		# Windsurf Cascade pre_run_command
+		proto, norm = P.normalize_hook_payload({
+			"agent_action_name": "pre_run_command",
+			"trajectory_id": "ws-456",
+			"tool_info": {"command_line": "npm test"},
+		})
+		self.assertEqual(proto, "windsurf")
+		self.assertEqual(norm["tool_name"], "Bash")
+		self.assertEqual(norm["tool_input"]["command"], "npm test")
+		self.assertEqual(norm["session_id"], "ws-456")
+
+		# GitHub Copilot CLI preToolUse
+		proto, norm = P.normalize_hook_payload({
+			"hook_event_name": "preToolUse",
+			"toolName": "bash",
+			"toolArgs": json.dumps({"command": "git status"}),
+		})
+		self.assertEqual(proto, "copilot")
+		self.assertEqual(norm["tool_name"], "Bash")
+		self.assertEqual(norm["tool_input"]["command"], "git status")
+
+		# Cursor & Copilot hook response via write-gate-hook (allow)
+		res_cur = _run_hook(["master.py", "hook"], {"cursor_version": "0.50", "hook_event_name": "beforeShellExecution", "command": "ls"})
+		self.assertEqual(res_cur.returncode, 0)
+		self.assertEqual(json.loads(res_cur.stdout)["permission"], "allow")
+		res_cop = _run_hook(["master.py", "hook"], {"hook_event_name": "preToolUse", "toolName": "bash", "toolArgs": '{"command":"ls"}'})
+		self.assertEqual(res_cop.returncode, 0)
+		self.assertEqual(json.loads(res_cop.stdout)["permissionDecision"], "allow")
 
 
 class TestMultiProtocolHooks(unittest.TestCase):

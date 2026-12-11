@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "hooks": {
+    "beforeShellExecution": [
+      { "command": "python3 -I session-master-kit/master.py hook" }
+    ],
+    "afterFileEdit": [
+      { "command": "python3 -I session-master-kit/master.py post-hook" }
+    ],
+    "beforeSubmitPrompt": [
+      { "command": "python3 -I session-master-kit/main-context-hook.py" },
+      { "command": "python3 -I session-master-kit/master.py prompt-hook" }
+    ]
+  }
+}

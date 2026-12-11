@@ -870,5 +870,198 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertIn(f"### T{i} |", tmd)
 
 
+	def test_dashboard_start_and_prioritize_task_endpoints(self):
+		import socket, urllib.request
+		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
+		# Copy task_progress plugin so importance & in_progress state transitions work end-to-end
+		repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+		tp_src = os.path.join(repo_root, "examples", "plugins", "task_progress.py")
+		os.makedirs(os.path.join(self.kit, "plugins"), exist_ok=True)
+		shutil.copy2(tp_src, os.path.join(self.kit, "plugins", "task_progress.py"))
+		self.assertEqual(self.run_kit("master.py", "claim", "master-sp").returncode, 0)
+		self.assertEqual(self.run_kit("master.py", "t-reg", "--title", "Low prio task", "--est", "30m", "--importance", "low", "Test start and prioritize").returncode, 0)
+
+		sock = socket.socket()
+		sock.bind(("127.0.0.1", 0))
+		port = sock.getsockname()[1]
+		sock.close()
+		srv = subprocess.Popen(
+			[sys.executable, "-I", os.path.join(self.kit, "dashboard.py"), "--port", str(port)],
+			cwd=self.proj, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+		)
+		try:
+			for _ in range(30):
+				try:
+					urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=1).read()
+					break
+				except Exception:
+					time.sleep(0.1)
+
+			def post_json(path, payload):
+				req = urllib.request.Request(
+					f"http://127.0.0.1:{port}{path}",
+					data=json.dumps(payload).encode("utf-8"),
+					headers={"Content-Type": "application/json"},
+					method="POST",
+				)
+				with urllib.request.urlopen(req, timeout=5) as resp:
+					return resp.status, json.loads(resp.read().decode("utf-8"))
+
+			# Prioritize ladder: low -> medium -> high -> critical -> already_max
+			for expected_prev, expected_next in (("low", "medium"), ("medium", "high"), ("high", "critical")):
+				code, body = post_json("/api/t-prioritize", {"id": 1})
+				self.assertEqual(code, 200)
+				self.assertTrue(body["ok"])
+				self.assertEqual(body["prev_importance"], expected_prev)
+				self.assertEqual(body["importance"], expected_next)
+				self.assertFalse(body["already_max"])
+			code, body = post_json("/api/t-prioritize", {"id": 1})
+			self.assertEqual(code, 200)
+			self.assertTrue(body["already_max"])
+			self.assertEqual(body["importance"], "critical")
+
+			# Start task: marks in_progress and posts urgent trigger to master inbox
+			code, body = post_json("/api/t-start", {"id": 1})
+			self.assertEqual(code, 200)
+			self.assertTrue(body["ok"])
+			self.assertEqual(body["state"], "in_progress")
+			self.assertIsNotNone(body["inbox_post"])
+
+			with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=3) as resp:
+				snap = json.loads(resp.read().decode("utf-8"))
+				t1 = snap["tasks_detail"][0]
+				self.assertEqual(t1["importance"], "critical")
+				self.assertEqual(t1["state"], "in_progress")
+				self.assertIn("doing: started from dashboard", t1["ledger_status"])
+
+			r_inbox = self.run_kit("master.py", "inbox")
+			self.assertIn("START TASK T1 NOW", r_inbox.stdout)
+		finally:
+			srv.terminate()
+			try:
+				srv.wait(timeout=5)
+			except Exception:
+				srv.kill()
+
+
+	def test_provider_quota_check_hook_and_dashboard(self):
+		import socket, urllib.request
+		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
+		# Copy provider_quota plugin so `master.py quota ...` works
+		repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+		pq_plg = os.path.join(repo_root, "examples", "plugins", "provider_quota_plugin.py")
+		os.makedirs(os.path.join(self.kit, "plugins"), exist_ok=True)
+		shutil.copy2(pq_plg, os.path.join(self.kit, "plugins", "provider_quota_plugin.py"))
+		self.assertEqual(self.run_kit("master.py", "claim", "master-pq").returncode, 0)
+
+		# 1. Record Claude at 1% weekly remaining -> check must exit 2 (exhausted) and suggest healthy alternatives
+		r_set = self.run_kit("master.py", "quota", "set", "claude", "--remaining-pct", "1", "--window", "weekly")
+		self.assertEqual(r_set.returncode, 0, r_set.stderr + r_set.stdout)
+		r_chk = self.run_kit("master.py", "quota", "check", "claude", "--json")
+		self.assertEqual(r_chk.returncode, 2, r_chk.stderr + r_chk.stdout)
+		chk = json.loads(r_chk.stdout)
+		self.assertFalse(chk["allowed"])
+		self.assertEqual(chk["status"], "exhausted")
+		self.assertIn("gemini", chk["alternatives"])
+
+		# 2. Record Gemini at 12% daily -> check exits 1 (low warning, still allowed)
+		r_set2 = self.run_kit("master.py", "quota", "set", "gemini", "--remaining-pct", "12", "--window", "daily")
+		self.assertEqual(r_set2.returncode, 0, r_set2.stderr + r_set2.stdout)
+		r_chk2 = self.run_kit("master.py", "quota", "check", "gemini", "--json")
+		self.assertEqual(r_chk2.returncode, 1, r_chk2.stderr + r_chk2.stdout)
+		chk2 = json.loads(r_chk2.stdout)
+		self.assertTrue(chk2["allowed"])
+		self.assertEqual(chk2["status"], "low")
+
+		# 3. Native Codex telemetry probe via isolated CODEX_HOME
+		codex_home = os.path.join(self.tmp, "codex-home")
+		roll_dir = os.path.join(codex_home, "sessions", "2026", "12", "11")
+		os.makedirs(roll_dir, exist_ok=True)
+		with open(os.path.join(roll_dir, "rollout-test.jsonl"), "w", encoding="utf-8") as rf:
+			rf.write(json.dumps({
+				"type": "event_msg",
+				"payload": {
+					"type": "token_count",
+					"rate_limits": {
+						"primary": {"used_percent": 22.0, "window_minutes": 10080, "resets_at": time.time() + 86400},
+						"plan_type": "pro",
+					},
+				},
+			}) + "\n")
+		env_c = dict(self.env)
+		env_c["CODEX_HOME"] = codex_home
+		r_gpt = subprocess.run(
+			[sys.executable, "-I", os.path.join(self.kit, "provider_quota.py"), "check", "gpt", "--json"],
+			cwd=self.proj, env=env_c, capture_output=True, text=True, timeout=10,
+		)
+		self.assertEqual(r_gpt.returncode, 0, r_gpt.stderr + r_gpt.stdout)
+		gpt_chk = json.loads(r_gpt.stdout)
+		self.assertEqual(gpt_chk["quota"]["remaining_pct"], 78.0)
+		self.assertEqual(gpt_chk["quota"]["source"], "codex-telemetry")
+
+		# 4. Enable multi-provider (claude, gemini, gpt) -> main-context-hook must emit QUOTA SKIP for claude & QUOTA LOW for gemini
+		with open(os.path.join(self.state, "general-settings.json"), "w", encoding="utf-8") as gf:
+			json.dump({
+				"follow_master_only": False,
+				"enabled_providers": ["claude", "gemini", "gpt"],
+				"quota_thresholds": {"warn_below_pct": 20, "block_below_pct": 5, "skip_exhausted": True},
+			}, gf)
+		hook_in = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "master-pq"})
+		r_hook = subprocess.run(
+			[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
+			input=hook_in, cwd=self.proj, env=env_c, capture_output=True, text=True, timeout=10,
+		)
+		self.assertEqual(r_hook.returncode, 0, r_hook.stderr)
+		self.assertIn("QUOTA SKIP", r_hook.stdout)
+		self.assertIn("claude (1% weekly left)", r_hook.stdout)
+		self.assertIn("QUOTA LOW WARNING", r_hook.stdout)
+		self.assertIn("gemini (12% daily left)", r_hook.stdout)
+
+		# 5. Dashboard POST /api/provider-quota & thresholds persistence
+		sock = socket.socket()
+		sock.bind(("127.0.0.1", 0))
+		port = sock.getsockname()[1]
+		sock.close()
+		srv = subprocess.Popen(
+			[sys.executable, "-I", os.path.join(self.kit, "dashboard.py"), "--port", str(port)],
+			cwd=self.proj, env=env_c, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+		)
+		try:
+			for _ in range(30):
+				try:
+					urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=1).read()
+					break
+				except Exception:
+					time.sleep(0.1)
+
+			def post_json(path, payload):
+				req = urllib.request.Request(
+					f"http://127.0.0.1:{port}{path}",
+					data=json.dumps(payload).encode("utf-8"),
+					headers={"Content-Type": "application/json"},
+					method="POST",
+				)
+				with urllib.request.urlopen(req, timeout=5) as resp:
+					return resp.status, json.loads(resp.read().decode("utf-8"))
+
+			code, body = post_json("/api/general-settings", {
+				"quota_thresholds": {"warn_below_pct": 25, "block_below_pct": 10, "skip_exhausted": True},
+			})
+			self.assertEqual(code, 200)
+			self.assertEqual(body["general_settings"]["quota_thresholds"]["warn_below_pct"], 25.0)
+			self.assertEqual(body["general_settings"]["quota_thresholds"]["block_below_pct"], 10.0)
+
+			code, body = post_json("/api/provider-quota", {"provider": "claude", "clear": True})
+			self.assertEqual(code, 200)
+			claude_cat = [c for c in body["general_settings"]["providers_catalog"] if c["id"] == "claude"][0]
+			self.assertFalse(claude_cat["quota"]["has_override"])
+		finally:
+			srv.terminate()
+			try:
+				srv.wait(timeout=5)
+			except Exception:
+				srv.kill()
+
+
 if __name__ == "__main__":
 	unittest.main()

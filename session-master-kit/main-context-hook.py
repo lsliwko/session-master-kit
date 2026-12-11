@@ -114,22 +114,35 @@ def check(path):
 	return lvl
 
 
-def provider_policy_notice():
-	"""Surface multi-provider model delegation policy when enabled in .state/general-settings.json."""
-	gs_path = os.path.join(STATE, "general-settings.json")
-	if not os.path.isfile(gs_path):
+def _load_provider_quota():
+	pq_path = os.path.join(KIT_DIR, "provider_quota.py")
+	if not os.path.isfile(pq_path):
 		return None
+	prev = sys.dont_write_bytecode
+	sys.dont_write_bytecode = True
 	try:
-		with open(gs_path, encoding="utf-8") as f:
-			gs = json.load(f)
+		spec = importlib.util.spec_from_file_location("session_master_provider_quota", pq_path)
+		mod = importlib.util.module_from_spec(spec)
+		spec.loader.exec_module(mod)
+		return mod
 	except Exception:
 		return None
-	if not isinstance(gs, dict) or gs.get("follow_master_only", True):
-		return None
-	enabled = [p for p in (gs.get("enabled_providers") or []) if p in P.PROVIDERS]
-	enabled = list(dict.fromkeys(enabled))
-	if not enabled:
-		return None
+	finally:
+		sys.dont_write_bytecode = prev
+
+
+def provider_policy_notice():
+	"""Surface multi-provider delegation policy and provider quota warnings from general-settings & provider_quota."""
+	gs = {}
+	gs_path = os.path.join(STATE, "general-settings.json")
+	if os.path.isfile(gs_path):
+		try:
+			with open(gs_path, encoding="utf-8") as f:
+				doc = json.load(f)
+			if isinstance(doc, dict):
+				gs = doc
+		except Exception:
+			pass
 	master_prov = None
 	try:
 		with open(os.path.join(STATE, "master.json"), encoding="utf-8") as f:
@@ -138,17 +151,63 @@ def provider_policy_notice():
 			master_prov = (lk.get("provider") or "").strip().lower() or None
 	except Exception:
 		pass
-	if len(enabled) == 1 and master_prov and enabled[0] == master_prov:
-		return None
-	cfg_tiers = _FULL_CFG.get("model_tiers") if isinstance(_FULL_CFG.get("model_tiers"), dict) else {}
-	parts = []
+
+	follow_only = gs.get("follow_master_only", True)
+	enabled = [p for p in (gs.get("enabled_providers") or []) if p in P.PROVIDERS]
+	enabled = list(dict.fromkeys(enabled))
+	if follow_only or not enabled:
+		enabled = [master_prov] if (master_prov in P.PROVIDERS) else []
+
+	pq = _load_provider_quota()
+	quotas = {}
+	thresholds = {}
+	if pq is not None and enabled:
+		try:
+			quotas = pq.probe_all_providers(state_dir=STATE, config=_FULL_CFG, general_settings=gs)
+			thresholds = pq.resolve_thresholds(config=_FULL_CFG, general_settings=gs)
+		except Exception:
+			quotas = {}
+
+	skip_exhausted = thresholds.get("skip_exhausted", True)
+	usable = []
+	skipped = []
+	lows = []
 	for pid in enabled:
-		tiers = cfg_tiers.get(pid) if isinstance(cfg_tiers.get(pid), dict) else P.DEFAULT_MODEL_TIERS.get(pid, {})
-		models = "/".join(str(v) for v in tiers.values() if v)
-		parts.append(f"{pid} ({models})" if models else pid)
-	if len(enabled) > 1:
-		return f"PROVIDER POLICY (multi-provider enabled): master session may use/delegate models across {', '.join(parts)}."
-	return f"PROVIDER POLICY: allowed session provider = {', '.join(parts)}."
+		q = quotas.get(pid)
+		if q and q.get("status") == "exhausted":
+			pct = q.get("remaining_pct")
+			win = q.get("window") or "quota"
+			label = f"{pid} ({pct:.0f}% {win} left)" if pct is not None else f"{pid} (exhausted)"
+			if skip_exhausted:
+				skipped.append(label)
+				continue
+			lows.append(label)
+		elif q and q.get("status") == "low":
+			pct = q.get("remaining_pct")
+			win = q.get("window") or "quota"
+			lows.append(f"{pid} ({pct:.0f}% {win} left)" if pct is not None else f"{pid} (low)")
+		usable.append(pid)
+
+	is_multi = (not follow_only) and (len(enabled) > 1 or (enabled and master_prov and enabled != [master_prov]))
+	notices = []
+	if is_multi:
+		cfg_tiers = _FULL_CFG.get("model_tiers") if isinstance(_FULL_CFG.get("model_tiers"), dict) else {}
+		parts = []
+		for pid in usable:
+			tiers = cfg_tiers.get(pid) if isinstance(cfg_tiers.get(pid), dict) else P.DEFAULT_MODEL_TIERS.get(pid, {})
+			models = "/".join(str(v) for v in tiers.values() if v)
+			q = quotas.get(pid)
+			qtag = f", {q['remaining_pct']:.0f}% left" if (q and q.get("remaining_pct") is not None) else ""
+			parts.append(f"{pid} ({models}{qtag})" if models else pid)
+		if parts:
+			notices.append(f"PROVIDER POLICY (multi-provider enabled): master session may use/delegate models across {', '.join(parts)}.")
+		else:
+			notices.append("PROVIDER POLICY WARNING: all enabled providers are currently exhausted below quota threshold.")
+	if skipped:
+		notices.append(f"QUOTA SKIP: avoid delegating to exhausted provider(s): {', '.join(skipped)} (threshold <= {thresholds.get('block_below_pct', 5):.0f}%).")
+	if lows:
+		notices.append(f"QUOTA LOW WARNING: {', '.join(lows)} (warn threshold <= {thresholds.get('warn_below_pct', 20):.0f}%) — check quota before heavy delegation.")
+	return "\n".join(notices) if notices else None
 
 
 def unread_inbox_notice():

@@ -36,6 +36,7 @@ def _load(name):
 
 M = _load("master")
 P = M.P
+PQ = _load("provider_quota") if os.path.isfile(os.path.join(KIT_DIR, "provider_quota.py")) else None
 
 
 def _load_task_progress_plugin():
@@ -58,20 +59,15 @@ def _load_task_progress_plugin():
 TP = _load_task_progress_plugin()
 
 _PROVIDER_LABELS = {
-	"claude": "Claude Code",
-	"gemini": "Gemini / Antigravity",
-	"gpt": "GPT / Codex",
+	pid: (P.PROVIDER_METADATA.get(pid, {}).get("label") or pid)
+	for pid in P.PROVIDERS
 }
 
 
 def _detect_provider_available(prov):
 	"""Best-effort local availability check for a provider CLI/runtime."""
-	if prov == "claude":
-		return bool(shutil.which("claude")) or os.path.isdir(os.path.expanduser("~/.claude"))
-	if prov == "gemini":
-		return bool(shutil.which("gemini") or shutil.which("agy")) or os.path.isdir(os.path.expanduser("~/.gemini"))
-	if prov == "gpt":
-		return bool(shutil.which("codex")) or os.path.isdir(os.path.expanduser("~/.codex"))
+	if hasattr(P, "detect_provider_available"):
+		return bool(P.detect_provider_available(prov))
 	return False
 
 
@@ -109,42 +105,80 @@ def _read_general_settings(master_provider=None):
 
 	cross_provider_allowed = (len(effective) > 1) or (effective != [mp])
 	cfg_tiers = M.CONFIG.get("model_tiers") if isinstance(M.CONFIG.get("model_tiers"), dict) else {}
+	quotas = PQ.probe_all_providers(state_dir=M.STATE, config=M.CONFIG, general_settings=raw) if PQ is not None else {}
+	thresholds = (
+		PQ.resolve_thresholds(config=M.CONFIG, general_settings=raw)
+		if PQ is not None else {"warn_below_pct": 20.0, "block_below_pct": 5.0, "skip_exhausted": True}
+	)
+	quota_warnings = []
 	catalog = []
 	for pid in P.PROVIDERS:
 		tiers = cfg_tiers.get(pid) if isinstance(cfg_tiers.get(pid), dict) else P.DEFAULT_MODEL_TIERS.get(pid, {})
 		models = [str(v) for v in tiers.values() if v]
+		q = quotas.get(pid) or {
+			"provider": pid, "remaining_pct": None, "status": "unknown", "window": "",
+			"resets_at": "", "source": "none", "detail": "", "used_24h_tokens": 0, "used_7d_tokens": 0,
+			"used_24h_usd": 0.0, "used_7d_usd": 0.0, "has_override": False,
+		}
+		if pid in effective and q.get("status") in ("exhausted", "low"):
+			pct_s = f"{q['remaining_pct']:.0f}%" if q.get("remaining_pct") is not None else "?"
+			win_s = f" {q['window']}" if q.get("window") else ""
+			lbl = _PROVIDER_LABELS.get(pid, pid)
+			if q.get("status") == "exhausted" and thresholds.get("skip_exhausted", True):
+				quota_warnings.append(f"Auto-skip {lbl} ({pct_s}{win_s} left <= {thresholds['block_below_pct']:.0f}%)")
+			else:
+				quota_warnings.append(f"Low quota: {lbl} ({pct_s}{win_s} left)")
 		catalog.append({
 			"id": pid,
 			"label": _PROVIDER_LABELS.get(pid, pid),
+			"hooks_file": (P.PROVIDER_METADATA.get(pid, {}) or {}).get("hooks_file", ""),
 			"models": models,
 			"detected": _detect_provider_available(pid),
 			"is_master": pid == mp,
 			"enabled": pid in effective,
+			"quota": q,
 		})
+	# Order: master first, then enabled, then locally detected, then remaining in canonical order
+	order_idx = {pid: idx for idx, pid in enumerate(P.PROVIDERS)}
+	catalog.sort(key=lambda c: (
+		0 if c["is_master"] else 1,
+		0 if c["enabled"] else 1,
+		0 if c["detected"] else 1,
+		order_idx.get(c["id"], 999),
+	))
 	return {
 		"master_provider": mp,
 		"follow_master_only": follow_master_only,
 		"enabled_providers": effective,
 		"cross_provider_allowed": cross_provider_allowed,
+		"quota_thresholds": thresholds,
+		"quota_warnings": quota_warnings,
 		"updated_at": str(raw.get("updated_at") or ""),
 		"providers_catalog": catalog,
 	}
 
 
-def _save_general_settings(enabled_providers=None, follow_master_only=False):
-	"""Persist allowed session providers to .state/general-settings.json (atomic write)."""
+def _save_general_settings(enabled_providers=None, follow_master_only=None, quota_thresholds=None):
+	"""Persist allowed session providers & quota thresholds to .state/general-settings.json (atomic write)."""
 	lock = M.read_lock() or {}
 	mp = (lock.get("provider") or P.env_provider_hint() or "claude").strip().lower()
 	if mp not in P.PROVIDERS:
 		mp = "claude"
 
-	if follow_master_only:
-		doc = {
-			"follow_master_only": True,
-			"enabled_providers": [],
-			"updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-		}
-	else:
+	existing = {}
+	try:
+		with open(_general_settings_path(), encoding="utf-8") as f:
+			d = json.load(f)
+		if isinstance(d, dict):
+			existing = d
+	except Exception:
+		pass
+
+	doc = dict(existing)
+	if follow_master_only is True:
+		doc["follow_master_only"] = True
+		doc["enabled_providers"] = []
+	elif enabled_providers is not None:
 		if not isinstance(enabled_providers, list):
 			return False, {"error": "enabled_providers must be a list"}
 		clean = []
@@ -157,11 +191,34 @@ def _save_general_settings(enabled_providers=None, follow_master_only=False):
 		if not clean:
 			return False, {"error": "select at least one provider"}
 		is_default = (clean == [mp])
-		doc = {
-			"follow_master_only": is_default,
-			"enabled_providers": [] if is_default else clean,
-			"updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-		}
+		doc["follow_master_only"] = is_default
+		doc["enabled_providers"] = [] if is_default else clean
+	elif "follow_master_only" not in doc:
+		doc["follow_master_only"] = True
+		doc["enabled_providers"] = []
+
+	if quota_thresholds is not None:
+		if not isinstance(quota_thresholds, dict):
+			return False, {"error": "quota_thresholds must be an object"}
+		cur_th = dict(doc.get("quota_thresholds") or {})
+		try:
+			if "warn_below_pct" in quota_thresholds:
+				w = float(quota_thresholds["warn_below_pct"])
+				if w < 0 or w > 100:
+					return False, {"error": "warn_below_pct must be 0..100"}
+				cur_th["warn_below_pct"] = round(w, 1)
+			if "block_below_pct" in quota_thresholds:
+				b = float(quota_thresholds["block_below_pct"])
+				if b < 0 or b > 100:
+					return False, {"error": "block_below_pct must be 0..100"}
+				cur_th["block_below_pct"] = round(b, 1)
+			if "skip_exhausted" in quota_thresholds:
+				cur_th["skip_exhausted"] = bool(quota_thresholds["skip_exhausted"])
+		except (TypeError, ValueError):
+			return False, {"error": "quota threshold values must be numbers"}
+		doc["quota_thresholds"] = cur_th
+
+	doc["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
 
 	path = _general_settings_path()
 	try:
@@ -175,6 +232,29 @@ def _save_general_settings(enabled_providers=None, follow_master_only=False):
 
 	gs = _read_general_settings(master_provider=mp)
 	return True, {"ok": True, "general_settings": gs}
+
+
+def _update_provider_quota(provider, remaining_pct=None, window="weekly", resets_at="", note="", clear=False):
+	"""Record or clear a provider's remaining quota % from the dashboard."""
+	if PQ is None:
+		return False, {"error": "provider_quota module not available"}
+	if clear:
+		ok, msg = PQ.clear_quota_override(M.STATE, provider)
+		if not ok:
+			return False, {"error": msg}
+		gs = _read_general_settings()
+		return True, {"ok": True, "message": msg, "general_settings": gs}
+	ok, payload = PQ.save_quota_override(
+		M.STATE, provider, remaining_pct=remaining_pct, window=window, resets_at=resets_at, note=note, source="dashboard",
+	)
+	if not ok:
+		return False, {"error": payload}
+	gs = _read_general_settings()
+	return True, {
+		"ok": True,
+		"message": f"{provider}: recorded {payload['remaining_pct']:.0f}% {payload['window']} remaining.",
+		"general_settings": gs,
+	}
 
 
 def _parse_md_fields(block):
@@ -243,6 +323,8 @@ def _load_task_progress_db():
 def _collect_tasks_detail():
 	"""Merge open tasks from ledger/open-tasks.md with live progress, status, ETA, and history from task_progress.db."""
 	progress_by_id, history_by_id = _load_task_progress_db()
+	prio_overrides = _load_task_priority_overrides() if TP is None else {}
+	imp_rank_map = {"low": 1, "medium": 2, "high": 3, "critical": 4}
 
 	open_tasks = []
 	tasks_detail = []
@@ -261,11 +343,14 @@ def _collect_tasks_detail():
 				inferred = "in_progress" if ls_low.startswith(("doing", "in_progress", "in progress")) else (
 					"blocked" if ls_low.startswith(("blocked", "waiting", "paused", "hold")) else "idle"
 				)
+				ov_imp = prio_overrides.get(str(tid), "medium")
+				if ov_imp not in imp_rank_map:
+					ov_imp = "medium"
 				view = {
 					"task_id": tid,
 					"state": inferred,
-					"importance": "medium",
-					"importance_rank": 2,
+					"importance": ov_imp,
+					"importance_rank": imp_rank_map[ov_imp],
 					"progress_pct": 0,
 					"progress_source": "none",
 					"est_seconds": None,
@@ -1007,15 +1092,34 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False):
 
 		note_html = f"<div class='task-note muted'>{e(note)}</div>" if note else ""
 		bar_w = pct if pct > 0 else (2 if state == "in_progress" else 0)
-		close_btn_html = (
-			f"<button type='button' class='item-close-btn' data-close-kind='task' data-close-id='{e(str(tid))}' "
-			f"title='Close task T{e(str(tid))}' aria-label='Close task T{e(str(tid))}'>Close</button>"
-			if (closable and state != "done") else ""
-		)
+		action_btns_html = ""
+		if closable and state != "done":
+			next_imp_map = {"low": "medium", "medium": "high", "high": "critical", "critical": "critical"}
+			next_imp = next_imp_map.get(imp, "high")
+			start_dis = " disabled" if state == "in_progress" else ""
+			start_title = (
+				f"Task T{tid} is already in progress"
+				if state == "in_progress"
+				else f"Start task T{tid} now (marks in_progress and triggers master)"
+			)
+			prio_dis = " disabled" if imp == "critical" else ""
+			prio_title = (
+				f"Task T{tid} is already CRITICAL (max priority)"
+				if imp == "critical"
+				else f"Prioritize task T{tid} ({imp.upper()} -> {next_imp.upper()})"
+			)
+			action_btns_html = (
+				f"<button type='button' class='item-start-btn' data-start-task='{e(str(tid))}'{start_dis} "
+				f"title='{e(start_title)}' aria-label='Start task T{e(str(tid))}'>Start</button>"
+				f"<button type='button' class='item-prio-btn' data-prio-task='{e(str(tid))}'{prio_dis} "
+				f"title='{e(prio_title)}' aria-label='Prioritize task T{e(str(tid))}'>Prioritize</button>"
+				f"<button type='button' class='item-close-btn' data-close-kind='task' data-close-id='{e(str(tid))}' "
+				f"title='Close task T{e(str(tid))}' aria-label='Close task T{e(str(tid))}'>Close</button>"
+			)
 		items.append(
 			f"<div class='task-item clickable' role='button' tabindex='0' data-kind='task' data-id='{e(str(tid))}' title='Click for task details'>"
 			f"<div class='task-head'><span class='task-title'><b>T{e(str(tid))}</b> · {e(title)}</span>"
-			f"<span class='pill-group'><span class='pill imp-{e(imp)}'>{e(imp_label)}</span><span class='pill pill-{e(state)}'>{e(state_label)}</span>{close_btn_html}</span></div>"
+			f"<span class='pill-group'><span class='pill imp-{e(imp)}'>{e(imp_label)}</span><span class='pill pill-{e(state)}'>{e(state_label)}</span>{action_btns_html}</span></div>"
 			f"<div class='meter'><div class='{bar_cls}' style='width:{bar_w}%'></div></div>"
 			f"<div class='task-meta muted'>{' · '.join(meta_parts)}</div>"
 			f"{note_html}"
@@ -1179,22 +1283,55 @@ def render_html(snap, auto_refresh=True):
 		chk = " checked" if pc.get("enabled") else ""
 		master_pill = "<span class='pill pill-in_progress'>MASTER</span>" if pc.get("is_master") else ""
 		avail_pill = "<span class='pill pill-done'>AVAILABLE</span>" if pc.get("detected") else "<span class='pill pill-idle'>NOT DETECTED</span>"
+		q = pc.get("quota") or {}
+		q_st = q.get("status") or "unknown"
+		q_rem = q.get("remaining_pct")
+		q_win = q.get("window") or ""
+		if q_st == "exhausted":
+			q_lbl = f"{q_rem:.0f}% · SKIP" if q_rem is not None else "EXHAUSTED"
+			quota_pill = f"<span class='pill pill-failed' title='{e(q.get('detail') or '')}'>{e(q_lbl)}</span>"
+		elif q_st == "low":
+			q_lbl = f"LOW {q_rem:.0f}%" if q_rem is not None else "LOW"
+			quota_pill = f"<span class='pill pill-blocked' title='{e(q.get('detail') or '')}'>{e(q_lbl)}</span>"
+		elif q_st == "ok" and q_rem is not None:
+			q_lbl = f"{q_rem:.0f}% {q_win}".strip()
+			quota_pill = f"<span class='pill pill-done' title='{e(q.get('detail') or '')}'>{e(q_lbl)}</span>"
+		else:
+			u7 = int(q.get("used_7d_tokens") or 0)
+			q_lbl = f"7d: {_fmt_k(u7)}" if u7 > 0 else "QUOTA ?"
+			quota_pill = f"<span class='pill pill-idle' title='{e(q.get('detail') or 'No quota signal')}'>{e(q_lbl)}</span>"
+		quota_btn = (
+			f"<button type='button' class='gs-quota-btn' data-gs-quota-prov='{e(pc['id'])}' "
+			f"title='Record remaining quota % for {e(pc['label'])}'>Quota</button>"
+			if auto_refresh else ""
+		)
 		models_txt = " · ".join(pc.get("models") or [])
 		gs_rows.append(
-			f"<label class='gs-prov-row'>"
-			f"<input type='checkbox' name='gs_prov_{e(pc['id'])}' data-gs-prov='{e(pc['id'])}'{chk}{gs_disabled}>"
-			f"<span class='gs-prov-info'><span class='gs-prov-head'><b>{e(pc['label'])}</b>"
-			f"<span class='pill-group'>{master_pill}{avail_pill}</span></span>"
-			f"<span class='gs-prov-models muted'>{e(models_txt)}</span></span></label>"
+			f"<div class='gs-prov-row'>"
+			f"<input type='checkbox' id='smk-gs-cb-{e(pc['id'])}' name='gs_prov_{e(pc['id'])}' data-gs-prov='{e(pc['id'])}'{chk}{gs_disabled}>"
+			f"<label class='gs-prov-info' for='smk-gs-cb-{e(pc['id'])}'><span class='gs-prov-head'><b>{e(pc['label'])}</b>"
+			f"<span class='pill-group'>{master_pill}{avail_pill}{quota_pill}{quota_btn}</span></span>"
+			f"<span class='gs-prov-models muted'>{e(models_txt)}</span></label></div>"
 		)
 	gs_prov_html = "".join(gs_rows)
 	gs_enabled_labels = [pc["label"] for pc in (gs.get("providers_catalog") or []) if pc.get("enabled")]
+	gs_warn_list = gs.get("quota_warnings") or []
+	gs_warn_suffix = (" · ⚠ " + "; ".join(gs_warn_list)) if gs_warn_list else ""
 	if gs.get("cross_provider_allowed"):
-		gs_policy_cls = "gs-policy multi"
-		gs_policy_txt = f"Multi-provider enabled: master session can use models from {', '.join(gs_enabled_labels)}."
+		gs_policy_cls = "gs-policy multi" + (" warn" if gs_warn_list else "")
+		gs_policy_txt = f"Multi-provider enabled: master session can use models from {', '.join(gs_enabled_labels)}.{gs_warn_suffix}"
 	else:
-		gs_policy_cls = "gs-policy"
-		gs_policy_txt = f"Master provider only (default): using models from {', '.join(gs_enabled_labels) or gs.get('master_provider', 'master')}."
+		gs_policy_cls = "gs-policy" + (" warn" if gs_warn_list else "")
+		gs_policy_txt = f"Master provider only (default): using models from {', '.join(gs_enabled_labels) or gs.get('master_provider', 'master')}.{gs_warn_suffix}"
+	qt = gs.get("quota_thresholds") or {"warn_below_pct": 20, "block_below_pct": 5, "skip_exhausted": True}
+	qt_skip_chk = " checked" if qt.get("skip_exhausted", True) else ""
+	gs_quota_cfg_html = (
+		f"<div class='gs-quota-cfg'>"
+		f"<label>Warn &le; <input id='smk-gs-warn-pct' type='number' min='0' max='100' step='1' value='{int(round(float(qt.get('warn_below_pct', 20))))}'{gs_disabled}>%</label>"
+		f"<label>Skip &le; <input id='smk-gs-block-pct' type='number' min='0' max='100' step='1' value='{int(round(float(qt.get('block_below_pct', 5))))}'{gs_disabled}>%</label>"
+		f"<label><input id='smk-gs-skip-ex' type='checkbox'{qt_skip_chk}{gs_disabled}> Auto-skip exhausted</label>"
+		f"</div>"
+	)
 	gs_reset_html = (
 		"<div class='gs-actions'><button type='button' id='smk-gs-reset' class='reset-btn'>Default (master only)</button>"
 		"<span id='smk-gs-status' class='q-status'></span></div>"
@@ -1367,8 +1504,20 @@ def render_html(snap, auto_refresh=True):
   .q-status.err {{ color:var(--danger); }}
   .btn-add-task {{ background:#16304d; color:var(--accent); border:1px solid #2b5a8a; border-radius:6px; padding:2px 9px; font-size:11px; font-weight:600; cursor:pointer; white-space:nowrap; }}
   .btn-add-task:hover {{ background:#1f6feb; color:#fff; border-color:#388bfd; }}
+  .item-start-btn {{ background:#132a1d; color:#3fb950; border:1px solid #238636; border-radius:10px; padding:1px 7px; font-size:10px; font-weight:600; cursor:pointer; line-height:1.4; white-space:nowrap; }}
+  .item-start-btn:hover:not(:disabled) {{ color:#fff; background:#238636; border-color:#3fb950; }}
+  .item-start-btn:disabled {{ opacity:.45; cursor:default; }}
+  .item-prio-btn {{ background:#2b2313; color:#d29922; border:1px solid #6e5013; border-radius:10px; padding:1px 7px; font-size:10px; font-weight:600; cursor:pointer; line-height:1.4; white-space:nowrap; }}
+  .item-prio-btn:hover:not(:disabled) {{ color:#fff; background:#9e6a03; border-color:#d29922; }}
+  .item-prio-btn:disabled {{ opacity:.45; cursor:default; }}
   .item-close-btn {{ background:#222736; color:var(--muted); border:1px solid var(--border); border-radius:10px; padding:1px 7px; font-size:10px; font-weight:600; cursor:pointer; line-height:1.4; white-space:nowrap; }}
   .item-close-btn:hover {{ color:#ff7b72; background:#421b1b; border-color:#7a2e2e; }}
+  .btn-success {{ background:#238636; color:#fff; border:1px solid #2ea043; border-radius:6px; padding:5px 12px; font-size:12px; font-weight:600; cursor:pointer; }}
+  .btn-success:hover:not(:disabled) {{ background:#2ea043; }}
+  .btn-success:disabled {{ opacity:.5; cursor:default; }}
+  .btn-warn {{ background:#9e6a03; color:#fff; border:1px solid #d29922; border-radius:6px; padding:5px 12px; font-size:12px; font-weight:600; cursor:pointer; }}
+  .btn-warn:hover:not(:disabled) {{ background:#bb8009; }}
+  .btn-warn:disabled {{ opacity:.5; cursor:default; }}
   .btn-danger {{ background:#8b2635; color:#fff; border:1px solid #da3633; border-radius:6px; padding:5px 12px; font-size:12px; font-weight:600; cursor:pointer; }}
   .btn-danger:hover {{ background:#b62324; }}
   .btn-danger:disabled {{ opacity:.5; cursor:default; }}
@@ -1388,6 +1537,11 @@ def render_html(snap, auto_refresh=True):
   .gs-prov-models {{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
   .gs-policy {{ margin-top:8px; padding:7px 9px; border-radius:6px; font-size:11px; background:#121824; border:1px solid var(--border); color:var(--muted); }}
   .gs-policy.multi {{ border-color:#2b5a8a; color:#9ecbff; }}
+  .gs-policy.warn {{ border-color:#9e6a03; color:#f2cc60; }}
+  .gs-quota-btn {{ background:#1a2232; color:var(--muted); border:1px solid var(--border); border-radius:10px; padding:1px 6px; font-size:10px; font-weight:600; cursor:pointer; line-height:1.4; }}
+  .gs-quota-btn:hover {{ color:var(--fg); border-color:var(--accent); }}
+  .gs-quota-cfg {{ display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin-top:8px; font-size:11px; color:var(--muted); }}
+  .gs-quota-cfg input[type="number"] {{ width:46px; background:#0f1117; color:var(--fg); border:1px solid var(--border); border-radius:4px; padding:2px 4px; font-size:11px; }}
   .gs-actions {{ display:flex; align-items:center; gap:8px; margin-top:8px; }}
 </style>
 </head>
@@ -1482,6 +1636,7 @@ def render_html(snap, auto_refresh=True):
     <div class="card-body">
       <div class="detail-label" style="margin-top:0">Session Providers</div>
       <div class="gs-prov-list" id="smk-gs-providers">{gs_prov_html}</div>
+      {gs_quota_cfg_html}
       <div id="smk-gs-policy" class="{gs_policy_cls}">{e(gs_policy_txt)}</div>
       {gs_reset_html}
     </div>
@@ -1626,10 +1781,26 @@ def render_html(snap, auto_refresh=True):
     html += '<div class="detail-section"><div class="detail-label">Update Estimate (Master or Sub-Agent)</div>';
     html += '<div class="cmd-box">python3 -I session-master-kit/master.py t-est ' + esc(t.id) + ' --state in_progress --pct 50 --remaining 30m --by agent-name --note "milestone"</div></div>';
     if (data.auto_refresh && state !== 'done') {{
-      html += '<div class="detail-section"><div class="q-actions"><button type="button" id="smk-modal-close-task-btn" class="btn-danger">Close Task T' + esc(t.id) + '</button></div></div>';
+      const startDis = state === 'in_progress' ? ' disabled' : '';
+      const prioDis = imp === 'critical' ? ' disabled' : '';
+      html += '<div class="detail-section"><div class="q-actions">'
+        + '<button type="button" id="smk-modal-start-task-btn" class="btn-success"' + startDis + '>Start T' + esc(t.id) + '</button>'
+        + '<button type="button" id="smk-modal-prio-task-btn" class="btn-warn"' + prioDis + '>Prioritize T' + esc(t.id) + '</button>'
+        + '<button type="button" id="smk-modal-close-task-btn" class="btn-danger">Close Task T' + esc(t.id) + '</button>'
+        + '<span id="smk-modal-task-action-status" class="q-status"></span>'
+        + '</div></div>';
     }}
 
     bodyEl.innerHTML = html;
+    const modalTaskSt = document.getElementById('smk-modal-task-action-status');
+    const modalStartTaskBtn = document.getElementById('smk-modal-start-task-btn');
+    if (modalStartTaskBtn) {{
+      modalStartTaskBtn.addEventListener('click', function() {{ triggerTaskAction('start', t.id, modalStartTaskBtn, modalTaskSt); }});
+    }}
+    const modalPrioTaskBtn = document.getElementById('smk-modal-prio-task-btn');
+    if (modalPrioTaskBtn) {{
+      modalPrioTaskBtn.addEventListener('click', function() {{ triggerTaskAction('prioritize', t.id, modalPrioTaskBtn, modalTaskSt); }});
+    }}
     const modalCloseTaskBtn = document.getElementById('smk-modal-close-task-btn');
     if (modalCloseTaskBtn) {{
       modalCloseTaskBtn.addEventListener('click', function() {{ openCloseItemModal('task', t.id); }});
@@ -1902,7 +2073,56 @@ def render_html(snap, auto_refresh=True):
     if (noteInp) setTimeout(function() {{ noteInp.focus(); }}, 10);
   }}
 
+  function triggerTaskAction(action, id, btnEl, statusEl) {{
+    if (!data.auto_refresh) return;
+    const isStart = action === 'start';
+    const endpoint = isStart ? '/api/t-start' : '/api/t-prioritize';
+    const origText = btnEl ? btnEl.textContent : '';
+    if (btnEl) {{
+      btnEl.disabled = true;
+      btnEl.textContent = isStart ? 'Starting...' : 'Bumping...';
+    }}
+    if (statusEl) {{
+      statusEl.className = 'q-status muted';
+      statusEl.textContent = (isStart ? 'Starting T' : 'Prioritizing T') + id + '...';
+    }}
+    fetch(endpoint, {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ id: id }})
+    }}).then(function(resp) {{
+      return resp.json().then(function(j) {{ return {{ ok: resp.ok && j.ok, data: j }}; }});
+    }}).then(function(res) {{
+      if (res.ok) {{
+        if (statusEl) {{
+          statusEl.className = 'q-status ok';
+          statusEl.textContent = ((res.data && res.data.message) || 'Updated!') + ' Refreshing...';
+        }}
+        setTimeout(function() {{ window.location.reload(); }}, 300);
+      }} else {{
+        if (btnEl) {{ btnEl.disabled = false; btnEl.textContent = origText; }}
+        const errMsg = (res.data && res.data.error) || ('Failed to ' + action + ' T' + id);
+        if (statusEl) {{ statusEl.className = 'q-status err'; statusEl.textContent = errMsg; }}
+      }}
+    }}).catch(function(err) {{
+      if (btnEl) {{ btnEl.disabled = false; btnEl.textContent = origText; }}
+      if (statusEl) {{ statusEl.className = 'q-status err'; statusEl.textContent = 'Request failed: ' + err; }}
+    }});
+  }}
+
   document.addEventListener('click', function(ev) {{
+    const startTaskBtn = ev.target && ev.target.closest ? ev.target.closest('.item-start-btn[data-start-task]') : null;
+    if (startTaskBtn) {{
+      ev.stopPropagation();
+      if (!startTaskBtn.disabled) triggerTaskAction('start', startTaskBtn.dataset.startTask, startTaskBtn, null);
+      return;
+    }}
+    const prioTaskBtn = ev.target && ev.target.closest ? ev.target.closest('.item-prio-btn[data-prio-task]') : null;
+    if (prioTaskBtn) {{
+      ev.stopPropagation();
+      if (!prioTaskBtn.disabled) triggerTaskAction('prioritize', prioTaskBtn.dataset.prioTask, prioTaskBtn, null);
+      return;
+    }}
     const closeItemBtn = ev.target && ev.target.closest ? ev.target.closest('.item-close-btn[data-close-kind]') : null;
     if (closeItemBtn) {{
       ev.stopPropagation();
@@ -2672,6 +2892,9 @@ def render_html(snap, auto_refresh=True):
     const policyEl = document.getElementById('smk-gs-policy');
     const statusEl = document.getElementById('smk-gs-status');
     const resetGsBtn = document.getElementById('smk-gs-reset');
+    const warnInp = document.getElementById('smk-gs-warn-pct');
+    const blockInp = document.getElementById('smk-gs-block-pct');
+    const skipExCb = document.getElementById('smk-gs-skip-ex');
     if (!listEl || !data.auto_refresh) return;
     const catalogById = {{}};
     ((data.general_settings && data.general_settings.providers_catalog) || []).forEach(function(pc) {{
@@ -2679,16 +2902,19 @@ def render_html(snap, auto_refresh=True):
     }});
     function updatePolicyUi(gs) {{
       if (!gs) return;
+      (gs.providers_catalog || []).forEach(function(pc) {{ catalogById[pc.id] = pc; }});
       const enabled = gs.enabled_providers || [];
       listEl.querySelectorAll('input[data-gs-prov]').forEach(function(cb) {{
         cb.checked = enabled.indexOf(cb.dataset.gsProv) !== -1;
       }});
       const labels = enabled.map(function(id) {{ return (catalogById[id] && catalogById[id].label) || id; }});
+      const warns = gs.quota_warnings || [];
+      const warnSuffix = warns.length ? (' · ⚠ ' + warns.join('; ')) : '';
       if (policyEl) {{
-        policyEl.className = gs.cross_provider_allowed ? 'gs-policy multi' : 'gs-policy';
-        policyEl.textContent = gs.cross_provider_allowed
+        policyEl.className = (gs.cross_provider_allowed ? 'gs-policy multi' : 'gs-policy') + (warns.length ? ' warn' : '');
+        policyEl.textContent = (gs.cross_provider_allowed
           ? ('Multi-provider enabled: master session can use models from ' + labels.join(', ') + '.')
-          : ('Master provider only (default): using models from ' + (labels.join(', ') || gs.master_provider || 'master') + '.');
+          : ('Master provider only (default): using models from ' + (labels.join(', ') || gs.master_provider || 'master') + '.')) + warnSuffix;
       }}
     }}
     function saveGeneralSettings(payload) {{
@@ -2711,6 +2937,65 @@ def render_html(snap, auto_refresh=True):
         if (statusEl) {{ statusEl.className = 'q-status err'; statusEl.textContent = 'Error: ' + err; }}
       }});
     }}
+    function openQuotaModal(pid) {{
+      const pc = catalogById[pid];
+      if (!pc) return;
+      const q = pc.quota || {{}};
+      titleEl.innerHTML = 'Provider Quota · ' + esc(pc.label);
+      subEl.textContent = q.detail || 'Record observed remaining quota % (e.g. from /usage)';
+      const curRem = (q.remaining_pct != null) ? String(q.remaining_pct) : '';
+      const curWin = q.window || 'weekly';
+      let html = '<form id="smk-pq-form" class="t-form">';
+      html += '<div class="t-grid">';
+      html += '<div class="t-field"><label for="smk-pq-pct">Remaining % (0-100)</label><input id="smk-pq-pct" type="number" min="0" max="100" step="0.5" class="t-input" value="' + esc(curRem) + '" placeholder="e.g. 1 or 85"></div>';
+      html += '<div class="t-field"><label for="smk-pq-win">Window</label><select id="smk-pq-win" class="t-select">';
+      ['weekly', 'daily', '5h', 'monthly'].forEach(function(w) {{
+        html += '<option value="' + w + '"' + (curWin === w ? ' selected' : '') + '>' + w + '</option>';
+      }});
+      html += '</select></div>';
+      html += '<div class="t-field"><label for="smk-pq-reset">Resets at (optional ISO)</label><input id="smk-pq-reset" type="text" class="t-input" value="' + esc(q.resets_at || '') + '" placeholder="e.g. 2026-12-18T00:00"></div>';
+      html += '</div>';
+      html += '<div class="q-actions"><button type="submit" id="smk-pq-save" class="btn-primary">Save Quota</button>'
+        + '<button type="button" id="smk-pq-clear" class="reset-btn">Clear Override</button>'
+        + '<span id="smk-pq-status" class="q-status"></span></div></form>';
+      bodyEl.innerHTML = html;
+      const fEl = document.getElementById('smk-pq-form');
+      const pctEl = document.getElementById('smk-pq-pct');
+      const winEl = document.getElementById('smk-pq-win');
+      const rstEl = document.getElementById('smk-pq-reset');
+      const clrBtn = document.getElementById('smk-pq-clear');
+      const stEl = document.getElementById('smk-pq-status');
+      function sendQuota(body) {{
+        if (stEl) {{ stEl.className = 'q-status muted'; stEl.textContent = 'Saving...'; }}
+        fetch('/api/provider-quota', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify(body)
+        }}).then(function(r) {{ return r.json().then(function(j) {{ return {{ ok: r.ok && j.ok, data: j }}; }}); }})
+          .then(function(res) {{
+            if (res.ok) {{
+              if (stEl) {{ stEl.className = 'q-status ok'; stEl.textContent = (res.data.message || 'Saved!') + ' Refreshing...'; }}
+              setTimeout(function() {{ window.location.reload(); }}, 300);
+            }} else {{
+              if (stEl) {{ stEl.className = 'q-status err'; stEl.textContent = (res.data && res.data.error) || 'Failed'; }}
+            }}
+          }}).catch(function(err) {{
+            if (stEl) {{ stEl.className = 'q-status err'; stEl.textContent = 'Error: ' + err; }}
+          }});
+      }}
+      if (fEl) fEl.addEventListener('submit', function(ev) {{
+        ev.preventDefault();
+        sendQuota({{ provider: pid, remaining_pct: pctEl ? pctEl.value : '', window: winEl ? winEl.value : 'weekly', resets_at: rstEl ? rstEl.value.trim() : '' }});
+      }});
+      if (clrBtn) clrBtn.addEventListener('click', function() {{
+        sendQuota({{ provider: pid, clear: true }});
+      }});
+      modalOpen = true;
+      modal.classList.add('open');
+      modal.setAttribute('aria-hidden', 'false');
+      if (badgeEl) badgeEl.textContent = origBadge + ' · refresh paused';
+      if (pctEl) setTimeout(function() {{ pctEl.focus(); }}, 10);
+    }}
     listEl.querySelectorAll('input[data-gs-prov]').forEach(function(cb) {{
       cb.addEventListener('change', function() {{
         const checked = Array.from(listEl.querySelectorAll('input[data-gs-prov]:checked')).map(function(el) {{ return el.dataset.gsProv; }});
@@ -2722,6 +3007,25 @@ def render_html(snap, auto_refresh=True):
         saveGeneralSettings({{ enabled_providers: checked, follow_master_only: false }});
       }});
     }});
+    listEl.querySelectorAll('.gs-quota-btn[data-gs-quota-prov]').forEach(function(btn) {{
+      btn.addEventListener('click', function(ev) {{
+        ev.preventDefault();
+        ev.stopPropagation();
+        openQuotaModal(btn.dataset.gsQuotaProv);
+      }});
+    }});
+    function saveThresholds() {{
+      saveGeneralSettings({{
+        quota_thresholds: {{
+          warn_below_pct: warnInp ? Number(warnInp.value) : 20,
+          block_below_pct: blockInp ? Number(blockInp.value) : 5,
+          skip_exhausted: skipExCb ? Boolean(skipExCb.checked) : true
+        }}
+      }});
+    }}
+    if (warnInp) warnInp.addEventListener('change', saveThresholds);
+    if (blockInp) blockInp.addEventListener('change', saveThresholds);
+    if (skipExCb) skipExCb.addEventListener('change', saveThresholds);
     if (resetGsBtn) {{
       resetGsBtn.addEventListener('click', function() {{
         saveGeneralSettings({{ follow_master_only: true }});
@@ -2907,6 +3211,198 @@ def _add_task(title, description="", importance="medium", est="", category=""):
 	}
 
 
+def _task_priority_overrides_path():
+	return os.path.join(M.STATE, "task-priorities.json")
+
+
+def _load_task_priority_overrides():
+	try:
+		with open(_task_priority_overrides_path(), encoding="utf-8") as f:
+			d = json.load(f)
+		return d if isinstance(d, dict) else {}
+	except Exception:
+		return {}
+
+
+def _save_task_priority_override(tid, imp):
+	path = _task_priority_overrides_path()
+	os.makedirs(os.path.dirname(path), exist_ok=True)
+	data = _load_task_priority_overrides()
+	data[str(tid)] = imp
+	tmp = f"{path}.tmp.{os.getpid()}"
+	with open(tmp, "w", encoding="utf-8") as f:
+		json.dump(data, f, indent=2)
+		f.flush()
+		os.fsync(f.fileno())
+	os.replace(tmp, path)
+
+
+def _lookup_open_task(tid):
+	"""Return open task dict for numeric tid (or None if not open/not found)."""
+	try:
+		n = int(str(tid).lstrip("Tt"))
+	except (TypeError, ValueError):
+		return None, "invalid task id"
+	if n <= 0:
+		return None, "task id must be positive"
+	_open_lines, details = _collect_tasks_detail()
+	for t in details:
+		if int(t.get("id") or 0) == n:
+			return t, None
+	return None, f"open task T{n} not found"
+
+
+def _prioritize_task(tid):
+	"""Bump open task T<tid> importance +1 (low -> medium -> high -> critical) and notify master inbox."""
+	task, err = _lookup_open_task(tid)
+	if err:
+		return False, {"error": err}
+	n = int(task["id"])
+	title = task.get("title") or f"T{n}"
+	cur = str(task.get("importance") or "medium").strip().lower()
+	ladder = ["low", "medium", "high", "critical"]
+	if cur not in ladder:
+		cur = "medium"
+	idx = ladder.index(cur)
+	if idx >= len(ladder) - 1:
+		return True, {
+			"ok": True,
+			"task_id": n,
+			"prev_importance": "critical",
+			"importance": "critical",
+			"already_max": True,
+			"message": f"T{n} is already CRITICAL (max priority).",
+		}
+	nxt = ladder[idx + 1]
+	env, lock = _master_env()
+	master_py = os.path.join(KIT_DIR, "master.py")
+	if TP is not None:
+		try:
+			proc = subprocess.run(
+				[
+					sys.executable, "-I", master_py, "t-est", str(n),
+					"--importance", nxt,
+					"--by", "dashboard",
+					"--note", f"Prioritized from dashboard ({cur} -> {nxt})",
+				],
+				cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=20,
+			)
+		except Exception as ex:
+			return False, {"error": f"failed to prioritize task: {ex}"}
+		if proc.returncode != 0:
+			return False, {"error": (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()}
+	else:
+		try:
+			_save_task_priority_override(n, nxt)
+		except Exception as ex:
+			return False, {"error": f"failed to save priority: {ex}"}
+
+	post_num = None
+	try:
+		p_post = subprocess.run(
+			[
+				sys.executable, "-I", master_py, "post", "--from", "dashboard",
+				f"Task T{n} prioritized from dashboard: {cur.upper()} -> {nxt.upper()} ({title}).",
+			],
+			cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=15,
+		)
+		if p_post.returncode == 0:
+			m_post = re.search(r"posted #(\d+)", p_post.stdout or "")
+			if m_post:
+				post_num = int(m_post.group(1))
+	except Exception:
+		pass
+	return True, {
+		"ok": True,
+		"task_id": n,
+		"prev_importance": cur,
+		"importance": nxt,
+		"already_max": False,
+		"inbox_post": post_num,
+		"master": (lock or {}).get("name") or "(none)",
+		"message": f"T{n} priority bumped: {cur.upper()} -> {nxt.upper()}.",
+	}
+
+
+def _start_task(tid):
+	"""Start open task T<tid> immediately: mark in_progress, update ledger status, and trigger master."""
+	task, err = _lookup_open_task(tid)
+	if err:
+		return False, {"error": err}
+	n = int(task["id"])
+	title = task.get("title") or f"T{n}"
+	imp = str(task.get("importance") or "medium").strip().lower()
+	env, lock = _master_env()
+	master_py = os.path.join(KIT_DIR, "master.py")
+
+	if TP is not None:
+		try:
+			proc = subprocess.run(
+				[
+					sys.executable, "-I", master_py, "t-est", str(n),
+					"--state", "in_progress",
+					"--by", "dashboard",
+					"--note", "Started from dashboard",
+				],
+				cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=20,
+			)
+		except Exception as ex:
+			return False, {"error": f"failed to start task: {ex}"}
+		if proc.returncode != 0:
+			return False, {"error": (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()}
+
+	try:
+		p_st = subprocess.run(
+			[sys.executable, "-I", master_py, "t-status", str(n), "doing: started from dashboard"],
+			cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=20,
+		)
+		if p_st.returncode != 0 and TP is None:
+			return False, {"error": (p_st.stderr or p_st.stdout or f"exit {p_st.returncode}").strip()}
+	except Exception as ex:
+		if TP is None:
+			return False, {"error": f"failed to update task status: {ex}"}
+
+	inbox_text = (
+		f"START TASK T{n} NOW (triggered from dashboard): {title} "
+		f"[priority={imp}] — marked in_progress; master please begin execution immediately."
+	)
+	post_num = None
+	try:
+		p_post = subprocess.run(
+			[sys.executable, "-I", master_py, "post", "--from", "dashboard", inbox_text],
+			cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=15,
+		)
+		if p_post.returncode == 0:
+			m_post = re.search(r"posted #(\d+)", p_post.stdout or "")
+			if m_post:
+				post_num = int(m_post.group(1))
+	except Exception:
+		pass
+
+	# Also queue an immediate Antigravity PreInvocation nudge if the master has a session_id
+	try:
+		sid = (lock or {}).get("session_id")
+		if sid and hasattr(P, "queue_antigravity_nudge"):
+			P.queue_antigravity_nudge(M.STATE, sid, f"DASHBOARD TRIGGER: {inbox_text}")
+	except Exception:
+		pass
+
+	master_name = (lock or {}).get("name") or "(none)"
+	msg = f"Started T{n} (in_progress)"
+	if post_num is not None:
+		msg += f" & triggered master {master_name} (#{post_num})."
+	else:
+		msg += f" for master {master_name}."
+	return True, {
+		"ok": True,
+		"task_id": n,
+		"state": "in_progress",
+		"inbox_post": post_num,
+		"master": master_name,
+		"message": msg,
+	}
+
+
 def _close_task(tid, outcome="done", result=""):
 	"""Close open task T<tid> via master.py t-done and notify master inbox."""
 	try:
@@ -2998,7 +3494,7 @@ def serve(port=8765):
 
 		def do_POST(self):
 			route = self.path.split("?", 1)[0]
-			if route not in ("/api/q-answer", "/api/t-add", "/api/t-close", "/api/q-close", "/api/general-settings"):
+			if route not in ("/api/q-answer", "/api/t-add", "/api/t-close", "/api/t-start", "/api/t-prioritize", "/api/q-close", "/api/general-settings", "/api/provider-quota"):
 				self._send_json(404, {"ok": False, "error": "not found"})
 				return
 			origin = self.headers.get("Origin") or ""
@@ -3024,12 +3520,27 @@ def serve(port=8765):
 			if route == "/api/general-settings":
 				ok, payload = _save_general_settings(
 					enabled_providers=data.get("enabled_providers"),
-					follow_master_only=bool(data.get("follow_master_only")),
+					follow_master_only=data.get("follow_master_only") if "follow_master_only" in data else None,
+					quota_thresholds=data.get("quota_thresholds"),
 				)
 				if ok:
 					self._send_json(200, payload)
 				else:
 					self._send_json(400, {"ok": False, "error": payload.get("error") or "failed to save settings"})
+				return
+			if route == "/api/provider-quota":
+				ok, payload = _update_provider_quota(
+					data.get("provider"),
+					remaining_pct=data.get("remaining_pct"),
+					window=data.get("window") or "weekly",
+					resets_at=data.get("resets_at") or "",
+					note=data.get("note") or "",
+					clear=bool(data.get("clear")),
+				)
+				if ok:
+					self._send_json(200, payload)
+				else:
+					self._send_json(400, {"ok": False, "error": payload.get("error") or "failed to update quota"})
 				return
 			if route == "/api/q-answer":
 				ok, msg = _answer_question(data.get("id"), data.get("answer"))
@@ -3037,6 +3548,20 @@ def serve(port=8765):
 					self._send_json(200, {"ok": True, "message": msg})
 				else:
 					self._send_json(400, {"ok": False, "error": msg})
+				return
+			if route == "/api/t-start":
+				ok, payload = _start_task(data.get("id"))
+				if ok:
+					self._send_json(200, payload)
+				else:
+					self._send_json(400, {"ok": False, "error": payload.get("error") or "failed to start task"})
+				return
+			if route == "/api/t-prioritize":
+				ok, payload = _prioritize_task(data.get("id"))
+				if ok:
+					self._send_json(200, payload)
+				else:
+					self._send_json(400, {"ok": False, "error": payload.get("error") or "failed to prioritize task"})
 				return
 			if route == "/api/t-close":
 				ok, msg = _close_task(data.get("id"), outcome=data.get("outcome") or "done", result=data.get("result") or "")
