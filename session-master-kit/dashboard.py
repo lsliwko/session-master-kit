@@ -11,6 +11,8 @@ import html
 import importlib.util
 import json
 import os
+import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -55,6 +57,125 @@ def _load_task_progress_plugin():
 
 TP = _load_task_progress_plugin()
 
+_PROVIDER_LABELS = {
+	"claude": "Claude Code",
+	"gemini": "Gemini / Antigravity",
+	"gpt": "GPT / Codex",
+}
+
+
+def _detect_provider_available(prov):
+	"""Best-effort local availability check for a provider CLI/runtime."""
+	if prov == "claude":
+		return bool(shutil.which("claude")) or os.path.isdir(os.path.expanduser("~/.claude"))
+	if prov == "gemini":
+		return bool(shutil.which("gemini") or shutil.which("agy")) or os.path.isdir(os.path.expanduser("~/.gemini"))
+	if prov == "gpt":
+		return bool(shutil.which("codex")) or os.path.isdir(os.path.expanduser("~/.codex"))
+	return False
+
+
+def _general_settings_path():
+	return os.path.join(M.STATE, "general-settings.json")
+
+
+def _read_general_settings(master_provider=None):
+	"""Load project general settings (allowed session providers; default = master session provider only)."""
+	lock = M.read_lock() or {}
+	mp = (master_provider or lock.get("provider") or P.env_provider_hint() or "claude").strip().lower()
+	if mp not in P.PROVIDERS:
+		mp = "claude"
+
+	raw = {}
+	cfg_gs = M.CONFIG.get("general_settings")
+	if isinstance(cfg_gs, dict):
+		raw.update(cfg_gs)
+	try:
+		with open(_general_settings_path(), encoding="utf-8") as f:
+			doc = json.load(f)
+		if isinstance(doc, dict):
+			raw.update(doc)
+	except Exception:
+		pass
+
+	follow_master_only = bool(raw.get("follow_master_only", True))
+	saved_provs = [p for p in (raw.get("enabled_providers") or []) if p in P.PROVIDERS]
+	saved_provs = list(dict.fromkeys(saved_provs))
+	if follow_master_only or not saved_provs:
+		effective = [mp]
+		follow_master_only = True
+	else:
+		effective = saved_provs
+
+	cross_provider_allowed = (len(effective) > 1) or (effective != [mp])
+	cfg_tiers = M.CONFIG.get("model_tiers") if isinstance(M.CONFIG.get("model_tiers"), dict) else {}
+	catalog = []
+	for pid in P.PROVIDERS:
+		tiers = cfg_tiers.get(pid) if isinstance(cfg_tiers.get(pid), dict) else P.DEFAULT_MODEL_TIERS.get(pid, {})
+		models = [str(v) for v in tiers.values() if v]
+		catalog.append({
+			"id": pid,
+			"label": _PROVIDER_LABELS.get(pid, pid),
+			"models": models,
+			"detected": _detect_provider_available(pid),
+			"is_master": pid == mp,
+			"enabled": pid in effective,
+		})
+	return {
+		"master_provider": mp,
+		"follow_master_only": follow_master_only,
+		"enabled_providers": effective,
+		"cross_provider_allowed": cross_provider_allowed,
+		"updated_at": str(raw.get("updated_at") or ""),
+		"providers_catalog": catalog,
+	}
+
+
+def _save_general_settings(enabled_providers=None, follow_master_only=False):
+	"""Persist allowed session providers to .state/general-settings.json (atomic write)."""
+	lock = M.read_lock() or {}
+	mp = (lock.get("provider") or P.env_provider_hint() or "claude").strip().lower()
+	if mp not in P.PROVIDERS:
+		mp = "claude"
+
+	if follow_master_only:
+		doc = {
+			"follow_master_only": True,
+			"enabled_providers": [],
+			"updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+		}
+	else:
+		if not isinstance(enabled_providers, list):
+			return False, {"error": "enabled_providers must be a list"}
+		clean = []
+		for p in enabled_providers:
+			ps = str(p or "").strip().lower()
+			if ps not in P.PROVIDERS:
+				return False, {"error": f"unknown provider: {ps}"}
+			if ps not in clean:
+				clean.append(ps)
+		if not clean:
+			return False, {"error": "select at least one provider"}
+		is_default = (clean == [mp])
+		doc = {
+			"follow_master_only": is_default,
+			"enabled_providers": [] if is_default else clean,
+			"updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+		}
+
+	path = _general_settings_path()
+	try:
+		os.makedirs(os.path.dirname(path), exist_ok=True)
+		tmp = f"{path}.tmp.{os.getpid()}"
+		with open(tmp, "w", encoding="utf-8") as f:
+			json.dump(doc, f, indent=2)
+		os.replace(tmp, path)
+	except OSError as ex:
+		return False, {"error": f"failed to write general settings: {ex}"}
+
+	gs = _read_general_settings(master_provider=mp)
+	return True, {"ok": True, "general_settings": gs}
+
 
 def _parse_md_fields(block):
 	"""Parse '- Key: Value' bullet lines (including indented continuations) from a ledger markdown block."""
@@ -77,8 +198,8 @@ def _parse_md_fields(block):
 	return fields, order
 
 
-def _collect_tasks_detail():
-	"""Merge open tasks from ledger/open-tasks.md with live progress, status, ETA, and history from task_progress.db."""
+def _load_task_progress_db():
+	"""Read task_progress + task_progress_history from SQLite read-only when task_progress plugin is active."""
 	now = time.time()
 	progress_by_id = {}
 	history_by_id = {}
@@ -116,6 +237,12 @@ def _collect_tasks_detail():
 					conn.close()
 				except Exception:
 					pass
+	return progress_by_id, history_by_id
+
+
+def _collect_tasks_detail():
+	"""Merge open tasks from ledger/open-tasks.md with live progress, status, ETA, and history from task_progress.db."""
+	progress_by_id, history_by_id = _load_task_progress_db()
 
 	open_tasks = []
 	tasks_detail = []
@@ -171,27 +298,9 @@ def _collect_tasks_detail():
 	return open_tasks, tasks_detail
 
 
-def _collect_recent_done_tasks(limit=10):
+def _collect_recent_done_tasks(limit=50):
 	"""Collect recently completed tasks with progress/timing metadata so the dashboard stays informative when open_tasks == 0."""
-	progress_by_id = {}
-	history_by_id = {}
-	if TP is not None:
-		conn = None
-		try:
-			conn = TP.open_db(_task_progress_db_path())
-			now = time.time()
-			for r in TP._all_rows(conn):
-				tid = int(r["task_id"])
-				progress_by_id[tid] = TP.compute_view(r, now=now)
-				history_by_id[tid] = TP.get_history(conn, tid, limit=15)
-		except Exception:
-			pass
-		finally:
-			if conn is not None:
-				try:
-					conn.close()
-				except Exception:
-					pass
+	progress_by_id, history_by_id = _load_task_progress_db()
 	done_detail = []
 	try:
 		_, _, done_t = M.t_load()
@@ -208,6 +317,8 @@ def _collect_recent_done_tasks(limit=10):
 				"updated_at": None, "updated_by": "ledger", "note": fields.get("Result", ""),
 			}
 			item = dict(view)
+			if fields.get("Result") and len(fields["Result"]) > len(item.get("note") or ""):
+				item["note"] = fields["Result"]
 			item["id"] = tid
 			item["title"] = title
 			item["ledger_status"] = ledger_status
@@ -366,7 +477,7 @@ def _collect_window_breakdowns(stats_rows):
 			row["daily_tokens"] += fresh
 			row["daily_runs"] += 1
 
-	by_agent = sorted(agents_map.values(), key=lambda r: (-r["weekly_tokens"], -r["daily_tokens"], r["agent"]))[:12]
+	by_agent = sorted(agents_map.values(), key=lambda r: (-r["weekly_tokens"], -r["daily_tokens"], r["agent"]))[:50]
 
 	return {
 		"windows": {
@@ -385,7 +496,7 @@ def _collect_window_breakdowns(stats_rows):
 				"agents": int(ov_week.get("agents", 0)),
 			},
 		},
-		"by_task_group": by_task_group[:12],
+		"by_task_group": by_task_group[:50],
 		"by_agent": by_agent,
 	}
 
@@ -757,12 +868,16 @@ def collect_snapshot():
 	# Running first, then newest start descending
 	running_sub = [s for s in subagent_contexts if s["state"] == "RUNNING"]
 	other_sub = sorted([s for s in subagent_contexts if s["state"] != "RUNNING"], key=lambda s: (s["start"] or "", s["last_tokens"]), reverse=True)
-	subagent_contexts = (running_sub + other_sub)[:16]
+	subagent_contexts = (running_sub + other_sub)[:50]
 
 	file_locks = M.read_file_locks(prune=True) if hasattr(M, "read_file_locks") else {}
+	inbox_posts, inbox_cur = M.read_inbox() if hasattr(M, "read_inbox") else ([], 0)
+	inbox_unread = max(0, len(inbox_posts) - int(inbox_cur or 0))
 	usage_reports = _collect_window_breakdowns(stats_rows)
 
 	hourly_all, hourly_by_prov = _collect_hourly_tokens_24h(stats_rows)
+	master_prov = lock.get("provider") or latest_prov or ""
+	general_settings = _read_general_settings(master_provider=master_prov)
 	return {
 		"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
 		"project": os.path.basename(M.PROJECT),
@@ -771,10 +886,13 @@ def collect_snapshot():
 		"master": {
 			"name": lock.get("name") or "(none)",
 			"pid": lock.get("pid"),
+			"fence_token": lock.get("fence_token"),
 			"provider": lock.get("provider") or "",
 			"alive": master_alive,
 			"since": lock.get("since") or "",
+			"inbox_unread": inbox_unread,
 		},
+		"general_settings": general_settings,
 		"context": {
 			"last_tokens": latest_ctx,
 			"soft": int(lim.get("soft", 200000)),
@@ -795,7 +913,7 @@ def collect_snapshot():
 			"cold_cache_tokens": cold_tokens,
 		},
 		"by_provider": by_provider,
-		"by_activity": sorted(by_activity.items(), key=lambda kv: -kv[1])[:10],
+		"by_activity": sorted(by_activity.items(), key=lambda kv: -kv[1])[:30],
 		"usage_windows": usage_reports["windows"],
 		"hourly_tokens_24h": hourly_all,
 		"hourly_tokens_24h_by_provider": hourly_by_prov,
@@ -832,7 +950,7 @@ def _fmt_dur(sec):
 	return (f"{h}h {m}m" if h else f"{m}m")
 
 
-def _render_task_cards(tasks_detail, fallback_open_tasks, e):
+def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False):
 	if not tasks_detail:
 		if not fallback_open_tasks:
 			return "<p class='muted'>No open tasks</p>"
@@ -854,7 +972,7 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e):
 		overdue = bool(t.get("overdue"))
 		eta_disp = t.get("eta_display") or "—"
 		updated_by = t.get("updated_by") or ""
-		note = t.get("note") or ""
+		note = t.get("note") or t.get("task") or ""
 
 		if overdue or state == "failed":
 			bar_cls = "danger"
@@ -889,10 +1007,15 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e):
 
 		note_html = f"<div class='task-note muted'>{e(note)}</div>" if note else ""
 		bar_w = pct if pct > 0 else (2 if state == "in_progress" else 0)
+		close_btn_html = (
+			f"<button type='button' class='item-close-btn' data-close-kind='task' data-close-id='{e(str(tid))}' "
+			f"title='Close task T{e(str(tid))}' aria-label='Close task T{e(str(tid))}'>Close</button>"
+			if (closable and state != "done") else ""
+		)
 		items.append(
 			f"<div class='task-item clickable' role='button' tabindex='0' data-kind='task' data-id='{e(str(tid))}' title='Click for task details'>"
 			f"<div class='task-head'><span class='task-title'><b>T{e(str(tid))}</b> · {e(title)}</span>"
-			f"<span class='pill-group'><span class='pill imp-{e(imp)}'>{e(imp_label)}</span><span class='pill pill-{e(state)}'>{e(state_label)}</span></span></div>"
+			f"<span class='pill-group'><span class='pill imp-{e(imp)}'>{e(imp_label)}</span><span class='pill pill-{e(state)}'>{e(state_label)}</span>{close_btn_html}</span></div>"
 			f"<div class='meter'><div class='{bar_cls}' style='width:{bar_w}%'></div></div>"
 			f"<div class='task-meta muted'>{' · '.join(meta_parts)}</div>"
 			f"{note_html}"
@@ -901,7 +1024,7 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e):
 	return "".join(items)
 
 
-def _render_question_cards(questions_detail, fallback_open_questions, e):
+def _render_question_cards(questions_detail, fallback_open_questions, e, closable=False):
 	if not questions_detail:
 		if not fallback_open_questions:
 			return "<p class='muted'>No open questions</p>"
@@ -918,10 +1041,15 @@ def _render_question_cards(questions_detail, fallback_open_questions, e):
 		if default_txt:
 			meta.append(f"Default: {default_txt[:60]}")
 		meta_html = f"<div class='task-meta muted'>{' · '.join(e(x) for x in meta)}</div>" if meta else ""
+		close_btn_html = (
+			f"<button type='button' class='item-close-btn' data-close-kind='question' data-close-id='{e(str(qid))}' "
+			f"title='Close question Q{e(str(qid))}' aria-label='Close question Q{e(str(qid))}'>Close</button>"
+			if closable else ""
+		)
 		items.append(
 			f"<div class='task-item clickable' role='button' tabindex='0' data-kind='question' data-id='{e(str(qid))}' title='Click for question details'>"
 			f"<div class='task-head'><span class='task-title'><b>Q{e(str(qid))}</b> · {e(title)}</span>"
-			f"<span class='pill pill-{st_cls}'>{e(status.upper())}</span></div>"
+			f"<span class='pill-group'><span class='pill pill-{st_cls}'>{e(status.upper())}</span>{close_btn_html}</span></div>"
 			f"{meta_html}"
 			f"</div>"
 		)
@@ -979,7 +1107,7 @@ def render_html(snap, auto_refresh=True):
 	m = snap["master"]
 
 	prov_rows = "".join(
-		f"<tr><td>{e(p)}</td><td>{v['sessions']}</td><td>{_fmt_k(v['fresh'])}</td><td>{_fmt_k(v['total_in'])}</td><td>${v['est_usd']:.2f}</td></tr>"
+		f"<tr class='data-row' data-prov='{e(p)}' data-sessions='{v['sessions']}' data-fresh='{v['fresh']}' data-total-in='{v['total_in']}' data-usd='{v['est_usd']:.6f}'><td>{e(p)}</td><td>{v['sessions']}</td><td>{_fmt_k(v['fresh'])}</td><td>{_fmt_k(v['total_in'])}</td><td>${v['est_usd']:.2f}</td></tr>"
 		for p, v in sorted(snap["by_provider"].items())
 	) or "<tr><td colspan='5'>No transcript data yet</td></tr>"
 
@@ -1006,7 +1134,7 @@ def render_html(snap, auto_refresh=True):
 			sc_meta = " · ".join(x for x in (sc.get("provider"), sc.get("model")) if x)
 			peak_note = f" (peak {_fmt_k(sc_peak)})" if sc_peak > sc_last else ""
 			sub_rows.append(
-				f"<div class='subctx-row'>"
+				f"<div class='subctx-row' data-state='{e(sc_st)}'>"
 				f"<div class='subctx-head'><span><b>{e(sc.get('name') or 'agent')}</b>"
 				f"{' <span class=\"muted\">' + e(sc_meta) + '</span>' if sc_meta else ''}</span>"
 				f"<span><span class='muted'>{_fmt_k(sc_last)} / {_fmt_k(sc_cap)}{peak_note}</span> "
@@ -1018,30 +1146,77 @@ def render_html(snap, auto_refresh=True):
 	else:
 		subctx_html = "<div class='subctx-wrap muted' style='font-size:11px'>Subagents: none active or recorded yet</div>"
 
-	task_html = _render_task_cards(snap.get("tasks_detail") or [], snap["open_tasks"], e)
+	task_html = f"<div class='tasks-open-list'>{_render_task_cards(snap.get('tasks_detail') or [], snap['open_tasks'], e, closable=bool(auto_refresh))}</div>"
 	chart_select_html, chart_24h_html = _render_token_chart_24h(snap.get("hourly_tokens_24h_by_provider") or snap.get("hourly_tokens_24h") or [], e)
 	recent_done = snap.get("recent_done_tasks") or []
 	if recent_done:
-		done_cards = _render_task_cards(recent_done, [], e)
+		done_cards = _render_task_cards(recent_done, [], e, closable=False)
 		open_attr = " open" if not snap["open_tasks"] else ""
 		task_html += (
-			f"<details{open_attr} style='margin-top:12px'>"
-			f"<summary class='muted' style='cursor:pointer;font-size:12px'>Recently Completed ({len(recent_done)})</summary>"
-			f"<div style='margin-top:8px'>{done_cards}</div></details>"
+			f"<details class='tasks-recent-details'{open_attr} style='margin-top:12px'>"
+			f"<summary class='muted tasks-recent-summary' style='cursor:pointer;font-size:12px'>Recently Completed ({len(recent_done)})</summary>"
+			f"<div class='tasks-recent-list' style='margin-top:8px'>{done_cards}</div></details>"
 		)
-	q_html = _render_question_cards(snap.get("questions_detail") or [], snap["open_questions"], e)
+	q_html = _render_question_cards(snap.get("questions_detail") or [], snap["open_questions"], e, closable=bool(auto_refresh))
+	try:
+		task_cats = list(M._submod("ledger").T_CATEGORIES)
+	except Exception:
+		task_cats = list(M.CONFIG.get("task_categories") or ("code", "ui", "test", "docs", "ops", "kit"))
 	embedded_data = _safe_json_for_script({
 		"tasks": (snap.get("tasks_detail") or []) + recent_done,
 		"questions": snap.get("questions_detail") or [],
+		"master": snap.get("master") or {},
+		"general_settings": snap.get("general_settings") or {},
+		"has_task_progress": bool(TP is not None),
+		"task_categories": task_cats,
 		"auto_refresh": bool(auto_refresh),
 		"refresh_seconds": int(snap.get("refresh_seconds") or 5),
 	})
+	gs = snap.get("general_settings") or _read_general_settings(m.get("provider"))
+	gs_disabled = "" if auto_refresh else " disabled"
+	gs_rows = []
+	for pc in gs.get("providers_catalog") or []:
+		chk = " checked" if pc.get("enabled") else ""
+		master_pill = "<span class='pill pill-in_progress'>MASTER</span>" if pc.get("is_master") else ""
+		avail_pill = "<span class='pill pill-done'>AVAILABLE</span>" if pc.get("detected") else "<span class='pill pill-idle'>NOT DETECTED</span>"
+		models_txt = " · ".join(pc.get("models") or [])
+		gs_rows.append(
+			f"<label class='gs-prov-row'>"
+			f"<input type='checkbox' name='gs_prov_{e(pc['id'])}' data-gs-prov='{e(pc['id'])}'{chk}{gs_disabled}>"
+			f"<span class='gs-prov-info'><span class='gs-prov-head'><b>{e(pc['label'])}</b>"
+			f"<span class='pill-group'>{master_pill}{avail_pill}</span></span>"
+			f"<span class='gs-prov-models muted'>{e(models_txt)}</span></span></label>"
+		)
+	gs_prov_html = "".join(gs_rows)
+	gs_enabled_labels = [pc["label"] for pc in (gs.get("providers_catalog") or []) if pc.get("enabled")]
+	if gs.get("cross_provider_allowed"):
+		gs_policy_cls = "gs-policy multi"
+		gs_policy_txt = f"Multi-provider enabled: master session can use models from {', '.join(gs_enabled_labels)}."
+	else:
+		gs_policy_cls = "gs-policy"
+		gs_policy_txt = f"Master provider only (default): using models from {', '.join(gs_enabled_labels) or gs.get('master_provider', 'master')}."
+	gs_reset_html = (
+		"<div class='gs-actions'><button type='button' id='smk-gs-reset' class='reset-btn'>Default (master only)</button>"
+		"<span id='smk-gs-status' class='q-status'></span></div>"
+		if auto_refresh else ""
+	)
+	add_task_btn_html = (
+		'<button type="button" id="smk-add-task-btn" class="btn-add-task" '
+		'title="Submit a new task for the master session to process &amp; decide">+ Add Task</button>'
+		if auto_refresh else ""
+	)
+	fence_badge_html = f" · fence #{m['fence_token']}" if m.get("fence_token") else ""
+	inbox_unread = int(m.get("inbox_unread") or 0)
+	inbox_badge_html = (
+		f" · <span style='color:var(--accent)'>Inbox: <b>{inbox_unread}</b> unread</span>"
+		if inbox_unread else ""
+	)
 	proc_rows = "".join(
-		f"<tr><td>{e(p['kind'])}</td><td>{e(p['name'])}</td><td>{e(p['state'])}</td><td>{e(p['what'][:80])}</td></tr>"
+		f"<tr class='data-row' data-state='{e((p['state'] or '').upper())}'><td>{e(p['kind'])}</td><td>{e(p['name'])}</td><td>{e(p['state'])}</td><td>{e(p['what'][:80])}</td></tr>"
 		for p in snap["procs"]
 	) or "<tr><td colspan='4' class='muted'>No active processes or agents</td></tr>"
 	lock_rows = "".join(
-		f"<li><code>{e(fp)}</code> — {e(info.get('owner', ''))} (pid {e(str(info.get('pid', '')))})</li>"
+		f"<li class='data-row'><code>{e(fp)}</code> — {e(info.get('owner', ''))} (pid {e(str(info.get('pid', '')))})</li>"
 		for fp, info in sorted((snap.get("file_locks") or {}).items())
 	) or "<li class='muted'>No active file locks</li>"
 
@@ -1050,13 +1225,13 @@ def render_html(snap, auto_refresh=True):
 	w_week = win.get("weekly") or {}
 
 	tg_rows = "".join(
-		f"<tr><td>{e(r['group'])}</td><td>{r['open']} / {r['done']}</td>"
+		f"<tr class='data-row' data-group='{e(r['group'])}' data-daily='{r['daily_tokens']}' data-weekly='{r['weekly_tokens']}'><td>{e(r['group'])}</td><td>{r['open']} / {r['done']}</td>"
 		f"<td>{_fmt_k(r['daily_tokens'])}</td><td>{_fmt_k(r['weekly_tokens'])}</td></tr>"
 		for r in (snap.get("tokens_by_task_group") or [])
 	) or "<tr><td colspan='4' class='muted'>No task group data yet</td></tr>"
 
 	agent_rows = "".join(
-		f"<tr><td>{e(r['agent'])}</td><td class='muted'>{e(r['model'] or '—')}</td>"
+		f"<tr class='data-row' data-agent='{e(r['agent'])}' data-daily='{r['daily_tokens']}' data-weekly='{r['weekly_tokens']}'><td>{e(r['agent'])}</td><td class='muted'>{e(r['model'] or '—')}</td>"
 		f"<td>{_fmt_k(r['daily_tokens'])}</td><td>{_fmt_k(r['weekly_tokens'])}</td></tr>"
 		for r in (snap.get("tokens_by_agent") or [])
 	) or "<tr><td colspan='4' class='muted'>No agent token usage yet</td></tr>"
@@ -1073,7 +1248,12 @@ def render_html(snap, auto_refresh=True):
   h1 {{ font-size:16px; margin:0 0 12px; display:flex; justify-content:space-between; align-items:center; }}
   h2 {{ font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:0 0 8px; }}
   .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:12px; }}
-  .card {{ background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px; position:relative; }}
+  .card {{ background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px; position:relative; display:flex; flex-direction:column; }}
+  .card-body {{ max-height:420px; overflow-y:auto; overflow-x:auto; padding-right:2px; scrollbar-width:thin; scrollbar-color:#2b313f transparent; }}
+  .card-body::-webkit-scrollbar {{ width:6px; height:6px; }}
+  .card-body::-webkit-scrollbar-track {{ background:transparent; }}
+  .card-body::-webkit-scrollbar-thumb {{ background:#2b313f; border-radius:3px; }}
+  .card-body::-webkit-scrollbar-thumb:hover {{ background:#484f58; }}
   .kpi {{ font-size:22px; font-weight:600; }}
   .muted {{ color:var(--muted); }}
   .meter {{ height:10px; background:#222736; border-radius:5px; overflow:hidden; margin:6px 0; }}
@@ -1086,7 +1266,7 @@ def render_html(snap, auto_refresh=True):
   .meter .ok {{ background:var(--ok); }} .meter .warn {{ background:var(--warn); }} .meter .danger {{ background:var(--danger); }} .meter .accent {{ background:var(--accent); }} .meter .idle {{ background:#484f58; }}
   .card-wide {{ grid-column:span 2; }}
   @media (max-width:720px) {{ .card-wide {{ grid-column:span 1; }} }}
-  .task-item {{ padding:8px 6px; margin:0 -6px; border-bottom:1px solid var(--border); border-radius:6px; transition:background .12s ease; }}
+  .task-item {{ padding:8px 6px; margin:0; border-bottom:1px solid var(--border); border-radius:6px; transition:background .12s ease; }}
   .task-item:last-child {{ border-bottom:none; }}
   .clickable {{ cursor:pointer; }}
   .clickable:hover, .clickable:focus {{ background:#1e2330; outline:none; }}
@@ -1106,7 +1286,7 @@ def render_html(snap, auto_refresh=True):
   .task-head {{ display:flex; justify-content:space-between; align-items:center; gap:8px; }}
   .task-title {{ font-size:13px; }}
   .task-meta {{ font-size:11px; margin-top:2px; }}
-  .task-note {{ font-size:11px; margin-top:2px; font-style:italic; }}
+  .task-note {{ font-size:11px; margin-top:2px; font-style:italic; display:-webkit-box; -webkit-line-clamp:3; line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; }}
   .overdue {{ color:var(--danger); font-weight:600; }}
   .pill {{ padding:1px 7px; border-radius:10px; font-size:10px; font-weight:600; letter-spacing:.03em; white-space:nowrap; }}
   .pill-group {{ display:inline-flex; gap:4px; align-items:center; flex-shrink:0; }}
@@ -1151,7 +1331,28 @@ def render_html(snap, auto_refresh=True):
   .panels-menu label:hover {{ color:var(--accent); }}
   .panel-close {{ position:absolute; top:8px; right:8px; background:transparent; color:var(--muted); border:1px solid transparent; border-radius:4px; width:20px; height:20px; line-height:16px; text-align:center; font-size:14px; cursor:pointer; padding:0; }}
   .panel-close:hover {{ color:var(--fg); background:#222736; border-color:var(--border); }}
-  .card[data-panel-id] > h2, .card[data-panel-id] .chart-head {{ padding-right:24px; }}
+  .panel-settings-btn {{ position:absolute; top:8px; right:30px; background:transparent; color:var(--muted); border:1px solid transparent; border-radius:4px; width:20px; height:20px; line-height:16px; text-align:center; font-size:13px; cursor:pointer; padding:0; }}
+  .panel-settings-btn:hover, .panel-settings-btn.active {{ color:var(--fg); background:#222736; border-color:var(--border); }}
+  .panel-settings-btn.has-custom {{ color:var(--accent); }}
+  .panel-settings-pop {{ position:absolute; top:32px; right:8px; width:272px; max-width:calc(100vw - 32px); background:var(--card); border:1px solid var(--border); border-radius:8px; padding:10px 12px; box-shadow:0 14px 36px rgba(0,0,0,.68); z-index:910; }}
+  .ps-head {{ display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px; padding-bottom:6px; border-bottom:1px solid var(--border); }}
+  .ps-title {{ font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
+  .ps-row {{ margin:7px 0; font-size:12px; }}
+  .ps-row-inline {{ display:flex; justify-content:space-between; align-items:center; gap:8px; }}
+  .ps-row label {{ display:flex; align-items:center; gap:7px; cursor:pointer; color:var(--fg); }}
+  .ps-label {{ color:var(--fg); font-size:12px; display:block; margin-bottom:3px; }}
+  .ps-hint {{ color:var(--muted); font-size:10px; font-weight:400; margin-left:4px; }}
+  .ps-input {{ width:64px; background:#0f1117; color:var(--fg); border:1px solid var(--border); border-radius:5px; padding:3px 6px; font-size:12px; text-align:right; }}
+  .ps-input:focus, .ps-select:focus {{ outline:none; border-color:var(--accent); }}
+  .ps-select {{ width:100%; background:#0f1117; color:var(--fg); border:1px solid var(--border); border-radius:5px; padding:4px 6px; font-size:12px; cursor:pointer; }}
+  .ps-presets {{ display:flex; flex-wrap:wrap; gap:4px; margin-top:4px; }}
+  .ps-chip {{ background:#222736; color:var(--muted); border:1px solid var(--border); border-radius:4px; padding:1px 6px; font-size:10px; cursor:pointer; }}
+  .ps-chip:hover {{ color:var(--fg); border-color:var(--accent); }}
+  .ps-chip.active {{ background:#16304d; color:var(--accent); border-color:#2b5a8a; }}
+  .panel-limit-note {{ font-size:11px; margin-top:6px; display:flex; align-items:center; gap:5px; }}
+  .link-btn {{ background:none; border:none; padding:0; color:var(--accent); font:inherit; font-size:11px; cursor:pointer; text-decoration:underline; }}
+  .link-btn:hover {{ color:#79c0ff; }}
+  .card[data-panel-id] > h2, .card[data-panel-id] .chart-head {{ padding-right:48px; }}
   .card.panel-hidden {{ display:none; }}
   .q-form {{ display:flex; flex-direction:column; gap:8px; }}
   .q-textarea {{ width:100%; min-height:66px; background:#0f1117; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:8px 10px; font:inherit; font-size:13px; resize:vertical; }}
@@ -1164,28 +1365,58 @@ def render_html(snap, auto_refresh=True):
   .q-status {{ font-size:12px; }}
   .q-status.ok {{ color:var(--ok); }}
   .q-status.err {{ color:var(--danger); }}
+  .btn-add-task {{ background:#16304d; color:var(--accent); border:1px solid #2b5a8a; border-radius:6px; padding:2px 9px; font-size:11px; font-weight:600; cursor:pointer; white-space:nowrap; }}
+  .btn-add-task:hover {{ background:#1f6feb; color:#fff; border-color:#388bfd; }}
+  .item-close-btn {{ background:#222736; color:var(--muted); border:1px solid var(--border); border-radius:10px; padding:1px 7px; font-size:10px; font-weight:600; cursor:pointer; line-height:1.4; white-space:nowrap; }}
+  .item-close-btn:hover {{ color:#ff7b72; background:#421b1b; border-color:#7a2e2e; }}
+  .btn-danger {{ background:#8b2635; color:#fff; border:1px solid #da3633; border-radius:6px; padding:5px 12px; font-size:12px; font-weight:600; cursor:pointer; }}
+  .btn-danger:hover {{ background:#b62324; }}
+  .btn-danger:disabled {{ opacity:.5; cursor:default; }}
+  .t-form {{ display:flex; flex-direction:column; gap:10px; }}
+  .t-field {{ display:flex; flex-direction:column; gap:4px; }}
+  .t-field label {{ font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); }}
+  .t-input, .t-select {{ width:100%; box-sizing:border-box; background:#0f1117; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:7px 9px; font:inherit; font-size:13px; }}
+  .t-input:focus, .t-select:focus {{ outline:none; border-color:var(--accent); }}
+  .t-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:8px; }}
+  .t-note-box {{ background:#121824; border:1px solid #23324a; border-radius:6px; padding:8px 10px; font-size:12px; color:#9ecbff; }}
+  .gs-prov-list {{ display:flex; flex-direction:column; gap:6px; }}
+  .gs-prov-row {{ display:flex; align-items:flex-start; gap:8px; padding:6px 8px; border:1px solid var(--border); border-radius:6px; background:#12151e; cursor:pointer; }}
+  .gs-prov-row:hover {{ border-color:#3a4459; }}
+  .gs-prov-row input {{ margin-top:3px; cursor:pointer; }}
+  .gs-prov-info {{ display:flex; flex-direction:column; flex:1; min-width:0; gap:2px; }}
+  .gs-prov-head {{ display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:12px; }}
+  .gs-prov-models {{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
+  .gs-policy {{ margin-top:8px; padding:7px 9px; border-radius:6px; font-size:11px; background:#121824; border:1px solid var(--border); color:var(--muted); }}
+  .gs-policy.multi {{ border-color:#2b5a8a; color:#9ecbff; }}
+  .gs-actions {{ display:flex; align-items:center; gap:8px; margin-top:8px; }}
 </style>
 </head>
 <body>
-<h1><span>Session Master — {e(snap['project'])}</span><span class="hdr-right"><select id="smk-refresh-select" class="chart-select" title="Dashboard auto-refresh interval" aria-label="Auto-refresh interval"><option value="0">Refresh: Off</option><option value="5">Refresh: 5s</option><option value="10">Refresh: 10s</option><option value="30">Refresh: 30s</option><option value="60">Refresh: 60s</option><option value="300">Refresh: 5m</option></select><button type="button" id="smk-panels-btn" class="reset-btn" aria-expanded="false" aria-controls="smk-panels-menu">Panels ▾</button><div id="smk-panels-menu" class="panels-menu" role="menu"></div><button type="button" id="smk-reset-layout" class="reset-btn" title="Reset panel order and visibility to default">Reset layout</button><span id="smk-refresh-badge" class="badge">kit {e(snap['kit_version'])} · auto-refresh 5s · {e(snap['generated_at'])}</span></span></h1>
+<h1><span>Session Master — {e(snap['project'])}</span><span class="hdr-right"><select id="smk-refresh-select" class="chart-select" title="Dashboard auto-refresh interval" aria-label="Auto-refresh interval"><option value="0">Refresh: Off</option><option value="5">Refresh: 5s</option><option value="10">Refresh: 10s</option><option value="30">Refresh: 30s</option><option value="60">Refresh: 60s</option><option value="300">Refresh: 5m</option></select><button type="button" id="smk-panels-btn" class="reset-btn" aria-expanded="false" aria-controls="smk-panels-menu">Panels ▾</button><div id="smk-panels-menu" class="panels-menu" role="menu"></div><button type="button" id="smk-reset-layout" class="reset-btn" title="Reset panel order, visibility, and settings to default">Reset layout</button><span id="smk-refresh-badge" class="badge">kit {e(snap['kit_version'])} · auto-refresh 5s · {e(snap['generated_at'])}</span></span></h1>
 <div class="grid" id="smk-grid">
   <div class="card" data-panel-id="context" draggable="true">
     <h2>Context Window ({e(ctx['provider'] or 'n/a')} · {e(ctx['model'] or 'n/a')})</h2>
-    <div class="kpi">{_fmt_k(ctx['last_tokens'])} <span class="muted" style="font-size:12px">/ {_fmt_k(ctx['hard'])} hard</span></div>
-    <div class="meter"><div class="{bar_cls}" style="width:{pct}%"></div></div>
-    <div class="muted">Soft {_fmt_k(ctx['soft'])} · Hard {_fmt_k(ctx['hard'])} · Master: {e(m['name'])} ({'ALIVE' if m['alive'] else 'idle'})</div>
-    {subctx_html}
+    <div class="card-body">
+      <div class="kpi">{_fmt_k(ctx['last_tokens'])} <span class="muted" style="font-size:12px">/ {_fmt_k(ctx['hard'])} hard</span></div>
+      <div class="meter"><div class="{bar_cls}" style="width:{pct}%"></div></div>
+      <div class="muted">Soft {_fmt_k(ctx['soft'])} · Hard {_fmt_k(ctx['hard'])} · Master: {e(m['name'])} ({'ALIVE' if m['alive'] else 'idle'}{fence_badge_html}){inbox_badge_html}</div>
+      {subctx_html}
+    </div>
   </div>
   <div class="card" data-panel-id="efficiency" draggable="true">
     <h2>Efficiency &amp; Spend</h2>
-    <div class="kpi">${tot['est_usd']:.2f} <span class="muted" style="font-size:12px">est. USD</span></div>
-    <div>Cache hit: <b>{tot['cache_hit_pct']}%</b> ({_fmt_k(tot['cache_read'])} / {_fmt_k(tot['total_in'])})</div>
-    <div class="muted">Fresh: {_fmt_k(tot['fresh'])} · Re-reads: {tot['rereads']} · Transcripts: {tot['transcripts']}</div>
-    {f"<div class='muted' style='margin-top:4px;color:var(--warn)'>Cold-cache spikes: <b>{tot.get('cold_cache_spikes', 0)}</b> ({_fmt_k(tot.get('cold_cache_tokens', 0))} fresh)</div>" if tot.get('cold_cache_spikes') else ""}
+    <div class="card-body">
+      <div class="kpi">${tot['est_usd']:.2f} <span class="muted" style="font-size:12px">est. USD</span></div>
+      <div>Cache hit: <b>{tot['cache_hit_pct']}%</b> ({_fmt_k(tot['cache_read'])} / {_fmt_k(tot['total_in'])})</div>
+      <div class="muted eff-details-line">Fresh: {_fmt_k(tot['fresh'])} · Re-reads: {tot['rereads']} · Transcripts: {tot['transcripts']}</div>
+      {f"<div class='muted cold-cache-line' style='margin-top:4px;color:var(--warn)'>Cold-cache spikes: <b>{tot.get('cold_cache_spikes', 0)}</b> ({_fmt_k(tot.get('cold_cache_tokens', 0))} fresh)</div>" if tot.get('cold_cache_spikes') else ""}
+    </div>
   </div>
   <div class="card" data-panel-id="providers" draggable="true">
     <h2>By Provider</h2>
-    <table><tr><th>Provider</th><th>Rows</th><th>Fresh</th><th>Total In</th><th>Est USD</th></tr>{prov_rows}</table>
+    <div class="card-body">
+      <table><tr><th>Provider</th><th>Rows</th><th>Fresh</th><th>Total In</th><th>Est USD</th></tr>{prov_rows}</table>
+    </div>
   </div>
   <div class="card card-wide" data-panel-id="chart-24h" draggable="true">
     <div class="chart-head">
@@ -1196,36 +1427,64 @@ def render_html(snap, auto_refresh=True):
         <button type="button" class="chart-tab" data-chart-mode="all">All (+ Cache Read)</button>
       </div>
     </div>
-    {chart_24h_html}
+    <div class="card-body">
+      {chart_24h_html}
+    </div>
   </div>
   <div class="card" data-panel-id="task-groups" draggable="true">
     <h2>Daily / Weekly Tokens by Task Group</h2>
-    <table><tr><th>Task Group</th><th>Open/Done</th><th>Daily (24h)</th><th>Weekly (7d)</th></tr>{tg_rows}</table>
-    <div class="muted" style="margin-top:6px">Window fresh: Daily {_fmt_k(w_day.get('fresh', 0))} (${w_day.get('est_usd', 0.0):.2f}) · Weekly {_fmt_k(w_week.get('fresh', 0))} (${w_week.get('est_usd', 0.0):.2f})</div>
+    <div class="card-body">
+      <table><tr><th>Task Group</th><th>Open/Done</th><th>Daily (24h)</th><th>Weekly (7d)</th></tr>{tg_rows}</table>
+      <div class="muted" style="margin-top:6px">Window fresh: Daily {_fmt_k(w_day.get('fresh', 0))} (${w_day.get('est_usd', 0.0):.2f}) · Weekly {_fmt_k(w_week.get('fresh', 0))} (${w_week.get('est_usd', 0.0):.2f})</div>
+    </div>
   </div>
   <div class="card" data-panel-id="agents" draggable="true">
     <h2>Daily / Weekly Tokens by Agent</h2>
-    <table><tr><th>Agent / Kind</th><th>Model</th><th>Daily (24h)</th><th>Weekly (7d)</th></tr>{agent_rows}</table>
+    <div class="card-body">
+      <table><tr><th>Agent / Kind</th><th>Model</th><th>Daily (24h)</th><th>Weekly (7d)</th></tr>{agent_rows}</table>
+    </div>
   </div>
   <div class="card" data-panel-id="activities" draggable="true">
     <h2>Top Activities (Cost Weight)</h2>
-    {act_rows}
+    <div class="card-body">
+      {act_rows}
+    </div>
   </div>
   <div class="card card-wide" data-panel-id="tasks" draggable="true">
-    <h2>Open Tasks ({len(snap['open_tasks'])}) <span class="muted" style="font-weight:400;text-transform:none">(click for details)</span></h2>
-    {task_html}
+    <div class="chart-head">
+      <h2 style="margin:0">Open Tasks ({len(snap['open_tasks'])}) <span class="muted" style="font-weight:400;text-transform:none">(click for details)</span></h2>
+      {add_task_btn_html}
+    </div>
+    <div class="card-body">
+      {task_html}
+    </div>
   </div>
   <div class="card" data-panel-id="questions" draggable="true">
     <h2>Open Questions ({len(snap['open_questions'])}) <span class="muted" style="font-weight:400;text-transform:none">(click for details)</span></h2>
-    {q_html}
+    <div class="card-body">
+      {q_html}
+    </div>
   </div>
   <div class="card" data-panel-id="procs" draggable="true">
     <h2>Processes &amp; Agents</h2>
-    <table><tr><th>Kind</th><th>Name</th><th>State</th><th>What</th></tr>{proc_rows}</table>
+    <div class="card-body">
+      <table><tr><th>Kind</th><th>Name</th><th>State</th><th>What</th></tr>{proc_rows}</table>
+    </div>
   </div>
   <div class="card" data-panel-id="locks" draggable="true">
     <h2>Advisory File Locks</h2>
-    <ul>{lock_rows}</ul>
+    <div class="card-body">
+      <ul>{lock_rows}</ul>
+    </div>
+  </div>
+  <div class="card" data-panel-id="general-settings" draggable="true">
+    <h2>General Settings</h2>
+    <div class="card-body">
+      <div class="detail-label" style="margin-top:0">Session Providers</div>
+      <div class="gs-prov-list" id="smk-gs-providers">{gs_prov_html}</div>
+      <div id="smk-gs-policy" class="{gs_policy_cls}">{e(gs_policy_txt)}</div>
+      {gs_reset_html}
+    </div>
   </div>
 </div>
 <div id="smk-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-hidden="true">
@@ -1252,6 +1511,7 @@ def render_html(snap, auto_refresh=True):
   let refreshSeconds = data.auto_refresh ? (data.refresh_seconds || 5) : 0;
   let modalOpen = false;
   let panelsMenuOpen = false;
+  let settingsPanelOpen = null;
   let draggingCard = null;
   let refreshTimer = null;
 
@@ -1298,7 +1558,7 @@ def render_html(snap, auto_refresh=True):
     if (persist) writeCookie('smk_refresh_sec', String(refreshSeconds), 31536000);
     if (data.auto_refresh && refreshSeconds > 0) {{
       refreshTimer = setInterval(function() {{
-        if (!modalOpen && !draggingCard && !panelsMenuOpen) window.location.reload();
+        if (!modalOpen && !draggingCard && !panelsMenuOpen && !settingsPanelOpen) window.location.reload();
       }}, refreshSeconds * 1000);
     }}
   }}
@@ -1313,6 +1573,9 @@ def render_html(snap, auto_refresh=True):
   }}
 
   function closeModal() {{
+    if (document.activeElement && modal.contains(document.activeElement) && typeof document.activeElement.blur === 'function') {{
+      document.activeElement.blur();
+    }}
     modalOpen = false;
     modal.classList.remove('open');
     modal.setAttribute('aria-hidden', 'true');
@@ -1362,8 +1625,15 @@ def render_html(snap, auto_refresh=True):
     }}
     html += '<div class="detail-section"><div class="detail-label">Update Estimate (Master or Sub-Agent)</div>';
     html += '<div class="cmd-box">python3 -I session-master-kit/master.py t-est ' + esc(t.id) + ' --state in_progress --pct 50 --remaining 30m --by agent-name --note "milestone"</div></div>';
+    if (data.auto_refresh && state !== 'done') {{
+      html += '<div class="detail-section"><div class="q-actions"><button type="button" id="smk-modal-close-task-btn" class="btn-danger">Close Task T' + esc(t.id) + '</button></div></div>';
+    }}
 
     bodyEl.innerHTML = html;
+    const modalCloseTaskBtn = document.getElementById('smk-modal-close-task-btn');
+    if (modalCloseTaskBtn) {{
+      modalCloseTaskBtn.addEventListener('click', function() {{ openCloseItemModal('task', t.id); }});
+    }}
     modalOpen = true;
     modal.classList.add('open');
     modal.setAttribute('aria-hidden', 'false');
@@ -1404,8 +1674,8 @@ def render_html(snap, auto_refresh=True):
         }});
         html += '</div>';
       }}
-      html += '<textarea id="smk-q-answer-input" class="q-textarea" placeholder="Type your answer (or click an option above)..."></textarea>';
-      html += '<div class="q-actions"><button type="button" id="smk-q-answer-submit" class="btn-primary">Submit Answer</button><span id="smk-q-answer-status" class="q-status"></span></div>';
+      html += '<textarea id="smk-q-answer-input" name="q_answer" class="q-textarea" placeholder="Type your answer (or click an option above)..."></textarea>';
+      html += '<div class="q-actions"><button type="button" id="smk-q-answer-submit" class="btn-primary">Submit Answer</button><button type="button" id="smk-modal-close-q-btn" class="btn-danger">Close Question</button><span id="smk-q-answer-status" class="q-status"></span></div>';
       html += '</div></div>';
     }}
     html += '<div class="detail-section"><div class="detail-label">Answer via CLI</div>';
@@ -1414,7 +1684,11 @@ def render_html(snap, auto_refresh=True):
     bodyEl.innerHTML = html;
     const ansInput = document.getElementById('smk-q-answer-input');
     const ansBtn = document.getElementById('smk-q-answer-submit');
+    const modalCloseQBtn = document.getElementById('smk-modal-close-q-btn');
     const ansStatus = document.getElementById('smk-q-answer-status');
+    if (modalCloseQBtn) {{
+      modalCloseQBtn.addEventListener('click', function() {{ openCloseItemModal('question', q.id); }});
+    }}
     bodyEl.querySelectorAll('button[data-q-fill]').forEach(function(b) {{
       b.addEventListener('click', function() {{
         if (ansInput) {{ ansInput.value = b.dataset.qFill; ansInput.focus(); }}
@@ -1456,7 +1730,185 @@ def render_html(snap, auto_refresh=True):
     if (badgeEl) badgeEl.textContent = origBadge + ' · refresh paused';
   }}
 
+  function openAddTaskModal() {{
+    if (!data.auto_refresh) return;
+    if (typeof closePanelSettings === 'function' && settingsPanelOpen) closePanelSettings();
+    if (typeof setPanelsMenuOpen === 'function' && panelsMenuOpen) setPanelsMenuOpen(false);
+    const m = data.master || {{}};
+    const mName = m.name || '(none)';
+    const mState = m.alive ? 'ALIVE' : 'idle';
+    titleEl.innerHTML = 'New Task <span class="pill pill-in_progress">FOR MASTER TRIAGE</span>';
+    subEl.textContent = 'Target master: ' + mName + ' (' + mState + ') · Added to open tasks & posted to master inbox';
+
+    let html = '<div class="t-note-box">Submitted tasks are added to the project ledger and posted to the <b>master session inbox</b> so the master can review, estimate, clarify, or delegate them.</div>';
+    html += '<form id="smk-t-form" class="t-form" style="margin-top:10px">';
+    html += '<div class="t-field"><label for="smk-t-title">Task Title *</label><input id="smk-t-title" name="t_title" type="text" class="t-input" maxlength="200" required placeholder="Short imperative title (e.g. Add OAuth token refresh)"></div>';
+    html += '<div class="t-field"><label for="smk-t-desc">Description / Context for Master</label><textarea id="smk-t-desc" name="t_desc" class="q-textarea" maxlength="4000" placeholder="Goals, constraints, files, or open questions for the master session to process &amp; decide..."></textarea></div>';
+    html += '<div class="t-grid">';
+    html += '<div class="t-field"><label for="smk-t-imp">Priority</label><select id="smk-t-imp" name="t_importance" class="t-select"><option value="critical">Critical</option><option value="high">High</option><option value="medium" selected>Medium</option><option value="low">Low</option></select></div>';
+    html += '<div class="t-field"><label for="smk-t-cat">Category (optional)</label><select id="smk-t-cat" name="t_category" class="t-select"><option value="">(master decides)</option>';
+    (data.task_categories || []).forEach(function(c) {{
+      html += '<option value="' + esc(c) + '">' + esc(c) + '</option>';
+    }});
+    html += '</select></div>';
+    if (data.has_task_progress) {{
+      html += '<div class="t-field"><label for="smk-t-est">Estimate (optional)</label><input id="smk-t-est" name="t_est" type="text" class="t-input" maxlength="30" placeholder="e.g. 30m, 2h"></div>';
+    }}
+    html += '</div>';
+    html += '<div class="q-actions"><button type="submit" id="smk-t-submit" class="btn-primary">Submit to Master</button><span id="smk-t-status" class="q-status"></span></div>';
+    html += '</form>';
+
+    bodyEl.innerHTML = html;
+    const formEl = document.getElementById('smk-t-form');
+    const titleInp = document.getElementById('smk-t-title');
+    const descInp = document.getElementById('smk-t-desc');
+    const impSel = document.getElementById('smk-t-imp');
+    const catInp = document.getElementById('smk-t-cat');
+    const estInp = document.getElementById('smk-t-est');
+    const subBtn = document.getElementById('smk-t-submit');
+    const stEl = document.getElementById('smk-t-status');
+
+    function submitTask(ev) {{
+      if (ev) ev.preventDefault();
+      const title = titleInp ? titleInp.value.trim() : '';
+      const description = descInp ? descInp.value.trim() : '';
+      const importance = impSel ? impSel.value : 'medium';
+      const category = catInp ? catInp.value.trim() : '';
+      const est = estInp ? estInp.value.trim() : '';
+      if (!title) {{
+        if (stEl) {{ stEl.className = 'q-status err'; stEl.textContent = 'Please enter a task title.'; }}
+        if (titleInp) titleInp.focus();
+        return;
+      }}
+      if (subBtn) subBtn.disabled = true;
+      if (stEl) {{ stEl.className = 'q-status muted'; stEl.textContent = 'Submitting task to master...'; }}
+      fetch('/api/t-add', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ title: title, description: description, importance: importance, category: category, est: est }})
+      }}).then(function(resp) {{
+        return resp.json().then(function(j) {{ return {{ ok: resp.ok && j.ok, data: j }}; }});
+      }}).then(function(res) {{
+        if (res.ok) {{
+          if (stEl) {{ stEl.className = 'q-status ok'; stEl.textContent = (res.data && res.data.message) ? (res.data.message + ' Refreshing...') : 'Task submitted! Refreshing...'; }}
+          setTimeout(function() {{ window.location.reload(); }}, 450);
+        }} else {{
+          if (subBtn) subBtn.disabled = false;
+          if (stEl) {{ stEl.className = 'q-status err'; stEl.textContent = (res.data && res.data.error) || 'Failed to add task.'; }}
+        }}
+      }}).catch(function(err) {{
+        if (subBtn) subBtn.disabled = false;
+        if (stEl) {{ stEl.className = 'q-status err'; stEl.textContent = 'Request failed: ' + err; }}
+      }});
+    }}
+
+    if (formEl) formEl.addEventListener('submit', submitTask);
+    if (descInp) {{
+      descInp.addEventListener('keydown', function(ev) {{
+        if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') submitTask(ev);
+      }});
+    }}
+    modalOpen = true;
+    modal.classList.add('open');
+    modal.setAttribute('aria-hidden', 'false');
+    if (badgeEl) badgeEl.textContent = origBadge + ' · refresh paused';
+    if (titleInp) setTimeout(function() {{ titleInp.focus(); }}, 10);
+  }}
+  const addTaskBtn = document.getElementById('smk-add-task-btn');
+  if (addTaskBtn) {{
+    addTaskBtn.addEventListener('click', function(ev) {{
+      ev.stopPropagation();
+      openAddTaskModal();
+    }});
+  }}
+
+  function openCloseItemModal(kind, id) {{
+    if (!data.auto_refresh) return;
+    if (typeof closePanelSettings === 'function' && settingsPanelOpen) closePanelSettings();
+    if (typeof setPanelsMenuOpen === 'function' && panelsMenuOpen) setPanelsMenuOpen(false);
+    const isTask = kind === 'task';
+    const item = isTask
+      ? (data.tasks || []).find(function(x) {{ return String(x.id) === String(id); }})
+      : (data.questions || []).find(function(x) {{ return String(x.id) === String(id); }});
+    const label = (isTask ? 'T' : 'Q') + String(id);
+    const itemTitle = item ? (item.title || '') : '';
+    titleEl.innerHTML = 'Close ' + (isTask ? 'Task ' : 'Question ') + esc(label);
+    subEl.textContent = itemTitle;
+
+    let html = '<form id="smk-close-item-form" class="t-form">';
+    if (isTask) {{
+      html += '<div class="t-field"><label for="smk-close-outcome">Outcome</label><select id="smk-close-outcome" name="close_outcome" class="t-select">';
+      html += '<option value="done" selected>Done (completed)</option>';
+      html += '<option value="cancelled">Cancelled</option>';
+      html += '<option value="superseded">Superseded</option>';
+      html += '<option value="duplicate">Duplicate</option>';
+      html += '<option value="failed">Failed</option>';
+      html += '</select></div>';
+      html += '<div class="t-field"><label for="smk-close-note">Closing Note / Result (optional)</label><input id="smk-close-note" name="close_note" type="text" class="t-input" maxlength="1000" placeholder="Closed from dashboard"></div>';
+    }} else {{
+      if (item && item.default) {{
+        html += '<div class="q-quick-opts"><button type="button" class="reset-btn" id="smk-close-q-default">Accept Default (OK)</button></div>';
+      }}
+      html += '<div class="t-field"><label for="smk-close-note">Closing Answer / Reason (optional)</label><input id="smk-close-note" name="close_note" type="text" class="t-input" maxlength="1000" placeholder="Closed from dashboard"></div>';
+    }}
+    html += '<div class="q-actions"><button type="submit" id="smk-close-submit" class="btn-danger">Close ' + esc(label) + '</button><button type="button" id="smk-close-cancel" class="reset-btn">Cancel</button><span id="smk-close-status" class="q-status"></span></div>';
+    html += '</form>';
+
+    bodyEl.innerHTML = html;
+    const formEl = document.getElementById('smk-close-item-form');
+    const outSel = document.getElementById('smk-close-outcome');
+    const noteInp = document.getElementById('smk-close-note');
+    const defBtn = document.getElementById('smk-close-q-default');
+    const subBtn = document.getElementById('smk-close-submit');
+    const cancelBtn = document.getElementById('smk-close-cancel');
+    const stEl = document.getElementById('smk-close-status');
+    if (cancelBtn) cancelBtn.addEventListener('click', closeModal);
+    if (defBtn && noteInp) {{
+      defBtn.addEventListener('click', function() {{ noteInp.value = 'OK'; noteInp.focus(); }});
+    }}
+    if (formEl) {{
+      formEl.addEventListener('submit', function(ev) {{
+        ev.preventDefault();
+        if (subBtn) subBtn.disabled = true;
+        if (stEl) {{ stEl.className = 'q-status muted'; stEl.textContent = 'Closing ' + label + '...'; }}
+        const endpoint = isTask ? '/api/t-close' : '/api/q-close';
+        const payload = isTask
+          ? {{ id: id, outcome: outSel ? outSel.value : 'done', result: noteInp ? noteInp.value.trim() : '' }}
+          : {{ id: id, reason: noteInp ? noteInp.value.trim() : '' }};
+        fetch(endpoint, {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify(payload)
+        }}).then(function(resp) {{
+          return resp.json().then(function(j) {{ return {{ ok: resp.ok && j.ok, data: j }}; }});
+        }}).then(function(res) {{
+          if (res.ok) {{
+            if (stEl) {{ stEl.className = 'q-status ok'; stEl.textContent = (res.data && res.data.message) ? (res.data.message + ' Refreshing...') : (label + ' closed! Refreshing...'); }}
+            setTimeout(function() {{ window.location.reload(); }}, 350);
+          }} else {{
+            if (subBtn) subBtn.disabled = false;
+            if (stEl) {{ stEl.className = 'q-status err'; stEl.textContent = (res.data && res.data.error) || ('Failed to close ' + label + '.'); }}
+          }}
+        }}).catch(function(err) {{
+          if (subBtn) subBtn.disabled = false;
+          if (stEl) {{ stEl.className = 'q-status err'; stEl.textContent = 'Request failed: ' + err; }}
+        }});
+      }});
+    }}
+    modalOpen = true;
+    modal.classList.add('open');
+    modal.setAttribute('aria-hidden', 'false');
+    if (badgeEl) badgeEl.textContent = origBadge + ' · refresh paused';
+    if (noteInp) setTimeout(function() {{ noteInp.focus(); }}, 10);
+  }}
+
   document.addEventListener('click', function(ev) {{
+    const closeItemBtn = ev.target && ev.target.closest ? ev.target.closest('.item-close-btn[data-close-kind]') : null;
+    if (closeItemBtn) {{
+      ev.stopPropagation();
+      openCloseItemModal(closeItemBtn.dataset.closeKind, closeItemBtn.dataset.closeId);
+      return;
+    }}
     const card = ev.target.closest('.clickable[data-kind]');
     if (card) {{
       if (card.dataset.kind === 'task') openTask(card.dataset.id);
@@ -1487,6 +1939,11 @@ def render_html(snap, auto_refresh=True):
     }});
     try {{ sessionStorage.setItem('smk_chart_mode', isAll ? 'all' : 'fresh'); }} catch (e) {{}}
     writeCookie('smk_chart_mode', isAll ? 'all' : 'fresh', 31536000);
+    if (settingsPanelOpen === 'chart-24h') {{
+      const psSel = document.querySelector('.panel-settings-pop select[data-ps-key="mode"]');
+      if (psSel) psSel.value = isAll ? 'all' : 'fresh';
+    }}
+    updateSettingsBtnState('chart-24h');
   }}
   function setChartProvider(prov) {{
     const sel = document.getElementById('smk-chart-provider');
@@ -1502,6 +1959,11 @@ def render_html(snap, auto_refresh=True):
     }});
     if (sel) sel.value = target;
     writeCookie('smk_chart_provider', target, 31536000);
+    if (settingsPanelOpen === 'chart-24h') {{
+      const psSel = document.querySelector('.panel-settings-pop select[data-ps-key="provider"]');
+      if (psSel) psSel.value = target;
+    }}
+    updateSettingsBtnState('chart-24h');
   }}
   document.querySelectorAll('.chart-tab').forEach(function(btn) {{
     btn.addEventListener('click', function() {{ setChartMode(btn.dataset.chartMode); }});
@@ -1511,18 +1973,477 @@ def render_html(snap, auto_refresh=True):
     chartProvSel.addEventListener('change', function() {{ setChartProvider(chartProvSel.value); }});
   }}
 
-  // Drag-and-drop panel reordering persisted in cookie `smk_panel_order`
+  // Drag-and-drop panel reordering & per-panel settings persisted in cookies
   const COOKIE_NAME = 'smk_panel_order';
   const HIDDEN_COOKIE = 'smk_hidden_panels';
+  const SETTINGS_COOKIE = 'smk_panel_settings';
   const grid = document.getElementById('smk-grid');
   const panelsBtn = document.getElementById('smk-panels-btn');
   const panelsMenu = document.getElementById('smk-panels-menu');
+  const MAX_HEIGHT_FIELD = {{ key: 'maxHeight', label: 'Max height (scroll)', type: 'select', def: '420', options: [['260', 'Compact (260px)'], ['420', 'Standard (420px)'], ['640', 'Tall (640px)'], ['0', 'Auto (no scroll)']] }};
+  const PANEL_SCHEMAS = {{
+    'context': [
+      {{ key: 'subagentsLimit', label: 'Max subagents', type: 'number', min: 0, max: 50, def: 5, hint: '0 = all', presets: [3, 5, 10, 0] }},
+      {{ key: 'runningOnly', label: 'Running subagents only', type: 'bool', def: false }},
+      {{ key: 'showSubagents', label: 'Show subagents list', type: 'bool', def: true }},
+      MAX_HEIGHT_FIELD,
+      {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: false }}
+    ],
+    'efficiency': [
+      {{ key: 'showDetails', label: 'Show fresh / re-reads line', type: 'bool', def: true }},
+      {{ key: 'showColdCache', label: 'Show cold-cache warnings', type: 'bool', def: true }},
+      MAX_HEIGHT_FIELD,
+      {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: false }}
+    ],
+    'providers': [
+      {{ key: 'sortBy', label: 'Sort by', type: 'select', def: 'provider', options: [['provider', 'Provider (A-Z)'], ['est_usd', 'Est. USD (high)'], ['fresh', 'Fresh tokens (high)'], ['total_in', 'Total In (high)'], ['sessions', 'Rows (high)']] }},
+      MAX_HEIGHT_FIELD,
+      {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: false }}
+    ],
+    'chart-24h': [
+      {{ key: 'mode', label: 'Series mode', type: 'select', def: 'fresh', sync: 'chartMode', options: [['fresh', 'Fresh (In / Out)'], ['all', 'All (+ Cache Read)']] }},
+      {{ key: 'provider', label: 'Provider filter', type: 'chartProvider', def: 'all', sync: 'chartProvider' }},
+      {{ key: 'showLegend', label: 'Show legend', type: 'bool', def: true }},
+      MAX_HEIGHT_FIELD,
+      {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: true }}
+    ],
+    'task-groups': [
+      {{ key: 'limit', label: 'Max rows', type: 'number', min: 0, max: 50, def: 5, hint: '0 = all', presets: [3, 5, 10, 0] }},
+      {{ key: 'sortBy', label: 'Sort by', type: 'select', def: 'weekly', options: [['weekly', 'Weekly tokens (high)'], ['daily', 'Daily tokens (high)'], ['group', 'Group name (A-Z)']] }},
+      MAX_HEIGHT_FIELD,
+      {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: false }}
+    ],
+    'agents': [
+      {{ key: 'limit', label: 'Max rows', type: 'number', min: 0, max: 50, def: 5, hint: '0 = all', presets: [3, 5, 10, 0] }},
+      {{ key: 'sortBy', label: 'Sort by', type: 'select', def: 'weekly', options: [['weekly', 'Weekly tokens (high)'], ['daily', 'Daily tokens (high)'], ['agent', 'Agent name (A-Z)']] }},
+      MAX_HEIGHT_FIELD,
+      {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: false }}
+    ],
+    'activities': [
+      {{ key: 'limit', label: 'Top N activities', type: 'number', min: 0, max: 30, def: 5, hint: '0 = all', presets: [5, 10, 20, 0] }},
+      MAX_HEIGHT_FIELD,
+      {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: false }}
+    ],
+    'tasks': [
+      {{ key: 'recentLimit', label: 'Last N completed tasks', type: 'number', min: 0, max: 50, def: 5, hint: '0 = all', presets: [3, 5, 10, 25, 0] }},
+      {{ key: 'openLimit', label: 'Max open tasks', type: 'number', min: 0, max: 50, def: 0, hint: '0 = all', presets: [5, 10, 0] }},
+      {{ key: 'showRecent', label: 'Show recently completed', type: 'bool', def: true }},
+      {{ key: 'recentExpanded', label: 'Completed section', type: 'select', def: 'auto', options: [['auto', 'Auto (open if no open tasks)'], ['always', 'Always expanded'], ['never', 'Collapsed by default']] }},
+      MAX_HEIGHT_FIELD,
+      {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: true }}
+    ],
+    'questions': [
+      {{ key: 'limit', label: 'Max questions', type: 'number', min: 0, max: 50, def: 5, hint: '0 = all', presets: [3, 5, 10, 0] }},
+      MAX_HEIGHT_FIELD,
+      {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: false }}
+    ],
+    'procs': [
+      {{ key: 'limit', label: 'Max rows', type: 'number', min: 0, max: 50, def: 5, hint: '0 = all', presets: [5, 10, 25, 0] }},
+      {{ key: 'runningOnly', label: 'Running only', type: 'bool', def: false }},
+      MAX_HEIGHT_FIELD,
+      {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: false }}
+    ],
+    'locks': [
+      {{ key: 'limit', label: 'Max locks', type: 'number', min: 0, max: 50, def: 5, hint: '0 = all', presets: [5, 10, 25, 0] }},
+      MAX_HEIGHT_FIELD,
+      {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: false }}
+    ],
+    'general-settings': [
+      MAX_HEIGHT_FIELD,
+      {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: false }}
+    ]
+  }};
   function readCookie(name) {{
     const m = document.cookie.match(new RegExp('(?:^|; )' + name.replace(/[.$?*|{{}}()[\\]\\\\/+^]/g, '\\\\$&') + '=([^;]*)'));
     return m ? decodeURIComponent(m[1]) : '';
   }}
   function writeCookie(name, val, maxAgeSec) {{
     document.cookie = name + '=' + encodeURIComponent(val) + '; path=/; max-age=' + maxAgeSec + '; SameSite=Lax';
+  }}
+  function readPanelSettings() {{
+    const raw = readCookie(SETTINGS_COOKIE);
+    if (!raw) return {{}};
+    try {{
+      const parsed = JSON.parse(raw);
+      return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {{}};
+    }} catch (e) {{
+      return {{}};
+    }}
+  }}
+  function savePanelSettings(obj) {{
+    const cleaned = {{}};
+    Object.keys(obj || {{}}).forEach(function(pid) {{
+      const schema = PANEL_SCHEMAS[pid] || [];
+      const cur = obj[pid] || {{}};
+      const diff = {{}};
+      schema.forEach(function(f) {{
+        if (f.sync) return;
+        if (Object.prototype.hasOwnProperty.call(cur, f.key) && cur[f.key] !== f.def) {{
+          diff[f.key] = cur[f.key];
+        }}
+      }});
+      if (Object.keys(diff).length) cleaned[pid] = diff;
+    }});
+    if (Object.keys(cleaned).length) {{
+      writeCookie(SETTINGS_COOKIE, JSON.stringify(cleaned), 31536000);
+    }} else {{
+      writeCookie(SETTINGS_COOKIE, '', 0);
+    }}
+  }}
+  function getPanelConfig(panelId) {{
+    const schema = PANEL_SCHEMAS[panelId] || [];
+    const saved = readPanelSettings()[panelId] || {{}};
+    const cfg = {{}};
+    schema.forEach(function(f) {{
+      if (f.sync === 'chartMode') {{
+        const activeTab = document.querySelector('.chart-tab.active');
+        cfg[f.key] = activeTab ? (activeTab.dataset.chartMode || f.def) : (readCookie('smk_chart_mode') || f.def);
+      }} else if (f.sync === 'chartProvider') {{
+        const sel = document.getElementById('smk-chart-provider');
+        cfg[f.key] = sel ? (sel.value || f.def) : (readCookie('smk_chart_provider') || f.def);
+      }} else if (Object.prototype.hasOwnProperty.call(saved, f.key)) {{
+        cfg[f.key] = saved[f.key];
+      }} else {{
+        cfg[f.key] = f.def;
+      }}
+    }});
+    return cfg;
+  }}
+  function hasCustomPanelSettings(panelId) {{
+    const saved = readPanelSettings()[panelId];
+    if (saved && Object.keys(saved).length > 0) return true;
+    if (panelId === 'chart-24h') {{
+      const cfg = getPanelConfig('chart-24h');
+      if (cfg.mode !== 'fresh' || cfg.provider !== 'all') return true;
+    }}
+    return false;
+  }}
+  function setPanelSetting(panelId, key, val) {{
+    const schema = PANEL_SCHEMAS[panelId] || [];
+    const field = schema.find(function(f) {{ return f.key === key; }});
+    if (!field) return;
+    if (field.sync === 'chartMode') {{
+      setChartMode(String(val));
+      updateSettingsBtnState(panelId);
+      return;
+    }}
+    if (field.sync === 'chartProvider') {{
+      setChartProvider(String(val));
+      updateSettingsBtnState(panelId);
+      return;
+    }}
+    const all = readPanelSettings();
+    const cur = Object.assign({{}}, all[panelId] || {{}});
+    if (field.type === 'number') {{
+      let n = parseInt(val, 10);
+      if (isNaN(n)) n = field.def;
+      if (field.min != null && n < field.min) n = field.min;
+      if (field.max != null && n > field.max) n = field.max;
+      cur[key] = n;
+    }} else if (field.type === 'bool') {{
+      cur[key] = !!val;
+    }} else {{
+      cur[key] = String(val);
+    }}
+    all[panelId] = cur;
+    savePanelSettings(all);
+    applyPanelSettings(panelId);
+  }}
+  function resetPanelSettings(panelId) {{
+    const all = readPanelSettings();
+    delete all[panelId];
+    savePanelSettings(all);
+    if (panelId === 'chart-24h') {{
+      setChartMode('fresh');
+      setChartProvider('all');
+    }}
+    applyPanelSettings(panelId);
+  }}
+  function updateSettingsBtnState(panelId) {{
+    if (!grid) return;
+    const card = grid.querySelector(':scope > .card[data-panel-id="' + panelId + '"]');
+    if (!card) return;
+    const btn = card.querySelector(':scope > .panel-settings-btn');
+    if (btn) btn.classList.toggle('has-custom', hasCustomPanelSettings(panelId));
+  }}
+  function setLimitNote(container, shown, total, panelId, noun, emptyMsg) {{
+    if (!container) return;
+    Array.from(container.querySelectorAll(':scope > .panel-limit-note')).forEach(function(n) {{ n.remove(); }});
+    if (total <= 0) return;
+    let msg = '';
+    if (shown === 0 && emptyMsg) {{
+      msg = emptyMsg;
+    }} else if (shown < total) {{
+      msg = 'Showing ' + shown + ' of ' + total + ' ' + noun;
+    }}
+    if (!msg) return;
+    const div = document.createElement('div');
+    div.className = 'panel-limit-note muted';
+    div.innerHTML = '<span>' + esc(msg) + '</span><span>·</span><button type="button" class="link-btn" data-open-settings="' + esc(panelId) + '">⚙ settings</button>';
+    container.appendChild(div);
+  }}
+  function sortTableRows(table, cmp) {{
+    if (!table) return;
+    const tbody = table.tBodies && table.tBodies[0] ? table.tBodies[0] : table;
+    const rows = Array.from(table.querySelectorAll('tr.data-row'));
+    if (rows.length < 2) return;
+    rows.sort(cmp);
+    rows.forEach(function(r) {{ tbody.appendChild(r); }});
+  }}
+  function applyLimitToItems(items, limit) {{
+    const cap = (limit && limit > 0) ? limit : items.length;
+    let shown = 0;
+    items.forEach(function(el, idx) {{
+      const show = idx < cap;
+      el.style.display = show ? '' : 'none';
+      if (show) shown += 1;
+    }});
+    return shown;
+  }}
+  function applyPanelSettings(panelId) {{
+    if (!grid) return;
+    const card = grid.querySelector(':scope > .card[data-panel-id="' + panelId + '"]');
+    if (!card) return;
+    const cfg = getPanelConfig(panelId);
+    const body = card.querySelector(':scope > .card-body') || card;
+    if (Object.prototype.hasOwnProperty.call(cfg, 'wide')) {{
+      card.classList.toggle('card-wide', !!cfg.wide);
+    }}
+    if (Object.prototype.hasOwnProperty.call(cfg, 'maxHeight') && body !== card) {{
+      const mh = parseInt(cfg.maxHeight, 10);
+      body.style.maxHeight = (mh > 0) ? (mh + 'px') : 'none';
+    }}
+    if (panelId === 'tasks') {{
+      const openWrap = card.querySelector('.tasks-open-list');
+      const openItems = openWrap ? Array.from(openWrap.querySelectorAll(':scope > .task-item')) : [];
+      const openShown = applyLimitToItems(openItems, cfg.openLimit);
+      setLimitNote(openWrap, openShown, openItems.length, 'tasks', 'open tasks');
+
+      const recentDetails = card.querySelector('.tasks-recent-details');
+      if (recentDetails) {{
+        recentDetails.style.display = cfg.showRecent ? '' : 'none';
+        if (cfg.recentExpanded === 'always') recentDetails.open = true;
+        else if (cfg.recentExpanded === 'never') recentDetails.open = false;
+        else recentDetails.open = (openItems.length === 0);
+        const recentList = recentDetails.querySelector('.tasks-recent-list');
+        const recentItems = recentList ? Array.from(recentList.querySelectorAll(':scope > .task-item')) : [];
+        const recentShown = applyLimitToItems(recentItems, cfg.recentLimit);
+        const summary = recentDetails.querySelector('.tasks-recent-summary');
+        if (summary) {{
+          summary.textContent = (recentShown < recentItems.length)
+            ? ('Recently Completed (' + recentShown + ' of ' + recentItems.length + ')')
+            : ('Recently Completed (' + recentItems.length + ')');
+        }}
+        setLimitNote(recentList, recentShown, recentItems.length, 'tasks', 'completed tasks');
+      }}
+    }} else if (panelId === 'context') {{
+      const wrap = card.querySelector('.subctx-wrap');
+      if (wrap) {{
+        wrap.style.display = cfg.showSubagents ? '' : 'none';
+        const rows = Array.from(wrap.querySelectorAll(':scope > .subctx-row'));
+        const cap = (cfg.subagentsLimit && cfg.subagentsLimit > 0) ? cfg.subagentsLimit : rows.length;
+        let matched = 0;
+        let shown = 0;
+        rows.forEach(function(row) {{
+          const isRunning = (row.dataset.state || '').toUpperCase() === 'RUNNING';
+          const ok = !cfg.runningOnly || isRunning;
+          if (ok) matched += 1;
+          const visible = ok && shown < cap;
+          row.style.display = visible ? '' : 'none';
+          if (visible) shown += 1;
+        }});
+        const title = wrap.querySelector('.subctx-title');
+        if (title) {{
+          if (cfg.runningOnly) {{
+            title.textContent = 'Subagents (' + shown + ' running / ' + rows.length + ' total)';
+          }} else if (shown < rows.length) {{
+            title.textContent = 'Subagents (' + shown + ' of ' + rows.length + ')';
+          }} else {{
+            title.textContent = 'Subagents (' + rows.length + ')';
+          }}
+        }}
+        setLimitNote(wrap, shown, rows.length, 'context', 'subagents', cfg.runningOnly ? ('No running subagents (' + rows.length + ' recorded)') : '');
+      }}
+    }} else if (panelId === 'efficiency') {{
+      const det = card.querySelector('.eff-details-line');
+      if (det) det.style.display = cfg.showDetails ? '' : 'none';
+      const cold = card.querySelector('.cold-cache-line');
+      if (cold) cold.style.display = cfg.showColdCache ? '' : 'none';
+    }} else if (panelId === 'providers') {{
+      const table = card.querySelector('table');
+      sortTableRows(table, function(a, b) {{
+        if (cfg.sortBy === 'est_usd') return parseFloat(b.dataset.usd || 0) - parseFloat(a.dataset.usd || 0);
+        if (cfg.sortBy === 'fresh') return parseInt(b.dataset.fresh || 0, 10) - parseInt(a.dataset.fresh || 0, 10);
+        if (cfg.sortBy === 'total_in') return parseInt(b.dataset.totalIn || 0, 10) - parseInt(a.dataset.totalIn || 0, 10);
+        if (cfg.sortBy === 'sessions') return parseInt(b.dataset.sessions || 0, 10) - parseInt(a.dataset.sessions || 0, 10);
+        return String(a.dataset.prov || '').localeCompare(String(b.dataset.prov || ''));
+      }});
+    }} else if (panelId === 'chart-24h') {{
+      card.querySelectorAll('.chart-legend').forEach(function(el) {{
+        el.style.display = cfg.showLegend ? '' : 'none';
+      }});
+    }} else if (panelId === 'task-groups') {{
+      const table = card.querySelector('table');
+      sortTableRows(table, function(a, b) {{
+        if (cfg.sortBy === 'daily') return parseInt(b.dataset.daily || 0, 10) - parseInt(a.dataset.daily || 0, 10);
+        if (cfg.sortBy === 'group') return String(a.dataset.group || '').localeCompare(String(b.dataset.group || ''));
+        return parseInt(b.dataset.weekly || 0, 10) - parseInt(a.dataset.weekly || 0, 10);
+      }});
+      const rows = table ? Array.from(table.querySelectorAll('tr.data-row')) : [];
+      const shown = applyLimitToItems(rows, cfg.limit);
+      setLimitNote(body, shown, rows.length, 'task-groups', 'task groups');
+    }} else if (panelId === 'agents') {{
+      const table = card.querySelector('table');
+      sortTableRows(table, function(a, b) {{
+        if (cfg.sortBy === 'daily') return parseInt(b.dataset.daily || 0, 10) - parseInt(a.dataset.daily || 0, 10);
+        if (cfg.sortBy === 'agent') return String(a.dataset.agent || '').localeCompare(String(b.dataset.agent || ''));
+        return parseInt(b.dataset.weekly || 0, 10) - parseInt(a.dataset.weekly || 0, 10);
+      }});
+      const rows = table ? Array.from(table.querySelectorAll('tr.data-row')) : [];
+      const shown = applyLimitToItems(rows, cfg.limit);
+      setLimitNote(body, shown, rows.length, 'agents', 'agents');
+    }} else if (panelId === 'activities') {{
+      const rows = Array.from(body.querySelectorAll(':scope > .bar-row'));
+      const shown = applyLimitToItems(rows, cfg.limit);
+      setLimitNote(body, shown, rows.length, 'activities', 'activities');
+    }} else if (panelId === 'questions') {{
+      const items = Array.from(body.querySelectorAll(':scope > .task-item'));
+      const shown = applyLimitToItems(items, cfg.limit);
+      setLimitNote(body, shown, items.length, 'questions', 'questions');
+    }} else if (panelId === 'procs') {{
+      const table = card.querySelector('table');
+      const rows = table ? Array.from(table.querySelectorAll('tr.data-row')) : [];
+      const cap = (cfg.limit && cfg.limit > 0) ? cfg.limit : rows.length;
+      let shown = 0;
+      rows.forEach(function(row) {{
+        const ok = !cfg.runningOnly || (row.dataset.state || '').toUpperCase() === 'RUNNING';
+        const visible = ok && shown < cap;
+        row.style.display = visible ? '' : 'none';
+        if (visible) shown += 1;
+      }});
+      setLimitNote(body, shown, rows.length, 'procs', 'processes', cfg.runningOnly ? ('No running processes (' + rows.length + ' total)') : '');
+    }} else if (panelId === 'locks') {{
+      const items = Array.from(card.querySelectorAll('ul > li.data-row'));
+      const shown = applyLimitToItems(items, cfg.limit);
+      setLimitNote(body, shown, items.length, 'locks', 'file locks');
+    }}
+    updateSettingsBtnState(panelId);
+  }}
+  function applyAllPanelSettings() {{
+    if (!grid) return;
+    Array.from(grid.querySelectorAll(':scope > .card[data-panel-id]')).forEach(function(card) {{
+      applyPanelSettings(card.dataset.panelId);
+    }});
+  }}
+  function closePanelSettings() {{
+    if (!grid) return;
+    grid.querySelectorAll('.panel-settings-pop').forEach(function(el) {{ el.remove(); }});
+    grid.querySelectorAll('.panel-settings-btn.active').forEach(function(b) {{
+      b.classList.remove('active');
+      b.setAttribute('aria-expanded', 'false');
+    }});
+    settingsPanelOpen = null;
+  }}
+  function openPanelSettings(card) {{
+    if (!card) return;
+    const panelId = card.dataset.panelId;
+    if (settingsPanelOpen === panelId) {{
+      closePanelSettings();
+      return;
+    }}
+    closePanelSettings();
+    if (panelsMenuOpen) setPanelsMenuOpen(false);
+    const schema = PANEL_SCHEMAS[panelId] || [];
+    if (!schema.length) return;
+    const cfg = getPanelConfig(panelId);
+    const pop = document.createElement('div');
+    pop.className = 'panel-settings-pop';
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-label', panelLabel(card) + ' settings');
+    let html = '<div class="ps-head"><span class="ps-title">' + esc(panelLabel(card)) + '</span><button type="button" class="reset-btn" data-ps-reset="1">Reset</button></div>';
+    schema.forEach(function(f) {{
+      const val = cfg[f.key];
+      const fname = 'ps-' + panelId + '-' + f.key;
+      if (f.type === 'number') {{
+        html += '<div class="ps-row"><div class="ps-row-inline"><span class="ps-label" style="margin:0">' + esc(f.label) + (f.hint ? '<span class="ps-hint">(' + esc(f.hint) + ')</span>' : '') + '</span>';
+        html += '<input type="number" name="' + esc(fname) + '" class="ps-input" data-ps-key="' + esc(f.key) + '" min="' + (f.min != null ? f.min : 0) + '" max="' + (f.max != null ? f.max : 100) + '" value="' + esc(val) + '"></div>';
+        if (f.presets && f.presets.length) {{
+          html += '<div class="ps-presets">';
+          f.presets.forEach(function(p) {{
+            const active = Number(val) === Number(p) ? ' active' : '';
+            html += '<button type="button" class="ps-chip' + active + '" data-ps-preset-key="' + esc(f.key) + '" data-ps-preset-val="' + esc(p) + '">' + (p === 0 ? 'All' : esc(p)) + '</button>';
+          }});
+          html += '</div>';
+        }}
+        html += '</div>';
+      }} else if (f.type === 'bool') {{
+        html += '<div class="ps-row"><label><input type="checkbox" name="' + esc(fname) + '" data-ps-key="' + esc(f.key) + '"' + (val ? ' checked' : '') + '><span>' + esc(f.label) + '</span></label></div>';
+      }} else if (f.type === 'select' || f.type === 'chartProvider') {{
+        let opts = f.options || [];
+        if (f.type === 'chartProvider') {{
+          const provSel = document.getElementById('smk-chart-provider');
+          if (provSel) {{
+            opts = Array.from(provSel.options).map(function(o) {{ return [o.value, o.textContent]; }});
+          }} else {{
+            opts = [['all', 'All Providers']];
+          }}
+        }}
+        html += '<div class="ps-row"><span class="ps-label">' + esc(f.label) + '</span><select name="' + esc(fname) + '" class="ps-select" data-ps-key="' + esc(f.key) + '">';
+        opts.forEach(function(o) {{
+          const selAttr = String(val) === String(o[0]) ? ' selected' : '';
+          html += '<option value="' + esc(o[0]) + '"' + selAttr + '>' + esc(o[1]) + '</option>';
+        }});
+        html += '</select></div>';
+      }}
+    }});
+    pop.innerHTML = html;
+    pop.addEventListener('click', function(ev) {{ ev.stopPropagation(); }});
+    pop.querySelectorAll('input[data-ps-key]').forEach(function(inp) {{
+      const k = inp.dataset.psKey;
+      const evName = inp.type === 'checkbox' ? 'change' : 'input';
+      inp.addEventListener(evName, function() {{
+        const v = inp.type === 'checkbox' ? inp.checked : inp.value;
+        setPanelSetting(panelId, k, v);
+        if (inp.type === 'number') {{
+          const nv = parseInt(inp.value, 10);
+          pop.querySelectorAll('button[data-ps-preset-key="' + k + '"]').forEach(function(ch) {{
+            ch.classList.toggle('active', !isNaN(nv) && Number(ch.dataset.psPresetVal) === nv);
+          }});
+        }}
+      }});
+    }});
+    pop.querySelectorAll('select[data-ps-key]').forEach(function(sel) {{
+      sel.addEventListener('change', function() {{
+        setPanelSetting(panelId, sel.dataset.psKey, sel.value);
+      }});
+    }});
+    pop.querySelectorAll('button[data-ps-preset-key]').forEach(function(btn) {{
+      btn.addEventListener('click', function() {{
+        const k = btn.dataset.psPresetKey;
+        const v = parseInt(btn.dataset.psPresetVal, 10);
+        setPanelSetting(panelId, k, v);
+        const inp = pop.querySelector('input[data-ps-key="' + k + '"]');
+        if (inp) inp.value = String(v);
+        pop.querySelectorAll('button[data-ps-preset-key="' + k + '"]').forEach(function(ch) {{
+          ch.classList.toggle('active', ch === btn);
+        }});
+      }});
+    }});
+    const rst = pop.querySelector('button[data-ps-reset]');
+    if (rst) {{
+      rst.addEventListener('click', function() {{
+        resetPanelSettings(panelId);
+        closePanelSettings();
+        openPanelSettings(card);
+      }});
+    }}
+    card.appendChild(pop);
+    const btn = card.querySelector(':scope > .panel-settings-btn');
+    if (btn) {{
+      btn.classList.add('active');
+      btn.setAttribute('aria-expanded', 'true');
+    }}
+    settingsPanelOpen = panelId;
   }}
   function readHiddenSet() {{
     const raw = readCookie(HIDDEN_COOKIE);
@@ -1587,6 +2508,21 @@ def render_html(snap, auto_refresh=True):
   function attachCloseButtons() {{
     if (!grid) return;
     Array.from(grid.querySelectorAll(':scope > .card[data-panel-id]')).forEach(function(card) {{
+      const pid = card.dataset.panelId;
+      if (PANEL_SCHEMAS[pid] && !card.querySelector(':scope > .panel-settings-btn')) {{
+        const sbtn = document.createElement('button');
+        sbtn.type = 'button';
+        sbtn.className = 'panel-settings-btn';
+        sbtn.title = 'Panel settings';
+        sbtn.setAttribute('aria-label', panelLabel(card) + ' settings');
+        sbtn.setAttribute('aria-expanded', 'false');
+        sbtn.innerHTML = '&#9881;';
+        sbtn.addEventListener('click', function(ev) {{
+          ev.stopPropagation();
+          openPanelSettings(card);
+        }});
+        card.appendChild(sbtn);
+      }}
       if (card.querySelector(':scope > .panel-close')) return;
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -1596,8 +2532,9 @@ def render_html(snap, auto_refresh=True):
       btn.innerHTML = '&times;';
       btn.addEventListener('click', function(ev) {{
         ev.stopPropagation();
+        if (settingsPanelOpen === pid) closePanelSettings();
         const hs = readHiddenSet();
-        hs.add(card.dataset.panelId);
+        hs.add(pid);
         saveHiddenSet(hs);
         applyHiddenPanels(hs);
         if (panelsMenuOpen) renderPanelsMenu();
@@ -1631,6 +2568,7 @@ def render_html(snap, auto_refresh=True):
     if (savedChartProv) setChartProvider(savedChartProv);
     const savedChartMode = readCookie('smk_chart_mode') || (function() {{ try {{ return sessionStorage.getItem('smk_chart_mode'); }} catch (e) {{ return ''; }} }})();
     if (savedChartMode) setChartMode(savedChartMode);
+    applyAllPanelSettings();
     function findCard(node) {{
       const el = node && node.nodeType === 1 ? node : (node && node.parentElement);
       const c = el && el.closest ? el.closest('.card[data-panel-id]') : null;
@@ -1638,10 +2576,11 @@ def render_html(snap, auto_refresh=True):
     }}
     grid.addEventListener('dragstart', function(ev) {{
       const origin = ev.target && ev.target.nodeType === 1 ? ev.target : (ev.target && ev.target.parentElement);
-      if (origin && origin.closest && origin.closest('button, select, input, textarea, a')) {{
+      if (origin && origin.closest && origin.closest('button, select, input, textarea, a, .panel-settings-pop')) {{
         ev.preventDefault();
         return;
       }}
+      if (settingsPanelOpen) closePanelSettings();
       const card = findCard(ev.target);
       if (!card) return;
       draggingCard = card;
@@ -1693,18 +2632,33 @@ def render_html(snap, auto_refresh=True):
     }});
   }}
   document.addEventListener('click', function(ev) {{
+    const openSettingsBtn = ev.target && ev.target.closest ? ev.target.closest('button[data-open-settings]') : null;
+    if (openSettingsBtn && grid) {{
+      ev.stopPropagation();
+      const targetCard = grid.querySelector(':scope > .card[data-panel-id="' + openSettingsBtn.dataset.openSettings + '"]');
+      if (targetCard) openPanelSettings(targetCard);
+      return;
+    }}
     if (panelsMenuOpen && panelsMenu && !panelsMenu.contains(ev.target) && ev.target !== panelsBtn) {{
       setPanelsMenuOpen(false);
+    }}
+    if (settingsPanelOpen && (!ev.target || !ev.target.closest || (!ev.target.closest('.panel-settings-pop') && !ev.target.closest('.panel-settings-btn')))) {{
+      closePanelSettings();
     }}
   }});
   document.addEventListener('keydown', function(ev) {{
     if (ev.key === 'Escape' && panelsMenuOpen) setPanelsMenuOpen(false);
+    if (ev.key === 'Escape' && settingsPanelOpen) closePanelSettings();
   }});
   const resetBtn = document.getElementById('smk-reset-layout');
   if (resetBtn) {{
     resetBtn.addEventListener('click', function() {{
       writeCookie(COOKIE_NAME, '', 0);
       writeCookie(HIDDEN_COOKIE, '', 0);
+      writeCookie(SETTINGS_COOKIE, '', 0);
+      writeCookie('smk_chart_mode', '', 0);
+      writeCookie('smk_chart_provider', '', 0);
+      try {{ sessionStorage.removeItem('smk_chart_mode'); }} catch (e) {{}}
       window.location.reload();
     }});
   }}
@@ -1713,12 +2667,93 @@ def render_html(snap, auto_refresh=True):
       applyRefreshInterval(refreshSel.value, true);
     }});
   }}
+  (function initGeneralSettings() {{
+    const listEl = document.getElementById('smk-gs-providers');
+    const policyEl = document.getElementById('smk-gs-policy');
+    const statusEl = document.getElementById('smk-gs-status');
+    const resetGsBtn = document.getElementById('smk-gs-reset');
+    if (!listEl || !data.auto_refresh) return;
+    const catalogById = {{}};
+    ((data.general_settings && data.general_settings.providers_catalog) || []).forEach(function(pc) {{
+      catalogById[pc.id] = pc;
+    }});
+    function updatePolicyUi(gs) {{
+      if (!gs) return;
+      const enabled = gs.enabled_providers || [];
+      listEl.querySelectorAll('input[data-gs-prov]').forEach(function(cb) {{
+        cb.checked = enabled.indexOf(cb.dataset.gsProv) !== -1;
+      }});
+      const labels = enabled.map(function(id) {{ return (catalogById[id] && catalogById[id].label) || id; }});
+      if (policyEl) {{
+        policyEl.className = gs.cross_provider_allowed ? 'gs-policy multi' : 'gs-policy';
+        policyEl.textContent = gs.cross_provider_allowed
+          ? ('Multi-provider enabled: master session can use models from ' + labels.join(', ') + '.')
+          : ('Master provider only (default): using models from ' + (labels.join(', ') || gs.master_provider || 'master') + '.');
+      }}
+    }}
+    function saveGeneralSettings(payload) {{
+      if (statusEl) {{ statusEl.className = 'q-status muted'; statusEl.textContent = 'Saving...'; }}
+      fetch('/api/general-settings', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify(payload)
+      }}).then(function(resp) {{
+        return resp.json().then(function(j) {{ return {{ ok: resp.ok && j.ok, data: j }}; }});
+      }}).then(function(res) {{
+        if (res.ok && res.data && res.data.general_settings) {{
+          data.general_settings = res.data.general_settings;
+          updatePolicyUi(res.data.general_settings);
+          if (statusEl) {{ statusEl.className = 'q-status ok'; statusEl.textContent = 'Saved'; }}
+        }} else {{
+          if (statusEl) {{ statusEl.className = 'q-status err'; statusEl.textContent = (res.data && res.data.error) || 'Failed to save'; }}
+        }}
+      }}).catch(function(err) {{
+        if (statusEl) {{ statusEl.className = 'q-status err'; statusEl.textContent = 'Error: ' + err; }}
+      }});
+    }}
+    listEl.querySelectorAll('input[data-gs-prov]').forEach(function(cb) {{
+      cb.addEventListener('change', function() {{
+        const checked = Array.from(listEl.querySelectorAll('input[data-gs-prov]:checked')).map(function(el) {{ return el.dataset.gsProv; }});
+        if (!checked.length) {{
+          cb.checked = true;
+          if (statusEl) {{ statusEl.className = 'q-status err'; statusEl.textContent = 'Select at least one provider.'; }}
+          return;
+        }}
+        saveGeneralSettings({{ enabled_providers: checked, follow_master_only: false }});
+      }});
+    }});
+    if (resetGsBtn) {{
+      resetGsBtn.addEventListener('click', function() {{
+        saveGeneralSettings({{ follow_master_only: true }});
+      }});
+    }}
+  }})();
   startRefresh();
 }})();
 </script>
 </body>
 </html>
 """
+
+
+def _master_env():
+	env = dict(os.environ)
+	env["SESSION_MASTER_PROJECT_DIR"] = M.PROJECT
+	env["CLAUDE_PROJECT_DIR"] = M.PROJECT
+	env["SESSION_MASTER_DIR"] = M.STATE
+	env["CLAUDE_MASTER_DIR"] = M.STATE
+	env["MASTER_NO_CAFFEINE"] = "1"
+	env["MASTER_NO_STATS"] = "1"
+	lock = M.read_lock()
+	if isinstance(lock, dict):
+		if lock.get("pid"):
+			env["SESSION_MASTER_PID"] = str(lock["pid"])
+			env["CLAUDE_SESSION_PID"] = str(lock["pid"])
+		if lock.get("fence_token") is not None:
+			env["SESSION_MASTER_FENCE_TOKEN"] = str(lock["fence_token"])
+		if lock.get("session_id"):
+			env["SESSION_MASTER_SESSION_ID"] = str(lock["session_id"])
+	return env, lock
 
 
 def _answer_question(qid, answer):
@@ -1734,17 +2769,7 @@ def _answer_question(qid, answer):
 		return False, "answer cannot be empty"
 	if len(text) > 4000:
 		return False, "answer exceeds 4000 chars"
-	env = dict(os.environ)
-	env["SESSION_MASTER_PROJECT_DIR"] = M.PROJECT
-	env["CLAUDE_PROJECT_DIR"] = M.PROJECT
-	env["SESSION_MASTER_DIR"] = M.STATE
-	env["CLAUDE_MASTER_DIR"] = M.STATE
-	env["MASTER_NO_CAFFEINE"] = "1"
-	env["MASTER_NO_STATS"] = "1"
-	lock = M.read_lock()
-	if isinstance(lock, dict) and lock.get("pid"):
-		env["SESSION_MASTER_PID"] = str(lock["pid"])
-		env["CLAUDE_SESSION_PID"] = str(lock["pid"])
+	env, _lock = _master_env()
 	try:
 		proc = subprocess.run(
 			[sys.executable, "-I", os.path.join(KIT_DIR, "master.py"), "q-answer", str(n), text],
@@ -1760,6 +2785,181 @@ def _answer_question(qid, answer):
 		err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
 		return False, err
 	return True, (proc.stdout or f"Q{n} answered").strip()
+
+
+def _add_task(title, description="", importance="medium", est="", category=""):
+	"""Add a new task via master.py (t-reg / t-add) and post it to the master inbox for triage & decision."""
+	clean_title = re.sub(r"\s+", " ", str(title or "")).strip()
+	if not clean_title:
+		return False, {"error": "task title cannot be empty"}
+	if len(clean_title) > 200:
+		return False, {"error": "task title exceeds 200 chars"}
+	clean_desc = str(description or "").strip()
+	if len(clean_desc) > 4000:
+		return False, {"error": "task description exceeds 4000 chars"}
+	if not clean_desc:
+		clean_desc = clean_title
+	clean_imp = str(importance or "medium").strip().lower()
+	if clean_imp not in ("critical", "high", "medium", "low"):
+		return False, {"error": "importance must be critical, high, medium, or low"}
+	clean_cat = re.sub(r"\s+", "-", str(category or "").strip())
+	if len(clean_cat) > 40 or clean_cat.startswith("-"):
+		return False, {"error": "invalid category"}
+	clean_est = re.sub(r"\s+", "", str(est or "").strip())
+	if len(clean_est) > 30 or clean_est.startswith("-"):
+		return False, {"error": "invalid estimate"}
+
+	env, lock = _master_env()
+	master_py = os.path.join(KIT_DIR, "master.py")
+	triage_note = "Submitted via dashboard — awaiting master triage"
+
+	if TP is not None and clean_est:
+		cmd = [
+			sys.executable, "-I", master_py, "t-reg",
+			"--title", clean_title,
+			"--est", clean_est,
+			"--importance", clean_imp,
+			"--state", "idle",
+			"--source", "dashboard",
+			"--by", "dashboard",
+			"--note", triage_note,
+		]
+		if clean_cat:
+			cmd += ["--category", clean_cat]
+		cmd.append(clean_desc)
+	else:
+		cmd = [
+			sys.executable, "-I", master_py, "t-add",
+			"--title", clean_title,
+			"--source", "dashboard",
+		]
+		if clean_cat:
+			cmd += ["--category", clean_cat]
+		cmd.append(clean_desc)
+
+	try:
+		proc = subprocess.run(cmd, cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=20)
+	except Exception as ex:
+		return False, {"error": f"failed to run task add: {ex}"}
+	if proc.returncode != 0:
+		err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+		return False, {"error": err}
+
+	out = (proc.stdout or "").strip()
+	m_tid = re.search(r"\bT(\d+)\b", out)
+	tid = int(m_tid.group(1)) if m_tid else None
+
+	# When task_progress plugin is installed and user did not pass --est, still record importance & triage note
+	if TP is not None and not clean_est and tid is not None:
+		try:
+			subprocess.run(
+				[
+					sys.executable, "-I", master_py, "t-est", str(tid),
+					"--state", "idle",
+					"--importance", clean_imp,
+					"--by", "dashboard",
+					"--note", triage_note,
+				],
+				cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=15,
+			)
+		except Exception:
+			pass
+
+	# Route to master session inbox so master processes & decides
+	meta_bits = [f"priority={clean_imp}"]
+	if clean_cat:
+		meta_bits.append(f"category={clean_cat}")
+	if clean_est:
+		meta_bits.append(f"est={clean_est}")
+	desc_snip = re.sub(r"\s+", " ", clean_desc).strip()
+	if len(desc_snip) > 220:
+		desc_snip = desc_snip[:217] + "..."
+	tid_label = f"T{tid}" if tid is not None else "new task"
+	inbox_text = (
+		f"New task {tid_label} submitted from dashboard (needs master triage & decision): "
+		f"{clean_title} [{', '.join(meta_bits)}] — {desc_snip}"
+	)
+	post_num = None
+	try:
+		p_post = subprocess.run(
+			[sys.executable, "-I", master_py, "post", "--from", "dashboard", inbox_text],
+			cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=15,
+		)
+		if p_post.returncode == 0:
+			m_post = re.search(r"posted #(\d+)", p_post.stdout or "")
+			if m_post:
+				post_num = int(m_post.group(1))
+	except Exception:
+		pass
+
+	master_name = (lock or {}).get("name") or "(none)"
+	msg = f"Added {tid_label}"
+	if post_num is not None:
+		msg += f" & sent to master inbox (#{post_num} -> {master_name})."
+	else:
+		msg += f" for master {master_name}."
+	return True, {
+		"ok": True,
+		"task_id": tid,
+		"inbox_post": post_num,
+		"master": master_name,
+		"message": msg,
+	}
+
+
+def _close_task(tid, outcome="done", result=""):
+	"""Close open task T<tid> via master.py t-done and notify master inbox."""
+	try:
+		n = int(str(tid).lstrip("Tt"))
+	except (TypeError, ValueError):
+		return False, "invalid task id"
+	if n <= 0:
+		return False, "task id must be positive"
+	clean_out = str(outcome or "done").strip().lower()
+	if clean_out not in ("done", "failed", "superseded", "cancelled", "duplicate"):
+		return False, "invalid outcome"
+	clean_res = re.sub(r"\s+", " ", str(result or "")).strip()
+	if len(clean_res) > 4000:
+		return False, "result exceeds 4000 chars"
+	if not clean_res:
+		clean_res = f"Closed from dashboard ({clean_out})"
+	env, _lock = _master_env()
+	master_py = os.path.join(KIT_DIR, "master.py")
+	try:
+		proc = subprocess.run(
+			[sys.executable, "-I", master_py, "t-done", str(n), "--outcome", clean_out, clean_res],
+			cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=20,
+		)
+	except Exception as ex:
+		return False, f"failed to close task: {ex}"
+	if proc.returncode != 0:
+		return False, (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+	try:
+		subprocess.run(
+			[sys.executable, "-I", master_py, "post", "--from", "dashboard", f"Task T{n} closed from dashboard ({clean_out}): {clean_res[:200]}"],
+			cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=15,
+		)
+	except Exception:
+		pass
+	return True, f"T{n} closed ({clean_out})."
+
+
+def _close_question(qid, reason=""):
+	"""Close open question Q<qid> via master.py q-answer and notify master inbox."""
+	clean_reason = re.sub(r"\s+", " ", str(reason or "")).strip() or "Closed from dashboard"
+	ok, msg = _answer_question(qid, clean_reason)
+	if not ok:
+		return False, msg
+	try:
+		n = int(str(qid).lstrip("Qq"))
+		env, _lock = _master_env()
+		subprocess.run(
+			[sys.executable, "-I", os.path.join(KIT_DIR, "master.py"), "post", "--from", "dashboard", f"Question Q{n} closed from dashboard: {clean_reason[:200]}"],
+			cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=15,
+		)
+	except Exception:
+		pass
+	return True, f"Q{str(qid).lstrip('Qq')} closed."
 
 
 def serve(port=8765):
@@ -1797,7 +2997,8 @@ def serve(port=8765):
 			self.wfile.write(body)
 
 		def do_POST(self):
-			if not self.path.startswith("/api/q-answer"):
+			route = self.path.split("?", 1)[0]
+			if route not in ("/api/q-answer", "/api/t-add", "/api/t-close", "/api/q-close", "/api/general-settings"):
 				self._send_json(404, {"ok": False, "error": "not found"})
 				return
 			origin = self.headers.get("Origin") or ""
@@ -1820,11 +3021,48 @@ def serve(port=8765):
 			if not isinstance(data, dict):
 				self._send_json(400, {"ok": False, "error": "JSON object required"})
 				return
-			ok, msg = _answer_question(data.get("id"), data.get("answer"))
+			if route == "/api/general-settings":
+				ok, payload = _save_general_settings(
+					enabled_providers=data.get("enabled_providers"),
+					follow_master_only=bool(data.get("follow_master_only")),
+				)
+				if ok:
+					self._send_json(200, payload)
+				else:
+					self._send_json(400, {"ok": False, "error": payload.get("error") or "failed to save settings"})
+				return
+			if route == "/api/q-answer":
+				ok, msg = _answer_question(data.get("id"), data.get("answer"))
+				if ok:
+					self._send_json(200, {"ok": True, "message": msg})
+				else:
+					self._send_json(400, {"ok": False, "error": msg})
+				return
+			if route == "/api/t-close":
+				ok, msg = _close_task(data.get("id"), outcome=data.get("outcome") or "done", result=data.get("result") or "")
+				if ok:
+					self._send_json(200, {"ok": True, "message": msg})
+				else:
+					self._send_json(400, {"ok": False, "error": msg})
+				return
+			if route == "/api/q-close":
+				ok, msg = _close_question(data.get("id"), reason=data.get("reason") or "")
+				if ok:
+					self._send_json(200, {"ok": True, "message": msg})
+				else:
+					self._send_json(400, {"ok": False, "error": msg})
+				return
+			ok, payload = _add_task(
+				data.get("title"),
+				description=data.get("description") or "",
+				importance=data.get("importance") or "medium",
+				est=data.get("est") or "",
+				category=data.get("category") or "",
+			)
 			if ok:
-				self._send_json(200, {"ok": True, "message": msg})
+				self._send_json(200, payload)
 			else:
-				self._send_json(400, {"ok": False, "error": msg})
+				self._send_json(400, {"ok": False, "error": payload.get("error") or "failed to add task"})
 
 	srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
 	print(f"session-master dashboard listening on http://127.0.0.1:{port}/  (JSON: /api/snapshot; Ctrl-C to stop)")

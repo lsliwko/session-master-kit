@@ -305,6 +305,14 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("/api/q-answer", dash_html.stdout)
 		self.assertIn("smk-q-answer-input", dash_html.stdout)
 		self.assertIn("panel-close", dash_html.stdout)
+		self.assertIn("panel-settings-btn", dash_html.stdout)
+		self.assertIn("smk_panel_settings", dash_html.stdout)
+		self.assertIn("PANEL_SCHEMAS", dash_html.stdout)
+		self.assertIn("recentLimit", dash_html.stdout)
+		self.assertIn("Last N completed tasks", dash_html.stdout)
+		self.assertIn("applyAllPanelSettings", dash_html.stdout)
+		self.assertIn('class="card-body"', dash_html.stdout)
+		self.assertIn("maxHeight", dash_html.stdout)
 		self.assertIn('data-panel-id="chart-24h" draggable="true"', dash_html.stdout)
 		self.assertNotIn("closest(':scope", dash_html.stdout)
 
@@ -345,6 +353,194 @@ class TestV1050Enhancements(unittest.TestCase):
 			with open(os.path.join(self.proj, "docs", "open-questions.md"), encoding="utf-8") as qf:
 				qmd = qf.read()
 				self.assertIn("(a) 10m", qmd)
+		finally:
+			srv.terminate()
+			try:
+				srv.wait(timeout=5)
+			except Exception:
+				srv.kill()
+
+	def test_dashboard_add_task_endpoint_and_master_inbox(self):
+		import socket, urllib.request, urllib.error
+		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
+		self.assertEqual(self.run_kit("master.py", "claim", "master-t").returncode, 0)
+		sock = socket.socket()
+		sock.bind(("127.0.0.1", 0))
+		port = sock.getsockname()[1]
+		sock.close()
+		srv = subprocess.Popen(
+			[sys.executable, "-I", os.path.join(self.kit, "dashboard.py"), "--port", str(port)],
+			cwd=self.proj, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+		)
+		try:
+			url = f"http://127.0.0.1:{port}/api/t-add"
+			for _ in range(30):
+				try:
+					urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=1).read()
+					break
+				except Exception:
+					time.sleep(0.1)
+
+			# Empty title must fail with HTTP 400
+			bad_req = urllib.request.Request(
+				url,
+				data=json.dumps({"title": "   "}).encode("utf-8"),
+				headers={"Content-Type": "application/json"},
+				method="POST",
+			)
+			with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+				urllib.request.urlopen(bad_req, timeout=5)
+			self.assertEqual(ctx_err.exception.code, 400)
+
+			# Valid task submission creates T1 and routes to master inbox
+			req = urllib.request.Request(
+				url,
+				data=json.dumps({
+					"title": "Add Redis cache",
+					"description": "Cache search results with 5m TTL; decide key schema",
+					"importance": "high",
+					"category": "code",
+				}).encode("utf-8"),
+				headers={"Content-Type": "application/json"},
+				method="POST",
+			)
+			with urllib.request.urlopen(req, timeout=5) as resp:
+				body = json.loads(resp.read().decode("utf-8"))
+				self.assertEqual(resp.status, 200)
+				self.assertTrue(body["ok"])
+				self.assertEqual(body["task_id"], 1)
+				self.assertEqual(body["inbox_post"], 1)
+				self.assertEqual(body["master"], "master-t")
+
+			# Snapshot reflects open task + unread inbox count, HTML includes Add Task button
+			with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=3) as resp:
+				snap = json.loads(resp.read().decode("utf-8"))
+				self.assertEqual(len(snap["open_tasks"]), 1)
+				self.assertEqual(snap["master"]["inbox_unread"], 1)
+			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
+				html_page = resp.read().decode("utf-8")
+				self.assertIn("smk-add-task-btn", html_page)
+				self.assertIn("/api/t-add", html_page)
+				self.assertIn("/api/t-close", html_page)
+				self.assertIn("/api/q-close", html_page)
+				self.assertIn("data-close-kind='task'", html_page)
+				self.assertIn("-webkit-line-clamp:3", html_page)
+				self.assertIn("Inbox: <b>1</b> unread", html_page)
+
+			# Master inbox contains the submitted task for triage & decision
+			r_inbox = self.run_kit("master.py", "inbox")
+			self.assertEqual(r_inbox.returncode, 0, r_inbox.stderr)
+			self.assertIn("dashboard", r_inbox.stdout)
+			self.assertIn("Add Redis cache", r_inbox.stdout)
+
+			# main-context-hook surfaces unread master inbox on master's next turn
+			hook_in = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "master-t"})
+			r_hook = subprocess.run(
+				[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
+				input=hook_in, cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=10,
+			)
+			self.assertEqual(r_hook.returncode, 0, r_hook.stderr)
+			self.assertIn("MASTER INBOX: 1 unread post(s)", r_hook.stdout)
+			self.assertIn("Add Redis cache", r_hook.stdout)
+
+			# After master acks the post, notice disappears
+			self.assertEqual(self.run_kit("master.py", "ack", "1").returncode, 0)
+			r_hook2 = subprocess.run(
+				[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
+				input=hook_in, cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=10,
+			)
+			self.assertEqual(r_hook2.returncode, 0, r_hook2.stderr)
+			self.assertNotIn("MASTER INBOX:", r_hook2.stdout)
+
+			# Add a question, verify Close button on it, then close both task and question via POST endpoints
+			self.assertEqual(self.run_kit("master.py", "q-add", "--title", "Use TLS?", "--default", "Yes", "Enable TLS?").returncode, 0)
+			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
+				self.assertIn("data-close-kind='question'", resp.read().decode("utf-8"))
+
+			close_t_req = urllib.request.Request(
+				f"http://127.0.0.1:{port}/api/t-close",
+				data=json.dumps({"id": 1, "outcome": "cancelled", "result": "No longer needed"}).encode("utf-8"),
+				headers={"Content-Type": "application/json"},
+				method="POST",
+			)
+			with urllib.request.urlopen(close_t_req, timeout=5) as resp:
+				cbody = json.loads(resp.read().decode("utf-8"))
+				self.assertEqual(resp.status, 200)
+				self.assertTrue(cbody["ok"])
+
+			close_q_req = urllib.request.Request(
+				f"http://127.0.0.1:{port}/api/q-close",
+				data=json.dumps({"id": 1, "reason": "Dismissed by user"}).encode("utf-8"),
+				headers={"Content-Type": "application/json"},
+				method="POST",
+			)
+			with urllib.request.urlopen(close_q_req, timeout=5) as resp:
+				qbody = json.loads(resp.read().decode("utf-8"))
+				self.assertEqual(resp.status, 200)
+				self.assertTrue(qbody["ok"])
+
+			with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=3) as resp:
+				snap2 = json.loads(resp.read().decode("utf-8"))
+				self.assertEqual(len(snap2["open_tasks"]), 0)
+				self.assertEqual(len(snap2["open_questions"]), 0)
+				self.assertEqual(len(snap2["recent_done_tasks"]), 1)
+
+			# General Settings: default = master provider only; selecting >1 provider enables cross-provider models
+			gs0 = snap2["general_settings"]
+			self.assertTrue(gs0["follow_master_only"])
+			self.assertFalse(gs0["cross_provider_allowed"])
+			self.assertEqual(gs0["enabled_providers"], [gs0["master_provider"]])
+
+			# Reject empty provider selection
+			bad_gs = urllib.request.Request(
+				f"http://127.0.0.1:{port}/api/general-settings",
+				data=json.dumps({"enabled_providers": [], "follow_master_only": False}).encode("utf-8"),
+				headers={"Content-Type": "application/json"},
+				method="POST",
+			)
+			with self.assertRaises(urllib.error.HTTPError) as gs_err:
+				urllib.request.urlopen(bad_gs, timeout=5)
+			self.assertEqual(gs_err.exception.code, 400)
+
+			# Enable two providers -> cross_provider_allowed=True & main-context-hook surfaces policy
+			multi_gs = urllib.request.Request(
+				f"http://127.0.0.1:{port}/api/general-settings",
+				data=json.dumps({"enabled_providers": ["claude", "gemini"], "follow_master_only": False}).encode("utf-8"),
+				headers={"Content-Type": "application/json"},
+				method="POST",
+			)
+			with urllib.request.urlopen(multi_gs, timeout=5) as resp:
+				gs_res = json.loads(resp.read().decode("utf-8"))
+				self.assertEqual(resp.status, 200)
+				self.assertTrue(gs_res["ok"])
+				self.assertTrue(gs_res["general_settings"]["cross_provider_allowed"])
+				self.assertEqual(gs_res["general_settings"]["enabled_providers"], ["claude", "gemini"])
+
+			r_hook_pol = subprocess.run(
+				[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
+				input=hook_in, cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=10,
+			)
+			self.assertEqual(r_hook_pol.returncode, 0, r_hook_pol.stderr)
+			self.assertIn("PROVIDER POLICY (multi-provider enabled)", r_hook_pol.stdout)
+			self.assertIn("claude", r_hook_pol.stdout)
+			self.assertIn("gemini", r_hook_pol.stdout)
+
+			# Reset back to default (master provider only)
+			reset_gs = urllib.request.Request(
+				f"http://127.0.0.1:{port}/api/general-settings",
+				data=json.dumps({"follow_master_only": True}).encode("utf-8"),
+				headers={"Content-Type": "application/json"},
+				method="POST",
+			)
+			with urllib.request.urlopen(reset_gs, timeout=5) as resp:
+				gs_rst = json.loads(resp.read().decode("utf-8"))
+				self.assertTrue(gs_rst["general_settings"]["follow_master_only"])
+				self.assertFalse(gs_rst["general_settings"]["cross_provider_allowed"])
+			r_hook_rst = subprocess.run(
+				[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
+				input=hook_in, cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=10,
+			)
+			self.assertNotIn("PROVIDER POLICY", r_hook_rst.stdout)
 		finally:
 			srv.terminate()
 			try:
@@ -506,6 +702,172 @@ class TestV1050Enhancements(unittest.TestCase):
 		# disk-check command runs
 		r_dc = self.run_kit("master.py", "disk-check")
 		self.assertIn("Disk space [", r_dc.stdout)
+
+	def test_fencing_token_split_brain_protection(self):
+		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
+		# Claim 1 -> fence #1; Claim 2 -> fence #2; delete master.json + Claim 3 -> fence #3 (strictly monotonic)
+		r1 = self.run_kit("master.py", "claim", "m1")
+		self.assertEqual(r1.returncode, 0, r1.stderr)
+		self.assertIn("fence #1", r1.stdout)
+		r2 = self.run_kit("master.py", "claim", "m2")
+		self.assertEqual(r2.returncode, 0, r2.stderr)
+		self.assertIn("fence #2", r2.stdout)
+		os.remove(os.path.join(self.state, "master.json"))
+		r3 = self.run_kit("master.py", "claim", "m3")
+		self.assertEqual(r3.returncode, 0, r3.stderr)
+		self.assertIn("fence #3", r3.stdout)
+		self.assertEqual(self.run_kit("master.py", "fence").stdout.strip(), "3")
+
+		# Stale fence token #1 is blocked on ledger write (t-add), inbox ack, archive-state, and PreToolUse hook
+		stale_env = {"SESSION_MASTER_FENCE_TOKEN": "1"}
+		r_bad_t = self.run_kit("master.py", "t-add", "--title", "Stale", "Should fail", env_extra=stale_env)
+		self.assertNotEqual(r_bad_t.returncode, 0)
+		self.assertIn("stale fence #1", r_bad_t.stderr + r_bad_t.stdout)
+
+		self.assertEqual(self.run_kit("master.py", "post", "--from", "worker", "Hello master").returncode, 0)
+		r_bad_ack = self.run_kit("master.py", "ack", "1", env_extra=stale_env)
+		self.assertNotEqual(r_bad_ack.returncode, 0)
+		self.assertIn("stale fence #1", r_bad_ack.stderr + r_bad_ack.stdout)
+
+		r_bad_arch = self.run_kit("master.py", "archive-state", "--older-than", "0", env_extra=stale_env)
+		self.assertNotEqual(r_bad_arch.returncode, 0)
+		self.assertIn("stale fence #1", r_bad_arch.stderr + r_bad_arch.stdout)
+
+		hook_edit = json.dumps({"tool_name": "Edit", "tool_input": {"file_path": os.path.join(self.proj, "docs", "handover.md")}})
+		r_bad_hook = self.run_kit("master.py", "hook", inp=hook_edit, env_extra=stale_env)
+		self.assertEqual(r_bad_hook.returncode, 2)
+		self.assertIn("stale fence #1", r_bad_hook.stderr)
+
+		# Current fence token #3 succeeds and stamps fence=3 on ledger event
+		ok_env = {"SESSION_MASTER_FENCE_TOKEN": "3"}
+		r_ok_t = self.run_kit("master.py", "t-add", "--title", "Valid", "With current fence", env_extra=ok_env)
+		self.assertEqual(r_ok_t.returncode, 0, r_ok_t.stderr)
+		with open(os.path.join(self.proj, "docs", "ledger.jsonl"), encoding="utf-8") as lf:
+			evs = [json.loads(l) for l in lf if l.strip()]
+		self.assertEqual(evs[-1].get("fence"), 3)
+
+		# Shared-PID / different session_id split-brain guard in PreToolUse hook
+		lock_path = os.path.join(self.state, "master.json")
+		with open(lock_path, encoding="utf-8") as f:
+			lk = json.load(f)
+		lk["session_id"] = "sess-master-A"
+		with open(lock_path, "w", encoding="utf-8") as f:
+			json.dump(lk, f)
+		diff_sid_payload = json.dumps({
+			"session_id": "sess-other-B",
+			"tool_name": "Edit",
+			"tool_input": {"file_path": os.path.join(self.proj, "docs", "handover.md")},
+		})
+		r_sid = self.run_kit("master.py", "hook", inp=diff_sid_payload)
+		self.assertEqual(r_sid.returncode, 2)
+		self.assertIn("session_id mismatch", r_sid.stderr)
+
+	def test_archive_state_routine(self):
+		os.makedirs(os.path.join(self.proj, "docs", "agent-status"), exist_ok=True)
+		os.makedirs(os.path.join(self.proj, "session-master-kit", "briefs"), exist_ok=True)
+		self.assertEqual(self.run_kit("master.py", "claim", "arch-master").returncode, 0)
+
+		# 1. Seed inbox: 2 acked posts + 1 unread post
+		self.assertEqual(self.run_kit("master.py", "post", "--from", "a1", "First acked").returncode, 0)
+		self.assertEqual(self.run_kit("master.py", "post", "--from", "a2", "Second acked").returncode, 0)
+		self.assertEqual(self.run_kit("master.py", "ack", "2").returncode, 0)
+		self.assertEqual(self.run_kit("master.py", "post", "--from", "a3", "Still unread").returncode, 0)
+
+		# 2. Seed ledger: T1 done, T2 open, Q1 answered, Q2 open
+		self.assertEqual(self.run_kit("master.py", "t-add", "--title", "Done Task", "Finish me").returncode, 0)
+		self.assertEqual(self.run_kit("master.py", "t-done", "1", "All done").returncode, 0)
+		self.assertEqual(self.run_kit("master.py", "t-add", "--title", "Open Task", "Keep open").returncode, 0)
+		self.assertEqual(self.run_kit("master.py", "q-add", "--title", "Done Q", "Yes or no?").returncode, 0)
+		self.assertEqual(self.run_kit("master.py", "q-answer", "1", "Yes").returncode, 0)
+		self.assertEqual(self.run_kit("master.py", "q-add", "--title", "Open Q", "Still open?").returncode, 0)
+
+		# 3. Seed stats: 2 old rows
+		sf = os.path.join(self.state, "session-stats.jsonl")
+		with open(sf, "w", encoding="utf-8") as f:
+			f.write(json.dumps({"kind": "session", "provider": "gemini", "start": "2026-01-10T10:00", "requests": 5, "input": 1000, "output": 200, "cache_creation": 0, "cache_read": 4000, "total_in": 5000, "fresh": 1200}) + "\n")
+			f.write(json.dumps({"kind": "session", "provider": "gemini", "start": "2026-01-11T10:00", "requests": 3, "input": 500, "output": 100, "cache_creation": 0, "cache_read": 2000, "total_in": 2500, "fresh": 600}) + "\n")
+
+		# 4. Seed finished status + brief files
+		st_file = os.path.join(self.proj, "docs", "agent-status", "job-old.md")
+		br_file = os.path.join(self.proj, "session-master-kit", "briefs", "job-old.md")
+		with open(st_file, "w", encoding="utf-8") as f:
+			f.write("# job-old\nSTATUS: DONE\n")
+		with open(br_file, "w", encoding="utf-8") as f:
+			f.write("# Brief job-old\n")
+
+		# Dry-run leaves everything intact
+		r_dry = self.run_kit("master.py", "archive-state", "--older-than", "0", "--dry-run")
+		self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+		self.assertIn("[DRY-RUN] inbox: archived 2, kept 1", r_dry.stdout)
+		self.assertIn("[DRY-RUN] ledger: archived 2 closed item(s)", r_dry.stdout)
+		self.assertTrue(os.path.isfile(st_file))
+
+		# Real archive run
+		r_arch = self.run_kit("master.py", "archive-state", "--older-than", "0")
+		self.assertEqual(r_arch.returncode, 0, r_arch.stderr)
+		self.assertIn("inbox: archived 2, kept 1", r_arch.stdout)
+		self.assertIn("ledger: archived 2 closed item(s)", r_arch.stdout)
+		self.assertIn("stats: archived 2 row(s) into 1 monthly rollup(s)", r_arch.stdout)
+		self.assertIn("files: archived 2 finished status/brief file(s)", r_arch.stdout)
+
+		# Verify unread inbox post is still unread
+		r_inb = self.run_kit("master.py", "inbox")
+		self.assertIn("Still unread", r_inb.stdout)
+		self.assertNotIn("First acked", r_inb.stdout)
+
+		# Verify open task/question remain, archived ledger exists, and watermark prevents ID collision (next task is T3!)
+		self.assertIn("T2", self.run_kit("master.py", "t-list").stdout)
+		self.assertIn("Q2", self.run_kit("master.py", "q-list").stdout)
+		r_t3 = self.run_kit("master.py", "t-add", "--title", "After Archive", "Must get T3")
+		self.assertEqual(r_t3.returncode, 0, r_t3.stderr)
+		self.assertIn("T3", r_t3.stdout)
+		arch_ledger_files = os.listdir(os.path.join(self.proj, "docs", "archive"))
+		self.assertTrue(any(fn.startswith("ledger-") and fn.endswith(".jsonl") for fn in arch_ledger_files))
+
+		# Verify stats monthly rollup preserves exact sums
+		with open(sf, encoding="utf-8") as f:
+			srows = [json.loads(l) for l in f if l.strip()]
+		self.assertEqual(len(srows), 1)
+		self.assertEqual(srows[0]["kind"], "archive_rollup")
+		self.assertEqual(srows[0]["total_in"], 7500)
+		self.assertEqual(srows[0]["fresh"], 1800)
+
+		# Verify status & brief files moved into archive
+		self.assertFalse(os.path.isfile(st_file))
+		self.assertFalse(os.path.isfile(br_file))
+
+	def test_ledger_atomic_writes_across_concurrent_providers(self):
+		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
+		# Spawn 10 concurrent writers simulating multiple providers (even with separate STATE dirs) targeting the same ledger.jsonl
+		procs = []
+		for i in range(10):
+			prov = ("claude", "gemini", "gpt")[i % 3]
+			alt_state = os.path.join(self.tmp, f"state-{prov}-{i % 2}")
+			os.makedirs(alt_state, exist_ok=True)
+			env = dict(self.env)
+			env["SESSION_MASTER_PROVIDER"] = prov
+			env["SESSION_MASTER_DIR"] = alt_state
+			env["CLAUDE_MASTER_DIR"] = alt_state
+			procs.append(subprocess.Popen(
+				[sys.executable, "-I", os.path.join(self.kit, "master.py"), "t-add", "--title", f"Task-{prov}-{i}", f"Concurrent body {i}"],
+				cwd=self.proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+			))
+		for p in procs:
+			out, err = p.communicate(timeout=30)
+			self.assertEqual(p.returncode, 0, err + out)
+
+		# Verify zero lost/corrupted events, unique sequential IDs 1..10, no leftover .tmp files, and intact open-tasks.md
+		lp = os.path.join(self.proj, "docs", "ledger.jsonl")
+		with open(lp, encoding="utf-8") as f:
+			evs = [json.loads(l) for l in f if l.strip()]
+		self.assertEqual(len(evs), 10)
+		self.assertEqual(sorted(int(e["id"]) for e in evs), list(range(1, 11)))
+		docs_files = os.listdir(os.path.join(self.proj, "docs"))
+		self.assertFalse(any(".tmp." in fn for fn in docs_files), docs_files)
+		with open(os.path.join(self.proj, "docs", "open-tasks.md"), encoding="utf-8") as tf:
+			tmd = tf.read()
+		for i in range(1, 11):
+			self.assertIn(f"### T{i} |", tmd)
 
 
 if __name__ == "__main__":

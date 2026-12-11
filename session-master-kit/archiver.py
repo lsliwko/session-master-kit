@@ -1,0 +1,392 @@
+"""State & ledger archiver submodule (session-master kit 10.6.0, lazy-loaded by master.py).
+
+Archives old/closed records out of active state files into timestamped archive files without losing history:
+  - inbox:  acked posts in .state/master-inbox.jsonl -> .state/archive/master-inbox-YYYY-MM.jsonl
+  - ledger: closed tasks/questions in docs/ledger.jsonl -> docs/archive/ledger-YYYY-MM.jsonl (+ watermark so IDs never collide)
+  - stats:  old rows in .state/session-stats.jsonl -> .state/archive/session-stats-YYYY-MM.jsonl (+ monthly rollup row)
+  - procs:  archived/done entries in .state/procs.json -> .state/archive/procs-YYYY-MM.jsonl
+  - files:  finished agent-status & brief markdown files (excluding keep-list) -> <dir>/archive/YYYY-MM/
+
+Usage:
+  python3 -I session-master-kit/master.py archive-state [--older-than DAYS] [--dry-run] [--only inbox,ledger,stats,procs,files]
+"""
+import json, os, re, shutil, sys, time
+
+M = globals().get("M")  # injected by master._submod()
+
+ALL_TARGETS = ("inbox", "ledger", "stats", "procs", "files")
+
+
+def _parse_ts(val):
+	"""Best-effort timestamp/date string -> epoch seconds, or None."""
+	if not val:
+		return None
+	s = str(val).strip()
+	if not s:
+		return None
+	L = M._submod("ledger")
+	ep = L._epoch(s)
+	if ep is not None:
+		return ep
+	for fmt in ("%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+		try:
+			return time.mktime(time.strptime(s[:len(fmt) + 2].rstrip("Z"), fmt))
+		except Exception:
+			pass
+	return None
+
+
+def _month_of(ts_str, fallback_ep=None):
+	m = re.match(r"(\d{4}-\d{2})", str(ts_str or "").strip())
+	if m:
+		return m.group(1)
+	return time.strftime("%Y-%m", time.localtime(fallback_ep or time.time()))
+
+
+def _append_jsonl_groups(archive_dir, prefix, grouped_rows):
+	"""Append rows grouped by YYYY-MM into <archive_dir>/<prefix>-YYYY-MM.jsonl with flush+fsync."""
+	os.makedirs(archive_dir, exist_ok=True)
+	written = []
+	for ym in sorted(grouped_rows):
+		rows = grouped_rows[ym]
+		if not rows:
+			continue
+		dest = os.path.join(archive_dir, f"{prefix}-{ym}.jsonl")
+		with open(dest, "a", encoding="utf-8") as f:
+			for r in rows:
+				f.write(json.dumps(r, ensure_ascii=False) + "\n")
+			f.flush()
+			os.fsync(f.fileno())
+		written.append(dest)
+	return written
+
+
+def _atomic_write_lines(path, rows):
+	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+	tmp = f"{path}.tmp.{os.getpid()}"
+	with open(tmp, "w", encoding="utf-8") as f:
+		for r in rows:
+			f.write(json.dumps(r, ensure_ascii=False) + "\n")
+		f.flush()
+		os.fsync(f.fileno())
+	os.replace(tmp, path)
+
+
+def _archive_inbox(cutoff_ep, dry_run=False):
+	posts, cur = M.read_inbox()
+	if not posts or cur <= 0:
+		return {"archived": 0, "kept": len(posts), "files": []}
+	acked = posts[:cur]
+	unread = posts[cur:]
+	to_arch, keep_acked = {}, []
+	arch_count = 0
+	for p in acked:
+		ep = _parse_ts(p.get("ts"))
+		if cutoff_ep is None or (ep is not None and ep <= cutoff_ep):
+			ym = _month_of(p.get("ts"), ep)
+			to_arch.setdefault(ym, []).append(p)
+			arch_count += 1
+		else:
+			keep_acked.append(p)
+	if arch_count == 0:
+		return {"archived": 0, "kept": len(posts), "files": []}
+	files = []
+	if not dry_run:
+		files = _append_jsonl_groups(os.path.join(M.STATE, "archive"), "master-inbox", to_arch)
+		kept = keep_acked + unread
+		_atomic_write_lines(M.INBOX, kept)
+		tmp_cur = f"{M.CURSOR}.tmp.{os.getpid()}"
+		with open(tmp_cur, "w", encoding="utf-8") as f:
+			f.write(str(len(keep_acked)))
+		os.replace(tmp_cur, M.CURSOR)
+	return {"archived": arch_count, "kept": len(keep_acked) + len(unread), "files": files}
+
+
+def _archive_ledger(cutoff_ep, dry_run=False):
+	L = M._submod("ledger")
+	lp = L.ledger_path()
+	if not os.path.isfile(lp):
+		return {"archived_items": 0, "archived_events": 0, "kept_events": 0, "files": []}
+	events = L.ledger_events(False)
+	if not events:
+		return {"archived_items": 0, "archived_events": 0, "kept_events": 0, "files": []}
+
+	# Determine open vs closed state & closing timestamps for each (kind, id)
+	state = {}
+	closed_ts = {}
+	max_id = {"t": 0, "q": 0}
+	for ev in events:
+		k = ev.get("kind")
+		if ev.get("event") == "watermark" and k in max_id:
+			max_id[k] = max(max_id[k], int(ev.get("max_id") or 0))
+			continue
+		if k not in ("t", "q") or ev.get("id") is None:
+			continue
+		try:
+			nid = int(ev["id"])
+		except (TypeError, ValueError):
+			continue
+		max_id[k] = max(max_id[k], nid)
+		e = ev.get("event")
+		key = (k, nid)
+		if e in ("add", "reopen"):
+			state[key] = "open"
+			closed_ts.pop(key, None)
+		elif e in ("done", "answer", "superseded"):
+			state[key] = "closed"
+			closed_ts[key] = ev.get("date") or ev.get("ts") or ""
+
+	arch_keys = set()
+	for key, st in state.items():
+		if st != "closed":
+			continue
+		ep = _parse_ts(closed_ts.get(key))
+		if cutoff_ep is None or (ep is not None and ep <= cutoff_ep):
+			arch_keys.add(key)
+
+	if not arch_keys:
+		return {"archived_items": 0, "archived_events": 0, "kept_events": len(events), "files": []}
+
+	grouped = {}
+	kept = []
+	arch_ev_count = 0
+	for ev in events:
+		if ev.get("event") == "watermark":
+			continue
+		k = ev.get("kind")
+		nid = ev.get("id")
+		try:
+			key = (k, int(nid)) if (k in ("t", "q") and nid is not None) else None
+		except (TypeError, ValueError):
+			key = None
+		if key in arch_keys:
+			ym = _month_of(closed_ts.get(key) or ev.get("ts"))
+			grouped.setdefault(ym, []).append(ev)
+			arch_ev_count += 1
+		else:
+			kept.append(ev)
+
+	# Prepend watermarks so next T<n>/Q<n> IDs never collide with archived items
+	watermarks = []
+	now_iso = L.ts_now()
+	for k in ("q", "t"):
+		if max_id[k] > 0:
+			watermarks.append({"ts": now_iso, "event": "watermark", "kind": k, "max_id": max_id[k]})
+	final_rows = watermarks + kept
+
+	files = []
+	if not dry_run:
+		def _commit():
+			arch_dir = os.path.join(os.path.dirname(lp) or M.REPO, "archive")
+			written = _append_jsonl_groups(arch_dir, "ledger", grouped)
+			_atomic_write_lines(lp, final_rows)
+			L.write_view("t")
+			L.write_view("q")
+			return written
+		files = L._with_ledger_lock(_commit) if hasattr(L, "_with_ledger_lock") else _commit()
+	return {
+		"archived_items": len(arch_keys),
+		"archived_events": arch_ev_count,
+		"kept_events": len(final_rows),
+		"files": files,
+	}
+
+
+def _archive_stats(cutoff_ep, dry_run=False):
+	sf = os.path.join(M.STATE, "session-stats.jsonl")
+	if not os.path.isfile(sf):
+		return {"archived": 0, "kept": 0, "rollups": 0, "files": []}
+	rows = M._jsonl(sf)
+	if not rows:
+		return {"archived": 0, "kept": 0, "rollups": 0, "files": []}
+
+	grouped = {}
+	kept = []
+	rollups = {}
+	arch_count = 0
+	for r in rows:
+		if r.get("kind") == "archive_rollup":
+			kept.append(r)
+			continue
+		ts_raw = r.get("start") or r.get("time") or ""
+		ep = _parse_ts(ts_raw)
+		if cutoff_ep is None or (ep is not None and ep <= cutoff_ep):
+			ym = _month_of(ts_raw, ep)
+			prov = r.get("provider") or "claude"
+			grouped.setdefault(ym, []).append(r)
+			arch_count += 1
+			rk = (ym, prov)
+			ru = rollups.setdefault(rk, {
+				"kind": "archive_rollup",
+				"provider": prov,
+				"start": f"{ym}-01T00:00",
+				"file": f"archive/session-stats-{ym}.jsonl",
+				"requests": 0,
+				"input": 0,
+				"cache_creation": 0,
+				"cache_read": 0,
+				"output": 0,
+				"total_in": 0,
+				"fresh": 0,
+				"rows_archived": 0,
+			})
+			for fld in ("requests", "input", "cache_creation", "cache_read", "output", "total_in", "fresh"):
+				ru[fld] += int(r.get(fld) or 0)
+			ru["rows_archived"] += 1
+		else:
+			kept.append(r)
+
+	if arch_count == 0:
+		return {"archived": 0, "kept": len(rows), "rollups": 0, "files": []}
+
+	final_rows = [rollups[k] for k in sorted(rollups)] + kept
+	files = []
+	if not dry_run:
+		files = _append_jsonl_groups(os.path.join(M.STATE, "archive"), "session-stats", grouped)
+		_atomic_write_lines(sf, final_rows)
+	return {"archived": arch_count, "kept": len(final_rows), "rollups": len(rollups), "files": files}
+
+
+def _archive_procs(cutoff_ep, dry_run=False):
+	procs = M.read_procs()
+	if not procs:
+		return {"archived": 0, "kept": 0, "files": []}
+	grouped = {}
+	kept = []
+	arch_count = 0
+	for e in procs:
+		is_finished = bool(e.get("archived") or e.get("done") or e.get("ended"))
+		if not is_finished:
+			kept.append(e)
+			continue
+		ts_raw = e.get("ended") or e.get("done") or e.get("archived") or e.get("added") or ""
+		ep = _parse_ts(ts_raw)
+		if cutoff_ep is None or (ep is not None and ep <= cutoff_ep):
+			ym = _month_of(ts_raw, ep)
+			grouped.setdefault(ym, []).append(e)
+			arch_count += 1
+		else:
+			kept.append(e)
+	if arch_count == 0:
+		return {"archived": 0, "kept": len(procs), "files": []}
+	files = []
+	if not dry_run:
+		files = _append_jsonl_groups(os.path.join(M.STATE, "archive"), "procs", grouped)
+		M.write_procs(kept)
+	return {"archived": arch_count, "kept": len(kept), "files": files}
+
+
+def _archive_files(cutoff_ep, dry_run=False):
+	"""Move finished agent-status & brief markdown files (not in keep_list) into <dir>/archive/YYYY-MM/."""
+	tool = M.CONFIG.get("tooling") if isinstance(M.CONFIG.get("tooling"), dict) else {}
+	status_dir = os.path.join(M.REPO, tool.get("status_dir") or "docs/agent-status")
+	briefs_dir = os.path.join(M.REPO, tool.get("briefs_dir") or "session-master-kit/briefs")
+	protected_jobs = set()
+	try:
+		if hasattr(M, "keep_jobs"):
+			protected_jobs = {j for j, _ in M.keep_jobs()}
+	except Exception:
+		protected_jobs = set()
+
+	moved = []
+	finished_jobs = {}
+	if os.path.isdir(status_dir):
+		for fn in sorted(os.listdir(status_dir)):
+			if not fn.endswith(".md"):
+				continue
+			job = fn[:-3]
+			if job in protected_jobs:
+				continue
+			fp = os.path.join(status_dir, fn)
+			if not os.path.isfile(fp):
+				continue
+			try:
+				mtime = os.path.getmtime(fp)
+				if cutoff_ep is not None and mtime > cutoff_ep:
+					continue
+				with open(fp, encoding="utf-8", errors="replace") as f:
+					lines = [ln.strip() for ln in f if ln.strip()]
+			except OSError:
+				continue
+			if not lines or not re.match(r"^STATUS:\s*(DONE|FAILED)\b", lines[-1], re.I):
+				continue
+			ym = time.strftime("%Y-%m", time.localtime(mtime))
+			finished_jobs[job] = ym
+			dest_dir = os.path.join(status_dir, "archive", ym)
+			dest = os.path.join(dest_dir, fn)
+			moved.append(dest)
+			if not dry_run:
+				os.makedirs(dest_dir, exist_ok=True)
+				shutil.move(fp, dest)
+
+	if os.path.isdir(briefs_dir) and finished_jobs:
+		for job, ym in sorted(finished_jobs.items()):
+			bf = os.path.join(briefs_dir, job + ".md")
+			if not os.path.isfile(bf):
+				continue
+			dest_dir = os.path.join(briefs_dir, "archive", ym)
+			dest = os.path.join(dest_dir, job + ".md")
+			moved.append(dest)
+			if not dry_run:
+				os.makedirs(dest_dir, exist_ok=True)
+				shutil.move(bf, dest)
+
+	return {"archived": len(moved), "files": moved}
+
+
+def archive_state(older_than_days=30, targets=None, dry_run=False):
+	"""Run archiving routines under GUARD lock (master-only + fencing-token enforced)."""
+	sel = tuple(targets) if targets else ALL_TARGETS
+	for t in sel:
+		if t not in ALL_TARGETS:
+			sys.exit(f"unknown archive target: {t} (valid: {', '.join(ALL_TARGETS)})")
+	cutoff_ep = None if older_than_days <= 0 else (time.time() - float(older_than_days) * 86400.0)
+
+	os.makedirs(os.path.dirname(M.GUARD), exist_ok=True)
+	with open(M.GUARD, "a+") as g:
+		M.lock_ex(g)
+		if not dry_run:
+			owner = M.master_blocks(M.session_pid(), locked=True)
+			if owner:
+				sys.exit(f"BLOCKED (master lock): archive-state is master-only. Master is {owner}.")
+		results = {}
+		if "inbox" in sel:
+			results["inbox"] = _archive_inbox(cutoff_ep, dry_run=dry_run)
+		if "ledger" in sel:
+			results["ledger"] = _archive_ledger(cutoff_ep, dry_run=dry_run)
+		if "stats" in sel:
+			results["stats"] = _archive_stats(cutoff_ep, dry_run=dry_run)
+		if "procs" in sel:
+			results["procs"] = _archive_procs(cutoff_ep, dry_run=dry_run)
+		if "files" in sel:
+			results["files"] = _archive_files(cutoff_ep, dry_run=dry_run)
+	return results
+
+
+def cli(raw_args):
+	args = list(raw_args)
+	dry_run = "--dry-run" in args
+	args = [a for a in args if a != "--dry-run"]
+	older_raw = M._opt(args, "--older-than", "30")
+	only_raw = M._opt(args, "--only")
+	if args:
+		sys.exit("usage: master.py archive-state [--older-than DAYS] [--dry-run] [--only inbox,ledger,stats,procs,files]")
+	try:
+		days = float(older_raw)
+		if days < 0:
+			raise ValueError()
+	except ValueError:
+		sys.exit("--older-than must be a non-negative number of days")
+	targets = [x.strip() for x in only_raw.split(",") if x.strip()] if only_raw else None
+	res = archive_state(older_than_days=days, targets=targets, dry_run=dry_run)
+	prefix = "[DRY-RUN] " if dry_run else ""
+	for k, v in res.items():
+		if k == "ledger":
+			print(f"{prefix}ledger: archived {v['archived_items']} closed item(s) ({v['archived_events']} events), kept {v['kept_events']} events")
+		elif k == "stats":
+			print(f"{prefix}stats: archived {v['archived']} row(s) into {v['rollups']} monthly rollup(s), kept {v['kept']} rows")
+		elif k == "files":
+			print(f"{prefix}files: archived {v['archived']} finished status/brief file(s)")
+		else:
+			print(f"{prefix}{k}: archived {v['archived']}, kept {v['kept']}")
+	return 0

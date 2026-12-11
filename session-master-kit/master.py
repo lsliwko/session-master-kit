@@ -499,6 +499,7 @@ STATE = P.env_state_dir() or (os.path.normpath(os.path.join(PROJECT, os.path.exp
                               os.path.expanduser("~/.cache/claude-master/" + os.path.basename(PROJECT)))
 LOCK = os.path.join(STATE, "master.json")
 GUARD = LOCK + ".flock"
+FENCE_FILE = os.path.join(STATE, "master-fence.token")
 INBOX = os.path.join(STATE, "master-inbox.jsonl")
 CURSOR = INBOX.replace(".jsonl", ".cursor")
 # 10.0.0: texts a project may reword (config "messages": {KEY: "text with {fields}"}); a bad template falls back to the default
@@ -583,6 +584,43 @@ def write_lock(data):
 	os.replace(tmp, LOCK)
 
 
+def current_fence_token():
+	"""Return the current monotonic master fencing token (int >= 0)."""
+	lock = read_lock()
+	if isinstance(lock, dict) and lock.get("fence_token") is not None:
+		try:
+			return int(lock["fence_token"])
+		except (TypeError, ValueError):
+			pass
+	try:
+		with open(FENCE_FILE) as f:
+			return int(f.read().strip() or 0)
+	except Exception:
+		return 0
+
+
+def _next_fence_token(old_lock=None):
+	"""Allocate and persist the next strictly monotonic fencing token (caller holds GUARD lock)."""
+	cur = 0
+	try:
+		with open(FENCE_FILE) as f:
+			cur = int(f.read().strip() or 0)
+	except Exception:
+		cur = 0
+	if isinstance(old_lock, dict) and old_lock.get("fence_token") is not None:
+		try:
+			cur = max(cur, int(old_lock["fence_token"]))
+		except (TypeError, ValueError):
+			pass
+	nxt = cur + 1
+	os.makedirs(os.path.dirname(FENCE_FILE), exist_ok=True)
+	tmp = FENCE_FILE + ".tmp." + str(os.getpid())
+	with open(tmp, "w") as f:
+		f.write(str(nxt))
+	os.replace(tmp, FENCE_FILE)
+	return nxt
+
+
 def session_ids(pid):
 	"""9.4.0 / 10.4.0: this session's provider, session id, and optional messaging socket."""
 	return P.env_session_ids(pid, provider=session_provider())
@@ -600,9 +638,10 @@ def claim(name):
 		if old.get("pid") and old.get("pid") != me and alive(old["pid"]):
 			prev.insert(0, {k: old.get(k) for k in ("name", "pid", "since", "session_id", "socket")})
 		prev = [p for p in prev if p.get("pid") != me]
-		write_lock({"name": name, "pid": me, "since": time.strftime("%Y-%m-%d %H:%M:%S"), "previous": prev, **session_ids(me)})
-	print(f"MASTER = {name} (pid {me}" + (f", provider {prov}" if prov else "") + ")")
-	plugin_event("master_claim", name=name, pid=me, previous_master=old.get("name") if old.get("pid") != me else None,
+		fence = _next_fence_token(old)
+		write_lock({"name": name, "pid": me, "fence_token": fence, "since": time.strftime("%Y-%m-%d %H:%M:%S"), "previous": prev, **session_ids(me)})
+	print(f"MASTER = {name} (pid {me}, fence #{fence}" + (f", provider {prov}" if prov else "") + ")")
+	plugin_event("master_claim", name=name, pid=me, fence_token=fence, previous_master=old.get("name") if old.get("pid") != me else None,
 	             older_sessions=[p.get("name") for p in prev], lock_path=LOCK, inbox_path=INBOX)	# 10.1.0
 	for p in prev:
 		# 9.4.0 (2026-12-08): a resumed/restarted session keeps its pid but ListAgents may show it under ANOTHER name than the one
@@ -1480,6 +1519,9 @@ def file_locks_list():
 def post(sender, text, to=None):
 	os.makedirs(os.path.dirname(INBOX), exist_ok=True)
 	entry = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "from": sender, "pid": session_pid(), "text": text}
+	ft = current_fence_token()
+	if ft > 0:
+		entry["fence"] = ft
 	if to:
 		entry["to"] = to
 	with open(GUARD, "a+") as g:
@@ -1509,10 +1551,18 @@ def inbox(recipient=None):
 
 
 def ack(n):
-	posts, cur = read_inbox()
-	n = max(cur, min(n, len(posts)))
-	with open(CURSOR, "w") as f:
-		f.write(str(n))
+	os.makedirs(os.path.dirname(GUARD), exist_ok=True)
+	with open(GUARD, "a+") as g:
+		lock_ex(g)
+		owner = master_blocks(session_pid(), locked=True)
+		if owner:
+			sys.exit(f"BLOCKED (master lock): inbox ack is master-only. Master is {owner}.")
+		posts, cur = read_inbox()
+		n = max(cur, min(n, len(posts)))
+		tmp = CURSOR + ".tmp." + str(os.getpid())
+		with open(tmp, "w") as f:
+			f.write(str(n))
+		os.replace(tmp, CURSOR)
 	print(f"handled up to #{n}; unread {len(posts) - n}")
 
 
@@ -1548,39 +1598,57 @@ def repo_sessions():
 	return sorted(found)
 
 
-def live_lock():
+def live_lock(locked=False):
 	"""The live master lock; with no live master, ELECT the youngest repo session (user 2026-12-01) and record it."""
 	lock = read_lock()
 	if lock and alive(lock.get("pid")):
 		return lock
-	os.makedirs(os.path.dirname(LOCK), exist_ok=True)
-	with open(GUARD, "a+") as g:
-		lock_ex(g)
-		lock = read_lock()
-		if lock and alive(lock.get("pid")):
-			return lock
+	def _elect():
+		lk = read_lock()
+		if lk and alive(lk.get("pid")):
+			return lk
 		sessions = repo_sessions()
 		if not sessions:
 			return None
 		pid = sessions[0][1]
-		dead = [{"name": lock.get("name"), "pid": lock.get("pid"), "since": lock.get("since")}] if lock and lock.get("pid") else []
-		lock = {"name": None, "pid": pid, "since": time.strftime("%Y-%m-%d %H:%M:%S"), "elected": True,
-		        "previous": [p for p in (lock or {}).get("previous", []) if alive(p.get("pid")) and p.get("pid") != pid],
-		        "dead": dead}
-		write_lock(lock)
-		return lock
+		dead = [{"name": lk.get("name"), "pid": lk.get("pid"), "since": lk.get("since")}] if lk and lk.get("pid") else []
+		fence = _next_fence_token(lk)
+		lk = {"name": None, "pid": pid, "fence_token": fence, "since": time.strftime("%Y-%m-%d %H:%M:%S"), "elected": True,
+		      "previous": [p for p in (lk or {}).get("previous", []) if alive(p.get("pid")) and p.get("pid") != pid],
+		      "dead": dead}
+		write_lock(lk)
+		return lk
+	if locked:
+		return _elect()
+	os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+	with open(GUARD, "a+") as g:
+		lock_ex(g)
+		return _elect()
 
 
 def lock_label(lock):
 	return lock.get("name") or f"UNNAMED pid {lock['pid']} (elected youngest session; it must run `claim NAME`)"
 
 
-def master_blocks(me):
-	"""Return the master's name if a live master other than `me` exists."""
-	lock = live_lock()
-	if not lock or not lock.get("pid") or lock["pid"] == me or not alive(lock["pid"]):
+def master_blocks(me, session_id=None, fence_token=None, locked=False):
+	"""Return the master's label if a live master other than `me` exists, or if session_id/fence_token is stale."""
+	lock = live_lock(locked=locked)
+	if not lock or not lock.get("pid") or not alive(lock["pid"]):
 		return None
-	return lock_label(lock)
+	cur_fence = lock.get("fence_token")
+	raw_ft = fence_token if fence_token is not None else os.environ.get("SESSION_MASTER_FENCE_TOKEN")
+	if raw_ft is not None and str(raw_ft).strip() != "" and cur_fence is not None:
+		try:
+			if int(raw_ft) != int(cur_fence):
+				return f"{lock_label(lock)} (stale fence #{raw_ft}, current #{cur_fence})"
+		except (TypeError, ValueError):
+			return f"{lock_label(lock)} (invalid fence token {raw_ft!r}, current #{cur_fence})"
+	sid = session_id if session_id is not None else os.environ.get("SESSION_MASTER_SESSION_ID")
+	if sid and lock.get("session_id") and str(sid) != str(lock["session_id"]):
+		return f"{lock_label(lock)} (session_id mismatch; fence #{cur_fence or 0})"
+	if lock["pid"] != me:
+		return lock_label(lock)
+	return None
 
 
 def hook():
@@ -1637,7 +1705,7 @@ def _hook_builtin_reason(data):
 	if not reason:
 		return None
 	me = session_pid()
-	owner = master_blocks(me)
+	owner = master_blocks(me, session_id=data.get("session_id"))
 	if not owner:
 		return None
 	return (f"BLOCKED (master lock): {reason}. Master is {owner}. Send it what you need instead. "
@@ -2660,6 +2728,10 @@ def tooling_main(cmd, args):
 	elif cmd == "archive" and args:
 		before = _opt(args, "--orphaned-before")
 		archive(tuple(args), before)
+	elif cmd == "fence":
+		print(current_fence_token())
+	elif cmd == "archive-state":
+		_submod("archiver").cli(args)
 	elif cmd in ("agent-hook", "stop-hook"):	# hooks: fail open, always exit 0
 		try:
 			agent_hook() if cmd == "agent-hook" else stop_hook()
@@ -2713,7 +2785,7 @@ BUILTIN_COMMANDS = frozenset((
 	# 10.2.0
 	"t-tokens", "t-set", "t-redo", "t-spend", "t-wait", "t-link", "t-size", "t-check", "q-cost", "q-rule", "report",
 	# 10.5.0
-	"lock-files", "unlock-files", "file-locks", "dashboard"))
+	"lock-files", "unlock-files", "file-locks", "dashboard", "fence", "archive-state"))
 _PLUGIN_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _PLUGIN_EVENT_CUSTOM = re.compile(r"^plugin\.[A-Za-z][A-Za-z0-9_]*\.[a-z][a-z0-9_]*$")	# 10.1.0: api.emit / api.on custom events
 _EMIT_DEPTH = [0]

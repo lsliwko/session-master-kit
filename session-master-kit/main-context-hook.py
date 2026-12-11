@@ -114,6 +114,73 @@ def check(path):
 	return lvl
 
 
+def provider_policy_notice():
+	"""Surface multi-provider model delegation policy when enabled in .state/general-settings.json."""
+	gs_path = os.path.join(STATE, "general-settings.json")
+	if not os.path.isfile(gs_path):
+		return None
+	try:
+		with open(gs_path, encoding="utf-8") as f:
+			gs = json.load(f)
+	except Exception:
+		return None
+	if not isinstance(gs, dict) or gs.get("follow_master_only", True):
+		return None
+	enabled = [p for p in (gs.get("enabled_providers") or []) if p in P.PROVIDERS]
+	enabled = list(dict.fromkeys(enabled))
+	if not enabled:
+		return None
+	master_prov = None
+	try:
+		with open(os.path.join(STATE, "master.json"), encoding="utf-8") as f:
+			lk = json.load(f)
+		if isinstance(lk, dict):
+			master_prov = (lk.get("provider") or "").strip().lower() or None
+	except Exception:
+		pass
+	if len(enabled) == 1 and master_prov and enabled[0] == master_prov:
+		return None
+	cfg_tiers = _FULL_CFG.get("model_tiers") if isinstance(_FULL_CFG.get("model_tiers"), dict) else {}
+	parts = []
+	for pid in enabled:
+		tiers = cfg_tiers.get(pid) if isinstance(cfg_tiers.get(pid), dict) else P.DEFAULT_MODEL_TIERS.get(pid, {})
+		models = "/".join(str(v) for v in tiers.values() if v)
+		parts.append(f"{pid} ({models})" if models else pid)
+	if len(enabled) > 1:
+		return f"PROVIDER POLICY (multi-provider enabled): master session may use/delegate models across {', '.join(parts)}."
+	return f"PROVIDER POLICY: allowed session provider = {', '.join(parts)}."
+
+
+def unread_inbox_notice():
+	"""Surface unread master-inbox.jsonl posts (e.g. dashboard-submitted tasks) on the master's next turn."""
+	inbox_path = os.path.join(STATE, "master-inbox.jsonl")
+	if not os.path.isfile(inbox_path):
+		return None
+	try:
+		with open(inbox_path, encoding="utf-8") as f:
+			posts = [json.loads(line) for line in f if line.strip()]
+	except Exception:
+		return None
+	if not posts:
+		return None
+	cur = 0
+	try:
+		with open(os.path.join(STATE, "master-inbox.cursor"), encoding="utf-8") as f:
+			cur = int(f.read().strip() or 0)
+	except Exception:
+		cur = 0
+	if len(posts) <= cur:
+		return None
+	unread = posts[cur:]
+	latest = unread[-1] if isinstance(unread[-1], dict) else {}
+	sender = str(latest.get("from") or "unknown")
+	snip = " ".join(str(latest.get("text") or "").split())[:160]
+	return (
+		f'MASTER INBOX: {len(unread)} unread post(s) (#{cur + 1}..#{len(posts)}; latest from {sender}: "{snip}") '
+		f'— run `python3 -I session-master-kit/master.py inbox` to process & decide, then `master.py ack {len(posts)}`.'
+	)
+
+
 def main():
 	if len(sys.argv) == 3 and sys.argv[1] == "--check":
 		sys.exit(check(sys.argv[2]))
@@ -135,10 +202,13 @@ def main():
 		P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", "\n".join(nudges) if nudges else None)
 		return
 	tp = os.path.expanduser(data.get("transcript_path") or "")
+	is_subagent = bool(tp and "subagents" in tp.replace("\\", "/").split("/")[:-1])
 	msg = None
-	if tp and os.path.isfile(tp) and "subagents" not in tp.replace("\\", "/").split("/")[:-1]:
+	if tp and os.path.isfile(tp) and not is_subagent:
 		msg = message(last_context(tp), path=tp)
-	combined = "\n".join([x for x in ([msg] + nudges) if x])
+	inbox_msg = None if is_subagent else unread_inbox_notice()
+	policy_msg = None if is_subagent else provider_policy_notice()
+	combined = "\n".join([x for x in ([msg, inbox_msg, policy_msg] + nudges) if x])
 	P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", combined or None)
 
 

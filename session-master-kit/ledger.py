@@ -86,21 +86,66 @@ def ts_now():
 	return time.strftime("%Y-%m-%dT%H:%M:%S", lt) + "%s%02d:%02d" % (sign, off // 60, off % 60)
 
 
+_LEDGER_LOCK_HELD = [0]
+
+
+def _atomic_write_bytes(path, data):
+	"""Write bytes to a sibling temp file, fsync, and atomically os.replace() into place."""
+	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+	tmp = f"{path}.tmp.{os.getpid()}.{time.time_ns()}"
+	try:
+		with open(tmp, "wb") as f:
+			f.write(data)
+			f.flush()
+			os.fsync(f.fileno())
+		os.replace(tmp, path)
+	except Exception:
+		try:
+			os.unlink(tmp)
+		except OSError:
+			pass
+		raise
+
+
+def _ledger_flock_path():
+	"""Co-located lock file next to ledger.jsonl so writers from different providers/state dirs serialize on the same file."""
+	return ledger_path() + ".flock"
+
+
+def _with_ledger_lock(fn):
+	"""Acquire co-located ledger flock (re-entrant within the same process) and run fn()."""
+	if _LEDGER_LOCK_HELD[0] > 0:
+		return fn()
+	lfp = _ledger_flock_path()
+	os.makedirs(os.path.dirname(lfp) or ".", exist_ok=True)
+	with open(lfp, "a+") as lf:
+		M.lock_ex(lf)
+		_LEDGER_LOCK_HELD[0] += 1
+		try:
+			return fn()
+		finally:
+			_LEDGER_LOCK_HELD[0] -= 1
+
+
 def ledger_append(evs, new_kind=None):
-	"""Append events under the guard lock, one flush + fsync per line. With new_kind the first event (id None) gets the next free id of
-	that kind, taken under the same lock; that id is returned."""
+	"""Atomically append events under GUARD + co-located ledger flock (temp file + fsync + os.replace).
+	With new_kind the first event (id None) gets the next free id of that kind, taken under the same lock; that id is returned."""
 	master_only_write(os.path.relpath(ledger_path(), M.REPO))
 	try:
 		session = (M.read_lock() or {}).get("name") or "master"
 	except Exception:
 		session = "master"
-	os.makedirs(os.path.dirname(ledger_path()) or ".", exist_ok=True)
-	nid = None
-	with open(M.GUARD, "a+") as g:
-		M.lock_ex(g)
+	lp = ledger_path()
+	os.makedirs(os.path.dirname(lp) or ".", exist_ok=True)
+	def _do_append():
+		master_only_write(os.path.relpath(lp, M.REPO), locked=True)
+		cur_fence = M.current_fence_token() if hasattr(M, "current_fence_token") else 0
 		old = ledger_events(False) if (new_kind or any(ev.get("event") == "add" and not ev.get("imported") and not ev.get("batch") for ev in evs)) else []
+		nid = None
 		if new_kind:
-			nid = max([int(e["id"]) for e in old if e.get("kind") == new_kind] + [0]) + 1
+			wm_ids = [int(e.get("max_id") or 0) for e in old if e.get("event") == "watermark" and e.get("kind") == new_kind]
+			ev_ids = [int(e["id"]) for e in old if e.get("kind") == new_kind and e.get("id") is not None]
+			nid = max(ev_ids + wm_ids + [0]) + 1
 		for ev in evs:	# 10.2.0: batch id of new items: the batch of this session's previous add when it is <= 20 s old, else a new one
 			if ev.get("event") == "add" and not ev.get("imported") and not ev.get("batch"):
 				prev = next((e for e in reversed(old) if e.get("event") == "add" and e.get("session") == session and not e.get("imported")), None)
@@ -108,24 +153,26 @@ def ledger_append(evs, new_kind=None):
 				ev["batch"] = prev["batch"] if prev and prev.get("batch") and pt is not None and time.time() - pt <= BATCH_SECONDS \
 					else "B" + time.strftime("%Y%m%d-%H%M%S")
 				old.append(dict(ev, session=session, ts=ts_now()))
-		with open(ledger_path(), "ab+") as f:
-			f.seek(0, 2)
-			size = f.tell()
-			prefix = b""
-			if size:
-				f.seek(size - 1)
-				if f.read(1) != b"\n":
-					prefix = b"\n"	# a partial last line: start a new line so the new event stays readable
-			for i, ev in enumerate(evs):
-				d = {"ts": ts_now(), "session": session, "kit": M.kit_version()}	# 10.2.0: ISO time with the UTC offset (+HH:MM); kit version
-				d.update(ev)
-				if nid is not None and i == 0:
-					d["id"] = nid
-				f.write(prefix + (json.dumps(d, ensure_ascii=False) + "\n").encode("utf-8"))
-				prefix = b""
-				f.flush()
-				os.fsync(f.fileno())
-	return nid
+		try:
+			with open(lp, "rb") as rf:
+				existing = rf.read()
+		except FileNotFoundError:
+			existing = b""
+		prefix = b"\n" if (existing and not existing.endswith(b"\n")) else b""
+		chunks = [existing, prefix]
+		for i, ev in enumerate(evs):
+			d = {"ts": ts_now(), "session": session, "kit": M.kit_version()}	# 10.2.0: ISO time with the UTC offset (+HH:MM); kit version
+			if cur_fence > 0:
+				d["fence"] = cur_fence
+			d.update(ev)
+			if nid is not None and i == 0:
+				d["id"] = nid
+			chunks.append((json.dumps(d, ensure_ascii=False) + "\n").encode("utf-8"))
+		_atomic_write_bytes(lp, b"".join(chunks))
+		return nid
+	with open(M.GUARD, "a+") as g:
+		M.lock_ex(g)
+		return _with_ledger_lock(_do_append)
 
 
 def _q_block(n, title, asked, board, where, question, default):
@@ -141,7 +188,7 @@ def ledger_replay(kind, events):
 	"""(open blocks by id, closed blocks in closing order) of one kind, the same markdown entries the commands used to write."""
 	blocks, base, state, closed, rawc = {}, {}, {}, [], set()
 	for ev in events:
-		if ev.get("kind") != kind:
+		if ev.get("event") == "watermark" or ev.get("kind") != kind:
 			continue
 		try:
 			n, e = int(ev["id"]), ev["event"]
@@ -247,21 +294,21 @@ def view_check(kind):
 
 
 def write_view(kind):
-	"""Regenerate the markdown view from the ledger (same layout as the pre-ledger files)."""
-	path, headdef, tail = (q_path(), Q_HEAD, "Answered") if kind == "q" else (t_path(), T_HEAD, "Done")
-	opn, closed = ledger_replay(kind, ledger_events())
-	text = _view_head(path, headdef) + "\n## Open\n\n" + "\n".join(opn) + f"\n## {tail}\n\n" + "\n".join(closed)
-	views = M._read_json(_views_file(), {})
-	key = os.path.abspath(path)
-	cur = _sha_file(path)
-	if views.get(key) and cur and cur != views[key]:
-		view_check(kind)
-		shutil.copyfile(path, path + ".hand-edit.bak")
-	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-	with open(path, "w", newline="") as f:
-		f.write(text)
-	views[key] = _sha_file(path)
-	M._write_json(_views_file(), views)
+	"""Atomically regenerate the markdown view from the ledger under the co-located ledger flock."""
+	def _do_write():
+		path, headdef, tail = (q_path(), Q_HEAD, "Answered") if kind == "q" else (t_path(), T_HEAD, "Done")
+		opn, closed = ledger_replay(kind, ledger_events())
+		text = _view_head(path, headdef) + "\n## Open\n\n" + "\n".join(opn) + f"\n## {tail}\n\n" + "\n".join(closed)
+		views = M._read_json(_views_file(), {})
+		key = os.path.abspath(path)
+		cur = _sha_file(path)
+		if views.get(key) and cur and cur != views[key]:
+			view_check(kind)
+			shutil.copyfile(path, path + ".hand-edit.bak")
+		_atomic_write_bytes(path, text.encode("utf-8"))
+		views[key] = _sha_file(path)
+		_atomic_write_bytes(_views_file(), (json.dumps(views, indent=1) + "\n").encode("utf-8"))
+	_with_ledger_lock(_do_write)
 
 
 def ledger_hint():
@@ -1020,10 +1067,10 @@ def _legacy_q_load():
 	return head.rstrip("\n") + "\n", split(open_txt), split(ans_txt)
 
 
-def master_only_write(what):
+def master_only_write(what, locked=False):
 	"""Questions/tasks files are written only by the master session (user 2026-12-07). Fails open like the hook."""
 	try:
-		owner = M.master_blocks(M.session_pid())
+		owner = M.master_blocks(M.session_pid(), locked=locked)
 	except Exception:
 		owner = None
 	if owner:
