@@ -2074,7 +2074,7 @@ def render_html(snap, auto_refresh=True):
       <ul>{lock_rows}</ul>
     </div>
   </div>
-  <div class="card" data-panel-id="sqlite" draggable="true">
+  <div class="card card-wide" data-panel-id="sqlite" draggable="true">
     <h2>SQLite ({sq.get('db_count', 0)}) <span class="muted" style="font-weight:400;text-transform:none">(v{e(sq.get('sqlite_version') or '?')} · click for details)</span></h2>
     <div class="card-body">
       <div class="sq-kpis">
@@ -2814,7 +2814,7 @@ def render_html(snap, auto_refresh=True):
       {{ key: 'sortBy', label: 'Sort databases by', type: 'select', def: 'bytes', options: [['bytes', 'Size (largest)'], ['avg_ms', 'Avg query ms (slowest)'], ['queries', 'Query count (most)'], ['rows', 'Rows (most)'], ['name', 'Name (A-Z)']] }},
       {{ key: 'showDetails', label: 'Show storage & probe summary', type: 'bool', def: true }},
       MAX_HEIGHT_FIELD,
-      {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: false }}
+      {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: true }}
     ]
   }};
   function readCookie(name) {{
