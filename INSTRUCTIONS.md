@@ -102,6 +102,28 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
    (lock), `master-inbox.jsonl` + `.cursor` (durable inbox), `procs.json` (process/agent registry).
 6. Optional (9.10.0): project features as plugins in `session-master-kit/plugins/` instead of edits to `master.py`; see "Plugins".
 
+## Quick start
+
+```bash
+# New session: become master, read the inbox, check running work and open items
+python3 -I session-master-kit/master.py claim <this-session-name>
+python3 -I session-master-kit/master.py inbox
+python3 -I session-master-kit/master.py status-all
+python3 -I session-master-kit/master.py t-list
+python3 -I session-master-kit/master.py q-list
+
+# Brief an agent (hard rules, status file, pitfalls), record it when done
+python3 -I session-master-kit/master.py brief JOB --task 12
+python3 -I session-master-kit/master.py agent-done <agent> --tokens 120000 --model sonnet --task 12
+
+# Older session: find the master and report to it
+python3 -I session-master-kit/master.py who --me <own-name>
+python3 -I session-master-kit/master.py post --from <own-name> "3-line summary"
+
+# Where tokens and time went
+python3 -I session-master-kit/master.py report --weekly --by task
+```
+
 ## Commands (`python3 -I session-master-kit/master.py ...`)
 | Command | Who | What |
 |---|---|---|

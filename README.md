@@ -23,27 +23,15 @@ Ask your agent: "Install the session-master kit from https://github.com/lsliwko/
 
 An older install in `tools/session-master/` (or a forked copy): `python3 -I session-master-kit/master.py migrate [--from DIR]`.
 
-## Quick start
+## Live dashboard
 
-```bash
-# New session: become master, read the inbox, check running work and open items
-python3 -I session-master-kit/master.py claim <this-session-name>
-python3 -I session-master-kit/master.py inbox
-python3 -I session-master-kit/master.py status-all
-python3 -I session-master-kit/master.py t-list
-python3 -I session-master-kit/master.py q-list
+Run `python3 -I session-master-kit/dashboard.py --port 8765` (or `master.py dashboard --port 8765`) for a zero-dependency local web UI (`http://127.0.0.1:8765/`, JSON at `/api/snapshot`). It auto-refreshes every **5 seconds** (pausing automatically while a detail modal is open; refreshing transcript stats at most once every 15 seconds) and shows context window meter, spend & cache hit rate, provider breakdown, **daily / weekly tokens by task group**, **daily / weekly tokens by agent**, top activities, **clickable open tasks with progress bars, status badges & ETA** (with `examples/plugins/task_progress.py` providing `t-reg --est`, `t-est` for master/sub-agent estimate updates, and `t-progress`), **clickable open questions**, running processes/agents, and advisory file locks:
 
-# Brief an agent (hard rules, status file, pitfalls), record it when done
-python3 -I session-master-kit/master.py brief JOB --task 12
-python3 -I session-master-kit/master.py agent-done <agent> --tokens 120000 --model sonnet --task 12
+| Multi-provider & sub-agent view | Live project snapshot |
+|---|---|
+| ![Multi-provider dashboard](docs/dashboard-multi-agent.png) | ![Live project dashboard](docs/dashboard-live.png) |
 
-# Older session: find the master and report to it
-python3 -I session-master-kit/master.py who --me <own-name>
-python3 -I session-master-kit/master.py post --from <own-name> "3-line summary"
-
-# Where tokens and time went
-python3 -I session-master-kit/master.py report --weekly --by task
-```
+For command-line quick start examples, see [INSTRUCTIONS.md "Quick start"](INSTRUCTIONS.md#quick-start).
 
 ## Features
 
@@ -69,14 +57,6 @@ python3 -I session-master-kit/master.py report --weekly --by task
 - **Multi-provider (10.4.0–10.5.0).** Native support for **Claude Code**, **Gemini (Antigravity IDE/App/CLI + Gemini CLI)**, and **GPT (OpenAI Codex)** via `session-master-kit/providers.py`: session detection, multi-protocol hooks, multi-provider transcript stats (`session-stats.py`), `model_tiers`, per-provider context thresholds, cross-provider mailbox (`post --to` / `inbox --for`), advisory file locks (`lock-files`), duplicate-read guard (`reread-guard-hook.py`), efficiency/USD reporting (`report --by provider`), `t-done --auto-size`, and live local dashboard (`dashboard.py` / `master.py dashboard`).
 - **Cross-platform.** macOS, Linux and Windows; tests run in GitHub Actions on every push.
 
-## Live dashboard
-
-Run `python3 -I session-master-kit/dashboard.py --port 8765` (or `master.py dashboard --port 8765`) for a zero-dependency local web UI (`http://127.0.0.1:8765/`, JSON at `/api/snapshot`). It auto-refreshes every **5 seconds** (pausing automatically while a detail modal is open; refreshing transcript stats at most once every 15 seconds) and shows context window meter, spend & cache hit rate, provider breakdown, **daily / weekly tokens by task group**, **daily / weekly tokens by agent**, top activities, **clickable open tasks with progress bars, status badges & ETA** (with `examples/plugins/task_progress.py` providing `t-reg --est`, `t-est` for master/sub-agent estimate updates, and `t-progress`), **clickable open questions**, running processes/agents, and advisory file locks:
-
-| Multi-provider & sub-agent view | Live project snapshot |
-|---|---|
-| ![Multi-provider dashboard](docs/dashboard-multi-agent.png) | ![Live project dashboard](docs/dashboard-live.png) |
-
 ## Measured token savings
 
 On a multi-module project (hundreds of sub-agents), average input per sub-agent fell from 15.6M to 10.4M tokens after the 9.1.0 token
@@ -100,7 +80,7 @@ rules; section search used 4 % of the tokens of whole-doc reads, code search 39 
 | `session-master-kit/master.py` | Lock, election, inbox, registry, ledger, reports, briefs, hooks, `install`, `migrate` |
 | `session-master-kit/*.py` | Hooks (brief, write gate, context cap), stats, doc/code search, feedback ledger, helpers |
 | `session-master-kit/templates/` | Hard rules, brief, handover, master handoff and start skill templates |
-| `examples/plugins/` | Example plugins: `deploy_gate`, `keep_awake`, `activity_log` |
+| `examples/plugins/` | Example plugins: `deploy_gate`, `keep_awake`, `activity_log`, `task_progress` |
 | `settings.*.example.json`, `session-master.example.json` | Hook settings (+ Windows variants) and example configuration |
 | `tests/` | Test scripts for macOS, Linux (Docker) and Windows |
 | `LICENSE` | MIT licence |
