@@ -301,8 +301,54 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("smk-panels-btn", dash_html.stdout)
 		self.assertIn("smk-refresh-select", dash_html.stdout)
 		self.assertIn("smk_refresh_sec", dash_html.stdout)
+		self.assertIn("/api/q-answer", dash_html.stdout)
+		self.assertIn("smk-q-answer-input", dash_html.stdout)
 		self.assertIn("panel-close", dash_html.stdout)
 		self.assertIn('data-panel-id="chart-24h" draggable="true"', dash_html.stdout)
+
+	def test_dashboard_answer_question_endpoint(self):
+		import socket, urllib.request
+		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
+		self.assertEqual(self.run_kit("master.py", "claim", "master-q").returncode, 0)
+		self.assertEqual(self.run_kit("master.py", "q-add", "--title", "Cache TTL", "--default", "(a) 10m", "Pick (a) 10m or (b) 30m?").returncode, 0)
+		sock = socket.socket()
+		sock.bind(("127.0.0.1", 0))
+		port = sock.getsockname()[1]
+		sock.close()
+		srv = subprocess.Popen(
+			[sys.executable, "-I", os.path.join(self.kit, "dashboard.py"), "--port", str(port)],
+			cwd=self.proj, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+		)
+		try:
+			url = f"http://127.0.0.1:{port}/api/q-answer"
+			for _ in range(30):
+				try:
+					urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=1).read()
+					break
+				except Exception:
+					time.sleep(0.1)
+			req = urllib.request.Request(
+				url,
+				data=json.dumps({"id": 1, "answer": "(a) 10m"}).encode("utf-8"),
+				headers={"Content-Type": "application/json"},
+				method="POST",
+			)
+			with urllib.request.urlopen(req, timeout=5) as resp:
+				body = json.loads(resp.read().decode("utf-8"))
+				self.assertEqual(resp.status, 200)
+				self.assertTrue(body["ok"])
+			with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=3) as resp:
+				snap = json.loads(resp.read().decode("utf-8"))
+				self.assertEqual(len(snap["open_questions"]), 0)
+			with open(os.path.join(self.proj, "docs", "open-questions.md"), encoding="utf-8") as qf:
+				qmd = qf.read()
+				self.assertIn("(a) 10m", qmd)
+		finally:
+			srv.terminate()
+			try:
+				srv.wait(timeout=5)
+			except Exception:
+				srv.kill()
 
 	def test_t_done_auto_size(self):
 		subprocess.run(["git", "-C", self.proj, "init", "-q"], check=True)

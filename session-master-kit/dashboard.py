@@ -11,6 +11,7 @@ import importlib.util
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1349,7 +1350,7 @@ def render_html(snap, auto_refresh=True):
       html += '</div></div>';
     }}
     if (data.auto_refresh) {{
-      const optMatches = String(q.question || '').match(/\([a-z]\)\s*[^()\n;]+/gi) || [];
+      const optMatches = String(q.question || '').match(/\\([a-z]\\)\\s*[^()\\n;]+/gi) || [];
       html += '<div class="detail-section"><div class="detail-label">Answer Question</div><div class="q-form">';
       if (q.default || optMatches.length) {{
         html += '<div class="q-quick-opts">';
@@ -1477,7 +1478,7 @@ def render_html(snap, auto_refresh=True):
   const panelsBtn = document.getElementById('smk-panels-btn');
   const panelsMenu = document.getElementById('smk-panels-menu');
   function readCookie(name) {{
-    const m = document.cookie.match(new RegExp('(?:^|; )' + name.replace(/[.$?*|{{}}()[\]\\/+^]/g, '\\$&') + '=([^;]*)'));
+    const m = document.cookie.match(new RegExp('(?:^|; )' + name.replace(/[.$?*|{{}}()[\\]\\\\/+^]/g, '\\\\$&') + '=([^;]*)'));
     return m ? decodeURIComponent(m[1]) : '';
   }}
   function writeCookie(name, val, maxAgeSec) {{
