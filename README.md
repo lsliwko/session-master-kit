@@ -5,7 +5,7 @@ new session once the context grows large, but the old session often still has ag
 **master**: older sessions finish their own work, report to it and go idle, sub-agents follow the project's rules (enforced by hooks,
 not left to the model to remember), and every task, question and token is recorded.
 
-**Version 10.5.0** (see `VERSION`; every version is tagged `v<VERSION>` and published as a GitHub release with a zip). What each
+**Version 10.5.1** (see `VERSION`; every version is tagged `v<VERSION>` and published as a GitHub release with a zip). What each
 version added: [CHANGELOG.md](CHANGELOG.md). Full guide: [INSTRUCTIONS.md](INSTRUCTIONS.md). Plugins: [PLUGINS.md](PLUGINS.md).
 
 ## Quick install

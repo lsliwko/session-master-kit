@@ -177,8 +177,9 @@ ok(run(P, E, "t-reopen", "4", "--reason", "whim")[0] != 0, "t-reopen --reason ou
 run(P, E, "t-done", "4", "painted again", "--date", "2026-01-09")
 view = open(TF, newline="").read()
 b4 = block(view, 4)
-ok("- Ledger: category art; rework 2 (taste, markup); spend $1.50 (elevenlabs $0.30; openai $1.20, 3 req, 1 redo); wait 0s (demo 0s); "
-   "links demo 204, review reviews/paint; size 2 files +10/-1; checks 19 run, 19 passed, 0 failed, recheck yes\n" in b4,
+ok(re.search(r"- Ledger: category art; rework 2 \(taste, markup\); spend \$1\.50 \(elevenlabs \$0\.30; openai \$1\.20, 3 req, 1 redo\); "
+             r"wait (\d)s \(demo \1s\); links demo 204, review reviews/paint; size 2 files \+10/-1; checks 19 run, 19 passed, 0 failed, "
+             r"recheck yes\n", b4) is not None,  # t-wait start/end may fall in different seconds: wait 0s or 1s
    "view: '- Ledger:' line with category, rework, spend, wait, links, size, checks")
 ok(b4.index("- Status: done 2026-01-09") < b4.index("- Ledger:") < b4.index("- Result: painted again"), "Ledger line after Status, before Result")
 run(P, E, "t-add", "--title", "Old", "Old way")

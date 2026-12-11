@@ -8,6 +8,11 @@ All versions were developed and tested with Claude Code on macOS. 9.0.0 adds Lin
 - **PATCH** = fixes and docs only.
 Releases before 9.1.0 were first numbered v1–v9; they are listed here as 1.0.0–9.0.0.
 
+## 10.5.1
+Fixes only (patch).
+- **CI: macOS no longer blocks the release.** The optional macOS run moved out of the `unix` matrix into its own `macos` job (`timeout-minutes: 20`, `continue-on-error`), which `release` does not need. Before, a macOS runner that never started left the `unix` job cancelled and the `release` job skipped.
+- **Test fix (`tests/test-kit-1020.py`).** The task `- Ledger:` line check accepts `wait 0s` or `wait 1s`: `t-wait start` and `t-wait end` can fall in different seconds on a slower machine.
+
 ## 10.5.0
 Backward compatible (minor): token optimization, cross-provider orchestration, efficiency & USD reporting, live dashboard, and auto diff-sizing.
 - **Duplicate-read guard (`session-master-kit/reread-guard-hook.py`).** Opt-in `PostToolUse` hook tracking `(file_path, mtime)` per session in `<state_dir>/reread-guard.json`; nudges the agent to use `code-search.py` / `doc-search.py` when an unchanged file is read `>= threshold` times (default `3`, configurable via `reread_guard`).
