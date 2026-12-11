@@ -191,40 +191,72 @@ def provider_policy_notice():
 			lows.append(f"{pid} ({pct:.0f}% {win} left)" if pct is not None else f"{pid} (low)")
 		usable.append(pid)
 
+	if pq is not None and hasattr(pq, "rank_providers_by_quota") and usable:
+		usable = pq.rank_providers_by_quota(usable, quotas)
+
 	is_multi = (not follow_only) and (len(enabled) > 1 or (enabled and master_prov and enabled != [master_prov]))
 	notices = []
+	local_unavailable = []
 	if is_multi:
 		cfg_tiers = _FULL_CFG.get("model_tiers") if isinstance(_FULL_CFG.get("model_tiers"), dict) else {}
 		parts = []
+		effective_usable = []
 		for pid in usable:
 			tiers = cfg_tiers.get(pid) if isinstance(cfg_tiers.get(pid), dict) else P.DEFAULT_MODEL_TIERS.get(pid, {})
-			models = "/".join(str(v) for v in tiers.values() if v)
+			raw_models = list(dict.fromkeys(str(v).strip() for v in tiers.values() if str(v or "").strip()))
+			is_loc = pid in getattr(P, "LOCAL_PROVIDERS", ())
+			if is_loc and hasattr(P, "detect_ollama_models"):
+				installed = P.detect_ollama_models()
+				avail = [m for m in raw_models if P.ollama_model_installed(m, installed)]
+				for im in installed:
+					if not any(P.ollama_model_installed(im, [x]) for x in avail):
+						avail.append(im)
+				if not avail:
+					local_unavailable.append(pid)
+					continue
+				raw_models = avail
+			models = "/".join(raw_models)
 			q = quotas.get(pid)
-			qtag = f", {q['remaining_pct']:.0f}% left" if (q and q.get("remaining_pct") is not None) else ""
+			if q and q.get("remaining_pct") is not None:
+				st_suf = ", exhausted" if q.get("status") == "exhausted" else (", low" if q.get("status") == "low" else "")
+				qtag = f", {q['remaining_pct']:.0f}% left{st_suf}"
+			elif is_loc:
+				qtag = ", local"
+			else:
+				qtag = ""
 			cli = (P.PROVIDER_METADATA.get(pid, {}) or {}).get("subagent_cli") or ""
 			clitag = f", cli: `{cli}`" if (cli and pid != master_prov) else ""
 			parts.append(f"{pid} ({models}{qtag}{clitag})" if models else pid)
+			effective_usable.append(pid)
 		if parts:
-			notices.append(f"PROVIDER POLICY (multi-provider enabled): master session may use/delegate models across {', '.join(parts)}.")
+			notices.append(
+				f"PROVIDER POLICY (multi-provider enabled): prefer providers/models with remaining quota (deprioritize low/exhausted); "
+				f"master session may use/delegate models across {', '.join(parts)}."
+			)
 		else:
-			notices.append("PROVIDER POLICY WARNING: all enabled providers are currently exhausted below quota threshold.")
+			notices.append("PROVIDER POLICY WARNING: all enabled providers are currently exhausted or have no available models.")
 		raw_rules = gs.get("provider_rules") if isinstance(gs.get("provider_rules"), dict) else {}
 		routing_parts = []
-		for pid in usable:
+		for pid in effective_usable:
 			rule = raw_rules.get(pid)
 			if not isinstance(rule, dict):
 				continue
 			acts = [str(a).strip() for a in (rule.get("activities") or []) if str(a).strip()]
 			note = " ".join(str(rule.get("instructions") or "").split())[:400]
-			if acts or note:
+			complexity = " ".join(str(rule.get("complexity") or "").replace("_", " ").replace("-", " ").split())
+			if acts or note or complexity:
 				segs = []
 				if acts:
 					segs.append("activities: " + ", ".join(acts))
 				if note:
 					segs.append("instructions: " + note)
+				if complexity:
+					segs.append("complexity: " + complexity.lower())
 				routing_parts.append(f"{pid} -> {'; '.join(segs)}")
 		if routing_parts:
 			notices.append(f"PROVIDER ROUTING: {' | '.join(routing_parts)}.")
+	if local_unavailable:
+		notices.append(f"LOCAL MODELS UNAVAILABLE: {', '.join(local_unavailable)} has no locally installed models — do not delegate to it.")
 	deleg_instr = " ".join(str(gs.get("delegation_instructions") or "").split())[:1000]
 	if deleg_instr:
 		notices.append(f"DELEGATION INSTRUCTIONS: {deleg_instr}")
@@ -232,6 +264,16 @@ def provider_policy_notice():
 		notices.append(f"QUOTA SKIP: avoid delegating to exhausted provider(s): {', '.join(skipped)} (threshold <= {thresholds.get('block_below_pct', 5):.0f}%).")
 	if lows:
 		notices.append(f"QUOTA LOW WARNING: {', '.join(lows)} (warn threshold <= {thresholds.get('warn_below_pct', 20):.0f}%) — check quota before heavy delegation.")
+	try:
+		mq_path = os.path.join(KIT_DIR, "model_quality.py")
+		if os.path.isfile(mq_path):
+			spec = importlib.util.spec_from_file_location("session_master_model_quality", mq_path)
+			mq = importlib.util.module_from_spec(spec); spec.loader.exec_module(mq)
+			if mq.load_records(PROJECT, _FULL_CFG):
+				hint = mq.format_routing_hint(PROJECT, enabled_providers=usable, config=_FULL_CFG)
+				if hint: notices.append(hint)
+	except Exception:
+		pass
 	return "\n".join(notices) if notices else None
 
 
@@ -265,6 +307,19 @@ def unread_inbox_notice():
 	)
 
 
+def shared_rag_notice():
+	"""Remind master and sub-agents to query and update the shared SQLite RAG store when present."""
+	rag_dir = os.path.join(STATE, "rag")
+	dbs = [n for n in ("docs.sqlite", "code.sqlite") if os.path.isfile(os.path.join(rag_dir, n))]
+	if not dbs:
+		return None
+	return (
+		f"SHARED SQLITE RAG ({rag_dir}: {', '.join(dbs)}): query `python3 -I session-master-kit/doc-search.py q|section` "
+		f"and `code-search.py q|def|outline|callers` before reading large docs/code; after editing docs or source files, "
+		f"re-index with `doc-search.py index` / `code-search.py index` so all agents share fresh references."
+	)
+
+
 def main():
 	if len(sys.argv) == 3 and sys.argv[1] == "--check":
 		sys.exit(check(sys.argv[2]))
@@ -282,8 +337,10 @@ def main():
 	if proto == "antigravity" and int(raw.get("invocationNum") or 0) != 0:
 		P.emit_context_injection(proto, "PreInvocation", "\n".join(nudges) if nudges else None)
 		return
+	rag_msg = shared_rag_notice()
 	if data.get("agent_id"):
-		P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", "\n".join(nudges) if nudges else None)
+		sub_combined = "\n".join([x for x in ([rag_msg] + nudges) if x])
+		P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", sub_combined or None)
 		return
 	tp = os.path.expanduser(data.get("transcript_path") or "")
 	is_subagent = bool(tp and "subagents" in tp.replace("\\", "/").split("/")[:-1])
@@ -292,7 +349,7 @@ def main():
 		msg = message(last_context(tp), path=tp)
 	inbox_msg = None if is_subagent else unread_inbox_notice()
 	policy_msg = None if is_subagent else provider_policy_notice()
-	combined = "\n".join([x for x in ([msg, inbox_msg, policy_msg] + nudges) if x])
+	combined = "\n".join([x for x in ([msg, inbox_msg, policy_msg, rag_msg] + nudges) if x])
 	P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", combined or None)
 
 

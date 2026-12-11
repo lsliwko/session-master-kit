@@ -4,9 +4,11 @@
 Zero-dependency Python 3.8+ module. Checks remaining provider quota before cross-provider delegation:
   1. Manual/CLI quota overrides stored in <state>/provider-quotas.json (auto-expires after resets_at)
   2. Optional user-configured CLI probe commands (config: provider_quotas.probe_commands.<provider>)
-  3. Native local provider telemetry (no network):
+  3. Native local provider telemetry:
+     - Gemini/Antigravity: `agy usage --json` live quota buckets (cached on disk) with cli.log 429 fallback
+     - Claude Code: recent ~/.claude/projects/*/*.jsonl structured rate_limit_info (7d lookback + resetsAt)
      - GPT/Codex: latest ~/.codex/sessions/*/*/*/rollout-*.jsonl rate_limits (primary/secondary used_percent)
-     - Claude Code / Gemini / others: recent transcript rate-limit error scan
+     - Others: recent transcript rate-limit error scan
   4. Local rolling budget fallback: aggregates 24h & 7d usage from <state>/session-stats.jsonl
      against configured daily/weekly token or USD budgets (config: provider_quotas.budgets.<provider>).
 
@@ -22,6 +24,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -408,6 +411,336 @@ def _parse_glog_epoch(month_s, day_s, hh_s, mm_s, ss_s, now_ts):
 		return None
 
 
+def _find_agy_bin():
+	"""Locate the Antigravity CLI binary (`agy`), respecting AGY_BIN and GEMINI_HOME isolation."""
+	if "AGY_BIN" in os.environ:
+		val = str(os.environ.get("AGY_BIN") or "").strip()
+		if val.lower() in ("", "0", "none", "false", "off"):
+			return None
+		p = os.path.expanduser(val)
+		return p if (os.path.isfile(p) and os.access(p, os.X_OK)) else None
+	if "GEMINI_HOME" in os.environ:
+		gem_home = os.path.expanduser(os.environ["GEMINI_HOME"])
+		cand = os.path.join(gem_home, "bin", "agy")
+		return cand if (os.path.isfile(cand) and os.access(cand, os.X_OK)) else None
+	on_path = shutil.which("agy")
+	if on_path:
+		return on_path
+	cand = os.path.expanduser("~/.gemini/bin/agy")
+	return cand if (os.path.isfile(cand) and os.access(cand, os.X_OK)) else None
+
+
+def _parse_agy_usage_json(raw_text, now_ts):
+	"""Parse `agy usage --json` output into a normalized Gemini quota probe dict."""
+	txt = str(raw_text or "").strip()
+	if not txt:
+		return None
+	idx = txt.find("{")
+	if idx < 0:
+		return None
+	try:
+		doc = json.loads(txt[idx:])
+	except Exception:
+		return None
+	if not isinstance(doc, dict):
+		return None
+	cmd = doc.get("command")
+	data = cmd.get("data") if isinstance(cmd, dict) else None
+	groups = data.get("groups") if isinstance(data, dict) else None
+	if not isinstance(groups, list) or not groups:
+		return None
+
+	gem_group = None
+	for grp in groups:
+		if not isinstance(grp, dict):
+			continue
+		gname = str(grp.get("name") or "").lower()
+		buckets = grp.get("buckets") if isinstance(grp.get("buckets"), list) else []
+		if "gemini" in gname or any(str((b or {}).get("id") or "").lower().startswith("gemini") for b in buckets if isinstance(b, dict)):
+			gem_group = grp
+			break
+	if gem_group is None and len(groups) == 1 and isinstance(groups[0], dict):
+		gem_group = groups[0]
+	if not isinstance(gem_group, dict):
+		return None
+
+	buckets = gem_group.get("buckets") if isinstance(gem_group.get("buckets"), list) else []
+	windows = []
+	for b in buckets:
+		if not isinstance(b, dict):
+			continue
+		frac = b.get("remaining_fraction")
+		if frac is None and b.get("remaining_pct") is not None:
+			try:
+				frac = float(b["remaining_pct"]) / 100.0
+			except (TypeError, ValueError):
+				frac = None
+		if frac is None:
+			continue
+		try:
+			rem_pct = round(max(0.0, min(100.0, float(frac) * 100.0)), 1)
+		except (TypeError, ValueError):
+			continue
+		used_pct = round(max(0.0, min(100.0, 100.0 - rem_pct)), 1)
+		win_lbl = str(b.get("window") or b.get("id") or "window").strip()
+		reset_ep = _parse_iso_epoch(b.get("reset_time") or b.get("resets_at"))
+		windows.append({
+			"slot": str(b.get("id") or win_lbl),
+			"window": win_lbl,
+			"used_pct": used_pct,
+			"remaining_pct": rem_pct,
+			"resets_at": _fmt_epoch_iso(reset_ep) if reset_ep else "",
+			"resets_epoch": reset_ep,
+		})
+	if not windows:
+		return None
+
+	best = min(windows, key=lambda w: (w["remaining_pct"], 0 if w["window"] == "weekly" else 1))
+	group_name = str(gem_group.get("name") or "Gemini Models").strip()
+	win_parts = [f"{w['window']}: {w['used_pct']:.0f}% used ({w['remaining_pct']:.0f}% left)" for w in windows]
+	detail = f"Antigravity ({group_name}) · " + " · ".join(win_parts)
+	clean_windows = [{k: v for k, v in w.items() if k != "resets_epoch"} for w in windows]
+	reset_epochs = [w["resets_epoch"] for w in windows if w.get("resets_epoch")]
+	return {
+		"remaining_pct": best["remaining_pct"],
+		"window": best["window"],
+		"resets_at": best["resets_at"],
+		"source": "agy-usage",
+		"plan": "",
+		"windows": clean_windows,
+		"detail": detail,
+		"_reset_epochs": reset_epochs,
+	}
+
+
+def _probe_gemini_agy_usage(state_dir=None, config=None, now=None, force_refresh=False):
+	"""Query Antigravity CLI (`agy usage --json`) for authoritative Gemini weekly/5h quota, with on-disk caching."""
+	agy_bin = _find_agy_bin()
+	if not agy_bin:
+		return None
+	now_ts = time.time() if now is None else float(now)
+	pq_cfg = (config or {}).get("provider_quotas") if isinstance(config, dict) else None
+	ttl = 120.0
+	if isinstance(pq_cfg, dict) and pq_cfg.get("agy_cache_ttl_seconds") is not None:
+		try:
+			ttl = max(0.0, float(pq_cfg["agy_cache_ttl_seconds"]))
+		except (TypeError, ValueError):
+			ttl = 120.0
+	err_ttl = min(30.0, ttl) if ttl > 0 else 0.0
+	cache_path = os.path.join(state_dir, "agy-usage-cache.json") if state_dir else None
+
+	if cache_path and not force_refresh and ttl > 0:
+		try:
+			with open(cache_path, encoding="utf-8") as f:
+				cached = json.load(f)
+			if isinstance(cached, dict) and cached.get("agy_bin") == agy_bin:
+				fetched_at = float(cached.get("fetched_at") or 0.0)
+				age = now_ts - fetched_at
+				if cached.get("error"):
+					if 0.0 <= age < err_ttl:
+						return None
+				elif isinstance(cached.get("probe"), dict) and 0.0 <= age < ttl:
+					reset_eps = cached.get("reset_epochs") or []
+					expired_reset = any(fetched_at < float(ep) <= now_ts for ep in reset_eps if ep)
+					if not expired_reset:
+						return dict(cached["probe"])
+		except Exception:
+			pass
+
+	parsed = None
+	try:
+		proc = subprocess.run([agy_bin, "usage", "--json"], capture_output=True, text=True, timeout=10)
+		if proc.returncode == 0 and (proc.stdout or "").strip():
+			parsed = _parse_agy_usage_json(proc.stdout, now_ts)
+	except Exception:
+		parsed = None
+
+	if cache_path:
+		try:
+			os.makedirs(state_dir, exist_ok=True)
+			if parsed is not None:
+				reset_eps = parsed.pop("_reset_epochs", [])
+				entry = {"fetched_at": now_ts, "agy_bin": agy_bin, "probe": parsed, "reset_epochs": reset_eps}
+			else:
+				entry = {"fetched_at": now_ts, "agy_bin": agy_bin, "error": True}
+			tmp = f"{cache_path}.tmp.{os.getpid()}"
+			with open(tmp, "w", encoding="utf-8") as f:
+				json.dump(entry, f)
+				f.flush()
+				os.fsync(f.fileno())
+			os.replace(tmp, cache_path)
+		except Exception:
+			if parsed is not None:
+				parsed.pop("_reset_epochs", None)
+	elif parsed is not None:
+		parsed.pop("_reset_epochs", None)
+	return parsed
+
+
+def _map_claude_rate_limit_window(rl_type, text=""):
+	rt = str(rl_type or "").strip().lower()
+	if "seven_day" in rt or "week" in rt:
+		return "weekly"
+	if "five_hour" in rt or "5h" in rt:
+		return "5h"
+	if "one_day" in rt or "daily" in rt or "24h" in rt:
+		return "daily"
+	if "month" in rt or "thirty_day" in rt:
+		return "monthly"
+	tl = str(text or "").lower()
+	if "weekly" in tl:
+		return "weekly"
+	if "5-hour" in tl or "5 hour" in tl:
+		return "5h"
+	if "daily" in tl:
+		return "daily"
+	return "limit"
+
+
+def _extract_claude_message_text(msg):
+	if isinstance(msg, str):
+		return msg.strip()
+	if not isinstance(msg, dict):
+		return ""
+	content = msg.get("content")
+	if isinstance(content, str):
+		return content.strip()
+	if isinstance(content, list):
+		parts = []
+		for blk in content:
+			if isinstance(blk, dict) and blk.get("type") == "text" and blk.get("text"):
+				parts.append(str(blk["text"]).strip())
+			elif isinstance(blk, str) and blk.strip():
+				parts.append(blk.strip())
+		return " ".join(parts).strip()
+	return ""
+
+
+def _probe_claude_native(now=None, lookback_seconds=7 * 86400):
+	"""Inspect recent Claude Code transcripts (up to 7d) for structured rate_limit_info and resetsAt."""
+	now_ts = time.time() if now is None else float(now)
+	claude_home = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
+	candidates = glob.glob(os.path.join(claude_home, "projects", "*", "*.jsonl"))
+	if not candidates:
+		return None
+	cut = now_ts - float(lookback_seconds)
+	recent = []
+	for fp in candidates:
+		try:
+			mt = os.path.getmtime(fp)
+			if mt >= cut:
+				recent.append((mt, fp))
+		except OSError:
+			pass
+	if not recent:
+		return None
+	recent.sort(reverse=True)
+
+	latest_ok_ts = None
+	latest_err = None
+	for mt, fp in recent[:10]:
+		try:
+			size = os.path.getsize(fp)
+			with open(fp, "rb") as f:
+				if size > 131072:
+					f.seek(size - 131072)
+					f.readline()
+				lines = f.read().decode("utf-8", errors="ignore").splitlines()
+		except Exception:
+			continue
+		for line in lines:
+			if not line or line[0] != "{":
+				continue
+			try:
+				d = json.loads(line)
+			except Exception:
+				continue
+			if not isinstance(d, dict):
+				continue
+			ts = _parse_iso_epoch(d.get("timestamp"))
+			if ts is None:
+				ts = mt
+			msg = d.get("message") if isinstance(d.get("message"), dict) else {}
+			api_params = d.get("apiErrorParams") if isinstance(d.get("apiErrorParams"), dict) else {}
+			rli = api_params.get("rate_limit_info") if isinstance(api_params.get("rate_limit_info"), dict) else None
+
+			is_rl_err = False
+			if isinstance(rli, dict) and str(rli.get("status") or "").lower() == "rejected":
+				is_rl_err = True
+			elif d.get("error") == "rate_limit" or d.get("apiError") == "usage_limit_reached":
+				is_rl_err = True
+			elif d.get("isApiErrorMessage") is True or d.get("type") in ("error", "api_error", "rate_limit"):
+				err_txt = _extract_claude_message_text(msg) or json.dumps(d.get("error") or d.get("message") or "")
+				if any(pat.search(err_txt) for pat in _RATE_LIMIT_PATTERNS):
+					is_rl_err = True
+
+			if is_rl_err:
+				resets_ep = _parse_iso_epoch((rli or {}).get("resetsAt") or (rli or {}).get("resets_at"))
+				rl_type = str((rli or {}).get("rateLimitType") or (rli or {}).get("rate_limit_type") or "").strip()
+				plan_line = str(api_params.get("plan_limit_line") or "").strip()
+				msg_txt = _extract_claude_message_text(msg)
+				detail = (plan_line or msg_txt or "Claude Code usage limit reached")[:180]
+				win = _map_claude_rate_limit_window(rl_type, detail)
+				if latest_err is None or ts >= latest_err["ts"]:
+					latest_err = {
+						"ts": ts,
+						"resets_epoch": resets_ep,
+						"rate_limit_type": rl_type,
+						"window": win,
+						"detail": detail,
+					}
+				continue
+
+			# Genuine non-synthetic assistant completion marks quota recovery
+			if d.get("type") == "assistant" and d.get("isApiErrorMessage") is not True and msg.get("model") != "<synthetic>":
+				usage = msg.get("usage")
+				if isinstance(usage, dict):
+					tok_sum = (
+						int(usage.get("input_tokens") or 0)
+						+ int(usage.get("output_tokens") or 0)
+						+ int(usage.get("cache_read_input_tokens") or 0)
+						+ int(usage.get("cache_creation_input_tokens") or 0)
+					)
+					if tok_sum > 0 and (latest_ok_ts is None or ts > latest_ok_ts):
+						latest_ok_ts = ts
+
+	if latest_err is None:
+		return None
+
+	recovered = (latest_ok_ts is not None) and (latest_ok_ts > latest_err["ts"])
+	resets_ep = latest_err["resets_epoch"]
+	active = (not recovered) and (
+		(resets_ep is not None and resets_ep > now_ts)
+		or (resets_ep is None and (now_ts - latest_err["ts"]) <= 3600.0)
+	)
+	if active:
+		resets_str = _fmt_epoch_iso(resets_ep) if resets_ep else ""
+		win = latest_err["window"]
+		return {
+			"remaining_pct": 0.0,
+			"window": win,
+			"resets_at": resets_str,
+			"source": "claude-telemetry",
+			"plan": "",
+			"windows": [{
+				"slot": latest_err["rate_limit_type"] or win,
+				"window": win,
+				"used_pct": 100.0,
+				"remaining_pct": 0.0,
+				"resets_at": resets_str,
+			}],
+			"detail": latest_err["detail"],
+		}
+	ref_ep = resets_ep or latest_err["ts"]
+	if (now_ts - latest_err["ts"]) <= 86400.0:
+		ref_str = _fmt_epoch_iso(ref_ep)
+		return {
+			"recovered_note": f"Last limit reset {ref_str} (active)",
+			"last_reset_at": ref_str,
+		}
+	return None
+
+
 def _probe_gemini_native(now=None):
 	"""Inspect Antigravity/Gemini local CLI logs for HTTP 429 RESOURCE_EXHAUSTED cooldown & recovery (zero network)."""
 	now_ts = time.time() if now is None else float(now)
@@ -632,7 +965,7 @@ def _classify(remaining_pct, thresholds):
 	return "ok"
 
 
-def probe_provider_quota(provider, state_dir=None, config=None, general_settings=None, now=None, _stats=None, _overrides=None):
+def probe_provider_quota(provider, state_dir=None, config=None, general_settings=None, now=None, _stats=None, _overrides=None, force_refresh=False):
 	"""Probe remaining quota/availability for a single provider."""
 	prov = str(provider or "").strip().lower()
 	now_ts = time.time() if now is None else float(now)
@@ -670,18 +1003,27 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 		if isinstance(cmds, dict) and cmds.get(prov):
 			probe = _run_probe_command(cmds.get(prov))
 
-	# 3. Native local telemetry (Codex rollout rate_limits, Antigravity cli.log 429 cooldown, or recent rate-limit errors)
+	# 3. Native local telemetry (Codex rollout rate_limits, Antigravity `agy usage`/cli.log, Claude transcript rate_limit_info, or recent errors)
 	if probe is None:
 		if prov == "gpt":
 			probe = _probe_codex_native(now=now_ts)
 		elif prov == "gemini":
-			gem_native = _probe_gemini_native(now=now_ts)
-			if isinstance(gem_native, dict):
-				if gem_native.get("remaining_pct") is not None:
-					probe = gem_native
-				elif gem_native.get("recovered_note"):
-					recovered_note = gem_native["recovered_note"]
-		if probe is None:
+			probe = _probe_gemini_agy_usage(state_dir=state_dir, config=config, now=now_ts, force_refresh=force_refresh)
+			if probe is None:
+				gem_native = _probe_gemini_native(now=now_ts)
+				if isinstance(gem_native, dict):
+					if gem_native.get("remaining_pct") is not None:
+						probe = gem_native
+					elif gem_native.get("recovered_note"):
+						recovered_note = gem_native["recovered_note"]
+		elif prov == "claude":
+			cl_native = _probe_claude_native(now=now_ts)
+			if isinstance(cl_native, dict):
+				if cl_native.get("remaining_pct") is not None:
+					probe = cl_native
+				elif cl_native.get("recovered_note"):
+					recovered_note = cl_native["recovered_note"]
+		if probe is None and prov != "claude":
 			probe = _probe_recent_rate_limit_errors(prov, now=now_ts)
 
 	# 4. Local rolling budget fallback (session-stats.jsonl vs configured budgets)
@@ -701,7 +1043,7 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 		"status": status,
 		"window": probe["window"] if probe else "",
 		"resets_at": probe["resets_at"] if probe else "",
-		"source": probe["source"] if probe else ("antigravity-log" if recovered_note else "local-stats"),
+		"source": probe["source"] if probe else (("claude-telemetry" if prov == "claude" else "antigravity-log") if recovered_note else "local-stats"),
 		"detail": probe["detail"] if probe else default_detail,
 		"plan": (probe.get("plan") or "") if probe else "",
 		"windows": (probe.get("windows") or []) if probe else [],
@@ -715,7 +1057,7 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 	}
 
 
-def probe_all_providers(state_dir=None, config=None, general_settings=None, now=None):
+def probe_all_providers(state_dir=None, config=None, general_settings=None, now=None, force_refresh=False):
 	"""Probe quota status for every known provider."""
 	now_ts = time.time() if now is None else float(now)
 	if state_dir is None or config is None:
@@ -725,31 +1067,72 @@ def probe_all_providers(state_dir=None, config=None, general_settings=None, now=
 	stats = _collect_local_stats_usage(state_dir, config=config, now=now_ts)
 	overrides = load_quota_overrides(state_dir)
 	return {
-		p: probe_provider_quota(p, state_dir=state_dir, config=config, general_settings=general_settings, now=now_ts, _stats=stats, _overrides=overrides)
+		p: probe_provider_quota(p, state_dir=state_dir, config=config, general_settings=general_settings, now=now_ts, _stats=stats, _overrides=overrides, force_refresh=force_refresh)
 		for p in P.PROVIDERS
 	}
 
 
-def check_delegation(provider, state_dir=None, config=None, general_settings=None, enabled_providers=None, now=None):
+def provider_quota_rank_key(provider, quota, local_providers=None):
+	"""Return a sort key favoring providers with more remaining quota (lower = higher preference).
+
+	Tiers:
+	  0: healthy known quota ('ok') or unlimited local provider (not low/exhausted), highest remaining_pct first
+	  1: unknown cloud quota (no signal recorded yet)
+	  2: low quota (<= warn_below_pct), highest remaining_pct first
+	  3: exhausted quota (<= block_below_pct), lowest preference (highest remaining_pct first)
+	"""
+	prov = str(provider or "").strip().lower()
+	q = quota if isinstance(quota, dict) else {}
+	status = str(q.get("status") or "unknown").strip().lower()
+	raw_rem = q.get("remaining_pct")
+	rem = None
+	if raw_rem is not None:
+		try:
+			rem = max(0.0, min(100.0, float(raw_rem)))
+		except (TypeError, ValueError):
+			rem = None
+	locs = getattr(P, "LOCAL_PROVIDERS", ()) if local_providers is None else local_providers
+	is_local = prov in locs
+
+	if status == "exhausted":
+		return (3, -(rem if rem is not None else 0.0), 0)
+	if status == "low":
+		return (2, -(rem if rem is not None else 0.0), 0)
+	if status == "ok":
+		return (0, -(rem if rem is not None else 50.0), 0)
+	if is_local:
+		return (0, -(rem if rem is not None else 100.0), 1 if rem is None else 0)
+	return (1, 0.0, 0)
+
+
+def rank_providers_by_quota(providers, quotas, local_providers=None):
+	"""Return providers ordered by remaining quota preference (highest remaining first, exhausted last)."""
+	qmap = quotas if isinstance(quotas, dict) else {}
+	return sorted(providers, key=lambda p: provider_quota_rank_key(p, qmap.get(p), local_providers=local_providers))
+
+
+def check_delegation(provider, state_dir=None, config=None, general_settings=None, enabled_providers=None, now=None, force_refresh=False):
 	"""Evaluate whether delegating work to PROVIDER is advisable given current quota & thresholds."""
 	prov = str(provider or "").strip().lower()
-	all_q = probe_all_providers(state_dir=state_dir, config=config, general_settings=general_settings, now=now)
+	all_q = probe_all_providers(state_dir=state_dir, config=config, general_settings=general_settings, now=now, force_refresh=force_refresh)
 	if prov not in all_q:
-		return {"allowed": False, "provider": prov, "status": "unknown", "reason": f"unknown provider: {prov}", "alternatives": []}
+		return {"allowed": False, "provider": prov, "status": "unknown", "reason": f"unknown provider: {prov}", "alternatives": [], "ranked_providers": []}
 	q = all_q[prov]
 	th = q["thresholds"]
-	pool = [p for p in (enabled_providers or P.PROVIDERS) if p in all_q and p != prov]
+	full_pool = [p for p in (enabled_providers or P.PROVIDERS) if p in all_q]
+	ranked_all = rank_providers_by_quota(full_pool, all_q)
+	pool = [p for p in ranked_all if p != prov]
 	alts = [p for p in pool if all_q[p]["status"] in ("ok", "unknown")]
 	if not alts:
 		alts = [p for p in pool if all_q[p]["status"] == "low"]
 
 	if q["status"] == "exhausted" and th.get("skip_exhausted", True):
 		reason = f"{prov} quota exhausted ({q['remaining_pct']}% {q['window']} <= {th['block_below_pct']}% threshold)"
-		return {"allowed": False, "provider": prov, "status": "exhausted", "quota": q, "reason": reason, "alternatives": alts}
+		return {"allowed": False, "provider": prov, "status": "exhausted", "quota": q, "reason": reason, "alternatives": alts, "ranked_providers": ranked_all}
 	if q["status"] == "low":
 		reason = f"{prov} quota low ({q['remaining_pct']}% {q['window']} <= {th['warn_below_pct']}% warn threshold)"
-		return {"allowed": True, "warning": True, "provider": prov, "status": "low", "quota": q, "reason": reason, "alternatives": alts}
-	return {"allowed": True, "warning": False, "provider": prov, "status": q["status"], "quota": q, "reason": q["detail"], "alternatives": alts}
+		return {"allowed": True, "warning": True, "provider": prov, "status": "low", "quota": q, "reason": reason, "alternatives": alts, "ranked_providers": ranked_all}
+	return {"allowed": True, "warning": False, "provider": prov, "status": q["status"], "quota": q, "reason": q["detail"], "alternatives": alts, "ranked_providers": ranked_all}
 
 
 def main(argv=None):
@@ -768,8 +1151,9 @@ def main(argv=None):
 
 	cmd = args[0]
 	as_json = "--json" in args
+	force_refresh = "--refresh" in args
 	if cmd == "status":
-		res = probe_all_providers(state_dir=state_dir, config=cfg, general_settings=gs)
+		res = probe_all_providers(state_dir=state_dir, config=cfg, general_settings=gs, force_refresh=force_refresh)
 		if as_json:
 			print(json.dumps(res, indent=2))
 			return 0
@@ -782,7 +1166,7 @@ def main(argv=None):
 	if cmd == "check" and len(args) >= 2:
 		prov = args[1]
 		enabled = gs.get("enabled_providers") if isinstance(gs, dict) else None
-		chk = check_delegation(prov, state_dir=state_dir, config=cfg, general_settings=gs, enabled_providers=enabled)
+		chk = check_delegation(prov, state_dir=state_dir, config=cfg, general_settings=gs, enabled_providers=enabled, force_refresh=force_refresh)
 		if as_json:
 			print(json.dumps(chk, indent=2))
 		else:

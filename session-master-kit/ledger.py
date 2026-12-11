@@ -1389,7 +1389,57 @@ def _git_diff_numstat():
 	return None
 
 
-def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=None, auto_size=False):
+def _current_session_model_provider():
+	"""Best-effort (model, provider) for the current session from session-stats.jsonl & master lock."""
+	prov = ""
+	try:
+		prov = (M.session_provider() or "").strip().lower()
+	except Exception:
+		pass
+	if not prov:
+		try:
+			lk = M.read_lock() or {}
+			prov = (lk.get("provider") or "").strip().lower()
+		except Exception:
+			pass
+	model = ""
+	try:
+		stats_path = os.path.join(M.STATE, "session-stats.jsonl")
+		if os.path.isfile(stats_path):
+			lk = M.read_lock() or {}
+			sess_name = str(lk.get("name") or "").strip()
+			tail8 = sess_name.rsplit("-", 1)[-1] if "-" in sess_name else sess_name[:8]
+			best_any = ""
+			with open(stats_path, encoding="utf-8") as f:
+				for line in f:
+					line = line.strip()
+					if not line:
+						continue
+					try:
+						r = json.loads(line)
+					except Exception:
+						continue
+					if not isinstance(r, dict) or r.get("kind") != "session":
+						continue
+					rm = str(r.get("model") or "").strip()
+					if not rm:
+						continue
+					rp = str(r.get("provider") or "").strip().lower()
+					sid = str(r.get("session") or "").strip()
+					if tail8 and len(tail8) >= 6 and sid.startswith(tail8):
+						model = rm
+						if rp:
+							prov = rp
+					elif not prov or rp == prov:
+						best_any = rm
+			if not model:
+				model = best_any
+	except Exception:
+		pass
+	return model, prov
+
+
+def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=None, auto_size=False, models=None, complexity="", quality=None, confidence="", confidence_note=""):
 	"""outcome (10.2.0): done|failed|superseded|cancelled|duplicate (stored only when given; --superseded-by / --duplicate-of imply it).
 	auto_size (10.5.0): when True, computes git diff --numstat (files/plus/minus) and records a size event."""
 	head, opn, done = t_load()
@@ -1403,9 +1453,41 @@ def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=No
 			if sz:
 				evs_to_add.append({"kind": "t", "id": n, "event": "size", "files": sz[0], "plus": sz[1], "minus": sz[2], "date": d})
 		ev = {"kind": "t", "id": n, "event": "done", "date": d, "text": text}
+		cur_model, cur_prov = _current_session_model_provider()
+		try:
+			mq_path = os.path.join(M.KIT_DIR, "model_quality.py")
+			if os.path.isfile(mq_path):
+				import importlib.util
+				spec = importlib.util.spec_from_file_location("smk_model_quality", mq_path)
+				mq = importlib.util.module_from_spec(spec); spec.loader.exec_module(mq)
+				resolved_models = mq.normalize_models(models if models is not None else ([{"provider": cur_prov, "model": cur_model}] if cur_model else []))
+			else:
+				resolved_models = models or ([{"provider": cur_prov, "model": cur_model}] if cur_model else [])
+		except Exception:
+			resolved_models = models or ([{"provider": cur_prov, "model": cur_model}] if cur_model else [])
+		if resolved_models:
+			ev["models"] = resolved_models
+		for key, value in (("complexity", complexity), ("quality", quality), ("confidence", confidence), ("confidence_note", confidence_note)):
+			if value not in (None, ""):
+				ev[key] = value
+		if cur_model:
+			ev["model"] = cur_model
+		if cur_prov:
+			ev["provider"] = cur_prov
 		ev.update({k: v for k, v in (("outcome", outcome), ("superseded_by", superseded_by), ("duplicate_of", duplicate_of)) if v})
 		evs_to_add.append(ev)
 		ledger_append(evs_to_add)
+	if any(v not in (None, "") for v in (quality, complexity, confidence, confidence_note, models)):
+		try:
+			import importlib.util
+			mq_path = os.path.join(M.KIT_DIR, "model_quality.py")
+			spec = importlib.util.spec_from_file_location("smk_model_quality", mq_path)
+			mq = importlib.util.module_from_spec(spec); spec.loader.exec_module(mq)
+			persist_models = models if models is not None else ([{"provider": cur_prov, "model": cur_model}] if cur_model else [])
+			mq.record_task_outcome(M.PROJECT, n, persist_models, complexity, quality, confidence, confidence_note,
+			                       category="", title=q_title(e), note=text, config=M.CONFIG)
+		except Exception:
+			pass
 	opn.remove(e)
 	e = re.sub(r"(?m)^- Status: .*$", f"- Status: done {d}", e).rstrip("\n") + f"\n- Result: {text}\n"
 	done.append(e)

@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Permanent, zero-dependency model quality records for task routing."""
+import argparse
+import fcntl
+import json
+import os
+import re
+import sys
+import time
+
+LEVELS = ("very_low", "low", "medium", "high", "very_high")
+QUALITY_LABELS = {"poor": 1, "fair": 2, "good": 3, "great": 4, "excellent": 5}
+
+
+def normalize_models(raw_models, default_provider=""):
+	if isinstance(raw_models, str):
+		raw_models = raw_models.split(",")
+	result, seen = [], set()
+	for raw in raw_models or []:
+		provider, model, role = default_provider, "", ""
+		if isinstance(raw, dict):
+			provider = str(raw.get("provider") or default_provider).strip()
+			model = str(raw.get("model") or "").strip()
+			role = str(raw.get("role") or "").strip()
+		elif isinstance(raw, str):
+			value = raw.strip()
+			if ":" in value:
+				provider, model = value.split(":", 1)
+				provider, model = provider.strip(), model.strip()
+			else:
+				model = value
+		if not model:
+			continue
+		item = {"provider": provider, "model": model, "role": role}
+		key = tuple(item[k] for k in ("provider", "model", "role"))
+		if key not in seen:
+			seen.add(key)
+			result.append(item)
+	return result
+
+
+def _store_path(project_dir, config=None):
+	quality = config.get("model_quality") if isinstance(config, dict) else {}
+	path = quality.get("file") if isinstance(quality, dict) else None
+	return path if path and os.path.isabs(path) else os.path.join(project_dir, path or "docs/model-quality.jsonl")
+
+
+def load_records(project_dir, config=None):
+	try:
+		with open(_store_path(project_dir, config), encoding="utf-8") as f:
+			return [v for line in f if line.strip() for v in [json.loads(line)] if isinstance(v, dict)]
+	except FileNotFoundError:
+		return []
+
+
+def _complexity(value):
+	return re.sub(r"[ -]+", "_", str(value or "").strip().lower())
+
+
+def record_task_outcome(project_dir, task_id, models=None, complexity="", quality=None, confidence="", confidence_note="", category="", title="", note="", config=None):
+	level = _complexity(complexity)
+	if level and level not in LEVELS:
+		raise ValueError("invalid complexity")
+	if isinstance(quality, str) and quality.strip().lower() in QUALITY_LABELS:
+		quality = QUALITY_LABELS[quality.strip().lower()]
+	if quality is not None and not 1 <= int(quality) <= 5:
+		raise ValueError("quality must be 1..5")
+	confidence = str(confidence or "").strip().lower()
+	if confidence and confidence not in ("low", "medium", "high"):
+		raise ValueError("invalid confidence")
+	record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "task_id": str(task_id), "models": normalize_models(models),
+		"complexity": level, "quality": int(quality) if quality is not None else None, "confidence": confidence,
+		"confidence_note": str(confidence_note or "")[:300], "category": category, "title": title, "note": note}
+	path = _store_path(project_dir, config)
+	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+	with open(path, "a", encoding="utf-8") as f:
+		fcntl.flock(f, fcntl.LOCK_EX)
+		f.write(json.dumps(record, ensure_ascii=False) + "\n")
+		f.flush()
+		os.fsync(f.fileno())
+		fcntl.flock(f, fcntl.LOCK_UN)
+	return record
+
+
+def summarize_by_provider_and_model(project_dir, config=None):
+	rows = {"by_provider": {}, "by_model": {}}
+	for rec in load_records(project_dir, config):
+		for item in normalize_models(rec.get("models")):
+			for group, key in (("by_provider", item["provider"]), ("by_model", item["model"])):
+				if not key:
+					continue
+			s = rows[group].setdefault(key, {"count": 0, "avg_quality": None, "by_complexity": {}, "latest_confidence": "", "confidence_notes": [], "recommended_max_complexity": ""})
+				s["count"] += 1
+				if rec.get("quality") is not None:
+					s.setdefault("_quality", []).append(float(rec["quality"]))
+				if rec.get("complexity") in LEVELS:
+					c = s["by_complexity"].setdefault(rec["complexity"], {"count": 0, "avg_quality": None, "_q": []})
+					c["count"] += 1
+					if rec.get("quality") is not None: c["_q"].append(float(rec["quality"]))
+				if rec.get("confidence"): s["latest_confidence"] = rec["confidence"]
+				note = str(rec.get("confidence_note") or "").strip()
+				if note and note not in s["confidence_notes"]: s["confidence_notes"].append(note)
+	for group in rows.values():
+		for s in group.values():
+			q = s.pop("_quality", []); s["avg_quality"] = round(sum(q) / len(q), 2) if q else None
+			s["confidence_notes"] = s["confidence_notes"][-3:]
+			for level, c in s["by_complexity"].items():
+				cq = c.pop("_q"); c["avg_quality"] = round(sum(cq) / len(cq), 2) if cq else None
+			eligible = [level for level, c in s["by_complexity"].items() if c["avg_quality"] is not None and c["avg_quality"] >= 3]
+			s["recommended_max_complexity"] = max(eligible, key=LEVELS.index) if eligible else ""
+	return rows
+
+
+def format_routing_hint(project_dir, enabled_providers=None, config=None):
+	data = summarize_by_provider_and_model(project_dir, config)["by_provider"]
+	keys = [p for p in (enabled_providers or data.keys()) if p in data]
+	parts = []
+	for p in keys:
+		s = data[p]; avg = s["avg_quality"]
+		if avg is None: continue
+		level = s["recommended_max_complexity"] or "unknown"
+		note = s["confidence_notes"][-1] if s["confidence_notes"] else ""
+		conf = s["latest_confidence"] or "unknown"
+		parts.append(f'{p} avg {avg:.1f}/5 ({s["count"]} tasks, up to {level}, conf: {conf}' + (f' — "{note}"' if note else "") + ")")
+	return "MODEL QUALITY & CONFIDENCE: " + " | ".join(parts) if parts else ""
+
+
+def main(argv=None):
+	p = argparse.ArgumentParser(); sub = p.add_subparsers(dest="cmd", required=True)
+	r = sub.add_parser("record"); r.add_argument("task_id"); r.add_argument("--models", default=""); r.add_argument("--complexity", default=""); r.add_argument("--quality"); r.add_argument("--confidence", default=""); r.add_argument("--confidence-note", default=""); r.add_argument("--category", default=""); r.add_argument("--title", default=""); r.add_argument("--note", default="")
+	s = sub.add_parser("summary"); s.add_argument("--json", action="store_true")
+	a = p.parse_args(argv); project = os.environ.get("SESSION_MASTER_PROJECT_DIR") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+	if a.cmd == "record": print(json.dumps(record_task_outcome(project, a.task_id, a.models, a.complexity, a.quality, a.confidence, a.confidence_note, a.category, a.title, a.note), ensure_ascii=False))
+	else: print(json.dumps(summarize_by_provider_and_model(project), indent=2 if a.json else None, ensure_ascii=False))
+
+
+if __name__ == "__main__": main()

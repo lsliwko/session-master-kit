@@ -37,6 +37,7 @@ def _load(name):
 M = _load("master")
 P = M.P
 PQ = _load("provider_quota") if os.path.isfile(os.path.join(KIT_DIR, "provider_quota.py")) else None
+MQ = _load("model_quality") if os.path.isfile(os.path.join(KIT_DIR, "model_quality.py")) else None
 
 
 def _load_task_progress_plugin():
@@ -88,6 +89,65 @@ _DEFAULT_ACTIVITY_NAMES = (
 	"reading other",
 	"shell other",
 )
+_DEFAULT_PROVIDER_RULES = {
+	"claude": {
+		"complexity": "very_high",
+		"activities": ["editing", "reading code", "compile/test runs"],
+		"instructions": "Deep refactoring, architecture changes, complex debugging, and careful code edits.",
+	},
+	"gemini": {
+		"complexity": "high",
+		"activities": ["reading docs", "searching", "image work", "web"],
+		"instructions": "Large-context codebase/doc research, visual/image work, web lookups, and synthesis.",
+	},
+	"gpt": {
+		"complexity": "high",
+		"activities": ["editing", "compile/test runs", "reading code"],
+		"instructions": "Focused backend coding, algorithm & unit test implementation, build fixes, and code review.",
+	},
+	"ollama": {
+		"complexity": "very_low",
+		"activities": ["searching", "reading docs", "reading code", "shell other"],
+		"instructions": "Zero-cost local model ($0) for boilerplate, quick code/doc lookups, summaries, and offline checks.",
+	},
+	"cursor": {
+		"complexity": "medium",
+		"activities": ["editing", "reading code"],
+		"instructions": "Interactive multi-file code edits and scoped refactoring.",
+	},
+	"windsurf": {
+		"complexity": "medium",
+		"activities": ["editing", "reading code"],
+		"instructions": "Scoped code edits and codebase navigation.",
+	},
+	"cline": {
+		"complexity": "medium",
+		"activities": ["editing", "compile/test runs"],
+		"instructions": "Autonomous edit-and-test coding loops.",
+	},
+	"opencode": {
+		"complexity": "medium",
+		"activities": ["editing", "reading code", "compile/test runs"],
+		"instructions": "Terminal-first code editing and test execution.",
+	},
+	"aider": {
+		"complexity": "medium",
+		"activities": ["editing", "compile/test runs"],
+		"instructions": "Git-scoped code edits and test fixes.",
+	},
+	"copilot": {
+		"complexity": "medium",
+		"activities": ["editing", "searching", "reading docs"],
+		"instructions": "Quick code completions, repo search, and doc lookups.",
+	},
+	"kiro": {
+		"complexity": "medium",
+		"activities": ["editing", "reading docs", "compile/test runs"],
+		"instructions": "Spec-driven implementation and verification.",
+	},
+}
+_COMPLEXITY_LEVELS = (("very_low", "Very Low"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("very_high", "Very High"))
+_COMPLEXITY_LABELS = dict(_COMPLEXITY_LEVELS)
 _MAX_RULE_ACTIVITIES = 50
 _MAX_ACTIVITY_NAME_LEN = 80
 _MAX_INSTRUCTIONS_LEN = 2000
@@ -144,8 +204,10 @@ def _normalize_provider_rules(raw_rules):
 				if len(acts) >= _MAX_RULE_ACTIVITIES:
 					break
 		instr = str(v.get("instructions") or "").strip()[:_MAX_INSTRUCTIONS_LEN]
-		if acts or instr:
-			out[pid] = {"activities": acts, "instructions": instr}
+		complexity_raw = str(v.get("complexity") or "").strip().lower().replace("-", "_").replace(" ", "_")
+		complexity = complexity_raw if complexity_raw in _COMPLEXITY_LABELS else ""
+		if acts or instr or complexity:
+			out[pid] = {"activities": acts, "instructions": instr, "complexity": complexity}
 	return out
 
 
@@ -196,9 +258,29 @@ def _read_general_settings(master_provider=None, extra_activities=None):
 	)
 	quota_warnings = []
 	catalog = []
+	local_provs = set(getattr(P, "LOCAL_PROVIDERS", ("ollama",)))
+	ollama_installed = P.detect_ollama_models() if hasattr(P, "detect_ollama_models") else []
 	for pid in P.PROVIDERS:
 		tiers = cfg_tiers.get(pid) if isinstance(cfg_tiers.get(pid), dict) else P.DEFAULT_MODEL_TIERS.get(pid, {})
-		models = [str(v) for v in tiers.values() if v]
+		models = list(dict.fromkeys(str(v).strip() for v in tiers.values() if str(v or "").strip()))
+		is_local = pid in local_provs
+		installed_models = []
+		if is_local:
+			installed_models = list(ollama_installed)
+			for im in installed_models:
+				if not any(P.ollama_model_installed(im, [x]) for x in models):
+					models.append(im)
+			models_detail = [
+				{"name": m, "available": bool(P.ollama_model_installed(m, installed_models))}
+				for m in models
+			]
+			# Show available local models first, then unavailable (grayed out)
+			models_detail.sort(key=lambda md: (0 if md["available"] else 1))
+			models = [md["name"] for md in models_detail]
+			avail_models = [md["name"] for md in models_detail if md["available"]]
+		else:
+			models_detail = [{"name": m, "available": True} for m in models]
+			avail_models = list(models)
 		q = quotas.get(pid) or {
 			"provider": pid, "remaining_pct": None, "status": "unknown", "window": "",
 			"resets_at": "", "source": "none", "detail": "", "used_24h_tokens": 0, "used_7d_tokens": 0,
@@ -212,33 +294,50 @@ def _read_general_settings(master_provider=None, extra_activities=None):
 				quota_warnings.append(f"Auto-skip {lbl} ({pct_s}{win_s} left <= {thresholds['block_below_pct']:.0f}%)")
 			else:
 				quota_warnings.append(f"Low quota: {lbl} ({pct_s}{win_s} left)")
+		if pid in effective and is_local and not avail_models:
+			lbl = _PROVIDER_LABELS.get(pid, pid)
+			quota_warnings.append(f"No local models installed for {lbl}")
 		prule = merged_rules.get(pid) or {}
 		catalog.append({
 			"id": pid,
 			"label": _PROVIDER_LABELS.get(pid, pid),
 			"hooks_file": (P.PROVIDER_METADATA.get(pid, {}) or {}).get("hooks_file", ""),
 			"models": models,
+			"models_detail": models_detail,
+			"available_models": avail_models,
+			"installed_models": installed_models,
+			"is_local": is_local,
 			"detected": _detect_provider_available(pid),
 			"is_master": pid == mp,
 			"enabled": pid in effective,
 			"quota": q,
 			"activities": list(prule.get("activities") or []),
 			"instructions": str(prule.get("instructions") or ""),
+			"complexity": str(prule.get("complexity") or ""),
+			"quality_summary": ((MQ.summarize_by_provider_and_model(M.PROJECT, M.CONFIG).get("by_provider") or {}).get(pid) if MQ else None),
 		})
-	# Order: master first, then enabled, then locally detected, then remaining in canonical order
+	# Order: enabled first, then detected, then remaining — within each group prefer remaining quota and deprioritize low/exhausted
 	order_idx = {pid: idx for idx, pid in enumerate(P.PROVIDERS)}
-	catalog.sort(key=lambda c: (
-		0 if c["is_master"] else 1,
-		0 if c["enabled"] else 1,
-		0 if c["detected"] else 1,
-		order_idx.get(c["id"], 999),
-	))
+	def _catalog_sort_key(c):
+		q = c.get("quota") or {}
+		q_rk = PQ.provider_quota_rank_key(c["id"], q) if (PQ is not None and hasattr(PQ, "provider_quota_rank_key")) else (1, 0.0, 0)
+		is_exh = 1 if q.get("status") == "exhausted" else 0
+		return (
+			0 if c["enabled"] else (1 if c["detected"] else 2),
+			is_exh,
+			q_rk,
+			0 if c["is_master"] else 1,
+			order_idx.get(c["id"], 999),
+		)
+	catalog.sort(key=_catalog_sort_key)
 	return {
 		"master_provider": mp,
 		"follow_master_only": follow_master_only,
 		"enabled_providers": effective,
 		"cross_provider_allowed": cross_provider_allowed,
 		"provider_rules": merged_rules,
+		"default_provider_rules": {k: {"activities": list(v["activities"]), "instructions": v["instructions"], "complexity": v["complexity"]} for k, v in _DEFAULT_PROVIDER_RULES.items()},
+		"complexity_levels": [{"id": key, "label": label} for key, label in _COMPLEXITY_LEVELS],
 		"delegation_instructions": delegation_instructions,
 		"activities_catalog": activities_catalog,
 		"quota_thresholds": thresholds,
@@ -254,6 +353,7 @@ def _save_general_settings(
 	quota_thresholds=None,
 	provider_rules=None,
 	delegation_instructions=None,
+	apply_default_rules=None,
 ):
 	"""Persist allowed session providers, per-provider task rules, free-text instructions & quota thresholds."""
 	lock = M.read_lock() or {}
@@ -341,10 +441,42 @@ def _save_general_settings(
 					return False, {"error": f"provider_rules.{pid}.instructions must be a string"}
 			else:
 				instr = str(prev_rule.get("instructions") or "")
-			if acts or instr:
-				cur_rules[pid] = {"activities": acts, "instructions": instr}
+			if "complexity" in v:
+				raw_complexity = v.get("complexity")
+				if raw_complexity is None:
+					complexity = ""
+				elif isinstance(raw_complexity, str):
+					complexity_key = raw_complexity.strip().lower().replace("-", "_").replace(" ", "_")
+					if complexity_key and complexity_key not in _COMPLEXITY_LABELS:
+						return False, {"error": f"unknown complexity: {raw_complexity.strip()}"}
+					complexity = complexity_key
+				else:
+					return False, {"error": f"provider_rules.{pid}.complexity must be a string"}
+			else:
+				complexity = str(prev_rule.get("complexity") or "")
+			if acts or instr or complexity:
+				cur_rules[pid] = {"activities": acts, "instructions": instr, "complexity": complexity}
 			else:
 				cur_rules.pop(pid, None)
+		doc["provider_rules"] = cur_rules
+
+	if apply_default_rules:
+		cur_rules = _normalize_provider_rules(doc.get("provider_rules"))
+		if isinstance(apply_default_rules, list):
+			targets = [str(p or "").strip().lower() for p in apply_default_rules if str(p or "").strip().lower() in P.PROVIDERS]
+			overwrite = False
+		else:
+			eff = [mp] if (doc.get("follow_master_only") or not doc.get("enabled_providers")) else list(doc.get("enabled_providers") or [])
+			targets = [p for p in eff if p != mp] or list(eff)
+			overwrite = True
+		for pid in targets:
+			dflt = _DEFAULT_PROVIDER_RULES.get(pid)
+			if dflt and (overwrite or pid not in cur_rules):
+				cur_rules[pid] = {
+					"activities": list(dflt["activities"]),
+					"instructions": str(dflt["instructions"]),
+					"complexity": str(dflt["complexity"]),
+				}
 		doc["provider_rules"] = cur_rules
 
 	if delegation_instructions is not None:
@@ -786,11 +918,229 @@ def _load_task_progress_db():
 	return progress_by_id, history_by_id
 
 
-def _collect_tasks_detail():
+def _infer_provider_from_model(model_name):
+	m = str(model_name or "").strip().lower()
+	if not m:
+		return ""
+	if any(k in m for k in ("claude", "opus", "sonnet", "haiku", "fable")):
+		return "claude"
+	if any(k in m for k in ("gemini", "flash", "neon", "pro-high")):
+		return "gemini"
+	if any(k in m for k in ("gpt", "codex", "o1", "o3", "o4")):
+		return "gpt"
+	return ""
+
+
+def _collect_task_usage_by_id(stats_rows=None):
+	"""Return {task_id: {completed_model, completed_provider, completed_session, tokens_total, ...}}
+	combining explicit ledger `tokens`/`done` events with session-stats.jsonl correlation."""
+	if stats_rows is None:
+		stats_rows = M._jsonl(os.path.join(M.STATE, "session-stats.jsonl"))
+	pricing = M.CONFIG.get("pricing")
+
+	# Group stats rows by session UUID (and 8-char prefix used by master session names like agy-bc0f9e5b / master-672f0f1b)
+	sess_by_key = {}
+	for r in (stats_rows or []):
+		if not isinstance(r, dict):
+			continue
+		sid = str(r.get("session") or "").strip()
+		if not sid:
+			continue
+		keys = [sid]
+		if len(sid) >= 8:
+			keys.append(sid[:8])
+		kind = str(r.get("kind") or "")
+		rmodel = str(r.get("model") or "").strip()
+		rprov = str(r.get("provider") or "").strip().lower()
+		tin = int(r.get("total_in") or 0)
+		tfresh = int(r.get("fresh") or 0)
+		tout = int(r.get("output") or 0)
+		tusd = float(P.estimate_usd(r, pricing) or 0.0)
+		for k in keys:
+			agg = sess_by_key.setdefault(k, {
+				"total_in": 0, "fresh": 0, "output": 0, "est_usd": 0.0,
+				"session_model": "", "session_provider": "", "fallback_model": "", "fallback_provider": "",
+			})
+			agg["total_in"] += tin
+			agg["fresh"] += tfresh
+			agg["output"] += tout
+			agg["est_usd"] += tusd
+			if kind == "session":
+				if rmodel:
+					agg["session_model"] = rmodel
+				if rprov:
+					agg["session_provider"] = rprov
+			else:
+				if rmodel and not agg["fallback_model"]:
+					agg["fallback_model"] = rmodel
+				if rprov and not agg["fallback_provider"]:
+					agg["fallback_provider"] = rprov
+
+	def _match_session(sess_name):
+		s = str(sess_name or "").strip()
+		if not s:
+			return None
+		if s in sess_by_key:
+			return sess_by_key[s]
+		tail = s.rsplit("-", 1)[-1] if "-" in s else s
+		if len(tail) >= 6 and tail in sess_by_key:
+			return sess_by_key[tail]
+		if len(s) >= 8 and s[:8] in sess_by_key:
+			return sess_by_key[s[:8]]
+		return None
+
+	# Read ledger events (kind == "t")
+	evs = []
+	try:
+		ledger_mod = M._submod("ledger")
+		if hasattr(ledger_mod, "ledger_events"):
+			evs = ledger_mod.ledger_events(False)
+	except Exception:
+		evs = []
+	if not evs:
+		try:
+			lrel = (M.CONFIG.get("tooling") or {}).get("ledger_file") or "docs/ledger.jsonl"
+			lpath = lrel if os.path.isabs(lrel) else os.path.join(M.PROJECT, lrel)
+			evs = M._jsonl(lpath)
+		except Exception:
+			evs = []
+
+	per_task = {}
+	for ev in evs:
+		if not isinstance(ev, dict) or ev.get("kind") != "t":
+			continue
+		try:
+			tid = int(ev.get("id"))
+		except Exception:
+			continue
+		st = per_task.setdefault(tid, {
+			"done_ev": None,
+			"tokens": 0,
+			"seconds": 0,
+			"models": {},
+			"agents": [],
+		})
+		etype = ev.get("event")
+		if etype == "done":
+			st["done_ev"] = ev
+		elif etype == "reopen":
+			st["done_ev"] = None
+		elif etype == "tokens":
+			tok = int(ev.get("tokens") or 0)
+			sec = int(ev.get("seconds") or 0)
+			st["tokens"] += tok
+			st["seconds"] += sec
+			mk = str(ev.get("model_id") or ev.get("model") or "").strip()
+			if mk and tok > 0:
+				st["models"][mk] = st["models"].get(mk, 0) + tok
+			elif mk and mk not in st["models"]:
+				st["models"][mk] = 0
+			ag = str(ev.get("agent") or "").strip()
+			if ag and ag not in st["agents"]:
+				st["agents"].append(ag)
+
+	done_per_session = {}
+	for tid, st in per_task.items():
+		dev = st["done_ev"]
+		if dev and dev.get("session"):
+			sn = str(dev["session"]).strip()
+			done_per_session[sn] = done_per_session.get(sn, 0) + 1
+
+	out = {}
+	for tid, st in per_task.items():
+		dev = st["done_ev"] or {}
+		done_sess = str(dev.get("session") or "").strip()
+		sess_info = _match_session(done_sess) if done_sess else None
+
+		# Pick primary model: top token-bearing model in ledger -> explicit done.model -> any ledger model -> matched session model
+		explicit_done_model = str(dev.get("model_id") or dev.get("model") or "").strip()
+		named_models = [(m, t) for m, t in st["models"].items() if m and m != "?"]
+		named_models.sort(key=lambda kv: (-kv[1], kv[0]))
+		top_tok_model = named_models[0][0] if (named_models and named_models[0][1] > 0) else ""
+		any_tok_model = named_models[0][0] if named_models else ""
+		sess_model = (sess_info.get("session_model") or sess_info.get("fallback_model") or "") if sess_info else ""
+		completed_model = top_tok_model or explicit_done_model or any_tok_model or sess_model
+
+		explicit_done_prov = str(dev.get("provider") or "").strip().lower()
+		sess_prov = (sess_info.get("session_provider") or sess_info.get("fallback_provider") or "") if sess_info else ""
+		inferred_prov = _infer_provider_from_model(completed_model)
+		completed_provider = inferred_prov or explicit_done_prov or sess_prov
+
+		tokens_total = 0
+		tokens_fresh = None
+		tokens_output = None
+		tokens_est_usd = 0.0
+		tokens_source = "none"
+		tokens_session_tasks = 0
+		tokens_models = dict(st["models"])
+
+		if st["tokens"] > 0:
+			tokens_total = st["tokens"]
+			tokens_source = "ledger"
+			if tokens_models:
+				tokens_est_usd = round(
+					sum(
+						float(P.estimate_usd({"model": m, "input": tok, "cache_read": 0, "cache_creation": 0, "output": 0}, pricing) or 0.0)
+						for m, tok in tokens_models.items() if tok > 0
+					),
+					4,
+				)
+			elif completed_model:
+				tokens_est_usd = round(
+					float(P.estimate_usd({"model": completed_model, "input": tokens_total, "cache_read": 0, "cache_creation": 0, "output": 0}, pricing) or 0.0),
+					4,
+				)
+		elif sess_info and (sess_info["total_in"] > 0 or sess_info["output"] > 0):
+			k = max(1, done_per_session.get(done_sess, 1))
+			tokens_total = (sess_info["total_in"] + sess_info["output"]) // k
+			tokens_fresh = sess_info["fresh"] // k
+			tokens_output = sess_info["output"] // k
+			tokens_est_usd = round(sess_info["est_usd"] / k, 4)
+			tokens_source = "session" if k == 1 else "session-share"
+			tokens_session_tasks = k
+			if not tokens_models and completed_model:
+				tokens_models = {completed_model: tokens_total}
+
+		out[tid] = {
+			"completed_model": completed_model,
+			"completed_provider": completed_provider,
+			"completed_session": done_sess,
+			"tokens_total": int(tokens_total),
+			"tokens_fresh": tokens_fresh,
+			"tokens_output": tokens_output,
+			"tokens_est_usd": tokens_est_usd,
+			"tokens_source": tokens_source,
+			"tokens_session_tasks": tokens_session_tasks,
+			"tokens_models": tokens_models,
+			"tokens_agents": list(st["agents"]),
+			"tokens_seconds": int(st["seconds"]),
+		}
+	return out
+
+
+def _apply_task_usage(item, usage):
+	u = usage or {}
+	item["completed_model"] = str(u.get("completed_model") or "")
+	item["completed_provider"] = str(u.get("completed_provider") or "")
+	item["completed_session"] = str(u.get("completed_session") or "")
+	item["tokens_total"] = int(u.get("tokens_total") or 0)
+	item["tokens_fresh"] = u.get("tokens_fresh")
+	item["tokens_output"] = u.get("tokens_output")
+	item["tokens_est_usd"] = float(u.get("tokens_est_usd") or 0.0)
+	item["tokens_source"] = str(u.get("tokens_source") or "none")
+	item["tokens_session_tasks"] = int(u.get("tokens_session_tasks") or 0)
+	item["tokens_models"] = dict(u.get("tokens_models") or {})
+	item["tokens_agents"] = list(u.get("tokens_agents") or [])
+	item["tokens_seconds"] = int(u.get("tokens_seconds") or 0)
+
+
+def _collect_tasks_detail(task_usage=None):
 	"""Merge open tasks from ledger/open-tasks.md with live progress, status, ETA, and history from task_progress.db."""
 	progress_by_id, history_by_id = _load_task_progress_db()
 	prio_overrides = _load_task_priority_overrides() if TP is None else {}
+	model_overrides = _load_task_model_overrides()
 	imp_rank_map = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+	usage_by_id = task_usage if isinstance(task_usage, dict) else {}
 
 	open_tasks = []
 	tasks_detail = []
@@ -841,6 +1191,10 @@ def _collect_tasks_detail():
 			item["ledger"] = fields.get("Ledger", "")
 			item["fields"] = [{"key": k, "value": fields[k]} for k in field_order]
 			item["history"] = history_by_id.get(tid, [])
+			_apply_task_usage(item, usage_by_id.get(tid))
+			ov_pm = model_overrides.get(str(tid)) or {}
+			item["override_provider"] = str(ov_pm.get("provider") or "")
+			item["override_model"] = str(ov_pm.get("model") or "")
 			tasks_detail.append(item)
 		# Order open tasks by importance descending (critical > high > medium > low), then task id ascending
 		tasks_detail.sort(key=lambda t: (-int(t.get("importance_rank") or 2), int(t.get("id") or 0)))
@@ -849,9 +1203,17 @@ def _collect_tasks_detail():
 	return open_tasks, tasks_detail
 
 
-def _collect_recent_done_tasks(limit=50):
+def _collect_recent_done_tasks(limit=50, task_usage=None):
 	"""Collect recently completed tasks with progress/timing metadata so the dashboard stays informative when open_tasks == 0."""
 	progress_by_id, history_by_id = _load_task_progress_db()
+	model_overrides = _load_task_model_overrides()
+	usage_by_id = task_usage if isinstance(task_usage, dict) else {}
+	done_events = {}
+	try:
+		for ev in M._submod("ledger").ledger_events(False):
+			if ev.get("kind") == "t" and ev.get("event") == "done": done_events[str(ev.get("id"))] = ev
+	except Exception:
+		pass
 	done_detail = []
 	try:
 		_, _, done_t = M.t_load()
@@ -871,6 +1233,9 @@ def _collect_recent_done_tasks(limit=50):
 			if fields.get("Result") and len(fields["Result"]) > len(item.get("note") or ""):
 				item["note"] = fields["Result"]
 			item["id"] = tid
+			done_ev = done_events.get(str(tid), {})
+			for key in ("models", "complexity", "quality", "confidence", "confidence_note"):
+				if key in done_ev: item[key] = done_ev[key]
 			item["title"] = title
 			item["ledger_status"] = ledger_status
 			item["task"] = fields.get("Task", "")
@@ -879,6 +1244,10 @@ def _collect_recent_done_tasks(limit=50):
 			item["ledger"] = fields.get("Ledger", "")
 			item["fields"] = [{"key": k, "value": fields[k]} for k in field_order]
 			item["history"] = history_by_id.get(tid, [])
+			_apply_task_usage(item, usage_by_id.get(tid))
+			ov_pm = model_overrides.get(str(tid)) or {}
+			item["override_provider"] = str(ov_pm.get("provider") or "")
+			item["override_model"] = str(ov_pm.get("model") or "")
 			done_detail.append(item)
 	except Exception:
 		pass
@@ -1315,11 +1684,11 @@ def collect_snapshot():
 			"status": e.get("status") or "",
 		})
 
-	open_tasks, tasks_detail = _collect_tasks_detail()
-	recent_done_tasks = _collect_recent_done_tasks()
-	open_questions, questions_detail = _collect_questions_detail()
-
 	stats_rows = M._jsonl(os.path.join(M.STATE, "session-stats.jsonl"))
+	task_usage = _collect_task_usage_by_id(stats_rows=stats_rows)
+	open_tasks, tasks_detail = _collect_tasks_detail(task_usage=task_usage)
+	recent_done_tasks = _collect_recent_done_tasks(task_usage=task_usage)
+	open_questions, questions_detail = _collect_questions_detail()
 	pricing = M.CONFIG.get("pricing")
 	total_in = sum(int(r.get("total_in") or 0) for r in stats_rows)
 	cache_read = sum(int(r.get("cache_read") or 0) for r in stats_rows)
@@ -1581,6 +1950,63 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False):
 		if updated_by:
 			meta_parts.append(f"by {e(updated_by)}")
 
+		comp_model = str(t.get("completed_model") or "").strip()
+		comp_prov = str(t.get("completed_provider") or "").strip()
+		tok_total = int(t.get("tokens_total") or 0)
+		tok_fresh = t.get("tokens_fresh")
+		tok_out = t.get("tokens_output")
+		tok_src = str(t.get("tokens_source") or "none")
+		tok_usd = float(t.get("tokens_est_usd") or 0.0)
+		tok_models = t.get("tokens_models") or {}
+		tok_k = int(t.get("tokens_session_tasks") or 0)
+		named_m_cnt = len([m for m in tok_models.keys() if m and m != "?"])
+
+		model_pill_html = ""
+		contributing = t.get("models") or []
+		if contributing:
+			model_pill_html = "".join(f"<span class='pill pill-model'>{e((m.get('provider') + ':' if m.get('provider') else '') + m.get('model', ''))}</span>" for m in contributing)
+		if comp_model:
+			if not contributing:
+				m_label = f"{comp_model} +{named_m_cnt - 1}" if named_m_cnt > 1 else comp_model
+				m_tip_parts = [f"Model: {comp_model}"]
+				if comp_prov:
+					m_tip_parts.append(f"provider: {comp_prov}")
+				if named_m_cnt > 1:
+					m_tip_parts.append("models: " + ", ".join(f"{m} ({_fmt_k(v)})" for m, v in sorted(tok_models.items(), key=lambda kv: -kv[1]) if m != "?"))
+				model_pill_html += f"<span class='pill pill-model' title='{e(' · '.join(m_tip_parts))}'>{e(m_label)}</span>"
+		quality_pill = f"<span class='pill'>Q: {e(str(t['quality']))}/5</span>" if t.get("quality") is not None else ""
+		complexity_pill = f"<span class='pill'>{e(str(t['complexity']).replace('_', ' '))}</span>" if t.get("complexity") else ""
+
+		ov_prov = str(t.get("override_provider") or "").strip()
+		ov_model = str(t.get("override_model") or "").strip()
+		override_pill_html = ""
+		if (ov_prov or ov_model) and state != "done":
+			ov_lbl = " / ".join(x for x in (ov_prov, ov_model) if x)
+			override_pill_html = (
+				f"<span class='pill pill-override' title='Explicit provider/model override: {e(ov_lbl)}'>"
+				f"Override: {e(ov_lbl)}</span>"
+			)
+
+		if tok_total > 0:
+			is_est = tok_src in ("session", "session-share")
+			tok_prefix = "~" if is_est else ""
+			tok_disp = f"{tok_prefix}{_fmt_k(tok_total)} tok"
+			if tok_usd >= 0.005:
+				tok_disp += f" (~${tok_usd:.2f})"
+			tok_tip = [f"Total: {tok_prefix}{tok_total:,} tokens"]
+			if tok_fresh is not None:
+				tok_tip.append(f"fresh: {int(tok_fresh):,}")
+			if tok_out is not None:
+				tok_tip.append(f"output: {int(tok_out):,}")
+			if tok_src == "ledger":
+				tok_tip.append("source: recorded in ledger")
+			elif tok_src == "session":
+				tok_tip.append("source: completing session")
+			elif tok_src == "session-share":
+				tok_tip.append(f"source: 1/{tok_k} share of session {t.get('completed_session') or ''}".strip())
+			src_tag = f" (1/{tok_k} sess)" if tok_src == "session-share" else (" (sess)" if tok_src == "session" else "")
+			meta_parts.append(f"<span class='task-tok-chip' title='{e(' · '.join(tok_tip))}'><b>{e(tok_disp)}</b>{e(src_tag)}</span>")
+
 		note_html = f"<div class='task-note muted'>{e(note)}</div>" if note else ""
 		bar_w = pct if pct > 0 else (2 if state == "in_progress" else 0)
 		action_btns_html = ""
@@ -1610,7 +2036,7 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False):
 		items.append(
 			f"<div class='task-item clickable' role='button' tabindex='0' data-kind='task' data-id='{e(str(tid))}' title='Click for task details'>"
 			f"<div class='task-head'><span class='task-title'><b>T{e(str(tid))}</b> · {e(title)}</span>"
-			f"<span class='pill-group'><span class='pill imp-{e(imp)}'>{e(imp_label)}</span><span class='pill pill-{e(state)}'>{e(state_label)}</span>{action_btns_html}</span></div>"
+			f"<span class='pill-group'>{override_pill_html}{model_pill_html}{quality_pill}{complexity_pill}<span class='pill imp-{e(imp)}'>{e(imp_label)}</span><span class='pill pill-{e(state)}'>{e(state_label)}</span>{action_btns_html}</span></div>"
 			f"<div class='meter'><div class='{bar_cls}' style='width:{bar_w}%'></div></div>"
 			f"<div class='task-meta muted'>{' · '.join(meta_parts)}</div>"
 			f"{note_html}"
@@ -1748,7 +2174,7 @@ def render_html(snap, auto_refresh=True):
 		done_cards = _render_task_cards(recent_done, [], e, closable=False)
 		open_attr = " open" if not snap["open_tasks"] else ""
 		task_html += (
-			f"<details class='tasks-recent-details'{open_attr} style='margin-top:12px'>"
+			f"<details class='tasks-recent-details' data-details-id='tasks-recent'{open_attr} style='margin-top:12px'>"
 			f"<summary class='muted tasks-recent-summary' style='cursor:pointer;font-size:12px'>Recently Completed ({len(recent_done)})</summary>"
 			f"<div class='tasks-recent-list' style='margin-top:8px'>{done_cards}</div></details>"
 		)
@@ -1779,28 +2205,58 @@ def render_html(snap, auto_refresh=True):
 		q_st = q.get("status") or "unknown"
 		q_rem = q.get("remaining_pct")
 		q_win = q.get("window") or ""
-		if q_st == "exhausted":
-			q_lbl = f"{q_rem:.0f}% · SKIP" if q_rem is not None else "EXHAUSTED"
-			quota_pill = f"<span class='pill pill-failed' title='{e(q.get('detail') or '')}'>{e(q_lbl)}</span>"
-		elif q_st == "low":
-			q_lbl = f"LOW {q_rem:.0f}%" if q_rem is not None else "LOW"
-			quota_pill = f"<span class='pill pill-blocked' title='{e(q.get('detail') or '')}'>{e(q_lbl)}</span>"
-		elif q_st == "ok" and q_rem is not None:
-			q_lbl = f"{q_rem:.0f}% {q_win}".strip()
-			quota_pill = f"<span class='pill pill-done' title='{e(q.get('detail') or '')}'>{e(q_lbl)}</span>"
+		q_plan = q.get("plan") or ""
+		q_wins = q.get("windows") or []
+		q_rec = q.get("recovered_note") or ""
+		u24 = int(q.get("used_24h_tokens") or 0)
+		u7 = int(q.get("used_7d_tokens") or 0)
+		usd24 = float(q.get("used_24h_usd") or 0.0)
+		usd7 = float(q.get("used_7d_usd") or 0.0)
+		is_active = bool(pc.get("is_master") or pc.get("enabled") or pc.get("detected") or (q_rem is not None) or (u7 > 0))
+		if q_rem is not None:
+			used_pct = round(max(0.0, min(100.0, 100.0 - float(q_rem))), 1)
+			bar_w = max(2.0, used_pct) if used_pct > 0 else 0
+			bar_cls_q = "danger" if q_st == "exhausted" else ("warn" if q_st == "low" else "ok")
+			if q_st == "exhausted":
+				q_lbl = f"EXHAUSTED ({used_pct:.0f}% used)"
+				quota_pill = f"<span class='pill pill-failed' title='{e(q.get('detail') or '')}'>{e(q_lbl)}</span>"
+			elif q_st == "low":
+				q_lbl = f"LOW ({used_pct:.0f}% used)"
+				quota_pill = f"<span class='pill pill-blocked' title='{e(q.get('detail') or '')}'>{e(q_lbl)}</span>"
+			else:
+				q_lbl = f"{used_pct:.0f}% used"
+				quota_pill = f"<span class='pill pill-done' title='{e(q.get('detail') or '')}'>{e(q_lbl)}</span>"
+			q_meta = [f"<b>{used_pct:.0f}%</b> used · <b>{float(q_rem):.0f}%</b> left"]
+			if len(q_wins) > 1:
+				q_meta.append(" / ".join(f"{e(w.get('window') or '')}: {float(w.get('used_pct') or 0):.0f}%" for w in q_wins))
+			elif q_win:
+				q_meta.append(f"Window: {e(q_win)}")
+			if q_plan:
+				q_meta.append(f"Plan: {e(q_plan)}")
+			if q.get("resets_at"):
+				q_meta.append(f"Resets: {e(q['resets_at'])}")
+			if u7 > 0:
+				q_meta.append(f"7d: {_fmt_k(u7)} (${usd7:.2f})")
+			if q.get("source"):
+				q_meta.append(e(q["source"]))
 		else:
-			u7 = int(q.get("used_7d_tokens") or 0)
-			q_lbl = f"7d: {_fmt_k(u7)}" if u7 > 0 else "QUOTA ?"
+			bar_w = 0
+			bar_cls_q = "idle"
+			q_lbl = f"7d: {_fmt_k(u7)}" if u7 > 0 else "NO LIMIT SET"
 			quota_pill = f"<span class='pill pill-idle' title='{e(q.get('detail') or 'No quota signal')}'>{e(q_lbl)}</span>"
+			q_meta = [f"24h: {_fmt_k(u24)} (${usd24:.2f})", f"7d: {_fmt_k(u7)} (${usd7:.2f})"]
+			if q_rec:
+				q_meta.append(e(q_rec))
 		quota_btn = (
 			f"<button type='button' class='gs-quota-btn' data-gs-quota-prov='{e(pc['id'])}' "
-			f"title='Record remaining quota % for {e(pc['label'])}'>Quota</button>"
+			f"title='Set or clear used/remaining quota for {e(pc['label'])}'>Set Quota</button>"
 			if auto_refresh else ""
 		)
 		p_acts = pc.get("activities") or []
 		p_instr = str(pc.get("instructions") or "").strip()
-		has_rules = bool(p_acts or p_instr)
-		tasks_lbl = f"Tasks ({len(p_acts)})" if p_acts else ("Tasks ·" if p_instr else "Tasks")
+		p_complexity = str(pc.get("complexity") or "")
+		has_rules = bool(p_acts or p_instr or p_complexity)
+		tasks_lbl = f"Tasks ({len(p_acts)})" if p_acts else ("Tasks ·" if p_instr or p_complexity else "Tasks")
 		tasks_btn = (
 			f"<button type='button' class='gs-quota-btn gs-tasks-btn{' active' if has_rules else ''}' "
 			f"data-gs-tasks-prov='{e(pc['id'])}' "
@@ -1808,6 +2264,8 @@ def render_html(snap, auto_refresh=True):
 			if auto_refresh else ""
 		)
 		rule_parts = [f"<span class='gs-act-chip'>{e(a)}</span>" for a in p_acts]
+		if p_complexity:
+			rule_parts.append(f"<span class='gs-cplx-chip'>Complexity: {e(_COMPLEXITY_LABELS.get(p_complexity, p_complexity))}</span>")
 		if p_instr:
 			short_instr = p_instr if len(p_instr) <= 90 else (p_instr[:87] + "...")
 			rule_parts.append(f"<span class='gs-rule-note' title='{e(p_instr)}'>&ldquo;{e(short_instr)}&rdquo;</span>")
@@ -1816,13 +2274,39 @@ def render_html(snap, auto_refresh=True):
 			if rule_parts else
 			f"<span class='gs-prov-rules muted' data-gs-rules-prov='{e(pc['id'])}' style='display:none'></span>"
 		)
-		models_txt = " · ".join(pc.get("models") or [])
+		m_details = pc.get("models_detail") or [{"name": m_n, "available": True} for m_n in (pc.get("models") or [])]
+		m_spans = []
+		for md in m_details:
+			m_name = str(md.get("name") or "")
+			if not m_name:
+				continue
+			if md.get("available", True):
+				m_spans.append(f"<span class='gs-model-tag'>{e(m_name)}</span>")
+			else:
+				m_spans.append(
+					f"<span class='gs-model-tag unavail' title='Not installed locally (run: ollama pull {e(m_name)}) — will not be used'>"
+					f"{e(m_name)}</span>"
+				)
+		models_html = " · ".join(m_spans) if m_spans else "<span class='muted'>none</span>"
+		quota_bar_html = (
+			f"<div class='gs-quota-meter'><div class='meter'><div class='{bar_cls_q}' style='width:{bar_w}%'></div></div>"
+			f"<div class='gs-quota-meta muted'>{' · '.join(q_meta)}</div></div>"
+		)
+		quality = pc.get("quality_summary") or {}
+		quality_line = ""
+		if quality.get("count"):
+			avg = quality.get("avg_quality")
+			conf = quality.get("latest_confidence") or "unknown"
+			note = (quality.get("confidence_notes") or [""])[-1]
+			quality_line = f"<div class='gs-prov-models muted'>Quality: {e(f'{avg:.1f}/5' if avg is not None else 'unrated')} · {int(quality['count'])} tasks · confidence {e(conf)}{(' — ' + e(note)) if note else ''}</div>"
 		gs_rows.append(
-			f"<div class='gs-prov-row'>"
+			f"<div class='gs-prov-row' data-gs-active='{'1' if is_active else '0'}' data-gs-prov-row='{e(pc['id'])}'>"
 			f"<input type='checkbox' id='smk-gs-cb-{e(pc['id'])}' name='gs_prov_{e(pc['id'])}' data-gs-prov='{e(pc['id'])}'{chk}{gs_disabled}>"
 			f"<label class='gs-prov-info' for='smk-gs-cb-{e(pc['id'])}'><span class='gs-prov-head'><b>{e(pc['label'])}</b>"
 			f"<span class='pill-group'>{master_pill}{avail_pill}{quota_pill}{tasks_btn}{quota_btn}</span></span>"
-			f"<span class='gs-prov-models muted'>{e(models_txt)}</span>"
+			f"<span class='gs-prov-models muted'>{models_html}</span>"
+			f"{quality_line}"
+			f"{quota_bar_html}"
 			f"{rules_line}</label></div>"
 		)
 	gs_prov_html = "".join(gs_rows)
@@ -1857,68 +2341,11 @@ def render_html(snap, auto_refresh=True):
 		f"</div>"
 	)
 	gs_reset_html = (
-		"<div class='gs-actions'><button type='button' id='smk-gs-reset' class='reset-btn'>Default (master only)</button>"
+		"<div class='gs-actions'><button type='button' id='smk-gs-defaults' class='reset-btn' title='Apply sensible default task activities &amp; instructions to enabled non-master providers'>Load default tasks</button>"
+		"<button type='button' id='smk-gs-reset' class='reset-btn'>Default (master only)</button>"
 		"<span id='smk-gs-status' class='q-status'></span></div>"
 		if auto_refresh else ""
 	)
-	uq_rows = []
-	for pc in gs.get("providers_catalog") or []:
-		q = pc.get("quota") or {}
-		q_st = q.get("status") or "unknown"
-		q_rem = q.get("remaining_pct")
-		q_win = q.get("window") or ""
-		q_plan = q.get("plan") or ""
-		q_wins = q.get("windows") or []
-		q_rec = q.get("recovered_note") or ""
-		u24 = int(q.get("used_24h_tokens") or 0)
-		u7 = int(q.get("used_7d_tokens") or 0)
-		usd24 = float(q.get("used_24h_usd") or 0.0)
-		usd7 = float(q.get("used_7d_usd") or 0.0)
-		is_active = bool(pc.get("is_master") or pc.get("enabled") or pc.get("detected") or (q_rem is not None) or (u7 > 0))
-		if q_rem is not None:
-			used_pct = round(max(0.0, min(100.0, 100.0 - float(q_rem))), 1)
-			bar_w = max(2.0, used_pct) if used_pct > 0 else 0
-			bar_cls_q = "danger" if q_st == "exhausted" else ("warn" if q_st == "low" else "ok")
-			st_pill = (
-				f"<span class='pill pill-failed'>EXHAUSTED ({used_pct:.0f}% used)</span>" if q_st == "exhausted"
-				else (f"<span class='pill pill-blocked'>LOW ({used_pct:.0f}% used)</span>" if q_st == "low"
-				      else f"<span class='pill pill-done'>{used_pct:.0f}% used</span>")
-			)
-			meta_bits = [f"<b>{used_pct:.0f}%</b> used · <b>{float(q_rem):.0f}%</b> left"]
-			if len(q_wins) > 1:
-				meta_bits.append(" / ".join(f"{e(w.get('window') or '')}: {float(w.get('used_pct') or 0):.0f}%" for w in q_wins))
-			elif q_win:
-				meta_bits.append(f"Window: {e(q_win)}")
-			if q_plan:
-				meta_bits.append(f"Plan: {e(q_plan)}")
-			if q.get("resets_at"):
-				meta_bits.append(f"Resets: {e(q['resets_at'])}")
-			if u7 > 0:
-				meta_bits.append(f"7d: {_fmt_k(u7)} (${usd7:.2f})")
-			if q.get("source"):
-				meta_bits.append(e(q["source"]))
-		else:
-			bar_w = 0
-			bar_cls_q = "idle"
-			st_pill = "<span class='pill pill-idle'>NO LIMIT SET</span>"
-			meta_bits = [f"24h: {_fmt_k(u24)} (${usd24:.2f})", f"7d: {_fmt_k(u7)} (${usd7:.2f})"]
-			if q_rec:
-				meta_bits.append(e(q_rec))
-		set_btn = (
-			f"<button type='button' class='gs-quota-btn' data-gs-quota-prov='{e(pc['id'])}' "
-			f"title='Set or clear used/remaining quota for {e(pc['label'])}'>Set Quota</button>"
-			if auto_refresh else ""
-		)
-		master_tag = "<span class='pill pill-in_progress'>MASTER</span>" if pc.get("is_master") else ""
-		uq_rows.append(
-			f"<div class='uq-item' data-uq-active='{'1' if is_active else '0'}' data-uq-prov='{e(pc['id'])}'>"
-			f"<div class='task-head'><span class='task-title'><b>{e(pc['label'])}</b></span>"
-			f"<span class='pill-group'>{master_tag}{st_pill}{set_btn}</span></div>"
-			f"<div class='meter'><div class='{bar_cls_q}' style='width:{bar_w}%'></div></div>"
-			f"<div class='task-meta muted'>{' · '.join(meta_bits)}</div>"
-			f"</div>"
-		)
-	used_quotas_html = "<div class='uq-list'>" + "".join(uq_rows) + "</div>" if uq_rows else "<p class='muted'>No providers configured</p>"
 	add_task_btn_html = (
 		'<button type="button" id="smk-add-task-btn" class="btn-add-task" '
 		'title="Submit a new task for the master session to process &amp; decide">+ Add Task</button>'
@@ -2066,6 +2493,9 @@ def render_html(snap, auto_refresh=True):
   .pill-review {{ background:#143622; color:var(--ok); border:1px solid #24613b; }}
   .pill-done {{ background:#143622; color:var(--ok); border:1px solid #24613b; }}
   .pill-failed {{ background:#421b1b; color:var(--danger); border:1px solid #7a2e2e; }}
+  .pill-model {{ background:#1d1b38; color:#c8b6ff; border:1px solid #443b7a; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-weight:500; max-width:190px; overflow:hidden; text-overflow:ellipsis; }}
+  .pill-override {{ background:#2b2312; color:#f2cc60; border:1px solid #8a6d1b; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-weight:500; max-width:210px; overflow:hidden; text-overflow:ellipsis; }}
+  .task-tok-chip {{ color:#a5d6ff; }}
   table {{ width:100%; border-collapse:collapse; font-size:12px; }}
   th,td {{ text-align:left; padding:4px 6px; border-bottom:1px solid var(--border); }}
   .bar-row {{ display:flex; align-items:center; gap:8px; margin:4px 0; font-size:12px; }}
@@ -2163,7 +2593,12 @@ def render_html(snap, auto_refresh=True):
   .gs-prov-row input {{ margin-top:3px; cursor:pointer; }}
   .gs-prov-info {{ display:flex; flex-direction:column; flex:1; min-width:0; gap:2px; }}
   .gs-prov-head {{ display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:12px; }}
-  .gs-prov-models {{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
+  .gs-prov-models {{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11px; display:flex; flex-wrap:wrap; align-items:center; gap:4px; }}
+  .gs-model-tag {{ color:var(--fg); }}
+  .gs-model-tag.unavail {{ color:#57606a; opacity:.55; text-decoration:line-through; cursor:not-allowed; }}
+  .gs-quota-meter {{ margin-top:4px; }}
+  .gs-quota-meter .meter {{ height:6px; margin:2px 0 3px; }}
+  .gs-quota-meta {{ font-size:10px; line-height:1.35; }}
   .gs-policy {{ margin-top:8px; padding:7px 9px; border-radius:6px; font-size:11px; background:#121824; border:1px solid var(--border); color:var(--muted); }}
   .gs-policy.multi {{ border-color:#2b5a8a; color:#9ecbff; }}
   .gs-policy.warn {{ border-color:#9e6a03; color:#f2cc60; }}
@@ -2172,6 +2607,7 @@ def render_html(snap, auto_refresh=True):
   .gs-tasks-btn.active {{ color:#9ecbff; border-color:#2b5a8a; background:#142238; }}
   .gs-prov-rules {{ display:flex; flex-wrap:wrap; align-items:center; gap:4px; margin-top:3px; font-size:10px; }}
   .gs-act-chip {{ display:inline-block; padding:1px 6px; border-radius:9px; background:#162033; border:1px solid #2b456b; color:#a8d1ff; font-size:10px; line-height:1.35; }}
+  .gs-cplx-chip {{ display:inline-block; padding:1px 6px; border-radius:9px; background:#292036; border:1px solid #57416e; color:#d9b8ff; font-size:10px; line-height:1.35; }}
   .gs-rule-note {{ color:var(--muted); font-style:italic; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:100%; }}
   .gs-instr-box {{ margin-top:8px; display:flex; flex-direction:column; gap:4px; }}
   .gs-instr-head {{ display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:11px; color:var(--muted); }}
@@ -2223,16 +2659,19 @@ def render_html(snap, auto_refresh=True):
       {f"<div class='muted cold-cache-line' style='margin-top:4px;color:var(--warn)'>Cold-cache spikes: <b>{tot.get('cold_cache_spikes', 0)}</b> ({_fmt_k(tot.get('cold_cache_tokens', 0))} fresh)</div>" if tot.get('cold_cache_spikes') else ""}
     </div>
   </div>
-  <div class="card" data-panel-id="providers" draggable="true">
-    <h2>By Provider</h2>
+  <div class="card card-wide" data-panel-id="general-settings" draggable="true">
+    <h2>Providers Settings</h2>
     <div class="card-body">
-      <table><tr><th>Provider</th><th>Rows</th><th>Fresh</th><th>Total In</th><th>Est USD</th></tr>{prov_rows}</table>
-    </div>
-  </div>
-  <div class="card" data-panel-id="used-quotas" draggable="true">
-    <h2>Used Quotas</h2>
-    <div class="card-body">
-      {used_quotas_html}
+      <div class="detail-label" style="margin-top:0">Session Providers &amp; Quotas</div>
+      <div class="gs-prov-list" id="smk-gs-providers">{gs_prov_html}</div>
+      {gs_quota_cfg_html}
+      {gs_instr_html}
+      <div id="smk-gs-policy" class="{gs_policy_cls}">{e(gs_policy_txt)}</div>
+      {gs_reset_html}
+      <div class="gs-by-prov-wrap">
+        <div class="detail-label" style="margin-top:10px">Usage by Provider</div>
+        <table class="gs-by-prov-table"><tr><th>Provider</th><th>Rows</th><th>Fresh</th><th>Total In</th><th>Est USD</th></tr>{prov_rows}</table>
+      </div>
     </div>
   </div>
   <div class="card card-wide" data-panel-id="chart-24h" draggable="true">
@@ -2304,17 +2743,6 @@ def render_html(snap, auto_refresh=True):
       </div>
       <table><tr><th>Database</th><th>Size</th><th>Avg Query</th><th>Rows</th><th>Mode / Free</th></tr>{sq_table_rows}</table>
       {sq_summary_line}
-    </div>
-  </div>
-  <div class="card" data-panel-id="general-settings" draggable="true">
-    <h2>General Settings</h2>
-    <div class="card-body">
-      <div class="detail-label" style="margin-top:0">Session Providers</div>
-      <div class="gs-prov-list" id="smk-gs-providers">{gs_prov_html}</div>
-      {gs_quota_cfg_html}
-      {gs_instr_html}
-      <div id="smk-gs-policy" class="{gs_policy_cls}">{e(gs_policy_txt)}</div>
-      {gs_reset_html}
     </div>
   </div>
 </div>
@@ -2415,6 +2843,13 @@ def render_html(snap, auto_refresh=True):
     if (badgeEl) badgeEl.textContent = origBadge;
   }}
 
+  function fmtK(n) {{
+    const v = Number(n || 0);
+    if (v >= 1000000) return (v / 1000000).toFixed(1) + 'M';
+    if (v >= 1000) return Math.round(v / 1000) + 'k';
+    return String(Math.round(v));
+  }}
+
   function openTask(id) {{
     const t = (data.tasks || []).find(function(x) {{ return String(x.id) === String(id); }});
     if (!t) return;
@@ -2432,6 +2867,40 @@ def render_html(snap, auto_refresh=True):
     html += '<div class="kv-grid" style="margin-top:8px">';
     html += '<div class="kv-k">Importance</div><div><span class="pill imp-' + esc(imp) + '">' + esc(imp.toUpperCase()) + '</span></div>';
     html += '<div class="kv-k">Progress</div><div><b>' + pct + '%</b> <span class="muted">(' + esc(t.progress_source || 'none') + ')</span></div>';
+    if (t.override_provider || t.override_model) {{
+      const ovLabel = [t.override_provider, t.override_model].filter(Boolean).join(' / ');
+      html += '<div class="kv-k">Model Override</div><div><span class="pill pill-override">' + esc(ovLabel) + '</span> <span class="muted">(overrides Providers Settings routing)</span></div>';
+    }}
+    if (t.completed_model) {{
+      const mMeta = [];
+      if (t.completed_provider) mMeta.push(t.completed_provider);
+      if (t.completed_session) mMeta.push(t.completed_session);
+      html += '<div class="kv-k">Completed By</div><div><span class="pill pill-model">' + esc(t.completed_model) + '</span>' + (mMeta.length ? ' <span class="muted">(' + esc(mMeta.join(' · ')) + ')</span>' : '') + '</div>';
+    }}
+    if (t.models && t.models.length) {{
+      const models = t.models.map(function(m) {{ return (m.provider ? m.provider + ':' : '') + m.model; }});
+      html += '<div class="kv-k">Contributing Models</div><div>' + models.map(function(m) {{ return '<span class="pill pill-model">' + esc(m) + '</span>'; }}).join(' ') + '</div>';
+    }}
+    if (t.quality != null) html += '<div class="kv-k">Quality</div><div><span class="pill">Q: ' + esc(t.quality) + '/5</span></div>';
+    if (t.complexity) html += '<div class="kv-k">Complexity</div><div><span class="pill">' + esc(t.complexity.replace('_', ' ')) + '</span></div>';
+    if (t.confidence || t.confidence_note) html += '<div class="kv-k">Confidence</div><div>' + esc(t.confidence || '') + (t.confidence_note ? ' — ' + esc(t.confidence_note) : '') + '</div>';
+    if (t.tokens_total > 0) {{
+      const isEst = (t.tokens_source === 'session' || t.tokens_source === 'session-share');
+      const pfx = isEst ? '~' : '';
+      const tBits = [];
+      if (t.tokens_fresh != null) tBits.push('fresh ' + fmtK(t.tokens_fresh));
+      if (t.tokens_output != null) tBits.push('out ' + fmtK(t.tokens_output));
+      if (t.tokens_est_usd >= 0.005) tBits.push('est. $' + Number(t.tokens_est_usd).toFixed(2));
+      if (t.tokens_source === 'ledger') tBits.push('recorded in ledger');
+      else if (t.tokens_source === 'session') tBits.push('completing session');
+      else if (t.tokens_source === 'session-share') tBits.push('1/' + (t.tokens_session_tasks || 1) + ' session share');
+      if ((t.tokens_agents || []).length) tBits.push('agents: ' + t.tokens_agents.join(', '));
+      html += '<div class="kv-k">Tokens Used</div><div><b>' + esc(pfx + fmtK(t.tokens_total)) + '</b> <span class="muted">(' + esc(pfx + Number(t.tokens_total).toLocaleString()) + (tBits.length ? ' · ' + esc(tBits.join(' · ')) : '') + ')</span></div>';
+    }}
+    const mEntries = Object.entries(t.tokens_models || {{}}).filter(function(kv) {{ return kv[0] && kv[0] !== '?'; }}).sort(function(a, b) {{ return b[1] - a[1]; }});
+    if (mEntries.length > 1) {{
+      html += '<div class="kv-k">Models Used</div><div>' + mEntries.map(function(kv) {{ return '<span class="pill pill-model">' + esc(kv[0]) + '</span> <span class="muted">' + esc(fmtK(kv[1])) + '</span>'; }}).join(' · ') + '</div>';
+    }}
     html += '<div class="kv-k">Estimate</div><div>' + esc(estTxt) + '</div>';
     html += '<div class="kv-k">Elapsed</div><div>' + esc(fmtDur(t.elapsed_seconds || 0)) + '</div>';
     html += '<div class="kv-k">Remaining</div><div>' + remTxt + '</div>';
@@ -2679,6 +3148,28 @@ def render_html(snap, auto_refresh=True):
     if (data.has_task_progress) {{
       html += '<div class="t-field"><label for="smk-t-est">Estimate (optional)</label><input id="smk-t-est" name="t_est" type="text" class="t-input" maxlength="30" placeholder="e.g. 30m, 2h"></div>';
     }}
+    const gsCatalog = (data.general_settings && data.general_settings.providers_catalog) || [];
+    html += '<div class="t-field"><label for="smk-t-prov">Provider override (optional)</label><select id="smk-t-prov" name="t_provider" class="t-select"><option value="">(auto — Providers Settings)</option>';
+    gsCatalog.forEach(function(pc) {{
+      const tags = [];
+      if (pc.is_master) tags.push('master');
+      else if (pc.enabled) tags.push('enabled');
+      else if (pc.detected) tags.push('available');
+      const pq = pc.quota || {{}};
+      if (pq.remaining_pct != null) {{
+        const remS = Math.round(Number(pq.remaining_pct)) + '% left';
+        tags.push(pq.status === 'exhausted' ? (remS + ' — exhausted') : (pq.status === 'low' ? (remS + ' — low') : remS));
+      }} else if (pc.is_local) {{
+        tags.push('local');
+      }}
+      const noLocal = pc.is_local && !(pc.installed_models || []).length;
+      if (noLocal) tags.push('no local models');
+      const suffix = tags.length ? (' [' + tags.join(', ') + ']') : '';
+      html += '<option value="' + esc(pc.id) + '"' + (noLocal ? ' disabled' : '') + '>' + esc((pc.label || pc.id) + suffix) + '</option>';
+    }});
+    html += '</select></div>';
+    html += '<div class="t-field"><label for="smk-t-model">Model override (optional)</label><select id="smk-t-model" name="t_model" class="t-select"><option value="">(auto / provider default)</option></select>'
+      + '<input id="smk-t-model-custom" type="text" class="t-input" maxlength="80" placeholder="Enter custom model id (e.g. o3, qwen2.5-coder:32b)" style="display:none;margin-top:4px"></div>';
     html += '</div>';
     html += '<div class="q-actions"><button type="submit" id="smk-t-submit" class="btn-primary">Submit to Master</button><span id="smk-t-status" class="q-status"></span></div>';
     html += '</form>';
@@ -2690,8 +3181,68 @@ def render_html(snap, auto_refresh=True):
     const impSel = document.getElementById('smk-t-imp');
     const catInp = document.getElementById('smk-t-cat');
     const estInp = document.getElementById('smk-t-est');
+    const provSel = document.getElementById('smk-t-prov');
+    const modelSel = document.getElementById('smk-t-model');
+    const modelCustomInp = document.getElementById('smk-t-model-custom');
     const subBtn = document.getElementById('smk-t-submit');
     const stEl = document.getElementById('smk-t-status');
+
+    function populateModelOptions(selectedProv) {{
+      if (!modelSel) return;
+      const prev = modelSel.value;
+      let mhtml = '<option value="">(auto / provider default)</option>';
+      function renderModelOpt(md, provId) {{
+        const avail = md.available !== false;
+        const pAttr = provId ? (' data-prov="' + esc(provId) + '"') : '';
+        return '<option value="' + esc(md.name) + '"' + pAttr + (avail ? '' : ' disabled') + '>'
+          + esc(md.name + (avail ? '' : ' (not installed)')) + '</option>';
+      }}
+      if (selectedProv) {{
+        const pc = gsCatalog.find(function(x) {{ return x.id === selectedProv; }});
+        const details = (pc && pc.models_detail) || ((pc && pc.models) || []).map(function(m) {{ return {{ name: m, available: true }}; }});
+        details.forEach(function(md) {{ mhtml += renderModelOpt(md, ''); }});
+      }} else {{
+        const shown = gsCatalog.filter(function(pc) {{ return pc.enabled || pc.detected; }});
+        (shown.length ? shown : gsCatalog).forEach(function(pc) {{
+          const details = pc.models_detail || (pc.models || []).map(function(m) {{ return {{ name: m, available: true }}; }});
+          if (!details.length) return;
+          const pq = pc.quota || {{}};
+          let grpTag = '';
+          if (pq.remaining_pct != null) {{
+            const remS = Math.round(Number(pq.remaining_pct)) + '% left';
+            grpTag = ' (' + (pq.status === 'exhausted' ? (remS + ' — exhausted') : remS) + ')';
+          }} else if (pc.is_local) {{
+            grpTag = ' (local)';
+          }}
+          mhtml += '<optgroup label="' + esc((pc.label || pc.id) + grpTag) + '">';
+          details.forEach(function(md) {{ mhtml += renderModelOpt(md, pc.id); }});
+          mhtml += '</optgroup>';
+        }});
+      }}
+      mhtml += '<option value="__custom__">Custom model...</option>';
+      modelSel.innerHTML = mhtml;
+      if (prev && Array.from(modelSel.options).some(function(o) {{ return o.value === prev; }})) {{
+        modelSel.value = prev;
+      }} else {{
+        modelSel.value = '';
+      }}
+      if (modelCustomInp) modelCustomInp.style.display = (modelSel.value === '__custom__') ? '' : 'none';
+    }}
+    populateModelOptions('');
+    if (provSel) provSel.addEventListener('change', function() {{
+      populateModelOptions(provSel.value);
+    }});
+    if (modelSel) modelSel.addEventListener('change', function() {{
+      const isCust = modelSel.value === '__custom__';
+      if (modelCustomInp) {{
+        modelCustomInp.style.display = isCust ? '' : 'none';
+        if (isCust) setTimeout(function() {{ modelCustomInp.focus(); }}, 10);
+      }}
+      const opt = modelSel.options[modelSel.selectedIndex];
+      if (!isCust && opt && opt.dataset && opt.dataset.prov && provSel && !provSel.value) {{
+        provSel.value = opt.dataset.prov;
+      }}
+    }});
 
     function submitTask(ev) {{
       if (ev) ev.preventDefault();
@@ -2700,6 +3251,9 @@ def render_html(snap, auto_refresh=True):
       const importance = impSel ? impSel.value : 'medium';
       const category = catInp ? catInp.value.trim() : '';
       const est = estInp ? estInp.value.trim() : '';
+      const provider = provSel ? provSel.value.trim() : '';
+      const rawModel = modelSel ? modelSel.value : '';
+      const model = (rawModel === '__custom__') ? (modelCustomInp ? modelCustomInp.value.trim() : '') : rawModel.trim();
       if (!title) {{
         if (stEl) {{ stEl.className = 'q-status err'; stEl.textContent = 'Please enter a task title.'; }}
         if (titleInp) titleInp.focus();
@@ -2710,7 +3264,7 @@ def render_html(snap, auto_refresh=True):
       fetch('/api/t-add', {{
         method: 'POST',
         headers: {{ 'Content-Type': 'application/json' }},
-        body: JSON.stringify({{ title: title, description: description, importance: importance, category: category, est: est }})
+        body: JSON.stringify({{ title: title, description: description, importance: importance, category: category, est: est, provider: provider, model: model }})
       }}).then(function(resp) {{
         return resp.json().then(function(j) {{ return {{ ok: resp.ok && j.ok, data: j }}; }});
       }}).then(function(res) {{
@@ -2971,11 +3525,6 @@ def render_html(snap, auto_refresh=True):
       MAX_HEIGHT_FIELD,
       {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: false }}
     ],
-    'providers': [
-      {{ key: 'sortBy', label: 'Sort by', type: 'select', def: 'provider', options: [['provider', 'Provider (A-Z)'], ['est_usd', 'Est. USD (high)'], ['fresh', 'Fresh tokens (high)'], ['total_in', 'Total In (high)'], ['sessions', 'Rows (high)']] }},
-      MAX_HEIGHT_FIELD,
-      {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: false }}
-    ],
     'chart-24h': [
       {{ key: 'mode', label: 'Series mode', type: 'select', def: 'fresh', sync: 'chartMode', options: [['fresh', 'Fresh (In / Out)'], ['all', 'All (+ Cache Read)']] }},
       {{ key: 'provider', label: 'Provider filter', type: 'chartProvider', def: 'all', sync: 'chartProvider' }},
@@ -3025,13 +3574,11 @@ def render_html(snap, auto_refresh=True):
       {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: false }}
     ],
     'general-settings': [
-      MAX_HEIGHT_FIELD,
-      {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: false }}
-    ],
-    'used-quotas': [
       {{ key: 'showAll', label: 'Show undetected providers', type: 'bool', def: false }},
+      {{ key: 'showUsageTable', label: 'Show usage by provider table', type: 'bool', def: true }},
+      {{ key: 'sortBy', label: 'Sort usage table by', type: 'select', def: 'provider', options: [['provider', 'Provider (A-Z)'], ['est_usd', 'Est. USD (high)'], ['fresh', 'Fresh tokens (high)'], ['total_in', 'Total In (high)'], ['sessions', 'Rows (high)']] }},
       MAX_HEIGHT_FIELD,
-      {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: false }}
+      {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: true }}
     ],
     'sqlite': [
       {{ key: 'sortBy', label: 'Sort databases by', type: 'select', def: 'bytes', options: [['bytes', 'Size (largest)'], ['avg_ms', 'Avg query ms (slowest)'], ['queries', 'Query count (most)'], ['rows', 'Rows (most)'], ['name', 'Name (A-Z)']] }},
@@ -3047,6 +3594,51 @@ def render_html(snap, auto_refresh=True):
   function writeCookie(name, val, maxAgeSec) {{
     document.cookie = name + '=' + encodeURIComponent(val) + '; path=/; max-age=' + maxAgeSec + '; SameSite=Lax';
   }}
+  const DETAILS_STATE_KEY = 'smk_details_v1';
+  const programmaticDetailsOpen = new WeakMap();
+  function readDetailsState() {{
+    try {{
+      const value = JSON.parse(localStorage.getItem(DETAILS_STATE_KEY) || '{{}}');
+      return value && typeof value === 'object' && !Array.isArray(value) ? value : {{}};
+    }} catch (e) {{ return {{}}; }}
+  }}
+  function saveDetailsState(details, isOpen) {{
+    const id = details && details.dataset.detailsId;
+    if (!id) return;
+    const state = readDetailsState();
+    state[id] = !!isOpen;
+    try {{ localStorage.setItem(DETAILS_STATE_KEY, JSON.stringify(state)); }} catch (e) {{}}
+  }}
+  function clearDetailsState(id) {{
+    if (!id) return;
+    const state = readDetailsState();
+    if (!Object.prototype.hasOwnProperty.call(state, id)) return;
+    delete state[id];
+    try {{ localStorage.setItem(DETAILS_STATE_KEY, JSON.stringify(state)); }} catch (e) {{}}
+  }}
+  function setDetailsOpen(details, isOpen) {{
+    if (!details) return;
+    const want = !!isOpen;
+    if (details.open === want) return;
+    programmaticDetailsOpen.set(details, want);
+    details.open = want;
+  }}
+  document.querySelectorAll('details').forEach(function(details, idx) {{
+    if (!details.dataset.detailsId) {{
+      const card = details.closest('.card[data-panel-id]');
+      details.dataset.detailsId = (card ? card.dataset.panelId : 'page') + ':details:' + idx;
+    }}
+    const state = readDetailsState();
+    if (Object.prototype.hasOwnProperty.call(state, details.dataset.detailsId)) setDetailsOpen(details, !!state[details.dataset.detailsId]);
+    details.addEventListener('toggle', function() {{
+      if (programmaticDetailsOpen.has(details)) {{
+        const expected = programmaticDetailsOpen.get(details);
+        programmaticDetailsOpen.delete(details);
+        if (details.open === expected) return;
+      }}
+      saveDetailsState(details, details.open);
+    }});
+  }});
   function readPanelSettings() {{
     const raw = readCookie(SETTINGS_COOKIE);
     if (!raw) return {{}};
@@ -3134,12 +3726,18 @@ def render_html(snap, auto_refresh=True):
     }}
     all[panelId] = cur;
     savePanelSettings(all);
+    if (panelId === 'tasks' && key === 'recentExpanded') {{
+      clearDetailsState('tasks-recent');
+    }}
     applyPanelSettings(panelId);
   }}
   function resetPanelSettings(panelId) {{
     const all = readPanelSettings();
     delete all[panelId];
     savePanelSettings(all);
+    if (panelId === 'tasks') {{
+      clearDetailsState('tasks-recent');
+    }}
     if (panelId === 'chart-24h') {{
       setChartMode('fresh');
       setChartProvider('all');
@@ -3209,9 +3807,11 @@ def render_html(snap, auto_refresh=True):
       const recentDetails = card.querySelector('.tasks-recent-details');
       if (recentDetails) {{
         recentDetails.style.display = cfg.showRecent ? '' : 'none';
-        if (cfg.recentExpanded === 'always') recentDetails.open = true;
-        else if (cfg.recentExpanded === 'never') recentDetails.open = false;
-        else recentDetails.open = (openItems.length === 0);
+        const savedDetails = readDetailsState();
+        if (Object.prototype.hasOwnProperty.call(savedDetails, recentDetails.dataset.detailsId)) setDetailsOpen(recentDetails, !!savedDetails[recentDetails.dataset.detailsId]);
+        else if (cfg.recentExpanded === 'always') setDetailsOpen(recentDetails, true);
+        else if (cfg.recentExpanded === 'never') setDetailsOpen(recentDetails, false);
+        else setDetailsOpen(recentDetails, openItems.length === 0);
         const recentList = recentDetails.querySelector('.tasks-recent-list');
         const recentItems = recentList ? Array.from(recentList.querySelectorAll(':scope > .task-item')) : [];
         const recentShown = applyLimitToItems(recentItems, cfg.recentLimit);
@@ -3256,19 +3856,29 @@ def render_html(snap, auto_refresh=True):
       if (det) det.style.display = cfg.showDetails ? '' : 'none';
       const cold = card.querySelector('.cold-cache-line');
       if (cold) cold.style.display = cfg.showColdCache ? '' : 'none';
-    }} else if (panelId === 'used-quotas') {{
-      const list = body.querySelector('.uq-list');
+    }} else if (panelId === 'general-settings') {{
+      const list = body.querySelector('#smk-gs-providers');
       if (list) {{
-        const items = Array.from(list.querySelectorAll(':scope > .uq-item'));
+        const items = Array.from(list.querySelectorAll(':scope > .gs-prov-row'));
         let shown = 0;
         items.forEach(function(item) {{
-          const active = item.dataset.uqActive === '1';
+          const active = item.dataset.gsActive === '1';
           const vis = cfg.showAll || active;
           item.style.display = vis ? '' : 'none';
           if (vis) shown += 1;
         }});
-        setLimitNote(list, shown, items.length, 'used-quotas', 'providers');
+        setLimitNote(list, shown, items.length, 'general-settings', 'providers');
       }}
+      const bpWrap = body.querySelector('.gs-by-prov-wrap');
+      if (bpWrap) bpWrap.style.display = (cfg.showUsageTable === false) ? 'none' : '';
+      const bpTable = body.querySelector('table.gs-by-prov-table');
+      sortTableRows(bpTable, function(a, b) {{
+        if (cfg.sortBy === 'est_usd') return parseFloat(b.dataset.usd || 0) - parseFloat(a.dataset.usd || 0);
+        if (cfg.sortBy === 'fresh') return parseInt(b.dataset.fresh || 0, 10) - parseInt(a.dataset.fresh || 0, 10);
+        if (cfg.sortBy === 'total_in') return parseInt(b.dataset.totalIn || 0, 10) - parseInt(a.dataset.totalIn || 0, 10);
+        if (cfg.sortBy === 'sessions') return parseInt(b.dataset.sessions || 0, 10) - parseInt(a.dataset.sessions || 0, 10);
+        return String(a.dataset.prov || '').localeCompare(String(b.dataset.prov || ''));
+      }});
     }} else if (panelId === 'sqlite') {{
       const table = card.querySelector('table');
       sortTableRows(table, function(a, b) {{
@@ -3280,15 +3890,6 @@ def render_html(snap, auto_refresh=True):
       }});
       const det = card.querySelector('.sq-details-line');
       if (det) det.style.display = cfg.showDetails ? '' : 'none';
-    }} else if (panelId === 'providers') {{
-      const table = card.querySelector('table');
-      sortTableRows(table, function(a, b) {{
-        if (cfg.sortBy === 'est_usd') return parseFloat(b.dataset.usd || 0) - parseFloat(a.dataset.usd || 0);
-        if (cfg.sortBy === 'fresh') return parseInt(b.dataset.fresh || 0, 10) - parseInt(a.dataset.fresh || 0, 10);
-        if (cfg.sortBy === 'total_in') return parseInt(b.dataset.totalIn || 0, 10) - parseInt(a.dataset.totalIn || 0, 10);
-        if (cfg.sortBy === 'sessions') return parseInt(b.dataset.sessions || 0, 10) - parseInt(a.dataset.sessions || 0, 10);
-        return String(a.dataset.prov || '').localeCompare(String(b.dataset.prov || ''));
-      }});
     }} else if (panelId === 'chart-24h') {{
       card.querySelectorAll('.chart-legend').forEach(function(el) {{
         el.style.display = cfg.showLegend ? '' : 'none';
@@ -3667,6 +4268,7 @@ def render_html(snap, auto_refresh=True):
       writeCookie(COOKIE_NAME, '', 0);
       writeCookie(HIDDEN_COOKIE, '', 0);
       writeCookie(SETTINGS_COOKIE, '', 0);
+      try {{ localStorage.removeItem(DETAILS_STATE_KEY); }} catch (e) {{}}
       writeCookie('smk_chart_mode', '', 0);
       writeCookie('smk_chart_provider', '', 0);
       try {{ sessionStorage.removeItem('smk_chart_mode'); }} catch (e) {{}}
@@ -3703,16 +4305,21 @@ def render_html(snap, auto_refresh=True):
       (gs.providers_catalog || []).forEach(function(pc) {{
         const acts = pc.activities || [];
         const instr = (pc.instructions || '').trim();
-        const hasRules = Boolean(acts.length || instr);
+        const complexity = (pc.complexity || '').trim();
+        const hasRules = Boolean(acts.length || instr || complexity);
         const tbtn = listEl.querySelector('.gs-tasks-btn[data-gs-tasks-prov="' + pc.id + '"]');
         if (tbtn) {{
-          tbtn.textContent = acts.length ? ('Tasks (' + acts.length + ')') : (instr ? 'Tasks ·' : 'Tasks');
+          tbtn.textContent = acts.length ? ('Tasks (' + acts.length + ')') : (instr || complexity ? 'Tasks ·' : 'Tasks');
           tbtn.classList.toggle('active', hasRules);
         }}
         const rEl = listEl.querySelector('.gs-prov-rules[data-gs-rules-prov="' + pc.id + '"]');
         if (rEl) {{
           let rhtml = '';
           acts.forEach(function(a) {{ rhtml += '<span class="gs-act-chip">' + esc(a) + '</span>'; }});
+          if (complexity) {{
+            const complexityLabel = ((gs.complexity_levels || []).find(function(level) {{ return level.id === complexity; }}) || {{ label: complexity }}).label;
+            rhtml += '<span class="gs-cplx-chip">Complexity: ' + esc(complexityLabel) + '</span>';
+          }}
           if (instr) {{
             const shortI = instr.length <= 90 ? instr : (instr.slice(0, 87) + '...');
             rhtml += '<span class="gs-rule-note" title="' + esc(instr) + '">&ldquo;' + esc(shortI) + '&rdquo;</span>';
@@ -3770,7 +4377,8 @@ def render_html(snap, auto_refresh=True):
       subEl.textContent = 'Specify which activities and free-text instructions apply when delegating to ' + pc.label;
       let html = '<form id="smk-pr-form" class="t-form">';
       html += '<div class="t-field"><div class="gs-act-bar"><label>Activities (leave empty = any task)</label>'
-        + '<span class="gs-act-links"><button type="button" id="smk-pr-all">Select all</button>'
+        + '<span class="gs-act-links"><button type="button" id="smk-pr-default">Use default</button>'
+        + '<button type="button" id="smk-pr-all">Select all</button>'
         + '<button type="button" id="smk-pr-none">Clear</button></span></div>'
         + '<div class="gs-act-grid" id="smk-pr-acts">';
       allActs.forEach(function(act) {{
@@ -3781,6 +4389,11 @@ def render_html(snap, auto_refresh=True):
       html += '</div>';
       html += '<div class="gs-act-add"><input id="smk-pr-custom" type="text" class="t-input" maxlength="80" placeholder="Add custom activity (e.g. code review, sql tuning)...">'
         + '<button type="button" id="smk-pr-add" class="reset-btn">+ Add</button></div></div>';
+      html += '<div class="t-field"><label for="smk-pt-complexity">Task Complexity Level</label><select id="smk-pt-complexity" class="t-select"><option value="">(not set)</option>';
+      (gs.complexity_levels || []).forEach(function(level) {{
+        html += '<option value="' + esc(level.id) + '"' + (pc.complexity === level.id ? ' selected' : '') + '>' + esc(level.label) + '</option>';
+      }});
+      html += '</select></div>';
       html += '<div class="t-field"><label for="smk-pr-instr">Free-text instructions for ' + esc(pc.label) + '</label>'
         + '<textarea id="smk-pr-instr" class="t-textarea" rows="3" maxlength="2000" placeholder="e.g. Use for backend coding, refactoring, and writing tests; avoid UI/image tasks.">' + esc(pc.instructions || '') + '</textarea></div>';
       html += '<div class="q-actions"><button type="submit" id="smk-pr-save" class="btn-primary">Save Rules</button>'
@@ -3792,8 +4405,10 @@ def render_html(snap, auto_refresh=True):
       const customInp = document.getElementById('smk-pr-custom');
       const addBtn = document.getElementById('smk-pr-add');
       const instrEl = document.getElementById('smk-pr-instr');
+      const complexityEl = document.getElementById('smk-pt-complexity');
       const allBtn = document.getElementById('smk-pr-all');
       const noneBtn = document.getElementById('smk-pr-none');
+      const dfltBtn = document.getElementById('smk-pr-default');
       const clearBtn = document.getElementById('smk-pr-clear');
       const stEl = document.getElementById('smk-pr-status');
       function bindOpt(lbl) {{
@@ -3833,6 +4448,22 @@ def render_html(snap, auto_refresh=True):
       if (customInp) customInp.addEventListener('keydown', function(ev) {{
         if (ev.key === 'Enter') {{ ev.preventDefault(); addCustomActivity(); }}
       }});
+      if (dfltBtn) dfltBtn.addEventListener('click', function() {{
+        const dflts = (data.general_settings && data.general_settings.default_provider_rules) || {{}};
+        const d = dflts[pid];
+        if (!d || !gridEl) return;
+        const dSet = new Set(d.activities || []);
+        gridEl.querySelectorAll('.gs-act-opt').forEach(function(lbl) {{
+          const cb = lbl.querySelector('input[type="checkbox"]');
+          if (cb) {{
+            const on = dSet.has(cb.value);
+            cb.checked = on;
+            lbl.classList.toggle('checked', on);
+          }}
+        }});
+        if (instrEl && d.instructions) instrEl.value = d.instructions;
+        if (complexityEl) complexityEl.value = d.complexity || '';
+      }});
       if (allBtn) allBtn.addEventListener('click', function() {{
         if (!gridEl) return;
         gridEl.querySelectorAll('.gs-act-opt').forEach(function(lbl) {{
@@ -3866,10 +4497,11 @@ def render_html(snap, auto_refresh=True):
           ? Array.from(gridEl.querySelectorAll('input[type="checkbox"]:checked')).map(function(cb) {{ return cb.value; }})
           : [];
         const instr = instrEl ? instrEl.value.trim() : '';
-        submitRules({{ activities: acts, instructions: instr }});
+        submitRules({{ activities: acts, instructions: instr, complexity: complexityEl ? complexityEl.value : '' }});
       }});
       if (clearBtn) clearBtn.addEventListener('click', function() {{
-        submitRules(null);
+        if (complexityEl) complexityEl.value = '';
+        submitRules({{ activities: [], instructions: '', complexity: '' }});
       }});
       modalOpen = true;
       modal.classList.add('open');
@@ -3946,9 +4578,20 @@ def render_html(snap, auto_refresh=True):
           if (statusEl) {{ statusEl.className = 'q-status err'; statusEl.textContent = 'Select at least one provider.'; }}
           return;
         }}
-        saveGeneralSettings({{ enabled_providers: checked, follow_master_only: false }});
+        const payload = {{ enabled_providers: checked, follow_master_only: false }};
+        const pc = catalogById[cb.dataset.gsProv];
+        if (cb.checked && pc && !pc.is_master && !(pc.activities || []).length && !(pc.instructions || '').trim() && !(pc.complexity || '').trim()) {{
+          payload.apply_default_rules = [cb.dataset.gsProv];
+        }}
+        saveGeneralSettings(payload);
       }});
     }});
+    const defaultsGsBtn = document.getElementById('smk-gs-defaults');
+    if (defaultsGsBtn) {{
+      defaultsGsBtn.addEventListener('click', function() {{
+        saveGeneralSettings({{ apply_default_rules: true }});
+      }});
+    }}
     document.querySelectorAll('.gs-tasks-btn[data-gs-tasks-prov]').forEach(function(btn) {{
       btn.addEventListener('click', function(ev) {{
         ev.preventDefault();
@@ -4051,7 +4694,7 @@ def _answer_question(qid, answer):
 	return True, (proc.stdout or f"Q{n} answered").strip()
 
 
-def _add_task(title, description="", importance="medium", est="", category=""):
+def _add_task(title, description="", importance="medium", est="", category="", provider="", model=""):
 	"""Add a new task via master.py (t-reg / t-add) and post it to the master inbox for triage & decision."""
 	clean_title = re.sub(r"\s+", " ", str(title or "")).strip()
 	if not clean_title:
@@ -4072,10 +4715,29 @@ def _add_task(title, description="", importance="medium", est="", category=""):
 	clean_est = re.sub(r"\s+", "", str(est or "").strip())
 	if len(clean_est) > 30 or clean_est.startswith("-"):
 		return False, {"error": "invalid estimate"}
+	clean_prov = str(provider or "").strip().lower()
+	if clean_prov and clean_prov not in P.PROVIDERS:
+		return False, {"error": f"unknown provider: {clean_prov}"}
+	clean_model = re.sub(r"\s+", " ", str(model or "")).strip()
+	if len(clean_model) > 80:
+		return False, {"error": "model override exceeds 80 chars"}
+	if clean_model and not clean_prov:
+		clean_prov = _infer_provider_from_model(clean_model)
+	if clean_prov in getattr(P, "LOCAL_PROVIDERS", ("ollama",)) and hasattr(P, "detect_ollama_models"):
+		installed_local = P.detect_ollama_models()
+		if clean_model:
+			if not P.ollama_model_installed(clean_model, installed_local):
+				return False, {"error": f"local model '{clean_model}' is not installed in {clean_prov}"}
+		elif not installed_local:
+			return False, {"error": f"no local models are installed in {clean_prov}"}
 
 	env, lock = _master_env()
 	master_py = os.path.join(KIT_DIR, "master.py")
-	triage_note = "Submitted via dashboard — awaiting master triage"
+	ov_parts = [x for x in (clean_prov, clean_model) if x]
+	triage_note = (
+		f"Submitted via dashboard (override: {' / '.join(ov_parts)}) — awaiting master triage"
+		if ov_parts else "Submitted via dashboard — awaiting master triage"
+	)
 
 	if TP is not None and clean_est:
 		cmd = [
@@ -4113,6 +4775,12 @@ def _add_task(title, description="", importance="medium", est="", category=""):
 	m_tid = re.search(r"\bT(\d+)\b", out)
 	tid = int(m_tid.group(1)) if m_tid else None
 
+	if tid is not None and (clean_prov or clean_model):
+		try:
+			_save_task_model_override(tid, clean_prov, clean_model)
+		except Exception:
+			pass
+
 	# When task_progress plugin is installed and user did not pass --est, still record importance & triage note
 	if TP is not None and not clean_est and tid is not None:
 		try:
@@ -4135,6 +4803,10 @@ def _add_task(title, description="", importance="medium", est="", category=""):
 		meta_bits.append(f"category={clean_cat}")
 	if clean_est:
 		meta_bits.append(f"est={clean_est}")
+	if clean_prov:
+		meta_bits.append(f"provider_override={clean_prov}")
+	if clean_model:
+		meta_bits.append(f"model_override={clean_model}")
 	desc_snip = re.sub(r"\s+", " ", clean_desc).strip()
 	if len(desc_snip) > 220:
 		desc_snip = desc_snip[:217] + "..."
@@ -4167,8 +4839,43 @@ def _add_task(title, description="", importance="medium", est="", category=""):
 		"task_id": tid,
 		"inbox_post": post_num,
 		"master": master_name,
+		"provider_override": clean_prov,
+		"model_override": clean_model,
 		"message": msg,
 	}
+
+
+def _task_model_overrides_path():
+	return os.path.join(M.STATE, "task-overrides.json")
+
+
+def _load_task_model_overrides():
+	try:
+		with open(_task_model_overrides_path(), encoding="utf-8") as f:
+			d = json.load(f)
+		return d if isinstance(d, dict) else {}
+	except Exception:
+		return {}
+
+
+def _save_task_model_override(tid, provider="", model=""):
+	path = _task_model_overrides_path()
+	os.makedirs(os.path.dirname(path), exist_ok=True)
+	data = _load_task_model_overrides()
+	if provider or model:
+		data[str(tid)] = {
+			"provider": str(provider or "").strip().lower(),
+			"model": str(model or "").strip(),
+			"updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+		}
+	else:
+		data.pop(str(tid), None)
+	tmp = f"{path}.tmp.{os.getpid()}"
+	with open(tmp, "w", encoding="utf-8") as f:
+		json.dump(data, f, indent=2)
+		f.flush()
+		os.fsync(f.fileno())
+	os.replace(tmp, path)
 
 
 def _task_priority_overrides_path():
@@ -4322,9 +5029,15 @@ def _start_task(tid):
 		if TP is None:
 			return False, {"error": f"failed to update task status: {ex}"}
 
+	ov_bits = []
+	if task.get("override_provider"):
+		ov_bits.append(f"provider_override={task['override_provider']}")
+	if task.get("override_model"):
+		ov_bits.append(f"model_override={task['override_model']}")
+	meta_str = ", ".join([f"priority={imp}"] + ov_bits)
 	inbox_text = (
 		f"START TASK T{n} NOW (triggered from dashboard): {title} "
-		f"[priority={imp}] — marked in_progress; master please begin execution immediately."
+		f"[{meta_str}] — marked in_progress; master please begin execution immediately."
 	)
 	post_num = None
 	try:
@@ -4484,6 +5197,7 @@ def serve(port=8765):
 					quota_thresholds=data.get("quota_thresholds"),
 					provider_rules=data.get("provider_rules") if "provider_rules" in data else None,
 					delegation_instructions=data.get("delegation_instructions") if "delegation_instructions" in data else None,
+					apply_default_rules=data.get("apply_default_rules") if "apply_default_rules" in data else None,
 				)
 				if ok:
 					self._send_json(200, payload)
@@ -4545,6 +5259,8 @@ def serve(port=8765):
 				importance=data.get("importance") or "medium",
 				est=data.get("est") or "",
 				category=data.get("category") or "",
+				provider=data.get("provider") or "",
+				model=data.get("model") or "",
 			)
 			if ok:
 				self._send_json(200, payload)

@@ -121,6 +121,65 @@ PROVIDER_METADATA = {
 	},
 }
 
+LOCAL_PROVIDERS = ("ollama",)
+
+
+def _norm_local_model(name):
+	s = str(name or "").strip().lower()
+	if s.endswith(":latest"):
+		s = s[:-7]
+	return s
+
+
+def ollama_model_installed(model_name, installed_models):
+	"""Return True if MODEL_NAME matches any name in INSTALLED_MODELS (treating :latest as optional)."""
+	target = _norm_local_model(model_name)
+	if not target:
+		return False
+	for m in (installed_models or ()):
+		if _norm_local_model(m) == target:
+			return True
+	return False
+
+
+def detect_ollama_models(timeout=0.5):
+	"""Best-effort list of locally installed Ollama model names (empty list if Ollama is not running).
+
+	Honors SESSION_MASTER_OLLAMA_MODELS (comma-separated, empty string = none) for deterministic tests.
+	"""
+	env_override = os.environ.get("SESSION_MASTER_OLLAMA_MODELS")
+	if env_override is not None:
+		out = []
+		for part in env_override.split(","):
+			s = part.strip()
+			if s and s not in out:
+				out.append(s)
+		return out
+	host = (os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434").strip()
+	if not host.startswith(("http://", "https://")):
+		host = "http://" + host
+	url = host.rstrip("/") + "/api/tags"
+	try:
+		import urllib.request
+		req = urllib.request.Request(url, method="GET")
+		with urllib.request.urlopen(req, timeout=timeout) as resp:
+			if resp.status != 200:
+				return []
+			data = json.loads(resp.read().decode("utf-8", errors="replace"))
+		models = data.get("models") if isinstance(data, dict) else None
+		if not isinstance(models, list):
+			return []
+		out = []
+		for item in models:
+			if not isinstance(item, dict):
+				continue
+			nm = str(item.get("name") or item.get("model") or "").strip()
+			if nm and nm not in out:
+				out.append(nm)
+		return out
+	except Exception:
+		return []
+
 DEFAULT_MODEL_TIERS = {
 	"claude": {"top": "opus", "mid": "sonnet", "light": "haiku", "deep": "fable"},
 	"gemini": {"top": "pro", "mid": "flash", "light": "flash_lite", "deep": "pro-high"},

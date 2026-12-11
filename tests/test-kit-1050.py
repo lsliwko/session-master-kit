@@ -43,6 +43,10 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.env["CLAUDE_SESSION_PID"] = str(os.getpid())
 		self.env["MASTER_NO_STATS"] = "1"
 		self.env["MASTER_NO_CAFFEINE"] = "1"
+		self.env["GEMINI_HOME"] = os.path.join(self.tmp, "iso-gemini-home")
+		self.env["CLAUDE_CONFIG_DIR"] = os.path.join(self.tmp, "iso-claude-home")
+		self.env["CODEX_HOME"] = os.path.join(self.tmp, "iso-codex-home")
+		self.env["AGY_BIN"] = "none"
 
 	def tearDown(self):
 		shutil.rmtree(self.tmp, ignore_errors=True)
@@ -207,6 +211,24 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("data-kind='task'", body)
 		self.assertIn("openTask(", body)
 		self.assertIn("openQuestion(", body)
+
+	def test_dashboard_details_state_persists_across_refreshes(self):
+		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
+		added = self.run_kit("master.py", "t-add", "--title", "Completed task", "A task to appear in Recently Completed")
+		self.assertEqual(added.returncode, 0, added.stderr)
+		done = self.run_kit("master.py", "t-done", "1", "Finished")
+		self.assertEqual(done.returncode, 0, done.stderr)
+		html_file = os.path.join(self.tmp, "details.html")
+		r = self.run_kit("master.py", "dashboard", "--html", html_file)
+		self.assertEqual(r.returncode, 0, r.stderr)
+		with open(html_file, encoding="utf-8") as f:
+			body = f.read()
+		self.assertIn("data-details-id='tasks-recent'", body)
+		self.assertIn("const DETAILS_STATE_KEY = 'smk_details_v1'", body)
+		self.assertIn("details.addEventListener('toggle'", body)
+		self.assertIn("localStorage.setItem(DETAILS_STATE_KEY", body)
+		self.assertIn("localStorage.getItem(DETAILS_STATE_KEY", body)
+		self.assertIn("savedDetails[recentDetails.dataset.detailsId]", body)
 
 	def test_task_progress_plugin_and_clickable_question_details(self):
 		# Install bundled task_progress plugin into the temp project
@@ -1048,7 +1070,11 @@ class TestV1050Enhancements(unittest.TestCase):
 			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
 				html_page = resp.read().decode("utf-8")
 				self.assertIn("Session Master Kit", html_page)
-				self.assertIn('data-panel-id="used-quotas"', html_page)
+				self.assertIn('data-panel-id="general-settings"', html_page)
+				self.assertIn("Providers Settings", html_page)
+				self.assertNotIn('data-panel-id="used-quotas"', html_page)
+				self.assertNotIn('data-panel-id="providers"', html_page)
+				self.assertIn("gs-by-prov-table", html_page)
 				self.assertIn("99% used", html_page)
 
 			code, body = post_json("/api/general-settings", {
@@ -1280,6 +1306,8 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertIn("compile/test runs", gs0["activities_catalog"])
 			self.assertIn("searching", gs0["activities_catalog"])
 			self.assertEqual(gs0["provider_rules"], {})
+			self.assertEqual({pid: gs0["default_provider_rules"][pid]["complexity"] for pid in ("ollama", "gpt", "claude")}, {"ollama": "very_low", "gpt": "high", "claude": "very_high"})
+			self.assertEqual(gs0["complexity_levels"][0], {"id": "very_low", "label": "Very Low"})
 			self.assertEqual(gs0["delegation_instructions"], "")
 
 			def _post_gs(body):
@@ -1300,6 +1328,7 @@ class TestV1050Enhancements(unittest.TestCase):
 					"gpt": {
 						"activities": ["editing", "compile/test runs", "code review"],
 						"instructions": "Use for backend coding and unit tests.",
+						"complexity": "Very Low",
 					},
 					"gemini": {
 						"activities": ["reading docs", "image work"],
@@ -1313,6 +1342,7 @@ class TestV1050Enhancements(unittest.TestCase):
 			gs1 = res["general_settings"]
 			self.assertEqual(gs1["provider_rules"]["gpt"]["activities"], ["editing", "compile/test runs", "code review"])
 			self.assertEqual(gs1["provider_rules"]["gpt"]["instructions"], "Use for backend coding and unit tests.")
+			self.assertEqual(gs1["provider_rules"]["gpt"]["complexity"], "very_low")
 			self.assertIn("code review", gs1["activities_catalog"])
 			self.assertEqual(gs1["delegation_instructions"], "Prefer light models for quick lookups.")
 
@@ -1323,18 +1353,21 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertIn("Tasks (3)", page)
 			self.assertIn("compile/test runs", page)
 			self.assertIn("Use for backend coding and unit tests.", page)
+			self.assertIn("gs-cplx-chip", page)
+			self.assertIn("Complexity: Very Low", page)
+			self.assertIn('id="smk-pt-complexity"', page)
 			self.assertIn("Prefer light models for quick lookups.", page)
 
 			# Partial update for gemini preserves gpt rules untouched
 			st2, res2 = _post_gs({
 				"provider_rules": {
-					"gemini": {"activities": ["web"], "instructions": ""},
+					"gemini": {"activities": ["web"], "instructions": "", "complexity": ""},
 				},
 			})
 			self.assertEqual(st2, 200)
 			gs2 = res2["general_settings"]
 			self.assertEqual(gs2["provider_rules"]["gpt"]["activities"], ["editing", "compile/test runs", "code review"])
-			self.assertEqual(gs2["provider_rules"]["gemini"], {"activities": ["web"], "instructions": ""})
+			self.assertEqual(gs2["provider_rules"]["gemini"], {"activities": ["web"], "instructions": "", "complexity": ""})
 
 			# main-context-hook surfaces PROVIDER POLICY + cli hint + PROVIDER ROUTING + DELEGATION INSTRUCTIONS
 			hook_in = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "s-route"})
@@ -1346,7 +1379,7 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertIn("PROVIDER POLICY (multi-provider enabled)", r_hook.stdout)
 			self.assertIn("codex exec", r_hook.stdout)
 			self.assertIn("PROVIDER ROUTING:", r_hook.stdout)
-			self.assertIn("gpt -> activities: editing, compile/test runs, code review; instructions: Use for backend coding and unit tests.", r_hook.stdout)
+			self.assertIn("gpt -> activities: editing, compile/test runs, code review; instructions: Use for backend coding and unit tests.; complexity: very low", r_hook.stdout)
 			self.assertIn("gemini -> activities: web", r_hook.stdout)
 			self.assertIn("DELEGATION INSTRUCTIONS: Prefer light models for quick lookups.", r_hook.stdout)
 
@@ -1366,6 +1399,14 @@ class TestV1050Enhancements(unittest.TestCase):
 			with self.assertRaises(urllib.error.HTTPError) as herr:
 				urllib.request.urlopen(bad_req, timeout=5)
 			self.assertEqual(herr.exception.code, 400)
+			bad_complexity_req = urllib.request.Request(
+				f"http://127.0.0.1:{port}/api/general-settings",
+				data=json.dumps({"provider_rules": {"gpt": {"complexity": "extreme"}}}).encode("utf-8"),
+				headers={"Content-Type": "application/json"}, method="POST",
+			)
+			with self.assertRaises(urllib.error.HTTPError) as herr:
+				urllib.request.urlopen(bad_complexity_req, timeout=5)
+			self.assertEqual(herr.exception.code, 400)
 
 			# Reset to master-only + clear delegation instructions -> no PROVIDER POLICY / ROUTING / DELEGATION INSTRUCTIONS
 			st4, _ = _post_gs({"follow_master_only": True, "delegation_instructions": ""})
@@ -1378,6 +1419,518 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertNotIn("PROVIDER POLICY", r_hook2.stdout)
 			self.assertNotIn("PROVIDER ROUTING", r_hook2.stdout)
 			self.assertNotIn("DELEGATION INSTRUCTIONS", r_hook2.stdout)
+		finally:
+			srv.terminate()
+			try:
+				srv.wait(timeout=5)
+			except Exception:
+				srv.kill()
+
+	def test_dashboard_tasks_show_completed_model_and_tokens(self):
+		"""Completed and open tasks surface completing model name & used tokens (ledger exact + session-stats fallback)."""
+		self.assertEqual(self.run_kit("master.py", "claim", "master-a1b2c3d4").returncode, 0)
+		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
+		stats_path = os.path.join(self.state, "session-stats.jsonl")
+		with open(stats_path, "w", encoding="utf-8") as sf:
+			sf.write(json.dumps({
+				"file": "/tmp/master-sess.jsonl",
+				"session": "a1b2c3d4-1111-2222-3333-444455556666",
+				"kind": "session",
+				"provider": "gemini",
+				"model": "gemini-4-neon-high",
+				"start": "2026-12-11T18:00",
+				"duration_s": 120,
+				"input": 200000,
+				"cache_read": 800000,
+				"cache_creation": 0,
+				"output": 25000,
+				"fresh": 200000,
+				"total_in": 1000000,
+			}) + "\n")
+
+		# T1: explicit sub-agent tokens & model recorded via agent-done --task 1
+		self.assertEqual(self.run_kit("master.py", "t-add", "--title", "Refactor queue", "Update queue").returncode, 0)
+		r_ad = self.run_kit("master.py", "agent-done", "coder-gpt", "--tokens", "120000", "--model", "gpt-5", "--kind", "code", "--task", "1")
+		self.assertEqual(r_ad.returncode, 0, r_ad.stderr)
+		self.assertEqual(self.run_kit("master.py", "t-done", "1", "Refactored queue").returncode, 0)
+
+		# T2: completed directly by master session (no explicit t-tokens; falls back to matched session-stats)
+		self.assertEqual(self.run_kit("master.py", "t-add", "--title", "Add docs", "Document queue").returncode, 0)
+		self.assertEqual(self.run_kit("master.py", "t-done", "2", "Documented queue").returncode, 0)
+
+		# Verify t-done stamped model & provider onto ledger done events
+		with open(os.path.join(self.proj, "docs", "ledger.jsonl"), encoding="utf-8") as lf:
+			done_evs = [json.loads(line) for line in lf if line.strip()]
+		done_by_id = {ev["id"]: ev for ev in done_evs if ev.get("kind") == "t" and ev.get("event") == "done"}
+		self.assertEqual(done_by_id[2].get("model"), "gemini-4-neon-high")
+		self.assertEqual(done_by_id[2].get("provider"), "gemini")
+
+		# Snapshot JSON exposes model + tokens for both T1 (ledger exact) and T2 (session-share)
+		r_js = subprocess.run(
+			[sys.executable, "-I", os.path.join(self.kit, "dashboard.py"), "--json"],
+			cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=15,
+		)
+		self.assertEqual(r_js.returncode, 0, r_js.stderr + r_js.stdout)
+		snap = json.loads(r_js.stdout)
+		done_map = {t["id"]: t for t in snap["recent_done_tasks"]}
+
+		t1 = done_map[1]
+		self.assertEqual(t1["tokens_source"], "ledger")
+		self.assertEqual(t1["tokens_total"], 120000)
+		self.assertIn("gpt-5", t1["tokens_models"])
+		self.assertEqual(t1["completed_model"], "gpt-5")
+		self.assertEqual(t1["completed_provider"], "gpt")
+
+		t2 = done_map[2]
+		self.assertEqual(t2["completed_model"], "gemini-4-neon-high")
+		self.assertEqual(t2["completed_provider"], "gemini")
+		self.assertEqual(t2["tokens_source"], "session-share")
+		self.assertEqual(t2["tokens_session_tasks"], 2)
+		self.assertEqual(t2["tokens_total"], (1000000 + 25000) // 2)
+		self.assertEqual(t2["tokens_fresh"], 100000)
+		self.assertGreater(t2["tokens_est_usd"], 0.0)
+
+		# Rendered HTML includes model pill & token chips
+		html_out = os.path.join(self.tmp, "dash-tasks.html")
+		r_html = subprocess.run(
+			[sys.executable, "-I", os.path.join(self.kit, "dashboard.py"), "--once", "--html", html_out],
+			cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=15,
+		)
+		self.assertEqual(r_html.returncode, 0, r_html.stderr + r_html.stdout)
+		with open(html_out, encoding="utf-8") as hf:
+			page = hf.read()
+		self.assertIn("pill-model", page)
+		self.assertIn("gemini-4-neon-high", page)
+		self.assertIn("120k tok", page)
+		self.assertIn("~512k tok", page)
+
+	def test_new_task_provider_model_override_and_default_provider_rules(self):
+		"""New Task dialog/API accepts optional provider/model override; General Settings applies sensible default provider rules."""
+		import socket, urllib.request, urllib.error
+		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
+		self.assertEqual(self.run_kit("master.py", "claim", "master-ov").returncode, 0)
+
+		sock = socket.socket()
+		sock.bind(("127.0.0.1", 0))
+		port = sock.getsockname()[1]
+		sock.close()
+
+		srv = subprocess.Popen(
+			[sys.executable, "-I", os.path.join(self.kit, "dashboard.py"), "--port", str(port)],
+			cwd=self.proj, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+		)
+		try:
+			for _ in range(40):
+				try:
+					with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=2) as resp:
+						if resp.status == 200:
+							break
+				except Exception:
+					time.sleep(0.1)
+
+			def _post(path, body):
+				req = urllib.request.Request(
+					f"http://127.0.0.1:{port}{path}",
+					data=json.dumps(body).encode("utf-8"),
+					headers={"Content-Type": "application/json"},
+					method="POST",
+				)
+				with urllib.request.urlopen(req, timeout=5) as resp:
+					return resp.status, json.loads(resp.read().decode("utf-8"))
+
+			# 1. Sensible default rules via apply_default_rules
+			st, gs_res = _post("/api/general-settings", {
+				"enabled_providers": ["claude", "gpt", "ollama"],
+				"follow_master_only": False,
+				"apply_default_rules": True,
+			})
+			self.assertEqual(st, 200)
+			rules = gs_res["general_settings"]["provider_rules"]
+			self.assertIn("gpt", rules)
+			self.assertIn("ollama", rules)
+			self.assertIn("editing", rules["gpt"]["activities"])
+			self.assertIn("searching", rules["ollama"]["activities"])
+			self.assertTrue(rules["gpt"]["instructions"])
+			self.assertTrue(rules["ollama"]["instructions"])
+			self.assertEqual(rules["gpt"]["complexity"], "high")
+			self.assertEqual(rules["ollama"]["complexity"], "very_low")
+
+			# Custom rule preserved when apply_default_rules is passed as a list for another provider
+			st_c, _ = _post("/api/general-settings", {
+				"provider_rules": {"gpt": {"activities": ["compile/test runs"], "instructions": "Custom GPT rule"}},
+			})
+			self.assertEqual(st_c, 200)
+			st_l, gs_l = _post("/api/general-settings", {
+				"enabled_providers": ["claude", "gpt", "ollama", "gemini"],
+				"follow_master_only": False,
+				"apply_default_rules": ["gpt", "gemini"],
+			})
+			self.assertEqual(st_l, 200)
+			self.assertEqual(gs_l["general_settings"]["provider_rules"]["gpt"]["instructions"], "Custom GPT rule")
+			self.assertIn("gemini", gs_l["general_settings"]["provider_rules"])
+
+			# 2. Submit task with explicit provider & model override
+			st_t, t_res = _post("/api/t-add", {
+				"title": "Write Kafka retry test",
+				"description": "Cover DLQ behavior",
+				"importance": "high",
+				"provider": "gpt",
+				"model": "gpt-5",
+			})
+			self.assertEqual(st_t, 200)
+			self.assertEqual(t_res["provider_override"], "gpt")
+			self.assertEqual(t_res["model_override"], "gpt-5")
+
+			# Invalid provider rejected with 400
+			bad_req = urllib.request.Request(
+				f"http://127.0.0.1:{port}/api/t-add",
+				data=json.dumps({"title": "Bad prov", "provider": "nonexistent"}).encode("utf-8"),
+				headers={"Content-Type": "application/json"},
+				method="POST",
+			)
+			with self.assertRaises(urllib.error.HTTPError) as herr:
+				urllib.request.urlopen(bad_req, timeout=5)
+			self.assertEqual(herr.exception.code, 400)
+
+			# Snapshot & HTML expose override pill and New Task dropdown controls
+			with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=5) as resp:
+				snap = json.loads(resp.read().decode("utf-8"))
+			t1 = [t for t in snap["tasks_detail"] if t["id"] == 1][0]
+			self.assertEqual(t1["override_provider"], "gpt")
+			self.assertEqual(t1["override_model"], "gpt-5")
+
+			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+				page = resp.read().decode("utf-8")
+			self.assertIn("Override: gpt / gpt-5", page)
+			self.assertIn("smk-t-prov", page)
+			self.assertIn("smk-t-model", page)
+			self.assertIn("smk-gs-defaults", page)
+
+			# Starting the task includes override in master inbox message
+			st_s, _ = _post("/api/t-start", {"id": 1})
+			self.assertEqual(st_s, 200)
+			inbox_r = self.run_kit("master.py", "inbox")
+			self.assertIn("provider_override=gpt", inbox_r.stdout)
+			self.assertIn("model_override=gpt-5", inbox_r.stdout)
+		finally:
+			srv.terminate()
+			try:
+				srv.wait(timeout=5)
+			except Exception:
+				srv.kill()
+
+	def test_local_ollama_unavailable_models_grayed_out_and_blocked(self):
+		"""Unavailable local Ollama models are grayed out in merged General Settings, excluded from hook, and blocked on t-add."""
+		import socket, urllib.request, urllib.error
+		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
+		self.assertEqual(self.run_kit("master.py", "claim", "master-loc").returncode, 0)
+
+		env_one = dict(self.env)
+		env_one["SESSION_MASTER_OLLAMA_MODELS"] = "qwen2.5-coder:7b"
+
+		sock = socket.socket()
+		sock.bind(("127.0.0.1", 0))
+		port = sock.getsockname()[1]
+		sock.close()
+
+		srv = subprocess.Popen(
+			[sys.executable, "-I", os.path.join(self.kit, "dashboard.py"), "--port", str(port)],
+			cwd=self.proj, env=env_one, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+		)
+		try:
+			for _ in range(40):
+				try:
+					with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=2) as resp:
+						if resp.status == 200:
+							break
+				except Exception:
+					time.sleep(0.1)
+
+			def _post(path, body):
+				req = urllib.request.Request(
+					f"http://127.0.0.1:{port}{path}",
+					data=json.dumps(body).encode("utf-8"),
+					headers={"Content-Type": "application/json"},
+					method="POST",
+				)
+				with urllib.request.urlopen(req, timeout=5) as resp:
+					return resp.status, json.loads(resp.read().decode("utf-8"))
+
+			st, gs_res = _post("/api/general-settings", {
+				"enabled_providers": ["claude", "ollama"],
+				"follow_master_only": False,
+			})
+			self.assertEqual(st, 200)
+			oll = [c for c in gs_res["general_settings"]["providers_catalog"] if c["id"] == "ollama"][0]
+			self.assertTrue(oll["is_local"])
+			self.assertEqual(oll["available_models"], ["qwen2.5-coder:7b"])
+			by_name = {m["name"]: m["available"] for m in oll["models_detail"]}
+			self.assertTrue(by_name["qwen2.5-coder:7b"])
+			self.assertFalse(by_name["qwen2.5-coder:32b"])
+			self.assertFalse(by_name["qwen2.5-coder:14b"])
+
+			# Merged Providers Settings renders unavailable local models with .unavail class and embeds Usage by Provider
+			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+				page = resp.read().decode("utf-8")
+			self.assertIn("Providers Settings", page)
+			self.assertNotIn('data-panel-id="used-quotas"', page)
+			self.assertNotIn('data-panel-id="providers"', page)
+			self.assertIn("gs-by-prov-table", page)
+			self.assertIn("gs-model-tag unavail", page)
+			self.assertIn("qwen2.5-coder:32b", page)
+
+			# Hook advertises ONLY installed qwen2.5-coder:7b, never 32b/14b
+			hook_in = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "s-loc"})
+			r_h1 = subprocess.run(
+				[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
+				input=hook_in, cwd=self.proj, env=env_one, capture_output=True, text=True, timeout=10,
+			)
+			self.assertEqual(r_h1.returncode, 0, r_h1.stderr)
+			self.assertIn("qwen2.5-coder:7b", r_h1.stdout)
+			self.assertNotIn("qwen2.5-coder:32b", r_h1.stdout)
+			self.assertNotIn("qwen2.5-coder:14b", r_h1.stdout)
+
+			# New task accepts installed local model, rejects unpulled local model
+			st_ok, _ = _post("/api/t-add", {"title": "Local check", "provider": "ollama", "model": "qwen2.5-coder:7b"})
+			self.assertEqual(st_ok, 200)
+			bad_req = urllib.request.Request(
+				f"http://127.0.0.1:{port}/api/t-add",
+				data=json.dumps({"title": "Too big", "provider": "ollama", "model": "qwen2.5-coder:32b"}).encode("utf-8"),
+				headers={"Content-Type": "application/json"},
+				method="POST",
+			)
+			with self.assertRaises(urllib.error.HTTPError) as herr:
+				urllib.request.urlopen(bad_req, timeout=5)
+			self.assertEqual(herr.exception.code, 400)
+
+			# When zero local models are installed, hook omits ollama from usable policy & emits LOCAL MODELS UNAVAILABLE
+			env_zero = dict(self.env)
+			env_zero["SESSION_MASTER_OLLAMA_MODELS"] = ""
+			r_h0 = subprocess.run(
+				[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
+				input=hook_in, cwd=self.proj, env=env_zero, capture_output=True, text=True, timeout=10,
+			)
+			self.assertEqual(r_h0.returncode, 0, r_h0.stderr)
+			self.assertIn("LOCAL MODELS UNAVAILABLE: ollama", r_h0.stdout)
+			self.assertNotIn("cli: `ollama run`", r_h0.stdout)
+		finally:
+			srv.terminate()
+			try:
+				srv.wait(timeout=5)
+			except Exception:
+				srv.kill()
+
+	def test_gemini_agy_usage_and_claude_seven_day_telemetry(self):
+		"""Gemini uses `agy usage --json` (cached) and Claude reads 7d rate_limit_info + resetsAt."""
+		import datetime
+		now_ts = time.time()
+
+		# 1. Mock `agy` CLI script returning realistic Gemini weekly (4.9%) + 5h (18.6%) quota JSON
+		mock_dir = os.path.join(self.tmp, "mock-agy")
+		os.makedirs(mock_dir, exist_ok=True)
+		counter_file = os.path.join(mock_dir, "calls.txt")
+		mock_agy = os.path.join(mock_dir, "agy")
+		future_wk = datetime.datetime.fromtimestamp(now_ts + 5 * 86400, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+		future_5h = datetime.datetime.fromtimestamp(now_ts + 7200, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+		payload = {
+			"status": "SUCCESS",
+			"command": {
+				"name": "usage",
+				"data": {
+					"groups": [
+						{
+							"name": "Gemini Models",
+							"buckets": [
+								{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.04907, "reset_time": future_wk},
+								{"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.1858, "reset_time": future_5h},
+							],
+						},
+						{
+							"name": "Claude and GPT models",
+							"buckets": [
+								{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0},
+							],
+						},
+					],
+				},
+			},
+		}
+		with open(mock_agy, "w", encoding="utf-8") as af:
+			af.write(
+				"#!/bin/sh\n"
+				f"echo x >> '{counter_file}'\n"
+				f"cat <<'EOF'\n{json.dumps(payload)}\nEOF\n"
+			)
+		os.chmod(mock_agy, 0o755)
+
+		# 2. Fake Claude transcript from 6 hours ago (>1h!) with seven_day rate_limit_info & future resetsAt
+		claude_home = os.path.join(self.tmp, "claude-7d")
+		proj_dir = os.path.join(claude_home, "projects", "-tmp-proj")
+		os.makedirs(proj_dir, exist_ok=True)
+		tr_file = os.path.join(proj_dir, "sess-1.jsonl")
+		err_iso = datetime.datetime.fromtimestamp(now_ts - 6 * 3600, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+		reset_ep = int(now_ts + 2 * 86400)
+		with open(tr_file, "w", encoding="utf-8") as tf:
+			tf.write(json.dumps({
+				"type": "assistant",
+				"timestamp": err_iso,
+				"isApiErrorMessage": True,
+				"error": "rate_limit",
+				"apiError": "usage_limit_reached",
+				"apiErrorParams": {
+					"rate_limit_info": {
+						"status": "rejected",
+						"resetsAt": reset_ep,
+						"rateLimitType": "seven_day",
+					},
+					"plan_limit_line": "You've hit your weekly limit · resets soon",
+				},
+				"message": {
+					"model": "<synthetic>",
+					"role": "assistant",
+					"usage": {"input_tokens": 0, "output_tokens": 0},
+					"content": [{"type": "text", "text": "You've hit your weekly limit · resets soon"}],
+				},
+			}) + "\n")
+		os.utime(tr_file, (now_ts - 6 * 3600, now_ts - 6 * 3600))
+
+		env_q = dict(self.env)
+		env_q["AGY_BIN"] = mock_agy
+		env_q["CLAUDE_CONFIG_DIR"] = claude_home
+
+		r1 = subprocess.run(
+			[sys.executable, "-I", os.path.join(self.kit, "provider_quota.py"), "status", "--json"],
+			cwd=self.proj, env=env_q, capture_output=True, text=True, timeout=10,
+		)
+		self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
+		st1 = json.loads(r1.stdout)
+
+		# Gemini reflects authoritative agy usage weekly (4.9% left / 95.1% used) + 5h (18.6% left)
+		gq = st1["gemini"]
+		self.assertEqual(gq["source"], "agy-usage")
+		self.assertEqual(gq["remaining_pct"], 4.9)
+		self.assertEqual(gq["window"], "weekly")
+		self.assertEqual(gq["status"], "exhausted")
+		self.assertEqual(len(gq["windows"]), 2)
+		self.assertTrue(gq["resets_at"])
+
+		# Claude reflects 100% used (0% remaining) even 6h later because resetsAt is still in future
+		cq = st1["claude"]
+		self.assertEqual(cq["source"], "claude-telemetry")
+		self.assertEqual(cq["remaining_pct"], 0.0)
+		self.assertEqual(cq["window"], "weekly")
+		self.assertEqual(cq["status"], "exhausted")
+		self.assertTrue(cq["resets_at"])
+		self.assertIn("weekly limit", cq["detail"])
+
+		# Second call uses agy disk cache (mock_agy still called only once); --refresh calls it again
+		r2 = subprocess.run(
+			[sys.executable, "-I", os.path.join(self.kit, "provider_quota.py"), "status", "--json"],
+			cwd=self.proj, env=env_q, capture_output=True, text=True, timeout=10,
+		)
+		self.assertEqual(r2.returncode, 0, r2.stderr)
+		with open(counter_file, encoding="utf-8") as cf:
+			self.assertEqual(len(cf.read().splitlines()), 1)
+
+		r3 = subprocess.run(
+			[sys.executable, "-I", os.path.join(self.kit, "provider_quota.py"), "status", "--refresh", "--json"],
+			cwd=self.proj, env=env_q, capture_output=True, text=True, timeout=10,
+		)
+		self.assertEqual(r3.returncode, 0, r3.stderr)
+		with open(counter_file, encoding="utf-8") as cf:
+			self.assertEqual(len(cf.read().splitlines()), 2)
+
+		# Newer successful non-synthetic Claude assistant turn clears the exhausted state
+		ok_iso = datetime.datetime.fromtimestamp(now_ts - 60, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+		with open(tr_file, "a", encoding="utf-8") as tf:
+			tf.write(json.dumps({
+				"type": "assistant",
+				"timestamp": ok_iso,
+				"message": {
+					"model": "claude-opus-5-5",
+					"role": "assistant",
+					"usage": {"input_tokens": 120, "output_tokens": 45},
+				},
+			}) + "\n")
+		r4 = subprocess.run(
+			[sys.executable, "-I", os.path.join(self.kit, "provider_quota.py"), "status", "--json"],
+			cwd=self.proj, env=env_q, capture_output=True, text=True, timeout=10,
+		)
+		self.assertEqual(r4.returncode, 0, r4.stderr)
+		cq2 = json.loads(r4.stdout)["claude"]
+		self.assertNotEqual(cq2["status"], "exhausted")
+		self.assertIsNone(cq2["remaining_pct"])
+
+	def test_quota_preference_ranking_deprioritizes_exhausted(self):
+		"""Providers/models with higher remaining quota are ranked first; low and exhausted are deprioritized."""
+		import socket, urllib.request
+		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
+		self.assertEqual(self.run_kit("master.py", "claim", "master-rank").returncode, 0)
+
+		# Record quotas: claude=40% (ok), gpt=85% (ok), gemini=12% (low), cursor=2% (exhausted)
+		for prov, pct in (("claude", "40"), ("gpt", "85"), ("gemini", "12"), ("cursor", "2")):
+			r = self.run_kit("provider_quota.py", "set", prov, "--remaining-pct", pct, "--window", "weekly")
+			self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+
+		# Configure enabled providers in intentionally reversed order with skip_exhausted=False so exhausted stays visible at the end
+		with open(os.path.join(self.state, "general-settings.json"), "w", encoding="utf-8") as gf:
+			json.dump({
+				"follow_master_only": False,
+				"enabled_providers": ["cursor", "gemini", "claude", "gpt", "ollama"],
+				"quota_thresholds": {"warn_below_pct": 20, "block_below_pct": 5, "skip_exhausted": False},
+			}, gf)
+
+		env_r = dict(self.env)
+		env_r["SESSION_MASTER_OLLAMA_MODELS"] = "qwen2.5-coder:7b"
+
+		# 1. check_delegation returns ranked_providers ordered: ollama(local/100) > gpt(85) > claude(40) > gemini(12 low) > cursor(2 exhausted)
+		r_chk = subprocess.run(
+			[sys.executable, "-I", os.path.join(self.kit, "provider_quota.py"), "check", "cursor", "--json"],
+			cwd=self.proj, env=env_r, capture_output=True, text=True, timeout=10,
+		)
+		self.assertEqual(r_chk.returncode, 0, r_chk.stderr + r_chk.stdout)
+		chk = json.loads(r_chk.stdout)
+		self.assertEqual(chk["ranked_providers"], ["ollama", "gpt", "claude", "gemini", "cursor"])
+		self.assertEqual(chk["alternatives"][:3], ["ollama", "gpt", "claude"])
+
+		# 2. main-context-hook emits PROVIDER POLICY ordered by remaining quota, with exhausted provider last
+		hook_in = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "master-rank"})
+		r_h = subprocess.run(
+			[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
+			input=hook_in, cwd=self.proj, env=env_r, capture_output=True, text=True, timeout=10,
+		)
+		self.assertEqual(r_h.returncode, 0, r_h.stderr)
+		out = r_h.stdout
+		self.assertIn("prefer providers/models with remaining quota", out)
+		pol_line = [ln for ln in out.splitlines() if "PROVIDER POLICY" in ln][0]
+		self.assertLess(pol_line.index("ollama ("), pol_line.index("gpt ("))
+		self.assertLess(pol_line.index("gpt ("), pol_line.index("claude ("))
+		self.assertLess(pol_line.index("claude ("), pol_line.index("gemini ("))
+		self.assertLess(pol_line.index("gemini ("), pol_line.index("cursor ("))
+		self.assertIn("2% left, exhausted", pol_line)
+
+		# 3. Dashboard providers_catalog orders enabled providers by remaining quota, deprioritizing exhausted cursor
+		sock = socket.socket()
+		sock.bind(("127.0.0.1", 0))
+		port = sock.getsockname()[1]
+		sock.close()
+		srv = subprocess.Popen(
+			[sys.executable, "-I", os.path.join(self.kit, "dashboard.py"), "--port", str(port)],
+			cwd=self.proj, env=env_r, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+		)
+		try:
+			snap = None
+			for _ in range(40):
+				try:
+					with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=2) as resp:
+						if resp.status == 200:
+							snap = json.loads(resp.read().decode("utf-8"))
+							break
+				except Exception:
+					time.sleep(0.1)
+			self.assertIsNotNone(snap)
+			enabled_order = [c["id"] for c in snap["general_settings"]["providers_catalog"] if c["enabled"]]
+			self.assertEqual(enabled_order, ["ollama", "gpt", "claude", "gemini", "cursor"])
 		finally:
 			srv.terminate()
 			try:
