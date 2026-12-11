@@ -741,14 +741,84 @@ def _codex_sessions_dir():
 	return d if os.path.isdir(d) else None
 
 
+_PROJ_MENTION_CACHE = {}
+_PROJ_MENTION_CACHE_FILE = None
+_PROJ_MENTION_CACHE_DIRTY = False
+
+
+def _project_mention_cache_path(project_dir):
+	sd = env_state_dir()
+	if sd and os.path.isdir(sd):
+		return os.path.join(sd, "session-project-cache.json")
+	local_sd = os.path.join(os.path.abspath(project_dir), "session-master-kit", ".state")
+	if os.path.isdir(local_sd):
+		return os.path.join(local_sd, "session-project-cache.json")
+	return None
+
+
+def _load_project_mention_cache(project_dir):
+	global _PROJ_MENTION_CACHE, _PROJ_MENTION_CACHE_FILE
+	cp = _project_mention_cache_path(project_dir)
+	if not cp or cp == _PROJ_MENTION_CACHE_FILE:
+		return
+	_PROJ_MENTION_CACHE_FILE = cp
+	try:
+		with open(cp, encoding="utf-8") as f:
+			d = json.load(f)
+		if isinstance(d, dict):
+			_PROJ_MENTION_CACHE = d
+	except Exception:
+		_PROJ_MENTION_CACHE = {}
+
+
+def _flush_project_mention_cache():
+	global _PROJ_MENTION_CACHE_DIRTY
+	if not _PROJ_MENTION_CACHE_DIRTY or not _PROJ_MENTION_CACHE_FILE:
+		return
+	try:
+		if len(_PROJ_MENTION_CACHE) > 500:
+			keys = list(_PROJ_MENTION_CACHE.keys())[-400:]
+			trimmed = {k: _PROJ_MENTION_CACHE[k] for k in keys}
+		else:
+			trimmed = _PROJ_MENTION_CACHE
+		tmp = f"{_PROJ_MENTION_CACHE_FILE}.tmp.{os.getpid()}"
+		with open(tmp, "w", encoding="utf-8") as f:
+			json.dump(trimmed, f)
+		os.replace(tmp, _PROJ_MENTION_CACHE_FILE)
+		_PROJ_MENTION_CACHE_DIRTY = False
+	except Exception:
+		pass
+
+
 def _file_mentions_project(path, project_dir, head_bytes=131072):
+	global _PROJ_MENTION_CACHE_DIRTY
+	norm_p = os.path.abspath(project_dir).rstrip("/\\")
+	_load_project_mention_cache(norm_p)
+	try:
+		st = os.stat(path)
+		sz = st.st_size
+		mt = int(st.st_mtime)
+	except OSError:
+		return False
+	ckey = f"{path}|{norm_p}|{head_bytes}"
+	ent = _PROJ_MENTION_CACHE.get(ckey)
+	if isinstance(ent, dict):
+		# Once file exceeds head_bytes, first head_bytes are immutable; otherwise validate size+mtime
+		if ent.get("match") is True:
+			return True
+		if sz >= head_bytes and int(ent.get("sz") or 0) >= head_bytes:
+			return False
+		if int(ent.get("sz") or -1) == sz and int(ent.get("mt") or -1) == mt:
+			return False
 	try:
 		with open(path, "rb") as f:
 			chunk = f.read(head_bytes).decode("utf-8", "replace")
 	except OSError:
 		return False
-	norm_p = os.path.abspath(project_dir).rstrip("/\\")
-	return norm_p in chunk or norm_p.replace("\\", "/") in chunk
+	matched = norm_p in chunk or norm_p.replace("\\", "/") in chunk
+	_PROJ_MENTION_CACHE[ckey] = {"match": matched, "sz": sz, "mt": mt}
+	_PROJ_MENTION_CACHE_DIRTY = True
+	return matched
 
 
 def _antigravity_subagent_ids(path):
@@ -862,6 +932,7 @@ def discover_sessions(project_dir, provider=None):
 					mt = 0
 				sessions.append({"provider": "gpt", "sid": sid, "main_path": p, "mtime": mt, "files": [(p, "session")]})
 
+	_flush_project_mention_cache()
 	sessions.sort(key=lambda s: s["mtime"], reverse=True)
 	return sessions
 
