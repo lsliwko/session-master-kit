@@ -309,6 +309,136 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertEqual(size_evs[0]["plus"], 2)
 		self.assertEqual(size_evs[0]["minus"], 1)
 
+	def test_antigravity_subagent_discovery_escaped_json(self):
+		brain = os.path.join(self.tmp, "brain")
+		p_dir = os.path.join(brain, "11111111-1111-1111-1111-111111111111", ".system_generated", "logs")
+		c_dir = os.path.join(brain, "22222222-2222-2222-2222-222222222222", ".system_generated", "logs")
+		os.makedirs(p_dir, exist_ok=True)
+		os.makedirs(c_dir, exist_ok=True)
+		p_path = os.path.join(p_dir, "transcript.jsonl")
+		c_path = os.path.join(c_dir, "transcript.jsonl")
+		with open(p_path, "w", encoding="utf-8") as f:
+			f.write(json.dumps({
+				"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-11T10:00:00Z",
+				"model": "gemini-4-neon-high", "input_tokens": 35000, "cache_read_tokens": 0, "output_tokens": 500,
+				"content": f"Working in {self.proj}",
+				"tool_calls": [
+					{"name": "read_file", "args": {"Path": os.path.join(self.proj, "Big.java"), "StartLine": 1, "EndLine": 100}},
+					{"name": "read_file", "args": {"Path": os.path.join(self.proj, "Big.java"), "StartLine": 101, "EndLine": 200}},
+				],
+			}) + "\n")
+			f.write(json.dumps({
+				"step_index": 2, "type": "GENERIC", "created_at": "2026-12-11T10:00:05Z",
+				"content": 'Created the following subagent:\n{\n  "conversationId":  "22222222-2222-2222-2222-222222222222"\n}',
+			}) + "\n")
+		with open(c_path, "w", encoding="utf-8") as f:
+			f.write(json.dumps({
+				"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-11T10:00:06Z",
+				"model": "gemini-4-neon-high", "input_tokens": 12000, "cache_read_tokens": 0, "output_tokens": 400,
+				"content": f"Subagent researching {self.proj}",
+			}) + "\n")
+		r_bf = self.run_kit("session-stats.py", "backfill", env_extra={"ANTIGRAVITY_BRAIN_DIR": brain})
+		self.assertEqual(r_bf.returncode, 0, r_bf.stderr)
+		self.assertIn("1 session(s), 1 agent(s)", r_bf.stdout)
+		with open(os.path.join(self.state, "session-stats.jsonl"), encoding="utf-8") as sf:
+			ledger_rows = [json.loads(l) for l in sf if l.strip()]
+		sess_rows = [r for r in ledger_rows if r["kind"] == "session"]
+		ag_rows = [r for r in ledger_rows if r["kind"].startswith("agent:")]
+		self.assertEqual(len(sess_rows), 1)
+		self.assertEqual(len(ag_rows), 1)
+		# Paginated reads (1-100, 101-200) must NOT count as re-reads, and 35k cold input counts as 1 spike
+		self.assertEqual(sess_rows[0]["reread"], {})
+		self.assertEqual(sess_rows[0]["cold_cache_spikes"], 1)
+		self.assertEqual(sess_rows[0]["cold_cache_tokens"], 35000)
+
+	def test_reread_paginated_antigravity_queue_and_idle_cold_cache(self):
+		target = os.path.join(self.proj, "Large.java")
+		with open(target, "w", encoding="utf-8") as f:
+			f.write("\n".join(f"// line {i}" for i in range(450)) + "\n")
+		# Paginated reads (different StartLine/EndLine) on Antigravity must NOT trip REREAD GUARD
+		for s, e in ((1, 100), (101, 200), (201, 300)):
+			pl = json.dumps({"conversationId": "agy-s1", "toolCall": {"name": "read_file", "args": {"Path": target, "StartLine": s, "EndLine": e}}})
+			r = self.run_kit("reread-guard-hook.py", inp=pl)
+			self.assertEqual(r.returncode, 0)
+		self.assertFalse(os.path.exists(os.path.join(self.state, "pending-nudges.json")))
+		# Whole-file read of >400 lines on Antigravity queues LARGE FILE TIP; PreInvocation flushes it
+		whole_pl = json.dumps({"conversationId": "agy-s1", "toolCall": {"name": "read_file", "args": {"Path": target}}})
+		r_whole = self.run_kit("reread-guard-hook.py", inp=whole_pl)
+		self.assertEqual(r_whole.returncode, 0)
+		self.assertEqual(r_whole.stdout.strip(), "{}")
+		# Also test idle cold-cache warning when transcript last turn is >10 min old at >=120k
+		tp = os.path.join(self.tmp, "agy-idle.jsonl")
+		with open(tp, "w", encoding="utf-8") as f:
+			f.write(json.dumps({
+				"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2020-01-01T00:00:00Z",
+				"model": "gemini-4-neon-high", "input_tokens": 5000, "cache_read_tokens": 135000, "output_tokens": 100,
+			}) + "\n")
+		pre_in = json.dumps({"conversationId": "agy-s1", "invocationNum": 0, "transcriptPath": tp})
+		r_pre = self.run_kit("main-context-hook.py", inp=pre_in)
+		self.assertEqual(r_pre.returncode, 0, r_pre.stderr)
+		out_pre = json.loads(r_pre.stdout)
+		msg_txt = out_pre["injectSteps"][0]["systemMessage"]["systemMessage"]
+		self.assertIn("COLD CACHE WARNING", msg_txt)
+		self.assertIn("LARGE FILE TIP", msg_txt)
+
+	def test_t_done_flags_help_plugin_api_post_hook_and_new_plugins(self):
+		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
+		plugins_dir = os.path.join(self.kit, "plugins")
+		os.makedirs(plugins_dir, exist_ok=True)
+		for pname in ("task_progress.py", "disk_space_guard.py", "cloud_guard.py"):
+			shutil.copy2(os.path.join(REPO_ROOT, "examples", "plugins", pname), os.path.join(plugins_dir, pname))
+		r_pc = self.run_kit("master.py", "plugins", "--check")
+		self.assertEqual(r_pc.returncode, 0, r_pc.stdout + r_pc.stderr)
+		# t-status emits t_status event -> task_progress transitions task to in_progress
+		self.assertEqual(self.run_kit("master.py", "t-add", "--title", "Build store", "implement store").returncode, 0)
+		self.assertEqual(self.run_kit("master.py", "t-status", "1", "doing: implementing client").returncode, 0)
+		tp_json = json.loads(self.run_kit("master.py", "t-progress", "--json").stdout)
+		self.assertEqual(tp_json[0]["state"], "in_progress")
+		# t-done rejects unknown flag
+		r_bad = self.run_kit("master.py", "t-done", "1", "--bogus", "nope")
+		self.assertNotEqual(r_bad.returncode, 0)
+		# t-done accepts --note cleanly without leaking '--note' into result text
+		r_ok = self.run_kit("master.py", "t-done", "1", "--note", "Implemented store cleanly")
+		self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+		with open(os.path.join(self.proj, "docs", "open-tasks.md"), encoding="utf-8") as tf:
+			tasks_md = tf.read()
+		self.assertIn("- Result: Implemented store cleanly", tasks_md)
+		self.assertNotIn("--note", tasks_md)
+		# Dashboard includes recent_done_tasks when open_tasks is empty
+		dash_snap = json.loads(self.run_kit("master.py", "dashboard", "--json").stdout)
+		self.assertEqual(len(dash_snap["open_tasks"]), 0)
+		self.assertEqual(len(dash_snap["recent_done_tasks"]), 1)
+		self.assertEqual(dash_snap["recent_done_tasks"][0]["id"], 1)
+		# help <cmd> and plugin-api are concise
+		r_help = self.run_kit("master.py", "help", "t-done")
+		self.assertEqual(r_help.returncode, 0)
+		self.assertLess(len(r_help.stdout.splitlines()), 15)
+		r_api = self.run_kit("master.py", "plugin-api")
+		self.assertEqual(r_api.returncode, 0)
+		self.assertIn("t_status", r_api.stdout)
+		# post-hook large-output nudge (Claude protocol)
+		big_resp = "x" * 20000
+		ph_in = json.dumps({"tool_name": "Bash", "tool_input": {"command": "mvn test"}, "tool_response": big_resp})
+		r_ph = self.run_kit("master.py", "post-hook", inp=ph_in)
+		self.assertEqual(r_ph.returncode, 0)
+		self.assertIn("LARGE OUTPUT", r_ph.stdout)
+		# cloud_guard blocks unapproved aws/terraform on Claude (exit 2 + stderr) and Antigravity (JSON deny) and allows with SMK_CLOUD_APPROVED=1
+		blk_in = json.dumps({"tool_name": "Bash", "tool_input": {"command": "aws s3 ls"}})
+		r_blk = self.run_kit("master.py", "hook", inp=blk_in)
+		self.assertEqual(r_blk.returncode, 2)
+		self.assertIn("CLOUD GUARD", r_blk.stderr)
+		blk_agy = json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "terraform apply"}}})
+		r_blk_agy = self.run_kit("master.py", "hook", inp=blk_agy)
+		self.assertEqual(json.loads(r_blk_agy.stdout)["decision"], "deny")
+		self.assertIn("CLOUD GUARD", r_blk_agy.stdout)
+		ok_in = json.dumps({"tool_name": "Bash", "tool_input": {"command": "SMK_CLOUD_APPROVED=1 aws s3 ls"}})
+		r_allow = self.run_kit("master.py", "hook", inp=ok_in)
+		self.assertEqual(r_allow.returncode, 0)
+		self.assertNotIn("CLOUD GUARD", r_allow.stderr + r_allow.stdout)
+		# disk-check command runs
+		r_dc = self.run_kit("master.py", "disk-check")
+		self.assertIn("Disk space [", r_dc.stdout)
+
 
 if __name__ == "__main__":
 	unittest.main()

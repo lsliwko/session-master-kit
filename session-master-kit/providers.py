@@ -7,12 +7,14 @@ Python 3.8+ standard library only. Keeps Claude Code 100% backward compatible wh
   - Transcript discovery and parsing (Claude JSONL, Antigravity `transcript.jsonl`, Gemini CLI JSON, Codex/GPT JSONL)
   - Provider-aware model tiering (`top`, `mid`, `light`, `deep`) and neutral environment variable aliases
 """
+import calendar
 import glob
 import hashlib
 import json
 import os
 import re
 import sys
+import time
 
 PROVIDERS = ("claude", "gemini", "gpt")
 
@@ -345,6 +347,59 @@ def emit_context_injection(protocol, event_name, text):
 	return 0
 
 
+def queue_antigravity_nudge(state_dir, session_id, msg, max_per_session=5):
+	"""Queue a short PostToolUse nudge for Antigravity to inject on the next PreInvocation."""
+	if not state_dir or not msg:
+		return
+	sid = str(session_id or "default")
+	nf = os.path.join(state_dir, "pending-nudges.json")
+	try:
+		with open(nf, encoding="utf-8") as f:
+			st = json.load(f)
+		if not isinstance(st, dict):
+			st = {}
+	except Exception:
+		st = {}
+	items = st.get(sid)
+	if not isinstance(items, list):
+		items = []
+	if msg not in items:
+		items.append(msg)
+	st[sid] = items[-max_per_session:]
+	if len(st) > 25:
+		for old_k in list(st.keys())[:-25]:
+			st.pop(old_k, None)
+	try:
+		os.makedirs(state_dir, exist_ok=True)
+		tmp = nf + ".tmp." + str(os.getpid())
+		with open(tmp, "w", encoding="utf-8") as f:
+			json.dump(st, f)
+		os.replace(tmp, nf)
+	except Exception:
+		pass
+
+
+def pop_antigravity_nudges(state_dir, session_id):
+	"""Pop and return any queued PostToolUse nudges for SESSION_ID (list of strings)."""
+	if not state_dir:
+		return []
+	sid = str(session_id or "default")
+	nf = os.path.join(state_dir, "pending-nudges.json")
+	try:
+		with open(nf, encoding="utf-8") as f:
+			st = json.load(f)
+		if not isinstance(st, dict) or sid not in st:
+			return []
+		items = st.pop(sid, [])
+		tmp = nf + ".tmp." + str(os.getpid())
+		with open(tmp, "w", encoding="utf-8") as f:
+			json.dump(st, f)
+		os.replace(tmp, nf)
+		return [str(x) for x in items if x] if isinstance(items, list) else []
+	except Exception:
+		return []
+
+
 def emit_stop_reminder(protocol, text):
 	if not text:
 		if protocol == "antigravity":
@@ -412,8 +467,8 @@ def _antigravity_subagent_ids(path):
 			text = f.read()
 	except OSError:
 		return found
-	# Look for conversationId values returned after invoke_subagent
-	for m in re.finditer(r'"conversationId"\s*:\s*\\?"([0-9a-f-]{8,})\\?"', text):
+	# Look for conversationId values returned after invoke_subagent (handles both raw JSON and JSON-escaped strings)
+	for m in re.finditer(r'\\?"conversationId\\?"\s*:\s*\\?"([0-9a-f-]{8,})\\?"', text):
 		cid = m.group(1)
 		if cid not in found:
 			found.append(cid)
@@ -666,6 +721,64 @@ def last_context_tokens(path, main_only=False, nbytes=524288):
 			if u:
 				return int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
 	return 0
+
+
+def _iso_to_epoch(s):
+	if not s:
+		return None
+	try:
+		return float(calendar.timegm(time.strptime(str(s)[:19], "%Y-%m-%dT%H:%M:%S")))
+	except Exception:
+		return None
+
+
+def last_request_timestamp(path, main_only=False, nbytes=524288):
+	"""Return UTC epoch seconds of the last model turn/request in PATH, or None."""
+	fmt = detect_transcript_format(path)
+	if fmt == "gemini-cli":
+		try:
+			with open(path, encoding="utf-8", errors="replace") as f:
+				doc = json.load(f)
+			for m in reversed(doc.get("messages") or []):
+				if m.get("tokens") and m.get("timestamp"):
+					return _iso_to_epoch(m.get("timestamp"))
+		except Exception:
+			pass
+		return None
+
+	try:
+		with open(path, "rb") as f:
+			f.seek(0, 2)
+			size = f.tell()
+			f.seek(max(0, size - nbytes))
+			lines = f.read().decode("utf-8", "replace").splitlines()
+	except OSError:
+		return None
+
+	for line in reversed(lines):
+		try:
+			r = json.loads(line)
+		except Exception:
+			continue
+		if not isinstance(r, dict):
+			continue
+		if fmt == "antigravity":
+			if r.get("type") == "PLANNER_RESPONSE" and (r.get("input_tokens") or r.get("cache_read_tokens")):
+				return _iso_to_epoch(r.get("created_at") or r.get("timestamp"))
+		elif fmt == "codex":
+			payload = r.get("payload") if isinstance(r.get("payload"), dict) else {}
+			info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
+			u = info.get("last_token_usage") or info.get("total_token_usage") or r.get("usage")
+			if isinstance(u, dict) and (u.get("input_tokens") or u.get("cached_input_tokens")):
+				return _iso_to_epoch(r.get("timestamp") or payload.get("timestamp"))
+		else:
+			if r.get("type") != "assistant":
+				continue
+			if main_only and r.get("isSidechain"):
+				continue
+			if (r.get("message") or {}).get("usage"):
+				return _iso_to_epoch(r.get("timestamp"))
+	return None
 
 
 def last_assistant_text(path, nbytes=262144):

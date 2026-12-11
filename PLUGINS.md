@@ -57,7 +57,7 @@ Hook checks (`hook_check`) work through the existing `master.py hook` PreToolUse
 ~/.cache/claude-master/<project folder name>/     # state dir (env CLAUDE_MASTER_DIR overrides)
   plugins/<plugin>/                 # per-plugin state: api.state_path(NAME) files and plugin.log (api.log)
 <kit>/examples/plugins/             # example plugins, not loaded until copied
-  deploy_gate.py, keep_awake.py, activity_log.py
+  deploy_gate.py, keep_awake.py, activity_log.py, task_progress.py, disk_space_guard.py, cloud_guard.py
 ```
 
 Config keys in `session-master-kit/session-master.json`, object `"plugins"`:
@@ -150,6 +150,7 @@ Effect: **observe** = return value ignored; **context** = returned text is added
 | `q_asked` | `q-asked` | `id`, `title`, `date`, `questions_path`, `ledger_path` | observe | 10.1.0 | count how often a question was asked |
 | `q_answer` | `q-answer` | `id`, `title`, `date`, `text`, `questions_path`, `ledger_path` | observe | 9.10.0 (paths 10.1.0) | apply a config change chosen by the answer |
 | `t_add` | `t-add`, `api.task` | `id`, `title`, `source`, `added`, `text`, `tasks_path`, `ledger_path` | observe | 9.10.0 (paths 10.1.0) | mirror tasks to an issue tracker |
+| `t_status` | `t-status` | `id`, `title`, `date`, `text`, `tasks_path`, `ledger_path` | observe | 10.5.1 | start/pause task timers (`task_progress`) |
 | `t_done` | `t-done` | `id`, `title`, `date`, `text`, `tasks_path`, `ledger_path` | observe | 9.10.0 (paths 10.1.0) | release-note line |
 | `t_tokens` | `agent-done` of an agent linked to tasks, `t-tokens` (one event per task) | `id`, `title`, `tokens`, `seconds` (this share, None when unknown), `total`, `total_seconds` (task totals so far), `agents` (distinct agents on the task), `split` (tasks sharing the count), `agent`, `model`, `model_id`, `kind`, `note`, `tasks_path`, `ledger_path` | observe | 10.2.0 | budget warning when a task passes a limit |
 | `ledger_event` | `t-set`, `t-redo`, `t-spend`, `t-wait`, `t-link`, `t-size`, `t-check`, `q-cost`, `q-rule`, the size flags of `agent-done` | `kind` (`t`/`q`), `id`, `type` (ledger event name: `set`, `rework`, `spend`, `wait`, `link`, `size`, `check`, `cost`, `rule`), `fields` (JSON of the event fields), `tasks_path` or `questions_path`, `ledger_path` | observe | 10.2.0 | spend alarm, mirror checks to CI |

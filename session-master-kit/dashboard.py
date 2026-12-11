@@ -169,6 +169,58 @@ def _collect_tasks_detail():
 	return open_tasks, tasks_detail
 
 
+def _collect_recent_done_tasks(limit=10):
+	"""Collect recently completed tasks with progress/timing metadata so the dashboard stays informative when open_tasks == 0."""
+	progress_by_id = {}
+	history_by_id = {}
+	if TP is not None:
+		conn = None
+		try:
+			conn = TP.open_db(_task_progress_db_path())
+			now = time.time()
+			for r in TP._all_rows(conn):
+				tid = int(r["task_id"])
+				progress_by_id[tid] = TP.compute_view(r, now=now)
+				history_by_id[tid] = TP.get_history(conn, tid, limit=15)
+		except Exception:
+			pass
+		finally:
+			if conn is not None:
+				try:
+					conn.close()
+				except Exception:
+					pass
+	done_detail = []
+	try:
+		_, _, done_t = M.t_load()
+		for block in reversed(done_t[-limit:]):
+			tid = M.t_num(block)
+			title = M.q_title(block)
+			ledger_status = M.q_field(block, "Status")
+			fields, field_order = _parse_md_fields(block)
+			view = progress_by_id.get(tid) or {
+				"task_id": tid, "state": "done", "importance": "medium", "importance_rank": 2,
+				"progress_pct": 100, "progress_source": "ledger", "est_seconds": None,
+				"initial_est_seconds": None, "elapsed_seconds": 0, "remaining_seconds": 0,
+				"eta_epoch": None, "eta_iso": None, "eta_display": "done", "overdue": False,
+				"updated_at": None, "updated_by": "ledger", "note": fields.get("Result", ""),
+			}
+			item = dict(view)
+			item["id"] = tid
+			item["title"] = title
+			item["ledger_status"] = ledger_status
+			item["task"] = fields.get("Task", "")
+			item["added"] = fields.get("Added", "")
+			item["source"] = fields.get("Source", "")
+			item["ledger"] = fields.get("Ledger", "")
+			item["fields"] = [{"key": k, "value": fields[k]} for k in field_order]
+			item["history"] = history_by_id.get(tid, [])
+			done_detail.append(item)
+	except Exception:
+		pass
+	return done_detail
+
+
 def _collect_questions_detail():
 	"""Collect open questions with full structured fields for clickable dashboard details."""
 	open_questions = []
@@ -356,6 +408,7 @@ def collect_snapshot():
 		})
 
 	open_tasks, tasks_detail = _collect_tasks_detail()
+	recent_done_tasks = _collect_recent_done_tasks()
 	open_questions, questions_detail = _collect_questions_detail()
 
 	stats_rows = M._jsonl(os.path.join(M.STATE, "session-stats.jsonl"))
@@ -365,6 +418,8 @@ def collect_snapshot():
 	total_fresh = sum(int(r.get("fresh") or 0) for r in stats_rows)
 	est_usd = sum(P.estimate_usd(r, pricing) for r in stats_rows)
 	rereads = sum(max(int(c) - 1, 0) for r in stats_rows for c in (r.get("reread") or {}).values())
+	cold_spikes = sum(int(r.get("cold_cache_spikes") or 0) for r in stats_rows)
+	cold_tokens = sum(int(r.get("cold_cache_tokens") or 0) for r in stats_rows)
 
 	by_provider = {}
 	by_activity = {}
@@ -489,6 +544,8 @@ def collect_snapshot():
 			"fresh": total_fresh,
 			"est_usd": round(est_usd, 2),
 			"rereads": rereads,
+			"cold_cache_spikes": cold_spikes,
+			"cold_cache_tokens": cold_tokens,
 		},
 		"by_provider": by_provider,
 		"by_activity": sorted(by_activity.items(), key=lambda kv: -kv[1])[:10],
@@ -498,6 +555,7 @@ def collect_snapshot():
 		"procs": procs,
 		"open_tasks": open_tasks,
 		"tasks_detail": tasks_detail,
+		"recent_done_tasks": recent_done_tasks,
 		"open_questions": open_questions,
 		"questions_detail": questions_detail,
 		"file_locks": file_locks,
@@ -674,9 +732,18 @@ def render_html(snap, auto_refresh=True):
 		subctx_html = "<div class='subctx-wrap muted' style='font-size:11px'>Subagents: none active or recorded yet</div>"
 
 	task_html = _render_task_cards(snap.get("tasks_detail") or [], snap["open_tasks"], e)
+	recent_done = snap.get("recent_done_tasks") or []
+	if recent_done:
+		done_cards = _render_task_cards(recent_done, [], e)
+		open_attr = " open" if not snap["open_tasks"] else ""
+		task_html += (
+			f"<details{open_attr} style='margin-top:12px'>"
+			f"<summary class='muted' style='cursor:pointer;font-size:12px'>Recently Completed ({len(recent_done)})</summary>"
+			f"<div style='margin-top:8px'>{done_cards}</div></details>"
+		)
 	q_html = _render_question_cards(snap.get("questions_detail") or [], snap["open_questions"], e)
 	embedded_data = _safe_json_for_script({
-		"tasks": snap.get("tasks_detail") or [],
+		"tasks": (snap.get("tasks_detail") or []) + recent_done,
 		"questions": snap.get("questions_detail") or [],
 		"auto_refresh": bool(auto_refresh),
 		"refresh_seconds": int(snap.get("refresh_seconds") or 5),
@@ -790,6 +857,7 @@ def render_html(snap, auto_refresh=True):
     <div class="kpi">${tot['est_usd']:.2f} <span class="muted" style="font-size:12px">est. USD</span></div>
     <div>Cache hit: <b>{tot['cache_hit_pct']}%</b> ({_fmt_k(tot['cache_read'])} / {_fmt_k(tot['total_in'])})</div>
     <div class="muted">Fresh: {_fmt_k(tot['fresh'])} · Re-reads: {tot['rereads']} · Transcripts: {tot['transcripts']}</div>
+    {f"<div class='muted' style='margin-top:4px;color:var(--warn)'>Cold-cache spikes: <b>{tot.get('cold_cache_spikes', 0)}</b> ({_fmt_k(tot.get('cold_cache_tokens', 0))} fresh)</div>" if tot.get('cold_cache_spikes') else ""}
   </div>
   <div class="card">
     <h2>By Provider</h2>

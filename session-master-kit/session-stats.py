@@ -141,6 +141,21 @@ def short(inp, name):
 	return json.dumps(inp)[:90]
 
 
+def _read_key(inp):
+	"""Read deduplication key: includes line range (StartLine/EndLine or offset/limit) so paginated reads aren't counted as re-reads."""
+	base = short(inp, "Read")
+	if not isinstance(inp, dict):
+		return base
+	s = inp.get("StartLine") if inp.get("StartLine") is not None else inp.get("offset")
+	e = inp.get("EndLine") if inp.get("EndLine") is not None else inp.get("limit")
+	if s is None and e is None:
+		return base
+	return f"{base}:{s or ''}-{e or ''}"
+
+
+COLD_SPIKE_THRESHOLD = 30000
+
+
 def result_len(content):
 	if isinstance(content, str):
 		return len(content)
@@ -182,6 +197,8 @@ def analyse(path, kind, provider=None):
 	req_index = 0
 	results = []  # (request index at result, chars, name, summary, sec)
 	brief_chars = 0
+	cold_spikes = 0
+	cold_tokens = 0
 
 	if fmt in ("antigravity", "gemini-cli", "codex"):
 		parser = {"antigravity": P.parse_antigravity_transcript,
@@ -195,23 +212,28 @@ def analyse(path, kind, provider=None):
 			ek = ev.get("kind")
 			if ek == "request":
 				req_index += 1
-				usage["input_tokens"] += ev.get("input") or 0
-				usage["cache_read_input_tokens"] += ev.get("cache_read") or 0
+				ev_in = ev.get("input") or 0
+				ev_cr = ev.get("cache_read") or 0
+				usage["input_tokens"] += ev_in
+				usage["cache_read_input_tokens"] += ev_cr
 				usage["cache_creation_input_tokens"] += ev.get("cache_creation") or 0
 				usage["output_tokens"] += ev.get("output") or 0
-				ctx = (ev.get("input") or 0) + (ev.get("cache_read") or 0) + (ev.get("cache_creation") or 0)
+				if ev_in >= COLD_SPIKE_THRESHOLD and ev_cr == 0:
+					cold_spikes += 1
+					cold_tokens += ev_in
+				ctx = ev_in + ev_cr + (ev.get("cache_creation") or 0)
 				peak, last = max(peak, ctx), ctx
 				first = first or ctx
 				model = ev.get("model") or model
 				for cname, cargs in ev.get("tool_uses") or []:
 					if cname == "Read":
-						reads[short(cargs, "Read")] += 1
+						reads[_read_key(cargs)] += 1
 					if cname == "Agent":
 						brief_chars += len(str((cargs or {}).get("prompt") or ""))
 			elif ek == "tool_use_only":
 				cname, cargs = ev.get("tool"), ev.get("args") or {}
 				if cname == "Read":
-					reads[short(cargs, "Read")] += 1
+					reads[_read_key(cargs)] += 1
 				if cname == "Agent":
 					brief_chars += len(str(cargs.get("prompt") or ""))
 			elif ek == "tool_result":
@@ -242,7 +264,12 @@ def analyse(path, kind, provider=None):
 					req_index += 1
 					for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"):
 						usage[k] += u.get(k) or 0
-					ctx = (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0)
+					u_in = u.get("input_tokens") or 0
+					u_cr = u.get("cache_read_input_tokens") or 0
+					if u_in >= COLD_SPIKE_THRESHOLD and u_cr == 0:
+						cold_spikes += 1
+						cold_tokens += u_in
+					ctx = u_in + u_cr + (u.get("cache_creation_input_tokens") or 0)
 					peak, last = max(peak, ctx), ctx
 					first = first or ctx
 					model = m.get("model") or model
@@ -250,7 +277,7 @@ def analyse(path, kind, provider=None):
 					if isinstance(c, dict) and c.get("type") == "tool_use":
 						tools[c.get("id")] = (c.get("name"), short(c.get("input"), c.get("name")), req_index, _ts(ts))
 						if c.get("name") == "Read":
-							reads[short(c.get("input"), "Read")] += 1
+							reads[_read_key(c.get("input"))] += 1
 						if c.get("name") == "Agent":
 							brief_chars += len(str((c.get("input") or {}).get("prompt") or ""))
 			elif r.get("type") == "user" and isinstance(m.get("content"), list):
@@ -298,6 +325,7 @@ def analyse(path, kind, provider=None):
 		"targets": [{"tool": k[0], "what": k[1], "calls": v[0], "result_tokens": v[1] // 4, "cost_weight": v[2], "seconds": v[3]}
 		            for k, v in sorted(targets.items(), key=lambda kv: -kv[1][2])[:15]],
 		"fresh": usage["input_tokens"] + usage["cache_creation_input_tokens"] + usage["output_tokens"],
+		"cold_cache_spikes": cold_spikes, "cold_cache_tokens": cold_tokens,
 		"biggest": [{"tokens": b[0], "later_requests": b[1], "tool": b[2], "what": b[3]} for b in big[:8]],
 		"reread": {k: v for k, v in reads.items() if v > 1},
 	}
@@ -479,6 +507,16 @@ def main():
 		brief(provider=prov); return
 	if cmd == "agent-tokens" and len(a) > 1:
 		agent_tokens(a[1]); return
+	if cmd == "backfill":
+		ss = all_sessions(provider=prov)
+		if not ss:
+			print("no transcript found (checked Claude, Gemini/Antigravity, GPT/Codex)"); return
+		rows = collect_sessions(ss, False)
+		upsert(rows)
+		n_sess = sum(1 for r in rows if r["kind"] == "session")
+		n_ag = len(rows) - n_sess
+		print(f"backfilled {len(rows)} transcript(s) ({n_sess} session(s), {n_ag} agent(s)) across {len(ss)} session(s) -> {LEDGER}")
+		return
 	if cmd not in ("show", "record"):
 		print(__doc__); sys.exit(1)
 	ss = all_sessions(provider=prov)

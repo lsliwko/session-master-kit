@@ -35,10 +35,42 @@ STATE = P.env_state_dir() or (os.path.normpath(os.path.join(PROJECT, os.path.exp
                               os.path.expanduser("~/.cache/claude-master/" + os.path.basename(os.path.abspath(PROJECT))))
 GUARD_CFG = _cfg.get("reread_guard") if isinstance(_cfg.get("reread_guard"), dict) else {}
 THRESHOLD = int(os.environ.get("REREAD_GUARD_THRESHOLD") or GUARD_CFG.get("threshold", 3))
+LARGE_FILE_LINES = int(os.environ.get("REREAD_GUARD_LARGE_LINES") or GUARD_CFG.get("large_file_lines", 400))
 
 
 def _is_doc(path):
 	return path.lower().endswith((".md", ".txt", ".rst", ".adoc", ".html", ".htm"))
+
+
+def _range_key(inp):
+	"""Return a range suffix when a read specifies line bounds (so paginated reads aren't counted as duplicates)."""
+	s = inp.get("StartLine") if inp.get("StartLine") is not None else inp.get("offset")
+	e = inp.get("EndLine") if inp.get("EndLine") is not None else inp.get("limit")
+	if s is None and e is None:
+		return ""
+	return f":{s or ''}-{e or ''}"
+
+
+def _count_lines_capped(path, cap):
+	"""Return line count up to cap+1 without reading huge files into memory."""
+	try:
+		n = 0
+		with open(path, "rb") as f:
+			for _ in f:
+				n += 1
+				if n > cap:
+					return n
+		return n
+	except OSError:
+		return 0
+
+
+def _emit_nudge(proto, data, sid, msg):
+	if proto == "antigravity":
+		P.queue_antigravity_nudge(STATE, sid, msg)
+		print("{}")
+	else:
+		P.emit_context_injection(proto, data.get("hook_event_name") or "PostToolUse", msg)
 
 
 def main():
@@ -64,6 +96,8 @@ def main():
 	except OSError:
 		mt = 0
 	sid = str(data.get("session_id") or "default")
+	rk = _range_key(inp)
+	track_key = abs_fp + rk
 	sf = os.path.join(STATE, "reread-guard.json")
 	try:
 		with open(sf, encoding="utf-8") as f:
@@ -71,29 +105,36 @@ def main():
 	except Exception:
 		st = {}
 	sess = st.setdefault(sid, {})
-	rec = sess.get(abs_fp)
+	rec = sess.get(track_key)
 	if isinstance(rec, dict) and rec.get("mtime") == mt:
 		rec["count"] = int(rec.get("count", 0)) + 1
 	else:
 		rec = {"mtime": mt, "count": 1}
-	sess[abs_fp] = rec
+	sess[track_key] = rec
 	# keep state file bounded
 	if len(st) > 25:
 		for old_k in list(st.keys())[:-25]:
 			st.pop(old_k, None)
 	os.makedirs(STATE, exist_ok=True)
-	with open(sf + ".tmp", "w", encoding="utf-8") as f:
+	tmp = sf + ".tmp." + str(os.getpid())
+	with open(tmp, "w", encoding="utf-8") as f:
 		json.dump(st, f)
-	os.replace(sf + ".tmp", sf)
+	os.replace(tmp, sf)
 
+	rel = os.path.relpath(abs_fp, PROJECT).replace("\\", "/") if abs_fp.startswith(PROJECT) else fp
 	if rec["count"] >= THRESHOLD:
-		rel = os.path.relpath(abs_fp, PROJECT) if abs_fp.startswith(PROJECT) else fp
-		hint = "doc-search.py section/q" if _is_doc(rel) else "code-search.py outline/def/q"
-		msg = f"REREAD GUARD: `{rel}` was read {rec['count']}x unchanged in this session; prefer `python3 -I session-master-kit/{hint}` to save context tokens."
-		if proto == "antigravity":
-			print("{}")
+		if rel.endswith("session-master-kit/master.py"):
+			msg = f"REREAD GUARD: `{rel}` was read {rec['count']}x unchanged; use `python3 -I session-master-kit/master.py help <cmd>` or `plugin-api` instead of reading master.py."
 		else:
-			P.emit_context_injection(proto, data.get("hook_event_name") or "PostToolUse", msg)
+			hint = "doc-search.py section/q" if _is_doc(rel) else "code-search.py outline/def/q"
+			msg = f"REREAD GUARD: `{rel}{rk}` was read {rec['count']}x unchanged in this session; prefer `python3 -I session-master-kit/{hint}` to save context tokens."
+		_emit_nudge(proto, data, sid, msg)
+	elif rec["count"] == 1 and rel.endswith("session-master-kit/master.py"):
+		msg = f"TOKEN TIP: avoid reading `{rel}` directly (~245 KB); run `python3 -I session-master-kit/master.py help <cmd>` or `plugin-api` instead."
+		_emit_nudge(proto, data, sid, msg)
+	elif rec["count"] == 1 and not rk and LARGE_FILE_LINES > 0 and not _is_doc(rel) and _count_lines_capped(abs_fp, LARGE_FILE_LINES) > LARGE_FILE_LINES:
+		msg = f"LARGE FILE TIP: `{rel}` has >{LARGE_FILE_LINES} lines; next time try `python3 -I session-master-kit/code-search.py outline {rel}` or pass line ranges to save context tokens."
+		_emit_nudge(proto, data, sid, msg)
 	else:
 		P.emit_post_tool_noop(proto)
 

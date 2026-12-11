@@ -769,6 +769,14 @@ def register(api):
 			return 0
 		for v in views:
 			print(_format_task_line(v, title=v["title"]))
+		if show_all:
+			cal = [v for v in views if v["state"] == "done" and (v.get("initial_est_seconds") or 0) > 0 and (v.get("elapsed_seconds") or 0) > 0]
+			if len(cal) >= 2:
+				tot_est = sum(v["initial_est_seconds"] for v in cal)
+				tot_act = sum(v["elapsed_seconds"] for v in cal)
+				ratio_pct = int(round(tot_act * 100.0 / tot_est)) if tot_est else 100
+				print(f"calibration: actuals avg {ratio_pct}% of initial estimates across {len(cal)} done task(s) "
+				      f"({format_duration(tot_act)} actual vs {format_duration(tot_est)} est)")
 		return 0
 
 	def on_t_add(payload):
@@ -806,6 +814,37 @@ def register(api):
 				is_registration=True,
 			)
 
+	def _truncate_note(text, limit=160):
+		"""Truncate TEXT cleanly on a word boundary instead of clipping mid-word."""
+		s = " ".join(str(text or "").split())
+		if len(s) <= limit:
+			return s
+		cut = s[:limit].rsplit(" ", 1)[0]
+		return (cut if len(cut) >= limit // 2 else s[:limit]).rstrip(" ,;:-") + "…"
+
+
+	def on_t_status(payload):
+		tid = payload.get("id")
+		if tid is None:
+			return
+		txt = str(payload.get("text") or "").strip()
+		low = txt.lower()
+		new_state = None
+		if low.startswith(("doing", "working", "in_progress", "in progress", "started", "active")):
+			new_state = "in_progress"
+		elif low.startswith(("blocked", "waiting", "hold", "paused")):
+			new_state = "blocked"
+		elif low.startswith(("review", "verifying", "testing")):
+			new_state = "review"
+		conn = _db()
+		upsert_task_progress(
+			conn,
+			tid,
+			state=new_state,
+			actor="master",
+			note=_truncate_note(txt, 160),
+		)
+
 	def on_t_done(payload):
 		tid = payload.get("id")
 		if tid is None:
@@ -817,7 +856,7 @@ def register(api):
 			state="done",
 			progress_pct=100,
 			actor="master",
-			note=(payload.get("text") or "")[:120],
+			note=_truncate_note(payload.get("text") or "", 160),
 		)
 
 	def on_agent_add(payload):
@@ -891,6 +930,7 @@ def register(api):
 		min_args=0,
 	)
 	api.on("t_add", on_t_add)
+	api.on("t_status", on_t_status)
 	api.on("t_done", on_t_done)
 	api.on("agent_add", on_agent_add)
 	api.on_status(status_summary)

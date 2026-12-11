@@ -65,9 +65,11 @@ python3 -I session-master-kit/master.py handover-age # minutes since the handove
 python3 -I session-master-kit/master.py agent-hook   # PostToolUse hook on the Agent tool: auto agent-add (fails open)
 python3 -I session-master-kit/master.py stop-hook    # Stop hook: question to the user without a Q<n> -> reminder (fails open)
 python3 -I session-master-kit/master.py prompt-hook  # 10.1.0: UserPromptSubmit hook: plugin on_prompt texts -> additionalContext (fails open)
-python3 -I session-master-kit/master.py post-hook    # 10.1.0: PostToolUse hook: plugin on_post_tool callbacks, observe only (fails open)
+python3 -I session-master-kit/master.py post-hook    # 10.1.0: PostToolUse hook: plugin on_post_tool + large-output nudge + optional auto-reindex (fails open)
 python3 -I session-master-kit/master.py version     # kit version (VERSION file; 9.3.0)
-python3 -I session-master-kit/master.py stats [show|record|summary [--days N]|brief|agent-tokens AGENT]   # 9.1.0: token statistics of sessions + agents (session-stats.py); no args = record + 3-line summary; `claim` and `agent-done` run it automatically
+python3 -I session-master-kit/master.py help [CMD]  # focused usage for one subcommand (avoids reading master.py)
+python3 -I session-master-kit/master.py plugin-api  # concise Plugin API cheat sheet (events, api.* methods, hooks)
+python3 -I session-master-kit/master.py stats [show|record|backfill|summary [--days N]|brief|agent-tokens AGENT]   # 9.1.0: token statistics of sessions + agents (session-stats.py); no args = record + 3-line summary; `claim` and `agent-done` run it automatically
 python3 -I session-master-kit/master.py platform-check   # v9: self-test of the OS helpers (locks, process table, keep-awake); exit 0 = OK
 python3 -I session-master-kit/master.py plugins [--check]   # 9.10.0: loaded/failed/disabled plugins (session-master-kit/plugins/*.py); --check: exit 1 on any problem
 python3 -I <kit checkout>/session-master-kit/master.py install PROJECT [--dry-run]   # 10.0.0: install/upgrade into PROJECT/session-master-kit/ (keeps plugins/, briefs/, session-master.json)
@@ -957,7 +959,7 @@ def report_data(lo, hi):
 			add("model", m, r.get("model_id") or r.get("model") or "?", v)
 		add("kind", "count", r.get("kind") or "?", 1)
 		add("model", "count", r.get("model_id") or r.get("model") or "?", 1)
-	ov = {"transcripts": 0, "sessions": 0, "agents": 0, "requests": 0, "fresh": 0, "cache_read": 0, "base": [], "peak": [], "base_x_req": 0, "in": 0, "rereads": 0, "est_usd": 0.0}
+	ov = {"transcripts": 0, "sessions": 0, "agents": 0, "requests": 0, "fresh": 0, "cache_read": 0, "base": [], "peak": [], "base_x_req": 0, "in": 0, "rereads": 0, "est_usd": 0.0, "cold_spikes": 0, "cold_tokens": 0}
 	pricing_cfg = CONFIG.get("pricing")
 	for r in _jsonl(os.path.join(STATE_DIR, "session-stats.jsonl")):	# stats ledger: transcripts
 		if not inw(_utc_epoch(r.get("start"))):
@@ -970,6 +972,8 @@ def report_data(lo, hi):
 		ov["cache_read"] += int(_num(r.get("cache_read")))
 		ov["in"] += int(_num(r.get("total_in")))
 		ov["rereads"] += sum(max(int(_num(c)) - 1, 0) for c in (r.get("reread") or {}).values())
+		ov["cold_spikes"] += int(_num(r.get("cold_cache_spikes")))
+		ov["cold_tokens"] += int(_num(r.get("cold_cache_tokens")))
 		row_usd = P.estimate_usd(r, pricing_cfg)
 		ov["est_usd"] += row_usd
 		prov = r.get("provider") or "claude"
@@ -1101,9 +1105,11 @@ def report(days=None, by=None, metric="tokens", top=10, md=False):
 		tw = rates["wait"] + rates["work"]
 		ws = f"author wait {fmt_dur(rates['wait'])} vs agent time {fmt_dur(rates['work'])}" + (f" ({rates['wait'] * 100.0 / tw:.0f}% waiting)" if tw else "")
 		out.append(f"rates: rework {rr}, {rates['rework_events']} rework events; {dk}; {ws}")
-		if ov["in"] or ov["rereads"] or ov["est_usd"]:
+		if ov["in"] or ov["rereads"] or ov["est_usd"] or ov["cold_spikes"]:
 			chr_pct = (ov["cache_read"] * 100.0 / ov["in"]) if ov["in"] else 0.0
 			eff = f"efficiency: cache hit {chr_pct:.0f}%, re-reads {ov['rereads']}"
+			if ov["cold_spikes"] > 0:
+				eff += f", cold-cache spikes {ov['cold_spikes']} ({fmt_tokens(ov['cold_tokens'])} fresh)"
 			if ov["est_usd"] > 0:
 				eff += f", est. spend ${ov['est_usd']:,.2f}"
 			out.append(eff)
@@ -1124,14 +1130,33 @@ def report(days=None, by=None, metric="tokens", top=10, md=False):
 		what = METRIC_NOTE[m] + (" (cost weight: result tokens x later requests)" if s in ("activity", "tool", "file") and m == "tokens" else "")
 		tables.append((f"{REPORT_TITLES[s]} by {what}", [(k, _fmt_val(m, v), f"{v * 100.0 / tot:.0f}%", _trend(v, (pv or {}).get(k, 0) if pv is not None else None))
 		                                               for k, v in rows], _fmt_val(m, sum(vals.values()))))
+	def _shorten_label(s, max_len=60):
+		if len(s) <= max_len:
+			return s
+		if ": " in s:
+			pref, rest = s.split(": ", 1)
+			if "/" in rest and len(pref) + 2 < max_len - 12:
+				budget = max_len - len(pref) - 2
+				parts = rest.split("/")
+				tail = parts[-1]
+				if len(parts) >= 2 and len(parts[-2]) + 1 + len(tail) <= budget - 6:
+					tail = parts[-2] + "/" + tail
+				head_len = max(budget - len(tail) - 4, 4)
+				if head_len + 4 + len(tail) <= budget:
+					return f"{pref}: {rest[:head_len]}.../{tail}"
+				return f"{pref}: ...{rest[-(budget - 3):]}"
+		half = (max_len - 3) // 2
+		return s[:half] + "..." + s[-(max_len - 3 - half):]
+
 	for title, rows, total in tables:
 		out.append("")
 		out.append(f"## {title} (total {total})")
 		if not rows:
 			out.append("  (no data)")
-		w = max([len(r[0]) for r in rows] + [10])
-		for k, v, sh, tr in rows:
-			out.append(f"  {k[:60]:{min(w, 60)}s} {v:>9s} {sh:>5s} {tr}".rstrip())
+		short_rows = [(_shorten_label(k, 60), v, sh, tr) for k, v, sh, tr in rows]
+		w = max([len(r[0]) for r in short_rows] + [10])
+		for k, v, sh, tr in short_rows:
+			out.append(f"  {k:{min(w, 60)}s} {v:>9s} {sh:>5s} {tr}".rstrip())
 	print("\n".join(out))
 	if md:
 		d = CONFIG.get("report_dir")
@@ -3601,6 +3626,7 @@ def t_status(n, text):
 	opn[opn.index(e)] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: {text} ({d})", e)
 	t_save(head, opn, done)
 	print(f"T{n}: {text}")
+	plugin_event("t_status", id=n, title=q_title(e), date=d, text=text, **_qt_paths(t_path(), "tasks_path"))
 
 
 def _git_diff_numstat():
@@ -4294,7 +4320,17 @@ def tooling_main(cmd, args):
 		args = [a for a in args if a != "--auto-size"]
 		date = _opt(args, "--date")
 		outcome, sup, dup = _opt(args, "--outcome"), _opt(args, "--superseded-by"), _opt(args, "--duplicate-of")	# 10.2.0
-		t_done(int(args[0]), " ".join(args[1:]), date, check_choice(outcome, T_OUTCOMES, "--outcome"),
+		note_opt = _opt(args, "--note")
+		rest = args[1:]
+		if rest and rest[0].startswith("-"):
+			sys.exit('usage: master.py t-done N "RESULT" [--note TEXT] [--date YYYY-MM-DD] [--outcome O] [--superseded-by M] [--duplicate-of M] [--auto-size]\n'
+			         f'  unknown flag: {rest[0]}')
+		result_text = " ".join(rest).strip()
+		if note_opt:
+			result_text = f"{result_text} — {note_opt}".strip(" —") if result_text else note_opt.strip()
+		if not result_text:
+			sys.exit('usage: master.py t-done N "RESULT" [--note TEXT] [--date YYYY-MM-DD] [--auto-size]\n  missing result text')
+		t_done(int(args[0]), result_text, date, check_choice(outcome, T_OUTCOMES, "--outcome"),
 		       parse_tasks(sup)[0] if sup else None, parse_tasks(dup)[0] if dup else None, auto_size=auto_size)
 	elif cmd == "lock-files" and len(args) >= 2:
 		sid = _opt(args, "--session")
@@ -4391,7 +4427,7 @@ def tooling_main(cmd, args):
 # "Plugins"). Plugins are local project code with the same trust as master.py; the kit never downloads plugins. A plugin that fails to
 # load is reported in one line (name + error) and skipped; an exception in a plugin callback is reported and never fails master.py.
 PLUGIN_API_VERSION = "10.2.0"	# 10.1.0: on_prompt (UserPromptSubmit), on_post_tool (PostToolUse); 10.2.0: t_tokens event
-PLUGIN_EVENTS = ("agent_add", "agent_done", "proc_add", "proc_end", "q_add", "q_answer", "t_add", "t_done", "handover_check",
+PLUGIN_EVENTS = ("agent_add", "agent_done", "proc_add", "proc_end", "q_add", "q_answer", "t_add", "t_status", "t_done", "handover_check",
                  # 10.1.0: kit actions
                  "master_claim", "inbox_post", "q_asked", "brief_written", "after_demo_queued", "after_demo_done",
                  # 10.2.0: task tokens, other ledger field events
@@ -4406,7 +4442,7 @@ BUILTIN_COMMANDS = frozenset((
 	"proc-wait", "after-demo", "after-demo-watch", "after-demo-list", "after-demo-clear", "demo-open", "q-add", "q-list", "q-asked",
 	"q-answer", "q-history", "t-history", "q-reopen", "t-reopen", "ledger-stats", "ledger-import", "t-add", "t-list", "t-status",
 	"t-done", "brief", "brief-check", "keep-list", "close-status", "q-note", "code-agents", "status-all", "archive", "start-load",
-	"handover-age", "agent-hook", "stop-hook", "version", "stats", "platform-check", "caffeine", "plugins", "help", "install", "migrate",
+	"handover-age", "agent-hook", "stop-hook", "version", "stats", "platform-check", "caffeine", "plugins", "plugin-api", "help", "install", "migrate",
 	"prompt-hook", "post-hook", "session-hook", "event-hook",
 	# 10.2.0
 	"t-tokens", "t-set", "t-redo", "t-spend", "t-wait", "t-link", "t-size", "t-check", "q-cost", "q-rule", "report",
@@ -5114,25 +5150,95 @@ def event_hook():
 	return 0
 
 
+def _tool_output_bytes(data, raw):
+	"""Estimate byte size of a PostToolUse tool response across Claude and Antigravity payloads."""
+	for src in (data, raw):
+		if not isinstance(src, dict):
+			continue
+		for k in ("tool_response", "toolResponse", "tool_result", "toolResult", "response", "output", "result"):
+			v = src.get(k)
+			if v is None:
+				continue
+			if isinstance(v, str):
+				return len(v.encode("utf-8", "replace"))
+			try:
+				return len(json.dumps(v).encode("utf-8", "replace"))
+			except Exception:
+				return len(str(v))
+	return 0
+
+
+def _maybe_auto_reindex(tool, tool_input):
+	"""Opt-in debounced background re-index of doc-search.py / code-search.py after Edit/Write."""
+	ar = CONFIG.get("auto_reindex")
+	if not ar or (isinstance(ar, dict) and ar.get("enabled") is False):
+		return
+	if tool not in ("Edit", "Write"):
+		return
+	fp = (tool_input or {}).get("file_path") or (tool_input or {}).get("Path") or ""
+	if not fp:
+		return
+	cooldown = int(ar.get("cooldown_seconds", 30)) if isinstance(ar, dict) else 30
+	is_doc = fp.lower().endswith((".md", ".txt", ".rst", ".adoc"))
+	script = os.path.join(KIT_DIR, "doc-search.py" if is_doc else "code-search.py")
+	if not os.path.isfile(script):
+		return
+	stamp_path = os.path.join(STATE, "auto-reindex.json")
+	st = _read_json(stamp_path, {})
+	key = "doc" if is_doc else "code"
+	now = time.time()
+	if now - float(st.get(key) or 0) < cooldown:
+		return
+	st[key] = now
+	_write_json(stamp_path, st)
+	try:
+		subprocess.Popen([sys.executable, "-I", script, "index"], cwd=PROJECT,
+		                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+		                 start_new_session=not is_windows())
+	except Exception:
+		pass
+
+
 def post_hook():
-	"""10.1.0 / 10.4.0: PostToolUse hook. Runs plugin on_post_tool callbacks (observe only)."""
+	"""10.1.0 / 10.4.0: PostToolUse hook. Runs plugin on_post_tool callbacks + optional large-output nudge & auto-reindex."""
 	import types
 	raw = _read_hook_json()
 	if raw is None:
 		return 0
 	proto, data = P.normalize_hook_payload(raw)
-	recs = [r for r in _loaded_plugins() if r["post"]]
-	if not recs:
-		P.emit_post_tool_noop(proto)
-		return 0
 	tool = data.get("tool_name", "")
 	ti = data.get("tool_input", {})
-	inp = types.MappingProxyType(dict(ti) if isinstance(ti, dict) else {})
-	ro = types.MappingProxyType(dict(data))
-	for rec in recs:
-		for f in rec["post"]:
-			_plugin_call(rec, "on_post_tool", f, tool, inp, ro)
-	P.emit_post_tool_noop(proto)
+	recs = [r for r in _loaded_plugins() if r["post"]]
+	if recs:
+		inp = types.MappingProxyType(dict(ti) if isinstance(ti, dict) else {})
+		ro = types.MappingProxyType(dict(data))
+		for rec in recs:
+			for f in rec["post"]:
+				_plugin_call(rec, "on_post_tool", f, tool, inp, ro)
+
+	_maybe_auto_reindex(tool, ti)
+
+	# Large-output token nudge (enabled by default; disable via "large_output_guard": {"enabled": false})
+	lg = CONFIG.get("large_output_guard")
+	lg_enabled = (lg.get("enabled", True) is not False) if isinstance(lg, dict) else (lg is not False)
+	lg_bytes = int(lg.get("threshold_bytes", 16384)) if isinstance(lg, dict) else 16384
+	nudge = None
+	if lg_enabled and tool in ("Bash", "Read") and lg_bytes > 0:
+		out_sz = _tool_output_bytes(data, raw)
+		if out_sz >= lg_bytes:
+			kb = out_sz / 1024.0
+			if tool == "Bash":
+				nudge = f"LARGE OUTPUT ({kb:.0f} KB from Bash): consider a `--compact` wrapper script or piping through head/grep to save context tokens."
+			else:
+				nudge = f"LARGE OUTPUT ({kb:.0f} KB from Read): consider `code-search.py` / `doc-search.py` or narrower line ranges to save context tokens."
+	if nudge:
+		if proto == "antigravity":
+			P.queue_antigravity_nudge(STATE, data.get("session_id") or "default", nudge)
+			print("{}")
+		else:
+			P.emit_context_injection(proto, data.get("hook_event_name") or "PostToolUse", nudge)
+	else:
+		P.emit_post_tool_noop(proto)
 	return 0
 
 
@@ -5542,11 +5648,72 @@ def usage_gate(cmd, args):
 # ==== end short usage errors ====
 
 
+def help_command(topic=None):
+	"""Print focused usage for TOPIC (one subcommand) without dumping full help or forcing agents to read master.py."""
+	if not topic:
+		print(usage_text())
+		return 0
+	t = topic.strip().lstrip("-")
+	full = usage_text().splitlines()
+	hits = []
+	capture = False
+	for line in full:
+		if "master.py " in line and re.search(r"(?:master\.py\s+|\|\s+)" + re.escape(t) + r"(?:\b|\s|$)", line):
+			hits.append(line)
+			capture = True
+		elif capture and (line.startswith(" " * 20) or line.startswith("\t")):
+			hits.append(line)
+		else:
+			capture = False
+	load_plugins()
+	if t in _PLUGIN_CMDS:
+		c = _PLUGIN_CMDS[t]
+		hits.append(f"python3 -I {KIT_REL}/master.py {t} {c['args']}   # {c['help']} (plugin {c['rec']['name']})")
+	if not hits:
+		print(f"no help entry for '{topic}'. Run `python3 -I {KIT_REL}/master.py --help` or `plugin-api`.")
+		return 1
+	print("\n".join(hits))
+	return 0
+
+
+def plugin_api_cheatsheet():
+	"""Print a concise plugin API reference so agents never need to open the 245 KB master.py file."""
+	print(f"""session-master-kit Plugin API {PLUGIN_API_VERSION} (place *.py with `def register(api):` in {KIT_REL}/plugins/)
+
+Registration methods on `api`:
+  api.command(name, func, help="", args="", min_args=0)     # CLI subcommand: func(args_list) -> int|None
+  api.on(event, func)                                       # lifecycle callback: func(payload_ro)
+  api.emit(event, payload=None, **fields)                   # fire custom event plugin.<name>.<event>
+  api.hook_check(func)                                      # PreToolUse: func(tool, tool_input, data) -> ("deny"|"allow", reason) | None
+  api.on_prompt(func)                                       # UserPromptSubmit: func(prompt, data) -> str | None
+  api.on_post_tool(func)                                    # PostToolUse (observe): func(tool, tool_input, data)
+  api.on_claim(func) / api.on_status(func)                  # 1-line summary printed on claim / status / status-all
+  api.brief_pitfalls(func)                                  # func(job, model, board) -> str | list[str] added to brief
+  api.config(default=None)                                  # plugin config block from session-master.json -> plugins.<name>
+  api.state_dir() / api.sqlite(filename="state.db")         # isolated state folder / sqlite3 connection
+  api.project_dir / api.kit_dir / api.state_root            # paths
+
+Kit events (PLUGIN_EVENTS):
+  {", ".join(PLUGIN_EVENTS)}
+
+CLI inspection:
+  python3 -I {KIT_REL}/master.py plugins [--check]
+  python3 -I {KIT_REL}/master.py help <subcommand>""")
+	return 0
+
+
 def main():
 	args = sys.argv[1:]
 	if not args:
 		sys.exit(usage_text())
 	cmd = args[0]
+	if cmd in ("-h", "--help"):
+		print(usage_text())
+		sys.exit(0)
+	if cmd == "help":
+		sys.exit(help_command(args[1] if len(args) > 1 else None))
+	if cmd == "plugin-api":
+		sys.exit(plugin_api_cheatsheet())
 	if cmd == "install":	# 10.0.0: install PROJECT [--dry-run]
 		rest = [a for a in args[1:] if a != "--dry-run"]
 		if len(rest) != 1 or rest[0].startswith("-"):

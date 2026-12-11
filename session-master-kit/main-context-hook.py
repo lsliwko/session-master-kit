@@ -13,7 +13,7 @@ Config (optional) session-master-kit/session-master.json (or the older .claude/s
 Env: MAIN_CONTEXT_SOFT / MAIN_CONTEXT_HARD override, MAIN_CONTEXT_OFF=1 disables. Fails open: any error -> exit 0, no output.
 Manual: main-context-hook.py --check TRANSCRIPT  -> "context Nk soft/hard -> ok|SOFT|HARD" (exit 0 = under soft, 1 = soft, 2 = hard).
 """
-import importlib.util, json, os, sys
+import importlib.util, json, os, sys, time
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 _prev_bc = sys.dont_write_bytecode
@@ -25,20 +25,31 @@ sys.dont_write_bytecode = _prev_bc
 
 # 10.0.0: installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
 PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (P.env_project_dir() or os.getcwd())
+_FULL_CFG = {}
 CFG = {}
 for _p in (os.path.join(PROJECT, ".claude", "session-master.json"), os.path.join(KIT_DIR, "session-master.json")):
 	try:
 		with open(_p, encoding="utf-8") as _f:
-			_v = json.load(_f).get("main_context")
-		if _v is not None:
-			CFG = _v
+			_doc = json.load(_f)
+		if isinstance(_doc, dict):
+			_FULL_CFG.update(_doc)
+			_v = _doc.get("main_context")
+			if _v is not None:
+				CFG = _v
 	except Exception:
 		pass
 if not isinstance(CFG, dict):
 	CFG = {}
+STATE = P.env_state_dir() or (os.path.normpath(os.path.join(PROJECT, os.path.expanduser(_FULL_CFG["state_dir"])))
+                              if _FULL_CFG.get("state_dir") else
+                              os.path.expanduser("~/.cache/claude-master/" + os.path.basename(os.path.abspath(PROJECT))))
 SOFT = int(os.environ.get("MAIN_CONTEXT_SOFT") or CFG.get("soft", 200000))
 HARD = int(os.environ.get("MAIN_CONTEXT_HARD") or CFG.get("hard", 300000))
 BANNER = CFG.get("banner", "TIME FOR NEW SESSION!")
+IDLE_CFG = CFG.get("idle_cold_cache") if isinstance(CFG.get("idle_cold_cache"), dict) else {}
+IDLE_ENABLED = IDLE_CFG.get("enabled", True) is not False
+IDLE_MIN_CTX = int(IDLE_CFG.get("min_context", 120000))
+IDLE_MINUTES = float(IDLE_CFG.get("idle_minutes", 10))
 
 
 def last_context(path, nbytes=524288):
@@ -60,15 +71,35 @@ def level_of(ctx, soft=None, hard=None):
 	return 2 if ctx >= hard else (1 if ctx >= soft else 0)
 
 
-def message(ctx, path=None):
+def idle_cold_cache_message(ctx, path=None, now=None):
+	"""Warn when resuming a large session after the prompt cache has expired (idle >= IDLE_MINUTES)."""
+	if not IDLE_ENABLED or not path or ctx < IDLE_MIN_CTX:
+		return None
+	last_ts = P.last_request_timestamp(path, main_only=True)
+	if not last_ts:
+		return None
+	now_ts = time.time() if now is None else float(now)
+	idle_min = (now_ts - last_ts) / 60.0
+	if idle_min >= IDLE_MINUTES:
+		return ("COLD CACHE WARNING (main-context-hook): session is at %dk context after %.0f min idle "
+		        "(prompt cache expired). Continuing burns ~%dk fresh input tokens; prefer starting a fresh handover session (~16k)."
+		        % (ctx // 1000, idle_min, ctx // 1000))
+	return None
+
+
+def message(ctx, path=None, now=None):
 	soft, hard, banner = limits_for(path)
 	lvl = level_of(ctx, soft, hard)
+	parts = []
 	if lvl == 2:
-		return ("CONTEXT %dk >= %dk (main-context-hook): end EVERY output with the line `%s` and hand over now "
-		        "(nothing running, rules written down, handover rewritten)." % (ctx // 1000, hard // 1000, banner))
-	if lvl == 1:
-		return "CONTEXT %dk (soft %dk, hard %dk): suggest a new session at the next natural break." % (ctx // 1000, soft // 1000, hard // 1000)
-	return None
+		parts.append("CONTEXT %dk >= %dk (main-context-hook): end EVERY output with the line `%s` and hand over now "
+		             "(nothing running, rules written down, handover rewritten)." % (ctx // 1000, hard // 1000, banner))
+	elif lvl == 1:
+		parts.append("CONTEXT %dk (soft %dk, hard %dk): suggest a new session at the next natural break." % (ctx // 1000, soft // 1000, hard // 1000))
+	cold = idle_cold_cache_message(ctx, path=path, now=now)
+	if cold:
+		parts.append(cold)
+	return "\n".join(parts) if parts else None
 
 
 def check(path):
@@ -94,19 +125,21 @@ def main():
 		pass
 	raw = json.load(sys.stdin)
 	proto, data = P.normalize_hook_payload(raw)
-	# Antigravity PreInvocation fires before every model call in a turn; only evaluate once per user turn (invocationNum == 0)
+	sid = str(data.get("session_id") or "default")
+	nudges = P.pop_antigravity_nudges(STATE, sid) if proto == "antigravity" else []
+	# Antigravity PreInvocation fires before every model call in a turn; only evaluate context size once per user turn (invocationNum == 0)
 	if proto == "antigravity" and int(raw.get("invocationNum") or 0) != 0:
-		P.emit_context_injection(proto, "PreInvocation", None)
+		P.emit_context_injection(proto, "PreInvocation", "\n".join(nudges) if nudges else None)
 		return
 	if data.get("agent_id"):
-		P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", None)
+		P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", "\n".join(nudges) if nudges else None)
 		return
 	tp = os.path.expanduser(data.get("transcript_path") or "")
-	if not tp or not os.path.isfile(tp) or "subagents" in tp.replace("\\", "/").split("/")[:-1]:
-		P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", None)
-		return
-	msg = message(last_context(tp), path=tp)
-	P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", msg)
+	msg = None
+	if tp and os.path.isfile(tp) and "subagents" not in tp.replace("\\", "/").split("/")[:-1]:
+		msg = message(last_context(tp), path=tp)
+	combined = "\n".join([x for x in ([msg] + nudges) if x])
+	P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", combined or None)
 
 
 if __name__ == "__main__":

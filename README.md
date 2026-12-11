@@ -44,15 +44,15 @@ For command-line quick start examples, see [INSTRUCTIONS.md "Quick start"](INSTR
 - **Durable inbox.** Reports and questions from older sessions survive in a file-backed inbox.
 - **Question/task ledger.** Numbered `Q<n>` / `T<n>` in an append-only `docs/ledger.jsonl`, markdown views regenerated; master-only
   writes enforced by hooks.
-- **Reporting.** `report --daily|--weekly|--monthly`, grouped `--by task|category|kind|model|kit|activity|tool|file`, metric
-  tokens / time / spend (`t-spend`, `t-tokens` for master-session work); rework, default-OK and author-wait rates; detailed tracing
-  per item with `t-history N` / `q-history N`; `stats` and `tokens` per transcript and agent.
+- **Reporting.** `master.py report --daily|--weekly|--monthly`, grouped `--by task|category|kind|model|kit|activity|tool|file|provider`, metric
+  tokens / time / spend (`t-spend`, `t-tokens` for master-session work); rework, default-OK, author-wait, and cold-cache spike rates; detailed tracing
+  per item with `t-history N` / `q-history N`; `stats` (including `stats backfill`) and `tokens` per transcript and agent.
 - **Model tiering.** Top model (Opus) by default for master, design and judgement; Sonnet for reviews and checks; Haiku for
   read-only mechanical sweeps; Fable only as an exception, `brief --model fable` needs `--fable-reason "..."`.
 - **Token controls.** Fresh sessions at ~200k context, one owner agent per job, debounced user messages, opt-in sub-agent context cap,
   section search (`doc-search.py`) and code search (`code-search.py`) instead of whole-file reads.
-- **Plugins.** Project features in `session-master-kit/plugins/*.py` beside an unmodified `master.py`: commands, hook events, kit
-  actions; `master.py plugins --check`. Guide: [PLUGINS.md](PLUGINS.md), summary: [INSTRUCTIONS.md "Plugins"](INSTRUCTIONS.md#plugins).
+- **Plugins.** Project features in `session-master-kit/plugins/*.py` beside an unmodified `master.py` (zero-fork upgrades): commands, hook events, kit
+  actions; `master.py plugins --check`, `master.py plugin-api`, `master.py help <cmd>`. Guide: [PLUGINS.md](PLUGINS.md), summary: [INSTRUCTIONS.md "Plugins"](INSTRUCTIONS.md#plugins).
 - **Smaller tools.** Feedback ledger, build staleness check, keep-awake, TODO view, quote check after doc slimming.
 - **Multi-provider (10.4.0–10.5.0).** Native support for **Claude Code**, **Gemini (Antigravity IDE/App/CLI + Gemini CLI)**, and **GPT (OpenAI Codex)** via `session-master-kit/providers.py`: session detection, multi-protocol hooks, multi-provider transcript stats (`session-stats.py`), `model_tiers`, per-provider context thresholds, cross-provider mailbox (`post --to` / `inbox --for`), advisory file locks (`lock-files`), duplicate-read guard (`reread-guard-hook.py`), efficiency/USD reporting (`report --by provider`), `t-done --auto-size`, and live local dashboard (`dashboard.py` / `master.py dashboard`).
 - **Cross-platform.** macOS, Linux and Windows; tests run in GitHub Actions on every push.
@@ -80,7 +80,7 @@ rules; section search used 4 % of the tokens of whole-doc reads, code search 39 
 | `session-master-kit/master.py` | Lock, election, inbox, registry, ledger, reports, briefs, hooks, `install`, `migrate` |
 | `session-master-kit/*.py` | Hooks (brief, write gate, context cap), stats, doc/code search, feedback ledger, helpers |
 | `session-master-kit/templates/` | Hard rules, brief, handover, master handoff and start skill templates |
-| `examples/plugins/` | Example plugins: `deploy_gate`, `keep_awake`, `activity_log`, `task_progress` |
+| `examples/plugins/` | Example plugins: `deploy_gate`, `keep_awake`, `activity_log`, `task_progress`, `disk_space_guard`, `cloud_guard` |
 | `settings.*.example.json`, `session-master.example.json` | Hook settings (+ Windows variants) and example configuration |
 | `tests/` | Test scripts for macOS, Linux (Docker) and Windows |
 | `LICENSE` | MIT licence |

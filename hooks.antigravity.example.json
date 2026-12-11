@@ -17,6 +17,16 @@
         ]
       },
       {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ../session-master-kit/master.py hook",
+            "timeout": 10
+          }
+        ]
+      },
+      {
         "matcher": "invoke_subagent",
         "hooks": [
           {
@@ -34,6 +44,26 @@
           {
             "type": "command",
             "command": "python3 -I ../session-master-kit/master.py agent-hook",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ../session-master-kit/reread-guard-hook.py",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "run_command|read_file|edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ../session-master-kit/master.py post-hook",
             "timeout": 10
           }
         ]
