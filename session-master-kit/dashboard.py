@@ -1112,6 +1112,17 @@ def render_html(snap, auto_refresh=True):
   .panel-close:hover {{ color:var(--fg); background:#222736; border-color:var(--border); }}
   .card[data-panel-id] > h2, .card[data-panel-id] .chart-head {{ padding-right:24px; }}
   .card.panel-hidden {{ display:none; }}
+  .q-form {{ display:flex; flex-direction:column; gap:8px; }}
+  .q-textarea {{ width:100%; min-height:66px; background:#0f1117; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:8px 10px; font:inherit; font-size:13px; resize:vertical; }}
+  .q-textarea:focus {{ outline:none; border-color:var(--accent); }}
+  .q-actions {{ display:flex; flex-wrap:wrap; align-items:center; gap:8px; }}
+  .btn-primary {{ background:#1f6feb; color:#fff; border:1px solid #388bfd; border-radius:6px; padding:5px 12px; font-size:12px; font-weight:600; cursor:pointer; }}
+  .btn-primary:hover {{ background:#388bfd; }}
+  .btn-primary:disabled {{ opacity:.5; cursor:default; }}
+  .q-quick-opts {{ display:flex; flex-wrap:wrap; gap:6px; }}
+  .q-status {{ font-size:12px; }}
+  .q-status.ok {{ color:var(--ok); }}
+  .q-status.err {{ color:var(--danger); }}
 </style>
 </head>
 <body>
@@ -1337,10 +1348,67 @@ def render_html(snap, auto_refresh=True):
       extraFields.forEach(function(f) {{ html += '<div class="kv-k">' + esc(f.key) + '</div><div class="detail-body">' + esc(f.value) + '</div>'; }});
       html += '</div></div>';
     }}
+    if (data.auto_refresh) {{
+      const optMatches = String(q.question || '').match(/\([a-z]\)\s*[^()\n;]+/gi) || [];
+      html += '<div class="detail-section"><div class="detail-label">Answer Question</div><div class="q-form">';
+      if (q.default || optMatches.length) {{
+        html += '<div class="q-quick-opts">';
+        if (q.default) {{
+          html += '<button type="button" class="reset-btn" data-q-fill="OK">Accept Default (OK)</button>';
+        }}
+        optMatches.slice(0, 6).forEach(function(opt) {{
+          const clean = opt.trim().replace(/[?.!,;\s]+$/, '');
+          const label = clean.length > 42 ? clean.slice(0, 40) + '…' : clean;
+          html += '<button type="button" class="reset-btn" data-q-fill="' + esc(clean) + '">' + esc(label) + '</button>';
+        }});
+        html += '</div>';
+      }}
+      html += '<textarea id="smk-q-answer-input" class="q-textarea" placeholder="Type your answer (or click an option above)..."></textarea>';
+      html += '<div class="q-actions"><button type="button" id="smk-q-answer-submit" class="btn-primary">Submit Answer</button><span id="smk-q-answer-status" class="q-status"></span></div>';
+      html += '</div></div>';
+    }}
     html += '<div class="detail-section"><div class="detail-label">Answer via CLI</div>';
     html += '<div class="cmd-box">python3 -I session-master-kit/master.py q-answer ' + esc(q.id) + ' "answer text"</div></div>';
 
     bodyEl.innerHTML = html;
+    const ansInput = document.getElementById('smk-q-answer-input');
+    const ansBtn = document.getElementById('smk-q-answer-submit');
+    const ansStatus = document.getElementById('smk-q-answer-status');
+    bodyEl.querySelectorAll('button[data-q-fill]').forEach(function(b) {{
+      b.addEventListener('click', function() {{
+        if (ansInput) {{ ansInput.value = b.dataset.qFill; ansInput.focus(); }}
+      }});
+    }});
+    if (ansBtn && ansInput) {{
+      ansBtn.addEventListener('click', function() {{
+        const ans = ansInput.value.trim();
+        if (!ans) {{
+          if (ansStatus) {{ ansStatus.className = 'q-status err'; ansStatus.textContent = 'Please enter an answer first.'; }}
+          ansInput.focus();
+          return;
+        }}
+        ansBtn.disabled = true;
+        if (ansStatus) {{ ansStatus.className = 'q-status muted'; ansStatus.textContent = 'Saving answer...'; }}
+        fetch('/api/q-answer', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ id: q.id, answer: ans }})
+        }}).then(function(resp) {{
+          return resp.json().then(function(j) {{ return {{ ok: resp.ok && j.ok, data: j }}; }});
+        }}).then(function(res) {{
+          if (res.ok) {{
+            if (ansStatus) {{ ansStatus.className = 'q-status ok'; ansStatus.textContent = 'Answered! Refreshing...'; }}
+            setTimeout(function() {{ window.location.reload(); }}, 350);
+          }} else {{
+            ansBtn.disabled = false;
+            if (ansStatus) {{ ansStatus.className = 'q-status err'; ansStatus.textContent = (res.data && res.data.error) || 'Failed to save answer.'; }}
+          }}
+        }}).catch(function(err) {{
+          ansBtn.disabled = false;
+          if (ansStatus) {{ ansStatus.className = 'q-status err'; ansStatus.textContent = 'Request failed: ' + err; }}
+        }});
+      }});
+    }}
     modalOpen = true;
     modal.classList.add('open');
     modal.setAttribute('aria-hidden', 'false');
@@ -1599,24 +1667,101 @@ def render_html(snap, auto_refresh=True):
 """
 
 
+def _answer_question(qid, answer):
+	"""Answer open question Q<qid> via master.py q-answer (preserving ledger, views, and plugin events)."""
+	try:
+		n = int(str(qid).lstrip("Qq"))
+	except (TypeError, ValueError):
+		return False, "invalid question id"
+	if n <= 0:
+		return False, "question id must be positive"
+	text = str(answer or "").strip()
+	if not text:
+		return False, "answer cannot be empty"
+	if len(text) > 4000:
+		return False, "answer exceeds 4000 chars"
+	env = dict(os.environ)
+	env["SESSION_MASTER_PROJECT_DIR"] = M.PROJECT
+	env["CLAUDE_PROJECT_DIR"] = M.PROJECT
+	env["SESSION_MASTER_DIR"] = M.STATE
+	env["CLAUDE_MASTER_DIR"] = M.STATE
+	env["MASTER_NO_CAFFEINE"] = "1"
+	env["MASTER_NO_STATS"] = "1"
+	lock = M.read_lock()
+	if isinstance(lock, dict) and lock.get("pid"):
+		env["SESSION_MASTER_PID"] = str(lock["pid"])
+		env["CLAUDE_SESSION_PID"] = str(lock["pid"])
+	try:
+		proc = subprocess.run(
+			[sys.executable, "-I", os.path.join(KIT_DIR, "master.py"), "q-answer", str(n), text],
+			cwd=M.PROJECT,
+			env=env,
+			capture_output=True,
+			text=True,
+			timeout=20,
+		)
+	except Exception as ex:
+		return False, f"failed to run q-answer: {ex}"
+	if proc.returncode != 0:
+		err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+		return False, err
+	return True, (proc.stdout or f"Q{n} answered").strip()
+
+
 def serve(port=8765):
 	class Handler(BaseHTTPRequestHandler):
 		def log_message(self, fmt, *args):
 			pass
 
-		def do_GET(self):
-			snap = collect_snapshot()
-			if self.path.startswith("/api/snapshot"):
-				body = json.dumps(snap, indent=2).encode("utf-8")
-				ctype = "application/json; charset=utf-8"
-			else:
-				body = render_html(snap, auto_refresh=True).encode("utf-8")
-				ctype = "text/html; charset=utf-8"
-			self.send_response(200)
-			self.send_header("Content-Type", ctype)
+		def _send_json(self, code, payload):
+			body = json.dumps(payload, indent=2).encode("utf-8")
+			self.send_response(code)
+			self.send_header("Content-Type", "application/json; charset=utf-8")
 			self.send_header("Content-Length", str(len(body)))
 			self.end_headers()
 			self.wfile.write(body)
+
+		def do_GET(self):
+			snap = collect_snapshot()
+			if self.path.startswith("/api/snapshot"):
+				self._send_json(200, snap)
+				return
+			body = render_html(snap, auto_refresh=True).encode("utf-8")
+			self.send_response(200)
+			self.send_header("Content-Type", "text/html; charset=utf-8")
+			self.send_header("Content-Length", str(len(body)))
+			self.end_headers()
+			self.wfile.write(body)
+
+		def do_POST(self):
+			if not self.path.startswith("/api/q-answer"):
+				self._send_json(404, {"ok": False, "error": "not found"})
+				return
+			origin = self.headers.get("Origin") or ""
+			if origin and not (origin.startswith("http://127.0.0.1") or origin.startswith("http://localhost")):
+				self._send_json(403, {"ok": False, "error": "cross-origin POST blocked"})
+				return
+			try:
+				clen = int(self.headers.get("Content-Length") or "0")
+			except ValueError:
+				self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+				return
+			if clen <= 0 or clen > 16384:
+				self._send_json(400, {"ok": False, "error": "body must be 1..16384 bytes"})
+				return
+			try:
+				data = json.loads(self.rfile.read(clen).decode("utf-8"))
+			except Exception:
+				self._send_json(400, {"ok": False, "error": "invalid JSON body"})
+				return
+			if not isinstance(data, dict):
+				self._send_json(400, {"ok": False, "error": "JSON object required"})
+				return
+			ok, msg = _answer_question(data.get("id"), data.get("answer"))
+			if ok:
+				self._send_json(200, {"ok": True, "message": msg})
+			else:
+				self._send_json(400, {"ok": False, "error": msg})
 
 	srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
 	print(f"session-master dashboard listening on http://127.0.0.1:{port}/  (JSON: /api/snapshot; Ctrl-C to stop)")
