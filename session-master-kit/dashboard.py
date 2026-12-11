@@ -278,6 +278,314 @@ def _parse_md_fields(block):
 	return fields, order
 
 
+_SQLITE_INSPECT_CACHE = {}
+_SQLITE_PROBE_HISTORY = {}
+
+
+def _sqlite_metrics_path():
+	return os.path.join(M.STATE, "sqlite-metrics.jsonl")
+
+
+def _percentile(vals, pct):
+	if not vals:
+		return None
+	s = sorted(vals)
+	idx = int(round((pct / 100.0) * (len(s) - 1)))
+	idx = max(0, min(len(s) - 1, idx))
+	return float(s[idx])
+
+
+def _read_sqlite_metrics():
+	"""Read recorded SQLite query metrics from .state/sqlite-metrics.jsonl grouped by DB key."""
+	by_db = {}
+	all_ms = []
+	total_errors = 0
+	for row in M._jsonl(_sqlite_metrics_path()):
+		if not isinstance(row, dict):
+			continue
+		db_key = str(row.get("db") or "").replace("\\", "/").lstrip("./")
+		if not db_key:
+			continue
+		try:
+			ms = float(row.get("ms"))
+		except (TypeError, ValueError):
+			continue
+		ok = bool(row.get("ok", True))
+		ts = row.get("ts")
+		try:
+			ts_f = float(ts) if ts is not None else 0.0
+		except (TypeError, ValueError):
+			ts_f = 0.0
+		rec = {
+			"ts": ts_f,
+			"time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts_f)) if ts_f > 0 else "",
+			"tool": str(row.get("tool") or ""),
+			"op": str(row.get("op") or "query"),
+			"ms": round(ms, 3),
+			"ok": ok,
+		}
+		bucket = by_db.setdefault(db_key, {"ms": [], "errors": 0, "recent": []})
+		bucket["ms"].append(ms)
+		if not ok:
+			bucket["errors"] += 1
+			total_errors += 1
+		bucket["recent"].append(rec)
+		all_ms.append(ms)
+	return by_db, all_ms, total_errors
+
+
+def _discover_sqlite_dbs():
+	"""Discover SQLite database files under M.STATE (and CLAUDE_RAG_DIR if external)."""
+	found = []
+	seen = set()
+	roots = [M.STATE]
+	rag_env = os.environ.get("CLAUDE_RAG_DIR")
+	if rag_env and os.path.isdir(rag_env):
+		roots.append(os.path.abspath(rag_env))
+	for root in roots:
+		if not root or not os.path.isdir(root):
+			continue
+		for dirpath, dirnames, filenames in os.walk(root):
+			dirnames[:] = sorted(d for d in dirnames if not d.startswith(".git"))
+			for fn in sorted(filenames):
+				low = fn.lower()
+				if low.endswith(("-wal", "-shm", "-journal")):
+					continue
+				if not low.endswith((".sqlite", ".sqlite3", ".db")):
+					continue
+				full = os.path.abspath(os.path.join(dirpath, fn))
+				if full in seen:
+					continue
+				seen.add(full)
+				try:
+					rel = os.path.relpath(full, M.STATE).replace("\\", "/")
+					if rel.startswith(".."):
+						rel = os.path.basename(full)
+				except Exception:
+					rel = fn
+				found.append((rel, full))
+	return found
+
+
+def _inspect_sqlite_db(rel, full):
+	"""Inspect one SQLite DB read-only (cached by file+WAL mtime/size) plus a lightweight live read probe."""
+	try:
+		st = os.stat(full)
+	except OSError as exc:
+		return {"name": rel, "path": full, "status": "error", "error": str(exc)}
+	wal_path = full + "-wal"
+	shm_path = full + "-shm"
+	try:
+		wal_st = os.stat(wal_path)
+		wal_bytes, wal_mtime_ns = wal_st.st_size, wal_st.st_mtime_ns
+	except OSError:
+		wal_bytes, wal_mtime_ns = 0, 0
+	try:
+		shm_bytes = os.stat(shm_path).st_size
+	except OSError:
+		shm_bytes = 0
+
+	cache_key = (full, st.st_mtime_ns, st.st_size, wal_mtime_ns, wal_bytes)
+	cached = _SQLITE_INSPECT_CACHE.get(full)
+	probe_ms = None
+	conn = None
+	try:
+		conn = sqlite3.connect(f"file:{full}?mode=ro", uri=True, timeout=1.0)
+		conn.execute("PRAGMA query_only = ON")
+		tp0 = time.perf_counter()
+		conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+		probe_ms = round((time.perf_counter() - tp0) * 1000.0, 3)
+
+		if cached and cached.get("cache_key") == cache_key:
+			info = dict(cached["info"])
+		else:
+			objs = conn.execute(
+				"SELECT name, type, sql FROM sqlite_master WHERE type IN ('table','index')"
+			).fetchall()
+			jm_row = conn.execute("PRAGMA journal_mode").fetchone()
+			ps_row = conn.execute("PRAGMA page_size").fetchone()
+			pc_row = conn.execute("PRAGMA page_count").fetchone()
+			fc_row = conn.execute("PRAGMA freelist_count").fetchone()
+			uv_row = conn.execute("PRAGMA user_version").fetchone()
+			av_row = conn.execute("PRAGMA auto_vacuum").fetchone()
+
+			journal_mode = str(jm_row[0]).lower() if jm_row and jm_row[0] else "unknown"
+			page_size = int(ps_row[0]) if ps_row and ps_row[0] is not None else 0
+			page_count = int(pc_row[0]) if pc_row and pc_row[0] is not None else 0
+			freelist_count = int(fc_row[0]) if fc_row and fc_row[0] is not None else 0
+			user_version = int(uv_row[0]) if uv_row and uv_row[0] is not None else 0
+			auto_vacuum = int(av_row[0]) if av_row and av_row[0] is not None else 0
+
+			fts_bases = [n for n, t, s in objs if t == "table" and s and "VIRTUAL TABLE" in s.upper()]
+			shadow = set()
+			for b in fts_bases:
+				for suf in ("_data", "_idx", "_content", "_docsize", "_config"):
+					shadow.add(b + suf)
+
+			tables = []
+			total_rows = 0
+			for n, t, _s in objs:
+				if t != "table" or n.startswith("sqlite_") or n in shadow or n in fts_bases:
+					continue
+				esc_n = n.replace('"', '""')
+				try:
+					cnt = int(conn.execute(f'SELECT count(*) FROM "{esc_n}"').fetchone()[0])
+				except Exception:
+					cnt = 0
+				tables.append({"name": n, "rows": cnt})
+				total_rows += cnt
+			tables.sort(key=lambda r: (-r["rows"], r["name"]))
+			indexes = sorted(
+				n for n, t, _s in objs
+				if t == "index" and not n.startswith("sqlite_autoindex_")
+			)
+			info = {
+				"journal_mode": journal_mode,
+				"page_size": page_size,
+				"page_count": page_count,
+				"freelist_count": freelist_count,
+				"user_version": user_version,
+				"auto_vacuum": auto_vacuum,
+				"fts_tables": sorted(fts_bases),
+				"tables": tables,
+				"table_count": len(tables),
+				"index_count": len(indexes),
+				"indexes": indexes[:40],
+				"total_rows": total_rows,
+				"error": "",
+			}
+			_SQLITE_INSPECT_CACHE[full] = {"cache_key": cache_key, "info": info}
+	except Exception as exc:
+		info = {
+			"journal_mode": "unknown",
+			"page_size": 0,
+			"page_count": 0,
+			"freelist_count": 0,
+			"user_version": 0,
+			"auto_vacuum": 0,
+			"fts_tables": [],
+			"tables": [],
+			"table_count": 0,
+			"index_count": 0,
+			"indexes": [],
+			"total_rows": 0,
+			"error": str(exc),
+		}
+	finally:
+		if conn is not None:
+			try:
+				conn.close()
+			except Exception:
+				pass
+
+	if probe_ms is not None:
+		hist = _SQLITE_PROBE_HISTORY.setdefault(rel, [])
+		hist.append(probe_ms)
+		if len(hist) > 60:
+			del hist[:-60]
+		probe_avg = round(sum(hist) / len(hist), 3)
+		probe_p95 = round(_percentile(hist, 95) or probe_ms, 3)
+	else:
+		probe_avg = None
+		probe_p95 = None
+
+	wasted_bytes = int(info["freelist_count"]) * int(info["page_size"])
+	wasted_pct = round(info["freelist_count"] * 100.0 / info["page_count"], 1) if info["page_count"] else 0.0
+	size_bytes = int(st.st_size)
+	total_bytes = size_bytes + int(wal_bytes) + int(shm_bytes)
+	mtime_epoch = max(st.st_mtime, (wal_mtime_ns / 1e9) if wal_mtime_ns else 0.0)
+	return {
+		"name": rel,
+		"path": full,
+		"size_bytes": size_bytes,
+		"wal_bytes": int(wal_bytes),
+		"shm_bytes": int(shm_bytes),
+		"total_bytes": total_bytes,
+		"mtime_epoch": round(mtime_epoch, 3),
+		"mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime_epoch)) if mtime_epoch > 0 else "",
+		"wasted_bytes": wasted_bytes,
+		"wasted_pct": wasted_pct,
+		"probe_ms": probe_ms,
+		"probe_avg_ms": probe_avg,
+		"probe_p95_ms": probe_p95,
+		"probe_samples": len(_SQLITE_PROBE_HISTORY.get(rel) or []),
+		**info,
+	}
+
+
+def _collect_sqlite_stats():
+	"""Collect size, storage/PRAGMA, row counts, and query timing metrics for all SQLite DBs."""
+	metrics_by_db, all_ms, total_errors = _read_sqlite_metrics()
+	dbs = []
+	for rel, full in _discover_sqlite_dbs():
+		d = _inspect_sqlite_db(rel, full)
+		m = metrics_by_db.get(rel) or metrics_by_db.get(os.path.basename(full))
+		if m and m["ms"]:
+			ms_list = m["ms"]
+			last_rec = m["recent"][-1]
+			d["query_count"] = len(ms_list)
+			d["error_count"] = int(m["errors"])
+			d["avg_query_ms"] = round(sum(ms_list) / len(ms_list), 2)
+			d["p95_query_ms"] = round(_percentile(ms_list, 95) or 0.0, 2)
+			d["max_query_ms"] = round(max(ms_list), 2)
+			d["min_query_ms"] = round(min(ms_list), 2)
+			d["last_query_ms"] = round(float(last_rec["ms"]), 2)
+			d["last_op"] = last_rec["op"]
+			d["last_query_at"] = last_rec["time"]
+			d["query_source"] = "recorded"
+			d["recent_queries"] = list(reversed(m["recent"][-15:]))
+		else:
+			d["query_count"] = 0
+			d["error_count"] = 0
+			d["avg_query_ms"] = None
+			d["p95_query_ms"] = None
+			d["max_query_ms"] = None
+			d["min_query_ms"] = None
+			d["last_query_ms"] = None
+			d["last_op"] = ""
+			d["last_query_at"] = ""
+			d["query_source"] = "probe"
+			d["recent_queries"] = []
+		if d.get("error"):
+			d["status"] = "error"
+		elif d["wasted_pct"] >= 25.0 or d["error_count"] > 0 or d["wal_bytes"] > max(d["size_bytes"], 4 * 1024 * 1024):
+			d["status"] = "warn"
+		else:
+			d["status"] = "ok"
+		dbs.append(d)
+
+	dbs.sort(key=lambda x: (-x["total_bytes"], x["name"]))
+	total_bytes = sum(d["total_bytes"] for d in dbs)
+	total_size_bytes = sum(d["size_bytes"] for d in dbs)
+	total_wal_bytes = sum(d["wal_bytes"] for d in dbs)
+	total_rows = sum(d["total_rows"] for d in dbs)
+	total_tables = sum(d["table_count"] for d in dbs)
+	total_indexes = sum(d["index_count"] for d in dbs)
+	total_wasted = sum(d["wasted_bytes"] for d in dbs)
+	total_pages_bytes = sum(d["page_count"] * d["page_size"] for d in dbs)
+	wasted_pct = round(total_wasted * 100.0 / total_pages_bytes, 1) if total_pages_bytes else 0.0
+	probe_vals = [d["probe_avg_ms"] for d in dbs if d.get("probe_avg_ms") is not None]
+	return {
+		"sqlite_version": sqlite3.sqlite_version,
+		"db_count": len(dbs),
+		"total_bytes": total_bytes,
+		"total_size_bytes": total_size_bytes,
+		"total_wal_bytes": total_wal_bytes,
+		"total_rows": total_rows,
+		"total_tables": total_tables,
+		"total_indexes": total_indexes,
+		"total_wasted_bytes": total_wasted,
+		"wasted_pct": wasted_pct,
+		"total_queries": len(all_ms),
+		"total_errors": total_errors,
+		"avg_query_ms": round(sum(all_ms) / len(all_ms), 2) if all_ms else None,
+		"p95_query_ms": round(_percentile(all_ms, 95) or 0.0, 2) if all_ms else None,
+		"max_query_ms": round(max(all_ms), 2) if all_ms else None,
+		"avg_probe_ms": round(sum(probe_vals) / len(probe_vals), 2) if probe_vals else None,
+		"dbs": dbs,
+	}
+
+
 def _load_task_progress_db():
 	"""Read task_progress + task_progress_history from SQLite read-only when task_progress plugin is active."""
 	now = time.time()
@@ -963,6 +1271,7 @@ def collect_snapshot():
 	hourly_all, hourly_by_prov = _collect_hourly_tokens_24h(stats_rows)
 	master_prov = lock.get("provider") or latest_prov or ""
 	general_settings = _read_general_settings(master_provider=master_prov)
+	sqlite_stats = _collect_sqlite_stats()
 	return {
 		"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
 		"project": os.path.basename(M.PROJECT),
@@ -1011,6 +1320,7 @@ def collect_snapshot():
 		"open_questions": open_questions,
 		"questions_detail": questions_detail,
 		"file_locks": file_locks,
+		"sqlite": sqlite_stats,
 	}
 
 
@@ -1020,6 +1330,28 @@ def _fmt_k(n):
 	if n >= 1_000:
 		return f"{n / 1_000:.0f}k"
 	return str(int(n))
+
+
+def _fmt_bytes(n):
+	n = float(n or 0)
+	if n < 1024:
+		return f"{int(n)} B"
+	for unit in ("KB", "MB", "GB", "TB"):
+		n /= 1024.0
+		if n < 1024.0 or unit == "TB":
+			return f"{n:.2f} {unit}" if n < 10 else (f"{n:.1f} {unit}" if n < 100 else f"{n:.0f} {unit}")
+	return f"{n:.1f} TB"
+
+
+def _fmt_ms(ms):
+	if ms is None:
+		return "—"
+	v = float(ms)
+	if v < 10.0:
+		return f"{v:.2f} ms"
+	if v < 100.0:
+		return f"{v:.1f} ms"
+	return f"{v:.0f} ms"
 
 
 def _fmt_dur(sec):
@@ -1271,6 +1603,7 @@ def render_html(snap, auto_refresh=True):
 		"questions": snap.get("questions_detail") or [],
 		"master": snap.get("master") or {},
 		"general_settings": snap.get("general_settings") or {},
+		"sqlite": snap.get("sqlite") or {},
 		"has_task_progress": bool(TP is not None),
 		"task_categories": task_cats,
 		"auto_refresh": bool(auto_refresh),
@@ -1420,6 +1753,53 @@ def render_html(snap, auto_refresh=True):
 		f"<td>{_fmt_k(r['daily_tokens'])}</td><td>{_fmt_k(r['weekly_tokens'])}</td></tr>"
 		for r in (snap.get("tokens_by_agent") or [])
 	) or "<tr><td colspan='4' class='muted'>No agent token usage yet</td></tr>"
+
+	sq = snap.get("sqlite") or {}
+	sq_dbs = sq.get("dbs") or []
+	if sq.get("avg_query_ms") is not None:
+		sq_q_kpi = _fmt_ms(sq["avg_query_ms"])
+		sq_q_sub = f"p95 {_fmt_ms(sq.get('p95_query_ms'))} · {sq.get('total_queries', 0)} queries"
+	else:
+		sq_q_kpi = _fmt_ms(sq.get("avg_probe_ms"))
+		sq_q_sub = "read probe · 0 CLI queries"
+	sq_wal_sub = f"WAL {_fmt_bytes(sq.get('total_wal_bytes', 0))}" if sq.get("total_wal_bytes") else f"{sq.get('db_count', 0)} DBs"
+	sq_rows = []
+	for db in sq_dbs:
+		st_val = db.get("status") or "ok"
+		st_cls = "pill-failed" if st_val == "error" else ("pill-blocked" if st_val == "warn" else "pill-done")
+		if db.get("avg_query_ms") is not None:
+			q_cell = f"<b>{_fmt_ms(db['avg_query_ms'])}</b> <span class='muted'>({db['query_count']})</span>"
+			sort_ms = float(db["avg_query_ms"])
+		else:
+			q_cell = f"<span class='muted'>probe</span> {_fmt_ms(db.get('probe_avg_ms'))}"
+			sort_ms = float(db.get("probe_avg_ms") or 0.0)
+		wal_note = f" <span class='muted'>+{_fmt_bytes(db['wal_bytes'])} WAL</span>" if db.get("wal_bytes") else ""
+		jm = (db.get("journal_mode") or "?").upper()
+		frag_txt = f"{db.get('wasted_pct', 0):.1f}%"
+		sq_rows.append(
+			f"<tr class='data-row clickable sq-db-row' data-kind='sqlite' data-id='{e(db['name'])}' "
+			f"data-db='{e(db['name'])}' data-bytes='{int(db.get('total_bytes') or 0)}' "
+			f"data-avg-ms='{sort_ms:.4f}' data-queries='{int(db.get('query_count') or 0)}' "
+			f"data-rows='{int(db.get('total_rows') or 0)}' data-wasted='{float(db.get('wasted_pct') or 0.0):.2f}' "
+			f"tabindex='0' role='button' title='Click for tables, PRAGMA, and query details'>"
+			f"<td><code>{e(db['name'])}</code></td>"
+			f"<td>{_fmt_bytes(db.get('total_bytes', 0))}{wal_note}</td>"
+			f"<td>{q_cell}</td>"
+			f"<td>{_fmt_k(db.get('total_rows', 0))} <span class='muted'>({db.get('table_count', 0)}t)</span></td>"
+			f"<td><span class='pill {st_cls}'>{e(jm)}</span> <span class='muted'>{frag_txt}</span></td>"
+			f"</tr>"
+		)
+	sq_table_rows = "".join(sq_rows) or "<tr><td colspan='5' class='muted'>No SQLite databases found in state dir</td></tr>"
+	sq_err_html = (
+		f" · <span style='color:var(--danger)'>Errors: <b>{sq.get('total_errors', 0)}</b></span>"
+		if sq.get("total_errors") else ""
+	)
+	sq_summary_line = (
+		f"<div class='muted sq-details-line' style='margin-top:6px'>"
+		f"Tables: <b>{sq.get('total_tables', 0)}</b> · Indexes: <b>{sq.get('total_indexes', 0)}</b> · "
+		f"Freelist: <b>{_fmt_bytes(sq.get('total_wasted_bytes', 0))}</b> ({sq.get('wasted_pct', 0):.1f}%) · "
+		f"Avg probe: <b>{_fmt_ms(sq.get('avg_probe_ms'))}</b>{sq_err_html}</div>"
+	)
 
 	return f"""<!doctype html>
 <html lang="en">
@@ -1594,6 +1974,12 @@ def render_html(snap, auto_refresh=True):
   .uq-list {{ display:flex; flex-direction:column; gap:8px; }}
   .uq-item {{ border:1px solid var(--border); border-radius:8px; padding:7px 9px; background:#12151e; }}
   .uq-item .meter {{ height:7px; margin:5px 0 4px; }}
+  .sq-kpis {{ display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; margin-bottom:8px; }}
+  .sq-kpi {{ border:1px solid var(--border); border-radius:6px; padding:6px 8px; background:#12151e; }}
+  .sq-kpi-lbl {{ font-size:10px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); }}
+  .sq-kpi-val {{ font-size:15px; font-weight:600; margin-top:1px; }}
+  .sq-kpi-sub {{ font-size:11px; color:var(--muted); }}
+  tr.sq-db-row:hover td {{ background:#1e2330; }}
 </style>
 </head>
 <body>
@@ -1686,6 +2072,18 @@ def render_html(snap, auto_refresh=True):
     <h2>Advisory File Locks</h2>
     <div class="card-body">
       <ul>{lock_rows}</ul>
+    </div>
+  </div>
+  <div class="card" data-panel-id="sqlite" draggable="true">
+    <h2>SQLite ({sq.get('db_count', 0)}) <span class="muted" style="font-weight:400;text-transform:none">(v{e(sq.get('sqlite_version') or '?')} · click for details)</span></h2>
+    <div class="card-body">
+      <div class="sq-kpis">
+        <div class="sq-kpi"><div class="sq-kpi-lbl">Total Size</div><div class="sq-kpi-val">{_fmt_bytes(sq.get('total_bytes', 0))}</div><div class="sq-kpi-sub">{sq_wal_sub}</div></div>
+        <div class="sq-kpi"><div class="sq-kpi-lbl">Avg Query</div><div class="sq-kpi-val">{sq_q_kpi}</div><div class="sq-kpi-sub">{sq_q_sub}</div></div>
+        <div class="sq-kpi"><div class="sq-kpi-lbl">Total Rows</div><div class="sq-kpi-val">{_fmt_k(sq.get('total_rows', 0))}</div><div class="sq-kpi-sub">{sq.get('total_tables', 0)} tables · {sq.get('wasted_pct', 0):.1f}% free</div></div>
+      </div>
+      <table><tr><th>Database</th><th>Size</th><th>Avg Query</th><th>Rows</th><th>Mode / Free</th></tr>{sq_table_rows}</table>
+      {sq_summary_line}
     </div>
   </div>
   <div class="card" data-panel-id="general-settings" draggable="true">
@@ -1862,6 +2260,82 @@ def render_html(snap, auto_refresh=True):
     if (modalCloseTaskBtn) {{
       modalCloseTaskBtn.addEventListener('click', function() {{ openCloseItemModal('task', t.id); }});
     }}
+    modalOpen = true;
+    modal.classList.add('open');
+    modal.setAttribute('aria-hidden', 'false');
+    if (badgeEl) badgeEl.textContent = origBadge + ' · refresh paused';
+  }}
+
+  function fmtBytes(n) {{
+    let v = Number(n || 0);
+    if (v < 1024) return Math.round(v) + ' B';
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    for (let i = 0; i < units.length; i++) {{
+      v /= 1024;
+      if (v < 1024 || i === units.length - 1) {{
+        return (v < 10 ? v.toFixed(2) : (v < 100 ? v.toFixed(1) : v.toFixed(0))) + ' ' + units[i];
+      }}
+    }}
+    return v.toFixed(1) + ' TB';
+  }}
+
+  function fmtMs(ms) {{
+    if (ms == null) return '—';
+    const v = Number(ms);
+    if (isNaN(v)) return '—';
+    if (v < 10) return v.toFixed(2) + ' ms';
+    if (v < 100) return v.toFixed(1) + ' ms';
+    return Math.round(v) + ' ms';
+  }}
+
+  function openSqliteDb(name) {{
+    const sq = data.sqlite || {{}};
+    const db = (sq.dbs || []).find(function(x) {{ return String(x.name) === String(name); }});
+    if (!db) return;
+    const st = db.status || 'ok';
+    const stCls = st === 'error' ? 'pill-failed' : (st === 'warn' ? 'pill-blocked' : 'pill-done');
+    titleEl.innerHTML = 'SQLite · <code>' + esc(db.name) + '</code> <span class="pill ' + stCls + '">' + esc(st.toUpperCase()) + '</span>';
+    subEl.textContent = (db.path || '') + (db.mtime ? ' · updated ' + db.mtime : '');
+
+    let html = '<div class="kv-grid">';
+    html += '<div class="kv-k">Total Size</div><div><b>' + esc(fmtBytes(db.total_bytes)) + '</b> <span class="muted">(DB ' + esc(fmtBytes(db.size_bytes)) + ' · WAL ' + esc(fmtBytes(db.wal_bytes)) + ' · SHM ' + esc(fmtBytes(db.shm_bytes)) + ')</span></div>';
+    html += '<div class="kv-k">Pages / Freelist</div><div>' + esc(String(db.page_count || 0)) + ' × ' + esc(String(db.page_size || 0)) + ' B · freelist ' + esc(String(db.freelist_count || 0)) + ' (' + esc(fmtBytes(db.wasted_bytes)) + ', ' + esc(String(db.wasted_pct || 0)) + '%)</div>';
+    html += '<div class="kv-k">Journal / Pragma</div><div><code>' + esc(db.journal_mode || 'unknown') + '</code> · user_version ' + esc(String(db.user_version || 0)) + ' · auto_vacuum ' + esc(String(db.auto_vacuum || 0)) + '</div>';
+    html += '<div class="kv-k">Schema</div><div><b>' + esc(String(db.total_rows || 0)) + '</b> rows · ' + esc(String(db.table_count || 0)) + ' tables · ' + esc(String(db.index_count || 0)) + ' indexes' + ((db.fts_tables || []).length ? (' · FTS: <code>' + esc((db.fts_tables || []).join(', ')) + '</code>') : '') + '</div>';
+    if (db.query_count > 0) {{
+      html += '<div class="kv-k">Recorded Queries</div><div><b>' + esc(String(db.query_count)) + '</b> queries (errors: ' + esc(String(db.error_count || 0)) + ') · avg <b>' + esc(fmtMs(db.avg_query_ms)) + '</b> · p95 ' + esc(fmtMs(db.p95_query_ms)) + ' · min ' + esc(fmtMs(db.min_query_ms)) + ' · max ' + esc(fmtMs(db.max_query_ms)) + '</div>';
+      html += '<div class="kv-k">Last Query</div><div><code>' + esc(db.last_op || '—') + '</code> · ' + esc(fmtMs(db.last_query_ms)) + (db.last_query_at ? (' <span class="muted">at ' + esc(db.last_query_at) + '</span>') : '') + '</div>';
+    }} else {{
+      html += '<div class="kv-k">Recorded Queries</div><div class="muted">0 recorded CLI queries yet (run doc-search.py / code-search.py to record timings)</div>';
+    }}
+    html += '<div class="kv-k">Live Read Probe</div><div>last <b>' + esc(fmtMs(db.probe_ms)) + '</b> · avg ' + esc(fmtMs(db.probe_avg_ms)) + ' · p95 ' + esc(fmtMs(db.probe_p95_ms)) + ' <span class="muted">(' + esc(String(db.probe_samples || 0)) + ' samples)</span></div>';
+    if (db.error) {{
+      html += '<div class="kv-k">Error</div><div style="color:var(--danger)">' + esc(db.error) + '</div>';
+    }}
+    html += '</div>';
+
+    if ((db.tables || []).length) {{
+      html += '<div class="detail-section"><div class="detail-label">Tables (' + db.tables.length + ')</div>';
+      html += '<table><tr><th>Table</th><th>Rows</th></tr>';
+      db.tables.forEach(function(t) {{
+        html += '<tr><td><code>' + esc(t.name) + '</code></td><td>' + esc(String(t.rows)) + '</td></tr>';
+      }});
+      html += '</table></div>';
+    }}
+    if ((db.indexes || []).length) {{
+      html += '<div class="detail-section"><div class="detail-label">Indexes (' + db.indexes.length + ')</div>';
+      html += '<div class="detail-body"><code>' + esc(db.indexes.join(', ')) + '</code></div></div>';
+    }}
+    if ((db.recent_queries || []).length) {{
+      html += '<div class="detail-section"><div class="detail-label">Recent Queries (latest first)</div>';
+      html += '<table><tr><th>Time</th><th>Tool</th><th>Op</th><th>Duration</th><th>Status</th></tr>';
+      db.recent_queries.forEach(function(q) {{
+        html += '<tr><td>' + esc(q.time || '—') + '</td><td>' + esc(q.tool || '—') + '</td><td><code>' + esc(q.op || 'query') + '</code></td><td><b>' + esc(fmtMs(q.ms)) + '</b></td><td>' + (q.ok ? '<span class="pill pill-done">OK</span>' : '<span class="pill pill-failed">ERR</span>') + '</td></tr>';
+      }});
+      html += '</table></div>';
+    }}
+
+    bodyEl.innerHTML = html;
     modalOpen = true;
     modal.classList.add('open');
     modal.setAttribute('aria-hidden', 'false');
@@ -2190,6 +2664,7 @@ def render_html(snap, auto_refresh=True):
     if (card) {{
       if (card.dataset.kind === 'task') openTask(card.dataset.id);
       else if (card.dataset.kind === 'question') openQuestion(card.dataset.id);
+      else if (card.dataset.kind === 'sqlite') openSqliteDb(card.dataset.id);
     }}
   }});
   document.addEventListener('keydown', function(ev) {{
@@ -2199,6 +2674,7 @@ def render_html(snap, auto_refresh=True):
       const card = document.activeElement;
       if (card.dataset.kind === 'task') openTask(card.dataset.id);
       else if (card.dataset.kind === 'question') openQuestion(card.dataset.id);
+      else if (card.dataset.kind === 'sqlite') openSqliteDb(card.dataset.id);
     }}
   }});
   closeBtn.addEventListener('click', closeModal);
@@ -2331,6 +2807,12 @@ def render_html(snap, auto_refresh=True):
     ],
     'used-quotas': [
       {{ key: 'showAll', label: 'Show undetected providers', type: 'bool', def: false }},
+      MAX_HEIGHT_FIELD,
+      {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: false }}
+    ],
+    'sqlite': [
+      {{ key: 'sortBy', label: 'Sort databases by', type: 'select', def: 'bytes', options: [['bytes', 'Size (largest)'], ['avg_ms', 'Avg query ms (slowest)'], ['queries', 'Query count (most)'], ['rows', 'Rows (most)'], ['name', 'Name (A-Z)']] }},
+      {{ key: 'showDetails', label: 'Show storage & probe summary', type: 'bool', def: true }},
       MAX_HEIGHT_FIELD,
       {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: false }}
     ]
@@ -2564,6 +3046,17 @@ def render_html(snap, auto_refresh=True):
         }});
         setLimitNote(list, shown, items.length, 'used-quotas', 'providers');
       }}
+    }} else if (panelId === 'sqlite') {{
+      const table = card.querySelector('table');
+      sortTableRows(table, function(a, b) {{
+        if (cfg.sortBy === 'avg_ms') return parseFloat(b.dataset.avgMs || 0) - parseFloat(a.dataset.avgMs || 0);
+        if (cfg.sortBy === 'queries') return parseInt(b.dataset.queries || 0, 10) - parseInt(a.dataset.queries || 0, 10);
+        if (cfg.sortBy === 'rows') return parseInt(b.dataset.rows || 0, 10) - parseInt(a.dataset.rows || 0, 10);
+        if (cfg.sortBy === 'name') return String(a.dataset.db || '').localeCompare(String(b.dataset.db || ''));
+        return parseInt(b.dataset.bytes || 0, 10) - parseInt(a.dataset.bytes || 0, 10);
+      }});
+      const det = card.querySelector('.sq-details-line');
+      if (det) det.style.display = cfg.showDetails ? '' : 'none';
     }} else if (panelId === 'providers') {{
       const table = card.querySelector('table');
       sortTableRows(table, function(a, b) {{

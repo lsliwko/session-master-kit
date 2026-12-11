@@ -762,6 +762,32 @@ def cmd_stats(a):
           c.execute("select count(*) from ref").fetchone()[0], "refs")
 
 
+def _record_sqlite_metric(op, ms, ok=True):
+    try:
+        main = main_repo(find_project())
+        sd = project_config(main).get("state_dir")
+        st = os.environ.get("CLAUDE_MASTER_DIR") or (os.path.join(main, os.path.expanduser(sd)) if sd else
+                                                     os.path.expanduser("~/.cache/claude-master/" + os.path.basename(main)))
+        os.makedirs(st, exist_ok=True)
+        mp = os.path.join(st, "sqlite-metrics.jsonl")
+        try:
+            rel = os.path.relpath(db_path(), st).replace("\\", "/")
+            if rel.startswith(".."):
+                rel = os.path.basename(db_path())
+        except Exception:
+            rel = "rag/code.sqlite"
+        rec = {"ts": round(time.time(), 3), "db": rel, "tool": "code-search", "op": str(op), "ms": round(float(ms), 3), "ok": bool(ok)}
+        with open(mp, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+        if os.path.getsize(mp) > 262144:
+            with open(mp, encoding="utf-8", errors="replace") as f:
+                tail = f.readlines()[-1000:]
+            with open(mp, "w", encoding="utf-8") as f:
+                f.writelines(tail)
+    except Exception:
+        pass
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -775,7 +801,13 @@ def main(argv=None):
     p = sp.add_parser("hier"); p.add_argument("cls"); p.add_argument("-n", type=int, default=30); p.set_defaults(f=cmd_hier)
     p = sp.add_parser("stats"); p.set_defaults(f=cmd_stats)
     a = ap.parse_args(argv)
-    a.f(a)
+    t0 = time.perf_counter()
+    ok = False
+    try:
+        a.f(a)
+        ok = True
+    finally:
+        _record_sqlite_metric(a.cmd, (time.perf_counter() - t0) * 1000.0, ok=ok)
 
 
 if __name__ == "__main__":

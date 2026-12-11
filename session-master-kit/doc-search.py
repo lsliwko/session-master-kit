@@ -277,6 +277,28 @@ def cmd_stats(a):
           c.execute("select count(*) from chunks").fetchone()[0], "chunks")
 
 
+def _record_sqlite_metric(op, ms, ok=True):
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        mp = os.path.join(STATE, "sqlite-metrics.jsonl")
+        try:
+            rel = os.path.relpath(db_path(), STATE).replace("\\", "/")
+            if rel.startswith(".."):
+                rel = os.path.basename(db_path())
+        except Exception:
+            rel = "rag/docs.sqlite"
+        rec = {"ts": round(time.time(), 3), "db": rel, "tool": "doc-search", "op": str(op), "ms": round(float(ms), 3), "ok": bool(ok)}
+        with open(mp, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+        if os.path.getsize(mp) > 262144:
+            with open(mp, encoding="utf-8", errors="replace") as f:
+                tail = f.readlines()[-1000:]
+            with open(mp, "w", encoding="utf-8") as f:
+                f.writelines(tail)
+    except Exception:
+        pass
+
+
 def main():
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -290,7 +312,13 @@ def main():
     p = sp.add_parser("toc"); p.add_argument("file"); p.set_defaults(f=cmd_toc)
     p = sp.add_parser("stats"); p.set_defaults(f=cmd_stats)
     a = ap.parse_args()
-    a.f(a)
+    t0 = time.perf_counter()
+    ok = False
+    try:
+        a.f(a)
+        ok = True
+    finally:
+        _record_sqlite_metric(a.cmd, (time.perf_counter() - t0) * 1000.0, ok=ok)
 
 
 if __name__ == "__main__":

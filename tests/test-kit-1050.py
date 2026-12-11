@@ -1068,6 +1068,82 @@ class TestV1050Enhancements(unittest.TestCase):
 			except Exception:
 				srv.kill()
 
+	def test_sqlite_panel_and_metrics(self):
+		"""SQLite panel discovers state DBs, reports size/rows/PRAGMAs, and aggregates recorded query timings."""
+		import socket, sqlite3, urllib.request
+		rag_dir = os.path.join(self.state, "rag")
+		os.makedirs(rag_dir, exist_ok=True)
+		db_file = os.path.join(rag_dir, "docs.sqlite")
+		c = sqlite3.connect(db_file)
+		c.execute("PRAGMA journal_mode=WAL")
+		c.execute("CREATE TABLE files(path TEXT PRIMARY KEY, mtime REAL, size INT)")
+		c.execute("CREATE TABLE chunks(id INTEGER PRIMARY KEY, path TEXT, heading TEXT, text TEXT)")
+		c.execute("CREATE INDEX chunks_path ON chunks(path)")
+		c.execute("INSERT INTO files VALUES ('docs/a.md', 1.0, 100)")
+		c.execute("INSERT INTO chunks VALUES (1, 'docs/a.md', 'Intro', 'hello world')")
+		c.execute("INSERT INTO chunks VALUES (2, 'docs/a.md', 'Details', 'more text')")
+		c.commit()
+		c.close()
+
+		# Run doc-search stats against this project so it logs a real timing row
+		env = dict(self.env)
+		r = subprocess.run(
+			[sys.executable, "-I", os.path.join(self.kit, "doc-search.py"), "stats"],
+			cwd=self.proj, env=env, capture_output=True, text=True, timeout=10,
+		)
+		self.assertEqual(r.returncode, 0, r.stderr)
+		metrics_path = os.path.join(self.state, "sqlite-metrics.jsonl")
+		self.assertTrue(os.path.exists(metrics_path))
+		with open(metrics_path, "a", encoding="utf-8") as mf:
+			mf.write(json.dumps({"ts": time.time(), "db": "rag/docs.sqlite", "tool": "doc-search", "op": "q", "ms": 12.5, "ok": True}) + "\n")
+			mf.write(json.dumps({"ts": time.time(), "db": "rag/docs.sqlite", "tool": "doc-search", "op": "q", "ms": 27.5, "ok": True}) + "\n")
+
+		sock = socket.socket()
+		sock.bind(("127.0.0.1", 0))
+		port = sock.getsockname()[1]
+		sock.close()
+		srv = subprocess.Popen(
+			[sys.executable, "-I", os.path.join(self.kit, "dashboard.py"), "--port", str(port)],
+			cwd=self.proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+		)
+		try:
+			deadline = time.time() + 10
+			snap = None
+			while time.time() < deadline:
+				try:
+					with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=2) as resp:
+						if resp.status == 200:
+							snap = json.loads(resp.read().decode("utf-8"))
+							break
+				except Exception:
+					time.sleep(0.1)
+			self.assertIsNotNone(snap)
+			sq = snap.get("sqlite") or {}
+			self.assertGreaterEqual(sq.get("db_count", 0), 1)
+			self.assertGreater(sq.get("total_bytes", 0), 0)
+			self.assertGreaterEqual(sq.get("total_rows", 0), 3)
+			self.assertGreaterEqual(sq.get("total_queries", 0), 3)
+			self.assertIsNotNone(sq.get("avg_query_ms"))
+			self.assertIsNotNone(sq.get("p95_query_ms"))
+			docs_db = [d for d in (sq.get("dbs") or []) if d.get("name") == "rag/docs.sqlite"][0]
+			self.assertEqual(docs_db["table_count"], 2)
+			self.assertEqual(docs_db["total_rows"], 3)
+			self.assertEqual(docs_db["journal_mode"], "wal")
+			self.assertGreaterEqual(docs_db["query_count"], 3)
+			self.assertIsNotNone(docs_db["probe_ms"])
+
+			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
+				html_page = resp.read().decode("utf-8")
+				self.assertIn('data-panel-id="sqlite"', html_page)
+				self.assertIn("rag/docs.sqlite", html_page)
+				self.assertIn("openSqliteDb", html_page)
+		finally:
+			srv.terminate()
+			try:
+				srv.wait(timeout=5)
+			except Exception:
+				srv.kill()
+
 
 if __name__ == "__main__":
 	unittest.main()
