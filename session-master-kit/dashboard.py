@@ -1591,8 +1591,18 @@ def render_html(snap, auto_refresh=True):
     if (savedChartProv) setChartProvider(savedChartProv);
     const savedChartMode = readCookie('smk_chart_mode') || (function() {{ try {{ return sessionStorage.getItem('smk_chart_mode'); }} catch (e) {{ return ''; }} }})();
     if (savedChartMode) setChartMode(savedChartMode);
+    function findCard(node) {{
+      const el = node && node.nodeType === 1 ? node : (node && node.parentElement);
+      const c = el && el.closest ? el.closest('.card[data-panel-id]') : null;
+      return (c && c.parentElement === grid) ? c : null;
+    }}
     grid.addEventListener('dragstart', function(ev) {{
-      const card = ev.target.closest(':scope > .card[data-panel-id]');
+      const origin = ev.target && ev.target.nodeType === 1 ? ev.target : (ev.target && ev.target.parentElement);
+      if (origin && origin.closest && origin.closest('button, select, input, textarea, a')) {{
+        ev.preventDefault();
+        return;
+      }}
+      const card = findCard(ev.target);
       if (!card) return;
       draggingCard = card;
       card.classList.add('dragging');
@@ -1603,7 +1613,7 @@ def render_html(snap, auto_refresh=True):
     }});
     grid.addEventListener('dragover', function(ev) {{
       if (!draggingCard) return;
-      const target = ev.target.closest(':scope > .card[data-panel-id]');
+      const target = findCard(ev.target);
       if (!target || target === draggingCard) return;
       ev.preventDefault();
       if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
@@ -1613,19 +1623,22 @@ def render_html(snap, auto_refresh=True):
       target.classList.add('drag-over');
     }});
     grid.addEventListener('dragleave', function(ev) {{
-      const target = ev.target.closest(':scope > .card[data-panel-id]');
+      const target = findCard(ev.target);
       if (target && !target.contains(ev.relatedTarget)) target.classList.remove('drag-over');
     }});
     grid.addEventListener('drop', function(ev) {{
       if (!draggingCard) return;
-      const target = ev.target.closest(':scope > .card[data-panel-id]');
+      const target = findCard(ev.target);
       if (!target || target === draggingCard) return;
       ev.preventDefault();
       target.classList.remove('drag-over');
-      const rect = target.getBoundingClientRect();
-      const after = (ev.clientY - rect.top) > rect.height * 0.5 || (ev.clientX - rect.left) > rect.width * 0.65;
-      grid.insertBefore(draggingCard, after ? target.nextSibling : target);
-      savePanelOrder();
+      const cards = Array.from(grid.children);
+      const fromIdx = cards.indexOf(draggingCard);
+      const toIdx = cards.indexOf(target);
+      if (fromIdx >= 0 && toIdx >= 0) {{
+        grid.insertBefore(draggingCard, fromIdx < toIdx ? target.nextSibling : target);
+        savePanelOrder();
+      }}
     }});
     grid.addEventListener('dragend', function() {{
       if (draggingCard) draggingCard.classList.remove('dragging');

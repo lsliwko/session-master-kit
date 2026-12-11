@@ -305,6 +305,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("smk-q-answer-input", dash_html.stdout)
 		self.assertIn("panel-close", dash_html.stdout)
 		self.assertIn('data-panel-id="chart-24h" draggable="true"', dash_html.stdout)
+		self.assertNotIn("closest(':scope", dash_html.stdout)
 
 	def test_dashboard_answer_question_endpoint(self):
 		import socket, urllib.request
