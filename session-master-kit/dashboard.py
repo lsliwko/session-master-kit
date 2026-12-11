@@ -1337,6 +1337,54 @@ def render_html(snap, auto_refresh=True):
 		"<span id='smk-gs-status' class='q-status'></span></div>"
 		if auto_refresh else ""
 	)
+	uq_rows = []
+	for pc in gs.get("providers_catalog") or []:
+		q = pc.get("quota") or {}
+		q_st = q.get("status") or "unknown"
+		q_rem = q.get("remaining_pct")
+		q_win = q.get("window") or ""
+		u24 = int(q.get("used_24h_tokens") or 0)
+		u7 = int(q.get("used_7d_tokens") or 0)
+		usd7 = float(q.get("used_7d_usd") or 0.0)
+		is_active = bool(pc.get("is_master") or pc.get("enabled") or pc.get("detected") or (q_rem is not None) or (u7 > 0))
+		if q_rem is not None:
+			used_pct = round(max(0.0, min(100.0, 100.0 - float(q_rem))), 1)
+			bar_w = max(2.0, used_pct) if used_pct > 0 else 0
+			bar_cls_q = "danger" if q_st == "exhausted" else ("warn" if q_st == "low" else "ok")
+			st_pill = (
+				f"<span class='pill pill-failed'>EXHAUSTED ({used_pct:.0f}% used)</span>" if q_st == "exhausted"
+				else (f"<span class='pill pill-blocked'>LOW ({used_pct:.0f}% used)</span>" if q_st == "low"
+				      else f"<span class='pill pill-done'>{used_pct:.0f}% used</span>")
+			)
+			meta_bits = [f"<b>{used_pct:.0f}%</b> used · <b>{float(q_rem):.0f}%</b> left"]
+			if q_win:
+				meta_bits.append(f"Window: {e(q_win)}")
+			if q.get("resets_at"):
+				meta_bits.append(f"Resets: {e(q['resets_at'])}")
+			if u7 > 0:
+				meta_bits.append(f"7d: {_fmt_k(u7)} (${usd7:.2f})")
+			if q.get("source"):
+				meta_bits.append(e(q["source"]))
+		else:
+			bar_w = 0
+			bar_cls_q = "idle"
+			st_pill = "<span class='pill pill-idle'>NO LIMIT SET</span>"
+			meta_bits = [f"24h: {_fmt_k(u24)}", f"7d: {_fmt_k(u7)} (${usd7:.2f})"]
+		set_btn = (
+			f"<button type='button' class='gs-quota-btn' data-gs-quota-prov='{e(pc['id'])}' "
+			f"title='Set or clear used/remaining quota for {e(pc['label'])}'>Set Quota</button>"
+			if auto_refresh else ""
+		)
+		master_tag = "<span class='pill pill-in_progress'>MASTER</span>" if pc.get("is_master") else ""
+		uq_rows.append(
+			f"<div class='uq-item' data-uq-active='{'1' if is_active else '0'}' data-uq-prov='{e(pc['id'])}'>"
+			f"<div class='task-head'><span class='task-title'><b>{e(pc['label'])}</b></span>"
+			f"<span class='pill-group'>{master_tag}{st_pill}{set_btn}</span></div>"
+			f"<div class='meter'><div class='{bar_cls_q}' style='width:{bar_w}%'></div></div>"
+			f"<div class='task-meta muted'>{' · '.join(meta_bits)}</div>"
+			f"</div>"
+		)
+	used_quotas_html = "<div class='uq-list'>" + "".join(uq_rows) + "</div>" if uq_rows else "<p class='muted'>No providers configured</p>"
 	add_task_btn_html = (
 		'<button type="button" id="smk-add-task-btn" class="btn-add-task" '
 		'title="Submit a new task for the master session to process &amp; decide">+ Add Task</button>'
@@ -1377,7 +1425,7 @@ def render_html(snap, auto_refresh=True):
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Session Master — {e(snap['project'])}</title>
+<title>Session Master Kit — {e(snap['project'])}</title>
 <link rel="icon" type="{e(fav_mime.split(';')[0])}" href="{fav_uri}">
 <style>
   :root {{ --bg:#0f1117; --card:#171a23; --fg:#e6edf3; --muted:#8b949e; --ok:#3fb950; --warn:#d29922; --danger:#f85149; --accent:#58a6ff; --border:#2b313f; }}
@@ -1543,10 +1591,13 @@ def render_html(snap, auto_refresh=True):
   .gs-quota-cfg {{ display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin-top:8px; font-size:11px; color:var(--muted); }}
   .gs-quota-cfg input[type="number"] {{ width:46px; background:#0f1117; color:var(--fg); border:1px solid var(--border); border-radius:4px; padding:2px 4px; font-size:11px; }}
   .gs-actions {{ display:flex; align-items:center; gap:8px; margin-top:8px; }}
+  .uq-list {{ display:flex; flex-direction:column; gap:8px; }}
+  .uq-item {{ border:1px solid var(--border); border-radius:8px; padding:7px 9px; background:#12151e; }}
+  .uq-item .meter {{ height:7px; margin:5px 0 4px; }}
 </style>
 </head>
 <body>
-<h1><span>Session Master — {e(snap['project'])}</span><span class="hdr-right"><select id="smk-refresh-select" class="chart-select" title="Dashboard auto-refresh interval" aria-label="Auto-refresh interval"><option value="0">Refresh: Off</option><option value="5">Refresh: 5s</option><option value="10">Refresh: 10s</option><option value="30">Refresh: 30s</option><option value="60">Refresh: 60s</option><option value="300">Refresh: 5m</option></select><button type="button" id="smk-panels-btn" class="reset-btn" aria-expanded="false" aria-controls="smk-panels-menu">Panels ▾</button><div id="smk-panels-menu" class="panels-menu" role="menu"></div><button type="button" id="smk-reset-layout" class="reset-btn" title="Reset panel order, visibility, and settings to default">Reset layout</button><span id="smk-refresh-badge" class="badge">kit {e(snap['kit_version'])} · auto-refresh 5s · {e(snap['generated_at'])}</span></span></h1>
+<h1><span>Session Master Kit — {e(snap['project'])}</span><span class="hdr-right"><select id="smk-refresh-select" class="chart-select" title="Dashboard auto-refresh interval" aria-label="Auto-refresh interval"><option value="0">Refresh: Off</option><option value="5">Refresh: 5s</option><option value="10">Refresh: 10s</option><option value="30">Refresh: 30s</option><option value="60">Refresh: 60s</option><option value="300">Refresh: 5m</option></select><button type="button" id="smk-panels-btn" class="reset-btn" aria-expanded="false" aria-controls="smk-panels-menu">Panels ▾</button><div id="smk-panels-menu" class="panels-menu" role="menu"></div><button type="button" id="smk-reset-layout" class="reset-btn" title="Reset panel order, visibility, and settings to default">Reset layout</button><span id="smk-refresh-badge" class="badge">kit {e(snap['kit_version'])} · auto-refresh 5s · {e(snap['generated_at'])}</span></span></h1>
 <div class="grid" id="smk-grid">
   <div class="card" data-panel-id="context" draggable="true">
     <h2>Context Window ({e(ctx['provider'] or 'n/a')} · {e(ctx['model'] or 'n/a')})</h2>
@@ -1570,6 +1621,12 @@ def render_html(snap, auto_refresh=True):
     <h2>By Provider</h2>
     <div class="card-body">
       <table><tr><th>Provider</th><th>Rows</th><th>Fresh</th><th>Total In</th><th>Est USD</th></tr>{prov_rows}</table>
+    </div>
+  </div>
+  <div class="card" data-panel-id="used-quotas" draggable="true">
+    <h2>Used Quotas</h2>
+    <div class="card-body">
+      {used_quotas_html}
     </div>
   </div>
   <div class="card card-wide" data-panel-id="chart-24h" draggable="true">
@@ -2271,6 +2328,11 @@ def render_html(snap, auto_refresh=True):
     'general-settings': [
       MAX_HEIGHT_FIELD,
       {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: false }}
+    ],
+    'used-quotas': [
+      {{ key: 'showAll', label: 'Show undetected providers', type: 'bool', def: false }},
+      MAX_HEIGHT_FIELD,
+      {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: false }}
     ]
   }};
   function readCookie(name) {{
@@ -2489,6 +2551,19 @@ def render_html(snap, auto_refresh=True):
       if (det) det.style.display = cfg.showDetails ? '' : 'none';
       const cold = card.querySelector('.cold-cache-line');
       if (cold) cold.style.display = cfg.showColdCache ? '' : 'none';
+    }} else if (panelId === 'used-quotas') {{
+      const list = body.querySelector('.uq-list');
+      if (list) {{
+        const items = Array.from(list.querySelectorAll(':scope > .uq-item'));
+        let shown = 0;
+        items.forEach(function(item) {{
+          const active = item.dataset.uqActive === '1';
+          const vis = cfg.showAll || active;
+          item.style.display = vis ? '' : 'none';
+          if (vis) shown += 1;
+        }});
+        setLimitNote(list, shown, items.length, 'used-quotas', 'providers');
+      }}
     }} else if (panelId === 'providers') {{
       const table = card.querySelector('table');
       sortTableRows(table, function(a, b) {{
@@ -3007,7 +3082,7 @@ def render_html(snap, auto_refresh=True):
         saveGeneralSettings({{ enabled_providers: checked, follow_master_only: false }});
       }});
     }});
-    listEl.querySelectorAll('.gs-quota-btn[data-gs-quota-prov]').forEach(function(btn) {{
+    document.querySelectorAll('.gs-quota-btn[data-gs-quota-prov]').forEach(function(btn) {{
       btn.addEventListener('click', function(ev) {{
         ev.preventDefault();
         ev.stopPropagation();

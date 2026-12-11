@@ -1044,6 +1044,12 @@ class TestV1050Enhancements(unittest.TestCase):
 				with urllib.request.urlopen(req, timeout=5) as resp:
 					return resp.status, json.loads(resp.read().decode("utf-8"))
 
+			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
+				html_page = resp.read().decode("utf-8")
+				self.assertIn("Session Master Kit", html_page)
+				self.assertIn('data-panel-id="used-quotas"', html_page)
+				self.assertIn("99% used", html_page)
+
 			code, body = post_json("/api/general-settings", {
 				"quota_thresholds": {"warn_below_pct": 25, "block_below_pct": 10, "skip_exhausted": True},
 			})
