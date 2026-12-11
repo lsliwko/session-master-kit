@@ -18,6 +18,7 @@ jobs:
         include:
           - { os: ubuntu-latest, python: "3.12" }
           - { os: ubuntu-22.04, python: "3.8" }   # oldest supported Python
+          # macOS runs in the optional `macos` job below (see the reason there), not in this required matrix.
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -27,8 +28,13 @@ jobs:
         run: bash tests/test-kit.sh
 
   macos:
-    # Optional and outside `release` needs: the hosted macOS runner fails intermittently or may not start
-    # at all (queued until cancelled). Neither case blocks the release; a test failure is reported as a warning.
+    # Why macOS is optional:
+    # - GitHub-hosted macOS runners are a scarce pool: a job can wait in the queue until it is cancelled, or fail
+    #   for runner reasons unrelated to the kit. A required macOS job would then block every release.
+    # - The kit's macOS code paths are the POSIX paths the required Ubuntu jobs already test (Python 3.8 + 3.12),
+    #   and the kit is developed and run day to day on macOS, so macOS-only breakage shows up locally first.
+    # So: own job, not in `release` needs, `timeout-minutes` caps a stuck queue, `continue-on-error` keeps a
+    # failure from failing the run; a test failure is still reported as a warning annotation.
     name: macos-latest / Python 3.12 (optional)
     runs-on: macos-latest
     timeout-minutes: 20
@@ -64,7 +70,7 @@ jobs:
     # After all tests pass on a push to main: if tag v<VERSION> does not exist yet, create it and a GitHub
     # release with the kit zip attached and the matching CHANGELOG.md section as release notes.
     name: Tag + release v<VERSION>
-    needs: [unix, windows]
+    needs: [unix, windows]   # not `macos`: it is optional (see the macos job)
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     # One release job at a time: two quick pushes otherwise both see "no tag" and the second create fails.
     concurrency:
