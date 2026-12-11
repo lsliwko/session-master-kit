@@ -1,6 +1,6 @@
 # Session-master kit
 
-Coordination for many Claude Code sessions and sub-agents working on one project. Long sessions get expensive, so it pays to start a
+Coordination for many **Claude Code**, **Gemini (Antigravity IDE/App/CLI & Gemini CLI)**, and **GPT (OpenAI Codex)** sessions and sub-agents working on one project. Long sessions get expensive, so it pays to start a
 new session once the context grows large, but the old session often still has agents running. The kit makes the newest session the
 **master**: older sessions finish their own work, report to it and go idle, sub-agents follow the project's rules (enforced by hooks,
 not left to the model to remember), and every task, question and token is recorded.
@@ -18,18 +18,27 @@ Ask your agent: "Install the session-master kit from https://github.com/lsliwko/
    `session-master.json` there are never replaced.
 2. Copy `session-master-kit/templates/hard-rules.md` to `docs/hard-rules.md`; optionally `session-master.example.json` to
    `session-master-kit/session-master.json`.
-3. Merge `settings.hooks.example.json` (Windows: `settings.hooks.windows.example.json`) into `.claude/settings.json`.
+3. Configure hooks for your agent(s):
+   - **Claude Code:** merge `settings.hooks.example.json` (Windows: `settings.hooks.windows.example.json`) into `.claude/settings.json`.
+   - **Antigravity (Gemini):** copy `hooks.antigravity.example.json` to `.agents/hooks.json`.
+   - **Gemini CLI / OpenAI Codex:** see `settings.hooks.gemini-cli.example.json` and `settings.hooks.codex.example.json`.
 4. Paste the rules from `INSTRUCTIONS.md` into your `AGENTS.md` or `CLAUDE.md`.
 
 An older install in `tools/session-master/` (or a forked copy): `python3 -I session-master-kit/master.py migrate [--from DIR]`.
 
 ## Live dashboard
 
-Run `python3 -I session-master-kit/dashboard.py --port 8765` (or `master.py dashboard --port 8765`) for a zero-dependency local web UI (`http://127.0.0.1:8765/`, JSON at `/api/snapshot`). It auto-refreshes every **5 seconds** (pausing automatically while a detail modal is open; refreshing transcript stats at most once every 15 seconds) and shows context window meter, spend & cache hit rate, provider breakdown, **daily / weekly tokens by task group**, **daily / weekly tokens by agent**, top activities, **clickable open tasks with progress bars, status badges & ETA** (with `examples/plugins/task_progress.py` providing `t-reg --est`, `t-est` for master/sub-agent estimate updates, and `t-progress`), **clickable open questions**, running processes/agents, and advisory file locks:
+Run `python3 -I session-master-kit/dashboard.py --port 8765` (or `master.py dashboard --port 8765`) for a zero-dependency local web UI (`http://127.0.0.1:8765/`, JSON at `/api/snapshot`). It supports configurable auto-refresh (**Off / 5s / 10s / 30s / 60s / 5m**, pausing automatically while a modal, menu, or drag is active), cookie-persisted **drag-and-drop panel reordering**, a **Panels** visibility menu + per-panel **`×`** close buttons, and displays:
+- **Context Window** meter for the master session and all sub-agents across providers
+- **Efficiency & Spend** (estimated USD, cache hit rate, re-reads, and cold-cache spikes)
+- **Token Usage (Last 24h)** stacked bar chart (Input / Output / Cache Create / Cache Read) with a **provider selector** (All / Claude Code / Gemini / GPT)
+- **Daily / weekly tokens** by task group and by agent, plus top activities
+- **Clickable Open Tasks** with importance badges (`CRITICAL` / `HIGH` / `MEDIUM` / `LOW`), progress bars, status badges & ETA (`examples/plugins/task_progress.py`: `t-reg`, `t-est`, `t-progress`) + **Recently Completed** tasks
+- **Clickable Open Questions** with inline **Answer Question** submission (`POST /api/q-answer`), running processes/agents, and advisory file locks
 
-| Multi-provider & sub-agent view | Live project snapshot |
-|---|---|
-| ![Multi-provider dashboard](docs/dashboard-multi-agent.png) | ![Live project dashboard](docs/dashboard-live.png) |
+| Open tasks, 24h token chart & controls | Multi-provider & sub-agent view | Live project snapshot |
+|---|---|---|
+| ![Dashboard tasks & 24h chart](docs/dashboard-tasks.png) | ![Multi-provider dashboard](docs/dashboard-multi-agent.png) | ![Live project dashboard](docs/dashboard-live.png) |
 
 For command-line quick start examples, see [INSTRUCTIONS.md "Quick start"](INSTRUCTIONS.md#quick-start).
 
@@ -47,8 +56,7 @@ For command-line quick start examples, see [INSTRUCTIONS.md "Quick start"](INSTR
 - **Reporting.** `master.py report --daily|--weekly|--monthly`, grouped `--by task|category|kind|model|kit|activity|tool|file|provider`, metric
   tokens / time / spend (`t-spend`, `t-tokens` for master-session work); rework, default-OK, author-wait, and cold-cache spike rates; detailed tracing
   per item with `t-history N` / `q-history N`; `stats` (including `stats backfill`) and `tokens` per transcript and agent.
-- **Model tiering.** Top model (Opus) by default for master, design and judgement; Sonnet for reviews and checks; Haiku for
-  read-only mechanical sweeps; Fable only as an exception, `brief --model fable` needs `--fable-reason "..."`.
+- **Model tiering.** Provider-aware `model_tiers` (`top`, `mid`, `light`, `deep`): Opus / Gemini Pro / GPT-5 for master, design and judgement; Sonnet / Flash / GPT-5-mini for reviews and checks; Haiku / Flash Lite / GPT-5-nano for read-only mechanical sweeps; Fable / deep tier only as an exception (`brief --model fable` needs `--fable-reason "..."`).
 - **Token controls.** Fresh sessions at ~200k context, one owner agent per job, debounced user messages, opt-in sub-agent context cap,
   section search (`doc-search.py`) and code search (`code-search.py`) instead of whole-file reads.
 - **Plugins.** Project features in `session-master-kit/plugins/*.py` beside an unmodified `master.py` (zero-fork upgrades): commands, hook events, kit
@@ -65,7 +73,7 @@ rules; section search used 4 % of the tokens of whole-doc reads, code search 39 
 
 ## Requirements
 
-- Claude Code with hooks, and `ListAgents` / `SendMessage` for messages between sessions on the same machine.
+- One or more supported coding agents with hooks: **Claude Code**, **Gemini (Antigravity IDE/App/CLI or Gemini CLI)**, or **GPT (OpenAI Codex)** (cross-provider coordination works via `post --to` / `inbox --for` and `lock-files`).
 - Python 3.8 or newer, standard library only. macOS, Linux or Windows 10/11 (PowerShell). On Windows use `python` or `py -3`.
 - Per-OS limits: [INSTRUCTIONS.md "Known limits"](INSTRUCTIONS.md#known-limits).
 

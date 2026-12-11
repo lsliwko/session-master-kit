@@ -291,6 +291,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("gemini", snap["hourly_tokens_24h_by_provider"])
 		self.assertGreater(sum(b["input"] for b in snap["hourly_tokens_24h_by_provider"]["gemini"]), 0)
 		self.assertIn("Token Usage (Last 24h)", dash_html.stdout)
+		self.assertIn('rel="icon"', dash_html.stdout)
 		self.assertIn("smk-chart-fresh", dash_html.stdout)
 		self.assertIn("smk-chart-provider", dash_html.stdout)
 		self.assertIn("Claude Code", dash_html.stdout)

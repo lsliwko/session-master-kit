@@ -931,6 +931,21 @@ def _safe_json_for_script(obj):
 	return json.dumps(obj, ensure_ascii=False).replace("</", "<\\/")
 
 
+_FAVICON_SVG = (
+	'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+	'<rect width="64" height="64" rx="14" fill="#0f1117"/>'
+	'<rect x="4" y="4" width="56" height="56" rx="11" fill="none" stroke="#2b313f" stroke-width="2"/>'
+	'<rect x="13" y="34" width="9" height="17" rx="2.5" fill="#58a6ff"/>'
+	'<rect x="27" y="23" width="9" height="28" rx="2.5" fill="#3fb950"/>'
+	'<rect x="41" y="14" width="9" height="37" rx="2.5" fill="#d29922"/>'
+	'</svg>'
+)
+_FAVICON_DATA_URI = (
+	"data:image/svg+xml,"
+	+ _FAVICON_SVG.replace("%", "%25").replace("#", "%23").replace('"', "'").replace("<", "%3C").replace(">", "%3E")
+)
+
+
 def render_html(snap, auto_refresh=True):
 	e = html.escape
 	ctx = snap["context"]
@@ -1027,6 +1042,7 @@ def render_html(snap, auto_refresh=True):
 <head>
 <meta charset="utf-8">
 <title>Session Master — {e(snap['project'])}</title>
+<link rel="icon" type="image/svg+xml" href="{_FAVICON_DATA_URI}">
 <style>
   :root {{ --bg:#0f1117; --card:#171a23; --fg:#e6edf3; --muted:#8b949e; --ok:#3fb950; --warn:#d29922; --danger:#f85149; --accent:#58a6ff; --border:#2b313f; }}
   body {{ margin:0; padding:16px; background:var(--bg); color:var(--fg); font:13px/1.5 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif; }}
@@ -1358,7 +1374,7 @@ def render_html(snap, auto_refresh=True):
           html += '<button type="button" class="reset-btn" data-q-fill="OK">Accept Default (OK)</button>';
         }}
         optMatches.slice(0, 6).forEach(function(opt) {{
-          const clean = opt.trim().replace(/[?.!,;\s]+$/, '');
+          const clean = opt.trim().replace(/[?.!,;\\s]+$/, '');
           const label = clean.length > 42 ? clean.slice(0, 40) + '…' : clean;
           html += '<button type="button" class="reset-btn" data-q-fill="' + esc(clean) + '">' + esc(label) + '</button>';
         }});
@@ -1736,6 +1752,15 @@ def serve(port=8765):
 			self.wfile.write(body)
 
 		def do_GET(self):
+			if self.path in ("/favicon.ico", "/favicon.svg"):
+				body = _FAVICON_SVG.encode("utf-8")
+				self.send_response(200)
+				self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+				self.send_header("Cache-Control", "public, max-age=86400")
+				self.send_header("Content-Length", str(len(body)))
+				self.end_headers()
+				self.wfile.write(body)
+				return
 			snap = collect_snapshot()
 			if self.path.startswith("/api/snapshot"):
 				self._send_json(200, snap)
