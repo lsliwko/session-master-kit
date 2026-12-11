@@ -41,6 +41,7 @@ PROVIDER_METADATA = {
 		"bins": ("claude",),
 		"dirs": ("~/.claude",),
 		"envs": ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_PID", "ANTHROPIC_API_KEY"),
+		"subagent_cli": "claude -p",
 	},
 	"gemini": {
 		"label": "Gemini / Antigravity",
@@ -48,13 +49,15 @@ PROVIDER_METADATA = {
 		"bins": ("agy", "gemini", "antigravity"),
 		"dirs": ("~/.gemini",),
 		"envs": ("ANTIGRAVITY_CONVERSATION_ID", "GEMINI_SESSION_ID", "GEMINI_API_KEY"),
+		"subagent_cli": "gemini -p",
 	},
 	"gpt": {
-		"label": "GPT / Codex",
+		"label": "OpenAI / Codex (GPT)",
 		"hooks_file": ".codex/hooks.json",
 		"bins": ("codex", "codex-cli"),
 		"dirs": ("~/.codex",),
 		"envs": ("CODEX_SESSION_ID", "OPENAI_SESSION_ID", "OPENAI_API_KEY"),
+		"subagent_cli": "codex exec",
 	},
 	"cursor": {
 		"label": "Cursor Agent",
@@ -83,6 +86,7 @@ PROVIDER_METADATA = {
 		"bins": ("opencode",),
 		"dirs": ("~/.local/share/opencode", "~/.config/opencode"),
 		"envs": ("OPENCODE_SESSION_ID",),
+		"subagent_cli": "opencode run",
 	},
 	"aider": {
 		"label": "Aider",
@@ -90,6 +94,7 @@ PROVIDER_METADATA = {
 		"bins": ("aider",),
 		"dirs": ("~/.aider",),
 		"envs": ("AIDER_SESSION_ID",),
+		"subagent_cli": "aider --message",
 	},
 	"copilot": {
 		"label": "GitHub Copilot CLI",
@@ -97,6 +102,7 @@ PROVIDER_METADATA = {
 		"bins": ("copilot",),
 		"dirs": ("~/.copilot", "~/.config/gh-copilot"),
 		"envs": ("COPILOT_SESSION_ID", "GITHUB_COPILOT_SESSION_ID"),
+		"subagent_cli": "copilot -p",
 	},
 	"kiro": {
 		"label": "Kiro / Amazon Q",
@@ -111,6 +117,7 @@ PROVIDER_METADATA = {
 		"bins": ("ollama", "llama-server", "lms"),
 		"dirs": ("~/.ollama",),
 		"envs": ("OLLAMA_HOST", "OLLAMA_MODELS"),
+		"subagent_cli": "ollama run",
 	},
 }
 
@@ -139,9 +146,13 @@ DEFAULT_PRICING = {
 	"flash-lite": (0.075, 0.019, 0.075, 0.3),
 	"flash": (0.3, 0.075, 0.3, 1.2),
 	"pro": (2.5, 0.25, 2.5, 15.0),
+	"gpt-6": (1.25, 0.125, 1.25, 10.0),
 	"gpt-5-mini": (0.25, 0.025, 0.25, 2.0),
 	"gpt-5-nano": (0.05, 0.005, 0.05, 0.4),
 	"gpt-5": (1.25, 0.125, 1.25, 10.0),
+	"gpt-4o": (2.5, 1.25, 2.5, 10.0),
+	"codex": (1.25, 0.125, 1.25, 10.0),
+	"gpt": (1.25, 0.125, 1.25, 10.0),
 	"o3": (2.0, 0.5, 2.0, 8.0),
 	"deepseek-chat": (0.27, 0.07, 0.27, 1.1),
 	"deepseek-r1": (0.55, 0.14, 0.55, 2.19),
@@ -1317,7 +1328,7 @@ def parse_codex_transcript(path):
 			ts = r.get("timestamp")
 			rtype = r.get("type")
 			payload = r.get("payload") if isinstance(r.get("payload"), dict) else {}
-			if rtype == "session_meta":
+			if rtype in ("session_meta", "turn_context", "token_usage_record"):
 				model = payload.get("model") or model
 			elif rtype == "event_msg" and payload.get("type") == "token_count":
 				info = payload.get("info") if isinstance(payload.get("info"), dict) else {}

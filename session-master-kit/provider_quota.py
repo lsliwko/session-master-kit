@@ -138,7 +138,7 @@ def save_quota_override(state_dir, provider, remaining_pct=None, window="weekly"
 	if pct < 0.0 or pct > 100.0:
 		return False, "remaining_pct must be between 0 and 100"
 	clean_win = str(window or "weekly").strip().lower()
-	if clean_win not in ("5h", "daily", "weekly", "monthly", "custom"):
+	if clean_win not in ("5h", "daily", "weekly", "monthly", "rolling", "custom"):
 		clean_win = "weekly"
 	resets_epoch = _parse_iso_epoch(resets_at)
 	os.makedirs(state_dir, exist_ok=True)
@@ -207,11 +207,12 @@ def resolve_thresholds(config=None, general_settings=None):
 	return out
 
 
-def _collect_local_stats_usage(state_dir, now=None):
+def _collect_local_stats_usage(state_dir, config=None, now=None):
 	"""Aggregate 24h and 7d token + estimated USD usage per provider from <state>/session-stats.jsonl."""
 	now_ts = time.time() if now is None else float(now)
 	cut_24h = now_ts - 86400.0
 	cut_7d = now_ts - 7.0 * 86400.0
+	pricing = config.get("pricing") if isinstance(config, dict) else None
 	per = {p: {"tokens_24h": 0, "tokens_7d": 0, "usd_24h": 0.0, "usd_7d": 0.0, "sessions_7d": 0} for p in P.PROVIDERS}
 	if not state_dir:
 		return per
@@ -231,8 +232,17 @@ def _collect_local_stats_usage(state_dir, now=None):
 					continue
 				if not isinstance(row, dict) or row.get("kind") == "archive_rollup":
 					continue
-				sid = row.get("session") or row.get("session_id") or row.get("agent") or ""
+				sid = row.get("file") or row.get("session") or row.get("session_id") or row.get("agent") or ""
 				ts = _parse_iso_epoch(row.get("ts") or row.get("recorded_at") or row.get("mtime"))
+				if ts is None and row.get("start"):
+					st_ts = _parse_iso_epoch(row.get("start"))
+					if st_ts is not None:
+						dur = 0.0
+						try:
+							dur = max(0.0, float(row.get("duration_s") or 0.0))
+						except (TypeError, ValueError):
+							dur = 0.0
+						ts = min(now_ts, st_ts + dur)
 				if ts is None:
 					ts = now_ts
 				key = (str(row.get("provider") or ""), str(sid), str(row.get("kind") or ""))
@@ -256,8 +266,16 @@ def _collect_local_stats_usage(state_dir, now=None):
 				prov = "gpt"
 			else:
 				continue
-		toks = int(row.get("total_in") or 0) + int(row.get("out") or 0)
-		usd = float(row.get("est_usd") or 0.0)
+		toks = int(row.get("total_in") or 0) + int(row.get("output") or row.get("out") or 0)
+		if row.get("est_usd") is not None:
+			try:
+				usd = float(row.get("est_usd") or 0.0)
+			except (TypeError, ValueError):
+				usd = 0.0
+		elif hasattr(P, "estimate_usd"):
+			usd = float(P.estimate_usd(row, pricing) or 0.0)
+		else:
+			usd = 0.0
 		per[prov]["tokens_7d"] += toks
 		per[prov]["usd_7d"] += usd
 		per[prov]["sessions_7d"] += 1
@@ -270,16 +288,32 @@ def _collect_local_stats_usage(state_dir, now=None):
 	return per
 
 
+def _format_window_minutes(win_mins):
+	if not win_mins:
+		return "window"
+	wm = int(win_mins)
+	if wm >= 40000:
+		return "monthly"
+	if wm >= 9000:
+		return "weekly"
+	if wm >= 1200:
+		return "daily"
+	if wm >= 60 and wm % 60 == 0:
+		return f"{wm // 60}h"
+	return f"{wm}m"
+
+
 def _probe_codex_native(now=None):
 	"""Read latest Codex rollout JSONL rate_limits telemetry (local, zero network)."""
 	now_ts = time.time() if now is None else float(now)
 	codex_home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
-	pattern = os.path.join(codex_home, "sessions", "*", "*", "*", "rollout-*.jsonl")
-	files = glob.glob(pattern)
+	files = glob.glob(os.path.join(codex_home, "sessions", "*", "*", "*", "rollout-*.jsonl"))
+	files += glob.glob(os.path.join(codex_home, "sessions", "*", "rollout-*.jsonl"))
+	files = list(dict.fromkeys(files))
 	if not files:
 		return None
 	files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
-	for fp in files[:3]:
+	for fp in files[:10]:
 		try:
 			size = os.path.getsize(fp)
 			with open(fp, "rb") as f:
@@ -294,8 +328,9 @@ def _probe_codex_native(now=None):
 				rl = (d.get("payload") or {}).get("rate_limits")
 				if not isinstance(rl, dict):
 					continue
+				plan = str(rl.get("plan_type") or "").strip()
+				windows = []
 				used_candidates = []
-				best_window = ""
 				best_resets = None
 				for slot in ("primary", "secondary"):
 					blk = rl.get(slot)
@@ -307,31 +342,48 @@ def _probe_codex_native(now=None):
 						continue
 					up = blk.get("used_percent")
 					if up is not None:
-						used_candidates.append((float(up), blk.get("window_minutes"), resets_at))
-				if rl.get("rate_limit_reached_type"):
+						u_val = max(0.0, min(100.0, float(up)))
+						r_val = round(100.0 - u_val, 1)
+						w_lbl = _format_window_minutes(blk.get("window_minutes"))
+						windows.append({
+							"slot": slot,
+							"window": w_lbl,
+							"used_pct": round(u_val, 1),
+							"remaining_pct": r_val,
+							"resets_at": _fmt_epoch_iso(resets_at),
+						})
+						used_candidates.append((u_val, w_lbl, resets_at))
+						if best_resets is None and resets_at:
+							best_resets = resets_at
+				if rl.get("rate_limit_reached_type") or rl.get("spend_control_reached"):
+					reason = rl.get("rate_limit_reached_type") or "spend_control"
 					return {
 						"remaining_pct": 0.0,
-						"window": "limit",
+						"window": windows[0]["window"] if windows else "limit",
 						"resets_at": _fmt_epoch_iso(best_resets),
 						"source": "codex-telemetry",
-						"detail": f"rate_limit_reached ({rl.get('rate_limit_reached_type')})",
+						"plan": plan,
+						"windows": windows,
+						"detail": f"OpenAI Codex rate limit reached ({reason})" + (f" · plan: {plan}" if plan else ""),
 					}
 				if not used_candidates:
 					continue
-				used_pct, win_mins, resets_at = max(used_candidates, key=lambda x: x[0])
+				used_pct, best_window, resets_at = max(used_candidates, key=lambda x: x[0])
 				rem_pct = round(max(0.0, min(100.0, 100.0 - used_pct)), 1)
-				if win_mins:
-					wm = int(win_mins)
-					best_window = "monthly" if wm >= 40000 else ("weekly" if wm >= 9000 else ("daily" if wm >= 1200 else f"{wm}m"))
-				else:
-					best_window = "window"
-				plan = rl.get("plan_type") or ""
-				detail = f"Codex {best_window} window: {rem_pct:.0f}% remaining" + (f" (plan: {plan})" if plan else "")
+				win_parts = [f"{w['window']}: {w['used_pct']:.0f}% used" for w in windows]
+				credits = rl.get("credits") if isinstance(rl.get("credits"), dict) else {}
+				cred_bit = ""
+				if credits.get("has_credits") and credits.get("balance") is not None:
+					cred_bit = f" · credits: {credits.get('balance')}"
+				plan_bit = f" (plan: {plan})" if plan else ""
+				detail = f"OpenAI Codex{plan_bit} · " + " · ".join(win_parts) + cred_bit
 				return {
 					"remaining_pct": rem_pct,
 					"window": best_window,
 					"resets_at": _fmt_epoch_iso(resets_at),
 					"source": "codex-telemetry",
+					"plan": plan,
+					"windows": windows,
 					"detail": detail,
 				}
 		except Exception:
@@ -339,8 +391,104 @@ def _probe_codex_native(now=None):
 	return None
 
 
+_GLOG_LINE_RE = re.compile(r"^([IWEF])(\d{2})(\d{2})\s+(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?\s+")
+_RESET_IN_RE = re.compile(r"Resets in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?", re.I)
+
+
+def _parse_glog_epoch(month_s, day_s, hh_s, mm_s, ss_s, now_ts):
+	try:
+		now_dt = datetime.datetime.fromtimestamp(now_ts)
+		year = now_dt.year
+		dt = datetime.datetime(year, int(month_s), int(day_s), int(hh_s), int(mm_s), int(ss_s))
+		# Handle year boundary (e.g. Dec 31 log read on Jan 1)
+		if dt.timestamp() > now_ts + 86400.0 * 7:
+			dt = dt.replace(year=year - 1)
+		return dt.timestamp()
+	except Exception:
+		return None
+
+
+def _probe_gemini_native(now=None):
+	"""Inspect Antigravity/Gemini local CLI logs for HTTP 429 RESOURCE_EXHAUSTED cooldown & recovery (zero network)."""
+	now_ts = time.time() if now is None else float(now)
+	gem_home = os.path.expanduser(os.environ.get("GEMINI_HOME") or "~/.gemini")
+	log_files = glob.glob(os.path.join(gem_home, "antigravity", "log", "cli-*.log"))
+	cli_link = os.path.join(gem_home, "antigravity", "cli.log")
+	if not log_files and os.path.isfile(cli_link):
+		log_files = [cli_link]
+	if not log_files:
+		return None
+	log_files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+
+	latest_err_ts = None
+	latest_reset_epoch = None
+	latest_ok_ts = None
+	for fp in log_files[:2]:
+		try:
+			size = os.path.getsize(fp)
+			with open(fp, "rb") as f:
+				if size > 524288:
+					f.seek(size - 524288)
+					f.readline()
+				lines = f.read().decode("utf-8", errors="ignore").splitlines()
+		except Exception:
+			continue
+		for line in lines:
+			m = _GLOG_LINE_RE.match(line)
+			if not m:
+				continue
+			lvl, mo, dy, hh, mm, ss = m.groups()
+			ts = _parse_glog_epoch(mo, dy, hh, mm, ss, now_ts)
+			if ts is None:
+				continue
+			if ("RESOURCE_EXHAUSTED" in line or "HTTP 429" in line or "Individual quota reached" in line):
+				if latest_err_ts is None or ts >= latest_err_ts:
+					latest_err_ts = ts
+					rm = _RESET_IN_RE.search(line)
+					if rm and any(rm.groups()):
+						hrs = int(rm.group(1) or 0)
+						mins = int(rm.group(2) or 0)
+						secs = int(rm.group(3) or 0)
+						latest_reset_epoch = ts + hrs * 3600 + mins * 60 + secs
+					else:
+						latest_reset_epoch = None
+			elif lvl == "I" and ("streamGenerateContent" in line or "generateContent" in line):
+				if latest_ok_ts is None or ts >= latest_ok_ts:
+					latest_ok_ts = ts
+
+	if latest_err_ts is None:
+		return None
+
+	recovered_by_request = (latest_ok_ts is not None) and (latest_ok_ts > latest_err_ts)
+	active_cooldown = (
+		(not recovered_by_request)
+		and (
+			(latest_reset_epoch is not None and latest_reset_epoch > now_ts)
+			or (latest_reset_epoch is None and (now_ts - latest_err_ts) <= 3600.0)
+		)
+	)
+	if active_cooldown:
+		resets_str = _fmt_epoch_iso(latest_reset_epoch) if latest_reset_epoch else ""
+		detail = "Antigravity quota reached (429)" + (f" · resets {resets_str}" if resets_str else "")
+		return {
+			"remaining_pct": 0.0,
+			"window": "rolling",
+			"resets_at": resets_str,
+			"source": "antigravity-log",
+			"detail": detail,
+		}
+	# Recent 429 within last 24h that has already reset/recovered: surface context without falsely marking exhausted
+	if (now_ts - latest_err_ts) <= 86400.0:
+		ref_str = _fmt_epoch_iso(latest_reset_epoch or latest_err_ts)
+		return {
+			"recovered_note": f"Last 429 reset {ref_str} (active)",
+			"last_reset_at": ref_str,
+		}
+	return None
+
+
 def _probe_recent_rate_limit_errors(provider, now=None, lookback_seconds=3600):
-	"""Scan recent local transcript tails for explicit rate-limit/quota-exhausted error markers."""
+	"""Scan recent local transcript tails for active rate-limit/quota-exhausted error markers."""
 	now_ts = time.time() if now is None else float(now)
 	cut = now_ts - lookback_seconds
 	candidates = []
@@ -376,6 +524,13 @@ def _probe_recent_rate_limit_errors(provider, now=None, lookback_seconds=3600):
 					continue
 				if not isinstance(d, dict):
 					continue
+				# If a newer successful assistant response exists after any earlier rate-limit, stop — quota recovered
+				if d.get("type") == "assistant" and d.get("isApiErrorMessage") is not True:
+					msg = d.get("message")
+					if isinstance(msg, dict) and msg.get("usage"):
+						break
+				if d.get("role") == "assistant" and not d.get("error") and d.get("usage"):
+					break
 				err_text = ""
 				if d.get("isApiErrorMessage") is True:
 					msg = d.get("message")
@@ -486,11 +641,12 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 		state_dir = state_dir or def_state
 		config = config if config is not None else def_cfg
 	thresholds = resolve_thresholds(config=config, general_settings=general_settings)
-	stats_all = _stats if _stats is not None else _collect_local_stats_usage(state_dir, now=now_ts)
+	stats_all = _stats if _stats is not None else _collect_local_stats_usage(state_dir, config=config, now=now_ts)
 	st = stats_all.get(prov) or {"tokens_24h": 0, "tokens_7d": 0, "usd_24h": 0.0, "usd_7d": 0.0, "sessions_7d": 0}
 	overrides = _overrides if _overrides is not None else load_quota_overrides(state_dir)
 
 	probe = None
+	recovered_note = ""
 	# 1. Manual/CLI override (unless expired past resets_epoch)
 	ov = overrides.get(prov)
 	if isinstance(ov, dict) and ov.get("remaining_pct") is not None:
@@ -514,10 +670,17 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 		if isinstance(cmds, dict) and cmds.get(prov):
 			probe = _run_probe_command(cmds.get(prov))
 
-	# 3. Native local telemetry (Codex rollout rate_limits, or recent rate-limit errors)
+	# 3. Native local telemetry (Codex rollout rate_limits, Antigravity cli.log 429 cooldown, or recent rate-limit errors)
 	if probe is None:
 		if prov == "gpt":
 			probe = _probe_codex_native(now=now_ts)
+		elif prov == "gemini":
+			gem_native = _probe_gemini_native(now=now_ts)
+			if isinstance(gem_native, dict):
+				if gem_native.get("remaining_pct") is not None:
+					probe = gem_native
+				elif gem_native.get("recovered_note"):
+					recovered_note = gem_native["recovered_note"]
 		if probe is None:
 			probe = _probe_recent_rate_limit_errors(prov, now=now_ts)
 
@@ -527,16 +690,22 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 
 	rem_pct = probe["remaining_pct"] if probe else None
 	status = _classify(rem_pct, thresholds)
+	default_detail = (
+		f"7d local usage: {st['tokens_7d']:,} tok (${st['usd_7d']:.2f})" if st["tokens_7d"] > 0 else "No quota signal recorded"
+	)
+	if recovered_note:
+		default_detail = f"{recovered_note} · {default_detail}" if st["tokens_7d"] > 0 else recovered_note
 	return {
 		"provider": prov,
 		"remaining_pct": rem_pct,
 		"status": status,
 		"window": probe["window"] if probe else "",
 		"resets_at": probe["resets_at"] if probe else "",
-		"source": probe["source"] if probe else "local-stats",
-		"detail": probe["detail"] if probe else (
-			f"7d local usage: {st['tokens_7d']:,} tok (${st['usd_7d']:.2f})" if st["tokens_7d"] > 0 else "No quota signal recorded"
-		),
+		"source": probe["source"] if probe else ("antigravity-log" if recovered_note else "local-stats"),
+		"detail": probe["detail"] if probe else default_detail,
+		"plan": (probe.get("plan") or "") if probe else "",
+		"windows": (probe.get("windows") or []) if probe else [],
+		"recovered_note": recovered_note,
 		"used_24h_tokens": st["tokens_24h"],
 		"used_7d_tokens": st["tokens_7d"],
 		"used_24h_usd": st["usd_24h"],
@@ -553,7 +722,7 @@ def probe_all_providers(state_dir=None, config=None, general_settings=None, now=
 		_proj, def_state, def_cfg = _resolve_project_and_config()
 		state_dir = state_dir or def_state
 		config = config if config is not None else def_cfg
-	stats = _collect_local_stats_usage(state_dir, now=now_ts)
+	stats = _collect_local_stats_usage(state_dir, config=config, now=now_ts)
 	overrides = load_quota_overrides(state_dir)
 	return {
 		p: probe_provider_quota(p, state_dir=state_dir, config=config, general_settings=general_settings, now=now_ts, _stats=stats, _overrides=overrides)

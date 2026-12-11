@@ -75,22 +75,100 @@ def _general_settings_path():
 	return os.path.join(M.STATE, "general-settings.json")
 
 
-def _read_general_settings(master_provider=None):
-	"""Load project general settings (allowed session providers; default = master session provider only)."""
+_DEFAULT_ACTIVITY_NAMES = (
+	"editing",
+	"reading code",
+	"compile/test runs",
+	"searching",
+	"reading docs",
+	"image work",
+	"web",
+	"agent spawning",
+	"waiting/monitoring",
+	"reading other",
+	"shell other",
+)
+_MAX_RULE_ACTIVITIES = 50
+_MAX_ACTIVITY_NAME_LEN = 80
+_MAX_INSTRUCTIONS_LEN = 2000
+
+
+def _available_activities(extra=None):
+	"""Return ordered, deduplicated list of selectable activity names (config report rules + defaults + observed)."""
+	rep = M.CONFIG.get("report") if isinstance(M.CONFIG.get("report"), dict) else {}
+	out = []
+	seen = set()
+
+	def _add(name):
+		s = str(name or "").strip()
+		if s and len(s) <= _MAX_ACTIVITY_NAME_LEN and s not in seen:
+			seen.add(s)
+			out.append(s)
+
+	for r in (rep.get("activities_add") or []):
+		if isinstance(r, dict):
+			_add(r.get("name"))
+	cfg_acts = rep.get("activities")
+	if isinstance(cfg_acts, list) and cfg_acts:
+		for r in cfg_acts:
+			if isinstance(r, dict):
+				_add(r.get("name"))
+			elif isinstance(r, str):
+				_add(r)
+	else:
+		for name in _DEFAULT_ACTIVITY_NAMES:
+			_add(name)
+	for name in (extra or []):
+		_add(name)
+	return out
+
+
+def _normalize_provider_rules(raw_rules):
+	"""Normalize {provider_id: {activities: [...], instructions: str}} dropping empty/unknown entries."""
+	if not isinstance(raw_rules, dict):
+		return {}
+	out = {}
+	for k, v in raw_rules.items():
+		pid = str(k or "").strip().lower()
+		if pid not in P.PROVIDERS or not isinstance(v, dict):
+			continue
+		acts = []
+		seen = set()
+		raw_acts = v.get("activities")
+		if isinstance(raw_acts, list):
+			for a in raw_acts:
+				s = str(a or "").strip()
+				if s and len(s) <= _MAX_ACTIVITY_NAME_LEN and s not in seen:
+					seen.add(s)
+					acts.append(s)
+				if len(acts) >= _MAX_RULE_ACTIVITIES:
+					break
+		instr = str(v.get("instructions") or "").strip()[:_MAX_INSTRUCTIONS_LEN]
+		if acts or instr:
+			out[pid] = {"activities": acts, "instructions": instr}
+	return out
+
+
+def _read_general_settings(master_provider=None, extra_activities=None):
+	"""Load project general settings (allowed session providers, per-provider task rules & instructions)."""
 	lock = M.read_lock() or {}
 	mp = (master_provider or lock.get("provider") or P.env_provider_hint() or "claude").strip().lower()
 	if mp not in P.PROVIDERS:
 		mp = "claude"
 
 	raw = {}
+	merged_rules = {}
 	cfg_gs = M.CONFIG.get("general_settings")
 	if isinstance(cfg_gs, dict):
 		raw.update(cfg_gs)
+		merged_rules.update(_normalize_provider_rules(cfg_gs.get("provider_rules")))
 	try:
 		with open(_general_settings_path(), encoding="utf-8") as f:
 			doc = json.load(f)
 		if isinstance(doc, dict):
 			raw.update(doc)
+			if "provider_rules" in doc and isinstance(doc.get("provider_rules"), dict):
+				merged_rules = _normalize_provider_rules(doc.get("provider_rules"))
 	except Exception:
 		pass
 
@@ -102,6 +180,12 @@ def _read_general_settings(master_provider=None):
 		follow_master_only = True
 	else:
 		effective = saved_provs
+
+	delegation_instructions = str(raw.get("delegation_instructions") or "").strip()[:_MAX_INSTRUCTIONS_LEN]
+	rule_acts = []
+	for r in merged_rules.values():
+		rule_acts.extend(r.get("activities") or [])
+	activities_catalog = _available_activities(extra=list(extra_activities or []) + rule_acts)
 
 	cross_provider_allowed = (len(effective) > 1) or (effective != [mp])
 	cfg_tiers = M.CONFIG.get("model_tiers") if isinstance(M.CONFIG.get("model_tiers"), dict) else {}
@@ -128,6 +212,7 @@ def _read_general_settings(master_provider=None):
 				quota_warnings.append(f"Auto-skip {lbl} ({pct_s}{win_s} left <= {thresholds['block_below_pct']:.0f}%)")
 			else:
 				quota_warnings.append(f"Low quota: {lbl} ({pct_s}{win_s} left)")
+		prule = merged_rules.get(pid) or {}
 		catalog.append({
 			"id": pid,
 			"label": _PROVIDER_LABELS.get(pid, pid),
@@ -137,6 +222,8 @@ def _read_general_settings(master_provider=None):
 			"is_master": pid == mp,
 			"enabled": pid in effective,
 			"quota": q,
+			"activities": list(prule.get("activities") or []),
+			"instructions": str(prule.get("instructions") or ""),
 		})
 	# Order: master first, then enabled, then locally detected, then remaining in canonical order
 	order_idx = {pid: idx for idx, pid in enumerate(P.PROVIDERS)}
@@ -151,6 +238,9 @@ def _read_general_settings(master_provider=None):
 		"follow_master_only": follow_master_only,
 		"enabled_providers": effective,
 		"cross_provider_allowed": cross_provider_allowed,
+		"provider_rules": merged_rules,
+		"delegation_instructions": delegation_instructions,
+		"activities_catalog": activities_catalog,
 		"quota_thresholds": thresholds,
 		"quota_warnings": quota_warnings,
 		"updated_at": str(raw.get("updated_at") or ""),
@@ -158,8 +248,14 @@ def _read_general_settings(master_provider=None):
 	}
 
 
-def _save_general_settings(enabled_providers=None, follow_master_only=None, quota_thresholds=None):
-	"""Persist allowed session providers & quota thresholds to .state/general-settings.json (atomic write)."""
+def _save_general_settings(
+	enabled_providers=None,
+	follow_master_only=None,
+	quota_thresholds=None,
+	provider_rules=None,
+	delegation_instructions=None,
+):
+	"""Persist allowed session providers, per-provider task rules, free-text instructions & quota thresholds."""
 	lock = M.read_lock() or {}
 	mp = (lock.get("provider") or P.env_provider_hint() or "claude").strip().lower()
 	if mp not in P.PROVIDERS:
@@ -196,6 +292,68 @@ def _save_general_settings(enabled_providers=None, follow_master_only=None, quot
 	elif "follow_master_only" not in doc:
 		doc["follow_master_only"] = True
 		doc["enabled_providers"] = []
+
+	if provider_rules is not None:
+		if not isinstance(provider_rules, dict):
+			return False, {"error": "provider_rules must be an object"}
+		cur_rules = _normalize_provider_rules(doc.get("provider_rules"))
+		for k, v in provider_rules.items():
+			pid = str(k or "").strip().lower()
+			if pid not in P.PROVIDERS:
+				return False, {"error": f"unknown provider: {pid}"}
+			if v is None:
+				cur_rules.pop(pid, None)
+				continue
+			if not isinstance(v, dict):
+				return False, {"error": f"provider_rules.{pid} must be an object"}
+			prev_rule = cur_rules.get(pid) or {"activities": [], "instructions": ""}
+			if "activities" in v:
+				raw_acts = v.get("activities")
+				if raw_acts is None:
+					acts = []
+				elif isinstance(raw_acts, list):
+					acts = []
+					seen = set()
+					for a in raw_acts:
+						if not isinstance(a, str):
+							return False, {"error": f"provider_rules.{pid}.activities must contain strings"}
+						s = a.strip()
+						if len(s) > _MAX_ACTIVITY_NAME_LEN:
+							return False, {"error": f"activity name too long (max {_MAX_ACTIVITY_NAME_LEN} chars)"}
+						if s and s not in seen:
+							seen.add(s)
+							acts.append(s)
+					if len(acts) > _MAX_RULE_ACTIVITIES:
+						return False, {"error": f"too many activities (max {_MAX_RULE_ACTIVITIES})"}
+				else:
+					return False, {"error": f"provider_rules.{pid}.activities must be a list"}
+			else:
+				acts = list(prev_rule.get("activities") or [])
+			if "instructions" in v:
+				raw_instr = v.get("instructions")
+				if raw_instr is None:
+					instr = ""
+				elif isinstance(raw_instr, str):
+					instr = raw_instr.strip()
+					if len(instr) > _MAX_INSTRUCTIONS_LEN:
+						return False, {"error": f"instructions too long (max {_MAX_INSTRUCTIONS_LEN} chars)"}
+				else:
+					return False, {"error": f"provider_rules.{pid}.instructions must be a string"}
+			else:
+				instr = str(prev_rule.get("instructions") or "")
+			if acts or instr:
+				cur_rules[pid] = {"activities": acts, "instructions": instr}
+			else:
+				cur_rules.pop(pid, None)
+		doc["provider_rules"] = cur_rules
+
+	if delegation_instructions is not None:
+		if not isinstance(delegation_instructions, str):
+			return False, {"error": "delegation_instructions must be a string"}
+		clean_di = delegation_instructions.strip()
+		if len(clean_di) > _MAX_INSTRUCTIONS_LEN:
+			return False, {"error": f"delegation_instructions too long (max {_MAX_INSTRUCTIONS_LEN} chars)"}
+		doc["delegation_instructions"] = clean_di
 
 	if quota_thresholds is not None:
 		if not isinstance(quota_thresholds, dict):
@@ -1039,7 +1197,7 @@ def _collect_hourly_tokens_24h(stats_rows, now=None):
 	return res
 
 
-_PROV_LABELS = {"all": "All providers", "claude": "Claude Code", "gemini": "Gemini", "gpt": "GPT"}
+_PROV_LABELS = {"all": "All providers", "claude": "Claude Code", "gemini": "Gemini", "gpt": "OpenAI / GPT"}
 
 
 def _render_token_chart_24h(buckets_by_prov, e):
@@ -1270,7 +1428,8 @@ def collect_snapshot():
 
 	hourly_all, hourly_by_prov = _collect_hourly_tokens_24h(stats_rows)
 	master_prov = lock.get("provider") or latest_prov or ""
-	general_settings = _read_general_settings(master_provider=master_prov)
+	observed_acts = [k for k, _ in sorted(by_activity.items(), key=lambda kv: -kv[1])[:30]]
+	general_settings = _read_general_settings(master_provider=master_prov, extra_activities=observed_acts)
 	sqlite_stats = _collect_sqlite_stats()
 	return {
 		"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1638,13 +1797,33 @@ def render_html(snap, auto_refresh=True):
 			f"title='Record remaining quota % for {e(pc['label'])}'>Quota</button>"
 			if auto_refresh else ""
 		)
+		p_acts = pc.get("activities") or []
+		p_instr = str(pc.get("instructions") or "").strip()
+		has_rules = bool(p_acts or p_instr)
+		tasks_lbl = f"Tasks ({len(p_acts)})" if p_acts else ("Tasks ·" if p_instr else "Tasks")
+		tasks_btn = (
+			f"<button type='button' class='gs-quota-btn gs-tasks-btn{' active' if has_rules else ''}' "
+			f"data-gs-tasks-prov='{e(pc['id'])}' "
+			f"title='Configure sub-agent task activities and instructions for {e(pc['label'])}'>{e(tasks_lbl)}</button>"
+			if auto_refresh else ""
+		)
+		rule_parts = [f"<span class='gs-act-chip'>{e(a)}</span>" for a in p_acts]
+		if p_instr:
+			short_instr = p_instr if len(p_instr) <= 90 else (p_instr[:87] + "...")
+			rule_parts.append(f"<span class='gs-rule-note' title='{e(p_instr)}'>&ldquo;{e(short_instr)}&rdquo;</span>")
+		rules_line = (
+			f"<span class='gs-prov-rules' data-gs-rules-prov='{e(pc['id'])}'>{''.join(rule_parts)}</span>"
+			if rule_parts else
+			f"<span class='gs-prov-rules muted' data-gs-rules-prov='{e(pc['id'])}' style='display:none'></span>"
+		)
 		models_txt = " · ".join(pc.get("models") or [])
 		gs_rows.append(
 			f"<div class='gs-prov-row'>"
 			f"<input type='checkbox' id='smk-gs-cb-{e(pc['id'])}' name='gs_prov_{e(pc['id'])}' data-gs-prov='{e(pc['id'])}'{chk}{gs_disabled}>"
 			f"<label class='gs-prov-info' for='smk-gs-cb-{e(pc['id'])}'><span class='gs-prov-head'><b>{e(pc['label'])}</b>"
-			f"<span class='pill-group'>{master_pill}{avail_pill}{quota_pill}{quota_btn}</span></span>"
-			f"<span class='gs-prov-models muted'>{e(models_txt)}</span></label></div>"
+			f"<span class='pill-group'>{master_pill}{avail_pill}{quota_pill}{tasks_btn}{quota_btn}</span></span>"
+			f"<span class='gs-prov-models muted'>{e(models_txt)}</span>"
+			f"{rules_line}</label></div>"
 		)
 	gs_prov_html = "".join(gs_rows)
 	gs_enabled_labels = [pc["label"] for pc in (gs.get("providers_catalog") or []) if pc.get("enabled")]
@@ -1665,6 +1844,18 @@ def render_html(snap, auto_refresh=True):
 		f"<label><input id='smk-gs-skip-ex' type='checkbox'{qt_skip_chk}{gs_disabled}> Auto-skip exhausted</label>"
 		f"</div>"
 	)
+	gs_deleg_instr = str(gs.get("delegation_instructions") or "")
+	gs_instr_save_btn = (
+		"<button type='button' id='smk-gs-instr-save' class='gs-quota-btn'>Save instructions</button>"
+		if auto_refresh else ""
+	)
+	gs_instr_html = (
+		f"<div class='gs-instr-box'>"
+		f"<div class='gs-instr-head'><label for='smk-gs-deleg-instr'>Sub-agent delegation instructions</label>{gs_instr_save_btn}</div>"
+		f"<textarea id='smk-gs-deleg-instr' class='gs-instr-input' rows='2' maxlength='{_MAX_INSTRUCTIONS_LEN}' "
+		f"placeholder='Optional free-text routing guidance (e.g. use GPT for backend coding/tests, Gemini for doc/image work)...'{gs_disabled}>{e(gs_deleg_instr)}</textarea>"
+		f"</div>"
+	)
 	gs_reset_html = (
 		"<div class='gs-actions'><button type='button' id='smk-gs-reset' class='reset-btn'>Default (master only)</button>"
 		"<span id='smk-gs-status' class='q-status'></span></div>"
@@ -1676,8 +1867,12 @@ def render_html(snap, auto_refresh=True):
 		q_st = q.get("status") or "unknown"
 		q_rem = q.get("remaining_pct")
 		q_win = q.get("window") or ""
+		q_plan = q.get("plan") or ""
+		q_wins = q.get("windows") or []
+		q_rec = q.get("recovered_note") or ""
 		u24 = int(q.get("used_24h_tokens") or 0)
 		u7 = int(q.get("used_7d_tokens") or 0)
+		usd24 = float(q.get("used_24h_usd") or 0.0)
 		usd7 = float(q.get("used_7d_usd") or 0.0)
 		is_active = bool(pc.get("is_master") or pc.get("enabled") or pc.get("detected") or (q_rem is not None) or (u7 > 0))
 		if q_rem is not None:
@@ -1690,8 +1885,12 @@ def render_html(snap, auto_refresh=True):
 				      else f"<span class='pill pill-done'>{used_pct:.0f}% used</span>")
 			)
 			meta_bits = [f"<b>{used_pct:.0f}%</b> used · <b>{float(q_rem):.0f}%</b> left"]
-			if q_win:
+			if len(q_wins) > 1:
+				meta_bits.append(" / ".join(f"{e(w.get('window') or '')}: {float(w.get('used_pct') or 0):.0f}%" for w in q_wins))
+			elif q_win:
 				meta_bits.append(f"Window: {e(q_win)}")
+			if q_plan:
+				meta_bits.append(f"Plan: {e(q_plan)}")
 			if q.get("resets_at"):
 				meta_bits.append(f"Resets: {e(q['resets_at'])}")
 			if u7 > 0:
@@ -1702,7 +1901,9 @@ def render_html(snap, auto_refresh=True):
 			bar_w = 0
 			bar_cls_q = "idle"
 			st_pill = "<span class='pill pill-idle'>NO LIMIT SET</span>"
-			meta_bits = [f"24h: {_fmt_k(u24)}", f"7d: {_fmt_k(u7)} (${usd7:.2f})"]
+			meta_bits = [f"24h: {_fmt_k(u24)} (${usd24:.2f})", f"7d: {_fmt_k(u7)} (${usd7:.2f})"]
+			if q_rec:
+				meta_bits.append(e(q_rec))
 		set_btn = (
 			f"<button type='button' class='gs-quota-btn' data-gs-quota-prov='{e(pc['id'])}' "
 			f"title='Set or clear used/remaining quota for {e(pc['label'])}'>Set Quota</button>"
@@ -1968,6 +2169,25 @@ def render_html(snap, auto_refresh=True):
   .gs-policy.warn {{ border-color:#9e6a03; color:#f2cc60; }}
   .gs-quota-btn {{ background:#1a2232; color:var(--muted); border:1px solid var(--border); border-radius:10px; padding:1px 6px; font-size:10px; font-weight:600; cursor:pointer; line-height:1.4; }}
   .gs-quota-btn:hover {{ color:var(--fg); border-color:var(--accent); }}
+  .gs-tasks-btn.active {{ color:#9ecbff; border-color:#2b5a8a; background:#142238; }}
+  .gs-prov-rules {{ display:flex; flex-wrap:wrap; align-items:center; gap:4px; margin-top:3px; font-size:10px; }}
+  .gs-act-chip {{ display:inline-block; padding:1px 6px; border-radius:9px; background:#162033; border:1px solid #2b456b; color:#a8d1ff; font-size:10px; line-height:1.35; }}
+  .gs-rule-note {{ color:var(--muted); font-style:italic; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:100%; }}
+  .gs-instr-box {{ margin-top:8px; display:flex; flex-direction:column; gap:4px; }}
+  .gs-instr-head {{ display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:11px; color:var(--muted); }}
+  .gs-instr-input {{ width:100%; box-sizing:border-box; resize:vertical; background:#0f1117; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-size:11px; font-family:inherit; line-height:1.4; }}
+  .gs-instr-input:focus {{ outline:none; border-color:var(--accent); }}
+  .gs-act-grid {{ display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }}
+  .gs-act-opt {{ display:inline-flex; align-items:center; gap:5px; padding:4px 9px; border-radius:14px; border:1px solid var(--border); background:#12151e; color:var(--fg); font-size:12px; cursor:pointer; user-select:none; }}
+  .gs-act-opt:hover {{ border-color:#3a4459; }}
+  .gs-act-opt.checked {{ border-color:var(--accent); background:#16243a; color:#c2deff; }}
+  .gs-act-opt input {{ margin:0; cursor:pointer; }}
+  .gs-act-bar {{ display:flex; justify-content:space-between; align-items:center; gap:8px; }}
+  .gs-act-links {{ display:flex; gap:8px; font-size:11px; }}
+  .gs-act-links button {{ background:none; border:none; color:var(--accent); cursor:pointer; padding:0; font-size:11px; }}
+  .gs-act-links button:hover {{ text-decoration:underline; }}
+  .gs-act-add {{ display:flex; gap:6px; margin-top:8px; }}
+  .gs-act-add input {{ flex:1; }}
   .gs-quota-cfg {{ display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin-top:8px; font-size:11px; color:var(--muted); }}
   .gs-quota-cfg input[type="number"] {{ width:46px; background:#0f1117; color:var(--fg); border:1px solid var(--border); border-radius:4px; padding:2px 4px; font-size:11px; }}
   .gs-actions {{ display:flex; align-items:center; gap:8px; margin-top:8px; }}
@@ -2092,6 +2312,7 @@ def render_html(snap, auto_refresh=True):
       <div class="detail-label" style="margin-top:0">Session Providers</div>
       <div class="gs-prov-list" id="smk-gs-providers">{gs_prov_html}</div>
       {gs_quota_cfg_html}
+      {gs_instr_html}
       <div id="smk-gs-policy" class="{gs_policy_cls}">{e(gs_policy_txt)}</div>
       {gs_reset_html}
     </div>
@@ -2168,7 +2389,9 @@ def render_html(snap, auto_refresh=True):
     if (persist) writeCookie('smk_refresh_sec', String(refreshSeconds), 31536000);
     if (data.auto_refresh && refreshSeconds > 0) {{
       refreshTimer = setInterval(function() {{
-        if (!modalOpen && !draggingCard && !panelsMenuOpen && !settingsPanelOpen) window.location.reload();
+        const ae = document.activeElement;
+        const editing = ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT');
+        if (!modalOpen && !draggingCard && !panelsMenuOpen && !settingsPanelOpen && !editing) window.location.reload();
       }}, refreshSeconds * 1000);
     }}
   }}
@@ -3463,6 +3686,8 @@ def render_html(snap, auto_refresh=True):
     const warnInp = document.getElementById('smk-gs-warn-pct');
     const blockInp = document.getElementById('smk-gs-block-pct');
     const skipExCb = document.getElementById('smk-gs-skip-ex');
+    const delegInstrEl = document.getElementById('smk-gs-deleg-instr');
+    const delegSaveBtn = document.getElementById('smk-gs-instr-save');
     if (!listEl || !data.auto_refresh) return;
     const catalogById = {{}};
     ((data.general_settings && data.general_settings.providers_catalog) || []).forEach(function(pc) {{
@@ -3475,6 +3700,30 @@ def render_html(snap, auto_refresh=True):
       listEl.querySelectorAll('input[data-gs-prov]').forEach(function(cb) {{
         cb.checked = enabled.indexOf(cb.dataset.gsProv) !== -1;
       }});
+      (gs.providers_catalog || []).forEach(function(pc) {{
+        const acts = pc.activities || [];
+        const instr = (pc.instructions || '').trim();
+        const hasRules = Boolean(acts.length || instr);
+        const tbtn = listEl.querySelector('.gs-tasks-btn[data-gs-tasks-prov="' + pc.id + '"]');
+        if (tbtn) {{
+          tbtn.textContent = acts.length ? ('Tasks (' + acts.length + ')') : (instr ? 'Tasks ·' : 'Tasks');
+          tbtn.classList.toggle('active', hasRules);
+        }}
+        const rEl = listEl.querySelector('.gs-prov-rules[data-gs-rules-prov="' + pc.id + '"]');
+        if (rEl) {{
+          let rhtml = '';
+          acts.forEach(function(a) {{ rhtml += '<span class="gs-act-chip">' + esc(a) + '</span>'; }});
+          if (instr) {{
+            const shortI = instr.length <= 90 ? instr : (instr.slice(0, 87) + '...');
+            rhtml += '<span class="gs-rule-note" title="' + esc(instr) + '">&ldquo;' + esc(shortI) + '&rdquo;</span>';
+          }}
+          rEl.innerHTML = rhtml;
+          rEl.style.display = rhtml ? '' : 'none';
+        }}
+      }});
+      if (delegInstrEl && document.activeElement !== delegInstrEl) {{
+        delegInstrEl.value = gs.delegation_instructions || '';
+      }}
       const labels = enabled.map(function(id) {{ return (catalogById[id] && catalogById[id].label) || id; }});
       const warns = gs.quota_warnings || [];
       const warnSuffix = warns.length ? (' · ⚠ ' + warns.join('; ')) : '';
@@ -3485,7 +3734,7 @@ def render_html(snap, auto_refresh=True):
           : ('Master provider only (default): using models from ' + (labels.join(', ') || gs.master_provider || 'master') + '.')) + warnSuffix;
       }}
     }}
-    function saveGeneralSettings(payload) {{
+    function saveGeneralSettings(payload, onDone) {{
       if (statusEl) {{ statusEl.className = 'q-status muted'; statusEl.textContent = 'Saving...'; }}
       fetch('/api/general-settings', {{
         method: 'POST',
@@ -3501,9 +3750,132 @@ def render_html(snap, auto_refresh=True):
         }} else {{
           if (statusEl) {{ statusEl.className = 'q-status err'; statusEl.textContent = (res.data && res.data.error) || 'Failed to save'; }}
         }}
+        if (typeof onDone === 'function') onDone(res);
       }}).catch(function(err) {{
         if (statusEl) {{ statusEl.className = 'q-status err'; statusEl.textContent = 'Error: ' + err; }}
+        if (typeof onDone === 'function') onDone({{ ok: false, data: {{ error: String(err) }} }});
       }});
+    }}
+    function openProviderRulesModal(pid) {{
+      const pc = catalogById[pid];
+      if (!pc) return;
+      const gs = data.general_settings || {{}};
+      const selected = new Set(pc.activities || []);
+      const allActs = [];
+      ((gs.activities_catalog || []).concat(pc.activities || [])).forEach(function(a) {{
+        const s = String(a || '').trim();
+        if (s && allActs.indexOf(s) === -1) allActs.push(s);
+      }});
+      titleEl.innerHTML = 'Sub-Agent Tasks · ' + esc(pc.label);
+      subEl.textContent = 'Specify which activities and free-text instructions apply when delegating to ' + pc.label;
+      let html = '<form id="smk-pr-form" class="t-form">';
+      html += '<div class="t-field"><div class="gs-act-bar"><label>Activities (leave empty = any task)</label>'
+        + '<span class="gs-act-links"><button type="button" id="smk-pr-all">Select all</button>'
+        + '<button type="button" id="smk-pr-none">Clear</button></span></div>'
+        + '<div class="gs-act-grid" id="smk-pr-acts">';
+      allActs.forEach(function(act) {{
+        const isChk = selected.has(act);
+        html += '<label class="gs-act-opt' + (isChk ? ' checked' : '') + '">'
+          + '<input type="checkbox" value="' + esc(act) + '"' + (isChk ? ' checked' : '') + '> ' + esc(act) + '</label>';
+      }});
+      html += '</div>';
+      html += '<div class="gs-act-add"><input id="smk-pr-custom" type="text" class="t-input" maxlength="80" placeholder="Add custom activity (e.g. code review, sql tuning)...">'
+        + '<button type="button" id="smk-pr-add" class="reset-btn">+ Add</button></div></div>';
+      html += '<div class="t-field"><label for="smk-pr-instr">Free-text instructions for ' + esc(pc.label) + '</label>'
+        + '<textarea id="smk-pr-instr" class="t-textarea" rows="3" maxlength="2000" placeholder="e.g. Use for backend coding, refactoring, and writing tests; avoid UI/image tasks.">' + esc(pc.instructions || '') + '</textarea></div>';
+      html += '<div class="q-actions"><button type="submit" id="smk-pr-save" class="btn-primary">Save Rules</button>'
+        + '<button type="button" id="smk-pr-clear" class="reset-btn">Clear Rules</button>'
+        + '<span id="smk-pr-status" class="q-status"></span></div></form>';
+      bodyEl.innerHTML = html;
+      const formEl = document.getElementById('smk-pr-form');
+      const gridEl = document.getElementById('smk-pr-acts');
+      const customInp = document.getElementById('smk-pr-custom');
+      const addBtn = document.getElementById('smk-pr-add');
+      const instrEl = document.getElementById('smk-pr-instr');
+      const allBtn = document.getElementById('smk-pr-all');
+      const noneBtn = document.getElementById('smk-pr-none');
+      const clearBtn = document.getElementById('smk-pr-clear');
+      const stEl = document.getElementById('smk-pr-status');
+      function bindOpt(lbl) {{
+        const cb = lbl.querySelector('input[type="checkbox"]');
+        if (!cb) return;
+        cb.addEventListener('change', function() {{
+          lbl.classList.toggle('checked', cb.checked);
+        }});
+      }}
+      if (gridEl) gridEl.querySelectorAll('.gs-act-opt').forEach(bindOpt);
+      function addCustomActivity() {{
+        if (!customInp || !gridEl) return;
+        const val = customInp.value.trim();
+        if (!val) return;
+        let existingCb = null;
+        gridEl.querySelectorAll('input[type="checkbox"]').forEach(function(cb) {{
+          if (cb.value.toLowerCase() === val.toLowerCase()) existingCb = cb;
+        }});
+        if (existingCb) {{
+          existingCb.checked = true;
+          if (existingCb.parentElement) existingCb.parentElement.classList.add('checked');
+        }} else {{
+          const lbl = document.createElement('label');
+          lbl.className = 'gs-act-opt checked';
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.value = val;
+          cb.checked = true;
+          lbl.appendChild(cb);
+          lbl.appendChild(document.createTextNode(' ' + val));
+          gridEl.appendChild(lbl);
+          bindOpt(lbl);
+        }}
+        customInp.value = '';
+      }}
+      if (addBtn) addBtn.addEventListener('click', addCustomActivity);
+      if (customInp) customInp.addEventListener('keydown', function(ev) {{
+        if (ev.key === 'Enter') {{ ev.preventDefault(); addCustomActivity(); }}
+      }});
+      if (allBtn) allBtn.addEventListener('click', function() {{
+        if (!gridEl) return;
+        gridEl.querySelectorAll('.gs-act-opt').forEach(function(lbl) {{
+          const cb = lbl.querySelector('input[type="checkbox"]');
+          if (cb) {{ cb.checked = true; lbl.classList.add('checked'); }}
+        }});
+      }});
+      if (noneBtn) noneBtn.addEventListener('click', function() {{
+        if (!gridEl) return;
+        gridEl.querySelectorAll('.gs-act-opt').forEach(function(lbl) {{
+          const cb = lbl.querySelector('input[type="checkbox"]');
+          if (cb) {{ cb.checked = false; lbl.classList.remove('checked'); }}
+        }});
+      }});
+      function submitRules(ruleObj) {{
+        if (stEl) {{ stEl.className = 'q-status muted'; stEl.textContent = 'Saving...'; }}
+        const prPayload = {{}};
+        prPayload[pid] = ruleObj;
+        saveGeneralSettings({{ provider_rules: prPayload }}, function(res) {{
+          if (res.ok) {{
+            if (stEl) {{ stEl.className = 'q-status ok'; stEl.textContent = 'Saved!'; }}
+            setTimeout(closeModal, 220);
+          }} else {{
+            if (stEl) {{ stEl.className = 'q-status err'; stEl.textContent = (res.data && res.data.error) || 'Failed to save'; }}
+          }}
+        }});
+      }}
+      if (formEl) formEl.addEventListener('submit', function(ev) {{
+        ev.preventDefault();
+        const acts = gridEl
+          ? Array.from(gridEl.querySelectorAll('input[type="checkbox"]:checked')).map(function(cb) {{ return cb.value; }})
+          : [];
+        const instr = instrEl ? instrEl.value.trim() : '';
+        submitRules({{ activities: acts, instructions: instr }});
+      }});
+      if (clearBtn) clearBtn.addEventListener('click', function() {{
+        submitRules(null);
+      }});
+      modalOpen = true;
+      modal.classList.add('open');
+      modal.setAttribute('aria-hidden', 'false');
+      if (badgeEl) badgeEl.textContent = origBadge + ' · refresh paused';
+      if (instrEl) setTimeout(function() {{ instrEl.focus(); }}, 10);
     }}
     function openQuotaModal(pid) {{
       const pc = catalogById[pid];
@@ -3517,8 +3889,10 @@ def render_html(snap, auto_refresh=True):
       html += '<div class="t-grid">';
       html += '<div class="t-field"><label for="smk-pq-pct">Remaining % (0-100)</label><input id="smk-pq-pct" type="number" min="0" max="100" step="0.5" class="t-input" value="' + esc(curRem) + '" placeholder="e.g. 1 or 85"></div>';
       html += '<div class="t-field"><label for="smk-pq-win">Window</label><select id="smk-pq-win" class="t-select">';
-      ['weekly', 'daily', '5h', 'monthly'].forEach(function(w) {{
-        html += '<option value="' + w + '"' + (curWin === w ? ' selected' : '') + '>' + w + '</option>';
+      const winOpts = ['weekly', 'daily', '5h', 'rolling', 'monthly'];
+      if (curWin && winOpts.indexOf(curWin) === -1) winOpts.push(curWin);
+      winOpts.forEach(function(w) {{
+        html += '<option value="' + esc(w) + '"' + (curWin === w ? ' selected' : '') + '>' + esc(w) + '</option>';
       }});
       html += '</select></div>';
       html += '<div class="t-field"><label for="smk-pq-reset">Resets at (optional ISO)</label><input id="smk-pq-reset" type="text" class="t-input" value="' + esc(q.resets_at || '') + '" placeholder="e.g. 2026-12-18T00:00"></div>';
@@ -3575,12 +3949,30 @@ def render_html(snap, auto_refresh=True):
         saveGeneralSettings({{ enabled_providers: checked, follow_master_only: false }});
       }});
     }});
+    document.querySelectorAll('.gs-tasks-btn[data-gs-tasks-prov]').forEach(function(btn) {{
+      btn.addEventListener('click', function(ev) {{
+        ev.preventDefault();
+        ev.stopPropagation();
+        openProviderRulesModal(btn.dataset.gsTasksProv);
+      }});
+    }});
     document.querySelectorAll('.gs-quota-btn[data-gs-quota-prov]').forEach(function(btn) {{
       btn.addEventListener('click', function(ev) {{
         ev.preventDefault();
         ev.stopPropagation();
         openQuotaModal(btn.dataset.gsQuotaProv);
       }});
+    }});
+    function saveDelegationInstructions() {{
+      if (!delegInstrEl) return;
+      saveGeneralSettings({{ delegation_instructions: delegInstrEl.value.trim() }});
+    }}
+    if (delegSaveBtn) delegSaveBtn.addEventListener('click', saveDelegationInstructions);
+    if (delegInstrEl) delegInstrEl.addEventListener('keydown', function(ev) {{
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {{
+        ev.preventDefault();
+        saveDelegationInstructions();
+      }}
     }});
     function saveThresholds() {{
       saveGeneralSettings({{
@@ -4090,6 +4482,8 @@ def serve(port=8765):
 					enabled_providers=data.get("enabled_providers"),
 					follow_master_only=data.get("follow_master_only") if "follow_master_only" in data else None,
 					quota_thresholds=data.get("quota_thresholds"),
+					provider_rules=data.get("provider_rules") if "provider_rules" in data else None,
+					delegation_instructions=data.get("delegation_instructions") if "delegation_instructions" in data else None,
 				)
 				if ok:
 					self._send_json(200, payload)

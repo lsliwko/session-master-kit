@@ -134,6 +134,7 @@ class TestV1050Enhancements(unittest.TestCase):
 
 	def test_efficiency_report_usd_and_dashboard(self):
 		os.makedirs(self.state, exist_ok=True)
+		os.makedirs(self.state, exist_ok=True)
 		stats_path = os.path.join(self.state, "session-stats.jsonl")
 		rows = [
 			{"file": "s1.jsonl", "provider": "gemini", "kind": "session", "model": "gemini-4-neon-high",
@@ -1137,6 +1138,246 @@ class TestV1050Enhancements(unittest.TestCase):
 				self.assertIn('data-panel-id="sqlite"', html_page)
 				self.assertIn("rag/docs.sqlite", html_page)
 				self.assertIn("openSqliteDb", html_page)
+		finally:
+			srv.terminate()
+			try:
+				srv.wait(timeout=5)
+			except Exception:
+				srv.kill()
+
+	def test_gemini_log_quota_and_openai_multiwindow_and_usd_estimation(self):
+		"""Antigravity cli.log 429 cooldown/recovery, Codex 5h+weekly windows, and real USD/24h-vs-7d stats."""
+		import datetime
+		# 1. Seed session-stats.jsonl with 24h Gemini + 3d-old Gemini + 24h OpenAI/Codex (no precomputed est_usd)
+		now_ts = time.time()
+		dt_recent = datetime.datetime.fromtimestamp(now_ts - 1800).strftime("%Y-%m-%dT%H:%M")
+		dt_3d = datetime.datetime.fromtimestamp(now_ts - 3 * 86400).strftime("%Y-%m-%dT%H:%M")
+		os.makedirs(self.state, exist_ok=True)
+		stats_path = os.path.join(self.state, "session-stats.jsonl")
+		with open(stats_path, "w", encoding="utf-8") as sf:
+			sf.write(json.dumps({
+				"file": "/tmp/gem-recent.jsonl", "provider": "gemini", "kind": "session",
+				"model": "gemini-4-neon-high", "start": dt_recent, "duration_s": 60,
+				"input": 100000, "cache_read": 900000, "cache_creation": 0, "output": 10000, "total_in": 1000000,
+			}) + "\n")
+			sf.write(json.dumps({
+				"file": "/tmp/gem-3d.jsonl", "provider": "gemini", "kind": "session",
+				"model": "gemini-4-neon-high", "start": dt_3d, "duration_s": 60,
+				"input": 200000, "cache_read": 0, "cache_creation": 0, "output": 5000, "total_in": 200000,
+			}) + "\n")
+			sf.write(json.dumps({
+				"file": "/tmp/codex-recent.jsonl", "provider": "gpt", "kind": "session",
+				"model": "gpt-6-luna", "start": dt_recent, "duration_s": 10,
+				"input": 100000, "cache_read": 50000, "cache_creation": 0, "output": 5000, "total_in": 150000,
+			}) + "\n")
+
+		# 2. Fake Antigravity cli.log with active 429 RESOURCE_EXHAUSTED (resets in 20m)
+		gem_home = os.path.join(self.tmp, "gemini-home")
+		log_dir = os.path.join(gem_home, "antigravity", "log")
+		os.makedirs(log_dir, exist_ok=True)
+		err_dt = datetime.datetime.fromtimestamp(now_ts - 120)
+		log_file = os.path.join(log_dir, "cli-test.log")
+		with open(log_file, "w", encoding="utf-8") as lf:
+			lf.write(
+				f"E{err_dt.strftime('%m%d %H:%M:%S')}.123456 100 errorreport.go:282] "
+				"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 20m0s.\n"
+			)
+
+		# 3. Fake Codex rollout with BOTH primary (5h=300m) and secondary (weekly=10080m) + turn_context model
+		codex_home = os.path.join(self.tmp, "codex-home-multi")
+		roll_dir = os.path.join(codex_home, "sessions", "2026", "12", "11")
+		os.makedirs(roll_dir, exist_ok=True)
+		roll_file = os.path.join(roll_dir, "rollout-multi.jsonl")
+		with open(roll_file, "w", encoding="utf-8") as rf:
+			rf.write(json.dumps({"type": "turn_context", "payload": {"model": "gpt-6-luna"}}) + "\n")
+			rf.write(json.dumps({
+				"type": "event_msg",
+				"payload": {
+					"type": "token_count",
+					"info": {"last_token_usage": {"input_tokens": 1000, "cached_input_tokens": 200, "output_tokens": 50}},
+					"rate_limits": {
+						"plan_type": "plus",
+						"primary": {"used_percent": 35.0, "window_minutes": 300, "resets_at": now_ts + 7200},
+						"secondary": {"used_percent": 12.0, "window_minutes": 10080, "resets_at": now_ts + 86400},
+					},
+				},
+			}) + "\n")
+
+		env_t = dict(self.env)
+		env_t["GEMINI_HOME"] = gem_home
+		env_t["CODEX_HOME"] = codex_home
+		r_st = subprocess.run(
+			[sys.executable, "-I", os.path.join(self.kit, "provider_quota.py"), "status", "--json"],
+			cwd=self.proj, env=env_t, capture_output=True, text=True, timeout=10,
+		)
+		self.assertEqual(r_st.returncode, 0, r_st.stderr + r_st.stdout)
+		st = json.loads(r_st.stdout)
+
+		# Gemini: active 429 cooldown detected, real USD computed, 24h < 7d
+		gq = st["gemini"]
+		self.assertEqual(gq["status"], "exhausted")
+		self.assertEqual(gq["remaining_pct"], 0.0)
+		self.assertEqual(gq["source"], "antigravity-log")
+		self.assertEqual(gq["window"], "rolling")
+		self.assertTrue(gq["resets_at"])
+		self.assertGreater(gq["used_24h_usd"], 0.0)
+		self.assertGreater(gq["used_7d_usd"], gq["used_24h_usd"])
+		self.assertGreater(gq["used_7d_tokens"], gq["used_24h_tokens"])
+
+		# OpenAI / Codex: 5h window formatted cleanly, both windows preserved, real USD > 0
+		oq = st["gpt"]
+		self.assertEqual(oq["source"], "codex-telemetry")
+		self.assertEqual(oq["window"], "5h")
+		self.assertEqual(oq["remaining_pct"], 65.0)
+		self.assertEqual(oq["plan"], "plus")
+		self.assertEqual(len(oq["windows"]), 2)
+		self.assertGreater(oq["used_7d_usd"], 0.0)
+
+		# 4. After a newer successful streamGenerateContent request, Gemini recovers (not falsely stuck exhausted)
+		ok_dt = datetime.datetime.fromtimestamp(now_ts - 10)
+		with open(log_file, "a", encoding="utf-8") as lf:
+			lf.write(
+				f"I{ok_dt.strftime('%m%d %H:%M:%S')}.100000 101 http_helpers.go:818] "
+				"URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse\n"
+			)
+		r_st2 = subprocess.run(
+			[sys.executable, "-I", os.path.join(self.kit, "provider_quota.py"), "status", "--json"],
+			cwd=self.proj, env=env_t, capture_output=True, text=True, timeout=10,
+		)
+		self.assertEqual(r_st2.returncode, 0, r_st2.stderr + r_st2.stdout)
+		gq2 = json.loads(r_st2.stdout)["gemini"]
+		self.assertNotEqual(gq2["status"], "exhausted")
+		self.assertIn("Last 429 reset", gq2["recovered_note"])
+
+	def test_provider_task_rules_and_delegation_instructions(self):
+		"""Per-provider task activities, custom instructions, and global delegation instructions via dashboard & hook."""
+		import socket, urllib.request, urllib.error
+		self.assertEqual(self.run_kit("master.py", "claim", "master-routing").returncode, 0)
+
+		sock = socket.socket()
+		sock.bind(("127.0.0.1", 0))
+		port = sock.getsockname()[1]
+		sock.close()
+
+		srv = subprocess.Popen(
+			[sys.executable, "-I", os.path.join(self.kit, "dashboard.py"), "--port", str(port)],
+			cwd=self.proj, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+		)
+		try:
+			snap = None
+			for _ in range(40):
+				try:
+					with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=2) as resp:
+						if resp.status == 200:
+							snap = json.loads(resp.read().decode("utf-8"))
+							break
+				except Exception:
+					time.sleep(0.1)
+			self.assertIsNotNone(snap, "dashboard server did not start")
+
+			gs0 = snap["general_settings"]
+			self.assertIn("editing", gs0["activities_catalog"])
+			self.assertIn("compile/test runs", gs0["activities_catalog"])
+			self.assertIn("searching", gs0["activities_catalog"])
+			self.assertEqual(gs0["provider_rules"], {})
+			self.assertEqual(gs0["delegation_instructions"], "")
+
+			def _post_gs(body):
+				req = urllib.request.Request(
+					f"http://127.0.0.1:{port}/api/general-settings",
+					data=json.dumps(body).encode("utf-8"),
+					headers={"Content-Type": "application/json"},
+					method="POST",
+				)
+				with urllib.request.urlopen(req, timeout=5) as resp:
+					return resp.status, json.loads(resp.read().decode("utf-8"))
+
+			# Enable multi-provider + per-provider activities & instructions + global delegation instructions
+			st, res = _post_gs({
+				"enabled_providers": ["claude", "gpt", "gemini"],
+				"follow_master_only": False,
+				"provider_rules": {
+					"gpt": {
+						"activities": ["editing", "compile/test runs", "code review"],
+						"instructions": "Use for backend coding and unit tests.",
+					},
+					"gemini": {
+						"activities": ["reading docs", "image work"],
+						"instructions": "Use for large doc reads and images.",
+					},
+				},
+				"delegation_instructions": "Prefer light models for quick lookups.",
+			})
+			self.assertEqual(st, 200)
+			self.assertTrue(res["ok"])
+			gs1 = res["general_settings"]
+			self.assertEqual(gs1["provider_rules"]["gpt"]["activities"], ["editing", "compile/test runs", "code review"])
+			self.assertEqual(gs1["provider_rules"]["gpt"]["instructions"], "Use for backend coding and unit tests.")
+			self.assertIn("code review", gs1["activities_catalog"])
+			self.assertEqual(gs1["delegation_instructions"], "Prefer light models for quick lookups.")
+
+			# HTML dashboard renders chips, Tasks button, and global instructions textarea
+			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+				page = resp.read().decode("utf-8")
+			self.assertIn("data-gs-tasks-prov='gpt'", page)
+			self.assertIn("Tasks (3)", page)
+			self.assertIn("compile/test runs", page)
+			self.assertIn("Use for backend coding and unit tests.", page)
+			self.assertIn("Prefer light models for quick lookups.", page)
+
+			# Partial update for gemini preserves gpt rules untouched
+			st2, res2 = _post_gs({
+				"provider_rules": {
+					"gemini": {"activities": ["web"], "instructions": ""},
+				},
+			})
+			self.assertEqual(st2, 200)
+			gs2 = res2["general_settings"]
+			self.assertEqual(gs2["provider_rules"]["gpt"]["activities"], ["editing", "compile/test runs", "code review"])
+			self.assertEqual(gs2["provider_rules"]["gemini"], {"activities": ["web"], "instructions": ""})
+
+			# main-context-hook surfaces PROVIDER POLICY + cli hint + PROVIDER ROUTING + DELEGATION INSTRUCTIONS
+			hook_in = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "s-route"})
+			r_hook = subprocess.run(
+				[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
+				input=hook_in, cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=10,
+			)
+			self.assertEqual(r_hook.returncode, 0, r_hook.stderr)
+			self.assertIn("PROVIDER POLICY (multi-provider enabled)", r_hook.stdout)
+			self.assertIn("codex exec", r_hook.stdout)
+			self.assertIn("PROVIDER ROUTING:", r_hook.stdout)
+			self.assertIn("gpt -> activities: editing, compile/test runs, code review; instructions: Use for backend coding and unit tests.", r_hook.stdout)
+			self.assertIn("gemini -> activities: web", r_hook.stdout)
+			self.assertIn("DELEGATION INSTRUCTIONS: Prefer light models for quick lookups.", r_hook.stdout)
+
+			# Clearing gemini rules via null preserves gpt
+			st3, res3 = _post_gs({"provider_rules": {"gemini": None}})
+			self.assertEqual(st3, 200)
+			self.assertNotIn("gemini", res3["general_settings"]["provider_rules"])
+			self.assertIn("gpt", res3["general_settings"]["provider_rules"])
+
+			# Invalid provider in provider_rules -> 400
+			bad_req = urllib.request.Request(
+				f"http://127.0.0.1:{port}/api/general-settings",
+				data=json.dumps({"provider_rules": {"unknown_prov": {"activities": ["editing"]}}}).encode("utf-8"),
+				headers={"Content-Type": "application/json"},
+				method="POST",
+			)
+			with self.assertRaises(urllib.error.HTTPError) as herr:
+				urllib.request.urlopen(bad_req, timeout=5)
+			self.assertEqual(herr.exception.code, 400)
+
+			# Reset to master-only + clear delegation instructions -> no PROVIDER POLICY / ROUTING / DELEGATION INSTRUCTIONS
+			st4, _ = _post_gs({"follow_master_only": True, "delegation_instructions": ""})
+			self.assertEqual(st4, 200)
+			r_hook2 = subprocess.run(
+				[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
+				input=hook_in, cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=10,
+			)
+			self.assertEqual(r_hook2.returncode, 0, r_hook2.stderr)
+			self.assertNotIn("PROVIDER POLICY", r_hook2.stdout)
+			self.assertNotIn("PROVIDER ROUTING", r_hook2.stdout)
+			self.assertNotIn("DELEGATION INSTRUCTIONS", r_hook2.stdout)
 		finally:
 			srv.terminate()
 			try:

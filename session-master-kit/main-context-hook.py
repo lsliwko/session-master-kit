@@ -132,15 +132,18 @@ def _load_provider_quota():
 
 
 def provider_policy_notice():
-	"""Surface multi-provider delegation policy and provider quota warnings from general-settings & provider_quota."""
+	"""Surface multi-provider delegation policy, task routing rules, instructions & quota warnings."""
 	gs = {}
+	cfg_gs = _FULL_CFG.get("general_settings")
+	if isinstance(cfg_gs, dict):
+		gs.update(cfg_gs)
 	gs_path = os.path.join(STATE, "general-settings.json")
 	if os.path.isfile(gs_path):
 		try:
 			with open(gs_path, encoding="utf-8") as f:
 				doc = json.load(f)
 			if isinstance(doc, dict):
-				gs = doc
+				gs.update(doc)
 		except Exception:
 			pass
 	master_prov = None
@@ -198,11 +201,33 @@ def provider_policy_notice():
 			models = "/".join(str(v) for v in tiers.values() if v)
 			q = quotas.get(pid)
 			qtag = f", {q['remaining_pct']:.0f}% left" if (q and q.get("remaining_pct") is not None) else ""
-			parts.append(f"{pid} ({models}{qtag})" if models else pid)
+			cli = (P.PROVIDER_METADATA.get(pid, {}) or {}).get("subagent_cli") or ""
+			clitag = f", cli: `{cli}`" if (cli and pid != master_prov) else ""
+			parts.append(f"{pid} ({models}{qtag}{clitag})" if models else pid)
 		if parts:
 			notices.append(f"PROVIDER POLICY (multi-provider enabled): master session may use/delegate models across {', '.join(parts)}.")
 		else:
 			notices.append("PROVIDER POLICY WARNING: all enabled providers are currently exhausted below quota threshold.")
+		raw_rules = gs.get("provider_rules") if isinstance(gs.get("provider_rules"), dict) else {}
+		routing_parts = []
+		for pid in usable:
+			rule = raw_rules.get(pid)
+			if not isinstance(rule, dict):
+				continue
+			acts = [str(a).strip() for a in (rule.get("activities") or []) if str(a).strip()]
+			note = " ".join(str(rule.get("instructions") or "").split())[:400]
+			if acts or note:
+				segs = []
+				if acts:
+					segs.append("activities: " + ", ".join(acts))
+				if note:
+					segs.append("instructions: " + note)
+				routing_parts.append(f"{pid} -> {'; '.join(segs)}")
+		if routing_parts:
+			notices.append(f"PROVIDER ROUTING: {' | '.join(routing_parts)}.")
+	deleg_instr = " ".join(str(gs.get("delegation_instructions") or "").split())[:1000]
+	if deleg_instr:
+		notices.append(f"DELEGATION INSTRUCTIONS: {deleg_instr}")
 	if skipped:
 		notices.append(f"QUOTA SKIP: avoid delegating to exhausted provider(s): {', '.join(skipped)} (threshold <= {thresholds.get('block_below_pct', 5):.0f}%).")
 	if lows:
