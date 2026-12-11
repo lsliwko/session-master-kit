@@ -130,7 +130,7 @@ def main():
 			msg = f"REREAD GUARD: `{rel}{rk}` was read {rec['count']}x unchanged in this session; prefer `python3 -I session-master-kit/{hint}` to save context tokens."
 		_emit_nudge(proto, data, sid, msg)
 	elif rec["count"] == 1 and rel.endswith("session-master-kit/master.py"):
-		msg = f"TOKEN TIP: avoid reading `{rel}` directly (~245 KB); run `python3 -I session-master-kit/master.py help <cmd>` or `plugin-api` instead."
+		msg = f"TOKEN TIP: avoid reading `{rel}` directly; run `python3 -I session-master-kit/master.py help <cmd>` or `plugin-api` instead."
 		_emit_nudge(proto, data, sid, msg)
 	elif rec["count"] == 1 and not rk and LARGE_FILE_LINES > 0 and not _is_doc(rel) and _count_lines_capped(abs_fp, LARGE_FILE_LINES) > LARGE_FILE_LINES:
 		msg = f"LARGE FILE TIP: `{rel}` has >{LARGE_FILE_LINES} lines; next time try `python3 -I session-master-kit/code-search.py outline {rel}` or pass line ranges to save context tokens."

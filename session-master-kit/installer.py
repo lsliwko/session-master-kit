@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""Install, migrate, and platform-check helpers for session-master-kit (lazy-loaded by master.py)."""
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+
+if sys.platform.startswith("win"):
+	import builtins as _builtins
+
+	def open(file, mode="r", buffering=-1, encoding=None, errors=None, newline=None, **k):
+		return _builtins.open(file, mode, buffering, None if "b" in mode else (encoding or "utf-8"), errors, newline, **k)
+
+M = globals().get("M")
+
+
+def bind(master_mod):
+	global M
+	M = master_mod
+
+
+def platform_check():
+	"""`master.py platform-check`: exercises the OS helpers (lock, process table, own process, parent chain, keep-awake command).
+	Prints one line each; returns 0 when everything works."""
+	import tempfile
+	bad = 0
+
+	def line(ok, what):
+		nonlocal bad
+		bad += 0 if ok else 1
+		print(("OK   " if ok else "FAIL ") + what)
+
+	print(f"platform {M.PLATFORM}, python {sys.version.split()[0]}, state dir {M.STATE}")
+	with tempfile.TemporaryDirectory() as d:
+		p = os.path.join(d, "x.lock")
+		f1, f2 = open(p, "a+"), open(p, "a+")
+		M.lock_ex(f1)
+		line(not M.lock_try(f2), "lock: second handle cannot take a held lock")
+		M.lock_un(f1)
+		line(M.lock_try(f2), "lock: free after unlock")
+		M.lock_un(f2)
+		f1.close()
+		f2.close()
+	rows = M.proc_rows()
+	line(len(rows) > 3, f"process table: {len(rows)} processes")
+	me = M.proc_row(os.getpid())
+	line(bool(me) and me["start"] != "" and "python" in me["cmd"].lower(), "own process found with command line and start time")
+	line(M.alive(os.getpid()) and not M.alive(2 ** 22 + 12345), "alive(): own pid yes, bogus pid no")
+	line(M.ps(os.getppid()) is not None, "parent process found")
+	line(bool(M.exe_name(me["cmd"])) if me else False, "exe_name of own command")
+	cwd = M.proc_cwd(os.getpid())
+	if M.is_windows():
+		line(cwd is None, "cwd: unknown on Windows (command-line match is used instead)")
+	else:
+		line(bool(cwd) and os.path.samefile(cwd, os.getcwd()), "cwd of own process")
+	sp, prov = M.session_pid_and_provider()
+	print(f"INFO session pid (claude / agy / gemini / codex or $SESSION_MASTER_PID): {sp} (provider: {prov or 'none'})")
+	argv = M.keepawake_argv(5)
+	print("INFO keep-awake command: " + (" ".join(argv[:3]) if argv else "none on this system (no-op)"))
+	return 1 if bad else 0
+
+
+# ==== install / migrate (10.0.0) ====
+# The kit installs as ONE folder, <project>/session-master-kit/ (scripts, templates/, plus the project's own plugins/, briefs/ and
+# session-master.json, which an install or upgrade never touches). `migrate` moves an older install (tools/session-master/ or a forked
+# folder) into it and leaves a thin forwarder at every old script path, so hooks, docs and scripts that name the old path keep working.
+FORWARDER_MARK = "SESSION-MASTER-KIT FORWARDER"
+_PROJECT_OWNED = ("plugins", "briefs", "session-master.json", ".state")	# in the kit folder, owned by the project: never copied or replaced
+_NOT_PAYLOAD = ("__pycache__", ".DS_Store")
+
+
+def kit_payload(kit_dir=None):
+	"""Relative paths of the kit files in KIT_DIR (scripts, VERSION, templates/...), without the project-owned entries."""
+	kit_dir = kit_dir or M.KIT_DIR
+	out = []
+	for root, dirs, files in os.walk(kit_dir):
+		rel_root = os.path.relpath(root, kit_dir)
+		if rel_root == ".":
+			dirs[:] = [d for d in dirs if d not in _PROJECT_OWNED and d not in _NOT_PAYLOAD]
+		else:
+			dirs[:] = [d for d in dirs if d not in _NOT_PAYLOAD]
+		for f in files:
+			if f in _NOT_PAYLOAD or f.endswith((".pyc", ".pyo")) or (rel_root == "." and f in _PROJECT_OWNED):
+				continue
+			out.append(os.path.normpath(os.path.join(rel_root, f)))
+	return sorted(out)
+
+
+def _same_file(a, b):
+	try:
+		with open(a, "rb") as fa, open(b, "rb") as fb:
+			return fa.read() == fb.read()
+	except OSError:
+		return False
+
+
+def _atomic_write(path, data, mode=None):
+	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+	tmp = path + ".tmp-%d" % os.getpid()
+	with open(tmp, "wb") as f:
+		f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+	if mode is not None:
+		os.chmod(tmp, mode)
+	os.replace(tmp, path)
+
+
+def install_kit(target, dry=False):
+	"""Install or upgrade the kit into TARGET/session-master-kit/ from this folder. Kit files are copied (changed ones replaced
+	atomically); plugins/, briefs/ and session-master.json of the target are never touched. Exit code 0, 2 on a usage error."""
+	target = os.path.abspath(os.path.expanduser(target))
+	if not os.path.isdir(target):
+		print("install: no such project folder: " + target, file=sys.stderr)
+		return 2
+	dest = os.path.join(target, M.KIT_FOLDER)
+	if os.path.normcase(os.path.abspath(dest)) == os.path.normcase(M.KIT_DIR):
+		print("install: %s is this kit folder itself (run install from a kit checkout)" % dest, file=sys.stderr)
+		return 2
+	counts = {"new": 0, "updated": 0, "same": 0}
+	for rel in kit_payload():
+		src, dst = os.path.join(M.KIT_DIR, rel), os.path.join(dest, rel)
+		if os.path.exists(dst) and _same_file(src, dst):
+			counts["same"] += 1
+			continue
+		kind = "updated" if os.path.exists(dst) else "new"
+		counts[kind] += 1
+		print("%s %s/%s" % ("would copy" if dry else kind, M.KIT_FOLDER, rel.replace(os.sep, "/")))
+		if not dry:
+			with open(src, "rb") as f:
+				_atomic_write(dst, f.read(), os.stat(src).st_mode & 0o777)
+	print("install%s: %s -> %s (%d new, %d updated, %d unchanged; plugins/, briefs/, session-master.json kept)" % (
+		" --dry-run" if dry else "", M.KIT_DIR, dest, counts["new"], counts["updated"], counts["same"]))
+	old = [d for d in ("tools/session-master",) if os.path.isfile(os.path.join(target, d, "master.py"))
+	       and not is_forwarder(os.path.join(target, d, "master.py"))]
+	if old:
+		print("OLDER INSTALL found: %s/ -> python3 -I %s/master.py migrate   (plugins, briefs, config move; forwarders at the old paths)"
+		      % (old[0], M.KIT_FOLDER))
+	print("hooks: merge settings.hooks.example.json of the kit into %s/.claude/settings.json (paths $CLAUDE_PROJECT_DIR/%s/...)"
+	      % (target, M.KIT_FOLDER))
+	return 0
+
+
+def _read_text(path):
+	try:
+		with open(path, encoding="utf-8", errors="replace") as f:
+			return f.read()
+	except OSError:
+		return ""
+
+
+def is_forwarder(path):
+	"""True when PATH is a forwarder written by migrate (the mark is in its first two lines)."""
+	return FORWARDER_MARK in "\n".join(_read_text(path).split("\n")[:3])
+
+
+def forwarder_text(name, rel_target):
+	"""Source of a forwarder at an old path; REL_TARGET = new file relative to the forwarder's folder (forward slashes)."""
+	if name.endswith(".sh"):
+		return ("#!/bin/sh\n# %s (session-master-kit 10.0.0 `master.py migrate`): %s moved to %s.\n"
+		        "# Runs that file with the same arguments; remove it when nothing calls this path any more.\n"
+		        "exec \"$(dirname \"$0\")/%s\" \"$@\"\n" % (FORWARDER_MARK, name, M.KIT_FOLDER + "/" + name, rel_target))
+	return ('#!/usr/bin/env python3\n'
+	        '"""%s (session-master-kit 10.0.0 `master.py migrate`): %s moved to %s.\n'
+	        'Run: runs that file with the same arguments, stdin, stdout and exit code. Imported: loads that file\'s names.\n'
+	        'Remove it when nothing calls this path any more."""\n'
+	        'import os, runpy, sys\n'
+	        '_T = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), %r))\n'
+	        'if __name__ == "__main__":\n'
+	        '\tsys.argv[0] = _T\n'
+	        '\trunpy.run_path(_T, run_name="__main__")\n'
+	        'else:\n'
+	        '\tglobals().update({k: v for k, v in runpy.run_path(_T, run_name=__name__).items() if not k.startswith("__")})\n'
+	        % (FORWARDER_MARK, name, M.KIT_FOLDER + "/" + name, rel_target))
+
+
+def _settings_files():
+	return [os.path.join(M.PROJECT, ".claude", n) for n in ("settings.json", "settings.local.json")]
+
+
+def migrate(src=None, update_settings=False, dry=False):
+	"""Move an older install (default tools/session-master/; --from DIR for a forked folder such as tools/master/) into this kit
+	folder: plugins/ and briefs/ files, session-master.json (+ .claude/session-master.json) merged into session-master-kit/
+	session-master.json, kit scripts at the old paths replaced by forwarders, every replaced file backed up under the state dir.
+	Files of the old folder that are not kit files stay where they are. Exit 0 = done (or nothing to do), 2 = usage error."""
+	if os.path.basename(M.KIT_DIR) != M.KIT_FOLDER:
+		print("migrate: run it with the installed %s/master.py (this one is in %s)" % (M.KIT_FOLDER, M.KIT_DIR), file=sys.stderr)
+		return 2
+	srcs = [src] if src else [d for d in ("tools/session-master",) if os.path.isdir(os.path.join(M.PROJECT, d))]
+	if not srcs:
+		print("migrate: no older install found (tools/session-master/); --from DIR names another folder")
+		return 0
+	rel_src = os.path.relpath(os.path.join(M.PROJECT, srcs[0]), M.PROJECT).replace(os.sep, "/").rstrip("/")
+	old = os.path.join(M.PROJECT, rel_src)
+	if not os.path.isdir(old) or os.path.normcase(os.path.abspath(old)) == os.path.normcase(M.KIT_DIR):
+		print("migrate: not a folder (or this kit folder): " + rel_src, file=sys.stderr)
+		return 2
+	stamp = time.strftime("%Y%m%d-%H%M%S")
+	bak = os.path.join(M.STATE, "migrate-backup", stamp)
+	acts = []	# (verb, detail) lines
+
+	def backup(path):
+		if dry or not os.path.exists(path):
+			return
+		dst = os.path.join(bak, os.path.relpath(path, M.PROJECT))
+		os.makedirs(os.path.dirname(dst), exist_ok=True)
+		shutil.copy2(path, dst)
+
+	def move_tree(name):
+		s, d = os.path.join(old, name), os.path.join(M.KIT_DIR, name)
+		if not os.path.isdir(s):
+			return
+		for root, dirs, files in os.walk(s):
+			dirs[:] = [x for x in dirs if x not in _NOT_PAYLOAD]
+			for f in files:
+				if f in _NOT_PAYLOAD or f.endswith((".pyc", ".pyo")):
+					continue
+				a = os.path.join(root, f)
+				b = os.path.join(d, os.path.relpath(a, s))
+				r = os.path.relpath(a, M.PROJECT).replace(os.sep, "/")
+				if os.path.exists(b) and not _same_file(a, b):
+					acts.append(("KEPT", "%s (a different %s exists; compare by hand)" % (r, os.path.relpath(b, M.PROJECT).replace(os.sep, "/"))))
+					continue
+				acts.append(("move", "%s -> %s" % (r, os.path.relpath(b, M.PROJECT).replace(os.sep, "/"))))
+				if not dry:
+					backup(a)
+					os.makedirs(os.path.dirname(b), exist_ok=True)
+					if not os.path.exists(b):
+						shutil.copy2(a, b)
+					os.remove(a)
+
+	move_tree("plugins")
+	cbd = (M.CONFIG.get("tooling") or {}).get("briefs_dir") if isinstance(M.CONFIG.get("tooling"), dict) else None
+	if not cbd or cbd.replace("\\", "/").rstrip("/") == rel_src + "/briefs":	# briefs in the old default place -> kit folder
+		move_tree("briefs")
+	# config: old folder's session-master.json and .claude/session-master.json -> kit folder (kit-folder keys win); paths into the
+	# old folder are rewritten to the kit folder
+	new_cfg_path = os.path.join(M.KIT_DIR, "session-master.json")
+	merged = {}
+	sources = [p for p in (os.path.join(M.PROJECT, ".claude", "session-master.json"), os.path.join(old, "session-master.json"), new_cfg_path)
+	           if os.path.isfile(p)]
+	for p in sources:
+		try:
+			with open(p, encoding="utf-8") as f:
+				d = json.load(f)
+			if isinstance(d, dict):
+				merged.update(d)
+		except Exception as ex:
+			acts.append(("KEPT", "%s (not valid JSON: %s; merge by hand)" % (os.path.relpath(p, M.PROJECT), M._oneline(ex))))
+			sources = [x for x in sources if x != p]
+
+	def repath(v):
+		if isinstance(v, str) and (v.replace("\\", "/") == rel_src or v.replace("\\", "/").startswith(rel_src + "/")):
+			return M.KIT_FOLDER + v.replace("\\", "/")[len(rel_src):]
+		if isinstance(v, list):
+			return [repath(x) for x in v]
+		if isinstance(v, dict):
+			return {k: repath(x) for k, x in v.items()}
+		return v
+	merged = repath(merged)
+	old_cfgs = [p for p in sources if p != new_cfg_path]
+	if old_cfgs:
+		acts.append(("config", "%s -> %s" % (" + ".join(os.path.relpath(p, M.PROJECT).replace(os.sep, "/") for p in sources),
+		                                      os.path.relpath(new_cfg_path, M.PROJECT).replace(os.sep, "/"))))
+		if not dry:
+			backup(new_cfg_path)
+			_atomic_write(new_cfg_path, json.dumps(merged, indent=2) + "\n")
+			for p in old_cfgs:
+				backup(p)
+				os.remove(p)
+	# kit scripts at the old path -> forwarders; kit data files (VERSION) at the old path -> removed; other files stay
+	payload = set(kit_payload())
+	for f in sorted(os.listdir(old)):
+		p = os.path.join(old, f)
+		if not os.path.isfile(p):
+			continue
+		r = rel_src + "/" + f
+		if f not in payload:
+			if f != "session-master.json":
+				acts.append(("stays", r + " (not a kit file)"))
+			continue
+		if is_forwarder(p):
+			acts.append(("same", r + " (already a forwarder)"))
+			continue
+		if f.endswith((".py", ".sh")):
+			rel_t = os.path.relpath(os.path.join(M.KIT_DIR, f), old).replace(os.sep, "/")
+			acts.append(("forward", "%s -> %s/%s" % (r, M.KIT_FOLDER, f)))
+			if not dry:
+				backup(p)
+				_atomic_write(p, forwarder_text(f, rel_t), os.stat(p).st_mode & 0o777)
+		else:
+			acts.append(("remove", r + " (kit file, now in %s/)" % M.KIT_FOLDER))
+			if not dry:
+				backup(p)
+				os.remove(p)
+	# hook commands that name the old folder
+	pat = re.compile(re.escape(rel_src) + r"/([A-Za-z0-9_.-]+)")
+	for sp in _settings_files():
+		txt = _read_text(sp)
+		hits = [m for m in pat.finditer(txt) if m.group(1) in payload]
+		if not hits:
+			continue
+		names = sorted(set(m.group(1) for m in hits))
+		if update_settings:
+			acts.append(("settings", "%s: %d path(s) %s/{%s} -> %s/" % (os.path.relpath(sp, M.PROJECT), len(hits), rel_src, ",".join(names), M.KIT_FOLDER)))
+			if not dry:
+				new = pat.sub(lambda m: (M.KIT_FOLDER + "/" + m.group(1)) if m.group(1) in payload else m.group(0), txt)
+				try:
+					json.loads(new)
+				except Exception as ex:
+					acts.append(("KEPT", "%s (result would not be valid JSON: %s)" % (os.path.relpath(sp, M.PROJECT), M._oneline(ex))))
+					continue
+				backup(sp)
+				_atomic_write(sp, new)
+		else:
+			acts.append(("hint", "%s names %d old path(s) (%s): forwarders keep them working; --update-settings rewrites them" %
+			             (os.path.relpath(sp, M.PROJECT), len(hits), ", ".join(names))))
+	for verb, detail in acts:
+		print("%-8s %s" % (verb, detail))
+	if not acts:
+		print("nothing to migrate in " + rel_src)
+	print("migrate%s: %s -> %s/%s" % (" --dry-run (nothing changed)" if dry else "", rel_src, M.KIT_FOLDER,
+	                                  ("; backups: " + bak) if not dry and os.path.isdir(bak) else ""))
+	if not dry:
+		print("next: python3 -I %s/master.py plugins --check; then search docs/scripts for %s/ and switch them to %s/" % (M.KIT_FOLDER, rel_src, M.KIT_FOLDER))
+	return 0
+# ==== end install / migrate ====

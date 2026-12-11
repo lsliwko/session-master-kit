@@ -77,7 +77,8 @@ rules; section search used 4 % of the tokens of whole-doc reads, code search 39 
 | `CHANGELOG.md` | What each version added |
 | `PLUGINS.md` | Plugin development and adoption guide |
 | `session-master-kit/` | The folder that installs into `<project>/session-master-kit/` |
-| `session-master-kit/master.py` | Lock, election, inbox, registry, ledger, reports, briefs, hooks, `install`, `migrate` |
+| `session-master-kit/master.py` | CLI router, lock, election, inbox, registry, briefs, hooks, plugins (lazy-loads `ledger.py`, `reporting.py`, `installer.py`) |
+| `session-master-kit/ledger.py`, `reporting.py`, `installer.py` | Lazy-loaded submodules: Q/T JSONL ledger & views, token/USD reports, `install` / `migrate` / `platform-check` |
 | `session-master-kit/*.py` | Hooks (brief, write gate, context cap), stats, doc/code search, feedback ledger, helpers |
 | `session-master-kit/templates/` | Hard rules, brief, handover, master handoff and start skill templates |
 | `examples/plugins/` | Example plugins: `deploy_gate`, `keep_awake`, `activity_log`, `task_progress`, `disk_space_guard`, `cloud_guard` |

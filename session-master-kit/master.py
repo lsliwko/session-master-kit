@@ -844,359 +844,6 @@ def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None
 		pass
 
 
-def tokens_report(days=None):
-	"""Token ledger: total per kind and per model, and the 10 biggest agents."""
-	rows = []
-	try:
-		with open(LEDGER) as f:
-			rows = [json.loads(l) for l in f if l.strip()]
-	except FileNotFoundError:
-		pass
-	cut = None
-	if days:
-		cut = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - float(days) * 86400))
-		rows = [r for r in rows if r.get("time", "") >= cut]
-	task_rows = task_token_rows(cut)	# 10.2.0: per-task section from the tasks ledger
-	if not rows and not task_rows:
-		print("token ledger empty (master.py agent-done AGENT --tokens N [--model M] [--kind K])")
-		return
-	if task_rows:
-		print("by task:")
-		for line in task_token_lines(task_rows, 10 ** 6):
-			print("  " + line)
-		unl = [r for r in rows if not r.get("tasks")]
-		print(f"  on tasks: {sum(t for _, t, _, _ in task_rows):,}; unlinked agents: {len(unl)} ({sum(r.get('tokens', 0) for r in unl):,} tokens)")
-	if not rows:
-		return
-	for key in ("kind", "model"):
-		agg = {}
-		for r in rows:
-			a = agg.setdefault(r.get(key, "?"), [0, 0])
-			a[0] += 1; a[1] += r.get("tokens", 0)
-		print(f"by {key}:")
-		for k, (n, t) in sorted(agg.items(), key=lambda kv: -kv[1][1]):
-			print(f"  {k:24s} agents={n:3d} tokens={t:>12,} avg={t // n:>10,}")
-	print("biggest:")
-	for r in sorted(rows, key=lambda r: -r.get("tokens", 0))[:10]:
-		print(f"  {r.get('tokens', 0):>10,}  {r.get('agent')}  ({r.get('kind')}, {r.get('model')}, {r.get('time')})")
-	print(f"TOTAL agents={len(rows)} tokens={sum(r.get('tokens', 0) for r in rows):,}")
-
-
-# ---- report (10.2.0) ----
-# `report [--days D] [--by SECTION] [--metric tokens|time|usd] [--top N] [--md]`: what consumes tokens / time / spend. Sources: the
-# token ledger (token-ledger.jsonl: agents, kind, model, seconds), the tasks/questions ledger (task tokens/time/spend/waits/rework,
-# question provenance and answer types) and the stats ledger (session-stats.jsonl: per transcript tools, activities, targets with
-# cost weight = result tokens x later requests, and tool-call seconds). With --days D every table compares with the D days before.
-REPORT_SECTIONS = ("task", "category", "kind", "model", "provider", "kit", "activity", "tool", "file", "questions")
-
-
-def _utc_epoch(s):
-	try:
-		import calendar
-		return calendar.timegm(time.strptime(str(s)[:16], "%Y-%m-%dT%H:%M"))
-	except Exception:
-		return None
-
-
-def _jsonl(path):
-	out = []
-	try:
-		with open(path, encoding="utf-8") as f:
-			for l in f:
-				try:
-					d = json.loads(l)
-					if isinstance(d, dict):
-						out.append(d)
-				except ValueError:
-					pass
-	except OSError:
-		pass
-	return out
-
-
-def report_data(lo, hi):
-	"""All report numbers of the window [lo, hi) (epoch seconds) as {section: {metric: {label: value}}} + rates + overview."""
-	inw = lambda t: t is not None and lo <= t < hi
-	evs = ledger_events(False) if os.path.exists(ledger_path()) else []
-	titles = {int(e["id"]): e.get("title", "") for e in evs if e.get("kind") == "t" and e.get("event") == "add" and str(e.get("id")).isdigit()}
-	facts = task_facts(evs)
-	sec = {s: {"tokens": {}, "time": {}, "usd": {}, "count": {}} for s in REPORT_SECTIONS}
-	add = lambda s, m, k, v: sec[s][m].__setitem__(k, sec[s][m].get(k, 0) + v) if v else None
-	kinds_of = {}
-	for e in evs:
-		if e.get("kind") == "t" and e.get("event") == "tokens" and e.get("agent_kind"):
-			kinds_of.setdefault(int(e["id"]), []).append(e["agent_kind"])
-
-	def cat(n):
-		c = (facts.get(n) or {}).get("category")
-		if c:
-			return c
-		cs = [kind_category(k) for k in kinds_of.get(n, [])]
-		cs = [c for c in cs if c]
-		return max(set(cs), key=cs.count) if cs else "uncategorized"
-	label = lambda n: f"T{n} {titles.get(n, '')}".strip()
-	for e in evs:
-		t = _epoch(e.get("ts"))
-		if e.get("kind") != "t" or not inw(t):
-			continue
-		try:
-			n = int(e["id"])
-		except Exception:
-			continue
-		if e.get("event") == "tokens":
-			for m, v in (("tokens", int(_num(e.get("tokens")))), ("time", int(_num(e.get("seconds"))))):
-				add("task", m, label(n), v)
-				add("category", m, cat(n), v)
-				add("kit", m, e.get("kit") or "before 10.2.0", v)
-		elif e.get("event") == "spend":
-			add("task", "usd", label(n), _num(e.get("usd")))
-			add("category", "usd", cat(n), _num(e.get("usd")))
-	for r in _jsonl(LEDGER):	# token ledger: agents
-		if not inw(_epoch(r.get("time"))):
-			continue
-		for m, v in (("tokens", int(_num(r.get("tokens")))), ("time", int(_num(r.get("seconds"))))):
-			add("kind", m, r.get("kind") or "?", v)
-			add("model", m, r.get("model_id") or r.get("model") or "?", v)
-		add("kind", "count", r.get("kind") or "?", 1)
-		add("model", "count", r.get("model_id") or r.get("model") or "?", 1)
-	ov = {"transcripts": 0, "sessions": 0, "agents": 0, "requests": 0, "fresh": 0, "cache_read": 0, "base": [], "peak": [], "base_x_req": 0, "in": 0, "rereads": 0, "est_usd": 0.0, "cold_spikes": 0, "cold_tokens": 0}
-	pricing_cfg = CONFIG.get("pricing")
-	for r in _jsonl(os.path.join(STATE_DIR, "session-stats.jsonl")):	# stats ledger: transcripts
-		if not inw(_utc_epoch(r.get("start"))):
-			continue
-		ov["transcripts"] += 1
-		ov["sessions" if r.get("kind") == "session" else "agents"] += 1
-		ov["requests"] += int(_num(r.get("requests")))
-		fresh_val = int(_num(r.get("fresh"))) or int(_num(r.get("input")) + _num(r.get("cache_creation")) + _num(r.get("output")))
-		ov["fresh"] += fresh_val
-		ov["cache_read"] += int(_num(r.get("cache_read")))
-		ov["in"] += int(_num(r.get("total_in")))
-		ov["rereads"] += sum(max(int(_num(c)) - 1, 0) for c in (r.get("reread") or {}).values())
-		ov["cold_spikes"] += int(_num(r.get("cold_cache_spikes")))
-		ov["cold_tokens"] += int(_num(r.get("cold_cache_tokens")))
-		row_usd = P.estimate_usd(r, pricing_cfg)
-		ov["est_usd"] += row_usd
-		prov = r.get("provider") or "claude"
-		add("provider", "tokens", prov, fresh_val)
-		add("provider", "time", prov, int(_num(r.get("duration_s"))))
-		add("provider", "usd", prov, row_usd)
-		add("provider", "count", prov, 1)
-		if r.get("base_context"):
-			ov["base"].append(int(r["base_context"]))
-			ov["base_x_req"] += int(r["base_context"]) * int(_num(r.get("requests")))
-		if r.get("peak_context"):
-			ov["peak"].append(int(r["peak_context"]))
-		if r.get("model") and r.get("kind") == "session":	# sessions are not in the token ledger: their fresh tokens per model
-			add("model", "tokens", r["model"] + " (sessions)", int(_num(r.get("fresh"))))
-		for k, v in (r.get("tools") or {}).items():
-			add("tool", "tokens", k, int(_num(v.get("cost_weight"))))
-			add("tool", "time", k, _num(v.get("seconds")))
-			add("tool", "count", k, int(_num(v.get("calls"))))
-		acts = r.get("activities")
-		if acts is None:	# rows recorded before 10.2.0: classify by tool name only
-			ov["old_rows"] = ov.get("old_rows", 0) + 1
-			acts = {}
-			for k, v in (r.get("tools") or {}).items():
-				a = acts.setdefault(_classify(k, ""), {"cost_weight": 0, "seconds": 0, "calls": 0})
-				for f in ("cost_weight", "seconds", "calls"):
-					a[f] += _num(v.get(f))
-		for k, v in acts.items():
-			add("activity", "tokens", k, int(_num(v.get("cost_weight"))))
-			add("activity", "time", k, _num(v.get("seconds")))
-			add("activity", "count", k, int(_num(v.get("calls"))))
-		for b in (r.get("targets") or [{"tool": b.get("tool"), "what": b.get("what"), "cost_weight": int(_num(b.get("tokens"))) * int(_num(b.get("later_requests")))}
-		                               for b in r.get("biggest") or []]):
-			k = f"{b.get('tool')}: {str(b.get('what'))[:70]}"
-			add("file", "tokens", k, int(_num(b.get("cost_weight"))))
-			add("file", "time", k, _num(b.get("seconds")))
-	# questions: provenance counts, answer types; tasks: rework, waits
-	rates = {"closed": 0, "reworked": 0, "rework_events": 0, "answers": 0, "default_ok": 0, "wait": 0, "work": sum(sec["task"]["time"].values())}
-	for e in evs:
-		t = _epoch(e.get("ts"))
-		if not inw(t):
-			continue
-		k, ev = e.get("kind"), e.get("event")
-		if k == "q" and ev == "add" and not e.get("imported"):
-			add("questions", "count", "all", 1)
-			for f in ("task", "agent", "session_name", "model", "source", "category"):
-				if e.get(f):
-					add("questions", "count", f"{f.replace('session_name', 'session')} " + (f"T{e[f]}" if f == "task" else str(e[f])), 1)
-			for b in e.get("blocks") or []:
-				add("questions", "count", f"blocks T{b}", 1)
-		elif k == "q" and ev in ("answer", "superseded") and not e.get("imported"):
-			at = e.get("answer_type") or ("superseded" if ev == "superseded" else None)
-			if at:
-				rates["answers"] += 1
-				rates["default_ok"] += at == "default-ok"
-		elif k == "t" and ev == "done" and not e.get("imported"):	# distinct tasks closed in the window
-			rates.setdefault("closed_ids", set()).add(int(e["id"]))
-		elif k == "t" and (ev == "rework" or (ev == "reopen" and e.get("reason"))):
-			rates["rework_events"] += 1
-	ids = rates.pop("closed_ids", set())
-	rates["closed"] = len(ids)
-	rates["reworked"] = sum(1 for n in ids if (facts.get(n) or {}).get("rework"))
-	starts = {}	# waits that ended in the window
-	for e in evs:
-		if e.get("kind") == "t" and e.get("event") == "wait":
-			key = (e.get("id"), e.get("reason") or "other")
-			t = _epoch(e.get("ts"))
-			if e.get("action") == "start":
-				starts.setdefault(key, t)
-			elif e.get("action") == "end" and key in starts:
-				t0 = starts.pop(key)
-				if inw(t) and t0 is not None:
-					rates["wait"] += max(int(t - t0), 0)
-	return sec, rates, ov
-
-
-_STATS_MOD = []
-
-
-def _classify(tool, summary):
-	"""Activity of a tool call (session-stats.py classify, loaded once)."""
-	if not _STATS_MOD:
-		try:
-			import importlib.util
-			spec = importlib.util.spec_from_file_location("session_stats_kit", os.path.join(KIT_DIR, "session-stats.py"))
-			mod = importlib.util.module_from_spec(spec)
-			spec.loader.exec_module(mod)
-			_STATS_MOD.append(mod)
-		except Exception:
-			_STATS_MOD.append(None)
-	return _STATS_MOD[0].classify(tool, summary) if _STATS_MOD[0] else (tool or "other")
-
-
-def _fmt_val(metric, v):
-	return {"tokens": fmt_tokens, "time": fmt_dur, "usd": lambda x: f"${x:,.2f}", "count": lambda x: str(int(x))}[metric](v)
-
-
-def _trend(v, p):
-	if p is None:
-		return ""
-	if not p:
-		return "new" if v else ""
-	return f"{(v - p) * 100.0 / p:+.0f}%"
-
-
-REPORT_TITLES = {"task": "tasks", "category": "task categories", "kind": "agent kinds", "model": "models", "provider": "providers", "kit": "kit versions",
-                 "activity": "activities (tool calls)", "tool": "tools", "file": "files and commands", "questions": "questions"}
-METRIC_NOTE = {"tokens": "tokens", "time": "time", "usd": "spend", "count": "count"}
-
-
-def report(days=None, by=None, metric="tokens", top=10, md=False):
-	if os.environ.get("MASTER_NO_STATS") != "1":
-		run_stats(["record"], quiet=True)
-	now = time.time()
-	lo = now - float(days) * 86400 if days else 0
-	cur, rates, ov = report_data(lo, now + 1)
-	prev = report_data(lo - float(days) * 86400, lo)[0] if days else None
-	sections = [by] if by else list(REPORT_SECTIONS)
-	out = [f"# Token and time report ({'last %s day(s), trend vs the %s day(s) before' % (days, days) if days else 'all time'}; "
-	       f"{time.strftime('%Y-%m-%d %H:%M')}; kit {kit_version()})"]
-	if not by:
-		base = sum(ov["base"]) // len(ov["base"]) if ov["base"] else 0
-		peak = sum(ov["peak"]) // len(ov["peak"]) if ov["peak"] else 0
-		out.append(f"overview: {ov['transcripts']} transcripts ({ov['sessions']} sessions, {ov['agents']} agents), {ov['requests']:,} requests, "
-		           f"fresh {fmt_tokens(ov['fresh'])}, cache read {fmt_tokens(ov['cache_read'])}; base context avg {fmt_tokens(base)}, "
-		           f"peak avg {fmt_tokens(peak)}; base x requests {fmt_tokens(ov['base_x_req'])}"
-		           + (f" = {ov['base_x_req'] * 100.0 / ov['in']:.0f}% of input" if ov["in"] else ""))
-		rr = f"{rates['reworked']}/{rates['closed']} closed tasks reworked" + (f" ({rates['reworked'] * 100.0 / rates['closed']:.0f}%)" if rates["closed"] else "")
-		dk = f"{rates['default_ok']}/{rates['answers']} answers default-OK" + (f" ({rates['default_ok'] * 100.0 / rates['answers']:.0f}%)" if rates["answers"] else "")
-		tw = rates["wait"] + rates["work"]
-		ws = f"author wait {fmt_dur(rates['wait'])} vs agent time {fmt_dur(rates['work'])}" + (f" ({rates['wait'] * 100.0 / tw:.0f}% waiting)" if tw else "")
-		out.append(f"rates: rework {rr}, {rates['rework_events']} rework events; {dk}; {ws}")
-		if ov["in"] or ov["rereads"] or ov["est_usd"] or ov["cold_spikes"]:
-			chr_pct = (ov["cache_read"] * 100.0 / ov["in"]) if ov["in"] else 0.0
-			eff = f"efficiency: cache hit {chr_pct:.0f}%, re-reads {ov['rereads']}"
-			if ov["cold_spikes"] > 0:
-				eff += f", cold-cache spikes {ov['cold_spikes']} ({fmt_tokens(ov['cold_tokens'])} fresh)"
-			if ov["est_usd"] > 0:
-				eff += f", est. spend ${ov['est_usd']:,.2f}"
-			out.append(eff)
-		if ov.get("old_rows"):
-			out.append(f"note: {ov['old_rows']} transcript row(s) recorded before 10.2.0 have activities by tool name only; "
-			           "`master.py stats record --all` re-reads the transcripts that still exist")
-	tables = []
-	for s in sections:
-		m = "count" if s == "questions" else metric
-		if m == "usd" and s not in ("task", "category", "provider"):
-			continue
-		vals = cur[s][m] if m in cur[s] else {}
-		if not vals and m != "count":	# a section without data for this metric: try the call counts (tools, activities)
-			continue
-		tot = sum(vals.values()) or 1
-		pv = prev[s][m] if prev else None
-		rows = sorted(vals.items(), key=lambda kv: (-kv[1], kv[0]))[:top]
-		what = METRIC_NOTE[m] + (" (cost weight: result tokens x later requests)" if s in ("activity", "tool", "file") and m == "tokens" else "")
-		tables.append((f"{REPORT_TITLES[s]} by {what}", [(k, _fmt_val(m, v), f"{v * 100.0 / tot:.0f}%", _trend(v, (pv or {}).get(k, 0) if pv is not None else None))
-		                                               for k, v in rows], _fmt_val(m, sum(vals.values()))))
-	def _shorten_label(s, max_len=60):
-		if len(s) <= max_len:
-			return s
-		if ": " in s:
-			pref, rest = s.split(": ", 1)
-			if "/" in rest and len(pref) + 2 < max_len - 12:
-				budget = max_len - len(pref) - 2
-				parts = rest.split("/")
-				tail = parts[-1]
-				if len(parts) >= 2 and len(parts[-2]) + 1 + len(tail) <= budget - 6:
-					tail = parts[-2] + "/" + tail
-				head_len = max(budget - len(tail) - 4, 4)
-				if head_len + 4 + len(tail) <= budget:
-					return f"{pref}: {rest[:head_len]}.../{tail}"
-				return f"{pref}: ...{rest[-(budget - 3):]}"
-		half = (max_len - 3) // 2
-		return s[:half] + "..." + s[-(max_len - 3 - half):]
-
-	for title, rows, total in tables:
-		out.append("")
-		out.append(f"## {title} (total {total})")
-		if not rows:
-			out.append("  (no data)")
-		short_rows = [(_shorten_label(k, 60), v, sh, tr) for k, v, sh, tr in rows]
-		w = max([len(r[0]) for r in short_rows] + [10])
-		for k, v, sh, tr in short_rows:
-			out.append(f"  {k:{min(w, 60)}s} {v:>9s} {sh:>5s} {tr}".rstrip())
-	print("\n".join(out))
-	if md:
-		d = CONFIG.get("report_dir")
-		d = (d if os.path.isabs(d) else os.path.join(REPO, d)) if d else os.path.join(STATE_DIR, "reports")
-		os.makedirs(d, exist_ok=True)
-		p = os.path.join(d, "report-%s.md" % time.strftime("%Y%m%d-%H%M%S"))
-		md_lines = [out[0], ""] + (["- " + out[1], "- " + out[2], ""] if not by else [])
-		for title, rows, total in tables:
-			md_lines += [f"## {title}", "", f"Total: {total}", "", "| item | value | share | trend |", "|---|---:|---:|---:|"]
-			md_lines += [f"| {k.replace('|', '/')} | {v} | {sh} | {tr} |" for k, v, sh, tr in rows] + [""]
-		with open(p, "w", encoding="utf-8") as f:
-			f.write("\n".join(md_lines))
-		print(f"\nreport written: {p}")
-	return 0
-
-
-def report_cmd(args):
-	args = list(args)
-	usage = ("usage: master.py report [--daily|--weekly|--monthly|--days D] [--by " + "|".join(REPORT_SECTIONS) + "] [--metric tokens|time|usd] [--top N] [--md]")
-	md = "--md" in args
-	args = [a for a in args if a != "--md"]
-	period = {"--daily": "1", "--weekly": "7", "--monthly": "30"}	# 10.3.0: period shortcuts (trend = the previous period of the same length)
-	chosen = [p for p in period if p in args]
-	if len(chosen) > 1 or (chosen and "--days" in args):
-		sys.stderr.write(usage + "\n  missing or wrong: use one of --daily, --weekly, --monthly, --days D\n")
-		sys.exit(2)
-	args = [a for a in args if a not in period]
-	try:
-		days, by, metric, top = _opt(args, "--days"), _opt(args, "--by"), _opt(args, "--metric", "tokens"), _opt(args, "--top", "10")
-		if chosen:
-			days = period[chosen[0]]
-	except IndexError:
-		sys.stderr.write(usage + "\n  missing or wrong: a value after a --flag\n")
-		sys.exit(2)
-	if args or (by and by not in REPORT_SECTIONS) or metric not in ("tokens", "time", "usd") or not str(top).isdigit() \
-			or (days is not None and _num(days, None) is None):
-		sys.stderr.write(usage + "\n  missing or wrong: " + (" ".join(args) or "a flag value") + "\n")
-		sys.exit(2)
-	report(days, by, metric, int(top), md)
-
 
 def agent_state(e):
 	"""RUNNING (owner session alive, not done), DONE, or ORPHANED (owner session gone before done)."""
@@ -2336,1348 +1983,6 @@ def after_demo_clear():
 	print(f"cleared {n} queued command(s) (a command already running continues)")
 
 
-# ---- ledger (9.9.0): append-only JSONL, the source of truth for questions (kind "q") and tasks (kind "t") ----
-# One JSON object per line: {"ts", "session", "kind", "id", "event", ...}. Events: add, asked, note, status, answer, superseded, done,
-# reopen. The markdown files are VIEWS regenerated from the ledger after every q-*/t-* write (same layout as before). The ledger is
-# never rewritten; a partial or corrupt line is skipped with a warning. Without a ledger and with an existing markdown file the
-# commands keep working on the markdown (legacy mode); `ledger-import` seeds the ledger from it.
-_LEDGER_WARNED = set()
-
-
-def ledger_path():
-	p = os.environ.get("MASTER_LEDGER_FILE")
-	if p:
-		return p
-	rel = TOOLING.get("ledger_file")
-	if rel:
-		return rel if os.path.isabs(rel) else os.path.join(REPO, rel)
-	return os.path.join(os.path.dirname(q_path()), "ledger.jsonl")
-
-
-def ledger_mode():
-	"""True when the ledger is the source of truth: it exists, or neither markdown file exists yet (new project)."""
-	return os.path.exists(ledger_path()) or not (os.path.exists(q_path()) or os.path.exists(t_path()))
-
-
-def ledger_events(warn=True):
-	out = []
-	try:
-		f = open(ledger_path(), encoding="utf-8")
-	except FileNotFoundError:
-		return out
-	with f:
-		for i, line in enumerate(f, 1):
-			line = line.strip()
-			if not line:
-				continue
-			try:
-				ev = json.loads(line)
-				if not (isinstance(ev, dict) and "kind" in ev and "id" in ev and "event" in ev):
-					raise ValueError("missing fields")
-			except Exception:
-				if warn and i not in _LEDGER_WARNED:
-					_LEDGER_WARNED.add(i)
-					print(f"WARNING: ledger line {i} is not a valid event (skipped): {line[:60]}", file=sys.stderr)
-				continue
-			out.append(ev)
-	return out
-
-
-BATCH_SECONDS = 20	# 10.2.0: adds of one session within this many seconds share a batch id
-
-
-def ts_now():
-	"""Local time, ISO 8601 with the UTC offset: 2026-12-10T19:45:00+01:00."""
-	lt = time.localtime()
-	off = getattr(lt, "tm_gmtoff", None)
-	if off is None:
-		off = -(time.altzone if lt.tm_isdst > 0 else time.timezone)
-	sign = "+" if off >= 0 else "-"
-	off = abs(int(off)) // 60
-	return time.strftime("%Y-%m-%dT%H:%M:%S", lt) + "%s%02d:%02d" % (sign, off // 60, off % 60)
-
-
-def ledger_append(evs, new_kind=None):
-	"""Append events under the guard lock, one flush + fsync per line. With new_kind the first event (id None) gets the next free id of
-	that kind, taken under the same lock; that id is returned."""
-	master_only_write(os.path.relpath(ledger_path(), REPO))
-	try:
-		session = (read_lock() or {}).get("name") or "master"
-	except Exception:
-		session = "master"
-	os.makedirs(os.path.dirname(ledger_path()) or ".", exist_ok=True)
-	nid = None
-	with open(GUARD, "a+") as g:
-		lock_ex(g)
-		old = ledger_events(False) if (new_kind or any(ev.get("event") == "add" and not ev.get("imported") and not ev.get("batch") for ev in evs)) else []
-		if new_kind:
-			nid = max([int(e["id"]) for e in old if e.get("kind") == new_kind] + [0]) + 1
-		for ev in evs:	# 10.2.0: batch id of new items: the batch of this session's previous add when it is <= 20 s old, else a new one
-			if ev.get("event") == "add" and not ev.get("imported") and not ev.get("batch"):
-				prev = next((e for e in reversed(old) if e.get("event") == "add" and e.get("session") == session and not e.get("imported")), None)
-				pt = _epoch((prev or {}).get("ts"))
-				ev["batch"] = prev["batch"] if prev and prev.get("batch") and pt is not None and time.time() - pt <= BATCH_SECONDS \
-					else "B" + time.strftime("%Y%m%d-%H%M%S")
-				old.append(dict(ev, session=session, ts=ts_now()))
-		with open(ledger_path(), "ab+") as f:
-			f.seek(0, 2)
-			size = f.tell()
-			prefix = b""
-			if size:
-				f.seek(size - 1)
-				if f.read(1) != b"\n":
-					prefix = b"\n"	# a partial last line: start a new line so the new event stays readable
-			for i, ev in enumerate(evs):
-				d = {"ts": ts_now(), "session": session, "kit": kit_version()}	# 10.2.0: ISO time with the UTC offset (+HH:MM); kit version
-				d.update(ev)
-				if nid is not None and i == 0:
-					d["id"] = nid
-				f.write(prefix + (json.dumps(d, ensure_ascii=False) + "\n").encode("utf-8"))
-				prefix = b""
-				f.flush()
-				os.fsync(f.fileno())
-	return nid
-
-
-def _q_block(n, title, asked, board, where, question, default):
-	dline = ("- Default (OK =): %s\n" % default) if default else ""
-	return f"### Q{n} | {title}\n- Asked: {asked} (last: {asked})\n- Board: {board}\n- Where: {where}\n- Question: {question}\n{dline}- Status: open\n"
-
-
-def _t_block(n, title, added, source, task):
-	return f"### T{n} | {title}\n- Added: {added}\n- Source: {source}\n- Task: {task}\n- Status: open ({added})\n"
-
-
-def ledger_replay(kind, events):
-	"""(open blocks by id, closed blocks in closing order) of one kind, the same markdown entries the commands used to write."""
-	blocks, base, state, closed, rawc = {}, {}, {}, [], set()
-	for ev in events:
-		if ev.get("kind") != kind:
-			continue
-		try:
-			n, e = int(ev["id"]), ev["event"]
-		except Exception:
-			continue
-		d = ev.get("date") or str(ev.get("ts", ""))[:10]
-		if e == "add":
-			if n in blocks:
-				continue
-			if kind == "q":
-				blocks[n] = _q_block(n, ev.get("title", ""), ev.get("asked") or d, ev.get("board", "-"), ev.get("where", "-"), ev.get("text", ""), ev.get("default"))
-			else:
-				blocks[n] = _t_block(n, ev.get("title", ""), ev.get("added") or d, ev.get("source", "user"), ev.get("text", ""))
-			state[n] = "open"
-			if ev.get("raw"):	# imported entry kept verbatim (ledger_import)
-				blocks[n] = ev["raw"]
-				if ev.get("raw_closed"):
-					rawc.add(n)
-		elif n not in blocks or e == "tokens":	# 10.2.0: tokens events are summed below (open and closed tasks)
-			continue
-		elif state[n] == "open":
-			b = blocks[n]
-			if kind == "q" and e == "asked":
-				blocks[n] = re.sub(r"(?m)^- Asked: (\S+) \(last: \S+\)$", lambda m: f"- Asked: {m.group(1)} (last: {d})", b)
-			elif kind == "t" and e == "status":
-				blocks[n] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: {ev.get('text', '')} ({d})", b)
-			elif n in rawc and e in ("answer", "superseded", "done"):	# verbatim closed entry: close it unchanged
-				rawc.discard(n)
-				base[n] = _raw_open_form(kind, b)
-				state[n] = "closed"
-				closed.append(n)
-			elif kind == "q" and e in ("answer", "superseded"):
-				text = ev.get("text", "") if e == "answer" else f"superseded by Q{ev.get('by')}"
-				base[n] = b
-				blocks[n] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: answered {d}", b).rstrip("\n") + f"\n- Answer: {text}\n"
-				state[n] = "closed"
-				closed.append(n)
-			elif kind == "t" and e == "done":
-				base[n] = b
-				blocks[n] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: done {d}", b).rstrip("\n") + f"\n- Result: {ev.get('text', '')}\n"
-				state[n] = "closed"
-				closed.append(n)
-		elif e == "reopen" and n in base:
-			blocks[n] = base[n]
-			state[n] = "open"
-			closed.remove(n)
-	# 10.2.0: "- Tokens:" / "- Created:" / "- Ledger:" lines after the Status line, only for items with such data (others byte-identical)
-	if kind == "t":
-		spans, summ, facts = task_spans(events), task_token_summary(events), task_facts(events)
-		for n in blocks:
-			lines = (["- Tokens: " + tokens_note(summ[n], span_text(spans.get(n), view=True))] if n in summ else [])
-			ft = task_facts_text(facts[n]) if n in facts else ""
-			blocks[n] = _insert_after_status(blocks[n], lines + (["- Ledger: " + ft] if ft else []))
-	else:
-		facts = q_facts(events)
-		for n in blocks:
-			if n in facts:
-				ct, ft = q_created_text(facts[n]), q_facts_text(facts[n])
-				blocks[n] = _insert_after_status(blocks[n], (["- Created: " + ct] if ct else []) + (["- Ledger: " + ft] if ft else []))
-	return [blocks[n] for n in sorted(blocks) if state[n] == "open"], [blocks[n] for n in closed]
-
-
-def _raw_open_form(kind, b):
-	"""The open form of a verbatim closed entry (for reopen): result line dropped, status open."""
-	if kind == "q":
-		b = re.sub(r"(?m)^- Answer: .*\n?", "", b)
-		return re.sub(r"(?m)^- Status: .*$", "- Status: open", b)
-	b = re.sub(r"(?m)^- Result: .*\n?", "", b)
-	m = re.search(r"(?m)^- Added: (\S+)", b)
-	return re.sub(r"(?m)^- Status: .*$", lambda mm: "- Status: open (%s)" % (m.group(1) if m else time.strftime("%Y-%m-%d")), b)
-
-
-def _view_head(path, default):
-	try:
-		with open(path, newline="") as f:
-			return f.read().partition("\n## Open\n")[0].rstrip("\n") + "\n"
-	except FileNotFoundError:
-		return default
-
-
-def _sha_file(path):
-	import hashlib
-	try:
-		with open(path, "rb") as f:
-			return hashlib.sha256(f.read()).hexdigest()
-	except FileNotFoundError:
-		return None
-
-
-def _views_file():
-	return os.path.join(STATE_DIR, "ledger-views.json")
-
-
-def view_check(kind):
-	"""Warn (once per command) when a markdown view was edited by hand since it was last generated."""
-	path = q_path() if kind == "q" else t_path()
-	known = _read_json(_views_file(), {}).get(os.path.abspath(path))
-	cur = _sha_file(path)
-	if known and cur and cur != known and ("view", path) not in _LEDGER_WARNED:
-		_LEDGER_WARNED.add(("view", path))
-		print(f"WARNING: {os.path.relpath(path, REPO)} was edited by hand; it is a view of the ledger and the next q-*/t-* write regenerates it "
-		      f"(your copy is kept as {os.path.basename(path)}.hand-edit.bak). Use the q-*/t-* commands, not the editor.", file=sys.stderr)
-
-
-def write_view(kind):
-	"""Regenerate the markdown view from the ledger (same layout as the pre-ledger files)."""
-	path, headdef, tail = (q_path(), Q_HEAD, "Answered") if kind == "q" else (t_path(), T_HEAD, "Done")
-	opn, closed = ledger_replay(kind, ledger_events())
-	text = _view_head(path, headdef) + "\n## Open\n\n" + "\n".join(opn) + f"\n## {tail}\n\n" + "\n".join(closed)
-	views = _read_json(_views_file(), {})
-	key = os.path.abspath(path)
-	cur = _sha_file(path)
-	if views.get(key) and cur and cur != views[key]:
-		view_check(kind)
-		shutil.copyfile(path, path + ".hand-edit.bak")
-	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-	with open(path, "w", newline="") as f:
-		f.write(text)
-	views[key] = _sha_file(path)
-	_write_json(_views_file(), views)
-
-
-def ledger_hint():
-	"""Markdown present, ledger missing: one hint line."""
-	if not os.path.exists(ledger_path()) and (os.path.exists(q_path()) or os.path.exists(t_path())):
-		print("LEDGER: questions/tasks markdown exists but there is no ledger (%s): run `master.py ledger-import` once "
-		      "(keeps backups; until then the markdown files are edited directly)" % os.path.relpath(ledger_path(), REPO), file=sys.stderr)
-
-
-def _field_date(e, name):
-	m = re.search(r"(\d{4}-\d{2}-\d{2})", q_field(e, name))
-	return m.group(1) if m else None
-
-
-def ledger_import():
-	"""Seed the ledger from the existing markdown files (one add + the state events per item, "imported": true). No-op when the
-	ledger already has events. Backups: <file>.pre-ledger.bak."""
-	if ledger_events(False):
-		print("ledger already has events: nothing imported")
-		return
-	if not (os.path.exists(q_path()) or os.path.exists(t_path())):
-		print("no questions/tasks markdown to import")
-		return
-	evs = []
-	files = [p for p in (q_path(), t_path()) if os.path.exists(p)]
-	for p in files:
-		if not os.path.exists(p + ".pre-ledger.bak"):
-			shutil.copyfile(p, p + ".pre-ledger.bak")
-	_, qo, qa = _legacy_q_load()
-	for e in sorted(qo + qa, key=q_num):
-		n = q_num(e)
-		a, l = q_asked_dates(e)
-		evs.append({"kind": "q", "id": n, "event": "add", "title": q_title(e), "board": q_field(e, "Board"), "where": q_field(e, "Where"),
-		            "asked": a if a != "?" else None, "text": q_field(e, "Question"), "default": q_default(e) or None, "imported": True})
-		if a != "?" and l != a:
-			evs.append({"kind": "q", "id": n, "event": "asked", "date": l, "imported": True})
-	for e in qa:	# closing events in the order of the Answered section, so the regenerated view keeps that order
-		evs.append({"kind": "q", "id": q_num(e), "event": "answer", "date": _field_date(e, "Status"), "text": q_field(e, "Answer"), "imported": True})
-	_, to, td = _legacy_t_load()
-	for e in sorted(to + td, key=t_num):
-		n = t_num(e)
-		evs.append({"kind": "t", "id": n, "event": "add", "title": q_title(e), "added": _field_date(e, "Added"), "source": q_field(e, "Source"),
-		            "text": q_field(e, "Task"), "imported": True})
-		st = q_field(e, "Status")
-		if e not in td:
-			m = re.match(r"(.*) \((\d{4}-\d{2}-\d{2})\)$", st)
-			if m and not (m.group(1) == "open" and m.group(2) == _field_date(e, "Added")):
-				evs.append({"kind": "t", "id": n, "event": "status", "date": m.group(2), "text": m.group(1), "imported": True})
-	for e in td:
-		evs.append({"kind": "t", "id": t_num(e), "event": "done", "date": _field_date(e, "Status"), "text": q_field(e, "Result"), "imported": True})
-	# an entry the add/state events cannot rebuild byte for byte (sub-bullet lines, trailing blank lines) keeps its text verbatim in the add event
-	orig = {("q", q_num(e)): (e, e in qa) for e in qo + qa}
-	orig.update({("t", t_num(e)): (e, e in td) for e in to + td})
-	for key, (e, is_closed) in orig.items():
-		mine = [x for x in evs if (x["kind"], x["id"]) == key]
-		o, c = ledger_replay(key[0], mine)
-		if (o + c + [""])[0] != e:
-			mine[0]["raw"] = e
-			if is_closed:
-				mine[0]["raw_closed"] = True
-	before = {p: open(p, newline="").read() for p in files}
-	if evs:
-		ledger_append(evs)
-	else:
-		master_only_write(os.path.relpath(ledger_path(), REPO))
-		os.makedirs(os.path.dirname(ledger_path()) or ".", exist_ok=True)
-		open(ledger_path(), "ab").close()	# an empty ledger switches the project to ledger mode
-	for k in ("q", "t"):
-		p = q_path() if k == "q" else t_path()
-		if p in before:
-			write_view(k)
-			if open(p, newline="").read() != before[p]:
-				print(f"WARNING: {os.path.relpath(p, REPO)} differs from the old file after the import "
-				      f"(the entries could not be rebuilt exactly); the old file is {os.path.basename(p)}.pre-ledger.bak", file=sys.stderr)
-	print(f"imported {len(evs)} event(s) into {os.path.relpath(ledger_path(), REPO)}; backups: *.pre-ledger.bak")
-
-
-def item_history(kind, n):
-	evs = [e for e in ledger_events() if e.get("kind") == kind and str(e.get("id")) == str(n)]
-	if not evs:
-		print(f"no events for {kind.upper()}{n}")
-		return
-	for e in evs:
-		rest = " ".join(f"{k}={str(v)[:120]}" for k, v in e.items() if k not in ("ts", "session", "kind", "id", "event"))
-		print(f"{e.get('ts')} [{e.get('session')}] {kind.upper()}{n} {e.get('event')} {rest}".rstrip())
-	if kind == "t":	# 10.2.0: token/time total of the task (when it has tokens events) and its open time
-		s = task_token_summary(evs).get(int(n))
-		sp = span_text(task_spans(evs).get(int(n)))
-		if s:
-			print(f"T{n} tokens: {tokens_note(s, sp)}")
-		elif sp:
-			print(f"T{n} {sp}")
-	if kind == "q":	# 10.2.0: provenance of the question (only when recorded)
-		pv = q_provenance(evs)
-		if pv:
-			print(f"Q{n} created: {pv}")
-
-
-# ---- task tokens (10.2.0) ----
-# Tokens spent on a task are "tokens" events of kind "t" in the ledger: {"kind": "t", "id": N, "event": "tokens", "tokens": share,
-# "date", "agent"?, "model"?, "agent_kind"?, "note"?, "total"? + "split"? (when one count was split over several tasks)}. Written by
-# `agent-done` (tasks linked with `brief/agent-add --task` or `agent-done --task`) and `t-tokens`. One count over K tasks is split
-# evenly (integer shares, the remainder to the first task), so the task totals add up to the agent totals. Views show
-# `- Tokens: 1.2M (3 agents)` after the Status line of a task with tokens; entries without tokens events are unchanged.
-def parse_tasks(s):
-	"""'3,T5 7' -> [3, 5, 7] (order kept, duplicates dropped); exits 2 on a bad item."""
-	out = []
-	for x in re.split(r"[,\s]+", str(s or "").strip()):
-		if not x:
-			continue
-		v = x[1:] if x[:1] in "Tt" else x
-		if not v.isdigit() or int(v) < 1:
-			sys.stderr.write(f"usage: --task N[,N] (task numbers, e.g. 3 or T3,T5)\n  missing or wrong: {x}\n")
-			sys.exit(2)
-		if int(v) not in out:
-			out.append(int(v))
-	return out
-
-
-def parse_count(v):
-	"""Token count: 1200, 1,200, 1_200, 340k, 1.2M -> int; exits 2 otherwise."""
-	s = str(v).strip().replace(",", "").replace("_", "")
-	m = re.match(r"^(\d+(?:\.\d+)?)([kKmM]?)$", s)
-	if not m:
-		sys.stderr.write(f"usage: token count as a number (1200, 340k, 1.2M)\n  missing or wrong: {v}\n")
-		sys.exit(2)
-	return int(round(float(m.group(1)) * {"": 1, "k": 1000, "m": 1000000}[m.group(2).lower()]))
-
-
-def fmt_tokens(n):
-	n = int(n)
-	if n >= 999500:
-		return "%.1fM" % (n / 1e6)
-	if n >= 1000:
-		return "%dk" % int(n / 1000.0 + 0.5)	# half up (2500 -> 3k)
-	return str(n)
-
-
-def parse_seconds(v):
-	"""Duration: 90 (seconds), 45s, 30m, 1.5h, 2h10m, 1d4h -> int seconds; exits 2 otherwise."""
-	s = str(v).strip().lower()
-	if re.match(r"^\d+(\.\d+)?$", s):
-		return int(round(float(s)))
-	parts = re.findall(r"(\d+(?:\.\d+)?)([dhms])", s)
-	if not parts or "".join(a + b for a, b in parts) != s:
-		sys.stderr.write(f"usage: duration as seconds or 45s / 30m / 1.5h / 2h10m / 1d4h\n  missing or wrong: {v}\n")
-		sys.exit(2)
-	return int(round(sum(float(a) * {"d": 86400, "h": 3600, "m": 60, "s": 1}[b] for a, b in parts)))
-
-
-def fmt_dur(sec):
-	"""45s, 12m, 2h10m, 1d4h."""
-	sec = max(int(sec), 0)
-	if sec < 60:
-		return f"{sec}s"
-	m = sec // 60
-	if m < 60:
-		return f"{m}m"
-	h, m = divmod(m, 60)
-	if h < 24:
-		return f"{h}h{m}m" if m else f"{h}h"
-	d, h = divmod(h, 24)
-	return f"{d}d{h}h" if h else f"{d}d"
-
-
-def _epoch(s):
-	"""'YYYY-MM-DDTHH:MM:SS', 'YYYY-MM-DD HH:MM:SS' or 'YYYY-MM-DD' (local time) -> epoch seconds, else None."""
-	s = str(s or "").strip().replace("T", " ")
-	for f in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
-		try:
-			return time.mktime(time.strptime(s[:len(time.strftime(f, time.localtime(0)))], f))
-		except Exception:
-			continue
-	return None
-
-
-def task_spans(events):
-	"""{task number: {"start", "end" (None while open), "since" (date)}} from add/done/reopen events of kind "t". Real timestamps
-	(`ts`) for live events, the recorded dates for imported ones."""
-	sp = {}
-	for ev in events:
-		if ev.get("kind") != "t":
-			continue
-		try:
-			n, e = int(ev["id"]), ev["event"]
-		except Exception:
-			continue
-		if e == "add" and n not in sp:
-			t = None if ev.get("imported") else _epoch(ev.get("ts"))
-			t = t if t is not None else _epoch(ev.get("added") or str(ev.get("ts", ""))[:10])
-			if t is not None:
-				sp[n] = {"start": t, "end": None, "since": time.strftime("%Y-%m-%d", time.localtime(t))}
-		elif n in sp and e == "done":
-			t = None if ev.get("imported") else _epoch(ev.get("ts"))
-			sp[n]["end"] = t if t is not None else _epoch(ev.get("date") or str(ev.get("ts", ""))[:10])
-		elif n in sp and e == "reopen":
-			sp[n]["end"] = None
-	return sp
-
-
-def span_text(sp, view=False, now=None):
-	"""'open 1d4h' (open -> done, or open so far), 'open since YYYY-MM-DD' (view of an open task: no text that changes by itself)."""
-	if not sp:
-		return ""
-	if sp.get("end") is not None:
-		return "open " + fmt_dur(sp["end"] - sp["start"])
-	return ("open since " + sp["since"]) if view else ("open " + fmt_dur((now or time.time()) - sp["start"]))
-
-
-def tokens_note(s, span=""):
-	"""'1.2M, agent time: 2h10m (3 agents, 1 manual), open 1d4h; models: claude-opus-5-5 1.1M, ? 100k' from one task_token_summary
-	entry (the models part only when an event names a model; '?' = events without one)."""
-	ag, man = s["agents"], s["manual"]
-	parts = ([f"{len(ag)} agent{'s' if len(ag) != 1 else ''}"] if ag else []) + ([f"{man} manual"] if man else [])
-	head = fmt_tokens(s["tokens"]) + (", agent time: " + fmt_dur(s["seconds"]) if s["seconds"] else "")
-	models = s.get("models") or {}
-	mtxt = ("; models: " + ", ".join(f"{m} {fmt_tokens(t)}" for m, t in sorted(models.items(), key=lambda kv: (-kv[1], kv[0])))
-	        if any(m != "?" for m in models) else "")
-	return f"{head} ({', '.join(parts)})" + (", " + span if span else "") + mtxt
-
-
-def task_token_summary(events, cut=None):
-	"""{task number: {"tokens", "seconds", "agents" (set of names), "manual" (entries without an agent)}} from the "tokens" events of
-	kind "t". cut: 'YYYY-MM-DD HH:MM:SS', only events from then on."""
-	out = {}
-	for ev in events:
-		if ev.get("kind") != "t" or ev.get("event") != "tokens":
-			continue
-		if cut and str(ev.get("ts", "")).replace("T", " ") < cut:
-			continue
-		try:
-			n, t, sec = int(ev["id"]), int(ev.get("tokens") or 0), int(ev.get("seconds") or 0)
-		except Exception:
-			continue
-		s = out.setdefault(n, {"tokens": 0, "seconds": 0, "agents": set(), "manual": 0, "models": {}})
-		s["tokens"] += t
-		s["seconds"] += sec
-		mk = ev.get("model_id") or ev.get("model") or "?"
-		s["models"][mk] = s["models"].get(mk, 0) + t
-		if ev.get("agent"):
-			s["agents"].add(ev["agent"])
-		else:
-			s["manual"] += 1
-	return out
-
-
-def task_token_rows(cut=None, metric="tokens"):
-	"""[(task number, value, note, title)] by METRIC (tokens | time = agent seconds), biggest first; [] without tokens events."""
-	try:
-		if not os.path.exists(ledger_path()):
-			return []
-		evs = ledger_events(False)
-	except Exception:
-		return []
-	titles = {int(e["id"]): e.get("title", "") for e in evs if e.get("kind") == "t" and e.get("event") == "add" and str(e.get("id")).isdigit()}
-	sp = task_spans(evs)
-	key = "seconds" if metric == "time" else "tokens"
-	s = task_token_summary(evs, cut)
-	return sorted(((n, v[key], tokens_note(v, span_text(sp.get(n))), titles.get(n, "")) for n, v in s.items()), key=lambda r: (-r[1], r[0]))
-
-
-def task_token_lines(rows, limit=10):
-	return [f"T{n:<4d} {note:40s} {title}".rstrip() for n, _, note, title in rows[:limit]]
-
-
-def task_tokens_add(tasks, tokens, agent=None, model=None, agent_kind=None, note=None, strict=True, seconds=None):
-	"""Append "tokens" events for TASKS (tokens and seconds split evenly), regenerate the tasks view, fire t_tokens per task. tokens
-	or seconds may be None (not known). strict (t-tokens): refusals exit; not strict (agent-done): a warning line and nothing written."""
-	def refuse(text):
-		if strict:
-			sys.exit(text)
-		print("WARNING: " + text, file=sys.stderr)
-	hint = "`master.py t-tokens %s %d%s%s`" % (",".join(str(n) for n in tasks), tokens or 0, f" --seconds {seconds}" if seconds else "",
-	                                           f" --agent {agent}" if agent else "")
-	if not ledger_mode():
-		return refuse(f"task tokens need the ledger: run `master.py ledger-import` once, then {hint}")
-	if not strict:
-		try:
-			owner = master_blocks(session_pid())
-		except Exception:
-			owner = None
-		if owner:
-			return refuse(f"tasks ledger is written only by the master session ({owner}); the master runs {hint}")
-	evs = ledger_events(False)
-	known = {int(e["id"]) for e in evs if e.get("kind") == "t" and e.get("event") == "add" and str(e.get("id")).isdigit()}
-	bad = [n for n in tasks if n not in known]
-	if bad:
-		if strict:
-			sys.exit("no such task: %s (see t-list --all)" % ", ".join("T%d" % n for n in bad))
-		print("WARNING: no such task %s: its share is not recorded" % ", ".join("T%d" % n for n in bad), file=sys.stderr)
-		tasks = [n for n in tasks if n in known]
-		if not tasks:
-			return None
-	k = len(tasks)
-	d = time.strftime("%Y-%m-%d")
-	share = lambda v, i: None if v is None else v // k + (v % k if i == 0 else 0)
-	model_id = resolve_model_id(agent, model)
-	new = []
-	for i, n in enumerate(tasks):
-		ev = {"kind": "t", "id": n, "event": "tokens", "date": d}
-		for key, v in (("tokens", share(tokens, i)), ("seconds", share(seconds, i)), ("agent", agent), ("model", model),
-		               ("model_id", model_id if model_id and model_id != model else None), ("agent_kind", agent_kind), ("note", note)):
-			if v is not None and v != "":
-				ev[key] = v
-		if k > 1:
-			ev["split"] = k
-			if tokens is not None:
-				ev["total"] = tokens
-			if seconds is not None:
-				ev["total_seconds"] = seconds
-		new.append(ev)
-	ledger_append(new)
-	write_view("t")
-	summ = task_token_summary(ledger_events(False))
-	titles = {int(e["id"]): e.get("title", "") for e in evs if e.get("kind") == "t" and e.get("event") == "add" and str(e.get("id")).isdigit()}
-	for ev in new:
-		n = ev["id"]
-		s = summ.get(n) or {"tokens": 0, "seconds": 0, "agents": set(), "manual": 0, "models": {}}
-		got = ([f"+{ev['tokens']:,} tokens"] if "tokens" in ev else []) + ([f"+{fmt_dur(ev['seconds'])} agent time"] if "seconds" in ev else [])
-		print(f"T{n}: " + ", ".join(got or ["+0 tokens"]) + (f" (1/{k} share)" if k > 1 else "") + f"; total {tokens_note(s)}")
-		plugin_event("t_tokens", id=n, title=titles.get(n, ""), tokens=ev.get("tokens"), seconds=ev.get("seconds"), total=s["tokens"],
-		             total_seconds=s["seconds"], agents=len(s["agents"]), split=k, agent=agent, model=model, model_id=model_id or model,
-		             kind=agent_kind, note=note, **_qt_paths(t_path(), "tasks_path"))
-	return [ev["id"] for ev in new]
-
-
-def resolve_model_id(agent=None, model=None):
-	"""Exact model id: MODEL when it already is one (contains a digit, e.g. claude-opus-5-5), else the model of AGENT's transcript in the
-	stats ledger (session-stats.py agent-tokens; best effort, off with MASTER_NO_STATS=1), else None."""
-	if model and re.search(r"\d", model):
-		return model
-	if agent and os.environ.get("MASTER_NO_STATS") != "1":
-		try:
-			out = run_stats(["agent-tokens", str(agent)], quiet=True).split()
-			if len(out) >= 2 and re.search(r"\d", out[1]):
-				return out[1]
-		except Exception:
-			pass
-	return None
-
-
-# ---- ledger fields (10.2.0) ----
-# Optional fields of tasks and questions, each an event of the item (or a field of its add/asked/answer/done/reopen event). Views show
-# a `- Ledger:` line (tasks, questions) and a `- Created:` line (questions with explicit provenance flags) after the Status line only
-# when the item has such data; auto-filled fields (batch, kit, asked_at, answered_at, answer_type, session name) are kept in the ledger
-# for history and `report` and never change a view.
-T_CATEGORIES = tuple(CONFIG.get("task_categories") or ("art", "board", "code", "ui", "story", "voice", "video", "kit", "test", "docs", "ops"))
-Q_CATEGORIES = tuple(CONFIG.get("question_categories") or ("taste", "story", "technical", "rules", "spend", "release"))
-T_OUTCOMES = ("done", "failed", "superseded", "cancelled", "duplicate")
-REWORK_REASONS = ("markup", "taste", "bug", "misread", "other")
-WAIT_REASONS = ("question", "demo", "review", "other")
-Q_SOURCES = ("chat", "demo", "review", "agent-report")
-ANSWER_TYPES = ("default-ok", "option", "free-text", "superseded")
-KIND_ALIASES = {"paint": "art", "icon": "art", "portrait": "art", "sprite": "art", "terrain": "art", "picture": "art", "map": "board",
-                "voiceover": "voice", "audio": "voice", "interlude": "video", "trailer": "video", "review": "test", "check": "test",
-                "doc": "docs", "text": "story", "dialog": "ui", "gui": "ui", "build": "ops", "release": "ops", "deploy": "ops"}
-
-
-def check_choice(value, allowed, flag):
-	if value is not None and value not in allowed:
-		sys.stderr.write(f"usage: {flag} one of {'|'.join(allowed)}\n  missing or wrong: {value}\n")
-		sys.exit(2)
-	return value
-
-
-def kind_category(kind):
-	"""Task category of a free agent kind (board-fix -> board): config `kind_categories` (exact kind), then the first category or alias
-	(KIND_ALIASES, config `kind_aliases`) found in the kind, else None."""
-	if not kind or kind == "?":
-		return None
-	k = str(kind).lower()
-	exact = CONFIG.get("kind_categories") or {}
-	if k in exact:
-		return exact[k]
-	for c in T_CATEGORIES:
-		if c in k:
-			return c
-	for a, c in sorted(dict(KIND_ALIASES, **(CONFIG.get("kind_aliases") or {})).items(), key=lambda kv: -len(kv[0])):
-		if a in k:
-			return c
-	return None
-
-
-def _num(v, default=0.0):
-	try:
-		return float(v)
-	except (TypeError, ValueError):
-		return default
-
-
-def task_facts(events, now=None):
-	"""{task number: dict} of the optional task fields: category, outcome (+ by/of), rework [reasons], spend {provider: [usd, requests,
-	redos]}, waits (closed seconds per reason), waiting (open reasons), links (Q ids, demos, reviews), size [files, plus, minus, assets],
-	checks [run, passed, failed, recheck, count], questions (Q ids with task/blocks = N), kit, batch."""
-	out = {}
-	get = lambda n: out.setdefault(n, {"rework": [], "spend": {}, "waits": {}, "open_waits": {}, "q": [], "demos": [], "reviews": [],
-	                                   "size": [0, 0, 0, 0], "sized": False, "checks": None, "nchecks": 0})
-	for ev in events:
-		try:
-			n, e = int(ev["id"]), ev["event"]
-		except Exception:
-			continue
-		if ev.get("kind") == "q" and e == "add":
-			for t in list(ev.get("blocks") or []) + ([ev["task"]] if ev.get("task") else []):
-				try:
-					f = get(int(t))
-				except Exception:
-					continue
-				if n not in f["q"]:
-					f["q"].append(n)
-			continue
-		if ev.get("kind") != "t":
-			continue
-		f = get(n)
-		if e == "add":
-			for k in ("category", "kit", "batch"):
-				if ev.get(k):
-					f[k] = ev[k]
-		elif e == "set" and ev.get("category"):
-			f["category"] = ev["category"]
-		elif e == "done":
-			for k in ("outcome", "superseded_by", "duplicate_of"):
-				f.pop(k, None)
-				if ev.get(k):
-					f[k] = ev[k]
-		elif e in ("reopen", "rework") and (ev.get("reason") or e == "rework"):
-			f["rework"].append(ev.get("reason") or "other")
-		elif e == "spend":
-			p = f["spend"].setdefault(ev.get("provider") or "?", [0.0, 0, 0])
-			p[0] += _num(ev.get("usd"))
-			p[1] += int(_num(ev.get("requests")))
-			p[2] += int(_num(ev.get("redos")))
-		elif e == "wait":
-			r, t = ev.get("reason") or "other", _epoch(ev.get("ts"))
-			if ev.get("action") == "start":
-				f["open_waits"].setdefault(r, t)
-			elif ev.get("action") == "end" and r in f["open_waits"]:
-				t0 = f["open_waits"].pop(r)
-				if t0 is not None and t is not None:
-					f["waits"][r] = f["waits"].get(r, 0) + max(int(t - t0), 0)
-		elif e == "link":
-			for k, key in (("q", "q"), ("demo", "demos"), ("review", "reviews")):
-				for v in (ev.get(k) if isinstance(ev.get(k), list) else [ev.get(k)] if ev.get(k) else []):
-					if v not in f[key]:
-						f[key].append(v)
-		elif e == "size":
-			for i, k in enumerate(("files", "plus", "minus", "assets")):
-				f["size"][i] += int(_num(ev.get(k)))
-			f["sized"] = True
-		elif e == "check":
-			f["checks"] = {k: ev.get(k) for k in ("run", "passed", "failed", "recheck") if ev.get(k) is not None}
-			f["nchecks"] += 1
-	return out
-
-
-def task_wait_seconds(f, now=None):
-	"""Closed waits + open waits counted up to NOW."""
-	s = sum(f["waits"].values())
-	for t0 in f["open_waits"].values():
-		if t0 is not None:
-			s += max(int((now or time.time()) - t0), 0)
-	return s
-
-
-def task_facts_text(f):
-	"""'category code; outcome failed; rework 2 (markup, bug); spend $1.20 (openai $1.20, 3 req, 1 redo); wait 3h (question 3h);
-	waiting: demo; links Q12, demo 204, review PATH; size 5 files +120/-30, 2 assets; checks 19 run, 19 passed, 0 failed, recheck yes'
-	('' when the task has none of them)."""
-	p = []
-	if f.get("category"):
-		p.append("category " + f["category"])
-	if f.get("outcome"):
-		p.append("outcome " + f["outcome"] + (f" by T{f['superseded_by']}" if f.get("superseded_by") else "")
-		         + (f" of T{f['duplicate_of']}" if f.get("duplicate_of") else ""))
-	if f["rework"]:
-		p.append(f"rework {len(f['rework'])} ({', '.join(f['rework'])})")
-	if f["spend"]:
-		tot = sum(v[0] for v in f["spend"].values())
-		p.append(f"spend ${tot:,.2f} (" + "; ".join(f"{k} ${v[0]:,.2f}" + (f", {v[1]} req" if v[1] else "") + (f", {v[2]} redo{'s' if v[2] != 1 else ''}" if v[2] else "")
-		                                     for k, v in sorted(f["spend"].items())) + ")")
-	if f["waits"]:
-		p.append(f"wait {fmt_dur(sum(f['waits'].values()))} (" + ", ".join(f"{r} {fmt_dur(s)}" for r, s in sorted(f["waits"].items())) + ")")
-	if f["open_waits"]:
-		p.append("waiting: " + ", ".join(sorted(f["open_waits"])))
-	links = [f"Q{q}" for q in f["q"]] + [f"demo {d}" for d in f["demos"]] + [f"review {r}" for r in f["reviews"]]
-	if links:
-		p.append("links " + ", ".join(links))
-	if f["sized"]:
-		fl, pl, mi, a = f["size"]
-		p.append(f"size {fl} file{'s' if fl != 1 else ''} +{pl}/-{mi}" + (f", {a} asset{'s' if a != 1 else ''}" if a else ""))
-	if f["checks"] is not None:
-		c = f["checks"]
-		p.append("checks " + ", ".join(f"{c[k]} {k}" for k in ("run", "passed", "failed") if k in c) + (f", recheck {c['recheck']}" if "recheck" in c else "")
-		         + (f" ({f['nchecks']} check runs)" if f["nchecks"] > 1 else ""))
-	return "; ".join(p)
-
-
-Q_PROV_FIELDS = ("source", "session_name", "agent", "model", "task", "category", "blocks")
-
-
-def q_facts(events):
-	"""{question number: dict}: prov (explicit provenance fields of the add event), shown (True when a provenance flag was given),
-	reasks [reasons of q-asked repeats], asks (count), answer_type, cost [tokens, usd], rules [docs], asked_at, answered_at, batch, kit."""
-	out = {}
-	for ev in events:
-		if ev.get("kind") != "q":
-			continue
-		try:
-			n, e = int(ev["id"]), ev["event"]
-		except Exception:
-			continue
-		f = out.setdefault(n, {"prov": {}, "shown": False, "reasks": [], "asks": 0, "cost": [0, 0.0], "costed": False, "rules": []})
-		if e == "add":
-			f["prov"] = {k: ev[k] for k in Q_PROV_FIELDS if ev.get(k)}
-			f["shown"] = bool(ev.get("prov_flags"))
-			for k in ("asked_at", "batch", "kit"):
-				if ev.get(k):
-					f[k] = ev[k]
-		elif e == "asked":
-			f["asks"] += 1
-			f["asked_at"] = ev.get("asked_at") or f.get("asked_at")
-			if ev.get("reason"):
-				f["reasks"].append(ev["reason"])
-		elif e in ("answer", "superseded"):
-			f["answer_type"] = ev.get("answer_type") or ("superseded" if e == "superseded" else None)
-			f["answered_at"] = ev.get("answered_at") or (ev.get("ts") if not ev.get("imported") else None)
-		elif e == "reopen":
-			f.pop("answer_type", None)
-			f.pop("answered_at", None)
-		elif e == "cost":
-			f["cost"][0] += int(_num(ev.get("tokens")))
-			f["cost"][1] += _num(ev.get("usd"))
-			f["costed"] = True
-		elif e == "rule" and ev.get("doc"):
-			f["rules"].append(ev["doc"])
-	return out
-
-
-def q_provenance(events):
-	"""One line of the provenance of a question (all fields, auto ones too) for q-history; '' when nothing is recorded."""
-	f = next(iter(q_facts(events).values()), None)
-	if not f:
-		return ""
-	p = [f"{k} {','.join('T%s' % x for x in v) if k == 'blocks' else ('T%s' % v if k == 'task' else v)}" for k, v in f["prov"].items()]
-	for k in ("asked_at", "answered_at", "answer_type", "batch", "kit"):
-		if f.get(k):
-			p.append(f"{k} {f[k]}")
-	return "; ".join(p)
-
-
-def q_created_text(f):
-	if not f["shown"]:
-		return ""
-	pv = f["prov"]
-	p = [f"{k.replace('session_name', 'session')} " + (",".join("T%s" % x for x in v) if k == "blocks" else ("T%s" % v if k == "task" else str(v)))
-	     for k, v in pv.items()]
-	return "; ".join(p)
-
-
-def q_facts_text(f):
-	p = []
-	if f["reasks"]:
-		p.append(f"re-asked {len(f['reasks'])} (" + ", ".join(f["reasks"]) + ")")
-	if f["costed"]:
-		p.append("prep " + ", ".join(([fmt_tokens(f["cost"][0]) + " tokens"] if f["cost"][0] else []) + ([f"${f['cost'][1]:,.2f}"] if f["cost"][1] else [])) )
-	if f["rules"]:
-		p.append("rule " + ", ".join(f["rules"]))
-	return "; ".join(p)
-
-
-def _insert_after_status(b, lines):
-	"""Insert LINES right after the '- Status:' line of block B (at the end when it has none)."""
-	if not lines:
-		return b
-	add = "\n".join(lines)
-	nb = re.sub(r"(?m)^(- Status: .*)$", lambda m: m.group(1) + "\n" + add, b, count=1)
-	return nb if nb != b else b.rstrip("\n") + "\n" + add + "\n"
-
-
-def item_event(kind, n, event, fields, must_exist=True):
-	"""Append one event of an existing item (master-only like every ledger write), regenerate the view. Exits when the item is unknown."""
-	if not ledger_mode():
-		sys.exit(f"{kind}-{event} needs the ledger: run `master.py ledger-import` once")
-	evs = ledger_events(False)
-	if must_exist and not any(e.get("kind") == kind and e.get("event") == "add" and str(e.get("id")) == str(n) for e in evs):
-		sys.exit(f"no such {'task' if kind == 't' else 'question'}: {kind.upper()}{n} (see {kind}-list --all)")
-	ev = {"kind": kind, "id": n, "event": event, "date": time.strftime("%Y-%m-%d")}
-	ev.update({k: v for k, v in fields.items() if v is not None and v != "" and v != []})
-	ledger_append([ev])
-	write_view(kind)
-	plugin_event("ledger_event", kind=kind, id=n, type=event, fields=json.dumps({k: v for k, v in ev.items() if k not in ("kind", "id", "event")}),
-	             **_qt_paths(t_path() if kind == "t" else q_path(), "tasks_path" if kind == "t" else "questions_path"))
-	return ev
-
-
-_INT = lambda v: int(parse_count(v))
-_USD = lambda v: round(_num(str(v).lstrip("$"), None) if _num(str(v).lstrip("$"), None) is not None else _bad_value(v), 4)
-_YN = lambda v: v if v in ("yes", "no") else _bad_value(v)
-_QIDS = lambda v: [int(x.lstrip("Qq")) for x in re.split(r"[,\s]+", v.strip()) if x.lstrip("Qq").isdigit()] or _bad_value(v)
-
-
-def _bad_value(v):
-	sys.stderr.write(f"usage: wrong value: {v}\n")
-	sys.exit(2)
-
-
-# command -> (kind, event, positional choices or None, {flag: parser}, required flags, usage tail)
-LEDGER_FIELD_CMDS = {
-	"t-set": ("t", "set", None, {"category": lambda v: check_choice(v, T_CATEGORIES, "--category")}, ("category",), "--category C"),
-	"t-redo": ("t", "rework", None, {"reason": lambda v: check_choice(v, REWORK_REASONS, "--reason"), "note": str}, ("reason",),
-	           "--reason markup|taste|bug|misread|other [--note TEXT]"),
-	"t-spend": ("t", "spend", None, {"usd": _USD, "provider": str, "requests": _INT, "redos": _INT, "note": str}, ("usd",),
-	            "--usd X [--provider P] [--requests R] [--redos K] [--note TEXT]"),
-	"t-wait": ("t", "wait", ("start", "end"), {"reason": lambda v: check_choice(v, WAIT_REASONS, "--reason"), "note": str}, (),
-	           "start|end [--reason question|demo|review|other] [--note TEXT]"),
-	"t-link": ("t", "link", None, {"q": _QIDS, "demo": str, "review": str}, (), "[--q N[,N]] [--demo ID] [--review PATH]"),
-	"t-size": ("t", "size", None, {"files": _INT, "plus": _INT, "minus": _INT, "assets": _INT}, (),
-	           "[--files F] [--plus P] [--minus M] [--assets A]"),
-	"t-check": ("t", "check", None, {"run": _INT, "passed": _INT, "failed": _INT, "recheck": _YN}, (),
-	            "[--run R] [--passed P] [--failed F] [--recheck yes|no]"),
-	"q-cost": ("q", "cost", None, {"tokens": _INT, "usd": _USD}, (), "[--tokens T] [--usd X]"),
-	"q-rule": ("q", "rule", None, {"doc": str}, ("doc",), "--doc PATH"),
-}
-
-
-def ledger_field_cmd(cmd, args):
-	"""10.2.0: t-set / t-redo / t-spend / t-wait / t-link / t-size / t-check / q-cost / q-rule N ...: one event of item N."""
-	kind, event, pos, flags, req, tail = LEDGER_FIELD_CMDS[cmd]
-	usage = f"usage: master.py {cmd} N {tail}"
-	args = list(args)
-	if not args or not args[0].lstrip("QqTt").isdigit():
-		sys.stderr.write(usage + "\n  missing or wrong: N (a number)\n")
-		sys.exit(2)
-	n = int(args.pop(0).lstrip("QqTt"))
-	fields = {}
-	if pos:
-		if not args or args[0] not in pos:
-			sys.stderr.write(usage + "\n  missing or wrong: " + "|".join(pos) + "\n")
-			sys.exit(2)
-		fields["action"] = args.pop(0)
-	while args:
-		a = args.pop(0)
-		f = a[2:] if a.startswith("--") else None
-		if f not in flags or not args:
-			sys.stderr.write(usage + f"\n  missing or wrong: {a}\n")
-			sys.exit(2)
-		fields[f] = flags[f](args.pop(0))
-	miss = [f for f in req if f not in fields]
-	if miss or not fields:
-		sys.stderr.write(usage + "\n  missing or wrong: " + (", ".join("--" + m for m in miss) or "at least one flag") + "\n")
-		sys.exit(2)
-	if event == "wait" and "reason" not in fields:
-		fields["reason"] = "other"
-	item_event(kind, n, event, fields)
-	print(f"{kind.upper()}{n} {event}: " + ", ".join(f"{k}={v}" for k, v in fields.items()))
-
-
-def ledger_stats():
-	import datetime
-	evs = ledger_events()
-	if not evs:
-		print("ledger is empty")
-		return
-	today = time.strftime("%Y-%m-%d")
-	parse = lambda ts: datetime.datetime.strptime(str(ts)[:19], "%Y-%m-%dT%H:%M:%S")	# 10.2.0: ts may end with +HH:MM
-	for kind, word, closers in (("q", "questions", ("answer", "superseded")), ("t", "tasks", ("done",))):
-		opn, closed = ledger_replay(kind, evs)
-		added, spans, asked, today_n = {}, [], {}, 0
-		for e in evs:
-			if e.get("kind") != kind:
-				continue
-			n = e["id"]
-			if e["event"] == "add":
-				added[n] = e
-			elif e["event"] == "asked":
-				asked[n] = asked.get(n, 0) + 1
-			elif e["event"] in closers:
-				if str(e.get("ts", ""))[:10] == today and not e.get("imported"):
-					today_n += 1
-				a = added.get(n)
-				if a and not a.get("imported") and not e.get("imported"):
-					try:
-						spans.append((parse(e["ts"]) - parse(a["ts"])).total_seconds() / 3600.0)
-					except Exception:
-						pass
-		spans.sort()
-		med = (spans[len(spans) // 2] if len(spans) % 2 else (spans[len(spans) // 2 - 1] + spans[len(spans) // 2]) / 2) if spans else None
-		top = sorted(asked.items(), key=lambda kv: (-kv[1], kv[0]))[:3]
-		line = f"{word}: {len(opn)} open, {len(closed)} {'answered' if kind == 'q' else 'done'}, {today_n} closed today"
-		line += f"; median time to close {med:.1f} h ({len(spans)} measured)" if med is not None else "; median time to close: no data"
-		if kind == "q":
-			line += "; most re-asked: " + (", ".join(f"Q{n} ({c}x)" for n, c in top) if top else "none")
-		print(line)
-	rows = task_token_rows()
-	if rows:	# 10.2.0: only when the ledger has tokens events
-		unl = []
-		try:
-			with open(LEDGER) as f:
-				unl = [r for r in (json.loads(l) for l in f if l.strip()) if not r.get("tasks")]
-		except Exception:
-			pass
-		print(f"tokens: {sum(r[1] for r in rows):,} on {len(rows)} task(s); unlinked agents in the token ledger: {len(unl)} "
-		      f"({sum(r.get('tokens', 0) for r in unl):,} tokens)")
-		print("tokens per task (top 10):")
-		for line in task_token_lines(rows, 10):
-			print("  " + line)
-	print(f"events: {len(evs)} in {os.path.relpath(ledger_path(), REPO)}")
-
-
-def item_reopen(kind, n, reason=None, note=None):
-	"""reason/note (10.2.0, tasks): why it is reopened (rework: markup|taste|bug|misread|other)."""
-	if not ledger_mode():
-		sys.exit("reopen needs the ledger: run `master.py ledger-import` first")
-	evs = ledger_events()
-	opn, closed = ledger_replay(kind, evs)
-	pat = "### %s%d " % (kind.upper(), n)
-	if not any(b.startswith(pat) for b in closed):
-		sys.exit(f"{kind.upper()}{n} is not closed (nothing to reopen)")
-	ev = {"kind": kind, "id": n, "event": "reopen", "date": time.strftime("%Y-%m-%d")}
-	ev.update({k: v for k, v in (("reason", reason), ("note", note)) if v})
-	ledger_append([ev])
-	write_view(kind)
-	print(f"{kind.upper()}{n} reopened")
-
-
-# ---- open-questions file (numbered, board + marker coordinates, date asked, status; master re-asks the oldest) ----
-Q_HEAD = ("# Open questions for the user\n\n"
-          "Numbered; each entry: question, board + marker coordinates, date asked, status. Master: after every closed demo re-ask the next one\n"
-          "(`master.py q-list` shows ASK NEXT = least recently asked), then `q-asked N`; when the user answers: `q-answer N \"answer\"`\n"
-          "(moves it to Answered). New: `q-add --board B --where \"x,y\" --title T \"question\"`. Edit by hand is fine; keep the `### Q<n> | title` headers.\n"
-          "EVERY unanswered user question lives here with its Q number (user 2026-12-03): q-add BEFORE asking (chat, demo,\n"
-          "review README, agent QUESTIONS), name it by number, q-answer when answered. Each entry self-contained: what, where, options, review path.\n")
-Q_HEAD = CONFIG.get("questions_head") or Q_HEAD	# 10.0.0: head of a NEW questions view (an existing file keeps its own head)
-
-
-def q_path():
-	return os.environ.get("MASTER_QUESTIONS_FILE") or os.path.join(REPO, TOOLING.get("questions_file", "docs/open-questions.md"))
-
-
-def q_load():
-	if ledger_mode():
-		view_check("q")
-		opn, ans = ledger_replay("q", ledger_events())
-		return _view_head(q_path(), Q_HEAD), opn, ans
-	return _legacy_q_load()
-
-
-def _legacy_q_load():
-	try:
-		text = open(q_path(), newline="").read()
-	except FileNotFoundError:
-		text = Q_HEAD
-	head, _, rest = text.partition("\n## Open\n")
-	open_txt, _, ans_txt = rest.partition("\n## Answered\n")
-	split = lambda t: [x.strip("\n") + "\n" for x in re.split(r"(?m)^(?=### Q\d+ )", t) if x.startswith("### Q")]
-	return head.rstrip("\n") + "\n", split(open_txt), split(ans_txt)
-
-
-def master_only_write(what):
-	"""Questions/tasks files are written only by the master session (user 2026-12-07). Fails open like the hook."""
-	try:
-		owner = master_blocks(session_pid())
-	except Exception:
-		owner = None
-	if owner:
-		sys.exit(f"BLOCKED (master lock): {what} is written only by the master session. Master is {owner}: "
-		         f"`master.py post --from YOU \"...\"` + SendMessage it instead.")
-
-
-def q_save(head, opn, ans):
-	if ledger_mode():	# 9.9.0: the events were appended before; the file is regenerated from the ledger
-		write_view("q")
-		return
-	master_only_write(os.path.relpath(q_path(), REPO))
-	with open(q_path(), "w", newline="") as f:
-		f.write(head + "\n## Open\n\n" + "\n".join(opn) + "\n## Answered\n\n" + "\n".join(ans))
-
-
-def q_num(e):
-	return int(re.match(r"### Q(\d+) ", e).group(1))
-
-
-def q_field(e, name):
-	m = re.search(r"(?m)^- " + name + r": (.*)$", e)
-	return m.group(1).strip() if m else ""
-
-
-def q_title(e):
-	return e.split("\n", 1)[0].split("|", 1)[1].strip()
-
-
-def q_asked_dates(e):
-	m = re.match(r"(\S+) \(last: (\S+)\)", q_field(e, "Asked"))
-	return (m.group(1), m.group(2)) if m else ("?", "?")
-
-
-def q_unlabelled_default(text):
-	"""9.9.0: True when the text labels option b (or later) but has no option a: the default option must be labelled too."""
-	t = text or ""
-	later = re.search(r"\([b-e]\)|(?<![\w(])[b-e]\s*=", t)
-	first = re.search(r"\(a\)|(?<![\w(])a\s*=", t)
-	return bool(later and not first)
-
-
-def q_add(question, board="-", where="-", title=None, asked=None, default=None, supersedes=None, prov=None, batch=None):
-	"""prov (10.2.0): provenance flags {task, agent, session_name, model, source, category, blocks}; the session name (master lock) and
-	the model (env MASTER_MODEL / config master_model) are filled in when not given."""
-	head, opn, ans = q_load()
-	prov = {k: v for k, v in (prov or {}).items() if v not in (None, "", [])}
-	extra = {}
-	if ledger_mode():
-		extra = dict(prov)
-		if prov:
-			extra["prov_flags"] = True
-		if not extra.get("session_name"):
-			try:
-				nm = (read_lock() or {}).get("name")
-			except Exception:
-				nm = None
-			if nm:
-				extra["session_name"] = nm
-		if not extra.get("model") and (os.environ.get("MASTER_MODEL") or CONFIG.get("master_model")):
-			extra["model"] = os.environ.get("MASTER_MODEL") or CONFIG.get("master_model")
-		if not asked:
-			extra["asked_at"] = ts_now()
-		if batch:
-			extra["batch"] = batch
-		if prov.get("blocks"):
-			known = {int(e["id"]) for e in ledger_events(False) if e.get("kind") == "t" and e.get("event") == "add" and str(e.get("id")).isdigit()}
-			bad = [t for t in prov["blocks"] if t not in known]
-			if bad:
-				sys.exit("--blocks: no such task %s (see t-list --all); nothing added" % ", ".join("T%d" % t for t in bad))
-	if q_unlabelled_default(question):
-		print("WARNING: the question labels option (b) or later but no option (a): label EVERY option, also the default "
-		      '("(a) keep ... (b) ..."), so a reply "a" is never ambiguous', file=sys.stderr)
-	d = asked or time.strftime("%Y-%m-%d")
-	title = title or (board + ": " + question[:50]).strip(": ")
-	opts = q_options(question)
-	dval = None
-	if default:	# 9.6.0: what a bare "OK" means; a letter picks that option
-		k = default.strip().strip("()").lower()
-		dval = ("(%s) %s" % (k, opts[k]) if k in opts else default.strip())
-	if ledger_mode():
-		n = ledger_append([dict({"kind": "q", "id": None, "event": "add", "title": title, "board": board, "where": where, "asked": d,
-		                         "text": question, "default": dval}, **extra)], new_kind="q")
-		if prov.get("blocks"):	# 10.2.0: the blocked tasks wait for the author from now on
-			ledger_append([{"kind": "t", "id": t, "event": "wait", "action": "start", "reason": "question", "q": n, "date": d} for t in prov["blocks"]])
-			write_view("t")
-	else:
-		n = max([q_num(e) for e in opn + ans] + [0]) + 1
-		opn.append(_q_block(n, title, d, board, where, question, dval))
-	if not default and opts:
-		print("WARNING: Q%d has options %s but no --default: a bare OK will be ambiguous (q-add --default a|TEXT)" % (n, "/".join(sorted(opts))), file=sys.stderr)
-	old = None
-	if supersedes:	# 9.9.0: the old question moves to Answered as superseded
-		old = next((e for e in opn if q_num(e) == supersedes), None)
-		if old is None:
-			print(f"WARNING: --supersedes Q{supersedes}: not an open question (nothing superseded)", file=sys.stderr)
-		elif ledger_mode():
-			ledger_append([{"kind": "q", "id": supersedes, "event": "superseded", "by": n, "date": d}])
-		else:
-			opn.remove(old)
-			old = re.sub(r"(?m)^- Status: .*$", f"- Status: answered {d}", old).rstrip("\n") + f"\n- Answer: superseded by Q{n}\n"
-			ans.append(old)
-	q_save(head, opn, ans)
-	print(f"added Q{n}: {title}" + (f" (Q{supersedes} superseded)" if supersedes and old is not None else ""))
-	plugin_event("q_add", id=n, title=title, board=board, where=where, asked=d, text=question, default=dval,
-	             supersedes=supersedes if old is not None else None, **_qt_paths(q_path()))
-	return n
-
-
-def q_list(show_all=False, full=False):
-	ledger_hint()
-	head, opn, ans = q_load()
-	if not opn:
-		print("no open questions")
-	for e in sorted(opn, key=lambda e: (q_asked_dates(e)[1], q_num(e))):
-		a, l = q_asked_dates(e)
-		if full:
-			print(e)
-		else:
-			ok = q_ok(e)
-			print(f"Q{q_num(e)} [asked {a}, last {l}] {q_title(e)} | board {q_field(e, 'Board')} | where {q_field(e, 'Where')} | {q_field(e, 'Question')[:110]}" + (f" | {ok}" if ok else ""))
-	if opn:
-		nxt = min(opn, key=lambda e: (q_asked_dates(e)[1], q_num(e)))
-		print(f"ASK NEXT: Q{q_num(nxt)} {q_title(nxt)}  (then: master.py q-asked {q_num(nxt)})")
-	if show_all:
-		for e in ans:
-			print(f"Q{q_num(e)} ANSWERED {q_field(e, 'Status')}: {q_title(e)} -> {q_field(e, 'Answer')[:110]}")
-
-
-def q_find(n, opn):
-	for e in opn:
-		if q_num(e) == n:
-			return e
-	sys.exit(f"Q{n} is not open (see q-list)")
-
-
-def q_asked(n, reason=None):
-	"""reason (10.2.0): why the question is asked again (shown as re-asked N (reasons))."""
-	head, opn, ans = q_load()
-	e = q_find(n, opn)
-	d = time.strftime("%Y-%m-%d")
-	if ledger_mode():
-		ev = {"kind": "q", "id": n, "event": "asked", "date": d, "asked_at": ts_now()}
-		if reason:
-			ev["reason"] = reason
-		ledger_append([ev])
-	opn[opn.index(e)] = re.sub(r"(?m)^- Asked: (\S+) \(last: \S+\)$", lambda m: f"- Asked: {m.group(1)} (last: {d})", e)
-	q_save(head, opn, ans)
-	ok = q_ok(e)
-	print(f"Q{n}: last asked {d}" + (f" | {ok}" if ok else ""))
-	plugin_event("q_asked", id=n, title=q_title(e), date=d, **_qt_paths(q_path()))	# 10.1.0
-
-
-def _qt_paths(view, key="questions_path"):
-	"""10.1.0 payload paths of a question/task event: the view file and, in ledger mode, the ledger."""
-	out = {key: view}
-	try:
-		if ledger_mode():
-			out["ledger_path"] = ledger_path()
-	except Exception:
-		pass
-	return out
-
-
-def answer_type(text, default=None):
-	"""default-ok (a bare OK/yes when the question has a default), option (a single option letter), else free-text."""
-	t = str(text or "").strip().lower().rstrip(".!")
-	if t in ("ok", "okay", "yes", "default", "ok default", "fine", "go", "go ahead") and default:
-		return "default-ok"
-	if re.fullmatch(r"\(?[a-e]\)?", t):
-		return "option"
-	return "free-text"
-
-
-def q_answer(n, text, date=None, atype=None):
-	"""atype (10.2.0): answer type; detected from the text when not given."""
-	head, opn, ans = q_load()
-	e = q_find(n, opn)
-	d = date or time.strftime("%Y-%m-%d")
-	if ledger_mode():
-		evs = ledger_events(False)
-		add = next((x for x in evs if x.get("kind") == "q" and x.get("event") == "add" and str(x.get("id")) == str(n)), {})
-		ledger_append([{"kind": "q", "id": n, "event": "answer", "date": d, "text": text, "answered_at": ts_now(),
-		                "answer_type": atype or answer_type(text, add.get("default") or q_default(e))}])
-		blocked = [t for t in (add.get("blocks") or []) if any(x.get("kind") == "t" and x.get("event") == "wait" and x.get("q") == n
-		                                                    and x.get("action") == "start" and str(x.get("id")) == str(t) for x in evs)]
-		if blocked:	# 10.2.0: the tasks this question blocked stop waiting
-			ledger_append([{"kind": "t", "id": t, "event": "wait", "action": "end", "reason": "question", "q": n, "date": d} for t in blocked])
-			write_view("t")
-	opn.remove(e)
-	e = re.sub(r"(?m)^- Status: .*$", f"- Status: answered {d}", e).rstrip("\n") + f"\n- Answer: {text}\n"
-	ans.append(e)
-	q_save(head, opn, ans)
-	print(f"Q{n} answered {d} and moved to Answered")
-	plugin_event("q_answer", id=n, title=q_title(e), date=d, text=text, **_qt_paths(q_path()))
-
-
-# ---- open-tasks file (user 2026-12-07: numbered tasks file in the repo, master-only, like the questions file) ----
-T_HEAD = ("# Open tasks\n\n"
-          "Numbered T<n>; written ONLY by the master session (hook + master.py). The master copies the user's TODO items in (`t-add`),\n"
-          "marks progress (`t-status N \"doing: ...\"`) and closes them (`t-done N \"result\"`, moves to Done). Agents report to the master,\n"
-          "never edit this file. `master.py t-list [--all] [--full]`. Each entry self-contained: what, source, status, where the work is.\n")
-T_HEAD = CONFIG.get("tasks_head") or T_HEAD	# 10.0.0: head of a NEW tasks view
-
-
-def t_path():
-	return os.environ.get("MASTER_TASKS_FILE") or os.path.join(REPO, TOOLING.get("tasks_file", "docs/open-tasks.md"))
-
-
-def t_load():
-	if ledger_mode():
-		view_check("t")
-		opn, done = ledger_replay("t", ledger_events())
-		return _view_head(t_path(), T_HEAD), opn, done
-	return _legacy_t_load()
-
-
-def _legacy_t_load():
-	try:
-		text = open(t_path(), newline="").read()
-	except FileNotFoundError:
-		text = T_HEAD
-	head, _, rest = text.partition("\n## Open\n")
-	open_txt, _, done_txt = rest.partition("\n## Done\n")
-	split = lambda t: [x.strip("\n") + "\n" for x in re.split(r"(?m)^(?=### T\d+ )", t) if x.startswith("### T")]
-	return head.rstrip("\n") + "\n", split(open_txt), split(done_txt)
-
-
-def t_save(head, opn, done):
-	if ledger_mode():
-		write_view("t")
-		return
-	master_only_write(os.path.relpath(t_path(), REPO))
-	with open(t_path(), "w", newline="") as f:
-		f.write(head + "\n## Open\n\n" + "\n".join(opn) + "\n## Done\n\n" + "\n".join(done))
-
-
-def t_num(e):
-	return int(re.match(r"### T(\d+) ", e).group(1))
-
-
-def t_find(n, opn):
-	for e in opn:
-		if t_num(e) == n:
-			return e
-	sys.exit(f"T{n} is not open (see t-list)")
-
-
-def t_add(task, title, source="user", added=None, category=None, batch=None):
-	"""category, batch (10.2.0): optional ledger fields (ledger mode)."""
-	head, opn, done = t_load()
-	d = added or time.strftime("%Y-%m-%d")
-	if ledger_mode():
-		ev = {"kind": "t", "id": None, "event": "add", "title": title, "added": d, "source": source, "text": task}
-		ev.update({k: v for k, v in (("category", category), ("batch", batch)) if v})
-		n = ledger_append([ev], new_kind="t")
-	else:
-		n = max([t_num(e) for e in opn + done] + [0]) + 1
-		opn.append(_t_block(n, title, d, source, task))
-	t_save(head, opn, done)
-	print(f"added T{n}: {title}")
-	plugin_event("t_add", id=n, title=title, source=source, added=d, text=task, **_qt_paths(t_path(), "tasks_path"))
-	return n
-
-
-def t_list(show_all=False, full=False):
-	ledger_hint()
-	head, opn, done = t_load()
-	if not opn:
-		print("no open tasks")
-	summ, spans = {}, {}
-	if ledger_mode():	# 10.2.0: tokens/time of tasks with tokens events; open time counted up to now
-		evs = ledger_events(False)
-		summ, spans = task_token_summary(evs), task_spans(evs)
-	tok = lambda e: (" | tokens: " + tokens_note(summ[t_num(e)], span_text(spans.get(t_num(e))))) if t_num(e) in summ else ""
-	for e in sorted(opn, key=t_num):
-		print(e if full else f"T{t_num(e)} [{q_field(e, 'Status')}] {q_title(e)} | {q_field(e, 'Task')[:110]}{tok(e)}")
-	if show_all:
-		for e in done:
-			print(f"T{t_num(e)} DONE {q_title(e)} -> {q_field(e, 'Result')[:110]}{tok(e)}")
-
-
-def t_status(n, text):
-	head, opn, done = t_load()
-	e = t_find(n, opn)
-	d = time.strftime("%Y-%m-%d")
-	if ledger_mode():
-		ledger_append([{"kind": "t", "id": n, "event": "status", "date": d, "text": text}])
-	opn[opn.index(e)] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: {text} ({d})", e)
-	t_save(head, opn, done)
-	print(f"T{n}: {text}")
-	plugin_event("t_status", id=n, title=q_title(e), date=d, text=text, **_qt_paths(t_path(), "tasks_path"))
-
-
-def _git_diff_numstat():
-	"""10.5.0: return (files, plus, minus) from git diff --numstat HEAD (fallback --cached), or None."""
-	for git_args in (["diff", "--numstat", "HEAD"], ["diff", "--numstat", "--cached"]):
-		try:
-			r = subprocess.run(["git", "-C", REPO] + git_args, capture_output=True, text=True, timeout=15)
-			if r.returncode != 0:
-				continue
-			files = plus = minus = 0
-			for line in r.stdout.splitlines():
-				parts = line.split("\t")
-				if len(parts) < 3:
-					continue
-				files += 1
-				if parts[0].isdigit():
-					plus += int(parts[0])
-				if parts[1].isdigit():
-					minus += int(parts[1])
-			if files:
-				return files, plus, minus
-		except Exception:
-			pass
-	return None
-
-
-def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=None, auto_size=False):
-	"""outcome (10.2.0): done|failed|superseded|cancelled|duplicate (stored only when given; --superseded-by / --duplicate-of imply it).
-	auto_size (10.5.0): when True, computes git diff --numstat (files/plus/minus) and records a size event."""
-	head, opn, done = t_load()
-	e = t_find(n, opn)
-	d = date or time.strftime("%Y-%m-%d")
-	outcome = outcome or ("superseded" if superseded_by else "duplicate" if duplicate_of else None)
-	if ledger_mode():
-		evs_to_add = []
-		if auto_size:
-			sz = _git_diff_numstat()
-			if sz:
-				evs_to_add.append({"kind": "t", "id": n, "event": "size", "files": sz[0], "plus": sz[1], "minus": sz[2], "date": d})
-		ev = {"kind": "t", "id": n, "event": "done", "date": d, "text": text}
-		ev.update({k: v for k, v in (("outcome", outcome), ("superseded_by", superseded_by), ("duplicate_of", duplicate_of)) if v})
-		evs_to_add.append(ev)
-		ledger_append(evs_to_add)
-	opn.remove(e)
-	e = re.sub(r"(?m)^- Status: .*$", f"- Status: done {d}", e).rstrip("\n") + f"\n- Result: {text}\n"
-	done.append(e)
-	t_save(head, opn, done)
-	print(f"T{n} done {d} and moved to Done")
-	plugin_event("t_done", id=n, title=q_title(e), date=d, text=text, **_qt_paths(t_path(), "tasks_path"))
-
-
 # ---- brief skeleton (user 2026-12-02: briefs written from the template by a script) ----
 def _norm(s):
 	return re.sub(r"[^a-z0-9]", "", s.lower())
@@ -4171,45 +2476,6 @@ def caffeine_status():
 		print("caffeine: off")
 
 
-def platform_check():
-	"""`master.py platform-check`: exercises the OS helpers (lock, process table, own process, parent chain, keep-awake command).
-	Prints one line each; returns 0 when everything works."""
-	import tempfile
-	bad = 0
-
-	def line(ok, what):
-		nonlocal bad
-		bad += 0 if ok else 1
-		print(("OK   " if ok else "FAIL ") + what)
-
-	print(f"platform {PLATFORM}, python {sys.version.split()[0]}, state dir {STATE}")
-	with tempfile.TemporaryDirectory() as d:
-		p = os.path.join(d, "x.lock")
-		f1, f2 = open(p, "a+"), open(p, "a+")
-		lock_ex(f1)
-		line(not lock_try(f2), "lock: second handle cannot take a held lock")
-		lock_un(f1)
-		line(lock_try(f2), "lock: free after unlock")
-		lock_un(f2)
-		f1.close()
-		f2.close()
-	rows = proc_rows()
-	line(len(rows) > 3, f"process table: {len(rows)} processes")
-	me = proc_row(os.getpid())
-	line(bool(me) and me["start"] != "" and "python" in me["cmd"].lower(), "own process found with command line and start time")
-	line(alive(os.getpid()) and not alive(2 ** 22 + 12345), "alive(): own pid yes, bogus pid no")
-	line(ps(os.getppid()) is not None, "parent process found")
-	line(bool(exe_name(me["cmd"])) if me else False, "exe_name of own command")
-	cwd = proc_cwd(os.getpid())
-	if is_windows():
-		line(cwd is None, "cwd: unknown on Windows (command-line match is used instead)")
-	else:
-		line(bool(cwd) and os.path.samefile(cwd, os.getcwd()), "cwd of own process")
-	sp, prov = session_pid_and_provider()
-	print(f"INFO session pid (claude / agy / gemini / codex or $SESSION_MASTER_PID): {sp} (provider: {prov or 'none'})")
-	argv = keepawake_argv(5)
-	print("INFO keep-awake command: " + (" ".join(argv[:3]) if argv else "none on this system (no-op)"))
-	return 1 if bad else 0
 
 
 def tooling_main(cmd, args):
@@ -4264,8 +2530,8 @@ def tooling_main(cmd, args):
 				kw["supersedes"] = int(str(kw["supersedes"]).lstrip("Qq"))
 			except ValueError:
 				sys.exit(usage)
-		check_choice(pv["source"], Q_SOURCES, "--source")
-		check_choice(pv["category"], Q_CATEGORIES, "--category")
+		check_choice(pv["source"], _submod("ledger").Q_SOURCES, "--source")
+		check_choice(pv["category"], _submod("ledger").Q_CATEGORIES, "--category")
 		prov = {"task": parse_tasks(pv["task"])[0] if pv["task"] else None, "agent": pv["agent"], "session_name": pv["session"],
 		        "model": pv["model"], "source": pv["source"], "category": pv["category"],
 		        "blocks": parse_tasks(pv["blocks"]) if pv["blocks"] else None}
@@ -4279,7 +2545,7 @@ def tooling_main(cmd, args):
 		q_asked(int(args[0]), reason)
 	elif cmd == "q-answer" and len(args) >= 2:
 		date = _opt(args, "--date")
-		atype = check_choice(_opt(args, "--type"), ANSWER_TYPES, "--type")	# 10.2.0
+		atype = check_choice(_opt(args, "--type"), _submod("ledger").ANSWER_TYPES, "--type")	# 10.2.0
 		q_answer(int(args[0]), " ".join(args[1:]), date, atype)
 	elif cmd in ("q-history", "t-history", "q-reopen", "t-reopen") and args and args[0].lstrip("QqTt").isdigit():
 		k, act = cmd[0], cmd.split("-")[1]
@@ -4291,9 +2557,9 @@ def tooling_main(cmd, args):
 		else:
 			reason, note = _opt(args, "--reason"), _opt(args, "--note")	# 10.2.0
 			if args:
-				sys.exit(f"usage: master.py {cmd} N [--reason {'|'.join(REWORK_REASONS)}] [--note TEXT]")
-			item_reopen(k, n, check_choice(reason, REWORK_REASONS, "--reason") if k == "t" else reason, note)
-	elif cmd in LEDGER_FIELD_CMDS:	# 10.2.0
+				sys.exit(f"usage: master.py {cmd} N [--reason {'|'.join(_submod("ledger").REWORK_REASONS)}] [--note TEXT]")
+			item_reopen(k, n, check_choice(reason, _submod("ledger").REWORK_REASONS, "--reason") if k == "t" else reason, note)
+	elif cmd in ("t-set", "t-redo", "t-spend", "t-wait", "t-link", "t-size", "t-check", "q-cost", "q-rule"):	# 10.2.0
 		ledger_field_cmd(cmd, args)
 	elif cmd == "report":	# 10.2.0
 		report_cmd(args)
@@ -4310,7 +2576,7 @@ def tooling_main(cmd, args):
 			sys.exit(usage)
 		if not args or not title or args[0].startswith("-"):
 			sys.exit(usage)
-		t_add(" ".join(args), title, source, added, check_choice(category, T_CATEGORIES, "--category"), batch)
+		t_add(" ".join(args), title, source, added, check_choice(category, _submod("ledger").T_CATEGORIES, "--category"), batch)
 	elif cmd == "t-list":
 		t_list("--all" in args, "--full" in args)
 	elif cmd == "t-status" and len(args) >= 2:
@@ -4330,7 +2596,7 @@ def tooling_main(cmd, args):
 			result_text = f"{result_text} — {note_opt}".strip(" —") if result_text else note_opt.strip()
 		if not result_text:
 			sys.exit('usage: master.py t-done N "RESULT" [--note TEXT] [--date YYYY-MM-DD] [--auto-size]\n  missing result text')
-		t_done(int(args[0]), result_text, date, check_choice(outcome, T_OUTCOMES, "--outcome"),
+		t_done(int(args[0]), result_text, date, check_choice(outcome, _submod("ledger").T_OUTCOMES, "--outcome"),
 		       parse_tasks(sup)[0] if sup else None, parse_tasks(dup)[0] if dup else None, auto_size=auto_size)
 	elif cmd == "lock-files" and len(args) >= 2:
 		sid = _opt(args, "--session")
@@ -5315,269 +3581,6 @@ def usage_text():
 	return __doc__ + (("\nPlugin commands:\n" + "\n".join(rows) + "\n") if rows else "")
 # ==== end plugins ====
 
-# ==== install / migrate (10.0.0) ====
-# The kit installs as ONE folder, <project>/session-master-kit/ (scripts, templates/, plus the project's own plugins/, briefs/ and
-# session-master.json, which an install or upgrade never touches). `migrate` moves an older install (tools/session-master/ or a forked
-# folder) into it and leaves a thin forwarder at every old script path, so hooks, docs and scripts that name the old path keep working.
-FORWARDER_MARK = "SESSION-MASTER-KIT FORWARDER"
-_PROJECT_OWNED = ("plugins", "briefs", "session-master.json", ".state")	# in the kit folder, owned by the project: never copied or replaced
-_NOT_PAYLOAD = ("__pycache__", ".DS_Store")
-
-
-def kit_payload(kit_dir=None):
-	"""Relative paths of the kit files in KIT_DIR (scripts, VERSION, templates/...), without the project-owned entries."""
-	kit_dir = kit_dir or KIT_DIR
-	out = []
-	for root, dirs, files in os.walk(kit_dir):
-		rel_root = os.path.relpath(root, kit_dir)
-		if rel_root == ".":
-			dirs[:] = [d for d in dirs if d not in _PROJECT_OWNED and d not in _NOT_PAYLOAD]
-		else:
-			dirs[:] = [d for d in dirs if d not in _NOT_PAYLOAD]
-		for f in files:
-			if f in _NOT_PAYLOAD or f.endswith((".pyc", ".pyo")) or (rel_root == "." and f in _PROJECT_OWNED):
-				continue
-			out.append(os.path.normpath(os.path.join(rel_root, f)))
-	return sorted(out)
-
-
-def _same_file(a, b):
-	try:
-		with open(a, "rb") as fa, open(b, "rb") as fb:
-			return fa.read() == fb.read()
-	except OSError:
-		return False
-
-
-def _atomic_write(path, data, mode=None):
-	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-	tmp = path + ".tmp-%d" % os.getpid()
-	with open(tmp, "wb") as f:
-		f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
-	if mode is not None:
-		os.chmod(tmp, mode)
-	os.replace(tmp, path)
-
-
-def install_kit(target, dry=False):
-	"""Install or upgrade the kit into TARGET/session-master-kit/ from this folder. Kit files are copied (changed ones replaced
-	atomically); plugins/, briefs/ and session-master.json of the target are never touched. Exit code 0, 2 on a usage error."""
-	target = os.path.abspath(os.path.expanduser(target))
-	if not os.path.isdir(target):
-		print("install: no such project folder: " + target, file=sys.stderr)
-		return 2
-	dest = os.path.join(target, KIT_FOLDER)
-	if os.path.normcase(os.path.abspath(dest)) == os.path.normcase(KIT_DIR):
-		print("install: %s is this kit folder itself (run install from a kit checkout)" % dest, file=sys.stderr)
-		return 2
-	counts = {"new": 0, "updated": 0, "same": 0}
-	for rel in kit_payload():
-		src, dst = os.path.join(KIT_DIR, rel), os.path.join(dest, rel)
-		if os.path.exists(dst) and _same_file(src, dst):
-			counts["same"] += 1
-			continue
-		kind = "updated" if os.path.exists(dst) else "new"
-		counts[kind] += 1
-		print("%s %s/%s" % ("would copy" if dry else kind, KIT_FOLDER, rel.replace(os.sep, "/")))
-		if not dry:
-			with open(src, "rb") as f:
-				_atomic_write(dst, f.read(), os.stat(src).st_mode & 0o777)
-	print("install%s: %s -> %s (%d new, %d updated, %d unchanged; plugins/, briefs/, session-master.json kept)" % (
-		" --dry-run" if dry else "", KIT_DIR, dest, counts["new"], counts["updated"], counts["same"]))
-	old = [d for d in ("tools/session-master",) if os.path.isfile(os.path.join(target, d, "master.py"))
-	       and not is_forwarder(os.path.join(target, d, "master.py"))]
-	if old:
-		print("OLDER INSTALL found: %s/ -> python3 -I %s/master.py migrate   (plugins, briefs, config move; forwarders at the old paths)"
-		      % (old[0], KIT_FOLDER))
-	print("hooks: merge settings.hooks.example.json of the kit into %s/.claude/settings.json (paths $CLAUDE_PROJECT_DIR/%s/...)"
-	      % (target, KIT_FOLDER))
-	return 0
-
-
-def _read_text(path):
-	try:
-		with open(path, encoding="utf-8", errors="replace") as f:
-			return f.read()
-	except OSError:
-		return ""
-
-
-def is_forwarder(path):
-	"""True when PATH is a forwarder written by migrate (the mark is in its first two lines)."""
-	return FORWARDER_MARK in "\n".join(_read_text(path).split("\n")[:3])
-
-
-def forwarder_text(name, rel_target):
-	"""Source of a forwarder at an old path; REL_TARGET = new file relative to the forwarder's folder (forward slashes)."""
-	if name.endswith(".sh"):
-		return ("#!/bin/sh\n# %s (session-master-kit 10.0.0 `master.py migrate`): %s moved to %s.\n"
-		        "# Runs that file with the same arguments; remove it when nothing calls this path any more.\n"
-		        "exec \"$(dirname \"$0\")/%s\" \"$@\"\n" % (FORWARDER_MARK, name, KIT_FOLDER + "/" + name, rel_target))
-	return ('#!/usr/bin/env python3\n'
-	        '"""%s (session-master-kit 10.0.0 `master.py migrate`): %s moved to %s.\n'
-	        'Run: runs that file with the same arguments, stdin, stdout and exit code. Imported: loads that file\'s names.\n'
-	        'Remove it when nothing calls this path any more."""\n'
-	        'import os, runpy, sys\n'
-	        '_T = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), %r))\n'
-	        'if __name__ == "__main__":\n'
-	        '\tsys.argv[0] = _T\n'
-	        '\trunpy.run_path(_T, run_name="__main__")\n'
-	        'else:\n'
-	        '\tglobals().update({k: v for k, v in runpy.run_path(_T, run_name=__name__).items() if not k.startswith("__")})\n'
-	        % (FORWARDER_MARK, name, KIT_FOLDER + "/" + name, rel_target))
-
-
-def _settings_files():
-	return [os.path.join(PROJECT, ".claude", n) for n in ("settings.json", "settings.local.json")]
-
-
-def migrate(src=None, update_settings=False, dry=False):
-	"""Move an older install (default tools/session-master/; --from DIR for a forked folder such as tools/master/) into this kit
-	folder: plugins/ and briefs/ files, session-master.json (+ .claude/session-master.json) merged into session-master-kit/
-	session-master.json, kit scripts at the old paths replaced by forwarders, every replaced file backed up under the state dir.
-	Files of the old folder that are not kit files stay where they are. Exit 0 = done (or nothing to do), 2 = usage error."""
-	if os.path.basename(KIT_DIR) != KIT_FOLDER:
-		print("migrate: run it with the installed %s/master.py (this one is in %s)" % (KIT_FOLDER, KIT_DIR), file=sys.stderr)
-		return 2
-	srcs = [src] if src else [d for d in ("tools/session-master",) if os.path.isdir(os.path.join(PROJECT, d))]
-	if not srcs:
-		print("migrate: no older install found (tools/session-master/); --from DIR names another folder")
-		return 0
-	rel_src = os.path.relpath(os.path.join(PROJECT, srcs[0]), PROJECT).replace(os.sep, "/").rstrip("/")
-	old = os.path.join(PROJECT, rel_src)
-	if not os.path.isdir(old) or os.path.normcase(os.path.abspath(old)) == os.path.normcase(KIT_DIR):
-		print("migrate: not a folder (or this kit folder): " + rel_src, file=sys.stderr)
-		return 2
-	stamp = time.strftime("%Y%m%d-%H%M%S")
-	bak = os.path.join(STATE, "migrate-backup", stamp)
-	acts = []	# (verb, detail) lines
-
-	def backup(path):
-		if dry or not os.path.exists(path):
-			return
-		dst = os.path.join(bak, os.path.relpath(path, PROJECT))
-		os.makedirs(os.path.dirname(dst), exist_ok=True)
-		shutil.copy2(path, dst)
-
-	def move_tree(name):
-		s, d = os.path.join(old, name), os.path.join(KIT_DIR, name)
-		if not os.path.isdir(s):
-			return
-		for root, dirs, files in os.walk(s):
-			dirs[:] = [x for x in dirs if x not in _NOT_PAYLOAD]
-			for f in files:
-				if f in _NOT_PAYLOAD or f.endswith((".pyc", ".pyo")):
-					continue
-				a = os.path.join(root, f)
-				b = os.path.join(d, os.path.relpath(a, s))
-				r = os.path.relpath(a, PROJECT).replace(os.sep, "/")
-				if os.path.exists(b) and not _same_file(a, b):
-					acts.append(("KEPT", "%s (a different %s exists; compare by hand)" % (r, os.path.relpath(b, PROJECT).replace(os.sep, "/"))))
-					continue
-				acts.append(("move", "%s -> %s" % (r, os.path.relpath(b, PROJECT).replace(os.sep, "/"))))
-				if not dry:
-					backup(a)
-					os.makedirs(os.path.dirname(b), exist_ok=True)
-					if not os.path.exists(b):
-						shutil.copy2(a, b)
-					os.remove(a)
-
-	move_tree("plugins")
-	cbd = (CONFIG.get("tooling") or {}).get("briefs_dir") if isinstance(CONFIG.get("tooling"), dict) else None
-	if not cbd or cbd.replace("\\", "/").rstrip("/") == rel_src + "/briefs":	# briefs in the old default place -> kit folder
-		move_tree("briefs")
-	# config: old folder's session-master.json and .claude/session-master.json -> kit folder (kit-folder keys win); paths into the
-	# old folder are rewritten to the kit folder
-	new_cfg_path = os.path.join(KIT_DIR, "session-master.json")
-	merged = {}
-	sources = [p for p in (os.path.join(PROJECT, ".claude", "session-master.json"), os.path.join(old, "session-master.json"), new_cfg_path)
-	           if os.path.isfile(p)]
-	for p in sources:
-		try:
-			with open(p, encoding="utf-8") as f:
-				d = json.load(f)
-			if isinstance(d, dict):
-				merged.update(d)
-		except Exception as ex:
-			acts.append(("KEPT", "%s (not valid JSON: %s; merge by hand)" % (os.path.relpath(p, PROJECT), _oneline(ex))))
-			sources = [x for x in sources if x != p]
-
-	def repath(v):
-		if isinstance(v, str) and (v.replace("\\", "/") == rel_src or v.replace("\\", "/").startswith(rel_src + "/")):
-			return KIT_FOLDER + v.replace("\\", "/")[len(rel_src):]
-		if isinstance(v, list):
-			return [repath(x) for x in v]
-		if isinstance(v, dict):
-			return {k: repath(x) for k, x in v.items()}
-		return v
-	merged = repath(merged)
-	old_cfgs = [p for p in sources if p != new_cfg_path]
-	if old_cfgs:
-		acts.append(("config", "%s -> %s" % (" + ".join(os.path.relpath(p, PROJECT).replace(os.sep, "/") for p in sources),
-		                                      os.path.relpath(new_cfg_path, PROJECT).replace(os.sep, "/"))))
-		if not dry:
-			backup(new_cfg_path)
-			_atomic_write(new_cfg_path, json.dumps(merged, indent=2) + "\n")
-			for p in old_cfgs:
-				backup(p)
-				os.remove(p)
-	# kit scripts at the old path -> forwarders; kit data files (VERSION) at the old path -> removed; other files stay
-	payload = set(kit_payload())
-	for f in sorted(os.listdir(old)):
-		p = os.path.join(old, f)
-		if not os.path.isfile(p):
-			continue
-		r = rel_src + "/" + f
-		if f not in payload:
-			if f != "session-master.json":
-				acts.append(("stays", r + " (not a kit file)"))
-			continue
-		if is_forwarder(p):
-			acts.append(("same", r + " (already a forwarder)"))
-			continue
-		if f.endswith((".py", ".sh")):
-			rel_t = os.path.relpath(os.path.join(KIT_DIR, f), old).replace(os.sep, "/")
-			acts.append(("forward", "%s -> %s/%s" % (r, KIT_FOLDER, f)))
-			if not dry:
-				backup(p)
-				_atomic_write(p, forwarder_text(f, rel_t), os.stat(p).st_mode & 0o777)
-		else:
-			acts.append(("remove", r + " (kit file, now in %s/)" % KIT_FOLDER))
-			if not dry:
-				backup(p)
-				os.remove(p)
-	# hook commands that name the old folder
-	pat = re.compile(re.escape(rel_src) + r"/([A-Za-z0-9_.-]+)")
-	for sp in _settings_files():
-		txt = _read_text(sp)
-		hits = [m for m in pat.finditer(txt) if m.group(1) in payload]
-		if not hits:
-			continue
-		names = sorted(set(m.group(1) for m in hits))
-		if update_settings:
-			acts.append(("settings", "%s: %d path(s) %s/{%s} -> %s/" % (os.path.relpath(sp, PROJECT), len(hits), rel_src, ",".join(names), KIT_FOLDER)))
-			if not dry:
-				new = pat.sub(lambda m: (KIT_FOLDER + "/" + m.group(1)) if m.group(1) in payload else m.group(0), txt)
-				try:
-					json.loads(new)
-				except Exception as ex:
-					acts.append(("KEPT", "%s (result would not be valid JSON: %s)" % (os.path.relpath(sp, PROJECT), _oneline(ex))))
-					continue
-				backup(sp)
-				_atomic_write(sp, new)
-		else:
-			acts.append(("hint", "%s names %d old path(s) (%s): forwarders keep them working; --update-settings rewrites them" %
-			             (os.path.relpath(sp, PROJECT), len(hits), ", ".join(names))))
-	for verb, detail in acts:
-		print("%-8s %s" % (verb, detail))
-	if not acts:
-		print("nothing to migrate in " + rel_src)
-	print("migrate%s: %s -> %s/%s" % (" --dry-run (nothing changed)" if dry else "", rel_src, KIT_FOLDER,
-	                                  ("; backups: " + bak) if not dry and os.path.isdir(bak) else ""))
-	if not dry:
-		print("next: python3 -I %s/master.py plugins --check; then search docs/scripts for %s/ and switch them to %s/" % (KIT_FOLDER, rel_src, KIT_FOLDER))
-	return 0
-# ==== end install / migrate ====
 
 # ==== short usage errors (9.8.0) ====
 def _has_int(v):
@@ -5701,6 +3704,206 @@ CLI inspection:
   python3 -I {KIT_REL}/master.py help <subcommand>""")
 	return 0
 
+
+
+# ==== lazy-loaded submodules (reporting.py, ledger.py, installer.py) ====
+_SUBMODS = {}
+_SUBMOD_EXPORTS = {
+	'METRIC_NOTE': 'reporting',
+	'REPORT_SECTIONS': 'reporting',
+	'REPORT_TITLES': 'reporting',
+	'_STATS_MOD': 'reporting',
+	'_classify': 'reporting',
+	'_fmt_val': 'reporting',
+	'_jsonl': 'reporting',
+	'_trend': 'reporting',
+	'_utc_epoch': 'reporting',
+	'report': 'reporting',
+	'report_cmd': 'reporting',
+	'report_data': 'reporting',
+	'tokens_report': 'reporting',
+	'ANSWER_TYPES': 'ledger',
+	'BATCH_SECONDS': 'ledger',
+	'KIND_ALIASES': 'ledger',
+	'LEDGER_FIELD_CMDS': 'ledger',
+	'Q_CATEGORIES': 'ledger',
+	'Q_HEAD': 'ledger',
+	'Q_PROV_FIELDS': 'ledger',
+	'Q_SOURCES': 'ledger',
+	'REWORK_REASONS': 'ledger',
+	'T_CATEGORIES': 'ledger',
+	'T_HEAD': 'ledger',
+	'T_OUTCOMES': 'ledger',
+	'WAIT_REASONS': 'ledger',
+	'_INT': 'ledger',
+	'_LEDGER_WARNED': 'ledger',
+	'_QIDS': 'ledger',
+	'_USD': 'ledger',
+	'_YN': 'ledger',
+	'_bad_value': 'ledger',
+	'_epoch': 'ledger',
+	'_field_date': 'ledger',
+	'_git_diff_numstat': 'ledger',
+	'_insert_after_status': 'ledger',
+	'_legacy_q_load': 'ledger',
+	'_legacy_t_load': 'ledger',
+	'_num': 'ledger',
+	'_q_block': 'ledger',
+	'_qt_paths': 'ledger',
+	'_raw_open_form': 'ledger',
+	'_sha_file': 'ledger',
+	'_t_block': 'ledger',
+	'_view_head': 'ledger',
+	'_views_file': 'ledger',
+	'answer_type': 'ledger',
+	'check_choice': 'ledger',
+	'fmt_dur': 'ledger',
+	'fmt_tokens': 'ledger',
+	'item_event': 'ledger',
+	'item_history': 'ledger',
+	'item_reopen': 'ledger',
+	'kind_category': 'ledger',
+	'ledger_append': 'ledger',
+	'ledger_events': 'ledger',
+	'ledger_field_cmd': 'ledger',
+	'ledger_hint': 'ledger',
+	'ledger_import': 'ledger',
+	'ledger_mode': 'ledger',
+	'ledger_path': 'ledger',
+	'ledger_replay': 'ledger',
+	'ledger_stats': 'ledger',
+	'master_only_write': 'ledger',
+	'parse_count': 'ledger',
+	'parse_seconds': 'ledger',
+	'parse_tasks': 'ledger',
+	'q_add': 'ledger',
+	'q_answer': 'ledger',
+	'q_asked': 'ledger',
+	'q_asked_dates': 'ledger',
+	'q_created_text': 'ledger',
+	'q_facts': 'ledger',
+	'q_facts_text': 'ledger',
+	'q_field': 'ledger',
+	'q_find': 'ledger',
+	'q_list': 'ledger',
+	'q_load': 'ledger',
+	'q_num': 'ledger',
+	'q_path': 'ledger',
+	'q_provenance': 'ledger',
+	'q_save': 'ledger',
+	'q_title': 'ledger',
+	'q_unlabelled_default': 'ledger',
+	'resolve_model_id': 'ledger',
+	'span_text': 'ledger',
+	't_add': 'ledger',
+	't_done': 'ledger',
+	't_find': 'ledger',
+	't_list': 'ledger',
+	't_load': 'ledger',
+	't_num': 'ledger',
+	't_path': 'ledger',
+	't_save': 'ledger',
+	't_status': 'ledger',
+	'task_facts': 'ledger',
+	'task_facts_text': 'ledger',
+	'task_spans': 'ledger',
+	'task_token_lines': 'ledger',
+	'task_token_rows': 'ledger',
+	'task_token_summary': 'ledger',
+	'task_tokens_add': 'ledger',
+	'task_wait_seconds': 'ledger',
+	'tokens_note': 'ledger',
+	'ts_now': 'ledger',
+	'view_check': 'ledger',
+	'write_view': 'ledger',
+	'FORWARDER_MARK': 'installer',
+	'_NOT_PAYLOAD': 'installer',
+	'_PROJECT_OWNED': 'installer',
+	'_atomic_write': 'installer',
+	'_read_text': 'installer',
+	'_same_file': 'installer',
+	'_settings_files': 'installer',
+	'forwarder_text': 'installer',
+	'install_kit': 'installer',
+	'is_forwarder': 'installer',
+	'kit_payload': 'installer',
+	'migrate': 'installer',
+	'platform_check': 'installer',
+}
+
+
+class _SelfProxy:
+	def __getattr__(self, name):
+		g = globals()
+		if name in g:
+			return g[name]
+		return __getattr__(name)
+
+	def __setattr__(self, name, value):
+		globals()[name] = value
+
+
+_SELF_PROXY = _SelfProxy()
+
+
+def _submod(name):
+	mod = _SUBMODS.get(name)
+	if mod is None:
+		import importlib.util
+		_prev = sys.dont_write_bytecode
+		sys.dont_write_bytecode = True
+		try:
+			spec = importlib.util.spec_from_file_location("session_master_" + name, os.path.join(KIT_DIR, name + ".py"))
+			mod = importlib.util.module_from_spec(spec)
+			mod.M = sys.modules.get(__name__) or _SELF_PROXY
+			spec.loader.exec_module(mod)
+		finally:
+			sys.dont_write_bytecode = _prev
+		_SUBMODS[name] = mod
+	return mod
+
+
+def __getattr__(name):
+	mod_name = _SUBMOD_EXPORTS.get(name)
+	if mod_name is not None:
+		return getattr(_submod(mod_name), name)
+	raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+def _epoch(*a, **kw): return _submod('ledger')._epoch(*a, **kw)
+def check_choice(*a, **kw): return _submod('ledger').check_choice(*a, **kw)
+def install_kit(*a, **kw): return _submod('installer').install_kit(*a, **kw)
+def item_event(*a, **kw): return _submod('ledger').item_event(*a, **kw)
+def item_history(*a, **kw): return _submod('ledger').item_history(*a, **kw)
+def item_reopen(*a, **kw): return _submod('ledger').item_reopen(*a, **kw)
+def ledger_append(*a, **kw): return _submod('ledger').ledger_append(*a, **kw)
+def ledger_field_cmd(*a, **kw): return _submod('ledger').ledger_field_cmd(*a, **kw)
+def ledger_hint(*a, **kw): return _submod('ledger').ledger_hint(*a, **kw)
+def ledger_import(*a, **kw): return _submod('ledger').ledger_import(*a, **kw)
+def ledger_mode(*a, **kw): return _submod('ledger').ledger_mode(*a, **kw)
+def ledger_stats(*a, **kw): return _submod('ledger').ledger_stats(*a, **kw)
+def migrate(*a, **kw): return _submod('installer').migrate(*a, **kw)
+def parse_count(*a, **kw): return _submod('ledger').parse_count(*a, **kw)
+def parse_seconds(*a, **kw): return _submod('ledger').parse_seconds(*a, **kw)
+def parse_tasks(*a, **kw): return _submod('ledger').parse_tasks(*a, **kw)
+def platform_check(*a, **kw): return _submod('installer').platform_check(*a, **kw)
+def q_add(*a, **kw): return _submod('ledger').q_add(*a, **kw)
+def q_answer(*a, **kw): return _submod('ledger').q_answer(*a, **kw)
+def q_asked(*a, **kw): return _submod('ledger').q_asked(*a, **kw)
+def q_field(*a, **kw): return _submod('ledger').q_field(*a, **kw)
+def q_list(*a, **kw): return _submod('ledger').q_list(*a, **kw)
+def q_load(*a, **kw): return _submod('ledger').q_load(*a, **kw)
+def q_num(*a, **kw): return _submod('ledger').q_num(*a, **kw)
+def report_cmd(*a, **kw): return _submod('reporting').report_cmd(*a, **kw)
+def resolve_model_id(*a, **kw): return _submod('ledger').resolve_model_id(*a, **kw)
+def t_add(*a, **kw): return _submod('ledger').t_add(*a, **kw)
+def t_done(*a, **kw): return _submod('ledger').t_done(*a, **kw)
+def t_list(*a, **kw): return _submod('ledger').t_list(*a, **kw)
+def t_load(*a, **kw): return _submod('ledger').t_load(*a, **kw)
+def t_num(*a, **kw): return _submod('ledger').t_num(*a, **kw)
+def t_status(*a, **kw): return _submod('ledger').t_status(*a, **kw)
+def task_tokens_add(*a, **kw): return _submod('ledger').task_tokens_add(*a, **kw)
+def tokens_report(*a, **kw): return _submod('reporting').tokens_report(*a, **kw)
+# ==== end lazy-loaded submodules ====
 
 def main():
 	args = sys.argv[1:]
