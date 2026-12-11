@@ -69,6 +69,14 @@ python3 -I session-master-kit/master.py report --weekly --by task
 - **Multi-provider (10.4.0–10.5.0).** Native support for **Claude Code**, **Gemini (Antigravity IDE/App/CLI + Gemini CLI)**, and **GPT (OpenAI Codex)** via `session-master-kit/providers.py`: session detection, multi-protocol hooks, multi-provider transcript stats (`session-stats.py`), `model_tiers`, per-provider context thresholds, cross-provider mailbox (`post --to` / `inbox --for`), advisory file locks (`lock-files`), duplicate-read guard (`reread-guard-hook.py`), efficiency/USD reporting (`report --by provider`), `t-done --auto-size`, and live local dashboard (`dashboard.py` / `master.py dashboard`).
 - **Cross-platform.** macOS, Linux and Windows; tests run in GitHub Actions on every push.
 
+## Live dashboard
+
+Run `python3 -I session-master-kit/dashboard.py --port 8765` (or `master.py dashboard --port 8765`) for a zero-dependency local web UI (`http://127.0.0.1:8765/`, JSON at `/api/snapshot`). It auto-refreshes every **5 seconds** (pausing automatically while a detail modal is open; refreshing transcript stats at most once every 15 seconds) and shows context window meter, spend & cache hit rate, provider breakdown, **daily / weekly tokens by task group**, **daily / weekly tokens by agent**, top activities, **clickable open tasks with progress bars, status badges & ETA** (with `examples/plugins/task_progress.py` providing `t-reg --est`, `t-est` for master/sub-agent estimate updates, and `t-progress`), **clickable open questions**, running processes/agents, and advisory file locks:
+
+| Multi-provider & sub-agent view | Live project snapshot |
+|---|---|
+| ![Multi-provider dashboard](docs/dashboard-multi-agent.png) | ![Live project dashboard](docs/dashboard-live.png) |
+
 ## Measured token savings
 
 On a multi-module project (hundreds of sub-agents), average input per sub-agent fell from 15.6M to 10.4M tokens after the 9.1.0 token

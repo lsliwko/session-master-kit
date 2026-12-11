@@ -167,11 +167,25 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("gemini", rep_usd.stdout)
 		self.assertIn("claude", rep_usd.stdout)
 
+		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
+		r_add = self.run_kit("master.py", "t-add", "--title", "Build API", "--category", "code", "wire endpoints")
+		self.assertEqual(r_add.returncode, 0, r_add.stderr)
+		r_ad = self.run_kit("master.py", "agent-done", "api-worker", "--tokens", "12000", "--model", "sonnet", "--kind", "coder", "--task", "1")
+		self.assertEqual(r_ad.returncode, 0, r_ad.stderr)
+
 		dash_json = self.run_kit("master.py", "dashboard", "--json")
 		self.assertEqual(dash_json.returncode, 0, dash_json.stderr)
 		snap = json.loads(dash_json.stdout)
 		self.assertEqual(snap["totals"]["rereads"], 3)
 		self.assertGreater(snap["totals"]["est_usd"], 0)
+		self.assertIn("usage_windows", snap)
+		groups = {g["group"]: g for g in snap["tokens_by_task_group"]}
+		self.assertIn("code", groups)
+		self.assertEqual(groups["code"]["daily_tokens"], 12000)
+		self.assertEqual(groups["code"]["weekly_tokens"], 12000)
+		agents = {a["agent"]: a for a in snap["tokens_by_agent"]}
+		self.assertIn("coder", agents)
+		self.assertEqual(agents["coder"]["daily_tokens"], 12000)
 
 		html_file = os.path.join(self.tmp, "dash.html")
 		dash_html = self.run_kit("master.py", "dashboard", "--html", html_file)
@@ -181,6 +195,57 @@ class TestV1050Enhancements(unittest.TestCase):
 			body = f.read()
 		self.assertIn("Session Master", body)
 		self.assertIn("gemini", body)
+		self.assertIn("Daily / Weekly Tokens by Task Group", body)
+		self.assertIn("Daily / Weekly Tokens by Agent", body)
+		self.assertIn("code", body)
+		self.assertIn("coder", body)
+		self.assertIn("tasks_detail", snap)
+		self.assertIn("questions_detail", snap)
+		self.assertIn('id="smk-modal"', body)
+		self.assertIn("data-kind='task'", body)
+		self.assertIn("openTask(", body)
+		self.assertIn("openQuestion(", body)
+
+	def test_task_progress_plugin_and_clickable_question_details(self):
+		# Install bundled task_progress plugin into the temp project
+		pdir = os.path.join(self.proj, "session-master-kit", "plugins")
+		os.makedirs(pdir, exist_ok=True)
+		src_plugin = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "examples", "plugins", "task_progress.py")
+		with open(src_plugin, encoding="utf-8") as sf, open(os.path.join(pdir, "task_progress.py"), "w", encoding="utf-8") as df:
+			df.write(sf.read())
+
+		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
+		r_reg = self.run_kit("master.py", "t-reg", "--title", "Drive Store", "--est", "2h", "--state", "idle", "Add Google Drive connector")
+		self.assertEqual(r_reg.returncode, 0, r_reg.stderr)
+		self.assertIn("T1 [IDLE", r_reg.stdout)
+
+		# Sub-agent updates estimate & progress
+		r_est = self.run_kit("master.py", "t-est", "1", "--state", "in_progress", "--pct", "45", "--remaining", "1h15m", "--by", "gdrive-agent", "--note", "Auth complete")
+		self.assertEqual(r_est.returncode, 0, r_est.stderr)
+		self.assertIn("IN_PROGRESS", r_est.stdout)
+		self.assertIn("45%", r_est.stdout)
+
+		# Add an open question to verify clickable question details too
+		r_q = self.run_kit("master.py", "q-add", "--title", "Auth mode", "--default", "(a) OAuth2", "Choose (a) OAuth2 or (b) Service Account?")
+		self.assertEqual(r_q.returncode, 0, r_q.stderr)
+
+		dash_json = self.run_kit("master.py", "dashboard", "--json")
+		self.assertEqual(dash_json.returncode, 0, dash_json.stderr)
+		snap = json.loads(dash_json.stdout)
+		self.assertEqual(len(snap["tasks_detail"]), 1)
+		td = snap["tasks_detail"][0]
+		self.assertEqual(td["state"], "in_progress")
+		self.assertEqual(td["progress_pct"], 45)
+		self.assertEqual(td["updated_by"], "gdrive-agent")
+		self.assertGreaterEqual(len(td["history"]), 2)
+		self.assertEqual(len(snap["questions_detail"]), 1)
+		self.assertEqual(snap["questions_detail"][0]["title"], "Auth mode")
+
+		dash_html = self.run_kit("master.py", "dashboard", "--once")
+		self.assertEqual(dash_html.returncode, 0, dash_html.stderr)
+		self.assertIn("data-kind='task'", dash_html.stdout)
+		self.assertIn("data-kind='question'", dash_html.stdout)
+		self.assertIn("gdrive-agent", dash_html.stdout)
 
 	def test_t_done_auto_size(self):
 		subprocess.run(["git", "-C", self.proj, "init", "-q"], check=True)

@@ -10,6 +10,7 @@ import html
 import importlib.util
 import json
 import os
+import sqlite3
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33,8 +34,307 @@ M = _load("master")
 P = M.P
 
 
+def _load_task_progress_plugin():
+	path = os.path.join(KIT_DIR, "plugins", "task_progress.py")
+	if not os.path.exists(path):
+		return None
+	prev = sys.dont_write_bytecode
+	sys.dont_write_bytecode = True
+	try:
+		spec = importlib.util.spec_from_file_location("smk_plugin_task_progress", path)
+		mod = importlib.util.module_from_spec(spec)
+		spec.loader.exec_module(mod)
+		return mod
+	except Exception:
+		return None
+	finally:
+		sys.dont_write_bytecode = prev
+
+
+TP = _load_task_progress_plugin()
+
+
+def _parse_md_fields(block):
+	"""Parse '- Key: Value' bullet lines (including indented continuations) from a ledger markdown block."""
+	fields = {}
+	order = []
+	cur_key = None
+	for line in (block or "").splitlines()[1:]:
+		if line.startswith("- ") and ":" in line[2:]:
+			k, v = line[2:].split(":", 1)
+			k = k.strip()
+			v = v.strip()
+			cur_key = k
+			if k in fields:
+				fields[k] = fields[k] + "\n" + v
+			else:
+				fields[k] = v
+				order.append(k)
+		elif cur_key is not None and (line.startswith("  ") or line.startswith("\t")):
+			fields[cur_key] = fields[cur_key] + "\n" + line.strip()
+	return fields, order
+
+
+def _collect_tasks_detail():
+	"""Merge open tasks from ledger/open-tasks.md with live progress, status, ETA, and history from task_progress.db."""
+	now = time.time()
+	progress_by_id = {}
+	history_by_id = {}
+	db_path = os.path.join(M.STATE, "plugins", "task_progress", "task_progress.db")
+	if TP is not None and os.path.exists(db_path):
+		conn = None
+		try:
+			conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+			cur = conn.execute("SELECT * FROM task_progress")
+			cols = [d[0] for d in cur.description]
+			for row in cur.fetchall():
+				d = dict(zip(cols, row))
+				progress_by_id[int(d["task_id"])] = TP.compute_view(d, now=now)
+			hcur = conn.execute(
+				"SELECT task_id, ts, actor, state, progress_pct, est_seconds, remaining_seconds, note "
+				"FROM task_progress_history ORDER BY id DESC LIMIT 200"
+			)
+			for tid_h, ts, actor, st, pct, est_s, rem_s, note in hcur.fetchall():
+				lst = history_by_id.setdefault(int(tid_h), [])
+				if len(lst) < 20:
+					lst.append({
+						"time": time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)),
+						"actor": actor or "",
+						"state": st or "",
+						"progress_pct": pct,
+						"est_seconds": est_s,
+						"remaining_seconds": rem_s,
+						"note": note or "",
+					})
+		except Exception:
+			pass
+		finally:
+			if conn is not None:
+				try:
+					conn.close()
+				except Exception:
+					pass
+
+	open_tasks = []
+	tasks_detail = []
+	try:
+		_, opn_t, _ = M.t_load()
+		for block in sorted(opn_t, key=M.t_num):
+			first = block.splitlines()[0] if block else ""
+			open_tasks.append(first.replace("### ", "", 1))
+			tid = M.t_num(block)
+			title = M.q_title(block)
+			ledger_status = M.q_field(block, "Status")
+			fields, field_order = _parse_md_fields(block)
+			view = progress_by_id.get(tid)
+			if view is None:
+				ls_low = (ledger_status or "").lower()
+				inferred = "in_progress" if ls_low.startswith(("doing", "in_progress", "in progress")) else (
+					"blocked" if ls_low.startswith(("blocked", "waiting", "paused", "hold")) else "idle"
+				)
+				view = {
+					"task_id": tid,
+					"state": inferred,
+					"progress_pct": 0,
+					"progress_source": "none",
+					"est_seconds": None,
+					"initial_est_seconds": None,
+					"elapsed_seconds": 0,
+					"remaining_seconds": None,
+					"eta_epoch": None,
+					"eta_iso": None,
+					"eta_display": "no estimate",
+					"overdue": False,
+					"updated_at": None,
+					"updated_by": "",
+					"note": "",
+				}
+			item = dict(view)
+			item["id"] = tid
+			item["title"] = title
+			item["ledger_status"] = ledger_status
+			item["task"] = fields.get("Task", "")
+			item["added"] = fields.get("Added", "")
+			item["source"] = fields.get("Source", "")
+			item["ledger"] = fields.get("Ledger", "")
+			item["fields"] = [{"key": k, "value": fields[k]} for k in field_order]
+			item["history"] = history_by_id.get(tid, [])
+			tasks_detail.append(item)
+	except Exception:
+		pass
+	return open_tasks, tasks_detail
+
+
+def _collect_questions_detail():
+	"""Collect open questions with full structured fields for clickable dashboard details."""
+	open_questions = []
+	questions_detail = []
+	try:
+		_, opn_q, _ = M.q_load()
+		for block in sorted(opn_q, key=M.q_num):
+			first = block.splitlines()[0] if block else ""
+			open_questions.append(first.replace("### ", "", 1))
+			qid = M.q_num(block)
+			title = M.q_title(block)
+			fields, field_order = _parse_md_fields(block)
+			questions_detail.append({
+				"id": qid,
+				"title": title,
+				"question": fields.get("Question", ""),
+				"asked": fields.get("Asked", ""),
+				"board": fields.get("Board", ""),
+				"where": fields.get("Where", ""),
+				"default": fields.get("Default (OK =)", ""),
+				"status": fields.get("Status", "open"),
+				"fields": [{"key": k, "value": fields[k]} for k in field_order],
+			})
+	except Exception:
+		pass
+	return open_questions, questions_detail
+
+_LAST_STATS_REFRESH = [0.0]
+_STATS_REFRESH_INTERVAL = 15.0
+
+
+def _maybe_refresh_stats():
+	if os.environ.get("MASTER_NO_STATS") == "1":
+		return
+	now = time.time()
+	if now - _LAST_STATS_REFRESH[0] < _STATS_REFRESH_INTERVAL:
+		return
+	_LAST_STATS_REFRESH[0] = now
+	try:
+		M.run_stats(["record"], quiet=True)
+	except Exception:
+		pass
+
+
+def _collect_window_breakdowns(stats_rows):
+	"""Build daily (24h) and weekly (7d) token usage splits by task group (category) and agent."""
+	now = time.time()
+	day_lo, week_lo, hi = now - 86400, now - 7 * 86400, now + 60
+
+	sec_day, _, ov_day = M.report_data(day_lo, hi)
+	sec_week, _, ov_week = M.report_data(week_lo, hi)
+
+	# Task counts per group (category) from ledger.jsonl so active/done groups always appear
+	group_counts = {}
+	try:
+		evs = M.ledger_events(False) if os.path.exists(M.ledger_path()) else []
+		facts = M.task_facts(evs)
+		open_ids = set()
+		done_ids = set()
+		for e in evs:
+			if e.get("kind") != "t":
+				continue
+			try:
+				tid = int(e["id"])
+			except Exception:
+				continue
+			ev = e.get("event")
+			if ev in ("add", "reopen"):
+				open_ids.add(tid)
+				done_ids.discard(tid)
+			elif ev == "done":
+				done_ids.add(tid)
+				open_ids.discard(tid)
+		for tid in open_ids | done_ids:
+			cat = (facts.get(tid) or {}).get("category") or "uncategorized"
+			gc = group_counts.setdefault(cat, {"open": 0, "done": 0})
+			if tid in open_ids:
+				gc["open"] += 1
+			else:
+				gc["done"] += 1
+	except Exception:
+		pass
+
+	all_groups = set(group_counts) | set(sec_day["category"]["tokens"]) | set(sec_week["category"]["tokens"]) \
+		| set(sec_day["category"]["usd"]) | set(sec_week["category"]["usd"])
+	by_task_group = []
+	for g in all_groups:
+		gc = group_counts.get(g, {"open": 0, "done": 0})
+		by_task_group.append({
+			"group": g,
+			"open": gc["open"],
+			"done": gc["done"],
+			"daily_tokens": int(sec_day["category"]["tokens"].get(g, 0)),
+			"weekly_tokens": int(sec_week["category"]["tokens"].get(g, 0)),
+			"daily_usd": round(float(sec_day["category"]["usd"].get(g, 0.0)), 2),
+			"weekly_usd": round(float(sec_week["category"]["usd"].get(g, 0.0)), 2),
+		})
+	by_task_group.sort(key=lambda r: (-r["weekly_tokens"], -r["daily_tokens"], -(r["open"] + r["done"]), r["group"]))
+
+	# Agent split: combine sub-agent token-ledger.jsonl runs + session-stats.jsonl sessions/agents
+	agents_map = {}
+
+	def _agent_row(agent_key, model_name):
+		key = (agent_key, model_name or "")
+		return agents_map.setdefault(key, {
+			"agent": agent_key,
+			"model": model_name or "",
+			"daily_tokens": 0,
+			"weekly_tokens": 0,
+			"daily_runs": 0,
+			"weekly_runs": 0,
+		})
+
+	for r in M._jsonl(M.LEDGER):
+		ts = M._epoch(r.get("time"))
+		if ts is None or ts < week_lo or ts >= hi:
+			continue
+		name = r.get("kind") or r.get("agent") or "agent"
+		model = r.get("model_id") or r.get("model") or ""
+		tok = int(M._num(r.get("tokens")))
+		row = _agent_row(name, model)
+		row["weekly_tokens"] += tok
+		row["weekly_runs"] += 1
+		if ts >= day_lo:
+			row["daily_tokens"] += tok
+			row["daily_runs"] += 1
+
+	for r in stats_rows:
+		ts = M._utc_epoch(r.get("start"))
+		if ts is None or ts < week_lo or ts >= hi:
+			continue
+		prov = r.get("provider") or "claude"
+		kind = r.get("kind") or "session"
+		label = f"{prov} ({kind})"
+		model = r.get("model") or ""
+		fresh = int(M._num(r.get("fresh"))) or int(M._num(r.get("input")) + M._num(r.get("cache_creation")) + M._num(r.get("output")))
+		row = _agent_row(label, model)
+		row["weekly_tokens"] += fresh
+		row["weekly_runs"] += 1
+		if ts >= day_lo:
+			row["daily_tokens"] += fresh
+			row["daily_runs"] += 1
+
+	by_agent = sorted(agents_map.values(), key=lambda r: (-r["weekly_tokens"], -r["daily_tokens"], r["agent"]))[:12]
+
+	return {
+		"windows": {
+			"daily": {
+				"fresh": int(ov_day.get("fresh", 0)),
+				"total_in": int(ov_day.get("in", 0)),
+				"est_usd": round(float(ov_day.get("est_usd", 0.0)), 2),
+				"sessions": int(ov_day.get("sessions", 0)),
+				"agents": int(ov_day.get("agents", 0)),
+			},
+			"weekly": {
+				"fresh": int(ov_week.get("fresh", 0)),
+				"total_in": int(ov_week.get("in", 0)),
+				"est_usd": round(float(ov_week.get("est_usd", 0.0)), 2),
+				"sessions": int(ov_week.get("sessions", 0)),
+				"agents": int(ov_week.get("agents", 0)),
+			},
+		},
+		"by_task_group": by_task_group[:12],
+		"by_agent": by_agent,
+	}
+
+
 def collect_snapshot():
 	"""Assemble live project snapshot from master.json, procs.json, ledger.jsonl, file-locks.json, and session-stats.jsonl."""
+	_maybe_refresh_stats()
 	lock = M.read_lock() or {}
 	master_alive = M.alive(lock.get("pid")) if lock.get("pid") else False
 	procs = []
@@ -51,21 +351,8 @@ def collect_snapshot():
 			"status": e.get("status") or "",
 		})
 
-	open_tasks, open_questions = [], []
-	try:
-		_, opn_t, _ = M.t_load()
-		for block in opn_t:
-			first = block.splitlines()[0] if block else ""
-			open_tasks.append(first.replace("### ", "", 1))
-	except Exception:
-		pass
-	try:
-		_, opn_q, _ = M.q_load()
-		for block in opn_q:
-			first = block.splitlines()[0] if block else ""
-			open_questions.append(first.replace("### ", "", 1))
-	except Exception:
-		pass
+	open_tasks, tasks_detail = _collect_tasks_detail()
+	open_questions, questions_detail = _collect_questions_detail()
 
 	stats_rows = M._jsonl(os.path.join(M.STATE, "session-stats.jsonl"))
 	pricing = M.CONFIG.get("pricing")
@@ -97,11 +384,13 @@ def collect_snapshot():
 	mc = M.CONFIG.get("main_context") if isinstance(M.CONFIG.get("main_context"), dict) else {}
 	lim = P.resolve_provider_limits(mc, defaults={"soft": 200000, "hard": 300000})
 	file_locks = M.read_file_locks(prune=True) if hasattr(M, "read_file_locks") else {}
+	usage_reports = _collect_window_breakdowns(stats_rows)
 
 	return {
 		"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
 		"project": os.path.basename(M.PROJECT),
 		"kit_version": M.kit_version(),
+		"refresh_seconds": 5,
 		"master": {
 			"name": lock.get("name") or "(none)",
 			"pid": lock.get("pid"),
@@ -127,9 +416,14 @@ def collect_snapshot():
 		},
 		"by_provider": by_provider,
 		"by_activity": sorted(by_activity.items(), key=lambda kv: -kv[1])[:10],
+		"usage_windows": usage_reports["windows"],
+		"tokens_by_task_group": usage_reports["by_task_group"],
+		"tokens_by_agent": usage_reports["by_agent"],
 		"procs": procs,
 		"open_tasks": open_tasks,
+		"tasks_detail": tasks_detail,
 		"open_questions": open_questions,
+		"questions_detail": questions_detail,
 		"file_locks": file_locks,
 	}
 
@@ -142,6 +436,117 @@ def _fmt_k(n):
 	return str(int(n))
 
 
+def _fmt_dur(sec):
+	if TP is not None:
+		return TP.format_duration(sec)
+	if sec is None:
+		return "—"
+	s = int(abs(sec))
+	if s < 60:
+		return f"{s}s"
+	h, rem = divmod(s, 3600)
+	m = rem // 60
+	return (f"{h}h {m}m" if h else f"{m}m")
+
+
+def _render_task_cards(tasks_detail, fallback_open_tasks, e):
+	if not tasks_detail:
+		if not fallback_open_tasks:
+			return "<p class='muted'>No open tasks</p>"
+		return "<ul>" + "".join(f"<li>{e(t)}</li>" for t in fallback_open_tasks) + "</ul>"
+
+	items = []
+	for t in tasks_detail:
+		tid = t.get("id", t.get("task_id", ""))
+		title = t.get("title") or ""
+		state = t.get("state") or "idle"
+		state_label = state.replace("_", " ").upper()
+		pct = max(0, min(100, int(t.get("progress_pct") or 0)))
+		est = t.get("est_seconds")
+		init_est = t.get("initial_est_seconds")
+		elapsed = t.get("elapsed_seconds") or 0
+		rem = t.get("remaining_seconds")
+		overdue = bool(t.get("overdue"))
+		eta_disp = t.get("eta_display") or "—"
+		updated_by = t.get("updated_by") or ""
+		note = t.get("note") or ""
+
+		if overdue or state == "failed":
+			bar_cls = "danger"
+		elif state == "blocked":
+			bar_cls = "warn"
+		elif state in ("done", "review"):
+			bar_cls = "ok"
+		elif state == "in_progress":
+			bar_cls = "accent"
+		else:
+			bar_cls = "idle"
+
+		est_txt = _fmt_dur(est) if est is not None else "no est"
+		if init_est is not None and est is not None and init_est != est:
+			est_txt += f" (was {_fmt_dur(init_est)})"
+
+		meta_parts = [f"<b>{pct}%</b>", f"Est {est_txt}"]
+		if state == "idle":
+			meta_parts.append("Not started")
+		elif state == "done":
+			meta_parts.append(f"Actual {_fmt_dur(elapsed)}")
+		else:
+			meta_parts.append(f"Elapsed {_fmt_dur(elapsed)}")
+			if overdue and rem is not None:
+				meta_parts.append(f"<span class='overdue'>Overdue +{_fmt_dur(abs(rem))}</span>")
+			elif rem is not None:
+				meta_parts.append(f"Rem {_fmt_dur(rem)}")
+			if eta_disp and eta_disp != "—":
+				meta_parts.append(f"ETA <b>{e(eta_disp)}</b>")
+		if updated_by:
+			meta_parts.append(f"by {e(updated_by)}")
+
+		note_html = f"<div class='task-note muted'>{e(note)}</div>" if note else ""
+		bar_w = pct if pct > 0 else (2 if state == "in_progress" else 0)
+		items.append(
+			f"<div class='task-item clickable' role='button' tabindex='0' data-kind='task' data-id='{e(str(tid))}' title='Click for task details'>"
+			f"<div class='task-head'><span class='task-title'><b>T{e(str(tid))}</b> · {e(title)}</span>"
+			f"<span class='pill pill-{e(state)}'>{e(state_label)}</span></div>"
+			f"<div class='meter'><div class='{bar_cls}' style='width:{bar_w}%'></div></div>"
+			f"<div class='task-meta muted'>{' · '.join(meta_parts)}</div>"
+			f"{note_html}"
+			f"</div>"
+		)
+	return "".join(items)
+
+
+def _render_question_cards(questions_detail, fallback_open_questions, e):
+	if not questions_detail:
+		if not fallback_open_questions:
+			return "<p class='muted'>No open questions</p>"
+		return "<ul>" + "".join(f"<li>{e(q)}</li>" for q in fallback_open_questions) + "</ul>"
+
+	items = []
+	for q in questions_detail:
+		qid = q.get("id", "")
+		title = q.get("title") or ""
+		status = (q.get("status") or "open").strip()
+		st_cls = "blocked" if "asked" in status.lower() else "idle"
+		default_txt = q.get("default") or ""
+		meta = [f"Asked {q['asked']}"] if q.get("asked") else []
+		if default_txt:
+			meta.append(f"Default: {default_txt[:60]}")
+		meta_html = f"<div class='task-meta muted'>{' · '.join(e(x) for x in meta)}</div>" if meta else ""
+		items.append(
+			f"<div class='task-item clickable' role='button' tabindex='0' data-kind='question' data-id='{e(str(qid))}' title='Click for question details'>"
+			f"<div class='task-head'><span class='task-title'><b>Q{e(str(qid))}</b> · {e(title)}</span>"
+			f"<span class='pill pill-{st_cls}'>{e(status.upper())}</span></div>"
+			f"{meta_html}"
+			f"</div>"
+		)
+	return "".join(items)
+
+
+def _safe_json_for_script(obj):
+	return json.dumps(obj, ensure_ascii=False).replace("</", "<\\/")
+
+
 def render_html(snap, auto_refresh=True):
 	e = html.escape
 	ctx = snap["context"]
@@ -149,7 +554,6 @@ def render_html(snap, auto_refresh=True):
 	pct = min(100, int(ctx["last_tokens"] * 100 / max(ctx["hard"], 1)))
 	bar_cls = "danger" if ctx["last_tokens"] >= ctx["hard"] else ("warn" if ctx["last_tokens"] >= ctx["soft"] else "ok")
 	m = snap["master"]
-	refresh_tag = '<meta http-equiv="refresh" content="5">' if auto_refresh else ""
 
 	prov_rows = "".join(
 		f"<tr><td>{e(p)}</td><td>{v['sessions']}</td><td>{_fmt_k(v['fresh'])}</td><td>{_fmt_k(v['total_in'])}</td><td>${v['est_usd']:.2f}</td></tr>"
@@ -164,8 +568,14 @@ def render_html(snap, auto_refresh=True):
 		for k, v in snap["by_activity"]
 	) or "<p class='muted'>No activity stats recorded yet.</p>"
 
-	task_items = "".join(f"<li>{e(t)}</li>" for t in snap["open_tasks"]) or "<li class='muted'>No open tasks</li>"
-	q_items = "".join(f"<li>{e(q)}</li>" for q in snap["open_questions"]) or "<li class='muted'>No open questions</li>"
+	task_html = _render_task_cards(snap.get("tasks_detail") or [], snap["open_tasks"], e)
+	q_html = _render_question_cards(snap.get("questions_detail") or [], snap["open_questions"], e)
+	embedded_data = _safe_json_for_script({
+		"tasks": snap.get("tasks_detail") or [],
+		"questions": snap.get("questions_detail") or [],
+		"auto_refresh": bool(auto_refresh),
+		"refresh_seconds": int(snap.get("refresh_seconds") or 5),
+	})
 	proc_rows = "".join(
 		f"<tr><td>{e(p['kind'])}</td><td>{e(p['name'])}</td><td>{e(p['state'])}</td><td>{e(p['what'][:80])}</td></tr>"
 		for p in snap["procs"]
@@ -175,23 +585,70 @@ def render_html(snap, auto_refresh=True):
 		for fp, info in sorted((snap.get("file_locks") or {}).items())
 	) or "<li class='muted'>No active file locks</li>"
 
+	win = snap.get("usage_windows") or {}
+	w_day = win.get("daily") or {}
+	w_week = win.get("weekly") or {}
+
+	tg_rows = "".join(
+		f"<tr><td>{e(r['group'])}</td><td>{r['open']} / {r['done']}</td>"
+		f"<td>{_fmt_k(r['daily_tokens'])}</td><td>{_fmt_k(r['weekly_tokens'])}</td></tr>"
+		for r in (snap.get("tokens_by_task_group") or [])
+	) or "<tr><td colspan='4' class='muted'>No task group data yet</td></tr>"
+
+	agent_rows = "".join(
+		f"<tr><td>{e(r['agent'])}</td><td class='muted'>{e(r['model'] or '—')}</td>"
+		f"<td>{_fmt_k(r['daily_tokens'])}</td><td>{_fmt_k(r['weekly_tokens'])}</td></tr>"
+		for r in (snap.get("tokens_by_agent") or [])
+	) or "<tr><td colspan='4' class='muted'>No agent token usage yet</td></tr>"
+
 	return f"""<!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">{refresh_tag}
+<meta charset="utf-8">
 <title>Session Master — {e(snap['project'])}</title>
 <style>
   :root {{ --bg:#0f1117; --card:#171a23; --fg:#e6edf3; --muted:#8b949e; --ok:#3fb950; --warn:#d29922; --danger:#f85149; --accent:#58a6ff; --border:#2b313f; }}
   body {{ margin:0; padding:16px; background:var(--bg); color:var(--fg); font:13px/1.5 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif; }}
   h1 {{ font-size:16px; margin:0 0 12px; display:flex; justify-content:space-between; align-items:center; }}
   h2 {{ font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:0 0 8px; }}
-  .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:12px; }}
+  .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:12px; }}
   .card {{ background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px; }}
   .kpi {{ font-size:22px; font-weight:600; }}
   .muted {{ color:var(--muted); }}
   .meter {{ height:10px; background:#222736; border-radius:5px; overflow:hidden; margin:6px 0; }}
   .meter > div {{ height:100%; }}
-  .meter .ok {{ background:var(--ok); }} .meter .warn {{ background:var(--warn); }} .meter .danger {{ background:var(--danger); }}
+  .meter .ok {{ background:var(--ok); }} .meter .warn {{ background:var(--warn); }} .meter .danger {{ background:var(--danger); }} .meter .accent {{ background:var(--accent); }} .meter .idle {{ background:#484f58; }}
+  .card-wide {{ grid-column:span 2; }}
+  @media (max-width:720px) {{ .card-wide {{ grid-column:span 1; }} }}
+  .task-item {{ padding:8px 6px; margin:0 -6px; border-bottom:1px solid var(--border); border-radius:6px; transition:background .12s ease; }}
+  .task-item:last-child {{ border-bottom:none; }}
+  .clickable {{ cursor:pointer; }}
+  .clickable:hover, .clickable:focus {{ background:#1e2330; outline:none; }}
+  .modal-backdrop {{ position:fixed; inset:0; background:rgba(0,0,0,.68); display:none; align-items:center; justify-content:center; padding:16px; z-index:999; }}
+  .modal-backdrop.open {{ display:flex; }}
+  .modal {{ background:var(--card); border:1px solid var(--border); border-radius:10px; max-width:680px; width:100%; max-height:85vh; overflow:auto; padding:16px 18px; box-shadow:0 16px 48px rgba(0,0,0,.6); }}
+  .modal-head {{ display:flex; justify-content:space-between; align-items:flex-start; gap:12px; margin-bottom:10px; }}
+  .modal-title {{ font-size:15px; font-weight:600; }}
+  .modal-close {{ background:#222736; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:2px 9px; font-size:15px; cursor:pointer; }}
+  .modal-close:hover {{ background:#2f3649; }}
+  .detail-section {{ margin-top:12px; padding-top:10px; border-top:1px solid var(--border); }}
+  .detail-label {{ font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin-bottom:4px; }}
+  .detail-body {{ white-space:pre-wrap; font-size:13px; line-height:1.55; }}
+  .kv-grid {{ display:grid; grid-template-columns:130px 1fr; gap:4px 10px; font-size:12px; }}
+  .kv-k {{ color:var(--muted); }}
+  .cmd-box {{ background:#0f1117; border:1px solid var(--border); border-radius:6px; padding:7px 9px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11px; overflow-x:auto; color:#a5d6ff; }}
+  .task-head {{ display:flex; justify-content:space-between; align-items:center; gap:8px; }}
+  .task-title {{ font-size:13px; }}
+  .task-meta {{ font-size:11px; margin-top:2px; }}
+  .task-note {{ font-size:11px; margin-top:2px; font-style:italic; }}
+  .overdue {{ color:var(--danger); font-weight:600; }}
+  .pill {{ padding:1px 7px; border-radius:10px; font-size:10px; font-weight:600; letter-spacing:.03em; white-space:nowrap; }}
+  .pill-idle {{ background:#222736; color:var(--muted); border:1px solid var(--border); }}
+  .pill-in_progress {{ background:#16304d; color:var(--accent); border:1px solid #2b5a8a; }}
+  .pill-blocked {{ background:#3d2f14; color:var(--warn); border:1px solid #6e521b; }}
+  .pill-review {{ background:#143622; color:var(--ok); border:1px solid #24613b; }}
+  .pill-done {{ background:#143622; color:var(--ok); border:1px solid #24613b; }}
+  .pill-failed {{ background:#421b1b; color:var(--danger); border:1px solid #7a2e2e; }}
   table {{ width:100%; border-collapse:collapse; font-size:12px; }}
   th,td {{ text-align:left; padding:4px 6px; border-bottom:1px solid var(--border); }}
   .bar-row {{ display:flex; align-items:center; gap:8px; margin:4px 0; font-size:12px; }}
@@ -204,7 +661,7 @@ def render_html(snap, auto_refresh=True):
 </style>
 </head>
 <body>
-<h1><span>Session Master — {e(snap['project'])}</span><span class="badge">kit {e(snap['kit_version'])} · {e(snap['generated_at'])}</span></h1>
+<h1><span>Session Master — {e(snap['project'])}</span><span id="smk-refresh-badge" class="badge">kit {e(snap['kit_version'])} · auto-refresh 5s · {e(snap['generated_at'])}</span></h1>
 <div class="grid">
   <div class="card">
     <h2>Context Window ({e(ctx['provider'] or 'n/a')} · {e(ctx['model'] or 'n/a')})</h2>
@@ -223,16 +680,25 @@ def render_html(snap, auto_refresh=True):
     <table><tr><th>Provider</th><th>Rows</th><th>Fresh</th><th>Total In</th><th>Est USD</th></tr>{prov_rows}</table>
   </div>
   <div class="card">
+    <h2>Daily / Weekly Tokens by Task Group</h2>
+    <table><tr><th>Task Group</th><th>Open/Done</th><th>Daily (24h)</th><th>Weekly (7d)</th></tr>{tg_rows}</table>
+    <div class="muted" style="margin-top:6px">Window fresh: Daily {_fmt_k(w_day.get('fresh', 0))} (${w_day.get('est_usd', 0.0):.2f}) · Weekly {_fmt_k(w_week.get('fresh', 0))} (${w_week.get('est_usd', 0.0):.2f})</div>
+  </div>
+  <div class="card">
+    <h2>Daily / Weekly Tokens by Agent</h2>
+    <table><tr><th>Agent / Kind</th><th>Model</th><th>Daily (24h)</th><th>Weekly (7d)</th></tr>{agent_rows}</table>
+  </div>
+  <div class="card">
     <h2>Top Activities (Cost Weight)</h2>
     {act_rows}
   </div>
-  <div class="card">
-    <h2>Open Tasks ({len(snap['open_tasks'])})</h2>
-    <ul>{task_items}</ul>
+  <div class="card card-wide">
+    <h2>Open Tasks ({len(snap['open_tasks'])}) <span class="muted" style="font-weight:400;text-transform:none">(click for details)</span></h2>
+    {task_html}
   </div>
   <div class="card">
-    <h2>Open Questions ({len(snap['open_questions'])})</h2>
-    <ul>{q_items}</ul>
+    <h2>Open Questions ({len(snap['open_questions'])}) <span class="muted" style="font-weight:400;text-transform:none">(click for details)</span></h2>
+    {q_html}
   </div>
   <div class="card">
     <h2>Processes &amp; Agents</h2>
@@ -243,6 +709,167 @@ def render_html(snap, auto_refresh=True):
     <ul>{lock_rows}</ul>
   </div>
 </div>
+<div id="smk-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-hidden="true">
+  <div class="modal">
+    <div class="modal-head">
+      <div><div id="smk-modal-title" class="modal-title"></div><div id="smk-modal-sub" class="muted" style="font-size:12px;margin-top:3px"></div></div>
+      <button id="smk-modal-close" class="modal-close" type="button" aria-label="Close">&times;</button>
+    </div>
+    <div id="smk-modal-body"></div>
+  </div>
+</div>
+<script id="smk-data" type="application/json">{embedded_data}</script>
+<script>
+(function() {{
+  const data = JSON.parse(document.getElementById('smk-data').textContent);
+  const modal = document.getElementById('smk-modal');
+  const titleEl = document.getElementById('smk-modal-title');
+  const subEl = document.getElementById('smk-modal-sub');
+  const bodyEl = document.getElementById('smk-modal-body');
+  const closeBtn = document.getElementById('smk-modal-close');
+  const badgeEl = document.getElementById('smk-refresh-badge');
+  const origBadge = badgeEl ? badgeEl.textContent : '';
+  let modalOpen = false;
+  let refreshTimer = null;
+
+  function esc(s) {{
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }}
+
+  function fmtDur(sec) {{
+    if (sec == null) return '—';
+    const neg = sec < 0;
+    const s = Math.round(Math.abs(sec));
+    let txt;
+    if (s < 60) txt = s + 's';
+    else {{
+      const d = Math.floor(s / 86400);
+      const h = Math.floor((s % 86400) / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const parts = [];
+      if (d) parts.push(d + 'd');
+      if (h) parts.push(h + 'h');
+      if (m || !parts.length) parts.push(m + 'm');
+      txt = parts.slice(0, 2).join(' ');
+    }}
+    return neg ? '-' + txt : txt;
+  }}
+
+  function startRefresh() {{
+    if (!data.auto_refresh || refreshTimer) return;
+    refreshTimer = setInterval(function() {{
+      if (!modalOpen) window.location.reload();
+    }}, (data.refresh_seconds || 5) * 1000);
+  }}
+
+  function closeModal() {{
+    modalOpen = false;
+    modal.classList.remove('open');
+    modal.setAttribute('aria-hidden', 'true');
+    if (badgeEl) badgeEl.textContent = origBadge;
+  }}
+
+  function openTask(id) {{
+    const t = (data.tasks || []).find(function(x) {{ return String(x.id) === String(id); }});
+    if (!t) return;
+    const state = t.state || 'idle';
+    const pct = Math.max(0, Math.min(100, Number(t.progress_pct || 0)));
+    const barCls = (t.overdue || state === 'failed') ? 'danger' : (state === 'blocked' ? 'warn' : ((state === 'done' || state === 'review') ? 'ok' : (state === 'in_progress' ? 'accent' : 'idle')));
+    const estTxt = t.est_seconds != null ? fmtDur(t.est_seconds) + (t.initial_est_seconds != null && t.initial_est_seconds !== t.est_seconds ? ' (initial ' + fmtDur(t.initial_est_seconds) + ')' : '') : 'no estimate';
+    const remTxt = t.overdue && t.remaining_seconds != null ? '<span class="overdue">Overdue +' + esc(fmtDur(Math.abs(t.remaining_seconds))) + '</span>' : esc(fmtDur(t.remaining_seconds));
+
+    titleEl.innerHTML = 'T' + esc(t.id) + ' · ' + esc(t.title) + ' <span class="pill pill-' + esc(state) + '">' + esc(state.replace('_', ' ').toUpperCase()) + '</span>';
+    subEl.textContent = 'Ledger status: ' + (t.ledger_status || 'open') + (t.updated_by ? ' · last updated by ' + t.updated_by : '');
+
+    let html = '<div class="meter"><div class="' + barCls + '" style="width:' + (pct > 0 ? pct : (state === 'in_progress' ? 2 : 0)) + '%"></div></div>';
+    html += '<div class="kv-grid" style="margin-top:8px">';
+    html += '<div class="kv-k">Progress</div><div><b>' + pct + '%</b> <span class="muted">(' + esc(t.progress_source || 'none') + ')</span></div>';
+    html += '<div class="kv-k">Estimate</div><div>' + esc(estTxt) + '</div>';
+    html += '<div class="kv-k">Elapsed</div><div>' + esc(fmtDur(t.elapsed_seconds || 0)) + '</div>';
+    html += '<div class="kv-k">Remaining</div><div>' + remTxt + '</div>';
+    html += '<div class="kv-k">Est. Completion</div><div><b>' + esc(t.eta_display || '—') + '</b>' + (t.eta_iso ? ' <span class="muted">(' + esc(t.eta_iso) + ')</span>' : '') + '</div>';
+    if (t.note) html += '<div class="kv-k">Progress Note</div><div>' + esc(t.note) + '</div>';
+    html += '</div>';
+
+    if (t.task) {{
+      html += '<div class="detail-section"><div class="detail-label">Task Description</div><div class="detail-body">' + esc(t.task) + '</div></div>';
+    }}
+    const extraFields = (t.fields || []).filter(function(f) {{ return f.key !== 'Task'; }});
+    if (extraFields.length) {{
+      html += '<div class="detail-section"><div class="detail-label">Ledger Fields</div><div class="kv-grid">';
+      extraFields.forEach(function(f) {{ html += '<div class="kv-k">' + esc(f.key) + '</div><div class="detail-body">' + esc(f.value) + '</div>'; }});
+      html += '</div></div>';
+    }}
+    if ((t.history || []).length) {{
+      html += '<div class="detail-section"><div class="detail-label">Estimate &amp; Status History (latest first)</div>';
+      html += '<table><tr><th>Time</th><th>By</th><th>State</th><th>%</th><th>Est</th><th>Rem</th><th>Note</th></tr>';
+      t.history.forEach(function(h) {{
+        html += '<tr><td>' + esc(h.time) + '</td><td>' + esc(h.actor) + '</td><td>' + esc(h.state) + '</td><td>' + (h.progress_pct != null ? esc(h.progress_pct) + '%' : '—') + '</td><td>' + esc(fmtDur(h.est_seconds)) + '</td><td>' + esc(fmtDur(h.remaining_seconds)) + '</td><td>' + esc(h.note) + '</td></tr>';
+      }});
+      html += '</table></div>';
+    }}
+    html += '<div class="detail-section"><div class="detail-label">Update Estimate (Master or Sub-Agent)</div>';
+    html += '<div class="cmd-box">python3 -I session-master-kit/master.py t-est ' + esc(t.id) + ' --state in_progress --pct 50 --remaining 30m --by agent-name --note "milestone"</div></div>';
+
+    bodyEl.innerHTML = html;
+    modalOpen = true;
+    modal.classList.add('open');
+    modal.setAttribute('aria-hidden', 'false');
+    if (badgeEl) badgeEl.textContent = origBadge + ' · refresh paused';
+  }}
+
+  function openQuestion(id) {{
+    const q = (data.questions || []).find(function(x) {{ return String(x.id) === String(id); }});
+    if (!q) return;
+    titleEl.innerHTML = 'Q' + esc(q.id) + ' · ' + esc(q.title) + ' <span class="pill pill-blocked">' + esc((q.status || 'open').toUpperCase()) + '</span>';
+    subEl.textContent = (q.asked ? 'Asked: ' + q.asked : '') + (q.board ? ' · Board: ' + q.board : '');
+
+    let html = '';
+    if (q.question) {{
+      html += '<div class="detail-section" style="margin-top:0;border-top:none;padding-top:0"><div class="detail-label">Question</div><div class="detail-body">' + esc(q.question) + '</div></div>';
+    }}
+    if (q.default) {{
+      html += '<div class="detail-section"><div class="detail-label">Default (bare "OK")</div><div class="detail-body"><b>' + esc(q.default) + '</b></div></div>';
+    }}
+    const extraFields = (q.fields || []).filter(function(f) {{ return f.key !== 'Question' && f.key !== 'Default (OK =)'; }});
+    if (extraFields.length) {{
+      html += '<div class="detail-section"><div class="detail-label">Details</div><div class="kv-grid">';
+      extraFields.forEach(function(f) {{ html += '<div class="kv-k">' + esc(f.key) + '</div><div class="detail-body">' + esc(f.value) + '</div>'; }});
+      html += '</div></div>';
+    }}
+    html += '<div class="detail-section"><div class="detail-label">Answer via CLI</div>';
+    html += '<div class="cmd-box">python3 -I session-master-kit/master.py q-answer ' + esc(q.id) + ' "answer text"</div></div>';
+
+    bodyEl.innerHTML = html;
+    modalOpen = true;
+    modal.classList.add('open');
+    modal.setAttribute('aria-hidden', 'false');
+    if (badgeEl) badgeEl.textContent = origBadge + ' · refresh paused';
+  }}
+
+  document.addEventListener('click', function(ev) {{
+    const card = ev.target.closest('.clickable[data-kind]');
+    if (card) {{
+      if (card.dataset.kind === 'task') openTask(card.dataset.id);
+      else if (card.dataset.kind === 'question') openQuestion(card.dataset.id);
+    }}
+  }});
+  document.addEventListener('keydown', function(ev) {{
+    if (ev.key === 'Escape' && modalOpen) {{ closeModal(); return; }}
+    if ((ev.key === 'Enter' || ev.key === ' ') && document.activeElement && document.activeElement.matches('.clickable[data-kind]')) {{
+      ev.preventDefault();
+      const card = document.activeElement;
+      if (card.dataset.kind === 'task') openTask(card.dataset.id);
+      else if (card.dataset.kind === 'question') openQuestion(card.dataset.id);
+    }}
+  }});
+  closeBtn.addEventListener('click', closeModal);
+  modal.addEventListener('click', function(ev) {{ if (ev.target === modal) closeModal(); }});
+  startRefresh();
+}})();
+</script>
 </body>
 </html>
 """
