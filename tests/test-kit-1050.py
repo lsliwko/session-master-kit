@@ -299,6 +299,8 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("smk_panel_order", dash_html.stdout)
 		self.assertIn("smk_hidden_panels", dash_html.stdout)
 		self.assertIn("smk-panels-btn", dash_html.stdout)
+		self.assertIn("smk-refresh-select", dash_html.stdout)
+		self.assertIn("smk_refresh_sec", dash_html.stdout)
 		self.assertIn("panel-close", dash_html.stdout)
 		self.assertIn('data-panel-id="chart-24h" draggable="true"', dash_html.stdout)
 

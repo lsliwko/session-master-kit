@@ -1115,7 +1115,7 @@ def render_html(snap, auto_refresh=True):
 </style>
 </head>
 <body>
-<h1><span>Session Master — {e(snap['project'])}</span><span class="hdr-right"><button type="button" id="smk-panels-btn" class="reset-btn" aria-expanded="false" aria-controls="smk-panels-menu">Panels ▾</button><div id="smk-panels-menu" class="panels-menu" role="menu"></div><button type="button" id="smk-reset-layout" class="reset-btn" title="Reset panel order and visibility to default">Reset layout</button><span id="smk-refresh-badge" class="badge">kit {e(snap['kit_version'])} · auto-refresh 5s · {e(snap['generated_at'])}</span></span></h1>
+<h1><span>Session Master — {e(snap['project'])}</span><span class="hdr-right"><select id="smk-refresh-select" class="chart-select" title="Dashboard auto-refresh interval" aria-label="Auto-refresh interval"><option value="0">Refresh: Off</option><option value="5">Refresh: 5s</option><option value="10">Refresh: 10s</option><option value="30">Refresh: 30s</option><option value="60">Refresh: 60s</option><option value="300">Refresh: 5m</option></select><button type="button" id="smk-panels-btn" class="reset-btn" aria-expanded="false" aria-controls="smk-panels-menu">Panels ▾</button><div id="smk-panels-menu" class="panels-menu" role="menu"></div><button type="button" id="smk-reset-layout" class="reset-btn" title="Reset panel order and visibility to default">Reset layout</button><span id="smk-refresh-badge" class="badge">kit {e(snap['kit_version'])} · auto-refresh 5s · {e(snap['generated_at'])}</span></span></h1>
 <div class="grid" id="smk-grid">
   <div class="card" data-panel-id="context" draggable="true">
     <h2>Context Window ({e(ctx['provider'] or 'n/a')} · {e(ctx['model'] or 'n/a')})</h2>
@@ -1195,7 +1195,9 @@ def render_html(snap, auto_refresh=True):
   const bodyEl = document.getElementById('smk-modal-body');
   const closeBtn = document.getElementById('smk-modal-close');
   const badgeEl = document.getElementById('smk-refresh-badge');
-  const origBadge = badgeEl ? badgeEl.textContent : '';
+  const refreshSel = document.getElementById('smk-refresh-select');
+  let origBadge = badgeEl ? badgeEl.textContent : '';
+  let refreshSeconds = data.auto_refresh ? (data.refresh_seconds || 5) : 0;
   let modalOpen = false;
   let panelsMenuOpen = false;
   let draggingCard = null;
@@ -1226,11 +1228,36 @@ def render_html(snap, auto_refresh=True):
     return neg ? '-' + txt : txt;
   }}
 
+  function formatRefreshLabel(sec) {{
+    if (!sec || sec <= 0) return 'auto-refresh off';
+    if (sec >= 60 && sec % 60 === 0) return 'auto-refresh ' + (sec / 60) + 'm';
+    return 'auto-refresh ' + sec + 's';
+  }}
+
+  function applyRefreshInterval(sec, persist) {{
+    const n = parseInt(sec, 10);
+    refreshSeconds = (!isNaN(n) && n >= 0) ? n : 5;
+    if (refreshTimer) {{ clearInterval(refreshTimer); refreshTimer = null; }}
+    if (refreshSel) refreshSel.value = String(refreshSeconds);
+    if (badgeEl) {{
+      origBadge = origBadge.replace(/auto-refresh [^·]+/, formatRefreshLabel(refreshSeconds) + ' ');
+      if (!modalOpen) badgeEl.textContent = origBadge;
+    }}
+    if (persist) writeCookie('smk_refresh_sec', String(refreshSeconds), 31536000);
+    if (data.auto_refresh && refreshSeconds > 0) {{
+      refreshTimer = setInterval(function() {{
+        if (!modalOpen && !draggingCard && !panelsMenuOpen) window.location.reload();
+      }}, refreshSeconds * 1000);
+    }}
+  }}
+
   function startRefresh() {{
-    if (!data.auto_refresh || refreshTimer) return;
-    refreshTimer = setInterval(function() {{
-      if (!modalOpen && !draggingCard && !panelsMenuOpen) window.location.reload();
-    }}, (data.refresh_seconds || 5) * 1000);
+    const saved = readCookie('smk_refresh_sec');
+    if (saved !== '' && !isNaN(parseInt(saved, 10))) {{
+      applyRefreshInterval(parseInt(saved, 10), false);
+    }} else {{
+      applyRefreshInterval(refreshSeconds, false);
+    }}
   }}
 
   function closeModal() {{
@@ -1557,6 +1584,11 @@ def render_html(snap, auto_refresh=True):
       writeCookie(COOKIE_NAME, '', 0);
       writeCookie(HIDDEN_COOKIE, '', 0);
       window.location.reload();
+    }});
+  }}
+  if (refreshSel) {{
+    refreshSel.addEventListener('change', function() {{
+      applyRefreshInterval(refreshSel.value, true);
     }});
   }}
   startRefresh();
