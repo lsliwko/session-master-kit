@@ -1062,30 +1062,38 @@ def render_html(snap, auto_refresh=True):
   .chart-tab.active {{ background:#16304d; color:var(--accent); border-color:#2b5a8a; }}
   .chart-legend {{ display:flex; flex-wrap:wrap; gap:12px; margin-top:6px; font-size:11px; align-items:center; }}
   .chart-legend i {{ display:inline-block; width:9px; height:9px; border-radius:2px; margin-right:4px; vertical-align:middle; }}
+  .card[draggable="true"] > h2, .card[draggable="true"] .chart-head h2 {{ cursor:grab; user-select:none; }}
+  .card[draggable="true"] > h2::before, .card[draggable="true"] .chart-head h2::before {{ content:"⋮⋮ "; color:#484f58; font-weight:700; letter-spacing:-1px; margin-right:2px; }}
+  .card[draggable="true"]:hover > h2::before, .card[draggable="true"]:hover .chart-head h2::before {{ color:var(--muted); }}
+  .card.dragging {{ opacity:.42; cursor:grabbing; }}
+  .card.drag-over {{ border:1px dashed var(--accent); box-shadow:0 0 0 2px rgba(88,166,255,.18); }}
+  .hdr-right {{ display:inline-flex; align-items:center; gap:8px; }}
+  .reset-btn {{ background:#222736; color:var(--muted); border:1px solid var(--border); border-radius:4px; padding:2px 7px; font-size:11px; cursor:pointer; }}
+  .reset-btn:hover {{ color:var(--fg); border-color:var(--accent); }}
 </style>
 </head>
 <body>
-<h1><span>Session Master — {e(snap['project'])}</span><span id="smk-refresh-badge" class="badge">kit {e(snap['kit_version'])} · auto-refresh 5s · {e(snap['generated_at'])}</span></h1>
-<div class="grid">
-  <div class="card">
+<h1><span>Session Master — {e(snap['project'])}</span><span class="hdr-right"><button type="button" id="smk-reset-layout" class="reset-btn" title="Reset panel order to default">Reset layout</button><span id="smk-refresh-badge" class="badge">kit {e(snap['kit_version'])} · auto-refresh 5s · {e(snap['generated_at'])}</span></span></h1>
+<div class="grid" id="smk-grid">
+  <div class="card" data-panel-id="context" draggable="true">
     <h2>Context Window ({e(ctx['provider'] or 'n/a')} · {e(ctx['model'] or 'n/a')})</h2>
     <div class="kpi">{_fmt_k(ctx['last_tokens'])} <span class="muted" style="font-size:12px">/ {_fmt_k(ctx['hard'])} hard</span></div>
     <div class="meter"><div class="{bar_cls}" style="width:{pct}%"></div></div>
     <div class="muted">Soft {_fmt_k(ctx['soft'])} · Hard {_fmt_k(ctx['hard'])} · Master: {e(m['name'])} ({'ALIVE' if m['alive'] else 'idle'})</div>
     {subctx_html}
   </div>
-  <div class="card">
+  <div class="card" data-panel-id="efficiency" draggable="true">
     <h2>Efficiency &amp; Spend</h2>
     <div class="kpi">${tot['est_usd']:.2f} <span class="muted" style="font-size:12px">est. USD</span></div>
     <div>Cache hit: <b>{tot['cache_hit_pct']}%</b> ({_fmt_k(tot['cache_read'])} / {_fmt_k(tot['total_in'])})</div>
     <div class="muted">Fresh: {_fmt_k(tot['fresh'])} · Re-reads: {tot['rereads']} · Transcripts: {tot['transcripts']}</div>
     {f"<div class='muted' style='margin-top:4px;color:var(--warn)'>Cold-cache spikes: <b>{tot.get('cold_cache_spikes', 0)}</b> ({_fmt_k(tot.get('cold_cache_tokens', 0))} fresh)</div>" if tot.get('cold_cache_spikes') else ""}
   </div>
-  <div class="card">
+  <div class="card" data-panel-id="providers" draggable="true">
     <h2>By Provider</h2>
     <table><tr><th>Provider</th><th>Rows</th><th>Fresh</th><th>Total In</th><th>Est USD</th></tr>{prov_rows}</table>
   </div>
-  <div class="card card-wide">
+  <div class="card card-wide" data-panel-id="chart-24h" draggable="true">
     <div class="chart-head">
       <h2 style="margin:0">Token Usage (Last 24h)</h2>
       <div class="chart-tabs">
@@ -1095,32 +1103,32 @@ def render_html(snap, auto_refresh=True):
     </div>
     {chart_24h_html}
   </div>
-  <div class="card">
+  <div class="card" data-panel-id="task-groups" draggable="true">
     <h2>Daily / Weekly Tokens by Task Group</h2>
     <table><tr><th>Task Group</th><th>Open/Done</th><th>Daily (24h)</th><th>Weekly (7d)</th></tr>{tg_rows}</table>
     <div class="muted" style="margin-top:6px">Window fresh: Daily {_fmt_k(w_day.get('fresh', 0))} (${w_day.get('est_usd', 0.0):.2f}) · Weekly {_fmt_k(w_week.get('fresh', 0))} (${w_week.get('est_usd', 0.0):.2f})</div>
   </div>
-  <div class="card">
+  <div class="card" data-panel-id="agents" draggable="true">
     <h2>Daily / Weekly Tokens by Agent</h2>
     <table><tr><th>Agent / Kind</th><th>Model</th><th>Daily (24h)</th><th>Weekly (7d)</th></tr>{agent_rows}</table>
   </div>
-  <div class="card">
+  <div class="card" data-panel-id="activities" draggable="true">
     <h2>Top Activities (Cost Weight)</h2>
     {act_rows}
   </div>
-  <div class="card card-wide">
+  <div class="card card-wide" data-panel-id="tasks" draggable="true">
     <h2>Open Tasks ({len(snap['open_tasks'])}) <span class="muted" style="font-weight:400;text-transform:none">(click for details)</span></h2>
     {task_html}
   </div>
-  <div class="card">
+  <div class="card" data-panel-id="questions" draggable="true">
     <h2>Open Questions ({len(snap['open_questions'])}) <span class="muted" style="font-weight:400;text-transform:none">(click for details)</span></h2>
     {q_html}
   </div>
-  <div class="card">
+  <div class="card" data-panel-id="procs" draggable="true">
     <h2>Processes &amp; Agents</h2>
     <table><tr><th>Kind</th><th>Name</th><th>State</th><th>What</th></tr>{proc_rows}</table>
   </div>
-  <div class="card">
+  <div class="card" data-panel-id="locks" draggable="true">
     <h2>Advisory File Locks</h2>
     <ul>{lock_rows}</ul>
   </div>
@@ -1146,6 +1154,7 @@ def render_html(snap, auto_refresh=True):
   const badgeEl = document.getElementById('smk-refresh-badge');
   const origBadge = badgeEl ? badgeEl.textContent : '';
   let modalOpen = false;
+  let draggingCard = null;
   let refreshTimer = null;
 
   function esc(s) {{
@@ -1176,7 +1185,7 @@ def render_html(snap, auto_refresh=True):
   function startRefresh() {{
     if (!data.auto_refresh || refreshTimer) return;
     refreshTimer = setInterval(function() {{
-      if (!modalOpen) window.location.reload();
+      if (!modalOpen && !draggingCard) window.location.reload();
     }}, (data.refresh_seconds || 5) * 1000);
   }}
 
@@ -1304,6 +1313,86 @@ def render_html(snap, auto_refresh=True):
     const savedMode = sessionStorage.getItem('smk_chart_mode');
     if (savedMode) setChartMode(savedMode);
   }} catch (e) {{}}
+
+  // Drag-and-drop panel reordering persisted in cookie `smk_panel_order`
+  const COOKIE_NAME = 'smk_panel_order';
+  const grid = document.getElementById('smk-grid');
+  function readCookie(name) {{
+    const m = document.cookie.match(new RegExp('(?:^|; )' + name.replace(/[.$?*|{{}}()[\]\\/+^]/g, '\\$&') + '=([^;]*)'));
+    return m ? decodeURIComponent(m[1]) : '';
+  }}
+  function writeCookie(name, val, maxAgeSec) {{
+    document.cookie = name + '=' + encodeURIComponent(val) + '; path=/; max-age=' + maxAgeSec + '; SameSite=Lax';
+  }}
+  function savePanelOrder() {{
+    if (!grid) return;
+    const ids = Array.from(grid.querySelectorAll(':scope > .card[data-panel-id]')).map(function(el) {{ return el.dataset.panelId; }});
+    writeCookie(COOKIE_NAME, ids.join(','), 31536000);
+  }}
+  function restorePanelOrder() {{
+    if (!grid) return;
+    const raw = readCookie(COOKIE_NAME);
+    if (!raw) return;
+    const order = raw.split(',').filter(Boolean);
+    const byId = {{}};
+    Array.from(grid.querySelectorAll(':scope > .card[data-panel-id]')).forEach(function(el) {{
+      byId[el.dataset.panelId] = el;
+    }});
+    order.forEach(function(id) {{
+      if (byId[id]) grid.appendChild(byId[id]);
+    }});
+  }}
+  if (grid) {{
+    restorePanelOrder();
+    grid.addEventListener('dragstart', function(ev) {{
+      const card = ev.target.closest(':scope > .card[data-panel-id]');
+      if (!card) return;
+      draggingCard = card;
+      card.classList.add('dragging');
+      if (ev.dataTransfer) {{
+        ev.dataTransfer.effectAllowed = 'move';
+        ev.dataTransfer.setData('text/plain', card.dataset.panelId || '');
+      }}
+    }});
+    grid.addEventListener('dragover', function(ev) {{
+      if (!draggingCard) return;
+      const target = ev.target.closest(':scope > .card[data-panel-id]');
+      if (!target || target === draggingCard) return;
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+      grid.querySelectorAll(':scope > .card.drag-over').forEach(function(el) {{
+        if (el !== target) el.classList.remove('drag-over');
+      }});
+      target.classList.add('drag-over');
+    }});
+    grid.addEventListener('dragleave', function(ev) {{
+      const target = ev.target.closest(':scope > .card[data-panel-id]');
+      if (target && !target.contains(ev.relatedTarget)) target.classList.remove('drag-over');
+    }});
+    grid.addEventListener('drop', function(ev) {{
+      if (!draggingCard) return;
+      const target = ev.target.closest(':scope > .card[data-panel-id]');
+      if (!target || target === draggingCard) return;
+      ev.preventDefault();
+      target.classList.remove('drag-over');
+      const rect = target.getBoundingClientRect();
+      const after = (ev.clientY - rect.top) > rect.height * 0.5 || (ev.clientX - rect.left) > rect.width * 0.65;
+      grid.insertBefore(draggingCard, after ? target.nextSibling : target);
+      savePanelOrder();
+    }});
+    grid.addEventListener('dragend', function() {{
+      if (draggingCard) draggingCard.classList.remove('dragging');
+      grid.querySelectorAll(':scope > .card.drag-over').forEach(function(el) {{ el.classList.remove('drag-over'); }});
+      draggingCard = null;
+    }});
+  }}
+  const resetBtn = document.getElementById('smk-reset-layout');
+  if (resetBtn) {{
+    resetBtn.addEventListener('click', function() {{
+      writeCookie(COOKIE_NAME, '', 0);
+      window.location.reload();
+    }});
+  }}
   startRefresh();
 }})();
 </script>

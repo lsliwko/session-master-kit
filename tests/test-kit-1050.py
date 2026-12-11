@@ -290,6 +290,8 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertGreater(sum(b["input"] + b["output"] for b in snap["hourly_tokens_24h"]), 0)
 		self.assertIn("Token Usage (Last 24h)", dash_html.stdout)
 		self.assertIn("smk-chart-fresh", dash_html.stdout)
+		self.assertIn("smk_panel_order", dash_html.stdout)
+		self.assertIn('data-panel-id="chart-24h" draggable="true"', dash_html.stdout)
 
 	def test_t_done_auto_size(self):
 		subprocess.run(["git", "-C", self.proj, "init", "-q"], check=True)
