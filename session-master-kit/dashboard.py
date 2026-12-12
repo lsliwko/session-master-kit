@@ -259,28 +259,25 @@ def _read_general_settings(master_provider=None, extra_activities=None):
 	quota_warnings = []
 	catalog = []
 	local_provs = set(getattr(P, "LOCAL_PROVIDERS", ("ollama",)))
-	ollama_installed = P.detect_ollama_models() if hasattr(P, "detect_ollama_models") else []
+	ollama_status, ollama_installed = P.probe_ollama_models() if hasattr(P, "probe_ollama_models") else ("unavailable", [])
 	for pid in P.PROVIDERS:
 		tiers = cfg_tiers.get(pid) if isinstance(cfg_tiers.get(pid), dict) else P.DEFAULT_MODEL_TIERS.get(pid, {})
-		models = list(dict.fromkeys(str(v).strip() for v in tiers.values() if str(v or "").strip()))
 		is_local = pid in local_provs
 		installed_models = []
 		if is_local:
 			installed_models = list(ollama_installed)
-			for im in installed_models:
-				if not any(P.ollama_model_installed(im, [x]) for x in models):
-					models.append(im)
-			models_detail = [
-				{"name": m, "available": bool(P.ollama_model_installed(m, installed_models))}
-				for m in models
-			]
-			# Show available local models first, then unavailable (grayed out)
-			models_detail.sort(key=lambda md: (0 if md["available"] else 1))
-			models = [md["name"] for md in models_detail]
-			avail_models = [md["name"] for md in models_detail if md["available"]]
+			models = installed_models
+			model_discovery = ollama_status
+		elif pid == "gpt":
+			visible = PQ.probe_codex_models() if hasattr(PQ, "probe_codex_models") else None
+			models = visible if isinstance(visible, list) else []
+			model_discovery = "available" if models else ("empty" if visible == [] else "unavailable")
 		else:
-			models_detail = [{"name": m, "available": True} for m in models]
-			avail_models = list(models)
+			# Configured tiers are suggestions, not proof that this account can use a model.
+			models = []
+			model_discovery = "unsupported"
+		models_detail = [{"name": m, "available": True} for m in models]
+		avail_models = list(models)
 		q = quotas.get(pid) or {
 			"provider": pid, "remaining_pct": None, "status": "unknown", "window": "",
 			"resets_at": "", "source": "none", "detail": "", "used_24h_tokens": 0, "used_7d_tokens": 0,
@@ -296,7 +293,7 @@ def _read_general_settings(master_provider=None, extra_activities=None):
 				quota_warnings.append(f"Low quota: {lbl} ({pct_s}{win_s} left)")
 		if pid in effective and is_local and not avail_models:
 			lbl = _PROVIDER_LABELS.get(pid, pid)
-			quota_warnings.append(f"No local models installed for {lbl}")
+			quota_warnings.append(f"No local models installed for {lbl}" if model_discovery == "empty" else f"Model probe unavailable for {lbl}")
 		prule = merged_rules.get(pid) or {}
 		catalog.append({
 			"id": pid,
@@ -305,6 +302,8 @@ def _read_general_settings(master_provider=None, extra_activities=None):
 			"models": models,
 			"models_detail": models_detail,
 			"available_models": avail_models,
+			"model_discovery": model_discovery,
+			"configured_models": [] if is_local else list(dict.fromkeys(str(v).strip() for v in tiers.values() if str(v or "").strip())),
 			"installed_models": installed_models,
 			"is_local": is_local,
 			"detected": _detect_provider_available(pid),
@@ -1721,20 +1720,25 @@ def _render_token_chart_24h(buckets_by_prov, e, chart_id="chart", range_label="l
 		tot_req = sum(b.get("requests") or 0 for b in buckets)
 		lbl = _PROV_LABELS.get(p, p.capitalize())
 		opts.append(f"<option value='{e(p)}'>{e(lbl)}{f' ({tot_req})' if p != 'all' and tot_req else ''}</option>")
+		# Prepare HTML outside f-string expressions for Python 3.8 through 3.11.
+		creation_legend = f'<span><i style="background:#a371f7"></i>Cache create <b>{_fmt_k(tot_cc)}</b></span>' if tot_cc else ""
 		legend = (
 			"<div class='chart-legend'>"
 			f"<span><i style='background:#58a6ff'></i>Input <b>{_fmt_k(tot_in)}</b></span>"
 			f"<span><i style='background:#3fb950'></i>Output <b>{_fmt_k(tot_out)}</b></span>"
-			f"{f'<span><i style=\"background:#a371f7\"></i>Cache create <b>{_fmt_k(tot_cc)}</b></span>' if tot_cc else ''}"
+			f"{creation_legend}"
 			f"<span><i style='background:#d29922'></i>Cache read <b>{_fmt_k(tot_cr)}</b></span>"
 			f"<span class='muted'>{tot_req:,} reqs</span>"
 			"</div>"
 		)
 		disp = "" if p == "all" else " style='display:none'"
+		id_prefix = "smk-chart" if chart_id == "chart" else f"smk-chart-{e(chart_id)}"
+		fresh_id = f' id="{id_prefix}-fresh"' if p == "all" else ""
+		all_id = f' id="{id_prefix}-all"' if p == "all" else ""
 		views.append(
 			f"<div class='chart-prov-view' data-chart-prov='{e(p)}'{disp}>"
-			f"<div class='chart-mode-fresh'{f' id=\"smk-chart-fresh\"' if p == 'all' and chart_id == 'chart' else (f' id=\"smk-chart-{e(chart_id)}-fresh\"' if p == 'all' else '')}>{_build_svg(buckets, False)}</div>"
-			f"<div class='chart-mode-all'{f' id=\"smk-chart-all\"' if p == 'all' and chart_id == 'chart' else (f' id=\"smk-chart-{e(chart_id)}-all\"' if p == 'all' else '')} style='display:none'>{_build_svg(buckets, True)}</div>"
+			f"<div class='chart-mode-fresh'{fresh_id}>{_build_svg(buckets, False)}</div>"
+			f"<div class='chart-mode-all'{all_id} style='display:none'>{_build_svg(buckets, True)}</div>"
 			f"{legend}"
 			f"</div>"
 		)
@@ -2263,6 +2267,29 @@ def _load_favicon():
 	return _FAVICON_SVG.encode("utf-8"), "image/svg+xml; charset=utf-8", _FAVICON_DATA_URI
 
 
+def _render_provider_model_availability(pc, e=html.escape):
+	"""Render only provider models with an explicit availability signal."""
+	m_details = pc.get("models_detail") or []
+	m_spans = []
+	for md in m_details:
+		m_name = str(md.get("name") or "")
+		if not m_name:
+			continue
+		if md.get("available") is True:
+			m_spans.append(f"<span class='gs-model-tag'>{e(m_name)}</span>")
+	if m_spans:
+		return " · ".join(m_spans)
+	if pc.get("is_local") and pc.get("model_discovery") == "empty":
+		return "<span class='muted'>No models installed</span>"
+	if pc.get("is_local") and pc.get("model_discovery") == "unavailable":
+		return "<span class='muted'>Ollama model probe unavailable</span>"
+	if pc.get("id") == "gpt":
+		if pc.get("model_discovery") == "empty":
+			return "<span class='muted'>No models listed by Codex</span>"
+		return "<span class='muted'>Codex model probe unavailable</span>"
+	return "<span class='muted'>Model availability not verified by this kit</span>"
+
+
 def render_html(snap, auto_refresh=True):
 	e = html.escape
 	_fav_raw, fav_mime, fav_uri = _load_favicon()
@@ -2304,10 +2331,11 @@ def render_html(snap, auto_refresh=True):
 			sc_span = e(_fmt_dur(sc.get("duration_s")))
 			sc_meta = " · ".join(x for x in (sc.get("provider"), sc.get("model")) if x)
 			peak_note = f" (peak {_fmt_k(sc_peak)})" if sc_peak > sc_last else ""
+			sc_meta_html = f' <span class="muted">{e(sc_meta)}</span>' if sc_meta else ""
 			sub_rows.append(
 				f"<div class='subctx-row' data-state='{e(sc_st)}'>"
 				f"<div class='subctx-head'><span><b>{e(sc.get('name') or 'agent')}</b>"
-				f"{' <span class=\"muted\">' + e(sc_meta) + '</span>' if sc_meta else ''}</span>"
+				f"{sc_meta_html}</span>"
 				f"<span><span class='muted'>{_fmt_k(sc_last)} / {_fmt_k(sc_cap)}{peak_note}</span> "
 				f"<span class='pill pill-{sc_pill}'>{e(sc_st)}</span></span></div>"
 				f"<div class='muted' title='{e(timing_title)}'>Started {sc_started} · Session span {sc_span}</div>"
@@ -2427,20 +2455,7 @@ def render_html(snap, auto_refresh=True):
 			if rule_parts else
 			f"<span class='gs-prov-rules muted' data-gs-rules-prov='{e(pc['id'])}' style='display:none'></span>"
 		)
-		m_details = pc.get("models_detail") or [{"name": m_n, "available": True} for m_n in (pc.get("models") or [])]
-		m_spans = []
-		for md in m_details:
-			m_name = str(md.get("name") or "")
-			if not m_name:
-				continue
-			if md.get("available", True):
-				m_spans.append(f"<span class='gs-model-tag'>{e(m_name)}</span>")
-			else:
-				m_spans.append(
-					f"<span class='gs-model-tag unavail' title='Not installed locally (run: ollama pull {e(m_name)}) — will not be used'>"
-					f"{e(m_name)}</span>"
-				)
-		models_html = " · ".join(m_spans) if m_spans else "<span class='muted'>none</span>"
+		models_html = _render_provider_model_availability(pc, e)
 		quota_bar_html = (
 			f"<div class='gs-quota-meter'><div class='meter'><div class='{bar_cls_q}' style='width:{bar_w}%'></div></div>"
 			f"<div class='gs-quota-meta muted'>{' · '.join(q_meta)}</div></div>"
@@ -3356,7 +3371,7 @@ def render_html(snap, auto_refresh=True):
         tags.push('local');
       }}
       const noLocal = pc.is_local && !(pc.installed_models || []).length;
-      if (noLocal) tags.push('no local models');
+      if (noLocal) tags.push(pc.model_discovery === 'empty' ? 'no local models' : 'model probe unavailable');
       const suffix = tags.length ? (' [' + tags.join(', ') + ']') : '';
       html += '<option value="' + esc(pc.id) + '"' + (noLocal ? ' disabled' : '') + '>' + esc((pc.label || pc.id) + suffix) + '</option>';
     }});
@@ -3385,19 +3400,18 @@ def render_html(snap, auto_refresh=True):
       const prev = modelSel.value;
       let mhtml = '<option value="">(auto / provider default)</option>';
       function renderModelOpt(md, provId) {{
-        const avail = md.available !== false;
+        if (md.available !== true) return '';
         const pAttr = provId ? (' data-prov="' + esc(provId) + '"') : '';
-        return '<option value="' + esc(md.name) + '"' + pAttr + (avail ? '' : ' disabled') + '>'
-          + esc(md.name + (avail ? '' : ' (not installed)')) + '</option>';
+        return '<option value="' + esc(md.name) + '"' + pAttr + '>' + esc(md.name) + '</option>';
       }}
       if (selectedProv) {{
         const pc = gsCatalog.find(function(x) {{ return x.id === selectedProv; }});
-        const details = (pc && pc.models_detail) || ((pc && pc.models) || []).map(function(m) {{ return {{ name: m, available: true }}; }});
+        const details = (pc && pc.models_detail) || [];
         details.forEach(function(md) {{ mhtml += renderModelOpt(md, ''); }});
       }} else {{
         const shown = gsCatalog.filter(function(pc) {{ return pc.enabled || pc.detected; }});
         (shown.length ? shown : gsCatalog).forEach(function(pc) {{
-          const details = pc.models_detail || (pc.models || []).map(function(m) {{ return {{ name: m, available: true }}; }});
+          const details = pc.models_detail || [];
           if (!details.length) return;
           const pq = pc.quota || {{}};
           let grpTag = '';
@@ -4942,8 +4956,10 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 		return False, {"error": "model override exceeds 80 chars"}
 	if clean_model and not clean_prov:
 		clean_prov = _infer_provider_from_model(clean_model)
-	if clean_prov in getattr(P, "LOCAL_PROVIDERS", ("ollama",)) and hasattr(P, "detect_ollama_models"):
-		installed_local = P.detect_ollama_models()
+	if clean_prov in getattr(P, "LOCAL_PROVIDERS", ("ollama",)):
+		discovery, installed_local = P.probe_ollama_models()
+		if discovery == "unavailable":
+			return False, {"error": f"model probe unavailable for {clean_prov}"}
 		if clean_model:
 			if not P.ollama_model_installed(clean_model, installed_local):
 				return False, {"error": f"local model '{clean_model}' is not installed in {clean_prov}"}

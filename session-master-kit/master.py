@@ -2624,7 +2624,7 @@ def tooling_main(cmd, args):
 		else:
 			reason, note = _opt(args, "--reason"), _opt(args, "--note")	# 10.2.0
 			if args:
-				sys.exit(f"usage: master.py {cmd} N [--reason {'|'.join(_submod("ledger").REWORK_REASONS)}] [--note TEXT]")
+				sys.exit(f"usage: master.py {cmd} N [--reason {'|'.join(_submod('ledger').REWORK_REASONS)}] [--note TEXT]")
 			item_reopen(k, n, check_choice(reason, _submod("ledger").REWORK_REASONS, "--reason") if k == "t" else reason, note)
 	elif cmd in ("t-set", "t-redo", "t-spend", "t-wait", "t-link", "t-size", "t-check", "q-cost", "q-rule"):	# 10.2.0
 		ledger_field_cmd(cmd, args)

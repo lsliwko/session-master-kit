@@ -1763,8 +1763,8 @@ class TestV1050Enhancements(unittest.TestCase):
 			except Exception:
 				srv.kill()
 
-	def test_local_ollama_unavailable_models_grayed_out_and_blocked(self):
-		"""Unavailable local Ollama models are grayed out in merged General Settings, excluded from hook, and blocked on t-add."""
+	def test_local_ollama_unavailable_models_hidden_and_blocked(self):
+		"""Unavailable local Ollama models are hidden in Providers Settings, excluded from hook, and blocked on t-add."""
 		import socket, urllib.request, urllib.error
 		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
 		self.assertEqual(self.run_kit("master.py", "claim", "master-loc").returncode, 0)
@@ -1810,18 +1810,19 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertEqual(oll["available_models"], ["qwen2.5-coder:7b"])
 			by_name = {m["name"]: m["available"] for m in oll["models_detail"]}
 			self.assertTrue(by_name["qwen2.5-coder:7b"])
-			self.assertFalse(by_name["qwen2.5-coder:32b"])
-			self.assertFalse(by_name["qwen2.5-coder:14b"])
+			self.assertNotIn("qwen2.5-coder:32b", by_name)
+			self.assertNotIn("qwen2.5-coder:14b", by_name)
 
-			# Merged Providers Settings renders unavailable local models with .unavail class and embeds Usage by Provider
+			# Merged Providers Settings lists only installed models and embeds Usage by Provider
 			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
 				page = resp.read().decode("utf-8")
 			self.assertIn("Providers Settings", page)
 			self.assertNotIn('data-panel-id="used-quotas"', page)
 			self.assertNotIn('data-panel-id="providers"', page)
 			self.assertIn("gs-by-prov-table", page)
-			self.assertIn("gs-model-tag unavail", page)
-			self.assertIn("qwen2.5-coder:32b", page)
+			self.assertIn("gs-model-tag'>qwen2.5-coder:7b</span>", page)
+			self.assertNotIn("gs-model-tag'>qwen2.5-coder:32b", page)
+			self.assertNotIn("gs-model-tag unavail", page)
 
 			# Hook advertises ONLY installed qwen2.5-coder:7b, never 32b/14b
 			hook_in = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "s-loc"})

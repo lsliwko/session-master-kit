@@ -308,8 +308,38 @@ def _format_window_minutes(win_mins):
 	return f"{wm}m"
 
 
-def _request_codex_rate_limits(codex_bin, timeout=10):
-	"""Read live account limits through Codex app-server without handling auth tokens."""
+def _codex_visible_models(send, receive, timeout):
+	"""Return the complete picker list, or None on a failed or incomplete read."""
+	deadline = time.monotonic() + min(timeout, 2.0)
+	params = {"includeHidden": False, "limit": 100, "modelProvider": "openai"}
+	models = []
+	for request_id in range(3, 13):
+		send({"jsonrpc": "2.0", "id": request_id, "method": "model/list", "params": dict(params)})
+		message = receive(request_id, deadline)
+		page = message.get("result") if isinstance(message, dict) else None
+		if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+			return None
+		for entry in page["data"]:
+			if not isinstance(entry, dict):
+				return None
+			if entry.get("hidden", False) is not False:
+				continue
+			name = entry.get("model") or entry.get("id")
+			if not isinstance(name, str) or not name.strip():
+				return None
+			if name.strip() not in models:
+				models.append(name.strip())
+		cursor = page.get("nextCursor")
+		if cursor is None:
+			return models
+		if not isinstance(cursor, str) or not cursor or cursor == params.get("cursor"):
+			return None
+		params["cursor"] = cursor
+	return None
+
+
+def _with_codex_app_server(codex_bin, request, timeout):
+	"""Run one metadata request through Codex app-server without handling auth tokens."""
 	proc = None
 	lines = queue.Queue()
 	try:
@@ -330,8 +360,9 @@ def _request_codex_rate_limits(codex_bin, timeout=10):
 			proc.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
 			proc.stdin.flush()
 
-		def _receive(request_id):
-			deadline = time.monotonic() + timeout
+		def _receive(request_id, deadline=None):
+			if deadline is None:
+				deadline = time.monotonic() + timeout
 			while time.monotonic() < deadline:
 				try:
 					line = lines.get(timeout=max(0.01, deadline - time.monotonic()))
@@ -343,7 +374,7 @@ def _request_codex_rate_limits(codex_bin, timeout=10):
 					message = json.loads(line)
 				except (TypeError, ValueError):
 					continue
-				if message.get("id") == request_id:
+				if isinstance(message, dict) and message.get("id") == request_id:
 					return message if "error" not in message else None
 			return None
 
@@ -354,9 +385,7 @@ def _request_codex_rate_limits(codex_bin, timeout=10):
 		if _receive(1) is None:
 			return None
 		_send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
-		_send({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}})
-		response = _receive(2)
-		return response.get("result") if isinstance(response, dict) and isinstance(response.get("result"), dict) else None
+		return request(_send, _receive, timeout)
 	except Exception:
 		return None
 	finally:
@@ -376,6 +405,33 @@ def _request_codex_rate_limits(codex_bin, timeout=10):
 						proc.kill()
 					except Exception:
 						pass
+
+
+_CODEX_MODELS_CACHE = None
+
+
+def probe_codex_models():
+	"""Dashboard-only metadata probe. Keep quota-only checks independent."""
+	global _CODEX_MODELS_CACHE
+	codex_bin = shutil.which("codex")
+	if not codex_bin:
+		return None
+	key = (codex_bin, os.environ.get("CODEX_HOME"))
+	if _CODEX_MODELS_CACHE is not None:
+		saved_key, expires, models = _CODEX_MODELS_CACHE
+		if saved_key == key and time.monotonic() < expires:
+			return models
+	models = _with_codex_app_server(codex_bin, _codex_visible_models, 2.0)
+	_CODEX_MODELS_CACHE = (key, time.monotonic() + (60 if models is not None else 15), models)
+	return models
+
+
+def _request_codex_rate_limits(codex_bin, timeout=10):
+	def _read(send, receive, _timeout):
+		send({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}})
+		response = receive(2)
+		return response.get("result") if isinstance(response, dict) and isinstance(response.get("result"), dict) else None
+	return _with_codex_app_server(codex_bin, _read, timeout)
 
 
 def _parse_codex_rate_limits_response(response, now=None):

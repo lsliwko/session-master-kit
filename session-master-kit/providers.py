@@ -147,6 +147,12 @@ def detect_ollama_models(timeout=0.5):
 
 	Honors SESSION_MASTER_OLLAMA_MODELS (comma-separated, empty string = none) for deterministic tests.
 	"""
+	status, models = probe_ollama_models(timeout=timeout)
+	return models
+
+
+def probe_ollama_models(timeout=0.5):
+	"""Return (status, models): available, empty, or unavailable for the local Ollama metadata endpoint."""
 	env_override = os.environ.get("SESSION_MASTER_OLLAMA_MODELS")
 	if env_override is not None:
 		out = []
@@ -154,31 +160,35 @@ def detect_ollama_models(timeout=0.5):
 			s = part.strip()
 			if s and s not in out:
 				out.append(s)
-		return out
+		return ("available" if out else "empty"), out
 	host = (os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434").strip()
 	if not host.startswith(("http://", "https://")):
 		host = "http://" + host
 	url = host.rstrip("/") + "/api/tags"
 	try:
 		import urllib.request
+		timeout = max(0.05, min(float(timeout), 2.0))
 		req = urllib.request.Request(url, method="GET")
 		with urllib.request.urlopen(req, timeout=timeout) as resp:
 			if resp.status != 200:
-				return []
+				return "unavailable", []
 			data = json.loads(resp.read().decode("utf-8", errors="replace"))
 		models = data.get("models") if isinstance(data, dict) else None
 		if not isinstance(models, list):
-			return []
+			return "unavailable", []
 		out = []
 		for item in models:
 			if not isinstance(item, dict):
-				continue
-			nm = str(item.get("name") or item.get("model") or "").strip()
-			if nm and nm not in out:
+				return "unavailable", []
+			nm = item.get("name") or item.get("model")
+			if not isinstance(nm, str) or not nm.strip():
+				return "unavailable", []
+			nm = nm.strip()
+			if nm not in out:
 				out.append(nm)
-		return out
+		return ("available" if out else "empty"), out
 	except Exception:
-		return []
+		return "unavailable", []
 
 DEFAULT_MODEL_TIERS = {
 	"claude": {"top": "opus", "mid": "sonnet", "light": "haiku", "deep": "fable"},
