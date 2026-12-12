@@ -236,6 +236,15 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("openTask(", body)
 		self.assertIn("openQuestion(", body)
 
+	def test_model_quality_parallel_appends(self):
+		env = dict(self.env, SESSION_MASTER_PROJECT_DIR=self.proj)
+		cmd = [sys.executable, "-I", os.path.join(self.kit, "model_quality.py"), "record"]
+		writers = [subprocess.Popen(cmd + [str(i), "--models", "gpt:fixture", "--quality", "4"],
+		                            cwd=self.proj, env=env, stdout=subprocess.DEVNULL) for i in range(6)]
+		self.assertEqual([writer.wait(timeout=30) for writer in writers], [0] * 6)
+		with open(os.path.join(self.proj, "docs", "model-quality.jsonl"), encoding="utf-8") as records:
+			self.assertEqual(sorted(json.loads(line)["task_id"] for line in records), list("012345"))
+
 	def test_dashboard_details_state_persists_across_refreshes(self):
 		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
 		added = self.run_kit("master.py", "t-add", "--title", "Completed task", "A task to appear in Recently Completed")

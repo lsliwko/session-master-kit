@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Permanent, zero-dependency model quality records for task routing."""
 import argparse
-import fcntl
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -57,6 +57,23 @@ def _complexity(value):
 	return re.sub(r"[ -]+", "_", str(value or "").strip().lower())
 
 
+@contextmanager
+def _locked_append(path):
+	# Windows locks are mandatory. Lock a sidecar so concurrent readers can still open the JSONL.
+	if os.name == "nt":
+		import msvcrt
+		with open(path + ".lock", "a+b") as guard:
+			guard.seek(0)
+			msvcrt.locking(guard.fileno(), msvcrt.LK_LOCK, 1)
+			with open(path, "a", encoding="utf-8") as f:
+				yield f
+	else:
+		import fcntl
+		with open(path, "a", encoding="utf-8") as f:
+			fcntl.flock(f, fcntl.LOCK_EX)
+			yield f
+
+
 def record_task_outcome(project_dir, task_id, models=None, complexity="", quality=None, confidence="", confidence_note="", category="", title="", note="", config=None):
 	level = _complexity(complexity)
 	if level and level not in LEVELS:
@@ -73,12 +90,10 @@ def record_task_outcome(project_dir, task_id, models=None, complexity="", qualit
 		"confidence_note": str(confidence_note or "")[:300], "category": category, "title": title, "note": note}
 	path = _store_path(project_dir, config)
 	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-	with open(path, "a", encoding="utf-8") as f:
-		fcntl.flock(f, fcntl.LOCK_EX)
+	with _locked_append(path) as f:
 		f.write(json.dumps(record, ensure_ascii=False) + "\n")
 		f.flush()
 		os.fsync(f.fileno())
-		fcntl.flock(f, fcntl.LOCK_UN)
 	return record
 
 

@@ -10,6 +10,7 @@ Releases before 9.1.0 were first numbered v1–v9; they are listed here as 1.0.0
 
 ## 10.6.0 (unreleased)
 Backward compatible (minor): expanded coding-agent provider catalog (11 providers), provider quota availability checks, interactive dashboard task actions & per-panel settings, monotonic fencing tokens, state/ledger archiver, atomic multi-provider ledger writes, and optional cross-provider question-request / master-improvement workflows.
+- **Windows startup.** The dashboard can load the quality store on Windows. Concurrent recorders serialize writes using a Windows sidecar lock or POSIX file lock. Transcript discovery recognizes JSON-escaped Windows project paths.
 - **Dashboard restart.** The live dashboard can restart from edited files on its existing loopback port. A failed render check keeps the old server available. The browser waits for a new server instance and preserves the refresh preference.
 - **Host telemetry.** The optional example plugin records a bounded, content-free event timeline and hashes host, session and Codex thread identifiers. It distinguishes resume from start, preserves claim fences, scopes summaries by session and supports opt-in CPU and resident-memory samples.
 - **Master recovery.** Unknown process visibility preserves the lock and blocks protected writes. Claims and elections track process start time to detect PID reuse. Codex thread IDs distinguish forks sharing one root. Completion records match the holder’s session or thread before crediting a model and leave unmatched models unknown.
