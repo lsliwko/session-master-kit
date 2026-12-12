@@ -880,7 +880,7 @@ def _file_mentions_project(path, project_dir, head_bytes=131072):
 		mt = int(st.st_mtime)
 	except OSError:
 		return False
-	ckey = f"{path}|{norm_p}|{head_bytes}"
+	ckey = f"v2|{path}|{norm_p}|{head_bytes}"
 	ent = _PROJ_MENTION_CACHE.get(ckey)
 	if isinstance(ent, dict):
 		# Once file exceeds head_bytes, first head_bytes are immutable; otherwise validate size+mtime
@@ -895,7 +895,7 @@ def _file_mentions_project(path, project_dir, head_bytes=131072):
 			chunk = f.read(head_bytes).decode("utf-8", "replace")
 	except OSError:
 		return False
-	matched = norm_p in chunk or norm_p.replace("\\", "/") in chunk
+	matched = norm_p in chunk or norm_p.replace("\\", "/") in chunk or json.dumps(norm_p)[1:-1] in chunk
 	_PROJ_MENTION_CACHE[ckey] = {"match": matched, "sz": sz, "mt": mt}
 	_PROJ_MENTION_CACHE_DIRTY = True
 	return matched

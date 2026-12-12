@@ -108,11 +108,16 @@ def _explicit_identity(args):
 	m = _master_module()
 	lock = m.read_lock() if m else None
 	pid = lock.get("pid") if isinstance(lock, dict) else None
-	live = bool(pid and m and m.alive(pid))
+	# A restricted process table must not turn a recorded master into an unowned ledger.
+	state = m.owner_state(lock) if lock and hasattr(m, "owner_state") else None
+	if state == "unknown":
+		raise ValueError("master ownership UNKNOWN. Retry with host process access before writing")
+	live = state == "alive" if state else bool(pid and m and m.alive(pid))
 	env_pid = next((os.environ.get(k) for k in ("SESSION_MASTER_PID", "CLAUDE_SESSION_PID", "GEMINI_SESSION_PID", "CODEX_SESSION_PID", "OPENAI_SESSION_PID")
 	               if os.environ.get(k, "").isdigit()), None)
 	me = int(env_pid) if env_pid else (m.session_pid() if m else None)
-	env_matches_lock = bool(pid and env_pid and int(env_pid) == int(pid))
+	if live and hasattr(m, "_owner_mismatch") and m._owner_mismatch(lock, me):
+		raise ValueError("master lock belongs to %s, session identity or fence mismatch" % (lock.get("name") or "unnamed session"))
 	if live and (not me or int(me) != int(pid)):
 		name = lock.get("name") or "unnamed session"
 		raise ValueError("active master is %s (pid %s); this session is not verified as master" % (name, pid))
@@ -120,7 +125,7 @@ def _explicit_identity(args):
 		name = lock.get("name") or "unnamed session"
 		raise ValueError("master lock belongs to %s (pid %s), while this session reports pid %s; claim master before writing" %
 		                 (name, pid, env_pid))
-	current_lock = bool(live and me and int(me) == int(pid)) or env_matches_lock
+	current_lock = bool(live and me and int(me) == int(pid))
 	name = str(getattr(args, "master", None) or ((lock or {}).get("name") if current_lock else "") or "").strip()
 	prov_hint = None
 	if m and live:

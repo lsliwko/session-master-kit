@@ -16,6 +16,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -1794,7 +1795,7 @@ def collect_snapshot():
 	"""Assemble live project snapshot from master.json, procs.json, ledger.jsonl, file-locks.json, and session-stats.jsonl."""
 	_maybe_refresh_stats()
 	lock = M.read_lock() or {}
-	master_alive = M.alive(lock.get("pid")) if lock.get("pid") else False
+	master_state = M.owner_state(lock)
 	procs = []
 	for e in M.read_procs():
 		if e.get("archived"):
@@ -1945,7 +1946,8 @@ def collect_snapshot():
 			"pid": lock.get("pid"),
 			"fence_token": lock.get("fence_token"),
 			"provider": lock.get("provider") or "",
-			"alive": master_alive,
+			"alive": master_state == "alive",
+			"state": master_state,
 			"since": lock.get("since") or "",
 			"inbox_unread": inbox_unread,
 		},
@@ -2290,7 +2292,9 @@ def _render_provider_model_availability(pc, e=html.escape):
 	return "<span class='muted'>Model availability not verified by this kit</span>"
 
 
-def render_html(snap, auto_refresh=True):
+def render_html(snap, auto_refresh=True, server_id=None):
+	restart_button = (f'<button type="button" id="smk-restart" class="reset-btn" data-server="{html.escape(server_id)}" '
+	                  'title="Restart the dashboard server with the latest code on disk">Restart</button>') if server_id else ""
 	e = html.escape
 	_fav_raw, fav_mime, fav_uri = _load_favicon()
 	ctx = snap["context"]
@@ -2829,7 +2833,7 @@ def render_html(snap, auto_refresh=True):
 </style>
 </head>
 <body>
-<h1><span>Session Master Kit — {e(snap['project'])}</span><span class="hdr-right"><select id="smk-refresh-select" class="chart-select" title="Dashboard auto-refresh interval" aria-label="Auto-refresh interval"><option value="0">Refresh: Off</option><option value="5">Refresh: 5s</option><option value="10">Refresh: 10s</option><option value="30">Refresh: 30s</option><option value="60">Refresh: 60s</option><option value="300">Refresh: 5m</option></select><button type="button" id="smk-panels-btn" class="reset-btn" aria-expanded="false" aria-controls="smk-panels-menu">Panels ▾</button><div id="smk-panels-menu" class="panels-menu" role="menu"></div><button type="button" id="smk-reset-layout" class="reset-btn" title="Reset panel order, visibility, and settings to default">Reset layout</button><span id="smk-refresh-badge" class="badge">kit {e(snap['kit_version'])} · auto-refresh 5s · {e(snap['generated_at'])}</span></span></h1>
+<h1><span>Session Master Kit — {e(snap['project'])}</span><span class="hdr-right"><select id="smk-refresh-select" class="chart-select" title="Dashboard auto-refresh interval" aria-label="Auto-refresh interval"><option value="0">Refresh: Off</option><option value="5">Refresh: 5s</option><option value="10">Refresh: 10s</option><option value="30">Refresh: 30s</option><option value="60">Refresh: 60s</option><option value="300">Refresh: 5m</option></select><button type="button" id="smk-panels-btn" class="reset-btn" aria-expanded="false" aria-controls="smk-panels-menu">Panels ▾</button><div id="smk-panels-menu" class="panels-menu" role="menu"></div><button type="button" id="smk-reset-layout" class="reset-btn" title="Reset panel order, visibility, and settings to default">Reset layout</button>{restart_button}<span id="smk-refresh-badge" class="badge">kit {e(snap['kit_version'])} · auto-refresh 5s · {e(snap['generated_at'])}</span></span></h1>
 <div class="grid" id="smk-grid">
   <div class="card" data-panel-id="context" draggable="true">
     <h2>Context Window ({e(ctx['provider'] or 'n/a')} · {e(ctx['model'] or 'n/a')})</h2>
@@ -2837,7 +2841,7 @@ def render_html(snap, auto_refresh=True):
       <div class="kpi">{_fmt_k(ctx['last_tokens'])} <span class="muted" style="font-size:12px">/ {_fmt_k(ctx['hard'])} hard</span></div>
       <div class="meter"><div class="{bar_cls}" style="width:{pct}%"></div></div>
       <div class="muted" title="{e(timing_title)}">Started {ctx_started} · Session span {ctx_span}</div>
-      <div class="muted">Soft {_fmt_k(ctx['soft'])} · Hard {_fmt_k(ctx['hard'])} · Master: {e(m['name'])} ({'ALIVE' if m['alive'] else 'idle'}{fence_badge_html}){inbox_badge_html}</div>
+      <div class="muted">Soft {_fmt_k(ctx['soft'])} · Hard {_fmt_k(ctx['hard'])} · Master: {e(m['name'])} ({e((m.get('state') or ('alive' if m['alive'] else 'none')).upper())}{fence_badge_html}){inbox_badge_html}</div>
       {subctx_html}
     </div>
   </div>
@@ -3031,6 +3035,37 @@ def render_html(snap, auto_refresh=True):
       }}, refreshSeconds * 1000);
     }}
   }}
+
+  const restart = document.getElementById('smk-restart');
+  if (restart) restart.addEventListener('click', async function() {{
+    restart.disabled = true;
+    restart.textContent = 'Restarting…';
+    clearInterval(refreshTimer);
+    try {{
+      const response = await fetch('/api/restart', {{
+        method: 'POST', headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify({{server_id: restart.dataset.server}})
+      }});
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'Restart failed');
+      for (let i = 0; i < 60; i++) {{
+        await new Promise(resolve => setTimeout(resolve, i === 0 ? 1000 : 250));
+        try {{
+          const status = await fetch('/api/server-id', {{cache: 'no-store'}});
+          if (status.ok && (await status.json()).server_id !== restart.dataset.server) {{
+            window.location.reload();
+            return;
+          }}
+        }} catch (_) {{ /* The listener is being replaced. */ }}
+      }}
+      throw new Error('Dashboard did not reconnect. Check the server log.');
+    }} catch (error) {{
+      restart.disabled = false;
+      restart.textContent = 'Restart';
+      window.alert(error.message);
+      startRefresh();
+    }}
+  }});
 
   function startRefresh() {{
     const saved = readCookie('smk_refresh_sec');
@@ -3338,7 +3373,7 @@ def render_html(snap, auto_refresh=True):
     if (typeof setPanelsMenuOpen === 'function' && panelsMenuOpen) setPanelsMenuOpen(false);
     const m = data.master || {{}};
     const mName = m.name || '(none)';
-    const mState = m.alive ? 'ALIVE' : 'idle';
+    const mState = (m.state || (m.alive ? 'alive' : 'none')).toUpperCase();
     titleEl.innerHTML = 'New Task <span class="pill pill-in_progress">FOR MASTER TRIAGE</span>';
     subEl.textContent = 'Target master: ' + mName + ' (' + mState + ') · Added to open tasks & posted to master inbox';
 
@@ -5367,6 +5402,11 @@ def _close_question(qid, reason=""):
 
 
 def serve(port=8765):
+	server_id = os.urandom(16).hex()
+	restarting = threading.Event()
+	write_lock = threading.Lock()
+	command = [sys.executable, "-I", os.path.abspath(__file__)]
+
 	class Handler(BaseHTTPRequestHandler):
 		def log_message(self, fmt, *args):
 			pass
@@ -5380,6 +5420,9 @@ def serve(port=8765):
 			self.wfile.write(body)
 
 		def do_GET(self):
+			if self.path == "/api/server-id":
+				self._send_json(200, {"server_id": server_id})
+				return
 			if self.path in ("/favicon.ico", "/favicon.png", "/favicon.svg"):
 				body, mime, _uri = _load_favicon()
 				self.send_response(200)
@@ -5393,7 +5436,7 @@ def serve(port=8765):
 			if self.path.startswith("/api/snapshot"):
 				self._send_json(200, snap)
 				return
-			body = render_html(snap, auto_refresh=True).encode("utf-8")
+			body = render_html(snap, auto_refresh=True, server_id=server_id).encode("utf-8")
 			self.send_response(200)
 			self.send_header("Content-Type", "text/html; charset=utf-8")
 			self.send_header("Content-Length", str(len(body)))
@@ -5402,7 +5445,7 @@ def serve(port=8765):
 
 		def do_POST(self):
 			route = self.path.split("?", 1)[0]
-			if route not in ("/api/q-answer", "/api/t-add", "/api/t-close", "/api/t-start", "/api/t-prioritize", "/api/q-close", "/api/general-settings", "/api/provider-quota"):
+			if route not in ("/api/restart", "/api/q-answer", "/api/t-add", "/api/t-close", "/api/t-start", "/api/t-prioritize", "/api/q-close", "/api/general-settings", "/api/provider-quota"):
 				self._send_json(404, {"ok": False, "error": "not found"})
 				return
 			origin = self.headers.get("Origin") or ""
@@ -5424,6 +5467,33 @@ def serve(port=8765):
 				return
 			if not isinstance(data, dict):
 				self._send_json(400, {"ok": False, "error": "JSON object required"})
+				return
+			# Drain any active update before restarting. Reject duplicate requests during shutdown.
+			with write_lock:
+				if restarting.is_set():
+					self._send_json(409, {"error": "Dashboard is restarting"})
+					return
+				self._post(route, origin, data)
+
+		def _post(self, route, origin, data):
+			if route == "/api/restart":
+				host = self.headers.get("Host")
+				port = self.server.server_port
+				if host not in (f"127.0.0.1:{port}", f"localhost:{port}") or origin != "http://" + host:
+					self._send_json(403, {"error": "Restart requires the local dashboard origin"})
+					return
+				if data != {"server_id": server_id}:
+					self._send_json(409, {"error": "Dashboard changed. Reload the page first."})
+					return
+				# Verify imports and rendering with the new files before giving up the working listener.
+				try:
+					subprocess.run(command + ["--once"], stdout=subprocess.DEVNULL, timeout=30, check=True)
+				except (OSError, subprocess.SubprocessError):
+					self._send_json(503, {"error": "New dashboard failed its startup check. Current server kept running. Check the server log."})
+					return
+				self._send_json(202, {"ok": True})
+				restarting.set()
+				self.server.shutdown()
 				return
 			if route == "/api/general-settings":
 				ok, payload = _save_general_settings(
@@ -5510,6 +5580,9 @@ def serve(port=8765):
 		pass
 	finally:
 		srv.server_close()
+	if restarting.is_set():
+		# Preserve the interpreter, project environment and actual bound port. No command comes from the request.
+		os.execv(sys.executable, command + ["--port", str(srv.server_port)])
 
 
 def main(argv=None):

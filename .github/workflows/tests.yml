@@ -68,6 +68,11 @@ jobs:
         run: |
           python tests/test-kit-1050.py . 2>&1 | ForEach-Object {
             Write-Output $_
+            if ($_ -match 'File ".*[\\/]([\w-]+[.]py)", line (\d+), in (\w+)') {
+              Write-Output "::notice::$($Matches[1]) line $($Matches[2]) in $($Matches[3])"
+            } elseif ($_ -match '^(\w+(?:Error|Exception|Timeout|Disconnect))[: ]') {
+              Write-Output "::notice::$($Matches[1])"
+            }
             if ($_ -match 'test-kit-1050[.]py", line (\d+), in (test_\w+)') {
               Write-Output "::error file=tests/test-kit-1050.py,line=$($Matches[1])::$($Matches[2])"
             }

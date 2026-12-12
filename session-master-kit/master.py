@@ -298,6 +298,35 @@ def proc_start_time(pid):
 	return r["start"] if r else ""
 
 
+def owner_state(lock):
+	"""Missing process visibility is inconclusive. Only elect after positive evidence of death or PID reuse."""
+	if not lock:
+		return "none"
+	pid = lock.get("pid")
+	if type(pid) is not int or pid <= 0:
+		return "unknown"
+	try:
+		row = proc_row(pid)
+		if row:
+			start = lock.get("lstart")
+			if start and row.get("start") in ("", "0", None):
+				return "unknown"
+			return "dead" if start and start != row.get("start") else "alive"
+		if is_windows():
+			# Never use kill(pid, 0) on Windows. Require a functioning process inventory.
+			rows = _rows_win()
+			if any(r["pid"] == os.getpid() for r in rows) and not any(r["pid"] == pid for r in rows):
+				return "dead"
+		else:
+			# A successful existence check alone cannot verify the process incarnation.
+			os.kill(pid, 0)
+	except ProcessLookupError:
+		return "dead"
+	except (OSError, OverflowError, ValueError):
+		pass
+	return "unknown"
+
+
 def is_detached(pid):
 	"""Parent is init (POSIX) or gone (Windows)."""
 	r = proc_row(pid)
@@ -550,7 +579,7 @@ def session_pid_and_provider(start=None):
 			break
 		pid = ppid
 	env_pid = P.env_session_pid()
-	if env_pid and alive(env_pid):
+	if env_pid and env_pid != os.getpid() and alive(env_pid):
 		info = ps(env_pid)
 		prov = detect_provider_cmd(info[1]) if info else None
 		return env_pid, prov or P.env_provider_hint()
@@ -570,9 +599,14 @@ def session_provider(start=None):
 def read_lock():
 	try:
 		with open(LOCK) as f:
-			return json.load(f)
-	except Exception:
+			lock = json.load(f)
+		if isinstance(lock, dict) and lock:
+			return lock
+	except FileNotFoundError:
 		return None
+	except (OSError, ValueError):
+		pass
+	return {"name": "unreadable master lock", "pid": None}
 
 
 def write_lock(data):
@@ -622,23 +656,35 @@ def _next_fence_token(old_lock=None):
 
 def session_ids(pid):
 	"""9.4.0 / 10.4.0: this session's provider, session id, and optional messaging socket."""
-	return P.env_session_ids(pid, provider=session_provider())
+	ids = P.env_session_ids(pid, provider=session_provider())
+	# Codex forks can share a root ID and agent process. A thread ID can exclude a sibling, never grant ownership.
+	if ids.get("provider") == "gpt" and os.environ.get("CODEX_THREAD_ID"):
+		ids["thread_id"] = os.environ["CODEX_THREAD_ID"]
+	return ids
 
 
 def claim(name):
 	me, prov = session_pid_and_provider()
-	if not me:
-		sys.exit("cannot find this session's agent process (claude / agy / gemini / codex; or set $SESSION_MASTER_PID)")
+	if not me or me == os.getpid():
+		sys.exit("cannot find this session's agent process. Retry with host process access or a verified SESSION_MASTER_PID. Session IDs alone do not prove ownership.")
 	os.makedirs(os.path.dirname(LOCK), exist_ok=True)
 	with open(GUARD, "a+") as g:
 		lock_ex(g)
 		old = read_lock() or {}
+		if owner_state(old) == "unknown":
+			sys.exit("master ownership UNKNOWN: cannot verify the prior process. Retry with host process access. Lock unchanged.")
+		start = proc_start_time(me)
+		if not start or start == "0":
+			sys.exit("cannot verify this session's process start time. Lock unchanged.")
+		expected = os.environ.get("SESSION_MASTER_FENCE_TOKEN")
+		if expected and expected != str(current_fence_token()):
+			sys.exit("stale fence: master changed before claim. Lock unchanged.")
 		prev = [p for p in old.get("previous", []) if alive(p.get("pid"))]
-		if old.get("pid") and old.get("pid") != me and alive(old["pid"]):
-			prev.insert(0, {k: old.get(k) for k in ("name", "pid", "since", "session_id", "socket")})
+		if old.get("pid") and old.get("pid") != me and owner_state(old) == "alive":
+			prev.insert(0, {k: old.get(k) for k in ("name", "pid", "since", "session_id", "socket", "lstart")})
 		prev = [p for p in prev if p.get("pid") != me]
 		fence = _next_fence_token(old)
-		write_lock({"name": name, "pid": me, "fence_token": fence, "since": time.strftime("%Y-%m-%d %H:%M:%S"), "previous": prev, **session_ids(me)})
+		write_lock({"name": name, "pid": me, "lstart": start, "fence_token": fence, "since": time.strftime("%Y-%m-%d %H:%M:%S"), "previous": prev, **session_ids(me)})
 	print(f"MASTER = {name} (pid {me}, fence #{fence}" + (f", provider {prov}" if prov else "") + ")")
 	plugin_event("master_claim", name=name, pid=me, fence_token=fence, previous_master=old.get("name") if old.get("pid") != me else None,
 	             older_sessions=[p.get("name") for p in prev], lock_path=LOCK, inbox_path=INBOX)	# 10.1.0
@@ -1570,11 +1616,14 @@ def status():
 	if not lock:
 		print("no master lock")
 		return
-	print(f"master: {lock['name']} pid {lock['pid']} since {lock['since']} {'ALIVE' if alive(lock['pid']) else 'DEAD (lock void)'}")
+	state = owner_state(lock)
+	label = {"alive": "ALIVE", "dead": "DEAD (lock void)", "unknown": "UNKNOWN (verify host access)"}[state]
+	print(f"master: {lock.get('name')} pid {lock.get('pid')} since {lock.get('since')} {label} fence #{lock.get('fence_token', 0)}")
 	for p in lock.get("previous", []):
-		print(f"older: {p['name']} pid {p['pid']} {'alive' if alive(p['pid']) else 'gone'}")
+		print(f"older: {p['name']} pid {p['pid']} {owner_state(p)}")
 	me = session_pid()
-	print(f"this session pid {me}: {'MASTER' if me == lock['pid'] else 'not master'}")
+	verified = state == "alive" and me == lock.get("pid") and not _owner_mismatch(lock, me)
+	print(f"this session pid {me}: {'MASTER' if verified else 'not master'}")
 
 
 REPO = PROJECT
@@ -1600,19 +1649,22 @@ def repo_sessions():
 def live_lock(locked=False):
 	"""The live master lock; with no live master, ELECT the youngest repo session (user 2026-12-01) and record it."""
 	lock = read_lock()
-	if lock and alive(lock.get("pid")):
+	if lock and owner_state(lock) != "dead":
 		return lock
 	def _elect():
 		lk = read_lock()
-		if lk and alive(lk.get("pid")):
+		if lk and owner_state(lk) != "dead":
 			return lk
 		sessions = repo_sessions()
 		if not sessions:
 			return None
 		pid = sessions[0][1]
+		start = proc_start_time(pid)
+		if not start or start == "0":
+			return {"name": "unverified election candidate", "pid": None}
 		dead = [{"name": lk.get("name"), "pid": lk.get("pid"), "since": lk.get("since")}] if lk and lk.get("pid") else []
 		fence = _next_fence_token(lk)
-		lk = {"name": None, "pid": pid, "fence_token": fence, "since": time.strftime("%Y-%m-%d %H:%M:%S"), "elected": True,
+		lk = {"name": None, "pid": pid, "lstart": start, "fence_token": fence, "since": time.strftime("%Y-%m-%d %H:%M:%S"), "elected": True,
 		      "previous": [p for p in (lk or {}).get("previous", []) if alive(p.get("pid")) and p.get("pid") != pid],
 		      "dead": dead}
 		write_lock(lk)
@@ -1632,8 +1684,18 @@ def lock_label(lock):
 def master_blocks(me, session_id=None, fence_token=None, locked=False):
 	"""Return the master's label if a live master other than `me` exists, or if session_id/fence_token is stale."""
 	lock = live_lock(locked=locked)
-	if not lock or not lock.get("pid") or not alive(lock["pid"]):
+	if not lock:
+		token = fence_token if fence_token is not None else os.environ.get("SESSION_MASTER_FENCE_TOKEN")
+		if token is not None and str(token).strip():
+			return "stale fence (no live master, claim before writing)"
 		return None
+	if owner_state(lock) != "alive":
+		return "UNKNOWN (cannot verify master process, retry with host process access)"
+	return _owner_mismatch(lock, me, session_id, fence_token)
+
+
+def _owner_mismatch(lock, me, session_id=None, fence_token=None):
+	"""Apply the same identity and fence checks to status and protected writes."""
 	cur_fence = lock.get("fence_token")
 	raw_ft = fence_token if fence_token is not None else os.environ.get("SESSION_MASTER_FENCE_TOKEN")
 	if raw_ft is not None and str(raw_ft).strip() != "" and cur_fence is not None:
@@ -1642,7 +1704,12 @@ def master_blocks(me, session_id=None, fence_token=None, locked=False):
 				return f"{lock_label(lock)} (stale fence #{raw_ft}, current #{cur_fence})"
 		except (TypeError, ValueError):
 			return f"{lock_label(lock)} (invalid fence token {raw_ft!r}, current #{cur_fence})"
-	sid = session_id if session_id is not None else os.environ.get("SESSION_MASTER_SESSION_ID")
+	sid = session_id or os.environ.get("SESSION_MASTER_SESSION_ID")
+	if lock.get("provider") == "gpt":
+		sid = sid or os.environ.get("CODEX_SESSION_ID")
+		thread = os.environ.get("CODEX_THREAD_ID")
+		if thread and lock.get("thread_id") and thread != lock["thread_id"]:
+			return f"{lock_label(lock)} (thread mismatch; fence #{cur_fence or 0})"
 	if sid and lock.get("session_id") and str(sid) != str(lock["session_id"]):
 		return f"{lock_label(lock)} (session_id mismatch; fence #{cur_fence or 0})"
 	if lock["pid"] != me:
@@ -4031,6 +4098,9 @@ def main():
 		if not lock:
 			print("NONE")
 			sys.exit(1)
+		if owner_state(lock) != "alive":
+			print("UNKNOWN (cannot verify master process, retry with host process access)")
+			sys.exit(4)
 		if not lock.get("name") and me_name and lock["pid"] == session_pid():
 			claim(me_name)
 			return

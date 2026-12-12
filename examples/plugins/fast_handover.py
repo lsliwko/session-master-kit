@@ -77,7 +77,9 @@ def register(api):
 					os.environ.pop("MASTER_NO_STATS", None)
 				else:
 					os.environ["MASTER_NO_STATS"] = prev_no_stats
-				_spawn_async_stats()
+		# A failed claim must not start a background job in the existing master's workspace.
+		if not with_stats:
+			_spawn_async_stats()
 
 		# 3. Unread inbox
 		print("--- INBOX ---")

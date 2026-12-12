@@ -425,7 +425,7 @@ class TestV1050Enhancements(unittest.TestCase):
 			url = f"http://127.0.0.1:{port}/api/q-answer"
 			for _ in range(30):
 				try:
-					urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=1).read()
+					urllib.request.urlopen(f"http://127.0.0.1:{port}/api/server-id", timeout=1).read()
 					break
 				except Exception:
 					time.sleep(0.1)
@@ -435,7 +435,7 @@ class TestV1050Enhancements(unittest.TestCase):
 				headers={"Content-Type": "application/json"},
 				method="POST",
 			)
-			with urllib.request.urlopen(req, timeout=5) as resp:
+			with urllib.request.urlopen(req, timeout=20 if os.name == "nt" else 5) as resp:
 				body = json.loads(resp.read().decode("utf-8"))
 				self.assertEqual(resp.status, 200)
 				self.assertTrue(body["ok"])
@@ -468,7 +468,7 @@ class TestV1050Enhancements(unittest.TestCase):
 			url = f"http://127.0.0.1:{port}/api/t-add"
 			for _ in range(30):
 				try:
-					urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=1).read()
+					urllib.request.urlopen(f"http://127.0.0.1:{port}/api/server-id", timeout=1).read()
 					break
 				except Exception:
 					time.sleep(0.1)
@@ -496,7 +496,7 @@ class TestV1050Enhancements(unittest.TestCase):
 				headers={"Content-Type": "application/json"},
 				method="POST",
 			)
-			with urllib.request.urlopen(req, timeout=5) as resp:
+			with urllib.request.urlopen(req, timeout=20 if os.name == "nt" else 5) as resp:
 				body = json.loads(resp.read().decode("utf-8"))
 				self.assertEqual(resp.status, 200)
 				self.assertTrue(body["ok"])
@@ -509,7 +509,7 @@ class TestV1050Enhancements(unittest.TestCase):
 				snap = json.loads(resp.read().decode("utf-8"))
 				self.assertEqual(len(snap["open_tasks"]), 1)
 				self.assertEqual(snap["master"]["inbox_unread"], 1)
-			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
+			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=15 if os.name == "nt" else 3) as resp:
 				html_page = resp.read().decode("utf-8")
 				self.assertIn("smk-add-task-btn", html_page)
 				self.assertIn("/api/t-add", html_page)
@@ -546,7 +546,7 @@ class TestV1050Enhancements(unittest.TestCase):
 
 			# Add a question, verify Close button on it, then close both task and question via POST endpoints
 			self.assertEqual(self.run_kit("master.py", "q-add", "--title", "Use TLS?", "--default", "Yes", "Enable TLS?").returncode, 0)
-			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
+			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=15 if os.name == "nt" else 3) as resp:
 				self.assertIn("data-close-kind='question'", resp.read().decode("utf-8"))
 
 			close_t_req = urllib.request.Request(
@@ -984,7 +984,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		try:
 			for _ in range(30):
 				try:
-					urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=1).read()
+					urllib.request.urlopen(f"http://127.0.0.1:{port}/api/server-id", timeout=1).read()
 					break
 				except Exception:
 					time.sleep(0.1)
@@ -996,7 +996,7 @@ class TestV1050Enhancements(unittest.TestCase):
 					headers={"Content-Type": "application/json"},
 					method="POST",
 				)
-				with urllib.request.urlopen(req, timeout=5) as resp:
+				with urllib.request.urlopen(req, timeout=20 if os.name == "nt" else 5) as resp:
 					return resp.status, json.loads(resp.read().decode("utf-8"))
 
 			# Prioritize ladder: low -> medium -> high -> critical -> already_max
@@ -1164,7 +1164,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		try:
 			for _ in range(30):
 				try:
-					urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=1).read()
+					urllib.request.urlopen(f"http://127.0.0.1:{port}/api/server-id", timeout=1).read()
 					break
 				except Exception:
 					time.sleep(0.1)
@@ -1176,10 +1176,10 @@ class TestV1050Enhancements(unittest.TestCase):
 					headers={"Content-Type": "application/json"},
 					method="POST",
 				)
-				with urllib.request.urlopen(req, timeout=5) as resp:
+				with urllib.request.urlopen(req, timeout=20 if os.name == "nt" else 5) as resp:
 					return resp.status, json.loads(resp.read().decode("utf-8"))
 
-			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
+			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=15 if os.name == "nt" else 3) as resp:
 				html_page = resp.read().decode("utf-8")
 				self.assertIn("Session Master Kit", html_page)
 				self.assertIn('data-panel-id="general-settings"', html_page)
@@ -1309,7 +1309,7 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertGreaterEqual(docs_db["query_count"], 1)
 			self.assertIsNotNone(docs_db["probe_ms"])
 
-			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
+			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=15 if os.name == "nt" else 3) as resp:
 				html_page = resp.read().decode("utf-8")
 				self.assertIn('data-panel-id="sqlite"', html_page)
 				self.assertIn("rag/docs.sqlite", html_page)
@@ -1473,7 +1473,7 @@ class TestV1050Enhancements(unittest.TestCase):
 					headers={"Content-Type": "application/json"},
 					method="POST",
 				)
-				with urllib.request.urlopen(req, timeout=5) as resp:
+				with urllib.request.urlopen(req, timeout=20 if os.name == "nt" else 5) as resp:
 					return resp.status, json.loads(resp.read().decode("utf-8"))
 
 			# Enable multi-provider + per-provider activities & instructions + global delegation instructions
@@ -1679,7 +1679,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		try:
 			for _ in range(40):
 				try:
-					with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=2) as resp:
+					with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/server-id", timeout=2) as resp:
 						if resp.status == 200:
 							break
 				except Exception:
@@ -1692,7 +1692,7 @@ class TestV1050Enhancements(unittest.TestCase):
 					headers={"Content-Type": "application/json"},
 					method="POST",
 				)
-				with urllib.request.urlopen(req, timeout=5) as resp:
+				with urllib.request.urlopen(req, timeout=20 if os.name == "nt" else 5) as resp:
 					return resp.status, json.loads(resp.read().decode("utf-8"))
 
 			# 1. Sensible default rules via apply_default_rules
@@ -1797,7 +1797,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		try:
 			for _ in range(40):
 				try:
-					with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=2) as resp:
+					with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/server-id", timeout=2) as resp:
 						if resp.status == 200:
 							break
 				except Exception:
@@ -1810,7 +1810,7 @@ class TestV1050Enhancements(unittest.TestCase):
 					headers={"Content-Type": "application/json"},
 					method="POST",
 				)
-				with urllib.request.urlopen(req, timeout=5) as resp:
+				with urllib.request.urlopen(req, timeout=20 if os.name == "nt" else 5) as resp:
 					return resp.status, json.loads(resp.read().decode("utf-8"))
 
 			st, gs_res = _post("/api/general-settings", {

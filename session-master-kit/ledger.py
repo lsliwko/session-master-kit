@@ -1068,11 +1068,11 @@ def _legacy_q_load():
 
 
 def master_only_write(what, locked=False):
-	"""Questions/tasks files are written only by the master session (user 2026-12-07). Fails open like the hook."""
+	"""Questions/tasks files are written only by the master session (user 2026-12-07)."""
 	try:
 		owner = M.master_blocks(M.session_pid(), locked=locked)
 	except Exception:
-		owner = None
+		sys.exit(f"BLOCKED (master lock): cannot verify ownership for {what}")
 	if owner:
 		sys.exit(f"BLOCKED (master lock): {what} is written only by the master session. Master is {owner}: "
 		         f"`master.py post --from YOU \"...\"` + SendMessage it instead.")
@@ -1409,7 +1409,7 @@ def _current_session_model_provider():
 			lk = M.read_lock() or {}
 			sess_name = str(lk.get("name") or "").strip()
 			tail8 = sess_name.rsplit("-", 1)[-1] if "-" in sess_name else sess_name[:8]
-			best_any = ""
+			owner_id = lk.get("thread_id") or lk.get("session_id")
 			with open(stats_path, encoding="utf-8") as f:
 				for line in f:
 					line = line.strip()
@@ -1426,14 +1426,15 @@ def _current_session_model_provider():
 						continue
 					rp = str(r.get("provider") or "").strip().lower()
 					sid = str(r.get("session") or "").strip()
-					if tail8 and len(tail8) >= 6 and sid.startswith(tail8):
+					# Codex transcript keys end in the thread UUID. Never credit an unrelated provider session.
+					if owner_id:
+						matches = sid == owner_id or (sid.startswith("rollout-") and sid.endswith("-" + owner_id))
+					else:
+						matches = len(tail8) >= 6 and sid.startswith(tail8)
+					if matches:
 						model = rm
 						if rp:
 							prov = rp
-					elif not prov or rp == prov:
-						best_any = rm
-			if not model:
-				model = best_any
 	except Exception:
 		pass
 	return model, prov
