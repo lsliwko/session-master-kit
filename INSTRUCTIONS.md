@@ -8,7 +8,7 @@ lost reports. This kit makes the newest session the **master** and turns older o
 arguments removed or changed, hook configuration the user must change, a migration step is needed); MINOR = new features, commands or hooks
 that are backward compatible (old state + settings keep working); PATCH = fixes and docs only. Earlier releases v1-v9 = 1.0.0-9.0.0.
 
-**10.6.0** adds 8 more coding-agent providers (11 total: Cursor, Windsurf/Cascade, Cline/Roo Code, OpenCode, Aider, GitHub Copilot CLI, Kiro/Amazon Q, Ollama/local), provider token/quota availability checks before cross-provider delegation (`provider_quota.py` + `master.py quota`), interactive dashboard actions (`Start`, `Prioritize`, `+ Add Task`, `Close`, per-panel settings, General Settings), monotonic fencing tokens (`master.py fence`), `archive-state`, and atomic multi-provider ledger writes. Backward compatible. See "10.6.0".
+**10.6.0** adds 8 more coding-agent providers (11 total: Cursor, Windsurf/Cascade, Cline/Roo Code, OpenCode, Aider, GitHub Copilot CLI, Kiro/Amazon Q, Ollama/local), provider token/quota availability checks before cross-provider delegation (`provider_quota.py` + `master.py quota`), interactive dashboard actions (`Start`, `Prioritize`, `+ Add Task`, `Close`, per-panel settings, General Settings), monotonic fencing tokens (`master.py fence`), `archive-state`, and atomic multi-provider ledger writes. Also includes the optional master_notes plugin for sub-agent question requests and provider-attributed improvement notes. Backward compatible. See "10.6.0".
 
 **10.5.0** adds token optimizations (`reread-guard-hook.py`, per-provider context thresholds), cross-provider orchestration (`post --to`/`inbox --for`, advisory `lock-files`/`unlock-files`/`file-locks`, `antigravity_shell_default`), efficiency & estimated USD reporting (`--by provider`), `t-done --auto-size`, and a zero-dependency live dashboard (`dashboard.py` / `master.py dashboard`). Backward compatible. See "10.5.0: token optimization, orchestration, dashboard".
 
@@ -76,8 +76,11 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
 
 ## Install into a project
 1. `python3 -I <kit checkout>/session-master-kit/master.py install <project>` (10.0.0; `--dry-run` lists the files first). The kit goes
-   into ONE folder, `<project>/session-master-kit/`, next to `docs/` and `tools/`: the scripts (`master.py`, `session-procs.py`,
-   `session-procs.sh`, `agent-brief-hook.py`, `write-gate-hook.py`, ...), `VERSION` and `session-master-kit/templates/`. Copy
+   into `<project>/session-master-kit/`, next to `docs/` and `tools/`: the scripts (`master.py`, `session-procs.py`, `session-procs.sh`,
+   `agent-brief-hook.py`, `write-gate-hook.py`, ...), `VERSION` and templates. It also creates takeover skills for supported
+   providers in their project skill directories; marked generated files refresh on upgrade, while unmarked project files are kept.
+   For Codex, merge `session-master-kit/templates/hooks.codex.example.json` into `.codex/hooks.json` in a trusted project, then review
+   and trust the hooks with `/hooks`. Copy
    `session-master-kit/templates/hard-rules.md` to `docs/hard-rules.md` and fill it in. The same command run from a newer kit upgrades;
    `plugins/`, `briefs/` and `session-master.json` in that folder belong to the project and are never replaced. Older install in
    `tools/session-master/` or a forked copy: see "10.0.0" (`migrate`).
@@ -94,9 +97,10 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
      `questions_file`, `pitfalls` (lines added to every `brief`), see `session-master.example.json`.
    - `state_dir`, `messages`, `questions_head`, `tasks_head` (10.0.0): see "10.0.0".
    - `gate_dirs` / `gate_install_command`: optional install gate (see below); empty = off.
-3. Hooks into `.claude/settings.json` (merge with existing settings; full example `settings.hooks.example.json`, paths
-   `$CLAUDE_PROJECT_DIR/session-master-kit/...`): `master.py hook` (master-only files/commands) and `write-gate-hook.py` on
-   `Edit|Write|MultiEdit|Bash`, `agent-brief-hook.py` on `Agent`.
+3. Configure hooks from the provider-specific files in `session-master-kit/templates/`. For Claude Code, merge
+   `hooks.claude.example.json` into `.claude/settings.json`; for Codex, merge `hooks.codex.example.json` into `.codex/hooks.json`
+   in a trusted project, then inspect/trust them with `/hooks`. Gemini CLI and Antigravity examples are in the same directory.
+   Codex paths fall back to `git rev-parse --show-toplevel` when `CODEX_PROJECT_DIR` is unset.
    Already-running sessions may not pick the hook up until restarted; tell them the rules by message.
 4. Paste "Rules for AGENTS.md / CLAUDE.md" below into the project's AGENTS.md or CLAUDE.md, and the "Session start" lines into the
    project's start skill / handover instructions.
@@ -321,12 +325,16 @@ A plugin is a module with optional `version`, `requires` and a required `registe
 `session_end`, custom `plugin.<plugin>.<event>`. Plugins never start agents. Signatures, payload fields, decision format, worked
 examples, a test template and troubleshooting: [PLUGINS.md](PLUGINS.md) (complete events table: section 4.3).
 
-## 10.6.0: 11 providers, provider quota checks, interactive dashboard, fencing tokens & archiver
+## 10.6.0: 11 providers, quota checks, dashboard, fencing, archiver & master notes
 MINOR, backward compatible:
 - **Expanded coding-agent providers (`providers.py`).** Supports **11 providers** (`claude`, `gemini`, `gpt`, `cursor`, `windsurf`, `cline`, `opencode`, `aider`, `copilot`, `kiro`, `ollama`) with CLI/process/env detection, `PROVIDER_METADATA`, `DEFAULT_MODEL_TIERS`, `$0` local Ollama pricing, tool aliases, and hook wire-protocol adapters (`hooks.cursor.example.json`, `hooks.windsurf.example.json`, `hooks.copilot.example.json`).
-- **Provider quota checks (`provider_quota.py` + `examples/plugins/provider_quota_plugin.py`).** Run `python3 -I session-master-kit/provider_quota.py status|check <prov>|set <prov> --remaining-pct N [--window weekly|daily|5h] [--resets-at ISO]|clear <prov>` (or `master.py quota ...` with the plugin installed). Probes native Codex rollout `rate_limits`, recent transcript rate-limit errors, optional `provider_quotas.probe_commands`, local 24h/7d budgets (`provider_quotas.budgets`), and manual/dashboard overrides. `main-context-hook.py` automatically surfaces `QUOTA SKIP` / `QUOTA LOW WARNING` when an enabled provider falls below configured thresholds (default: warn <= 20%, skip <= 5%).
+- **Provider quota checks (`provider_quota.py` + `examples/plugins/provider_quota_plugin.py`).** Run `python3 -I session-master-kit/provider_quota.py status|check <prov>|set <prov> --remaining-pct N [--window weekly|daily|5h] [--resets-at ISO]|clear <prov>` (or `master.py quota ...` with the plugin installed). Reads live Codex account limits through authenticated `codex app-server` (with a short cache and local rollout fallback), then checks recent transcript rate-limit errors, optional `provider_quotas.probe_commands`, local 24h/7d budgets (`provider_quotas.budgets`), and manual/dashboard overrides. `main-context-hook.py` automatically surfaces `QUOTA SKIP` / `QUOTA LOW WARNING` when an enabled provider falls below configured thresholds (default: warn <= 20%, skip <= 5%).
 - **Interactive dashboard (`dashboard.py`).** Open tasks support **`Start`** (`POST /api/t-start`: marks `in_progress` + triggers master inbox/nudge), **`Prioritize`** (`POST /api/t-prioritize`: bumps `low -> medium -> high -> critical`), **`Close`** (`POST /api/t-close`), and **`+ Add Task`** (`POST /api/t-add`). Open questions support inline **Answer** & **Close**. Every panel has a **`⚙`** settings popover (persisted in cookie `smk_panel_settings`), scrollable body, and **General Settings** manages allowed session providers, per-provider sub-agent task activities & free-text routing instructions, global delegation instructions, and quota thresholds (`POST /api/general-settings`, `POST /api/provider-quota`; surfaced to the master session via `main-context-hook.py` as `PROVIDER POLICY`, `PROVIDER ROUTING`, and `DELEGATION INSTRUCTIONS`).
 - **Monotonic fencing tokens & state archiver (`master.py fence`, `master.py archive-state`, `archiver.py`, `ledger.py`).** Prevents multi-tab shared-PID split-brain writes, writes `docs/ledger.jsonl` atomically with `flock` + `fsync` + `os.replace()`, and archives old state/ledger items while preserving `T<n>`/`Q<n>` watermarks and monthly stats rollups.
+- **Optional cross-provider master notes (examples/plugins/master_notes.py).** After copying the example to session-master-kit/plugins/master_notes.py, sub-agents use q-request to save a structured question request to shared plugin state and notify the master inbox. The master reviews with q-requests, then q-promote creates a real master-owned Q entry or q-dismiss records the reason. api.ask and q-add stay master-only.
+- **Append-only improvement ledger.** improvements add writes provider, provider label, master session, model, fence token, identity-verification state, priority, detailed observation/evidence/impact, and recommended action to docs/master-improvement-ledger.jsonl. Lifecycle events record each provider/master update; next, start, done, block, reopen, and task support the idle-master workflow. Claim/status and the prompt hook surface pending actionable notes; blocked items do not hide later work.
+- **Codex takeover finding.** If the host provides no stable session PID and process-table access is denied, handover-start cannot claim master. The plugin records verification status, refuses writes when an environment-reported session PID differs from the lock, and scopes a validated explicit PID into q-add/t-add only for the corresponding promotion/task call when parent-process detection differs. Do not substitute the short-lived CLI process PID; test process discovery in the actual host.
+
 
 ## 10.5.0: token optimization, orchestration, dashboard
 MINOR, backward compatible:
@@ -338,7 +346,7 @@ MINOR, backward compatible:
 ## 10.4.0: multi-provider (Claude Code, Gemini / Antigravity, GPT / Codex)
 MINOR, backward compatible: existing Claude Code state, hooks, transcripts, and configs work unchanged.
 - **Provider module (`session-master-kit/providers.py`).** Stdlib-only adapter auto-detecting `claude` / `claude-code`, `agy` / `gemini` / `antigravity` (including `--add-dir=<repo>`), and `codex` / `@openai/codex`. Supports neutral env aliases (`$SESSION_MASTER_PROJECT_DIR`, `$SESSION_MASTER_DIR`, `$SESSION_MASTER_PID`, `$SESSION_MASTER_PROVIDER`) alongside `$CLAUDE_*`, `$GEMINI_*`, and `$CODEX_*`.
-- **Hook protocols.** All kit hooks auto-detect Antigravity camelCase protojson (`.agents/hooks.json`, example `hooks.antigravity.example.json`), Gemini CLI (`.gemini/settings.json`, example `settings.hooks.gemini-cli.example.json`), Codex/GPT (`settings.hooks.codex.example.json`), and Claude Code (`.claude/settings.json`).
+- **Hook protocols.** All kit hooks auto-detect Antigravity camelCase protojson (`.agents/hooks.json`), Gemini CLI (`.gemini/settings.json`), Codex/GPT (`.codex/hooks.json`), and Claude Code (`.claude/settings.json`). Provider examples ship in `session-master-kit/templates/` (`hooks.antigravity.example.json`, `hooks.gemini-cli.example.json`, `hooks.codex.example.json`, and `hooks.claude.example.json`).
 - **Transcript stats & context hooks.** `session-stats.py` (`--provider claude|gemini|gpt|all`), `main-context-hook.py`, `context-cap-hook.py`, and `master.py stop-hook` read Claude JSONL, Antigravity `transcript.jsonl`, Gemini CLI session JSON, and Codex/GPT JSONL transcripts.
 - **Model tiering.** Configure `model_tiers` in `session-master.json` to map `top` / `mid` / `light` / `deep` per provider (explicit model names pass through unchanged).
 

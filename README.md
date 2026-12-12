@@ -13,16 +13,19 @@ version added: [CHANGELOG.md](CHANGELOG.md). Full guide: [INSTRUCTIONS.md](INSTR
 Ask your agent: "Install the session-master kit from https://github.com/lsliwko/session-master-kit." It follows
 [INSTRUCTIONS.md "Install into a project"](INSTRUCTIONS.md#install-into-a-project):
 
-1. `python3 -I <kit>/session-master-kit/master.py install <project>` (`--dry-run` lists the files first) puts the whole kit into ONE
-   folder, `<project>/session-master-kit/`. Run it again from a newer kit to upgrade; the project's `plugins/`, `briefs/` and
-   `session-master.json` there are never replaced.
+1. `python3 -I <kit>/session-master-kit/master.py install <project>` (`--dry-run` lists files first) installs the kit into
+   `<project>/session-master-kit/` and creates provider-specific takeover skills in the host's project skill directory. Run it again
+   from a newer kit to upgrade; generated skills are refreshed, while unmarked project-authored files and the kit's `plugins/`,
+   `briefs/` and `session-master.json` are kept. Provider hook examples are in `session-master-kit/templates/`.
 2. Copy `session-master-kit/templates/hard-rules.md` to `docs/hard-rules.md`; optionally `session-master.example.json` to
    `session-master-kit/session-master.json`.
 3. Configure hooks for your agent(s):
-   - **Claude Code:** merge `settings.hooks.example.json` (Windows: `settings.hooks.windows.example.json`) into `.claude/settings.json`.
-   - **Antigravity (Gemini):** copy `hooks.antigravity.example.json` to `.agents/hooks.json`.
-   - **Gemini CLI / OpenAI Codex:** see `settings.hooks.gemini-cli.example.json` and `settings.hooks.codex.example.json`.
-   - **Cursor / Windsurf / GitHub Copilot CLI:** see `hooks.cursor.example.json` (`.cursor/hooks.json`), `hooks.windsurf.example.json` (`.windsurf/hooks.json`), and `hooks.copilot.example.json` (`.github/hooks/session-master.json`).
+   - **Claude Code:** merge `session-master-kit/templates/hooks.claude.example.json` (Windows: `hooks.claude.windows.example.json`) into `.claude/settings.json`.
+   - **Antigravity (Gemini):** copy `session-master-kit/templates/hooks.antigravity.example.json` to `.agents/hooks.json`.
+   - **Gemini CLI / OpenAI Codex:** use `session-master-kit/templates/hooks.gemini-cli.example.json` or
+     `session-master-kit/templates/hooks.codex.example.json`; Codex uses `.codex/hooks.json` in trusted projects.
+   - **Cursor / Windsurf / GitHub Copilot CLI:** use the matching files in `session-master-kit/templates/` (`.cursor/hooks.json`,
+     `.windsurf/hooks.json`, `.github/hooks/session-master.json`).
    - **Cline / Roo Code / OpenCode / Aider / Kiro / Ollama:** auto-detected via CLI/env (`$SESSION_MASTER_PROVIDER`); coordinate via `master.py`, `post --to` / `inbox --for`, `lock-files`, and `provider_quota.py`.
 4. Paste the rules from `INSTRUCTIONS.md` into your `AGENTS.md` or `CLAUDE.md`.
 
@@ -56,6 +59,7 @@ For command-line quick start examples, see [INSTRUCTIONS.md "Quick start"](INSTR
 - **Durable inbox.** Reports and questions from older sessions survive in a file-backed inbox.
 - **Question/task ledger.** Numbered `Q<n>` / `T<n>` in an append-only `docs/ledger.jsonl`, markdown views regenerated; master-only
   writes enforced by hooks.
+- **Sub-agent question requests and master improvements** (optional master_notes.py plugin). Agents send q-request to the master inbox; only the master promotes a request to Q<n>. Provider-attributed improvement notes live in append-only docs/master-improvement-ledger.jsonl and surface when the master is idle.
 - **Reporting.** `master.py report --daily|--weekly|--monthly`, grouped `--by task|category|kind|model|kit|activity|tool|file|provider`, metric
   tokens / time / spend (`t-spend`, `t-tokens` for master-session work); rework, default-OK, author-wait, and cold-cache spike rates; detailed tracing
   per item with `t-history N` / `q-history N`; `stats` (including `stats backfill`) and `tokens` per transcript and agent.

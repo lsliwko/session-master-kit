@@ -4,7 +4,7 @@ A plugin is a Python file that adds a project's own features beside an unmodifie
 
 **Plugins never start agents.** The API has no call that starts a Claude agent or session; a plugin that needs work done asks the master with `api.post` or `api.ask`.
 
-Contents: 1 Purpose and trust model, 2 Quick start, 3 Folder layout, 4 Developing a plugin, 5 Worked examples, 6 Testing a plugin, 7 Adopting plugins in an existing project, 8 Upgrading the kit, 9 Troubleshooting, 10 Best practices, 11 Claude Code hook entries (10.1.0), 12 Actions and storage (10.1.0), 13 Data in events (10.1.0).
+Contents: 1 Purpose and trust model, 2 Quick start, 3 Folder layout, 4 Developing a plugin, 5 Worked examples, 6 Testing a plugin, 7 Adopting plugins in an existing project, 8 Upgrading the kit, 9 Troubleshooting, 10 Best practices, 11 Claude Code hook entries (10.1.0), 12 Actions and storage (10.1.0), 13 Data in events (10.1.0), 14 Master notes and sub-agent question requests.
 
 All commands below run from the project root as `python3 -I session-master-kit/master.py ...` (written `master.py ...` in the text).
 
@@ -57,7 +57,7 @@ Hook checks (`hook_check`) work through the existing `master.py hook` PreToolUse
 ~/.cache/claude-master/<project folder name>/     # state dir (env CLAUDE_MASTER_DIR overrides)
   plugins/<plugin>/                 # per-plugin state: api.state_path(NAME) files and plugin.log (api.log)
 <kit>/examples/plugins/             # example plugins, not loaded until copied
-  deploy_gate.py, keep_awake.py, activity_log.py, task_progress.py, disk_space_guard.py, cloud_guard.py
+  deploy_gate.py, keep_awake.py, activity_log.py, task_progress.py, disk_space_guard.py, cloud_guard.py, master_notes.py
 ```
 
 Config keys in `session-master-kit/session-master.json`, object `"plugins"`:
@@ -118,7 +118,7 @@ Module-level metadata (all optional):
 | `api.on(event, func)` | `func(payload)` | after the action of `event` succeeded | return value ignored. An unknown event name raises `ValueError` (plugin `FAILED`); a non-callable `func` raises `TypeError`. Events: 4.3; custom `plugin.<plugin>.<event>` names (10.1.0) are accepted |
 | `api.emit(event, payload=None, **fields)` (10.1.0) | - | any time after `register` | fires the custom event `plugin.<this plugin>.<event>` (event: lower-case letters, digits, `_`; else `ValueError`) to every `api.on` subscriber, payload rules of section 13; returns the number of callbacks called. Nested emits deeper than 5 are dropped |
 | `api.post(text)` (10.1.0) | - | any time | post to the master inbox as `plugin:<name>`; post number or None (section 12) |
-| `api.ask(title, text, options=None, default=None)` (10.1.0) | - | any time | numbered question (`q-add`), options rendered `(a) ... (b) ...`; Q number, or None when refused (non-master session) |
+| `api.ask(title, text, options=None, default=None)` (10.1.0) | - | any time | numbered question (`q-add`), options rendered `(a) ... (b) ...`; Q number, or None when refused (non-master session; use the optional master_notes q-request command for reviewable sub-agent requests) |
 | `api.task(title, text)` (10.1.0) | - | any time | numbered task (`t-add`, source `plugin:<name>`); T number or None |
 | `api.spawn(argv, what, log_path=None)` (10.1.0) | - | any time | starts the list `argv` detached (no shell), registered like `proc-add`; pid or None. Never for agents |
 | `api.after_demo(cmd)` (10.1.0) | - | any time | queues `cmd` like `master.py after-demo`; queue number or None (empty or leading `-` refused) |
@@ -476,7 +476,7 @@ Actions run the same code as the CLI command. Their console output goes to the p
 | Call | Same as | Returns | Notes |
 |---|---|---|---|
 | `api.post(text)` | `master.py post --from plugin:<name> TEXT` | post number | works from any session; the inbox survives master changes |
-| `api.ask(title, text, options=None, default=None)` | `master.py q-add --title T [--default D] TEXT` | Q number | `options` (list) appended as `(a) ... (b) ...`; `default` = a letter (`"a"`) or text. Master-only: from a non-master session (a live master that is not this session) the CLI rule `BLOCKED (master lock)` applies and the call returns None (logged); use `api.post` there |
+| `api.ask(title, text, options=None, default=None)` | `master.py q-add --title T [--default D] TEXT` | Q number | `options` (list) appended as `(a) ... (b) ...`; `default` = a letter (`"a"`) or text. Master-only: from a non-master session (a live master that is not this session) the CLI rule `BLOCKED (master lock)` applies and the call returns None (logged); use `api.post` for reports or master_notes q-request for reviewable numbered-question requests |
 | `api.task(title, text)` | `master.py t-add --title T --source plugin:<name> TEXT` | T number | master-only like `ask` |
 | `api.spawn(argv, what, log_path=None)` | `proc-add` of a detached process | pid | `argv` is a list (no shell). Output appended to `log_path` (default `state_path("spawn.log")`). Owner = the live master's name, else `plugin:<name>`; `procs`, `proc-wait`, `status-all` list it. Never for agents; keep spawned processes short-lived where possible |
 | `api.after_demo(cmd)` | `master.py after-demo CMD` | queue number | refused (None): empty command or one starting with `-` |
@@ -543,3 +543,15 @@ def register(api):
 	api.on("proc_end", done)
 	api.command("export", lambda args: api.emit("exported", report_path=api.state_path("report.json")))
 ```
+
+
+## 14. Master notes and sub-agent question requests
+
+The optional example plugin examples/plugins/master_notes.py adds a cross-provider workflow without changing the protected question/task ledger or master.py. Copy it to session-master-kit/plugins/master_notes.py, then run python3 -I session-master-kit/master.py plugins --check.
+
+- A sub-agent submits master.py q-request --title T --text QUESTION --provider P --from JOB [--model M] [--option X ...] [--default a]. The request is recorded in shared plugin state and posted to the master inbox. The agent does not call master-only q-add.
+- The master reviews master.py q-requests, then promotes with master.py q-promote QREQ-ID or records a dismissal reason with master.py q-dismiss QREQ-ID --reason TEXT. Promotion creates the actual numbered question through api.ask; the request remains linked to the resulting Q number. When host process detection cannot identify the current master, promotion/dismissal accepts explicit --provider and --master fields.
+- master.py improvements add|list|next|show|start|done|block|reopen|task maintains an append-only project ledger at docs/master-improvement-ledger.jsonl. Add records include provider, readable provider label, master session, model, fence token, identity-verification state, kind, priority, detailed context, evidence, and recommendation. Lifecycle events preserve the original note and record the acting master identity.
+- improvements next surfaces the oldest actionable note; blocked notes do not mask later actionable entries. improvements task ID creates and links a numbered task for larger work. Claim, status, and master prompt hooks remind the current master while the queue is non-empty. When no higher-priority runnable work remains, keep processing until no actionable note remains.
+
+This is a plugin CLI bridge, not a new PluginAPI.request_question() method: plugins cannot extend that public object without editing master.py, and api.ask remains master-only.

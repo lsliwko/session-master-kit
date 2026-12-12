@@ -1446,6 +1446,8 @@ def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=No
 	e = t_find(n, opn)
 	d = date or time.strftime("%Y-%m-%d")
 	outcome = outcome or ("superseded" if superseded_by else "duplicate" if duplicate_of else None)
+	# Resolve attribution before ledger_mode: the quality store below also records outcomes in legacy mode.
+	cur_model, cur_prov = _current_session_model_provider()
 	if ledger_mode():
 		evs_to_add = []
 		if auto_size:
@@ -1453,7 +1455,6 @@ def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=No
 			if sz:
 				evs_to_add.append({"kind": "t", "id": n, "event": "size", "files": sz[0], "plus": sz[1], "minus": sz[2], "date": d})
 		ev = {"kind": "t", "id": n, "event": "done", "date": d, "text": text}
-		cur_model, cur_prov = _current_session_model_provider()
 		try:
 			mq_path = os.path.join(M.KIT_DIR, "model_quality.py")
 			if os.path.isfile(mq_path):

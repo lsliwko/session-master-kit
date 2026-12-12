@@ -1,0 +1,32 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Edit|Write|MultiEdit|Bash",
+        "hooks": [
+          { "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/session-master-kit/master.py\" hook", "timeout": 10 },
+          { "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/session-master-kit/write-gate-hook.py\"", "timeout": 10 }
+        ] },
+      { "matcher": "Agent",
+        "hooks": [
+          { "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/session-master-kit/agent-brief-hook.py\"", "timeout": 10 }
+        ] }
+    ],
+    "PostToolUse": [
+      { "matcher": "Agent",
+        "hooks": [
+          { "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/session-master-kit/master.py\" agent-hook", "timeout": 10 }
+        ] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [
+          { "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/session-master-kit/main-context-hook.py\"", "timeout": 10 }
+        ] }
+    ],
+    "Stop": [
+      { "hooks": [
+          { "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/session-master-kit/master.py\" stop-hook", "timeout": 5 },
+          { "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/session-master-kit/feedback-ledger.py\" stop-hook", "timeout": 5 }
+        ] }
+    ]
+  }
+}

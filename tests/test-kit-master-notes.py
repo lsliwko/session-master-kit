@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Cross-provider question-request and master-improvement plugin integration tests."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+SRC = Path(sys.argv[1]).resolve()
+KIT = SRC / "session-master-kit" if (SRC / "session-master-kit" / "master.py").is_file() else SRC
+EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "plugins" / "master_notes.py"
+TMP = Path(tempfile.mkdtemp(prefix="kit-master-notes-"))
+PROJECT = TMP / "project"
+STATE = TMP / "state"
+MASTER_NAME = "codex-master-notes-test"
+fails = 0
+
+
+def check(condition, label, out="", err=""):
+	global fails
+	print(("PASS " if condition else "FAIL ") + label)
+	if not condition:
+		fails += 1
+		if out:
+			print("  stdout: " + out.strip().replace("\n", " | ")[:600])
+		if err:
+			print("  stderr: " + err.strip().replace("\n", " | ")[:600])
+
+
+def run(*args, env=None, data=None):
+	p = subprocess.run([sys.executable, "-I", str(PROJECT / "session-master-kit" / "master.py"), *args],
+	                   cwd=PROJECT, env=env or ENV, input=data, text=True, capture_output=True, timeout=45)
+	return p.returncode, p.stdout, p.stderr
+
+
+shutil.copytree(KIT, PROJECT / "session-master-kit", ignore=shutil.ignore_patterns(".git", ".state", "__pycache__", "*.pyc"))
+(PROJECT / "docs").mkdir(parents=True, exist_ok=True)
+plugin_dir = PROJECT / "session-master-kit" / "plugins"
+plugin_dir.mkdir(exist_ok=True)
+shutil.copy2(EXAMPLE, plugin_dir / "master_notes.py")
+STATE.mkdir()
+(STATE / "master.json").write_text(json.dumps({"name": MASTER_NAME, "pid": os.getpid(), "fence_token": 37}), encoding="utf-8")
+ENV = dict(os.environ, CLAUDE_PROJECT_DIR=str(PROJECT), CLAUDE_MASTER_DIR=str(STATE),
+           SESSION_MASTER_PID=str(os.getpid()), CLAUDE_SESSION_PID=str(os.getpid()), SESSION_MASTER_PROVIDER="gpt", MASTER_MODEL="gpt-test-model",
+           MASTER_QUESTIONS_FILE=str(PROJECT / "docs" / "open-questions.md"),
+           MASTER_TASKS_FILE=str(PROJECT / "docs" / "open-tasks.md"),
+           MASTER_LEDGER_FILE=str(PROJECT / "docs" / "ledger.jsonl"),
+           MASTER_NO_STATS="1", MASTER_NO_CAFFEINE="1", PYTHONIOENCODING="utf-8")
+NOTES = PROJECT / "docs" / "master-improvement-ledger.jsonl"
+
+rc, out, err = run("plugins", "--check")
+check(rc == 0 and "plugins --check: OK" in out and "master_notes" in out, "plugin loads cleanly", out, err)
+
+rc, out, err = run("improvements", "add", "--kind", "bug", "--priority", "high", "--provider", "codex",
+                   "--master", MASTER_NAME, "--title", "Codex session detection", "--details",
+                   "The Codex host PID is absent and process lookup is denied, so handover-start cannot claim master.",
+                   "--observation", "handover-start reports that it cannot find this session's agent process",
+                   "--expected", "The host exposes a stable session identity to the kit",
+                   "--impact", "A Codex session cannot reliably claim a stalled master in this environment",
+                   "--evidence", "SESSION_MASTER_PID is unset and ps returns operation not permitted",
+                   "--recommendation", "Add a tested Codex identity path without using a short-lived CLI PID")
+check(rc == 0 and "recorded MI-0001" in out, "detailed improvement note is recorded", out, err)
+first_rows = [json.loads(line) for line in NOTES.read_text(encoding="utf-8").splitlines()] if NOTES.exists() else []
+first = first_rows[0] if first_rows else {}
+check(first.get("provider") == "gpt" and first.get("provider_label") == "OpenAI Codex"
+      and first.get("master") == MASTER_NAME and first.get("fence_token") == 37
+      and first.get("model") == "gpt-test-model" and "expected" in first and "evidence" in first,
+      "note stores provider, master, model, fence and detailed evidence")
+
+rc, out, err = run("improvements", "block", "MI-0001", "--reason", "Needs a Codex host integration test",
+                   "--provider", "codex", "--master", MASTER_NAME)
+check(rc == 0 and "MI-0001 blocked" in out, "master can record a blocker", out, err)
+rc, out, err = run("improvements", "add", "--kind", "improvement", "--provider", "codex", "--master", MASTER_NAME,
+                   "--title", "Queue ordering", "--details", "An actionable item must remain visible after an older note is blocked.")
+check(rc == 0 and "recorded MI-0002" in out, "second note receives the next ledger ID", out, err)
+rc, out, err = run("improvements", "next")
+check(rc == 0 and "MI-0002" in out and "MI-0001" not in out,
+      "next skips blocked notes and returns the oldest actionable item", out, err)
+rc, out, err = run("improvements", "start", "MI-0002", "--provider", "codex", "--master", MASTER_NAME)
+check(rc == 0 and "MI-0002 doing" in out, "master can start a note", out, err)
+rc, out, err = run("improvements", "done", "MI-0002", "--provider", "codex", "--master", MASTER_NAME,
+                   "--result", "Queue ordering is covered by the integration test.")
+check(rc == 0 and "MI-0002 done" in out, "master can close a note with a result", out, err)
+rc, out, err = run("improvements", "next")
+check(rc == 0 and "no actionable master improvement notes" in out and "1 blocked" in out,
+      "idle queue reports blocked notes without looping on them", out, err)
+rc, out, err = run("improvements", "task", "MI-0001", "--provider", "codex", "--master", MASTER_NAME)
+check(rc == 0 and "created T1 and linked it to MI-0001" in out, "larger notes can be turned into numbered tasks", out, err)
+
+rc, out, err = run("improvements", "add", "--kind", "workflow", "--provider", "codex", "--master", MASTER_NAME,
+                   "--title", "Prompt queue reminder", "--details", "The master prompt should surface actionable notes when the queue is non-empty.")
+check(rc == 0 and "recorded MI-0003" in out, "pending note is available to the master prompt hook", out, err)
+hook_input = json.dumps({"prompt": "continue the current work"})
+rc, out, err = run("prompt-hook", data=hook_input)
+check(rc == 0 and "MASTER QUEUE" in out and "MI-0003" in out,
+      "master prompt hook reminds the idle master about the next note", out, err)
+
+procs = []
+for n in range(4):
+	procs.append(subprocess.Popen([sys.executable, "-I", str(PROJECT / "session-master-kit" / "master.py"),
+	                              "improvements", "add", "--kind", "improvement", "--provider", "codex",
+	                              "--master", MASTER_NAME, "--title", "Concurrent %d" % n,
+	                              "--details", "Concurrent append validates cross-process ID allocation."],
+	                             cwd=PROJECT, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+results = [p.communicate(timeout=45) for p in procs]
+all_rows = [json.loads(line) for line in NOTES.read_text(encoding="utf-8").splitlines()]
+add_ids = [row["note_id"] for row in all_rows if row.get("event") == "add"]
+check(all(p.returncode == 0 for p in procs) and len(add_ids) == len(set(add_ids)) and len(add_ids) == 7,
+      "concurrent writers allocate unique append-only note IDs",
+      " | ".join(x[0].strip() for x in results), " | ".join(x[1].strip() for x in results))
+
+rc, out, err = run("q-request", "--title", "Sub-agent decision", "--text", "Which behavior should be selected?",
+                   "--provider", "gemini", "--from", "gemini-agent-7", "--model", "flash",
+                   "--option", "Keep current", "--option", "Enable new path", "--default", "a")
+check(rc == 0 and "QREQ-0001" in out, "sub-agent can durably request a numbered question", out, err)
+rc, out, err = run("q-requests")
+check(rc == 0 and "gemini/gemini-agent-7" in out and "Which behavior should be selected?" in out,
+      "master can inspect request details and requester identity", out, err)
+rc, out, err = run("q-promote", "QREQ-0001", "--provider", "codex", "--master", MASTER_NAME)
+qnum = out.split("promoted QREQ-0001 to Q", 1)[1].split()[0] if "promoted QREQ-0001 to Q" in out else ""
+check(rc == 0 and qnum.isdigit(), "master promotes a request to the protected numbered question ledger", out, err)
+qfile = PROJECT / "docs" / "open-questions.md"
+qtext = qfile.read_text(encoding="utf-8") if qfile.exists() else ""
+check("Which behavior should be selected?" in qtext and "(a) Keep current" in qtext and "(b) Enable new path" in qtext,
+      "promoted question preserves its options")
+rc, out, err = run("q-requests")
+check(rc == 0 and "no pending question requests" in out, "promoted request leaves the pending queue", out, err)
+
+rc, out, err = run("q-request", "--title", "Dismissable", "--text", "Is this duplicate?",
+                   "--provider", "cline", "--from", "cline-agent")
+check(rc == 0 and "QREQ-0002" in out, "second question request can be submitted", out, err)
+rc, out, err = run("q-dismiss", "QREQ-0002", "--reason", "Already answered in the handover",
+                   "--provider", "codex", "--master", MASTER_NAME)
+check(rc == 0 and "dismissed QREQ-0002" in out, "master can dismiss a request with an audit reason", out, err)
+
+rc, out, err = run("q-request", "--title", "Non-master check", "--text", "Should this be asked?",
+                   "--provider", "cline", "--from", "cline-agent")
+check(rc == 0 and "QREQ-0003" in out, "request remains available for permission test", out, err)
+other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+try:
+	other_env = dict(ENV, SESSION_MASTER_PID=str(other.pid), SESSION_MASTER_PROVIDER="cline")
+	rc, out, err = run("improvements", "add", "--kind", "bug", "--provider", "cline", "--master", "cline-agent",
+	                   "--title", "Should be refused", "--details", "A non-master must not write the master ledger.", env=other_env)
+	check(rc != 0 and MASTER_NAME in err and sum(1 for line in NOTES.read_text(encoding="utf-8").splitlines() if json.loads(line).get("event") == "add") == 7,
+	      "a different session PID cannot add a master improvement note", out, err)
+	rc, out, err = run("q-promote", "QREQ-0003", "--provider", "cline", "--master", "cline-agent", env=other_env)
+	check(rc != 0 and MASTER_NAME in err,
+	      "a different session PID cannot promote a question request", out, err)
+finally:
+	other.terminate()
+	other.wait(timeout=5)
+
+rc, out, err = run("q-requests", "--all")
+check(rc == 0 and "QREQ-0001 [promoted]" in out and "QREQ-0002 [dismissed]" in out
+      and "QREQ-0003 [pending]" in out, "question request history keeps promotion, dismissal and pending states", out, err)
+
+print("SUMMARY fails=%d temp=%s" % (fails, TMP))
+sys.exit(1 if fails else 0)

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Master session lock for parallel Claude Code sessions on one project (see INSTRUCTIONS.md of the session-master kit).
+"""Provider-neutral master session lock for supported AI coding assistants in one project (see INSTRUCTIONS.md of the session-master kit).
 
-A session is identified by its `claude` process PID (Bash tool: $PPID; hooks: nearest `claude` ancestor).
+Session identity uses available provider host/session metadata; never substitute a short-lived CLI or helper PID.
 Install (10.0.0): this folder is <project>/session-master-kit/ (master.py, tools, templates/, plugins/, session-master.json);
 `master.py install PROJECT` copies it there, `master.py migrate` moves an older tools/session-master/ (or a fork) into it.
-Project: the folder above <project>/session-master-kit/; other locations: $CLAUDE_PROJECT_DIR, else the nearest folder with .git/.claude.
-State dir: $CLAUDE_MASTER_DIR, else config "state_dir", else ~/.cache/claude-master/<project folder name>/ (lock, inbox, procs registry).
+Project: the folder above <project>/session-master-kit/; other locations: $SESSION_MASTER_PROJECT_DIR and provider-specific compatibility aliases, else the nearest folder with .git/.claude.
+State dir: $SESSION_MASTER_DIR (provider-specific compatibility aliases are also accepted), else config "state_dir", else ~/.cache/claude-master/<project folder name>/ (legacy default; lock, inbox, procs registry).
 Project config (optional): session-master-kit/session-master.json (older location .claude/session-master.json is read too; the
 kit-folder file wins per key), see INSTRUCTIONS.md.
 
@@ -456,9 +456,8 @@ KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 def find_project():
-	"""10.0.0: master.py in <project>/session-master-kit/ -> <project> (whatever the cwd or $CLAUDE_PROJECT_DIR, so tools that import
-	this file from other folders see the same project). Other locations: $SESSION_MASTER_PROJECT_DIR / $CLAUDE_PROJECT_DIR /
-	$GEMINI_PROJECT_DIR / $CODEX_PROJECT_DIR, else the nearest folder above the cwd with .git/.claude/.agents/.gemini/.codex."""
+	"""10.0.0: master.py in <project>/session-master-kit/ -> <project> (independent of cwd, so imported tools resolve the same project).
+	Other locations: $SESSION_MASTER_PROJECT_DIR and provider-specific compatibility aliases, else nearest folder above cwd with project markers."""
 	if os.path.basename(KIT_DIR) == KIT_FOLDER:
 		return os.path.dirname(KIT_DIR)
 	p = P.env_project_dir()

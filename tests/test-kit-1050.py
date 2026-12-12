@@ -58,6 +58,15 @@ class TestV1050Enhancements(unittest.TestCase):
 		return subprocess.run([sys.executable, "-I", os.path.join(self.kit, script), *args],
 		                      input=inp, text=True, capture_output=True, cwd=self.proj, env=env, timeout=30)
 
+	def set_master_provider(self, provider):
+		"""Fix the isolated master identity so provider-policy tests are independent of the host running the suite."""
+		path = os.path.join(self.state, "master.json")
+		with open(path, encoding="utf-8") as f:
+			lock = json.load(f)
+		lock["provider"] = provider
+		with open(path, "w", encoding="utf-8") as f:
+			json.dump(lock, f, indent=1)
+
 	def test_reread_guard_hook(self):
 		target = os.path.join(self.proj, "App.java")
 		with open(target, "w", encoding="utf-8") as f:
@@ -218,12 +227,18 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertEqual(added.returncode, 0, added.stderr)
 		done = self.run_kit("master.py", "t-done", "1", "Finished")
 		self.assertEqual(done.returncode, 0, done.stderr)
+		# Seed an active note to verify the dashboard exposes its decision context.
+		with open(os.path.join(self.proj, "docs", "master-improvement-ledger.jsonl"), "w", encoding="utf-8") as notes:
+			notes.write(json.dumps({"event": "add", "note_id": "MI-0001", "title": "Quota status is stale", "details": "Use current account limits", "recommendation": "Read authenticated account state", "provider": "gpt", "provider_label": "OpenAI Codex", "priority": "high", "status": "open", "created_at": "2026-12-12T10:00:00Z"}) + "\n")
 		html_file = os.path.join(self.tmp, "details.html")
 		r = self.run_kit("master.py", "dashboard", "--html", html_file)
 		self.assertEqual(r.returncode, 0, r.stderr)
 		with open(html_file, encoding="utf-8") as f:
 			body = f.read()
 		self.assertIn("data-details-id='tasks-recent'", body)
+		self.assertIn('data-panel-id="improvements"', body)
+		self.assertIn("Quota status is stale", body)
+		self.assertIn("Read authenticated account state", body)
 		self.assertIn("const DETAILS_STATE_KEY = 'smk_details_v1'", body)
 		self.assertIn("details.addEventListener('toggle'", body)
 		self.assertIn("localStorage.setItem(DETAILS_STATE_KEY", body)
@@ -1022,6 +1037,51 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertEqual(gpt_chk["quota"]["remaining_pct"], 78.0)
 		self.assertEqual(gpt_chk["quota"]["source"], "codex-telemetry")
 
+		# A fake signed-in app-server proves live account data supersedes an older local rollout snapshot.
+		fake_bin = os.path.join(self.tmp, "fake-codex-bin")
+		os.makedirs(fake_bin, exist_ok=True)
+		fake_codex = os.path.join(fake_bin, "codex")
+		with open(fake_codex, "w", encoding="utf-8") as cf:
+			cf.write("#!" + sys.executable + "\nimport json, sys\n"
+			         "for line in sys.stdin:\n"
+			         " m=json.loads(line); method=m.get('method'); rid=m.get('id')\n"
+			         " if rid is None: continue\n"
+			         " result={} if method == 'initialize' else {'rateLimits': {'planType':'plus', 'primary': {'usedPercent': 41, 'windowDurationMins': 10080, 'resetsAt': 1893456000}}}\n"
+			         " print(json.dumps({'jsonrpc':'2.0','id':rid,'result':result}), flush=True)\n")
+		os.chmod(fake_codex, 0o755)
+		env_live = dict(env_c)
+		env_live["PATH"] = fake_bin + os.pathsep + env_live.get("PATH", "")
+		r_live = subprocess.run(
+			[sys.executable, "-I", os.path.join(self.kit, "provider_quota.py"), "check", "gpt", "--json"],
+			cwd=self.proj, env=env_live, capture_output=True, text=True, timeout=10,
+		)
+		self.assertEqual(r_live.returncode, 0, r_live.stderr + r_live.stdout)
+		live_chk = json.loads(r_live.stdout)
+		self.assertEqual(live_chk["quota"]["remaining_pct"], 59.0)
+		self.assertEqual(live_chk["quota"]["source"], "codex-app-server")
+		# Current account state intentionally supersedes a manually recorded snapshot that may be stale.
+		quota_path = os.path.join(self.state, "provider-quotas.json")
+		with open(quota_path, encoding="utf-8") as qf:
+			original_quota_overrides = json.load(qf)
+		gpt_override = original_quota_overrides.get("gpt")
+		original_quota_overrides["gpt"] = {"remaining_pct": 1, "window": "monthly", "note": "stale snapshot"}
+		with open(quota_path, "w", encoding="utf-8") as qf:
+			json.dump(original_quota_overrides, qf)
+		r_live_override = subprocess.run(
+			[sys.executable, "-I", os.path.join(self.kit, "provider_quota.py"), "check", "gpt", "--json"],
+			cwd=self.proj, env=env_live, capture_output=True, text=True, timeout=10,
+		)
+		self.assertEqual(r_live_override.returncode, 0, r_live_override.stderr + r_live_override.stdout)
+		live_override_chk = json.loads(r_live_override.stdout)
+		self.assertEqual(live_override_chk["quota"]["remaining_pct"], 59.0)
+		self.assertEqual(live_override_chk["quota"]["source"], "codex-app-server")
+		if gpt_override is None:
+			original_quota_overrides.pop("gpt", None)
+		else:
+			original_quota_overrides["gpt"] = gpt_override
+		with open(quota_path, "w", encoding="utf-8") as qf:
+			json.dump(original_quota_overrides, qf)
+
 		# 4. Enable multi-provider (claude, gemini, gpt) -> main-context-hook must emit QUOTA SKIP for claude & QUOTA LOW for gemini
 		with open(os.path.join(self.state, "general-settings.json"), "w", encoding="utf-8") as gf:
 			json.dump({
@@ -1279,6 +1339,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		"""Per-provider task activities, custom instructions, and global delegation instructions via dashboard & hook."""
 		import socket, urllib.request, urllib.error
 		self.assertEqual(self.run_kit("master.py", "claim", "master-routing").returncode, 0)
+		self.set_master_provider("claude")  # This test routes to GPT as a non-master provider, independent of the host running the suite.
 
 		sock = socket.socket()
 		sock.bind(("127.0.0.1", 0))
@@ -1509,6 +1570,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		import socket, urllib.request, urllib.error
 		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
 		self.assertEqual(self.run_kit("master.py", "claim", "master-ov").returncode, 0)
+		self.set_master_provider("claude")  # Exercise GPT defaults even when the suite itself runs under Codex.
 
 		sock = socket.socket()
 		sock.bind(("127.0.0.1", 0))

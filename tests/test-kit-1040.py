@@ -34,6 +34,16 @@ def _run_hook(script_args, payload, env_extra=None):
 
 
 class TestProviderDetection(unittest.TestCase):
+	def test_master_help_is_provider_neutral(self):
+		cmd = [sys.executable, "-I", os.path.join(KIT_DIR, "master.py"), "--help"]
+		env = os.environ.copy()
+		env["SESSION_MASTER_PROJECT_DIR"] = PROJECT_DIR
+		result = subprocess.run(cmd, cwd=PROJECT_DIR, env=env, text=True, capture_output=True, timeout=15)
+		self.assertEqual(result.returncode, 0, result.stderr)
+		self.assertIn("Provider-neutral master session lock", result.stdout)
+		self.assertNotIn("parallel Claude Code sessions", result.stdout)
+		self.assertNotIn("Claude process PID", result.stdout)
+
 	def test_detect_provider_cmd(self):
 		self.assertEqual(P.detect_provider_cmd("/usr/local/bin/claude --resume"), "claude")
 		self.assertEqual(P.detect_provider_cmd("node /opt/lib/claude-code/cli.js"), "claude")

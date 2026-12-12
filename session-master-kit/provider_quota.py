@@ -4,10 +4,10 @@
 Zero-dependency Python 3.8+ module. Checks remaining provider quota before cross-provider delegation:
   1. Manual/CLI quota overrides stored in <state>/provider-quotas.json (auto-expires after resets_at)
   2. Optional user-configured CLI probe commands (config: provider_quotas.probe_commands.<provider>)
-  3. Native local provider telemetry:
+  3. Authenticated live Codex account limits via `codex app-server` (short cached), then native local provider telemetry:
      - Gemini/Antigravity: `agy usage --json` live quota buckets (cached on disk) with cli.log 429 fallback
      - Claude Code: recent ~/.claude/projects/*/*.jsonl structured rate_limit_info (7d lookback + resetsAt)
-     - GPT/Codex: latest ~/.codex/sessions/*/*/*/rollout-*.jsonl rate_limits (primary/secondary used_percent)
+     - GPT/Codex fallback: latest ~/.codex/sessions/*/*/*/rollout-*.jsonl rate_limits (primary/secondary used_percent)
      - Others: recent transcript rate-limit error scan
   4. Local rolling budget fallback: aggregates 24h & 7d usage from <state>/session-stats.jsonl
      against configured daily/weekly token or USD budgets (config: provider_quotas.budgets.<provider>).
@@ -23,10 +23,12 @@ import glob
 import importlib.util
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -304,6 +306,190 @@ def _format_window_minutes(win_mins):
 	if wm >= 60 and wm % 60 == 0:
 		return f"{wm // 60}h"
 	return f"{wm}m"
+
+
+def _request_codex_rate_limits(codex_bin, timeout=10):
+	"""Read live account limits through Codex app-server without handling auth tokens."""
+	proc = None
+	lines = queue.Queue()
+	try:
+		proc = subprocess.Popen(
+			[codex_bin, "app-server", "--listen", "stdio://"],
+			stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+			text=True, bufsize=1,
+		)
+		def _read_stdout():
+			try:
+				for line in proc.stdout:
+					lines.put(line)
+			finally:
+				lines.put(None)
+		threading.Thread(target=_read_stdout, daemon=True).start()
+
+		def _send(message):
+			proc.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
+			proc.stdin.flush()
+
+		def _receive(request_id):
+			deadline = time.monotonic() + timeout
+			while time.monotonic() < deadline:
+				try:
+					line = lines.get(timeout=max(0.01, deadline - time.monotonic()))
+				except queue.Empty:
+					return None
+				if line is None:
+					return None
+				try:
+					message = json.loads(line)
+				except (TypeError, ValueError):
+					continue
+				if message.get("id") == request_id:
+					return message if "error" not in message else None
+			return None
+
+		_send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+			"clientInfo": {"name": "session-master-provider-quota", "title": "Session Master provider quota", "version": "1.0.0"},
+			"capabilities": {},
+		}})
+		if _receive(1) is None:
+			return None
+		_send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+		_send({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}})
+		response = _receive(2)
+		return response.get("result") if isinstance(response, dict) and isinstance(response.get("result"), dict) else None
+	except Exception:
+		return None
+	finally:
+		if proc is not None:
+			try:
+				proc.stdin.close()
+			except Exception:
+				pass
+			try:
+				proc.wait(timeout=1)
+			except Exception:
+				try:
+					proc.terminate()
+					proc.wait(timeout=1)
+				except Exception:
+					try:
+						proc.kill()
+					except Exception:
+						pass
+
+
+def _parse_codex_rate_limits_response(response, now=None):
+	"""Normalize the authenticated app-server account/rateLimits/read response."""
+	if not isinstance(response, dict):
+		return None
+	now_ts = time.time() if now is None else float(now)
+	by_limit = response.get("rateLimitsByLimitId") or response.get("rate_limits_by_limit_id") or {}
+	limits = (by_limit.get("codex") if isinstance(by_limit, dict) else None) or response.get("rateLimits") or response.get("rate_limits") or {}
+	if not isinstance(limits, dict):
+		return None
+	windows = []
+	used_candidates = []
+	reset_epochs = []
+	for slot in ("primary", "secondary"):
+		block = limits.get(slot) or limits.get(slot + "Window") or limits.get(slot + "_window")
+		if not isinstance(block, dict):
+			continue
+		used = block.get("usedPercent", block.get("used_percent"))
+		if used is None:
+			continue
+		try:
+			used = max(0.0, min(100.0, float(used)))
+			duration = block.get("windowDurationMins", block.get("window_duration_mins", block.get("window_minutes")))
+			if duration is None and block.get("limit_window_seconds") is not None:
+				duration = float(block["limit_window_seconds"]) / 60.0
+			window_name = _format_window_minutes(duration) if duration else slot
+			resets_at = block.get("resetsAt", block.get("resets_at", block.get("reset_at")))
+			reset_epoch = _parse_iso_epoch(resets_at)
+			if reset_epoch and reset_epoch <= now_ts:
+				continue
+			remaining = round(100.0 - used, 1)
+			windows.append({"slot": slot, "window": window_name, "used_pct": round(used, 1),
+			                "remaining_pct": remaining, "resets_at": _fmt_epoch_iso(reset_epoch)})
+			used_candidates.append((used, window_name, reset_epoch))
+			if reset_epoch:
+				reset_epochs.append(reset_epoch)
+		except (TypeError, ValueError, OverflowError):
+			continue
+	if not used_candidates:
+		if response.get("ordinaryUsageAllowed") is not False and response.get("ordinary_usage_allowed") is not False:
+			return None
+		used_pct, best_window, reset_epoch = 100.0, "limit", None
+	else:
+		used_pct, best_window, reset_epoch = max(used_candidates, key=lambda row: row[0])
+	plan = str(limits.get("planType") or limits.get("plan_type") or "").strip()
+	limit_reached = limits.get("rateLimitReachedType") or limits.get("rate_limit_reached_type") or limits.get("spendControlReached") or limits.get("spend_control_reached")
+	if response.get("ordinaryUsageAllowed") is False or response.get("ordinary_usage_allowed") is False or limit_reached:
+		used_pct = 100.0
+	rem = round(max(0.0, min(100.0, 100.0 - used_pct)), 1)
+	parts = [f"{w['window']}: {w['used_pct']:.0f}% used" for w in windows]
+	detail = "OpenAI Codex" + (f" (plan: {plan})" if plan else "")
+	if parts:
+		detail += " · " + " · ".join(parts)
+	elif limit_reached:
+		detail += " · rate limit reached"
+	credits = limits.get("credits") if isinstance(limits.get("credits"), dict) else {}
+	if credits.get("hasCredits", credits.get("has_credits")) and credits.get("balance") is not None:
+		detail += f" · credits: {credits['balance']}"
+	return {
+		"remaining_pct": rem, "window": best_window, "resets_at": _fmt_epoch_iso(reset_epoch),
+		"source": "codex-app-server", "plan": plan, "windows": windows, "detail": detail,
+		"_reset_epochs": reset_epochs,
+	}
+
+
+def _probe_codex_app_server(state_dir=None, config=None, now=None, force_refresh=False):
+	"""Fetch current Codex quota from OpenAI via the signed-in Codex app-server."""
+	codex_bin = shutil.which("codex")
+	if not codex_bin:
+		return None
+	now_ts = time.time() if now is None else float(now)
+	pq_cfg = (config or {}).get("provider_quotas") if isinstance(config, dict) else None
+	ttl = 60.0
+	if isinstance(pq_cfg, dict) and pq_cfg.get("codex_cache_ttl_seconds") is not None:
+		try:
+			ttl = max(0.0, min(300.0, float(pq_cfg["codex_cache_ttl_seconds"])))
+		except (TypeError, ValueError):
+			ttl = 60.0
+	err_ttl = min(20.0, ttl) if ttl > 0 else 0.0
+	cache_path = os.path.join(state_dir, "codex-rate-limits-cache.json") if state_dir else None
+	if cache_path and not force_refresh and ttl > 0:
+		try:
+			with open(cache_path, encoding="utf-8") as f:
+				cached = json.load(f)
+			if isinstance(cached, dict) and cached.get("codex_bin") == codex_bin:
+				age = now_ts - float(cached.get("fetched_at") or 0.0)
+				if cached.get("error") and 0.0 <= age < err_ttl:
+					return None
+				if isinstance(cached.get("probe"), dict) and 0.0 <= age < ttl:
+					if not any(float(ep) <= now_ts for ep in cached.get("reset_epochs") or [] if ep):
+						return dict(cached["probe"])
+		except Exception:
+			pass
+	parsed = _parse_codex_rate_limits_response(_request_codex_rate_limits(codex_bin), now=now_ts)
+	if cache_path:
+		try:
+			os.makedirs(state_dir, exist_ok=True)
+			if parsed is not None:
+				entry = {"fetched_at": now_ts, "codex_bin": codex_bin, "probe": dict(parsed), "reset_epochs": parsed.pop("_reset_epochs", [])}
+			else:
+				entry = {"fetched_at": now_ts, "codex_bin": codex_bin, "error": True}
+			tmp = f"{cache_path}.tmp.{os.getpid()}"
+			with open(tmp, "w", encoding="utf-8") as f:
+				json.dump(entry, f)
+				f.flush()
+				os.fsync(f.fileno())
+			os.replace(tmp, cache_path)
+		except Exception:
+			if parsed is not None:
+				parsed.pop("_reset_epochs", None)
+	elif parsed is not None:
+			parsed.pop("_reset_epochs", None)
+	return parsed
 
 
 def _probe_codex_native(now=None):
@@ -980,9 +1166,12 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 
 	probe = None
 	recovered_note = ""
+	# Codex's authenticated live account snapshot supersedes local/manual snapshots when available.
+	if prov == "gpt":
+		probe = _probe_codex_app_server(state_dir=state_dir, config=config, now=now_ts, force_refresh=force_refresh)
 	# 1. Manual/CLI override (unless expired past resets_epoch)
 	ov = overrides.get(prov)
-	if isinstance(ov, dict) and ov.get("remaining_pct") is not None:
+	if probe is None and isinstance(ov, dict) and ov.get("remaining_pct") is not None:
 		re_ep = ov.get("resets_epoch") or _parse_iso_epoch(ov.get("resets_at"))
 		if not re_ep or re_ep > now_ts:
 			rem = round(max(0.0, min(100.0, float(ov["remaining_pct"]))), 1)
@@ -1003,7 +1192,7 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 		if isinstance(cmds, dict) and cmds.get(prov):
 			probe = _run_probe_command(cmds.get(prov))
 
-	# 3. Native local telemetry (Codex rollout rate_limits, Antigravity `agy usage`/cli.log, Claude transcript rate_limit_info, or recent errors)
+	# 3. Provider-native quota signals; Codex live account data takes precedence over local rollout snapshots.
 	if probe is None:
 		if prov == "gpt":
 			probe = _probe_codex_native(now=now_ts)

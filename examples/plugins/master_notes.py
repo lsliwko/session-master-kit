@@ -1,0 +1,467 @@
+"""Cross-provider question requests and master improvement notes.
+
+Sub-agents submit numbered-question requests to the master inbox; only the
+master promotes a request into the protected question ledger. Master notes use
+an append-only JSONL ledger in docs/ so the next provider can continue them.
+"""
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+import re
+import sys
+
+version = "1.0.0"
+requires = ">=10.1"
+
+PROVIDER_ALIASES = {"codex": "gpt", "openai": "gpt", "claude-code": "claude", "antigravity": "gemini"}
+PROVIDER_LABELS = {
+	"claude": "Claude Code", "gemini": "Gemini / Antigravity", "gpt": "OpenAI Codex",
+	"cursor": "Cursor", "windsurf": "Windsurf", "cline": "Cline / Roo Code",
+	"opencode": "OpenCode", "aider": "Aider", "copilot": "GitHub Copilot CLI",
+	"kiro": "Kiro / Amazon Q", "ollama": "Ollama",
+}
+NOTE_ID_RE = re.compile(r"^MI-(\d+)$")
+REQUEST_ID_RE = re.compile(r"^QREQ-(\d+)$")
+
+
+def _timestamp():
+	return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _provider(value):
+	p = str(value or "").strip().lower()
+	p = PROVIDER_ALIASES.get(p, p)
+	if p not in PROVIDER_LABELS:
+		raise ValueError("provider is required; use one of: " + ", ".join(PROVIDER_LABELS))
+	return p
+
+
+def _master_module():
+	import sys
+	m = sys.modules.get("__main__")
+	if m and hasattr(m, "session_pid") and hasattr(m, "read_lock"):
+		return m
+	for m in sys.modules.values():
+		if getattr(m, "__file__", None) and os.path.basename(m.__file__) == "master.py" and hasattr(m, "session_pid"):
+			return m
+	return None
+
+
+def _read_events(path):
+	rows = []
+	try:
+		with open(path, encoding="utf-8") as f:
+			for n, line in enumerate(f, 1):
+				if not line.strip():
+					continue
+				try:
+					row = json.loads(line)
+				except ValueError as ex:
+					raise ValueError("malformed JSONL at %s:%d: %s" % (path, n, ex))
+				if not isinstance(row, dict):
+					raise ValueError("non-object JSONL row at %s:%d" % (path, n))
+				rows.append(row)
+	except FileNotFoundError:
+		pass
+	return rows
+
+
+def _append(api, path, row):
+	"""Serialize cross-provider appends so concurrent sessions cannot reuse IDs or interleave events."""
+	os.makedirs(os.path.dirname(path), exist_ok=True)
+	with api.lock("master-notes-ledgers", timeout=10.0) as held:
+		if not held:
+			raise RuntimeError("timed out waiting for the master notes ledger lock; nothing was written")
+		_append_line(path, row)
+
+
+def _append_line(path, row):
+	"""Persist one compact JSONL event and fsync it so the audit trail survives a stopped session."""
+	with open(path, "a", encoding="utf-8", newline="\n") as f:
+		f.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+		f.flush()
+		os.fsync(f.fileno())
+
+
+def _latest(rows, id_key):
+	"""Replay append-only status events into current items while retaining each original add record."""
+	items = {}
+	for row in rows:
+		ident = row.get(id_key)
+		if not ident:
+			continue
+		if row.get("event") == "add" or row.get("event") == "request":
+			items[ident] = dict(row)
+		elif ident in items:
+			items[ident].update(row)
+	return items
+
+
+def _next_id(rows, pattern, key):
+	nums = [int(m.group(1)) for r in rows if (m := pattern.match(str(r.get(key, ""))))]
+	return "MI-%04d" % (max(nums or [0]) + 1) if key == "note_id" else "QREQ-%04d" % (max(nums or [0]) + 1)
+
+
+def _explicit_identity(args):
+	"""Use the live kit lock when it identifies this process; otherwise require explicit and mark it unverified."""
+	m = _master_module()
+	lock = m.read_lock() if m else None
+	pid = lock.get("pid") if isinstance(lock, dict) else None
+	live = bool(pid and m and m.alive(pid))
+	env_pid = next((os.environ.get(k) for k in ("SESSION_MASTER_PID", "CLAUDE_SESSION_PID", "GEMINI_SESSION_PID", "CODEX_SESSION_PID", "OPENAI_SESSION_PID")
+	               if os.environ.get(k, "").isdigit()), None)
+	me = int(env_pid) if env_pid else (m.session_pid() if m else None)
+	env_matches_lock = bool(pid and env_pid and int(env_pid) == int(pid))
+	if live and (not me or int(me) != int(pid)):
+		name = lock.get("name") or "unnamed session"
+		raise ValueError("active master is %s (pid %s); this session is not verified as master" % (name, pid))
+	if pid and env_pid and int(env_pid) != int(pid):
+		name = lock.get("name") or "unnamed session"
+		raise ValueError("master lock belongs to %s (pid %s), while this session reports pid %s; claim master before writing" %
+		                 (name, pid, env_pid))
+	current_lock = bool(live and me and int(me) == int(pid)) or env_matches_lock
+	name = str(getattr(args, "master", None) or ((lock or {}).get("name") if current_lock else "") or "").strip()
+	prov_hint = None
+	if m and live:
+		try:
+			prov_hint = m.session_provider()
+		except Exception:
+			pass
+	provider = _provider(getattr(args, "provider", None) or (lock or {}).get("provider") or prov_hint or os.environ.get("SESSION_MASTER_PROVIDER"))
+	if not name:
+		raise ValueError("master session name is required when no live master lock identifies this session; pass --master NAME")
+	if current_lock and (lock or {}).get("name") and name != lock["name"]:
+		raise ValueError("--master must match live master name %r" % lock["name"])
+	model = str(getattr(args, "model", None) or os.environ.get("MASTER_MODEL") or "").strip() or None
+	return {
+		"provider": provider,
+		"provider_label": PROVIDER_LABELS[provider],
+		"master": name,
+		"session_pid": int(me) if me else None,
+		"fence_token": (lock or {}).get("fence_token") if current_lock else None,
+		"model": model,
+		"identity_verified": bool(live and me and int(me) == int(pid)),
+	}
+
+
+def _with_session_identity(identity, action):
+	"""Make a validated explicit session PID visible to legacy master-only actions for this call only."""
+	m = _master_module()
+	pid = identity.get("session_pid")
+	if not m or not pid:
+		return action()
+	old = m.session_pid
+	m.session_pid = lambda: pid
+	try:
+		return action()
+	finally:
+		m.session_pid = old
+
+
+def _actor(args):
+	identity = _explicit_identity(args)
+	return {"actor_provider": identity["provider"], "actor_master": identity["master"],
+	        "actor_model": identity["model"], "actor_fence_token": identity["fence_token"],
+	        "actor_identity_verified": identity["identity_verified"]}
+
+
+def _note_items(path):
+	return _latest(_read_events(path), "note_id")
+
+
+def _request_items(path):
+	return _latest(_read_events(path), "request_id")
+
+
+def _open_notes(path):
+	return [x for x in _note_items(path).values() if x.get("status", "open") in ("open", "doing", "blocked")]
+
+
+def _pending_requests(path):
+	return [x for x in _request_items(path).values() if x.get("status", "pending") == "pending"]
+
+
+def _display_note(row):
+	provider = row.get("provider", "?")
+	provider_label = row.get("provider_label")
+	provider_text = "%s (%s)" % (provider_label, provider) if provider_label and provider_label != provider else provider
+	print("%s [%s/%s] %s | provider=%s master=%s | %s" % (
+		row.get("note_id", "?"), row.get("status", "open"), row.get("kind", "note"), row.get("title", ""),
+		provider_text, row.get("master", "?"), row.get("created_at", "?")))
+	print("  " + str(row.get("details", "")).replace("\n", "\n  "))
+	for field in ("observed", "expected", "impact", "evidence", "recommendation"):
+		if row.get(field):
+			print("  %s: %s" % (field.capitalize(), str(row[field]).replace("\n", "\n  ")))
+	if row.get("task_id"):
+		print("  Linked task: T%s" % row["task_id"])
+
+
+def register(api):
+	"""Expose the request and improvement workflows as plugin commands, keeping protected master.py unchanged."""
+	project = getattr(api, "project_dir", None) or os.getcwd()
+	notes_path = os.path.join(project, "docs", "master-improvement-ledger.jsonl")
+	requests_path = api.state_path("question-requests.jsonl")
+
+	def note_parser():
+		p = argparse.ArgumentParser(prog="master.py improvements", description="Append-only, cross-provider master improvement ledger")
+		s = p.add_subparsers(dest="action", required=True)
+		add = s.add_parser("add", help="record a self-improvement note or bug")
+		add.add_argument("--kind", choices=("bug", "improvement", "workflow"), required=True)
+		add.add_argument("--title", required=True)
+		add.add_argument("--details", required=True, help="full context and observed behaviour")
+		for field in ("observation", "expected", "impact", "evidence", "recommendation"):
+			add.add_argument("--" + field, dest=field)
+		add.add_argument("--provider")
+		add.add_argument("--master")
+		add.add_argument("--model")
+		add.add_argument("--priority", choices=("low", "medium", "high", "critical"), default="medium")
+		add.add_argument("--task", type=int)
+		ls = s.add_parser("list", help="list open notes; --all includes processed notes")
+		ls.add_argument("--all", action="store_true")
+		ls.add_argument("--json", action="store_true")
+		nxt = s.add_parser("next", help="show the oldest open note for the idle master")
+		show = s.add_parser("show", help="show one note in full")
+		show.add_argument("note_id")
+		for action in ("start", "done", "block", "reopen", "task"):
+			sp = s.add_parser(action, help={"start": "mark a note in progress", "done": "close a processed note",
+				"block": "record a blocker", "reopen": "reopen a note", "task": "create and link a numbered task"}[action])
+			sp.add_argument("note_id")
+			sp.add_argument("--provider")
+			sp.add_argument("--master")
+			sp.add_argument("--model")
+			if action == "done":
+				sp.add_argument("--result", required=True)
+			elif action == "block":
+				sp.add_argument("--reason", required=True)
+		return p
+
+	def question_parser():
+		p = argparse.ArgumentParser(prog="master.py q-request", description="Submit a numbered-question request to the master inbox")
+		p.add_argument("--title", required=True)
+		p.add_argument("--text", required=True, help="question text")
+		p.add_argument("--provider", required=True, help="requesting provider, e.g. codex or gemini")
+		p.add_argument("--from", dest="requester", required=True, help="sub-agent or session name")
+		p.add_argument("--model")
+		p.add_argument("--task", type=int)
+		p.add_argument("--option", action="append", default=[], help="repeat for each option; options are labelled automatically")
+		p.add_argument("--default", help="default option letter (a-z) or explanatory text")
+		return p
+
+	def command_improvements(argv):
+		args = note_parser().parse_args(argv)
+		if args.action == "add":
+			identity = _explicit_identity(args)
+			os.makedirs(os.path.dirname(notes_path), exist_ok=True)
+			with api.lock("master-notes-ledgers", timeout=10.0) as held:
+				if not held:
+					raise RuntimeError("timed out waiting for the master notes ledger lock; nothing was written")
+				rows = _read_events(notes_path)
+				ident = _next_id(rows, NOTE_ID_RE, "note_id")
+				row = {"ts": _timestamp(), "note_id": ident, "event": "add", "status": "open",
+				       "created_at": _timestamp(), "provider": identity["provider"], "provider_label": identity["provider_label"],
+				       "master": identity["master"], "fence_token": identity["fence_token"], "model": identity["model"],
+				       "identity_verified": identity["identity_verified"], "kind": args.kind, "priority": args.priority,
+				       "title": args.title.strip(), "details": args.details.strip()}
+				for field in ("observation", "expected", "impact", "evidence", "recommendation"):
+					value = getattr(args, field)
+					if value and value.strip():
+						row[field] = value.strip()
+				if args.task:
+					row["task_id"] = args.task
+				_append_line(notes_path, row)
+			print("recorded %s in %s" % (ident, os.path.relpath(notes_path, project)))
+			return 0
+		items = _note_items(notes_path)
+		if args.action == "list":
+			rows = sorted(items.values(), key=lambda x: (x.get("created_at", ""), x.get("note_id", "")))
+			if not args.all:
+				rows = [x for x in rows if x.get("status", "open") in ("open", "doing", "blocked")]
+			if args.json:
+				print(json.dumps(rows, ensure_ascii=False, indent=2))
+			else:
+				for row in rows:
+					_display_note(row)
+				if not rows:
+					print("no %s improvement notes" % ("open" if not args.all else ""))
+			return 0
+		if args.action == "next":
+			rows = sorted((x for x in _open_notes(notes_path) if x.get("status", "open") in ("open", "doing")),
+			              key=lambda x: (x.get("created_at", ""), x.get("note_id", "")))
+			if not rows:
+				blocked = sum(1 for x in _open_notes(notes_path) if x.get("status") == "blocked")
+				print("no actionable master improvement notes" + (" (%d blocked; use `improvements list` to review)" % blocked if blocked else ""))
+				return 0
+			_display_note(rows[0])
+			return 0
+		if args.action == "show":
+			row = items.get(args.note_id.upper())
+			if not row:
+				raise ValueError("no such note %s" % args.note_id)
+			_display_note(row)
+			return 0
+		ident = args.note_id.upper()
+		row = items.get(ident)
+		if not row:
+			raise ValueError("no such note %s" % ident)
+			return 2
+		if args.action == "task":
+			identity = _explicit_identity(args)
+			text = "Self-improvement ledger %s: %s\n\n%s\n\nRecommendation: %s" % (
+				ident, row["title"], row["details"], row.get("recommendation", "process the linked improvement note"))
+			n = _with_session_identity(identity, lambda: api.task("[%s] %s" % (ident, row["title"]), text))
+			if n is None:
+				return 1
+			_event_update(api, notes_path, ident, "tasked", args, result="linked T%s" % n, task_id=n)
+			print("created T%s and linked it to %s" % (n, ident))
+			return 0
+		status = {"start": "doing", "done": "done", "block": "blocked", "reopen": "open"}[args.action]
+		changes = {}
+		if args.action == "done":
+			changes["result"] = args.result.strip()
+		elif args.action == "block":
+			changes["reason"] = args.reason.strip()
+		_event_update(api, notes_path, ident, status, args, **changes)
+		print("%s %s" % (ident, status))
+		return 0
+
+	def _event_update(api_, path, ident, status, args, **fields):
+		items_ = _note_items(path)
+		if ident not in items_:
+			raise ValueError("no such note %s" % ident)
+		row = {"ts": _timestamp(), "note_id": ident, "event": status, "status": status}
+		row.update(_actor(args))
+		row.update({k: v for k, v in fields.items() if v not in (None, "")})
+		_append(api_, path, row)
+
+	def command_q_request(argv):
+		args = question_parser().parse_args(argv)
+		provider = _provider(args.provider)
+		options = [x.strip() for x in args.option if x.strip()]
+		if len(options) > 26:
+			raise ValueError("at most 26 options are supported")
+		if args.default and options and len(args.default.strip()) == 1 and args.default.strip().lower() in "abcdefghijklmnopqrstuvwxyz":
+			if ord(args.default.strip().lower()) - 97 >= len(options):
+				raise ValueError("--default must name one of the supplied options")
+		os.makedirs(os.path.dirname(requests_path), exist_ok=True)
+		with api.lock("master-notes-ledgers", timeout=10.0) as held:
+			if not held:
+				raise RuntimeError("timed out waiting for the master notes ledger lock; nothing was written")
+			rows = _read_events(requests_path)
+			ident = _next_id(rows, REQUEST_ID_RE, "request_id")
+			row = {"ts": _timestamp(), "request_id": ident, "event": "request", "status": "pending",
+			       "provider": provider, "provider_label": PROVIDER_LABELS[provider], "requester": args.requester,
+			       "model": args.model, "task_id": args.task, "title": args.title.strip(), "text": args.text.strip(),
+			       "options": options, "default": args.default.strip() if args.default else None}
+			row = {k: v for k, v in row.items() if v not in (None, "")}
+			_append_line(requests_path, row)
+		message = "[Question request %s]\nRequester: %s / %s%s%s\nTitle: %s\nQuestion: %s" % (
+			ident, PROVIDER_LABELS[provider], args.requester, (" / " + args.model) if args.model else "",
+			(" / T%s" % args.task) if args.task else "", row["title"], row["text"])
+		if options:
+			message += "\nOptions: " + " ".join("(%s) %s" % (chr(97 + i), value) for i, value in enumerate(options))
+		if row.get("default"):
+			message += "\nDefault: " + row["default"]
+		post_no = api.post(message)
+		if post_no:
+			_append(api, requests_path, {"ts": _timestamp(), "request_id": ident, "event": "posted", "inbox_post": post_no})
+		print("recorded %s%s; master must review and promote it with `master.py q-promote %s`" % (
+			ident, (" (inbox post #%s)" % post_no) if post_no else "", ident))
+		return 0
+
+	def command_q_requests(argv):
+		p = argparse.ArgumentParser(prog="master.py q-requests", description="List sub-agent question requests awaiting master review")
+		p.add_argument("--all", action="store_true")
+		args = p.parse_args(argv)
+		rows = sorted(_request_items(requests_path).values(), key=lambda x: (x.get("ts", ""), x.get("request_id", "")))
+		if not args.all:
+			rows = [x for x in rows if x.get("status", "pending") == "pending"]
+		for row in rows:
+			print("%s [%s] %s | %s/%s%s" % (row["request_id"], row.get("status", "pending"), row.get("title", ""),
+			      row.get("provider", "?"), row.get("requester", "?"), (" | Q%s" % row["question_id"]) if row.get("question_id") else ""))
+			print("  " + row.get("text", "").replace("\n", "\n  "))
+		if not rows:
+			print("no %s question requests" % ("pending" if not args.all else ""))
+		return 0
+
+	def command_q_promote(argv):
+		p = argparse.ArgumentParser(prog="master.py q-promote", description="Promote a reviewed question request into the master-owned question ledger")
+		p.add_argument("request_id")
+		p.add_argument("--provider")
+		p.add_argument("--master")
+		p.add_argument("--model")
+		args = p.parse_args(argv)
+		ident = args.request_id.upper()
+		row = _request_items(requests_path).get(ident)
+		if not row or row.get("status", "pending") != "pending":
+			raise ValueError("no pending question request %s" % ident)
+		actor = _explicit_identity(args)
+		q = _with_session_identity(actor, lambda: api.ask(row["title"], row["text"], options=row.get("options") or None,
+		                                                   default=row.get("default")))
+		if q is None:
+			print("request remains pending; only the master may promote it", file=sys.stderr)
+			return 1
+		_append(api, requests_path, {"ts": _timestamp(), "request_id": ident, "event": "promoted", "status": "promoted",
+		       "question_id": q, "actor_provider": actor["provider"], "actor_master": actor["master"],
+		       "actor_fence_token": actor["fence_token"], "actor_identity_verified": actor["identity_verified"]})
+		print("promoted %s to Q%s" % (ident, q))
+		return 0
+
+	def command_q_dismiss(argv):
+		p = argparse.ArgumentParser(prog="master.py q-dismiss", description="Dismiss a question request after master review")
+		p.add_argument("request_id")
+		p.add_argument("--reason", required=True)
+		p.add_argument("--provider")
+		p.add_argument("--master")
+		p.add_argument("--model")
+		args = p.parse_args(argv)
+		ident = args.request_id.upper()
+		row = _request_items(requests_path).get(ident)
+		if not row or row.get("status", "pending") != "pending":
+			raise ValueError("no pending question request %s" % ident)
+		_append(api, requests_path, {"ts": _timestamp(), "request_id": ident, "event": "dismissed", "status": "dismissed",
+		       "reason": args.reason.strip(), **_actor(args)})
+		print("dismissed %s" % ident)
+		return 0
+
+	def pending_summary():
+		notes = sorted(_open_notes(notes_path), key=lambda x: (x.get("created_at", ""), x.get("note_id", "")))
+		actionable = [n for n in notes if n.get("status", "open") in ("open", "doing")]
+		blocked = len(notes) - len(actionable)
+		requests = _pending_requests(requests_path)
+		lines = []
+		if actionable:
+			lines.append("master improvement ledger: %d actionable, %d blocked; next %s [%s] %s (`master.py improvements next`; process when idle)" % (
+				len(actionable), blocked, actionable[0]["note_id"], actionable[0].get("kind", "note"), actionable[0].get("title", "")))
+		elif blocked:
+			lines.append("master improvement ledger: no actionable notes, %d blocked (`master.py improvements list` to review blockers)" % blocked)
+		if requests:
+			lines.append("sub-agent question requests: %d pending (`master.py q-requests`; review, then q-promote or q-dismiss)" % len(requests))
+		return lines
+
+	def prompt_context(prompt, data):
+		m = _master_module()
+		lock = m.read_lock() if m else None
+		if not lock or not lock.get("pid"):
+			return None
+		env_pid = next((os.environ.get(k) for k in ("SESSION_MASTER_PID", "CLAUDE_SESSION_PID", "GEMINI_SESSION_PID", "CODEX_SESSION_PID", "OPENAI_SESSION_PID")
+		               if os.environ.get(k, "").isdigit()), None)
+		me = int(env_pid) if env_pid else (m.session_pid() if m else None)
+		if not me or int(me) != int(lock["pid"]):
+			return None
+		lines = pending_summary()
+		if not lines:
+			return None
+		return "MASTER QUEUE: " + " | ".join(lines)
+
+	def claim_line():
+		return pending_summary() or None
+
+	api.command("q-request", command_q_request, help="submit a sub-agent numbered-question request to the master inbox", args="--title T --text TEXT --provider P --from JOB [--option X ...] [--default a]", min_args=1)
+	api.command("q-requests", command_q_requests, help="list pending sub-agent question requests", args="[--all]")
+	api.command("q-promote", command_q_promote, help="promote a reviewed question request into the master-owned question ledger", args="QREQ-ID", min_args=1)
+	api.command("q-dismiss", command_q_dismiss, help="dismiss a question request after master review", args="QREQ-ID --reason TEXT", min_args=1)
+	api.command("improvements", command_improvements, help="append, inspect, and process the cross-provider master improvement ledger", args="add|list|next|show|start|done|block|reopen|task ...", min_args=1)
+	api.on_claim(claim_line)
+	api.on_status(claim_line)
+	api.on_prompt(prompt_context)

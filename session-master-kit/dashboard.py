@@ -1281,6 +1281,51 @@ def _collect_questions_detail():
 		pass
 	return open_questions, questions_detail
 
+
+def _collect_improvement_notes_detail(path=None):
+	"""Collect active self-improvement notes from the append-only project ledger."""
+	try:
+		notes_path = path or os.path.join(M.PROJECT, "docs", "master-improvement-ledger.jsonl")
+		items = {}
+		with open(notes_path, encoding="utf-8") as f:
+			for line in f:
+				if not line.strip():
+					continue
+				row = json.loads(line)
+				ident = row.get("note_id")
+				if not ident:
+					continue
+				if row.get("event") == "add":
+					items[ident] = dict(row)
+				elif ident in items:
+					items[ident].update(row)
+		active = [row for row in items.values() if row.get("status", "open") in ("open", "doing", "blocked")]
+		status_order = {"doing": 0, "open": 1, "blocked": 2}
+		return sorted(active, key=lambda row: (status_order.get(row.get("status", "open"), 1), row.get("created_at", ""), row.get("note_id", "")))
+	except Exception:
+		return []
+
+
+def _render_improvement_notes(notes, e):
+	"""Render active ledger notes so improvement context is visible beside dashboard work."""
+	if not notes:
+		return "<p class='muted'>No open self-improvement notes.</p>"
+	rows = []
+	for note in notes:
+		status = str(note.get("status") or "open")
+		priority = str(note.get("priority") or "medium")
+		meta = " · ".join(str(x) for x in (note.get("note_id"), note.get("provider_label") or note.get("provider"), str(note.get("created_at") or "")[:10]) if x)
+		next_html = f"<div class='task-meta' style='margin-top:5px'><b>Next:</b> {e(note.get('recommendation'))}</div>" if note.get("recommendation") else ""
+		rows.append(
+			f"<div class='task-item'>"
+			f"<div class='task-head'><span class='task-title'><b>{e(note.get('note_id') or '')}</b> · {e(note.get('title') or '')}</span>"
+			f"<span class='pill-group'><span class='pill imp-{e(priority)}'>{e(priority)}</span><span class='pill pill-{e(status)}'>{e(status)}</span></span></div>"
+			f"<div class='task-meta muted'>{e(meta)}</div>"
+			f"<div style='margin-top:5px;white-space:pre-wrap'>{e(note.get('details') or '')}</div>"
+			+ next_html + "</div>"
+		)
+	return "<div class='tasks-open-list'>" + "".join(rows) + "</div>"
+
 _LAST_STATS_REFRESH = [0.0]
 _STATS_REFRESH_INTERVAL = 15.0
 
@@ -1689,6 +1734,8 @@ def collect_snapshot():
 	open_tasks, tasks_detail = _collect_tasks_detail(task_usage=task_usage)
 	recent_done_tasks = _collect_recent_done_tasks(task_usage=task_usage)
 	open_questions, questions_detail = _collect_questions_detail()
+	# Keep improvement notes in the snapshot so the dashboard panel shares the same consistent render data.
+	improvement_notes_detail = _collect_improvement_notes_detail()
 	pricing = M.CONFIG.get("pricing")
 	total_in = sum(int(r.get("total_in") or 0) for r in stats_rows)
 	cache_read = sum(int(r.get("cache_read") or 0) for r in stats_rows)
@@ -1847,6 +1894,7 @@ def collect_snapshot():
 		"recent_done_tasks": recent_done_tasks,
 		"open_questions": open_questions,
 		"questions_detail": questions_detail,
+		"improvement_notes_detail": improvement_notes_detail,
 		"file_locks": file_locks,
 		"sqlite": sqlite_stats,
 	}
@@ -2179,6 +2227,7 @@ def render_html(snap, auto_refresh=True):
 			f"<div class='tasks-recent-list' style='margin-top:8px'>{done_cards}</div></details>"
 		)
 	q_html = _render_question_cards(snap.get("questions_detail") or [], snap["open_questions"], e, closable=bool(auto_refresh))
+	improvement_notes_html = _render_improvement_notes(snap.get("improvement_notes_detail") or [], e)
 	try:
 		task_cats = list(M._submod("ledger").T_CATEGORIES)
 	except Exception:
@@ -2719,6 +2768,12 @@ def render_html(snap, auto_refresh=True):
     <h2>Open Questions ({len(snap['open_questions'])}) <span class="muted" style="font-weight:400;text-transform:none">(click for details)</span></h2>
     <div class="card-body">
       {q_html}
+    </div>
+  </div>
+  <div class="card card-wide" data-panel-id="improvements" draggable="true">
+    <h2>Self-improvement Notes ({len(snap.get('improvement_notes_detail') or [])})</h2>
+    <div class="card-body">
+      {improvement_notes_html}
     </div>
   </div>
   <div class="card" data-panel-id="procs" draggable="true">
