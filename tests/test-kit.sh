@@ -12,7 +12,17 @@ else
 fi
 export CLAUDE_SESSION_PID=$$ CLAUDE_PROJECT_DIR="$P" CLAUDE_MASTER_DIR="$T/state" MASTER_NO_CAFFEINE=1 MASTER_QUESTIONS_FILE="$T/q.md"
 M() { python3 -I "$P/session-master-kit/master.py" "$@"; }
-fail=0; ok() { if [ "$1" = 0 ]; then echo "PASS $2"; else echo "FAIL $2"; fail=1; fi; }
+fail=0
+ok() {
+	if [ "$1" = 0 ]; then
+		echo "PASS $2"
+	else
+		echo "FAIL $2"
+		# Surface only the fixed test label when Actions logs require sign-in.
+		if [ "${GITHUB_ACTIONS:-}" = true ]; then echo "::warning title=Kit test failed::$2"; fi
+		fail=1
+	fi
+}
 cmp -s "$P/VERSION" "$P/session-master-kit/VERSION" && [ "$(M version 2>&1 | grep -o '[0-9]*\.[0-9]*\.[0-9]*' | head -1)" = "$(tr -d ' \r\n' <"$P/VERSION")" ]; ok $? "VERSION files equal and master.py version matches (10.3.0)"
 M --help 2>&1 | grep -q "status-all"; ok $? "usage lists v7 commands"
 M --help 2>&1 | grep -q "t-add"; ok $? "usage lists v8 t-add"
