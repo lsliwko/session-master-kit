@@ -24,6 +24,21 @@ if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
 	sys.argv = [sys.argv[0]] + sys.argv[2:]
 
 
+def fake_provider(directory, name, source):
+	"""Install a CLI discoverable by shutil.which and executable by subprocess on each runner."""
+	base = os.path.join(directory, name)
+	if os.name == "nt":
+		with open(base + ".py", "w", encoding="utf-8") as script:
+			script.write(source)
+		with open(base + ".cmd", "w", encoding="utf-8") as launcher:
+			launcher.write(f'@"{sys.executable}" -I "%~dp0{name}.py" %*\n')
+		return base + ".cmd"
+	with open(base, "w", encoding="utf-8") as script:
+		script.write("#!" + sys.executable + "\n" + source)
+	os.chmod(base, 0o755)
+	return base
+
+
 class TestV1050Enhancements(unittest.TestCase):
 	def setUp(self):
 		self.tmp = tempfile.mkdtemp(prefix="smk1050_")
@@ -1079,15 +1094,13 @@ class TestV1050Enhancements(unittest.TestCase):
 		# A fake signed-in app-server proves live account data supersedes an older local rollout snapshot.
 		fake_bin = os.path.join(self.tmp, "fake-codex-bin")
 		os.makedirs(fake_bin, exist_ok=True)
-		fake_codex = os.path.join(fake_bin, "codex")
-		with open(fake_codex, "w", encoding="utf-8") as cf:
-			cf.write("#!" + sys.executable + "\nimport json, sys\n"
-			         "for line in sys.stdin:\n"
-			         " m=json.loads(line); method=m.get('method'); rid=m.get('id')\n"
-			         " if rid is None: continue\n"
-			         " result={} if method == 'initialize' else {'rateLimits': {'planType':'plus', 'primary': {'usedPercent': 41, 'windowDurationMins': 10080, 'resetsAt': 1893456000}}}\n"
-			         " print(json.dumps({'jsonrpc':'2.0','id':rid,'result':result}), flush=True)\n")
-		os.chmod(fake_codex, 0o755)
+		fake_provider(fake_bin, "codex",
+		              "import json, sys\n"
+		              "for line in sys.stdin:\n"
+		              " m=json.loads(line); method=m.get('method'); rid=m.get('id')\n"
+		              " if rid is None: continue\n"
+		              " result={} if method == 'initialize' else {'rateLimits': {'planType':'plus', 'primary': {'usedPercent': 41, 'windowDurationMins': 10080, 'resetsAt': 1893456000}}}\n"
+		              " print(json.dumps({'jsonrpc':'2.0','id':rid,'result':result}), flush=True)\n")
 		env_live = dict(env_c)
 		env_live["PATH"] = fake_bin + os.pathsep + env_live.get("PATH", "")
 		r_live = subprocess.run(
@@ -1874,7 +1887,6 @@ class TestV1050Enhancements(unittest.TestCase):
 		mock_dir = os.path.join(self.tmp, "mock-agy")
 		os.makedirs(mock_dir, exist_ok=True)
 		counter_file = os.path.join(mock_dir, "calls.txt")
-		mock_agy = os.path.join(mock_dir, "agy")
 		future_wk = datetime.datetime.fromtimestamp(now_ts + 5 * 86400, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 		future_5h = datetime.datetime.fromtimestamp(now_ts + 7200, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 		payload = {
@@ -1900,13 +1912,9 @@ class TestV1050Enhancements(unittest.TestCase):
 				},
 			},
 		}
-		with open(mock_agy, "w", encoding="utf-8") as af:
-			af.write(
-				"#!/bin/sh\n"
-				f"echo x >> '{counter_file}'\n"
-				f"cat <<'EOF'\n{json.dumps(payload)}\nEOF\n"
-			)
-		os.chmod(mock_agy, 0o755)
+		mock_agy = fake_provider(mock_dir, "agy",
+		                         f"with open({counter_file!r}, 'a') as counter: print('x', file=counter)\n"
+		                         f"print({json.dumps(payload)!r})\n")
 
 		# 2. Fake Claude transcript from 6 hours ago (>1h!) with seven_day rate_limit_info & future resetsAt
 		claude_home = os.path.join(self.tmp, "claude-7d")
