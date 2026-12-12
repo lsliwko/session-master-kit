@@ -588,8 +588,10 @@ def _percentile(vals, pct):
 def _read_sqlite_metrics():
 	"""Read recorded SQLite query metrics from .state/sqlite-metrics.jsonl grouped by DB key."""
 	by_db = {}
+	rag_reads = {}
 	all_ms = []
 	total_errors = 0
+	metric_rows = 0
 	for row in M._jsonl(_sqlite_metrics_path()):
 		if not isinstance(row, dict):
 			continue
@@ -614,14 +616,29 @@ def _read_sqlite_metrics():
 			"ms": round(ms, 3),
 			"ok": ok,
 		}
+		# Result counts measure search yield, not SQLite's internal pager-cache hit rate.
+		try:
+			result_count = max(0, int(row["result_count"]))
+		except (KeyError, TypeError, ValueError):
+			result_count = None
+		if result_count is not None:
+			rec["result_count"] = result_count
+			tool = rec["tool"]
+			if tool in ("doc-search", "code-search"):
+				stats = rag_reads.setdefault(tool, {"read_count": 0, "matched_reads": 0, "empty_reads": 0, "result_rows": 0, "ms": []})
+				stats["read_count"] += 1
+				stats["matched_reads" if result_count else "empty_reads"] += 1
+				stats["result_rows"] += result_count
+				stats["ms"].append(ms)
 		bucket = by_db.setdefault(db_key, {"ms": [], "errors": 0, "recent": []})
 		bucket["ms"].append(ms)
+		metric_rows += 1
 		if not ok:
 			bucket["errors"] += 1
 			total_errors += 1
 		bucket["recent"].append(rec)
 		all_ms.append(ms)
-	return by_db, all_ms, total_errors
+	return by_db, all_ms, total_errors, rag_reads, metric_rows
 
 
 def _discover_sqlite_dbs():
@@ -805,7 +822,18 @@ def _inspect_sqlite_db(rel, full):
 
 def _collect_sqlite_stats():
 	"""Collect size, storage/PRAGMA, row counts, and query timing metrics for all SQLite DBs."""
-	metrics_by_db, all_ms, total_errors = _read_sqlite_metrics()
+	metrics_by_db, all_ms, total_errors, rag_read_metrics, metric_rows = _read_sqlite_metrics()
+	rag_reads = {}
+	for tool, row in rag_read_metrics.items():
+		count = row["read_count"]
+		rag_reads[tool] = {
+			"read_count": count,
+			"matched_reads": row["matched_reads"],
+			"empty_reads": row["empty_reads"],
+			"result_rows": row["result_rows"],
+			"yield_pct": round(row["matched_reads"] * 100.0 / count, 1) if count else 0.0,
+			"avg_command_ms": round(sum(row["ms"]) / count, 2) if count else None,
+		}
 	dbs = []
 	for rel, full in _discover_sqlite_dbs():
 		d = _inspect_sqlite_db(rel, full)
@@ -872,6 +900,8 @@ def _collect_sqlite_stats():
 		"p95_query_ms": round(_percentile(all_ms, 95) or 0.0, 2) if all_ms else None,
 		"max_query_ms": round(max(all_ms), 2) if all_ms else None,
 		"avg_probe_ms": round(sum(probe_vals) / len(probe_vals), 2) if probe_vals else None,
+		"rag_reads": rag_reads,
+		"recorded_metric_rows": metric_rows,
 		"dbs": dbs,
 	}
 
@@ -1466,7 +1496,7 @@ def _collect_window_breakdowns(stats_rows):
 	}
 
 
-_HOURLY_CACHE = {"ts": 0.0, "data": None}
+_HOURLY_CACHE = {}
 
 
 def _iso_to_utc_epoch(s):
@@ -1483,18 +1513,21 @@ def _iso_to_utc_epoch(s):
 	return None
 
 
-def _collect_hourly_tokens_24h(stats_rows, now=None):
-	"""Return (all_buckets, by_provider_dict) of 24 hourly token buckets over the last 24h."""
+def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1):
+	"""Return hourly token buckets for a trailing window, cached per range for dashboard refreshes."""
 	now_ts = time.time() if now is None else float(now)
-	if now is None and _HOURLY_CACHE["data"] is not None and (now_ts - _HOURLY_CACHE["ts"]) < 15.0:
-		return _HOURLY_CACHE["data"]
+	window_days = max(1, int(window_days))
+	hour_count = window_days * 24
+	cache = _HOURLY_CACHE.get(window_days)
+	if now is None and cache and (now_ts - cache["ts"]) < 15.0:
+		return cache["data"]
 
 	end_hour = int(now_ts // 3600) * 3600
-	start_hour = end_hour - 23 * 3600
+	start_hour = end_hour - (hour_count - 1) * 3600
 
 	def _empty_buckets():
 		out = {}
-		for i in range(24):
+		for i in range(hour_count):
 			h = start_hour + i * 3600
 			out[h] = {
 				"epoch": h,
@@ -1603,23 +1636,22 @@ def _collect_hourly_tokens_24h(stats_rows, now=None):
 				r_in = r.get("fresh")
 			_add(r_prov, st_ep, r_in, r_cc, r_out, r.get("cache_read"), r.get("requests") or 1)
 
-	ordered = {p: [bm[start_hour + i * 3600] for i in range(24)] for p, bm in by_prov.items()}
+	ordered = {p: [bm[start_hour + i * 3600] for i in range(hour_count)] for p, bm in by_prov.items()}
 	res = (ordered["all"], ordered)
 	if now is None:
-		_HOURLY_CACHE["ts"] = now_ts
-		_HOURLY_CACHE["data"] = res
+		_HOURLY_CACHE[window_days] = {"ts": now_ts, "data": res}
 	return res
 
 
 _PROV_LABELS = {"all": "All providers", "claude": "Claude Code", "gemini": "Gemini", "gpt": "OpenAI / GPT"}
 
 
-def _render_token_chart_24h(buckets_by_prov, e):
-	"""Render a zero-dependency dark-theme SVG stacked bar chart for the last 24h per provider (Fresh In/Out vs All + Cache Read)."""
+def _render_token_chart_24h(buckets_by_prov, e, chart_id="chart", range_label="last 24 hours", include_provider_select=True):
+	"""Render a range-specific SVG stacked bar chart while retaining shared provider and series controls."""
 	if isinstance(buckets_by_prov, list):
 		buckets_by_prov = {"all": buckets_by_prov}
 	if not buckets_by_prov or not buckets_by_prov.get("all"):
-		return "", "<p class='muted'>No token usage in the last 24h</p>"
+		return "", f"<p class='muted'>No token usage in {e(range_label)}</p>"
 
 	prov_keys = ["all"] + [p for p in ("claude", "gemini", "gpt") if p in buckets_by_prov]
 	for p in sorted(buckets_by_prov):
@@ -1670,11 +1702,11 @@ def _render_token_chart_24h(buckets_by_prov, e):
 			if not group_rects:
 				group_rects.append(f"<rect x='{x:.1f}' y='{pad_t + plot_h - 1.5:.1f}' width='{bar_w:.1f}' height='1.5' fill='#2b313f'/>")
 			bars.append(f"<g><title>{e(tip)}</title>{''.join(group_rects)}</g>")
-			if idx % 3 == 0 or idx == len(buckets) - 1:
+			if idx % max(1, len(buckets) // 6) == 0 or idx == len(buckets) - 1:
 				lx = x + bar_w / 2.0
 				labels.append(f"<text x='{lx:.1f}' y='{h - 6}' text-anchor='middle' fill='#8b949e' font-size='10'>{e(b.get('hour', ''))}</text>")
 		return (
-			f"<svg viewBox='0 0 {w} {h}' style='width:100%;height:auto;display:block' role='img' aria-label='Token usage last 24 hours'>"
+			f"<svg viewBox='0 0 {w} {h}' style='width:100%;height:auto;display:block' role='img' aria-label='Token usage {e(range_label)}'>"
 			f"{''.join(grid)}{''.join(bars)}{''.join(labels)}</svg>"
 		)
 
@@ -1701,13 +1733,57 @@ def _render_token_chart_24h(buckets_by_prov, e):
 		disp = "" if p == "all" else " style='display:none'"
 		views.append(
 			f"<div class='chart-prov-view' data-chart-prov='{e(p)}'{disp}>"
-			f"<div class='chart-mode-fresh'{' id=\"smk-chart-fresh\"' if p == 'all' else ''}>{_build_svg(buckets, False)}</div>"
-			f"<div class='chart-mode-all'{' id=\"smk-chart-all\"' if p == 'all' else ''} style='display:none'>{_build_svg(buckets, True)}</div>"
+			f"<div class='chart-mode-fresh'{f' id=\"smk-chart-fresh\"' if p == 'all' and chart_id == 'chart' else (f' id=\"smk-chart-{e(chart_id)}-fresh\"' if p == 'all' else '')}>{_build_svg(buckets, False)}</div>"
+			f"<div class='chart-mode-all'{f' id=\"smk-chart-all\"' if p == 'all' and chart_id == 'chart' else (f' id=\"smk-chart-{e(chart_id)}-all\"' if p == 'all' else '')} style='display:none'>{_build_svg(buckets, True)}</div>"
 			f"{legend}"
 			f"</div>"
 		)
-	select_html = f"<select id='smk-chart-provider' class='chart-select' aria-label='Filter token chart by provider'>{''.join(opts)}</select>"
+	select_html = f"<select id='smk-chart-provider' class='chart-select' aria-label='Filter token chart by provider'>{''.join(opts)}</select>" if include_provider_select else ""
 	return select_html, f"<div class='chart-wrap'>{''.join(views)}</div>"
+
+
+_TOKEN_CHART_RANGES = (("24h", "24 hours", 1), ("weekly", "Weekly", 7), ("2weeks", "2 weeks", 14), ("monthly", "Monthly", 30))
+
+
+def _rollup_token_buckets(buckets, days):
+	"""Aggregate the trailing hourly buckets into daily bars for longer chart ranges."""
+	window = list(buckets or [])[-int(days) * 24:]
+	if days == 1:
+		return window
+	rolled = []
+	for start in range(0, len(window), 24):
+		group = window[start:start + 24]
+		if not group:
+			continue
+		row = {"epoch": group[0].get("epoch"), "hour": time.strftime("%b %d", time.localtime(group[0].get("epoch") or 0))}
+		for key in ("input", "cache_creation", "output", "cache_read", "fresh", "requests"):
+			row[key] = sum(int(b.get(key) or 0) for b in group)
+		rolled.append(row)
+	return rolled
+
+
+def _render_token_chart_ranges(buckets_by_prov, e, chart_key, default_range, include_provider_select=False):
+	"""Render selectable hourly/daily chart views with the requested range selected by default."""
+	select_id = "smk-chart-range-" + chart_key
+	select = "<select id='%s' class='chart-select chart-range-select' data-chart-range-select='%s' aria-label='Token usage range'>%s</select>" % (
+		e(select_id), e(chart_key), "".join(
+			"<option value='%s'%s>%s</option>" % (e(key), " selected" if key == default_range else "", e(label))
+			for key, label, _days in _TOKEN_CHART_RANGES
+		))
+	provider_select = ""
+	views = []
+	for key, label, days in _TOKEN_CHART_RANGES:
+		rolled = {prov: _rollup_token_buckets(rows, days) for prov, rows in (buckets_by_prov or {}).items()}
+		range_dom_id = "chart" if chart_key == "upper" and key == "24h" else chart_key + "-" + key
+		this_select, chart_html = _render_token_chart_24h(
+			rolled, e, chart_id=range_dom_id, range_label=label,
+			include_provider_select=include_provider_select and key == "24h",
+		)
+		if this_select:
+			provider_select = this_select
+		display = "" if key == default_range else " style='display:none'"
+		views.append("<div class='chart-range-view' data-chart-range='%s'%s>%s</div>" % (e(key), display, chart_html))
+	return provider_select, select, "<div class='chart-range-group' data-chart-group='%s'>%s</div>" % (e(chart_key), "".join(views))
 
 
 def collect_snapshot():
@@ -1750,6 +1826,8 @@ def collect_snapshot():
 	latest_ctx = 0
 	latest_model = ""
 	latest_prov = ""
+	latest_start = ""
+	latest_duration_s = None
 	for r in stats_rows:
 		prov = r.get("provider") or "claude"
 		bp = by_provider.setdefault(prov, {"sessions": 0, "fresh": 0, "total_in": 0, "est_usd": 0.0})
@@ -1763,6 +1841,7 @@ def collect_snapshot():
 			latest_ctx = int(r.get("last_context") or r.get("peak_context") or latest_ctx)
 			latest_model = r.get("model") or latest_model
 			latest_prov = prov
+			latest_start, latest_duration_s = _recorded_session_timing(r)
 
 	mc = M.CONFIG.get("main_context") if isinstance(M.CONFIG.get("main_context"), dict) else {}
 	lim = P.resolve_provider_limits(mc, defaults={"soft": 200000, "hard": 300000})
@@ -1785,6 +1864,7 @@ def collect_snapshot():
 		cap = _subagent_cap(prov)
 		last_c = int(r.get("last_context") or r.get("peak_context") or 0)
 		peak_c = int(r.get("peak_context") or last_c)
+		recorded_start, recorded_duration_s = _recorded_session_timing(r)
 		raw_name = kind[6:] if kind.startswith("agent:") else kind
 		raw_name = raw_name.strip(":") or os.path.splitext(os.path.basename(r.get("file") or "agent"))[0]
 		key = r.get("file") or f"{raw_name}:{r.get('start') or ''}"
@@ -1803,7 +1883,8 @@ def collect_snapshot():
 			"cap": cap,
 			"pct": min(100, int(last_c * 100 / max(cap, 1))),
 			"requests": int(r.get("requests") or 0),
-			"start": r.get("start") or "",
+			"start": recorded_start,
+			"duration_s": recorded_duration_s,
 			"state": matched_state,
 		}
 
@@ -1824,6 +1905,7 @@ def collect_snapshot():
 				"pct": 0,
 				"requests": 0,
 				"start": "",
+				"duration_s": None,
 				"state": "RUNNING",
 			}
 
@@ -1842,7 +1924,9 @@ def collect_snapshot():
 	inbox_unread = max(0, len(inbox_posts) - int(inbox_cur or 0))
 	usage_reports = _collect_window_breakdowns(stats_rows)
 
-	hourly_all, hourly_by_prov = _collect_hourly_tokens_24h(stats_rows)
+	token_usage_30d_all, token_usage_30d_by_prov = _collect_hourly_tokens_24h(stats_rows, window_days=30)
+	hourly_all = token_usage_30d_all[-24:]
+	hourly_by_prov = {prov: buckets[-24:] for prov, buckets in token_usage_30d_by_prov.items()}
 	master_prov = lock.get("provider") or latest_prov or ""
 	observed_acts = [k for k, _ in sorted(by_activity.items(), key=lambda kv: -kv[1])[:30]]
 	general_settings = _read_general_settings(master_provider=master_prov, extra_activities=observed_acts)
@@ -1864,6 +1948,8 @@ def collect_snapshot():
 		"general_settings": general_settings,
 		"context": {
 			"last_tokens": latest_ctx,
+			"start": latest_start,
+			"duration_s": latest_duration_s,
 			"soft": int(lim.get("soft", 200000)),
 			"hard": int(lim.get("hard", 300000)),
 			"model": latest_model,
@@ -1886,6 +1972,7 @@ def collect_snapshot():
 		"usage_windows": usage_reports["windows"],
 		"hourly_tokens_24h": hourly_all,
 		"hourly_tokens_24h_by_provider": hourly_by_prov,
+		"token_usage_30d_by_provider": token_usage_30d_by_prov,
 		"tokens_by_task_group": usage_reports["by_task_group"],
 		"tokens_by_agent": usage_reports["by_agent"],
 		"procs": procs,
@@ -1941,6 +2028,16 @@ def _fmt_dur(sec):
 	h, rem = divmod(s, 3600)
 	m = rem // 60
 	return (f"{h}h {m}m" if h else f"{m}m")
+
+
+def _recorded_session_timing(row):
+	"""Use stored first-event time and elapsed transcript span; span can include idle gaps."""
+	start = (row.get("start") or "").strip()
+	try:
+		duration_s = int(row["duration_s"]) if row.get("duration_s") is not None else None
+	except (TypeError, ValueError):
+		duration_s = None
+	return start, duration_s
 
 
 def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False):
@@ -2174,6 +2271,9 @@ def render_html(snap, auto_refresh=True):
 	pct = min(100, int(ctx["last_tokens"] * 100 / max(ctx["hard"], 1)))
 	bar_cls = "danger" if ctx["last_tokens"] >= ctx["hard"] else ("warn" if ctx["last_tokens"] >= ctx["soft"] else "ok")
 	m = snap["master"]
+	ctx_started = e(ctx.get("start") or "—")
+	ctx_span = e(_fmt_dur(ctx.get("duration_s")))
+	timing_title = "Session span is the first-to-last recorded event and may include idle gaps."
 
 	prov_rows = "".join(
 		f"<tr class='data-row' data-prov='{e(p)}' data-sessions='{v['sessions']}' data-fresh='{v['fresh']}' data-total-in='{v['total_in']}' data-usd='{v['est_usd']:.6f}'><td>{e(p)}</td><td>{v['sessions']}</td><td>{_fmt_k(v['fresh'])}</td><td>{_fmt_k(v['total_in'])}</td><td>${v['est_usd']:.2f}</td></tr>"
@@ -2200,6 +2300,8 @@ def render_html(snap, auto_refresh=True):
 			sc_cls = "danger" if sc_last >= sc_cap else ("warn" if sc_last >= sc_soft else "ok")
 			sc_st = (sc.get("state") or "RECORDED").upper()
 			sc_pill = "in_progress" if sc_st == "RUNNING" else "idle"
+			sc_started = e(sc.get("start") or "—")
+			sc_span = e(_fmt_dur(sc.get("duration_s")))
 			sc_meta = " · ".join(x for x in (sc.get("provider"), sc.get("model")) if x)
 			peak_note = f" (peak {_fmt_k(sc_peak)})" if sc_peak > sc_last else ""
 			sub_rows.append(
@@ -2208,6 +2310,7 @@ def render_html(snap, auto_refresh=True):
 				f"{' <span class=\"muted\">' + e(sc_meta) + '</span>' if sc_meta else ''}</span>"
 				f"<span><span class='muted'>{_fmt_k(sc_last)} / {_fmt_k(sc_cap)}{peak_note}</span> "
 				f"<span class='pill pill-{sc_pill}'>{e(sc_st)}</span></span></div>"
+				f"<div class='muted' title='{e(timing_title)}'>Started {sc_started} · Session span {sc_span}</div>"
 				f"<div class='meter meter-sm'><div class='{sc_cls}' style='width:{max(2, sc_pct) if sc_last else 0}%'></div></div>"
 				f"</div>"
 			)
@@ -2216,7 +2319,8 @@ def render_html(snap, auto_refresh=True):
 		subctx_html = "<div class='subctx-wrap muted' style='font-size:11px'>Subagents: none active or recorded yet</div>"
 
 	task_html = f"<div class='tasks-open-list'>{_render_task_cards(snap.get('tasks_detail') or [], snap['open_tasks'], e, closable=bool(auto_refresh))}</div>"
-	chart_select_html, chart_24h_html = _render_token_chart_24h(snap.get("hourly_tokens_24h_by_provider") or snap.get("hourly_tokens_24h") or [], e)
+	chart_provider_select_html, chart_upper_range_select_html, chart_upper_html = _render_token_chart_ranges(snap.get("token_usage_30d_by_provider") or {}, e, "upper", "24h", include_provider_select=True)
+	_, chart_lower_range_select_html, chart_lower_html = _render_token_chart_ranges(snap.get("token_usage_30d_by_provider") or {}, e, "lower", "weekly")
 	recent_done = snap.get("recent_done_tasks") or []
 	if recent_done:
 		done_cards = _render_task_cards(recent_done, [], e, closable=False)
@@ -2477,6 +2581,28 @@ def render_html(snap, auto_refresh=True):
 		f"Freelist: <b>{_fmt_bytes(sq.get('total_wasted_bytes', 0))}</b> ({sq.get('wasted_pct', 0):.1f}%) · "
 		f"Avg probe: <b>{_fmt_ms(sq.get('avg_probe_ms'))}</b>{sq_err_html}</div>"
 	)
+	rag_tools = (("doc-search", "Docs RAG"), ("code-search", "Code RAG"))
+	rag_rows = []
+	for tool, label in rag_tools:
+		metric = (sq.get("rag_reads") or {}).get(tool) or {}
+		count = int(metric.get("read_count") or 0)
+		if count:
+			yield_html = f"{float(metric.get('yield_pct') or 0.0):.1f}%"
+			avg_html = _fmt_ms(metric.get("avg_command_ms"))
+		else:
+			yield_html = avg_html = "—"
+		rag_rows.append(
+			f"<tr><td>{label}</td><td>{count}</td><td>{int(metric.get('matched_reads') or 0)}</td>"
+			f"<td>{int(metric.get('empty_reads') or 0)}</td><td>{yield_html}</td>"
+			f"<td>{int(metric.get('result_rows') or 0)}</td><td>{avg_html}</td></tr>"
+		)
+	sq_rag_html = (
+		"<div class='sq-rag-metrics' style='margin:10px 0'>"
+		"<h3 style='margin:0 0 4px'>RAG read yield</h3>"
+		f"<div class='muted' style='margin-bottom:6px'>A matched read returned at least one indexed result; this is not SQLite's internal page-cache hit rate. Content-free metrics: {int(sq.get('recorded_metric_rows') or 0)} retained SQLite operations (rolls over to the last 1,000 after 256 KiB).</div>"
+		"<table><tr><th>Index</th><th>Read calls</th><th>With results</th><th>Empty</th><th>Yield</th><th>Result rows</th><th>Avg command</th></tr>"
+		+ "".join(rag_rows) + "</table></div>"
+	)
 
 	return f"""<!doctype html>
 <html lang="en">
@@ -2695,6 +2821,7 @@ def render_html(snap, auto_refresh=True):
     <div class="card-body">
       <div class="kpi">{_fmt_k(ctx['last_tokens'])} <span class="muted" style="font-size:12px">/ {_fmt_k(ctx['hard'])} hard</span></div>
       <div class="meter"><div class="{bar_cls}" style="width:{pct}%"></div></div>
+      <div class="muted" title="{e(timing_title)}">Started {ctx_started} · Session span {ctx_span}</div>
       <div class="muted">Soft {_fmt_k(ctx['soft'])} · Hard {_fmt_k(ctx['hard'])} · Master: {e(m['name'])} ({'ALIVE' if m['alive'] else 'idle'}{fence_badge_html}){inbox_badge_html}</div>
       {subctx_html}
     </div>
@@ -2725,15 +2852,25 @@ def render_html(snap, auto_refresh=True):
   </div>
   <div class="card card-wide" data-panel-id="chart-24h" draggable="true">
     <div class="chart-head">
-      <h2 style="margin:0">Token Usage (Last 24h)</h2>
+      <h2 class="token-chart-title" style="margin:0">Token Usage (Last 24h)</h2>
       <div class="chart-tabs">
-        {chart_select_html}
+        {chart_upper_range_select_html}
+        {chart_provider_select_html}
         <button type="button" class="chart-tab active" data-chart-mode="fresh">Fresh (In / Out)</button>
         <button type="button" class="chart-tab" data-chart-mode="all">All (+ Cache Read)</button>
       </div>
     </div>
     <div class="card-body">
-      {chart_24h_html}
+      {chart_upper_html}
+    </div>
+  </div>
+  <div class="card card-wide" data-panel-id="chart-history" draggable="true">
+    <div class="chart-head">
+      <h2 class="token-chart-title" style="margin:0">Token Usage (Weekly)</h2>
+      <div class="chart-tabs">{chart_lower_range_select_html}<span class="muted">Provider and series controls above apply to both charts</span></div>
+    </div>
+    <div class="card-body">
+      {chart_lower_html}
     </div>
   </div>
   <div class="card" data-panel-id="task-groups" draggable="true">
@@ -2796,6 +2933,7 @@ def render_html(snap, auto_refresh=True):
         <div class="sq-kpi"><div class="sq-kpi-lbl">Avg Query</div><div class="sq-kpi-val">{sq_q_kpi}</div><div class="sq-kpi-sub">{sq_q_sub}</div></div>
         <div class="sq-kpi"><div class="sq-kpi-lbl">Total Rows</div><div class="sq-kpi-val">{_fmt_k(sq.get('total_rows', 0))}</div><div class="sq-kpi-sub">{sq.get('total_tables', 0)} tables · {sq.get('wasted_pct', 0):.1f}% free</div></div>
       </div>
+      {sq_rag_html}
       <table><tr><th>Database</th><th>Size</th><th>Avg Query</th><th>Rows</th><th>Mode / Free</th></tr>{sq_table_rows}</table>
       {sq_summary_line}
     </div>
@@ -3550,6 +3688,28 @@ def render_html(snap, auto_refresh=True):
     }}
     updateSettingsBtnState('chart-24h');
   }}
+  // Keep each chart range independent and cookie-persisted while sharing the provider/series controls.
+  function setTokenChartRange(chartKey, range) {{
+    const choices = ['24h', 'weekly', '2weeks', 'monthly'];
+    const fallback = chartKey === 'upper' ? '24h' : 'weekly';
+    const target = choices.indexOf(range) >= 0 ? range : fallback;
+    const group = document.querySelector('.chart-range-group[data-chart-group="' + chartKey + '"]');
+    if (!group) return;
+    group.querySelectorAll('.chart-range-view').forEach(function(view) {{
+      view.style.display = view.dataset.chartRange === target ? '' : 'none';
+    }});
+    const selector = document.querySelector('.chart-range-select[data-chart-range-select="' + chartKey + '"]');
+    if (selector) selector.value = target;
+    const panelId = chartKey === 'upper' ? 'chart-24h' : 'chart-history';
+    const card = document.querySelector('.card[data-panel-id="' + panelId + '"]');
+    const title = card && card.querySelector('.token-chart-title');
+    const labels = {{'24h': 'Last 24h', weekly: 'Weekly', '2weeks': '2 Weeks', monthly: 'Monthly'}};
+    if (title) title.textContent = 'Token Usage (' + labels[target] + ')';
+    writeCookie('smk_chart_range_' + chartKey, target, 31536000);
+  }}
+  document.querySelectorAll('.chart-range-select').forEach(function(sel) {{
+    sel.addEventListener('change', function() {{ setTokenChartRange(sel.dataset.chartRangeSelect, sel.value); }});
+  }});
   document.querySelectorAll('.chart-tab').forEach(function(btn) {{
     btn.addEventListener('click', function() {{ setChartMode(btn.dataset.chartMode); }});
   }});
@@ -4233,6 +4393,8 @@ def render_html(snap, auto_refresh=True):
     applyHiddenPanels(readHiddenSet());
     const savedChartProv = readCookie('smk_chart_provider');
     if (savedChartProv) setChartProvider(savedChartProv);
+    setTokenChartRange('upper', readCookie('smk_chart_range_upper') || '24h');
+    setTokenChartRange('lower', readCookie('smk_chart_range_lower') || 'weekly');
     const savedChartMode = readCookie('smk_chart_mode') || (function() {{ try {{ return sessionStorage.getItem('smk_chart_mode'); }} catch (e) {{ return ''; }} }})();
     if (savedChartMode) setChartMode(savedChartMode);
     applyAllPanelSettings();
@@ -4326,6 +4488,8 @@ def render_html(snap, auto_refresh=True):
       try {{ localStorage.removeItem(DETAILS_STATE_KEY); }} catch (e) {{}}
       writeCookie('smk_chart_mode', '', 0);
       writeCookie('smk_chart_provider', '', 0);
+      writeCookie('smk_chart_range_upper', '', 0);
+      writeCookie('smk_chart_range_lower', '', 0);
       try {{ sessionStorage.removeItem('smk_chart_mode'); }} catch (e) {{}}
       window.location.reload();
     }});

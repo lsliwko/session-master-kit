@@ -647,13 +647,14 @@ def cmd_q(a):
     fq = fts_query(a.text)
     if not fq:
         print("no terms")
-        return
+        return 0
     rs = rows(c, "select s.*, bm25(fts, 8.0, 3.0, 1.0, 2.0) sc from fts join sym s on s.id=fts.rowid where fts match ? "
                  "order by sc + case s.kind when 'class' then -2 when 'field' then 1 else 0 end limit ?", (fq, a.k))
     if not rs:
         print("no match (run `index`?)")
     for r in rs:
         print(fmt(r))
+    return len(rs)
 
 
 def split_name(n):
@@ -671,6 +672,7 @@ def cmd_def(a):
         print(fmt(r))
     if not rs:
         print("no definition")
+    return len(rs)
 
 
 def cmd_outline(a):
@@ -678,15 +680,19 @@ def cmd_outline(a):
     cl = rows(c, "select * from sym where kind='class' and name=?", (a.cls,))
     if not cl:
         print("no such class")
-        return
+        return 0
+    result_count = 0
     for k in cl[:3]:
         print(f"== {k['path']}:{k['line']}  {k['sig']}")
+        result_count += 1
         rs = rows(c, "select * from sym where path=? and owner=? order by line", (k["path"], a.cls))
         rx = re.compile(a.regex, re.I) if a.regex else None
         for r in rs:
             line = f"{r['line']:>5}: {r['sig'][:130]}"
             if r["kind"] == "class" or (rx is None or rx.search(r["name"] + " " + r["sig"])):
                 print(line)
+                result_count += 1
+    return result_count
 
 
 def limited(lines, n):
@@ -708,6 +714,7 @@ def cmd_callers(a):
         out.append(f"{r['path']}:{r['cl']}  in {who}" + ("  (new)" if r["rk"] == "new" else ""))
     print(f"{len(out)} call sites of {a.name}() (by name; receiver type not resolved)")
     limited(out, a.n)
+    return len(out)
 
 
 def cmd_callees(a):
@@ -720,6 +727,7 @@ def cmd_callees(a):
         print(f"{s['path']}:{s['line']}  {s['owner']}.{s['name']}  calls: " + ", ".join(names[:a.n]) + (" ..." if len(names) > a.n else ""))
     if not ss:
         print("no such method")
+    return min(len(ss), 5)
 
 
 def cmd_uses(a):
@@ -731,6 +739,7 @@ def cmd_uses(a):
     print(f"{len(rs)} Java uses, {len(xs)} XML files with attribute {a.type}")
     limited(out, a.n)
     limited([f"{x['path']}:{x['l']}  xml x{x['n']}" for x in xs], a.n)
+    return len(rs) + len(xs)
 
 
 def cmd_hier(a):
@@ -752,6 +761,7 @@ def cmd_hier(a):
     sub = rows(c, "select name, path from cls where super=? or (',' || ifaces || ',') like ? order by name", (a.cls, f"%,{a.cls},%"))
     limited([f"{s['name']}  {s['path']}" for s in sub], a.n)
     print(f"{len(sub)} direct subclasses/implementors")
+    return 1 + len(sub)
 
 
 def cmd_stats(a):
@@ -762,7 +772,8 @@ def cmd_stats(a):
           c.execute("select count(*) from ref").fetchone()[0], "refs")
 
 
-def _record_sqlite_metric(op, ms, ok=True):
+def _record_sqlite_metric(op, ms, ok=True, result_count=None):
+    """Record timing and result count only; never persist search text or returned source content."""
     try:
         main = main_repo(find_project())
         sd = project_config(main).get("state_dir")
@@ -777,6 +788,8 @@ def _record_sqlite_metric(op, ms, ok=True):
         except Exception:
             rel = "rag/code.sqlite"
         rec = {"ts": round(time.time(), 3), "db": rel, "tool": "code-search", "op": str(op), "ms": round(float(ms), 3), "ok": bool(ok)}
+        if result_count is not None:
+            rec["result_count"] = max(0, int(result_count))
         with open(mp, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, separators=(",", ":")) + "\n")
         if os.path.getsize(mp) > 262144:
@@ -803,11 +816,13 @@ def main(argv=None):
     a = ap.parse_args(argv)
     t0 = time.perf_counter()
     ok = False
+    result_count = None
     try:
-        a.f(a)
+        # Search commands return only a count so telemetry measures yield without storing query or result text.
+        result_count = a.f(a)
         ok = True
     finally:
-        _record_sqlite_metric(a.cmd, (time.perf_counter() - t0) * 1000.0, ok=ok)
+        _record_sqlite_metric(a.cmd, (time.perf_counter() - t0) * 1000.0, ok=ok, result_count=result_count)
 
 
 if __name__ == "__main__":

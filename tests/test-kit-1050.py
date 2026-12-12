@@ -282,11 +282,22 @@ class TestV1050Enhancements(unittest.TestCase):
 		os.makedirs(self.state, exist_ok=True)
 		with open(stats_file, "a", encoding="utf-8") as sf:
 			sf.write(json.dumps({
+				"file": "sessions/master-session.jsonl",
+				"provider": "gpt",
+				"kind": "session",
+				"model": "gpt-5",
+				"start": "2026-12-12T08:00",
+				"duration_s": 3600,
+				"last_context": 42000,
+				"peak_context": 45000,
+			}) + "\n")
+			sf.write(json.dumps({
 				"file": "subagents/gdrive-worker.jsonl",
 				"provider": "gemini",
 				"kind": "agent:gdrive-worker:flash",
 				"model": "gemini-2.5-flash",
-				"start": time.strftime("%Y-%m-%dT%H:%M", time.gmtime()),
+				"start": "2026-12-12T09:15",
+				"duration_s": 1800,
 				"requests": 8,
 				"input": 22000,
 				"output": 8000,
@@ -295,6 +306,13 @@ class TestV1050Enhancements(unittest.TestCase):
 				"cache_read": 65000,
 				"last_context": 88000,
 				"peak_context": 92000,
+			}) + "\n")
+			sf.write(json.dumps({
+				"file": "subagents/untimed-worker.jsonl",
+				"provider": "gpt",
+				"kind": "agent:untimed-worker",
+				"model": "gpt-5",
+				"last_context": 1200,
 			}) + "\n")
 
 		dash_json = self.run_kit("master.py", "dashboard", "--json")
@@ -313,8 +331,16 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertGreaterEqual(len(td["history"]), 2)
 		self.assertEqual(len(snap["questions_detail"]), 1)
 		self.assertEqual(snap["questions_detail"][0]["title"], "Auth mode")
+		self.assertEqual(snap["context"]["start"], "2026-12-12T08:00")
+		self.assertEqual(snap["context"]["duration_s"], 3600)
 		sub_ctxs = snap["context"]["subagents"]
-		self.assertTrue(any("gdrive-worker" in s["name"] and s["last_tokens"] == 88000 for s in sub_ctxs), sub_ctxs)
+		gdrive_ctx = next(s for s in sub_ctxs if "gdrive-worker" in s["name"])
+		self.assertEqual(gdrive_ctx["last_tokens"], 88000)
+		self.assertEqual(gdrive_ctx["start"], "2026-12-12T09:15")
+		self.assertEqual(gdrive_ctx["duration_s"], 1800)
+		untimed_ctx = next(s for s in sub_ctxs if s["name"] == "untimed-worker")
+		self.assertEqual(untimed_ctx["start"], "")
+		self.assertIsNone(untimed_ctx["duration_s"])
 
 		dash_html = self.run_kit("master.py", "dashboard", "--once")
 		self.assertEqual(dash_html.returncode, 0, dash_html.stderr)
@@ -323,12 +349,25 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("imp-critical", dash_html.stdout)
 		self.assertIn("gdrive-agent", dash_html.stdout)
 		self.assertIn("gdrive-worker", dash_html.stdout)
+		self.assertIn("Started 2026-12-12T08:00 · Session span 1h", dash_html.stdout)
+		self.assertIn("Started 2026-12-12T09:15 · Session span 30m", dash_html.stdout)
+		self.assertIn("Started — · Session span —", dash_html.stdout)
+		self.assertIn("first-to-last recorded event and may include idle gaps", dash_html.stdout)
 		self.assertIn("Subagents (", dash_html.stdout)
 		self.assertEqual(len(snap["hourly_tokens_24h"]), 24)
+		self.assertEqual(len(snap["token_usage_30d_by_provider"]["all"]), 720)
 		self.assertGreater(sum(b["input"] + b["output"] for b in snap["hourly_tokens_24h"]), 0)
 		self.assertIn("gemini", snap["hourly_tokens_24h_by_provider"])
 		self.assertGreater(sum(b["input"] for b in snap["hourly_tokens_24h_by_provider"]["gemini"]), 0)
 		self.assertIn("Token Usage (Last 24h)", dash_html.stdout)
+		self.assertIn("id='smk-chart-range-upper'", dash_html.stdout)
+		self.assertIn("id='smk-chart-range-lower'", dash_html.stdout)
+		self.assertIn("<option value='24h' selected>24 hours</option>", dash_html.stdout)
+		self.assertIn("<option value='weekly' selected>Weekly</option>", dash_html.stdout)
+		self.assertIn("data-chart-range='2weeks'", dash_html.stdout)
+		self.assertIn("data-chart-range='monthly'", dash_html.stdout)
+		self.assertLess(dash_html.stdout.index('data-panel-id="chart-24h"'), dash_html.stdout.index('data-panel-id="chart-history"'))
+		self.assertLess(dash_html.stdout.index('data-panel-id="chart-history"'), dash_html.stdout.index('data-panel-id="task-groups"'))
 		self.assertIn('rel="icon"', dash_html.stdout)
 		self.assertIn("smk-chart-fresh", dash_html.stdout)
 		self.assertIn("smk-chart-provider", dash_html.stdout)
@@ -1181,17 +1220,46 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertEqual(r.returncode, 0, r.stderr)
 		metrics_path = os.path.join(self.state, "sqlite-metrics.jsonl")
 		self.assertTrue(os.path.exists(metrics_path))
-		with open(metrics_path, "a", encoding="utf-8") as mf:
-			mf.write(json.dumps({"ts": time.time(), "db": "rag/docs.sqlite", "tool": "doc-search", "op": "q", "ms": 12.5, "ok": True}) + "\n")
-			mf.write(json.dumps({"ts": time.time(), "db": "rag/docs.sqlite", "tool": "doc-search", "op": "q", "ms": 27.5, "ok": True}) + "\n")
+		rag_probe_dir = os.path.join(self.tmp, "rag-probe")
+		env_probe = dict(env)
+		env_probe["CLAUDE_RAG_DIR"] = os.path.realpath(rag_probe_dir)
+		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
+		with open(os.path.join(self.proj, "docs", "rag-cache-probe.md"), "w", encoding="utf-8") as fixture:
+			fixture.write("# RAG Cache Probe\n\nThis fixture contains docragprobeunique for retrieval metrics.\n")
+		with open(os.path.join(self.proj, "session-master-kit", "rag_cache_probe.py"), "w", encoding="utf-8") as fixture:
+			fixture.write("def RagCacheProbeMarker():\n    return 'code rag probe'\n")
+		for script in ("doc-search.py", "code-search.py"):
+			r = subprocess.run(
+				[sys.executable, "-I", os.path.join(self.kit, script), "index", "--root", os.path.realpath(self.proj), "--force-root"],
+				cwd=self.proj, env=env_probe, capture_output=True, text=True, timeout=20,
+			)
+			self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+		for script, queries in (
+			("doc-search.py", ("docragprobeunique", "docmissprobeunique")),
+			("code-search.py", ("RagCacheProbeMarker", "AbsolutelyAbsentXYZ913847")),
+		):
+			for query in queries:
+				r = subprocess.run(
+					[sys.executable, "-I", os.path.join(self.kit, script), "q", query],
+					cwd=self.proj, env=env_probe, capture_output=True, text=True, timeout=20,
+				)
+				self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+		with open(metrics_path, encoding="utf-8") as mf:
+			metric_rows = [json.loads(line) for line in mf if line.strip()]
+		for tool in ("doc-search", "code-search"):
+			search_rows = [row for row in metric_rows if row.get("tool") == tool and row.get("op") == "q"]
+			self.assertEqual([row.get("result_count") for row in search_rows[-2:]][1], 0)
+			self.assertGreater(search_rows[-2]["result_count"], 0)
+			self.assertNotIn("query", search_rows[-2])
+			self.assertNotIn("text", search_rows[-2])
 
 		sock = socket.socket()
 		sock.bind(("127.0.0.1", 0))
 		port = sock.getsockname()[1]
 		sock.close()
 		srv = subprocess.Popen(
-			[sys.executable, "-I", os.path.join(self.kit, "dashboard.py"), "--port", str(port)],
-			cwd=self.proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+				[sys.executable, "-I", os.path.join(self.kit, "dashboard.py"), "--port", str(port)],
+				cwd=self.proj, env=env_probe, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
 		)
 		try:
 			deadline = time.time() + 10
@@ -1212,11 +1280,20 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertGreaterEqual(sq.get("total_queries", 0), 3)
 			self.assertIsNotNone(sq.get("avg_query_ms"))
 			self.assertIsNotNone(sq.get("p95_query_ms"))
+			rag_reads = sq.get("rag_reads") or {}
+			self.assertEqual(rag_reads["doc-search"]["read_count"], 2)
+			self.assertEqual(rag_reads["doc-search"]["matched_reads"], 1)
+			self.assertEqual(rag_reads["doc-search"]["empty_reads"], 1)
+			self.assertEqual(rag_reads["doc-search"]["yield_pct"], 50.0)
+			self.assertEqual(rag_reads["code-search"]["read_count"], 2)
+			self.assertEqual(rag_reads["code-search"]["matched_reads"], 1)
+			self.assertEqual(rag_reads["code-search"]["empty_reads"], 1)
+			self.assertGreater(sq.get("recorded_metric_rows", 0), 0)
 			docs_db = [d for d in (sq.get("dbs") or []) if d.get("name") == "rag/docs.sqlite"][0]
 			self.assertEqual(docs_db["table_count"], 2)
 			self.assertEqual(docs_db["total_rows"], 3)
 			self.assertEqual(docs_db["journal_mode"], "wal")
-			self.assertGreaterEqual(docs_db["query_count"], 3)
+			self.assertGreaterEqual(docs_db["query_count"], 1)
 			self.assertIsNotNone(docs_db["probe_ms"])
 
 			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
@@ -1224,6 +1301,11 @@ class TestV1050Enhancements(unittest.TestCase):
 				self.assertIn('data-panel-id="sqlite"', html_page)
 				self.assertIn("rag/docs.sqlite", html_page)
 				self.assertIn("openSqliteDb", html_page)
+				self.assertIn("RAG read yield", html_page)
+				self.assertIn("Docs RAG", html_page)
+				self.assertIn("Code RAG", html_page)
+				self.assertIn("50.0%", html_page)
+				self.assertIn("not SQLite's internal page-cache hit rate", html_page)
 		finally:
 			srv.terminate()
 			try:

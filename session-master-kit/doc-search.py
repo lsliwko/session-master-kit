@@ -245,6 +245,7 @@ def cmd_q(a):
         print(f"## {head}  [{path}:{l1}-{l2}]")
         print(cap(txt, a.cap, a.question))
         print()
+    return len(rows)
 
 
 def cmd_section(a):
@@ -254,11 +255,12 @@ def cmd_section(a):
                      ("%" + a.file, "%" + a.heading.lower() + "%")).fetchall()
     if not rows:
         print("no such section; try `toc FILE`")
-        return
+        return 0
     first = rows[0][3]
     out = [r for r in rows if r[3] == first]
     print(f"## {first}  [{out[0][0]}:{out[0][1]}-{out[-1][2]}]")
     print(cap("\n".join(r[4] for r in out), a.cap))
+    return len(out)
 
 
 def cmd_toc(a):
@@ -268,6 +270,7 @@ def cmd_toc(a):
                      ("%" + a.file,)).fetchall()
     for h, l1, l2, n in rows:
         print(f"{l1:>6}-{l2:<6} {n:>7}B  {h}")
+    return len(rows)
 
 
 def cmd_stats(a):
@@ -277,7 +280,8 @@ def cmd_stats(a):
           c.execute("select count(*) from chunks").fetchone()[0], "chunks")
 
 
-def _record_sqlite_metric(op, ms, ok=True):
+def _record_sqlite_metric(op, ms, ok=True, result_count=None):
+    """Record timing and result count only; never persist the search text or returned documentation."""
     try:
         os.makedirs(STATE, exist_ok=True)
         mp = os.path.join(STATE, "sqlite-metrics.jsonl")
@@ -288,6 +292,8 @@ def _record_sqlite_metric(op, ms, ok=True):
         except Exception:
             rel = "rag/docs.sqlite"
         rec = {"ts": round(time.time(), 3), "db": rel, "tool": "doc-search", "op": str(op), "ms": round(float(ms), 3), "ok": bool(ok)}
+        if result_count is not None:
+            rec["result_count"] = max(0, int(result_count))
         with open(mp, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, separators=(",", ":")) + "\n")
         if os.path.getsize(mp) > 262144:
@@ -314,11 +320,13 @@ def main():
     a = ap.parse_args()
     t0 = time.perf_counter()
     ok = False
+    result_count = None
     try:
-        a.f(a)
+        # Search commands return only a count so telemetry measures yield without storing query or result text.
+        result_count = a.f(a)
         ok = True
     finally:
-        _record_sqlite_metric(a.cmd, (time.perf_counter() - t0) * 1000.0, ok=ok)
+        _record_sqlite_metric(a.cmd, (time.perf_counter() - t0) * 1000.0, ok=ok, result_count=result_count)
 
 
 if __name__ == "__main__":

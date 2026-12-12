@@ -34,9 +34,10 @@ An older install in `tools/session-master/` (or a forked copy): `python3 -I sess
 ## Live dashboard
 
 Run `python3 -I session-master-kit/dashboard.py --port 8765` (or `master.py dashboard --port 8765`) for a zero-dependency local web UI (`http://127.0.0.1:8765/`, JSON at `/api/snapshot`). It supports configurable auto-refresh (**Off / 5s / 10s / 30s / 60s / 5m**, pausing automatically while a modal, menu, or drag is active), cookie-persisted **drag-and-drop panel reordering**, **per-panel settings (`⚙`)** with scrollable cards (`maxHeight`, `wide` 2-col span, row limits/sorts), a **Panels** visibility menu + per-panel **`×`** close buttons, and displays:
-- **Context Window** meter for the master session (with live fencing token & unread inbox badge) and all sub-agents across providers
+- **Context Window** meter for the master session (with live fencing token & unread inbox badge) and all sub-agents across providers, showing each recorded session's start time and elapsed transcript span (first-to-last event; may include idle gaps)
 - **Efficiency & Spend** (estimated USD, cache hit rate, re-reads, and cold-cache spikes)
-- **Token Usage (Last 24h)** stacked bar chart (Input / Output / Cache Create / Cache Read) with a **provider selector**
+- Two stacked **Token Usage** charts with independent selectors for 24 hours, weekly, 2 weeks, and monthly ranges. The upper chart defaults to 24 hours; the lower defaults to weekly. Provider and fresh/all series controls apply to both.
+- **SQLite RAG read yield** for Docs and Code search: read calls, reads with results, empty reads, result rows, and average end-to-end read command time. The yield is based on returned search results, not SQLite's internal page-cache hit rate; only content-free counts and timing are recorded.
 - **Daily / weekly tokens** by task group and by agent, plus top activities
 - **Clickable Open Tasks** with **`+ Add Task`**, inline **`Start`** (marks `in_progress` + triggers master), **`Prioritize`** (`low → medium → high → critical`), **`Close`**, importance badges, progress bars, status badges & ETA (`examples/plugins/task_progress.py`) + **Recently Completed** tasks (default last 5, 3-line clamp)
 - **Clickable Open Questions** with inline **Answer** & **Close** actions (`POST /api/q-answer`, `/api/q-close`), running processes/agents, and advisory file locks
