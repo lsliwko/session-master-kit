@@ -1,4 +1,5 @@
-# Session-master kit 10.2.0: many Claude Code sessions, one master, sub-agents that follow the rules, fewer tokens
+# Session Master Kit installation and operation
+
 
 **Why:** long sessions get expensive. Start a NEW session whenever context gets big (~200k tokens), but leave the old one open until its
 background agents finish. Without rules, two sessions then act at once: duplicated work, clashing builds, two rewrites of the handover,
@@ -8,7 +9,7 @@ lost reports. This kit makes the newest session the **master** and turns older o
 arguments removed or changed, hook configuration the user must change, a migration step is needed); MINOR = new features, commands or hooks
 that are backward compatible (old state + settings keep working); PATCH = fixes and docs only. Earlier releases v1-v9 = 1.0.0-9.0.0.
 
-**10.6.0** adds 8 more coding-agent providers (11 total: Cursor, Windsurf/Cascade, Cline/Roo Code, OpenCode, Aider, GitHub Copilot CLI, Kiro/Amazon Q, Ollama/local), provider token/quota availability checks before cross-provider delegation (`provider_quota.py` + `master.py quota`), interactive dashboard actions (`Start`, `Prioritize`, `+ Add Task`, `Close`, per-panel settings, General Settings), monotonic fencing tokens (`master.py fence`), `archive-state`, and atomic multi-provider ledger writes. Also includes the optional master_notes plugin for sub-agent question requests and provider-attributed improvement notes. Backward compatible. See "10.6.0".
+**10.6.0 (unreleased)** adds 8 more coding-agent providers (11 total: Cursor, Windsurf/Cascade, Cline/Roo Code, OpenCode, Aider, GitHub Copilot CLI, Kiro/Amazon Q, Ollama/local), provider token/quota availability checks before cross-provider delegation (`provider_quota.py` + `master.py quota`), interactive dashboard actions (`Start`, `Prioritize`, `+ Add Task`, `Close`, per-panel settings, General Settings), monotonic fencing tokens (`master.py fence`), `archive-state`, and atomic multi-provider ledger writes. Also includes the optional master_notes plugin for sub-agent question requests and provider-attributed improvement notes. Backward compatible. See "10.6.0".
 
 **10.5.0** adds token optimizations (`reread-guard-hook.py`, per-provider context thresholds), cross-provider orchestration (`post --to`/`inbox --for`, advisory `lock-files`/`unlock-files`/`file-locks`, `antigravity_shell_default`), efficiency & estimated USD reporting (`--by provider`), `t-done --auto-size`, and a zero-dependency live dashboard (`dashboard.py` / `master.py dashboard`). Backward compatible. See "10.5.0: token optimization, orchestration, dashboard".
 
@@ -133,10 +134,10 @@ python3 -I session-master-kit/master.py report --weekly --by task
 ## Commands (`python3 -I session-master-kit/master.py ...`)
 | Command | Who | What |
 |---|---|---|
-| `claim NAME` | new master | take the lock (NAME = this session's name from ListAgents "This session is ..."); lists older live sessions, unread inbox posts, adopts registered processes/agents |
-| `status` | anyone | who is master, alive?, older sessions |
-| `who --me NAME` | non-master | name of the live master to SendMessage. No live master -> the YOUNGEST live claude session in the project is elected (written to the lock at once); if that is the caller, it claims. Exit 3 = elected but unnamed: message the youngest ListAgents row to `claim` |
-| `am-i` | anyone | exit 0 = I am master (or none alive) |
+| `claim NAME` | new master | Verify the host process, take the lock and review active sessions and unread posts. Use a distinct session name. |
+| `status` | anyone | Show process state, fence and older sessions. |
+| `who --me NAME` | anyone | Return the owner. If the old process is gone, elect the youngest detectable project session. Exit 1 means no session, 3 means elected but unnamed, and 4 means verification failed. |
+| `am-i` | anyone | Exit 0 means no conflicting owner. Confirm the named owner with `who` before treating this as a successful claim. |
 | `post --from NAME "TEXT"` | non-master | durable copy of a report/question (then SendMessage the same text) |
 | `inbox` / `ack N` | master | unread posts / mark handled up to N |
 | `proc-add --from NAME PID "what" [--log F] [--status F]` | anyone | register a long-running process (PID + start time, so reused PIDs are detected) |
@@ -325,7 +326,7 @@ A plugin is a module with optional `version`, `requires` and a required `registe
 `session_end`, custom `plugin.<plugin>.<event>`. Plugins never start agents. Signatures, payload fields, decision format, worked
 examples, a test template and troubleshooting: [PLUGINS.md](PLUGINS.md) (complete events table: section 4.3).
 
-## 10.6.0: 11 providers, quota checks, dashboard, fencing, archiver & master notes
+## 10.6.0 (unreleased) — 11 providers, quota checks, dashboard, fencing, archiver & master notes
 MINOR, backward compatible:
 - **Expanded coding-agent providers (`providers.py`).** Supports **11 providers** (`claude`, `gemini`, `gpt`, `cursor`, `windsurf`, `cline`, `opencode`, `aider`, `copilot`, `kiro`, `ollama`) with CLI/process/env detection, `PROVIDER_METADATA`, `DEFAULT_MODEL_TIERS`, `$0` local Ollama pricing, tool aliases, and hook wire-protocol adapters (`hooks.cursor.example.json`, `hooks.windsurf.example.json`, `hooks.copilot.example.json`).
 - **Restart after edits.** Select **Restart** in the live dashboard header to load the current kit files on the same port. The server first renders a test page. If that fails, check the dashboard log and correct the edit before retrying. Static HTML has no restart control. A server predating this button needs a one-time manual restart.
@@ -335,11 +336,17 @@ MINOR, backward compatible:
 - **Provider quota checks (`provider_quota.py` + `examples/plugins/provider_quota_plugin.py`).** Run `python3 -I session-master-kit/provider_quota.py status|check <prov>|set <prov> --remaining-pct N [--window weekly|daily|5h] [--resets-at ISO]|clear <prov>` (or `master.py quota ...` with the plugin installed). Reads live Codex account limits through authenticated `codex app-server` (with a short cache and local rollout fallback), then checks recent transcript rate-limit errors, optional `provider_quotas.probe_commands`, local 24h/7d budgets (`provider_quotas.budgets`), and manual/dashboard overrides. `main-context-hook.py` automatically surfaces `QUOTA SKIP` / `QUOTA LOW WARNING` when an enabled provider falls below configured thresholds (default: warn <= 20%, skip <= 5%).
 - **Interactive dashboard (`dashboard.py`).** The Context Window panel shows each recorded session's start time and elapsed transcript span from `session-stats.jsonl`; span is the first-to-last recorded event and may include idle gaps, while missing values display as unavailable. Open tasks support **`Start`** (`POST /api/t-start`: marks `in_progress` + triggers master inbox/nudge), **`Prioritize`** (`POST /api/t-prioritize`: bumps `low -> medium -> high -> critical`), **`Close`** (`POST /api/t-close`), and **`+ Add Task`** (`POST /api/t-add`). Open questions support inline **Answer** & **Close**. Every panel has a **`⚙`** settings popover (persisted in cookie `smk_panel_settings`), scrollable body; the two Token Usage charts have independent 24h/weekly/2-week/monthly selectors (upper defaults to 24h, lower to weekly). **General Settings** manages allowed session providers, per-provider sub-agent task activities & free-text routing instructions, global delegation instructions, and quota thresholds (`POST /api/general-settings`, `POST /api/provider-quota`; surfaced to the master session via `main-context-hook.py` as `PROVIDER POLICY`, `PROVIDER ROUTING`, and `DELEGATION INSTRUCTIONS`).
 - **SQLite RAG read yield (`dashboard.py`, `doc-search.py`, `code-search.py`).** The SQLite panel separates Docs and Code retrieval reads and reports read calls with results, empty reads, returned result rows, and average end-to-end read command time. A yield hit means the retrieval returned at least one result; it is not SQLite's internal pager-cache hit rate. The metrics file stores operation, duration, success, and result count only, never query or result text.
-- **Monotonic fencing tokens & state archiver (`master.py fence`, `master.py archive-state`, `archiver.py`, `ledger.py`).** Prevents multi-tab shared-PID split-brain writes, writes `docs/ledger.jsonl` atomically with `flock` + `fsync` + `os.replace()`, and archives old state/ledger items while preserving `T<n>`/`Q<n>` watermarks and monthly stats rollups.
+- **Monotonic fencing tokens & state archiver (`master.py fence`, `master.py archive-state`, `archiver.py`, `ledger.py`).** Rejects stale supplied fences. The ledger uses a platform lock, `fsync` and atomic replacement. The archiver moves old records while preserving `T<n>`/`Q<n>` watermarks and monthly stats rollups.
 - **Optional cross-provider master notes (examples/plugins/master_notes.py).** After copying the example to session-master-kit/plugins/master_notes.py, sub-agents use q-request to save a structured question request to shared plugin state and notify the master inbox. The master reviews with q-requests, then q-promote creates a real master-owned Q entry or q-dismiss records the reason. api.ask and q-add stay master-only.
-- **Append-only improvement ledger.** improvements add writes provider, provider label, master session, model, fence token, identity-verification state, priority, detailed observation/evidence/impact, and recommended action to docs/master-improvement-ledger.jsonl. Lifecycle events record each provider/master update; next, start, done, block, reopen, and task support the idle-master workflow. Claim/status and the prompt hook surface pending actionable notes; blocked items do not hide later work.
+- **Append-only improvement ledger.** Record fixes with `improvements add --kind bug`, including evidence and the corresponding task ID. The verified master appends to `docs/master-improvement-ledger.jsonl`. Use **Comment** in the live dashboard or `improvements comment MI-0001 --text "…"` for timestamped instructions. When idle, run `improvements queue` and execute the resulting numbered tasks. Existing links and blocked notes are skipped. See [master notes](PLUGINS.md#14-master-notes-and-sub-agent-question-requests).
 - **Codex takeover finding.** If the host provides no stable session PID and process-table access is denied, handover-start cannot claim master. The plugin records verification status, refuses writes when an environment-reported session PID differs from the lock, and scopes a validated explicit PID into q-add/t-add only for the corresponding promotion/task call when parent-process detection differs. Do not substitute the short-lived CLI process PID; test process discovery in the actual host.
 
+
+### Dashboard preferences and progress
+
+Use the two range selectors independently. The upper chart starts at 24 hours and the lower at a week. Provider and series choices apply to both charts. Range cookies survive reloads. Window and panel positions use per-tab storage keyed by checkout. Reset layout clears the saved offsets and chart choices.
+
+With `examples/plugins/task_progress.py` installed, a percentage reported with `t-est --pct` wins, including zero. Otherwise progress uses active elapsed time divided by the estimate and stops at 99% until completion. Idle and blocked states pause a running estimate. A missing estimate or start leaves progress unestimated. Old databases cannot distinguish a legacy zero report from a default zero.
 
 ## 10.5.0: token optimization, orchestration, dashboard
 MINOR, backward compatible:

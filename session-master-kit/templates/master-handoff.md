@@ -5,9 +5,10 @@ or the first ~25 lines). Read the whole file when you hand over, close an old se
 Keep the checklist SHORT (~1.5k chars): it is read at every session start.
 
 ## Claim checklist
-1. `python3 -I session-master-kit/master.py claim <this session's name from ListAgents "This session is ...">`. It lists older live
+1. `python3 -I session-master-kit/master.py claim <session-name>`. It lists older live
    sessions, unread inbox posts (`master.py inbox`, act, `ack N`), registered processes/agents, UNREGISTERED/NO STATUS LINE files,
    HANDOVER STALE / HANDOVER TOO BIG, the start-load size, CONTEXT CAP hook state and "compile now".
+   If `who` reports `UNKNOWN` (exit 4), preserve the lock and retry with host process access. Never substitute the CLI PID.
 2. Start `master.py proc-wait` with Bash `run_in_background` (wakes you when a process ends or an agent's session dies).
 3. `ListAgents`; `SendMessage` (notify_when_idle) every busy older peer: "<name> is master now: finish your running agents, results into
    their status files, start nothing new, no handover rewrite, no shared build, no demos; when your last agent finishes send me a 3-5

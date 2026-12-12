@@ -269,6 +269,20 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("localStorage.getItem(DETAILS_STATE_KEY", body)
 		self.assertIn("savedDetails[recentDetails.dataset.detailsId]", body)
 
+	def test_idle_pause_and_explicit_zero(self):
+		import runpy, sqlite3
+		plugin = runpy.run_path(os.path.join(REPO_ROOT, "examples", "plugins", "task_progress.py"))
+		conn = sqlite3.connect(":memory:", isolation_level=None)
+		self.addCleanup(conn.close)
+		plugin["_init_db"](conn)
+		update = plugin["upsert_task_progress"]
+		update(conn, 1, state="in_progress", est_seconds=100, now=100)
+		paused = update(conn, 1, state="idle", now=140)
+		self.assertEqual((paused["progress_pct"], paused["remaining_seconds"], paused["eta_display"]), (40, 60, "paused"))
+		self.assertEqual(update(conn, 1, state="in_progress", now=500)["progress_pct"], 40)
+		update(conn, 1, progress_pct=0, now=505)
+		self.assertEqual(update(conn, 1, now=550)["progress_pct"], 0)
+
 	def test_task_progress_plugin_and_clickable_question_details(self):
 		# Install bundled task_progress plugin into the temp project
 		pdir = os.path.join(self.proj, "session-master-kit", "plugins")
@@ -384,6 +398,9 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("gemini", snap["hourly_tokens_24h_by_provider"])
 		self.assertGreater(sum(b["input"] for b in snap["hourly_tokens_24h_by_provider"]["gemini"]), 0)
 		self.assertIn("Token Usage (Last 24h)", dash_html.stdout)
+		self.assertIn("aria-label='Upper token usage range'", dash_html.stdout)
+		self.assertIn("aria-label='Lower token usage range'", dash_html.stdout)
+		self.assertIn('"project_key"', dash_html.stdout)
 		self.assertIn("id='smk-chart-range-upper'", dash_html.stdout)
 		self.assertIn("id='smk-chart-range-lower'", dash_html.stdout)
 		self.assertIn("<option value='24h' selected>24 hours</option>", dash_html.stdout)

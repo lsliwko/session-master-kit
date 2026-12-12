@@ -4,7 +4,7 @@ A plugin is a Python file that adds a project's own features beside an unmodifie
 
 **Plugins never start agents.** The API has no call that starts a Claude agent or session; a plugin that needs work done asks the master with `api.post` or `api.ask`.
 
-Contents: 1 Purpose and trust model, 2 Quick start, 3 Folder layout, 4 Developing a plugin, 5 Worked examples, 6 Testing a plugin, 7 Adopting plugins in an existing project, 8 Upgrading the kit, 9 Troubleshooting, 10 Best practices, 11 Claude Code hook entries (10.1.0), 12 Actions and storage (10.1.0), 13 Data in events (10.1.0), 14 Master notes and sub-agent question requests.
+Contents: 1 Purpose and trust model, 2 Quick start, 3 Folder layout, 4 Developing a plugin, 5 Worked examples, 6 Testing a plugin, 7 Adopting plugins in an existing project, 8 Upgrading the kit, 9 Troubleshooting, 10 Best practices, 11 Claude Code hook entries (10.1.0), 12 Actions and storage (10.1.0), 13 Data in events (10.1.0), 14 Master notes and sub-agent question requests, 15 Host telemetry.
 
 All commands below run from the project root as `python3 -I session-master-kit/master.py ...` (written `master.py ...` in the text).
 
@@ -57,7 +57,8 @@ Hook checks (`hook_check`) work through the existing `master.py hook` PreToolUse
 ~/.cache/claude-master/<project folder name>/     # state dir (env CLAUDE_MASTER_DIR overrides)
   plugins/<plugin>/                 # per-plugin state: api.state_path(NAME) files and plugin.log (api.log)
 <kit>/examples/plugins/             # example plugins, not loaded until copied
-  deploy_gate.py, keep_awake.py, activity_log.py, task_progress.py, disk_space_guard.py, cloud_guard.py, master_notes.py
+  deploy_gate.py, keep_awake.py, activity_log.py, task_progress.py, disk_space_guard.py, cloud_guard.py, master_notes.py,
+  fast_handover.py, host_telemetry.py, provider_quota_plugin.py
 ```
 
 Config keys in `session-master-kit/session-master.json`, object `"plugins"`:
@@ -237,7 +238,7 @@ The plugin API version is `api.version` (currently `10.2.0`; a plugin that uses 
 
 ## 5. Worked examples
 
-The three examples in `examples/plugins/` cover the main hooks. Read the files; the key parts follow.
+These three examples from `examples/plugins/` cover the main hooks. Read the files; the key parts follow.
 
 ### 5.1 deploy_gate: hook_check + command + claim/status line + pitfall
 
@@ -550,8 +551,15 @@ def register(api):
 The optional example plugin examples/plugins/master_notes.py adds a cross-provider workflow without changing the protected question/task ledger or master.py. Copy it to session-master-kit/plugins/master_notes.py, then run python3 -I session-master-kit/master.py plugins --check.
 
 - A sub-agent submits master.py q-request --title T --text QUESTION --provider P --from JOB [--model M] [--option X ...] [--default a]. The request is recorded in shared plugin state and posted to the master inbox. The agent does not call master-only q-add.
-- The master reviews master.py q-requests, then promotes with master.py q-promote QREQ-ID or records a dismissal reason with master.py q-dismiss QREQ-ID --reason TEXT. Promotion creates the actual numbered question through api.ask; the request remains linked to the resulting Q number. When host process detection cannot identify the current master, promotion/dismissal accepts explicit --provider and --master fields.
-- master.py improvements add|list|next|show|start|done|block|reopen|task maintains an append-only project ledger at docs/master-improvement-ledger.jsonl. Add records include provider, readable provider label, master session, model, fence token, identity-verification state, kind, priority, detailed context, evidence, and recommendation. Lifecycle events preserve the original note and record the acting master identity.
-- improvements next surfaces the oldest actionable note; blocked notes do not mask later actionable entries. improvements task ID creates and links a numbered task for larger work. Claim, status, and master prompt hooks remind the current master while the queue is non-empty. When no higher-priority runnable work remains, keep processing until no actionable note remains.
+- The master reviews master.py q-requests, then promotes with master.py q-promote QREQ-ID or records a dismissal reason with master.py q-dismiss QREQ-ID --reason TEXT. Promotion creates the actual numbered question through api.ask; the request remains linked to the resulting Q number. Promotion and dismissal require a verified master. Explicit labels alone cannot authorize a write.
+- master.py improvements add|list|next|show|comment|start|done|block|reopen|task|queue maintains an append-only project ledger at docs/master-improvement-ledger.jsonl. Add records include provider, readable provider label, master session, model, fence token, identity-verification state, kind, priority, detailed context, evidence, and recommendation. Lifecycle events preserve the original note and record the acting master identity.
 
-This is a plugin CLI bridge, not a new PluginAPI.request_question() method: plugins cannot extend that public object without editing master.py, and api.ask remains master-only.
+Only the verified master writes improvement events. Sub-agents can still submit question requests. The live dashboard shows creation times and a **Comment** button on each active note. Comments append a timestamped instruction without changing status. The equivalent command is `master.py improvements comment MI-0001 --text "Check the Windows build"`.
+
+Record fixes as bug notes with evidence and the linked task. Group related defects when useful. When the master is idle, run `master.py improvements queue` to create numbered tasks for actionable unlinked notes, oldest first. Each task includes details, recommendations and existing comments. Repeating the command skips linked notes. Blocked notes wait until reopened. Use `master.py t-list` to pick up and execute the resulting tasks and record the outcome. The queue never executes comment text as a shell command.
+
+## 15. Host telemetry
+
+Copy `examples/plugins/host_telemetry.py` into `session-master-kit/plugins/` and run `python3 -I session-master-kit/master.py plugins --check`. Use `master.py host-telemetry record` for a manual sample or `master.py host-telemetry --json --limit 20` for a timeline. Claims record the fence. Start, resume, end and post-tool observations depend on host hooks. Silence cannot establish a crash or authorize takeover.
+
+The plugin hashes exposed identities. It stores no prompts, code or process arguments. On each write it trims the project SQLite history to 30 days and 1,000 events. Post-tool events are limited to one per minute per identity. On POSIX, opt in with `SESSION_MASTER_HEALTH_SAMPLES=1` for numeric CPU and resident memory samples when the host supplies a process ID.

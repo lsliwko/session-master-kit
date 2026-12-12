@@ -557,6 +557,9 @@ def msg(key, **fields):
 
 
 PROTECTED_FILES = tuple(CONFIG.get("protected_files", ["docs/handover.md", "docs/open-questions.md", "docs/open-tasks.md", "docs/ledger.jsonl"]))
+# Existing project configurations predate the optional improvement ledger.
+if "docs/master-improvement-ledger.jsonl" not in PROTECTED_FILES:
+	PROTECTED_FILES += ("docs/master-improvement-ledger.jsonl",)
 _cmds = CONFIG.get("master_only_commands", [])
 MAIN_CACHE_TOOLS = re.compile("|".join("(?:%s)" % c for c in _cmds)) if _cmds else None
 PRIVATE_MARKER = CONFIG.get("private_marker", "")

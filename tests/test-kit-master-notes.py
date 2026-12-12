@@ -156,5 +156,30 @@ rc, out, err = run("q-requests", "--all")
 check(rc == 0 and "QREQ-0001 [promoted]" in out and "QREQ-0002 [dismissed]" in out
       and "QREQ-0003 [pending]" in out, "question request history keeps promotion, dismissal and pending states", out, err)
 
+before = NOTES.read_bytes()
+rc, out, err = run("improvements", "comment", "MI-0003", "--text", "stale", env=dict(ENV, SESSION_MASTER_FENCE_TOKEN="36"))
+check(rc != 0 and NOTES.read_bytes() == before, "stale master cannot comment", out, err)
+rc, out, err = run("improvements", "comment", "MI-0003", "--text", "  ")
+check(rc != 0 and NOTES.read_bytes() == before, "empty comments are rejected", out, err)
+for text in ("First instruction", "Second <instruction>"):
+	rc, out, err = run("improvements", "comment", "MI-0003", "--text", text)
+	check(rc == 0, "master appends a comment", out, err)
+rc, out, err = run("improvements", "list", "--json")
+item = next(x for x in json.loads(out) if x["note_id"] == "MI-0003")
+check(item["status"] == "open" and len(item["comments"]) == 2 and item["comments"][1]["actor_fence_token"] == 37,
+      "comment replay preserves status, order and fence")
+rc, out, err = run("improvements", "queue")
+check(rc == 0 and out.count("created T") == 5, "queue creates one task per actionable note", out, err)
+rc, out, err = run("improvements", "queue")
+check(rc == 0 and not out.strip(), "repeated idle sweep creates no duplicate tasks", out, err)
+tasks = (PROJECT / "docs" / "open-tasks.md").read_text(encoding="utf-8")
+check("First instruction" in tasks and "Second <instruction>" in tasks, "linked task contains both comments")
+# Explicit labels do not authorize actions with no established owner.
+(STATE / "master.json").rename(STATE / "saved-master.json")
+for command in [("improvements", "comment", "MI-0003", "--text", "unowned"),
+                ("q-promote", "QREQ-0003"), ("q-dismiss", "QREQ-0003", "--reason", "unowned")]:
+	rc, out, err = run(*command, "--master", MASTER_NAME, "--provider", "codex")
+	check(rc != 0 and "claim master" in err, "unverified labels cannot authorize " + command[0], out, err)
+
 print("SUMMARY fails=%d temp=%s" % (fails, TMP))
 sys.exit(1 if fails else 0)

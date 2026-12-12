@@ -5,6 +5,7 @@ master promotes a request into the protected question ledger. Master notes use
 an append-only JSONL ledger in docs/ so the next provider can continue them.
 """
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import os
@@ -76,9 +77,27 @@ def _append(api, path, row):
 		_append_line(path, row)
 
 
+@contextmanager
+def _note_guard(row):
+	"""Recheck a note writer under the claim guard. Question requests remain open to agents."""
+	if "note_id" not in row:
+		yield
+		return
+	m = _master_module()
+	with open(m.GUARD, "a+") as guard:
+		m.lock_ex(guard)
+		lock = m.read_lock()
+		fence = row.get("actor_fence_token", row.get("fence_token"))
+		if not lock or not row.get("actor_identity_verified", row.get("identity_verified")) or fence != lock.get("fence_token"):
+			raise ValueError("claim master before writing improvement notes")
+		if m.master_blocks(m.P.env_session_pid() or m.session_pid(), fence_token=fence, locked=True):
+			raise ValueError("master changed before note write")
+		yield
+
+
 def _append_line(path, row):
 	"""Persist one compact JSONL event and fsync it so the audit trail survives a stopped session."""
-	with open(path, "a", encoding="utf-8", newline="\n") as f:
+	with _note_guard(row), open(path, "a", encoding="utf-8", newline="\n") as f:
 		f.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
 		f.flush()
 		os.fsync(f.fileno())
@@ -93,6 +112,8 @@ def _latest(rows, id_key):
 			continue
 		if row.get("event") == "add" or row.get("event") == "request":
 			items[ident] = dict(row)
+		elif ident in items and row.get("event") == "comment":
+			items[ident].setdefault("comments", []).append(row)
 		elif ident in items:
 			items[ident].update(row)
 	return items
@@ -104,7 +125,7 @@ def _next_id(rows, pattern, key):
 
 
 def _explicit_identity(args):
-	"""Use the live kit lock when it identifies this process; otherwise require explicit and mark it unverified."""
+	"""Explicit labels provide attribution only. Mutations require a verified master."""
 	m = _master_module()
 	lock = m.read_lock() if m else None
 	pid = lock.get("pid") if isinstance(lock, dict) else None
@@ -113,6 +134,8 @@ def _explicit_identity(args):
 	if state == "unknown":
 		raise ValueError("master ownership UNKNOWN. Retry with host process access before writing")
 	live = state == "alive" if state else bool(pid and m and m.alive(pid))
+	if not live:
+		raise ValueError("claim master before writing notes or reviewing question requests")
 	env_pid = next((os.environ.get(k) for k in ("SESSION_MASTER_PID", "CLAUDE_SESSION_PID", "GEMINI_SESSION_PID", "CODEX_SESSION_PID", "OPENAI_SESSION_PID")
 	               if os.environ.get(k, "").isdigit()), None)
 	me = int(env_pid) if env_pid else (m.session_pid() if m else None)
@@ -135,7 +158,7 @@ def _explicit_identity(args):
 			pass
 	provider = _provider(getattr(args, "provider", None) or (lock or {}).get("provider") or prov_hint or os.environ.get("SESSION_MASTER_PROVIDER"))
 	if not name:
-		raise ValueError("master session name is required when no live master lock identifies this session; pass --master NAME")
+		raise ValueError("name the elected master with claim before writing")
 	if current_lock and (lock or {}).get("name") and name != lock["name"]:
 		raise ValueError("--master must match live master name %r" % lock["name"])
 	model = str(getattr(args, "model", None) or os.environ.get("MASTER_MODEL") or "").strip() or None
@@ -198,6 +221,8 @@ def _display_note(row):
 	for field in ("observed", "expected", "impact", "evidence", "recommendation"):
 		if row.get(field):
 			print("  %s: %s" % (field.capitalize(), str(row[field]).replace("\n", "\n  ")))
+	for comment in row.get("comments", []):
+		print("  %s %s" % (comment["ts"], comment["text"]))
 	if row.get("task_id"):
 		print("  Linked task: T%s" % row["task_id"])
 
@@ -228,6 +253,13 @@ def register(api):
 		nxt = s.add_parser("next", help="show the oldest open note for the idle master")
 		show = s.add_parser("show", help="show one note in full")
 		show.add_argument("note_id")
+		s.add_parser("queue", help="link all actionable notes to tasks once, oldest first")
+		comment = s.add_parser("comment", help="append an instruction without changing note status")
+		comment.add_argument("note_id")
+		comment.add_argument("--text", required=True)
+		comment.add_argument("--master")
+		comment.add_argument("--provider")
+		comment.add_argument("--model")
 		for action in ("start", "done", "block", "reopen", "task"):
 			sp = s.add_parser(action, help={"start": "mark a note in progress", "done": "close a processed note",
 				"block": "record a blocker", "reopen": "reopen a note", "task": "create and link a numbered task"}[action])
@@ -305,21 +337,48 @@ def register(api):
 				raise ValueError("no such note %s" % args.note_id)
 			_display_note(row)
 			return 0
+		if args.action == "queue":
+			for note in sorted(items.values(), key=lambda item: (item.get("created_at", ""), item["note_id"])):
+				if note.get("status") in ("open", "doing") and not note.get("task_id"):
+					if command_improvements(["task", note["note_id"]]):
+						return 1
+			return 0
 		ident = args.note_id.upper()
 		row = items.get(ident)
 		if not row:
 			raise ValueError("no such note %s" % ident)
 			return 2
-		if args.action == "task":
-			identity = _explicit_identity(args)
-			text = "Self-improvement ledger %s: %s\n\n%s\n\nRecommendation: %s" % (
-				ident, row["title"], row["details"], row.get("recommendation", "process the linked improvement note"))
-			n = _with_session_identity(identity, lambda: api.task("[%s] %s" % (ident, row["title"]), text))
-			if n is None:
-				return 1
-			_event_update(api, notes_path, ident, "tasked", args, result="linked T%s" % n, task_id=n)
-			print("created T%s and linked it to %s" % (n, ident))
+		if args.action == "comment":
+			text = args.text.strip()
+			if not 1 <= len(text) <= 4000:
+				raise ValueError("comment must be 1..4000 characters")
+			_append(api, notes_path, {"ts": _timestamp(), "note_id": ident, "event": "comment", "text": text, **_actor(args)})
+			print("commented on %s" % ident)
 			return 0
+		if args.action == "task":
+			# Serialize the read/create/link sequence across concurrent idle sweeps.
+			with api.lock("improvement-tasks", timeout=10.0) as held:
+				if not held:
+					raise RuntimeError("improvement task queue is busy")
+				identity = _explicit_identity(args)
+				if not identity["identity_verified"]:
+					raise ValueError("claim master before creating improvement tasks")
+				row = _note_items(notes_path)[ident]
+				if row.get("task_id"):
+					print("%s already linked to T%s" % (ident, row["task_id"]))
+					return 0
+				text = "Self-improvement ledger %s: %s\n\n%s" % (ident, row["title"], row["details"])
+				for key in ("observation", "expected", "impact", "evidence", "recommendation"):
+					if row.get(key):
+						text += "\n" + key.title() + ": " + row[key]
+				for comment in row.get("comments", []):
+					text += "\nComment " + comment["ts"] + ": " + comment["text"]
+				n = _with_session_identity(identity, lambda: api.task("[%s] %s" % (ident, row["title"]), text))
+				if n is None:
+					return 1
+				_event_update(api, notes_path, ident, "tasked", args, result="linked T%s" % n, task_id=n)
+				print("created T%s and linked it to %s" % (n, ident))
+				return 0
 		status = {"start": "doing", "done": "done", "block": "blocked", "reopen": "open"}[args.action]
 		changes = {}
 		if args.action == "done":
@@ -436,7 +495,7 @@ def register(api):
 		requests = _pending_requests(requests_path)
 		lines = []
 		if actionable:
-			lines.append("master improvement ledger: %d actionable, %d blocked; next %s [%s] %s (`master.py improvements next`; process when idle)" % (
+			lines.append("master improvement ledger: %d actionable, %d blocked; next %s [%s] %s (when idle run `master.py improvements queue`, then execute the linked tasks)" % (
 				len(actionable), blocked, actionable[0]["note_id"], actionable[0].get("kind", "note"), actionable[0].get("title", "")))
 		elif blocked:
 			lines.append("master improvement ledger: no actionable notes, %d blocked (`master.py improvements list` to review blockers)" % blocked)
@@ -466,7 +525,7 @@ def register(api):
 	api.command("q-requests", command_q_requests, help="list pending sub-agent question requests", args="[--all]")
 	api.command("q-promote", command_q_promote, help="promote a reviewed question request into the master-owned question ledger", args="QREQ-ID", min_args=1)
 	api.command("q-dismiss", command_q_dismiss, help="dismiss a question request after master review", args="QREQ-ID --reason TEXT", min_args=1)
-	api.command("improvements", command_improvements, help="append, inspect, and process the cross-provider master improvement ledger", args="add|list|next|show|start|done|block|reopen|task ...", min_args=1)
+	api.command("improvements", command_improvements, help="append, inspect, and process the cross-provider master improvement ledger", args="add|list|next|show|comment|start|done|block|reopen|task|queue ...", min_args=1)
 	api.on_claim(claim_line)
 	api.on_status(claim_line)
 	api.on_prompt(prompt_context)

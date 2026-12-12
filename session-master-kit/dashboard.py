@@ -7,6 +7,7 @@ Usage:
   python3 -I session-master-kit/dashboard.py --json                 # print live JSON snapshot to stdout
 """
 import base64
+import hashlib
 import html
 import importlib.util
 import json
@@ -1327,6 +1328,8 @@ def _collect_improvement_notes_detail(path=None):
 					continue
 				if row.get("event") == "add":
 					items[ident] = dict(row)
+				elif ident in items and row.get("event") == "comment":
+					items[ident].setdefault("comments", []).append({"ts": row["ts"], "text": row["text"]})
 				elif ident in items:
 					items[ident].update(row)
 		active = [row for row in items.values() if row.get("status", "open") in ("open", "doing", "blocked")]
@@ -1336,7 +1339,7 @@ def _collect_improvement_notes_detail(path=None):
 		return []
 
 
-def _render_improvement_notes(notes, e):
+def _render_improvement_notes(notes, e, interactive=False):
 	"""Render active ledger notes so improvement context is visible beside dashboard work."""
 	if not notes:
 		return "<p class='muted'>No open self-improvement notes.</p>"
@@ -1344,7 +1347,12 @@ def _render_improvement_notes(notes, e):
 	for note in notes:
 		status = str(note.get("status") or "open")
 		priority = str(note.get("priority") or "medium")
-		meta = " · ".join(str(x) for x in (note.get("note_id"), note.get("provider_label") or note.get("provider"), str(note.get("created_at") or "")[:10]) if x)
+		meta = " · ".join(str(x) for x in (note.get("note_id"), note.get("provider_label") or note.get("provider"), str(note.get("created_at") or "")) if x)
+		comments = "".join(
+			f"<div class='task-meta muted'>{e(c['ts'])}</div><div style='white-space:pre-wrap'>{e(c['text'])}</div>"
+			for c in note.get("comments", []))
+		button = (f"<button class='reset-btn' type='button' data-comment-note='{e(note['note_id'])}'>Comment</button>"
+		          if interactive else "")
 		next_html = f"<div class='task-meta' style='margin-top:5px'><b>Next:</b> {e(note.get('recommendation'))}</div>" if note.get("recommendation") else ""
 		rows.append(
 			f"<div class='task-item'>"
@@ -1352,9 +1360,9 @@ def _render_improvement_notes(notes, e):
 			f"<span class='pill-group'><span class='pill imp-{e(priority)}'>{e(priority)}</span><span class='pill pill-{e(status)}'>{e(status)}</span></span></div>"
 			f"<div class='task-meta muted'>{e(meta)}</div>"
 			f"<div style='margin-top:5px;white-space:pre-wrap'>{e(note.get('details') or '')}</div>"
-			+ next_html + "</div>"
+			+ next_html + comments + button + "</div>"
 		)
-	return "<div class='tasks-open-list'>" + "".join(rows) + "</div>"
+	return "<div class='improvement-notes-list'>" + "".join(rows) + "</div>"
 
 _LAST_STATS_REFRESH = [0.0]
 _STATS_REFRESH_INTERVAL = 15.0
@@ -1770,8 +1778,8 @@ def _rollup_token_buckets(buckets, days):
 def _render_token_chart_ranges(buckets_by_prov, e, chart_key, default_range, include_provider_select=False):
 	"""Render selectable hourly/daily chart views with the requested range selected by default."""
 	select_id = "smk-chart-range-" + chart_key
-	select = "<select id='%s' class='chart-select chart-range-select' data-chart-range-select='%s' aria-label='Token usage range'>%s</select>" % (
-		e(select_id), e(chart_key), "".join(
+	select = "<select id='%s' class='chart-select chart-range-select' data-chart-range-select='%s' aria-label='%s token usage range'>%s</select>" % (
+		e(select_id), e(chart_key), e(chart_key.title()), "".join(
 			"<option value='%s'%s>%s</option>" % (e(key), " selected" if key == default_range else "", e(label))
 			for key, label, _days in _TOKEN_CHART_RANGES
 		))
@@ -2068,6 +2076,8 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False):
 		overdue = bool(t.get("overdue"))
 		eta_disp = t.get("eta_display") or "—"
 		updated_by = t.get("updated_by") or ""
+		progress_source = t.get("progress_source") or "none"
+		progress_label = "reported" if progress_source == "explicit" else ("estimate-derived" if progress_source == "time" else "")
 		note = t.get("note") or t.get("task") or ""
 
 		if overdue or state == "failed":
@@ -2085,7 +2095,9 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False):
 		if init_est is not None and est is not None and init_est != est:
 			est_txt += f" (was {_fmt_dur(init_est)})"
 
-		meta_parts = [f"<b>{pct}%</b>", f"Est {est_txt}"]
+		pct_text = "—" if progress_source == "none" and not pct else f"{pct}%"
+		progress_meta = f" <span class='muted'>({progress_label})</span>" if progress_label else ""
+		meta_parts = [f"<b id='task-progress-label-{e(str(tid))}'>{pct_text}</b>{progress_meta}", f"Est {est_txt}"]
 		if state == "idle":
 			meta_parts.append("Not started")
 		elif state == "done":
@@ -2159,7 +2171,7 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False):
 			meta_parts.append(f"<span class='task-tok-chip' title='{e(' · '.join(tok_tip))}'><b>{e(tok_disp)}</b>{e(src_tag)}</span>")
 
 		note_html = f"<div class='task-note muted'>{e(note)}</div>" if note else ""
-		bar_w = pct if pct > 0 else (2 if state == "in_progress" else 0)
+		bar_w = pct
 		action_btns_html = ""
 		if closable and state != "done":
 			next_imp_map = {"low": "medium", "medium": "high", "high": "critical", "critical": "critical"}
@@ -2188,7 +2200,7 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False):
 			f"<div class='task-item clickable' role='button' tabindex='0' data-kind='task' data-id='{e(str(tid))}' title='Click for task details'>"
 			f"<div class='task-head'><span class='task-title'><b>T{e(str(tid))}</b> · {e(title)}</span>"
 			f"<span class='pill-group'>{override_pill_html}{model_pill_html}{quality_pill}{complexity_pill}<span class='pill imp-{e(imp)}'>{e(imp_label)}</span><span class='pill pill-{e(state)}'>{e(state_label)}</span>{action_btns_html}</span></div>"
-			f"<div class='meter'><div class='{bar_cls}' style='width:{bar_w}%'></div></div>"
+			f"<div class='meter'><div id='task-progress-bar-{e(str(tid))}' class='{bar_cls}' style='width:{bar_w}%'></div></div>"
 			f"<div class='task-meta muted'>{' · '.join(meta_parts)}</div>"
 			f"{note_html}"
 			f"</div>"
@@ -2363,12 +2375,14 @@ def render_html(snap, auto_refresh=True, server_id=None):
 			f"<div class='tasks-recent-list' style='margin-top:8px'>{done_cards}</div></details>"
 		)
 	q_html = _render_question_cards(snap.get("questions_detail") or [], snap["open_questions"], e, closable=bool(auto_refresh))
-	improvement_notes_html = _render_improvement_notes(snap.get("improvement_notes_detail") or [], e)
+	improvement_notes_html = _render_improvement_notes(snap.get("improvement_notes_detail") or [], e, interactive=bool(server_id))
 	try:
 		task_cats = list(M._submod("ledger").T_CATEGORIES)
 	except Exception:
 		task_cats = list(M.CONFIG.get("task_categories") or ("code", "ui", "test", "docs", "ops", "kit"))
 	embedded_data = _safe_json_for_script({
+		"project": snap.get("project", ""),
+		"project_key": hashlib.sha256(os.fsencode(os.path.realpath(M.PROJECT))).hexdigest()[:20],
 		"tasks": (snap.get("tasks_detail") or []) + recent_done,
 		"questions": snap.get("questions_detail") or [],
 		"master": snap.get("master") or {},
@@ -2971,6 +2985,8 @@ def render_html(snap, auto_refresh=True, server_id=None):
 <script>
 (function() {{
   const data = JSON.parse(document.getElementById('smk-data').textContent);
+  const taskProgressPageLoadMs = Date.now();
+  (data.tasks || []).forEach(function(t) {{ t._progressElapsedAtLoad = Number(t.elapsed_seconds || 0); }});
   const modal = document.getElementById('smk-modal');
   const titleEl = document.getElementById('smk-modal-title');
   const subEl = document.getElementById('smk-modal-sub');
@@ -2981,6 +2997,7 @@ def render_html(snap, auto_refresh=True, server_id=None):
   let origBadge = badgeEl ? badgeEl.textContent : '';
   let refreshSeconds = data.auto_refresh ? (data.refresh_seconds || 5) : 0;
   let modalOpen = false;
+  let openTaskId = null;
   let panelsMenuOpen = false;
   let settingsPanelOpen = null;
   let draggingCard = null;
@@ -3081,6 +3098,7 @@ def render_html(snap, auto_refresh=True, server_id=None):
       document.activeElement.blur();
     }}
     modalOpen = false;
+    openTaskId = null;
     modal.classList.remove('open');
     modal.setAttribute('aria-hidden', 'true');
     if (badgeEl) badgeEl.textContent = origBadge;
@@ -3096,9 +3114,11 @@ def render_html(snap, auto_refresh=True, server_id=None):
   function openTask(id) {{
     const t = (data.tasks || []).find(function(x) {{ return String(x.id) === String(id); }});
     if (!t) return;
+    openTaskId = String(t.id);
     const state = t.state || 'idle';
     const imp = (t.importance || 'medium').toLowerCase();
     const pct = Math.max(0, Math.min(100, Number(t.progress_pct || 0)));
+    const progressSourceLabel = t.progress_source === 'explicit' ? 'reported' : (t.progress_source === 'time' ? 'estimate-derived' : (t.progress_source || 'none'));
     const barCls = (t.overdue || state === 'failed') ? 'danger' : (state === 'blocked' ? 'warn' : ((state === 'done' || state === 'review') ? 'ok' : (state === 'in_progress' ? 'accent' : 'idle')));
     const estTxt = t.est_seconds != null ? fmtDur(t.est_seconds) + (t.initial_est_seconds != null && t.initial_est_seconds !== t.est_seconds ? ' (initial ' + fmtDur(t.initial_est_seconds) + ')' : '') : 'no estimate';
     const remTxt = t.overdue && t.remaining_seconds != null ? '<span class="overdue">Overdue +' + esc(fmtDur(Math.abs(t.remaining_seconds))) + '</span>' : esc(fmtDur(t.remaining_seconds));
@@ -3106,10 +3126,10 @@ def render_html(snap, auto_refresh=True, server_id=None):
     titleEl.innerHTML = 'T' + esc(t.id) + ' · ' + esc(t.title) + ' <span class="pill imp-' + esc(imp) + '">' + esc(imp.toUpperCase()) + '</span> <span class="pill pill-' + esc(state) + '">' + esc(state.replace('_', ' ').toUpperCase()) + '</span>';
     subEl.textContent = 'Ledger status: ' + (t.ledger_status || 'open') + (t.updated_by ? ' · last updated by ' + t.updated_by : '');
 
-    let html = '<div class="meter"><div class="' + barCls + '" style="width:' + (pct > 0 ? pct : (state === 'in_progress' ? 2 : 0)) + '%"></div></div>';
+    let html = '<div class="meter"><div id="task-detail-progress-bar" class="' + barCls + '" style="width:' + pct + '%"></div></div>';
     html += '<div class="kv-grid" style="margin-top:8px">';
     html += '<div class="kv-k">Importance</div><div><span class="pill imp-' + esc(imp) + '">' + esc(imp.toUpperCase()) + '</span></div>';
-    html += '<div class="kv-k">Progress</div><div><b>' + pct + '%</b> <span class="muted">(' + esc(t.progress_source || 'none') + ')</span></div>';
+    html += '<div class="kv-k">Progress</div><div><b id="task-detail-progress-value">' + (progressSourceLabel === 'none' && !pct ? '—' : pct + '%') + '</b> <span class="muted">(' + esc(progressSourceLabel) + ')</span></div>';
     if (t.override_provider || t.override_model) {{
       const ovLabel = [t.override_provider, t.override_model].filter(Boolean).join(' / ');
       html += '<div class="kv-k">Model Override</div><div><span class="pill pill-override">' + esc(ovLabel) + '</span> <span class="muted">(overrides Providers Settings routing)</span></div>';
@@ -3200,6 +3220,30 @@ def render_html(snap, auto_refresh=True, server_id=None):
     modal.setAttribute('aria-hidden', 'false');
     if (badgeEl) badgeEl.textContent = origBadge + ' · refresh paused';
   }}
+
+  function updateEstimateProgress() {{
+    const nowMs = Date.now();
+    (data.tasks || []).forEach(function(t) {{
+      const state = t.state || 'idle';
+      const estimate = Number(t.est_seconds);
+      if (t.progress_source !== 'time' || (state !== 'in_progress' && state !== 'review') || !Number.isFinite(estimate) || estimate <= 0) return;
+      const elapsed = Math.max(0, Number(t._progressElapsedAtLoad || 0) + (nowMs - taskProgressPageLoadMs) / 1000);
+      const pct = Math.max(0, Math.min(99, Math.round(elapsed * 100 / estimate)));
+      t.progress_pct = pct;
+      t.elapsed_seconds = elapsed;
+      const bar = document.getElementById('task-progress-bar-' + String(t.id));
+      const label = document.getElementById('task-progress-label-' + String(t.id));
+      if (bar) bar.style.width = pct + '%';
+      if (label) label.textContent = pct + '%';
+      if (modalOpen && openTaskId === String(t.id)) {{
+        const detailBar = document.getElementById('task-detail-progress-bar');
+        const detailValue = document.getElementById('task-detail-progress-value');
+        if (detailBar) detailBar.style.width = pct + '%';
+        if (detailValue) detailValue.textContent = pct + '%';
+      }}
+    }});
+  }}
+  setInterval(updateEstimateProgress, 1000);
 
   function fmtBytes(n) {{
     let v = Number(n || 0);
@@ -3366,6 +3410,41 @@ def render_html(snap, auto_refresh=True, server_id=None):
     modal.setAttribute('aria-hidden', 'false');
     if (badgeEl) badgeEl.textContent = origBadge + ' · refresh paused';
   }}
+
+  document.querySelectorAll('[data-comment-note]').forEach(button => {{
+    button.addEventListener('click', () => {{
+      const id = button.dataset.commentNote;
+      titleEl.textContent = 'Comment on ' + id;
+      subEl.textContent = 'Saved in the project improvement ledger';
+      bodyEl.innerHTML = '<form class="t-form"><label for="smk-note-text">Comment or instruction</label>'
+        + '<textarea id="smk-note-text" class="t-input" rows="5" maxlength="4000" required></textarea>'
+        + '<div><button class="btn-primary" type="submit">Save comment</button></div><div role="status"></div></form>';
+      const form = bodyEl.querySelector('form');
+      const input = form.querySelector('textarea');
+      form.addEventListener('submit', async ev => {{
+        ev.preventDefault();
+        const save = form.querySelector('button');
+        const status = form.querySelector('[role=status]');
+        save.disabled = true;
+        try {{
+          const response = await fetch('/api/improvement-comment', {{
+            method: 'POST', headers: {{'Content-Type': 'application/json'}},
+            body: JSON.stringify({{id, text: input.value, fence: data.master.fence_token, server_id: restart.dataset.server}})
+          }});
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error || 'Comment failed');
+          window.location.reload();
+        }} catch (error) {{
+          status.textContent = error.message;
+          save.disabled = false;
+        }}
+      }});
+      modalOpen = true;
+      modal.classList.add('open');
+      modal.setAttribute('aria-hidden', 'false');
+      input.focus();
+    }});
+  }});
 
   function openAddTaskModal() {{
     if (!data.auto_refresh) return;
@@ -3772,6 +3851,10 @@ def render_html(snap, auto_refresh=True, server_id=None):
   const HIDDEN_COOKIE = 'smk_hidden_panels';
   const SETTINGS_COOKIE = 'smk_panel_settings';
   const grid = document.getElementById('smk-grid');
+  const SCROLL_STATE_KEY = 'smk_scroll_v1:' + encodeURIComponent(data.project_key || data.project || window.location.pathname);
+  let savedScrollState = null;
+  let scrollSaveTimer = null;
+  let scrollRestoreReady = false;
   const panelsBtn = document.getElementById('smk-panels-btn');
   const panelsMenu = document.getElementById('smk-panels-menu');
   const MAX_HEIGHT_FIELD = {{ key: 'maxHeight', label: 'Max height (scroll)', type: 'select', def: '420', options: [['260', 'Compact (260px)'], ['420', 'Standard (420px)'], ['640', 'Tall (640px)'], ['0', 'Auto (no scroll)']] }};
@@ -3858,6 +3941,55 @@ def render_html(snap, auto_refresh=True, server_id=None):
   function writeCookie(name, val, maxAgeSec) {{
     document.cookie = name + '=' + encodeURIComponent(val) + '; path=/; max-age=' + maxAgeSec + '; SameSite=Lax';
   }}
+  function readScrollState() {{
+    try {{
+      const value = JSON.parse(sessionStorage.getItem(SCROLL_STATE_KEY) || 'null');
+      return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+    }} catch (e) {{ return null; }}
+  }}
+  function restoreCardScroll(card) {{
+    if (!savedScrollState || !card || card.classList.contains('panel-hidden')) return;
+    const panelId = card.dataset.panelId;
+    const body = card.querySelector(':scope > .card-body');
+    const position = savedScrollState.panels && savedScrollState.panels[panelId];
+    if (!body || !position || !body.getClientRects().length) return;
+    const top = Number(position.top);
+    const left = Number(position.left);
+    if (isFinite(top)) body.scrollTop = Math.max(0, top);
+    if (isFinite(left)) body.scrollLeft = Math.max(0, left);
+  }}
+  function restoreScrollState() {{
+    if (!grid || !savedScrollState) return;
+    Array.from(grid.querySelectorAll(':scope > .card[data-panel-id]')).forEach(restoreCardScroll);
+    const x = Number(savedScrollState.x);
+    const y = Number(savedScrollState.y);
+    window.scrollTo(isFinite(x) ? Math.max(0, x) : 0, isFinite(y) ? Math.max(0, y) : 0);
+  }}
+  function saveScrollState() {{
+    if (!grid || !scrollRestoreReady) return;
+    const panels = {{}};
+    Array.from(grid.querySelectorAll(':scope > .card[data-panel-id]')).forEach(function(card) {{
+      const panelId = card.dataset.panelId;
+      const body = card.querySelector(':scope > .card-body');
+      if (!panelId || !body) return;
+      if (card.classList.contains('panel-hidden')) {{
+        const previous = savedScrollState && savedScrollState.panels && savedScrollState.panels[panelId];
+        if (previous) panels[panelId] = previous;
+        return;
+      }}
+      panels[panelId] = {{top: body.scrollTop, left: body.scrollLeft}};
+    }});
+    savedScrollState = {{x: window.scrollX || 0, y: window.scrollY || 0, panels: panels}};
+    try {{ sessionStorage.setItem(SCROLL_STATE_KEY, JSON.stringify(savedScrollState)); }} catch (e) {{}}
+  }}
+  function scheduleScrollSave() {{
+    if (!scrollRestoreReady || scrollSaveTimer) return;
+    scrollSaveTimer = window.setTimeout(function() {{
+      scrollSaveTimer = null;
+      saveScrollState();
+    }}, 120);
+  }}
+  savedScrollState = readScrollState();
   const DETAILS_STATE_KEY = 'smk_details_v1';
   const programmaticDetailsOpen = new WeakMap();
   function readDetailsState() {{
@@ -4337,9 +4469,12 @@ def render_html(snap, auto_refresh=True, server_id=None):
   }}
   function applyHiddenPanels(hiddenSet) {{
     if (!grid) return;
+    saveScrollState();
     Array.from(grid.querySelectorAll(':scope > .card[data-panel-id]')).forEach(function(card) {{
       const hide = hiddenSet.has(card.dataset.panelId);
+      const wasHidden = card.classList.contains('panel-hidden');
       card.classList.toggle('panel-hidden', hide);
+      if (!hide && wasHidden && scrollRestoreReady) restoreCardScroll(card);
     }});
     if (panelsBtn) {{
       panelsBtn.textContent = hiddenSet.size ? ('Panels (' + hiddenSet.size + ' hidden) ▾') : 'Panels ▾';
@@ -4447,6 +4582,18 @@ def render_html(snap, auto_refresh=True, server_id=None):
     const savedChartMode = readCookie('smk_chart_mode') || (function() {{ try {{ return sessionStorage.getItem('smk_chart_mode'); }} catch (e) {{ return ''; }} }})();
     if (savedChartMode) setChartMode(savedChartMode);
     applyAllPanelSettings();
+    grid.addEventListener('scroll', scheduleScrollSave, true);
+    window.addEventListener('scroll', scheduleScrollSave, {{passive: true}});
+    window.addEventListener('pagehide', function() {{
+      if (scrollSaveTimer) {{ window.clearTimeout(scrollSaveTimer); scrollSaveTimer = null; }}
+      saveScrollState();
+    }});
+    window.requestAnimationFrame(function() {{
+      window.requestAnimationFrame(function() {{
+        restoreScrollState();
+        scrollRestoreReady = true;
+      }});
+    }});
     function findCard(node) {{
       const el = node && node.nodeType === 1 ? node : (node && node.parentElement);
       const c = el && el.closest ? el.closest('.card[data-panel-id]') : null;
@@ -4531,10 +4678,16 @@ def render_html(snap, auto_refresh=True, server_id=None):
   const resetBtn = document.getElementById('smk-reset-layout');
   if (resetBtn) {{
     resetBtn.addEventListener('click', function() {{
+      scrollRestoreReady = false;
+      if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+      window.scrollTo(0, 0);
       writeCookie(COOKIE_NAME, '', 0);
       writeCookie(HIDDEN_COOKIE, '', 0);
       writeCookie(SETTINGS_COOKIE, '', 0);
       try {{ localStorage.removeItem(DETAILS_STATE_KEY); }} catch (e) {{}}
+      if (scrollSaveTimer) {{ window.clearTimeout(scrollSaveTimer); scrollSaveTimer = null; }}
+      try {{ sessionStorage.removeItem(SCROLL_STATE_KEY); }} catch (e) {{}}
+      savedScrollState = null;
       writeCookie('smk_chart_mode', '', 0);
       writeCookie('smk_chart_provider', '', 0);
       writeCookie('smk_chart_range_upper', '', 0);
@@ -5445,7 +5598,7 @@ def serve(port=8765):
 
 		def do_POST(self):
 			route = self.path.split("?", 1)[0]
-			if route not in ("/api/restart", "/api/q-answer", "/api/t-add", "/api/t-close", "/api/t-start", "/api/t-prioritize", "/api/q-close", "/api/general-settings", "/api/provider-quota"):
+			if route not in ("/api/improvement-comment", "/api/restart", "/api/q-answer", "/api/t-add", "/api/t-close", "/api/t-start", "/api/t-prioritize", "/api/q-close", "/api/general-settings", "/api/provider-quota"):
 				self._send_json(404, {"ok": False, "error": "not found"})
 				return
 			origin = self.headers.get("Origin") or ""
@@ -5476,11 +5629,31 @@ def serve(port=8765):
 				self._post(route, origin, data)
 
 		def _post(self, route, origin, data):
-			if route == "/api/restart":
+			if route in ("/api/improvement-comment", "/api/restart"):
 				host = self.headers.get("Host")
 				port = self.server.server_port
 				if host not in (f"127.0.0.1:{port}", f"localhost:{port}") or origin != "http://" + host:
-					self._send_json(403, {"error": "Restart requires the local dashboard origin"})
+					self._send_json(403, {"error": "This action requires the local dashboard origin"})
+					return
+				if route == "/api/improvement-comment":
+					ident, text = data.get("id"), data.get("text")
+					if not isinstance(ident, str) or not re.fullmatch(r"MI-\d+", ident) or not isinstance(text, str) or not 1 <= len(text.strip()) <= 4000:
+						self._send_json(400, {"error": "Enter a note ID and a comment of 1–4000 characters."})
+						return
+					env, lock = _master_env()
+					if data.get("server_id") != server_id or not lock or not lock.get("fence_token") or data.get("fence") != lock["fence_token"]:
+						self._send_json(409, {"error": "Master or dashboard changed. Reload before commenting."})
+						return
+					try:
+						result = subprocess.run(command[:2] + [os.path.join(KIT_DIR, "master.py"), "improvements", "comment", ident, "--text=" + text],
+						                        cwd=M.PROJECT, env=env, capture_output=True, timeout=20)
+					except (OSError, subprocess.SubprocessError):
+						self._send_json(503, {"error": "Check the improvement ledger before retrying."})
+						return
+					if result.returncode:
+						self._send_json(409, {"error": "Cannot save. Check the master lock, note ID and master_notes plugin."})
+					else:
+						self._send_json(200, {"ok": True})
 					return
 				if data != {"server_id": server_id}:
 					self._send_json(409, {"error": "Dashboard changed. Reload the page first."})

@@ -29,7 +29,7 @@ Agents: write the line `Hard rules read: docs/hard-rules.md` at the top of your 
 11. Briefs follow `templates/brief-template.md`. Reports have a JUDGEMENT CALLS section (every decision the user did not make, with the
     reason). The master reruns a key check itself before any demo or "done".
 12. When master_notes is installed, sub-agents submit user-question requests via master.py q-request; only the master promotes them.
-    The master processes its improvement ledger when no higher-priority runnable work remains.
+    Record bug fixes in the improvement ledger. When idle, the master runs `master.py improvements queue` and executes the linked tasks.
 13. Report in the brief template's 6-line format (DONE/CHECKS/JUDGEMENT CALLS/RULES/QUESTIONS/COST); numbers before pictures;
     details in your status file `docs/agent-status/<job>.md`. Stop means stop everything (no leftover processes).
 14. Every code change needs concise in-code documentation at the changed logic (comments/docstrings) explaining what it does and why, so another model can understand it from source. Update matching docs when behavior changes; commit messages and status reports do not replace source documentation.

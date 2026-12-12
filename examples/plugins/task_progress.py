@@ -189,6 +189,7 @@ def _init_db(conn):
 			state TEXT NOT NULL DEFAULT 'idle',
 			importance TEXT NOT NULL DEFAULT 'medium',
 			progress_pct INTEGER,
+			progress_is_explicit INTEGER NOT NULL DEFAULT 0,
 			est_seconds INTEGER,
 			initial_est_seconds INTEGER,
 			accumulated_seconds REAL NOT NULL DEFAULT 0.0,
@@ -211,19 +212,27 @@ def _init_db(conn):
 			state TEXT NOT NULL,
 			importance TEXT,
 			progress_pct INTEGER,
+			progress_is_explicit INTEGER NOT NULL DEFAULT 0,
 			est_seconds INTEGER,
 			remaining_seconds INTEGER,
 			note TEXT NOT NULL DEFAULT ''
 		)
 		"""
 	)
-	# Idempotent schema upgrade for existing DBs created before importance column
+	# Idempotent schema upgrade for existing DBs created before importance/progress provenance columns
 	tp_cols = {r[1] for r in conn.execute("PRAGMA table_info(task_progress)").fetchall()}
 	if "importance" not in tp_cols:
 		conn.execute("ALTER TABLE task_progress ADD COLUMN importance TEXT NOT NULL DEFAULT 'medium'")
+	if "progress_is_explicit" not in tp_cols:
+		conn.execute("ALTER TABLE task_progress ADD COLUMN progress_is_explicit INTEGER NOT NULL DEFAULT 0")
+		# Positive legacy percentages were agent reports; zero was also the old default and is ambiguous.
+		conn.execute("UPDATE task_progress SET progress_is_explicit = CASE WHEN progress_pct > 0 THEN 1 ELSE 0 END")
 	tph_cols = {r[1] for r in conn.execute("PRAGMA table_info(task_progress_history)").fetchall()}
 	if "importance" not in tph_cols:
 		conn.execute("ALTER TABLE task_progress_history ADD COLUMN importance TEXT")
+	if "progress_is_explicit" not in tph_cols:
+		conn.execute("ALTER TABLE task_progress_history ADD COLUMN progress_is_explicit INTEGER NOT NULL DEFAULT 0")
+		conn.execute("UPDATE task_progress_history SET progress_is_explicit = CASE WHEN progress_pct > 0 THEN 1 ELSE 0 END")
 	conn.execute("CREATE INDEX IF NOT EXISTS idx_tph_task ON task_progress_history(task_id, ts)")
 
 
@@ -253,9 +262,15 @@ def compute_view(row, now=None):
 	init_est = row.get("initial_est_seconds")
 	acc = float(row.get("accumulated_seconds") or 0.0)
 	started_at = row.get("started_at")
-	explicit_pct = row.get("progress_pct")
+	stored_pct = row.get("progress_pct")
+	explicit_flag = row.get("progress_is_explicit")
+	if explicit_flag is None:
+		# Dashboard reads may see a legacy DB before its first writer runs the migration.
+		explicit_flag = stored_pct is not None and int(stored_pct) > 0
+	explicit_pct = stored_pct if explicit_flag else None
 
-	elapsed = acc + (max(0.0, now - float(started_at)) if started_at and state in ACTIVE_STATES else 0.0)
+	elapsed = acc + (max(0.0, now - float(started_at)) if started_at is not None and state in ACTIVE_STATES else 0.0)
+	has_elapsed_basis = (started_at is not None and state in ACTIVE_STATES) or acc > 0
 	elapsed_i = int(round(elapsed))
 
 	remaining_i = None
@@ -269,16 +284,16 @@ def compute_view(row, now=None):
 		eta_epoch = row.get("completed_at") or row.get("updated_at")
 	elif state == "failed":
 		pct = int(explicit_pct) if explicit_pct is not None else (
-			min(99, int(round(elapsed * 100.0 / est))) if (est and est > 0) else 0
+			min(99, int(round(elapsed * 100.0 / est))) if (est and est > 0 and has_elapsed_basis) else 0
 		)
-		pct_source = "explicit" if explicit_pct is not None else "time"
+		pct_source = "explicit" if explicit_pct is not None else ("time" if (est and est > 0 and has_elapsed_basis) else "none")
 		remaining_i = None
-	elif state == "idle":
+	elif state == "idle" and not has_elapsed_basis:
 		pct = int(explicit_pct) if explicit_pct is not None else 0
 		pct_source = "explicit" if explicit_pct is not None else "idle"
 		remaining_i = int(est) if est is not None else None
 	else:
-		# in_progress, review, or blocked
+		# Active or paused with elapsed time.
 		if est is not None and est > 0:
 			remaining_f = float(est) - elapsed
 			remaining_i = int(round(remaining_f))
@@ -289,7 +304,7 @@ def compute_view(row, now=None):
 		if explicit_pct is not None:
 			pct = max(0, min(100, int(explicit_pct)))
 			pct_source = "explicit"
-		elif est is not None and est > 0:
+		elif est is not None and est > 0 and has_elapsed_basis:
 			pct = max(0, min(99, int(round(elapsed * 100.0 / est))))
 			pct_source = "time"
 		else:
@@ -305,7 +320,7 @@ def compute_view(row, now=None):
 			eta_display = eta_hm
 	else:
 		eta_iso = None
-		eta_display = "not started" if state == "idle" else ("paused" if state == "blocked" else "—")
+		eta_display = "not started" if state == "idle" and not has_elapsed_basis else ("paused" if state in ("idle", "blocked") else "—")
 
 	imp = row.get("importance") or "medium"
 	return {
@@ -325,6 +340,7 @@ def compute_view(row, now=None):
 		"overdue": overdue,
 		"updated_at": row.get("updated_at"),
 		"updated_by": row.get("updated_by") or "master",
+		"progress_is_explicit": bool(explicit_flag),
 		"note": row.get("note") or "",
 	}
 
@@ -355,6 +371,9 @@ def upsert_task_progress(
 	acc = float(cur_row["accumulated_seconds"]) if cur_row else 0.0
 	started_at = cur_row["started_at"] if cur_row else None
 	completed_at = cur_row["completed_at"] if cur_row else None
+	progress_is_explicit = bool(cur_row.get("progress_is_explicit")) if cur_row else False
+	if progress_pct is not None:
+		progress_is_explicit = True
 
 	# Account for elapsed time up to `now` when active
 	if prev_state in ACTIVE_STATES and started_at is not None:
@@ -417,13 +436,14 @@ def upsert_task_progress(
 		conn.execute(
 			"""
 			INSERT INTO task_progress
-				(task_id, state, importance, progress_pct, est_seconds, initial_est_seconds,
+				(task_id, state, importance, progress_pct, progress_is_explicit, est_seconds, initial_est_seconds,
 				 accumulated_seconds, started_at, completed_at, eta_epoch, updated_at, updated_by, note)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(task_id) DO UPDATE SET
 				state = excluded.state,
 				importance = excluded.importance,
 				progress_pct = excluded.progress_pct,
+				progress_is_explicit = excluded.progress_is_explicit,
 				est_seconds = excluded.est_seconds,
 				initial_est_seconds = excluded.initial_est_seconds,
 				accumulated_seconds = excluded.accumulated_seconds,
@@ -435,17 +455,17 @@ def upsert_task_progress(
 				note = excluded.note
 			""",
 			(
-				tid, new_state, new_imp, new_pct, new_est, new_init_est,
+				tid, new_state, new_imp, new_pct, int(progress_is_explicit), new_est, new_init_est,
 				acc, started_at, completed_at, eta_epoch, now, str(actor or "master"), str(new_note or ""),
 			),
 		)
 		conn.execute(
 			"""
 			INSERT INTO task_progress_history
-				(task_id, ts, actor, state, importance, progress_pct, est_seconds, remaining_seconds, note)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+				(task_id, ts, actor, state, importance, progress_pct, progress_is_explicit, est_seconds, remaining_seconds, note)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			""",
-			(tid, now, str(actor or "master"), new_state, new_imp, new_pct, new_est, rem_for_hist, str(new_note or "")),
+			(tid, now, str(actor or "master"), new_state, new_imp, new_pct, int(progress_is_explicit), new_est, rem_for_hist, str(new_note or "")),
 		)
 		conn.execute("COMMIT")
 	except Exception:
@@ -808,7 +828,6 @@ def register(api):
 				state="idle",
 				importance=imp_val,
 				est_seconds=est_sec,
-				progress_pct=0,
 				actor="master",
 				note="",
 				is_registration=True,
@@ -854,7 +873,6 @@ def register(api):
 			conn,
 			tid,
 			state="done",
-			progress_pct=100,
 			actor="master",
 			note=_truncate_note(payload.get("text") or "", 160),
 		)
