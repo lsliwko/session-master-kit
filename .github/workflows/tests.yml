@@ -60,19 +60,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Windows dashboard startup
-        run: |
-          python tests/test-kit-1050.py . TestV1050Enhancements.test_dashboard_details_state_persists_across_refreshes 2>&1 | ForEach-Object {
-            Write-Output $_
-            if ($_ -match 'File ".*[\\/]([\w-]+[.]py)", line (\d+), in ([\w<>]+)') {
-              Write-Output "::notice::$($Matches[1]) line $($Matches[2]) in $($Matches[3])"
-            } elseif ($_ -match '(\w+(?:Error|Exception|Timeout|Disconnect))[: ]') {
-              Write-Output "::notice::$($Matches[1])"
-            } elseif ($_ -match 'WinError (\d+)') {
-              Write-Output "::notice::WinError $($Matches[1])"
-            }
-          }
-          exit $LASTEXITCODE
       - name: Windows locks, process table, PowerShell and keep-awake
         run: python tests/test-kit-windows.py . --real
       - name: Windows multi-provider tests

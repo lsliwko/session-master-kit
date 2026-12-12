@@ -147,7 +147,7 @@ def cmd_index(a):
     # 9.4.0: the shared index belongs to one root; indexing another folder into it would drop every doc of the project
     c.execute("create table if not exists meta(k text primary key, v text)")
     had = c.execute("select v from meta where k='root'").fetchone()
-    if had and os.path.normpath(had[0]) != os.path.normpath(root) and not getattr(a, "force_root", False):
+    if had and os.path.normcase(os.path.realpath(had[0])) != os.path.normcase(os.path.realpath(root)) and not getattr(a, "force_root", False):
         print(f"refused: the shared index {db_path()} belongs to {had[0]}, not {root}. Index that project, set CLAUDE_RAG_DIR "
               f"for a separate index, or pass --force-root to replace it.", file=sys.stderr)
         sys.exit(2)

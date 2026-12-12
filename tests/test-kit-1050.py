@@ -71,7 +71,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		if env_extra:
 			env.update(env_extra)
 		return subprocess.run([sys.executable, "-I", os.path.join(self.kit, script), *args],
-		                      input=inp, text=True, capture_output=True, cwd=self.proj, env=env, timeout=30)
+		                      input=inp, encoding="utf-8", capture_output=True, cwd=self.proj, env=env, timeout=30)
 
 	def set_master_provider(self, provider):
 		"""Fix the isolated master identity so provider-policy tests are independent of the host running the suite."""
@@ -1215,6 +1215,18 @@ class TestV1050Enhancements(unittest.TestCase):
 				srv.wait(timeout=5)
 			except Exception:
 				srv.kill()
+
+	def test_search_root_alias_and_unrelated_project(self):
+		alias = os.path.join(self.tmp, "alias")
+		if os.name == "nt":
+			alias = self.proj.swapcase()
+		else:
+			os.symlink(self.proj, alias)
+		env = {"CLAUDE_RAG_DIR": os.path.join(self.tmp, "search")}
+		for script in ("doc-search.py", "code-search.py"):
+			for root, expected in ((self.proj, 0), (alias, 0), (self.tmp, 2)):
+				r = self.run_kit(script, "index", "--root", root, env_extra=env)
+				self.assertEqual(r.returncode, expected, r.stderr)
 
 	def test_sqlite_panel_and_metrics(self):
 		"""SQLite panel discovers state DBs, reports size/rows/PRAGMAs, and aggregates recorded query timings."""
