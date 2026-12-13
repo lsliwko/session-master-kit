@@ -319,6 +319,12 @@ class TestV1050Enhancements(unittest.TestCase):
 		stats_file = os.path.join(self.state, "session-stats.jsonl")
 		os.makedirs(self.state, exist_ok=True)
 		with open(stats_file, "a", encoding="utf-8") as sf:
+			# Fixed display dates age out of the rolling chart. Give it a recent UTC sample.
+			sf.write(json.dumps({
+				"file": "subagents/usage-sample.jsonl", "provider": "gemini", "kind": "agent:usage-sample",
+				"start": time.strftime("%Y-%m-%dT%H:%M", time.gmtime(time.time() - 3600)),
+				"input": 123, "output": 45, "requests": 1,
+			}) + "\n")
 			sf.write(json.dumps({
 				"file": "sessions/master-session.jsonl",
 				"provider": "gpt",
