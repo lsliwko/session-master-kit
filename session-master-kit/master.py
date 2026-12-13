@@ -49,7 +49,7 @@ python3 -I session-master-kit/master.py q-cost N [--tokens T] [--usd X] | q-rule
                                                # --batch ID; q-asked N --reason TEXT; q-answer N TEXT --type default-ok|option|free-text|superseded
 python3 -I session-master-kit/master.py report [--daily|--weekly|--monthly|--days D] [--by task|category|kind|model|kit|activity|tool|file|questions] [--metric tokens|time|usd] [--top N] [--md]
                                                # 10.2.0: what consumes tokens / time / spend; trend vs the previous D days; --md writes a file
-python3 -I session-master-kit/master.py brief JOB [--model M] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]]   # writes the filled agent-brief skeleton to tooling.briefs_dir/JOB.md
+python3 -I session-master-kit/master.py brief JOB [--provider P] [--model M] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]]   # writes the filled agent-brief skeleton to tooling.briefs_dir/JOB.md
 python3 -I session-master-kit/master.py brief-check JOB   # exit 1 while the brief file still has <placeholders>
                                                # from the brief template; 9.3.0: also registers the agent (agent-add) + load WARNING
 python3 -I session-master-kit/master.py keep-list [--names]   # 9.6.0: jobs no cleanup may delete (named in an OPEN question; status says NOT installed / ready to install / waiting)
@@ -2130,9 +2130,31 @@ def briefs_dir():
 	return TOOLING.get("briefs_dir") or KIT_REL + "/briefs"
 
 
-def brief(job, model="top", board=None, owner=None, register=True, continues=None, tasks=None):
-	if isinstance(CONFIG.get("model_tiers"), dict) and model in ("top", "mid", "light", "deep"):
-		model = P.resolve_model_tier(model, provider=session_provider(), config=CONFIG)
+def brief(job, model="mid", board=None, owner=None, register=True, continues=None, tasks=None, provider=None, reason=None):
+	# Resolve relative tiers in the target provider, independent of the master session's model.
+	provider = provider or session_provider() or P.env_provider_hint() or (read_lock() or {}).get("provider") or "claude"
+	if provider not in P.PROVIDERS:
+		sys.exit("Unknown provider: " + str(provider))
+	settings = P.saved_settings(STATE, CONFIG)
+	tiers = P.model_tiers(CONFIG, settings)
+	requested = model.strip().lower() or "mid"
+	model = P.resolve_model_tier(requested if requested in tiers[provider] else model, provider, CONFIG, settings)
+	tier = requested if requested in ("top", "deep") else P.premium_tier(model, provider, tiers)
+	if tier:
+		reason = " ".join((reason or "").split())
+		if not 20 <= len(reason) <= 500:
+			sys.exit("--model fable needs --fable-reason or --model-reason (20–500 characters)" if "fable" in model.lower() else
+			         "Top and deep sub-agents need --model-reason (20–500 characters)")
+		if register and not tasks:
+			sys.exit("Top and deep sub-agents need --task N[,N] for the justification")
+		if register:
+			# Check the whole group before writing. Use normal master-fenced ledger writes.
+			ledger = _submod("ledger")
+			known = {ev.get("id") for ev in ledger.ledger_events(False) if ev.get("kind") == "t" and ev.get("event") == "add"}
+			if any(n not in known for n in tasks):
+				sys.exit("Each top or deep sub-agent task must exist in the task ledger")
+			ledger_append([{"kind": "t", "event": "model_reason", "id": n, "agent": job, "provider": provider,
+			                "model": model, "tier": tier, "reason": reason} for n in tasks])
 	tpl_path = os.path.join(REPO, TOOLING.get("template") or KIT_REL + "/templates/brief-template.md")
 	text = open(tpl_path).read()
 	m = re.search(r"(?s)```\n(.*?)\n```", text)
@@ -2142,7 +2164,8 @@ def brief(job, model="top", board=None, owner=None, register=True, continues=Non
 	if re.search(r"-\d{8}$", job):	# job already dated: no doubled date in the status file name
 		b = b.replace("<job>-<yyyymmdd>", job)
 	b = b.replace("<job>", job).replace("<yyyymmdd>", time.strftime("%Y%m%d"))
-	b = re.sub(r"<top \| sonnet \| haiku(?: \| fable)?>", lambda _m: model, b)
+	display = f"{model} (reason: {reason})" if tier else model
+	b = re.sub(r"<(?:top \| sonnet \| haiku(?: \| fable)?|mid \| light \| top \| deep)>", lambda _m: display, b)
 	# earlier status files of this job / board
 	sdir = os.path.join(REPO, TOOLING.get("status_dir", "docs/agent-status"))
 	toks = {_norm(job), _norm(job.split("-")[0])} | ({_norm(board)} if board else set())
@@ -2812,16 +2835,10 @@ def tooling_main(cmd, args):
 		reg = "--no-register" not in args
 		args = [a for a in args if a != "--no-register"]
 		task = _opt(args, "--task")	# 10.2.0
-		model = _opt(args, "--model", "top")
-		if "fable" in (model or "").lower():	# 10.3.0: fable tier only with a stated reason (extended thinking clearly needed)
-			reason = _opt(args, "--fable-reason")
-			if not reason or len(reason.strip()) < 20:
-				sys.exit("--model fable needs --fable-reason \"why extended thinking is clearly needed (>= 20 chars)\"; "
-				         "default is the top model (opus): use fable only for deep multi-step reasoning the top model failed at "
-				         "or cannot do in one pass (see templates/brief-template.md MODEL)")
-			model = f"{model} (reason: {reason.strip()})"
+		model = _opt(args, "--model", "mid")
+		reason = _opt(args, "--model-reason") or _opt(args, "--fable-reason")
 		brief(job, model, _opt(args, "--board"), _opt(args, "--from"), reg, _opt(args, "--continues"),
-		      parse_tasks(task) if task else None)
+		      parse_tasks(task) if task else None, provider=_opt(args, "--provider"), reason=reason)
 	elif cmd == "brief-check" and len(args) == 1:
 		brief_check(args[0])
 	else:
@@ -3776,7 +3793,7 @@ def _usage_missing(cmd, a):
 			return (u, "N (a number)")
 		return (u, "the text") if cmd != "q-asked" and len(a) < 2 else None
 	if cmd in ("brief", "brief-check"):
-		return (cmd + " JOB" + (" [--model M] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2] [--task N[,N]]" if cmd == "brief" else ""), "JOB") \
+		return (cmd + " JOB" + (" [--provider P] [--model M] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2] [--task N[,N]]" if cmd == "brief" else ""), "JOB") \
 			if not a or a[0].startswith("-") else None
 	if cmd == "archive":
 		return ("archive JOB [JOB ...] | archive --orphaned-before DATE", "JOB") if not a else None

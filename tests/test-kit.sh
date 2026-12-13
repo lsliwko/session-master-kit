@@ -51,7 +51,7 @@ grep -q "Edit tool" "$P/session-master-kit/briefs/jobx.md"; ok $? "brief has Edi
 grep -q "SHOWCASE RULE" "$P/session-master-kit/briefs/jobx.md"; ok $? "brief has showcase rule (9.4.0)"
 M brief jobx 2>&1 | grep -q "NOT overwritten"; ok $? "brief never overwrites an existing brief (9.4.0)"
 M brief-check jobx >/dev/null 2>&1; [ $? = 1 ]; ok $? "brief-check fails while placeholders are left (9.4.0)"
-grep -q "MODEL: top" "$P/session-master-kit/briefs/jobx.md"; ok $? "brief default model is top (10.3.0)"
+grep -q "MODEL: sonnet" "$P/session-master-kit/briefs/jobx.md"; ok $? "brief uses the default mid model"
 M brief jobf --no-register --model fable 2>&1 | grep -q "needs --fable-reason"; ok $? "brief --model fable without a reason refused (10.3.0)"
 [ ! -f "$P/session-master-kit/briefs/jobf.md" ]; ok $? "refused fable brief wrote nothing (10.3.0)"
 M brief jobg --no-register --model fable --fable-reason "proof of save compatibility across 4 versions" >/dev/null 2>&1

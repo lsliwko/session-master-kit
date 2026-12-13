@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Offline tests for guard telemetry. Copies kit scripts and assets into a disposable project."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+KIT = Path(__file__).resolve().parents[1] / "session-master-kit"
+
+
+class GuardSavings(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.kit = self.root / "session-master-kit"
+        self.kit.mkdir()
+        for source in [*KIT.glob("*.py"), KIT / "VERSION"]:
+            shutil.copy(source, self.kit)
+        shutil.copytree(KIT / "assets", self.kit / "assets")
+        self.env = dict(PATH=os.environ["PATH"], HOME=tmp.name, MASTER_NO_STATS="1",
+                        SESSION_MASTER_DIR=tmp.name + "/state", CLAUDE_RAG_DIR=tmp.name + "/rag",
+                        CONTEXT_CAP_TOKENS="100", REREAD_GUARD_THRESHOLD="2")
+        (self.kit / "session-master.json").write_text(json.dumps({"pricing": {"testmodel": {"input": 2}}}))
+        self.log = self.root / "state/guard-savings.jsonl"
+
+    def cli(self, script, *args, data=None):
+        return subprocess.run([sys.executable, "-I", str(self.kit / script), *args],
+                              env=self.env, cwd=self.root, input=json.dumps(data), capture_output=True,
+                              text=True, check=True, timeout=10).stdout
+
+    def totals(self):
+        return json.loads(self.cli("dashboard.py", "--json"))["guard_savings"]
+
+    def test_reread(self):
+        path = self.root / "private-name.md"
+        path.write_text("sensitive" * 4)
+        event = {"session_id": "private-session", "tool_name": "Read", "tool_input": {"file_path": str(path)},
+                 "model": "testmodel", "tool_response": {"file": {"content": path.read_text()}}}
+        self.cli("reread-guard-hook.py", data=event)
+        self.assertFalse(self.log.exists())
+        event["tool_use_id"] = "private-call"
+        for _ in range(2):
+            self.assertIn("REREAD GUARD", self.cli("reread-guard-hook.py", data=event))
+        first = self.totals()
+        self.assertEqual((first["reread"], first["potential_tokens"], first["tokens_saved"]), (1, 9, 0))
+        self.assertAlmostEqual(first["potential_usd"], 0.000018)
+        self.assertEqual(first, self.totals())
+        self.assertNotRegex(self.log.read_text(), "sensitive|private|testmodel")
+        event.update(model="unknown", tool_use_id="new")
+        self.cli("reread-guard-hook.py", data=event)
+        self.assertIsNone(self.totals()["potential_usd"])
+        html = self.cli("dashboard.py", "--once")
+        self.assertIn("Cumulative Tokens &amp; Cost Saved", html)
+        self.assertIn("18 tokens · —", html)
+
+    def test_context(self):
+        folder = self.root / "subagents"
+        folder.mkdir()
+        path = folder / "agent-private.jsonl"
+        path.write_text(json.dumps({"type": "assistant", "message": {"usage": {"input_tokens": 120}}}) + "\n")
+        event = {"session_id": "private", "transcript_path": str(path)}
+        self.assertIn("CONTEXT CAP", self.cli("context-cap-hook.py", data=event))
+        self.cli("context-cap-hook.py", data=event)
+        self.assertNotIn("private", self.log.read_text())
+        self.assertEqual(json.loads(self.log.read_text())["over_cap"], 20)
+        totals = self.totals()
+        self.assertEqual((totals["context"], totals["tokens_saved"], totals["potential_tokens"]), (1, 0, 0))
+
+
+if __name__ == "__main__":
+    unittest.main()

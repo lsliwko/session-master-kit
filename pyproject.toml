@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=70.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "session-master-kit"
+dynamic = ["version"]
+description = "Coordinate coding agent sessions, shared tasks and project handovers"
+requires-python = ">=3.8"
+readme = "README.md"
+dependencies = []
+
+[project.scripts]
+smk = "session_master_kit.installer:cli"
+session-master-kit = "session_master_kit.installer:cli"
+
+[tool.setuptools]
+packages = ["session_master_kit"]
+package-dir = { session_master_kit = "session-master-kit" }
+include-package-data = false
+
+[tool.setuptools.dynamic]
+version = { file = "session-master-kit/VERSION" }
+
+[tool.setuptools.package-data]
+session_master_kit = ["*.py", "*.sh", "VERSION", "favicon.png", "templates/*.md", "templates/*.json", "assets/*.js", "assets/*.css", "assets/*.html"]

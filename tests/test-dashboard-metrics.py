@@ -26,6 +26,68 @@ dashboard = load("dashboard")
 sessions = load("session-stats")
 
 
+class DashboardFilters(unittest.TestCase):
+    def test_cost_windows(self):
+        now = 1800000000
+        def row(age, weight):
+            return {"start": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - age)), "model": "a",
+                    "activities": {"read": {"cost_weight": weight}}}
+        import time
+        rows = [row(86400, 1), row(86401, 2), row(7*86400, 4), row(30*86400, 8), row(31*86400, 16),
+                {"activities": {"test": {"cost_weight": 7}}},
+                {"activities": {"read": {"cost_weight": 20}}, "activity_hours": {str(now): {"b": {"read": 20}}}}]
+        values = dashboard._activity_ranges(rows, now)
+        self.assertEqual(values["a"]["24h"], [("read", 1)])
+        self.assertEqual(values["a"]["7d"], [("read", 7)])
+        self.assertEqual(values["a"]["30d"], [("read", 15)])
+        self.assertEqual(values["b"]["24h"], [("read", 20)])
+        self.assertEqual(values[""]["all"], [("read", 51), ("test", 7)])
+        self.assertEqual(values["?"], {"all": [("test", 7)]})
+        self.assertEqual(dashboard._activity_ranges([]), {"": {}})
+
+    def test_upgrade(self):
+        d = dashboard
+        with patch.object(d.M, "kit_version", return_value="10.9.0"), patch.object(d.M, "t_load", return_value=("", [], [])) as tasks, \
+             patch.object(d, "_fetch_kit_version") as fetch, patch.object(d, "_add_task", return_value=(True, {"task_id": 6})) as add:
+            for target in ("10.9.0", "10.7.4", None, "10.9.1 extra", "invalid"):
+                d._KIT_VERSION_CACHE.clear()
+                fetch.return_value = target
+                self.assertFalse(d._queue_kit_upgrade()[0])
+                add.assert_not_called()
+            d._KIT_VERSION_CACHE.clear()
+            fetch.reset_mock()
+            fetch.return_value = "10.10.0"
+            self.assertEqual(d._queue_kit_upgrade()[1]["task_id"], 6)
+            tasks.return_value = ("", ["### T6 | " + d._UPGRADE_TITLE], [])
+            self.assertEqual(d._queue_kit_upgrade()[1]["task_id"], 6)
+            add.assert_called_once()
+            fetch.assert_called_once()
+        d._KIT_VERSION_CACHE.clear()
+
+    def test_context_bindings(self):
+        d = dashboard
+        agents = {name: {"what": "agent_path=/root/" + name, "owner": "master"} for name in ("left", "right")}
+        events = [{"type": "session_meta", "payload": {"id": "owner"}}] + [
+            {"type": "event_msg", "payload": {"type": "sub_agent_activity", "kind": "started", "agent_path": "/root/" + name,
+                                              "agent_thread_id": name + "-id", "model": "gpt-" + name, "reasoning_effort": "high"}}
+            for name in agents]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rollout-owner.jsonl"
+            path.write_text("".join(json.dumps(e) + "\n" for e in events))
+            fixture = [{"provider": "gpt", "sid": "rollout-owner", "files": [(str(path), "session")]}]
+            with patch.object(d.P, "discover_sessions", return_value=fixture):
+                rows = []
+                d._collect_hourly_tokens_24h([], now=path.stat().st_mtime, agent_rows=rows)
+        lock = {"thread_id": "owner", "name": "master"}
+        matched = d._active_agent_stats(agents, rows, lock)
+        self.assertEqual([matched[name]["model"] for name in agents], ["gpt-left", "gpt-right"])
+        self.assertEqual(matched["left"]["effort"], "high")
+        self.assertEqual(d._active_agent_stats(agents, rows, dict(lock, thread_id="other")), {})
+        self.assertEqual(d._active_agent_stats(agents, rows, dict(lock, name="other")), {})
+        posts = [{"to": "left"}, {}, {"to": "right"}, {"to": "left"}, {"to": "right"}, {"to": "other"}]
+        self.assertEqual(d._unread_by_agent(agents, posts, 1), {"left": 1, "right": 2})
+
+
 class TaskProjects(unittest.TestCase):
     def test_task_cards(self):
         tasks = ["### T1 | Old\n- Task: Legacy", '### T2 | New\n- Project: Kit & "Tools"']

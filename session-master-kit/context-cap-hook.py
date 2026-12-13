@@ -89,7 +89,9 @@ def last_context(path, nbytes=262144):
 
 def cap_for(path=None):
 	lim = P.resolve_provider_limits(CFG, path=path, defaults={"tokens": CAP, "strong_factor": FACTOR})
-	cap = int(os.environ.get("CONTEXT_CAP_TOKENS") or lim.get("tokens", CAP))
+	prov = P.provider_of_transcript(path) if path else (P.env_provider_hint() or "claude")
+	limits = P.context_limits(prov, _cfg, P.saved_settings(STATE, _cfg))
+	cap = int(os.environ.get("CONTEXT_CAP_TOKENS") or limits["agent_context"])
 	factor = float(lim.get("strong_factor", FACTOR))
 	return cap, factor
 
@@ -161,6 +163,7 @@ def main():
 		print("{}")
 	else:
 		P.emit_context_injection(proto, data.get("hook_event_name") or "PostToolUse", msg)
+		P.record_guard_event(STATE, "context", data, over_cap=ctx - cap)
 
 
 if __name__ == "__main__":

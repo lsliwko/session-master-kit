@@ -83,7 +83,7 @@ PROVIDER_METADATA = {
 	"opencode": {
 		"label": "OpenCode",
 		"hooks_file": ".opencode/opencode.json",
-		"bins": ("opencode",),
+		"bins": ("opencode", "/opt/homebrew/bin/opencode", "/usr/local/bin/opencode", "~/.opencode/bin/opencode"),
 		"dirs": ("~/.local/share/opencode", "~/.config/opencode"),
 		"envs": ("OPENCODE_SESSION_ID",),
 		"subagent_cli": "opencode run",
@@ -193,7 +193,7 @@ def probe_ollama_models(timeout=0.5):
 DEFAULT_MODEL_TIERS = {
 	"claude": {"top": "opus", "mid": "sonnet", "light": "haiku", "deep": "fable"},
 	"gemini": {"top": "pro", "mid": "flash", "light": "flash_lite", "deep": "pro-high"},
-	"gpt": {"top": "gpt-5", "mid": "gpt-5-mini", "light": "gpt-5-nano", "deep": "o3"},
+	"gpt": {"top": "gpt-6.2-astra", "mid": "gpt-5-mini", "light": "gpt-5-nano", "deep": "o3"},
 	"cursor": {"top": "claude-4-sonnet", "mid": "cursor-fast", "light": "cursor-small", "deep": "claude-4-opus"},
 	"windsurf": {"top": "swe-1", "mid": "swe-1-lite", "light": "swe-1-mini", "deep": "claude-4-opus"},
 	"cline": {"top": "claude-sonnet-4", "mid": "deepseek-chat", "light": "claude-haiku-4", "deep": "claude-opus-4"},
@@ -286,13 +286,38 @@ _TOOL_ALIASES = {
 }
 
 
+def opencode_selected_model():
+	"""Only read recent model metadata, never attribute another project's sessions or tokens."""
+	import sqlite3
+	from contextlib import closing
+	from pathlib import Path
+	base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+	db = base / "opencode/opencode.db"
+	try:
+		if not db.is_file():
+			return ""
+		with closing(sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.1)) as conn:
+			# OpenCode stores timestamps in milliseconds. Ignore stale and archived selections.
+			row = conn.execute("SELECT model FROM session_v2 WHERE time_archived IS NULL AND model IS NOT NULL "
+			                   "AND time_updated >= ? ORDER BY time_updated DESC LIMIT 1", (int((time.time()-30*86400)*1000),)).fetchone()
+		data = json.loads(row[0]) if row else {}
+		if not isinstance(data, dict):
+			return ""
+		pid, model = data.get("providerID"), data.get("id")
+		if all(isinstance(v, str) and re.fullmatch(r"[\w./:@+_-]{1,160}", v) for v in (pid, model)):
+			return pid + "/" + model
+	except (OSError, sqlite3.Error, ValueError, TypeError):
+		pass
+	return ""
+
+
 def detect_provider_available(provider):
 	"""Best-effort local availability check for any provider in PROVIDERS."""
 	meta = PROVIDER_METADATA.get(provider)
 	if not meta:
 		return False
 	for b in meta.get("bins") or ():
-		if shutil.which(b):
+		if shutil.which(os.path.expanduser(b)):
 			return True
 	for d in meta.get("dirs") or ():
 		if os.path.isdir(os.path.expanduser(d)):
@@ -466,10 +491,10 @@ def detect_provider_cmd(cmd, win=None):
 			return "cline"
 
 	# OpenCode
-	if n == "opencode":
+	if n.lower() in ("opencode", "opencode.cmd", "opencode.exe", "opencode-cli"):
 		return "opencode"
 	if n in ("node", "bun"):
-		if any(re.search(r"[\\/]opencode([\\/.]|$)", t) for t in tail):
+		if any(re.search(r"[\\/]opencode(?:-ai)?([\\/.]|$)", t) for t in tail):
 			return "opencode"
 
 	# Aider
@@ -516,20 +541,56 @@ def cmd_mentions_repo(cmd, repo):
 
 # ---- Model Tiering ----
 
-def resolve_model_tier(model, provider=None, config=None):
-	"""Resolve canonical tier ('top'|'mid'|'light'|'deep') for PROVIDER, or pass explicit model names through."""
-	if not model:
-		model = "top"
-	key = model.strip().lower()
+def saved_settings(state, config):
+	"""Use the same local dashboard overrides in CLI and context hooks."""
+	base = config.get("general_settings") if isinstance(config, dict) else None
+	settings = dict(base) if isinstance(base, dict) else {}
+	try:
+		with open(os.path.join(state, "general-settings.json"), encoding="utf-8") as f:
+			data = json.load(f)
+		if isinstance(data, dict):
+			settings.update(data)
+	except (OSError, ValueError):
+		pass
+	return settings
+
+
+def model_tiers(config=None, settings=None):
+	"""Merge partial overrides tier-by-tier. Dashboard choices take precedence over project defaults."""
 	tiers = {p: dict(v) for p, v in DEFAULT_MODEL_TIERS.items()}
-	if isinstance(config, dict) and isinstance(config.get("model_tiers"), dict):
-		for p, mapping in config["model_tiers"].items():
-			if isinstance(mapping, dict):
-				tiers.setdefault(p, {}).update(mapping)
+	for source in (config, settings):
+		overrides = source.get("model_tiers") if isinstance(source, dict) else None
+		for pid, mapping in (overrides.items() if isinstance(overrides, dict) else ()):
+			if pid in tiers and isinstance(mapping, dict):
+				for key, name in mapping.items():
+					if key in tiers[pid] and isinstance(name, str) and name.strip():
+						tiers[pid][key] = name.strip()
+	return tiers
+
+
+def resolve_model_tier(model, provider=None, config=None, settings=None):
+	"""Use mid for normal agent work and pass explicit model names through."""
 	prov = (provider or env_provider_hint() or "claude").lower()
-	if prov in tiers and key in tiers[prov]:
-		return tiers[prov][key]
-	return model
+	model = (model or "mid").strip() or "mid"
+	return model_tiers(config, settings).get(prov, {}).get(model.lower(), model)
+
+
+def premium_tier(model, provider, tiers):
+	"""Check aliases and explicit expensive model IDs, including cross-provider requests."""
+	name = model.lower().strip()
+	for tier in ("top", "deep"):
+		if name == tier or name == tiers[provider][tier].lower():
+			return tier
+	if name in (tiers[provider]["mid"].lower(), tiers[provider]["light"].lower()):
+		return None
+	for mappings in (tiers, DEFAULT_MODEL_TIERS):
+		for values in mappings.values():
+			for tier in ("top", "deep"):
+				if name == values[tier].lower():
+					return tier
+	if "opus" in name or "fable" in name:
+		return "deep" if "fable" in name else "top"
+	return None
 
 
 # ---- Hook Wire-Protocol Adapter (Claude Code, Antigravity, Gemini CLI, Codex/GPT) ----
@@ -1060,7 +1121,7 @@ def provider_of_transcript(path):
 	return "claude"
 
 
-def resolve_provider_limits(cfg, path=None, defaults=None):
+def resolve_provider_limits(cfg, path=None, defaults=None, provider=None):
 	"""Merge base CFG with CFG['by_provider'][provider] when present (10.5.0)."""
 	out = dict(defaults or {})
 	if isinstance(cfg, dict):
@@ -1069,11 +1130,26 @@ def resolve_provider_limits(cfg, path=None, defaults=None):
 				out[k] = v
 		bp = cfg.get("by_provider")
 		if isinstance(bp, dict):
-			prov = provider_of_transcript(path) if path else (env_provider_hint() or "claude")
+			prov = provider or (provider_of_transcript(path) if path else (env_provider_hint() or "claude"))
 			sub = bp.get(prov)
 			if isinstance(sub, dict):
 				out.update(sub)
 	return out
+
+
+def context_limits(provider, config, settings):
+	"""Dashboard and hooks share role-specific token limits and preserve project defaults."""
+	main = resolve_provider_limits(config.get("main_context"), provider=provider, defaults={"soft": 200000, "hard": 300000})
+	sub = resolve_provider_limits(config.get("context_cap"), provider=provider, defaults={"tokens": 150000})
+	rules = settings.get("provider_rules")
+	rule = rules.get(provider) if isinstance(rules, dict) else None
+	rule = rule if isinstance(rule, dict) else {}
+	def limit(key, default):
+		value = rule.get(key)
+		return value if type(value) is int and value > 0 else int(default)
+	hard = limit("master_context", main["hard"])
+	return {"master_context": hard, "master_soft": min(int(main["soft"]), hard),
+	        "agent_context": limit("agent_context", sub["tokens"]), "task_loop_enabled": rule.get("task_loop_enabled") is not False}
 
 
 def estimate_usd(row, pricing_cfg=None):
@@ -1104,6 +1180,32 @@ def estimate_usd(row, pricing_cfg=None):
 	         + float(row.get("cache_read") or 0) * r_cr
 	         + float(row.get("cache_creation") or 0) * r_cc
 	         + float(row.get("output") or 0) * r_out) / 1_000_000.0)
+
+
+def record_guard_event(state, guard, data, pricing=None, over_cap=None):
+	"""Advisory post-tool hooks cannot verify prevented reads. Keep only counts and a replay key."""
+	try:
+		row = {"ts": time.time(), "guard": guard, "tokens_saved": 0, "usd_saved": 0.0}
+		call_id = data.get("tool_use_id") or data.get("tool_call_id") or (data.get("toolCall") or {}).get("id")
+		if call_id:
+			key = json.dumps([data.get("session_id"), call_id, guard])
+			row["event_id"] = hashlib.sha256(key.encode()).hexdigest()
+		if guard == "reread":
+			result = data.get("tool_response")
+			if isinstance(result, dict):
+				result = (result.get("file") or result)
+				if isinstance(result, dict):
+					result = result.get("content") or result.get("text")
+			if isinstance(result, str) and result:
+				tokens = (len(result) + 3) // 4
+				row["potential_tokens"] = tokens
+				row["potential_usd"] = estimate_usd({"model": data.get("model"), "input": tokens}, pricing) or None
+		if over_cap is not None:
+			row["over_cap"] = over_cap
+		with open(os.path.join(state, "guard-savings.jsonl"), "a", encoding="utf-8") as f:
+			f.write(json.dumps(row) + "\n")
+	except (OSError, TypeError, ValueError, AttributeError):
+		pass  # Telemetry must never change the hook response.
 
 
 def _unquote_arg(v):
@@ -1383,7 +1485,7 @@ def parse_gemini_cli_transcript(path):
 	return events
 
 
-def parse_codex_transcript(path, include_timing=False):
+def parse_codex_transcript(path, include_timing=False, include_agents=False):
 	"""Yield normalized events from an OpenAI Codex / GPT session JSONL file."""
 	events = []
 	calls_by_id = {}
@@ -1404,6 +1506,10 @@ def parse_codex_transcript(path, include_timing=False):
 			ts = r.get("timestamp")
 			rtype = r.get("type")
 			payload = r.get("payload") if isinstance(r.get("payload"), dict) else {}
+			if include_agents and rtype == "event_msg" and payload.get("type") == "sub_agent_activity" and payload.get("kind") == "started":
+				events.append({"kind": "agent_started", "ts": ts, "agent_id": payload.get("agent_thread_id"),
+				               "agent_path": payload.get("agent_path"), "model": payload.get("model"),
+				               "effort": payload.get("reasoning_effort")})
 			if include_timing and (rtype == "session_meta" or (
 				rtype == "event_msg" and payload.get("type") in ("task_started", "task_complete", "turn_aborted")
 			)):
@@ -1413,6 +1519,9 @@ def parse_codex_transcript(path, include_timing=False):
 				# A new turn can change effort or omit it entirely.
 				if rtype == "turn_context":
 					effort = payload.get("effort") or payload.get("reasoning_effort") or ""
+				if include_agents and rtype in ("session_meta", "turn_context"):
+					events.append({"kind": rtype, "ts": ts, "session_id": payload.get("id"),
+					               "model": model, "effort": effort})
 			elif rtype == "event_msg" and payload.get("type") == "token_count":
 				info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
 				u = info.get("last_token_usage") or {}
@@ -1448,7 +1557,17 @@ def parse_codex_transcript(path, include_timing=False):
 					cid = payload.get("call_id") or ""
 					canon, args, t_use = calls_by_id.get(cid, ("?", {}, ts))
 					out = payload.get("output") or ""
+					# Only expose the child identifier to dashboard consumers, never the tool output.
+					link = {}
+					if include_agents and canon == "Agent":
+						try:
+							resp = json.loads(out) if isinstance(out, str) else out
+							if isinstance(resp, dict) and isinstance(resp.get("agent_id"), str):
+								link["agent_id"] = resp["agent_id"]
+						except ValueError:
+							pass
 					events.append({
+						**link,
 						"kind": "tool_result",
 						"ts": ts,
 						"t_use": t_use,

@@ -1,0 +1,736 @@
+"""SQLite, activity and token metrics for the local dashboard."""
+import json
+import os
+import re
+import sqlite3
+import time
+
+
+def bind(master):
+	"""Share the dashboard's project and provider adapters, even when launched with -I."""
+	global M, P
+	M, P = master, master.P
+
+
+_SQLITE_INSPECT_CACHE = {}
+_SQLITE_PROBE_HISTORY = {}
+
+
+def _sqlite_metrics_path():
+	return os.path.join(M.STATE, "sqlite-metrics.jsonl")
+
+
+def _percentile(vals, pct):
+	if not vals:
+		return None
+	s = sorted(vals)
+	idx = int(round((pct / 100.0) * (len(s) - 1)))
+	idx = max(0, min(len(s) - 1, idx))
+	return float(s[idx])
+
+
+def _read_sqlite_metrics():
+	"""Read recorded SQLite query metrics from .state/sqlite-metrics.jsonl grouped by DB key."""
+	by_db = {}
+	rag_reads = {}
+	all_ms = []
+	total_errors = 0
+	metric_rows = 0
+	for row in M._jsonl(_sqlite_metrics_path()):
+		if not isinstance(row, dict):
+			continue
+		db_key = str(row.get("db") or "").replace("\\", "/").lstrip("./")
+		if not db_key:
+			continue
+		try:
+			ms = float(row.get("ms"))
+		except (TypeError, ValueError):
+			continue
+		ok = bool(row.get("ok", True))
+		ts = row.get("ts")
+		try:
+			ts_f = float(ts) if ts is not None else 0.0
+		except (TypeError, ValueError):
+			ts_f = 0.0
+		rec = {
+			"ts": ts_f,
+			"time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts_f)) if ts_f > 0 else "",
+			"tool": str(row.get("tool") or ""),
+			"op": str(row.get("op") or "query"),
+			"ms": round(ms, 3),
+			"ok": ok,
+		}
+		# Result counts measure search yield, not SQLite's internal pager-cache hit rate.
+		try:
+			result_count = max(0, int(row["result_count"]))
+		except (KeyError, TypeError, ValueError):
+			result_count = None
+		tool = rec["tool"]
+		index = row.get("index")
+		if ok and tool in ("doc-search", "code-search") and (result_count is not None or isinstance(index, dict)):
+			stats = rag_reads.setdefault(tool, {
+				"read_count": 0, "matched_reads": 0, "empty_reads": 0, "result_rows": 0, "ms": [],
+				"checks": 0, "reused": 0, "changed": 0, "removed": 0, "last_check": "", "last_refresh": "",
+			})
+			if result_count is not None:
+				rec["result_count"] = result_count
+				stats["read_count"] += 1
+				stats["matched_reads" if result_count else "empty_reads"] += 1
+				stats["result_rows"] += result_count
+				stats["ms"].append(ms)
+			fields = ("reused", "changed", "removed")
+			if isinstance(index, dict) and all(type(index.get(k)) is int and index[k] >= 0 for k in fields):
+				stats["checks"] += 1
+				for k in fields:
+					stats[k] += index[k]
+				stats["last_check"] = max(stats["last_check"], rec["time"])
+				if index["changed"] or index["removed"]:
+					stats["last_refresh"] = max(stats["last_refresh"], rec["time"])
+		bucket = by_db.setdefault(db_key, {"ms": [], "errors": 0, "recent": []})
+		bucket["ms"].append(ms)
+		metric_rows += 1
+		if not ok:
+			bucket["errors"] += 1
+			total_errors += 1
+		bucket["recent"].append(rec)
+		all_ms.append(ms)
+	return by_db, all_ms, total_errors, rag_reads, metric_rows
+
+
+def _discover_sqlite_dbs():
+	"""Discover SQLite database files under M.STATE (and CLAUDE_RAG_DIR if external)."""
+	found = []
+	seen = set()
+	roots = [M.STATE]
+	rag_env = os.environ.get("CLAUDE_RAG_DIR")
+	if rag_env and os.path.isdir(rag_env):
+		roots.append(os.path.abspath(rag_env))
+	for root in roots:
+		if not root or not os.path.isdir(root):
+			continue
+		for dirpath, dirnames, filenames in os.walk(root):
+			dirnames[:] = sorted(d for d in dirnames if not d.startswith(".git"))
+			for fn in sorted(filenames):
+				low = fn.lower()
+				if low.endswith(("-wal", "-shm", "-journal")):
+					continue
+				if not low.endswith((".sqlite", ".sqlite3", ".db")):
+					continue
+				full = os.path.abspath(os.path.join(dirpath, fn))
+				if full in seen:
+					continue
+				seen.add(full)
+				try:
+					rel = os.path.relpath(full, M.STATE).replace("\\", "/")
+					if rel.startswith(".."):
+						rel = os.path.basename(full)
+				except Exception:
+					rel = fn
+				found.append((rel, full))
+	return found
+
+
+def _inspect_sqlite_db(rel, full):
+	"""Inspect one SQLite DB read-only (cached by file+WAL mtime/size) plus a lightweight live read probe."""
+	try:
+		st = os.stat(full)
+	except OSError as exc:
+		return {"name": rel, "path": full, "status": "error", "error": str(exc)}
+	wal_path = full + "-wal"
+	shm_path = full + "-shm"
+	try:
+		wal_st = os.stat(wal_path)
+		wal_bytes, wal_mtime_ns = wal_st.st_size, wal_st.st_mtime_ns
+	except OSError:
+		wal_bytes, wal_mtime_ns = 0, 0
+	try:
+		shm_bytes = os.stat(shm_path).st_size
+	except OSError:
+		shm_bytes = 0
+
+	cache_key = (full, st.st_mtime_ns, st.st_size, wal_mtime_ns, wal_bytes)
+	cached = _SQLITE_INSPECT_CACHE.get(full)
+	probe_ms = None
+	conn = None
+	try:
+		conn = sqlite3.connect(f"file:{full}?mode=ro", uri=True, timeout=1.0)
+		conn.execute("PRAGMA query_only = ON")
+		tp0 = time.perf_counter()
+		conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+		probe_ms = round((time.perf_counter() - tp0) * 1000.0, 3)
+
+		if cached and cached.get("cache_key") == cache_key:
+			info = dict(cached["info"])
+		else:
+			objs = conn.execute(
+				"SELECT name, type, sql FROM sqlite_master WHERE type IN ('table','index')"
+			).fetchall()
+			jm_row = conn.execute("PRAGMA journal_mode").fetchone()
+			ps_row = conn.execute("PRAGMA page_size").fetchone()
+			pc_row = conn.execute("PRAGMA page_count").fetchone()
+			fc_row = conn.execute("PRAGMA freelist_count").fetchone()
+			uv_row = conn.execute("PRAGMA user_version").fetchone()
+			av_row = conn.execute("PRAGMA auto_vacuum").fetchone()
+
+			journal_mode = str(jm_row[0]).lower() if jm_row and jm_row[0] else "unknown"
+			page_size = int(ps_row[0]) if ps_row and ps_row[0] is not None else 0
+			page_count = int(pc_row[0]) if pc_row and pc_row[0] is not None else 0
+			freelist_count = int(fc_row[0]) if fc_row and fc_row[0] is not None else 0
+			user_version = int(uv_row[0]) if uv_row and uv_row[0] is not None else 0
+			auto_vacuum = int(av_row[0]) if av_row and av_row[0] is not None else 0
+
+			fts_bases = [n for n, t, s in objs if t == "table" and s and "VIRTUAL TABLE" in s.upper()]
+			shadow = set()
+			for b in fts_bases:
+				for suf in ("_data", "_idx", "_content", "_docsize", "_config"):
+					shadow.add(b + suf)
+
+			tables = []
+			total_rows = 0
+			for n, t, _s in objs:
+				if t != "table" or n.startswith("sqlite_") or n in shadow or n in fts_bases:
+					continue
+				esc_n = n.replace('"', '""')
+				try:
+					cnt = int(conn.execute(f'SELECT count(*) FROM "{esc_n}"').fetchone()[0])
+				except Exception:
+					cnt = 0
+				tables.append({"name": n, "rows": cnt})
+				total_rows += cnt
+			tables.sort(key=lambda r: (-r["rows"], r["name"]))
+			indexes = sorted(
+				n for n, t, _s in objs
+				if t == "index" and not n.startswith("sqlite_autoindex_")
+			)
+			info = {
+				"journal_mode": journal_mode,
+				"page_size": page_size,
+				"page_count": page_count,
+				"freelist_count": freelist_count,
+				"user_version": user_version,
+				"auto_vacuum": auto_vacuum,
+				"fts_tables": sorted(fts_bases),
+				"tables": tables,
+				"table_count": len(tables),
+				"index_count": len(indexes),
+				"indexes": indexes[:40],
+				"total_rows": total_rows,
+				"error": "",
+			}
+			_SQLITE_INSPECT_CACHE[full] = {"cache_key": cache_key, "info": info}
+	except Exception as exc:
+		info = {
+			"journal_mode": "unknown",
+			"page_size": 0,
+			"page_count": 0,
+			"freelist_count": 0,
+			"user_version": 0,
+			"auto_vacuum": 0,
+			"fts_tables": [],
+			"tables": [],
+			"table_count": 0,
+			"index_count": 0,
+			"indexes": [],
+			"total_rows": 0,
+			"error": str(exc),
+		}
+	finally:
+		if conn is not None:
+			try:
+				conn.close()
+			except Exception:
+				pass
+
+	if probe_ms is not None:
+		hist = _SQLITE_PROBE_HISTORY.setdefault(rel, [])
+		hist.append(probe_ms)
+		if len(hist) > 60:
+			del hist[:-60]
+		probe_avg = round(sum(hist) / len(hist), 3)
+		probe_p95 = round(_percentile(hist, 95) or probe_ms, 3)
+	else:
+		probe_avg = None
+		probe_p95 = None
+
+	wasted_bytes = int(info["freelist_count"]) * int(info["page_size"])
+	wasted_pct = round(info["freelist_count"] * 100.0 / info["page_count"], 1) if info["page_count"] else 0.0
+	size_bytes = int(st.st_size)
+	total_bytes = size_bytes + int(wal_bytes) + int(shm_bytes)
+	mtime_epoch = max(st.st_mtime, (wal_mtime_ns / 1e9) if wal_mtime_ns else 0.0)
+	return {
+		"name": rel,
+		"path": full,
+		"size_bytes": size_bytes,
+		"wal_bytes": int(wal_bytes),
+		"shm_bytes": int(shm_bytes),
+		"total_bytes": total_bytes,
+		"mtime_epoch": round(mtime_epoch, 3),
+		"mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime_epoch)) if mtime_epoch > 0 else "",
+		"wasted_bytes": wasted_bytes,
+		"wasted_pct": wasted_pct,
+		"probe_ms": probe_ms,
+		"probe_avg_ms": probe_avg,
+		"probe_p95_ms": probe_p95,
+		"probe_samples": len(_SQLITE_PROBE_HISTORY.get(rel) or []),
+		**info,
+	}
+
+
+def _guard_savings():
+	"""Count each advisory once. Context overruns may overlap rereads, so never sum them as savings."""
+	seen = set()
+	totals = dict(reread=0, tip=0, context=0, priced=0, estimated=0, potential_tokens=0,
+	              potential_usd=0.0, tokens_saved=0, usd_saved=0.0)
+	for row in M._jsonl(os.path.join(M.STATE, "guard-savings.jsonl")):
+		guard, key = row.get("guard"), row.get("event_id")
+		if guard not in ("reread", "tip", "context") or (key and key in seen):
+			continue
+		if key:
+			seen.add(key)
+		totals[guard] += 1
+		for field in ("tokens_saved", "usd_saved", "potential_tokens", "potential_usd"):
+			totals[field] += row.get(field) or 0
+		totals["estimated"] += bool(row.get("potential_tokens"))
+		totals["priced"] += row.get("potential_usd") is not None
+	if not totals["priced"] or totals["priced"] != totals["estimated"]:
+		totals["potential_usd"] = None
+	return totals
+
+
+def _collect_sqlite_stats():
+	"""Collect size, storage/PRAGMA, row counts, and query timing metrics for all SQLite DBs."""
+	metrics_by_db, all_ms, total_errors, rag_read_metrics, metric_rows = _read_sqlite_metrics()
+	rag_reads = {}
+	for tool, row in rag_read_metrics.items():
+		count = row["read_count"]
+		files = row["reused"] + row["changed"]
+		rag_reads[tool] = {
+			**{k: v for k, v in row.items() if k != "ms"},
+			"reuse_pct": round(row["reused"] * 100.0 / files, 1) if files else None,
+			"yield_pct": round(row["matched_reads"] * 100.0 / count, 1) if count else 0.0,
+			"avg_command_ms": round(sum(row["ms"]) / count, 2) if count else None,
+			"p95_command_ms": _percentile(row["ms"], 95),
+		}
+	dbs = []
+	for rel, full in _discover_sqlite_dbs():
+		d = _inspect_sqlite_db(rel, full)
+		m = metrics_by_db.get(rel) or metrics_by_db.get(os.path.basename(full))
+		if m and m["ms"]:
+			ms_list = m["ms"]
+			last_rec = m["recent"][-1]
+			d["query_count"] = len(ms_list)
+			d["error_count"] = int(m["errors"])
+			d["avg_query_ms"] = round(sum(ms_list) / len(ms_list), 2)
+			d["p95_query_ms"] = round(_percentile(ms_list, 95) or 0.0, 2)
+			d["max_query_ms"] = round(max(ms_list), 2)
+			d["min_query_ms"] = round(min(ms_list), 2)
+			d["last_query_ms"] = round(float(last_rec["ms"]), 2)
+			d["last_op"] = last_rec["op"]
+			d["last_query_at"] = last_rec["time"]
+			d["query_source"] = "recorded"
+			d["recent_queries"] = list(reversed(m["recent"][-15:]))
+		else:
+			d["query_count"] = 0
+			d["error_count"] = 0
+			d["avg_query_ms"] = None
+			d["p95_query_ms"] = None
+			d["max_query_ms"] = None
+			d["min_query_ms"] = None
+			d["last_query_ms"] = None
+			d["last_op"] = ""
+			d["last_query_at"] = ""
+			d["query_source"] = "probe"
+			d["recent_queries"] = []
+		if d.get("error"):
+			d["status"] = "error"
+		elif d["wasted_pct"] >= 25.0 or d["error_count"] > 0 or d["wal_bytes"] > max(d["size_bytes"], 4 * 1024 * 1024):
+			d["status"] = "warn"
+		else:
+			d["status"] = "ok"
+		dbs.append(d)
+
+	dbs.sort(key=lambda x: (-x["total_bytes"], x["name"]))
+	total_bytes = sum(d["total_bytes"] for d in dbs)
+	total_size_bytes = sum(d["size_bytes"] for d in dbs)
+	total_wal_bytes = sum(d["wal_bytes"] for d in dbs)
+	total_rows = sum(d["total_rows"] for d in dbs)
+	total_tables = sum(d["table_count"] for d in dbs)
+	total_indexes = sum(d["index_count"] for d in dbs)
+	total_wasted = sum(d["wasted_bytes"] for d in dbs)
+	total_pages_bytes = sum(d["page_count"] * d["page_size"] for d in dbs)
+	wasted_pct = round(total_wasted * 100.0 / total_pages_bytes, 1) if total_pages_bytes else 0.0
+	probe_vals = [d["probe_avg_ms"] for d in dbs if d.get("probe_avg_ms") is not None]
+	return {
+		"sqlite_version": sqlite3.sqlite_version,
+		"db_count": len(dbs),
+		"total_bytes": total_bytes,
+		"total_size_bytes": total_size_bytes,
+		"total_wal_bytes": total_wal_bytes,
+		"total_rows": total_rows,
+		"total_tables": total_tables,
+		"total_indexes": total_indexes,
+		"total_wasted_bytes": total_wasted,
+		"wasted_pct": wasted_pct,
+		"total_queries": len(all_ms),
+		"total_errors": total_errors,
+		"avg_query_ms": round(sum(all_ms) / len(all_ms), 2) if all_ms else None,
+		"p95_query_ms": round(_percentile(all_ms, 95) or 0.0, 2) if all_ms else None,
+		"max_query_ms": round(max(all_ms), 2) if all_ms else None,
+		"avg_probe_ms": round(sum(probe_vals) / len(probe_vals), 2) if probe_vals else None,
+		"rag_reads": rag_reads,
+		"recorded_metric_rows": metric_rows,
+		"dbs": dbs,
+	}
+
+
+def _collect_window_breakdowns(stats_rows):
+	"""Build daily (24h) and weekly (7d) token usage splits by task group (category) and agent."""
+	now = time.time()
+	day_lo, week_lo, hi = now - 86400, now - 7 * 86400, now + 60
+
+	sec_day, _, ov_day = M.report_data(day_lo, hi)
+	sec_week, _, ov_week = M.report_data(week_lo, hi)
+
+	# Task counts per group (category) from ledger.jsonl so active/done groups always appear
+	group_counts = {}
+	try:
+		evs = M.ledger_events(False) if os.path.exists(M.ledger_path()) else []
+		facts = M.task_facts(evs)
+		open_ids = set()
+		done_ids = set()
+		for e in evs:
+			if e.get("kind") != "t":
+				continue
+			try:
+				tid = int(e["id"])
+			except Exception:
+				continue
+			ev = e.get("event")
+			if ev in ("add", "reopen"):
+				open_ids.add(tid)
+				done_ids.discard(tid)
+			elif ev == "done":
+				done_ids.add(tid)
+				open_ids.discard(tid)
+		for tid in open_ids | done_ids:
+			cat = (facts.get(tid) or {}).get("category") or "uncategorized"
+			gc = group_counts.setdefault(cat, {"open": 0, "done": 0})
+			if tid in open_ids:
+				gc["open"] += 1
+			else:
+				gc["done"] += 1
+	except Exception:
+		pass
+
+	all_groups = set(group_counts) | set(sec_day["category"]["tokens"]) | set(sec_week["category"]["tokens"]) \
+		| set(sec_day["category"]["usd"]) | set(sec_week["category"]["usd"])
+	by_task_group = []
+	for g in all_groups:
+		gc = group_counts.get(g, {"open": 0, "done": 0})
+		by_task_group.append({
+			"group": g,
+			"open": gc["open"],
+			"done": gc["done"],
+			"daily_tokens": int(sec_day["category"]["tokens"].get(g, 0)),
+			"weekly_tokens": int(sec_week["category"]["tokens"].get(g, 0)),
+			"daily_usd": round(float(sec_day["category"]["usd"].get(g, 0.0)), 2),
+			"weekly_usd": round(float(sec_week["category"]["usd"].get(g, 0.0)), 2),
+		})
+	by_task_group.sort(key=lambda r: (-r["weekly_tokens"], -r["daily_tokens"], -(r["open"] + r["done"]), r["group"]))
+
+	# Agent split: combine sub-agent token-ledger.jsonl runs + session-stats.jsonl sessions/agents
+	agents_map = {}
+
+	def _agent_row(agent_key, model_name):
+		key = (agent_key, model_name or "")
+		return agents_map.setdefault(key, {
+			"agent": agent_key,
+			"model": model_name or "",
+			"daily_tokens": 0,
+			"weekly_tokens": 0,
+			"daily_runs": 0,
+			"weekly_runs": 0,
+		})
+
+	for r in M._jsonl(M.LEDGER):
+		ts = M._epoch(r.get("time"))
+		if ts is None or ts < week_lo or ts >= hi:
+			continue
+		name = r.get("kind") or r.get("agent") or "agent"
+		model = r.get("model_id") or r.get("model") or ""
+		tok = int(M._num(r.get("tokens")))
+		row = _agent_row(name, model)
+		row["weekly_tokens"] += tok
+		row["weekly_runs"] += 1
+		if ts >= day_lo:
+			row["daily_tokens"] += tok
+			row["daily_runs"] += 1
+
+	for r in stats_rows:
+		ts = M._utc_epoch(r.get("start"))
+		if ts is None or ts < week_lo or ts >= hi:
+			continue
+		prov = r.get("provider") or "claude"
+		kind = r.get("kind") or "session"
+		label = f"{prov} ({kind})"
+		model = r.get("model") or ""
+		fresh = int(M._num(r.get("fresh"))) or int(M._num(r.get("input")) + M._num(r.get("cache_creation")) + M._num(r.get("output")))
+		row = _agent_row(label, model)
+		row["weekly_tokens"] += fresh
+		row["weekly_runs"] += 1
+		if ts >= day_lo:
+			row["daily_tokens"] += fresh
+			row["daily_runs"] += 1
+
+	by_agent = sorted(agents_map.values(), key=lambda r: (-r["weekly_tokens"], -r["daily_tokens"], r["agent"]))[:50]
+
+	return {
+		"windows": {
+			"daily": {
+				"fresh": int(ov_day.get("fresh", 0)),
+				"total_in": int(ov_day.get("in", 0)),
+				"est_usd": round(float(ov_day.get("est_usd", 0.0)), 2),
+				"sessions": int(ov_day.get("sessions", 0)),
+				"agents": int(ov_day.get("agents", 0)),
+			},
+			"weekly": {
+				"fresh": int(ov_week.get("fresh", 0)),
+				"total_in": int(ov_week.get("in", 0)),
+				"est_usd": round(float(ov_week.get("est_usd", 0.0)), 2),
+				"sessions": int(ov_week.get("sessions", 0)),
+				"agents": int(ov_week.get("agents", 0)),
+			},
+		},
+		"by_task_group": by_task_group[:50],
+		"by_agent": by_agent,
+	}
+
+
+_HOURLY_CACHE = {}
+
+
+def _iso_to_utc_epoch(s):
+	if not s:
+		return None
+	raw = str(s).strip()
+	import calendar
+	for fmt, n in (("%Y-%m-%dT%H:%M:%S", 19), ("%Y-%m-%d %H:%M:%S", 19), ("%Y-%m-%dT%H:%M", 16), ("%Y-%m-%d %H:%M", 16)):
+		if len(raw) >= n:
+			try:
+				return float(calendar.timegm(time.strptime(raw[:n], fmt)))
+			except ValueError:
+				pass
+	return None
+
+
+def _activity_ranges(stats_rows, now=None):
+	"""Roll up recorded cost weights by model and time. Legacy rows have only a session start."""
+	now = time.time() if now is None else now
+	windows = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400}
+	totals = {"": {}}
+
+	def add(stamp, model, weights):
+		if not isinstance(weights, dict):
+			return
+		model = str(model or "?")
+		ranges = ["all"]
+		if stamp is not None:
+			ranges += [key for key, length in windows.items() if 0 <= now - stamp <= length]
+		for name, value in weights.items():
+			try:
+				weight = int(value)
+			except (ValueError, TypeError, OverflowError):
+				continue
+			for selected in ("", model):
+				buckets = totals.setdefault(selected, {})
+				for key in ranges:
+					counts = buckets.setdefault(key, {})
+					counts[name] = counts.get(name, 0) + weight
+
+	for row in stats_rows:
+		hours = row.get("activity_hours")
+		if hours and isinstance(hours, dict):
+			for hour, models in hours.items():
+				if isinstance(models, dict):
+					stamp = int(hour) if str(hour).isdigit() and len(str(hour)) <= 12 else None
+					for model, weights in models.items():
+						add(stamp, model, weights)
+		else:
+			add(_iso_to_utc_epoch(row.get("start")), row.get("model"),
+			    {k: v.get("cost_weight", 0) for k, v in (row.get("activities") or {}).items() if isinstance(v, dict)})
+	return {model: {key: sorted(counts.items(), key=lambda kv: -kv[1])[:30] for key, counts in buckets.items()}
+	        for model, buckets in totals.items()}
+
+
+def _codex_context(events, contexts, launches, bindings, sid):
+	"""Bind a brief to the launched child by ID, independent of provider defaults or the parent model."""
+	session_id = None
+	row = {"kind": "agent", "provider": "gpt"}
+	for ev in events:
+		if ev["kind"] == "session_meta" and ev.get("session_id"):
+			session_id = ev["session_id"]
+			row["start"] = ev.get("ts")
+		elif ev["kind"] == "agent_started" and ev.get("agent_id") and ev.get("agent_path"):
+			# Child paths repeat between sessions. Only accept starts in the parent's own rollout.
+			if session_id and (sid == session_id or sid.endswith("-" + session_id)):
+				bindings[session_id, ev["agent_path"]] = ev
+		elif ev["kind"] == "turn_context":
+			row.update(model=ev.get("model"), effort=ev.get("effort"))
+		elif ev["kind"] == "request":
+			row.update(model=ev.get("model"), effort=ev.get("effort"))
+			row["last_context"] = int(ev.get("input") or 0) + int(ev.get("cache_read") or 0)
+			row["peak_context"] = max(row.get("peak_context", 0), row["last_context"])
+			row["requests"] = row.get("requests", 0) + 1
+		elif ev["kind"] == "tool_result" and ev.get("agent_id"):
+			args = ev.get("args") or {}
+			match = re.search(r"(?:briefs|agent-status)/([\w.-]+)\.md\b", str(args.get("message") or args.get("prompt") or ""))
+			name = match.group(1) if match else args.get("task_name")
+			if name:
+				launches[ev["agent_id"]] = name
+	if session_id and row.get("model") and (sid == session_id or sid.endswith("-" + session_id)):
+		contexts[session_id] = dict(row, agent_id=session_id)
+
+
+def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=None):
+	"""Return hourly token buckets for a trailing window, cached per range for dashboard refreshes."""
+	now_ts = time.time() if now is None else float(now)
+	window_days = max(1, int(window_days))
+	hour_count = window_days * 24
+	cache = _HOURLY_CACHE.get(window_days)
+	if now is None and cache and (now_ts - cache["ts"]) < 15.0:
+		if agent_rows is not None:
+			agent_rows.extend(cache.get("agents", []))
+		return cache["data"]
+
+	end_hour = int(now_ts // 3600) * 3600
+	start_hour = end_hour - (hour_count - 1) * 3600
+
+	def _empty_buckets():
+		out = {}
+		for i in range(hour_count):
+			h = start_hour + i * 3600
+			out[h] = {
+				"epoch": h,
+				"hour": time.strftime("%H:00", time.localtime(h)),
+				"iso": time.strftime("%Y-%m-%dT%H:00Z", time.gmtime(h)),
+				"input": 0,
+				"cache_creation": 0,
+				"output": 0,
+				"cache_read": 0,
+				"fresh": 0,
+				"requests": 0,
+			}
+		return out
+
+	by_prov = {"all": _empty_buckets(), "claude": _empty_buckets(), "gemini": _empty_buckets(), "gpt": _empty_buckets()}
+
+	def _add(prov, ts_epoch, inp, cc, out, cr, reqs=1):
+		if ts_epoch is None:
+			return
+		h = int(ts_epoch // 3600) * 3600
+		p = str(prov or "claude").lower()
+		if p not in by_prov:
+			by_prov[p] = _empty_buckets()
+		inp, cc, out, cr, reqs = int(inp or 0), int(cc or 0), int(out or 0), int(cr or 0), int(reqs or 0)
+		for key in ("all", p):
+			b = by_prov[key].get(h)
+			if b is None:
+				continue
+			b["input"] += inp
+			b["cache_creation"] += cc
+			b["output"] += out
+			b["cache_read"] += cr
+			b["fresh"] += inp + cc + out
+			b["requests"] += reqs
+
+	parsed_paths = set()
+	contexts, launches, bindings = {}, {}, {}
+	try:
+		sessions = P.discover_sessions(M.PROJECT)
+	except Exception:
+		sessions = []
+
+	for s in sessions:
+		s_prov = s.get("provider") or "claude"
+		for path, _kind in s.get("files") or []:
+			try:
+				if os.path.getmtime(path) < start_hour - 3600:
+					continue
+			except OSError:
+				continue
+			parsed_paths.add(os.path.abspath(path))
+			fmt = P.detect_transcript_format(path)
+			try:
+				if fmt in ("antigravity", "gemini-cli", "codex"):
+					parser = {
+						"antigravity": P.parse_antigravity_transcript,
+						"gemini-cli": P.parse_gemini_cli_transcript,
+						"codex": P.parse_codex_transcript,
+					}[fmt]
+					events = parser(path, include_agents=True) if fmt == "codex" else parser(path)
+					if fmt == "codex":
+						_codex_context(events, contexts, launches, bindings, s.get("sid", ""))
+					for ev in events:
+						if ev.get("kind") == "request":
+							_add(s_prov, _iso_to_utc_epoch(ev.get("ts")),
+							     ev.get("input"), ev.get("cache_creation"),
+							     ev.get("output"), ev.get("cache_read"), 1)
+				else:
+					seen = set()
+					with open(path, encoding="utf-8", errors="replace") as f:
+						for line in f:
+							try:
+								r = json.loads(line)
+							except ValueError:
+								continue
+							if not isinstance(r, dict) or r.get("type") != "assistant":
+								continue
+							m = r.get("message") or {}
+							mid = m.get("id")
+							u = m.get("usage")
+							if u and mid not in seen:
+								seen.add(mid)
+								_add(s_prov, _iso_to_utc_epoch(r.get("timestamp")),
+								     u.get("input_tokens"), u.get("cache_creation_input_tokens"),
+								     u.get("output_tokens"), u.get("cache_read_input_tokens"), 1)
+			except Exception:
+				continue
+
+	# Fallback for stats_rows whose transcript file was not parsed on disk (e.g. synthetic fixtures or moved logs)
+	for r in stats_rows or []:
+		fp = r.get("file") or ""
+		r_prov = r.get("provider") or "claude"
+		if r_prov not in by_prov:
+			by_prov[r_prov] = _empty_buckets()
+		if fp and os.path.abspath(fp) in parsed_paths:
+			continue
+		if fp and os.path.abspath(os.path.join(M.PROJECT, fp)) in parsed_paths:
+			continue
+		st_ep = _iso_to_utc_epoch(r.get("start"))
+		if st_ep is None and r.get("start"):
+			try:
+				st_ep = float(M._utc_epoch(r.get("start")))
+			except Exception:
+				st_ep = None
+		if st_ep is not None and st_ep >= start_hour:
+			r_in = r.get("input")
+			r_cc = r.get("cache_creation")
+			r_out = r.get("output")
+			if r_in is None and r_cc is None and r_out is None and r.get("fresh"):
+				r_in = r.get("fresh")
+			_add(r_prov, st_ep, r_in, r_cc, r_out, r.get("cache_read"), r.get("requests") or 1)
+
+	ordered = {p: [bm[start_hour + i * 3600] for i in range(hour_count)] for p, bm in by_prov.items()}
+	res = (ordered["all"], ordered)
+	# Reuse the existing chart scan. Never copy prompt text into the snapshot or the cache.
+	agents = [dict(row, kind="agent:" + launches.get(aid, "")) for aid, row in contexts.items()]
+	for (parent, path), launch in bindings.items():
+		child = contexts.get(launch["agent_id"], {})
+		agents.append(dict(child, kind="codex_path", provider="gpt", agent_id=launch["agent_id"],
+		                   agent_path=path, parent=parent, start=launch.get("ts"),
+		                   model=launch.get("model") or child.get("model"), effort=launch.get("effort") or child.get("effort")))
+	if agent_rows is not None:
+		agent_rows.extend(agents)
+	if now is None:
+		_HOURLY_CACHE[window_days] = {"ts": now_ts, "data": res, "agents": agents}
+	return res

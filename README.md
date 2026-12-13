@@ -17,6 +17,34 @@ flowchart LR
     M -->|searches| I
 ```
 
+## Task lifecycle
+
+The ledger records whether a task is open or closed. Dashed arrows show how the [progress plugin](examples/plugins/task_progress.py) responds to hooks.
+
+```mermaid
+flowchart TB
+    subgraph Ledger["Task history · docs/ledger.jsonl"]
+        Add["t-add"] --> Open["Open"]
+        Open -->|t-status| Open
+        Open -->|t-done| Closed["Closed"]
+        Closed -->|t-reopen| Open
+    end
+    subgraph Progress["Optional task_progress plugin · SQLite"]
+        Idle["idle"]
+        Active["in_progress · blocked · review"]
+        Complete["done · 100%"]
+    end
+    Add -.->|t_add| Idle
+    Open -.->|t_status| Active
+    Closed -.->|t_done| Complete
+    Closed -.->|ledger_event · reopen| Idle
+    Brief["brief JOB --task N"] -.->|agent_add on idle task| Active
+```
+
+A linked agent starts an idle task in `in_progress`. The `t_status` hook recognizes prefixes such as `doing`, `blocked` and `review`.
+Use `t-est` to update progress or report a failed attempt. Even `t-est N --state done` leaves the ledger open.
+Close it with `t-done N "result"`. Reopening preserves the history shown by `t-history N` and resets progress to idle.
+
 ## Measured token savings
 
 The [v10.2.0 benchmark report](https://github.com/lsliwko/session-master-kit/blob/v10.2.0/README.md#measured-token-savings) compares two periods on one multi-module project and two sets of 20 lookups.
@@ -38,6 +66,18 @@ The percentages compare token volumes. Actual savings may vary with the workload
 [Run the dashboard](#live-dashboard) to inspect your own sessions.
 
 ## Quick install
+
+From a trusted project, run the checkout's interactive installer. It previews project files and detected hook settings before asking for confirmation.
+
+```sh
+python3 -I /path/to/session-master-kit/session-master-kit/installer.py setup .
+```
+
+Add `--dry-run` to preview only, or repeat `--provider` to choose hosts. Existing settings get a `.bak` before merging.
+To use the global CLI from a local checkout, run `pipx install /path/to/session-master-kit`, then `smk setup .` in the project.
+[Setup and CLI details](INSTRUCTIONS.md#interactive-setup-and-cli) cover trust, backups, `uvx` and the remaining project rules.
+
+### Manual installation
 
 Ask your agent: "Install the session-master kit from https://github.com/lsliwko/session-master-kit." It follows
 [INSTRUCTIONS.md "Install into a project"](INSTRUCTIONS.md#install-into-a-project):
@@ -93,7 +133,7 @@ For command-line quick start examples, see [INSTRUCTIONS.md "Quick start"](INSTR
 - **Reporting.** `master.py report --daily|--weekly|--monthly`, grouped `--by task|category|kind|model|kit|activity|tool|file|provider`, metric
   tokens / time / spend (`t-spend`, `t-tokens` for master-session work); rework, default-OK, author-wait, and cold-cache spike rates; detailed tracing
   per item with `t-history N` / `q-history N`; `stats` (including `stats backfill`) and `tokens` per transcript and agent.
-- **Model tiering.** Provider-aware `model_tiers` (`top`, `mid`, `light`, `deep`): Opus / Gemini Pro / GPT-5 for master, design and judgement; Sonnet / Flash / GPT-5-mini for reviews and checks; Haiku / Flash Lite / GPT-5-nano for read-only mechanical sweeps; Fable / deep tier only as an exception (`brief --model fable` needs `--fable-reason "..."`).
+- **Model tiering.** [Choose a model tier](#choose-a-model-tier) for each agent. Standard implementation and reviews default to `mid`.
 - **Token controls.** Fresh sessions at ~200k context, one owner agent per job, debounced user messages, opt-in sub-agent context cap,
   section search (`doc-search.py`) and code search (`code-search.py`) instead of whole-file reads.
 - **Plugins.** Project features in `session-master-kit/plugins/*.py` beside an unmodified `master.py` (zero-fork upgrades): commands, hook events, kit
@@ -104,6 +144,29 @@ For command-line quick start examples, see [INSTRUCTIONS.md "Quick start"](INSTR
 - **Ownership and recovery.** A claim records the process start time and advances the fence. An unverifiable recorded owner yields `UNKNOWN`. Retry with host process access before writing. Protected ledger writes check supplied fences and use platform locks plus atomic file replacement. Use `master.py archive-state` to archive older records.
 - **Optional health history.** Install [host telemetry](PLUGINS.md#15-host-telemetry) to review claim fences and available lifecycle signals without collecting prompt or tool content.
 - **Cross-platform.** Releases require passing Ubuntu and Windows tests. Hosted macOS runs only an optional CLI startup and version check.
+
+## Choose a model tier
+
+The master keeps architectural decisions. Agent briefs default to `mid` for ordinary implementation and review. Use `light` for read-only lookups and mechanical sweeps, `top` for design or exceptional coding problems, and `deep` for multi-step research.
+
+| Provider | Mid | Light | Top | Deep |
+|---|---|---|---|---|
+| Claude | sonnet | haiku | opus | fable |
+| Gemini | flash | flash_lite | pro | pro-high |
+| GPT | gpt-5-mini | gpt-5-nano | gpt-6.2-astra | o3 |
+
+Set `model_tiers` in [session-master.json](session-master.example.json). The kit merges individual overrides with [provider defaults](session-master-kit/providers.py). Project-local `general-settings.json` overrides take precedence. Models are preferences. Check the provider's accessible catalog before delegating.
+
+```sh
+python3 -I session-master-kit/master.py brief review --provider claude --task 8
+python3 -I session-master-kit/master.py brief scan --provider gpt --model light --task 9
+python3 -I session-master-kit/master.py brief design --provider claude --model top --task 10 --model-reason "Resolve a change to the shared storage contract"
+python3 -I session-master-kit/master.py t-history 10
+```
+
+Registered top and deep briefs require a 20–500 character justification and an existing task. The master records a `model_reason` event on each linked task. `--fable-reason` is still accepted. The brief selects the requested model. The host controls the actual invocation.
+
+In **Providers Settings**, each provider has separate master and sub-agent context limits in tokens. The next-task loop defaults to enabled. Limits apply to the dashboard and installed context hooks. Environment overrides take precedence. The OpenCode status can show the latest local selection from a nonarchived session in the last 30 days. This does not verify access or count usage from other projects.
 
 ## Requirements
 

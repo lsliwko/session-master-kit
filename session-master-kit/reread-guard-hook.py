@@ -65,12 +65,13 @@ def _count_lines_capped(path, cap):
 		return 0
 
 
-def _emit_nudge(proto, data, sid, msg):
+def _emit_nudge(proto, data, sid, msg, guard="tip"):
 	if proto == "antigravity":
 		P.queue_antigravity_nudge(STATE, sid, msg)
 		print("{}")
 	else:
 		P.emit_context_injection(proto, data.get("hook_event_name") or "PostToolUse", msg)
+	P.record_guard_event(STATE, guard, data, _cfg.get("pricing"))
 
 
 def main():
@@ -128,7 +129,7 @@ def main():
 		else:
 			hint = "doc-search.py section/q" if _is_doc(rel) else "code-search.py outline/def/q"
 			msg = f"REREAD GUARD: `{rel}{rk}` was read {rec['count']}x unchanged in this session; prefer `python3 -I session-master-kit/{hint}` to save context tokens."
-		_emit_nudge(proto, data, sid, msg)
+		_emit_nudge(proto, data, sid, msg, "reread")
 	elif rec["count"] == 1 and rel.endswith("session-master-kit/master.py"):
 		msg = f"TOKEN TIP: avoid reading `{rel}` directly; run `python3 -I session-master-kit/master.py help <cmd>` or `plugin-api` instead."
 		_emit_nudge(proto, data, sid, msg)

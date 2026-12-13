@@ -248,7 +248,7 @@ def analyse(path, kind, provider=None):
 	per_tool = defaultdict(lambda: [0, 0, 0, 0])  # calls, result chars, cost weight, seconds (10.2.0: tool_use -> tool_result)
 	big, reads = [], Counter()
 	req_index = 0
-	results = []  # (request index at result, chars, name, summary, sec)
+	results = []  # (request index at result, chars, name, summary, sec, timestamp, model)
 	brief_chars = 0
 	cold_spikes = 0
 	cold_tokens = 0
@@ -294,7 +294,7 @@ def analyse(path, kind, provider=None):
 				t_use = _ts(ev.get("t_use"))
 				t_res = _ts(ts)
 				sec = max(t_res - t_use, 0) if t_use is not None and t_res is not None else 0
-				results.append((req_index, ev.get("chars") or 0, cname, summ, sec))
+				results.append((req_index, ev.get("chars") or 0, cname, summ, sec, t_res, model))
 	else:
 		for line in _transcript_lines(path):
 			try:
@@ -338,17 +338,23 @@ def analyse(path, kind, provider=None):
 						n = result_len(c.get("content"))
 						t_res = _ts(ts)
 						sec = max(t_res - t_use, 0) if t_use is not None and t_res is not None else 0
-						results.append((req_index, n, name, summ, sec))
+						results.append((req_index, n, name, summ, sec, t_res, model))
 	acts = defaultdict(lambda: [0, 0, 0, 0])	# 10.2.0: per activity: calls, result chars, cost weight, seconds
 	targets = defaultdict(lambda: [0, 0, 0, 0])	# 10.2.0: per (tool, target)
-	for (ri, n, name, summ, sec) in results:
+	# Capture the result hour and model without storing additional tool inputs or outputs.
+	activity_hours = {}
+	for (ri, n, name, summ, sec, stamp, used_model) in results:
 		later = max(req_index - ri, 1)
 		pt = per_tool[name]
 		pt[0] += 1
 		pt[1] += n
 		pt[2] += (n // 4) * later
 		pt[3] += sec
-		for agg in (acts[classify(name, summ)], targets[(name, summ)]):
+		activity = classify(name, summ)
+		hour = str(int(stamp // 3600) * 3600) if stamp is not None else "?"
+		weights = activity_hours.setdefault(hour, {}).setdefault(used_model or "?", {})
+		weights[activity] = weights.get(activity, 0) + (n // 4) * later
+		for agg in (acts[activity], targets[(name, summ)]):
 			agg[0] += 1
 			agg[1] += n
 			agg[2] += (n // 4) * later
@@ -367,6 +373,7 @@ def analyse(path, kind, provider=None):
 		"cache_creation": usage["cache_creation_input_tokens"], "output": usage["output_tokens"], "total_in": total_in,
 		"peak_context": peak, "last_context": last, "base_context": first, "brief_chars": brief_chars,
 		"tools": {k: {"calls": v[0], "result_tokens": v[1] // 4, "cost_weight": v[2], "seconds": v[3]} for k, v in per_tool.items()},
+		"activity_hours": activity_hours,
 		"activities": {k: {"calls": v[0], "result_tokens": v[1] // 4, "cost_weight": v[2], "seconds": v[3]} for k, v in acts.items()},
 		"targets": [{"tool": k[0], "what": k[1], "calls": v[0], "result_tokens": v[1] // 4, "cost_weight": v[2], "seconds": v[3]}
 		            for k, v in sorted(targets.items(), key=lambda kv: -kv[1][2])[:15]],

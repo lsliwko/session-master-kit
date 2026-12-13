@@ -391,3 +391,183 @@ def migrate(src=None, update_settings=False, dry=False):
 		print("next: python3 -I %s/master.py plugins --check; then search docs/scripts for %s/ and switch them to %s/" % (M.KIT_FOLDER, rel_src, M.KIT_FOLDER))
 	return 0
 # ==== end install / migrate ====
+
+
+# Project-local hook setup. Only the explicit setup command writes provider settings.
+_HOOK_HOSTS = {"claude": "claude", "codex": "gpt", "cursor": "cursor", "copilot": "copilot",
+               "windsurf": "windsurf", "antigravity": "gemini", "gemini-cli": "gemini"}
+
+
+def _unique_object(pairs):
+	obj = dict(pairs)
+	if len(obj) != len(pairs):
+		raise ValueError("duplicate JSON key")
+	return obj
+
+
+def _merge_hooks(settings, template):
+	"""Merge command lists by event and matcher without changing project command options."""
+	if not isinstance(settings, dict):
+		raise ValueError("settings must be a JSON object")
+	if "version" in template and settings.setdefault("version", template["version"]) != template["version"]:
+		raise ValueError("incompatible hooks version")
+	key = "hooks" if "hooks" in template else "session-master"
+	events = settings.setdefault(key, {})
+	if not isinstance(events, dict):
+		raise ValueError("invalid hook section")
+
+	def validate(items):
+		if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+			raise ValueError("invalid hook list")
+
+	def commands(items, additions):
+		for group in items:
+			validate(group)
+		for new in additions:
+			field = "bash" if "bash" in new else "command"
+			if not any(old.get(field) == new[field] for group in items for old in group):
+				items[0].append(new)
+
+	for event, entries in template[key].items():
+		current = events.setdefault(event, [])
+		validate(current)
+		for entry in entries:
+			if "hooks" not in entry:
+				commands([current], [entry])
+				continue
+			groups = [g for g in current if g.get("matcher") == entry.get("matcher")]
+			if not groups:
+				current.append(entry)
+			else:
+				commands([group.get("hooks") for group in groups], entry["hooks"])
+	return settings
+
+
+def _save_hooks(path, original, data):
+	if path.resolve() != path or (path.read_bytes() if path.exists() else None) != original:
+		raise ValueError("settings changed while awaiting confirmation: " + str(path))
+	path.parent.mkdir(parents=True, exist_ok=True)
+	if original is not None:
+		backup = str(path) + ".bak"
+		if os.path.lexists(backup):
+			backup += "." + str(time.time_ns())
+		with os.fdopen(os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as f:
+			f.write(original)
+		print("backup", backup)
+	fd, tmp = tempfile.mkstemp(dir=str(path.parent))
+	try:
+		with os.fdopen(fd, "wb") as f:
+			f.write(data)
+		if original is not None:
+			shutil.copymode(path, tmp)
+		os.replace(tmp, path)
+	finally:
+		if os.path.exists(tmp):
+			os.unlink(tmp)
+
+
+def _setup(args, kit):
+	import argparse
+	import importlib.util
+	from pathlib import Path
+	parser = argparse.ArgumentParser(prog="smk setup", description="Install the kit and merge project hooks in a trusted project.")
+	parser.add_argument("project", nargs="?", default=".")
+	parser.add_argument("--provider", action="append", choices=_HOOK_HOSTS, help="repeat to select hosts instead of detection")
+	parser.add_argument("--dry-run", action="store_true")
+	parser.add_argument("--yes", action="store_true", help="approve all listed changes without prompting")
+	opts = parser.parse_args(args)
+	root = Path(opts.project).expanduser().resolve()
+	if not root.is_dir():
+		parser.error("project directory does not exist")
+	spec = importlib.util.spec_from_file_location("smk_setup_master", kit / "master.py")
+	bind(importlib.util.module_from_spec(spec))
+	spec.loader.exec_module(M)
+	dest = root / M.KIT_FOLDER
+
+	def detected(host):
+		if host == "antigravity":
+			return shutil.which("agy") or shutil.which("antigravity")
+		if host == "gemini-cli":
+			return shutil.which("gemini") or (Path.home() / ".gemini").is_dir()
+		return M.P.detect_provider_available(_HOOK_HOSTS[host])
+
+	hosts = list(dict.fromkeys(opts.provider or [host for host in _HOOK_HOSTS if detected(host)]))
+	print("Project:", root, "\nHook hosts:", ", ".join(hosts) or "none detected")
+	print("Hooks execute project code. Review and approve trust separately in each host.")
+	if dest != kit:
+		for path in [dest / rel for rel in kit_payload()] + [root / rel for rel, _ in PROVIDER_HANDOVER_SKILLS.values()]:
+			if path.resolve() != path:
+				parser.error("refusing linked install path: " + str(path))
+		if install_kit(str(root), dry=True):
+			return 2
+	changes = {}
+	for host in hosts:
+		rel = ".gemini/settings.json" if host == "gemini-cli" else M.P.PROVIDER_METADATA[_HOOK_HOSTS[host]]["hooks_file"]
+		path = root / rel
+		if path.resolve() != path:
+			parser.error("refusing linked settings: " + str(path))
+		template = "claude.windows" if host == "claude" and os.name == "nt" else host
+		definitions = json.loads((kit / "templates" / ("hooks." + template + ".example.json")).read_text(encoding="utf-8"))
+		original = path.read_bytes() if path.exists() else None
+		try:
+			settings = json.loads(original, object_pairs_hook=_unique_object) if original is not None else {}
+			merged = _merge_hooks(settings, definitions)
+			if original is not None and merged == json.loads(original):
+				print("unchanged", path)
+				continue
+			changes[path] = original, (json.dumps(merged, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode()
+		except ValueError as e:
+			parser.error(f"cannot merge {path}: {e}")
+		print("merge and back up" if original is not None else "create", path)
+	if opts.dry_run:
+		return 0
+	if not opts.yes and input("Apply changes? [y/N] ").strip().lower() not in ("y", "yes"):
+		print("Cancelled")
+		return 1
+	if dest != kit and install_kit(str(root)):
+		return 2
+	for path, (original, data) in changes.items():
+		_save_hooks(path, original, data)
+	return 0
+
+
+def cli():
+	"""Console entry point for the wheel and the checkout's installer.py."""
+	import subprocess
+	from pathlib import Path
+	kit = Path(__file__).resolve().parent
+	args = sys.argv[1:]
+	if not args or args[0] in ("-h", "--help"):
+		print("smk setup [PROJECT] [--dry-run] [--provider HOST] [--yes]\n"
+		      "smk install PROJECT [--dry-run]\nsmk dashboard [OPTIONS]\n"
+		      "smk COMMAND [ARGS...]   Run a master.py command in a trusted project. See smk help.")
+		return 0
+	if args[0] == "setup":
+		try:
+			return _setup(args[1:], kit)
+		except (OSError, ValueError, EOFError) as e:
+			print("setup cancelled:", e, file=sys.stderr)
+			return 2
+	if args[0] == "--version":
+		print((kit / "VERSION").read_text(encoding="utf-8").strip())
+		return 0
+	if args[0] != "install":
+		cwd = Path.cwd()
+		for root in (cwd, *cwd.parents):
+			if (root / "session-master-kit/master.py").is_file():
+				kit = root / "session-master-kit"
+				break
+			if (root / ".git").exists():
+				break
+		if not (root / "session-master-kit/master.py").is_file() and args[0] not in ("version", "help"):
+			print("Run smk setup in a trusted project first.", file=sys.stderr)
+			return 2
+	script = "master.py"
+	if args[0] == "dashboard":
+		script = "dashboard.py"
+		args = args[1:]
+	return subprocess.call([sys.executable, "-I", str(kit / script), *args])
+
+
+if __name__ == "__main__":
+	sys.exit(cli())

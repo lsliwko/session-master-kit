@@ -59,8 +59,10 @@ def last_context(path, nbytes=524288):
 
 def limits_for(path=None):
 	lim = P.resolve_provider_limits(CFG, path=path, defaults={"soft": 200000, "hard": 300000, "banner": BANNER})
-	soft = int(os.environ.get("MAIN_CONTEXT_SOFT") or lim.get("soft", SOFT))
-	hard = int(os.environ.get("MAIN_CONTEXT_HARD") or lim.get("hard", HARD))
+	prov = P.provider_of_transcript(path) if path else (P.env_provider_hint() or "claude")
+	limits = P.context_limits(prov, _FULL_CFG, P.saved_settings(STATE, _FULL_CFG))
+	soft = int(os.environ.get("MAIN_CONTEXT_SOFT") or limits["master_soft"])
+	hard = int(os.environ.get("MAIN_CONTEXT_HARD") or limits["master_context"])
 	banner = lim.get("banner", BANNER)
 	return soft, hard, banner
 
@@ -198,7 +200,7 @@ def provider_policy_notice():
 	notices = []
 	local_unavailable = []
 	if is_multi:
-		cfg_tiers = _FULL_CFG.get("model_tiers") if isinstance(_FULL_CFG.get("model_tiers"), dict) else {}
+		cfg_tiers = P.model_tiers(_FULL_CFG, gs)
 		parts = []
 		effective_usable = []
 		for pid in usable:
@@ -241,13 +243,10 @@ def provider_policy_notice():
 			rule = raw_rules.get(pid)
 			if not isinstance(rule, dict):
 				continue
-			acts = [str(a).strip() for a in (rule.get("activities") or []) if str(a).strip()]
 			note = " ".join(str(rule.get("instructions") or "").split())[:400]
 			complexity = " ".join(str(rule.get("complexity") or "").replace("_", " ").replace("-", " ").split())
-			if acts or note or complexity:
+			if note or complexity:
 				segs = []
-				if acts:
-					segs.append("activities: " + ", ".join(acts))
 				if note:
 					segs.append("instructions: " + note)
 				if complexity:
@@ -255,6 +254,10 @@ def provider_policy_notice():
 				routing_parts.append(f"{pid} -> {'; '.join(segs)}")
 		if routing_parts:
 			notices.append(f"PROVIDER ROUTING: {' | '.join(routing_parts)}.")
+	if enabled:
+		notices.append("SUB-AGENT MODEL TIERS: default mid for implementation and review, light for lookups and mechanical work. "
+		               "Use top for design and deep for research only with --task and --model-reason. "
+		               "Select the target with master.py brief JOB --provider P --model TIER.")
 	if local_unavailable:
 		notices.append(f"LOCAL MODELS UNAVAILABLE: {', '.join(local_unavailable)} has no locally installed models — do not delegate to it.")
 	deleg_instr = " ".join(str(gs.get("delegation_instructions") or "").split())[:1000]

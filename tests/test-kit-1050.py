@@ -1615,8 +1615,8 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertIn("PROVIDER POLICY (multi-provider enabled)", r_hook.stdout)
 			self.assertIn("codex exec", r_hook.stdout)
 			self.assertIn("PROVIDER ROUTING:", r_hook.stdout)
-			self.assertIn("gpt -> activities: editing, compile/test runs, code review; instructions: Use for backend coding and unit tests.; complexity: very low", r_hook.stdout)
-			self.assertIn("gemini -> activities: web", r_hook.stdout)
+			self.assertIn("gpt -> instructions: Use for backend coding and unit tests.; complexity: very low", r_hook.stdout)
+			self.assertNotIn("gemini -> activities: web", r_hook.stdout)
 			self.assertIn("DELEGATION INSTRUCTIONS: Prefer light models for quick lookups.", r_hook.stdout)
 
 			# Clearing gemini rules via null preserves gpt

@@ -73,7 +73,7 @@ class TestProviderDetection(unittest.TestCase):
 		self.assertEqual(P.resolve_model_tier("top", provider="gemini"), "pro")
 		self.assertEqual(P.resolve_model_tier("mid", provider="gemini"), "flash")
 		self.assertEqual(P.resolve_model_tier("light", provider="gemini"), "flash_lite")
-		self.assertEqual(P.resolve_model_tier("top", provider="gpt"), "gpt-5")
+		self.assertEqual(P.resolve_model_tier("top", provider="gpt"), "gpt-6.2-astra")
 		self.assertEqual(P.resolve_model_tier("deep", provider="gpt"), "o3")
 		self.assertEqual(P.resolve_model_tier("top", provider="cursor"), "claude-4-sonnet")
 		self.assertEqual(P.resolve_model_tier("top", provider="windsurf"), "swe-1")

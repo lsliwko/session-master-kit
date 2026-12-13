@@ -5,13 +5,10 @@ memory. Agents started with the Agent tool are registered automatically (`agent-
 Copy, fill every section, keep it tight. The master checks the result against sections 2-3 before any demo or "done".
 
 **Token rules (save tokens, keep decision quality):**
-- MODEL: top model = master, design, judgement, user corrections (default). `sonnet` = reviewers, check runs, translations, scripted fixes,
-  demo scripts, doc slimming, mechanical batch work. `haiku` = read-only mechanical sweeps with a clear pass/fail (inventories, grep/count/scan
-  reports, log and status summaries, ledger and registry bookkeeping, link and key checks); never judgement, design, code edits or questions
-  to the user. `fable` = exception tier, NOT a default: only when extended thinking is clearly needed and the top model is not enough
-  (deep multi-step reasoning or proofs the top model failed at or cannot do in one pass, e.g. a hard algorithm/AI-planning design,
-  a subtle concurrency or save-compatibility analysis). Never for routine code, UI, art, boards, docs or checks. `brief --model fable`
-  requires `--fable-reason "..."`, which is written into the brief. Write the model in the brief.
+- MODEL: Choose `mid` for implementation and reviews, `light` for read-only lookups and mechanical sweeps.
+  Reserve `top` for architecture, design decisions and exceptional complex work, and `deep` for demanding investigations.
+  Registered top/deep agents need an existing `--task N` and a specific `--model-reason "why"` (20–500 characters).
+  Use `--provider P` when the target differs from the master. The task history records each justification.
 - ONE OWNER AGENT PER JOB while its feedback loop lasts: send the user's next correction to that agent (SendMessage) while its history is
   < ~150k tokens and the job is the same; FRESH agent (pointing at the status file) above that, when orphaned, or for a different job.
 - ONE OWNER PER SHARED ARTIFACT (9.9.0): while an agent is editing a file or asset (one large picture, one data file), follow-up requests
@@ -73,7 +70,7 @@ Copy, fill every section, keep it tight. The master checks the result against se
    If master_notes is installed, submit questions with master.py q-request; do not write to the master-only Q ledger. Otherwise include the structured request in your report and post it to the master.
    COST: <paid API calls / $; or none>
    Rules/pitfalls learned -> the HOW TO now.
-8. MODEL: <top | sonnet | haiku | fable> (see token rules; default top = opus; fable only with a stated reason).
+8. MODEL: <mid | light | top | deep> (default mid for implementation and reviews).
 ```
 
 ## Master side (before any demo or "done" to the user)

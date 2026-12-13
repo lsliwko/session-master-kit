@@ -75,6 +75,37 @@ Code's `ListAgents` / `SendMessage` (sessions on the same machine).
 
 **Option names:** `--board` (in `q-add` and `brief`) is simply an optional label for the work area a question or job is about, and `--where` its location; use them for any named area (a module, a page, a file and line) or leave them out. In the `busy` rules, `"game": true` marks a real running app the user is looking at, as opposed to a script that launches one.
 
+## Interactive setup and CLI
+
+Run setup only in a trusted project. From a checkout, use `python3 -I session-master-kit/installer.py setup /path/to/project`.
+With the packaged CLI you can run the same operation from the target directory.
+
+```sh
+pipx install /path/to/session-master-kit
+smk setup . --dry-run
+smk setup . --provider claude --provider codex
+smk version
+smk dashboard
+```
+
+For a temporary environment use `uvx --from /path/to/session-master-kit smk setup .`. Once the package is published,
+`pipx install session-master-kit` and `uvx session-master-kit setup .` can resolve it from a package index.
+Both console commands use the same entry point. `smk --version` shows the packaged version.
+Inside a trusted project, `smk version` and other master commands use the nearest installed
+`session-master-kit/master.py` up to the repository root. Setup and install use the packaged files.
+The wheel has no runtime dependencies. Build it from a clean checkout with `python3 -m pip wheel --no-deps .`.
+
+Setup detects candidate hosts from local CLI names and configuration directories. Review the listed paths before
+answering yes. The default answer is no. `--dry-run` previews without writing and `--yes` approves the listed actions.
+Repeat `--provider` to replace detection with explicit choices among `claude`, `codex`, `gemini-cli`, `antigravity`,
+`cursor`, `windsurf` and `copilot`. Other integrations use the CLI or their host's manual configuration.
+
+The installer writes project-local hooks only. It preserves unrelated settings and existing options for matching
+commands. It refuses malformed JSON, conflicting template versions and linked settings paths. An existing file is backed
+up beside the original with a `.bak` suffix, adding a timestamp if needed. Keep backups private. To undo a merge,
+restore the backup or remove only the newly added entries. Review hooks in the host before trusting them.
+Setup leaves host trust and global configuration untouched. Follow the project rules and configuration steps below.
+
 ## Install into a project
 1. `python3 -I <kit checkout>/session-master-kit/master.py install <project>` (10.0.0; `--dry-run` lists the files first). The kit goes
    into `<project>/session-master-kit/`, next to `docs/` and `tools/`: the scripts (`master.py`, `session-procs.py`, `session-procs.sh`,
@@ -343,6 +374,14 @@ MINOR, backward compatible:
 
 
 ### Dashboard preferences and progress
+
+**Upgrade** appears when the published `main/VERSION` is newer. The live dashboard checks only that public file on GitHub, caching a valid response for one hour and failures for five minutes. The button queues one pending local upgrade task. It never runs the installer.
+
+**Top Activities** filters by model and the last 24 hours, 7 days, 30 days or all time. New records attribute cost weight to the tool result's UTC hour and observed model. Older records use session start and model. Undated results appear only in All time. Both filters survive page refreshes.
+
+Input dialogs ignore backdrop clicks and ask before discarding edits. Panel display settings save immediately. Use Done, Escape or the gear to close them.
+
+For Codex agents with multiple brief registrations, include the exact path marker `agent_path=/root/worker` in the `agent-add` description. The dashboard matches a recorded launch on the current master's thread and checks registration ownership. Requested models are labeled separately when no observed model is available. Each agent's unread count uses `inbox --for JOB` and the shared acknowledgment cursor.
 
 In the live dashboard, open a pending task and select **Edit** beside **Start**, or choose **Edit** on its card. You can update the title, multiline description, project, priority, category, provider and model, plus the estimate with the progress plugin. The server checks the latest task and its history before saving. Edits preserve the original request and leave the task idle.
 

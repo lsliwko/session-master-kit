@@ -55,7 +55,9 @@ with tempfile.TemporaryDirectory() as project:
 			script.write_text(source + "\ninvalid syntax!\n", encoding="utf-8")
 			restart(origin, current, 503)
 			assert wait_for_server(origin) == current
-			script.write_text(source.replace("Reset layout</button>", "Edit loaded</button>"), encoding="utf-8")
+			script.write_text(source, encoding="utf-8")
+			template = kit / "assets/dashboard.html"
+			template.write_text(template.read_text(encoding="utf-8").replace("Reset layout</button>", "Edit loaded</button>"), encoding="utf-8")
 			restart(origin, current, 202)
 			wait_for_server(origin, current)
 			with urllib.request.urlopen(origin + "/", timeout=30) as page:
