@@ -1377,7 +1377,7 @@ def parse_gemini_cli_transcript(path):
 	return events
 
 
-def parse_codex_transcript(path):
+def parse_codex_transcript(path, include_timing=False):
 	"""Yield normalized events from an OpenAI Codex / GPT session JSONL file."""
 	events = []
 	calls_by_id = {}
@@ -1397,6 +1397,10 @@ def parse_codex_transcript(path):
 			ts = r.get("timestamp")
 			rtype = r.get("type")
 			payload = r.get("payload") if isinstance(r.get("payload"), dict) else {}
+			if include_timing and (rtype == "session_meta" or (
+				rtype == "event_msg" and payload.get("type") in ("task_started", "task_complete", "turn_aborted")
+			)):
+				events.append({"kind": "session_meta" if rtype == "session_meta" else payload["type"], "ts": ts})
 			if rtype in ("session_meta", "turn_context", "token_usage_record"):
 				model = payload.get("model") or model
 			elif rtype == "event_msg" and payload.get("type") == "token_count":

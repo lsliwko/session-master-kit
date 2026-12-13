@@ -21,6 +21,7 @@ re-read from cache on every later request); the biggest results; files Read more
 """
 import glob, importlib.util, json, os, re, sys, time
 from collections import Counter, defaultdict
+from datetime import datetime, timezone
 
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -177,12 +178,62 @@ def _ts(s):
 	if not s:
 		return None
 	try:
-		import calendar
-		base = calendar.timegm(time.strptime(str(s)[:19], "%Y-%m-%dT%H:%M:%S"))
-		frac = re.match(r"^\.(\d+)", str(s)[19:])
-		return base + (float("0." + frac.group(1)) if frac else 0.0)
-	except Exception:
+		if not isinstance(s, str) or len(s) < 19:
+			return None
+		dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+		return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
+	except (ValueError, OverflowError, OSError):
 		return None
+
+
+class _SessionTiming:
+	"""Measure recorded turns, falling back to short gaps between transcript events."""
+	def __init__(self):
+		self.first = self.last = self.turn_start = None
+		self.turn_seconds = self.short_gaps = 0.0
+		self.complete = self.incomplete = False
+
+	def observe(self, ts, kind):
+		stamp = _ts(ts)
+		if stamp is None or (self.last is not None and stamp < self.last):
+			if kind in ("task_started", "task_complete", "turn_aborted"):
+				self.incomplete = True
+			return
+		if self.first is None:
+			self.first = stamp
+		if self.last is not None and stamp - self.last <= 300:
+			self.short_gaps += stamp - self.last
+		self.last = stamp
+		if kind == "task_started":
+			if self.turn_start is not None:
+				self.incomplete = True
+			self.turn_start = stamp
+		elif kind in ("task_complete", "turn_aborted"):
+			if self.turn_start is None:
+				self.incomplete = True
+			else:
+				self.turn_seconds += stamp - self.turn_start
+				self.turn_start = None
+				self.complete = True
+
+	def summary(self):
+		start = datetime.fromtimestamp(self.first, timezone.utc).strftime("%Y-%m-%dT%H:%M") if self.first is not None else ""
+		span = self.last - self.first if start else 0
+		active, basis = None, ""
+		if not self.incomplete and (self.complete or self.turn_start is not None) and span > 0:
+			active, basis = self.turn_seconds, "turns"
+			if self.turn_start is not None:
+				active += self.last - self.turn_start
+				basis = "partial"
+		elif self.short_gaps > 0:
+			active, basis = self.short_gaps, "estimate"
+		return {"start": start, "duration_s": int(span), "active_s": int(active) if active is not None else None,
+		        "active_basis": basis}
+
+
+def _transcript_lines(path):
+	with open(path, encoding="utf-8", errors="replace") as transcript:
+		yield from transcript
 
 
 def analyse(path, kind, provider=None):
@@ -190,7 +241,8 @@ def analyse(path, kind, provider=None):
 	prov = provider or ("gemini" if fmt in ("antigravity", "gemini-cli") else ("gpt" if fmt == "codex" else "claude"))
 	seen_ids, usage = set(), Counter()
 	peak = last = first = 0
-	model, t0, t1 = "", None, None
+	model = ""
+	timing = _SessionTiming()
 	tools = {}  # tool_use id -> (name, summary, request index, t_use)
 	per_tool = defaultdict(lambda: [0, 0, 0, 0])  # calls, result chars, cost weight, seconds (10.2.0: tool_use -> tool_result)
 	big, reads = [], Counter()
@@ -204,12 +256,10 @@ def analyse(path, kind, provider=None):
 		parser = {"antigravity": P.parse_antigravity_transcript,
 		          "gemini-cli": P.parse_gemini_cli_transcript,
 		          "codex": P.parse_codex_transcript}[fmt]
-		for ev in parser(path):
+		for ev in (parser(path, include_timing=True) if fmt == "codex" else parser(path)):
 			ts = ev.get("ts")
-			if ts:
-				t0 = t0 or ts
-				t1 = ts
 			ek = ev.get("kind")
+			timing.observe(ts, ek)
 			if ek == "request":
 				req_index += 1
 				ev_in = ev.get("input") or 0
@@ -244,7 +294,7 @@ def analyse(path, kind, provider=None):
 				sec = max(t_res - t_use, 0) if t_use is not None and t_res is not None else 0
 				results.append((req_index, ev.get("chars") or 0, cname, summ, sec))
 	else:
-		for line in open(path, encoding="utf-8", errors="replace"):
+		for line in _transcript_lines(path):
 			try:
 				r = json.loads(line)
 			except ValueError:
@@ -252,9 +302,7 @@ def analyse(path, kind, provider=None):
 			if not isinstance(r, dict):
 				continue
 			ts = r.get("timestamp")
-			if ts:
-				t0 = t0 or ts
-				t1 = ts
+			timing.observe(ts, r.get("type"))
 			m = r.get("message") or {}
 			if r.get("type") == "assistant":
 				mid = m.get("id")
@@ -304,19 +352,13 @@ def analyse(path, kind, provider=None):
 			agg[3] += sec
 		big.append((n // 4, later, name, summ))
 	big.sort(reverse=True)
-	dur = 0
-	try:
-		f = lambda s: time.mktime(time.strptime(s[:19], "%Y-%m-%dT%H:%M:%S"))
-		dur = int(f(t1) - f(t0)) if t0 and t1 else 0
-	except Exception:
-		pass
 	total_in = usage["input_tokens"] + usage["cache_read_input_tokens"] + usage["cache_creation_input_tokens"]
 	try:
 		rel = os.path.relpath(path, PROJ) if os.path.abspath(path).startswith(os.path.abspath(PROJ)) else path
 	except ValueError:
 		rel = path
 	return {
-		"file": rel, "provider": prov, "kind": kind, "model": model, "start": (t0 or "")[:16], "duration_s": dur,
+		"file": rel, "provider": prov, "kind": kind, "model": model, **timing.summary(),
 		"requests": req_index, "input": usage["input_tokens"], "cache_read": usage["cache_read_input_tokens"],
 		"cache_creation": usage["cache_creation_input_tokens"], "output": usage["output_tokens"], "total_in": total_in,
 		"peak_context": peak, "last_context": last, "base_context": first, "brief_chars": brief_chars,

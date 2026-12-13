@@ -593,9 +593,11 @@ def cmd_index(a):
     known = {r[0]: r[1] for r in c.execute("select path, mtime from files")}
     files = find_files(root)
     nf = ns = 0
+    reused = 0
     for rel, kind in files:
         mt = os.path.getmtime(os.path.join(root, rel))
         if known.get(rel) == mt:
+            reused += 1
             continue
         drop(c, rel)
         try:
@@ -609,10 +611,12 @@ def cmd_index(a):
         c.execute("insert or replace into files values(?,?,?)", (rel, mt, kind))
         nf += 1
     cur = {f for f, _ in files}
-    for rel in set(known) - cur:
+    removed = set(known) - cur
+    for rel in removed:
         drop(c, rel)
         c.execute("delete from files where path=?", (rel,))
     c.commit()
+    a.index_metrics = {"reused": reused, "changed": nf, "removed": len(removed)}
     tot = c.execute("select count(*) from sym").fetchone()[0]
     print(f"indexed {nf}/{len(files)} files changed, +{ns} symbols/refs, total {tot} symbols, {time.time()-t0:.1f}s, db {os.path.getsize(db_path())//1024//1024} MB")
 
@@ -747,7 +751,7 @@ def cmd_hier(a):
     cl = rows(c, "select * from cls where name=?", (a.cls,))
     if not cl:
         print("no such class")
-        return
+        return 0
     chain, seen = [], set()
     cur = cl[0]
     print(f"{cl[0]['path']}  extends {cl[0]['super'] or '-'}  implements {cl[0]['ifaces'] or '-'}")
@@ -772,8 +776,8 @@ def cmd_stats(a):
           c.execute("select count(*) from ref").fetchone()[0], "refs")
 
 
-def _record_sqlite_metric(op, ms, ok=True, result_count=None):
-    """Record timing and result count only; never persist search text or returned source content."""
+def _record_sqlite_metric(op, ms, ok=True, result_count=None, index_metrics=None):
+    """Record timing and counts only; never persist search text or returned source content."""
     try:
         main = main_repo(find_project())
         sd = project_config(main).get("state_dir")
@@ -788,6 +792,8 @@ def _record_sqlite_metric(op, ms, ok=True, result_count=None):
         except Exception:
             rel = "rag/code.sqlite"
         rec = {"ts": round(time.time(), 3), "db": rel, "tool": "code-search", "op": str(op), "ms": round(float(ms), 3), "ok": bool(ok)}
+        if index_metrics is not None:
+            rec["index"] = index_metrics
         if result_count is not None:
             rec["result_count"] = max(0, int(result_count))
         with open(mp, "a", encoding="utf-8") as f:
@@ -822,7 +828,8 @@ def main(argv=None):
         result_count = a.f(a)
         ok = True
     finally:
-        _record_sqlite_metric(a.cmd, (time.perf_counter() - t0) * 1000.0, ok=ok, result_count=result_count)
+        _record_sqlite_metric(a.cmd, (time.perf_counter() - t0) * 1000.0, ok=ok,
+                              result_count=result_count, index_metrics=getattr(a, "index_metrics", None))
 
 
 if __name__ == "__main__":

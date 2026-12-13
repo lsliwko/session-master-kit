@@ -622,15 +622,27 @@ def _read_sqlite_metrics():
 			result_count = max(0, int(row["result_count"]))
 		except (KeyError, TypeError, ValueError):
 			result_count = None
-		if result_count is not None:
-			rec["result_count"] = result_count
-			tool = rec["tool"]
-			if tool in ("doc-search", "code-search"):
-				stats = rag_reads.setdefault(tool, {"read_count": 0, "matched_reads": 0, "empty_reads": 0, "result_rows": 0, "ms": []})
+		tool = rec["tool"]
+		index = row.get("index")
+		if ok and tool in ("doc-search", "code-search") and (result_count is not None or isinstance(index, dict)):
+			stats = rag_reads.setdefault(tool, {
+				"read_count": 0, "matched_reads": 0, "empty_reads": 0, "result_rows": 0, "ms": [],
+				"checks": 0, "reused": 0, "changed": 0, "removed": 0, "last_check": "", "last_refresh": "",
+			})
+			if result_count is not None:
+				rec["result_count"] = result_count
 				stats["read_count"] += 1
 				stats["matched_reads" if result_count else "empty_reads"] += 1
 				stats["result_rows"] += result_count
 				stats["ms"].append(ms)
+			fields = ("reused", "changed", "removed")
+			if isinstance(index, dict) and all(type(index.get(k)) is int and index[k] >= 0 for k in fields):
+				stats["checks"] += 1
+				for k in fields:
+					stats[k] += index[k]
+				stats["last_check"] = max(stats["last_check"], rec["time"])
+				if index["changed"] or index["removed"]:
+					stats["last_refresh"] = max(stats["last_refresh"], rec["time"])
 		bucket = by_db.setdefault(db_key, {"ms": [], "errors": 0, "recent": []})
 		bucket["ms"].append(ms)
 		metric_rows += 1
@@ -827,13 +839,13 @@ def _collect_sqlite_stats():
 	rag_reads = {}
 	for tool, row in rag_read_metrics.items():
 		count = row["read_count"]
+		files = row["reused"] + row["changed"]
 		rag_reads[tool] = {
-			"read_count": count,
-			"matched_reads": row["matched_reads"],
-			"empty_reads": row["empty_reads"],
-			"result_rows": row["result_rows"],
+			**{k: v for k, v in row.items() if k != "ms"},
+			"reuse_pct": round(row["reused"] * 100.0 / files, 1) if files else None,
 			"yield_pct": round(row["matched_reads"] * 100.0 / count, 1) if count else 0.0,
 			"avg_command_ms": round(sum(row["ms"]) / count, 2) if count else None,
+			"p95_command_ms": _percentile(row["ms"], 95),
 		}
 	dbs = []
 	for rel, full in _discover_sqlite_dbs():
@@ -1839,8 +1851,9 @@ def collect_snapshot():
 	latest_ctx = 0
 	latest_model = ""
 	latest_prov = ""
-	latest_start = ""
-	latest_duration_s = None
+	latest_timing = _recorded_session_timing({})
+	owner_id = lock.get("thread_id") or lock.get("session_id")
+	owner_found = False
 	for r in stats_rows:
 		prov = r.get("provider") or "claude"
 		bp = by_provider.setdefault(prov, {"sessions": 0, "fresh": 0, "total_in": 0, "est_usd": 0.0})
@@ -1851,10 +1864,16 @@ def collect_snapshot():
 		for act, av in (r.get("activities") or {}).items():
 			by_activity[act] = by_activity.get(act, 0) + int(av.get("cost_weight") or 0)
 		if r.get("kind") == "session":
-			latest_ctx = int(r.get("last_context") or r.get("peak_context") or latest_ctx)
-			latest_model = r.get("model") or latest_model
+			# Concurrent sessions can update the stats file after the master.
+			sid = str(r.get("session") or "")
+			if owner_id and (sid == owner_id or (sid.startswith("rollout-") and sid.endswith("-" + owner_id))):
+				owner_found = True
+			elif owner_found:
+				continue
+			latest_ctx = int(r.get("last_context") or r.get("peak_context") or 0)
+			latest_model = r.get("model") or ""
 			latest_prov = prov
-			latest_start, latest_duration_s = _recorded_session_timing(r)
+			latest_timing = _recorded_session_timing(r)
 
 	mc = M.CONFIG.get("main_context") if isinstance(M.CONFIG.get("main_context"), dict) else {}
 	lim = P.resolve_provider_limits(mc, defaults={"soft": 200000, "hard": 300000})
@@ -1877,7 +1896,6 @@ def collect_snapshot():
 		cap = _subagent_cap(prov)
 		last_c = int(r.get("last_context") or r.get("peak_context") or 0)
 		peak_c = int(r.get("peak_context") or last_c)
-		recorded_start, recorded_duration_s = _recorded_session_timing(r)
 		raw_name = kind[6:] if kind.startswith("agent:") else kind
 		raw_name = raw_name.strip(":") or os.path.splitext(os.path.basename(r.get("file") or "agent"))[0]
 		key = r.get("file") or f"{raw_name}:{r.get('start') or ''}"
@@ -1896,8 +1914,7 @@ def collect_snapshot():
 			"cap": cap,
 			"pct": min(100, int(last_c * 100 / max(cap, 1))),
 			"requests": int(r.get("requests") or 0),
-			"start": recorded_start,
-			"duration_s": recorded_duration_s,
+			**_recorded_session_timing(r),
 			"state": matched_state,
 		}
 
@@ -1917,8 +1934,7 @@ def collect_snapshot():
 				"cap": cap,
 				"pct": 0,
 				"requests": 0,
-				"start": "",
-				"duration_s": None,
+				**_recorded_session_timing({}),
 				"state": "RUNNING",
 			}
 
@@ -1962,8 +1978,7 @@ def collect_snapshot():
 		"general_settings": general_settings,
 		"context": {
 			"last_tokens": latest_ctx,
-			"start": latest_start,
-			"duration_s": latest_duration_s,
+			**latest_timing,
 			"soft": int(lim.get("soft", 200000)),
 			"hard": int(lim.get("hard", 300000)),
 			"model": latest_model,
@@ -2045,13 +2060,26 @@ def _fmt_dur(sec):
 
 
 def _recorded_session_timing(row):
-	"""Use stored first-event time and elapsed transcript span; span can include idle gaps."""
-	start = (row.get("start") or "").strip()
-	try:
-		duration_s = int(row["duration_s"]) if row.get("duration_s") is not None else None
-	except (TypeError, ValueError):
-		duration_s = None
-	return start, duration_s
+	"""Older stats rows contain a span only. Never infer activity from that span."""
+	start = row.get("start")
+	start = start.strip() if isinstance(start, str) else ""
+	def seconds(key):
+		try:
+			value = int(row.get(key))
+			return value if value >= 0 else None
+		except (TypeError, ValueError, OverflowError):
+			return None
+	duration_s = seconds("duration_s") or None
+	active_s = seconds("active_s")
+	basis = row.get("active_basis")
+	if basis not in ("turns", "partial", "estimate") or active_s is None or duration_s is None or active_s > duration_s:
+		active_s, basis = None, ""
+	return {"start": start, "duration_s": duration_s, "active_s": active_s, "active_basis": basis}
+
+
+def _active_time(row):
+	suffix = {"partial": " (so far)", "estimate": " (est.)"}.get(row.get("active_basis"), "")
+	return _fmt_dur(row.get("active_s")) + suffix
 
 
 def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False):
@@ -2316,7 +2344,9 @@ def render_html(snap, auto_refresh=True, server_id=None):
 	m = snap["master"]
 	ctx_started = e(ctx.get("start") or "—")
 	ctx_span = e(_fmt_dur(ctx.get("duration_s")))
-	timing_title = "Session span is the first-to-last recorded event and may include idle gaps."
+	timing_title = ("Session span is the first-to-last recorded event and may include idle gaps. "
+	                "Active time sums recorded turns through the last event. Estimates count gaps of five minutes or less. "
+	                "A dash means insufficient timing data.")
 
 	prov_rows = "".join(
 		f"<tr class='data-row' data-prov='{e(p)}' data-sessions='{v['sessions']}' data-fresh='{v['fresh']}' data-total-in='{v['total_in']}' data-usd='{v['est_usd']:.6f}'><td>{e(p)}</td><td>{v['sessions']}</td><td>{_fmt_k(v['fresh'])}</td><td>{_fmt_k(v['total_in'])}</td><td>${v['est_usd']:.2f}</td></tr>"
@@ -2354,7 +2384,7 @@ def render_html(snap, auto_refresh=True, server_id=None):
 				f"{sc_meta_html}</span>"
 				f"<span><span class='muted'>{_fmt_k(sc_last)} / {_fmt_k(sc_cap)}{peak_note}</span> "
 				f"<span class='pill pill-{sc_pill}'>{e(sc_st)}</span></span></div>"
-				f"<div class='muted' title='{e(timing_title)}'>Started {sc_started} · Session span {sc_span}</div>"
+				f"<div class='muted' title='{e(timing_title)}'>Started {sc_started} · Session span {sc_span} · Active {_active_time(sc)}</div>"
 				f"<div class='meter meter-sm'><div class='{sc_cls}' style='width:{max(2, sc_pct) if sc_last else 0}%'></div></div>"
 				f"</div>"
 			)
@@ -2616,6 +2646,7 @@ def render_html(snap, auto_refresh=True, server_id=None):
 	)
 	rag_tools = (("doc-search", "Docs RAG"), ("code-search", "Code RAG"))
 	rag_rows = []
+	index_rows = []
 	for tool, label in rag_tools:
 		metric = (sq.get("rag_reads") or {}).get(tool) or {}
 		count = int(metric.get("read_count") or 0)
@@ -2627,14 +2658,25 @@ def render_html(snap, auto_refresh=True, server_id=None):
 		rag_rows.append(
 			f"<tr><td>{label}</td><td>{count}</td><td>{int(metric.get('matched_reads') or 0)}</td>"
 			f"<td>{int(metric.get('empty_reads') or 0)}</td><td>{yield_html}</td>"
-			f"<td>{int(metric.get('result_rows') or 0)}</td><td>{avg_html}</td></tr>"
+			f"<td>{int(metric.get('result_rows') or 0)}</td><td>{avg_html}</td><td>{_fmt_ms(metric.get('p95_command_ms'))}</td></tr>"
+		)
+		reuse = metric.get("reuse_pct")
+		reuse_html = f"{reuse:.1f}%" if reuse is not None else "—"
+		index_rows.append(
+			f"<tr><td>{label}</td><td>{metric.get('checks', 0)}</td><td>{metric.get('reused', 0)}</td>"
+			f"<td>{metric.get('changed', 0)}</td><td>{metric.get('removed', 0)}</td><td>{reuse_html}</td>"
+			f"<td>{e(metric.get('last_check') or '—')}</td><td>{e(metric.get('last_refresh') or '—')}</td></tr>"
 		)
 	sq_rag_html = (
 		"<div class='sq-rag-metrics' style='margin:10px 0'>"
 		"<h3 style='margin:0 0 4px'>RAG read yield</h3>"
 		f"<div class='muted' style='margin-bottom:6px'>A matched read returned at least one indexed result; this is not SQLite's internal page-cache hit rate. Content-free metrics: {int(sq.get('recorded_metric_rows') or 0)} retained SQLite operations (rolls over to the last 1,000 after 256 KiB).</div>"
-		"<table><tr><th>Index</th><th>Read calls</th><th>With results</th><th>Empty</th><th>Yield</th><th>Result rows</th><th>Avg command</th></tr>"
-		+ "".join(rag_rows) + "</table></div>"
+		"<table><tr><th>Index</th><th>Read calls</th><th>With results</th><th>Empty</th><th>Yield</th><th>Result rows</th><th>Avg command</th><th>P95 command</th></tr>"
+		+ "".join(rag_rows) + "</table>"
+		"<h3 style='margin:10px 0 4px'>Index reuse and freshness</h3>"
+		"<div class='muted'>Docs checks files on each read. Code checks on index runs. Reuse counts unchanged files across retained checks. A refresh includes additions, edits or removals.</div>"
+		"<table><tr><th>Index</th><th>Checks</th><th>Reused</th><th>Reindexed</th><th>Removed</th><th>Reuse</th><th>Last check</th><th>Last refresh</th></tr>"
+		+ "".join(index_rows) + "</table></div>"
 	)
 
 	return f"""<!doctype html>
@@ -2854,7 +2896,7 @@ def render_html(snap, auto_refresh=True, server_id=None):
     <div class="card-body">
       <div class="kpi">{_fmt_k(ctx['last_tokens'])} <span class="muted" style="font-size:12px">/ {_fmt_k(ctx['hard'])} hard</span></div>
       <div class="meter"><div class="{bar_cls}" style="width:{pct}%"></div></div>
-      <div class="muted" title="{e(timing_title)}">Started {ctx_started} · Session span {ctx_span}</div>
+      <div class="muted" title="{e(timing_title)}">Started {ctx_started} · Session span {ctx_span} · Active {_active_time(ctx)}</div>
       <div class="muted">Soft {_fmt_k(ctx['soft'])} · Hard {_fmt_k(ctx['hard'])} · Master: {e(m['name'])} ({e((m.get('state') or ('alive' if m['alive'] else 'none')).upper())}{fence_badge_html}){inbox_badge_html}</div>
       {subctx_html}
     </div>

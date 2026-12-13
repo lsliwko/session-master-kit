@@ -52,7 +52,7 @@ class TestProviderDetection(unittest.TestCase):
 		self.assertEqual(P.detect_provider_cmd("node /usr/lib/@google/gemini-cli/dist/index.js"), "gemini")
 		self.assertEqual(P.detect_provider_cmd("/opt/homebrew/bin/codex --full-auto"), "gpt")
 		self.assertEqual(P.detect_provider_cmd("node /usr/lib/@openai/codex/bin/codex.js"), "gpt")
-		# Additional coding-agent providers (10.6.0)
+		# Additional coding-agent providers (10.7.0)
 		self.assertEqual(P.detect_provider_cmd("/usr/local/bin/cursor-agent --print"), "cursor")
 		self.assertEqual(P.detect_provider_cmd("/usr/local/bin/windsurf ."), "windsurf")
 		self.assertEqual(P.detect_provider_cmd("node /opt/cline/cli.js"), "cline")

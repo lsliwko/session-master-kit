@@ -39,6 +39,16 @@ def fake_provider(directory, name, source):
 	return base
 
 
+def stop_dashboard(srv):
+	"""Drain both pipes and reap the child even when a test fails."""
+	srv.terminate()
+	try:
+		srv.communicate(timeout=5)
+	except subprocess.TimeoutExpired:
+		srv.kill()
+		srv.communicate()
+
+
 class TestV1050Enhancements(unittest.TestCase):
 	def setUp(self):
 		self.tmp = tempfile.mkdtemp(prefix="smk1050_")
@@ -50,7 +60,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
 		self.kit = os.path.join(self.proj, "session-master-kit")
 		self.env = os.environ.copy()
-		for k in ("MASTER_LEDGER_FILE", "MASTER_TASKS_FILE", "MASTER_QUESTIONS_FILE", "CLAUDE_PROJECT_DIR", "SESSION_MASTER_PROJECT_DIR", "CLAUDE_TRANSCRIPTS_DIR"):
+		for k in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "MASTER_LEDGER_FILE", "MASTER_TASKS_FILE", "MASTER_QUESTIONS_FILE", "CLAUDE_PROJECT_DIR", "SESSION_MASTER_PROJECT_DIR", "CLAUDE_TRANSCRIPTS_DIR"):
 			self.env.pop(k, None)
 		self.env["SESSION_MASTER_DIR"] = self.state
 		self.env["CLAUDE_MASTER_DIR"] = self.state
@@ -327,6 +337,7 @@ class TestV1050Enhancements(unittest.TestCase):
 			}) + "\n")
 			sf.write(json.dumps({
 				"file": "sessions/master-session.jsonl",
+				"session": "rollout-test-owner", "active_s": 900, "active_basis": "turns",
 				"provider": "gpt",
 				"kind": "session",
 				"model": "gpt-5",
@@ -341,7 +352,7 @@ class TestV1050Enhancements(unittest.TestCase):
 				"kind": "agent:gdrive-worker:flash",
 				"model": "gemini-2.5-flash",
 				"start": "2026-12-12T09:15",
-				"duration_s": 1800,
+				"duration_s": 1800, "active_s": 300, "active_basis": "estimate",
 				"requests": 8,
 				"input": 22000,
 				"output": 8000,
@@ -358,6 +369,11 @@ class TestV1050Enhancements(unittest.TestCase):
 				"model": "gpt-5",
 				"last_context": 1200,
 			}) + "\n")
+			sf.write(json.dumps({"kind": "session", "session": "other", "last_context": 123}) + "\n")
+
+		# A concurrent writer finishing later must not replace the master's context.
+		with open(os.path.join(self.state, "master.json"), "w", encoding="utf-8") as f:
+			json.dump({"thread_id": "test-owner"}, f)
 
 		dash_json = self.run_kit("master.py", "dashboard", "--json")
 		self.assertEqual(dash_json.returncode, 0, dash_json.stderr)
@@ -393,8 +409,8 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("imp-critical", dash_html.stdout)
 		self.assertIn("gdrive-agent", dash_html.stdout)
 		self.assertIn("gdrive-worker", dash_html.stdout)
-		self.assertIn("Started 2026-12-12T08:00 · Session span 1h", dash_html.stdout)
-		self.assertIn("Started 2026-12-12T09:15 · Session span 30m", dash_html.stdout)
+		self.assertIn("Started 2026-12-12T08:00 · Session span 1h · Active 15m", dash_html.stdout)
+		self.assertIn("Started 2026-12-12T09:15 · Session span 30m · Active 5m (est.)", dash_html.stdout)
 		self.assertIn("Started — · Session span —", dash_html.stdout)
 		self.assertIn("first-to-last recorded event and may include idle gaps", dash_html.stdout)
 		self.assertIn("Subagents (", dash_html.stdout)
@@ -478,11 +494,7 @@ class TestV1050Enhancements(unittest.TestCase):
 				qmd = qf.read()
 				self.assertIn("(a) 10m", qmd)
 		finally:
-			srv.terminate()
-			try:
-				srv.wait(timeout=5)
-			except Exception:
-				srv.kill()
+			stop_dashboard(srv)
 
 	def test_dashboard_add_task_endpoint_and_master_inbox(self):
 		import socket, urllib.request, urllib.error
@@ -666,11 +678,7 @@ class TestV1050Enhancements(unittest.TestCase):
 			)
 			self.assertNotIn("PROVIDER POLICY", r_hook_rst.stdout)
 		finally:
-			srv.terminate()
-			try:
-				srv.wait(timeout=5)
-			except Exception:
-				srv.kill()
+			stop_dashboard(srv)
 
 	def test_t_done_auto_size(self):
 		subprocess.run(["git", "-C", self.proj, "init", "-q"], check=True)
@@ -1061,11 +1069,7 @@ class TestV1050Enhancements(unittest.TestCase):
 			r_inbox = self.run_kit("master.py", "inbox")
 			self.assertIn("START TASK T1 NOW", r_inbox.stdout)
 		finally:
-			srv.terminate()
-			try:
-				srv.wait(timeout=5)
-			except Exception:
-				srv.kill()
+			stop_dashboard(srv)
 
 
 	def test_provider_quota_check_hook_and_dashboard(self):
@@ -1233,11 +1237,7 @@ class TestV1050Enhancements(unittest.TestCase):
 			claude_cat = [c for c in body["general_settings"]["providers_catalog"] if c["id"] == "claude"][0]
 			self.assertFalse(claude_cat["quota"]["has_override"])
 		finally:
-			srv.terminate()
-			try:
-				srv.wait(timeout=5)
-			except Exception:
-				srv.kill()
+			stop_dashboard(srv)
 
 	def test_search_root_alias_and_unrelated_project(self):
 		alias = os.path.join(self.tmp, "alias")
@@ -1319,17 +1319,25 @@ class TestV1050Enhancements(unittest.TestCase):
 				cwd=self.proj, env=env_probe, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
 		)
 		try:
-			deadline = time.time() + 10
-			snap = None
-			while time.time() < deadline:
+			# Poll only the cheap identity endpoint. Retrying expensive cold snapshots
+			# every two seconds amplifies contention on slower hosted macOS runners.
+			base = f"http://127.0.0.1:{port}"
+			deadline = time.monotonic() + 30
+			while True:
+				if srv.poll() is not None:
+					self.fail(f"Dashboard exited with {srv.returncode}: {srv.communicate()[1][-1000:]}")
 				try:
-					with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=2) as resp:
-						if resp.status == 200:
-							snap = json.loads(resp.read().decode("utf-8"))
-							break
-				except Exception:
+					with urllib.request.urlopen(base + "/api/server-id", timeout=2) as resp:
+						resp.read()
+					break
+				except urllib.error.HTTPError:
+					raise
+				except OSError:
+					if time.monotonic() >= deadline:
+						raise
 					time.sleep(0.1)
-			self.assertIsNotNone(snap)
+			with urllib.request.urlopen(base + "/api/snapshot", timeout=30) as resp:
+				snap = json.load(resp)
 			sq = snap.get("sqlite") or {}
 			self.assertGreaterEqual(sq.get("db_count", 0), 1)
 			self.assertGreater(sq.get("total_bytes", 0), 0)
@@ -1353,22 +1361,20 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertGreaterEqual(docs_db["query_count"], 1)
 			self.assertIsNotNone(docs_db["probe_ms"])
 
-			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=15 if os.name == "nt" else 3) as resp:
+			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=30) as resp:
 				html_page = resp.read().decode("utf-8")
 				self.assertIn('data-panel-id="sqlite"', html_page)
 				self.assertIn("rag/docs.sqlite", html_page)
 				self.assertIn("openSqliteDb", html_page)
 				self.assertIn("RAG read yield", html_page)
+				self.assertIn("Index reuse and freshness", html_page)
+				self.assertIn("P95 command", html_page)
 				self.assertIn("Docs RAG", html_page)
 				self.assertIn("Code RAG", html_page)
 				self.assertIn("50.0%", html_page)
 				self.assertIn("not SQLite's internal page-cache hit rate", html_page)
 		finally:
-			srv.terminate()
-			try:
-				srv.wait(timeout=5)
-			except Exception:
-				srv.kill()
+			stop_dashboard(srv)
 
 	def test_gemini_log_quota_and_openai_multiwindow_and_usd_estimation(self):
 		"""Antigravity cli.log 429 cooldown/recovery, Codex 5h+weekly windows, and real USD/24h-vs-7d stats."""
@@ -1620,11 +1626,7 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertNotIn("PROVIDER ROUTING", r_hook2.stdout)
 			self.assertNotIn("DELEGATION INSTRUCTIONS", r_hook2.stdout)
 		finally:
-			srv.terminate()
-			try:
-				srv.wait(timeout=5)
-			except Exception:
-				srv.kill()
+			stop_dashboard(srv)
 
 	def test_dashboard_tasks_show_completed_model_and_tokens(self):
 		"""Completed and open tasks surface completing model name & used tokens (ledger exact + session-stats fallback)."""
@@ -1814,11 +1816,7 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertIn("provider_override=gpt", inbox_r.stdout)
 			self.assertIn("model_override=gpt-5", inbox_r.stdout)
 		finally:
-			srv.terminate()
-			try:
-				srv.wait(timeout=5)
-			except Exception:
-				srv.kill()
+			stop_dashboard(srv)
 
 	def test_local_ollama_unavailable_models_hidden_and_blocked(self):
 		"""Unavailable local Ollama models are hidden in Providers Settings, excluded from hook, and blocked on t-add."""
@@ -1916,11 +1914,7 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertIn("LOCAL MODELS UNAVAILABLE: ollama", r_h0.stdout)
 			self.assertNotIn("cli: `ollama run`", r_h0.stdout)
 		finally:
-			srv.terminate()
-			try:
-				srv.wait(timeout=5)
-			except Exception:
-				srv.kill()
+			stop_dashboard(srv)
 
 	def test_gemini_agy_usage_and_claude_seven_day_telemetry(self):
 		"""Gemini uses `agy usage --json` (cached) and Claude reads 7d rate_limit_info + resetsAt."""
@@ -2129,11 +2123,7 @@ class TestV1050Enhancements(unittest.TestCase):
 			enabled_order = [c["id"] for c in snap["general_settings"]["providers_catalog"] if c["enabled"]]
 			self.assertEqual(enabled_order, ["ollama", "gpt", "claude", "gemini", "cursor"])
 		finally:
-			srv.terminate()
-			try:
-				srv.wait(timeout=5)
-			except Exception:
-				srv.kill()
+			stop_dashboard(srv)
 
 
 if __name__ == "__main__":

@@ -168,10 +168,11 @@ ok "${PIPESTATUS[0]}" "10.5.0 enhancements (reread guard, per-provider caps, mai
 if [ "${GITHUB_ACTIONS:-}" = true ]; then
 	sed -nE 's/^(FAIL|ERROR): (test_[[:alnum:]_]+) .*/::warning file=tests\/test-kit-1050.py::\1 \2/p' "$T/k1050.txt"
 fi
+python3 -I "$P/tests/test-dashboard-metrics.py"; ok $? "10.7.0 dashboard session timing and index reuse"
 grep -q "^## 10.5.0" "$P/CHANGELOG.md" && grep -q "dashboard.py" "$P/README.md" && grep -q "^## 10.5.0: token optimization" "$P/INSTRUCTIONS.md"; ok $? "CHANGELOG/INSTRUCTIONS/README document 10.5.0"
 grep -q "^## 10.4.0" "$P/CHANGELOG.md" && grep -q "providers.py" "$P/README.md" && grep -q "^## 10.4.0: multi-provider" "$P/INSTRUCTIONS.md"; ok $? "CHANGELOG/INSTRUCTIONS/README document 10.4.0 (multi-provider)"
 grep -q "^## 10.2.0" "$P/CHANGELOG.md" && grep -q "^## 10.2.0: tokens per task" "$P/INSTRUCTIONS.md" && grep -q "t-tokens" "$P/README.md" && grep -q '`t_tokens`' "$P/PLUGINS.md"; ok $? "CHANGELOG/INSTRUCTIONS/README/PLUGINS document 10.2.0 (tokens per task)"
-grep -q "^## 14. Master notes and sub-agent question requests" "$P/PLUGINS.md" && grep -q "Append-only improvement ledger" "$P/INSTRUCTIONS.md" && grep -q "master-improvement-ledger.jsonl" "$P/README.md"; ok $? "PLUGINS/INSTRUCTIONS/README document master notes and question requests (10.6.0)"
+grep -q "^## 14. Master notes and sub-agent question requests" "$P/PLUGINS.md" && grep -q "Append-only improvement ledger" "$P/INSTRUCTIONS.md" && grep -q "master-improvement-ledger.jsonl" "$P/README.md"; ok $? "PLUGINS/INSTRUCTIONS/README document master notes and question requests (10.7.0)"
 grep -q "Every code change needs concise in-code documentation" "$P/session-master-kit/templates/hard-rules.md"; ok $? "hard rules require in-code behavior and rationale documentation"
 grep -q "The master delegates implementation and coding to sub-agents when feasible" "$P/session-master-kit/templates/hard-rules.md"; ok $? "hard rules require master to delegate coding and focus on orchestration"
 grep -q "^## 13. Data in events" "$P/PLUGINS.md" && grep -q "plugins never start agents" "$P/PLUGINS.md" && grep -q "prompt-hook" "$P/INSTRUCTIONS.md" && grep -q "^## 10.1.0" "$P/CHANGELOG.md"; ok $? "PLUGINS/INSTRUCTIONS/CHANGELOG document 10.1.0 (data in events, no agents from plugins, plugin hooks)"
@@ -179,7 +180,7 @@ grep -q "master.py install" "$P/README.md" && grep -q "master.py migrate" "$P/RE
 grep -q "session-master-kit/plugins/" "$P/README.md" && grep -q "plugins --check" "$P/README.md" && grep -q "INSTRUCTIONS.md#plugins" "$P/README.md"; ok $? "README: plugins folder path, plugins --check, link to the INSTRUCTIONS section (9.10.0)"
 grep -q "session-master-kit/plugins/" "$P/INSTRUCTIONS.md" && grep -q "plugins --check" "$P/INSTRUCTIONS.md" && grep -q "^### Migrating a forked master.py to plugins" "$P/INSTRUCTIONS.md"; ok $? "INSTRUCTIONS: plugins folder path, plugins --check, migration section (9.10.0)"
 grep -q "session-master-kit/plugins/" "$P/PLUGINS.md" && grep -q "plugins --check" "$P/PLUGINS.md" && grep -q "^## 7. Adopting plugins in an existing project" "$P/PLUGINS.md" && grep -q "PLUGINS.md" "$P/README.md" && grep -q "PLUGINS.md" "$P/INSTRUCTIONS.md"; ok $? "PLUGINS.md: plugins folder path, plugins --check, adoption heading, linked from README and INSTRUCTIONS (9.10.2)"
-python3 "$HERE/test-kit-master-notes.py" "$P" >"$T/master-notes.txt" 2>&1; ok $? "10.6.0 question requests and cross-provider master improvement ledger (test-kit-master-notes.py)"
+python3 "$HERE/test-kit-master-notes.py" "$P" >"$T/master-notes.txt" 2>&1; ok $? "10.7.0 question requests and cross-provider master improvement ledger (test-kit-master-notes.py)"
 grep -v "^PASS" "$T/master-notes.txt"
 rm -rf "$T"
 [ $fail = 0 ] && echo "ALL PASS" || { echo "SOME FAILED"; exit 1; }

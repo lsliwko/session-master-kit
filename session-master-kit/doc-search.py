@@ -155,10 +155,12 @@ def cmd_index(a):
     t0 = time.time()
     known = {r[0]: r[1] for r in c.execute("select path, mtime from files")}
     n_new = n_chunks = 0
+    reused = 0
     for rel in files:
         p = os.path.join(root, rel)
         mt = os.path.getmtime(p)
         if known.get(rel) == mt:
+            reused += 1
             continue
         drop(c, rel)
         for l1, l2, head, txt in split_file(p):
@@ -167,12 +169,14 @@ def cmd_index(a):
             n_chunks += 1
         c.execute("insert or replace into files values(?,?,?)", (rel, mt, os.path.getsize(p)))
         n_new += 1
-    for rel in set(known) - set(files):
+    removed = set(known) - set(files)
+    for rel in removed:
         drop(c, rel)
         c.execute("delete from files where path=?", (rel,))
     c.execute("create table if not exists meta(k text primary key, v text)")
     c.execute("insert or replace into meta values('root', ?)", (root,))
     c.commit()
+    a.index_metrics = {"reused": reused, "changed": n_new, "removed": len(removed)}
     tot = c.execute("select count(*) from chunks").fetchone()[0]
     print(f"indexed {n_new}/{len(files)} files changed, +{n_chunks} chunks, total {tot} chunks, {time.time()-t0:.2f}s, db {os.path.getsize(db_path())//1024} KB")
 
@@ -227,16 +231,18 @@ def cap(t, n, q=""):
     return t[:n].rstrip() + "\n[...cut, use: section FILE \"Heading\"]"
 
 
-def ensure_index():
+def ensure_index(a):
     """first use: build the index (and refresh it, 0.01 s when nothing changed) so q/section/toc never answer from an empty db."""
     class A: root = PROJECT; glob = None
     import io, contextlib
     with contextlib.redirect_stdout(io.StringIO()):
-        cmd_index(A)
+        args = A()
+        cmd_index(args)
+        a.index_metrics = args.index_metrics
 
 
 def cmd_q(a):
-    ensure_index()
+    ensure_index(a)
     c = connect()
     rows = search(c, a.question, a.k)
     if not rows:
@@ -249,7 +255,7 @@ def cmd_q(a):
 
 
 def cmd_section(a):
-    ensure_index()
+    ensure_index(a)
     c = connect()
     rows = c.execute("select path,l1,l2,heading,text from chunks where path like ? and lower(heading) like ? order by l1",
                      ("%" + a.file, "%" + a.heading.lower() + "%")).fetchall()
@@ -264,7 +270,7 @@ def cmd_section(a):
 
 
 def cmd_toc(a):
-    ensure_index()
+    ensure_index(a)
     c = connect()
     rows = c.execute("select heading, min(l1), max(l2), sum(length(text)) from chunks where path like ? group by heading order by min(l1)",
                      ("%" + a.file,)).fetchall()
@@ -280,8 +286,8 @@ def cmd_stats(a):
           c.execute("select count(*) from chunks").fetchone()[0], "chunks")
 
 
-def _record_sqlite_metric(op, ms, ok=True, result_count=None):
-    """Record timing and result count only; never persist the search text or returned documentation."""
+def _record_sqlite_metric(op, ms, ok=True, result_count=None, index_metrics=None):
+    """Record timing and counts only; never persist the search text or returned documentation."""
     try:
         os.makedirs(STATE, exist_ok=True)
         mp = os.path.join(STATE, "sqlite-metrics.jsonl")
@@ -292,6 +298,8 @@ def _record_sqlite_metric(op, ms, ok=True, result_count=None):
         except Exception:
             rel = "rag/docs.sqlite"
         rec = {"ts": round(time.time(), 3), "db": rel, "tool": "doc-search", "op": str(op), "ms": round(float(ms), 3), "ok": bool(ok)}
+        if index_metrics is not None:
+            rec["index"] = index_metrics
         if result_count is not None:
             rec["result_count"] = max(0, int(result_count))
         with open(mp, "a", encoding="utf-8") as f:
@@ -326,7 +334,8 @@ def main():
         result_count = a.f(a)
         ok = True
     finally:
-        _record_sqlite_metric(a.cmd, (time.perf_counter() - t0) * 1000.0, ok=ok, result_count=result_count)
+        _record_sqlite_metric(a.cmd, (time.perf_counter() - t0) * 1000.0, ok=ok,
+                              result_count=result_count, index_metrics=getattr(a, "index_metrics", None))
 
 
 if __name__ == "__main__":

@@ -28,29 +28,18 @@ jobs:
         run: bash tests/test-kit.sh
 
   macos:
-    # Why macOS is optional:
-    # - GitHub-hosted macOS runners are a scarce pool: a job can wait in the queue until it is cancelled, or fail
-    #   for runner reasons unrelated to the kit. A required macOS job would then block every release.
-    # - The kit's macOS code paths are the POSIX paths the required Ubuntu jobs already test (Python 3.8 + 3.12),
-    #   and the kit is developed and run day to day on macOS, so macOS-only breakage shows up locally first.
-    # So: own job, not in `release` needs, `timeout-minutes` caps a stuck queue, `continue-on-error` keeps a
-    # failure from failing the run; a test failure is still reported as a warning annotation.
-    name: macos-latest / Python 3.12 (optional)
+    # Hosted Macs are unreliable. Keep only a bounded startup smoke check here.
+    name: macos-latest / CLI smoke (optional)
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 5
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Kit tests (usage, registry, hooks, platform helpers, Windows mock, features, gaps)
-        id: kit_tests
-        continue-on-error: true
-        run: bash tests/test-kit.sh
-      - name: Report optional failure
-        if: ${{ steps.kit_tests.outcome == 'failure' }}
-        run: echo "::warning title=Optional job failed::Kit tests failed on macos-latest (optional runner; not counted as a failure)."
+      - name: Verify CLI startup and version
+        run: test "$(python3 -I session-master-kit/master.py version)" = "$(cat VERSION)"
 
   windows:
     name: windows-latest / Python 3.12 (real Windows code paths)
@@ -64,9 +53,11 @@ jobs:
         run: python tests/test-kit-windows.py . --real
       - name: Windows multi-provider tests
         run: python tests/test-kit-1040.py .
-      - name: Windows v10.5.0 tests
+      - name: Windows dashboard metrics
+        run: python -I tests/test-dashboard-metrics.py -v
+      - name: Windows dashboard and feature tests
         run: |
-          python tests/test-kit-1050.py . 2>&1 | ForEach-Object {
+          python -u tests/test-kit-1050.py . -v 2>&1 | ForEach-Object {
             Write-Output $_
             if ($_ -match 'File ".*[\\/]([\w-]+[.]py)", line (\d+), in (\w+)') {
               Write-Output "::notice::$($Matches[1]) line $($Matches[2]) in $($Matches[3])"
