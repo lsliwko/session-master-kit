@@ -511,7 +511,8 @@ def _load_ledger_titles(project_dir):
 	cur_id = None
 	with open(tasks_md, encoding="utf-8") as f:
 		for line in f:
-			s = line.strip()
+			# Indented lines belong to the task description, even if they look like headings.
+			s = line.rstrip()
 			if s.startswith("## Done"):
 				section = "done"
 				cur_id = None

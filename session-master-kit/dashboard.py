@@ -568,7 +568,8 @@ def _parse_md_fields(block):
 				fields[k] = v
 				order.append(k)
 		elif cur_key is not None and (line.startswith("  ") or line.startswith("\t")):
-			fields[cur_key] = fields[cur_key] + "\n" + line.strip()
+			# Remove the Markdown indent only. Task descriptions can contain nested lists and code.
+			fields[cur_key] = fields[cur_key] + "\n" + (line[2:] if cur_key == "Task" and line.startswith("  ") else line.strip())
 	return fields, order
 
 
@@ -1258,6 +1259,8 @@ def _collect_tasks_detail(task_usage=None):
 			item["added"] = fields.get("Added", "")
 			item["source"] = fields.get("Source", "")
 			item["ledger"] = fields.get("Ledger", "")
+			category = re.search(r"(?:^|; )category ([^;]+)", item["ledger"])
+			item["category"] = category.group(1) if category else ""
 			item["fields"] = [{"key": k, "value": fields[k]} for k in field_order]
 			item["history"] = history_by_id.get(tid, [])
 			item["excerpt"] = _task_excerpt(item)
@@ -1265,6 +1268,9 @@ def _collect_tasks_detail(task_usage=None):
 			ov_pm = model_overrides.get(str(tid)) or {}
 			item["override_provider"] = str(ov_pm.get("provider") or "")
 			item["override_model"] = str(ov_pm.get("model") or "")
+			# Detect a concurrent edit while a modal has paused auto-refresh.
+			item["edit_version"] = hashlib.sha256(json.dumps([block, item["importance"], item["est_seconds"],
+			                                               item["override_provider"], item["override_model"]]).encode()).hexdigest()
 			tasks_detail.append(item)
 		# Order open tasks by importance descending (critical > high > medium > low), then task id ascending
 		tasks_detail.sort(key=lambda t: (-int(t.get("importance_rank") or 2), int(t.get("id") or 0)))
@@ -3287,6 +3293,7 @@ def render_html(snap, auto_refresh=True, server_id=None):
       const startDis = state === 'in_progress' ? ' disabled' : '';
       const prioDis = imp === 'critical' ? ' disabled' : '';
       html += '<div class="detail-section"><div class="q-actions">'
+        + (t.editable ? '<button type="button" id="smk-modal-edit-task-btn" class="btn-primary">Edit T' + esc(t.id) + '</button>' : '')
         + '<button type="button" id="smk-modal-start-task-btn" class="btn-success"' + startDis + '>Start T' + esc(t.id) + '</button>'
         + '<button type="button" id="smk-modal-prio-task-btn" class="btn-warn"' + prioDis + '>Prioritize T' + esc(t.id) + '</button>'
         + '<button type="button" id="smk-modal-close-task-btn" class="btn-danger">Close Task T' + esc(t.id) + '</button>'
@@ -3296,6 +3303,8 @@ def render_html(snap, auto_refresh=True, server_id=None):
 
     bodyEl.innerHTML = html;
     const modalTaskSt = document.getElementById('smk-modal-task-action-status');
+    const editTaskBtn = document.getElementById('smk-modal-edit-task-btn');
+    if (editTaskBtn) editTaskBtn.addEventListener('click', () => openAddTaskModal(t));
     const modalStartTaskBtn = document.getElementById('smk-modal-start-task-btn');
     if (modalStartTaskBtn) {{
       modalStartTaskBtn.addEventListener('click', function() {{ triggerTaskAction('start', t.id, modalStartTaskBtn, modalTaskSt); }});
@@ -3610,8 +3619,20 @@ def render_html(snap, auto_refresh=True, server_id=None):
       titleEl.textContent = 'Edit T' + editTask.id;
       subEl.textContent = 'Only tasks that have never started can be edited.';
       bodyEl.querySelector('.t-note-box').hidden = true;
-      formEl.querySelector('.t-grid').style.display = 'none';
-      formEl.querySelectorAll('.t-grid input, .t-grid select').forEach(el => {{ el.disabled = true; }});
+      openTaskId = null;
+      bodyEl.scrollTop = 0;
+      impSel.value = editTask.importance;
+      catInp.value = editTask.category || '';
+      if (editTask.category) catInp.options[0].disabled = true;
+      if (estInp && editTask.est_seconds != null) {{
+        estInp.value = editTask.est_seconds % 60 ? editTask.est_seconds + 's' : (editTask.est_seconds / 60) + 'm';
+        estInp.required = true;
+      }}
+      const projectInp = document.getElementById('smk-t-project');
+      if (projectInp) {{
+        projectInp.value = editTask.project || '';
+        projectInp.required = !!editTask.project;
+      }}
       titleInp.value = editTask.title;
       descInp.value = editTask.task;
       subBtn.textContent = 'Save changes';
@@ -3657,7 +3678,19 @@ def render_html(snap, auto_refresh=True, server_id=None):
       }}
       if (modelCustomInp) modelCustomInp.style.display = (modelSel.value === '__custom__') ? '' : 'none';
     }}
-    populateModelOptions('');
+    if (editTask && editTask.override_provider) provSel.value = editTask.override_provider;
+    populateModelOptions(provSel.value);
+    if (editTask && editTask.override_model) {{
+      modelSel.value = editTask.override_model;
+      if (!modelSel.value) {{
+        modelSel.value = '__custom__';
+        modelCustomInp.value = editTask.override_model;
+        modelCustomInp.style.display = '';
+      }}
+    }}
+    // Omit unchanged scheduling and routing fields, including unavailable model overrides.
+    const initialProvider = provSel.value;
+    const initialEstimate = estInp ? estInp.value : '';
     if (provSel) provSel.addEventListener('change', function() {{
       populateModelOptions(provSel.value);
     }});
@@ -3690,11 +3723,20 @@ def render_html(snap, auto_refresh=True, server_id=None):
         return;
       }}
       if (subBtn) subBtn.disabled = true;
-      if (stEl) {{ stEl.className = 'q-status muted'; stEl.textContent = 'Submitting task to master...'; }}
+      const changes = {{}};
+      if (editTask) {{
+        if (importance !== editTask.importance) changes.importance = importance;
+        if (est !== initialEstimate) changes.est = est;
+        if (category && category !== editTask.category) changes.category = category;
+        if (provider !== initialProvider || model !== editTask.override_model) Object.assign(changes, {{provider, model}});
+        const projectInp = document.getElementById('smk-t-project');
+        if (projectInp && projectInp.value !== editTask.project) changes.project = projectInp.value;
+      }}
+      if (stEl) {{ stEl.className = 'q-status muted'; stEl.textContent = editTask ? 'Saving changes...' : 'Submitting task to master...'; }}
       fetch(editTask ? '/api/t-edit' : '/api/t-add', {{
         method: 'POST',
         headers: {{ 'Content-Type': 'application/json' }},
-        body: JSON.stringify(editTask ? {{id: editTask.id, title, description}} : {{ title: title, description: description, project: project, importance: importance, category: category, est: est, provider: provider, model: model }})
+        body: JSON.stringify(editTask ? {{id: editTask.id, version: editTask.edit_version, title, description, ...changes}} : {{ title: title, description: description, project: project, importance: importance, category: category, est: est, provider: provider, model: model }})
       }}).then(function(resp) {{
         return resp.json().then(function(j) {{ return {{ ok: resp.ok && j.ok, data: j }}; }});
       }}).then(function(res) {{
@@ -5235,6 +5277,28 @@ def _answer_question(qid, answer):
 	return True, (proc.stdout or f"Q{n} answered").strip()
 
 
+def _validated_task_override(provider, model):
+	"""Apply the same provider and local model checks to new tasks and changed overrides."""
+	clean_prov = str(provider or "").strip().lower()
+	if clean_prov and clean_prov not in P.PROVIDERS:
+		raise ValueError(f"unknown provider: {clean_prov}")
+	clean_model = re.sub(r"\s+", " ", str(model or "")).strip()
+	if len(clean_model) > 80:
+		raise ValueError("model override exceeds 80 chars")
+	if clean_model and not clean_prov:
+		clean_prov = _infer_provider_from_model(clean_model)
+	if clean_prov in getattr(P, "LOCAL_PROVIDERS", ("ollama",)):
+		discovery, installed_local = P.probe_ollama_models()
+		if discovery == "unavailable":
+			raise ValueError(f"model probe unavailable for {clean_prov}")
+		if clean_model:
+			if not P.ollama_model_installed(clean_model, installed_local):
+				raise ValueError(f"local model '{clean_model}' is not installed in {clean_prov}")
+		elif not installed_local:
+			raise ValueError(f"no local models are installed in {clean_prov}")
+	return clean_prov, clean_model
+
+
 def _add_task(title, description="", importance="medium", est="", category="", provider="", model="", project=None):
 	"""Add a new task via master.py (t-reg / t-add) and post it to the master inbox for triage & decision."""
 	clean_title = re.sub(r"\s+", " ", str(title or "")).strip()
@@ -5260,23 +5324,10 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 	clean_est = re.sub(r"\s+", "", str(est or "").strip())
 	if len(clean_est) > 30 or clean_est.startswith("-"):
 		return False, {"error": "invalid estimate"}
-	clean_prov = str(provider or "").strip().lower()
-	if clean_prov and clean_prov not in P.PROVIDERS:
-		return False, {"error": f"unknown provider: {clean_prov}"}
-	clean_model = re.sub(r"\s+", " ", str(model or "")).strip()
-	if len(clean_model) > 80:
-		return False, {"error": "model override exceeds 80 chars"}
-	if clean_model and not clean_prov:
-		clean_prov = _infer_provider_from_model(clean_model)
-	if clean_prov in getattr(P, "LOCAL_PROVIDERS", ("ollama",)):
-		discovery, installed_local = P.probe_ollama_models()
-		if discovery == "unavailable":
-			return False, {"error": f"model probe unavailable for {clean_prov}"}
-		if clean_model:
-			if not P.ollama_model_installed(clean_model, installed_local):
-				return False, {"error": f"local model '{clean_model}' is not installed in {clean_prov}"}
-		elif not installed_local:
-			return False, {"error": f"no local models are installed in {clean_prov}"}
+	try:
+		clean_prov, clean_model = _validated_task_override(provider, model)
+	except ValueError as ex:
+		return False, {"error": str(ex)}
 
 	env, lock = _master_env()
 	master_py = os.path.join(KIT_DIR, "master.py")
@@ -5490,23 +5541,70 @@ def _reset_task(tid):
 	return True, f"T{n} reopened."
 
 
-def _edit_task(tid, title, description):
+def _edit_task(tid, title, description, changes=None):
 	"""Recheck eligibility server-side and submit through the normal guarded master CLI."""
 	task, err = _lookup_open_task(tid)
 	if err or not task.get("editable"):
 		return False, err or "Only tasks that have never started can be edited"
+	changes = changes or {}
+	if changes.get("version", task["edit_version"]) != task["edit_version"]:
+		return False, "Task changed while editing. Refresh and try again."
 	if not isinstance(title, str) or not isinstance(description, str) or not title.strip() or len(title) > 200 or len(description) > 4000:
 		return False, "Enter a title of up to 200 characters and a description of up to 4000 characters"
 	n = task["id"]
+	fields = ["--title", title, "--text", description.strip() or title]
+	if changes.get("category"):
+		if changes["category"] not in M._submod("ledger").T_CATEGORIES:
+			return False, "Invalid task category"
+		fields += ["--category", changes["category"]]
+	if "project" in changes:
+		try:
+			fields += ["--project", M._submod("ledger").task_project(changes["project"])]
+		except ValueError as ex:
+			return False, str(ex)
+	progress = []
+	if "importance" in changes:
+		if changes["importance"] not in ("low", "medium", "high", "critical"):
+			return False, "Invalid priority"
+		progress += ["--importance", changes["importance"]]
+	if "est" in changes:
+		est = str(changes["est"]).strip()
+		try:
+			if TP is None or len(est) > 30 or not est or TP.parse_duration(est) > 2**63 - 1:
+				return False, "Enter an estimate such as 30m or 2h"
+		except (ValueError, OverflowError):
+			return False, "Invalid estimate"
+		progress += ["--est", est]
+	override = None
+	provider = changes.get("provider", task["override_provider"])
+	model = changes.get("model", task["override_model"])
+	if (provider, model) != (task["override_provider"], task["override_model"]):
+		try:
+			override = _validated_task_override(provider, model)
+		except ValueError as ex:
+			return False, str(ex)
 	env, _ = _master_env()
 	cmd = [sys.executable, "-I", os.path.join(KIT_DIR, "master.py")]
 	try:
-		result = subprocess.run(cmd + ["t-set", str(n), "--title", title, "--text", description.strip() or title],
+		result = subprocess.run(cmd + ["t-set", str(n)] + fields,
 		                       cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=20)
 	except (OSError, ValueError, subprocess.TimeoutExpired) as ex:
 		return False, f"Could not edit task: {ex}"
 	if result.returncode:
 		return False, (result.stderr or result.stdout or "Edit failed").strip()
+	try:
+		if progress and TP is not None:
+			# Never set state or progress when editing a pending task.
+			result = subprocess.run(cmd + ["t-est", str(n), "--by", "dashboard"] + progress,
+			                        cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=20)
+			if result.returncode:
+				return False, "Task text saved, but priority or estimate update failed. Refresh to retry."
+		elif progress:
+			_save_task_priority_override(n, changes["importance"])
+		if override is not None:
+			_save_task_model_override(n, *override)
+	except (OSError, ValueError, subprocess.TimeoutExpired) as ex:
+		return False, f"Task text saved, but settings update failed: {ex}"
 	return True, f"T{n} updated."
 
 
@@ -5876,7 +5974,7 @@ def serve(port=8765):
 				self._send_json(200 if ok else 400, {"ok": ok, ("message" if ok else "error"): msg})
 				return
 			if route == "/api/t-edit":
-				ok, msg = _edit_task(data.get("id"), data.get("title"), data.get("description", ""))
+				ok, msg = _edit_task(data.get("id"), data.get("title"), data.get("description", ""), data)
 				self._send_json(200 if ok else 400, {"ok": ok, ("message" if ok else "error"): msg})
 				return
 			if route == "/api/t-start":

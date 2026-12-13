@@ -344,7 +344,7 @@ MINOR, backward compatible:
 
 ### Dashboard preferences and progress
 
-In the live dashboard, **Edit** changes the title and description of an open task before its first start. The server checks ledger history and any progress records again when you save. Edits append a new event and preserve the original request.
+In the live dashboard, open a pending task and select **Edit** beside **Start**, or choose **Edit** on its card. You can update the title, multiline description, project, priority, category, provider and model, plus the estimate with the progress plugin. The server checks the latest task and its history before saving. Edits preserve the original request and leave the task idle.
 
 Select a task to see up to three recent progress notes or its completion summary. **Reset** under **Recently Completed** reopens the same task ID and keeps its result in history. These controls use the JSONL ledger. Update the project-owned progress plugin from `examples/plugins/task_progress.py` for a fresh elapsed clock and automatic percentage estimates after reopening.
 

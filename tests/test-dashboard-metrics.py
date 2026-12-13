@@ -108,6 +108,28 @@ class TaskControls(unittest.TestCase):
         self.cli("t-est", "1", "--state", "idle")
         self.assertFalse(self.d._edit_task(1, "bad", "text")[0])
 
+    def test_pending_fields(self):
+        d = self.d
+        task = d._lookup_open_task(1)[0]
+        before = self.ledger.read_bytes()
+        for bad in ({"est": "wrong"}, {"est": "9" * 20}, {"importance": "x"}, {"category": "bad"}, {"provider": "x"}):
+            self.assertFalse(d._edit_task(1, "Wrong", "Bad", bad)[0])
+            self.assertEqual(before, self.ledger.read_bytes())
+        desc = "First\n\n    nested\n## Done\n### T123 | nested heading"
+        changes = {"importance": "high", "est": "30m", "category": "kit", "project": "Test", "version": task["edit_version"]}
+        ok, msg = d._edit_task(1, "Edited", desc, changes)
+        self.assertTrue(ok, msg)
+        self.assertFalse(d._edit_task(1, "Wrong", "Stale", changes)[0])
+        d._save_task_model_override(1, "ollama", "existing")
+        with patch.object(d.P, "probe_ollama_models", side_effect=AssertionError("unexpected probe")):
+            self.assertTrue(d._edit_task(1, "Again", desc, {"provider": "ollama", "model": "existing"})[0])
+        task = d._lookup_open_task(1)[0]
+        self.assertTrue(task["editable"])
+        self.assertEqual((task["state"], task["title"], task["task"]), ("idle", "Again", desc))
+        self.assertEqual((task["project"], task["importance"], task["category"], task["est_seconds"]), ("Test", "high", "kit", 1800))
+        self.assertEqual(task["override_model"], "existing")
+        self.assertEqual(list(d.TP._load_ledger_titles(str(self.root))), [1])
+
     def test_multiline_edit(self):
         self.cli("t-add", "--title", "Multiline", "First\nSecond")
         self.assertEqual(self.d._lookup_open_task(2)[0]["task"], "First\nSecond")
