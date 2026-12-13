@@ -29,8 +29,11 @@ Agents: write the line `Hard rules read: docs/hard-rules.md` at the top of your 
 11. Briefs follow `templates/brief-template.md`. Reports have a JUDGEMENT CALLS section (every decision the user did not make, with the
     reason). The master reruns a key check itself before any demo or "done".
 12. When master_notes is installed, sub-agents submit user-question requests via master.py q-request; only the master promotes them.
-    Record bug fixes in the improvement ledger. When idle, the master runs `master.py improvements queue` and executes the linked tasks.
+    Record bug fixes in the improvement ledger.
 13. Report in the brief template's 6-line format (DONE/CHECKS/JUDGEMENT CALLS/RULES/QUESTIONS/COST); numbers before pictures;
     details in your status file `docs/agent-status/<job>.md`. Stop means stop everything (no leftover processes).
 14. Every code change needs concise in-code documentation at the changed logic (comments/docstrings) explaining what it does and why, so another model can understand it from source. Update matching docs when behavior changes; commit messages and status reports do not replace source documentation.
-15. The master delegates implementation and coding to sub-agents when feasible, and focuses on orchestration, review, and communication. The master may perform reviews and small coordination fixes directly.
+15. The master must delegate all code writing to sub-agents, including fixes and tests. The master coordinates the work, handles communication, and reviews the results or assigns another sub-agent to review them.
+16. The master must keep context use low. Delegate broad investigations, large file and log reads, lengthy checks and detailed reviews early. Ask for concise findings with references. Keep details in agent status files and retrieve only what the master needs to decide or verify.
+17. **Keep working.** At startup, whenever capacity opens, after each completion or blocker, and before stopping, the master checks `master.py t-list` and runs `master.py improvements queue` when master_notes is installed. Start the highest-priority runnable work, including linked self-improvements, without waiting for a prompt. While a decision or permission is pending, continue independent work. Respect stop requests and safety rules. Otherwise continue until no runnable work remains.
+18. Before delegating, scan ready tasks for shared files or knowledge. Assign compatible tasks to one agent with `master.py brief JOB --task N,M`. Keep acceptance checks, progress and completion separate for each task.

@@ -12,7 +12,7 @@ description: "Start a session on <project>: load the handover notes, tools and w
    (whole file only when handing over or closing sessions; "no such section" -> run `doc-search.py index` first).
 4. Every agent brief comes from `master.py brief JOB` (it names the hard rules; a hook enforces it).
 5. Open work: `python3 -I session-master-kit/todo-open.py` (todo file without AUDIT lines and done items), `master.py t-list`, `master.py q-list`, `master.py status-all`.
-6. Tell the user in 2-3 lines where things stand and what is next ("Next" in the handover); then continue.
+6. Tell the user in 2-3 lines where things stand and what is next. Follow the work cycle in `docs/master-handoff.md` for pending tasks and self-improvement notes. Group compatible tasks in one brief and keep starting runnable work without waiting for a prompt.
 
 ## 2. Tools (one line each; the full list lives in the tools doc, search it)
 - <build / test / lookup tools of the project>

@@ -351,6 +351,7 @@ class TestV1050Enhancements(unittest.TestCase):
 				"provider": "gemini",
 				"kind": "agent:gdrive-worker:flash",
 				"model": "gemini-2.5-flash",
+				"effort": "high",
 				"start": "2026-12-12T09:15",
 				"duration_s": 1800, "active_s": 300, "active_basis": "estimate",
 				"requests": 8,
@@ -363,13 +364,31 @@ class TestV1050Enhancements(unittest.TestCase):
 				"peak_context": 92000,
 			}) + "\n")
 			sf.write(json.dumps({
-				"file": "subagents/untimed-worker.jsonl",
+				"file": "subagents/agent-abc123.jsonl",
 				"provider": "gpt",
-				"kind": "agent:untimed-worker",
+				"kind": "agent:worker description",
 				"model": "gpt-5",
 				"last_context": 1200,
 			}) + "\n")
 			sf.write(json.dumps({"kind": "session", "session": "other", "last_context": 123}) + "\n")
+
+			# Only current registrations may contribute meters. Stale rows still count in usage.
+			for agent in ("done", "archived", "idle", "orphan", "gdrive-worker-extra"):
+				sf.write(json.dumps({"kind": "agent:" + agent, "last_context": 999}) + "\n")
+			sf.write(json.dumps({"kind": "agent:gdrive-worker", "start": "2026-12-12T09:10", "last_context": 100}) + "\n")
+			sf.write(json.dumps({"kind": "agent:gdrive", "start": "2020-01-01T09:10", "last_context": 350}) + "\n")
+			sf.write(json.dumps({"kind": "agent:untimed-worker", "agent_id": "old", "last_context": 42}) + "\n")
+		registered = self.run_kit("master.py", "agent-add", "--from", "tester", "gdrive-worker", "test", "--status", "worker.md")
+		self.assertEqual(registered.returncode, 0, registered.stderr)
+		procs = os.path.join(self.state, "procs.json")
+		with open(procs, encoding="utf-8") as f:
+			worker = dict(json.load(f)[0], added="2026-12-10 00:00:00")
+		with open(os.path.join(self.proj, "idle.md"), "w", encoding="utf-8") as f:
+			f.write("STATUS: IDLE\n")
+		with open(procs, "w", encoding="utf-8") as f:
+			json.dump([worker, dict(worker, agent="gdrive"), dict(worker, agent="untimed-worker", agent_id="abc123"),
+			           dict(worker, agent="done", done=True), dict(worker, agent="archived", archived=True),
+			           dict(worker, agent="idle", status="idle.md"), dict(worker, agent="orphan", lstart="stale")], f)
 
 		# A concurrent writer finishing later must not replace the master's context.
 		with open(os.path.join(self.state, "master.json"), "w", encoding="utf-8") as f:
@@ -394,11 +413,16 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertEqual(snap["context"]["start"], "2026-12-12T08:00")
 		self.assertEqual(snap["context"]["duration_s"], 3600)
 		sub_ctxs = snap["context"]["subagents"]
-		gdrive_ctx = next(s for s in sub_ctxs if "gdrive-worker" in s["name"])
+		self.assertCountEqual([s["name"] for s in sub_ctxs], ["gdrive-worker", "untimed-worker", "gdrive"])
+		self.assertEqual(next(s for s in sub_ctxs if s["name"] == "gdrive")["last_tokens"], 0)
+		gdrive_ctx = next(s for s in sub_ctxs if s["name"] == "gdrive-worker")
 		self.assertEqual(gdrive_ctx["last_tokens"], 88000)
 		self.assertEqual(gdrive_ctx["start"], "2026-12-12T09:15")
 		self.assertEqual(gdrive_ctx["duration_s"], 1800)
 		untimed_ctx = next(s for s in sub_ctxs if s["name"] == "untimed-worker")
+		self.assertEqual(untimed_ctx["last_tokens"], 1200)
+		self.assertEqual(untimed_ctx["effort"], "")
+		self.assertEqual((gdrive_ctx["model"], gdrive_ctx["effort"]), ("gemini-2.5-flash", "high"))
 		self.assertEqual(untimed_ctx["start"], "")
 		self.assertIsNone(untimed_ctx["duration_s"])
 
@@ -413,7 +437,13 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("Started 2026-12-12T09:15 · Session span 30m · Active 5m (est.)", dash_html.stdout)
 		self.assertIn("Started — · Session span —", dash_html.stdout)
 		self.assertIn("first-to-last recorded event and may include idle gaps", dash_html.stdout)
-		self.assertIn("Subagents (", dash_html.stdout)
+		self.assertIn("Subagents (3)", dash_html.stdout)
+		self.assertIn("gemini-2.5-flash · effort high", dash_html.stdout)
+		self.assertNotIn("Running subagents only", dash_html.stdout)
+		with open(procs, "w", encoding="utf-8") as f:
+			json.dump([dict(worker, done=True)], f)
+		refresh = self.run_kit("master.py", "dashboard", "--json")
+		self.assertEqual(json.loads(refresh.stdout)["context"]["subagents"], [])
 		self.assertEqual(len(snap["hourly_tokens_24h"]), 24)
 		self.assertEqual(len(snap["token_usage_30d_by_provider"]["all"]), 720)
 		self.assertGreater(sum(b["input"] + b["output"] for b in snap["hourly_tokens_24h"]), 0)

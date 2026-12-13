@@ -31,7 +31,7 @@ def project(name, md=True):
 	if md:
 		open(q, "w").write(EMPTY_Q)
 		open(t, "w").write(EMPTY_T)
-	env = dict(os.environ, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=os.path.join(p, "state"), CLAUDE_SESSION_PID=str(os.getpid()),
+	env = dict(os.environ, MASTER_TASK_PROJECT="", CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=os.path.join(p, "state"), CLAUDE_SESSION_PID=str(os.getpid()),
 	           MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_QUESTIONS_FILE=q, MASTER_TASKS_FILE=t, MASTER_LEDGER_FILE=led,
 	           PYTHONIOENCODING="utf-8")
 	return P, env, q, t, led
@@ -77,6 +77,13 @@ ok("Answer: superseded by Q3" in qn and "Answer: yes, fine" in qn, "--supersedes
 lines = [json.loads(l) for l in open(LN, encoding="utf-8") if l.strip()]
 ok(all({"ts", "session", "kind", "id", "event"} <= set(e) for e in lines) and len(lines) == 10, "ledger: 10 events, each with ts/session/kind/id/event")
 ok([e["event"] for e in lines if e["kind"] == "q" and e["id"] == 1] == ["add", "asked", "superseded"], "Q1 events: add, asked, superseded")
+# ---- project labels on new tasks and reassignment without editing history
+ok([e.get("project") for e in lines if e["kind"] == "t" and e["event"] == "add"] == ["proj", "proj"],
+   "new tasks record their checkout name")
+rc, out, err = run(PN, EN, "t-set", "2", "--project", "Session Master Kit")
+ok(rc == 0 and "- Project: Session Master Kit" in open(TN).read(), "t-set changes the project of a completed task")
+rc, out, err = run(PN, EN, "t-set", "1", "--project", "bad\n- Status: done")
+ok(rc == 2 and "single line" in err, "multiline project label refused")
 # ---- history, stats, note
 rc, out, err = run(PN, EN, "q-history", "1")
 ok(rc == 0 and out.index(" add ") < out.index(" asked") < out.index(" superseded"), "q-history lists events oldest first")
@@ -142,6 +149,16 @@ rc, out, err = run(PI, EI, "ledger-import")
 ok(rc == 0 and "nothing imported" in out and len(open(LI, encoding="utf-8").read().splitlines()) == n1, "second import is a no-op")
 rc, out, err = run(PI, EI, "q-add", "--title", "New", "After import")
 ok(rc == 0 and "added Q4" in out, "numbering continues after the import")
+ok([e.get("project") for e in imp if e["kind"] == "t" and e["event"] == "add"] == ["proj", "proj"],
+   "ledger import preserves target projects")
+rc, out, err = run(PI, dict(EI, MASTER_TASK_PROJECT="Kit Tools"), "t-add", "--title", "Task", "details")
+ok(rc == 0 and "- Project: Kit Tools" in open(TI).read(), "task target may differ from the checkout")
+run(PI, EI, "t-set", "3", "--project", "Other", "--category", "code")
+run(PI, EI, "t-done", "3", "done")
+run(PI, EI, "t-reopen", "3")
+view = open(TI).read()
+ok(view.count("- Project: Other") == 1 and "- Project: Kit Tools" not in view and "category code" in view,
+   "project and category survive close and reopen")
 shutil.rmtree(T, ignore_errors=True)
 print("ALL PASS" if not fails else "%d FAILED" % fails)
 sys.exit(1 if fails else 0)

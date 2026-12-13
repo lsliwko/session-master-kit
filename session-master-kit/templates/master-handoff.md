@@ -15,7 +15,13 @@ Keep the checklist SHORT (~1.5k chars): it is read at every session start.
    line summary and go idle". Note their agents in the handover "Running" as "owned by <session>".
 4. A peer is idle and its summary arrived: `session-procs.py <PID>` exit 0 -> archive the session. "SAFE TO CLOSE THIS TAB" only when
    nothing it started is still running. Non-master sessions: `master.py who --me <name>` before every report; `master.py post` + SendMessage.
-5. Then: hard rules file (whole), `todo-open.py`, `master.py t-list` / `q-list`, handover "Next".
+5. Read the hard rules in full, check `todo-open.py`, `master.py q-list` and handover "Next". Start the work cycle below.
+
+## Work cycle
+At startup, when capacity opens, after a task finishes or stalls, and before stopping, repeat these steps.
+1. Run `master.py improvements queue` if master_notes is installed to link actionable notes to tasks. Check `master.py t-list` for the highest-priority runnable work, including newly linked tasks.
+2. Group ready tasks that share files or research into one `master.py brief JOB --task N,M` when compatible. Start work immediately. Check and report each task separately.
+3. Respect stop requests and safety limits. If one task needs user input or permission, record its blocker and continue independent work until no runnable work remains.
 
 ## Reference (read whole when handing over or closing sessions)
 <!-- Move the long details here: lock mechanics, handoff steps, inbox rules, registry, closing old sessions. -->

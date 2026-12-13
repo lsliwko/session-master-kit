@@ -108,6 +108,37 @@ def test_dashboard_provider_catalog_filters_and_messages():
 		D.M.CONFIG, D.M.STATE, D.PQ, D.MQ = original
 
 
+def test_provider_task_defaults():
+	config = {"report": {"activities_add": [{"name": "audit"}]}, "general_settings": {
+		"provider_rules": {"gpt": {"activities": ["review"], "complexity": "low", "instructions": "Keep me"}}}}
+	with tempfile.TemporaryDirectory() as tmp, mock.patch.object(D.M, "STATE", tmp), \
+		mock.patch.object(D.M, "CONFIG", config), mock.patch.object(D.M, "read_lock", return_value={"provider": "gpt"}), \
+		mock.patch.object(D, "MQ", None), mock.patch.object(D, "PQ", None), \
+		mock.patch.object(D.P, "probe_ollama_models", return_value=("empty", [])), \
+		mock.patch.object(D, "_detect_provider_available", return_value=False):
+		with open(os.path.join(tmp, "session-stats.jsonl"), "w", encoding="utf-8") as f:
+			f.write(json.dumps({"activities": {"other": {}, "editing": {}}}) + "\n")
+		settings = D._read_general_settings(extra_activities=["other", "editing"])
+		activities = settings["activities_catalog"]
+		assert set(activities) == set(D._DEFAULT_ACTIVITY_NAMES) | {"other", "audit", "review"}
+		defaults = settings["default_provider_rules"]
+		assert len(defaults) == 11 and set(defaults) == set(D.P.PROVIDERS)
+		for pid, rule in defaults.items():
+			assert rule["activities"] == activities
+			assert rule["complexity"] == {"claude": "very_high", "gemini": "very_high", "ollama": "very_low", "gpt": "high"}.get(pid, "medium")
+		ok, result = D._save_general_settings(apply_default_rules=["gpt", "gemini"])
+		assert ok and result["general_settings"]["enabled_providers"] == ["gpt"]
+		rules = result["general_settings"]["provider_rules"]
+		assert rules["gpt"] == config["general_settings"]["provider_rules"]["gpt"]
+		assert rules["gemini"] == defaults["gemini"]
+		ok, result = D._save_general_settings(enabled_providers=["gpt", "claude", "ollama"], apply_default_rules=True)
+		assert ok and result["general_settings"]["enabled_providers"] == ["gpt", "claude", "ollama"]
+		saved = D._read_general_settings()["provider_rules"]
+		assert saved["gpt"] == rules["gpt"]
+		for pid in ("claude", "gemini", "ollama"):
+			assert saved[pid] == defaults[pid]
+
+
 def test_task_model_override_requires_installed_local_model():
 	original_detect = D.P.probe_ollama_models
 	original_run = D.subprocess.run
@@ -171,7 +202,8 @@ if __name__ == "__main__":
 	test_ollama_env_override_and_legacy_list()
 	test_ollama_metadata_probe_statuses_and_timeout_bound()
 	test_dashboard_provider_catalog_filters_and_messages()
+	test_provider_task_defaults()
 	test_task_model_override_requires_installed_local_model()
 	test_codex_catalog_pages_and_failures()
 	test_codex_metadata_transport_and_cache()
-	print("ALL provider model availability tests PASSED (6/6)")
+	print("ALL provider model availability and task defaults tests PASSED (7/7)")

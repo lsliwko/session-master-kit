@@ -139,6 +139,11 @@ def ledger_append(evs, new_kind=None):
 	os.makedirs(os.path.dirname(lp) or ".", exist_ok=True)
 	def _do_append():
 		master_only_write(os.path.relpath(lp, M.REPO), locked=True)
+		# Check under the write lock so a stale dashboard cannot replace work already started.
+		for ev in evs:
+			if ev.get("kind") == "t" and ev.get("event") == "set" and ("title" in ev or "text" in ev):
+				if int(ev["id"]) not in editable_task_ids():
+					sys.exit("Only open tasks that have never started can be edited")
 		cur_fence = M.current_fence_token() if hasattr(M, "current_fence_token") else 0
 		old = ledger_events(False) if (new_kind or any(ev.get("event") == "add" and not ev.get("imported") and not ev.get("batch") for ev in evs)) else []
 		nid = None
@@ -180,8 +185,60 @@ def _q_block(n, title, asked, board, where, question, default):
 	return f"### Q{n} | {title}\n- Asked: {asked} (last: {asked})\n- Board: {board}\n- Where: {where}\n- Question: {question}\n{dline}- Status: open\n"
 
 
+def task_project(value=None):
+	"""Target label only. Never use a task project as a checkout path."""
+	if value is None:
+		value = os.environ.get("MASTER_TASK_PROJECT") or os.path.basename(M.PROJECT)
+	if not isinstance(value, str) or not value.strip() or len(value.strip()) > 120 or len(value.strip().splitlines()) != 1 or "\0" in value:
+		raise ValueError("project must be a single line of 1 to 120 characters")
+	return value.strip()
+
+
+def _with_project(block, project):
+	line = "- Project: " + project
+	# A verbatim import can already have the field. Keep its original position.
+	if q_field(block, "Project"):
+		return re.sub(r"(?m)^- Project: .*$", lambda m: line, block, count=1)
+	# Keep Status, Tokens, Ledger and Result contiguous for existing readers.
+	return re.sub(r"(?m)^### T\d+ .*?$", lambda m: m.group(0) + "\n" + line, block, count=1)
+
+
+def _task_text(text):
+	"""Indent continuations so multiline descriptions stay inside the Task field."""
+	return "\n  ".join(text.splitlines())
+
+
 def _t_block(n, title, added, source, task):
-	return f"### T{n} | {title}\n- Added: {added}\n- Source: {source}\n- Task: {task}\n- Status: open ({added})\n"
+	return f"### T{n} | {title}\n- Added: {added}\n- Source: {source}\n- Task: {_task_text(task)}\n- Status: open ({added})\n"
+
+
+def editable_task_ids():
+	"""Exclude previous work even after a task is paused, marked idle or reopened."""
+	ids = set()
+	for ev in ledger_events(False):
+		if ev.get("kind") != "t" or not str(ev.get("id")).isdigit():
+			continue
+		n, event = int(ev["id"]), ev.get("event")
+		if event == "add":
+			status = q_field(ev.get("raw") or "", "Status")
+			if not status or status.lower().startswith(("open", "idle")):
+				ids.add(n)
+		elif event in ("done", "reopen", "tokens", "spend", "check", "size") or (
+			event == "status" and not str(ev.get("text")).lower().startswith(("open", "idle"))):
+			ids.discard(n)
+	# Progress-only starts do not emit a ledger status. Check the full history, not the UI's recent slice.
+	db = os.path.join(M.STATE, "plugins", "task_progress", "task_progress.db")
+	if ids and os.path.isfile(db):
+		import sqlite3
+		from contextlib import closing
+		try:
+			with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)) as conn:
+				ids.difference_update(row[0] for row in conn.execute(
+					"SELECT task_id FROM task_progress WHERE state != 'idle' OR progress_pct > 0 OR accumulated_seconds > 0 "
+					"UNION SELECT task_id FROM task_progress_history WHERE state != 'idle' OR progress_pct > 0"))
+		except sqlite3.Error:
+			return set()
+	return ids
 
 
 def ledger_replay(kind, events):
@@ -215,6 +272,12 @@ def ledger_replay(kind, events):
 				blocks[n] = re.sub(r"(?m)^- Asked: (\S+) \(last: \S+\)$", lambda m: f"- Asked: {m.group(1)} (last: {d})", b)
 			elif kind == "t" and e == "status":
 				blocks[n] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: {ev.get('text', '')} ({d})", b)
+			elif kind == "t" and e == "set":
+				if "title" in ev:
+					b = f"### T{n} | {ev['title']}\n" + b.partition("\n")[2]
+				if "text" in ev:
+					b = re.sub(r"(?m)^- Task: .*(?:\n[ \t].*)*", lambda m: "- Task: " + _task_text(ev["text"]), b, count=1)
+				blocks[n] = b
 			elif n in rawc and e in ("answer", "superseded", "done"):	# verbatim closed entry: close it unchanged
 				rawc.discard(n)
 				base[n] = _raw_open_form(kind, b)
@@ -232,7 +295,8 @@ def ledger_replay(kind, events):
 				state[n] = "closed"
 				closed.append(n)
 		elif e == "reopen" and n in base:
-			blocks[n] = base[n]
+			# A task returns to the queue, not to a prior "doing" or "review" status.
+			blocks[n] = _raw_open_form(kind, base[n]) if kind == "t" else base[n]
 			state[n] = "open"
 			closed.remove(n)
 	# 10.2.0: "- Tokens:" / "- Created:" / "- Ledger:" lines after the Status line, only for items with such data (others byte-identical)
@@ -240,6 +304,9 @@ def ledger_replay(kind, events):
 		spans, summ, facts = task_spans(events), task_token_summary(events), task_facts(events)
 		for n in blocks:
 			lines = (["- Tokens: " + tokens_note(summ[n], span_text(spans.get(n), view=True))] if n in summ else [])
+			project = facts.get(n, {}).get("project")
+			if project:
+				blocks[n] = _with_project(blocks[n], project)
 			ft = task_facts_text(facts[n]) if n in facts else ""
 			blocks[n] = _insert_after_status(blocks[n], lines + (["- Ledger: " + ft] if ft else []))
 	else:
@@ -351,7 +418,7 @@ def ledger_import():
 	for e in sorted(to + td, key=t_num):
 		n = t_num(e)
 		evs.append({"kind": "t", "id": n, "event": "add", "title": q_title(e), "added": _field_date(e, "Added"), "source": q_field(e, "Source"),
-		            "text": q_field(e, "Task"), "imported": True})
+		            "text": q_field(e, "Task"), "project": q_field(e, "Project") or None, "imported": True})
 		st = q_field(e, "Status")
 		if e not in td:
 			m = re.match(r"(.*) \((\d{4}-\d{2}-\d{2})\)$", st)
@@ -700,7 +767,7 @@ def _num(v, default=0.0):
 
 
 def task_facts(events, now=None):
-	"""{task number: dict} of the optional task fields: category, outcome (+ by/of), rework [reasons], spend {provider: [usd, requests,
+	"""{task number: dict} of the optional task fields: project, category, outcome (+ by/of), rework [reasons], spend {provider: [usd, requests,
 	redos]}, waits (closed seconds per reason), waiting (open reasons), links (Q ids, demos, reviews), size [files, plus, minus, assets],
 	checks [run, passed, failed, recheck, count], questions (Q ids with task/blocks = N), kit, batch."""
 	out = {}
@@ -723,12 +790,11 @@ def task_facts(events, now=None):
 		if ev.get("kind") != "t":
 			continue
 		f = get(n)
-		if e == "add":
-			for k in ("category", "kit", "batch"):
+		if e in ("add", "set"):
+			keys = ("category", "project", "kit", "batch") if e == "add" else ("category", "project")
+			for k in keys:
 				if ev.get(k):
 					f[k] = ev[k]
-		elif e == "set" and ev.get("category"):
-			f["category"] = ev["category"]
 		elif e == "done":
 			for k in ("outcome", "superseded_by", "duplicate_of"):
 				f.pop(k, None)
@@ -915,9 +981,18 @@ def _bad_value(v):
 	sys.exit(2)
 
 
+def _project_arg(value):
+	try:
+		return task_project(value)
+	except ValueError as ex:
+		sys.stderr.write(f"usage: {ex}\n")
+		sys.exit(2)
+
+
 # command -> (kind, event, positional choices or None, {flag: parser}, required flags, usage tail)
 LEDGER_FIELD_CMDS = {
-	"t-set": ("t", "set", None, {"category": lambda v: check_choice(v, T_CATEGORIES, "--category")}, ("category",), "--category C"),
+	"t-set": ("t", "set", None, {"category": lambda v: check_choice(v, T_CATEGORIES, "--category"), "project": _project_arg,
+	          "title": str, "text": str}, (), "[--category C] [--project NAME] [--title TITLE] [--text TASK]"),
 	"t-redo": ("t", "rework", None, {"reason": lambda v: check_choice(v, REWORK_REASONS, "--reason"), "note": str}, ("reason",),
 	           "--reason markup|taste|bug|misread|other [--note TEXT]"),
 	"t-spend": ("t", "spend", None, {"usd": _USD, "provider": str, "requests": _INT, "redos": _INT, "note": str}, ("usd",),
@@ -956,6 +1031,12 @@ def ledger_field_cmd(cmd, args):
 			sys.stderr.write(usage + f"\n  missing or wrong: {a}\n")
 			sys.exit(2)
 		fields[f] = flags[f](args.pop(0))
+		if cmd == "t-set" and f in ("title", "text"):
+			# Keep task content inside its Markdown field.
+			value = " ".join(fields[f].split()) if f == "title" else fields[f].strip()
+			if not value or len(value) > (200 if f == "title" else 4000):
+				sys.exit("Invalid task title or description")
+			fields[f] = value
 	miss = [f for f in req if f not in fields]
 	if miss or not fields:
 		sys.stderr.write(usage + "\n  missing or wrong: " + (", ".join("--" + m for m in miss) or "at least one flag") + "\n")
@@ -1031,6 +1112,9 @@ def item_reopen(kind, n, reason=None, note=None):
 	ev.update({k: v for k, v in (("reason", reason), ("note", note)) if v})
 	ledger_append([ev])
 	write_view(kind)
+	if kind == "t":
+		M.plugin_event("ledger_event", kind=kind, id=n, type="reopen", fields=json.dumps({"note": note or ""}),
+		               **_qt_paths(t_path(), "tasks_path"))
 	print(f"{kind.upper()}{n} reopened")
 
 
@@ -1321,18 +1405,19 @@ def t_find(n, opn):
 
 def t_add(task, title, source="user", added=None, category=None, batch=None):
 	"""category, batch (10.2.0): optional ledger fields (ledger mode)."""
+	project = _project_arg(None)
 	head, opn, done = t_load()
 	d = added or time.strftime("%Y-%m-%d")
 	if ledger_mode():
-		ev = {"kind": "t", "id": None, "event": "add", "title": title, "added": d, "source": source, "text": task}
+		ev = {"kind": "t", "id": None, "event": "add", "title": title, "added": d, "source": source, "project": project, "text": task}
 		ev.update({k: v for k, v in (("category", category), ("batch", batch)) if v})
 		n = ledger_append([ev], new_kind="t")
 	else:
 		n = max([t_num(e) for e in opn + done] + [0]) + 1
-		opn.append(_t_block(n, title, d, source, task))
+		opn.append(_with_project(_t_block(n, title, d, source, task), project))
 	t_save(head, opn, done)
 	print(f"added T{n}: {title}")
-	M.plugin_event("t_add", id=n, title=title, source=source, added=d, text=task, **_qt_paths(t_path(), "tasks_path"))
+	M.plugin_event("t_add", id=n, title=title, source=source, added=d, project=project, text=task, **_qt_paths(t_path(), "tasks_path"))
 	return n
 
 

@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -128,6 +129,39 @@ class TestProviderDetection(unittest.TestCase):
 
 
 class TestMultiProtocolHooks(unittest.TestCase):
+	def test_codex_native_events(self):
+		with open(os.path.join(KIT_DIR, "templates", "hooks.codex.example.json")) as f:
+			template = json.load(f)
+		with open(os.path.join(PROJECT_DIR, "settings.hooks.codex.example.json")) as f:
+			self.assertEqual(template, json.load(f))
+		for tool in ("Bash", "apply_patch", "spawn_agent"):
+			self.assertEqual(sum(bool(re.search(group["matcher"], tool)) for group in template["hooks"]["PreToolUse"]), 1)
+		event = {"turn_id": "turn", "session_id": "session", "hook_event_name": "PreToolUse",
+		         "tool_name": "spawn_agent", "tool_input": {"message": "Do work", "task_name": "demo"}}
+		self.assertEqual(_run_hook(["agent-brief-hook.py"], event).returncode, 2)
+		event["tool_input"]["message"] = "Read docs/hard-rules.md first. Status file: docs/agent-status/demo.md"
+		self.assertEqual(_run_hook(["agent-brief-hook.py"], event).returncode, 0)
+		with tempfile.TemporaryDirectory() as state:
+			event.update(hook_event_name="PostToolUse", tool_response={"agent_id": "codex-example"})
+			r = _run_hook(["master.py", "agent-hook"], event, {"SESSION_MASTER_DIR": state, "MASTER_NO_CAFFEINE": "1"})
+			self.assertEqual(r.returncode, 0, r.stderr)
+			with open(os.path.join(state, "procs.json")) as f:
+				self.assertEqual(json.load(f)[0]["agent_id"], "codex-example")
+
+	def test_codex_patch_checks_all_paths(self):
+		with tempfile.TemporaryDirectory() as state:
+			with open(os.path.join(state, "file-locks.json"), "w") as f:
+				json.dump({"locked file": {"session_id": "other", "owner": "test"}}, f)
+			event = {"hook_event_name": "PreToolUse", "turn_id": "turn", "session_id": "session",
+			         "cwd": PROJECT_DIR, "tool_name": "apply_patch"}
+			for header in ("Add File", "Delete File", "Update File", "Move to"):
+				event["tool_input"] = {"command": "*** Begin Patch\n*** Update File: first\n*** " + header + ": locked file\n*** End Patch"}
+				r = _run_hook(["codex-patch-hook.py"], event, {"SESSION_MASTER_DIR": state})
+				self.assertEqual(r.returncode, 2, r.stderr)
+				self.assertIn("locked file", r.stderr)
+			event["tool_input"] = {"command": "*** Begin Patch\n*** Add File: first\n+*** Delete File: locked file\n*** End Patch"}
+			self.assertEqual(_run_hook(["codex-patch-hook.py"], event, {"SESSION_MASTER_DIR": state}).returncode, 0)
+
 	def test_agent_brief_hook_claude(self):
 		bad = _run_hook(["agent-brief-hook.py"], {"tool_name": "Agent", "tool_input": {"subagent_type": "general-purpose", "prompt": "Do work"}})
 		self.assertEqual(bad.returncode, 2)

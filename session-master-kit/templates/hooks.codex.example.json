@@ -2,7 +2,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "apply_patch|write_file|shell|local_shell|exec_command",
+        "matcher": "^(Bash|write_file|shell|local_shell|exec_command)$",
         "hooks": [
           {
             "type": "command",
@@ -17,7 +17,17 @@
         ]
       },
       {
-        "matcher": "spawn_agent",
+        "matcher": "^apply_patch$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"${CODEX_PROJECT_DIR:-$(git rev-parse --show-toplevel)}/session-master-kit/codex-patch-hook.py\"",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "^spawn_agent$",
         "hooks": [
           {
             "type": "command",
@@ -29,7 +39,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "spawn_agent",
+        "matcher": "^spawn_agent$",
         "hooks": [
           {
             "type": "command",

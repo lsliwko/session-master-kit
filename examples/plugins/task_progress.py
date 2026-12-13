@@ -357,6 +357,7 @@ def upsert_task_progress(
 	actor="master",
 	note=None,
 	is_registration=False,
+	reopened=False,
 	now=None,
 ):
 	now = time.time() if now is None else float(now)
@@ -407,7 +408,12 @@ def upsert_task_progress(
 	else:
 		new_init_est = prev_init_est
 
-	if new_state == "done":
+	# A fresh attempt keeps the estimate and history but starts a new clock.
+	if reopened:
+		acc = 0.0
+		progress_is_explicit = False
+		new_pct = 0
+	elif new_state == "done":
 		new_pct = 100
 	elif progress_pct is not None:
 		new_pct = max(0, min(100, int(progress_pct)))
@@ -877,6 +883,10 @@ def register(api):
 			note=_truncate_note(payload.get("text") or "", 160),
 		)
 
+	def on_ledger_event(payload):
+		if payload.get("kind") == "t" and payload.get("type") == "reopen":
+			upsert_task_progress(_db(), payload["id"], state="idle", reopened=True, note="Reopened")
+
 	def on_agent_add(payload):
 		tasks = payload.get("tasks") or []
 		agent = payload.get("agent") or "agent"
@@ -950,6 +960,7 @@ def register(api):
 	api.on("t_add", on_t_add)
 	api.on("t_status", on_t_status)
 	api.on("t_done", on_t_done)
+	api.on("ledger_event", on_ledger_event)
 	api.on("agent_add", on_agent_add)
 	api.on_status(status_summary)
 	api.brief_pitfalls(brief_pitfall)

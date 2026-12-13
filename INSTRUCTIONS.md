@@ -344,7 +344,17 @@ MINOR, backward compatible:
 
 ### Dashboard preferences and progress
 
+In the live dashboard, **Edit** changes the title and description of an open task before its first start. The server checks ledger history and any progress records again when you save. Edits append a new event and preserve the original request.
+
+Select a task to see up to three recent progress notes or its completion summary. **Reset** under **Recently Completed** reopens the same task ID and keeps its result in history. These controls use the JSONL ledger. Update the project-owned progress plugin from `examples/plugins/task_progress.py` for a fresh elapsed clock and automatic percentage estimates after reopening.
+
+**Context Window** shows each active agent's recorded model and effort when available. The dashboard omits missing values and does not infer effort from routing preferences.
+
 Use the two range selectors independently. The upper chart starts at 24 hours and the lower at a week. Provider and series choices apply to both charts. Range cookies survive reloads. Window and panel positions use per-tab storage keyed by checkout. Reset layout clears the saved offsets and chart choices.
+
+**Task projects.** New tasks default to the checkout folder name. In **+ Add Task**, type a target project or choose an existing name. The **Open Tasks** filter shows all projects, one project, or unassigned older tasks. The selection survives refresh in the same browser tab. Display limits apply after filtering. Recently completed tasks stay visible across projects.
+
+For CLI creation, set `MASTER_TASK_PROJECT` for the `t-add` or `t-reg` command. In ledger mode, `master.py t-set 42 --project "Session Master Kit"` assigns or corrects the label without rewriting history. Check `t-list --full` or `t-history 42`. A project is a label in the current ledger. It does not switch directories or combine other ledgers.
 
 With `examples/plugins/task_progress.py` installed, a percentage reported with `t-est --pct` wins, including zero. Otherwise progress uses active elapsed time divided by the estimate and stops at 99% until completion. Idle and blocked states pause a running estimate. A missing estimate or start leaves progress unestimated. Old databases cannot distinguish a legacy zero report from a default zero.
 
@@ -359,6 +369,7 @@ MINOR, backward compatible:
 MINOR, backward compatible: existing Claude Code state, hooks, transcripts, and configs work unchanged.
 - **Provider module (`session-master-kit/providers.py`).** Stdlib-only adapter auto-detecting `claude` / `claude-code`, `agy` / `gemini` / `antigravity` (including `--add-dir=<repo>`), and `codex` / `@openai/codex`. Supports neutral env aliases (`$SESSION_MASTER_PROJECT_DIR`, `$SESSION_MASTER_DIR`, `$SESSION_MASTER_PID`, `$SESSION_MASTER_PROVIDER`) alongside `$CLAUDE_*`, `$GEMINI_*`, and `$CODEX_*`.
 - **Hook protocols.** All kit hooks auto-detect Antigravity camelCase protojson (`.agents/hooks.json`), Gemini CLI (`.gemini/settings.json`), Codex/GPT (`.codex/hooks.json`), and Claude Code (`.claude/settings.json`). Provider examples ship in `session-master-kit/templates/` (`hooks.antigravity.example.json`, `hooks.gemini-cli.example.json`, `hooks.codex.example.json`, and `hooks.claude.example.json`).
+- **Codex tool hooks.** The two Codex examples match the same [native events](https://learn.chatgpt.com/docs/hooks). Shell checks match `Bash`. The patch handler checks each edited path and both sides of a move. Agent checks and registration read `spawn_agent` messages. Merge the example once in a trusted project and review changed commands with `/hooks`. Installing the kit leaves hook trust to the user.
 - **Transcript stats & context hooks.** `session-stats.py` (`--provider claude|gemini|gpt|all`), `main-context-hook.py`, `context-cap-hook.py`, and `master.py stop-hook` read Claude JSONL, Antigravity `transcript.jsonl`, Gemini CLI session JSON, and Codex/GPT JSONL transcripts.
 - **Model tiering.** Configure `model_tiers` in `session-master.json` to map `top` / `mid` / `light` / `deep` per provider (explicit model names pass through unchanged).
 

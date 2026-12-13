@@ -242,6 +242,7 @@ def analyse(path, kind, provider=None):
 	seen_ids, usage = set(), Counter()
 	peak = last = first = 0
 	model = ""
+	effort = ""
 	timing = _SessionTiming()
 	tools = {}  # tool_use id -> (name, summary, request index, t_use)
 	per_tool = defaultdict(lambda: [0, 0, 0, 0])  # calls, result chars, cost weight, seconds (10.2.0: tool_use -> tool_result)
@@ -275,6 +276,7 @@ def analyse(path, kind, provider=None):
 				peak, last = max(peak, ctx), ctx
 				first = first or ctx
 				model = ev.get("model") or model
+				effort = ev.get("effort") or ev.get("reasoning_effort") or ""
 				for cname, cargs in ev.get("tool_uses") or []:
 					if cname == "Read":
 						reads[_read_key(cargs)] += 1
@@ -321,6 +323,7 @@ def analyse(path, kind, provider=None):
 					peak, last = max(peak, ctx), ctx
 					first = first or ctx
 					model = m.get("model") or model
+					effort = m.get("effort") or m.get("reasoning_effort") or ""
 				for c in m.get("content") or []:
 					if isinstance(c, dict) and c.get("type") == "tool_use":
 						tools[c.get("id")] = (c.get("name"), short(c.get("input"), c.get("name")), req_index, _ts(ts))
@@ -359,6 +362,7 @@ def analyse(path, kind, provider=None):
 		rel = path
 	return {
 		"file": rel, "provider": prov, "kind": kind, "model": model, **timing.summary(),
+		**({"effort": effort} if isinstance(effort, str) and effort else {}),
 		"requests": req_index, "input": usage["input_tokens"], "cache_read": usage["cache_read_input_tokens"],
 		"cache_creation": usage["cache_creation_input_tokens"], "output": usage["output_tokens"], "total_in": total_in,
 		"peak_context": peak, "last_context": last, "base_context": first, "brief_chars": brief_chars,

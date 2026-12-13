@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Offline checks for dashboard search and session metrics. Uses temporary indexes."""
+import html
 import importlib.util
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -24,12 +26,146 @@ dashboard = load("dashboard")
 sessions = load("session-stats")
 
 
+class TaskProjects(unittest.TestCase):
+    def test_task_cards(self):
+        tasks = ["### T1 | Old\n- Task: Legacy", '### T2 | New\n- Project: Kit & "Tools"']
+        with patch.object(dashboard.M, "t_load", return_value=("", tasks, tasks)), \
+             patch.object(dashboard, "_load_task_progress_db", return_value=({}, {})), \
+             patch.object(dashboard, "_load_task_priority_overrides", return_value={}), \
+             patch.object(dashboard, "_load_task_model_overrides", return_value={}), \
+             patch.object(dashboard.M._submod("ledger"), "ledger_events", return_value=[]):
+            _, rows = dashboard._collect_tasks_detail()
+            done = dashboard._collect_recent_done_tasks()
+        self.assertEqual([row["project"] for row in rows], ["", 'Kit & "Tools"'])
+        self.assertEqual(done[0]["project"], rows[1]["project"])
+        cards = dashboard._render_task_cards(rows, [], html.escape)
+        self.assertIn("Unassigned", cards)
+        self.assertIn("data-project='Kit &amp; &quot;Tools&quot;'", cards)
+
+    def test_dashboard_submission(self):
+        for estimate in ("", "5m"):
+            with self.subTest(estimate=estimate), patch.object(dashboard, "TP", object()), \
+                 patch.object(dashboard, "_master_env", return_value=({}, {})), \
+                 patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "added T1", "")) as run:
+                ok, _ = dashboard._add_task("Title", project="Kit Tools", est=estimate)
+                self.assertTrue(ok)
+                command = run.call_args_list[0]
+                self.assertIn("t-reg" if estimate else "t-add", command.args[0])
+                self.assertEqual(command.kwargs["env"]["MASTER_TASK_PROJECT"], "Kit Tools")
+                self.assertIn("project=Kit Tools", run.call_args.args[0][-1])
+        for bad in (" ", "one\ntwo", "X" * 121, ["label"]):
+            self.assertFalse(dashboard._add_task("Title", project=bad)[0])
+
+
+class TaskControls(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.kit = self.root / "session-master-kit"
+        shutil.copytree(KIT, self.kit, ignore=shutil.ignore_patterns(".state", "plugins", "briefs", "__pycache__"))
+        (self.kit / "plugins").mkdir()
+        shutil.copy(KIT.parent / "examples/plugins/task_progress.py", self.kit / "plugins")
+        self.state = self.root / "state"
+        self.ledger = self.root / "docs/ledger.jsonl"
+        env = patch.dict(os.environ, SESSION_MASTER_PROJECT_DIR=str(self.root), SESSION_MASTER_DIR=str(self.state),
+                         SESSION_MASTER_PID=str(os.getpid()), MASTER_NO_STATS="1", MASTER_NO_CAFFEINE="1",
+                         MASTER_LEDGER_FILE=str(self.ledger), MASTER_TASKS_FILE=str(self.root / "docs/open-tasks.md"),
+                         MASTER_QUESTIONS_FILE=str(self.root / "docs/open-questions.md"), CLAUDE_RAG_DIR=str(self.root / "rag"))
+        env.start()
+        self.addCleanup(env.stop)
+        with patch.dict(globals(), KIT=self.kit):
+            self.d = load("dashboard")
+        self.cli("t-add", "--title", "Before", "Initial text")
+
+    def cli(self, *args):
+        return subprocess.run([sys.executable, "-I", str(self.kit / "master.py"), *args], cwd=self.root,
+                              check=True, capture_output=True, text=True, timeout=20)
+
+    def test_edit_idle_only(self):
+        d = self.d
+        task = d._lookup_open_task(1)[0]
+        self.assertTrue(task["editable"])
+        self.assertIn("data-edit-task='1'", d._render_task_cards([task], [], html.escape, closable=True))
+        self.assertFalse(d._edit_task(1, " ", "test")[0])
+        self.assertFalse(d._edit_task(999, "bad", "test")[0])
+        before = self.ledger.read_bytes()
+        ok, msg = d._edit_task(1, "Revised", "New text\n- Status: injected")
+        self.assertTrue(ok, msg)
+        self.assertTrue(self.ledger.read_bytes().startswith(before))
+        task = d._lookup_open_task(1)[0]
+        self.assertEqual((task["title"], task["task"]), ("Revised", "New text\n- Status: injected"))
+        self.assertTrue(task["ledger_status"].startswith("open"))
+        self.cli("t-status", "1", "doing: work")
+        self.assertFalse(d._edit_task(1, "bad", "text")[0])
+        self.cli("t-done", "1", "finished")
+        self.assertFalse(d._edit_task(1, "bad", "text")[0])
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.cli("t-set", "1", "--title", "bad")
+
+    def test_prior_progress_blocks_edit(self):
+        self.cli("t-est", "1", "--state", "in_progress")
+        self.cli("t-est", "1", "--state", "idle")
+        self.assertFalse(self.d._edit_task(1, "bad", "text")[0])
+
+    def test_multiline_edit(self):
+        self.cli("t-add", "--title", "Multiline", "First\nSecond")
+        self.assertEqual(self.d._lookup_open_task(2)[0]["task"], "First\nSecond")
+        self.assertTrue(self.d._edit_task(2, "New title", "First\n\nThird")[0])
+        self.assertEqual(self.d._lookup_open_task(2)[0]["task"], "First\n\nThird")
+
+    def test_reset_preserves_history(self):
+        d = self.d
+        self.assertFalse(d._reset_task(1)[0])
+        self.assertFalse(d._reset_task("T0")[0])
+        self.cli("t-status", "1", "doing: work")
+        self.cli("t-est", "1", "--pct", "90", "--est", "2m")
+        self.cli("t-done", "1", "Original result")
+        before = self.ledger.read_bytes()
+        done = d._collect_recent_done_tasks()
+        self.assertEqual(done[0]["excerpt"], "Original result")
+        self.assertIn("data-reset-task='1'", d._render_task_cards(done, [], html.escape, resettable=True))
+        self.assertNotIn("data-reset-task", d._render_task_cards(done, [], html.escape))
+        ok, msg = d._reset_task("T1")
+        self.assertTrue(ok, msg)
+        self.assertTrue(self.ledger.read_bytes().startswith(before))
+        self.assertEqual(json.loads(self.ledger.read_text().splitlines()[-1])["event"], "reopen")
+        self.assertFalse(d._reset_task(1)[0])
+        self.assertEqual(d._collect_recent_done_tasks(), [])
+        task = d._lookup_open_task(1)[0]
+        self.assertTrue(task["ledger_status"].startswith("open"))
+        self.assertFalse(task["editable"])
+        self.assertEqual((task["state"], task["elapsed_seconds"], task["progress_pct"]), ("idle", 0, 0))
+        self.assertEqual(task["progress_source"], "idle")
+        self.assertEqual(task["est_seconds"], 120)
+        self.assertEqual([row["state"] for row in task["history"][:2]], ["idle", "done"])
+
+    def test_task_excerpts(self):
+        d = self.d
+        self.assertEqual(d._task_excerpt({"state": "in_progress", "log": "/private/log"}), "")
+        self.assertEqual(d._task_excerpt({"state": "idle", "note": "queued"}), "")
+        self.assertEqual(d._task_excerpt({}, "a" * 900), "a" * 600)
+        for text in ("first", "second", "third", "last </script>"):
+            self.cli("t-est", "1", "--state", "in_progress", "--note", text)
+        task = d._lookup_open_task(1)[0]
+        self.assertEqual(task["excerpt"], "second\nthird\nlast </script>")
+        self.assertNotIn("</script>", d._safe_json_for_script(task))
+
+
 class Metrics(unittest.TestCase):
     def analyse(self, events):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "test.jsonl"
             path.write_text("".join(json.dumps(row) + "\n" for row in events))
             return sessions.analyse(str(path), "session")
+
+    def test_observed_effort(self):
+        turn = {"type": "turn_context", "payload": {"model": "gpt-6-mini", "effort": "high"}}
+        usage = {"type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 8}}}}
+        events = [{"type": "session_meta"}, turn, usage]
+        row = self.analyse(events)
+        self.assertEqual((row["model"], row["effort"]), ("gpt-6-mini", "high"))
+        self.assertNotIn("effort", self.analyse(events + [{"type": "turn_context", "payload": {}}, usage]))
 
     def test_codex_turns(self):
         events = [{"timestamp": "2026-12-12T10:00:00+01:00", "type": "session_meta"}]

@@ -94,57 +94,46 @@ _DEFAULT_ACTIVITY_NAMES = (
 _DEFAULT_PROVIDER_RULES = {
 	"claude": {
 		"complexity": "very_high",
-		"activities": ["editing", "reading code", "compile/test runs"],
 		"instructions": "Deep refactoring, architecture changes, complex debugging, and careful code edits.",
 	},
 	"gemini": {
-		"complexity": "high",
-		"activities": ["reading docs", "searching", "image work", "web"],
+		"complexity": "very_high",
 		"instructions": "Large-context codebase/doc research, visual/image work, web lookups, and synthesis.",
 	},
 	"gpt": {
 		"complexity": "high",
-		"activities": ["editing", "compile/test runs", "reading code"],
 		"instructions": "Focused backend coding, algorithm & unit test implementation, build fixes, and code review.",
 	},
 	"ollama": {
 		"complexity": "very_low",
-		"activities": ["searching", "reading docs", "reading code", "shell other"],
 		"instructions": "Zero-cost local model ($0) for boilerplate, quick code/doc lookups, summaries, and offline checks.",
 	},
 	"cursor": {
 		"complexity": "medium",
-		"activities": ["editing", "reading code"],
 		"instructions": "Interactive multi-file code edits and scoped refactoring.",
 	},
 	"windsurf": {
 		"complexity": "medium",
-		"activities": ["editing", "reading code"],
 		"instructions": "Scoped code edits and codebase navigation.",
 	},
 	"cline": {
 		"complexity": "medium",
-		"activities": ["editing", "compile/test runs"],
 		"instructions": "Autonomous edit-and-test coding loops.",
 	},
 	"opencode": {
 		"complexity": "medium",
-		"activities": ["editing", "reading code", "compile/test runs"],
 		"instructions": "Terminal-first code editing and test execution.",
 	},
 	"aider": {
 		"complexity": "medium",
-		"activities": ["editing", "compile/test runs"],
 		"instructions": "Git-scoped code edits and test fixes.",
 	},
 	"copilot": {
 		"complexity": "medium",
-		"activities": ["editing", "searching", "reading docs"],
 		"instructions": "Quick code completions, repo search, and doc lookups.",
 	},
 	"kiro": {
 		"complexity": "medium",
-		"activities": ["editing", "reading docs", "compile/test runs"],
 		"instructions": "Spec-driven implementation and verification.",
 	},
 }
@@ -185,6 +174,23 @@ def _available_activities(extra=None):
 	return out
 
 
+def _observed_activities():
+	"""Settings updates need the same activity names as full dashboard refreshes."""
+	rows = M._jsonl(os.path.join(M.STATE, "session-stats.jsonl"))
+	return list(dict.fromkeys(name for row in rows for name in (row.get("activities") or {})))
+
+
+def _provider_activities(rules, observed=None):
+	if observed is None:
+		observed = _observed_activities()
+	custom = [name for rule in rules.values() for name in rule.get("activities", [])]
+	return _available_activities(extra=list(observed) + custom)
+
+
+def _default_provider_rules(activities):
+	return {pid: dict(rule, activities=list(activities)) for pid, rule in _DEFAULT_PROVIDER_RULES.items()}
+
+
 def _normalize_provider_rules(raw_rules):
 	"""Normalize {provider_id: {activities: [...], instructions: str}} dropping empty/unknown entries."""
 	if not isinstance(raw_rules, dict):
@@ -203,8 +209,6 @@ def _normalize_provider_rules(raw_rules):
 				if s and len(s) <= _MAX_ACTIVITY_NAME_LEN and s not in seen:
 					seen.add(s)
 					acts.append(s)
-				if len(acts) >= _MAX_RULE_ACTIVITIES:
-					break
 		instr = str(v.get("instructions") or "").strip()[:_MAX_INSTRUCTIONS_LEN]
 		complexity_raw = str(v.get("complexity") or "").strip().lower().replace("-", "_").replace(" ", "_")
 		complexity = complexity_raw if complexity_raw in _COMPLEXITY_LABELS else ""
@@ -246,10 +250,7 @@ def _read_general_settings(master_provider=None, extra_activities=None):
 		effective = saved_provs
 
 	delegation_instructions = str(raw.get("delegation_instructions") or "").strip()[:_MAX_INSTRUCTIONS_LEN]
-	rule_acts = []
-	for r in merged_rules.values():
-		rule_acts.extend(r.get("activities") or [])
-	activities_catalog = _available_activities(extra=list(extra_activities or []) + rule_acts)
+	activities_catalog = _provider_activities(merged_rules, extra_activities)
 
 	cross_provider_allowed = (len(effective) > 1) or (effective != [mp])
 	cfg_tiers = M.CONFIG.get("model_tiers") if isinstance(M.CONFIG.get("model_tiers"), dict) else {}
@@ -337,7 +338,7 @@ def _read_general_settings(master_provider=None, extra_activities=None):
 		"enabled_providers": effective,
 		"cross_provider_allowed": cross_provider_allowed,
 		"provider_rules": merged_rules,
-		"default_provider_rules": {k: {"activities": list(v["activities"]), "instructions": v["instructions"], "complexity": v["complexity"]} for k, v in _DEFAULT_PROVIDER_RULES.items()},
+		"default_provider_rules": _default_provider_rules(activities_catalog),
 		"complexity_levels": [{"id": key, "label": label} for key, label in _COMPLEXITY_LEVELS],
 		"delegation_instructions": delegation_instructions,
 		"activities_catalog": activities_catalog,
@@ -372,6 +373,11 @@ def _save_general_settings(
 		pass
 
 	doc = dict(existing)
+	cfg_gs = M.CONFIG.get("general_settings")
+	if isinstance(cfg_gs, dict):
+		for key in ("follow_master_only", "enabled_providers", "provider_rules"):
+			if key in cfg_gs:
+				doc.setdefault(key, cfg_gs[key])
 	if follow_master_only is True:
 		doc["follow_master_only"] = True
 		doc["enabled_providers"] = []
@@ -424,7 +430,7 @@ def _save_general_settings(
 						if s and s not in seen:
 							seen.add(s)
 							acts.append(s)
-					if len(acts) > _MAX_RULE_ACTIVITIES:
+					if len(acts) > _MAX_RULE_ACTIVITIES and not set(acts).issubset(_provider_activities(cur_rules)):
 						return False, {"error": f"too many activities (max {_MAX_RULE_ACTIVITIES})"}
 				else:
 					return False, {"error": f"provider_rules.{pid}.activities must be a list"}
@@ -461,6 +467,7 @@ def _save_general_settings(
 				cur_rules.pop(pid, None)
 		doc["provider_rules"] = cur_rules
 
+	observed = _observed_activities() if apply_default_rules else None
 	if apply_default_rules:
 		cur_rules = _normalize_provider_rules(doc.get("provider_rules"))
 		if isinstance(apply_default_rules, list):
@@ -470,14 +477,10 @@ def _save_general_settings(
 			eff = [mp] if (doc.get("follow_master_only") or not doc.get("enabled_providers")) else list(doc.get("enabled_providers") or [])
 			targets = [p for p in eff if p != mp] or list(eff)
 			overwrite = True
+		defaults = _default_provider_rules(_provider_activities(cur_rules, observed))
 		for pid in targets:
-			dflt = _DEFAULT_PROVIDER_RULES.get(pid)
-			if dflt and (overwrite or pid not in cur_rules):
-				cur_rules[pid] = {
-					"activities": list(dflt["activities"]),
-					"instructions": str(dflt["instructions"]),
-					"complexity": str(dflt["complexity"]),
-				}
+			if pid in defaults and (overwrite or pid not in cur_rules):
+				cur_rules[pid] = defaults[pid]
 		doc["provider_rules"] = cur_rules
 
 	if delegation_instructions is not None:
@@ -521,7 +524,7 @@ def _save_general_settings(
 	except OSError as ex:
 		return False, {"error": f"failed to write general settings: {ex}"}
 
-	gs = _read_general_settings(master_provider=mp)
+	gs = _read_general_settings(master_provider=mp, extra_activities=observed)
 	return True, {"ok": True, "general_settings": gs}
 
 
@@ -1177,6 +1180,26 @@ def _apply_task_usage(item, usage):
 	item["tokens_seconds"] = int(u.get("tokens_seconds") or 0)
 
 
+def _task_excerpt(item, result=None):
+	"""Short user-facing notes only. No log or transcript reads."""
+	if result is not None:
+		return str(result or item.get("note") or "").strip()[:600]
+	if item.get("state") not in ("in_progress", "review", "blocked"):
+		return ""
+	notes = []
+	for row in [item] + item.get("history", []):
+		if row.get("state") == "done":
+			break
+		note = str(row.get("note") or "").strip()
+		if note and note not in notes:
+			notes.append(note)
+		if len(notes) == 3:
+			break
+	if not notes and item.get("ledger_status"):
+		notes.append(item["ledger_status"])
+	return "\n".join(reversed(notes))[-600:]
+
+
 def _collect_tasks_detail(task_usage=None):
 	"""Merge open tasks from ledger/open-tasks.md with live progress, status, ETA, and history from task_progress.db."""
 	progress_by_id, history_by_id = _load_task_progress_db()
@@ -1189,6 +1212,7 @@ def _collect_tasks_detail(task_usage=None):
 	tasks_detail = []
 	try:
 		_, opn_t, _ = M.t_load()
+		editable = M._submod("ledger").editable_task_ids()
 		for block in sorted(opn_t, key=M.t_num):
 			first = block.splitlines()[0] if block else ""
 			open_tasks.append(first.replace("### ", "", 1))
@@ -1226,14 +1250,17 @@ def _collect_tasks_detail(task_usage=None):
 				}
 			item = dict(view)
 			item["id"] = tid
+			item["editable"] = tid in editable and view.get("state") == "idle"
 			item["title"] = title
 			item["ledger_status"] = ledger_status
 			item["task"] = fields.get("Task", "")
+			item["project"] = fields.get("Project", "")
 			item["added"] = fields.get("Added", "")
 			item["source"] = fields.get("Source", "")
 			item["ledger"] = fields.get("Ledger", "")
 			item["fields"] = [{"key": k, "value": fields[k]} for k in field_order]
 			item["history"] = history_by_id.get(tid, [])
+			item["excerpt"] = _task_excerpt(item)
 			_apply_task_usage(item, usage_by_id.get(tid))
 			ov_pm = model_overrides.get(str(tid)) or {}
 			item["override_provider"] = str(ov_pm.get("provider") or "")
@@ -1273,6 +1300,8 @@ def _collect_recent_done_tasks(limit=50, task_usage=None):
 				"updated_at": None, "updated_by": "ledger", "note": fields.get("Result", ""),
 			}
 			item = dict(view)
+			item["state"] = "done"
+			item["excerpt"] = _task_excerpt(item, done_events.get(str(tid), {}).get("text") or fields.get("Result", ""))
 			if fields.get("Result") and len(fields["Result"]) > len(item.get("note") or ""):
 				item["note"] = fields["Result"]
 			item["id"] = tid
@@ -1282,6 +1311,7 @@ def _collect_recent_done_tasks(limit=50, task_usage=None):
 			item["title"] = title
 			item["ledger_status"] = ledger_status
 			item["task"] = fields.get("Task", "")
+			item["project"] = fields.get("Project", "")
 			item["added"] = fields.get("Added", "")
 			item["source"] = fields.get("Source", "")
 			item["ledger"] = fields.get("Ledger", "")
@@ -1811,16 +1841,59 @@ def _render_token_chart_ranges(buckets_by_prov, e, chart_key, default_range, inc
 	return provider_select, select, "<div class='chart-range-group' data-chart-group='%s'>%s</div>" % (e(chart_key), "".join(views))
 
 
+def _active_agent_stats(agents, rows):
+	"""Attach at most one recording to each live registration. Historical rows still feed the charts."""
+	if not agents:
+		return {}
+	by_id = {e["agent_id"]: name for name, e in agents.items() if e.get("agent_id")}
+	latest = {}
+	for row in rows:
+		kind = row.get("kind") or ""
+		if (kind != "agent" and not kind.startswith("agent:")) or row.get("archived") or row.get("idle"):
+			continue
+		path = row.get("file") or ""
+		stem = os.path.splitext(os.path.basename(path))[0]
+		# Claude uses agent-ID.jsonl, Antigravity uses ID/transcript.jsonl.
+		aid = row.get("agent_id")
+		if not aid and stem.startswith("agent-"):
+			aid = stem[6:]
+		if not aid and stem == "transcript":
+			aid = os.path.basename(os.path.dirname(path))
+		name = by_id.get(aid) or kind.partition(":")[2].partition(":")[0] or stem
+		if name not in agents or (aid and agents[name].get("agent_id") not in (None, aid)):
+			continue
+		# Registry timestamps are local. Transcript start is UTC with minute precision.
+		added = agents[name].get("added")
+		start = _iso_to_utc_epoch(row.get("start")) or 0
+		if added and start:
+			try:
+				if start + 60 < time.mktime(time.strptime(added, "%Y-%m-%d %H:%M:%S")):
+					continue
+			except (ValueError, TypeError, OverflowError):
+				pass
+		if name not in latest or start >= latest[name][0]:
+			latest[name] = (start, row)
+	return {name: pair[1] for name, pair in latest.items()}
+
+
 def collect_snapshot():
 	"""Assemble live project snapshot from master.json, procs.json, ledger.jsonl, file-locks.json, and session-stats.jsonl."""
 	_maybe_refresh_stats()
 	lock = M.read_lock() or {}
 	master_state = M.owner_state(lock)
 	procs = []
+	active_agents = {}
 	for e in M.read_procs():
 		if e.get("archived"):
 			continue
 		st = M.agent_state(e) if e.get("kind") == "agent" else ("RUNNING" if M.proc_alive(e) else "DONE")
+		if e.get("kind") == "agent" and e.get("agent") and st == "RUNNING":
+			# A live owner PID can outlast a paused or idle worker.
+			state = str(e.get("state") or "running").upper()
+			if not e.get("idle") and state in ("RUNNING", "ACTIVE", "WORKING", "IN_PROGRESS") and not re.match(
+				r"^STATUS:\s*(IDLE|PAUSED|BLOCKED|WAITING|STOPPED|CANCELLED|ARCHIVED|DONE|FAILED|PARTIAL)\b", M.status_last(e.get("status")), re.I
+			):
+				active_agents[e["agent"]] = e
 		procs.append({
 			"kind": e.get("kind", "proc"),
 			"name": e.get("agent") or str(e.get("pid") or ""),
@@ -1885,29 +1958,20 @@ def collect_snapshot():
 		p_cfg = bp_cfg.get(prov_name) if isinstance(bp_cfg.get(prov_name), dict) else {}
 		return int(p_cfg.get("tokens") or base_cap)
 
-	# Build per-subagent context window entries from session-stats.jsonl + active procs
-	proc_agents = {p["name"]: p for p in procs if p.get("kind") == "agent" and p.get("name")}
-	subagents_by_key = {}
-	for r in stats_rows:
-		kind = r.get("kind") or "session"
-		if kind == "session":
-			continue
-		prov = r.get("provider") or "claude"
+	agent_stats = _active_agent_stats(active_agents, stats_rows)
+	subagent_contexts = []
+	for name in active_agents:
+		r = agent_stats.get(name, {})
+		prov = r.get("provider") or latest_prov or lock.get("provider") or "claude"
 		cap = _subagent_cap(prov)
 		last_c = int(r.get("last_context") or r.get("peak_context") or 0)
 		peak_c = int(r.get("peak_context") or last_c)
-		raw_name = kind[6:] if kind.startswith("agent:") else kind
-		raw_name = raw_name.strip(":") or os.path.splitext(os.path.basename(r.get("file") or "agent"))[0]
-		key = r.get("file") or f"{raw_name}:{r.get('start') or ''}"
-		matched_state = "RECORDED"
-		for pname, pinfo in proc_agents.items():
-			if pname == raw_name or pname in (r.get("file") or "") or pname in raw_name:
-				matched_state = pinfo.get("state") or "RUNNING"
-				break
-		subagents_by_key[key] = {
-			"name": raw_name[:48],
+		subagent_contexts.append({
+			"name": name[:48],
 			"provider": prov,
-			"model": r.get("model") or "",
+			# Only show observed settings. Brief defaults may differ from the actual run.
+			"model": "" if r.get("model") in ("?", "gpt", "unknown") else r.get("model") or "",
+			"effort": r.get("effort") or r.get("reasoning_effort") or "",
 			"last_tokens": last_c,
 			"peak_tokens": peak_c,
 			"soft": int(cap * 0.75),
@@ -1915,38 +1979,9 @@ def collect_snapshot():
 			"pct": min(100, int(last_c * 100 / max(cap, 1))),
 			"requests": int(r.get("requests") or 0),
 			**_recorded_session_timing(r),
-			"state": matched_state,
-		}
-
-	# Also surface any live RUNNING registered subagents whose transcripts aren't recorded yet
-	recorded_names = {s["name"] for s in subagents_by_key.values()}
-	for pname, pinfo in proc_agents.items():
-		if pinfo.get("state") == "RUNNING" and not any(pname in rn or rn in pname for rn in recorded_names):
-			prov = latest_prov or (lock.get("provider") or "claude")
-			cap = _subagent_cap(prov)
-			subagents_by_key["proc:" + pname] = {
-				"name": pname[:48],
-				"provider": prov,
-				"model": "",
-				"last_tokens": 0,
-				"peak_tokens": 0,
-				"soft": int(cap * 0.75),
-				"cap": cap,
-				"pct": 0,
-				"requests": 0,
-				**_recorded_session_timing({}),
-				"state": "RUNNING",
-			}
-
-	subagent_contexts = sorted(
-		subagents_by_key.values(),
-		key=lambda s: (0 if s["state"] == "RUNNING" else 1, s["start"] or "", s["last_tokens"]),
-		reverse=False,
-	)
-	# Running first, then newest start descending
-	running_sub = [s for s in subagent_contexts if s["state"] == "RUNNING"]
-	other_sub = sorted([s for s in subagent_contexts if s["state"] != "RUNNING"], key=lambda s: (s["start"] or "", s["last_tokens"]), reverse=True)
-	subagent_contexts = (running_sub + other_sub)[:50]
+			"state": "RUNNING",
+		})
+	subagent_contexts = subagent_contexts[:50]
 
 	file_locks = M.read_file_locks(prune=True) if hasattr(M, "read_file_locks") else {}
 	inbox_posts, inbox_cur = M.read_inbox() if hasattr(M, "read_inbox") else ([], 0)
@@ -1957,7 +1992,7 @@ def collect_snapshot():
 	hourly_all = token_usage_30d_all[-24:]
 	hourly_by_prov = {prov: buckets[-24:] for prov, buckets in token_usage_30d_by_prov.items()}
 	master_prov = lock.get("provider") or latest_prov or ""
-	observed_acts = [k for k, _ in sorted(by_activity.items(), key=lambda kv: -kv[1])[:30]]
+	observed_acts = [k for k, _ in sorted(by_activity.items(), key=lambda kv: -kv[1])]
 	general_settings = _read_general_settings(master_provider=master_prov, extra_activities=observed_acts)
 	sqlite_stats = _collect_sqlite_stats()
 	return {
@@ -2082,7 +2117,7 @@ def _active_time(row):
 	return _fmt_dur(row.get("active_s")) + suffix
 
 
-def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False):
+def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False, resettable=False):
 	if not tasks_detail:
 		if not fallback_open_tasks:
 			return "<p class='muted'>No open tasks</p>"
@@ -2125,7 +2160,8 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False):
 
 		pct_text = "—" if progress_source == "none" and not pct else f"{pct}%"
 		progress_meta = f" <span class='muted'>({progress_label})</span>" if progress_label else ""
-		meta_parts = [f"<b id='task-progress-label-{e(str(tid))}'>{pct_text}</b>{progress_meta}", f"Est {est_txt}"]
+		project = t.get("project") or ""
+		meta_parts = [e(project or "Unassigned"), f"<b id='task-progress-label-{e(str(tid))}'>{pct_text}</b>{progress_meta}", f"Est {est_txt}"]
 		if state == "idle":
 			meta_parts.append("Not started")
 		elif state == "done":
@@ -2224,8 +2260,12 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False):
 				f"<button type='button' class='item-close-btn' data-close-kind='task' data-close-id='{e(str(tid))}' "
 				f"title='Close task T{e(str(tid))}' aria-label='Close task T{e(str(tid))}'>Close</button>"
 			)
+			if t.get("editable"):
+				action_btns_html += f"<button type='button' class='item-prio-btn' data-edit-task='{e(str(tid))}' aria-label='Edit task T{e(str(tid))}'>Edit</button>"
+		elif resettable and state == "done":
+			action_btns_html = f"<button type='button' class='item-prio-btn' data-reset-task='{e(str(tid))}' aria-label='Reset task T{e(str(tid))}' title='Reopen this task'>Reset</button>"
 		items.append(
-			f"<div class='task-item clickable' role='button' tabindex='0' data-kind='task' data-id='{e(str(tid))}' title='Click for task details'>"
+			f"<div class='task-item clickable' role='button' tabindex='0' data-kind='task' data-project='{e(project)}' data-id='{e(str(tid))}' title='Click for task details'>"
 			f"<div class='task-head'><span class='task-title'><b>T{e(str(tid))}</b> · {e(title)}</span>"
 			f"<span class='pill-group'>{override_pill_html}{model_pill_html}{quality_pill}{complexity_pill}<span class='pill imp-{e(imp)}'>{e(imp_label)}</span><span class='pill pill-{e(state)}'>{e(state_label)}</span>{action_btns_html}</span></div>"
 			f"<div class='meter'><div id='task-progress-bar-{e(str(tid))}' class='{bar_cls}' style='width:{bar_w}%'></div></div>"
@@ -2376,6 +2416,8 @@ def render_html(snap, auto_refresh=True, server_id=None):
 			sc_started = e(sc.get("start") or "—")
 			sc_span = e(_fmt_dur(sc.get("duration_s")))
 			sc_meta = " · ".join(x for x in (sc.get("provider"), sc.get("model")) if x)
+			if sc.get("effort"):
+				sc_meta += f" · effort {sc['effort']}"
 			peak_note = f" (peak {_fmt_k(sc_peak)})" if sc_peak > sc_last else ""
 			sc_meta_html = f' <span class="muted">{e(sc_meta)}</span>' if sc_meta else ""
 			sub_rows.append(
@@ -2390,14 +2432,17 @@ def render_html(snap, auto_refresh=True, server_id=None):
 			)
 		subctx_html = f"<div class='subctx-wrap'><div class='subctx-title muted'>Subagents ({len(sub_ctxs)})</div>{''.join(sub_rows)}</div>"
 	else:
-		subctx_html = "<div class='subctx-wrap muted' style='font-size:11px'>Subagents: none active or recorded yet</div>"
+		subctx_html = "<div class='subctx-wrap muted' style='font-size:11px'>No running subagents</div>"
 
+	task_projects = {t.get("project") or "" for t in snap.get("tasks_detail") or []}
+	project_options = "".join(f'<option value="p:{e(name)}">{e(name or "Unassigned")}</option>'
+	                          for name in sorted(task_projects, key=str.casefold))
 	task_html = f"<div class='tasks-open-list'>{_render_task_cards(snap.get('tasks_detail') or [], snap['open_tasks'], e, closable=bool(auto_refresh))}</div>"
 	chart_provider_select_html, chart_upper_range_select_html, chart_upper_html = _render_token_chart_ranges(snap.get("token_usage_30d_by_provider") or {}, e, "upper", "24h", include_provider_select=True)
 	_, chart_lower_range_select_html, chart_lower_html = _render_token_chart_ranges(snap.get("token_usage_30d_by_provider") or {}, e, "lower", "weekly")
 	recent_done = snap.get("recent_done_tasks") or []
 	if recent_done:
-		done_cards = _render_task_cards(recent_done, [], e, closable=False)
+		done_cards = _render_task_cards(recent_done, [], e, resettable=bool(auto_refresh))
 		open_attr = " open" if not snap["open_tasks"] else ""
 		task_html += (
 			f"<details class='tasks-recent-details' data-details-id='tasks-recent'{open_attr} style='margin-top:12px'>"
@@ -2969,7 +3014,10 @@ def render_html(snap, auto_refresh=True, server_id=None):
   </div>
   <div class="card card-wide" data-panel-id="tasks" draggable="true">
     <div class="chart-head">
-      <h2 style="margin:0">Open Tasks ({len(snap['open_tasks'])}) <span class="muted" style="font-weight:400;text-transform:none">(click for details)</span></h2>
+      <h2 style="margin:0">Open Tasks (<span id="smk-open-count">{len(snap['open_tasks'])}</span>) <span class="muted" style="font-weight:400;text-transform:none">(click for details)</span></h2>
+      <select id="smk-task-project" class="chart-select" aria-label="Filter open tasks by project" style="max-width:45%">
+        <option value="">All projects</option>{project_options}
+      </select>
       {add_task_btn_html}
     </div>
     <div class="card-body">
@@ -3169,6 +3217,9 @@ def render_html(snap, auto_refresh=True, server_id=None):
     subEl.textContent = 'Ledger status: ' + (t.ledger_status || 'open') + (t.updated_by ? ' · last updated by ' + t.updated_by : '');
 
     let html = '<div class="meter"><div id="task-detail-progress-bar" class="' + barCls + '" style="width:' + pct + '%"></div></div>';
+    if (t.excerpt) {{
+      html += '<div class="detail-section task-excerpt"><div class="detail-label">' + (state === 'done' ? 'Completion summary' : 'Recent progress') + '</div><div class="detail-body">' + esc(t.excerpt) + '</div></div>';
+    }}
     html += '<div class="kv-grid" style="margin-top:8px">';
     html += '<div class="kv-k">Importance</div><div><span class="pill imp-' + esc(imp) + '">' + esc(imp.toUpperCase()) + '</span></div>';
     html += '<div class="kv-k">Progress</div><div><b id="task-detail-progress-value">' + (progressSourceLabel === 'none' && !pct ? '—' : pct + '%') + '</b> <span class="muted">(' + esc(progressSourceLabel) + ')</span></div>';
@@ -3488,7 +3539,7 @@ def render_html(snap, auto_refresh=True, server_id=None):
     }});
   }});
 
-  function openAddTaskModal() {{
+  function openAddTaskModal(editTask) {{
     if (!data.auto_refresh) return;
     if (typeof closePanelSettings === 'function' && settingsPanelOpen) closePanelSettings();
     if (typeof setPanelsMenuOpen === 'function' && panelsMenuOpen) setPanelsMenuOpen(false);
@@ -3503,6 +3554,11 @@ def render_html(snap, auto_refresh=True, server_id=None):
     html += '<div class="t-field"><label for="smk-t-title">Task Title *</label><input id="smk-t-title" name="t_title" type="text" class="t-input" maxlength="200" required placeholder="Short imperative title (e.g. Add OAuth token refresh)"></div>';
     html += '<div class="t-field"><label for="smk-t-desc">Description / Context for Master</label><textarea id="smk-t-desc" name="t_desc" class="q-textarea" maxlength="4000" placeholder="Goals, constraints, files, or open questions for the master session to process &amp; decide..."></textarea></div>';
     html += '<div class="t-grid">';
+    const selectedProject = projectFilter.value.slice(2) || data.project;
+    const projects = new Set([data.project, ...data.tasks.map(t => t.project).filter(Boolean)]);
+    html += '<div class="t-field"><label for="smk-t-project">Target project</label><input id="smk-t-project" class="t-input" list="smk-projects" maxlength="120" required value="' + esc(selectedProject) + '"><datalist id="smk-projects">';
+    projects.forEach(name => {{ html += '<option value="' + esc(name) + '"></option>'; }});
+    html += '</datalist></div>';
     html += '<div class="t-field"><label for="smk-t-imp">Priority</label><select id="smk-t-imp" name="t_importance" class="t-select"><option value="critical">Critical</option><option value="high">High</option><option value="medium" selected>Medium</option><option value="low">Low</option></select></div>';
     html += '<div class="t-field"><label for="smk-t-cat">Category (optional)</label><select id="smk-t-cat" name="t_category" class="t-select"><option value="">(master decides)</option>';
     (data.task_categories || []).forEach(function(c) {{
@@ -3550,6 +3606,16 @@ def render_html(snap, auto_refresh=True, server_id=None):
     const modelCustomInp = document.getElementById('smk-t-model-custom');
     const subBtn = document.getElementById('smk-t-submit');
     const stEl = document.getElementById('smk-t-status');
+    if (editTask) {{
+      titleEl.textContent = 'Edit T' + editTask.id;
+      subEl.textContent = 'Only tasks that have never started can be edited.';
+      bodyEl.querySelector('.t-note-box').hidden = true;
+      formEl.querySelector('.t-grid').style.display = 'none';
+      formEl.querySelectorAll('.t-grid input, .t-grid select').forEach(el => {{ el.disabled = true; }});
+      titleInp.value = editTask.title;
+      descInp.value = editTask.task;
+      subBtn.textContent = 'Save changes';
+    }}
 
     function populateModelOptions(selectedProv) {{
       if (!modelSel) return;
@@ -3612,6 +3678,7 @@ def render_html(snap, auto_refresh=True, server_id=None):
       const title = titleInp ? titleInp.value.trim() : '';
       const description = descInp ? descInp.value.trim() : '';
       const importance = impSel ? impSel.value : 'medium';
+      const project = document.getElementById('smk-t-project').value;
       const category = catInp ? catInp.value.trim() : '';
       const est = estInp ? estInp.value.trim() : '';
       const provider = provSel ? provSel.value.trim() : '';
@@ -3624,14 +3691,17 @@ def render_html(snap, auto_refresh=True, server_id=None):
       }}
       if (subBtn) subBtn.disabled = true;
       if (stEl) {{ stEl.className = 'q-status muted'; stEl.textContent = 'Submitting task to master...'; }}
-      fetch('/api/t-add', {{
+      fetch(editTask ? '/api/t-edit' : '/api/t-add', {{
         method: 'POST',
         headers: {{ 'Content-Type': 'application/json' }},
-        body: JSON.stringify({{ title: title, description: description, importance: importance, category: category, est: est, provider: provider, model: model }})
+        body: JSON.stringify(editTask ? {{id: editTask.id, title, description}} : {{ title: title, description: description, project: project, importance: importance, category: category, est: est, provider: provider, model: model }})
       }}).then(function(resp) {{
         return resp.json().then(function(j) {{ return {{ ok: resp.ok && j.ok, data: j }}; }});
       }}).then(function(res) {{
         if (res.ok) {{
+          if (!editTask && projectFilter.value && projectFilter.value !== 'p:' + project.trim()) {{
+            try {{ sessionStorage.removeItem(projectFilterKey); }} catch (e) {{}}
+          }}
           if (stEl) {{ stEl.className = 'q-status ok'; stEl.textContent = (res.data && res.data.message) ? (res.data.message + ' Refreshing...') : 'Task submitted! Refreshing...'; }}
           setTimeout(function() {{ window.location.reload(); }}, 450);
         }} else {{
@@ -3747,11 +3817,11 @@ def render_html(snap, auto_refresh=True, server_id=None):
   function triggerTaskAction(action, id, btnEl, statusEl) {{
     if (!data.auto_refresh) return;
     const isStart = action === 'start';
-    const endpoint = isStart ? '/api/t-start' : '/api/t-prioritize';
+    const endpoint = '/api/t-' + action;
     const origText = btnEl ? btnEl.textContent : '';
     if (btnEl) {{
       btnEl.disabled = true;
-      btnEl.textContent = isStart ? 'Starting...' : 'Bumping...';
+      btnEl.textContent = action === 'reset' ? 'Resetting...' : (isStart ? 'Starting...' : 'Bumping...');
     }}
     if (statusEl) {{
       statusEl.className = 'q-status muted';
@@ -3774,6 +3844,7 @@ def render_html(snap, auto_refresh=True, server_id=None):
         if (btnEl) {{ btnEl.disabled = false; btnEl.textContent = origText; }}
         const errMsg = (res.data && res.data.error) || ('Failed to ' + action + ' T' + id);
         if (statusEl) {{ statusEl.className = 'q-status err'; statusEl.textContent = errMsg; }}
+        else if (action === 'reset') window.alert(errMsg);
       }}
     }}).catch(function(err) {{
       if (btnEl) {{ btnEl.disabled = false; btnEl.textContent = origText; }}
@@ -3782,6 +3853,17 @@ def render_html(snap, auto_refresh=True, server_id=None):
   }}
 
   document.addEventListener('click', function(ev) {{
+    const resetBtn = ev.target.closest('[data-reset-task]');
+    if (resetBtn) {{
+      if (!resetBtn.disabled) triggerTaskAction('reset', resetBtn.dataset.resetTask, resetBtn, null);
+      return;
+    }}
+    const editBtn = ev.target.closest('[data-edit-task]');
+    if (editBtn) {{
+      const task = data.tasks.find(t => String(t.id) === editBtn.dataset.editTask);
+      if (task && task.editable) openAddTaskModal(task);
+      return;
+    }}
     const startTaskBtn = ev.target && ev.target.closest ? ev.target.closest('.item-start-btn[data-start-task]') : null;
     if (startTaskBtn) {{
       ev.stopPropagation();
@@ -3894,6 +3976,20 @@ def render_html(snap, auto_refresh=True, server_id=None):
   const SETTINGS_COOKIE = 'smk_panel_settings';
   const grid = document.getElementById('smk-grid');
   const SCROLL_STATE_KEY = 'smk_scroll_v1:' + encodeURIComponent(data.project_key || data.project || window.location.pathname);
+  const projectFilter = document.getElementById('smk-task-project');
+  const projectFilterKey = 'smk_task_project:' + data.project_key;
+  try {{
+    projectFilter.value = sessionStorage.getItem(projectFilterKey) || '';
+    if (projectFilter.selectedIndex < 0) {{
+      projectFilter.value = '';
+      sessionStorage.removeItem(projectFilterKey);
+    }}
+  }} catch (e) {{}}
+  projectFilter.addEventListener('change', function() {{
+    try {{ sessionStorage.setItem(projectFilterKey, projectFilter.value); }} catch (e) {{}}
+    applyPanelSettings('tasks');
+    projectFilter.closest('.card').querySelector('.card-body').scrollTop = 0;
+  }});
   let savedScrollState = null;
   let scrollSaveTimer = null;
   let scrollRestoreReady = false;
@@ -3903,7 +3999,6 @@ def render_html(snap, auto_refresh=True, server_id=None):
   const PANEL_SCHEMAS = {{
     'context': [
       {{ key: 'subagentsLimit', label: 'Max subagents', type: 'number', min: 0, max: 50, def: 5, hint: '0 = all', presets: [3, 5, 10, 0] }},
-      {{ key: 'runningOnly', label: 'Running subagents only', type: 'bool', def: false }},
       {{ key: 'showSubagents', label: 'Show subagents list', type: 'bool', def: true }},
       MAX_HEIGHT_FIELD,
       {{ key: 'wide', label: 'Wide (2 columns)', type: 'bool', def: false }}
@@ -4239,8 +4334,16 @@ def render_html(snap, auto_refresh=True, server_id=None):
     if (panelId === 'tasks') {{
       const openWrap = card.querySelector('.tasks-open-list');
       const openItems = openWrap ? Array.from(openWrap.querySelectorAll(':scope > .task-item')) : [];
-      const openShown = applyLimitToItems(openItems, cfg.openLimit);
-      setLimitNote(openWrap, openShown, openItems.length, 'tasks', 'open tasks');
+      const selected = projectFilter.value;
+      const matching = openItems.filter(function(el) {{
+        const match = !selected || selected === 'p:' + el.dataset.project;
+        if (!match) el.style.display = 'none';
+        return match;
+      }});
+      if (openItems.length) document.getElementById('smk-open-count').textContent =
+        selected ? matching.length + ' of ' + openItems.length : openItems.length;
+      const openShown = applyLimitToItems(matching, cfg.openLimit);
+      setLimitNote(openWrap, openShown, matching.length, 'tasks', 'open tasks');
 
       const recentDetails = card.querySelector('.tasks-recent-details');
       if (recentDetails) {{
@@ -4266,28 +4369,10 @@ def render_html(snap, auto_refresh=True, server_id=None):
       if (wrap) {{
         wrap.style.display = cfg.showSubagents ? '' : 'none';
         const rows = Array.from(wrap.querySelectorAll(':scope > .subctx-row'));
-        const cap = (cfg.subagentsLimit && cfg.subagentsLimit > 0) ? cfg.subagentsLimit : rows.length;
-        let matched = 0;
-        let shown = 0;
-        rows.forEach(function(row) {{
-          const isRunning = (row.dataset.state || '').toUpperCase() === 'RUNNING';
-          const ok = !cfg.runningOnly || isRunning;
-          if (ok) matched += 1;
-          const visible = ok && shown < cap;
-          row.style.display = visible ? '' : 'none';
-          if (visible) shown += 1;
-        }});
+        const shown = applyLimitToItems(rows, cfg.subagentsLimit);
         const title = wrap.querySelector('.subctx-title');
-        if (title) {{
-          if (cfg.runningOnly) {{
-            title.textContent = 'Subagents (' + shown + ' running / ' + rows.length + ' total)';
-          }} else if (shown < rows.length) {{
-            title.textContent = 'Subagents (' + shown + ' of ' + rows.length + ')';
-          }} else {{
-            title.textContent = 'Subagents (' + rows.length + ')';
-          }}
-        }}
-        setLimitNote(wrap, shown, rows.length, 'context', 'subagents', cfg.runningOnly ? ('No running subagents (' + rows.length + ' recorded)') : '');
+        if (title) title.textContent = 'Subagents (' + (shown < rows.length ? shown + ' of ' : '') + rows.length + ')';
+        setLimitNote(wrap, shown, rows.length, 'context', 'subagents');
       }}
     }} else if (panelId === 'efficiency') {{
       const det = card.querySelector('.eff-details-line');
@@ -4728,6 +4813,7 @@ def render_html(snap, auto_refresh=True, server_id=None):
       writeCookie(SETTINGS_COOKIE, '', 0);
       try {{ localStorage.removeItem(DETAILS_STATE_KEY); }} catch (e) {{}}
       if (scrollSaveTimer) {{ window.clearTimeout(scrollSaveTimer); scrollSaveTimer = null; }}
+      try {{ sessionStorage.removeItem(projectFilterKey); }} catch (e) {{}}
       try {{ sessionStorage.removeItem(SCROLL_STATE_KEY); }} catch (e) {{}}
       savedScrollState = null;
       writeCookie('smk_chart_mode', '', 0);
@@ -4915,15 +5001,7 @@ def render_html(snap, auto_refresh=True, server_id=None):
         const dflts = (data.general_settings && data.general_settings.default_provider_rules) || {{}};
         const d = dflts[pid];
         if (!d || !gridEl) return;
-        const dSet = new Set(d.activities || []);
-        gridEl.querySelectorAll('.gs-act-opt').forEach(function(lbl) {{
-          const cb = lbl.querySelector('input[type="checkbox"]');
-          if (cb) {{
-            const on = dSet.has(cb.value);
-            cb.checked = on;
-            lbl.classList.toggle('checked', on);
-          }}
-        }});
+        allBtn.click();
         if (instrEl && d.instructions) instrEl.value = d.instructions;
         if (complexityEl) complexityEl.value = d.complexity || '';
       }});
@@ -5157,13 +5235,17 @@ def _answer_question(qid, answer):
 	return True, (proc.stdout or f"Q{n} answered").strip()
 
 
-def _add_task(title, description="", importance="medium", est="", category="", provider="", model=""):
+def _add_task(title, description="", importance="medium", est="", category="", provider="", model="", project=None):
 	"""Add a new task via master.py (t-reg / t-add) and post it to the master inbox for triage & decision."""
 	clean_title = re.sub(r"\s+", " ", str(title or "")).strip()
 	if not clean_title:
 		return False, {"error": "task title cannot be empty"}
 	if len(clean_title) > 200:
 		return False, {"error": "task title exceeds 200 chars"}
+	try:
+		project = M._submod("ledger").task_project(project)
+	except ValueError as ex:
+		return False, {"error": str(ex)}
 	clean_desc = str(description or "").strip()
 	if len(clean_desc) > 4000:
 		return False, {"error": "task description exceeds 4000 chars"}
@@ -5198,6 +5280,7 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 
 	env, lock = _master_env()
 	master_py = os.path.join(KIT_DIR, "master.py")
+	env["MASTER_TASK_PROJECT"] = project
 	ov_parts = [x for x in (clean_prov, clean_model) if x]
 	triage_note = (
 		f"Submitted via dashboard (override: {' / '.join(ov_parts)}) — awaiting master triage"
@@ -5263,7 +5346,7 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 			pass
 
 	# Route to master session inbox so master processes & decides
-	meta_bits = [f"priority={clean_imp}"]
+	meta_bits = [f"priority={clean_imp}", f"project={project}"]
 	if clean_cat:
 		meta_bits.append(f"category={clean_cat}")
 	if clean_est:
@@ -5382,6 +5465,49 @@ def _lookup_open_task(tid):
 		if int(t.get("id") or 0) == n:
 			return t, None
 	return None, f"open task T{n} not found"
+
+
+def _reset_task(tid):
+	"""Use the guarded reopen command, which checks closed state and retains the original result."""
+	if not re.fullmatch(r"[Tt]?[1-9][0-9]*", str(tid)):
+		return False, "Invalid task id"
+	n = str(tid).lstrip("Tt")
+	env, _ = _master_env()
+	cmd = [sys.executable, "-I", os.path.join(KIT_DIR, "master.py")]
+	try:
+		result = subprocess.run(cmd + ["t-reopen", n, "--note", "Reset from dashboard"],
+		                       cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=20)
+		if result.returncode:
+			return False, (result.stderr or result.stdout or "Reset failed").strip()
+		# Older project-owned progress plugins lack the reopen handler.
+		if TP is not None and _load_task_progress_db()[0].get(int(n), {}).get("state") == "done":
+			result = subprocess.run(cmd + ["t-est", n, "--state", "idle", "--pct", "0", "--by", "dashboard", "--note", "Reopened"],
+			                       cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=20)
+			if result.returncode:
+				return False, f"T{n} reopened but progress could not be refreshed"
+	except (OSError, ValueError, subprocess.TimeoutExpired) as ex:
+		return False, f"Could not reset task: {ex}"
+	return True, f"T{n} reopened."
+
+
+def _edit_task(tid, title, description):
+	"""Recheck eligibility server-side and submit through the normal guarded master CLI."""
+	task, err = _lookup_open_task(tid)
+	if err or not task.get("editable"):
+		return False, err or "Only tasks that have never started can be edited"
+	if not isinstance(title, str) or not isinstance(description, str) or not title.strip() or len(title) > 200 or len(description) > 4000:
+		return False, "Enter a title of up to 200 characters and a description of up to 4000 characters"
+	n = task["id"]
+	env, _ = _master_env()
+	cmd = [sys.executable, "-I", os.path.join(KIT_DIR, "master.py")]
+	try:
+		result = subprocess.run(cmd + ["t-set", str(n), "--title", title, "--text", description.strip() or title],
+		                       cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=20)
+	except (OSError, ValueError, subprocess.TimeoutExpired) as ex:
+		return False, f"Could not edit task: {ex}"
+	if result.returncode:
+		return False, (result.stderr or result.stdout or "Edit failed").strip()
+	return True, f"T{n} updated."
 
 
 def _prioritize_task(tid):
@@ -5640,7 +5766,7 @@ def serve(port=8765):
 
 		def do_POST(self):
 			route = self.path.split("?", 1)[0]
-			if route not in ("/api/improvement-comment", "/api/restart", "/api/q-answer", "/api/t-add", "/api/t-close", "/api/t-start", "/api/t-prioritize", "/api/q-close", "/api/general-settings", "/api/provider-quota"):
+			if route not in ("/api/improvement-comment", "/api/restart", "/api/q-answer", "/api/t-add", "/api/t-edit", "/api/t-reset", "/api/t-close", "/api/t-start", "/api/t-prioritize", "/api/q-close", "/api/general-settings", "/api/provider-quota"):
 				self._send_json(404, {"ok": False, "error": "not found"})
 				return
 			origin = self.headers.get("Origin") or ""
@@ -5745,6 +5871,14 @@ def serve(port=8765):
 				else:
 					self._send_json(400, {"ok": False, "error": msg})
 				return
+			if route == "/api/t-reset":
+				ok, msg = _reset_task(data.get("id"))
+				self._send_json(200 if ok else 400, {"ok": ok, ("message" if ok else "error"): msg})
+				return
+			if route == "/api/t-edit":
+				ok, msg = _edit_task(data.get("id"), data.get("title"), data.get("description", ""))
+				self._send_json(200 if ok else 400, {"ok": ok, ("message" if ok else "error"): msg})
+				return
 			if route == "/api/t-start":
 				ok, payload = _start_task(data.get("id"))
 				if ok:
@@ -5779,6 +5913,7 @@ def serve(port=8765):
 				importance=data.get("importance") or "medium",
 				est=data.get("est") or "",
 				category=data.get("category") or "",
+				project=data.get("project"),
 				provider=data.get("provider") or "",
 				model=data.get("model") or "",
 			)

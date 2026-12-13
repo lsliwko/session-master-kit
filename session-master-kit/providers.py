@@ -550,7 +550,9 @@ def detect_hook_protocol(data):
 		return "windsurf"
 	if "copilot_version" in data or data.get("hook_event_name") in ("preToolUse", "postToolUse", "sessionStart"):
 		return "copilot"
-	if "codex_session_id" in data or data.get("provider") == "gpt":
+	if "codex_session_id" in data or data.get("provider") == "gpt" or (
+		"turn_id" in data and data.get("hook_event_name") in ("PreToolUse", "PostToolUse")
+	):
 		return "codex"
 	return "claude"
 
@@ -647,7 +649,11 @@ def normalize_hook_payload(data):
 			raw_inp = data["toolArgs"]
 		canon = canonical_tool_name(raw_tool)
 		inp = dict(raw_inp)
-		if raw_tool in ("run_shell_command", "shell", "local_shell", "exec_command", "bash", "execute_bash", "execute_command"):
+		if proto == "codex" and raw_tool == "spawn_agent":
+			inp.setdefault("prompt", raw_inp.get("message") or "")
+			inp.setdefault("description", raw_inp.get("task_name") or "")
+			inp.setdefault("subagent_type", raw_inp.get("agent_type") or "")
+		elif raw_tool in ("run_shell_command", "shell", "local_shell", "exec_command", "bash", "execute_bash", "execute_command"):
 			inp.setdefault("command", raw_inp.get("command") or raw_inp.get("cmd") or "")
 		elif raw_tool in ("replace", "write_file", "read_file", "apply_patch", "edit", "write", "create", "read", "fs_write", "fs_read"):
 			inp.setdefault("file_path", raw_inp.get("file_path") or raw_inp.get("path") or raw_inp.get("file") or "")
@@ -1382,6 +1388,7 @@ def parse_codex_transcript(path, include_timing=False):
 	events = []
 	calls_by_id = {}
 	model = ""
+	effort = ""
 	try:
 		f = open(path, encoding="utf-8", errors="replace")
 	except OSError:
@@ -1403,6 +1410,9 @@ def parse_codex_transcript(path, include_timing=False):
 				events.append({"kind": "session_meta" if rtype == "session_meta" else payload["type"], "ts": ts})
 			if rtype in ("session_meta", "turn_context", "token_usage_record"):
 				model = payload.get("model") or model
+				# A new turn can change effort or omit it entirely.
+				if rtype == "turn_context":
+					effort = payload.get("effort") or payload.get("reasoning_effort") or ""
 			elif rtype == "event_msg" and payload.get("type") == "token_count":
 				info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
 				u = info.get("last_token_usage") or {}
@@ -1411,6 +1421,7 @@ def parse_codex_transcript(path, include_timing=False):
 						"kind": "request",
 						"ts": ts,
 						"model": model or payload.get("model") or "gpt",
+						**({"effort": effort} if isinstance(effort, str) and effort else {}),
 						"input": int(u.get("input_tokens") or 0),
 						"cache_read": int(u.get("cached_input_tokens") or 0),
 						"cache_creation": 0,

@@ -6,6 +6,37 @@ A successful claim makes the new session master. Earlier sessions finish their r
 
 **Version 10.7.0** supports 11 providers and adds dashboard controls, session timing and search metrics. See the [changelog](CHANGELOG.md), [installation guide](INSTRUCTIONS.md) and [plugin guide](PLUGINS.md).
 
+```mermaid
+flowchart LR
+    L[Master lock] -->|selects| M[Active master]
+    M -->|writes| B[Task briefs]
+    B -->|guide| A[Sub-agents]
+    M -->|registers agents| R[Agent registry]
+    R -->|tracks progress for| M
+    A -->|search| I[Shared SQLite indexes]
+    M -->|searches| I
+```
+
+## Measured token savings
+
+The [v10.2.0 benchmark report](https://github.com/lsliwko/session-master-kit/blob/v10.2.0/README.md#measured-token-savings) compares two periods on one multi-module project and two sets of 20 lookups.
+
+| Measurement | Baseline | With the kit | Fewer tokens |
+|---|---:|---:|---:|
+| Mean input per sub-agent, including cache reads | 15,614k before the 9.1.0 rules (537 agents in 31 sessions) | 10,410k after (342 agents in 39 sessions) | **33.3%** |
+| Documentation lookup, 20 queries | 500k for whole documents | 21k for the top three sections, with the needed rule in 19 of 20 results | **95.8%** |
+| Code lookup, 20 queries | 18k for grep output | 7k for code search, with the target in all 20 results | **61.1%** |
+
+The percentages compare token volumes. Actual savings may vary with the workload. To check the figures locally, run `git show v10.2.0:README.md` in a clone with tags. To measure your own project, see [transcript statistics and search commands](INSTRUCTIONS.md#910-fewer-tokens).
+
+## Dashboard preview
+
+| [Task progress and 24-hour token usage](docs/dashboard-tasks.png) | [Providers and sub-agents](docs/dashboard-multi-agent.png) | [Live project overview](docs/dashboard-live.png) |
+|---|---|---|
+| ![Task list and token chart](docs/dashboard-tasks.png) | ![Multi-provider dashboard](docs/dashboard-multi-agent.png) | ![Live project dashboard](docs/dashboard-live.png) |
+
+[Run the dashboard](#live-dashboard) to inspect your own sessions.
+
 ## Quick install
 
 Ask your agent: "Install the session-master kit from https://github.com/lsliwko/session-master-kit." It follows
@@ -45,10 +76,6 @@ Run `python3 -I session-master-kit/dashboard.py --port 8765` (or `master.py dash
 - **Clickable Open Questions** with inline **Answer** & **Close** actions (`POST /api/q-answer`, `/api/q-close`), running processes/agents, and advisory file locks
 - **Providers Settings** panel with account-visible Codex models and installed Ollama models. Other catalogs are marked unverified. Use this panel to enable/disable session providers (default = master provider only; selecting >1 enables cross-provider delegation), live **provider quota badges & inline Quota modal** (`POST /api/provider-quota`), and configurable **Warn / Auto-skip quota thresholds**
 
-| Open tasks, 24h token chart & controls | Multi-provider & sub-agent view | Live project snapshot |
-|---|---|---|
-| ![Dashboard tasks & 24h chart](docs/dashboard-tasks.png) | ![Multi-provider dashboard](docs/dashboard-multi-agent.png) | ![Live project dashboard](docs/dashboard-live.png) |
-
 For command-line quick start examples, see [INSTRUCTIONS.md "Quick start"](INSTRUCTIONS.md#quick-start).
 
 ## Features
@@ -62,7 +89,7 @@ For command-line quick start examples, see [INSTRUCTIONS.md "Quick start"](INSTR
 - **Durable inbox.** Reports and questions from older sessions survive in a file-backed inbox.
 - **Question/task ledger.** Numbered `Q<n>` / `T<n>` in an append-only `docs/ledger.jsonl`, markdown views regenerated; master-only
   writes enforced by hooks.
-- **Sub-agent question requests and master improvements** (optional master_notes.py plugin). Agents send q-request to the master inbox; only the master promotes a request to Q<n>. Provider-attributed improvement notes live in append-only docs/master-improvement-ledger.jsonl and support timestamped comments from the live dashboard. When idle, the master runs `improvements queue` and executes the linked tasks.
+- **Sub-agent question requests and master improvements** (optional master_notes.py plugin). Agents send q-request to the master inbox; only the master promotes a request to Q<n>. Provider-attributed improvement notes live in append-only docs/master-improvement-ledger.jsonl and support timestamped comments from the live dashboard. When idle, the master runs `improvements queue` and coordinates the linked tasks. The master delegates all coding and handles communication. It reviews results directly or assigns another sub-agent to review them. To keep its context small, the master delegates lengthy investigations and checks early, asks for concise findings and retrieves details from agent status files only as needed.
 - **Reporting.** `master.py report --daily|--weekly|--monthly`, grouped `--by task|category|kind|model|kit|activity|tool|file|provider`, metric
   tokens / time / spend (`t-spend`, `t-tokens` for master-session work); rework, default-OK, author-wait, and cold-cache spike rates; detailed tracing
   per item with `t-history N` / `q-history N`; `stats` (including `stats backfill`) and `tokens` per transcript and agent.
@@ -77,12 +104,6 @@ For command-line quick start examples, see [INSTRUCTIONS.md "Quick start"](INSTR
 - **Ownership and recovery.** A claim records the process start time and advances the fence. An unverifiable recorded owner yields `UNKNOWN`. Retry with host process access before writing. Protected ledger writes check supplied fences and use platform locks plus atomic file replacement. Use `master.py archive-state` to archive older records.
 - **Optional health history.** Install [host telemetry](PLUGINS.md#15-host-telemetry) to review claim fences and available lifecycle signals without collecting prompt or tool content.
 - **Cross-platform.** Releases require passing Ubuntu and Windows tests. Hosted macOS runs only an optional CLI startup and version check.
-
-## Measured token savings
-
-On a multi-module project (hundreds of sub-agents), average input per sub-agent fell from 15.6M to 10.4M tokens after the 9.1.0 token
-rules; section search used 4 % of the tokens of whole-doc reads, code search 39 % of grep output. Details:
-[INSTRUCTIONS.md "9.1.0"](INSTRUCTIONS.md#910-fewer-tokens); measure your own project with `master.py stats`.
 
 ## Requirements
 
