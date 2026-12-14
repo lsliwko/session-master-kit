@@ -23,7 +23,7 @@ ok() {
 		fail=1
 	fi
 }
-cmp -s "$P/VERSION" "$P/session-master-kit/VERSION" && [ "$(M version 2>&1 | grep -o '[0-9]*\.[0-9]*\.[0-9]*' | head -1)" = "$(tr -d ' \r\n' <"$P/VERSION")" ]; ok $? "VERSION files equal and master.py version matches (10.3.0)"
+cmp -s "$P/VERSION" "$P/session-master-kit/VERSION" && [ "$(M version 2>&1 | grep -o '[0-9]*\.[0-9]*\.[0-9]*' | head -1)" = "$(tr -d ' \r\n' <"$P/VERSION")" ]; ok $? "VERSION files equal and master.py version matches ($(tr -d ' \r\n' <"$P/VERSION"))"
 M --help 2>&1 | grep -q "status-all"; ok $? "usage lists v7 commands"
 M --help 2>&1 | grep -q "t-add"; ok $? "usage lists v8 t-add"
 python3 -I -c "import json,sys; json.load(open(sys.argv[1]))" "$P/hooks-examples/claude.settings.hooks.example.json"; ok $? "settings example is valid JSON"

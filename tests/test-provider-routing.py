@@ -121,6 +121,17 @@ class TestRouting(unittest.TestCase):
         self.assertEqual(self.p.resolve_model_tier("top", "gpt", {}, settings), "gpt-6.2-astra")
         self.assertEqual(self.p.premium_tier("custom-deep", "gpt", gs["model_tiers"]), "deep")
 
+    def test_premium_tier_ties_and_cross_provider(self):
+        t = self.p.model_tiers({}, {})
+        self.assertIsNone(self.p.premium_tier("claude-sonnet-4", "kiro", t))  # kiro mid == top: mid wins
+        self.assertEqual(self.p.premium_tier("top", "kiro", t), "top")
+        self.assertEqual(self.p.premium_tier("claude-opus-4", "kiro", t), "deep")
+        self.assertIsNone(self.p.premium_tier("sonnet", "claude", t))
+        self.assertEqual(self.p.premium_tier("opus", "claude", t), "top")
+        # target provider's own default names are never flagged via another provider's top tier (override case)
+        t2 = self.p.model_tiers({"model_tiers": {"claude": {"mid": "pro"}}}, {})
+        self.assertIsNone(self.p.premium_tier("pro", "claude", t2))
+
     def test_activity_metadata_survives_rule_updates(self):
         legacy = {"activities": ["review", "custom"], "agent_context": 90000,
                   "task_loop_enabled": False, "legacy_tag": "keep"}

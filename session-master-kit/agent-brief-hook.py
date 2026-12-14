@@ -48,6 +48,23 @@ inp = data.get("tool_input") or {}
 if inp.get("subagent_type") in EXEMPT:
 	sys.exit(P.emit_pre_tool_result(proto))
 if RULES in (inp.get("prompt") or ""):
+	# model check: coding briefs should run on the mid tier unless the brief records a reason (MODEL: X (reason: ...))
+	model = str(inp.get("model") or "").strip()
+	prov = P.env_provider_hint() or "claude"
+	try:
+		tiers = P.model_tiers(CONFIG, {})
+		tier = P.premium_tier(model, prov, tiers) if model and prov in tiers else None
+	except Exception:
+		tier = None
+	if tier and "(reason:" not in (inp.get("prompt") or ""):
+		mid = (P.model_tiers(CONFIG, {}).get(prov) or {}).get("mid", "mid")
+		sys.exit(P.emit_pre_tool_result(proto, denied_reason=(
+			'Blocked: Agent model "%s" is the %s tier. Coding sub-agents use the mid tier (model "%s") unless the brief records a '
+			'justification (`master.py brief JOB --model %s --model-reason TEXT --task N`, MODEL line "(reason: ...)").' % (model, tier, mid, tier))))
+	if not model and proto == "claude":
+		print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+			"additionalContext": "No Agent `model` set: the sub-agent inherits the master's (top) model. Set model to the brief's MODEL line (mid tier) for coding tasks."}}))
+		sys.exit(0)
 	sys.exit(P.emit_pre_tool_result(proto))
 text = BLOCKED.format(rules=RULES, template=TEMPLATE)
 try:
