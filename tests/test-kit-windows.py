@@ -34,7 +34,7 @@ src = ARGS[0]
 if os.path.isdir(src):
 	shutil.copytree(os.path.join(src, "session-master-kit"), os.path.join(P, "session-master-kit"),
 	                ignore=shutil.ignore_patterns("__pycache__", "session-master.json", "plugins", "briefs"))
-	for n in ("settings.hooks.example.json", "settings.hooks.windows.example.json", "session-master.example.json"):
+	for n in ("hooks-examples/claude.settings.hooks.example.json", "hooks-examples/claude.settings.hooks.windows.example.json", "session-master.example.json"):
 		if os.path.exists(os.path.join(src, n)):
 			shutil.copy(os.path.join(src, n), P)
 else:

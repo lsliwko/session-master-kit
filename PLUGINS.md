@@ -41,7 +41,7 @@ All commands below run from the project root as `python3 -I session-master-kit/m
    ```
    Plugin commands are also listed at the end of `master.py --help`.
 
-Hook checks (`hook_check`) work through the existing `master.py hook` PreToolUse entry of `settings.hooks.example.json`; no new hook entry is needed. That entry's matcher is `Edit|Write|MultiEdit|Bash`, so a `hook_check` only sees those tools unless the matcher is extended.
+Hook checks (`hook_check`) work through the existing `master.py hook` PreToolUse entry of `hooks-examples/claude.settings.hooks.example.json`; no new hook entry is needed. That entry's matcher is `Edit|Write|MultiEdit|Bash`, so a `hook_check` only sees those tools unless the matcher is extended.
 
 ## 3. Folder layout
 
@@ -194,7 +194,7 @@ Anything else is ignored. Rules:
 - Any `deny` blocks: `master.py hook` prints `BLOCKED (plugin): <plugin>: <reason>` to stderr and exits 2. A deny applies to every session, master or not. Deny wins over allow.
 - Plugin decisions run before the built-in master-lock checks. If no plugin denies and the built-in checks pass, the allow decisions print the PreToolUse JSON with `permissionDecision: "allow"`, which skips the permission prompt. Use `allow` only for narrowly matched calls.
 - An exception in `hook_check` is reported on stderr and counts as no decision (the call is not blocked by the plugin).
-- A hook has about 10 seconds (`timeout` in `settings.hooks.example.json`): keep it fast.
+- A hook has about 10 seconds (`timeout` in `hooks-examples/claude.settings.hooks.example.json`): keep it fast.
 
 ### 4.5 brief_pitfalls, on_claim, on_status
 
@@ -436,7 +436,7 @@ First debugging steps: `master.py plugins` (state and registrations per plugin),
 
 ## 11. Claude Code hook entries (10.1.0)
 
-The plugin callbacks and Claude Code events of 10.1.0 run only when the matching hook entry is in `.claude/settings.json`. Copy the entries you need from `settings.plugin-hooks.example.json` (Windows: `settings.plugin-hooks.windows.example.json`); each entry is optional and independent. A project without these entries behaves exactly as before.
+The plugin callbacks and Claude Code events of 10.1.0 run only when the matching hook entry is in `.claude/settings.json`. Copy the entries you need from `hooks-examples/claude.settings.plugin-hooks.example.json` (Windows: `hooks-examples/claude.settings.plugin-hooks.windows.example.json`); each entry is optional and independent. A project without these entries behaves exactly as before.
 
 | Hook event | Entry command | Runs | Output |
 |---|---|---|---|

@@ -132,7 +132,7 @@ class TestMultiProtocolHooks(unittest.TestCase):
 	def test_codex_native_events(self):
 		with open(os.path.join(KIT_DIR, "templates", "hooks.codex.example.json")) as f:
 			template = json.load(f)
-		with open(os.path.join(PROJECT_DIR, "settings.hooks.codex.example.json")) as f:
+		with open(os.path.join(PROJECT_DIR, "hooks-examples", "settings.hooks.codex.example.json")) as f:
 			self.assertEqual(template, json.load(f))
 		for tool in ("Bash", "apply_patch", "spawn_agent"):
 			self.assertEqual(sum(bool(re.search(group["matcher"], tool)) for group in template["hooks"]["PreToolUse"]), 1)
