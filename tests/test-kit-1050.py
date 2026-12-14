@@ -62,6 +62,9 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.env = os.environ.copy()
 		for k in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "MASTER_LEDGER_FILE", "MASTER_TASKS_FILE", "MASTER_QUESTIONS_FILE", "CLAUDE_PROJECT_DIR", "SESSION_MASTER_PROJECT_DIR", "CLAUDE_TRANSCRIPTS_DIR"):
 			self.env.pop(k, None)
+		for k in list(self.env):	# F9: an ambient provider session id (e.g. CLAUDE_CODE_SESSION_ID) must not become the test lock's owner id
+			if k.endswith("_SESSION_ID") or k in ("CLINE_TASK_ID", "ROO_TASK_ID", "ANTIGRAVITY_CONVERSATION_ID"):
+				self.env.pop(k, None)
 		self.env["SESSION_MASTER_DIR"] = self.state
 		self.env["CLAUDE_MASTER_DIR"] = self.state
 		self.env["SESSION_MASTER_PID"] = str(os.getpid())

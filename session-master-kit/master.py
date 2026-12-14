@@ -4175,6 +4175,8 @@ _SUBMOD_EXPORTS = {
 	'task_token_lines': 'ledger',
 	'task_token_rows': 'ledger',
 	'task_token_summary': 'ledger',
+	'merge_intervals': 'ledger',
+	'active_seconds': 'ledger',
 	'task_tokens_add': 'ledger',
 	'task_wait_seconds': 'ledger',
 	'tokens_note': 'ledger',

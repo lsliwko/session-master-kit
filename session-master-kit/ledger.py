@@ -590,11 +590,49 @@ def tokens_note(s, span=""):
 	entry (the models part only when an event names a model; '?' = events without one)."""
 	ag, man = s["agents"], s["manual"]
 	parts = ([f"{len(ag)} agent{'s' if len(ag) != 1 else ''}"] if ag else []) + ([f"{man} manual"] if man else [])
-	head = fmt_tokens(s["tokens"]) + (", agent time: " + fmt_dur(s["seconds"]) if s["seconds"] else "")
+	atime = ", agent time: " + fmt_dur(s["seconds"]) if s["seconds"] else ""
+	if s.get("elapsed") and s.get("active") is not None and s["active"] < s["elapsed"]:
+		atime += f" [elapsed {fmt_dur(s['elapsed'])}, active {fmt_dur(s['active'])}]"	# T75: union of overlapping agents; idle gaps removed
+	head = fmt_tokens(s["tokens"]) + atime
 	models = s.get("models") or {}
 	mtxt = ("; models: " + ", ".join(f"{m} {fmt_tokens(t)}" for m, t in sorted(models.items(), key=lambda kv: (-kv[1], kv[0])))
 	        if any(m != "?" for m in models) else "")
 	return f"{head} ({', '.join(parts)})" + (", " + span if span else "") + mtxt
+
+
+IDLE_GAP_SECONDS = 600	# 10.7.2 (T75): a gap without activity longer than this is idle (not active) time
+
+
+def merge_intervals(iv):
+	"""Union of [start, end] epoch pairs (overlapping agents are counted once)."""
+	out = []
+	for a, b in sorted(x for x in iv if x[1] > x[0]):
+		if out and a <= out[-1][1]:
+			out[-1][1] = max(out[-1][1], b)
+		else:
+			out.append([a, b])
+	return out
+
+
+def active_seconds(interval, activity, idle=IDLE_GAP_SECONDS):
+	"""Active seconds of one [start, end] interval: gaps between consecutive activity points (start, end included) longer than IDLE
+	are dropped. None when no activity point lies inside (nothing to measure from; never estimated)."""
+	a, b = interval
+	pts = sorted(t for t in activity if a < t < b)
+	if not pts:
+		return None
+	pts = [a] + pts + [b]
+	return int(sum(y - x for x, y in zip(pts, pts[1:]) if y - x <= idle))
+
+
+def status_activity(agent):
+	"""Epoch times of the '- YYYY-MM-DD HH:MM' milestone lines in the agent's status file (best effort, [] when missing)."""
+	try:
+		path = os.path.join(M.REPO, M.TOOLING.get("status_dir", "docs/agent-status"), str(agent) + ".md")
+		with open(path) as f:
+			return [t for t in (_epoch(m.group(1)) for m in re.finditer(r"^- (\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d)?)", f.read(), re.M)) if t]
+	except Exception:
+		return []
 
 
 def task_token_summary(events, cut=None):
@@ -619,6 +657,19 @@ def task_token_summary(events, cut=None):
 			s["agents"].add(ev["agent"])
 		else:
 			s["manual"] += 1
+		end = _epoch(ev.get("ts"))
+		if end and sec > 0:
+			s.setdefault("intervals", []).append([end - sec, end])
+			s.setdefault("activity", [])
+			if ev.get("agent"):	# only real activity (status-file milestones) counts; a token event end is not activity
+				s["activity"].extend(status_activity(ev["agent"]))
+	for s in out.values():
+		union = merge_intervals(s.get("intervals", []))
+		if union:
+			s["elapsed"] = int(sum(b - a for a, b in union))
+			act = [active_seconds(u, s.get("activity", [])) for u in union]
+			if all(x is not None for x in act):
+				s["active"] = sum(act)
 	return out
 
 

@@ -707,6 +707,10 @@ def _collect_task_usage_by_id(stats_rows=None):
 			sn = str(dev["session"]).strip()
 			done_per_session[sn] = done_per_session.get(sn, 0) + 1
 
+	try:
+		agent_time = M.task_token_summary(evs)	# T75: union of agent intervals (elapsed) and active time (idle gaps removed)
+	except Exception:
+		agent_time = {}
 	out = {}
 	for tid, st in per_task.items():
 		dev = st["done_ev"] or {}
@@ -775,6 +779,8 @@ def _collect_task_usage_by_id(stats_rows=None):
 			"tokens_models": tokens_models,
 			"tokens_agents": list(st["agents"]),
 			"tokens_seconds": int(st["seconds"]),
+			"agent_elapsed_s": (agent_time.get(tid) or {}).get("elapsed"),
+			"agent_active_s": (agent_time.get(tid) or {}).get("active"),
 		}
 	return out
 
@@ -793,6 +799,8 @@ def _apply_task_usage(item, usage):
 	item["tokens_models"] = dict(u.get("tokens_models") or {})
 	item["tokens_agents"] = list(u.get("tokens_agents") or [])
 	item["tokens_seconds"] = int(u.get("tokens_seconds") or 0)
+	item["agent_elapsed_s"] = u.get("agent_elapsed_s")
+	item["agent_active_s"] = u.get("agent_active_s")
 
 
 def _task_excerpt(item, result=None):
@@ -1400,7 +1408,7 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 		]
 		if clean_cat:
 			cmd += ["--category", clean_cat]
-		cmd.append(clean_desc)
+		cmd += ["--", clean_desc]	# F6: a description starting with "-" is not a flag
 	else:
 		cmd = [
 			sys.executable, "-I", master_py, "t-add",
@@ -1409,7 +1417,7 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 		]
 		if clean_cat:
 			cmd += ["--category", clean_cat]
-		cmd.append(clean_desc)
+		cmd += ["--", clean_desc]	# F6: a description starting with "-" is not a flag
 
 	try:
 		proc = subprocess.run(cmd, cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=20)
@@ -1925,9 +1933,19 @@ def _queue_kit_upgrade():
 	                 "Preserve project settings, plugins and local changes. Verify the upgrade.")
 
 
+def _handle_server_error(srv, request, client_address):
+	"""A closed browser tab is one short line, not a traceback; any other error keeps the full default report."""
+	exc = sys.exc_info()[1]
+	if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+		print(f"dashboard: client {client_address[0]} disconnected ({type(exc).__name__})", file=sys.stderr)
+		return
+	ThreadingHTTPServer.handle_error(srv, request, client_address)
+
+
 def serve(port=8765):
 	server_id = os.urandom(16).hex()
 	restarting = threading.Event()
+	shutting_down = threading.Event()
 	write_lock = threading.Lock()
 	command = [sys.executable, "-I", os.path.abspath(__file__)]
 
@@ -1943,7 +1961,17 @@ def serve(port=8765):
 			self.end_headers()
 			self.wfile.write(body)
 
+		def _host_ok(self):
+			# F2: refuse DNS-rebinding Host headers
+			port_ = self.server.server_port
+			if self.headers.get("Host") in (f"127.0.0.1:{port_}", f"localhost:{port_}"):
+				return True
+			self._send_json(403, {"ok": False, "error": "unexpected Host header"})
+			return False
+
 		def do_GET(self):
+			if not self._host_ok():
+				return
 			if self.path == "/api/kit-update":
 				self._send_json(200, _kit_update())
 				return
@@ -1971,12 +1999,15 @@ def serve(port=8765):
 			self.wfile.write(body)
 
 		def do_POST(self):
+			if not self._host_ok():
+				return
 			route = self.path.split("?", 1)[0]
-			if route not in ("/api/kit-upgrade", "/api/improvement-comment", "/api/restart", "/api/q-answer", "/api/t-add", "/api/t-edit", "/api/t-reset", "/api/t-close", "/api/t-start", "/api/t-prioritize", "/api/q-close", "/api/general-settings", "/api/provider-quota"):
+			if route not in ("/api/kit-upgrade", "/api/improvement-comment", "/api/restart", "/api/q-answer", "/api/t-add", "/api/t-edit", "/api/t-reset", "/api/t-close", "/api/t-start", "/api/t-prioritize", "/api/q-close", "/api/general-settings", "/api/provider-quota", "/api/shutdown"):
 				self._send_json(404, {"ok": False, "error": "not found"})
 				return
 			origin = self.headers.get("Origin") or ""
-			if origin and not (origin.startswith("http://127.0.0.1") or origin.startswith("http://localhost")):
+			port_ = self.server.server_port
+			if origin and origin not in (f"http://127.0.0.1:{port_}", f"http://localhost:{port_}"):	# F1: exact scheme+host+port
 				self._send_json(403, {"ok": False, "error": "cross-origin POST blocked"})
 				return
 			try:
@@ -2003,7 +2034,7 @@ def serve(port=8765):
 				self._post(route, origin, data)
 
 		def _post(self, route, origin, data):
-			if route in ("/api/improvement-comment", "/api/restart", "/api/kit-upgrade"):
+			if route in ("/api/improvement-comment", "/api/restart", "/api/kit-upgrade", "/api/shutdown"):
 				host = self.headers.get("Host")
 				port = self.server.server_port
 				if host not in (f"127.0.0.1:{port}", f"localhost:{port}") or origin != "http://" + host:
@@ -2031,6 +2062,13 @@ def serve(port=8765):
 					return
 				if data != {"server_id": server_id}:
 					self._send_json(409, {"error": "Dashboard changed. Reload the page first."})
+					return
+				if route == "/api/shutdown":
+					self._send_json(202, {"ok": True})
+					self.wfile.flush()
+					restarting.set()	# rejects further POSTs; no re-exec because shutting_down is set
+					shutting_down.set()
+					threading.Thread(target=self.server.shutdown, daemon=True).start()
 					return
 				if route == "/api/kit-upgrade":
 					ok, payload = _queue_kit_upgrade()
@@ -2134,6 +2172,7 @@ def serve(port=8765):
 				self._send_json(400, {"ok": False, "error": payload.get("error") or "failed to add task"})
 
 	srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+	srv.handle_error = lambda request, client_address: _handle_server_error(srv, request, client_address)
 	print(f"session-master dashboard listening on http://127.0.0.1:{port}/  (JSON: /api/snapshot; Ctrl-C to stop)")
 	try:
 		srv.serve_forever()
@@ -2141,7 +2180,7 @@ def serve(port=8765):
 		pass
 	finally:
 		srv.server_close()
-	if restarting.is_set():
+	if restarting.is_set() and not shutting_down.is_set():
 		# Preserve the interpreter, project environment and actual bound port. No command comes from the request.
 		os.execv(sys.executable, command + ["--port", str(srv.server_port)])
 

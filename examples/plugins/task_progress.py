@@ -954,7 +954,10 @@ def register(api):
 			sys.stderr.write(f"error: {ex}\n{usage}\n")
 			return 2
 
-		if not title or not est_raw or not args or args[0].startswith("-"):
+		sep = bool(args) and args[0] == "--"	# F6: description after "--" may start with "-"
+		if sep:
+			del args[0]
+		if not title or not est_raw or not args or (args[0].startswith("-") and not sep):
 			sys.stderr.write(f"error: --title, --est, and task description are required\n{usage}\n")
 			return 2
 
@@ -977,7 +980,7 @@ def register(api):
 			sub += ["--category", category]
 		if batch:
 			sub += ["--batch", batch]
-		sub.append(" ".join(args))
+		sub += (["--"] if sep else []) + [" ".join(args)]
 
 		proc = subprocess.run(sub, capture_output=True, text=True)
 		if proc.stdout:
