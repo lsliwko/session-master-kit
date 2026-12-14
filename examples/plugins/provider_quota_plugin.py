@@ -37,20 +37,25 @@ def _load_pq(kit_dir):
 
 
 def register(api):
+	"""Plugin entry point: register the `quota` command and append provider quota warnings to agent briefs.
+
+	Does nothing when the provider_quota module cannot be loaded.
+	"""
 	kit_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 	pq = _load_pq(kit_dir)
 	if pq is None:
 		return
 
 	def _state_root():
-		sr = getattr(api, "state_root", None)
-		if sr:
-			return sr
-		return os.path.dirname(os.path.dirname(api.state_dir()))
+		"""The kit state dir (general-settings.json, provider-quotas.json): PluginAPI.state_dir is that folder (a str attribute).
+		The project config is resolved by provider_quota itself (config=None)."""
+		sd = getattr(api, "state_dir", None)
+		return sd if isinstance(sd, str) and sd else None
 
 	def _read_gs():
-		gs_path = os.path.join(_state_root(), "general-settings.json")
+		"""Return the general-settings.json dictionary of the kit state directory ({} when missing or unreadable)."""
 		try:
+			gs_path = os.path.join(_state_root(), "general-settings.json")
 			with open(gs_path, encoding="utf-8") as f:
 				d = json.load(f)
 			return d if isinstance(d, dict) else {}

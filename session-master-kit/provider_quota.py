@@ -62,6 +62,27 @@ def _load_providers():
 
 P = _load_providers()
 
+# 10.8.1: cache-only mode (hooks): no live CLI probes (codex app-server, agy usage, configured probe commands); cached results up to
+# CACHE_ONLY_MAX_AGE seconds old are used instead. Live probes run from the dashboard and the `status`/`check` CLI, which refresh
+# the caches. Set by set_cache_only(True) or $SMK_QUOTA_CACHE_ONLY=1.
+CACHE_ONLY = [False]
+CACHE_ONLY_MAX_AGE = 1800.0
+
+
+def set_cache_only(on=True):
+	"""Switch cache-only mode on or off for this process (no live quota probes while on)."""
+	CACHE_ONLY[0] = bool(on)
+
+
+def cache_only():
+	"""Return True when quota probes must use cached results only (set in this process or by SMK_QUOTA_CACHE_ONLY=1)."""
+	return CACHE_ONLY[0] or os.environ.get("SMK_QUOTA_CACHE_ONLY") == "1"
+
+
+def _cache_limit(ttl):
+	"""Return the maximum age in seconds of a usable cached result: `ttl`, or the longer cache-only limit in cache-only mode."""
+	return max(float(ttl), CACHE_ONLY_MAX_AGE) if cache_only() else float(ttl)
+
 
 def _resolve_project_and_config():
 	proj = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (P.env_project_dir() or os.getcwd())
@@ -164,7 +185,7 @@ def save_quota_override(state_dir, provider, remaining_pct=None, window="weekly"
 		json.dump(data, f, indent=2)
 		f.flush()
 		os.fsync(f.fileno())
-	os.replace(tmp, path)
+	P.replace_retry(tmp, path)
 	return True, data[prov]
 
 
@@ -183,7 +204,7 @@ def clear_quota_override(state_dir, provider):
 			json.dump(data, f, indent=2)
 			f.flush()
 			os.fsync(f.fileno())
-		os.replace(tmp, path)
+		P.replace_retry(tmp, path)
 	return True, f"cleared quota override for {prov}"
 
 
@@ -513,7 +534,7 @@ def _probe_codex_app_server(state_dir=None, config=None, now=None, force_refresh
 			ttl = 60.0
 	err_ttl = min(20.0, ttl) if ttl > 0 else 0.0
 	cache_path = os.path.join(state_dir, "codex-rate-limits-cache.json") if state_dir else None
-	if cache_path and not force_refresh and ttl > 0:
+	if cache_path and not force_refresh and (ttl > 0 or cache_only()):
 		try:
 			with open(cache_path, encoding="utf-8") as f:
 				cached = json.load(f)
@@ -521,11 +542,13 @@ def _probe_codex_app_server(state_dir=None, config=None, now=None, force_refresh
 				age = now_ts - float(cached.get("fetched_at") or 0.0)
 				if cached.get("error") and 0.0 <= age < err_ttl:
 					return None
-				if isinstance(cached.get("probe"), dict) and 0.0 <= age < ttl:
+				if isinstance(cached.get("probe"), dict) and 0.0 <= age < _cache_limit(ttl):
 					if not any(float(ep) <= now_ts for ep in cached.get("reset_epochs") or [] if ep):
 						return dict(cached["probe"])
 		except Exception:
 			pass
+	if cache_only():	# 10.8.1: hooks never start the Codex app-server (10 s + 10 s waits); dashboard/CLI refresh the cache
+		return None
 	parsed = _parse_codex_rate_limits_response(_request_codex_rate_limits(codex_bin), now=now_ts)
 	if cache_path:
 		try:
@@ -534,12 +557,7 @@ def _probe_codex_app_server(state_dir=None, config=None, now=None, force_refresh
 				entry = {"fetched_at": now_ts, "codex_bin": codex_bin, "probe": dict(parsed), "reset_epochs": parsed.pop("_reset_epochs", [])}
 			else:
 				entry = {"fetched_at": now_ts, "codex_bin": codex_bin, "error": True}
-			tmp = f"{cache_path}.tmp.{os.getpid()}"
-			with open(tmp, "w", encoding="utf-8") as f:
-				json.dump(entry, f)
-				f.flush()
-				os.fsync(f.fileno())
-			os.replace(tmp, cache_path)
+			P.write_atomic(cache_path, json.dumps(entry))	# 10.8.1: unique tmp + fsync + replace_retry
 		except Exception:
 			if parsed is not None:
 				parsed.pop("_reset_epochs", None)
@@ -771,7 +789,7 @@ def _probe_gemini_agy_usage(state_dir=None, config=None, now=None, force_refresh
 	err_ttl = min(30.0, ttl) if ttl > 0 else 0.0
 	cache_path = os.path.join(state_dir, "agy-usage-cache.json") if state_dir else None
 
-	if cache_path and not force_refresh and ttl > 0:
+	if cache_path and not force_refresh and (ttl > 0 or cache_only()):
 		try:
 			with open(cache_path, encoding="utf-8") as f:
 				cached = json.load(f)
@@ -781,13 +799,15 @@ def _probe_gemini_agy_usage(state_dir=None, config=None, now=None, force_refresh
 				if cached.get("error"):
 					if 0.0 <= age < err_ttl:
 						return None
-				elif isinstance(cached.get("probe"), dict) and 0.0 <= age < ttl:
+				elif isinstance(cached.get("probe"), dict) and 0.0 <= age < _cache_limit(ttl):
 					reset_eps = cached.get("reset_epochs") or []
 					expired_reset = any(fetched_at < float(ep) <= now_ts for ep in reset_eps if ep)
 					if not expired_reset:
 						return dict(cached["probe"])
 		except Exception:
 			pass
+	if cache_only():	# 10.8.1: hooks never run `agy usage` (~3 s, 10 s timeout); dashboard/CLI refresh the cache
+		return None
 
 	parsed = None
 	try:
@@ -805,12 +825,7 @@ def _probe_gemini_agy_usage(state_dir=None, config=None, now=None, force_refresh
 				entry = {"fetched_at": now_ts, "agy_bin": agy_bin, "probe": parsed, "reset_epochs": reset_eps}
 			else:
 				entry = {"fetched_at": now_ts, "agy_bin": agy_bin, "error": True}
-			tmp = f"{cache_path}.tmp.{os.getpid()}"
-			with open(tmp, "w", encoding="utf-8") as f:
-				json.dump(entry, f)
-				f.flush()
-				os.fsync(f.fileno())
-			os.replace(tmp, cache_path)
+			P.write_atomic(cache_path, json.dumps(entry))	# 10.8.1: unique tmp + fsync + replace_retry
 		except Exception:
 			if parsed is not None:
 				parsed.pop("_reset_epochs", None)
@@ -1135,8 +1150,14 @@ def _run_probe_command(cmd, timeout=5):
 	if not cmd:
 		return None
 	try:
-		args = cmd if isinstance(cmd, list) else ["sh", "-c", str(cmd)]
-		proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+		# 10.8.1: a string command runs through the platform shell (cmd.exe on Windows, which has no `sh`)
+		if isinstance(cmd, list):
+			args, shell = cmd, False
+		elif sys.platform.startswith("win"):
+			args, shell = str(cmd), True
+		else:
+			args, shell = ["sh", "-c", str(cmd)], False
+		proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout, shell=shell, stdin=subprocess.DEVNULL)
 		if proc.returncode != 0:
 			return None
 		out = (proc.stdout or "").strip()
@@ -1144,6 +1165,8 @@ def _run_probe_command(cmd, timeout=5):
 			return None
 		if out.startswith("{"):
 			d = json.loads(out)
+			if not (isinstance(d, dict) and d.get("remaining_pct") is not None):
+				return None	# 10.8.1: JSON without remaining_pct (e.g. {"used_pct": 90}) is no remaining-% signal
 			if isinstance(d, dict) and d.get("remaining_pct") is not None:
 				return {
 					"remaining_pct": round(max(0.0, min(100.0, float(d["remaining_pct"]))), 1),
@@ -1152,7 +1175,8 @@ def _run_probe_command(cmd, timeout=5):
 					"source": "probe-cmd",
 					"detail": str(d.get("detail") or f"CLI probe: {float(d['remaining_pct']):.0f}% remaining"),
 				}
-		m = re.search(r"(\d+(?:\.\d+)?)\s*%?", out)
+		# 10.8.1: the number directly before a "%" (not the first number: "5h window: 72% left" is 72), or a bare number output
+		m = re.search(r"(\d+(?:\.\d+)?)\s*%", out) or re.match(r"^(\d+(?:\.\d+)?)$", out)
 		if m:
 			pct = round(max(0.0, min(100.0, float(m.group(1)))), 1)
 			return {
@@ -1242,7 +1266,7 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 			}
 
 	# 2. Optional user-configured CLI probe command
-	if probe is None and isinstance(config, dict):
+	if probe is None and isinstance(config, dict) and not cache_only():
 		pq_cfg = config.get("provider_quotas")
 		cmds = pq_cfg.get("probe_commands") if isinstance(pq_cfg, dict) else None
 		if isinstance(cmds, dict) and cmds.get(prov):
@@ -1302,8 +1326,8 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 	}
 
 
-def probe_all_providers(state_dir=None, config=None, general_settings=None, now=None, force_refresh=False):
-	"""Probe quota status for every known provider."""
+def probe_all_providers(state_dir=None, config=None, general_settings=None, now=None, force_refresh=False, providers=None):
+	"""Probe quota status for every known provider (10.8.1: or only PROVIDERS, e.g. the enabled ones)."""
 	now_ts = time.time() if now is None else float(now)
 	if state_dir is None or config is None:
 		_proj, def_state, def_cfg = _resolve_project_and_config()
@@ -1311,9 +1335,10 @@ def probe_all_providers(state_dir=None, config=None, general_settings=None, now=
 		config = config if config is not None else def_cfg
 	stats = _collect_local_stats_usage(state_dir, config=config, now=now_ts)
 	overrides = load_quota_overrides(state_dir)
+	pool = [p for p in (providers if providers is not None else P.PROVIDERS) if p in P.PROVIDERS]
 	return {
 		p: probe_provider_quota(p, state_dir=state_dir, config=config, general_settings=general_settings, now=now_ts, _stats=stats, _overrides=overrides, force_refresh=force_refresh)
-		for p in P.PROVIDERS
+		for p in pool
 	}
 
 
@@ -1356,6 +1381,16 @@ def rank_providers_by_quota(providers, quotas, local_providers=None):
 	return sorted(providers, key=lambda p: provider_quota_rank_key(p, qmap.get(p), local_providers=local_providers))
 
 
+def _provider_present(provider):
+	"""Installed/reachable on this machine: local providers must answer (Ollama), cloud providers need their CLI or config dir."""
+	try:
+		if provider in getattr(P, "LOCAL_PROVIDERS", ()):
+			return P.probe_ollama_models(timeout=0.5)[0] != "unavailable"
+		return bool(P.detect_provider_available(provider))
+	except Exception:
+		return False
+
+
 def check_delegation(provider, state_dir=None, config=None, general_settings=None, enabled_providers=None, now=None, force_refresh=False):
 	"""Evaluate whether delegating work to PROVIDER is advisable given current quota & thresholds."""
 	prov = str(provider or "").strip().lower()
@@ -1364,7 +1399,8 @@ def check_delegation(provider, state_dir=None, config=None, general_settings=Non
 		return {"allowed": False, "provider": prov, "status": "unknown", "reason": f"unknown provider: {prov}", "alternatives": [], "ranked_providers": []}
 	q = all_q[prov]
 	th = q["thresholds"]
-	full_pool = [p for p in (enabled_providers or P.PROVIDERS) if p in all_q]
+	# 10.8.1: without an enabled list only providers that are installed here (CLI / config dir, Ollama answering) are suggested
+	full_pool = [p for p in (enabled_providers or [x for x in P.PROVIDERS if x == prov or _provider_present(x)]) if p in all_q]
 	ranked_all = rank_providers_by_quota(full_pool, all_q)
 	pool = [p for p in ranked_all if p != prov]
 	alts = [p for p in pool if all_q[p]["status"] in ("ok", "unknown")]

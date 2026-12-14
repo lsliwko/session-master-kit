@@ -39,7 +39,9 @@ def task_name_hint(inp):
 		import re
 		m = re.search(r"([\w.\-]+)\.md", (inp.get("prompt") or "").split("agent-status/", 1)[1])
 		job = m.group(1)
-		state = P.env_state_dir() or os.path.normpath(os.path.join(PROJECT, os.path.expanduser(CONFIG.get("state_dir", ".claude/state"))))
+		# 10.8.1: same state dir as master.py: env, else config "state_dir", else ~/.cache/claude-master/<project folder name>
+		state = P.env_state_dir() or (os.path.normpath(os.path.join(PROJECT, os.path.expanduser(CONFIG["state_dir"]))) if CONFIG.get("state_dir")
+		                              else os.path.expanduser("~/.cache/claude-master/" + os.path.basename(PROJECT)))
 		with open(os.path.join(state, "procs.json")) as f:
 			tasks = []
 			for e in json.load(f):

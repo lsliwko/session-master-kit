@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 
 
@@ -153,7 +154,7 @@ def _inspect_sqlite_db(rel, full):
 	probe_ms = None
 	conn = None
 	try:
-		conn = sqlite3.connect(f"file:{full}?mode=ro", uri=True, timeout=1.0)
+		conn = sqlite3.connect(P.sqlite_ro_uri(full), uri=True, timeout=1.0)	# 10.8.1: percent-encoded file URI
 		conn.execute("PRAGMA query_only = ON")
 		tp0 = time.perf_counter()
 		conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
@@ -507,6 +508,59 @@ def _collect_window_breakdowns(stats_rows):
 
 
 _HOURLY_CACHE = {}
+_USAGE_ROWS_CACHE = {}	# transcript path -> {"ino", "offset", "rows": {message id: (epoch, in, cache_creation, out, cache_read)}}
+_USAGE_ROWS_LOCK = threading.Lock()
+
+
+def _claude_usage_rows(path):
+	"""Usage rows of a Claude Code JSONL transcript, first row per message id. Reads only bytes appended since the last call
+	(complete lines); a shrunk or replaced file is read again from the start. Lines without a "usage" key are not parsed.
+	Serialized: the dashboard serves requests on several threads."""
+	with _USAGE_ROWS_LOCK:
+		return _claude_usage_rows_locked(path)
+
+
+def _evict_usage_rows(current_paths):
+	"""10.8.1: drop cached transcripts that are no longer discovered (deleted/archived), so a long-running dashboard does not grow."""
+	with _USAGE_ROWS_LOCK:
+		for p in [p for p in _USAGE_ROWS_CACHE if p not in current_paths]:
+			_USAGE_ROWS_CACHE.pop(p, None)
+
+
+def _claude_usage_rows_locked(path):
+	"""Parse the lines appended to a transcript since the cached offset and return all cached usage rows; the caller holds the lock.
+
+	Only complete lines are consumed; a truncated or replaced file resets the cache entry.
+	"""
+	st = os.stat(path)
+	ent = _USAGE_ROWS_CACHE.get(path)
+	if ent is None or ent["ino"] != st.st_ino or st.st_size < ent["offset"]:
+		ent = {"ino": st.st_ino, "offset": 0, "rows": {}}
+		_USAGE_ROWS_CACHE[path] = ent
+	if st.st_size > ent["offset"]:
+		with open(path, "rb") as f:
+			f.seek(ent["offset"])
+			data = f.read()
+		end = data.rfind(b"\n")
+		if end >= 0:
+			ent["offset"] += end + 1
+			rows = ent["rows"]
+			for raw in data[:end + 1].splitlines():
+				if b'"usage"' not in raw:
+					continue
+				try:
+					r = json.loads(raw.decode("utf-8", errors="replace"))
+				except ValueError:
+					continue
+				if not isinstance(r, dict) or r.get("type") != "assistant":
+					continue
+				m = r.get("message") or {}
+				mid = m.get("id")
+				u = m.get("usage")
+				if u and mid not in rows:
+					rows[mid] = (_iso_to_utc_epoch(r.get("timestamp")), u.get("input_tokens"), u.get("cache_creation_input_tokens"),
+					             u.get("output_tokens"), u.get("cache_read_input_tokens"))
+	return list(ent["rows"].values())
 
 
 def _iso_to_utc_epoch(s):
@@ -676,25 +730,12 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 							     ev.get("input"), ev.get("cache_creation"),
 							     ev.get("output"), ev.get("cache_read"), 1)
 				else:
-					seen = set()
-					with open(path, encoding="utf-8", errors="replace") as f:
-						for line in f:
-							try:
-								r = json.loads(line)
-							except ValueError:
-								continue
-							if not isinstance(r, dict) or r.get("type") != "assistant":
-								continue
-							m = r.get("message") or {}
-							mid = m.get("id")
-							u = m.get("usage")
-							if u and mid not in seen:
-								seen.add(mid)
-								_add(s_prov, _iso_to_utc_epoch(r.get("timestamp")),
-								     u.get("input_tokens"), u.get("cache_creation_input_tokens"),
-								     u.get("output_tokens"), u.get("cache_read_input_tokens"), 1)
+					for ts_epoch, inp, cc, out, cr in _claude_usage_rows(path):
+						_add(s_prov, ts_epoch, inp, cc, out, cr, 1)
 			except Exception:
 				continue
+
+	_evict_usage_rows({p for s in sessions for p, _k in (s.get("files") or [])})
 
 	# Fallback for stats_rows whose transcript file was not parsed on disk (e.g. synthetic fixtures or moved logs)
 	for r in stats_rows or []:
@@ -706,6 +747,12 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 			continue
 		if fp and os.path.abspath(os.path.join(M.PROJECT, fp)) in parsed_paths:
 			continue
+		# 10.8.1: session-stats stores Claude rows relative to ~/.claude/projects/<mangled>/ ("<sid>.jsonl",
+		# "<sid>/subagents/agent-x.jsonl"): such a row is the same transcript as a parsed path ending in it (no second count)
+		if fp and not os.path.isabs(fp):
+			tail = os.sep + os.path.normpath(fp)
+			if any(p.endswith(tail) for p in parsed_paths):
+				continue
 		st_ep = _iso_to_utc_epoch(r.get("start"))
 		if st_ep is None and r.get("start"):
 			try:

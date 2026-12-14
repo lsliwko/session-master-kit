@@ -167,8 +167,11 @@ def provider_policy_notice():
 	quotas = {}
 	thresholds = {}
 	if pq is not None and enabled:
+		# 10.8.1: cache-only (no codex app-server / agy usage / probe commands in the prompt path; the dashboard and `quota status`
+		# refresh the caches) and only the enabled providers (was: all providers on every prompt)
 		try:
-			quotas = pq.probe_all_providers(state_dir=STATE, config=_FULL_CFG, general_settings=gs)
+			pq.set_cache_only(True)
+			quotas = pq.probe_all_providers(state_dir=STATE, config=_FULL_CFG, general_settings=gs, providers=enabled)
 			thresholds = pq.resolve_thresholds(config=_FULL_CFG, general_settings=gs)
 		except Exception:
 			quotas = {}
@@ -323,7 +326,38 @@ def shared_rag_notice():
 	)
 
 
+def _policy_budget():
+	"""Seconds the provider policy may take inside the prompt hook ($MAIN_CONTEXT_POLICY_BUDGET, default 3; hook timeout is 10)."""
+	try:
+		return max(0.1, float(os.environ.get("MAIN_CONTEXT_POLICY_BUDGET") or 3.0))
+	except ValueError:
+		return 3.0
+
+
+def _time_boxed(fn, seconds):
+	"""10.8.1: run FN in a daemon thread; None when it does not finish within SECONDS (the hook then emits the rest without it)."""
+	import threading
+	box = []
+	t = threading.Thread(target=lambda: box.append(_safe(fn)), daemon=True)
+	t.start()
+	t.join(seconds)
+	return box[0] if box else None
+
+
+def _safe(fn):
+	"""Call `fn()` and return its result, or None when it raises."""
+	try:
+		return fn()
+	except Exception:
+		return None
+
+
 def main():
+	"""Hook entry point: at each user prompt inject the context-size banner, unread inbox notice, provider policy and search notices.
+
+	`--check TRANSCRIPT` runs the dry run instead. Sub-agents only receive the search notice. Disabled by MAIN_CONTEXT_OFF=1 or
+	the `enabled` setting.
+	"""
 	if len(sys.argv) == 3 and sys.argv[1] == "--check":
 		sys.exit(check(sys.argv[2]))
 	if os.environ.get("MAIN_CONTEXT_OFF") == "1" or CFG.get("enabled") is False:
@@ -349,9 +383,9 @@ def main():
 	is_subagent = bool(tp and "subagents" in tp.replace("\\", "/").split("/")[:-1])
 	msg = None
 	if tp and os.path.isfile(tp) and not is_subagent:
-		msg = message(last_context(tp), path=tp)
+		msg = message(last_context(tp), path=tp)	# 10.8.1: the context banner is computed first and always emitted
 	inbox_msg = None if is_subagent else unread_inbox_notice()
-	policy_msg = None if is_subagent else provider_policy_notice()
+	policy_msg = None if is_subagent else _time_boxed(provider_policy_notice, _policy_budget())
 	combined = "\n".join([x for x in ([msg, inbox_msg, policy_msg, rag_msg] + nudges) if x])
 	P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", combined or None)
 

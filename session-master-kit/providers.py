@@ -20,6 +20,98 @@ import shutil
 import sys
 import time
 
+
+# ---- 10.8.1: Windows-safe atomic file operations. On Windows os.replace()/os.unlink() fail with PermissionError (WinError 5/32)
+# while any other process has the target open (Python opens files without FILE_SHARE_DELETE), and open() fails the same way while
+# a replace onto that file is in progress. Every kit writer/reader of shared state uses these helpers: they retry PermissionError
+# with a short jittered backoff for up to RETRY_SECONDS and then raise the last error. POSIX never hits the retry path.
+RETRY_SECONDS = 2.0
+
+
+def _retry_sleep(attempt):
+	"""Return the jittered backoff in seconds before retry number `attempt` (exponential, at most 0.1 s)."""
+	import random
+	return min(0.1, 0.005 * (2 ** min(int(attempt), 8))) * (0.5 + random.random() / 2)
+
+
+def replace_retry(tmp, dst, seconds=None):
+	"""os.replace(TMP, DST), retried on PermissionError for up to SECONDS (default RETRY_SECONDS)."""
+	deadline = time.time() + (RETRY_SECONDS if seconds is None else seconds)
+	n = 0
+	while True:
+		try:
+			os.replace(tmp, dst)
+			return
+		except PermissionError:
+			if time.time() >= deadline:
+				raise
+			time.sleep(_retry_sleep(n))
+			n += 1
+
+
+def unlink_retry(path, seconds=None, missing_ok=True):
+	"""os.unlink(PATH), retried on PermissionError; a missing file is fine when MISSING_OK. -> True when the file was removed."""
+	deadline = time.time() + (RETRY_SECONDS if seconds is None else seconds)
+	n = 0
+	while True:
+		try:
+			os.unlink(path)
+			return True
+		except FileNotFoundError:
+			if missing_ok:
+				return False
+			raise
+		except PermissionError:
+			if time.time() >= deadline:
+				raise
+			time.sleep(_retry_sleep(n))
+			n += 1
+
+
+def open_retry(path, mode="r", seconds=None, **kw):
+	"""open(PATH, MODE, **KW), retried on PermissionError (a concurrent replace onto PATH on Windows). FileNotFoundError is raised at once."""
+	deadline = time.time() + (RETRY_SECONDS if seconds is None else seconds)
+	if "b" not in mode:
+		kw.setdefault("encoding", "utf-8")
+	n = 0
+	while True:
+		try:
+			return open(path, mode, **kw)
+		except PermissionError:
+			if time.time() >= deadline:
+				raise
+			time.sleep(_retry_sleep(n))
+			n += 1
+
+
+def sqlite_ro_uri(path):
+	"""10.8.1: read-only SQLite URI for PATH with the path percent-encoded ('?', '#', '%' and Windows drive paths are safe)."""
+	import pathlib
+	return pathlib.Path(os.path.abspath(path)).as_uri() + "?mode=ro"
+
+
+_TMP_SEQ = __import__("itertools").count()
+
+
+def write_atomic(path, data, fsync=True):
+	"""Write DATA (str or bytes) to a unique sibling temp file, fsync it, then replace_retry() it into PATH; the temp file is removed on error."""
+	os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+	tmp = "%s.tmp.%d.%d.%d" % (path, os.getpid(), int(time.time() * 1e6), next(_TMP_SEQ))	# unique per process and per call
+	raw = data.encode("utf-8") if isinstance(data, str) else data
+	try:
+		with open(tmp, "wb") as f:
+			f.write(raw)
+			if fsync:
+				f.flush()
+				os.fsync(f.fileno())
+		replace_retry(tmp, path)
+	except BaseException:
+		try:
+			os.unlink(tmp)
+		except OSError:
+			pass
+		raise
+
 PROVIDERS = (
 	"claude",
 	"gemini",
@@ -151,6 +243,26 @@ def detect_ollama_models(timeout=0.5):
 	return models
 
 
+def ollama_base_url(value=None):
+	"""10.8.1: client URL from OLLAMA_HOST: scheme defaults to http, port to 11434 (Ollama's own default when the value has no port,
+	e.g. the documented bind value 0.0.0.0), and the wildcard bind addresses 0.0.0.0 / [::] are reached via the loopback address."""
+	host = (os.environ.get("OLLAMA_HOST") if value is None else value) or "http://127.0.0.1:11434"
+	host = host.strip().rstrip("/")
+	scheme = "http"
+	if "://" in host:
+		scheme, host = host.split("://", 1)
+	hostport, _, path = host.partition("/")
+	if hostport.startswith("["):	# IPv6 literal
+		h, _, rest = hostport[1:].partition("]")
+		port = rest[1:] if rest.startswith(":") else ""
+		h = "[" + ("::1" if h in ("::", "") else h) + "]"
+	else:
+		h, _, port = hostport.partition(":")
+		h = "127.0.0.1" if h in ("0.0.0.0", "") else h
+	port = port or ("443" if scheme == "https" else "11434")
+	return "%s://%s:%s%s" % (scheme, h, port, ("/" + path) if path else "")
+
+
 def probe_ollama_models(timeout=0.5):
 	"""Return (status, models): available, empty, or unavailable for the local Ollama metadata endpoint."""
 	env_override = os.environ.get("SESSION_MASTER_OLLAMA_MODELS")
@@ -161,10 +273,7 @@ def probe_ollama_models(timeout=0.5):
 			if s and s not in out:
 				out.append(s)
 		return ("available" if out else "empty"), out
-	host = (os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434").strip()
-	if not host.startswith(("http://", "https://")):
-		host = "http://" + host
-	url = host.rstrip("/") + "/api/tags"
+	url = ollama_base_url() + "/api/tags"
 	try:
 		import urllib.request
 		timeout = max(0.05, min(float(timeout), 2.0))
@@ -277,6 +386,7 @@ _TOOL_ALIASES = {
 	"write": "Write",
 	"create": "Write",
 	"read": "Read",
+	"view": "Read",
 	"glob": "Glob",
 	"grep": "Grep",
 	"task": "Agent",
@@ -617,6 +727,13 @@ def detect_hook_protocol(data):
 		return "windsurf"
 	if "copilot_version" in data or data.get("hook_event_name") in ("preToolUse", "postToolUse", "sessionStart"):
 		return "copilot"
+	# 10.8.1: Copilot CLI hook payloads are camelCase ({timestamp, cwd, toolName, toolArgs[, toolResult]}, sessionStart/
+	# userPromptSubmitted: {timestamp, cwd, source|prompt}, optional sessionId) and carry no event name or version field.
+	if "toolName" in data or "toolArgs" in data or "toolResult" in data or (
+		"sessionId" in data and "hook_event_name" not in data and "session_id" not in data
+	) or ("timestamp" in data and "cwd" in data and ("initialPrompt" in data or "source" in data or "prompt" in data)
+	      and "hook_event_name" not in data and "session_id" not in data):
+		return "copilot"
 	if "codex_session_id" in data or data.get("provider") == "gpt" or (
 		"turn_id" in data and data.get("hook_event_name") in ("PreToolUse", "PostToolUse")
 	):
@@ -722,12 +839,19 @@ def normalize_hook_payload(data):
 			inp.setdefault("subagent_type", raw_inp.get("agent_type") or "")
 		elif raw_tool in ("run_shell_command", "shell", "local_shell", "exec_command", "bash", "execute_bash", "execute_command"):
 			inp.setdefault("command", raw_inp.get("command") or raw_inp.get("cmd") or "")
-		elif raw_tool in ("replace", "write_file", "read_file", "apply_patch", "edit", "write", "create", "read", "fs_write", "fs_read"):
+		elif raw_tool in ("replace", "write_file", "read_file", "apply_patch", "edit", "write", "create", "read", "view", "fs_write", "fs_read"):
 			inp.setdefault("file_path", raw_inp.get("file_path") or raw_inp.get("path") or raw_inp.get("file") or "")
 		if canon:
 			norm["tool_name"] = canon
 			norm["raw_tool_name"] = raw_tool
 			norm["tool_input"] = inp
+		if proto == "copilot":	# 10.8.1: camelCase payload fields -> the Claude-style keys the hooks read
+			if data.get("sessionId") and not data.get("session_id"):
+				norm["session_id"] = data.get("sessionId")
+			if "toolResult" in data and "tool_response" not in data:
+				norm["tool_response"] = data.get("toolResult")
+			if data.get("initialPrompt") and not data.get("prompt"):
+				norm["prompt"] = data.get("initialPrompt")
 		return proto, norm
 
 	return proto, norm
@@ -841,10 +965,11 @@ def _nudge_fresh(x, now, ttl):
 
 
 def _nudge_write(nf, st):
+	"""Write the pending-nudges dictionary `st` to the file `nf` through a temp file."""
 	tmp = nf + ".tmp." + str(os.getpid())
 	with open(tmp, "w", encoding="utf-8") as f:
 		json.dump(st, f)
-	os.replace(tmp, nf)
+	replace_retry(tmp, nf)
 
 
 def queue_antigravity_nudge(state_dir, session_id, msg, max_per_session=5, ttl=None, now=None):
@@ -986,6 +1111,7 @@ def _load_project_mention_cache(project_dir):
 
 
 def _flush_project_mention_cache():
+	"""Write the project-mention cache to disk when it changed, keeping at most the newest 400 entries once it passes 500."""
 	global _PROJ_MENTION_CACHE_DIRTY
 	if not _PROJ_MENTION_CACHE_DIRTY or not _PROJ_MENTION_CACHE_FILE:
 		return
@@ -998,13 +1124,17 @@ def _flush_project_mention_cache():
 		tmp = f"{_PROJ_MENTION_CACHE_FILE}.tmp.{os.getpid()}"
 		with open(tmp, "w", encoding="utf-8") as f:
 			json.dump(trimmed, f)
-		os.replace(tmp, _PROJ_MENTION_CACHE_FILE)
+		replace_retry(tmp, _PROJ_MENTION_CACHE_FILE)
 		_PROJ_MENTION_CACHE_DIRTY = False
 	except Exception:
 		pass
 
 
 def _file_mentions_project(path, project_dir, head_bytes=131072):
+	"""Return True when the first `head_bytes` of the file `path` contain the project path as a whole path (not a longer prefix match).
+
+	Results are cached per file, keyed by size and modification time.
+	"""
 	global _PROJ_MENTION_CACHE_DIRTY
 	norm_p = os.path.abspath(project_dir).rstrip("/\\")
 	_load_project_mention_cache(norm_p)
@@ -1014,7 +1144,7 @@ def _file_mentions_project(path, project_dir, head_bytes=131072):
 		mt = int(st.st_mtime)
 	except OSError:
 		return False
-	ckey = f"v2|{path}|{norm_p}|{head_bytes}"
+	ckey = f"v3|{path}|{norm_p}|{head_bytes}"	# 10.8.1: v3 = boundary-aware match (v2 entries matched path prefixes)
 	ent = _PROJ_MENTION_CACHE.get(ckey)
 	if isinstance(ent, dict):
 		# Once file exceeds head_bytes, first head_bytes are immutable; otherwise validate size+mtime
@@ -1029,7 +1159,9 @@ def _file_mentions_project(path, project_dir, head_bytes=131072):
 			chunk = f.read(head_bytes).decode("utf-8", "replace")
 	except OSError:
 		return False
-	matched = norm_p in chunk or norm_p.replace("\\", "/") in chunk or json.dumps(norm_p)[1:-1] in chunk
+	# 10.8.1: the path must end at a quote, separator, whitespace or end of text: /x/proj never matches /x/proj-b
+	matched = any(re.search(re.escape(c) + r"(?=[\"'/\\\s,}\]]|$)", chunk)
+	              for c in dict.fromkeys((norm_p, norm_p.replace("\\", "/"), json.dumps(norm_p)[1:-1])) if c)
 	_PROJ_MENTION_CACHE[ckey] = {"match": matched, "sz": sz, "mt": mt}
 	_PROJ_MENTION_CACHE_DIRTY = True
 	return matched
@@ -1290,6 +1422,22 @@ def _clean_agy_args(args):
 	return {k: _unquote_arg(v) for k, v in args.items()}
 
 
+def _inclusive_input(inp, cached):
+	"""10.8.1: Codex `input_tokens` and Gemini `input` (promptTokenCount) already INCLUDE the cached part (cached <= input). Returns
+	(context tokens, uncached input). A record with cached > input is treated as separate counts (input + cached)."""
+	inp, cached = int(inp or 0), int(cached or 0)
+	if cached <= inp:
+		return inp, inp - cached
+	return inp + cached, inp
+
+
+def _claude_usage_real(r, u):
+	"""10.8.1: False for Claude `<synthetic>` records (API error / interrupted turn) and all-zero usage: they are not a model request."""
+	if ((r.get("message") or {}).get("model") or "") == "<synthetic>":
+		return False
+	return any(int(u.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"))
+
+
 def last_context_tokens(path, main_only=False, nbytes=524288):
 	"""Return the last request's total context tokens (input + cache_read + cache_creation) for any provider."""
 	fmt = detect_transcript_format(path)
@@ -1300,7 +1448,7 @@ def last_context_tokens(path, main_only=False, nbytes=524288):
 			for m in reversed(doc.get("messages") or []):
 				t = m.get("tokens") or {}
 				if t:
-					return int(t.get("input") or 0) + int(t.get("cached") or 0)
+					return _inclusive_input(t.get("input"), t.get("cached"))[0]
 		except Exception:
 			pass
 		return 0
@@ -1329,14 +1477,14 @@ def last_context_tokens(path, main_only=False, nbytes=524288):
 			info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
 			u = info.get("last_token_usage") or info.get("total_token_usage") or r.get("usage")
 			if isinstance(u, dict) and (u.get("input_tokens") or u.get("cached_input_tokens")):
-				return int(u.get("input_tokens") or 0) + int(u.get("cached_input_tokens") or 0)
+				return _inclusive_input(u.get("input_tokens"), u.get("cached_input_tokens"))[0]	# 10.8.1: cached is part of input
 		else:
 			if r.get("type") != "assistant":
 				continue
 			if main_only and r.get("isSidechain"):
 				continue
 			u = (r.get("message") or {}).get("usage")
-			if u:
+			if u and isinstance(u, dict) and _claude_usage_real(r, u):	# 10.8.1: skip <synthetic> / all-zero records
 				return int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
 	return 0
 
@@ -1543,7 +1691,9 @@ def parse_gemini_cli_transcript(path):
 				"kind": "request",
 				"ts": ts,
 				"model": m.get("model") or "",
-				"input": int(t.get("input") or 0),
+				# 10.8.1: Gemini `input` (promptTokenCount) includes `cached` (cachedContentTokenCount): uncached part only;
+				# `thoughts` are NOT part of `output` (candidatesTokenCount) and stay added.
+				"input": _inclusive_input(t.get("input"), t.get("cached"))[1],
 				"cache_read": int(t.get("cached") or 0),
 				"cache_creation": 0,
 				"output": int(t.get("output") or 0) + int(t.get("thoughts") or 0),
@@ -1593,15 +1743,20 @@ def parse_codex_transcript(path, include_timing=False, include_agents=False):
 				info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
 				u = info.get("last_token_usage") or {}
 				if u:
+					# 10.8.1: Codex usage is inclusive: cached_input_tokens (and cache_write_input_tokens) are PART of input_tokens and
+					# reasoning_output_tokens is PART of output_tokens (total_tokens == input_tokens + output_tokens): count each once.
+					cached = int(u.get("cached_input_tokens") or 0)
+					_ctx, fresh = _inclusive_input(u.get("input_tokens"), cached)
+					cwrite = min(int(u.get("cache_write_input_tokens") or 0), fresh)
 					events.append({
 						"kind": "request",
 						"ts": ts,
 						"model": model or payload.get("model") or "gpt",
 						**({"effort": effort} if isinstance(effort, str) and effort else {}),
-						"input": int(u.get("input_tokens") or 0),
-						"cache_read": int(u.get("cached_input_tokens") or 0),
-						"cache_creation": 0,
-						"output": int(u.get("output_tokens") or 0) + int(u.get("reasoning_output_tokens") or 0),
+						"input": fresh - cwrite,
+						"cache_read": cached,
+						"cache_creation": cwrite,
+						"output": int(u.get("output_tokens") or 0),
 						"tool_uses": [],
 					})
 			elif rtype == "response_item":

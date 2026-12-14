@@ -210,6 +210,10 @@ def _read_general_settings(master_provider=None):
 	catalog = []
 	local_provs = set(getattr(P, "LOCAL_PROVIDERS", ("ollama",)))
 	ollama_status, ollama_installed = P.probe_ollama_models() if hasattr(P, "probe_ollama_models") else ("unavailable", [])
+	try:	# 10.8.1: one quality summary per snapshot (was re-read once per provider inside the loop)
+		quality_by_provider = (MQ.summarize_by_provider_and_model(M.PROJECT, M.CONFIG).get("by_provider") or {}) if MQ else {}
+	except Exception:
+		quality_by_provider = {}
 	for pid in P.PROVIDERS:
 		tiers = cfg_tiers.get(pid) if isinstance(cfg_tiers.get(pid), dict) else P.DEFAULT_MODEL_TIERS.get(pid, {})
 		is_local = pid in local_provs
@@ -265,7 +269,7 @@ def _read_general_settings(master_provider=None):
 			"instructions": str(prule.get("instructions") or ""),
 			"complexity": str(prule.get("complexity") or ""),
 			**P.context_limits(pid, M.CONFIG, raw),
-			"quality_summary": ((MQ.summarize_by_provider_and_model(M.PROJECT, M.CONFIG).get("by_provider") or {}).get(pid) if MQ else None),
+			"quality_summary": quality_by_provider.get(pid) if MQ else None,
 		})
 	# Order: enabled first, then detected, then remaining — within each group prefer remaining quota and deprioritize low/exhausted
 	order_idx = {pid: idx for idx, pid in enumerate(P.PROVIDERS)}
@@ -473,7 +477,7 @@ def _save_general_settings(
 		tmp = f"{path}.tmp.{os.getpid()}"
 		with open(tmp, "w", encoding="utf-8") as f:
 			json.dump(doc, f, indent=2)
-		os.replace(tmp, path)
+		P.replace_retry(tmp, path)
 	except OSError as ex:
 		return False, {"error": f"failed to write general settings: {ex}"}
 
@@ -554,7 +558,7 @@ def _load_task_progress_db():
 					w.close()
 			except Exception:
 				pass
-			conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+			conn = sqlite3.connect(P.sqlite_ro_uri(db_path), uri=True, timeout=2.0)	# 10.8.1: percent-encoded file URI
 			cur = conn.execute("SELECT * FROM task_progress")
 			cols = [d[0] for d in cur.description]
 			for row in cur.fetchall():
@@ -1147,8 +1151,48 @@ def _active_agent_stats(agents, rows, lock=None):
 	return result
 
 
+_SNAP_FLIGHT = {"lock": threading.Lock(), "event": None}
+
+
+def shared_snapshot():
+	"""10.8.1: single-flight snapshot for the HTTP server: a request that arrives while another request computes a snapshot waits
+	for that one and reuses it (N parallel page loads = one computation, not N). Nothing is cached after the computation ends."""
+	with _SNAP_FLIGHT["lock"]:
+		ev = _SNAP_FLIGHT["event"]
+		leader = ev is None
+		if leader:
+			ev = _SNAP_FLIGHT["event"] = threading.Event()
+			ev.result, ev.error = None, None
+	if not leader:
+		if ev.wait(120) and ev.error is None and ev.result is not None:
+			return ev.result
+		return collect_snapshot()
+	try:
+		ev.result = collect_snapshot()
+		return ev.result
+	except BaseException as ex:
+		ev.error = ex
+		raise
+	finally:
+		with _SNAP_FLIGHT["lock"]:
+			_SNAP_FLIGHT["event"] = None
+		ev.set()
+
+
 def collect_snapshot():
-	"""Assemble live project snapshot from master.json, procs.json, ledger.jsonl, file-locks.json, and session-stats.jsonl."""
+	"""Assemble live project snapshot from master.json, procs.json, ledger.jsonl, file-locks.json, and session-stats.jsonl.
+	10.8.1: one process-table read for the whole snapshot (was one `ps -p PID` per registry entry on macOS)."""
+	if hasattr(M, "proc_table_snapshot"):
+		with M.proc_table_snapshot():
+			return _collect_snapshot()
+	return _collect_snapshot()
+
+
+def _collect_snapshot():
+	"""Build the dictionary the dashboard renders: master lock, processes, tasks, questions, token statistics and context gauges.
+
+	Reads the lock, the process registry, the inbox, the file locks and session-stats.jsonl; refreshes the statistics first.
+	"""
 	_maybe_refresh_stats()
 	lock = M.read_lock() or {}
 	master_state = M.owner_state(lock)
@@ -1579,6 +1623,7 @@ def _load_task_model_overrides():
 
 
 def _save_task_model_override(tid, provider="", model=""):
+	"""Store the provider and model chosen for task `tid` in the model-override file; both empty removes the override."""
 	path = _task_model_overrides_path()
 	os.makedirs(os.path.dirname(path), exist_ok=True)
 	data = _load_task_model_overrides()
@@ -1595,7 +1640,7 @@ def _save_task_model_override(tid, provider="", model=""):
 		json.dump(data, f, indent=2)
 		f.flush()
 		os.fsync(f.fileno())
-	os.replace(tmp, path)
+	P.replace_retry(tmp, path)
 
 
 def _task_priority_overrides_path():
@@ -1612,6 +1657,7 @@ def _load_task_priority_overrides():
 
 
 def _save_task_priority_override(tid, imp):
+	"""Store the importance `imp` chosen for task `tid` in task-priorities.json (written through a temp file and replaced)."""
 	path = _task_priority_overrides_path()
 	os.makedirs(os.path.dirname(path), exist_ok=True)
 	data = _load_task_priority_overrides()
@@ -1621,7 +1667,7 @@ def _save_task_priority_override(tid, imp):
 		json.dump(data, f, indent=2)
 		f.flush()
 		os.fsync(f.fileno())
-	os.replace(tmp, path)
+	P.replace_retry(tmp, path)
 
 
 def _lookup_open_task(tid):
@@ -1906,7 +1952,7 @@ def _close_task(tid, outcome="done", result=""):
 	master_py = os.path.join(KIT_DIR, "master.py")
 	try:
 		proc = subprocess.run(
-			[sys.executable, "-I", master_py, "t-done", str(n), "--outcome", clean_out, clean_res],
+			[sys.executable, "-I", master_py, "t-done", str(n), "--outcome", clean_out, "--", clean_res],	# 10.8.1: "--": result may start with "-"
 			cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=20,
 		)
 	except Exception as ex:
@@ -2037,6 +2083,10 @@ def _handle_server_error(srv, request, client_address):
 
 
 def serve(port=8765):
+	"""Run the dashboard HTTP server on 127.0.0.1:`port` until it is shut down or restarted.
+
+	Serves the HTML page, the JSON snapshot API and the task and shutdown actions; requests with a foreign Host header are refused.
+	"""
 	server_id = os.urandom(16).hex()
 	restarting = threading.Event()
 	shutting_down = threading.Event()
@@ -2044,6 +2094,8 @@ def serve(port=8765):
 	command = [sys.executable, "-I", os.path.abspath(__file__)]
 
 	class Handler(BaseHTTPRequestHandler):
+		"""Request handler of the dashboard: JSON and HTML responses plus the POST actions."""
+
 		def log_message(self, fmt, *args):
 			pass
 
@@ -2064,6 +2116,7 @@ def serve(port=8765):
 			return False
 
 		def do_GET(self):
+			"""Answer GET requests: kit-update info, server id, favicon, the JSON snapshot or the rendered HTML page."""
 			if not self._host_ok():
 				return
 			if self.path == "/api/kit-update":
@@ -2081,7 +2134,7 @@ def serve(port=8765):
 				self.end_headers()
 				self.wfile.write(body)
 				return
-			snap = collect_snapshot()
+			snap = shared_snapshot()	# 10.8.1: single-flight
 			if self.path.startswith("/api/snapshot"):
 				self._send_json(200, snap)
 				return
@@ -2276,7 +2329,13 @@ def serve(port=8765):
 		srv.server_close()
 	if restarting.is_set() and not shutting_down.is_set():
 		# Preserve the interpreter, project environment and actual bound port. No command comes from the request.
-		os.execv(sys.executable, command + ["--port", str(srv.server_port)])
+		argv = command + ["--port", str(srv.server_port)]
+		if sys.platform.startswith("win"):
+			# 10.8.1: Windows os.execv does not quote argv (paths with spaces break) and detaches from the console:
+			# start the new server as a child with a properly quoted command line, then leave.
+			subprocess.Popen(argv)	# argv[0] is sys.executable (command above)
+			os._exit(0)
+		os.execv(sys.executable, argv)
 
 
 def main(argv=None):

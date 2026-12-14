@@ -80,9 +80,30 @@ def _backoff(attempt, base=0.02, cap=0.5):
 LEASE_TTL = 30.0
 
 
+def _replace_retry(tmp, dst):
+	"""10.8.1: os.replace retried on Windows sharing violations (providers.replace_retry)."""
+	P.replace_retry(tmp, dst)
+
+
+def _unlink_retry(path):
+	"""10.8.1: os.unlink retried on Windows sharing violations; a missing file is fine. -> True when removed."""
+	return P.unlink_retry(path)
+
+
+def _open_retry(path, mode="r", **kw):
+	"""10.8.1: open() retried on PermissionError (a concurrent replace onto PATH on Windows)."""
+	return P.open_retry(path, mode, **kw)
+
+
+def _write_json_atomic(path, data, indent=None):
+	"""10.8.1: JSON -> unique temp file -> fsync -> replace_retry (a crash never leaves a zero-length or half-written file)."""
+	P.write_atomic(path, json.dumps(data, indent=indent, ensure_ascii=False))
+
+
 def _lease_read(path):
+	"""Return the lease file's dictionary, or None when it is missing, unreadable or not a JSON object."""
 	try:
-		with open(path, encoding="utf-8") as f:
+		with _open_retry(path, encoding="utf-8") as f:
 			d = json.load(f)
 		return d if isinstance(d, dict) else None
 	except (OSError, ValueError):
@@ -122,7 +143,9 @@ def lease_state(path, ttl=None, now=None):
 			age = now - os.path.getmtime(path)
 		except OSError:
 			return "free"
-		return "stale" if age > 10 * (ttl or LEASE_TTL) else "unknown"	# unreadable: a crash between create and write
+		# unreadable/empty: a crash between the O_EXCL create and the write. A live holder rewrites it within microseconds and then
+		# heartbeats (mtime moves), so an unchanged mtime older than 2 * ttl is reclaimable (10.8.1: was 10 * ttl > every caller's timeout)
+		return "stale" if age > 2 * (ttl or LEASE_TTL) else "unknown"
 	t = float(d.get("ttl") or ttl or LEASE_TTL)
 	if now - float(d.get("heartbeat") or 0) <= t:
 		return "held"
@@ -136,27 +159,29 @@ def lease_acquire(path, ttl=None, holder="", timeout=None):
 	ttl = float(ttl or LEASE_TTL)
 	os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
 	me = os.getpid()
+	my_start = proc_start_time(me)	# 10.8.1: once (Windows: one PowerShell process listing, not one per retry)
 	deadline = None if timeout is None else time.time() + timeout
 	n = 0
 	while True:
-		tok = {"pid": me, "lstart": proc_start_time(me), "token": "%d-%d-%d" % (me, int(time.time() * 1000), n),
+		tok = {"pid": me, "lstart": my_start, "token": "%d-%d-%d" % (me, int(time.time() * 1000), n),
 		       "heartbeat": time.time(), "ttl": ttl, "holder": holder}
 		try:
-			fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-		except FileExistsError:
+			fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0))
+		except (FileExistsError, PermissionError):	# Windows: PermissionError while the file is being deleted = busy
 			fd = None
 		if fd is not None:
-			with os.fdopen(fd, "w", encoding="utf-8") as f:
-				json.dump(tok, f)
+			with os.fdopen(fd, "wb") as f:
+				f.write(json.dumps(tok).encode("utf-8"))
 			return tok
 		if lease_state(path, ttl) == "stale":
 			with _LeaseGuard(path):
 				if lease_state(path, ttl) == "stale":	# recheck under the guard: the holder may have heartbeated or been replaced
 					try:
-						os.unlink(path)
-					except FileNotFoundError:
-						pass
-					continue
+						_unlink_retry(path)
+					except PermissionError:
+						pass	# still open elsewhere: treat as busy and retry
+					else:
+						continue
 		if deadline is not None and time.time() >= deadline:
 			raise TimeoutError("lease %s held by %s" % (path, (_lease_read(path) or {}).get("holder") or "unknown"))
 		time.sleep(_backoff(n))
@@ -170,21 +195,16 @@ def lease_heartbeat(path, tok):
 		if not d or d.get("token") != tok["token"]:
 			return False
 		d["heartbeat"] = tok["heartbeat"] = time.time()
-		tmp = "%s.tmp.%d" % (path, os.getpid())
-		with _builtins_open(tmp, "w", encoding="utf-8") as f:
-			json.dump(d, f)
-		os.replace(tmp, path)
+		P.write_atomic(path, json.dumps(d), fsync=False)	# 10.8.1: unique tmp + replace_retry (Windows sharing violations)
 		return True
 
 
 def lease_release(path, tok):
+	"""Delete the lease file when it still carries the token `tok` (a lease taken over by someone else is left alone)."""
 	with _LeaseGuard(path):
 		d = _lease_read(path)
 		if d and d.get("token") == tok["token"]:
-			try:
-				os.unlink(path)
-			except FileNotFoundError:
-				pass
+			_unlink_retry(path)	# 10.8.1: retried on Windows; a lease left behind would block waiters for >= ttl
 
 
 class lease:
@@ -229,11 +249,59 @@ def etime_seconds(s):
 	return (int(days) if days else 0) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
 
 
+def _ps_env():
+	"""10.8.1: `ps lstart` is rendered in the observer's TZ and locale; a fixed UTC/C environment makes it comparable across processes."""
+	env = dict(os.environ)
+	lc_all = env.pop("LC_ALL", None)	# LC_ALL would override LC_TIME; keep its character set for the command column
+	if lc_all:
+		env["LC_CTYPE"] = lc_all
+	env.update({"TZ": "UTC0", "LC_TIME": "C"})
+	return env
+
+
+_LSTART_FMT = "%a %b %d %H:%M:%S %Y"
+
+
+def _lstart_epochs(s):
+	"""Epoch candidates of a ps lstart text: as UTC and as this process's local time (lock files written before 10.8.1 hold local text)."""
+	import calendar as _cal
+	try:
+		t = time.strptime(" ".join(str(s).split()), _LSTART_FMT)
+	except (TypeError, ValueError):
+		return ()
+	out = [_cal.timegm(t)]
+	try:
+		out.append(time.mktime(t))
+	except (OverflowError, ValueError):
+		pass
+	return tuple(out)
+
+
+def same_start(stored, current):
+	"""10.8.1: True when STORED (from a lock/registry) and CURRENT (proc_start_time now) name the same process incarnation.
+	Plain equality, else ps lstart texts compared as epochs (+-1 s), so a TZ/locale difference between writer and reader is not 'dead'."""
+	if not stored or stored == current:
+		return True
+	if not current:
+		return False
+	cur = _lstart_epochs(current)
+	if not cur:
+		return False
+	old = _lstart_epochs(stored)
+	if old:
+		return any(abs(a - cur[0]) <= 1 for a in old)
+	# stored text from before 10.8.1 in a non-English LC_TIME (month/day names not parseable): compare its numbers (day, time, year)
+	# with CURRENT rendered in this process's local time, the form such a lock was written in
+	nums = sorted(int(n) for n in re.findall(r"\d+", str(stored)))
+	lt = time.localtime(cur[0])
+	return len(nums) == 5 and nums == sorted([lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_sec, lt.tm_year])
+
+
 def _rows_ps(pid=None):
-	"""macOS (and Linux without /proc): rows from `ps`. Row = {pid, ppid, cmd, start (ps lstart text), age (seconds)}."""
+	"""macOS (and Linux without /proc): rows from `ps`. Row = {pid, ppid, cmd, start (ps lstart text, UTC), age (seconds)}."""
 	args = ["ps", "-o", "pid=,ppid=,etime=,lstart=,command=", "-p", str(pid)] if pid else ["ps", "-axo", "pid=,ppid=,etime=,lstart=,command="]
 	try:
-		out = subprocess.run(args, capture_output=True, text=True, timeout=15).stdout
+		out = subprocess.run(args, capture_output=True, text=True, timeout=15, env=_ps_env()).stdout
 	except Exception:
 		return []
 	rows = []
@@ -313,11 +381,42 @@ def proc_rows():
 	return _rows_ps()
 
 
+import threading as _threading
+_PROC_SNAP = _threading.local()	# per thread: only the thread inside the block sees the snapshot (other request threads are unaffected)
+_PROC_SNAP_MAX_AGE = 2.0
+
+
+class proc_table_snapshot:
+	"""10.8.1: `with proc_table_snapshot(): ...` -> proc_row/alive/proc_start_time inside the block (same thread) look PIDs up in ONE
+	process-table read (at most _PROC_SNAP_MAX_AGE seconds old) instead of one `ps -p PID` per call. Nested blocks share it."""
+	def __enter__(self):
+		"""Read the process table (unless an outer block already did) and increase the nesting depth of this thread."""
+		depth = getattr(_PROC_SNAP, "depth", 0)
+		if depth == 0 or getattr(_PROC_SNAP, "rows", None) is None:
+			_PROC_SNAP.rows = {r["pid"]: r for r in proc_rows()}
+			_PROC_SNAP.ts = time.time()
+		_PROC_SNAP.depth = depth + 1
+		return self
+
+	def __exit__(self, *a):
+		"""Decrease the nesting depth and drop the snapshot when the outermost block ends."""
+		_PROC_SNAP.depth = max(0, getattr(_PROC_SNAP, "depth", 1) - 1)
+		if _PROC_SNAP.depth == 0:
+			_PROC_SNAP.rows = None
+
+
 def proc_row(pid):
+	"""Return the process-table row of `pid` (None when it does not exist), from the active snapshot when there is one."""
 	try:
 		pid = int(pid)
 	except Exception:
 		return None
+	snap = getattr(_PROC_SNAP, "rows", None)
+	if snap is not None:
+		if time.time() - getattr(_PROC_SNAP, "ts", 0.0) > _PROC_SNAP_MAX_AGE:	# long block: re-read the whole table once
+			snap = _PROC_SNAP.rows = {r["pid"]: r for r in proc_rows()}
+			_PROC_SNAP.ts = time.time()
+		return snap.get(pid)
 	if is_windows():
 		return next((r for r in _rows_win() if r["pid"] == pid), None)
 	if _has_proc():
@@ -355,7 +454,7 @@ def owner_state(lock):
 			start = lock.get("lstart")
 			if start and row.get("start") in ("", "0", None):
 				return "unknown"
-			return "dead" if start and start != row.get("start") else "alive"
+			return "dead" if start and not same_start(start, row.get("start")) else "alive"
 		if is_windows():
 			# Never use kill(pid, 0) on Windows. Require a functioning process inventory.
 			rows = _rows_win()
@@ -646,9 +745,13 @@ def session_provider(start=None):
 	return session_pid_and_provider(start)[1]
 
 
+UNREADABLE_LOCK_NAME = "unreadable master lock"
+
+
 def read_lock():
+	"""Return the master lock dictionary, None when there is no lock file, or a placeholder marked `unreadable` for a corrupt one."""
 	try:
-		with open(LOCK) as f:
+		with _open_retry(LOCK) as f:
 			lock = json.load(f)
 		if isinstance(lock, dict) and lock:
 			return lock
@@ -656,15 +759,27 @@ def read_lock():
 		return None
 	except (OSError, ValueError):
 		pass
-	return {"name": "unreadable master lock", "pid": None}
+	return {"name": UNREADABLE_LOCK_NAME, "pid": None, "unreadable": True}
+
+
+def lock_unreadable(lock):
+	"""10.8.1: True for read_lock()'s placeholder of a corrupt/empty master.json (no process facts at all)."""
+	return isinstance(lock, dict) and bool(lock.get("unreadable")) and lock.get("pid") is None
+
+
+def backup_unreadable_lock():
+	"""10.8.1: move a corrupt master.json aside (master.json.corrupt-<ts>) so `claim` can write a fresh lock. -> backup path or None."""
+	dst = "%s.corrupt-%s" % (LOCK, time.strftime("%Y%m%d-%H%M%S"))
+	try:
+		_replace_retry(LOCK, dst)
+		return dst
+	except FileNotFoundError:
+		return None
 
 
 def write_lock(data):
-	os.makedirs(os.path.dirname(LOCK), exist_ok=True)
-	tmp = LOCK + ".tmp"
-	with open(tmp, "w") as f:
-		json.dump(data, f, indent=1)
-	os.replace(tmp, LOCK)
+	"""Atomically write the master lock file."""
+	_write_json_atomic(LOCK, data, indent=1)	# 10.8.1: unique tmp + fsync + replace_retry
 
 
 def current_fence_token():
@@ -696,11 +811,7 @@ def _next_fence_token(old_lock=None):
 		except (TypeError, ValueError):
 			pass
 	nxt = cur + 1
-	os.makedirs(os.path.dirname(FENCE_FILE), exist_ok=True)
-	tmp = FENCE_FILE + ".tmp." + str(os.getpid())
-	with open(tmp, "w") as f:
-		f.write(str(nxt))
-	os.replace(tmp, FENCE_FILE)
+	P.write_atomic(FENCE_FILE, str(nxt))	# 10.8.1: fsync + replace_retry
 	return nxt
 
 
@@ -714,6 +825,12 @@ def session_ids(pid):
 
 
 def claim(name):
+	"""Make the calling session the master under `name`.
+
+	Under the guard lock: moves a corrupt lock aside, refuses when the previous owner cannot be verified or the fence token
+	is stale, records still-running older masters, writes the lock with a new fence token and prints the start-up hints
+	(older sessions, unread inbox, adopted processes, statistics). Exits with a message when the session process is unknown.
+	"""
 	me, prov = session_pid_and_provider()
 	if not me or me == os.getpid():
 		sys.exit("cannot find this session's agent process. Retry with host process access or a verified SESSION_MASTER_PID. Session IDs alone do not prove ownership.")
@@ -721,6 +838,10 @@ def claim(name):
 	with open(GUARD, "a+") as g:
 		lock_ex(g)
 		old = read_lock() or {}
+		if lock_unreadable(old):	# 10.8.1: a corrupt master.json holds no owner facts; an explicit claim moves it aside
+			bak = backup_unreadable_lock()
+			print("master lock was unreadable -> moved to %s; writing a new lock" % (bak or "(already gone)"), file=sys.stderr)
+			old = {}
 		if owner_state(old) == "unknown":
 			sys.exit("master ownership UNKNOWN: cannot verify the prior process. Retry with host process access. Lock unchanged.")
 		start = proc_start_time(me)

@@ -75,6 +75,11 @@ def _emit_nudge(proto, data, sid, msg, guard="tip"):
 
 
 def main():
+	"""Hook entry point: count repeated reads of an unchanged file (and range) per session and nudge from the threshold on.
+
+	Applies to Read tool calls only. The counters live in reread-guard.json (bounded to 25 sessions); an edited file restarts
+	its count. Disabled by REREAD_GUARD_OFF=1 or the `enabled` setting.
+	"""
 	if os.environ.get("REREAD_GUARD_OFF") == "1" or GUARD_CFG.get("enabled") is False:
 		return
 	try:
@@ -116,11 +121,7 @@ def main():
 	if len(st) > 25:
 		for old_k in list(st.keys())[:-25]:
 			st.pop(old_k, None)
-	os.makedirs(STATE, exist_ok=True)
-	tmp = sf + ".tmp." + str(os.getpid())
-	with open(tmp, "w", encoding="utf-8") as f:
-		json.dump(st, f)
-	os.replace(tmp, sf)
+	P.write_atomic(sf, json.dumps(st), fsync=False)	# 10.8.1: replace_retry (Windows sharing violations)
 
 	rel = os.path.relpath(abs_fp, PROJECT).replace("\\", "/") if abs_fp.startswith(PROJECT) else fp
 	if rec["count"] >= THRESHOLD:

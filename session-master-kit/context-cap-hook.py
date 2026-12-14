@@ -116,6 +116,11 @@ def check(path):
 
 
 def main():
+	"""Hook entry point: when a sub-agent transcript exceeds its context cap, inject a finish-now (or stop-now) message once per level.
+
+	`--check TRANSCRIPT` runs the dry run instead. The level reached per session is stored in context-cap.json so each
+	message is sent once. Disabled by CONTEXT_CAP_OFF=1 or the `enabled` setting. Other transcripts get a no-op reply.
+	"""
 	if len(sys.argv) == 3 and sys.argv[1] == "--check":
 		sys.exit(check(sys.argv[2]))
 	if os.environ.get("CONTEXT_CAP_OFF") == "1" or CFG.get("enabled") is False:
@@ -147,10 +152,7 @@ def main():
 		P.emit_post_tool_noop(proto)
 		return
 	st[key] = level
-	os.makedirs(STATE, exist_ok=True)
-	with open(sf + ".tmp", "w", encoding="utf-8") as f:
-		json.dump(st, f)
-	os.replace(sf + ".tmp", sf)
+	P.write_atomic(sf, json.dumps(st), fsync=False)	# 10.8.1: per-process tmp name (parallel agents shared "<sf>.tmp") + replace_retry
 	k = int(round(ctx / 1000.0))
 	if level == 1:
 		msg = ("CONTEXT CAP: your context is %dk tokens (cap %dk). Every further request re-reads all of it. Finish the step you are in, "

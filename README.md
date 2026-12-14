@@ -4,7 +4,7 @@ Coordination for many **Claude Code**, **Gemini (Antigravity IDE/App/CLI & Gemin
 
 A successful claim makes the new session master. Earlier sessions finish their running work and report through the inbox. The kit tracks numbered tasks and questions. Token coverage depends on which transcripts and hook events the host supplies.
 
-**Version 10.8.0** supports 11 providers and adds the task loop, lease locks, a dashboard shutdown button, mid-tier sub-agent enforcement and a split master.py. See the [changelog](CHANGELOG.md), [installation guide](INSTRUCTIONS.md) and [plugin guide](PLUGINS.md).
+**Version 10.8.1** is a robustness release: retrying state-file writes on Windows, recovery from corrupt state files, exact token counts, locale-independent process checks and modal dashboard dialogs. The 10.8 line supports 11 providers and adds the task loop, lease locks, a dashboard shutdown button, mid-tier sub-agent enforcement and a modular `master.py`. See the [changelog](CHANGELOG.md), [installation guide](INSTRUCTIONS.md) and [plugin guide](PLUGINS.md).
 
 ```mermaid
 flowchart LR
@@ -55,7 +55,7 @@ The [v10.2.0 benchmark report](https://github.com/lsliwko/session-master-kit/blo
 | Documentation lookup, 20 queries | 500k for whole documents | 21k for the top three sections, with the needed rule in 19 of 20 results | **95.8%** |
 | Code lookup, 20 queries | 18k for grep output | 7k for code search, with the target in all 20 results | **61.1%** |
 
-The percentages compare token volumes. Actual savings may vary with the workload. To check the figures locally, run `git show v10.2.0:README.md` in a clone with tags. To measure your own project, see [transcript statistics and search commands](INSTRUCTIONS.md#910-fewer-tokens).
+The percentages compare token volumes. Actual savings may vary with the workload. To check the figures locally, run `git show v10.2.0:README.md` in a clone with tags. To measure your own project, see [transcript statistics and search commands](INSTRUCTIONS.md#910-fewer-tokens) and the [benchmark scripts](bench/README.md) (offline replay of recorded sessions, live A/B runs with and without the kit).
 
 ## Dashboard preview
 
@@ -142,7 +142,7 @@ For command-line quick start examples, see [INSTRUCTIONS.md "Quick start"](INSTR
   actions; `master.py plugins --check`, `master.py plugin-api`, `master.py help <cmd>`. Guide: [PLUGINS.md](PLUGINS.md), summary: [INSTRUCTIONS.md "Plugins"](INSTRUCTIONS.md#plugins).
 - **Smaller tools.** Feedback ledger, build staleness check, keep-awake, TODO view, quote check after doc slimming.
 - **Multi-provider (10.4.0–10.7.0).** Native support for **11 AI coding agents** (**Claude Code**, **Gemini / Antigravity & Gemini CLI**, **GPT / Codex**, **Cursor**, **Windsurf / Cascade**, **Cline / Roo Code**, **OpenCode**, **Aider**, **GitHub Copilot CLI**, **Kiro / Amazon Q**, and **Ollama / local**) via `session-master-kit/providers.py`: process/env detection, multi-protocol hooks (Claude, Antigravity, Gemini CLI, Codex, Cursor, Windsurf, Copilot), multi-provider transcript stats (`session-stats.py`), `model_tiers`, per-provider context thresholds, cross-provider mailbox (`post --to` / `inbox --for`), advisory file locks (`lock-files`), duplicate-read guard (`reread-guard-hook.py`), efficiency/USD reporting (`report --by provider`), `t-done --auto-size`, and live local dashboard (`dashboard.py`).
-- **Provider quota guard (`provider_quota.py` + `examples/plugins/provider_quota_plugin.py`).** Checks remaining token/quota availability before cross-provider delegation (authenticated Codex account limits with rollout fallback, recent transcript rate-limit error scan, configurable CLI probe commands, local 24h/7d budget fallback, and manual/dashboard overrides with auto-expiry). Automatically warns or skips exhausted providers (e.g. Claude Code at 1% weekly remaining) in `main-context-hook.py`, `master.py quota`, and Providers Settings.
+- **Provider quota guard (`provider_quota.py` + `examples/plugins/provider_quota_plugin.py`).** Checks remaining token/quota availability before cross-provider delegation; first match wins: authenticated Codex account limits, manual/dashboard overrides with auto-expiry, configurable CLI probe commands, provider-native signals with rollout fallback and transcript rate-limit error scan, local 24h/7d budget fallback (order in INSTRUCTIONS.md "10.7.0"). Automatically warns or skips exhausted providers (e.g. Claude Code at 1% weekly remaining) in `main-context-hook.py`, `master.py quota`, and Providers Settings.
 - **Ownership and recovery.** A claim records the process start time and advances the fence. An unverifiable recorded owner yields `UNKNOWN`. Retry with host process access before writing. Protected ledger writes check supplied fences and use platform locks plus atomic file replacement. Use `master.py archive-state` to archive older records.
 - **Optional health history.** Install [host telemetry](PLUGINS.md#15-host-telemetry) to review claim fences and available lifecycle signals without collecting prompt or tool content.
 - **Cross-platform.** Releases require passing Ubuntu and Windows tests. Hosted macOS runs only an optional CLI startup and version check.

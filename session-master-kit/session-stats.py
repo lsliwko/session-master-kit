@@ -415,6 +415,7 @@ def fmt(row):
 
 
 def upsert(rows):
+	"""Merge `rows` into the statistics ledger: rows with the same `file` replace the old ones, all other rows are kept."""
 	old = []
 	if os.path.exists(LEDGER):
 		for l in open(LEDGER):
@@ -424,11 +425,7 @@ def upsert(rows):
 				pass
 	keys = {r["file"] for r in rows}
 	old = [o for o in old if o.get("file") not in keys] + rows
-	os.makedirs(STATE, exist_ok=True)
-	with open(LEDGER + ".tmp", "w", encoding="utf-8") as f:
-		for o in old:
-			f.write(json.dumps(o) + "\n")
-	os.replace(LEDGER + ".tmp", LEDGER)
+	P.write_atomic(LEDGER, "".join(json.dumps(o) + "\n" for o in old))	# 10.8.1: unique tmp (parallel runs shared "<ledger>.tmp") + replace_retry
 
 
 def summary(days):

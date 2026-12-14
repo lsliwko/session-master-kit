@@ -11,8 +11,11 @@ else
 	python3 -c "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$SRC" "$P" || exit 1
 fi
 export CLAUDE_SESSION_PID=$$ CLAUDE_PROJECT_DIR="$P" CLAUDE_MASTER_DIR="$T/state" MASTER_NO_CAFFEINE=1 MASTER_QUESTIONS_FILE="$T/q.md"
+export SESSION_MASTER_KIT_LEDGER_OK=1	# $P is a temp copy of a kit checkout: its ledger may be written (10.8.1 kit-checkout guard)
 M() { python3 -I "$P/session-master-kit/master.py" "$@"; }
 fail=0
+# 10.8.1: grep -q that names the missing pattern and file when it fails (a docs check FAIL then says what is missing)
+has() { grep -q "$@" && return 0; echo "  not found: grep -q $*"; return 1; }
 ok() {
 	if [ "$1" = 0 ]; then
 		echo "PASS $2"
@@ -119,15 +122,15 @@ mkdir -p "$T/main/.git/worktrees/wt1" "$T/wt1" "$T/main/src" "$T/main/docs" "$T/
 echo "gitdir: $T/main/.git/worktrees/wt1" > "$T/wt1/.git"
 printf 'class Shared { void hello() {} }\n' > "$T/main/src/Shared.java"; printf 'class Other {}\n' > "$T/other/src/Other.java"
 printf '# Guide\n## Shared rule\nalways share\n' > "$T/main/docs/guide.md"
-(cd "$T/main" && env -u CLAUDE_PROJECT_DIR CLAUDE_MASTER_DIR= HOME="$T/home" python3 -I "$CS" index >/dev/null 2>&1)
-(cd "$T/wt1" && env -u CLAUDE_PROJECT_DIR CLAUDE_MASTER_DIR= HOME="$T/home" python3 -I "$CS" def Shared 2>&1) | grep -q "Shared"; ok $? "code-search: a worktree agent finds symbols in the main checkout's shared index (9.4.0)"
+(cd "$T/main" && env -u CLAUDE_PROJECT_DIR -u SESSION_MASTER_PROJECT_DIR -u SESSION_MASTER_DIR CLAUDE_MASTER_DIR= HOME="$T/home" python3 -I "$CS" index >/dev/null 2>&1)
+(cd "$T/wt1" && env -u CLAUDE_PROJECT_DIR -u SESSION_MASTER_PROJECT_DIR -u SESSION_MASTER_DIR CLAUDE_MASTER_DIR= HOME="$T/home" python3 -I "$CS" def Shared 2>&1) | grep -q "Shared"; ok $? "code-search: a worktree agent finds symbols in the main checkout's shared index (9.4.0)"
 [ -f "$T/home/.cache/claude-master/main/rag/code.sqlite" ] && [ ! -e "$T/home/.cache/claude-master/wt1" ]; ok $? "code-search: worktree uses the main project's index folder, no second index (9.4.0)"
-(cd "$T/main" && env -u CLAUDE_PROJECT_DIR CLAUDE_RAG_DIR="$T/home/.cache/claude-master/main/rag" HOME="$T/home" python3 -I "$CS" index --root "$T/other" >/dev/null 2>&1); [ $? = 2 ]; ok $? "code-search: indexing another root into the shared index is refused (9.4.0)"
-(cd "$T/main" && env -u CLAUDE_PROJECT_DIR CLAUDE_MASTER_DIR= HOME="$T/home" python3 -I "$CS" def Shared 2>&1) | grep -q "Shared"; ok $? "code-search: shared index intact after the refused run (9.4.0)"
-(cd "$T/wt1" && env -u CLAUDE_PROJECT_DIR CLAUDE_MASTER_DIR= HOME="$T/home" python3 -I "$DS" index >/dev/null 2>&1)
+(cd "$T/main" && env -u CLAUDE_PROJECT_DIR -u SESSION_MASTER_PROJECT_DIR -u SESSION_MASTER_DIR CLAUDE_RAG_DIR="$T/home/.cache/claude-master/main/rag" HOME="$T/home" python3 -I "$CS" index --root "$T/other" >/dev/null 2>&1); [ $? = 2 ]; ok $? "code-search: indexing another root into the shared index is refused (9.4.0)"
+(cd "$T/main" && env -u CLAUDE_PROJECT_DIR -u SESSION_MASTER_PROJECT_DIR -u SESSION_MASTER_DIR CLAUDE_MASTER_DIR= HOME="$T/home" python3 -I "$CS" def Shared 2>&1) | grep -q "Shared"; ok $? "code-search: shared index intact after the refused run (9.4.0)"
+(cd "$T/wt1" && env -u CLAUDE_PROJECT_DIR -u SESSION_MASTER_PROJECT_DIR -u SESSION_MASTER_DIR CLAUDE_MASTER_DIR= HOME="$T/home" python3 -I "$DS" index >/dev/null 2>&1)
 [ -f "$T/home/.cache/claude-master/main/rag/docs.sqlite" ]; ok $? "doc-search: worktree indexes into the main project's shared index (9.4.0)"
-(cd "$T/main" && env -u CLAUDE_PROJECT_DIR CLAUDE_MASTER_DIR= HOME="$T/home" python3 -I "$DS" index --root "$T/other" >/dev/null 2>&1); [ $? = 2 ]; ok $? "doc-search: indexing another root into the shared index is refused (9.4.0)"
-(cd "$T/main" && env -u CLAUDE_PROJECT_DIR CLAUDE_MASTER_DIR= CLAUDE_RAG_DIR="$T/rag2" HOME="$T/home" python3 -I "$CS" index --root "$T/other" >/dev/null 2>&1) && [ -f "$T/rag2/code.sqlite" ]; ok $? "CLAUDE_RAG_DIR gives a separate index (9.4.0)"
+(cd "$T/main" && env -u CLAUDE_PROJECT_DIR -u SESSION_MASTER_PROJECT_DIR -u SESSION_MASTER_DIR CLAUDE_MASTER_DIR= HOME="$T/home" python3 -I "$DS" index --root "$T/other" >/dev/null 2>&1); [ $? = 2 ]; ok $? "doc-search: indexing another root into the shared index is refused (9.4.0)"
+(cd "$T/main" && env -u CLAUDE_PROJECT_DIR -u SESSION_MASTER_PROJECT_DIR -u SESSION_MASTER_DIR CLAUDE_MASTER_DIR= CLAUDE_RAG_DIR="$T/rag2" HOME="$T/home" python3 -I "$CS" index --root "$T/other" >/dev/null 2>&1) && [ -f "$T/rag2/code.sqlite" ]; ok $? "CLAUDE_RAG_DIR gives a separate index (9.4.0)"
 python3 "$HERE/test-kit-features.py" "$P" >"$T/feat.txt" 2>&1; ok $? "9.2.0 features (version, stats, doc-search, code-search, context-cap hook; test-kit-features.py)"
 grep -v "^PASS" "$T/feat.txt"
 python3 "$HERE/test-kit-gaps.py" "$P" >"$T/gaps.txt" 2>&1; ok $? "9.3.0 gaps (unregistered/quiet status files, brief registers, flag text refused, detached watcher, load warnings; test-kit-gaps.py)"
@@ -172,22 +175,23 @@ if [ "${GITHUB_ACTIONS:-}" = true ]; then
 fi
 python3 -I "$P/tests/test-dashboard-metrics.py"; ok $? "10.7.0 dashboard session timing and index reuse"
 python3 -I "$P/tests/test-kit-1090.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "T85 sub-agents named after task numbers (brief --task rename, hook hint; test-kit-1090.py)"
+python3 -I "$P/tests/test-kit-1081.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "10.8.1 fixes (atomic writes with retry, corrupt state recovery, ps start times, token records, kit-checkout guard, quota probe, guards; test-kit-1081.py)"
 python3 -I "$P/tests/test-kit-1080.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "T80 log-analysis improvements (compact help, t-show, inbox, brief --repo, watchdog, close --auto, drift, nudge TTL; test-kit-1080.py)"
 python3 -I "$P/tests/test-task-loop-check.py"; ok $? "Task loop check for pending work, stalled tasks, quota and ownership"
 python3 -I "$P/tests/test-kit-task-owner.py"; ok $? "T83 task owner: finished agent returns its in_progress task to idle"
 python3 -I "$P/tests/test-provider-routing.py"; ok $? "Provider model tiers, routing, context limits and settings"
-grep -q "^## 10.5.0" "$P/CHANGELOG.md" && grep -q "dashboard.py" "$P/README.md" && grep -q "^## 10.5.0: token optimization" "$P/INSTRUCTIONS.md"; ok $? "CHANGELOG/INSTRUCTIONS/README document 10.5.0"
-grep -q "^## 10.4.0" "$P/CHANGELOG.md" && grep -q "providers.py" "$P/README.md" && grep -q "^## 10.4.0: multi-provider" "$P/INSTRUCTIONS.md"; ok $? "CHANGELOG/INSTRUCTIONS/README document 10.4.0 (multi-provider)"
-grep -q "^## 10.2.0" "$P/CHANGELOG.md" && grep -q "^## 10.2.0: tokens per task" "$P/INSTRUCTIONS.md" && grep -q "t-tokens" "$P/README.md" && grep -q '`t_tokens`' "$P/PLUGINS.md"; ok $? "CHANGELOG/INSTRUCTIONS/README/PLUGINS document 10.2.0 (tokens per task)"
-grep -q "^## 14. Master notes and sub-agent question requests" "$P/PLUGINS.md" && grep -q "Append-only improvement ledger" "$P/INSTRUCTIONS.md" && grep -q "master-improvement-ledger.jsonl" "$P/README.md"; ok $? "PLUGINS/INSTRUCTIONS/README document master notes and question requests (10.7.0)"
-grep -q "Every code change needs concise in-code documentation" "$P/session-master-kit/templates/hard-rules.md"; ok $? "hard rules require in-code behavior and rationale documentation"
+has "^## 10.5.0" "$P/CHANGELOG.md" && has "dashboard.py" "$P/README.md" && has "^## 10.5.0: token optimization" "$P/INSTRUCTIONS.md"; ok $? "CHANGELOG/INSTRUCTIONS/README document 10.5.0"
+has "^## 10.4.0" "$P/CHANGELOG.md" && has "providers.py" "$P/README.md" && has "^## 10.4.0: multi-provider" "$P/INSTRUCTIONS.md"; ok $? "CHANGELOG/INSTRUCTIONS/README document 10.4.0 (multi-provider)"
+has "^## 10.2.0" "$P/CHANGELOG.md" && has "^## 10.2.0: tokens per task" "$P/INSTRUCTIONS.md" && has "t-tokens" "$P/README.md" && has '`t_tokens`' "$P/PLUGINS.md"; ok $? "CHANGELOG/INSTRUCTIONS/README/PLUGINS document 10.2.0 (tokens per task)"
+has "^## 14. Master notes and sub-agent question requests" "$P/PLUGINS.md" && has "Append-only improvement ledger" "$P/INSTRUCTIONS.md" && has "master-improvement-ledger.jsonl" "$P/README.md"; ok $? "PLUGINS/INSTRUCTIONS/README document master notes and question requests (10.7.0)"
+has "Every code change needs concise in-code documentation" "$P/session-master-kit/templates/hard-rules.md"; ok $? "hard rules require in-code behavior and rationale documentation"
 grep -Fqx '15. The master must delegate all code writing to sub-agents, including fixes and tests. The master coordinates the work, handles communication, and reviews the results or assigns another sub-agent to review them.' "$P/session-master-kit/templates/hard-rules.md"; ok $? "hard rules require the master to delegate all coding and arrange review"
 grep -Fqx '16. The master must keep context use low. Delegate broad investigations, large file and log reads, lengthy checks and detailed reviews early. Ask for concise findings with references. Keep details in agent status files and retrieve only what the master needs to decide or verify.' "$P/session-master-kit/templates/hard-rules.md"; ok $? "hard rules require early delegation to conserve master context"
-grep -q "^## 13. Data in events" "$P/PLUGINS.md" && grep -q "plugins never start agents" "$P/PLUGINS.md" && grep -q "prompt-hook" "$P/INSTRUCTIONS.md" && grep -q "^## 10.1.0" "$P/CHANGELOG.md"; ok $? "PLUGINS/INSTRUCTIONS/CHANGELOG document 10.1.0 (data in events, no agents from plugins, plugin hooks)"
-grep -q "master.py install" "$P/README.md" && grep -q "master.py migrate" "$P/README.md" && grep -q "^## 10.0.0" "$P/INSTRUCTIONS.md" && grep -q "master.py migrate" "$P/INSTRUCTIONS.md" && grep -q "session-master-kit/master.py" "$P/PLUGINS.md"; ok $? "README/INSTRUCTIONS/PLUGINS: install + migrate documented, 10.0.0 section (10.0.0)"
-grep -q "session-master-kit/plugins/" "$P/README.md" && grep -q "plugins --check" "$P/README.md" && grep -q "INSTRUCTIONS.md#plugins" "$P/README.md"; ok $? "README: plugins folder path, plugins --check, link to the INSTRUCTIONS section (9.10.0)"
-grep -q "session-master-kit/plugins/" "$P/INSTRUCTIONS.md" && grep -q "plugins --check" "$P/INSTRUCTIONS.md" && grep -q "^### Migrating a forked master.py to plugins" "$P/INSTRUCTIONS.md"; ok $? "INSTRUCTIONS: plugins folder path, plugins --check, migration section (9.10.0)"
-grep -q "session-master-kit/plugins/" "$P/PLUGINS.md" && grep -q "plugins --check" "$P/PLUGINS.md" && grep -q "^## 7. Adopting plugins in an existing project" "$P/PLUGINS.md" && grep -q "PLUGINS.md" "$P/README.md" && grep -q "PLUGINS.md" "$P/INSTRUCTIONS.md"; ok $? "PLUGINS.md: plugins folder path, plugins --check, adoption heading, linked from README and INSTRUCTIONS (9.10.2)"
+has "^## 13. Data in events" "$P/PLUGINS.md" && has "plugins never start agents" "$P/PLUGINS.md" && has "prompt-hook" "$P/INSTRUCTIONS.md" && has "^## 10.1.0" "$P/CHANGELOG.md"; ok $? "PLUGINS/INSTRUCTIONS/CHANGELOG document 10.1.0 (data in events, no agents from plugins, plugin hooks)"
+has "master.py install" "$P/README.md" && has "master.py migrate" "$P/README.md" && has "^## 10.0.0" "$P/INSTRUCTIONS.md" && has "master.py migrate" "$P/INSTRUCTIONS.md" && has "session-master-kit/master.py" "$P/PLUGINS.md"; ok $? "README/INSTRUCTIONS/PLUGINS: install + migrate documented, 10.0.0 section (10.0.0)"
+has "session-master-kit/plugins/" "$P/README.md" && has "plugins --check" "$P/README.md" && has "INSTRUCTIONS.md#plugins" "$P/README.md"; ok $? "README: plugins folder path, plugins --check, link to the INSTRUCTIONS section (9.10.0)"
+has "session-master-kit/plugins/" "$P/INSTRUCTIONS.md" && has "plugins --check" "$P/INSTRUCTIONS.md" && has "^### Migrating a forked master.py to plugins" "$P/INSTRUCTIONS.md"; ok $? "INSTRUCTIONS: plugins folder path, plugins --check, migration section (9.10.0)"
+has "session-master-kit/plugins/" "$P/PLUGINS.md" && has "plugins --check" "$P/PLUGINS.md" && has "^## 7. Adopting plugins in an existing project" "$P/PLUGINS.md" && has "PLUGINS.md" "$P/README.md" && has "PLUGINS.md" "$P/INSTRUCTIONS.md"; ok $? "PLUGINS.md: plugins folder path, plugins --check, adoption heading, linked from README and INSTRUCTIONS (9.10.2)"
 python3 "$HERE/test-kit-master-notes.py" "$P" >"$T/master-notes.txt" 2>&1; ok $? "10.7.0 question requests and cross-provider master improvement ledger (test-kit-master-notes.py)"
 grep -v "^PASS" "$T/master-notes.txt"
 rm -rf "$T"

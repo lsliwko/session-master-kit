@@ -2,24 +2,67 @@
 PROCS = os.path.join(STATE, "procs.json")
 
 
-def read_procs():
+_STATE_UNREADABLE = set()	# 10.8.1: state files whose last read failed with an OS error (not missing, not corrupt): never overwritten
+_STATE_BACKED_UP = set()
+
+
+def _state_corrupt(path, why, empty):
+	"""10.8.1: a corrupt state file is copied to PATH.corrupt-<ts> once (with a warning) before a writer can replace it."""
+	if path not in _STATE_BACKED_UP:
+		_STATE_BACKED_UP.add(path)
+		bak = "%s.corrupt-%s" % (path, time.strftime("%Y%m%d-%H%M%S"))
+		try:
+			shutil.copy2(path, bak)
+			print("WARNING: %s is corrupt (%s): copied to %s; starting from an empty registry" % (path, why, bak), file=sys.stderr)
+		except OSError:
+			pass
+	return empty
+
+
+def _read_state_json(path, kind):
+	"""Read a JSON state file of type KIND (list/dict): missing -> empty; corrupt -> backup + empty; OS error -> empty + write refused."""
 	try:
-		with open(PROCS) as f:
-			return json.load(f)
-	except Exception:
-		return []
+		with _open_retry(path, encoding="utf-8") as f:
+			data = json.load(f)
+	except FileNotFoundError:
+		_STATE_UNREADABLE.discard(path)
+		return kind()
+	except ValueError as e:
+		_STATE_UNREADABLE.discard(path)
+		return _state_corrupt(path, e, kind())
+	except OSError:
+		_STATE_UNREADABLE.add(path)
+		return kind()
+	_STATE_UNREADABLE.discard(path)
+	if not isinstance(data, kind):
+		return _state_corrupt(path, "not a JSON " + kind.__name__, kind())
+	return data
+
+
+def _write_state_json(path, data):
+	"""Atomically write a state file; raise OSError instead when its previous content could not be read (to avoid overwriting it)."""
+	if path in _STATE_UNREADABLE:
+		raise OSError("%s could not be read; not overwriting it (retry)" % path)
+	_write_json_atomic(path, data, indent=1)
+
+
+def read_procs():
+	"""Return the process registry as a list (empty when missing or corrupt)."""
+	return _read_state_json(PROCS, list)
 
 
 def write_procs(procs):
-	tmp = PROCS + ".tmp"
-	with open(tmp, "w") as f:
-		json.dump(procs, f, indent=1)
-	os.replace(tmp, PROCS)
+	"""Atomically write the process registry."""
+	_write_state_json(PROCS, procs)	# 10.8.1: fsync + replace_retry; refused after a failed read
 
 
 def proc_alive(e):
-	# same PID AND same start time (PIDs are reused)
-	return alive(e["pid"]) and proc_start_time(e["pid"]) == e.get("lstart")
+	"""Return True when the registry entry `e` still refers to its process: the PID runs and has the recorded start time."""
+	# same PID AND same start time (PIDs are reused); 10.8.1: start times compared TZ/locale-independently
+	if not alive(e["pid"]):
+		return False
+	cur, st = proc_start_time(e["pid"]), e.get("lstart")
+	return cur == st or (bool(st) and same_start(st, cur))
 
 
 def proc_add(owner, pid, what, log=None, status=None, detached=None):
@@ -196,7 +239,7 @@ def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None
 		if tokens is not None or seconds is not None:
 			try:
 				task_tokens_add(tasks, int(tokens) if tokens is not None else None, agent=name, model=model or model_id, agent_kind=kind,
-				                strict=False, seconds=seconds)
+				                strict=False, seconds=seconds, skip_recorded=True)	# 10.8.1: no second record after t-tokens --agent
 			except SystemExit as ex:	# never fail agent-done over the tasks ledger
 				print(f"WARNING: tokens not written to the tasks ledger: {ex}", file=sys.stderr)
 		size = {k: int(parse_count(v)) for k, v in (("files", files), ("plus", plus), ("minus", minus), ("assets", assets)) if v is not None}
@@ -332,7 +375,7 @@ def recent_files(e, n=3):
 			continue
 		if t >= since:
 			out.append((t, p))
-	return [(t, os.path.relpath(p, REPO)) for t, p in sorted(out, reverse=True)[:n]]
+	return [(t, rel_repo_path(p)) for t, p in sorted(out, reverse=True)[:n]]
 
 
 def _ago(t):
@@ -510,7 +553,7 @@ def unreg_lines(claim_view=False):
 		      + (f"; after checking their results close the dead ones: `master.py archive {' '.join(nost[:12])}`" if nost else ""))
 		return len(rows)
 	for p, t, q, k in rows:
-		rel = os.path.relpath(p, REPO).replace("\\", "/")
+		rel = rel_repo_path(p).replace("\\", "/")
 		how = (f"not in the registry: `master.py agent-add --from OWNER JOB \"what\" --status {rel}`" if k == "UNREGISTERED" else
 		       "registry says done, but the agent never wrote its STATUS line: died silently? check its result, start a fresh agent if needed")
 		print(f"{stem(p)} {'QUIET > 1 h ' if q else ''}{k} ({how}), status {_ago(t)} old | {status_last(p)}")
@@ -682,7 +725,7 @@ def start_load():
 	for p in paths:
 		c = len(open(p, encoding="utf-8", errors="replace").read())
 		total += c
-		rows.append((c, os.path.relpath(p, REPO) if p.startswith(REPO) else p))
+		rows.append((c, rel_repo_path(p) if p.startswith(REPO) else p))
 	for c, name in sorted(rows, reverse=True):
 		print(f"{c:8d} chars ~{c // per:6d} tokens  {name}")
 	print(f"{total:8d} chars ~{total // per:6d} tokens  START LOAD TOTAL ({len(rows)} files; the master reads more: claim checklist, todo-open)")
@@ -764,14 +807,33 @@ def proc_wait(pids):
 		time.sleep(30)
 
 
+_INBOX_WARNED = set()
+
+
 def read_inbox():
+	"""Posts (one JSON object per line) + the ack cursor. 10.8.1: a corrupt line (interrupted post) becomes a placeholder post with a
+	one-time warning, so post numbers and the cursor stay aligned and inbox/claim/archive-state keep working."""
+	posts = []
 	try:
-		with open(INBOX) as f:
-			posts = [json.loads(l) for l in f if l.strip()]
+		with _open_retry(INBOX) as f:
+			for i, l in enumerate(f, 1):
+				if not l.strip():
+					continue
+				try:
+					p = json.loads(l)
+					if not isinstance(p, dict):
+						raise ValueError("not an object")
+				except ValueError:
+					if i not in _INBOX_WARNED:
+						_INBOX_WARNED.add(i)
+						print("WARNING: inbox line %d is not a valid post (kept as a placeholder): %s" % (i, l.strip()[:60]), file=sys.stderr)
+					p = {"ts": "", "from": "?", "pid": None, "text": "(unreadable post, inbox line %d)" % i, "corrupt": True,
+					     "raw": l.strip()[:2000]}
+				posts.append(p)
 	except FileNotFoundError:
 		posts = []
 	try:
-		with open(CURSOR) as f:
+		with _open_retry(CURSOR) as f:
 			cur = int(f.read().strip() or 0)
 	except Exception:
 		cur = 0
@@ -782,22 +844,17 @@ FILE_LOCKS = os.path.join(STATE, "file-locks.json")
 
 
 def _norm_lock_path(p):
+	"""Normalize a path for the file-lock table: repo-relative with forward slashes inside the repo, absolute otherwise."""
 	ap = p if os.path.isabs(p) else os.path.join(REPO, p)
 	ap = os.path.normpath(ap)
 	if _under(ap, REPO):
-		return os.path.relpath(ap, REPO).replace("\\", "/")
+		return rel_repo_path(ap).replace("\\", "/")
 	return ap.replace("\\", "/")
 
 
 def read_file_locks(prune=True):
 	"""10.5.0: advisory file claim leases {rel_path: {owner, pid, since}}. Prunes dead PIDs."""
-	try:
-		with open(FILE_LOCKS, encoding="utf-8") as f:
-			locks = json.load(f)
-		if not isinstance(locks, dict):
-			locks = {}
-	except Exception:
-		locks = {}
+	locks = _read_state_json(FILE_LOCKS, dict)	# 10.8.1: corrupt -> backup + warning; failed read -> writes refused
 	if prune and locks:
 		live = {k: v for k, v in locks.items() if not v.get("pid") or alive(v.get("pid"))}
 		if len(live) != len(locks):
@@ -810,15 +867,19 @@ def read_file_locks(prune=True):
 
 
 def write_file_locks(locks):
-	os.makedirs(os.path.dirname(FILE_LOCKS), exist_ok=True)
-	tmp = FILE_LOCKS + ".tmp"
-	with open(tmp, "w", encoding="utf-8") as f:
-		json.dump(locks, f, indent=1)
-	os.replace(tmp, FILE_LOCKS)
+	"""Atomically write the file-lock table."""
+	_write_state_json(FILE_LOCKS, locks)	# 10.8.1: fsync + replace_retry; refused after a failed read
 
 
 def _lock_files_locked(owner, paths, session_id=None):
-	me = session_pid() or os.getppid()
+	"""Record advisory file claims for `owner` on `paths`; the caller holds the file-lock lease.
+
+	Exits when the session process is unknown or another live holder already claims one of the paths.
+	"""
+	me = session_pid()
+	if not me:	# 10.8.1: a claim held by the short-lived calling shell is pruned at the next read and would protect nothing
+		sys.exit("lock-files: cannot find this session's agent process (no supported agent ancestor); set SESSION_MASTER_PID to the "
+		         "long-lived session process and retry")
 	sid = session_id or P.env_session_ids(me).get("session_id") or ""
 	locks = read_file_locks(prune=True)
 	conflicts = []
@@ -958,6 +1019,7 @@ def inbox(recipient=None, full=False):
 
 
 def ack(n):
+	"""Advance the inbox read cursor to post number `n` (never backwards, never past the last post); master only."""
 	os.makedirs(os.path.dirname(GUARD), exist_ok=True)
 	with open(GUARD, "a+") as g:
 		lock_ex(g)
@@ -966,10 +1028,7 @@ def ack(n):
 			sys.exit(f"BLOCKED (master lock): inbox ack is master-only. Master is {owner}.")
 		posts, cur = read_inbox()
 		n = max(cur, min(n, len(posts)))
-		tmp = CURSOR + ".tmp." + str(os.getpid())
-		with open(tmp, "w") as f:
-			f.write(str(n))
-		os.replace(tmp, CURSOR)
+		P.write_atomic(CURSOR, str(n))	# 10.8.1: fsync + replace_retry
 	print(f"handled up to #{n}; unread {len(posts) - n}")
 
 
@@ -989,6 +1048,14 @@ def status():
 
 
 REPO = PROJECT
+
+
+def rel_repo_path(path):
+	"""10.8.1: PATH relative to the repo for messages; the absolute path when it is on another drive (Windows relpath raises ValueError)."""
+	try:
+		return os.path.relpath(path, REPO)
+	except ValueError:
+		return os.path.abspath(path)
 
 
 def _under(path, root):
@@ -1051,6 +1118,9 @@ def master_blocks(me, session_id=None, fence_token=None, locked=False):
 		if token is not None and str(token).strip():
 			return "stale fence (no live master, claim before writing)"
 		return None
+	if lock_unreadable(lock):	# 10.8.1: name the fix instead of a dead end
+		return ("UNKNOWN (master lock %s is unreadable; the master session runs `master.py claim NAME` to move it aside and "
+		        "write a new lock)" % LOCK)
 	if owner_state(lock) != "alive":
 		return "UNKNOWN (cannot verify master process, retry with host process access)"
 	return _owner_mismatch(lock, me, session_id, fence_token)

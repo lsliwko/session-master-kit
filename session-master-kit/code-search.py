@@ -17,7 +17,7 @@ hpp swift php rb scala (declarations by keyword; calls by name attributed to the
   code-search.py hier CLASS                           superclass chain, interfaces, direct subclasses/implementors
   code-search.py stats
 
-Root: --root, else CLAUDE_PROJECT_DIR, else the nearest folder with .git or .claude above the current directory.
+Root: --root, else $SESSION_MASTER_PROJECT_DIR / $CLAUDE_PROJECT_DIR / $GEMINI_PROJECT_DIR / $CODEX_PROJECT_DIR, else the nearest folder with .git or .claude above the current directory.
 Configuration (optional): <project>/session-master-kit/session-master.json (or .claude/session-master.json) "code_search" (or --config
 FILE with the same keys, or the object itself):
   "roots":              ["."]            folders (globs, relative to the root) to scan, e.g. ["services/*/src", "lib"]
@@ -29,7 +29,7 @@ FILE with the same keys, or the object itself):
   "data_files":         {"include_regex": "\\.xml$", "exclude_regex": "", "roots": ["."], "ref_regex": "<[\\w-]*attribute[\\w-]*\\b[^>]*>\\s*([A-Z]\\w*)"}
                         optional: scan non-code files and record every first capture group as a reference (shown by `uses TYPE`)
   "db":                 "path"           index file (default <state dir>/rag/code.sqlite)
-State dir = $CLAUDE_MASTER_DIR, else config "state_dir", else ~/.cache/claude-master/<project folder name> (the kit's state dir;
+State dir = $SESSION_MASTER_DIR / $CLAUDE_MASTER_DIR / $GEMINI_MASTER_DIR / $CODEX_MASTER_DIR, else config "state_dir", else ~/.cache/claude-master/<project folder name> (the kit's state dir;
 $CODE_SEARCH_DB overrides the file).
 Run with `python3 -I`.
 """
@@ -57,8 +57,22 @@ CFG = {}
 ROOT = "."
 
 
+def _env_first(names):
+    """10.8.1: first non-empty env var of NAMES (same order as providers.env_project_dir / env_state_dir)."""
+    for k in names:
+        v = os.environ.get(k)
+        if v:
+            return v
+    return None
+
+
+PROJECT_ENV = ("SESSION_MASTER_PROJECT_DIR", "CLAUDE_PROJECT_DIR", "GEMINI_PROJECT_DIR", "CODEX_PROJECT_DIR")
+STATE_ENV = ("SESSION_MASTER_DIR", "CLAUDE_MASTER_DIR", "GEMINI_MASTER_DIR", "CODEX_MASTER_DIR")
+
+
 def find_project():
-    p = os.environ.get("CLAUDE_PROJECT_DIR")
+    """Return the project root: the configured project directory, else the nearest parent holding `.git` or `.claude`, else the cwd."""
+    p = _env_first(PROJECT_ENV)
     if p:
         return os.path.abspath(p)
     d = os.getcwd()
@@ -87,13 +101,13 @@ def main_repo(root):
 
 def rag_dir(root):
     """9.4.0: ONE index per project, shared by the master and every agent: $CLAUDE_RAG_DIR, else <state dir>/rag; state dir =
-    $CLAUDE_MASTER_DIR or ~/.cache/claude-master/<main checkout folder name> (worktrees resolve to the main checkout)."""
+    $SESSION_MASTER_DIR (or a provider's *_MASTER_DIR) or ~/.cache/claude-master/<main checkout folder name> (worktrees resolve to the main checkout)."""
     if os.environ.get("CLAUDE_RAG_DIR"):
         return os.environ["CLAUDE_RAG_DIR"]
     main = main_repo(root)
     sd = project_config(main).get("state_dir")	# 10.0.0: config "state_dir"
-    st = os.environ.get("CLAUDE_MASTER_DIR") or (os.path.join(main, os.path.expanduser(sd)) if sd else
-                                                 os.path.expanduser("~/.cache/claude-master/" + os.path.basename(main)))
+    st = _env_first(STATE_ENV) or (os.path.join(main, os.path.expanduser(sd)) if sd else
+                                   os.path.expanduser("~/.cache/claude-master/" + os.path.basename(main)))
     return os.path.join(st, "rag")
 
 
@@ -781,8 +795,8 @@ def _record_sqlite_metric(op, ms, ok=True, result_count=None, index_metrics=None
     try:
         main = main_repo(find_project())
         sd = project_config(main).get("state_dir")
-        st = os.environ.get("CLAUDE_MASTER_DIR") or (os.path.join(main, os.path.expanduser(sd)) if sd else
-                                                     os.path.expanduser("~/.cache/claude-master/" + os.path.basename(main)))
+        st = _env_first(STATE_ENV) or (os.path.join(main, os.path.expanduser(sd)) if sd else
+                                       os.path.expanduser("~/.cache/claude-master/" + os.path.basename(main)))
         os.makedirs(st, exist_ok=True)
         mp = os.path.join(st, "sqlite-metrics.jsonl")
         try:

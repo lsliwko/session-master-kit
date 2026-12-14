@@ -408,6 +408,8 @@ class Metrics(unittest.TestCase):
 
 
 class AgentTimeAndShutdown(unittest.TestCase):
+    """Active-time calculation for agents, the dashboard's HTTP guards, graceful shutdown and task-add argument handling."""
+
     def test_active_vs_elapsed_union(self):
         L = dashboard.M
         iv = L.merge_intervals([[0, 5000], [4000, 9000], [20000, 20100]])
@@ -417,12 +419,14 @@ class AgentTimeAndShutdown(unittest.TestCase):
         self.assertIsNone(L.active_seconds([0, 9000], []))
 
     def test_shutdown_endpoint(self):
+        """POST /api/shutdown stops the server only for a same-origin request with the right server id, and GET never does."""
         import socket, threading, time, urllib.request, urllib.error
         with socket.socket() as sk:
             sk.bind(("127.0.0.1", 0))
             port = sk.getsockname()[1]
         with tempfile.TemporaryDirectory() as tmp:
-            env = dict(os.environ, CLAUDE_RAG_DIR=tmp, CLAUDE_MASTER_DIR=tmp)
+            env = dict(os.environ, CLAUDE_RAG_DIR=tmp, CLAUDE_MASTER_DIR=tmp, SESSION_MASTER_DIR=tmp, MASTER_NO_STATS="1",
+                       AGY_BIN="none", SMK_QUOTA_CACHE_ONLY="1")
             proc = subprocess.Popen([sys.executable, "-I", str(KIT / "dashboard.py"), "--port", str(port)], env=env,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=tmp)
             try:
@@ -446,9 +450,9 @@ class AgentTimeAndShutdown(unittest.TestCase):
                         return err.code
                 self.assertEqual(post("http://evil.example"), 403)
                 self.assertEqual(post(None), 403)
-                try:
-                    urllib.request.urlopen(base + "/api/shutdown", timeout=5)
-                except urllib.error.HTTPError:
+                try:	# a GET must not shut the server down; a slow reply (timeout) is not a failure of this check
+                    urllib.request.urlopen(base + "/api/shutdown", timeout=15)
+                except Exception:
                     pass
                 self.assertIsNone(proc.poll())
                 self.assertEqual(post(base), 202)
@@ -456,14 +460,21 @@ class AgentTimeAndShutdown(unittest.TestCase):
             finally:
                 if proc.poll() is None:
                     proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
 
     def test_origin_host_and_dash_description(self):
+        """Requests with a foreign Host header and POSTs from a foreign Origin are refused with 403."""
         import socket, time, http.client, urllib.request
         with socket.socket() as sk:
             sk.bind(("127.0.0.1", 0))
             port = sk.getsockname()[1]
         with tempfile.TemporaryDirectory() as tmp:
-            env = dict(os.environ, CLAUDE_RAG_DIR=tmp, CLAUDE_MASTER_DIR=tmp)
+            env = dict(os.environ, CLAUDE_RAG_DIR=tmp, CLAUDE_MASTER_DIR=tmp, SESSION_MASTER_DIR=tmp, MASTER_NO_STATS="1",
+                       AGY_BIN="none", SMK_QUOTA_CACHE_ONLY="1")
             proc = subprocess.Popen([sys.executable, "-I", str(KIT / "dashboard.py"), "--port", str(port)], env=env,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=tmp)
             try:
@@ -510,6 +521,7 @@ class AgentTimeAndShutdown(unittest.TestCase):
         self.assertIn("Traceback", err.getvalue())
 
     def test_t_add_dash_separator(self):
+        """`t-add` takes a description starting with a dash only after `--` and stores it unchanged."""
         with tempfile.TemporaryDirectory() as tmp:
             env = dict(os.environ, CLAUDE_RAG_DIR=tmp, CLAUDE_MASTER_DIR=tmp, MASTER_LEDGER_FILE=os.path.join(tmp, "l.jsonl"),
                        MASTER_TASKS_FILE=os.path.join(tmp, "t.md"), MASTER_QUESTIONS_FILE=os.path.join(tmp, "q.md"))
@@ -518,7 +530,15 @@ class AgentTimeAndShutdown(unittest.TestCase):
             self.assertNotEqual(run("--title", "x", "-fix it").returncode, 0)
             r = run("--title", "x", "--", "-fix it")
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("-fix it", open(os.path.join(tmp, "l.jsonl")).read())
+            with open(os.path.join(tmp, "l.jsonl"), encoding="utf-8") as f:
+                self.assertIn("-fix it", f.read())
+
+    def test_rel_repo_other_drive(self):
+        """A ledger path on another drive than the repository is returned as an absolute path instead of raising."""
+        # Windows: os.path.relpath raises ValueError when the ledger and the repo are on different drives (C: temp dir, D: checkout).
+        L = dashboard.M._submod("ledger")
+        with patch.object(L.os.path, "relpath", side_effect=ValueError("path is on mount 'C:', start on mount 'D:'")):
+            self.assertEqual(L.rel_repo(os.path.join("x", "l.jsonl")), os.path.abspath(os.path.join("x", "l.jsonl")))
 
 
 if __name__ == "__main__":

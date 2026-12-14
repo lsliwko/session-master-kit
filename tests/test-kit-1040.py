@@ -24,21 +24,60 @@ def _load(name):
 
 P = _load("providers")
 
+# Every kit process started here gets its own state dir, HOME, ledger, tasks and questions files: nothing is written into the
+# checkout's docs/ or the caller's ~/.cache/claude-master (master.py resolves the project from its own folder, not from the env).
+_ISO = tempfile.mkdtemp(prefix="smk1040-")
+ISO_ENV = {
+	"SESSION_MASTER_DIR": os.path.join(_ISO, "state"), "CLAUDE_MASTER_DIR": os.path.join(_ISO, "state"),
+	"HOME": os.path.join(_ISO, "home"), "USERPROFILE": os.path.join(_ISO, "home"),
+	"MASTER_LEDGER_FILE": os.path.join(_ISO, "docs", "ledger.jsonl"), "MASTER_TASKS_FILE": os.path.join(_ISO, "docs", "open-tasks.md"),
+	"MASTER_QUESTIONS_FILE": os.path.join(_ISO, "docs", "open-questions.md"),
+	"MASTER_NO_STATS": "1", "MASTER_NO_CAFFEINE": "1", "AGY_BIN": "none",
+}
+for _d in ("state", "home", "docs"):
+	os.makedirs(os.path.join(_ISO, _d), exist_ok=True)
+
+
+def tearDownModule():
+	"""Remove the temporary state directory shared by this module's tests."""
+	import shutil
+	shutil.rmtree(_ISO, ignore_errors=True)
+
+
+def _iso_env(extra=None):
+	"""Return a copy of the environment pointing every kit state, ledger and home path at the temporary directory."""
+	env = os.environ.copy()
+	env.update(ISO_ENV)
+	env["SESSION_MASTER_PROJECT_DIR"] = PROJECT_DIR
+	if extra:
+		env.update(extra)
+	return env
+
+
+def _docs_snapshot():
+	"""Return (name, size, mtime) for every file in the checkout's docs/ folder, to detect writes into it."""
+	d = os.path.join(PROJECT_DIR, "docs")
+	if not os.path.isdir(d):
+		return []
+	return sorted((n, os.path.getsize(os.path.join(d, n)), os.path.getmtime(os.path.join(d, n))) for n in os.listdir(d))
+
 
 def _run_hook(script_args, payload, env_extra=None):
+	"""Run a kit script with `payload` as JSON on stdin in the isolated environment and return the CompletedProcess."""
 	cmd = [sys.executable, "-I", os.path.join(KIT_DIR, script_args[0]), *script_args[1:]]
-	env = os.environ.copy()
-	env["SESSION_MASTER_PROJECT_DIR"] = PROJECT_DIR
+	env = _iso_env()
 	if env_extra:
 		env.update(env_extra)
 	return subprocess.run(cmd, input=json.dumps(payload), text=True, capture_output=True, cwd=PROJECT_DIR, env=env, timeout=15)
 
 
 class TestProviderDetection(unittest.TestCase):
+	"""Provider detection from process commands, model tier resolution and hook payloads of the editor-based providers."""
+
 	def test_master_help_is_provider_neutral(self):
+		"""`master.py --help` describes the master lock without naming a single provider."""
 		cmd = [sys.executable, "-I", os.path.join(KIT_DIR, "master.py"), "--help"]
-		env = os.environ.copy()
-		env["SESSION_MASTER_PROJECT_DIR"] = PROJECT_DIR
+		env = _iso_env()
 		result = subprocess.run(cmd, cwd=PROJECT_DIR, env=env, text=True, capture_output=True, timeout=15)
 		self.assertEqual(result.returncode, 0, result.stderr)
 		self.assertIn("Provider-neutral master session lock", result.stdout)
@@ -86,6 +125,7 @@ class TestProviderDetection(unittest.TestCase):
 			self.assertIn(pid, P.DEFAULT_MODEL_TIERS)
 
 	def test_cursor_windsurf_copilot_hook_protocols(self):
+		"""Cursor, Windsurf and Copilot payloads are recognized and normalized, and master.py hook answers in each host's format."""
 		# Cursor beforeShellExecution
 		proto, norm = P.normalize_hook_payload({
 			"cursor_version": "0.50.0",
@@ -109,26 +149,51 @@ class TestProviderDetection(unittest.TestCase):
 		self.assertEqual(norm["tool_input"]["command"], "npm test")
 		self.assertEqual(norm["session_id"], "ws-456")
 
-		# GitHub Copilot CLI preToolUse
+		# GitHub Copilot CLI preToolUse: the documented camelCase payload has no event name and no version field
 		proto, norm = P.normalize_hook_payload({
-			"hook_event_name": "preToolUse",
+			"timestamp": 1704614600000,
+			"cwd": "/repo",
+			"sessionId": "cop-789",
 			"toolName": "bash",
 			"toolArgs": json.dumps({"command": "git status"}),
 		})
 		self.assertEqual(proto, "copilot")
 		self.assertEqual(norm["tool_name"], "Bash")
 		self.assertEqual(norm["tool_input"]["command"], "git status")
+		self.assertEqual(norm["session_id"], "cop-789")
+		proto, norm = P.normalize_hook_payload({"timestamp": 1, "cwd": "/repo", "toolName": "edit",
+		                                        "toolArgs": json.dumps({"path": "docs/handover.md"}), "toolResult": {"resultType": "success"}})
+		self.assertEqual((proto, norm["tool_name"], norm["tool_input"]["file_path"]), ("copilot", "Edit", "docs/handover.md"))
+		self.assertEqual(norm["tool_response"], {"resultType": "success"})
+		self.assertEqual(P.detect_hook_protocol({"timestamp": 1, "cwd": "/repo", "source": "new", "initialPrompt": "hi"}), "copilot")
+		self.assertEqual(P.detect_hook_protocol({"session_id": "s", "hook_event_name": "UserPromptSubmit", "prompt": "hi", "cwd": "/r"}), "claude")
 
 		# Cursor & Copilot hook response via write-gate-hook (allow)
 		res_cur = _run_hook(["master.py", "hook"], {"cursor_version": "0.50", "hook_event_name": "beforeShellExecution", "command": "ls"})
 		self.assertEqual(res_cur.returncode, 0)
 		self.assertEqual(json.loads(res_cur.stdout)["permission"], "allow")
-		res_cop = _run_hook(["master.py", "hook"], {"hook_event_name": "preToolUse", "toolName": "bash", "toolArgs": '{"command":"ls"}'})
+		res_cop = _run_hook(["master.py", "hook"], {"timestamp": 1704614600000, "cwd": PROJECT_DIR, "toolName": "bash", "toolArgs": '{"command":"ls"}'})
 		self.assertEqual(res_cop.returncode, 0)
 		self.assertEqual(json.loads(res_cop.stdout)["permissionDecision"], "allow")
 
 
 class TestMultiProtocolHooks(unittest.TestCase):
+	"""Hook templates and the brief, patch, write and edit hooks across the supported host protocols."""
+
+	def test_setup_templates_equal_documented_examples(self):
+		"""`smk setup` merges templates/; the documented copies in hooks-examples/ must be the same hooks for every host."""
+		pairs = {"hooks.antigravity.example.json": "hooks.antigravity.example.json", "hooks.copilot.example.json": "hooks.copilot.example.json",
+		         "hooks.cursor.example.json": "hooks.cursor.example.json", "hooks.windsurf.example.json": "hooks.windsurf.example.json",
+		         "hooks.codex.example.json": "settings.hooks.codex.example.json",
+		         "hooks.gemini-cli.example.json": "settings.hooks.gemini-cli.example.json",
+		         "hooks.claude.example.json": "claude.settings.hooks.example.json",
+		         "hooks.claude.windows.example.json": "claude.settings.hooks.windows.example.json"}
+		tdir, ddir = os.path.join(KIT_DIR, "templates"), os.path.join(PROJECT_DIR, "hooks-examples")
+		self.assertEqual(sorted(n for n in os.listdir(tdir) if n.startswith("hooks.") and n.endswith(".json")), sorted(pairs))
+		for tmpl, doc in pairs.items():
+			with open(os.path.join(tdir, tmpl), encoding="utf-8") as a, open(os.path.join(ddir, doc), encoding="utf-8") as b:
+				self.assertEqual(json.load(a).get("hooks"), json.load(b).get("hooks"), "%s differs from hooks-examples/%s" % (tmpl, doc))
+
 	def test_codex_native_events(self):
 		with open(os.path.join(KIT_DIR, "templates", "hooks.codex.example.json")) as f:
 			template = json.load(f)
@@ -208,6 +273,8 @@ class TestMultiProtocolHooks(unittest.TestCase):
 
 
 class TestMultiProviderTranscripts(unittest.TestCase):
+	"""Transcript format detection, token and context extraction for each provider's transcript layout."""
+
 	def test_antigravity_transcript_parse_and_context(self):
 		with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as f:
 			f.write(json.dumps({"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-10T20:00:00Z", "content": "Hello"}) + "\n")
@@ -242,28 +309,33 @@ class TestMultiProviderTranscripts(unittest.TestCase):
 			os.unlink(path)
 
 	def test_codex_transcript_parse_and_context(self):
+		"""A Codex transcript is detected, its context counts cached input once and its calls become tool events."""
 		with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as f:
 			f.write(json.dumps({"timestamp": "2026-12-10T20:00:00Z", "type": "session_meta", "payload": {"model": "gpt-5"}}) + "\n")
-			f.write(json.dumps({"timestamp": "2026-12-10T20:00:01Z", "type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 5000, "cached_input_tokens": 45000, "output_tokens": 300}}}}) + "\n")
+			f.write(json.dumps({"timestamp": "2026-12-10T20:00:01Z", "type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 50000, "cached_input_tokens": 45000, "output_tokens": 300, "reasoning_output_tokens": 120, "total_tokens": 50300}}}}) + "\n")
 			f.write(json.dumps({"timestamp": "2026-12-10T20:00:02Z", "type": "response_item", "payload": {"type": "function_call", "call_id": "c1", "name": "shell", "arguments": '{"command":"mvn test"}'}}) + "\n")
 			f.write(json.dumps({"timestamp": "2026-12-10T20:00:03Z", "type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "output": "BUILD SUCCESS"}}) + "\n")
 			path = f.name
 		try:
 			self.assertEqual(P.detect_transcript_format(path), "codex")
-			self.assertEqual(P.last_context_tokens(path), 50000)
+			self.assertEqual(P.last_context_tokens(path), 50000)	# cached is part of input_tokens: counted once
 			evs = P.parse_codex_transcript(path)
 			self.assertEqual(len(evs), 3)
 			self.assertEqual(evs[1]["tool"], "Bash")
+			req = evs[0]
+			self.assertEqual((req["input"], req["cache_read"], req["cache_creation"], req["output"]), (5000, 45000, 0, 300))
+			self.assertEqual(req["input"] + req["cache_read"] + req["output"], 50300)	# == total_tokens
 		finally:
 			os.unlink(path)
 
 	def test_gemini_cli_transcript_parse_and_context(self):
+		"""A Gemini CLI transcript is detected, with cached input split from fresh input and thoughts added to the output."""
 		with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
 			json.dump({
 				"messages": [
 					{"type": "user", "content": "hi", "timestamp": "2026-12-10T20:00:00Z"},
 					{"type": "gemini", "model": "gemini-2.5-pro", "content": "done", "timestamp": "2026-12-10T20:00:02Z",
-					 "tokens": {"input": 4000, "cached": 16000, "output": 200},
+					 "tokens": {"input": 20000, "cached": 16000, "output": 200, "thoughts": 50},
 					 "toolCalls": [{"name": "run_shell_command", "args": {"command": "ls"}, "result": "ok"}]},
 				]
 			}, f)
@@ -274,6 +346,42 @@ class TestMultiProviderTranscripts(unittest.TestCase):
 			self.assertEqual(P.last_assistant_text(path), "done")
 			evs = P.parse_gemini_cli_transcript(path)
 			self.assertEqual(len(evs), 2)
+			req = [e for e in evs if e.get("kind") == "request"][0]
+			self.assertEqual((req["input"], req["cache_read"], req["output"]), (4000, 16000, 250))	# input includes cached; thoughts added
+		finally:
+			os.unlink(path)
+
+	def test_project_match_is_not_a_path_prefix(self):
+		"""A transcript naming /x/proj-b does not count as mentioning the project /x/proj."""
+		with tempfile.TemporaryDirectory() as d:
+			a, b = os.path.join(d, "a.jsonl"), os.path.join(d, "b.jsonl")
+			proj, proj_b = os.path.join(d, "proj"), os.path.join(d, "proj-b")
+			with open(a, "w", encoding="utf-8") as f:
+				f.write(json.dumps({"cwd": proj}) + "\n")
+			with open(b, "w", encoding="utf-8") as f:
+				f.write(json.dumps({"cwd": proj_b, "file": os.path.join(proj_b, "src", "A.java")}) + "\n")
+			self.assertTrue(P._file_mentions_project(a, proj))
+			self.assertFalse(P._file_mentions_project(b, proj))
+			self.assertTrue(P._file_mentions_project(b, proj_b))
+
+	def test_ollama_host_without_port(self):
+		"""Ollama host settings without a port get the default port, and wildcard hosts map to loopback."""
+		self.assertEqual(P.ollama_base_url("0.0.0.0"), "http://127.0.0.1:11434")
+		self.assertEqual(P.ollama_base_url("http://10.0.0.5"), "http://10.0.0.5:11434")
+		self.assertEqual(P.ollama_base_url("https://ollama.example"), "https://ollama.example:443")
+		self.assertEqual(P.ollama_base_url("127.0.0.1:8080"), "http://127.0.0.1:8080")
+		self.assertEqual(P.ollama_base_url("[::]:11434"), "http://[::1]:11434")
+
+	def test_claude_synthetic_record_does_not_reset_context(self):
+		"""An API-error / interrupted turn is a `<synthetic>` assistant record with all-zero usage: the context stays the last real one."""
+		with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as f:
+			f.write(json.dumps({"type": "assistant", "message": {"model": "claude-x", "role": "assistant", "usage": {
+				"input_tokens": 10, "cache_read_input_tokens": 300000, "cache_creation_input_tokens": 990, "output_tokens": 5}}}) + "\n")
+			f.write(json.dumps({"type": "assistant", "message": {"model": "<synthetic>", "role": "assistant", "usage": {
+				"input_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 0}}}) + "\n")
+			path = f.name
+		try:
+			self.assertEqual(P.last_context_tokens(path), 301000)
 		finally:
 			os.unlink(path)
 
@@ -301,15 +409,25 @@ class TestAgentModelCheck(unittest.TestCase):
 
 
 class TestMasterArgs(unittest.TestCase):
+	"""Command-line argument handling of master.py."""
+
 	def test_missing_flag_value_and_t_add_separator(self):
-		with tempfile.TemporaryDirectory() as state:
-			env = {"SESSION_MASTER_DIR": state, "MASTER_NO_CAFFEINE": "1"}
+		"""A flag without a value gives a clear error, `t-add` accepts text after `--`, and the checkout's docs/ stays untouched."""
+		docs_before = _docs_snapshot()
+		with tempfile.TemporaryDirectory() as tmp:
+			env = _iso_env({"SESSION_MASTER_DIR": os.path.join(tmp, "state"), "CLAUDE_MASTER_DIR": os.path.join(tmp, "state"),
+			                "MASTER_LEDGER_FILE": os.path.join(tmp, "ledger.jsonl"), "MASTER_TASKS_FILE": os.path.join(tmp, "open-tasks.md"),
+			                "MASTER_QUESTIONS_FILE": os.path.join(tmp, "open-questions.md")})
 			cmd = [sys.executable, "-I", os.path.join(KIT_DIR, "master.py")]
-			r = subprocess.run(cmd + ["brief", "job1", "--model"], capture_output=True, text=True, env=dict(os.environ, **env), timeout=15)
+			r = subprocess.run(cmd + ["brief", "job1", "--model"], capture_output=True, text=True, env=env, timeout=15)
 			self.assertNotIn("Traceback", r.stderr)
 			self.assertIn("missing value for --model", r.stderr)
-			r = subprocess.run(cmd + ["t-add", "--title", "x", "--", "-leading dash"], capture_output=True, text=True, env=dict(os.environ, **env), timeout=15)
+			r = subprocess.run(cmd + ["t-add", "--title", "x", "--", "-leading dash"], capture_output=True, text=True, env=env, timeout=15)
 			self.assertNotIn("usage:", r.stderr + r.stdout)
+			self.assertEqual(r.returncode, 0, r.stderr)
+			with open(os.path.join(tmp, "ledger.jsonl"), encoding="utf-8") as f:
+				self.assertIn("-leading dash", f.read())
+		self.assertEqual(_docs_snapshot(), docs_before, "master.py wrote into the checkout's docs/")
 
 
 if __name__ == "__main__":

@@ -473,6 +473,10 @@ def _merge_hooks(settings, template):
 
 
 def _save_hooks(path, original, data):
+	"""Write the settings bytes `data` to `path` through a temp file, after saving the previous bytes next to it as a `.bak` copy.
+
+	`original` is the content read earlier (None when the file did not exist); raise ValueError when the file changed since.
+	"""
 	if path.resolve() != path or (path.read_bytes() if path.exists() else None) != original:
 		raise ValueError("settings changed while awaiting confirmation: " + str(path))
 	path.parent.mkdir(parents=True, exist_ok=True)
@@ -480,7 +484,8 @@ def _save_hooks(path, original, data):
 		backup = str(path) + ".bak"
 		if os.path.lexists(backup):
 			backup += "." + str(time.time_ns())
-		with os.fdopen(os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as f:
+		# 10.8.1: O_BINARY (Windows CRT descriptors default to text mode: LF -> CRLF, the backup would differ from the original)
+		with os.fdopen(os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600), "wb") as f:
 			f.write(original)
 		print("backup", backup)
 	fd, tmp = tempfile.mkstemp(dir=str(path.parent))

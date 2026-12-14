@@ -49,9 +49,10 @@ def ledger_mode():
 
 
 def ledger_events(warn=True):
+	"""Return the valid events of the ledger file in order; lines that are not JSON events are skipped (reported once when `warn`)."""
 	out = []
 	try:
-		f = open(ledger_path(), encoding="utf-8")
+		f = _open_read(ledger_path(), encoding="utf-8")
 	except FileNotFoundError:
 		return out
 	with f:
@@ -90,21 +91,14 @@ _LEDGER_LOCK_HELD = [0]
 
 
 def _atomic_write_bytes(path, data):
-	"""Write bytes to a sibling temp file, fsync, and atomically os.replace() into place."""
-	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-	tmp = f"{path}.tmp.{os.getpid()}.{time.time_ns()}"
-	try:
-		with open(tmp, "wb") as f:
-			f.write(data)
-			f.flush()
-			os.fsync(f.fileno())
-		os.replace(tmp, path)
-	except Exception:
-		try:
-			os.unlink(tmp)
-		except OSError:
-			pass
-		raise
+	"""Write bytes to a sibling temp file, fsync, and atomically replace it into place (10.8.1: providers.write_atomic, which retries
+	os.replace on Windows sharing violations while a reader such as the dashboard has the file open)."""
+	M.P.write_atomic(path, data)
+
+
+def _open_read(path, mode="r", **kw):
+	"""10.8.1: open for reading, retried on Windows sharing violations (a concurrent atomic replace of PATH)."""
+	return M.P.open_retry(path, mode, **kw)
 
 
 def _ledger_flock_path():
@@ -127,10 +121,25 @@ def _with_ledger_lock(fn):
 			_LEDGER_LOCK_HELD[0] -= 1
 
 
+def kit_checkout_guard(path):
+	"""10.8.1: refuse ledger/view writes into the docs/ of a session-master-kit source checkout (it has tests/test-kit.sh next to
+	session-master-kit/master.py): tests and tools run from a checkout must point MASTER_LEDGER_FILE (and the view files) at a temp
+	dir. $SESSION_MASTER_KIT_LEDGER_OK=1 or an explicit MASTER_LEDGER_FILE / tooling.ledger_file allows it."""
+	if os.environ.get("SESSION_MASTER_KIT_LEDGER_OK") == "1" or os.environ.get("MASTER_LEDGER_FILE") or M.TOOLING.get("ledger_file"):
+		return
+	proj = M.PROJECT
+	if not (os.path.isfile(os.path.join(proj, "tests", "test-kit.sh")) and os.path.isfile(os.path.join(proj, M.KIT_FOLDER, "master.py"))):
+		return
+	if M._under(os.path.abspath(path), proj):
+		sys.exit("refusing to write %s: %s is a session-master-kit source checkout (set MASTER_LEDGER_FILE, MASTER_TASKS_FILE and "
+		         "MASTER_QUESTIONS_FILE to a temp dir, or SESSION_MASTER_KIT_LEDGER_OK=1)" % (rel_repo(path), proj))
+
+
 def ledger_append(evs, new_kind=None):
 	"""Atomically append events under GUARD + co-located ledger flock (temp file + fsync + os.replace).
 	With new_kind the first event (id None) gets the next free id of that kind, taken under the same lock; that id is returned."""
-	master_only_write(os.path.relpath(ledger_path(), M.REPO))
+	kit_checkout_guard(ledger_path())
+	master_only_write(rel_repo(ledger_path()))
 	try:
 		session = (M.read_lock() or {}).get("name") or "master"
 	except Exception:
@@ -138,7 +147,8 @@ def ledger_append(evs, new_kind=None):
 	lp = ledger_path()
 	os.makedirs(os.path.dirname(lp) or ".", exist_ok=True)
 	def _do_append():
-		master_only_write(os.path.relpath(lp, M.REPO), locked=True)
+		"""Append the events with the lock held: assign the next id and batch id, stamp the metadata, rewrite the file atomically."""
+		master_only_write(rel_repo(lp), locked=True)
 		# Check under the write lock so a stale dashboard cannot replace work already started.
 		for ev in evs:
 			if ev.get("kind") == "t" and ev.get("event") == "set" and ("title" in ev or "text" in ev):
@@ -159,7 +169,7 @@ def ledger_append(evs, new_kind=None):
 					else "B" + time.strftime("%Y%m%d-%H%M%S")
 				old.append(dict(ev, session=session, ts=ts_now()))
 		try:
-			with open(lp, "rb") as rf:
+			with _open_read(lp, "rb") as rf:
 				existing = rf.read()
 		except FileNotFoundError:
 			existing = b""
@@ -232,7 +242,7 @@ def editable_task_ids():
 		import sqlite3
 		from contextlib import closing
 		try:
-			with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)) as conn:
+			with closing(sqlite3.connect(M.P.sqlite_ro_uri(db), uri=True, timeout=2)) as conn:	# 10.8.1: encoded URI
 				ids.difference_update(row[0] for row in conn.execute(
 					"SELECT task_id FROM task_progress WHERE state != 'idle' OR progress_pct > 0 OR accumulated_seconds > 0 "
 					"UNION SELECT task_id FROM task_progress_history WHERE state != 'idle' OR progress_pct > 0"))
@@ -329,17 +339,19 @@ def _raw_open_form(kind, b):
 
 
 def _view_head(path, default):
+	"""Return the part of a markdown view above its "## Open" heading (`default` when the view does not exist)."""
 	try:
-		with open(path, newline="") as f:
+		with _open_read(path, newline="", encoding="utf-8") as f:
 			return f.read().partition("\n## Open\n")[0].rstrip("\n") + "\n"
 	except FileNotFoundError:
 		return default
 
 
 def _sha_file(path):
+	"""Return the SHA-256 hex digest of a file's bytes, or None when the file does not exist."""
 	import hashlib
 	try:
-		with open(path, "rb") as f:
+		with _open_read(path, "rb") as f:
 			return hashlib.sha256(f.read()).hexdigest()
 	except FileNotFoundError:
 		return None
@@ -356,7 +368,7 @@ def view_check(kind):
 	cur = _sha_file(path)
 	if known and cur and cur != known and ("view", path) not in _LEDGER_WARNED:
 		_LEDGER_WARNED.add(("view", path))
-		print(f"WARNING: {os.path.relpath(path, M.REPO)} was edited by hand; it is a view of the ledger and the next q-*/t-* write regenerates it "
+		print(f"WARNING: {rel_repo(path)} was edited by hand; it is a view of the ledger and the next q-*/t-* write regenerates it "
 		      f"(your copy is kept as {os.path.basename(path)}.hand-edit.bak). Use the q-*/t-* commands, not the editor.", file=sys.stderr)
 
 
@@ -382,7 +394,7 @@ def ledger_hint():
 	"""Markdown present, ledger missing: one hint line."""
 	if not os.path.exists(ledger_path()) and (os.path.exists(q_path()) or os.path.exists(t_path())):
 		print("LEDGER: questions/tasks markdown exists but there is no ledger (%s): run `master.py ledger-import` once "
-		      "(keeps backups; until then the markdown files are edited directly)" % os.path.relpath(ledger_path(), M.REPO), file=sys.stderr)
+		      "(keeps backups; until then the markdown files are edited directly)" % rel_repo(ledger_path()), file=sys.stderr)
 
 
 def _field_date(e, name):
@@ -440,7 +452,7 @@ def ledger_import():
 	if evs:
 		ledger_append(evs)
 	else:
-		master_only_write(os.path.relpath(ledger_path(), M.REPO))
+		master_only_write(rel_repo(ledger_path()))
 		os.makedirs(os.path.dirname(ledger_path()) or ".", exist_ok=True)
 		open(ledger_path(), "ab").close()	# an empty ledger switches the project to ledger mode
 	for k in ("q", "t"):
@@ -448,9 +460,9 @@ def ledger_import():
 		if p in before:
 			write_view(k)
 			if open(p, newline="").read() != before[p]:
-				print(f"WARNING: {os.path.relpath(p, M.REPO)} differs from the old file after the import "
+				print(f"WARNING: {rel_repo(p)} differs from the old file after the import "
 				      f"(the entries could not be rebuilt exactly); the old file is {os.path.basename(p)}.pre-ledger.bak", file=sys.stderr)
-	print(f"imported {len(evs)} event(s) into {os.path.relpath(ledger_path(), M.REPO)}; backups: *.pre-ledger.bak")
+	print(f"imported {len(evs)} event(s) into {rel_repo(ledger_path())}; backups: *.pre-ledger.bak")
 
 
 def item_history(kind, n):
@@ -510,14 +522,31 @@ def parse_tasks(s):
 	return out
 
 
-def parse_count(v):
-	"""Token count: 1200, 1,200, 1_200, 340k, 1.2M -> int; exits 2 otherwise."""
+def parse_count(v, allow_negative=False):
+	"""Token count: 1200, 1,200, 1_200, 340k, 1.2M -> int; exits 2 otherwise. ALLOW_NEGATIVE (10.8.1, t-tokens corrections): -150k."""
 	s = str(v).strip().replace(",", "").replace("_", "")
-	m = re.match(r"^(\d+(?:\.\d+)?)([kKmM]?)$", s)
-	if not m:
+	m = re.match(r"^(-?)(\d+(?:\.\d+)?)([kKmM]?)$", s)
+	if not m or (m.group(1) and not allow_negative):
 		sys.stderr.write(f"usage: token count as a number (1200, 340k, 1.2M)\n  missing or wrong: {v}\n")
 		sys.exit(2)
-	return int(round(float(m.group(1)) * {"": 1, "k": 1000, "m": 1000000}[m.group(2).lower()]))
+	n = int(round(float(m.group(2)) * {"": 1, "k": 1000, "m": 1000000}[m.group(3).lower()]))
+	return -n if m.group(1) else n
+
+
+def agent_key(name):
+	"""10.8.1: agent/job name without a trailing -YYYYMMDD date, lower case: 't81-kit-fix-20261214' and 't81-kit-fix' are the same agent."""
+	return re.sub(r"-\d{8}$", "", str(name or "").strip().lower())
+
+
+def tasks_with_agent_tokens(tasks, agent, events=None):
+	"""10.8.1: the TASKS that already hold a (non-correction) "tokens" event of AGENT (dated/undated job names match)."""
+	key = agent_key(agent)
+	if not key:
+		return []
+	evs = ledger_events(False) if events is None else events
+	have = {int(e["id"]) for e in evs if e.get("kind") == "t" and e.get("event") == "tokens" and str(e.get("id")).isdigit()
+	        and not e.get("correction") and e.get("tokens") is not None and agent_key(e.get("agent")) == key}
+	return [n for n in tasks if n in have]
 
 
 def fmt_tokens(n):
@@ -641,13 +670,40 @@ def active_seconds(interval, activity, idle=IDLE_GAP_SECONDS):
 
 
 def status_activity(agent):
-	"""Epoch times of the '- YYYY-MM-DD HH:MM' milestone lines in the agent's status file (best effort, [] when missing)."""
+	"""Epoch times of the '- YYYY-MM-DD HH:MM' milestone lines in the agent's status file (best effort, [] when missing).
+	10.8.1: the status file registered for the agent (procs.json "status", e.g. docs/agent-status/<job>-YYYYMMDD.md) first, then
+	<status_dir>/<agent>.md."""
+	for path in _status_paths(agent):
+		try:
+			with open(path) as f:
+				return [t for t in (_epoch(m.group(1)) for m in re.finditer(r"^- (\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d)?)", f.read(), re.M)) if t]
+		except Exception:
+			continue
+	return []
+
+
+_STATUS_PATHS = {}
+
+
+def _status_paths(agent):
+	"""Candidate status files of AGENT (registry lookups cached for 60 s per agent name)."""
+	key = str(agent)
+	hit = _STATUS_PATHS.get(key)
+	if hit and time.time() - hit[0] < 60:
+		return hit[1]
+	out = []
 	try:
-		path = os.path.join(M.REPO, M.TOOLING.get("status_dir", "docs/agent-status"), str(agent) + ".md")
-		with open(path) as f:
-			return [t for t in (_epoch(m.group(1)) for m in re.finditer(r"^- (\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d)?)", f.read(), re.M)) if t]
+		for e in reversed(M.read_procs()):
+			if e.get("kind") == "agent" and key in (e.get("agent"), e.get("agent_id")) and e.get("status"):
+				p = e["status"]
+				p = p if os.path.isabs(p) else os.path.join(M.REPO, p)
+				if p not in out:
+					out.append(p)
 	except Exception:
-		return []
+		pass
+	out.append(os.path.join(M.REPO, M.TOOLING.get("status_dir", "docs/agent-status"), key + ".md"))
+	_STATUS_PATHS[key] = (time.time(), out)
+	return out
 
 
 def task_token_summary(events, cut=None):
@@ -707,9 +763,11 @@ def task_token_lines(rows, limit=10):
 	return [f"T{n:<4d} {note:40s} {title}".rstrip() for n, _, note, title in rows[:limit]]
 
 
-def task_tokens_add(tasks, tokens, agent=None, model=None, agent_kind=None, note=None, strict=True, seconds=None):
+def task_tokens_add(tasks, tokens, agent=None, model=None, agent_kind=None, note=None, strict=True, seconds=None, skip_recorded=False):
 	"""Append "tokens" events for TASKS (tokens and seconds split evenly), regenerate the tasks view, fire t_tokens per task. tokens
-	or seconds may be None (not known). strict (t-tokens): refusals exit; not strict (agent-done): a warning line and nothing written."""
+	or seconds may be None (not known). strict (t-tokens): refusals exit; not strict (agent-done): a warning line and nothing written.
+	10.8.1: a negative TOKENS is a correction record (needs NOTE; event field "correction"). skip_recorded (agent-done): when any of
+	TASKS already holds a tokens record of the same agent (t-tokens --agent, dated or undated job name), nothing is added again."""
 	def refuse(text):
 		if strict:
 			sys.exit(text)
@@ -726,6 +784,15 @@ def task_tokens_add(tasks, tokens, agent=None, model=None, agent_kind=None, note
 		if owner:
 			return refuse(f"tasks ledger is written only by the master session ({owner}); the master runs {hint}")
 	evs = ledger_events(False)
+	correction = tokens is not None and tokens < 0
+	if correction and not (note or "").strip():
+		return refuse("a negative token count is a correction: give --note with the reason")
+	if skip_recorded and tokens is not None and agent:
+		dup = tasks_with_agent_tokens(tasks, agent, evs)
+		if dup:
+			print("NOTE: %s already hold a tokens record of agent %s (t-tokens/agent-done): %d tokens not added again; correct a wrong "
+			      "record with `master.py t-tokens N -- -TOKENS --note REASON`" % (",".join("T%d" % n for n in dup), agent, tokens))
+			return None
 	known = {int(e["id"]) for e in evs if e.get("kind") == "t" and e.get("event") == "add" and str(e.get("id")).isdigit()}
 	bad = [n for n in tasks if n not in known]
 	if bad:
@@ -746,6 +813,8 @@ def task_tokens_add(tasks, tokens, agent=None, model=None, agent_kind=None, note
 		               ("model_id", model_id if model_id and model_id != model else None), ("agent_kind", agent_kind), ("note", note)):
 			if v is not None and v != "":
 				ev[key] = v
+		if correction:
+			ev["correction"] = True
 		if k > 1:
 			ev["split"] = k
 			if tokens is not None:
@@ -760,7 +829,7 @@ def task_tokens_add(tasks, tokens, agent=None, model=None, agent_kind=None, note
 	for ev in new:
 		n = ev["id"]
 		s = summ.get(n) or {"tokens": 0, "seconds": 0, "agents": set(), "manual": 0, "models": {}}
-		got = ([f"+{ev['tokens']:,} tokens"] if "tokens" in ev else []) + ([f"+{fmt_dur(ev['seconds'])} agent time"] if "seconds" in ev else [])
+		got = ([f"{ev['tokens']:+,} tokens"] if "tokens" in ev else []) + ([f"+{fmt_dur(ev['seconds'])} agent time"] if "seconds" in ev else [])
 		print(f"T{n}: " + ", ".join(got or ["+0 tokens"]) + (f" (1/{k} share)" if k > 1 else "") + f"; total {tokens_note(s)}")
 		M.plugin_event("t_tokens", id=n, title=titles.get(n, ""), tokens=ev.get("tokens"), seconds=ev.get("seconds"), total=s["tokens"],
 		             total_seconds=s["seconds"], agents=len(s["agents"]), split=k, agent=agent, model=model, model_id=model_id or model,
@@ -1114,6 +1183,7 @@ def ledger_field_cmd(cmd, args):
 
 
 def ledger_stats():
+	"""Print per-kind counts (open, closed, closed today), the median time to close, the most re-asked questions and token totals."""
 	import datetime
 	evs = ledger_events()
 	if not evs:
@@ -1162,7 +1232,7 @@ def ledger_stats():
 		print("tokens per task (top 10):")
 		for line in task_token_lines(rows, 10):
 			print("  " + line)
-	print(f"events: {len(evs)} in {os.path.relpath(ledger_path(), M.REPO)}")
+	print(f"events: {len(evs)} in {rel_repo(ledger_path())}")
 
 
 def item_reopen(kind, n, reason=None, note=None):
@@ -1217,6 +1287,14 @@ def _legacy_q_load():
 	return head.rstrip("\n") + "\n", split(open_txt), split(ans_txt)
 
 
+def rel_repo(path):
+	"""Path relative to the repo for messages; the absolute path when it is on another drive (Windows relpath raises ValueError)."""
+	try:
+		return os.path.relpath(path, M.REPO)
+	except ValueError:
+		return os.path.abspath(path)
+
+
 def master_only_write(what, locked=False):
 	"""Questions/tasks files are written only by the master session (user 2026-12-07)."""
 	try:
@@ -1229,10 +1307,11 @@ def master_only_write(what, locked=False):
 
 
 def q_save(head, opn, ans):
+	"""Persist the questions: in ledger mode regenerate the markdown view, otherwise rewrite the questions file directly."""
 	if ledger_mode():	# 9.9.0: the events were appended before; the file is regenerated from the ledger
 		write_view("q")
 		return
-	master_only_write(os.path.relpath(q_path(), M.REPO))
+	master_only_write(rel_repo(q_path()))
 	with open(q_path(), "w", newline="") as f:
 		f.write(head + "\n## Open\n\n" + "\n".join(opn) + "\n## Answered\n\n" + "\n".join(ans))
 
@@ -1450,10 +1529,11 @@ def _legacy_t_load():
 
 
 def t_save(head, opn, done):
+	"""Persist the tasks: in ledger mode regenerate the markdown view, otherwise rewrite the tasks file directly."""
 	if ledger_mode():
 		write_view("t")
 		return
-	master_only_write(os.path.relpath(t_path(), M.REPO))
+	master_only_write(rel_repo(t_path()))
 	with open(t_path(), "w", newline="") as f:
 		f.write(head + "\n## Open\n\n" + "\n".join(opn) + "\n## Done\n\n" + "\n".join(done))
 

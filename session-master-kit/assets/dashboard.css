@@ -94,6 +94,7 @@
   .panel-settings-btn { position:absolute; top:8px; right:30px; background:transparent; color:var(--muted); border:1px solid transparent; border-radius:4px; width:20px; height:20px; line-height:16px; text-align:center; font-size:13px; cursor:pointer; padding:0; }
   .panel-settings-btn:hover, .panel-settings-btn.active { color:var(--fg); background:#222736; border-color:var(--border); }
   .panel-settings-btn.has-custom { color:var(--accent); }
+  .dialog-backdrop { position:fixed; inset:0; background:rgba(0,0,0,.45); z-index:905; }
   .panel-settings-pop { position:absolute; top:32px; right:8px; width:272px; max-width:calc(100vw - 32px); background:var(--card); border:1px solid var(--border); border-radius:8px; padding:10px 12px; box-shadow:0 14px 36px rgba(0,0,0,.68); z-index:910; }
   .ps-head { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px; padding-bottom:6px; border-bottom:1px solid var(--border); }
   .ps-title { font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }

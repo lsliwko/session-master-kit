@@ -17,6 +17,9 @@ import sys
 import tempfile
 import time
 import unittest
+import faulthandler
+
+faulthandler.dump_traceback_later(int(os.environ.get("KIT_TEST_TRACEBACK_AFTER", "900")), exit=False)	# a hung test prints every thread's stack
 
 REPO_ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KIT_SRC = os.path.join(REPO_ROOT, "session-master-kit")
@@ -50,7 +53,10 @@ def stop_dashboard(srv):
 
 
 class TestV1050Enhancements(unittest.TestCase):
+	"""End-to-end tests of the installed kit: commands, hooks, provider quota and the dashboard in an isolated project."""
+
 	def setUp(self):
+		"""Install the kit into a fresh temporary project and build an environment that points all kit state at the temp folder."""
 		self.tmp = tempfile.mkdtemp(prefix="smk1050_")
 		self.proj = os.path.join(self.tmp, "proj")
 		os.makedirs(self.proj)
@@ -75,6 +81,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.env["CLAUDE_CONFIG_DIR"] = os.path.join(self.tmp, "iso-claude-home")
 		self.env["CODEX_HOME"] = os.path.join(self.tmp, "iso-codex-home")
 		self.env["AGY_BIN"] = "none"
+		self.env["MASTER_DASHBOARD_TIMEOUT"] = "25"	# a one-shot dashboard run ends before the 30 s subprocess timeout below
 
 	def tearDown(self):
 		shutil.rmtree(self.tmp, ignore_errors=True)
@@ -1106,6 +1113,7 @@ class TestV1050Enhancements(unittest.TestCase):
 
 
 	def test_provider_quota_check_hook_and_dashboard(self):
+		"""`quota check` exit codes (exhausted, low), Codex rate-limit telemetry, the quota hook and the dashboard quota panel."""
 		import socket, urllib.request
 		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
 		# Copy provider_quota plugin so `master.py quota ...` works
@@ -1116,6 +1124,9 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertEqual(self.run_kit("master.py", "claim", "master-pq").returncode, 0)
 
 		# 1. Record Claude at 1% weekly remaining -> check must exit 2 (exhausted) and suggest healthy alternatives
+		# (alternatives come from enabled_providers; without that list only providers installed on the runner would be suggested)
+		with open(os.path.join(self.state, "general-settings.json"), "w", encoding="utf-8") as gf:
+			json.dump({"enabled_providers": ["claude", "gemini", "gpt"]}, gf)
 		r_set = self.run_kit("master.py", "quota", "set", "claude", "--remaining-pct", "1", "--window", "weekly")
 		self.assertEqual(r_set.returncode, 0, r_set.stderr + r_set.stdout)
 		r_chk = self.run_kit("master.py", "quota", "check", "claude", "--json")

@@ -472,7 +472,10 @@ def _render_question_cards(questions_detail, fallback_open_questions, e, closabl
 
 
 def _safe_json_for_script(obj):
-	return json.dumps(obj, ensure_ascii=False).replace("</", "<\\/")
+	"""Serialize `obj` to JSON that is safe to embed in an HTML script element (`<` and the Unicode line separators escaped)."""
+	# 10.8.1: escape every "<" (valid JSON \u003c): "</script>" and "<!--<script" (script-data-double-escaped state) cannot occur;
+	# U+2028/U+2029 are escaped as well (line terminators in older JS parsers)
+	return (json.dumps(obj, ensure_ascii=False).replace("<", "\\u003c").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
 
 
 _FAVICON_SVG = (

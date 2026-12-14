@@ -42,19 +42,17 @@ AFTER_WATCH_LOCK = os.path.join(STATE_DIR, "after-demo-watcher.lock")
 
 
 def _read_json(path, default):
+	"""Return the parsed JSON of `path`, or `default` when the file is missing or invalid."""
 	try:
-		with open(path) as f:
+		with _open_retry(path) as f:	# 10.8.1: retried on Windows sharing violations
 			return json.load(f)
 	except Exception:
 		return default
 
 
 def _write_json(path, data):
-	tmp = path + ".tmp"
-	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-	with open(tmp, "w") as f:
-		json.dump(data, f, indent=1)
-	os.replace(tmp, path)
+	"""Atomically write `data` as indented JSON."""
+	_write_json_atomic(path, data, indent=1)	# 10.8.1: unique tmp + fsync + replace_retry (was a shared "<path>.tmp")
 
 
 BUSY_RULES = json.loads(os.environ["AFTER_DEMO_BUSY"]) if os.environ.get("AFTER_DEMO_BUSY") else TOOLING.get("busy", [])	# env: tests only
@@ -155,7 +153,7 @@ def after_demo_watch():
 				return
 			e = q[0]
 		if e.get("pid"):
-			while alive(e["pid"]) and proc_start_time(e["pid"]) == e.get("lstart"):
+			while proc_alive(e):	# 10.8.1: same pid + same start time, TZ-independent
 				time.sleep(poll)
 		else:
 			quiet = 0
@@ -218,6 +216,13 @@ def name_job_after_tasks(job, tasks):
 
 
 def brief(job, model="mid", board=None, owner=None, register=True, continues=None, tasks=None, provider=None, reason=None, repo=None):
+	"""Create the brief skeleton for the sub-agent `job` from the brief template and, with `register`, register the agent.
+
+	The model tier is resolved for the target provider; top and deep tiers require `reason` and linked `tasks`, which are
+	recorded in the ledger. The template is filled with the job name, date, model, earlier status files (`continues` first),
+	configured pitfalls and, for another project (`repo`), its paths. The skeleton is written to the briefs directory (an existing
+	brief is printed, not overwritten) and the agent is added to the process registry.
+	"""
 	# Resolve relative tiers in the target provider, independent of the master session's model.
 	provider = provider or session_provider() or P.env_provider_hint() or (read_lock() or {}).get("provider") or "claude"
 	if provider not in P.PROVIDERS:
@@ -272,10 +277,10 @@ def brief(job, model="mid", board=None, owner=None, register=True, continues=Non
 	for c in reversed([x for x in (continues or "").split(",") if x]):
 		cp = os.path.join(sdir, c if c.endswith(".md") else c + ".md")
 		if not os.path.exists(cp):
-			sys.exit(f"--continues {c}: no status file {os.path.relpath(cp, REPO)}")
+			sys.exit(f"--continues {c}: no status file {rel_repo_path(cp)}")
 		files = [cp] + [p for p in files if os.path.normpath(p) != os.path.normpath(cp)]
 	earlier = ("; earlier status files of this job/board (newest first, read the newest 2-3): " +
-	           ", ".join(os.path.relpath(p, REPO) for p in files)) if files else "; no earlier status file found for this job/board"
+	           ", ".join(rel_repo_path(p) for p in files)) if files else "; no earlier status file found for this job/board"
 	b = re.sub(r"(?m)^(   Then read: .*)$", lambda mm: mm.group(1).rstrip().rstrip(".") + earlier + ".", b, count=1)
 	if board and TOOLING.get("install_board_line"):
 		b = re.sub(r"(?m)^5\. INSTALL:.*$", lambda mm: TOOLING["install_board_line"].format(board=board, job=job), b, count=1)
@@ -294,12 +299,12 @@ def brief(job, model="mid", board=None, owner=None, register=True, continues=Non
 	else:
 		if os.path.exists(bpath):
 			print(b)
-			print(f"\n# master.py brief: {os.path.relpath(bpath, REPO)} already exists: NOT overwritten (skeleton printed above)", file=sys.stderr)
+			print(f"\n# master.py brief: {rel_repo_path(bpath)} already exists: NOT overwritten (skeleton printed above)", file=sys.stderr)
 		else:
 			os.makedirs(bdir, exist_ok=True)
 			with open(bpath, "w") as f:
 				f.write(b + "\n")
-			print(f"# master.py brief: skeleton written to {os.path.relpath(bpath, REPO)}")
+			print(f"# master.py brief: skeleton written to {rel_repo_path(bpath)}")
 			plugin_event("brief_written", job=job, model=model, board=board or "", placeholders=len(left), brief_path=bpath)	# 10.1.0
 		print(f"# master.py brief: {msg('brief_fill')} in that file; "
 		      f"placeholders left: {len(left)} (`master.py brief-check {job}` before starting the agent)", file=sys.stderr)
@@ -324,7 +329,7 @@ def brief_check(job):
 	"""9.4.0: exit 1 while the brief file still has template placeholders (<...>), so an agent is never started on a half-filled brief."""
 	bpath = os.path.join(REPO, briefs_dir(), job + ".md")
 	if not os.path.exists(bpath):
-		sys.exit(f"no brief {os.path.relpath(bpath, REPO)}: run `master.py brief {job}` first")
+		sys.exit(f"no brief {rel_repo_path(bpath)}: run `master.py brief {job}` first")
 	# T80: only the skeleton's own tokens count (an email in angle brackets in a trailer line is not a placeholder)
 	try:
 		tpl = re.search(r"(?s)```\n(.*?)\n```", open(os.path.join(REPO, TOOLING.get("template") or KIT_REL + "/templates/brief-template.md")).read()).group(1)
@@ -333,9 +338,9 @@ def brief_check(job):
 		own = None
 	left = sorted(t for t in set(re.findall(r"<[^<>\n]{2,60}>", open(bpath).read())) if own is None or t in own)
 	if left:
-		print(f"{os.path.relpath(bpath, REPO)}: {len(left)} placeholder(s) left: " + ", ".join(left[:10]))
+		print(f"{rel_repo_path(bpath)}: {len(left)} placeholder(s) left: " + ", ".join(left[:10]))
 		sys.exit(1)
-	print(f"{os.path.relpath(bpath, REPO)}: OK (no placeholders)")
+	print(f"{rel_repo_path(bpath)}: OK (no placeholders)")
 
 
 # ---- 9.6.0 (2026-12-08): keep-list, close-status, build hints, option questions with a default, context-cap check ----
@@ -424,9 +429,9 @@ def close_status(job, reason):
 	sdir = os.path.join(REPO, TOOLING.get("status_dir", "docs/agent-status"))
 	p = job if os.path.isfile(job) else os.path.join(sdir, job + ".md")
 	if not os.path.isfile(p):
-		sys.exit("close-status: no status file %s" % os.path.relpath(p, REPO))
+		sys.exit("close-status: no status file %s" % rel_repo_path(p))
 	if _looks_finished(p):
-		print("close-status: %s already ends with a STATUS line: unchanged" % os.path.relpath(p, REPO))
+		print("close-status: %s already ends with a STATUS line: unchanged" % rel_repo_path(p))
 		return
 	with open(p, "rb") as f:
 		raw = f.read()
@@ -434,7 +439,7 @@ def close_status(job, reason):
 	lead = "" if not raw or raw.endswith(b"\n") else nl
 	with open(p, "a", encoding="utf-8", newline="") as f:
 		f.write(lead + "- %s closed by the master (close-status): %s%sSTATUS: DONE%s" % (time.strftime("%Y-%m-%d %H:%M"), reason, nl, nl))
-	print("closed %s (STATUS: DONE)" % os.path.relpath(p, REPO))
+	print("closed %s (STATUS: DONE)" % rel_repo_path(p))
 
 
 _OLD_FINAL = re.compile(r"(?i)\bstatus:?\s*\**\s*(done|failed|partial)\b")
@@ -896,6 +901,10 @@ def tooling_main(cmd, args):
 	elif cmd == "t-status" and len(args) >= 2:
 		t_status(int(args[0]), " ".join(args[1:]))
 	elif cmd == "t-done" and len(args) >= 2:
+		literal = None
+		if "--" in args:	# 10.8.1: everything after a bare "--" is result text, even if it starts with "-"
+			k = args.index("--")
+			literal, args = args[k + 1:], args[:k]
 		auto_size = "--auto-size" in args
 		args = [a for a in args if a != "--auto-size"]
 		date = _opt(args, "--date")
@@ -905,7 +914,7 @@ def tooling_main(cmd, args):
 		if rest and rest[0].startswith("-"):
 			sys.exit('usage: master.py t-done N "RESULT" [--note TEXT] [--date YYYY-MM-DD] [--outcome O] [--superseded-by M] [--duplicate-of M] [--auto-size]\n'
 			         f'  unknown flag: {rest[0]}')
-		result_text = " ".join(rest).strip()
+		result_text = " ".join(rest + (literal or [])).strip()
 		if note_opt:
 			result_text = f"{result_text} — {note_opt}".strip(" —") if result_text else note_opt.strip()
 		if not result_text:
@@ -921,20 +930,38 @@ def tooling_main(cmd, args):
 		file_locks_list()
 	elif cmd == "dashboard":
 		dash = os.path.join(KIT_DIR, "dashboard.py")
-		sys.exit(subprocess.run([sys.executable, "-I", dash] + args,
-		                        env=dict(os.environ, SESSION_MASTER_PROJECT_DIR=PROJECT, CLAUDE_PROJECT_DIR=PROJECT,
-		                                 SESSION_MASTER_DIR=STATE, CLAUDE_MASTER_DIR=STATE)).returncode)
+		# 10.8.1: one-shot modes (--json/--once/--html) are time-boxed ($MASTER_DASHBOARD_TIMEOUT, default 120 s) so a hung snapshot
+		# cannot hold the caller's pipes forever; the server mode runs until stopped.
+		one_shot = any(a in args for a in ("--json", "--once", "--html"))
+		try:
+			limit = float(os.environ.get("MASTER_DASHBOARD_TIMEOUT") or 120) if one_shot else None
+		except ValueError:
+			limit = 120.0
+		try:
+			rc = subprocess.run([sys.executable, "-I", dash] + args, timeout=limit,
+			                    env=dict(os.environ, SESSION_MASTER_PROJECT_DIR=PROJECT, CLAUDE_PROJECT_DIR=PROJECT,
+			                             SESSION_MASTER_DIR=STATE, CLAUDE_MASTER_DIR=STATE)).returncode
+		except subprocess.TimeoutExpired:
+			sys.exit("dashboard: no result after %.0f s (MASTER_DASHBOARD_TIMEOUT); stopped" % limit)
+		sys.exit(rc)
 	elif cmd == "t-tokens":	# 10.2.0: t-tokens N[,N] TOKENS [--seconds S] [--model M] [--agent A] [--kind K] [--note TEXT]
-		usage = "usage: master.py t-tokens N[,N] TOKENS [--seconds S] [--model M] [--agent A] [--kind K] [--note TEXT]"
+		usage = ("usage: master.py t-tokens N[,N] TOKENS [--seconds S] [--model M] [--agent A] [--kind K] [--note TEXT]\n"
+		         "       correction: master.py t-tokens N [--agent A] --note REASON -- -TOKENS")
+		literal = []
+		if "--" in args:	# 10.8.1: a negative TOKENS (correction record) comes after a bare "--"
+			k = args.index("--")
+			literal, args = args[k + 1:], args[:k]
 		try:
 			kw = {k: _opt(args, "--" + k) for k in ("model", "agent", "kind", "note", "seconds")}
 		except IndexError:
 			sys.stderr.write(usage + "\n  missing or wrong: a value after a --flag\n")
 			sys.exit(2)
-		if len(args) != 2 or args[0].startswith("-") or args[1].startswith("-"):
-			sys.stderr.write(usage + "\n  missing or wrong: %s\n" % ("N and TOKENS" if len(args) < 2 else "extra arguments " + " ".join(args[2:])))
+		args = args + literal
+		if len(args) != 2 or args[0].startswith("-") or (args[1].startswith("-") and not literal):
+			sys.stderr.write(usage + "\n  missing or wrong: %s\n" % ("N and TOKENS" if len(args) < 2 else
+			                 "extra arguments " + " ".join(args[2:]) if len(args) > 2 else "a negative TOKENS goes after a bare --"))
 			sys.exit(2)
-		task_tokens_add(parse_tasks(args[0]), parse_count(args[1]), agent=kw["agent"], model=kw["model"], agent_kind=kw["kind"], note=kw["note"],
+		task_tokens_add(parse_tasks(args[0]), parse_count(args[1], allow_negative=bool(literal)), agent=kw["agent"], model=kw["model"], agent_kind=kw["kind"], note=kw["note"],
 		                seconds=parse_seconds(kw["seconds"]) if kw["seconds"] is not None else None)
 	elif cmd == "keep-list":	# 9.6.0: jobs whose work files no cleanup may delete (open questions, not installed, waiting)
 		keep_list("--names" in args)

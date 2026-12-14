@@ -123,7 +123,7 @@ def agent_hook():
 		return
 	status = m.group(1)
 	if os.path.isabs(status) and _under(status, REPO):
-		status = os.path.relpath(status, REPO).replace("\\", "/")
+		status = rel_repo_path(status).replace("\\", "/")
 	resp = data.get("tool_response")
 	if isinstance(resp, dict) and str(resp.get("status", "")).lower() in ("completed", "complete", "done"):
 		P.emit_post_tool_noop(proto)

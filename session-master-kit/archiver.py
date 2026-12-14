@@ -36,6 +36,22 @@ def _parse_ts(val):
 	return None
 
 
+def _parse_jsonl_bytes(raw):
+	"""JSONL bytes -> list of dict rows (bad lines skipped)."""
+	out = []
+	for line in raw.decode("utf-8", "replace").splitlines():
+		line = line.strip()
+		if not line:
+			continue
+		try:
+			r = json.loads(line)
+		except ValueError:
+			continue
+		if isinstance(r, dict):
+			out.append(r)
+	return out
+
+
 def _month_of(ts_str, fallback_ep=None):
 	m = re.match(r"(\d{4}-\d{2})", str(ts_str or "").strip())
 	if m:
@@ -62,17 +78,16 @@ def _append_jsonl_groups(archive_dir, prefix, grouped_rows):
 
 
 def _atomic_write_lines(path, rows):
-	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-	tmp = f"{path}.tmp.{os.getpid()}"
-	with open(tmp, "w", encoding="utf-8") as f:
-		for r in rows:
-			f.write(json.dumps(r, ensure_ascii=False) + "\n")
-		f.flush()
-		os.fsync(f.fileno())
-	os.replace(tmp, path)
+	"""JSONL rows -> unique temp file -> fsync -> replace_retry (10.8.1: retried on Windows sharing violations)."""
+	M.P.write_atomic(path, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
 
 
 def _archive_inbox(cutoff_ep, dry_run=False):
+	"""Move acknowledged inbox posts older than `cutoff_ep` (all of them when None) into monthly archive files.
+
+	Unread posts are never archived. The inbox is rewritten atomically and the read cursor is reset to the kept acknowledged
+	posts. Return {"archived", "kept", "files"}; nothing is written when `dry_run` is true.
+	"""
 	posts, cur = M.read_inbox()
 	if not posts or cur <= 0:
 		return {"archived": 0, "kept": len(posts), "files": []}
@@ -95,14 +110,26 @@ def _archive_inbox(cutoff_ep, dry_run=False):
 		files = _append_jsonl_groups(os.path.join(M.STATE, "archive"), "master-inbox", to_arch)
 		kept = keep_acked + unread
 		_atomic_write_lines(M.INBOX, kept)
-		tmp_cur = f"{M.CURSOR}.tmp.{os.getpid()}"
-		with open(tmp_cur, "w", encoding="utf-8") as f:
-			f.write(str(len(keep_acked)))
-		os.replace(tmp_cur, M.CURSOR)
+		M.P.write_atomic(M.CURSOR, str(len(keep_acked)))
 	return {"archived": arch_count, "kept": len(keep_acked) + len(unread), "files": files}
 
 
 def _archive_ledger(cutoff_ep, dry_run=False):
+	"""10.8.1: read + rewrite under ONE ledger flock, so an event appended by a writer from another state dir (another GUARD, same
+	ledger) between the read and the rewrite cannot be dropped."""
+	L = M._submod("ledger")
+	if dry_run or not hasattr(L, "_with_ledger_lock"):
+		return _archive_ledger_locked(cutoff_ep, dry_run)
+	return L._with_ledger_lock(lambda: _archive_ledger_locked(cutoff_ep, dry_run))
+
+
+def _archive_ledger_locked(cutoff_ep, dry_run=False):
+	"""Archive the events of closed tasks and questions older than `cutoff_ep` (all closed ones when None); the caller holds the ledger lock.
+
+	Events of an item whose last state is done, answered or superseded go to monthly archive files. The ledger is rewritten
+	with watermark events (highest used T and Q numbers) followed by the kept events, and the task and question views are
+	regenerated. Return {"archived_items", "archived_events", "kept_events", "files"}; nothing is written when `dry_run` is true.
+	"""
 	L = M._submod("ledger")
 	lp = L.ledger_path()
 	if not os.path.isfile(lp):
@@ -193,10 +220,21 @@ def _archive_ledger(cutoff_ep, dry_run=False):
 
 
 def _archive_stats(cutoff_ep, dry_run=False):
+	"""Move session-stats rows older than `cutoff_ep` (all when None) into monthly archive files, leaving per-month rollup rows.
+
+	The rollups keep the totals per month and provider in the live file, so reports stay complete. Rows appended while the
+	file is being processed are preserved. Return {"archived", "kept", "rollups", "files"}; nothing is written when `dry_run` is true.
+	"""
 	sf = os.path.join(M.STATE, "session-stats.jsonl")
 	if not os.path.isfile(sf):
 		return {"archived": 0, "kept": 0, "rollups": 0, "files": []}
-	rows = M._jsonl(sf)
+	try:
+		with open(sf, "rb") as f:
+			raw = f.read()
+	except OSError:
+		return {"archived": 0, "kept": 0, "rollups": 0, "files": []}
+	size0 = len(raw)	# 10.8.1: session-stats.py appends without GUARD: rows appended after this read are re-read before the rewrite
+	rows = _parse_jsonl_bytes(raw)
 	if not rows:
 		return {"archived": 0, "kept": 0, "rollups": 0, "files": []}
 
@@ -243,6 +281,12 @@ def _archive_stats(cutoff_ep, dry_run=False):
 	files = []
 	if not dry_run:
 		files = _append_jsonl_groups(os.path.join(M.STATE, "archive"), "session-stats", grouped)
+		try:
+			with open(sf, "rb") as f:
+				f.seek(size0)
+				final_rows += _parse_jsonl_bytes(f.read())
+		except OSError:
+			pass
 		_atomic_write_lines(sf, final_rows)
 	return {"archived": arch_count, "kept": len(final_rows), "rollups": len(rollups), "files": files}
 
@@ -281,12 +325,14 @@ def _archive_files(cutoff_ep, dry_run=False):
 	tool = M.CONFIG.get("tooling") if isinstance(M.CONFIG.get("tooling"), dict) else {}
 	status_dir = os.path.join(M.REPO, tool.get("status_dir") or "docs/agent-status")
 	briefs_dir = os.path.join(M.REPO, tool.get("briefs_dir") or "session-master-kit/briefs")
-	protected_jobs = set()
+	protected_jobs = {}	# 10.8.1: keep_jobs() is a dict {job: [reasons]}; matched with keep_match (dated and undated job names)
 	try:
 		if hasattr(M, "keep_jobs"):
-			protected_jobs = {j for j, _ in M.keep_jobs()}
-	except Exception:
-		protected_jobs = set()
+			protected_jobs = M.keep_jobs()
+	except Exception as ex:
+		if not dry_run:	# never move files when the keep-list cannot be computed
+			print("archive-state files: keep-list failed (%s): no status/brief file moved" % ex, file=sys.stderr)
+			return {"archived": 0, "files": []}
 
 	moved = []
 	finished_jobs = {}
@@ -295,7 +341,7 @@ def _archive_files(cutoff_ep, dry_run=False):
 			if not fn.endswith(".md"):
 				continue
 			job = fn[:-3]
-			if job in protected_jobs:
+			if protected_jobs and (job in protected_jobs or M.keep_match(job, protected_jobs)):
 				continue
 			fp = os.path.join(status_dir, fn)
 			if not os.path.isfile(fp):

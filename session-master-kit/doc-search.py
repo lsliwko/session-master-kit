@@ -2,7 +2,7 @@
 """doc-search: section retrieval over markdown docs (SQLite FTS5, BM25, stdlib only, no server).
 
 Replaces whole-doc Reads: returns only the top matching sections.
-Part of the session-master kit 9.1.0. Generic: the root is the project folder (CLAUDE_PROJECT_DIR, else the nearest folder with .git or
+Part of the session-master kit 9.1.0. Generic: the root is the project folder ($SESSION_MASTER_PROJECT_DIR / $CLAUDE_PROJECT_DIR / $GEMINI_PROJECT_DIR / $CODEX_PROJECT_DIR, else the nearest folder with .git or
 .claude above the current directory); works in any repo.
 
   doc-search.py index [--root DIR] [--glob PAT ...]      incremental by mtime (default root: the project)
@@ -14,7 +14,7 @@ Part of the session-master kit 9.1.0. Generic: the root is the project folder (C
 Default indexed files: AGENTS.md, CLAUDE.md, README.md, docs/**/*.md except docs/agent-status/ and the questions/tasks files.
 Configure in <project>/session-master-kit/session-master.json (or .claude/session-master.json): "doc_search": {"globs": ["docs/**/*.md", "AGENTS.md"], "exclude": ["docs/agent-status/"]}
 (--glob on the command line overrides the globs). The root is also searched when `q`/`section` run from a sub folder.
-DB: <state dir>/rag/docs.sqlite; state dir = $CLAUDE_MASTER_DIR, else config "state_dir", else ~/.cache/claude-master/<project folder
+DB: <state dir>/rag/docs.sqlite; state dir = $SESSION_MASTER_DIR / $CLAUDE_MASTER_DIR / $GEMINI_MASTER_DIR / $CODEX_MASTER_DIR, else config "state_dir", else ~/.cache/claude-master/<project folder
 name> (the kit's state dir).
 Run with `python3 -I`.
 """
@@ -24,8 +24,22 @@ CHUNK = 1500  # soft split size for long sections (bytes)
 STOP = set("a an and are as at be by do does for from how i in is it of on or the to what when where which who why with my we our you your can should this that there into use using need".split())
 
 
+def _env_first(names):
+    """10.8.1: first non-empty env var of NAMES (same order as providers.env_project_dir / env_state_dir)."""
+    for k in names:
+        v = os.environ.get(k)
+        if v:
+            return v
+    return None
+
+
+PROJECT_ENV = ("SESSION_MASTER_PROJECT_DIR", "CLAUDE_PROJECT_DIR", "GEMINI_PROJECT_DIR", "CODEX_PROJECT_DIR")
+STATE_ENV = ("SESSION_MASTER_DIR", "CLAUDE_MASTER_DIR", "GEMINI_MASTER_DIR", "CODEX_MASTER_DIR")
+
+
 def find_project():
-    p = os.environ.get("CLAUDE_PROJECT_DIR")
+    """Return the project root: the configured project directory, else the nearest parent holding `.git` or `.claude`, else the cwd."""
+    p = _env_first(PROJECT_ENV)
     if p:
         return os.path.abspath(p)
     d = os.getcwd()
@@ -59,7 +73,7 @@ for _p in (os.path.join(PROJECT, ".claude", "session-master.json"), os.path.join
             _CONF.update(json.load(_f))
     except Exception:
         pass
-STATE = os.environ.get("CLAUDE_MASTER_DIR") or (os.path.join(PROJECT, os.path.expanduser(_CONF["state_dir"])) if _CONF.get("state_dir") else
+STATE = _env_first(STATE_ENV) or (os.path.join(PROJECT, os.path.expanduser(_CONF["state_dir"])) if _CONF.get("state_dir") else
                                                  os.path.expanduser("~/.cache/claude-master/" + os.path.basename(PROJECT)))
 RAG_DIR = os.environ.get("CLAUDE_RAG_DIR") or os.path.join(STATE, "rag")	# 9.4.0: ONE index shared by the master and every agent
 CFG = _CONF.get("doc_search", {}) if isinstance(_CONF.get("doc_search", {}), dict) else {}

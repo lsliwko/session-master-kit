@@ -17,6 +17,48 @@
   let settingsPanelOpen = null;
   let draggingCard = null;
   let refreshTimer = null;
+  // Dialog that is reopened after an unplanned page load (manual reload, browser tab discard): {kind, id}.
+  let restorableDialog = null;
+  let plannedReload = false;
+  const OPEN_DIALOG_KEY = 'smk_open_dialog';
+
+  // Reload the page on purpose (after a completed action or an auto-refresh): no reload warning, no dialog restore.
+  function reloadPage() {
+    plannedReload = true;
+    window.location.reload();
+  }
+
+  // True while any dialog, popover or menu of the dashboard is visible.
+  function anyDialogOpen() {
+    if (modalOpen || panelsMenuOpen || settingsPanelOpen) return true;
+    if (modal && modal.classList.contains('open')) return true;
+    return Array.prototype.some.call(document.querySelectorAll('[role="dialog"], dialog[open]'), function(el) {
+      return el.getAttribute('aria-hidden') !== 'true' && el.getClientRects().length > 0;
+    });
+  }
+
+  // Remember the open question/task dialog and its typed input so the next page load can reopen it.
+  function saveOpenDialog() {
+    if (!restorableDialog || !modalOpen) return;
+    const values = {};
+    bodyEl.querySelectorAll('input[id],textarea[id],select[id]').forEach(function(el) {
+      values[el.id] = (el.type === 'checkbox' || el.type === 'radio') ? el.checked : el.value;
+    });
+    try {
+      sessionStorage.setItem(OPEN_DIALOG_KEY, JSON.stringify({kind: restorableDialog.kind, id: restorableDialog.id, values: values}));
+    } catch (e) { /* Storage may be disabled; the reload warning still applies. */ }
+  }
+
+  // An unplanned page load while a dialog is open asks the browser to confirm, and keeps the dialog for the next load.
+  window.addEventListener('beforeunload', function(ev) {
+    if (plannedReload || !anyDialogOpen()) return;
+    saveOpenDialog();
+    ev.preventDefault();
+    ev.returnValue = '';
+  });
+  window.addEventListener('pagehide', function() {
+    if (!plannedReload) saveOpenDialog();
+  });
 
   function esc(s) {
     return String(s == null ? '' : s)
@@ -63,7 +105,7 @@
       refreshTimer = setInterval(function() {
         const ae = document.activeElement;
         const editing = ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT');
-        if (!modalOpen && !draggingCard && !panelsMenuOpen && !settingsPanelOpen && !editing && !pendingInstructions()) window.location.reload();
+        if (!anyDialogOpen() && !draggingCard && !editing && !pendingInstructions()) reloadPage();
       }, refreshSeconds * 1000);
     }
   }
@@ -129,7 +171,7 @@
         try {
           const status = await fetch('/api/server-id', {cache: 'no-store'});
           if (status.ok && (await status.json()).server_id !== restart.dataset.server) {
-            window.location.reload();
+            reloadPage();
             return;
           }
         } catch (_) { /* The listener is being replaced. */ }
@@ -167,6 +209,7 @@
     }
     modalOpen = false;
     openTaskId = null;
+    restorableDialog = null;
     modal.classList.remove('open');
     modal.setAttribute('aria-hidden', 'true');
     if (badgeEl) badgeEl.textContent = origBadge;
@@ -293,6 +336,7 @@
     }
     originalInputs = modalInputs();
     modalOpen = true;
+    restorableDialog = {kind: 'task', id: t.id};
     modal.classList.add('open');
     modal.setAttribute('aria-hidden', 'false');
     if (badgeEl) badgeEl.textContent = origBadge + ' · refresh paused';
@@ -472,7 +516,7 @@
         }).then(function(res) {
           if (res.ok) {
             if (ansStatus) { ansStatus.className = 'q-status ok'; ansStatus.textContent = 'Answered! Refreshing...'; }
-            setTimeout(function() { window.location.reload(); }, 350);
+            setTimeout(function() { reloadPage(); }, 350);
           } else {
             ansBtn.disabled = false;
             if (ansStatus) { ansStatus.className = 'q-status err'; ansStatus.textContent = (res.data && res.data.error) || 'Failed to save answer.'; }
@@ -485,6 +529,7 @@
     }
     originalInputs = modalInputs();
     modalOpen = true;
+    restorableDialog = {kind: 'question', id: q.id};
     modal.classList.add('open');
     modal.setAttribute('aria-hidden', 'false');
     if (badgeEl) badgeEl.textContent = origBadge + ' · refresh paused';
@@ -512,7 +557,7 @@
           });
           const result = await response.json();
           if (!response.ok) throw new Error(result.error || 'Comment failed');
-          window.location.reload();
+          reloadPage();
         } catch (error) {
           status.textContent = error.message;
           save.disabled = false;
@@ -723,7 +768,7 @@
             try { sessionStorage.removeItem(projectFilterKey); } catch (e) {}
           }
           if (stEl) { stEl.className = 'q-status ok'; stEl.textContent = (res.data && res.data.message) ? (res.data.message + ' Refreshing...') : 'Task submitted! Refreshing...'; }
-          setTimeout(function() { window.location.reload(); }, 450);
+          setTimeout(function() { reloadPage(); }, 450);
         } else {
           if (subBtn) subBtn.disabled = false;
           if (stEl) { stEl.className = 'q-status err'; stEl.textContent = (res.data && res.data.error) || 'Failed to add task.'; }
@@ -817,7 +862,7 @@
         }).then(function(res) {
           if (res.ok) {
             if (stEl) { stEl.className = 'q-status ok'; stEl.textContent = (res.data && res.data.message) ? (res.data.message + ' Refreshing...') : (label + ' closed! Refreshing...'); }
-            setTimeout(function() { window.location.reload(); }, 350);
+            setTimeout(function() { reloadPage(); }, 350);
           } else {
             if (subBtn) subBtn.disabled = false;
             if (stEl) { stEl.className = 'q-status err'; stEl.textContent = (res.data && res.data.error) || ('Failed to close ' + label + '.'); }
@@ -861,7 +906,7 @@
           statusEl.className = 'q-status ok';
           statusEl.textContent = ((res.data && res.data.message) || 'Updated!') + ' Refreshing...';
         }
-        setTimeout(function() { window.location.reload(); }, 300);
+        setTimeout(function() { reloadPage(); }, 300);
       } else {
         if (btnEl) { btnEl.disabled = false; btnEl.textContent = origText; }
         const errMsg = (res.data && res.data.error) || ('Failed to ' + action + ' T' + id);
@@ -922,8 +967,46 @@
     }
   });
   closeBtn.addEventListener('click', closeModal);
-  modal.addEventListener('click', function(ev) {
-    if (ev.target === modal && !bodyEl.querySelector('input,textarea,select')) closeModal();
+
+  // Dialogs are modal: the page behind is inert, focus stays inside, and only the dialog's own controls or Escape close it.
+  let focusBeforeModal = null;
+  function setPageInert(inert, keep) {
+    Array.prototype.forEach.call(document.body.children, function(el) {
+      if (el !== keep && el.tagName !== 'SCRIPT') el.inert = inert;
+    });
+  }
+  function focusableIn(root) {
+    return Array.prototype.filter.call(
+      root.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'),
+      function(el) { return !el.disabled && el.getClientRects().length > 0; });
+  }
+  new MutationObserver(function() {
+    const open = modal.classList.contains('open');
+    if (open && !modal.dataset.modalActive) {
+      modal.dataset.modalActive = '1';
+      focusBeforeModal = document.activeElement;
+      setPageInert(true, modal);
+      const target = bodyEl.querySelector('textarea, input, select') || closeBtn;
+      if (target && !modal.contains(document.activeElement)) target.focus();
+    } else if (!open && modal.dataset.modalActive) {
+      delete modal.dataset.modalActive;
+      setPageInert(false, modal);
+      if (focusBeforeModal && document.contains(focusBeforeModal) && typeof focusBeforeModal.focus === 'function') focusBeforeModal.focus();
+      focusBeforeModal = null;
+    }
+  }).observe(modal, {attributes: true, attributeFilter: ['class']});
+  // Keep Tab / Shift+Tab inside the open dialog (main dialog first, then a panel settings popover).
+  document.addEventListener('keydown', function(ev) {
+    if (ev.key !== 'Tab') return;
+    const root = modal.classList.contains('open') ? modal : document.querySelector('.panel-settings-pop');
+    if (!root) return;
+    const items = focusableIn(root);
+    if (!items.length) { ev.preventDefault(); return; }
+    const first = items[0];
+    const last = items[items.length - 1];
+    if (!root.contains(document.activeElement)) { ev.preventDefault(); first.focus(); }
+    else if (ev.shiftKey && document.activeElement === first) { ev.preventDefault(); last.focus(); }
+    else if (!ev.shiftKey && document.activeElement === last) { ev.preventDefault(); first.focus(); }
   });
   function setChartMode(mode) {
     const isAll = mode === 'all';
@@ -1505,6 +1588,7 @@
   function closePanelSettings() {
     if (!grid) return;
     grid.querySelectorAll('.panel-settings-pop').forEach(function(el) { el.remove(); });
+    document.querySelectorAll('.dialog-backdrop').forEach(function(el) { el.remove(); });
     grid.querySelectorAll('.panel-settings-btn.active').forEach(function(b) {
       b.classList.remove('active');
       b.setAttribute('aria-expanded', 'false');
@@ -1606,6 +1690,14 @@
       });
     }
     card.appendChild(pop);
+    // Modal popover: a backdrop under it blocks the rest of the page; Done, Reset or Escape close it.
+    pop.setAttribute('aria-modal', 'true');
+    const backdrop = document.createElement('div');
+    backdrop.className = 'dialog-backdrop';
+    backdrop.addEventListener('click', function(ev) { ev.stopPropagation(); });
+    document.body.appendChild(backdrop);
+    const firstControl = focusableIn(pop)[0];
+    if (firstControl) firstControl.focus();
     const btn = card.querySelector(':scope > .panel-settings-btn');
     if (btn) {
       btn.classList.add('active');
@@ -1875,7 +1967,7 @@
       writeCookie('smk_activity_range', '', 0);
       writeCookie('smk_activity_model', '', 0);
       try { sessionStorage.removeItem('smk_chart_mode'); } catch (e) {}
-      window.location.reload();
+      reloadPage();
     });
   }
   if (refreshSel) {
@@ -2135,7 +2227,7 @@
           .then(function(res) {
             if (res.ok) {
               if (stEl) { stEl.className = 'q-status ok'; stEl.textContent = (res.data.message || 'Saved!') + ' Refreshing...'; }
-              setTimeout(function() { window.location.reload(); }, 300);
+              setTimeout(function() { reloadPage(); }, 300);
             } else {
               if (stEl) { stEl.className = 'q-status err'; stEl.textContent = (res.data && res.data.error) || 'Failed'; }
             }
@@ -2228,6 +2320,25 @@
         saveGeneralSettings({ follow_master_only: true });
       });
     }
+  })();
+
+  // Reopen the question/task dialog that was open when the page unloaded unexpectedly, with its typed input.
+  (function restoreOpenDialog() {
+    let saved = null;
+    try {
+      saved = JSON.parse(sessionStorage.getItem(OPEN_DIALOG_KEY) || 'null');
+      sessionStorage.removeItem(OPEN_DIALOG_KEY);
+    } catch (e) { return; }
+    if (!saved || saved.id == null) return;
+    if (saved.kind === 'question') openQuestion(saved.id);
+    else if (saved.kind === 'task') openTask(saved.id);
+    if (!modalOpen) return;
+    Object.keys(saved.values || {}).forEach(function(id) {
+      const el = document.getElementById(id);
+      if (!el || !bodyEl.contains(el)) return;
+      if (el.type === 'checkbox' || el.type === 'radio') el.checked = !!saved.values[id];
+      else el.value = saved.values[id];
+    });
   })();
   startRefresh();
 })();
