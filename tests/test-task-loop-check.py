@@ -29,7 +29,7 @@ def setUpModule():
 	root = Path(__file__).resolve().parents[1]
 	kit = Path(tmp.name) / "session-master-kit"
 	(kit / "plugins").mkdir(parents=True)
-	for script in ("master.py", "providers.py", "provider_quota.py"):
+	for script in ("master.py", "master_lock.py", "master_state.py", "master_hooks.py", "master_tooling.py", "master_plugins.py", "providers.py", "provider_quota.py"):
 		shutil.copy(root / "session-master-kit" / script, kit)
 	shutil.copy(root / "examples/plugins/task_progress.py", kit / "plugins")
 	tp = load("plugins/task_progress")
