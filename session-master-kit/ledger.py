@@ -474,6 +474,21 @@ def item_history(kind, n):
 			print(f"Q{n} created: {pv}")
 
 
+def item_show(kind, n):
+	"""t-show / q-show (T80): one task or question in full (open or done) plus its last 3 ledger events."""
+	head, opn, done = (t_load() if kind == "t" else q_load())
+	num = t_num if kind == "t" else q_num
+	found = [e for e in list(opn) + list(done) if num(e) == int(n)]
+	if not found:
+		sys.exit(f"{kind.upper()}{n} not found (see {kind}-list --all)")
+	print(found[0].rstrip("\n"))
+	if ledger_mode():
+		evs = [e for e in ledger_events(False) if e.get("kind") == kind and str(e.get("id")) == str(n)]
+		for e in evs[-3:]:
+			rest = " ".join(f"{k}={str(v)[:80]}" for k, v in e.items() if k not in ("ts", "session", "kind", "id", "event"))
+			print(f"  {e.get('ts')} {e.get('event')} {rest}".rstrip())
+
+
 # ---- task tokens (10.2.0) ----
 # Tokens spent on a task are "tokens" events of kind "t" in the ledger: {"kind": "t", "id": N, "event": "tokens", "tokens": share,
 # "date", "agent"?, "model"?, "agent_kind"?, "note"?, "total"? + "split"? (when one count was split over several tasks)}. Written by

@@ -366,6 +366,8 @@ def analyse(path, kind, provider=None):
 		rel = os.path.relpath(path, PROJ) if os.path.abspath(path).startswith(os.path.abspath(PROJ)) else path
 	except ValueError:
 		rel = path
+	if kind == "session" and model == "codex-auto-review":	# T80: the approval reviewer is not a session: counted as its own kind "review"
+		kind = "review"
 	return {
 		"file": rel, "provider": prov, "kind": kind, "model": model, **timing.summary(),
 		**({"effort": effort} if isinstance(effort, str) and effort else {}),
@@ -438,7 +440,9 @@ def summary(days):
 		print("ledger empty:", LEDGER); return
 	tot = Counter(); tw = defaultdict(Counter); files = Counter()
 	for r in rows:
-		grp = "session" if r["kind"] == "session" else "agent"
+		if r["kind"] == "session" and r.get("model") == "codex-auto-review":	# rows recorded before T80
+			r = dict(r, kind="review")
+		grp = "session" if r["kind"] == "session" else ("review" if r["kind"] == "review" else "agent")
 		tot[grp + "_in"] += r["total_in"]; tot[grp + "_out"] += r["output"]; tot[grp + "_n"] += 1
 		for n, v in r["tools"].items():
 			tw[n]["calls"] += v["calls"]; tw[n]["result_tokens"] += v["result_tokens"]; tw[n]["cost_weight"] += v["cost_weight"]
@@ -446,7 +450,8 @@ def summary(days):
 			files[(b["tool"], b["what"][:70])] += b["tokens"]
 	k = lambda n: f"{n/1e6:,.2f}M"
 	print(f"transcripts {len(rows)}: sessions {tot['session_n']} in {k(tot['session_in'])} out {k(tot['session_out'])}; "
-	      f"agents {tot['agent_n']} in {k(tot['agent_in'])} out {k(tot['agent_out'])}")
+	      f"agents {tot['agent_n']} in {k(tot['agent_in'])} out {k(tot['agent_out'])}"
+	      + (f"; approval reviews {tot['review_n']} (not counted as sessions)" if tot['review_n'] else ""))
 	print("tools by cost weight (result tokens x later requests):")
 	for n, v in sorted(tw.items(), key=lambda kv: -kv[1]["cost_weight"])[:12]:
 		print(f"  {n:28} calls {v['calls']:6} result {v['result_tokens']/1000:8,.0f}k  weight {v['cost_weight']/1e6:8,.1f}M")
@@ -454,7 +459,7 @@ def summary(days):
 	for (t, w), n in files.most_common(10):
 		print(f"  {n:>7} tok  {t}: {w}")
 	print("heaviest agents (input tokens):")
-	for r in sorted([r for r in rows if r["kind"] != "session"], key=lambda r: -r["total_in"])[:8]:
+	for r in sorted([r for r in rows if r["kind"] not in ("session", "review")], key=lambda r: -r["total_in"])[:8]:
 		print(f"  {r['total_in']/1000:8,.0f}k req {r['requests']:4} base {r.get('base_context',0)/1000:4,.0f}k peak {r['peak_context']/1000:5,.0f}k  {r['kind'][:70]}")
 	base = [r.get("base_context", 0) for r in rows if r.get("base_context")]
 	if base:
@@ -506,7 +511,7 @@ def brief(provider=None):
 	upsert(rows)
 	k = lambda n: f"{n/1000:,.0f}k"
 	ses = [r for r in rows if r["kind"] == "session"]
-	ags = [r for r in rows if r["kind"] != "session"]
+	ags = [r for r in rows if r["kind"] not in ("session", "review")]
 	if ses:
 		r = ses[0]
 		extra = f" [{r.get('provider')}:{r['model']}]" if r.get("provider") and r.get("provider") != "claude" else ""
@@ -567,7 +572,7 @@ def main():
 		rows = collect_sessions(ss, False)
 		upsert(rows)
 		n_sess = sum(1 for r in rows if r["kind"] == "session")
-		n_ag = len(rows) - n_sess
+		n_ag = len(rows) - n_sess - sum(1 for r in rows if r["kind"] == "review")
 		print(f"backfilled {len(rows)} transcript(s) ({n_sess} session(s), {n_ag} agent(s)) across {len(ss)} session(s) -> {LEDGER}")
 		return
 	if cmd not in ("show", "record"):

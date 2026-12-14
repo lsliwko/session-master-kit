@@ -35,7 +35,7 @@ python3 -I session-master-kit/master.py after-demo [--pid N] [--from NAME] "COMM
 python3 -I session-master-kit/master.py after-demo-list | after-demo-clear | demo-open [--any]
 python3 -I session-master-kit/master.py q-add --title T [--board B] [--where "x,y"] [--asked D] [--default a|TEXT] [--supersedes N] "QUESTION"   # docs/open-questions.md; 9.9.0: label EVERY option "(a) ... (b) ..."; --supersedes N closes Q N as superseded
 python3 -I session-master-kit/master.py q-list [--all] [--full] | q-asked N | q-answer N "ANSWER" [--date D]
-python3 -I session-master-kit/master.py q-history N | t-history N | q-reopen N | t-reopen N | ledger-stats | ledger-import   # 9.9.0: append-only ledger (docs/ledger.jsonl) is the source of truth; the .md files are views
+python3 -I session-master-kit/master.py q-show N | t-show N | q-history N | t-history N | q-reopen N | t-reopen N | ledger-stats | ledger-import   # 9.9.0: append-only ledger (docs/ledger.jsonl) is the source of truth; the .md files are views
 python3 -I session-master-kit/master.py t-add --title T [--source S] "TASK"   # tasks file (numbered T<n>, master-only)
 python3 -I session-master-kit/master.py t-list [--all] [--full] | t-status N "doing: ..." | t-done N "RESULT" [--date D]
 python3 -I session-master-kit/master.py t-tokens N[,N] TOKENS [--seconds S] [--model M] [--agent A] [--kind K] [--note TEXT]   # 10.2.0: tokens + time
@@ -850,7 +850,7 @@ def claim(name):
 		print(f"older session still alive: {p['name']} pid {p['pid']}{ids}{arch} -> tell it you are master; close it via "
 		      + msg("older_session_close", pid=p["pid"]))
 	posts, cur = read_inbox()
-	if len(posts) > cur:
+	if len(posts) > cur and not os.environ.get("MASTER_NO_INBOX_HINT"):	# T80: handover-start prints the inbox block itself
 		print(f"INBOX: {len(posts) - cur} unread post(s) from older sessions -> master.py inbox")
 	live = adopt(name)
 	if live:
@@ -1311,7 +1311,23 @@ def _looks_finished(p):
 	lines = [l.strip() for l in _status_lines(p) if l.strip()]
 	while lines and lines[-1].startswith("TOKENS:"):
 		lines.pop()
-	return bool(lines) and bool(_STATUS_ANY.search(lines[-1]))
+	return bool(lines) and (bool(_STATUS_ANY.search(lines[-1])) or _ends_with_report(lines))
+
+
+_REPORT_LABELS = ("DONE", "CHECKS", "JUDGEMENT CALLS", "RULES", "QUESTIONS", "COST")
+
+
+def _ends_with_report(lines):
+	"""T80: the tail is a complete 6-line report (DONE .. COST, in order, last non-empty line = COST) = the agent finished (old briefs)."""
+	if not lines or not re.match(r"^\W*COST\W*:", lines[-1], re.I):
+		return False
+	i = len(_REPORT_LABELS) - 1
+	for l in reversed(lines[-30:]):
+		if re.match(r"^\W*%s\W*:" % _REPORT_LABELS[i], l, re.I):
+			if i == 0:
+				return True
+			i -= 1
+	return False
 
 
 def unregistered_status_files(hours=24):
@@ -1760,17 +1776,49 @@ def post(sender, text, to=None):
 	return n
 
 
-def inbox(recipient=None):
+def _inbox_own(e, lock):
+	"""T80: a post written by the current master itself (its own name, from the master's own process) is never 'unread' for it.
+	Other senders (dashboard, task-loop, agents) stay visible even when they share the session pid."""
+	if not lock or owner_state(lock) != "alive" or not lock.get("name"):
+		return False
+	return e.get("from") == lock.get("name") and e.get("pid") == lock.get("pid") and lock.get("pid") == session_pid()
+
+
+def inbox_collapse(unread, full=False, lock=None):
+	"""T80: (own posts skipped, display lines). Repetitive posts (same text apart from task numbers, from the same sender) fold into one line."""
+	own = [] if full else [i for i, e in unread if _inbox_own(e, lock)]
+	rest = [(i, e) for i, e in unread if i not in own]
+	groups = {}
+	for i, e in rest:
+		key = (e.get("from"), e.get("to"), re.sub(r"\bT\d+\b", "Tn", e.get("text", "")))
+		groups.setdefault(key, []).append((i, e))
+	lines, done = [], set()
+	for i, e in rest:
+		key = (e.get("from"), e.get("to"), re.sub(r"\bT\d+\b", "Tn", e.get("text", "")))
+		g = groups[key]
+		if full or len(g) < 3:
+			to_tag = f" [to {e['to']}]" if e.get("to") else ""
+			lines.append(f"#{i} {e['ts']} {e['from']}{to_tag}: {e['text']}")
+		elif key not in done:
+			done.add(key)
+			ids = ",".join(re.findall(r"\bT\d+\b", " ".join(x["text"] for _, x in g))[:12])
+			lines.append(f"#{g[0][0]}-#{g[-1][0]} {g[-1][1]['ts']} {e['from']}: \"{key[2][:80]}\" x{len(g)}" + (f" ({ids}{',...' if len(g) > 12 else ''})" if ids else ""))
+	return len(own), lines
+
+
+def inbox(recipient=None, full=False):
 	posts, cur = read_inbox()
 	unread = list(enumerate(posts[cur:], cur + 1))
 	if recipient:
 		unread = [(i, e) for i, e in unread if e.get("to") == recipient]
-	if not unread:
-		print(f"inbox empty ({len(posts)} handled)" + (f" for {recipient}" if recipient else ""))
+	own, lines = inbox_collapse(unread, full, read_lock())
+	if not lines:
+		print(f"inbox empty ({len(posts)} handled)" + (f" for {recipient}" if recipient else "") + (f"; {own} own post(s) skipped" if own else ""))
 		return
-	for i, e in unread:
-		to_tag = f" [to {e['to']}]" if e.get("to") else ""
-		print(f"#{i} {e['ts']} {e['from']}{to_tag}: {e['text']}")
+	for l in lines:
+		print(l)
+	if own:
+		print(f"({own} own post(s) skipped; inbox --full shows all)")
 	print(msg("inbox_act", n=len(posts)))
 
 
@@ -2322,7 +2370,7 @@ def briefs_dir():
 	return TOOLING.get("briefs_dir") or KIT_REL + "/briefs"
 
 
-def brief(job, model="mid", board=None, owner=None, register=True, continues=None, tasks=None, provider=None, reason=None):
+def brief(job, model="mid", board=None, owner=None, register=True, continues=None, tasks=None, provider=None, reason=None, repo=None):
 	# Resolve relative tiers in the target provider, independent of the master session's model.
 	provider = provider or session_provider() or P.env_provider_hint() or (read_lock() or {}).get("provider") or "claude"
 	if provider not in P.PROVIDERS:
@@ -2356,6 +2404,13 @@ def brief(job, model="mid", board=None, owner=None, register=True, continues=Non
 	if re.search(r"-\d{8}$", job):	# job already dated: no doubled date in the status file name
 		b = b.replace("<job>-<yyyymmdd>", job)
 	b = b.replace("<job>", job).replace("<yyyymmdd>", time.strftime("%Y%m%d"))
+	if repo:	# T80: brief for work in ANOTHER repo/worktree; status file, registry and hard rules stay in this (coordination) project
+		repo = os.path.abspath(os.path.expanduser(repo))
+		if not os.path.isdir(repo):
+			sys.exit(f"--repo {repo}: no such folder")
+		b = b.replace("<Project> repo <absolute path>.", f"{os.path.basename(repo)} repo {repo} (work ONLY there; coordination project {REPO} holds the status file, registry and hard rules).")
+		b = b.replace("Read docs/hard-rules.md first", f"Read {os.path.join(REPO, 'docs/hard-rules.md')} first", 1)
+		b = b.replace("Status file: docs/agent-status/", f"Status file: {os.path.join(REPO, TOOLING.get('status_dir', 'docs/agent-status'))}/", 1)
 	display = f"{model} (reason: {reason})" if tier else model
 	b = re.sub(r"<(?:top \| sonnet \| haiku(?: \| fable)?|mid \| light \| top \| deep)>", lambda _m: display, b)
 	# earlier status files of this job / board
@@ -2376,7 +2431,7 @@ def brief(job, model="mid", board=None, owner=None, register=True, continues=Non
 	b = re.sub(r"(?m)^(   Then read: .*)$", lambda mm: mm.group(1).rstrip().rstrip(".") + earlier + ".", b, count=1)
 	if board and TOOLING.get("install_board_line"):
 		b = re.sub(r"(?m)^5\. INSTALL:.*$", lambda mm: TOOLING["install_board_line"].format(board=board, job=job), b, count=1)
-	pit = list(TOOLING.get("pitfalls", [])) + plugin_lines("pitfalls", job, model, board, prefix=False)	# 9.10.0: + plugin pitfalls
+	pit = [] if repo else list(TOOLING.get("pitfalls", [])) + plugin_lines("pitfalls", job, model, board, prefix=False)	# 9.10.0: + plugin pitfalls; T80: none for --repo
 	if pit:
 		extra = "\n   PITFALLS (filled by master.py brief):\n" + "\n".join("   - " + p for p in pit) + "\n"
 		b = re.sub(r"(?m)^7\. REPORT:", lambda mm: extra.lstrip("\n") + "\n7. REPORT:", b, count=1)
@@ -2422,7 +2477,13 @@ def brief_check(job):
 	bpath = os.path.join(REPO, briefs_dir(), job + ".md")
 	if not os.path.exists(bpath):
 		sys.exit(f"no brief {os.path.relpath(bpath, REPO)}: run `master.py brief {job}` first")
-	left = sorted(set(re.findall(r"<[^<>\n]{2,60}>", open(bpath).read())))
+	# T80: only the skeleton's own tokens count (an email in angle brackets in a trailer line is not a placeholder)
+	try:
+		tpl = re.search(r"(?s)```\n(.*?)\n```", open(os.path.join(REPO, TOOLING.get("template") or KIT_REL + "/templates/brief-template.md")).read()).group(1)
+		own = set(re.findall(r"<[^<>\n]{2,60}>", tpl)) | {"<job>", "<yyyymmdd>"}
+	except Exception:
+		own = None
+	left = sorted(t for t in set(re.findall(r"<[^<>\n]{2,60}>", open(bpath).read())) if own is None or t in own)
 	if left:
 		print(f"{os.path.relpath(bpath, REPO)}: {len(left)} placeholder(s) left: " + ", ".join(left[:10]))
 		sys.exit(1)
@@ -2574,12 +2635,51 @@ def close_candidates(days=None):
 	return sorted(out, key=lambda x: os.path.getmtime(x[1]), reverse=True)
 
 
+def _nag_once(rows, hours=24):
+	"""T80: rows [(job, ...)] not announced in the last HOURS; records the announcement in STATE/close-nag.json (best effort)."""
+	path = os.path.join(STATE, "close-nag.json")
+	try:
+		seen = json.load(open(path))
+	except Exception:
+		seen = {}
+	now = time.time()
+	fresh = [r for r in rows if now - seen.get(r[0], 0) > hours * 3600]
+	if fresh:
+		for r in fresh:
+			seen[r[0]] = now
+		try:
+			os.makedirs(STATE, exist_ok=True)
+			json.dump({k: v for k, v in seen.items() if now - v < 7 * 86400}, open(path, "w"))
+		except Exception:
+			pass
+	return fresh
+
+
+def close_auto(dry=False):
+	"""T80: close-status --auto: close every candidate whose task is done or whose last line starts a report label (DONE:/CHECKS:/.../COST:)."""
+	n = 0
+	for j, p, w in close_candidates():
+		last = [l.strip() for l in _status_lines(p) if l.strip()][-1:] or [""]
+		if not (any(x.endswith("done") for x in w) or re.match(r"^\W*(%s)\W*:" % "|".join(_REPORT_LABELS), last[0], re.I)):
+			continue
+		if dry:
+			print("would close %s (%s)" % (j, ", ".join(w)))
+		else:
+			close_status(j, "auto-closed: work over (task done or report written)")
+		n += 1
+	print("%s %d status file(s)" % ("would close" if dry else "closed", n))
+	return n
+
+
 def close_lines(claim_view=False, show=None):
 	"""claim: one summary line; status-all: one line per file (newest TOOLING["close_show"], default 10); close-status --list: all."""
 	rows = close_candidates()
 	if not rows:
 		return 0
 	if claim_view:
+		rows = _nag_once(rows)	# T80: each file is announced once per 24 h
+		if not rows:
+			return 0
 		print("NO STATUS LINE but over: %d status file(s) (T-task done or quiet > 24 h); look at the end of each, then e.g. %s"
 		      % (len(rows), " | ".join('master.py close-status %s "why"' % j for j, p, w in rows[:3]))
 		      + (" ... (all: master.py close-status --list; close them all: close-status --all \"why\")" if len(rows) > 3 else ""))
@@ -2707,6 +2807,8 @@ def context_cap_off():
 
 def context_cap_line():
 	if context_cap_off():
+		return
+	if session_provider() not in (None, "claude"):	# T80: only Claude Code has the context-cap hook example; no nag for codex/gemini/... sessions
 		return
 	if not context_cap_installed():
 		print("CONTEXT CAP hook NOT installed (no context-cap-hook.py in .claude/settings*.json): sub-agents are never told to finish "
@@ -2913,6 +3015,8 @@ def tooling_main(cmd, args):
 			if args:
 				sys.exit(f"usage: master.py {cmd} N [--reason {'|'.join(_submod('ledger').REWORK_REASONS)}] [--note TEXT]")
 			item_reopen(k, n, check_choice(reason, _submod("ledger").REWORK_REASONS, "--reason") if k == "t" else reason, note)
+	elif cmd in ("t-show", "q-show") and len(args) == 1 and args[0].lstrip("QqTt").isdigit():	# T80
+		_submod("ledger").item_show(cmd[0], int(args[0].lstrip("QqTt")))
 	elif cmd in ("t-set", "t-redo", "t-spend", "t-wait", "t-link", "t-size", "t-check", "q-cost", "q-rule"):	# 10.2.0
 		ledger_field_cmd(cmd, args)
 	elif cmd == "report":	# 10.2.0
@@ -2989,6 +3093,8 @@ def tooling_main(cmd, args):
 	elif cmd == "close-status" and args == ["--list"]:	# 9.6.0: every status file without a STATUS line whose work looks over
 		if not close_lines(show=10 ** 6):
 			print("no status file to close")
+	elif cmd == "close-status" and args[:1] == ["--auto"]:	# T80
+		close_auto("--dry" in args)
 	elif cmd == "close-status" and args[:1] == ["--all"]:	# 9.7.0: close every --list row quiet for >= --min-hours (default 24)
 		rest = [a for a in args[1:]]
 		mh = 24.0
@@ -3040,7 +3146,7 @@ def tooling_main(cmd, args):
 		model = _opt(args, "--model", "mid")
 		reason = _opt(args, "--model-reason") or _opt(args, "--fable-reason")
 		brief(job, model, _opt(args, "--board"), _opt(args, "--from"), reg, _opt(args, "--continues"),
-		      parse_tasks(task) if task else None, provider=_opt(args, "--provider"), reason=reason)
+		      parse_tasks(task) if task else None, provider=_opt(args, "--provider"), reason=reason, repo=_opt(args, "--repo"))
 	elif cmd == "brief-check" and len(args) == 1:
 		brief_check(args[0])
 	else:
@@ -3073,7 +3179,9 @@ BUILTIN_COMMANDS = frozenset((
 	# 10.2.0
 	"t-tokens", "t-set", "t-redo", "t-spend", "t-wait", "t-link", "t-size", "t-check", "q-cost", "q-rule", "report",
 	# 10.5.0
-	"lock-files", "unlock-files", "file-locks", "dashboard", "fence", "archive-state"))
+	"lock-files", "unlock-files", "file-locks", "dashboard", "fence", "archive-state",
+	# T80
+	"t-show", "q-show"))
 _PLUGIN_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _PLUGIN_EVENT_CUSTOM = re.compile(r"^plugin\.[A-Za-z][A-Za-z0-9_]*\.[a-z][a-z0-9_]*$")	# 10.1.0: api.emit / api.on custom events
 _EMIT_DEPTH = [0]
@@ -3727,15 +3835,67 @@ def plugin_hook_event(event, data):
 	plugin_event(event, **{k: v for k, v in data.items() if isinstance(k, str) and k not in ("event", "time")})
 
 
+def agents_stalled(minutes=None):
+	"""T80 watchdog: [(agent, why, key)] for RUNNING agents with no status file (or no new status line) for MINUTES (default
+	TOOLING["watchdog_minutes"] or 5) since they were registered / last wrote. key changes when the status file changes."""
+	minutes = float(minutes if minutes is not None else TOOLING.get("watchdog_minutes", 5))
+	now = time.time()
+	out = []
+	for e in read_procs():
+		if e.get("kind") != "agent" or e.get("archived") or agent_state(e) != "RUNNING":
+			continue
+		try:
+			since = time.mktime(time.strptime(e.get("added", ""), "%Y-%m-%d %H:%M:%S"))
+		except Exception:
+			continue
+		sp = status_abspath(e.get("status"))
+		if sp and os.path.exists(sp):
+			mt = os.path.getmtime(sp)
+			if now - mt >= minutes * 60:
+				out.append((e["agent"], "status file has no new line for %d min" % ((now - mt) // 60), "%s@%d" % (e["agent"], mt)))
+		elif now - since >= minutes * 60:
+			out.append((e["agent"], "no status file %d min after start" % ((now - since) // 60), "%s@none" % e["agent"]))
+	return out
+
+
+def watchdog_lines(minutes=None, mark=True):
+	"""T80: one line per stalled agent, each only ONCE per state (STATE/watchdog.json); for the master's prompt hook / task-loop push."""
+	path = os.path.join(STATE, "watchdog.json")
+	try:
+		seen = json.load(open(path))
+	except Exception:
+		seen = {}
+	lines, fresh = [], {}
+	for agent, why, key in agents_stalled(minutes):
+		if key in seen:
+			continue
+		fresh[key] = time.time()
+		lines.append("WATCHDOG: agent %s: %s -> check it (master.py status-all)" % (agent, why))
+	if fresh and mark:
+		seen.update(fresh)
+		try:
+			os.makedirs(STATE, exist_ok=True)
+			json.dump(dict(sorted(seen.items(), key=lambda kv: kv[1])[-200:]), open(path, "w"))
+		except Exception:
+			pass
+	return lines
+
+
 def _context_hook(kind, hook_event, first_arg, data, protocol="claude"):
 	"""Run every loaded plugin's KIND callbacks (func(FIRST_ARG, data)); emit joined texts in PROTOCOL's native format."""
 	import types
 	recs = [r for r in _loaded_plugins() if r[kind]]
+	texts = []
+	if kind == "prompt":	# T80: stalled-agent watchdog, only for the verified master session
+		try:
+			if not master_blocks(session_pid()):
+				texts.extend(watchdog_lines())
+		except Exception:
+			pass
 	if not recs:
-		P.emit_context_injection(protocol, hook_event, None)
+		P.emit_context_injection(protocol, hook_event, "\n".join(texts) if texts else None)
 		return
 	ro = types.MappingProxyType(dict(data))
-	texts = []
 	for rec in recs:
 		for f in rec[kind]:
 			t = _prompt_text(_plugin_call(rec, "on_" + {"prompt": "prompt", "session": "session_start"}[kind], f, first_arg, ro))
@@ -3956,6 +4116,17 @@ def _has_int(v):
 		return False
 
 
+def _default_sender():
+	"""T80: name of the live, verified master when THIS process is it (else None: `post` keeps requiring --from)."""
+	try:
+		lock = read_lock()
+		if lock and lock.get("name") and owner_state(lock) == "alive" and lock.get("pid") == session_pid() and not _owner_mismatch(lock, session_pid()):
+			return lock["name"]
+	except Exception:
+		pass
+	return None
+
+
 def _usage_missing(cmd, a):
 	"""(usage line, what is missing) when the arguments of a subcommand are incomplete or wrong, else None."""
 	if cmd == "claim":
@@ -4014,6 +4185,20 @@ def usage_gate(cmd, args):
 		sys.stderr.write("usage: master.py %s\n  missing or wrong: %s (full help: master.py --help)\n" % m)
 		sys.exit(2)
 # ==== end short usage errors ====
+
+
+def unknown_command_text(cmd):
+	"""T80: one compact line (+ did-you-mean) instead of the whole help dump for an unknown command or wrong arguments."""
+	import difflib
+	try:
+		load_plugins()
+	except Exception:
+		pass
+	known = sorted(set(BUILTIN_COMMANDS) | set(_PLUGIN_CMDS) | {"help"})
+	if cmd in known:
+		return "master.py %s: missing or wrong arguments. Try: master.py help %s   (all commands: master.py --help)" % (cmd, cmd)
+	close = difflib.get_close_matches(cmd, known, n=3, cutoff=0.6)
+	return "master.py: unknown command '%s'.%s All commands: master.py --help" % (cmd, (" Did you mean: " + ", ".join(close) + "?") if close else "")
 
 
 def help_command(topic=None):
@@ -4305,6 +4490,10 @@ def main():
 		except Exception:
 			pass
 		sys.exit(0)
+	if cmd == "post" and len(args) >= 2 and args[1] != "--from":	# T80: --from defaults to the verified master name
+		me = _default_sender()
+		if me:
+			args[1:1] = ["--from", me]
 	if cmd not in ("hook", "agent-hook", "stop-hook"):
 		plugin_report()	# 9.10.0: one line per failed/skipped plugin (stderr)
 	if plugin_command(cmd, args[1:]):
@@ -4371,7 +4560,7 @@ def main():
 		proc_wait([int(a) for a in args[1:]])
 	elif cmd == "inbox":
 		rec = args[args.index("--for") + 1] if "--for" in args and args.index("--for") + 1 < len(args) else None
-		inbox(recipient=rec)
+		inbox(recipient=rec, full="--full" in args)
 	elif cmd == "ack" and len(args) == 2:
 		ack(int(args[1]))
 	elif cmd == "am-i":
@@ -4386,7 +4575,7 @@ def main():
 		except Exception:
 			sys.exit(0)
 	else:
-		sys.exit(usage_text())
+		sys.exit(unknown_command_text(cmd))
 
 
 if __name__ == "__main__":

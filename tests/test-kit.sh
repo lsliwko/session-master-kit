@@ -171,6 +171,7 @@ if [ "${GITHUB_ACTIONS:-}" = true ]; then
 	sed -nE 's/^(FAIL|ERROR): (test_[[:alnum:]_]+) .*/::warning file=tests\/test-kit-1050.py::\1 \2/p' "$T/k1050.txt"
 fi
 python3 -I "$P/tests/test-dashboard-metrics.py"; ok $? "10.7.0 dashboard session timing and index reuse"
+python3 -I "$P/tests/test-kit-1080.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "T80 log-analysis improvements (compact help, t-show, inbox, brief --repo, watchdog, close --auto, drift, nudge TTL; test-kit-1080.py)"
 python3 -I "$P/tests/test-task-loop-check.py"; ok $? "Task loop check for pending work, stalled tasks, quota and ownership"
 python3 -I "$P/tests/test-provider-routing.py"; ok $? "Provider model tiers, routing, context limits and settings"
 grep -q "^## 10.5.0" "$P/CHANGELOG.md" && grep -q "dashboard.py" "$P/README.md" && grep -q "^## 10.5.0: token optimization" "$P/INSTRUCTIONS.md"; ok $? "CHANGELOG/INSTRUCTIONS/README document 10.5.0"

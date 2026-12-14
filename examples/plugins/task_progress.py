@@ -668,7 +668,12 @@ def _loop_snapshot(api, master, owner, now=None):
 	tasks = _loop_tasks(_load_ledger_titles(getattr(api, "project_dir", None) or os.getcwd()), rows, now)
 	if not _loop_quota(api.state_dir, owner["provider"], master.CONFIG, settings, now):
 		return "quota low or unconfirmed", []
-	return None, _loop_lines(tasks)
+	lines = _loop_lines(tasks)
+	try:
+		lines = list(lines) + master.watchdog_lines()	# T80: stalled sub-agents (once per state)
+	except Exception:
+		pass
+	return None, lines
 
 
 def register(api):
