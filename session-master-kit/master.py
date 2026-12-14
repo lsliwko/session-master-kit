@@ -126,13 +126,15 @@ def lock_ex(f):
 	"""Exclusive lock on the open file F (blocks). Windows: one byte at offset 0 via msvcrt.locking, polled."""
 	if is_windows():
 		import msvcrt
+		n = 0
 		while True:
 			try:
 				f.seek(0)
 				msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
 				return
 			except OSError:
-				time.sleep(0.05)
+				time.sleep(_backoff(n, 0.02, 0.25))	# 10.8.0: bounded jittered backoff instead of a fixed 50 ms poll
+				n += 1
 	else:
 		import fcntl
 		fcntl.flock(f, fcntl.LOCK_EX)
@@ -167,6 +169,151 @@ def lock_un(f):
 	else:
 		import fcntl
 		fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _backoff(attempt, base=0.02, cap=0.5):
+	"""10.8.0: bounded exponential backoff with jitter (50-100 % of the step) so parallel agents do not retry in lockstep."""
+	import random
+	return min(cap, base * (2 ** min(int(attempt), 16))) * (0.5 + random.random() / 2)
+
+
+# ---- 10.8.0 lease locks (T63): a lease is a file {pid, lstart, token, heartbeat, ttl}. The holder refreshes `heartbeat` every ttl/3.
+# A lease is reclaimed only when ALL hold: heartbeat older than ttl, owner_state() == "dead" (positive evidence), and the same
+# facts hold again under the reclaim guard. A live holder (even a hung one) and an unknown owner are never reclaimed.
+LEASE_TTL = 30.0
+
+
+def _lease_read(path):
+	try:
+		with open(path, encoding="utf-8") as f:
+			d = json.load(f)
+		return d if isinstance(d, dict) else None
+	except (OSError, ValueError):
+		return None
+
+
+class _LeaseGuard:
+	"""Short flock on PATH.guard: serializes reclaim, heartbeat and release of one lease (flock dies with the process)."""
+	def __init__(self, path):
+		self.path = path + ".guard"
+
+	def __enter__(self):
+		self.f = _builtins_open(self.path, "a+")
+		lock_ex(self.f)
+		return self
+
+	def __exit__(self, *a):
+		try:
+			lock_un(self.f)
+		finally:
+			self.f.close()
+
+
+def _builtins_open(*a, **k):
+	import builtins
+	return builtins.open(*a, **k)
+
+
+def lease_state(path, ttl=None, now=None):
+	"""-> 'free' | 'held' (fresh heartbeat) | 'alive' (stale heartbeat, live owner: kept) | 'unknown' (kept) | 'stale' (reclaimable)."""
+	d = _lease_read(path)
+	now = time.time() if now is None else now
+	if d is None:
+		if not os.path.exists(path):
+			return "free"
+		try:
+			age = now - os.path.getmtime(path)
+		except OSError:
+			return "free"
+		return "stale" if age > 10 * (ttl or LEASE_TTL) else "unknown"	# unreadable: a crash between create and write
+	t = float(d.get("ttl") or ttl or LEASE_TTL)
+	if now - float(d.get("heartbeat") or 0) <= t:
+		return "held"
+	st = owner_state({"pid": d.get("pid"), "lstart": d.get("lstart")})
+	return {"dead": "stale", "alive": "alive"}.get(st, "unknown")
+
+
+def lease_acquire(path, ttl=None, holder="", timeout=None):
+	"""Take the lease at PATH (creates it with O_EXCL); wait with bounded jittered backoff, reclaiming a dead holder's lease after its TTL.
+	-> token dict (pass to lease_heartbeat / lease_release). TimeoutError when TIMEOUT seconds pass."""
+	ttl = float(ttl or LEASE_TTL)
+	os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+	me = os.getpid()
+	deadline = None if timeout is None else time.time() + timeout
+	n = 0
+	while True:
+		tok = {"pid": me, "lstart": proc_start_time(me), "token": "%d-%d-%d" % (me, int(time.time() * 1000), n),
+		       "heartbeat": time.time(), "ttl": ttl, "holder": holder}
+		try:
+			fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+		except FileExistsError:
+			fd = None
+		if fd is not None:
+			with os.fdopen(fd, "w", encoding="utf-8") as f:
+				json.dump(tok, f)
+			return tok
+		if lease_state(path, ttl) == "stale":
+			with _LeaseGuard(path):
+				if lease_state(path, ttl) == "stale":	# recheck under the guard: the holder may have heartbeated or been replaced
+					try:
+						os.unlink(path)
+					except FileNotFoundError:
+						pass
+					continue
+		if deadline is not None and time.time() >= deadline:
+			raise TimeoutError("lease %s held by %s" % (path, (_lease_read(path) or {}).get("holder") or "unknown"))
+		time.sleep(_backoff(n))
+		n += 1
+
+
+def lease_heartbeat(path, tok):
+	"""Refresh the heartbeat; False when the lease is no longer ours (reclaimed or replaced)."""
+	with _LeaseGuard(path):
+		d = _lease_read(path)
+		if not d or d.get("token") != tok["token"]:
+			return False
+		d["heartbeat"] = tok["heartbeat"] = time.time()
+		tmp = "%s.tmp.%d" % (path, os.getpid())
+		with _builtins_open(tmp, "w", encoding="utf-8") as f:
+			json.dump(d, f)
+		os.replace(tmp, path)
+		return True
+
+
+def lease_release(path, tok):
+	with _LeaseGuard(path):
+		d = _lease_read(path)
+		if d and d.get("token") == tok["token"]:
+			try:
+				os.unlink(path)
+			except FileNotFoundError:
+				pass
+
+
+class lease:
+	"""with lease(path, ttl, holder): ... holds the lease; a daemon thread refreshes the heartbeat every ttl/3 while the block runs."""
+	def __init__(self, path, ttl=None, holder="", timeout=None):
+		self.path, self.ttl, self.holder, self.timeout = path, float(ttl or LEASE_TTL), holder, timeout
+
+	def __enter__(self):
+		import threading
+		self.tok = lease_acquire(self.path, self.ttl, self.holder, self.timeout)
+		self._stop = threading.Event()
+		def beat():
+			while not self._stop.wait(self.ttl / 3):
+				try:
+					if not lease_heartbeat(self.path, self.tok):
+						return
+				except Exception:
+					pass
+		self._t = threading.Thread(target=beat, daemon=True)
+		self._t.start()
+		return self.tok
+
+	def __exit__(self, *a):
+		self._stop.set()
+		self._t.join(2)
+		lease_release(self.path, self.tok)
 
 
 _PS_RE = re.compile(r"^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s+(.*)$")
@@ -1500,7 +1647,10 @@ def read_file_locks(prune=True):
 	if prune and locks:
 		live = {k: v for k, v in locks.items() if not v.get("pid") or alive(v.get("pid"))}
 		if len(live) != len(locks):
-			write_file_locks(live)
+			def _prune():
+				cur = read_file_locks(prune=False)
+				write_file_locks({k: v for k, v in cur.items() if k in live or v != locks.get(k)})
+			_with_file_locks_lease(_prune)
 		return live
 	return locks
 
@@ -1513,7 +1663,7 @@ def write_file_locks(locks):
 	os.replace(tmp, FILE_LOCKS)
 
 
-def lock_files(owner, paths, session_id=None):
+def _lock_files_locked(owner, paths, session_id=None):
 	me = session_pid() or os.getppid()
 	sid = session_id or P.env_session_ids(me).get("session_id") or ""
 	locks = read_file_locks(prune=True)
@@ -1538,7 +1688,7 @@ def lock_files(owner, paths, session_id=None):
 	print(f"locked {len(paths)} file(s) for {owner}")
 
 
-def unlock_files(owner, paths=None, quiet=False):
+def _unlock_files_locked(owner, paths=None, quiet=False):
 	locks = read_file_locks(prune=True)
 	if not locks:
 		if not quiet:
@@ -1553,6 +1703,29 @@ def unlock_files(owner, paths=None, quiet=False):
 	write_file_locks(locks)
 	if not quiet:
 		print(f"unlocked {removed} file(s) for {owner}")
+
+
+_FILE_LOCKS_HELD = [0]
+
+
+def _with_file_locks_lease(fn, *a, **k):
+	"""10.8.0: the file-claim registry is read-modify-write: serialize it across processes with a heartbeat lease (re-entrant in-process)."""
+	if _FILE_LOCKS_HELD[0] > 0:
+		return fn(*a, **k)
+	with lease(FILE_LOCKS + ".lease", 15, "file-locks", timeout=60):
+		_FILE_LOCKS_HELD[0] += 1
+		try:
+			return fn(*a, **k)
+		finally:
+			_FILE_LOCKS_HELD[0] -= 1
+
+
+def lock_files(owner, paths, session_id=None):
+	return _with_file_locks_lease(_lock_files_locked, owner, paths, session_id)
+
+
+def unlock_files(owner, paths=None, quiet=False):
+	return _with_file_locks_lease(_unlock_files_locked, owner, paths, quiet)
 
 
 def file_locks_list():
@@ -1920,7 +2093,23 @@ def stop_hook():
 	if asks_unnumbered_question(P.last_assistant_text(os.path.expanduser(path))):
 		P.emit_stop_reminder(proto, msg("stop_hook"))
 	else:
-		P.emit_stop_reminder(proto, None)
+		P.emit_stop_reminder(proto, _stop_nudge_text(data), block=True)
+
+
+def _stop_nudge_text(data):
+	"""10.8.0: texts of the plugins' on_stop callbacks (fails open)."""
+	import types
+	ro = types.MappingProxyType(dict(data))
+	texts = []
+	for rec in _loaded_plugins():
+		for f in rec["stop"]:
+			try:
+				t = _prompt_text(_plugin_call(rec, "on_stop", f, ro))
+			except Exception:
+				t = ""
+			if t:
+				texts.append(t)
+	return "\n".join(texts) or None
 
 
 # per-project settings of the v5 tooling region below; override in session-master-kit/session-master.json under "tooling" (see INSTRUCTIONS.md)
@@ -2995,6 +3184,11 @@ class PluginAPI:
 		Runs in `master.py prompt-hook` (UserPromptSubmit); the texts of all plugins are joined with newlines, plugins in name order."""
 		return self._add("prompt", func)
 
+	def on_stop(self, func):
+		"""func(data) -> None, a string or a list of lines: a nudge when the session stops (10.8.0). A non-empty text makes the Stop hook
+		block the stop once (reason = text), so the master continues with the next task. Runs in `master.py stop-hook`, never twice in a row."""
+		return self._add("stop", func)
+
 	def on_post_tool(self, func):
 		"""func(tool_name, tool_input, data) after a tool call finished; return value ignored (observe only).
 		Runs in `master.py post-hook` (PostToolUse) for the tools of that hook entry's matcher; data has "tool_response"."""
@@ -3286,7 +3480,7 @@ class PluginAPI:
 
 def _new_plugin_rec(name, path):
 	return {"name": name, "path": path, "state": "?", "version": "?", "description": "", "error": None, "warnings": [],
-	        "pending_cmds": {}, "commands": [], "claim": [], "status": [], "pitfalls": [], "hooks": [], "prompt": [], "post": [], "session": [],
+	        "pending_cmds": {}, "commands": [], "claim": [], "status": [], "pitfalls": [], "hooks": [], "prompt": [], "post": [], "session": [], "stop": [],
 	        "events": {}}
 
 
@@ -3313,7 +3507,7 @@ def _load_plugin(rec):
 	except (Exception, SystemExit) as ex:
 		sys.modules.pop(modname, None)
 		rec["state"], rec["error"] = "failed", _oneline(ex)
-		for k in ("claim", "status", "pitfalls", "hooks", "prompt", "post", "session"):
+		for k in ("claim", "status", "pitfalls", "hooks", "prompt", "post", "session", "stop"):
 			rec[k] = []
 		rec["events"], rec["pending_cmds"] = {}, {}
 		return
@@ -3708,7 +3902,7 @@ def plugins_cmd(check=False):
 			ev = sorted(r["events"])
 			parts = ["commands: " + (", ".join(r["commands"]) or "-")]
 			for k, label in (("claim", "claim"), ("status", "status"), ("pitfalls", "brief"), ("hooks", "hook"), ("prompt", "prompt"),
-			                 ("post", "post-tool"), ("session", "session-start")):
+			                 ("post", "post-tool"), ("session", "session-start"), ("stop", "stop")):
 				if r[k]:
 					parts.append("%s: %d" % (label, len(r[k])))
 			if ev:

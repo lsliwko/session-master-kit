@@ -161,6 +161,8 @@ grep -v "^PASS" "$T/handover-skills.txt"
 python3 -I "$HERE/test-kit-host-telemetry.py" "$P"; ok $? "host telemetry integration and session isolation"
 python3 -I "$HERE/test-kit-restart.py" "$P"; ok $? "dashboard restart from disk and rejected invalid edits"
 python3 -I "$HERE/test-kit-ownership.py" "$P"; ok $? "master ownership, process visibility and fencing"
+python3 -I "$HERE/test-kit-lock-lease.py" "$P" 2>&1 | grep -v "Warning\|^  \|^$"; ok ${PIPESTATUS[0]} "T63 lease locks: contention, SIGKILL reclaim, live/unknown holders preserved"
+python3 -I "$HERE/test-task-loop-check.py" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "T60 task loop push, task-loop start/stop, autostart"
 python3 -I "$HERE/test-kit-provider-models.py" "$P"; ok $? "verified provider model discovery (offline Codex and Ollama)"
 # Stream each dashboard case, retaining the Python exit status even if tee succeeds.
 python3 -u "$HERE/test-kit-1050.py" "$P" -v 2>&1 | tee "$T/k1050.txt"

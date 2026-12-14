@@ -357,6 +357,23 @@ A plugin is a module with optional `version`, `requires` and a required `registe
 `session_end`, custom `plugin.<plugin>.<event>`. Plugins never start agents. Signatures, payload fields, decision format, worked
 examples, a test template and troubleshooting: [PLUGINS.md](PLUGINS.md) (complete events table: section 4.3).
 
+## Task loop push and lease locks (T60 / T63)
+
+### Task loop push (plugin `task_progress.py`)
+The master stalls when its last task ends and nobody prompts it. Three pushes close the gap, all limited to the verified master session of this claim and all skipped when the session is paused, the provider's `task_loop_enabled` is false, or fresh local quota data cannot confirm capacity above the blocking threshold:
+- **Stop hook** (`on_stop` plugin callback, `master.py stop-hook`): when the master stops while tasks are pending or stalled, the stop is blocked once with "N pending tasks: start T<n> now" or "task T<n> stalled >5 min: check with sub-agent". The same text is not repeated within 120 s, and `stop_hook_active` prevents loops.
+- **UserPromptSubmit** (`on_prompt`): the same lines are added to the context of every prompt.
+- **Background loop**: `master.py task-loop start|stop|status`. It checks every 60 s and posts the lines to the master inbox (from `task-loop`, same text at most every 5 min). It starts automatically on `claim` / `handover-start` (the `master_claim` event) unless paused, disabled or unverified, and exits by itself when the master changes or dies. One loop only: a lease (`task-loop.lease`) plus `task-loop.pid.json`; a second `run` prints "already running". Set `SESSION_MASTER_NO_TASK_LOOP=1` to disable autostart.
+- **Switch**: `task-loop stop` pauses the session and terminates the loop; `task-loop start` clears the pause and starts it. A new claim starts unpaused. `task-loop-check` (one-shot, `--pause`/`--resume`) shares the same pause file.
+
+### Lease locks, heartbeat and backoff (10.8.0)
+`flock`/`msvcrt` locks (GUARD, ledger flock) vanish with their process, so they cannot go stale. Cross-process read-modify-write state that outlives a call (the file-claim registry `file-locks.json`, the task loop singleton) uses a lease file instead: `{pid, lstart, token, heartbeat, ttl, holder}`, created with `O_EXCL`.
+- The holder refreshes `heartbeat` every ttl/3 from a daemon thread (`with lease(path, ttl, holder, timeout)`).
+- A lease is reclaimed only when its heartbeat is older than ttl AND `owner_state()` is `dead` (positive evidence), rechecked under the per-lease guard flock (`<lease>.guard`) so a holder that heartbeats meanwhile keeps it. A live holder, even one that stopped heartbeating (hung), an unknown owner (no process visibility, bad pid) and an unreadable fresh file are preserved; the waiter times out with `TimeoutError` instead of stealing.
+- Failure modes: SIGKILLed or crashed holder -> reclaimed ttl seconds after its last heartbeat (task loop: up to 30 s before a restarted loop can take over); hung holder -> kept until a human terminates it; unknown owner -> kept, retry with host process access.
+- Backoff: waiters sleep `min(cap, base*2^n)` with 50-100 % jitter (`_backoff`, base 0.02 s, cap 0.5 s), so 5-10 parallel agents do not retry in lockstep. The Windows `msvcrt` polling lock uses the same backoff (cap 0.25 s).
+- Tests: `tests/test-kit-lock-lease.py` (10 parallel processes, SIGKILL reclaim, live/hung/unknown holders, recheck under guard) and `tests/test-task-loop-check.py`.
+
 ## 10.7.0 — 11 providers, quota checks, dashboard, fencing, archiver & master notes
 MINOR, backward compatible:
 - **Expanded coding-agent providers (`providers.py`).** Supports **11 providers** (`claude`, `gemini`, `gpt`, `cursor`, `windsurf`, `cline`, `opencode`, `aider`, `copilot`, `kiro`, `ollama`) with CLI/process/env detection, `PROVIDER_METADATA`, `DEFAULT_MODEL_TIERS`, `$0` local Ollama pricing, tool aliases, and hook wire-protocol adapters (`hooks.cursor.example.json`, `hooks.windsurf.example.json`, `hooks.copilot.example.json`).
