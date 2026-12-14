@@ -4,7 +4,7 @@ Coordination for many **Claude Code**, **Gemini (Antigravity IDE/App/CLI & Gemin
 
 A successful claim makes the new session master. Earlier sessions finish their running work and report through the inbox. The kit tracks numbered tasks and questions. Token coverage depends on which transcripts and hook events the host supplies.
 
-**Version 10.9.0** adds a PAUSED task state (`t-pause` / `t-resume`, also per project), project labels on questions (`q-add --project`, `q-list --project`, `t-list --project`) with a dashboard project filter for open tasks, completed tasks and questions, a commented JSON5 configuration file (`session-master-config.json`), root-folder `add-task`, `dashboard` and `update` scripts, a dashboard console for sub-agent output, reliable model lists from Ollama servers elsewhere on the network (`ollama_host`), and opt-in per-model context limits computed from the session statistics (`context-tune`) with compaction support at the hard limit. Version 10.8.1 was a robustness release: retrying state-file writes on Windows, recovery from corrupt state files, exact token counts, locale-independent process checks and modal dashboard dialogs. The 10.8 line supports 11 providers and adds the task loop, lease locks, a dashboard shutdown button, mid-tier sub-agent enforcement and a modular `master.py`. See the [changelog](CHANGELOG.md), [installation guide](INSTRUCTIONS.md) and [plugin guide](PLUGINS.md).
+**Version 10.10.0** adds a pre-compaction guard (handover before compaction) with a compaction buffer and idle-ready checks, a live Claude plan allowance, a "DONE, PRE-RELEASE" task state, parallel working copies (`copy` / `merge-copies`), an optional helper LLM for search reranking, data-entry code search with a background index watcher, a provider self-test, a parallel task loop, crash-safety and coverage tests, and dashboard data fixes verified by per-panel tests. The 10.9 line added a paused task state, project labels on questions, a commented JSON5 configuration file, root-folder scripts, a sub-agent output console and opt-in per-model context limits (`context-tune`). The 10.8 line supports 11 providers and adds the task loop, lease locks, a dashboard shutdown button, mid-tier sub-agent enforcement and a modular `master.py`. See the [changelog](CHANGELOG.md), [installation guide](INSTRUCTIONS.md) and [plugin guide](PLUGINS.md).
 
 ```mermaid
 flowchart LR
@@ -85,10 +85,10 @@ Ask your agent: "Install the session-master kit from https://github.com/lsliwko/
 1. `python3 -I <kit>/session-master-kit/master.py install <project>` (`--dry-run` lists files first) installs the kit into
    `<project>/session-master-kit/` and creates provider-specific takeover skills in the host's project skill directory. Run it again
    from a newer kit to upgrade; generated skills are refreshed, while unmarked project-authored files and the kit's `plugins/`,
-   `briefs/` and the configuration file (`session-master-config.json`, or the older `session-master.json`) are kept. Provider hook examples are in `session-master-kit/templates/`.
+   `briefs/` and the configuration file (`session-master-config.json`, or the older name `session-master.json`) are kept. Provider hook examples are in `session-master-kit/templates/`.
 2. Copy `session-master-kit/templates/hard-rules.md` to `docs/hard-rules.md`; optionally `session-master-config.json` (JSON5: comments on every
    setting, trailing commas and unquoted keys allowed) to `session-master-kit/session-master-config.json`. The kit reads
-   `session-master-config.json`, then the older `session-master.json` / `session-master.example.json` names, in each of
+   `session-master-config.json`, then the older names `session-master.json` and `session-master.example.json`, in each of
    `.claude/` and `session-master-kit/`.
 3. Configure hooks for your agent(s):
    - **Claude Code:** merge `session-master-kit/templates/hooks.claude.example.json` (Windows: `hooks.claude.windows.example.json`) into `.claude/settings.json`.
@@ -98,6 +98,9 @@ Ask your agent: "Install the session-master kit from https://github.com/lsliwko/
    - **Cursor / Windsurf / GitHub Copilot CLI:** use the matching files in `session-master-kit/templates/` (`.cursor/hooks.json`,
      `.windsurf/hooks.json`, `.github/hooks/session-master.json`).
    - **Cline / Roo Code / OpenCode / Aider / Kiro / Ollama:** auto-detected via CLI/env (`$SESSION_MASTER_PROVIDER`); coordinate via `master.py`, `post --to` / `inbox --for`, `lock-files`, and `provider_quota.py`.
+3a. **MCP search (optional):** register `session-master-search` (tools `search_docs`, `search_code`) in the project's `.mcp.json`, or run `smk setup --mcp`:
+    `{"mcpServers": {"session-master-search": {"command": "python3", "args": ["-I", "session-master-kit/search-mcp.py"]}}}`.
+    The dashboard lists these queries as "Docs RAG (MCP)" / "Code RAG (MCP)", separate from CLI queries.
 4. Paste the rules from `INSTRUCTIONS.md` into your `AGENTS.md` or `CLAUDE.md`.
 
 An older install in `tools/session-master/` (or a forked copy): `python3 -I session-master-kit/master.py migrate [--from DIR]`.
@@ -133,20 +136,29 @@ For command-line quick start examples, see [INSTRUCTIONS.md "Quick start"](INSTR
 - **Durable inbox.** Reports and questions from older sessions survive in a file-backed inbox.
 - **Question/task ledger.** Numbered `Q<n>` / `T<n>` in an append-only `docs/ledger.jsonl`, markdown views regenerated; master-only
   writes enforced by hooks.
-- **Sub-agent question requests and master improvements** (optional master_notes.py plugin). Agents send q-request to the master inbox; only the master promotes a request to Q<n>. Provider-attributed improvement notes live in append-only docs/master-improvement-ledger.jsonl and support timestamped comments from the live dashboard. When idle, the master runs `improvements queue` and coordinates the linked tasks. The master delegates all coding and handles communication. It reviews results directly or assigns another sub-agent to review them. To keep its context small, the master delegates lengthy investigations and checks early, asks for concise findings and retrieves details from agent status files only as needed.
+- **Sub-agent question requests and master improvements** (optional `master_notes.py` plugin). Agents send `q-request` to the master inbox; only the master promotes a request to `Q<n>`. Provider-attributed improvement notes live in the append-only `docs/master-improvement-ledger.jsonl` and accept timestamped comments from the live dashboard. When idle, the master runs `improvements queue` and coordinates the linked tasks. The master delegates all coding and reviews results directly or through another sub-agent. To keep its context small, it delegates lengthy investigations and checks early, asks for concise findings and reads details from agent status files only as needed.
 - **Reporting.** `master.py report --daily|--weekly|--monthly`, grouped `--by task|category|kind|model|kit|activity|tool|file|provider`, metric
   tokens / time / spend (`t-spend`, `t-tokens` for master-session work); rework, default-OK, author-wait, and cold-cache spike rates; detailed tracing
   per item with `t-history N` / `q-history N`; `stats` (including `stats backfill`) and `tokens` per transcript and agent.
 - **Model tiering.** [Choose a model tier](#choose-a-model-tier) for each agent. Standard implementation and reviews default to `mid`.
 - **Token controls.** Fresh sessions at ~200k context, one owner agent per job, debounced user messages, opt-in sub-agent context cap,
-  section search (`doc-search.py`) and code search (`code-search.py`) instead of whole-file reads.
+  section search (`doc-search.py`) and code search (`code-search.py`) instead of whole-file reads. Both refresh their index before a query when it is older than 15 s (`--no-index` skips).
 - **Per-model context limits and compaction.** `master.py context-tune` computes the master's hard limit per model from the session
   statistics: the restart point with the lowest cost per useful request, counting the context re-reads, the measured warm-up of a
   new session and the handover, kept between a floor per model tier and the model's window, smoothed over 7 days and logged to a
   history (`--history`). Opt-in for the hooks (`context_tuning.enabled`; the hook then recomputes it daily); `--apply-claude` writes
-  Claude Code's per-model auto-compact window. With `main_context.auto_compact` the hard limit asks for `/compact` instead of a
-  new session; the master role, lock check, running agents and handover path are saved before a compaction and added back after it.
+  Claude Code's per-model auto-compact window (hard limit + `context_tuning.compact_buffer`, default 30000). With `main_context.auto_compact` the hard limit asks for `/compact` instead of a
+  new session, but only once `master.py compact-ready` reports the master idle (no running agents, no unread inbox, handover current, no merge in progress); the master role, lock check, running agents and handover path are saved before a compaction and added back after it.
   Formula and provider table: [INSTRUCTIONS.md "Context limits and compaction"](INSTRUCTIONS.md#context-limits-and-compaction).
+- **Parallel working copies.** `master.py copy JOB` gives each agent its own local clone of the repository (no branches needed);
+  `master.py merge-copies JOB...` applies their changes one by one to the master's work tree with `git apply --3way`, follows
+  files and folders renamed in the meantime, runs the tests after each copy, stops at the first conflict with the files named and
+  resumes when run again. Nothing is committed. Details: [INSTRUCTIONS.md "Parallel working copies"](INSTRUCTIONS.md#parallel-working-copies).
+- **Optional helper LLM.** A free local model on an Ollama-compatible server (`helper_llm`, off by default) reranks the keyword
+  results of `doc-search.py q` and `code-search.py q` (embedding similarity with a per-text cache, or a chat model's ranking).
+  Every call has a deadline; when the helper is off, busy, unreachable or slow, the keyword order is printed unchanged, and hooks
+  never call it. `master.py helper status | ask | index` shows reachability and latencies, asks one question, and fills the
+  embedding cache. Details: [INSTRUCTIONS.md "Helper LLM"](INSTRUCTIONS.md#helper-llm-optional-local-model).
 - **Plugins.** Project features in `session-master-kit/plugins/*.py` beside an unmodified `master.py` (zero-fork upgrades): commands, hook events, kit
   actions; `master.py plugins --check`, `master.py plugin-api`, `master.py help <cmd>`. Guide: [PLUGINS.md](PLUGINS.md), summary: [INSTRUCTIONS.md "Plugins"](INSTRUCTIONS.md#plugins).
 - **Smaller tools.** Feedback ledger, build staleness check, keep-awake, TODO view, quote check after doc slimming.
@@ -168,7 +180,7 @@ The master keeps architectural decisions. Agent briefs default to `mid` for ordi
 
 Set `model_tiers` in [session-master-config.json](session-master-config.json). The kit merges individual overrides with [provider defaults](session-master-kit/providers.py). Project-local `general-settings.json` overrides take precedence. Models are preferences. Check the provider's accessible catalog before delegating.
 
-In **Provider Settings**, select **Model Tiers** next to a provider. Edit the model IDs and choose **Save Tiers**. To restore that provider's current project values, choose **Use project defaults** and then **Save Tiers**. This leaves provider access, quota limits and delegation instructions unchanged.
+In **Providers Settings**, select **Model Tiers** next to a provider. Edit the model IDs and choose **Save Tiers**. To restore that provider's current project values, choose **Use project defaults** and then **Save Tiers**. This leaves provider access, quota limits and delegation instructions unchanged.
 
 Every provider can handle every task type. **Rules** sets context limits, task loop preferences, complexity and instructions. Editing or clearing those rules preserves previously saved activity metadata. The dashboard and `master.py report --by activity` still show activity breakdowns.
 
@@ -198,11 +210,12 @@ In **Providers Settings**, each provider has separate master and sub-agent conte
 | `PLUGINS.md` | Plugin development and adoption guide |
 | `session-master-kit/` | The folder that installs into `<project>/session-master-kit/` |
 | `session-master-kit/master.py` | CLI entry point and dispatch (`main`), lazy-loads `ledger.py`, `reporting.py`, `installer.py`; includes the `master_*.py` parts below |
-| `session-master-kit/master_lock.py`, `master_state.py`, `master_hooks.py`, `master_tooling.py`, `master_plugins.py` | Parts of master.py (T62 split), run inside its namespace: platform/lock/claim, registry/inbox/status, hooks, briefs/tooling, plugins/usage. Install them with master.py |
-| `session-master-kit/ledger.py`, `reporting.py`, `installer.py` | Lazy-loaded submodules: Q/T JSONL ledger & views, token/USD reports, `install` / `migrate` / `platform-check` |
+| `session-master-kit/master_lock.py`, `master_state.py`, `master_hooks.py`, `master_tooling.py`, `master_plugins.py` | Parts of master.py, run inside its namespace: platform/lock/claim, registry/inbox/status, hooks, briefs/tooling, plugins/usage. Install them with master.py |
+| `session-master-kit/ledger.py`, `reporting.py`, `installer.py`, `copies.py` | Lazy-loaded submodules: Q/T JSONL ledger & views, token/USD reports, `install` / `migrate` / `platform-check`, `copy` / `merge-copies` |
 | `session-master-kit/*.py` | Hooks (brief, write gate, context cap), stats, doc/code search, feedback ledger, helpers |
 | `session-master-kit/templates/` | Hard rules, brief, handover, master handoff and start skill templates |
 | `examples/plugins/` | Example plugins: `deploy_gate`, `keep_awake`, `activity_log`, `task_progress`, `disk_space_guard`, `cloud_guard`, `fast_handover`, `host_telemetry`, `master_notes`, `provider_quota_plugin` |
-| `settings.*.example.json`, `session-master-config.json` | Hook settings (+ Windows variants) and example configuration |
+| `examples/hooks/` | Example hook settings for each provider (Windows variants included) and a git pre-push hook |
+| `session-master-config.json` | Example configuration (JSON5, a comment on every setting) |
 | `tests/` | Test scripts for macOS, Linux (Docker) and Windows |
 | `LICENSE` | MIT licence |

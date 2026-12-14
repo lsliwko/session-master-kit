@@ -1,6 +1,6 @@
 """Block unapproved cloud / infrastructure CLI commands (AWS, GCP, Azure, Terraform, kubectl) unless explicitly approved.
 
-Config (optional) in session-master-kit/session-master.json -> plugins.cloud_guard:
+Config (optional) in session-master-kit/session-master-config.json -> plugins.cloud_guard:
   {
     "approval_marker": "SMK_CLOUD_APPROVED=1",
     "tools": ["aws", "gcloud", "az", "terraform", "tofu", "pulumi"],
@@ -81,6 +81,7 @@ def register(api):
 		return None
 
 	def pitfall(_job, _model, _board):
+		"""Return the brief line forbidding cloud commands without explicit approval."""
 		return f"NEVER run cloud/IaC commands ({', '.join(tools)}) without explicit user approval (prefix with {marker} once approved)."
 
 	api.hook_check(check_hook)

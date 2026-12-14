@@ -1,7 +1,8 @@
 # Token benchmark: with and without the Session Master Kit
 
-Two scripts, Python 3.8+, standard library only. Every number in the reports is labelled `measured` (taken from recorded `usage` / claude's own result) or `estimated` (needs an assumption).
+Two scripts, Python 3.8+, standard library only. Every number in the reports is labelled `measured` (taken from recorded `usage` or Claude's own result) or `estimated` (needs an assumption).
 Text sizes use one estimator everywhere: `tokens = ceil(chars / 4)` (the same as the kit's `providers.record_guard_event`).
+Caches and results go to a per-user bench folder outside the kit checkout: `$SESSION_MASTER_BENCH_DIR`, else `$XDG_CACHE_HOME/session-master-kit/bench`, else `~/.cache/session-master-kit/bench` (below called `<bench dir>`). Output of older runs in `bench/.cache/` and `bench/results/` stays ignored by git.
 
 | Script | Cost | What it answers |
 |---|---|---|
@@ -16,8 +17,8 @@ python3 -I bench/offline.py --project /path/to/project            # reads ~/.cla
 python3 -I bench/offline.py --project . --compliance 0.3 --reduction 0.5
 ```
 
-Writes `bench/results/offline-<project>-<date>.md` and `.json` (and prints the markdown). Flags: `--transcripts DIR`, `--out DIR`, `--threshold` (reread-guard, default 3), `--large-lines` (400), `--large-bytes` (16384), `--compliance`, `--reduction`, `--max-files N` (newest N), `--jobs N`, `--no-cache`.
-Parsed fact sheets (sizes, tool names, file paths, no transcript text) are cached in `bench/.cache/` by file size and mtime; a repeat run takes about a second. Delete the folder to reset.
+Writes `<bench dir>/results/offline-<project>-<date>.md` and `.json` (and prints the markdown). Flags: `--transcripts DIR`, `--out DIR`, `--cache-dir DIR`, `--threshold` (reread-guard, default 3), `--large-lines` (400), `--large-bytes` (16384), `--compliance`, `--reduction`, `--max-files N` (newest N), `--jobs N`, `--no-cache`.
+Parsed fact sheets (sizes, tool names, file paths, no transcript text) are cached in `<bench dir>/cache/` by file size and mtime; a repeat run takes about a second. Delete the folder to reset.
 
 What the sections mean:
 
@@ -46,6 +47,6 @@ How it works:
 3. Every run is `claude -p PROMPT --output-format json --model M --permission-mode acceptEdits --allowedTools Bash,Read,Edit,Write,Grep,Glob --no-session-persistence --setting-sources project,local --max-budget-usd REMAINING` in a fresh copy of the fixture, with `SESSION_MASTER*`, `MASTER_*`, `REREAD_GUARD*`, `CONTEXT_CAP*`, `CLAUDE_PROJECT_DIR`, `CLAUDECODE`, ... removed from the environment, plus every prefix listed in `BENCH_EXTRA_ENV_PREFIXES` (comma-separated, for the host project's own variables, e.g. `BENCH_EXTRA_ENV_PREFIXES=MYAPP_,BUILD_`). `--setting-sources project,local` keeps the user's own hooks, CLAUDE.md and permissions out of both arms. Arm order alternates per repeat.
 4. Budget: the estimate (table value per model, `--est-usd-per-run` overrides; marked as estimate) is printed first. Before every run the script projects the next run as the highest observed cost so far (the table value for the first run); if `spent + projected > --max-usd` it stops and the report says `STOPPED EARLY`. Each call also gets `--max-budget-usd` = remaining budget.
 
-Report (`bench/results/live-<model>-<timestamp>.md` + `.json`): per arm and per task, mean (min-max) of input / cache creation / cache read / output tokens, cost (claude's `total_cost_usd`), turns, wall seconds, success count; then the mean total tokens and cost difference of B against A. The JSON has every run (no response text, only its length).
+Report (`<bench dir>/results/live-<model>-<timestamp>.md` + `.json`, or `--out DIR`): per arm and per task, mean (min-max) of input / cache creation / cache read / output tokens, cost (claude's `total_cost_usd`), turns, wall seconds, success count; then the mean total tokens and cost difference of B against A. The JSON has every run (no response text, only its length).
 
 Caveats: tiny synthetic project (the kit mostly adds start-load there and rarely triggers a nudge); small N, so a single extra turn changes a run by tens of percent; model variance is large (repeat 3-5 times and compare means, not single runs); cost per token differs between input, cache creation, cache read and output, so compare the cost column, not only total tokens; `--setting-sources project,local` removes user-level configuration, which a real session would also carry. A smoke run with 1 repeat only shows that both arms run and are measured.

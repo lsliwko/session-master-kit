@@ -16,6 +16,7 @@ KIT = Path(__file__).resolve().parents[1] / "session-master-kit"
 
 
 def load(name):
+    """Import the dashboard module NAME from the kit folder."""
     spec = importlib.util.spec_from_file_location(name, KIT / (name + ".py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -27,9 +28,12 @@ sessions = load("session-stats")
 
 
 class DashboardFilters(unittest.TestCase):
+    """Tests for the dashboard filters (cost windows, providers, ranges)."""
     def test_cost_windows(self):
+        """Check: cost windows."""
         now = 1800000000
         def row(age, weight):
+            """Build one usage row AGE seconds old with the given cost weight."""
             return {"start": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - age)), "model": "a",
                     "activities": {"read": {"cost_weight": weight}}}
         import time
@@ -46,6 +50,7 @@ class DashboardFilters(unittest.TestCase):
         self.assertEqual(dashboard._activity_ranges([]), {"": {}})
 
     def test_public_version_source(self):
+        """Check: public version source."""
         snap = dict(project="Demo", generated_at="", kit_version="1.0.0", procs=[], by_activity=[],
                     open_tasks=[], open_questions=[], by_provider={}, master=dict(name="", alive=False),
                     general_settings={"providers_catalog": []},
@@ -67,6 +72,7 @@ class DashboardFilters(unittest.TestCase):
             conn.close.assert_called_once()
 
     def test_version_compare_and_failures(self):
+        """Check: version compare and failures."""
         d = dashboard
         with patch.object(d.M, "kit_version", return_value="10.7.0"), patch.object(d.M, "t_load", return_value=("", [], [])), \
              patch.object(d, "_fetch_kit_version") as fetch:
@@ -84,12 +90,14 @@ class DashboardFilters(unittest.TestCase):
             self.assertIn("offline", d._KIT_FETCH_ERROR[0])
 
     def test_ca_bundle_fallback(self):
+        """Check: ca bundle fallback."""
         import ssl
         d = dashboard
         empty = MagicMock()
         empty.cert_store_stats.return_value = {"x509_ca": 0}
         calls = []
         def create(cafile=None):
+            """Fake ssl.create_default_context: record CAFILE and return a marker."""
             calls.append(cafile)
             return empty if cafile is None else "ctx:" + cafile
         with patch.object(ssl, "create_default_context", side_effect=create), \
@@ -98,6 +106,7 @@ class DashboardFilters(unittest.TestCase):
         self.assertEqual(calls, [None, d._CA_BUNDLES[1]])
 
     def test_completed_model_is_agent_not_master(self):
+        """Check: completed model is agent not master."""
         d = dashboard
         self.assertEqual(d._model_tier("haiku"), "light")
         self.assertEqual(d._model_tier("sonnet"), "mid")
@@ -122,6 +131,7 @@ class DashboardFilters(unittest.TestCase):
         self.assertEqual(usage[9]["completed_by"], "master")
 
     def test_completed_pill_flags_top_and_master(self):
+        """Check: completed pill flags top and master."""
         base = dict(id=1, title="x", state="done", importance="medium", models=[{"model": "master-m"}])
         top = dashboard._view._render_task_cards([dict(base, completed_model="opus", completed_tier="top", completed_by="agent")], [], html.escape)
         self.assertNotIn("master-m", top)
@@ -132,6 +142,7 @@ class DashboardFilters(unittest.TestCase):
         self.assertNotIn("#d29922", mst)
 
     def test_upgrade(self):
+        """Check: upgrade."""
         d = dashboard
         with patch.object(d.M, "kit_version", return_value="10.9.0"), patch.object(d.M, "t_load", return_value=("", [], [])) as tasks, \
              patch.object(d, "_fetch_kit_version") as fetch, patch.object(d, "_add_task", return_value=(True, {"task_id": 6})) as add:
@@ -151,6 +162,7 @@ class DashboardFilters(unittest.TestCase):
         d._KIT_VERSION_CACHE.clear()
 
     def test_context_bindings(self):
+        """Check: context bindings."""
         d = dashboard
         agents = {name: {"what": "agent_path=/root/" + name, "owner": "master"} for name in ("left", "right")}
         events = [{"type": "session_meta", "payload": {"id": "owner"}}] + [
@@ -175,7 +187,9 @@ class DashboardFilters(unittest.TestCase):
 
 
 class TaskProjects(unittest.TestCase):
+    """Tests for the task cards and their project labels."""
     def test_task_cards(self):
+        """Check: task cards."""
         tasks = ["### T1 | Old\n- Task: Legacy", '### T2 | New\n- Project: Kit & "Tools"']
         with patch.object(dashboard.M, "t_load", return_value=("", tasks, tasks)), \
              patch.object(dashboard, "_load_task_progress_db", return_value=({}, {})), \
@@ -191,6 +205,7 @@ class TaskProjects(unittest.TestCase):
         self.assertIn("data-project='Kit &amp; &quot;Tools&quot;'", cards)
 
     def test_dashboard_submission(self):
+        """Check: dashboard submission."""
         for estimate in ("", "5m"):
             with self.subTest(estimate=estimate), patch.object(dashboard, "TP", object()), \
                  patch.object(dashboard, "_master_env", return_value=({}, {})), \
@@ -206,7 +221,9 @@ class TaskProjects(unittest.TestCase):
 
 
 class TaskControls(unittest.TestCase):
+    """Tests for the task controls (pause, edit, status) on a temp project."""
     def setUp(self):
+        """Create a temp project with a kit copy for the task-control cases."""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -227,10 +244,12 @@ class TaskControls(unittest.TestCase):
         self.cli("t-add", "--title", "Before", "Initial text")
 
     def cli(self, *args):
+        """Run master.py ARGS in the temp project and return the completed process."""
         return subprocess.run([sys.executable, "-I", str(self.kit / "master.py"), *args], cwd=self.root,
                               check=True, capture_output=True, text=True, timeout=20)
 
     def test_edit_idle_only(self):
+        """Check: edit idle only."""
         d = self.d
         task = d._lookup_open_task(1)[0]
         self.assertTrue(task["editable"])
@@ -252,11 +271,13 @@ class TaskControls(unittest.TestCase):
             self.cli("t-set", "1", "--title", "bad")
 
     def test_prior_progress_blocks_edit(self):
+        """Check: prior progress blocks edit."""
         self.cli("t-est", "1", "--state", "in_progress")
         self.cli("t-est", "1", "--state", "idle")
         self.assertFalse(self.d._edit_task(1, "bad", "text")[0])
 
     def test_pending_fields(self):
+        """Check: pending fields."""
         d = self.d
         task = d._lookup_open_task(1)[0]
         before = self.ledger.read_bytes()
@@ -279,12 +300,14 @@ class TaskControls(unittest.TestCase):
         self.assertEqual(list(d.TP._load_ledger_titles(str(self.root))), [1])
 
     def test_multiline_edit(self):
+        """Check: multiline edit."""
         self.cli("t-add", "--title", "Multiline", "First\nSecond")
         self.assertEqual(self.d._lookup_open_task(2)[0]["task"], "First\nSecond")
         self.assertTrue(self.d._edit_task(2, "New title", "First\n\nThird")[0])
         self.assertEqual(self.d._lookup_open_task(2)[0]["task"], "First\n\nThird")
 
     def test_reset_preserves_history(self):
+        """Check: reset preserves history."""
         d = self.d
         self.assertFalse(d._reset_task(1)[0])
         self.assertFalse(d._reset_task("T0")[0])
@@ -311,6 +334,7 @@ class TaskControls(unittest.TestCase):
         self.assertEqual([row["state"] for row in task["history"][:2]], ["idle", "done"])
 
     def test_task_excerpts(self):
+        """Check: task excerpts."""
         d = self.d
         self.assertEqual(d._task_excerpt({"state": "in_progress", "log": "/private/log"}), "")
         self.assertEqual(d._task_excerpt({"state": "idle", "note": "queued"}), "")
@@ -323,13 +347,16 @@ class TaskControls(unittest.TestCase):
 
 
 class Metrics(unittest.TestCase):
+    """Tests for the session metrics analysis."""
     def analyse(self, events):
+        """Analyse the EVENTS as one session and return the result."""
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "test.jsonl"
             path.write_text("".join(json.dumps(row) + "\n" for row in events))
             return sessions.analyse(str(path), "session")
 
     def test_observed_effort(self):
+        """Check: observed effort."""
         turn = {"type": "turn_context", "payload": {"model": "gpt-6-mini", "effort": "high"}}
         usage = {"type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 8}}}}
         events = [{"type": "session_meta"}, turn, usage]
@@ -338,6 +365,7 @@ class Metrics(unittest.TestCase):
         self.assertNotIn("effort", self.analyse(events + [{"type": "turn_context", "payload": {}}, usage]))
 
     def test_codex_turns(self):
+        """Check: codex turns."""
         events = [{"timestamp": "2026-12-12T10:00:00+01:00", "type": "session_meta"}]
         for kind, stamp in (("task_started", "09:01"), ("task_complete", "09:08"),
                             ("task_started", "10:00"), ("turn_aborted", "10:02")):
@@ -354,6 +382,7 @@ class Metrics(unittest.TestCase):
         self.assertEqual(dashboard._active_time(row), "9m (so far)")
 
     def test_estimated_and_missing_timing(self):
+        """Check: estimated and missing timing."""
         events = [{"timestamp": "2026-12-12T" + stamp + ":00Z", "type": "assistant"}
                   for stamp in ("09:00", "09:05", "10:00", "10:01")]
         row = self.analyse(events)
@@ -364,6 +393,7 @@ class Metrics(unittest.TestCase):
             self.assertEqual(dashboard._active_time(dashboard._recorded_session_timing(row)), "—")
 
     def test_index_checks(self):
+        """Check: index checks."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             state = root / ".cache"
@@ -372,8 +402,10 @@ class Metrics(unittest.TestCase):
             env.pop("CODE_SEARCH_DB", None)
 
             def search(tool, *args):
-                subprocess.run([sys.executable, "-I", str(KIT / (tool + "-search.py")), *args],
-                               env=env, cwd=root, check=True, stdout=subprocess.DEVNULL)
+                """Run the TOOL-search.py script with ARGS against the temp project."""
+                r = subprocess.run([sys.executable, "-I", str(KIT / (tool + "-search.py")), *args],
+                                   env=env, cwd=root, stdout=subprocess.DEVNULL)
+                self.assertIn(r.returncode, (0, 1))  # 1 = nothing found
 
             for tool, filename, op in (("doc", "README.md", "q"), ("code", "PrivateName.java", "hier")):
                 source = root / filename
@@ -383,12 +415,10 @@ class Metrics(unittest.TestCase):
                 source.write_text("public class EditedName {}")
                 updated = source.stat().st_mtime + 10
                 os.utime(source, (updated, updated))
-                if tool == "code":
-                    search(tool, "index")
+                search(tool, "index")
                 search(tool, op, "EditedName")
                 source.unlink()
-                if tool == "code":
-                    search(tool, "index")
+                search(tool, "index")
                 search(tool, op, "UnknownName")
 
             path = state / "sqlite-metrics.jsonl"
@@ -411,6 +441,7 @@ class AgentTimeAndShutdown(unittest.TestCase):
     """Active-time calculation for agents, the dashboard's HTTP guards, graceful shutdown and task-add argument handling."""
 
     def test_active_vs_elapsed_union(self):
+        """Check: active vs elapsed union."""
         L = dashboard.M
         iv = L.merge_intervals([[0, 5000], [4000, 9000], [20000, 20100]])
         self.assertEqual(iv, [[0, 9000], [20000, 20100]])
@@ -440,6 +471,7 @@ class AgentTimeAndShutdown(unittest.TestCase):
                 else:
                     self.fail("dashboard did not start")
                 def post(origin):
+                    """POST a shutdown request with the given Origin header and return the status code."""
                     h = {"Content-Type": "application/json"}
                     if origin:
                         h["Origin"] = origin
@@ -485,6 +517,7 @@ class AgentTimeAndShutdown(unittest.TestCase):
                     except Exception:
                         time.sleep(0.2)
                 def req(method, path, headers, body=None):
+                    """Send a raw HTTP request with the given headers and return (status, body)."""
                     c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
                     c.putrequest(method, path, skip_host=True)
                     for k, v in headers.items():
@@ -503,6 +536,7 @@ class AgentTimeAndShutdown(unittest.TestCase):
                 proc.wait(timeout=10)
 
     def test_client_disconnect_is_one_line(self):
+        """Check: client disconnect is one line."""
         import io, contextlib
         err = io.StringIO()
         with contextlib.redirect_stderr(err):

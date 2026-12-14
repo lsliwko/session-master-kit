@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Crash safety of the kit's state files: a writer killed between the temp-file write and the rename (ledger, process registry, master
+lock, fence counter, inbox, stop-chain) leaves the old file intact and the next command works; a truncated last JSONL line (ledger,
+inbox) loses no earlier entry, warns once, and never swallows the next entry; a zero-length or garbage master.json is moved aside by
+`claim`. Everything runs in a temp project and temp state folder. Usage: python3 -I test-kit-crash-safety.py [KIT_ROOT]"""
+import glob, json, os, shutil, subprocess, sys, tempfile, unittest
+from pathlib import Path
+
+ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[1]
+TMP = tempfile.mkdtemp(prefix="kitcrash-")
+PROJ = os.path.join(TMP, "proj")
+STATE = os.path.join(TMP, "state")
+os.makedirs(os.path.join(PROJ, ".claude"))
+shutil.copytree(ROOT / "session-master-kit", os.path.join(PROJ, "session-master-kit"), ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
+MASTER = os.path.join(PROJ, "session-master-kit", "master.py")
+LEDGER = os.path.join(PROJ, "ledger.jsonl")
+ENV = dict(os.environ, CLAUDE_PROJECT_DIR=PROJ, CLAUDE_MASTER_DIR=STATE, CLAUDE_SESSION_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1",
+           MASTER_NO_STATS="1", PYTHONIOENCODING="utf-8", MASTER_LEDGER_FILE=LEDGER, MASTER_QUESTIONS_FILE=os.path.join(PROJ, "q.md"),
+           MASTER_NO_INBOX_HINT="1")
+ENV.pop("MASTER_TASKS_FILE", None)
+ENV.pop("MASTER_NO_PLUGINS", None)
+HEADER = "import importlib.util,sys,os,json,time\nspec=importlib.util.spec_from_file_location('m',%r)\nM=importlib.util.module_from_spec(spec);sys.modules['m']=M;spec.loader.exec_module(M)\n" % MASTER
+# the writer dies at os.replace: the temp file is complete, the target not yet replaced (a power cut / SIGKILL at the worst moment)
+DIE = "_r=os.replace\ndef _die(a,b):\n    os._exit(137)\nos.replace=_die\n"
+
+
+def cli(*args, env=None, stdin=None):
+	"""Run master.py ARGS in the temp project; return (exit code, stdout, stderr)."""
+	r = subprocess.run([sys.executable, "-I", MASTER] + list(args), input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+	                   env=env or ENV, cwd=PROJ, timeout=120)
+	return r.returncode, r.stdout, r.stderr
+
+
+def crash(code):
+	"""Run CODE in a process that loads master.py and dies (exit 137, no cleanup) at the first os.replace; return its exit code."""
+	r = subprocess.run([sys.executable, "-I", "-c", HEADER + DIE + code], env=ENV, cwd=PROJ, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+	                   timeout=120)
+	assert r.returncode == 137, "the writer did not reach os.replace: %s %s" % (r.returncode, r.stderr[-400:])
+	return r.returncode
+
+
+def rb(path):
+	"""Return the bytes of PATH."""
+	with open(path, "rb") as f:
+		return f.read()
+
+
+def wb(path, data):
+	"""Overwrite PATH with DATA (bytes)."""
+	with open(path, "wb") as f:
+		f.write(data)
+
+
+def jload(path):
+	"""Return the parsed JSON file PATH."""
+	with open(path, encoding="utf-8") as f:
+		return json.load(f)
+
+
+def ledger_ids():
+	"""Ids of the events in the ledger file (invalid lines skipped)."""
+	out = []
+	for l in rb(LEDGER).decode("utf-8").splitlines():
+		try:
+			out.append(json.loads(l)["id"])
+		except ValueError:
+			pass
+	return out
+
+
+class CrashSafety(unittest.TestCase):
+	"""State files survive a writer that dies mid-write and a truncated last line."""
+
+	def setUp(self):
+		"""Fresh state folder and ledger for every test."""
+		shutil.rmtree(STATE, ignore_errors=True)
+		for p in glob.glob(LEDGER + "*") + glob.glob(os.path.join(PROJ, "q.md*")):
+			os.unlink(p)
+		os.makedirs(STATE)
+
+	def test_ledger_crash_before_rename(self):
+		"""A q-add killed before the rename leaves the ledger byte-identical; the next q-add gets the next id and nothing is lost."""
+		for i in range(3):
+			self.assertEqual(cli("q-add", "--title", "c%d" % i, "question %d" % i)[0], 0)
+		before = rb(LEDGER)
+		crash("M.q_add('lost question', title='lost')\n")
+		self.assertEqual(rb(LEDGER), before, "ledger changed by a writer that never renamed")
+		rc, out, err = cli("q-add", "--title", "next", "after the crash")
+		self.assertEqual(rc, 0, err)
+		self.assertNotIn("Traceback", err)
+		self.assertEqual(ledger_ids()[:3], [1, 2, 3])
+		self.assertEqual(max(ledger_ids()), 4)
+
+	def test_ledger_truncated_last_line(self):
+		"""A ledger whose last line is cut mid-JSON: earlier events stay, one warning per cut line, the next add starts a new line with the next id."""
+		for i in range(3):
+			cli("q-add", "--title", "c%d" % i, "question %d" % i)
+		data = rb(LEDGER)
+		cut = data[:-25]	# last event cut inside its JSON, no trailing newline
+		self.assertFalse(cut.endswith(b"\n"))
+		wb(LEDGER, cut)
+		rc, out, err = cli("q-add", "--title", "after", "after the cut")
+		self.assertEqual(rc, 0, err)
+		self.assertNotIn("Traceback", err)
+		self.assertEqual(err.count("WARNING: ledger line"), 1, err)
+		ids = ledger_ids()
+		self.assertEqual(ids[:2], [1, 2], "events before the cut lost")
+		rc, out, err = cli("q-list")
+		self.assertEqual(rc, 0, err)
+		self.assertIn("after the cut", out + rb(os.path.join(PROJ, "q.md")).decode("utf-8"), "the entry after the cut was swallowed")
+
+	def test_process_registry_crash_and_garbage(self):
+		"""procs.json: a writer killed before the rename keeps the old registry; a garbage registry is backed up once and the next write works."""
+		procs = os.path.join(STATE, "procs.json")
+		subprocess.run([sys.executable, "-I", "-c", HEADER + "M.write_procs([{'pid': 1, 'what': 'old'}])\n"], env=ENV, check=True)
+		before = rb(procs)
+		crash("M.write_procs([{'pid': 2, 'what': 'new'}])\n")
+		self.assertEqual(rb(procs), before)
+		self.assertTrue(glob.glob(procs + ".tmp.*"), "no leftover temp file: the crash was not simulated at the right place")
+		wb(procs, b'[{"pid": 1, "wha')
+		rc, out, err = cli("procs")
+		self.assertEqual(rc, 0, err)
+		self.assertNotIn("Traceback", err)
+		out = subprocess.run([sys.executable, "-I", "-c", HEADER + "M.write_procs([{'pid': 3, 'what': 'fresh'}])\nprint(M.read_procs())"], env=ENV,
+		                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+		self.assertEqual(out.returncode, 0, out.stderr)
+		self.assertIn("fresh", out.stdout)
+		self.assertTrue(glob.glob(procs + ".corrupt-*"), "garbage registry not backed up")
+
+	def test_inbox_truncated_last_line(self):
+		"""An inbox whose last post is cut (no newline): earlier posts stay, a placeholder + one warning appear, and the next post is not merged into the cut line."""
+		for i in range(3):
+			self.assertEqual(cli("post", "--from", "tester", "post number %d" % i)[0], 0)
+		inbox = os.path.join(STATE, "master-inbox.jsonl")
+		data = rb(inbox)
+		wb(inbox, data[:-20])
+		rc, out, err = cli("inbox", "--full")
+		self.assertEqual(rc, 0, err)
+		self.assertNotIn("Traceback", err)
+		self.assertIn("post number 0", out)
+		self.assertIn("post number 1", out)
+		self.assertEqual(err.count("WARNING: inbox line 3"), 1, err)
+		rc, out, err = cli("post", "--from", "tester", "post after the cut")
+		self.assertEqual(rc, 0, err)
+		rc, out, err = cli("inbox", "--full")
+		self.assertIn("post after the cut", out, "the post after the cut line was swallowed:\n" + out)
+
+	def test_master_lock_crash_and_garbage(self):
+		"""master.json: a claim killed before the rename keeps the old lock; zero-length and garbage locks are moved aside by claim, fence stays monotonic."""
+		self.assertEqual(cli("claim", "m1")[0], 0)
+		lock = os.path.join(STATE, "master.json")
+		fence1 = jload(lock)["fence_token"]
+		before = rb(lock)
+		crash("M.claim('m2')\n")
+		self.assertEqual(rb(lock), before, "lock changed by a claim that never renamed")
+		for junk in (b"", b"\x00\xff{{{", b'{"name": "x", "pid"'):
+			wb(lock, junk)
+			rc, out, err = cli("claim", "m3")
+			self.assertEqual(rc, 0, err)
+			self.assertIn("MASTER = m3", out)
+			self.assertTrue(glob.glob(lock + ".corrupt-*"), "unreadable lock not moved aside")
+			for b in glob.glob(lock + ".corrupt-*"):
+				os.unlink(b)
+			self.assertGreater(jload(lock)["fence_token"], fence1, "fence token went backwards after a corrupt lock")
+			fence1 = jload(lock)["fence_token"]
+
+	def test_fence_counter_garbage(self):
+		"""A garbage fence counter file does not lower the fence token of a readable lock."""
+		self.assertEqual(cli("claim", "m1")[0], 0)
+		lock = os.path.join(STATE, "master.json")
+		first = jload(lock)["fence_token"]
+		for fn in glob.glob(os.path.join(STATE, "*fence*")):
+			wb(fn, b"\xff\xfegarbage")
+		rc, out, err = cli("claim", "m1")
+		self.assertEqual(rc, 0, err)
+		self.assertGreater(jload(lock)["fence_token"], first)
+
+	def test_stop_chain_crash(self):
+		"""stop-hook: a garbage or cut stop-chain.json never blocks the stop forever and never raises."""
+		chain = os.path.join(STATE, "stop-chain.json")
+		wb(chain, b'{"lines": ["a", "b')
+		rc, out, err = cli("stop-hook", stdin=json.dumps({"stop_hook_active": True}))
+		self.assertEqual(rc, 0, err)
+		self.assertNotIn("Traceback", err)
+
+
+if __name__ == "__main__":
+	unittest.main(verbosity=2)

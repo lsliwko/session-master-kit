@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Reporting & token analytics for session-master-kit (lazy-loaded by master.py)."""
 import calendar
-import collections
 import json
 import os
-import re
 import sys
 import time
 
@@ -12,12 +10,14 @@ if sys.platform.startswith("win"):
 	import builtins as _builtins
 
 	def open(file, mode="r", buffering=-1, encoding=None, errors=None, newline=None, **k):
+		"""open() that reads and writes text as UTF-8 by default (Windows default encodings differ)."""
 		return _builtins.open(file, mode, buffering, None if "b" in mode else (encoding or "utf-8"), errors, newline, **k)
 
 M = globals().get("M")
 
 
 def bind(master_mod):
+	"""Bind the loaded master module as M (the shared namespace of the reporting functions)."""
 	global M
 	M = master_mod
 
@@ -69,14 +69,15 @@ REPORT_SECTIONS = ("task", "category", "kind", "model", "provider", "kit", "acti
 
 
 def _utc_epoch(s):
+	"""Epoch seconds of a UTC `YYYY-MM-DDTHH:MM` timestamp, or None."""
 	try:
-		import calendar
 		return calendar.timegm(time.strptime(str(s)[:16], "%Y-%m-%dT%H:%M"))
 	except Exception:
 		return None
 
 
 def _jsonl(path):
+	"""Read the JSON objects of a JSONL file (invalid lines are skipped)."""
 	out = []
 	try:
 		with open(path, encoding="utf-8") as f:
@@ -92,6 +93,33 @@ def _jsonl(path):
 	return out
 
 
+INFER_HINTS = {"dashboard": "ui", "search": "code", "index": "code", "hook": "code", "plugin": "code", "loop": "code", "port": "code",
+               "tests": "test", "audit": "test", "handover": "ops", "session": "ops", "install": "ops"}
+
+
+def infer_category(names, title=""):
+	"""Task category guessed from agent job names / status texts NAMES (preferred) and the TITLE: whole words are matched against the task
+	categories, the kind aliases and config `task_category_hints` (word -> category); None when no word matches."""
+	hints = dict(INFER_HINTS, **(M.CONFIG.get("task_category_hints") or {}))
+	cats = set(M.T_CATEGORIES)
+
+	def word_cat(text):
+		"""Return the categories of the words of TEXT, in order."""
+		out = []
+		for w in "".join(ch if ch.isalnum() else " " for ch in str(text).lower()).split():
+			for cand in (w, w[:-1] if w.endswith("s") else w):
+				c = cand if cand in cats else (hints.get(cand) or M.KIND_ALIASES.get(cand))
+				if c:
+					out.append(c)
+					break
+		return out
+	for text in list(names) + [title]:
+		cs = word_cat(text)
+		if cs:
+			return max(cs, key=cs.count)
+	return None
+
+
 def report_data(lo, hi):
 	"""All report numbers of the window [lo, hi) (epoch seconds) as {section: {metric: {label: value}}} + rates + overview."""
 	inw = lambda t: t is not None and lo <= t < hi
@@ -105,13 +133,30 @@ def report_data(lo, hi):
 		if e.get("kind") == "t" and e.get("event") == "tokens" and e.get("agent_kind"):
 			kinds_of.setdefault(int(e["id"]), []).append(e["agent_kind"])
 
+	agents_of, status_of = {}, {}
+	for e in evs:
+		if e.get("kind") != "t":
+			continue
+		try:
+			n = int(e["id"])
+		except Exception:
+			continue
+		if e.get("event") == "tokens" and e.get("agent"):
+			agents_of.setdefault(n, []).append(str(e["agent"]))
+		elif e.get("event") == "status" and e.get("text"):
+			status_of.setdefault(n, []).append(str(e["text"])[:120])
+
 	def cat(n):
+		"""Category of task N: its recorded category, else the most common of its token kinds, else inferred from the agent job names,
+		the "doing: JOB" status texts and the title (infer_category), else uncategorized."""
 		c = (facts.get(n) or {}).get("category")
 		if c:
 			return c
 		cs = [M.kind_category(k) for k in kinds_of.get(n, [])]
 		cs = [c for c in cs if c]
-		return max(set(cs), key=cs.count) if cs else "uncategorized"
+		if cs:
+			return max(set(cs), key=cs.count)
+		return infer_category(agents_of.get(n, []) + [x for x in status_of.get(n, []) if x.lower().startswith("doing")], titles.get(n, "")) or "uncategorized"
 	label = lambda n: f"T{n} {titles.get(n, '')}".strip()
 	for e in evs:
 		t = M._epoch(e.get("ts"))
@@ -126,6 +171,9 @@ def report_data(lo, hi):
 				add("task", m, label(n), v)
 				add("category", m, cat(n), v)
 				add("kit", m, e.get("kit") or "before 10.2.0", v)
+			est = M.P.estimate_usd({"model": e.get("model"), "input": int(M._num(e.get("tokens")))}, M.CONFIG.get("pricing"))	# as the tasks panel
+			add("task", "usd", label(n), est)
+			add("category", "usd", cat(n), est)
 		elif e.get("event") == "spend":
 			add("task", "usd", label(n), M._num(e.get("usd")))
 			add("category", "usd", cat(n), M._num(e.get("usd")))
@@ -198,8 +246,11 @@ def report_data(lo, hi):
 		if k == "q" and ev == "add" and not e.get("imported"):
 			add("questions", "count", "all", 1)
 			for f in ("task", "agent", "session_name", "model", "source", "category"):
-				if e.get(f):
-					add("questions", "count", f"{f.replace('session_name', 'session')} " + (f"T{e[f]}" if f == "task" else str(e[f])), 1)
+				if f == "task":
+					for t in M._submod("ledger").task_ids(e.get(f)):
+						add("questions", "count", f"task T{t}", 1)
+				elif e.get(f):
+					add("questions", "count", f"{f.replace('session_name', 'session')} " + str(e[f]), 1)
 			for b in e.get("blocks") or []:
 				add("questions", "count", f"blocks T{b}", 1)
 		elif k == "q" and ev in ("answer", "superseded") and not e.get("imported"):
@@ -246,10 +297,12 @@ def _classify(tool, summary):
 
 
 def _fmt_val(metric, v):
+	"""Format a metric value (tokens, time, usd, count) for tables."""
 	return {"tokens": M.fmt_tokens, "time": M.fmt_dur, "usd": lambda x: f"${x:,.2f}", "count": lambda x: str(int(x))}[metric](v)
 
 
 def _trend(v, p):
+	"""Percentage change of V against P as text (`new` when P is zero, empty without a previous value)."""
 	if p is None:
 		return ""
 	if not p:
@@ -263,6 +316,7 @@ METRIC_NOTE = {"tokens": "tokens", "time": "time", "usd": "spend", "count": "cou
 
 
 def report(days=None, by=None, metric="tokens", top=10, md=False):
+	"""Print the usage report tables (tokens, time, spend) with trends; MD writes a markdown file."""
 	if os.environ.get("MASTER_NO_STATS") != "1":
 		M.run_stats(["record"], quiet=True)
 	now = time.time()
@@ -310,6 +364,7 @@ def report(days=None, by=None, metric="tokens", top=10, md=False):
 		tables.append((f"{REPORT_TITLES[s]} by {what}", [(k, _fmt_val(m, v), f"{v * 100.0 / tot:.0f}%", _trend(v, (pv or {}).get(k, 0) if pv is not None else None))
 		                                               for k, v in rows], _fmt_val(m, sum(vals.values()))))
 	def _shorten_label(s, max_len=60):
+		"""Shorten a table label to MAX_LEN characters, keeping the prefix and the end of long paths."""
 		if len(s) <= max_len:
 			return s
 		if ": " in s:
@@ -353,6 +408,7 @@ def report(days=None, by=None, metric="tokens", top=10, md=False):
 
 
 def report_cmd(args):
+	"""Parse `master.py report` arguments and run report(); a wrong argument prints the usage and exits 2."""
 	args = list(args)
 	usage = ("usage: master.py report [--daily|--weekly|--monthly|--days D] [--by " + "|".join(REPORT_SECTIONS) + "] [--metric tokens|time|usd] [--top N] [--md]")
 	md = "--md" in args
@@ -363,13 +419,9 @@ def report_cmd(args):
 		sys.stderr.write(usage + "\n  missing or wrong: use one of --daily, --weekly, --monthly, --days D\n")
 		sys.exit(2)
 	args = [a for a in args if a not in period]
-	try:
-		days, by, metric, top = M._opt(args, "--days"), M._opt(args, "--by"), M._opt(args, "--metric", "tokens"), M._opt(args, "--top", "10")
-		if chosen:
-			days = period[chosen[0]]
-	except IndexError:
-		sys.stderr.write(usage + "\n  missing or wrong: a value after a --flag\n")
-		sys.exit(2)
+	days, by, metric, top = M._opt(args, "--days", usage=usage), M._opt(args, "--by", usage=usage), M._opt(args, "--metric", "tokens", usage), M._opt(args, "--top", "10", usage)
+	if chosen:
+		days = period[chosen[0]]
 	if args or (by and by not in REPORT_SECTIONS) or metric not in ("tokens", "time", "usd") or not str(top).isdigit() \
 			or (days is not None and M._num(days, None) is None):
 		sys.stderr.write(usage + "\n  missing or wrong: " + (" ".join(args) or "a flag value") + "\n")

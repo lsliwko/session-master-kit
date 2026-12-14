@@ -13,6 +13,7 @@ QUALITY_LABELS = {"poor": 1, "fair": 2, "good": 3, "great": 4, "excellent": 5}
 
 
 def normalize_models(raw_models, default_provider=""):
+	"""Return a de-duplicated list of {"provider", "model", "role"} dicts from RAW_MODELS (a comma list, "provider:model" strings or dicts)."""
 	if isinstance(raw_models, str):
 		raw_models = raw_models.split(",")
 	result, seen = [], set()
@@ -40,25 +41,39 @@ def normalize_models(raw_models, default_provider=""):
 
 
 def _store_path(project_dir, config=None):
+	"""Return the quality store file: config `model_quality.file` (absolute, or relative to PROJECT_DIR), default docs/model-quality.jsonl."""
 	quality = config.get("model_quality") if isinstance(config, dict) else {}
 	path = quality.get("file") if isinstance(quality, dict) else None
 	return path if path and os.path.isabs(path) else os.path.join(project_dir, path or "docs/model-quality.jsonl")
 
 
 def load_records(project_dir, config=None):
+	"""Return the quality records of the store as a list of dicts; blank, corrupt and non-object lines are skipped, a missing file gives []."""
+	records = []
 	try:
 		with open(_store_path(project_dir, config), encoding="utf-8") as f:
-			return [v for line in f if line.strip() for v in [json.loads(line)] if isinstance(v, dict)]
+			for line in f:
+				if not line.strip():
+					continue
+				try:
+					value = json.loads(line)
+				except ValueError:
+					continue
+				if isinstance(value, dict):
+					records.append(value)
 	except FileNotFoundError:
 		return []
+	return records
 
 
 def _complexity(value):
+	"""Normalise a complexity label: lower case, spaces and dashes become underscores (`Very High` -> `very_high`)."""
 	return re.sub(r"[ -]+", "_", str(value or "").strip().lower())
 
 
 @contextmanager
 def _locked_append(path):
+	"""Context manager yielding the file PATH open for appending under an exclusive lock (a sidecar `.lock` file on Windows)."""
 	# Windows locks are mandatory. Lock a sidecar so concurrent readers can still open the JSONL.
 	if os.name == "nt":
 		import msvcrt
@@ -75,6 +90,7 @@ def _locked_append(path):
 
 
 def record_task_outcome(project_dir, task_id, models=None, complexity="", quality=None, confidence="", confidence_note="", category="", title="", note="", config=None):
+	"""Append one task-outcome record (models, complexity, quality 1..5, confidence) to the store and return it; invalid values raise ValueError."""
 	level = _complexity(complexity)
 	if level and level not in LEVELS:
 		raise ValueError("invalid complexity")
@@ -98,6 +114,7 @@ def record_task_outcome(project_dir, task_id, models=None, complexity="", qualit
 
 
 def summarize_by_provider_and_model(project_dir, config=None):
+	"""Return {"by_provider": {...}, "by_model": {...}}: per key the task count, average quality, per-complexity averages, latest confidence and the highest complexity with average quality >= 3."""
 	rows = {"by_provider": {}, "by_model": {}}
 	for rec in load_records(project_dir, config):
 		for item in normalize_models(rec.get("models")):
@@ -128,6 +145,7 @@ def summarize_by_provider_and_model(project_dir, config=None):
 
 
 def format_routing_hint(project_dir, enabled_providers=None, config=None):
+	"""Return the one-line `MODEL QUALITY & CONFIDENCE` routing hint for the providers with recorded quality, or '' when there is none."""
 	data = summarize_by_provider_and_model(project_dir, config)["by_provider"]
 	keys = [p for p in (enabled_providers or data.keys()) if p in data]
 	parts = []
@@ -142,12 +160,24 @@ def format_routing_hint(project_dir, enabled_providers=None, config=None):
 
 
 def main(argv=None):
-	p = argparse.ArgumentParser(); sub = p.add_subparsers(dest="cmd", required=True)
-	r = sub.add_parser("record"); r.add_argument("task_id"); r.add_argument("--models", default=""); r.add_argument("--complexity", default=""); r.add_argument("--quality"); r.add_argument("--confidence", default=""); r.add_argument("--confidence-note", default=""); r.add_argument("--category", default=""); r.add_argument("--title", default=""); r.add_argument("--note", default="")
-	s = sub.add_parser("summary"); s.add_argument("--json", action="store_true")
-	a = p.parse_args(argv); project = os.environ.get("SESSION_MASTER_PROJECT_DIR") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-	if a.cmd == "record": print(json.dumps(record_task_outcome(project, a.task_id, a.models, a.complexity, a.quality, a.confidence, a.confidence_note, a.category, a.title, a.note), ensure_ascii=False))
-	else: print(json.dumps(summarize_by_provider_and_model(project), indent=2 if a.json else None, ensure_ascii=False))
+	"""Command line: `record TASK_ID [--models ... --quality N ...]` appends a record, `summary [--json]` prints the per-provider and per-model summary."""
+	p = argparse.ArgumentParser()
+	sub = p.add_subparsers(dest="cmd", required=True)
+	r = sub.add_parser("record")
+	r.add_argument("task_id")
+	for flag in ("--models", "--complexity", "--confidence", "--confidence-note", "--category", "--title", "--note"):
+		r.add_argument(flag, default="")
+	r.add_argument("--quality")
+	s = sub.add_parser("summary")
+	s.add_argument("--json", action="store_true")
+	a = p.parse_args(argv)
+	project = os.environ.get("SESSION_MASTER_PROJECT_DIR") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+	if a.cmd == "record":
+		print(json.dumps(record_task_outcome(project, a.task_id, a.models, a.complexity, a.quality, a.confidence, a.confidence_note,
+		                                     a.category, a.title, a.note), ensure_ascii=False))
+	else:
+		print(json.dumps(summarize_by_provider_and_model(project), indent=2 if a.json else None, ensure_ascii=False))
 
 
-if __name__ == "__main__": main()
+if __name__ == "__main__":
+	main()

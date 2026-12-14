@@ -16,6 +16,7 @@ TODAY = time.strftime("%Y-%m-%d")
 
 
 def ok(cond, what):
+	"""Print a PASS or FAIL line for COND and count the failures."""
 	global fails
 	print(("PASS " if cond else "FAIL ") + what)
 	if not cond:
@@ -23,6 +24,7 @@ def ok(cond, what):
 
 
 def project(name, md=False):
+	"""Copy the kit into a temp project NAME (markdown task files when MD) and return its path."""
 	p = os.path.join(T, name)
 	P = os.path.join(p, "proj")
 	shutil.copytree(SRC, P, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store"))
@@ -43,17 +45,20 @@ def project(name, md=False):
 
 
 def run(P, env, *args):
+	"""Run master.py ARGS in project P with env; return (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", os.path.join(P, "session-master-kit", "master.py")] + list(args),
 	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=P, timeout=120)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
 def events(led, event=None, kind=None):
+	"""Return the ledger events, optionally filtered by EVENT and KIND."""
 	return [e for e in (json.loads(l) for l in open(led, encoding="utf-8") if l.strip())
 	        if (event is None or e.get("event") == event) and (kind is None or e.get("kind") == kind)]
 
 
 def block(view, n, letter="T"):
+	"""Return the text of the N-th task or question block from VIEW (empty when missing)."""
 	m = re.search(r"(?ms)^### %s%d \|.*?(?=^### |^## |\Z)" % (letter, n), view)
 	return m.group(0) if m else ""
 
@@ -284,6 +289,7 @@ ok(rc == 0 and "ledger-import" in err and not os.path.exists(L4), "legacy mode: 
 TRD = E["CLAUDE_TRANSCRIPTS_DIR"]
 os.makedirs(TRD, exist_ok=True)
 def tl(ts, typ, content, mid=None, usage=None):
+	"""Build one transcript line of type TYP at TS with CONTENT (and a model and usage when MID is given)."""
 	m = {"content": content}
 	if mid:
 		m.update(id=mid, model="claude-opus-5-5", usage=usage)
@@ -312,7 +318,7 @@ for k in ("activities", "targets", "fresh"):
 	old_row.pop(k)
 with open(os.path.join(ST, "session-stats.jsonl"), "a") as f:	# a row recorded before 10.2.0
 	f.write(json.dumps(old_row) + "\n")
-with open(os.path.join(P, "session-master-kit", "session-master.json"), "w") as f:
+with open(os.path.join(P, "session-master-kit", "session-master-config.json"), "w") as f:
 	json.dump({"report": {"activities_add": [{"name": "guide reading", "tools": ["Read"], "match": "guide"}, {"name": "broken", "match": "("}]}}, f)
 r = subprocess.run([sys.executable, "-I", os.path.join(P, "session-master-kit", "session-stats.py"), "record", "sess1"], env=E, cwd=P,
                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
@@ -332,7 +338,7 @@ ok("overview: 2 transcripts" in out and "base context avg" in out, "report: over
 rc, out, err = run(P, E, "report", "--by", "activity", "--metric", "time")
 ok(rc == 0 and "## activities (tool calls) by time" in out and "overview" not in out, "report --by activity --metric time")
 rc, out, err = run(P, E, "report", "--by", "task", "--metric", "usd")
-ok(rc == 0 and re.search(r"T4 Paint\s+\$1\.50\s+100%", out), "report --metric usd ranks spend")
+ok(rc == 0 and re.search(r"T1 Build\s+\$[\d.]+\s+\d+%\s*\n\s*T4 Paint\s+\$1\.50\s+\d+%", out), "report --metric usd ranks spend (t-spend + estimated token cost)")
 rc, out, err = run(P, E, "report", "--by", "task", "--metric", "time")
 ok(rc == 0 and re.search(r"T3 Docs\s+2h1\dm", out), "report --metric time ranks agent time")
 rc, out, err = run(P, E, "report", "--days", "1", "--by", "kind")

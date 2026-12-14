@@ -51,13 +51,13 @@ def find_project():
 
 
 def _state_dir_config(project):
-	"""Config "state_dir" (session-master-kit/session-master.json wins over .claude/session-master.json), else None."""
+	"""Config "state_dir" (session-master-kit/session-master-config.json wins over .claude/session-master-config.json), else None."""
 	v = P.load_config(project, KIT_DIR).get("state_dir")
 	return os.path.join(project, os.path.expanduser(v)) if v else None
 
 
 def _config(project):
-	"""Merged config (.claude/session-master.json, then session-master-kit/session-master.json; later keys win)."""
+	"""Merged config (.claude/session-master-config.json, then session-master-kit/session-master-config.json; later keys win)."""
 	return P.load_config(project, KIT_DIR)
 
 
@@ -85,6 +85,7 @@ DEFAULT_ACTIVITIES = [
 
 
 def activity_rules(cfg):
+	"""Compile the activity rules from config `report` (`activities_add` first, then `activities` or the defaults); bad rules are skipped."""
 	rep = cfg.get("report") if isinstance(cfg.get("report"), dict) else {}
 	rules = list(rep.get("activities_add") or []) + list(rep.get("activities") or DEFAULT_ACTIVITIES)
 	out = []
@@ -100,6 +101,7 @@ def activity_rules(cfg):
 
 
 def classify(tool, summary, rules=None):
+	"""Return the name of the first activity rule matching a tool call, else "other"."""
 	for name, tools, tm, m in (ACTIVITY_RULES if rules is None else rules):
 		if tools and tool not in tools:
 			continue
@@ -119,7 +121,8 @@ STATE = P.env_state_dir() or _state_dir_config(CWD) or os.path.expanduser("~/.ca
 LEDGER = os.path.join(STATE, "session-stats.jsonl")
 
 
-def short(inp, name):
+def short(inp):
+	"""One-line summary (<= 90 chars) of a tool call input: its file path, command, pattern, query or other main argument."""
 	if not isinstance(inp, dict):
 		return ""
 	for k in ("file_path", "command", "pattern", "query", "url", "description", "prompt", "skill", "to"):
@@ -131,7 +134,7 @@ def short(inp, name):
 
 def _read_key(inp):
 	"""Read deduplication key: includes line range (StartLine/EndLine or offset/limit) so paginated reads aren't counted as re-reads."""
-	base = short(inp, "Read")
+	base = short(inp)
 	if not isinstance(inp, dict):
 		return base
 	s = inp.get("StartLine") if inp.get("StartLine") is not None else inp.get("offset")
@@ -146,6 +149,7 @@ START_REQUESTS = 20	# per-request tokens of this many first requests go into "st
 
 
 def result_len(content):
+	"""Approximate size in characters of a tool result (text length; a fixed cost per image)."""
 	if isinstance(content, str):
 		return len(content)
 	n = 0
@@ -177,11 +181,13 @@ def _ts(s):
 class _SessionTiming:
 	"""Measure recorded turns, falling back to short gaps between transcript events."""
 	def __init__(self):
+		"""Start with no events seen."""
 		self.first = self.last = self.turn_start = None
 		self.turn_seconds = self.short_gaps = 0.0
 		self.complete = self.incomplete = False
 
 	def observe(self, ts, kind):
+		"""Feed one transcript event (timestamp and kind): tracks the first/last stamp, short gaps and turn boundaries."""
 		stamp = _ts(ts)
 		if stamp is None or (self.last is not None and stamp < self.last):
 			if kind in ("task_started", "task_complete", "turn_aborted"):
@@ -205,6 +211,7 @@ class _SessionTiming:
 				self.complete = True
 
 	def summary(self):
+		"""Return start, duration, active seconds and the basis of the active-time figure (turns, partial, estimate)."""
 		start = datetime.fromtimestamp(self.first, timezone.utc).strftime("%Y-%m-%dT%H:%M") if self.first is not None else ""
 		span = self.last - self.first if start else 0
 		active, basis = None, ""
@@ -220,6 +227,7 @@ class _SessionTiming:
 
 
 def _transcript_lines(path):
+	"""Yield the lines of a transcript file, decoding UTF-8 leniently."""
 	with open(path, encoding="utf-8", errors="replace") as transcript:
 		yield from transcript
 
@@ -282,7 +290,7 @@ def analyse(path, kind, provider=None):
 					brief_chars += len(str(cargs.get("prompt") or ""))
 			elif ek == "tool_result":
 				cname = ev.get("tool") or "?"
-				summ = short(ev.get("args") or {}, cname)
+				summ = short(ev.get("args") or {})
 				t_use = _ts(ev.get("t_use"))
 				t_res = _ts(ts)
 				sec = max(t_res - t_use, 0) if t_use is not None and t_res is not None else 0
@@ -320,7 +328,7 @@ def analyse(path, kind, provider=None):
 					effort = m.get("effort") or m.get("reasoning_effort") or ""
 				for c in m.get("content") or []:
 					if isinstance(c, dict) and c.get("type") == "tool_use":
-						tools[c.get("id")] = (c.get("name"), short(c.get("input"), c.get("name")), req_index, _ts(ts))
+						tools[c.get("id")] = (c.get("name"), short(c.get("input")), req_index, _ts(ts))
 						if c.get("name") == "Read":
 							reads[_read_key(c.get("input"))] += 1
 						if c.get("name") == "Agent":
@@ -382,13 +390,15 @@ def analyse(path, kind, provider=None):
 
 
 def session_files(sid):
+	"""List (path, kind) of a Claude session transcript and its sub-agent transcripts."""
 	main = os.path.join(PROJ, sid + ".jsonl")
 	out = [(main, "session")] if os.path.exists(main) else []
 	for p in sorted(glob.glob(os.path.join(PROJ, sid, "subagents", "*.jsonl"))):
 		kind = "agent"
 		meta = p[:-6] + ".meta.json"
 		try:
-			mj = json.load(open(meta, encoding="utf-8"))
+			with open(meta, encoding="utf-8") as mf:
+				mj = json.load(mf)
 			kind = "agent:" + (mj.get("description") or "")[:40] + ":" + (mj.get("model") or "")
 		except Exception:
 			pass
@@ -397,6 +407,7 @@ def session_files(sid):
 
 
 def fmt(row):
+	"""Format a ledger row as the multi-line text shown by `show` and `record`."""
 	k = lambda n: f"{n/1000:,.0f}k"
 	lines = [f"{row['kind'][:60]:60} {row['model']:18} req={row['requests']:4} in={k(row['total_in']):>8} (cache_read {k(row['cache_read'])}) "
 	         f"out={k(row['output'])} base_ctx={k(row['base_context'])} peak_ctx={k(row['peak_context'])} {row['duration_s']//60} min"]
@@ -411,20 +422,36 @@ def fmt(row):
 
 def upsert(rows):
 	"""Merge `rows` into the statistics ledger: rows with the same `file` replace the old ones, all other rows are kept."""
-	old = []
+	with P.file_lock(LEDGER):	# read-modify-write: parallel recorders must not drop each other's rows
+		old = []
+		if os.path.exists(LEDGER):
+			with open(LEDGER, encoding="utf-8", errors="replace") as f:
+				for l in f:
+					try:
+						old.append(json.loads(l))
+					except ValueError:
+						pass
+		keys = {r["file"] for r in rows}
+		old = [o for o in old if o.get("file") not in keys] + rows
+		P.write_atomic(LEDGER, "".join(json.dumps(o) + "\n" for o in old))	# 10.8.1: unique tmp (parallel runs shared "<ledger>.tmp") + replace_retry
+
+
+def _read_rows():
+	"""All rows of the statistics ledger (empty when it does not exist); unparsable lines are skipped."""
+	rows = []
 	if os.path.exists(LEDGER):
-		for l in open(LEDGER):
-			try:
-				old.append(json.loads(l))
-			except ValueError:
-				pass
-	keys = {r["file"] for r in rows}
-	old = [o for o in old if o.get("file") not in keys] + rows
-	P.write_atomic(LEDGER, "".join(json.dumps(o) + "\n" for o in old))	# 10.8.1: unique tmp (parallel runs shared "<ledger>.tmp") + replace_retry
+		with open(LEDGER, encoding="utf-8", errors="replace") as f:
+			for l in f:
+				try:
+					rows.append(json.loads(l))
+				except ValueError:
+					pass
+	return rows
 
 
 def summary(days):
-	rows = [json.loads(l) for l in open(LEDGER, encoding="utf-8")] if os.path.exists(LEDGER) else []
+	"""Print where the tokens go over the ledger (optionally only the last DAYS days): tools, biggest results, heaviest agents."""
+	rows = _read_rows()
 	if days:
 		cut = time.strftime("%Y-%m-%dT%H:%M", time.localtime(time.time() - days * 86400))
 		rows = [r for r in rows if r.get("start", "") >= cut]
@@ -460,15 +487,18 @@ def summary(days):
 
 
 def all_sessions(provider=None):
+	"""All discovered sessions of the project, newest first, optionally for one provider."""
 	return P.discover_sessions(CWD, provider=provider)
 
 
 def newest_session(provider=None):
+	"""The newest discovered session, or None."""
 	ss = all_sessions(provider=provider)
 	return ss[0] if ss else None
 
 
 def collect_sessions(sess_list, echo):
+	"""Analyse every transcript of the given sessions and return their ledger rows (printed when `echo`)."""
 	rows = []
 	for s in sess_list:
 		for p, kind in s["files"]:
@@ -494,6 +524,7 @@ def collect(sids, echo):
 
 
 def brief(provider=None):
+	"""Record the newest session with its sub-agents and print the three summary lines."""
 	s = newest_session(provider=provider)
 	if not s:
 		print("stats: no transcript found (checked Claude, Gemini/Antigravity, GPT/Codex)")
@@ -521,7 +552,8 @@ def brief(provider=None):
 
 
 def agent_tokens(key):
-	rows = [json.loads(l) for l in open(LEDGER, encoding="utf-8")] if os.path.exists(LEDGER) else []
+	"""Print "<fresh tokens> <model>" of the newest sub-agent row whose file name or kind contains KEY; nothing when unknown."""
+	rows = _read_rows()
 	key = key.lower()
 	best = None
 	for r in rows:
@@ -537,6 +569,7 @@ def agent_tokens(key):
 
 
 def main():
+	"""Command line entry point (brief, show, record, summary, agent-tokens, backfill)."""
 	try:
 		sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 	except Exception:

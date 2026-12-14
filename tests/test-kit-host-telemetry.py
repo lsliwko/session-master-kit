@@ -23,7 +23,7 @@ if not os.path.exists(PLUGIN_PATH):
 	ROOT = _install.name
 	previous_kit = KIT
 	KIT = os.path.join(ROOT, "session-master-kit")
-	shutil.copytree(previous_kit, KIT, ignore=shutil.ignore_patterns("session-master.json", ".state", "plugins", "briefs", "__pycache__"))
+	shutil.copytree(previous_kit, KIT, ignore=shutil.ignore_patterns("session-master-config.json", ".state", "plugins", "briefs", "__pycache__"))
 	PLUGIN_PATH = os.path.join(KIT, "plugins", "host_telemetry.py")
 	os.makedirs(os.path.dirname(PLUGIN_PATH))
 	shutil.copyfile(example, PLUGIN_PATH)
@@ -38,6 +38,7 @@ finally:
 
 
 def _clean_env():
+	"""Return the environment variable names that influence provider detection."""
 	names = {"SESSION_MASTER_PROVIDER", "SESSION_MASTER_SESSION_ID", "SESSION_MASTER_HOST_ID", "HOST_ID", "SESSION_MASTER_DIR",
 	         "CODEX_THREAD_ID", "SESSION_MASTER_HEALTH_SAMPLES",
 	         "SMK_HOST_TELEMETRY_CACHE_DIR",
@@ -50,21 +51,26 @@ def _clean_env():
 
 
 class clean_provider_env:
+	"""Context manager that removes the provider environment variables and restores them on exit."""
 	def __init__(self):
+		"""Start with nothing saved."""
 		self.saved = {}
 
 	def __enter__(self):
+		"""Remove the provider environment variables, remembering their values."""
 		for name in _clean_env():
 			self.saved[name] = os.environ.pop(name, None)
 		return self
 
 	def __exit__(self, _type, _value, _traceback):
+		"""Restore the saved environment variables."""
 		for name, value in self.saved.items():
 			if value is not None:
 				os.environ[name] = value
 
 
 def test_generic_fallback_install_and_run_ids():
+	"""Check: generic fallback install and run ids."""
 	with tempfile.TemporaryDirectory() as tmp, clean_provider_env():
 		first = T._append_record(tmp, "kit_observation", "session-master/explicit record command", now=time.time(), run_id="run-one")
 		second = T._append_record(tmp, "kit_observation", "session-master/explicit record command", now=time.time() + 1, run_id="run-two")
@@ -92,18 +98,20 @@ def test_generic_fallback_install_and_run_ids():
 
 
 def test_shared_project_state_resolution():
+	"""Two project folders sharing one configured state folder resolve to the same telemetry store."""
 	with clean_provider_env():
 		os.environ["SESSION_MASTER_DIR"] = os.path.join(os.path.sep, "provider-local-state")
 		assert T._store_dir(ROOT) == os.path.join(ROOT, "session-master-kit", ".state", "host-telemetry")
 		with tempfile.TemporaryDirectory() as tmp:
 			kit = os.path.join(tmp, "session-master-kit")
 			os.makedirs(kit)
-			with open(os.path.join(kit, "session-master.json"), "w", encoding="utf-8") as f:
+			with open(os.path.join(kit, "session-master-config.json"), "w", encoding="utf-8") as f:
 				json.dump({"state_dir": "runtime/shared-state"}, f)
 			assert T._store_dir(tmp) == os.path.join(tmp, "runtime", "shared-state", "host-telemetry")
 
 
 def test_generic_fallback_for_all_supported_providers():
+	"""Check: generic fallback for all supported providers."""
 	with tempfile.TemporaryDirectory() as tmp, clean_provider_env():
 		for provider in T.P.PROVIDERS:
 			os.environ["SESSION_MASTER_PROVIDER"] = provider
@@ -118,6 +126,7 @@ def test_generic_fallback_for_all_supported_providers():
 
 
 def test_master_claim_age_and_last_seen_throttle():
+	"""Check: master claim age and last seen throttle."""
 	with tempfile.TemporaryDirectory() as tmp, clean_provider_env():
 		T._on_master_claim({"fence_token": 7, "pid": 1234}, tmp)
 		claim = T._records(tmp)[0]
@@ -134,6 +143,7 @@ def test_master_claim_age_and_last_seen_throttle():
 
 
 def test_retention_cap():
+	"""Check: retention cap."""
 	with tempfile.TemporaryDirectory() as tmp, clean_provider_env():
 		original = T.MAX_EVENTS
 		T.MAX_EVENTS = 3
@@ -148,6 +158,7 @@ def test_retention_cap():
 
 
 def test_provider_identity_resume_and_adapter_signal():
+	"""Check: provider identity resume and adapter signal."""
 	with tempfile.TemporaryDirectory() as tmp, clean_provider_env():
 		os.environ["SESSION_MASTER_PROVIDER"] = "cursor"
 		os.environ["CURSOR_SESSION_ID"] = "session-cursor-test"
@@ -155,10 +166,13 @@ def test_provider_identity_resume_and_adapter_signal():
 		assert resume["name"] == "session_resume" and resume["value"]["hook_source"] == "resume"
 
 		class FakeAdapter(T.TelemetryAdapter):
+			"""Telemetry adapter that reports a fixed host identity and a lifecycle signal."""
 			def host_identity(self):
+				"""Return a fixed host identity."""
 				return {"id": "host-opaque-value", "source": "fake host identity capability"}
 
 			def lifecycle_signal(self, event, _payload):
+				"""Return the lifecycle signal this adapter reports for EVENT."""
 				if event == "session_end":
 					return {"name": "session_suspend", "status": "observed", "source": "ignored"}
 				return None
@@ -184,6 +198,7 @@ def test_provider_identity_resume_and_adapter_signal():
 
 
 def test_unknown_termination_cause_and_missing_host():
+	"""Check: unknown termination cause and missing host."""
 	with tempfile.TemporaryDirectory() as tmp, clean_provider_env():
 		T._on_session_event("session_end", {"reason": "unrecognized host-specific text"}, tmp)
 		row = T._records(tmp)[0]
@@ -197,9 +212,12 @@ def test_unknown_termination_cause_and_missing_host():
 
 
 def test_adapter_unavailable_status_is_preserved():
+	"""Check: adapter unavailable status is preserved."""
 	with tempfile.TemporaryDirectory() as tmp, clean_provider_env():
 		class UnavailableAdapter(T.TelemetryAdapter):
+			"""Telemetry adapter whose lifecycle signal is unavailable."""
 			def lifecycle_signal(self, event, _payload):
+				"""Return the lifecycle signal this adapter reports for EVENT."""
 				if event == "session_end":
 					return {"name": "session_end", "status": "unavailable"}
 				return None
@@ -212,6 +230,7 @@ def test_adapter_unavailable_status_is_preserved():
 
 
 def test_readonly_events_and_scoped_history():
+	"""Check: readonly events and scoped history."""
 	with tempfile.TemporaryDirectory() as tmp, clean_provider_env():
 		os.environ.update(CODEX_SESSION_ID="private-root", CODEX_THREAD_ID="private-a", HOST_ID="private-host")
 		T._on_master_claim(MappingProxyType({"fence_token": 42}), tmp)
@@ -235,6 +254,7 @@ def test_readonly_events_and_scoped_history():
 
 
 def test_real_hook_dispatch_and_privacy():
+	"""Check: real hook dispatch and privacy."""
 	with tempfile.TemporaryDirectory() as tmp, clean_provider_env():
 		env = dict(os.environ, SMK_HOST_TELEMETRY_CACHE_DIR=tmp)
 		for cmd, event in (("session-hook", {"hook_event_name": "SessionStart", "source": "resume"}),
@@ -250,6 +270,7 @@ def test_real_hook_dispatch_and_privacy():
 
 
 def test_windows_long_uptime():
+	"""Check: windows long uptime."""
 	import ctypes
 	with mock.patch.object(T.platform, "system", return_value="Windows"), mock.patch.object(ctypes, "windll", create=True) as dll:
 		ticks = dll.kernel32.GetTickCount64
@@ -259,6 +280,7 @@ def test_windows_long_uptime():
 
 
 def test_opt_in_numeric_health_only():
+	"""Check: opt in numeric health only."""
 	with tempfile.TemporaryDirectory() as tmp, clean_provider_env(), mock.patch.object(T.os, "name", "posix"):
 		with mock.patch.object(T.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=" 1.2 4096\n")) as run:
 			assert T._health_sample(123) is None
@@ -277,6 +299,7 @@ def test_opt_in_numeric_health_only():
 
 
 def test_cli_registration_and_record_command():
+	"""Check: cli registration and record command."""
 	with tempfile.TemporaryDirectory() as tmp, clean_provider_env():
 		env = dict(os.environ)
 		env["SMK_HOST_TELEMETRY_CACHE_DIR"] = tmp

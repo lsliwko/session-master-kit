@@ -6,7 +6,7 @@ with open(..,'w')) into configured folders, unless the Bash command runs the pro
 backup, nothing open/running, verification, provenance...). OFF unless the flag file exists, so running agents are not cut off
 mid-job: switch on with `touch <flag>` when nobody is installing the old way.
 
-Config in session-master-kit/session-master.json (or the older .claude/session-master.json):
+Config in session-master-kit/session-master-config.json (or the older .claude/session-master-config.json):
   "gate_dirs": ["assets/images/", "data/boards/"]         (path fragments, relative to the project)
   "gate_install_command": "tools/install.py"              (the only command allowed to write there)
   "gate_flag": "<state dir>/install-gate.on"              (default; state dir = config "state_dir" or ~/.cache/claude-master/<project>;
@@ -23,13 +23,13 @@ P = importlib.util.module_from_spec(_pspec)
 _pspec.loader.exec_module(P)
 sys.dont_write_bytecode = _prev_bc
 
-# 10.0.0: installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
-PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (P.env_project_dir() or os.getcwd())
+# Installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
+PROJECT = P.project_dir(KIT_DIR)
 CONFIG = P.load_config(PROJECT, KIT_DIR)
-DIRS = [d for d in CONFIG.get("gate_dirs", []) if d]
-INSTALL = CONFIG.get("gate_install_command", "tools/install.py")
-_STATE = P.env_state_dir() or (os.path.join(PROJECT, os.path.expanduser(CONFIG["state_dir"])) if CONFIG.get("state_dir") else
-                               os.path.join("~/.cache/claude-master", os.path.basename(PROJECT.rstrip("/\\"))))
+_dirs = CONFIG.get("gate_dirs", [])
+DIRS = [str(d) for d in (_dirs if isinstance(_dirs, (list, tuple)) else []) if d]
+INSTALL = str(CONFIG.get("gate_install_command") or "tools/install.py")
+_STATE = P.state_dir(PROJECT, CONFIG)
 FLAG = os.path.expanduser(os.environ.get("WRITE_GATE_FLAG") or CONFIG.get("gate_flag") or os.path.join(_STATE, "install-gate.on"))
 WRITE_RE = re.compile(r"(^|[;&|\s])(cp|mv|rsync|tee|ln|install|dd)\s|>>?|open\([^)]*['\"][wa]")
 
@@ -48,6 +48,7 @@ tool = data.get("tool_name")
 inp = data.get("tool_input") or {}
 
 def hits(text):
+	"""Return the gated folders that TEXT (a path or a shell command) mentions."""
 	return [d for d in DIRS if d in (text or "")]
 
 blocked = []

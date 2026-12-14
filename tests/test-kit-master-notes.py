@@ -19,6 +19,7 @@ fails = 0
 
 
 def check(condition, label, out="", err=""):
+	"""Print a PASS or FAIL line for CONDITION and show OUT and ERR on failure."""
 	global fails
 	print(("PASS " if condition else "FAIL ") + label)
 	if not condition:
@@ -30,6 +31,7 @@ def check(condition, label, out="", err=""):
 
 
 def run(*args, env=None, data=None):
+	"""Run master.py ARGS in the project; return (exit code, stdout, stderr)."""
 	p = subprocess.run([sys.executable, "-I", str(PROJECT / "session-master-kit" / "master.py"), *args],
 	                   cwd=PROJECT, env=env or ENV, input=data, text=True, capture_output=True, timeout=45)
 	return p.returncode, p.stdout, p.stderr

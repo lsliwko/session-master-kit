@@ -2,11 +2,11 @@
 """Provider-neutral master session lock for supported AI coding assistants in one project (see INSTRUCTIONS.md of the session-master kit).
 
 Session identity uses available provider host/session metadata; never substitute a short-lived CLI or helper PID.
-Install (10.0.0): this folder is <project>/session-master-kit/ (master.py, tools, templates/, plugins/, session-master.json);
+Install (10.0.0): this folder is <project>/session-master-kit/ (master.py, tools, templates/, plugins/, session-master-config.json);
 `master.py install PROJECT` copies it there, `master.py migrate` moves an older tools/session-master/ (or a fork) into it.
 Project: the folder above <project>/session-master-kit/; other locations: $SESSION_MASTER_PROJECT_DIR and provider-specific compatibility aliases, else the nearest folder with .git/.claude.
 State dir: $SESSION_MASTER_DIR (provider-specific compatibility aliases are also accepted), else config "state_dir", else ~/.cache/claude-master/<project folder name>/ (legacy default; lock, inbox, procs registry).
-Project config (optional): session-master-kit/session-master.json (older location .claude/session-master.json is read too; the
+Project config (optional): session-master-kit/session-master-config.json (older location .claude/session-master-config.json is read too; the
 kit-folder file wins per key), see INSTRUCTIONS.md.
 
   python3 -I session-master-kit/master.py claim NAME   # this session becomes master (run at session start)
@@ -39,6 +39,8 @@ python3 -I session-master-kit/master.py q-show N | t-show N | q-history N | t-hi
 python3 -I session-master-kit/master.py t-add --title T [--source S] "TASK"   # tasks file (numbered T<n>, master-only)
 python3 -I session-master-kit/master.py t-list [--all] [--full] [--paused] | t-status N "doing: ..." | t-done N "RESULT" [--date D]
 python3 -I session-master-kit/master.py t-pause N [REASON] | t-resume N | t-pause --project NAME [REASON] | t-resume --project NAME   # PAUSED task state: stays open, skipped by the task loop
+python3 -I session-master-kit/master.py t-prerelease N [NOTE] | t-release [--project NAME] [NOTE]   # 10.10.0: DONE, PRE-RELEASE state (finished, waits for the release): stays open, skipped by the task loop; t-release closes them all
+python3 -I session-master-kit/master.py t-list|q-list|t-pause|t-resume ... --unassigned | t-project N[,N] NAME | q-project N[,N] NAME | t-project|q-project --unassigned NAME   # 10.10.0: entries without a project label
 python3 -I session-master-kit/master.py t-tokens N[,N] TOKENS [--seconds S] [--model M] [--agent A] [--kind K] [--note TEXT]   # 10.2.0: tokens + time
                                                # spent on a task (manual entry; split evenly over several tasks); t-list/t-history/ledger-stats/tokens show them
 python3 -I session-master-kit/master.py t-set N --category C | t-redo N --reason R [--note T] | t-spend N --usd X [--provider P] [--requests R] [--redos K]
@@ -46,11 +48,11 @@ python3 -I session-master-kit/master.py t-wait N start|end [--reason question|de
 python3 -I session-master-kit/master.py t-size N [--files F] [--plus P] [--minus M] [--assets A] | t-check N [--run R] [--passed P] [--failed F] [--recheck yes|no]
 python3 -I session-master-kit/master.py q-cost N [--tokens T] [--usd X] | q-rule N --doc PATH   # 10.2.0: ledger fields (views: "- Ledger:" line when present)
                                                # also: t-add --category C --batch ID; t-done --outcome O [--superseded-by N] [--duplicate-of N];
-                                               # t-reopen N --reason R; q-add --task N --agent JOB --session NAME --model ID --source S --category C --blocks N
+                                               # t-reopen N --reason R; q-add --task N[,N] --agent JOB --session NAME --model ID --source S --category C --blocks N
                                                # --batch ID; q-asked N --reason TEXT; q-answer N TEXT --type default-ok|option|free-text|superseded
 python3 -I session-master-kit/master.py report [--daily|--weekly|--monthly|--days D] [--by task|category|kind|model|kit|activity|tool|file|questions] [--metric tokens|time|usd] [--top N] [--md]
                                                # 10.2.0: what consumes tokens / time / spend; trend vs the previous D days; --md writes a file
-python3 -I session-master-kit/master.py brief JOB [--provider P] [--model M] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]]   # writes the filled agent-brief skeleton to tooling.briefs_dir/JOB.md
+python3 -I session-master-kit/master.py brief JOB [--provider P] [--model M] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]] [--register-only | --write FILE]   # 10.10.0: --register-only registers the job and prints one line (no template); --write FILE writes the skeleton to FILE (never overwrites). Default: writes the filled agent-brief skeleton to tooling.briefs_dir/JOB.md
 python3 -I session-master-kit/master.py brief-check JOB   # exit 1 while the brief file still has <placeholders>
                                                # from the brief template; 9.3.0: also registers the agent (agent-add) + load WARNING
 python3 -I session-master-kit/master.py keep-list [--names]   # 9.6.0: jobs no cleanup may delete (named in an OPEN question; status says NOT installed / ready to install / waiting)
@@ -71,13 +73,24 @@ python3 -I session-master-kit/master.py version     # kit version (VERSION file;
 python3 -I session-master-kit/master.py help [CMD]  # focused usage for one subcommand (avoids reading master.py)
 python3 -I session-master-kit/master.py plugin-api  # concise Plugin API cheat sheet (events, api.* methods, hooks)
 python3 -I session-master-kit/master.py stats [show|record|backfill|summary [--days N]|brief|agent-tokens AGENT]   # 9.1.0: token statistics of sessions + agents (session-stats.py); no args = record + 3-line summary; `claim` and `agent-done` run it automatically
+python3 -I session-master-kit/master.py push-record HASH | push-check [--limit N]   # 10.10.0: daily push counter (ledger events; config push_limit_per_day, default 3, 0 = off); push-check exits 1 when the next push would exceed the limit
 python3 -I session-master-kit/master.py context-tune [--json] [--dry-run] [--ledger FILE] [--apply-claude [--settings FILE]]   # 10.9.0: per-model
                                                # master context limits from the session statistics incl. the restart cost (formula:
                                                # context_tuning.py; opt-in "context_tuning" for the hooks); --apply-claude writes Claude
                                                # Code's per-model autoCompactWindow; `--history [N] [--model M]` prints the recompute trend
+python3 -I session-master-kit/master.py compact-ready [--json] [--transcript FILE]   # 10.10.0: READY / DEFERRED + reasons (running agents or processes,
+                                               # unread inbox, stale handover, git merge in progress, recent activity) for the hard-limit compaction
+python3 -I session-master-kit/master.py copy JOB [--source DIR] [--dest DIR] | copies   # 10.10.0: own local clone per agent (committed
+                                               # HEAD of the source; registry <state>/copies.json; config "copies": source, dir, test)
+python3 -I session-master-kit/master.py merge-copies JOB... [--target DIR] [--test CMD | --no-test] [--test-end] [--dry-run] [--force] [--keep-both] [--verbose]
+                                               # 10.10.0: each copy's changes -> git apply --3way into the target, in order, following
+                                               # renames; tests after each; stops at the first conflict/failure; rerun = resume; no commit
+python3 -I session-master-kit/master.py helper status [--json] | helper ask [--model M] [--timeout S] [--system TEXT] [--json] PROMPT|- | helper index [--docs] [--code] [--limit N]
+                                               # 10.10.0: optional local helper LLM (Ollama-compatible, "helper_llm", off by default):
+                                               # status + latencies, one chat answer, embedding cache for search reranking (helper_llm.py)
 python3 -I session-master-kit/master.py platform-check   # v9: self-test of the OS helpers (locks, process table, keep-awake); exit 0 = OK
 python3 -I session-master-kit/master.py plugins [--check]   # 9.10.0: loaded/failed/disabled plugins (session-master-kit/plugins/*.py); --check: exit 1 on any problem
-python3 -I <kit checkout>/session-master-kit/master.py install PROJECT [--dry-run]   # 10.0.0: install/upgrade into PROJECT/session-master-kit/ (keeps plugins/, briefs/, session-master.json)
+python3 -I <kit checkout>/session-master-kit/master.py install PROJECT [--dry-run] [--prune]   # 10.0.0: install/upgrade into PROJECT/session-master-kit/ (keeps plugins/, briefs/, session-master-config.json); files that left the kit are listed, --prune moves them to .state/
 python3 -I session-master-kit/master.py migrate [--from DIR] [--update-settings] [--dry-run]   # 10.0.0: move an older install (tools/session-master/ or
                                                # a forked folder) here: plugins, briefs, config; thin forwarders at the old paths
 Works on macOS, Linux and Windows (Python 3.8+, stdlib only); all OS differences are in the PLATFORM HELPERS section below.
@@ -106,7 +119,9 @@ def _include(name):
 	path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".py")
 	with open(path, encoding="utf-8") as f:
 		src = f.read()
+	doc = globals().get("__doc__")	# a part's own module docstring must not replace the help text
 	exec(compile(src, path, "exec"), globals())
+	globals()["__doc__"] = doc
 
 # ======================================================================================================================
 # PLATFORM HELPERS (v9): every difference between macOS, Linux and Windows lives in this section. Python 3 stdlib only.
@@ -134,11 +149,32 @@ def usage_text():
 
 # ==== short usage errors (9.8.0) ====
 def _has_int(v):
+	"""True when V parses as an integer."""
 	try:
 		int(v)
 		return True
 	except (TypeError, ValueError):
 		return False
+
+
+def _has_num(v):
+	"""True when V parses as a number (int or float)."""
+	try:
+		float(v)
+		return True
+	except (TypeError, ValueError):
+		return False
+
+
+def item_number(v):
+	"""Number of a question/task reference written `12`, `Q12` or `T12` (None when it is no such reference)."""
+	t = str(v).lstrip("QqTt")
+	return int(t) if t.isdigit() else None
+
+
+def _opt_value_missing(a, name, check):
+	"""True when option NAME is present in A without a value accepted by CHECK."""
+	return name in a and (a.index(name) + 1 >= len(a) or not check(a[a.index(name) + 1]))
 
 
 def _default_sender():
@@ -189,14 +225,27 @@ def _usage_missing(cmd, a):
 		return ("agent-done AGENT [--tokens N] [--model M] [--kind K] [--task N[,N]] [--seconds S | --duration-ms MS]", "AGENT") if not a else None
 	if cmd == "ack":
 		return ("ack N", "N (a number)") if len(a) != 1 or not _has_int(a[0]) else None
+	if cmd == "proc-wait":
+		bad = [x for x in a if not _has_int(x)]
+		return ("proc-wait [PID ...]", "PIDs must be numbers, got " + bad[0]) if bad else None
+	if cmd == "caffeine":
+		return ("caffeine [MINUTES|stop|status]", "MINUTES must be a number, got " + a[0]) if a and a[0] not in ("stop", "status") and not _has_num(a[0]) else None
+	if cmd == "after-demo" and _opt_value_missing(a, "--pid", _has_int):
+		return ('after-demo [--pid N] [--from NAME] "COMMAND"', "a numeric PID after --pid")
+	if cmd == "tokens" and _opt_value_missing(a, "--days", _has_num):
+		return ("tokens [--days D]", "a number after --days")
+	if cmd == "close-status" and a[:1] == ["--all"] and _opt_value_missing(a, "--min-hours", _has_num):
+		return ('close-status --all "REASON" [--min-hours H] [--dry]', "a number after --min-hours")
 	if cmd in ("q-asked", "q-answer", "t-status", "t-done"):
 		u = {"q-asked": "q-asked N", "q-answer": 'q-answer N "ANSWER" [--date YYYY-MM-DD]', "t-status": 't-status N "STATUS TEXT"',
 		     "t-done": 't-done N "RESULT" [--date YYYY-MM-DD]'}[cmd]
-		if not a or not _has_int(a[0]):
-			return (u, "N (a number)")
+		if not a or item_number(a[0]) is None:
+			return (u, "N (a number, e.g. 12 or %s12)" % cmd[0].upper())
 		return (u, "the text") if cmd != "q-asked" and len(a) < 2 else None
+	if cmd in ("t-show", "q-show"):
+		return (cmd + " N", "N (a number, e.g. 12 or %s12)" % cmd[0].upper()) if len(a) != 1 or item_number(a[0]) is None else None
 	if cmd in ("brief", "brief-check"):
-		return (cmd + " JOB" + (" [--provider P] [--model M] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2] [--task N[,N]]" if cmd == "brief" else ""), "JOB") \
+		return (cmd + " JOB" + (" [--provider P] [--model M] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2] [--task N[,N]] [--register-only | --write FILE]" if cmd == "brief" else ""), "JOB") \
 			if not a or a[0].startswith("-") else None
 	if cmd == "archive":
 		return ("archive JOB [JOB ...] | archive --orphaned-before DATE", "JOB") if not a else None
@@ -267,7 +316,7 @@ Registration methods on `api`:
   api.on_post_tool(func)                                    # PostToolUse (observe): func(tool, tool_input, data)
   api.on_claim(func) / api.on_status(func)                  # 1-line summary printed on claim / status / status-all
   api.brief_pitfalls(func)                                  # func(job, model, board) -> str | list[str] added to brief
-  api.config(default=None)                                  # plugin config block from session-master.json -> plugins.<name>
+  api.config(default=None)                                  # plugin config block from session-master-config.json -> plugins.<name>
   api.state_dir() / api.sqlite(filename="state.db")         # isolated state folder / sqlite3 connection
   api.project_dir / api.kit_dir / api.state_root            # paths
 
@@ -294,9 +343,8 @@ _SUBMOD_EXPORTS = {
 	'_trend': 'reporting',
 	'_utc_epoch': 'reporting',
 	'report': 'reporting',
-	'report_cmd': 'reporting',
 	'report_data': 'reporting',
-	'tokens_report': 'reporting',
+	'infer_category': 'reporting',
 	'ANSWER_TYPES': 'ledger',
 	'BATCH_SECONDS': 'ledger',
 	'KIND_ALIASES': 'ledger',
@@ -316,7 +364,6 @@ _SUBMOD_EXPORTS = {
 	'_USD': 'ledger',
 	'_YN': 'ledger',
 	'_bad_value': 'ledger',
-	'_epoch': 'ledger',
 	'_field_date': 'ledger',
 	'_git_diff_numstat': 'ledger',
 	'_insert_after_status': 'ledger',
@@ -331,54 +378,27 @@ _SUBMOD_EXPORTS = {
 	'_view_head': 'ledger',
 	'_views_file': 'ledger',
 	'answer_type': 'ledger',
-	'check_choice': 'ledger',
 	'fmt_dur': 'ledger',
 	'fmt_tokens': 'ledger',
-	'item_event': 'ledger',
-	'item_history': 'ledger',
-	'item_reopen': 'ledger',
 	'kind_category': 'ledger',
-	'ledger_append': 'ledger',
 	'ledger_events': 'ledger',
-	'ledger_field_cmd': 'ledger',
-	'ledger_hint': 'ledger',
-	'ledger_import': 'ledger',
-	'ledger_mode': 'ledger',
 	'ledger_path': 'ledger',
 	'ledger_replay': 'ledger',
-	'ledger_stats': 'ledger',
 	'master_only_write': 'ledger',
-	'parse_count': 'ledger',
-	'parse_seconds': 'ledger',
-	'parse_tasks': 'ledger',
-	'q_add': 'ledger',
-	'q_answer': 'ledger',
-	'q_asked': 'ledger',
 	'q_asked_dates': 'ledger',
 	'q_created_text': 'ledger',
 	'q_facts': 'ledger',
 	'q_facts_text': 'ledger',
-	'q_field': 'ledger',
 	'q_find': 'ledger',
-	'q_list': 'ledger',
-	'q_load': 'ledger',
-	'q_num': 'ledger',
 	'q_path': 'ledger',
 	'q_provenance': 'ledger',
 	'q_save': 'ledger',
 	'q_title': 'ledger',
 	'q_unlabelled_default': 'ledger',
-	'resolve_model_id': 'ledger',
 	'span_text': 'ledger',
-	't_add': 'ledger',
-	't_done': 'ledger',
 	't_find': 'ledger',
-	't_list': 'ledger',
-	't_load': 'ledger',
-	't_num': 'ledger',
 	't_path': 'ledger',
 	't_save': 'ledger',
-	't_status': 'ledger',
 	'task_facts': 'ledger',
 	'task_facts_text': 'ledger',
 	'task_spans': 'ledger',
@@ -387,7 +407,6 @@ _SUBMOD_EXPORTS = {
 	'task_token_summary': 'ledger',
 	'merge_intervals': 'ledger',
 	'active_seconds': 'ledger',
-	'task_tokens_add': 'ledger',
 	'task_wait_seconds': 'ledger',
 	'tokens_note': 'ledger',
 	'ts_now': 'ledger',
@@ -401,22 +420,22 @@ _SUBMOD_EXPORTS = {
 	'_same_file': 'installer',
 	'_settings_files': 'installer',
 	'forwarder_text': 'installer',
-	'install_kit': 'installer',
 	'is_forwarder': 'installer',
 	'kit_payload': 'installer',
-	'migrate': 'installer',
-	'platform_check': 'installer',
 }
 
 
 class _SelfProxy:
+	"""Stand-in for the master module handed to lazily loaded submodules; reads and writes this module's globals."""
 	def __getattr__(self, name):
+		"""Look the name up in this module's globals, then in the lazy exports."""
 		g = globals()
 		if name in g:
 			return g[name]
 		return __getattr__(name)
 
 	def __setattr__(self, name, value):
+		"""Store the value as a global of the master module."""
 		globals()[name] = value
 
 
@@ -424,6 +443,7 @@ _SELF_PROXY = _SelfProxy()
 
 
 def _submod(name):
+	"""Load (once) and return the submodule NAME (reporting, ledger, installer, ...), bound to this module as M."""
 	mod = _SUBMODS.get(name)
 	if mod is None:
 		import importlib.util
@@ -441,48 +461,67 @@ def _submod(name):
 
 
 def __getattr__(name):
+	"""Resolve a lazily exported name from its submodule (PEP 562 module __getattr__)."""
 	mod_name = _SUBMOD_EXPORTS.get(name)
 	if mod_name is not None:
 		return getattr(_submod(mod_name), name)
 	raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-def _epoch(*a, **kw): return _submod('ledger')._epoch(*a, **kw)
-def check_choice(*a, **kw): return _submod('ledger').check_choice(*a, **kw)
-def install_kit(*a, **kw): return _submod('installer').install_kit(*a, **kw)
-def item_event(*a, **kw): return _submod('ledger').item_event(*a, **kw)
-def item_history(*a, **kw): return _submod('ledger').item_history(*a, **kw)
-def item_reopen(*a, **kw): return _submod('ledger').item_reopen(*a, **kw)
-def ledger_append(*a, **kw): return _submod('ledger').ledger_append(*a, **kw)
-def ledger_field_cmd(*a, **kw): return _submod('ledger').ledger_field_cmd(*a, **kw)
-def ledger_hint(*a, **kw): return _submod('ledger').ledger_hint(*a, **kw)
-def ledger_import(*a, **kw): return _submod('ledger').ledger_import(*a, **kw)
-def ledger_mode(*a, **kw): return _submod('ledger').ledger_mode(*a, **kw)
-def ledger_stats(*a, **kw): return _submod('ledger').ledger_stats(*a, **kw)
-def migrate(*a, **kw): return _submod('installer').migrate(*a, **kw)
-def parse_count(*a, **kw): return _submod('ledger').parse_count(*a, **kw)
-def parse_seconds(*a, **kw): return _submod('ledger').parse_seconds(*a, **kw)
-def parse_tasks(*a, **kw): return _submod('ledger').parse_tasks(*a, **kw)
-def platform_check(*a, **kw): return _submod('installer').platform_check(*a, **kw)
-def q_add(*a, **kw): return _submod('ledger').q_add(*a, **kw)
-def q_answer(*a, **kw): return _submod('ledger').q_answer(*a, **kw)
-def q_asked(*a, **kw): return _submod('ledger').q_asked(*a, **kw)
-def q_field(*a, **kw): return _submod('ledger').q_field(*a, **kw)
-def q_list(*a, **kw): return _submod('ledger').q_list(*a, **kw)
-def q_load(*a, **kw): return _submod('ledger').q_load(*a, **kw)
-def q_num(*a, **kw): return _submod('ledger').q_num(*a, **kw)
-def report_cmd(*a, **kw): return _submod('reporting').report_cmd(*a, **kw)
-def resolve_model_id(*a, **kw): return _submod('ledger').resolve_model_id(*a, **kw)
-def t_add(*a, **kw): return _submod('ledger').t_add(*a, **kw)
-def t_done(*a, **kw): return _submod('ledger').t_done(*a, **kw)
-def t_list(*a, **kw): return _submod('ledger').t_list(*a, **kw)
-def t_load(*a, **kw): return _submod('ledger').t_load(*a, **kw)
-def t_num(*a, **kw): return _submod('ledger').t_num(*a, **kw)
-def t_status(*a, **kw): return _submod('ledger').t_status(*a, **kw)
-def task_tokens_add(*a, **kw): return _submod('ledger').task_tokens_add(*a, **kw)
-def tokens_report(*a, **kw): return _submod('reporting').tokens_report(*a, **kw)
+# Lazy forwarders: each call loads the submodule on first use and calls the function of the same name there.
+_LAZY_FUNCS = {
+	'_epoch': 'ledger',
+	'check_choice': 'ledger',
+	'install_kit': 'installer',
+	'item_event': 'ledger',
+	'item_history': 'ledger',
+	'item_reopen': 'ledger',
+	'ledger_append': 'ledger',
+	'ledger_field_cmd': 'ledger',
+	'ledger_hint': 'ledger',
+	'ledger_import': 'ledger',
+	'ledger_mode': 'ledger',
+	'ledger_stats': 'ledger',
+	'migrate': 'installer',
+	'parse_count': 'ledger',
+	'parse_seconds': 'ledger',
+	'parse_tasks': 'ledger',
+	'platform_check': 'installer',
+	'q_add': 'ledger',
+	'q_answer': 'ledger',
+	'q_asked': 'ledger',
+	'q_field': 'ledger',
+	'q_list': 'ledger',
+	'q_load': 'ledger',
+	'q_num': 'ledger',
+	'report_cmd': 'reporting',
+	'resolve_model_id': 'ledger',
+	't_add': 'ledger',
+	't_done': 'ledger',
+	't_list': 'ledger',
+	't_load': 'ledger',
+	't_num': 'ledger',
+	't_status': 'ledger',
+	'task_tokens_add': 'ledger',
+	'tokens_report': 'reporting',
+}
+
+
+def _lazy_forwarder(mod_name, name):
+	"""Return a function that forwards to `name` in the lazily loaded submodule `mod_name`."""
+	def forward(*a, **kw):
+		"""Call the function in the submodule (loaded on first use) with the same arguments."""
+		return getattr(_submod(mod_name), name)(*a, **kw)
+	forward.__name__ = name
+	forward.__doc__ = "Forward to %s.%s (loaded on first use)." % (mod_name, name)
+	return forward
+
+
+for _n, _m in _LAZY_FUNCS.items():
+	globals()[_n] = _lazy_forwarder(_m, _n)
 # ==== end lazy-loaded submodules ====
 
 def main():
+	"""Dispatch the command line: hooks, plugin commands, then built-in commands; exit with the command's status."""
 	args = sys.argv[1:]
 	if not args:
 		sys.exit(usage_text())
@@ -494,12 +533,12 @@ def main():
 		sys.exit(help_command(args[1] if len(args) > 1 else None))
 	if cmd == "plugin-api":
 		sys.exit(plugin_api_cheatsheet())
-	if cmd == "install":	# 10.0.0: install PROJECT [--dry-run]
-		rest = [a for a in args[1:] if a != "--dry-run"]
+	if cmd == "install":	# 10.0.0: install PROJECT [--dry-run] [--prune]
+		rest = [a for a in args[1:] if a not in ("--dry-run", "--prune")]
 		if len(rest) != 1 or rest[0].startswith("-"):
-			sys.stderr.write("usage: master.py install PROJECT [--dry-run]\n  missing or wrong: PROJECT (the project folder)\n")
+			sys.stderr.write("usage: master.py install PROJECT [--dry-run] [--prune]\n  missing or wrong: PROJECT (the project folder)\n")
 			sys.exit(2)
-		sys.exit(install_kit(rest[0], dry="--dry-run" in args))
+		sys.exit(install_kit(rest[0], dry="--dry-run" in args, prune="--prune" in args))
 	if cmd == "migrate":	# 10.0.0: migrate [--from DIR] [--update-settings] [--dry-run]
 		rest = [a for a in args[1:] if a not in ("--dry-run", "--update-settings")]
 		src = None
@@ -524,6 +563,10 @@ def main():
 	if cmd not in ("hook", "agent-hook", "stop-hook"):
 		plugin_report()	# 9.10.0: one line per failed/skipped plugin (stderr)
 	if plugin_command(cmd, args[1:]):
+		return
+	notice = known_plugin_command_notice(cmd)
+	if notice:
+		print(notice)
 		return
 	usage_gate(cmd, args[1:])
 	if tooling_main(cmd, args[1:]):

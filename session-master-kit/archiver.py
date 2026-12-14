@@ -53,6 +53,7 @@ def _parse_jsonl_bytes(raw):
 
 
 def _month_of(ts_str, fallback_ep=None):
+	"""Return the YYYY-MM of a timestamp string, or of the fallback epoch (now when absent)."""
 	m = re.match(r"(\d{4}-\d{2})", str(ts_str or "").strip())
 	if m:
 		return m.group(1)
@@ -198,12 +199,13 @@ def _archive_ledger_locked(cutoff_ep, dry_run=False):
 	now_iso = L.ts_now()
 	for k in ("q", "t"):
 		if max_id[k] > 0:
-			watermarks.append({"ts": now_iso, "event": "watermark", "kind": k, "max_id": max_id[k]})
+			watermarks.append({"ts": now_iso, "event": "watermark", "kind": k, "id": max_id[k], "max_id": max_id[k]})
 	final_rows = watermarks + kept
 
 	files = []
 	if not dry_run:
 		def _commit():
+			"""Write the archive rows, then replace the ledger with the kept rows and refresh the views (runs under the ledger lock)."""
 			arch_dir = os.path.join(os.path.dirname(lp) or M.REPO, "archive")
 			written = _append_jsonl_groups(arch_dir, "ledger", grouped)
 			_atomic_write_lines(lp, final_rows)
@@ -292,6 +294,7 @@ def _archive_stats(cutoff_ep, dry_run=False):
 
 
 def _archive_procs(cutoff_ep, dry_run=False):
+	"""Move finished/archived registry entries older than CUTOFF_EP into monthly archive files; returns counts and written files."""
 	procs = M.read_procs()
 	if not procs:
 		return {"archived": 0, "kept": 0, "files": []}
@@ -410,6 +413,7 @@ def archive_state(older_than_days=30, targets=None, dry_run=False):
 
 
 def cli(raw_args):
+	"""Run `master.py archive-state [--older-than DAYS] [--dry-run] [--only ...]`."""
 	args = list(raw_args)
 	dry_run = "--dry-run" in args
 	args = [a for a in args if a != "--dry-run"]

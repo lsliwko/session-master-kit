@@ -1,4 +1,6 @@
 """SQLite, activity and token metrics for the local dashboard."""
+import calendar
+import datetime
 import json
 import os
 import re
@@ -15,13 +17,16 @@ def bind(master):
 
 _SQLITE_INSPECT_CACHE = {}
 _SQLITE_PROBE_HISTORY = {}
+_SQLITE_RECOUNT_S = 120.0
 
 
 def _sqlite_metrics_path():
+	"""Path of the SQLite query-metrics JSONL in the state folder."""
 	return os.path.join(M.STATE, "sqlite-metrics.jsonl")
 
 
 def _percentile(vals, pct):
+	"""Nearest-rank percentile of a list of numbers; None for an empty list."""
 	if not vals:
 		return None
 	s = sorted(vals)
@@ -69,7 +74,7 @@ def _read_sqlite_metrics():
 		tool = rec["tool"]
 		index = row.get("index")
 		if ok and tool in ("doc-search", "code-search") and (result_count is not None or isinstance(index, dict)):
-			stats = rag_reads.setdefault(tool, {
+			stats = rag_reads.setdefault(tool + " via MCP" if row.get("via") == "mcp" else tool, {
 				"read_count": 0, "matched_reads": 0, "empty_reads": 0, "result_rows": 0, "ms": [],
 				"checks": 0, "reused": 0, "changed": 0, "removed": 0, "last_check": "", "last_refresh": "",
 			})
@@ -110,7 +115,7 @@ def _discover_sqlite_dbs():
 		if not root or not os.path.isdir(root):
 			continue
 		for dirpath, dirnames, filenames in os.walk(root):
-			dirnames[:] = sorted(d for d in dirnames if not d.startswith(".git"))
+			dirnames[:] = sorted(d for d in dirnames if not d.startswith(".git") and not (dirpath == root and d == "agents"))	# agent working copies are not live databases
 			for fn in sorted(filenames):
 				low = fn.lower()
 				if low.endswith(("-wal", "-shm", "-journal")):
@@ -160,7 +165,8 @@ def _inspect_sqlite_db(rel, full):
 		conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
 		probe_ms = round((time.perf_counter() - tp0) * 1000.0, 3)
 
-		if cached and cached.get("cache_key") == cache_key:
+		# Row counts are recomputed when the files changed, but at most every _SQLITE_RECOUNT_S seconds while a WAL keeps changing.
+		if cached and (cached.get("cache_key") == cache_key or time.time() - cached.get("at", 0.0) < _SQLITE_RECOUNT_S):
 			info = dict(cached["info"])
 		else:
 			objs = conn.execute(
@@ -218,7 +224,7 @@ def _inspect_sqlite_db(rel, full):
 				"total_rows": total_rows,
 				"error": "",
 			}
-			_SQLITE_INSPECT_CACHE[full] = {"cache_key": cache_key, "info": info}
+			_SQLITE_INSPECT_CACHE[full] = {"cache_key": cache_key, "info": info, "at": time.time()}
 	except Exception as exc:
 		info = {
 			"journal_mode": "unknown",
@@ -282,7 +288,9 @@ def _guard_savings():
 	seen = set()
 	totals = dict(reread=0, tip=0, context=0, priced=0, estimated=0, potential_tokens=0,
 	              potential_usd=0.0, tokens_saved=0, usd_saved=0.0)
-	for row in M._jsonl(os.path.join(M.STATE, "guard-savings.jsonl")):
+	ledger = os.path.join(M.STATE, "guard-savings.jsonl")
+	totals["ledger_present"] = os.path.isfile(ledger)
+	for row in M._jsonl(ledger):
 		guard, key = row.get("guard"), row.get("event_id")
 		if guard not in ("reread", "tip", "context") or (key and key in seen):
 			continue
@@ -313,11 +321,15 @@ def _collect_sqlite_stats():
 			"p95_command_ms": _percentile(row["ms"], 95),
 		}
 	dbs = []
+	shown_ms = []	# query timings of the listed databases only, so the totals match the rows
 	for rel, full in _discover_sqlite_dbs():
 		d = _inspect_sqlite_db(rel, full)
+		if "size_bytes" not in d:	# the file vanished between discovery and inspection
+			continue
 		m = metrics_by_db.get(rel) or metrics_by_db.get(os.path.basename(full))
 		if m and m["ms"]:
 			ms_list = m["ms"]
+			shown_ms.extend(ms_list)
 			last_rec = m["recent"][-1]
 			d["query_count"] = len(ms_list)
 			d["error_count"] = int(m["errors"])
@@ -372,11 +384,11 @@ def _collect_sqlite_stats():
 		"total_indexes": total_indexes,
 		"total_wasted_bytes": total_wasted,
 		"wasted_pct": wasted_pct,
-		"total_queries": len(all_ms),
+		"total_queries": len(shown_ms),
 		"total_errors": total_errors,
-		"avg_query_ms": round(sum(all_ms) / len(all_ms), 2) if all_ms else None,
-		"p95_query_ms": round(_percentile(all_ms, 95) or 0.0, 2) if all_ms else None,
-		"max_query_ms": round(max(all_ms), 2) if all_ms else None,
+		"avg_query_ms": round(sum(shown_ms) / len(shown_ms), 2) if shown_ms else None,
+		"p95_query_ms": round(_percentile(shown_ms, 95) or 0.0, 2) if shown_ms else None,
+		"max_query_ms": round(max(shown_ms), 2) if shown_ms else None,
 		"avg_probe_ms": round(sum(probe_vals) / len(probe_vals), 2) if probe_vals else None,
 		"rag_reads": rag_reads,
 		"recorded_metric_rows": metric_rows,
@@ -413,8 +425,9 @@ def _collect_window_breakdowns(stats_rows):
 			elif ev == "done":
 				done_ids.add(tid)
 				open_ids.discard(tid)
+		titles = {int(e["id"]): e.get("title", "") for e in evs if e.get("kind") == "t" and e.get("event") == "add" and str(e.get("id")).isdigit()}
 		for tid in open_ids | done_ids:
-			cat = (facts.get(tid) or {}).get("category") or "uncategorized"
+			cat = (facts.get(tid) or {}).get("category") or M.infer_category([], titles.get(tid, "")) or "uncategorized"
 			gc = group_counts.setdefault(cat, {"open": 0, "done": 0})
 			if tid in open_ids:
 				gc["open"] += 1
@@ -438,11 +451,18 @@ def _collect_window_breakdowns(stats_rows):
 			"weekly_usd": round(float(sec_week["category"]["usd"].get(g, 0.0)), 2),
 		})
 	by_task_group.sort(key=lambda r: (-r["weekly_tokens"], -r["daily_tokens"], -(r["open"] + r["done"]), r["group"]))
+	rest = {k: max(0, tot - sum(r[k] for r in by_task_group)) for k, tot in (
+		("daily_tokens", int(ov_day.get("fresh", 0))), ("weekly_tokens", int(ov_week.get("fresh", 0))))}
+	rest.update({k: round(max(0.0, tot - sum(r[k] for r in by_task_group)), 2) for k, tot in (
+		("daily_usd", float(ov_day.get("est_usd", 0.0))), ("weekly_usd", float(ov_week.get("est_usd", 0.0))))})
+	if any(rest.values()):	# usage not tied to a task: the rows add up to the window totals
+		by_task_group.append({"group": "unattributed", "open": 0, "done": 0, **rest})
 
 	# Agent split: combine sub-agent token-ledger.jsonl runs + session-stats.jsonl sessions/agents
 	agents_map = {}
 
 	def _agent_row(agent_key, model_name):
+		"""Return the accumulator row for one (agent label, model) pair, creating it on first use."""
 		key = (agent_key, model_name or "")
 		return agents_map.setdefault(key, {
 			"agent": agent_key,
@@ -453,11 +473,61 @@ def _collect_window_breakdowns(stats_rows):
 			"weekly_runs": 0,
 		})
 
-	for r in M._jsonl(M.LEDGER):
+	# Ledger rows written from a transcript carry its agent id; the matching session-stats row is the same run, so count it once.
+	claimed = set()
+	# Ledger rows whose run also has a session-stats agent row (same job id, or run time and token count close) are one run:
+	# the transcript-measured stats row supplies the tokens, the ledger row supplies the name.
+	def _stats_fresh(r):
+		"""Return the fresh (non-cached) token count of a session-stats row."""
+		return int(M._num(r.get("fresh"))) or int(M._num(r.get("input")) + M._num(r.get("cache_creation")) + M._num(r.get("output")))
+
+	def _job_ids(*texts):
+		"""Return the set of task-number tokens (``t<N>``) found in the given texts."""
+		return {m for t in texts for m in re.findall(r"\bt(\d+)\b", str(t).lower())}
+
+	ledger_rows = list(M._jsonl(M.LEDGER))
+	stats_cand = [r for r in stats_rows if str(r.get("kind") or "").startswith("agent") and r.get("model") != "<synthetic>"
+		and (M._utc_epoch(r.get("start")) or 0) >= week_lo and (M._utc_epoch(r.get("start")) or 0) < hi]
+	stats_label = {}	# id(stats row) -> ledger row naming it
+	ledger_matched = set()	# id(ledger row) counted through its stats row
+	for r in ledger_rows:
+		ts = M._epoch(r.get("time"))
+		if r.get("from_stats") or ts is None or ts < week_lo or ts >= hi:
+			continue
+		tok = int(M._num(r.get("tokens")))
+		ids = _job_ids(r.get("agent"), *(["t%s" % t for t in r.get("tasks") or []]))
+		best = None
+		for sr in stats_cand:
+			if id(sr) in stats_label:
+				continue
+			start = M._utc_epoch(sr.get("start"))
+			if not (start - 120 <= ts <= start + M._num(sr.get("duration_s")) + 86400):
+				continue
+			sids = _job_ids(str(sr.get("kind"))[6:])
+			if ids and sids:
+				if not ids & sids:
+					continue
+				dist = -1
+			else:
+				dist = abs(_stats_fresh(sr) - tok) / max(tok, 1)
+				if dist > 0.6:
+					continue
+			if best is None or dist < best[0]:
+				best = (dist, sr)
+		if best:
+			stats_label[id(best[1])] = r
+			ledger_matched.add(id(r))
+	for r in ledger_rows:
+		if r.get("from_stats"):
+			for key in (r.get("agent_id"), r.get("transcript")):
+				if key:
+					claimed.add(str(key))
 		ts = M._epoch(r.get("time"))
 		if ts is None or ts < week_lo or ts >= hi:
 			continue
-		name = r.get("kind") or r.get("agent") or "agent"
+		if id(r) in ledger_matched:
+			continue
+		name = r.get("kind") if r.get("kind") not in (None, "", "?") else (r.get("agent") or "agent")
 		model = r.get("model_id") or r.get("model") or ""
 		tok = int(M._num(r.get("tokens")))
 		row = _agent_row(name, model)
@@ -471,10 +541,28 @@ def _collect_window_breakdowns(stats_rows):
 		ts = M._utc_epoch(r.get("start"))
 		if ts is None or ts < week_lo or ts >= hi:
 			continue
+		lr = stats_label.get(id(r))
+		if lr is not None:
+			name = lr.get("kind") if lr.get("kind") not in (None, "", "?") else (lr.get("agent") or "agent")
+			row = _agent_row(name, lr.get("model_id") or lr.get("model") or r.get("model") or "")
+			fresh = _stats_fresh(r)
+			row["weekly_tokens"] += fresh
+			row["weekly_runs"] += 1
+			if ts >= day_lo:
+				row["daily_tokens"] += fresh
+				row["daily_runs"] += 1
+			continue
 		prov = r.get("provider") or "claude"
 		kind = r.get("kind") or "session"
-		label = f"{prov} ({kind})"
+		if claimed and str(kind).startswith("agent"):
+			stem = os.path.splitext(os.path.basename(str(r.get("file") or "")))[0]
+			if stem in claimed or stem.replace("agent-", "", 1) in claimed:
+				continue
 		model = r.get("model") or ""
+		if model == "<synthetic>":	# API error / interrupted turn: not a model request
+			continue
+		kind_short = re.sub(r":(?:opus|sonnet|haiku|claude-[\w.-]+)$", "", str(kind))
+		label = f"{prov} ({kind_short})"
 		fresh = int(M._num(r.get("fresh"))) or int(M._num(r.get("input")) + M._num(r.get("cache_creation")) + M._num(r.get("output")))
 		row = _agent_row(label, model)
 		row["weekly_tokens"] += fresh
@@ -483,7 +571,22 @@ def _collect_window_breakdowns(stats_rows):
 			row["daily_tokens"] += fresh
 			row["daily_runs"] += 1
 
-	by_agent = sorted(agents_map.values(), key=lambda r: (-r["weekly_tokens"], -r["daily_tokens"], r["agent"]))[:50]
+	# One model, one row: fold the short aliases (opus/sonnet/haiku) into the full model id seen for that family.
+	full_ids = {}
+	for r in agents_map.values():
+		fam = next((f for f in ("opus", "sonnet", "haiku") if f in r["model"]), None)
+		if fam and r["model"] != fam and (fam not in full_ids or r["weekly_tokens"] > full_ids[fam][1]):
+			full_ids[fam] = (r["model"], r["weekly_tokens"])
+	merged = {}
+	for r in agents_map.values():
+		model = full_ids[r["model"]][0] if r["model"] in full_ids else r["model"]
+		row = merged.setdefault((r["agent"], model), {**r, "model": model, "daily_tokens": 0, "weekly_tokens": 0, "daily_runs": 0, "weekly_runs": 0})
+		for k in ("daily_tokens", "weekly_tokens", "daily_runs", "weekly_runs"):
+			row[k] += r[k]
+	ranked = sorted(merged.values(), key=lambda r: (-r["weekly_tokens"], -r["daily_tokens"], r["agent"]))
+	by_agent = ranked[:50]
+	if len(ranked) > 50:	# the cut rows stay visible so the table adds up to the window totals
+		by_agent.append({"agent": f"other ({len(ranked) - 50} more)", "model": "", **{k: sum(r[k] for r in ranked[50:]) for k in ("daily_tokens", "weekly_tokens", "daily_runs", "weekly_runs")}})
 
 	return {
 		"windows": {
@@ -520,11 +623,33 @@ def _claude_usage_rows(path):
 		return _claude_usage_rows_locked(path)
 
 
+_PARSED_EVENTS_CACHE = {}
+
+
+def _parsed_events(path, fmt, parser):
+	"""Parsed transcript events of a non-Claude format, cached per path until its mtime or size changes."""
+	try:
+		st = os.stat(path)
+		key = (st.st_mtime_ns, st.st_size, fmt)
+	except OSError:
+		return parser(path)
+	with _USAGE_ROWS_LOCK:
+		hit = _PARSED_EVENTS_CACHE.get(path)
+	if hit and hit[0] == key:
+		return hit[1]
+	events = parser(path)
+	with _USAGE_ROWS_LOCK:
+		_PARSED_EVENTS_CACHE[path] = (key, events)
+	return events
+
+
 def _evict_usage_rows(current_paths):
 	"""10.8.1: drop cached transcripts that are no longer discovered (deleted/archived), so a long-running dashboard does not grow."""
 	with _USAGE_ROWS_LOCK:
 		for p in [p for p in _USAGE_ROWS_CACHE if p not in current_paths]:
 			_USAGE_ROWS_CACHE.pop(p, None)
+		for p in [p for p in _PARSED_EVENTS_CACHE if p not in current_paths]:
+			_PARSED_EVENTS_CACHE.pop(p, None)
 
 
 def _claude_usage_rows_locked(path):
@@ -564,10 +689,17 @@ def _claude_usage_rows_locked(path):
 
 
 def _iso_to_utc_epoch(s):
+	"""Parse an ISO-8601 timestamp (naive = UTC, `Z` or `+hh:mm` honoured) to a UTC epoch; None when unparseable."""
 	if not s:
 		return None
 	raw = str(s).strip()
-	import calendar
+	try:
+		dt = datetime.datetime.fromisoformat(raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw)
+		if dt.tzinfo is None:
+			return float(calendar.timegm(dt.timetuple()))
+		return dt.timestamp()
+	except ValueError:
+		pass
 	for fmt, n in (("%Y-%m-%dT%H:%M:%S", 19), ("%Y-%m-%d %H:%M:%S", 19), ("%Y-%m-%dT%H:%M", 16), ("%Y-%m-%d %H:%M", 16)):
 		if len(raw) >= n:
 			try:
@@ -584,6 +716,7 @@ def _activity_ranges(stats_rows, now=None):
 	totals = {"": {}}
 
 	def add(stamp, model, weights):
+		"""Add one cost-weight map to the all-model and per-model buckets of every range containing `stamp`."""
 		if not isinstance(weights, dict):
 			return
 		model = str(model or "?")
@@ -660,6 +793,7 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 	start_hour = end_hour - (hour_count - 1) * 3600
 
 	def _empty_buckets():
+		"""Return one zeroed bucket per hour of the window, keyed by hour start epoch."""
 		out = {}
 		for i in range(hour_count):
 			h = start_hour + i * 3600
@@ -679,6 +813,7 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 	by_prov = {"all": _empty_buckets(), "claude": _empty_buckets(), "gemini": _empty_buckets(), "gpt": _empty_buckets()}
 
 	def _add(prov, ts_epoch, inp, cc, out, cr, reqs=1):
+		"""Add one request's token counts to the hour bucket of `ts_epoch` for the provider and for "all"."""
 		if ts_epoch is None:
 			return
 		h = int(ts_epoch // 3600) * 3600
@@ -721,7 +856,10 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 						"gemini-cli": P.parse_gemini_cli_transcript,
 						"codex": P.parse_codex_transcript,
 					}[fmt]
-					events = parser(path, include_agents=True) if fmt == "codex" else parser(path)
+					if fmt == "codex":
+						events = _parsed_events(path, fmt, lambda pth: parser(pth, include_agents=True))
+					else:
+						events = _parsed_events(path, fmt, parser)
 					if fmt == "codex":
 						_codex_context(events, contexts, launches, bindings, s.get("sid", ""))
 					for ev in events:

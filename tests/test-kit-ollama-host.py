@@ -37,6 +37,7 @@ class _Tags(http.server.BaseHTTPRequestHandler):
 
 	def log_message(self, *a):
 		"""Keep test output quiet."""
+		pass  # overrides the logging of BaseHTTPRequestHandler
 
 
 class OllamaHostTest(unittest.TestCase):

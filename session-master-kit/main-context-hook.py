@@ -11,12 +11,14 @@ Per-model limits (opt-in "context_tuning"): when `master.py context-tune` (or th
 context_tuning.max_age_hours) computed a limit for the model of the transcript's last request, it replaces the configured one
 (context_tuning.py, formula there).
 Compaction (opt-in "auto_compact"): at the hard limit the session is told to rewrite the handover and ask the user for the provider's
-compaction command instead of a new session; after a compaction without a SessionStart(compact) hook the saved master state is
+compaction command instead of a new session, but only once the master is idle and ready (`master.py compact-ready`: no running
+agents or processes, no unread inbox, handover not stale, no merge in progress, no activity for idle_seconds; until then one
+`compaction deferred: <reasons>` line per prompt, nothing is blocked); after a compaction without a SessionStart(compact) hook the saved master state is
 added back on the next prompt.
 
-Config (optional) session-master-kit/session-master.json (or the older .claude/session-master.json):
+Config (optional) session-master-kit/session-master-config.json (or the older .claude/session-master-config.json):
   "main_context": {"soft": 200000, "hard": 300000, "banner": "TIME FOR NEW SESSION!", "enabled": true,
-                   "auto_compact": {"enabled": true, "claude_settings": PATH}},
+                   "auto_compact": {"enabled": true, "claude_settings": PATH, "require_idle": true, "idle_seconds": 30}},
   "context_tuning": {"enabled": true, "min_hard_limit": {"top": 200000, ...}, "window_days": 7, "change_threshold": 0.1, ...}
 Env: MAIN_CONTEXT_SOFT / MAIN_CONTEXT_HARD override, MAIN_CONTEXT_OFF=1 disables. Fails open: any error -> exit 0, no output.
 Manual: main-context-hook.py --check TRANSCRIPT  -> "context Nk soft/hard -> ok|SOFT|HARD" (exit 0 = under soft, 1 = soft, 2 = hard).
@@ -33,23 +35,24 @@ _tspec = importlib.util.spec_from_file_location("session_master_context_tuning",
 T = importlib.util.module_from_spec(_tspec)
 _tspec.loader.exec_module(T)
 sys.dont_write_bytecode = _prev_bc
+if not P._CONTEXT_TUNING_MODULE:
+	P._CONTEXT_TUNING_MODULE.append(T)	# providers.context_limits() reuses the module loaded here instead of executing it again
 
-# 10.0.0: installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
-PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (P.env_project_dir() or os.getcwd())
+# Installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
+PROJECT = P.project_dir(KIT_DIR)
 _FULL_CFG = P.load_config(PROJECT, KIT_DIR)
 CFG = _FULL_CFG.get("main_context")
 if not isinstance(CFG, dict):
 	CFG = {}
-STATE = P.env_state_dir() or (os.path.normpath(os.path.join(PROJECT, os.path.expanduser(_FULL_CFG["state_dir"])))
-                              if _FULL_CFG.get("state_dir") else
-                              os.path.expanduser("~/.cache/claude-master/" + os.path.basename(os.path.abspath(PROJECT))))
-SOFT = int(os.environ.get("MAIN_CONTEXT_SOFT") or CFG.get("soft", 200000))
-HARD = int(os.environ.get("MAIN_CONTEXT_HARD") or CFG.get("hard", 300000))
+STATE = P.state_dir(PROJECT, _FULL_CFG)
+# A bad configuration or environment value falls back to the default: the hook must not fail.
+SOFT = P.safe_int(os.environ.get("MAIN_CONTEXT_SOFT") or CFG.get("soft"), 200000)
+HARD = P.safe_int(os.environ.get("MAIN_CONTEXT_HARD") or CFG.get("hard"), 300000)
 BANNER = CFG.get("banner", "TIME FOR NEW SESSION!")
 IDLE_CFG = CFG.get("idle_cold_cache") if isinstance(CFG.get("idle_cold_cache"), dict) else {}
 IDLE_ENABLED = IDLE_CFG.get("enabled", True) is not False
-IDLE_MIN_CTX = int(IDLE_CFG.get("min_context", 120000))
-IDLE_MINUTES = float(IDLE_CFG.get("idle_minutes", 10))
+IDLE_MIN_CTX = P.safe_int(IDLE_CFG.get("min_context"), 120000)
+IDLE_MINUTES = P.safe_float(IDLE_CFG.get("idle_minutes"), 10.0)
 
 
 def last_context(path, nbytes=524288):
@@ -97,12 +100,39 @@ def compact_mode(prov):
 	return T.compact_command(prov)
 
 
-def hard_message(ctx, hard, banner, prov):
-	"""Return the line injected at or above the hard limit: compaction steps for providers that compact, else the hand-over banner."""
+def compact_deferral(path=None):
+	"""Return the reasons the master is not ready to compact yet (list of short phrases), or [] when it is READY.
+
+	Runs `master.py compact-ready --json --transcript PATH` with the `ready_timeout` of `main_context.auto_compact`; every error,
+	timeout or missing master.py counts as READY (the hook never blocks the compaction request on a failed check).
+	"""
+	import subprocess
+	cfg = T.compact_config(CFG)
+	master = os.path.join(KIT_DIR, "master.py")
+	if not cfg["require_idle"] or not os.path.isfile(master):
+		return []
+	cmd = [sys.executable, "-I", master, "compact-ready", "--json"] + (["--transcript", path] if path else [])
+	try:
+		r = subprocess.run(cmd, cwd=PROJECT, capture_output=True, text=True, timeout=float(cfg["ready_timeout"]))
+		doc = json.loads(r.stdout)
+		return [] if doc.get("ready", True) else [str(x) for x in doc.get("reasons") or []]
+	except Exception:
+		return []
+
+
+def hard_message(ctx, hard, banner, prov, path=None):
+	"""Return the line injected at or above the hard limit: compaction steps for providers that compact, else the hand-over banner.
+
+	While the master is not idle and ready (`compact_deferral`, PATH = transcript) the compaction line is replaced by a single
+	short `compaction deferred: <reasons>` note that asks for nothing.
+	"""
 	cmd = compact_mode(prov)
 	if not cmd:
 		return ("CONTEXT %dk >= %dk (main-context-hook): end EVERY output with the line `%s` and hand over now "
 		        "(nothing running, rules written down, handover rewritten)." % (ctx // 1000, hard // 1000, banner))
+	reasons = compact_deferral(path)
+	if reasons:
+		return "CONTEXT %dk >= %dk (main-context-hook): compaction deferred: %s." % (ctx // 1000, hard // 1000, "; ".join(reasons))
 	return ("CONTEXT %dk >= %dk (main-context-hook): COMPACT NOW. 1) Rewrite the handover first (state, running agents, next steps): "
 	        "it is what survives compaction. 2) Then ask the user for exactly one action, to type `%s`, and end EVERY output with the "
 	        "line `TIME TO COMPACT: type %s` until the context is small again. Master role, lock and running agents are re-checked and "
@@ -146,6 +176,24 @@ def reinject_after_compaction(sid, ctx):
 		return None
 
 
+def guard_notice(data, soft):
+	"""10.10.0: the CRITICAL pre-compaction line (precompact_guard.py) while the handover is stale over SOFT, else None; fails open."""
+	try:
+		spec = importlib.util.spec_from_file_location("session_master_precompact_guard", os.path.join(KIT_DIR, "precompact_guard.py"))
+		G = importlib.util.module_from_spec(spec)
+		_prev = sys.dont_write_bytecode
+		sys.dont_write_bytecode = True
+		try:
+			spec.loader.exec_module(G)
+		finally:
+			sys.dont_write_bytecode = _prev
+		handover = _FULL_CFG.get("handover_file") or "docs/handover.md"
+		reasons = G.stale_reasons(PROJECT, STATE, _FULL_CFG, handover, data, soft, last_context)
+		return G.critical_text(reasons, "prompt") if reasons else None
+	except Exception:
+		return None
+
+
 def idle_cold_cache_message(ctx, path=None, now=None):
 	"""Warn when resuming a large session after the prompt cache has expired (idle >= IDLE_MINUTES)."""
 	if not IDLE_ENABLED or not path or ctx < IDLE_MIN_CTX:
@@ -168,7 +216,7 @@ def message(ctx, path=None, now=None, model=None):
 	lvl = level_of(ctx, soft, hard)
 	parts = []
 	if lvl == 2:
-		parts.append(hard_message(ctx, hard, banner, provider_for(path)))
+		parts.append(hard_message(ctx, hard, banner, provider_for(path), path=path))
 	elif lvl == 1:
 		if compact_mode(provider_for(path)):
 			parts.append("CONTEXT %dk (soft %dk, hard %dk): keep the handover current; at %dk the session compacts."
@@ -195,6 +243,7 @@ def check(path):
 
 
 def _load_provider_quota():
+	"""Return the provider_quota module (loaded from the kit folder), or None when it cannot be loaded."""
 	pq_path = os.path.join(KIT_DIR, "provider_quota.py")
 	if not os.path.isfile(pq_path):
 		return None
@@ -361,14 +410,32 @@ def provider_policy_notice():
 	return "\n".join(notices) if notices else None
 
 
-def unread_inbox_notice():
-	"""Surface unread master-inbox.jsonl posts (e.g. dashboard-submitted tasks) on the master's next turn."""
+def _is_master_session(session_id):
+	"""False when the master lock names another session than SESSION_ID (only the master can acknowledge inbox posts); True when unknown."""
+	try:
+		with open(os.path.join(STATE, "master.json"), encoding="utf-8") as f:
+			lk = json.load(f)
+		owner = str(lk.get("session_id") or lk.get("thread_id") or "") if isinstance(lk, dict) else ""
+	except Exception:
+		return True
+	return not owner or not session_id or owner == str(session_id)
+
+
+def unread_inbox_notice(session_id=None):
+	"""Surface unread master-inbox.jsonl posts (e.g. dashboard-submitted tasks) on the master's next turn; nothing for other sessions."""
 	inbox_path = os.path.join(STATE, "master-inbox.jsonl")
-	if not os.path.isfile(inbox_path):
+	if not os.path.isfile(inbox_path) or not _is_master_session(session_id):
 		return None
+	posts = []
 	try:
 		with open(inbox_path, encoding="utf-8") as f:
-			posts = [json.loads(line) for line in f if line.strip()]
+			for line in f:
+				if not line.strip():
+					continue
+				try:
+					posts.append(json.loads(line))
+				except ValueError:
+					posts.append({})	# a corrupt line keeps its position so the read cursor stays aligned
 	except Exception:
 		return None
 	if not posts:
@@ -433,11 +500,9 @@ def _safe(fn):
 def main():
 	"""Hook entry point: at each user prompt inject the context-size banner, unread inbox notice, provider policy and search notices.
 
-	`--check TRANSCRIPT` runs the dry run instead. Sub-agents only receive the search notice. Disabled by MAIN_CONTEXT_OFF=1 or
-	the `enabled` setting.
+	Sub-agents only receive the search notice. Disabled by MAIN_CONTEXT_OFF=1 or the `enabled` setting. The `--check TRANSCRIPT`
+	dry run is handled before main() is called.
 	"""
-	if len(sys.argv) == 3 and sys.argv[1] == "--check":
-		sys.exit(check(sys.argv[2]))
 	if os.environ.get("MAIN_CONTEXT_OFF") == "1" or CFG.get("enabled") is False:
 		return
 	try:
@@ -464,10 +529,13 @@ def main():
 		retune_if_stale()	# per-model limits from the session statistics (cached; recomputed at most every max_age_hours)
 		ctx = last_context(tp)
 		msg = message(ctx, path=tp)	# 10.8.1: the context banner is computed first and always emitted
+		guard_msg = guard_notice(data, limits_for(tp)[0])
+		if guard_msg:
+			msg = "\n".join(x for x in (msg, guard_msg) if x)
 		state_msg = reinject_after_compaction(sid, ctx)
 		if state_msg:
 			msg = "\n".join(x for x in (state_msg, msg) if x)
-	inbox_msg = None if is_subagent else unread_inbox_notice()
+	inbox_msg = None if is_subagent else unread_inbox_notice(data.get("session_id"))
 	policy_msg = None if is_subagent else _time_boxed(provider_policy_notice, _policy_budget())
 	combined = "\n".join([x for x in ([msg, inbox_msg, policy_msg, rag_msg] + nudges) if x])
 	P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", combined or None)

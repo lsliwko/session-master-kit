@@ -11,7 +11,7 @@ Status:
   LEGACY    older than the ledger baseline, not tracked            -> `baseline` only
   EMPTY     nothing actionable and no question
 
-Config: session-master-kit/session-master.json (or the older .claude/session-master.json), key "feedback_ledger" (all optional):
+Config: session-master-kit/session-master-config.json (or the older .claude/session-master-config.json), key "feedback_ledger" (all optional):
   {"dir": ".claude/feedback", "glob": "*.json",
    "target_field": "target",              dotted JSON path of the item's target (what the feedback is about); default: file name up to the last "-"
    "saved_field": "saved",                dotted path of the save time ("YYYY-MM-DD HH:MM[:SS]", text compare)
@@ -40,25 +40,42 @@ Usage:
                                                    to 8 targets without a job); fails open on any error
 FILE = item file name (with or without .json) or full path.
 """
-import datetime, glob, json, os, shlex, subprocess, sys
+import datetime, glob, json, os, shlex, subprocess, sys, time
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 # 10.0.0: installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
 PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
-def _load_kit_config(project, kit_dir):
-	"""Return the merged kit configuration (JSON5 allowed; session-master-config.json first) via providers.py next to this script."""
+_PROVIDERS = []
+
+
+def _providers():
+	"""Return the providers.py module next to this script (loaded once), or None when it cannot be loaded."""
+	if _PROVIDERS:
+		return _PROVIDERS[0]
 	import importlib.util
 	prev = sys.dont_write_bytecode
 	sys.dont_write_bytecode = True
+	mod = None
 	try:
 		spec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers.py"))
 		mod = importlib.util.module_from_spec(spec)
 		spec.loader.exec_module(mod)
-		return mod.load_config(project, kit_dir)
 	except Exception:
-		return {}
+		mod = None
 	finally:
 		sys.dont_write_bytecode = prev
+	_PROVIDERS.append(mod)
+	return mod
+
+
+def _load_kit_config(project, kit_dir):
+	"""Return the merged kit configuration (JSON5 allowed; session-master-config.json first) via providers.py next to this script."""
+	mod = _providers()
+	try:
+		return mod.load_config(project, kit_dir) if mod else {}
+	except Exception:
+		return {}
+
 
 CFG = _load_kit_config(PROJECT, KIT_DIR).get("feedback_ledger") or {}
 if not isinstance(CFG, dict):
@@ -70,27 +87,62 @@ UNRESOLVED = ("OPEN", "FAIL", "QUESTION")
 SELF = os.path.abspath(__file__)
 
 
+_STATE = {"read_failed": False, "snapshot": None}	# read_failed: the ledger file exists but could not be read, so it must not be overwritten
+
+
 def now():
+	"""Return the current local time as "YYYY-MM-DD HH:MM"."""
 	return datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
 
 
 def load():
+	"""Return the ledger dict. A missing file gives {}. A corrupt file is moved to `ledger.json.corrupt-<time>`; an unreadable one is left untouched and save() then refuses to write."""
 	try:
 		with open(LEDGER, encoding="utf-8") as f:
-			return json.load(f)
-	except (OSError, ValueError):
-		return {}
+			led = json.load(f)
+		if not isinstance(led, dict):
+			raise ValueError("not a JSON object")
+	except FileNotFoundError:
+		led = {}
+	except ValueError:
+		try:
+			os.replace(LEDGER, "%s.corrupt-%s" % (LEDGER, time.strftime("%Y%m%d-%H%M%S")))
+			sys.stderr.write("feedback-ledger: ledger.json was corrupt; kept as ledger.json.corrupt-*; starting empty\n")
+		except OSError:
+			_STATE["read_failed"] = True
+		led = {}
+	except OSError as ex:
+		sys.stderr.write("feedback-ledger: cannot read %s (%s); not writing it\n" % (LEDGER, ex))
+		_STATE["read_failed"] = True
+		led = {}
+	_STATE["snapshot"] = json.dumps(led, indent=1, sort_keys=True)
+	return led
 
 
 def save(led):
-	os.makedirs(FDIR, exist_ok=True)
-	tmp = LEDGER + ".tmp"
-	with open(tmp, "w", encoding="utf-8") as f:
-		json.dump(led, f, indent=1, sort_keys=True)
-	os.replace(tmp, LEDGER)
+	"""Write the ledger atomically (unique temp name, retry on Windows sharing violations), only when it changed since load() and the file was readable."""
+	text = json.dumps(led, indent=1, sort_keys=True)
+	if _STATE["read_failed"] or text == _STATE["snapshot"]:
+		return
+	mod = _providers()
+	if mod:
+		mod.write_atomic(LEDGER, text)
+	else:
+		os.makedirs(FDIR, exist_ok=True)
+		tmp = "%s.tmp.%d" % (LEDGER, os.getpid())
+		with open(tmp, "w", encoding="utf-8") as f:
+			f.write(text)
+		os.replace(tmp, LEDGER)
+	_STATE["snapshot"] = text
+
+
+def _quote(text):
+	"""Quote TEXT as one shell argument for the platform shell (POSIX quoting; cmd.exe quoting on Windows)."""
+	return subprocess.list2cmdline([text]) if os.name == "nt" else shlex.quote(text)
 
 
 def dig(d, path, default=""):
+	"""Return the value at the dotted PATH inside the nested dict D, or DEFAULT when any step is missing."""
 	for k in str(path).split("."):
 		if not isinstance(d, dict) or k not in d:
 			return default
@@ -99,6 +151,7 @@ def dig(d, path, default=""):
 
 
 def count_of(d, fields):
+	"""Return the sum over FIELDS of D: list/dict lengths and plain numbers count, everything else is 0."""
 	n = 0
 	for f in fields:
 		v = dig(d, f, 0)
@@ -107,6 +160,7 @@ def count_of(d, fields):
 
 
 def scan(led):
+	"""Add every new item file of the feedback folder to the ledger LED (status OPEN, QUESTION or EMPTY); return the added file names."""
 	added = []
 	act = CFG.get("actionable_fields", ["issues"])
 	que = CFG.get("question_fields", ["questions"])
@@ -132,6 +186,7 @@ def scan(led):
 
 
 def key(led, ref):
+	"""Return the ledger key (file name with .json) for REF, or exit when the ledger has no such item."""
 	f = os.path.basename(ref)
 	if not f.endswith(".json"):
 		f += ".json"
@@ -141,6 +196,7 @@ def key(led, ref):
 
 
 def template_for(target):
+	"""Return the configured verify command template for TARGET (a plain string, or the dict entry for the target or `*`), or None."""
 	v = CFG.get("verify")
 	if isinstance(v, dict):
 		return v.get(target) or v.get("*")
@@ -148,6 +204,7 @@ def template_for(target):
 
 
 def verify(led, targets):
+	"""Run the verify command per target on all its open items, mark each item PASS or FAIL and return 1 when any check failed."""
 	rc_all = 0
 	for t in targets:
 		files = sorted(f for f, e in led.items() if e["target"] == t and e["status"] in ("OPEN", "FAIL", "PASS"))
@@ -160,8 +217,8 @@ def verify(led, targets):
 			rc_all = 1
 			continue
 		tf = led[files[-1]].get("file") or t
-		cmd = tpl.replace("{target}", shlex.quote(t)).replace("{file}", shlex.quote(tf)) \
-		         .replace("{files}", " ".join(shlex.quote(os.path.join(FDIR, f)) for f in files))
+		cmd = tpl.replace("{target}", _quote(t)).replace("{file}", _quote(tf)) \
+		         .replace("{files}", " ".join(_quote(os.path.join(FDIR, f)) for f in files))
 		try:
 			r = subprocess.run(cmd, shell=True, capture_output=True, text=True, cwd=PROJECT, timeout=float(CFG.get("verify_timeout", 600)))
 		except Exception as ex:
@@ -187,10 +244,12 @@ def verify(led, targets):
 
 
 def unresolved(led):
+	"""Return the sorted (file, entry) pairs whose status is OPEN, FAIL or QUESTION."""
 	return sorted((f, e) for f, e in led.items() if e["status"] in UNRESOLVED)
 
 
 def report_lines(led):
+	"""Return one summary line per target that still has unresolved items (statuses, assigned jobs)."""
 	by = {}
 	for f, e in unresolved(led):
 		by.setdefault(e["target"], []).append(e)
@@ -203,6 +262,7 @@ def report_lines(led):
 
 
 def stop_hook():
+	"""Stop hook: block once per new unassigned item so it gets a fix job, otherwise print a one-line count of unresolved feedback."""
 	try:
 		data = json.load(sys.stdin)
 	except ValueError:
@@ -233,12 +293,14 @@ def stop_hook():
 
 
 def need(a, n, usage):
+	"""Exit with a usage message unless A holds at least N arguments."""
 	if len(a) < n:
 		sys.stderr.write("usage: feedback-ledger.py %s\n" % usage)
 		sys.exit(2)
 
 
 def main():
+	"""Run the command line (scan, baseline, verify, assign, waive, ack, installed, open, report, stop-hook); return the exit code."""
 	a = sys.argv[1:]
 	if not a or a[0] in ("-h", "--help"):
 		print(__doc__)

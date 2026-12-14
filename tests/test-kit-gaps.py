@@ -31,6 +31,7 @@ fails = 0
 
 
 def ok(cond, what):
+	"""Print a PASS or FAIL line for COND and count the failures."""
 	global fails
 	print(("PASS " if cond else "FAIL ") + what)
 	if not cond:
@@ -38,12 +39,14 @@ def ok(cond, what):
 
 
 def run(*args, env=None, split=False):
+	"""Run master.py ARGS; return (exit code, output) or (exit code, stdout, stderr) when SPLIT."""
 	r = subprocess.run([sys.executable, "-I", M] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or BASE, cwd=P, timeout=120)
 	o, e = r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 	return (r.returncode, o, e) if split else (r.returncode, o + e)
 
 
 def status_file(name, text, age_s=0):
+	"""Write the status file NAME with TEXT, AGE_S seconds old; return its path."""
 	p = os.path.join(SD, name + ".md")
 	with open(p, "w", encoding="utf-8") as f:
 		f.write(text)
@@ -54,6 +57,7 @@ def status_file(name, text, age_s=0):
 
 
 def procs():
+	"""Return the process registry (empty when missing)."""
 	try:
 		return json.load(open(os.path.join(ST, "procs.json"), encoding="utf-8"))
 	except Exception:
@@ -148,7 +152,7 @@ n_run = len([e for e in procs() if e.get("kind") == "agent" and not e.get("done"
 rc, out, err = run("agent-add", "--from", "me", "h5", "x", "--status", "docs/agent-status/h5.md", split=True)
 ok(rc == 0 and ("agents registered RUNNING (limit 4" in err) == (n_run >= 4), "agent-add warns when >= 4 agents are RUNNING (%d)" % n_run)
 if not os.environ.get("KIT_TEST_MASTER"):	# a project copy keeps its config in its own code
-	cfg = os.path.join(P, ".claude", "session-master.json")
+	cfg = os.path.join(P, ".claude", "session-master-config.json")
 	json.dump({"tooling": {"max_load": 30, "max_heavy_agents": 99}}, open(cfg, "w"))
 	rc, out, err = run("brief", "cfgjob", env=dict(BASE, MASTER_TEST_LOAD="18"), split=True)
 	ok("WARNING" not in err, "config max_load / max_heavy_agents raise the limits")

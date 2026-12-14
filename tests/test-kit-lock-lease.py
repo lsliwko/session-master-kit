@@ -13,6 +13,7 @@ WIN = sys.platform.startswith("win")
 
 
 def py(code, *args, **kw):
+	"""Start a Python process that runs CODE after the lease helpers header."""
 	return subprocess.Popen([sys.executable, "-I", "-c", HEADER + code, *args], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kw)
 
 
@@ -26,6 +27,7 @@ class Lease(unittest.TestCase):
 	"""Lease locks under contention: no lost writes, dead holders reclaimed after the TTL, live or unknown holders kept."""
 
 	def path(self, name):
+		"""Return the lease file path for NAME."""
 		return os.path.join(TMP, name + ".lease")
 
 	def test_contention_no_lost_writes(self):
@@ -59,6 +61,7 @@ print(n)
 		self.assertFalse(os.path.exists(lease_path))
 
 	def test_ledger_writes_parallel(self):
+		"""Check: ledger writes parallel."""
 		proj = os.path.join(TMP, "ledgerproj")
 		os.makedirs(os.path.join(proj, ".claude"))
 		import shutil
@@ -107,6 +110,7 @@ print(n)
 		M.lease_release(lp, M.lease_acquire(lp, 1, "after", timeout=5))
 
 	def test_hung_but_alive_holder_kept(self):
+		"""Check: hung but alive holder kept."""
 		lp = self.path("hung")
 		p = py("M.lease_acquire(sys.argv[1],0.5,'hung');print('ready',flush=True);time.sleep(8)", lp)
 		self.assertEqual(p.stdout.readline().strip(), "ready")
@@ -138,12 +142,14 @@ print(n)
 		self.assertFalse(os.path.exists(lp))
 
 	def test_confirmed_death_rechecked_under_guard(self):
+		"""Check: confirmed death rechecked under guard."""
 		lp = self.path("recheck")
 		json.dump({"pid": 999999, "lstart": "gone", "heartbeat": 1, "ttl": 1, "token": "old", "holder": "dead"}, open(lp, "w"))
 		self.assertEqual(M.lease_state(lp), "stale")
 		real = M.lease_state
 		calls = []
 		def flaky(path, ttl=None, now=None):	# first check says stale; the holder heartbeats before the guarded recheck
+			"""Fake staleness check: first call reports stale, then the holder heartbeats."""
 			calls.append(1)
 			if len(calls) == 2:
 				json.dump({"pid": os.getpid(), "lstart": M.proc_start_time(os.getpid()), "heartbeat": time.time(), "ttl": 30, "token": "new", "holder": "revived"}, open(lp, "w"))
@@ -157,6 +163,7 @@ print(n)
 		self.assertEqual(json.load(open(lp))["holder"], "revived")
 
 	def test_backoff_bounded_and_jittered(self):
+		"""Check: backoff bounded and jittered."""
 		vals = [M._backoff(a, 0.02, 0.5) for a in range(40)]
 		self.assertTrue(all(0.01 <= v <= 0.5 for v in vals))
 		self.assertGreater(len({round(M._backoff(5), 6) for _ in range(20)}), 1)

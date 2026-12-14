@@ -11,6 +11,18 @@ KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPOSITORY_URL = "https://github.com/lsliwko/session-master-kit"
 
 
+def _savings_note(savings):
+	"""Return an HTML line explaining why the savings panel shows zeros, or "" when guard events exist."""
+	if savings.get("reread", 0) + savings.get("tip", 0) + savings.get("context", 0):
+		return ""
+	if not savings.get("ledger_present"):
+		return ("<p class='muted'>No savings recorded yet: guard-savings.jsonl does not exist in the state directory. "
+		        "It is written by the reread-guard-hook.py and context-cap-hook.py PostToolUse hooks; "
+		        "register them in the provider hook configuration to fill this panel.</p>")
+	return ("<p class='muted'>No savings recorded yet: guard-savings.jsonl has no reread, tip or context events. "
+	        "Verified savings stay 0 because the hooks advise after a tool call and cannot confirm a prevented read.</p>")
+
+
 def bind(master, progress, complexity_labels, max_instructions, read_settings):
 	"""Use the same project context for static exports and the local HTTP server."""
 	global M, TP, _COMPLEXITY_LABELS, _MAX_INSTRUCTIONS_LEN, _read_general_settings
@@ -36,7 +48,7 @@ def _render_improvement_notes(notes, e, interactive=False):
 		priority = str(note.get("priority") or "medium")
 		meta = " · ".join(str(x) for x in (note.get("note_id"), note.get("provider_label") or note.get("provider"), str(note.get("created_at") or "")) if x)
 		comments = "".join(
-			f"<div class='task-meta muted'>{e(c['ts'])}</div><div style='white-space:pre-wrap'>{e(c['text'])}</div>"
+			f"<div class='task-meta muted'>{e(c.get('ts') or '')}</div><div style='white-space:pre-wrap'>{e(c.get('text') or '')}</div>"
 			for c in note.get("comments", []))
 		button = (f"<button class='reset-btn' type='button' data-comment-note='{e(note['note_id'])}'>Comment</button>"
 		          if interactive else "")
@@ -54,8 +66,11 @@ def _render_improvement_notes(notes, e, interactive=False):
 _PROV_LABELS = {"all": "All providers", "claude": "Claude Code", "gemini": "Gemini", "gpt": "OpenAI / GPT"}
 
 
-def _render_token_chart_24h(buckets_by_prov, e, chart_id="chart", range_label="last 24 hours", include_provider_select=True):
-	"""Render a range-specific SVG stacked bar chart while retaining shared provider and series controls."""
+def _render_token_chart_24h(buckets_by_prov, e, chart_id="chart", range_label="last 24 hours", include_provider_select=True, tables=None):
+	"""Render a range-specific SVG stacked bar chart while retaining shared provider and series controls.
+
+	TABLES maps a provider key to (fresh table HTML, all table HTML) from _hour_table(); each table is placed below its chart inside the
+	same series container, so the provider, range and fresh/all toggles show and hide it together with the chart."""
 	if isinstance(buckets_by_prov, list):
 		buckets_by_prov = {"all": buckets_by_prov}
 	if not buckets_by_prov or not buckets_by_prov.get("all"):
@@ -67,6 +82,7 @@ def _render_token_chart_24h(buckets_by_prov, e, chart_id="chart", range_label="l
 			prov_keys.append(p)
 
 	def _build_svg(buckets, include_cache):
+		"""Build the SVG bar chart of hourly token buckets (with or without cache reads)."""
 		w, h = 720, 172
 		pad_l, pad_r, pad_t, pad_b = 46, 12, 12, 26
 		plot_w = w - pad_l - pad_r
@@ -144,10 +160,11 @@ def _render_token_chart_24h(buckets_by_prov, e, chart_id="chart", range_label="l
 		id_prefix = "smk-chart" if chart_id == "chart" else f"smk-chart-{e(chart_id)}"
 		fresh_id = f' id="{id_prefix}-fresh"' if p == "all" else ""
 		all_id = f' id="{id_prefix}-all"' if p == "all" else ""
+		tbl_fresh, tbl_all = (tables or {}).get(p) or ("", "")
 		views.append(
 			f"<div class='chart-prov-view' data-chart-prov='{e(p)}'{disp}>"
-			f"<div class='chart-mode-fresh'{fresh_id}>{_build_svg(buckets, False)}</div>"
-			f"<div class='chart-mode-all'{all_id} style='display:none'>{_build_svg(buckets, True)}</div>"
+			f"<div class='chart-mode-fresh'{fresh_id}>{_build_svg(buckets, False)}{tbl_fresh}</div>"
+			f"<div class='chart-mode-all'{all_id} style='display:none'>{_build_svg(buckets, True)}{tbl_all}</div>"
 			f"{legend}"
 			f"</div>"
 		)
@@ -187,10 +204,11 @@ def _render_token_chart_ranges(buckets_by_prov, e, chart_key, default_range, inc
 	views = []
 	for key, label, days in _TOKEN_CHART_RANGES:
 		rolled = {prov: _rollup_token_buckets(rows, days) for prov, rows in (buckets_by_prov or {}).items()}
+		tables = {prov: (_hour_table(rows, days, False, e), _hour_table(rows, days, True, e)) for prov, rows in (buckets_by_prov or {}).items()}
 		range_dom_id = "chart" if chart_key == "upper" and key == "24h" else chart_key + "-" + key
 		this_select, chart_html = _render_token_chart_24h(
 			rolled, e, chart_id=range_dom_id, range_label=label,
-			include_provider_select=include_provider_select and key == "24h",
+			include_provider_select=include_provider_select and key == "24h", tables=tables,
 		)
 		if this_select:
 			provider_select = this_select
@@ -199,7 +217,72 @@ def _render_token_chart_ranges(buckets_by_prov, e, chart_key, default_range, inc
 	return provider_select, select, "<div class='chart-range-group' data-chart-group='%s'>%s</div>" % (e(chart_key), "".join(views))
 
 
+def _hour_table(buckets, days, include_cache, e):
+	"""Return the tokens-per-hour table (HTML) below a token chart: one row per local day, columns 00..23 and a day total.
+
+	BUCKETS are the hourly buckets the chart is built from (dict with epoch, input, cache_creation, output, cache_read, requests);
+	the daily rollup is not used. A cell is the token count of that hour in the chart's series: input + cache creation + output, plus
+	cache read when INCLUDE_CACHE. DAYS = 1 gives one row "last 24 h" whose column is the local hour of day of each of the last 24
+	buckets (so it covers exactly the chart window); longer ranges give the newest DAYS local calendar days, newest first (the oldest
+	row is partial when the hourly data starts mid-day, hours not yet reached stay empty). Cells are heat-shaded in five steps relative
+	to the busiest cell of the table, and the title of a non-empty cell holds the hour, the request count and the token split.
+
+	Hour attribution: a request counts in the bucket of its own timestamp (the hour the request was made), not in the hour the session
+	started, so a session spanning midnight fills cells of both days. Where daylight saving repeats an hour its two buckets are added
+	into one cell; a skipped hour stays empty.
+	"""
+	rows = [b for b in (buckets or []) if b.get("epoch") is not None]
+	if not rows:
+		return ""
+	if days == 1:
+		groups = [("last 24 h", rows[-24:])]
+	else:
+		by_day = {}
+		for b in rows:
+			by_day.setdefault(time.strftime("%Y-%m-%d", time.localtime(b["epoch"])), []).append(b)
+		groups = [(time.strftime("%b %d", time.localtime(by_day[k][0]["epoch"])), by_day[k]) for k in sorted(by_day)[-int(days):][::-1]]
+
+	def split(b):
+		"""Return the token counts of one bucket."""
+		return [int(b.get(k) or 0) for k in ("input", "cache_creation", "output", "cache_read")]
+
+	table = []
+	biggest = 1
+	for label, group in groups:
+		cells = {}
+		for b in group:
+			t = time.localtime(b["epoch"])
+			cell = cells.setdefault(t.tm_hour, {"day": time.strftime("%Y-%m-%d", t), "split": [0, 0, 0, 0], "requests": 0})
+			cell["split"] = [x + y for x, y in zip(cell["split"], split(b))]
+			cell["requests"] += int(b.get("requests") or 0)
+		for cell in cells.values():
+			sp = cell["split"]
+			cell["value"] = sp[0] + sp[1] + sp[2] + (sp[3] if include_cache else 0)
+			biggest = max(biggest, cell["value"])
+		table.append((label, cells))
+	body = []
+	for label, cells in table:
+		tds = []
+		for hour in range(24):
+			cell = cells.get(hour)
+			if not cell or cell["value"] <= 0:
+				tds.append("<td></td>")
+				continue
+			sp = cell["split"]
+			tip = (f"{cell['day']} {hour:02d}:00 ({cell['requests']} reqs)\n"
+			       f"Input: {_fmt_k(sp[0])} · Cache create: {_fmt_k(sp[1])}\nOutput: {_fmt_k(sp[2])} · Cache read: {_fmt_k(sp[3])}")
+			level = max(1, min(5, -(-5 * cell["value"] // biggest)))
+			tds.append(f"<td class='heat-{level}' title='{e(tip)}'>{e(_fmt_k(cell['value']))}</td>")
+		total = sum(c["value"] for c in cells.values())
+		body.append(f"<tr><th scope='row'>{e(label)}</th>{''.join(tds)}<td class='hour-total'>{e(_fmt_k(total)) if total else ''}</td></tr>")
+	head = "".join(f"<th>{h:02d}</th>" for h in range(24))
+	kind = "all tokens" if include_cache else "fresh tokens"
+	return (f"<div class='hour-table-wrap'><table class='hour-table' aria-label='Tokens per hour, {kind}'>"
+	        f"<thead><tr><th>Day</th>{head}<th>Total</th></tr></thead><tbody>{''.join(body)}</tbody></table></div>")
+
+
 def _fmt_k(n):
+	"""Format a token count as `1.23M`, `45k` or a plain number."""
 	if n >= 1_000_000:
 		return f"{n / 1_000_000:.2f}M"
 	if n >= 1_000:
@@ -235,6 +318,7 @@ def _context_tuning_html(tuning, current_model=""):
 
 
 def _fmt_bytes(n):
+	"""Format a byte count with a binary unit (B, KB, MB, GB, TB)."""
 	n = float(n or 0)
 	if n < 1024:
 		return f"{int(n)} B"
@@ -246,6 +330,7 @@ def _fmt_bytes(n):
 
 
 def _fmt_ms(ms):
+	"""Format milliseconds with a precision that shrinks as the value grows; a dash for None."""
 	if ms is None:
 		return "—"
 	v = float(ms)
@@ -257,6 +342,7 @@ def _fmt_ms(ms):
 
 
 def _fmt_dur(sec):
+	"""Format a duration in seconds as a short text (`45s`, `3m`, `2h 5m`); a dash for None."""
 	if TP is not None:
 		return TP.format_duration(sec)
 	if sec is None:
@@ -274,6 +360,7 @@ def _recorded_session_timing(row):
 	start = row.get("start")
 	start = start.strip() if isinstance(start, str) else ""
 	def seconds(key):
+		"""Non-negative integer seconds of ROW[key], or None when missing or invalid."""
 		try:
 			value = int(row.get(key))
 			return value if value >= 0 else None
@@ -288,6 +375,7 @@ def _recorded_session_timing(row):
 
 
 def _active_time(row):
+	"""Active time of a session row with a marker when it is partial or estimated."""
 	suffix = {"partial": " (so far)", "estimate": " (est.)"}.get(row.get("active_basis"), "")
 	return _fmt_dur(row.get("active_s")) + suffix
 
@@ -304,10 +392,13 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False, res
 		tid = t.get("id", t.get("task_id", ""))
 		title = t.get("title") or ""
 		state = t.get("state") or "idle"
-		state_label = state.replace("_", " ").upper()
+		state_label = "DONE, PRE-RELEASE" if state == "prerelease" else state.replace("_", " ").upper()
 		imp = (t.get("importance") or "medium").lower()
 		imp_label = imp.upper()
-		pct = max(0, min(100, int(t.get("progress_pct") or 0)))
+		try:
+			pct = max(0, min(100, int(t.get("progress_pct") or 0)))
+		except (TypeError, ValueError):
+			pct = 0
 		est = t.get("est_seconds")
 		init_est = t.get("initial_est_seconds")
 		elapsed = t.get("elapsed_seconds") or 0
@@ -321,6 +412,8 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False, res
 
 		if overdue or state == "failed":
 			bar_cls = "danger"
+		elif state == "prerelease":
+			bar_cls = "ok"
 		elif state in ("blocked", "paused"):
 			bar_cls = "warn"
 		elif state in ("done", "review"):
@@ -340,6 +433,8 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False, res
 		meta_parts = [e(project or "Unassigned"), f"<b id='task-progress-label-{e(str(tid))}'>{pct_text}</b>{progress_meta}", f"Est {est_txt}"]
 		if state == "paused":
 			meta_parts.append("Paused")
+		elif state == "prerelease":
+			meta_parts.append("Done, pre-release")
 		elif state == "idle":
 			meta_parts.append("Not started")
 		elif state == "done":
@@ -372,7 +467,7 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False, res
 		model_pill_html = ""
 		contributing = [] if t.get("completed_by") else (t.get("models") or [])	# T84: master-recorded models are not the workers
 		if contributing:
-			model_pill_html = "".join(f"<span class='pill pill-model'>{e((m.get('provider') + ':' if m.get('provider') else '') + m.get('model', ''))}</span>" for m in contributing)
+			model_pill_html = "".join(f"<span class='pill pill-model'>{e((str(m.get('provider')) + ':' if m.get('provider') else '') + str(m.get('model') or ''))}</span>" for m in contributing)
 		if comp_model:
 			if not contributing:
 				m_label = f"{comp_model} +{named_m_cnt - 1}" if named_m_cnt > 1 else comp_model
@@ -448,7 +543,7 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False, res
 			pause_btn = (
 				f"<button type='button' class='item-prio-btn' data-resume-task='{e(str(tid))}' title='Resume task T{e(str(tid))}' "
 				f"aria-label='Resume task T{e(str(tid))}'>Resume</button>"
-				if state == "paused" else
+				if state in ("paused", "prerelease") else
 				f"<button type='button' class='item-prio-btn' data-pause-task='{e(str(tid))}' title='Pause task T{e(str(tid))}' "
 				f"aria-label='Pause task T{e(str(tid))}'>Pause</button>"
 			)
@@ -497,7 +592,10 @@ def _render_question_cards(questions_detail, fallback_open_questions, e, closabl
 			meta.append(project)
 		if default_txt:
 			meta.append(f"Default: {default_txt[:60]}")
-		meta_html = f"<div class='task-meta muted'>{' · '.join(e(x) for x in meta)}</div>" if meta else ""
+		chips = "".join(
+			f"<span class='clickable task-chip' role='button' tabindex='0' data-kind='task' data-id='{e(str(t))}' title='Open task T{e(str(t))}'>T{e(str(t))}</span>"
+			for t in (q.get("tasks") or []))
+		meta_html = (f"<div class='task-meta muted'>{' · '.join(e(x) for x in meta)}" + (f" {chips}" if chips else "") + "</div>") if (meta or chips) else ""
 		close_btn_html = (
 			f"<button type='button' class='item-close-btn' data-close-kind='question' data-close-id='{e(str(qid))}' "
 			f"title='Close question Q{e(str(qid))}' aria-label='Close question Q{e(str(qid))}'>Close</button>"
@@ -567,6 +665,8 @@ def _render_provider_model_availability(pc, e=html.escape):
 			continue
 		if md.get("available") is True:
 			m_spans.append(f"<span class='gs-model-tag'>{e(m_name)}</span>")
+	if m_spans and pc.get("model_discovery") == "known":
+		return " · ".join(m_spans) + " <span class='muted'>Known models, availability not verifiable (no live listing)</span>"
 	if m_spans:
 		return " · ".join(m_spans)
 	if pc.get("is_local") and pc.get("model_discovery") == "empty":
@@ -750,6 +850,8 @@ def render_html(snap, auto_refresh=True, server_id=None):
 			q_lbl = f"7d: {_fmt_k(u7)}" if u7 > 0 else "NO LIMIT SET"
 			quota_pill = f"<span class='pill pill-idle' title='{e(q.get('detail') or 'No quota signal')}'>{e(q_lbl)}</span>"
 			q_meta = [f"24h: {_fmt_k(u24)} (${usd24:.2f})", f"7d: {_fmt_k(u7)} (${usd7:.2f})"]
+			if q.get("source") in (None, "", "none", "local-stats"):
+				q_meta.append("No local quota source (plan limit unknown; usage from session ledgers)")
 			if q_rec:
 				q_meta.append(e(q_rec))
 		quota_btn = (
@@ -787,6 +889,12 @@ def render_html(snap, auto_refresh=True, server_id=None):
 			f"<div class='gs-quota-meter'><div class='meter'><div class='{bar_cls_q}' style='width:{bar_w}%'></div></div>"
 			f"<div class='gs-quota-meta muted'>{' · '.join(q_meta)}</div></div>"
 		)
+		st_row = next((x for x in (snap.get("provider_self_test") or {}).get("providers", []) if x.get("id") == pc.get("id")), None)
+		self_test_line = ""
+		if st_row:
+			st_txt = "OK" if st_row.get("status") == "OK" else "; ".join(
+				f"{g} missing, note {st_row.get('notes', {}).get(g, '?')}" for g in st_row.get("gaps", []))
+			self_test_line = f"<div class='gs-prov-models muted' data-self-test='{e(st_row.get('status') or '')}'>self-test: {e(st_txt)}</div>"
 		quality = pc.get("quality_summary") or {}
 		quality_line = ""
 		if quality.get("count"):
@@ -801,6 +909,7 @@ def render_html(snap, auto_refresh=True, server_id=None):
 			f"<span class='pill-group'>{master_pill}{avail_pill}{quota_pill}{tiers_btn}{rules_btn}{quota_btn}</span></span>"
 			f"<span class='gs-prov-models muted'>{models_html}</span>"
 			f"{quality_line}"
+			f"{self_test_line}"
 			f"{quota_bar_html}"
 			f"{rules_line}</label></div>"
 		)
@@ -853,7 +962,7 @@ def render_html(snap, auto_refresh=True, server_id=None):
 		if inbox_unread else ""
 	)
 	proc_rows = "".join(
-		f"<tr class='data-row' data-state='{e((p['state'] or '').upper())}'><td>{e(p['kind'])}</td><td>{e(p['name'])}</td><td>{e(p['state'])}</td><td>{e(p['what'][:80])}</td></tr>"
+		f"<tr class='data-row' data-state='{e((p['state'] or '').upper())}'><td>{e(p['kind'])}</td><td>{e(p['name'])}</td><td>{e(p['state'])}</td><td>{e(str(p.get('what') or '')[:80])}</td></tr>"
 		for p in snap["procs"]
 	) or "<tr><td colspan='4' class='muted'>No active processes or agents</td></tr>"
 	lock_rows = "".join(
@@ -881,6 +990,7 @@ def render_html(snap, auto_refresh=True, server_id=None):
 	savings = snap.get("guard_savings") or {}
 	potential = _fmt_k(savings["potential_tokens"]) if savings.get("estimated") else "—"
 	price = "$%.6f" % savings["potential_usd"] if savings.get("potential_usd") is not None else "—"
+	savings_note = _savings_note(savings)
 	sq_dbs = sq.get("dbs") or []
 	if sq.get("avg_query_ms") is not None:
 		sq_q_kpi = _fmt_ms(sq["avg_query_ms"])
@@ -926,7 +1036,8 @@ def render_html(snap, auto_refresh=True, server_id=None):
 		f"Freelist: <b>{_fmt_bytes(sq.get('total_wasted_bytes', 0))}</b> ({sq.get('wasted_pct', 0):.1f}%) · "
 		f"Avg probe: <b>{_fmt_ms(sq.get('avg_probe_ms'))}</b>{sq_err_html}</div>"
 	)
-	rag_tools = (("doc-search", "Docs RAG"), ("code-search", "Code RAG"))
+	rag_tools = (("doc-search", "Docs RAG (CLI)"), ("doc-search via MCP", "Docs RAG (MCP)"),
+	             ("code-search", "Code RAG (CLI)"), ("code-search via MCP", "Code RAG (MCP)"))
 	rag_rows = []
 	index_rows = []
 	for tool, label in rag_tools:
@@ -1025,6 +1136,7 @@ def render_html(snap, auto_refresh=True, server_id=None):
 		improvement_notes_html=improvement_notes_html,
 		proc_rows=proc_rows,
 		lock_rows=lock_rows,
+		savings_note=savings_note,
 		saved_tokens=_fmt_k(savings.get('tokens_saved', 0)),
 		saved_usd=format(savings.get('usd_saved', 0), '.2f'),
 		potential=potential,

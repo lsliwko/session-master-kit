@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -98,6 +99,7 @@ _ADDED_TASK_RE = re.compile(r"\badded T(\d+):", re.IGNORECASE)
 
 
 def normalize_importance(raw):
+	"""Return the canonical importance name for RAW (default: medium)."""
 	if raw is None:
 		return None
 	key = str(raw).strip().lower()
@@ -107,10 +109,12 @@ def normalize_importance(raw):
 
 
 def importance_rank(imp):
+	"""Return the sort rank of an importance name."""
 	return IMPORTANCE_RANKS.get((imp or "medium").lower(), 2)
 
 
 def normalize_state(raw):
+	"""Return the canonical task state for RAW."""
 	if raw is None:
 		return None
 	key = str(raw).strip().lower().replace(" ", "_")
@@ -156,6 +160,7 @@ def parse_duration(raw):
 
 
 def format_duration(seconds):
+	"""Format SECONDS as a short duration (e.g. 1h05m)."""
 	if seconds is None:
 		return "—"
 	neg = seconds < 0
@@ -178,12 +183,14 @@ def format_duration(seconds):
 
 
 def ascii_bar(pct, width=12):
+	"""Return a text progress bar of WIDTH characters for PCT percent."""
 	p = max(0, min(100, int(round(pct))))
 	filled = int(round(p * width / 100.0))
 	return "[" + ("#" * filled) + ("-" * (width - filled)) + "]"
 
 
 def _init_db(conn):
+	"""Create the tables of the progress database."""
 	conn.execute(
 		"""
 		CREATE TABLE IF NOT EXISTS task_progress (
@@ -239,6 +246,7 @@ def _init_db(conn):
 
 
 def _row_to_dict(cur, row):
+	"""Convert a database ROW to a dict."""
 	if row is None:
 		return None
 	cols = [d[0] for d in cur.description]
@@ -246,11 +254,13 @@ def _row_to_dict(cur, row):
 
 
 def _get_row(conn, task_id):
+	"""Return the progress row of TASK_ID, or None."""
 	cur = conn.execute("SELECT * FROM task_progress WHERE task_id = ?", (int(task_id),))
 	return _row_to_dict(cur, cur.fetchone())
 
 
 def _all_rows(conn):
+	"""Return every progress row ordered by task id."""
 	cur = conn.execute("SELECT * FROM task_progress ORDER BY task_id ASC")
 	cols = [d[0] for d in cur.description]
 	return [dict(zip(cols, r)) for r in cur.fetchall()]
@@ -362,6 +372,7 @@ def upsert_task_progress(
 	reopened=False,
 	now=None,
 ):
+	"""Insert or update the progress row of a task and return the new row."""
 	now = time.time() if now is None else float(now)
 	tid = int(task_id)
 	cur_row = _get_row(conn, tid)
@@ -498,39 +509,183 @@ def _status_final_line(project_dir, path):
 	return lines[-1] if lines and re.match(r"^STATUS: (DONE|FAILED|PARTIAL)\b", lines[-1]) else None
 
 
+def _num(val, default=None):
+	"""VAL as a finite float, else DEFAULT: a corrupt number in a state file never crashes the loop."""
+	if isinstance(val, bool):
+		return default
+	try:
+		out = float(val)
+	except (TypeError, ValueError):
+		return default
+	return out if out == out and abs(out) != float("inf") else default
+
+
+def _epoch_of(raw):
+	"""Epoch seconds of a registry time stamp (a number or local "%Y-%m-%d %H:%M:%S"), else None."""
+	if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+		return _num(raw)
+	try:
+		return time.mktime(time.strptime(str(raw), "%Y-%m-%d %H:%M:%S"))
+	except (ValueError, OverflowError):
+		return None
+
+
+def _read_json(path):
+	"""The JSON content of PATH, or None when it is missing, unreadable or corrupt."""
+	try:
+		with open(path, encoding="utf-8") as f:
+			return json.load(f)
+	except (OSError, ValueError, UnicodeDecodeError):
+		return None
+
+
+def _write_json(path, data):
+	"""Write DATA to PATH atomically (unique temp file, then rename; the rename is retried while another process holds the
+	file open, as Windows refuses it then); raises OSError when that fails."""
+	tmp = "%s.tmp.%d" % (path, os.getpid())
+	try:
+		with open(tmp, "w", encoding="utf-8") as f:
+			json.dump(data, f)
+		for attempt in range(10):
+			try:
+				os.replace(tmp, path)
+				break
+			except PermissionError:
+				if attempt == 9:
+					raise
+				time.sleep(0.05)
+	except BaseException:
+		try:
+			os.unlink(tmp)
+		except OSError:
+			pass
+		raise
+
+
+def _tasks_of(entry):
+	"""The task ids linked to a registry ENTRY; a missing or corrupt `tasks` field gives []."""
+	raw = entry.get("tasks") if isinstance(entry, dict) else None
+	return [t for t in raw if isinstance(t, int) and not isinstance(t, bool)] if isinstance(raw, list) else []
+
+
+def _agent_entries(procs_path):
+	"""All agent entries of the registry (procs.json, kind "agent"); an unreadable or corrupt registry gives []."""
+	data = _read_json(procs_path)
+	return [e for e in data if isinstance(e, dict) and e.get("kind") == "agent"] if isinstance(data, list) else []
+
+
+def _agent_final(entry, project_dir):
+	"""The final status line of a registered agent (registry field or its status file), else None."""
+	final = entry.get("final")
+	if final:
+		return str(final)
+	status = entry.get("status")
+	return _status_final_line(project_dir, status) if isinstance(status, str) else None
+
+
+def _agent_running(entry, project_dir):
+	"""True while a registry ENTRY still runs: not archived, done, ended or orphaned, and no final STATUS line."""
+	return not (entry.get("archived") or entry.get("done") or entry.get("ended") or entry.get("orphaned")
+	            or _agent_final(entry, project_dir))
+
+
+def _mark_orphans(agents, project_dir, alive_fn):
+	"""AGENTS with `orphaned: True` added to each unfinished entry whose owner session is gone (ALIVE_FN(entry) is False, as
+	master_state.proc_alive). Entries without a session pid, and checks that raise, count as alive."""
+	if not callable(alive_fn):
+		return agents
+	out = []
+	for e in agents:
+		if e.get("pid") is not None and _agent_running(e, project_dir):
+			try:
+				gone = not alive_fn(e)
+			except Exception:
+				gone = False
+			if gone:
+				e = dict(e, orphaned=True)
+		out.append(e)
+	return out
+
+
+def _orphan_lines(agents, running, titles):
+	"""Nudge lines for orphaned agents (session gone before a final STATUS) with a linked open task no running agent works on."""
+	busy = {t for e in running for t in _tasks_of(e)}
+	lines = []
+	for e in agents:
+		job = e.get("agent") or e.get("agent_id")
+		open_ids = [t for t in _tasks_of(e) if (titles.get(t) or {}).get("open") and t not in busy]
+		if e.get("orphaned") and not e.get("archived") and job and open_ids:
+			lines.append("agent %s orphaned (its session ended without a final STATUS); %s still open: read its status file, "
+			             "then agent-done it and restart or t-done the task" % (job, ", ".join("T%d" % t for t in open_ids)))
+	return lines
+
+
+def _agent_named(entry, name):
+	"""True when NAME is the job name or the agent id of a registry ENTRY."""
+	return bool(name) and name in (entry.get("agent"), entry.get("agent_id"))
+
+
+def _agent_activity(entry, project_dir):
+	"""Last sign of life of an agent: the newest of its status file mtime, its log file mtime and its registration time; None
+	when none is known."""
+	times = [_epoch_of(entry.get("added"))]
+	for key in ("status", "log"):
+		path = entry.get(key)
+		if isinstance(path, str) and path:
+			try:
+				times.append(os.path.getmtime(path if os.path.isabs(path) else os.path.join(project_dir, path)))
+			except (OSError, ValueError):
+				pass
+	times = [t for t in times if t is not None]
+	return max(times) if times else None
+
+
+def _run_starter(conn, tid):
+	"""The actor that started the current active run of task TID: the oldest entry of the newest unbroken run of active states in
+	its history. None when the history does not end in an active state."""
+	starter = None
+	for actor, state in conn.execute(
+		"SELECT actor, state FROM task_progress_history WHERE task_id = ? ORDER BY ts DESC, id DESC", (int(tid),)):
+		if state not in ACTIVE_STATES:
+			break
+		starter = actor
+	return starter
+
+
 def reconcile_owners(conn, procs_path, project_dir, titles=None, now=None):
-	"""T83: an in_progress task whose owner (updated_by) is a registered agent that is no longer running, with no other running linked
-	agent, goes back to idle ("AGENT finished (STATUS ...); task still open"). Never touches done tasks or master/user-set rows."""
+	"""T83: an in_progress task goes back to idle ("AGENT finished (STATUS ...); task still open") when no linked agent runs any more
+	(linked: the task is in the agent's `tasks`, or the agent wrote the row) and either the row's owner (updated_by) is one of
+	those finished agents, or a finished agent started the current in_progress run (task history) and the master only wrote
+	status texts since. Never touches done tasks or a run the master or the user started. -> the reverted task ids."""
 	rows = [r for r in _all_rows(conn) if r.get("state") == "in_progress"]
 	if not rows:
 		return []
-	try:
-		with open(procs_path) as f:
-			agents = [e for e in json.load(f) if e.get("kind") == "agent"]
-	except Exception:
+	agents = _agent_entries(procs_path)
+	if not agents:
 		return []
-	def final(e):
-		return e.get("final") or _status_final_line(project_dir, e.get("status"))
-	def running(e):
-		return not (e.get("done") or e.get("ended") or e.get("archived") or final(e))
 	changed = []
 	for r in rows:
 		tid, owner = r["task_id"], str(r.get("updated_by") or "")
 		meta = (titles or {}).get(tid)
 		if meta is not None and not meta["open"]:
 			continue
-		own = [e for e in agents if owner and owner in (e.get("agent"), e.get("agent_id"))]
-		if not own or any(running(e) for e in own):
+		own = [e for e in agents if _agent_named(e, owner)]
+		if not own:
+			starter = _run_starter(conn, tid)
+			own = [e for e in agents if _agent_named(e, starter)]
+			if not own:
+				continue
+			owner = starter
+		if any(_agent_running(e, project_dir) for e in own + [e for e in agents if tid in _tasks_of(e)]):
 			continue
-		if any(running(e) and tid in (e.get("tasks") or []) for e in agents):
-			continue
-		fin = next((final(e) for e in reversed(own) if final(e)), None) or "STATUS: DONE (agent-done)"
+		fin = next((_agent_final(e, project_dir) for e in reversed(own) if _agent_final(e, project_dir)), None) or "STATUS: DONE (agent-done)"
 		upsert_task_progress(conn, tid, state="idle", actor=owner, note=f"{owner} finished ({fin}); task still open", now=now)
 		changed.append(tid)
 	return changed
 
 
 def _pop_opt(args, flag, default=None):
+	"""Remove FLAG and its value from ARGS and return the value (or DEFAULT)."""
 	if flag in args:
 		i = args.index(flag)
 		if i + 1 >= len(args):
@@ -542,6 +697,7 @@ def _pop_opt(args, flag, default=None):
 
 
 def _parse_task_id(raw):
+	"""Return the task number of RAW such as `T12`."""
 	s = str(raw).strip().upper()
 	if s.startswith("T"):
 		s = s[1:]
@@ -550,15 +706,31 @@ def _parse_task_id(raw):
 	return int(s)
 
 
+def _tasks_md(project_dir):
+	"""The tasks view the kit writes: $MASTER_TASKS_FILE, else the `tooling.tasks_file` setting of the running master.py, else
+	docs/open-tasks.md under PROJECT_DIR (the same order as the kit's ledger)."""
+	env = os.environ.get("MASTER_TASKS_FILE")
+	if env:
+		return env
+	try:
+		main = sys.modules.get("__main__")
+		rel = (getattr(main, "TOOLING", None) or {}).get("tasks_file")
+		if isinstance(rel, str) and rel:
+			return os.path.join(getattr(main, "REPO", None) or project_dir, rel)
+	except Exception:
+		pass
+	return os.path.join(project_dir, "docs", "open-tasks.md")
+
+
 def _load_ledger_titles(project_dir):
-	"""Read task titles and open/done status from docs/open-tasks.md (read-only)."""
-	tasks_md = os.path.join(project_dir, "docs", "open-tasks.md")
+	"""Read task titles and open/done status from the tasks view (`_tasks_md`, read-only)."""
+	tasks_md = _tasks_md(project_dir)
 	out = {}
 	if not os.path.exists(tasks_md):
 		return out
 	section = "open"
 	cur_id = None
-	with open(tasks_md, encoding="utf-8") as f:
+	with open(tasks_md, encoding="utf-8", errors="replace") as f:
 		for line in f:
 			# Indented lines belong to the task description, even if they look like headings.
 			s = line.rstrip()
@@ -580,6 +752,7 @@ def _load_ledger_titles(project_dir):
 
 
 def _format_task_line(view, title=""):
+	"""Format one task VIEW as a status line."""
 	tid = view["task_id"]
 	st = view["state"].upper()
 	imp = (view.get("importance") or "medium").upper()
@@ -605,6 +778,7 @@ def _format_task_line(view, title=""):
 
 def _loop_owner(master):
 	# live_lock() can elect a replacement. This command must only observe.
+	"""Return the session that owns the loop (observing only, never electing)."""
 	lock = master.read_lock()
 	if not lock or not lock.get("lstart") or not lock.get("fence_token") or not lock.get("provider"):
 		return None
@@ -613,13 +787,36 @@ def _loop_owner(master):
 	return lock
 
 
+QUOTA_SNAPSHOT_PROVIDERS = ("gpt", "gemini")	# providers with a local quota snapshot file (see _loop_quota_snapshot)
+
+
 def _loop_quota(state, provider, config, settings, now):
-	"""Only accept fresh local snapshots. Never start a provider CLI or probe."""
+	"""True when the loop may push work for `provider`. A fresh local snapshot (cache file or quota override) decides when there
+	is one. Without one, a provider that has a snapshot source (QUOTA_SNAPSHOT_PROVIDERS) or `task_loop.require_quota: true`
+	(strict mode) gives False; otherwise (no snapshot source, or `require_quota: false`) only an active rate-limit marker in
+	the provider's local transcripts blocks. Never starts a provider CLI or a network probe."""
 	path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "provider_quota.py")
 	spec = importlib.util.spec_from_file_location("task_loop_quota", path)
 	pq = importlib.util.module_from_spec(spec)
 	spec.loader.exec_module(pq)
 	threshold = pq.resolve_thresholds(config, settings)["block_below_pct"]
+	snapshot = _loop_quota_snapshot(pq, state, provider, config, threshold, now)
+	if snapshot is not None:
+		return snapshot
+	raw = (config or {}).get("task_loop") if isinstance(config, dict) else None
+	require = raw.get("require_quota") if isinstance(raw, dict) else None
+	if require is True or (require is not False and provider in QUOTA_SNAPSHOT_PROVIDERS):
+		return False
+	try:
+		probe = pq._probe_claude_native(now=now) if provider == "claude" else pq._probe_recent_rate_limit_errors(provider, now=now)
+	except Exception:
+		return False
+	pct = probe.get("remaining_pct") if isinstance(probe, dict) else None
+	return pct is None or (type(pct) in (int, float) and threshold < pct)
+
+
+def _loop_quota_snapshot(pq, state, provider, config, threshold, now):
+	"""True/False from a fresh local quota snapshot (provider cache file or quota override), None when there is none."""
 	cache = {"gpt": ("codex-rate-limits-cache.json", "codex", 60),
 	         "gemini": ("agy-usage-cache.json", "agy", 120)}.get(provider)
 	try:
@@ -629,7 +826,7 @@ def _loop_quota(state, provider, config, settings, now):
 				data = json.load(f)
 			ttl = (config.get("provider_quotas") or {}).get(key + "_cache_ttl_seconds", default)
 			if data.get("error") or not 0 <= now - data["fetched_at"] < min(float(ttl), 300):
-				return False
+				return None
 			epochs = data.get("reset_epochs", [])
 			if provider == "gemini":
 				# Gemini can include resets already reflected in this snapshot.
@@ -637,90 +834,325 @@ def _loop_quota(state, provider, config, settings, now):
 					type(epoch) not in (int, float) or not 0 < epoch < float("inf")
 					or data["fetched_at"] < epoch <= now for epoch in epochs
 				):
-					return False
+					return None
 			elif any(epoch <= now for epoch in epochs):
-				return False
+				return None
 			pct = data["probe"]["remaining_pct"]
 		else:
 			data = pq.load_quota_overrides(state).get(provider, {})
 			if not 0 <= now - data["updated_epoch"] < 300 or (data.get("resets_epoch") and data["resets_epoch"] <= now):
-				return False
+				return None
 			pct = data["remaining_pct"]
 		return type(pct) in (int, float) and threshold < pct <= 100
 	except (OSError, ValueError, TypeError, KeyError, AttributeError):
-		return False
+		return None
 
 
-def _loop_tasks(titles, rows, now):
-	progress = {row["task_id"]: row for row in rows}
-	pending, stalled = [], []
+LOOP_DEFAULTS = {"max_parallel": 6, "stop_gap_seconds": 30, "inbox_gap_seconds": 120, "interval_seconds": 30, "stall_seconds": 300,
+                 "repeat_seconds": 1800}
+WARN_GAP_SECONDS = 1800	# a "task loop warning" / "task loop error" line repeats at most this often
+HEAL_GAP_SECONDS = 60	# the prompt hook restarts a missing or hung loop at most this often
+
+
+def _loop_settings(config):
+	"""The `task_loop.*` settings from the kit config dict: max_parallel, stop_gap_seconds, inbox_gap_seconds (first repeat of an
+	inbox post), repeat_seconds (repeat of an unchanged inbox post), interval_seconds and stall_seconds. A missing, non-numeric
+	or non-positive value falls back to its default (`LOOP_DEFAULTS`)."""
+	raw = (config or {}).get("task_loop") if isinstance(config, dict) else None
+	raw = raw if isinstance(raw, dict) else {}
+	out = {}
+	for key, default in LOOP_DEFAULTS.items():
+		val = raw.get(key)
+		ok = isinstance(val, (int, float)) and not isinstance(val, bool) and 0 < val < float("inf")
+		out[key] = (int(val) if key == "max_parallel" else val) if ok and (key != "max_parallel" or val >= 1) else default
+	return out
+
+
+def _agent_registry(procs_path, project_dir, agents=None):
+	"""-> (running, finished): registered agents (procs.json, kind "agent"; or the given AGENTS entries) that still run, and those
+	with a final STATUS line that are not archived. Unreadable registry -> ([], [])."""
+	agents = _agent_entries(procs_path) if agents is None else agents
+	running, finished = [], []
+	for e in agents:
+		if e.get("archived"):
+			continue
+		if _agent_final(e, project_dir):
+			finished.append(e)
+		elif not (e.get("done") or e.get("ended") or e.get("orphaned")):
+			running.append(e)
+	return running, finished
+
+
+def _rows_by_id(rows):
+	"""Progress rows keyed by task id (rows without an id are skipped)."""
+	return {row["task_id"]: row for row in rows or () if isinstance(row, dict) and row.get("task_id") is not None}
+
+
+def _finished_lines(finished, running, titles, rows):
+	"""Nudge lines for finished agents whose linked task is still open, idle or active, and has no running agent (so nobody works
+	on it; a blocked or terminal progress state gets no nudge)."""
+	progress = _rows_by_id(rows)
+	busy = {t for e in running for t in _tasks_of(e)}
+	lines = []
+	for e in finished:
+		job = e.get("agent") or e.get("agent_id")
+		open_ids = [t for t in _tasks_of(e) if (titles.get(t) or {}).get("open") and t not in busy
+		            and progress.get(t, {}).get("state", "idle") in ACTIVE_STATES | {"idle"}]
+		if job and open_ids:
+			lines.append("agent %s finished; %s still open: review its report, t-done or start the follow-up" % (
+				job, ", ".join("T%d" % t for t in open_ids)))
+	return lines
+
+
+def _linked_agents(tid, row, meta, agents):
+	"""Registry entries linked to task TID: the task is in their `tasks`, they wrote its progress ROW (updated_by), or their job
+	name (4+ characters) appears in the ledger status or the progress note."""
+	owner = str(row.get("updated_by") or "")
+	text = "%s\n%s" % ((meta or {}).get("ledger_status") or "", row.get("note") or "")
+	out = []
+	for e in agents:
+		job = e.get("agent")
+		if tid in _tasks_of(e) or _agent_named(e, owner) or (isinstance(job, str) and len(job) >= 4 and job in text):
+			out.append(e)
+	return out
+
+
+HELD_STATUS = ("blocked", "waiting", "hold", "on hold", "on_hold", "paused", "done", "closed")
+NOT_STARTED_STATUS = ("idle", "open", "new", "todo", "to do", "to-do", "queued", "pending", "not started")
+
+
+def _loop_tasks(titles, rows, now, stall_seconds=300, agents=None, project_dir=None):
+	"""Pending, stalled and unclosed task ids of the open ledger tasks (a ledger status starting with HELD_STATUS is skipped).
+	Pending: progress idle and a ledger status that is empty or says "not started" (NOT_STARTED_STATUS), highest importance
+	first; other free texts ("fixed in clone ...") are never pushed as new work. Stalled: progress in_progress and the last sign
+	of life older than STALL_SECONDS: the progress row update, or the status file, log or registration time of a running linked
+	agent (AGENTS = registry entries, see `_linked_agents`); a task whose linked agents all finished is never stalled (the
+	finished-agent nudge covers it), and a task in review waits for the master, not for an agent. Unclosed: progress done or
+	failed while the ledger task is still open. A corrupt row or ledger entry is skipped, never raised."""
+	progress = _rows_by_id(rows)
+	agents = agents or []
+	project_dir = project_dir or os.getcwd()
+	pending, stalled, unclosed = [], [], []
 	for tid, meta in titles.items():
-		status = meta["ledger_status"].lower()
-		if not meta["open"] or status.startswith(("blocked", "waiting", "hold", "paused")):
+		if not isinstance(meta, dict):
+			continue
+		status = str(meta.get("ledger_status") or "").strip().lower()
+		if not meta.get("open") or status.startswith(HELD_STATUS):
 			continue
 		row = progress.get(tid, {})
 		state = row.get("state", "idle")
-		if state == "idle" and status.startswith(("idle", "open")):
+		if state == "idle" and (not status or status.startswith(NOT_STARTED_STATUS)):
 			pending.append((-importance_rank(row.get("importance")), tid))
-		elif state in ACTIVE_STATES and now - row["updated_at"] >= 300:
-			stalled.append(tid)
-	return {"pending": [tid for _, tid in sorted(pending)], "stalled": sorted(stalled)}
+		elif state in TERMINAL_STATES:
+			unclosed.append(tid)
+		elif state == "in_progress":
+			linked = _linked_agents(tid, row, meta, agents)
+			alive = [e for e in linked if _agent_running(e, project_dir)]
+			if linked and not alive:
+				continue
+			last = [_num(row.get("updated_at"), now)] + [_agent_activity(e, project_dir) for e in alive]
+			if now - max(t for t in last if t is not None) >= stall_seconds:
+				stalled.append(tid)
+	return {"pending": [tid for _, tid in sorted(pending)], "stalled": sorted(stalled), "unclosed": sorted(unclosed)}
+
+
+def _agents_done_tasks(titles, rows, agents, project_dir):
+	"""Ids of the open ledger tasks whose linked agents (see `_linked_agents`) all finished: at least one linked agent, none
+	running or orphaned (an orphaned agent's task returns to pending instead). Skipped: held ledger statuses (HELD_STATUS), a progress state of blocked or review (`t-est N --state blocked|review`
+	silences the reminder for a task kept open on purpose), and done or failed (the "unclosed" line covers those)."""
+	progress = _rows_by_id(rows)
+	out = []
+	for tid, meta in titles.items():
+		if not isinstance(meta, dict):
+			continue
+		status = str(meta.get("ledger_status") or "").strip().lower()
+		if not meta.get("open") or status.startswith(HELD_STATUS):
+			continue
+		row = progress.get(tid, {})
+		if row.get("state", "idle") not in ("idle", "in_progress"):
+			continue
+		linked = _linked_agents(tid, row, meta, agents)
+		if linked and not any(_agent_running(e, project_dir) or e.get("orphaned") for e in linked):
+			out.append(tid)
+	return sorted(out)
+
+
+def _close_lines(task_ids, agents, titles, rows, project_dir):
+	"""One reminder line per task in TASK_IDS: all its linked agents are done, so close it or start the next step."""
+	progress = _rows_by_id(rows)
+	lines = []
+	for tid in task_ids:
+		names = []
+		for e in _linked_agents(tid, progress.get(tid, {}), titles.get(tid), agents):
+			name = e.get("agent") or e.get("agent_id")
+			if name and name not in names:
+				names.append(str(name))
+		lines.append("task loop: T%d: all agents done (%s) -> close it: t-done %d / t-prerelease %d, or start the next step "
+		             "(t-est %d --state blocked|review silences this)" % (tid, ", ".join(names[:6]), tid, tid, tid))
+	return lines
+
+
+PAUSE_KEYS = ("pid", "lstart", "fence_token")
+PAUSE_FILE = "task-loop-pause.json"	# `task-loop stop` marker or a session pause (`task-loop-check --pause`)
+NOTIFIED_FILE = "task-loop-notified.json"	# push text -> last push time (dedup of inbox posts, prompt and stop lines)
+WANTED_FILE = "task-loop-wanted.json"	# fence whose loop should run, and when it was last started (self-healing)
+STOP_CHAIN_FILE = "task-loop-stop-chain.json"	# lines that blocked the current stop chain
 
 
 def _pause_state(path, owner):
-	"""True = paused for this master session, False = not paused, None = unreadable or foreign pause file."""
+	"""True = paused: a `task-loop stop` marker ("stopped": true; holds for every session and survives re-claims until
+	`task-loop start`) or a session pause (`task-loop-check --pause`) of exactly this OWNER session (pid, start time, fence
+	token). False = not paused (no file, or another session's session pause). None = unreadable or corrupt file."""
 	try:
 		saved = json.loads(Path(path).read_text(encoding="utf-8"))
 	except FileNotFoundError:
 		return False
-	except (OSError, ValueError):
+	except (OSError, ValueError, UnicodeDecodeError):
 		return None
-	session = {key: owner[key] for key in ("pid", "lstart", "fence_token")}
-	if not isinstance(saved, dict) or saved.keys() != session.keys():
+	if isinstance(saved, dict) and saved.get("stopped") is True:
+		return True
+	if not isinstance(saved, dict) or set(saved) != set(PAUSE_KEYS):
 		return None
-	return saved == session
+	return all(saved[key] == (owner or {}).get(key) for key in PAUSE_KEYS)
 
 
-def _loop_lines(tasks):
-	"""T60: the push texts for the master (pending work first, then stalled tasks)."""
+def _loop_stopped(path):
+	"""True when the pause file at PATH holds a `task-loop stop` marker (the loop must exit and stay off until `task-loop
+	start`); a session pause, a missing or a corrupt file gives False."""
+	saved = _read_json(path)
+	return isinstance(saved, dict) and saved.get("stopped") is True
+
+
+def _loop_lines(tasks, running=0, max_parallel=6, stall_seconds=300, finished=()):
+	"""The push texts for the master: pending work first (every runnable task up to the free agent slots, highest importance first,
+	to start in parallel; no free slot -> "all N slots busy; next: ..."), then stalled tasks, then finished-agent nudges."""
 	lines = []
-	if tasks["pending"]:
-		first = tasks["pending"][0]
-		lines.append("task loop: %d pending tasks: start T%d now (do not wait for the user)%s" % (
-			len(tasks["pending"]), first, "; then " + ", ".join("T%d" % t for t in tasks["pending"][1:4]) if len(tasks["pending"]) > 1 else ""))
+	pending = tasks["pending"]
+	if pending:
+		free = max(0, max_parallel - running)
+		if free:
+			lines.append("task loop: %d pending, %d agents running, %d free slots: start %s now IN PARALLEL "
+			             "(own copy per agent or split by file set; sequence only real conflicts)" % (
+				len(pending), running, free, ", ".join("T%d" % t for t in pending[:free])))
+		else:
+			lines.append("task loop: %d pending, all %d slots busy; next: %s" % (
+				len(pending), max_parallel, ", ".join("T%d" % t for t in pending[:3])))
+	span = "%d min" % (stall_seconds // 60) if stall_seconds % 60 == 0 else "%d s" % stall_seconds
 	for tid in tasks["stalled"]:
-		lines.append("task loop: task T%d stalled >5 min: check with sub-agent (master.py t-progress, status file)" % tid)
-	return lines
+		lines.append("task loop: task T%d stalled >%s: check with sub-agent (master.py t-progress, status file)" % (tid, span))
+	for tid in tasks.get("unclosed") or ():
+		lines.append("task loop: task T%d is done or failed in t-progress but still open: t-done it, or t-est --state idle to "
+		             "retry" % tid)
+	return lines + list(finished)
+
+
+def _inbox_line(M, owner):
+	"""One line about unread master-inbox posts (the master's own posts excluded), else None. The loop and the watchdog write
+	into the inbox; without this line the master sees those posts only when it runs `master.py inbox` itself."""
+	try:
+		posts, cur = M.read_inbox()
+		cur = max(0, int(cur or 0))
+		spid = getattr(M, "session_pid", None)
+		if callable(spid):
+			# The owner is verified alive already: one session check for all posts instead of one process lookup per post.
+			me = owner.get("pid") if owner.get("name") and owner.get("pid") == spid() else None
+			own = lambda e, lock: me is not None and e.get("from") == owner.get("name") and e.get("pid") == me
+		else:
+			own = getattr(M, "_inbox_own", None)
+		unread = [(i, e) for i, e in enumerate(posts[cur:], cur + 1) if isinstance(e, dict) and not (own and own(e, owner))]
+	except Exception:
+		return None
+	if not unread:
+		return None
+	senders = sorted({str(e.get("from") or "?") for _, e in unread})
+	return "inbox: %d unread post(s) #%d-#%d from %s: read them (master.py inbox), act, then master.py ack %d" % (
+		len(unread), unread[0][0], unread[-1][0], ", ".join(senders[:4]) + (", ..." if len(senders) > 4 else ""), unread[-1][0])
+
+
+WARNING_PREFIX = "task loop warning: "
+ERROR_PREFIX = "task loop error: "
+
+
+def _loop_blocking(line):
+	"""True when a push line should block the Stop hook: everything except the "all N slots busy" notice (nothing to start) and
+	the loop's own warning and error lines."""
+	return "slots busy" not in line and not line.startswith((WARNING_PREFIX, ERROR_PREFIX))
+
+
+def _short_error(ex):
+	"""A one-line description of the exception EX (type and first 160 characters)."""
+	text = " ".join(str(ex).split())
+	return "%s: %s" % (type(ex).__name__, text[:160]) if text else type(ex).__name__
+
+
+def _read_progress_rows(path):
+	"""Progress rows of the sqlite file at PATH, opened read-only; a missing file gives []."""
+	import sqlite3
+	from contextlib import closing
+	if not os.path.isfile(path):
+		return []
+	with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
+		return _all_rows(conn)
 
 
 def _loop_snapshot(api, master, owner, now=None):
-	"""-> (skip reason or None, lines). Observes only: pause file, provider settings, local task state and local quota snapshots."""
-	import sqlite3
-	from contextlib import closing
-	from pathlib import Path
+	"""-> (skip reason or None, lines). Observes only: pause file, provider settings, local task state and local quota snapshots.
+	Fails open: an unreadable source (pause file, provider settings, progress database, ledger, registry, quota check) gives a
+	safe default plus a non-blocking "task loop warning: ..." line, so a broken file is visible and never silences the loop."""
 	now = time.time() if now is None else now
+	warnings = []
 	paused = _pause_state(api.state_path("task-loop-pause.json"), owner)
 	if paused is None:
-		return "invalid pause state", []
-	if paused:
+		warnings.append(WARNING_PREFIX + "unreadable pause file task-loop-pause.json ignored (loop kept on): master.py task-loop "
+		                "start repairs it, task-loop stop rewrites it")
+	elif paused:
 		return "paused", []
-	settings = master.P.saved_settings(api.state_dir, master.CONFIG)
-	if not master.P.context_limits(owner["provider"], master.CONFIG, settings)["task_loop_enabled"]:
-		return "task loop disabled", []
-	path = api.state_path("task_progress.db")
-	rows = []
-	if os.path.isfile(path):
-		with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-			rows = _all_rows(conn)
-	tasks = _loop_tasks(_load_ledger_titles(getattr(api, "project_dir", None) or os.getcwd()), rows, now)
-	if not _loop_quota(api.state_dir, owner["provider"], master.CONFIG, settings, now):
-		return "quota low or unconfirmed", []
-	lines = _loop_lines(tasks)
 	try:
-		lines = list(lines) + master.watchdog_lines()	# T80: stalled sub-agents (once per state)
+		settings = master.P.saved_settings(api.state_dir, master.CONFIG)
+		enabled = master.P.context_limits(owner["provider"], master.CONFIG, settings)["task_loop_enabled"]
+	except Exception as ex:
+		settings, enabled = {}, True
+		warnings.append(WARNING_PREFIX + "provider settings unreadable (%s); loop kept on" % _short_error(ex))
+	if not enabled:
+		return "task loop disabled", []
+	rows = []
+	try:
+		rows = _read_progress_rows(api.state_path("task_progress.db"))
+	except Exception as ex:
+		warnings.append(WARNING_PREFIX + "progress database unreadable (%s)" % _short_error(ex))
+	cfg = _loop_settings(master.CONFIG)
+	project_dir = getattr(api, "project_dir", None) or os.getcwd()
+	try:
+		titles = _load_ledger_titles(project_dir)
+	except Exception as ex:
+		titles = {}
+		warnings.append(WARNING_PREFIX + "task ledger unreadable (%s)" % _short_error(ex))
+	try:
+		quota_ok = _loop_quota(api.state_dir, owner["provider"], master.CONFIG, settings, now)
+	except Exception as ex:
+		quota_ok = False
+		warnings.append(WARNING_PREFIX + "quota check failed (%s); no task pushes until it works" % _short_error(ex))
+	if not quota_ok:
+		return "quota low or unconfirmed", warnings
+	agents = _mark_orphans(_agent_entries(os.path.join(api.state_dir, "procs.json")), project_dir,
+	                       getattr(master, "proc_alive", None))
+	tasks = _loop_tasks(titles, rows, now, cfg["stall_seconds"], agents, project_dir)
+	running, finished = _agent_registry(None, project_dir, agents)
+	busy = {t for e in running for t in _tasks_of(e)}
+	try:
+		closing_ids = _agents_done_tasks(titles, rows, agents, project_dir)
+		close_lines = _close_lines(closing_ids, agents, titles, rows, project_dir)
+	except Exception as ex:
+		closing_ids, close_lines = [], []
+		warnings.append(WARNING_PREFIX + "all-agents-done check failed (%s)" % _short_error(ex))
+	tasks = dict(tasks, pending=[t for t in tasks["pending"] if t not in busy and t not in closing_ids])
+	lines = _loop_lines(tasks, len(running), cfg["max_parallel"], cfg["stall_seconds"],
+	                    close_lines + _finished_lines(finished, running, titles, rows) + _orphan_lines(agents, running, titles))
+	try:
+		lines = list(lines) + [str(l) for l in master.watchdog_lines() or []]	# T80: stalled sub-agents (once per state)
 	except Exception:
 		pass
-	return None, lines
+	return None, lines + warnings
 
 
 def register(api):
@@ -730,6 +1162,7 @@ def register(api):
 	master_py = os.path.join(kit_dir, "master.py")
 
 	def _db():
+		"""Open the progress database."""
 		conn = api.sqlite("task_progress.db")
 		_init_db(conn)
 		try:	# T83: lazily revert tasks still "in_progress" for an agent that has finished
@@ -739,6 +1172,7 @@ def register(api):
 		return conn
 
 	def cmd_loop_check(args):
+		"""task-loop-check [--pause | --resume]: print the pending and stalled task ids as JSON once, or pause/resume the session."""
 		import sqlite3
 		from contextlib import closing
 		from pathlib import Path
@@ -752,20 +1186,14 @@ def register(api):
 			print("skipped: unverified master")
 			return 1
 		pause = Path(api.state_path("task-loop-pause.json"))
-		session = {key: owner[key] for key in ("pid", "lstart", "fence_token")}
+		session = {key: owner[key] for key in PAUSE_KEYS}
 
 		def paused():
-			try:
-				saved = json.loads(pause.read_text(encoding="utf-8"))
-			except FileNotFoundError:
-				return False
-			except ValueError:
-				return None
-			if not isinstance(saved, dict) or saved.keys() != session.keys():
-				return None
-			return saved == session
+			"""True when paused (this session's pause or a `task-loop stop` marker), False when not, None for a corrupt file."""
+			return _pause_state(pause, owner)
 
 		def invalid_pause():
+			"""Report an unreadable pause marker and return exit code 1."""
 			print("skipped: invalid pause state. Run --pause then --resume to repair.")
 			return 1
 
@@ -776,15 +1204,18 @@ def register(api):
 				if _loop_owner(master) != owner:
 					print("skipped: master changed")
 					return 1
+				stopped = _loop_stopped(pause)
 				if args == ["--pause"]:
-					tmp = pause.with_suffix(".tmp")
-					tmp.write_text(json.dumps(session), encoding="utf-8")
-					tmp.replace(pause)
+					if not stopped:	# a `task-loop stop` marker is stronger than a session pause: keep it
+						_write_json(str(pause), session)
 					print("task checks paused for this session")
 					return 0
 				status = paused()
 				if status is None:
 					return invalid_pause()
+				if stopped:
+					print("task loop stopped: master.py task-loop start resumes it")
+					return 0
 				if status:
 					pause.unlink()
 				print("session pause cleared. Provider settings still apply.")
@@ -806,7 +1237,12 @@ def register(api):
 			with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
 				rows = _all_rows(conn)
 		now = time.time()
-		tasks = _loop_tasks(_load_ledger_titles(project_dir), rows, now)
+		agents = _mark_orphans(_agent_entries(os.path.join(api.state_dir, "procs.json")), project_dir,
+		                       getattr(master, "proc_alive", None))
+		tasks = _loop_tasks(_load_ledger_titles(project_dir), rows, now, _loop_settings(master.CONFIG)["stall_seconds"],
+		                    agents, project_dir)
+		busy = {t for e in _agent_registry(None, project_dir, agents)[0] for t in _tasks_of(e)}
+		tasks["pending"] = [t for t in tasks["pending"] if t not in busy]
 		if not _loop_quota(api.state_dir, provider, master.CONFIG, settings, now):
 			print("skipped: quota low or unconfirmed")
 			return 0
@@ -822,34 +1258,54 @@ def register(api):
 		return 0
 
 	def _main():
+		"""Return the module that runs master.py."""
 		return sys.modules["__main__"]
 
-	def _notify_ok(text, gap):
-		"""Do not repeat the same push text within GAP seconds (state file)."""
-		path = api.state_path("task-loop-notified.json")
-		try:
-			seen = json.loads(Path(path).read_text(encoding="utf-8"))
-		except (OSError, ValueError):
-			seen = {}
-		if not isinstance(seen, dict):
-			seen = {}
+	def _notify_seen():
+		"""The push-time file (text -> epoch seconds); a missing, unreadable or corrupt file gives {}."""
+		seen = _read_json(api.state_path(NOTIFIED_FILE))
+		return seen if isinstance(seen, dict) else {}
+
+	def _notify_due(text, gap):
+		"""True when TEXT was not pushed within the last GAP seconds (a corrupt time counts as never pushed). Read-only."""
+		last = _num(_notify_seen().get(text))
+		return last is None or not 0 <= time.time() - last < gap
+
+	def _notify_mark(texts):
+		"""Record TEXTS as pushed now; entries older than 25 h are dropped. Serialized by a lock file; never raises."""
+		texts = list(texts)
+		if not texts:
+			return
 		now = time.time()
-		if now - float(seen.get(text) or 0) < gap:
+		path = api.state_path(NOTIFIED_FILE)
+		try:
+			with open(path + ".lock", "a+") as guard:
+				lock_ex = getattr(_main(), "lock_ex", None)
+				if callable(lock_ex):
+					lock_ex(guard)
+				seen = {k: v for k, v in _notify_seen().items() if _num(v) is not None and 0 <= now - _num(v) < 90000}
+				for text in texts:
+					seen[text] = now
+				_write_json(path, seen)
+		except Exception:
+			pass
+
+	def _notify_ok(text, gap):
+		"""True (and recorded) when TEXT was not pushed within the last GAP seconds."""
+		if not _notify_due(text, gap):
 			return False
-		seen = {k: v for k, v in seen.items() if isinstance(v, (int, float)) and now - v < 3600}
-		seen[text] = now
-		tmp = path + ".tmp.%d" % os.getpid()
-		with open(tmp, "w", encoding="utf-8") as f:
-			json.dump(seen, f)
-		os.replace(tmp, path)
+		_notify_mark([text])
 		return True
 
 	def _post_master(text):
-		"""Append to the master inbox (observe-only: no election, unlike master.post)."""
+		"""Append to the master inbox (observe-only: no election, unlike master.post); raises when the inbox cannot be written."""
 		M = _main()
 		entry = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "from": "task-loop", "pid": os.getpid(), "text": text}
-		fence = M.current_fence_token()
-		if fence > 0:
+		try:
+			fence = M.current_fence_token()
+		except Exception:
+			fence = 0
+		if isinstance(fence, int) and fence > 0:
 			entry["fence"] = fence
 		os.makedirs(os.path.dirname(M.INBOX), exist_ok=True)
 		with open(M.GUARD, "a+") as guard:
@@ -857,138 +1313,444 @@ def register(api):
 			with open(M.INBOX, "a", encoding="utf-8") as f:
 				f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
+	def _finished_due(line):
+		"""False for a finished/orphaned-agent nudge ("agent JOB ...") that was already pushed once (kept for 24 h)."""
+		return not line.startswith("agent ") or _notify_due("finished:" + line, 86400)
+
+	def _finished_keys(lines):
+		"""The "pushed once" keys of the agent nudges among LINES."""
+		return ["finished:" + l for l in lines if l.startswith("agent ")]
+
+	def _once_finished(lines):
+		"""Drop the agent nudges that were already pushed once; the others are recorded as pushed now."""
+		out = [l for l in lines if _finished_due(l)]
+		_notify_mark(_finished_keys(out))
+		return out
+
 	def _pid_file():
+		"""Return the path of the loop pid file."""
 		return api.state_path("task-loop.pid.json")
 
-	def _loop_running():
+	def _loop_record():
+		"""The loop pid record {pid, lstart, fence_token, started, beat, error, skip}, or None when missing or corrupt."""
+		rec = _read_json(_pid_file())
+		pid = rec.get("pid") if isinstance(rec, dict) else None
+		return rec if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 else None
+
+	def _hang_seconds():
+		"""A loop whose heartbeat is older than this many seconds counts as hung."""
+		return max(600, 6 * _loop_settings(_main().CONFIG)["interval_seconds"])
+
+	def _loop_state(rec):
+		"""State of the loop process of record REC: "alive", "hung" (alive, heartbeat older than `_hang_seconds`), "dead" or
+		"unknown" (the process check failed). A record without a start time is trusted only while its heartbeat is fresh, so a
+		reused pid never counts as the loop."""
 		try:
-			rec = json.loads(Path(_pid_file()).read_text(encoding="utf-8"))
-			return rec if _main().owner_state({"pid": rec["pid"], "lstart": rec.get("lstart")}) == "alive" else None
-		except (OSError, ValueError, KeyError, TypeError):
-			return None
+			state = _main().owner_state({"pid": rec["pid"], "lstart": rec.get("lstart")})
+		except Exception:
+			return "unknown"
+		beat = _num(rec.get("beat"))
+		stale = beat is not None and time.time() - beat > _hang_seconds()
+		if state != "dead" and not rec.get("lstart") and (beat is None or stale):
+			return "dead"
+		if state == "alive" and stale:
+			return "hung"
+		return state if state in ("alive", "dead") else "unknown"
+
+	def _loop_running():
+		"""The loop pid record when its process is alive (and not hung), else None."""
+		rec = _loop_record()
+		return rec if rec and _loop_state(rec) == "alive" else None
+
+	def _current_loop(M, fence):
+		"""The loop record when a loop for FENCE runs (alive, or not checkable right now), else None. A loop left from an older
+		fence (a re-claim) exits by itself on its next fence check (within 5 s) and releases the lease; the new loop waits for
+		that lease."""
+		rec = _loop_record()
+		return rec if rec and rec.get("fence_token") == fence and _loop_state(rec) in ("alive", "unknown") else None
 
 	def _spawn_loop():
+		"""Start the loop as a detached process."""
 		kwargs = _main().detach_kwargs() if hasattr(_main(), "detach_kwargs") else {}
 		subprocess.Popen([sys.executable, "-I", master_py, "task-loop", "run"], cwd=project_dir, stdin=subprocess.DEVNULL,
 		                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
 
-	def _write_pause(owner):
-		tmp = api.state_path("task-loop-pause.json") + ".tmp"
-		with open(tmp, "w", encoding="utf-8") as f:
-			json.dump({key: owner[key] for key in ("pid", "lstart", "fence_token")}, f)
-		os.replace(tmp, api.state_path("task-loop-pause.json"))
+	def _want(fence):
+		"""Record that a loop for FENCE should run (the prompt hook restarts a missing one); never raises."""
+		try:
+			_write_json(api.state_path(WANTED_FILE), {"fence_token": fence, "ts": time.time()})
+		except Exception:
+			pass
+
+	def _waiter_pending(fence):
+		"""True when a loop for FENCE was started less than HEAL_GAP_SECONDS ago (it may still wait for the lease)."""
+		wanted = _read_json(api.state_path(WANTED_FILE))
+		return (isinstance(wanted, dict) and wanted.get("fence_token") == fence
+		        and 0 <= time.time() - _num(wanted.get("ts"), 0) < HEAL_GAP_SECONDS)
+
+	def _stop_loop_process(rec):
+		"""Terminate the loop process of record REC (only after its pid and start time were matched); never raises."""
+		try:
+			_main().terminate(rec["pid"])
+		except Exception:
+			pass
+
+	def _owner_verdict(M, fence):
+		"""-> (verdict, lock) for the loop of FENCE: "ok" (the master is alive), "unknown" (lock or process check failed: retry on
+		the next tick), "master changed" (another fence), "no master" (lock file gone) or "master dead". Exactly one process check."""
+		try:
+			lock = M.read_lock()
+		except Exception:
+			return "unknown", None
+		if not lock:
+			return "no master", None
+		if not isinstance(lock, dict) or lock.get("unreadable"):
+			return "unknown", None
+		if lock.get("fence_token") != fence:
+			return "master changed", None
+		try:
+			state = M.owner_state(lock)
+		except Exception:
+			return "unknown", None
+		if state == "alive":
+			return "ok", lock
+		return ("master dead", None) if state in ("dead", "none") else ("unknown", None)
+
+	def _lease_lost(path, tok):
+		"""True when the loop lease at PATH no longer carries our token TOK (taken over or removed)."""
+		if not isinstance(tok, dict) or not tok.get("token"):
+			return False
+		saved = _read_json(path)
+		if saved is None and os.path.exists(path):
+			return False	# being rewritten by the heartbeat: not lost
+		return not isinstance(saved, dict) or saved.get("token") != tok["token"]
+
+	def _loop_tick(M, lock, since):
+		"""One loop round: revert tasks of finished agents, then post each due push line to the inbox. SINCE maps each line of
+		the previous round to the time it (re)appeared (None in the first round: every line counts as present all along). A
+		line already posted since it appeared repeats at most every repeat_seconds (an unchanged state); a new line, or one that
+		went away and came back (a changed state), is posted when its last post is older than inbox_gap_seconds. Warning and
+		error lines repeat at most every WARN_GAP_SECONDS. A line is recorded as pushed only after its post succeeded.
+		-> (skip reason, lines, error or None, the new SINCE map)."""
+		cfg = _loop_settings(M.CONFIG)
+		now = time.time()
+		try:
+			conn = _db()
+			try:
+				conn.close()
+			except Exception:
+				pass
+		except Exception:
+			pass
+		skip, lines = _loop_snapshot(api, M, lock)
+		since = {l: (since.get(l, now) if since is not None else float("-inf")) for l in lines}
+		seen = _notify_seen()
+		error = None
+		for line in lines:
+			if not _finished_due(line):
+				continue
+			last = _num(seen.get(line))
+			gap = cfg["repeat_seconds"] if last is not None and last >= since[line] else cfg["inbox_gap_seconds"]
+			if line.startswith((WARNING_PREFIX, ERROR_PREFIX)):
+				gap = max(gap, WARN_GAP_SECONDS)
+			if not _notify_due(line, gap):
+				continue
+			try:
+				_post_master(line)
+			except Exception as ex:
+				error = "inbox post failed (%s)" % _short_error(ex)
+				continue
+			_notify_mark([line] + _finished_keys([line]))
+		return skip, lines, error, since
+
+	def _run_loop(M):
+		"""`task-loop run`: the background loop of the current master fence. It holds the loop lease (one loop at a time),
+		keeps a pid record with a heartbeat, and exits when the master dies or changes, the loop is stopped, or the lease is
+		lost. An unknown master state (a failed process check) only skips the round."""
+		try:
+			lock = M.read_lock() or {}
+		except Exception:
+			lock = {}
+		if not (lock.get("lstart") and lock.get("fence_token") and lock.get("provider")):
+			print("skipped: unverified master")
+			return 1
+		fence = lock["fence_token"]
+		pause = api.state_path(PAUSE_FILE)
+		lease_path = api.state_path("task-loop.lease")
+		prev_term = None
+		try:
+			# `task-loop stop` and a restart send SIGTERM: exit through the finally blocks, so the lease and the pid record go at
+			# once (a killed loop holds the lease until its TTL runs out).
+			prev_term = signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(0))
+		except (AttributeError, ValueError, OSError):
+			pass
+		try:
+			# A loop of an older fence may still hold the lease while it exits (a killed one: until its TTL runs out).
+			with M.lease(lease_path, 30, "task-loop", timeout=75) as tok:
+				if _loop_stopped(pause):
+					return 0	# stopped while this loop waited for the lease
+				rec = {"pid": os.getpid(), "lstart": M.proc_start_time(os.getpid()), "fence_token": fence,
+				       "started": time.time(), "beat": time.time(), "error": None, "skip": None}
+				_write_json(_pid_file(), rec)
+				since = None
+				while True:
+					verdict, lock = _owner_verdict(M, fence)
+					if verdict not in ("ok", "unknown"):
+						return 0
+					if verdict == "ok":
+						if _loop_stopped(pause):
+							return 0
+						try:
+							rec["skip"], _, rec["error"], since = _loop_tick(M, lock, since)
+						except Exception as ex:
+							rec["error"] = _short_error(ex)
+							print("task-loop: %s" % rec["error"], file=sys.stderr)
+					rec["beat"] = time.time()
+					try:
+						_write_json(_pid_file(), rec)
+					except Exception:
+						pass
+					interval = _loop_settings(M.CONFIG)["interval_seconds"]
+					step = min(5, interval)
+					for _ in range(max(1, int(interval / step))):
+						time.sleep(step)
+						if _owner_verdict(M, fence)[0] not in ("ok", "unknown") or _loop_stopped(pause) \
+								or _lease_lost(lease_path, tok):
+							return 0
+		except TimeoutError:
+			print("task loop already running")
+			return 0
+		finally:
+			rec = _loop_record()
+			if rec and rec.get("pid") == os.getpid():
+				try:
+					os.unlink(_pid_file())
+				except OSError:
+					pass
+			if prev_term is not None:
+				try:
+					signal.signal(signal.SIGTERM, prev_term)
+				except (ValueError, OSError):
+					pass
+
+	def _heal_loop(M, owner, skip):
+		"""Prompt hook: restart the background loop when it should run for this master fence (started by `task-loop start` or
+		a claim) but is missing, dead or hung. Checked at most every HEAL_GAP_SECONDS; -> a notice line or None."""
+		if os.environ.get("SESSION_MASTER_NO_TASK_LOOP") or skip == "task loop disabled":
+			return None
+		fence = owner.get("fence_token")
+		wanted = _read_json(api.state_path(WANTED_FILE))
+		if not isinstance(wanted, dict) or wanted.get("fence_token") != fence or _waiter_pending(fence):
+			return None
+		pause = api.state_path(PAUSE_FILE)
+		if _loop_stopped(pause) or _pause_state(pause, owner) is True:
+			return None
+		if not _notify_ok("heal-check", HEAL_GAP_SECONDS):
+			return None
+		rec = _loop_record()
+		state = _loop_state(rec) if rec else "dead"
+		if state == "unknown" or (state == "alive" and rec.get("fence_token") == fence):
+			return None
+		if state == "hung":
+			_stop_loop_process(rec)
+		_want(fence)
+		try:
+			_spawn_loop()
+		except OSError as ex:
+			return ERROR_PREFIX + "cannot restart the background loop (%s)" % _short_error(ex)
+		return "task loop: background loop was %s; restarted it" % ("hung" if state == "hung" else "not running")
 
 	def cmd_task_loop(args):
-		"""task-loop start|stop|status|run: the optional background loop that pushes the master (inbox) while tasks wait or stall."""
+		"""task-loop start|stop|status|run: the optional background loop that pushes the master (inbox) while tasks wait or
+		stall. `stop` holds across re-claims (any session) until `start`."""
 		M = _main()
 		sub = args[0] if args else "status"
 		if sub in ("-h", "--help") or sub not in ("start", "stop", "status", "run"):
-			print("usage: master.py task-loop start|stop|status  (start/stop need the verified master; run is internal)", file=sys.stderr)
+			print("usage: master.py task-loop start|stop|status  (start needs the verified master; run is internal)", file=sys.stderr)
 			return 0 if sub in ("-h", "--help") else 2
 		if sub == "run":
-			lock = M.read_lock() or {}
-			if not (lock.get("lstart") and lock.get("fence_token") and lock.get("provider")):
-				print("skipped: unverified master")
-				return 1
-			fence = lock["fence_token"]
-			interval = 60
-			try:
-				with M.lease(api.state_path("task-loop.lease"), 30, "task-loop", timeout=0):
-					rec = {"pid": os.getpid(), "lstart": M.proc_start_time(os.getpid()), "fence_token": fence}
-					with open(_pid_file(), "w", encoding="utf-8") as f:
-						json.dump(rec, f)
-					while True:
-						lock = M.read_lock() or {}
-						if lock.get("fence_token") != fence or M.owner_state(lock) != "alive":
-							return 0
-						try:
-							skip, lines = _loop_snapshot(api, M, lock)
-							for line in lines:
-								if _notify_ok(line, 300):
-									_post_master(line)
-						except Exception as ex:
-							print("task-loop: %s" % ex, file=sys.stderr)
-						for _ in range(interval // 5):
-							time.sleep(5)
-							lock = M.read_lock() or {}
-							if lock.get("fence_token") != fence or M.owner_state(lock) != "alive":
-								return 0
-			except TimeoutError:
-				print("task loop already running")
-				return 0
-			finally:
-				try:
-					if json.loads(Path(_pid_file()).read_text(encoding="utf-8")).get("pid") == os.getpid():
-						os.unlink(_pid_file())
-				except (OSError, ValueError):
-					pass
-		owner = _loop_owner(M)
+			return _run_loop(M)
+		pause = api.state_path(PAUSE_FILE)
+		try:
+			owner = _loop_owner(M)
+		except Exception:
+			owner = None
 		if sub == "status":
-			run = _loop_running()
-			paused = _pause_state(api.state_path("task-loop-pause.json"), owner) if owner else None
-			print("task loop: %s%s" % ("running pid %d" % run["pid"] if run else "not running",
-			                          "; session paused" if paused else ""))
+			return _loop_status(M, owner, pause)
+		if sub == "stop":
+			marker = {"stopped": True, "ts": time.time()}
+			marker.update({key: (owner or {}).get(key) for key in PAUSE_KEYS})
+			try:
+				_write_json(pause, marker)
+			except OSError as ex:
+				print("task loop: cannot write the stop marker (%s)" % _short_error(ex))
+				return 1
+			rec = _loop_record()
+			if rec and _loop_state(rec) in ("alive", "hung"):
+				_stop_loop_process(rec)
+			print("task loop stopped; it stays stopped (also after re-claims) until master.py task-loop start")
 			return 0
 		if not owner:
 			print("skipped: unverified master")
 			return 1
-		if sub == "stop":
-			_write_pause(owner)
-			run = _loop_running()
-			if run:
-				M.terminate(run["pid"])
-			print("task loop stopped and paused for this session (master.py task-loop start to resume)")
-			return 0
+		repaired = False
 		with open(M.GUARD, "a+") as guard:
 			M.lock_ex(guard)
 			if _loop_owner(M) != owner:
 				print("skipped: master changed")
 				return 1
-			if _pause_state(api.state_path("task-loop-pause.json"), owner):
-				os.unlink(api.state_path("task-loop-pause.json"))
-		if _loop_running():
+			state = _pause_state(pause, owner)
+			if state is not False or _loop_stopped(pause):
+				try:
+					os.unlink(pause)
+				except FileNotFoundError:
+					pass
+				repaired = state is None
+			_want(owner["fence_token"])
+		if repaired:
+			print("task loop: removed an unreadable pause file")
+		rec = _loop_record()
+		if rec and rec.get("fence_token") == owner["fence_token"] and _loop_state(rec) == "hung":
+			_stop_loop_process(rec)
+		elif _current_loop(M, owner["fence_token"]):
 			print("task loop already running")
 			return 0
-		_spawn_loop()
+		try:
+			_spawn_loop()
+		except OSError as ex:
+			print("task loop: cannot start (%s)" % _short_error(ex))
+			return 1
 		print("task loop started")
 		return 0
 
+	def _loop_status(M, owner, pause):
+		"""Print one status line: loop process and heartbeat, stop or pause state, last error and why pushes are skipped."""
+		rec = _loop_record()
+		state = _loop_state(rec) if rec else "dead"
+		if state in ("alive", "hung", "unknown"):
+			beat = _num(rec.get("beat"))
+			text = "running pid %d" % rec["pid"] + ("" if state == "alive" else " (%s)" % state)
+			if beat is not None:
+				text += " (heartbeat %ds ago)" % max(0, int(time.time() - beat))
+		else:
+			text = "not running"
+		paused = _pause_state(pause, owner)
+		if _loop_stopped(pause):
+			text += "; stopped (master.py task-loop start resumes it)"
+		elif paused is None:
+			text += "; invalid pause file (master.py task-loop start repairs it)"
+		elif paused:
+			text += "; session paused"
+		if rec and rec.get("error"):
+			text += "; last error: %s" % rec["error"]
+		if owner:
+			try:
+				skip = _loop_snapshot(api, M, owner)[0]
+			except Exception as ex:
+				skip = "check failed (%s)" % _short_error(ex)
+			if skip and skip != "paused":
+				text += "; pushes skipped: %s" % skip
+		else:
+			text += "; no verified master here"
+		print("task loop: " + text)
+		return 0
+
 	def on_prompt_loop(prompt, data):
+		"""Prompt hook: add the task-loop lines (parallel start, stalled, finished agents), a restart notice for a missing loop and
+		the unread-inbox line to the context of every prompt. Warning and error lines repeat at most every WARN_GAP_SECONDS."""
 		M = _main()
-		owner = _loop_owner(M)
+		try:
+			owner = _loop_owner(M)
+		except Exception:
+			owner = None
 		if not owner:
 			return None
-		skip, lines = _loop_snapshot(api, M, owner)
-		return lines or None
+		try:
+			skip, lines = _loop_snapshot(api, M, owner)
+		except Exception as ex:
+			skip, lines = None, [ERROR_PREFIX + "task check failed (%s)" % _short_error(ex)]
+		lines = [l for l in _once_finished(lines)
+		         if not l.startswith((WARNING_PREFIX, ERROR_PREFIX)) or _notify_ok("prompt:" + l, WARN_GAP_SECONDS)]
+		try:
+			heal = _heal_loop(M, owner, skip)
+		except Exception:
+			heal = None
+		inbox = _inbox_line(M, owner)
+		return lines + [l for l in (heal, inbox) if l] or None
 
 	def on_stop_loop(data):
+		"""Stop hook text: lines that give work to start (pending tasks with a free slot, stalled tasks, finished agents) and the
+		unread-inbox line, each repeated at most every task_loop.stop_gap_seconds. A stop right after a blocked stop
+		(stop_hook_active) gets only lines that block for the first time in this stop chain (task-loop-stop-chain.json), so new
+		inbox posts still block and repeats end the chain. Empty -> the stop is not blocked."""
 		M = _main()
-		owner = _loop_owner(M)
+		try:
+			owner = _loop_owner(M)
+		except Exception:
+			owner = None
 		if not owner:
 			return None
-		skip, lines = _loop_snapshot(api, M, owner)
-		lines = [l for l in lines if _notify_ok("stop:" + l, 120)]
-		return lines or None
+		try:
+			lines = _loop_snapshot(api, M, owner)[1]
+		except Exception:
+			lines = []
+		gap = _loop_settings(M.CONFIG)["stop_gap_seconds"]
+		cands = [l for l in lines if _loop_blocking(l) and _finished_due(l)]
+		inbox = _inbox_line(M, owner)
+		if inbox:
+			cands.append(inbox)
+		active = bool(isinstance(data, dict) and data.get("stop_hook_active"))
+		chain_path = api.state_path(STOP_CHAIN_FILE)
+		saved = _read_json(chain_path) if active else None
+		shown = [l for l in saved.get("lines") or [] if isinstance(l, str)] if isinstance(saved, dict) else []
+		out = [l for l in cands if l not in shown and _notify_due("stop:" + l, gap)]
+		try:
+			if out or not active:
+				_write_json(chain_path, {"lines": shown + out, "ts": time.time()})
+		except Exception:
+			if active:
+				return None	# the chain cannot be recorded: never risk an endless block
+		_notify_mark(["stop:" + l for l in out] + _finished_keys(out))
+		return out or None
 
 	def on_master_claim(payload):
-		"""Autostart after claim / handover-start unless paused, disabled, unverified or already running."""
+		"""Autostart after claim / handover-start unless stopped, paused, disabled, unverified, already running or already
+		starting. An unreadable pause file is removed (it would otherwise keep the loop off without a reason)."""
 		if os.environ.get("SESSION_MASTER_NO_TASK_LOOP"):
 			return
 		M = _main()
-		lock = M.read_lock() or {}
-		if not (lock.get("lstart") and lock.get("fence_token") and lock.get("provider")) or lock.get("fence_token") != payload.get("fence_token"):
+		try:
+			lock = M.read_lock() or {}
+		except Exception:
 			return
-		if _pause_state(api.state_path("task-loop-pause.json"), lock) is not False or _loop_running():
+		fence = lock.get("fence_token")
+		if not (lock.get("lstart") and fence and lock.get("provider")) or fence != (payload or {}).get("fence_token"):
 			return
-		settings = M.P.saved_settings(api.state_dir, M.CONFIG)
-		if not M.P.context_limits(lock["provider"], M.CONFIG, settings)["task_loop_enabled"]:
+		pause = api.state_path(PAUSE_FILE)
+		state = _pause_state(pause, lock)
+		if state is True:
 			return
+		if state is None:
+			try:
+				os.unlink(pause)
+			except OSError:
+				pass
+		if _current_loop(M, fence) or _waiter_pending(fence):
+			return
+		try:
+			settings = M.P.saved_settings(api.state_dir, M.CONFIG)
+			if not M.P.context_limits(lock["provider"], M.CONFIG, settings)["task_loop_enabled"]:
+				return
+		except Exception:
+			pass
+		_want(fence)
 		try:
 			_spawn_loop()
 		except OSError:
 			pass
 
 	def cmd_t_reg(raw_args):
+		"""Run `t-reg`: create a task with an estimate and register its progress."""
 		usage = (
 			'usage: master.py t-reg --title "short title" --est <duration> '
 			'[--importance critical|high|medium|low] [--state idle|in_progress|blocked|review] '
@@ -1069,6 +1831,7 @@ def register(api):
 		return 0
 
 	def cmd_t_est(raw_args):
+		"""Run `t-est`: update the estimate, progress, importance or state of a task."""
 		usage = (
 			"usage: master.py t-est N [--est <dur> | --remaining <dur>] [--pct 0..100] "
 			"[--importance critical|high|medium|low] [--state idle|in_progress|blocked|review|done|failed] "
@@ -1211,7 +1974,7 @@ def register(api):
 		views.sort(key=lambda v: (0 if v["open"] else 1, -v["importance_rank"], v["task_id"]))
 
 		if next_only:
-			paused = lambda v: str((titles.get(v["task_id"]) or {}).get("ledger_status", "")).lower().startswith("paused")
+			paused = lambda v: str((titles.get(v["task_id"]) or {}).get("ledger_status", "")).lower().startswith(("paused", "done, pre-release"))
 			pending = [v for v in views if v["open"] and v["state"] == "idle" and not paused(v)]
 			if not pending:
 				pending = [v for v in views if v["open"] and v["state"] not in TERMINAL_STATES and not paused(v)]
@@ -1236,6 +1999,7 @@ def register(api):
 		return 0
 
 	def on_t_add(payload):
+		"""Create the progress row of a newly added task."""
 		tid = payload.get("id")
 		if tid is None:
 			return
@@ -1279,6 +2043,7 @@ def register(api):
 
 
 	def on_t_status(payload):
+		"""Update the progress row when a task status changes."""
 		tid = payload.get("id")
 		if tid is None:
 			return
@@ -1301,6 +2066,7 @@ def register(api):
 		)
 
 	def on_t_done(payload):
+		"""Mark the progress row of a finished task done."""
 		tid = payload.get("id")
 		if tid is None:
 			return
@@ -1314,10 +2080,21 @@ def register(api):
 		)
 
 	def on_ledger_event(payload):
-		if payload.get("kind") == "t" and payload.get("type") == "reopen":
+		"""Reset the progress row of a reopened task; mark the row done on t-prerelease and idle again on t-resume."""
+		if payload.get("kind") != "t":
+			return
+		if payload.get("type") == "reopen":
 			upsert_task_progress(_db(), payload["id"], state="idle", reopened=True, note="Reopened")
+		elif payload.get("type") == "prerelease":
+			upsert_task_progress(_db(), payload["id"], state="done", actor="master", note="DONE, PRE-RELEASE")
+		elif payload.get("type") == "resume":
+			conn = _db()
+			row = _get_row(conn, payload["id"])
+			if row is not None and row.get("state") == "done":
+				upsert_task_progress(conn, payload["id"], state="idle", reopened=True, note="Resumed")
 
 	def on_agent_add(payload):
+		"""Link a newly registered agent to its tasks in the progress table."""
 		tasks = payload.get("tasks") or []
 		agent = payload.get("agent") or "agent"
 		if not tasks:
@@ -1335,9 +2112,11 @@ def register(api):
 				)
 
 	def on_agent_done(payload):
+		"""Reconcile the progress rows after an agent finished."""
 		_db()	# T83: reconcile (registry already marks the agent done before this event)
 
 	def status_summary():
+		"""Return the task progress lines for the status output."""
 		conn = _db()
 		titles = _load_ledger_titles(project_dir)
 		stored = {r["task_id"]: r for r in _all_rows(conn)}
@@ -1363,6 +2142,7 @@ def register(api):
 		return "tasks (by importance): " + " | ".join(parts)
 
 	def brief_pitfall(job, _model, _board):
+		"""Return the brief line asking agents to keep their task estimate current."""
 		return (
 			f"Task progress & ETA: update your linked task estimate/status as you work via "
 			f"`python3 -I session-master-kit/master.py t-est <N> --state in_progress --pct <0-100> "
@@ -1391,7 +2171,7 @@ def register(api):
 		min_args=0,
 	)
 	api.command("task-loop-check", cmd_loop_check, args="[--pause | --resume]", help="check pending tasks and 5-minute progress stalls once using local quota")
-	api.command("task-loop", cmd_task_loop, args="start | stop | status", help="background loop that pushes the master (inbox) about pending and stalled tasks; stop = switch off for this session")
+	api.command("task-loop", cmd_task_loop, args="start | stop | status", help="background loop that pushes the master (inbox) about pending and stalled tasks; stop = off until start (also across re-claims)")
 	api.on_prompt(on_prompt_loop)
 	api.on_stop(on_stop_loop)
 	api.on("master_claim", on_master_claim)

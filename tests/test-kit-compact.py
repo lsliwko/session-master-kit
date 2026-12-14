@@ -359,9 +359,9 @@ class Project(unittest.TestCase):
 		self.proj = os.path.join(self.tmp, "proj")
 		os.makedirs(os.path.join(self.proj, "docs", "agent-status"))
 		shutil.copytree(KIT, os.path.join(self.proj, "session-master-kit"),
-		                ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "plugins", "briefs", ".state", "session-master.json"))
+		                ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "plugins", "briefs", ".state", "session-master-config.json"))
 		if self.CONFIG is not None:
-			with open(os.path.join(self.proj, "session-master-kit", "session-master.json"), "w") as f:
+			with open(os.path.join(self.proj, "session-master-kit", "session-master-config.json"), "w") as f:
 				json.dump(self.CONFIG, f)
 		self.state = os.path.join(self.tmp, "state")
 		os.makedirs(self.state)
@@ -541,7 +541,7 @@ class HookCompact(Project):
 	def test_unknown_provider_falls_back_to_the_banner(self):
 		"""A provider without a compaction command keeps the hand-over banner."""
 		mch = load("kitcompact_mch", os.path.join(self.proj, "session-master-kit", "main-context-hook.py"))
-		mch.CFG = {"auto_compact": True}
+		mch.CFG = {"auto_compact": {"enabled": True, "require_idle": False}}	# in-process: no readiness check against the ambient state
 		self.assertIn("TIME FOR NEW SESSION!", mch.hard_message(310000, 300000, "TIME FOR NEW SESSION!", "cursor"))
 		self.assertIn("/compact", mch.hard_message(310000, 300000, "TIME FOR NEW SESSION!", "claude"))
 

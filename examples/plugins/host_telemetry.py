@@ -25,6 +25,7 @@ _KIT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _load_providers():
+	"""Import providers.py from the kit folder."""
 	path = os.path.join(_KIT_DIR, "providers.py")
 	spec = importlib.util.spec_from_file_location("smk_host_telemetry_providers", path)
 	module = importlib.util.module_from_spec(spec)
@@ -39,9 +40,11 @@ class TelemetryAdapter:
 	"""Optional provider capability adapter. Methods return only explicitly exposed metadata."""
 
 	def host_identity(self):
+		"""Return the host identity this adapter knows (default: None)."""
 		return None
 
 	def lifecycle_signal(self, event, payload):
+		"""Return the lifecycle signal this adapter reports for EVENT (default: None)."""
 		return None
 
 
@@ -53,17 +56,21 @@ def register_provider_adapter(provider, adapter):
 
 
 def _adapter_for(provider):
+	"""Return the telemetry adapter registered for PROVIDER, or None."""
 	return _PROVIDER_ADAPTERS.get(provider)
 
 
 def _store_dir(project_dir=None):
+	"""Return the host-telemetry store folder: the test override folder, else <state_dir>/host-telemetry of PROJECT_DIR (default: this kit's project)."""
 	# The environment override is intended for isolated tests. Production uses the configured shared kit state.
 	test_dir = os.environ.get("SMK_HOST_TELEMETRY_CACHE_DIR")
 	if test_dir:
 		return os.path.abspath(os.path.expanduser(test_dir))
 	project = project_dir or os.path.dirname(_KIT_DIR)
 	project = os.path.abspath(os.path.expanduser(project))
-	config_path = os.path.join(project, "session-master-kit", "session-master.json")
+	config_path = os.path.join(project, "session-master-kit", "session-master-config.json")
+	if not os.path.isfile(config_path):	# older name, still read
+		config_path = os.path.join(project, "session-master-kit", "session-master.json")
 	configured = None
 	try:
 		with open(config_path, encoding="utf-8") as f:
@@ -78,10 +85,12 @@ def _store_dir(project_dir=None):
 
 
 def _db_path(store_dir):
+	"""Return the telemetry database path in STORE_DIR."""
 	return os.path.join(store_dir, "telemetry.sqlite3")
 
 
 def _secure_store(store_dir):
+	"""Restrict the permissions of STORE_DIR to the owner (best effort)."""
 	try:
 		os.chmod(store_dir, 0o700)
 	except OSError:
@@ -94,6 +103,7 @@ def _secure_store(store_dir):
 
 
 def _connect(store_dir):
+	"""Open (and create) the telemetry database in STORE_DIR."""
 	os.makedirs(store_dir, mode=0o700, exist_ok=True)
 	_secure_store(store_dir)
 	old_umask = os.umask(0o077)
@@ -111,6 +121,7 @@ def _connect(store_dir):
 
 
 def _installation_id(conn):
+	"""Return the stored installation id, creating it on first use."""
 	row = conn.execute("SELECT value FROM metadata WHERE key = 'installation_id'").fetchone()
 	if row:
 		return row[0]
@@ -120,10 +131,12 @@ def _installation_id(conn):
 
 
 def _identity_hash(value, kind):
+	"""Return the salted SHA-256 of an identity VALUE of the given KIND."""
 	return "sha256:" + hashlib.sha256(("session-master-host-telemetry:" + kind + ":" + value).encode("utf-8", "replace")).hexdigest()
 
 
 def _identity_env_names():
+	"""Return the environment variable names that may hold a session identity."""
 	seen = ["SESSION_MASTER_SESSION_ID"]
 	for provider in P.PROVIDERS:
 		for name in (P.PROVIDER_METADATA.get(provider) or {}).get("envs") or ():
@@ -133,6 +146,7 @@ def _identity_env_names():
 
 
 def _provider_context():
+	"""Return the detected provider and its adapter."""
 	provider = P.env_provider_hint()
 	if provider not in P.PROVIDERS:
 		return {"status": "unavailable", "value": None, "source": "providers.env_provider_hint"}
@@ -150,6 +164,7 @@ def _provider_context():
 
 
 def _session_identity(provider, hook_id=None):
+	"""Return the hashed identity of the current session, or None."""
 	try:
 		meta = P.env_session_ids(None, provider.get("value"))
 		raw = meta.get("session_id") if isinstance(meta, dict) else None
@@ -168,6 +183,7 @@ def _session_identity(provider, hook_id=None):
 
 
 def _host_identity(adapter):
+	"""Return the hashed host identity (adapter value or machine id)."""
 	if adapter is not None and callable(getattr(adapter, "host_identity", None)):
 		try:
 			item = adapter.host_identity()
@@ -183,6 +199,7 @@ def _host_identity(adapter):
 
 
 def _host_uptime():
+	"""Return the host uptime in seconds, or None when unknown."""
 	system = platform.system()
 	if system == "Linux":
 		try:
@@ -211,6 +228,7 @@ def _host_uptime():
 
 
 def _process_uptime(pid):
+	"""Return the uptime of process PID in seconds, or None."""
 	try:
 		pid = int(pid)
 		if pid <= 0:
@@ -252,6 +270,7 @@ def _health_sample(pid):
 
 
 def _availability(provider, session, host, event, master_claim_age, signal_status, session_pid=None):
+	"""Build the availability summary (process, host and session ages) for one event."""
 	process = _process_uptime(os.getpid())
 	try:
 		session_pid = session_pid or P.env_session_pid()
@@ -279,6 +298,7 @@ def _availability(provider, session, host, event, master_claim_age, signal_statu
 
 
 def _timestamp(now=None):
+	"""Return NOW (default: current time) as a UTC ISO-8601 string."""
 	if now is None:
 		dt = datetime.datetime.now(datetime.timezone.utc)
 	elif isinstance(now, datetime.datetime):
@@ -289,6 +309,7 @@ def _timestamp(now=None):
 
 
 def _adapter_lifecycle(adapter, event, payload):
+	"""Return the lifecycle signal the adapter reports for EVENT, or None."""
 	if adapter is None or not callable(getattr(adapter, "lifecycle_signal", None)):
 		return None
 	try:
@@ -309,6 +330,7 @@ def _adapter_lifecycle(adapter, event, payload):
 
 
 def _hook_signal(event, payload, adapter):
+	"""Derive the lifecycle signal of EVENT from the hook PAYLOAD and the adapter."""
 	payload = payload if isinstance(payload, Mapping) else {}
 	hook_source = payload.get("source") if event == "session_start" else None
 	hook_source = hook_source if hook_source in ("startup", "resume", "clear", "compact") else "unknown"
@@ -327,6 +349,7 @@ def _hook_signal(event, payload, adapter):
 
 
 def _append_record(store_dir, event, source, value=None, run_id=None, adapter=None, now=None, throttle_key=None, signal_status="observed", session_pid=None, hook_id=None):
+	"""Store one telemetry record (throttled per THROTTLE_KEY) and return it, or None when skipped."""
 	now_dt = datetime.datetime.now(datetime.timezone.utc) if now is None else (now if isinstance(now, datetime.datetime) else datetime.datetime.fromtimestamp(float(now), datetime.timezone.utc))
 	if now_dt.tzinfo is None:
 		now_dt = now_dt.replace(tzinfo=datetime.timezone.utc)
@@ -395,6 +418,7 @@ def _append_record(store_dir, event, source, value=None, run_id=None, adapter=No
 
 
 def _records(store_dir, limit=20):
+	"""Return the latest LIMIT telemetry records, newest first."""
 	if not os.path.isfile(_db_path(store_dir)):
 		return []
 	conn = _connect(store_dir)
@@ -406,11 +430,13 @@ def _records(store_dir, limit=20):
 
 
 def _scope(row):
+	"""Return the scope label (session, host or unknown) of a record ROW."""
 	identity = row.get("identity") or {}
 	return ((row.get("provider") or {}).get("value"),) + tuple((identity.get(key) or {}).get("value") for key in ("host_id", "session_id", "thread_id"))
 
 
 def audit(store_dir, limit=20):
+	"""Summarize the stored telemetry (counts, latest record, gaps)."""
 	all_records = _records(store_dir, MAX_EVENTS)
 	recent = all_records[:max(1, min(int(limit), MAX_EVENTS))]
 	latest = recent[0] if recent else None
@@ -439,6 +465,7 @@ def audit(store_dir, limit=20):
 
 
 def audit_text(summary):
+	"""Render the audit SUMMARY as text lines."""
 	latest = summary.get("latest")
 	if not latest:
 		return "Host telemetry: no observations recorded. Use `master.py host-telemetry record` for a content-free local observation."
@@ -464,6 +491,7 @@ def audit_text(summary):
 
 
 def _on_master_claim(payload, store_dir):
+	"""Record a master claim event."""
 	value = {}
 	payload = payload if isinstance(payload, Mapping) else {}
 	if isinstance(payload.get("fence_token"), int):
@@ -472,6 +500,7 @@ def _on_master_claim(payload, store_dir):
 
 
 def _on_session_event(event, payload, store_dir):
+	"""Record a session lifecycle event."""
 	provider = _provider_context()
 	adapter = _adapter_for(provider.get("value"))
 	payload = payload if isinstance(payload, Mapping) else {}
@@ -481,11 +510,13 @@ def _on_session_event(event, payload, store_dir):
 
 
 def _on_post_tool(_tool_name, _tool_input, _data, store_dir):
+	"""Record a tool-use heartbeat (throttled)."""
 	hook_id = _data.get("session_id") if isinstance(_data, Mapping) else None
 	_append_record(store_dir, "last_seen", "provider PostToolUse hook", throttle_key="post_tool", hook_id=hook_id)
 
 
 def _command(args, store_dir):
+	"""Run the `host-telemetry` command ARGS (audit or record listing)."""
 	args = list(args or [])
 	if args and args[0] == "record":
 		record = _append_record(store_dir, "kit_observation", "session-master/explicit record command")
@@ -508,6 +539,7 @@ def _command(args, store_dir):
 
 
 def register(api):
+	"""Register the telemetry hooks and the `host-telemetry` command."""
 	store_dir = _store_dir(api.project_dir)
 	api.command("host-telemetry", lambda args: _command(args, store_dir), help="record or inspect local host/session health observations", args="[record|--json] [--limit N]")
 	api.on("master_claim", lambda payload: _on_master_claim(payload, store_dir))

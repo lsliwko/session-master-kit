@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Local, line-delimited MCP transport for the kit's two shared-index queries."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -17,11 +18,15 @@ SCHEMA = {"type": "object", "required": ["query"], "additionalProperties": False
 
 
 def search(script, query):
+    """Run the CLI search `q` of SCRIPT (code-search.py or doc-search.py) and wrap its output as an MCP tool result."""
     try:
         # Reuse the CLI's project resolution, result limits, cache refresh and metrics.
         result = subprocess.run([sys.executable, "-I", "-X", "utf8", str(KIT / script), "q", "--", query],
-                                stdin=subprocess.DEVNULL, capture_output=True, timeout=35, check=True)
+                                stdin=subprocess.DEVNULL, capture_output=True,
+                                env=dict(os.environ, SESSION_MASTER_SEARCH_VIA="mcp"), timeout=35)
         text = result.stdout.decode("utf-8", "replace").strip()
+        if result.returncode != 0 and not (result.returncode == 1 and not result.stderr.strip()):  # exit 1 without stderr = no results; a crash also exits 1 but writes a traceback
+            raise subprocess.SubprocessError("exit %d" % result.returncode)
         return {"content": [{"type": "text", "text": text}]}
     except (OSError, subprocess.SubprocessError, UnicodeError):
         return {"isError": True, "content": [{"type": "text",
@@ -29,10 +34,12 @@ def search(script, query):
 
 
 def error(code, message):
+    """JSON-RPC error response with the given code and message."""
     return {"error": {"code": code, "message": message}}
 
 
 def dispatch(method, params):
+    """Handle one JSON-RPC method (initialize, ping, tools/list, tools/call); returns the response members."""
     if not isinstance(params, dict):
         return error(-32602, "Expected object parameters")
     if method == "initialize":
@@ -58,6 +65,7 @@ def dispatch(method, params):
 
 
 def main():
+    """Serve MCP requests from stdin, one JSON message per line, writing replies to stdout."""
     for line in sys.stdin.buffer:
         request_id = None
         try:

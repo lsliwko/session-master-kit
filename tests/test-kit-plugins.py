@@ -22,11 +22,12 @@ ENV.pop("MASTER_NO_PLUGINS", None)
 M = os.path.join(P, "session-master-kit", "master.py")
 PD = os.path.join(P, "session-master-kit", "plugins")
 os.makedirs(PD, exist_ok=True)
-CFG = os.path.join(P, ".claude", "session-master.json")
+CFG = os.path.join(P, ".claude", "session-master-config.json")
 fails = 0
 
 
 def ok(cond, what):
+	"""Print a PASS or FAIL line for COND and count the failures."""
 	global fails
 	print(("PASS " if cond else "FAIL ") + what)
 	if not cond:
@@ -34,22 +35,26 @@ def ok(cond, what):
 
 
 def run(*args, stdin=None, env=None):
+	"""Run master.py ARGS; return (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", M] + list(args), input=stdin.encode() if stdin else None, stdout=subprocess.PIPE,
 	                   stderr=subprocess.PIPE, env=env or ENV, cwd=P, timeout=120)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
 def plugin(name, body):
+	"""Write a plugin module NAME with the source BODY into the plugin folder."""
 	with open(os.path.join(PD, name + ".py"), "w", encoding="utf-8") as f:
 		f.write(body)
 
 
 def config(c):
+	"""Write the config C to the project config file."""
 	with open(CFG, "w", encoding="utf-8") as f:
 		json.dump(c, f)
 
 
 def events():
+	"""Return the events recorded by the first plugin."""
 	try:
 		with open(os.path.join(STATE, "plugins", "a_first", "events.jsonl"), encoding="utf-8") as f:
 			return [json.loads(l) for l in f if l.strip()]
@@ -58,6 +63,7 @@ def events():
 
 
 def order():
+	"""Return the plugin call order recorded in order.txt."""
 	try:
 		return open(os.path.join(STATE, "order.txt")).read().split()
 	except OSError:
@@ -213,6 +219,7 @@ ok("- PLUGIN PITFALL for plugjob (sonnet)" in bt, "brief_pitfalls lines appended
 ok("Edit tool" in bt, "built-in pitfalls kept")
 # ---- hook decisions
 def hook(tool, inp):
+	"""Pipe a PreToolUse payload for TOOL and INP into `master.py hook`; return the result."""
 	return run("hook", stdin=json.dumps({"tool_name": tool, "tool_input": inp}))
 rc, out, err = hook("Write", {"file_path": os.path.join(P, "secret", "x.txt")})
 ok(rc == 2 and "BLOCKED (plugin): f_deny: secret folder" in err, "plugin deny blocks the call (exit 2, reason shown)")

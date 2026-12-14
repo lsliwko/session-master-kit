@@ -12,6 +12,7 @@ import urllib.request
 
 
 def wait_for_server(origin, previous=None):
+	"""Poll ORIGIN until the dashboard answers (with a server id different from PREVIOUS); return its server id."""
 	for _ in range(100):
 		try:
 			with urllib.request.urlopen(origin + "/api/server-id", timeout=1) as response:
@@ -25,6 +26,7 @@ def wait_for_server(origin, previous=None):
 
 
 def restart(origin, server_id, expected):
+	"""POST /api/restart for SERVER_ID and check the EXPECTED status."""
 	request = urllib.request.Request(origin + "/api/restart", json.dumps({"server_id": server_id}).encode(),
 	                                 {"Content-Type": "application/json", "Origin": origin})
 	try:

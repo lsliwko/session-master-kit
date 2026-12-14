@@ -26,6 +26,7 @@ fails = 0
 
 
 def ok(cond, what):
+	"""Print a PASS or FAIL line for COND and count the failures."""
 	global fails
 	print(("PASS " if cond else "FAIL ") + what)
 	if not cond:
@@ -33,12 +34,14 @@ def ok(cond, what):
 
 
 def run(script, *args, inp=None, env=None, cwd=None):
+	"""Run the kit script SCRIPT with ARGS; return (exit code, combined output)."""
 	r = subprocess.run([PY, "-I", os.path.join(TOOLS, script)] + list(args), input=inp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
 	                   env=env or BASE, cwd=cwd or P, timeout=120)
 	return r.returncode, r.stdout.decode("utf-8", "replace")
 
 
 def fixture(ctx):
+	"""Rebuild the transcript fixture with a context size of CTX tokens."""
 	shutil.rmtree(TR, ignore_errors=True)
 	subprocess.run([PY, "-I", os.path.join(HERE, "test-kit-fixture.py"), TR, str(ctx)], check=True)
 
@@ -113,13 +116,17 @@ rc, out = run("doc-search.py", "stats")
 ok(os.path.join(ST, "rag") in out and "chunks" in out, "doc-search db is in the kit state dir")
 open(os.path.join(P, "docs", "topics", "new.md"), "w").write("# New\n\nzebrafish handling rules\n")
 rc, out = run("doc-search.py", "q", "zebrafish")
-ok("zebrafish handling" in out, "doc-search q re-indexes changed files automatically")
-json.dump({"doc_search": {"globs": ["AGENTS.md"], "exclude": []}}, open(os.path.join(P, ".claude", "session-master.json"), "w"))
+ok("no match" in out, "doc-search q does not re-index within 60 s of the last index")
+import sqlite3
+_c = sqlite3.connect(os.path.join(ST, "rag", "docs.sqlite")); _c.execute("insert or replace into meta values('last_index', '1')"); _c.commit(); _c.close()
+rc, out = run("doc-search.py", "q", "zebrafish")
+ok("zebrafish handling" in out, "doc-search q re-indexes changed files automatically once the index is older than 60 s")
+json.dump({"doc_search": {"globs": ["AGENTS.md"], "exclude": []}}, open(os.path.join(P, ".claude", "session-master-config.json"), "w"))
 rc, out = run("doc-search.py", "stats")
 rc, out = run("doc-search.py", "index")
 rc, out = run("doc-search.py", "q", "migration")
-ok("no match" in out, "doc-search honours doc_search.globs in .claude/session-master.json")
-os.remove(os.path.join(P, ".claude", "session-master.json"))
+ok("no match" in out, "doc-search honours doc_search.globs in .claude/session-master-config.json")
+os.remove(os.path.join(P, ".claude", "session-master-config.json"))
 
 # ---- code-search (9.2.0) ----
 CS = "code-search.py"
@@ -159,9 +166,9 @@ rc, out = run(CS, "stats", env=CSE)
 ok("symbols" in out and "files" in out, "code-search stats")
 cfg = {"code_search": {"roots": ["svc"], "extensions": [".java", ".py"], "exclude_regex": ["tool\\.py$"], "skip_fts_owners": ["Strings"],
                        "data_files": {"extensions": [".xml"], "ref_regex": "<attributes>\\s*([A-Z]\\w*)"}}}
-json.dump(cfg, open(os.path.join(P, ".claude", "session-master.json"), "w"))
+json.dump(cfg, open(os.path.join(P, ".claude", "session-master-config.json"), "w"))
 rc, out = run(CS, "index", env=CSE)
-ok("indexed" in out, "code-search index with config in .claude/session-master.json")
+ok("indexed" in out, "code-search index with config in .claude/session-master-config.json")
 rc, out = run(CS, "def", "mountWidget", env=CSE)
 ok("no definition" in out, "config: roots limit the scan (web/ no longer indexed)")
 rc, out = run(CS, "def", "render_shape", env=CSE)
@@ -172,7 +179,7 @@ rc, out = run(CS, "def", "Strings.HELLO_WORLD_CONSTANT", env=CSE)
 ok("HELLO_WORLD_CONSTANT" in out, "config: skip_fts_owners symbols still found by def")
 rc, out = run(CS, "uses", "Slowed", env=CSE)
 ok("1 XML files" in out and "levels.xml" in out, "config: data_files refs shown by uses")
-os.remove(os.path.join(P, ".claude", "session-master.json"))
+os.remove(os.path.join(P, ".claude", "session-master-config.json"))
 alt = os.path.join(T, "alt.json")
 json.dump({"roots": ["web"], "extensions": [".ts"]}, open(alt, "w"))
 rc, out = run(CS, "index", "--config", alt, env=CSE)
@@ -195,6 +202,7 @@ main_tp = os.path.join(TR, "sess1.jsonl")
 
 
 def cap(data, state, **env):
+	"""Run the context-cap hook with DATA as input in the state folder STATE (extra env); return its output."""
 	e = dict(BASE, CLAUDE_MASTER_DIR=os.path.join(T, state))
 	e.update(env)
 	rc, out = run(hk, inp=(data if isinstance(data, bytes) else json.dumps(data).encode()), env=e)
@@ -232,10 +240,10 @@ rc, out = cap({"transcript_path": agent_tp, "session_id": "sess1"}, "cap8", CONT
 ok(rc == 0 and out == "", "cap hook: CONTEXT_CAP_OFF=1")
 rc, out = cap(b"garbage", "cap9")
 ok(rc == 0 and out == "", "cap hook: fails open on garbage input")
-json.dump({"context_cap": {"tokens": 300000}}, open(os.path.join(P, ".claude", "session-master.json"), "w"))
+json.dump({"context_cap": {"tokens": 300000}}, open(os.path.join(P, ".claude", "session-master-config.json"), "w"))
 rc, out = cap({"transcript_path": agent_tp, "session_id": "sess1"}, "cap10")
 ok(rc == 0 and out == "", "cap hook: config context_cap.tokens (300k) -> 240k is below")
-os.remove(os.path.join(P, ".claude", "session-master.json"))
+os.remove(os.path.join(P, ".claude", "session-master-config.json"))
 for f in ("examples/hooks/claude.settings.hooks.example.json", "examples/hooks/claude.settings.hooks.windows.example.json", "examples/hooks/claude.settings.context-cap.example.json", "examples/hooks/claude.settings.context-cap.windows.example.json"):
 	try:
 		d = json.load(open(os.path.join(P, f), encoding="utf-8"))

@@ -1,4 +1,4 @@
-# master_plugins.py: part of master.py, run inside its namespace by master._include("master_plugins") (plugins, watchdog, prompt/session/post hooks, usage and help). Code moved verbatim.
+"""Plugin loader, plugin api and prompt/post/session hooks of master.py; run inside its namespace by master._include."""
 # ==== plugins (9.10.0) ====
 # Project features beside an unmodified master.py: every <plugin folder>/*.py with a register(api) function (INSTRUCTIONS.md
 # "Plugins"). Plugins are local project code with the same trust as master.py; the kit never downloads plugins. A plugin that fails to
@@ -31,7 +31,10 @@ BUILTIN_COMMANDS = frozenset((
 	# T80
 	"t-show", "q-show",
 	# 10.9.0
-	"t-pause", "t-resume", "context-tune"))
+	"t-pause", "t-resume", "context-tune",
+	# 10.10.0
+	"t-prerelease", "t-release", "t-project", "q-project", "push-record", "push-check", "compact-ready", "copy", "copies", "merge-copies",
+	"helper"))
 _PLUGIN_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _PLUGIN_EVENT_CUSTOM = re.compile(r"^plugin\.[A-Za-z][A-Za-z0-9_]*\.[a-z][a-z0-9_]*$")	# 10.1.0: api.emit / api.on custom events
 _EMIT_DEPTH = [0]
@@ -39,6 +42,7 @@ _SQLITE_CONNS = {}	# 10.1.0: (plugin, path) -> sqlite3 connection of api.sqlite(
 
 
 def _sqlite_close_all():
+	"""Close every sqlite connection plugins opened through api.sqlite."""
 	for c in list(_SQLITE_CONNS.values()):
 		try:
 			c.close()
@@ -52,6 +56,7 @@ _PLUGINS_REPORTED = [False]
 
 
 def _plugin_conf():
+	"""The "plugins" block of the project configuration (an empty dict when absent)."""
 	c = CONFIG.get("plugins", {})
 	return c if isinstance(c, dict) else {}
 
@@ -63,6 +68,7 @@ def plugin_dirs():
 
 
 def _vtuple(v):
+	"""Version text -> (major, minor, patch) tuple of ints."""
 	n = [int(x) for x in re.findall(r"\d+", str(v))[:3]]
 	return tuple(n + [0] * (3 - len(n)))
 
@@ -84,10 +90,12 @@ def plugin_requires_ok(requires, have=PLUGIN_API_VERSION):
 
 
 def _oneline(ex):
+	"""Exception as a single line `Type: message`, cut to 300 characters."""
 	return ("%s: %s" % (type(ex).__name__, ex)).replace("\n", " ")[:300]
 
 
 def _as_lines(r):
+	"""Normalise a plugin result (None, string or iterable) to a list of non-empty lines."""
 	if r is None:
 		return []
 	if isinstance(r, str):
@@ -99,6 +107,7 @@ class PluginAPI:
 	"""The object passed to a plugin's register(api). Registrations take effect only when register() returns without an error."""
 
 	def __init__(self, rec):
+		"""Build the api object of one plugin record (name, versions, project/state paths)."""
 		self.name = rec["name"]
 		self.version = PLUGIN_API_VERSION
 		self.kit_version = kit_version()
@@ -128,6 +137,7 @@ class PluginAPI:
 		return True
 
 	def _add(self, kind, func):
+		"""Register a callback of this kind on the plugin record."""
 		if not callable(func):
 			raise TypeError(kind + ": func is not callable")
 		self._rec[kind].append(func)
@@ -157,7 +167,8 @@ class PluginAPI:
 
 	def on_stop(self, func):
 		"""func(data) -> None, a string or a list of lines: a nudge when the session stops (10.8.0). A non-empty text makes the Stop hook
-		block the stop once (reason = text), so the master continues with the next task. Runs in `master.py stop-hook`, never twice in a row."""
+		block the stop (reason = text), so the master continues with the next task. Runs in `master.py stop-hook`. A stop with
+		stop_hook_active (a chained stop) blocks again only for lines not yet shown in this chain (STATE/stop-chain.json), so a chain ends."""
 		return self._add("stop", func)
 
 	def on_post_tool(self, func):
@@ -200,7 +211,7 @@ class PluginAPI:
 		return n
 
 	def config(self, section=None):
-		"""Copy of session-master.json "plugins": {SECTION: {...}} (default SECTION = this plugin's name); {} when missing."""
+		"""Copy of session-master-config.json "plugins": {SECTION: {...}} (default SECTION = this plugin's name); {} when missing."""
 		v = _plugin_conf().get(section or self.name, {})
 		return json.loads(json.dumps(v)) if isinstance(v, dict) else {}
 
@@ -239,6 +250,7 @@ class PluginAPI:
 	# any error or refusal (SystemExit, BLOCKED (master lock), exception) is logged and returns None / False. Plugins never start
 	# Claude agents: api.post / api.ask ask the master instead.
 	def _act(self, what, func, *a, **k):
+		"""Run FUNC for an api method, capturing its output; failures are logged and return None."""
 		import contextlib
 		import io
 		buf_out, buf_err = io.StringIO(), io.StringIO()
@@ -286,6 +298,7 @@ class PluginAPI:
 		log = os.path.abspath(log_path) if log_path else self.state_path("spawn.log")
 
 		def go():
+			"""Start the detached process and register it as a process of the live master."""
 			pid = spawn_detached(list(argv), log)
 			owner = (live_lock() or {}).get("name") or "plugin:" + self.name
 			proc_add(owner, pid, "%s (plugin %s)" % (what, self.name), log=log, detached=True)
@@ -308,6 +321,7 @@ class PluginAPI:
 
 		@contextlib.contextmanager
 		def cm():
+			"""Context manager for api.lock: an exclusive named lock with timeout."""
 			f, got = None, False
 			try:
 				f = open(api.state_path(os.path.basename(str(name)) + ".lock"), "a+")
@@ -395,6 +409,7 @@ class PluginAPI:
 		return res
 
 	def _run_log(self, args, cwd, res, t0):
+		"""Log an api.run call (and append it to the optional command log)."""
 		cmd = " ".join(args) if isinstance(args, (list, tuple)) and all(isinstance(x, str) for x in args) else repr(args)
 		self.log("run", cmd[:300], "rc=%s ok=%s timed_out=%s %s" % (res["rc"], res["ok"], res["timed_out"], res["error"] or ""))
 		pat = CONFIG.get("plugin_command_log")
@@ -450,12 +465,14 @@ class PluginAPI:
 
 
 def _new_plugin_rec(name, path):
+	"""Empty registry record of a plugin (state, callbacks and commands it registers)."""
 	return {"name": name, "path": path, "state": "?", "version": "?", "description": "", "error": None, "warnings": [],
 	        "pending_cmds": {}, "commands": [], "claim": [], "status": [], "pitfalls": [], "hooks": [], "prompt": [], "post": [], "session": [], "stop": [],
 	        "events": {}}
 
 
 def _load_plugin(rec):
+	"""Import the plugin file of REC and run its register(api); records state, errors and warnings in REC."""
 	import importlib.util
 	modname = "session_master_plugin_" + rec["name"]
 	old_bc = sys.dont_write_bytecode
@@ -540,17 +557,47 @@ def load_plugins(force=False):
 
 
 def _loaded_plugins():
+	"""Plugin records in state `loaded` (empty list on any error)."""
 	try:
 		return [r for r in load_plugins() if r["state"] == "loaded"]
 	except Exception:
 		return []
 
 
+def _plugin_error_log(rec, what, ex):
+	"""Append one line (time, plugin, hook, exception type, message) to STATE/plugin-errors.jsonl, trimmed to the last 200 lines
+	once it exceeds 400 lines; never raises."""
+	try:
+		path = os.path.join(STATE, "plugin-errors.jsonl")
+		os.makedirs(STATE, exist_ok=True)
+		line = json.dumps({"ts": time.time(), "plugin": rec["name"], "hook": what, "type": type(ex).__name__,
+		                   "message": _oneline(ex)[:300]})
+		with open(path, "a", encoding="utf-8") as f:
+			f.write(line + "\n")
+		with open(path, encoding="utf-8") as f:
+			lines = f.read().splitlines()
+		if len(lines) > 400:
+			P.write_atomic(path, "\n".join(lines[-200:]) + "\n", fsync=False)
+	except Exception:
+		pass
+
+
+def plugin_error_count():
+	"""Number of lines in STATE/plugin-errors.jsonl (0 when missing or unreadable)."""
+	try:
+		with open(os.path.join(STATE, "plugin-errors.jsonl"), encoding="utf-8") as f:
+			return sum(1 for l in f if l.strip())
+	except Exception:
+		return 0
+
+
 def _plugin_call(rec, what, func, *a):
+	"""Call a plugin callback; a failure is printed to stderr, logged to STATE/plugin-errors.jsonl and returns None."""
 	try:
 		return func(*a)
 	except (Exception, SystemExit) as ex:
 		print("plugin %s: %s failed: %s" % (rec["name"], what, _oneline(ex)), file=sys.stderr)
+		_plugin_error_log(rec, what, ex)
 		return None
 
 
@@ -587,6 +634,7 @@ def plugin_lines(kind, *a, prefix=True):
 
 
 def plugin_print(kind):
+	"""Print the plugin lines of this kind (claim/status)."""
 	for l in plugin_lines(kind):
 		print(l)
 
@@ -631,6 +679,7 @@ def plugin_event(event, **payload):
 
 
 def _plugin_decision(r):
+	"""Normalise a plugin hook result to (`deny`|`allow`, reason), or None."""
 	if r is None:
 		return None
 	if isinstance(r, str):
@@ -685,10 +734,52 @@ def plugin_hook_event(event, data):
 	plugin_event(event, **{k: v for k, v in data.items() if isinstance(k, str) and k not in ("event", "time")})
 
 
+def _command_lines():
+	"""Command lines of all running processes (`ps`), or [] where `ps` is unavailable."""
+	try:
+		out = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True, timeout=10).stdout
+	except Exception:
+		return []
+	return out.splitlines()
+
+
+def agent_live_signs(e, window):
+	"""Reasons an agent registered as E is still working although its status file is quiet: a registered live process of its owner or
+	naming the agent, a process whose command line names its job folder (`tools/<job>/`, `agents/<job>`) or the status file, or a file
+	under tools/<job>/ (or named in its status file) changed within WINDOW seconds. Empty list = no sign of life."""
+	name = e.get("agent") or ""
+	stem = os.path.splitext(os.path.basename(e.get("status") or ""))[0]
+	jobs = [j for j in {name, stem} if j]
+	signs = []
+	for p in read_procs():
+		if p.get("kind") == "agent" or p.get("ended") or not proc_alive(p):
+			continue
+		blob = "%s %s %s" % (p.get("what") or "", p.get("log") or "", p.get("status") or "")
+		if any(j in blob for j in jobs) or (e.get("status") and e["status"] == p.get("status")):
+			signs.append("registered process pid %s" % p.get("pid"))
+	needles = ["tools/%s/" % j for j in jobs] + ["agents/%s" % j for j in jobs] + ([e["status"]] if e.get("status") else [])
+	if needles:
+		for line in _command_lines():
+			if any(n in line for n in needles) and not any(w in line for w in ("master.py", "ps -axo")):
+				signs.append("running command: %s" % line.strip()[:80])
+				break
+	try:
+		now = time.time()
+		for t, path in recent_files(e, 1):
+			if now - t < window:
+				signs.append("file changed %d min ago: %s" % ((now - t) // 60, path))
+	except Exception:
+		pass
+	return signs
+
+
 def agents_stalled(minutes=None):
-	"""T80 watchdog: [(agent, why, key)] for RUNNING agents with no status file (or no new status line) for MINUTES (default
-	TOOLING["watchdog_minutes"] or 5) since they were registered / last wrote. key changes when the status file changes."""
+	"""Watchdog: [(agent, why, key)] for RUNNING agents with no status file for MINUTES (default TOOLING["watchdog_minutes"] or 5) since
+	registration, or whose status file has no new line for MINUTES. A quiet status file is NOT reported while the agent shows live signs
+	(agent_live_signs: running processes, recently changed work files) until TOOLING["watchdog_live_minutes"] (default 60) have passed.
+	key changes when the status file changes."""
 	minutes = float(minutes if minutes is not None else TOOLING.get("watchdog_minutes", 5))
+	live_limit = max(float(TOOLING.get("watchdog_live_minutes", 60)), minutes)
 	now = time.time()
 	out = []
 	for e in read_procs():
@@ -702,7 +793,11 @@ def agents_stalled(minutes=None):
 		if sp and os.path.exists(sp):
 			mt = os.path.getmtime(sp)
 			if now - mt >= minutes * 60:
-				out.append((e["agent"], "status file has no new line for %d min" % ((now - mt) // 60), "%s@%d" % (e["agent"], mt)))
+				live = agent_live_signs(e, minutes * 60)
+				if live and now - mt < live_limit * 60:
+					continue
+				why = "status file has no new line for %d min" % ((now - mt) // 60)
+				out.append((e["agent"], why, "%s@%d" % (e["agent"], mt)))
 		elif now - since >= minutes * 60:
 			out.append((e["agent"], "no status file %d min after start" % ((now - since) // 60), "%s@none" % e["agent"]))
 	return out
@@ -712,22 +807,28 @@ def watchdog_lines(minutes=None, mark=True):
 	"""T80: one line per stalled agent, each only ONCE per state (STATE/watchdog.json); for the master's prompt hook / task-loop push."""
 	path = os.path.join(STATE, "watchdog.json")
 	try:
-		seen = json.load(open(path))
+		forward_done_reports()	# finished agents: report to the current master once
 	except Exception:
-		seen = {}
-	lines, fresh = [], {}
-	for agent, why, key in agents_stalled(minutes):
-		if key in seen:
-			continue
-		fresh[key] = time.time()
-		lines.append("WATCHDOG: agent %s: %s -> check it (master.py status-all)" % (agent, why))
-	if fresh and mark:
-		seen.update(fresh)
-		try:
-			os.makedirs(STATE, exist_ok=True)
-			json.dump(dict(sorted(seen.items(), key=lambda kv: kv[1])[-200:]), open(path, "w"))
-		except Exception:
-			pass
+		pass
+	stalled = agents_stalled(minutes)
+	lines = []
+
+	def update(seen):
+		"""Collect the stalled agents not announced yet (and record them when MARK)."""
+		fresh = {}
+		for agent, why, key in stalled:
+			if key not in seen:
+				fresh[key] = time.time()
+				lines.append("WATCHDOG: agent %s: %s -> check it (master.py status-all)" % (agent, why))
+		if fresh and mark:
+			seen.update(fresh)
+			return dict(sorted(seen.items(), key=lambda kv: kv[1])[-200:])
+		return None
+	try:
+		locked_json_update(path, update)
+	except Exception:
+		if not lines:	# state dir unwritable: still report
+			update({})
 	return lines
 
 
@@ -764,7 +865,9 @@ def prompt_hook():
 	if proto == "antigravity" and int(raw.get("invocationNum") or 0) != 0:
 		P.emit_context_injection(proto, "PreInvocation", None)
 		return 0
-	_context_hook("prompt", data.get("hook_event_name") or "UserPromptSubmit", data.get("prompt") if isinstance(data.get("prompt"), str) else "", data, protocol=proto)
+	reasons = guard_reasons(data)
+	extra = [_submod("precompact_guard").critical_text(reasons, "prompt")] if reasons else None
+	_context_hook("prompt", data.get("hook_event_name") or "UserPromptSubmit", data.get("prompt") if isinstance(data.get("prompt"), str) else "", data, protocol=proto, extra=extra)
 	return 0
 
 
@@ -837,6 +940,20 @@ def compaction_reinject_text(data):
 	return text
 
 
+def guard_reasons(data):
+	"""10.10.0: why the master's handover/memory is stale while the context is over the soft limit (list, [] = fine, fails open)."""
+	try:
+		G = _submod("precompact_guard")
+		tp = os.path.expanduser(str(data.get("transcript_path") or ""))
+		if not tp or not os.path.isfile(tp):
+			return []
+		lim = P.context_limits(P.provider_of_transcript(tp), CONFIG, P.saved_settings(STATE, CONFIG), model=P.last_model(tp) or None, state=STATE)
+		return G.stale_reasons(PROJECT, STATE, CONFIG, HANDOVER, data, lim["master_soft"],
+		                       lambda path: P.last_context_tokens(path, main_only=True))
+	except Exception:
+		return []
+
+
 def _compaction_event(name, proto, data):
 	"""PreCompact / PreCompress / PostCompact of the main session: snapshot + summary instructions, or record the finished compaction.
 
@@ -874,6 +991,11 @@ def event_hook():
 	ev = HOOK_EVENT_NAMES.get(name)
 	if ev:
 		plugin_hook_event(ev, data)
+	if name == "PreCompact" and proto == "claude" and not data.get("agent_id"):
+		reasons = guard_reasons(data)	# 10.10.0: no compaction before the handover is rewritten
+		if reasons:
+			print(json.dumps({"decision": "block", "reason": _submod("precompact_guard").critical_text(reasons)}))
+			return 0
 	if name in ("PreCompact", "PreCompress", "PostCompact") and not data.get("agent_id"):
 		try:
 			_compaction_event(name, proto, data)
@@ -917,17 +1039,26 @@ def _maybe_auto_reindex(tool, tool_input):
 	if not os.path.isfile(script):
 		return
 	stamp_path = os.path.join(STATE, "auto-reindex.json")
-	st = _read_json(stamp_path, {})
 	key = "doc" if is_doc else "code"
 	now = time.time()
-	if now - float(st.get(key) or 0) < cooldown:
-		return
-	st[key] = now
-	_write_json(stamp_path, st)
+	due = []
+
+	def stamp(st):
+		"""Record the index time unless the cooldown has not passed."""
+		if now - float(st.get(key) or 0) < cooldown:
+			return None
+		st[key] = now
+		due.append(True)
+		return st
 	try:
-		subprocess.Popen([sys.executable, "-I", script, "index"], cwd=PROJECT,
-		                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-		                 start_new_session=not is_windows())
+		locked_json_update(stamp_path, stamp)
+	except Exception:
+		return
+	if not due:
+		return
+	try:
+		subprocess.Popen([sys.executable, "-I", script, "index"], cwd=PROJECT, **detach_kwargs(),
+		                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 	except Exception:
 		pass
 
@@ -998,6 +1129,18 @@ def plugin_command(cmd, args):
 	return True
 
 
+KNOWN_PLUGIN_COMMANDS = {"improvements": "master_notes", "q-request": "master_notes", "q-requests": "master_notes",
+                         "q-promote": "master_notes", "q-dismiss": "master_notes"}	# example-plugin commands the kit knows by name
+
+
+def known_plugin_command_notice(cmd):
+	"""Return "<cmd>: provided by plugin <name>, not installed" when CMD belongs to a known example plugin that did not load, else None."""
+	name = KNOWN_PLUGIN_COMMANDS.get(cmd)
+	if not name or cmd in BUILTIN_COMMANDS or cmd in _PLUGIN_CMDS:
+		return None
+	return "%s: provided by plugin %s, not installed (copy examples/plugins/%s.py to the plugins folder)" % (cmd, name, name)
+
+
 def plugins_cmd(check=False):
 	"""`plugins [--check]`: one line per plugin (state, version, what it registered). --check: exit 1 when a plugin failed, was
 	skipped or had a registration refused (loads and registers the plugins, runs none of their commands or callbacks)."""
@@ -1031,6 +1174,9 @@ def plugins_cmd(check=False):
 		for w in r["warnings"]:
 			bad += 1
 			print("WARNING  %s: %s" % (r["name"], w))
+	n_err = plugin_error_count()
+	if n_err:
+		print("plugin callback failures logged: %d (STATE/plugin-errors.jsonl)" % n_err)
 	if check:
 		print("plugins --check: %s" % ("OK" if not bad else "%d problem(s)" % bad))
 		return 1 if bad else 0

@@ -21,6 +21,7 @@ FAIL = [0]
 
 
 def ok(cond, what):
+	"""Print a PASS or FAIL line for COND and count the failures."""
 	print(("PASS " if cond else "FAIL ") + what)
 	if not cond:
 		FAIL[0] = 1
@@ -33,7 +34,7 @@ os.makedirs(os.path.join(P, "docs", "agent-status"))
 src = ARGS[0]
 if os.path.isdir(src):
 	shutil.copytree(os.path.join(src, "session-master-kit"), os.path.join(P, "session-master-kit"),
-	                ignore=shutil.ignore_patterns("__pycache__", "session-master.json", "plugins", "briefs"))
+	                ignore=shutil.ignore_patterns("__pycache__", "session-master-config.json", "plugins", "briefs"))
 	for n in ("examples/hooks/claude.settings.hooks.example.json", "examples/hooks/claude.settings.hooks.windows.example.json", "session-master-config.json"):
 		if os.path.exists(os.path.join(src, n)):
 			shutil.copy(os.path.join(src, n), P)
@@ -48,11 +49,13 @@ PY = sys.executable
 
 
 def M(*a, stdin=None, env=None):
+	"""Run master.py with the arguments A; return (exit code, output)."""
 	r = subprocess.run([PY, "-I", MASTER] + list(a), input=stdin, capture_output=True, text=True, env=env or ENV, timeout=120)
 	return r.returncode, r.stdout + r.stderr
 
 
 def sleeper(sec=60):
+	"""Start a Python process that sleeps SEC seconds."""
 	return subprocess.Popen([PY, "-c", "import time;time.sleep(%d)" % sec], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -66,6 +69,7 @@ def load_master(env):
 
 
 def real_tests():
+	"""Run the checks that need the real platform."""
 	print("== real tests on", sys.platform)
 	rc, out = M("platform-check")
 	ok(rc == 0, "platform-check exit 0")
@@ -160,12 +164,15 @@ def real_tests():
 
 
 class FakeCompleted:
+	"""Stand-in for subprocess.CompletedProcess."""
 	def __init__(self, stdout=b"", returncode=0):
+		"""Store STDOUT and RETURNCODE."""
 		self.stdout = stdout
 		self.returncode = returncode
 
 
 def mock_tests():
+	"""Run the checks of the Windows code paths against mocked system calls."""
 	print("== mock tests (Windows paths on", sys.platform, ")")
 	m = load_master(ENV)
 	m.PLATFORM = "win32"
@@ -184,6 +191,7 @@ def mock_tests():
 	table = [{"p": 100, "pp": 4, "c": cl, "s": 1700000000}, {"p": 200, "pp": 100, "c": "C:\\Windows\\System32\\cmd.exe", "s": 1700000100},
 	         {"p": 300, "pp": 999, "c": "", "s": 0}]
 	def fake_run(args, **kw):
+		"""Fake subprocess.run: record ARGS and return the prepared process table."""
 		calls.append(args)
 		return FakeCompleted(json.dumps(table).encode())
 	real_run = m.subprocess.run
@@ -219,6 +227,7 @@ def mock_tests():
 	fake.LK_NBLCK, fake.LK_UNLCK = 2, 0
 	state = {"locked": False, "calls": []}
 	def locking(fd, mode, n):
+		"""Fake msvcrt.locking: record the call and fail for a non-blocking lock when set."""
 		state["calls"].append((mode, n))
 		if mode == fake.LK_NBLCK:
 			if state["locked"]:
@@ -238,6 +247,7 @@ def mock_tests():
 	# run_shell / keepawake / hook path
 	seen = {}
 	def fake_run2(args, **kw):
+		"""Fake subprocess.run: record ARGS and kwargs and return an empty success."""
 		seen["args"], seen["kw"] = args, kw
 		return FakeCompleted(b"", 0)
 	m.subprocess.run = fake_run2
@@ -260,6 +270,7 @@ def mock_tests():
 
 
 def main():
+	"""Run the real or the mock checks selected by MODE and report the failure count."""
 	try:
 		if MODE == "real":
 			real_tests()

@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Offline test: a run present in both the token ledger and the session-stats agent rows is counted once."""
+
+import datetime
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import time
+
+ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TMP = tempfile.mkdtemp(prefix="smk-dashdc-")
+for d in ("state", "home", "docs"):
+	os.makedirs(os.path.join(TMP, d), exist_ok=True)
+os.environ.update({
+	"SESSION_MASTER_DIR": os.path.join(TMP, "state"), "CLAUDE_MASTER_DIR": os.path.join(TMP, "state"), "HOME": os.path.join(TMP, "home"),
+	"MASTER_LEDGER_FILE": os.path.join(TMP, "docs", "ledger.jsonl"), "MASTER_TASKS_FILE": os.path.join(TMP, "docs", "open-tasks.md"),
+	"MASTER_QUESTIONS_FILE": os.path.join(TMP, "docs", "open-questions.md"), "MASTER_NO_STATS": "1", "MASTER_NO_CAFFEINE": "1",
+	"SESSION_MASTER_PROJECT_DIR": TMP,
+})
+sys.path.insert(0, os.path.join(ROOT, "session-master-kit"))
+
+
+def _load(name, path):
+	"""Import the kit module from its file and return it."""
+	spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, path))
+	module = importlib.util.module_from_spec(spec)
+	spec.loader.exec_module(module)
+	return module
+
+
+DM = _load("dashdc_dm", "session-master-kit/dashboard_metrics.py")
+M = _load("dashdc_master", "session-master-kit/master.py")
+DM.M = M
+if hasattr(M, "bind_reporting"):
+	M.bind_reporting()
+PQ = _load("dashdc_pq", "session-master-kit/provider_quota.py")
+
+NOW = time.time()
+TS = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW - 600))
+START = time.strftime("%Y-%m-%dT%H:%M", time.gmtime(NOW - 900))
+
+
+def _rows(ledger, stats):
+	"""Write the ledger fixture and return the by_agent rows for the stats fixture."""
+	with open(os.path.join(TMP, "state", "token-ledger.jsonl"), "w", encoding="utf-8") as f:
+		f.write("".join(json.dumps(r) + "\n" for r in ledger))
+	return DM._collect_window_breakdowns(stats)["by_agent"]
+
+
+def _stats(kind, fresh, model="claude-opus-5-5"):
+	"""Build one agent stats row of KIND with FRESH tokens."""
+	return {"file": "agent-%s.jsonl" % kind.replace(" ", ""), "provider": "claude", "kind": kind, "model": model, "start": START, "duration_s": 300, "fresh": fresh}
+
+
+def test_same_job_counted_once():
+	"""A ledger row and a stats row with the same job id are one run: stats tokens, ledger name."""
+	rows = _rows([{"time": TS, "agent": "t7-job-20261214", "tokens": 1000, "model": "opus", "kind": "?"}], [_stats("agent:T7 do the job:opus", 1100)])
+	assert sum(r["weekly_tokens"] for r in rows) == 1100, rows
+	assert [r["agent"] for r in rows] == ["t7-job-20261214"] and rows[0]["weekly_runs"] == 1, rows
+
+
+def test_same_run_by_tokens_counted_once():
+	"""Without a job id the run time and a close token count pair the rows."""
+	rows = _rows([{"time": TS, "agent": "art-x", "tokens": 5000, "model": "opus", "kind": "art"}], [_stats("agent:Paint things:opus", 5200)])
+	assert sum(r["weekly_tokens"] for r in rows) == 5200 and rows[0]["agent"] == "art", rows
+
+
+def test_distinct_agents_both_counted():
+	"""Different jobs, or a token count far apart, stay two rows."""
+	rows = _rows([{"time": TS, "agent": "t7-job-20261214", "tokens": 1000, "model": "opus", "kind": "?"},
+		{"time": TS, "agent": "lone", "tokens": 100, "model": "opus", "kind": "?"}], [_stats("agent:T8 other job:opus", 1100), _stats("agent:Big one:opus", 90000)])
+	assert sum(r["weekly_tokens"] for r in rows) == 1000 + 100 + 1100 + 90000, rows
+	assert sum(r["weekly_runs"] for r in rows) == 4, rows
+
+
+if __name__ == "__main__":
+	failed = 0
+	for name, fn in sorted(globals().items()):
+		if name.startswith("test_") and callable(fn):
+			try:
+				fn()
+				print("PASS", name)
+			except Exception as exc:
+				failed += 1
+				print("FAIL", name, repr(exc))
+	sys.exit(1 if failed else 0)

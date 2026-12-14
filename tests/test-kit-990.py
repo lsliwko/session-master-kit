@@ -22,6 +22,7 @@ fails = 0
 
 
 def ok(cond, what):
+	"""Print a PASS or FAIL line for COND and count the failures."""
 	global fails
 	print(("PASS " if cond else "FAIL ") + what)
 	if not cond:
@@ -29,11 +30,13 @@ def ok(cond, what):
 
 
 def run(*args):
+	"""Run master.py ARGS in the temp project; return (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", M] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=P, timeout=120)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
 def text(path):
+	"""Return the text of the file at PATH."""
 	with open(path, encoding="utf-8") as f:
 		return f.read()
 
@@ -61,13 +64,13 @@ ok(rc == 0 and "not an open question" in err, "--supersedes of a missing questio
 rc, out, err = run("q-add", "--title", "Bad", "--supersedes", "x", "Fine?")
 ok(rc == 2 or rc == 1, "--supersedes with a non-number: usage error, nothing added")
 # ---- e) context cap switch
-json.dump({}, open(os.path.join(P, ".claude", "session-master.json"), "w"))
+json.dump({}, open(os.path.join(P, ".claude", "session-master-config.json"), "w"))
 rc, out, err = run("claim", "tester")
 ok("CONTEXT CAP hook NOT installed" in out + err, "claim warns about the missing cap hook by default")
-json.dump({"context_cap_hook": "on"}, open(os.path.join(P, ".claude", "session-master.json"), "w"))
+json.dump({"context_cap_hook": "on"}, open(os.path.join(P, ".claude", "session-master-config.json"), "w"))
 rc, out, err = run("claim", "tester")
 ok("CONTEXT CAP hook NOT installed" in out + err, '"context_cap_hook": "on" keeps the warning')
-json.dump({"context_cap_hook": "off"}, open(os.path.join(P, ".claude", "session-master.json"), "w"))
+json.dump({"context_cap_hook": "off"}, open(os.path.join(P, ".claude", "session-master-config.json"), "w"))
 rc, out, err = run("claim", "tester")
 ok("CONTEXT CAP hook NOT installed" not in out + err, '"context_cap_hook": "off" silences the claim warning')
 import importlib.util
@@ -86,12 +89,13 @@ hin = json.dumps({"session_id": "s1", "transcript_path": tr}).encode()
 
 
 def hook_out():
+	"""Run the context-cap hook on the prepared input and return its stdout."""
 	r = subprocess.run([sys.executable, "-I", hook], input=hin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=P, timeout=60)
 	return r.stdout
-json.dump({"context_cap_hook": "on"}, open(os.path.join(P, ".claude", "session-master.json"), "w"))
+json.dump({"context_cap_hook": "on"}, open(os.path.join(P, ".claude", "session-master-config.json"), "w"))
 ok(b"CONTEXT CAP" in hook_out(), 'context-cap-hook.py fires for a 900k-token agent with "context_cap_hook": "on" (control)')
 shutil.rmtree(os.path.join(T, "state"), ignore_errors=True)
-json.dump({"context_cap_hook": "off"}, open(os.path.join(P, ".claude", "session-master.json"), "w"))
+json.dump({"context_cap_hook": "off"}, open(os.path.join(P, ".claude", "session-master-config.json"), "w"))
 ok(b"CONTEXT CAP" not in hook_out(), 'context-cap-hook.py stays silent with "context_cap_hook": "off"')
 # ---- a) proc-wait re-arm hint
 if os.name != "nt":

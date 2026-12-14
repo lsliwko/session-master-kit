@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """PreToolUse hook for Claude Code's Agent tool (session-master kit v2).
 
-Blocks starting a sub-agent whose brief (prompt) does not tell it to read the project's hard-rules file first.
-Config (optional) in session-master-kit/session-master.json (or the older .claude/session-master.json):
+Blocks starting a sub-agent whose brief (prompt) does not mention the project's hard-rules file (the text of `hard_rules_file`).
+Config (optional) in session-master-kit/session-master-config.json (or the older .claude/session-master-config.json):
   "hard_rules_file": "docs/hard-rules.md"                 (text that must appear in every brief)
   "brief_hook_exempt_types": ["web-fetch", "claude-code-guide", "statusline-setup", "Explore"]   (read-only agent types)
   "messages": {"brief_hook_blocked": "..."}                (10.0.0: own block text; {rules} = hard_rules_file, {template} = brief template)
@@ -18,25 +18,26 @@ P = importlib.util.module_from_spec(_pspec)
 _pspec.loader.exec_module(P)
 sys.dont_write_bytecode = _prev_bc
 
-# 10.0.0: installed in <project>/session-master-kit/ -> the project is the folder above it
-PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (P.env_project_dir() or os.getcwd())
+# Installed in <project>/session-master-kit/ -> the project is the folder above it
+PROJECT = P.project_dir(KIT_DIR)
 CONFIG = P.load_config(PROJECT, KIT_DIR)
-RULES = CONFIG.get("hard_rules_file", "docs/hard-rules.md")
-EXEMPT = set(CONFIG.get("brief_hook_exempt_types", P.DEFAULT_EXEMPT_AGENT_TYPES))
-TEMPLATE = (CONFIG.get("tooling") or {}).get("template") or "session-master-kit/templates/brief-template.md"
+_TOOLING = CONFIG.get("tooling") if isinstance(CONFIG.get("tooling"), dict) else {}
+RULES = str(CONFIG.get("hard_rules_file") or "docs/hard-rules.md")
+_exempt = CONFIG.get("brief_hook_exempt_types", P.DEFAULT_EXEMPT_AGENT_TYPES)
+EXEMPT = set(_exempt) if isinstance(_exempt, (list, tuple, set)) else set(P.DEFAULT_EXEMPT_AGENT_TYPES)
+TEMPLATE = _TOOLING.get("template") or "session-master-kit/templates/brief-template.md"
+STATUS_DIR = str(_TOOLING.get("status_dir") or "docs/agent-status").strip("/\\") + "/"	# where agents' status files live (same setting as master.py)
 BLOCKED = ('Blocked: every agent brief must start with "Read {rules} first (whole) and write `Hard rules read: {rules}` at the top of '
            'your status file." (template: {template}). Add it and start the agent again.')
 
 def task_name_hint(inp):
-	"""T85: non-blocking hint when the Agent description lacks T<n> of the tasks the brief's registered agent serves (never raises)."""
+	"""Non-blocking hint when the Agent description lacks T<n> of the tasks the brief's registered agent serves (never raises)."""
 	try:
 		import re
-		m = re.search(r"([\w.\-]+)\.md", (inp.get("prompt") or "").split("agent-status/", 1)[1])
+		m = re.search(r"([\w.\-]+)\.md", (inp.get("prompt") or "").split(STATUS_DIR, 1)[1])
 		job = m.group(1)
-		# 10.8.1: same state dir as master.py: env, else config "state_dir", else ~/.cache/claude-master/<project folder name>
-		state = P.env_state_dir() or (os.path.normpath(os.path.join(PROJECT, os.path.expanduser(CONFIG["state_dir"]))) if CONFIG.get("state_dir")
-		                              else os.path.expanduser("~/.cache/claude-master/" + os.path.basename(PROJECT)))
-		with open(os.path.join(state, "procs.json")) as f:
+		state = P.state_dir(PROJECT, CONFIG)	# same state folder as master.py
+		with open(os.path.join(state, "procs.json"), encoding="utf-8") as f:
 			tasks = []
 			for e in json.load(f):
 				if e.get("kind") == "agent" and job in (e.get("agent"), e.get("agent_id")) and e.get("tasks"):
@@ -63,9 +64,11 @@ proto, data = P.normalize_hook_payload(raw)
 if data.get("tool_name") != "Agent":
 	sys.exit(P.emit_pre_tool_result(proto))
 inp = data.get("tool_input") or {}
-if inp.get("subagent_type") in EXEMPT:
+if not isinstance(inp.get("prompt"), str):
+	inp = dict(inp, prompt=str(inp.get("prompt") or ""))
+if str(inp.get("subagent_type")) in EXEMPT:
 	sys.exit(P.emit_pre_tool_result(proto))
-if RULES in (inp.get("prompt") or ""):
+if RULES in str(inp.get("prompt") or ""):
 	# model check: coding briefs should run on the mid tier unless the brief records a reason (MODEL: X (reason: ...))
 	model = str(inp.get("model") or "").strip()
 	prov = P.env_provider_hint() or "claude"

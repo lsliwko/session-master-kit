@@ -26,11 +26,12 @@ ENV.update(HOME=HOME, USERPROFILE=HOME, CLAUDE_SESSION_PID=str(os.getpid()), MAS
 M = os.path.join(R, "session-master-kit", "master.py")
 PD = os.path.join(R, "session-master-kit", "plugins")
 STATE = os.path.join(HOME, ".cache", "claude-master", "repo")	# documented default: ~/.cache/claude-master/<project folder name>/
-CFG = os.path.join(R, ".claude", "session-master.json")
+CFG = os.path.join(R, ".claude", "session-master-config.json")
 fails = 0
 
 
 def ok(cond, what):
+	"""Print a PASS or FAIL line for COND and count the failures."""
 	global fails
 	print(("PASS " if cond else "FAIL ") + what)
 	if not cond:
@@ -38,22 +39,26 @@ def ok(cond, what):
 
 
 def run(*args, stdin=None):
+	"""Run master.py ARGS (stdin STDIN); return (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", M] + list(args), input=stdin.encode() if stdin else None, stdout=subprocess.PIPE,
 	                   stderr=subprocess.PIPE, env=ENV, cwd=R, timeout=120)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
 def config(c):
+	"""Write the config C."""
 	with open(CFG, "w", encoding="utf-8") as f:
 		json.dump(c, f, indent=1)
 
 
 def sha(p):
+	"""Return the SHA-256 of the file P."""
 	with open(p, "rb") as f:
 		return hashlib.sha256(f.read()).hexdigest()
 
 
 def hook(tool, inp):	# the PreToolUse JSON Claude Code pipes into `master.py hook`
+	"""Pipe a PreToolUse payload for TOOL and INP into `master.py hook`; return the result."""
 	return run("hook", stdin=json.dumps({"session_id": "s1", "hook_event_name": "PreToolUse", "cwd": R, "tool_name": tool, "tool_input": inp}))
 
 

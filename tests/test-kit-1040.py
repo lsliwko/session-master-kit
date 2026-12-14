@@ -16,6 +16,7 @@ if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
 
 
 def _load(name):
+	"""Import the kit module from its file and return it."""
 	spec = importlib.util.spec_from_file_location(name, os.path.join(KIT_DIR, name + ".py"))
 	mod = importlib.util.module_from_spec(spec)
 	spec.loader.exec_module(mod)
@@ -85,6 +86,7 @@ class TestProviderDetection(unittest.TestCase):
 		self.assertNotIn("Claude process PID", result.stdout)
 
 	def test_detect_provider_cmd(self):
+		"""Check: detect provider cmd."""
 		self.assertEqual(P.detect_provider_cmd("/usr/local/bin/claude --resume"), "claude")
 		self.assertEqual(P.detect_provider_cmd("node /opt/lib/claude-code/cli.js"), "claude")
 		self.assertEqual(P.detect_provider_cmd("/Users/u/.gemini/bin/agy --hub --add-dir=/repo"), "gemini")
@@ -106,6 +108,7 @@ class TestProviderDetection(unittest.TestCase):
 		self.assertIsNone(P.detect_provider_cmd("/usr/bin/python3 server.py"))
 
 	def test_model_tiers(self):
+		"""Check: model tiers."""
 		self.assertEqual(P.resolve_model_tier("top", provider="claude"), "opus")
 		self.assertEqual(P.resolve_model_tier("mid", provider="claude"), "sonnet")
 		self.assertEqual(P.resolve_model_tier("light", provider="claude"), "haiku")
@@ -215,6 +218,7 @@ class TestMultiProtocolHooks(unittest.TestCase):
 				self.assertEqual(json.load(f)[0]["agent_id"], "codex-example")
 
 	def test_codex_patch_checks_all_paths(self):
+		"""Check: codex patch checks all paths."""
 		with tempfile.TemporaryDirectory() as state:
 			with open(os.path.join(state, "file-locks.json"), "w") as f:
 				json.dump({"locked file": {"session_id": "other", "owner": "test"}}, f)
@@ -229,6 +233,7 @@ class TestMultiProtocolHooks(unittest.TestCase):
 			self.assertEqual(_run_hook(["codex-patch-hook.py"], event, {"SESSION_MASTER_DIR": state}).returncode, 0)
 
 	def test_agent_brief_hook_claude(self):
+		"""Check: agent brief hook claude."""
 		bad = _run_hook(["agent-brief-hook.py"], {"tool_name": "Agent", "tool_input": {"subagent_type": "general-purpose", "prompt": "Do work"}})
 		self.assertEqual(bad.returncode, 2)
 		self.assertIn("docs/hard-rules.md", bad.stderr)
@@ -237,6 +242,7 @@ class TestMultiProtocolHooks(unittest.TestCase):
 		self.assertEqual(ok.returncode, 0)
 
 	def test_agent_brief_hook_antigravity(self):
+		"""Check: agent brief hook antigravity."""
 		bad = _run_hook(["agent-brief-hook.py"], {"toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Role": "Coder", "Prompt": "Do work"}}})
 		self.assertEqual(bad.returncode, 0)
 		out = json.loads(bad.stdout)
@@ -252,16 +258,19 @@ class TestMultiProtocolHooks(unittest.TestCase):
 		self.assertEqual(json.loads(exempt.stdout)["decision"], "allow")
 
 	def test_master_hook_antigravity_edit_allow(self):
+		"""Check: master hook antigravity edit allow."""
 		res = _run_hook(["master.py", "hook"], {"toolCall": {"name": "edit_file", "args": {"Path": "README.md"}}})
 		self.assertEqual(res.returncode, 0)
 		self.assertEqual(json.loads(res.stdout)["decision"], "allow")
 
 	def test_write_gate_hook_antigravity_allow(self):
+		"""Check: write gate hook antigravity allow."""
 		res = _run_hook(["write-gate-hook.py"], {"toolCall": {"name": "write_file", "args": {"Path": "README.md"}}})
 		self.assertEqual(res.returncode, 0)
 		self.assertEqual(json.loads(res.stdout)["decision"], "allow")
 
 	def test_gemini_cli_and_codex_normalization(self):
+		"""Check: gemini cli and codex normalization."""
 		proto_g, norm_g = P.normalize_hook_payload({"hook_event_name": "BeforeTool", "tool_name": "run_shell_command", "tool_input": {"command": "ls"}})
 		self.assertEqual(proto_g, "gemini-cli")
 		self.assertEqual(norm_g["tool_name"], "Bash")
@@ -277,6 +286,7 @@ class TestMultiProviderTranscripts(unittest.TestCase):
 	"""Transcript format detection, token and context extraction for each provider's transcript layout."""
 
 	def test_antigravity_transcript_parse_and_context(self):
+		"""Check: antigravity transcript parse and context."""
 		with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as f:
 			f.write(json.dumps({"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-10T20:00:00Z", "content": "Hello"}) + "\n")
 			f.write(json.dumps({
@@ -388,10 +398,13 @@ class TestMultiProviderTranscripts(unittest.TestCase):
 
 
 class TestAgentModelCheck(unittest.TestCase):
+	"""Tests for the model policy check of the agent brief hook."""
 	def _ev(self, prompt, **kw):
+		"""Build a PreToolUse event for the Agent tool with PROMPT."""
 		return {"hook_event_name": "PreToolUse", "tool_name": "Agent", "tool_input": dict({"prompt": prompt}, **kw)}
 
 	def test_model_policy(self):
+		"""Check: model policy."""
 		env = {"SESSION_MASTER_PROVIDER": "claude"}
 		base = "Read docs/hard-rules.md first. MODEL: %s"
 		r = _run_hook(["agent-brief-hook.py"], self._ev(base % "opus", model="opus"), env)

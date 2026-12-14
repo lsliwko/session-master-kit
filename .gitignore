@@ -2,3 +2,8 @@ __pycache__/
 *.pyc
 .DS_Store
 *.flock
+# benchmark output of older runs (the scripts now write to ~/.cache/session-master-kit/bench)
+bench/.cache/
+bench/results/
+# per-project dashboard pid/log files
+session-master-kit/.state/

@@ -20,6 +20,7 @@ PLUGIN_VERSION = "1.0.0"
 
 
 def _load_pq(kit_dir):
+	"""Import provider_quota.py from KIT_DIR."""
 	path = os.path.join(kit_dir, "provider_quota.py")
 	if not os.path.isfile(path):
 		return None
@@ -63,6 +64,7 @@ def register(api):
 			return {}
 
 	def cmd_quota(raw_args):
+		"""Run `quota` with RAW_ARGS and print the result."""
 		rc = pq.main(list(raw_args or []))
 		if rc:
 			sys.exit(rc)
@@ -75,6 +77,7 @@ def register(api):
 	)
 
 	def _brief_quota_warnings(job, model, board):
+		"""Return quota warnings for the brief of JOB."""
 		try:
 			all_q = pq.probe_all_providers(state_dir=_state_root(), general_settings=_read_gs())
 			warns = []
@@ -90,6 +93,7 @@ def register(api):
 	api.brief_pitfalls(_brief_quota_warnings)
 
 	def _status_summary():
+		"""Return the one-line quota summary for the status output."""
 		try:
 			all_q = pq.probe_all_providers(state_dir=_state_root(), general_settings=_read_gs())
 			flagged = []

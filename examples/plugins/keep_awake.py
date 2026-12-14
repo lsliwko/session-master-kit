@@ -1,6 +1,6 @@
 """Keep awake: holds one keep-awake process while work runs (`master.py keep-awake [MINUTES|stop|status]`).
 
-Install: copy this file to session-master-kit/plugins/keep_awake.py. Optional config in session-master-kit/session-master.json:
+Install: copy this file to session-master-kit/plugins/keep_awake.py. Optional config in session-master-kit/session-master-config.json:
   "plugins": {"keep_awake": {"minutes": 60, "on_events": ["agent_add", "proc_add"]}}
 macOS: `caffeinate -dimsu -t SECONDS`; Linux: `systemd-inhibit --what=idle:sleep sleep SECONDS`; Windows: a Python child that calls
 SetThreadExecutionState. Systems without such a tool: the command reports "unsupported" and does nothing.
@@ -21,6 +21,7 @@ _WIN = ("import ctypes,time;ctypes.windll.kernel32.SetThreadExecutionState(0x800
 
 
 def _argv(seconds):
+	"""Return the platform command that keeps the machine awake for SECONDS."""
 	if sys.platform == "darwin" and shutil.which("caffeinate"):
 		return ["caffeinate", "-dimsu", "-t", str(seconds)]
 	if sys.platform.startswith("linux") and shutil.which("systemd-inhibit"):
@@ -31,6 +32,7 @@ def _argv(seconds):
 
 
 def _alive(pid):
+	"""Return True when process PID is running."""
 	if not pid:
 		return False
 	if sys.platform == "win32":
@@ -44,17 +46,20 @@ def _alive(pid):
 
 
 def _detach():
+	"""Return the Popen options that detach the child process."""
 	if sys.platform == "win32":
 		return {"creationflags": 0x00000008 | 0x00000200}	# DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
 	return {"start_new_session": True}
 
 
 def register(api):
+	"""Register the keep-awake command and hooks."""
 	cfg = api.config()
 	default_minutes = float(cfg.get("minutes", 60))
 	path = api.state_path("keep-awake.json")
 
 	def read():
+		"""Return the stored keep-awake state."""
 		try:
 			with open(path) as f:
 				return json.load(f)
@@ -62,10 +67,12 @@ def register(api):
 			return {}
 
 	def write(d):
+		"""Store the keep-awake state D."""
 		with open(path, "w") as f:
 			json.dump(d, f)
 
 	def stop():
+		"""Stop the running keep-awake process."""
 		st = read()
 		if _alive(st.get("pid")):
 			try:
@@ -78,6 +85,7 @@ def register(api):
 		write({})
 
 	def start(minutes):
+		"""Start a keep-awake process for MINUTES."""
 		argv = _argv(max(1, int(minutes * 60)))
 		if not argv:
 			write({"unsupported": True})
@@ -93,12 +101,14 @@ def register(api):
 		return "keep-awake: on until %s (pid %d)" % (time.strftime("%H:%M", time.localtime(until)), p.pid)
 
 	def status_line():
+		"""Return the keep-awake line for the status output."""
 		st = read()
 		if st.get("until", 0) > time.time() and _alive(st.get("pid")):
 			return "keep-awake: on until %s (pid %s)" % (time.strftime("%H:%M", time.localtime(st["until"])), st["pid"])
 		return "keep-awake: off" + ("" if _argv(1) else " (unsupported on this system)")
 
 	def command(args):
+		"""Run `keep-awake` ARGS: minutes, status or stop."""
 		a = args[0] if args else str(default_minutes)
 		if a == "status":
 			print(status_line())
@@ -114,6 +124,7 @@ def register(api):
 		return 0
 
 	def on_event(payload):
+		"""Renew the keep-awake period on a session event."""
 		start(default_minutes)
 
 	api.command("keep-awake", command, help="keep the machine awake for MINUTES (default from config), stop, status",

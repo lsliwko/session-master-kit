@@ -18,7 +18,9 @@ if WHEEL:
 
 
 class Setup(unittest.TestCase):
+    """The setup command: hooks merge, backup, repeat runs and the offline wheel."""
     def setUp(self):
+        """Create the temp project, home folder and environment."""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name)
@@ -31,20 +33,24 @@ class Setup(unittest.TestCase):
         self.settings = self.project / ".claude/settings.json"
 
     def command(self, *args, cwd=None, stdin="", code=0):
+        """Run ARGS in the project (stdin STDIN) and check the exit code is CODE; return the result."""
         result = subprocess.run(args, input=stdin, cwd=cwd or self.project, env=self.env,
                                 capture_output=True, text=True, timeout=40)
         self.assertEqual(result.returncode, code, result.stderr)
         return result.stdout
 
     def setup(self, *args, **kwargs):
+        """Run `installer.py setup` with ARGS."""
         return self.command(sys.executable, "-IB", KIT / "installer.py", "setup", *args, **kwargs)
 
     def test_detection_preview_and_refusal(self):
+        """Check: detection preview and refusal."""
         self.assertIn(".claude/settings.json", self.setup("--dry-run").replace("\\", "/"))
         self.setup("--provider", "claude", stdin="n\n", code=1)
         self.assertEqual(list(self.project.iterdir()), [])
 
     def test_merge_backup_and_repeat(self):
+        """Setup merges hooks with a backup of the old file; a second run changes nothing."""
         template = "hooks.claude" + (".windows" if os.name == "nt" else "") + ".example.json"
         existing = json.loads((KIT / "templates" / template).read_text())["hooks"]["PreToolUse"][0]
         existing["hooks"] = [dict(existing["hooks"][0], timeout=123), {"command": "custom"}]
@@ -67,6 +73,7 @@ class Setup(unittest.TestCase):
         self.assertEqual(len(list(self.project.rglob("*.bak*"))), 1)
 
     def test_invalid_files_remain_untouched(self):
+        """Check: invalid files remain untouched."""
         self.settings.parent.mkdir()
         for invalid in ("{", "[]", '{"hooks": []}', '{"hooks":{}, "hooks":{}}', '{"hooks":{"PreToolUse":{}}}'):
             self.settings.write_text(invalid)
@@ -76,14 +83,16 @@ class Setup(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "symlink permissions vary on Windows")
     def test_no_symlink_escape(self):
+        """Check: no symlink escape."""
         (self.project / ".claude").symlink_to(self.env["HOME"], target_is_directory=True)
         self.setup("--provider", "claude", "--yes", code=2)
         self.assertFalse(self.settings.exists())
 
     @unittest.skipUnless(WHEEL, "pass --wheel with setuptools 70.1+ and pip installed")
     def test_offline_wheel(self):
+        """A wheel built offline from a source copy contains every kit file."""
         src = self.base / "source"
-        shutil.copytree(KIT, src / KIT.name, ignore=shutil.ignore_patterns(".state", "plugins", "briefs", "session-master.json", "__pycache__"))
+        shutil.copytree(KIT, src / KIT.name, ignore=shutil.ignore_patterns(".state", "plugins", "briefs", "session-master-config.json", "__pycache__"))
         for file in ("README.md", "LICENSE", "pyproject.toml"):
             shutil.copy(ROOT / file, src)
         pip = (sys.executable, "-I", "-m", "pip")
@@ -97,6 +106,7 @@ class Setup(unittest.TestCase):
         self.command(sys.executable, "-I", "-m", "venv", "--without-pip", venv)
         self.command(*pip, "--python", venv, "install", "--no-deps", wheel)
         def script(name):
+            """Return the path of the console script NAME in the temp virtual environment."""
             return venv / "Scripts" / (name + ".exe") if os.name == "nt" else venv / "bin" / name
         self.assertIn("setup", self.command(script("session-master-kit"), "--help"))
         self.assertEqual(self.command(script("smk"), "--version").strip(), (KIT / "VERSION").read_text().strip())

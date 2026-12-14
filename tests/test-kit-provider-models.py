@@ -14,6 +14,7 @@ ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os
 
 
 def _load(name, path):
+	"""Import the kit module from its file and return it."""
 	spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, path))
 	module = importlib.util.module_from_spec(spec)
 	spec.loader.exec_module(module)
@@ -25,22 +26,28 @@ D = _load("dashboard_models_test", "session-master-kit/dashboard.py")
 
 
 class _Response:
+	"""Minimal urlopen response returning a JSON payload."""
 	status = 200
 
 	def __init__(self, payload):
+		"""Keep the PAYLOAD."""
 		self.payload = payload
 
 	def __enter__(self):
+		"""Return the response as the context."""
 		return self
 
 	def __exit__(self, *_args):
+		"""Do not swallow exceptions."""
 		return False
 
 	def read(self):
+		"""Return the payload as JSON bytes."""
 		return json.dumps(self.payload).encode("utf-8")
 
 
 def test_ollama_env_override_and_legacy_list():
+	"""Check: ollama env override and legacy list."""
 	with mock.patch.dict(os.environ, {"SESSION_MASTER_OLLAMA_MODELS": " qwen:latest, ,llama3,qwen:latest"}, clear=False):
 		assert P.probe_ollama_models() == ("available", ["qwen:latest", "llama3"])
 		assert P.detect_ollama_models() == ["qwen:latest", "llama3"]
@@ -49,6 +56,7 @@ def test_ollama_env_override_and_legacy_list():
 
 
 def test_ollama_metadata_probe_statuses_and_timeout_bound():
+	"""Check: ollama metadata probe statuses and timeout bound."""
 	with mock.patch.dict(os.environ, {"OLLAMA_HOST": "localhost:11434"}, clear=True):
 		with mock.patch.object(urllib.request, "urlopen", return_value=_Response({"models": [{"name": "qwen:latest"}, {"model": "llama3"}]})) as urlopen:
 			assert P.probe_ollama_models(timeout=30) == ("available", ["qwen:latest", "llama3"])
@@ -67,6 +75,7 @@ def test_ollama_metadata_probe_statuses_and_timeout_bound():
 
 
 def test_dashboard_provider_catalog_filters_and_messages():
+	"""Check: dashboard provider catalog filters and messages."""
 	original = (D.M.CONFIG, D.M.STATE, D.PQ, D.MQ)
 	try:
 		D.M.CONFIG = {"model_tiers": {"ollama": {"mid": "configured-only"}}}
@@ -84,7 +93,7 @@ def test_dashboard_provider_catalog_filters_and_messages():
 			local = next(row for row in catalog if row["id"] == "ollama")
 			assert local["models"] == ["installed:latest"]
 			assert "configured-only" not in local["models"]
-			hosted = next(row for row in catalog if row["id"] == "claude")
+			hosted = next(row for row in catalog if row["id"] == "cursor")
 			assert hosted["models_detail"] == [] and hosted["models"] == []
 			gpt = next(row for row in catalog if row["id"] == "gpt")
 			assert gpt["available_models"] == ["gpt-6.3-astra"] and "gpt-6.3-astra" in D._render_provider_model_availability(gpt)
@@ -102,7 +111,7 @@ def test_dashboard_provider_catalog_filters_and_messages():
 			assert "availability not verified" in D._render_provider_model_availability({"is_local": False, "models": ["unverified-tier"], "models_detail": [], "model_discovery": "unsupported"})
 			assert "unverified-tier" not in D._render_provider_model_availability({"is_local": False, "models": ["unverified-tier"], "models_detail": [], "model_discovery": "unsupported"})
 			hosted_html = D._render_provider_model_availability(hosted)
-			for m in ("opus", "sonnet", "haiku"):
+			for m in ("sonnet", "cursor-fast", "opus"):
 				assert m in hosted_html, hosted_html
 			assert "Built-in tier map" in hosted_html and "not verified" in hosted_html
 			D.PQ.probe_codex_models.return_value = None
@@ -119,6 +128,7 @@ def test_dashboard_provider_catalog_filters_and_messages():
 
 
 def test_provider_task_defaults():
+	"""Check: provider task defaults."""
 	config = {"report": {"activities_add": [{"name": "audit"}]}, "general_settings": {
 		"provider_rules": {"gpt": {"activities": ["review"], "complexity": "low", "instructions": "Keep me"}}}}
 	with tempfile.TemporaryDirectory() as tmp, mock.patch.object(D.M, "STATE", tmp), \
@@ -150,6 +160,7 @@ def test_provider_task_defaults():
 
 
 def test_task_model_override_requires_installed_local_model():
+	"""Check: task model override requires installed local model."""
 	original_detect = D.P.probe_ollama_models
 	original_run = D.subprocess.run
 	original_save = D._save_task_model_override
@@ -175,6 +186,7 @@ def test_task_model_override_requires_installed_local_model():
 
 
 def test_codex_catalog_pages_and_failures():
+	"""Check: codex catalog pages and failures."""
 	requests = []
 	pages = iter([{"data": [{"model": "a"}, {"model": "private", "hidden": True}], "nextCursor": "p2"},
 	              {"data": [{"id": "b"}, {"model": "a"}], "nextCursor": None}])
@@ -188,7 +200,9 @@ def test_codex_catalog_pages_and_failures():
 
 def test_codex_metadata_transport_and_cache():
 	# Simulate the line-oriented server, including one rejected catalog request.
+	"""Check: codex metadata transport and cache."""
 	def server(*_args, **_kwargs):
+		"""Fake Popen for a stdio server that answers with the prepared replies."""
 		proc = mock.Mock()
 		proc.stdout = io.StringIO("\n".join(json.dumps(message) for message in replies))
 		return proc

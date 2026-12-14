@@ -11,7 +11,7 @@ SRC = sys.argv[1]
 T = tempfile.mkdtemp(prefix="kit10-")
 KIT = os.path.join(T, "kit")
 if os.path.isdir(SRC):
-	shutil.copytree(SRC, KIT, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "briefs", "plugins", "session-master.json"))
+	shutil.copytree(SRC, KIT, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "briefs", "plugins", "session-master-config.json"))
 else:
 	zipfile.ZipFile(SRC).extractall(KIT)
 KM = os.path.join(KIT, "session-master-kit", "master.py")
@@ -24,6 +24,7 @@ fails = 0
 
 
 def ok(cond, what):
+	"""Print a PASS or FAIL line for COND and count the failures."""
 	global fails
 	print(("PASS " if cond else "FAIL ") + what)
 	if not cond:
@@ -31,12 +32,14 @@ def ok(cond, what):
 
 
 def run(script, *args, stdin=None, cwd=None, env=None):
+	"""Run SCRIPT with ARGS; return (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", script] + list(args), input=stdin.encode() if stdin else None, stdout=subprocess.PIPE,
 	                   stderr=subprocess.PIPE, env=env or ENV, cwd=cwd or T, timeout=120)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
 def project(name):
+	"""Create a temp project folder NAME with git, .claude and agent-status folders and return its path."""
 	p = os.path.join(T, name)
 	for d in (".git", ".claude", os.path.join("docs", "agent-status")):
 		os.makedirs(os.path.join(p, d), exist_ok=True)
@@ -44,6 +47,7 @@ def project(name):
 
 
 def tree_hash(root):
+	"""Return a SHA-256 over the file names and contents below ROOT."""
 	h = hashlib.sha256()
 	for r, ds, fs in sorted(os.walk(root)):
 		ds.sort()
@@ -56,12 +60,14 @@ def tree_hash(root):
 
 
 def wjson(p, d):
+	"""Write D as JSON to P, creating the folder."""
 	os.makedirs(os.path.dirname(p), exist_ok=True)
 	with open(p, "w", encoding="utf-8") as f:
 		json.dump(d, f, indent=1)
 
 
 def read(p):
+	"""Return the text of the file P."""
 	with open(p, encoding="utf-8") as f:
 		return f.read()
 
@@ -100,8 +106,8 @@ ok(rc == 0 and os.path.isfile(M) and os.path.isfile(os.path.join(R, "session-mas
    and all(os.path.isfile(os.path.join(R, "session-master-kit", "templates", name)) for name in
            ("hooks.antigravity.example.json", "hooks.gemini-cli.example.json", "hooks.cursor.example.json", "hooks.windsurf.example.json", "hooks.copilot.example.json"))
    and os.path.isfile(os.path.join(R, "session-master-kit", "session-procs.py")), "install puts scripts, VERSION, provider hook templates/ into <project>/session-master-kit/")
-ok(not any(os.path.exists(os.path.join(R, "session-master-kit", n)) for n in ("plugins", "briefs", "session-master.json")),
-   "install creates no plugins/, briefs/ or session-master.json (project-owned)")
+ok(not any(os.path.exists(os.path.join(R, "session-master-kit", n)) for n in ("plugins", "briefs", "session-master-config.json")),
+   "install creates no plugins/, briefs/ or session-master-config.json (project-owned)")
 ok(not os.path.exists(os.path.join(R, "tools")) and not os.path.exists(os.path.join(R, "templates")), "install writes no legacy tools/ or root templates/ directory")
 rc, out, err = run(M, "install", R)
 ok(rc == 2 and "kit folder itself" in err, "install into the kit folder it runs from is refused (exit 2)")
@@ -121,15 +127,15 @@ rc, out, err = run(M, "agent-add", "--from", "me", "job-a", "x", "--status", "do
 ok(rc == 0 and os.path.isfile(os.path.join(STATE0, "procs.json")), "default state dir ~/.cache/claude-master/<project folder name>")
 
 # ---- 3. config in the kit folder, older .claude/ location, precedence, state_dir
-KCFG = os.path.join(R, "session-master-kit", "session-master.json")
-LCFG = os.path.join(R, ".claude", "session-master.json")
+KCFG = os.path.join(R, "session-master-kit", "session-master-config.json")
+LCFG = os.path.join(R, ".claude", "session-master-config.json")
 wjson(LCFG, {"state_dir": os.path.join(T, "st-legacy")})
 run(M, "agent-add", "--from", "me", "job-b", "x", "--status", "docs/agent-status/job-b.md")
-ok(os.path.isfile(os.path.join(T, "st-legacy", "procs.json")), "older .claude/session-master.json is still read (state_dir)")
+ok(os.path.isfile(os.path.join(T, "st-legacy", "procs.json")), "older .claude/session-master-config.json is still read (state_dir)")
 wjson(KCFG, {"state_dir": os.path.join(T, "st-kit")})
 run(M, "agent-add", "--from", "me", "job-c", "x", "--status", "docs/agent-status/job-c.md")
 ok(os.path.isfile(os.path.join(T, "st-kit", "procs.json")) and '"job-c"' not in read(os.path.join(T, "st-legacy", "procs.json")),
-   "session-master-kit/session-master.json wins over .claude/session-master.json per key")
+   "session-master-kit/session-master-config.json wins over .claude/session-master-config.json per key")
 os.remove(LCFG)
 wjson(KCFG, {"state_dir": "state-rel"})
 run(M, "agent-add", "--from", "me", "job-d", "x", "--status", "docs/agent-status/job-d.md")
@@ -212,7 +218,7 @@ with open(os.path.join(OLD, "briefs", "old-job.md"), "w") as f:
 	f.write("brief\n")
 with open(os.path.join(OLD, "my-tool.py"), "w") as f:
 	f.write("print('project tool')\n")
-wjson(os.path.join(R2, ".claude", "session-master.json"), {"plugins": {"dirs": ["tools/session-master/plugins"]}, "todo_file": "TODO.md"})
+wjson(os.path.join(R2, ".claude", "session-master-config.json"), {"plugins": {"dirs": ["tools/session-master/plugins"]}, "todo_file": "TODO.md"})
 hooks = {"hooks": {"PreToolUse": [{"matcher": "Edit|Write|Bash", "hooks": [{"type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/tools/session-master/master.py\" hook"}]}],
                    "Stop": [{"hooks": [{"type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/tools/session-master/master.py\" stop-hook"},
                                        {"type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/tools/session-master/my-tool.py\""}]}]}}
@@ -228,14 +234,14 @@ rc, out, err = run(M2, "migrate", "--dry-run")
 ok(rc == 0 and "forward" in out and "tools/session-master/master.py -> session-master-kit/master.py" in out and tree_hash(R2) == h0,
    "migrate --dry-run lists the moves and changes nothing")
 rc, out, err = run(M2, "migrate")
-NEWCFG = os.path.join(R2, "session-master-kit", "session-master.json")
+NEWCFG = os.path.join(R2, "session-master-kit", "session-master-config.json")
 ok(rc == 0 and os.path.isfile(os.path.join(R2, "session-master-kit", "plugins", "oldplug.py")) and not os.path.exists(os.path.join(OLD, "plugins", "oldplug.py")),
    "migrate moves plugins/ into session-master-kit/plugins/")
 ok(os.path.isfile(os.path.join(R2, "session-master-kit", "briefs", "old-job.md")), "migrate moves briefs/ into session-master-kit/briefs/")
 cfg = json.loads(read(NEWCFG)) if os.path.isfile(NEWCFG) else {}
 ok(cfg.get("plugins", {}).get("dirs") == ["session-master-kit/plugins"] and cfg.get("todo_file") == "TODO.md"
-   and not os.path.exists(os.path.join(R2, ".claude", "session-master.json")),
-   "migrate moves .claude/session-master.json into session-master-kit/session-master.json, paths into the old folder rewritten")
+   and not os.path.exists(os.path.join(R2, ".claude", "session-master-config.json")),
+   "migrate moves .claude/session-master-config.json into session-master-kit/session-master-config.json, paths into the old folder rewritten")
 ok("SESSION-MASTER-KIT FORWARDER" in read(OM) and read(os.path.join(OLD, "my-tool.py")) == "print('project tool')\n"
    and not os.path.exists(os.path.join(OLD, "VERSION")), "kit scripts at the old path are forwarders; project files stay; old VERSION removed")
 ok("hint" in out and "--update-settings" in out and "tools/session-master/master.py" in read(os.path.join(R2, ".claude", "settings.json")),

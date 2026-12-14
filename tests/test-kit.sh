@@ -1,12 +1,42 @@
 #!/bin/bash
 # Checks the session-master kit (10.0.0; the kit checkout, or a zip of it; the installable folder is session-master-kit/) in a temp folder: usage, commands against a temp registry, hook pipe-tests,
 # platform helpers (locks, process table, keep-awake, after-demo, session-procs.py), Windows code paths (mock), no names.
-# Usage: tests/test-kit.sh [KIT_FOLDER|ZIP]   (default: the folder above tests/)   (touches nothing outside its temp folder; Linux: also runs in Docker)
+# Usage: tests/test-kit.sh [--summary] [KIT_FOLDER|ZIP]   (default: the folder above tests/)   (touches nothing outside its temp folder; Linux: also runs in Docker)
+#   --summary: print only FAIL lines (with their capped detail lines), per-test-file totals and one final count line.
+#   Failure detail lines are cut to 160 characters and capped at 20 per check ("N more"), so a failing check never floods the log.
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SRC="${1:-$HERE/..}"
-T=$(mktemp -d); P="$T/proj"; mkdir -p "$P/.claude" "$P/docs/agent-status"
+ARGS=()
+SUMMARY=0
+for a in "$@"; do if [ "$a" = "--summary" ]; then SUMMARY=1; else ARGS+=("$a"); fi; done
+if [ "$SUMMARY" = 1 ] && [ -z "${TEST_KIT_INNER:-}" ]; then
+	# The inner run ends with a marker line carrying its exit status; the verdict is ALL PASS only for exit 0, no FAIL line and the
+	# final line of the inner run being "ALL PASS" (an aborted run prints its last step and output lines instead).
+	{ TEST_KIT_INNER=1 bash "$0" ${ARGS[@]+"${ARGS[@]}"} 2>&1; echo "@@KIT-EXIT $?"; } | awk '
+		/^@@KIT-EXIT / { rc = $2; next }
+		{ raw[++nraw] = $0; last = $0 }
+		/^PASS / { pass++; lastok = $0; if (match($0, /[a-z0-9-]+\.py/)) { f = substr($0, RSTART, RLENGTH); fp[f]++ } n = 0; show = 0; next }
+		/^FAIL / { fail++; if (match($0, /[a-z0-9-]+\.py/)) { f = substr($0, RSTART, RLENGTH); ff[f]++ }
+			for (i = (n > 20 ? n - 19 : 1); i <= n; i++) print substr(buf[i], 1, 160); print; n = 0; show = 20; next }
+		{ if (show > 0) { print substr($0, 1, 160); show-- } else buf[++n] = $0 }
+		END {
+			for (f in fp) printf "file %s: %d PASS, %d FAIL\n", f, fp[f], ff[f] + 0
+			for (f in ff) if (!(f in fp)) printf "file %s: 0 PASS, %d FAIL\n", f, ff[f]
+			ok = (rc == 0 && fail == 0 && last == "ALL PASS")
+			if (!ok && fail == 0) {
+				printf "ABORTED: the run ended with exit status %s without finishing (last passed step: %s)\n", rc, lastok
+				for (i = (nraw > 20 ? nraw - 19 : 1); i <= nraw; i++) print "  " substr(raw[i], 1, 160)
+			}
+			printf "%d PASS, %d FAIL: %s\n", pass, fail, ok ? "ALL PASS" : (fail > 0 ? "SOME FAILED" : "ABORTED")
+			exit (rc != 0 ? rc : (ok ? 0 : 1))
+		}'
+	exit "${PIPESTATUS[1]}"
+fi
+SRC="${ARGS[0]:-$HERE/..}"
+T=$(mktemp -d); P="$T/proj"
+trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$T"' EXIT
+mkdir -p "$P/.claude" "$P/docs/agent-status"
 if [ -d "$SRC" ]; then
-	(cd "$SRC" && tar -c --exclude=.git --exclude=.DS_Store --exclude=__pycache__ .) | tar -x -C "$P" || exit 1
+	(cd "$SRC" && tar -c --exclude=.git --exclude=.DS_Store --exclude=__pycache__ --exclude=bench/results .) | tar -x -C "$P" || exit 1
 else
 	python3 -c "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$SRC" "$P" || exit 1
 fi
@@ -14,6 +44,9 @@ export CLAUDE_SESSION_PID=$$ CLAUDE_PROJECT_DIR="$P" CLAUDE_MASTER_DIR="$T/state
 export SESSION_MASTER_KIT_LEDGER_OK=1	# $P is a temp copy of a kit checkout: its ledger may be written (10.8.1 kit-checkout guard)
 M() { python3 -I "$P/session-master-kit/master.py" "$@"; }
 fail=0
+# 10.10.0: failure detail output is compact: each line cut to 160 characters, at most 20 lines per check
+hits() { cut -c1-160 "$1" | head -20; local n; n=$(wc -l < "$1"); [ "$n" -gt 20 ] && echo "  ... $((n - 20)) more"; return 0; }
+rest() { grep -v "^PASS" "$1" | cut -c1-160 | head -20; return 0; }
 # 10.8.1: grep -q that names the missing pattern and file when it fails (a docs check FAIL then says what is missing)
 has() { grep -q "$@" && return 0; echo "  not found: grep -q $*"; return 1; }
 ok() {
@@ -84,7 +117,7 @@ kill $SPID 2>/dev/null
 M t-add --title "after" "master gone" | grep -q "added T3"; ok $? "dead master -> fails open"
 # ---- v9: platform helpers ----
 M platform-check >"$T/pc.txt" 2>&1; ok $? "platform-check (locks, process table, own process, cwd)"
-grep -q "^FAIL" "$T/pc.txt" && cat "$T/pc.txt"
+grep -q "^FAIL" "$T/pc.txt" && rest "$T/pc.txt"
 M --help 2>&1 | grep -q "platform-check"; ok $? "usage lists platform-check"
 python3 -I -c "import json,sys; json.load(open(sys.argv[1]))" "$P/examples/hooks/claude.settings.hooks.windows.example.json"; ok $? "windows settings example is valid JSON"
 grep -q '"python -I' "$P/examples/hooks/claude.settings.hooks.windows.example.json"; ok $? "windows settings example uses python"
@@ -112,10 +145,10 @@ sleep 2
 M after-demo-list | grep -q "queue empty"; ok $? "after-demo queue empty afterwards"
 M procs --all >/dev/null 2>&1; ok $? "procs --all"
 python3 "$HERE/test-kit-windows.py" "$P" --mock >"$T/win.txt" 2>&1; ok $? "Windows code paths (mock, test-kit-windows.py)"
-grep -q "^FAIL" "$T/win.txt" && cat "$T/win.txt"
+grep -q "^FAIL" "$T/win.txt" && rest "$T/win.txt"
 PAT="A""OF|ao""f-dev|Age"" of Fear|sli""wko|lesz""ek"
 ! grep -r -i -n -E "$PAT" "$P" | grep -v "github.com/lsliwko/session-master-kit" >"$T/names.txt"; ok $? "no project or author names in the kit (README GitHub URL excepted)"
-cat "$T/names.txt"
+hits "$T/names.txt"
 # 9.4.0: one shared search index per project (worktrees resolve to the main checkout; another root never replaces it)
 CS="$P/session-master-kit/code-search.py"; DS="$P/session-master-kit/doc-search.py"
 mkdir -p "$T/main/.git/worktrees/wt1" "$T/wt1" "$T/main/src" "$T/main/docs" "$T/other/src"
@@ -132,40 +165,39 @@ printf '# Guide\n## Shared rule\nalways share\n' > "$T/main/docs/guide.md"
 (cd "$T/main" && env -u CLAUDE_PROJECT_DIR -u SESSION_MASTER_PROJECT_DIR -u SESSION_MASTER_DIR CLAUDE_MASTER_DIR= HOME="$T/home" python3 -I "$DS" index --root "$T/other" >/dev/null 2>&1); [ $? = 2 ]; ok $? "doc-search: indexing another root into the shared index is refused (9.4.0)"
 (cd "$T/main" && env -u CLAUDE_PROJECT_DIR -u SESSION_MASTER_PROJECT_DIR -u SESSION_MASTER_DIR CLAUDE_MASTER_DIR= CLAUDE_RAG_DIR="$T/rag2" HOME="$T/home" python3 -I "$CS" index --root "$T/other" >/dev/null 2>&1) && [ -f "$T/rag2/code.sqlite" ]; ok $? "CLAUDE_RAG_DIR gives a separate index (9.4.0)"
 python3 "$HERE/test-kit-features.py" "$P" >"$T/feat.txt" 2>&1; ok $? "9.2.0 features (version, stats, doc-search, code-search, context-cap hook; test-kit-features.py)"
-grep -v "^PASS" "$T/feat.txt"
+rest "$T/feat.txt"
 python3 "$HERE/test-kit-gaps.py" "$P" >"$T/gaps.txt" 2>&1; ok $? "9.3.0 gaps (unregistered/quiet status files, brief registers, flag text refused, detached watcher, load warnings; test-kit-gaps.py)"
-grep -v "^PASS" "$T/gaps.txt"
+rest "$T/gaps.txt"
 python3 "$HERE/test-kit-lessons.py" "$P" >"$T/lessons.txt" 2>&1; ok $? "9.6.0 lessons (keep-list, close-status, q-add --default/q-note, build-stale WAIT + compile hint, context-cap check; test-kit-lessons.py)"
-grep -v "^PASS" "$T/lessons.txt"
+rest "$T/lessons.txt"
 python3 "$HERE/test-kit-slim.py" "$P" >"$T/slim.txt" 2>&1; ok $? "9.7.0 slim handover (size check, start-load, todo-open, quotes-check, templates; test-kit-slim.py)"
-grep -v "^PASS" "$T/slim.txt"
+rest "$T/slim.txt"
 python3 "$HERE/test-kit-feedback.py" "$P" >"$T/feedback.txt" 2>&1; ok $? "9.8.0 (feedback-ledger.py, short usage errors, context_cap off, haiku in the token ledger; test-kit-feedback.py)"
-grep -v "^PASS" "$T/feedback.txt"
+rest "$T/feedback.txt"
 python3 "$HERE/test-kit-990.py" "$P" >"$T/k990.txt" 2>&1; ok $? "9.9.0 (q-add option labels + --supersedes, context_cap_hook off, proc-wait re-arm hint, template texts; test-kit-990.py)"
-grep -v "^PASS" "$T/k990.txt"
+rest "$T/k990.txt"
 python3 "$HERE/test-kit-ledger.py" "$P" >"$T/ledger.txt" 2>&1; ok $? "9.9.0 ledger (append-only JSONL for questions/tasks, views, history, stats, import, hand-edit warning, corrupt line, concurrency; test-kit-ledger.py)"
-grep -v "^PASS" "$T/ledger.txt"
+rest "$T/ledger.txt"
 python3 "$HERE/test-kit-plugins.py" "$P" >"$T/plugins.txt" 2>&1; ok $? "9.10.0 plugins (discovery, load order, broken/incompatible/disabled plugins, commands, claim/status lines, events, brief pitfalls, hook decisions, config, state, plugins --check, examples; test-kit-plugins.py)"
-grep -v "^PASS" "$T/plugins.txt"
+rest "$T/plugins.txt"
 python3 "$HERE/test-kit-plugins-e2e.py" "$P" >"$T/plugins-e2e.txt" 2>&1; ok $? "9.10.0 plugins end-to-end (install, example plugins, claim/status-all, hook deny/allow, custom event plugin, broken/disabled plugins, fork migration, kit upgrade; test-kit-plugins-e2e.py)"
-grep -v "^PASS" "$T/plugins-e2e.txt"
+rest "$T/plugins-e2e.txt"
 python3 "$HERE/test-kit-9101.py" "$P" >"$T/k9101.txt" 2>&1; ok $? "9.10.1 fixes (verbatim ledger-import, imported closes not counted today, MCP node servers are not sessions; test-kit-9101.py)"
-grep -v "^PASS" "$T/k9101.txt"
+rest "$T/k9101.txt"
 python3 "$HERE/test-kit-10.py" "$P" >"$T/k10.txt" 2>&1; ok $? "10.0.0 (install into <project>/session-master-kit/, project from the script location, kit-folder config + state_dir + messages, brief_write, migrate with forwarders; test-kit-10.py)"
-grep -v "^PASS" "$T/k10.txt"
+rest "$T/k10.txt"
 python3 "$HERE/test-kit-1010.py" "$P" >"$T/k1010.txt" 2>&1; ok $? "10.1.0 (plugin hooks prompt-hook/post-hook/session-hook/event-hook, new kit events, *_path payload fields + 4 KB cap, api.emit, api.sqlite, api.post/ask/task/spawn/after_demo/lock/notify; test-kit-1010.py)"
-grep -v "^PASS" "$T/k1010.txt"
+rest "$T/k1010.txt"
 python3 "$HERE/test-kit-1020.py" "$P" >"$T/k1020.txt" 2>&1; ok $? "10.2.0 (tokens/time/model per task, task + question ledger fields, ts offset/kit/batch, views only when present, report, session-stats activities, master-only; test-kit-1020.py)"
-grep -v "^PASS" "$T/k1020.txt"
+rest "$T/k1020.txt"
 python3 "$HERE/test-kit-1040.py" "$P" >"$T/k1040.txt" 2>&1; ok $? "10.4.0 multi-provider (Claude, Gemini/Antigravity, GPT/Codex detection, hooks, transcripts, model tiers; test-kit-1040.py)"
-grep -v "^PASS" "$T/k1040.txt"
+rest "$T/k1040.txt"
 python3 "$HERE/test-kit-handover-skills.py" "$P" >"$T/handover-skills.txt" 2>&1; ok $? "provider takeover skills + Codex hook discovery/fallback; test-kit-handover-skills.py"
-grep -v "^PASS" "$T/handover-skills.txt"
+rest "$T/handover-skills.txt"
 python3 -I "$HERE/test-kit-host-telemetry.py" "$P"; ok $? "host telemetry integration and session isolation"
 python3 -I "$HERE/test-kit-restart.py" "$P"; ok $? "dashboard restart from disk and rejected invalid edits"
 python3 -I "$HERE/test-kit-ownership.py" "$P"; ok $? "master ownership, process visibility and fencing"
 python3 -I "$HERE/test-kit-lock-lease.py" "$P" 2>&1 | grep -v "Warning\|^  \|^$"; ok ${PIPESTATUS[0]} "T63 lease locks: contention, SIGKILL reclaim, live/unknown holders preserved"
-python3 -I "$HERE/test-task-loop-check.py" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "T60 task loop push, task-loop start/stop, autostart"
 python3 -I "$HERE/test-kit-provider-models.py" "$P"; ok $? "verified provider model discovery (offline Codex and Ollama)"
 # Stream each dashboard case, retaining the Python exit status even if tee succeeds.
 python3 -u "$HERE/test-kit-1050.py" "$P" -v 2>&1 | tee "$T/k1050.txt"
@@ -177,15 +209,71 @@ python3 -I "$P/tests/test-dashboard-metrics.py"; ok $? "10.7.0 dashboard session
 python3 -I "$P/tests/test-kit-1090.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "T85 sub-agents named after task numbers (brief --task rename, hook hint; test-kit-1090.py)"
 python3 -I "$P/tests/test-kit-1090-project.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "10.9.0 question projects (q-add --project, q-list/t-list --project, dashboard data-project; test-kit-1090-project.py)"
 python3 -I "$P/tests/test-kit-ollama-host.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "Ollama host from config/env, IPv4-first lookup, cached probe (test-kit-ollama-host.py)"
+python3 -I "$P/tests/test-kit-helper-llm.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "Optional helper LLM (config, chat/generate/embed endpoints, deadline, skip marker, one-request lock, doc/code-search reranking with keyword fallback, master.py helper; test-kit-helper-llm.py)"
+has "^## Helper LLM" "$P/INSTRUCTIONS.md" && has "helper_llm" "$P/session-master-config.json" && has "master.py helper" "$P/README.md"; ok $? "INSTRUCTIONS/README/config example document the helper LLM"
 python3 -I "$P/tests/test-kit-config-scripts.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "JSON5 config, config file names/precedence, install keeps config, add-task/dashboard/update scripts (test-kit-config-scripts.py)"
 python3 -I "$P/tests/test-kit-agent-output.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "Dashboard sub-agent console (transcript tail summaries, bounds, status fallback, /api/agent-output; test-kit-agent-output.py)"
 python3 -I "$P/tests/test-kit-1081.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "10.8.1 fixes (atomic writes with retry, corrupt state recovery, ps start times, token records, kit-checkout guard, quota probe, guards; test-kit-1081.py)"
 python3 -I "$P/tests/test-kit-1080.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "T80 log-analysis improvements (compact help, t-show, inbox, brief --repo, watchdog, close --auto, drift, nudge TTL; test-kit-1080.py)"
+python3 -I "$P/tests/test-kit-agent-watch.py" "$P" 2>&1 | grep -v "Warning\|open(\|json\.\|_warn" | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "Watchdog live signs (processes, changed work files, long limit) and DONE reports forwarded to the current master once (test-kit-agent-watch.py)"
+python3 -I "$P/tests/test-kit-cli.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "compact test-kit.sh failure output + --summary, brief --register-only/--write, clearer CLI errors (test-kit-cli.py)"
 python3 -I "$P/tests/test-task-loop-check.py"; ok $? "Task loop check for pending work, stalled tasks, quota and ownership"
 python3 -I "$P/tests/test-kit-task-owner.py"; ok $? "T83 task owner: finished agent returns its in_progress task to idle"
 python3 -I "$P/tests/test-kit-pause.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "PAUSED task state (t-pause/t-resume, bulk by project, views, loop skips paused, old ledgers, dashboard card; test-kit-pause.py)"
+python3 -I "$P/tests/test-kit-qtasks.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "Question task links (q-add --task N[,N], Tasks line, t-show) and unlabelled entries (--unassigned, t-project, q-project; test-kit-qtasks.py)"
+python3 -I "$P/tests/test-kit-claim-push.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "claim names the older session by title, post hint, handover skill vs installed plugins, plugin command notice, daily push counter; test-kit-claim-push.py"
+python3 -I "$P/tests/test-kit-copies.py" "$P" 2>&1 | grep -v "^PASS"; ok ${PIPESTATUS[0]} "Parallel working copies (copy, copies, merge-copies: temp-index export, 3-way apply, renamed files/folders, conflicts + resume, unstaged/deleted/new-on-both-sides, tests, dry run, unregistered clones; test-kit-copies.py)"
+python3 -I "$P/tests/test-kit-hour-table.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "Dashboard tokens-per-hour table (rows and cells from hourly buckets, empty hours, provider and series views, day boundaries, ranges; test-kit-hour-table.py)"
+has "^## Parallel working copies" "$P/INSTRUCTIONS.md" && has "merge-copies" "$P/README.md"; ok $? "INSTRUCTIONS/README document copy and merge-copies"
+python3 -I "$P/tests/test-kit-bench-dirs.py" "$P" 2>&1 | grep -v "^PASS"; ok ${PIPESTATUS[0]} "Benchmark cache and results outside the kit checkout (bench folder, --out, --cache-dir, .gitignore; test-kit-bench-dirs.py)"
 python3 -I "$P/tests/test-provider-routing.py"; ok $? "Provider model tiers, routing, context limits and settings"
 python3 -I "$P/tests/test-kit-compact.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "Per-model context limits and compaction safety (restart-cost formula, floor/ceiling/window, smoothing + threshold, history, opt-in, context-tune, hook at/below the limits per provider, state re-injection; test-kit-compact.py)"
+python3 -I "$P/tests/test-kit-compact-idle.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "Idle-and-ready compaction (compact-ready READY and each deferral reason, readiness function, config defaults, hook deferred/ready/off/failed check, native window margin; test-kit-compact-idle.py)"
+python3 -I "$P/tests/test-kit-summary.py" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "--summary reports an aborted run as ABORTED, never as ALL PASS (test-kit-summary.py)"
+python3 -I "$P/tests/test-kit-prerelease.py" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "DONE, PRE-RELEASE task state: t-prerelease, loop and dashboard skip, t-release closes all (test-kit-prerelease.py)"
+python3 -I "$P/tests/test-kit-search-refresh.py" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "doc-search and code-search refresh a stale index before a query, --no-index skips it (test-kit-search-refresh.py)"
+python3 -I "$P/tests/test-kit-search-mcp-via.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "MCP search metrics via=mcp, dashboard CLI/MCP split, setup --mcp merge, reread-guard search_dir (test-kit-search-mcp-via.py)"
+python3 -I "$P/tests/test-kit-code-search.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "code-search: index lifecycle, parsers, every query command, config keys, metrics (test-kit-code-search.py)"
+python3 -I "$P/tests/test-kit-doc-search.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "doc-search: index lifecycle, sections, chunking, ranking, non-ASCII, metrics (test-kit-doc-search.py)"
+python3 -I "$P/tests/test-kit-search-mcp.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "search-mcp: protocol, both tools, malformed requests (test-kit-search-mcp.py)"
+python3 -I "$P/tests/test-kit-compact-context.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "context size after a compact boundary uses its postTokens, not the pre-compact usage (test-kit-compact-context.py)"
+python3 -I "$P/tests/test-kit-dash-fix-a.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "dashboard task tokens, group USD, running subagents, unattributed row (test-kit-dash-fix-a.py)"
+python3 -I "$P/tests/test-kit-dash-fix-b.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "dashboard model aliases merged, other row, provider window from row start (test-kit-dash-fix-b.py)"
+python3 -I "$P/tests/test-kit-dash-fix-c.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "task progress on prerelease/resume, capped proc rows, sqlite totals (test-kit-dash-fix-c.py)"
+python3 -I "$P/tests/test-kit-dash-double-count.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "ledger + session-stats agent rows counted once (test-kit-dash-double-count.py)"
+python3 -I "$P/tests/test-kit-claude-allowance.py" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "Claude remaining allowance from the usage CLI, cached, off switch, transcript fallback (test-kit-claude-allowance.py)"
+python3 -I "$P/tests/test-kit-dash-data-tasks.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "dashboard data: tasks panel states, projects, tokens, cards (test-kit-dash-data-tasks.py)"
+python3 -I "$P/tests/test-kit-dash-data-questions.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "dashboard data: questions panel counts, projects, cards (test-kit-dash-data-questions.py)"
+python3 -I "$P/tests/test-kit-dash-data-providers.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "dashboard data: providers usage, allowance, self-test, context gauges (test-kit-dash-data-providers.py)"
+python3 -I "$P/tests/test-kit-dash-data-tokens.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "dashboard data: usage windows, task groups, agents, hourly chart (test-kit-dash-data-tokens.py)"
+python3 -I "$P/tests/test-kit-dash-data-system.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "dashboard data: processes, SQLite, guard savings (test-kit-dash-data-system.py)"
+python3 -I "$P/tests/test-kit-precompact-guard.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "no compaction before the handover is rewritten past the soft limit (test-kit-precompact-guard.py)"
+python3 -I "$P/tests/test-kit-compact-margin.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "Claude autoCompactWindow = hard limit + context_tuning.compact_buffer (default 30000, configured, 0 = old, dry run writes nothing; test-kit-compact-margin.py)"
+python3 -I "$P/tests/test-kit-dashboard-api.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "dashboard POST API over HTTP: routes, bad JSON, oversize body, Origin/Host, CLI agreement (test-kit-dashboard-api.py)"
+python3 -I "$P/tests/test-kit-installer-merge.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "installer over foreign hooks, invalid JSON, read-only dir, rerun, killed install, odd paths (test-kit-installer-merge.py)"
+python3 -I "$P/tests/test-kit-crash-safety.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "crash safety: cut state files, torn inbox lines, killed writers (test-kit-crash-safety.py)"
+python3 -I "$P/tests/test-kit-archiver.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "archiver: watermark ids, repeated archives (test-kit-archiver.py)"
+python3 -I "$P/tests/test-kit-provider-quota-parsers.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "provider quota parsers (test-kit-provider-quota-parsers.py)"
+python3 -I "$P/tests/test-kit-copies-edge.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "agent copies edge cases (test-kit-copies-edge.py)"
+python3 -I "$P/tests/test-kit-concurrency.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "parallel writers on shared state (test-kit-concurrency.py)"
+python3 -I "$P/tests/test-kit-master-state-units.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "master state units (test-kit-master-state-units.py)"
+python3 -I "$P/tests/test-kit-mcp-protocol.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "MCP protocol transport (test-kit-mcp-protocol.py)"
+python3 -I "$P/tests/test-kit-ci-workflow.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "CI workflow shape (test-kit-ci-workflow.py)"
+python3 -I "$P/tests/test-kit-hook-payloads.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "every hook survives garbage payloads: exit 0, no traceback (test-kit-hook-payloads.py)"
+python3 -I "$P/tests/test-kit-clock-skew.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "leases and claims under clock skew: future heartbeats, clock set back (test-kit-clock-skew.py)"
+python3 -I "$P/tests/test-kit-code-search-data.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "code-search data entries: formats, filters, limits, parser_sig re-parse (test-kit-code-search-data.py)"
+python3 -I "$P/tests/test-kit-index-watch.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "index-watch: start/stop/takeover, rounds index code+docs without metrics, rag_index plugin (test-kit-index-watch.py)"
+python3 -I "$P/tests/test-kit-provider-self-test.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "provider self-test: gaps open one note, dedupe, resolve, in-use rule (test-kit-provider-self-test.py)"
+python3 -I "$P/tests/test-kit-dash-providers.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "dashboard providers: known models per provider, unknown-quota text, usage from ledgers (test-kit-dash-providers.py)"
+python3 -I "$P/tests/test-kit-dash-task-groups.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "dashboard task groups inferred from job names, status text and titles (test-kit-dash-task-groups.py)"
+python3 -I "$P/tests/test-kit-dash-savings.py" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "dashboard savings panel explains a missing guard-savings ledger (test-kit-dash-savings.py)"
+python3 -I "$P/tests/test-kit-task-loop-quota.py" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "Task loop without a local quota percentage (require_quota off, inbox line, restart; test-kit-task-loop-quota.py)"
+python3 -I "$P/tests/test-kit-task-loop-e2e.py" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "Task loop end to end with real processes: claim autostart, re-claims, master death, stop survives, stop chain (test-kit-task-loop-e2e.py)"
+python3 -I "$P/tests/test-kit-loop-handoff.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "Stop hook without a transcript still blocks with loop text; plugin failures logged and counted (test-kit-loop-handoff.py)"
+python3 -I "$P/tests/test-kit-task-loop.py" 2>&1 | tail -30; ok ${PIPESTATUS[0]} "Task loop plugin: settings, registry, finished-agent nudge, prompt and stop hooks, inbox lines (test-kit-task-loop.py)"
+python3 -I "$P/tests/test-kit-loop-close-reminder.py" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "task loop: close reminder when every agent of an open task is done (test-kit-loop-close-reminder.py)"
+python3 -I "$P/tests/test-guard-savings.py" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "Guard telemetry (test-guard-savings.py)"
+python3 -I "$P/tests/test-setup-cli.py" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "Project-only setup (installer setup, merge backup, repeat run; test-setup-cli.py)"
 has "^## Context limits and compaction" "$P/INSTRUCTIONS.md" && has "context-tune --history" "$P/INSTRUCTIONS.md" && has '"context_tuning"' "$P/INSTRUCTIONS.md" && has "context-tune" "$P/README.md" && has '`post_compact`' "$P/PLUGINS.md"; ok $? "INSTRUCTIONS/README/PLUGINS document context-tune, tuning settings, history and compaction"
 has "^## 10.5.0" "$P/CHANGELOG.md" && has "dashboard.py" "$P/README.md" && has "^## 10.5.0: token optimization" "$P/INSTRUCTIONS.md"; ok $? "CHANGELOG/INSTRUCTIONS/README document 10.5.0"
 has "^## 10.4.0" "$P/CHANGELOG.md" && has "providers.py" "$P/README.md" && has "^## 10.4.0: multi-provider" "$P/INSTRUCTIONS.md"; ok $? "CHANGELOG/INSTRUCTIONS/README document 10.4.0 (multi-provider)"
@@ -194,12 +282,16 @@ has "^## 14. Master notes and sub-agent question requests" "$P/PLUGINS.md" && ha
 has "Every code change needs concise in-code documentation" "$P/session-master-kit/templates/hard-rules.md"; ok $? "hard rules require in-code behavior and rationale documentation"
 grep -Fqx '15. The master must delegate all code writing to sub-agents, including fixes and tests. The master coordinates the work, handles communication, and reviews the results or assigns another sub-agent to review them.' "$P/session-master-kit/templates/hard-rules.md"; ok $? "hard rules require the master to delegate all coding and arrange review"
 grep -Fqx '16. The master must keep context use low. Delegate broad investigations, large file and log reads, lengthy checks and detailed reviews early. Ask for concise findings with references. Keep details in agent status files and retrieve only what the master needs to decide or verify.' "$P/session-master-kit/templates/hard-rules.md"; ok $? "hard rules require early delegation to conserve master context"
+has "20. Make minimal code changes: change only the lines the task needs." "$P/session-master-kit/templates/hard-rules.md"; ok $? "hard rules require minimal code changes"
+has "Make minimal code changes: only the lines the task needs" "$P/session-master-kit/templates/brief-template.md"; ok $? "brief template repeats the minimal-changes rule"
+has "21. Fix found bugs first: every bug found" "$P/session-master-kit/templates/hard-rules.md"; ok $? "hard rules put found bugs first"
+has "Report every bug you see, also outside your scope" "$P/session-master-kit/templates/brief-template.md"; ok $? "brief template asks agents to report every bug"
 has "^## 13. Data in events" "$P/PLUGINS.md" && has "plugins never start agents" "$P/PLUGINS.md" && has "prompt-hook" "$P/INSTRUCTIONS.md" && has "^## 10.1.0" "$P/CHANGELOG.md"; ok $? "PLUGINS/INSTRUCTIONS/CHANGELOG document 10.1.0 (data in events, no agents from plugins, plugin hooks)"
 has "master.py install" "$P/README.md" && has "master.py migrate" "$P/README.md" && has "^## 10.0.0" "$P/INSTRUCTIONS.md" && has "master.py migrate" "$P/INSTRUCTIONS.md" && has "session-master-kit/master.py" "$P/PLUGINS.md"; ok $? "README/INSTRUCTIONS/PLUGINS: install + migrate documented, 10.0.0 section (10.0.0)"
 has "session-master-kit/plugins/" "$P/README.md" && has "plugins --check" "$P/README.md" && has "INSTRUCTIONS.md#plugins" "$P/README.md"; ok $? "README: plugins folder path, plugins --check, link to the INSTRUCTIONS section (9.10.0)"
 has "session-master-kit/plugins/" "$P/INSTRUCTIONS.md" && has "plugins --check" "$P/INSTRUCTIONS.md" && has "^### Migrating a forked master.py to plugins" "$P/INSTRUCTIONS.md"; ok $? "INSTRUCTIONS: plugins folder path, plugins --check, migration section (9.10.0)"
 has "session-master-kit/plugins/" "$P/PLUGINS.md" && has "plugins --check" "$P/PLUGINS.md" && has "^## 7. Adopting plugins in an existing project" "$P/PLUGINS.md" && has "PLUGINS.md" "$P/README.md" && has "PLUGINS.md" "$P/INSTRUCTIONS.md"; ok $? "PLUGINS.md: plugins folder path, plugins --check, adoption heading, linked from README and INSTRUCTIONS (9.10.2)"
 python3 "$HERE/test-kit-master-notes.py" "$P" >"$T/master-notes.txt" 2>&1; ok $? "10.7.0 question requests and cross-provider master improvement ledger (test-kit-master-notes.py)"
-grep -v "^PASS" "$T/master-notes.txt"
+rest "$T/master-notes.txt"
 rm -rf "$T"
 [ $fail = 0 ] && echo "ALL PASS" || { echo "SOME FAILED"; exit 1; }

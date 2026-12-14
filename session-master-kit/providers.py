@@ -199,7 +199,7 @@ PROVIDER_METADATA = {
 	"kiro": {
 		"label": "Kiro / Amazon Q",
 		"hooks_file": ".kiro/hooks/",
-		"bins": ("kiro", "kiro-cli", "q"),
+		"bins": ("kiro", "kiro-cli"),	# no bare "q": any executable of that name would mark Kiro available (detect_provider_cmd checks `q chat|agent|translate`)
 		"dirs": ("~/.kiro", "~/.aws/amazonq"),
 		"envs": ("KIRO_SESSION_ID", "AMAZON_Q_SESSION_ID"),
 	},
@@ -217,7 +217,8 @@ LOCAL_PROVIDERS = ("ollama",)
 
 
 def _norm_local_model(name):
-	s = str(name or "").strip().lower()
+	"""Return NAME lower-cased and stripped, without a trailing ':latest' (the form Ollama model names are compared in)."""
+	s =str(name or "").strip().lower()
 	if s.endswith(":latest"):
 		s = s[:-7]
 	return s
@@ -321,32 +322,60 @@ def _is_loopback_host(h):
 	return h in ("localhost", "::1") or h.startswith("127.")
 
 
-def _ipv4_url(url):
-	"""Return URL with a host NAME replaced by its IPv4 address (cached 10 minutes), or URL unchanged.
+def resolve_url(url, ipv4_only=False):
+	"""Return (URL with its host NAME replaced by an address, original Host header value or None).
 
 	A name lookup over all address families waits for an IPv6 answer first; for mDNS names (host.local) that answer often never
-	comes, and each lookup then takes about 5 s. An IPv4-only lookup answers at once. Literals, localhost and names without an IPv4
-	address are left as they are.
+	comes, and each new connection then takes about 5 s. The lookup here asks for IPv4 (AF_INET) first and falls back to
+	AF_UNSPEC (an IPv6 address is bracketed in the URL) when the name has no IPv4 address; the address is cached per process for
+	10 minutes. The caller sends the returned Host header value so virtual hosts keep working. With IPV4_ONLY the AF_UNSPEC
+	fallback is skipped and an unresolvable name raises OSError. Literals, loopback names and https URLs (the certificate is checked
+	against the name) come back unchanged with None.
 	"""
 	import socket
 	from urllib.parse import urlsplit, urlunsplit
 	parts = urlsplit(url)
 	host = parts.hostname or ""
-	if not host or _is_loopback_host(host) or re.match(r"^[0-9.]+$", host) or ":" in host:
-		return url
-	hit = _RESOLVE_CACHE.get(host)
+	if not host or _is_loopback_host(host) or re.match(r"^[0-9.]+$", host) or ":" in host or parts.scheme == "https":
+		return url, None
+	key = host + ("|ipv4" if ipv4_only else "")
+	hit = _RESOLVE_CACHE.get(key)
 	if hit and time.time() - hit[0] < 600:
 		addr = hit[1]
 	else:
+		port = parts.port or 80
+		addr = None
 		try:
-			addr = socket.getaddrinfo(host, parts.port or 80, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+			addr = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
 		except Exception:
-			addr = None
-		_RESOLVE_CACHE[host] = (time.time(), addr)
+			if not ipv4_only:
+				try:
+					addr = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)[0][4][0]
+				except Exception:
+					addr = None
+		_RESOLVE_CACHE[key] = (time.time(), addr)
 	if not addr:
-		return url
-	netloc = addr + (":%d" % parts.port if parts.port else "")
-	return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+		if ipv4_only:
+			raise OSError("no IPv4 address for %s" % host)
+		return url, None
+	netloc = ("[%s]" % addr if ":" in addr else addr) + (":%d" % parts.port if parts.port else "")
+	return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment)), host + (":%d" % parts.port if parts.port else "")
+
+
+def _ipv4_url(url, ipv4_only=False):
+	"""Return only the URL of resolve_url(url, ipv4_only): the host name replaced by its address (see there)."""
+	return resolve_url(url, ipv4_only)[0]
+
+
+def ollama_ipv4_only(config=None):
+	"""Return True when the configuration says "helper_llm": {"ipv4_only": true} (resolve Ollama host names over AF_INET only)."""
+	try:
+		if config is None:
+			config = load_config(env_project_dir() or os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+		raw = config.get("helper_llm") if isinstance(config, dict) else None
+		return bool(isinstance(raw, dict) and raw.get("ipv4_only") is True)
+	except Exception:
+		return False
 
 
 def _probe_ollama_url(url, timeout):
@@ -359,12 +388,13 @@ def _probe_ollama_url(url, timeout):
 	try:
 		import urllib.request
 		host = urlsplit(url).hostname or ""
+		host_header = None
 		if _is_loopback_host(host):
 			timeout = max(0.05, min(float(timeout), 2.0))
 		else:
 			timeout = max(3.0, min(float(timeout), 10.0))
-			url = _ipv4_url(url)
-		req = urllib.request.Request(url, method="GET")
+			url, host_header = resolve_url(url, ollama_ipv4_only())
+		req = urllib.request.Request(url, method="GET", headers={"Host": host_header} if host_header else {})
 		with urllib.request.urlopen(req, timeout=timeout) as resp:
 			if resp.status != 200:
 				return "unavailable", []
@@ -403,6 +433,7 @@ DEFAULT_MODEL_TIERS = {
 # Approximate USD per 1M tokens (input, cache_read, cache_creation, output). Override via config "pricing".
 DEFAULT_PRICING = {
 	"opus": (15.0, 1.5, 18.75, 75.0),
+	"fable": (15.0, 1.5, 18.75, 75.0),	# default deep tier of the claude provider; priced like the top tier unless config "pricing" says otherwise
 	"sonnet": (3.0, 0.3, 3.75, 15.0),
 	"haiku": (0.8, 0.08, 1.0, 4.0),
 	"gemini-4": (2.5, 0.25, 2.5, 15.0),
@@ -534,6 +565,7 @@ DEFAULT_EXEMPT_AGENT_TYPES = (
 # ---- Environment helpers (neutral aliases + full Claude backward compatibility) ----
 
 def env_project_dir():
+	"""Return the absolute project folder named by SESSION_MASTER_PROJECT_DIR (or the provider-specific variable), or None."""
 	for k in ("SESSION_MASTER_PROJECT_DIR", "CLAUDE_PROJECT_DIR", "GEMINI_PROJECT_DIR", "CODEX_PROJECT_DIR"):
 		v = os.environ.get(k)
 		if v:
@@ -542,11 +574,56 @@ def env_project_dir():
 
 
 def env_state_dir():
+	"""Return the absolute state folder named by SESSION_MASTER_DIR (or the provider-specific variable), or None."""
 	for k in ("SESSION_MASTER_DIR", "CLAUDE_MASTER_DIR", "GEMINI_MASTER_DIR", "CODEX_MASTER_DIR"):
 		v = os.environ.get(k)
 		if v:
 			return os.path.abspath(os.path.expanduser(v))
 	return None
+
+
+def project_dir(kit_dir):
+	"""Return the project folder of a kit installed in KIT_DIR: the folder above `session-master-kit/`, else $SESSION_MASTER_PROJECT_DIR, else the cwd."""
+	if os.path.basename(kit_dir) == "session-master-kit":
+		return os.path.dirname(kit_dir)
+	return env_project_dir() or os.getcwd()
+
+
+def state_dir(project, config=None):
+	"""Return the state folder of PROJECT: the environment override, else config "state_dir" (relative to the project), else ~/.cache/claude-master/<project folder name>."""
+	env = env_state_dir()
+	if env:
+		return env
+	cfg_dir = (config or {}).get("state_dir")
+	if cfg_dir:
+		return os.path.normpath(os.path.join(project, os.path.expanduser(str(cfg_dir))))
+	return os.path.expanduser("~/.cache/claude-master/" + os.path.basename(os.path.abspath(project).rstrip("/\\")))
+
+
+def safe_int(value, default):
+	"""Return int(VALUE), or DEFAULT when VALUE is missing or not a number (configuration and environment values must never crash a hook)."""
+	try:
+		return int(value) if value not in (None, "") else default
+	except (TypeError, ValueError):
+		try:
+			return int(float(value))
+		except (TypeError, ValueError, OverflowError):
+			return default
+
+
+def safe_float(value, default):
+	"""Return float(VALUE), or DEFAULT when VALUE is missing or not a number."""
+	try:
+		return float(value) if value not in (None, "") else default
+	except (TypeError, ValueError):
+		return default
+
+
+def path_inside(path, folder):
+	"""True when PATH is FOLDER itself or lies below it (compared on path boundaries, so `/work/proj-b` is not inside `/work/proj`)."""
+	p = os.path.normcase(os.path.abspath(path))
+	f = os.path.normcase(os.path.abspath(folder))
+	return p == f or p.startswith(f.rstrip("/\\") + os.sep)
 
 
 # ---- 10.9.0: JSON5 configuration files (comments, trailing commas, unquoted keys, single-quoted strings) ----
@@ -776,6 +853,7 @@ def load_config(project, kit_dir=None):
 
 
 def env_session_pid():
+	"""Return the session process id given by SESSION_MASTER_PID (or a provider-specific variable) as an int, or None."""
 	for k in ("SESSION_MASTER_PID", "CLAUDE_SESSION_PID", "GEMINI_SESSION_PID", "CODEX_SESSION_PID", "OPENAI_SESSION_PID"):
 		v = os.environ.get(k, "")
 		if v.isdigit():
@@ -784,7 +862,8 @@ def env_session_pid():
 
 
 def env_provider_hint():
-	p = (os.environ.get("SESSION_MASTER_PROVIDER") or "").strip().lower()
+	"""Return the provider id implied by the environment (SESSION_MASTER_PROVIDER first, then provider-specific session variables), or None."""
+	p =(os.environ.get("SESSION_MASTER_PROVIDER") or "").strip().lower()
 	if p in PROVIDERS:
 		return p
 	if os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CLAUDE_SESSION_PID"):
@@ -810,6 +889,21 @@ def env_provider_hint():
 	if os.environ.get("OLLAMA_SESSION_ID"):
 		return "ollama"
 	return None
+
+
+def session_title(pid, provider=None):
+	"""Return the title the host application shows for the session with process PID (Claude Code: the "name" of ~/.claude/sessions/PID.json), or "" when unknown.
+
+	$SESSION_MASTER_CLAUDE_SESSIONS_DIR overrides the folder. Other providers expose no session file the kit can read."""
+	if provider not in (None, "claude") or not pid:
+		return ""
+	folder = os.environ.get("SESSION_MASTER_CLAUDE_SESSIONS_DIR") or os.path.join(os.path.expanduser("~"), ".claude", "sessions")
+	try:
+		with open(os.path.join(folder, "%s.json" % pid), encoding="utf-8") as f:
+			data = json.load(f)
+		return str(data.get("name") or "").strip() if isinstance(data, dict) else ""
+	except (OSError, ValueError):
+		return ""
 
 
 def env_session_ids(pid, provider=None):
@@ -847,6 +941,7 @@ def env_session_ids(pid, provider=None):
 # ---- Process & Session Detection ----
 
 def _cmd_tokens(cmd, win=None):
+	"""Split the command line CMD into tokens (quote-aware on Windows, whitespace split elsewhere)."""
 	if win is None:
 		win = sys.platform.startswith("win")
 	if win:
@@ -855,6 +950,7 @@ def _cmd_tokens(cmd, win=None):
 
 
 def _exe_name(cmd, win=None):
+	"""Return the executable base name of CMD (lower-cased and without `.exe` on Windows), or ''."""
 	if win is None:
 		win = sys.platform.startswith("win")
 	toks = _cmd_tokens(cmd, win=win)
@@ -866,13 +962,38 @@ def _exe_name(cmd, win=None):
 	return n[:-4] if n.endswith(".exe") else n
 
 
+def _script_arg(toks):
+	"""Return what the interpreter in TOKS runs: the first argument that is not an option, or the module after `-m`; '' when there is none."""
+	i = 1
+	while i < len(toks):
+		t = toks[i]
+		if t == "-m" and i + 1 < len(toks):
+			return toks[i + 1]
+		if not t.startswith("-"):
+			return t
+		i += 1
+	return ""
+
+
+def _script_stem(script):
+	"""Return the file name of SCRIPT without folder and extension (`/x/agy.py` -> `agy`)."""
+	name = re.split(r"[\\/]", script)[-1]
+	return name.rsplit(".", 1)[0] if "." in name else name
+
+
 def detect_provider_cmd(cmd, win=None):
-	"""Identify which AI coding agent CLI/hub owns CMD -> 'claude' | 'gemini' | 'gpt' | None."""
+	"""Identify which AI coding agent CLI/hub owns CMD -> provider id (an entry of PROVIDERS) or None.
+
+	An interpreter (node, bun, python) counts only when the script it RUNS (its first non-option argument, or the module
+	after `-m`) names the agent; later arguments and other path components do not match.
+	"""
 	if not cmd:
 		return None
 	n = _exe_name(cmd, win=win)
 	toks = _cmd_tokens(cmd, win=win)
-	tail = toks[1:5]
+	script = _script_arg(toks)
+	tail = [script] if script else []
+	stem = _script_stem(script).lower() if script else ""
 
 	# Claude Code
 	if n == "claude":
@@ -884,16 +1005,20 @@ def detect_provider_cmd(cmd, win=None):
 	# Gemini / Antigravity (agy CLI/hub, gemini CLI)
 	if n in ("agy", "gemini", "antigravity"):
 		return "gemini"
-	if n in ("node", "bun", "python", "python3"):
+	if n in ("node", "bun"):
 		if any(re.search(r"[\\/](@google[\\/])?gemini-cli[\\/]|[\\/]gemini(\.js|\.mjs)?$|[\\/]antigravity([\\/]|$)", t) for t in tail):
 			return "gemini"
+	if n in ("python", "python3") and stem in ("gemini", "gemini-cli", "antigravity", "agy"):
+		return "gemini"
 
 	# GPT / OpenAI Codex CLI
 	if n in ("codex", "codex-cli"):
 		return "gpt"
-	if n in ("node", "bun", "python", "python3"):
+	if n in ("node", "bun"):
 		if any(re.search(r"[\\/](@openai[\\/])?codex([\\/.]|$)", t) for t in tail):
 			return "gpt"
+	if n in ("python", "python3") and stem in ("codex", "codex-cli"):
+		return "gpt"
 
 	# Cursor Agent / CLI
 	if n in ("cursor-agent", "cursor"):
@@ -924,7 +1049,7 @@ def detect_provider_cmd(cmd, win=None):
 	if n == "aider":
 		return "aider"
 	if n in ("python", "python3"):
-		if any(t == "aider" or re.search(r"[\\/]aider([\\/.]|$)", t) for t in tail):
+		if stem == "aider":
 			return "aider"
 
 	# GitHub Copilot CLI
@@ -950,6 +1075,7 @@ def detect_provider_cmd(cmd, win=None):
 
 
 def is_agent_session_cmd(cmd, win=None):
+	"""True when CMD is the command line of a supported coding-agent session (see detect_provider_cmd)."""
 	return detect_provider_cmd(cmd, win=win) is not None
 
 
@@ -976,6 +1102,20 @@ def saved_settings(state, config):
 	except (OSError, ValueError):
 		pass
 	return settings
+
+
+KNOWN_PROVIDER_MODELS = {
+	"claude": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"],
+	"gemini": ["gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-3.5-flash-lite"],
+}
+
+
+def known_models(provider, config=None):
+	"""Models known for PROVIDER without a live listing: config "provider_models"[PROVIDER] when it is a list, else the built-in KNOWN_PROVIDER_MODELS."""
+	cfg = ((config or {}).get("provider_models") or {}).get(provider) if isinstance((config or {}).get("provider_models"), dict) else None
+	if isinstance(cfg, list):
+		return [str(m).strip() for m in cfg if str(m or "").strip()]
+	return list(KNOWN_PROVIDER_MODELS.get(provider, []))
 
 
 def model_tiers(config=None, settings=None):
@@ -1025,7 +1165,7 @@ def premium_tier(model, provider, tiers):
 # ---- Hook Wire-Protocol Adapter (Claude Code, Antigravity, Gemini CLI, Codex/GPT) ----
 
 def detect_hook_protocol(data):
-	"""Detect the caller's hook wire format from its JSON payload."""
+	"""Detect the caller's hook wire format from its JSON payload -> "claude" (default), "antigravity", "gemini-cli", "cursor", "windsurf", "copilot" or "codex"."""
 	if not isinstance(data, dict):
 		return "claude"
 	if "toolCall" in data or "hookEventName" in data or "conversationId" in data or "workspacePaths" in data:
@@ -1036,7 +1176,7 @@ def detect_hook_protocol(data):
 		"beforeShellExecution", "beforeReadFile", "afterFileEdit", "beforeSubmitPrompt", "beforeMCPExecution",
 	):
 		return "cursor"
-	if "agent_action_name" in data or data.get("agent_action_name") in ("pre_run_command", "pre_write_code", "post_write_code"):
+	if "agent_action_name" in data:
 		return "windsurf"
 	if "copilot_version" in data or data.get("hook_event_name") in ("preToolUse", "postToolUse", "sessionStart"):
 		return "copilot"
@@ -1055,12 +1195,22 @@ def detect_hook_protocol(data):
 
 
 def canonical_tool_name(name):
+	"""Map a provider-specific tool name to the Claude-style canonical name (`run_command` -> `Bash`); unknown names pass through."""
 	if not name:
 		return ""
 	return _TOOL_ALIASES.get(name, name)
 
 
 def normalize_hook_payload(data):
+	"""Return (protocol, normalized_dict) with Claude-compatible keys plus original fields preserved; a `tool_input` that is not a JSON
+	object (null, string, list) becomes {} so every hook can call .get() on it."""
+	proto, norm = _normalize_hook_payload(data)
+	if "tool_input" in norm and not isinstance(norm["tool_input"], dict):
+		norm["tool_input"] = {}
+	return proto, norm
+
+
+def _normalize_hook_payload(data):
 	"""Return (protocol, normalized_dict) with Claude-compatible keys plus original fields preserved."""
 	if not isinstance(data, dict):
 		return "claude", {}
@@ -1211,6 +1361,7 @@ def emit_pre_tool_result(protocol, denied_reason=None, allow_reason=None, defaul
 
 
 def emit_post_tool_noop(protocol):
+	"""Answer a PostToolUse hook that has nothing to say: `{}` for Antigravity, no output elsewhere. Returns the exit code 0."""
 	if protocol == "antigravity":
 		print("{}")
 	return 0
@@ -1232,16 +1383,18 @@ def emit_context_injection(protocol, event_name, text):
 NUDGE_TTL_SECONDS = 2 * 3600	# T80: a queued nudge older than this is dropped (a stale command must not fire in a later, unrelated session)
 
 
-class _nudge_lock:
-	"""T80: exclusive lock around the read-modify-write of pending-nudges.json (fcntl; msvcrt on Windows; best effort)."""
+class file_lock:
+	"""Exclusive lock on `<path>.lock` for a read-modify-write of the shared file PATH (fcntl; msvcrt on Windows; best effort, never raises)."""
 
-	def __init__(self, state_dir):
-		self.path = os.path.join(state_dir, "pending-nudges.json.lock")
+	def __init__(self, path):
+		"""Remember the lock file name for PATH."""
+		self.path = path + ".lock"
 		self.f = None
 
 	def __enter__(self):
+		"""Open the lock file and wait for the exclusive lock (up to ~2 s on Windows)."""
 		try:
-			os.makedirs(os.path.dirname(self.path), exist_ok=True)
+			os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
 			self.f = open(self.path, "a+")
 			if os.name == "nt":
 				import msvcrt
@@ -1260,11 +1413,44 @@ class _nudge_lock:
 		return self
 
 	def __exit__(self, *exc):
+		"""Close the lock file, which releases the lock."""
 		try:
 			if self.f:
 				self.f.close()
 		except Exception:
 			pass
+
+
+class _nudge_lock(file_lock):
+	"""Lock around the read-modify-write of pending-nudges.json in STATE_DIR."""
+
+	def __init__(self, state_dir):
+		"""Lock `<state_dir>/pending-nudges.json`."""
+		file_lock.__init__(self, os.path.join(state_dir, "pending-nudges.json"))
+
+
+def locked_json_update(path, update, default=None):
+	"""Read the JSON file PATH (DEFAULT, or {}, when missing or corrupt), call UPDATE(state), write the result atomically; returns the new state.
+
+	UPDATE may mutate the state in place and return None, or return a replacement. The whole step runs under file_lock(PATH), so
+	parallel hooks do not lose each other's updates; a read-only state folder leaves the file untouched and still returns the state.
+	"""
+	with file_lock(path):
+		try:
+			with open(path, encoding="utf-8") as f:
+				state = json.load(f)
+		except (OSError, ValueError):
+			state = None
+		if state is None:
+			state = {} if default is None else default
+		result = update(state)
+		if result is not None:
+			state = result
+		try:
+			write_atomic(path, json.dumps(state), fsync=False)
+		except OSError:
+			pass
+		return state
 
 
 def _nudge_text(x):
@@ -1278,11 +1464,8 @@ def _nudge_fresh(x, now, ttl):
 
 
 def _nudge_write(nf, st):
-	"""Write the pending-nudges dictionary `st` to the file `nf` through a temp file."""
-	tmp = nf + ".tmp." + str(os.getpid())
-	with open(tmp, "w", encoding="utf-8") as f:
-		json.dump(st, f)
-	replace_retry(tmp, nf)
+	"""Write the pending-nudges dictionary `st` to the file `nf` atomically."""
+	write_atomic(nf, json.dumps(st), fsync=False)
 
 
 def queue_antigravity_nudge(state_dir, session_id, msg, max_per_session=5, ttl=None, now=None):
@@ -1342,6 +1525,7 @@ def pop_antigravity_nudges(state_dir, session_id, ttl=None, now=None):
 
 
 def emit_stop_reminder(protocol, text, block=False):
+	"""Emit a Stop-hook reminder TEXT in the protocol's native format (a blocking reply when BLOCK). Returns the exit code 0."""
 	if not text:
 		if protocol == "antigravity":
 			print("{}")
@@ -1359,12 +1543,17 @@ def emit_stop_reminder(protocol, text, block=False):
 # ---- Multi-Provider Transcript Discovery & Normalization ----
 
 def _claude_projects_dir(project_dir):
+	"""Return the folder where Claude Code keeps the transcripts of PROJECT_DIR (every non-alphanumeric character of the path becomes '-')."""
 	return os.environ.get("CLAUDE_TRANSCRIPTS_DIR") or os.path.join(
 		os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"),
 		"projects", re.sub(r"[^A-Za-z0-9]", "-", project_dir))
 
 
+claude_projects_dir = _claude_projects_dir	# public name for other kit modules
+
+
 def _antigravity_brain_dirs():
+	"""Return the Antigravity `brain` folders that hold session transcripts (the environment override, else the existing ones under ~/.gemini)."""
 	env = os.environ.get("ANTIGRAVITY_BRAIN_DIR") or os.environ.get("GEMINI_TRANSCRIPTS_DIR")
 	if env:
 		return [os.path.expanduser(env)]
@@ -1378,6 +1567,7 @@ def _antigravity_brain_dirs():
 
 
 def _gemini_cli_chat_dirs():
+	"""Return the folders that hold Gemini CLI chat files (the environment override, else ~/.gemini/tmp when it exists)."""
 	env = os.environ.get("GEMINI_CLI_TRANSCRIPTS_DIR")
 	if env:
 		return [os.path.expanduser(env)]
@@ -1386,6 +1576,7 @@ def _gemini_cli_chat_dirs():
 
 
 def _codex_sessions_dir():
+	"""Return the Codex session folder (the environment override, else ~/.codex/sessions when it exists), or None."""
 	env = os.environ.get("CODEX_TRANSCRIPTS_DIR")
 	if env:
 		return os.path.expanduser(env)
@@ -1399,6 +1590,7 @@ _PROJ_MENTION_CACHE_DIRTY = False
 
 
 def _project_mention_cache_path(project_dir):
+	"""Return the file that caches which transcripts mention PROJECT_DIR (in the state folder), or None when there is no state folder."""
 	sd = env_state_dir()
 	if sd and os.path.isdir(sd):
 		return os.path.join(sd, "session-project-cache.json")
@@ -1409,6 +1601,7 @@ def _project_mention_cache_path(project_dir):
 
 
 def _load_project_mention_cache(project_dir):
+	"""Load the project-mention cache of PROJECT_DIR into memory once per cache file."""
 	global _PROJ_MENTION_CACHE, _PROJ_MENTION_CACHE_FILE
 	cp = _project_mention_cache_path(project_dir)
 	if not cp or cp == _PROJ_MENTION_CACHE_FILE:
@@ -1434,10 +1627,7 @@ def _flush_project_mention_cache():
 			trimmed = {k: _PROJ_MENTION_CACHE[k] for k in keys}
 		else:
 			trimmed = _PROJ_MENTION_CACHE
-		tmp = f"{_PROJ_MENTION_CACHE_FILE}.tmp.{os.getpid()}"
-		with open(tmp, "w", encoding="utf-8") as f:
-			json.dump(trimmed, f)
-		replace_retry(tmp, _PROJ_MENTION_CACHE_FILE)
+		write_atomic(_PROJ_MENTION_CACHE_FILE, json.dumps(trimmed), fsync=False)
 		_PROJ_MENTION_CACHE_DIRTY = False
 	except Exception:
 		pass
@@ -1662,6 +1852,7 @@ def context_limits(provider, config, settings, model=None, state=None):
 	rule = rules.get(provider) if isinstance(rules, dict) else None
 	rule = rule if isinstance(rule, dict) else {}
 	def limit(key, default):
+		"""Return the positive integer the provider rule sets for KEY, else DEFAULT."""
 		value = rule.get(key)
 		return value if type(value) is int and value > 0 else int(default)
 	soft_base, hard_base, tuned = int(main["soft"]), int(main["hard"]), None
@@ -1677,8 +1868,14 @@ def context_limits(provider, config, settings, model=None, state=None):
 	return out
 
 
-def _tuned_limits(state, model, config):
-	"""Return (soft, hard) tuned for MODEL from context_tuning.py, or None (module missing, no result, tuning off)."""
+_CONTEXT_TUNING_MODULE = []	# one-element cache: the loaded context_tuning module (or None when it cannot be loaded)
+
+
+def _context_tuning_module():
+	"""Load context_tuning.py from the kit folder once per process; None when it is missing or fails to load."""
+	if _CONTEXT_TUNING_MODULE:
+		return _CONTEXT_TUNING_MODULE[0]
+	mod = None
 	try:
 		import importlib.util
 		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "context_tuning.py")
@@ -1690,6 +1887,18 @@ def _tuned_limits(state, model, config):
 			spec.loader.exec_module(mod)
 		finally:
 			sys.dont_write_bytecode = prev
+	except Exception:
+		mod = None
+	_CONTEXT_TUNING_MODULE.append(mod)
+	return mod
+
+
+def _tuned_limits(state, model, config):
+	"""Return (soft, hard) tuned for MODEL from context_tuning.py, or None (module missing, no result, tuning off)."""
+	mod = _context_tuning_module()
+	if mod is None:
+		return None
+	try:
 		return mod.tuned_limits(state, model, config)
 	except Exception:
 		return None
@@ -1718,26 +1927,10 @@ def model_rates(model, pricing_cfg=None):
 
 
 def estimate_usd(row, pricing_cfg=None):
-	"""Estimate USD spend for a session-stats ledger row using config 'pricing' or DEFAULT_PRICING (10.5.0)."""
+	"""Estimate USD spend for a session-stats ledger row using config 'pricing' or DEFAULT_PRICING; 0.0 when the model has no price (10.5.0)."""
 	if not isinstance(row, dict):
 		return 0.0
-	model = str(row.get("model") or "").lower()
-	rates = None
-	if isinstance(pricing_cfg, dict):
-		for k in sorted(pricing_cfg.keys(), key=len, reverse=True):
-			if k.lower() in model:
-				v = pricing_cfg[k]
-				if isinstance(v, dict):
-					rates = (float(v.get("input", 0)), float(v.get("cache_read", 0)),
-					         float(v.get("cache_creation", v.get("input", 0))), float(v.get("output", 0)))
-				elif isinstance(v, (list, tuple)) and len(v) >= 4:
-					rates = tuple(float(x) for x in v[:4])
-				break
-	if rates is None:
-		for k in sorted(DEFAULT_PRICING.keys(), key=len, reverse=True):
-			if k in model:
-				rates = DEFAULT_PRICING[k]
-				break
+	rates = model_rates(row.get("model"), pricing_cfg)
 	if rates is None:
 		return 0.0
 	r_in, r_cr, r_cc, r_out = rates
@@ -1774,6 +1967,7 @@ def record_guard_event(state, guard, data, pricing=None, over_cap=None):
 
 
 def _unquote_arg(v):
+	"""Return V without the JSON quoting Antigravity puts around string arguments."""
 	if isinstance(v, str) and len(v) >= 2 and v[0] == '"' and v[-1] == '"':
 		try:
 			return json.loads(v)
@@ -1783,6 +1977,7 @@ def _unquote_arg(v):
 
 
 def _clean_agy_args(args):
+	"""Return the Antigravity tool arguments ARGS with every string value unquoted ({} for a non-dict)."""
 	if not isinstance(args, dict):
 		return {}
 	return {k: _unquote_arg(v) for k, v in args.items()}
@@ -1845,6 +2040,10 @@ def last_context_tokens(path, main_only=False, nbytes=524288):
 			if isinstance(u, dict) and (u.get("input_tokens") or u.get("cached_input_tokens")):
 				return _inclusive_input(u.get("input_tokens"), u.get("cached_input_tokens"))[0]	# 10.8.1: cached is part of input
 		else:
+			if r.get("type") == "system" and r.get("subtype") == "compact_boundary":
+				# a compaction after the last request: older usage records describe the dropped context
+				post = (r.get("compactMetadata") or {}).get("postTokens")
+				return int(post) if isinstance(post, (int, float)) else 0
 			if r.get("type") != "assistant":
 				continue
 			if main_only and r.get("isSidechain"):
@@ -1891,6 +2090,7 @@ def last_model(path, main_only=True, nbytes=262144):
 
 
 def _iso_to_epoch(s):
+	"""Return the UTC epoch seconds of the ISO-8601 timestamp S (second precision), or None when it does not parse."""
 	if not s:
 		return None
 	try:
@@ -2000,7 +2200,7 @@ def last_assistant_text(path, nbytes=262144):
 
 
 def parse_antigravity_transcript(path):
-	"""Yield normalized events from an Antigravity transcript.jsonl for session-stats.py."""
+	"""Return the list of normalized events of an Antigravity transcript.jsonl for session-stats.py (empty when unreadable)."""
 	events = []
 	pending_calls = []  # queue of (name, args, ts) awaiting GENERIC result steps
 	try:
@@ -2059,7 +2259,7 @@ def parse_antigravity_transcript(path):
 
 
 def parse_gemini_cli_transcript(path):
-	"""Yield normalized events from a Gemini CLI session-*.json file."""
+	"""Return the list of normalized events of a Gemini CLI session-*.json file (empty when unreadable)."""
 	events = []
 	try:
 		with open(path, encoding="utf-8", errors="replace") as f:
@@ -2104,7 +2304,7 @@ def parse_gemini_cli_transcript(path):
 
 
 def parse_codex_transcript(path, include_timing=False, include_agents=False):
-	"""Yield normalized events from an OpenAI Codex / GPT session JSONL file."""
+	"""Return the list of normalized events of an OpenAI Codex / GPT session JSONL file (empty when unreadable)."""
 	events = []
 	calls_by_id = {}
 	model = ""
@@ -2199,3 +2399,24 @@ def parse_codex_transcript(path, include_timing=False, include_agents=False):
 						"chars": len(out) if isinstance(out, str) else len(json.dumps(out)),
 					})
 	return events
+
+
+def infer_provider_from_model(model_name):
+	"""Return the provider id ("ollama", "claude", "gemini", "gpt") a model id belongs to, or "" when unknown.
+
+	A local `name:tag` id (or an `ollama/` prefix) is checked first, so `gpt-oss:20b` is an Ollama model. The reasoning-model ids
+	`o1`, `o3` and `o4` match only as a prefix, never inside another word.
+	"""
+	m = str(model_name or "").strip().lower()
+	if not m:
+		return ""
+	if ":" in m or m.startswith("ollama/"):
+		return "ollama"
+	bare = m.rsplit("/", 1)[-1]
+	if any(k in m for k in ("claude", "opus", "sonnet", "haiku", "fable")):
+		return "claude"
+	if any(k in m for k in ("gemini", "flash", "neon", "pro-high")):
+		return "gemini"
+	if "gpt" in m or "codex" in m or bare.startswith(("o1", "o3", "o4")):
+		return "gpt"
+	return ""

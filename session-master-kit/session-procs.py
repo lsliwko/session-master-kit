@@ -16,12 +16,16 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location("master", os.path.join(HERE, "master.py"))
 M = importlib.util.module_from_spec(_spec)
+_prev_bytecode = sys.dont_write_bytecode
+sys.dont_write_bytecode = True
 _spec.loader.exec_module(M)
+sys.dont_write_bytecode = _prev_bytecode
 
 WORK = ("java", "python", "caffeinate", "systemd-inhibit", "curl", "nohup", ".sh", "node", "master-keep-awake")
 
 
 def env_text(pid, cmd):
+	"""Command line plus environment text of a process (the environment only where it can be read)."""
 	if M.is_windows():
 		return cmd
 	if M._has_proc():
@@ -37,16 +41,22 @@ def env_text(pid, cmd):
 
 
 def fmt_age(s):
+	"""Format seconds as H:MM:SS."""
 	h, r = divmod(int(s), 3600)
 	m, sec = divmod(r, 60)
 	return f"{h}:{m:02d}:{sec:02d}"
 
 
 def main(argv):
+	"""Print the descendants of the session process and the orphaned processes of the given jobs; exit 0 when nothing is left, 1 otherwise, 2 on bad usage."""
 	if not argv:
 		print(f"usage: {sys.argv[0]} SESSION_PID [JOB ...]")
 		return 2
-	pid, jobs = int(argv[0]), argv[1:]
+	try:
+		pid, jobs = int(argv[0]), argv[1:]
+	except ValueError:
+		print(f"usage: {sys.argv[0]} SESSION_PID [JOB ...]")
+		return 2
 	rows = M.proc_rows()
 	byp = {r["pid"]: r for r in rows}
 	kids = {}

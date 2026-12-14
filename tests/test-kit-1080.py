@@ -23,6 +23,7 @@ KIT = os.path.join(ROOT, "session-master-kit")
 
 
 def _mod(name):
+	"""Import the kit module NAME from its file and return it."""
 	spec = importlib.util.spec_from_file_location("t80_" + name.replace("-", "_"), os.path.join(KIT, name + ".py"))
 	m = importlib.util.module_from_spec(spec)
 	spec.loader.exec_module(m)
@@ -33,11 +34,12 @@ class Fx(unittest.TestCase):
 	"""A temp project with a copy of the kit; the test process is the 'session' (CLAUDE_SESSION_PID)."""
 
 	def setUp(self):
+		"""Create a scratch project folder."""
 		self.T = tempfile.mkdtemp(prefix="kit1080-")
 		self.addCleanup(shutil.rmtree, self.T, True)
 		self.P = os.path.join(self.T, "proj")
 		os.makedirs(os.path.join(self.P, "docs", "agent-status"))
-		shutil.copytree(KIT, os.path.join(self.P, "session-master-kit"), ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "briefs", "plugins", ".state", "session-master.json"))
+		shutil.copytree(KIT, os.path.join(self.P, "session-master-kit"), ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "briefs", "plugins", ".state", "session-master-config.json"))
 		self.state = os.path.join(self.T, "state")
 		self.env = dict(os.environ, CLAUDE_PROJECT_DIR=self.P, SESSION_MASTER_PROJECT_DIR=self.P, CLAUDE_MASTER_DIR=self.state, CLAUDE_RAG_DIR=self.state,
 		                CLAUDE_SESSION_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", PYTHONIOENCODING="utf-8")
@@ -46,19 +48,23 @@ class Fx(unittest.TestCase):
 		self.M = os.path.join(self.P, "session-master-kit", "master.py")
 
 	def plugins(self, *names):
+		"""Copy the example plugins NAMES into the fixture's plugin folder."""
 		d = os.path.join(self.P, "session-master-kit", "plugins")
 		os.makedirs(d, exist_ok=True)
 		for n in names:
 			shutil.copy(os.path.join(ROOT, "examples", "plugins", n), d)
 
 	def run_k(self, *args, stdin=None, env=None):
+		"""Run master.py ARGS in the fixture (extra ENV); return (exit code, stdout + stderr)."""
 		r = subprocess.run([sys.executable, "-I", self.M, *args], input=stdin, capture_output=True, text=True, cwd=self.P,
 		                   env=dict(self.env, **(env or {})), timeout=60)
 		return r.returncode, r.stdout + r.stderr
 
 
 class TestCommands(Fx):
+	"""Tests for the command line (usage, suggestions, task commands)."""
 	def test_unknown_command_is_compact_and_suggests(self):
+		"""Check: unknown command is compact and suggests."""
 		rc, out = self.run_k("t-shw", "1")
 		self.assertNotEqual(rc, 0)
 		self.assertLess(len(out), 300, out)
@@ -69,15 +75,18 @@ class TestCommands(Fx):
 		self.assertGreater(len(out), 5000)
 
 	def test_help_topic_still_works(self):
+		"""Check: help topic still works."""
 		rc, out = self.run_k("help", "t-show")
 		self.assertEqual(rc, 0)
 		self.assertIn("t-show", out)
 
 	def test_known_command_wrong_args_is_compact(self):
+		"""Check: known command wrong args is compact."""
 		rc, out = self.run_k("q-answer")
 		self.assertLess(len(out), 400, out)
 
 	def test_plugin_command_dispatches_before_unknown(self):
+		"""Check: plugin command dispatches before unknown."""
 		d = os.path.join(self.P, "session-master-kit", "plugins")
 		os.makedirs(d)
 		open(os.path.join(d, "zz.py"), "w").write('def register(api):\n\tapi.command("zzplug", lambda a: print("PLUG-OK") or 0, help="x")\n')
@@ -88,6 +97,7 @@ class TestCommands(Fx):
 		self.assertLess(len(out), 300)
 
 	def test_t_show_and_q_show(self):
+		"""Check: t show and q show."""
 		self.assertEqual(self.run_k("claim", "tester")[0], 0)
 		self.run_k("t-add", "--title", "first title", "do the thing")
 		rc, out = self.run_k("t-show", "1")
@@ -104,13 +114,16 @@ class TestCommands(Fx):
 
 
 class TestInboxPost(Fx):
+	"""Tests for the master inbox and `post`."""
 	def inbox_write(self, entries):
+		"""Append ENTRIES to the master inbox file."""
 		os.makedirs(self.state, exist_ok=True)
 		with open(os.path.join(self.state, "master-inbox.jsonl"), "a") as f:
 			for e in entries:
 				f.write(json.dumps(dict({"ts": "2026-12-14 10:00:00", "pid": 99999999}, **e)) + "\n")
 
 	def test_post_defaults_from_to_master_and_requires_it_otherwise(self):
+		"""Check: post defaults from to master and requires it otherwise."""
 		rc, out = self.run_k("post", "no master yet")
 		self.assertNotEqual(rc, 0)
 		self.assertIn("--from", out)
@@ -126,6 +139,7 @@ class TestInboxPost(Fx):
 		self.assertIn("posted #3", out)
 
 	def test_own_posts_are_not_unread_and_dashboard_noise_collapses(self):
+		"""Check: own posts are not unread and dashboard noise collapses."""
 		self.run_k("claim", "tester")
 		self.run_k("post", "my own note")
 		self.inbox_write([{"from": "dashboard", "text": "New task T%d submitted" % i} for i in range(1, 8)]
@@ -144,7 +158,9 @@ class TestInboxPost(Fx):
 
 
 class TestBrief(Fx):
+	"""Tests for the brief generator and `brief-check`."""
 	def test_brief_repo_and_brief_check(self):
+		"""Check: brief repo and brief check."""
 		other = os.path.join(self.T, "other-repo")
 		os.makedirs(other)
 		rc, out = self.run_k("brief", "jobr", "--repo", other, "--no-register")
@@ -157,6 +173,7 @@ class TestBrief(Fx):
 		self.assertNotEqual(self.run_k("brief", "jobx", "--repo", os.path.join(self.T, "nope"), "--no-register")[0], 0)
 
 	def test_brief_check_flags_only_template_placeholders(self):
+		"""Check: brief check flags only template placeholders."""
 		self.run_k("brief", "jobc", "--no-register")
 		bp = os.path.join(self.P, "session-master-kit", "briefs", "jobc.md")
 		text = open(bp).read()
@@ -173,12 +190,15 @@ class TestBrief(Fx):
 
 
 class TestWatchdogAndClose(Fx):
+	"""Tests for the agent watchdog and the close-status hints."""
 	def status_file(self, job, lines):
+		"""Write the status file of JOB with LINES and return its path."""
 		p = os.path.join(self.P, "docs", "agent-status", job + ".md")
 		open(p, "w").write("\n".join(lines) + "\n")
 		return p
 
 	def test_watchdog_surfaces_stalled_agent_once(self):
+		"""Check: watchdog surfaces stalled agent once."""
 		self.run_k("claim", "tester")
 		self.run_k("agent-add", "--from", "tester", "slowjob", "does stuff", "--status", "docs/agent-status/slowjob.md")
 		procs = os.path.join(self.state, "procs.json")
@@ -202,6 +222,7 @@ class TestWatchdogAndClose(Fx):
 		self.assertNotIn("WATCHDOG", out)
 
 	def test_report_tail_counts_as_finished_and_auto_close(self):
+		"""Check: report tail counts as finished and auto close."""
 		self.run_k("claim", "tester")
 		report = ["- 2026-12-12 10:00 work", "DONE: x", "CHECKS: y", "JUDGEMENT CALLS: none", "RULES: read", "QUESTIONS: none", "COST: none"]
 		p1 = self.status_file("agent-report", report)
@@ -220,6 +241,7 @@ class TestWatchdogAndClose(Fx):
 		self.assertFalse(open(p1).read().rstrip().endswith("STATUS: DONE"))
 
 	def test_close_nag_only_once(self):
+		"""Check: close nag only once."""
 		p = self.status_file("naggy", ["- work", "DONE: x"])
 		old = time.time() - 3 * 86400
 		os.utime(p, (old, old))
@@ -230,7 +252,9 @@ class TestWatchdogAndClose(Fx):
 
 
 class TestContextCap(Fx):
+	"""Tests for the context-cap notice."""
 	def test_nag_only_for_claude(self):
+		"""Check: nag only for claude."""
 		rc, out = self.run_k("claim", "a", env={"SESSION_MASTER_PROVIDER": "gpt"})
 		self.assertNotIn("CONTEXT CAP", out)
 		rc, out = self.run_k("claim", "a", env={"SESSION_MASTER_PROVIDER": "claude"})
@@ -238,7 +262,9 @@ class TestContextCap(Fx):
 
 
 class TestHandover(Fx):
+	"""Tests for the slim handover start."""
 	def test_handover_start_slim(self):
+		"""Check: handover start slim."""
 		self.plugins("fast_handover.py")
 		subprocess.run(["git", "init", "-q"], cwd=self.P)
 		for i in range(40):
@@ -255,7 +281,9 @@ class TestHandover(Fx):
 
 
 class TestStats(unittest.TestCase):
+	"""Tests for the session statistics."""
 	def test_review_rows_are_not_sessions(self):
+		"""Check: review rows are not sessions."""
 		ss = _mod("session-stats")
 		tmp = tempfile.mkdtemp(prefix="kit1080s-")
 		self.addCleanup(shutil.rmtree, tmp, True)
@@ -273,7 +301,9 @@ class TestStats(unittest.TestCase):
 
 
 class TestDriftAndNudge(Fx):
+	"""Tests for the installed-copy drift listing and the update nudge."""
 	def test_drift_lists_changed_files(self):
+		"""Check: drift lists changed files."""
 		inst = _mod("installer")
 		M = _mod("master")
 		inst.bind(M)
@@ -299,6 +329,7 @@ class TestDriftAndNudge(Fx):
 		self.assertIn("todo-open.py", r.stdout)
 
 	def test_nudge_ttl_and_legacy_entries(self):
+		"""Check: nudge ttl and legacy entries."""
 		P = _mod("providers")
 		d = tempfile.mkdtemp(prefix="kit1080n-")
 		self.addCleanup(shutil.rmtree, d, True)

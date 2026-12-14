@@ -19,7 +19,9 @@ SPEC.loader.exec_module(M)
 
 
 class OwnerTest(unittest.TestCase):
+	"""Tests for session ownership and sibling-thread authorization."""
 	def setUp(self):
+		"""Create the temp state folder and the environment of the test session."""
 		stack = contextlib.ExitStack()
 		self.addCleanup(stack.close)
 		tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -33,6 +35,7 @@ class OwnerTest(unittest.TestCase):
 		self.elect = stack.enter_context(patch.object(M, "repo_sessions", return_value=[]))
 
 	def test_restricted_inventory_preserves_lock_and_blocks_writers(self):
+		"""Check: restricted inventory preserves lock and blocks writers."""
 		self.row.return_value = None
 		with patch.object(M, "is_windows", return_value=False), patch.object(M.os, "kill", side_effect=PermissionError):
 			self.assertEqual(M.owner_state(self.lock), "unknown")
@@ -47,12 +50,14 @@ class OwnerTest(unittest.TestCase):
 			self.assertEqual(M.read_lock(), self.lock)
 
 	def test_windows_missing_inventory_never_signals_process(self):
+		"""Check: windows missing inventory never signals process."""
 		self.row.return_value = None
 		with patch.object(M, "is_windows", return_value=True), patch.object(M, "_rows_win", return_value=[]), patch.object(M.os, "kill") as kill:
 			self.assertEqual(M.owner_state(self.lock), "unknown")
 			kill.assert_not_called()
 
 	def test_unreadable_lock_cannot_be_replaced_or_bypassed(self):
+		"""Check: unreadable lock cannot be replaced or bypassed."""
 		Path(M.LOCK).write_text("{")
 		self.assertIn("UNKNOWN", M.master_blocks(4567))
 		self.elect.assert_not_called()
@@ -62,6 +67,7 @@ class OwnerTest(unittest.TestCase):
 		self.assertEqual(Path(M.LOCK).read_text(), "{")
 
 	def test_reused_pid_gets_new_fence(self):
+		"""Check: reused pid gets new fence."""
 		self.row.return_value = {"start": "second"}
 		self.elect.return_value = [(1, 4567)]
 		self.assertEqual(M.owner_state(self.lock), "dead")
@@ -71,6 +77,7 @@ class OwnerTest(unittest.TestCase):
 		self.assertIsNone(M.master_blocks(4567, fence_token=11))
 
 	def test_confirmed_exit_allows_recovery(self):
+		"""Check: confirmed exit allows recovery."""
 		self.row.return_value = None
 		with patch.object(M, "is_windows", return_value=False), patch.object(M.os, "kill", side_effect=ProcessLookupError):
 			self.assertEqual(M.owner_state(self.lock), "dead")
@@ -79,6 +86,7 @@ class OwnerTest(unittest.TestCase):
 			self.assertIn("stale fence", M.master_blocks(4567, fence_token=10))
 
 	def test_shared_root_does_not_authorize_sibling_thread(self):
+		"""Check: shared root does not authorize sibling thread."""
 		os.environ.update(CODEX_SESSION_ID="shared-root", CODEX_THREAD_ID="thread-b")
 		self.assertIn("thread mismatch", M.master_blocks(4567))
 		os.environ["CODEX_THREAD_ID"] = "thread-a"
@@ -86,6 +94,7 @@ class OwnerTest(unittest.TestCase):
 		self.assertIn("stale fence", M.master_blocks(4567, fence_token=9))
 
 	def test_attribution_uses_owner_thread_not_last_provider_session(self):
+		"""Check: attribution uses owner thread not last provider session."""
 		ledger = M._submod("ledger")
 		rows = [{"kind": "session", "provider": "gpt", "session": "rollout-date-" + thread, "model": model}
 		        for thread, model in (("thread-a", "owner"), ("thread-b", "unrelated"))]
@@ -97,6 +106,7 @@ class OwnerTest(unittest.TestCase):
 			self.assertEqual(ledger._current_session_model_provider(), ("", "gpt"))
 
 	def test_legacy_lock_and_transient_caller(self):
+		"""Check: legacy lock and transient caller."""
 		self.assertEqual(M.owner_state({"pid": 4567}), "alive")
 		os.environ["SESSION_MASTER_PID"] = str(os.getpid())
 		with patch.object(M, "ps", return_value=None):
@@ -105,6 +115,7 @@ class OwnerTest(unittest.TestCase):
 		self.assertEqual(M.read_lock(), self.lock)
 
 	def test_stale_claim_and_who_preserve_generation(self):
+		"""Check: stale claim and who preserve generation."""
 		os.environ["SESSION_MASTER_FENCE_TOKEN"] = "9"
 		with patch.object(M, "session_pid_and_provider", return_value=(4567, "gpt")):
 			with self.assertRaisesRegex(SystemExit, "stale fence"):

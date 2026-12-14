@@ -58,6 +58,7 @@ DEFAULT_TUNE = {
 	"summary_tokens": 8000,	# S: output tokens of the compaction summary
 	"max_age_hours": 24,	# the hook recomputes when the cached result is older than this and the ledger changed
 	"history_max_lines": 2000,	# the history file is cut to its newest lines beyond this
+	"compact_buffer": 30000,	# `--apply-claude` writes autoCompactWindow = hard limit + this, so Claude Code's own compaction lands after the soft/hard limits
 }
 TIERS = ("top", "deep", "mid", "light", "default")
 
@@ -85,7 +86,7 @@ COMPACT_SETTINGS = {
 
 def _is_num(v):
 	"""Return True for an int or float that is not a bool."""
-	return type(v) in (int, float)
+	return type(v) in (int, float) and math.isfinite(v)
 
 
 def _tier_limit_spec(v):
@@ -130,14 +131,24 @@ def tune_config(config):
 	return out
 
 
+COMPACT_READY_DEFAULTS = {
+	"require_idle": True,	# the hard-limit compaction request waits until the master is idle and ready (`master.py compact-ready`)
+	"check_handover": True,	# a stale handover defers the compaction
+	"idle_seconds": 30,	# no model request for this long (checked by the hook; `compact-ready --transcript`)
+	"native_margin": 15000,	# Claude Code's own window sits this far above the kit's hard limit + CLAUDE_COMPACT_MARGIN
+	"ready_timeout": 6,	# seconds the hook waits for the readiness check; on a timeout or error it behaves as READY
+}
+
+
 def compact_config(main_cfg):
-	"""Return the `auto_compact` settings of the `main_context` config: mode ("compact" | "new_session") and claude_settings path.
+	"""Return the `auto_compact` settings of the `main_context` config: mode ("compact" | "new_session"), claude_settings path and the
+	readiness settings (require_idle, check_handover, idle_seconds, native_margin, ready_timeout; COMPACT_READY_DEFAULTS).
 
 	Opt-in: without `auto_compact` the hard limit keeps the hand-over banner. `"auto_compact": true` or `{"enabled": true}` (or
 	`{"mode": "compact"}`) switches it to compaction.
 	"""
 	raw = main_cfg.get("auto_compact") if isinstance(main_cfg, dict) else None
-	out = {"mode": "new_session", "claude_settings": None}
+	out = dict(COMPACT_READY_DEFAULTS, mode="new_session", claude_settings=None)
 	if raw is True:
 		out["mode"] = "compact"
 	elif isinstance(raw, dict):
@@ -145,7 +156,44 @@ def compact_config(main_cfg):
 			out["mode"] = "compact"
 		if isinstance(raw.get("claude_settings"), str) and raw["claude_settings"].strip():
 			out["claude_settings"] = raw["claude_settings"].strip()
+		for key in ("require_idle", "check_handover"):
+			if isinstance(raw.get(key), bool):
+				out[key] = raw[key]
+		for key in ("idle_seconds", "native_margin", "ready_timeout"):
+			if _is_num(raw.get(key)) and raw[key] >= 0:
+				out[key] = raw[key]
 	return out
+
+
+def compact_readiness(facts, cfg):
+	"""Return {"ready": bool, "reasons": [str, ...]} for the master's compaction, from the gathered FACTS and the compact_config CFG.
+
+	FACTS keys (all optional): `agents` (names of running sub-agents), `procs` (descriptions of live registered processes), `inbox`
+	(unread inbox posts), `handover` ({"stale": bool, "minutes": int, "tracked": int} or None without a handover file), `git_op`
+	(name of a merge/rebase/cherry-pick/lock in progress, or None), `idle_seconds` (seconds since the last model request, None when
+	unknown). With `require_idle` off the master is always READY. The reasons are one short phrase each.
+	"""
+	if not cfg.get("require_idle"):
+		return {"ready": True, "reasons": []}
+	facts = facts if isinstance(facts, dict) else {}
+	reasons = []
+	agents = list(facts.get("agents") or [])
+	if agents:
+		reasons.append("%d sub-agent(s) running (%s)" % (len(agents), ", ".join(str(a) for a in agents[:3]) + (", ..." if len(agents) > 3 else "")))
+	procs = list(facts.get("procs") or [])
+	if procs:
+		reasons.append("%d registered process(es) running (%s)" % (len(procs), str(procs[0])[:40]))
+	if int(facts.get("inbox") or 0) > 0:
+		reasons.append("%d unread inbox post(s)" % int(facts["inbox"]))
+	ho = facts.get("handover")
+	if cfg.get("check_handover") and isinstance(ho, dict) and ho.get("stale"):
+		reasons.append("handover stale (%s min old, %s tracked file(s) changed after it)" % (ho.get("minutes"), ho.get("tracked")))
+	if facts.get("git_op"):
+		reasons.append("%s in progress" % facts["git_op"])
+	idle = facts.get("idle_seconds")
+	if _is_num(idle) and idle < float(cfg.get("idle_seconds") or 0):
+		reasons.append("last activity %d s ago (idle needs %d s)" % (int(idle), int(cfg["idle_seconds"])))
+	return {"ready": not reasons, "reasons": reasons}
 
 
 def compact_command(provider):
@@ -175,12 +223,26 @@ def model_tier(model, provider, tiers=None):
 	return "default"
 
 
+def _key_in_name(key, name):
+	"""True when KEY occurs in the model id NAME; a short key (`o3`) must not sit inside a longer word."""
+	if len(key) > 3:
+		return key in name
+	i = name.find(key)
+	while i >= 0:
+		before = name[i - 1] if i else ""
+		after = name[i + len(key):i + len(key) + 1]
+		if not before.isalnum() and not after.isalnum():
+			return True
+		i = name.find(key, i + 1)
+	return False
+
+
 def model_window(model, windows=None):
 	"""Return the context window of MODEL (longest matching key of WINDOWS, then of DEFAULT_MODEL_WINDOWS), or None when unknown."""
 	name = str(model or "").lower()
 	for table in (windows or {}, DEFAULT_MODEL_WINDOWS):
 		for k in sorted(table, key=len, reverse=True):
-			if k and k.lower() in name:
+			if k and _key_in_name(k.lower(), name):
 				return int(table[k])
 	return None
 
@@ -237,15 +299,19 @@ def session_samples(rows, min_requests=20):
 		if not isinstance(r, dict) or r.get("kind") != "session":
 			continue
 		model = str(r.get("model") or "")
-		n = int(r.get("requests") or 0)
-		base, peak = int(r.get("base_context") or 0), int(r.get("peak_context") or 0)
+		try:
+			n = int(r.get("requests") or 0)
+			base, peak = int(r.get("base_context") or 0), int(r.get("peak_context") or 0)
+			out_tokens = float(r.get("output") or 0)
+		except (TypeError, ValueError, OverflowError):
+			continue
 		if not model or model.startswith("<") or n < max(2, min_requests) or base <= 0 or peak <= base:
 			continue
 		start = r.get("start_requests")
 		if not (isinstance(start, list) and all(isinstance(x, list) and len(x) == 4 for x in start)):
 			start = None
 		out.setdefault((r.get("provider") or "claude", model), []).append({
-			"base": base, "peak": peak, "requests": n, "out": float(r.get("output") or 0) / n, "end": row_end(r), "start": start})
+			"base": base, "peak": peak, "requests": n, "out": out_tokens / n, "end": row_end(r), "start": start})
 	return out
 
 
@@ -469,7 +535,8 @@ def claude_windows(doc, config, settings, P):
 	"""Return {model: autoCompactWindow} for the Claude models of the tuning document DOC.
 
 	The hard limit per model is the dashboard's provider_rules.claude.master_context when set, else the tuned limit (tuning enabled),
-	else the ceiling.
+	else the ceiling, plus `context_tuning.compact_buffer` (default 30000). With the idle-ready compaction on (auto_compact, require_idle) the window keeps `native_margin` above the
+	hard limit plus Claude Code's own margin, so the kit's request comes first (claude_window).
 	"""
 	cfg = config if isinstance(config, dict) else {}
 	cap_cfg = cfg.get("context_cap") if isinstance(cfg.get("context_cap"), dict) else {}
@@ -477,12 +544,16 @@ def claude_windows(doc, config, settings, P):
 	rules = (settings or {}).get("provider_rules") if isinstance(settings, dict) else None
 	rule = (rules or {}).get("claude") if isinstance(rules, dict) else None
 	fixed = rule.get("master_context") if isinstance(rule, dict) and type(rule.get("master_context")) is int else None
-	tuned_on = tune_config(cfg)["enabled"]
+	tune = tune_config(cfg)
+	tuned_on = tune["enabled"]
+	buffer = int(tune["compact_buffer"])
+	ccfg = compact_config(cfg.get("main_context"))
+	native_margin = ccfg["native_margin"] if ccfg["mode"] == "compact" and ccfg["require_idle"] else None
 	out = {}
 	for model, e in sorted((doc.get("models") or {}).items()):
 		if isinstance(e, dict) and e.get("provider") == "claude":
 			hard = fixed or (e.get("hard") if tuned_on and e.get("hard") else e.get("ceiling") or 300000)
-			out[model] = claude_window(hard, cap)
+			out[model] = claude_window(int(hard) + buffer, cap, native_margin)
 	return out
 
 
@@ -611,13 +682,18 @@ def reinject_text(snap, lock_line=None, agents=None, kit_rel="session-master-kit
 	return "\n".join(lines)
 
 
-def claude_window(hard, agent_cap):
+def claude_window(hard, agent_cap, native_margin=None):
 	"""Return the Claude Code autoCompactWindow for a master HARD limit: at least 100000 and at least AGENT_CAP + the ~33k margin.
 
 	The window applies to sub-agents of the same model too; keeping it above the sub-agent cap lets them reach their context-cap
-	message before Claude Code compacts them. The master's own hook message fires at HARD first.
+	message before Claude Code compacts them. With NATIVE_MARGIN (idle-ready compaction) the window is also at least
+	HARD + CLAUDE_COMPACT_MARGIN + NATIVE_MARGIN: Claude Code compacts about 33k below the window, so its own compaction only fires
+	after the master's hard limit and the kit decides when to compact.
 	"""
-	return int(max(CLAUDE_MIN_WINDOW, int(hard), int(agent_cap) + CLAUDE_COMPACT_MARGIN))
+	floor = max(CLAUDE_MIN_WINDOW, int(hard), int(agent_cap) + CLAUDE_COMPACT_MARGIN)
+	if native_margin is not None:
+		floor = max(floor, int(hard) + CLAUDE_COMPACT_MARGIN + int(native_margin))
+	return int(floor)
 
 
 def apply_claude_windows(settings_path, windows, write_atomic, dry_run=False):
@@ -650,5 +726,5 @@ def apply_claude_windows(settings_path, windows, write_atomic, dry_run=False):
 		doc["modelSettings"] = ms
 		parent = os.path.dirname(os.path.abspath(settings_path))
 		os.makedirs(parent, exist_ok=True)
-		write_atomic(settings_path, json.dumps(doc, indent=2) + "\n")
+		write_atomic(settings_path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
 	return changes

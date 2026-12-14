@@ -37,6 +37,18 @@ ALLOWED_TOOLS = "Bash,Read,Edit,Write,Grep,Glob"
 DEC = {"cost_usd": 4, "wall_s": 1}  # decimals per report column (default 0)
 
 
+def default_bench_dir():
+    """Return the per-user folder for benchmark results, outside the kit checkout (same rule as offline.py).
+
+    $SESSION_MASTER_BENCH_DIR, else $XDG_CACHE_HOME/session-master-kit/bench, else ~/.cache/session-master-kit/bench.
+    """
+    env = os.environ.get("SESSION_MASTER_BENCH_DIR")
+    if env:
+        return os.path.abspath(os.path.expanduser(env))
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "session-master-kit", "bench")
+
+
 # ---------------------------------------------------------------- fixture
 def _catalog_py():
     """Return the source of shop/catalog.py: a tax constant, two helpers and 90 near-identical product functions."""
@@ -155,7 +167,7 @@ def install_kit(project, kit_docs=True, token_hooks=True):
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=120)
     if r.returncode != 0:
         raise RuntimeError("kit install failed: " + r.stdout[-500:])
-    with open(os.path.join(project, "session-master-kit", "session-master.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(project, "session-master-kit", "session-master-config.json"), "w", encoding="utf-8") as f:
         json.dump({"state_dir": ".sm-state"}, f)
     dropped = merge_hooks(os.path.join(project, ".claude", "settings.json"), project, token_hooks)
     if kit_docs:
@@ -331,7 +343,8 @@ def main(argv=None):
     ap.add_argument("--timeout", type=int, default=300, help="seconds per run")
     ap.add_argument("--no-kit-docs", action="store_true", help="arm B without handover/hard-rules docs in CLAUDE.md (hooks and skills only)")
     ap.add_argument("--no-token-hooks", action="store_true", help="arm B with only the hooks of the template (no post-hook/reread-guard)")
-    ap.add_argument("--out", default=os.path.join(HERE, "results"))
+    ap.add_argument("--out", default=os.path.join(default_bench_dir(), "results"),
+                    help="result directory (default: <bench dir>/results, see SESSION_MASTER_BENCH_DIR)")
     ap.add_argument("--keep", action="store_true", help="keep the temp fixture dirs")
     ap.add_argument("--dry-run", action="store_true", help="build the fixtures, print the plan and the estimate, call nothing")
     args = ap.parse_args(argv)

@@ -32,16 +32,18 @@ BASE = dict(os.environ, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=ST, CLAUDE_SESSI
 M = os.path.join(P, "session-master-kit", "master.py")
 fails = 0
 if not COPY:	# kit: project config for the cache folder
-	json.dump({"tooling": {"agent_cache_dir": CACHE}}, open(os.path.join(P, ".claude", "session-master.json"), "w"))
+	json.dump({"tooling": {"agent_cache_dir": CACHE}}, open(os.path.join(P, ".claude", "session-master-config.json"), "w"))
 
 
 def ok(cond, what):
+	"""Print a PASS or FAIL line for COND and count the failures."""
 	global fails
 	print(("PASS " if cond else "FAIL ") + what)
 	fails += 0 if cond else 1
 
 
 def run(*args, env=None, split=False, script=None):
+	"""Run master.py (or SCRIPT) with ARGS; return (exit code, output) or (exit code, stdout, stderr) when SPLIT."""
 	r = subprocess.run([sys.executable, "-I", script or M] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or BASE,
 	                   cwd=P, timeout=120)
 	o, e = r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
@@ -49,6 +51,7 @@ def run(*args, env=None, split=False, script=None):
 
 
 def status_file(name, text, age_s=0):
+	"""Write the status file NAME with TEXT, AGE_S seconds old; return its path."""
 	p = os.path.join(SD, name + ".md")
 	with open(p, "w", encoding="utf-8") as f:
 		f.write(text)
@@ -58,7 +61,7 @@ def status_file(name, text, age_s=0):
 	return p
 
 
-# ---- lesson 2: q-add --default, q-list / q-asked "OK = ...", q-note ----
+# ---- group 2: q-add --default, q-list / q-asked "OK = ...", q-note ----
 rc, out, err = run("q-add", "--title", "Keep rocks", "--default", "keep as is", "Keep the rocks on Board_1?", split=True)
 ok(rc == 0 and "added Q1" in out, "q-add --default adds the question")
 ok("- Default (OK =): keep as is" in open(Q, encoding="utf-8").read(), "questions file stores '- Default (OK =): keep as is'")
@@ -77,7 +80,7 @@ ok("Q1 OK = keep as is" in out and "Q2 (a)/(b); OK = (b)" in out and "Q3 (a)/(b)
 rc, out = run("q-add", "--title", "T", "Plain question without default?")
 ok(rc == 0, "q-add without --default and without options still works")
 
-# ---- lesson 1: keep-list ----
+# ---- group 1: keep-list ----
 os.makedirs(os.path.join(CACHE, "board-paint-x"))
 os.makedirs(os.path.join(CACHE, "old-done-20261201"))
 run("q-add", "--title", "Sewer gap", "Board_9 painted (not installed), review folder ~/reviews/board-paint-x-20261207/: (a) install (b) repaint")
@@ -94,7 +97,7 @@ run("q-answer", "5", "repaint")
 rc, out = run("keep-list", "--names")
 ok("board-paint-x-20261207" not in out, "answered question no longer keeps its job")
 
-# ---- lesson 6: close-status + hints ----
+# ---- group 6: close-status + hints ----
 status_file("quiet-job-20261205", "Hard rules read\n- did the work, installed\n", age_s=30 * 3600)
 status_file("task-job-20261208", "- done step\n")
 status_file("fresh-job-20261208", "- working\n")
@@ -135,7 +138,7 @@ ok("would close task-job-20261208" in out, "9.7.0 close-status --all --min-hours
 rc, out = run("close-status", "--all")
 ok(rc != 0, "9.7.0 close-status --all without a reason -> usage error")
 
-# ---- lesson 4: code-agents, build-stale WAIT, build hint ----
+# ---- group 4: code-agents, build-stale WAIT, build hint ----
 src = os.path.join(T, "src")
 out_dir = os.path.join(T, "out")
 os.makedirs(src)
@@ -159,7 +162,7 @@ ok(rc == 1 and out.startswith("STALE 1 source file") and "WAIT for agent coder-2
 rc, out = run("--src", src, "--out", out_dir, "--no-agents", script=BS)
 ok(rc == 1 and "WAIT" not in out, "build-stale --no-agents: no agent lines")
 if not COPY:	# the kit's config decides the build check; a project copy has its own in code
-	cfg = os.path.join(P, ".claude", "session-master.json")
+	cfg = os.path.join(P, ".claude", "session-master-config.json")
 	json.dump({"tooling": {"agent_cache_dir": CACHE, "build_check": [sys.executable, "-I", BS, "--src", src, "--out", out_dir, "--no-agents"],
 	                       "build_cmd": "make build"}}, open(cfg, "w"))
 	env = dict(BASE, MASTER_NO_BUILD_CHECK="0")
@@ -176,9 +179,10 @@ if not COPY:	# the kit's config decides the build check; a project copy has its 
 	rc, out = run("agent-done", "coder-20261208", env=env)
 	ok("BUILD STALE" not in out, "fresh build -> no hint")
 
-# ---- lesson 5: context-cap hook --check dry run ----
+# ---- group 5: context-cap hook --check dry run ----
 HOOKP = os.path.join(P, "session-master-kit", "context-cap-hook.py")
 def transcript(path, ctx, side=False):
+	"""Write a transcript at PATH whose last usage is CTX tokens (sidechain when SIDE)."""
 	os.makedirs(os.path.dirname(path), exist_ok=True)
 	with open(path, "w", encoding="utf-8") as f:
 		f.write(json.dumps({"type": "user", "isSidechain": side}) + "\n")
@@ -200,12 +204,13 @@ r = subprocess.run([sys.executable, "-I", HOOKP], input=json.dumps({"session_id"
                     "hook_event_name": "PostToolUse"}).encode(), stdout=subprocess.PIPE, env=dict(BASE, CLAUDE_MASTER_DIR=os.path.join(T, "cc")))
 ok(b"CONTEXT CAP" in r.stdout, "hook input from inside a sub-agent (agent_id + main transcript_path) fires on the agent's own transcript")
 
-# ---- lesson 7: main-session context hook (every user message) ----
+# ---- group 7: main-session context hook (every user message) ----
 MCH = os.path.join(P, "session-master-kit", "main-context-hook.py")
-# Lesson 6 claims a provider. Its independent routing notice must not affect context-only assertions.
+# Group 6 claims a provider. Its independent routing notice must not affect context-only assertions.
 context_state = os.path.join(T, "main-context-state")
 context_env = dict(BASE, SESSION_MASTER_DIR=context_state, CLAUDE_MASTER_DIR=context_state)
 def mhook(tp, **extra):
+	"""Run the main-session context hook for transcript TP; return its stdout."""
 	d = dict({"session_id": "sess", "transcript_path": tp, "hook_event_name": "UserPromptSubmit"}, **extra)
 	return subprocess.run([sys.executable, "-I", MCH], input=json.dumps(d).encode(), stdout=subprocess.PIPE, env=context_env, timeout=30, check=True).stdout.decode()
 m1 = transcript(os.path.join(T, "tr", "m1.jsonl"), 150000)

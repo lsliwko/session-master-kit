@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def load():
+	"""Import the task_progress plugin from the examples."""
 	spec = importlib.util.spec_from_file_location("tp_t83", ROOT / "examples/plugins/task_progress.py")
 	m = importlib.util.module_from_spec(spec)
 	spec.loader.exec_module(m)
@@ -25,7 +26,9 @@ tp = load()
 
 
 class Owner(unittest.TestCase):
+	"""Tests for the owner rule of the task loop."""
 	def setUp(self):
+		"""Create a temp state folder and open the plugin database."""
 		t = tempfile.TemporaryDirectory()
 		self.addCleanup(t.cleanup)
 		self.root = Path(t.name)
@@ -41,16 +44,20 @@ class Owner(unittest.TestCase):
 		self.procs = []
 
 	def write(self, procs):
+		"""Write PROCS as the process registry."""
 		(self.root / "procs.json").write_text(json.dumps(procs))
 
 	def agent(self, name, tasks, **kw):
+		"""Build a registry row of an agent NAME working on TASKS."""
 		return dict(kind="agent", agent=name, tasks=tasks, status="docs/agent-status/%s.md" % name, **kw)
 
 	def row(self, tid):
+		"""Return the (state, updated_by, note) row of task TID."""
 		r = self.conn.execute("SELECT state, updated_by, note FROM task_progress WHERE task_id=?", (tid,)).fetchone()
 		return r
 
 	def test_agent_done_reverts(self):
+		"""Check: agent done reverts."""
 		self.write([self.agent("a1", [1])])
 		self.h["agent_add"]({"agent": "a1", "tasks": [1]})
 		self.assertEqual(self.row(1)[:2], ("in_progress", "a1"))
@@ -62,6 +69,7 @@ class Owner(unittest.TestCase):
 		self.assertIn("task still open", note)
 
 	def test_status_file_only_reconciled_lazily(self):
+		"""Check: status file only reconciled lazily."""
 		self.write([self.agent("a2", [2])])
 		self.h["agent_add"]({"agent": "a2", "tasks": [2]})
 		(self.root / "docs/agent-status").mkdir()
@@ -73,6 +81,7 @@ class Owner(unittest.TestCase):
 		self.assertIn("STATUS: DONE", note)
 
 	def test_other_running_agent_keeps_in_progress(self):
+		"""Check: other running agent keeps in progress."""
 		self.write([self.agent("a1", [1]), self.agent("b1", [1])])
 		self.h["agent_add"]({"agent": "a1", "tasks": [1]})
 		self.write([self.agent("a1", [1], done=True), self.agent("b1", [1])])
@@ -83,6 +92,7 @@ class Owner(unittest.TestCase):
 		self.assertEqual(self.row(1)[0], "idle")
 
 	def test_done_task_stays_done(self):
+		"""Check: done task stays done."""
 		self.write([self.agent("a1", [3])])
 		self.h["agent_add"]({"agent": "a1", "tasks": [3]})
 		self.h["t_done"]({"id": 3, "text": "ok"})
@@ -91,6 +101,7 @@ class Owner(unittest.TestCase):
 		self.assertEqual(self.row(3)[0], "done")
 
 	def test_master_set_in_progress_untouched(self):
+		"""Check: master set in progress untouched."""
 		self.write([self.agent("a1", [1], done=True)])
 		self.h["t_status"]({"id": 1, "text": "doing: by master"})
 		self.assertEqual(self.row(1)[:2], ("in_progress", "master"))

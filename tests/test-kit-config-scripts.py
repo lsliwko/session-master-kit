@@ -141,18 +141,18 @@ class ConfigFiles(Project):
 
 	def test_kit_folder_wins_over_dot_claude_per_key(self):
 		"""Keys of the kit folder's file replace the same keys of .claude/; other keys are kept."""
-		self.write(os.path.join(self.proj, ".claude", "session-master.json"), '{"a": 1, "b": 2}')
+		self.write(os.path.join(self.proj, ".claude", "session-master-config.json"), '{"a": 1, "b": 2}')
 		self.write(os.path.join(self.kit, "session-master-config.json"), "{ b: 3, // comment\n }")
 		self.assertEqual(P.load_config(self.proj, self.kit), {"a": 1, "b": 3})
 
 	def test_unreadable_file_is_skipped(self):
 		"""An invalid file is ignored; the other file still loads."""
-		self.write(os.path.join(self.proj, ".claude", "session-master.json"), '{"a": 1}')
+		self.write(os.path.join(self.proj, ".claude", "session-master-config.json"), '{"a": 1}')
 		self.write(os.path.join(self.kit, "session-master-config.json"), "{ broken")
 		self.assertEqual(P.load_config(self.proj, self.kit), {"a": 1})
 
 	def test_old_name_still_read_by_a_script(self):
-		"""todo-open.py reads todo_file from the old session-master.json."""
+		"""todo-open.py reads todo_file from the older session-master.json (fallback)."""
 		self.write(os.path.join(self.proj, "NOTES.md"), "# Notes\n- item one\n")
 		self.write(os.path.join(self.kit, "session-master.json"), '{"todo_file": "NOTES.md"}')
 		r = subprocess.run([sys.executable, "-I", os.path.join(self.kit, "todo-open.py"), "--all"], cwd=self.proj, env=self.env, capture_output=True, text=True)

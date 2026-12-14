@@ -1,26 +1,24 @@
 #!/usr/bin/env python3
 """Context-cap hook for SUB-AGENTS (session-master kit 9.1.0, opt-in). PostToolUse hook, no matcher.
 
-A sub-agent whose history grows past the cap re-reads all of it from cache on every request: the longest agents were ~84 % of all
-agent input in the measured project. When the LAST request's context (input + cache_read + cache_creation tokens) is above the cap,
+A sub-agent whose history grows past the cap re-reads all of it from cache on every request, so its cost grows with every step.
+When the LAST request's context (input + cache_read + cache_creation tokens) is above the cap,
 the hook adds a message to the agent's context: write the status file, finish, a fresh agent continues. Once at the cap, a stronger
 message once at 1.5x the cap. The main session is never touched.
 
 How an agent is told from the main session (checked in this order):
   1. transcript_path lies in a ".../subagents/..." folder (agents' own transcripts live there)      [verified on real transcripts]
-  2. the hook input has agent_id (Claude Code adds it for hooks fired inside a sub-agent) -> the agent's transcript is
-     <dir of transcript_path>/<session_id>/subagents/agent-<agent_id>.jsonl, used when it exists    [agent_id ASSUMED from the hooks docs]
-  3. first record of transcript_path has "isSidechain": true                                         [verified on real transcripts]
+  2. the hook input has agent_id (Claude Code adds it, with agent_type, for hooks fired inside a sub-agent) -> the agent's transcript is
+     <dir of transcript_path>/<session_id>/subagents/agent-<agent_id>.jsonl, used when it exists
+  3. first record of transcript_path has "isSidechain": true
 Nothing matches (main session, unknown layout) -> no output. Fails open: any error -> exit 0, no output.
 
-Config (optional) session-master-kit/session-master.json (or .claude/session-master.json): "context_cap": {"tokens": 150000, "enabled": true, "strong_factor": 1.5}  (or `"context_cap": false` = off)
+Config (optional) session-master-kit/session-master-config.json (or .claude/session-master-config.json): "context_cap": {"tokens": 150000, "enabled": true, "strong_factor": 1.5}  (or `"context_cap": false` = off)
 Env: CONTEXT_CAP_TOKENS overrides the cap, CONTEXT_CAP_OFF=1 disables. State (what was warned): <state dir>/context-cap.json.
 State dir = $CLAUDE_MASTER_DIR, else config "state_dir", else ~/.cache/claude-master/<project folder name>.
 Dry run (9.6.0): context-cap-hook.py --check TRANSCRIPT  -> last context + "WOULD FIRE level N" / "would not fire" (exit 0 / 1).
-Not firing? (9.6.0) The hook is OPT-IN: it fires only when a
-PostToolUse entry for it is in .claude/settings.json. `master.py claim` prints
-"CONTEXT CAP hook NOT installed" until it is. Hooks inside a sub-agent receive agent_id + agent_type (verified 2026-12-08 in a
-PreToolUse log); the agent's own transcript is <projects dir>/<session_id>/subagents/agent-<agent_id>.jsonl (verified).
+Not firing? (9.6.0) The hook is OPT-IN: it fires only when a PostToolUse entry for it is in .claude/settings.json.
+`master.py claim` prints "CONTEXT CAP hook NOT installed" until it is.
 """
 import importlib.util, json, os, sys
 
@@ -32,11 +30,10 @@ P = importlib.util.module_from_spec(_pspec)
 _pspec.loader.exec_module(P)
 sys.dont_write_bytecode = _prev_bc
 
-# 10.0.0: installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
-PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (P.env_project_dir() or os.getcwd())
+# Installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
+PROJECT = P.project_dir(KIT_DIR)
 _cfg = P.load_config(PROJECT, KIT_DIR)
-STATE = P.env_state_dir() or (os.path.join(PROJECT, os.path.expanduser(_cfg["state_dir"])) if _cfg.get("state_dir") else
-                              os.path.expanduser("~/.cache/claude-master/" + os.path.basename(os.path.abspath(PROJECT))))
+STATE = P.state_dir(PROJECT, _cfg)
 try:
 	CFG = _cfg.get("context_cap", {})
 	if str(_cfg.get("context_cap_hook", "")).strip().lower() in ("off", "false", "no", "disabled"):	# 9.9.0
@@ -47,8 +44,8 @@ if CFG is False:	# "context_cap": false = cap switched off on purpose
 	CFG = {"enabled": False}
 elif not isinstance(CFG, dict):
 	CFG = {}
-CAP = int(os.environ.get("CONTEXT_CAP_TOKENS") or CFG.get("tokens", 150000))
-FACTOR = float(CFG.get("strong_factor", 1.5))
+CAP = P.safe_int(os.environ.get("CONTEXT_CAP_TOKENS") or CFG.get("tokens"), 150000)	# a bad value falls back: the hook must not fail
+FACTOR = P.safe_float(CFG.get("strong_factor"), 1.5)
 
 
 def is_agent_transcript(data):
@@ -78,15 +75,17 @@ def is_agent_transcript(data):
 
 
 def last_context(path, nbytes=262144):
+	"""Return the total context tokens of the last request in the transcript PATH (any provider)."""
 	return P.last_context_tokens(path, main_only=False, nbytes=nbytes)
 
 
 def cap_for(path=None):
+	"""Return (cap tokens, strong factor) for the transcript PATH: the environment, then provider-specific limits of the configuration."""
 	lim = P.resolve_provider_limits(CFG, path=path, defaults={"tokens": CAP, "strong_factor": FACTOR})
 	prov = P.provider_of_transcript(path) if path else (P.env_provider_hint() or "claude")
 	limits = P.context_limits(prov, _cfg, P.saved_settings(STATE, _cfg))
-	cap = int(os.environ.get("CONTEXT_CAP_TOKENS") or limits["agent_context"])
-	factor = float(lim.get("strong_factor", FACTOR))
+	cap = P.safe_int(os.environ.get("CONTEXT_CAP_TOKENS") or limits["agent_context"], CAP)
+	factor = P.safe_float(lim.get("strong_factor"), FACTOR)
 	return cap, factor
 
 
@@ -136,17 +135,21 @@ def main():
 		return
 	level = 2 if ctx >= cap * factor else 1
 	sf = os.path.join(STATE, "context-cap.json")
-	try:
-		with open(sf, encoding="utf-8") as f:
-			st = json.load(f)
-	except Exception:
-		st = {}
 	key = (data.get("session_id") or "") + "/" + key
-	if st.get(key, 0) >= level:
+	fresh = []
+
+	def mark(st):
+		"""Record LEVEL for this agent unless an equal or higher level was already recorded (parallel agents share the file)."""
+		if not isinstance(st, dict):
+			st = {}
+		if st.get(key, 0) < level:
+			st[key] = level
+			fresh.append(True)
+		return st
+	P.locked_json_update(sf, mark)	# read-modify-write under a file lock: parallel agents neither repeat a message nor lose each other's levels
+	if not fresh:
 		P.emit_post_tool_noop(proto)
 		return
-	st[key] = level
-	P.write_atomic(sf, json.dumps(st), fsync=False)	# 10.8.1: per-process tmp name (parallel agents shared "<sf>.tmp") + replace_retry
 	k = int(round(ctx / 1000.0))
 	if level == 1:
 		msg = ("CONTEXT CAP: your context is %dk tokens (cap %dk). Every further request re-reads all of it. Finish the step you are in, "

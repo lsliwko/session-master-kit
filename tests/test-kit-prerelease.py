@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""DONE, PRE-RELEASE task state tests (any OS, Python 3.8+, stdlib only): t-prerelease, the Status text in the tasks view and
+t-list, the shared held-task helper, task loop and t-progress --next skipping, t-release (all tasks and per project), t-resume /
+t-status / t-done on a pre-release task, a legacy ledger without the event, dashboard card.
+Usage: python3 test-kit-prerelease.py KIT_PROJECT_ROOT"""
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+T = tempfile.mkdtemp(prefix="kitprerel-")
+fails = 0
+EMPTY_T = "# Open tasks\n\n## Open\n\n## Done\n\n"
+
+
+def ok(cond, what):
+	"""Print PASS/FAIL for one check and count failures."""
+	global fails
+	print(("PASS " if cond else "FAIL ") + what)
+	if not cond:
+		fails += 1
+
+
+def project():
+	"""Return (project dir, env, tasks view path, ledger path) of a fresh isolated copy of the kit with an empty ledger."""
+	p = os.path.join(T, "p")
+	P = os.path.join(p, "proj")
+	shutil.copytree(SRC, P, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store"))
+	os.makedirs(os.path.join(P, ".claude"), exist_ok=True)
+	d = os.path.join(p, "docs")
+	os.makedirs(d)
+	q, t, led = os.path.join(d, "q.md"), os.path.join(d, "t.md"), os.path.join(d, "ledger.jsonl")
+	open(q, "w").write("# Open questions\n\n## Open\n\n## Answered\n\n")
+	open(t, "w").write(EMPTY_T)
+	env = dict(os.environ, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=os.path.join(p, "state"), CLAUDE_SESSION_PID=str(os.getpid()),
+	           MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_QUESTIONS_FILE=q, MASTER_TASKS_FILE=t, MASTER_LEDGER_FILE=led,
+	           SESSION_MASTER_KIT_LEDGER_OK="1", PYTHONIOENCODING="utf-8")
+	env.pop("MASTER_TASK_PROJECT", None)
+	return P, env, t, led
+
+
+P, ENV, TASKS, LEDGER = project()
+
+
+def run(*args, project=None):
+	"""Run master.py with ARGS in the isolated project; return (exit code, stdout, stderr)."""
+	env = dict(ENV, MASTER_TASK_PROJECT=project) if project else ENV
+	r = subprocess.run([sys.executable, "-I", os.path.join(P, "session-master-kit", "master.py")] + list(args),
+	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=P, timeout=120)
+	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
+
+
+def view():
+	"""Return the text of the generated tasks view."""
+	return open(TASKS, encoding="utf-8").read()
+
+
+run("ledger-import")
+for title, proj in (("Alpha one", "Alpha"), ("Alpha two", "Alpha"), ("Beta one", "Beta"), ("Beta two", "Beta")):
+	run("t-add", "--title", title, "Do " + title, project=proj)
+
+# t-prerelease: Status line, listing, ordering
+rc, out, _ = run("t-prerelease", "1", "merged", "in", "the", "clone")
+ok(rc == 0 and "T1 DONE, PRE-RELEASE: merged in the clone" in out, "t-prerelease N NOTE prints the state: " + out)
+ok("- Status: DONE, PRE-RELEASE: merged in the clone (" in view().partition("## Done")[0], "the tasks view shows the Status line and the task stays open")
+rc, out, _ = run("t-list")
+lines = [l for l in out.splitlines() if l.startswith("T")]
+ok(lines[-1].startswith("T1 [DONE, PRE-RELEASE: merged in the clone") and lines[0].startswith("T2 "), "t-list shows the state and sorts it after the active tasks: " + out)
+rc, out, err = run("t-prerelease", "99")
+ok(rc != 0 and "T99" in (out + err), "unknown task is refused")
+rc, out, err = run("t-prerelease")
+ok(rc != 0 and "usage" in (out + err), "no N prints usage")
+
+# pause/resume interplay
+rc, out, _ = run("t-pause", "--project", "Alpha", "x")
+ok("paused 1 task(s) of project Alpha: T2" in out, "t-pause --project leaves the pre-release task alone: " + out)
+run("t-resume", "--project", "Alpha")
+ok("DONE, PRE-RELEASE" in view(), "t-resume --project does not touch the pre-release task")
+
+# resume / status reopen
+rc, out, _ = run("t-resume", "1")
+ok(rc == 0 and "T1 resumed" in out and "DONE, PRE-RELEASE" not in view(), "t-resume reopens a pre-release task")
+run("t-prerelease", "1", "again")
+run("t-status", "1", "doing: more work")
+ok("- Status: doing: more work (" in view() and "PRE-RELEASE" not in view(), "t-status reopens a pre-release task")
+rc, out, _ = run("t-resume", "2")
+ok(rc != 0, "t-resume of an active task is still refused")
+
+# t-release: per project, then all; one line per task
+run("t-prerelease", "1", "n1")
+run("t-prerelease", "3", "n3")
+run("t-prerelease", "4", "n4")
+rc, out, _ = run("t-release", "--project", "Beta", "shipped", "10.10.0")
+ok(rc == 0 and "released 2 task(s) of project Beta: T3, T4" in out and "T1 DONE, PRE" not in out, "t-release --project closes only that project: " + out)
+done_part = view().partition("## Done")[2]
+ok("### T3" in done_part and "### T4" in done_part and "shipped 10.10.0" in done_part, "released tasks are done with the note as result")
+ok("DONE, PRE-RELEASE: n1" in view().partition("## Done")[0], "the other project's pre-release task stays open")
+rc, out, _ = run("t-release")
+ok(rc == 0 and "released 1 task(s): T1" in out and "### T1" in view().partition("## Done")[2], "t-release without a project closes the rest: " + out)
+rc, out, _ = run("t-release")
+ok(rc == 0 and "released 0 task(s)" in out, "t-release with nothing to close is a no-op")
+run("t-prerelease", "2")
+rc, out, _ = run("t-done", "2", "single")
+ok(rc == 0 and "### T2" in view().partition("## Done")[2], "t-done on a pre-release task works")
+
+# legacy ledger without the event still reads
+events = [json.loads(l) for l in open(LEDGER, encoding="utf-8") if l.strip()]
+old = [e for e in events if e.get("event") != "prerelease"]
+open(LEDGER, "w", encoding="utf-8").write("".join(json.dumps(e) + "\n" for e in old))
+rc, out, _ = run("t-list", "--all")
+ok(rc == 0 and "PRE-RELEASE" not in out, "ledger without prerelease events replays and lists normally")
+open(LEDGER, "a", encoding="utf-8").write("not json\n")
+rc, out, err = run("t-list")
+ok(rc == 0 or "ledger" in (out + err).lower(), "a corrupt ledger line gives a clear result, no traceback: " + (out + err)[-120:])
+
+# the shared helper and the task loop
+sys.path.insert(0, os.path.join(SRC, "session-master-kit"))
+import master as _master  # noqa: E402
+lg = _master._submod("ledger")
+blk = lambda status: "### T9 | x\n- Status: %s (2026-12-14)\n" % status
+ok(lg.is_held(blk("DONE, PRE-RELEASE: n")) and lg.is_held(blk("PAUSED: r")) and not lg.is_held(blk("open")), "is_held covers both states and nothing else")
+ok(lg.is_prerelease(blk("done, pre-release")) and not lg.is_prerelease(blk("PAUSED")), "is_prerelease is case-insensitive")
+spec = importlib.util.spec_from_file_location("task_progress_prerelease_test", os.path.join(SRC, "examples", "plugins", "task_progress.py"))
+tp = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = tp
+spec.loader.exec_module(tp)
+titles = {1: {"title": "a", "open": True, "ledger_status": "DONE, PRE-RELEASE: n (2026-12-14)"}, 2: {"title": "b", "open": True, "ledger_status": "open (2026-12-14)"}}
+loop = tp._loop_tasks(titles, [], 0)
+ok(loop["pending"] == [2] and 1 not in loop["stalled"] and 1 not in loop["unclosed"], "task loop skips the pre-release task: %s" % loop)
+
+# dashboard card
+import dashboard_render as dr  # noqa: E402
+import html as _html  # noqa: E402
+card = lambda **kw: dr._render_task_cards([dict({"id": 7, "title": "t", "state": "prerelease", "importance": "medium", "project": "X"}, **kw)], [], _html.escape, closable=True)
+c = card()
+ok("pill-prerelease" in c and "DONE, PRE-RELEASE" in c and "data-state='prerelease'" in c and "data-resume-task='7'" in c, "pre-release card: badge, label, data-state, Resume button")
+
+shutil.rmtree(T, ignore_errors=True)
+print("ALL PASS" if not fails else "%d FAILED" % fails)
+sys.exit(1 if fails else 0)

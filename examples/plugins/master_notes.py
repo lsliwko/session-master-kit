@@ -27,10 +27,12 @@ REQUEST_ID_RE = re.compile(r"^QREQ-(\d+)$")
 
 
 def _timestamp():
+	"""Return the current UTC time as an ISO-8601 string."""
 	return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def _provider(value):
+	"""Normalize a provider VALUE to a lower-case name."""
 	p = str(value or "").strip().lower()
 	p = PROVIDER_ALIASES.get(p, p)
 	if p not in PROVIDER_LABELS:
@@ -39,6 +41,7 @@ def _provider(value):
 
 
 def _master_module():
+	"""Return the module that runs master.py."""
 	import sys
 	m = sys.modules.get("__main__")
 	if m and hasattr(m, "session_pid") and hasattr(m, "read_lock"):
@@ -50,6 +53,7 @@ def _master_module():
 
 
 def _read_events(path):
+	"""Return the events stored in the JSONL file PATH."""
 	rows = []
 	try:
 		with open(path, encoding="utf-8") as f:
@@ -120,6 +124,7 @@ def _latest(rows, id_key):
 
 
 def _next_id(rows, pattern, key):
+	"""Return the next free id for PATTERN (number part of KEY) in ROWS."""
 	nums = [int(m.group(1)) for r in rows if (m := pattern.match(str(r.get(key, ""))))]
 	return "MI-%04d" % (max(nums or [0]) + 1) if key == "note_id" else "QREQ-%04d" % (max(nums or [0]) + 1)
 
@@ -188,6 +193,7 @@ def _with_session_identity(identity, action):
 
 
 def _actor(args):
+	"""Return the verified identity (provider, session) behind a command's ARGS."""
 	identity = _explicit_identity(args)
 	return {"actor_provider": identity["provider"], "actor_master": identity["master"],
 	        "actor_model": identity["model"], "actor_fence_token": identity["fence_token"],
@@ -195,22 +201,27 @@ def _actor(args):
 
 
 def _note_items(path):
+	"""Return the latest state of every note."""
 	return _latest(_read_events(path), "note_id")
 
 
 def _request_items(path):
+	"""Return the latest state of every question request."""
 	return _latest(_read_events(path), "request_id")
 
 
 def _open_notes(path):
+	"""Return the notes that are open, doing or blocked."""
 	return [x for x in _note_items(path).values() if x.get("status", "open") in ("open", "doing", "blocked")]
 
 
 def _pending_requests(path):
+	"""Return the question requests waiting for the master."""
 	return [x for x in _request_items(path).values() if x.get("status", "pending") == "pending"]
 
 
 def _display_note(row):
+	"""Format a note ROW as one display line."""
 	provider = row.get("provider", "?")
 	provider_label = row.get("provider_label")
 	provider_text = "%s (%s)" % (provider_label, provider) if provider_label and provider_label != provider else provider
@@ -234,6 +245,7 @@ def register(api):
 	requests_path = api.state_path("question-requests.jsonl")
 
 	def note_parser():
+		"""Build the argument parser of `improvements`."""
 		p = argparse.ArgumentParser(prog="master.py improvements", description="Append-only, cross-provider master improvement ledger")
 		s = p.add_subparsers(dest="action", required=True)
 		add = s.add_parser("add", help="record a self-improvement note or bug")
@@ -274,6 +286,7 @@ def register(api):
 		return p
 
 	def question_parser():
+		"""Build the argument parser of `q-request`."""
 		p = argparse.ArgumentParser(prog="master.py q-request", description="Submit a numbered-question request to the master inbox")
 		p.add_argument("--title", required=True)
 		p.add_argument("--text", required=True, help="question text")
@@ -286,6 +299,7 @@ def register(api):
 		return p
 
 	def command_improvements(argv):
+		"""Run `improvements` (add, list, update notes)."""
 		args = note_parser().parse_args(argv)
 		if args.action == "add":
 			identity = _explicit_identity(args)
@@ -390,6 +404,7 @@ def register(api):
 		return 0
 
 	def _event_update(api_, path, ident, status, args, **fields):
+		"""Append an update event for the item IDENT with the new STATUS."""
 		items_ = _note_items(path)
 		if ident not in items_:
 			raise ValueError("no such note %s" % ident)
@@ -399,6 +414,7 @@ def register(api):
 		_append(api_, path, row)
 
 	def command_q_request(argv):
+		"""Run `q-request`: submit a question request to the master inbox."""
 		args = question_parser().parse_args(argv)
 		provider = _provider(args.provider)
 		options = [x.strip() for x in args.option if x.strip()]
@@ -434,6 +450,7 @@ def register(api):
 		return 0
 
 	def command_q_requests(argv):
+		"""Run `q-requests`: list the pending question requests."""
 		p = argparse.ArgumentParser(prog="master.py q-requests", description="List sub-agent question requests awaiting master review")
 		p.add_argument("--all", action="store_true")
 		args = p.parse_args(argv)
@@ -449,6 +466,7 @@ def register(api):
 		return 0
 
 	def command_q_promote(argv):
+		"""Run `q-promote`: turn a reviewed request into a master question."""
 		p = argparse.ArgumentParser(prog="master.py q-promote", description="Promote a reviewed question request into the master-owned question ledger")
 		p.add_argument("request_id")
 		p.add_argument("--provider")
@@ -472,6 +490,7 @@ def register(api):
 		return 0
 
 	def command_q_dismiss(argv):
+		"""Run `q-dismiss`: dismiss a reviewed request."""
 		p = argparse.ArgumentParser(prog="master.py q-dismiss", description="Dismiss a question request after master review")
 		p.add_argument("request_id")
 		p.add_argument("--reason", required=True)
@@ -489,6 +508,7 @@ def register(api):
 		return 0
 
 	def pending_summary():
+		"""Return a summary of open notes and pending requests, or None."""
 		notes = sorted(_open_notes(notes_path), key=lambda x: (x.get("created_at", ""), x.get("note_id", "")))
 		actionable = [n for n in notes if n.get("status", "open") in ("open", "doing")]
 		blocked = len(notes) - len(actionable)
@@ -504,6 +524,7 @@ def register(api):
 		return lines
 
 	def prompt_context(prompt, data):
+		"""Return the note and request summary for the user prompt hook."""
 		m = _master_module()
 		lock = m.read_lock() if m else None
 		if not lock or not lock.get("pid"):
@@ -519,6 +540,7 @@ def register(api):
 		return "MASTER QUEUE: " + " | ".join(lines)
 
 	def claim_line():
+		"""Return the pending summary for the claim output."""
 		return pending_summary() or None
 
 	api.command("q-request", command_q_request, help="submit a sub-agent numbered-question request to the master inbox", args="--title T --text TEXT --provider P --from JOB [--option X ...] [--default a]", min_args=1)

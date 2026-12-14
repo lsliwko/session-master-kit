@@ -18,6 +18,7 @@ CLI usage:
   python3 -I session-master-kit/provider_quota.py set <provider> --remaining-pct N [--window weekly|daily|5h] [--resets-at ISO] [--note TEXT]
   python3 -I session-master-kit/provider_quota.py clear <provider>
 """
+import calendar
 import datetime
 import glob
 import importlib.util
@@ -49,6 +50,7 @@ _RATE_LIMIT_PATTERNS = (
 
 
 def _load_providers():
+	"""Load providers.py of this folder as a private module, without writing bytecode."""
 	prev = sys.dont_write_bytecode
 	sys.dont_write_bytecode = True
 	try:
@@ -97,6 +99,7 @@ def _resolve_project_and_config():
 
 
 def _parse_iso_epoch(val):
+	"""Parse an ISO-8601 timestamp (or an epoch number) to epoch seconds; None when invalid."""
 	if val is None or val == "":
 		return None
 	if isinstance(val, (int, float)):
@@ -118,6 +121,7 @@ def _parse_iso_epoch(val):
 
 
 def _fmt_epoch_iso(ts):
+	"""Format epoch seconds as a local `YYYY-MM-DD HH:MM`; empty when invalid."""
 	if not ts:
 		return ""
 	try:
@@ -127,6 +131,7 @@ def _fmt_epoch_iso(ts):
 
 
 def _quotas_file(state_dir):
+	"""Path of provider-quotas.json in the state folder."""
 	return os.path.join(state_dir, "provider-quotas.json")
 
 
@@ -202,6 +207,7 @@ def clear_quota_override(state_dir, provider):
 
 
 def resolve_thresholds(config=None, general_settings=None):
+	"""Quota thresholds from the defaults, then the `provider_quotas` config, then the dashboard settings."""
 	out = dict(DEFAULT_THRESHOLDS)
 	for src in (
 		(config or {}).get("provider_quotas") if isinstance(config, dict) else None,
@@ -272,20 +278,24 @@ def _collect_local_stats_usage(state_dir, config=None, now=None):
 		return per
 
 	for (prov_raw, _sid, _kind), (ts, row) in latest_by_session.items():
+		try:	# the window is chosen by the row's start (UTC), as the dashboard usage windows do
+			ts = calendar.timegm(time.strptime(str(row.get("start"))[:16], "%Y-%m-%dT%H:%M"))
+		except Exception:
+			pass
 		if ts < cut_7d:
 			continue
 		prov = prov_raw.strip().lower()
 		if prov not in per:
-			model = str(row.get("model") or "").lower()
-			if "claude" in model or any(k in model for k in ("opus", "sonnet", "haiku")):
-				prov = "claude"
-			elif "gemini" in model or "flash" in model:
-				prov = "gemini"
-			elif "gpt" in model or "codex" in model or model.startswith(("o1", "o3", "o4")):
-				prov = "gpt"
-			else:
+			prov = P.infer_provider_from_model(row.get("model"))
+			if prov not in per:
 				continue
-		toks = int(row.get("total_in") or 0) + int(row.get("output") or row.get("out") or 0)
+		try:
+			if row.get("fresh") is not None:
+				toks = int(row.get("fresh") or 0)	# same figure as the dashboard windows (cache reads excluded)
+			else:
+				toks = int(row.get("input") or 0) + int(row.get("cache_creation") or 0) + int(row.get("output") or row.get("out") or 0)
+		except (TypeError, ValueError):
+			continue
 		if row.get("est_usd") is not None:
 			try:
 				usd = float(row.get("est_usd") or 0.0)
@@ -308,6 +318,7 @@ def _collect_local_stats_usage(state_dir, config=None, now=None):
 
 
 def _format_window_minutes(win_mins):
+	"""Name of a quota window from its length in minutes (monthly, weekly, daily, or hours)."""
 	if not win_mins:
 		return "window"
 	wm = int(win_mins)
@@ -363,6 +374,7 @@ def _with_codex_app_server(codex_bin, request, timeout):
 			text=True, bufsize=1,
 		)
 		def _read_stdout():
+			"""Reader thread: push the app-server's output lines into a queue; None marks the end."""
 			try:
 				for line in proc.stdout:
 					lines.put(line)
@@ -371,10 +383,12 @@ def _with_codex_app_server(codex_bin, request, timeout):
 		threading.Thread(target=_read_stdout, daemon=True).start()
 
 		def _send(message):
+			"""Write one JSON-RPC message to the app-server's stdin."""
 			proc.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
 			proc.stdin.flush()
 
 		def _receive(request_id, deadline=None):
+			"""Return the response with REQUEST_ID, skipping other messages; None on timeout or end of output."""
 			if deadline is None:
 				deadline = time.monotonic() + timeout
 			while time.monotonic() < deadline:
@@ -441,7 +455,9 @@ def probe_codex_models():
 
 
 def _request_codex_rate_limits(codex_bin, timeout=10):
+	"""Ask the Codex app-server for the account rate limits; the raw result dict or None."""
 	def _read(send, receive, _timeout):
+		"""Send the rate-limit request and return its result object, else None."""
 		send({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}})
 		response = receive(2)
 		return response.get("result") if isinstance(response, dict) and isinstance(response.get("result"), dict) else None
@@ -652,6 +668,7 @@ _RESET_IN_RE = re.compile(r"Resets in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d
 
 
 def _parse_glog_epoch(month_s, day_s, hh_s, mm_s, ss_s, now_ts):
+	"""Epoch seconds of a glog timestamp (no year): the current year, or the previous one near a year boundary."""
 	try:
 		now_dt = datetime.datetime.fromtimestamp(now_ts)
 		year = now_dt.year
@@ -828,6 +845,7 @@ def _probe_gemini_agy_usage(state_dir=None, config=None, now=None, force_refresh
 
 
 def _map_claude_rate_limit_window(rl_type, text=""):
+	"""Map a Claude rate-limit type or message to a window name (weekly, 5h, daily, monthly)."""
 	rt = str(rl_type or "").strip().lower()
 	if "seven_day" in rt or "week" in rt:
 		return "weekly"
@@ -848,6 +866,7 @@ def _map_claude_rate_limit_window(rl_type, text=""):
 
 
 def _extract_claude_message_text(msg):
+	"""Plain text of a Claude message: a string, or the joined text parts of a content list."""
 	if isinstance(msg, str):
 		return msg.strip()
 	if not isinstance(msg, dict):
@@ -989,6 +1008,119 @@ def _probe_claude_native(now=None, lookback_seconds=7 * 86400):
 			"last_reset_at": ref_str,
 		}
 	return None
+
+
+def _find_swttch_ext_bin():
+	"""Locate the `swttch-ext` CLI (SWTTCH_EXT_BIN overrides; 0/off/none disables)."""
+	if "SWTTCH_EXT_BIN" in os.environ:
+		val = str(os.environ.get("SWTTCH_EXT_BIN") or "").strip()
+		if val.lower() in ("", "0", "none", "false", "off"):
+			return None
+		p = os.path.expanduser(val)
+		return p if (os.path.isfile(p) and os.access(p, os.X_OK)) else None
+	return shutil.which("swttch-ext")
+
+
+_CLAUDE_USAGE_WINDOWS = (
+	("five_hour", "5h"),
+	("seven_day", "weekly"),
+	("seven_day_opus", "weekly-opus"),
+	("seven_day_sonnet", "weekly-sonnet"),
+)
+
+
+def _parse_claude_usage_json(raw_text):
+	"""Parse `swttch-ext api oauth usage` output into a normalized Claude quota probe dict."""
+	txt = str(raw_text or "").strip()
+	idx = txt.find("{")
+	if idx < 0:
+		return None
+	try:
+		doc = json.loads(txt[idx:])
+	except Exception:
+		return None
+	data = doc.get("data") if isinstance(doc, dict) and doc.get("ok") else None
+	if not isinstance(data, dict):
+		return None
+	windows = []
+	for key, label in _CLAUDE_USAGE_WINDOWS:
+		blk = data.get(key)
+		if not isinstance(blk, dict):
+			continue
+		util = blk.get("utilization_precise", blk.get("utilization"))
+		try:
+			used = round(max(0.0, min(100.0, float(util))), 1)
+		except (TypeError, ValueError):
+			continue
+		reset_ep = _parse_iso_epoch(blk.get("resets_at"))
+		windows.append({
+			"slot": key,
+			"window": label,
+			"used_pct": used,
+			"remaining_pct": round(100.0 - used, 1),
+			"resets_at": _fmt_epoch_iso(reset_ep) if reset_ep else "",
+		})
+	if not windows:
+		return None
+	best = min(windows, key=lambda w: (w["remaining_pct"], 0 if w["window"] == "weekly" else 1))
+	detail = "Claude plan · " + " · ".join(f"{w['window']}: {w['used_pct']:.0f}% used ({w['remaining_pct']:.0f}% left)" for w in windows)
+	return {
+		"remaining_pct": best["remaining_pct"],
+		"window": best["window"],
+		"resets_at": best["resets_at"],
+		"source": "claude-usage",
+		"plan": "",
+		"windows": windows,
+		"detail": detail,
+	}
+
+
+def _probe_claude_usage(state_dir=None, config=None, now=None, force_refresh=False):
+	"""Read the Claude plan windows (5h/weekly used %, reset) via `swttch-ext api oauth usage`, with on-disk caching."""
+	bin_path = _find_swttch_ext_bin()
+	if not bin_path:
+		return None
+	now_ts = time.time() if now is None else float(now)
+	pq_cfg = (config or {}).get("provider_quotas") if isinstance(config, dict) else None
+	ttl = 120.0
+	if isinstance(pq_cfg, dict) and pq_cfg.get("claude_usage_cache_ttl_seconds") is not None:
+		try:
+			ttl = max(0.0, float(pq_cfg["claude_usage_cache_ttl_seconds"]))
+		except (TypeError, ValueError):
+			ttl = 120.0
+	err_ttl = min(30.0, ttl) if ttl > 0 else 0.0
+	cache_path = os.path.join(state_dir, "claude-usage-cache.json") if state_dir else None
+	if cache_path and not force_refresh and ttl > 0:
+		try:
+			with open(cache_path, encoding="utf-8") as f:
+				cached = json.load(f)
+			if isinstance(cached, dict) and cached.get("bin") == bin_path:
+				age = now_ts - float(cached.get("fetched_at") or 0.0)
+				if cached.get("error"):
+					if 0.0 <= age < err_ttl:
+						return None
+				elif isinstance(cached.get("probe"), dict) and 0.0 <= age < ttl:
+					return dict(cached["probe"])
+		except Exception:
+			pass
+	parsed = None
+	try:
+		proc = subprocess.run([bin_path, "api", "oauth", "usage", "--json"], capture_output=True, text=True, timeout=15)
+		if proc.returncode == 0 and (proc.stdout or "").strip():
+			parsed = _parse_claude_usage_json(proc.stdout)
+	except Exception:
+		parsed = None
+	if cache_path:
+		try:
+			os.makedirs(state_dir, exist_ok=True)
+			entry = {"fetched_at": now_ts, "bin": bin_path, "probe": parsed} if parsed is not None else {"fetched_at": now_ts, "bin": bin_path, "error": True}
+			tmp = f"{cache_path}.tmp.{os.getpid()}"
+			with open(tmp, "w", encoding="utf-8") as f:
+				json.dump(entry, f)
+			os.replace(tmp, cache_path)
+		except Exception:
+			pass
+	return parsed
 
 
 def _probe_gemini_native(now=None):
@@ -1215,6 +1347,7 @@ def _probe_budget_fallback(provider, stats_entry, config=None):
 
 
 def _classify(remaining_pct, thresholds):
+	"""Quota status of a remaining percentage: unknown, exhausted, low or ok."""
 	if remaining_pct is None:
 		return "unknown"
 	if remaining_pct <= thresholds["block_below_pct"]:
@@ -1279,7 +1412,8 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 					elif gem_native.get("recovered_note"):
 						recovered_note = gem_native["recovered_note"]
 		elif prov == "claude":
-			cl_native = _probe_claude_native(now=now_ts)
+			probe = _probe_claude_usage(state_dir=state_dir, config=config, now=now_ts, force_refresh=force_refresh)
+			cl_native = _probe_claude_native(now=now_ts) if probe is None else None
 			if isinstance(cl_native, dict):
 				if cl_native.get("remaining_pct") is not None:
 					probe = cl_native
@@ -1410,6 +1544,7 @@ def check_delegation(provider, state_dir=None, config=None, general_settings=Non
 
 
 def main(argv=None):
+	"""Command line entry point: show the quota status or record a provider's remaining quota."""
 	args = list(sys.argv[1:] if argv is None else argv)
 	_proj, state_dir, cfg = _resolve_project_and_config()
 	gs = {}

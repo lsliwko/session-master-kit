@@ -17,17 +17,20 @@ fails = 0
 
 
 def ok(cond, what):
+	"""Print a PASS or FAIL line for COND and count the failures."""
 	global fails
 	print(("PASS " if cond else "FAIL ") + what)
 	fails += 0 if cond else 1
 
 
 def run(script, *args):
+	"""Run SCRIPT with ARGS; return (exit code, output)."""
 	r = subprocess.run([sys.executable, "-I", os.path.join(TD, script)] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=BASE, cwd=P, timeout=120)
 	return r.returncode, r.stdout.decode("utf-8", "replace")
 
 
 def w(rel, text):
+	"""Write TEXT to the project file REL."""
 	with open(os.path.join(P, rel), "w", encoding="utf-8") as f:
 		f.write(text)
 
@@ -47,10 +50,10 @@ ok("HANDOVER TOO BIG" in out and "81 lines" in out, "handover-age: 81 lines -> H
 w("docs/handover.md", "x" * 6000 + "\n")
 rc, out = run("master.py", "handover-age")
 ok("HANDOVER TOO BIG" in out and "6001 chars" in out, "handover-age: 6001 chars -> HANDOVER TOO BIG")
-json.dump({"handover": {"max_lines": 500, "max_chars": 10000}}, open(os.path.join(P, ".claude", "session-master.json"), "w"))
+json.dump({"handover": {"max_lines": 500, "max_chars": 10000}}, open(os.path.join(P, ".claude", "session-master-config.json"), "w"))
 rc, out = run("master.py", "handover-age")
 ok("TOO BIG" not in out, "config handover limits raise the limit")
-os.remove(os.path.join(P, ".claude", "session-master.json"))
+os.remove(os.path.join(P, ".claude", "session-master-config.json"))
 rc, out = run("master.py", "claim", "slim-test")
 ok("HANDOVER TOO BIG" in out, "claim prints HANDOVER TOO BIG")
 ok("start load: ~" in out, "claim prints the start-load line")

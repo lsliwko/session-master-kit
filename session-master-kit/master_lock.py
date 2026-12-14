@@ -1,8 +1,9 @@
-# master_lock.py: part of master.py, run inside its namespace by master._include("master_lock") (platform helpers, master lock, fence, claim). Code moved verbatim.
+"""Platform helpers, locks, leases, process table and master-lock primitives of master.py; run inside its namespace by master._include."""
 PLATFORM = sys.platform  # tests monkeypatch this ("win32", "linux", "darwin")
 
 
 def is_windows():
+	"""True on Windows."""
 	return PLATFORM.startswith("win")
 
 
@@ -16,6 +17,7 @@ if is_windows():  # text files are UTF-8 on every OS: shadow the builtin open() 
 	import builtins as _builtins
 
 	def open(file, mode="r", buffering=-1, encoding=None, errors=None, newline=None, **k):
+		"""open() that reads and writes text as UTF-8 by default (Windows default encodings differ)."""
 		return _builtins.open(file, mode, buffering, None if "b" in mode else (encoding or "utf-8"), errors, newline, **k)
 
 
@@ -56,6 +58,7 @@ def lock_try(f):
 
 
 def lock_un(f):
+	"""Release the lock taken by lock_ex / lock_try on F."""
 	if is_windows():
 		import msvcrt
 		try:
@@ -100,6 +103,24 @@ def _write_json_atomic(path, data, indent=None):
 	P.write_atomic(path, json.dumps(data, indent=indent, ensure_ascii=False))
 
 
+def locked_json_update(path, fn, default=None):
+	"""Read-modify-write of the JSON file PATH under an exclusive lock on PATH.lock, so concurrent sessions never lose an update.
+	FN(state) mutates and returns the new state (None = leave the file untouched); the state is DEFAULT (or {}) when the file is
+	missing or invalid. The file is replaced atomically. Returns what FN returned."""
+	os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+	with open(path + ".lock", "a+") as g:
+		lock_ex(g)
+		try:
+			with _open_retry(path, encoding="utf-8") as f:
+				state = json.load(f)
+		except Exception:
+			state = {} if default is None else default
+		new = fn(state)
+		if new is not None:
+			_write_json_atomic(path, new)
+		return new
+
+
 def _lease_read(path):
 	"""Return the lease file's dictionary, or None when it is missing, unreadable or not a JSON object."""
 	try:
@@ -113,14 +134,17 @@ def _lease_read(path):
 class _LeaseGuard:
 	"""Short flock on PATH.guard: serializes reclaim, heartbeat and release of one lease (flock dies with the process)."""
 	def __init__(self, path):
+		"""Guard file lock next to PATH (PATH.guard)."""
 		self.path = path + ".guard"
 
 	def __enter__(self):
+		"""Open the guard file and take its exclusive lock."""
 		self.f = _builtins_open(self.path, "a+")
 		lock_ex(self.f)
 		return self
 
 	def __exit__(self, *a):
+		"""Release the guard lock and close the file."""
 		try:
 			lock_un(self.f)
 		finally:
@@ -128,6 +152,7 @@ class _LeaseGuard:
 
 
 def _builtins_open(*a, **k):
+	"""The real built-in open() (the module shadows open() on Windows for UTF-8)."""
 	import builtins
 	return builtins.open(*a, **k)
 
@@ -147,7 +172,7 @@ def lease_state(path, ttl=None, now=None):
 		# heartbeats (mtime moves), so an unchanged mtime older than 2 * ttl is reclaimable (10.8.1: was 10 * ttl > every caller's timeout)
 		return "stale" if age > 2 * (ttl or LEASE_TTL) else "unknown"
 	t = float(d.get("ttl") or ttl or LEASE_TTL)
-	if now - float(d.get("heartbeat") or 0) <= t:
+	if -t <= now - float(d.get("heartbeat") or 0) <= t:	# a heartbeat more than a TTL in the future = the clock was stepped back: judged by the owner, not trusted
 		return "held"
 	st = owner_state({"pid": d.get("pid"), "lstart": d.get("lstart")})
 	return {"dead": "stale", "alive": "alive"}.get(st, "unknown")
@@ -161,14 +186,19 @@ def lease_acquire(path, ttl=None, holder="", timeout=None):
 	me = os.getpid()
 	my_start = proc_start_time(me)	# 10.8.1: once (Windows: one PowerShell process listing, not one per retry)
 	deadline = None if timeout is None else time.time() + timeout
-	n = 0
+	n = denied = 0
 	while True:
 		tok = {"pid": me, "lstart": my_start, "token": "%d-%d-%d" % (me, int(time.time() * 1000), n),
 		       "heartbeat": time.time(), "ttl": ttl, "holder": holder}
 		try:
 			fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0))
-		except (FileExistsError, PermissionError):	# Windows: PermissionError while the file is being deleted = busy
+		except FileExistsError:
+			fd, denied = None, 0
+		except PermissionError:	# Windows: PermissionError while the file is being deleted = busy; a permanent one (read-only folder) ends in OSError
 			fd = None
+			denied = denied + 1 if not os.path.exists(path) else 0
+			if denied >= 20:
+				raise OSError("cannot create lease %s: permission denied" % path)
 		if fd is not None:
 			with os.fdopen(fd, "wb") as f:
 				f.write(json.dumps(tok).encode("utf-8"))
@@ -210,13 +240,16 @@ def lease_release(path, tok):
 class lease:
 	"""with lease(path, ttl, holder): ... holds the lease; a daemon thread refreshes the heartbeat every ttl/3 while the block runs."""
 	def __init__(self, path, ttl=None, holder="", timeout=None):
+		"""Lease at PATH with the given TTL, holder label and acquire timeout."""
 		self.path, self.ttl, self.holder, self.timeout = path, float(ttl or LEASE_TTL), holder, timeout
 
 	def __enter__(self):
+		"""Acquire the lease and start the heartbeat thread."""
 		import threading
 		self.tok = lease_acquire(self.path, self.ttl, self.holder, self.timeout)
 		self._stop = threading.Event()
 		def beat():
+			"""Refresh the lease heartbeat every third of the TTL until stopped or the lease is lost."""
 			while not self._stop.wait(self.ttl / 3):
 				try:
 					if not lease_heartbeat(self.path, self.tok):
@@ -228,6 +261,7 @@ class lease:
 		return self.tok
 
 	def __exit__(self, *a):
+		"""Stop the heartbeat and release the lease."""
 		self._stop.set()
 		self._t.join(2)
 		lease_release(self.path, self.tok)
@@ -242,6 +276,7 @@ _WIN_CACHE = [0.0, []]
 
 
 def etime_seconds(s):
+	"""Convert a `ps` elapsed time ([[dd-]hh:]mm:ss) to seconds."""
 	days, _, rest = s.strip().rpartition("-")
 	parts = [int(x) for x in rest.split(":")]
 	while len(parts) < 3:
@@ -362,6 +397,7 @@ def _rows_win():
 
 
 def _has_proc():
+	"""True when /proc is available (Linux)."""
 	return PLATFORM.startswith("linux") and os.path.isdir("/proc/self")
 
 
@@ -432,6 +468,7 @@ def ps(pid):
 
 
 def alive(pid):
+	"""True when a process with this PID exists."""
 	return bool(pid) and proc_row(pid) is not None
 
 
@@ -531,6 +568,7 @@ def is_claude_cmd(cmd):
 
 
 def _load_providers():
+	"""Load providers.py from this folder (without writing bytecode) and return the module."""
 	import importlib.util
 	prev = sys.dont_write_bytecode
 	sys.dont_write_bytecode = True
@@ -592,6 +630,7 @@ def keepawake_argv(seconds):
 
 
 def keepawake_alive(pid):
+	"""True when PID is a running keep-awake process of the kit."""
 	r = proc_row(pid) if pid else None
 	return bool(r) and any(k in r["cmd"] for k in ("caffeinate", "systemd-inhibit", KEEPAWAKE_MARKER))
 
@@ -700,7 +739,20 @@ if "docs/master-improvement-ledger.jsonl" not in PROTECTED_FILES:
 _cmds = CONFIG.get("master_only_commands", [])
 MAIN_CACHE_TOOLS = re.compile("|".join("(?:%s)" % c for c in _cmds)) if _cmds else None
 PRIVATE_MARKER = CONFIG.get("private_marker", "")
-WRITE_HINT = re.compile(r">|sed\s+-i|open\([^)]*['\"][wa]|\.write|tee\s|cp\s|mv\s|python3?\s+-\s*<<")
+WRITE_HINT = re.compile(r"sed\s+-i|open\([^)]*['\"][wa]|\.write|tee\s|cp\s|mv\s|python3?\s+-\s*<<")
+_FD_REDIRECT = re.compile(r"\d*>&\d+|\d*>>?\s*/dev/null")
+
+
+def writes_protected(cmd, protected=None):
+	"""True when shell command CMD names a protected file and looks like writing it: an output redirect INTO the file (fd redirects
+	such as `2>&1` and `2>/dev/null` are ignored) or an editing/copy/write idiom (WRITE_HINT)."""
+	files = [p for p in (PROTECTED_FILES if protected is None else protected) if p in cmd]
+	if not files:
+		return False
+	if WRITE_HINT.search(cmd):
+		return True
+	plain = _FD_REDIRECT.sub(" ", cmd)
+	return any(re.search(r">>?\s*['\"]?\S*" + re.escape(p), plain) for p in files)
 
 
 def session_pid_and_provider(start=None):
@@ -815,6 +867,9 @@ def session_ids(pid):
 	# Codex forks can share a root ID and agent process. A thread ID can exclude a sibling, never grant ownership.
 	if ids.get("provider") == "gpt" and os.environ.get("CODEX_THREAD_ID"):
 		ids["thread_id"] = os.environ["CODEX_THREAD_ID"]
+	title = P.session_title(pid, ids.get("provider"))
+	if title:
+		ids["title"] = title
 	return ids
 
 
@@ -844,9 +899,9 @@ def claim(name):
 		expected = os.environ.get("SESSION_MASTER_FENCE_TOKEN")
 		if expected and expected != str(current_fence_token()):
 			sys.exit("stale fence: master changed before claim. Lock unchanged.")
-		prev = [p for p in old.get("previous", []) if alive(p.get("pid"))]
+		prev = [p for p in old.get("previous", []) if owner_state(p) in ("alive", "unknown")]
 		if old.get("pid") and old.get("pid") != me and owner_state(old) == "alive":
-			prev.insert(0, {k: old.get(k) for k in ("name", "pid", "since", "session_id", "socket", "lstart")})
+			prev.insert(0, {k: old.get(k) for k in ("name", "pid", "since", "session_id", "socket", "lstart", "title", "provider")})
 		prev = [p for p in prev if p.get("pid") != me]
 		fence = _next_fence_token(old)
 		write_lock({"name": name, "pid": me, "lstart": start, "fence_token": fence, "since": time.strftime("%Y-%m-%d %H:%M:%S"), "previous": prev, **session_ids(me)})
@@ -854,12 +909,17 @@ def claim(name):
 	plugin_event("master_claim", name=name, pid=me, fence_token=fence, previous_master=old.get("name") if old.get("pid") != me else None,
 	             older_sessions=[p.get("name") for p in prev], lock_path=LOCK, inbox_path=INBOX)	# 10.1.0
 	for p in prev:
-		# 9.4.0 (2026-12-08): a resumed/restarted session keeps its pid but ListAgents may show it under ANOTHER name than the one
-		# it claimed with; match it by pid/socket (cross-session messages show from="uds:<socket>"), archive it by session id.
-		ids = (f"; messaging socket {p['socket']} (= the from=\"uds:...\" of its messages; its ListAgents name may differ from "
-		       f"'{p['name']}')" if p.get("socket") else f"; its ListAgents name may differ from '{p['name']}': match it by pid")
+		# a resumed/restarted session keeps its pid but ListAgents may show it under ANOTHER name than the one it claimed with; match it by pid/socket (cross-session messages show from="uds:<socket>"), archive it by session id.
+		title = P.session_title(p.get("pid"), p.get("provider") or "claude") or p.get("title") or ""
+		shown = f"'{title}' (claimed as '{p['name']}')" if title and title != p["name"] else f"'{p['name']}'"
+		if title:
+			ids = f"; message it as '{title}' (the name the session list shows)" + (f"; messaging socket {p['socket']}" if p.get("socket") else "")
+		elif p.get("socket"):
+			ids = f"; messaging socket {p['socket']} (= the from=\"uds:...\" of its messages; its session-list name may differ from '{p['name']}')"
+		else:
+			ids = f"; its session-list name may differ from '{p['name']}': match it by pid"
 		arch = f"; archive target session id {p['session_id']}" if p.get("session_id") else ""
-		print(f"older session still alive: {p['name']} pid {p['pid']}{ids}{arch} -> tell it you are master; close it via "
+		print(f"older session still alive: {shown} pid {p['pid']}{ids}{arch} -> tell it you are master; close it via "
 		      + msg("older_session_close", pid=p["pid"]))
 	posts, cur = read_inbox()
 	if len(posts) > cur and not os.environ.get("MASTER_NO_INBOX_HINT"):	# T80: handover-start prints the inbox block itself

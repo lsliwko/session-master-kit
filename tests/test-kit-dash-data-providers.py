@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Dashboard data correctness, Providers and Context panels: a fixture project with known session-stats rows, a weekly token budget,
+tuned context limits and a RUNNING sub-agent is read through `dashboard.py --json` and `--once`. Asserted with exact values: the
+provider catalog (models, tiers, enabled/master flags), usage (24h, 7d tokens and USD) and its agreement with the usage windows,
+the allowance states of the budget (ok, low, exhausted), the self-test, the Context gauge limits (tuned, rule override, off)
+and the sub-agent gauges. T145 findings that are still wrong pin the CORRECT value and are listed as expected failures.
+Usage: python3 test-kit-dash-data-providers.py KIT_PROJECT_ROOT"""
+import json
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import dashfix as F  # noqa: E402
+
+XFAIL = {}
+CFG = os.path.join(F.KIT, "session-master-config.json")
+EXPECTED_PROVIDERS = ["claude", "ollama", "gemini", "opencode", "copilot", "gpt", "cursor", "windsurf", "cline", "aider", "kiro"]
+
+
+def _row(snap, pid="claude"):
+	"""Catalog row of provider PID."""
+	return next(r for r in snap["general_settings"]["providers_catalog"] if r["id"] == pid)
+
+
+def _with_budget(budget):
+	"""Context manager: the fixture config with a weekly Claude token BUDGET (None = no budget)."""
+	cfg = dict(F.CONFIG)
+	if budget is None:
+		cfg.pop("provider_quotas")
+	else:
+		cfg["provider_quotas"] = {"budgets": {"claude": {"weekly_token_budget": budget}}}
+	return F.changed_files({CFG: json.dumps(cfg)})
+
+
+def test_catalog_providers_and_flags():
+	"""All eleven providers are listed (the master first); only Claude is enabled and the master; the settings follow the master provider."""
+	s = F.snapshot()
+	gs = s["general_settings"]
+	assert sorted(r["id"] for r in gs["providers_catalog"]) == sorted(EXPECTED_PROVIDERS), [r["id"] for r in gs["providers_catalog"]]
+	assert gs["providers_catalog"][0]["id"] == "claude"	# the master provider comes first
+	assert gs["master_provider"] == "claude" and gs["enabled_providers"] == ["claude"] and gs["follow_master_only"] is True
+	assert [r["id"] for r in gs["providers_catalog"] if r["is_master"]] == ["claude"]
+	assert [r["id"] for r in gs["providers_catalog"] if r["enabled"]] == ["claude"]
+	assert s["master"]["provider"] == "claude" and s["master"]["name"] == "datafix" and s["master"]["alive"] is True
+
+
+def test_claude_models_and_tiers():
+	"""Claude lists its four known models (flagged as not live-verified) and the tier map opus/sonnet/haiku/fable."""
+	r = _row(F.snapshot())
+	assert r["models"] == ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"], r["models"]
+	assert r["model_discovery"] == "known" and [d["name"] for d in r["models_detail"]] == r["models"]
+	assert r["model_tiers"] == {"top": "opus", "mid": "sonnet", "light": "haiku", "deep": "fable"}, r["model_tiers"]
+
+
+def test_claude_usage_numbers():
+	"""Local usage of Claude: 24h = master 100000 + agents 20000 + 10000 + 3000; 7d adds the 3-day-old agent (4000); the 9-day row is out."""
+	q = _row(F.snapshot())["quota"]
+	assert (q["used_24h_tokens"], q["used_7d_tokens"]) == (133000, 137000), (q["used_24h_tokens"], q["used_7d_tokens"])
+	assert q["used_7d_usd"] > q["used_24h_usd"] > 0
+	assert q["thresholds"] == {"warn_below_pct": 20.0, "block_below_pct": 5.0, "skip_exhausted": True}
+
+
+def test_claude_allowance_from_budget():
+	"""A 10M weekly token budget leaves 98.6 % after 137000 tokens: status ok, source local-budget, window weekly."""
+	q = _row(F.snapshot())["quota"]
+	assert (q["remaining_pct"], q["status"], q["source"], q["window"]) == (98.6, "ok", "local-budget", "weekly"), q
+	assert q["detail"] == "Budget (7d tokens: 137,000/10,000,000)", q["detail"]
+
+
+def test_usage_windows_agree_with_provider_usage():
+	"""T145 #8 (fixed): the provider's 24h/7d tokens and USD are the figures of the usage windows."""
+	s = F.snapshot()
+	q = _row(s)["quota"]
+	w = s["usage_windows"]
+	assert q["used_24h_tokens"] == w["daily"]["fresh"] == 133000 and q["used_7d_tokens"] == w["weekly"]["fresh"] == 137000, (q, w)
+	assert round(q["used_24h_usd"], 2) == w["daily"]["est_usd"] and round(q["used_7d_usd"], 2) == w["weekly"]["est_usd"], (q, w)
+
+
+def test_by_provider_totals():
+	"""Per-provider session table and totals count every row (also older than 7 days): 7 transcripts, 145000 fresh tokens."""
+	s = F.snapshot()
+	rows = F.stats_rows()
+	assert s["by_provider"]["claude"]["sessions"] == len(rows) == 7
+	assert s["by_provider"]["claude"]["fresh"] == sum(r["fresh"] for r in rows) == 145000
+	assert s["by_provider"]["claude"]["total_in"] == sum(r["total_in"] for r in rows)
+	assert s["totals"]["transcripts"] == 7 and s["totals"]["total_in"] == sum(r["total_in"] for r in rows)
+	assert s["totals"]["cache_read"] == sum(r["cache_read"] for r in rows)
+	assert s["totals"]["cache_hit_pct"] == round(s["totals"]["cache_read"] * 100.0 / s["totals"]["total_in"], 1)
+	assert round(s["by_provider"]["claude"]["est_usd"], 2) == s["totals"]["est_usd"]
+
+
+def test_other_providers_have_no_usage():
+	"""Providers without sessions show zero usage and no allowance, and are neither enabled nor master."""
+	s = F.snapshot()
+	for pid in EXPECTED_PROVIDERS[1:]:
+		q = _row(s, pid)["quota"]
+		assert (q["used_24h_tokens"], q["used_7d_tokens"], q["remaining_pct"]) == (0, 0, None), (pid, q)
+		assert not _row(s, pid)["enabled"] and not _row(s, pid)["is_master"], pid
+
+
+def test_allowance_states_follow_the_budget():
+	"""Budget 150000 leaves 8.7 % = low; 140000 leaves 2.1 % = exhausted; a huge budget = 100 % ok; no budget = no allowance."""
+	for budget, pct, status in ((150000, 8.7, "low"), (140000, 2.1, "exhausted"), (1000000000, 100.0, "ok")):
+		with _with_budget(budget):
+			q = _row(F.fresh_snapshot())["quota"]
+		assert (q["remaining_pct"], q["status"]) == (pct, status), (budget, q["remaining_pct"], q["status"])
+	with _with_budget(None):
+		q = _row(F.fresh_snapshot())["quota"]
+	assert q["remaining_pct"] is None and q["status"] == "unknown" and q["source"] == "local-stats", q
+
+
+def test_page_provider_row():
+	"""The Claude row of the page: MASTER pill, usage line, source and the model tags; the other rows say NO LIMIT SET."""
+	html = F.page()
+	i = html.index("data-gs-prov-row='claude'")
+	part = html[i:html.index("data-gs-prov-row=", i + 10)]
+	assert "MASTER" in part and "1% used" in part and "99%</b> left" in part, part[:1500]
+	assert "local-budget" in part and "$9.80" in part and "claude-opus-5-5" in part
+	j = html.index("data-gs-prov-row='gemini'")
+	assert "NO LIMIT SET" in html[j:html.index("data-gs-prov-row=", j + 10)]
+
+
+def test_page_provider_row_exhausted_pill():
+	"""An exhausted allowance renders the EXHAUSTED pill with the used percentage."""
+	with _with_budget(140000):
+		html = F.fresh_page()
+	i = html.index("data-gs-prov-row='claude'")
+	assert "EXHAUSTED (98% used)" in html[i:html.index("data-gs-prov-row=", i + 10)]
+
+
+def test_self_test_ok_with_budget():
+	"""With a budget the self-test finds models and allowance for Claude: status OK, no gaps."""
+	r = F.fresh_snapshot({"MASTER_NO_SELF_TEST": ""})["provider_self_test"]
+	assert [(p["id"], p["status"], p["gaps"]) for p in r["providers"]] == [("claude", "OK", [])], r
+
+
+def test_self_test_gap_without_budget_and_page_line():
+	"""Without a budget the allowance gap is reported (with a note id) and the page shows `self-test: allowance missing`."""
+	ledger = os.path.join(F.PROJ, "docs", "master-improvement-ledger.jsonl")
+	with _with_budget(None), F.changed_files({os.path.join(F.STATE, "provider-self-test.json"): None, ledger: None}):
+		env = {"MASTER_NO_SELF_TEST": ""}
+		r = F.fresh_snapshot(env)["provider_self_test"]
+		assert [(p["id"], p["status"], p["gaps"]) for p in r["providers"]] == [("claude", "GAP", ["allowance"])], r
+		assert re.match(r"MI-\d+", r["providers"][0]["notes"]["allowance"]), r
+		html = F.fresh_page(env)
+		assert "data-self-test='GAP'" in html and "allowance missing" in html
+
+
+def test_context_limits_tuned():
+	"""Context gauge: the limits tuned for the master model (soft 120000, hard 180000), 40000 used, model and provider named."""
+	c = F.snapshot()["context"]
+	assert (c["soft"], c["hard"], c["tuned"], c["model"], c["provider"], c["last_tokens"]) == (
+		120000, 180000, True, "claude-opus-5-5", "claude", 40000), c
+	assert c["tuning"]["enabled"] is True and c["tuning"]["models"]["claude-opus-5-5"]["hard"] == 180000
+
+
+def test_context_limits_agree_with_provider_catalog():
+	"""T145 #9 (fixed): the provider catalog shows the same master limits as the Context gauge."""
+	s = F.snapshot()
+	r = _row(s)
+	assert (r["master_soft"], r["master_context"]) == (s["context"]["soft"], s["context"]["hard"]) == (120000, 180000), r
+
+
+def test_context_limits_defaults_without_tuning():
+	"""Tuning off: the defaults 200000 / 300000 apply, tuned is false, and the catalog agrees."""
+	cfg = dict(F.CONFIG, context_tuning={"enabled": False})
+	with F.changed_files({CFG: json.dumps(cfg)}):
+		s = F.fresh_snapshot()
+	assert (s["context"]["soft"], s["context"]["hard"], s["context"]["tuned"]) == (200000, 300000, False), s["context"]
+	assert (_row(s)["master_soft"], _row(s)["master_context"]) == (200000, 300000)
+
+
+def test_context_limits_rule_overrides():
+	"""A dashboard rule (provider_rules.claude master_context / agent_context) wins over the tuned and default limits."""
+	rules = {"provider_rules": {"claude": {"master_context": 250000, "agent_context": 100000}}}
+	with F.changed_files({os.path.join(F.STATE, "general-settings.json"): json.dumps(rules)}):
+		s = F.fresh_snapshot()
+	assert s["context"]["hard"] == 250000, s["context"]
+	assert _row(s)["master_context"] == 250000 and _row(s)["agent_context"] == 100000
+	sub = s["context"]["subagents"][0]
+	assert sub["cap"] == 100000 and sub["pct"] == 75, sub
+
+
+def test_subagent_gauge():
+	"""The RUNNING sub-agent: 75000 of the 150000 cap = 50 %, peak 80000, 12 requests, model from its transcript row."""
+	subs = F.snapshot()["context"]["subagents"]
+	assert [s["name"] for s in subs] == ["t9-running-job"], subs
+	s = subs[0]
+	assert (s["state"], s["provider"], s["model"], s["last_tokens"], s["peak_tokens"], s["cap"], s["soft"], s["pct"], s["requests"]) == (
+		"RUNNING", "claude", "claude-sonnet-5-5", 75000, 80000, 150000, 112500, 50, 12), s
+	assert s["start"] and s["duration_s"] == 600
+
+
+def test_page_context_and_subagent_rows():
+	"""The page shows the gauge, `Subagents (1)` and the clickable sub-agent row with its RUNNING pill and the usage text."""
+	html = F.page()
+	assert "Subagents (1)" in html
+	row = html[html.index("class='subctx-row clickable'"):]
+	row = row[:row.index("<div class='meter meter-sm'>")]
+	assert "data-id='t9-running-job'" in row and "data-state='RUNNING'" in row and "pill pill-in_progress'>RUNNING" in row, row
+	assert "claude-sonnet-5-5" in row and "75.0k / 150.0k" in row.replace("75k / 150k", "75.0k / 150.0k"), row
+
+
+def test_procs_registry_row():
+	"""The registry row of the running agent: kind agent, owner, state RUNNING, what and status path; the page lists it."""
+	s = F.snapshot()
+	assert s["procs"] == [{"kind": "agent", "name": "t9-running-job", "owner": "datafix", "state": "RUNNING", "what": "runs for the test",
+	                       "status": "docs/agent-status/t9-running-job.md"}], s["procs"]
+	assert "<tr class='data-row' data-state='RUNNING'><td>agent</td><td>t9-running-job</td>" in F.page()
+
+
+def test_t145_3_running_agent_without_label_matches_its_transcript():
+	"""T145 #3: a RUNNING agent whose transcript row has no job label (kind plain `agent`, new since its registration, no agent_id
+	in the registry) still gets its figures from that transcript (assumption: the only unclaimed transcript started after the
+	registration belongs to it)."""
+	procs_path = os.path.join(F.STATE, "procs.json")
+	entries = json.load(open(procs_path, encoding="utf-8"))
+	entries.append({"kind": "agent", "agent": "t10-unlabelled-job", "pid": entries[0]["pid"], "lstart": entries[0]["lstart"], "owner": "datafix",
+	                "what": "unlabelled", "status": "docs/agent-status/t9-running-job.md", "added": "2026-01-01 00:00:00"})
+	rows = F.stats_rows() + [F.session_row("agent-unl", "agent", "claude-sonnet-5-5", -120, 2000, 5000, agent_id="unl", last_context=33000,
+	                                       peak_context=34000, requests=7)]
+	with F.changed_files({procs_path: json.dumps(entries), os.path.join(F.STATE, "session-stats.jsonl"): F.jsonl_text(rows)}):
+		subs = {s["name"]: s for s in F.fresh_snapshot()["context"]["subagents"]}
+	assert subs["t10-unlabelled-job"]["last_tokens"] == 33000 and subs["t10-unlabelled-job"]["requests"] == 7, subs
+
+
+if __name__ == "__main__":
+	sys.exit(F.run_tests(globals(), XFAIL))

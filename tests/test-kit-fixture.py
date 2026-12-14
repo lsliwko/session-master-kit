@@ -9,6 +9,7 @@ os.makedirs(os.path.join(d, "sess1", "subagents"), exist_ok=True)
 
 
 def rec(n, mid, usage, sidechain, extra=None):
+	"""Build one assistant transcript record N with message id MID and USAGE."""
 	r = {"type": "assistant", "isSidechain": sidechain, "timestamp": "2026-12-07T10:%02d:00.000Z" % n,
 	     "message": {"id": mid, "model": "claude-test", "usage": usage, "content": [
 	         {"type": "tool_use", "id": "t" + mid, "name": "Read", "input": {"file_path": "docs/big.md"}}]}}
@@ -18,6 +19,7 @@ def rec(n, mid, usage, sidechain, extra=None):
 
 
 def result(n, tid, text, sidechain):
+	"""Build one tool_result transcript record N for tool use TID."""
 	return json.dumps({"type": "user", "isSidechain": sidechain, "timestamp": "2026-12-07T10:%02d:30.000Z" % n,
 	                   "message": {"content": [{"type": "tool_result", "tool_use_id": tid, "content": text}]}})
 

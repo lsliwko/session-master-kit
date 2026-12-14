@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
 """Append-only Q<n>/T<n> JSONL ledger, markdown views, and task/question commands (lazy-loaded by master.py)."""
-import calendar
-import collections
 import datetime
 import json
 import os
@@ -15,12 +13,14 @@ if sys.platform.startswith("win"):
 	import builtins as _builtins
 
 	def open(file, mode="r", buffering=-1, encoding=None, errors=None, newline=None, **k):
+		"""Windows: open() with UTF-8 as the default text encoding."""
 		return _builtins.open(file, mode, buffering, None if "b" in mode else (encoding or "utf-8"), errors, newline, **k)
 
 M = globals().get("M")
 
 
 def bind(master_mod):
+	"""Store the master module MASTER_MOD that provides the shared state (paths, locks, plugin events) to this part."""
 	global M
 	M = master_mod
 
@@ -28,12 +28,13 @@ def bind(master_mod):
 # ---- ledger (9.9.0): append-only JSONL, the source of truth for questions (kind "q") and tasks (kind "t") ----
 # One JSON object per line: {"ts", "session", "kind", "id", "event", ...}. Events: add, asked, note, status, answer, superseded, done,
 # reopen. The markdown files are VIEWS regenerated from the ledger after every q-*/t-* write (same layout as before). The ledger is
-# never rewritten; a partial or corrupt line is skipped with a warning. Without a ledger and with an existing markdown file the
+# only ever extended (each write replaces the file atomically with the old content plus the new lines); a partial or corrupt line is skipped with a warning. Without a ledger and with an existing markdown file the
 # commands keep working on the markdown (legacy mode); `ledger-import` seeds the ledger from it.
 _LEDGER_WARNED = set()
 
 
 def ledger_path():
+	"""Return the ledger file: $MASTER_LEDGER_FILE, else tooling `ledger_file`, else ledger.jsonl next to the questions file."""
 	p = os.environ.get("MASTER_LEDGER_FILE")
 	if p:
 		return p
@@ -190,11 +191,42 @@ def ledger_append(evs, new_kind=None):
 		return _with_ledger_lock(_do_append)
 
 
-def _q_block(n, title, asked, board, where, question, default, project=None):
-	"""Markdown entry of an open question; `project` (10.9.0) adds the `- Project:` line below the header like a task entry."""
+def _q_block(n, title, asked, board, where, question, default, project=None, tasks=None):
+	"""Markdown entry of an open question; `project` (10.9.0) adds the `- Project:` line below the header like a task entry,
+	`tasks` (10.10.0) the `- Tasks: T1, T2` line of the tasks the question comes from."""
 	dline = ("- Default (OK =): %s\n" % default) if default else ""
 	pline = ("- Project: %s\n" % project) if project else ""
+	pline += ("- Tasks: %s\n" % tasks_text(tasks)) if tasks else ""
 	return f"### Q{n} | {title}\n{pline}- Asked: {asked} (last: {asked})\n- Board: {board}\n- Where: {where}\n- Question: {question}\n{dline}- Status: open\n"
+
+
+def task_ids(value):
+	"""Return the task numbers of a stored `task` field (None, one number or a list of numbers) as a list of ints, order kept."""
+	if value in (None, "", []):
+		return []
+	out = []
+	for x in (value if isinstance(value, (list, tuple)) else [value]):
+		try:
+			if int(x) not in out:
+				out.append(int(x))
+		except (TypeError, ValueError):
+			continue
+	return out
+
+
+def tasks_text(value):
+	"""Return 'T1, T2' for the task numbers of VALUE (see task_ids); '' when there are none."""
+	return ", ".join("T%d" % n for n in task_ids(value))
+
+
+def _with_tasks(block, tasks):
+	"""Return the question entry `block` with a `- Tasks: T1, T2` line (replaced in place, else below the Project line or the header)."""
+	line = "- Tasks: " + tasks_text(tasks)
+	if q_field(block, "Tasks"):
+		return re.sub(r"(?m)^- Tasks: .*$", lambda m: line, block, count=1)
+	if q_field(block, "Project"):
+		return re.sub(r"(?m)^(- Project: .*)$", lambda m: m.group(1) + "\n" + line, block, count=1)
+	return re.sub(r"(?m)^### [TQ]\d+ .*?$", lambda m: m.group(0) + "\n" + line, block, count=1)
 
 
 def task_project(value=None):
@@ -222,6 +254,7 @@ def _task_text(text):
 
 
 def _t_block(n, title, added, source, task):
+	"""Return the markdown entry of a new open task."""
 	return f"### T{n} | {title}\n- Added: {added}\n- Source: {source}\n- Task: {_task_text(task)}\n- Status: open ({added})\n"
 
 
@@ -254,6 +287,20 @@ def editable_task_ids():
 	return ids
 
 
+def progress_states():
+	"""{task id: state} of the tasks the progress store marks in_progress, review or blocked (what the dashboard shows)."""
+	db = os.path.join(M.STATE, "plugins", "task_progress", "task_progress.db")
+	if not os.path.isfile(db):
+		return {}
+	import sqlite3
+	from contextlib import closing
+	try:
+		with closing(sqlite3.connect(M.P.sqlite_ro_uri(db), uri=True, timeout=2)) as conn:
+			return {r[0]: r[1] for r in conn.execute("SELECT task_id, state FROM task_progress WHERE state IN ('in_progress', 'review', 'blocked')")}
+	except sqlite3.Error:
+		return {}
+
+
 def ledger_replay(kind, events):
 	"""(open blocks by id, closed blocks in closing order) of one kind, the same markdown entries the commands used to write."""
 	blocks, base, state, closed, rawc = {}, {}, {}, [], set()
@@ -269,7 +316,7 @@ def ledger_replay(kind, events):
 			if n in blocks:
 				continue
 			if kind == "q":
-				blocks[n] = _q_block(n, ev.get("title", ""), ev.get("asked") or d, ev.get("board", "-"), ev.get("where", "-"), ev.get("text", ""), ev.get("default"), ev.get("project"))
+				blocks[n] = _q_block(n, ev.get("title", ""), ev.get("asked") or d, ev.get("board", "-"), ev.get("where", "-"), ev.get("text", ""), ev.get("default"), ev.get("project"), ev.get("task"))
 			else:
 				blocks[n] = _t_block(n, ev.get("title", ""), ev.get("added") or d, ev.get("source", "user"), ev.get("text", ""))
 			state[n] = "open"
@@ -285,10 +332,20 @@ def ledger_replay(kind, events):
 				blocks[n] = re.sub(r"(?m)^- Asked: (\S+) \(last: \S+\)$", lambda m: f"- Asked: {m.group(1)} (last: {d})", b)
 			elif kind == "t" and e == "status":
 				blocks[n] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: {ev.get('text', '')} ({d})", b)
-			elif kind == "t" and e in ("pause", "resume"):
-				# A paused task stays open: its Status line reads PAUSED (+ reason); resume restores "open".
-				note = ("PAUSED" + (": " + str(ev["reason"]) if ev.get("reason") else "")) if e == "pause" else "open"
+			elif kind == "t" and e in ("pause", "resume", "prerelease"):
+				# A paused task stays open: its Status line reads PAUSED (+ reason); a pre-release task reads
+				# "DONE, PRE-RELEASE" (+ note); resume restores "open".
+				if e == "pause":
+					note = "PAUSED" + (": " + str(ev["reason"]) if ev.get("reason") else "")
+				elif e == "prerelease":
+					note = PRERELEASE_STATUS + (": " + str(ev["reason"]) if ev.get("reason") else "")
+				else:
+					note = "open"
 				blocks[n] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: {note} ({d})", b)
+			elif kind == "q" and e == "set":
+				# 10.10.0: label an existing question (q-project)
+				if ev.get("project"):
+					blocks[n] = _with_project(b, ev["project"])
 			elif kind == "t" and e == "set":
 				if "title" in ev:
 					b = f"### T{n} | {ev['title']}\n" + b.partition("\n")[2]
@@ -329,6 +386,8 @@ def ledger_replay(kind, events):
 	else:
 		facts = q_facts(events)
 		for n in blocks:
+			if n in facts and facts[n]["prov"].get("task") and not q_field(blocks[n], "Tasks"):
+				blocks[n] = _with_tasks(blocks[n], facts[n]["prov"]["task"])
 			if n in facts:
 				ct, ft = q_created_text(facts[n]), q_facts_text(facts[n])
 				blocks[n] = _insert_after_status(blocks[n], (["- Created: " + ct] if ct else []) + (["- Ledger: " + ft] if ft else []))
@@ -365,6 +424,7 @@ def _sha_file(path):
 
 
 def _views_file():
+	"""Return the file that stores the hashes of the generated markdown views."""
 	return os.path.join(M.STATE_DIR, "ledger-views.json")
 
 
@@ -382,6 +442,7 @@ def view_check(kind):
 def write_view(kind):
 	"""Atomically regenerate the markdown view from the ledger under the co-located ledger flock."""
 	def _do_write():
+		"""Regenerate the view file of KIND from the ledger (keeps a backup copy when the file was edited by hand)."""
 		path, headdef, tail = (q_path(), Q_HEAD, "Answered") if kind == "q" else (t_path(), T_HEAD, "Done")
 		opn, closed = ledger_replay(kind, ledger_events())
 		text = _view_head(path, headdef) + "\n## Open\n\n" + "\n".join(opn) + f"\n## {tail}\n\n" + "\n".join(closed)
@@ -405,6 +466,7 @@ def ledger_hint():
 
 
 def _field_date(e, name):
+	"""Return the first YYYY-MM-DD date in the field NAME of the entry E, or None."""
 	m = re.search(r"(\d{4}-\d{2}-\d{2})", q_field(e, name))
 	return m.group(1) if m else None
 
@@ -473,6 +535,7 @@ def ledger_import():
 
 
 def item_history(kind, n):
+	"""Print every ledger event of the question or task N of KIND."""
 	evs = [e for e in ledger_events() if e.get("kind") == kind and str(e.get("id")) == str(n)]
 	if not evs:
 		print(f"no events for {kind.upper()}{n}")
@@ -494,13 +557,22 @@ def item_history(kind, n):
 
 
 def item_show(kind, n):
-	"""t-show / q-show (T80): one task or question in full (open or done) plus its last 3 ledger events."""
+	"""t-show / q-show: one task or question in full (open or done) plus its last 3 ledger events."""
 	head, opn, done = (t_load() if kind == "t" else q_load())
 	num = t_num if kind == "t" else q_num
 	found = [e for e in list(opn) + list(done) if num(e) == int(n)]
 	if not found:
 		sys.exit(f"{kind.upper()}{n} not found (see {kind}-list --all)")
 	print(found[0].rstrip("\n"))
+	if kind == "t":	# 10.10.0: open questions that come from or block this task
+		qids = set(task_facts(ledger_events(False)).get(int(n), {}).get("q", [])) if ledger_mode() else set()
+		_h, qopen, _a = q_load()
+		for e in qopen:
+			if int(n) in [int(x) for x in re.findall(r"T(\d+)", q_field(e, "Tasks") or "")]:
+				qids.add(q_num(e))
+		openq = sorted(q_num(e) for e in qopen if q_num(e) in qids)
+		if openq:
+			print("  Open questions: " + ", ".join("Q%d" % x for x in openq))
 	if ledger_mode():
 		evs = [e for e in ledger_events(False) if e.get("kind") == kind and str(e.get("id")) == str(n)]
 		for e in evs[-3:]:
@@ -557,6 +629,7 @@ def tasks_with_agent_tokens(tasks, agent, events=None):
 
 
 def fmt_tokens(n):
+	"""Format a token count compactly (`1.2M`, `340k`, `999`)."""
 	n = int(n)
 	if n >= 999500:
 		return "%.1fM" % (n / 1e6)
@@ -643,7 +716,7 @@ def tokens_note(s, span=""):
 	parts = ([f"{len(ag)} agent{'s' if len(ag) != 1 else ''}"] if ag else []) + ([f"{man} manual"] if man else [])
 	atime = ", agent time: " + fmt_dur(s["seconds"]) if s["seconds"] else ""
 	if s.get("elapsed") and s.get("active") is not None and s["active"] < s["elapsed"]:
-		atime += f" [elapsed {fmt_dur(s['elapsed'])}, active {fmt_dur(s['active'])}]"	# T75: union of overlapping agents; idle gaps removed
+		atime += f" [elapsed {fmt_dur(s['elapsed'])}, active {fmt_dur(s['active'])}]"	# union of overlapping agents; idle gaps removed
 	head = fmt_tokens(s["tokens"]) + atime
 	models = s.get("models") or {}
 	mtxt = ("; models: " + ", ".join(f"{m} {fmt_tokens(t)}" for m, t in sorted(models.items(), key=lambda kv: (-kv[1], kv[0])))
@@ -651,7 +724,7 @@ def tokens_note(s, span=""):
 	return f"{head} ({', '.join(parts)})" + (", " + span if span else "") + mtxt
 
 
-IDLE_GAP_SECONDS = 600	# 10.7.2 (T75): a gap without activity longer than this is idle (not active) time
+IDLE_GAP_SECONDS = 600	# 10.7.2: a gap without activity longer than this is idle (not active) time
 
 
 def merge_intervals(iv):
@@ -767,6 +840,7 @@ def task_token_rows(cut=None, metric="tokens"):
 
 
 def task_token_lines(rows, limit=10):
+	"""Return up to LIMIT formatted rows (task number, note, title) of the token table ROWS."""
 	return [f"T{n:<4d} {note:40s} {title}".rstrip() for n, _, note, title in rows[:limit]]
 
 
@@ -776,6 +850,7 @@ def task_tokens_add(tasks, tokens, agent=None, model=None, agent_kind=None, note
 	10.8.1: a negative TOKENS is a correction record (needs NOTE; event field "correction"). skip_recorded (agent-done): when any of
 	TASKS already holds a tokens record of the same agent (t-tokens --agent, dated or undated job name), nothing is added again."""
 	def refuse(text):
+		"""Exit with TEXT in strict mode, otherwise print it as a warning."""
 		if strict:
 			sys.exit(text)
 		print("WARNING: " + text, file=sys.stderr)
@@ -877,6 +952,7 @@ KIND_ALIASES = {"paint": "art", "icon": "art", "portrait": "art", "sprite": "art
 
 
 def check_choice(value, allowed, flag):
+	"""Return VALUE when it is None or in ALLOWED, else print a usage line for FLAG and exit 2."""
 	if value is not None and value not in allowed:
 		sys.stderr.write(f"usage: {flag} one of {'|'.join(allowed)}\n  missing or wrong: {value}\n")
 		sys.exit(2)
@@ -902,6 +978,7 @@ def kind_category(kind):
 
 
 def _num(v, default=0.0):
+	"""Return float(V), or DEFAULT when V is not a number."""
 	try:
 		return float(v)
 	except (TypeError, ValueError):
@@ -921,7 +998,7 @@ def task_facts(events, now=None):
 		except Exception:
 			continue
 		if ev.get("kind") == "q" and e == "add":
-			for t in list(ev.get("blocks") or []) + ([ev["task"]] if ev.get("task") else []):
+			for t in list(ev.get("blocks") or []) + task_ids(ev.get("task")):
 				try:
 					f = get(int(t))
 				except Exception:
@@ -1060,7 +1137,7 @@ def q_provenance(events):
 	f = next(iter(q_facts(events).values()), None)
 	if not f:
 		return ""
-	p = [f"{k} {','.join('T%s' % x for x in v) if k == 'blocks' else ('T%s' % v if k == 'task' else v)}" for k, v in f["prov"].items()]
+	p = [f"{k} {','.join('T%s' % x for x in v) if k == 'blocks' else (tasks_text(v) if k == 'task' else v)}" for k, v in f["prov"].items()]
 	for k in ("asked_at", "answered_at", "answer_type", "batch", "kit"):
 		if f.get(k):
 			p.append(f"{k} {f[k]}")
@@ -1068,15 +1145,17 @@ def q_provenance(events):
 
 
 def q_created_text(f):
+	"""Return the `- Created:` text of a question (its explicit provenance fields, several tasks as `task T1, T2`); '' without provenance flags."""
 	if not f["shown"]:
 		return ""
 	pv = f["prov"]
-	p = [f"{k.replace('session_name', 'session')} " + (",".join("T%s" % x for x in v) if k == "blocks" else ("T%s" % v if k == "task" else str(v)))
+	p = [f"{k.replace('session_name', 'session')} " + (",".join("T%s" % x for x in v) if k == "blocks" else (tasks_text(v) if k == "task" else str(v)))
 	     for k, v in pv.items()]
 	return "; ".join(p)
 
 
 def q_facts_text(f):
+	"""Return the one-line text of a question's facts F (re-asks, preparation cost, outcome)."""
 	p = []
 	if f["reasks"]:
 		p.append(f"re-asked {len(f['reasks'])} (" + ", ".join(f["reasks"]) + ")")
@@ -1119,11 +1198,13 @@ _QIDS = lambda v: [int(x.lstrip("Qq")) for x in re.split(r"[,\s]+", v.strip()) i
 
 
 def _bad_value(v):
+	"""Print a usage error for the value V and exit 2."""
 	sys.stderr.write(f"usage: wrong value: {v}\n")
 	sys.exit(2)
 
 
 def _project_arg(value):
+	"""Return the validated project label for VALUE (default label when empty); exit 2 with usage when it is invalid."""
 	try:
 		return task_project(value)
 	except ValueError as ex:
@@ -1187,6 +1268,28 @@ def ledger_field_cmd(cmd, args):
 		fields["reason"] = "other"
 	item_event(kind, n, event, fields)
 	print(f"{kind.upper()}{n} {event}: " + ", ".join(f"{k}={v}" for k, v in fields.items()))
+
+
+def project_cmd(cmd, args):
+	"""t-project / q-project (10.10.0): `N[,N...] NAME` labels the listed open tasks/questions, `--unassigned NAME` labels every open
+	entry that has no project label (ledger events "set" with the project)."""
+	kind = cmd[0]
+	usage = f"usage: master.py {cmd} N[,N...] NAME | {cmd} --unassigned NAME"
+	args = list(args)
+	if args[:1] == ["--unassigned"] and len(args) == 2:
+		head, opn, other = t_load() if kind == "t" else q_load()
+		num = t_num if kind == "t" else q_num
+		ids = [num(e) for e in sorted(opn, key=num) if is_unassigned(e)]
+		name = _project_arg(args[1])
+	elif len(args) == 2 and re.match(r"^[TtQq]?\d+([,\s]+[TtQq]?\d+)*$", args[0]):
+		ids = [int(x.lstrip("TtQq")) for x in re.split(r"[,\s]+", args[0]) if x]
+		name = _project_arg(args[1])
+	else:
+		sys.exit(usage)
+	for n in ids:
+		item_event(kind, n, "set", {"project": name})
+	print(f"{len(ids)} {'task' if kind == 't' else 'question'}(s) labelled {name}" + (": " + ", ".join(f"{kind.upper()}{n}" for n in ids) if ids else ""))
+	return ids
 
 
 def ledger_stats():
@@ -1266,16 +1369,18 @@ Q_HEAD = ("# Open questions for the user\n\n"
           "Numbered; each entry: question, board + marker coordinates, date asked, status. Master: after every closed demo re-ask the next one\n"
           "(`master.py q-list` shows ASK NEXT = least recently asked), then `q-asked N`; when the user answers: `q-answer N \"answer\"`\n"
           "(moves it to Answered). New: `q-add --board B --where \"x,y\" --title T \"question\"`. Edit by hand is fine; keep the `### Q<n> | title` headers.\n"
-          "EVERY unanswered user question lives here with its Q number (user 2026-12-03): q-add BEFORE asking (chat, demo,\n"
+          "EVERY unanswered user question lives here with its Q number: q-add BEFORE asking (chat, demo,\n"
           "review README, agent QUESTIONS), name it by number, q-answer when answered. Each entry self-contained: what, where, options, review path.\n")
 Q_HEAD = M.CONFIG.get("questions_head") or Q_HEAD	# 10.0.0: head of a NEW questions view (an existing file keeps its own head)
 
 
 def q_path():
+	"""Return the questions markdown file ($MASTER_QUESTIONS_FILE or tooling `questions_file`)."""
 	return os.environ.get("MASTER_QUESTIONS_FILE") or os.path.join(M.REPO, M.TOOLING.get("questions_file", "docs/open-questions.md"))
 
 
 def q_load():
+	"""Return (head, open entries, answered entries) of the questions, from the ledger or the legacy markdown file."""
 	if ledger_mode():
 		view_check("q")
 		opn, ans = ledger_replay("q", ledger_events())
@@ -1284,6 +1389,7 @@ def q_load():
 
 
 def _legacy_q_load():
+	"""Return (head, open entries, answered entries) parsed from the questions markdown file."""
 	try:
 		text = open(q_path(), newline="").read()
 	except FileNotFoundError:
@@ -1303,7 +1409,7 @@ def rel_repo(path):
 
 
 def master_only_write(what, locked=False):
-	"""Questions/tasks files are written only by the master session (user 2026-12-07)."""
+	"""Questions/tasks files are written only by the master session; exit with a BLOCKED message for any other session."""
 	try:
 		owner = M.master_blocks(M.session_pid(), locked=locked)
 	except Exception:
@@ -1324,19 +1430,23 @@ def q_save(head, opn, ans):
 
 
 def q_num(e):
+	"""Return the question number of the markdown entry E."""
 	return int(re.match(r"### Q(\d+) ", e).group(1))
 
 
 def q_field(e, name):
+	"""Return the text of the `- NAME:` line of the entry E, or ''."""
 	m = re.search(r"(?m)^- " + name + r": (.*)$", e)
 	return m.group(1).strip() if m else ""
 
 
 def q_title(e):
+	"""Return the title of the markdown entry E."""
 	return e.split("\n", 1)[0].split("|", 1)[1].strip()
 
 
 def q_asked_dates(e):
+	"""Return (first asked, last asked) dates of the question entry E, or ('?', '?')."""
 	m = re.match(r"(\S+) \(last: (\S+)\)", q_field(e, "Asked"))
 	return (m.group(1), m.group(2)) if m else ("?", "?")
 
@@ -1397,7 +1507,7 @@ def q_add(question, board="-", where="-", title=None, asked=None, default=None, 
 			write_view("t")
 	else:
 		n = max([q_num(e) for e in opn + ans] + [0]) + 1
-		opn.append(_q_block(n, title, d, board, where, question, dval, project))
+		opn.append(_q_block(n, title, d, board, where, question, dval, project, prov.get("task")))
 	if not default and opts:
 		print("WARNING: Q%d has options %s but no --default: a bare OK will be ambiguous (q-add --default a|TEXT)" % (n, "/".join(sorted(opts))), file=sys.stderr)
 	old = None
@@ -1418,15 +1528,24 @@ def q_add(question, board="-", where="-", title=None, asked=None, default=None, 
 	return n
 
 
+def is_unassigned(e):
+	"""Return True when the task/question entry E has no `- Project:` line (entries older than project labels)."""
+	return not q_field(e, "Project")
+
+
 def entry_project(e):
 	"""Project label of a question/task entry (10.9.0); entries without a `- Project:` line belong to the default project."""
 	return q_field(e, "Project") or task_project(None)
 
 
-def q_list(show_all=False, full=False, project=None):
-	"""Print the open questions (and answered ones with show_all); project (10.9.0) keeps only that project's entries."""
+def q_list(show_all=False, full=False, project=None, unassigned=False):
+	"""Print the open questions (and answered ones with show_all); project (10.9.0) keeps only that project's entries,
+	unassigned (10.10.0) only the entries without a `- Project:` line."""
 	ledger_hint()
 	head, opn, ans = q_load()
+	if unassigned:
+		opn = [e for e in opn if is_unassigned(e)]
+		ans = [e for e in ans if is_unassigned(e)]
 	if project is not None:
 		opn = [e for e in opn if entry_project(e) == project]
 		ans = [e for e in ans if entry_project(e) == project]
@@ -1438,7 +1557,7 @@ def q_list(show_all=False, full=False, project=None):
 			print(e)
 		else:
 			ok = M.q_ok(e)
-			print(f"Q{q_num(e)} [asked {a}, last {l}] {q_title(e)} | board {q_field(e, 'Board')} | where {q_field(e, 'Where')} | {q_field(e, 'Question')[:110]}" + (f" | {ok}" if ok else ""))
+			print(f"Q{q_num(e)} [asked {a}, last {l}] {q_title(e)} | board {q_field(e, 'Board')} | where {q_field(e, 'Where')}" + (f" | tasks {q_field(e, 'Tasks')}" if q_field(e, "Tasks") else "") + f" | {q_field(e, 'Question')[:110]}" + (f" | {ok}" if ok else ""))
 	if opn:
 		nxt = min(opn, key=lambda e: (q_asked_dates(e)[1], q_num(e)))
 		print(f"ASK NEXT: Q{q_num(nxt)} {q_title(nxt)}  (then: master.py q-asked {q_num(nxt)})")
@@ -1448,6 +1567,7 @@ def q_list(show_all=False, full=False, project=None):
 
 
 def q_find(n, opn):
+	"""Return the open question entry number N from OPN, or exit when it is not open."""
 	for e in opn:
 		if q_num(e) == n:
 			return e
@@ -1515,7 +1635,7 @@ def q_answer(n, text, date=None, atype=None):
 	M.plugin_event("q_answer", id=n, title=q_title(e), date=d, text=text, **_qt_paths(q_path()))
 
 
-# ---- open-tasks file (user 2026-12-07: numbered tasks file in the repo, master-only, like the questions file) ----
+# ---- open-tasks file (numbered tasks file in the repo, master-only, like the questions file) ----
 T_HEAD = ("# Open tasks\n\n"
           "Numbered T<n>; written ONLY by the master session (hook + master.py). The master copies the user's TODO items in (`t-add`),\n"
           "marks progress (`t-status N \"doing: ...\"`) and closes them (`t-done N \"result\"`, moves to Done). Agents report to the master,\n"
@@ -1524,10 +1644,12 @@ T_HEAD = M.CONFIG.get("tasks_head") or T_HEAD	# 10.0.0: head of a NEW tasks view
 
 
 def t_path():
+	"""Return the tasks markdown file ($MASTER_TASKS_FILE or tooling `tasks_file`)."""
 	return os.environ.get("MASTER_TASKS_FILE") or os.path.join(M.REPO, M.TOOLING.get("tasks_file", "docs/open-tasks.md"))
 
 
 def t_load():
+	"""Return (head, open entries, done entries) of the tasks, from the ledger or the legacy markdown file."""
 	if ledger_mode():
 		view_check("t")
 		opn, done = ledger_replay("t", ledger_events())
@@ -1536,6 +1658,7 @@ def t_load():
 
 
 def _legacy_t_load():
+	"""Return (head, open entries, done entries) parsed from the tasks markdown file."""
 	try:
 		text = open(t_path(), newline="").read()
 	except FileNotFoundError:
@@ -1557,10 +1680,12 @@ def t_save(head, opn, done):
 
 
 def t_num(e):
+	"""Return the task number of the markdown entry E."""
 	return int(re.match(r"### T(\d+) ", e).group(1))
 
 
 def t_find(n, opn):
+	"""Return the open task entry number N from OPN, or exit when it is not open."""
 	for e in opn:
 		if t_num(e) == n:
 			return e
@@ -1586,18 +1711,36 @@ def t_add(task, title, source="user", added=None, category=None, batch=None, pro
 	return n
 
 
+PRERELEASE_STATUS = "DONE, PRE-RELEASE"
+
+
 def is_paused(block):
 	"""Return True when the Status line of the task block starts with PAUSED (any case)."""
 	return (q_field(block, "Status") or "").lower().startswith("paused")
 
 
-def t_list(show_all=False, full=False, project=None, paused_only=False):
+def is_prerelease(block):
+	"""Return True when the Status line of the task block starts with DONE, PRE-RELEASE (any case): finished, waiting for the release."""
+	return (q_field(block, "Status") or "").lower().startswith(PRERELEASE_STATUS.lower())
+
+
+def is_held(block):
+	"""Return True when the open task block is PAUSED or DONE, PRE-RELEASE: such a task stays in the open list and is skipped by the
+	task loop, the hooks and the dashboard activity views (the one test behind both states)."""
+	return is_paused(block) or is_prerelease(block)
+
+
+def t_list(show_all=False, full=False, project=None, paused_only=False, unassigned=False):
 	"""Print the open tasks (active first, then the paused ones) and, with show_all, the done tasks.
 
-	project keeps only that project's entries; paused_only lists just the paused open tasks.
+	project keeps only that project's entries; paused_only lists just the paused open tasks; unassigned (10.10.0) keeps only
+	the entries without a `- Project:` line.
 	"""
 	ledger_hint()
 	head, opn, done = t_load()
+	if unassigned:
+		opn = [e for e in opn if is_unassigned(e)]
+		done = [e for e in done if is_unassigned(e)]
 	if project is not None:
 		opn = [e for e in opn if entry_project(e) == project]
 		done = [e for e in done if entry_project(e) == project]
@@ -1610,14 +1753,16 @@ def t_list(show_all=False, full=False, project=None, paused_only=False):
 		evs = ledger_events(False)
 		summ, spans = task_token_summary(evs), task_spans(evs)
 	tok = lambda e: (" | tokens: " + tokens_note(summ[t_num(e)], span_text(spans.get(t_num(e))))) if t_num(e) in summ else ""
-	for e in sorted(opn, key=lambda x: (is_paused(x), t_num(x))):
-		print(e if full else f"T{t_num(e)} [{q_field(e, 'Status')}] {q_title(e)} | {q_field(e, 'Task')[:110]}{tok(e)}")
+	prog = progress_states()
+	for e in sorted(opn, key=lambda x: (is_held(x), t_num(x))):
+		print(e if full else f"T{t_num(e)} [{prog.get(t_num(e)) if q_field(e, 'Status').lower().startswith('open') and t_num(e) in prog else q_field(e, 'Status')}] {q_title(e)} | {q_field(e, 'Task')[:110]}{tok(e)}")
 	if show_all:
 		for e in done:
 			print(f"T{t_num(e)} DONE {q_title(e)} -> {q_field(e, 'Result')[:110]}{tok(e)}")
 
 
 def t_status(n, text):
+	"""Set the progress status text of open task N and record it in the ledger."""
 	head, opn, done = t_load()
 	e = t_find(n, opn)
 	d = time.strftime("%Y-%m-%d")
@@ -1641,21 +1786,89 @@ def t_pause(n, reason=""):
 def t_resume(n):
 	"""Resume paused task N (ledger event "resume"): Status returns to open. Exit with a message when the task is not paused."""
 	head, opn, done = t_load()
-	if not is_paused(t_find(n, opn)):
+	if not is_held(t_find(n, opn)):
 		sys.exit(f"T{n} is not paused")
 	item_event("t", n, "resume", {})
 	print(f"T{n} resumed")
 
 
-def t_pause_project(project, reason="", resume=False):
-	"""Pause (or, with resume, resume) every open task of the Project label PROJECT; print each affected task and return their numbers."""
+def t_prerelease(n, note=""):
+	"""Mark open task N as finished but unreleased (ledger event "prerelease"): it stays in the open list with Status
+	DONE, PRE-RELEASE (+ note) and is skipped like a paused task. t-release closes it; t-resume / t-status reopen it."""
 	head, opn, done = t_load()
-	name = _project_arg(project)
-	hit = [t_num(e) for e in sorted(opn, key=t_num) if (q_field(e, "Project") or "") == name and is_paused(e) == resume]
+	t_find(n, opn)
+	note = " ".join(str(note).split())[:300]
+	item_event("t", n, "prerelease", {"reason": note})
+	print(f"T{n} {PRERELEASE_STATUS}" + (f": {note}" if note else ""))
+
+
+def t_release(project=None, note=""):
+	"""Close every DONE, PRE-RELEASE task (of the Project label PROJECT when given) as done with the result NOTE; print one line per
+	task and a count line; return the task numbers."""
+	head, opn, done = t_load()
+	name = _project_arg(project) if project else None
+	hit = [t_num(e) for e in sorted(opn, key=t_num) if is_prerelease(e) and (name is None or (q_field(e, "Project") or "") == name)]
+	for n in hit:
+		t_done(n, note or "released")
+	print(f"released {len(hit)} task(s)" + (f" of project {name}" if name else "") + (": " + ", ".join(f"T{n}" for n in hit) if hit else ""))
+	return hit
+
+
+def t_pause_project(project, reason="", resume=False, unassigned=False):
+	"""Pause (or, with resume, resume) every open task of the Project label PROJECT (unassigned, 10.10.0: every open task without a
+	label); print each affected task and return their numbers."""
+	head, opn, done = t_load()
+	name = "(unassigned)" if unassigned else _project_arg(project)
+	hit = [t_num(e) for e in sorted(opn, key=t_num) if ((is_unassigned(e)) if unassigned else (q_field(e, "Project") or "") == name) and (is_paused(e) if resume else not is_held(e))]
 	for n in hit:
 		t_resume(n) if resume else t_pause(n, reason)
 	print(f"{'resumed' if resume else 'paused'} {len(hit)} task(s) of project {name}" + (": " + ", ".join(f"T{n}" for n in hit) if hit else ""))
 	return hit
+
+
+PUSH_LIMIT_DEFAULT = 3
+
+
+def push_limit(override=None):
+	"""Return the daily push limit: OVERRIDE, else config `push_limit_per_day`, else 3 (0 = no limit)."""
+	for v in (override, getattr(M, "CONFIG", {}).get("push_limit_per_day")):
+		if v is not None and str(v).strip() != "":
+			try:
+				return max(0, int(v))
+			except (TypeError, ValueError):
+				sys.exit("push limit must be a whole number (0 = off): %r" % (v,))
+	return PUSH_LIMIT_DEFAULT
+
+
+def pushes_today(events=None):
+	"""Return the ledger push events (dicts) recorded on the local date of today, oldest first."""
+	today = time.strftime("%Y-%m-%d")
+	return [e for e in (events if events is not None else ledger_events(False)) if e.get("kind") == "push" and str(e.get("ts", ""))[:10] == today]
+
+
+def push_record(commit):
+	"""Append a ledger event for one pushed commit hash (7-64 hex digits; a hash already recorded is not added twice)."""
+	commit = (commit or "").strip().lower()
+	if not re.fullmatch(r"[0-9a-f]{7,64}", commit):
+		sys.exit("usage: master.py push-record HASH   (HASH = 7-64 hex digits of the pushed commit)")
+	if any(e.get("kind") == "push" and str(e.get("hash", "")).startswith(commit[:7]) and (str(e["hash"]).startswith(commit) or commit.startswith(str(e["hash"])))
+	       for e in ledger_events(False)):
+		print("push %s already recorded" % commit)
+		return
+	ledger_append([{"kind": "push", "id": 0, "event": "push", "hash": commit}])
+	print("push %s recorded (%d today)" % (commit, len(pushes_today())))
+
+
+def push_check(limit=None):
+	"""Print the pushes used today against the daily limit; return 0 when one more push fits (or the limit is off), else 1."""
+	lim = push_limit(limit)
+	used = len(pushes_today())
+	if lim == 0:
+		print("pushes today: %d (no daily limit)" % used)
+		return 0
+	left = lim - used
+	print("pushes today: %d of %d%s" % (used, lim, "; next push allowed" if left > 0 else "; LIMIT REACHED, the next push would exceed it"))
+	return 0 if left > 0 else 1
 
 
 def _git_diff_numstat():
@@ -1683,7 +1896,7 @@ def _git_diff_numstat():
 
 
 def _current_session_model_provider():
-	"""Best-effort (model, provider) for the current session from session-stats.jsonl & master lock."""
+	"""Best-effort (model, provider) for the current session from session-stats.jsonl and the master lock; the model is attributed only when the lock holds the session or thread id."""
 	prov = ""
 	try:
 		prov = (M.session_provider() or "").strip().lower()
@@ -1700,8 +1913,6 @@ def _current_session_model_provider():
 		stats_path = os.path.join(M.STATE, "session-stats.jsonl")
 		if os.path.isfile(stats_path):
 			lk = M.read_lock() or {}
-			sess_name = str(lk.get("name") or "").strip()
-			tail8 = sess_name.rsplit("-", 1)[-1] if "-" in sess_name else sess_name[:8]
 			owner_id = lk.get("thread_id") or lk.get("session_id")
 			with open(stats_path, encoding="utf-8") as f:
 				for line in f:
@@ -1720,10 +1931,8 @@ def _current_session_model_provider():
 					rp = str(r.get("provider") or "").strip().lower()
 					sid = str(r.get("session") or "").strip()
 					# Codex transcript keys end in the thread UUID. Never credit an unrelated provider session.
-					if owner_id:
-						matches = sid == owner_id or (sid.startswith("rollout-") and sid.endswith("-" + owner_id))
-					else:
-						matches = len(tail8) >= 6 and sid.startswith(tail8)
+					# Without the lock's session or thread id nothing is attributed: a session NAME is user-chosen and can collide with another transcript key.
+					matches = bool(owner_id) and (sid == owner_id or (sid.startswith("rollout-") and sid.endswith("-" + owner_id)))
 					if matches:
 						model = rm
 						if rp:

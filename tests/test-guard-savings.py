@@ -14,7 +14,9 @@ KIT = Path(__file__).resolve().parents[1] / "session-master-kit"
 
 
 class GuardSavings(unittest.TestCase):
+    """Guard hooks record their savings in the statistics store."""
     def setUp(self):
+        """Create an isolated project and state folder for each test."""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -26,18 +28,21 @@ class GuardSavings(unittest.TestCase):
         self.env = dict(PATH=os.environ["PATH"], HOME=tmp.name, MASTER_NO_STATS="1",
                         SESSION_MASTER_DIR=tmp.name + "/state", CLAUDE_RAG_DIR=tmp.name + "/rag",
                         CONTEXT_CAP_TOKENS="100", REREAD_GUARD_THRESHOLD="2")
-        (self.kit / "session-master.json").write_text(json.dumps({"pricing": {"testmodel": {"input": 2}}}))
+        (self.kit / "session-master-config.json").write_text(json.dumps({"pricing": {"testmodel": {"input": 2}}}))
         self.log = self.root / "state/guard-savings.jsonl"
 
     def cli(self, script, *args, data=None):
+        """Run the kit script SCRIPT with ARGS and DATA as JSON stdin; return stdout."""
         return subprocess.run([sys.executable, "-I", str(self.kit / script), *args],
                               env=self.env, cwd=self.root, input=json.dumps(data), capture_output=True,
                               text=True, check=True, timeout=10).stdout
 
     def totals(self):
+        """Return the guard savings totals from `dashboard.py --json`."""
         return json.loads(self.cli("dashboard.py", "--json"))["guard_savings"]
 
     def test_reread(self):
+        """Check: reread."""
         path = self.root / "private-name.md"
         path.write_text("sensitive" * 4)
         event = {"session_id": "private-session", "tool_name": "Read", "tool_input": {"file_path": str(path)},
@@ -60,6 +65,7 @@ class GuardSavings(unittest.TestCase):
         self.assertIn("18 tokens · —", html)
 
     def test_context(self):
+        """Check: context."""
         folder = self.root / "subagents"
         folder.mkdir()
         path = folder / "agent-private.jsonl"

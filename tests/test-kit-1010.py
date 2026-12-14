@@ -28,6 +28,7 @@ fails = 0
 
 
 def ok(cond, what):
+	"""Print a PASS or FAIL line for COND and count the failures."""
 	global fails
 	print(("PASS " if cond else "FAIL ") + what)
 	if not cond:
@@ -35,12 +36,14 @@ def ok(cond, what):
 
 
 def run(*args, stdin=None, env=None):
+	"""Run master.py ARGS in the temp project; return (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", M] + list(args), input=stdin.encode() if stdin is not None else None,
 	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or ENV, cwd=P, timeout=120)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
 def plugin(name, body):
+	"""Write the plugin module NAME with the source BODY."""
 	with open(os.path.join(PD, name + ".py"), "w", encoding="utf-8") as f:
 		f.write(body)
 
@@ -51,6 +54,7 @@ EVENTS = ["agent_add", "agent_done", "proc_add", "proc_end", "q_add", "q_answer"
 
 
 def events(name=None):
+	"""Return the events recorded by the recorder plugin, optionally only those named NAME."""
 	try:
 		with open(os.path.join(STATE, "plugins", "a_rec", "events.jsonl"), encoding="utf-8") as f:
 			ev = [json.loads(l) for l in f if l.strip()]
@@ -337,11 +341,12 @@ def register(api):
 	api.command("run-it", go, min_args=1)
 ''')
 CMDLOG = os.path.join(T, "cmdlog", "YYYY-MM-DD.jsonl")
-with open(os.path.join(P, ".claude", "session-master.json"), "w") as f:
+with open(os.path.join(P, ".claude", "session-master-config.json"), "w") as f:
 	json.dump({"plugin_command_log": CMDLOG}, f)
 
 
 def runit(mode):
+	"""Run the `run-it` plugin command in MODE; return (parsed result, seconds)."""
 	t0 = time.time()
 	rc, out, err = run("run-it", mode)
 	try:
@@ -373,7 +378,7 @@ except OSError:
 ok(len(rows) == 6 and all(x["tool"] == "plugin:i_run" for x in rows) and rows[0]["rc"] == 0 and rows[-1]["timed_out"] is True,
    "api.run: every call logged to the plugin_command_log file (tool plugin:<name>)")
 ok("run " in open(os.path.join(STATE, "plugins", "i_run", "plugin.log"), encoding="utf-8").read(), "api.run: logged to plugin.log")
-os.remove(os.path.join(P, ".claude", "session-master.json"))
+os.remove(os.path.join(P, ".claude", "session-master-config.json"))
 
 # ---- settings examples ----
 for name in ("examples/hooks/claude.settings.plugin-hooks.example.json", "examples/hooks/claude.settings.plugin-hooks.windows.example.json"):

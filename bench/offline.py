@@ -30,12 +30,24 @@ import sys
 import time
 
 PARSER_VERSION = 3
-HERE = os.path.dirname(os.path.abspath(__file__))
 SEARCH_TOOLS = ("code-search.py", "doc-search.py")
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 DOC_SUFFIXES = (".md", ".txt", ".rst", ".adoc", ".html", ".htm")
 NUDGE_MARKERS = ("REREAD GUARD", "LARGE FILE TIP", "LARGE OUTPUT", "TOKEN TIP", "CONTEXT CAP")
 WANTED_TYPES = ("assistant", "user", "system", "attachment")
+
+
+def default_bench_dir():
+    """Return the per-user folder for benchmark caches and results, outside the kit checkout.
+
+    $SESSION_MASTER_BENCH_DIR, else $XDG_CACHE_HOME/session-master-kit/bench, else ~/.cache/session-master-kit/bench.
+    The parsed fact sheets name files of the measured project, so they never belong in a repository.
+    """
+    env = os.environ.get("SESSION_MASTER_BENCH_DIR")
+    if env:
+        return os.path.abspath(os.path.expanduser(env))
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "session-master-kit", "bench")
 
 
 def est_tokens(chars):
@@ -234,13 +246,17 @@ def _imports(path, seen, out):
 def _kit_config(project):
     """Return the merged kit settings of `project` (the .claude copy overrides the installed one); unreadable files are skipped."""
     cfg = {}
-    for p in (os.path.join(project, "session-master-kit", "session-master.json"),
-              os.path.join(project, ".claude", "session-master.json")):
-        try:
-            with open(p, encoding="utf-8") as fh:
-                cfg.update(json.load(fh))
-        except (OSError, ValueError):
-            pass
+    for d in (os.path.join(project, "session-master-kit"), os.path.join(project, ".claude")):
+        # same file names and order as providers.CONFIG_NAMES (new name first, older names as fallback)
+        for name in ("session-master-config.json", "session-master.json"):
+            p = os.path.join(d, name)
+            if os.path.isfile(p):
+                try:
+                    with open(p, encoding="utf-8") as fh:
+                        cfg.update(json.load(fh))
+                except (OSError, ValueError):
+                    pass
+                break
     return cfg
 
 
@@ -466,7 +482,7 @@ def build_report(project, tdir, args):
     if args.max_files:
         files = files[-args.max_files:]
     t0 = time.time()
-    cache = None if args.no_cache else os.path.join(HERE, ".cache")
+    cache = None if args.no_cache else (getattr(args, "cache_dir", None) or os.path.join(default_bench_dir(), "cache"))
     facts = load_facts(files, project, cache, args.jobs, use_cache=not args.no_cache)
     analysis = analyse(facts, project, args.threshold, args.large_lines, args.large_bytes, args.compliance, args.reduction)
     subs = sum(1 for f in files if os.sep + "subagents" + os.sep in f)
@@ -487,7 +503,10 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--project", default=os.getcwd(), help="project directory (default: current)")
     ap.add_argument("--transcripts", help="transcript directory (default: ~/.claude/projects/<encoded project path>)")
-    ap.add_argument("--out", default=os.path.join(HERE, "results"), help="result directory")
+    ap.add_argument("--out", default=os.path.join(default_bench_dir(), "results"),
+                    help="result directory (default: <bench dir>/results, see SESSION_MASTER_BENCH_DIR)")
+    ap.add_argument("--cache-dir", default=os.path.join(default_bench_dir(), "cache"),
+                    help="fact-sheet cache directory (default: <bench dir>/cache)")
     ap.add_argument("--threshold", type=int, default=3, help="reread-guard threshold (kit default 3)")
     ap.add_argument("--large-lines", type=int, default=400, help="large-file tip limit in lines (kit default 400)")
     ap.add_argument("--large-bytes", type=int, default=16384, help="large-output limit (kit default 16384)")
@@ -495,7 +514,7 @@ def main(argv=None):
     ap.add_argument("--reduction", type=float, default=0.7, help="assumed share of a result avoided when acting on a nudge")
     ap.add_argument("--max-files", type=int, default=0, help="only the newest N transcript files (0 = all)")
     ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1), help="parallel parse workers")
-    ap.add_argument("--no-cache", action="store_true", help="ignore and do not write bench/.cache")
+    ap.add_argument("--no-cache", action="store_true", help="ignore and do not write the fact-sheet cache")
     ap.add_argument("--quiet", action="store_true", help="do not print the markdown")
     args = ap.parse_args(argv)
     project = os.path.abspath(args.project)

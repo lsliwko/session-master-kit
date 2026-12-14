@@ -25,6 +25,7 @@ fails = 0
 
 
 def ok(cond, what):
+	"""Print a PASS or FAIL line for COND and count the failures."""
 	global fails
 	print(("PASS " if cond else "FAIL ") + what)
 	if not cond:
@@ -32,12 +33,14 @@ def ok(cond, what):
 
 
 def run(script, *args, stdin=None):
+	"""Run SCRIPT with ARGS; return (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", script] + list(args), input=(stdin or "").encode(), stdout=subprocess.PIPE,
 	                   stderr=subprocess.PIPE, env=ENV, cwd=P, timeout=120)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
 def item(name, target, saved, issues=0, questions=0):
+	"""Write a feedback item NAME with the given target, saved tokens, issues and questions."""
 	json.dump({"target": target, "saved": saved, "issues": ["i"] * issues, "questions": ["q"] * questions}, open(os.path.join(FB, name), "w"))
 
 
@@ -47,7 +50,7 @@ os.makedirs(os.path.dirname(check), exist_ok=True)
 open(check, "w").write("import sys, os\nbad = [os.path.basename(f) for f in sys.argv[2:] if 'bad' in f]\n"
                        "[print('FAIL', b, 'broken') for b in bad]\nsys.exit(1 if bad else 0)\n")
 json.dump({"context_cap": False, "feedback_ledger": {"verify": "python3 tools/check.py {target} {files}"}},
-          open(os.path.join(P, ".claude", "session-master.json"), "w"))
+          open(os.path.join(P, ".claude", "session-master-config.json"), "w"))
 
 item("a-1.json", "A", "2026-01-01 10:00", issues=2)
 item("a-bad-2.json", "A", "2026-01-02 10:00", issues=1)
@@ -100,7 +103,7 @@ ok(rc == 2 and "NAME" in err, "claim without a name: usage, exit 2")
 # ---- context cap switched off on purpose
 rc, out, err = run(M, "claim", "tester")
 ok("CONTEXT CAP hook NOT installed" not in out + err, 'claim silent about the cap hook with "context_cap": false')
-json.dump({}, open(os.path.join(P, ".claude", "session-master.json"), "w"))
+json.dump({}, open(os.path.join(P, ".claude", "session-master-config.json"), "w"))
 rc, out, err = run(M, "claim", "tester")
 ok("CONTEXT CAP hook NOT installed" in out + err, "claim warns again when the config does not switch the cap off")
 # ---- haiku in the token ledger

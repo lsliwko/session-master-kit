@@ -16,6 +16,7 @@ KIT = Path(__file__).resolve().parents[1] / "session-master-kit"
 
 
 def load(name):
+    """Import the kit module NAME from its file."""
     spec = importlib.util.spec_from_file_location("fixture_" + name, KIT / (name + ".py"))
     obj = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(obj)
@@ -23,7 +24,9 @@ def load(name):
 
 
 class TestRouting(unittest.TestCase):
+    """Tests for the provider routing of models and sessions."""
     def setUp(self):
+        """Create the isolated environment (temp state folder, cleared provider variables)."""
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -42,6 +45,7 @@ class TestRouting(unittest.TestCase):
         self.settings = self.root / "general-settings.json"
 
     def test_opencode(self):
+        """Check: opencode."""
         self.assertEqual(self.p.opencode_selected_model(), "")
         self.assertEqual(self.p.detect_provider_cmd("node /tmp/opencode-ai/bin/opencode run"), "opencode")
         with mock.patch.object(self.p.shutil, "which", side_effect=lambda name: name == "/opt/homebrew/bin/opencode"):
@@ -64,6 +68,7 @@ class TestRouting(unittest.TestCase):
         self.assertIn("unverified", self.d._render_provider_model_availability(pc))
 
     def test_limits(self):
+        """Check: limits."""
         gs = self.d._read_general_settings()
         self.assertEqual(len(gs["providers_catalog"]), 11)
         self.assertTrue(all(p["task_loop_enabled"] for p in gs["providers_catalog"]))
@@ -83,6 +88,7 @@ class TestRouting(unittest.TestCase):
             self.assertEqual(agent.cap_for()[0], 27000)
 
     def test_justification(self):
+        """Check: justification."""
         m = self.m
         m.TOOLING = {"template": str(KIT / "templates/brief-template.md"), "briefs_dir": "briefs"}
         m.plugin_event = m.agent_add = m.load_warnings = lambda *a, **k: None
@@ -107,6 +113,7 @@ class TestRouting(unittest.TestCase):
             self.assertEqual((event["event"], event["model"], event["reason"]), ("model_reason", "gpt-6.2-astra", reason))
 
     def test_overrides(self):
+        """Check: overrides."""
         prior = {"provider_rules": {"gpt": {"activities": ["editing"], "instructions": "keep"}},
                  "quota_thresholds": {"warn_below_pct": 22}}
         self.settings.write_text(json.dumps(prior))
@@ -122,6 +129,7 @@ class TestRouting(unittest.TestCase):
         self.assertEqual(self.p.premium_tier("custom-deep", "gpt", gs["model_tiers"]), "deep")
 
     def test_premium_tier_ties_and_cross_provider(self):
+        """Check: premium tier ties and cross provider."""
         t = self.p.model_tiers({}, {})
         self.assertIsNone(self.p.premium_tier("claude-sonnet-4", "kiro", t))  # kiro mid == top: mid wins
         self.assertEqual(self.p.premium_tier("top", "kiro", t), "top")
@@ -133,6 +141,7 @@ class TestRouting(unittest.TestCase):
         self.assertIsNone(self.p.premium_tier("pro", "claude", t2))
 
     def test_activity_metadata_survives_rule_updates(self):
+        """Check: activity metadata survives rule updates."""
         legacy = {"activities": ["review", "custom"], "agent_context": 90000,
                   "task_loop_enabled": False, "legacy_tag": "keep"}
         self.settings.write_text(json.dumps({"provider_rules": {"gpt": legacy}}))
@@ -150,6 +159,7 @@ class TestRouting(unittest.TestCase):
         self.assertNotIn("gpt", json.loads(self.settings.read_text())["provider_rules"])
 
     def test_dashboard_tier_changes(self):
+        """Check: dashboard tier changes."""
         self.m.CONFIG["model_tiers"] = {"gpt": {"mid": "project-mid"}}
         save = self.d._save_general_settings
         ok, result = save(model_tiers={"gpt": {"mid": "custom-mid"}, "claude": {"top": "custom-top"}})

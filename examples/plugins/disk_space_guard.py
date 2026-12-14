@@ -35,6 +35,7 @@ def _is_cleanup_command(cmd):
 
 
 def _free_gib(path):
+	"""Return (free, total) GiB of the disk holding PATH."""
 	usage = shutil.disk_usage(path)
 	return usage.free / BYTES_PER_GIB, usage.total / BYTES_PER_GIB
 
@@ -52,6 +53,7 @@ def _cleanup_hints():
 
 
 def _dir_size_human(path):
+	"""Return the size of the folder PATH in a human readable unit."""
 	if not os.path.exists(path):
 		return None
 	try:
@@ -76,6 +78,7 @@ def register(api):
 	paths = (cfg or {}).get("cleanup_paths") if isinstance((cfg or {}).get("cleanup_paths"), list) else _DEFAULT_CLEANUP_PATHS
 
 	def status_line():
+		"""Return the free disk space line for the status output."""
 		free_gb, total_gb = _free_gib(root)
 		pct_free = (free_gb / total_gb * 100.0) if total_gb else 0.0
 		if free_gb < min_gb:
@@ -131,6 +134,7 @@ def register(api):
 		print("\n" + _cleanup_hints())
 
 	def pitfall(_job, _model, _board):
+		"""Return the brief line that asks agents to watch the free disk space."""
 		return f"Monitor available disk space; STOP if < {min_gb:.0f} GiB free and suggest cache cleanup (`python3 -I session-master-kit/master.py disk-check`)."
 
 	api.hook_check(check_hook)

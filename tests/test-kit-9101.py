@@ -32,6 +32,7 @@ T_MD = (
 
 
 def ok(cond, what):
+	"""Print a PASS or FAIL line for COND and count the failures."""
 	global fails
 	print(("PASS " if cond else "FAIL ") + what)
 	if not cond:
@@ -39,6 +40,7 @@ def ok(cond, what):
 
 
 def project(name):
+	"""Copy the kit into a temp project NAME and return its path."""
 	p = os.path.join(T, name)
 	P = os.path.join(p, "proj")
 	shutil.copytree(SRC, P, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store"))
@@ -57,12 +59,14 @@ def project(name):
 
 
 def run(P, env, *args):
+	"""Run master.py ARGS in project P with env; return (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", os.path.join(P, "session-master-kit", "master.py")] + list(args),
 	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=P, timeout=120)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
 def rd(p):
+	"""Return the text of the file P, newlines unchanged."""
 	with open(p, newline="") as f:
 		return f.read()
 

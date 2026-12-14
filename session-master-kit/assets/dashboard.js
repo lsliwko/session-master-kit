@@ -314,7 +314,7 @@
         + (t.editable ? '<button type="button" id="smk-modal-edit-task-btn" class="btn-primary">Edit T' + esc(t.id) + '</button>' : '')
         + '<button type="button" id="smk-modal-start-task-btn" class="btn-success"' + startDis + '>Start T' + esc(t.id) + '</button>'
         + '<button type="button" id="smk-modal-prio-task-btn" class="btn-warn"' + prioDis + '>Prioritize T' + esc(t.id) + '</button>'
-        + (state === 'paused'
+        + (state === 'paused' || state === 'prerelease'
           ? '<button type="button" id="smk-modal-resume-task-btn" class="btn-success">Resume T' + esc(t.id) + '</button>'
           : '<button type="button" id="smk-modal-pause-task-btn" class="btn-warn">Pause T' + esc(t.id) + '</button>')
         + '<button type="button" id="smk-modal-close-task-btn" class="btn-danger">Close Task T' + esc(t.id) + '</button>'
@@ -504,7 +504,10 @@
     if (q.default) {
       html += '<div class="detail-section"><div class="detail-label">Default (bare "OK")</div><div class="detail-body"><b>' + esc(q.default) + '</b></div></div>';
     }
-    const extraFields = (q.fields || []).filter(function(f) { return f.key !== 'Question' && f.key !== 'Default (OK =)'; });
+    if ((q.tasks || []).length) {
+      html += '<div class="detail-section"><div class="detail-label">Tasks</div><div class="detail-body">' + q.tasks.map(function(t) { return '<span class="clickable task-chip" role="button" tabindex="0" data-kind="task" data-id="' + esc(t) + '" title="Open task T' + esc(t) + '">T' + esc(t) + '</span>'; }).join(' ') + '</div></div>';
+    }
+    const extraFields = (q.fields || []).filter(function(f) { return f.key !== 'Question' && f.key !== 'Default (OK =)' && f.key !== 'Tasks'; });
     if (extraFields.length) {
       html += '<div class="detail-section"><div class="detail-label">Details</div><div class="kv-grid">';
       extraFields.forEach(function(f) { html += '<div class="kv-k">' + esc(f.key) + '</div><div class="detail-body">' + esc(f.value) + '</div>'; });
@@ -1503,6 +1506,33 @@
       return match;
     });
   }
+  function projectHiddenNote(container, items) {
+    // 10.10.0: say how many items the project filter hides, with a link back to "All projects"
+    if (!container) return;
+    Array.from(container.querySelectorAll(':scope > .project-hidden-note')).forEach(function(n) { n.remove(); });
+    const selected = projectFilter.value;
+    if (!selected) return;
+    const counts = {};
+    let hidden = 0;
+    items.forEach(function(el) {
+      if (selected === 'p:' + el.dataset.project) return;
+      hidden += 1;
+      const name = el.dataset.project || '(none)';
+      counts[name] = (counts[name] || 0) + 1;
+    });
+    if (!hidden) return;
+    const parts = Object.keys(counts).sort().map(function(k) { return k + ': ' + counts[k]; });
+    const div = document.createElement('div');
+    div.className = 'project-hidden-note muted';
+    div.innerHTML = '<span>' + hidden + ' hidden by the project filter (' + esc(parts.join(', ')) + ')</span><span>·</span><button type="button" class="link-btn">Show all projects</button>';
+    div.querySelector('button').addEventListener('click', function() {
+      projectFilter.value = '';
+      try { sessionStorage.removeItem(projectFilterKey); } catch (e) {}
+      applyPanelSettings('tasks');
+      applyPanelSettings('questions');
+    });
+    container.appendChild(div);
+  }
   function applyPanelSettings(panelId) {
     if (!grid) return;
     const card = grid.querySelector(':scope > .card[data-panel-id="' + panelId + '"]');
@@ -1521,7 +1551,7 @@
       const openItems = openWrap ? Array.from(openWrap.querySelectorAll(':scope > .task-item')) : [];
       const selected = projectFilter.value;
       const matching = openItems.filter(function(el) {
-        const match = (!selected || selected === 'p:' + el.dataset.project) && !(hidePaused.checked && el.dataset.state === 'paused');
+        const match = (!selected || selected === 'p:' + el.dataset.project) && !(hidePaused.checked && (el.dataset.state === 'paused' || el.dataset.state === 'prerelease'));
         if (!match) el.style.display = 'none';
         return match;
       });
@@ -1529,6 +1559,7 @@
         (selected || hidePaused.checked) ? matching.length + ' of ' + openItems.length : openItems.length;
       const openShown = applyLimitToItems(matching, cfg.openLimit);
       setLimitNote(openWrap, openShown, matching.length, 'tasks', 'open tasks');
+      projectHiddenNote(openWrap, openItems);
 
       const recentDetails = card.querySelector('.tasks-recent-details');
       if (recentDetails) {
@@ -1641,6 +1672,7 @@
       const qCount = document.getElementById('smk-question-count');
       if (qCount && allItems.length) qCount.textContent = projectFilter.value ? items.length + ' of ' + allItems.length : allItems.length;
       setLimitNote(body, shown, items.length, 'questions', 'questions');
+      projectHiddenNote(body, allItems);
     } else if (panelId === 'procs') {
       const table = card.querySelector('table');
       const rows = table ? Array.from(table.querySelectorAll('tr.data-row')) : [];

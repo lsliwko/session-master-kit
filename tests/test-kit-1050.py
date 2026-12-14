@@ -84,9 +84,11 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.env["MASTER_DASHBOARD_TIMEOUT"] = "25"	# a one-shot dashboard run ends before the 30 s subprocess timeout below
 
 	def tearDown(self):
+		"""Remove the temp fixture."""
 		shutil.rmtree(self.tmp, ignore_errors=True)
 
 	def run_kit(self, script, *args, inp=None, env_extra=None):
+		"""Run the kit SCRIPT with ARGS (stdin INP, extra environment ENV_EXTRA) and return the completed process."""
 		env = dict(self.env)
 		if env_extra:
 			env.update(env_extra)
@@ -103,6 +105,7 @@ class TestV1050Enhancements(unittest.TestCase):
 			json.dump(lock, f, indent=1)
 
 	def test_reread_guard_hook(self):
+		"""Check: reread guard hook."""
 		target = os.path.join(self.proj, "App.java")
 		with open(target, "w", encoding="utf-8") as f:
 			f.write("class App {}\n")
@@ -117,7 +120,8 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("code-search.py", out3["hookSpecificOutput"]["additionalContext"])
 
 	def test_per_provider_main_context_thresholds(self):
-		with open(os.path.join(self.kit, "session-master.json"), "w", encoding="utf-8") as f:
+		"""Main-context thresholds can be set per provider in the configuration."""
+		with open(os.path.join(self.kit, "session-master-config.json"), "w", encoding="utf-8") as f:
 			json.dump({
 				"main_context": {
 					"soft": 200000, "hard": 300000,
@@ -134,6 +138,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("soft 400k", r.stdout)
 
 	def test_cross_provider_mailbox(self):
+		"""Check: cross provider mailbox."""
 		r1 = self.run_kit("master.py", "post", "--from", "gemini-1", "--to", "claude-worker", "please run mvn test")
 		self.assertEqual(r1.returncode, 0, r1.stderr)
 		self.assertIn("to claude-worker", r1.stdout)
@@ -149,7 +154,8 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertNotIn("general report", targeted.stdout)
 
 	def test_advisory_file_locks_and_shell_default(self):
-		with open(os.path.join(self.kit, "session-master.json"), "w", encoding="utf-8") as f:
+		"""File locks are advisory, and the shell default follows the antigravity_shell_default setting."""
+		with open(os.path.join(self.kit, "session-master-config.json"), "w", encoding="utf-8") as f:
 			json.dump({"antigravity_shell_default": "ask"}, f)
 		# Lock src/A.java under worker-a's conversationId (works even when two Antigravity sessions share the same agy hub PID)
 		r_lock = self.run_kit("master.py", "lock-files", "worker-a", "--session", "conv-worker-a", "src/A.java")
@@ -181,6 +187,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertEqual(json.loads(r_sh.stdout)["decision"], "ask")
 
 	def test_efficiency_report_usd_and_dashboard(self):
+		"""Check: efficiency report usd and dashboard."""
 		os.makedirs(self.state, exist_ok=True)
 		os.makedirs(self.state, exist_ok=True)
 		stats_path = os.path.join(self.state, "session-stats.jsonl")
@@ -257,6 +264,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("openQuestion(", body)
 
 	def test_model_quality_parallel_appends(self):
+		"""Check: model quality parallel appends."""
 		env = dict(self.env, SESSION_MASTER_PROJECT_DIR=self.proj)
 		cmd = [sys.executable, "-I", os.path.join(self.kit, "model_quality.py"), "record"]
 		writers = [subprocess.Popen(cmd + [str(i), "--models", "gpt:fixture", "--quality", "4"],
@@ -266,6 +274,7 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertEqual(sorted(json.loads(line)["task_id"] for line in records), list("012345"))
 
 	def test_dashboard_details_state_persists_across_refreshes(self):
+		"""Check: dashboard details state persists across refreshes."""
 		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
 		added = self.run_kit("master.py", "t-add", "--title", "Completed task", "A task to appear in Recently Completed")
 		self.assertEqual(added.returncode, 0, added.stderr)
@@ -290,6 +299,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("savedDetails[recentDetails.dataset.detailsId]", body)
 
 	def test_idle_pause_and_explicit_zero(self):
+		"""Check: idle pause and explicit zero."""
 		import runpy, sqlite3
 		plugin = runpy.run_path(os.path.join(REPO_ROOT, "examples", "plugins", "task_progress.py"))
 		conn = sqlite3.connect(":memory:", isolation_level=None)
@@ -305,6 +315,7 @@ class TestV1050Enhancements(unittest.TestCase):
 
 	def test_task_progress_plugin_and_clickable_question_details(self):
 		# Install bundled task_progress plugin into the temp project
+		"""Check: task progress plugin and clickable question details."""
 		pdir = os.path.join(self.proj, "session-master-kit", "plugins")
 		os.makedirs(pdir, exist_ok=True)
 		src_plugin = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "examples", "plugins", "task_progress.py")
@@ -497,6 +508,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertNotIn("closest(':scope", dash_html.stdout)
 
 	def test_dashboard_answer_question_endpoint(self):
+		"""Check: dashboard answer question endpoint."""
 		import socket, urllib.request
 		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
 		self.assertEqual(self.run_kit("master.py", "claim", "master-q").returncode, 0)
@@ -537,6 +549,7 @@ class TestV1050Enhancements(unittest.TestCase):
 			stop_dashboard(srv)
 
 	def test_dashboard_add_task_endpoint_and_master_inbox(self):
+		"""Check: dashboard add task endpoint and master inbox."""
 		import socket, urllib.request, urllib.error
 		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
 		self.assertEqual(self.run_kit("master.py", "claim", "master-t").returncode, 0)
@@ -721,6 +734,7 @@ class TestV1050Enhancements(unittest.TestCase):
 			stop_dashboard(srv)
 
 	def test_t_done_auto_size(self):
+		"""Check: t done auto size."""
 		subprocess.run(["git", "-C", self.proj, "init", "-q"], check=True)
 		subprocess.run(["git", "-C", self.proj, "config", "user.email", "t@example.com"], check=True)
 		subprocess.run(["git", "-C", self.proj, "config", "user.name", "Test"], check=True)
@@ -746,6 +760,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertEqual(size_evs[0]["minus"], 1)
 
 	def test_antigravity_subagent_discovery_escaped_json(self):
+		"""Check: antigravity subagent discovery escaped json."""
 		brain = os.path.join(self.tmp, "brain")
 		p_dir = os.path.join(brain, "11111111-1111-1111-1111-111111111111", ".system_generated", "logs")
 		c_dir = os.path.join(brain, "22222222-2222-2222-2222-222222222222", ".system_generated", "logs")
@@ -788,6 +803,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertEqual(sess_rows[0]["cold_cache_tokens"], 35000)
 
 	def test_reread_paginated_antigravity_queue_and_idle_cold_cache(self):
+		"""Check: reread paginated antigravity queue and idle cold cache."""
 		target = os.path.join(self.proj, "Large.java")
 		with open(target, "w", encoding="utf-8") as f:
 			f.write("\n".join(f"// line {i}" for i in range(450)) + "\n")
@@ -818,6 +834,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("LARGE FILE TIP", msg_txt)
 
 	def test_t_done_flags_help_plugin_api_post_hook_and_new_plugins(self):
+		"""Check: t done flags help plugin api post hook and new plugins."""
 		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
 		plugins_dir = os.path.join(self.kit, "plugins")
 		os.makedirs(plugins_dir, exist_ok=True)
@@ -876,6 +893,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("Disk space [", r_dc.stdout)
 
 	def test_fencing_token_split_brain_protection(self):
+		"""Check: fencing token split brain protection."""
 		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
 		# Claim 1 -> fence #1; Claim 2 -> fence #2; delete master.json + Claim 3 -> fence #3 (strictly monotonic)
 		r1 = self.run_kit("master.py", "claim", "m1")
@@ -935,6 +953,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("session_id mismatch", r_sid.stderr)
 
 	def test_archive_state_routine(self):
+		"""Check: archive state routine."""
 		os.makedirs(os.path.join(self.proj, "docs", "agent-status"), exist_ok=True)
 		os.makedirs(os.path.join(self.proj, "session-master-kit", "briefs"), exist_ok=True)
 		self.assertEqual(self.run_kit("master.py", "claim", "arch-master").returncode, 0)
@@ -1009,6 +1028,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertFalse(os.path.isfile(br_file))
 
 	def test_ledger_atomic_writes_across_concurrent_providers(self):
+		"""Check: ledger atomic writes across concurrent providers."""
 		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
 		# Spawn 10 concurrent writers simulating multiple providers (even with separate STATE dirs) targeting the same ledger.jsonl
 		procs = []
@@ -1043,6 +1063,7 @@ class TestV1050Enhancements(unittest.TestCase):
 
 
 	def test_dashboard_start_and_prioritize_task_endpoints(self):
+		"""Check: dashboard start and prioritize task endpoints."""
 		import socket, urllib.request
 		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
 		# Copy task_progress plugin so importance & in_progress state transitions work end-to-end
@@ -1070,6 +1091,7 @@ class TestV1050Enhancements(unittest.TestCase):
 					time.sleep(0.1)
 
 			def post_json(path, payload):
+				"""POST PAYLOAD as JSON to PATH on the local test server and return (status, decoded body)."""
 				req = urllib.request.Request(
 					f"http://127.0.0.1:{port}{path}",
 					data=json.dumps(payload).encode("utf-8"),
@@ -1250,6 +1272,7 @@ class TestV1050Enhancements(unittest.TestCase):
 					time.sleep(0.1)
 
 			def post_json(path, payload):
+				"""POST PAYLOAD as JSON to PATH on the local test server and return (status, decoded body)."""
 				req = urllib.request.Request(
 					f"http://127.0.0.1:{port}{path}",
 					data=json.dumps(payload).encode("utf-8"),
@@ -1284,6 +1307,7 @@ class TestV1050Enhancements(unittest.TestCase):
 			stop_dashboard(srv)
 
 	def test_search_root_alias_and_unrelated_project(self):
+		"""Check: search root alias and unrelated project."""
 		alias = os.path.join(self.tmp, "alias")
 		if os.name == "nt":
 			alias = self.proj.swapcase()
@@ -1337,14 +1361,14 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
 		for script, queries in (
 			("doc-search.py", ("docragprobeunique", "docmissprobeunique")),
-			("code-search.py", ("RagCacheProbeMarker", "AbsolutelyAbsentXYZ913847")),
+			("code-search.py", ("RagCacheProbeMarker", "Zqxjvkwpmzz913847")),
 		):
 			for query in queries:
 				r = subprocess.run(
 					[sys.executable, "-I", os.path.join(self.kit, script), "q", query],
 					cwd=self.proj, env=env_probe, capture_output=True, text=True, timeout=20,
 				)
-				self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+				self.assertIn(r.returncode, (0, 1), r.stderr + r.stdout)  # 1 = nothing found
 		with open(metrics_path, encoding="utf-8") as mf:
 			metric_rows = [json.loads(line) for line in mf if line.strip()]
 		for tool in ("doc-search", "code-search"):
@@ -1559,6 +1583,7 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertEqual(gs0["delegation_instructions"], "")
 
 			def _post_gs(body):
+				"""POST BODY as JSON to the general-settings endpoint of the local test server."""
 				req = urllib.request.Request(
 					f"http://127.0.0.1:{port}/api/general-settings",
 					data=json.dumps(body).encode("utf-8"),
@@ -1674,7 +1699,7 @@ class TestV1050Enhancements(unittest.TestCase):
 
 	def test_dashboard_tasks_show_completed_model_and_tokens(self):
 		"""Completed and open tasks surface completing model name & used tokens (ledger exact + session-stats fallback)."""
-		self.assertEqual(self.run_kit("master.py", "claim", "master-a1b2c3d4").returncode, 0)
+		self.assertEqual(self.run_kit("master.py", "claim", "master-a1b2c3d4", env_extra={"SESSION_MASTER_SESSION_ID": "a1b2c3d4-1111-2222-3333-444455556666"}).returncode, 0)
 		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
 		stats_path = os.path.join(self.state, "session-stats.jsonl")
 		with open(stats_path, "w", encoding="utf-8") as sf:
@@ -1778,6 +1803,7 @@ class TestV1050Enhancements(unittest.TestCase):
 					time.sleep(0.1)
 
 			def _post(path, body):
+				"""POST BODY as JSON to PATH on the local test server and return (status, decoded body)."""
 				req = urllib.request.Request(
 					f"http://127.0.0.1:{port}{path}",
 					data=json.dumps(body).encode("utf-8"),
@@ -1892,6 +1918,7 @@ class TestV1050Enhancements(unittest.TestCase):
 					time.sleep(0.1)
 
 			def _post(path, body):
+				"""POST BODY as JSON to PATH on the local test server and return (status, decoded body)."""
 				req = urllib.request.Request(
 					f"http://127.0.0.1:{port}{path}",
 					data=json.dumps(body).encode("utf-8"),

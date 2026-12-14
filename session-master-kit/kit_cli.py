@@ -10,6 +10,7 @@ dashboard run the kit installed in PROJECT/session-master-kit/. update works fro
 fast-forwards the checkout from its git remote (`git pull --ff-only`, never forced), then runs `master.py install PROJECT`, which keeps
 the project's own configuration, plugins and briefs.
 """
+import json
 import os
 import signal
 import socket
@@ -78,10 +79,10 @@ def _port_open(port):
 
 
 def _page_ok(port):
-	"""Return True when 127.0.0.1:port answers an HTTP request."""
+	"""Return True when 127.0.0.1:port answers /api/server-id like a dashboard (a plain web page does not count)."""
 	try:
-		with urllib.request.urlopen("http://127.0.0.1:%d/" % port, timeout=3) as r:
-			return r.status == 200
+		with urllib.request.urlopen("http://127.0.0.1:%d/api/server-id" % port, timeout=3) as r:
+			return r.status == 200 and bool(json.loads(r.read().decode("utf-8")).get("server_id"))
 	except Exception:
 		return False
 
@@ -106,6 +107,10 @@ def cmd_dashboard(args):
 		try:
 			with open(pidfile, encoding="utf-8") as f:
 				pid = int(f.read().strip())
+			if _port_open(port) and not _page_ok(port):	# the port belongs to another program: the pid file is stale
+				os.remove(pidfile)
+				print("port %d is not served by a dashboard; stale pid file removed, nothing stopped" % port)
+				return 1
 			os.kill(pid, signal.SIGTERM)
 			os.remove(pidfile)
 			print("dashboard on port %d stopped (pid %d)" % (port, pid))
@@ -120,25 +125,26 @@ def cmd_dashboard(args):
 		print("port %d is already in use%s: %s" % (port, " by a dashboard" if _page_ok(port) else " by another program", url))
 		return 0 if _page_ok(port) else 1
 	os.makedirs(state, exist_ok=True)
-	log = open(os.path.join(state, "dashboard-%d.log" % port), "ab")
+	logpath = os.path.join(state, "dashboard-%d.log" % port)
 	kw = {}
 	if os.name == "nt":
 		kw["creationflags"] = 0x00000008 | 0x00000200	# DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
 	else:
 		kw["start_new_session"] = True
-	proc = subprocess.Popen([sys.executable, "-I", dash, "--port", str(port)], env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, **kw)
+	with open(logpath, "ab") as log:	# the child inherits the handle; the parent closes its copy
+		proc = subprocess.Popen([sys.executable, "-I", dash, "--port", str(port)], env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, **kw)
 	with open(pidfile, "w", encoding="utf-8") as f:
 		f.write(str(proc.pid))
 	deadline = time.time() + 15
 	while time.time() < deadline:
 		if proc.poll() is not None:
-			print("dashboard exited with code %s; see %s" % (proc.returncode, log.name))
+			print("dashboard exited with code %s; see %s" % (proc.returncode, logpath))
 			return 1
 		if _port_open(port):
 			print("dashboard started (pid %d): %s" % (proc.pid, url))
 			return 0
 		time.sleep(0.2)
-	print("dashboard did not answer within 15 s; see %s" % log.name)
+	print("dashboard did not answer within 15 s; see %s" % logpath)
 	return 1
 
 

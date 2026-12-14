@@ -25,7 +25,7 @@ question provenance, answer type, cost, rules; UTC offset, kit version and batch
 (`api.post/ask/task/spawn/after_demo/lock/sqlite/notify/emit`). Backward compatible. See "10.1.0" and [PLUGINS.md](PLUGINS.md).
 
 **10.0.0** installs the kit as ONE folder, `<project>/session-master-kit/` (scripts, `session-master-kit/templates/`, the project's `plugins/`, `briefs/`
-and `session-master.json`): `master.py install PROJECT`, `master.py migrate` for older installs (forwarders at the old paths), the project
+and `session-master-config.json`): `master.py install PROJECT`, `master.py migrate` for older installs (forwarders at the old paths), the project
 found from the script location, config keys `state_dir`, `messages`, `tooling.brief_write`. MAJOR: hook paths change. See "10.0.0".
 
 **9.10.0** adds plugins: project features in `session-master-kit/plugins/*.py` beside an unmodified `master.py`
@@ -33,11 +33,11 @@ found from the script location, config keys `state_dir`, `messages`, `tooling.br
 
 **9.7.0** adds the slim-handover tools (`start-load`, `HANDOVER TOO BIG`, `todo-open.py`, `quotes-check.py`, templates). Backward compatible. See "9.7.0: slim handover".
 
-**9.3.0** closes gaps seen at a master handover: `claim`/`status-all` list UNREGISTERED and QUIET agent status files,
+**9.3.0** makes every agent visible: `claim`/`status-all` list UNREGISTERED and QUIET agent status files,
 `brief` registers the agent, flag-like text is refused (`after-demo --list`), the after-demo watcher runs detached, `brief`/`agent-add`
 warn at high load. Backward compatible. See "9.3.0: no invisible agents".
 
-**9.2.0** adds `code-search.py` (symbol and call-graph search over source code, configured in `session-master-kit/session-master.json` `code_search`; see "9.2.0: code search"). Backward compatible.
+**9.2.0** adds `code-search.py` (symbol and call-graph search over source code, configured in `session-master-kit/session-master-config.json` `code_search`; see "9.2.0: code search"). Backward compatible.
 
 **9.1.0** adds token statistics (`stats`), section search for docs (`doc-search.py`), an opt-in context-cap hook for sub-agents
 and advice for a short agent base context. Backward compatible. See "9.1.0: fewer tokens".
@@ -48,7 +48,7 @@ All OS differences are in the "PLATFORM HELPERS" section of `master.py`; `sessio
 **8.0.0** keeps the user's open work in the repo next to the questions: a numbered TASKS file (`T<n>`, `t-add` / `t-list` /
 `t-status` / `t-done`), and makes the questions + tasks files master-only (hook + master.py itself). See "8.0.0 changes".
 
-**7.0.0** closes the gaps found in a long master session: finished agents left RUNNING, quiet status files, questions asked
+**7.0.0** closes lifecycle gaps: finished agents left RUNNING, quiet status files, questions asked
 without a number, a stale handover, briefs written from memory. Agents end their status file with `STATUS: DONE`; a hook registers every
 agent the master starts; `status-all`, `archive`, `handover-age`; `q-add` needs `--title`; a Stop hook reminds about unnumbered questions.
 See "7.0.0 changes" (with the upgrade steps from 6.0.0).
@@ -68,12 +68,12 @@ numbers before pictures, short HOW TOs, a fixed 6-line report and a token ledger
 
 **2.0.0** adds correctness of delegated work: a hard-rules file every agent must read (hook-enforced), a brief template
 with verbatim user words, acceptance commands and JUDGEMENT CALLS, master re-checks, a reviewer agent for risky jobs and an optional
-install gate. Why: sub-agents sometimes missed absolute rules buried in long docs, and checks passed while the result was still wrong.
+install gate. Absolute rules buried in long documents are easy to miss, and a passing check does not always mean a correct result.
 
-Developed with Claude Code on macOS (IntelliJ plugin + CLI); Linux and Windows paths tested by `tests/test-kit.sh`, `tests/test-kit-linux.sh` (Docker) and `tests/test-kit-windows.py` + `tests/test-kit-features.py`. Needs Python 3.8+ only. Cross-session messages need Claude
+Developed with Claude Code on macOS (IntelliJ plugin and CLI); Linux and Windows paths are tested by `tests/test-kit.sh`, `tests/test-kit-linux.sh` (Docker) and `tests/test-kit-windows.py` + `tests/test-kit-features.py`. Needs Python 3.8+ only. Cross-session messages need Claude
 Code's `ListAgents` / `SendMessage` (sessions on the same machine).
 
-**Option names:** `--board` (in `q-add` and `brief`) is simply an optional label for the work area a question or job is about, and `--where` its location; use them for any named area (a module, a page, a file and line) or leave them out. In the `busy` rules, `"game": true` marks a real running app the user is looking at, as opposed to a script that launches one.
+**Option names:** `--board` (in `q-add` and `brief`) is an optional label for the work area a question or job is about, and `--where` its location; use them for any named area (a module, a page, a file and line) or leave them out. In the `busy` rules, `"game": true` marks a real running application the user is looking at, as opposed to a script that launches one.
 
 ## Interactive setup and CLI
 
@@ -114,7 +114,7 @@ Setup leaves host trust and global configuration untouched. Follow the project r
    For Codex, merge `session-master-kit/templates/hooks.codex.example.json` into `.codex/hooks.json` in a trusted project, then review
    and trust the hooks with `/hooks`. Copy
    `session-master-kit/templates/hard-rules.md` to `docs/hard-rules.md` and fill it in. The same command run from a newer kit upgrades;
-   `plugins/`, `briefs/` and `session-master.json` in that folder belong to the project and are never replaced. Older install in
+   `plugins/`, `briefs/` and `session-master-config.json` in that folder belong to the project and are never replaced. Older install in
    `tools/session-master/` or a forked copy: see "10.0.0" (`migrate`).
 2. Optional config `session-master-kit/session-master-config.json` (copy the checkout's `session-master-config.json`: JSON5 with a comment
    on every setting; the older names `session-master.json` / `session-master.example.json` and the 9.x location
@@ -153,6 +153,8 @@ python3 -I session-master-kit/master.py q-list
 
 # Brief an agent (hard rules, status file, pitfalls), record it when done
 python3 -I session-master-kit/master.py brief JOB --task 12
+python3 -I session-master-kit/master.py brief JOB --task 12 --register-only   # register only, no template output
+python3 -I session-master-kit/master.py brief JOB --task 12 --write /path/brief.md   # skeleton to FILE (never overwrites)
 python3 -I session-master-kit/master.py agent-done <agent> --tokens 120000 --model sonnet --task 12
 
 # Older session: find the master and report to it
@@ -168,6 +170,7 @@ python3 -I session-master-kit/master.py report --weekly --by task
 |---|---|---|
 | `claim NAME` | new master | Verify the host process, take the lock and review active sessions and unread posts. Use a distinct session name. |
 | `status` | anyone | Show process state, fence and older sessions. |
+| `claim NAME` older-session lines (10.10.0) | master | An older live master is listed under the title the host application shows for it (Claude Code: the `name` of `~/.claude/sessions/PID.json`, stored in the lock at claim and re-read at claim time; override the folder with `SESSION_MASTER_CLAUDE_SESSIONS_DIR`), followed by the name it claimed with. Without a title the line keeps the claimed name, the messaging socket and the pid hint. `post` by the master itself prints that the post waits in the inbox instead of asking to message itself. |
 | `who --me NAME` | anyone | Return the owner. If the old process is gone, elect the youngest detectable project session. Exit 1 means no session, 3 means elected but unnamed, and 4 means verification failed. |
 | `am-i` | anyone | Exit 0 means no conflicting owner. Confirm the named owner with `who` before treating this as a successful claim. |
 | `post --from NAME "TEXT"` | non-master | durable copy of a report/question (then SendMessage the same text) |
@@ -186,18 +189,25 @@ python3 -I session-master-kit/master.py report --weekly --by task
 | `archive AGENT...` / `archive --orphaned-before YYYY-MM-DD` (7.0.0) | master | hide old/orphaned agents from procs/status-all/proc-wait/claim; kept with an `archived` stamp, `procs --all` shows them; `job` also matches `job-YYYYMMDD` |
 | `handover-age` (7.0.0) | master | minutes since the handover (first `protected_files` entry) changed + tracked/untracked files changed after it (`git status`, read-only); `claim`/`procs` print `HANDOVER STALE` when > 25 files or > 3 h |
 | `agent-hook` / `stop-hook` (7.0.0) | settings.json | PostToolUse on `Agent`: auto `agent-add`; Stop: reminder when the last message asks an unnumbered question. Both fail open |
-| `q-show N`, `t-show N` (T80) | any | one question/task in full + last 3 events |
+| `q-show N`, `t-show N` | any | one question/task in full + last 3 events |
 | `q-history N`, `t-history N`, `q-reopen N`, `t-reopen N`, `ledger-stats`, `ledger-import` (9.9.0) | master | ledger commands, see "9.9.0" |
 | `t-add --title T [--source S] [--project NAME] "TASK"` (8.0.0; `--project` 10.9.0) | master | new numbered task `T<n>` in the tasks file (`tooling.tasks_file`, default `docs/open-tasks.md`; env `MASTER_TASKS_FILE`) |
 | `t-list [--all] [--full] [--project NAME] [--paused]` (10.9.0) / `t-status N "doing: ..."` / `t-done N "RESULT" [--date D]` (8.0.0) | master | open tasks with status; update status; close (moves to `## Done` with the result) |
+| `push-record HASH`, `push-check [--limit N]` (10.10.0) | master | Daily push counter. `push-record` appends a `push` ledger event (hash, local time); a hash recorded before is ignored. `push-check` prints `pushes today: N of LIMIT` and exits 1 when one more push would exceed the limit (config `push_limit_per_day`, default 3; `0` = no limit; `--limit` overrides). Example git pre-push hook: `examples/hooks/git.pre-push.push-record.example.sh`. |
 | `t-pause N [REASON]`, `t-resume N`, `t-pause --project NAME [REASON]`, `t-resume --project NAME`, `t-list --paused` (10.9.0) | master | PAUSED task state. A paused task stays open with `- Status: PAUSED: REASON (date)`, is listed after the active tasks, and is skipped by the task loop and `t-progress --next`. The `--project` forms act on every open task with that project label and print the affected tasks. `t-status` on a paused task resumes it; `t-done` is allowed. `t-history` shows the `pause` / `resume` events. The dashboard shows a PAUSED badge, dims the card, offers Pause / Resume buttons and a "Hide paused" toggle. |
+| `t-prerelease N [NOTE]`, `t-release [--project NAME] [NOTE]` (10.10.0) | master | DONE, PRE-RELEASE task state for finished work that waits for the release commit. The task stays open with `- Status: DONE, PRE-RELEASE: NOTE (date)`, is listed after the active tasks and is skipped by the task loop, the hooks and `t-progress --next` exactly like a paused task. `t-release` closes every pre-release task (of the project with `--project`) as done with NOTE as result and prints one line per task; `t-done N` closes a single one; `t-resume N` or `t-status N` reopens it. The dashboard shows a DONE, PRE-RELEASE badge and dims the card. |
 | `t-tokens N[,N] TOKENS [--seconds S] [--model ID] [--agent A] [--kind K] [--note TEXT]` (10.2.0) | master | tokens + time spent on a task (manual entry); `brief`/`agent-add --task N[,N]` link an agent, `agent-done` then records its tokens and time (not again after `t-tokens --agent`); correction: `t-tokens N --note REASON -- -TOKENS` (10.8.1); see "10.2.0" |
+| `--unassigned` (`t-list`, `q-list`, `t-pause`, `t-resume`), `t-project N[,N] NAME`, `q-project N[,N] NAME`, `t-project\|q-project --unassigned NAME` (10.10.0) | master | Entries without a `- Project:` line (older than project labels) can be listed, paused and resumed in bulk with `--unassigned` (not combinable with `--project` or a task number). `t-project` / `q-project` label open tasks or questions through a ledger `set` event, either the listed numbers or every open entry that is still unlabelled. |
+| `q-add --task N[,N]` (10.10.0) | master | A question records the one or several tasks it comes from (`task` is a number for one task, a list for several; old events keep working). The questions view shows `- Tasks: T1, T2`, `q-list` appends `tasks T1, T2`, `t-show N` prints `Open questions: Q..` linked to the task (`--task` or `--blocks`), `report --by questions` counts per task, and the dashboard question card and dialog show clickable task chips. |
 | `t-set`, `t-redo`, `t-spend`, `t-wait`, `t-link`, `t-size`, `t-check`, `q-cost`, `q-rule` (10.2.0) | master | ledger fields of a task / question; see "10.2.0" |
 | `report [--days D] [--by SECTION] [--metric tokens\|time\|usd] [--top N] [--md]` (10.2.0) | anyone | what consumes tokens, time and spend; see "10.2.0" |
 | `version` / `stats [show\|record\|summary\|brief\|agent-tokens AGENT]` (9.1.0) | anyone | kit version / token statistics, see "9.1.0: fewer tokens" |
 | `hook` | settings.json | blocks non-masters from writing protected files and from master-only commands; fails open when no master is alive; 9.10.0: plus plugin `hook_check` decisions |
 | `prompt-hook` / `session-hook` / `post-hook` / `event-hook` (10.1.0) | settings.json | plugin hooks: UserPromptSubmit and SessionStart context from plugins, PostToolUse observers, SubagentStop/PreCompact/PostCompact/Notification/SessionEnd events (`examples/hooks/claude.settings.plugin-hooks.example.json`); PreCompact and SessionStart `compact` also save and restore the master state ("Context limits and compaction"). All fail open, exit 0 |
+| `compact-ready [--json] [--transcript FILE]` (10.10.0) | any | READY / DEFERRED + reasons for the hard-limit compaction ("Context limits and compaction"); read-only, exit 0 = READY |
 | `context-tune [--json] [--dry-run] [--ledger FILE] [--apply-claude [--settings FILE]]`, `context-tune --history [N] [--model M] [--json]` (10.9.0) | master | per-model master context limits from `session-stats.jsonl` (inputs and result printed, one history line per model); `--history` prints the recompute trend; `--apply-claude` writes Claude Code's per-model `autoCompactWindow` ("Context limits and compaction") |
+| `copy JOB [--source DIR] [--dest DIR]`, `copies`, `merge-copies JOB... [--target DIR] [--test CMD \| --no-test] [--test-end] [--dry-run] [--force] [--keep-both] [--verbose]` (10.10.0) | `copy`: anyone; `merge-copies`: master | one local clone per agent, recorded in the copies registry, and the ordered 3-way merge of their changes into the target work tree without a commit ("Parallel working copies") |
+| `helper status [--json]`, `helper ask [--model M] [--timeout S] [--system TEXT] [--json] PROMPT\|-`, `helper index [--docs] [--code] [--limit N]` (10.10.0) | anyone | optional local helper LLM: configuration, reachability, installed models and latencies / one chat answer / embedding cache for search reranking ("Helper LLM") |
 | `plugins [--check]` (9.10.0) | anyone | loaded / failed / skipped / disabled plugins with versions and registrations; `--check` exits 1 on any problem. See "Plugins" |
 | `install PROJECT [--dry-run]` / `migrate [--from DIR] [--update-settings] [--dry-run]` (10.0.0) | user / master | install or upgrade the kit into `PROJECT/session-master-kit/` (run it from a kit checkout) / move an older install into the kit folder, forwarders at the old paths. See "10.0.0" |
 
@@ -217,14 +227,14 @@ python3 -I session-master-kit/master.py report --weekly --by task
   `master.py who --me <own name>`, then `master.py post --from <own name> "TEXT"`, then SendMessage the same text to that name. Never rely on
   a remembered master name, never ask the user directly. A NEW instruction the user types into an old tab is forwarded to the master
   instead of acted on (unless it is about the session's own running agents).
-- **Name sub-agents after their tasks (T85):** `brief JOB --task 60,63` hints to name the job after them (`t60-t63-JOB`, never renamed); the Agent hook hints when the description lacks `T60 T63`.
+- **Name sub-agents after their tasks:** `brief JOB --task 12,14` hints to name the job after them (`t12-t14-JOB`, never renamed); the Agent hook hints when the description lacks `T12 T14`.
 - **Register work:** every long-running process (`proc-add`) and every sub-agent (`agent-add`, `agent-done` when finished). A job that must
   outlive its session is started detached (`nohup ... &`, own log file); sub-agents live inside their session's process and cannot move:
   an ORPHANED agent is restarted by the master as a fresh agent from its status file. Agents write results to status files, not only chat.
 - **"SAFE TO CLOSE THIS TAB"**: an old session tells the user exactly this ONLY when (1) all its agents finished and wrote status files,
   (2) `session-procs.py $PPID` exits 0 (registered DETACHED processes are allowed: the master owns them), (3) its summary with EVERY open
   user question went to the master (post + SendMessage), (4) nothing waits for a user answer. After that it never asks the user anything.
-  Closing a busy tab did NOT stop the session in the IntelliJ plugin (tested), but the user waits for this line anyway.
+  Closing a busy tab does not stop the session in the IntelliJ plugin; the line still tells the user when closing is safe.
 - **Closing old sessions (master):** after the summary AND an idle notice: `session-procs.py <PID>` exit 0 -> archive the session
   (session-manager `archive_session`; it marks only, the process stays idle at no token cost). Anything left -> wait or ask; never kill
   another session's work.
@@ -254,7 +264,7 @@ python3 -I session-master-kit/master.py report --weekly --by task
   for tests): switch it on (`touch`) only when no agent is still installing the old way. The install script itself is project-specific.
 
 ## 3.0.0: tokens (paste and adapt into AGENTS.md / CLAUDE.md)
-Measured in the first project: 10 agents in one morning = 1.7M tokens, ~170k each, mostly re-reading long docs and looking at pictures.
+Sub-agent tokens go mostly to re-reading long documents and viewing pictures; the rules below reduce both.
 - **Model tiering:** top model = master, design, judgement, user corrections; `sonnet` = reviewers, check runs, translations, scripted
   fixes, demo scripts, doc work, mechanical batches; `haiku` = read-only mechanical sweeps with a clear pass/fail (inventories,
   grep/count/scan reports, log and status summaries, ledger and registry bookkeeping, link and key checks), never judgement, design, code
@@ -273,7 +283,7 @@ Measured in the first project: 10 agents in one morning = 1.7M tokens, ~170k eac
 - **Token ledger:** record every finished agent (`agent-done --tokens`), look at `master.py tokens` weekly and tune where it is big.
 
 ## 5.0.0: tools
-- **After-demo queue:** the master often wants "do X when the user closes this demo" (install a picture, rebuild, start the next demo, edit a
+- **After-demo queue:** the master often needs "do X when the user closes this demo" (install a picture, rebuild, start the next demo, edit a
   script that is running). `after-demo "cmd"` (or `--pid N` for a specific process) appends to a queue; one detached watcher runs the commands in
   order. Never write your own `until ! pgrep -f ...` loop in a `bash -c`: the loop's own command line contains the pattern and matches itself.
   Don't edit a shell script while it runs (bash reads it incrementally): queue the `cp` instead.
@@ -291,6 +301,47 @@ Measured in the first project: 10 agents in one morning = 1.7M tokens, ~170k eac
   Example wrapper: `build-stale.py --src app/src --out build/classes || ./build.sh`. Reads timestamps only.
 - **Board/expensive agents:** the top model keeps the decisions; repeated measuring loops (verify scripts, seam/lint checks after every tweak, contact
   sheets) go to a sonnet helper that reports numbers only (also in `session-master-kit/templates/brief-template.md`).
+
+## Parallel working copies
+10.10.0. Several agents can change one repository at the same time without branches: each agent works in its own local clone,
+and the master merges the results one copy after the other into its work tree.
+
+```
+python3 -I session-master-kit/master.py copy JOB                 # agent (or master): clone for JOB; prints its folder
+python3 -I session-master-kit/master.py copies                   # registered copies: folder, base, changed paths, last merge
+python3 -I session-master-kit/master.py merge-copies JOB1 JOB2 --dry-run   # check each copy against the target, write nothing
+python3 -I session-master-kit/master.py merge-copies JOB1 JOB2 --test "python3 -m pytest -q"
+```
+
+- **Copy.** `copy JOB` clones the committed HEAD of the source (`--source DIR`, config `copies.source`, default the project's git
+  work tree) into `--dest DIR`, config `copies.dir` (`{job}` is replaced by the job name) or `<state_dir>/copies/JOB/repo`. The
+  registry `<state_dir>/copies.json` records folder, source and base commit; `procs` prints the folder under the agent's row.
+  Uncommitted changes of the source are not part of a copy (a note counts them). Running `copy JOB` again reports the existing
+  copy. The agent edits only its copy and makes no git writes there.
+- **Export.** For each JOB, every change of the copy against its base (changed, new, deleted, renamed and binary files; ignored
+  files left out) becomes one binary patch, `<state_dir>/copies/patches/JOB.patch`. A temporary index is used, so the copy's own
+  index and history stay unchanged. A copy that is not registered is still found at the default folder; its base is the source
+  commit it was cloned from.
+- **Renames in the target.** Files the target renamed or moved since the copy's base (committed, staged or unstaged, as `git diff -M`
+  finds them) are followed: changes go to the new name, new files of a moved folder go to the new folder. A file renamed to the
+  same name on both sides becomes a change of that name. The rewritten patch is kept as `JOB.target.patch`.
+- **Apply.** `git apply --3way` writes into the target's work tree and index. Nothing is committed and no other git write happens in
+  the target; review with `git status` / `git diff --cached`, then commit.
+- **Tests.** `--test CMD` (or config `copies.test`, a string or an argv list) runs in the target after each applied copy; output
+  goes to `<state_dir>/copies/logs/JOB-test.log`. `--test-end` runs it once after the last copy, `--no-test` skips it.
+- **Output.** One line per copy: files and line counts, `skipped` / `no changes`, hunks kept by `--keep-both`, test PASS/FAIL counts,
+  and for a conflict the files with their hunk counts. `--verbose` adds the header, rename notes, test command and log path. When no
+  test command is given and the target holds `tests/test-kit.sh`, `tests/test-kit.sh --summary` runs once after the last copy.
+- **Keep both.** `--keep-both` resolves conflict hunks in which both sides only add lines at the same place (command lists, usage
+  lines, test registrations): ours first, then theirs; the file is staged again and each resolved hunk is reported. Hunks where a
+  side changes or deletes existing lines remain conflicts and stop the merge.
+- **Stops.** The merge stops at the first problem and names the files: conflicts (markers in the files), a change to a file the
+  target deleted, a new file that already exists in the target, a file renamed to different names on both sides, unstaged target
+  changes in a file the patch touches (stage or commit them first: `--3way` works on the index), a refused patch, failing tests.
+- **Resume.** After resolving, `git add` the files and run the same command again: copies applied with the same changes are skipped,
+  the resolved copy is tested and the merge continues. A copy that changed after it was applied is refused unless `--force`.
+- **Dry run.** `--dry-run` exports every copy and checks it against the current target (each check on its own, not in sequence);
+  exit 1 when any copy would not apply cleanly.
 
 ## Plugins
 9.10.0. A plugin is a Python file that adds a project's own features beside an UNMODIFIED `master.py`: commands, lines printed by
@@ -310,7 +361,7 @@ plugin like any other script in the repo.
       deploy_gate.py
       my_feature.py
       _helpers.py                   # names starting with "_" are not loaded as plugins
-    session-master.json             # "plugins": {...} (folders, enabled/disabled lists, one config section per plugin)
+    session-master-config.json             # "plugins": {...} (folders, enabled/disabled lists, one config section per plugin)
 ~/.cache/claude-master/<project folder name>/   # state dir (CLAUDE_MASTER_DIR overrides)
   plugins/<plugin>/                 # per-plugin state: api.state_path(NAME) files + plugin.log (api.log)
 ```
@@ -319,7 +370,7 @@ The kit ships examples in `examples/plugins/` (not loaded until copied): `deploy
 ### Installing a plugin
 1. Create the folder `session-master-kit/plugins/` and copy (or write) a `.py` file there, e.g.
    `cp <kit>/examples/plugins/deploy_gate.py session-master-kit/plugins/`.
-2. Configure it in `session-master-kit/session-master.json` (all keys optional):
+2. Configure it in `session-master-kit/session-master-config.json` (all keys optional):
    ```json
    "plugins": {
      "enabled": ["deploy_gate"],
@@ -429,6 +480,23 @@ changes from the hand-over banner to: rewrite the handover first, then ask the u
 with `TIME TO COMPACT: type /compact` until it is done. Providers without a known command (Cursor, Windsurf, Cline, Aider, Kiro, local
 models) keep the hand-over banner. Without `auto_compact` the behaviour is unchanged.
 
+**Idle and ready (`require_idle`, default true):** the compaction is requested only when the master is between turns and nothing
+would be lost. `master.py compact-ready [--json] [--transcript FILE]` prints `READY` (exit 0) or `DEFERRED: <reasons>` (exit 1):
+
+| Reason | Condition |
+|---|---|
+| sub-agents running | a registered agent is RUNNING (`procs`) |
+| processes running | a registered non-agent process of the project is alive |
+| unread inbox | posts after the inbox cursor |
+| handover stale | `handover-age` reports HANDOVER STALE (only with `check_handover`) |
+| git operation | `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `rebase-merge`/`rebase-apply` or `index.lock` in the git dir |
+| recent activity | the last model request of `--transcript` is younger than `idle_seconds` (the hook passes the session's transcript; without it the check is skipped) |
+
+While DEFERRED, the hard-limit hook prints one line per prompt, `CONTEXT 310k >= 300k (main-context-hook): compaction deferred:
+<reasons>.`, asks for nothing and blocks nothing; once READY it prints the usual `COMPACT NOW` steps. A failed or slow check (over
+`ready_timeout` seconds) counts as READY. `require_idle: false` restores the immediate request. Settings under
+`main_context.auto_compact`: `require_idle`, `check_handover` (true), `idle_seconds` (30), `native_margin` (15000), `ready_timeout` (6).
+
 Provider thresholds (official documentation):
 | Provider | Automatic compaction threshold | Manual | Hooks used by the kit |
 |---|---|---|---|
@@ -442,7 +510,12 @@ Provider thresholds (official documentation):
   for every Claude model in the statistics into FILE (default `auto_compact.claude_settings`, else `.claude/settings.local.json`),
   keeping all other keys; with `auto_compact.claude_settings` set, the periodic recompute writes it too. The window applies to
   sub-agents of the same model as well, so it is never set below the sub-agent cap (`context_cap.tokens`) plus 35000: sub-agents
-  still reach their context-cap message first, and the master's own hard-limit line fires before Claude Code compacts it.
+  still reach their context-cap message first. Claude Code compacts about 33k tokens below the window, so with `require_idle`
+  the written window is at least the master's hard limit + 35000 + `native_margin`: the native compaction never fires before the
+  kit's ready point and the kit decides when to compact (the native one stays the backstop for a master that never becomes idle).
+  The written window also includes `context_tuning.compact_buffer` (default 30000; 0 = none): window = hard limit + buffer, so
+  Claude Code's own compaction (about 33k below the window) lands after the soft limit instead of a few thousand tokens past it,
+  leaving room to write handover, docs and memory first. A rerun of `--apply-claude` keeps the buffer.
 - **State that survives:** the PreCompact hook (`master.py event-hook`; Gemini CLI: PreCompress) of the master session writes
   `<state>/compact-snapshot.json` (master name, pid, fence token, session id, running agents, handover path, context) and, for Claude
   Code, prints instructions that make the summary keep them. After the compaction the SessionStart hook with source `compact`
@@ -452,10 +525,22 @@ Provider thresholds (official documentation):
   same text once on the next prompt (compaction detected by a PostCompact record or the context falling below 60 % of the snapshot).
   Sub-agent compactions (hook input with `agent_id`) and sessions that are not the master write nothing. Events are logged to
   `<state>/compactions.jsonl` (`pre`, `post`, `reinject`).
+- **Pre-compaction guard** (`precompact_guard.py`): once the master's context passes the soft limit, the first crossing is stored in
+  `<state>/precompact-guard.json`; until the handover file (`precompact_guard.handover`, default `handover_file`) - and, when
+  configured, the newest file in `precompact_guard.memory_dir` - has an mtime newer than that moment, the guard (1) adds the line
+  `CRITICAL: write handover, reference docs, memory BEFORE compaction` to every prompt (`prompt-hook`, `main-context-hook.py`),
+  (2) blocks the end of a turn once (`stop-hook`; `stop_hook_active` ends the chain), (3) blocks the compaction: the PreCompact hook
+  (`master.py event-hook`, Claude Code, `trigger` auto and manual) answers `{"decision": "block", "reason": ...}`. A blocked
+  proactive auto-compaction is skipped and the session continues uncompacted; one that follows an API context-limit error surfaces
+  the error. The record is removed when the context falls below the soft limit again. Config:
+  `"precompact_guard": {"enabled": true, "handover": null, "memory_dir": null, "soft": null}` (`soft` null = the master soft limit).
+  Fails open: sub-agents, other sessions than the master, missing transcript or handover file, errors. `PRECOMPACT_GUARD_OFF=1`
+  disables. Keep the soft limit well below the compaction point (`context-tune --apply-claude` writes `autoCompactWindow` above the
+  hard limit) so the guard gets turns to act.
 - **Hooks:** Claude Code: `examples/hooks/claude.settings.plugin-hooks.example.json` (SessionStart, PreCompact, PostCompact). Codex
   and Gemini CLI: the compaction entries in `templates/hooks.codex.example.json` and `templates/hooks.gemini-cli.example.json`.
 
-Config (`session-master-kit/session-master.json`):
+Config (`session-master-kit/session-master-config.json`):
 
     "main_context": {"soft": 200000, "hard": 300000,
                      "auto_compact": {"enabled": true, "claude_settings": ".claude/settings.local.json"}},
@@ -464,18 +549,68 @@ Config (`session-master-kit/session-master.json`):
                        "max_hard_limit": null, "model_windows": {"opus": 1000000},
                        "window_days": 7, "change_threshold": 0.1, "min_sessions": 3, "min_requests": 20,
                        "warmup_requests": 10, "handover_requests": 3, "handover_tokens": 3000,
-                       "overhead_tokens": 20000, "summary_tokens": 8000, "max_age_hours": 24, "history_max_lines": 2000}
+                       "overhead_tokens": 20000, "summary_tokens": 8000, "max_age_hours": 24, "history_max_lines": 2000,
+                       "compact_buffer": 30000}
 
 All keys are optional; the values shown are the defaults except `enabled` (default false), `auto_compact` (default off) and the
 `model_windows` example. `"context_tuning": true` is short for `{"enabled": true}`.
 
-## Task loop push and lease locks (T60 / T63)
+## Helper LLM (optional local model)
+
+A free model on an Ollama-compatible server (this machine or another one on the network) can take small background jobs whose
+result no agent step depends on. It is off by default and never needed: every call has a deadline and a fallback without the
+helper, only one request runs at a time per state folder, and hooks never call it (`session-master-kit/helper_llm.py`).
+
+**Search reranking.** With the helper on, `doc-search.py q` and `code-search.py q` fetch the best `rerank_top_n` keyword matches
+(BM25), let the helper order them and print the best `-k`. Two modes:
+
+- **embed** (`embed_model` set, recommended): the question and every candidate are embedded (`POST /api/embed`, older servers
+  `/api/embeddings`) and ordered by cosine similarity. Vectors are cached per model and text in `<state>/helper-embed.sqlite`, so a
+  repeated search needs one small request. `master.py helper index [--docs] [--code]` fills the cache for every indexed doc section
+  and code symbol; run it in the background after large doc changes (while it runs, searches use the keyword order).
+- **chat** (only `model` set): the candidates are sent as numbered passages (`POST /api/chat`, older servers `/api/generate`) and the
+  answer's numbers give the order. Slower; suited to fast hosts.
+
+The keyword order is printed unchanged when the helper is off, has no model, is busy with another request, cannot be reached within
+`connect_timeout`, fails, or needs longer than `search_timeout` for the whole rerank. An unreachable or failing server is skipped
+for `down_ttl` seconds (`<state>/helper-llm-down.json`), so a sleeping host costs one short connection attempt, not one per search.
+A one-line note on stderr says what happened (`reranked by helper ...` or `helper not used (...); keyword order`); stdout keeps
+its format. `--no-helper` forces the keyword order for one search, `--helper` reranks even with `"search": false`.
+
+**Commands.** `master.py helper status [--json]` prints the configuration, whether the server answers, whether the configured
+models are installed (`GET /api/tags`) and the median and last latency per operation. `master.py helper ask [--model M]
+[--timeout S] [--system TEXT] [--json] PROMPT` (or `-` to read the prompt from stdin) prints one answer; exit 3 when the helper is
+off, busy or fails. Timings and counts go to `<state>/helper-llm.jsonl`; prompts, queries and answers are never written.
+
+**Configuration** (`session-master-config.json`; all keys optional, values shown are the defaults):
+
+    "helper_llm": {"enabled": false, "host": null, "model": "", "embed_model": "",
+                   "timeout": 120, "search": true, "search_timeout": 8, "rerank_top_n": 12,
+                   "connect_timeout": 1.5, "down_ttl": 60, "options": {"temperature": 0},
+                   "keep_alive": null, "think": null, "ipv4_only": false}
+
+`host` defaults to the `ollama_host` setting (then `SESSION_MASTER_OLLAMA_HOST`, `OLLAMA_HOST`, `http://127.0.0.1:11434`).
+`options` is sent as Ollama's `options` object (e.g. `num_ctx`, `num_predict`); `keep_alive` and `think` are sent only when set.
+Host names (`NAME.local`) are resolved IPv4 first (`getaddrinfo` with `AF_INET`), then with `AF_UNSPEC` when the name has no IPv4
+address; the address is cached for the process and the original `Host` header is sent. macOS otherwise waits about 5 s per new
+connection for the IPv6 answer of an mDNS name. `"ipv4_only": true` skips the `AF_UNSPEC` fallback (a name without an IPv4 address
+is unreachable); the Ollama model checks of `providers.py` follow the same switch. Loopback, address literals and https URLs are
+used as given.
+`"helper_llm": true` is short for `{"enabled": true}`. Env `SESSION_MASTER_HELPER_LLM=0` (or `off`) switches the helper off for
+one process, `1` (or `on`) switches it on. Pick small models: an embedding model such as `nomic-embed-text` (~0.3 GB) for search;
+a 1-8B chat model for `helper ask`. Larger models work but often exceed `search_timeout` on small hosts. A server that keeps
+only one model loaded swaps models between chat and embedding requests; give such a host one job type.
+
+## Task loop push and lease locks
 
 ### Task loop push (plugin `task_progress.py`)
-The master stalls when its last task ends and nobody prompts it. Three pushes close the gap, all limited to the verified master session of this claim and all skipped when the session is paused, the provider's `task_loop_enabled` is false, or fresh local quota data cannot confirm capacity above the blocking threshold:
-- **Stop hook** (`on_stop` plugin callback, `master.py stop-hook`): when the master stops while tasks are pending or stalled, the stop is blocked once with "N pending tasks: start T<n> now" or "task T<n> stalled >5 min: check with sub-agent". The same text is not repeated within 120 s, and `stop_hook_active` prevents loops.
+The master stalls when its last task ends and nobody prompts it. The following pushes close the gap, all limited to the verified master session of this claim and all skipped when the session is paused, the provider's `task_loop_enabled` is false, or fresh local quota data cannot confirm capacity above the blocking threshold:
+- **Parallel start**: the running agents are counted from the registry (`procs.json`, kind `agent`, not done/ended/archived and without a final `STATUS:` line). Free slots = `task_loop.max_parallel` (default 6) minus running. The line names every runnable pending task up to the free slots, highest importance first ("N pending, R agents running, F free slots: start T1, T2 now IN PARALLEL ..."); tasks already linked to a running agent are skipped. With no free slot the line reads "all N slots busy; next: T.." and does not block the stop.
+- **Finished agent**: once per agent line, "agent JOB finished; T.. still open: review its report, t-done or start the follow-up", when the agent's status file ends with `STATUS: DONE|FAILED|PARTIAL` (or the registry has `final`) and a linked task is still open and idle.
+- **Stop hook** (`on_stop` plugin callback, `master.py stop-hook`): when the master stops while runnable tasks wait and a slot is free, or tasks stalled, or an agent finished, the stop is blocked with the lines above. The same text is not repeated within `task_loop.stop_gap_seconds` (30), and `stop_hook_active` prevents loops.
 - **UserPromptSubmit** (`on_prompt`): the same lines are added to the context of every prompt.
-- **Background loop**: `master.py task-loop start|stop|status`. It checks every 60 s and posts the lines to the master inbox (from `task-loop`, same text at most every 5 min). It starts automatically on `claim` / `handover-start` (the `master_claim` event) unless paused, disabled or unverified, and exits by itself when the master changes or dies. One loop only: a lease (`task-loop.lease`) plus `task-loop.pid.json`; a second `run` prints "already running". Set `SESSION_MASTER_NO_TASK_LOOP=1` to disable autostart.
+- **Settings** (config key `task_loop`; invalid or non-positive values fall back to the default): `max_parallel` 6, `stop_gap_seconds` 30, `inbox_gap_seconds` 120, `interval_seconds` 30, `stall_seconds` 300 (a task in an active state without update for this long is "stalled"), `require_quota` true (`false` lets a provider without a fresh local quota snapshot run unless its transcripts show an active rate limit; needed for Claude Code, which keeps no local quota percentage).
+- **Background loop**: `master.py task-loop start|stop|status`. It checks every `task_loop.interval_seconds` and posts the lines to the master inbox (from `task-loop`, same text at most every `task_loop.inbox_gap_seconds`). It starts automatically on `claim` / `handover-start` (the `master_claim` event) unless paused, disabled or unverified, and exits by itself when the master changes or dies. One loop only: a lease (`task-loop.lease`) plus `task-loop.pid.json`; a second `run` prints "already running". Set `SESSION_MASTER_NO_TASK_LOOP=1` to disable autostart.
 - **Switch**: `task-loop stop` pauses the session and terminates the loop; `task-loop start` clears the pause and starts it. A new claim starts unpaused. `task-loop-check` (one-shot, `--pause`/`--resume`) shares the same pause file.
 
 ### Lease locks, heartbeat and backoff (10.8.0)
@@ -486,18 +621,20 @@ The master stalls when its last task ends and nobody prompts it. Three pushes cl
 - Backoff: waiters sleep `min(cap, base*2^n)` with 50-100 % jitter (`_backoff`, base 0.02 s, cap 0.5 s), so 5-10 parallel agents do not retry in lockstep. The Windows `msvcrt` polling lock uses the same backoff (cap 0.25 s).
 - Tests: `tests/test-kit-lock-lease.py` (10 parallel processes, SIGKILL reclaim, live/hung/unknown holders, recheck under guard) and `tests/test-task-loop-check.py`.
 
-## Log-analysis improvements (T80)
+## Command output and handover improvements
 
 - **Compact errors**: an unknown command prints ONE line with `Did you mean: ...` (difflib over built-in and plugin commands); known commands with wrong arguments point to `master.py help CMD`. `--help` / `help CMD` still print the full text. New `t-show N` / `q-show N` print one task/question in full (open or done) plus its last 3 ledger events.
 - **Slimmer handover-start** (plugin `fast_handover.py`): git status as `N modified, M untracked` + 5 paths (`--git-full` for the old list), one inbox block (the `INBOX:` hint line is suppressed), the `NO STATUS LINE` nag at most once per file per 24 h (`.state/close-nag.json`).
 - **Inbox**: the master's own posts are not unread; repetitive posts from one sender (same text apart from `Tn`, 3 or more) fold into one summary line; `inbox --full` shows everything.
 - **`post`** defaults `--from` to the verified master name (still accepts `--from`; non-masters must give it).
 - **`brief JOB --repo PATH`**: the brief names PATH as the work repo, keeps status file, registry and hard rules in the coordination project (absolute paths) and skips the host project's pitfalls. `brief-check` flags only the skeleton's own placeholder tokens (an email in angle brackets is fine).
-- **Watchdog**: a RUNNING registered agent with no status file (or no new line) for `tooling.watchdog_minutes` (default 5) is announced ONCE per state in the master's prompt-hook context and in the task-loop push (`WATCHDOG: agent X ...`).
+- **Watchdog**: a RUNNING registered agent with no status file (or no new line) for `tooling.watchdog_minutes` (default 5) is announced ONCE per state in the master's prompt-hook context and in the task-loop push (`WATCHDOG: agent X ...`). A quiet status file is not announced while the agent shows live signs (a registered live process of the agent, a running command naming `tools/<job>/`, `agents/<job>` or the status file, a changed file under `tools/<job>/` or named in the status file within the window) until `tooling.watchdog_live_minutes` (default 60) have passed; an agent with no status file is always announced.
+- **Done reports reach the current master**: when an agent's status file ends with `STATUS: DONE|FAILED`, the first `proc-wait`, `status-all` or master prompt hook that sees it posts the report (the 6 report lines, else the last lines) to the inbox of the current master as sender `agent-report`, once per agent (registry marker `reported`). Nothing is posted when the agent's owner is the current master or when it was closed with `agent-done`.
 - **`close-status --auto [--dry]`** closes candidates whose task is done or whose last line starts a report label; a status file ending with the complete 6-line report (DONE..COST) counts as finished.
 - **CONTEXT CAP** nag only for Claude sessions (the hook example exists only for Claude Code).
 - **Stats**: `codex-auto-review` (approval reviewer) rows get kind `review` and are counted apart from sessions and agents.
-- **`installer.py --drift TARGET`** (also `smk --drift TARGET`): compact list of files that differ between this kit and an installed copy (plugins/, briefs/, .state/, session-master.json excluded); exit 0 = identical. `search-mcp.py` (MCP search_docs/search_code) is part of the kit.
+- **`installer.py --drift TARGET`** (also `smk --drift TARGET`): compact list of files that differ between this kit and an installed copy (plugins/, briefs/, .state/, session-master-config.json excluded); exit 0 = identical. `search-mcp.py` (MCP search_docs/search_code) is part of the kit.
+- **MCP search registration.** Add the server to the project's `.mcp.json` (`smk setup --mcp` merges it idempotently, keeps other servers, backs up the file): `{"mcpServers": {"session-master-search": {"command": "python3", "args": ["-I", "session-master-kit/search-mcp.py"]}}}`. The server runs the CLI with `SESSION_MASTER_SEARCH_VIA=mcp`; the metric row gets `"via": "mcp"` and the dashboard shows "Docs RAG (MCP)" / "Code RAG (MCP)" next to the CLI rows.
 - **Nudge TTL**: Antigravity pending nudges store `{ts, msg}`, expire after 2 h and are read-modify-written under a lock; old plain-string entries still work.
 
 ## 10.8.1: robustness fixes
@@ -523,9 +660,9 @@ MINOR, backward compatible:
 - **Interactive dashboard (`dashboard.py`).** Context Window shows the first event time (UTC for new records), elapsed span and active time. Codex sums recorded turns through completion, cancellation or the last observed event for an open turn. When turn boundaries are unavailable, the estimate sums gaps of up to five minutes. A dash indicates insufficient history. Open tasks support **`Start`** (`POST /api/t-start`: marks `in_progress` + triggers master inbox/nudge), **`Prioritize`** (`POST /api/t-prioritize`: bumps `low -> medium -> high -> critical`), **`Close`** (`POST /api/t-close`), and **`+ Add Task`** (`POST /api/t-add`). Open questions support inline **Answer** & **Close**. Every panel has a **`⚙`** settings popover (persisted in cookie `smk_panel_settings`), scrollable body; the two Token Usage charts have independent 24h/weekly/2-week/monthly selectors (upper defaults to 24h, lower to weekly). **General Settings** manages allowed session providers, model tiers, provider limits and free-text routing instructions, global delegation instructions, and quota thresholds (`POST /api/general-settings`, `POST /api/provider-quota`; surfaced to the master session via `main-context-hook.py` as `PROVIDER POLICY`, `PROVIDER ROUTING`, and `DELEGATION INSTRUCTIONS`).
 - **SQLite RAG metrics.** Docs and Code show successful searches, empty reads, result rows, yield and mean and p95 command latency. Index checks report unchanged files reused, files reindexed, deletions and the latest check and refresh. Metrics omit queries and result text. Reuse divides unchanged files by unchanged plus reindexed files across retained checks. Docs checks on reads and index runs. Code checks on index runs only. A refresh includes additions, changes or removals. Command time includes automatic checks and output.
 - **Monotonic fencing tokens & state archiver (`master.py fence`, `master.py archive-state`, `archiver.py`, `ledger.py`).** Rejects stale supplied fences. The ledger uses a platform lock, `fsync` and atomic replacement. The archiver moves old records while preserving `T<n>`/`Q<n>` watermarks and monthly stats rollups.
-- **Optional cross-provider master notes (examples/plugins/master_notes.py).** After copying the example to session-master-kit/plugins/master_notes.py, sub-agents use q-request to save a structured question request to shared plugin state and notify the master inbox. The master reviews with q-requests, then q-promote creates a real master-owned Q entry or q-dismiss records the reason. api.ask and q-add stay master-only.
+- **Optional cross-provider master notes (examples/plugins/master_notes.py).** After copying the example to session-master-kit/plugins/master_notes.py, sub-agents use q-request to save a structured question request to shared plugin state and notify the master inbox. The master reviews with q-requests, then q-promote creates a real master-owned Q entry or q-dismiss records the reason. api.ask and q-add stay master-only. The generated per-provider handover skills name `q-requests` and `improvements` only when `plugins/master_notes.py` is present at install time. A known example-plugin command (`improvements`, `q-request`, `q-requests`, `q-promote`, `q-dismiss`) used without its plugin prints `CMD: provided by plugin NAME, not installed` and exits 0.
 - **Append-only improvement ledger.** Record fixes with `improvements add --kind bug`, including evidence and the corresponding task ID. The verified master appends to `docs/master-improvement-ledger.jsonl`. Use **Comment** in the live dashboard or `improvements comment MI-0001 --text "…"` for timestamped instructions. When idle, run `improvements queue` and execute the resulting numbered tasks. Existing links and blocked notes are skipped. See [master notes](PLUGINS.md#14-master-notes-and-sub-agent-question-requests).
-- **Codex takeover finding.** If the host provides no stable session PID and process-table access is denied, handover-start cannot claim master. The plugin records verification status, refuses writes when an environment-reported session PID differs from the lock, and scopes a validated explicit PID into q-add/t-add only for the corresponding promotion/task call when parent-process detection differs. Do not substitute the short-lived CLI process PID; test process discovery in the actual host.
+- **Codex takeover limits.** If the host provides no stable session PID and process-table access is denied, handover-start cannot claim master. The plugin records verification status, refuses writes when an environment-reported session PID differs from the lock, and scopes a validated explicit PID into q-add/t-add only for the corresponding promotion/task call when parent-process detection differs. Do not substitute the short-lived CLI process PID; test process discovery in the actual host.
 
 
 ### Dashboard preferences and progress
@@ -556,7 +693,7 @@ With `examples/plugins/task_progress.py` installed, a percentage reported with `
 
 ## 10.5.0: token optimization, orchestration, dashboard
 MINOR, backward compatible:
-- **Duplicate-read guard (`reread-guard-hook.py`).** Opt-in `PostToolUse` hook (`reread_guard`: `{"enabled": true, "threshold": 3}`) that nudges agents toward `code-search.py` / `doc-search.py` after repeated unchanged reads of the same file.
+- **Duplicate-read guard (`reread-guard-hook.py`).** Opt-in `PostToolUse` hook (`reread_guard`: `{"enabled": true, "threshold": 3, "search_dir": "session-master-kit"}`; `search_dir` = folder named in the nudges for `code-search.py` / `doc-search.py`, default `session-master-kit`) that nudges agents toward `code-search.py` / `doc-search.py` after repeated unchanged reads of the same file.
 - **Per-provider context thresholds.** Optional `by_provider.{claude,gemini,gpt}` inside `main_context` and `context_cap`.
 - **Cross-provider mailbox & advisory file locks.** `master.py post --from A --to B "TEXT"` / `master.py inbox --for B`; `master.py lock-files JOB PATH...` / `unlock-files JOB` / `file-locks` (enforced by `master.py hook`, auto-released by `agent-done`). Optional `"antigravity_shell_default": "ask"` guards `run_command` without auto-allowing shell commands.
 - **Efficiency scorecard, USD & live dashboard.** `report` adds `efficiency: cache hit X%, re-reads N, est. spend $Y` and `--by provider` (configurable `pricing` table). `master.py dashboard [--port 8765] [--once] [--html FILE] [--json]` serves a zero-dependency live HTML/JSON tracker. `t-done N --auto-size` computes git diff size automatically.
@@ -567,7 +704,7 @@ MINOR, backward compatible: existing Claude Code state, hooks, transcripts, and 
 - **Hook protocols.** All kit hooks auto-detect Antigravity camelCase protojson (`.agents/hooks.json`), Gemini CLI (`.gemini/settings.json`), Codex/GPT (`.codex/hooks.json`), and Claude Code (`.claude/settings.json`). Provider examples ship in `session-master-kit/templates/` (`hooks.antigravity.example.json`, `hooks.gemini-cli.example.json`, `hooks.codex.example.json`, and `hooks.claude.example.json`).
 - **Codex tool hooks.** The two Codex examples match the same [native events](https://learn.chatgpt.com/docs/hooks). Shell checks match `Bash`. The patch handler checks each edited path and both sides of a move. Agent checks and registration read `spawn_agent` messages. Merge the example once in a trusted project and review changed commands with `/hooks`. Installing the kit leaves hook trust to the user.
 - **Transcript stats & context hooks.** `session-stats.py` (`--provider claude|gemini|gpt|all`), `main-context-hook.py`, `context-cap-hook.py`, and `master.py stop-hook` read Claude JSONL, Antigravity `transcript.jsonl`, Gemini CLI session JSON, and Codex/GPT JSONL transcripts.
-- **Model tiering.** Configure `model_tiers` in `session-master.json` to map `top` / `mid` / `light` / `deep` per provider (explicit model names pass through unchanged).
+- **Model tiering.** Configure `model_tiers` in `session-master-config.json` to map `top` / `mid` / `light` / `deep` per provider (explicit model names pass through unchanged).
 
 ## 10.1.0: plugin hooks, events, actions
 MINOR, backward compatible: nothing existing changes; projects without the new hook entries see no difference.
@@ -593,16 +730,16 @@ MAJOR: the default install location changed (the hook paths in `.claude/settings
     templates/            brief-template.md, handover-template.md, hard-rules.md, master-handoff.md, skill-template.md
     plugins/              the project's plugins (never shipped or replaced by the kit)
     briefs/               briefs written by `master.py brief` (default `tooling.briefs_dir`)
-    session-master.json   the project's config (optional)
+    session-master-config.json   the project's config (optional)
   ```
   The kit checkout has the same folder: `<kit>/session-master-kit/` is what gets installed.
 - **Install / upgrade.** `python3 -I <kit checkout>/session-master-kit/master.py install <project> [--dry-run]` copies the kit files
-  (changed ones replaced atomically, unchanged ones skipped) and never touches `plugins/`, `briefs/`, `session-master.json`. It names an
+  (changed ones replaced atomically, unchanged ones skipped) and never touches `plugins/`, `briefs/`, `session-master-config.json`. It names an
   older `tools/session-master/` install when there is one. Installing into the folder the command runs from is refused (exit 2).
 - **Project and config.** A script in `<project>/session-master-kit/` uses `<project>`, whatever the cwd or `$CLAUDE_PROJECT_DIR`, so tools
   that import `master.py` from other folders see the same project. Elsewhere (a kit checkout, a test copy): `$CLAUDE_PROJECT_DIR`, else
   the nearest folder with `.git`/`.claude`, else the cwd. `doc-search.py` and `code-search.py` keep following the cwd (worktrees share
-  the main checkout's index). Config: `<project>/.claude/session-master.json` is read first, `session-master-kit/session-master.json`
+  the main checkout's index). Config: `<project>/.claude/session-master-config.json` is read first, `session-master-kit/session-master-config.json`
   on top (that file wins per key).
 - **New config keys.**
   - `state_dir`: the state folder (`~` and paths relative to the project work; env `CLAUDE_MASTER_DIR` still wins). Read by
@@ -616,10 +753,10 @@ MAJOR: the default install location changed (the hook paths in `.claude/settings
     `HANDOVER TOO BIG`. Defaults now inside the kit folder: `tooling.template` = `session-master-kit/templates/brief-template.md`,
     `tooling.briefs_dir` = `session-master-kit/briefs`, handover template `session-master-kit/templates/handover-template.md`.
 - **Migrate.** Run the INSTALLED copy: `python3 -I session-master-kit/master.py migrate [--from DIR] [--update-settings] [--dry-run]`.
-  Default source `tools/session-master/`; `--from DIR` names a forked folder (e.g. `tools/master/`). Steps:
+  Default source `tools/session-master/`; `--from DIR` names a forked folder (e.g. `tools/custom-master/`). Steps:
   1. `DIR/plugins/*` move to `session-master-kit/plugins/`; `DIR/briefs/*` too when `tooling.briefs_dir` is unset or points there. A
      different file with the same name already in the kit folder is KEPT where it is and reported.
-  2. `.claude/session-master.json` and `DIR/session-master.json` are merged into `session-master-kit/session-master.json` (keys already
+  2. `.claude/session-master-config.json` and `DIR/session-master-config.json` are merged into `session-master-kit/session-master-config.json` (keys already
      there win); string values that point into DIR are rewritten to `session-master-kit/...`; the old files are removed.
   3. Every kit script in DIR (`*.py`, `*.sh` with a kit name) becomes a forwarder; kit data files (`VERSION`) in DIR are removed; all
      other files in DIR stay (project tools of a fork).
@@ -654,7 +791,7 @@ Upgrade from 9.9.x: copy `tools/session-master/` (both `VERSION` files); nothing
 - **Option labels.** Label EVERY option of a question, the default too: "(a) keep ... (b) ...". `q-add` warns (the question is still
   added) when option (b) or later is labelled but (a) is not. `q-add --supersedes N` adds the new question and moves Q N to Answered
   as "superseded by Q<new>" (a warning when Q N is not open).
-- **Context cap off on purpose.** `"context_cap_hook": "off"` in `session-master-kit/session-master.json` (default `"on"`) silences the
+- **Context cap off on purpose.** `"context_cap_hook": "off"` in `session-master-kit/session-master-config.json` (default `"on"`) silences the
   `CONTEXT CAP hook NOT installed` line of `claim` and makes `context-cap-hook.py` do nothing. `"context_cap": false` works the same.
 - **Files dropped outside the project folders** (e.g. screenshots on the desktop) make every Read ask for permission. Add the folder to
   `additionalDirectories` in `.claude/settings.json` (or `settings.local.json`), or add an allow rule such as
@@ -721,7 +858,7 @@ Upgrade from 9.9.x: copy `tools/session-master/` (both `VERSION` files); nothing
 
 ## 9.8.0: feedback ledger, usage errors, context cap off
 - **Feedback ledger.** Copy `session-master-kit/feedback-ledger.py`; add the second Stop hook entry from `examples/hooks/claude.settings.hooks.example.json`
-  (Windows: the `.windows.` file). Config key `feedback_ledger` in `session-master-kit/session-master.json`: `dir` (feedback JSON files, default
+  (Windows: the `.windows.` file). Config key `feedback_ledger` in `session-master-kit/session-master-config.json`: `dir` (feedback JSON files, default
   `.claude/feedback`), `glob`, `target_field` / `saved_field` (dotted JSON paths), `actionable_fields` (lists or numbers, any > 0 = OPEN),
   `question_fields` (only these > 0 = QUESTION), `verify` (command template with `{target}`, `{file}`, `{files}`; exit 0 = pass, optional
   stdout lines `FAIL <item file name> ...` fail single items; a string, or an object mapping target to template with `"*"` as fallback).
@@ -732,7 +869,7 @@ Upgrade from 9.9.x: copy `tools/session-master/` (both `VERSION` files); nothing
   without a job); it fails open on any error.
 - **Short usage errors.** `master.py` subcommands (`claim`, `post`, `proc-add`, `agent-add`, `agent-done`, `ack`, `q-asked`, `q-answer`,
   `t-status`, `t-done`, `brief`, `brief-check`, `archive`) print one usage line plus what is missing or wrong to stderr and exit 2.
-- **Context cap off on purpose.** `"context_cap": false` (or `{"enabled": false}`) in `session-master-kit/session-master.json` silences the
+- **Context cap off on purpose.** `"context_cap": false` (or `{"enabled": false}`) in `session-master-kit/session-master-config.json` silences the
   `CONTEXT CAP hook NOT installed` line of `claim`; `context-cap-hook.py` treats it as disabled.
 - **Haiku tier.** See "Model tiering" below and `session-master-kit/templates/brief-template.md`.
 - Upgrade from 9.7.x: copy `master.py`, `context-cap-hook.py`, `feedback-ledger.py`, `session-master-kit/templates/brief-template.md`, both `VERSION` files and the
@@ -779,7 +916,7 @@ Upgrade from 9.6.0: copy `master.py`, `todo-open.py`, `quotes-check.py`, `sessio
 
 ### Upgrade from 9.5.0
 Copy `tools/session-master/master.py`, `build-stale.py`, `context-cap-hook.py`, `main-context-hook.py` and both `VERSION` files. Optional
-keys above in `.claude/session-master.json` under `tooling`. Merge `examples/hooks/claude.settings.context-cap.example.json` if `claim` says the hook is missing,
+keys above in `.claude/session-master-config.json` under `tooling`. Merge `examples/hooks/claude.settings.context-cap.example.json` if `claim` says the hook is missing,
 and the `UserPromptSubmit` entry of `examples/hooks/claude.settings.hooks.example.json` (Windows: `.windows.`) for the main-session check.
 
 ## 9.3.0: no invisible agents
@@ -799,10 +936,10 @@ and the `UserPromptSubmit` entry of `examples/hooks/claude.settings.hooks.exampl
 
 ### Upgrade from 9.2.0
 Copy `tools/session-master/master.py` and both `VERSION` files. Optional: `tooling.max_load` / `tooling.max_heavy_agents` in
-`.claude/session-master.json`. Nothing else changes.
+`.claude/session-master-config.json`. Nothing else changes.
 
 ## 9.2.0: code search
-`python3 -I session-master-kit/code-search.py index` once per session (0.2 s when nothing changed), then use it BEFORE `grep -rn` over source or
+`python3 -I session-master-kit/code-search.py index` once to build the index; afterwards every query first runs a quiet incremental index when the last one is older than 15 s (`--no-index` skips it; an unbuilt db is not built automatically), then use it BEFORE `grep -rn` over source or
 Reading a class > 1k lines:
 
 | Question | Command |
@@ -815,22 +952,24 @@ Reading a class > 1k lines:
 | subclasses / interfaces? | `hier Foo` |
 | words in names/docs | `q "token ledger"` (lexical; identifier words work, paraphrases do not) |
 
-Configuration (all optional) in `session-master-kit/session-master.json`: `"code_search": {"roots": ["src", "services/*/src"], "exclude_regex": ["generated/"],
+Configuration (all optional) in `session-master-kit/session-master-config.json`: `"code_search": {"roots": ["src", "services/*/src"], "exclude_regex": ["generated/"],
 "skip_fts_owners": ["Strings"], "data_files": {"extensions": [".xml"], "ref_regex": "<plugin>\\s*([A-Z]\\w*)"}}`. Defaults scan the whole project for
 java py js jsx ts tsx kt cs go rs c cpp h hpp swift php rb scala and skip `.git`, `node_modules`, `build`, `dist`, `target`, `bin`, `vendor`, venvs.
+**Data entries** (opt-in): `"code_search": {"data_entries": {"extensions": [".xml", ".properties", ".json", ".json5", ".yaml"], "roots": ["data"], "skip_name_suffixes": ["-de"], "max_bytes": 2000000, "xml": {"files": {"catalog": "inventory"}, "elements": [{"tag": "item", "name_attr": "id", "ctype": "item", "ctype_attr": "kind"}]}}}` indexes data files as key/value entries (tables `dent`/`dfts`, separate from code symbols; keys documented in `data_index.py`): XML = one entry per file (named by the file stem, type from the root tag via `xml.files`) plus one per configured element; `.properties` = one entry per key; JSON/JSON5/YAML = scalars and top keys by dotted path. `q` and `def` search code and data (`--code` / `--data` restrict), `outline data/file.xml` lists a file's entries. Broken or oversized files are counted in the `index` summary. A change of `code-search.py` or `data_index.py` (meta `parser_sig`) re-parses every file on the next `index`.
+**Background index** (`index-watch.py start|stop|status|run [--every 10]`): re-indexes code and docs every 10 s at nice 19 with `SMK_SEARCH_NO_METRICS=1` (no `sqlite-metrics.jsonl` rows from the rounds); state `<state dir>/rag-index-watch.json`, errors `rag-index-watch.log`. The plugin `examples/plugins/rag_index.py` keeps it running (PLUGINS.md section 16). Queries index quietly when the last index is older than 15 s.
 Changing the configuration makes the next `index` rebuild. Put in the rules: "`code-search` before grep over source; grep only for text inside bodies or strings".
 Weak spots: `callers` is by name (receiver type not resolved); non-Java languages are scanned by keyword and indentation, not parsed.
 
 ## 9.1.0: fewer tokens
-Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers are from the project the kit grew out of (547 transcripts:
-29 sessions, 518 sub-agents; most input tokens are cache re-reads, so what matters is context size x number of requests).
-| Saving | What it is worth (measured) | Kit part |
+Aim: fewer tokens in complex multi-file projects that use sub-agents. Most input tokens are cache re-reads, so what matters is the
+context size multiplied by the number of requests.
+| Saving | Why it matters | Kit part |
 |---|---|---|
-| Stop long agents | agents past 200k context = 47 % of agents, 84 % of all agent input; worst ones 770k-970k context, 770 requests | context-cap hook, "one owner agent while < 150k" |
-| Short agent base context | the fixed start context was ~50k tokens per request = 22 % of all input (system prompt + CLAUDE.md + handover + memory index) | see "Short agent base context" below |
-| Section search instead of whole-doc reads | whole topic docs of 130-200 KB (35-50k tokens) were read again and again; 20 real lookups: whole-doc 500k tokens, own greps 26k, `doc-search q` 21k; needed rule in the top 3 for 18-19 of 20; fewer round trips (each re-reads the whole context) | `doc-search.py` |
-| Small tool outputs | Read and Bash results were ~95 % of the "cost weight"; one 8k-token file read at request 4 of 186 cost 1.5M re-read tokens; a start-up `cat` of three files (2.9k) was re-read 224 times | `stats` shows the biggest results; read by line range |
-| Right model | 94 % of the input ran on the top model, 2 % on the cheaper one | brief template, `stats summary` |
+| Stop long agents | agents with a very large context cause most of the agent input | context-cap hook, "one owner agent while < 150k" |
+| Short agent base context | the fixed start context (system prompt, CLAUDE.md, handover, memory index) is paid on every request | see "Short agent base context" below |
+| Section search instead of whole-doc reads | whole topic documents are read again and again; section search returns only the best matches and needs fewer round trips (each re-reads the whole context) | `doc-search.py` |
+| Small tool outputs | Read and Bash results dominate the cost weight; a result read early in a session is re-read on every later request | `stats` shows the biggest results; read by line range |
+| Right model | work that does not need the top model runs on a cheaper tier | brief template, `stats summary` |
 
 - **`master.py stats`** (`session-stats.py`): `stats` = record the newest session and its agents + 3 summary lines; `stats show [SESSION]`,
   `stats record [--all]`, `stats summary [--days N]` (tools by cost weight, biggest results, heaviest agents, base-context share),
@@ -838,12 +977,11 @@ Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers ar
   `MASTER_NO_STATS=1` = off). `agent-done AGENT` without `--tokens` reads them from the ledger (input + cache creation + output tokens;
   cache re-reads are not counted). Needs the transcripts under `~/.claude/projects/<project path>/` (`$CLAUDE_CONFIG_DIR`, or
   `$CLAUDE_TRANSCRIPTS_DIR` for the exact folder). Look at `stats summary` weekly and change the rules where the weight is.
-- **`doc-search.py`**: `index` (also automatic, 0.01 s when nothing changed), `q "question" [-k 3] [--cap 1500]`, `section FILE "Heading"`,
+- **`doc-search.py`**: `index` (build once; `q`/`section`/`toc` then refresh it quietly when the last index is older than 15 s, same root and globs, `--no-index` skips), `q "question" [-k 3] [--cap 1500]`, `section FILE "Heading"`,
   `toc FILE`, `stats`. Put in the rules: "`python3 -I session-master-kit/doc-search.py q "question"` BEFORE reading any doc > 20 KB; use
-  `section` for a known heading". Config: `doc_search.globs` / `doc_search.exclude` in `session-master-kit/session-master.json`. Weak spots: question
-  words that do not occur in the doc (retry with the identifier); one-line table rows come back whole. Embeddings or graph search did not
-  look worth it for this data (the waste is whole-doc reads and long histories, not finding code); revisit if recall on paraphrased questions
-  drops below ~80 % on a larger test.
+  `section` for a known heading". Config: `doc_search.globs` / `doc_search.exclude` in `session-master-kit/session-master-config.json`. Weak spots: question
+  words that do not occur in the doc (retry with the identifier); one-line table rows come back whole. Paraphrased questions can be
+  reranked with the optional helper LLM ("Helper LLM").
 - **Context-cap hook (opt-in).** Merge `examples/hooks/claude.settings.context-cap.example.json` (Windows: the `.windows.` file) into `.claude/settings.json`. It runs
   after every tool call; for a SUB-AGENT whose last request context (input + cache read + cache creation) is above the cap it adds a message:
   at the cap "finish the step, write the status file, `STATUS: DONE` or `STATUS: PARTIAL <left>`, report", at 1.5 x the cap "STOP NOW", each
@@ -860,8 +998,8 @@ Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers ar
   (< ~5k tokens): rules every agent needs, a map, pointers. Move what only the master uses (memory index, handover text, kit administration:
   master lock, inbox, question and task files, token ledger) into a file agents are not told to read and the project's start skill loads for
   the master only (e.g. `docs/master-handoff.md`), and put "master only: do not read" in the pointer. Hard rules live in one short file
-  every brief names. Details in topic docs reached through `doc-search`, not by `@`-includes. A 50k base x 700 requests = 35M tokens; every 10k
-  removed from the base saves ~7M in that project.
+  every brief names. Details in topic docs reached through `doc-search`, not by `@`-includes. The base is paid on every request, so a 50k base
+  over 700 requests costs 35M input tokens and every 10k removed saves 7M.
 - **Brief template** now has: "`doc-search q` before Read of docs > 20 KB" and "context < 150k tokens: if you get there, write the status
   file with what is left and finish".
 
@@ -922,7 +1060,7 @@ Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers ar
 - **Edit-tool pitfall** in the brief template and in the default `tooling.pitfalls`: source edits through the Edit tool, scripted
   rewrites only for byte-safe data files.
 - **Privacy pitfall worth adding to your hard rules:** on the user's own devices (phones, consoles, VMs) grep for the one thing needed,
-  never dump user files (a `strings` of a config file once printed the user's whole game library).
+  never dump user files (for example, do not print a whole configuration file).
 
 ### Upgrade from 6.0.0
 1. Replace `tools/session-master/master.py` and `tools/session-master/build-stale.py` with the 7.0.0 files (state files in the state dir stay
@@ -962,8 +1100,8 @@ and the new example files. Nothing is required: state files, config and hooks st
   stub). Hook commands run in the shell Claude Code uses on Windows: `$CLAUDE_PROJECT_DIR` works in Git Bash; for PowerShell write
   `$env:CLAUDE_PROJECT_DIR`, for cmd `%CLAUDE_PROJECT_DIR%`. Use `python` or `py -3` (there is often no `python3`). Keep-awake starts a Python
   child that holds `ES_SYSTEM_REQUIRED|ES_DISPLAY_REQUIRED` for the period; `os.kill(pid, SIGTERM)` ends it (TerminateProcess).
-  Tested for real on Windows 11 (ARM VM, Python 3.12.8): `python tests\test-kit-windows.py KIT_FOLDER --real` and `python tests\test-kit-features.py KIT_FOLDER` = ALL PASS.
-  (9.0.0 fix found there: a state folder that does not exist yet made `caffeine` fail; JSON writes now create it.)
+  Real-host check on Windows 11 (ARM VM, Python 3.12.8): `python tests\test-kit-windows.py KIT_FOLDER --real` and `python tests\test-kit-features.py KIT_FOLDER` report ALL PASS.
+  JSON writes create a missing state folder.
 - A process is "the same one" when PID and start-time token match (PIDs get reused); the token format differs per OS.
 - Rules are followed by the models; the hook enforces only protected files (by Edit/Write path or a write-looking Bash command mentioning
   them) and master-only commands. An unusual write command can slip through.

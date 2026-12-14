@@ -144,7 +144,7 @@ class EndpointTests(unittest.TestCase):
 		os.makedirs(os.path.join(cls.P, "docs", "agent-status"))
 		with open(os.path.join(cls.P, "docs", "hard-rules.md"), "w") as f:
 			f.write("rules\n")
-		shutil.copytree(KIT, os.path.join(cls.P, "session-master-kit"), ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "briefs", "plugins", ".state", "session-master.json"))
+		shutil.copytree(KIT, os.path.join(cls.P, "session-master-kit"), ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "briefs", "plugins", ".state", "session-master-config.json"))
 		state = os.path.join(cls.T, "state")
 		os.makedirs(state)
 		env = dict(os.environ, CLAUDE_PROJECT_DIR=cls.P, SESSION_MASTER_PROJECT_DIR=cls.P, CLAUDE_MASTER_DIR=state, CLAUDE_RAG_DIR=state,

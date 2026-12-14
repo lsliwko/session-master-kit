@@ -13,6 +13,7 @@ import sys
 
 
 def newest(root, exts, skip):
+	"""Return ((newest mtime, its path), file count, [(mtime, path) of every file]) for the source files under ROOT with the given extensions."""
 	best = (0.0, None)
 	count = 0
 	newer = []
@@ -34,6 +35,7 @@ def newest(root, exts, skip):
 
 
 def main():
+	"""Parse the arguments and print OK / STALE / WAIT for the build output; exit 1 when the build is stale."""
 	a = sys.argv[1:]
 	srcs, out, exts, stamp, skip, lst = [], None, (".java",), ".build-stamp", {".git", "node_modules", "bin", "build", "target", "__pycache__"}, 3
 	agents = True

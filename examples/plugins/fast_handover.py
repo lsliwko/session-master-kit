@@ -15,11 +15,13 @@ BYTES_PER_GIB = 1024 ** 3
 
 
 def register(api):
+	"""Register the `handover-start` command."""
 	kit_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 	project_root = getattr(api, "project_root", None) or os.path.dirname(kit_dir)
 
 	def _main_mod():
 		# Running inside master.py as __main__ (or imported module)
+		"""Return the module that runs master.py."""
 		m = sys.modules.get("__main__")
 		if m and hasattr(m, "claim"):
 			return m
@@ -29,6 +31,7 @@ def register(api):
 		return None
 
 	def _spawn_async_stats():
+		"""Start the statistics refresh in a detached process."""
 		stats_py = os.path.join(kit_dir, "session-stats.py")
 		if not os.path.isfile(stats_py):
 			return
@@ -45,6 +48,7 @@ def register(api):
 			pass
 
 	def cmd_handover_start(args):
+		"""Print the slim handover start (optionally after refreshing the statistics with --with-stats)."""
 		with_stats = "--with-stats" in args
 		clean = [a for a in args if a not in ("--with-stats", "--git-full")]
 		if not clean or clean[0] in ("-h", "--help"):

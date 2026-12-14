@@ -1,5 +1,6 @@
-# master_hooks.py: part of master.py, run inside its namespace by master._include("master_hooks") (hook, agent-hook, stop-hook). Code moved verbatim.
+"""Hook entry points of master.py (PreToolUse, agent and stop hooks); run inside its namespace by master._include."""
 def hook():
+	"""PreToolUse hook: read the payload from stdin and print a deny decision when the master lock, a file lock or a plugin blocks the call; fails open."""
 	try:
 		raw = json.load(sys.stdin)
 	except Exception:
@@ -24,6 +25,7 @@ def hook():
 
 
 def _hook_builtin_reason(data):
+	"""Reason why the built-in rules block this tool call (protected files, file locks, master-only commands), else None."""
 	tool = data.get("tool_name", "")
 	inp = data.get("tool_input", {}) or {}
 	reason = None
@@ -44,7 +46,7 @@ def _hook_builtin_reason(data):
 			reason = f"{path} is written only by the master session"
 	elif tool == "Bash":
 		cmd = inp.get("command", "")
-		if any(p in cmd for p in PROTECTED_FILES) and WRITE_HINT.search(cmd):
+		if writes_protected(cmd):
 			reason = msg("blocked_protected", file=next(p for p in PROTECTED_FILES if p in cmd))
 		elif MAIN_CACHE_TOOLS and MAIN_CACHE_TOOLS.search(cmd) and not (PRIVATE_MARKER and PRIVATE_MARKER in cmd):
 			custom = "blocked_master_only" in (CONFIG.get("messages") or {})
@@ -112,10 +114,10 @@ def agent_hook():
 		P.emit_post_tool_noop(proto)
 		return
 	inp = data.get("tool_input") or {}
-	if inp.get("subagent_type") in AGENT_HOOK_EXEMPT:
+	if str(inp.get("subagent_type")) in AGENT_HOOK_EXEMPT:
 		P.emit_post_tool_noop(proto)
 		return
-	prompt = inp.get("prompt") or ""
+	prompt = inp.get("prompt") if isinstance(inp.get("prompt"), str) else ""
 	r_named, r_any = _status_res()
 	m = r_named.search(prompt) or r_any.search(prompt)
 	if not m:
@@ -143,29 +145,6 @@ def agent_hook():
 Q_REF = re.compile(r"\bQ\d+\b")
 
 
-def _last_assistant_text(path, nbytes=262144):
-	"""Text of the last assistant message with text in a Claude Code transcript (.jsonl); reads only the file's tail."""
-	with open(path, "rb") as f:
-		f.seek(0, 2)
-		size = f.tell()
-		f.seek(max(0, size - nbytes))
-		lines = f.read().decode("utf-8", "replace").splitlines()
-	for line in reversed(lines):
-		try:
-			e = json.loads(line)
-		except Exception:
-			continue
-		if e.get("type") != "assistant":
-			continue
-		content = (e.get("message") or {}).get("content")
-		if isinstance(content, str):
-			return content
-		texts = [c.get("text", "") for c in content or [] if isinstance(c, dict) and c.get("type") == "text"]
-		if any(t.strip() for t in texts):
-			return "\n".join(texts)
-	return ""
-
-
 def asks_unnumbered_question(text):
 	"""True when the text has a question line (outside code blocks / quotes) and no Q<n> anywhere."""
 	if not text or Q_REF.search(text):
@@ -189,17 +168,49 @@ def stop_hook():
 	proto, data = P.normalize_hook_payload(raw)
 	if isinstance(data, dict):
 		plugin_hook_event("stop", data)	# 10.1.0: observe-only plugin event, before the built-in reminder
+	if not data.get("stop_hook_active"):
+		reasons = guard_reasons(data)	# 10.10.0: block the end of the turn once until the handover is rewritten
+		if reasons:
+			P.emit_stop_reminder(proto, _submod("precompact_guard").critical_text(reasons, "stop"), block=True)
+			return
 	if data.get("stop_hook_active"):
-		P.emit_stop_reminder(proto, None)
+		# A stop right after a blocked stop: block again only for plugin lines that were not part of the previous block (new
+		# inbox posts, new work); repeats end the chain, so the stop can never loop.
+		P.emit_stop_reminder(proto, _stop_chain_text(data, active=True), block=True)
 		return
 	path = data.get("transcript_path")
 	if not path or not os.path.exists(os.path.expanduser(path)):
-		P.emit_stop_reminder(proto, None)
+		# no readable transcript (provider without transcript_path): the question check is skipped, the plugin text still blocks
+		P.emit_stop_reminder(proto, _stop_chain_text(data, active=False), block=True)
 		return
 	if asks_unnumbered_question(P.last_assistant_text(os.path.expanduser(path))):
 		P.emit_stop_reminder(proto, msg("stop_hook"))
 	else:
-		P.emit_stop_reminder(proto, _stop_nudge_text(data), block=True)
+		P.emit_stop_reminder(proto, _stop_chain_text(data, active=False), block=True)
+
+
+def _stop_chain_text(data, active):
+	"""Plugin stop text for one stop of a stop chain (fails open). The lines that block are stored in STATE/stop-chain.json: a
+	normal stop starts a new chain with its lines; a stop with stop_hook_active keeps only the lines the chain has not shown yet
+	(None when there are none) and adds them to the chain."""
+	text = _stop_nudge_text(data)
+	lines = [l for l in (text or "").splitlines() if l.strip()]
+	path = os.path.join(STATE, "stop-chain.json")
+	shown = []
+	if active:
+		try:
+			with open(path, encoding="utf-8") as f:
+				saved = json.load(f)
+			shown = [l for l in saved.get("lines") or [] if isinstance(l, str)] if isinstance(saved, dict) else []
+		except (OSError, ValueError, AttributeError):
+			shown = []
+		lines = [l for l in lines if l not in shown]
+	try:
+		P.write_atomic(path, json.dumps({"lines": shown + lines, "ts": time.time()}), fsync=False)
+	except Exception:
+		if active:
+			return None	# the chain cannot be recorded: do not risk an endless block
+	return "\n".join(lines) or None
 
 
 def _stop_nudge_text(data):

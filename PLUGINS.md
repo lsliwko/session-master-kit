@@ -21,7 +21,7 @@ All commands below run from the project root as `python3 -I session-master-kit/m
    mkdir -p session-master-kit/plugins
    cp <kit>/examples/plugins/deploy_gate.py session-master-kit/plugins/
    ```
-2. Enable and configure it in `session-master-kit/session-master.json` (all keys optional; without `"enabled"` every plugin in the folder loads):
+2. Enable and configure it in `session-master-kit/session-master-config.json` (all keys optional; without `"enabled"` every plugin in the folder loads):
    ```json
    "plugins": {"enabled": ["deploy_gate"], "deploy_gate": {"folders": ["dist"]}}
    ```
@@ -53,7 +53,7 @@ Hook checks (`hook_check`) work through the existing `master.py hook` PreToolUse
       deploy_gate.py
       my_feature.py
       _helpers.py                   # names starting with "_" are not loaded as plugins
-    session-master.json             # "plugins": {...}
+    session-master-config.json             # "plugins": {...}
 ~/.cache/claude-master/<project folder name>/     # state dir (env CLAUDE_MASTER_DIR overrides)
   plugins/<plugin>/                 # per-plugin state: api.state_path(NAME) files and plugin.log (api.log)
 <kit>/examples/plugins/             # example plugins, not loaded until copied
@@ -61,7 +61,7 @@ Hook checks (`hook_check`) work through the existing `master.py hook` PreToolUse
   fast_handover.py, host_telemetry.py, provider_quota_plugin.py
 ```
 
-Config keys in `session-master-kit/session-master.json`, object `"plugins"`:
+Config keys in `session-master-kit/session-master-config.json`, object `"plugins"`:
 
 | Key | Meaning |
 |---|---|
@@ -239,7 +239,7 @@ The plugin API version is `api.version` (currently `10.2.0`; a plugin that uses 
 
 ## 5. Worked examples
 
-These three examples from `examples/plugins/` cover the main hooks. Read the files; the key parts follow.
+These examples from `examples/plugins/` cover the main hooks. Read the files; the key parts follow.
 
 ### 5.1 deploy_gate: hook_check + command + claim/status line + pitfall
 
@@ -313,6 +313,19 @@ def register(api):
 ```
 
 Points: `dict(payload)` copies the read-only mapping before JSON encoding; unknown event names from the config are filtered out before `api.on` (an unknown name would fail the plugin); `on_claim` stores a mark file with `api.state_path` to count events since the previous claim.
+
+### 5.4 task_progress: the task loop (`on_prompt`, `on_stop`, `task-loop run`)
+
+`examples/plugins/task_progress.py` pushes the master when runnable work waits. Every prompt, every blocked stop and every background-loop cycle builds the same lines from the task ledger, the progress database and the agent registry (`procs.json`): the running agents reduce the free slots (`max_parallel` minus running), and the line names all runnable pending tasks up to the free slots to start in parallel. With no free slot the line says `all N slots busy; next: T..` and does not block the stop. A finished agent (status file ends with `STATUS: DONE|FAILED|PARTIAL`) whose linked task is still open and idle is reported once. An open task (not done, paused or pre-release) with at least one linked agent (registry `tasks`, the progress writer `t-est --by`, or the job name in the ledger status or note) and no running or orphaned linked agent gets `task loop: T<n>: all agents done (...) -> close it: t-done N / t-prerelease N, or start the next step` in every prompt and, once per stop gap, in the stop hook; the background loop posts it with the usual repeat backoff. It is never reported as stalled, and `t-est N --state blocked|review` silences it for a task kept open on purpose. Unread master-inbox posts (the master's own excluded) add one line, `inbox: N unread post(s) #a-#b from ...`, to every prompt and to the stop text, so posts from the background loop, the watchdog or the dashboard reach the master without a manual `master.py inbox`. Settings (config section `task_loop`, defaults in brackets; invalid or non-positive values fall back):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `max_parallel` | 6 | agent slots; free slots = this minus running agents |
+| `stop_gap_seconds` | 30 | the same Stop-hook text is not repeated within this time (`stop_hook_active` still ends the chain) |
+| `inbox_gap_seconds` | 120 | the same background-loop inbox post is not repeated within this time |
+| `interval_seconds` | 30 | background-loop cycle |
+| `stall_seconds` | 300 | an active task without update for this long is reported as stalled |
+| `require_quota` | true | the loop pushes only with a fresh local quota snapshot (provider cache file, or `provider-quotas.json` under 300 s old) above `block_below_pct`. `false`: a provider without a snapshot (Claude Code keeps no local quota percentage) runs unless its local transcripts show an active rate limit; a fresh snapshot still decides |
 
 ## 6. Testing a plugin
 
@@ -419,7 +432,7 @@ Notes for the move:
 | a plugin allow skips a prompt you wanted | `allow` decisions print `permissionDecision: "allow"`; narrow the match or return None |
 | a hook check never fires | the PreToolUse matcher in `settings.json` does not include that tool (default: `Edit|Write|MultiEdit|Bash`), or the `master.py hook` entry is missing |
 | module not found inside a plugin | `python3 -I` does not put the plugin folder on `sys.path`; add it before the import |
-| config change has no effect | check the JSON syntax of `session-master-kit/session-master.json` and that the section name equals the plugin name |
+| config change has no effect | check the JSON syntax of `session-master-kit/session-master-config.json` and that the section name equals the plugin name |
 
 First debugging steps: `master.py plugins` (state and registrations per plugin), `MASTER_NO_PLUGINS=1 master.py <command>` (does the problem go away?), the plugin's `plugin.log` in `<state dir>/plugins/<plugin>/`.
 
@@ -549,18 +562,22 @@ def register(api):
 
 ## 14. Master notes and sub-agent question requests
 
-The optional example plugin examples/plugins/master_notes.py adds a cross-provider workflow without changing the protected question/task ledger or master.py. Copy it to session-master-kit/plugins/master_notes.py, then run python3 -I session-master-kit/master.py plugins --check.
+The optional example plugin `examples/plugins/master_notes.py` adds a cross-provider workflow without changing the protected question/task ledger or `master.py`. Copy it to `session-master-kit/plugins/master_notes.py`, then run `python3 -I session-master-kit/master.py plugins --check`.
 
-- A sub-agent submits master.py q-request --title T --text QUESTION --provider P --from JOB [--model M] [--option X ...] [--default a]. The request is recorded in shared plugin state and posted to the master inbox. The agent does not call master-only q-add.
-- The master reviews master.py q-requests, then promotes with master.py q-promote QREQ-ID or records a dismissal reason with master.py q-dismiss QREQ-ID --reason TEXT. Promotion creates the actual numbered question through api.ask; the request remains linked to the resulting Q number. Promotion and dismissal require a verified master. Explicit labels alone cannot authorize a write.
-- master.py improvements add|list|next|show|comment|start|done|block|reopen|task|queue maintains an append-only project ledger at docs/master-improvement-ledger.jsonl. Add records include provider, readable provider label, master session, model, fence token, identity-verification state, kind, priority, detailed context, evidence, and recommendation. Lifecycle events preserve the original note and record the acting master identity.
+- A sub-agent submits `master.py q-request --title T --text QUESTION --provider P --from JOB [--model M] [--option X ...] [--default a]`. The request is recorded in shared plugin state and posted to the master inbox. The agent does not call the master-only `q-add`.
+- The master reviews requests with `master.py q-requests`, then promotes one with `master.py q-promote QREQ-ID` or records a dismissal reason with `master.py q-dismiss QREQ-ID --reason TEXT`. Promotion creates the numbered question through `api.ask`; the request stays linked to the resulting Q number. Promotion and dismissal require a verified master; explicit labels alone cannot authorize a write.
+- `master.py improvements add|list|next|show|comment|start|done|block|reopen|task|queue` maintains an append-only ledger at `docs/master-improvement-ledger.jsonl`. Add records include provider, readable provider label, master session, model, fence token, identity-verification state, kind, priority, detailed context, evidence and recommendation. Lifecycle events preserve the original note and record the acting master identity.
 
-Only the verified master writes improvement events. Sub-agents can still submit question requests. The live dashboard shows creation times and a **Comment** button on each active note. Comments append a timestamped instruction without changing status. The equivalent command is `master.py improvements comment MI-0001 --text "Check the Windows build"`.
+Only the verified master writes improvement events; sub-agents can still submit question requests. The live dashboard shows creation times and a **Comment** button on each active note. A comment appends a timestamped instruction without changing the status. The equivalent command is `master.py improvements comment MI-0001 --text "Check the Windows build"`.
 
-Record fixes as bug notes with evidence and the linked task. Group related defects when useful. When the master is idle, run `master.py improvements queue` to create numbered tasks for actionable unlinked notes, oldest first. Each task includes details, recommendations and existing comments. Repeating the command skips linked notes. Blocked notes wait until reopened. Use `master.py t-list` to pick up and execute the resulting tasks and record the outcome. The queue never executes comment text as a shell command.
+Record fixes as bug notes with evidence and the linked task; related defects can be grouped. When the master is idle, `master.py improvements queue` creates numbered tasks for actionable unlinked notes, oldest first. Each task includes details, recommendations and existing comments. Repeating the command skips linked notes; blocked notes wait until reopened. Pick up the resulting tasks with `master.py t-list` and record the outcome. The queue never executes comment text as a shell command.
 
 ## 15. Host telemetry
 
 Copy `examples/plugins/host_telemetry.py` into `session-master-kit/plugins/` and run `python3 -I session-master-kit/master.py plugins --check`. Use `master.py host-telemetry record` for a manual sample or `master.py host-telemetry --json --limit 20` for a timeline. Claims record the fence. Start, resume, end and post-tool observations depend on host hooks. Silence cannot establish a crash or authorize takeover.
 
 The plugin hashes exposed identities. It stores no prompts, code or process arguments. On each write it trims the project SQLite history to 30 days and 1,000 events. Post-tool events are limited to one per minute per identity. On POSIX, opt in with `SESSION_MASTER_HEALTH_SAMPLES=1` for numeric CPU and resident memory samples when the host supplies a process ID.
+
+## 16. Search index keeper
+
+Copy `examples/plugins/rag_index.py` into `session-master-kit/plugins/` and enable it in the configuration: `"plugins": {"rag_index": {"enabled": true, "every": 10}}`. The plugin runs `index-watch.py start --every N` on `claim`, at session start and on every prompt (a no-op while the watcher runs; errors are swallowed) so the code and docs search indexes are refreshed in the background every N seconds. It adds no context text. Stop for good: `"enabled": false`, then `python3 -I session-master-kit/index-watch.py stop`. Status: `index-watch.py status`.

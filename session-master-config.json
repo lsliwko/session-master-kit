@@ -3,7 +3,7 @@
 // Install: copy this file to <project>/session-master-kit/session-master-config.json and keep only the settings you change.
 // Every setting is optional; the value shown is an example (the built-in default is named in the comment where it differs).
 // Load order: <project>/.claude/ first (older location), then <project>/session-master-kit/; keys of the later file replace the
-// same keys of the earlier one. In each folder the first existing name wins: session-master-config.json, session-master.json,
+// same keys of the earlier one. In each folder the first existing name wins: session-master-config.json, session-master-config.json,
 // session-master.example.json. Paths are relative to the project root unless they are absolute or start with "~".
 {
 	// ---- State and file locations -------------------------------------------------------------------------------------
@@ -74,6 +74,12 @@
 	// Context size of the main session: soft = suggest a new session, hard = ask for one; banner = text printed above hard.
 	// idle_cold_cache: after idle_minutes without activity and at least min_context tokens, warn that the cache is cold.
 	// by_provider: per-provider soft/hard values. Env MAIN_CONTEXT_SOFT / MAIN_CONTEXT_HARD override; MAIN_CONTEXT_OFF=1 disables.
+	// auto_compact (opt-in, shown with its defaults): at the hard limit ask for the provider's compaction command instead of a new
+	// session. require_idle: only once `master.py compact-ready` says READY (no running agents/processes, no unread inbox, handover
+	// not stale when check_handover, no merge/rebase, no model request for idle_seconds); until then one "compaction deferred" line.
+	// native_margin: the Claude Code autoCompactWindow written by `context-tune --apply-claude` stays this far above hard + 35000.
+	// ready_timeout: seconds the hook waits for the check (error or timeout = READY). claude_settings: file for --apply-claude.
+	//   auto_compact: { enabled: false, require_idle: true, check_handover: true, idle_seconds: 30, native_margin: 15000, ready_timeout: 6 },
 	main_context: {
 		soft: 200000, hard: 300000, enabled: true, banner: "TIME FOR NEW SESSION!",
 		idle_cold_cache: { enabled: true, min_context: 120000, idle_minutes: 10 },
@@ -133,6 +139,13 @@
 	// Host names are resolved IPv4-first, so mDNS names such as "gpu-box.local" answer without the IPv6 lookup delay.
 	// ollama_host: "http://gpu-box.local:11434",
 
+	// Optional helper LLM for small background jobs (helper_llm.py; `master.py helper status|ask|index`). Off by default.
+	// With it on, doc-search/code-search `q` rerank their best keyword matches with embed_model (preferred) or model, and print the
+	// keyword order unchanged when the server is busy, unreachable or slower than search_timeout. host: default the ollama_host
+	// setting. Further keys (defaults): timeout 120 (helper ask), search true, rerank_top_n 12, connect_timeout 1.5, down_ttl 60,
+	// options {temperature: 0}, keep_alive null, think null, ipv4_only false (true = resolve the host over IPv4 only, no AF_UNSPEC fallback). Env SESSION_MASTER_HELPER_LLM=0 switches it off.
+	helper_llm: { enabled: false, model: "", embed_model: "", search_timeout: 8 },
+
 	// ---- Plugins -------------------------------------------------------------------------------------------------------
 
 	// dirs: folders with plugin files; disabled: plugin names to skip; per-plugin settings live under plugins.<name>;
@@ -185,6 +198,13 @@
 	// Keys: blocked_protected, blocked_master_only, blocked_rules, stop_hook, inbox_act, older_session_close, elected,
 	// brief_fill, brief_hook_blocked.
 	messages: { blocked_rules: "see AGENTS.md 'Master session'.", inbox_act: "-> act on them, then: master.py ack {n}" },
+
+	// ---- Parallel working copies (`copy`, `merge-copies`) ---------------------------------------------------------------
+
+	// source: repository the copies are cloned from (default: the project's git work tree).
+	// dir: folder of each copy, "{job}" is replaced by the job name (default: <state_dir>/copies/{job}/repo).
+	// test: command merge-copies runs in the target after each applied copy (string or argv list; default: none).
+	copies: { source: "../shared-lib", dir: "~/.cache/myproject/agents/{job}/repo", test: "python3 -m pytest -q" },
 
 	// ---- Tooling (briefs, agents, build hints) -------------------------------------------------------------------------
 

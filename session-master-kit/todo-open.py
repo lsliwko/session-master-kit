@@ -4,10 +4,10 @@ The file is never edited. An item starts at a line beginning with "- " (or a "##
 belongs to it. AUDIT block = a line starting with "  AUDIT" plus the following lines indented by 2+ spaces. An item is DONE when its
 LAST AUDIT block starts with "AUDIT <date>: done" or "closed" (case-insensitive); done items become titles in one line "done: ...".
 Usage: python3 -I session-master-kit/todo-open.py [--file TODO.md] [--all]
-  file name: --file, else config "todo_file" (session-master-kit/session-master.json or .claude/session-master.json), else TODO.md
+  file name: --file, else config "todo_file" (session-master-kit/session-master-config.json or .claude/session-master-config.json), else TODO.md
   (relative to the project root; 10.0.0: project = the folder above session-master-kit/)
   --all = print the whole file unchanged."""
-import json, os, re, sys
+import os, re, sys
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 root = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
@@ -26,10 +26,20 @@ def _load_kit_config(project, kit_dir):
 	finally:
 		sys.dont_write_bytecode = prev
 
-name = _load_kit_config(root, KIT_DIR).get("todo_file", "TODO.md")
+_cfg_todo = _load_kit_config(root, KIT_DIR).get("todo_file")
+name = _cfg_todo or "TODO.md"
+_explicit = bool(_cfg_todo)
 if "--file" in sys.argv:
 	name = sys.argv[sys.argv.index("--file") + 1]
+	_explicit = True
 path = name if os.path.isabs(name) else os.path.join(root, name)
+if not os.path.isfile(path):
+	# the default TODO.md is optional: a project without one has no open items; an explicitly named file must exist
+	if _explicit:
+		print("todo-open: TODO file not found: %s" % path, file=sys.stderr)
+		sys.exit(2)
+	print("no TODO.md (0 open items)")
+	sys.exit(0)
 lines = open(path, encoding="utf-8", errors="replace").read().split("\n")
 if "--all" in sys.argv:
 	print("\n".join(lines))
@@ -47,6 +57,7 @@ out, done = [], []
 
 
 def flush_done():
+	"""Emit the collected done items as one `done:` line."""
 	if done:
 		out.append("done: " + " | ".join(done))
 		done.clear()

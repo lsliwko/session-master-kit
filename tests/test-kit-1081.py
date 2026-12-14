@@ -65,7 +65,7 @@ class Project(unittest.TestCase):
 		self.proj = os.path.join(self.tmp, "proj")
 		os.makedirs(os.path.join(self.proj, "docs", "agent-status"))
 		shutil.copytree(KIT, os.path.join(self.proj, "session-master-kit"),
-		                ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "plugins", "briefs", ".state", "session-master.json"))
+		                ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "plugins", "briefs", ".state", "session-master-config.json"))
 		self.state = os.path.join(self.tmp, "state")
 		os.makedirs(self.state)
 		home = os.path.join(self.tmp, "home")

@@ -1,4 +1,4 @@
-# master_state.py: part of master.py, run inside its namespace by master._include("master_state") (registry/procs, agents, status-all, inbox/post/ack, file locks, live lock). Code moved verbatim.
+"""Process/agent registry, inbox, file locks and master election of master.py; run inside its namespace by master._include."""
 PROCS = os.path.join(STATE, "procs.json")
 
 
@@ -66,6 +66,7 @@ def proc_alive(e):
 
 
 def proc_add(owner, pid, what, log=None, status=None, detached=None):
+	"""Register a running process (PID) with its owner, description, log and status file in the registry."""
 	if not alive(pid):
 		sys.exit(f"pid {pid} is not running")
 	os.makedirs(os.path.dirname(PROCS), exist_ok=True)
@@ -84,7 +85,7 @@ def proc_add(owner, pid, what, log=None, status=None, detached=None):
 
 def _same_agent(e, name, status, agent_id=None):
 	"""Registry entry that is this agent: same name, same agent id, or (not done) same status file. Keeps agent-add idempotent when the
-	Agent-tool hook registered it first (2026-12-03)."""
+	Agent-tool hook registered it first."""
 	if e.get("kind") != "agent":
 		return False
 	if e.get("agent") == name or (agent_id and e.get("agent_id") == agent_id) or (e.get("agent_id") and e.get("agent_id") == name):
@@ -93,6 +94,7 @@ def _same_agent(e, name, status, agent_id=None):
 
 
 def _norm_status(p):
+	"""Absolute normalised path of a status file (relative paths are taken from the project)."""
 	if not p:
 		return None
 	return os.path.normpath(p if os.path.isabs(p) else os.path.join(REPO, p))
@@ -101,6 +103,8 @@ def _norm_status(p):
 def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False, tasks=None):
 	"""tasks (10.2.0): task numbers the agent works on; kept from an earlier entry of the same agent when not given."""
 	me = me or session_pid()
+	if me is None and not quiet:
+		print("agent-add: the owning session process could not be detected; the agent stays RUNNING until its status file ends with STATUS", file=sys.stderr)
 	os.makedirs(os.path.dirname(PROCS), exist_ok=True)
 	with open(GUARD, "a+") as g:
 		lock_ex(g)
@@ -130,7 +134,7 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 	plugin_event("agent_add", **payload)
 
 
-LEDGER = os.path.join(os.path.dirname(PROCS), "token-ledger.jsonl")	# one line per finished agent (user 2026-12-02: token ledger)
+LEDGER = os.path.join(os.path.dirname(PROCS), "token-ledger.jsonl")	# one line per finished agent
 
 
 VERSION_FALLBACK = "10.0.0"
@@ -166,6 +170,7 @@ def run_stats(args, quiet=False):
 
 
 def _agent_done_unlock_files(name):
+	"""Release the file locks of a finished agent (best effort)."""
 	try:
 		unlock_files(name, quiet=True)
 	except Exception:
@@ -196,14 +201,17 @@ def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None
 		if t0 is not None:
 			seconds = max(int(time.time() - t0), 0)
 	from_stats = False
+	stats_key = None
 	if tokens is None:	# 9.1.0: no --tokens -> take them from the session-stats ledger (best effort)
 		try:
 			ids = [e.get("agent_id") for e in read_procs() if e.get("kind") == "agent" and name in (e.get("agent"), e.get("agent_id")) and e.get("agent_id")]
 			run_stats(["record"], quiet=True)
-			for key in ids + [name]:
+			job = re.match(r"t\d+", name.lower())	# stats rows are named by task ("agent:T136 ..."), the job by "t136-..."
+			for key in ids + [name] + ([job.group(0)] if job else []):
 				out = run_stats(["agent-tokens", str(key)], quiet=True).split()
 				if len(out) >= 1 and out[0].isdigit():
 					tokens, model, from_stats = int(out[0]), model or (out[1] if len(out) > 1 else None), True
+					stats_key = key
 					break
 		except Exception:
 			pass
@@ -216,6 +224,10 @@ def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None
 			row["seconds"] = seconds	# 10.2.0
 		if model_id and model_id != model:
 			row["model_id"] = model_id	# 10.2.0
+		if from_stats and stats_key:
+			row["from_stats"] = True	# the dashboard counts the matching session-stats row once
+			row["agent_id"] = stats_key
+			row["transcript"] = "agent-%s" % stats_key
 		os.makedirs(os.path.dirname(LEDGER), exist_ok=True)
 		with open(LEDGER, "a") as f:
 			f.write(json.dumps(row) + "\n")
@@ -264,14 +276,17 @@ def agent_state(e):
 	"""RUNNING (owner session alive, not done), DONE, or ORPHANED (owner session gone before done)."""
 	if e.get("done") or status_final(e.get("status")):
 		return "DONE"
+	if e.get("pid") is None:	# registered without a session pid (unsupported host): only the status file can end it
+		return "RUNNING"
 	return "RUNNING" if proc_alive(e) else "ORPHANED"
 
 
-# ---- status-file driven state (2026-12-03 master kit: finished agents were left RUNNING/QUIET) ----
+# ---- status-file driven state (a finished agent is detected from its status file) ----
 STATUS_FINAL = re.compile(r"^STATUS: (DONE|FAILED|PARTIAL)\b.*$")
 
 
 def status_abspath(p):
+	"""Absolute path of a status file, or None."""
 	if not p:
 		return None
 	return p if os.path.isabs(p) else os.path.join(REPO, p)
@@ -327,7 +342,89 @@ def sync_status_done():
 					e["final"] = fin
 					newly.append(e)
 		write_procs(procs)
+	try:
+		forward_done_reports()	# the current master gets the report once, also when the owner session is no longer master
+	except Exception:
+		pass
 	return newly
+
+
+def done_report_text(e, n=6):
+	"""The agent's final report from its status file: its 6 report lines (DONE .. COST, the last complete block) when present, else the
+	last N non-empty lines; each line cut to 300 characters."""
+	lines = [l.strip() for l in _status_lines(e.get("status"), 65536) if l.strip()]
+	while lines and lines[-1].startswith("TOKENS:"):
+		lines.pop()
+	labels = ("DONE", "CHECKS", "JUDGEMENT CALLS", "RULES", "QUESTIONS", "COST")
+	rep = [l for l in lines if re.match(r"^\W*(%s)\W*:" % "|".join(labels), l, re.I)]
+	tail = rep[-len(labels):] if len(rep) >= len(labels) else lines[-n:]
+	return "\n".join(l[:300] for l in tail)
+
+
+def forward_done_reports(hours=6):
+	"""Post the final report of each agent whose status file ends with `STATUS: DONE|FAILED` (changed within HOURS) to the inbox of the
+	CURRENT master, once per agent (registry marker `reported`). Nothing is posted when the agent's owner is the current master (it
+	sees the report through proc-wait/status-all itself) or when no live named master exists; the marker is set in those cases too.
+	Return the number of posts."""
+	now = time.time()
+	cand = []
+	for e in read_procs():
+		if e.get("kind") != "agent" or e.get("archived") or e.get("reported") or not status_final(e.get("status")):
+			continue
+		if e.get("done") and e.get("done_by") != "status file":
+			continue	# closed by agent-done: the owner has handled the report
+		sp = status_abspath(e.get("status"))
+		try:
+			if now - os.path.getmtime(sp) > hours * 3600:
+				continue
+		except Exception:
+			continue
+		cand.append(e)
+	if not cand:
+		return 0
+	claimed = []
+	with open(GUARD, "a+") as g:
+		lock_ex(g)
+		procs = read_procs()
+		for e in procs:
+			if any(e.get("agent") == c.get("agent") and e.get("status") == c.get("status") for c in cand) and not e.get("reported"):
+				e["reported"] = time.strftime("%Y-%m-%d %H:%M:%S")
+				claimed.append(dict(e))
+		if claimed:
+			write_procs(procs)
+	lock = read_lock()
+	master = (lock or {}).get("name")
+	if not lock or owner_state(lock) != "alive" or not master:
+		return 0
+	import io
+	posted = 0
+	failed = []
+	for e in claimed:
+		if e.get("owner") == master:
+			continue
+		text = "AGENT %s %s (owner %s): %s\n%s" % (e.get("agent"), (status_final(e.get("status")) or "DONE").replace("STATUS: ", ""),
+		                                           e.get("owner"), e.get("status"), done_report_text(e))
+		saved, sys.stdout = sys.stdout, io.StringIO()
+		err = None
+		try:
+			post("agent-report", text)
+			posted += 1
+		except BaseException as ex:
+			err = ex
+		finally:
+			sys.stdout = saved
+		if err is not None:
+			print("forward_done_reports: %r" % err, file=sys.stderr)
+			failed.append(e)
+	if failed:	# a failed post keeps the report unforwarded: clear its marker so the next call retries
+		with open(GUARD, "a+") as g:
+			lock_ex(g)
+			procs = read_procs()
+			for e in procs:
+				if any(e.get("agent") == f.get("agent") and e.get("status") == f.get("status") for f in failed):
+					e.pop("reported", None)
+			write_procs(procs)
+	return posted
 
 
 def _skip_dirs():
@@ -379,6 +476,7 @@ def recent_files(e, n=3):
 
 
 def _ago(t):
+	"""Age of a timestamp as `N min` or `N h`."""
 	m = int((time.time() - t) / 60)
 	return f"{m} min" if m < 120 else f"{m // 60} h"
 
@@ -406,14 +504,19 @@ def adopt(master):
 
 
 def tail(path, n=2):
+	"""Last N lines of a file (each cut to 140 characters); reads only the last 16 KB, so huge logs are cheap."""
 	try:
-		with open(path, errors="replace") as f:
-			return [l.rstrip()[:140] for l in f.readlines()[-n:]]
+		with open(path, "rb") as f:
+			f.seek(0, 2)
+			f.seek(max(0, f.tell() - 16384))
+			lines = f.read().decode("utf-8", "replace").splitlines()
+		return [l.rstrip()[:140] for l in lines[-n:]]
 	except Exception:
 		return []
 
 
 def procs_list(show_all=False):
+	"""Print the registered processes and agents (state, owner, status file, copy folder, recent files); show_all adds finished ones."""
 	for e in sync_status_done():
 		print(f"agent {e['agent']} DONE (status file): {e.get('final')} -> master.py agent-done {e['agent']} --tokens N --model M --kind K (ledger)")
 	procs = read_procs()
@@ -438,6 +541,9 @@ def procs_list(show_all=False):
 			print(f"agent {e['agent']} {st} owner {e['owner']} (session pid {e['pid']}){mt}: {e['what']}{hint}")
 			if e.get("status"):
 				print(f"    status file: {e['status']}")
+			cp = _submod("copies").copy_path(e["agent"]) if os.path.isfile(os.path.join(STATE, "copies.json")) else None	# 10.10.0
+			if cp:
+				print(f"    copy: {cp}")
 			if st == "RUNNING":
 				rf = recent_files(e)
 				if rf:
@@ -607,8 +713,8 @@ def archive(names=(), before=None):
 	print(f"archived {len(done)} agent(s): {', '.join(done) or '-'}" + (f"; not found/already archived: {', '.join(missing)}" if missing else ""))
 
 
-# ---- handover age (2026-12-03: handover rewrite was forgotten after big changes) ----
-HANDOVER = PROTECTED_FILES[0] if PROTECTED_FILES else "docs/handover.md"
+# ---- handover age (warns when the handover file is stale after big changes) ----
+HANDOVER = CONFIG.get("handover_file") or next((f for f in PROTECTED_FILES if "handover" in os.path.basename(f).lower()), "docs/handover.md")
 STALE_FILES, STALE_HOURS = 25, 3
 
 
@@ -652,6 +758,7 @@ def handover_age():
 
 
 def handover_stale_line(always=False):
+	"""Print the HANDOVER STALE (or, with ALWAYS, ok) line from handover_age()."""
 	try:
 		a = handover_age()
 	except Exception:
@@ -717,7 +824,7 @@ def start_load():
 	for skill_root in (".claude", ".agents", ".gemini", ".codex"):
 		for f in sorted(glob.glob(os.path.join(REPO, skill_root, "skills", "*", "SKILL.md"))):
 			_start_imports(f, seen, paths)
-	mem = cfg.get("memory_index") or os.path.join(os.path.expanduser("~"), ".claude", "projects", REPO.replace(os.sep, "-").replace(":", "-"), "memory", "MEMORY.md")
+	mem = cfg.get("memory_index") or os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects", re.sub(r"[^A-Za-z0-9]", "-", REPO), "memory", "MEMORY.md")
 	_start_imports(os.path.expanduser(mem), seen, paths)
 	per = int(cfg.get("token_chars", 4))
 	total = 0
@@ -733,6 +840,7 @@ def start_load():
 
 
 def start_load_line():
+	"""Print one line with the estimated start load in tokens (best effort)."""
 	try:
 		cfg = CONFIG.get("start_load", {})
 		saved = sys.stdout
@@ -752,6 +860,7 @@ def proc_wait(pids):
 	9.9.0: start it with Bash run_in_background and timeout 7200000 (the harness stops a background command at its default 30 min limit).
 	A SIGTERM (e.g. that limit) prints a re-arm hint and exits 143."""
 	def _stopped(signum, frame):
+		"""SIGTERM handler: print the re-arm hint and exit with 143."""
 		print("proc-wait stopped by a signal while work may still be running: re-arm: start proc-wait again "
 		      "(Bash run_in_background, timeout 7200000)")
 		sys.stdout.flush()
@@ -815,7 +924,7 @@ def read_inbox():
 	one-time warning, so post numbers and the cursor stay aligned and inbox/claim/archive-state keep working."""
 	posts = []
 	try:
-		with _open_retry(INBOX) as f:
+		with _open_retry(INBOX, encoding="utf-8", errors="replace") as f:
 			for i, l in enumerate(f, 1):
 				if not l.strip():
 					continue
@@ -859,6 +968,7 @@ def read_file_locks(prune=True):
 		live = {k: v for k, v in locks.items() if not v.get("pid") or alive(v.get("pid"))}
 		if len(live) != len(locks):
 			def _prune():
+				"""Drop the dead entries from the file-lock registry (runs under the lease)."""
 				cur = read_file_locks(prune=False)
 				write_file_locks({k: v for k, v in cur.items() if k in live or v != locks.get(k)})
 			_with_file_locks_lease(_prune)
@@ -904,6 +1014,7 @@ def _lock_files_locked(owner, paths, session_id=None):
 
 
 def _unlock_files_locked(owner, paths=None, quiet=False):
+	"""Remove the file locks of OWNER (all, or the given PATHS); runs under the file-lock lease."""
 	locks = read_file_locks(prune=True)
 	if not locks:
 		if not quiet:
@@ -936,14 +1047,17 @@ def _with_file_locks_lease(fn, *a, **k):
 
 
 def lock_files(owner, paths, session_id=None):
+	"""Claim the file locks for PATHS on behalf of OWNER."""
 	return _with_file_locks_lease(_lock_files_locked, owner, paths, session_id)
 
 
 def unlock_files(owner, paths=None, quiet=False):
+	"""Release the file locks of OWNER (all, or the given PATHS)."""
 	return _with_file_locks_lease(_unlock_files_locked, owner, paths, quiet)
 
 
 def file_locks_list():
+	"""Print the active file locks."""
 	locks = read_file_locks(prune=True)
 	if not locks:
 		print("no active file locks")
@@ -953,6 +1067,9 @@ def file_locks_list():
 
 
 def post(sender, text, to=None):
+	"""Append a post from SENDER (optionally addressed TO a session) to the inbox and print the follow-up hint; return its number.
+
+	The hint names the master to message, or says the poster is the master (nothing to forward)."""
 	os.makedirs(os.path.dirname(INBOX), exist_ok=True)
 	entry = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "from": sender, "pid": session_pid(), "text": text}
 	ft = current_fence_token()
@@ -962,12 +1079,24 @@ def post(sender, text, to=None):
 		entry["to"] = to
 	with open(GUARD, "a+") as g:
 		lock_ex(g)
+		lead = ""
+		try:
+			with open(INBOX, "rb") as rf:	# a cut last line (writer killed mid-append) must not swallow this post
+				rf.seek(0, 2)
+				if rf.tell():
+					rf.seek(-1, 2)
+					lead = "" if rf.read(1) == b"\n" else "\n"
+		except OSError:
+			pass
 		with open(INBOX, "a") as f:
-			f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+			f.write(lead + json.dumps(entry, ensure_ascii=False) + "\n")
 		n = sum(1 for _ in open(INBOX))
 	lock = live_lock()
 	target = to or (lock_label(lock) if lock else "NONE")
-	print(f"posted #{n}" + (f" (to {to})" if to else "") + f"; now message the same text to: {target}")
+	if not to and lock and lock.get("pid") and lock.get("pid") == entry["pid"]:	# the poster IS the master: nobody to forward to
+		print(f"posted #{n}; you are the master: the post waits in the inbox for older or other sessions (`master.py inbox`)")
+	else:
+		print(f"posted #{n}" + (f" (to {to})" if to else "") + f"; now message the same text to: {target}")
 	plugin_event("inbox_post", n=n, sender=sender, text=text, master=(lock or {}).get("name"), inbox_path=INBOX)	# 10.1.0
 	return n
 
@@ -1003,6 +1132,7 @@ def inbox_collapse(unread, full=False, lock=None):
 
 
 def inbox(recipient=None, full=False):
+	"""Print the unread inbox posts (optionally only those for RECIPIENT; FULL shows whole texts)."""
 	posts, cur = read_inbox()
 	unread = list(enumerate(posts[cur:], cur + 1))
 	if recipient:
@@ -1033,6 +1163,7 @@ def ack(n):
 
 
 def status():
+	"""Print who the master is, its state and the older live sessions."""
 	lock = read_lock()
 	if not lock:
 		print("no master lock")
@@ -1059,6 +1190,7 @@ def rel_repo_path(path):
 
 
 def _under(path, root):
+	"""True when PATH is ROOT or inside it (case/separator normalised)."""
 	a, b = os.path.normcase(os.path.normpath(path)), os.path.normcase(os.path.normpath(root))
 	return a == b or a.startswith(b.rstrip("/\\") + os.sep) or a.startswith(b.rstrip("/\\") + "/")
 
@@ -1076,11 +1208,12 @@ def repo_sessions():
 
 
 def live_lock(locked=False):
-	"""The live master lock; with no live master, ELECT the youngest repo session (user 2026-12-01) and record it."""
+	"""The live master lock; with no live master, ELECT the youngest repo session and record it."""
 	lock = read_lock()
 	if lock and owner_state(lock) != "dead":
 		return lock
 	def _elect():
+		"""Elect the youngest repo session as master when the lock is missing or dead; returns the lock (runs under the guard)."""
 		lk = read_lock()
 		if lk and owner_state(lk) != "dead":
 			return lk
@@ -1094,7 +1227,7 @@ def live_lock(locked=False):
 		dead = [{"name": lk.get("name"), "pid": lk.get("pid"), "since": lk.get("since")}] if lk and lk.get("pid") else []
 		fence = _next_fence_token(lk)
 		lk = {"name": None, "pid": pid, "lstart": start, "fence_token": fence, "since": time.strftime("%Y-%m-%d %H:%M:%S"), "elected": True,
-		      "previous": [p for p in (lk or {}).get("previous", []) if alive(p.get("pid")) and p.get("pid") != pid],
+		      "previous": [p for p in (lk or {}).get("previous", []) if owner_state(p) in ("alive", "unknown") and p.get("pid") != pid],
 		      "dead": dead}
 		write_lock(lk)
 		return lk
@@ -1107,6 +1240,7 @@ def live_lock(locked=False):
 
 
 def lock_label(lock):
+	"""Display name of the lock owner (an unnamed elected session is labelled by pid)."""
 	return lock.get("name") or f"UNNAMED pid {lock['pid']} (elected youngest session; it must run `claim NAME`)"
 
 
