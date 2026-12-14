@@ -8,7 +8,7 @@ Features:
 - Inspect progress bars & ETAs in CLI or JSON:
     python3 -I session-master-kit/master.py t-progress [--all] [--json] [--history N]
 - Auto-hooks: t_add (initializes idle row + parses inline [est: ...]), t_done (marks done 100%),
-  agent_add (auto-starts idle linked tasks -> in_progress), brief_pitfalls (instructs sub-agents on t-est).
+  agent_add (auto-starts idle linked tasks -> in_progress), agent_done / lazy reconcile (agent finished -> its in_progress task back to idle), brief_pitfalls (instructs sub-agents on t-est).
 """
 
 import importlib.util
@@ -483,6 +483,53 @@ def upsert_task_progress(
 	return compute_view(_get_row(conn, tid), now=now)
 
 
+def _status_final_line(project_dir, path):
+	"""The `STATUS: DONE|FAILED|PARTIAL` line when it is the last non-empty line of an agent status file, else None."""
+	if not path:
+		return None
+	p = path if os.path.isabs(path) else os.path.join(project_dir, path)
+	try:
+		with open(p, "rb") as f:
+			f.seek(0, 2)
+			f.seek(max(0, f.tell() - 16384))
+			lines = [l.strip() for l in f.read().decode("utf-8", "replace").splitlines() if l.strip()]
+	except Exception:
+		return None
+	return lines[-1] if lines and re.match(r"^STATUS: (DONE|FAILED|PARTIAL)\b", lines[-1]) else None
+
+
+def reconcile_owners(conn, procs_path, project_dir, titles=None, now=None):
+	"""T83: an in_progress task whose owner (updated_by) is a registered agent that is no longer running, with no other running linked
+	agent, goes back to idle ("AGENT finished (STATUS ...); task still open"). Never touches done tasks or master/user-set rows."""
+	rows = [r for r in _all_rows(conn) if r.get("state") == "in_progress"]
+	if not rows:
+		return []
+	try:
+		with open(procs_path) as f:
+			agents = [e for e in json.load(f) if e.get("kind") == "agent"]
+	except Exception:
+		return []
+	def final(e):
+		return e.get("final") or _status_final_line(project_dir, e.get("status"))
+	def running(e):
+		return not (e.get("done") or e.get("ended") or e.get("archived") or final(e))
+	changed = []
+	for r in rows:
+		tid, owner = r["task_id"], str(r.get("updated_by") or "")
+		meta = (titles or {}).get(tid)
+		if meta is not None and not meta["open"]:
+			continue
+		own = [e for e in agents if owner and owner in (e.get("agent"), e.get("agent_id"))]
+		if not own or any(running(e) for e in own):
+			continue
+		if any(running(e) and tid in (e.get("tasks") or []) for e in agents):
+			continue
+		fin = next((final(e) for e in reversed(own) if final(e)), None) or "STATUS: DONE (agent-done)"
+		upsert_task_progress(conn, tid, state="idle", actor=owner, note=f"{owner} finished ({fin}); task still open", now=now)
+		changed.append(tid)
+	return changed
+
+
 def _pop_opt(args, flag, default=None):
 	if flag in args:
 		i = args.index(flag)
@@ -679,6 +726,10 @@ def register(api):
 	def _db():
 		conn = api.sqlite("task_progress.db")
 		_init_db(conn)
+		try:	# T83: lazily revert tasks still "in_progress" for an agent that has finished
+			reconcile_owners(conn, os.path.join(api.state_dir, "procs.json"), project_dir)
+		except Exception:
+			pass
 		return conn
 
 	def cmd_loop_check(args):
@@ -1275,6 +1326,9 @@ def register(api):
 					note=f"started by {agent}",
 				)
 
+	def on_agent_done(payload):
+		_db()	# T83: reconcile (registry already marks the agent done before this event)
+
 	def status_summary():
 		conn = _db()
 		titles = _load_ledger_titles(project_dir)
@@ -1338,5 +1392,6 @@ def register(api):
 	api.on("t_done", on_t_done)
 	api.on("ledger_event", on_ledger_event)
 	api.on("agent_add", on_agent_add)
+	api.on("agent_done", on_agent_done)
 	api.on_status(status_summary)
 	api.brief_pitfalls(brief_pitfall)
