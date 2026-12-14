@@ -185,6 +185,7 @@ python3 -I session-master-kit/master.py report --weekly --by task
 | `archive AGENT...` / `archive --orphaned-before YYYY-MM-DD` (7.0.0) | master | hide old/orphaned agents from procs/status-all/proc-wait/claim; kept with an `archived` stamp, `procs --all` shows them; `job` also matches `job-YYYYMMDD` |
 | `handover-age` (7.0.0) | master | minutes since the handover (first `protected_files` entry) changed + tracked/untracked files changed after it (`git status`, read-only); `claim`/`procs` print `HANDOVER STALE` when > 25 files or > 3 h |
 | `agent-hook` / `stop-hook` (7.0.0) | settings.json | PostToolUse on `Agent`: auto `agent-add`; Stop: reminder when the last message asks an unnumbered question. Both fail open |
+| `q-show N`, `t-show N` (T80) | any | one question/task in full + last 3 events |
 | `q-history N`, `t-history N`, `q-reopen N`, `t-reopen N`, `ledger-stats`, `ledger-import` (9.9.0) | master | ledger commands, see "9.9.0" |
 | `t-add --title T [--source S] "TASK"` (8.0.0) | master | new numbered task `T<n>` in the tasks file (`tooling.tasks_file`, default `docs/open-tasks.md`; env `MASTER_TASKS_FILE`) |
 | `t-list [--all] [--full]` / `t-status N "doing: ..."` / `t-done N "RESULT" [--date D]` (8.0.0) | master | open tasks with status; update status; close (moves to `## Done` with the result) |
@@ -373,6 +374,20 @@ The master stalls when its last task ends and nobody prompts it. Three pushes cl
 - Failure modes: SIGKILLed or crashed holder -> reclaimed ttl seconds after its last heartbeat (task loop: up to 30 s before a restarted loop can take over); hung holder -> kept until a human terminates it; unknown owner -> kept, retry with host process access.
 - Backoff: waiters sleep `min(cap, base*2^n)` with 50-100 % jitter (`_backoff`, base 0.02 s, cap 0.5 s), so 5-10 parallel agents do not retry in lockstep. The Windows `msvcrt` polling lock uses the same backoff (cap 0.25 s).
 - Tests: `tests/test-kit-lock-lease.py` (10 parallel processes, SIGKILL reclaim, live/hung/unknown holders, recheck under guard) and `tests/test-task-loop-check.py`.
+
+## Log-analysis improvements (T80)
+
+- **Compact errors**: an unknown command prints ONE line with `Did you mean: ...` (difflib over built-in and plugin commands); known commands with wrong arguments point to `master.py help CMD`. `--help` / `help CMD` still print the full text. New `t-show N` / `q-show N` print one task/question in full (open or done) plus its last 3 ledger events.
+- **Slimmer handover-start** (plugin `fast_handover.py`): git status as `N modified, M untracked` + 5 paths (`--git-full` for the old list), one inbox block (the `INBOX:` hint line is suppressed), the `NO STATUS LINE` nag at most once per file per 24 h (`.state/close-nag.json`).
+- **Inbox**: the master's own posts are not unread; repetitive posts from one sender (same text apart from `Tn`, 3 or more) fold into one summary line; `inbox --full` shows everything.
+- **`post`** defaults `--from` to the verified master name (still accepts `--from`; non-masters must give it).
+- **`brief JOB --repo PATH`**: the brief names PATH as the work repo, keeps status file, registry and hard rules in the coordination project (absolute paths) and skips the host project's pitfalls. `brief-check` flags only the skeleton's own placeholder tokens (an email in angle brackets is fine).
+- **Watchdog**: a RUNNING registered agent with no status file (or no new line) for `tooling.watchdog_minutes` (default 5) is announced ONCE per state in the master's prompt-hook context and in the task-loop push (`WATCHDOG: agent X ...`).
+- **`close-status --auto [--dry]`** closes candidates whose task is done or whose last line starts a report label; a status file ending with the complete 6-line report (DONE..COST) counts as finished.
+- **CONTEXT CAP** nag only for Claude sessions (the hook example exists only for Claude Code).
+- **Stats**: `codex-auto-review` (approval reviewer) rows get kind `review` and are counted apart from sessions and agents.
+- **`installer.py --drift TARGET`** (also `smk --drift TARGET`): compact list of files that differ between this kit and an installed copy (plugins/, briefs/, .state/, session-master.json excluded); exit 0 = identical. `search-mcp.py` (MCP search_docs/search_code) is part of the kit.
+- **Nudge TTL**: Antigravity pending nudges store `{ts, msg}`, expire after 2 h and are read-modify-written under a lock; old plain-string entries still work.
 
 ## 10.7.0 — 11 providers, quota checks, dashboard, fencing, archiver & master notes
 MINOR, backward compatible:

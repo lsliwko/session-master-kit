@@ -46,7 +46,7 @@ def register(api):
 
 	def cmd_handover_start(args):
 		with_stats = "--with-stats" in args
-		clean = [a for a in args if a != "--with-stats"]
+		clean = [a for a in args if a not in ("--with-stats", "--git-full")]
 		if not clean or clean[0] in ("-h", "--help"):
 			print("usage: master.py handover-start <session-name> [--with-stats]")
 			return 0
@@ -67,11 +67,13 @@ def register(api):
 
 		# 2. Claim master (skip blocking sync stats unless --with-stats; refresh async instead)
 		prev_no_stats = os.environ.get("MASTER_NO_STATS")
+		os.environ["MASTER_NO_INBOX_HINT"] = "1"	# T80: the inbox block below is the only inbox output
 		if not with_stats:
 			os.environ["MASTER_NO_STATS"] = "1"
 		try:
 			M.claim(name)
 		finally:
+			os.environ.pop("MASTER_NO_INBOX_HINT", None)
 			if not with_stats:
 				if prev_no_stats is None:
 					os.environ.pop("MASTER_NO_STATS", None)
@@ -129,11 +131,16 @@ def register(api):
 			lines = (p.stdout or "").splitlines()
 			if not lines:
 				print("(clean working tree)")
-			else:
+			elif "--git-full" in args or len(lines) <= 8:
 				for ln in lines[:30]:
 					print(ln)
 				if len(lines) > 30:
 					print(f"... ({len(lines) - 30} more)")
+			else:	# T80: counted summary instead of a 30-line list
+				mod = sum(1 for ln in lines if not ln.startswith("??"))
+				print(f"{mod} modified, {len(lines) - mod} untracked (top 5 below; --git-full for all)")
+				for ln in lines[:5]:
+					print(ln)
 		except Exception as ex:
 			print(f"(git status error: {ex})")
 		return 0
