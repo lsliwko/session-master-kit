@@ -839,13 +839,16 @@ def pop_antigravity_nudges(state_dir, session_id):
 		return []
 
 
-def emit_stop_reminder(protocol, text):
+def emit_stop_reminder(protocol, text, block=False):
 	if not text:
 		if protocol == "antigravity":
 			print("{}")
 		return 0
 	if protocol == "antigravity":
 		print(json.dumps({"decision": "continue", "reason": text}))
+		return 0
+	if block:
+		print(json.dumps({"decision": "block", "reason": text, "systemMessage": text}))
 		return 0
 	print(json.dumps({"systemMessage": text}))
 	return 0

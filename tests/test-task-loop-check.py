@@ -168,5 +168,110 @@ class LoopCheck(unittest.TestCase):
 			self.assertIn("master changed", self.check(1))
 
 
+class LoopPush(unittest.TestCase):
+	"""T60: push texts, Stop/prompt hooks, task-loop start|stop|status|run, autostart on claim, quota skip, no duplicate loops."""
+	def setUp(self):
+		LoopCheck.setUp(self)
+		self.api = Mock(project_dir=str(self.root), state_dir=str(self.root), state_path=lambda n: str(self.root / n))
+		tp.register(self.api)
+		self.cmds = {c.args[0]: c.args[1] for c in self.api.command.call_args_list}
+		self.hooks = {c.args[0]: c.args[1] for c in self.api.on.call_args_list}
+		self.prompt = self.api.on_prompt.call_args.args[0]
+		self.stop = self.api.on_stop.call_args.args[0]
+		self.master.INBOX = str(self.root / "inbox.jsonl")
+		self.master.current_fence_token = lambda: 4
+		self.master.terminate = Mock()
+		self.master.proc_start_time = lambda pid: "start"
+		self.master.detach_kwargs = lambda: {}
+		self.master.lease = lambda *a, **k: contextlib.nullcontext()
+		self.cache.write_text(json.dumps(self.snapshot))
+
+	def run_in(self, fn, *args, popen=None):
+		out = io.StringIO()
+		with patch.dict(sys.modules, {"__main__": self.master}), patch.object(tp.time, "time", return_value=1000), \
+		     patch("subprocess.Popen", popen or Mock()), contextlib.redirect_stdout(out):
+			rc = fn(*args)
+		return rc, out.getvalue()
+
+	def test_prompt_and_stop_texts(self):
+		_, _ = 0, ""
+		rc, _ = self.run_in(lambda: None)
+		lines = self.run_in(self.prompt, "hi", {})[0]
+		self.assertTrue(any("pending tasks: start T6 now" in l for l in lines))
+		self.assertTrue(any("task T3 stalled >5 min: check with sub-agent" in l for l in lines))
+		first = self.run_in(self.stop, {})[0]
+		self.assertTrue(first)
+		self.assertIsNone(self.run_in(self.stop, {})[0], "same stop nudge is not repeated within 120 s")
+
+	def test_no_push_when_unverified_paused_or_low_quota(self):
+		self.master.owner_state.return_value = "unknown"
+		self.assertIsNone(self.run_in(self.prompt, "hi", {})[0])
+		self.master.owner_state.return_value = "alive"
+		self.snapshot["probe"]["remaining_pct"] = 3
+		self.cache.write_text(json.dumps(self.snapshot))
+		self.assertIsNone(self.run_in(self.prompt, "hi", {})[0])
+		self.snapshot["probe"]["remaining_pct"] = 80
+		self.cache.write_text(json.dumps(self.snapshot))
+		self.run_in(self.cmds["task-loop"], ["stop"])
+		self.assertIsNone(self.run_in(self.prompt, "hi", {})[0])
+
+	def test_start_stop_status_no_duplicate(self):
+		popen = Mock()
+		self.assertEqual(self.run_in(self.cmds["task-loop"], ["start"], popen=popen)[1].strip(), "task loop started")
+		self.assertEqual(popen.call_count, 1)
+		(self.root / "task-loop.pid.json").write_text(json.dumps({"pid": 99, "lstart": "x"}))
+		rc, out = self.run_in(self.cmds["task-loop"], ["start"], popen=popen)
+		self.assertIn("already running", out)
+		self.assertEqual(popen.call_count, 1)
+		self.assertIn("running pid 99", self.run_in(self.cmds["task-loop"], ["status"])[1])
+		rc, out = self.run_in(self.cmds["task-loop"], ["stop"])
+		self.master.terminate.assert_called_once_with(99)
+		self.assertTrue((self.root / "task-loop-pause.json").exists())
+		self.assertIn("session paused", self.run_in(self.cmds["task-loop"], ["status"])[1])
+		(self.root / "task-loop.pid.json").unlink()
+		self.run_in(self.cmds["task-loop"], ["start"], popen=popen)
+		self.assertFalse((self.root / "task-loop-pause.json").exists(), "start clears the session pause")
+		self.assertEqual(popen.call_count, 2)
+
+	def test_start_requires_verified_master(self):
+		self.master.owner_state.return_value = "unknown"
+		popen = Mock()
+		rc, out = self.run_in(self.cmds["task-loop"], ["start"], popen=popen)
+		self.assertEqual(rc, 1)
+		popen.assert_not_called()
+
+	def test_autostart_on_claim(self):
+		claim = self.hooks["master_claim"]
+		popen = Mock()
+		self.run_in(claim, {"fence_token": 4}, popen=popen)
+		self.assertEqual(popen.call_count, 1)
+		self.run_in(claim, {"fence_token": 3}, popen=popen)	# stale claim event
+		with patch.dict("os.environ", {"SESSION_MASTER_NO_TASK_LOOP": "1"}):
+			self.run_in(claim, {"fence_token": 4}, popen=popen)
+		self.assertEqual(popen.call_count, 1)
+		self.run_in(self.cmds["task-loop"], ["stop"])
+		self.run_in(claim, {"fence_token": 4}, popen=popen)	# paused: no autostart
+		self.assertEqual(popen.call_count, 1)
+
+	def test_run_posts_to_inbox_once_and_exits_when_master_dies(self):
+		self.master.owner_state.side_effect = ["alive", "dead"]
+		with patch.object(tp.time, "sleep"):
+			rc, out = self.run_in(self.cmds["task-loop"], ["run"])
+		self.assertEqual(rc, 0)
+		posts = [json.loads(l) for l in (self.root / "inbox.jsonl").read_text().splitlines()]
+		self.assertEqual(posts[0]["from"], "task-loop")
+		self.assertEqual(len(posts), 2)	# pending + stalled T3
+		self.assertFalse((self.root / "task-loop.pid.json").exists())
+		self.master.owner_state.side_effect = ["alive", "dead"]
+		with patch.object(tp.time, "sleep"):
+			self.run_in(self.cmds["task-loop"], ["run"])
+		self.assertEqual(len((self.root / "inbox.jsonl").read_text().splitlines()), 2, "deduplicated within 5 min")
+
+	def test_run_second_loop_refused(self):
+		self.master.lease = Mock(side_effect=TimeoutError)
+		rc, out = self.run_in(self.cmds["task-loop"], ["run"])
+		self.assertIn("already running", out)
+
+
 if __name__ == "__main__":
 	unittest.main()

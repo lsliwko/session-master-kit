@@ -18,6 +18,7 @@ import re
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 version = "1.0.0"
 
@@ -619,6 +620,57 @@ def _loop_tasks(titles, rows, now):
 	return {"pending": [tid for _, tid in sorted(pending)], "stalled": sorted(stalled)}
 
 
+def _pause_state(path, owner):
+	"""True = paused for this master session, False = not paused, None = unreadable or foreign pause file."""
+	try:
+		saved = json.loads(Path(path).read_text(encoding="utf-8"))
+	except FileNotFoundError:
+		return False
+	except (OSError, ValueError):
+		return None
+	session = {key: owner[key] for key in ("pid", "lstart", "fence_token")}
+	if not isinstance(saved, dict) or saved.keys() != session.keys():
+		return None
+	return saved == session
+
+
+def _loop_lines(tasks):
+	"""T60: the push texts for the master (pending work first, then stalled tasks)."""
+	lines = []
+	if tasks["pending"]:
+		first = tasks["pending"][0]
+		lines.append("task loop: %d pending tasks: start T%d now (do not wait for the user)%s" % (
+			len(tasks["pending"]), first, "; then " + ", ".join("T%d" % t for t in tasks["pending"][1:4]) if len(tasks["pending"]) > 1 else ""))
+	for tid in tasks["stalled"]:
+		lines.append("task loop: task T%d stalled >5 min: check with sub-agent (master.py t-progress, status file)" % tid)
+	return lines
+
+
+def _loop_snapshot(api, master, owner, now=None):
+	"""-> (skip reason or None, lines). Observes only: pause file, provider settings, local task state and local quota snapshots."""
+	import sqlite3
+	from contextlib import closing
+	from pathlib import Path
+	now = time.time() if now is None else now
+	paused = _pause_state(api.state_path("task-loop-pause.json"), owner)
+	if paused is None:
+		return "invalid pause state", []
+	if paused:
+		return "paused", []
+	settings = master.P.saved_settings(api.state_dir, master.CONFIG)
+	if not master.P.context_limits(owner["provider"], master.CONFIG, settings)["task_loop_enabled"]:
+		return "task loop disabled", []
+	path = api.state_path("task_progress.db")
+	rows = []
+	if os.path.isfile(path):
+		with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+			rows = _all_rows(conn)
+	tasks = _loop_tasks(_load_ledger_titles(getattr(api, "project_dir", None) or os.getcwd()), rows, now)
+	if not _loop_quota(api.state_dir, owner["provider"], master.CONFIG, settings, now):
+		return "quota low or unconfirmed", []
+	return None, _loop_lines(tasks)
+
+
 def register(api):
 	project_dir = getattr(api, "project_dir", None) or os.getcwd()
 	kit_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -711,6 +763,173 @@ def register(api):
 				return invalid_pause()
 			print("skipped: task checks paused" if status else json.dumps(tasks))
 		return 0
+
+	def _main():
+		return sys.modules["__main__"]
+
+	def _notify_ok(text, gap):
+		"""Do not repeat the same push text within GAP seconds (state file)."""
+		path = api.state_path("task-loop-notified.json")
+		try:
+			seen = json.loads(Path(path).read_text(encoding="utf-8"))
+		except (OSError, ValueError):
+			seen = {}
+		if not isinstance(seen, dict):
+			seen = {}
+		now = time.time()
+		if now - float(seen.get(text) or 0) < gap:
+			return False
+		seen = {k: v for k, v in seen.items() if isinstance(v, (int, float)) and now - v < 3600}
+		seen[text] = now
+		tmp = path + ".tmp.%d" % os.getpid()
+		with open(tmp, "w", encoding="utf-8") as f:
+			json.dump(seen, f)
+		os.replace(tmp, path)
+		return True
+
+	def _post_master(text):
+		"""Append to the master inbox (observe-only: no election, unlike master.post)."""
+		M = _main()
+		entry = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "from": "task-loop", "pid": os.getpid(), "text": text}
+		fence = M.current_fence_token()
+		if fence > 0:
+			entry["fence"] = fence
+		os.makedirs(os.path.dirname(M.INBOX), exist_ok=True)
+		with open(M.GUARD, "a+") as guard:
+			M.lock_ex(guard)
+			with open(M.INBOX, "a", encoding="utf-8") as f:
+				f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+	def _pid_file():
+		return api.state_path("task-loop.pid.json")
+
+	def _loop_running():
+		try:
+			rec = json.loads(Path(_pid_file()).read_text(encoding="utf-8"))
+			return rec if _main().owner_state({"pid": rec["pid"], "lstart": rec.get("lstart")}) == "alive" else None
+		except (OSError, ValueError, KeyError, TypeError):
+			return None
+
+	def _spawn_loop():
+		kwargs = _main().detach_kwargs() if hasattr(_main(), "detach_kwargs") else {}
+		subprocess.Popen([sys.executable, "-I", master_py, "task-loop", "run"], cwd=project_dir, stdin=subprocess.DEVNULL,
+		                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
+
+	def _write_pause(owner):
+		tmp = api.state_path("task-loop-pause.json") + ".tmp"
+		with open(tmp, "w", encoding="utf-8") as f:
+			json.dump({key: owner[key] for key in ("pid", "lstart", "fence_token")}, f)
+		os.replace(tmp, api.state_path("task-loop-pause.json"))
+
+	def cmd_task_loop(args):
+		"""task-loop start|stop|status|run: the optional background loop that pushes the master (inbox) while tasks wait or stall."""
+		M = _main()
+		sub = args[0] if args else "status"
+		if sub in ("-h", "--help") or sub not in ("start", "stop", "status", "run"):
+			print("usage: master.py task-loop start|stop|status  (start/stop need the verified master; run is internal)", file=sys.stderr)
+			return 0 if sub in ("-h", "--help") else 2
+		if sub == "run":
+			lock = M.read_lock() or {}
+			if not (lock.get("lstart") and lock.get("fence_token") and lock.get("provider")):
+				print("skipped: unverified master")
+				return 1
+			fence = lock["fence_token"]
+			interval = 60
+			try:
+				with M.lease(api.state_path("task-loop.lease"), 30, "task-loop", timeout=0):
+					rec = {"pid": os.getpid(), "lstart": M.proc_start_time(os.getpid()), "fence_token": fence}
+					with open(_pid_file(), "w", encoding="utf-8") as f:
+						json.dump(rec, f)
+					while True:
+						lock = M.read_lock() or {}
+						if lock.get("fence_token") != fence or M.owner_state(lock) != "alive":
+							return 0
+						try:
+							skip, lines = _loop_snapshot(api, M, lock)
+							for line in lines:
+								if _notify_ok(line, 300):
+									_post_master(line)
+						except Exception as ex:
+							print("task-loop: %s" % ex, file=sys.stderr)
+						for _ in range(interval // 5):
+							time.sleep(5)
+							lock = M.read_lock() or {}
+							if lock.get("fence_token") != fence or M.owner_state(lock) != "alive":
+								return 0
+			except TimeoutError:
+				print("task loop already running")
+				return 0
+			finally:
+				try:
+					if json.loads(Path(_pid_file()).read_text(encoding="utf-8")).get("pid") == os.getpid():
+						os.unlink(_pid_file())
+				except (OSError, ValueError):
+					pass
+		owner = _loop_owner(M)
+		if sub == "status":
+			run = _loop_running()
+			paused = _pause_state(api.state_path("task-loop-pause.json"), owner) if owner else None
+			print("task loop: %s%s" % ("running pid %d" % run["pid"] if run else "not running",
+			                          "; session paused" if paused else ""))
+			return 0
+		if not owner:
+			print("skipped: unverified master")
+			return 1
+		if sub == "stop":
+			_write_pause(owner)
+			run = _loop_running()
+			if run:
+				M.terminate(run["pid"])
+			print("task loop stopped and paused for this session (master.py task-loop start to resume)")
+			return 0
+		with open(M.GUARD, "a+") as guard:
+			M.lock_ex(guard)
+			if _loop_owner(M) != owner:
+				print("skipped: master changed")
+				return 1
+			if _pause_state(api.state_path("task-loop-pause.json"), owner):
+				os.unlink(api.state_path("task-loop-pause.json"))
+		if _loop_running():
+			print("task loop already running")
+			return 0
+		_spawn_loop()
+		print("task loop started")
+		return 0
+
+	def on_prompt_loop(prompt, data):
+		M = _main()
+		owner = _loop_owner(M)
+		if not owner:
+			return None
+		skip, lines = _loop_snapshot(api, M, owner)
+		return lines or None
+
+	def on_stop_loop(data):
+		M = _main()
+		owner = _loop_owner(M)
+		if not owner:
+			return None
+		skip, lines = _loop_snapshot(api, M, owner)
+		lines = [l for l in lines if _notify_ok("stop:" + l, 120)]
+		return lines or None
+
+	def on_master_claim(payload):
+		"""Autostart after claim / handover-start unless paused, disabled, unverified or already running."""
+		if os.environ.get("SESSION_MASTER_NO_TASK_LOOP"):
+			return
+		M = _main()
+		lock = M.read_lock() or {}
+		if not (lock.get("lstart") and lock.get("fence_token") and lock.get("provider")) or lock.get("fence_token") != payload.get("fence_token"):
+			return
+		if _pause_state(api.state_path("task-loop-pause.json"), lock) is not False or _loop_running():
+			return
+		settings = M.P.saved_settings(api.state_dir, M.CONFIG)
+		if not M.P.context_limits(lock["provider"], M.CONFIG, settings)["task_loop_enabled"]:
+			return
+		try:
+			_spawn_loop()
+		except OSError:
+			pass
 
 	def cmd_t_reg(raw_args):
 		usage = (
@@ -1107,6 +1326,10 @@ def register(api):
 		min_args=0,
 	)
 	api.command("task-loop-check", cmd_loop_check, args="[--pause | --resume]", help="check pending tasks and 5-minute progress stalls once using local quota")
+	api.command("task-loop", cmd_task_loop, args="start | stop | status", help="background loop that pushes the master (inbox) about pending and stalled tasks; stop = switch off for this session")
+	api.on_prompt(on_prompt_loop)
+	api.on_stop(on_stop_loop)
+	api.on("master_claim", on_master_claim)
 	api.on("t_add", on_t_add)
 	api.on("t_status", on_t_status)
 	api.on("t_done", on_t_done)
