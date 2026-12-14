@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 KIT = Path(__file__).resolve().parents[1] / "session-master-kit"
 
@@ -59,10 +59,77 @@ class DashboardFilters(unittest.TestCase):
             response.status = 200
             response.read.return_value = b"1.2.3\n"
             self.assertEqual(dashboard._fetch_kit_version(), "1.2.3")
-            connect.assert_called_once_with("raw.githubusercontent.com", timeout=2)
+            self.assertEqual(connect.call_args.args, ("raw.githubusercontent.com",))
+            self.assertEqual(connect.call_args.kwargs["timeout"], 4)
+            self.assertIsNotNone(connect.call_args.kwargs["context"])
             conn.request.assert_called_once_with("GET", "/" + url.split("/", 3)[3] + "/main/VERSION")
             response.read.assert_called_once_with(65)
             conn.close.assert_called_once()
+
+    def test_version_compare_and_failures(self):
+        d = dashboard
+        with patch.object(d.M, "kit_version", return_value="10.7.0"), patch.object(d.M, "t_load", return_value=("", [], [])), \
+             patch.object(d, "_fetch_kit_version") as fetch:
+            for latest, avail in (("10.7.1", True), ("10.7.0", False), ("10.6.9", False), ("10.10.0", True), (None, False), ("junk", False)):
+                d._KIT_VERSION_CACHE.clear()
+                fetch.return_value = latest
+                info = d._kit_update()
+                self.assertEqual(info["available"], avail, latest)
+            d._KIT_VERSION_CACHE.clear()
+            d._KIT_FETCH_ERROR[0] = "SSLCertVerificationError: x"
+            fetch.return_value = None
+            self.assertIn("SSL", d._kit_update()["error"])
+        with patch("http.client.HTTPSConnection", side_effect=OSError("offline")):
+            self.assertIsNone(d._fetch_kit_version())
+            self.assertIn("offline", d._KIT_FETCH_ERROR[0])
+
+    def test_ca_bundle_fallback(self):
+        import ssl
+        d = dashboard
+        empty = MagicMock()
+        empty.cert_store_stats.return_value = {"x509_ca": 0}
+        calls = []
+        def create(cafile=None):
+            calls.append(cafile)
+            return empty if cafile is None else "ctx:" + cafile
+        with patch.object(ssl, "create_default_context", side_effect=create), \
+             patch.object(d.os.path, "isfile", side_effect=lambda p: p == d._CA_BUNDLES[1]):
+            self.assertEqual(d._kit_ssl_context(), "ctx:" + d._CA_BUNDLES[1])
+        self.assertEqual(calls, [None, d._CA_BUNDLES[1]])
+
+    def test_completed_model_is_agent_not_master(self):
+        d = dashboard
+        self.assertEqual(d._model_tier("haiku"), "light")
+        self.assertEqual(d._model_tier("sonnet"), "mid")
+        self.assertEqual(d._model_tier("opus"), "top")
+        self.assertEqual(d._model_tier("fable"), "deep")
+        evs = [{"kind": "t", "id": 7, "event": "add"},
+               {"kind": "t", "id": 7, "event": "tokens", "tokens": 5000, "model": "haiku", "agent": "a1"},
+               {"kind": "t", "id": 7, "event": "tokens", "tokens": 100, "model": "opus", "agent": "a2"},
+               {"kind": "t", "id": 7, "event": "done", "model": "sonnet-master", "session": ""},
+               {"kind": "t", "id": 8, "event": "tokens", "tokens": 0, "model": "haiku", "agent": "a3"},
+               {"kind": "t", "id": 8, "event": "done", "model": "opus"},
+               {"kind": "t", "id": 9, "event": "done", "model": "opus"}]
+        fake = MagicMock()
+        fake.ledger_events.return_value = evs
+        with patch.object(d.M, "_submod", return_value=fake):
+            usage = d._collect_task_usage_by_id(stats_rows=[])
+        self.assertEqual(usage[7]["completed_model"], "opus")
+        self.assertEqual(usage[7]["completed_tier"], "top")
+        self.assertEqual(usage[7]["completed_by"], "agent")
+        self.assertEqual(usage[8]["completed_model"], "haiku")
+        self.assertEqual(usage[8]["completed_tier"], "light")
+        self.assertEqual(usage[9]["completed_by"], "master")
+
+    def test_completed_pill_flags_top_and_master(self):
+        base = dict(id=1, title="x", state="done", importance="medium", models=[{"model": "master-m"}])
+        top = dashboard._view._render_task_cards([dict(base, completed_model="opus", completed_tier="top", completed_by="agent")], [], html.escape)
+        self.assertNotIn("master-m", top)
+        self.assertIn("opus [top]", top)
+        self.assertIn("#d29922", top)
+        mst = dashboard._view._render_task_cards([dict(base, completed_model="sonnet", completed_tier="mid", completed_by="master")], [], html.escape)
+        self.assertIn("(master)", mst)
+        self.assertNotIn("#d29922", mst)
 
     def test_upgrade(self):
         d = dashboard

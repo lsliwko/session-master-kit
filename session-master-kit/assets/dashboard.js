@@ -209,9 +209,11 @@
       const mMeta = [];
       if (t.completed_provider) mMeta.push(t.completed_provider);
       if (t.completed_session) mMeta.push(t.completed_session);
+      if (t.completed_tier) mMeta.push('tier ' + t.completed_tier);
+      mMeta.push(t.completed_by === 'agent' ? 'sub-agent' : 'master');
       html += '<div class="kv-k">Completed By</div><div><span class="pill pill-model">' + esc(t.completed_model) + '</span>' + (mMeta.length ? ' <span class="muted">(' + esc(mMeta.join(' · ')) + ')</span>' : '') + '</div>';
     }
-    if (t.models && t.models.length) {
+    if (t.models && t.models.length && !t.completed_by) {
       const models = t.models.map(function(m) { return (m.provider ? m.provider + ':' : '') + m.model; });
       html += '<div class="kv-k">Contributing Models</div><div>' + models.map(function(m) { return '<span class="pill pill-model">' + esc(m) + '</span>'; }).join(' ') + '</div>';
     }

@@ -340,18 +340,30 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False, res
 		named_m_cnt = len([m for m in tok_models.keys() if m and m != "?"])
 
 		model_pill_html = ""
-		contributing = t.get("models") or []
+		contributing = [] if t.get("completed_by") else (t.get("models") or [])	# T84: master-recorded models are not the workers
 		if contributing:
 			model_pill_html = "".join(f"<span class='pill pill-model'>{e((m.get('provider') + ':' if m.get('provider') else '') + m.get('model', ''))}</span>" for m in contributing)
 		if comp_model:
 			if not contributing:
 				m_label = f"{comp_model} +{named_m_cnt - 1}" if named_m_cnt > 1 else comp_model
-				m_tip_parts = [f"Model: {comp_model}"]
+				comp_tier = str(t.get("completed_tier") or "")
+				by_agent = t.get("completed_by") == "agent"
+				if comp_tier:
+					m_label += f" [{comp_tier}]"
+				if not by_agent:
+					m_label += " (master)"
+				m_tip_parts = [f"Model: {comp_model}", ("completed by sub-agent" if by_agent else "master (no linked sub-agent)")]
+				if comp_tier:
+					m_tip_parts.append(f"tier: {comp_tier}")
+				ag_t = t.get("completed_agent_tiers") or {}
+				if len(ag_t) > 1:
+					m_tip_parts.append("agent models: " + ", ".join(f"{m} [{v or '?'}]" for m, v in ag_t.items()))
 				if comp_prov:
 					m_tip_parts.append(f"provider: {comp_prov}")
 				if named_m_cnt > 1:
 					m_tip_parts.append("models: " + ", ".join(f"{m} ({_fmt_k(v)})" for m, v in sorted(tok_models.items(), key=lambda kv: -kv[1]) if m != "?"))
-				model_pill_html += f"<span class='pill pill-model' title='{e(' · '.join(m_tip_parts))}'>{e(m_label)}</span>"
+				flag = " style='border-color:#d29922;color:#d29922;font-weight:600'" if comp_tier in ("top", "deep") else ""
+				model_pill_html += f"<span class='pill pill-model'{flag} title='{e(' · '.join(m_tip_parts))}'>{e(m_label)}</span>"
 		quality_pill = f"<span class='pill'>Q: {e(str(t['quality']))}/5</span>" if t.get("quality") is not None else ""
 		complexity_pill = f"<span class='pill'>{e(str(t['complexity']).replace('_', ' '))}</span>" if t.get("complexity") else ""
 
@@ -516,13 +528,20 @@ def _render_provider_model_availability(pc, e=html.escape):
 		return "<span class='muted'>No models installed</span>"
 	if pc.get("is_local") and pc.get("model_discovery") == "unavailable":
 		return "<span class='muted'>Ollama model probe unavailable</span>"
+	reason = ""
 	if pc.get("id") == "gpt":
-		if pc.get("model_discovery") == "empty":
-			return "<span class='muted'>No models listed by Codex</span>"
-		return "<span class='muted'>Codex model probe unavailable</span>"
+		reason = "no models listed by Codex" if pc.get("model_discovery") == "empty" else "Codex model probe unavailable"
 	if pc.get("id") == "opencode" and pc.get("selected_model"):
 		return f"<span>Last selected locally: {e(pc['selected_model'])}</span> <span class='muted'>Access unverified</span>"
-	return "<span class='muted'>Model availability not verified by this kit</span>"
+	if not pc.get("is_local"):
+		tier_models = [str(x) for x in (pc.get("configured_models") or []) if str(x).strip()]
+		if tier_models:
+			why = reason or "no live model listing for this provider"
+			return (" · ".join(f"<span class='gs-model-tag'>{e(x)}</span>" for x in tier_models)
+			        + f" <span class='muted'>Built-in tier map, not verified for this account ({e(why)})</span>")
+	if reason:
+		return f"<span class='muted'>{e(reason[:1].upper() + reason[1:])}</span>"
+	return "<span class='muted'>Model availability not verified by this kit (no model list source)</span>"
 
 
 def render_html(snap, auto_refresh=True, server_id=None):
