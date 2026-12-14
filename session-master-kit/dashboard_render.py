@@ -682,18 +682,21 @@ def render_html(snap, auto_refresh=True, server_id=None):
 			f"title='Set or clear used/remaining quota for {e(pc['label'])}'>Set Quota</button>"
 			if auto_refresh else ""
 		)
-		p_acts = pc.get("activities") or []
 		p_instr = str(pc.get("instructions") or "").strip()
 		p_complexity = str(pc.get("complexity") or "")
-		has_rules = bool(p_acts or p_instr or p_complexity)
-		tasks_lbl = f"Tasks ({len(p_acts)})" if p_acts else ("Tasks ·" if p_instr or p_complexity else "Tasks")
-		tasks_btn = (
-			f"<button type='button' class='gs-quota-btn gs-tasks-btn{' active' if has_rules else ''}' "
-			f"data-gs-tasks-prov='{e(pc['id'])}' "
-			f"title='Configure sub-agent task activities and instructions for {e(pc['label'])}'>{e(tasks_lbl)}</button>"
+		has_rules = bool(p_instr or p_complexity)
+		tiers_btn = (
+			f"<button type='button' class='gs-quota-btn' data-gs-tiers-prov='{e(pc['id'])}' "
+			f"title='Configure model tiers for {e(pc['label'])}'>Model Tiers</button>"
 			if auto_refresh else ""
 		)
-		rule_parts = [f"<span class='gs-act-chip'>{e(a)}</span>" for a in p_acts]
+		rules_btn = (
+			f"<button type='button' class='gs-quota-btn gs-rules-btn{' active' if has_rules else ''}' "
+			f"data-gs-rules-button='{e(pc['id'])}' "
+			f"title='Configure limits and instructions for {e(pc['label'])}'>Rules</button>"
+			if auto_refresh else ""
+		)
+		rule_parts = []
 		if p_complexity:
 			rule_parts.append(f"<span class='gs-cplx-chip'>Complexity: {e(_COMPLEXITY_LABELS.get(p_complexity, p_complexity))}</span>")
 		if p_instr:
@@ -720,7 +723,7 @@ def render_html(snap, auto_refresh=True, server_id=None):
 			f"<div class='gs-prov-row' data-gs-active='{'1' if is_active else '0'}' data-gs-prov-row='{e(pc['id'])}'>"
 			f"<input type='checkbox' id='smk-gs-cb-{e(pc['id'])}' name='gs_prov_{e(pc['id'])}' data-gs-prov='{e(pc['id'])}'{chk}{gs_disabled}>"
 			f"<label class='gs-prov-info' for='smk-gs-cb-{e(pc['id'])}'><span class='gs-prov-head'><b>{e(pc['label'])}</b>"
-			f"<span class='pill-group'>{master_pill}{avail_pill}{quota_pill}{tasks_btn}{quota_btn}</span></span>"
+			f"<span class='pill-group'>{master_pill}{avail_pill}{quota_pill}{tiers_btn}{rules_btn}{quota_btn}</span></span>"
 			f"<span class='gs-prov-models muted'>{models_html}</span>"
 			f"{quality_line}"
 			f"{quota_bar_html}"
@@ -758,7 +761,7 @@ def render_html(snap, auto_refresh=True, server_id=None):
 		f"</div>"
 	)
 	gs_reset_html = (
-		"<div class='gs-actions'><button type='button' id='smk-gs-defaults' class='reset-btn' title='Apply sensible default task activities &amp; instructions to enabled non-master providers'>Load default tasks</button>"
+		"<div class='gs-actions'><button type='button' id='smk-gs-defaults' class='reset-btn' title='Apply default complexity &amp; instructions to enabled non-master providers'>Load default rules</button>"
 		"<button type='button' id='smk-gs-reset' class='reset-btn'>Default (master only)</button>"
 		"<span id='smk-gs-status' class='q-status'></span></div>"
 		if auto_refresh else ""

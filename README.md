@@ -157,6 +157,10 @@ The master keeps architectural decisions. Agent briefs default to `mid` for ordi
 
 Set `model_tiers` in [session-master.json](session-master.example.json). The kit merges individual overrides with [provider defaults](session-master-kit/providers.py). Project-local `general-settings.json` overrides take precedence. Models are preferences. Check the provider's accessible catalog before delegating.
 
+In **Provider Settings**, select **Model Tiers** next to a provider. Edit the model IDs and choose **Save Tiers**. To restore that provider's current project values, choose **Use project defaults** and then **Save Tiers**. This leaves provider access, quota limits and delegation instructions unchanged.
+
+Every provider can handle every task type. **Rules** sets context limits, task loop preferences, complexity and instructions. Editing or clearing those rules preserves previously saved activity metadata. The dashboard and `master.py report --by activity` still show activity breakdowns.
+
 ```sh
 python3 -I session-master-kit/master.py brief review --provider claude --task 8
 python3 -I session-master-kit/master.py brief scan --provider gpt --model light --task 9

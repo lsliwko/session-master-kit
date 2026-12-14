@@ -169,6 +169,8 @@ if [ "${GITHUB_ACTIONS:-}" = true ]; then
 	sed -nE 's/^(FAIL|ERROR): (test_[[:alnum:]_]+) .*/::warning file=tests\/test-kit-1050.py::\1 \2/p' "$T/k1050.txt"
 fi
 python3 -I "$P/tests/test-dashboard-metrics.py"; ok $? "10.7.0 dashboard session timing and index reuse"
+python3 -I "$P/tests/test-task-loop-check.py"; ok $? "Task loop check for pending work, stalled tasks, quota and ownership"
+python3 -I "$P/tests/test-provider-routing.py"; ok $? "Provider model tiers, routing, context limits and settings"
 grep -q "^## 10.5.0" "$P/CHANGELOG.md" && grep -q "dashboard.py" "$P/README.md" && grep -q "^## 10.5.0: token optimization" "$P/INSTRUCTIONS.md"; ok $? "CHANGELOG/INSTRUCTIONS/README document 10.5.0"
 grep -q "^## 10.4.0" "$P/CHANGELOG.md" && grep -q "providers.py" "$P/README.md" && grep -q "^## 10.4.0: multi-provider" "$P/INSTRUCTIONS.md"; ok $? "CHANGELOG/INSTRUCTIONS/README document 10.4.0 (multi-provider)"
 grep -q "^## 10.2.0" "$P/CHANGELOG.md" && grep -q "^## 10.2.0: tokens per task" "$P/INSTRUCTIONS.md" && grep -q "t-tokens" "$P/README.md" && grep -q '`t_tokens`' "$P/PLUGINS.md"; ok $? "CHANGELOG/INSTRUCTIONS/README/PLUGINS document 10.2.0 (tokens per task)"

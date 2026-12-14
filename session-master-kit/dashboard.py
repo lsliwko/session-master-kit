@@ -78,19 +78,6 @@ def _general_settings_path():
 	return os.path.join(M.STATE, "general-settings.json")
 
 
-_DEFAULT_ACTIVITY_NAMES = (
-	"editing",
-	"reading code",
-	"compile/test runs",
-	"searching",
-	"reading docs",
-	"image work",
-	"web",
-	"agent spawning",
-	"waiting/monitoring",
-	"reading other",
-	"shell other",
-)
 _DEFAULT_PROVIDER_RULES = {
 	"claude": {
 		"complexity": "very_high",
@@ -139,56 +126,7 @@ _DEFAULT_PROVIDER_RULES = {
 }
 _COMPLEXITY_LEVELS = (("very_low", "Very Low"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("very_high", "Very High"))
 _COMPLEXITY_LABELS = dict(_COMPLEXITY_LEVELS)
-_MAX_RULE_ACTIVITIES = 50
-_MAX_ACTIVITY_NAME_LEN = 80
 _MAX_INSTRUCTIONS_LEN = 2000
-
-
-def _available_activities(extra=None):
-	"""Return ordered, deduplicated list of selectable activity names (config report rules + defaults + observed)."""
-	rep = M.CONFIG.get("report") if isinstance(M.CONFIG.get("report"), dict) else {}
-	out = []
-	seen = set()
-
-	def _add(name):
-		s = str(name or "").strip()
-		if s and len(s) <= _MAX_ACTIVITY_NAME_LEN and s not in seen:
-			seen.add(s)
-			out.append(s)
-
-	for r in (rep.get("activities_add") or []):
-		if isinstance(r, dict):
-			_add(r.get("name"))
-	cfg_acts = rep.get("activities")
-	if isinstance(cfg_acts, list) and cfg_acts:
-		for r in cfg_acts:
-			if isinstance(r, dict):
-				_add(r.get("name"))
-			elif isinstance(r, str):
-				_add(r)
-	else:
-		for name in _DEFAULT_ACTIVITY_NAMES:
-			_add(name)
-	for name in (extra or []):
-		_add(name)
-	return out
-
-
-def _observed_activities():
-	"""Settings updates need the same activity names as full dashboard refreshes."""
-	rows = M._jsonl(os.path.join(M.STATE, "session-stats.jsonl"))
-	return list(dict.fromkeys(name for row in rows for name in (row.get("activities") or {})))
-
-
-def _provider_activities(rules, observed=None):
-	if observed is None:
-		observed = _observed_activities()
-	custom = [name for rule in rules.values() for name in rule.get("activities", [])]
-	return _available_activities(extra=list(observed) + custom)
-
-
-def _default_provider_rules(activities):
-	return {pid: dict(rule, activities=list(activities)) for pid, rule in _DEFAULT_PROVIDER_RULES.items()}
 
 
 def _context_rule(rule):
@@ -207,7 +145,7 @@ def _context_rule(rule):
 
 
 def _normalize_provider_rules(raw_rules):
-	"""Normalize {provider_id: {activities: [...], instructions: str}} dropping empty/unknown entries."""
+	"""Ignore legacy task filters while preserving instructions and complexity."""
 	if not isinstance(raw_rules, dict):
 		return {}
 	out = {}
@@ -215,15 +153,6 @@ def _normalize_provider_rules(raw_rules):
 		pid = str(k or "").strip().lower()
 		if pid not in P.PROVIDERS or not isinstance(v, dict):
 			continue
-		acts = []
-		seen = set()
-		raw_acts = v.get("activities")
-		if isinstance(raw_acts, list):
-			for a in raw_acts:
-				s = str(a or "").strip()
-				if s and len(s) <= _MAX_ACTIVITY_NAME_LEN and s not in seen:
-					seen.add(s)
-					acts.append(s)
 		instr = str(v.get("instructions") or "").strip()[:_MAX_INSTRUCTIONS_LEN]
 		complexity_raw = str(v.get("complexity") or "").strip().lower().replace("-", "_").replace(" ", "_")
 		complexity = complexity_raw if complexity_raw in _COMPLEXITY_LABELS else ""
@@ -231,12 +160,12 @@ def _normalize_provider_rules(raw_rules):
 			ctx = _context_rule(v)
 		except ValueError:
 			ctx = {}
-		if acts or instr or complexity or ctx:
-			out[pid] = {"activities": acts, "instructions": instr, "complexity": complexity, **ctx}
+		if instr or complexity or ctx:
+			out[pid] = {"instructions": instr, "complexity": complexity, **ctx}
 	return out
 
 
-def _read_general_settings(master_provider=None, extra_activities=None):
+def _read_general_settings(master_provider=None):
 	"""Load project general settings (allowed session providers, per-provider task rules & instructions)."""
 	lock = M.read_lock() or {}
 	mp = (master_provider or lock.get("provider") or P.env_provider_hint() or "claude").strip().lower()
@@ -269,10 +198,9 @@ def _read_general_settings(master_provider=None, extra_activities=None):
 		effective = saved_provs
 
 	delegation_instructions = str(raw.get("delegation_instructions") or "").strip()[:_MAX_INSTRUCTIONS_LEN]
-	activities_catalog = _provider_activities(merged_rules, extra_activities)
 
 	cross_provider_allowed = (len(effective) > 1) or (effective != [mp])
-	cfg_tiers = M.CONFIG.get("model_tiers") if isinstance(M.CONFIG.get("model_tiers"), dict) else {}
+	cfg_tiers = P.model_tiers(M.CONFIG, raw)
 	quotas = PQ.probe_all_providers(state_dir=M.STATE, config=M.CONFIG, general_settings=raw) if PQ is not None else {}
 	thresholds = (
 		PQ.resolve_thresholds(config=M.CONFIG, general_settings=raw)
@@ -333,7 +261,7 @@ def _read_general_settings(master_provider=None, extra_activities=None):
 			"is_master": pid == mp,
 			"enabled": pid in effective,
 			"quota": q,
-			"activities": list(prule.get("activities") or []),
+			"model_tiers": tiers,
 			"instructions": str(prule.get("instructions") or ""),
 			"complexity": str(prule.get("complexity") or ""),
 			**P.context_limits(pid, M.CONFIG, raw),
@@ -359,10 +287,11 @@ def _read_general_settings(master_provider=None, extra_activities=None):
 		"enabled_providers": effective,
 		"cross_provider_allowed": cross_provider_allowed,
 		"provider_rules": merged_rules,
-		"default_provider_rules": _default_provider_rules(activities_catalog),
+		"default_model_tiers": P.model_tiers(M.CONFIG),
+		"model_tiers": cfg_tiers,
+		"default_provider_rules": _DEFAULT_PROVIDER_RULES,
 		"complexity_levels": [{"id": key, "label": label} for key, label in _COMPLEXITY_LEVELS],
 		"delegation_instructions": delegation_instructions,
-		"activities_catalog": activities_catalog,
 		"quota_thresholds": thresholds,
 		"quota_warnings": quota_warnings,
 		"updated_at": str(raw.get("updated_at") or ""),
@@ -377,6 +306,7 @@ def _save_general_settings(
 	provider_rules=None,
 	delegation_instructions=None,
 	apply_default_rules=None,
+	model_tiers=None,
 ):
 	"""Persist allowed session providers, per-provider task rules, free-text instructions & quota thresholds."""
 	lock = M.read_lock() or {}
@@ -396,7 +326,7 @@ def _save_general_settings(
 	doc = dict(existing)
 	cfg_gs = M.CONFIG.get("general_settings")
 	if isinstance(cfg_gs, dict):
-		for key in ("follow_master_only", "enabled_providers", "provider_rules"):
+		for key in ("follow_master_only", "enabled_providers", "provider_rules", "model_tiers"):
 			if key in cfg_gs:
 				doc.setdefault(key, cfg_gs[key])
 	if follow_master_only is True:
@@ -421,10 +351,35 @@ def _save_general_settings(
 		doc["follow_master_only"] = True
 		doc["enabled_providers"] = []
 
+	# Merge only the submitted tiers so other providers and partial overrides survive.
+	if model_tiers is not None:
+		if not isinstance(model_tiers, dict):
+			return False, {"error": "model_tiers must be an object"}
+		saved_tiers = dict(doc["model_tiers"]) if isinstance(doc.get("model_tiers"), dict) else {}
+		defaults = P.model_tiers(M.CONFIG)
+		for pid, changes in model_tiers.items():
+			if pid not in P.PROVIDERS or not isinstance(changes, dict):
+				return False, {"error": "Invalid provider or tier mapping"}
+			values = dict(saved_tiers[pid]) if isinstance(saved_tiers.get(pid), dict) else {}
+			for tier, model in changes.items():
+				if tier not in P.DEFAULT_MODEL_TIERS[pid] or not isinstance(model, str) or not re.fullmatch(r"[\w./:@+_-]{1,120}", model.strip()):
+					return False, {"error": f"Invalid model ID for {pid} {tier}"}
+				# Inherit defaults after reset, including later project configuration changes.
+				if model.strip() == defaults[pid][tier]:
+					values.pop(tier, None)
+				else:
+					values[tier] = model.strip()
+			if values:
+				saved_tiers[pid] = values
+			else:
+				saved_tiers.pop(pid, None)
+		doc["model_tiers"] = saved_tiers
+
+	# Retain legacy metadata on disk. Activity labels are for reporting only.
+	cur_rules = dict(doc["provider_rules"]) if isinstance(doc.get("provider_rules"), dict) else {}
 	if provider_rules is not None:
 		if not isinstance(provider_rules, dict):
 			return False, {"error": "provider_rules must be an object"}
-		cur_rules = _normalize_provider_rules(doc.get("provider_rules"))
 		for k, v in provider_rules.items():
 			pid = str(k or "").strip().lower()
 			if pid not in P.PROVIDERS:
@@ -434,29 +389,7 @@ def _save_general_settings(
 				continue
 			if not isinstance(v, dict):
 				return False, {"error": f"provider_rules.{pid} must be an object"}
-			prev_rule = cur_rules.get(pid) or {"activities": [], "instructions": ""}
-			if "activities" in v:
-				raw_acts = v.get("activities")
-				if raw_acts is None:
-					acts = []
-				elif isinstance(raw_acts, list):
-					acts = []
-					seen = set()
-					for a in raw_acts:
-						if not isinstance(a, str):
-							return False, {"error": f"provider_rules.{pid}.activities must contain strings"}
-						s = a.strip()
-						if len(s) > _MAX_ACTIVITY_NAME_LEN:
-							return False, {"error": f"activity name too long (max {_MAX_ACTIVITY_NAME_LEN} chars)"}
-						if s and s not in seen:
-							seen.add(s)
-							acts.append(s)
-					if len(acts) > _MAX_RULE_ACTIVITIES and not set(acts).issubset(_provider_activities(cur_rules)):
-						return False, {"error": f"too many activities (max {_MAX_RULE_ACTIVITIES})"}
-				else:
-					return False, {"error": f"provider_rules.{pid}.activities must be a list"}
-			else:
-				acts = list(prev_rule.get("activities") or [])
+			prev_rule = cur_rules[pid] if isinstance(cur_rules.get(pid), dict) else {}
 			try:
 				ctx = _context_rule(dict(prev_rule, **v))
 			except ValueError as ex:
@@ -486,15 +419,10 @@ def _save_general_settings(
 					return False, {"error": f"provider_rules.{pid}.complexity must be a string"}
 			else:
 				complexity = str(prev_rule.get("complexity") or "")
-			if acts or instr or complexity or ctx:
-				cur_rules[pid] = {"activities": acts, "instructions": instr, "complexity": complexity, **ctx}
-			else:
-				cur_rules.pop(pid, None)
+			cur_rules[pid] = dict(prev_rule, instructions=instr, complexity=complexity, **ctx)
 		doc["provider_rules"] = cur_rules
 
-	observed = _observed_activities() if apply_default_rules else None
 	if apply_default_rules:
-		cur_rules = _normalize_provider_rules(doc.get("provider_rules"))
 		if isinstance(apply_default_rules, list):
 			targets = [str(p or "").strip().lower() for p in apply_default_rules if str(p or "").strip().lower() in P.PROVIDERS]
 			overwrite = False
@@ -502,10 +430,10 @@ def _save_general_settings(
 			eff = [mp] if (doc.get("follow_master_only") or not doc.get("enabled_providers")) else list(doc.get("enabled_providers") or [])
 			targets = [p for p in eff if p != mp] or list(eff)
 			overwrite = True
-		defaults = _default_provider_rules(_provider_activities(cur_rules, observed))
 		for pid in targets:
-			if pid in defaults and (overwrite or pid not in cur_rules):
-				cur_rules[pid] = dict(defaults[pid], **_context_rule(cur_rules.get(pid, {})))
+			prev = cur_rules[pid] if isinstance(cur_rules.get(pid), dict) else {}
+			if pid in _DEFAULT_PROVIDER_RULES and (overwrite or not (prev.get("instructions") or prev.get("complexity"))):
+				cur_rules[pid] = dict(prev, **_DEFAULT_PROVIDER_RULES[pid])
 		doc["provider_rules"] = cur_rules
 
 	if delegation_instructions is not None:
@@ -549,7 +477,7 @@ def _save_general_settings(
 	except OSError as ex:
 		return False, {"error": f"failed to write general settings: {ex}"}
 
-	gs = _read_general_settings(master_provider=mp, extra_activities=observed)
+	gs = _read_general_settings(master_provider=mp)
 	return True, {"ok": True, "general_settings": gs}
 
 
@@ -1269,8 +1197,7 @@ def collect_snapshot():
 	hourly_all = token_usage_30d_all[-24:]
 	hourly_by_prov = {prov: buckets[-24:] for prov, buckets in token_usage_30d_by_prov.items()}
 	master_prov = lock.get("provider") or latest_prov or ""
-	observed_acts = [k for k, _ in sorted(by_activity.items(), key=lambda kv: -kv[1])]
-	general_settings = _read_general_settings(master_provider=master_prov, extra_activities=observed_acts)
+	general_settings = _read_general_settings(master_provider=master_prov)
 	sqlite_stats = _collect_sqlite_stats()
 	return {
 		"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -2123,6 +2050,7 @@ def serve(port=8765):
 					enabled_providers=data.get("enabled_providers"),
 					follow_master_only=data.get("follow_master_only") if "follow_master_only" in data else None,
 					quota_thresholds=data.get("quota_thresholds"),
+					model_tiers=data.get("model_tiers"),
 					provider_rules=data.get("provider_rules") if "provider_rules" in data else None,
 					delegation_instructions=data.get("delegation_instructions") if "delegation_instructions" in data else None,
 					apply_default_rules=data.get("apply_default_rules") if "apply_default_rules" in data else None,

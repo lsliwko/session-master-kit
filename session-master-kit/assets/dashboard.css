@@ -168,26 +168,14 @@
   .gs-policy.warn { border-color:#9e6a03; color:#f2cc60; }
   .gs-quota-btn { background:#1a2232; color:var(--muted); border:1px solid var(--border); border-radius:10px; padding:1px 6px; font-size:10px; font-weight:600; cursor:pointer; line-height:1.4; }
   .gs-quota-btn:hover { color:var(--fg); border-color:var(--accent); }
-  .gs-tasks-btn.active { color:#9ecbff; border-color:#2b5a8a; background:#142238; }
+  .gs-rules-btn.active { color:#9ecbff; border-color:#2b5a8a; background:#142238; }
   .gs-prov-rules { display:flex; flex-wrap:wrap; align-items:center; gap:4px; margin-top:3px; font-size:10px; }
-  .gs-act-chip { display:inline-block; padding:1px 6px; border-radius:9px; background:#162033; border:1px solid #2b456b; color:#a8d1ff; font-size:10px; line-height:1.35; }
   .gs-cplx-chip { display:inline-block; padding:1px 6px; border-radius:9px; background:#292036; border:1px solid #57416e; color:#d9b8ff; font-size:10px; line-height:1.35; }
   .gs-rule-note { color:var(--muted); font-style:italic; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:100%; }
   .gs-instr-box { margin-top:8px; display:flex; flex-direction:column; gap:4px; }
   .gs-instr-head { display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:11px; color:var(--muted); }
   .gs-instr-input { width:100%; box-sizing:border-box; resize:vertical; background:#0f1117; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-size:11px; font-family:inherit; line-height:1.4; }
   .gs-instr-input:focus { outline:none; border-color:var(--accent); }
-  .gs-act-grid { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
-  .gs-act-opt { display:inline-flex; align-items:center; gap:5px; padding:4px 9px; border-radius:14px; border:1px solid var(--border); background:#12151e; color:var(--fg); font-size:12px; cursor:pointer; user-select:none; }
-  .gs-act-opt:hover { border-color:#3a4459; }
-  .gs-act-opt.checked { border-color:var(--accent); background:#16243a; color:#c2deff; }
-  .gs-act-opt input { margin:0; cursor:pointer; }
-  .gs-act-bar { display:flex; justify-content:space-between; align-items:center; gap:8px; }
-  .gs-act-links { display:flex; gap:8px; font-size:11px; }
-  .gs-act-links button { background:none; border:none; color:var(--accent); cursor:pointer; padding:0; font-size:11px; }
-  .gs-act-links button:hover { text-decoration:underline; }
-  .gs-act-add { display:flex; gap:6px; margin-top:8px; }
-  .gs-act-add input { flex:1; }
   .gs-quota-cfg { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin-top:8px; font-size:11px; color:var(--muted); }
   .gs-quota-cfg input[type="number"] { width:46px; background:#0f1117; color:var(--fg); border:1px solid var(--border); border-radius:4px; padding:2px 4px; font-size:11px; }
   .gs-actions { display:flex; align-items:center; gap:8px; margin-top:8px; }

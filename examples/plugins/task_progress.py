@@ -11,6 +11,7 @@ Features:
   agent_add (auto-starts idle linked tasks -> in_progress), brief_pitfalls (instructs sub-agents on t-est).
 """
 
+import importlib.util
 import json
 import os
 import re
@@ -554,6 +555,70 @@ def _format_task_line(view, title=""):
 	return f"T{tid} [{imp:8s}] [{st:11s}] {bar} {view['progress_pct']:3d}% | {time_part}{by_part}{title_part}{note_part}"
 
 
+def _loop_owner(master):
+	# live_lock() can elect a replacement. This command must only observe.
+	lock = master.read_lock()
+	if not lock or not lock.get("lstart") or not lock.get("fence_token") or not lock.get("provider"):
+		return None
+	if master.owner_state(lock) != "alive" or master._owner_mismatch(lock, master.session_pid()):
+		return None
+	return lock
+
+
+def _loop_quota(state, provider, config, settings, now):
+	"""Only accept fresh local snapshots. Never start a provider CLI or probe."""
+	path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "provider_quota.py")
+	spec = importlib.util.spec_from_file_location("task_loop_quota", path)
+	pq = importlib.util.module_from_spec(spec)
+	spec.loader.exec_module(pq)
+	threshold = pq.resolve_thresholds(config, settings)["block_below_pct"]
+	cache = {"gpt": ("codex-rate-limits-cache.json", "codex", 60),
+	         "gemini": ("agy-usage-cache.json", "agy", 120)}.get(provider)
+	try:
+		if cache and os.path.isfile(os.path.join(state, cache[0])):
+			filename, key, default = cache
+			with open(os.path.join(state, filename), encoding="utf-8") as f:
+				data = json.load(f)
+			ttl = (config.get("provider_quotas") or {}).get(key + "_cache_ttl_seconds", default)
+			if data.get("error") or not 0 <= now - data["fetched_at"] < min(float(ttl), 300):
+				return False
+			epochs = data.get("reset_epochs", [])
+			if provider == "gemini":
+				# Gemini can include resets already reflected in this snapshot.
+				if not isinstance(epochs, list) or any(
+					type(epoch) not in (int, float) or not 0 < epoch < float("inf")
+					or data["fetched_at"] < epoch <= now for epoch in epochs
+				):
+					return False
+			elif any(epoch <= now for epoch in epochs):
+				return False
+			pct = data["probe"]["remaining_pct"]
+		else:
+			data = pq.load_quota_overrides(state).get(provider, {})
+			if not 0 <= now - data["updated_epoch"] < 300 or (data.get("resets_epoch") and data["resets_epoch"] <= now):
+				return False
+			pct = data["remaining_pct"]
+		return type(pct) in (int, float) and threshold < pct <= 100
+	except (OSError, ValueError, TypeError, KeyError, AttributeError):
+		return False
+
+
+def _loop_tasks(titles, rows, now):
+	progress = {row["task_id"]: row for row in rows}
+	pending, stalled = [], []
+	for tid, meta in titles.items():
+		status = meta["ledger_status"].lower()
+		if not meta["open"] or status.startswith(("blocked", "waiting", "hold", "paused")):
+			continue
+		row = progress.get(tid, {})
+		state = row.get("state", "idle")
+		if state == "idle" and status.startswith(("idle", "open")):
+			pending.append((-importance_rank(row.get("importance")), tid))
+		elif state in ACTIVE_STATES and now - row["updated_at"] >= 300:
+			stalled.append(tid)
+	return {"pending": [tid for _, tid in sorted(pending)], "stalled": sorted(stalled)}
+
+
 def register(api):
 	project_dir = getattr(api, "project_dir", None) or os.getcwd()
 	kit_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -563,6 +628,89 @@ def register(api):
 		conn = api.sqlite("task_progress.db")
 		_init_db(conn)
 		return conn
+
+	def cmd_loop_check(args):
+		import sqlite3
+		from contextlib import closing
+		from pathlib import Path
+
+		if args and args not in (["--pause"], ["--resume"]):
+			print("usage: master.py task-loop-check [--pause | --resume]", file=sys.stderr)
+			return 0 if args in (["-h"], ["--help"]) else 2
+		master = sys.modules["__main__"]
+		owner = _loop_owner(master)
+		if not owner:
+			print("skipped: unverified master")
+			return 1
+		pause = Path(api.state_path("task-loop-pause.json"))
+		session = {key: owner[key] for key in ("pid", "lstart", "fence_token")}
+
+		def paused():
+			try:
+				saved = json.loads(pause.read_text(encoding="utf-8"))
+			except FileNotFoundError:
+				return False
+			except ValueError:
+				return None
+			if not isinstance(saved, dict) or saved.keys() != session.keys():
+				return None
+			return saved == session
+
+		def invalid_pause():
+			print("skipped: invalid pause state. Run --pause then --resume to repair.")
+			return 1
+
+		if args:
+			# Serialize changes with claim() so stale callers cannot overwrite a successor's pause.
+			with open(master.GUARD, "a+") as guard:
+				master.lock_ex(guard)
+				if _loop_owner(master) != owner:
+					print("skipped: master changed")
+					return 1
+				if args == ["--pause"]:
+					tmp = pause.with_suffix(".tmp")
+					tmp.write_text(json.dumps(session), encoding="utf-8")
+					tmp.replace(pause)
+					print("task checks paused for this session")
+					return 0
+				status = paused()
+				if status is None:
+					return invalid_pause()
+				if status:
+					pause.unlink()
+				print("session pause cleared. Provider settings still apply.")
+				return 0
+		status = paused()
+		if status is None:
+			return invalid_pause()
+		if status:
+			print("skipped: task checks paused")
+			return 0
+		provider = owner["provider"]
+		settings = master.P.saved_settings(api.state_dir, master.CONFIG)
+		if not master.P.context_limits(provider, master.CONFIG, settings)["task_loop_enabled"]:
+			print("skipped: task loop disabled")
+			return 0
+		path = Path(api.state_path("task_progress.db"))
+		rows = []
+		if path.is_file():
+			with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+				rows = _all_rows(conn)
+		now = time.time()
+		tasks = _loop_tasks(_load_ledger_titles(project_dir), rows, now)
+		if not _loop_quota(api.state_dir, provider, master.CONFIG, settings, now):
+			print("skipped: quota low or unconfirmed")
+			return 0
+		with open(master.GUARD, "a+") as guard:
+			master.lock_ex(guard)
+			if _loop_owner(master) != owner:
+				print("skipped: master changed")
+				return 1
+			status = paused()
+			if status is None:
+				return invalid_pause()
+			print("skipped: task checks paused" if status else json.dumps(tasks))
+		return 0
 
 	def cmd_t_reg(raw_args):
 		usage = (
@@ -958,6 +1106,7 @@ def register(api):
 		args="[--all] [--json] [--next] [--history N]",
 		min_args=0,
 	)
+	api.command("task-loop-check", cmd_loop_check, args="[--pause | --resume]", help="check pending tasks and 5-minute progress stalls once using local quota")
 	api.on("t_add", on_t_add)
 	api.on("t_status", on_t_status)
 	api.on("t_done", on_t_done)

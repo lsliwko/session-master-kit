@@ -1511,7 +1511,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("Last 429 reset", gq2["recovered_note"])
 
 	def test_provider_task_rules_and_delegation_instructions(self):
-		"""Per-provider task activities, custom instructions, and global delegation instructions via dashboard & hook."""
+		"""Provider instructions remain active while legacy activity filters are ignored."""
 		import socket, urllib.request, urllib.error
 		self.assertEqual(self.run_kit("master.py", "claim", "master-routing").returncode, 0)
 		self.set_master_provider("claude")  # This test routes to GPT as a non-master provider, independent of the host running the suite.
@@ -1538,9 +1538,7 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertIsNotNone(snap, "dashboard server did not start")
 
 			gs0 = snap["general_settings"]
-			self.assertIn("editing", gs0["activities_catalog"])
-			self.assertIn("compile/test runs", gs0["activities_catalog"])
-			self.assertIn("searching", gs0["activities_catalog"])
+			self.assertNotIn("activities_catalog", gs0)
 			self.assertEqual(gs0["provider_rules"], {})
 			self.assertEqual({pid: gs0["default_provider_rules"][pid]["complexity"] for pid in ("ollama", "gpt", "claude")}, {"ollama": "very_low", "gpt": "high", "claude": "very_high"})
 			self.assertEqual(gs0["complexity_levels"][0], {"id": "very_low", "label": "Very Low"})
@@ -1556,7 +1554,7 @@ class TestV1050Enhancements(unittest.TestCase):
 				with urllib.request.urlopen(req, timeout=20 if os.name == "nt" else 5) as resp:
 					return resp.status, json.loads(resp.read().decode("utf-8"))
 
-			# Enable multi-provider + per-provider activities & instructions + global delegation instructions
+			# Older clients may still submit activity lists. They do not constrain providers.
 			st, res = _post_gs({
 				"enabled_providers": ["claude", "gpt", "gemini"],
 				"follow_master_only": False,
@@ -1576,18 +1574,20 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertEqual(st, 200)
 			self.assertTrue(res["ok"])
 			gs1 = res["general_settings"]
-			self.assertEqual(gs1["provider_rules"]["gpt"]["activities"], ["editing", "compile/test runs", "code review"])
+			self.assertNotIn("activities", gs1["provider_rules"]["gpt"])
 			self.assertEqual(gs1["provider_rules"]["gpt"]["instructions"], "Use for backend coding and unit tests.")
 			self.assertEqual(gs1["provider_rules"]["gpt"]["complexity"], "very_low")
-			self.assertIn("code review", gs1["activities_catalog"])
+			self.assertNotIn("activities_catalog", gs1)
 			self.assertEqual(gs1["delegation_instructions"], "Prefer light models for quick lookups.")
 
-			# HTML dashboard renders chips, Tasks button, and global instructions textarea
+			# Render the Rules and Model Tiers buttons without the legacy Tasks selector.
 			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
 				page = resp.read().decode("utf-8")
-			self.assertIn("data-gs-tasks-prov='gpt'", page)
-			self.assertIn("Tasks (3)", page)
-			self.assertIn("compile/test runs", page)
+			self.assertIn("data-gs-rules-button='gpt'", page)
+			self.assertIn("data-gs-tiers-prov='gpt'", page)
+			self.assertNotIn("data-gs-tasks-prov", page)
+			self.assertNotIn("smk-pr-acts", page)
+			self.assertNotIn("Add custom activity", page)
 			self.assertIn("Use for backend coding and unit tests.", page)
 			self.assertIn("gs-cplx-chip", page)
 			self.assertIn("Complexity: Very Low", page)
@@ -1602,8 +1602,8 @@ class TestV1050Enhancements(unittest.TestCase):
 			})
 			self.assertEqual(st2, 200)
 			gs2 = res2["general_settings"]
-			self.assertEqual(gs2["provider_rules"]["gpt"]["activities"], ["editing", "compile/test runs", "code review"])
-			self.assertEqual(gs2["provider_rules"]["gemini"], {"activities": ["web"], "instructions": "", "complexity": ""})
+			self.assertEqual(gs2["provider_rules"]["gpt"], gs1["provider_rules"]["gpt"])
+			self.assertNotIn("gemini", gs2["provider_rules"])
 
 			# main-context-hook surfaces PROVIDER POLICY + cli hint + PROVIDER ROUTING + DELEGATION INSTRUCTIONS
 			hook_in = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "s-route"})
@@ -1781,8 +1781,8 @@ class TestV1050Enhancements(unittest.TestCase):
 			rules = gs_res["general_settings"]["provider_rules"]
 			self.assertIn("gpt", rules)
 			self.assertIn("ollama", rules)
-			self.assertIn("editing", rules["gpt"]["activities"])
-			self.assertIn("searching", rules["ollama"]["activities"])
+			self.assertNotIn("activities", rules["gpt"])
+			self.assertNotIn("activities", rules["ollama"])
 			self.assertTrue(rules["gpt"]["instructions"])
 			self.assertTrue(rules["ollama"]["instructions"])
 			self.assertEqual(rules["gpt"]["complexity"], "high")

@@ -111,15 +111,63 @@ class TestRouting(unittest.TestCase):
                  "quota_thresholds": {"warn_below_pct": 22}}
         self.settings.write_text(json.dumps(prior))
         values = {"gpt": {"mid": "custom-mid", "deep": "custom-deep"}}
-        prior["model_tiers"] = values
-        self.settings.write_text(json.dumps(prior))
-        gs = {"model_tiers": self.p.model_tiers({}, self.p.saved_settings(self.root, {}))}
+        ok, result = self.d._save_general_settings(model_tiers=values)
+        self.assertTrue(ok, result)
+        gs = result["general_settings"]
         settings = self.p.saved_settings(self.root, {})
         self.assertEqual(settings["provider_rules"], prior["provider_rules"])
         self.assertEqual(settings["quota_thresholds"], prior["quota_thresholds"])
         self.assertEqual(self.p.resolve_model_tier("mid", "gpt", {}, settings), "custom-mid")
         self.assertEqual(self.p.resolve_model_tier("top", "gpt", {}, settings), "gpt-6.2-astra")
         self.assertEqual(self.p.premium_tier("custom-deep", "gpt", gs["model_tiers"]), "deep")
+
+    def test_activity_metadata_survives_rule_updates(self):
+        legacy = {"activities": ["review", "custom"], "agent_context": 90000,
+                  "task_loop_enabled": False, "legacy_tag": "keep"}
+        self.settings.write_text(json.dumps({"provider_rules": {"gpt": legacy}}))
+        for update in ({"provider_rules": {"gpt": {"instructions": "Review", "complexity": "high"}}},
+                       {"provider_rules": {"gpt": {"instructions": "", "complexity": "", "activities": []}}},
+                       {"apply_default_rules": True}):
+            ok, result = self.d._save_general_settings(**update)
+            self.assertTrue(ok, result)
+            rule = result["general_settings"]["provider_rules"]["gpt"]
+            self.assertNotIn("activities", rule)
+            saved = json.loads(self.settings.read_text())["provider_rules"]["gpt"]
+            for key, value in legacy.items():
+                self.assertEqual(saved[key], value)
+        self.assertTrue(self.d._save_general_settings(provider_rules={"gpt": None})[0])
+        self.assertNotIn("gpt", json.loads(self.settings.read_text())["provider_rules"])
+
+    def test_dashboard_tier_changes(self):
+        self.m.CONFIG["model_tiers"] = {"gpt": {"mid": "project-mid"}}
+        save = self.d._save_general_settings
+        ok, result = save(model_tiers={"gpt": {"mid": "custom-mid"}, "claude": {"top": "custom-top"}})
+        self.assertTrue(ok, result)
+        ok, result = save(model_tiers={"gpt": {"light": " custom/light:1 "}})
+        self.assertTrue(ok, result)
+        gs = self.d._read_general_settings()
+        catalog = {pc["id"]: pc["model_tiers"] for pc in gs["providers_catalog"]}
+        self.assertEqual(catalog, gs["model_tiers"])
+        self.assertEqual(catalog["gpt"]["mid"], "custom-mid")
+        self.assertEqual(catalog["gpt"]["light"], "custom/light:1")
+        self.assertEqual(catalog["claude"]["top"], "custom-top")
+        defaults = gs["default_model_tiers"]["gpt"]
+        self.assertEqual(defaults["mid"], "project-mid")
+        ok, result = save(model_tiers={"gpt": defaults})
+        self.assertTrue(ok, result)
+        self.assertEqual(result["general_settings"]["model_tiers"]["gpt"], defaults)
+        saved = json.loads(self.settings.read_text())["model_tiers"]
+        self.assertNotIn("gpt", saved)
+        self.assertEqual(saved["claude"]["top"], "custom-top")
+        self.m.CONFIG["model_tiers"]["gpt"]["mid"] = "new-project-mid"
+        self.assertEqual(self.d._read_general_settings()["model_tiers"]["gpt"]["mid"], "new-project-mid")
+        before = self.settings.read_bytes()
+        for invalid in ([], {"unknown": {}}, {"gpt": []}, {"gpt": {"bad": "id"}},
+                        {"gpt": {"mid": ""}}, {"gpt": {"mid": 3}}, {"gpt": {"top": "bad model"}},
+                        {"gpt": {"mid": "valid", "deep": "x" * 121}}):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(save(model_tiers=invalid)[0])
+                self.assertEqual(self.settings.read_bytes(), before)
 
 
 

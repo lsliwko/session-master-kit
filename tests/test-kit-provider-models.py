@@ -79,7 +79,6 @@ def test_dashboard_provider_catalog_filters_and_messages():
 		with mock.patch.object(D.M, "read_lock", return_value={"provider": "ollama"}), \
 			mock.patch.object(D.P, "probe_ollama_models", return_value=("available", ["installed:latest"])), \
 			mock.patch.object(D, "_general_settings_path", return_value=os.path.join(tempfile.gettempdir(), "missing-general-settings.json")), \
-			mock.patch.object(D, "_available_activities", return_value=[]), \
 			mock.patch.object(D, "_detect_provider_available", return_value=False):
 			catalog = D._read_general_settings()["providers_catalog"]
 			local = next(row for row in catalog if row["id"] == "ollama")
@@ -116,20 +115,20 @@ def test_provider_task_defaults():
 		mock.patch.object(D, "MQ", None), mock.patch.object(D, "PQ", None), \
 		mock.patch.object(D.P, "probe_ollama_models", return_value=("empty", [])), \
 		mock.patch.object(D, "_detect_provider_available", return_value=False):
-		with open(os.path.join(tmp, "session-stats.jsonl"), "w", encoding="utf-8") as f:
-			f.write(json.dumps({"activities": {"other": {}, "editing": {}}}) + "\n")
-		settings = D._read_general_settings(extra_activities=["other", "editing"])
-		activities = settings["activities_catalog"]
-		assert set(activities) == set(D._DEFAULT_ACTIVITY_NAMES) | {"other", "audit", "review"}
+		settings = D._read_general_settings()
+		assert "activities_catalog" not in settings
+		assert all("activities" not in pc for pc in settings["providers_catalog"])
 		defaults = settings["default_provider_rules"]
 		assert len(defaults) == 11 and set(defaults) == set(D.P.PROVIDERS)
 		for pid, rule in defaults.items():
-			assert rule["activities"] == activities
+			assert "activities" not in rule
 			assert rule["complexity"] == {"claude": "very_high", "gemini": "very_high", "ollama": "very_low", "gpt": "high"}.get(pid, "medium")
 		ok, result = D._save_general_settings(apply_default_rules=["gpt", "gemini"])
 		assert ok and result["general_settings"]["enabled_providers"] == ["gpt"]
 		rules = result["general_settings"]["provider_rules"]
-		assert rules["gpt"] == config["general_settings"]["provider_rules"]["gpt"]
+		assert rules["gpt"] == {"complexity": "low", "instructions": "Keep me"}
+		with open(D._general_settings_path(), encoding="utf-8") as f:
+			assert json.load(f)["provider_rules"]["gpt"]["activities"] == ["review"]
 		assert rules["gemini"] == defaults["gemini"]
 		ok, result = D._save_general_settings(enabled_providers=["gpt", "claude", "ollama"], apply_default_rules=True)
 		assert ok and result["general_settings"]["enabled_providers"] == ["gpt", "claude", "ollama"]

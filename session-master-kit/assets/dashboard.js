@@ -1888,19 +1888,13 @@
         cb.checked = enabled.indexOf(cb.dataset.gsProv) !== -1;
       });
       (gs.providers_catalog || []).forEach(function(pc) {
-        const acts = pc.activities || [];
         const instr = (pc.instructions || '').trim();
         const complexity = (pc.complexity || '').trim();
-        const hasRules = Boolean(acts.length || instr || complexity);
-        const tbtn = listEl.querySelector('.gs-tasks-btn[data-gs-tasks-prov="' + pc.id + '"]');
-        if (tbtn) {
-          tbtn.textContent = acts.length ? ('Tasks (' + acts.length + ')') : (instr || complexity ? 'Tasks ·' : 'Tasks');
-          tbtn.classList.toggle('active', hasRules);
-        }
+        const rulesBtn = listEl.querySelector('[data-gs-rules-button="' + pc.id + '"]');
+        if (rulesBtn) rulesBtn.classList.toggle('active', Boolean(instr || complexity));
         const rEl = listEl.querySelector('.gs-prov-rules[data-gs-rules-prov="' + pc.id + '"]');
         if (rEl) {
           let rhtml = '';
-          acts.forEach(function(a) { rhtml += '<span class="gs-act-chip">' + esc(a) + '</span>'; });
           if (complexity) {
             const complexityLabel = ((gs.complexity_levels || []).find(function(level) { return level.id === complexity; }) || { label: complexity }).label;
             rhtml += '<span class="gs-cplx-chip">Complexity: ' + esc(complexityLabel) + '</span>';
@@ -1950,32 +1944,68 @@
         if (typeof onDone === 'function') onDone({ ok: false, data: { error: String(err) } });
       });
     }
+    function openModelTiersModal(pid) {
+      const pc = catalogById[pid];
+      if (!pc) return;
+      const defaults = data.general_settings.default_model_tiers[pid];
+      const tiers = ['light', 'mid', 'top', 'deep'];
+      titleEl.textContent = 'Model Tiers · ' + pc.label;
+      subEl.textContent = 'Use mid for routine work. Top and deep require a linked task and a justification for registered briefs.';
+      let html = '<form id="smk-tiers-form" class="t-form"><div class="t-grid">';
+      tiers.forEach(function(tier) {
+        html += '<div class="t-field"><label for="smk-pr-' + tier + '">' + tier + '</label>'
+          + '<input type="text" required maxlength="120" class="t-input" id="smk-pr-' + tier + '" value="' + esc(pc.model_tiers[tier]) + '"></div>';
+      });
+      html += '</div><div class="q-actions"><button type="submit" id="smk-pr-save" class="btn-primary">Save Tiers</button>'
+        + '<button type="button" id="smk-pr-reset-tiers" class="reset-btn">Use project defaults</button>'
+        + '<span id="smk-pr-status" class="q-status"></span></div></form>';
+      bodyEl.innerHTML = html;
+      const form = document.getElementById('smk-tiers-form');
+      const status = document.getElementById('smk-pr-status');
+      const save = document.getElementById('smk-pr-save');
+      let reset = false;
+      document.getElementById('smk-pr-reset-tiers').addEventListener('click', function() {
+        reset = true;
+        tiers.forEach(function(tier) { document.getElementById('smk-pr-' + tier).value = defaults[tier]; });
+      });
+      form.addEventListener('submit', function(ev) {
+        ev.preventDefault();
+        if (save.disabled) return;
+        const changes = {};
+        tiers.forEach(function(tier) {
+          const value = document.getElementById('smk-pr-' + tier).value.trim();
+          if (reset || value !== catalogById[pid].model_tiers[tier]) changes[tier] = value;
+        });
+        const submitted = modalInputs();
+        save.disabled = true;
+        status.textContent = 'Saving...';
+        saveGeneralSettings({ model_tiers: { [pid]: changes } }, function(res) {
+          if (!form.isConnected) return;
+          save.disabled = false;
+          if (res.ok) {
+            originalInputs = submitted;
+            if (modalInputs() === submitted) closeModal();
+            else status.textContent = 'Saved. New edits are pending.';
+          } else {
+            status.className = 'q-status err';
+            status.textContent = (res.data && res.data.error) || 'Failed to save';
+          }
+        });
+      });
+      originalInputs = modalInputs();
+      modalOpen = true;
+      modal.classList.add('open');
+      modal.setAttribute('aria-hidden', 'false');
+      if (badgeEl) badgeEl.textContent = origBadge + ' · refresh paused';
+    }
     function openProviderRulesModal(pid) {
       const pc = catalogById[pid];
       if (!pc) return;
       const gs = data.general_settings || {};
-      const selected = new Set(pc.activities || []);
-      const allActs = [];
-      ((gs.activities_catalog || []).concat(pc.activities || [])).forEach(function(a) {
-        const s = String(a || '').trim();
-        if (s && allActs.indexOf(s) === -1) allActs.push(s);
-      });
-      titleEl.innerHTML = 'Sub-Agent Tasks · ' + esc(pc.label);
-      subEl.textContent = 'Specify which activities and free-text instructions apply when delegating to ' + pc.label;
+      titleEl.textContent = 'Provider Rules · ' + pc.label;
+      subEl.textContent = 'All providers can handle any task. Configure limits and delegation instructions for ' + pc.label + '.';
       let html = '<form id="smk-pr-form" class="t-form">';
-      html += '<div class="t-field"><div class="gs-act-bar"><label>Activities (leave empty = any task)</label>'
-        + '<span class="gs-act-links"><button type="button" id="smk-pr-default">Use default</button>'
-        + '<button type="button" id="smk-pr-all">Select all</button>'
-        + '<button type="button" id="smk-pr-none">Clear</button></span></div>'
-        + '<div class="gs-act-grid" id="smk-pr-acts">';
-      allActs.forEach(function(act) {
-        const isChk = selected.has(act);
-        html += '<label class="gs-act-opt' + (isChk ? ' checked' : '') + '">'
-          + '<input type="checkbox" value="' + esc(act) + '"' + (isChk ? ' checked' : '') + '> ' + esc(act) + '</label>';
-      });
-      html += '</div>';
-      html += '<div class="gs-act-add"><input id="smk-pr-custom" type="text" class="t-input" maxlength="80" placeholder="Add custom activity (e.g. code review, sql tuning)...">'
-        + '<button type="button" id="smk-pr-add" class="reset-btn">+ Add</button></div></div>';
+      html += '<button type="button" id="smk-pr-default" class="reset-btn">Use default instructions and complexity</button>';
       html += '<div class="t-grid">';
       [['master_context','Master context'],['agent_context','Sub-agent context']].forEach(function(pair) {
         html += '<div class="t-field"><label for="smk-pr-' + pair[0] + '">' + pair[1] + ' (tokens)</label>'
@@ -1994,88 +2024,38 @@
         + '<span id="smk-pr-status" class="q-status"></span></div></form>';
       bodyEl.innerHTML = html;
       const formEl = document.getElementById('smk-pr-form');
-      const gridEl = document.getElementById('smk-pr-acts');
-      const customInp = document.getElementById('smk-pr-custom');
-      const addBtn = document.getElementById('smk-pr-add');
+      const saveBtn = document.getElementById('smk-pr-save');
       const instrEl = document.getElementById('smk-pr-instr');
       const complexityEl = document.getElementById('smk-pt-complexity');
-      const allBtn = document.getElementById('smk-pr-all');
-      const noneBtn = document.getElementById('smk-pr-none');
       const dfltBtn = document.getElementById('smk-pr-default');
       const clearBtn = document.getElementById('smk-pr-clear');
       const stEl = document.getElementById('smk-pr-status');
-      function bindOpt(lbl) {
-        const cb = lbl.querySelector('input[type="checkbox"]');
-        if (!cb) return;
-        cb.addEventListener('change', function() {
-          lbl.classList.toggle('checked', cb.checked);
-        });
-      }
-      if (gridEl) gridEl.querySelectorAll('.gs-act-opt').forEach(bindOpt);
-      function addCustomActivity() {
-        if (!customInp || !gridEl) return;
-        const val = customInp.value.trim();
-        if (!val) return;
-        let existingCb = null;
-        gridEl.querySelectorAll('input[type="checkbox"]').forEach(function(cb) {
-          if (cb.value.toLowerCase() === val.toLowerCase()) existingCb = cb;
-        });
-        if (existingCb) {
-          existingCb.checked = true;
-          if (existingCb.parentElement) existingCb.parentElement.classList.add('checked');
-        } else {
-          const lbl = document.createElement('label');
-          lbl.className = 'gs-act-opt checked';
-          const cb = document.createElement('input');
-          cb.type = 'checkbox';
-          cb.value = val;
-          cb.checked = true;
-          lbl.appendChild(cb);
-          lbl.appendChild(document.createTextNode(' ' + val));
-          gridEl.appendChild(lbl);
-          bindOpt(lbl);
-        }
-        customInp.value = '';
-      }
-      if (addBtn) addBtn.addEventListener('click', addCustomActivity);
-      if (customInp) customInp.addEventListener('keydown', function(ev) {
-        if (ev.key === 'Enter') { ev.preventDefault(); addCustomActivity(); }
-      });
       if (dfltBtn) dfltBtn.addEventListener('click', function() {
         const dflts = (data.general_settings && data.general_settings.default_provider_rules) || {};
         const d = dflts[pid];
-        if (!d || !gridEl) return;
-        allBtn.click();
+        if (!d) return;
         if (instrEl && d.instructions) instrEl.value = d.instructions;
         if (complexityEl) complexityEl.value = d.complexity || '';
       });
-      if (allBtn) allBtn.addEventListener('click', function() {
-        if (!gridEl) return;
-        gridEl.querySelectorAll('.gs-act-opt').forEach(function(lbl) {
-          const cb = lbl.querySelector('input[type="checkbox"]');
-          if (cb) { cb.checked = true; lbl.classList.add('checked'); }
-        });
-      });
-      if (noneBtn) noneBtn.addEventListener('click', function() {
-        if (!gridEl) return;
-        gridEl.querySelectorAll('.gs-act-opt').forEach(function(lbl) {
-          const cb = lbl.querySelector('input[type="checkbox"]');
-          if (cb) { cb.checked = false; lbl.classList.remove('checked'); }
-        });
-      });
       function submitRules(ruleObj) {
+        if (saveBtn.disabled) return;
+        saveBtn.disabled = clearBtn.disabled = true;
+        const submitted = modalInputs();
         if (stEl) { stEl.className = 'q-status muted'; stEl.textContent = 'Saving...'; }
         ['master_context','agent_context'].forEach(function(key) {
           const value = Number(document.getElementById('smk-pr-' + key).value);
-          if (value !== pc[key]) ruleObj[key] = value;
+          if (value !== catalogById[pid][key]) ruleObj[key] = value;
         });
         ruleObj.task_loop_enabled = document.getElementById('smk-pr-loop').checked;
         const prPayload = {};
         prPayload[pid] = ruleObj;
         saveGeneralSettings({ provider_rules: prPayload }, function(res) {
+          if (!formEl.isConnected) return;
+          saveBtn.disabled = clearBtn.disabled = false;
           if (res.ok) {
-            if (stEl) { stEl.className = 'q-status ok'; stEl.textContent = 'Saved!'; }
-            setTimeout(closeModal, 220);
+            originalInputs = submitted;
+            if (modalInputs() === submitted) closeModal();
+            else stEl.textContent = 'Saved. New edits are pending.';
           } else {
             if (stEl) { stEl.className = 'q-status err'; stEl.textContent = (res.data && res.data.error) || 'Failed to save'; }
           }
@@ -2083,15 +2063,12 @@
       }
       if (formEl) formEl.addEventListener('submit', function(ev) {
         ev.preventDefault();
-        const acts = gridEl
-          ? Array.from(gridEl.querySelectorAll('input[type="checkbox"]:checked')).map(function(cb) { return cb.value; })
-          : [];
-        const instr = instrEl ? instrEl.value.trim() : '';
-        submitRules({ activities: acts, instructions: instr, complexity: complexityEl ? complexityEl.value : '' });
+        submitRules({ instructions: instrEl.value.trim(), complexity: complexityEl.value });
       });
       if (clearBtn) clearBtn.addEventListener('click', function() {
-        if (complexityEl) complexityEl.value = '';
-        submitRules({ activities: [], instructions: '', complexity: '' });
+        instrEl.value = '';
+        complexityEl.value = '';
+        submitRules({ instructions: '', complexity: '' });
       });
       originalInputs = modalInputs();
       modalOpen = true;
@@ -2172,7 +2149,7 @@
         }
         const payload = { enabled_providers: checked, follow_master_only: false };
         const pc = catalogById[cb.dataset.gsProv];
-        if (cb.checked && pc && !pc.is_master && !(pc.activities || []).length && !(pc.instructions || '').trim() && !(pc.complexity || '').trim()) {
+        if (cb.checked && pc && !pc.is_master && !(pc.instructions || '').trim() && !(pc.complexity || '').trim()) {
           payload.apply_default_rules = [cb.dataset.gsProv];
         }
         saveGeneralSettings(payload);
@@ -2184,11 +2161,18 @@
         saveGeneralSettings({ apply_default_rules: true });
       });
     }
-    document.querySelectorAll('.gs-tasks-btn[data-gs-tasks-prov]').forEach(function(btn) {
+    document.querySelectorAll('[data-gs-tiers-prov]').forEach(function(btn) {
       btn.addEventListener('click', function(ev) {
         ev.preventDefault();
         ev.stopPropagation();
-        openProviderRulesModal(btn.dataset.gsTasksProv);
+        openModelTiersModal(btn.dataset.gsTiersProv);
+      });
+    });
+    document.querySelectorAll('[data-gs-rules-button]').forEach(function(btn) {
+      btn.addEventListener('click', function(ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        openProviderRulesModal(btn.dataset.gsRulesButton);
       });
     });
     document.querySelectorAll('.gs-quota-btn[data-gs-quota-prov]').forEach(function(btn) {

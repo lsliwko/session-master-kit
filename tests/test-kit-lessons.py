@@ -202,11 +202,16 @@ ok(b"CONTEXT CAP" in r.stdout, "hook input from inside a sub-agent (agent_id + m
 
 # ---- lesson 7: main-session context hook (every user message) ----
 MCH = os.path.join(P, "session-master-kit", "main-context-hook.py")
+# Lesson 6 claims a provider. Its independent routing notice must not affect context-only assertions.
+context_state = os.path.join(T, "main-context-state")
+context_env = dict(BASE, SESSION_MASTER_DIR=context_state, CLAUDE_MASTER_DIR=context_state)
 def mhook(tp, **extra):
 	d = dict({"session_id": "sess", "transcript_path": tp, "hook_event_name": "UserPromptSubmit"}, **extra)
-	return subprocess.run([sys.executable, "-I", MCH], input=json.dumps(d).encode(), stdout=subprocess.PIPE, env=BASE, timeout=30).stdout.decode()
+	return subprocess.run([sys.executable, "-I", MCH], input=json.dumps(d).encode(), stdout=subprocess.PIPE, env=context_env, timeout=30, check=True).stdout.decode()
 m1 = transcript(os.path.join(T, "tr", "m1.jsonl"), 150000)
 ok(mhook(m1) == "", "main-context: 150k -> no output")
+rc, out = run("--check", m1, script=MCH, env=context_env)
+ok(rc == 0 and "150k" in out and "-> ok" in out, "main-context --check: 150k -> ok (exit 0)")
 m2 = transcript(os.path.join(T, "tr", "m2.jsonl"), 250000)
 o = mhook(m2)
 ok("suggest a new session" in o and "TIME FOR NEW SESSION" not in o, "main-context: 250k -> soft suggestion only")
