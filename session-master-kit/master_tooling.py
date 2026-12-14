@@ -1,0 +1,1004 @@
+# master_tooling.py: part of master.py, run inside its namespace by master._include("master_tooling") (v5 tooling: after-demo, briefs, keep/close, caffeine, tooling_main). Code moved verbatim.
+# per-project settings of the v5 tooling region below; override in session-master-kit/session-master.json under "tooling" (see INSTRUCTIONS.md)
+TOOLING = {
+	"busy": [],	# processes that mean "a demo/dev server/long run is open": [{"exe": "java", "regex": "...", "game": true}, {"exe": "bash|sh", "arg": 1, "regex": "run-demos[.]sh$"}]
+	"template": KIT_REL + "/templates/brief-template.md",	# 10.0.0: default = the kit folder's templates/
+	"handover_template": KIT_REL + "/templates/handover-template.md",	# 10.0.0: named in the HANDOVER TOO BIG line
+	"briefs_dir": KIT_REL + "/briefs",	# 9.4.0 brief files; 10.0.0 default = <kit folder>/briefs
+	"brief_write": True,	# 10.0.0: False = `brief` prints the skeleton instead of writing briefs_dir/JOB.md
+	"status_dir": "docs/agent-status",
+	"questions_file": "docs/open-questions.md",
+	"tasks_file": "docs/open-tasks.md",
+	"skip_dirs": [],	# top-level folders never looked into (procs "recent:", handover-age), e.g. ["backup", "assets"]
+	"max_load": 12,	# 9.3.0: brief/agent-add WARN when the 1-minute load is higher (no load average on Windows: skipped)
+	"max_heavy_agents": 4,	# 9.3.0: brief/agent-add WARN when this many registered agents are RUNNING
+	"agent_cache_dir": None,	# 9.6.0: folder with one work folder per agent job (keep-list shows which exist), e.g. "~/.cache/myproj/agents"
+	"keep_days": 14,	# 9.6.0: keep-list reads status files changed in the last N days
+	"close_scan_days": 14,	# 9.6.0: claim/status-all offer close-status for status files changed in the last N days
+	"code_exts": None,	# 9.6.0: source extensions that make an agent a code agent (None = common languages)
+	"build_check": None,	# 9.6.0: argv whose exit 1 = build stale, e.g. ["python3", "-I", "session-master-kit/build-stale.py", "--src", "src", "--out", "build"]
+	"build_cmd": None,	# 9.6.0: how to compile, shown in the "compile now" hint
+	"pitfalls": [
+		"PITFALL: source edits go through the Edit tool (keeps line endings and exact bytes); scripted rewrites (python/sed) only for byte-safe data files: an inline rewrite once cut a wrong brace -> hundreds of compile errors.",
+		"PITFALL: never wait for a process with `pgrep -f PATTERN` inside a `bash -c`/zsh command line: the waiting shell matches itself. Wait on a PID, or ask the master for `master.py after-demo`.",
+		"Never open a visible window or demo; only the master shows things to the user.",
+		"Never build into the shared output folder; only into your own.",
+		"Prompts, rules and tools live in the repo, never only in ~/.cache, scratchpad or agent folders; new rules go into the matching docs HOW TO.",
+		"Report exactly the 6 lines below (details in the status file); leave no processes running; tell the master which long processes you registered (master.py proc-add).",
+	],
+}
+TOOLING.update(CONFIG.get("tooling", {}))
+HANDOVER_TEMPLATE = TOOLING.get("handover_template") or KIT_REL + "/templates/handover-template.md"
+
+
+# ==== session tooling v5 (GENERIC region; generic region of the session-master kit) ====
+# after-demo queue, open-questions file, brief skeleton. Per-project settings come from the dict TOOLING defined above this region.
+STATE_DIR = os.path.dirname(PROCS)
+AFTER_Q = os.path.join(STATE_DIR, "after-demo-queue.json")
+AFTER_SEQ = os.path.join(STATE_DIR, "after-demo.seq")
+AFTER_LOG = os.path.join(STATE_DIR, "after-demo.log")
+AFTER_DONE = os.path.join(STATE_DIR, "after-demo-done.jsonl")
+AFTER_WATCH_LOCK = os.path.join(STATE_DIR, "after-demo-watcher.lock")
+
+
+def _read_json(path, default):
+	try:
+		with open(path) as f:
+			return json.load(f)
+	except Exception:
+		return default
+
+
+def _write_json(path, data):
+	tmp = path + ".tmp"
+	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+	with open(tmp, "w") as f:
+		json.dump(data, f, indent=1)
+	os.replace(tmp, path)
+
+
+BUSY_RULES = json.loads(os.environ["AFTER_DEMO_BUSY"]) if os.environ.get("AFTER_DEMO_BUSY") else TOOLING.get("busy", [])	# env: tests only
+
+
+def busy_matches(games_only=False):
+	"""Live processes that mean 'a demo is open' (TOOLING['busy']: {exe, regex, arg?}). Matched HERE on parsed `ps` output, never by a
+	pgrep pattern inside a shell command line: such a pattern matches the waiting shell itself (PITFALL 2026-12-02, deadlock)."""
+	found = []
+	flags = re.IGNORECASE if is_windows() else 0
+	for r in proc_rows():
+		if r["pid"] == os.getpid() or not r["cmd"]:
+			continue
+		toks = cmd_tokens(r["cmd"])
+		if not toks:
+			continue
+		exe = exe_name(r["cmd"])
+		for b in BUSY_RULES:
+			if (games_only and not b.get("game")) or not re.fullmatch(b.get("exe", ".*"), exe, flags):
+				continue
+			arg = b.get("arg")
+			text = " ".join(toks[1:]) if arg is None else (toks[arg] if len(toks) > arg else "")
+			if re.search(b["regex"], text):
+				found.append((r["pid"], r["cmd"][:110]))
+				break
+	return found
+
+
+def _log(msg):
+	with open(AFTER_LOG, "a") as f:
+		f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+
+
+def _watcher_running():
+	fd = open(AFTER_WATCH_LOCK, "a+")
+	try:
+		if lock_try(fd):
+			lock_un(fd)
+			return False
+		return True
+	finally:
+		fd.close()
+
+
+def after_demo_add(cmd, pid=None, owner="master"):
+	os.makedirs(STATE_DIR, exist_ok=True)
+	if pid is not None and not alive(pid):
+		sys.exit(f"pid {pid} is not running")
+	with open(GUARD, "a+") as g:
+		lock_ex(g)
+		q = _read_json(AFTER_Q, [])
+		try:
+			seq = int(open(AFTER_SEQ).read().strip() or 0) + 1
+		except Exception:
+			seq = 1
+		open(AFTER_SEQ, "w").write(str(seq))
+		q.append({"id": seq, "cmd": cmd, "cwd": os.getcwd(), "pid": pid, "lstart": proc_start_time(pid) if pid else None,
+		          "from": owner, "added": time.strftime("%Y-%m-%d %H:%M:%S")})
+		_write_json(AFTER_Q, q)
+		pos = len(q)
+	spawned = None
+	if not _watcher_running():
+		# 9.3.0 (kit gap 4): DETACHED (new session, parent = init, own log), so it outlives the session that queued it; registered as
+		# detached -> `claim` adopts it like other detached processes
+		spawned = spawn_detached([sys.executable, "-I", os.path.abspath(__file__), "after-demo-watch"], AFTER_LOG)
+		time.sleep(0.5)
+		try:
+			proc_add(owner, spawned, "after-demo queue watcher (runs queued commands when the open demo closes)", log=AFTER_LOG, detached=True)
+		except SystemExit:
+			pass
+	wait = f"pid {pid} ends" if pid else "no demo is open (" + ("a demo is open now" if busy_matches() else "none open now: starts at once") + ")"
+	print(f"queued #{seq} (position {pos}): {cmd!r}; runs when {wait}; log {AFTER_LOG}; watcher {'started DETACHED pid ' + str(spawned) if spawned else 'already running'}")
+	plugin_event("after_demo_queued", id=seq, command=cmd, pid=pid, owner=owner, position=pos, log_path=AFTER_LOG,
+	             queue_path=AFTER_Q)	# 10.1.0
+	return seq
+
+
+def after_demo_watch():
+	"""Detached watcher: runs queued commands in order. Head entry waits for its PID, else for 'no demo open' for 2 polls in a row.
+	No time limit. Ends when the queue is empty (the next `after-demo` starts a new one)."""
+	poll = float(os.environ.get("AFTER_DEMO_POLL", "3"))
+	wfd = open(AFTER_WATCH_LOCK, "a+")
+	for _ in range(10):
+		if lock_try(wfd):
+			break
+		time.sleep(0.3)
+	else:
+		return
+	_log(f"watcher pid {os.getpid()} started")
+	while True:
+		with open(GUARD, "a+") as g:
+			lock_ex(g)
+			q = _read_json(AFTER_Q, [])
+			if not q:
+				lock_un(wfd)	# released under the guard: an add that comes later starts a new watcher
+				wfd.close()
+				_log("queue empty, watcher ends")
+				return
+			e = q[0]
+		if e.get("pid"):
+			while alive(e["pid"]) and proc_start_time(e["pid"]) == e.get("lstart"):
+				time.sleep(poll)
+		else:
+			quiet = 0
+			while quiet < 2:
+				quiet = 0 if busy_matches() else quiet + 1
+				time.sleep(poll)
+		_log(f"#{e['id']} start: {e['cmd']}")
+		cwd = e["cwd"] if os.path.isdir(e.get("cwd", "")) else REPO
+		with open(AFTER_LOG, "a") as lf:
+			rc = run_shell(e["cmd"], cwd, lf)
+		_log(f"#{e['id']} finished rc={rc}")
+		with open(GUARD, "a+") as g:
+			lock_ex(g)
+			q = [x for x in _read_json(AFTER_Q, []) if x["id"] != e["id"]]
+			_write_json(AFTER_Q, q)
+			with open(AFTER_DONE, "a") as f:
+				f.write(json.dumps({"id": e["id"], "cmd": e["cmd"], "rc": rc, "finished": time.strftime("%Y-%m-%d %H:%M:%S")}) + "\n")
+		plugin_event("after_demo_done", id=e["id"], command=e["cmd"], rc=rc, owner=e.get("from"), log_path=AFTER_LOG,
+		             done_path=AFTER_DONE)	# 10.1.0 (in the detached watcher process)
+
+
+def after_demo_list():
+	q = _read_json(AFTER_Q, [])
+	print(f"watcher: {'RUNNING' if _watcher_running() else 'not running'}; demo open now: {'YES ' + str(busy_matches()[:2]) if busy_matches() else 'no'}")
+	for e in q:
+		print(f"#{e['id']} (added {e['added']}, from {e['from']}) waits for {'pid ' + str(e['pid']) if e.get('pid') else 'no demo open'}: {e['cmd']}")
+	if not q:
+		print("queue empty")
+	for l in tail(AFTER_LOG, 4):
+		print(f"    log| {l}")
+
+
+def after_demo_clear():
+	with open(GUARD, "a+") as g:
+		lock_ex(g)
+		n = len(_read_json(AFTER_Q, []))
+		_write_json(AFTER_Q, [])
+	print(f"cleared {n} queued command(s) (a command already running continues)")
+
+
+# ---- brief skeleton (user 2026-12-02: briefs written from the template by a script) ----
+def _norm(s):
+	return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def briefs_dir():
+	"""tooling.briefs_dir (relative to the project), default <kit folder>/briefs (10.0.0; was tools/session-master/briefs)."""
+	return TOOLING.get("briefs_dir") or KIT_REL + "/briefs"
+
+
+def name_job_after_tasks(job, tasks):
+	"""T85: sub-agents should be named after the task numbers they serve. NON-breaking: the job is never renamed (callers pass the
+	same name to agent-done/agent-add); one hint line is printed when the job lacks a served task id."""
+	if not tasks:
+		print("# master.py brief: hint: link the tasks with --task N[,N] and name jobs after them, e.g. t60-t63-%s" % job, file=sys.stderr)
+		return job
+	if any(not re.search(r"(?<![0-9a-z])t%d(?![0-9])" % n, job.lower()) for n in dict.fromkeys(tasks)):
+		print("# master.py brief: hint: name jobs after their tasks, e.g. %s-%s" % ("-".join("t%d" % n for n in dict.fromkeys(tasks)), job), file=sys.stderr)
+	return job
+
+
+def brief(job, model="mid", board=None, owner=None, register=True, continues=None, tasks=None, provider=None, reason=None, repo=None):
+	# Resolve relative tiers in the target provider, independent of the master session's model.
+	provider = provider or session_provider() or P.env_provider_hint() or (read_lock() or {}).get("provider") or "claude"
+	if provider not in P.PROVIDERS:
+		sys.exit("Unknown provider: " + str(provider))
+	settings = P.saved_settings(STATE, CONFIG)
+	tiers = P.model_tiers(CONFIG, settings)
+	requested = model.strip().lower() or "mid"
+	model = P.resolve_model_tier(requested if requested in tiers[provider] else model, provider, CONFIG, settings)
+	tier = requested if requested in ("top", "deep") else P.premium_tier(model, provider, tiers)
+	if tier:
+		reason = " ".join((reason or "").split())
+		if not 20 <= len(reason) <= 500:
+			sys.exit("--model fable needs --fable-reason or --model-reason (20–500 characters)" if "fable" in model.lower() else
+			         "Top and deep sub-agents need --model-reason (20–500 characters)")
+		if register and not tasks:
+			sys.exit("Top and deep sub-agents need --task N[,N] for the justification")
+		if register:
+			# Check the whole group before writing. Use normal master-fenced ledger writes.
+			ledger = _submod("ledger")
+			known = {ev.get("id") for ev in ledger.ledger_events(False) if ev.get("kind") == "t" and ev.get("event") == "add"}
+			if any(n not in known for n in tasks):
+				sys.exit("Each top or deep sub-agent task must exist in the task ledger")
+			ledger_append([{"kind": "t", "event": "model_reason", "id": n, "agent": job, "provider": provider,
+			                "model": model, "tier": tier, "reason": reason} for n in tasks])
+	job = name_job_after_tasks(job, tasks)	# T85
+	tpl_path = os.path.join(REPO, TOOLING.get("template") or KIT_REL + "/templates/brief-template.md")
+	text = open(tpl_path).read()
+	m = re.search(r"(?s)```\n(.*?)\n```", text)
+	if not m:
+		sys.exit(f"no ``` block in {tpl_path}")
+	b = m.group(1)
+	if re.search(r"-\d{8}$", job):	# job already dated: no doubled date in the status file name
+		b = b.replace("<job>-<yyyymmdd>", job)
+	b = b.replace("<job>", job).replace("<yyyymmdd>", time.strftime("%Y%m%d"))
+	if repo:	# T80: brief for work in ANOTHER repo/worktree; status file, registry and hard rules stay in this (coordination) project
+		repo = os.path.abspath(os.path.expanduser(repo))
+		if not os.path.isdir(repo):
+			sys.exit(f"--repo {repo}: no such folder")
+		b = b.replace("<Project> repo <absolute path>.", f"{os.path.basename(repo)} repo {repo} (work ONLY there; coordination project {REPO} holds the status file, registry and hard rules).")
+		b = b.replace("Read docs/hard-rules.md first", f"Read {os.path.join(REPO, 'docs/hard-rules.md')} first", 1)
+		b = b.replace("Status file: docs/agent-status/", f"Status file: {os.path.join(REPO, TOOLING.get('status_dir', 'docs/agent-status'))}/", 1)
+	display = f"{model} (reason: {reason})" if tier else model
+	b = re.sub(r"<(?:top \| sonnet \| haiku(?: \| fable)?|mid \| light \| top \| deep)>", lambda _m: display, b)
+	# earlier status files of this job / board
+	sdir = os.path.join(REPO, TOOLING.get("status_dir", "docs/agent-status"))
+	toks = {_norm(job), _norm(job.split("-")[0])} | ({_norm(board)} if board else set())
+	toks = {t for t in toks if len(t) >= 4}
+	files = sorted((p for p in glob.glob(os.path.join(sdir, "*.md")) if any(t in _norm(os.path.basename(p)) for t in toks)),
+	               key=os.path.getmtime, reverse=True)[:15]
+	# 9.4.0 (2026-12-08: a name match put an unrelated job first and missed the job being continued): --continues JOB puts that
+	# job's status file first
+	for c in reversed([x for x in (continues or "").split(",") if x]):
+		cp = os.path.join(sdir, c if c.endswith(".md") else c + ".md")
+		if not os.path.exists(cp):
+			sys.exit(f"--continues {c}: no status file {os.path.relpath(cp, REPO)}")
+		files = [cp] + [p for p in files if os.path.normpath(p) != os.path.normpath(cp)]
+	earlier = ("; earlier status files of this job/board (newest first, read the newest 2-3): " +
+	           ", ".join(os.path.relpath(p, REPO) for p in files)) if files else "; no earlier status file found for this job/board"
+	b = re.sub(r"(?m)^(   Then read: .*)$", lambda mm: mm.group(1).rstrip().rstrip(".") + earlier + ".", b, count=1)
+	if board and TOOLING.get("install_board_line"):
+		b = re.sub(r"(?m)^5\. INSTALL:.*$", lambda mm: TOOLING["install_board_line"].format(board=board, job=job), b, count=1)
+	pit = [] if repo else list(TOOLING.get("pitfalls", [])) + plugin_lines("pitfalls", job, model, board, prefix=False)	# 9.10.0: + plugin pitfalls; T80: none for --repo
+	if pit:
+		extra = "\n   PITFALLS (filled by master.py brief):\n" + "\n".join("   - " + p for p in pit) + "\n"
+		b = re.sub(r"(?m)^7\. REPORT:", lambda mm: extra.lstrip("\n") + "\n7. REPORT:", b, count=1)
+	left = sorted(set(re.findall(r"<[^<>\n]{2,60}>", b)))
+	# 9.4.0 (2026-12-08: the skeleton was only printed, the master retyped the whole brief): write it to the briefs dir, so the
+	# master only edits sections 1-4 in place; an existing brief is never overwritten
+	bdir = os.path.join(REPO, briefs_dir())
+	bpath = os.path.join(bdir, job + ".md")
+	if not TOOLING.get("brief_write", True):	# 10.0.0: tooling.brief_write false = print only (the master saves/edits it)
+		print(b)
+		print(f"\n# master.py brief: {msg('brief_fill')}; placeholders left: {len(left)}", file=sys.stderr)
+	else:
+		if os.path.exists(bpath):
+			print(b)
+			print(f"\n# master.py brief: {os.path.relpath(bpath, REPO)} already exists: NOT overwritten (skeleton printed above)", file=sys.stderr)
+		else:
+			os.makedirs(bdir, exist_ok=True)
+			with open(bpath, "w") as f:
+				f.write(b + "\n")
+			print(f"# master.py brief: skeleton written to {os.path.relpath(bpath, REPO)}")
+			plugin_event("brief_written", job=job, model=model, board=board or "", placeholders=len(left), brief_path=bpath)	# 10.1.0
+		print(f"# master.py brief: {msg('brief_fill')} in that file; "
+		      f"placeholders left: {len(left)} (`master.py brief-check {job}` before starting the agent)", file=sys.stderr)
+	if not register:
+		return
+	# 9.3.0 (kit gap 1): register the agent now, so a forgotten agent-add cannot hide it (the Agent-tool hook later merges into this
+	# entry through the same status file)
+	r_named, r_any = _status_res()
+	sm = r_named.search(b) or r_any.search(b)
+	status = sm.group(1) if sm else os.path.join(TOOLING.get("status_dir", "docs/agent-status"), job + ".md").replace("\\", "/")
+	owner = owner or (read_lock() or {}).get("name") or "master"
+	load_warnings(skip_agent=job)
+	try:
+		agent_add(owner, job, f"brief {job} (registered by master.py brief, model {model})", status, quiet=True, tasks=tasks)
+		print(f"# master.py brief: registered agent {job} (owner {owner}, status file {status}"
+		      + (", tasks " + ",".join("T%d" % n for n in tasks) if tasks else "") + f"); `agent-done {job}` when it finishes", file=sys.stderr)
+	except Exception as ex:
+		print(f"# master.py brief: could not register {job} ({ex}): run agent-add by hand", file=sys.stderr)
+
+
+def brief_check(job):
+	"""9.4.0: exit 1 while the brief file still has template placeholders (<...>), so an agent is never started on a half-filled brief."""
+	bpath = os.path.join(REPO, briefs_dir(), job + ".md")
+	if not os.path.exists(bpath):
+		sys.exit(f"no brief {os.path.relpath(bpath, REPO)}: run `master.py brief {job}` first")
+	# T80: only the skeleton's own tokens count (an email in angle brackets in a trailer line is not a placeholder)
+	try:
+		tpl = re.search(r"(?s)```\n(.*?)\n```", open(os.path.join(REPO, TOOLING.get("template") or KIT_REL + "/templates/brief-template.md")).read()).group(1)
+		own = set(re.findall(r"<[^<>\n]{2,60}>", tpl)) | {"<job>", "<yyyymmdd>"}
+	except Exception:
+		own = None
+	left = sorted(t for t in set(re.findall(r"<[^<>\n]{2,60}>", open(bpath).read())) if own is None or t in own)
+	if left:
+		print(f"{os.path.relpath(bpath, REPO)}: {len(left)} placeholder(s) left: " + ", ".join(left[:10]))
+		sys.exit(1)
+	print(f"{os.path.relpath(bpath, REPO)}: OK (no placeholders)")
+
+
+# ---- 9.6.0 (2026-12-08): keep-list, close-status, build hints, option questions with a default, context-cap check ----
+_JOB_DATED = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*?-20\d{6}\b")
+
+
+def _job_key(name):
+	"""Job name without a trailing -YYYYMMDD (a cache folder `foo` and a status file `foo-20261208` are the same job)."""
+	return re.sub(r"-20\d{6}$", "", os.path.basename(str(name)).rstrip("/"))
+
+
+def _agent_cache_dir():
+	d = TOOLING.get("agent_cache_dir")
+	return os.path.expanduser(d) if d else None
+
+
+def keep_jobs():
+	"""9.6.0. Jobs whose work files must
+	survive any cleanup -> {job: [reasons]}:
+	  - every job named in an OPEN question of the questions file (dated names like foo-20261208, also inside paths; undated names of
+	    known jobs = status files and agent cache folders, as whole words);
+	  - every job whose status file (changed in the last TOOLING["keep_days"] days, default 14) says in its last 15 lines
+	    TOOLING["keep_patterns"] (default: NOT installed / ready to install / waiting)."""
+	sdir = os.path.join(REPO, TOOLING.get("status_dir", "docs/agent-status"))
+	known = {os.path.splitext(os.path.basename(p))[0] for p in glob.glob(os.path.join(sdir, "*.md"))}
+	cd = _agent_cache_dir()
+	if cd and os.path.isdir(cd):
+		known |= {n for n in os.listdir(cd) if os.path.isdir(os.path.join(cd, n))}
+	keep = {}
+	try:
+		opn = q_load()[1]
+	except Exception:
+		opn = []
+	for e in opn:
+		qn = "Q%d" % q_num(e)
+		names = set(_JOB_DATED.findall(e))
+		names |= {k for k in known if len(_job_key(k)) >= 8 and "-" in k and re.search(r"(?<![\w-])" + re.escape(k) + r"(?![\w-])", e)}
+		for n in names:
+			r = keep.setdefault(n, [])
+			if "open " + qn not in r:
+				r.append("open " + qn)
+	pat = re.compile(TOOLING.get("keep_patterns", r"\bnot installed\b|\bready to install\b|\bwaiting\b"), re.I)
+	days = float(TOOLING.get("keep_days", 14))
+	now = time.time()
+	for p in glob.glob(os.path.join(sdir, "*.md")):
+		try:
+			if now - os.path.getmtime(p) > days * 86400:
+				continue
+		except OSError:
+			continue
+		lines = [l.strip() for l in _status_lines(p) if l.strip()][-15:]
+		hit = next((m.group(0) for m in (pat.search(l) for l in lines) if m), None)
+		if hit:
+			keep.setdefault(os.path.splitext(os.path.basename(p))[0], []).append('status says "%s"' % hit)
+	return keep
+
+
+def keep_match(name, keep=None):
+	"""Reasons to keep a folder/job NAME (dated or not), [] = not kept. For cleanup tools: never delete when this is not empty."""
+	keep = keep_jobs() if keep is None else keep
+	k = _job_key(name)
+	return [r for j, rs in sorted(keep.items()) if j == name or _job_key(j) == k for r in rs]
+
+
+def keep_list(names_only=False):
+	keep = keep_jobs()
+	if not keep:
+		print("keep-list: nothing (no open question names a job, no status file says NOT installed/ready to install/waiting)")
+		return
+	cd = _agent_cache_dir()
+	for j in sorted(keep):
+		if names_only:
+			print(j)
+			continue
+		cache = ""
+		if cd:
+			hits = [n for n in (os.listdir(cd) if os.path.isdir(cd) else []) if n == j or _job_key(n) == _job_key(j)]
+			cache = " | cache: " + (", ".join(hits) if hits else "none")
+		print("%-45s keep (%s)%s" % (j, "; ".join(keep[j]), cache))
+	print("# cleanup tools must not delete these (they import keep_match() from master.py or read `master.py keep-list --names`)",
+	      file=sys.stderr)
+
+
+def close_status(job, reason):
+	"""9.6.0: close a status file whose agent never wrote its final line: append a dated line + `STATUS: DONE`."""
+	sdir = os.path.join(REPO, TOOLING.get("status_dir", "docs/agent-status"))
+	p = job if os.path.isfile(job) else os.path.join(sdir, job + ".md")
+	if not os.path.isfile(p):
+		sys.exit("close-status: no status file %s" % os.path.relpath(p, REPO))
+	if _looks_finished(p):
+		print("close-status: %s already ends with a STATUS line: unchanged" % os.path.relpath(p, REPO))
+		return
+	with open(p, "rb") as f:
+		raw = f.read()
+	nl = "\r\n" if b"\r\n" in raw else "\n"
+	lead = "" if not raw or raw.endswith(b"\n") else nl
+	with open(p, "a", encoding="utf-8", newline="") as f:
+		f.write(lead + "- %s closed by the master (close-status): %s%sSTATUS: DONE%s" % (time.strftime("%Y-%m-%d %H:%M"), reason, nl, nl))
+	print("closed %s (STATUS: DONE)" % os.path.relpath(p, REPO))
+
+
+_OLD_FINAL = re.compile(r"(?i)\bstatus:?\s*\**\s*(done|failed|partial)\b")
+
+
+def close_candidates(days=None):
+	"""9.6.0. Status files changed in the last
+	TOOLING["close_scan_days"] days (default 14) without a final STATUS line and without a RUNNING registry entry, where the work
+	looks over: a DONE task in the tasks file names the job, or the file has been quiet for over 24 h. -> [(job, path, [why])]."""
+	days = float(TOOLING.get("close_scan_days", 14)) if days is None else days
+	sdir = os.path.join(REPO, TOOLING.get("status_dir", "docs/agent-status"))
+	entries = {}
+	for e in read_procs():
+		if e.get("kind") == "agent" and e.get("status"):
+			entries.setdefault(_norm_status(e["status"]), []).append(e)
+	try:
+		done = t_load()[2]
+	except Exception:
+		done = []
+	now = time.time()
+	out = []
+	for p in glob.glob(os.path.join(sdir, "*.md")):
+		try:
+			t = os.path.getmtime(p)
+		except OSError:
+			continue
+		if now - t > days * 86400 or _looks_finished(p):
+			continue
+		tail = [l.strip() for l in _status_lines(p) if l.strip()][-3:]
+		if any(_OLD_FINAL.search(l) for l in tail):
+			continue	# older files end with "Status: DONE" / "## Status: DONE ..." (before the STATUS: rule): finished
+		es = entries.get(os.path.normpath(p), [])
+		if any(not e.get("archived") and agent_state(e) == "RUNNING" for e in es):
+			continue
+		if es and all(e.get("archived") for e in es):
+			continue
+		job = os.path.splitext(os.path.basename(p))[0]
+		why = []
+		for e in done:
+			if re.search(r"(?<![\w-])(" + re.escape(job) + "|" + re.escape(_job_key(job)) + r")(?![\w-])", e) and len(_job_key(job)) >= 6:
+				why.append("T%d done" % t_num(e))
+		if now - t > 86400:
+			why.append("quiet %d h" % ((now - t) // 3600))
+		if why:
+			out.append((job, p, why))
+	return sorted(out, key=lambda x: os.path.getmtime(x[1]), reverse=True)
+
+
+def _nag_once(rows, hours=24):
+	"""T80: rows [(job, ...)] not announced in the last HOURS; records the announcement in STATE/close-nag.json (best effort)."""
+	path = os.path.join(STATE, "close-nag.json")
+	try:
+		seen = json.load(open(path))
+	except Exception:
+		seen = {}
+	now = time.time()
+	fresh = [r for r in rows if now - seen.get(r[0], 0) > hours * 3600]
+	if fresh:
+		for r in fresh:
+			seen[r[0]] = now
+		try:
+			os.makedirs(STATE, exist_ok=True)
+			json.dump({k: v for k, v in seen.items() if now - v < 7 * 86400}, open(path, "w"))
+		except Exception:
+			pass
+	return fresh
+
+
+def close_auto(dry=False):
+	"""T80: close-status --auto: close every candidate whose task is done or whose last line starts a report label (DONE:/CHECKS:/.../COST:)."""
+	n = 0
+	for j, p, w in close_candidates():
+		last = [l.strip() for l in _status_lines(p) if l.strip()][-1:] or [""]
+		if not (any(x.endswith("done") for x in w) or re.match(r"^\W*(%s)\W*:" % "|".join(_REPORT_LABELS), last[0], re.I)):
+			continue
+		if dry:
+			print("would close %s (%s)" % (j, ", ".join(w)))
+		else:
+			close_status(j, "auto-closed: work over (task done or report written)")
+		n += 1
+	print("%s %d status file(s)" % ("would close" if dry else "closed", n))
+	return n
+
+
+def close_lines(claim_view=False, show=None):
+	"""claim: one summary line; status-all: one line per file (newest TOOLING["close_show"], default 10); close-status --list: all."""
+	rows = close_candidates()
+	if not rows:
+		return 0
+	if claim_view:
+		rows = _nag_once(rows)	# T80: each file is announced once per 24 h
+		if not rows:
+			return 0
+		print("NO STATUS LINE but over: %d status file(s) (T-task done or quiet > 24 h); look at the end of each, then e.g. %s"
+		      % (len(rows), " | ".join('master.py close-status %s "why"' % j for j, p, w in rows[:3]))
+		      + (" ... (all: master.py close-status --list; close them all: close-status --all \"why\")" if len(rows) > 3 else ""))
+		return len(rows)
+	show = int(TOOLING.get("close_show", 10)) if show is None else show
+	for j, p, w in rows[:show]:
+		print('%s NO STATUS LINE (%s) | %s -> master.py close-status %s "reason"' % (j, ", ".join(w), status_last(p)[:90], j))
+	if len(rows) > show:
+		print("... %d more status files without a STATUS line whose work looks over: master.py close-status --list" % (len(rows) - show))
+	return len(rows)
+
+
+def close_all(reason, min_hours=24.0, dry=False):
+	"""9.7.0: close-status for every close_candidates() row not updated for MIN_HOURS or more. Returns how many."""
+	now = time.time()
+	n = 0
+	for j, p, w in close_candidates():
+		if now - os.path.getmtime(p) < min_hours * 3600:
+			continue
+		if dry:
+			print("would close %s (%s)" % (j, ", ".join(w)))
+		else:
+			close_status(j, reason)
+		n += 1
+	print("%s %d status file(s)" % ("would close" if dry else "closed", n))
+	return n
+
+
+_CODE_EXTS = (".java", ".kt", ".scala", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".cs", ".c", ".cpp", ".h", ".hpp", ".swift", ".m", ".py")
+
+
+def _agent_texts(e):
+	out = []
+	paths = [status_abspath(e.get("status"))]
+	bd = briefs_dir()
+	if bd and e.get("agent"):
+		paths.append(os.path.join(REPO, bd, e["agent"] + ".md"))
+	for p in paths:
+		try:
+			with open(p, encoding="utf-8", errors="replace") as f:
+				out.append(f.read()[-200000:])
+		except Exception:
+			pass
+	return "\n".join(out)
+
+
+def code_agents(paths=()):
+	"""9.6.0. RUNNING agents whose status file or brief
+	names one of PATHS (file name or class name) -> (agent, "touch", names); other RUNNING agents that name any source file with a
+	TOOLING["code_exts"] extension -> (agent, "code", names)."""
+	exts = tuple(TOOLING.get("code_exts") or _CODE_EXTS)
+	ext_re = re.compile(r"[\w$-]+(?:%s)(?![\w])" % "|".join(re.escape(x) for x in exts))
+	names = set()
+	for p in paths:
+		b = os.path.basename(p)
+		names.add(b)
+		if len(os.path.splitext(b)[0]) >= 6:
+			names.add(os.path.splitext(b)[0])
+	out = []
+	for e in read_procs():
+		if e.get("kind") != "agent" or e.get("archived") or agent_state(e) != "RUNNING":
+			continue
+		txt = _agent_texts(e)
+		hit = sorted(n for n in names if re.search(r"(?<![\w$])" + re.escape(n) + r"(?![\w$])", txt))
+		if hit:
+			out.append((e.get("agent", "?"), "touch", hit[:5]))
+		else:
+			code = sorted(set(ext_re.findall(txt)))
+			if code:
+				out.append((e.get("agent", "?"), "code", code[:3]))
+	return out
+
+
+def build_hint():
+	"""After agent-done / claim: no code agent RUNNING and the build check (TOOLING["build_check"], argv run in the project) says
+	stale (exit 1) -> one line "compile now". Silent when not configured, fresh, a code agent still runs, or MASTER_NO_BUILD_CHECK=1."""
+	cmd = TOOLING.get("build_check")
+	if not cmd or os.environ.get("MASTER_NO_BUILD_CHECK") == "1":
+		return
+	run = code_agents()
+	if run:
+		print("build: not checked, code agent(s) still RUNNING: %s (compile the main build when the last one finishes)"
+		      % ", ".join(a for a, k, n in run[:5]))
+		return
+	try:	# 9.7.0: an agent nobody registered is invisible to code_agents(); a fresh UNREGISTERED status file may be one editing code
+		active = [os.path.splitext(os.path.basename(p))[0] for p, t, quiet, k in unregistered_status_files()
+		          if k == "UNREGISTERED" and not quiet]
+	except Exception:
+		active = []
+	if active:
+		print("build: not checked, UNREGISTERED agent status file(s) updated in the last hour: %s (agent-add them, or wait until they "
+		      "end with STATUS:, then compile)" % ", ".join(active[:5]))
+		return
+	try:
+		r = subprocess.run(list(cmd), cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+	except Exception as ex:
+		print("build: check failed to run (%s)" % ex)
+		return
+	if r.returncode == 1:
+		first = (r.stdout.decode("utf-8", "replace").strip().splitlines() or ["stale"])[0][:160]
+		print("BUILD STALE and no code agent RUNNING -> compile the main build now (%s) | %s" % (TOOLING.get("build_cmd") or "your build", first))
+
+
+def context_cap_installed():
+	"""9.6.0: True when a settings file names context-cap-hook.py (the hook is opt-in)."""
+	for f in (os.path.join(REPO, ".claude", "settings.json"), os.path.join(REPO, ".claude", "settings.local.json"),
+	          os.path.expanduser("~/.claude/settings.json")):
+		try:
+			with open(f, encoding="utf-8") as fh:
+				if "context-cap-hook" in fh.read():
+					return True
+		except Exception:
+			pass
+	return False
+
+
+def context_cap_off():
+	"""9.8.0: True when the project config switches the cap off on purpose ("context_cap": false or {"enabled": false})."""
+	c = CONFIG.get("context_cap")
+	if c is False or (isinstance(c, dict) and c.get("enabled") is False):
+		return True
+	h = CONFIG.get("context_cap_hook")	# 9.9.0: "off" (also false / "false" / "no" / "disabled") = no cap on purpose
+	return h is False or str(h).strip().lower() in ("off", "false", "no", "disabled")
+
+
+def context_cap_line():
+	if context_cap_off():
+		return
+	if session_provider() not in (None, "claude"):	# T80: only Claude Code has the context-cap hook example; no nag for codex/gemini/... sessions
+		return
+	if not context_cap_installed():
+		print("CONTEXT CAP hook NOT installed (no context-cap-hook.py in .claude/settings*.json): sub-agents are never told to finish "
+		      "at the cap; merge hooks-examples/claude.settings.context-cap.example.json of the kit into .claude/settings.json")
+
+
+def lessons_claim_lines():
+	"""claim: 9.6.0 lines (each best effort)."""
+	for fn in (lambda: close_lines(claim_view=True), context_cap_line, build_hint, ledger_hint):
+		try:
+			fn()
+		except Exception:
+			pass
+
+
+_Q_OPT = re.compile(r"\(([a-e])\)\s*(.+?)(?=\s*[;,.]?\s*\([a-e]\)\s|$)", re.S)
+
+
+def q_options(text):
+	"""{letter: option text} from "(a) ... (b) ..." in a question (first line of each option, max 70 chars)."""
+	out = {}
+	for m in _Q_OPT.finditer(text or ""):
+		if m.group(1) not in out:
+			out[m.group(1)] = m.group(2).strip().rstrip(";,.")[:70]
+	return out if len(out) >= 2 else {}
+
+
+def q_default(e):
+	m = re.search(r"(?m)^- Default \(OK =\): (.*)$", e)
+	return m.group(1).strip() if m else ""
+
+
+def q_ok(e):
+	"""9.6.0: what a bare OK means for this question."""
+	d = q_default(e)
+	if d:
+		return "OK = " + d
+	if q_options(q_field(e, "Question")):
+		return "OK = ? (options, no default: ask for the letter)"
+	return ""
+
+
+def q_note(nums):
+	"""Short text for a demo turn log: per question its options and what OK means."""
+	head, opn, ans = q_load()
+	parts, evs = [], []
+	for n in nums:
+		e = next((x for x in opn if q_num(x) == n), None)
+		if not e:
+			continue
+		o = q_options(q_field(e, "Question"))
+		d = q_default(e)
+		letters = "/".join("(%s)" % k for k in sorted(o))
+		part = ""
+		if d:
+			part = "Q%d %sOK = %s" % (n, letters + "; " if letters else "", d)
+		elif letters:
+			part = "Q%d %s: say the letter" % (n, letters)
+		if part:
+			parts.append(part)
+			evs.append({"kind": "q", "id": n, "event": "note", "text": part})
+	print(" | ".join(parts))
+	if evs and ledger_mode():
+		try:
+			ledger_append(evs)
+		except SystemExit:
+			pass	# a non-master session may print the note; only the master records it
+
+
+def _opt(args, name, default=None):
+	if name in args:
+		i = args.index(name)
+		if i + 1 >= len(args):
+			sys.exit("missing value for " + name)
+		v = args[i + 1]
+		del args[i:i + 2]
+		return v
+	return default
+
+
+CAFFEINE = os.path.join(STATE_DIR, "caffeine.json")
+# commands that mean "work is going on": each one keeps the Mac awake for the next hour (user 2026-12-02: "Start caffeine for next
+# hour when any action is required"; "master session manages caffeine")
+CAFFEINE_ACTIONS = ("claim", "agent-add", "proc-add", "after-demo", "brief", "proc-wait", "post")
+
+
+def caffeine(minutes=60, quiet=False):
+	"""(Re)start ONE detached keep-awake process owned by the master for MINUTES from now (0 = stop). macOS: `caffeinate -dimsu`;
+	Linux: `systemd-inhibit --what=idle:sleep sleep`; Windows: a Python child calling SetThreadExecutionState; no tool = no-op.
+	Never shortens a longer keep-awake the master already holds."""
+	argv = keepawake_argv(max(1, int(minutes * 60)))
+	if not argv:
+		return
+	st = _read_json(CAFFEINE, {})
+	pid, until = st.get("pid"), st.get("until", 0)
+	running = keepawake_alive(pid)
+	want = time.time() + minutes * 60
+	if minutes and running and until >= want - 120:	# already covers the next MINUTES (2 min slack: no restart on every call)
+		return
+	if running:
+		try:
+			terminate(pid)
+		except Exception:
+			pass
+	if not minutes:
+		_write_json(CAFFEINE, {})
+		if not quiet:
+			print("caffeine: stopped")
+		return
+	p = subprocess.Popen(argv, **detach_kwargs(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+	_write_json(CAFFEINE, {"pid": p.pid, "until": want})
+	if not quiet:
+		print(f"caffeine: machine kept awake until {time.strftime('%H:%M', time.localtime(want))} (pid {p.pid})")
+
+
+def caffeine_status():
+	st = _read_json(CAFFEINE, {})
+	if st.get("until", 0) > time.time():
+		print(f"caffeine: on until {time.strftime('%H:%M', time.localtime(st['until']))} (pid {st.get('pid')})")
+	else:
+		print("caffeine: off")
+
+
+
+
+def tooling_main(cmd, args):
+	"""Dispatch for the v5 commands; True when handled."""
+	args = list(args)
+	if cmd in CAFFEINE_ACTIONS and os.environ.get("MASTER_NO_CAFFEINE") != "1":
+		try:
+			caffeine(60, quiet=True)
+		except Exception:
+			pass
+	if cmd == "version":
+		print(kit_version())
+	elif cmd == "stats":	# stats [show|record|summary|brief|agent-tokens ...]; no args = record newest session + 3-line summary
+		run_stats(args or ["brief"])
+	elif cmd == "platform-check":	# self-test of the OS helpers; exit 0 = all OK
+		sys.exit(platform_check())
+	elif cmd == "caffeine":	# caffeine [MINUTES|stop|status]
+		a = args[0] if args else "60"
+		if a == "status":
+			caffeine_status()
+		else:
+			caffeine(0 if a == "stop" else float(a))
+	elif cmd == "after-demo":
+		pid = _opt(args, "--pid")
+		owner = _opt(args, "--from", "master")
+		if not args or args[0].startswith("-"):	# 9.3.0 (kit gap 3): `after-demo --list` once queued "--list" as a command
+			sys.exit('usage: master.py after-demo [--pid N] [--from NAME] "command"  (nothing queued; to see the queue: master.py after-demo-list)')
+		after_demo_add(" ".join(args), int(pid) if pid else None, owner)
+	elif cmd == "after-demo-watch":
+		after_demo_watch()
+	elif cmd == "after-demo-list":
+		after_demo_list()
+	elif cmd == "demo-open":	# exit 0 = a demo GAME process is open (not just a demo script); prints it
+		m = busy_matches(games_only="--any" not in args)
+		print(f"open: {m[0][1]}" if m else "none open")
+		sys.exit(0 if m else 1)
+	elif cmd == "after-demo-clear":
+		after_demo_clear()
+	elif cmd == "q-add":
+		usage = ('usage: master.py q-add --title "short title" [--board B] [--where "x,y"] [--asked YYYY-MM-DD] [--default a|TEXT] [--supersedes N]\n'
+		         '        [--task N] [--agent JOB] [--session NAME] [--model ID] [--source chat|demo|review|agent-report] [--category C] [--blocks N[,N]] [--batch ID] "question"\n'
+		         '(--title is required; nothing was added)')
+		try:
+			kw = {k: _opt(args, "--" + k) for k in ("board", "where", "title", "asked", "default", "supersedes")}
+			pv = {k: _opt(args, "--" + k) for k in ("task", "agent", "session", "model", "source", "category", "blocks", "batch")}	# 10.2.0
+		except IndexError:
+			sys.exit(usage)
+		if not args or not kw.get("title") or args[0].startswith("-"):
+			sys.exit(usage)
+		if kw.get("supersedes"):
+			try:
+				kw["supersedes"] = int(str(kw["supersedes"]).lstrip("Qq"))
+			except ValueError:
+				sys.exit(usage)
+		check_choice(pv["source"], _submod("ledger").Q_SOURCES, "--source")
+		check_choice(pv["category"], _submod("ledger").Q_CATEGORIES, "--category")
+		prov = {"task": parse_tasks(pv["task"])[0] if pv["task"] else None, "agent": pv["agent"], "session_name": pv["session"],
+		        "model": pv["model"], "source": pv["source"], "category": pv["category"],
+		        "blocks": parse_tasks(pv["blocks"]) if pv["blocks"] else None}
+		q_add(" ".join(args), prov=prov, batch=pv["batch"], **{k: v for k, v in kw.items() if v})
+	elif cmd == "q-list":
+		q_list("--all" in args, "--full" in args)
+	elif cmd == "q-asked" and args:
+		reason = _opt(args, "--reason")	# 10.2.0
+		if len(args) != 1:
+			sys.exit('usage: master.py q-asked N [--reason "why asked again"]')
+		q_asked(int(args[0]), reason)
+	elif cmd == "q-answer" and len(args) >= 2:
+		date = _opt(args, "--date")
+		atype = check_choice(_opt(args, "--type"), _submod("ledger").ANSWER_TYPES, "--type")	# 10.2.0
+		q_answer(int(args[0]), " ".join(args[1:]), date, atype)
+	elif cmd in ("q-history", "t-history", "q-reopen", "t-reopen") and args and args[0].lstrip("QqTt").isdigit():
+		k, act = cmd[0], cmd.split("-")[1]
+		n = int(args.pop(0).lstrip("QqTt"))
+		if act == "history":
+			if args:
+				sys.exit(f"usage: master.py {cmd} N")
+			item_history(k, n)
+		else:
+			reason, note = _opt(args, "--reason"), _opt(args, "--note")	# 10.2.0
+			if args:
+				sys.exit(f"usage: master.py {cmd} N [--reason {'|'.join(_submod('ledger').REWORK_REASONS)}] [--note TEXT]")
+			item_reopen(k, n, check_choice(reason, _submod("ledger").REWORK_REASONS, "--reason") if k == "t" else reason, note)
+	elif cmd in ("t-show", "q-show") and len(args) == 1 and args[0].lstrip("QqTt").isdigit():	# T80
+		_submod("ledger").item_show(cmd[0], int(args[0].lstrip("QqTt")))
+	elif cmd in ("t-set", "t-redo", "t-spend", "t-wait", "t-link", "t-size", "t-check", "q-cost", "q-rule"):	# 10.2.0
+		ledger_field_cmd(cmd, args)
+	elif cmd == "report":	# 10.2.0
+		report_cmd(args)
+	elif cmd == "ledger-stats":
+		ledger_stats()
+	elif cmd == "ledger-import":
+		ledger_import()
+	elif cmd == "t-add":
+		usage = 'usage: master.py t-add --title "short title" [--source S] [--added YYYY-MM-DD] [--category C] [--batch ID] "task"'
+		literal = None
+		if "--" in args:	# everything after a bare "--" is task text, even if it starts with "-"
+			k = args.index("--")
+			literal, args = args[k + 1:], args[:k]
+		try:
+			title, source, added = _opt(args, "--title"), _opt(args, "--source", "user"), _opt(args, "--added")
+			category, batch = _opt(args, "--category"), _opt(args, "--batch")	# 10.2.0
+		except IndexError:
+			sys.exit(usage)
+		if literal is not None:
+			args = args + literal
+			if not args or not title:
+				sys.exit(usage)
+		elif not args or not title or args[0].startswith("-"):
+			sys.exit(usage)
+		t_add(" ".join(args), title, source, added, check_choice(category, _submod("ledger").T_CATEGORIES, "--category"), batch)
+	elif cmd == "t-list":
+		t_list("--all" in args, "--full" in args)
+	elif cmd == "t-status" and len(args) >= 2:
+		t_status(int(args[0]), " ".join(args[1:]))
+	elif cmd == "t-done" and len(args) >= 2:
+		auto_size = "--auto-size" in args
+		args = [a for a in args if a != "--auto-size"]
+		date = _opt(args, "--date")
+		outcome, sup, dup = _opt(args, "--outcome"), _opt(args, "--superseded-by"), _opt(args, "--duplicate-of")	# 10.2.0
+		note_opt = _opt(args, "--note")
+		rest = args[1:]
+		if rest and rest[0].startswith("-"):
+			sys.exit('usage: master.py t-done N "RESULT" [--note TEXT] [--date YYYY-MM-DD] [--outcome O] [--superseded-by M] [--duplicate-of M] [--auto-size]\n'
+			         f'  unknown flag: {rest[0]}')
+		result_text = " ".join(rest).strip()
+		if note_opt:
+			result_text = f"{result_text} — {note_opt}".strip(" —") if result_text else note_opt.strip()
+		if not result_text:
+			sys.exit('usage: master.py t-done N "RESULT" [--note TEXT] [--date YYYY-MM-DD] [--auto-size]\n  missing result text')
+		t_done(int(args[0]), result_text, date, check_choice(outcome, _submod("ledger").T_OUTCOMES, "--outcome"),
+		       parse_tasks(sup)[0] if sup else None, parse_tasks(dup)[0] if dup else None, auto_size=auto_size)
+	elif cmd == "lock-files" and len(args) >= 2:
+		sid = _opt(args, "--session")
+		lock_files(args[0], args[1:], session_id=sid)
+	elif cmd == "unlock-files" and len(args) >= 1:
+		unlock_files(args[0], args[1:] or None)
+	elif cmd == "file-locks":
+		file_locks_list()
+	elif cmd == "dashboard":
+		dash = os.path.join(KIT_DIR, "dashboard.py")
+		sys.exit(subprocess.run([sys.executable, "-I", dash] + args,
+		                        env=dict(os.environ, SESSION_MASTER_PROJECT_DIR=PROJECT, CLAUDE_PROJECT_DIR=PROJECT,
+		                                 SESSION_MASTER_DIR=STATE, CLAUDE_MASTER_DIR=STATE)).returncode)
+	elif cmd == "t-tokens":	# 10.2.0: t-tokens N[,N] TOKENS [--seconds S] [--model M] [--agent A] [--kind K] [--note TEXT]
+		usage = "usage: master.py t-tokens N[,N] TOKENS [--seconds S] [--model M] [--agent A] [--kind K] [--note TEXT]"
+		try:
+			kw = {k: _opt(args, "--" + k) for k in ("model", "agent", "kind", "note", "seconds")}
+		except IndexError:
+			sys.stderr.write(usage + "\n  missing or wrong: a value after a --flag\n")
+			sys.exit(2)
+		if len(args) != 2 or args[0].startswith("-") or args[1].startswith("-"):
+			sys.stderr.write(usage + "\n  missing or wrong: %s\n" % ("N and TOKENS" if len(args) < 2 else "extra arguments " + " ".join(args[2:])))
+			sys.exit(2)
+		task_tokens_add(parse_tasks(args[0]), parse_count(args[1]), agent=kw["agent"], model=kw["model"], agent_kind=kw["kind"], note=kw["note"],
+		                seconds=parse_seconds(kw["seconds"]) if kw["seconds"] is not None else None)
+	elif cmd == "keep-list":	# 9.6.0: jobs whose work files no cleanup may delete (open questions, not installed, waiting)
+		keep_list("--names" in args)
+	elif cmd == "close-status" and args == ["--list"]:	# 9.6.0: every status file without a STATUS line whose work looks over
+		if not close_lines(show=10 ** 6):
+			print("no status file to close")
+	elif cmd == "close-status" and args[:1] == ["--auto"]:	# T80
+		close_auto("--dry" in args)
+	elif cmd == "close-status" and args[:1] == ["--all"]:	# 9.7.0: close every --list row quiet for >= --min-hours (default 24)
+		rest = [a for a in args[1:]]
+		mh = 24.0
+		if "--min-hours" in rest:
+			i = rest.index("--min-hours")
+			mh = float(rest[i + 1])
+			del rest[i:i + 2]
+		dry = "--dry" in rest
+		rest = [a for a in rest if a != "--dry"]
+		if not rest or rest[0].startswith("-"):
+			sys.exit('usage: master.py close-status --all "REASON" [--min-hours H] [--dry]')
+		close_all(" ".join(rest), mh, dry)
+	elif cmd == "close-status" and len(args) >= 2 and not args[0].startswith("-"):	# 9.6.0: append a dated line + STATUS: DONE
+		close_status(args[0], " ".join(args[1:]))
+	elif cmd == "q-note" and args:	# 9.6.0: demo turn-log text: options + what OK means, e.g. q-note 12,14
+		q_note([int(x) for x in re.findall(r"\d+", " ".join(args))])
+	elif cmd == "code-agents":	# 9.6.0: RUNNING agents whose status/brief names FILE... (or any source file)
+		for a, k, n in code_agents(args):
+			print("%s %s %s" % (a, k, ", ".join(n)))
+	elif cmd == "status-all":
+		status_all()
+		plugin_print("status")
+	elif cmd == "start-load":	# 9.7.0
+		start_load()
+	elif cmd == "handover-age":
+		a = handover_age()
+		if not a:
+			print("no handover file")
+		else:
+			handover_stale_line(always=True)
+	elif cmd == "archive" and args:
+		before = _opt(args, "--orphaned-before")
+		archive(tuple(args), before)
+	elif cmd == "fence":
+		print(current_fence_token())
+	elif cmd == "archive-state":
+		_submod("archiver").cli(args)
+	elif cmd in ("agent-hook", "stop-hook"):	# hooks: fail open, always exit 0
+		try:
+			agent_hook() if cmd == "agent-hook" else stop_hook()
+		except Exception:
+			pass
+		sys.exit(0)
+	elif cmd == "brief" and args and not args[0].startswith("-"):
+		job = args.pop(0)
+		reg = "--no-register" not in args
+		args = [a for a in args if a != "--no-register"]
+		task = _opt(args, "--task")	# 10.2.0
+		model = _opt(args, "--model", "mid")
+		reason = _opt(args, "--model-reason") or _opt(args, "--fable-reason")
+		brief(job, model, _opt(args, "--board"), _opt(args, "--from"), reg, _opt(args, "--continues"),
+		      parse_tasks(task) if task else None, provider=_opt(args, "--provider"), reason=reason, repo=_opt(args, "--repo"))
+	elif cmd == "brief-check" and len(args) == 1:
+		brief_check(args[0])
+	else:
+		return False
+	return True
+# ==== end session tooling v5 ====
+

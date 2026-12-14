@@ -188,7 +188,8 @@ In **Providers Settings**, each provider has separate master and sub-agent conte
 | `CHANGELOG.md` | What each version added |
 | `PLUGINS.md` | Plugin development and adoption guide |
 | `session-master-kit/` | The folder that installs into `<project>/session-master-kit/` |
-| `session-master-kit/master.py` | CLI router, lock, election, inbox, registry, briefs, hooks, plugins (lazy-loads `ledger.py`, `reporting.py`, `installer.py`) |
+| `session-master-kit/master.py` | CLI entry point and dispatch (`main`), lazy-loads `ledger.py`, `reporting.py`, `installer.py`; includes the `master_*.py` parts below |
+| `session-master-kit/master_lock.py`, `master_state.py`, `master_hooks.py`, `master_tooling.py`, `master_plugins.py` | Parts of master.py (T62 split), run inside its namespace: platform/lock/claim, registry/inbox/status, hooks, briefs/tooling, plugins/usage. Install them with master.py |
 | `session-master-kit/ledger.py`, `reporting.py`, `installer.py` | Lazy-loaded submodules: Q/T JSONL ledger & views, token/USD reports, `install` / `migrate` / `platform-check` |
 | `session-master-kit/*.py` | Hooks (brief, write gate, context cap), stats, doc/code search, feedback ledger, helpers |
 | `session-master-kit/templates/` | Hard rules, brief, handover, master handoff and start skill templates |
