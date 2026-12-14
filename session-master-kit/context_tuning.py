@@ -1,0 +1,654 @@
+#!/usr/bin/env python3
+"""Per-model master context limits from the session statistics, compaction commands per provider, and compaction safety.
+
+Limit tuning (opt-in `context_tuning.enabled`; `master.py context-tune` any time, and `main-context-hook.py` once the cached result is
+older than `context_tuning.max_age_hours` and the statistics changed):
+  Every request re-reads the whole context from the prompt cache, so the cost of a request grows with the context. Starting over
+  resets the context but costs once: the old session writes the handover at the full context, and the new session pays its warm-up
+  (start files written to the cache, handover and working files read again) before it does useful work. For a session whose useful
+  work starts at W tokens, grows by D tokens per request and is restarted at L tokens, the cost per useful request is
+      f(L) = r_cr (W + L) / 2  +  c  +  D (R + h r_cr L) / (L - W)
+  with r_cr the cache-read price per token, c the per-request cost that does not depend on L (new tokens written to the cache,
+  output), R the restart cost in USD apart from the re-reads at L, and h the requests at the full context spent on the handover.
+  f(L) is smallest at
+      L* = W + sqrt(2 D (R / r_cr + h W)).
+  New session (default): W = median context after the first `warmup_requests` requests of fresh sessions, R = median USD of those
+  requests (measured from `start_requests` in session-stats.jsonl; estimated from the start context for older rows) plus the
+  handover output (`handover_tokens`), h = `handover_requests`. Compaction (`main_context.auto_compact`): W = B + O + S (start
+  context, files read again, summary), R = r_cc W + r_out S, h = 1 (the summary request reads the full context once).
+  Inputs are medians over the main-session rows of one model that ended within the last `window_days` days. The recommendation is
+  rounded down to 10k and kept between the floor (`min_hard_limit` for the model's tier, and at least twice the start context) and
+  the ceiling (`max_hard_limit`, default the configured main_context hard limit; never above the model's context window). The active
+  limit moves only when the recommendation differs from it by more than `change_threshold`. Every saved recompute appends one line
+  per model to <state>/context-tune-history.jsonl.
+
+Compaction safety: the PreCompact hook (`master.py event-hook`) writes a snapshot of the master role (name, pid, fence token, session
+id), the running sub-agents and the handover path to <state>/compact-snapshot.json; SessionStart with source `compact`
+(`master.py session-hook`) re-checks the lock and the agent registry and adds them to the compacted context. Providers without a
+compact SessionStart (Gemini CLI) get the same text from `main-context-hook.py` on the next prompt.
+Python 3.8+ standard library only; every function fails soft (no exception reaches a hook).
+"""
+import json
+import math
+import os
+import statistics
+import time
+from datetime import datetime, timezone
+
+TUNED_FILE = "context-limits.json"
+HISTORY_FILE = "context-tune-history.jsonl"
+SNAPSHOT_FILE = "compact-snapshot.json"
+COMPACTIONS_FILE = "compactions.jsonl"
+LEDGER_FILE = "session-stats.jsonl"
+START_REQUESTS = 20	# session-stats.py records the tokens of this many first requests per transcript ("start_requests")
+
+DEFAULT_TUNE = {
+	"enabled": False,	# opt-in: the hooks use tuned limits and recompute them only when true (context-tune always works)
+	"min_hard_limit": {"top": 200000, "deep": 200000, "mid": 150000, "light": 100000, "default": 200000},	# floor per model tier
+	"max_hard_limit": None,	# ceiling (int or per-tier dict); None = the configured main_context hard limit of the provider
+	"model_windows": {},	# {model id substring: context window} over DEFAULT_MODEL_WINDOWS; the ceiling never exceeds it
+	"window_days": 7,	# rolling window: only sessions that ended in the last N days (0 = all)
+	"change_threshold": 0.10,	# the active limit moves only when the recommendation differs by more than this share
+	"min_sessions": 3,	# main sessions of one model in the window needed before a limit is recommended for it
+	"min_requests": 20,	# shorter sessions say little about growth and are skipped
+	"warmup_requests": 10,	# first requests of a fresh session counted as restart cost, not useful work (1..START_REQUESTS)
+	"handover_requests": 3,	# requests at the full context spent on writing the handover before a restart
+	"handover_tokens": 3000,	# output tokens of the handover
+	"overhead_tokens": 20000,	# O: tokens read again after a compaction (estimate of the warm-up for rows without start data)
+	"summary_tokens": 8000,	# S: output tokens of the compaction summary
+	"max_age_hours": 24,	# the hook recomputes when the cached result is older than this and the ledger changed
+	"history_max_lines": 2000,	# the history file is cut to its newest lines beyond this
+}
+TIERS = ("top", "deep", "mid", "light", "default")
+
+# Context window per model id substring (longest match wins; config `context_tuning.model_windows` overrides). Unknown models: no cap.
+DEFAULT_MODEL_WINDOWS = {
+	"haiku": 200000, "sonnet": 1000000, "opus": 1000000, "fable": 1000000,
+	"gemini": 1000000, "gpt-5": 400000, "codex": 400000, "o3": 200000,
+	"deepseek": 128000, "qwen": 128000, "llama": 128000,
+}
+CLAUDE_MIN_WINDOW = 100000	# smallest autoCompactWindow Claude Code accepts
+CLAUDE_COMPACT_MARGIN = 35000	# Claude Code compacts about 33k tokens below the window (400k -> ~367k); rounded up
+
+# Manual compaction command per provider (typed by the user; no provider lets a hook or the model start it).
+COMPACT_COMMANDS = {"claude": "/compact", "gpt": "/compact", "gemini": "/compress", "copilot": "/compact", "opencode": "/compact"}
+
+# Native auto-compaction threshold setting per provider, shown by `context-tune` (the kit writes only the Claude setting).
+COMPACT_SETTINGS = {
+	"claude": "modelSettings.<model>.autoCompactWindow in .claude/settings.local.json (>= 100000; `context-tune --apply-claude`)",
+	"gpt": "model_auto_compact_token_limit = <hard> in the Codex config.toml",
+	"gemini": "model.compressionThreshold = <hard / model window> in the Gemini CLI settings.json (fraction; restart needed)",
+	"opencode": "compaction.buffer in opencode.json (share of the window kept free)",
+	"copilot": "no setting: Copilot CLI compacts at about 80-95 % of the window",
+}
+
+
+def _is_num(v):
+	"""Return True for an int or float that is not a bool."""
+	return type(v) in (int, float)
+
+
+def _tier_limit_spec(v):
+	"""Return V when it is a valid limit spec (positive int, or dict of tier -> positive int), else None."""
+	if _is_num(v) and v > 0:
+		return int(v)
+	if isinstance(v, dict):
+		out = {k: int(x) for k, x in v.items() if k in TIERS and _is_num(x) and x > 0}
+		return out or None
+	return None
+
+
+def tune_config(config):
+	"""Return the `context_tuning` settings of the kit CONFIG merged over DEFAULT_TUNE.
+
+	`"context_tuning": true` / `false` is short for `{"enabled": true}` / `{"enabled": false}`. Values of the wrong type are ignored;
+	`warmup_requests` is kept between 1 and START_REQUESTS.
+	"""
+	out = dict(DEFAULT_TUNE)
+	out["min_hard_limit"] = dict(DEFAULT_TUNE["min_hard_limit"])
+	out["model_windows"] = {}
+	raw = config.get("context_tuning") if isinstance(config, dict) else None
+	if isinstance(raw, bool):
+		out["enabled"] = raw
+	elif isinstance(raw, dict):
+		for k, v in raw.items():
+			if k == "enabled" and isinstance(v, bool):
+				out[k] = v
+			elif k == "min_hard_limit":
+				spec = _tier_limit_spec(v)
+				if isinstance(spec, dict):
+					out[k].update(spec)
+				elif spec:
+					out[k] = spec
+			elif k == "max_hard_limit":
+				out[k] = _tier_limit_spec(v)
+			elif k == "model_windows" and isinstance(v, dict):
+				out[k] = {str(m).lower(): int(x) for m, x in v.items() if _is_num(x) and x > 0}
+			elif k in out and k not in ("enabled", "min_hard_limit", "max_hard_limit", "model_windows") and _is_num(v) and v >= 0:
+				out[k] = v
+	out["warmup_requests"] = int(min(max(int(out["warmup_requests"]), 1), START_REQUESTS))
+	return out
+
+
+def compact_config(main_cfg):
+	"""Return the `auto_compact` settings of the `main_context` config: mode ("compact" | "new_session") and claude_settings path.
+
+	Opt-in: without `auto_compact` the hard limit keeps the hand-over banner. `"auto_compact": true` or `{"enabled": true}` (or
+	`{"mode": "compact"}`) switches it to compaction.
+	"""
+	raw = main_cfg.get("auto_compact") if isinstance(main_cfg, dict) else None
+	out = {"mode": "new_session", "claude_settings": None}
+	if raw is True:
+		out["mode"] = "compact"
+	elif isinstance(raw, dict):
+		if raw.get("mode") == "compact" or (raw.get("enabled") is True and raw.get("mode") != "new_session"):
+			out["mode"] = "compact"
+		if isinstance(raw.get("claude_settings"), str) and raw["claude_settings"].strip():
+			out["claude_settings"] = raw["claude_settings"].strip()
+	return out
+
+
+def compact_command(provider):
+	"""Return the manual compaction command of PROVIDER (`/compact`, `/compress`), or None when the kit knows none."""
+	return COMPACT_COMMANDS.get((provider or "").lower())
+
+
+def model_tier(model, provider, tiers=None):
+	"""Return the tier ("top", "deep", "mid", "light" or "default") of the model id MODEL.
+
+	TIERS is the provider -> {tier: model alias} table (providers.model_tiers); the longest alias contained in the id wins (mid and
+	light win ties, as in providers.premium_tier). Without a match, well-known family words decide (fable = deep, opus = top,
+	haiku/nano/lite = light, sonnet/mini/flash = mid).
+	"""
+	name = str(model or "").lower().replace("_", "-")
+	best = None
+	for tier in ("mid", "light", "deep", "top"):
+		alias = str(((tiers or {}).get(provider) or {}).get(tier) or "").lower().replace("_", "-")
+		if alias and alias in name and (best is None or len(alias) > best[0]):
+			best = (len(alias), tier)
+	if best:
+		return best[1]
+	for words, tier in ((("fable",), "deep"), (("opus",), "top"), (("haiku", "nano", "lite"), "light"),
+	                    (("sonnet", "mini", "flash"), "mid")):
+		if any(w in name for w in words):
+			return tier
+	return "default"
+
+
+def model_window(model, windows=None):
+	"""Return the context window of MODEL (longest matching key of WINDOWS, then of DEFAULT_MODEL_WINDOWS), or None when unknown."""
+	name = str(model or "").lower()
+	for table in (windows or {}, DEFAULT_MODEL_WINDOWS):
+		for k in sorted(table, key=len, reverse=True):
+			if k and k.lower() in name:
+				return int(table[k])
+	return None
+
+
+def tier_limit(spec, tier):
+	"""Return the limit of TIER from SPEC (int for every tier, or {tier: int} with a "default" key), or None."""
+	if isinstance(spec, dict):
+		v = spec.get(tier, spec.get("default"))
+		return int(v) if _is_num(v) and v > 0 else None
+	return int(spec) if _is_num(spec) and spec > 0 else None
+
+
+def optimal_limit(warm, growth, restart_tokens, handover_requests):
+	"""Return L* = W + sqrt(2 D (R / r_cr + h W)): the restart point with the lowest cost per useful request.
+
+	WARM = W, GROWTH = D, RESTART_TOKENS = R / r_cr (the restart cost in cache-read tokens), HANDOVER_REQUESTS = h.
+	"""
+	inner = float(restart_tokens) + float(handover_requests) * warm
+	return warm + math.sqrt(max(0.0, 2.0 * max(growth, 1.0) * inner))
+
+
+def cost_per_request(limit, warm, growth, r_cr, restart_usd, handover_requests, fixed_usd=0.0):
+	"""Return f(L), the USD cost per useful request of sessions restarted at LIMIT (R_CR = cache-read USD per token)."""
+	span = max(float(limit - warm), 1.0)
+	return (r_cr * (warm + limit) / 2.0 + fixed_usd
+	        + max(growth, 1.0) * (restart_usd + handover_requests * r_cr * limit) / span)
+
+
+def _round_down(n, step=10000):
+	"""Return N rounded down to a multiple of STEP."""
+	return int(n // step * step)
+
+
+def row_end(row):
+	"""Return the end of a ledger row in epoch seconds (`start` in UTC + `duration_s`), or None without a start time."""
+	s = row.get("start") if isinstance(row, dict) else None
+	if not isinstance(s, str) or len(s) < 16:
+		return None
+	try:
+		t = datetime.strptime(s[:16], "%Y-%m-%dT%H:%M").replace(tzinfo=timezone.utc).timestamp()
+	except ValueError:
+		return None
+	return t + float(row.get("duration_s") or 0)
+
+
+def session_samples(rows, min_requests=20):
+	"""Group main-session ledger rows by (provider, model): {(provider, model): [sample, ...]}.
+
+	Only rows of kind "session" with at least MIN_REQUESTS requests and a real model id are used. A sample holds base, peak,
+	requests, output per request, end time and the per-request tokens of the first requests (`start_requests`, or None).
+	"""
+	out = {}
+	for r in rows:
+		if not isinstance(r, dict) or r.get("kind") != "session":
+			continue
+		model = str(r.get("model") or "")
+		n = int(r.get("requests") or 0)
+		base, peak = int(r.get("base_context") or 0), int(r.get("peak_context") or 0)
+		if not model or model.startswith("<") or n < max(2, min_requests) or base <= 0 or peak <= base:
+			continue
+		start = r.get("start_requests")
+		if not (isinstance(start, list) and all(isinstance(x, list) and len(x) == 4 for x in start)):
+			start = None
+		out.setdefault((r.get("provider") or "claude", model), []).append({
+			"base": base, "peak": peak, "requests": n, "out": float(r.get("output") or 0) / n, "end": row_end(r), "start": start})
+	return out
+
+
+def sample_inputs(s, rates, tune, mode="new_session"):
+	"""Return (warm, growth, warmup_usd, measured) of one session sample S at RATES (USD per 1M: input, cache read/write, output).
+
+	New session: the context after the first `warmup_requests` requests and their measured cost when the row has `start_requests`;
+	otherwise the start context plus `overhead_tokens`, written once and read on each warm-up request (estimate). Compaction: the
+	start context plus the files read again and the summary; the cost is added by recommend().
+	"""
+	r_in, r_cr, r_cc, r_out = (float(x) / 1e6 for x in rates)
+	n_w = int(tune["warmup_requests"])
+	base, peak, n = s["base"], s["peak"], s["requests"]
+	if mode == "compact":
+		return base + tune["overhead_tokens"] + tune["summary_tokens"], (peak - base) / float(n - 1), 0.0, False
+	st = s.get("start")
+	if st and len(st) >= n_w and n > n_w + 1:
+		first = st[:n_w]
+		warm = int(sum(first[-1][:3]))
+		usd = sum(r_in * a + r_cr * b + r_cc * c + r_out * d for a, b, c, d in first)
+		return warm, max(peak - warm, 0) / float(n - n_w), usd, True
+	warm = base + int(tune["overhead_tokens"])
+	usd = r_cc * warm + n_w * r_cr * (base + warm) / 2.0 + n_w * r_out * s["out"]
+	return warm, (peak - base) / float(n - 1), usd, False
+
+
+def _prev_entry(prev, model):
+	"""Return the entry of MODEL in the previous tuning document PREV, or {}."""
+	e = ((prev or {}).get("models") or {}).get(model) if isinstance(prev, dict) else None
+	return e if isinstance(e, dict) else {}
+
+
+def recommend(rows, config, model_rates, hard_for=None, now=None, prev=None, tiers=None):
+	"""Return the tuning document for the ledger ROWS.
+
+	CONFIG is the kit config (context_tuning, main_context); MODEL_RATES(model) returns (input, cache_read, cache_creation, output)
+	USD per 1M tokens or None; HARD_FOR(provider) returns the configured (soft, hard); PREV is the previous document (its active
+	limits are kept while the new recommendation stays within `change_threshold`, and kept for models without enough data now);
+	TIERS is the provider tier table for the floor per tier. Models without prices or with too few sessions in the window are listed
+	with a `skipped` reason.
+	"""
+	cfg = config if isinstance(config, dict) else {}
+	main_cfg = cfg.get("main_context") if isinstance(cfg.get("main_context"), dict) else {}
+	tune = tune_config(cfg)
+	mode = compact_config(main_cfg)["mode"]
+	now = time.time() if now is None else now
+	days = float(tune["window_days"])
+	cutoff = now - days * 86400 if days > 0 else None
+	doc = {"computed": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now)), "computed_ts": int(now), "mode": mode,
+	       "params": {k: tune[k] for k in sorted(tune) if k not in ("enabled", "model_windows")}, "models": {}}
+	for (prov, model), samples in sorted(session_samples(rows, tune["min_requests"]).items()):
+		soft_cfg, hard_cfg = hard_for(prov) if hard_for else (200000, 300000)
+		tier = model_tier(model, prov, tiers)
+		window = model_window(model, tune["model_windows"])
+		ceiling = tier_limit(tune["max_hard_limit"], tier) or int(hard_cfg)
+		if window:
+			ceiling = min(ceiling, window)
+		recent = [s for s in samples if cutoff is None or (s["end"] is not None and s["end"] >= cutoff)]
+		old = _prev_entry(prev, model)
+		old_hard = old.get("hard") if type(old.get("hard")) is int and old.get("hard") > 0 else None
+		entry = {"provider": prov, "tier": tier, "sessions": len(recent), "sessions_total": len(samples), "ceiling": ceiling,
+		         "window": window, "previous": old_hard}
+		rates = model_rates(model)
+		if len(recent) < tune["min_sessions"]:
+			entry["skipped"] = "%d session(s) in the window (%s), %d needed" % (
+				len(recent), ("last %g days" % days) if cutoff else "all", tune["min_sessions"])
+		elif not rates or not rates[1]:
+			entry["skipped"] = "no cache-read price for this model (config \"pricing\")"
+		if "skipped" in entry:
+			if old_hard and type(old.get("soft")) is int:
+				entry.update({"hard": old_hard, "soft": old["soft"], "kept": True})
+			doc["models"][model] = entry
+			continue
+		r_cr, r_cc, r_out = rates[1] / 1e6, rates[2] / 1e6, rates[3] / 1e6
+		per = [sample_inputs(s, rates, tune, mode) for s in recent]
+		base = int(statistics.median(s["base"] for s in recent))
+		warm = int(statistics.median(p[0] for p in per))
+		growth = float(statistics.median(p[1] for p in per))
+		out_req = float(statistics.median(s["out"] for s in recent))
+		if mode == "compact":
+			restart_usd, handover_n = r_cc * warm + r_out * tune["summary_tokens"], 1
+		else:
+			restart_usd = float(statistics.median(p[2] for p in per)) + r_out * tune["handover_tokens"]
+			handover_n = tune["handover_requests"]
+		fixed = r_cc * growth + r_out * out_req
+		opt = optimal_limit(warm, growth, restart_usd / r_cr, handover_n)
+		floor = min(max(tier_limit(tune["min_hard_limit"], tier) or 0, 2 * base), ceiling)
+		rec = max(min(_round_down(opt), ceiling), floor)
+		held = bool(old_hard and floor <= old_hard <= ceiling and abs(rec - old_hard) <= float(tune["change_threshold"]) * old_hard)
+		hard = old_hard if held else rec
+		ratio = float(soft_cfg) / float(hard_cfg) if hard_cfg else 2.0 / 3.0
+		soft = _round_down(base + (hard - base) * min(max(ratio, 0.1), 1.0), 1000) if hard > base else hard
+		if held and type(old.get("soft")) is int and old["soft"] < hard:
+			soft = old["soft"]
+
+		def cost(limit):
+			"""Return the cost per useful request when restarting at LIMIT."""
+			return cost_per_request(limit, warm, growth, r_cr, restart_usd, handover_n, fixed)
+
+		at_ceiling, at_hard = cost(ceiling), cost(hard)
+		entry.update({"measured": sum(1 for p in per if p[3]), "base": base, "warm": warm, "growth": round(growth, 1),
+		              "output_per_request": int(out_req), "restart_usd": round(restart_usd, 4), "handover_requests": handover_n,
+		              "optimum": int(opt), "floor": floor, "recommended": rec, "hard": hard, "soft": soft,
+		              "held": held, "changed": bool(old_hard and hard != old_hard),
+		              "usd_per_request_at_ceiling": round(at_ceiling, 4), "usd_per_request": round(at_hard, 4),
+		              "saving_pct": round(100.0 * (at_ceiling - at_hard) / at_ceiling, 1) if at_ceiling > 0 else 0.0})
+		doc["models"][model] = entry
+	return doc
+
+
+def run_tune(state, config, P, ledger=None, save=True, now=None):
+	"""Recompute the tuned limits from <STATE>/session-stats.jsonl (or LEDGER) with the providers module P.
+
+	Unless SAVE is false, writes <STATE>/context-limits.json and appends the history lines. Returns the document (also when no model
+	has enough data: it then records the time of the check, so the hook does not parse the ledger again before `max_age_hours`).
+	"""
+	cfg = config if isinstance(config, dict) else {}
+	rows = read_ledger(ledger or os.path.join(state, LEDGER_FILE))
+	main_cfg = cfg.get("main_context") if isinstance(cfg.get("main_context"), dict) else {}
+
+	def hard_for(prov):
+		"""Return the configured (soft, hard) master limits of provider PROV (the default ceiling)."""
+		lim = P.resolve_provider_limits(main_cfg, provider=prov, defaults={"soft": 200000, "hard": 300000})
+		return int(lim["soft"]), int(lim["hard"])
+
+	pricing = cfg.get("pricing") if isinstance(cfg.get("pricing"), dict) else None
+	prev = load_tuned(state)
+	try:
+		tiers = P.model_tiers(cfg)
+	except Exception:
+		tiers = None
+	doc = recommend(rows, cfg, lambda m: P.model_rates(m, pricing), hard_for, now, prev=prev, tiers=tiers)
+	doc["ledger_rows"] = len(rows)
+	if save:
+		save_tuned(state, doc, P.write_atomic)
+		append_history(state, doc, tune_config(cfg)["history_max_lines"])
+	return doc
+
+
+def read_ledger(path):
+	"""Return the rows of a session-stats.jsonl ledger (bad lines skipped; [] when the file is missing)."""
+	rows = []
+	try:
+		with open(path, encoding="utf-8") as f:
+			for line in f:
+				try:
+					rows.append(json.loads(line))
+				except ValueError:
+					pass
+	except OSError:
+		pass
+	return rows
+
+
+def history_path(state):
+	"""Return the path of the tuning history file in the state dir STATE."""
+	return os.path.join(state, HISTORY_FILE)
+
+
+def history_rows(doc):
+	"""Return the history lines of the tuning document DOC: one per model (time, old/new limit, inputs, sample size)."""
+	keys = ("provider", "tier", "previous", "hard", "soft", "recommended", "optimum", "held", "changed", "kept", "skipped",
+	        "sessions", "measured", "base", "warm", "growth", "restart_usd", "floor", "ceiling")
+	out = []
+	for model, e in sorted((doc.get("models") or {}).items()):
+		row = {"ts": doc.get("computed"), "mode": doc.get("mode"), "model": model}
+		row.update({k: e[k] for k in keys if k in e and e[k] is not None})
+		out.append(row)
+	return out
+
+
+def append_history(state, doc, max_lines=2000):
+	"""Append the history lines of DOC to <STATE>/context-tune-history.jsonl; keep the newest MAX_LINES lines. Errors are ignored."""
+	path = history_path(state)
+	try:
+		os.makedirs(state, exist_ok=True)
+		with open(path, "a", encoding="utf-8") as f:
+			for row in history_rows(doc):
+				f.write(json.dumps(row, sort_keys=True) + "\n")
+		if max_lines and os.path.getsize(path) > int(max_lines) * 400:
+			with open(path, encoding="utf-8") as f:
+				lines = f.readlines()
+			if len(lines) > max_lines:
+				tmp = path + ".tmp"
+				with open(tmp, "w", encoding="utf-8") as f:
+					f.writelines(lines[-int(max_lines):])
+				os.replace(tmp, path)
+	except (OSError, TypeError, ValueError):
+		pass
+
+
+def read_history(state, n=20, model=None):
+	"""Return the newest N history rows of STATE (all models, or only MODEL), oldest first."""
+	rows = []
+	try:
+		with open(history_path(state), encoding="utf-8") as f:
+			for line in f:
+				try:
+					r = json.loads(line)
+				except ValueError:
+					continue
+				if isinstance(r, dict) and (model is None or r.get("model") == model):
+					rows.append(r)
+	except OSError:
+		return []
+	return rows[-int(n):] if n else rows
+
+
+def active_summary(state, config):
+	"""Return {enabled, computed, models: {model: {hard, soft, previous, changed}}} of the cached tuning result (for the dashboard)."""
+	tune = tune_config(config)
+	doc = load_tuned(state)
+	models = {}
+	for model, e in sorted((doc.get("models") or {}).items()):
+		if isinstance(e, dict) and type(e.get("hard")) is int:
+			models[model] = {k: e.get(k) for k in ("provider", "hard", "soft", "previous", "changed", "kept")}
+	return {"enabled": tune["enabled"], "computed": doc.get("computed") or "", "models": models}
+
+
+def claude_windows(doc, config, settings, P):
+	"""Return {model: autoCompactWindow} for the Claude models of the tuning document DOC.
+
+	The hard limit per model is the dashboard's provider_rules.claude.master_context when set, else the tuned limit (tuning enabled),
+	else the ceiling.
+	"""
+	cfg = config if isinstance(config, dict) else {}
+	cap_cfg = cfg.get("context_cap") if isinstance(cfg.get("context_cap"), dict) else {}
+	cap = int(P.resolve_provider_limits(cap_cfg, provider="claude", defaults={"tokens": 150000}).get("tokens") or 150000)
+	rules = (settings or {}).get("provider_rules") if isinstance(settings, dict) else None
+	rule = (rules or {}).get("claude") if isinstance(rules, dict) else None
+	fixed = rule.get("master_context") if isinstance(rule, dict) and type(rule.get("master_context")) is int else None
+	tuned_on = tune_config(cfg)["enabled"]
+	out = {}
+	for model, e in sorted((doc.get("models") or {}).items()):
+		if isinstance(e, dict) and e.get("provider") == "claude":
+			hard = fixed or (e.get("hard") if tuned_on and e.get("hard") else e.get("ceiling") or 300000)
+			out[model] = claude_window(hard, cap)
+	return out
+
+
+def tuned_path(state):
+	"""Return the path of the cached tuning result in the state dir STATE."""
+	return os.path.join(state, TUNED_FILE)
+
+
+def load_tuned(state):
+	"""Return the cached tuning document of STATE, or {} when there is none or it is unreadable."""
+	try:
+		with open(tuned_path(state), encoding="utf-8") as f:
+			doc = json.load(f)
+		return doc if isinstance(doc, dict) else {}
+	except (OSError, ValueError):
+		return {}
+
+
+def save_tuned(state, doc, write_atomic):
+	"""Write the tuning document DOC to STATE with WRITE_ATOMIC(path, text)."""
+	os.makedirs(state, exist_ok=True)
+	write_atomic(tuned_path(state), json.dumps(doc, indent=1, sort_keys=True))
+
+
+def tuned_limits(state, model, config=None):
+	"""Return (soft, hard) tuned for MODEL in STATE, or None (tuning not enabled in CONFIG, no result, or model without a limit)."""
+	if not model or not tune_config(config)["enabled"]:
+		return None
+	e = (load_tuned(state).get("models") or {}).get(model)
+	if isinstance(e, dict) and type(e.get("hard")) is int and type(e.get("soft")) is int and e["hard"] > 0:
+		return e["soft"], e["hard"]
+	return None
+
+
+def is_stale(state, config, ledger=None, now=None):
+	"""Return True when the cached result is older than `max_age_hours` and the ledger changed after it (or there is no result)."""
+	tune = tune_config(config)
+	ledger = ledger or os.path.join(state, LEDGER_FILE)
+	try:
+		lm = os.path.getmtime(ledger)
+	except OSError:
+		return False
+	try:
+		tm = os.path.getmtime(tuned_path(state))
+	except OSError:
+		return True
+	now = time.time() if now is None else now
+	return now - tm >= float(tune["max_age_hours"]) * 3600 and lm > tm
+
+
+def write_snapshot(state, snap, write_atomic):
+	"""Write the pre-compaction snapshot SNAP (dict) to STATE; `pending` stays true until the state was re-injected."""
+	snap = dict(snap)
+	snap.setdefault("ts", time.time())
+	snap["pending"] = True
+	os.makedirs(state, exist_ok=True)
+	write_atomic(os.path.join(state, SNAPSHOT_FILE), json.dumps(snap, indent=1))
+
+
+def read_snapshot(state):
+	"""Return the pre-compaction snapshot of STATE, or {}."""
+	try:
+		with open(os.path.join(state, SNAPSHOT_FILE), encoding="utf-8") as f:
+			doc = json.load(f)
+		return doc if isinstance(doc, dict) else {}
+	except (OSError, ValueError):
+		return {}
+
+
+def mark_reinjected(state, write_atomic, now=None):
+	"""Set `pending` to false in the snapshot of STATE (the compacted session has its state back)."""
+	snap = read_snapshot(state)
+	if snap:
+		snap["pending"] = False
+		snap["reinjected"] = time.time() if now is None else now
+		write_atomic(os.path.join(state, SNAPSHOT_FILE), json.dumps(snap, indent=1))
+
+
+def log_compaction(state, row):
+	"""Append ROW (pre/post compaction event) to <state>/compactions.jsonl; errors are ignored."""
+	try:
+		os.makedirs(state, exist_ok=True)
+		with open(os.path.join(state, COMPACTIONS_FILE), "a", encoding="utf-8") as f:
+			f.write(json.dumps(dict(row, ts=row.get("ts") or time.time())) + "\n")
+	except (OSError, TypeError, ValueError):
+		pass
+
+
+def summary_instructions(snap):
+	"""Return the PreCompact instructions for the compaction summary: keep the master role, running agents and handover path."""
+	agents = snap.get("agents") or []
+	lines = ["Session-master state that the summary must keep verbatim:",
+	         "- This session is the MASTER `%s` (lock pid %s, fence #%s)." % (snap.get("master") or "?", snap.get("pid"), snap.get("fence"))]
+	if agents:
+		lines.append("- Running sub-agents (do not start duplicates): " + "; ".join(
+			"%s -> %s" % (a.get("agent"), a.get("status") or "-") for a in agents[:20]))
+	else:
+		lines.append("- No sub-agents were running.")
+	if snap.get("handover"):
+		lines.append("- The handover file `%s` holds the current state and next steps; read it again after compaction." % snap["handover"])
+	lines.append("- Keep the open next step and any question waiting for the user.")
+	return "\n".join(lines)
+
+
+def reinject_text(snap, lock_line=None, agents=None, kit_rel="session-master-kit"):
+	"""Return the text added to the compacted context: master role (LOCK_LINE = live check result), running agents, handover.
+
+	AGENTS is the live list of running agents ([{agent, status}]); None uses the snapshot's list. Agents in the snapshot that are
+	no longer running are named as finished, so the master reads their status files.
+	"""
+	live = agents if agents is not None else (snap.get("agents") or [])
+	lines = ["SESSION STATE AFTER COMPACTION (session-master kit):"]
+	lines.append(lock_line or ("Master role: this session was MASTER `%s` before compaction; confirm with `python3 -I %s/master.py am-i`."
+	                           % (snap.get("master") or "?", kit_rel)))
+	if live:
+		lines.append("Running sub-agents (%d): %s. Do not start duplicates; they notify on their own." % (
+			len(live), "; ".join("%s (status %s)" % (a.get("agent"), a.get("status") or "-") for a in live[:20])))
+	else:
+		lines.append("Running sub-agents: none.")
+	names = {a.get("agent") for a in live}
+	gone = [a.get("agent") for a in (snap.get("agents") or []) if a.get("agent") not in names]
+	if gone and agents is not None:
+		lines.append("Finished during compaction (read their status files): " + ", ".join(gone[:20]) + ".")
+	if snap.get("handover"):
+		lines.append("Read `%s` again before the next step (it is the state that survives compaction)." % snap["handover"])
+	return "\n".join(lines)
+
+
+def claude_window(hard, agent_cap):
+	"""Return the Claude Code autoCompactWindow for a master HARD limit: at least 100000 and at least AGENT_CAP + the ~33k margin.
+
+	The window applies to sub-agents of the same model too; keeping it above the sub-agent cap lets them reach their context-cap
+	message before Claude Code compacts them. The master's own hook message fires at HARD first.
+	"""
+	return int(max(CLAUDE_MIN_WINDOW, int(hard), int(agent_cap) + CLAUDE_COMPACT_MARGIN))
+
+
+def apply_claude_windows(settings_path, windows, write_atomic, dry_run=False):
+	"""Set `modelSettings.<model>.autoCompactWindow` for each {model: window} in WINDOWS in the Claude settings file SETTINGS_PATH.
+
+	Keeps every other key; creates the file when missing. Returns the list of (model, old, new) changes. Raises ValueError when
+	the file exists but is not a JSON object (it is never overwritten then).
+	"""
+	doc = {}
+	if os.path.exists(settings_path):
+		with open(settings_path, encoding="utf-8") as f:
+			text = f.read()
+		doc = json.loads(text) if text.strip() else {}
+		if not isinstance(doc, dict):
+			raise ValueError("%s is not a JSON object" % settings_path)
+	ms = doc.get("modelSettings")
+	if ms is not None and not isinstance(ms, dict):
+		raise ValueError("%s: modelSettings is not an object" % settings_path)
+	ms = dict(ms or {})
+	changes = []
+	for model, window in sorted(windows.items()):
+		entry = ms.get(model)
+		entry = dict(entry) if isinstance(entry, dict) else {}
+		old = entry.get("autoCompactWindow")
+		if old != window:
+			changes.append((model, old, window))
+			entry["autoCompactWindow"] = int(window)
+			ms[model] = entry
+	if changes and not dry_run:
+		doc["modelSettings"] = ms
+		parent = os.path.dirname(os.path.abspath(settings_path))
+		os.makedirs(parent, exist_ok=True)
+		write_atomic(settings_path, json.dumps(doc, indent=2) + "\n")
+	return changes

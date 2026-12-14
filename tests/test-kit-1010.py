@@ -376,7 +376,7 @@ ok("run " in open(os.path.join(STATE, "plugins", "i_run", "plugin.log"), encodin
 os.remove(os.path.join(P, ".claude", "session-master.json"))
 
 # ---- settings examples ----
-for name in ("hooks-examples/claude.settings.plugin-hooks.example.json", "hooks-examples/claude.settings.plugin-hooks.windows.example.json"):
+for name in ("examples/hooks/claude.settings.plugin-hooks.example.json", "examples/hooks/claude.settings.plugin-hooks.windows.example.json"):
 	try:
 		s = json.load(open(os.path.join(P, name)))
 		txt = json.dumps(s)
@@ -385,7 +385,7 @@ for name in ("hooks-examples/claude.settings.plugin-hooks.example.json", "hooks-
 	except Exception:
 		good = False
 	ok(good, name + ": valid JSON with all 10.1.0 plugin hook entries")
-ok("python -I" in open(os.path.join(P, "hooks-examples/claude.settings.plugin-hooks.windows.example.json")).read(), "windows plugin-hooks example uses python")
+ok("python -I" in open(os.path.join(P, "examples/hooks/claude.settings.plugin-hooks.windows.example.json")).read(), "windows plugin-hooks example uses python")
 
 shutil.rmtree(T, ignore_errors=True)
 print("ALL PASS" if not fails else "%d FAILED" % fails)

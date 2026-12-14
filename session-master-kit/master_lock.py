@@ -644,22 +644,16 @@ def find_project():
 
 
 def config_paths(project=None, kit_dir=None):
-	"""10.0.0: config files in load order: <project>/.claude/session-master.json (older location), then
-	<kit folder>/session-master.json; keys of a later file replace the same keys of an earlier one."""
-	return [os.path.join(project or PROJECT, ".claude", "session-master.json"), os.path.join(kit_dir or KIT_DIR, "session-master.json")]
+	"""10.9.0: config files in load order: <project>/.claude/ (older location), then the kit folder; in each folder the first of
+	session-master-config.json, session-master.json, session-master.example.json that exists (a missing file is still listed
+	under the primary name). Keys of a later file replace the same keys of an earlier one."""
+	project, kit_dir = project or PROJECT, kit_dir or KIT_DIR
+	return [P.config_file(d) or os.path.join(d, P.CONFIG_NAMES[0]) for d in (os.path.join(project, ".claude"), kit_dir)]
 
 
 def load_config():
-	cfg = {}
-	for p in config_paths():
-		try:
-			with open(p, encoding="utf-8") as _f:
-				d = json.load(_f)
-			if isinstance(d, dict):
-				cfg.update(d)
-		except Exception:
-			pass
-	return cfg
+	"""Return the merged configuration dict of config_paths() (JSON5 allowed); unreadable files are skipped."""
+	return P.load_config(PROJECT, KIT_DIR)
 
 
 PROJECT = find_project()

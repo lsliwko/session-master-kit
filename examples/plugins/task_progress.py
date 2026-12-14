@@ -724,7 +724,8 @@ def _loop_snapshot(api, master, owner, now=None):
 
 
 def register(api):
-	project_dir = getattr(api, "project_dir", None) or os.getcwd()
+	"""Register the task-progress commands and hooks with the master plugin API."""
+	project_dir =getattr(api, "project_dir", None) or os.getcwd()
 	kit_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 	master_py = os.path.join(kit_dir, "master.py")
 
@@ -1123,6 +1124,7 @@ def register(api):
 		return 0
 
 	def cmd_t_progress(raw_args):
+		"""Print task progress (options --all, --json, --next, --history N); returns the exit code."""
 		args = list(raw_args)
 		show_all = "--all" in args
 		as_json = "--json" in args
@@ -1209,9 +1211,10 @@ def register(api):
 		views.sort(key=lambda v: (0 if v["open"] else 1, -v["importance_rank"], v["task_id"]))
 
 		if next_only:
-			pending = [v for v in views if v["open"] and v["state"] == "idle"]
+			paused = lambda v: str((titles.get(v["task_id"]) or {}).get("ledger_status", "")).lower().startswith("paused")
+			pending = [v for v in views if v["open"] and v["state"] == "idle" and not paused(v)]
 			if not pending:
-				pending = [v for v in views if v["open"] and v["state"] not in TERMINAL_STATES]
+				pending = [v for v in views if v["open"] and v["state"] not in TERMINAL_STATES and not paused(v)]
 			views = pending[:1]
 
 		if as_json:

@@ -27,6 +27,17 @@
           }
         ]
       }
+    ],
+    "PreCompress": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"$GEMINI_PROJECT_DIR/session-master-kit/master.py\" event-hook",
+            "timeout": 10000
+          }
+        ]
+      }
     ]
   }
 }

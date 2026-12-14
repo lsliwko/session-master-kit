@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -60,6 +61,17 @@ def _load_task_progress_plugin():
 
 
 TP = _load_task_progress_plugin()
+CT = _load("context_tuning") if os.path.isfile(os.path.join(KIT_DIR, "context_tuning.py")) else None
+
+
+def _context_tuning_summary():
+	"""Return the active tuned master limits per model and the last recompute time (context_tuning.active_summary), or None."""
+	if CT is None:
+		return None
+	try:
+		return CT.active_summary(M.STATE, M.CONFIG)
+	except Exception:
+		return None
 
 _PROVIDER_LABELS = {
 	pid: (P.PROVIDER_METADATA.get(pid, {}).get("label") or pid)
@@ -872,7 +884,7 @@ def _task_excerpt(item, result=None):
 	"""Short user-facing notes only. No log or transcript reads."""
 	if result is not None:
 		return str(result or item.get("note") or "").strip()[:600]
-	if item.get("state") not in ("in_progress", "review", "blocked"):
+	if item.get("state") not in ("in_progress", "review", "blocked", "paused"):
 		return ""
 	notes = []
 	for row in [item] + item.get("history", []):
@@ -937,6 +949,9 @@ def _collect_tasks_detail(task_usage=None):
 					"note": "",
 				}
 			item = dict(view)
+			if M._submod("ledger").is_paused(block):	# a PAUSED ledger status wins over any progress state
+				item["state"] = "paused"
+				item["paused"] = True
 			item["id"] = tid
 			item["editable"] = tid in editable and view.get("state") == "idle"
 			item["title"] = title
@@ -960,7 +975,8 @@ def _collect_tasks_detail(task_usage=None):
 			                                               item["override_provider"], item["override_model"]]).encode()).hexdigest()
 			tasks_detail.append(item)
 		# Order open tasks by importance descending (critical > high > medium > low), then task id ascending
-		tasks_detail.sort(key=lambda t: (-int(t.get("importance_rank") or 2), int(t.get("id") or 0)))
+		# Paused tasks come after the active ones.
+		tasks_detail.sort(key=lambda t: (bool(t.get("paused")), -int(t.get("importance_rank") or 2), int(t.get("id") or 0)))
 	except Exception:
 		pass
 	return open_tasks, tasks_detail
@@ -1021,9 +1037,10 @@ def _collect_recent_done_tasks(limit=50, task_usage=None):
 
 
 def _collect_questions_detail():
-	"""Collect open questions with full structured fields for clickable dashboard details."""
+	"""Collect open questions with full structured fields (including `project`) for clickable dashboard details."""
 	open_questions = []
 	questions_detail = []
+	default_project = os.path.basename(M.PROJECT)
 	try:
 		_, opn_q, _ = M.q_load()
 		for block in sorted(opn_q, key=M.q_num):
@@ -1034,6 +1051,8 @@ def _collect_questions_detail():
 			fields, field_order = _parse_md_fields(block)
 			questions_detail.append({
 				"id": qid,
+				# 10.9.0: entries without a Project field belong to the default project (project folder name)
+				"project": fields.get("Project") or default_project,
 				"title": title,
 				"question": fields.get("Question", ""),
 				"asked": fields.get("Asked", ""),
@@ -1153,6 +1172,22 @@ def _active_agent_stats(agents, rows, lock=None):
 
 _SNAP_FLIGHT = {"lock": threading.Lock(), "event": None}
 
+# Live sub-agent name -> {"transcript", "status"} file paths, refreshed by every snapshot. The paths stay on the server: the
+# /api/agent-output endpoint resolves a listed agent name to them, so a request can never name an arbitrary file.
+_AGENT_SOURCES = {}
+
+
+def agent_output(name):
+	"""Return the bounded recent-output payload for the live sub-agent `name`, or None when no such agent is listed."""
+	if not name or len(name) > 48:
+		return None
+	if name not in _AGENT_SOURCES:
+		shared_snapshot()
+	src = _AGENT_SOURCES.get(name)
+	if not src:
+		return None
+	return dict(_metrics.agent_output_tail(src["transcript"], src["status"]), name=name, generated_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+
 
 def shared_snapshot():
 	"""10.8.1: single-flight snapshot for the HTTP server: a request that arrives while another request computes a snapshot waits
@@ -1267,8 +1302,10 @@ def _collect_snapshot():
 			latest_timing = _recorded_session_timing(r)
 
 	limits_settings = P.saved_settings(M.STATE, M.CONFIG)
-	limits = P.context_limits(lock.get("provider") or latest_prov or "claude", M.CONFIG, limits_settings)
+	limits = P.context_limits(lock.get("provider") or latest_prov or "claude", M.CONFIG, limits_settings,
+	                          model=latest_model or None, state=M.STATE)	# the tuned limit of the master's model, as the hook uses it
 	lim = {"soft": limits["master_soft"], "hard": limits["master_context"]}
+	tuning = _context_tuning_summary()
 
 	def _subagent_cap(prov_name):
 		return P.context_limits(prov_name, M.CONFIG, limits_settings)["agent_context"]
@@ -1279,6 +1316,7 @@ def _collect_snapshot():
 	inbox_posts, inbox_cur = M.read_inbox() if hasattr(M, "read_inbox") else ([], 0)
 	unread_by_agent = _unread_by_agent(active_agents, inbox_posts, inbox_cur)
 	subagent_contexts = []
+	_AGENT_SOURCES.clear()
 	for name in active_agents:
 		r = agent_stats.get(name, {})
 		reg = active_agents[name]
@@ -1288,6 +1326,7 @@ def _collect_snapshot():
 		cap = _subagent_cap(prov)
 		last_c = int(r.get("last_context") or r.get("peak_context") or 0)
 		peak_c = int(r.get("peak_context") or last_c)
+		_AGENT_SOURCES[name[:48]] = {"transcript": r.get("file") or "", "status": M.status_abspath(reg.get("status")) or ""}
 		subagent_contexts.append({
 			"name": name[:48],
 			"provider": prov,
@@ -1338,6 +1377,8 @@ def _collect_snapshot():
 			"hard": int(lim.get("hard", 300000)),
 			"model": latest_model,
 			"provider": latest_prov,
+			"tuned": bool(limits.get("tuned")),
+			"tuning": tuning,
 			"subagents": subagent_contexts,
 		},
 		"totals": {
@@ -1706,6 +1747,24 @@ def _reset_task(tid):
 	except (OSError, ValueError, subprocess.TimeoutExpired) as ex:
 		return False, f"Could not reset task: {ex}"
 	return True, f"T{n} reopened."
+
+
+def _pause_task(tid, resume=False):
+	"""Pause (or resume) open task T<tid> through the guarded master CLI and return (ok, message)."""
+	if not re.fullmatch(r"[Tt]?[1-9][0-9]*", str(tid)):
+		return False, "Invalid task id"
+	n = str(tid).lstrip("Tt")
+	env, _ = _master_env()
+	cmd = [sys.executable, "-I", os.path.join(KIT_DIR, "master.py"), "t-resume" if resume else "t-pause", n]
+	if not resume:
+		cmd.append("Paused from dashboard")
+	try:
+		result = subprocess.run(cmd, cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=20)
+	except (OSError, subprocess.TimeoutExpired) as ex:
+		return False, f"Could not {'resume' if resume else 'pause'} task: {ex}"
+	if result.returncode:
+		return False, (result.stderr or result.stdout or "Failed").strip()
+	return True, f"T{n} {'resumed' if resume else 'paused'}."
 
 
 def _edit_task(tid, title, description, changes=None):
@@ -2134,6 +2193,11 @@ def serve(port=8765):
 				self.end_headers()
 				self.wfile.write(body)
 				return
+			if self.path.startswith("/api/agent-output"):
+				name = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("name", [""])[0]
+				payload = agent_output(name)
+				self._send_json(200 if payload else 404, payload or {"ok": False, "error": "unknown agent"})
+				return
 			snap = shared_snapshot()	# 10.8.1: single-flight
 			if self.path.startswith("/api/snapshot"):
 				self._send_json(200, snap)
@@ -2146,10 +2210,11 @@ def serve(port=8765):
 			self.wfile.write(body)
 
 		def do_POST(self):
+			"""Validate a POST (route, Origin, body size, JSON object) and dispatch it to _post under the write lock."""
 			if not self._host_ok():
 				return
 			route = self.path.split("?", 1)[0]
-			if route not in ("/api/kit-upgrade", "/api/improvement-comment", "/api/restart", "/api/q-answer", "/api/t-add", "/api/t-edit", "/api/t-reset", "/api/t-close", "/api/t-start", "/api/t-prioritize", "/api/q-close", "/api/general-settings", "/api/provider-quota", "/api/shutdown"):
+			if route not in ("/api/kit-upgrade", "/api/improvement-comment", "/api/restart", "/api/q-answer", "/api/t-add", "/api/t-edit", "/api/t-reset", "/api/t-close", "/api/t-start", "/api/t-prioritize", "/api/t-pause", "/api/t-resume", "/api/q-close", "/api/general-settings", "/api/provider-quota", "/api/shutdown"):
 				self._send_json(404, {"ok": False, "error": "not found"})
 				return
 			origin = self.headers.get("Origin") or ""
@@ -2181,6 +2246,7 @@ def serve(port=8765):
 				self._post(route, origin, data)
 
 		def _post(self, route, origin, data):
+			"""Handle one validated POST route; the caller holds the write lock."""
 			if route in ("/api/improvement-comment", "/api/restart", "/api/kit-upgrade", "/api/shutdown"):
 				host = self.headers.get("Host")
 				port = self.server.server_port
@@ -2269,6 +2335,10 @@ def serve(port=8765):
 				return
 			if route == "/api/t-reset":
 				ok, msg = _reset_task(data.get("id"))
+				self._send_json(200 if ok else 400, {"ok": ok, ("message" if ok else "error"): msg})
+				return
+			if route in ("/api/t-pause", "/api/t-resume"):
+				ok, msg = _pause_task(data.get("id"), resume=route == "/api/t-resume")
 				self._send_json(200 if ok else 400, {"ok": ok, ("message" if ok else "error"): msg})
 				return
 			if route == "/api/t-edit":

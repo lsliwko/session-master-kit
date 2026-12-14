@@ -66,13 +66,22 @@ def main_repo(root):
 
 
 PROJECT = main_repo(find_project())	# 9.4.0: worktree agents index and search the main checkout's shared index
-_CONF = {}
-for _p in (os.path.join(PROJECT, ".claude", "session-master.json"), os.path.join(PROJECT, "session-master-kit", "session-master.json")):
-    try:	# 10.0.0: the project's session-master-kit/session-master.json wins over the older .claude/ location
-        with open(_p, encoding="utf-8") as _f:
-            _CONF.update(json.load(_f))
+def _load_kit_config(project, kit_dir):
+    """Return the merged kit configuration (JSON5 allowed; session-master-config.json first) via providers.py next to this script."""
+    import importlib.util
+    prev = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.load_config(project, kit_dir)
     except Exception:
-        pass
+        return {}
+    finally:
+        sys.dont_write_bytecode = prev
+
+_CONF = _load_kit_config(PROJECT, os.path.join(PROJECT, "session-master-kit"))	# the kit folder's file wins over the older .claude/ location
 STATE = _env_first(STATE_ENV) or (os.path.join(PROJECT, os.path.expanduser(_CONF["state_dir"])) if _CONF.get("state_dir") else
                                                  os.path.expanduser("~/.cache/claude-master/" + os.path.basename(PROJECT)))
 RAG_DIR = os.environ.get("CLAUDE_RAG_DIR") or os.path.join(STATE, "rag")	# 9.4.0: ONE index shared by the master and every agent

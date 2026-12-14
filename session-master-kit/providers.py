@@ -243,10 +243,33 @@ def detect_ollama_models(timeout=0.5):
 	return models
 
 
+def ollama_host_setting():
+	"""Return the Ollama host the kit should talk to, or None for the local default.
+
+	Order: SESSION_MASTER_OLLAMA_HOST, then "ollama_host" in the project configuration (session-master-config.json; the project is
+	env_project_dir() or the folder above the kit folder), then OLLAMA_HOST. The configuration comes before OLLAMA_HOST because that
+	variable often holds a local server's bind address (0.0.0.0) rather than the host to query.
+	"""
+	v = (os.environ.get("SESSION_MASTER_OLLAMA_HOST") or "").strip()
+	if v:
+		return v
+	project = env_project_dir() or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+	try:
+		c = load_config(project).get("ollama_host")
+	except Exception:
+		c = None
+	if isinstance(c, str) and c.strip():
+		return c.strip()
+	return (os.environ.get("OLLAMA_HOST") or "").strip() or None
+
+
 def ollama_base_url(value=None):
-	"""10.8.1: client URL from OLLAMA_HOST: scheme defaults to http, port to 11434 (Ollama's own default when the value has no port,
-	e.g. the documented bind value 0.0.0.0), and the wildcard bind addresses 0.0.0.0 / [::] are reached via the loopback address."""
-	host = (os.environ.get("OLLAMA_HOST") if value is None else value) or "http://127.0.0.1:11434"
+	"""Client URL of the Ollama server: VALUE, else ollama_host_setting(), else http://127.0.0.1:11434.
+
+	The scheme defaults to http and the port to 11434 (Ollama's own default when the value has no port, e.g. the bind value
+	0.0.0.0); the wildcard bind addresses 0.0.0.0 / [::] are reached via the loopback address.
+	"""
+	host = (ollama_host_setting() if value is None else value) or "http://127.0.0.1:11434"
 	host = host.strip().rstrip("/")
 	scheme = "http"
 	if "://" in host:
@@ -274,9 +297,73 @@ def probe_ollama_models(timeout=0.5):
 				out.append(s)
 		return ("available" if out else "empty"), out
 	url = ollama_base_url() + "/api/tags"
+	from urllib.parse import urlsplit
+	if _is_loopback_host(urlsplit(url).hostname or ""):
+		return _probe_ollama_url(url, timeout)	# a local server answers fast: no cache, a model pulled a second ago shows at once
+	now = time.time()
+	hit = _OLLAMA_PROBE_CACHE.get(url)
+	if hit and now - hit[0] < (OLLAMA_PROBE_TTL if hit[1] != "unavailable" else OLLAMA_PROBE_FAIL_TTL):
+		return hit[1], list(hit[2])
+	status, models = _probe_ollama_url(url, timeout)
+	_OLLAMA_PROBE_CACHE[url] = (now, status, list(models))
+	return status, models
+
+
+OLLAMA_PROBE_TTL = 60.0	# seconds a successful /api/tags answer is reused within one process
+OLLAMA_PROBE_FAIL_TTL = 15.0	# seconds an unreachable server is not asked again
+_OLLAMA_PROBE_CACHE = {}	# url -> (time, status, models); servers on other hosts only
+_RESOLVE_CACHE = {}	# host name -> (time, IPv4 address or None)
+
+
+def _is_loopback_host(h):
+	"""Return True for localhost and loopback literals (127.x, ::1)."""
+	h = h.strip("[]").lower()
+	return h in ("localhost", "::1") or h.startswith("127.")
+
+
+def _ipv4_url(url):
+	"""Return URL with a host NAME replaced by its IPv4 address (cached 10 minutes), or URL unchanged.
+
+	A name lookup over all address families waits for an IPv6 answer first; for mDNS names (host.local) that answer often never
+	comes, and each lookup then takes about 5 s. An IPv4-only lookup answers at once. Literals, localhost and names without an IPv4
+	address are left as they are.
+	"""
+	import socket
+	from urllib.parse import urlsplit, urlunsplit
+	parts = urlsplit(url)
+	host = parts.hostname or ""
+	if not host or _is_loopback_host(host) or re.match(r"^[0-9.]+$", host) or ":" in host:
+		return url
+	hit = _RESOLVE_CACHE.get(host)
+	if hit and time.time() - hit[0] < 600:
+		addr = hit[1]
+	else:
+		try:
+			addr = socket.getaddrinfo(host, parts.port or 80, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+		except Exception:
+			addr = None
+		_RESOLVE_CACHE[host] = (time.time(), addr)
+	if not addr:
+		return url
+	netloc = addr + (":%d" % parts.port if parts.port else "")
+	return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def _probe_ollama_url(url, timeout):
+	"""Ask one Ollama server for /api/tags; return (status, models) like probe_ollama_models().
+
+	Loopback servers get at most 2 s. A server elsewhere on the network (e.g. another machine running Ollama) gets at least 3 s
+	and at most 10 s, because a sleeping or busy host answers slower; the result is cached by probe_ollama_models().
+	"""
+	from urllib.parse import urlsplit
 	try:
 		import urllib.request
-		timeout = max(0.05, min(float(timeout), 2.0))
+		host = urlsplit(url).hostname or ""
+		if _is_loopback_host(host):
+			timeout = max(0.05, min(float(timeout), 2.0))
+		else:
+			timeout = max(3.0, min(float(timeout), 10.0))
+			url = _ipv4_url(url)
 		req = urllib.request.Request(url, method="GET")
 		with urllib.request.urlopen(req, timeout=timeout) as resp:
 			if resp.status != 200:
@@ -460,6 +547,232 @@ def env_state_dir():
 		if v:
 			return os.path.abspath(os.path.expanduser(v))
 	return None
+
+
+# ---- 10.9.0: JSON5 configuration files (comments, trailing commas, unquoted keys, single-quoted strings) ----
+
+CONFIG_NAMES = ("session-master-config.json", "session-master.json", "session-master.example.json")
+
+
+class Json5Error(ValueError):
+	"""Raised by json5_loads() for a document that is not valid JSON5."""
+
+
+class _Json5Parser(object):
+	"""Recursive-descent parser for the JSON5 subset used by configuration files (standard library only)."""
+
+	_ESC = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
+	_NUM = re.compile(r"[+-]?(?:0[xX][0-9a-fA-F]+|Infinity|NaN|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)")
+	_IDENT = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
+
+	def __init__(self, text):
+		"""Store the text to parse; a leading byte-order mark is ignored."""
+		self.s = text[1:] if text.startswith("﻿") else text
+		self.i = 0
+
+	def fail(self, msg):
+		"""Raise Json5Error with msg and the line/column of the current position."""
+		line = self.s.count("\n", 0, self.i) + 1
+		col = self.i - (self.s.rfind("\n", 0, self.i) + 1) + 1
+		raise Json5Error("%s at line %d column %d" % (msg, line, col))
+
+	def ws(self):
+		"""Skip whitespace, // line comments and /* block comments */."""
+		s, n = self.s, len(self.s)
+		while self.i < n:
+			c = s[self.i]
+			if c in " \t\r\n﻿ ":
+				self.i += 1
+			elif s.startswith("//", self.i):
+				j = s.find("\n", self.i)
+				self.i = n if j < 0 else j + 1
+			elif s.startswith("/*", self.i):
+				j = s.find("*/", self.i + 2)
+				if j < 0:
+					self.fail("unterminated comment")
+				self.i = j + 2
+			else:
+				break
+
+	def parse(self):
+		"""Return the single top-level value; trailing content other than whitespace/comments is an error."""
+		self.ws()
+		v = self.value()
+		self.ws()
+		if self.i != len(self.s):
+			self.fail("unexpected content after the value")
+		return v
+
+	def value(self):
+		"""Parse an object, array, string, number or literal at the current position."""
+		if self.i >= len(self.s):
+			self.fail("unexpected end of input")
+		c = self.s[self.i]
+		if c == "{":
+			return self.obj()
+		if c == "[":
+			return self.arr()
+		if c in "\"'":
+			return self.string()
+		for lit, val in (("true", True), ("false", False), ("null", None)):
+			if self.s.startswith(lit, self.i) and not self._ident_char(self.i + len(lit)):
+				self.i += len(lit)
+				return val
+		m = self._NUM.match(self.s, self.i)
+		if m:
+			self.i = m.end()
+			t = m.group(0)
+			sign = -1 if t.startswith("-") else 1
+			body = t.lstrip("+-")
+			if body.lower().startswith("0x"):
+				return sign * int(body, 16)
+			if body == "Infinity":
+				return sign * float("inf")
+			if body == "NaN":
+				return float("nan")
+			return sign * (float(body) if any(ch in body for ch in ".eE") else int(body))
+		self.fail("unexpected character %r" % c)
+
+	def _ident_char(self, j):
+		"""Return True when the character at index j continues an identifier."""
+		return j < len(self.s) and (self.s[j].isalnum() or self.s[j] in "_$")
+
+	def string(self):
+		"""Parse a single- or double-quoted string with JSON5 escapes (including line continuations)."""
+		q = self.s[self.i]
+		self.i += 1
+		out = []
+		s, n = self.s, len(self.s)
+		while True:
+			if self.i >= n:
+				self.fail("unterminated string")
+			c = s[self.i]
+			if c == q:
+				self.i += 1
+				return "".join(out)
+			if c == "\n":
+				self.fail("line break inside a string")
+			if c != "\\":
+				out.append(c)
+				self.i += 1
+				continue
+			self.i += 1
+			if self.i >= n:
+				self.fail("unterminated string")
+			e = s[self.i]
+			self.i += 1
+			if e in self._ESC:
+				out.append(self._ESC[e])
+			elif e == "\n":
+				pass
+			elif e == "\r":
+				if s.startswith("\n", self.i):
+					self.i += 1
+			elif e in "xu":
+				k = 2 if e == "x" else 4
+				h = s[self.i:self.i + k]
+				if len(h) != k or any(ch not in "0123456789abcdefABCDEF" for ch in h):
+					self.fail("bad \\%s escape" % e)
+				out.append(chr(int(h, 16)))
+				self.i += k
+			else:
+				out.append(e)
+
+	def key(self):
+		"""Parse an object key: a quoted string or an unquoted identifier."""
+		if self.s[self.i] in "\"'":
+			return self.string()
+		m = self._IDENT.match(self.s, self.i)
+		if not m:
+			self.fail("expected a key")
+		self.i = m.end()
+		return m.group(0)
+
+	def obj(self):
+		"""Parse an object; a trailing comma before the closing brace is accepted."""
+		self.i += 1
+		d = {}
+		while True:
+			self.ws()
+			if self.i >= len(self.s):
+				self.fail("unterminated object")
+			if self.s[self.i] == "}":
+				self.i += 1
+				return d
+			k = self.key()
+			self.ws()
+			if self.s[self.i:self.i + 1] != ":":
+				self.fail("expected ':'")
+			self.i += 1
+			self.ws()
+			d[k] = self.value()
+			self.ws()
+			c = self.s[self.i:self.i + 1]
+			if c == ",":
+				self.i += 1
+			elif c != "}":
+				self.fail("expected ',' or '}'")
+
+	def arr(self):
+		"""Parse an array; a trailing comma before the closing bracket is accepted."""
+		self.i += 1
+		a = []
+		while True:
+			self.ws()
+			if self.i >= len(self.s):
+				self.fail("unterminated array")
+			if self.s[self.i] == "]":
+				self.i += 1
+				return a
+			a.append(self.value())
+			self.ws()
+			c = self.s[self.i:self.i + 1]
+			if c == ",":
+				self.i += 1
+			elif c != "]":
+				self.fail("expected ',' or ']'")
+
+
+def json5_loads(text):
+	"""Return the Python value of a JSON5 document (a JSON document is parsed by json.loads first); raise Json5Error when invalid."""
+	try:
+		return json.loads(text)
+	except ValueError:
+		return _Json5Parser(text).parse()
+
+
+def json5_load(path):
+	"""Return the Python value of the JSON5 file at path (UTF-8, with or without BOM)."""
+	with open(path, encoding="utf-8-sig") as f:
+		return json5_loads(f.read())
+
+
+def config_file(directory):
+	"""Return the first existing configuration file of directory in CONFIG_NAMES order (new name first), or None."""
+	for name in CONFIG_NAMES:
+		p = os.path.join(directory, name)
+		if os.path.isfile(p):
+			return p
+	return None
+
+
+def config_paths(project, kit_dir=None):
+	"""Return the configuration files that exist, in load order: <project>/.claude/ (older location), then the kit folder."""
+	kit_dir = kit_dir or os.path.join(project, "session-master-kit")
+	return [p for p in (config_file(os.path.join(project, ".claude")), config_file(kit_dir)) if p]
+
+
+def load_config(project, kit_dir=None):
+	"""Return the merged configuration dict (keys of the kit folder's file replace those of .claude/); unreadable files are skipped."""
+	cfg = {}
+	for p in config_paths(project, kit_dir):
+		try:
+			d = json5_load(p)
+		except Exception:
+			continue
+		if isinstance(d, dict):
+			cfg.update(d)
+	return cfg
 
 
 def env_session_pid():
@@ -717,7 +1030,7 @@ def detect_hook_protocol(data):
 		return "claude"
 	if "toolCall" in data or "hookEventName" in data or "conversationId" in data or "workspacePaths" in data:
 		return "antigravity"
-	if data.get("hook_event_name") in ("BeforeTool", "AfterTool", "BeforeAgent", "AfterAgent"):
+	if data.get("hook_event_name") in ("BeforeTool", "AfterTool", "BeforeAgent", "AfterAgent", "PreCompress"):
 		return "gemini-cli"
 	if "cursor_version" in data or data.get("hook_event_name") in (
 		"beforeShellExecution", "beforeReadFile", "afterFileEdit", "beforeSubmitPrompt", "beforeMCPExecution",
@@ -1336,8 +1649,13 @@ def resolve_provider_limits(cfg, path=None, defaults=None, provider=None):
 	return out
 
 
-def context_limits(provider, config, settings):
-	"""Dashboard and hooks share role-specific token limits and preserve project defaults."""
+def context_limits(provider, config, settings, model=None, state=None):
+	"""Return the role-specific token limits shared by the dashboard and the hooks.
+
+	Master limits, highest priority first: the dashboard's provider_rules.<provider>.master_context, the limit tuned for MODEL from
+	the session statistics (<STATE>/context-limits.json, written by `master.py context-tune`; only when MODEL and STATE are given),
+	then main_context(.by_provider) of the config, then 200000 / 300000. The tuned soft limit is used together with a tuned hard one.
+	"""
 	main = resolve_provider_limits(config.get("main_context"), provider=provider, defaults={"soft": 200000, "hard": 300000})
 	sub = resolve_provider_limits(config.get("context_cap"), provider=provider, defaults={"tokens": 150000})
 	rules = settings.get("provider_rules")
@@ -1346,9 +1664,57 @@ def context_limits(provider, config, settings):
 	def limit(key, default):
 		value = rule.get(key)
 		return value if type(value) is int and value > 0 else int(default)
-	hard = limit("master_context", main["hard"])
-	return {"master_context": hard, "master_soft": min(int(main["soft"]), hard),
-	        "agent_context": limit("agent_context", sub["tokens"]), "task_loop_enabled": rule.get("task_loop_enabled") is not False}
+	soft_base, hard_base, tuned = int(main["soft"]), int(main["hard"]), None
+	if model and state:
+		tuned = _tuned_limits(state, model, config)
+		if tuned:
+			soft_base, hard_base = tuned
+	hard = limit("master_context", hard_base)
+	out = {"master_context": hard, "master_soft": min(soft_base, hard),
+	       "agent_context": limit("agent_context", sub["tokens"]), "task_loop_enabled": rule.get("task_loop_enabled") is not False}
+	if tuned and type(rule.get("master_context")) is not int:
+		out["tuned"] = True
+	return out
+
+
+def _tuned_limits(state, model, config):
+	"""Return (soft, hard) tuned for MODEL from context_tuning.py, or None (module missing, no result, tuning off)."""
+	try:
+		import importlib.util
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "context_tuning.py")
+		prev = sys.dont_write_bytecode
+		sys.dont_write_bytecode = True
+		try:
+			spec = importlib.util.spec_from_file_location("session_master_context_tuning", path)
+			mod = importlib.util.module_from_spec(spec)
+			spec.loader.exec_module(mod)
+		finally:
+			sys.dont_write_bytecode = prev
+		return mod.tuned_limits(state, model, config)
+	except Exception:
+		return None
+
+
+def model_rates(model, pricing_cfg=None):
+	"""Return (input, cache_read, cache_creation, output) USD per 1M tokens for MODEL, or None when no price matches.
+
+	Config "pricing" wins over DEFAULT_PRICING; the longest key contained in the model id matches.
+	"""
+	model = str(model or "").lower()
+	if isinstance(pricing_cfg, dict):
+		for k in sorted(pricing_cfg.keys(), key=len, reverse=True):
+			if k.lower() in model:
+				v = pricing_cfg[k]
+				if isinstance(v, dict):
+					return (float(v.get("input", 0)), float(v.get("cache_read", 0)),
+					        float(v.get("cache_creation", v.get("input", 0))), float(v.get("output", 0)))
+				if isinstance(v, (list, tuple)) and len(v) >= 4:
+					return tuple(float(x) for x in v[:4])
+				break
+	for k in sorted(DEFAULT_PRICING.keys(), key=len, reverse=True):
+		if k in model:
+			return DEFAULT_PRICING[k]
+	return None
 
 
 def estimate_usd(row, pricing_cfg=None):
@@ -1487,6 +1853,41 @@ def last_context_tokens(path, main_only=False, nbytes=524288):
 			if u and isinstance(u, dict) and _claude_usage_real(r, u):	# 10.8.1: skip <synthetic> / all-zero records
 				return int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
 	return 0
+
+
+def last_model(path, main_only=True, nbytes=262144):
+	"""Return the model id of the last real request in the transcript PATH (Claude, Codex, Gemini CLI), or "" when unknown."""
+	fmt = detect_transcript_format(path)
+	try:
+		if fmt == "gemini-cli":
+			with open(path, encoding="utf-8", errors="replace") as f:
+				doc = json.load(f)
+			for m in reversed(doc.get("messages") or []):
+				if isinstance(m, dict) and m.get("model"):
+					return str(m["model"])
+			return ""
+		with open(path, "rb") as f:
+			f.seek(0, 2)
+			f.seek(max(0, f.tell() - nbytes))
+			lines = f.read().decode("utf-8", "replace").splitlines()
+	except (OSError, ValueError):
+		return ""
+	for line in reversed(lines):
+		try:
+			r = json.loads(line)
+		except ValueError:
+			continue
+		if not isinstance(r, dict):
+			continue
+		if fmt == "codex":
+			p = r.get("payload") if isinstance(r.get("payload"), dict) else {}
+			if r.get("type") == "turn_context" and p.get("model"):
+				return str(p["model"])
+		elif fmt == "claude" and r.get("type") == "assistant" and not (main_only and r.get("isSidechain")):
+			model = (r.get("message") or {}).get("model") or ""
+			if model and model != "<synthetic>":
+				return str(model)
+	return ""
 
 
 def _iso_to_epoch(s):

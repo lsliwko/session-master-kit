@@ -16,7 +16,9 @@ Transcripts: $CLAUDE_TRANSCRIPTS_DIR, else ($CLAUDE_CONFIG_DIR or ~/.claude)/pro
 
 Per transcript: API requests (deduped by message id), input / cache_read / cache_creation / output tokens, peak + last context,
 model, duration; tool calls per tool with the size of what they returned (chars/4 ~ tokens: that is what lands in context and is
-re-read from cache on every later request); the biggest results; files Read more than once; sub-agent briefs' size.
+re-read from cache on every later request); the biggest results; files Read more than once; sub-agent briefs' size; for main sessions the
+tokens of the first 20 requests ("start_requests": [input, cache_read, cache_creation, output] each; the warm-up cost used by
+`context-tune`).
 "cost weight" = result tokens x requests that followed it (each later request re-reads it from cache): the real price of a big output.
 """
 import glob, importlib.util, json, os, re, sys, time
@@ -50,28 +52,13 @@ def find_project():
 
 def _state_dir_config(project):
 	"""Config "state_dir" (session-master-kit/session-master.json wins over .claude/session-master.json), else None."""
-	v = None
-	for p in (os.path.join(project, ".claude", "session-master.json"), os.path.join(KIT_DIR, "session-master.json")):
-		try:
-			with open(p, encoding="utf-8") as f:
-				v = json.load(f).get("state_dir") or v
-		except Exception:
-			pass
+	v = P.load_config(project, KIT_DIR).get("state_dir")
 	return os.path.join(project, os.path.expanduser(v)) if v else None
 
 
 def _config(project):
 	"""Merged config (.claude/session-master.json, then session-master-kit/session-master.json; later keys win)."""
-	cfg = {}
-	for p in (os.path.join(project, ".claude", "session-master.json"), os.path.join(KIT_DIR, "session-master.json")):
-		try:
-			with open(p, encoding="utf-8") as f:
-				d = json.load(f)
-			if isinstance(d, dict):
-				cfg.update(d)
-		except Exception:
-			pass
-	return cfg
+	return P.load_config(project, KIT_DIR)
 
 
 # 10.2.0: activity of a tool call = the first rule that matches (tools: tool names; tools_match: regex on the tool name; match: regex on
@@ -155,6 +142,7 @@ def _read_key(inp):
 
 
 COLD_SPIKE_THRESHOLD = 30000
+START_REQUESTS = 20	# per-request tokens of this many first requests go into "start_requests" (warm-up cost for context tuning)
 
 
 def result_len(content):
@@ -237,6 +225,7 @@ def _transcript_lines(path):
 
 
 def analyse(path, kind, provider=None):
+	"""Return the ledger row of the transcript PATH (KIND "session" or "agent"): tokens, context, timing, tools, start_requests."""
 	fmt = P.detect_transcript_format(path)
 	prov = provider or ("gemini" if fmt in ("antigravity", "gemini-cli") else ("gpt" if fmt == "codex" else "claude"))
 	seen_ids, usage = set(), Counter()
@@ -252,6 +241,7 @@ def analyse(path, kind, provider=None):
 	brief_chars = 0
 	cold_spikes = 0
 	cold_tokens = 0
+	start_reqs = []  # [input, cache_read, cache_creation, output] of the first START_REQUESTS requests
 
 	if fmt in ("antigravity", "gemini-cli", "codex"):
 		parser = {"antigravity": P.parse_antigravity_transcript,
@@ -273,6 +263,8 @@ def analyse(path, kind, provider=None):
 					cold_spikes += 1
 					cold_tokens += ev_in
 				ctx = ev_in + ev_cr + (ev.get("cache_creation") or 0)
+				if len(start_reqs) < START_REQUESTS:
+					start_reqs.append([ev_in, ev_cr, ev.get("cache_creation") or 0, ev.get("output") or 0])
 				peak, last = max(peak, ctx), ctx
 				first = first or ctx
 				model = ev.get("model") or model
@@ -320,6 +312,8 @@ def analyse(path, kind, provider=None):
 						cold_spikes += 1
 						cold_tokens += u_in
 					ctx = u_in + u_cr + (u.get("cache_creation_input_tokens") or 0)
+					if len(start_reqs) < START_REQUESTS:
+						start_reqs.append([u_in, u_cr, u.get("cache_creation_input_tokens") or 0, u.get("output_tokens") or 0])
 					peak, last = max(peak, ctx), ctx
 					first = first or ctx
 					model = m.get("model") or model
@@ -381,6 +375,7 @@ def analyse(path, kind, provider=None):
 		            for k, v in sorted(targets.items(), key=lambda kv: -kv[1][2])[:15]],
 		"fresh": usage["input_tokens"] + usage["cache_creation_input_tokens"] + usage["output_tokens"],
 		"cold_cache_spikes": cold_spikes, "cold_cache_tokens": cold_tokens,
+		**({"start_requests": start_reqs} if kind == "session" else {}),	# main sessions only (context tuning)
 		"biggest": [{"tokens": b[0], "later_requests": b[1], "tool": b[2], "what": b[3]} for b in big[:8]],
 		"reread": {k: v for k, v in reads.items() if v > 1},
 	}

@@ -34,13 +34,7 @@ sys.dont_write_bytecode = _prev_bc
 
 # 10.0.0: installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
 PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (P.env_project_dir() or os.getcwd())
-_cfg = {}
-for _p in (os.path.join(PROJECT, ".claude", "session-master.json"), os.path.join(KIT_DIR, "session-master.json")):
-	try:
-		with open(_p, encoding="utf-8") as _f:
-			_cfg.update(json.load(_f))
-	except Exception:
-		pass
+_cfg = P.load_config(PROJECT, KIT_DIR)
 STATE = P.env_state_dir() or (os.path.join(PROJECT, os.path.expanduser(_cfg["state_dir"])) if _cfg.get("state_dir") else
                               os.path.expanduser("~/.cache/claude-master/" + os.path.basename(os.path.abspath(PROJECT))))
 try:

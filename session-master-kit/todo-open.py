@@ -11,12 +11,22 @@ import json, os, re, sys
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 root = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
-name = "TODO.md"
-for _p in (os.path.join(root, ".claude", "session-master.json"), os.path.join(KIT_DIR, "session-master.json")):
+def _load_kit_config(project, kit_dir):
+	"""Return the merged kit configuration (JSON5 allowed; session-master-config.json first) via providers.py next to this script."""
+	import importlib.util
+	prev = sys.dont_write_bytecode
+	sys.dont_write_bytecode = True
 	try:
-		name = json.load(open(_p, encoding="utf-8")).get("todo_file", name)
+		spec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers.py"))
+		mod = importlib.util.module_from_spec(spec)
+		spec.loader.exec_module(mod)
+		return mod.load_config(project, kit_dir)
 	except Exception:
-		pass
+		return {}
+	finally:
+		sys.dont_write_bytecode = prev
+
+name = _load_kit_config(root, KIT_DIR).get("todo_file", "TODO.md")
 if "--file" in sys.argv:
 	name = sys.argv[sys.argv.index("--file") + 1]
 path = name if os.path.isabs(name) else os.path.join(root, name)

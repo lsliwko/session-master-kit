@@ -4,7 +4,7 @@ Coordination for many **Claude Code**, **Gemini (Antigravity IDE/App/CLI & Gemin
 
 A successful claim makes the new session master. Earlier sessions finish their running work and report through the inbox. The kit tracks numbered tasks and questions. Token coverage depends on which transcripts and hook events the host supplies.
 
-**Version 10.8.1** is a robustness release: retrying state-file writes on Windows, recovery from corrupt state files, exact token counts, locale-independent process checks and modal dashboard dialogs. The 10.8 line supports 11 providers and adds the task loop, lease locks, a dashboard shutdown button, mid-tier sub-agent enforcement and a modular `master.py`. See the [changelog](CHANGELOG.md), [installation guide](INSTRUCTIONS.md) and [plugin guide](PLUGINS.md).
+**Version 10.9.0** adds a PAUSED task state (`t-pause` / `t-resume`, also per project), project labels on questions (`q-add --project`, `q-list --project`, `t-list --project`) with a dashboard project filter for open tasks, completed tasks and questions, a commented JSON5 configuration file (`session-master-config.json`), root-folder `add-task`, `dashboard` and `update` scripts, a dashboard console for sub-agent output, reliable model lists from Ollama servers elsewhere on the network (`ollama_host`), and opt-in per-model context limits computed from the session statistics (`context-tune`) with compaction support at the hard limit. Version 10.8.1 was a robustness release: retrying state-file writes on Windows, recovery from corrupt state files, exact token counts, locale-independent process checks and modal dashboard dialogs. The 10.8 line supports 11 providers and adds the task loop, lease locks, a dashboard shutdown button, mid-tier sub-agent enforcement and a modular `master.py`. See the [changelog](CHANGELOG.md), [installation guide](INSTRUCTIONS.md) and [plugin guide](PLUGINS.md).
 
 ```mermaid
 flowchart LR
@@ -19,26 +19,15 @@ flowchart LR
 
 ## Task lifecycle
 
-The ledger records whether a task is open or closed. Dashed arrows show how the [progress plugin](examples/plugins/task_progress.py) responds to hooks.
+The ledger (`docs/ledger.jsonl`) records whether a task is open or closed. The second line of each node is the state the optional [progress plugin](examples/plugins/task_progress.py) stores in SQLite at that point; the dashed arrow is a plugin hook.
 
 ```mermaid
-flowchart TB
-    subgraph Ledger["Task history · docs/ledger.jsonl"]
-        Add["t-add"] --> Open["Open"]
-        Open -->|t-status| Open
-        Open -->|t-done| Closed["Closed"]
-        Closed -->|t-reopen| Open
-    end
-    subgraph Progress["Optional task_progress plugin · SQLite"]
-        Idle["idle"]
-        Active["in_progress · blocked · review"]
-        Complete["done · 100%"]
-    end
-    Add -.->|t_add| Idle
-    Open -.->|t_status| Active
-    Closed -.->|t_done| Complete
-    Closed -.->|ledger_event · reopen| Idle
-    Brief["brief JOB --task N"] -.->|agent_add on idle task| Active
+flowchart LR
+    Brief["brief JOB --task N"] -.->|agent_add on idle task| Open
+    Add["t-add<br/>plugin: idle"] --> Open["Open<br/>plugin: in_progress · blocked · review"]
+    Open -->|t-status| Open
+    Open -->|t-done| Closed["Closed<br/>plugin: done · 100%"]
+    Closed -->|"t-reopen<br/>plugin: idle"| Open
 ```
 
 A linked agent starts an idle task in `in_progress`. The `t_status` hook recognizes prefixes such as `doing`, `blocked` and `review`.
@@ -77,6 +66,17 @@ Add `--dry-run` to preview only, or repeat `--provider` to choose hosts. Existin
 To use the global CLI from a local checkout, run `pipx install /path/to/session-master-kit`, then `smk setup .` in the project.
 [Setup and CLI details](INSTRUCTIONS.md#interactive-setup-and-cli) cover trust, backups, `uvx` and the remaining project rules.
 
+### Root-folder scripts
+
+Run from the kit checkout; `--dir PROJECT` names the project the kit is installed in (default: `$SESSION_MASTER_PROJECT_DIR`, else the
+current directory). Each exists as `.sh` (bash) and `.bat` (cmd.exe); `-h` prints usage.
+
+| Script | Action |
+|---|---|
+| `add-task.sh` / `add-task.bat` | `[--dir PROJECT] [--project LABEL] --title TITLE [--source S] [TEXT ...]`: `master.py t-add` in PROJECT; `--project` sets the task's project label. |
+| `dashboard.sh` / `dashboard.bat` | `[--dir PROJECT] [--port N] [--stop] [--foreground]`: starts the dashboard detached (default port 8765), prints the URL; `--stop` ends it. |
+| `update.sh` / `update.bat` | `[--dir PROJECT] [--no-pull] [--dry-run]`: `git pull --ff-only` in the checkout, then `master.py install PROJECT`; the project's configuration, plugins and briefs are kept. |
+
 ### Manual installation
 
 Ask your agent: "Install the session-master kit from https://github.com/lsliwko/session-master-kit." It follows
@@ -85,9 +85,11 @@ Ask your agent: "Install the session-master kit from https://github.com/lsliwko/
 1. `python3 -I <kit>/session-master-kit/master.py install <project>` (`--dry-run` lists files first) installs the kit into
    `<project>/session-master-kit/` and creates provider-specific takeover skills in the host's project skill directory. Run it again
    from a newer kit to upgrade; generated skills are refreshed, while unmarked project-authored files and the kit's `plugins/`,
-   `briefs/` and `session-master.json` are kept. Provider hook examples are in `session-master-kit/templates/`.
-2. Copy `session-master-kit/templates/hard-rules.md` to `docs/hard-rules.md`; optionally `session-master.example.json` to
-   `session-master-kit/session-master.json`.
+   `briefs/` and the configuration file (`session-master-config.json`, or the older `session-master.json`) are kept. Provider hook examples are in `session-master-kit/templates/`.
+2. Copy `session-master-kit/templates/hard-rules.md` to `docs/hard-rules.md`; optionally `session-master-config.json` (JSON5: comments on every
+   setting, trailing commas and unquoted keys allowed) to `session-master-kit/session-master-config.json`. The kit reads
+   `session-master-config.json`, then the older `session-master.json` / `session-master.example.json` names, in each of
+   `.claude/` and `session-master-kit/`.
 3. Configure hooks for your agent(s):
    - **Claude Code:** merge `session-master-kit/templates/hooks.claude.example.json` (Windows: `hooks.claude.windows.example.json`) into `.claude/settings.json`.
    - **Antigravity (Gemini):** copy `session-master-kit/templates/hooks.antigravity.example.json` to `.agents/hooks.json`.
@@ -138,6 +140,13 @@ For command-line quick start examples, see [INSTRUCTIONS.md "Quick start"](INSTR
 - **Model tiering.** [Choose a model tier](#choose-a-model-tier) for each agent. Standard implementation and reviews default to `mid`.
 - **Token controls.** Fresh sessions at ~200k context, one owner agent per job, debounced user messages, opt-in sub-agent context cap,
   section search (`doc-search.py`) and code search (`code-search.py`) instead of whole-file reads.
+- **Per-model context limits and compaction.** `master.py context-tune` computes the master's hard limit per model from the session
+  statistics: the restart point with the lowest cost per useful request, counting the context re-reads, the measured warm-up of a
+  new session and the handover, kept between a floor per model tier and the model's window, smoothed over 7 days and logged to a
+  history (`--history`). Opt-in for the hooks (`context_tuning.enabled`; the hook then recomputes it daily); `--apply-claude` writes
+  Claude Code's per-model auto-compact window. With `main_context.auto_compact` the hard limit asks for `/compact` instead of a
+  new session; the master role, lock check, running agents and handover path are saved before a compaction and added back after it.
+  Formula and provider table: [INSTRUCTIONS.md "Context limits and compaction"](INSTRUCTIONS.md#context-limits-and-compaction).
 - **Plugins.** Project features in `session-master-kit/plugins/*.py` beside an unmodified `master.py` (zero-fork upgrades): commands, hook events, kit
   actions; `master.py plugins --check`, `master.py plugin-api`, `master.py help <cmd>`. Guide: [PLUGINS.md](PLUGINS.md), summary: [INSTRUCTIONS.md "Plugins"](INSTRUCTIONS.md#plugins).
 - **Smaller tools.** Feedback ledger, build staleness check, keep-awake, TODO view, quote check after doc slimming.
@@ -157,7 +166,7 @@ The master keeps architectural decisions. Agent briefs default to `mid` for ordi
 | Gemini | flash | flash_lite | pro | pro-high |
 | GPT | gpt-5-mini | gpt-5-nano | gpt-6.2-astra | o3 |
 
-Set `model_tiers` in [session-master.json](session-master.example.json). The kit merges individual overrides with [provider defaults](session-master-kit/providers.py). Project-local `general-settings.json` overrides take precedence. Models are preferences. Check the provider's accessible catalog before delegating.
+Set `model_tiers` in [session-master-config.json](session-master-config.json). The kit merges individual overrides with [provider defaults](session-master-kit/providers.py). Project-local `general-settings.json` overrides take precedence. Models are preferences. Check the provider's accessible catalog before delegating.
 
 In **Provider Settings**, select **Model Tiers** next to a provider. Edit the model IDs and choose **Save Tiers**. To restore that provider's current project values, choose **Use project defaults** and then **Save Tiers**. This leaves provider access, quota limits and delegation instructions unchanged.
 
@@ -194,6 +203,6 @@ In **Providers Settings**, each provider has separate master and sub-agent conte
 | `session-master-kit/*.py` | Hooks (brief, write gate, context cap), stats, doc/code search, feedback ledger, helpers |
 | `session-master-kit/templates/` | Hard rules, brief, handover, master handoff and start skill templates |
 | `examples/plugins/` | Example plugins: `deploy_gate`, `keep_awake`, `activity_log`, `task_progress`, `disk_space_guard`, `cloud_guard`, `fast_handover`, `host_telemetry`, `master_notes`, `provider_quota_plugin` |
-| `settings.*.example.json`, `session-master.example.json` | Hook settings (+ Windows variants) and example configuration |
+| `settings.*.example.json`, `session-master-config.json` | Hook settings (+ Windows variants) and example configuration |
 | `tests/` | Test scripts for macOS, Linux (Docker) and Windows |
 | `LICENSE` | MIT licence |

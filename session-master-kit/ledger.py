@@ -190,9 +190,11 @@ def ledger_append(evs, new_kind=None):
 		return _with_ledger_lock(_do_append)
 
 
-def _q_block(n, title, asked, board, where, question, default):
+def _q_block(n, title, asked, board, where, question, default, project=None):
+	"""Markdown entry of an open question; `project` (10.9.0) adds the `- Project:` line below the header like a task entry."""
 	dline = ("- Default (OK =): %s\n" % default) if default else ""
-	return f"### Q{n} | {title}\n- Asked: {asked} (last: {asked})\n- Board: {board}\n- Where: {where}\n- Question: {question}\n{dline}- Status: open\n"
+	pline = ("- Project: %s\n" % project) if project else ""
+	return f"### Q{n} | {title}\n{pline}- Asked: {asked} (last: {asked})\n- Board: {board}\n- Where: {where}\n- Question: {question}\n{dline}- Status: open\n"
 
 
 def task_project(value=None):
@@ -205,12 +207,13 @@ def task_project(value=None):
 
 
 def _with_project(block, project):
+	"""Return the task or question entry `block` with its `- Project:` line set to `project` (replaced in place, else below the header)."""
 	line = "- Project: " + project
 	# A verbatim import can already have the field. Keep its original position.
 	if q_field(block, "Project"):
 		return re.sub(r"(?m)^- Project: .*$", lambda m: line, block, count=1)
 	# Keep Status, Tokens, Ledger and Result contiguous for existing readers.
-	return re.sub(r"(?m)^### T\d+ .*?$", lambda m: m.group(0) + "\n" + line, block, count=1)
+	return re.sub(r"(?m)^### [TQ]\d+ .*?$", lambda m: m.group(0) + "\n" + line, block, count=1)
 
 
 def _task_text(text):
@@ -266,7 +269,7 @@ def ledger_replay(kind, events):
 			if n in blocks:
 				continue
 			if kind == "q":
-				blocks[n] = _q_block(n, ev.get("title", ""), ev.get("asked") or d, ev.get("board", "-"), ev.get("where", "-"), ev.get("text", ""), ev.get("default"))
+				blocks[n] = _q_block(n, ev.get("title", ""), ev.get("asked") or d, ev.get("board", "-"), ev.get("where", "-"), ev.get("text", ""), ev.get("default"), ev.get("project"))
 			else:
 				blocks[n] = _t_block(n, ev.get("title", ""), ev.get("added") or d, ev.get("source", "user"), ev.get("text", ""))
 			state[n] = "open"
@@ -282,6 +285,10 @@ def ledger_replay(kind, events):
 				blocks[n] = re.sub(r"(?m)^- Asked: (\S+) \(last: \S+\)$", lambda m: f"- Asked: {m.group(1)} (last: {d})", b)
 			elif kind == "t" and e == "status":
 				blocks[n] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: {ev.get('text', '')} ({d})", b)
+			elif kind == "t" and e in ("pause", "resume"):
+				# A paused task stays open: its Status line reads PAUSED (+ reason); resume restores "open".
+				note = ("PAUSED" + (": " + str(ev["reason"]) if ev.get("reason") else "")) if e == "pause" else "open"
+				blocks[n] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: {note} ({d})", b)
 			elif kind == "t" and e == "set":
 				if "title" in ev:
 					b = f"### T{n} | {ev['title']}\n" + b.partition("\n")[2]
@@ -1342,9 +1349,11 @@ def q_unlabelled_default(text):
 	return bool(later and not first)
 
 
-def q_add(question, board="-", where="-", title=None, asked=None, default=None, supersedes=None, prov=None, batch=None):
+def q_add(question, board="-", where="-", title=None, asked=None, default=None, supersedes=None, prov=None, batch=None, project=None):
 	"""prov (10.2.0): provenance flags {task, agent, session_name, model, source, category, blocks}; the session name (master lock) and
-	the model (env MASTER_MODEL / config master_model) are filled in when not given."""
+	the model (env MASTER_MODEL / config master_model) are filled in when not given.
+	project (10.9.0): target project label; default MASTER_TASK_PROJECT or the project folder name, like `t_add`."""
+	project = _project_arg(project)
 	head, opn, ans = q_load()
 	prov = {k: v for k, v in (prov or {}).items() if v not in (None, "", [])}
 	extra = {}
@@ -1382,13 +1391,13 @@ def q_add(question, board="-", where="-", title=None, asked=None, default=None, 
 		dval = ("(%s) %s" % (k, opts[k]) if k in opts else default.strip())
 	if ledger_mode():
 		n = ledger_append([dict({"kind": "q", "id": None, "event": "add", "title": title, "board": board, "where": where, "asked": d,
-		                         "text": question, "default": dval}, **extra)], new_kind="q")
+		                         "text": question, "default": dval, "project": project}, **extra)], new_kind="q")
 		if prov.get("blocks"):	# 10.2.0: the blocked tasks wait for the author from now on
 			ledger_append([{"kind": "t", "id": t, "event": "wait", "action": "start", "reason": "question", "q": n, "date": d} for t in prov["blocks"]])
 			write_view("t")
 	else:
 		n = max([q_num(e) for e in opn + ans] + [0]) + 1
-		opn.append(_q_block(n, title, d, board, where, question, dval))
+		opn.append(_q_block(n, title, d, board, where, question, dval, project))
 	if not default and opts:
 		print("WARNING: Q%d has options %s but no --default: a bare OK will be ambiguous (q-add --default a|TEXT)" % (n, "/".join(sorted(opts))), file=sys.stderr)
 	old = None
@@ -1404,14 +1413,23 @@ def q_add(question, board="-", where="-", title=None, asked=None, default=None, 
 			ans.append(old)
 	q_save(head, opn, ans)
 	print(f"added Q{n}: {title}" + (f" (Q{supersedes} superseded)" if supersedes and old is not None else ""))
-	M.plugin_event("q_add", id=n, title=title, board=board, where=where, asked=d, text=question, default=dval,
+	M.plugin_event("q_add", id=n, title=title, board=board, where=where, asked=d, text=question, default=dval, project=project,
 	             supersedes=supersedes if old is not None else None, **_qt_paths(q_path()))
 	return n
 
 
-def q_list(show_all=False, full=False):
+def entry_project(e):
+	"""Project label of a question/task entry (10.9.0); entries without a `- Project:` line belong to the default project."""
+	return q_field(e, "Project") or task_project(None)
+
+
+def q_list(show_all=False, full=False, project=None):
+	"""Print the open questions (and answered ones with show_all); project (10.9.0) keeps only that project's entries."""
 	ledger_hint()
 	head, opn, ans = q_load()
+	if project is not None:
+		opn = [e for e in opn if entry_project(e) == project]
+		ans = [e for e in ans if entry_project(e) == project]
 	if not opn:
 		print("no open questions")
 	for e in sorted(opn, key=lambda e: (q_asked_dates(e)[1], q_num(e))):
@@ -1549,9 +1567,10 @@ def t_find(n, opn):
 	sys.exit(f"T{n} is not open (see t-list)")
 
 
-def t_add(task, title, source="user", added=None, category=None, batch=None):
-	"""category, batch (10.2.0): optional ledger fields (ledger mode)."""
-	project = _project_arg(None)
+def t_add(task, title, source="user", added=None, category=None, batch=None, project=None):
+	"""category, batch (10.2.0): optional ledger fields (ledger mode). project (10.9.0): target project label; default
+	MASTER_TASK_PROJECT or the project folder name."""
+	project = _project_arg(project)
 	head, opn, done = t_load()
 	d = added or time.strftime("%Y-%m-%d")
 	if ledger_mode():
@@ -1567,17 +1586,31 @@ def t_add(task, title, source="user", added=None, category=None, batch=None):
 	return n
 
 
-def t_list(show_all=False, full=False):
+def is_paused(block):
+	"""Return True when the Status line of the task block starts with PAUSED (any case)."""
+	return (q_field(block, "Status") or "").lower().startswith("paused")
+
+
+def t_list(show_all=False, full=False, project=None, paused_only=False):
+	"""Print the open tasks (active first, then the paused ones) and, with show_all, the done tasks.
+
+	project keeps only that project's entries; paused_only lists just the paused open tasks.
+	"""
 	ledger_hint()
 	head, opn, done = t_load()
+	if project is not None:
+		opn = [e for e in opn if entry_project(e) == project]
+		done = [e for e in done if entry_project(e) == project]
+	if paused_only:
+		opn, show_all = [e for e in opn if is_paused(e)], False
 	if not opn:
-		print("no open tasks")
+		print("no paused tasks" if paused_only else "no open tasks")
 	summ, spans = {}, {}
 	if ledger_mode():	# 10.2.0: tokens/time of tasks with tokens events; open time counted up to now
 		evs = ledger_events(False)
 		summ, spans = task_token_summary(evs), task_spans(evs)
 	tok = lambda e: (" | tokens: " + tokens_note(summ[t_num(e)], span_text(spans.get(t_num(e))))) if t_num(e) in summ else ""
-	for e in sorted(opn, key=t_num):
+	for e in sorted(opn, key=lambda x: (is_paused(x), t_num(x))):
 		print(e if full else f"T{t_num(e)} [{q_field(e, 'Status')}] {q_title(e)} | {q_field(e, 'Task')[:110]}{tok(e)}")
 	if show_all:
 		for e in done:
@@ -1594,6 +1627,35 @@ def t_status(n, text):
 	t_save(head, opn, done)
 	print(f"T{n}: {text}")
 	M.plugin_event("t_status", id=n, title=q_title(e), date=d, text=text, **_qt_paths(t_path(), "tasks_path"))
+
+
+def t_pause(n, reason=""):
+	"""Pause open task N (ledger event "pause"): it stays in the open list with Status PAUSED and the reason."""
+	head, opn, done = t_load()
+	t_find(n, opn)
+	reason = " ".join(str(reason).split())[:300]
+	item_event("t", n, "pause", {"reason": reason})
+	print(f"T{n} paused" + (f": {reason}" if reason else ""))
+
+
+def t_resume(n):
+	"""Resume paused task N (ledger event "resume"): Status returns to open. Exit with a message when the task is not paused."""
+	head, opn, done = t_load()
+	if not is_paused(t_find(n, opn)):
+		sys.exit(f"T{n} is not paused")
+	item_event("t", n, "resume", {})
+	print(f"T{n} resumed")
+
+
+def t_pause_project(project, reason="", resume=False):
+	"""Pause (or, with resume, resume) every open task of the Project label PROJECT; print each affected task and return their numbers."""
+	head, opn, done = t_load()
+	name = _project_arg(project)
+	hit = [t_num(e) for e in sorted(opn, key=t_num) if (q_field(e, "Project") or "") == name and is_paused(e) == resume]
+	for n in hit:
+		t_resume(n) if resume else t_pause(n, reason)
+	print(f"{'resumed' if resume else 'paused'} {len(hit)} task(s) of project {name}" + (": " + ", ".join(f"T{n}" for n in hit) if hit else ""))
+	return hit
 
 
 def _git_diff_numstat():

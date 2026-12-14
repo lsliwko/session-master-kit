@@ -1,0 +1,208 @@
+// Session Master Kit configuration (JSON5: comments, trailing commas and unquoted keys are allowed).
+//
+// Install: copy this file to <project>/session-master-kit/session-master-config.json and keep only the settings you change.
+// Every setting is optional; the value shown is an example (the built-in default is named in the comment where it differs).
+// Load order: <project>/.claude/ first (older location), then <project>/session-master-kit/; keys of the later file replace the
+// same keys of the earlier one. In each folder the first existing name wins: session-master-config.json, session-master.json,
+// session-master.example.json. Paths are relative to the project root unless they are absolute or start with "~".
+{
+	// ---- State and file locations -------------------------------------------------------------------------------------
+
+	// Folder for the machine-local state (master lock, inbox, process registry, indexes, stats ledger).
+	// Default: ~/.cache/claude-master/<project folder name>. Env SESSION_MASTER_DIR overrides it.
+	state_dir: "~/.cache/claude-master/myproject",
+
+	// Files only the master session may write (hook-enforced). Path suffixes, relative to the project; a command line that mentions one and writes is blocked too.
+	protected_files: ["docs/handover.md", "docs/open-questions.md", "docs/open-tasks.md", "docs/ledger.jsonl"],
+
+	// Bash commands only the master may run: list of regular expressions matched against the command line.
+	master_only_commands: ["tools/build\\.sh", "tools/deploy\\.sh", "npm run (dev|start)"],
+
+	// Text that, when it appears in a master-only command, tells the block message how to opt in ("allowed with ..."). Default: none.
+	private_marker: "BUILD_DIR=",
+
+	// File every sub-agent brief must tell its agent to read first (checked by the brief hook). Default: docs/hard-rules.md.
+	hard_rules_file: "docs/hard-rules.md",
+
+	// Handover file size limits; the session-start check warns above either one.
+	handover: { max_lines: 60, max_chars: 5000 },
+
+	// Extra files counted by `start-load` (the size of what every session loads at start).
+	//   files: additional paths; token_chars: characters per token estimate (default 4);
+	//   memory_index: path of a memory index file (default: the Claude Code project memory index).
+	start_load: { files: [], token_chars: 4 },
+
+	// Name of the user's TODO file read by todo-open.py. Default: TODO.md.
+	todo_file: "TODO.md",
+
+	// ---- Hooks ---------------------------------------------------------------------------------------------------------
+
+	// Sub-agent types the brief hook lets through without a hard-rules line (read-only agents).
+	brief_hook_exempt_types: ["web-fetch", "claude-code-guide", "statusline-setup", "Explore", "research", "browser", "image-generator", "explorer", "read-only"],
+
+	// Model names per provider and tier: top (design/master), mid (normal work), light (mechanical sweeps), deep (hard problems).
+	// Partial overrides are merged tier by tier over the built-in table; models are preferences, not guarantees.
+	model_tiers: {
+		claude: { top: "opus", mid: "sonnet", light: "haiku", deep: "fable" },
+		gemini: { top: "pro", mid: "flash", light: "flash_lite", deep: "pro-high" },
+		gpt: { top: "gpt-6.2-astra", mid: "gpt-5-mini", light: "gpt-5-nano", deep: "o3" },
+	},
+
+	// Dashboard-level defaults (tier choices, provider rules); values saved in the dashboard (general-settings.json in the
+	// state folder) replace these per key. Default: {}.
+	general_settings: {},
+
+	// Model name written on task/agent rows when MASTER_MODEL is not set. Default: none.
+	// master_model: "opus",
+
+	// Write gate: folders (path fragments) only the install command may write into while the gate flag exists. Default: [] (off).
+	gate_dirs: [],
+	// The only command allowed to write into gate_dirs while the gate is on. Default: tools/install.py.
+	gate_install_command: "tools/install.py",
+	// Flag file that switches the gate on. Default: <state_dir>/install-gate.on. Env WRITE_GATE_FLAG overrides it.
+	// gate_flag: "~/.cache/claude-master/myproject/install-gate.on",
+
+	// Context cap for sub-agents: "on" or "off" for the whole hook.
+	context_cap_hook: "on",
+	// tokens: cap for one sub-agent (default 150000); enabled: false switches the cap off; strong_factor: multiple of the cap
+	// at which the warning becomes a stop request (default 1.5); by_provider: per-provider token caps.
+	context_cap: {
+		tokens: 150000, enabled: true, strong_factor: 1.5,
+		by_provider: { claude: { tokens: 150000 }, gemini: { tokens: 250000 }, gpt: { tokens: 180000 } },
+	},
+
+	// Context size of the main session: soft = suggest a new session, hard = ask for one; banner = text printed above hard.
+	// idle_cold_cache: after idle_minutes without activity and at least min_context tokens, warn that the cache is cold.
+	// by_provider: per-provider soft/hard values. Env MAIN_CONTEXT_SOFT / MAIN_CONTEXT_HARD override; MAIN_CONTEXT_OFF=1 disables.
+	main_context: {
+		soft: 200000, hard: 300000, enabled: true, banner: "TIME FOR NEW SESSION!",
+		idle_cold_cache: { enabled: true, min_context: 120000, idle_minutes: 10 },
+		by_provider: {
+			claude: { soft: 180000, hard: 280000 },
+			gemini: { soft: 180000, hard: 280000 },
+			gpt: { soft: 200000, hard: 320000 },
+		},
+	},
+
+	// Per-model master context limits computed from the session statistics (opt-in; `master.py context-tune` shows the inputs and
+	// the result, `context-tune --history` the trend). window_days: rolling window of the medians; change_threshold: the active limit
+	// moves only when the recommendation differs by more than this fraction; min_hard_limit: floor per model tier.
+	context_tuning: {
+		enabled: false, window_days: 7, change_threshold: 0.1,
+		min_hard_limit: { top: 200000, deep: 200000, mid: 150000, light: 100000, default: 200000 },
+	},
+
+	// Duplicate-read guard: after `threshold` reads of the same unchanged file, suggest code-search/doc-search;
+	// files over large_file_lines lines are also flagged on the first read.
+	reread_guard: { enabled: true, threshold: 3, large_file_lines: 400 },
+
+	// Large tool-output guard: tool results over threshold_bytes get a hint to use a compact wrapper.
+	large_output_guard: { enabled: true, threshold_bytes: 16384 },
+
+	// Re-index code/doc search automatically after file changes (cooldown_seconds between runs). Default: disabled.
+	auto_reindex: { enabled: false, cooldown_seconds: 30 },
+
+	// How the Antigravity shell hook answers a command it cannot classify: "ask", "allow" or "deny". Default: "ask".
+	antigravity_shell_default: "ask",
+
+	// ---- Search --------------------------------------------------------------------------------------------------------
+
+	// Code index (code-search.py).
+	//   roots: folders/globs to scan; exclude_regex: regexes on relative paths to skip;
+	//   skip_fts_owners: classes whose constants stay out of full-text search (still found by `def`).
+	//   Further keys: extensions, exclude_dirs, include_regex, data_files, db (index file).
+	code_search: { roots: ["."], exclude_regex: ["generated/"], skip_fts_owners: [] },
+
+	// Document index (doc-search.py): globs of the indexed files and path prefixes to leave out.
+	doc_search: { globs: ["AGENTS.md", "CLAUDE.md", "README.md", "docs/**/*.md"], exclude: ["docs/agent-status/"] },
+
+	// Feedback ledger (feedback-ledger.py): one JSON file per reviewed item.
+	//   dir/glob: where the items are; target_field/saved_field: dotted paths of the item's target and save time;
+	//   actionable_fields/question_fields: fields (list length or number) that make an item OPEN / QUESTION;
+	//   verify: check command ({target}, {files} are filled in); verify_timeout: seconds.
+	feedback_ledger: {
+		dir: ".claude/feedback", glob: "*.json", target_field: "target", saved_field: "saved",
+		actionable_fields: ["issues"], question_fields: ["questions"],
+		verify: "python3 tools/check.py {target} {files}", verify_timeout: 600,
+	},
+
+	// ---- Providers -----------------------------------------------------------------------------------------------------
+
+	// Ollama server the kit queries for installed models (provider "ollama"), e.g. another machine on the network.
+	// Default: http://127.0.0.1:11434. Env SESSION_MASTER_OLLAMA_HOST overrides it; OLLAMA_HOST is used when this is unset.
+	// Host names are resolved IPv4-first, so mDNS names such as "gpu-box.local" answer without the IPv6 lookup delay.
+	// ollama_host: "http://gpu-box.local:11434",
+
+	// ---- Plugins -------------------------------------------------------------------------------------------------------
+
+	// dirs: folders with plugin files; disabled: plugin names to skip; per-plugin settings live under plugins.<name>;
+	// deploy_gate.folders: folders the deploy-gate plugin protects.
+	plugins: { dirs: ["session-master-kit/plugins"], disabled: [], deploy_gate: { folders: ["dist"] } },
+
+	// File (strftime-free; YYYY-MM-DD is replaced by the date) that receives one JSON line per command a plugin runs.
+	// Default: none.
+	// plugin_command_log: "~/.cache/claude-master/myproject/plugin-cmds-YYYY-MM-DD.jsonl",
+
+	// ---- Task and question views ---------------------------------------------------------------------------------------
+
+	// Allowed task categories (default: art, board, code, ui, story, voice, video, kit, test, docs, ops).
+	// task_categories: ["code", "ui", "test", "docs", "ops"],
+	// Allowed question categories (default: taste, story, technical, rules, spend, release).
+	// question_categories: ["taste", "technical", "rules"],
+	// Words that map a task title to a category (kind_aliases) and exact task kinds to categories (kind_categories).
+	// kind_aliases: { "icon": "art" },
+	// kind_categories: { "refactor": "code" },
+	// Heading text of a NEW questions/tasks view file (an existing file keeps its own heading).
+	// questions_head: "# Open questions",
+	// tasks_head: "# Open tasks",
+
+	// ---- Reports, pricing, quality -------------------------------------------------------------------------------------
+
+	// Approximate USD per 1M tokens for the cost estimates: model-name substring -> [input, cache_read, cache_creation, output] (or an object with those keys).
+	// Defaults cover the common models; entries here replace/extend them.
+	pricing: { "my-model": [2.0, 0.2, 2.5, 10.0] },
+
+	// Folder for `report` Markdown files. Default: <state_dir>/reports.
+	// report_dir: "docs/reports",
+
+	// Activity rules for the stats report: activities replaces the built-in rules, activities_add adds to them.
+	// A rule: { name, tools: [tool names], tools_match: "regex on the tool name", match: "regex on the call summary" }.
+	report: { activities_add: [] },
+
+	// Model-quality records: file with one JSON line per record. Default: docs/model-quality.jsonl.
+	// model_quality: { file: "docs/model-quality.jsonl" },
+
+	// Provider quota probing: cache lifetimes in seconds and own probe commands per provider (argv or command line that prints
+	// the remaining quota). Default: built-in probes.
+	provider_quotas: { codex_cache_ttl_seconds: 30, agy_cache_ttl_seconds: 60, probe_commands: {} },
+
+	// Dashboard: favicon = path of the page icon. Default: the kit's own.
+	// dashboard: { favicon: "docs/favicon.png" },
+
+	// ---- Message texts -------------------------------------------------------------------------------------------------
+
+	// Reword hook and command messages; {fields} are filled in, a broken template falls back to the default text.
+	// Keys: blocked_protected, blocked_master_only, blocked_rules, stop_hook, inbox_act, older_session_close, elected,
+	// brief_fill, brief_hook_blocked.
+	messages: { blocked_rules: "see AGENTS.md 'Master session'.", inbox_act: "-> act on them, then: master.py ack {n}" },
+
+	// ---- Tooling (briefs, agents, build hints) -------------------------------------------------------------------------
+
+	tooling: {
+		// Processes that mean "a demo or dev server is open": exe (regex on the program name), regex (on the arguments),
+		// optional arg (index of the argument to test) and game (true = counts for games-only checks).
+		busy: [{ exe: "node", regex: "dev-server[.]js" }],
+		template: "session-master-kit/templates/brief-template.md",          // brief skeleton
+		handover_template: "session-master-kit/templates/handover-template.md", // named when the handover grows too big
+		briefs_dir: "session-master-kit/briefs",                              // where `brief JOB` writes briefs
+		brief_write: true,                                                    // false: `brief` prints the skeleton instead
+		status_dir: "docs/agent-status",                                      // one status file per agent job
+		questions_file: "docs/open-questions.md",                             // view of the question ledger
+		tasks_file: "docs/open-tasks.md",                                     // view of the task ledger
+		ledger_file: "docs/ledger.jsonl",                                     // append-only task/question ledger
+		max_load: 12,                                                         // warn when the 1-minute load average is higher
+		max_heavy_agents: 4,                                                  // warn when this many agents are RUNNING
+		// Further keys (defaults): skip_dirs [], agent_cache_dir null, keep_days 14, close_scan_days 14, code_exts null,
+		// build_check null (argv; exit 1 = build stale), build_cmd null (hint shown as "compile now"), pitfalls (list of brief lines).
+	},
+}

@@ -781,3 +781,121 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 	if now is None:
 		_HOURLY_CACHE[window_days] = {"ts": now_ts, "data": res, "agents": agents}
 	return res
+
+
+AGENT_OUTPUT_MAX_LINES = 200
+AGENT_OUTPUT_MAX_BYTES = 65536
+_AGENT_OUTPUT_READ_BYTES = 393216
+_AGENT_OUTPUT_ARG_KEYS = ("file_path", "command", "pattern", "path", "description", "query", "url", "prompt", "name")
+
+
+def _tail_bytes(path, nbytes):
+	"""Return the last `nbytes` bytes of the file `path` as complete text lines; an unreadable file yields an empty list."""
+	try:
+		with open(path, "rb") as f:
+			f.seek(0, 2)
+			size = f.tell()
+			f.seek(max(0, size - nbytes))
+			raw = f.read()
+	except OSError:
+		return []
+	lines = raw.decode("utf-8", "replace").splitlines()
+	return lines[1:] if size > nbytes and lines else lines
+
+
+def _clip(text, limit):
+	"""Return `text` with whitespace runs collapsed to single spaces and cut to `limit` characters."""
+	text = " ".join(str(text).split())
+	return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _tool_summary(name, args):
+	"""Return a one-line summary `Name key-argument` of a tool call."""
+	if isinstance(args, str):
+		try:
+			args = json.loads(args)
+		except ValueError:
+			return _clip(f"{name} {args}", 200)
+	if isinstance(args, dict):
+		for key in _AGENT_OUTPUT_ARG_KEYS:
+			if args.get(key):
+				return _clip(f"{name} {args[key]}", 200)
+	return _clip(name or "tool", 200)
+
+
+def _blocks_to_entries(role, content):
+	"""Return the log lines for one message `content` (a string or a list of text, tool_use and tool_result blocks)."""
+	out = []
+	if isinstance(content, str):
+		return [f"[{role}] {_clip(content, 600)}"] if content.strip() else []
+	for blk in content if isinstance(content, list) else []:
+		if not isinstance(blk, dict):
+			continue
+		btype = blk.get("type")
+		if btype in ("text", "output_text", "input_text") and str(blk.get("text") or "").strip():
+			out.append(f"[{role}] {_clip(blk['text'], 600)}")
+		elif btype == "tool_use":
+			out.append(f"[tool] {_tool_summary(blk.get('name') or 'tool', blk.get('input'))}")
+		elif btype == "tool_result":
+			res = blk.get("content")
+			if isinstance(res, list):
+				res = " ".join(str(b.get("text") or "") for b in res if isinstance(b, dict))
+			res = str(res or "")
+			out.append(f"[result] {len(res)} chars: {_clip(res, 160)}" if res.strip() else "[result] (empty)")
+	return out
+
+
+def _record_entries(rec):
+	"""Return the log lines for one transcript record of the Claude, Codex or Antigravity JSONL formats (generic fallback otherwise)."""
+	if not isinstance(rec, dict):
+		return []
+	rtype = rec.get("type")
+	msg = rec.get("message")
+	if isinstance(msg, dict) and rtype in ("assistant", "user"):
+		return _blocks_to_entries(rtype if rtype == "assistant" else "user", msg.get("content"))
+	payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else None
+	if rtype == "response_item" and payload:
+		ptype = payload.get("type")
+		if ptype == "message":
+			return _blocks_to_entries(payload.get("role") or "assistant", payload.get("content"))
+		if ptype == "function_call":
+			return [f"[tool] {_tool_summary(payload.get('name') or 'tool', payload.get('arguments'))}"]
+		if ptype == "function_call_output":
+			out = str(payload.get("output") or "")
+			return [f"[result] {len(out)} chars: {_clip(out, 160)}"]
+		return []
+	if rtype in ("session_meta", "event_msg", "turn_context", "token_usage_record", "progress", "system", "file-history-snapshot"):
+		return []
+	for key in ("content", "text", "response", "message", "output"):
+		val = rec.get(key)
+		if isinstance(val, str) and val.strip():
+			return [f"[{str(rtype or 'event').lower()}] {_clip(val, 600)}"]
+	return []
+
+
+def agent_output_tail(transcript, status, max_lines=AGENT_OUTPUT_MAX_LINES, max_bytes=AGENT_OUTPUT_MAX_BYTES):
+	"""Return {"lines": [...], "source": ..., "truncated": bool, "status_tail": [...]} with the newest activity of one sub-agent last.
+
+	`transcript` is the agent's transcript path and `status` its status file path (either may be empty). Only the file tails are read.
+	Each transcript record is summarised to one line (assistant text, tool call, tool result); the result is bounded to `max_lines`
+	lines and `max_bytes` bytes of text. A transcript without readable records falls back to the status file tail."""
+	entries = []
+	if transcript and os.path.isfile(transcript):
+		if transcript.endswith(".json"):
+			entries = ["(this transcript format has no incremental tail; see the status file below)"]
+		else:
+			for raw in _tail_bytes(transcript, _AGENT_OUTPUT_READ_BYTES):
+				try:
+					rec = json.loads(raw)
+				except ValueError:
+					continue
+				entries.extend(_record_entries(rec))
+	status_tail = [_clip(l, 300) for l in _tail_bytes(status, 16384)[-40:]] if status and os.path.isfile(status) else []
+	source = "transcript" if entries else ("status" if status_tail else "none")
+	lines = entries if entries else status_tail
+	truncated = len(lines) > max_lines
+	lines = lines[-max_lines:]
+	while lines and sum(len(l.encode("utf-8")) + 1 for l in lines) > max_bytes:
+		lines = lines[1:]
+		truncated = True
+	return {"lines": lines, "source": source, "truncated": truncated, "status_tail": status_tail if entries else []}

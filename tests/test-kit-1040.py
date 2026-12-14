@@ -181,23 +181,24 @@ class TestMultiProtocolHooks(unittest.TestCase):
 	"""Hook templates and the brief, patch, write and edit hooks across the supported host protocols."""
 
 	def test_setup_templates_equal_documented_examples(self):
-		"""`smk setup` merges templates/; the documented copies in hooks-examples/ must be the same hooks for every host."""
+		"""`smk setup` merges templates/; the documented copies in examples/hooks/ must be the same hooks for every host."""
 		pairs = {"hooks.antigravity.example.json": "hooks.antigravity.example.json", "hooks.copilot.example.json": "hooks.copilot.example.json",
 		         "hooks.cursor.example.json": "hooks.cursor.example.json", "hooks.windsurf.example.json": "hooks.windsurf.example.json",
 		         "hooks.codex.example.json": "settings.hooks.codex.example.json",
 		         "hooks.gemini-cli.example.json": "settings.hooks.gemini-cli.example.json",
 		         "hooks.claude.example.json": "claude.settings.hooks.example.json",
 		         "hooks.claude.windows.example.json": "claude.settings.hooks.windows.example.json"}
-		tdir, ddir = os.path.join(KIT_DIR, "templates"), os.path.join(PROJECT_DIR, "hooks-examples")
+		tdir, ddir = os.path.join(KIT_DIR, "templates"), os.path.join(PROJECT_DIR, "examples", "hooks")
 		self.assertEqual(sorted(n for n in os.listdir(tdir) if n.startswith("hooks.") and n.endswith(".json")), sorted(pairs))
 		for tmpl, doc in pairs.items():
 			with open(os.path.join(tdir, tmpl), encoding="utf-8") as a, open(os.path.join(ddir, doc), encoding="utf-8") as b:
-				self.assertEqual(json.load(a).get("hooks"), json.load(b).get("hooks"), "%s differs from hooks-examples/%s" % (tmpl, doc))
+				self.assertEqual(json.load(a).get("hooks"), json.load(b).get("hooks"), "%s differs from examples/hooks/%s" % (tmpl, doc))
 
 	def test_codex_native_events(self):
+		"""The Codex hook template matches its example and covers Codex's native tool events."""
 		with open(os.path.join(KIT_DIR, "templates", "hooks.codex.example.json")) as f:
 			template = json.load(f)
-		with open(os.path.join(PROJECT_DIR, "hooks-examples", "settings.hooks.codex.example.json")) as f:
+		with open(os.path.join(PROJECT_DIR, "examples/hooks", "settings.hooks.codex.example.json")) as f:
 			self.assertEqual(template, json.load(f))
 		for tool in ("Bash", "apply_patch", "spawn_agent"):
 			self.assertEqual(sum(bool(re.search(group["matcher"], tool)) for group in template["hooks"]["PreToolUse"]), 1)

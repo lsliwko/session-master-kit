@@ -659,13 +659,14 @@ def context_cap_off():
 
 
 def context_cap_line():
+	"""Print a warning when a Claude Code session lacks the context-cap hook (silent when disabled or for other providers)."""
 	if context_cap_off():
 		return
 	if session_provider() not in (None, "claude"):	# T80: only Claude Code has the context-cap hook example; no nag for codex/gemini/... sessions
 		return
 	if not context_cap_installed():
 		print("CONTEXT CAP hook NOT installed (no context-cap-hook.py in .claude/settings*.json): sub-agents are never told to finish "
-		      "at the cap; merge hooks-examples/claude.settings.context-cap.example.json of the kit into .claude/settings.json")
+		      "at the cap; merge examples/hooks/claude.settings.context-cap.example.json of the kit into .claude/settings.json")
 
 
 def lessons_claim_lines():
@@ -787,6 +788,141 @@ def caffeine_status():
 
 
 
+CONTEXT_TUNE_USAGE = ("usage: master.py context-tune [--json] [--dry-run] [--ledger FILE] [--apply-claude [--settings FILE]]\n"
+                      "       master.py context-tune --history [N] [--model MODEL] [--json]\n")
+
+
+def _ktok(v):
+	"""Return the token count V as "123k", or "-" when V is not a number."""
+	return "%dk" % (v // 1000) if type(v) in (int, float) else "-"
+
+
+def _context_tune_start_load():
+	"""Return the start-load estimate in tokens (files loaded at session start, as `master.py start-load` counts them), or None."""
+	try:
+		import io
+		saved = sys.stdout
+		sys.stdout = io.StringIO()
+		try:
+			total = start_load()
+		finally:
+			sys.stdout = saved
+		return int(total) // int((CONFIG.get("start_load") or {}).get("token_chars", 4))
+	except Exception:
+		return None
+
+
+def _context_tune_history(T, args):
+	"""Print the newest N lines of the tuning history and the active-limit trend per model; return the exit code."""
+	i = args.index("--history")
+	n = int(args[i + 1]) if i + 1 < len(args) and args[i + 1].isdigit() else 20
+	rows = T.read_history(STATE, n, _opt(args, "--model"))
+	if "--json" in args:
+		for r in rows:
+			print(json.dumps(r, sort_keys=True))
+		return 0
+	if not rows:
+		print("context-tune history: no recompute recorded yet (%s)" % T.history_path(STATE))
+		return 0
+	print("context-tune history: newest %d line(s) of %s" % (len(rows), T.history_path(STATE)))
+	trend = {}
+	for r in rows:
+		model = r.get("model") or "?"
+		if r.get("skipped"):
+			kept = ", limit %s kept" % _ktok(r["hard"]) if r.get("hard") else ""
+			print("  %s  %-24s skipped: %s%s" % (r.get("ts", "?"), model, r["skipped"], kept))
+		else:
+			state = "changed" if r.get("changed") else ("held" if r.get("held") else "new")
+			print("  %s  %-24s %s -> %s %-7s (recommended %s, optimum %s)  sessions %s (measured %s)  start %s warm %s "
+			      "+%.1fk/request  restart $%.2f" % (r.get("ts", "?"), model, _ktok(r.get("previous")), _ktok(r.get("hard")), state,
+			      _ktok(r.get("recommended")), _ktok(r.get("optimum")), r.get("sessions", "-"), r.get("measured", "-"),
+			      _ktok(r.get("base")), _ktok(r.get("warm")), float(r.get("growth") or 0) / 1000.0, float(r.get("restart_usd") or 0)))
+		if type(r.get("hard")) is int and (not trend.get(model) or trend[model][-1] != r["hard"]):
+			trend.setdefault(model, []).append(r["hard"])
+	for model, values in sorted(trend.items()):
+		print("  trend %-24s %s" % (model, " -> ".join(_ktok(v) for v in values)))
+	return 0
+
+
+def context_tune_cmd(args):
+	"""`context-tune [--json] [--dry-run] [--ledger FILE] [--apply-claude [--settings FILE]] | --history [N]`: per-model master limits.
+
+	Reads <state>/session-stats.jsonl (or FILE), prints per model the inputs (sessions, start and warm-up context, growth, restart
+	cost) and the result (optimum, recommended and active limit, cost per useful request), or the JSON document, and saves it to
+	<state>/context-limits.json plus one history line per model unless --dry-run. --history [N] prints the newest N history lines
+	and the trend instead. --apply-claude also writes `modelSettings.<model>.autoCompactWindow` for the Claude models into the Claude
+	settings file (default: main_context.auto_compact.claude_settings, else .claude/settings.local.json).
+	Returns the exit code (2 = bad arguments or unwritable settings file).
+	"""
+	T = _submod("context_tuning")
+	known = ("--json", "--dry-run", "--apply-claude", "--ledger", "--settings", "--history", "--model")
+	bad = [a for i, a in enumerate(args) if a.startswith("-") and a not in known]
+	if bad:
+		sys.stderr.write(CONTEXT_TUNE_USAGE + "  unknown option: %s\n" % bad[0])
+		return 2
+	if "--history" in args:
+		return _context_tune_history(T, args)
+	dry = "--dry-run" in args
+	main_cfg = CONFIG.get("main_context") if isinstance(CONFIG.get("main_context"), dict) else {}
+	ledger = _opt(args, "--ledger")
+	doc = T.run_tune(STATE, CONFIG, P, ledger=ledger, save=not dry)
+	if "--json" in args:
+		print(json.dumps(doc, indent=1, sort_keys=True))
+	else:
+		models = doc.get("models") or {}
+		tune = T.tune_config(CONFIG)
+		tuned = sum(1 for e in models.values() if e.get("hard"))
+		compact = doc.get("mode") == "compact"
+		print("context-tune: %d model(s), %d with a limit, from %d ledger row(s); restart = %s%s" % (
+		      len(models), tuned, doc.get("ledger_rows", 0),
+		      "compaction" if compact else "new session (warm-up %d requests + handover)" % tune["warmup_requests"],
+		      "" if dry else " -> " + T.tuned_path(STATE)))
+		if not tune["enabled"]:
+			print("  tuning is off: the hooks keep the configured limits (opt in: \"context_tuning\": {\"enabled\": true})")
+		sl = _context_tune_start_load()
+		if sl:
+			print("  start-load estimate: ~%s tokens in the files loaded at session start (master.py start-load); the measured start "
+			      "context below adds the system prompt and tools" % _ktok(sl))
+		for model, e in sorted(models.items()):
+			head = "  %s (%s, tier %s): %d session(s) in the window, %d in the ledger" % (
+				model, e.get("provider"), e.get("tier"), e.get("sessions", 0), e.get("sessions_total", 0))
+			if e.get("skipped"):
+				print(head + "; skipped: %s%s" % (e["skipped"], "; previous limit %s kept" % _ktok(e["hard"]) if e.get("kept") else ""))
+				continue
+			print(head + " (%d with measured warm-up)" % e.get("measured", 0))
+			print("    inputs: start %s, useful work from %s, growth +%.1fk/request, output %d/request, restart $%.2f (%s) + %d "
+			      "request(s) at the limit" % (_ktok(e["base"]), _ktok(e["warm"]), e["growth"] / 1000.0, e.get("output_per_request", 0),
+			      e["restart_usd"], "summary + cache write" if compact else "warm-up + handover output", e.get("handover_requests", 0)))
+			state = "unchanged" if e.get("previous") == e["hard"] else ("new" if e.get("previous") is None else "changed")
+			if e.get("held") and e.get("recommended") != e["hard"]:
+				state = "held: recommendation within %g %%" % (100.0 * float(tune["change_threshold"]))
+			print("    result: optimum %s -> recommended %s (floor %s, ceiling %s, window %s); active hard %s -> %s soft %s (%s)" % (
+			      _ktok(e["optimum"]), _ktok(e["recommended"]), _ktok(e["floor"]), _ktok(e["ceiling"]), _ktok(e.get("window")),
+			      _ktok(e["previous"]) if e.get("previous") else "unset", _ktok(e["hard"]), _ktok(e["soft"]), state))
+			print("    cost per useful request: $%.3f at the ceiling -> $%.3f at the active limit (-%.1f%%)" % (
+			      e["usd_per_request_at_ceiling"], e["usd_per_request"], e["saving_pct"]))
+		provs = sorted({e.get("provider") for e in models.values() if e.get("provider")})
+		for p in provs:
+			if p in T.COMPACT_SETTINGS:
+				print("  native auto-compaction (%s): %s" % (p, T.COMPACT_SETTINGS[p]))
+	if "--apply-claude" in args:
+		target = _opt(args, "--settings") or T.compact_config(main_cfg)["claude_settings"] or os.path.join(".claude", "settings.local.json")
+		path = target if os.path.isabs(target) else os.path.join(PROJECT, target)
+		windows = T.claude_windows(doc, CONFIG, P.saved_settings(STATE, CONFIG), P)
+		try:
+			changes = T.apply_claude_windows(path, windows, P.write_atomic, dry_run=dry)
+		except (OSError, ValueError) as ex:
+			sys.stderr.write("context-tune: %s not changed: %s\n" % (path, ex))
+			return 2
+		if not windows:
+			print("apply-claude: no Claude model in the statistics yet; nothing written")
+		for model, old, new in changes:
+			print("apply-claude: %s autoCompactWindow %s -> %d%s" % (model, old if old is not None else "unset", new, " (dry run)" if dry else ""))
+		if windows and not changes:
+			print("apply-claude: %s already up to date" % path)
+	return 0
+
+
 def tooling_main(cmd, args):
 	"""Dispatch for the v5 commands; True when handled."""
 	args = list(args)
@@ -825,11 +961,12 @@ def tooling_main(cmd, args):
 		after_demo_clear()
 	elif cmd == "q-add":
 		usage = ('usage: master.py q-add --title "short title" [--board B] [--where "x,y"] [--asked YYYY-MM-DD] [--default a|TEXT] [--supersedes N]\n'
-		         '        [--task N] [--agent JOB] [--session NAME] [--model ID] [--source chat|demo|review|agent-report] [--category C] [--blocks N[,N]] [--batch ID] "question"\n'
+		         '        [--task N] [--agent JOB] [--session NAME] [--model ID] [--source chat|demo|review|agent-report] [--category C] [--blocks N[,N]] [--batch ID] [--project NAME] "question"\n'
 		         '(--title is required; nothing was added)')
 		try:
 			kw = {k: _opt(args, "--" + k) for k in ("board", "where", "title", "asked", "default", "supersedes")}
 			pv = {k: _opt(args, "--" + k) for k in ("task", "agent", "session", "model", "source", "category", "blocks", "batch")}	# 10.2.0
+			project = _opt(args, "--project")	# 10.9.0: validated by q_add
 		except IndexError:
 			sys.exit(usage)
 		if not args or not kw.get("title") or args[0].startswith("-"):
@@ -844,9 +981,10 @@ def tooling_main(cmd, args):
 		prov = {"task": parse_tasks(pv["task"])[0] if pv["task"] else None, "agent": pv["agent"], "session_name": pv["session"],
 		        "model": pv["model"], "source": pv["source"], "category": pv["category"],
 		        "blocks": parse_tasks(pv["blocks"]) if pv["blocks"] else None}
-		q_add(" ".join(args), prov=prov, batch=pv["batch"], **{k: v for k, v in kw.items() if v})
+		q_add(" ".join(args), prov=prov, batch=pv["batch"], project=project, **{k: v for k, v in kw.items() if v})
 	elif cmd == "q-list":
-		q_list("--all" in args, "--full" in args)
+		project = _opt(args, "--project")	# 10.9.0
+		q_list("--all" in args, "--full" in args, _submod("ledger")._project_arg(project) if project else None)
 	elif cmd == "q-asked" and args:
 		reason = _opt(args, "--reason")	# 10.2.0
 		if len(args) != 1:
@@ -879,7 +1017,7 @@ def tooling_main(cmd, args):
 	elif cmd == "ledger-import":
 		ledger_import()
 	elif cmd == "t-add":
-		usage = 'usage: master.py t-add --title "short title" [--source S] [--added YYYY-MM-DD] [--category C] [--batch ID] "task"'
+		usage = 'usage: master.py t-add --title "short title" [--source S] [--added YYYY-MM-DD] [--category C] [--batch ID] [--project NAME] "task"'
 		literal = None
 		if "--" in args:	# everything after a bare "--" is task text, even if it starts with "-"
 			k = args.index("--")
@@ -887,6 +1025,8 @@ def tooling_main(cmd, args):
 		try:
 			title, source, added = _opt(args, "--title"), _opt(args, "--source", "user"), _opt(args, "--added")
 			category, batch = _opt(args, "--category"), _opt(args, "--batch")	# 10.2.0
+			project = _opt(args, "--project")	# 10.9.0
+			project = _submod("ledger")._project_arg(project) if project else None
 		except IndexError:
 			sys.exit(usage)
 		if literal is not None:
@@ -895,9 +1035,26 @@ def tooling_main(cmd, args):
 				sys.exit(usage)
 		elif not args or not title or args[0].startswith("-"):
 			sys.exit(usage)
-		t_add(" ".join(args), title, source, added, check_choice(category, _submod("ledger").T_CATEGORIES, "--category"), batch)
+		t_add(" ".join(args), title, source, added, check_choice(category, _submod("ledger").T_CATEGORIES, "--category"), batch, project)
 	elif cmd == "t-list":
-		t_list("--all" in args, "--full" in args)
+		project = _opt(args, "--project")	# 10.9.0
+		t_list("--all" in args, "--full" in args, _submod("ledger")._project_arg(project) if project else None,
+		       paused_only="--paused" in args)
+	elif cmd in ("t-pause", "t-resume"):
+		usage = ('usage: master.py t-pause N [REASON] | t-pause --project NAME [REASON]' if cmd == "t-pause"
+		         else 'usage: master.py t-resume N | t-resume --project NAME')
+		lg = _submod("ledger")
+		project = _opt(args, "--project")
+		if project is not None:
+			if (args and cmd == "t-resume") or (args and args[0].lstrip("Tt").isdigit()):
+				sys.exit(usage + "\n  --project replaces N")
+			lg.t_pause_project(project, " ".join(args), resume=cmd == "t-resume")
+		elif not args or not args[0].lstrip("Tt").isdigit() or (cmd == "t-resume" and len(args) != 1):
+			sys.exit(usage)
+		elif cmd == "t-pause":
+			lg.t_pause(int(args[0].lstrip("Tt")), " ".join(args[1:]))
+		else:
+			lg.t_resume(int(args[0].lstrip("Tt")))
 	elif cmd == "t-status" and len(args) >= 2:
 		t_status(int(args[0]), " ".join(args[1:]))
 	elif cmd == "t-done" and len(args) >= 2:
@@ -1005,6 +1162,8 @@ def tooling_main(cmd, args):
 		archive(tuple(args), before)
 	elif cmd == "fence":
 		print(current_fence_token())
+	elif cmd == "context-tune":	# 10.9.0
+		sys.exit(context_tune_cmd(args))
 	elif cmd == "archive-state":
 		_submod("archiver").cli(args)
 	elif cmd in ("agent-hook", "stop-hook"):	# hooks: fail open, always exit 0

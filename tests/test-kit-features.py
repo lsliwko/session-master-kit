@@ -236,7 +236,7 @@ json.dump({"context_cap": {"tokens": 300000}}, open(os.path.join(P, ".claude", "
 rc, out = cap({"transcript_path": agent_tp, "session_id": "sess1"}, "cap10")
 ok(rc == 0 and out == "", "cap hook: config context_cap.tokens (300k) -> 240k is below")
 os.remove(os.path.join(P, ".claude", "session-master.json"))
-for f in ("hooks-examples/claude.settings.hooks.example.json", "hooks-examples/claude.settings.hooks.windows.example.json", "hooks-examples/claude.settings.context-cap.example.json", "hooks-examples/claude.settings.context-cap.windows.example.json"):
+for f in ("examples/hooks/claude.settings.hooks.example.json", "examples/hooks/claude.settings.hooks.windows.example.json", "examples/hooks/claude.settings.context-cap.example.json", "examples/hooks/claude.settings.context-cap.windows.example.json"):
 	try:
 		d = json.load(open(os.path.join(P, f), encoding="utf-8"))
 		ok("context-cap-hook.py" in json.dumps(d) if "context-cap" in f else True, "valid JSON: " + f)

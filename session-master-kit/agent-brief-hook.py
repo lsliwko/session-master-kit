@@ -20,13 +20,7 @@ sys.dont_write_bytecode = _prev_bc
 
 # 10.0.0: installed in <project>/session-master-kit/ -> the project is the folder above it
 PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (P.env_project_dir() or os.getcwd())
-CONFIG = {}
-for _p in (os.path.join(PROJECT, ".claude", "session-master.json"), os.path.join(KIT_DIR, "session-master.json")):
-	try:
-		with open(_p, encoding="utf-8") as f:
-			CONFIG.update(json.load(f))
-	except Exception:
-		pass
+CONFIG = P.load_config(PROJECT, KIT_DIR)
 RULES = CONFIG.get("hard_rules_file", "docs/hard-rules.md")
 EXEMPT = set(CONFIG.get("brief_hook_exempt_types", P.DEFAULT_EXEMPT_AGENT_TYPES))
 TEMPLATE = (CONFIG.get("tooling") or {}).get("template") or "session-master-kit/templates/brief-template.md"

@@ -19,6 +19,10 @@
   .subctx-wrap { margin-top:10px; padding-top:8px; border-top:1px solid var(--border); }
   .subctx-title { font-size:11px; text-transform:uppercase; letter-spacing:.04em; margin-bottom:4px; }
   .subctx-row { padding:4px 0; }
+  .subctx-row.clickable { cursor:pointer; border-radius:4px; }
+  .subctx-row.clickable:hover, .subctx-row.clickable:focus-visible { background:rgba(255,255,255,.05); outline:none; }
+  .agent-console { margin:0; padding:10px; background:#0c0f16; border:1px solid var(--border); border-radius:6px; color:#d4d8e3; font:12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space:pre-wrap; word-break:break-word; height:55vh; overflow:auto; }
+  .agent-console-note { font-size:11px; margin-top:6px; }
   .subctx-head { display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:11px; }
   .meter .ok { background:var(--ok); } .meter .warn { background:var(--warn); } .meter .danger { background:var(--danger); } .meter .accent { background:var(--accent); } .meter .idle { background:#484f58; }
   .card-wide { grid-column:span 2; }
@@ -54,6 +58,8 @@
   .pill-idle { background:#222736; color:var(--muted); border:1px solid var(--border); }
   .pill-in_progress { background:#16304d; color:var(--accent); border:1px solid #2b5a8a; }
   .pill-blocked { background:#3d2f14; color:var(--warn); border:1px solid #6e521b; }
+  .pill-paused { background:#3a2a40; color:#d2a8ff; border:1px solid #6b4a7d; }
+  .task-item[data-state="paused"] { opacity:.62; }
   .pill-review { background:#143622; color:var(--ok); border:1px solid #24613b; }
   .pill-done { background:#143622; color:var(--ok); border:1px solid #24613b; }
   .pill-failed { background:#421b1b; color:var(--danger); border:1px solid #7a2e2e; }

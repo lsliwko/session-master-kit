@@ -25,13 +25,7 @@ sys.dont_write_bytecode = _prev_bc
 
 # 10.0.0: installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
 PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (P.env_project_dir() or os.getcwd())
-CONFIG = {}
-for _p in (os.path.join(PROJECT, ".claude", "session-master.json"), os.path.join(KIT_DIR, "session-master.json")):
-	try:
-		with open(_p, encoding="utf-8") as f:
-			CONFIG.update(json.load(f))
-	except Exception:
-		pass
+CONFIG = P.load_config(PROJECT, KIT_DIR)
 DIRS = [d for d in CONFIG.get("gate_dirs", []) if d]
 INSTALL = CONFIG.get("gate_install_command", "tools/install.py")
 _STATE = P.env_state_dir() or (os.path.join(PROJECT, os.path.expanduser(CONFIG["state_dir"])) if CONFIG.get("state_dir") else

@@ -17,6 +17,7 @@
       <div class="meter"><div class="{bar_cls}" style="width:{pct}%"></div></div>
       <div class="muted" title="{timing_title}">Started {ctx_started} · Session span {ctx_span} · Active {active_time}</div>
       <div class="muted">Soft {context_soft} · Hard {context_hard} · Master: {master_name} ({master_state}{fence_badge_html}){inbox_badge_html}</div>
+      {tuning_html}
       {subctx_html}
     </div>
   </div>
@@ -101,6 +102,7 @@
       <select id="smk-task-project" class="chart-select" aria-label="Filter open tasks by project" style="max-width:45%">
         <option value="">All projects</option>{project_options}
       </select>
+      <label class="muted" style="font-size:12px;white-space:nowrap"><input type="checkbox" id="smk-hide-paused"> Hide paused</label>
       {add_task_btn_html}
     </div>
     <div class="card-body">
@@ -108,7 +110,7 @@
     </div>
   </div>
   <div class="card" data-panel-id="questions" draggable="true">
-    <h2>Open Questions ({question_count}) <span class="muted" style="font-weight:400;text-transform:none">(click for details)</span></h2>
+    <h2>Open Questions (<span id="smk-question-count">{question_count}</span>) <span class="muted" style="font-weight:400;text-transform:none">(click for details)</span></h2>
     <div class="card-body">
       {q_html}
     </div>

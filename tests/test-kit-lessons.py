@@ -222,7 +222,7 @@ ok(mhook(m3, agent_id="a1") == "", "main-context: hook inside a sub-agent -> no 
 ok(mhook(a2) == "", "main-context: sub-agent transcript -> no output")
 rc, out = run("--check", m3, script=MCH)
 ok(rc == 2 and "HARD" in out, "main-context --check: 310k -> HARD (exit 2)")
-for f in ("hooks-examples/claude.settings.hooks.example.json", "hooks-examples/claude.settings.hooks.windows.example.json"):
+for f in ("examples/hooks/claude.settings.hooks.example.json", "examples/hooks/claude.settings.hooks.windows.example.json"):
 	ok("main-context-hook.py" in json.dumps(json.load(open(os.path.join(P, f), encoding="utf-8"))["hooks"].get("UserPromptSubmit", [])), f + " has the UserPromptSubmit entry")
 
 shutil.rmtree(T, ignore_errors=True)

@@ -65,10 +65,10 @@ def platform_check():
 
 # ==== install / migrate (10.0.0) ====
 # The kit installs as ONE folder, <project>/session-master-kit/ (scripts, templates/, plus the project's own plugins/, briefs/ and
-# session-master.json, which an install or upgrade never touches). `migrate` moves an older install (tools/session-master/ or a forked
+# session-master-config.json (or the older session-master.json), which an install or upgrade never touches). `migrate` moves an older install (tools/session-master/ or a forked
 # folder) into it and leaves a thin forwarder at every old script path, so hooks, docs and scripts that name the old path keep working.
 FORWARDER_MARK = "SESSION-MASTER-KIT FORWARDER"
-_PROJECT_OWNED = ("plugins", "briefs", "session-master.json", ".state")	# in the kit folder, owned by the project: never copied or replaced
+_PROJECT_OWNED = ("plugins", "briefs", "session-master-config.json", "session-master.json", "session-master.example.json", ".state")	# in the kit folder, owned by the project: never copied or replaced
 _NOT_PAYLOAD = ("__pycache__", ".DS_Store")
 
 
@@ -192,7 +192,7 @@ def install_provider_handover_skills(target, dry=False):
 
 def install_kit(target, dry=False):
 	"""Install or upgrade the kit into TARGET/session-master-kit/ from this folder. Kit files are copied (changed ones replaced
-	atomically); plugins/, briefs/ and session-master.json of the target are never touched. Exit code 0, 2 on a usage error."""
+	atomically); plugins/, briefs/ and the configuration file (session-master-config.json or the older session-master.json) of the target are never touched. Exit code 0, 2 on a usage error."""
 	target = os.path.abspath(os.path.expanduser(target))
 	if not os.path.isdir(target):
 		print("install: no such project folder: " + target, file=sys.stderr)
@@ -213,7 +213,7 @@ def install_kit(target, dry=False):
 		if not dry:
 			with open(src, "rb") as f:
 				_atomic_write(dst, f.read(), os.stat(src).st_mode & 0o777)
-	print("install%s: %s -> %s (%d new, %d updated, %d unchanged; plugins/, briefs/, session-master.json kept)" % (
+	print("install%s: %s -> %s (%d new, %d updated, %d unchanged; plugins/, briefs/, configuration file kept)" % (
 		" --dry-run" if dry else "", M.KIT_DIR, dest, counts["new"], counts["updated"], counts["same"]))
 	old = [d for d in ("tools/session-master",) if os.path.isfile(os.path.join(target, d, "master.py"))
 	       and not is_forwarder(os.path.join(target, d, "master.py"))]
@@ -337,7 +337,7 @@ def migrate(src=None, update_settings=False, dry=False):
 	for p in sources:
 		try:
 			with open(p, encoding="utf-8") as f:
-				d = json.load(f)
+				d = M.P.json5_loads(f.read())
 			if isinstance(d, dict):
 				merged.update(d)
 		except Exception as ex:
@@ -371,7 +371,7 @@ def migrate(src=None, update_settings=False, dry=False):
 			continue
 		r = rel_src + "/" + f
 		if f not in payload:
-			if f != "session-master.json":
+			if f not in ("session-master.json", "session-master-config.json"):
 				acts.append(("stays", r + " (not a kit file)"))
 			continue
 		if is_forwarder(p):

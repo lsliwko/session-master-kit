@@ -111,18 +111,25 @@ def rag_dir(root):
     return os.path.join(st, "rag")
 
 
+def _load_kit_config(project, kit_dir):
+    """Return the merged kit configuration (JSON5 allowed; session-master-config.json first) via providers.py next to this script."""
+    import importlib.util
+    prev = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.load_config(project, kit_dir)
+    except Exception:
+        return {}
+    finally:
+        sys.dont_write_bytecode = prev
+
+
 def project_config(root):
     """10.0.0: <root>/.claude/session-master.json, then <root>/session-master-kit/session-master.json on top (that one wins per key)."""
-    d = {}
-    for p in (os.path.join(root, ".claude", "session-master.json"), os.path.join(root, "session-master-kit", "session-master.json")):
-        try:
-            with open(p, encoding="utf-8") as f:
-                v = json.load(f)
-            if isinstance(v, dict):
-                d.update(v)
-        except Exception:
-            pass
-    return d
+    return _load_kit_config(root, os.path.join(root, "session-master-kit"))
 
 
 def load_config(root, cfg_file=None):

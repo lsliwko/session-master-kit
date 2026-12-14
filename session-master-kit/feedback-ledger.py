@@ -45,15 +45,22 @@ import datetime, glob, json, os, shlex, subprocess, sys
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 # 10.0.0: installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
 PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
-CFG = {}
-for _p in (os.path.join(PROJECT, ".claude", "session-master.json"), os.path.join(KIT_DIR, "session-master.json")):
+def _load_kit_config(project, kit_dir):
+	"""Return the merged kit configuration (JSON5 allowed; session-master-config.json first) via providers.py next to this script."""
+	import importlib.util
+	prev = sys.dont_write_bytecode
+	sys.dont_write_bytecode = True
 	try:
-		with open(_p, encoding="utf-8") as _f:
-			_v = json.load(_f).get("feedback_ledger")
-		if _v is not None:
-			CFG = _v or {}
+		spec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers.py"))
+		mod = importlib.util.module_from_spec(spec)
+		spec.loader.exec_module(mod)
+		return mod.load_config(project, kit_dir)
 	except Exception:
-		pass
+		return {}
+	finally:
+		sys.dont_write_bytecode = prev
+
+CFG = _load_kit_config(PROJECT, KIT_DIR).get("feedback_ledger") or {}
 if not isinstance(CFG, dict):
 	CFG = {}
 FDIR = os.path.join(PROJECT, os.environ.get("FEEDBACK_DIR") or CFG.get("dir", ".claude/feedback"))

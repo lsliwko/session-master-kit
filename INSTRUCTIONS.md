@@ -116,8 +116,9 @@ Setup leaves host trust and global configuration untouched. Follow the project r
    `session-master-kit/templates/hard-rules.md` to `docs/hard-rules.md` and fill it in. The same command run from a newer kit upgrades;
    `plugins/`, `briefs/` and `session-master.json` in that folder belong to the project and are never replaced. Older install in
    `tools/session-master/` or a forked copy: see "10.0.0" (`migrate`).
-2. Optional config `session-master-kit/session-master.json` (copy `session-master.example.json`; the 9.x location
-   `.claude/session-master.json` is still read, the kit-folder file wins per key):
+2. Optional config `session-master-kit/session-master-config.json` (copy the checkout's `session-master-config.json`: JSON5 with a comment
+   on every setting; the older names `session-master.json` / `session-master.example.json` and the 9.x location
+   `.claude/` are still read, the kit-folder file wins per key; per folder the first existing of the three names is used):
    - `protected_files`: files only the master writes (default `docs/handover.md`).
    - `master_only_commands`: regexes of Bash commands only the master may run (builds into the shared output folder, demos, deploys).
    - `private_marker`: text that makes such a command OK for anyone (e.g. `BUILD_DIR=` = the session's own output folder).
@@ -126,7 +127,7 @@ Setup leaves host trust and global configuration untouched. Follow the project r
    - `tooling` (5.0.0): `busy` = rules for "a demo is open": `{"exe": "java|node|...", "regex": "...", "arg": N?, "game": true?}` (`exe` = basename of the
      program, `regex` searched in its arguments, or only in argument N; `game` = a real running app, as opposed to a script that starts them), `template`
      (brief template path, default `session-master-kit/templates/brief-template.md`), `briefs_dir`, `brief_write`, `status_dir`,
-     `questions_file`, `pitfalls` (lines added to every `brief`), see `session-master.example.json`.
+     `questions_file`, `pitfalls` (lines added to every `brief`), see `session-master-config.json`.
    - `state_dir`, `messages`, `questions_head`, `tasks_head` (10.0.0): see "10.0.0".
    - `gate_dirs` / `gate_install_command`: optional install gate (see below); empty = off.
 3. Configure hooks from the provider-specific files in `session-master-kit/templates/`. For Claude Code, merge
@@ -178,7 +179,7 @@ python3 -I session-master-kit/master.py report --weekly --by task
 | `proc-wait [PID ...]` | master | blocks until a registered process ends or an agent's session dies; run it with Bash `run_in_background` and `timeout` 7200000 (the default background limit is 30 min) so the harness wakes the master; start it again after any other exit (9.9.0) |
 | `after-demo [--pid N] [--from NAME] "COMMAND"` | master | queue a command that runs when the open demo (a process matching the config `tooling.busy` rules) is gone for 2 polls, or when PID N ends; queue order kept; ONE detached watcher (registered with `proc-add`, no time limit, ends when the queue is empty; log `after-demo.log` in the state dir). Matching is done in Python on parsed `ps` output, never with a `pgrep -f` pattern inside a shell command line (the waiting shell matches itself: deadlock) |
 | `after-demo-list` / `after-demo-clear` / `demo-open [--any]` | master | show the queue + watcher / empty it / exit 0 when a `game: true` busy rule matches (`--any`: any busy rule) |
-| `q-add --title T [--board B --where "x,y" --asked D --default D --supersedes N] "QUESTION"` (7.0.0: `--title` required; 9.9.0: label every option "(a) ... (b) ...", `--supersedes N` closes Q N), `q-list [--all\|--full]`, `q-asked N`, `q-answer N "ANSWER" [--date D]` | master | `docs/open-questions.md`: numbered entries (asked / last asked, board, where = coordinates, question, status), Open + Answered sections. `q-list` ends with `ASK NEXT` = least recently asked; re-ask it after every closed demo, `q-asked N`; when answered `q-answer` moves it to Answered |
+| `q-add --title T [--board B --where "x,y" --asked D --default D --supersedes N --project NAME] "QUESTION"` (7.0.0: `--title` required; 9.9.0: label every option "(a) ... (b) ...", `--supersedes N` closes Q N; 10.9.0: `--project`, default `MASTER_TASK_PROJECT` or the folder name), `q-list [--all\|--full] [--project NAME]` (10.9.0), `q-asked N`, `q-answer N "ANSWER" [--date D]` | master | `docs/open-questions.md`: numbered entries (asked / last asked, board, where = coordinates, question, status), Open + Answered sections. `q-list` ends with `ASK NEXT` = least recently asked; re-ask it after every closed demo, `q-asked N`; when answered `q-answer` moves it to Answered |
 | `brief JOB [--model M] [--board B] [--from OWNER] [--no-register]` | master | prints the brief template filled: hard-rules line, status file, own-cache path, earlier status files of the job/board, pitfalls from config, 6-line report; the master then fills in the user's words, goal, checks, out of scope. 9.3.0: also registers the agent (`agent-add`, owner `--from` or the master; `--no-register` = print only) and warns at high load (see "9.3.0"). 9.4.0: writes the skeleton to `tooling.briefs_dir` (default `session-master-kit/briefs`)/JOB.md, never overwrites an existing one; `--continues JOB2` lists JOB2's status file first |
 | `brief-check JOB` | master | 9.4.0: exit 1 and lists the `<placeholders>` still in the brief file; run it before starting the agent |
 | `status-all` (7.0.0) | master | one line per not-done agent: name, RUNNING/QUIET/ORPHANED, status-file age, last `STATUS:` line or last log line; 9.3.0: also `UNREGISTERED` status files (changed in 24 h, no final `STATUS:` line, in no registry entry) and `NO STATUS LINE` ones (registry says done), `QUIET > 1 h` when not updated for an hour |
@@ -187,14 +188,16 @@ python3 -I session-master-kit/master.py report --weekly --by task
 | `agent-hook` / `stop-hook` (7.0.0) | settings.json | PostToolUse on `Agent`: auto `agent-add`; Stop: reminder when the last message asks an unnumbered question. Both fail open |
 | `q-show N`, `t-show N` (T80) | any | one question/task in full + last 3 events |
 | `q-history N`, `t-history N`, `q-reopen N`, `t-reopen N`, `ledger-stats`, `ledger-import` (9.9.0) | master | ledger commands, see "9.9.0" |
-| `t-add --title T [--source S] "TASK"` (8.0.0) | master | new numbered task `T<n>` in the tasks file (`tooling.tasks_file`, default `docs/open-tasks.md`; env `MASTER_TASKS_FILE`) |
-| `t-list [--all] [--full]` / `t-status N "doing: ..."` / `t-done N "RESULT" [--date D]` (8.0.0) | master | open tasks with status; update status; close (moves to `## Done` with the result) |
+| `t-add --title T [--source S] [--project NAME] "TASK"` (8.0.0; `--project` 10.9.0) | master | new numbered task `T<n>` in the tasks file (`tooling.tasks_file`, default `docs/open-tasks.md`; env `MASTER_TASKS_FILE`) |
+| `t-list [--all] [--full] [--project NAME] [--paused]` (10.9.0) / `t-status N "doing: ..."` / `t-done N "RESULT" [--date D]` (8.0.0) | master | open tasks with status; update status; close (moves to `## Done` with the result) |
+| `t-pause N [REASON]`, `t-resume N`, `t-pause --project NAME [REASON]`, `t-resume --project NAME`, `t-list --paused` (10.9.0) | master | PAUSED task state. A paused task stays open with `- Status: PAUSED: REASON (date)`, is listed after the active tasks, and is skipped by the task loop and `t-progress --next`. The `--project` forms act on every open task with that project label and print the affected tasks. `t-status` on a paused task resumes it; `t-done` is allowed. `t-history` shows the `pause` / `resume` events. The dashboard shows a PAUSED badge, dims the card, offers Pause / Resume buttons and a "Hide paused" toggle. |
 | `t-tokens N[,N] TOKENS [--seconds S] [--model ID] [--agent A] [--kind K] [--note TEXT]` (10.2.0) | master | tokens + time spent on a task (manual entry); `brief`/`agent-add --task N[,N]` link an agent, `agent-done` then records its tokens and time (not again after `t-tokens --agent`); correction: `t-tokens N --note REASON -- -TOKENS` (10.8.1); see "10.2.0" |
 | `t-set`, `t-redo`, `t-spend`, `t-wait`, `t-link`, `t-size`, `t-check`, `q-cost`, `q-rule` (10.2.0) | master | ledger fields of a task / question; see "10.2.0" |
 | `report [--days D] [--by SECTION] [--metric tokens\|time\|usd] [--top N] [--md]` (10.2.0) | anyone | what consumes tokens, time and spend; see "10.2.0" |
 | `version` / `stats [show\|record\|summary\|brief\|agent-tokens AGENT]` (9.1.0) | anyone | kit version / token statistics, see "9.1.0: fewer tokens" |
 | `hook` | settings.json | blocks non-masters from writing protected files and from master-only commands; fails open when no master is alive; 9.10.0: plus plugin `hook_check` decisions |
-| `prompt-hook` / `session-hook` / `post-hook` / `event-hook` (10.1.0) | settings.json | plugin hooks: UserPromptSubmit and SessionStart context from plugins, PostToolUse observers, SubagentStop/PreCompact/Notification/SessionEnd events (`hooks-examples/claude.settings.plugin-hooks.example.json`). All fail open, exit 0 |
+| `prompt-hook` / `session-hook` / `post-hook` / `event-hook` (10.1.0) | settings.json | plugin hooks: UserPromptSubmit and SessionStart context from plugins, PostToolUse observers, SubagentStop/PreCompact/PostCompact/Notification/SessionEnd events (`examples/hooks/claude.settings.plugin-hooks.example.json`); PreCompact and SessionStart `compact` also save and restore the master state ("Context limits and compaction"). All fail open, exit 0 |
+| `context-tune [--json] [--dry-run] [--ledger FILE] [--apply-claude [--settings FILE]]`, `context-tune --history [N] [--model M] [--json]` (10.9.0) | master | per-model master context limits from `session-stats.jsonl` (inputs and result printed, one history line per model); `--history` prints the recompute trend; `--apply-claude` writes Claude Code's per-model `autoCompactWindow` ("Context limits and compaction") |
 | `plugins [--check]` (9.10.0) | anyone | loaded / failed / skipped / disabled plugins with versions and registrations; `--check` exits 1 on any problem. See "Plugins" |
 | `install PROJECT [--dry-run]` / `migrate [--from DIR] [--update-settings] [--dry-run]` (10.0.0) | user / master | install or upgrade the kit into `PROJECT/session-master-kit/` (run it from a kit checkout) / move an older install into the kit folder, forwarders at the old paths. See "10.0.0" |
 
@@ -335,7 +338,7 @@ The kit ships examples in `examples/plugins/` (not loaded until copied): `deploy
    `master.py plugins` (one line per plugin: `LOADED name version | commands, claim/status/brief/hook counts, events`, `FAILED`,
    `SKIPPED`, `DISABLED`, `WARNING`). `--check` imports the plugins and calls `register(api)`; it runs no plugin command or callback.
 4. Plugin commands appear at the end of `master.py --help`. Hook checks need the existing `master.py hook` PreToolUse entry from
-   `hooks-examples/claude.settings.hooks.example.json` (no new hook entry).
+   `examples/hooks/claude.settings.hooks.example.json` (no new hook entry).
 
 ### Migrating a forked master.py to plugins
 For a project whose `master.py` was edited locally (own commands, extra claim warnings, extra hook checks): diff the fork against the
@@ -358,6 +361,113 @@ A plugin is a module with optional `version`, `requires` and a required `registe
 `brief_written`, `after_demo_queued`, `after_demo_done`, `stop`, `session_start`, `subagent_stop`, `pre_compact`, `notification`,
 `session_end`, custom `plugin.<plugin>.<event>`. Plugins never start agents. Signatures, payload fields, decision format, worked
 examples, a test template and troubleshooting: [PLUGINS.md](PLUGINS.md) (complete events table: section 4.3).
+
+## Context limits and compaction
+
+The master session's context limits can be tuned per model from the kit's own session statistics, and at the hard limit the master
+can compact instead of handing over to a new session. Code: `session-master-kit/context_tuning.py`; hook: `main-context-hook.py`.
+Both are opt-in: without `context_tuning.enabled` the hooks use the configured limits, and without `main_context.auto_compact` the
+hard limit keeps the new-session banner.
+
+### Per-model hard limit (`master.py context-tune`)
+Every request re-reads the whole context from the prompt cache, so its cost grows with the context. Starting over resets the context
+but costs once: the old session writes the handover at the full context, and the new session pays its warm-up (start files written to
+the cache, handover and working files read again) before it does useful work. For a session whose useful work starts at `W` tokens,
+grows by `D` tokens per request and is restarted at `L` tokens, the cost per useful request is
+
+    f(L) = r_cr (W + L) / 2  +  c  +  D (R + h r_cr L) / (L - W)
+
+with `r_cr` the cache-read price per token, `c` the per-request cost that does not depend on `L` (new tokens written to the cache,
+output), `R` the restart cost in USD apart from the re-reads at `L`, and `h` the requests at the full context spent on the handover.
+`f` is smallest at
+
+    L* = W + sqrt(2 D (R / r_cr + h W))
+
+Inputs, per model, as medians over its main sessions in `<state>/session-stats.jsonl`:
+- New session (default): `W` = context after the first `warmup_requests` (10) requests, `R` = the cost of those requests plus the
+  handover output (`handover_tokens`, 3000), `h` = `handover_requests` (3). The warm-up is measured from `start_requests` (tokens of
+  the first 20 requests, recorded by `session-stats.py`); rows recorded before that field existed use the start context plus
+  `overhead_tokens` (20000), written once and read on each warm-up request. `master.py stats backfill` re-records old rows.
+  `D` = growth per request after the warm-up. The output also shows the start-load estimate of the files loaded at session start
+  (`master.py start-load`); the measured start context adds the system prompt and tools.
+- Compaction (`main_context.auto_compact`): `W` = start context + `overhead_tokens` + `summary_tokens` (8000), `R` = cache write of
+  `W` plus the summary output, `h` = 1 (the summary request reads the full context once).
+- Prices: only `r_cr` and the price ratios matter; config `pricing`, else the built-in table. A model without a price is skipped.
+- Sample: main sessions with at least `min_requests` (20) requests that ended within the last `window_days` (7; 0 = all) days; a
+  model needs `min_sessions` (3) of them, otherwise it is skipped and keeps its previous active limit.
+
+Bounds and smoothing:
+- Recommended limit = `L*` rounded down to 10k, kept between the floor and the ceiling. Floor: `min_hard_limit` for the model's tier
+  (top and deep 200000, mid 150000, light 100000, unknown 200000; tiers from `model_tiers`), and at least twice the start context.
+  Ceiling: `max_hard_limit` (int or per tier; default the configured `main_context.hard` of the provider), never above the model's
+  context window (`model_windows` over the built-in table; the floor obeys it too).
+- The active limit moves only when the recommendation differs from it by more than `change_threshold` (10 %), or when it falls outside
+  the floor or ceiling. Medians over a 7-day window plus this threshold keep one unusual day from moving the limit.
+- The soft limit lies at the configured soft/hard ratio of the way from the start context to the hard limit.
+
+Commands and monitoring:
+- `master.py context-tune` recomputes, saves `<state>/context-limits.json` and appends one line per model to
+  `<state>/context-tune-history.jsonl` (time, previous and new active limit, recommendation, optimum, inputs, sample size; cut to the
+  newest `history_max_lines` lines). It prints per model the inputs (sessions in the window, measured warm-ups, start and warm-up
+  context, growth, output, restart cost) and the result (optimum, recommendation, floor, ceiling, window, previous -> active limit,
+  cost per useful request at the ceiling and at the active limit). `--json` prints the document, `--dry-run` saves and logs nothing,
+  `--ledger FILE` reads another ledger. `context-tune --history [N] [--model M] [--json]` prints the newest N (20) history lines and
+  the trend of the active limit per model.
+- Periodic (tuning enabled): `main-context-hook.py` recomputes on a prompt when the cached result is older than `max_age_hours` (24)
+  and the ledger changed since (the ledger is updated by `master.py stats`, which `claim` and `agent-done` run). Otherwise the hook
+  only reads the config and checks two file times.
+- Dashboard: the context panel uses the active limit of the master's model and lists the tuned hard/soft limits per model with the
+  last recompute time ("Tuning off · suggested" while tuning is disabled).
+- Priority of the master limits: `MAIN_CONTEXT_SOFT` / `MAIN_CONTEXT_HARD`, then the dashboard's per-provider limit, then the tuned
+  limit of the model of the transcript's last request (tuning enabled), then `main_context(.by_provider)`, then 200000 / 300000.
+  Without enough statistics nothing changes.
+
+### Compacting at the hard limit (`main_context.auto_compact`)
+No supported provider lets a hook or the model start a compaction; it is either automatic at the provider's own threshold or typed by
+the user (`/compact`, Gemini CLI `/compress`). With `"auto_compact": {"enabled": true}` the hard-limit line of `main-context-hook.py`
+changes from the hand-over banner to: rewrite the handover first, then ask the user for exactly that one command and end every output
+with `TIME TO COMPACT: type /compact` until it is done. Providers without a known command (Cursor, Windsurf, Cline, Aider, Kiro, local
+models) keep the hand-over banner. Without `auto_compact` the behaviour is unchanged.
+
+Provider thresholds (official documentation):
+| Provider | Automatic compaction threshold | Manual | Hooks used by the kit |
+|---|---|---|---|
+| Claude Code | `autoCompactWindow` (any settings file, >= 100000) or per model `modelSettings.<model>.autoCompactWindow`; `CLAUDE_CODE_AUTO_COMPACT_WINDOW` wins over both. Compaction runs about 33k below the window | `/compact [focus]` | PreCompact (stdout = summary instructions), PostCompact, SessionStart `compact` |
+| Codex | `model_auto_compact_token_limit` in `config.toml` | `/compact` | PreCompact, PostCompact, SessionStart `compact` |
+| Gemini CLI | `model.compressionThreshold` (fraction of the window, restart needed) | `/compress` | PreCompress (advisory); no compact SessionStart |
+| Copilot CLI | not configurable (about 80-95 % of the window) | `/compact` | - |
+| OpenCode | `compaction.auto`, `compaction.buffer` | `/compact` | - |
+
+- **Claude Code window:** `master.py context-tune --apply-claude [--settings FILE]` writes `modelSettings.<model>.autoCompactWindow`
+  for every Claude model in the statistics into FILE (default `auto_compact.claude_settings`, else `.claude/settings.local.json`),
+  keeping all other keys; with `auto_compact.claude_settings` set, the periodic recompute writes it too. The window applies to
+  sub-agents of the same model as well, so it is never set below the sub-agent cap (`context_cap.tokens`) plus 35000: sub-agents
+  still reach their context-cap message first, and the master's own hard-limit line fires before Claude Code compacts it.
+- **State that survives:** the PreCompact hook (`master.py event-hook`; Gemini CLI: PreCompress) of the master session writes
+  `<state>/compact-snapshot.json` (master name, pid, fence token, session id, running agents, handover path, context) and, for Claude
+  Code, prints instructions that make the summary keep them. After the compaction the SessionStart hook with source `compact`
+  (`master.py session-hook`) re-checks the lock live and adds to the compacted context: `Master role: KEPT` (still the lock owner) or
+  `NOT CONFIRMED` (another session holds the lock; no master-only writes), the running agents from the live registry, agents that
+  finished meanwhile, and the handover file to read again. Gemini CLI has no compact SessionStart: `main-context-hook.py` adds the
+  same text once on the next prompt (compaction detected by a PostCompact record or the context falling below 60 % of the snapshot).
+  Sub-agent compactions (hook input with `agent_id`) and sessions that are not the master write nothing. Events are logged to
+  `<state>/compactions.jsonl` (`pre`, `post`, `reinject`).
+- **Hooks:** Claude Code: `examples/hooks/claude.settings.plugin-hooks.example.json` (SessionStart, PreCompact, PostCompact). Codex
+  and Gemini CLI: the compaction entries in `templates/hooks.codex.example.json` and `templates/hooks.gemini-cli.example.json`.
+
+Config (`session-master-kit/session-master.json`):
+
+    "main_context": {"soft": 200000, "hard": 300000,
+                     "auto_compact": {"enabled": true, "claude_settings": ".claude/settings.local.json"}},
+    "context_tuning": {"enabled": true,
+                       "min_hard_limit": {"top": 200000, "deep": 200000, "mid": 150000, "light": 100000, "default": 200000},
+                       "max_hard_limit": null, "model_windows": {"opus": 1000000},
+                       "window_days": 7, "change_threshold": 0.1, "min_sessions": 3, "min_requests": 20,
+                       "warmup_requests": 10, "handover_requests": 3, "handover_tokens": 3000,
+                       "overhead_tokens": 20000, "summary_tokens": 8000, "max_age_hours": 24, "history_max_lines": 2000}
+
+All keys are optional; the values shown are the defaults except `enabled` (default false), `auto_compact` (default off) and the
+`model_windows` example. `"context_tuning": true` is short for `{"enabled": true}`.
 
 ## Task loop push and lease locks (T60 / T63)
 
@@ -434,11 +544,13 @@ Select a task to see up to three recent progress notes or its completion summary
 
 **Context Window** shows each active agent's recorded model and effort when available. The dashboard omits missing values and does not infer effort from routing preferences.
 
+Select a sub-agent row (mouse, or Enter or Space on the focused row) to open a console dialog with that agent's recent output: the newest 200 lines or 64 KB of its transcript, one summarised line per assistant message, tool call and tool result, newest last, plus a status-file fallback when no transcript is bound yet. The Claude, Codex and Antigravity JSONL layouts are read; other formats fall back to the status file. The console reloads every 3 seconds from the read-only `GET /api/agent-output?name=NAME` endpoint while the dialog is open and stops when it closes. The endpoint resolves only the names listed in the Context Window and reads only the tails of the files bound to them (unknown names return 404 with `{"ok": false}`); the page refresh stays paused while the dialog is visible.
+
 Use the two range selectors independently. The upper chart starts at 24 hours and the lower at a week. Provider and series choices apply to both charts. Range cookies survive reloads. Window and panel positions use per-tab storage keyed by checkout. Reset layout clears the saved offsets and chart choices.
 
 **Task projects.** New tasks default to the checkout folder name. In **+ Add Task**, type a target project or choose an existing name. The **Open Tasks** filter shows all projects, one project, or unassigned older tasks. The selection survives refresh in the same browser tab. Display limits apply after filtering. Recently completed tasks stay visible across projects.
 
-For CLI creation, set `MASTER_TASK_PROJECT` for the `t-add` or `t-reg` command. In ledger mode, `master.py t-set 42 --project "Session Master Kit"` assigns or corrects the label without rewriting history. Check `t-list --full` or `t-history 42`. A project is a label in the current ledger. It does not switch directories or combine other ledgers.
+For CLI creation, set `MASTER_TASK_PROJECT` for the `t-add` or `t-reg` command. In ledger mode, `master.py t-set 42 --project "Session Master Kit"` assigns or corrects the label without rewriting history. Check `t-list --full` or `t-history 42`. Since 10.9.0 questions carry the label too (`q-add --project NAME`; earlier questions count as the default project), `t-add --project NAME` replaces the environment variable, `t-list|q-list --project NAME` filter the output, and the dashboard project selector hides open tasks, completed tasks and questions of other projects. A project is a label in the current ledger. It does not switch directories or combine other ledgers.
 
 With `examples/plugins/task_progress.py` installed, a percentage reported with `t-est --pct` wins, including zero. Otherwise progress uses active elapsed time divided by the estimate and stops at 99% until completion. Idle and blocked states pause a running estimate. A missing estimate or start leaves progress unestimated. Old databases cannot distinguish a legacy zero report from a default zero.
 
@@ -459,7 +571,7 @@ MINOR, backward compatible: existing Claude Code state, hooks, transcripts, and 
 
 ## 10.1.0: plugin hooks, events, actions
 MINOR, backward compatible: nothing existing changes; projects without the new hook entries see no difference.
-- **Hook entries** (optional; copy from `hooks-examples/claude.settings.plugin-hooks.example.json`, Windows `.windows.`): UserPromptSubmit
+- **Hook entries** (optional; copy from `examples/hooks/claude.settings.plugin-hooks.example.json`, Windows `.windows.`): UserPromptSubmit
   `master.py prompt-hook` (plugin `on_prompt` texts -> `additionalContext`), SessionStart `master.py session-hook`
   (`on_session_start` texts), PostToolUse `master.py post-hook` (`on_post_tool`, observe only), SubagentStop/PreCompact/
   Notification/SessionEnd `master.py event-hook`. `stop-hook` fires the `stop` event. All fail open, exit 0. PLUGINS.md section 11.
@@ -521,7 +633,7 @@ MAJOR: the default install location changed (the hook paths in `.claude/settings
   delete them.
 - **Upgrade from 9.10.x.** 1. `python3 -I <kit>/session-master-kit/master.py install <project>`. 2. `python3 -I
   session-master-kit/master.py migrate --dry-run`, then without `--dry-run`. 3. `python3 -I session-master-kit/master.py plugins --check`.
-  4. Hook paths: `migrate --update-settings` or by hand from `hooks-examples/claude.settings.hooks.example.json`; then the paths in AGENTS.md / CLAUDE.md, the
+  4. Hook paths: `migrate --update-settings` or by hand from `examples/hooks/claude.settings.hooks.example.json`; then the paths in AGENTS.md / CLAUDE.md, the
   start skill and project scripts. 5. Delete the forwarders once nothing calls them. The plugin API is unchanged (`api.version` 9.10.0).
 
 ## 9.10.0: plugins
@@ -608,7 +720,7 @@ Upgrade from 9.9.x: copy `tools/session-master/` (both `VERSION` files); nothing
 - Upgrade from 10.1.x: `master.py install PROJECT` from the kit checkout. Nothing else is required.
 
 ## 9.8.0: feedback ledger, usage errors, context cap off
-- **Feedback ledger.** Copy `session-master-kit/feedback-ledger.py`; add the second Stop hook entry from `hooks-examples/claude.settings.hooks.example.json`
+- **Feedback ledger.** Copy `session-master-kit/feedback-ledger.py`; add the second Stop hook entry from `examples/hooks/claude.settings.hooks.example.json`
   (Windows: the `.windows.` file). Config key `feedback_ledger` in `session-master-kit/session-master.json`: `dir` (feedback JSON files, default
   `.claude/feedback`), `glob`, `target_field` / `saved_field` (dotted JSON paths), `actionable_fields` (lists or numbers, any > 0 = OPEN),
   `question_fields` (only these > 0 = QUESTION), `verify` (command template with `{target}`, `{file}`, `{files}`; exit 0 = pass, optional
@@ -658,7 +770,7 @@ Upgrade from 9.6.0: copy `master.py`, `todo-open.py`, `quotes-check.py`, `sessio
   when no code agent (status/brief names a `tooling.code_exts` file) is RUNNING and the build is stale.
 - Context cap: the hook is opt-in and does nothing until merged into `.claude/settings.json`; `claim` prints `CONTEXT CAP hook NOT
   installed` until a settings file names `context-cap-hook.py`. Dry run: `context-cap-hook.py --check TRANSCRIPT`.
-- Main-session context: `main-context-hook.py` (UserPromptSubmit, in `hooks-examples/claude.settings.hooks*.example.json`) checks the master's context on EVERY
+- Main-session context: `main-context-hook.py` (UserPromptSubmit, in `examples/hooks/claude.settings.hooks*.example.json`) checks the master's context on EVERY
   user message: >= `main_context.soft` (200000) "suggest a new session at the next break", >= `main_context.hard` (300000) "end every
   output with `TIME FOR NEW SESSION!` and hand over". Sub-agents skipped. Dry run: `main-context-hook.py --check TRANSCRIPT`.
 - Status files: `close-status JOB "reason"` appends a dated line + `STATUS: DONE`. `claim` (summary) and `status-all` (newest
@@ -667,8 +779,8 @@ Upgrade from 9.6.0: copy `master.py`, `todo-open.py`, `quotes-check.py`, `sessio
 
 ### Upgrade from 9.5.0
 Copy `tools/session-master/master.py`, `build-stale.py`, `context-cap-hook.py`, `main-context-hook.py` and both `VERSION` files. Optional
-keys above in `.claude/session-master.json` under `tooling`. Merge `hooks-examples/claude.settings.context-cap.example.json` if `claim` says the hook is missing,
-and the `UserPromptSubmit` entry of `hooks-examples/claude.settings.hooks.example.json` (Windows: `.windows.`) for the main-session check.
+keys above in `.claude/session-master.json` under `tooling`. Merge `examples/hooks/claude.settings.context-cap.example.json` if `claim` says the hook is missing,
+and the `UserPromptSubmit` entry of `examples/hooks/claude.settings.hooks.example.json` (Windows: `.windows.`) for the main-session check.
 
 ## 9.3.0: no invisible agents
 - `claim` prints one `UNREGISTERED: ...` line and `status-all` one line per status file in `tooling.status_dir` that changed in the last
@@ -732,7 +844,7 @@ Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers ar
   words that do not occur in the doc (retry with the identifier); one-line table rows come back whole. Embeddings or graph search did not
   look worth it for this data (the waste is whole-doc reads and long histories, not finding code); revisit if recall on paraphrased questions
   drops below ~80 % on a larger test.
-- **Context-cap hook (opt-in).** Merge `hooks-examples/claude.settings.context-cap.example.json` (Windows: the `.windows.` file) into `.claude/settings.json`. It runs
+- **Context-cap hook (opt-in).** Merge `examples/hooks/claude.settings.context-cap.example.json` (Windows: the `.windows.` file) into `.claude/settings.json`. It runs
   after every tool call; for a SUB-AGENT whose last request context (input + cache read + cache creation) is above the cap it adds a message:
   at the cap "finish the step, write the status file, `STATUS: DONE` or `STATUS: PARTIAL <left>`, report", at 1.5 x the cap "STOP NOW", each
   once per agent (state `context-cap.json`). Cap: `context_cap.tokens` in the config (default 150000), env `CONTEXT_CAP_TOKENS`;
@@ -762,14 +874,14 @@ Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers ar
   running a claude-code script. Fallback: `$CLAUDE_SESSION_PID` (a live PID) when a shell was started outside the session.
 - **`session-procs.py`** (same output and exit codes as the zsh script); `session-procs.sh` is a 2-line wrapper.
 - **`master.py platform-check`**: self-test of locks, process table, own process, cwd; exit 0 = OK. Run it first on a new machine.
-- **`hooks-examples/claude.settings.hooks.windows.example.json`**: `python` instead of `python3`.
+- **`examples/hooks/claude.settings.hooks.windows.example.json`**: `python` instead of `python3`.
 - Text files and stdin/stdout are UTF-8 on every OS. The guard file is opened `a+` (not `w`) so Windows byte-range locking never truncates it.
 - Queued `after-demo` commands run through `$MASTER_SHELL -c` if set, else `bash` (POSIX) / `cmd.exe` via `shell=True` (Windows).
 
 ### Upgrade from 8.0.0
 1. Replace `tools/session-master/` with the 9.0.0 folder (adds `session-procs.py`; `master.py` and the hook scripts are drop-in; state files and
    the config are unchanged and keep working). Delete nothing: `session-procs.sh` still works.
-2. Windows only: use `hooks-examples/claude.settings.hooks.windows.example.json` (or replace `python3` by `python` / `py -3` in your hook commands) and run
+2. Windows only: use `examples/hooks/claude.settings.hooks.windows.example.json` (or replace `python3` by `python` / `py -3` in your hook commands) and run
    `python -I tools/session-master/master.py platform-check`.
 3. Replace `session-procs.sh` with `session-procs.py` in the project's rules text. Registries written on another OS are not shared: a
    registered PID's start-time token differs per OS (ps text / Linux ticks / Windows epoch), so a copied `procs.json` shows its entries ended.
@@ -819,7 +931,7 @@ Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers ar
    disables every hook):
    `"PostToolUse": [{"matcher": "Agent", "hooks": [{"type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/tools/session-master/master.py\" agent-hook", "timeout": 10}]}]`
    and `"Stop": [{"hooks": [{"type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/tools/session-master/master.py\" stop-hook", "timeout": 5}]}]`
-   (full example `hooks-examples/claude.settings.hooks.example.json`). Sessions started before the change may not run the new hooks.
+   (full example `examples/hooks/claude.settings.hooks.example.json`). Sessions started before the change may not run the new hooks.
 3. Brief template: copy the new status-file lines (milestone log, `STATUS: DONE`) and the Edit-tool PITFALL from
    `templates/brief-template.md` into your project's template; then `master.py brief JOB` prints them.
 4. Optional config: `tooling.skip_dirs` (folders never looked into). Scripts that call `q-add` without `--title` must add one.
@@ -828,7 +940,7 @@ Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers ar
 ### Upgrade from 9.0.0
 Copy the new `tools/session-master/` (9.2.0 adds `code-search.py`; 9.1.0 adds `session-stats.py`, `doc-search.py`, `context-cap-hook.py`, `VERSION`), `VERSION`, `templates/brief-template.md`
 and the new example files. Nothing is required: state files, config and hooks stay valid. Opt in to the context cap by merging
-`hooks-examples/claude.settings.context-cap.example.json`. `STATUS: PARTIAL ...` is recognised as a final status.
+`examples/hooks/claude.settings.context-cap.example.json`. `STATUS: PARTIAL ...` is recognised as a final status.
 
 ## Session start (paste into the start skill / handover instructions)
 - `python3 -I session-master-kit/master.py claim <this session's name>` (name: ListAgents "This session is ..."), then `inbox`/`ack`,

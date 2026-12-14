@@ -10,9 +10,12 @@ PLUGIN_EVENTS = ("agent_add", "agent_done", "proc_add", "proc_end", "q_add", "q_
                  # 10.2.0: task tokens, other ledger field events
                  "t_tokens", "ledger_event",
                  # 10.1.0: Claude Code hook events (stop-hook, session-hook, event-hook)
-                 "stop", "session_start", "subagent_stop", "pre_compact", "notification", "session_end")
+                 "stop", "session_start", "subagent_stop", "pre_compact", "notification", "session_end",
+                 # 10.9.0: after a compaction (Claude Code / Codex PostCompact)
+                 "post_compact")
 HOOK_EVENT_NAMES = {"Stop": "stop", "SessionStart": "session_start", "SubagentStop": "subagent_stop", "PreCompact": "pre_compact",
-                    "Notification": "notification", "SessionEnd": "session_end"}	# Claude Code hook_event_name -> plugin event
+                    "Notification": "notification", "SessionEnd": "session_end",
+                    "PostCompact": "post_compact", "PreCompress": "pre_compact"}	# hook_event_name -> plugin event (PreCompress: Gemini CLI)
 PLUGIN_RESERVED = ("dirs", "files", "enabled", "disabled")	# keys of the "plugins" config object, never plugin names
 BUILTIN_COMMANDS = frozenset((
 	"claim", "status", "who", "am-i", "hook", "post", "inbox", "ack", "proc-add", "agent-add", "agent-done", "tokens", "procs",
@@ -26,7 +29,9 @@ BUILTIN_COMMANDS = frozenset((
 	# 10.5.0
 	"lock-files", "unlock-files", "file-locks", "dashboard", "fence", "archive-state",
 	# T80
-	"t-show", "q-show"))
+	"t-show", "q-show",
+	# 10.9.0
+	"t-pause", "t-resume", "context-tune"))
 _PLUGIN_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _PLUGIN_EVENT_CUSTOM = re.compile(r"^plugin\.[A-Za-z][A-Za-z0-9_]*\.[a-z][a-z0-9_]*$")	# 10.1.0: api.emit / api.on custom events
 _EMIT_DEPTH = [0]
@@ -726,11 +731,12 @@ def watchdog_lines(minutes=None, mark=True):
 	return lines
 
 
-def _context_hook(kind, hook_event, first_arg, data, protocol="claude"):
-	"""Run every loaded plugin's KIND callbacks (func(FIRST_ARG, data)); emit joined texts in PROTOCOL's native format."""
+def _context_hook(kind, hook_event, first_arg, data, protocol="claude", extra=None):
+	"""Run every loaded plugin's KIND callbacks (func(FIRST_ARG, data)); emit EXTRA texts plus the joined plugin texts in PROTOCOL's
+	native format."""
 	import types
 	recs = [r for r in _loaded_plugins() if r[kind]]
-	texts = []
+	texts = [t for t in (extra or []) if t]
 	if kind == "prompt":	# T80: stalled-agent watchdog, only for the verified master session
 		try:
 			if not master_blocks(session_pid()):
@@ -763,25 +769,116 @@ def prompt_hook():
 
 
 def session_hook():
-	"""10.1.0 / 10.4.0: SessionStart hook. Fires session_start plugin event + on_session_start callbacks."""
+	"""10.1.0 / 10.4.0: SessionStart hook. Fires session_start plugin event + on_session_start callbacks.
+
+	With source `compact` it first adds the master state back (compaction_reinject_text) for the master session.
+	"""
 	raw = _read_hook_json()
 	if raw is None:
 		return 0
 	proto, data = P.normalize_hook_payload(raw)
+	source = data.get("source") if isinstance(data.get("source"), str) else ""
 	plugin_hook_event("session_start", data)
-	_context_hook("session", "SessionStart", data.get("source") if isinstance(data.get("source"), str) else "", data, protocol=proto)
+	extra = []
+	if source == "compact" and not data.get("agent_id"):
+		try:
+			extra.append(compaction_reinject_text(data))
+		except Exception:
+			pass
+	_context_hook("session", "SessionStart", source, data, protocol=proto, extra=extra)
 	return 0
 
 
+def _running_agents():
+	"""Return [{agent, status, what}] of the registered sub-agents that are RUNNING now."""
+	out = []
+	for e in read_procs():
+		if e.get("kind") == "agent" and not e.get("archived") and agent_state(e) == "RUNNING":
+			out.append({"agent": e.get("agent"), "status": e.get("status"), "what": str(e.get("what") or "")[:80]})
+	return out
+
+
+def compaction_snapshot(data):
+	"""Return (is_master, snapshot) for the session of hook payload DATA: master lock facts, running agents, handover, context."""
+	lock = read_lock() or {}
+	is_master = bool(lock.get("name")) and not lock_unreadable(lock) and not master_blocks(session_pid())
+	tp = os.path.expanduser(str(data.get("transcript_path") or ""))
+	ctx = P.last_context_tokens(tp, main_only=True) if tp and os.path.isfile(tp) else 0
+	snap = {"session_id": str(data.get("session_id") or ""), "trigger": data.get("trigger") or "", "master": lock.get("name"),
+	        "pid": lock.get("pid"), "fence": lock.get("fence_token"), "agents": _running_agents(), "handover": HANDOVER,
+	        "context": ctx, "provider": lock.get("provider") or ""}
+	return is_master, snap
+
+
+def compaction_reinject_text(data):
+	"""Return the state text for a session that just compacted (SessionStart source `compact`), or None for a non-master session.
+
+	Re-checks the lock live: the role is reported KEPT only when this session still owns the master lock; the agent list is the
+	live registry, and agents that finished since the PreCompact snapshot are named.
+	"""
+	T = _submod("context_tuning")
+	snap = T.read_snapshot(STATE)
+	sid = str(data.get("session_id") or "")
+	own_snap = bool(snap) and snap.get("pending") and str(snap.get("session_id") or "") == sid
+	lock = read_lock() or {}
+	blocks = master_blocks(session_pid())
+	if lock.get("name") and not lock_unreadable(lock) and not blocks:
+		line = ("Master role: KEPT. This session is still MASTER `%s` (lock verified: pid %s, fence #%s)."
+		        % (lock["name"], lock.get("pid"), lock.get("fence_token")))
+	elif own_snap:
+		line = ("Master role: NOT CONFIRMED (lock now: %s). Do not write master-only files; run `python3 -I %s/master.py who` and "
+		        "`claim` again only if no other master is alive." % (blocks or "no live master", KIT_REL))
+	else:
+		return None
+	text = T.reinject_text(snap if own_snap else {"handover": HANDOVER}, line, _running_agents(), KIT_REL)
+	if own_snap:
+		T.mark_reinjected(STATE, P.write_atomic)
+	T.log_compaction(STATE, {"event": "reinject", "session_id": sid, "via": "session_start"})
+	return text
+
+
+def _compaction_event(name, proto, data):
+	"""PreCompact / PreCompress / PostCompact of the main session: snapshot + summary instructions, or record the finished compaction.
+
+	PreCompact writes the snapshot only for the master session and prints the summary instructions (Claude Code uses a
+	PreCompact hook's stdout as instructions for the summary; Codex ignores plain stdout; Gemini CLI's PreCompress is advisory).
+	"""
+	T = _submod("context_tuning")
+	sid = str(data.get("session_id") or "")
+	if name in ("PreCompact", "PreCompress"):
+		is_master, snap = compaction_snapshot(data)
+		T.log_compaction(STATE, {"event": "pre", "session_id": sid, "trigger": snap["trigger"], "context": snap["context"],
+		                         "master": is_master})
+		if is_master:
+			T.write_snapshot(STATE, snap, P.write_atomic)
+			if proto == "claude" and name == "PreCompact":
+				print(T.summary_instructions(snap))
+		return
+	T.log_compaction(STATE, {"event": "post", "session_id": sid, "trigger": data.get("trigger") or ""})
+	snap = T.read_snapshot(STATE)
+	if snap.get("pending") and str(snap.get("session_id") or "") == sid:
+		snap["post_ts"] = time.time()
+		P.write_atomic(os.path.join(STATE, T.SNAPSHOT_FILE), json.dumps(snap, indent=1))
+
+
 def event_hook():
-	"""10.1.0 / 10.4.0: observe-only hook for lifecycle events in HOOK_EVENT_NAMES."""
+	"""10.1.0 / 10.4.0: observe-only hook for lifecycle events in HOOK_EVENT_NAMES.
+
+	PreCompact / PreCompress / PostCompact of the main session (no agent_id) also run the compaction safety (_compaction_event).
+	"""
 	raw = _read_hook_json()
 	if raw is None:
 		return 0
 	proto, data = P.normalize_hook_payload(raw)
-	ev = HOOK_EVENT_NAMES.get(str(data.get("hook_event_name", "")))
+	name = str(data.get("hook_event_name", ""))
+	ev = HOOK_EVENT_NAMES.get(name)
 	if ev:
 		plugin_hook_event(ev, data)
+	if name in ("PreCompact", "PreCompress", "PostCompact") and not data.get("agent_id"):
+		try:
+			_compaction_event(name, proto, data)
+		except Exception:
+			pass
 	P.emit_post_tool_noop(proto)
 	return 0
 

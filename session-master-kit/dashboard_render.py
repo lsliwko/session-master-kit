@@ -207,6 +207,33 @@ def _fmt_k(n):
 	return str(int(n))
 
 
+def _context_tuning_html(tuning, current_model=""):
+	"""Return the one-line context-panel note with the tuned master limits per model and the last recompute ("" without a result).
+
+	TUNING is context_tuning.active_summary(); the model of the master session is shown first. With tuning off the line says that
+	the limits are only a recommendation.
+	"""
+	if not isinstance(tuning, dict) or not tuning.get("models"):
+		return ""
+	e = html.escape
+	models = sorted(tuning["models"].items(), key=lambda kv: (kv[0] != current_model, kv[0]))
+	parts = []
+	for model, m in models[:4]:
+		if not isinstance(m, dict) or type(m.get("hard")) is not int:
+			continue
+		soft = m.get("soft")
+		parts.append(f"{e(model)} {_fmt_k(m['hard'])}" + (f"/{_fmt_k(soft)}" if type(soft) is int else ""))
+	if not parts:
+		return ""
+	label = "Tuned limits" if tuning.get("enabled") else "Tuning off · suggested"
+	computed = str(tuning.get("computed") or "")
+	when = f" · recomputed {e(computed[5:16].replace('T', ' '))}" if len(computed) >= 16 else ""
+	title = ("Master context limits per model, hard/soft, tuned from the session statistics (last recompute %s). "
+	         "Trend: master.py context-tune --history" % (computed or "unknown"))
+	return (f"<div class='muted context-tuning' style='font-size:11px' title='{e(title)}'>"
+	        f"{label}: {' · '.join(parts)}{when}</div>")
+
+
 def _fmt_bytes(n):
 	n = float(n or 0)
 	if n < 1024:
@@ -266,6 +293,7 @@ def _active_time(row):
 
 
 def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False, resettable=False):
+	"""Render task cards as HTML; without task details, fall back to a plain list of open task lines."""
 	if not tasks_detail:
 		if not fallback_open_tasks:
 			return "<p class='muted'>No open tasks</p>"
@@ -293,7 +321,7 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False, res
 
 		if overdue or state == "failed":
 			bar_cls = "danger"
-		elif state == "blocked":
+		elif state in ("blocked", "paused"):
 			bar_cls = "warn"
 		elif state in ("done", "review"):
 			bar_cls = "ok"
@@ -310,7 +338,9 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False, res
 		progress_meta = f" <span class='muted'>({progress_label})</span>" if progress_label else ""
 		project = t.get("project") or ""
 		meta_parts = [e(project or "Unassigned"), f"<b id='task-progress-label-{e(str(tid))}'>{pct_text}</b>{progress_meta}", f"Est {est_txt}"]
-		if state == "idle":
+		if state == "paused":
+			meta_parts.append("Paused")
+		elif state == "idle":
 			meta_parts.append("Not started")
 		elif state == "done":
 			meta_parts.append(f"Actual {_fmt_dur(elapsed)}")
@@ -415,11 +445,19 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False, res
 				if imp == "critical"
 				else f"Prioritize task T{tid} ({imp.upper()} -> {next_imp.upper()})"
 			)
+			pause_btn = (
+				f"<button type='button' class='item-prio-btn' data-resume-task='{e(str(tid))}' title='Resume task T{e(str(tid))}' "
+				f"aria-label='Resume task T{e(str(tid))}'>Resume</button>"
+				if state == "paused" else
+				f"<button type='button' class='item-prio-btn' data-pause-task='{e(str(tid))}' title='Pause task T{e(str(tid))}' "
+				f"aria-label='Pause task T{e(str(tid))}'>Pause</button>"
+			)
 			action_btns_html = (
 				f"<button type='button' class='item-start-btn' data-start-task='{e(str(tid))}'{start_dis} "
 				f"title='{e(start_title)}' aria-label='Start task T{e(str(tid))}'>Start</button>"
 				f"<button type='button' class='item-prio-btn' data-prio-task='{e(str(tid))}'{prio_dis} "
 				f"title='{e(prio_title)}' aria-label='Prioritize task T{e(str(tid))}'>Prioritize</button>"
+				f"{pause_btn}"
 				f"<button type='button' class='item-close-btn' data-close-kind='task' data-close-id='{e(str(tid))}' "
 				f"title='Close task T{e(str(tid))}' aria-label='Close task T{e(str(tid))}'>Close</button>"
 			)
@@ -428,7 +466,7 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False, res
 		elif resettable and state == "done":
 			action_btns_html = f"<button type='button' class='item-prio-btn' data-reset-task='{e(str(tid))}' aria-label='Reset task T{e(str(tid))}' title='Reopen this task'>Reset</button>"
 		items.append(
-			f"<div class='task-item clickable' role='button' tabindex='0' data-kind='task' data-project='{e(project)}' data-id='{e(str(tid))}' title='Click for task details'>"
+			f"<div class='task-item clickable' role='button' tabindex='0' data-kind='task' data-state='{e(state)}' data-project='{e(project)}' data-id='{e(str(tid))}' title='Click for task details'>"
 			f"<div class='task-head'><span class='task-title'><b>T{e(str(tid))}</b> · {e(title)}</span>"
 			f"<span class='pill-group'>{override_pill_html}{model_pill_html}{quality_pill}{complexity_pill}<span class='pill imp-{e(imp)}'>{e(imp_label)}</span><span class='pill pill-{e(state)}'>{e(state_label)}</span>{action_btns_html}</span></div>"
 			f"<div class='meter'><div id='task-progress-bar-{e(str(tid))}' class='{bar_cls}' style='width:{bar_w}%'></div></div>"
@@ -440,6 +478,7 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False, res
 
 
 def _render_question_cards(questions_detail, fallback_open_questions, e, closable=False):
+	"""HTML of the open-question cards; each card carries `data-project` (and the label in its meta line) for the project filter."""
 	if not questions_detail:
 		if not fallback_open_questions:
 			return "<p class='muted'>No open questions</p>"
@@ -452,7 +491,10 @@ def _render_question_cards(questions_detail, fallback_open_questions, e, closabl
 		status = (q.get("status") or "open").strip()
 		st_cls = "blocked" if "asked" in status.lower() else "idle"
 		default_txt = q.get("default") or ""
+		project = q.get("project") or ""
 		meta = [f"Asked {q['asked']}"] if q.get("asked") else []
+		if project:
+			meta.append(project)
 		if default_txt:
 			meta.append(f"Default: {default_txt[:60]}")
 		meta_html = f"<div class='task-meta muted'>{' · '.join(e(x) for x in meta)}</div>" if meta else ""
@@ -462,7 +504,7 @@ def _render_question_cards(questions_detail, fallback_open_questions, e, closabl
 			if closable else ""
 		)
 		items.append(
-			f"<div class='task-item clickable' role='button' tabindex='0' data-kind='question' data-id='{e(str(qid))}' title='Click for question details'>"
+			f"<div class='task-item clickable' role='button' tabindex='0' data-kind='question' data-project='{e(project)}' data-id='{e(str(qid))}' title='Click for question details'>"
 			f"<div class='task-head'><span class='task-title'><b>Q{e(str(qid))}</b> · {e(title)}</span>"
 			f"<span class='pill-group'><span class='pill pill-{st_cls}'>{e(status.upper())}</span>{close_btn_html}</span></div>"
 			f"{meta_html}"
@@ -548,6 +590,7 @@ def _render_provider_model_availability(pc, e=html.escape):
 
 
 def render_html(snap, auto_refresh=True, server_id=None):
+	"""Render the complete dashboard page for the snapshot `snap`; `server_id` enables the restart/shutdown buttons of the live server."""
 	restart_button = (f'<button type="button" id="smk-restart" class="reset-btn" data-server="{html.escape(server_id)}" '
 	                  'title="Restart the dashboard server with the latest code on disk">Restart</button>'
 	                  f'<button type="button" id="smk-shutdown" class="reset-btn" data-server="{html.escape(server_id)}" '
@@ -604,7 +647,8 @@ def render_html(snap, auto_refresh=True, server_id=None):
 			peak_note = f" (peak {_fmt_k(sc_peak)})" if sc_peak > sc_last else ""
 			sc_meta_html = f' <span class="muted">{e(sc_meta)}</span>' if sc_meta else ""
 			sub_rows.append(
-				f"<div class='subctx-row' data-state='{e(sc_st)}'>"
+				f"<div class='subctx-row clickable' role='button' tabindex='0' data-kind='agent' data-id='{e(sc.get('name') or 'agent')}' "
+				f"data-state='{e(sc_st)}' title='Click for recent output'>"
 				f"<div class='subctx-head'><span><b>{e(sc.get('name') or 'agent')}</b>"
 				f"{sc_meta_html}</span>"
 				f"<span><span class='muted'>{_fmt_k(sc_last)} / {_fmt_k(sc_cap)}{peak_note}</span> "
@@ -616,8 +660,11 @@ def render_html(snap, auto_refresh=True, server_id=None):
 		subctx_html = f"<div class='subctx-wrap'><div class='subctx-title muted'>Subagents ({len(sub_ctxs)})</div>{''.join(sub_rows)}</div>"
 	else:
 		subctx_html = "<div class='subctx-wrap muted' style='font-size:11px'>No running subagents</div>"
+	tuning_html = _context_tuning_html(ctx.get("tuning"), ctx.get("model") or "")
 
-	task_projects = {t.get("project") or "" for t in snap.get("tasks_detail") or []}
+	# 10.9.0: the filter lists the projects of open tasks, completed tasks and open questions
+	task_projects = {t.get("project") or "" for t in (snap.get("tasks_detail") or []) + (snap.get("recent_done_tasks") or [])
+	                 + (snap.get("questions_detail") or [])}
 	project_options = "".join(f'<option value="p:{e(name)}">{e(name or "Unassigned")}</option>'
 	                          for name in sorted(task_projects, key=str.casefold))
 	task_html = f"<div class='tasks-open-list'>{_render_task_cards(snap.get('tasks_detail') or [], snap['open_tasks'], e, closable=bool(auto_refresh))}</div>"
@@ -940,6 +987,7 @@ def render_html(snap, auto_refresh=True, server_id=None):
 		fence_badge_html=fence_badge_html,
 		inbox_badge_html=inbox_badge_html,
 		subctx_html=subctx_html,
+		tuning_html=tuning_html,
 		total_usd=format(tot['est_usd'], '.2f'),
 		cache_hit_pct=tot['cache_hit_pct'],
 		cache_read=_fmt_k(tot['cache_read']),

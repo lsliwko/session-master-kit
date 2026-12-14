@@ -7,9 +7,17 @@ session (input + cache_read + cache_creation tokens) and, once it is over the so
   hard (default 300k): end EVERY output with the banner line (default `TIME FOR NEW SESSION!`) and hand over now.
 Runs on every user message (UserPromptSubmit), not only at tool calls.
 Sub-agents are skipped (agent_id in the hook input or a sidechain/subagents transcript): context-cap-hook.py handles them.
+Per-model limits (opt-in "context_tuning"): when `master.py context-tune` (or this hook, once the cached result is older than
+context_tuning.max_age_hours) computed a limit for the model of the transcript's last request, it replaces the configured one
+(context_tuning.py, formula there).
+Compaction (opt-in "auto_compact"): at the hard limit the session is told to rewrite the handover and ask the user for the provider's
+compaction command instead of a new session; after a compaction without a SessionStart(compact) hook the saved master state is
+added back on the next prompt.
 
 Config (optional) session-master-kit/session-master.json (or the older .claude/session-master.json):
-  "main_context": {"soft": 200000, "hard": 300000, "banner": "TIME FOR NEW SESSION!", "enabled": true}
+  "main_context": {"soft": 200000, "hard": 300000, "banner": "TIME FOR NEW SESSION!", "enabled": true,
+                   "auto_compact": {"enabled": true, "claude_settings": PATH}},
+  "context_tuning": {"enabled": true, "min_hard_limit": {"top": 200000, ...}, "window_days": 7, "change_threshold": 0.1, ...}
 Env: MAIN_CONTEXT_SOFT / MAIN_CONTEXT_HARD override, MAIN_CONTEXT_OFF=1 disables. Fails open: any error -> exit 0, no output.
 Manual: main-context-hook.py --check TRANSCRIPT  -> "context Nk soft/hard -> ok|SOFT|HARD" (exit 0 = under soft, 1 = soft, 2 = hard).
 """
@@ -21,23 +29,15 @@ sys.dont_write_bytecode = True
 _pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers.py"))
 P = importlib.util.module_from_spec(_pspec)
 _pspec.loader.exec_module(P)
+_tspec = importlib.util.spec_from_file_location("session_master_context_tuning", os.path.join(KIT_DIR, "context_tuning.py"))
+T = importlib.util.module_from_spec(_tspec)
+_tspec.loader.exec_module(T)
 sys.dont_write_bytecode = _prev_bc
 
 # 10.0.0: installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
 PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (P.env_project_dir() or os.getcwd())
-_FULL_CFG = {}
-CFG = {}
-for _p in (os.path.join(PROJECT, ".claude", "session-master.json"), os.path.join(KIT_DIR, "session-master.json")):
-	try:
-		with open(_p, encoding="utf-8") as _f:
-			_doc = json.load(_f)
-		if isinstance(_doc, dict):
-			_FULL_CFG.update(_doc)
-			_v = _doc.get("main_context")
-			if _v is not None:
-				CFG = _v
-	except Exception:
-		pass
+_FULL_CFG = P.load_config(PROJECT, KIT_DIR)
+CFG = _FULL_CFG.get("main_context")
 if not isinstance(CFG, dict):
 	CFG = {}
 STATE = P.env_state_dir() or (os.path.normpath(os.path.join(PROJECT, os.path.expanduser(_FULL_CFG["state_dir"])))
@@ -57,10 +57,22 @@ def last_context(path, nbytes=524288):
 	return P.last_context_tokens(path, main_only=True, nbytes=nbytes)
 
 
-def limits_for(path=None):
+def provider_for(path=None):
+	"""Return the provider of the transcript PATH, else the session's provider hint, else "claude"."""
+	return P.provider_of_transcript(path) if path else (P.env_provider_hint() or "claude")
+
+
+def limits_for(path=None, model=None):
+	"""Return (soft, hard, banner) for the main session of transcript PATH.
+
+	The model of the transcript's last request (or MODEL) selects a tuned per-model limit when `context-tune` computed one;
+	MAIN_CONTEXT_SOFT / MAIN_CONTEXT_HARD override everything.
+	"""
 	lim = P.resolve_provider_limits(CFG, path=path, defaults={"soft": 200000, "hard": 300000, "banner": BANNER})
-	prov = P.provider_of_transcript(path) if path else (P.env_provider_hint() or "claude")
-	limits = P.context_limits(prov, _FULL_CFG, P.saved_settings(STATE, _FULL_CFG))
+	prov = provider_for(path)
+	if model is None and path:
+		model = P.last_model(path)
+	limits = P.context_limits(prov, _FULL_CFG, P.saved_settings(STATE, _FULL_CFG), model=model or None, state=STATE)
 	soft = int(os.environ.get("MAIN_CONTEXT_SOFT") or limits["master_soft"])
 	hard = int(os.environ.get("MAIN_CONTEXT_HARD") or limits["master_context"])
 	banner = lim.get("banner", BANNER)
@@ -68,9 +80,70 @@ def limits_for(path=None):
 
 
 def level_of(ctx, soft=None, hard=None):
+	"""Return 2 at or above the hard limit, 1 at or above the soft limit, else 0."""
 	soft = SOFT if soft is None else soft
 	hard = HARD if hard is None else hard
 	return 2 if ctx >= hard else (1 if ctx >= soft else 0)
+
+
+def compact_mode(prov):
+	"""Return the compaction command (`/compact`, `/compress`) when the hard limit compacts this provider's session, else None.
+
+	None (new-session hand-over as before) when `main_context.auto_compact` is false / mode "new_session", or the provider has no
+	known compaction command.
+	"""
+	if T.compact_config(CFG)["mode"] != "compact":
+		return None
+	return T.compact_command(prov)
+
+
+def hard_message(ctx, hard, banner, prov):
+	"""Return the line injected at or above the hard limit: compaction steps for providers that compact, else the hand-over banner."""
+	cmd = compact_mode(prov)
+	if not cmd:
+		return ("CONTEXT %dk >= %dk (main-context-hook): end EVERY output with the line `%s` and hand over now "
+		        "(nothing running, rules written down, handover rewritten)." % (ctx // 1000, hard // 1000, banner))
+	return ("CONTEXT %dk >= %dk (main-context-hook): COMPACT NOW. 1) Rewrite the handover first (state, running agents, next steps): "
+	        "it is what survives compaction. 2) Then ask the user for exactly one action, to type `%s`, and end EVERY output with the "
+	        "line `TIME TO COMPACT: type %s` until the context is small again. Master role, lock and running agents are re-checked and "
+	        "added back after compaction by the kit's compaction hooks." % (ctx // 1000, hard // 1000, cmd, cmd))
+
+
+def retune_if_stale(now=None):
+	"""Recompute the tuned limits when the cached result is stale (cheap stat calls otherwise); sync Claude windows when configured.
+
+	Returns the new tuning document, or None when nothing was recomputed. Never raises.
+	"""
+	try:
+		if not T.tune_config(_FULL_CFG)["enabled"] or not T.is_stale(STATE, _FULL_CFG, now=now):
+			return None
+		doc = T.run_tune(STATE, _FULL_CFG, P, now=now)
+		target = T.compact_config(CFG)["claude_settings"]
+		if target:
+			path = target if os.path.isabs(target) else os.path.join(PROJECT, target)
+			T.apply_claude_windows(path, T.claude_windows(doc, _FULL_CFG, P.saved_settings(STATE, _FULL_CFG), P), P.write_atomic)
+		return doc
+	except Exception:
+		return None
+
+
+def reinject_after_compaction(sid, ctx):
+	"""Return the state text once after a compaction of session SID when no SessionStart(compact) hook added it, else None.
+
+	A compaction counts as done when the PostCompact hook recorded it, or when the context CTX fell below 60 % of the context the
+	PreCompact snapshot recorded (Gemini CLI has no PostCompact and no compact SessionStart).
+	"""
+	try:
+		snap = T.read_snapshot(STATE)
+		if not snap.get("pending") or str(snap.get("session_id") or "") != str(sid or ""):
+			return None
+		before = int(snap.get("context") or 0)
+		if not snap.get("post_ts") and not (before and ctx and ctx < before * 0.6):
+			return None
+		T.mark_reinjected(STATE, P.write_atomic)
+		return T.reinject_text(snap)
+	except Exception:
+		return None
 
 
 def idle_cold_cache_message(ctx, path=None, now=None):
@@ -89,15 +162,19 @@ def idle_cold_cache_message(ctx, path=None, now=None):
 	return None
 
 
-def message(ctx, path=None, now=None):
-	soft, hard, banner = limits_for(path)
+def message(ctx, path=None, now=None, model=None):
+	"""Return the context lines for a main session at CTX tokens (limit banner, cold-cache warning), or None."""
+	soft, hard, banner = limits_for(path, model=model)
 	lvl = level_of(ctx, soft, hard)
 	parts = []
 	if lvl == 2:
-		parts.append("CONTEXT %dk >= %dk (main-context-hook): end EVERY output with the line `%s` and hand over now "
-		             "(nothing running, rules written down, handover rewritten)." % (ctx // 1000, hard // 1000, banner))
+		parts.append(hard_message(ctx, hard, banner, provider_for(path)))
 	elif lvl == 1:
-		parts.append("CONTEXT %dk (soft %dk, hard %dk): suggest a new session at the next natural break." % (ctx // 1000, soft // 1000, hard // 1000))
+		if compact_mode(provider_for(path)):
+			parts.append("CONTEXT %dk (soft %dk, hard %dk): keep the handover current; at %dk the session compacts."
+			             % (ctx // 1000, soft // 1000, hard // 1000, hard // 1000))
+		else:
+			parts.append("CONTEXT %dk (soft %dk, hard %dk): suggest a new session at the next natural break." % (ctx // 1000, soft // 1000, hard // 1000))
 	cold = idle_cold_cache_message(ctx, path=path, now=now)
 	if cold:
 		parts.append(cold)
@@ -105,6 +182,7 @@ def message(ctx, path=None, now=None):
 
 
 def check(path):
+	"""Dry run for transcript PATH: print its context and limits; exit code 0 = under soft, 1 = soft, 2 = hard, 3 = unreadable."""
 	try:
 		ctx = last_context(path)
 	except Exception as ex:
@@ -383,7 +461,12 @@ def main():
 	is_subagent = bool(tp and "subagents" in tp.replace("\\", "/").split("/")[:-1])
 	msg = None
 	if tp and os.path.isfile(tp) and not is_subagent:
-		msg = message(last_context(tp), path=tp)	# 10.8.1: the context banner is computed first and always emitted
+		retune_if_stale()	# per-model limits from the session statistics (cached; recomputed at most every max_age_hours)
+		ctx = last_context(tp)
+		msg = message(ctx, path=tp)	# 10.8.1: the context banner is computed first and always emitted
+		state_msg = reinject_after_compaction(sid, ctx)
+		if state_msg:
+			msg = "\n".join(x for x in (state_msg, msg) if x)
 	inbox_msg = None if is_subagent else unread_inbox_notice()
 	policy_msg = None if is_subagent else _time_boxed(provider_policy_notice, _policy_budget())
 	combined = "\n".join([x for x in ([msg, inbox_msg, policy_msg, rag_msg] + nudges) if x])

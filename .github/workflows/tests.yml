@@ -63,6 +63,8 @@ jobs:
         run: python tests/test-kit-1040.py .
       - name: Windows 10.8.1 regression tests
         run: python tests/test-kit-1081.py . -v
+      - name: Windows config and root scripts
+        run: python -I tests/test-kit-config-scripts.py . -v
       - name: Windows dashboard metrics
         run: python -I tests/test-dashboard-metrics.py -v
       - name: Windows dashboard and feature tests

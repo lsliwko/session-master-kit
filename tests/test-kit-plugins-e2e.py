@@ -193,7 +193,7 @@ for p in (os.path.join(newer, "VERSION"), os.path.join(newer, "session-master-ki
 		f.write("%s.%s.%d\n" % (v[0], v[1], int(v[2]) + 1))
 _r = subprocess.run([sys.executable, "-I", os.path.join(newer, "session-master-kit", "master.py"), "install", R], stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT, env=ENV, cwd=T, timeout=120)
-ok(_r.returncode == 0 and b"plugins/, briefs/, session-master.json kept" in _r.stdout, "7 `install` from the newer kit = upgrade (10.0.0)")
+ok(_r.returncode == 0 and b"plugins/, briefs/, configuration file kept" in _r.stdout, "7 `install` from the newer kit = upgrade (10.0.0)")
 after = {n: sha(os.path.join(PD, n)) for n in os.listdir(PD) if n.endswith(".py")}
 ok(before == after and "# newer kit build" in open(M, encoding="utf-8").read(), "7 kit upgrade replaced master.py and left the plugins folder untouched")
 rc, out, err = run("plugins", "--check")

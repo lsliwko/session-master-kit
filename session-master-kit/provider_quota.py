@@ -85,16 +85,9 @@ def _cache_limit(ttl):
 
 
 def _resolve_project_and_config():
-	proj = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (P.env_project_dir() or os.getcwd())
-	cfg = {}
-	for p in (os.path.join(proj, ".claude", "session-master.json"), os.path.join(KIT_DIR, "session-master.json")):
-		try:
-			with open(p, encoding="utf-8") as f:
-				doc = json.load(f)
-			if isinstance(doc, dict):
-				cfg.update(doc)
-		except Exception:
-			pass
+	"""Return (project dir, state dir, config dict) for the kit install or the env/cwd project."""
+	proj =os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (P.env_project_dir() or os.getcwd())
+	cfg = P.load_config(proj, KIT_DIR)
 	state = P.env_state_dir() or (
 		os.path.normpath(os.path.join(proj, os.path.expanduser(cfg["state_dir"])))
 		if cfg.get("state_dir")

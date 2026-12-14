@@ -208,6 +208,7 @@
       document.activeElement.blur();
     }
     modalOpen = false;
+    stopAgentPoll();
     openTaskId = null;
     restorableDialog = null;
     modal.classList.remove('open');
@@ -313,6 +314,9 @@
         + (t.editable ? '<button type="button" id="smk-modal-edit-task-btn" class="btn-primary">Edit T' + esc(t.id) + '</button>' : '')
         + '<button type="button" id="smk-modal-start-task-btn" class="btn-success"' + startDis + '>Start T' + esc(t.id) + '</button>'
         + '<button type="button" id="smk-modal-prio-task-btn" class="btn-warn"' + prioDis + '>Prioritize T' + esc(t.id) + '</button>'
+        + (state === 'paused'
+          ? '<button type="button" id="smk-modal-resume-task-btn" class="btn-success">Resume T' + esc(t.id) + '</button>'
+          : '<button type="button" id="smk-modal-pause-task-btn" class="btn-warn">Pause T' + esc(t.id) + '</button>')
         + '<button type="button" id="smk-modal-close-task-btn" class="btn-danger">Close Task T' + esc(t.id) + '</button>'
         + '<span id="smk-modal-task-action-status" class="q-status"></span>'
         + '</div></div>';
@@ -330,6 +334,10 @@
     if (modalPrioTaskBtn) {
       modalPrioTaskBtn.addEventListener('click', function() { triggerTaskAction('prioritize', t.id, modalPrioTaskBtn, modalTaskSt); });
     }
+    ['pause', 'resume'].forEach(function(act) {
+      const btn = document.getElementById('smk-modal-' + act + '-task-btn');
+      if (btn) btn.addEventListener('click', function() { triggerTaskAction(act, t.id, btn, modalTaskSt); });
+    });
     const modalCloseTaskBtn = document.getElementById('smk-modal-close-task-btn');
     if (modalCloseTaskBtn) {
       modalCloseTaskBtn.addEventListener('click', function() { openCloseItemModal('task', t.id); });
@@ -386,6 +394,46 @@
     if (v < 10) return v.toFixed(2) + ' ms';
     if (v < 100) return v.toFixed(1) + ' ms';
     return Math.round(v) + ' ms';
+  }
+
+  // Console dialog with the recent output of one running sub-agent; polls /api/agent-output while open, stops on close.
+  let agentPoll = null;
+  function stopAgentPoll() {
+    if (agentPoll) { clearInterval(agentPoll); agentPoll = null; }
+  }
+  function openAgentOutput(name) {
+    stopAgentPoll();
+    titleEl.textContent = 'Agent output · ' + name;
+    subEl.textContent = 'Recent transcript tail, newest last';
+    bodyEl.innerHTML = '<pre id="smk-agent-console" class="agent-console" tabindex="0" role="log" aria-live="off" aria-label="Recent agent output"></pre>'
+      + '<div id="smk-agent-console-note" class="agent-console-note muted"></div>';
+    const pre = document.getElementById('smk-agent-console');
+    const note = document.getElementById('smk-agent-console-note');
+    pre.textContent = 'Loading…';
+    function load() {
+      fetch('/api/agent-output?name=' + encodeURIComponent(name), {cache: 'no-store'}).then(function(r) {
+        return r.json().then(function(d) { return {ok: r.ok, d: d}; });
+      }).then(function(res) {
+        if (!modalOpen || agentPoll === null) return;
+        if (!res.ok) { pre.textContent = (res.d && res.d.error) || 'Agent not found.'; note.textContent = ''; return; }
+        const d = res.d;
+        const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24;
+        pre.textContent = (d.lines || []).join('\n') || '(no output recorded yet)';
+        if (atBottom || !pre.dataset.shown) pre.scrollTop = pre.scrollHeight;
+        pre.dataset.shown = '1';
+        note.textContent = (d.source === 'status' ? 'Status file tail (no transcript yet)' : 'Transcript tail')
+          + (d.truncated ? ' · older lines cut' : '') + ' · refreshed ' + (d.generated_at || '');
+      }).catch(function(err) {
+        if (modalOpen && agentPoll !== null) note.textContent = 'Refresh failed: ' + err;
+      });
+    }
+    agentPoll = setInterval(load, 3000);
+    load();
+    originalInputs = modalInputs();
+    modalOpen = true;
+    modal.classList.add('open');
+    modal.setAttribute('aria-hidden', 'false');
+    if (badgeEl) badgeEl.textContent = origBadge + ' · refresh paused';
   }
 
   function openSqliteDb(name) {
@@ -888,11 +936,11 @@
     const origText = btnEl ? btnEl.textContent : '';
     if (btnEl) {
       btnEl.disabled = true;
-      btnEl.textContent = action === 'reset' ? 'Resetting...' : (isStart ? 'Starting...' : 'Bumping...');
+      btnEl.textContent = {reset: 'Resetting...', start: 'Starting...', pause: 'Pausing...', resume: 'Resuming...'}[action] || 'Bumping...';
     }
     if (statusEl) {
       statusEl.className = 'q-status muted';
-      statusEl.textContent = (isStart ? 'Starting T' : 'Prioritizing T') + id + '...';
+      statusEl.textContent = ({start: 'Starting T', pause: 'Pausing T', resume: 'Resuming T'}[action] || 'Prioritizing T') + id + '...';
     }
     fetch(endpoint, {
       method: 'POST',
@@ -943,6 +991,15 @@
       if (!prioTaskBtn.disabled) triggerTaskAction('prioritize', prioTaskBtn.dataset.prioTask, prioTaskBtn, null);
       return;
     }
+    const pauseBtn = ev.target && ev.target.closest ? ev.target.closest('[data-pause-task], [data-resume-task]') : null;
+    if (pauseBtn) {
+      ev.stopPropagation();
+      if (!pauseBtn.disabled) {
+        const resuming = pauseBtn.dataset.resumeTask !== undefined;
+        triggerTaskAction(resuming ? 'resume' : 'pause', resuming ? pauseBtn.dataset.resumeTask : pauseBtn.dataset.pauseTask, pauseBtn, null);
+      }
+      return;
+    }
     const closeItemBtn = ev.target && ev.target.closest ? ev.target.closest('.item-close-btn[data-close-kind]') : null;
     if (closeItemBtn) {
       ev.stopPropagation();
@@ -954,6 +1011,7 @@
       if (card.dataset.kind === 'task') openTask(card.dataset.id);
       else if (card.dataset.kind === 'question') openQuestion(card.dataset.id);
       else if (card.dataset.kind === 'sqlite') openSqliteDb(card.dataset.id);
+      else if (card.dataset.kind === 'agent') openAgentOutput(card.dataset.id);
     }
   });
   document.addEventListener('keydown', function(ev) {
@@ -964,6 +1022,7 @@
       if (card.dataset.kind === 'task') openTask(card.dataset.id);
       else if (card.dataset.kind === 'question') openQuestion(card.dataset.id);
       else if (card.dataset.kind === 'sqlite') openSqliteDb(card.dataset.id);
+      else if (card.dataset.kind === 'agent') openAgentOutput(card.dataset.id);
     }
   });
   closeBtn.addEventListener('click', closeModal);
@@ -1095,7 +1154,16 @@
   projectFilter.addEventListener('change', function() {
     try { sessionStorage.setItem(projectFilterKey, projectFilter.value); } catch (e) {}
     applyPanelSettings('tasks');
+    applyPanelSettings('questions');
     projectFilter.closest('.card').querySelector('.card-body').scrollTop = 0;
+  });
+  // Paused tasks are shown (dimmed, after the active ones) unless "Hide paused" is ticked; the choice survives reloads.
+  const hidePaused = document.getElementById('smk-hide-paused');
+  const hidePausedKey = 'smk_hide_paused:' + data.project_key;
+  try { hidePaused.checked = sessionStorage.getItem(hidePausedKey) === '1'; } catch (e) {}
+  hidePaused.addEventListener('change', function() {
+    try { sessionStorage.setItem(hidePausedKey, hidePaused.checked ? '1' : '0'); } catch (e) {}
+    applyPanelSettings('tasks');
   });
   let savedScrollState = null;
   let scrollSaveTimer = null;
@@ -1426,6 +1494,15 @@
     });
     return shown;
   }
+  function projectMatches(items) {
+    // 10.9.0: items of other projects are hidden while a project is selected; "All projects" keeps everything
+    const selected = projectFilter.value;
+    return items.filter(function(el) {
+      const match = !selected || selected === 'p:' + el.dataset.project;
+      if (!match) el.style.display = 'none';
+      return match;
+    });
+  }
   function applyPanelSettings(panelId) {
     if (!grid) return;
     const card = grid.querySelector(':scope > .card[data-panel-id="' + panelId + '"]');
@@ -1444,12 +1521,12 @@
       const openItems = openWrap ? Array.from(openWrap.querySelectorAll(':scope > .task-item')) : [];
       const selected = projectFilter.value;
       const matching = openItems.filter(function(el) {
-        const match = !selected || selected === 'p:' + el.dataset.project;
+        const match = (!selected || selected === 'p:' + el.dataset.project) && !(hidePaused.checked && el.dataset.state === 'paused');
         if (!match) el.style.display = 'none';
         return match;
       });
       if (openItems.length) document.getElementById('smk-open-count').textContent =
-        selected ? matching.length + ' of ' + openItems.length : openItems.length;
+        (selected || hidePaused.checked) ? matching.length + ' of ' + openItems.length : openItems.length;
       const openShown = applyLimitToItems(matching, cfg.openLimit);
       setLimitNote(openWrap, openShown, matching.length, 'tasks', 'open tasks');
 
@@ -1462,13 +1539,14 @@
         else if (cfg.recentExpanded === 'never') setDetailsOpen(recentDetails, false);
         else setDetailsOpen(recentDetails, openItems.length === 0);
         const recentList = recentDetails.querySelector('.tasks-recent-list');
-        const recentItems = recentList ? Array.from(recentList.querySelectorAll(':scope > .task-item')) : [];
+        const recentAll = recentList ? Array.from(recentList.querySelectorAll(':scope > .task-item')) : [];
+        const recentItems = projectMatches(recentAll);
         const recentShown = applyLimitToItems(recentItems, cfg.recentLimit);
         const summary = recentDetails.querySelector('.tasks-recent-summary');
         if (summary) {
-          summary.textContent = (recentShown < recentItems.length)
-            ? ('Recently Completed (' + recentShown + ' of ' + recentItems.length + ')')
-            : ('Recently Completed (' + recentItems.length + ')');
+          summary.textContent = (recentShown < recentAll.length)
+            ? ('Recently Completed (' + recentShown + ' of ' + recentAll.length + ')')
+            : ('Recently Completed (' + recentAll.length + ')');
         }
         setLimitNote(recentList, recentShown, recentItems.length, 'tasks', 'completed tasks');
       }
@@ -1557,8 +1635,11 @@
       const shown = applyLimitToItems(rows, cfg.limit);
       setLimitNote(body, shown, rows.length, 'activities', 'activities');
     } else if (panelId === 'questions') {
-      const items = Array.from(body.querySelectorAll(':scope > .task-item'));
+      const allItems = Array.from(body.querySelectorAll(':scope > .task-item'));
+      const items = projectMatches(allItems);
       const shown = applyLimitToItems(items, cfg.limit);
+      const qCount = document.getElementById('smk-question-count');
+      if (qCount && allItems.length) qCount.textContent = projectFilter.value ? items.length + ' of ' + allItems.length : allItems.length;
       setLimitNote(body, shown, items.length, 'questions', 'questions');
     } else if (panelId === 'procs') {
       const table = card.querySelector('table');

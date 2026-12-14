@@ -70,7 +70,11 @@ ok("CONTEXT CAP hook NOT installed" in out + err, '"context_cap_hook": "on" keep
 json.dump({"context_cap_hook": "off"}, open(os.path.join(P, ".claude", "session-master.json"), "w"))
 rc, out, err = run("claim", "tester")
 ok("CONTEXT CAP hook NOT installed" not in out + err, '"context_cap_hook": "off" silences the claim warning')
-ex = json.load(open(os.path.join(P, "session-master.example.json")))
+import importlib.util
+_ps = importlib.util.spec_from_file_location("sm_providers", os.path.join(P, "session-master-kit", "providers.py"))
+_pm = importlib.util.module_from_spec(_ps)
+_ps.loader.exec_module(_pm)
+ex = _pm.json5_load(os.path.join(P, "session-master-config.json"))
 ok(ex.get("context_cap_hook") == "on", "example config documents context_cap_hook")
 # the hook itself does nothing when switched off
 tr = os.path.join(T, "tr.jsonl")

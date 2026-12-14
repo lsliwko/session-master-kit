@@ -37,7 +37,8 @@ python3 -I session-master-kit/master.py q-add --title T [--board B] [--where "x,
 python3 -I session-master-kit/master.py q-list [--all] [--full] | q-asked N | q-answer N "ANSWER" [--date D]
 python3 -I session-master-kit/master.py q-show N | t-show N | q-history N | t-history N | q-reopen N | t-reopen N | ledger-stats | ledger-import   # 9.9.0: append-only ledger (docs/ledger.jsonl) is the source of truth; the .md files are views
 python3 -I session-master-kit/master.py t-add --title T [--source S] "TASK"   # tasks file (numbered T<n>, master-only)
-python3 -I session-master-kit/master.py t-list [--all] [--full] | t-status N "doing: ..." | t-done N "RESULT" [--date D]
+python3 -I session-master-kit/master.py t-list [--all] [--full] [--paused] | t-status N "doing: ..." | t-done N "RESULT" [--date D]
+python3 -I session-master-kit/master.py t-pause N [REASON] | t-resume N | t-pause --project NAME [REASON] | t-resume --project NAME   # PAUSED task state: stays open, skipped by the task loop
 python3 -I session-master-kit/master.py t-tokens N[,N] TOKENS [--seconds S] [--model M] [--agent A] [--kind K] [--note TEXT]   # 10.2.0: tokens + time
                                                # spent on a task (manual entry; split evenly over several tasks); t-list/t-history/ledger-stats/tokens show them
 python3 -I session-master-kit/master.py t-set N --category C | t-redo N --reason R [--note T] | t-spend N --usd X [--provider P] [--requests R] [--redos K]
@@ -70,6 +71,10 @@ python3 -I session-master-kit/master.py version     # kit version (VERSION file;
 python3 -I session-master-kit/master.py help [CMD]  # focused usage for one subcommand (avoids reading master.py)
 python3 -I session-master-kit/master.py plugin-api  # concise Plugin API cheat sheet (events, api.* methods, hooks)
 python3 -I session-master-kit/master.py stats [show|record|backfill|summary [--days N]|brief|agent-tokens AGENT]   # 9.1.0: token statistics of sessions + agents (session-stats.py); no args = record + 3-line summary; `claim` and `agent-done` run it automatically
+python3 -I session-master-kit/master.py context-tune [--json] [--dry-run] [--ledger FILE] [--apply-claude [--settings FILE]]   # 10.9.0: per-model
+                                               # master context limits from the session statistics incl. the restart cost (formula:
+                                               # context_tuning.py; opt-in "context_tuning" for the hooks); --apply-claude writes Claude
+                                               # Code's per-model autoCompactWindow; `--history [N] [--model M]` prints the recompute trend
 python3 -I session-master-kit/master.py platform-check   # v9: self-test of the OS helpers (locks, process table, keep-awake); exit 0 = OK
 python3 -I session-master-kit/master.py plugins [--check]   # 9.10.0: loaded/failed/disabled plugins (session-master-kit/plugins/*.py); --check: exit 1 on any problem
 python3 -I <kit checkout>/session-master-kit/master.py install PROJECT [--dry-run]   # 10.0.0: install/upgrade into PROJECT/session-master-kit/ (keeps plugins/, briefs/, session-master.json)

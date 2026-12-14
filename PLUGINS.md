@@ -41,7 +41,7 @@ All commands below run from the project root as `python3 -I session-master-kit/m
    ```
    Plugin commands are also listed at the end of `master.py --help`.
 
-Hook checks (`hook_check`) work through the existing `master.py hook` PreToolUse entry of `hooks-examples/claude.settings.hooks.example.json`; no new hook entry is needed. That entry's matcher is `Edit|Write|MultiEdit|Bash`, so a `hook_check` only sees those tools unless the matcher is extended.
+Hook checks (`hook_check`) work through the existing `master.py hook` PreToolUse entry of `examples/hooks/claude.settings.hooks.example.json`; no new hook entry is needed. That entry's matcher is `Edit|Write|MultiEdit|Bash`, so a `hook_check` only sees those tools unless the matcher is extended.
 
 ## 3. Folder layout
 
@@ -164,7 +164,8 @@ Effect: **observe** = return value ignored; **context** = returned text is added
 | `stop` | `stop-hook` (Stop), before the built-in reminder | Claude Code hook fields: `session_id`, `transcript_path`, `cwd`, `hook_event_name`, `stop_hook_active`, ... | observe | 10.1.0 | session activity log |
 | `session_start` | `session-hook` (SessionStart) | hook fields incl. `source`, `transcript_path` | observe | 10.1.0 | record session starts |
 | `subagent_stop` | `event-hook` (SubagentStop) | hook fields incl. `stop_hook_active`, `transcript_path` | observe | 10.1.0 | check a finished agent's status file |
-| `pre_compact` | `event-hook` (PreCompact) | hook fields incl. `trigger` (`manual`/`auto`), `custom_instructions`, `transcript_path` | observe | 10.1.0 | copy the transcript before compaction |
+| `pre_compact` | `event-hook` (PreCompact; Gemini CLI PreCompress since 10.9.0) | hook fields incl. `trigger` (`manual`/`auto`), `custom_instructions`, `transcript_path` | observe | 10.1.0 | copy the transcript before compaction |
+| `post_compact` | `event-hook` (PostCompact: Claude Code, Codex) | hook fields incl. `trigger`, `compact_summary` (Claude Code), `transcript_path` | observe | 10.9.0 | log the summary size |
 | `notification` | `event-hook` (Notification) | hook fields incl. `message`, `transcript_path` | observe | 10.1.0 | forward permission/idle notices |
 | `session_end` | `event-hook` (SessionEnd) | hook fields incl. `reason`, `transcript_path` | observe | 10.1.0 | clean up the session's temp files |
 | `plugin.<plugin>.<event>` | `api.emit` of that plugin | the emitter's fields (section 13 rules) | observe | 10.1.0 | plugin-to-plugin signals |
@@ -194,7 +195,7 @@ Anything else is ignored. Rules:
 - Any `deny` blocks: `master.py hook` prints `BLOCKED (plugin): <plugin>: <reason>` to stderr and exits 2. A deny applies to every session, master or not. Deny wins over allow.
 - Plugin decisions run before the built-in master-lock checks. If no plugin denies and the built-in checks pass, the allow decisions print the PreToolUse JSON with `permissionDecision: "allow"`, which skips the permission prompt. Use `allow` only for narrowly matched calls.
 - An exception in `hook_check` is reported on stderr and counts as no decision (the call is not blocked by the plugin).
-- A hook has about 10 seconds (`timeout` in `hooks-examples/claude.settings.hooks.example.json`): keep it fast.
+- A hook has about 10 seconds (`timeout` in `examples/hooks/claude.settings.hooks.example.json`): keep it fast.
 
 ### 4.5 brief_pitfalls, on_claim, on_status
 
@@ -436,14 +437,14 @@ First debugging steps: `master.py plugins` (state and registrations per plugin),
 
 ## 11. Claude Code hook entries (10.1.0)
 
-The plugin callbacks and Claude Code events of 10.1.0 run only when the matching hook entry is in `.claude/settings.json`. Copy the entries you need from `hooks-examples/claude.settings.plugin-hooks.example.json` (Windows: `hooks-examples/claude.settings.plugin-hooks.windows.example.json`); each entry is optional and independent. A project without these entries behaves exactly as before.
+The plugin callbacks and Claude Code events of 10.1.0 run only when the matching hook entry is in `.claude/settings.json`. Copy the entries you need from `examples/hooks/claude.settings.plugin-hooks.example.json` (Windows: `examples/hooks/claude.settings.plugin-hooks.windows.example.json`); each entry is optional and independent. A project without these entries behaves exactly as before.
 
 | Hook event | Entry command | Runs | Output |
 |---|---|---|---|
 | UserPromptSubmit | `master.py prompt-hook` | `on_prompt` callbacks | `{"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": TEXT}}` when any callback returned text, else nothing |
 | SessionStart | `master.py session-hook` | `session_start` event, then `on_session_start` callbacks | same JSON with `"hookEventName": "SessionStart"` |
 | PostToolUse | `master.py post-hook` | `on_post_tool` callbacks for the tools of the entry's `matcher` | nothing |
-| SubagentStop, PreCompact, Notification, SessionEnd | `master.py event-hook` (one command for all; the event is read from `hook_event_name`) | the events `subagent_stop`, `pre_compact`, `notification`, `session_end` | nothing |
+| SubagentStop, PreCompact, PostCompact, Notification, SessionEnd | `master.py event-hook` (one command for all; the event is read from `hook_event_name`) | the events `subagent_stop`, `pre_compact`, `post_compact`, `notification`, `session_end` | nothing (PreCompact of the master session: the compaction summary instructions, INSTRUCTIONS.md "Context limits and compaction") |
 | Stop | existing `master.py stop-hook` | `stop` event, then the built-in reminder | unchanged |
 | PreToolUse | existing `master.py hook` | `hook_check` callbacks | unchanged |
 
