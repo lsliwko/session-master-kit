@@ -792,57 +792,115 @@ def emit_context_injection(protocol, event_name, text):
 	return 0
 
 
-def queue_antigravity_nudge(state_dir, session_id, msg, max_per_session=5):
-	"""Queue a short PostToolUse nudge for Antigravity to inject on the next PreInvocation."""
+NUDGE_TTL_SECONDS = 2 * 3600	# T80: a queued nudge older than this is dropped (a stale command must not fire in a later, unrelated session)
+
+
+class _nudge_lock:
+	"""T80: exclusive lock around the read-modify-write of pending-nudges.json (fcntl; msvcrt on Windows; best effort)."""
+
+	def __init__(self, state_dir):
+		self.path = os.path.join(state_dir, "pending-nudges.json.lock")
+		self.f = None
+
+	def __enter__(self):
+		try:
+			os.makedirs(os.path.dirname(self.path), exist_ok=True)
+			self.f = open(self.path, "a+")
+			if os.name == "nt":
+				import msvcrt
+				for _ in range(100):
+					try:
+						self.f.seek(0)
+						msvcrt.locking(self.f.fileno(), msvcrt.LK_NBLCK, 1)
+						break
+					except OSError:
+						time.sleep(0.02)
+			else:
+				import fcntl
+				fcntl.flock(self.f, fcntl.LOCK_EX)
+		except Exception:
+			pass
+		return self
+
+	def __exit__(self, *exc):
+		try:
+			if self.f:
+				self.f.close()
+		except Exception:
+			pass
+
+
+def _nudge_text(x):
+	"""Entry -> message; old plain-string entries and new {"ts", "msg"} entries are both readable."""
+	return x.get("msg") if isinstance(x, dict) else x
+
+
+def _nudge_fresh(x, now, ttl):
+	"""Plain strings (no timestamp) are kept; entries older than TTL are dropped."""
+	return not isinstance(x, dict) or (isinstance(x.get("ts"), (int, float)) and now - x["ts"] <= ttl)
+
+
+def _nudge_write(nf, st):
+	tmp = nf + ".tmp." + str(os.getpid())
+	with open(tmp, "w", encoding="utf-8") as f:
+		json.dump(st, f)
+	os.replace(tmp, nf)
+
+
+def queue_antigravity_nudge(state_dir, session_id, msg, max_per_session=5, ttl=None, now=None):
+	"""Queue a short PostToolUse nudge for Antigravity to inject on the next PreInvocation (entries expire after TTL seconds, default 2 h)."""
 	if not state_dir or not msg:
 		return
 	sid = str(session_id or "default")
 	nf = os.path.join(state_dir, "pending-nudges.json")
-	try:
-		with open(nf, encoding="utf-8") as f:
-			st = json.load(f)
-		if not isinstance(st, dict):
+	now = time.time() if now is None else now
+	ttl = NUDGE_TTL_SECONDS if ttl is None else ttl
+	with _nudge_lock(state_dir):
+		try:
+			with open(nf, encoding="utf-8") as f:
+				st = json.load(f)
+			if not isinstance(st, dict):
+				st = {}
+		except Exception:
 			st = {}
-	except Exception:
-		st = {}
-	items = st.get(sid)
-	if not isinstance(items, list):
-		items = []
-	if msg not in items:
-		items.append(msg)
-	st[sid] = items[-max_per_session:]
-	if len(st) > 25:
-		for old_k in list(st.keys())[:-25]:
-			st.pop(old_k, None)
-	try:
-		os.makedirs(state_dir, exist_ok=True)
-		tmp = nf + ".tmp." + str(os.getpid())
-		with open(tmp, "w", encoding="utf-8") as f:
-			json.dump(st, f)
-		os.replace(tmp, nf)
-	except Exception:
-		pass
+		items = st.get(sid)
+		if not isinstance(items, list):
+			items = []
+		items = [x for x in items if _nudge_fresh(x, now, ttl)]
+		if msg not in [_nudge_text(x) for x in items]:
+			items.append({"ts": now, "msg": msg})
+		st[sid] = items[-max_per_session:]
+		if len(st) > 25:
+			for old_k in list(st.keys())[:-25]:
+				st.pop(old_k, None)
+		try:
+			os.makedirs(state_dir, exist_ok=True)
+			_nudge_write(nf, st)
+		except Exception:
+			pass
 
 
-def pop_antigravity_nudges(state_dir, session_id):
-	"""Pop and return any queued PostToolUse nudges for SESSION_ID (list of strings)."""
+def pop_antigravity_nudges(state_dir, session_id, ttl=None, now=None):
+	"""Pop and return any queued PostToolUse nudges for SESSION_ID (list of strings); nudges older than TTL (default 2 h) are dropped."""
 	if not state_dir:
 		return []
 	sid = str(session_id or "default")
 	nf = os.path.join(state_dir, "pending-nudges.json")
-	try:
-		with open(nf, encoding="utf-8") as f:
-			st = json.load(f)
-		if not isinstance(st, dict) or sid not in st:
+	now = time.time() if now is None else now
+	ttl = NUDGE_TTL_SECONDS if ttl is None else ttl
+	with _nudge_lock(state_dir):
+		try:
+			with open(nf, encoding="utf-8") as f:
+				st = json.load(f)
+			if not isinstance(st, dict) or sid not in st:
+				return []
+			items = st.pop(sid, [])
+			_nudge_write(nf, st)
+			if not isinstance(items, list):
+				return []
+			return [str(_nudge_text(x)) for x in items if x and _nudge_fresh(x, now, ttl) and _nudge_text(x)]
+		except Exception:
 			return []
-		items = st.pop(sid, [])
-		tmp = nf + ".tmp." + str(os.getpid())
-		with open(tmp, "w", encoding="utf-8") as f:
-			json.dump(st, f)
-		os.replace(tmp, nf)
-		return [str(x) for x in items if x] if isinstance(items, list) else []
-	except Exception:
-		return []
 
 
 def emit_stop_reminder(protocol, text, block=False):

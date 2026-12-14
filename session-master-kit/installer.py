@@ -97,6 +97,35 @@ def _same_file(a, b):
 		return False
 
 
+def drift_report(target):
+	"""T80: `installer.py --drift TARGET`: compact report of kit files that differ between this kit and an installed copy
+	(TARGET = project folder or its kit folder). plugins/, briefs/, .state/ and session-master.json are not compared. Exit 0 = same."""
+	target = os.path.abspath(os.path.expanduser(target))
+	dest = os.path.join(target, M.KIT_FOLDER) if os.path.isdir(os.path.join(target, M.KIT_FOLDER)) else target
+	if not os.path.isfile(os.path.join(dest, "master.py")):
+		print("drift: no kit at %s" % dest, file=sys.stderr)
+		return 2
+	here = set(kit_payload())
+	there = set(kit_payload(dest))
+	rd = lambda d: (open(os.path.join(d, "VERSION"), encoding="utf-8").read().strip() if os.path.isfile(os.path.join(d, "VERSION")) else "?")
+	diff, size = [], lambda p: os.path.getsize(p)
+	for rel in sorted(here & there):
+		a, b = os.path.join(M.KIT_DIR, rel), os.path.join(dest, rel)
+		if not _same_file(a, b):
+			diff.append("%s (this %d B, installed %d B, %s)" % (rel.replace(os.sep, "/"), size(a), size(b),
+			            "installed newer" if os.path.getmtime(b) > os.path.getmtime(a) else "this newer"))
+	only_here = sorted(here - there)
+	only_there = sorted(there - here)
+	print("drift: this kit %s vs installed %s: %d differ, %d only here, %d only installed" % (rd(M.KIT_DIR), rd(dest), len(diff), len(only_here), len(only_there)))
+	for d in diff:
+		print("  differs: " + d)
+	for rel in only_here:
+		print("  only here: " + rel.replace(os.sep, "/"))
+	for rel in only_there:
+		print("  only installed: " + rel.replace(os.sep, "/"))
+	return 1 if (diff or only_here or only_there) else 0
+
+
 def _atomic_write(path, data, mode=None):
 	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
 	tmp = path + ".tmp-%d" % os.getpid()
@@ -466,6 +495,15 @@ def _save_hooks(path, original, data):
 			os.unlink(tmp)
 
 
+def _drift(target, kit):
+	import importlib.util
+	if M is None:
+		spec = importlib.util.spec_from_file_location("smk_drift_master", kit / "master.py")
+		bind(importlib.util.module_from_spec(spec))
+		spec.loader.exec_module(M)
+	return drift_report(target)
+
+
 def _setup(args, kit):
 	import argparse
 	import importlib.util
@@ -548,6 +586,11 @@ def cli():
 		except (OSError, ValueError, EOFError) as e:
 			print("setup cancelled:", e, file=sys.stderr)
 			return 2
+	if args[0] == "--drift":	# T80: installer.py --drift TARGET
+		if len(args) != 2:
+			print("usage: installer.py --drift TARGET  (project folder or kit folder of an installed copy)", file=sys.stderr)
+			return 2
+		return _drift(args[1], kit)
 	if args[0] == "--version":
 		print((kit / "VERSION").read_text(encoding="utf-8").strip())
 		return 0

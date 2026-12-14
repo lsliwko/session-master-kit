@@ -137,13 +137,14 @@ def report_data(lo, hi):
 			add("model", m, r.get("model_id") or r.get("model") or "?", v)
 		add("kind", "count", r.get("kind") or "?", 1)
 		add("model", "count", r.get("model_id") or r.get("model") or "?", 1)
-	ov = {"transcripts": 0, "sessions": 0, "agents": 0, "requests": 0, "fresh": 0, "cache_read": 0, "base": [], "peak": [], "base_x_req": 0, "in": 0, "rereads": 0, "est_usd": 0.0, "cold_spikes": 0, "cold_tokens": 0}
+	ov = {"transcripts": 0, "sessions": 0, "agents": 0, "reviews": 0, "requests": 0, "fresh": 0, "cache_read": 0, "base": [], "peak": [], "base_x_req": 0, "in": 0, "rereads": 0, "est_usd": 0.0, "cold_spikes": 0, "cold_tokens": 0}
 	pricing_cfg = M.CONFIG.get("pricing")
 	for r in _jsonl(os.path.join(M.STATE_DIR, "session-stats.jsonl")):	# stats ledger: transcripts
 		if not inw(_utc_epoch(r.get("start"))):
 			continue
 		ov["transcripts"] += 1
-		ov["sessions" if r.get("kind") == "session" else "agents"] += 1
+		is_rev = r.get("kind") == "review" or r.get("model") == "codex-auto-review"	# also rows recorded before T80
+		ov["reviews" if is_rev else ("sessions" if r.get("kind") == "session" else "agents")] += 1	# T80: approval reviewers apart
 		ov["requests"] += int(M._num(r.get("requests")))
 		fresh_val = int(M._num(r.get("fresh"))) or int(M._num(r.get("input")) + M._num(r.get("cache_creation")) + M._num(r.get("output")))
 		ov["fresh"] += fresh_val
