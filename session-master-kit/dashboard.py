@@ -600,6 +600,45 @@ def _infer_provider_from_model(model_name):
 	return ""
 
 
+_TIER_RANK = {"light": 1, "mid": 2, "top": 3, "deep": 4}
+
+
+def _model_tier(model, provider=None):
+	"""light/mid/top/deep for a model name via the provider tier maps; '' when unknown."""
+	name = str(model or "").strip().lower()
+	if not name or name == "?":
+		return ""
+	provs = [provider] if provider in P.PROVIDERS else []
+	inferred = _infer_provider_from_model(name)
+	provs += [x for x in (inferred,) if x in P.PROVIDERS and x not in provs]
+	provs += [x for x in P.PROVIDERS if x not in provs]
+	try:
+		tiers = P.model_tiers(M.CONFIG, None)
+		for tier in ("top", "deep"):
+			if name == tier:
+				return tier
+		for pid in provs:
+			t = tiers.get(pid) or {}
+			if name in (str(t.get("mid") or "").lower(),):
+				return "mid"
+			if name == str(t.get("light") or "").lower():
+				return "light"
+			if name == str(t.get("deep") or "").lower() and name != str(t.get("top") or "").lower():
+				return "deep"
+			if name == str(t.get("top") or "").lower():
+				return "top"
+		prem = P.premium_tier(name, provs[0] if provs else "claude", tiers)
+		if prem:
+			return prem
+	except Exception:
+		pass
+	if any(k in name for k in ("haiku", "nano", "lite", "mini", "small", "flash", "7b")):
+		return "light"
+	if any(k in name for k in ("sonnet", "mid")):
+		return "mid"
+	return ""
+
+
 def _collect_task_usage_by_id(stats_rows=None):
 	"""Return {task_id: {completed_model, completed_provider, completed_session, tokens_total, ...}}
 	combining explicit ledger `tokens`/`done` events with session-stats.jsonl correlation."""
@@ -733,6 +772,14 @@ def _collect_task_usage_by_id(stats_rows=None):
 		any_tok_model = named_models[0][0] if named_models else ""
 		sess_model = (sess_info.get("session_model") or sess_info.get("fallback_model") or "") if sess_info else ""
 		completed_model = top_tok_model or explicit_done_model or any_tok_model or sess_model
+		# T84: the label shows the linked sub-agent(s) that did the work, not the master that ran t-done.
+		completed_by = "master"
+		agent_tiers = {}
+		if named_models:
+			completed_by = "agent"
+			ranked = sorted(named_models, key=lambda kv: (-_TIER_RANK.get(_model_tier(kv[0]), 0), -kv[1], kv[0]))
+			completed_model = ranked[0][0]
+			agent_tiers = {m: _model_tier(m) for m, _t in ranked}
 
 		explicit_done_prov = str(dev.get("provider") or "").strip().lower()
 		sess_prov = (sess_info.get("session_provider") or sess_info.get("fallback_provider") or "") if sess_info else ""
@@ -775,6 +822,9 @@ def _collect_task_usage_by_id(stats_rows=None):
 				tokens_models = {completed_model: tokens_total}
 
 		out[tid] = {
+			"completed_by": completed_by,
+			"completed_tier": _model_tier(completed_model, completed_provider),
+			"completed_agent_tiers": agent_tiers,
 			"completed_model": completed_model,
 			"completed_provider": completed_provider,
 			"completed_session": done_sess,
@@ -796,6 +846,9 @@ def _collect_task_usage_by_id(stats_rows=None):
 def _apply_task_usage(item, usage):
 	u = usage or {}
 	item["completed_model"] = str(u.get("completed_model") or "")
+	item["completed_by"] = str(u.get("completed_by") or "")
+	item["completed_tier"] = str(u.get("completed_tier") or "")
+	item["completed_agent_tiers"] = dict(u.get("completed_agent_tiers") or {})
 	item["completed_provider"] = str(u.get("completed_provider") or "")
 	item["completed_session"] = str(u.get("completed_session") or "")
 	item["tokens_total"] = int(u.get("tokens_total") or 0)
@@ -1148,7 +1201,10 @@ def collect_snapshot():
 	for r in stats_rows:
 		prov = r.get("provider") or "claude"
 		bp = by_provider.setdefault(prov, {"sessions": 0, "fresh": 0, "total_in": 0, "est_usd": 0.0})
-		bp["sessions"] += 1
+		if r.get("kind") == "review" or r.get("model") == "codex-auto-review":
+			bp["reviews"] = bp.get("reviews", 0) + 1	# auto-reviews are not sessions
+		else:
+			bp["sessions"] += 1
 		bp["fresh"] += int(r.get("fresh") or 0)
 		bp["total_in"] += int(r.get("total_in") or 0)
 		bp["est_usd"] += P.estimate_usd(r, pricing)
@@ -1890,22 +1946,51 @@ _KIT_VERSION_LOCK = threading.Lock()
 _UPGRADE_TITLE = "Upgrade local Session Master Kit"
 
 
+_CA_BUNDLES = ("/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
+               "/opt/homebrew/etc/ca-certificates/cert.pem", "/usr/local/etc/openssl@3/cert.pem")
+_KIT_FETCH_ERROR = [None]
+
+
+def _kit_ssl_context():
+	"""Verified TLS context. python.org macOS builds ship without CA certs when SSL_CERT_FILE is unset
+	(CERTIFICATE_VERIFY_FAILED, which silently hid the Upgrade button); fall back to a system CA bundle."""
+	import ssl
+	ctx = ssl.create_default_context()
+	if ctx.cert_store_stats().get("x509_ca"):
+		return ctx
+	for path in _CA_BUNDLES:
+		if os.path.isfile(path):
+			try:
+				return ssl.create_default_context(cafile=path)
+			except (OSError, ssl.SSLError):
+				continue
+	try:
+		import certifi
+		return ssl.create_default_context(cafile=certifi.where())
+	except Exception:
+		return ctx
+
+
 def _fetch_kit_version():
 	"""Fetch only the fixed public version file. No redirects, account or project data."""
 	import http.client
 	from urllib.parse import urlsplit
-	conn = http.client.HTTPSConnection("raw.githubusercontent.com", timeout=2)
+	_KIT_FETCH_ERROR[0] = None
+	conn = None
 	try:
+		conn = http.client.HTTPSConnection("raw.githubusercontent.com", timeout=4, context=_kit_ssl_context())
 		conn.request("GET", urlsplit(_view.REPOSITORY_URL).path + "/main/VERSION")
 		response = conn.getresponse()
 		if response.status == 200:
 			raw = response.read(65)
 			if len(raw) <= 64:
 				return raw.decode("ascii").strip()
-	except (OSError, UnicodeError, http.client.HTTPException):
-		pass
+		_KIT_FETCH_ERROR[0] = f"HTTP {response.status}"
+	except (OSError, UnicodeError, http.client.HTTPException) as ex:
+		_KIT_FETCH_ERROR[0] = f"{type(ex).__name__}: {ex}"[:200]
 	finally:
-		conn.close()
+		if conn is not None:
+			conn.close()
 	return None
 
 
@@ -1917,7 +2002,7 @@ def _kit_update():
 	with _KIT_VERSION_LOCK:
 		if time.monotonic() >= _KIT_VERSION_CACHE.get("expires", 0):
 			latest = _fetch_kit_version()
-			ttl = 3600 if version(latest) else 300
+			ttl = 3600 if version(latest) else 60
 			_KIT_VERSION_CACHE.update(latest=latest, expires=time.monotonic() + ttl)
 		latest = _KIT_VERSION_CACHE["latest"]
 	installed = M.kit_version()
@@ -1927,7 +2012,8 @@ def _kit_update():
 	if available:
 		_, pending, _ = M.t_load()
 		tid = next((M.t_num(b) for b in pending if M.q_title(b) == _UPGRADE_TITLE), None)
-	return {"installed": installed, "latest": latest if target else None, "available": available, "task_id": tid}
+	return {"installed": installed, "latest": latest if target else None, "available": available, "task_id": tid,
+	        "error": None if target else _KIT_FETCH_ERROR[0] or "unparseable version"}
 
 
 def _queue_kit_upgrade():

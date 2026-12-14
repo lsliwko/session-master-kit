@@ -1715,10 +1715,12 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("gpt-5", t1["tokens_models"])
 		self.assertEqual(t1["completed_model"], "gpt-5")
 		self.assertEqual(t1["completed_provider"], "gpt")
+		self.assertEqual(t1["completed_by"], "agent")  # T84: sub-agent, not the master that ran t-done
 
 		t2 = done_map[2]
 		self.assertEqual(t2["completed_model"], "gemini-4-neon-high")
 		self.assertEqual(t2["completed_provider"], "gemini")
+		self.assertEqual(t2["completed_by"], "master")  # no linked agent -> master model, labeled master
 		self.assertEqual(t2["tokens_source"], "session-share")
 		self.assertEqual(t2["tokens_session_tasks"], 2)
 		self.assertEqual(t2["tokens_total"], (1000000 + 25000) // 2)

@@ -88,7 +88,7 @@ def test_dashboard_provider_catalog_filters_and_messages():
 			assert hosted["models_detail"] == [] and hosted["models"] == []
 			gpt = next(row for row in catalog if row["id"] == "gpt")
 			assert gpt["available_models"] == ["gpt-6.3-astra"] and "gpt-6.3-astra" in D._render_provider_model_availability(gpt)
-			for names, label in (([], "No models listed"), (None, "probe unavailable")):
+			for names, label in (([], "no models listed"), (None, "probe unavailable")):
 				D.PQ.probe_codex_models.return_value = names
 				gpt = next(row for row in D._read_general_settings()["providers_catalog"] if row["id"] == "gpt")
 				assert label in D._render_provider_model_availability(gpt)
@@ -101,6 +101,17 @@ def test_dashboard_provider_catalog_filters_and_messages():
 			assert "probe unavailable" in D._render_provider_model_availability({"is_local": True, "model_discovery": "unavailable", "models_detail": []})
 			assert "availability not verified" in D._render_provider_model_availability({"is_local": False, "models": ["unverified-tier"], "models_detail": [], "model_discovery": "unsupported"})
 			assert "unverified-tier" not in D._render_provider_model_availability({"is_local": False, "models": ["unverified-tier"], "models_detail": [], "model_discovery": "unsupported"})
+			hosted_html = D._render_provider_model_availability(hosted)
+			for m in ("opus", "sonnet", "haiku"):
+				assert m in hosted_html, hosted_html
+			assert "Built-in tier map" in hosted_html and "not verified" in hosted_html
+			D.PQ.probe_codex_models.return_value = None
+			gpt = next(row for row in D._read_general_settings()["providers_catalog"] if row["id"] == "gpt")
+			gpt_html = D._render_provider_model_availability(gpt)
+			assert "gpt-5-mini" in gpt_html and "Codex model probe unavailable" in gpt_html
+			gem = next(row for row in D._read_general_settings()["providers_catalog"] if row["id"] == "gemini")
+			assert "flash" in D._render_provider_model_availability(gem)
+			assert "no model list source" in D._render_provider_model_availability({"is_local": False, "models_detail": []})
 			assert "legacy-model" not in D._render_provider_model_availability({"models": ["legacy-model"]})
 			assert "missing" not in D._render_provider_model_availability({"is_local": True, "models_detail": [{"name": "missing", "available": False}]})
 	finally:
