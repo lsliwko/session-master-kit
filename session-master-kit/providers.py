@@ -579,9 +579,15 @@ def premium_tier(model, provider, tiers):
 	"""Check aliases and explicit expensive model IDs, including cross-provider requests."""
 	name = model.lower().strip()
 	for tier in ("top", "deep"):
-		if name == tier or name == tiers[provider][tier].lower():
+		if name == tier:
 			return tier
 	if name in (tiers[provider]["mid"].lower(), tiers[provider]["light"].lower()):
+		return None  # mid wins over top/deep on ties (e.g. kiro mid == top)
+	for tier in ("top", "deep"):
+		if name == tiers[provider][tier].lower():
+			return tier
+	own = {v.lower() for m in (tiers, DEFAULT_MODEL_TIERS) for v in m.get(provider, {}).values()}
+	if name in own:
 		return None
 	for mappings in (tiers, DEFAULT_MODEL_TIERS):
 		for values in mappings.values():

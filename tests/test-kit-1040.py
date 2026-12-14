@@ -278,5 +278,39 @@ class TestMultiProviderTranscripts(unittest.TestCase):
 			os.unlink(path)
 
 
+class TestAgentModelCheck(unittest.TestCase):
+	def _ev(self, prompt, **kw):
+		return {"hook_event_name": "PreToolUse", "tool_name": "Agent", "tool_input": dict({"prompt": prompt}, **kw)}
+
+	def test_model_policy(self):
+		env = {"SESSION_MASTER_PROVIDER": "claude"}
+		base = "Read docs/hard-rules.md first. MODEL: %s"
+		r = _run_hook(["agent-brief-hook.py"], self._ev(base % "opus", model="opus"), env)
+		self.assertEqual(r.returncode, 2)
+		self.assertIn("mid tier", r.stderr)
+		r = _run_hook(["agent-brief-hook.py"], self._ev(base % "opus (reason: needs deep proof of compat)", model="opus"), env)
+		self.assertEqual(r.returncode, 0)
+		r = _run_hook(["agent-brief-hook.py"], self._ev(base % "sonnet", model="sonnet"), env)
+		self.assertEqual(r.returncode, 0)
+		self.assertNotIn("inherits", r.stdout)
+		r = _run_hook(["agent-brief-hook.py"], self._ev(base % "sonnet"), env)
+		self.assertEqual(r.returncode, 0)
+		self.assertIn("inherits", r.stdout)
+		r = _run_hook(["agent-brief-hook.py"], self._ev("look around", subagent_type="Explore", model="opus"), env)
+		self.assertEqual(r.returncode, 0)
+
+
+class TestMasterArgs(unittest.TestCase):
+	def test_missing_flag_value_and_t_add_separator(self):
+		with tempfile.TemporaryDirectory() as state:
+			env = {"SESSION_MASTER_DIR": state, "MASTER_NO_CAFFEINE": "1"}
+			cmd = [sys.executable, "-I", os.path.join(KIT_DIR, "master.py")]
+			r = subprocess.run(cmd + ["brief", "job1", "--model"], capture_output=True, text=True, env=dict(os.environ, **env), timeout=15)
+			self.assertNotIn("Traceback", r.stderr)
+			self.assertIn("missing value for --model", r.stderr)
+			r = subprocess.run(cmd + ["t-add", "--title", "x", "--", "-leading dash"], capture_output=True, text=True, env=dict(os.environ, **env), timeout=15)
+			self.assertNotIn("usage:", r.stderr + r.stdout)
+
+
 if __name__ == "__main__":
 	unittest.main()

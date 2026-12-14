@@ -595,7 +595,10 @@ def session_pid(start=None):
 
 
 def session_provider(start=None):
-	"""10.4.0: detected provider of the current session ('claude' | 'gemini' | 'gpt' | None)."""
+	"""10.4.0: detected provider of the current session ('claude' | 'gemini' | 'gpt' | None). An explicit $SESSION_MASTER_PROVIDER wins."""
+	explicit = (os.environ.get("SESSION_MASTER_PROVIDER") or "").strip().lower()
+	if explicit in P.PROVIDERS:
+		return explicit
 	return session_pid_and_provider(start)[1]
 
 
@@ -2587,6 +2590,8 @@ def q_note(nums):
 def _opt(args, name, default=None):
 	if name in args:
 		i = args.index(name)
+		if i + 1 >= len(args):
+			sys.exit("missing value for " + name)
 		v = args[i + 1]
 		del args[i:i + 2]
 		return v
@@ -2729,12 +2734,20 @@ def tooling_main(cmd, args):
 		ledger_import()
 	elif cmd == "t-add":
 		usage = 'usage: master.py t-add --title "short title" [--source S] [--added YYYY-MM-DD] [--category C] [--batch ID] "task"'
+		literal = None
+		if "--" in args:	# everything after a bare "--" is task text, even if it starts with "-"
+			k = args.index("--")
+			literal, args = args[k + 1:], args[:k]
 		try:
 			title, source, added = _opt(args, "--title"), _opt(args, "--source", "user"), _opt(args, "--added")
 			category, batch = _opt(args, "--category"), _opt(args, "--batch")	# 10.2.0
 		except IndexError:
 			sys.exit(usage)
-		if not args or not title or args[0].startswith("-"):
+		if literal is not None:
+			args = args + literal
+			if not args or not title:
+				sys.exit(usage)
+		elif not args or not title or args[0].startswith("-"):
 			sys.exit(usage)
 		t_add(" ".join(args), title, source, added, check_choice(category, _submod("ledger").T_CATEGORIES, "--category"), batch)
 	elif cmd == "t-list":
