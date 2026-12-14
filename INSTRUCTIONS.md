@@ -214,7 +214,7 @@ python3 -I session-master-kit/master.py report --weekly --by task
   `master.py who --me <own name>`, then `master.py post --from <own name> "TEXT"`, then SendMessage the same text to that name. Never rely on
   a remembered master name, never ask the user directly. A NEW instruction the user types into an old tab is forwarded to the master
   instead of acted on (unless it is about the session's own running agents).
-- **Name sub-agents after their tasks (T85):** `brief JOB --task 60,63` prefixes the job (`t60-t63-JOB`); the Agent hook hints when the description lacks `T60 T63`.
+- **Name sub-agents after their tasks (T85):** `brief JOB --task 60,63` hints to name the job after them (`t60-t63-JOB`, never renamed); the Agent hook hints when the description lacks `T60 T63`.
 - **Register work:** every long-running process (`proc-add`) and every sub-agent (`agent-add`, `agent-done` when finished). A job that must
   outlive its session is started detached (`nohup ... &`, own log file); sub-agents live inside their session's process and cannot move:
   an ORPHANED agent is restarted by the master as a fresh agent from its status file. Agents write results to status files, not only chat.

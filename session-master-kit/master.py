@@ -2371,15 +2371,13 @@ def briefs_dir():
 
 
 def name_job_after_tasks(job, tasks):
-	"""T85: sub-agents are named after the task numbers they serve: a job lacking a served task id gets them prefixed
-	(t60-t63-JOB; lowercase, no duplicates); without tasks the job stays and a hint is printed."""
+	"""T85: sub-agents should be named after the task numbers they serve. NON-breaking: the job is never renamed (callers pass the
+	same name to agent-done/agent-add); one hint line is printed when the job lacks a served task id."""
 	if not tasks:
-		print("# master.py brief: hint: link the tasks with --task N[,N] so the agent is named after them (e.g. t60-t63-%s)" % job, file=sys.stderr)
+		print("# master.py brief: hint: link the tasks with --task N[,N] and name jobs after them, e.g. t60-t63-%s" % job, file=sys.stderr)
 		return job
-	missing = [n for n in dict.fromkeys(tasks) if not re.search(r"(?<![0-9a-z])t%d(?![0-9])" % n, job.lower())]
-	if missing:
-		job = "-".join("t%d" % n for n in missing) + "-" + job.lower()
-		print("# master.py brief: agent named after its tasks: " + job, file=sys.stderr)
+	if any(not re.search(r"(?<![0-9a-z])t%d(?![0-9])" % n, job.lower()) for n in dict.fromkeys(tasks)):
+		print("# master.py brief: hint: name jobs after their tasks, e.g. %s-%s" % ("-".join("t%d" % n for n in dict.fromkeys(tasks)), job), file=sys.stderr)
 	return job
 
 

@@ -39,13 +39,13 @@ class T(unittest.TestCase):
 		d = os.path.join(self.P, "session-master-kit", "briefs")
 		return sorted(os.listdir(d)) if os.path.isdir(d) else []
 
-	def test_brief_renames(self):
+	def test_brief_hint_no_rename(self):
 		for n in (60, 63):
 			self.run_k("t-add", "--title", "task %d" % n)
 		self.run_k("t-add", "--title", "x")
 		rc, out = self.run_k("brief", "Loop", "--task", "1,2")
-		self.assertIn("t1-t2-loop", out)
-		self.assertIn("t1-t2-loop.md", self.brief_files())
+		self.assertIn("name jobs after their tasks, e.g. t1-t2-Loop", out)
+		self.assertIn("Loop.md", self.brief_files())
 
 	def test_already_named_unchanged(self):
 		self.run_k("t-add", "--title", "a")
