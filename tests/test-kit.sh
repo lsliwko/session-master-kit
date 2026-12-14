@@ -171,6 +171,7 @@ if [ "${GITHUB_ACTIONS:-}" = true ]; then
 	sed -nE 's/^(FAIL|ERROR): (test_[[:alnum:]_]+) .*/::warning file=tests\/test-kit-1050.py::\1 \2/p' "$T/k1050.txt"
 fi
 python3 -I "$P/tests/test-dashboard-metrics.py"; ok $? "10.7.0 dashboard session timing and index reuse"
+python3 -I "$P/tests/test-kit-1090.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "T85 sub-agents named after task numbers (brief --task rename, hook hint; test-kit-1090.py)"
 python3 -I "$P/tests/test-kit-1080.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "T80 log-analysis improvements (compact help, t-show, inbox, brief --repo, watchdog, close --auto, drift, nudge TTL; test-kit-1080.py)"
 python3 -I "$P/tests/test-task-loop-check.py"; ok $? "Task loop check for pending work, stalled tasks, quota and ownership"
 python3 -I "$P/tests/test-kit-task-owner.py"; ok $? "T83 task owner: finished agent returns its in_progress task to idle"

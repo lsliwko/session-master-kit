@@ -2370,6 +2370,19 @@ def briefs_dir():
 	return TOOLING.get("briefs_dir") or KIT_REL + "/briefs"
 
 
+def name_job_after_tasks(job, tasks):
+	"""T85: sub-agents are named after the task numbers they serve: a job lacking a served task id gets them prefixed
+	(t60-t63-JOB; lowercase, no duplicates); without tasks the job stays and a hint is printed."""
+	if not tasks:
+		print("# master.py brief: hint: link the tasks with --task N[,N] so the agent is named after them (e.g. t60-t63-%s)" % job, file=sys.stderr)
+		return job
+	missing = [n for n in dict.fromkeys(tasks) if not re.search(r"(?<![0-9a-z])t%d(?![0-9])" % n, job.lower())]
+	if missing:
+		job = "-".join("t%d" % n for n in missing) + "-" + job.lower()
+		print("# master.py brief: agent named after its tasks: " + job, file=sys.stderr)
+	return job
+
+
 def brief(job, model="mid", board=None, owner=None, register=True, continues=None, tasks=None, provider=None, reason=None, repo=None):
 	# Resolve relative tiers in the target provider, independent of the master session's model.
 	provider = provider or session_provider() or P.env_provider_hint() or (read_lock() or {}).get("provider") or "claude"
@@ -2395,6 +2408,7 @@ def brief(job, model="mid", board=None, owner=None, register=True, continues=Non
 				sys.exit("Each top or deep sub-agent task must exist in the task ledger")
 			ledger_append([{"kind": "t", "event": "model_reason", "id": n, "agent": job, "provider": provider,
 			                "model": model, "tier": tier, "reason": reason} for n in tasks])
+	job = name_job_after_tasks(job, tasks)	# T85
 	tpl_path = os.path.join(REPO, TOOLING.get("template") or KIT_REL + "/templates/brief-template.md")
 	text = open(tpl_path).read()
 	m = re.search(r"(?s)```\n(.*?)\n```", text)
