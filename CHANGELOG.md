@@ -8,6 +8,14 @@ The kit began with Claude Code on macOS; 9.0.0 added Linux and Windows support, 
 - **PATCH** = fixes and docs only.
 Releases before 9.1.0 were first numbered v1–v9; they are listed here as 1.0.0–9.0.0.
 
+## 10.7.1
+
+- The dashboard now uses the same public repository URL for its title link and version check. This fixes the release validation failure caused by a duplicated repository path.
+- Edit pending tasks from their details panel without losing existing settings. Dashboard forms also warn before discarding unsaved edits.
+- Set model tiers and context limits per provider. Routine agent briefs default to the mid tier. Top and deep tiers require a task and justification. Activity labels remain available for reporting.
+- Install the packaged CLI and run `smk setup .` to prepare a project. The package includes the dashboard assets.
+- The optional task progress plugin provides `task-loop-check` for pending and stalled tasks. Pause or resume checks for the current master session without changing provider preferences.
+
 ## 10.7.0
 
 This backward-compatible release expands support to 11 coding-agent providers. Existing projects can upgrade without migrating their settings or session state.

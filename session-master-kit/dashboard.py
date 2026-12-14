@@ -1877,9 +1877,10 @@ _UPGRADE_TITLE = "Upgrade local Session Master Kit"
 def _fetch_kit_version():
 	"""Fetch only the fixed public version file. No redirects, account or project data."""
 	import http.client
+	from urllib.parse import urlsplit
 	conn = http.client.HTTPSConnection("raw.githubusercontent.com", timeout=2)
 	try:
-		conn.request("GET", "/lsliwko/session-master-kit/main/VERSION")
+		conn.request("GET", urlsplit(_view.REPOSITORY_URL).path + "/main/VERSION")
 		response = conn.getresponse()
 		if response.status == 200:
 			raw = response.read(65)

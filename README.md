@@ -4,7 +4,7 @@ Coordination for many **Claude Code**, **Gemini (Antigravity IDE/App/CLI & Gemin
 
 A successful claim makes the new session master. Earlier sessions finish their running work and report through the inbox. The kit tracks numbered tasks and questions. Token coverage depends on which transcripts and hook events the host supplies.
 
-**Version 10.7.0** supports 11 providers and adds dashboard controls, session timing and search metrics. See the [changelog](CHANGELOG.md), [installation guide](INSTRUCTIONS.md) and [plugin guide](PLUGINS.md).
+**Version 10.7.1** supports 11 providers and includes project setup, model tier settings and dashboard fixes. See the [changelog](CHANGELOG.md), [installation guide](INSTRUCTIONS.md) and [plugin guide](PLUGINS.md).
 
 ```mermaid
 flowchart LR

@@ -8,6 +8,7 @@ import os
 import time
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
+REPOSITORY_URL = "https://github.com/lsliwko/session-master-kit"
 
 
 def bind(master, progress, complexity_labels, max_instructions, read_settings):
@@ -887,6 +888,7 @@ def render_html(snap, auto_refresh=True, server_id=None):
 	)
 
 	return _asset("dashboard.html").format(
+		repository_url=e(REPOSITORY_URL),
 		css=_asset("dashboard.css"),
 		script=_asset("dashboard.js"),
 		project=e(snap['project']),

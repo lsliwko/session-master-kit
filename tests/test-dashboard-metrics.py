@@ -45,6 +45,25 @@ class DashboardFilters(unittest.TestCase):
         self.assertEqual(values["?"], {"all": [("test", 7)]})
         self.assertEqual(dashboard._activity_ranges([]), {"": {}})
 
+    def test_public_version_source(self):
+        snap = dict(project="Demo", generated_at="", kit_version="1.0.0", procs=[], by_activity=[],
+                    open_tasks=[], open_questions=[], by_provider={}, master=dict(name="", alive=False),
+                    general_settings={"providers_catalog": []},
+                    context=dict(provider="", model="", last_tokens=0, soft=1, hard=2),
+                    totals=dict(est_usd=0, cache_hit_pct=0, cache_read=0, total_in=0, fresh=0, rereads=0, transcripts=0))
+        url = dashboard._view.REPOSITORY_URL
+        self.assertIn('href="' + url + '"', dashboard.render_html(snap, auto_refresh=False))
+        with patch("http.client.HTTPSConnection") as connect:
+            conn = connect.return_value
+            response = conn.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b"1.2.3\n"
+            self.assertEqual(dashboard._fetch_kit_version(), "1.2.3")
+            connect.assert_called_once_with("raw.githubusercontent.com", timeout=2)
+            conn.request.assert_called_once_with("GET", "/" + url.split("/", 3)[3] + "/main/VERSION")
+            response.read.assert_called_once_with(65)
+            conn.close.assert_called_once()
+
     def test_upgrade(self):
         d = dashboard
         with patch.object(d.M, "kit_version", return_value="10.9.0"), patch.object(d.M, "t_load", return_value=("", [], [])) as tasks, \
