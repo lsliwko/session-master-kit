@@ -33,6 +33,28 @@ TEMPLATE = (CONFIG.get("tooling") or {}).get("template") or "session-master-kit/
 BLOCKED = ('Blocked: every agent brief must start with "Read {rules} first (whole) and write `Hard rules read: {rules}` at the top of '
            'your status file." (template: {template}). Add it and start the agent again.')
 
+def task_name_hint(inp):
+	"""T85: non-blocking hint when the Agent description lacks T<n> of the tasks the brief's registered agent serves (never raises)."""
+	try:
+		import re
+		m = re.search(r"([\w.\-]+)\.md", (inp.get("prompt") or "").split("agent-status/", 1)[1])
+		job = m.group(1)
+		state = P.env_state_dir() or os.path.normpath(os.path.join(PROJECT, os.path.expanduser(CONFIG.get("state_dir", ".claude/state"))))
+		with open(os.path.join(state, "procs.json")) as f:
+			tasks = []
+			for e in json.load(f):
+				if e.get("kind") == "agent" and job in (e.get("agent"), e.get("agent_id")) and e.get("tasks"):
+					tasks = list(e["tasks"])
+		desc = inp.get("description") or ""
+		miss = [n for n in tasks if not re.search(r"(?<![0-9])[Tt]%d(?![0-9])" % n, desc)]
+		if miss:
+			return "Name the sub-agent after its tasks: set the Agent description to e.g. \"%s plus a short summary\" (missing %s)." % (
+				" ".join("T%d" % n for n in tasks), " ".join("T%d" % n for n in miss))
+	except Exception:
+		pass
+	return ""
+
+
 try:
 	sys.stdin.reconfigure(encoding="utf-8")
 except Exception:
@@ -61,9 +83,14 @@ if RULES in (inp.get("prompt") or ""):
 		sys.exit(P.emit_pre_tool_result(proto, denied_reason=(
 			'Blocked: Agent model "%s" is the %s tier. Coding sub-agents use the mid tier (model "%s") unless the brief records a '
 			'justification (`master.py brief JOB --model %s --model-reason TEXT --task N`, MODEL line "(reason: ...)").' % (model, tier, mid, tier))))
+	hints = []
 	if not model and proto == "claude":
-		print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
-			"additionalContext": "No Agent `model` set: the sub-agent inherits the master's (top) model. Set model to the brief's MODEL line (mid tier) for coding tasks."}}))
+		hints.append("No Agent `model` set: the sub-agent inherits the master's (top) model. Set model to the brief's MODEL line (mid tier) for coding tasks.")
+	nh = task_name_hint(inp)
+	if nh and proto == "claude":
+		hints.append(nh)
+	if hints:
+		print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow", "additionalContext": " ".join(hints)}}))
 		sys.exit(0)
 	sys.exit(P.emit_pre_tool_result(proto))
 text = BLOCKED.format(rules=RULES, template=TEMPLATE)
