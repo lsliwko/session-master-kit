@@ -8,6 +8,18 @@ The kit began with Claude Code on macOS; 9.0.0 added Linux and Windows support, 
 - **PATCH** = fixes and docs only.
 Releases before 9.1.0 were first numbered v1–v9; they are listed here as 1.0.0–9.0.0.
 
+## 10.8.0
+- **Task loop (T60):** Stop/UserPromptSubmit hooks and an optional background loop push the master to start pending tasks and check tasks stalled for over 5 minutes. `task-loop start|stop|status`, autostart on claim/handover-start, `SESSION_MASTER_NO_TASK_LOOP=1` to disable; skipped for a non-master, a paused session or low provider quota. The Stop hook blocks at most once per stop.
+- **Lease locks (T63):** heartbeat leases with TTL, jittered backoff and guarded stale reclamation; live and unknown owners are preserved; the file-claim registry uses a lease (fixes a lost-write race). Documented in INSTRUCTIONS.md.
+- **Dashboard:** Shutdown button with confirmation (T78); agent time shows elapsed and active separately, idle gaps over 10 minutes excluded (T75); the Upgrade button works without `SSL_CERT_FILE` via a CA-bundle fallback and reports fetch errors (T81); Providers Settings lists built-in tier-map models labelled as unverified (T82); completed tasks show the sub-agent model and tier, with top/deep flagged (T84); auto-review sessions counted separately; quiet BrokenPipe logging.
+- **Security:** exact Origin match on all dashboard POST routes and Host validation on GET routes (DNS rebinding).
+- **Model tiers:** the Agent hook refuses top/deep sub-agent models without a brief reason and warns when no model is set (mid by default); kiro default-mid briefs no longer flagged premium; cross-provider premium scan limited to the target's own map.
+- **CLI:** unknown commands print one line with a suggestion instead of the full help; new `t-show N` / `q-show N`; slimmer `handover-start`; `inbox` hides the master's own posts and folds repeated dashboard notices (`inbox --full`); `brief --repo PATH`; `brief-check` flags only template placeholders; `post` defaults `--from`; status-file watchdog; `close-status --auto`; `t-add -- TEXT`; `installer.py --drift TARGET`; `search-mcp.py` included; nudges expire after 2 h; context-cap warning only for Claude.
+- **Task progress (T83):** a task left in progress by a finished agent returns to idle with a note.
+- **Naming (T85):** hard rule 19, name sub-agents and jobs after their task numbers; `brief --task` and the Agent hook print hints.
+- **Layout:** hook/settings examples moved from the repo root to `hooks-examples/`; the Claude Code ones are renamed `claude.settings.*` (T79). `master.py` split into `master_lock.py`, `master_state.py`, `master_hooks.py`, `master_tooling.py`, `master_plugins.py` with no behaviour change (T62).
+- **Fixes:** `_opt` no longer crashes when a flag is last; explicit `SESSION_MASTER_PROVIDER` wins over ancestor detection; test environment no longer leaks session ids.
+
 ## 10.7.1
 
 - The dashboard now uses the same public repository URL for its title link and version check. This fixes the release validation failure caused by a duplicated repository path.
