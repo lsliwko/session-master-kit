@@ -172,6 +172,7 @@ if [ "${GITHUB_ACTIONS:-}" = true ]; then
 fi
 python3 -I "$P/tests/test-dashboard-metrics.py"; ok $? "10.7.0 dashboard session timing and index reuse"
 python3 -I "$P/tests/test-task-loop-check.py"; ok $? "Task loop check for pending work, stalled tasks, quota and ownership"
+python3 -I "$P/tests/test-kit-task-owner.py"; ok $? "T83 task owner: finished agent returns its in_progress task to idle"
 python3 -I "$P/tests/test-provider-routing.py"; ok $? "Provider model tiers, routing, context limits and settings"
 grep -q "^## 10.5.0" "$P/CHANGELOG.md" && grep -q "dashboard.py" "$P/README.md" && grep -q "^## 10.5.0: token optimization" "$P/INSTRUCTIONS.md"; ok $? "CHANGELOG/INSTRUCTIONS/README document 10.5.0"
 grep -q "^## 10.4.0" "$P/CHANGELOG.md" && grep -q "providers.py" "$P/README.md" && grep -q "^## 10.4.0: multi-provider" "$P/INSTRUCTIONS.md"; ok $? "CHANGELOG/INSTRUCTIONS/README document 10.4.0 (multi-provider)"

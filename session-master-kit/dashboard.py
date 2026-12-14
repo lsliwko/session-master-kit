@@ -546,6 +546,14 @@ def _load_task_progress_db():
 	if TP is not None and os.path.exists(db_path):
 		conn = None
 		try:
+			try:	# T83: revert tasks still in_progress for a finished agent (best effort, own writable connection)
+				w = sqlite3.connect(db_path, timeout=2.0, isolation_level=None)
+				try:
+					TP.reconcile_owners(w, os.path.join(M.STATE, "procs.json"), M.REPO)
+				finally:
+					w.close()
+			except Exception:
+				pass
 			conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
 			cur = conn.execute("SELECT * FROM task_progress")
 			cols = [d[0] for d in cur.description]

@@ -1,0 +1,102 @@
+"""T83: a task started by an agent returns to idle when that agent finishes (task_progress plugin)."""
+import contextlib
+import importlib.util
+import io
+import json
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load():
+	spec = importlib.util.spec_from_file_location("tp_t83", ROOT / "examples/plugins/task_progress.py")
+	m = importlib.util.module_from_spec(spec)
+	spec.loader.exec_module(m)
+	return m
+
+
+tp = load()
+
+
+class Owner(unittest.TestCase):
+	def setUp(self):
+		t = tempfile.TemporaryDirectory()
+		self.addCleanup(t.cleanup)
+		self.root = Path(t.name)
+		(self.root / "docs").mkdir()
+		(self.root / "docs/open-tasks.md").write_text("## Open\n" + "".join(f"### T{i} | task\n- Status: open\n" for i in (1, 2, 3)) + "## Done\n")
+		self.conn = sqlite3.connect(self.root / "tp.db", isolation_level=None)
+		self.addCleanup(self.conn.close)
+		self.api = Mock(project_dir=str(self.root), state_dir=str(self.root), state_path=self.root.joinpath)
+		self.api.sqlite = Mock(return_value=self.conn)
+		tp.register(self.api)
+		self.h = {c.args[0]: c.args[1] for c in self.api.on.call_args_list}
+		self.cmd = {c.args[0]: c.args[1] for c in self.api.command.call_args_list}
+		self.procs = []
+
+	def write(self, procs):
+		(self.root / "procs.json").write_text(json.dumps(procs))
+
+	def agent(self, name, tasks, **kw):
+		return dict(kind="agent", agent=name, tasks=tasks, status="docs/agent-status/%s.md" % name, **kw)
+
+	def row(self, tid):
+		r = self.conn.execute("SELECT state, updated_by, note FROM task_progress WHERE task_id=?", (tid,)).fetchone()
+		return r
+
+	def test_agent_done_reverts(self):
+		self.write([self.agent("a1", [1])])
+		self.h["agent_add"]({"agent": "a1", "tasks": [1]})
+		self.assertEqual(self.row(1)[:2], ("in_progress", "a1"))
+		self.write([self.agent("a1", [1], done=True, ended="x")])
+		self.h["agent_done"]({"agent": "a1"})
+		st, by, note = self.row(1)
+		self.assertEqual(st, "idle")
+		self.assertIn("a1 finished", note)
+		self.assertIn("task still open", note)
+
+	def test_status_file_only_reconciled_lazily(self):
+		self.write([self.agent("a2", [2])])
+		self.h["agent_add"]({"agent": "a2", "tasks": [2]})
+		(self.root / "docs/agent-status").mkdir()
+		(self.root / "docs/agent-status/a2.md").write_text("x\nSTATUS: DONE\n")
+		with contextlib.redirect_stdout(io.StringIO()):
+			self.cmd["t-progress"]([])
+		st, by, note = self.row(2)
+		self.assertEqual(st, "idle")
+		self.assertIn("STATUS: DONE", note)
+
+	def test_other_running_agent_keeps_in_progress(self):
+		self.write([self.agent("a1", [1]), self.agent("b1", [1])])
+		self.h["agent_add"]({"agent": "a1", "tasks": [1]})
+		self.write([self.agent("a1", [1], done=True), self.agent("b1", [1])])
+		self.h["agent_done"]({"agent": "a1"})
+		self.assertEqual(self.row(1)[0], "in_progress")
+		self.write([self.agent("a1", [1], done=True), self.agent("b1", [1], done=True)])
+		self.h["agent_done"]({"agent": "b1"})
+		self.assertEqual(self.row(1)[0], "idle")
+
+	def test_done_task_stays_done(self):
+		self.write([self.agent("a1", [3])])
+		self.h["agent_add"]({"agent": "a1", "tasks": [3]})
+		self.h["t_done"]({"id": 3, "text": "ok"})
+		self.write([self.agent("a1", [3], done=True)])
+		self.h["agent_done"]({"agent": "a1"})
+		self.assertEqual(self.row(3)[0], "done")
+
+	def test_master_set_in_progress_untouched(self):
+		self.write([self.agent("a1", [1], done=True)])
+		self.h["t_status"]({"id": 1, "text": "doing: by master"})
+		self.assertEqual(self.row(1)[:2], ("in_progress", "master"))
+		self.h["agent_done"]({"agent": "a1"})
+		self.assertEqual(self.row(1)[0], "in_progress")
+
+
+if __name__ == "__main__":
+	unittest.main()
