@@ -322,6 +322,9 @@ def _render_task_cards(tasks_detail, fallback_open_tasks, e, closable=False, res
 				meta_parts.append(f"Rem {_fmt_dur(rem)}")
 			if eta_disp and eta_disp != "—":
 				meta_parts.append(f"ETA <b>{e(eta_disp)}</b>")
+		_ae, _aa = t.get("agent_elapsed_s"), t.get("agent_active_s")
+		if _ae:
+			meta_parts.append(f"Agent elapsed {_fmt_dur(_ae)}" + (f" · active {_fmt_dur(_aa)}" if _aa is not None else " · active n/a"))
 		if updated_by:
 			meta_parts.append(f"by {e(updated_by)}")
 
@@ -524,7 +527,9 @@ def _render_provider_model_availability(pc, e=html.escape):
 
 def render_html(snap, auto_refresh=True, server_id=None):
 	restart_button = (f'<button type="button" id="smk-restart" class="reset-btn" data-server="{html.escape(server_id)}" '
-	                  'title="Restart the dashboard server with the latest code on disk">Restart</button>') if server_id else ""
+	                  'title="Restart the dashboard server with the latest code on disk">Restart</button>'
+	                  f'<button type="button" id="smk-shutdown" class="reset-btn" data-server="{html.escape(server_id)}" '
+	                  'title="Stop the dashboard server">Shutdown</button>') if server_id else ""
 	e = html.escape
 	_fav_raw, fav_mime, fav_uri = _load_favicon()
 	ctx = snap["context"]

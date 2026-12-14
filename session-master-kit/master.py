@@ -2734,7 +2734,10 @@ def tooling_main(cmd, args):
 			category, batch = _opt(args, "--category"), _opt(args, "--batch")	# 10.2.0
 		except IndexError:
 			sys.exit(usage)
-		if not args or not title or args[0].startswith("-"):
+		sep = bool(args) and args[0] == "--"	# F6: text after a "--" separator may start with "-"
+		if sep:
+			del args[0]
+		if not args or not title or (args[0].startswith("-") and not sep):
 			sys.exit(usage)
 		t_add(" ".join(args), title, source, added, check_choice(category, _submod("ledger").T_CATEGORIES, "--category"), batch)
 	elif cmd == "t-list":
@@ -3968,6 +3971,8 @@ _SUBMOD_EXPORTS = {
 	'task_token_lines': 'ledger',
 	'task_token_rows': 'ledger',
 	'task_token_summary': 'ledger',
+	'merge_intervals': 'ledger',
+	'active_seconds': 'ledger',
 	'task_tokens_add': 'ledger',
 	'task_wait_seconds': 'ledger',
 	'tokens_note': 'ledger',

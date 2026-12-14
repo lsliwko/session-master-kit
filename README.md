@@ -104,6 +104,8 @@ An older install in `tools/session-master/` (or a forked copy): `python3 -I sess
 
 After editing the kit, choose **Restart** in the live dashboard. It checks that the edited code renders before replacing the server on the same port. Refreshing your browser alone keeps the old server running. Static HTML has no restart control.
 
+**Shutdown** (next to Restart) asks for confirmation, then stops the dashboard server (same-origin POST only). Task cards show **Agent elapsed** (wall clock, overlapping agents counted once) next to **active** time (gaps over 10 minutes without status-file milestones removed); active shows n/a when no milestones exist, and token counts are never estimated.
+
 The dashboard remembers window and panel scroll positions within the tab for each checkout. **Reset layout** clears those positions and restores the two chart ranges. Weekly, two-week and monthly views aggregate the last 7, 14 and 30 groups of 24 hourly buckets.
 
 Run `python3 -I session-master-kit/dashboard.py --port 8765` (or `master.py dashboard --port 8765`) for a zero-dependency local web UI (`http://127.0.0.1:8765/`, JSON at `/api/snapshot`). It supports configurable auto-refresh (**Off / 5s / 10s / 30s / 60s / 5m**, pausing automatically while a modal, menu, or drag is active), cookie-persisted **drag-and-drop panel reordering**, **per-panel settings (`⚙`)** with scrollable cards (`maxHeight`, `wide` 2-col span, row limits/sorts), a **Panels** visibility menu + per-panel **`×`** close buttons, and displays:

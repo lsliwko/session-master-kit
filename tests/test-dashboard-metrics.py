@@ -340,5 +340,119 @@ class Metrics(unittest.TestCase):
                 self.assertGreaterEqual(row["p95_command_ms"], 0)
 
 
+class AgentTimeAndShutdown(unittest.TestCase):
+    def test_active_vs_elapsed_union(self):
+        L = dashboard.M
+        iv = L.merge_intervals([[0, 5000], [4000, 9000], [20000, 20100]])
+        self.assertEqual(iv, [[0, 9000], [20000, 20100]])
+        # activity every 5 min up to 1000s, then silent until the end: the idle tail is not active
+        self.assertEqual(L.active_seconds([0, 9000], [300, 600, 900, 1000]), 1000)
+        self.assertIsNone(L.active_seconds([0, 9000], []))
+
+    def test_shutdown_endpoint(self):
+        import socket, threading, time, urllib.request, urllib.error
+        with socket.socket() as sk:
+            sk.bind(("127.0.0.1", 0))
+            port = sk.getsockname()[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, CLAUDE_RAG_DIR=tmp, CLAUDE_MASTER_DIR=tmp)
+            proc = subprocess.Popen([sys.executable, "-I", str(KIT / "dashboard.py"), "--port", str(port)], env=env,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=tmp)
+            try:
+                base = f"http://127.0.0.1:{port}"
+                for _ in range(100):
+                    try:
+                        sid = json.load(urllib.request.urlopen(base + "/api/server-id", timeout=5))["server_id"]
+                        break
+                    except Exception:
+                        time.sleep(0.2)
+                else:
+                    self.fail("dashboard did not start")
+                def post(origin):
+                    h = {"Content-Type": "application/json"}
+                    if origin:
+                        h["Origin"] = origin
+                    req = urllib.request.Request(base + "/api/shutdown", json.dumps({"server_id": sid}).encode(), h)
+                    try:
+                        return urllib.request.urlopen(req, timeout=10).status
+                    except urllib.error.HTTPError as err:
+                        return err.code
+                self.assertEqual(post("http://evil.example"), 403)
+                self.assertEqual(post(None), 403)
+                try:
+                    urllib.request.urlopen(base + "/api/shutdown", timeout=5)
+                except urllib.error.HTTPError:
+                    pass
+                self.assertIsNone(proc.poll())
+                self.assertEqual(post(base), 202)
+                self.assertEqual(proc.wait(timeout=15), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+
+    def test_origin_host_and_dash_description(self):
+        import socket, time, http.client, urllib.request
+        with socket.socket() as sk:
+            sk.bind(("127.0.0.1", 0))
+            port = sk.getsockname()[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, CLAUDE_RAG_DIR=tmp, CLAUDE_MASTER_DIR=tmp)
+            proc = subprocess.Popen([sys.executable, "-I", str(KIT / "dashboard.py"), "--port", str(port)], env=env,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=tmp)
+            try:
+                for _ in range(100):
+                    try:
+                        urllib.request.urlopen(f"http://127.0.0.1:{port}/api/server-id", timeout=5)
+                        break
+                    except Exception:
+                        time.sleep(0.2)
+                def req(method, path, headers, body=None):
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                    c.putrequest(method, path, skip_host=True)
+                    for k, v in headers.items():
+                        c.putheader(k, v)
+                    c.putheader("Content-Length", str(len(body or b"")))
+                    c.endheaders(body or None)
+                    return c.getresponse().status
+                good = {"Host": f"127.0.0.1:{port}"}
+                self.assertEqual(req("GET", "/api/server-id", good), 200)
+                self.assertEqual(req("GET", "/api/snapshot", {"Host": "evil.example"}), 403)  # F2
+                body = b'{"x": 1}'
+                for origin in ("http://localhost.evil.com", "http://127.0.0.1:1", "http://127.0.0.1.evil.com"):  # F1
+                    self.assertEqual(req("POST", "/api/t-close", dict(good, Origin=origin), body), 403)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=10)
+
+    def test_client_disconnect_is_one_line(self):
+        import io, contextlib
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            try:
+                raise BrokenPipeError(32, "Broken pipe")
+            except BrokenPipeError:
+                dashboard._handle_server_error(None, None, ("127.0.0.1", 1))
+        self.assertEqual(err.getvalue().count("\n"), 1)
+        self.assertNotIn("Traceback", err.getvalue())
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            try:
+                raise ValueError("boom")
+            except ValueError:
+                dashboard._handle_server_error(None, None, ("127.0.0.1", 1))
+        self.assertIn("Traceback", err.getvalue())
+
+    def test_t_add_dash_separator(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, CLAUDE_RAG_DIR=tmp, CLAUDE_MASTER_DIR=tmp, MASTER_LEDGER_FILE=os.path.join(tmp, "l.jsonl"),
+                       MASTER_TASKS_FILE=os.path.join(tmp, "t.md"), MASTER_QUESTIONS_FILE=os.path.join(tmp, "q.md"))
+            run = lambda *a: subprocess.run([sys.executable, "-I", str(KIT / "master.py"), "t-add", *a], env=env, cwd=tmp,
+                                            capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(run("--title", "x", "-fix it").returncode, 0)
+            r = run("--title", "x", "--", "-fix it")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("-fix it", open(os.path.join(tmp, "l.jsonl")).read())
+
+
 if __name__ == "__main__":
     unittest.main()

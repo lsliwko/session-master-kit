@@ -97,6 +97,22 @@
       }
     });
   }
+  const shutdown = document.getElementById('smk-shutdown');
+  if (shutdown) shutdown.addEventListener('click', async function() {
+    if (!window.confirm('Are you sure you want to shut down the dashboard server?')) return;
+    shutdown.disabled = true;
+    try {
+      const response = await fetch('/api/shutdown', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({server_id: shutdown.dataset.server})
+      });
+      if (!response.ok) throw new Error((await response.json()).error || 'Shutdown failed');
+      document.title = 'Dashboard stopped';
+    } catch (error) {
+      shutdown.disabled = false;
+      window.alert(error.message);
+    }
+  });
   if (restart) restart.addEventListener('click', async function() {
     restart.disabled = true;
     restart.textContent = 'Restarting…';
