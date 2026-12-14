@@ -193,7 +193,7 @@ python3 -I session-master-kit/master.py report --weekly --by task
 | `report [--days D] [--by SECTION] [--metric tokens\|time\|usd] [--top N] [--md]` (10.2.0) | anyone | what consumes tokens, time and spend; see "10.2.0" |
 | `version` / `stats [show\|record\|summary\|brief\|agent-tokens AGENT]` (9.1.0) | anyone | kit version / token statistics, see "9.1.0: fewer tokens" |
 | `hook` | settings.json | blocks non-masters from writing protected files and from master-only commands; fails open when no master is alive; 9.10.0: plus plugin `hook_check` decisions |
-| `prompt-hook` / `session-hook` / `post-hook` / `event-hook` (10.1.0) | settings.json | plugin hooks: UserPromptSubmit and SessionStart context from plugins, PostToolUse observers, SubagentStop/PreCompact/Notification/SessionEnd events (`settings.plugin-hooks.example.json`). All fail open, exit 0 |
+| `prompt-hook` / `session-hook` / `post-hook` / `event-hook` (10.1.0) | settings.json | plugin hooks: UserPromptSubmit and SessionStart context from plugins, PostToolUse observers, SubagentStop/PreCompact/Notification/SessionEnd events (`hooks-examples/claude.settings.plugin-hooks.example.json`). All fail open, exit 0 |
 | `plugins [--check]` (9.10.0) | anyone | loaded / failed / skipped / disabled plugins with versions and registrations; `--check` exits 1 on any problem. See "Plugins" |
 | `install PROJECT [--dry-run]` / `migrate [--from DIR] [--update-settings] [--dry-run]` (10.0.0) | user / master | install or upgrade the kit into `PROJECT/session-master-kit/` (run it from a kit checkout) / move an older install into the kit folder, forwarders at the old paths. See "10.0.0" |
 
@@ -333,7 +333,7 @@ The kit ships examples in `examples/plugins/` (not loaded until copied): `deploy
    `master.py plugins` (one line per plugin: `LOADED name version | commands, claim/status/brief/hook counts, events`, `FAILED`,
    `SKIPPED`, `DISABLED`, `WARNING`). `--check` imports the plugins and calls `register(api)`; it runs no plugin command or callback.
 4. Plugin commands appear at the end of `master.py --help`. Hook checks need the existing `master.py hook` PreToolUse entry from
-   `settings.hooks.example.json` (no new hook entry).
+   `hooks-examples/claude.settings.hooks.example.json` (no new hook entry).
 
 ### Migrating a forked master.py to plugins
 For a project whose `master.py` was edited locally (own commands, extra claim warnings, extra hook checks): diff the fork against the
@@ -415,7 +415,7 @@ MINOR, backward compatible: existing Claude Code state, hooks, transcripts, and 
 
 ## 10.1.0: plugin hooks, events, actions
 MINOR, backward compatible: nothing existing changes; projects without the new hook entries see no difference.
-- **Hook entries** (optional; copy from `settings.plugin-hooks.example.json`, Windows `.windows.`): UserPromptSubmit
+- **Hook entries** (optional; copy from `hooks-examples/claude.settings.plugin-hooks.example.json`, Windows `.windows.`): UserPromptSubmit
   `master.py prompt-hook` (plugin `on_prompt` texts -> `additionalContext`), SessionStart `master.py session-hook`
   (`on_session_start` texts), PostToolUse `master.py post-hook` (`on_post_tool`, observe only), SubagentStop/PreCompact/
   Notification/SessionEnd `master.py event-hook`. `stop-hook` fires the `stop` event. All fail open, exit 0. PLUGINS.md section 11.
@@ -477,7 +477,7 @@ MAJOR: the default install location changed (the hook paths in `.claude/settings
   delete them.
 - **Upgrade from 9.10.x.** 1. `python3 -I <kit>/session-master-kit/master.py install <project>`. 2. `python3 -I
   session-master-kit/master.py migrate --dry-run`, then without `--dry-run`. 3. `python3 -I session-master-kit/master.py plugins --check`.
-  4. Hook paths: `migrate --update-settings` or by hand from `settings.hooks.example.json`; then the paths in AGENTS.md / CLAUDE.md, the
+  4. Hook paths: `migrate --update-settings` or by hand from `hooks-examples/claude.settings.hooks.example.json`; then the paths in AGENTS.md / CLAUDE.md, the
   start skill and project scripts. 5. Delete the forwarders once nothing calls them. The plugin API is unchanged (`api.version` 9.10.0).
 
 ## 9.10.0: plugins
@@ -564,7 +564,7 @@ Upgrade from 9.9.x: copy `tools/session-master/` (both `VERSION` files); nothing
 - Upgrade from 10.1.x: `master.py install PROJECT` from the kit checkout. Nothing else is required.
 
 ## 9.8.0: feedback ledger, usage errors, context cap off
-- **Feedback ledger.** Copy `session-master-kit/feedback-ledger.py`; add the second Stop hook entry from `settings.hooks.example.json`
+- **Feedback ledger.** Copy `session-master-kit/feedback-ledger.py`; add the second Stop hook entry from `hooks-examples/claude.settings.hooks.example.json`
   (Windows: the `.windows.` file). Config key `feedback_ledger` in `session-master-kit/session-master.json`: `dir` (feedback JSON files, default
   `.claude/feedback`), `glob`, `target_field` / `saved_field` (dotted JSON paths), `actionable_fields` (lists or numbers, any > 0 = OPEN),
   `question_fields` (only these > 0 = QUESTION), `verify` (command template with `{target}`, `{file}`, `{files}`; exit 0 = pass, optional
@@ -614,7 +614,7 @@ Upgrade from 9.6.0: copy `master.py`, `todo-open.py`, `quotes-check.py`, `sessio
   when no code agent (status/brief names a `tooling.code_exts` file) is RUNNING and the build is stale.
 - Context cap: the hook is opt-in and does nothing until merged into `.claude/settings.json`; `claim` prints `CONTEXT CAP hook NOT
   installed` until a settings file names `context-cap-hook.py`. Dry run: `context-cap-hook.py --check TRANSCRIPT`.
-- Main-session context: `main-context-hook.py` (UserPromptSubmit, in `settings.hooks*.example.json`) checks the master's context on EVERY
+- Main-session context: `main-context-hook.py` (UserPromptSubmit, in `hooks-examples/claude.settings.hooks*.example.json`) checks the master's context on EVERY
   user message: >= `main_context.soft` (200000) "suggest a new session at the next break", >= `main_context.hard` (300000) "end every
   output with `TIME FOR NEW SESSION!` and hand over". Sub-agents skipped. Dry run: `main-context-hook.py --check TRANSCRIPT`.
 - Status files: `close-status JOB "reason"` appends a dated line + `STATUS: DONE`. `claim` (summary) and `status-all` (newest
@@ -623,8 +623,8 @@ Upgrade from 9.6.0: copy `master.py`, `todo-open.py`, `quotes-check.py`, `sessio
 
 ### Upgrade from 9.5.0
 Copy `tools/session-master/master.py`, `build-stale.py`, `context-cap-hook.py`, `main-context-hook.py` and both `VERSION` files. Optional
-keys above in `.claude/session-master.json` under `tooling`. Merge `settings.context-cap.example.json` if `claim` says the hook is missing,
-and the `UserPromptSubmit` entry of `settings.hooks.example.json` (Windows: `.windows.`) for the main-session check.
+keys above in `.claude/session-master.json` under `tooling`. Merge `hooks-examples/claude.settings.context-cap.example.json` if `claim` says the hook is missing,
+and the `UserPromptSubmit` entry of `hooks-examples/claude.settings.hooks.example.json` (Windows: `.windows.`) for the main-session check.
 
 ## 9.3.0: no invisible agents
 - `claim` prints one `UNREGISTERED: ...` line and `status-all` one line per status file in `tooling.status_dir` that changed in the last
@@ -688,7 +688,7 @@ Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers ar
   words that do not occur in the doc (retry with the identifier); one-line table rows come back whole. Embeddings or graph search did not
   look worth it for this data (the waste is whole-doc reads and long histories, not finding code); revisit if recall on paraphrased questions
   drops below ~80 % on a larger test.
-- **Context-cap hook (opt-in).** Merge `settings.context-cap.example.json` (Windows: the `.windows.` file) into `.claude/settings.json`. It runs
+- **Context-cap hook (opt-in).** Merge `hooks-examples/claude.settings.context-cap.example.json` (Windows: the `.windows.` file) into `.claude/settings.json`. It runs
   after every tool call; for a SUB-AGENT whose last request context (input + cache read + cache creation) is above the cap it adds a message:
   at the cap "finish the step, write the status file, `STATUS: DONE` or `STATUS: PARTIAL <left>`, report", at 1.5 x the cap "STOP NOW", each
   once per agent (state `context-cap.json`). Cap: `context_cap.tokens` in the config (default 150000), env `CONTEXT_CAP_TOKENS`;
@@ -718,14 +718,14 @@ Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers ar
   running a claude-code script. Fallback: `$CLAUDE_SESSION_PID` (a live PID) when a shell was started outside the session.
 - **`session-procs.py`** (same output and exit codes as the zsh script); `session-procs.sh` is a 2-line wrapper.
 - **`master.py platform-check`**: self-test of locks, process table, own process, cwd; exit 0 = OK. Run it first on a new machine.
-- **`settings.hooks.windows.example.json`**: `python` instead of `python3`.
+- **`hooks-examples/claude.settings.hooks.windows.example.json`**: `python` instead of `python3`.
 - Text files and stdin/stdout are UTF-8 on every OS. The guard file is opened `a+` (not `w`) so Windows byte-range locking never truncates it.
 - Queued `after-demo` commands run through `$MASTER_SHELL -c` if set, else `bash` (POSIX) / `cmd.exe` via `shell=True` (Windows).
 
 ### Upgrade from 8.0.0
 1. Replace `tools/session-master/` with the 9.0.0 folder (adds `session-procs.py`; `master.py` and the hook scripts are drop-in; state files and
    the config are unchanged and keep working). Delete nothing: `session-procs.sh` still works.
-2. Windows only: use `settings.hooks.windows.example.json` (or replace `python3` by `python` / `py -3` in your hook commands) and run
+2. Windows only: use `hooks-examples/claude.settings.hooks.windows.example.json` (or replace `python3` by `python` / `py -3` in your hook commands) and run
    `python -I tools/session-master/master.py platform-check`.
 3. Replace `session-procs.sh` with `session-procs.py` in the project's rules text. Registries written on another OS are not shared: a
    registered PID's start-time token differs per OS (ps text / Linux ticks / Windows epoch), so a copied `procs.json` shows its entries ended.
@@ -775,7 +775,7 @@ Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers ar
    disables every hook):
    `"PostToolUse": [{"matcher": "Agent", "hooks": [{"type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/tools/session-master/master.py\" agent-hook", "timeout": 10}]}]`
    and `"Stop": [{"hooks": [{"type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/tools/session-master/master.py\" stop-hook", "timeout": 5}]}]`
-   (full example `settings.hooks.example.json`). Sessions started before the change may not run the new hooks.
+   (full example `hooks-examples/claude.settings.hooks.example.json`). Sessions started before the change may not run the new hooks.
 3. Brief template: copy the new status-file lines (milestone log, `STATUS: DONE`) and the Edit-tool PITFALL from
    `templates/brief-template.md` into your project's template; then `master.py brief JOB` prints them.
 4. Optional config: `tooling.skip_dirs` (folders never looked into). Scripts that call `q-add` without `--title` must add one.
@@ -784,7 +784,7 @@ Aim: fewer tokens in complex multi-file projects that use sub-agents. Numbers ar
 ### Upgrade from 9.0.0
 Copy the new `tools/session-master/` (9.2.0 adds `code-search.py`; 9.1.0 adds `session-stats.py`, `doc-search.py`, `context-cap-hook.py`, `VERSION`), `VERSION`, `templates/brief-template.md`
 and the new example files. Nothing is required: state files, config and hooks stay valid. Opt in to the context cap by merging
-`settings.context-cap.example.json`. `STATUS: PARTIAL ...` is recognised as a final status.
+`hooks-examples/claude.settings.context-cap.example.json`. `STATUS: PARTIAL ...` is recognised as a final status.
 
 ## Session start (paste into the start skill / handover instructions)
 - `python3 -I session-master-kit/master.py claim <this session's name>` (name: ListAgents "This session is ..."), then `inbox`/`ack`,

@@ -2518,7 +2518,7 @@ def context_cap_line():
 		return
 	if not context_cap_installed():
 		print("CONTEXT CAP hook NOT installed (no context-cap-hook.py in .claude/settings*.json): sub-agents are never told to finish "
-		      "at the cap; merge settings.context-cap.example.json of the kit into .claude/settings.json")
+		      "at the cap; merge hooks-examples/claude.settings.context-cap.example.json of the kit into .claude/settings.json")
 
 
 def lessons_claim_lines():
