@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" role="img" aria-label="Session Master Kit: one master session, many coding agents, one shared plan" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f8fafc"/><stop offset="1" stop-color="#e0e7ff"/></linearGradient><linearGradient id="hub" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4f46e5"/><stop offset="1" stop-color="#0284c7"/></linearGradient></defs><rect x="1" y="1" width="1198" height="338" rx="20" fill="url(#bg)" stroke="#cbd5e1"/>
+<text x="56" y="128" font-size="54" font-weight="700" letter-spacing="-1" fill="#0f172a">Session Master Kit</text>
+<text x="58" y="178" font-size="23" fill="#475569">One master session. Many coding agents.</text>
+<text x="58" y="210" font-size="23" fill="#475569">One shared plan.</text>
+<rect x="58" y="246" width="72" height="32" rx="16" fill="#ffffff" stroke="#cbd5e1"/><text x="94" y="267" font-size="15" text-anchor="middle" fill="#475569">tasks</text>
+<rect x="140" y="246" width="78" height="32" rx="16" fill="#ffffff" stroke="#cbd5e1"/><text x="179" y="267" font-size="15" text-anchor="middle" fill="#475569">briefs</text>
+<rect x="228" y="246" width="74" height="32" rx="16" fill="#ffffff" stroke="#cbd5e1"/><text x="265" y="267" font-size="15" text-anchor="middle" fill="#475569">inbox</text>
+<rect x="312" y="246" width="82" height="32" rx="16" fill="#ffffff" stroke="#cbd5e1"/><text x="353" y="267" font-size="15" text-anchor="middle" fill="#475569">tokens</text>
+<rect x="404" y="246" width="112" height="32" rx="16" fill="#ffffff" stroke="#cbd5e1"/><text x="460" y="267" font-size="15" text-anchor="middle" fill="#475569">dashboard</text>
+<path d="M793 170 C 845 170 825 62 890 62" fill="none" stroke="#6366f1" stroke-width="2.5" stroke-dasharray="2 8" stroke-linecap="round"/>
+<rect x="890" y="34" width="254" height="56" rx="12" fill="#ffffff" stroke="#cbd5e1"/><circle cx="912" cy="55" r="5" fill="#22c55e"/>
+<text x="926" y="60" font-size="16" font-weight="600" fill="#0f172a">checkout-api</text><text x="1126" y="60" font-size="14" text-anchor="end" fill="#475569">65%</text>
+<rect x="908" y="72" width="218" height="5" rx="2.5" fill="#cbd5e1"/><rect x="908" y="72" width="142" height="5" rx="2.5" fill="#22c55e"/>
+<path d="M793 170 C 845 170 825 132 890 132" fill="none" stroke="#6366f1" stroke-width="2.5" stroke-dasharray="2 8" stroke-linecap="round"/>
+<rect x="890" y="104" width="254" height="56" rx="12" fill="#ffffff" stroke="#cbd5e1"/><circle cx="912" cy="125" r="5" fill="#0ea5e9"/>
+<text x="926" y="130" font-size="16" font-weight="600" fill="#0f172a">search-index</text><text x="1126" y="130" font-size="14" text-anchor="end" fill="#475569">40%</text>
+<rect x="908" y="142" width="218" height="5" rx="2.5" fill="#cbd5e1"/><rect x="908" y="142" width="87" height="5" rx="2.5" fill="#0ea5e9"/>
+<path d="M793 170 C 845 170 825 202 890 202" fill="none" stroke="#6366f1" stroke-width="2.5" stroke-dasharray="2 8" stroke-linecap="round"/>
+<rect x="890" y="174" width="254" height="56" rx="12" fill="#ffffff" stroke="#cbd5e1"/><circle cx="912" cy="195" r="5" fill="#a855f7"/>
+<text x="926" y="200" font-size="16" font-weight="600" fill="#0f172a">review</text><text x="1126" y="200" font-size="14" text-anchor="end" fill="#475569">90%</text>
+<rect x="908" y="212" width="218" height="5" rx="2.5" fill="#cbd5e1"/><rect x="908" y="212" width="196" height="5" rx="2.5" fill="#a855f7"/>
+<path d="M793 170 C 845 170 825 272 890 272" fill="none" stroke="#6366f1" stroke-width="2.5" stroke-dasharray="2 8" stroke-linecap="round"/>
+<rect x="890" y="244" width="254" height="56" rx="12" fill="#ffffff" stroke="#cbd5e1"/><circle cx="912" cy="265" r="5" fill="#f59e0b"/>
+<text x="926" y="270" font-size="16" font-weight="600" fill="#0f172a">docs-sweep</text><text x="1126" y="270" font-size="14" text-anchor="end" fill="#475569">20%</text>
+<rect x="908" y="282" width="218" height="5" rx="2.5" fill="#cbd5e1"/><rect x="908" y="282" width="44" height="5" rx="2.5" fill="#f59e0b"/>
+<circle cx="735" cy="170" r="72" fill="url(#hub)" opacity=".18"/><circle cx="735" cy="170" r="56" fill="url(#hub)"/>
+<text x="735" y="177" font-size="20" font-weight="700" text-anchor="middle" fill="#fff">Master</text></svg>

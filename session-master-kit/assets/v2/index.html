@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Session Master Kit dashboard</title>
+<link rel="icon" href="/favicon.png">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/core@1.8.3/dist/css/tabler.min.css" integrity="sha384-SJ/B8zhuPJlnusQibN0MgL+TjX3aAjoavsMpJ9E0fVuhL5I40klFEItO3S+qUHU3" crossorigin="anonymous">
+<link rel="stylesheet" href="/v2/assets/app.css">
+<script>document.documentElement.dataset.bsTheme = localStorage.getItem('smk-v2-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');</script>
+</head>
+<body x-data="dash">
+<div id="cdn-notice" class="alert alert-danger m-3" role="alert" hidden></div>
+<div class="page" x-cloak x-show="meta">
+<header class="navbar navbar-expand-md d-print-none">
+  <div class="container-fluid gap-2 flex-wrap">
+    <a class="navbar-brand" :href="meta.repository_url" target="_blank" rel="noopener" x-text="'Session Master Kit — ' + meta.project"></a>
+    <span class="badge bg-secondary-lt" x-text="'kit ' + meta.kit_version + (generatedAt ? ' · ' + generatedAt : '')"></span>
+    <span class="badge bg-danger-lt" x-show="!online">server not reachable</span>
+    <div class="ms-auto d-flex gap-2 align-items-center flex-wrap">
+      <button class="btn btn-sm btn-success" x-show="kitUpdate && kitUpdate.available" @click="upgrade()" :disabled="busy || (kitUpdate && kitUpdate.task_id)"
+              x-text="kitUpdate && kitUpdate.task_id ? 'Upgrade queued · T' + kitUpdate.task_id : 'Upgrade to ' + (kitUpdate ? kitUpdate.latest : '')"></button>
+      <select class="form-select form-select-sm w-auto" aria-label="Refresh interval" x-model.number="layout.refresh" @change="saveLayout()">
+        <option value="0">Refresh off</option><option value="5">5 s</option><option value="10">10 s</option>
+        <option value="30">30 s</option><option value="60">60 s</option><option value="300">5 min</option>
+      </select>
+      <div class="dropdown">
+        <button class="btn btn-sm dropdown-toggle" data-bs-toggle="dropdown" data-bs-auto-close="outside">Panels</button>
+        <div class="dropdown-menu dropdown-menu-end">
+          <template x-for="p in PANELS" :key="p.id">
+            <label class="dropdown-item"><input type="checkbox" class="form-check-input me-2" :checked="!isHidden(p.id)" @change="toggleHidden(p.id)"><span x-text="p.title"></span></label>
+          </template>
+          <div class="dropdown-divider"></div>
+          <button class="dropdown-item" @click="resetLayout()">Reset layout</button>
+        </div>
+      </div>
+      <button class="btn btn-sm" @click="toggleTheme()" :title="'Switch to ' + (theme === 'dark' ? 'light' : 'dark') + ' theme'" x-text="theme === 'dark' ? 'Light' : 'Dark'"></button>
+      <button class="btn btn-sm" @click="refresh()">Refresh</button>
+      <button class="btn btn-sm" @click="restart()" :disabled="busy">Restart</button>
+      <button class="btn btn-sm btn-outline-danger" @click="shutdown()" :disabled="busy">Shutdown</button>
+    </div>
+  </div>
+</header>
+
+<div class="page-body"><div class="container-fluid">
+<div class="alert alert-info" x-show="online && !generatedAt">Loading data. The first load after a start reads every session transcript and can take up to a minute.</div>
+<div class="panel-grid" id="grid">
+
+<!-- Every card: drag by its header, options under the gear, body scrolls within the fixed height. -->
+
+<div data-panel="context" :class="panelClass(PANELS[0])" x-show="!isHidden('context')">
+  <div class="card"><div class="card-header"><h3 class="card-title">Context window</h3>
+    <div class="card-actions"><button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'context' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+  <div class="card-body panel-body">
+    <template x-if="d('context')"><div x-data="{ c: () => d('context').context, m: () => d('context').master }">
+      <div class="d-flex align-items-baseline gap-2"><div class="h1 m-0" x-text="fmtK(c().last_tokens)"></div>
+        <div class="text-secondary" x-text="'of ' + fmtK(c().hard) + ' (soft ' + fmtK(c().soft) + ') · ' + (c().model || '')"></div></div>
+      <div class="progress progress-sm my-2"><div class="progress-bar" :style="'width:' + Math.min(100, 100 * (c().last_tokens || 0) / (c().hard || 1)) + '%'"
+        :class="c().last_tokens >= c().hard ? 'bg-danger' : c().last_tokens >= c().soft ? 'bg-warning' : 'bg-success'"></div></div>
+      <div class="small text-secondary" x-text="'Started ' + (c().start || '—') + ' · span ' + fmtDur(c().duration_s) + ' · active ' + fmtDur(c().active_s) + (c().tuned ? ' · tuned limits' : '')"></div>
+      <div class="small" x-text="'Master ' + (m().name || '(none)') + ' · ' + (m().state || '') + ' · fence ' + (m().fence_token ?? '—') + ' · inbox unread ' + (m().inbox_unread || 0)"></div>
+      <div class="mt-2" x-show="opt('context','showSubagents',true) && (c().subagents || []).length">
+        <div class="kpi-label" x-text="'Sub-agents (' + (c().subagents || []).length + ')'"></div>
+        <div class="list-group list-group-flush">
+        <template x-for="a in limited(c().subagents, 'context', 'subagentsLimit', 5)" :key="a.name"><div class="list-group-item px-0 cursor-pointer" @click="openAgent(a)" title="Show recent output">
+          <div class="d-flex gap-2 align-items-baseline flex-wrap"><b x-text="a.name"></b><span class="small text-secondary" x-text="agentMeta(a)"></span>
+            <span class="badge ms-auto" :class="'bg-' + (a.state === 'RUNNING' ? 'blue' : 'secondary') + '-lt'" x-text="cap(a.state)"></span></div>
+          <div class="progress progress-sm my-1" :title="fmtK(a.last_tokens) + ' / ' + fmtK(a.cap)"><div class="progress-bar" :class="a.last_tokens >= a.cap ? 'bg-danger' : a.last_tokens >= a.soft ? 'bg-warning' : 'bg-success'" :style="'width:' + (a.pct || 0) + '%'"></div></div>
+          <div class="small text-secondary" x-text="'Started ' + (a.start || '—') + ' · span ' + fmtDur(a.duration_s) + ' · active ' + activeText(a)"></div>
+          <div class="small text-secondary" x-text="contextText(a) + (a.tokens_total ? ' · ' + tokensText(a) : '')"></div>
+          <div class="small text-secondary" x-show="(a.tasks || []).length">Tasks: <template x-for="(t, i) in (a.tasks || [])" :key="t.id"><span><span x-show="i">, </span><a href="#" @click.prevent.stop="openTask(t.id)" x-text="'T' + t.id + (t.title ? ' ' + t.title : '')"></a></span></template></div>
+          <div class="small text-secondary text-break" :title="a.work_dir" x-text="'Work folder: ' + (a.work_dir ? a.work_dir + (a.work_dir_size ? ' (' + a.work_dir_size + ')' : '') : '—')"></div>
+        </div></template></div></div>
+      <div class="small text-secondary px-2 py-1" x-show="limitText(c().subagents, 'context', 'sub-agents', 'subagentsLimit', 5)"><span x-text="limitText(c().subagents, 'context', 'sub-agents', 'subagentsLimit', 5)"></span> · <a href="#" @click.prevent="openModal('panel', { pid: 'context' })">⚙ settings</a></div>
+    </div></template>
+  </div></div>
+</div>
+
+<div data-panel="efficiency" :class="panelClass(PANELS[1])" x-show="!isHidden('efficiency')">
+  <div class="card"><div class="card-header"><h3 class="card-title">Efficiency</h3>
+    <div class="card-actions"><button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'efficiency' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+  <div class="card-body panel-body">
+    <template x-if="d('efficiency')"><div x-data="{ t: () => d('efficiency').totals, w: () => d('efficiency').usage_windows }">
+      <div class="row g-2">
+        <div class="col-6 col-md-3"><div class="kpi-label">Est. cost</div><div class="h2 m-0" x-text="fmtUsd(t().est_usd)"></div></div>
+        <div class="col-6 col-md-3"><div class="kpi-label">Cache hit</div><div class="h2 m-0" x-text="(t().cache_hit_pct || 0) + '%'"></div></div>
+        <div class="col-6 col-md-3" x-show="opt('efficiency','showDetails',true)"><div class="kpi-label">Fresh tokens</div><div class="h2 m-0" x-text="fmtK(t().fresh)"></div></div>
+        <div class="col-6 col-md-3" x-show="opt('efficiency','showDetails',true)"><div class="kpi-label">Rereads</div><div class="h2 m-0" x-text="t().rereads || 0"></div></div>
+      </div>
+      <div class="progress progress-sm mt-2" title="Cache hit share"><div class="progress-bar bg-teal" :style="'width:' + (t().cache_hit_pct || 0) + '%'"></div></div>
+      <div class="small text-secondary mt-2" x-text="(t().transcripts || 0) + ' transcripts · ' + fmtK(t().total_in) + ' input incl. cache'"></div>
+      <div class="small text-secondary" x-show="opt('efficiency','showColdCache',true)" x-text="'Cold-cache spikes ' + (t().cold_cache_spikes || 0) + ' (' + fmtK(t().cold_cache_tokens) + ')'"></div>
+      <table class="table table-sm mt-2 mb-0"><thead><tr><th>Window</th><th>Fresh</th><th>All input</th><th>Cost</th><th>Sessions</th></tr></thead>
+        <tbody><template x-for="k in ['daily','weekly']" :key="k"><tr x-show="w()[k]"><td x-text="cap(k)"></td><td x-text="fmtK((w()[k]||{}).fresh)"></td>
+          <td x-text="fmtK((w()[k]||{}).total_in)"></td><td x-text="fmtUsd((w()[k]||{}).est_usd)"></td><td x-text="(w()[k]||{}).sessions"></td></tr></template></tbody></table>
+    </div></template>
+    <template x-if="opt('efficiency','showSavings',true) && extra('savings')"><div class="mt-3" x-data="{ s: () => (extra('savings') || {}).savings || {} }">
+      <h4 class="mb-2">Guard savings</h4>
+      <div class="row g-2">
+        <div class="col-6"><div class="kpi-label">Verified saved</div><div class="h3 m-0" x-text="fmtK(s().tokens_saved) + ' · ' + fmtUsd(s().usd_saved)"></div></div>
+        <div class="col-6"><div class="kpi-label">Potential</div><div class="h3 m-0" x-text="fmtK(s().potential_tokens) + ' · ' + fmtUsd(s().potential_usd)"></div></div>
+      </div>
+      <div class="small text-secondary mt-1" x-text="'Events: ' + (s().reread || 0) + ' reread, ' + (s().tip || 0) + ' tip, ' + (s().context || 0) + ' context; ' + (s().priced || 0) + ' priced, ' + (s().estimated || 0) + ' estimated'"></div>
+      <p class="small text-secondary mt-1 mb-0" x-show="(extra('savings') || {}).note" x-text="(extra('savings') || {}).note"></p>
+    </div></template>
+  </div></div>
+</div>
+
+<div data-panel="providers" :class="panelClass(PANELS[2])" x-show="!isHidden('providers')">
+  <div class="card"><div class="card-header"><h3 class="card-title">Providers</h3>
+    <div class="card-actions d-flex gap-2 align-items-center">
+      <label class="form-check form-switch m-0"><input class="form-check-input" type="checkbox" :checked="opt('providers','showAll',false)" @change="setOpt('providers','showAll',$event.target.checked)"><span class="form-check-label">All</span></label>
+      <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'providers' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+  <div class="card-body panel-body">
+    <template x-if="d('providers')"><div x-data="{ s: () => d('providers').settings }">
+      <div class="list-group list-group-flush">
+        <template x-for="pc in providerRows()" :key="pc.id"><div class="list-group-item px-0">
+          <div class="d-flex align-items-center gap-2 flex-wrap">
+            <label class="form-check form-switch m-0"><input class="form-check-input" type="checkbox" :checked="pc.enabled" :disabled="busy" @change="toggleProvider(pc, $event.target.checked)"><span class="form-check-label fw-bold" x-text="pc.label"></span></label>
+            <span class="badge bg-purple-lt" x-show="pc.is_master">Master</span>
+            <span class="badge" :class="pc.detected ? 'bg-green-lt' : 'bg-secondary-lt'" x-text="pc.detected ? 'Available' : 'Not Detected'"></span>
+            <span class="badge" :class="'bg-' + pc.quota_view.color + '-lt'" :title="(pc.quota||{}).detail || 'No quota signal'" x-text="pc.quota_view.label"></span>
+            <span class="badge bg-azure-lt" x-show="pc.complexity" x-text="'Complexity ' + cap(pc.complexity)"></span>
+            <div class="ms-auto btn-list">
+              <button class="btn btn-sm" @click="openTiers(pc)">Model tiers</button>
+              <button class="btn btn-sm" @click="openRules(pc)">Rules</button>
+              <button class="btn btn-sm" @click="openQuota(pc)">Set quota</button>
+            </div>
+          </div>
+          <template x-if="pc.quota_view.known"><div class="d-flex align-items-center gap-2 my-1">
+            <div class="progress progress-sm flex-fill" :title="'Quota used: ' + pc.quota_view.used_pct + '%'"><div class="progress-bar" :class="'bg-' + pc.quota_view.color" :style="'width:' + pc.quota_view.used_pct + '%'"></div></div>
+            <span class="small text-nowrap" x-text="Math.round(pc.quota_view.used_pct) + '% used'"></span>
+          </div></template>
+          <div class="small text-secondary" x-text="pc.quota_view.details.join(' · ')"></div>
+          <div class="small"><span class="text-secondary">Models: </span><template x-for="m in pc.models" :key="m"><span class="badge bg-secondary-lt me-1" x-text="m"></span></template><span class="text-secondary" x-text="pc.models_note"></span></div>
+          <div class="small text-secondary" x-show="(pc.quality_summary||{}).count" x-text="'Quality: avg ' + (pc.quality_summary||{}).avg_quality + ' over ' + (pc.quality_summary||{}).count + ' tasks'"></div>
+        </div></template>
+      </div>
+      <div class="row g-2 mt-2 align-items-end">
+        <div class="col-auto"><label class="form-label">Warn below %</label><input type="number" min="0" max="100" class="form-control form-control-sm" :value="s().quota_thresholds.warn_below_pct" @change="settings({ quota_thresholds: Object.assign({}, s().quota_thresholds, { warn_below_pct: Number($event.target.value) }) })"></div>
+        <div class="col-auto"><label class="form-label">Skip below %</label><input type="number" min="0" max="100" class="form-control form-control-sm" :value="s().quota_thresholds.block_below_pct" @change="settings({ quota_thresholds: Object.assign({}, s().quota_thresholds, { block_below_pct: Number($event.target.value) }) })"></div>
+        <div class="col-auto"><label class="form-check"><input type="checkbox" class="form-check-input" :checked="s().quota_thresholds.skip_exhausted" @change="settings({ quota_thresholds: Object.assign({}, s().quota_thresholds, { skip_exhausted: $event.target.checked }) })"><span class="form-check-label">Auto-skip exhausted</span></label></div>
+        <div class="col-auto ms-auto btn-list">
+          <button class="btn btn-sm" @click="settings({ apply_default_rules: true }, 'Default rules loaded')">Load default rules</button>
+          <button class="btn btn-sm" @click="settings({ follow_master_only: true }, 'Master provider only')">Default (master only)</button>
+        </div>
+      </div>
+      <div class="mt-2" x-data="{ text: null }" :data-dirty="text === null ? null : '1'">
+        <label class="form-label">Delegation instructions</label>
+        <textarea class="form-control" rows="2" maxlength="2000" :value="text ?? s().delegation_instructions" @input="text = $event.target.value"
+                  @keydown.ctrl.enter="settings({ delegation_instructions: (text ?? '').trim() }).then(() => text = null)"
+                  @keydown.meta.enter="settings({ delegation_instructions: (text ?? '').trim() }).then(() => text = null)"></textarea>
+        <button class="btn btn-sm btn-primary mt-1" :disabled="text === null || busy" @click="settings({ delegation_instructions: text.trim() }).then(() => text = null)">Save instructions</button>
+      </div>
+      <div class="alert mt-2 mb-2" :class="(s().quota_warnings||[]).length ? 'alert-warning' : 'alert-info'"
+           x-text="(s().cross_provider_allowed ? 'Multi-provider: the master can use models from ' + (s().enabled_providers||[]).join(', ') : 'Master provider only (default): ' + (s().master_provider || 'master')) + '. ' + (s().quota_warnings||[]).join(' ')"></div>
+      <table class="table table-sm mb-0" x-show="opt('providers','showUsage',true)"><thead><tr><th>Provider</th><th>Sessions</th><th>Fresh</th><th>All input</th><th>Cost</th></tr></thead>
+        <tbody><template x-for="u in sorted(usageRows(), 'providers')" :key="u.id"><tr>
+          <td x-text="u.label"></td><td x-text="u.sessions"></td><td x-text="fmtK(u.fresh)"></td><td x-text="fmtK(u.total_in)"></td><td x-text="fmtUsd(u.est_usd)"></td></tr></template></tbody></table>
+    </div></template>
+  </div></div>
+</div>
+
+<template x-for="p in PANELS.filter(x => x.chart)" :key="p.id">
+<div :data-panel="p.id" :class="panelClass(p)" x-show="!isHidden(p.id)">
+  <div class="card"><div class="card-header"><h3 class="card-title" x-text="p.title"></h3>
+    <div class="card-actions d-flex gap-2 align-items-center">
+      <select class="form-select form-select-sm w-auto" aria-label="Range" :value="opt(p.id,'range',p.range)" @change="setOpt(p.id,'range',$event.target.value)">
+        <template x-for="r in meta.usage_ranges" :key="r.id"><option :value="r.id" x-text="r.label" :selected="r.id === opt(p.id,'range',p.range)"></option></template></select>
+      <select class="form-select form-select-sm w-auto" aria-label="Provider" @change="setOpt(p.id,'provider',$event.target.value)">
+        <template x-for="id in (d(p.id) ? d(p.id).providers : ['all'])" :key="id"><option :value="id" :selected="id === opt(p.id,'provider','all')"
+          x-text="id === 'all' ? 'All providers' : ((meta.providers.find(x => x.id === id) || {}).label || id)"></option></template></select>
+      <div class="btn-group btn-group-sm" role="group">
+        <button class="btn" :class="opt(p.id,'mode','fresh') === 'fresh' && 'active'" @click="setOpt(p.id,'mode','fresh')">Fresh</button>
+        <button class="btn" :class="opt(p.id,'mode','fresh') === 'all' && 'active'" @click="setOpt(p.id,'mode','all')">All</button></div>
+      <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: p.id })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+  <div class="card-body panel-body">
+    <div class="small text-secondary" x-show="d(p.id)" x-text="d(p.id) && ('Input ' + fmtK(d(p.id).totals.input) + ' · cache creation ' + fmtK(d(p.id).totals.cache_creation) + ' · output ' + fmtK(d(p.id).totals.output) + ' · cache read ' + fmtK(d(p.id).totals.cache_read) + ' · ' + d(p.id).totals.requests + ' requests · ' + d(p.id).bucket + ' buckets')"></div>
+    <div :id="'chart-' + p.id" class="chart"></div>
+    <div :id="'heat-' + p.id" class="chart-heat"></div>
+  </div></div>
+</div>
+</template>
+
+<div data-panel="task-groups" :class="panelClass(PANELS[5])" x-show="!isHidden('task-groups')">
+  <div class="card"><div class="card-header"><h3 class="card-title">Tokens by task group</h3>
+    <div class="card-actions"><button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'task-groups' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+  <div class="card-body panel-body p-0">
+    <table class="table table-sm table-striped card-table mb-0"><thead class="sticky-top"><tr><th>Group</th><th>Open</th><th>Done</th><th>24 h</th><th>7 d</th><th>24 h $</th><th>7 d $</th></tr></thead>
+      <tbody><template x-for="r in limited(sorted(d('task-groups') ? d('task-groups').rows : [], 'task-groups'), 'task-groups')" :key="r.group"><tr>
+        <td x-text="r.group"></td><td x-text="r.open"></td><td x-text="r.done"></td><td x-text="fmtK(r.daily_tokens)"></td><td x-text="fmtK(r.weekly_tokens)"></td><td x-text="fmtUsd(r.daily_usd)"></td><td x-text="fmtUsd(r.weekly_usd)"></td></tr></template></tbody></table>
+    <div class="small text-secondary px-3 py-2" x-show="limitText((d('task-groups') ? d('task-groups').rows : []), 'task-groups', 'groups')"><span x-text="limitText((d('task-groups') ? d('task-groups').rows : []), 'task-groups', 'groups')"></span> · <a href="#" @click.prevent="openModal('panel', { pid: 'task-groups' })">⚙ settings</a></div>
+  </div></div>
+</div>
+
+<div data-panel="agents" :class="panelClass(PANELS[6])" x-show="!isHidden('agents')">
+  <div class="card"><div class="card-header"><h3 class="card-title">Tokens by agent</h3>
+    <div class="card-actions"><button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'agents' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+  <div class="card-body panel-body p-0">
+    <table class="table table-sm table-striped card-table mb-0"><thead class="sticky-top"><tr><th>Agent</th><th>Model</th><th>24 h</th><th>7 d</th><th>Runs 24 h / 7 d</th></tr></thead>
+      <tbody><template x-for="(r, i) in limited(sorted(d('agents') ? d('agents').rows : [], 'agents'), 'agents')" :key="i"><tr>
+        <td x-text="r.agent"></td><td x-text="r.model"></td><td x-text="fmtK(r.daily_tokens)"></td><td x-text="fmtK(r.weekly_tokens)"></td><td x-text="r.daily_runs + ' / ' + r.weekly_runs"></td></tr></template></tbody></table>
+    <div class="small text-secondary px-3 py-2" x-show="limitText((d('agents') ? d('agents').rows : []), 'agents', 'agents')"><span x-text="limitText((d('agents') ? d('agents').rows : []), 'agents', 'agents')"></span> · <a href="#" @click.prevent="openModal('panel', { pid: 'agents' })">⚙ settings</a></div>
+    <div class="small text-secondary px-3 py-2" x-show="d('agents')" x-text="d('agents') && ('All agents: ' + fmtK(total(d('agents').rows, 'daily_tokens')) + ' in 24 h, ' + fmtK(total(d('agents').rows, 'weekly_tokens')) + ' in 7 d')"></div>
+  </div></div>
+</div>
+
+<div data-panel="activities" :class="panelClass(PANELS[7])" x-show="!isHidden('activities')">
+  <div class="card"><div class="card-header"><h3 class="card-title">Activities</h3>
+    <div class="card-actions d-flex gap-2">
+      <select class="form-select form-select-sm w-auto" aria-label="Model" @change="setOpt('activities','model',$event.target.value)">
+        <template x-for="m in (d('activities') ? d('activities').models : ['all'])" :key="m"><option :value="m" :selected="m === opt('activities','model','all')" x-text="m === 'all' ? 'All models' : m"></option></template></select>
+      <select class="form-select form-select-sm w-auto" aria-label="Range" @change="setOpt('activities','range',$event.target.value)">
+        <template x-for="r in ['24h','7d','30d','all']" :key="r"><option :value="r" :selected="r === opt('activities','range','all')" x-text="r === 'all' ? 'All time' : ((meta.usage_ranges.find(x => x.id === r) || {}).label || r)"></option></template></select>
+      <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'activities' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+  <div class="card-body panel-body">
+    <template x-if="d('activities')"><div x-data="{ rows: () => ((d('activities').data[opt('activities','model','all')] || {})[opt('activities','range','all')] || []) }">
+      <template x-for="r in limited(rows(), 'activities')" :key="r.name"><div class="mb-2">
+        <div class="d-flex small"><span x-text="r.name"></span><span class="ms-auto text-secondary" x-text="fmtK(r.weight)"></span></div>
+        <div class="progress progress-sm"><div class="progress-bar bg-indigo" :style="'width:' + (100 * r.weight / Math.max(1, ...rows().map(x => x.weight))) + '%'"></div></div>
+      </div></template>
+      <div class="text-secondary small" x-show="!rows().length">No activity in this range.</div>
+      <div class="small text-secondary px-2 py-1" x-show="limitText(rows(), 'activities', 'activities')"><span x-text="limitText(rows(), 'activities', 'activities')"></span> · <a href="#" @click.prevent="openModal('panel', { pid: 'activities' })">⚙ settings</a></div>
+    </div></template>
+  </div></div>
+</div>
+
+<div data-panel="tasks" :class="panelClass(PANELS[8])" x-show="!isHidden('tasks')">
+  <div class="card"><div class="card-header"><h3 class="card-title" x-text="countTitle('Open tasks', tasksShown().length, d('tasks') ? d('tasks').open.length : 0)"></h3>
+    <div class="card-actions d-flex gap-2 align-items-center">
+      <select class="form-select form-select-sm w-auto" aria-label="Project" @change="setOpt('tasks','project',$event.target.value)">
+        <option value="">All projects</option>
+        <template x-for="pr in projectOptions()" :key="pr.id"><option :value="pr.id" :selected="pr.id === opt('tasks','project','')" x-text="pr.label"></option></template></select>
+      <label class="form-check m-0"><input type="checkbox" class="form-check-input" :checked="opt('tasks','hidePaused',false)" @change="setOpt('tasks','hidePaused',$event.target.checked)"><span class="form-check-label" title="Also hides done, pre-release tasks">Hide paused</span></label>
+      <button class="btn btn-sm btn-primary" @click="openTaskForm(null)">+ Add task</button>
+      <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'tasks' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+  <div class="card-body panel-body">
+    <div class="list-group list-group-flush">
+      <template x-for="t in limited(tasksShown(), 'tasks')" :key="t.id"><div class="list-group-item px-0">
+        <div class="d-flex gap-2 align-items-start flex-wrap">
+          <a href="#" class="fw-bold" @click.prevent="openTask(t.id)" x-text="'T' + t.id + ' ' + t.title"></a>
+          <span class="badge" :class="'bg-' + stateColor(t.state) + '-lt'" x-text="cap(t.state)"></span>
+          <span class="badge" :class="'bg-' + prioColor(t.importance) + '-lt'" x-text="cap(t.importance)"></span>
+          <span class="badge bg-azure-lt" x-show="t.override_provider || t.override_model" x-text="[t.override_provider, t.override_model].filter(Boolean).join(' · ')"></span>
+          <span class="badge bg-secondary-lt" x-show="showCategory(t)" x-text="catLabel(t.category)"></span>
+          <template x-for="m in t.view.models" :key="m.label"><span class="badge" :class="m.strong ? 'bg-orange-lt' : 'bg-indigo-lt'" :title="m.title" x-text="m.label"></span></template>
+          <template x-for="c in t.view.chips" :key="c"><span class="badge bg-secondary-lt" x-text="cap(c)"></span></template>
+          <div class="ms-auto btn-list">
+            <button class="btn btn-sm" x-show="t.state !== 'in_progress'" @click="taskAction(t.id,'start')" :disabled="busy">Start</button>
+            <button class="btn btn-sm" x-show="t.importance !== 'critical'" @click="taskAction(t.id,'prioritize')" :disabled="busy">Prioritize</button>
+            <button class="btn btn-sm" @click="taskAction(t.id, isResumable(t) ? 'resume' : 'pause')" :disabled="busy" x-text="isResumable(t) ? 'Resume' : 'Pause'"></button>
+            <button class="btn btn-sm" x-show="t.editable" @click="editTask(t.id)">Edit</button>
+            <button class="btn btn-sm btn-outline-danger" @click="openClose('task', t.id)">Close</button>
+          </div>
+        </div>
+        <div class="d-flex align-items-center gap-2 my-1">
+          <div class="progress progress-sm flex-fill"><div class="progress-bar" :class="'bg-' + t.view.progress.color" :style="'width:' + taskPct(t) + '%'"></div></div>
+          <span class="small text-nowrap" x-text="(t.view.progress.text === '—' ? '—' : taskPct(t) + '%') + (t.view.progress.source ? ' · ' + cap(t.view.progress.source) : '')"></span>
+        </div>
+        <div class="small text-secondary"><span x-text="t.view.parts.join(' · ')"></span>
+          <span class="badge bg-teal-lt ms-1" x-show="t.view.tokens" :title="t.view.tokens && t.view.tokens.title" x-text="t.view.tokens && t.view.tokens.label"></span></div>
+        <div class="small text-secondary task-note" x-show="t.note" x-text="t.note"></div>
+      </div></template>
+    </div>
+    <div class="small text-secondary" x-show="d('tasks') && !tasksShown().length">No open tasks.</div>
+    <div class="small text-secondary px-2 py-1" x-show="limitText(tasksShown(), 'tasks', 'open tasks')"><span x-text="limitText(tasksShown(), 'tasks', 'open tasks')"></span> · <a href="#" @click.prevent="openModal('panel', { pid: 'tasks' })">⚙ settings</a></div>
+    <details class="mt-2" x-show="opt('tasks','showRecent',true) && recentShown().length" :open="opt('tasks','recentOpen',false)" @toggle="setOpt('tasks','recentOpen',$event.target.open)">
+      <summary class="text-secondary" x-text="countTitle('Recently completed', limited(recentShown(), 'tasks', 'recentLimit', 5).length, recentShown().length)"></summary>
+      <div class="list-group list-group-flush">
+        <template x-for="t in limited(recentShown(), 'tasks', 'recentLimit', 5)" :key="t.id"><div class="list-group-item px-0 d-flex gap-2 align-items-center flex-wrap">
+          <a href="#" class="w-100" @click.prevent="openTask(t.id)" x-text="'T' + t.id + ' ' + t.title"></a>
+          <span class="badge bg-green-lt" x-text="cap(t.state)"></span>
+          <template x-for="m in t.view.models" :key="m.label"><span class="badge" :class="m.strong ? 'bg-orange-lt' : 'bg-indigo-lt'" :title="m.title" x-text="m.label"></span></template>
+          <span class="badge bg-teal-lt" x-show="t.view.tokens" :title="t.view.tokens && t.view.tokens.title" x-text="t.view.tokens && t.view.tokens.label"></span>
+          <div class="small text-secondary w-100 times" x-text="timesText(t.times)"></div></div></template>
+      </div>
+    </details>
+  </div></div>
+</div>
+
+<div data-panel="questions" :class="panelClass(PANELS[9])" x-show="!isHidden('questions')">
+  <div class="card"><div class="card-header"><h3 class="card-title" x-text="countTitle('Open questions', questionsShown().length, d('questions') ? d('questions').open.length : 0)"></h3>
+    <div class="card-actions"><button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'questions' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+  <div class="card-body panel-body">
+    <div class="list-group list-group-flush">
+      <template x-for="q in limited(questionsShown(), 'questions')" :key="q.id"><div class="list-group-item px-0 d-flex gap-2 align-items-start">
+        <div class="flex-fill"><a href="#" class="fw-bold" @click.prevent="openQuestion(q.id)" x-text="'Q' + q.id + ' ' + q.title"></a>
+          <div class="small text-secondary" x-text="[q.project, q.asked, q.default ? 'default: ' + q.default : '', (q.tasks||[]).map(t => 'T' + t).join(' ')].filter(Boolean).join(' · ')"></div></div>
+        <button class="btn btn-sm btn-outline-danger" @click="openClose('question', q.id)">Close</button></div></template>
+    </div>
+    <div class="small text-secondary" x-show="d('questions') && !questionsShown().length">No open questions.</div>
+    <div class="small text-secondary px-2 py-1" x-show="limitText(questionsShown(), 'questions', 'questions')"><span x-text="limitText(questionsShown(), 'questions', 'questions')"></span> · <a href="#" @click.prevent="openModal('panel', { pid: 'questions' })">⚙ settings</a></div>
+  </div></div>
+</div>
+
+<div data-panel="notes" :class="panelClass(PANELS[10])" x-show="!isHidden('notes')">
+  <div class="card"><div class="card-header"><h3 class="card-title">Self-improvement notes</h3>
+    <div class="card-actions"><button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'notes' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+  <div class="card-body panel-body">
+    <template x-for="n in (d('notes') ? d('notes').notes : [])" :key="n.note_id"><div class="mb-3">
+      <div class="d-flex gap-2"><span class="fw-bold" x-text="n.note_id + ' ' + n.title"></span><span class="badge bg-secondary-lt" x-text="cap(n.status)"></span>
+        <span class="badge bg-orange-lt" x-text="cap(n.priority)"></span><button class="btn btn-sm ms-auto" @click="openComment(n)">Comment</button></div>
+      <div class="small" x-text="n.details"></div>
+      <div class="small text-secondary" x-show="n.recommendation" x-text="'Recommendation: ' + n.recommendation"></div>
+      <template x-for="(c, i) in (n.comments || [])" :key="i"><div class="small border-start ps-2 mt-1" x-text="typeof c === 'string' ? c : (c.text || JSON.stringify(c))"></div></template>
+    </div></template>
+    <div class="small text-secondary" x-show="d('notes') && !d('notes').notes.length">No open notes.</div>
+    <div class="small text-secondary" x-show="d('notes') && (d('notes').self_test.providers || []).length"
+         x-text="d('notes') && ('Self-test ' + (d('notes').self_test.checked_at || '') + ': ' + (d('notes').self_test.providers || []).map(p => p.id + ' ' + p.status).join(', '))"></div>
+  </div></div>
+</div>
+
+<div data-panel="processes" :class="panelClass(PANELS[11])" x-show="!isHidden('processes')">
+  <div class="card"><div class="card-header"><h3 class="card-title">Processes</h3>
+    <div class="card-actions d-flex gap-2 align-items-center">
+      <label class="form-check m-0"><input type="checkbox" class="form-check-input" :checked="opt('processes','runningOnly',false)" @change="setOpt('processes','runningOnly',$event.target.checked)"><span class="form-check-label">Running only</span></label>
+      <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'processes' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+  <div class="card-body panel-body p-0">
+    <table class="table table-sm table-striped card-table mb-0"><thead class="sticky-top"><tr><th>Kind</th><th>Name</th><th>State</th><th>What</th></tr></thead>
+      <tbody><template x-for="(r, i) in limited(processesShown(), 'processes')" :key="i"><tr>
+        <td x-text="r.kind"></td><td x-text="r.name"></td><td><span class="badge" :class="r.state === 'RUNNING' ? 'bg-blue-lt' : 'bg-secondary-lt'" x-text="cap(r.state)"></span></td><td x-text="r.what"></td></tr></template></tbody></table>
+    <div class="small text-secondary px-3 py-2" x-show="d('processes') && !processesShown().length">No processes.</div>
+    <div class="small text-secondary px-3 py-2" x-show="limitText(processesShown(), 'processes', 'processes')"><span x-text="limitText(processesShown(), 'processes', 'processes')"></span> · <a href="#" @click.prevent="openModal('panel', { pid: 'processes' })">⚙ settings</a></div>
+  </div></div>
+</div>
+
+<div data-panel="locks" :class="panelClass(PANELS[12])" x-show="!isHidden('locks')">
+  <div class="card"><div class="card-header"><h3 class="card-title">File locks</h3>
+    <div class="card-actions"><button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'locks' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+  <div class="card-body panel-body p-0">
+    <table class="table table-sm card-table mb-0"><thead><tr><th>Path</th><th>Owner</th><th>PID</th></tr></thead>
+      <tbody><template x-for="r in limited(d('locks') ? d('locks').rows : [], 'locks')" :key="r.path"><tr><td x-text="r.path"></td><td x-text="r.owner"></td><td x-text="r.pid"></td></tr></template></tbody></table>
+    <div class="small text-secondary px-3 py-2" x-show="d('locks') && !d('locks').rows.length">No file locks.</div>
+    <div class="small text-secondary px-3 py-2" x-show="limitText((d('locks') ? d('locks').rows : []), 'locks', 'locks')"><span x-text="limitText((d('locks') ? d('locks').rows : []), 'locks', 'locks')"></span> · <a href="#" @click.prevent="openModal('panel', { pid: 'locks' })">⚙ settings</a></div>
+  </div></div>
+</div>
+
+<div data-panel="sqlite" :class="panelClass(PANELS[13])" x-show="!isHidden('sqlite')">
+  <div class="card"><div class="card-header"><h3 class="card-title">SQLite</h3>
+    <div class="card-actions"><button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'sqlite' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+  <div class="card-body panel-body">
+    <template x-if="d('sqlite')"><div x-data="{ q: () => d('sqlite') }">
+      <div class="small text-secondary" x-text="'SQLite ' + (q().sqlite_version || '') + ' · ' + (q().db_count || 0) + ' databases · ' + fmtBytes(q().total_bytes) + ' (WAL ' + fmtBytes(q().total_wal_bytes) + ') · ' + fmtK(q().total_rows) + ' rows · wasted ' + (q().wasted_pct || 0) + '% · queries ' + (q().total_queries || 0) + ' (errors ' + (q().total_errors || 0) + ') · avg ' + fmtMs(q().avg_query_ms || 0) + ' · p95 ' + fmtMs(q().p95_query_ms || 0)"></div>
+      <table class="table table-sm table-hover mt-2"><thead><tr><th>Database</th><th>Size</th><th>Rows</th><th>Wasted</th><th>Queries</th><th>Avg</th><th>p95</th><th>Status</th></tr></thead>
+        <tbody><template x-for="db in sorted(q().dbs, 'sqlite')" :key="db.name"><tr class="cursor-pointer" @click="openDb(db.name)">
+          <td x-text="db.name"></td><td x-text="fmtBytes(db.total_bytes)"></td><td x-text="fmtK(db.total_rows)"></td><td x-text="(db.wasted_pct || 0) + '%'"></td>
+          <td x-text="db.query_count || 0"></td><td x-text="fmtMs(db.avg_query_ms)"></td><td x-text="fmtMs(db.p95_query_ms)"></td><td><span class="badge" :class="db.status === 'ok' ? 'bg-green-lt' : 'bg-red-lt'" x-text="db.status"></span></td></tr></template></tbody></table>
+      <div class="small text-secondary mb-2" x-show="!(q().dbs || []).length">No databases.</div>
+      <table class="table table-sm mb-0" x-show="Object.keys(q().rag_reads || {}).length"><thead><tr><th>RAG tool</th><th>Reads</th><th>Yield</th><th>Index reuse</th><th>Avg</th><th>Last refresh</th></tr></thead>
+        <tbody><template x-for="(r, tool) in (q().rag_reads || {})" :key="tool"><tr><td x-text="tool"></td><td x-text="r.read_count"></td><td x-text="fmtPct(r.yield_pct)"></td>
+          <td x-text="fmtPct(r.reuse_pct)"></td><td x-text="fmtMs(r.avg_command_ms)"></td><td x-text="r.last_refresh || '—'"></td></tr></template></tbody></table>
+    </div></template>
+  </div></div>
+</div>
+
+</div></div></div>
+
+<!-- One modal; its content follows modal.kind. -->
+<div class="modal modal-blur fade" id="dlg" tabindex="-1" data-bs-backdrop="static" aria-hidden="true">
+  <div class="modal-dialog modal-lg modal-dialog-scrollable"><div class="modal-content">
+
+  <template x-if="modal.kind === 'panel'"><div class="d-contents">
+    <div class="modal-header"><h5 class="modal-title" x-text="'Panel options · ' + PANELS.find(x => x.id === modal.pid).title"></h5><button class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+    <div class="modal-body row g-3">
+      <div class="col-md-6"><label class="form-label">Height</label><select class="form-select" @change="setOpt(modal.pid,'height',$event.target.value)">
+        <template x-for="h in HEIGHTS" :key="h"><option :value="h" :selected="panelHeight(PANELS.find(x => x.id === modal.pid)) === h" x-text="cap(h)"></option></template></select></div>
+      <div class="col-md-6"><label class="form-label">Rows shown</label><select class="form-select" @change="setOpt(modal.pid,'limit',Number($event.target.value))">
+        <template x-for="n in [10, 25, 50, 0]" :key="n"><option :value="n" :selected="opt(modal.pid,'limit',25) === n" x-text="n || 'All'"></option></template></select></div>
+      <div class="col-12"><label class="form-check form-switch"><input type="checkbox" class="form-check-input" :checked="isWide(PANELS.find(x => x.id === modal.pid))"
+        @change="setOpt(modal.pid,'wide',$event.target.checked)"><span class="form-check-label">Full width</span></label></div>
+      <div class="col-md-6" x-show="SORTS[modal.pid]"><label class="form-label" x-text="SORTS[modal.pid] && SORTS[modal.pid].label"></label><select class="form-select" @change="setOpt(modal.pid,'sortBy',$event.target.value)">
+        <template x-for="o in (SORTS[modal.pid] ? SORTS[modal.pid].opts : [])" :key="o[0]"><option :value="o[0]" :selected="opt(modal.pid,'sortBy',SORTS[modal.pid].def) === o[0]" x-text="o[1]"></option></template></select></div>
+      <div class="col-md-6" x-show="modal.pid === 'context'"><label class="form-label">Sub-agents shown</label><select class="form-select" @change="setOpt('context','subagentsLimit',Number($event.target.value))">
+        <template x-for="n in [3, 5, 10, 0]" :key="n"><option :value="n" :selected="opt('context','subagentsLimit',5) === n" x-text="n || 'All'"></option></template></select></div>
+      <div class="col-md-6" x-show="modal.pid === 'tasks'"><label class="form-label">Completed tasks shown</label><select class="form-select" @change="setOpt('tasks','recentLimit',Number($event.target.value))">
+        <template x-for="n in [3, 5, 10, 25, 0]" :key="n"><option :value="n" :selected="opt('tasks','recentLimit',5) === n" x-text="n || 'All'"></option></template></select></div>
+      <div class="col-12" x-show="modal.pid === 'tasks'"><label class="form-check form-switch"><input type="checkbox" class="form-check-input" :checked="opt('tasks','showRecent',true)"
+        @change="setOpt('tasks','showRecent',$event.target.checked)"><span class="form-check-label">Show recently completed</span></label></div>
+      <div class="col-12" x-show="modal.pid === 'efficiency'"><label class="form-check form-switch"><input type="checkbox" class="form-check-input" :checked="opt('efficiency','showDetails',true)"
+        @change="setOpt('efficiency','showDetails',$event.target.checked)"><span class="form-check-label">Show fresh tokens and rereads</span></label></div>
+      <div class="col-12" x-show="modal.pid === 'efficiency'"><label class="form-check form-switch"><input type="checkbox" class="form-check-input" :checked="opt('efficiency','showColdCache',true)"
+        @change="setOpt('efficiency','showColdCache',$event.target.checked)"><span class="form-check-label">Show cold-cache spikes</span></label></div>
+      <div class="col-12" x-show="modal.pid === 'efficiency'"><label class="form-check form-switch"><input type="checkbox" class="form-check-input" :checked="opt('efficiency','showSavings',true)"
+        @change="setOpt('efficiency','showSavings',$event.target.checked)"><span class="form-check-label">Show guard savings</span></label></div>
+      <div class="col-12" x-show="modal.pid === 'context'"><label class="form-check form-switch"><input type="checkbox" class="form-check-input" :checked="opt('context','showSubagents',true)"
+        @change="setOpt('context','showSubagents',$event.target.checked)"><span class="form-check-label">Show sub-agents</span></label></div>
+      <div class="col-12" x-show="modal.pid === 'providers'"><label class="form-check form-switch"><input type="checkbox" class="form-check-input" :checked="opt('providers','showUsage',true)"
+        @change="setOpt('providers','showUsage',$event.target.checked)"><span class="form-check-label">Show usage by provider</span></label></div>
+    </div>
+    <div class="modal-footer"><button class="btn btn-outline-danger" @click="toggleHidden(modal.pid); closeModal()">Hide panel</button><button class="btn" @click="resetPanel(modal.pid)">Reset panel</button><button class="btn btn-primary" data-bs-dismiss="modal">Done</button></div>
+  </div></template>
+
+  <template x-if="modal.kind === 'task'"><div class="d-contents">
+    <div class="modal-header"><h5 class="modal-title" x-text="'T' + modal.task.id + ' ' + modal.task.title"></h5><button class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+    <div class="modal-body">
+      <div class="d-flex gap-2 mb-2"><span class="badge" :class="'bg-' + stateColor(modal.task.state) + '-lt'" x-text="cap(modal.task.state)"></span>
+        <span class="badge" :class="'bg-' + prioColor(modal.task.importance) + '-lt'" x-text="cap(modal.task.importance)"></span></div>
+      <div class="progress mb-2" x-show="modal.task.progress_source !== 'none'"><div class="progress-bar" :style="'width:' + taskPct(modal.task) + '%'" x-text="taskPct(modal.task) + '%'"></div></div>
+      <div class="mb-2" x-show="modal.task.excerpt"><div class="kpi-label" x-text="modal.task.state === 'done' ? 'Completion summary' : 'Recent progress'"></div><pre class="pre-wrap mb-0" x-text="modal.task.excerpt"></pre></div>
+      <dl class="row g-0 small"><template x-for="r in taskRows(modal.task)" :key="r[0]"><div class="d-contents"><dt class="col-3" x-text="r[0]"></dt><dd class="col-9" x-text="r[1]"></dd></div></template></dl>
+      <div class="mb-2" x-show="modal.task.task"><div class="kpi-label">Task description</div><pre class="pre-wrap mb-0" x-text="modal.task.task"></pre></div>
+      <div class="kpi-label" x-show="(modal.task.fields || []).filter(f => f.key !== 'Task').length">Ledger fields</div>
+      <dl class="row g-0 small"><template x-for="f in (modal.task.fields || []).filter(f => f.key !== 'Task')" :key="f.key"><div class="d-contents"><dt class="col-3" x-text="f.key"></dt><dd class="col-9" x-text="f.value"></dd></div></template></dl>
+      <table class="table table-sm" x-show="(modal.task.history || []).length"><thead><tr><th>Time</th><th>By</th><th>State</th><th>%</th><th>Est</th><th>Rem</th><th>Note</th></tr></thead>
+        <tbody><template x-for="(h, i) in (modal.task.history || [])" :key="i"><tr><td x-text="h.time"></td><td x-text="h.actor"></td><td x-text="h.state"></td><td x-text="h.progress_pct != null ? h.progress_pct + '%' : '—'"></td>
+          <td x-text="fmtDur(h.est_seconds)"></td><td x-text="fmtDur(h.remaining_seconds)"></td><td x-text="h.note"></td></tr></template></tbody></table>
+      <div class="small text-secondary">Report progress from the command line:</div><pre class="pre-wrap" x-text="modal.task.cli"></pre>
+      <div class="alert alert-danger" x-show="modal.error" x-text="modal.error"></div>
+    </div>
+    <div class="modal-footer"><template x-if="modal.task.open"><div class="btn-list">
+        <button class="btn btn-primary" x-show="modal.task.editable" @click="openTaskForm(modal.task)">Edit</button>
+        <button class="btn" @click="taskAction(modal.task.id,'start')" :disabled="busy || modal.task.state === 'in_progress'">Start</button>
+        <button class="btn" @click="taskAction(modal.task.id,'prioritize')" :disabled="busy || modal.task.importance === 'critical'">Prioritize</button>
+        <button class="btn" @click="taskAction(modal.task.id, isResumable(modal.task) ? 'resume' : 'pause')" :disabled="busy" x-text="isResumable(modal.task) ? 'Resume' : 'Pause'"></button>
+        <button class="btn btn-outline-danger" @click="openClose('task', modal.task.id)">Close task</button></div></template>
+      <template x-if="!modal.task.open"><button class="btn" @click="reopenTask(modal.task)" :disabled="busy">Reopen</button></template>
+    </div></div></template>
+
+  <template x-if="modal.kind === 'taskForm'"><form class="d-contents" @submit.prevent="submitTaskForm()">
+    <div class="modal-header"><h5 class="modal-title" x-text="modal.editing ? 'Edit T' + modal.editing : 'Add task'"></h5><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+    <div class="modal-body row g-2">
+      <div class="col-12"><label class="form-label required">Title</label><input class="form-control" required maxlength="200" x-model="modal.form.title"></div>
+      <div class="col-12"><label class="form-label">Description</label><textarea class="form-control" rows="4" maxlength="4000" x-model="modal.form.description"></textarea></div>
+      <div class="col-md-4"><label class="form-label">Project</label><input class="form-control" list="smk-projects" x-model="modal.form.project">
+        <datalist id="smk-projects"><template x-for="p in (d('tasks') ? d('tasks').projects : [])" :key="p"><option :value="p"></option></template></datalist></div>
+      <div class="col-md-4"><label class="form-label">Priority</label><select class="form-select" x-model="modal.form.importance"><template x-for="p in meta.task_priorities" :key="p"><option :value="p" x-text="cap(p)"></option></template></select></div>
+      <div class="col-md-4"><label class="form-label">Category</label><select class="form-select" x-model="modal.form.category"><option value="">(none)</option><template x-for="c in meta.task_categories" :key="c"><option :value="c" x-text="catLabel(c)"></option></template></select></div>
+      <div class="col-md-4" x-show="meta.has_task_progress"><label class="form-label">Estimate</label><input class="form-control" maxlength="30" placeholder="e.g. 30m, 2h" x-model="modal.form.est"></div>
+      <div class="col-md-4"><label class="form-label">Provider</label><select class="form-select" x-model="modal.form.provider"><option value="">(default routing)</option>
+        <template x-for="p in meta.providers" :key="p.id"><option :value="p.id" x-text="p.label"></option></template></select></div>
+      <div class="col-md-4"><label class="form-label">Model</label><input class="form-control" maxlength="80" list="smk-models" x-model="modal.form.model" placeholder="(default)">
+        <datalist id="smk-models"><template x-for="m in providerModels(modal.form.provider)" :key="m"><option :value="m"></option></template></datalist></div>
+      <div class="col-12 alert alert-danger mb-0" x-show="modal.error" x-text="modal.error"></div>
+    </div>
+    <div class="modal-footer"><button type="button" class="btn" data-bs-dismiss="modal">Cancel</button><button class="btn btn-primary" :disabled="busy" x-text="modal.editing ? 'Save' : 'Add task'"></button></div>
+  </form></template>
+
+  <template x-if="modal.kind === 'close'"><form class="d-contents" @submit.prevent="submitClose()">
+    <div class="modal-header"><h5 class="modal-title" x-text="'Close ' + (modal.target === 'task' ? 'T' : 'Q') + modal.id"></h5><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+    <div class="modal-body">
+      <div class="mb-2" x-show="modal.target === 'task'"><label class="form-label">Outcome</label><select class="form-select" x-model="modal.outcome"><template x-for="o in meta.task_outcomes" :key="o"><option :value="o" x-text="cap(o)"></option></template></select></div>
+      <label class="form-label" x-text="modal.target === 'task' ? 'Result note' : 'Reason'"></label><textarea class="form-control" rows="3" maxlength="4000" x-model="modal.text"></textarea>
+      <div class="alert alert-danger mt-2 mb-0" x-show="modal.error" x-text="modal.error"></div>
+    </div>
+    <div class="modal-footer"><button type="button" class="btn" data-bs-dismiss="modal">Cancel</button>
+      <button type="button" class="btn" x-show="modal.target === 'question'" @click="modal.text = 'OK'; submitClose()">Accept default (OK)</button>
+      <button class="btn btn-danger" :disabled="busy">Close</button></div>
+  </form></template>
+
+  <template x-if="modal.kind === 'question'"><div class="d-contents">
+    <div class="modal-header"><h5 class="modal-title" x-text="'Q' + modal.question.id + ' ' + modal.question.title"></h5><button class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+    <div class="modal-body">
+      <div class="small text-secondary mb-2" x-text="[modal.question.asked, modal.question.board && modal.question.board !== '-' ? 'board ' + modal.question.board : ''].filter(Boolean).join(' · ')"></div>
+      <pre class="pre-wrap" x-text="modal.question.question"></pre>
+      <div class="mb-2" x-show="modal.question.default"><b>Default (OK):</b> <span x-text="modal.question.default"></span></div>
+      <div class="mb-2" x-show="(modal.question.tasks || []).length"><b>Tasks:</b>
+        <template x-for="n in (modal.question.tasks || [])" :key="n"><a href="#" class="badge bg-blue-lt ms-1" :title="'Open task T' + n" @click.prevent="openTask(n)" x-text="'T' + n"></a></template></div>
+      <dl class="row small"><template x-for="f in (modal.question.fields || []).filter(f => ['Question','Default (OK =)','Tasks'].indexOf(f.key) < 0)" :key="f.key"><div class="d-contents"><dt class="col-3" x-text="f.key"></dt><dd class="col-9" x-text="f.value"></dd></div></template></dl>
+      <div class="btn-list mb-2"><button class="btn btn-sm" x-show="modal.question.default" @click="modal.answer = 'OK'">Accept default (OK)</button>
+        <template x-for="o in modal.question.options" :key="o"><button class="btn btn-sm" @click="modal.answer = o" x-text="o.length > 42 ? o.slice(0, 40) + '…' : o"></button></template></div>
+      <textarea class="form-control" rows="3" maxlength="4000" placeholder="Answer, or pick an option above" x-model="modal.answer"></textarea>
+      <div class="small text-secondary mt-2">Answer from the command line:</div><pre class="pre-wrap" x-text="modal.question.cli"></pre>
+      <div class="alert alert-danger mb-0" x-show="modal.error" x-text="modal.error"></div>
+    </div>
+    <div class="modal-footer"><button class="btn btn-outline-danger" @click="openClose('question', modal.question.id)">Close question</button>
+      <button class="btn btn-primary" :disabled="busy || !modal.answer.trim()" @click="submitModal('POST', '/questions/' + modal.question.id + '/answer', { answer: modal.answer })">Submit answer</button></div>
+  </div></template>
+
+  <template x-if="modal.kind === 'tiers'"><form class="d-contents" @submit.prevent="submitModal('PATCH', '/settings', { model_tiers: { [modal.pc.id]: modal.tiers } })">
+    <div class="modal-header"><h5 class="modal-title" x-text="'Model tiers · ' + modal.pc.label"></h5><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+    <div class="modal-body"><p class="text-secondary">Use mid for routine work. Top and deep require a linked task and a justification for registered briefs.</p>
+      <div class="row g-2"><template x-for="tier in ['light','mid','top','deep']" :key="tier"><div class="col-md-6"><label class="form-label" x-text="tier"></label><input class="form-control" required maxlength="120" x-model="modal.tiers[tier]"></div></template></div>
+      <div class="alert alert-danger mt-2 mb-0" x-show="modal.error" x-text="modal.error"></div></div>
+    <div class="modal-footer"><button type="button" class="btn" @click="modal.tiers = Object.assign({}, modal.defaults)">Use project defaults</button><button class="btn btn-primary" :disabled="busy">Save tiers</button></div>
+  </form></template>
+
+  <template x-if="modal.kind === 'rules'"><form class="d-contents" @submit.prevent="submitRules(false)">
+    <div class="modal-header"><h5 class="modal-title" x-text="'Provider rules · ' + modal.pc.label"></h5><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+    <div class="modal-body row g-2">
+      <div class="col-12" x-show="modal.limits.length"><h6 class="mb-1">Context limits</h6>
+        <div class="text-secondary small mb-2">One limit pair per model. The context tuning only recommends: nothing changes until you click Apply or save typed values. A model limit wins over the provider-wide limits below. Saving a hard limit also moves Claude's native compaction window when the settings file already sets one for that model; open sessions may need a restart.</div>
+        <template x-for="r in modal.limits" :key="r.model"><div class="border rounded p-2 mb-2">
+          <div class="fw-semibold text-break" x-text="r.model"></div>
+          <div class="row g-2">
+            <div class="col-6"><label class="form-label small mb-0">Hard (tokens)</label><input type="number" min="1" required class="form-control form-control-sm" x-model="r.hard"></div>
+            <div class="col-6"><label class="form-label small mb-0">Soft (tokens)</label><input type="number" min="1" required class="form-control form-control-sm" x-model="r.soft"></div></div>
+          <div class="d-flex flex-wrap align-items-center gap-2 mt-1"><span class="small text-secondary" x-text="r.recommendation"></span>
+            <button type="button" class="btn btn-sm btn-primary" x-show="r.recommended &amp;&amp; !r.matches" @click="applyLimits(r)" :disabled="busy">Apply</button></div>
+        </div></template>
+        <div class="alert alert-success py-1 mb-1" x-show="modal.note" x-text="modal.note"></div></div>
+      <div class="col-12" x-show="modal.limits.length"><h6 class="mb-0">Provider-wide limits</h6><div class="text-secondary small">Used for models without a limit of their own.</div></div>
+      <div class="col-md-4"><label class="form-label">Master hard limit (tokens)</label><input type="number" min="1" required class="form-control" x-model="modal.rule.master_context"></div>
+      <div class="col-md-4"><label class="form-label">Master soft limit (tokens)</label><input type="number" min="1" class="form-control" x-model="modal.rule.master_soft"></div>
+      <div class="col-md-4"><label class="form-label">Sub-agent context (tokens)</label><input type="number" min="1" required class="form-control" x-model="modal.rule.agent_context"></div>
+      <div class="col-12"><label class="form-check"><input type="checkbox" class="form-check-input" x-model="modal.rule.task_loop_enabled"><span class="form-check-label">Automatically get the next task</span></label></div>
+      <div class="col-12"><label class="form-label">Task complexity level</label><select class="form-select" x-model="modal.rule.complexity"><option value="">(not set)</option>
+        <template x-for="l in meta.complexity_levels" :key="l.id"><option :value="l.id" x-text="l.label"></option></template></select></div>
+      <div class="col-12"><label class="form-label">Instructions</label><textarea class="form-control" rows="3" maxlength="2000" x-model="modal.rule.instructions"></textarea></div>
+      <div class="col-12 alert alert-danger mb-0" x-show="modal.error" x-text="modal.error"></div></div>
+    <div class="modal-footer"><button type="button" class="btn" @click="modal.rule.instructions = modal.dflt.instructions || ''; modal.rule.complexity = modal.dflt.complexity || ''">Use defaults</button>
+      <button type="button" class="btn" @click="submitRules(true)" :disabled="busy">Clear rules</button><button class="btn btn-primary" :disabled="busy">Save rules</button></div>
+  </form></template>
+
+  <template x-if="modal.kind === 'quota'"><form class="d-contents" @submit.prevent="submitModal('PUT', '/providers/' + modal.pc.id + '/quota', modal.quota)">
+    <div class="modal-header"><h5 class="modal-title" x-text="'Provider quota · ' + modal.pc.label"></h5><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+    <div class="modal-body row g-2"><div class="col-12 text-secondary" x-text="(modal.pc.quota || {}).detail || 'Record the observed remaining quota.'"></div>
+      <div class="col-md-4"><label class="form-label">Remaining % (0-100)</label><input type="number" min="0" max="100" step="0.5" class="form-control" x-model="modal.quota.remaining_pct"></div>
+      <div class="col-md-4"><label class="form-label">Window</label><select class="form-select" x-model="modal.quota.window"><template x-for="w in meta.quota_windows" :key="w"><option :value="w" x-text="cap(w)"></option></template></select></div>
+      <div class="col-md-4"><label class="form-label">Resets at (ISO, optional)</label><input class="form-control" placeholder="2026-12-18T00:00" x-model="modal.quota.resets_at"></div>
+      <div class="col-12 alert alert-danger mb-0" x-show="modal.error" x-text="modal.error"></div></div>
+    <div class="modal-footer"><button type="button" class="btn" :disabled="busy" @click="submitModal('DELETE', '/providers/' + modal.pc.id + '/quota')">Clear override</button><button class="btn btn-primary" :disabled="busy">Save quota</button></div>
+  </form></template>
+
+  <template x-if="modal.kind === 'comment'"><form class="d-contents" @submit.prevent="submitComment()">
+    <div class="modal-header"><h5 class="modal-title" x-text="'Comment on ' + modal.note.note_id"></h5><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+    <div class="modal-body"><p class="text-secondary" x-text="modal.note.title"></p><textarea class="form-control" rows="4" maxlength="4000" required x-model="modal.text"></textarea>
+      <div class="alert alert-danger mt-2 mb-0" x-show="modal.error" x-text="modal.error"></div></div>
+    <div class="modal-footer"><button class="btn btn-primary" :disabled="busy">Save comment</button></div>
+  </form></template>
+
+  <template x-if="modal.kind === 'agent'"><div class="d-contents">
+    <div class="modal-header"><h5 class="modal-title" x-text="'Output · ' + modal.name"></h5><button class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+    <div class="modal-body">
+      <div class="small mb-1" x-text="agentMeta(modal.agent)"></div>
+      <div class="small text-secondary mb-1" x-text="'Started ' + (modal.agent.start || '—') + ' · span ' + fmtDur(modal.agent.duration_s) + ' · active ' + activeText(modal.agent)"></div>
+      <div class="small text-secondary mb-1" x-text="contextText(modal.agent) + (modal.agent.tokens_total ? ' · ' + tokensText(modal.agent) : '')"></div>
+      <div class="small text-secondary mb-2 text-break" x-text="'Work folder: ' + (modal.agent.work_dir ? modal.agent.work_dir + (modal.agent.work_dir_size ? ' (' + modal.agent.work_dir_size + ')' : '') : '—')"></div>
+      <div class="small text-secondary mb-1" x-text="modal.output ? 'Source: ' + modal.output.source + (modal.output.truncated ? ' (recent lines only)' : '') + ' · ' + modal.output.generated_at + ' · updates every 3 s' : 'Loading…'"></div>
+      <pre class="console" x-text="modal.output ? modal.output.lines.join('\n') : ''"></pre>
+      <div class="alert alert-danger mb-0" x-show="modal.error" x-text="modal.error"></div></div>
+  </div></template>
+
+  <template x-if="modal.kind === 'db'"><div class="d-contents">
+    <div class="modal-header"><h5 class="modal-title" x-text="modal.db.name"></h5><button class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+    <div class="modal-body">
+      <div class="small text-secondary mb-2"><span x-text="(modal.db.path || '') + (modal.db.mtime ? ' · updated ' + modal.db.mtime : '')"></span>
+        <span class="badge ms-1" :class="modal.db.status === 'ok' ? 'bg-green-lt' : 'bg-red-lt'" x-text="cap(modal.db.status || 'ok')"></span></div>
+      <div class="mb-2" x-show="modal.db.description" x-text="modal.db.description"></div>
+      <dl class="row g-0 small"><template x-for="r in dbRows(modal.db)" :key="r[0]"><div class="d-contents"><dt class="col-3" x-text="r[0]"></dt><dd class="col-9" :class="r[0] === 'Error' && 'text-danger'" x-text="r[1]"></dd></div></template></dl>
+      <div class="row"><div class="col-md-6"><table class="table table-sm"><thead><tr><th>Table</th><th>Rows</th></tr></thead>
+        <tbody><template x-for="t in (modal.db.tables || [])" :key="t.name"><tr><td x-text="t.name"></td><td x-text="fmtK(t.rows)"></td></tr></template></tbody></table></div>
+        <div class="col-md-6"><div class="fw-bold">Indexes</div><div class="small" x-text="(modal.db.indexes || []).join(', ') || '—'"></div></div></div>
+      <table class="table table-sm" x-show="(modal.db.recent_queries || []).length"><thead><tr><th>Time</th><th>Tool</th><th>Operation</th><th>ms</th><th>OK</th></tr></thead>
+        <tbody><template x-for="(r, i) in (modal.db.recent_queries || [])" :key="i"><tr><td x-text="r.time"></td><td x-text="r.tool"></td><td x-text="r.op"></td><td x-text="r.ms"></td><td x-text="r.ok ? 'yes' : 'no'"></td></tr></template></tbody></table>
+    </div>
+  </div></template>
+
+  </div></div>
+</div>
+
+<div class="toast-container position-fixed top-0 end-0 p-3">
+  <template x-for="t in toasts" :key="t.id"><div class="alert mb-2 shadow" :class="'alert-' + t.kind" role="status" x-text="t.text"></div></template>
+</div>
+</div>
+
+<script defer src="https://cdn.jsdelivr.net/npm/@tabler/core@1.8.3/dist/js/tabler.min.js" integrity="sha384-T+cps7+HKrOfVSYGLzl/GFtTy/qWStIkUpJJDGQJaUQ6/YfPxxRcLFkKp8FrHbuO" crossorigin="anonymous"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/echarts@6.1.0/dist/echarts.min.js" integrity="sha384-C2iskrW/uPW46KzOjrvJIQo4YkV8lkD+QS0CrDN18IIPIpT/g2USu8bTP3nvmIAD" crossorigin="anonymous"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.7/Sortable.min.js" integrity="sha384-DgmC6Xe2bSN2WjTDXzWYbUbxyhNP+NNkGDR/g78pCXV7E7rcVTGxVg0uIVCUUcBc" crossorigin="anonymous"></script>
+<script defer src="/v2/assets/app.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.17.6/dist/cdn.min.js" integrity="sha384-xIMl+lkjsDN8G/RIDBscY4bn6EwDgUiYfxXAt02gtaARqjJCvekwd9j1fMnY6n5x" crossorigin="anonymous"></script>
+</body>
+</html>

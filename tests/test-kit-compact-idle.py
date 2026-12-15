@@ -55,8 +55,8 @@ class NativeWindow(unittest.TestCase):
 	def test_window_margin(self):
 		"""claude_window keeps hard + 35000 + native_margin; without a margin it is unchanged."""
 		self.assertEqual(T.claude_window(300000, 150000), 300000)
-		self.assertEqual(T.claude_window(300000, 150000, 15000), 300000 + T.CLAUDE_COMPACT_MARGIN + 15000)
-		self.assertEqual(T.claude_window(120000, 150000, 0), 150000 + T.CLAUDE_COMPACT_MARGIN)
+		self.assertEqual(T.claude_window(300000, 150000, 15000), 300000 + T._providers().get_provider("claude").COMPACT_MARGIN + 15000)
+		self.assertEqual(T.claude_window(120000, 150000, 0), 150000 + T._providers().get_provider("claude").COMPACT_MARGIN)
 
 	def test_windows_follow_config(self):
 		"""claude_windows adds the margin only for auto_compact with require_idle."""
@@ -66,7 +66,7 @@ class NativeWindow(unittest.TestCase):
 		on = T.claude_windows(doc, {"main_context": {"auto_compact": {"enabled": True}}}, {}, P)["claude-opus-5-5"]
 		off = T.claude_windows(doc, {"main_context": {"auto_compact": {"enabled": True, "require_idle": False}}}, {}, P)["claude-opus-5-5"]
 		self.assertEqual(plain, off)
-		self.assertEqual(on, plain + T.CLAUDE_COMPACT_MARGIN + 15000)
+		self.assertEqual(on, plain + T._providers().get_provider("claude").COMPACT_MARGIN + 15000)
 
 
 class CompactReadyCommand(BASE.Project):

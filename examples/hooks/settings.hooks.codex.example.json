@@ -6,12 +6,12 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I \"${CODEX_PROJECT_DIR:-$(git rev-parse --show-toplevel)}/session-master-kit/master.py\" hook",
+            "command": "python3 -I \"${CODEX_PROJECT_DIR:-$PWD}/session-master-kit/master.py\" hook",
             "timeout": 10
           },
           {
             "type": "command",
-            "command": "python3 -I \"${CODEX_PROJECT_DIR:-$(git rev-parse --show-toplevel)}/session-master-kit/write-gate-hook.py\"",
+            "command": "python3 -I \"${CODEX_PROJECT_DIR:-$PWD}/session-master-kit/write-gate-hook.py\"",
             "timeout": 10
           }
         ]
@@ -21,7 +21,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I \"${CODEX_PROJECT_DIR:-$(git rev-parse --show-toplevel)}/session-master-kit/codex-patch-hook.py\"",
+            "command": "python3 -I \"${CODEX_PROJECT_DIR:-$PWD}/session-master-kit/codex-patch-hook.py\"",
             "timeout": 10
           }
         ]
@@ -31,7 +31,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I \"${CODEX_PROJECT_DIR:-$(git rev-parse --show-toplevel)}/session-master-kit/agent-brief-hook.py\"",
+            "command": "python3 -I \"${CODEX_PROJECT_DIR:-$PWD}/session-master-kit/agent-brief-hook.py\"",
             "timeout": 10
           }
         ]
@@ -43,7 +43,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I \"${CODEX_PROJECT_DIR:-$(git rev-parse --show-toplevel)}/session-master-kit/master.py\" agent-hook",
+            "command": "python3 -I \"${CODEX_PROJECT_DIR:-$PWD}/session-master-kit/master.py\" agent-hook",
             "timeout": 10
           }
         ]
@@ -55,7 +55,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I \"${CODEX_PROJECT_DIR:-$(git rev-parse --show-toplevel)}/session-master-kit/master.py\" session-hook",
+            "command": "python3 -I \"${CODEX_PROJECT_DIR:-$PWD}/session-master-kit/master.py\" session-hook",
             "timeout": 10
           }
         ]
@@ -66,7 +66,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I \"${CODEX_PROJECT_DIR:-$(git rev-parse --show-toplevel)}/session-master-kit/master.py\" event-hook",
+            "command": "python3 -I \"${CODEX_PROJECT_DIR:-$PWD}/session-master-kit/master.py\" event-hook",
             "timeout": 10
           }
         ]
@@ -77,7 +77,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I \"${CODEX_PROJECT_DIR:-$(git rev-parse --show-toplevel)}/session-master-kit/master.py\" event-hook",
+            "command": "python3 -I \"${CODEX_PROJECT_DIR:-$PWD}/session-master-kit/master.py\" event-hook",
             "timeout": 10
           }
         ]

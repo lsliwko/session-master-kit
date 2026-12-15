@@ -21,7 +21,7 @@ tokens of the first 20 requests ("start_requests": [input, cache_read, cache_cre
 `context-tune`).
 "cost weight" = result tokens x requests that followed it (each later request re-reads it from cache): the real price of a big output.
 """
-import glob, importlib.util, json, os, re, sys, time
+import importlib.util, json, os, re, sys, time
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 _prev_bc = sys.dont_write_bytecode
 sys.dont_write_bytecode = True
-_pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers.py"))
+_pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers", "__init__.py"))
 P = importlib.util.module_from_spec(_pspec)
 _pspec.loader.exec_module(P)
 sys.dont_write_bytecode = _prev_bc
@@ -44,7 +44,7 @@ def find_project():
 		return p
 	d = os.getcwd()
 	while d != os.path.dirname(d):
-		if any(os.path.isdir(os.path.join(d, m)) for m in (".git", ".claude", ".agents", ".gemini", ".codex")):
+		if any(os.path.isdir(os.path.join(d, m)) for m in (".git",) + tuple(P.project_dirs())):
 			return d
 		d = os.path.dirname(d)
 	return os.getcwd()
@@ -115,9 +115,7 @@ def classify(tool, summary, rules=None):
 
 CWD = find_project()
 ACTIVITY_RULES = activity_rules(_config(CWD))
-PROJ = os.environ.get("CLAUDE_TRANSCRIPTS_DIR") or os.path.join(
-	os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects", re.sub(r"[^A-Za-z0-9]", "-", CWD))
-STATE = P.env_state_dir() or _state_dir_config(CWD) or os.path.expanduser("~/.cache/claude-master/" + os.path.basename(CWD))
+STATE = P.env_state_dir() or _state_dir_config(CWD) or P.state_dir(CWD)
 LEDGER = os.path.join(STATE, "session-stats.jsonl")
 
 
@@ -127,7 +125,7 @@ def short(inp):
 		return ""
 	for k in ("file_path", "command", "pattern", "query", "url", "description", "prompt", "skill", "to"):
 		if k in inp and inp[k]:
-			v = str(inp[k]).replace(CWD + "/", "").replace("\n", " ")
+			v = P.PC.strip_root(str(inp[k]), CWD).replace("\n", " ")
 			return v[:90]
 	return json.dumps(inp)[:90]
 
@@ -146,23 +144,6 @@ def _read_key(inp):
 
 COLD_SPIKE_THRESHOLD = 30000
 START_REQUESTS = 20	# per-request tokens of this many first requests go into "start_requests" (warm-up cost for context tuning)
-
-
-def result_len(content):
-	"""Approximate size in characters of a tool result (text length; a fixed cost per image)."""
-	if isinstance(content, str):
-		return len(content)
-	n = 0
-	if isinstance(content, list):
-		for c in content:
-			if isinstance(c, dict):
-				if c.get("type") == "text":
-					n += len(c.get("text") or "")
-				elif c.get("type") == "image":
-					n += 6000  # ~1.5k tokens per screenshot, counted as chars*4
-				else:
-					n += len(json.dumps(c))
-	return n
 
 
 def _ts(s):
@@ -226,22 +207,15 @@ class _SessionTiming:
 		        "active_basis": basis}
 
 
-def _transcript_lines(path):
-	"""Yield the lines of a transcript file, decoding UTF-8 leniently."""
-	with open(path, encoding="utf-8", errors="replace") as transcript:
-		yield from transcript
-
-
 def analyse(path, kind, provider=None):
 	"""Return the ledger row of the transcript PATH (KIND "session" or "agent"): tokens, context, timing, tools, start_requests."""
 	fmt = P.detect_transcript_format(path)
-	prov = provider or ("gemini" if fmt in ("antigravity", "gemini-cli") else ("gpt" if fmt == "codex" else "claude"))
-	seen_ids, usage = set(), Counter()
+	prov = provider or P.provider_id_of_format(fmt)
+	usage = Counter()
 	peak = last = first = 0
 	model = ""
 	effort = ""
 	timing = _SessionTiming()
-	tools = {}  # tool_use id -> (name, summary, request index, t_use)
 	per_tool = defaultdict(lambda: [0, 0, 0, 0])  # calls, result chars, cost weight, seconds (10.2.0: tool_use -> tool_result)
 	big, reads = [], Counter()
 	req_index = 0
@@ -251,96 +225,46 @@ def analyse(path, kind, provider=None):
 	cold_tokens = 0
 	start_reqs = []  # [input, cache_read, cache_creation, output] of the first START_REQUESTS requests
 
-	if fmt in ("antigravity", "gemini-cli", "codex"):
-		parser = {"antigravity": P.parse_antigravity_transcript,
-		          "gemini-cli": P.parse_gemini_cli_transcript,
-		          "codex": P.parse_codex_transcript}[fmt]
-		for ev in (parser(path, include_timing=True) if fmt == "codex" else parser(path)):
-			ts = ev.get("ts")
-			ek = ev.get("kind")
-			timing.observe(ts, ek)
-			if ek == "request":
-				req_index += 1
-				ev_in = ev.get("input") or 0
-				ev_cr = ev.get("cache_read") or 0
-				usage["input_tokens"] += ev_in
-				usage["cache_read_input_tokens"] += ev_cr
-				usage["cache_creation_input_tokens"] += ev.get("cache_creation") or 0
-				usage["output_tokens"] += ev.get("output") or 0
-				if ev_in >= COLD_SPIKE_THRESHOLD and ev_cr == 0:
-					cold_spikes += 1
-					cold_tokens += ev_in
-				ctx = ev_in + ev_cr + (ev.get("cache_creation") or 0)
-				if len(start_reqs) < START_REQUESTS:
-					start_reqs.append([ev_in, ev_cr, ev.get("cache_creation") or 0, ev.get("output") or 0])
-				peak, last = max(peak, ctx), ctx
-				first = first or ctx
-				model = ev.get("model") or model
-				effort = ev.get("effort") or ev.get("reasoning_effort") or ""
-				for cname, cargs in ev.get("tool_uses") or []:
-					if cname == "Read":
-						reads[_read_key(cargs)] += 1
-					if cname == "Agent":
-						brief_chars += len(str((cargs or {}).get("prompt") or ""))
-			elif ek == "tool_use_only":
-				cname, cargs = ev.get("tool"), ev.get("args") or {}
+	for ev in P.parse_transcript(fmt, path, include_timing=True):
+		ts = ev.get("ts")
+		ek = ev.get("kind")
+		timing.observe(ts, ek)
+		if ek == "request":
+			req_index += 1
+			ev_in = ev.get("input") or 0
+			ev_cr = ev.get("cache_read") or 0
+			usage["input_tokens"] += ev_in
+			usage["cache_read_input_tokens"] += ev_cr
+			usage["cache_creation_input_tokens"] += ev.get("cache_creation") or 0
+			usage["output_tokens"] += ev.get("output") or 0
+			if ev_in >= COLD_SPIKE_THRESHOLD and ev_cr == 0:
+				cold_spikes += 1
+				cold_tokens += ev_in
+			ctx = ev_in + ev_cr + (ev.get("cache_creation") or 0)
+			if len(start_reqs) < START_REQUESTS:
+				start_reqs.append([ev_in, ev_cr, ev.get("cache_creation") or 0, ev.get("output") or 0])
+			peak, last = max(peak, ctx), ctx
+			first = first or ctx
+			model = ev.get("model") or model
+			effort = ev.get("effort") or ev.get("reasoning_effort") or ""
+			for cname, cargs in ev.get("tool_uses") or []:
 				if cname == "Read":
 					reads[_read_key(cargs)] += 1
 				if cname == "Agent":
-					brief_chars += len(str(cargs.get("prompt") or ""))
-			elif ek == "tool_result":
-				cname = ev.get("tool") or "?"
-				summ = short(ev.get("args") or {})
-				t_use = _ts(ev.get("t_use"))
-				t_res = _ts(ts)
-				sec = max(t_res - t_use, 0) if t_use is not None and t_res is not None else 0
-				results.append((req_index, ev.get("chars") or 0, cname, summ, sec, t_res, model))
-	else:
-		for line in _transcript_lines(path):
-			try:
-				r = json.loads(line)
-			except ValueError:
-				continue
-			if not isinstance(r, dict):
-				continue
-			ts = r.get("timestamp")
-			timing.observe(ts, r.get("type"))
-			m = r.get("message") or {}
-			if r.get("type") == "assistant":
-				mid = m.get("id")
-				u = m.get("usage")
-				if u and mid not in seen_ids:
-					seen_ids.add(mid)
-					req_index += 1
-					for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"):
-						usage[k] += u.get(k) or 0
-					u_in = u.get("input_tokens") or 0
-					u_cr = u.get("cache_read_input_tokens") or 0
-					if u_in >= COLD_SPIKE_THRESHOLD and u_cr == 0:
-						cold_spikes += 1
-						cold_tokens += u_in
-					ctx = u_in + u_cr + (u.get("cache_creation_input_tokens") or 0)
-					if len(start_reqs) < START_REQUESTS:
-						start_reqs.append([u_in, u_cr, u.get("cache_creation_input_tokens") or 0, u.get("output_tokens") or 0])
-					peak, last = max(peak, ctx), ctx
-					first = first or ctx
-					model = m.get("model") or model
-					effort = m.get("effort") or m.get("reasoning_effort") or ""
-				for c in m.get("content") or []:
-					if isinstance(c, dict) and c.get("type") == "tool_use":
-						tools[c.get("id")] = (c.get("name"), short(c.get("input")), req_index, _ts(ts))
-						if c.get("name") == "Read":
-							reads[_read_key(c.get("input"))] += 1
-						if c.get("name") == "Agent":
-							brief_chars += len(str((c.get("input") or {}).get("prompt") or ""))
-			elif r.get("type") == "user" and isinstance(m.get("content"), list):
-				for c in m["content"]:
-					if isinstance(c, dict) and c.get("type") == "tool_result":
-						name, summ, _, t_use = tools.get(c.get("tool_use_id"), ("?", "", 0, None))
-						n = result_len(c.get("content"))
-						t_res = _ts(ts)
-						sec = max(t_res - t_use, 0) if t_use is not None and t_res is not None else 0
-						results.append((req_index, n, name, summ, sec, t_res, model))
+					brief_chars += len(str((cargs or {}).get("prompt") or ""))
+		elif ek == "tool_use_only":
+			cname, cargs = ev.get("tool"), ev.get("args") or {}
+			if cname == "Read":
+				reads[_read_key(cargs)] += 1
+			if cname == "Agent":
+				brief_chars += len(str((cargs if isinstance(cargs, dict) else {}).get("prompt") or ""))
+		elif ek == "tool_result":
+			cname = ev.get("tool") or "?"
+			summ = short(ev.get("args") or {})
+			t_use = _ts(ev.get("t_use"))
+			t_res = _ts(ts)
+			sec = max(t_res - t_use, 0) if t_use is not None and t_res is not None else 0
+			results.append((req_index, ev.get("chars") or 0, cname, summ, sec, t_res, model))
 	acts = defaultdict(lambda: [0, 0, 0, 0])	# 10.2.0: per activity: calls, result chars, cost weight, seconds
 	targets = defaultdict(lambda: [0, 0, 0, 0])	# 10.2.0: per (tool, target)
 	# Capture the result hour and model without storing additional tool inputs or outputs.
@@ -365,10 +289,12 @@ def analyse(path, kind, provider=None):
 	big.sort(reverse=True)
 	total_in = usage["input_tokens"] + usage["cache_read_input_tokens"] + usage["cache_creation_input_tokens"]
 	try:
-		rel = os.path.relpath(path, PROJ) if os.path.abspath(path).startswith(os.path.abspath(PROJ)) else path
+		folder = next((d for d in (p.transcript_dir(CWD) for p in P.iter_providers())
+		               if d and os.path.abspath(path).startswith(os.path.abspath(d))), None)
+		rel = os.path.relpath(path, folder) if folder else path
 	except ValueError:
 		rel = path
-	if kind == "session" and model == "codex-auto-review":	# T80: the approval reviewer is not a session: counted as its own kind "review"
+	if kind == "session" and model in P.review_models():	# T80: the approval reviewer is not a session: counted as its own kind "review"
 		kind = "review"
 	return {
 		"file": rel, "provider": prov, "kind": kind, "model": model, **timing.summary(),
@@ -390,20 +316,8 @@ def analyse(path, kind, provider=None):
 
 
 def session_files(sid):
-	"""List (path, kind) of a Claude session transcript and its sub-agent transcripts."""
-	main = os.path.join(PROJ, sid + ".jsonl")
-	out = [(main, "session")] if os.path.exists(main) else []
-	for p in sorted(glob.glob(os.path.join(PROJ, sid, "subagents", "*.jsonl"))):
-		kind = "agent"
-		meta = p[:-6] + ".meta.json"
-		try:
-			with open(meta, encoding="utf-8") as mf:
-				mj = json.load(mf)
-			kind = "agent:" + (mj.get("description") or "")[:40] + ":" + (mj.get("model") or "")
-		except Exception:
-			pass
-		out.append((p, kind))
-	return out
+	"""List (path, kind) of the session SID and its sub-agents in the transcript folder of this project."""
+	return [entry for prov in P.iter_providers() for entry in prov.session_files(CWD, sid)]
 
 
 def fmt(row):
@@ -459,7 +373,7 @@ def summary(days):
 		print("ledger empty:", LEDGER); return
 	tot = Counter(); tw = defaultdict(Counter); files = Counter()
 	for r in rows:
-		if r["kind"] == "session" and r.get("model") == "codex-auto-review":	# rows recorded before T80
+		if r["kind"] == "session" and r.get("model") in P.review_models():	# rows recorded before T80
 			r = dict(r, kind="review")
 		grp = "session" if r["kind"] == "session" else ("review" if r["kind"] == "review" else "agent")
 		tot[grp + "_in"] += r["total_in"]; tot[grp + "_out"] += r["output"]; tot[grp + "_n"] += 1
@@ -515,7 +429,7 @@ def collect(sids, echo):
 	rows = []
 	for sid in sids:
 		for p, kind in session_files(sid):
-			row = analyse(p, kind, provider="claude")
+			row = analyse(p, kind)	# provider from the transcript format
 			row["session"] = sid
 			rows.append(row)
 			if echo:
@@ -523,11 +437,16 @@ def collect(sids, echo):
 	return rows
 
 
+def _checked():
+	"""Return "no transcript found (checked <labels of the providers with transcripts>)"."""
+	return "no transcript found (checked %s)" % ", ".join(p.LABEL or p.NAME for p in P.iter_providers() if p.TRANSCRIPT_FORMATS)
+
+
 def brief(provider=None):
 	"""Record the newest session with its sub-agents and print the three summary lines."""
 	s = newest_session(provider=provider)
 	if not s:
-		print("stats: no transcript found (checked Claude, Gemini/Antigravity, GPT/Codex)")
+		print("stats: " + _checked())
 		return
 	sid = s["sid"]
 	rows = collect_sessions([s], False)
@@ -537,7 +456,7 @@ def brief(provider=None):
 	ags = [r for r in rows if r["kind"] not in ("session", "review")]
 	if ses:
 		r = ses[0]
-		extra = f" [{r.get('provider')}:{r['model']}]" if r.get("provider") and r.get("provider") != "claude" else ""
+		extra = f" [{r.get('provider')}:{r['model']}]" if r.get("provider") and r.get("provider") != P.DEFAULT_PROVIDER else ""
 		print(f"stats: session {sid[:8]} req={r['requests']} in={k(r['total_in'])} out={k(r['output'])} base_ctx={k(r['base_context'])} peak_ctx={k(r['peak_context'])}{extra}")
 	if ags:
 		big = max(ags, key=lambda r: r["peak_context"])
@@ -593,7 +512,7 @@ def main():
 	if cmd == "backfill":
 		ss = all_sessions(provider=prov)
 		if not ss:
-			print("no transcript found (checked Claude, Gemini/Antigravity, GPT/Codex)"); return
+			print(_checked()); return
 		rows = collect_sessions(ss, False)
 		upsert(rows)
 		n_sess = sum(1 for r in rows if r["kind"] == "session")
@@ -613,7 +532,7 @@ def main():
 	else:
 		picked = ss[:1]
 	if not picked:
-		print("no transcript found (checked Claude, Gemini/Antigravity, GPT/Codex)"); return
+		print(_checked()); return
 	rows = collect_sessions(picked, len(picked) == 1)
 	if cmd == "record":
 		upsert(rows)

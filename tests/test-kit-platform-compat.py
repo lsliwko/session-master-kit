@@ -1,0 +1,693 @@
+#!/usr/bin/env python3
+"""Tests of platform_compat.py: every function on each OS branch (PLATFORM patched, system calls stubbed), lock contention and release by
+a dead holder, detached spawn and process-group kill of children the test starts itself.
+Usage: python3 -I test-kit-platform-compat.py [KIT_ROOT]"""
+import importlib.util, io, json, os, signal, subprocess, sys, tempfile, time, types, unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[1]
+_spec = importlib.util.spec_from_file_location("kit_platform_compat_t", str(ROOT / "session-master-kit" / "platform_compat.py"))
+PC = importlib.util.module_from_spec(_spec)
+sys.modules["kit_platform_compat_t"] = PC
+_spec.loader.exec_module(PC)
+POSIX = os.name == "posix"
+SLEEP = [sys.executable, "-I", "-c", "import time;time.sleep(60)"]
+
+
+class Branches(unittest.TestCase):
+	"""PLATFORM decides every branch."""
+
+	def test_platform_name_and_windows_flag(self):
+		"""platform_name follows PLATFORM; is_windows is true only for win*."""
+		for name, win in (("win32", True), ("linux", False), ("darwin", False)):
+			with mock.patch.object(PC, "PLATFORM", name):
+				self.assertEqual(PC.platform_name(), name)
+				self.assertEqual(PC.is_windows(), win)
+
+	def test_has_proc_only_on_linux(self):
+		"""/proc is used on linux only."""
+		with mock.patch.object(PC, "PLATFORM", "darwin"):
+			self.assertFalse(PC.has_proc())
+		with mock.patch.object(PC, "PLATFORM", "linux"), mock.patch.object(PC.os.path, "isdir", return_value=True):
+			self.assertTrue(PC.has_proc())
+
+	def test_path_separator_helpers(self):
+		"""posix_path / strip_trailing_sep / path_under normalise separators of either kind."""
+		self.assertEqual(PC.posix_path("a\\b\\c.txt"), "a/b/c.txt")
+		self.assertEqual(PC.posix_path("a\\b/c\\d"), "a/b/c/d")
+		self.assertEqual(PC.posix_path("a/b/c"), "a/b/c")
+		self.assertEqual(PC.posix_path(""), "")
+		self.assertEqual(PC.posix_path(None), "")
+		self.assertEqual(PC.posix_path("\\\\host\\share\\f"), "//host/share/f")
+		self.assertEqual(PC.strip_trailing_sep("a/b/\\/"), "a/b")
+		self.assertEqual(PC.strip_trailing_sep("a\\b"), "a\\b")
+		self.assertEqual(PC.strip_trailing_sep(""), "")
+		self.assertTrue(PC.path_under("/r/x/y", "/r/x"))
+		self.assertTrue(PC.path_under("/r/x", "/r/x"))
+		self.assertTrue(PC.path_under("/r/x/y", "/r/x/"))
+		self.assertTrue(PC.path_under("/r/x/y", "/r/x" + os.sep))
+		self.assertFalse(PC.path_under("/r/xy", "/r/x"))
+		self.assertFalse(PC.path_under("", "/r/x"))
+
+	def test_tokens_and_exe_name(self):
+		"""Windows tokens are quote-aware and the exe name loses .exe and case; POSIX splits on whitespace."""
+		cmd = '"C:\\Program Files\\Claude\\Claude.EXE" --x 1'
+		with mock.patch.object(PC, "PLATFORM", "win32"):
+			self.assertEqual(PC.cmd_tokens(cmd), ["C:\\Program Files\\Claude\\Claude.EXE", "--x", "1"])
+			self.assertEqual(PC.exe_name(cmd), "claude")
+			self.assertEqual(PC.regex_flags(), __import__("re").IGNORECASE)
+		with mock.patch.object(PC, "PLATFORM", "linux"):
+			self.assertEqual(PC.cmd_tokens("/usr/bin/node a b"), ["/usr/bin/node", "a", "b"])
+			self.assertEqual(PC.exe_name("/usr/bin/node a b"), "node")
+			self.assertEqual(PC.exe_name(""), "")
+			self.assertEqual(PC.regex_flags(), 0)
+
+	def test_exe_base(self):
+		"""exe_base gives the plain program name on every OS: last path part, lower case, no .exe/.cmd/.bat/.com suffix."""
+		for name, want in (("opencode.EXE", "opencode"), ("C:\\npm\\gemini.cmd", "gemini"), ("/usr/bin/aider", "aider"),
+		                   ("run.bat", "run"), ("x.com", "x"), ("Claude", "claude"), ("node", "node"), ("", ""), (None, ""),
+		                   ("my.tool", "my.tool")):
+			self.assertEqual(PC.exe_base(name), want, name)
+
+	def test_detach_and_group_kwargs(self):
+		"""Windows creation flags vs a new POSIX session."""
+		with mock.patch.object(PC, "PLATFORM", "win32"):
+			self.assertEqual(PC.detach_kwargs()["creationflags"], 0x08000000 | 0x00000008 | 0x00000200)
+			self.assertEqual(PC.detach_kwargs_visible()["creationflags"], 0x00000008 | 0x00000200)
+			self.assertEqual(PC.group_kwargs(), {"creationflags": 0x00000200})
+		with mock.patch.object(PC, "PLATFORM", "linux"):
+			for fn in (PC.detach_kwargs, PC.detach_kwargs_visible, PC.group_kwargs):
+				self.assertEqual(fn(), {"start_new_session": True})
+
+	def test_keepawake_argv_per_os(self):
+		"""Windows: Python child; macOS: caffeinate; Linux: systemd-inhibit; none available: None."""
+		with mock.patch.object(PC, "PLATFORM", "win32"):
+			argv = PC.keepawake_argv(5)
+			self.assertIn("SetThreadExecutionState", argv[-1])
+			compile(argv[-1], "awake", "exec")
+		with mock.patch.object(PC, "PLATFORM", "darwin"), mock.patch.object(PC.shutil, "which", lambda n: "/x/" + n if n == "caffeinate" else None):
+			self.assertEqual(PC.keepawake_argv(5), ["caffeinate", "-dimsu", "-t", "5"])
+		with mock.patch.object(PC, "PLATFORM", "linux"), mock.patch.object(PC.shutil, "which", lambda n: "/x/" + n if n == "systemd-inhibit" else None):
+			argv = PC.keepawake_argv(5)
+			self.assertEqual(argv[0], "systemd-inhibit")
+			self.assertIn(PC.KEEPAWAKE_MARKER, argv[-1])
+		with mock.patch.object(PC, "PLATFORM", "linux"), mock.patch.object(PC.shutil, "which", return_value=None):
+			self.assertIsNone(PC.keepawake_argv(5))
+		self.assertTrue(PC.is_keepawake_cmd("caffeinate -dimsu"))
+		self.assertFalse(PC.is_keepawake_cmd("python x.py"))
+
+	def test_keepawake_python_argv(self):
+		"""A Python child exists on macOS and Windows only."""
+		with mock.patch.object(PC, "PLATFORM", "darwin"):
+			compile(PC.keepawake_python_argv(3)[-1], "awake", "exec")
+		with mock.patch.object(PC, "PLATFORM", "win32"):
+			compile(PC.keepawake_python_argv(3)[-1], "awake", "exec")
+		with mock.patch.object(PC, "PLATFORM", "linux"):
+			self.assertIsNone(PC.keepawake_python_argv(3))
+
+	def test_quote_and_mode_bits(self):
+		"""cmd.exe vs POSIX quoting; mode bits only off Windows (the claude hook template choice is in providers/claude.py)."""
+		self.assertFalse(hasattr(PC, "hook_template"))
+		with mock.patch.object(PC.os, "name", "nt"):
+			self.assertEqual(PC.quote_arg("a b"), '"a b"')
+			self.assertEqual(PC.mode_bits(os.stat(__file__)), 0)
+		with mock.patch.object(PC.os, "name", "posix"):
+			self.assertEqual(PC.quote_arg("a b"), "'a b'")
+			self.assertEqual(PC.mode_bits(os.stat(__file__)), os.stat(__file__).st_mode & 0o777)
+
+	def test_run_shell_capture_forms(self):
+		"""A list runs without a shell; a string uses cmd.exe (shell=True) on Windows and sh -c elsewhere."""
+		with mock.patch.object(PC.subprocess, "run") as run:
+			PC.run_shell_capture(["a", "b"])
+			self.assertEqual((run.call_args[0][0], run.call_args[1]["shell"]), (["a", "b"], False))
+			with mock.patch.object(PC, "PLATFORM", "win32"):
+				PC.run_shell_capture("dir")
+				self.assertEqual((run.call_args[0][0], run.call_args[1]["shell"]), ("dir", True))
+			with mock.patch.object(PC, "PLATFORM", "linux"):
+				PC.run_shell_capture("ls")
+				self.assertEqual((run.call_args[0][0], run.call_args[1]["shell"]), (["sh", "-c", "ls"], False))
+
+	def test_exec_replace(self):
+		"""Windows starts a child and exits; elsewhere os.execv replaces the process."""
+		with mock.patch.object(PC, "PLATFORM", "win32"), mock.patch.object(PC.subprocess, "Popen") as popen, \
+		     mock.patch.object(PC.os, "_exit", side_effect=SystemExit) as ex:
+			with self.assertRaises(SystemExit):
+				PC.exec_replace(["py", "x"])
+			popen.assert_called_once_with(["py", "x"])
+			ex.assert_called_once_with(0)
+		with mock.patch.object(PC, "PLATFORM", "linux"), mock.patch.object(PC.os, "execv") as ev:
+			PC.exec_replace(["py", "x"])
+			ev.assert_called_once_with(sys.executable, ["py", "x"])
+
+	def test_kill_tree_per_os(self):
+		"""Windows: taskkill /T; POSIX: killpg of the process group; the process itself is killed too."""
+		proc = mock.Mock(pid=4242)
+		with mock.patch.object(PC, "PLATFORM", "win32"), mock.patch.object(PC.subprocess, "run") as run:
+			PC.kill_tree(proc)
+			self.assertEqual(run.call_args[0][0], ["taskkill", "/F", "/T", "/PID", "4242"])
+			proc.kill.assert_called()
+		with mock.patch.object(PC, "PLATFORM", "linux"), mock.patch.object(PC.os, "killpg", create=True) as kg:
+			PC.kill_tree(proc)
+			kg.assert_called_once_with(4242, signal.SIGKILL)
+
+	def test_pid_alive_windows_never_signals(self):
+		"""On Windows the process table answers and os.kill is never called."""
+		rows = [{"pid": os.getpid()}, {"pid": 77}]
+		with mock.patch.object(PC, "PLATFORM", "win32"), mock.patch.object(PC, "_rows_win", return_value=rows), \
+		     mock.patch.object(PC.os, "kill", side_effect=AssertionError("kill")):
+			self.assertTrue(PC.pid_alive(77))
+			self.assertFalse(PC.pid_alive(78))
+		with mock.patch.object(PC, "PLATFORM", "win32"), mock.patch.object(PC, "_rows_win", return_value=[]):
+			self.assertIsNone(PC.pid_alive(78))
+
+	def test_pid_alive_posix(self):
+		"""kill(pid, 0): ok = True, missing = False, permission = None; bad input = None."""
+		with mock.patch.object(PC, "PLATFORM", "linux"):
+			with mock.patch.object(PC.os, "kill"):
+				self.assertTrue(PC.pid_alive(5))
+			with mock.patch.object(PC.os, "kill", side_effect=ProcessLookupError):
+				self.assertFalse(PC.pid_alive(5))
+			with mock.patch.object(PC.os, "kill", side_effect=PermissionError):
+				self.assertIsNone(PC.pid_alive(5))
+			self.assertIsNone(PC.pid_alive("x"))
+
+	def test_orphan_rules(self):
+		"""Windows: parent missing from the table; POSIX: parent is init."""
+		with mock.patch.object(PC, "PLATFORM", "win32"):
+			self.assertTrue(PC.is_orphan({"ppid": 9}, {1: {}}))
+			self.assertFalse(PC.is_orphan({"ppid": 1}, {1: {}}))
+			with mock.patch.object(PC, "_rows_win", return_value=[{"pid": 1}]):
+				self.assertFalse(PC.parent_gone({"ppid": 1}))
+				self.assertTrue(PC.parent_gone({"ppid": 9}))
+		with mock.patch.object(PC, "PLATFORM", "linux"):
+			self.assertTrue(PC.is_orphan({"ppid": 1}, {}))
+			self.assertFalse(PC.is_orphan({"ppid": 5}, {}))
+			self.assertTrue(PC.parent_gone({"ppid": 1}))
+
+	def test_process_table_dispatch(self):
+		"""list_processes / process_row pick the Windows, /proc or ps reader."""
+		with mock.patch.object(PC, "_rows_win", return_value=[{"pid": 3}]), mock.patch.object(PC, "PLATFORM", "win32"):
+			self.assertEqual(PC.list_processes(), [{"pid": 3}])
+			self.assertEqual(PC.process_row(3), {"pid": 3})
+			self.assertIsNone(PC.process_row(4))
+		with mock.patch.object(PC, "PLATFORM", "darwin"), mock.patch.object(PC, "_rows_ps", return_value=[{"pid": 5}]):
+			self.assertEqual(PC.list_processes(), [{"pid": 5}])
+			self.assertEqual(PC.process_row(5), {"pid": 5})
+		with mock.patch.object(PC, "PLATFORM", "linux"), mock.patch.object(PC, "has_proc", return_value=True), \
+		     mock.patch.object(PC, "_row_proc", return_value={"pid": 6}):
+			self.assertEqual(PC.process_row(6), {"pid": 6})
+
+	def test_cwd_known_and_environment(self):
+		"""Windows has no cwd and no environment text."""
+		with mock.patch.object(PC, "PLATFORM", "win32"):
+			self.assertFalse(PC.cwd_known())
+			self.assertIsNone(PC.proc_cwd(1))
+			self.assertEqual(PC.process_environment(1, "cmd"), "cmd")
+		with mock.patch.object(PC, "PLATFORM", "darwin"):
+			self.assertTrue(PC.cwd_known())
+			with mock.patch.object(PC.subprocess, "run", return_value=mock.Mock(stdout="E=1")) as run:
+				self.assertEqual(PC.process_environment(1, "cmd"), "E=1")
+				self.assertEqual(run.call_args[0][0][0], "ps")
+
+	def test_host_numbers(self):
+		"""Host uptime and process numbers: Linux /proc, Windows API, else unavailable."""
+		with mock.patch.object(PC, "PLATFORM", "darwin"):
+			self.assertEqual(PC.host_uptime()["status"], "unavailable")
+			self.assertEqual(PC.process_uptime(os.getpid())["status"], "unavailable")
+			self.assertIsNone(PC.process_sample(os.getpid()))
+		self.assertEqual(PC.process_uptime(0)["status"], "unavailable")
+		if sys.platform.startswith("linux"):
+			self.assertEqual(PC.host_uptime()["status"], "observed")
+			self.assertEqual(PC.process_uptime(os.getpid())["status"], "observed")
+			self.assertEqual(len(PC.process_sample(os.getpid())), 2)
+
+	def test_text_open_utf8_default_on_windows(self):
+		"""Windows text mode defaults to UTF-8; binary mode is untouched; other systems pass the arguments through."""
+		with mock.patch.object(PC.builtins, "open") as op:
+			with mock.patch.object(PC, "PLATFORM", "win32"):
+				PC.text_open("f")
+				self.assertEqual(op.call_args[0][3], "utf-8")
+				PC.text_open("f", "rb")
+				self.assertIsNone(op.call_args[0][3])
+			with mock.patch.object(PC, "PLATFORM", "linux"):
+				PC.text_open("f")
+				self.assertIsNone(op.call_args[0][3])
+
+
+class Https(unittest.TestCase):
+	"""urlopen_https retries with the system CA bundles on a certificate failure and never disables verification."""
+
+	def _fail(self):
+		"""An opener error as raised by a Python build without CA certificates."""
+		import urllib.error
+		return urllib.error.URLError("[SSL: CERTIFICATE_VERIFY_FAILED] unable to get local issuer certificate")
+
+	def test_default_context_first(self):
+		"""A working default context is used once, with no bundle loaded."""
+		calls = []
+		got = PC.urlopen_https("https://x.test/a", 5, opener=lambda u, t, c: calls.append(c) or "ok")
+		self.assertEqual((got, calls), ("ok", [None]))
+
+	def test_falls_back_to_system_bundle(self):
+		"""After a certificate failure the next existing bundle's verifying context is tried."""
+		import ssl
+		seen = []
+
+		def opener(u, t, c):
+			"""Fail with the default context, succeed with a bundle context."""
+			seen.append(c)
+			if c is None:
+				raise self._fail()
+			return "ok"
+		ctx = ssl.create_default_context()
+		with mock.patch.object(PC, "_ca_context", side_effect=lambda ssl_mod, p: ctx if p == PC.CA_BUNDLES[1] else None):
+			self.assertEqual(PC.urlopen_https("https://x.test/a", 5, opener=opener), "ok")
+		self.assertEqual(seen, [None, ctx])
+		self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+
+	def test_all_fail_names_the_fix(self):
+		"""Every option failing raises OSError that names Install Certificates.command and SSL_CERT_FILE."""
+		def opener(u, t, c):
+			"""Always a certificate failure."""
+			raise self._fail()
+		with mock.patch.object(PC, "_ca_context", return_value=None):
+			with self.assertRaises(OSError) as cm:
+				PC.urlopen_https("https://x.test/a", 5, opener=opener)
+		self.assertIn("Install Certificates.command", str(cm.exception))
+		self.assertIn("SSL_CERT_FILE", str(cm.exception))
+
+	def test_other_errors_and_plain_http_pass_through(self):
+		"""A non-certificate error is raised at once; non-https URLs get no context."""
+		import urllib.error
+		calls = []
+
+		def opener(u, t, c):
+			"""Count calls, fail with a connection error."""
+			calls.append(c)
+			raise urllib.error.URLError("connection refused")
+		with self.assertRaises(urllib.error.URLError):
+			PC.urlopen_https("https://x.test/a", 5, opener=opener)
+		self.assertEqual(calls, [None])
+		self.assertEqual(PC.urlopen_https("http://127.0.0.1/a", 5, opener=lambda u, t, c: c), None)
+
+	def test_missing_bundle_file_gives_no_context(self):
+		"""A bundle path that does not exist yields None (nothing is loaded or disabled)."""
+		import ssl
+		self.assertIsNone(PC._ca_context(ssl, "/nonexistent/ca.pem"))
+
+	def test_ssl_context_uses_bundle_when_default_store_is_empty(self):
+		"""ssl_context returns the default context when it has CAs, else the first loadable bundle of CA_BUNDLES."""
+		import ssl
+		empty, full = mock.Mock(), mock.Mock()
+		empty.cert_store_stats.return_value = {"x509_ca": 0}
+		full.cert_store_stats.return_value = {"x509_ca": 3}
+		with mock.patch.object(ssl, "create_default_context", return_value=full):
+			self.assertIs(PC.ssl_context(), full)
+		bundle = object()
+		with mock.patch.object(ssl, "create_default_context", return_value=empty), \
+		     mock.patch.object(PC, "_ca_context", side_effect=[None, bundle]):
+			self.assertIs(PC.ssl_context(), bundle)
+		with mock.patch.object(ssl, "create_default_context", return_value=empty), mock.patch.object(PC, "_ca_context", return_value=None):
+			self.assertIs(PC.ssl_context(), empty)
+
+
+class OsHelpers(unittest.TestCase):
+	"""text_kwargs, lower_priority, replace_atomic, load_average, O_BINARY, stop_process."""
+
+	def test_text_kwargs_are_utf8(self):
+		"""Text-mode subprocess output is decoded as UTF-8 with replacement on every OS."""
+		self.assertEqual(PC.text_kwargs(), {"encoding": "utf-8", "errors": "replace"})
+		r = subprocess.run([sys.executable, "-I", "-c", "import sys;sys.stdout.buffer.write(b'a\\xe2\\x82\\xac\\xff')"], capture_output=True, **PC.text_kwargs())
+		self.assertEqual(r.stdout, "a€�")
+
+	def test_lower_priority(self):
+		"""os.nice is used where it exists (returns True); without it the call is a no-op (False); a failing nice is swallowed."""
+		with mock.patch.object(PC.os, "nice", create=True) as nice:
+			self.assertTrue(PC.lower_priority())
+			nice.assert_called_once_with(19)
+			nice.side_effect = OSError
+			self.assertFalse(PC.lower_priority())
+		with mock.patch.object(PC, "os", types.SimpleNamespace()):
+			self.assertFalse(PC.lower_priority())
+
+	def test_replace_atomic(self):
+		"""Plain replace works; on Windows a PermissionError is retried until the target is free, then raised; POSIX raises at once."""
+		with tempfile.TemporaryDirectory() as d:
+			a, b = os.path.join(d, "a"), os.path.join(d, "b")
+			Path(a).write_text("x")
+			PC.replace_atomic(a, b)
+			self.assertEqual(Path(b).read_text(), "x")
+		real = os.replace
+		calls = []
+
+		def flaky(src, dst):
+			"""Fail twice with PermissionError, then succeed."""
+			calls.append(1)
+			if len(calls) < 3:
+				raise PermissionError("held")
+			return real(src, dst)
+
+		with tempfile.TemporaryDirectory() as d:
+			a, b = os.path.join(d, "a"), os.path.join(d, "b")
+			Path(a).write_text("y")
+			with mock.patch.object(PC, "PLATFORM", "win32"), mock.patch.object(PC.os, "replace", flaky), mock.patch.object(PC.time, "sleep"):
+				PC.replace_atomic(a, b)
+			self.assertEqual((len(calls), Path(b).read_text()), (3, "y"))
+		with mock.patch.object(PC, "PLATFORM", "win32"), mock.patch.object(PC.os, "replace", side_effect=PermissionError), \
+		     mock.patch.object(PC.time, "sleep"):
+			with self.assertRaises(PermissionError):
+				PC.replace_atomic("a", "b", retries=2)
+		with mock.patch.object(PC, "PLATFORM", "linux"), mock.patch.object(PC.os, "replace", side_effect=PermissionError) as rep:
+			with self.assertRaises(PermissionError):
+				PC.replace_atomic("a", "b")
+			self.assertEqual(rep.call_count, 1)
+
+	def test_load_average(self):
+		"""The 1-minute load, or None when the OS has no getloadavg."""
+		with mock.patch.object(PC.os, "getloadavg", create=True, return_value=(1.5, 2.0, 3.0)):
+			self.assertEqual(PC.load_average(), 1.5)
+		with mock.patch.object(PC.os, "getloadavg", create=True, side_effect=OSError):
+			self.assertIsNone(PC.load_average())
+		with mock.patch.object(PC, "os", types.SimpleNamespace()):
+			self.assertIsNone(PC.load_average())
+
+	def test_o_binary(self):
+		"""O_BINARY is the os flag where it exists, else 0."""
+		self.assertEqual(PC.O_BINARY, getattr(os, "O_BINARY", 0))
+
+	@unittest.skipUnless(POSIX, "SIGTERM")
+	def test_stop_process_stops_a_child(self):
+		"""stop_process terminates a child the test starts; a missing pid is ignored."""
+		p = subprocess.Popen(SLEEP)
+		try:
+			PC.stop_process(p.pid)
+			self.assertEqual(p.wait(timeout=10), -signal.SIGTERM)
+		finally:
+			p.kill()
+			p.wait()
+		PC.stop_process(p.pid)
+
+
+class FilesAndPrograms(unittest.TestCase):
+	"""move_exclusive, find_program, user_data_dir, app_cache_folders, strip_root."""
+
+	def setUp(self):
+		"""One temp folder per test."""
+		self.tmp = tempfile.TemporaryDirectory()
+		self.addCleanup(self.tmp.cleanup)
+		self.a, self.b = os.path.join(self.tmp.name, "a"), os.path.join(self.tmp.name, "b")
+
+	def test_move_exclusive(self):
+		"""With and without hard links: the file moves, an existing target is never replaced and the source then stays."""
+		for error in (None, OSError("no hard links"), NotImplementedError(), AttributeError()):
+			with mock.patch.object(PC.os, "link", create=True, **({"side_effect": error} if error else {"wraps": os.link})):
+				Path(self.a).write_bytes(b"one\r\ntwo")
+				self.assertTrue(PC.move_exclusive(self.a, self.b), error)
+				self.assertEqual((os.path.exists(self.a), Path(self.b).read_bytes()), (False, b"one\r\ntwo"))
+				Path(self.a).write_bytes(b"new")
+				self.assertFalse(PC.move_exclusive(self.a, self.b), error)
+				self.assertEqual((Path(self.a).read_bytes(), Path(self.b).read_bytes()), (b"new", b"one\r\ntwo"))
+				os.remove(self.b)
+		os.remove(self.a)
+		with self.assertRaises(OSError):
+			PC.move_exclusive(self.a, self.b)
+		self.assertFalse(os.path.exists(self.b))
+
+	def test_find_program_order_and_folders(self):
+		"""$PATH, then $PACKAGES (nothing on Windows), then a folder, where Windows tries the launcher suffixes first."""
+		def search(have, platform):
+			"""Return (result, names asked) of one lookup when only the program path HAVE exists."""
+			asked = []
+
+			def which(name):
+				"""Record NAME and answer it when it is HAVE."""
+				asked.append(name.replace("\\", "/"))
+				return name if asked[-1] == have else None
+			with mock.patch.object(PC, "PLATFORM", platform), mock.patch.object(PC.shutil, "which", which):
+				return PC.find_program("tool", ("$PATH", "$PACKAGES", "/opt/t")), asked
+		self.assertEqual(search("tool", "linux"), ("tool", ["tool"]))
+		self.assertEqual(search("/usr/local/bin/tool", "darwin")[0], "/usr/local/bin/tool")
+		self.assertEqual(search(None, "linux"), (None, ["tool", "/opt/homebrew/bin/tool", "/usr/local/bin/tool", "/opt/t/tool"]))
+		found, asked = search("/opt/t/tool.cmd", "win32")
+		self.assertEqual((found.replace("\\", "/"), asked), ("/opt/t/tool.cmd", ["tool", "/opt/t/tool.exe", "/opt/t/tool.cmd"]))
+		self.assertEqual(search(None, "win32")[1][-1], "/opt/t/tool")
+
+	@unittest.skipUnless(POSIX, "file modes")
+	def test_find_program_needs_an_executable(self):
+		"""A file without the execute bit in a folder is not a program."""
+		Path(self.a).write_text("#!/bin/sh\n")
+		self.assertIsNone(PC.find_program("a", (self.tmp.name,)))
+		os.chmod(self.a, 0o755)
+		self.assertEqual(PC.find_program("a", (self.tmp.name,)), self.a)
+
+	def test_user_data_dir_and_cache_folders(self):
+		"""$XDG_DATA_HOME wins over ~/.local/share; the desktop cache folders are offered on macOS only."""
+		with mock.patch.dict(os.environ, {"XDG_DATA_HOME": self.a}):
+			self.assertEqual(PC.user_data_dir(), self.a)
+		with mock.patch.dict(os.environ, {"XDG_DATA_HOME": ""}):
+			self.assertEqual(PC.user_data_dir(), os.path.join(os.path.expanduser("~"), ".local", "share"))
+		for name, count in (("darwin", 2), ("linux", 0), ("win32", 0)):
+			with mock.patch.object(PC, "PLATFORM", name):
+				self.assertEqual(len(PC.app_cache_folders()), count)
+
+	def test_strip_root(self):
+		"""Paths below the root become relative; the backslash form only on Windows."""
+		with mock.patch.object(PC, "PLATFORM", "linux"):
+			self.assertEqual(PC.strip_root("cat /r/a /r/b/c /rx/d", "/r"), "cat a b/c /rx/d")
+			self.assertEqual(PC.strip_root("C:\\r\\a", "C:\\r"), "C:\\r\\a")
+		with mock.patch.object(PC, "PLATFORM", "win32"):
+			self.assertEqual(PC.strip_root("type C:\\r\\a C:\\r/b", "C:\\r"), "type a b")
+
+
+class WindowsLocks(unittest.TestCase):
+	"""The msvcrt branch of the lock functions with a stand-in msvcrt module."""
+
+	def setUp(self):
+		"""PLATFORM win32 and an msvcrt whose locking() fails as often as self.busy says."""
+		self.busy, self.modes = 0, []
+		fake = types.SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=self._locking)
+		for patch in (mock.patch.object(PC, "PLATFORM", "win32"), mock.patch.dict(sys.modules, {"msvcrt": fake}),
+		              mock.patch.object(PC.time, "sleep")):
+			patch.start()
+			self.addCleanup(patch.stop)
+		tmp = tempfile.TemporaryDirectory()
+		self.addCleanup(tmp.cleanup)
+		self.path = os.path.join(tmp.name, "log")
+
+	def _locking(self, fd, mode, size):
+		"""Stand-in of msvcrt.locking: OSError while the lock is busy."""
+		self.modes.append(mode)
+		if self.busy > 0:
+			self.busy -= 1
+			raise OSError("held")
+
+	def test_wait_try_release(self):
+		"""lock_ex polls until the byte is free or the timeout is over; lock_try answers at once; lock_un swallows errors."""
+		with open(self.path, "a+b") as f:
+			self.busy = 2
+			self.assertTrue(PC.lock_ex(f))
+			self.assertEqual(self.modes, [2, 2, 2])
+			self.busy = 1
+			self.assertFalse(PC.lock_ex(f, timeout=0))
+			self.busy = 1
+			self.assertFalse(PC.lock_try(f))
+			self.assertTrue(PC.lock_try(f))
+			self.busy = 1
+			PC.lock_un(f)
+			PC.lock_un(f)
+			self.assertEqual(self.modes[-2:], [0, 0])
+
+	def test_append_uses_a_sidecar_lock(self):
+		"""append_locked locks PATH.lock, so readers can still open PATH."""
+		f, guard = PC.append_locked(self.path)
+		f.write("x\n")
+		PC.close_locked(f, guard)
+		self.assertEqual((Path(self.path).read_text(), os.path.exists(self.path + ".lock"), guard.closed), ("x\n", True, True))
+
+	def test_best_effort_never_raises(self):
+		"""A lock call that fails leaves the file unlocked without an error."""
+		for error in (ImportError, OSError):
+			with mock.patch.object(PC, "lock_ex", side_effect=error):
+				self.assertIsNone(PC.lock_best_effort(None))
+
+
+class ProcessTables(unittest.TestCase):
+	"""The Windows and Linux process tables from stand-in sources."""
+
+	def _win(self, *outputs):
+		"""Return _rows_win() for the PowerShell answers OUTPUTS (bytes, or an exception), with an empty cache."""
+		answers = [o if isinstance(o, Exception) else types.SimpleNamespace(stdout=o) for o in outputs]
+		with mock.patch.object(PC, "_WIN_CACHE", [0.0, []]), mock.patch.object(PC.subprocess, "run", side_effect=answers):
+			first = PC._rows_win()
+			self.assertEqual(PC._rows_win() if first else first, first)	# the second call is answered from the cache
+			return first
+
+	def test_windows_table(self):
+		"""A list or a single object is read; pwsh is tried when powershell fails; no answer gives no rows."""
+		row = {"p": 7, "pp": 1, "c": "x.exe -a", "s": int(time.time()) - 50}
+		got = self._win(json.dumps([row, {"p": 8, "pp": 7, "c": None, "s": 0}]).encode())
+		self.assertEqual([(r["pid"], r["ppid"], r["cmd"]) for r in got], [(7, 1, "x.exe -a"), (8, 7, "")])
+		self.assertIn(got[0]["age"], range(49, 60))
+		self.assertEqual(got[1]["age"], 0)
+		self.assertEqual([r["pid"] for r in self._win(OSError("no powershell"), json.dumps(row).encode())], [7])
+		self.assertEqual(self._win(OSError(), b"not json"), [])
+
+	def test_windows_parent_and_command_line(self):
+		"""parent_gone and command_line_of read the Windows table."""
+		rows = [{"pid": 7, "ppid": 1, "cmd": "x.exe"}]
+		with mock.patch.object(PC, "PLATFORM", "win32"), mock.patch.object(PC, "_rows_win", return_value=rows), \
+		     mock.patch.object(PC.builtins, "open", side_effect=OSError):
+			self.assertTrue(PC.parent_gone({"ppid": 99}))
+			self.assertFalse(PC.parent_gone({"ppid": 7}))
+
+	def _proc(self, files):
+		"""Patch open() so that only the /proc texts FILES (path -> bytes) exist."""
+		real = open
+
+		def fake(path, mode="r", *a, **k):
+			"""Open a /proc text of FILES, or any other file for real."""
+			if not str(path).startswith("/proc/"):
+				return real(path, mode, *a, **k)
+			if path not in files:
+				raise OSError(path)
+			return io.BytesIO(files[path]) if "b" in mode else io.StringIO(files[path].decode())
+		return mock.patch("builtins.open", fake)
+
+	def test_linux_table(self):
+		"""Rows come from /proc/PID/stat and cmdline; a zombie, a cut line and a vanished process are skipped."""
+		def stat(pid, name, state="S", start=1000):
+			"""Return one /proc/PID/stat text."""
+			return ("%d (%s) %s 1 " % (pid, name, state) + "0 " * 17 + "%d 0 0" % start).encode()
+		files = {"/proc/uptime": b"60.0 1.0", "/proc/5/stat": stat(5, "my (app)"), "/proc/5/cmdline": b"/bin/app\0--go\0",
+		         "/proc/6/stat": stat(6, "kworker"), "/proc/6/cmdline": b"", "/proc/7/stat": stat(7, "dead", "Z"),
+		         "/proc/7/cmdline": b"", "/proc/8/stat": b"8 (cut) S 1", "/proc/8/cmdline": b"", "/proc/5/environ": b"A=1\0B=2\0"}
+		with mock.patch.object(PC, "has_proc", return_value=True), mock.patch.object(PC, "PLATFORM", "linux"), self._proc(files), \
+		     mock.patch.object(PC.os, "sysconf", create=True, return_value=100), \
+		     mock.patch.object(PC.os, "listdir", return_value=["5", "6", "7", "8", "9", "self"]):
+			rows = PC.list_processes()
+			self.assertEqual([(r["pid"], r["ppid"], r["cmd"], r["age"]) for r in rows], [(5, 1, "/bin/app --go", 50), (6, 1, "[kworker]", 50)])
+			self.assertEqual(PC.process_row(5), rows[0])
+			self.assertIsNone(PC.process_row(9))
+			self.assertEqual(PC.process_environment(5, "cmd"), "cmd A=1 B=2 ")
+			self.assertEqual(PC.process_environment(9, "cmd"), "cmd")
+			self.assertEqual(PC.command_line_of(5), "/bin/app\0--go\0")
+			del files["/proc/uptime"]
+			self.assertEqual({r["age"] for r in PC.list_processes()}, {0})
+			with mock.patch.object(PC.os, "readlink", create=True, side_effect=["/work", OSError]):
+				self.assertEqual((PC.proc_cwd(5), PC.proc_cwd(9)), ("/work", None))
+
+	def test_ps_and_lsof_fallbacks(self):
+		"""Without /proc the rows come from `ps` and the folder from `lsof`; a failing tool gives an empty answer."""
+		line = "   12     1 1-02:03:04 Mon Dec 14 10:00:00 2026 /bin/app --go\nnoise\n"
+		with mock.patch.object(PC, "PLATFORM", "freebsd"):
+			with mock.patch.object(PC.subprocess, "run", return_value=types.SimpleNamespace(stdout=line)):
+				self.assertEqual(PC.process_row(12), {"pid": 12, "ppid": 1, "cmd": "/bin/app --go", "start": "Mon Dec 14 10:00:00 2026", "age": 93784})
+			with mock.patch.object(PC.subprocess, "run", return_value=types.SimpleNamespace(stdout="p12\nfcwd\nn/work\n")):
+				self.assertEqual(PC.proc_cwd(12), "/work")
+			with mock.patch.object(PC.subprocess, "run", side_effect=OSError), mock.patch.object(PC.builtins, "open", side_effect=OSError):
+				self.assertEqual(PC.list_processes(), [])
+				self.assertEqual((PC.proc_cwd(12), PC.command_line_of(12), PC.process_environment(12, "cmd")), (None, None, "cmd"))
+
+
+@unittest.skipUnless(POSIX, "flock and process groups")
+class RealProcesses(unittest.TestCase):
+	"""Real locks, spawn and kill with children the test starts."""
+
+	def test_lock_contention_and_release(self):
+		"""A second handle cannot lock while the first holds it; unlock frees it."""
+		with tempfile.TemporaryDirectory() as d:
+			p = os.path.join(d, "l")
+			with open(p, "a+") as a, open(p, "a+") as b:
+				PC.lock_ex(a)
+				self.assertFalse(PC.lock_try(b))
+				PC.lock_un(a)
+				self.assertTrue(PC.lock_try(b))
+				PC.lock_un(b)
+
+	def test_lock_of_dead_holder_is_free(self):
+		"""A lock held by a killed process is released with it (no stale lock file blocks a new holder)."""
+		with tempfile.TemporaryDirectory() as d:
+			p = os.path.join(d, "l")
+			code = "import fcntl,sys,time\nf=open(sys.argv[1],'a+');fcntl.flock(f,fcntl.LOCK_EX);print('held',flush=True);time.sleep(60)"
+			child = subprocess.Popen([sys.executable, "-I", "-c", code, p], stdout=subprocess.PIPE)
+			try:
+				self.assertEqual(child.stdout.readline().strip(), b"held")
+				with open(p, "a+") as f:
+					self.assertFalse(PC.lock_try(f))
+					child.kill()
+					child.wait()
+					self.assertTrue(PC.lock_try(f))
+					PC.lock_un(f)
+			finally:
+				child.kill()
+				child.wait()
+				child.stdout.close()
+
+	def test_append_locked_roundtrip(self):
+		"""append_locked / close_locked append a line under the lock and release it."""
+		with tempfile.TemporaryDirectory() as d:
+			p = os.path.join(d, "a.jsonl")
+			f, g = PC.append_locked(p)
+			f.write(json.dumps({"x": 1}) + "\n")
+			PC.close_locked(f, g)
+			f, g = PC.append_locked(p)
+			f.write("{}\n")
+			PC.close_locked(f, g)
+			with open(p) as fh:
+				self.assertEqual(len(fh.read().splitlines()), 2)
+
+	def test_spawn_detached_and_stop(self):
+		"""spawn_detached returns the pid of a live child whose parent is init; terminate stops it."""
+		with tempfile.TemporaryDirectory() as d:
+			pid = PC.spawn_detached(SLEEP, os.path.join(d, "out.log"))
+			try:
+				self.assertTrue(PC.pid_alive(pid))
+				self.assertTrue(PC.pid_running(pid))
+				deadline = time.time() + 5
+				row = None
+				while time.time() < deadline:
+					row = PC.process_row(pid)
+					if row and row["ppid"] == 1:
+						break
+					time.sleep(0.1)
+				self.assertTrue(row and PC.parent_gone(row))
+			finally:
+				PC.stop_process(pid)
+			deadline = time.time() + 5
+			while time.time() < deadline and PC.process_row(pid):
+				time.sleep(0.1)
+			self.assertIsNone(PC.process_row(pid))
+
+	def test_kill_tree_kills_group(self):
+		"""kill_tree stops a child started with group_kwargs together with its own child."""
+		code = "import subprocess,sys,time\nc=subprocess.Popen([sys.executable,'-I','-c','import time;time.sleep(60)'])\nprint(c.pid,flush=True)\ntime.sleep(60)"
+		proc = subprocess.Popen([sys.executable, "-I", "-c", code], stdout=subprocess.PIPE, **PC.group_kwargs())
+		grand = int(proc.stdout.readline())
+		try:
+			PC.kill_tree(proc)
+			proc.wait(timeout=5)
+			deadline = time.time() + 5
+			while time.time() < deadline and PC.pid_alive(grand) and PC.process_row(grand):
+				time.sleep(0.1)
+			self.assertIsNone(PC.process_row(grand))
+		finally:
+			proc.stdout.close()
+			try:
+				os.kill(grand, signal.SIGKILL)
+			except OSError:
+				pass
+
+	def test_own_process_visible(self):
+		"""The process table lists this process with its working directory and command line."""
+		row = PC.process_row(os.getpid())
+		self.assertIsNotNone(row)
+		self.assertTrue(any(r["pid"] == os.getpid() for r in PC.list_processes()))
+		cwd = PC.proc_cwd(os.getpid())
+		self.assertTrue(cwd and os.path.samefile(cwd, os.getcwd()))
+		self.assertTrue(PC.command_line_of(os.getpid()))
+		self.assertIn("test-kit-platform-compat", PC.process_environment(os.getpid(), "") + " test-kit-platform-compat")
+
+
+if __name__ == "__main__":
+	unittest.main(verbosity=1)

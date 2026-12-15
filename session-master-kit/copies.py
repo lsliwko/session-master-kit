@@ -1,24 +1,28 @@
 """Parallel working copies for projects without branches (session-master kit submodule, lazy-loaded by master.py).
 
-Several agents can change the same repository at the same time when each one works in its own local clone. `copy JOB` makes
-that clone from the committed HEAD of the source repository and records it in the copies registry (<state dir>/copies.json).
-`merge-copies JOB...` brings the results back, one copy after the other:
+Several agents can change the same folder tree at the same time when each one works in its own local copy. `copy JOB` copies the
+source folder (git-free: any folder tree; Python standard library only) and records it in the copies registry
+(<state dir>/copies.json). `merge-copies JOB...` brings the results back, one copy after the other:
 
-  1. export: every change of the copy (new files included, ignored files excluded) against the commit it was cloned from, as
-     one binary patch. A temporary index is used, so the copy's own index and history stay untouched.
-  2. follow renames: files the target renamed or moved since that commit (committed, staged or unstaged) are looked up with
-     `git diff -M`, and the patch headers are rewritten to the new paths; new files go into a moved folder as well.
-  3. apply: `git apply --3way` into the target's working tree and index. Nothing is committed.
+  1. base: `copy` hashes every file it copies (sha256, size, mtime, mode) into the manifest <state>/copies/base/JOB.json and keeps
+     the text files up to 1 MiB in <state>/copies/base/JOB.zip (deflate, about a third of their size), so the merge knows the
+     common ancestor of every file.
+  2. scan: the copy is compared with its manifest: new, changed and deleted files (files matching the ignore list are left out).
+  3. merge, file by file against the target ("ours"; the copy is "theirs"): only the copy changed -> take it; target equal to the
+     copy -> nothing; both changed -> a 3-way line merge (difflib) where non-overlapping hunks merge and overlapping hunks become
+     conflict markers. A file new on both sides with different content, a file the copy changed but the target deleted (or the
+     reverse) and a binary or oversized file changed on both sides stop the merge before anything is written.
+     A rename counts as delete + add (no rename following).
   4. test: the configured test command runs after each copy.
 
 Output is one line per copy (applied or skipped, files, test PASS/FAIL counts, keep-both hunks, conflicted files with their hunk
-counts); `--verbose` adds the detail lines (header, rename notes, test command and log). `--keep-both` resolves conflict hunks in
-which both sides only ADD lines at the same place (command lists, usage lines, test registrations): ours first, then theirs, the
-file is staged again and each resolved hunk is reported; edit/edit conflicts still stop the merge. When no test command is given
-and the target holds tests/test-kit.sh, `tests/test-kit.sh --summary` runs once after the last copy.
+counts); `--verbose` adds the detail lines (header, test command and log). `--keep-both` resolves conflict hunks in which both sides
+only ADD lines at the same place (command lists, usage lines, test registrations): ours first, then theirs, each resolved hunk is
+reported; edit/edit conflicts still stop the merge. When no test command is given and the target holds tests/test-kit.sh and bash
+exists, `tests/test-kit.sh --summary` runs once after the last copy.
 
-The merge stops at the first conflict, refused patch or failed test run and prints what to do next. Running the same command
-again after resolving (and staging) the conflict resumes: copies already applied with the same changes are skipped.
+The merge stops at the first conflict, refused copy or failed test run and prints what to do next. Running the same command
+again after resolving the markers resumes: copies already applied with the same changes are skipped. Nothing is committed.
 
 Usage:
   python3 -I session-master-kit/master.py copy JOB [--source DIR] [--dest DIR]
@@ -26,8 +30,12 @@ Usage:
   python3 -I session-master-kit/master.py merge-copies JOB... [--target DIR] [--test CMD | --no-test] [--test-end] [--dry-run] [--force] [--keep-both] [--verbose]
 
 Config (session-master-config.json, all optional):
-  "copies": {"source": "DIR", "dir": "DIR/{job}/repo", "test": "CMD" or ["argv", ...]}
+  "copies": {"source": "DIR", "dir": "DIR/{job}/repo", "test": "CMD" or ["argv", ...], "ignore": ["glob", ...]}
+  ignore: names or relative paths (fnmatch) left out of copies and merges, on top of .git, __pycache__ and .DS_Store.
 """
+import collections
+import difflib
+import fnmatch
 import hashlib
 import json
 import os
@@ -36,8 +44,28 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
+import zipfile
+
+
+def _load_platform_compat():
+	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
+	mod = sys.modules.get("smk_platform_compat")
+	if mod is None:
+		import importlib.util as _ilu
+		prev = sys.dont_write_bytecode
+		sys.dont_write_bytecode = True
+		try:
+			spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
+			mod = _ilu.module_from_spec(spec)
+			sys.modules["smk_platform_compat"] = mod
+			spec.loader.exec_module(mod)
+		finally:
+			sys.dont_write_bytecode = prev
+	return mod
+
+
+PC = _load_platform_compat()
 
 M = globals().get("M")	# injected by master._submod()
 
@@ -48,47 +76,19 @@ USAGE = {
 	"merge-copies": "usage: master.py merge-copies JOB... [--target DIR] [--test CMD | --no-test] [--test-end] [--dry-run] [--force] [--keep-both] [--verbose]",
 }
 
-
-GIT_TIMEOUT_S = 900	# a git call that runs longer is reported as failed
 TEST_TIMEOUT_S = 3600	# a test command that runs longer is reported as FAIL
+BASE_TEXT_MAX = 1 << 20	# text files up to this size keep their base content for 3-way merges
+DIFF_COST_MAX = 5000000	# difflib work estimate (see _cost) above which a file is not merged line by line
+DEFAULT_IGNORE = (".git", "__pycache__", ".DS_Store")
+CHUNK = 1 << 20
+MARK_OURS, MARK_SEP, MARK_THEIRS = b"<<<<<<< ours\n", b"=======\n", b">>>>>>> theirs\n"
 
 
 class MergeStop(Exception):
 	"""A merge step that cannot continue; the message says why and what to do next."""
 
 
-# ---- git and registry helpers ----
-
-def _git(repo, args, env=None, binary=False, input_bytes=None):
-	"""Run `git -C REPO ARGS` (paths unquoted in the output); return (exit code, stdout, stderr), stdout as bytes when `binary`."""
-	full_env = dict(os.environ, **(env or {}))
-	full_env.setdefault("GIT_TERMINAL_PROMPT", "0")
-	try:
-		r = subprocess.run(["git", "-C", repo, "-c", "core.quotepath=false"] + list(args), input=input_bytes,
-		                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=full_env, timeout=GIT_TIMEOUT_S)
-	except OSError as ex:
-		return 127, (b"" if binary else ""), "git not available: %s" % ex
-	except subprocess.TimeoutExpired:
-		return 124, (b"" if binary else ""), "git timed out after %d s" % GIT_TIMEOUT_S
-	out = r.stdout if binary else r.stdout.decode("utf-8", "replace")
-	return r.returncode, out, r.stderr.decode("utf-8", "replace").strip()
-
-
-def _git_ok(repo, args, what, env=None, binary=False):
-	"""Run git like `_git` and return stdout; raise MergeStop naming WHAT when git fails."""
-	rc, out, err = _git(repo, args, env=env, binary=binary)
-	if rc != 0:
-		raise MergeStop("%s failed in %s: %s" % (what, repo, err or "exit %d" % rc))
-	return out
-
-
-def _toplevel(path):
-	"""Return the top folder of the git work tree containing PATH, or None when PATH is not inside one."""
-	if not path or not os.path.isdir(path):
-		return None
-	rc, out, _ = _git(path, ["rev-parse", "--show-toplevel"])
-	return os.path.normpath(out.strip()) if rc == 0 and out.strip() else None
-
+# ---- registry helpers ----
 
 def _same(a, b):
 	"""Return True when paths A and B name the same folder (symlinks, case on Windows and separators ignored)."""
@@ -110,7 +110,7 @@ def _abs(path):
 
 
 def copies_dir():
-	"""Return the folder that holds the registry's patches and test logs (<state dir>/copies)."""
+	"""Return the folder that holds the registry's base data and test logs (<state dir>/copies)."""
 	return os.path.join(M.STATE, "copies")
 
 
@@ -145,13 +145,13 @@ def _now():
 
 
 def default_source():
-	"""Return the repository copies are made from: config copies.source, else the project's git work tree."""
+	"""Return the folder copies are made from: config copies.source, else the project folder."""
 	src = _cfg().get("source")
-	return _abs(src) if src else (_toplevel(M.PROJECT) or M.PROJECT)
+	return _abs(src) if src else M.PROJECT
 
 
 def default_dest(job):
-	"""Return where `copy JOB` puts the clone: config copies.dir ("{job}" is replaced, else JOB is appended), else <state>/copies/JOB/repo."""
+	"""Return where `copy JOB` puts the copy: config copies.dir ("{job}" is replaced, else JOB is appended), else <state>/copies/JOB/repo."""
 	d = _cfg().get("dir")
 	if d:
 		d = str(d)
@@ -160,405 +160,285 @@ def default_dest(job):
 
 
 def _short(sha):
-	"""Return the 7-character form of a commit id ("?" when unknown)."""
+	"""Return the 7-character form of a base id ("?" when unknown)."""
 	return (sha or "?")[:7]
+
+
+def _manifest_path(job):
+	"""Return the path of JOB's base manifest."""
+	return os.path.join(copies_dir(), "base", job + ".json")
+
+
+def _base_zip_path(job):
+	"""Return the path of JOB's base text archive."""
+	return os.path.join(copies_dir(), "base", job + ".zip")
+
+
+# ---- tree walking, hashing, copying ----
+
+def _ignored(rel, name):
+	"""Return True when the file or folder REL (relative path with "/", last part NAME) matches the ignore list."""
+	pats = list(DEFAULT_IGNORE) + [str(x) for x in (_cfg().get("ignore") or []) if x]
+	return any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel, p) for p in pats)
+
+
+def _walk(top, exclude=()):
+	"""Yield (relative path with "/", absolute path) of every regular file under TOP, skipping ignored names, symlinks and the EXCLUDE folders."""
+	excl = set(os.path.normcase(os.path.realpath(x)) for x in exclude if x)
+	for dp, dn, fn in os.walk(top):
+		rel_dir = os.path.relpath(dp, top).replace(os.sep, "/")
+		rel_dir = "" if rel_dir == "." else rel_dir
+		dn[:] = sorted(d for d in dn if not _ignored((rel_dir + "/" + d).lstrip("/"), d)
+		               and os.path.normcase(os.path.realpath(os.path.join(dp, d))) not in excl and not os.path.islink(os.path.join(dp, d)))
+		for n in sorted(fn):
+			p = os.path.join(dp, n)
+			rel = (rel_dir + "/" + n).lstrip("/")
+			if not _ignored(rel, n) and not os.path.islink(p) and os.path.isfile(p):
+				yield rel, p
+
+
+def _tree_size(top, exclude=()):
+	"""Return the bytes of all files _walk yields for TOP."""
+	return sum(os.path.getsize(p) for _rel, p in _walk(top, exclude))
+
+
+def _sha_file(path):
+	"""Return the sha256 hex digest of the file PATH."""
+	h = hashlib.sha256()
+	with open(path, "rb") as fh:
+		for chunk in iter(lambda: fh.read(CHUNK), b""):
+			h.update(chunk)
+	return h.hexdigest()
+
+
+def _mode(st):
+	"""Return the permission bits of a stat result (0 on Windows, where they carry no meaning)."""
+	return PC.mode_bits(st)
+
+
+def _is_text(data):
+	"""Return True when the bytes DATA look like text (no NUL byte in the first 8000)."""
+	return b"\0" not in data[:8000]
+
+
+def _base_id(files):
+	"""Return the id of a manifest: sha256 over its sorted paths and content hashes."""
+	h = hashlib.sha256()
+	for rel in sorted(files):
+		h.update(("%s\0%s\n" % (rel, files[rel][0])).encode("utf-8", "surrogateescape"))
+	return h.hexdigest()
+
+
+def _copy_tree(src, dst, job):
+	"""Copy SRC into DST (ignore list applied), write JOB's manifest and base text archive; return (manifest dict, file count)."""
+	files = {}
+	os.makedirs(os.path.join(copies_dir(), "base"), exist_ok=True)
+	exclude = [M.STATE, copies_dir(), dst]
+	with zipfile.ZipFile(_base_zip_path(job), "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as zf:
+		for rel, p in _walk(src, exclude):
+			st = os.stat(p)
+			out = os.path.join(dst, *rel.split("/"))
+			os.makedirs(os.path.dirname(out), exist_ok=True)
+			h = hashlib.sha256()
+			head = b""
+			kept, size = [], 0	# the bytes hashed and copied are the bytes archived (one read)
+			with open(p, "rb") as fi, open(out, "wb") as fo:
+				for chunk in iter(lambda: fi.read(CHUNK), b""):
+					if not head:
+						head = chunk
+					h.update(chunk)
+					fo.write(chunk)
+					size += len(chunk)
+					if size <= BASE_TEXT_MAX:
+						kept.append(chunk)
+			shutil.copystat(p, out)
+			files[rel] = [h.hexdigest(), st.st_size, st.st_mtime_ns, _mode(st)]
+			if size <= BASE_TEXT_MAX and _is_text(head):
+				zf.writestr(rel, b"".join(kept))
+	manifest = {"created_ns": time.time_ns(), "id": _base_id(files), "files": files}
+	with open(_manifest_path(job), "w", encoding="utf-8") as fh:
+		json.dump(manifest, fh)
+	return manifest, len(files)
 
 
 # ---- copy ----
 
 def make_copy(job, source=None, dest=None):
-	"""Clone the committed HEAD of SOURCE into DEST for agent JOB and register it; return the exit code.
+	"""Copy the folder SOURCE into DEST for agent JOB and register it; return the exit code.
 
-	An existing registered copy is reported and kept (the command is idempotent). An existing unregistered clone at DEST is
-	registered with its HEAD as the base. Uncommitted changes of the source are not part of a copy; a note says so.
+	An existing registered copy is reported and kept (the command is idempotent). An existing folder at DEST that is not the
+	registered copy of JOB is refused. The copy holds the files as they are on disk now, minus the ignore list.
 	"""
 	if not JOB_NAME.match(job):
 		sys.stderr.write("copy: JOB must be letters, digits, '.', '_' or '-' (got %r)\n" % job)
 		return 2
-	src_dir = _abs(source) if source else default_source()
-	src = _toplevel(src_dir)
-	if not src:
-		sys.stderr.write("copy: source %s is not a git work tree\n" % src_dir)
+	src = _abs(source) if source else default_source()
+	if not os.path.isdir(src):
+		sys.stderr.write("copy: source %s is not a folder\n" % src)
 		return 1
 	dst = _abs(dest) if dest else default_dest(job)
 	known = read_registry().get(job)
 	if os.path.exists(dst):
-		if not _same(_toplevel(dst), dst):
-			sys.stderr.write("copy: %s exists and is not a git clone; choose another --dest\n" % dst)
-			return 1
 		if known and _same(known.get("path"), dst):
 			print("exists: %s (base %s of %s)" % (dst, _short(known.get("base")), known.get("source")))
 			return 0
-		rc, out, _ = _git(dst, ["rev-parse", "HEAD"])
-		base = out.strip() if rc == 0 else None
-		update_registry(job, {"path": dst, "source": src, "base": base, "created": _now()}, drop=("merge",))
-		print("registered existing clone: %s (base %s)" % (dst, _short(base)))
-		return 0
-	rc, out, _ = _git(src, ["rev-parse", "HEAD"])
-	if rc != 0:
-		sys.stderr.write("copy: %s has no commit yet; commit first\n" % src)
+		sys.stderr.write("copy: %s exists and is not the registered copy of %s; choose another --dest\n" % (dst, job))
 		return 1
-	parent = os.path.dirname(dst)
-	os.makedirs(parent, exist_ok=True)
-	r = subprocess.run(["git", "clone", "-q", "--no-hardlinks", src, dst], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-	                   env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
-	if r.returncode != 0:
-		sys.stderr.write("copy: git clone failed: %s\n" % r.stderr.decode("utf-8", "replace").strip())
+	if known and known.get("path") and os.path.isdir(known["path"]) and not _same(known["path"], dst):
+		try:
+			info = copy_info(job)
+		except MergeStop:
+			info = None	# no usable base: nothing to protect
+		try:
+			ch = scan_changes(info) if info else []
+			m = known.get("merge") or {}
+			pending = 0 if m.get("state") == "applied" and m.get("sha") == changes_sha(ch) else len(ch)	# merged copies hold nothing new
+		except MergeStop:
+			pending = 1
+		if pending:
+			sys.stderr.write("copy: %s is already registered at %s with %d unmerged changed path(s); merge it first (merge-copies %s) "
+			                 "or remove it, a second copy would replace its base\n" % (job, known["path"], pending, job))
+			return 1
+	if _same(src, dst) or os.path.normcase(os.path.realpath(src)).startswith(os.path.normcase(os.path.realpath(dst)) + os.sep):
+		sys.stderr.write("copy: the destination %s contains the source\n" % dst)
 		return 1
-	base = _git_ok(dst, ["rev-parse", "HEAD"], "rev-parse").strip()
-	rc, branch, _ = _git(src, ["rev-parse", "--abbrev-ref", "HEAD"])
-	update_registry(job, {"path": dst, "source": src, "base": base, "branch": branch.strip() if rc == 0 else None,
-	                      "created": _now()}, drop=("merge",))
-	print("copy: %s (base %s of %s)" % (dst, _short(base), src))
-	rc, dirty, _ = _git(src, ["status", "--porcelain", "--untracked-files=no"])
-	n = len([l for l in dirty.splitlines() if l.strip()]) if rc == 0 else 0
-	if n:
-		print("note: %d uncommitted change(s) in %s are not in the copy (a copy holds the committed HEAD only)" % (n, src))
-	print("work only in the copy, no git writes there; merge with: master.py merge-copies %s" % job)
+	os.makedirs(dst, exist_ok=True)
+	try:
+		need, free = _tree_size(src, [M.STATE, copies_dir(), dst]), shutil.disk_usage(dst).free
+		if need > free // 2:
+			shutil.rmtree(dst, ignore_errors=True)
+			sys.stderr.write("copy: %s holds %d MB, more than half of the %d MB free at %s; choose a smaller --source or extend "
+			                 "the config copies.ignore\n" % (src, need >> 20, free >> 20, dst))
+			return 1
+		manifest, n = _copy_tree(src, dst, job)
+	except BaseException:	# disk full or interrupted: leave no partial copy behind
+		shutil.rmtree(dst, ignore_errors=True)
+		raise
+	update_registry(job, {"path": dst, "source": src, "base": manifest["id"], "created": _now(), "files": n}, drop=("merge", "branch"))
+	print("copy: %s (base %s of %s, %d file(s))" % (dst, _short(manifest["id"]), src, n))
+	print("work only in the copy; merge with: master.py merge-copies %s" % job)
 	return 0
 
 
 def copy_info(job, reg=None):
-	"""Return {"path", "base", "source", "registered"} for JOB: the registry entry, else a clone found at the default folder.
-
-	For an unregistered clone the base is the source HEAD it was cloned from (refs/remotes/origin/HEAD, else HEAD) and the
-	source is its origin when that is a local folder. Raise MergeStop when no copy is found.
-	"""
+	"""Return {"path", "base", "source", "manifest"} for JOB from the registry; raise MergeStop when there is no usable copy."""
 	e = (reg if reg is not None else read_registry()).get(job)
-	if e and e.get("path"):
-		if not os.path.isdir(e["path"]):
-			raise MergeStop("copy of %s is registered at %s, but that folder is gone" % (job, e["path"]))
-		return {"path": e["path"], "base": e.get("base"), "source": e.get("source"), "registered": True}
-	path = default_dest(job)
-	if not _same(_toplevel(path), path):
-		raise MergeStop("no copy for %s: not in the registry (%s) and no clone at %s" % (job, registry_path(), path))
-	base = None
-	for ref in ("refs/remotes/origin/HEAD", "HEAD"):
-		rc, out, _ = _git(path, ["rev-parse", "--verify", "-q", ref + "^{commit}"])
-		if rc == 0 and out.strip():
-			base = out.strip()
-			break
-	rc, url, _ = _git(path, ["config", "--get", "remote.origin.url"])
-	src = os.path.normpath(url.strip()) if rc == 0 and url.strip() and os.path.isdir(url.strip()) else None
-	return {"path": path, "base": base, "source": src, "registered": False}
-
-
-# ---- export ----
-
-def _parse_name_status(raw):
-	"""Parse `git diff --name-status -z -M` output into [(status letter, old path, new path)] in diff order."""
-	parts = raw.split("\0")
-	out = []
-	i = 0
-	while i < len(parts):
-		st = parts[i]
-		if not st:
-			i += 1
-			continue
-		code = st[0]
-		if code in "RC":
-			if i + 2 >= len(parts):
-				break
-			out.append((code, parts[i + 1], parts[i + 2]))
-			i += 3
-		else:
-			if i + 1 >= len(parts):
-				break
-			out.append((code, parts[i + 1], parts[i + 1]))
-			i += 2
-	return out
-
-
-def export_changes(job, info):
-	"""Export the changes of JOB's copy against its base as a binary patch file; return a dict describing it.
-
-	The copy's work tree is staged into a temporary index file (GIT_INDEX_FILE), so new files are included and ignored files
-	are not, while the copy's own index stays as it is. Keys: patch (path), sha (sha256 of the patch), entries (name-status
-	rows), files, plus, minus, empty.
-	"""
-	path, base = info["path"], info.get("base")
-	if not base:
-		raise MergeStop("copy of %s has no recorded base commit" % job)
-	os.makedirs(copies_dir(), exist_ok=True)
-	fd, idx = tempfile.mkstemp(prefix="index-%s-" % job, dir=copies_dir())
-	os.close(fd)
-	os.unlink(idx)	# git refuses an empty index file
-	env = {"GIT_INDEX_FILE": idx}
+	if not (e and e.get("path")):
+		raise MergeStop("no copy for %s: not in the registry (%s)" % (job, registry_path()))
+	if not os.path.isdir(e["path"]):
+		raise MergeStop("copy of %s is registered at %s, but that folder is gone" % (job, e["path"]))
 	try:
-		# Start from the copy's own index when it has one (its cached file stats spare rehashing every file), else from the
-		# base tree; `add -A` then makes the temporary index match the work tree exactly either way. copy2 keeps the index
-		# file's mtime: git rechecks the content of entries not older than it ("racily clean"), so a same-size edit made in
-		# the same second as the clone is still seen. A plain copy would get a new mtime and hide such an edit.
-		rc, own, _ = _git(path, ["rev-parse", "--git-path", "index"])
-		own = os.path.join(path, own.strip()) if rc == 0 and own.strip() else ""
-		staged = False
-		if own and os.path.isfile(own):
-			shutil.copy2(own, idx)
-			staged = _git(path, ["add", "-A", "."], env=env)[0] == 0
-			if not staged:
-				os.unlink(idx)	# e.g. a split index that only works at its own place: start from the base tree instead
-		if not staged:
-			_git_ok(path, ["read-tree", base], "read-tree of the base", env=env)
-			_git_ok(path, ["add", "-A", "."], "staging the copy into a temporary index", env=env)
-		common = ["diff", "--cached", "-M", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"]
-		patch = _git_ok(path, common + ["--binary", "--full-index", base], "diff", env=env, binary=True)
-		names = _git_ok(path, common + ["--name-status", "-z", base], "diff --name-status", env=env)
-		nums = _git_ok(path, common + ["--numstat", base], "diff --numstat", env=env)
-	finally:
-		for p in (idx, idx + ".lock"):
-			try:
-				os.unlink(p)
-			except OSError:
-				pass
-	plus = minus = 0
-	for line in nums.splitlines():
-		f = line.split("\t")
-		if len(f) >= 3 and f[0].isdigit() and f[1].isdigit():
-			plus += int(f[0])
-			minus += int(f[1])
-	entries = _parse_name_status(names)
-	out = os.path.join(copies_dir(), "patches", job + ".patch")
-	os.makedirs(os.path.dirname(out), exist_ok=True)
-	with open(out, "wb") as fh:
-		fh.write(patch)
-	return {"patch": out, "data": patch, "sha": hashlib.sha256(patch).hexdigest(), "entries": entries, "files": len(entries),
-	        "plus": plus, "minus": minus, "empty": not patch.strip()}
+		with open(_manifest_path(job), encoding="utf-8") as fh:
+			manifest = json.load(fh)
+	except (OSError, ValueError):
+		raise MergeStop("copy of %s has no base manifest (%s); make it again with `copy`" % (job, _manifest_path(job)))
+	return {"path": e["path"], "base": e.get("base") or manifest.get("id"), "source": e.get("source"), "manifest": manifest}
 
 
-# ---- follow renames in the target ----
+# ---- scan the copy against its base ----
 
-def target_moves(target, base):
-	"""Return (file renames {old: new}, folder moves {old dir: new dir}, deleted paths) of TARGET since commit BASE.
-
-	Renames come from `git diff -M` of the work tree against BASE, so committed, staged and unstaged renames of tracked files
-	count. A folder counts as moved when every file renamed out of it went to the same new folder and it no longer exists.
-	"""
-	rc, _, err = _git(target, ["cat-file", "-e", base + "^{commit}"])
-	if rc != 0:
-		raise MergeStop("base commit %s is not in the target %s (was the copy made from another repository?)" % (_short(base), target))
-	raw = _git_ok(target, ["diff", "-M", "--no-ext-diff", "--name-status", "-z", base], "diff against the base")
-	renames, deleted, dir_votes = {}, set(), {}
-	for code, old, new in _parse_name_status(raw):
-		if code == "R":
-			renames[old] = new
-			do, dn = os.path.dirname(old), os.path.dirname(new)
-			if do != dn:
-				dir_votes.setdefault(do, set()).add(dn)
-		elif code == "D":
-			deleted.add(old)
-	dirs = {}
-	for do, dns in dir_votes.items():
-		if len(dns) == 1 and do and not os.path.isdir(os.path.join(target, do)):
-			dirs[do] = next(iter(dns))
-	return renames, dirs, deleted
+def _link_in_path(top, rel):
+	"""Return True when a symlink (also a dangling one) is the file REL under TOP or one of its folders."""
+	p = top
+	for part in rel.split("/"):
+		p = os.path.join(p, part)
+		if os.path.islink(p):
+			return True
+	return False
 
 
-def _map_dir(path, dirs):
-	"""Return PATH moved into its folder's new place (longest matching moved folder), or PATH unchanged."""
-	best = None
-	for do in dirs:
-		if (path.startswith(do + "/")) and (best is None or len(do) > len(best)):
-			best = do
-	return dirs[best] + path[len(best):] if best else path
-
-
-def _split_sections(data):
-	"""Split a git patch into (preamble bytes, [section line lists]) at each `diff --git ` line."""
-	parts = data.split(b"\n")	# only LF ends a patch line; a CR inside changed content must stay part of its line
-	lines = [p + b"\n" for p in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
-	pre, sections = [], []
-	for ln in lines:
-		if ln.startswith(b"diff --git "):
-			sections.append([ln])
-		elif sections:
-			sections[-1].append(ln)
-		else:
-			pre.append(ln)
-	return b"".join(pre), sections
-
-
-def _eol(line):
-	"""Return the line ending of LINE (b"\\r\\n", b"\\n" or b"")."""
-	return b"\r\n" if line.endswith(b"\r\n") else (b"\n" if line.endswith(b"\n") else b"")
-
-
-def _rewrite_header(sec, old, new, nold, nnew, keep_rename=True):
-	"""Return the section SEC with its header paths OLD/NEW replaced by NOLD/NNEW; only header lines are touched.
-
-	With keep_rename False the rename lines are dropped, turning a rename into a change of NNEW (both sides renamed the file
-	to the same name). Raise MergeStop when the header does not have the expected unquoted form.
-	"""
-	e = lambda s: s.encode("utf-8")
-	want = b"diff --git a/" + e(old) + b" b/" + e(new)
-	if sec[0].rstrip(b"\r\n") != want:
-		raise MergeStop("cannot follow the rename of %s: unexpected patch header %r (quoted path?)" % (old, sec[0][:200]))
-	out = [b"diff --git a/" + e(nold) + b" b/" + e(nnew) + _eol(sec[0])]
-	in_header = True
-	for ln in sec[1:]:
-		if in_header and (ln.startswith(b"@@") or ln.startswith(b"GIT binary patch") or ln.startswith(b"Binary files")):
-			in_header = False
-		if not in_header:
-			out.append(ln)
+def scan_changes(info):
+	"""Return the changes of a copy against its manifest as [{"path", "kind" A/M/D, "sha", "mode"}] sorted by path."""
+	man = info["manifest"]
+	files = man["files"]
+	racy_ns = int(man.get("created_ns", 0)) - 3 * 10 ** 9	# a file touched about when the copy was made is hashed even if size and time match
+	out, seen = [], set()
+	for rel, p in _walk(info["path"]):
+		seen.add(rel)
+		st = os.stat(p)
+		e = files.get(rel)
+		if e is None:
+			out.append({"path": rel, "kind": "A", "sha": _sha_file(p), "mode": _mode(st)})
 			continue
-		body, end = ln.rstrip(b"\r\n"), _eol(ln)
-		tab = b""
-		if b"\t" in body and (body.startswith(b"--- ") or body.startswith(b"+++ ")):
-			body, tab = body.split(b"\t", 1)
-			tab = b"\t" + tab
-		if body == b"--- a/" + e(old):
-			out.append(b"--- a/" + e(nold) + tab + end)
-		elif body == b"+++ b/" + e(new):
-			out.append(b"+++ b/" + e(nnew) + tab + end)
-		elif body == b"rename from " + e(old):
-			if keep_rename:
-				out.append(b"rename from " + e(nold) + end)
-		elif body == b"rename to " + e(new):
-			if keep_rename:
-				out.append(b"rename to " + e(nnew) + end)
-		elif body.startswith(b"similarity index ") and not keep_rename:
+		if st.st_size == e[1] and st.st_mtime_ns == e[2] and e[2] < racy_ns and _mode(st) == e[3]:
 			continue
-		else:
-			out.append(ln)
+		sha = _sha_file(p)
+		if sha != e[0] or _mode(st) != e[3]:
+			out.append({"path": rel, "kind": "M", "sha": sha, "mode": _mode(st)})
+	for rel in files:
+		if rel not in seen and not _ignored(rel, rel.rsplit("/", 1)[-1]):
+			if _link_in_path(info["path"], rel):
+				raise MergeStop("%s is a symlink in the copy (it was a file in the base); symlinks are not transferred: "
+				                "replace it with a regular file or restore the file" % rel)
+			out.append({"path": rel, "kind": "D", "sha": None, "mode": files[rel][3]})
+	out.sort(key=lambda c: c["path"])
 	return out
 
 
-def follow_moves(exp, target, base):
-	"""Rewrite the exported patch EXP so it applies to TARGET's current paths; return (patch bytes, notes, touched paths).
-
-	Changes and deletions of a file the target renamed go to its new name; a new file inside a folder the target moved goes
-	to the new folder. Raise MergeStop when the copy changed a file the target deleted, when both sides renamed a file to
-	different names, or when a new file already exists in the target.
-	"""
-	renames, dirs, deleted = target_moves(target, base)
-	pre, sections = _split_sections(exp["data"])
-	entries = exp["entries"]
-	notes, touched = [], []
-	if len(sections) != len(entries):
-		if renames or dirs:
-			raise MergeStop("patch has %d file sections but the copy lists %d changed files; cannot follow renames" % (len(sections), len(entries)))
-		return exp["data"], notes, [n for _, _, n in entries]
-	out = [pre]
-	for sec, (code, old, new) in zip(sections, entries):
-		if code == "A":
-			nn = _map_dir(new, dirs)
-			if nn != new:
-				sec = _rewrite_header(sec, old, new, nn, nn)
-				notes.append("%s: new file placed in moved folder -> %s" % (new, nn))
-			if os.path.lexists(os.path.join(target, nn)):
-				raise MergeStop("%s is new in the copy but already exists in the target; merge it by hand or remove one" % nn)
-			touched.append(nn)
-		elif old in renames:
-			moved = renames[old]
-			if code == "R":
-				nn = _map_dir(new, dirs)
-				if moved == nn:
-					sec = _rewrite_header(sec, old, new, moved, moved, keep_rename=False)
-					notes.append("%s: renamed to %s on both sides" % (old, moved))
-					touched.append(moved)
-				else:
-					raise MergeStop("%s was renamed differently: target -> %s, copy -> %s; rename one side, then merge again" % (old, moved, new))
-			else:
-				sec = _rewrite_header(sec, old, new, moved, moved)
-				notes.append("%s: followed the target's rename -> %s" % (old, moved))
-				touched.append(moved)
-		elif old in deleted:
-			raise MergeStop("%s was %s in the copy but deleted in the target since the copy's base" % (old, "changed" if code != "D" else "deleted"))
-		else:
-			if code == "R":
-				nn = _map_dir(new, dirs)
-				if nn != new:
-					sec = _rewrite_header(sec, old, new, old, nn)
-					notes.append("%s: rename target placed in moved folder -> %s" % (new, nn))
-				touched.extend([old, nn])
-			else:
-				touched.append(old)
-		if len(sec) > 1 or code != "R":
-			out.append(b"".join(sec))
-	return b"".join(out), notes, touched
+def changes_sha(changes):
+	"""Return a sha256 over the change list (kind, path, content hash, mode): equal for equal changes whatever the target looks like."""
+	h = hashlib.sha256()
+	for c in changes:
+		h.update(("%s %s %s %s\n" % (c["kind"], c["path"], c["sha"] or "", c["mode"])).encode("utf-8", "surrogateescape"))
+	return h.hexdigest()
 
 
-# ---- target checks, apply, tests ----
-
-def unmerged_paths(target):
-	"""Return the paths with unresolved merge conflicts in TARGET's index."""
-	rc, out, _ = _git(target, ["diff", "--name-only", "--diff-filter=U", "-z"])
-	return sorted(set(p for p in out.split("\0") if p)) if rc == 0 else []
-
-
-def unstaged_paths(target):
-	"""Return the tracked paths whose work-tree content differs from TARGET's index."""
-	rc, out, _ = _git(target, ["diff", "--name-only", "-z"])
-	return set(p for p in out.split("\0") if p) if rc == 0 else set()
-
-
-def apply_patch(target, patch_file, check=False):
-	"""Run `git apply --3way` (with --check: nothing written) in TARGET; return (state, git output).
-
-	state: "applied", "conflict" (some files hold conflict markers) or "failed" (nothing applied).
-	"""
-	args = ["apply", "--3way", "--whitespace=nowarn"] + (["--check"] if check else []) + [patch_file]
-	rc, out, err = _git(target, args)
-	text = "\n".join(x for x in (out.strip(), err) if x)
-	if "with conflicts" in text:
-		return "conflict", text
-	return ("applied" if rc == 0 else "failed"), text
-
-
-def test_argv(spec):
-	"""Return the argv of a test command given as a list or a shell-like string (None for an empty spec)."""
-	if not spec:
+def _read(path):
+	"""Return the bytes of the file PATH, or None when it does not exist."""
+	try:
+		with open(path, "rb") as fh:
+			return fh.read()
+	except OSError:
 		return None
-	if isinstance(spec, (list, tuple)):
-		return [str(x) for x in spec]
-	return shlex.split(str(spec), posix=os.name != "nt")
 
 
-def run_tests(target, argv, job):
-	"""Run the test command ARGV in TARGET, log its output to <copies dir>/logs/JOB-test.log; return (passed, log path, tail lines)."""
-	log = os.path.join(copies_dir(), "logs", job + "-test.log")
-	os.makedirs(os.path.dirname(log), exist_ok=True)
+def _base_text(job, rel):
+	"""Return the base content of REL from JOB's base archive, or None (binary, too large or not in the base)."""
 	try:
-		r = subprocess.run(argv, cwd=target, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=TEST_TIMEOUT_S)
-		rc, text = r.returncode, r.stdout.decode("utf-8", "replace")
-	except subprocess.TimeoutExpired as ex:
-		rc, text = 124, ((ex.stdout or b"").decode("utf-8", "replace") if isinstance(ex.stdout, bytes) else "") + "\ntest command timed out after %d s\n" % TEST_TIMEOUT_S
-	except OSError as ex:
-		rc, text = 127, "cannot run %s: %s\n" % (argv[0], ex)
-	with open(log, "w", encoding="utf-8") as fh:
-		fh.write(text)
-	return rc == 0, log, [l for l in text.splitlines() if l.strip()][-12:]
+		with zipfile.ZipFile(_base_zip_path(job)) as zf:
+			return zf.read(rel)
+	except (OSError, KeyError, zipfile.BadZipFile):
+		return None
 
 
-# ---- keep-both conflict resolution ----
+def _lines(data):
+	"""Split bytes into lines that keep their ending; only LF ends a line, so a CR inside a line stays part of it."""
+	parts = data.split(b"\n")
+	return [p + b"\n" for p in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
 
-def _split_diff3(data):
-	"""Split the output of `git merge-file --diff3` (bytes) into ("text", lines) and ("conflict", ours, base, theirs) parts."""
-	parts, cur, mode, blocks = [], [], "text", None
-	for line in data.splitlines(True):
-		s = line.rstrip(b"\r\n")
-		if mode == "text" and s.startswith(b"<<<<<<< "):
-			if cur:
-				parts.append(("text", cur))
-			cur, mode, blocks = [], "ours", ([], [], [])
-		elif mode == "ours" and s.startswith(b"||||||| "):
-			mode = "base"
-		elif mode in ("ours", "base") and s == b"=======":
-			mode = "theirs"
-		elif mode == "theirs" and s.startswith(b">>>>>>> "):
-			parts.append(("conflict",) + blocks)
-			cur, mode, blocks = [], "text", None
-		elif mode == "text":
-			cur.append(line)
-		else:
-			blocks[("ours", "base", "theirs").index(mode)].append(line)
-	if cur:
-		parts.append(("text", cur))
-	return parts
 
+def _cost(a, b):
+	"""Return an estimate of difflib's work on the line lists A and B: matching line pairs (huge for runs of identical lines)."""
+	ca = collections.Counter(a)
+	return sum(n * ca.get(l, 0) for l, n in collections.Counter(b).items())
+
+
+def _too_costly(base, ours, theirs):
+	"""Return True when a 3-way line merge of these byte contents would take too long (very repetitive text)."""
+	b = _lines(base)
+	return _cost(b, _lines(ours)) > DIFF_COST_MAX or _cost(b, _lines(theirs)) > DIFF_COST_MAX
+
+
+def _delta(old, new):
+	"""Return (lines added, lines removed) going from the bytes OLD to NEW (None = absent); (0, 0) for binary or huge files."""
+	for d in (old, new):
+		if d is not None and (not _is_text(d) or len(d) > BASE_TEXT_MAX):
+			return 0, 0
+	a, b = _lines(old or b""), _lines(new or b"")
+	if _cost(a, b) > DIFF_COST_MAX:
+		return max(0, len(b) - len(a)), max(0, len(a) - len(b))	# too repetitive to diff: line count difference only
+	plus = minus = 0
+	for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+		if tag != "equal":
+			plus += j2 - j1
+			minus += i2 - i1
+	return plus, minus
+
+
+# ---- 3-way line merge ----
 
 def _only_added(base, side):
 	"""Return {base index: lines inserted before it} when SIDE equals BASE plus pure insertions (no deletion or change), else None."""
-	import difflib
 	ins = {}
 	for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, base, side, autojunk=False).get_opcodes():
 		if tag == "insert":
@@ -582,70 +462,110 @@ def keep_both_hunk(ours, base, theirs):
 		out += a.get(i, []) + b.get(i, [])
 		if i < len(base):
 			out.append(base[i])
-	return out
+	return [l if l.endswith(b"\n") else l + b"\n" for l in out[:-1]] + out[-1:]	# a side without final newline must not join the next line
 
 
-def resolve_keep_both(target, paths, out):
-	"""Resolve the add/add hunks of the conflicted PATHS in TARGET by keeping ours, then theirs; return (still conflicted, resolved count).
+def _regions(base, side):
+	"""Return [(base start, base end, replacement lines)] for every difference of SIDE against BASE."""
+	return [(i1, i2, side[j1:j2]) for tag, i1, i2, j1, j2 in
+	        difflib.SequenceMatcher(None, base, side, autojunk=False).get_opcodes() if tag != "equal"]
 
-	The three index stages (base, ours, theirs) of each file are merged again with `git merge-file --diff3`; a hunk where both sides
-	only add lines is replaced by both additions (ours first). Every resolved hunk is reported through OUT. A file with no hunk left
-	is written and staged again; a file with real conflicts is rewritten with the remaining hunks as plain markers and stays unmerged.
+
+def _span(base, reg):
+	"""Return the base range (lo, hi) a region could take when its pure insertion or deletion slides over identical neighbour lines.
+
+	Changes inside a run of identical lines are placed ambiguously by difflib (one side may show an edit as insert plus delete at
+	the other end of the run); hunks are grouped by these ranges, so such changes of both sides always meet in one hunk.
 	"""
-	left, resolved = [], 0
-	for path in paths:
-		blobs = []
-		for stage in (1, 2, 3):
-			rc, data, _ = _git(target, ["show", ":%d:%s" % (stage, path)], binary=True)
-			blobs.append(data if rc == 0 else None)
-		if any(b is None for b in blobs) or any(b"\0" in b for b in blobs):
-			left.append(path)	# new on both sides, deleted on one side or binary: nothing to merge line by line
-			continue
-		tmp = tempfile.mkdtemp(prefix="smk-keepboth-")
-		try:
-			files = []
-			for name, data in zip(("base", "ours", "theirs"), (blobs[0], blobs[1], blobs[2])):
-				fp = os.path.join(tmp, name)
-				with open(fp, "wb") as fh:
-					fh.write(data)
-				files.append(fp)
-			rc, merged, _ = _git(target, ["merge-file", "-p", "--diff3", files[1], files[0], files[2]], binary=True)
-		finally:
-			shutil.rmtree(tmp, ignore_errors=True)
-		if rc < 0 or rc > 127:
-			left.append(path)
-			continue
-		new, n, remaining = [], 0, 0
-		for part in _split_diff3(merged):
-			if part[0] == "text":
-				new += part[1]
-				continue
-			n += 1
-			both = keep_both_hunk(part[1], part[2], part[3])
-			if both is None:
-				remaining += 1
-				new += [b"<<<<<<< ours\n"] + part[1] + [b"=======\n"] + part[3] + [b">>>>>>> theirs\n"]
-			else:
-				resolved += 1
-				new += both
-				out("  keep-both: %s hunk %d: kept ours (+%d line(s)) then theirs (+%d line(s))" % (
-					path, n, len(part[1]) - len(part[2]), len(part[3]) - len(part[2])))
-		with open(os.path.join(target, path), "wb") as fh:
-			fh.write(b"".join(new))
-		if remaining:
-			left.append(path)
+	i1, i2, rep = reg
+	lo, hi = i1, i2
+	if i1 == i2 and rep:
+		cur = list(rep)
+		while lo > 0 and base[lo - 1] == cur[-1]:
+			cur = cur[-1:] + cur[:-1]
+			lo -= 1
+		cur = list(rep)
+		while hi < len(base) and base[hi] == cur[0]:
+			cur = cur[1:] + cur[:1]
+			hi += 1
+	elif not rep:
+		k = i2 - i1
+		while lo > 0 and base[lo - 1] == base[lo + k - 1]:
+			lo -= 1
+		while hi < len(base) and base[hi] == base[hi - k]:
+			hi += 1
+	return lo, hi
+
+
+def _render(base, regs, lo, hi):
+	"""Return BASE[lo:hi] with the regions REGS (all inside lo..hi) applied."""
+	out, p = [], lo
+	for i1, i2, rep in sorted(regs, key=lambda r: (r[0], r[1])):
+		out += base[p:i1] + rep
+		p = i2
+	return out + base[p:hi]
+
+
+def merge3(base, ours, theirs, keep_both=False):
+	"""3-way line merge of the line lists BASE, OURS and THEIRS; return (merged lines, remaining conflict count, kept-both hunks).
+
+	Each kept-both entry is (hunk number, lines added by ours, lines added by theirs). Differences that touch or overlap form one
+	hunk; a hunk changed by one side only, or identically by both, merges; otherwise it is a conflict (marker block, or both
+	additions kept when KEEP_BOTH and both sides only add lines).
+	"""
+	allr = [(r, "o") for r in _regions(base, ours)] + [(r, "t") for r in _regions(base, theirs)]
+	spans = {id(r): _span(base, r) for r, _ in allr}
+	allr.sort(key=lambda x: (spans[id(x[0])][0], spans[id(x[0])][1]))
+	eol = b"\r\n" if any(l.endswith(b"\r\n") for l in ours[:50]) else b"\n"	# conflict markers follow the file's line ending
+	m_ours, m_sep, m_theirs = MARK_OURS[:-1] + eol, MARK_SEP[:-1] + eol, MARK_THEIRS[:-1] + eol
+	out, pos, conflicts, kept, n = [], 0, 0, [], 0
+	i = 0
+	while i < len(allr):
+		lo, hi = spans[id(allr[i][0])]
+		grp = [allr[i]]
+		i += 1
+		while i < len(allr) and spans[id(allr[i][0])][0] <= hi:
+			hi = max(hi, spans[id(allr[i][0])][1])
+			grp.append(allr[i])
+			i += 1
+		out += base[pos:lo]
+		pos = hi
+		o_regs = [r for r, s in grp if s == "o"]
+		t_regs = [r for r, s in grp if s == "t"]
+		ot, tt = _render(base, o_regs, lo, hi), _render(base, t_regs, lo, hi)
+		if not t_regs or ot == tt:
+			out += ot
+		elif not o_regs:
+			out += tt
 		else:
-			_git_ok(target, ["add", "--", path], "git add " + path)
-	return left, resolved
+			n += 1
+			both = keep_both_hunk(ot, base[lo:hi], tt) if keep_both else None
+			if both is not None:
+				out += both
+				kept.append((n, len(ot) - (hi - lo), len(tt) - (hi - lo)))
+			else:
+				conflicts += 1
+				fix = lambda ls: ls if not ls or ls[-1].endswith(b"\n") else ls[:-1] + [ls[-1] + eol]
+				out += [m_ours] + fix(ot) + [m_sep] + fix(tt) + [m_theirs]
+	out += base[pos:]
+	return out, conflicts, kept
+
+
+def _marker_count(data):
+	"""Return the number of `<<<<<<< ours` lines in the bytes DATA."""
+	return sum(1 for l in (data or b"").splitlines() if l.startswith(b"<<<<<<< ours"))
 
 
 def conflict_hunks(target, path):
-	"""Return the number of conflict markers (`<<<<<<<` lines) in the work-tree file PATH of TARGET."""
-	try:
-		with open(os.path.join(target, path), "rb") as fh:
-			return sum(1 for l in fh.read().splitlines() if l.startswith(b"<<<<<<< "))
-	except OSError:
-		return 0
+	"""Return the number of conflict markers (`<<<<<<< ours` lines) in the work-tree file PATH of TARGET."""
+	data = _read(os.path.join(target, *path.split("/")))
+	return _marker_count(data) if data is not None else 0
+
+
+def _has_markers(target, path):
+	"""Return True when the file PATH of TARGET still holds a conflict block of ours/theirs markers."""
+	data = _read(os.path.join(target, *path.split("/"))) or b""
+	return b"<<<<<<< ours" in data and b">>>>>>> theirs" in data and conflict_hunks(target, path) > 0
 
 
 def _described(paths, target):
@@ -655,6 +575,132 @@ def _described(paths, target):
 		n = conflict_hunks(target, p)
 		out.append("%s (%d hunk%s)" % (p, n, "" if n == 1 else "s") if n else p)
 	return ", ".join(out)
+
+
+# ---- plan and apply ----
+
+def _target_problem(target, rel):
+	"""Return why the change to REL cannot be written into TARGET safely ("" when it can): unsafe path, symlink, file/folder clash."""
+	parts = rel.split("/")
+	if rel.startswith("/") or ".." in parts:
+		return "has an unsafe path"
+	if _link_in_path(target, rel):
+		return "is, or lies below, a symlink in the target"
+	p = target
+	for part in parts[:-1]:
+		p = os.path.join(p, part)
+		if os.path.exists(p) and not os.path.isdir(p):
+			return "needs a folder where the target has a file"
+	if os.path.isdir(os.path.join(target, *parts)):
+		return "is a folder in the target"
+	return ""
+
+
+def plan_merge(job, info, changes, target, keep_both=False):
+	"""Decide for every change what the target gets; return (actions, state, totals). Writes nothing.
+
+	An action is {"path", "op" write/delete/skip, "data", "mode", "conflicts", "kept"}. Raise MergeStop (all problems listed) when
+	a file cannot be merged: changed in the copy but deleted in the target, new on both sides with different content, deleted in the
+	copy but changed in the target, or changed on both sides and binary/oversized/without base text.
+	"""
+	base_files = info["manifest"]["files"]
+	actions, problems, plus, minus, state = [], [], 0, 0, "applied"
+	for c in changes:
+		rel = c["path"]
+		why = _target_problem(target, rel)
+		if why:
+			problems.append("%s %s; nothing was written" % (rel, why))
+			continue
+		tpath = os.path.join(target, *rel.split("/"))
+		tdata = _read(tpath)
+		bsha = (base_files.get(rel) or [None])[0]
+		cdata = None if c["kind"] == "D" else _read(os.path.join(info["path"], *rel.split("/")))
+		bdata = _base_text(job, rel) if c["kind"] != "A" else None
+		if bdata is not None and hashlib.sha256(bdata).hexdigest() != bsha:
+			bdata = None	# the archived text is not the file the manifest hashed: never merge on a wrong base
+		a, d = _delta(bdata, cdata)
+		plus, minus = plus + a, minus + d
+		if c["kind"] == "A":
+			if tdata is None:
+				actions.append({"path": rel, "op": "write", "data": cdata, "mode": c["mode"]})
+			elif tdata == cdata:
+				actions.append({"path": rel, "op": "skip"})
+			else:
+				problems.append("%s is new in the copy but already exists in the target; merge it by hand or remove one" % rel)
+		elif c["kind"] == "D":
+			if tdata is None:
+				actions.append({"path": rel, "op": "skip"})
+			elif hashlib.sha256(tdata).hexdigest() == bsha:
+				actions.append({"path": rel, "op": "delete"})
+			else:
+				problems.append("%s was deleted in the copy but changed in the target since the copy's base" % rel)
+		elif tdata is None:
+			problems.append("%s was changed in the copy but deleted in the target since the copy's base" % rel)
+		elif tdata == cdata:
+			actions.append({"path": rel, "op": "write" if c["mode"] != _mode(os.stat(tpath)) else "skip", "data": cdata, "mode": c["mode"]})
+		elif hashlib.sha256(tdata).hexdigest() == bsha:
+			actions.append({"path": rel, "op": "write", "data": cdata, "mode": c["mode"]})
+		elif bdata is None or not _is_text(tdata) or not _is_text(cdata) or len(tdata) > BASE_TEXT_MAX or len(cdata) > BASE_TEXT_MAX or _too_costly(bdata, tdata, cdata):
+			problems.append("%s changed on both sides and cannot be merged line by line (binary, oversized, too repetitive or no base text)" % rel)
+		else:
+			merged, nconf, kept = merge3(_lines(bdata), _lines(tdata), _lines(cdata), keep_both)
+			if nconf:
+				state = "conflict"
+			actions.append({"path": rel, "op": "write", "data": b"".join(merged), "mode": c["mode"], "conflicts": nconf, "kept": kept})
+	if problems:
+		raise MergeStop("%s: %s" % (job, "; ".join(problems)))
+	return actions, state, {"files": len(changes), "plus": plus, "minus": minus}
+
+
+def apply_actions(target, actions):
+	"""Write the planned actions into TARGET (files written, deleted; emptied folders removed)."""
+	for a in actions:
+		p = os.path.join(target, *a["path"].split("/"))
+		if a["op"] == "write":
+			os.makedirs(os.path.dirname(p), exist_ok=True)
+			tmp = p + ".smk-tmp"	# written beside the target file, then renamed over it: a crash never leaves a truncated file
+			with open(tmp, "wb") as fh:
+				fh.write(a["data"])
+			PC.apply_mode(tmp, a["mode"])
+			PC.replace_atomic(tmp, p)
+		elif a["op"] == "delete":
+			os.remove(p)
+			d = os.path.dirname(p)
+			while os.path.normcase(os.path.abspath(d)) != os.path.normcase(os.path.abspath(target)):
+				try:
+					os.rmdir(d)
+				except OSError:
+					break
+				d = os.path.dirname(d)
+
+
+# ---- tests ----
+
+def test_argv(spec):
+	"""Return the argv of a test command given as a list or a shell-like string (None for an empty spec)."""
+	if not spec:
+		return None
+	if isinstance(spec, (list, tuple)):
+		return [str(x) for x in spec]
+	return PC.split_command(spec)
+
+
+def run_tests(target, argv, job):
+	"""Run the test command ARGV in TARGET, log its output to <copies dir>/logs/JOB-test.log; return (passed, log path, tail lines)."""
+	log = os.path.join(copies_dir(), "logs", job + "-test.log")
+	os.makedirs(os.path.dirname(log), exist_ok=True)
+	if argv and argv[0].endswith(".py"):
+		argv = [sys.executable] + list(argv)
+	try:
+		r = subprocess.run(argv, cwd=target, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=TEST_TIMEOUT_S)
+		rc, text = r.returncode, r.stdout.decode("utf-8", "replace")
+	except subprocess.TimeoutExpired as ex:
+		rc, text = 124, ((ex.stdout or b"").decode("utf-8", "replace") if isinstance(ex.stdout, bytes) else "") + "\ntest command timed out after %d s\n" % TEST_TIMEOUT_S
+	except OSError as ex:
+		rc, text = 127, "cannot run %s: %s\n" % (argv[0], ex)
+	with open(log, "w", encoding="utf-8") as fh:
+		fh.write(text)
+	return rc == 0, log, [l for l in text.splitlines() if l.strip()][-12:]
 
 
 # ---- merge-copies ----
@@ -689,12 +735,30 @@ def _report_tests(job, target, argv, out, det=None):
 	return ok, text
 
 
+def _reverted(info, changes, target):
+	"""Return True when every change of the copy is absent from TARGET (each file is in its pre-merge state), e.g. after a revert."""
+	files = info["manifest"]["files"]
+	for c in changes:
+		t = _read(os.path.join(target, *c["path"].split("/")))
+		bsha = (files.get(c["path"]) or [None])[0]
+		same_as_base = t is not None and hashlib.sha256(t).hexdigest() == bsha
+		if c["kind"] == "A":
+			ok = t is None
+		elif c["kind"] == "D":
+			ok = same_as_base
+		else:
+			ok = same_as_base and c["sha"] != bsha
+		if not ok:
+			return False
+	return True
+
+
 def merge_one(job, target, argv, opts, reg, out):
-	"""Merge the copy of JOB into TARGET (export, follow renames, apply, test); return the totals dict. Raise MergeStop to stop.
+	"""Merge the copy of JOB into TARGET (scan, plan, write, test); return the totals dict. Raise MergeStop to stop.
 
 	Output is one summary line per copy (applied / skipped / dry-run result with test counts and keep-both hunks); the detail lines
-	(rename notes, header, test command and log) only with opts["verbose"]. Conflicts, refusals and failing tests are always
-	printed in full (through MergeStop or OUT). opts["keep_both"] resolves hunks where both sides only add lines.
+	(header, test command and log) only with opts["verbose"]. Conflicts, refusals and failing tests are always printed in full
+	(through MergeStop or OUT). opts["keep_both"] resolves hunks where both sides only add lines.
 	"""
 	def det(line):
 		"""Print LINE only in verbose mode."""
@@ -707,81 +771,66 @@ def merge_one(job, target, argv, opts, reg, out):
 			out("%s: %s" % (job, text))
 
 	info = copy_info(job, reg)
-	exp = export_changes(job, info)
+	changes = scan_changes(info)
+	sha = changes_sha(changes)
 	last = (reg.get(job) or {}).get("merge") or {}
 	same_target = _same(last.get("target"), target)
-	if exp["empty"]:
+	if not changes:
 		det("%s: no changes in %s" % (job, info["path"]))
 		summary("no changes")
 		return {"files": 0, "plus": 0, "minus": 0}
 	if same_target and not opts["force"] and not opts["dry"]:
-		if last.get("sha") == exp["sha"]:
+		if last.get("sha") == sha:
 			if last.get("state") == "applied":
-				det("%s: already applied (same changes), skipped" % job)
-				summary("already applied, skipped")
-				return {"files": 0, "plus": 0, "minus": 0}
+				if not _reverted(info, changes, target):
+					det("%s: already applied (same changes), skipped" % job)
+					summary("already applied, skipped")
+					return {"files": 0, "plus": 0, "minus": 0}
+				det("%s: recorded as applied, but the target holds none of the changes (reverted?); applying again" % job)
 			if last.get("state") in ("conflict", "tests-failed"):
-				left = unmerged_paths(target)
+				left = [p for p in last.get("conflicts") or [] if _has_markers(target, p)]
 				if left:
-					raise MergeStop("%s: conflicts still unresolved in %s: %s. Fix the markers, `git add` the files, then run the same "
+					raise MergeStop("%s: conflicts still unresolved in %s: %s. Fix the markers, then run the same "
 					                "merge-copies command again" % (job, target, _described(left, target)))
 				det("%s: %s earlier, now resolved" % (job, "had conflicts" if last["state"] == "conflict" else "tests failed"))
 				tested = ""
 				if not opts["test_end"]:
 					ok, tested = _report_tests(job, target, argv, out, det)
 					if not ok:
-						update_registry(job, {"merge": dict(last, state="tests-failed", ts=_now())})
+						update_registry(job, {"merge": dict(last, state="tests-failed", conflicts=[], ts=_now())})
 						raise MergeStop("%s: tests fail after the resolution; fix them, then run the same command again" % job)
-				update_registry(job, {"merge": dict(last, state="applied", ts=_now())})
+				update_registry(job, {"merge": dict(last, state="applied", conflicts=[], ts=_now())})
 				summary("%s earlier, now resolved%s" % ("had conflicts" if last["state"] == "conflict" else "tests failed",
 				                                        ", tests " + tested if tested else ""))
 				return {"files": 0, "plus": 0, "minus": 0}
 		elif last.get("state") in ("applied", "conflict", "tests-failed"):
 			raise MergeStop("%s: the copy changed since it was merged into %s (%s, %s); applying it again would repeat those changes. "
 			                "Use --force to apply the current changes anyway" % (job, target, last.get("state"), last.get("ts")))
-	data, notes, touched = follow_moves(exp, target, info["base"])
-	patch_file = exp["patch"]
-	if data != exp["data"]:
-		patch_file = exp["patch"][:-len(".patch")] + ".target.patch"
-		with open(patch_file, "wb") as fh:
-			fh.write(data)
-	head = "%s: %d file(s) +%d -%d from %s (base %s)" % (job, exp["files"], exp["plus"], exp["minus"], info["path"], _short(info["base"]))
-	det(head)
-	for n in notes:
-		det("  " + n)
 	if not opts["dry"]:
-		left = unmerged_paths(target)
+		left = [c["path"] for c in changes if _has_markers(target, c["path"])
+		        and conflict_hunks(target, c["path"]) > _marker_count(_base_text(job, c["path"]))]	# markers quoted in the base are not conflicts
 		if left:
-			raise MergeStop("%s: the target %s has unresolved conflicts (%s); resolve and `git add` them first" % (job, target, ", ".join(left)))
-		dirty = sorted(set(touched) & unstaged_paths(target))
-		if dirty:
-			raise MergeStop("%s: the target has unstaged changes in %s; git apply --3way works on the index. Stage them "
-			                "(git -C %s add -- FILES) or commit, then run the same command again" % (job, ", ".join(dirty), target))
-	state, text = apply_patch(target, patch_file, check=opts["dry"])
+			raise MergeStop("%s: the target %s has unresolved conflicts (%s); resolve them first" % (job, target, ", ".join(left)))
+	actions, state, tot = plan_merge(job, info, changes, target, keep_both=opts.get("keep_both", False))
+	det("%s: %d file(s) +%d -%d from %s (base %s)" % (job, tot["files"], tot["plus"], tot["minus"], info["path"], _short(info["base"])))
 	if opts["dry"]:
-		verdict = {"applied": "applies cleanly", "conflict": "applies WITH CONFLICTS", "failed": "does NOT apply"}[state]
+		verdict = {"applied": "applies cleanly", "conflict": "applies WITH CONFLICTS"}[state]
 		det("  dry run: %s" % verdict)
-		summary("%d file(s) +%d -%d, dry run: %s" % (exp["files"], exp["plus"], exp["minus"], verdict))
-		if state != "applied" and text:
-			for l in text.splitlines()[-8:]:
-				out("    | " + l)
-		return {"files": exp["files"], "plus": exp["plus"], "minus": exp["minus"], "dry_state": state}
-	rec = {"target": target, "sha": exp["sha"], "patch": exp["patch"], "files": exp["files"], "plus": exp["plus"],
-	       "minus": exp["minus"], "ts": _now()}
-	if not info["registered"]:
-		update_registry(job, {"path": info["path"], "source": info["source"], "base": info["base"], "created": _now()})
-	if state == "failed":
-		raise MergeStop("%s: git apply refused the patch, nothing of it was applied:\n    %s\n  patch: %s" % (job, text.replace("\n", "\n    "), patch_file))
+		summary("%d file(s) +%d -%d, dry run: %s" % (tot["files"], tot["plus"], tot["minus"], verdict))
+		return dict(tot, dry_state=state)
+	rec = {"target": target, "sha": sha, "files": tot["files"], "plus": tot["plus"], "minus": tot["minus"], "ts": _now()}
+	apply_actions(target, actions)
 	kept = 0
+	for a in actions:
+		for n, ao, at in a.get("kept") or []:
+			kept += 1
+			out("  keep-both: %s hunk %d: kept ours (+%d line(s)) then theirs (+%d line(s))" % (a["path"], n, ao, at))
 	if state == "conflict":
-		update_registry(job, {"merge": dict(rec, state="conflict")})
-		left = unmerged_paths(target)
-		if opts.get("keep_both") and left:
-			left, kept = resolve_keep_both(target, left, out)
-		if left:
-			raise MergeStop("%s: applied WITH CONFLICTS in %s%s. Resolve the markers, `git add` the files, then run the same merge-copies "
-			                "command again (applied copies are skipped)" % (job, _described(left, target) or "(see git status)",
-			                                                                "; %d add/add hunk(s) kept both" % kept if kept else ""))
+		bad = [a["path"] for a in actions if a.get("conflicts")]
+		update_registry(job, {"merge": dict(rec, state="conflict", conflicts=bad)})
+		raise MergeStop("%s: applied WITH CONFLICTS in %s%s. Resolve the markers, then run the same merge-copies "
+		                "command again (applied copies are skipped)" % (job, _described(bad, target),
+		                                                                "; %d add/add hunk(s) kept both" % kept if kept else ""))
 	det("  applied to %s" % target)
 	tested = ""
 	if not opts["test_end"]:
@@ -790,9 +839,9 @@ def merge_one(job, target, argv, opts, reg, out):
 			update_registry(job, {"merge": dict(rec, state="tests-failed")})
 			raise MergeStop("%s: tests fail after applying it; fix them in the target, then run the same command again" % job)
 	update_registry(job, {"merge": dict(rec, state="applied")})
-	summary("applied %d file(s) +%d -%d%s%s" % (exp["files"], exp["plus"], exp["minus"], ", %d hunk(s) kept both" % kept if kept else "",
+	summary("applied %d file(s) +%d -%d%s%s" % (tot["files"], tot["plus"], tot["minus"], ", %d hunk(s) kept both" % kept if kept else "",
 	                                          ", tests " + tested if tested else ""))
-	return {"files": exp["files"], "plus": exp["plus"], "minus": exp["minus"]}
+	return tot
 
 
 def merge_copies(jobs, target=None, test=None, no_test=False, test_end=False, dry=False, force=False, out=print, verbose=False,
@@ -800,29 +849,33 @@ def merge_copies(jobs, target=None, test=None, no_test=False, test_end=False, dr
 	"""Merge the copies of JOBS into TARGET one by one, in the given order; return the exit code (0 done, 1 stopped).
 
 	TARGET defaults to the source the first copy was made from. TEST (string or argv) overrides config copies.test; no_test
-	skips tests; test_end runs them once after the last copy instead of after each. dry exports and checks every copy
+	skips tests; test_end runs them once after the last copy instead of after each. dry scans and checks every copy
 	against the current target without writing anything (each check is independent of the others).
 
-	Output is compact (one line per copy) unless VERBOSE. KEEP_BOTH resolves add/add hunks (see resolve_keep_both). Without --test,
-	config copies.test or --no-test, a target that holds tests/test-kit.sh gets one `test-kit.sh --summary` run after the last copy.
+	Output is compact (one line per copy) unless VERBOSE. KEEP_BOTH resolves add/add hunks (see keep_both_hunk). Without --test,
+	config copies.test or --no-test, a target that holds tests/test-kit.sh gets one `test-kit.sh --summary` run after the last copy
+	(only when bash exists).
 	"""
 	reg = read_registry()
 	try:
 		if target:
-			tgt = _toplevel(_abs(target))
-			if not tgt:
-				raise MergeStop("target %s is not a git work tree" % target)
+			tgt = _abs(target)
+			if not os.path.isdir(tgt):
+				raise MergeStop("target %s is not a folder" % target)
 		else:
-			tgt = _toplevel(copy_info(jobs[0], reg).get("source") or "") or None
-			if not tgt:
+			tgt = copy_info(jobs[0], reg).get("source") or ""
+			if not os.path.isdir(tgt):
 				raise MergeStop("no target: the copy of %s has no local source; pass --target DIR" % jobs[0])
 		if not dry:
 			owner = M.master_blocks(M.session_pid())
 			if owner:
 				raise MergeStop("BLOCKED (master lock): merge-copies is master-only. Master is %s." % owner)
 		argv = None if no_test else test_argv(test if test is not None else _cfg().get("test"))
-		if not argv and not no_test and not dry and os.path.isfile(os.path.join(tgt, "tests", "test-kit.sh")) and shutil.which("bash"):
-			argv, test_end = ["bash", os.path.join("tests", "test-kit.sh"), "--summary"], True	# summary-only run once after the last copy
+		if not argv and not no_test and not dry and os.path.isfile(os.path.join(tgt, "tests", "test-kit.sh")):
+			if shutil.which("bash"):
+				argv, test_end = ["bash", os.path.join("tests", "test-kit.sh"), "--summary"], True	# summary-only run once after the last copy
+			elif verbose:
+				out("  tests: tests/test-kit.sh skipped (bash not found)")
 		opts = {"force": force, "dry": dry, "test_end": test_end, "verbose": verbose, "keep_both": keep_both}
 		out("merge-copies into %s%s: %s" % (tgt, " (dry run)" if dry else "", ", ".join(jobs)))
 		if not argv and not dry and verbose:
@@ -849,8 +902,8 @@ def merge_copies(jobs, target=None, test=None, no_test=False, test_end=False, dr
 				raise MergeStop("tests fail after the last copy; fix them in the target")
 			if not verbose:
 				out("tests after the last copy: %s" % tested)
-		out("done: %d file change(s) +%d -%d in %s; nothing committed. Review `git -C %s status` and `git -C %s diff --cached`, "
-		    "then commit." % (tot["files"], tot["plus"], tot["minus"], tgt, tgt, tgt))
+		out("done: %d file change(s) +%d -%d in %s; nothing committed. Review the changes in the target, then commit."
+		    % (tot["files"], tot["plus"], tot["minus"], tgt))
 		return 0
 	except MergeStop as ex:
 		out("STOPPED: %s" % ex)
@@ -867,8 +920,10 @@ def list_copies(out=print):
 		e = reg[job]
 		p = e.get("path") or "?"
 		if os.path.isdir(p):
-			rc, st, _ = _git(p, ["status", "--porcelain"])
-			changed = "%d changed path(s)" % len([l for l in st.splitlines() if l.strip()]) if rc == 0 else "status unknown"
+			try:
+				changed = "%d changed path(s)" % len(scan_changes(copy_info(job, reg)))
+			except MergeStop:
+				changed = "status unknown"
 		else:
 			changed = "folder gone"
 		m = e.get("merge") or {}

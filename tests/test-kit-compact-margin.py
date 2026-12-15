@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Claude Code autoCompactWindow buffer: `context_tuning.compact_buffer` (default 30000) is added to the hard limit by
+"""Claude Code autoCompactWindow buffer: `context_tuning.compact_buffer` (default 45000) is added to the hard limit by
 `claude_windows`, a configured value is honoured, 0 keeps the unbuffered window and a dry run writes nothing.
 Usage: python3 test-kit-compact-margin.py [KIT_PROJECT_ROOT] [-v]"""
 import importlib.util
@@ -30,15 +30,15 @@ class CompactBuffer(unittest.TestCase):
 	"""The window is the hard limit plus the compaction buffer."""
 
 	def test_default_buffer(self):
-		"""No configuration: hard 200000 -> window 230000 (tuning on or off)."""
-		self.assertEqual(T.tune_config({})["compact_buffer"], 30000)
-		self.assertEqual(window({}), 230000)
-		self.assertEqual(window({"context_tuning": {"enabled": True}}), 230000)
+		"""No configuration: hard 200000 -> window 245000 (tuning on or off)."""
+		self.assertEqual(T.tune_config({})["compact_buffer"], 45000)
+		self.assertEqual(window({}), 245000)
+		self.assertEqual(window({"context_tuning": {"enabled": True}}), 245000)
 
 	def test_configured_buffer(self):
 		"""A configured buffer replaces the default; a wrong type is ignored."""
 		self.assertEqual(window({"context_tuning": {"compact_buffer": 50000}}), 250000)
-		self.assertEqual(window({"context_tuning": {"compact_buffer": "x"}}), 230000)
+		self.assertEqual(window({"context_tuning": {"compact_buffer": "x"}}), 245000)
 
 	def test_zero_buffer_is_old_behaviour(self):
 		"""Buffer 0 gives the unbuffered window (hard limit, never below the sub-agent cap + margin)."""
@@ -46,7 +46,7 @@ class CompactBuffer(unittest.TestCase):
 		self.assertEqual(T.claude_window(200000, 150000), 200000)
 
 	def test_dry_run_writes_nothing(self):
-		"""apply_claude_windows with dry_run reports the 230000 change and leaves the file alone; a real run writes it."""
+		"""apply_claude_windows with dry_run reports the 245000 change and leaves the file alone; a real run writes it."""
 		tmp = tempfile.mkdtemp(prefix="kitmargin-")
 		self.addCleanup(shutil.rmtree, tmp, True)
 		path = os.path.join(tmp, "settings.local.json")
@@ -55,12 +55,12 @@ class CompactBuffer(unittest.TestCase):
 			f.write(before)
 		wins = T.claude_windows(DOC, {}, {}, P)
 		ch = T.apply_claude_windows(path, wins, P.write_atomic, dry_run=True)
-		self.assertEqual(ch, [(MODEL, None, 230000)])
+		self.assertEqual(ch, [(MODEL, None, 245000)])
 		with open(path) as f:
 			self.assertEqual(f.read(), before)
 		T.apply_claude_windows(path, wins, P.write_atomic)
 		with open(path) as f:
-			self.assertEqual(json.load(f)["modelSettings"][MODEL]["autoCompactWindow"], 230000)
+			self.assertEqual(json.load(f)["modelSettings"][MODEL]["autoCompactWindow"], 245000)
 		self.assertEqual(T.apply_claude_windows(path, wins, P.write_atomic), [])
 
 

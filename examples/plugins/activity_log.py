@@ -7,11 +7,27 @@ Install: copy this file to session-master-kit/plugins/activity_log.py. Optional 
 """
 import json
 import os
+import sys
 
 version = "1.0.0"
 requires = ">=9.10"
 
 EVENTS = ("agent_add", "agent_done", "proc_add", "proc_end", "q_add", "q_answer", "t_add", "t_done", "handover_check")
+
+
+def _pc():
+	"""The shared platform_compat module (loaded by master.py; loaded from the kit folder when run on its own)."""
+	mod = sys.modules.get("smk_platform_compat")
+	if mod is None:
+		import importlib.util
+		up = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))	# the kit folder, or examples/ in a kit checkout
+		path = next(p for p in (os.path.join(up, "platform_compat.py"),
+		                        os.path.join(os.path.dirname(up), "session-master-kit", "platform_compat.py")) if os.path.isfile(p))
+		spec = importlib.util.spec_from_file_location("smk_platform_compat", path)
+		mod = importlib.util.module_from_spec(spec)
+		sys.modules["smk_platform_compat"] = mod
+		spec.loader.exec_module(mod)
+	return mod
 
 
 def register(api):
@@ -40,7 +56,7 @@ def register(api):
 			with open(tmp, "w", encoding="utf-8") as f:
 				for r in rows[-max_lines:]:
 					f.write(json.dumps(r, ensure_ascii=False, default=str) + "\n")
-			os.replace(tmp, path)
+			_pc().replace_atomic(tmp, path)
 
 	def short(r):
 		"""Format the row R as a short one-line summary."""

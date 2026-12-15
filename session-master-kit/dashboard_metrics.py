@@ -15,6 +15,27 @@ def bind(master):
 	M, P = master, master.P
 
 
+P = None	# the providers registry; bind() sets it, _registry() loads it for unbound use (tests, static exports)
+
+
+def _registry():
+	"""Return the bound providers registry, or load providers/__init__.py from this folder once when the module is used unbound."""
+	global P
+	if P is None:
+		import importlib.util
+		import sys
+		prev = sys.dont_write_bytecode
+		sys.dont_write_bytecode = True
+		try:
+			spec = importlib.util.spec_from_file_location("smk_providers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers", "__init__.py"))
+			mod = importlib.util.module_from_spec(spec)
+			spec.loader.exec_module(mod)
+		finally:
+			sys.dont_write_bytecode = prev
+		P = mod
+	return P
+
+
 _SQLITE_INSPECT_CACHE = {}
 _SQLITE_PROBE_HISTORY = {}
 _SQLITE_RECOUNT_S = 120.0
@@ -45,7 +66,7 @@ def _read_sqlite_metrics():
 	for row in M._jsonl(_sqlite_metrics_path()):
 		if not isinstance(row, dict):
 			continue
-		db_key = str(row.get("db") or "").replace("\\", "/").lstrip("./")
+		db_key = _registry().PC.posix_path(str(row.get("db") or "")).lstrip("./")
 		if not db_key:
 			continue
 		try:
@@ -103,12 +124,27 @@ def _read_sqlite_metrics():
 	return by_db, all_ms, total_errors, rag_reads, metric_rows
 
 
+_DISCOVER_CACHE = {}	# (state folder, search index folder) -> (found at, [(name, path)])
+_DISCOVER_TTL_S = 30.0	# the folder walk is the cost of a snapshot; a new database shows up within this time (sizes and rows stay live)
+
+
 def _discover_sqlite_dbs():
-	"""Discover SQLite database files under M.STATE (and CLAUDE_RAG_DIR if external)."""
+	"""Discover SQLite database files under M.STATE (and the external search index folder, SESSION_MASTER_RAG_DIR); the walk is repeated at most every _DISCOVER_TTL_S seconds."""
+	key = (M.STATE, _registry().env_rag_dir())
+	hit = _DISCOVER_CACHE.get(key)
+	if hit and time.time() - hit[0] < _DISCOVER_TTL_S:
+		return list(hit[1])
+	found = _walk_sqlite_dbs()
+	_DISCOVER_CACHE[key] = (time.time(), list(found))
+	return found
+
+
+def _walk_sqlite_dbs():
+	"""Walk M.STATE (and the external search index folder) for SQLite database files."""
 	found = []
 	seen = set()
 	roots = [M.STATE]
-	rag_env = os.environ.get("CLAUDE_RAG_DIR")
+	rag_env = _registry().env_rag_dir()
 	if rag_env and os.path.isdir(rag_env):
 		roots.append(os.path.abspath(rag_env))
 	for root in roots:
@@ -127,7 +163,7 @@ def _discover_sqlite_dbs():
 					continue
 				seen.add(full)
 				try:
-					rel = os.path.relpath(full, M.STATE).replace("\\", "/")
+					rel = _registry().PC.posix_path(os.path.relpath(full, M.STATE))
 					if rel.startswith(".."):
 						rel = os.path.basename(full)
 				except Exception:
@@ -486,25 +522,30 @@ def _collect_window_breakdowns(stats_rows):
 		return {m for t in texts for m in re.findall(r"\bt(\d+)\b", str(t).lower())}
 
 	ledger_rows = list(M._jsonl(M.LEDGER))
-	stats_cand = [r for r in stats_rows if str(r.get("kind") or "").startswith("agent") and r.get("model") != "<synthetic>"
+	stats_cand = [r for r in stats_rows if str(r.get("kind") or "").startswith("agent") and r.get("model") not in _registry().synthetic_models()
 		and (M._utc_epoch(r.get("start")) or 0) >= week_lo and (M._utc_epoch(r.get("start")) or 0) < hi]
 	stats_label = {}	# id(stats row) -> ledger row naming it
 	ledger_matched = set()	# id(ledger row) counted through its stats row
 	for r in ledger_rows:
 		ts = M._epoch(r.get("time"))
-		if r.get("from_stats") or ts is None or ts < week_lo or ts >= hi:
+		if ts is None or ts < week_lo or ts >= hi:
 			continue
 		tok = int(M._num(r.get("tokens")))
 		ids = _job_ids(r.get("agent"), *(["t%s" % t for t in r.get("tasks") or []]))
 		best = None
+		from_stats, again = bool(r.get("from_stats")), False	# again: a later record of a run that already has its name (a resumed agent)
 		for sr in stats_cand:
-			if id(sr) in stats_label:
+			labelled = id(sr) in stats_label
+			if labelled and not from_stats:
 				continue
 			start = M._utc_epoch(sr.get("start"))
 			if not (start - 120 <= ts <= start + M._num(sr.get("duration_s")) + 86400):
 				continue
 			sids = _job_ids(str(sr.get("kind"))[6:])
-			if ids and sids:
+			stem = os.path.splitext(os.path.basename(str(sr.get("file") or "")))[0]
+			if from_stats and stem in (r.get("transcript"), r.get("agent_id")):
+				dist = -2
+			elif ids and sids:
 				if not ids & sids:
 					continue
 				dist = -1
@@ -512,11 +553,19 @@ def _collect_window_breakdowns(stats_rows):
 				dist = abs(_stats_fresh(sr) - tok) / max(tok, 1)
 				if dist > 0.6:
 					continue
+			if labelled:
+				again = again or dist < 0
+				if dist == -2:	# its own transcript: never take another run's row
+					best = None
+					break
+				continue
 			if best is None or dist < best[0]:
 				best = (dist, sr)
 		if best:
 			stats_label[id(best[1])] = r
+		if best or again:
 			ledger_matched.add(id(r))
+	ledger_only = {}	# id(agent row) -> [row, daily, weekly]: tokens of ledger runs with no stats row
 	for r in ledger_rows:
 		if r.get("from_stats"):
 			for key in (r.get("agent_id"), r.get("transcript")):
@@ -533,9 +582,12 @@ def _collect_window_breakdowns(stats_rows):
 		row = _agent_row(name, model)
 		row["weekly_tokens"] += tok
 		row["weekly_runs"] += 1
+		led = ledger_only.setdefault(id(row), [row, 0, 0])
+		led[2] += tok
 		if ts >= day_lo:
 			row["daily_tokens"] += tok
 			row["daily_runs"] += 1
+			led[1] += tok
 
 	for r in stats_rows:
 		ts = M._utc_epoch(r.get("start"))
@@ -552,16 +604,16 @@ def _collect_window_breakdowns(stats_rows):
 				row["daily_tokens"] += fresh
 				row["daily_runs"] += 1
 			continue
-		prov = r.get("provider") or "claude"
+		prov = r.get("provider") or P.DEFAULT_PROVIDER
 		kind = r.get("kind") or "session"
 		if claimed and str(kind).startswith("agent"):
 			stem = os.path.splitext(os.path.basename(str(r.get("file") or "")))[0]
-			if stem in claimed or stem.replace("agent-", "", 1) in claimed:
+			if stem in claimed or _registry().transcript_agent_id(str(r.get("file") or "")) in claimed:
 				continue
 		model = r.get("model") or ""
-		if model == "<synthetic>":	# API error / interrupted turn: not a model request
+		if model in _registry().synthetic_models():	# API error / interrupted turn: not a model request
 			continue
-		kind_short = re.sub(r":(?:opus|sonnet|haiku|claude-[\w.-]+)$", "", str(kind))
+		kind_short = _registry().MODEL_SUFFIX_RE.sub("", str(kind))
 		label = f"{prov} ({kind_short})"
 		fresh = int(M._num(r.get("fresh"))) or int(M._num(r.get("input")) + M._num(r.get("cache_creation")) + M._num(r.get("output")))
 		row = _agent_row(label, model)
@@ -571,10 +623,13 @@ def _collect_window_breakdowns(stats_rows):
 			row["daily_tokens"] += fresh
 			row["daily_runs"] += 1
 
+	# Ledger-only runs are the only rows that can push the table above the usage window: report the excess explicitly.
+	over_window = {k: max(0, sum(r[k] for r in agents_map.values()) - int((ov_day if k == "daily_tokens" else ov_week).get("fresh", 0))) for k in ("daily_tokens", "weekly_tokens")}
+
 	# One model, one row: fold the short aliases (opus/sonnet/haiku) into the full model id seen for that family.
 	full_ids = {}
 	for r in agents_map.values():
-		fam = next((f for f in ("opus", "sonnet", "haiku") if f in r["model"]), None)
+		fam = _registry().model_family(r["model"])
 		if fam and r["model"] != fam and (fam not in full_ids or r["weekly_tokens"] > full_ids[fam][1]):
 			full_ids[fam] = (r["model"], r["weekly_tokens"])
 	merged = {}
@@ -607,27 +662,76 @@ def _collect_window_breakdowns(stats_rows):
 		},
 		"by_task_group": by_task_group[:50],
 		"by_agent": by_agent,
+		"by_agent_over_window": {"daily": over_window["daily_tokens"], "weekly": over_window["weekly_tokens"]},
 	}
 
 
 _HOURLY_CACHE = {}
 _USAGE_ROWS_CACHE = {}	# transcript path -> {"ino", "offset", "rows": {message id: (epoch, in, cache_creation, out, cache_read)}}
 _USAGE_ROWS_LOCK = threading.Lock()
+_USAGE_DISK = {"path": None, "saved_at": 0.0, "dirty": False}	# the copy of _USAGE_ROWS_CACHE in the state folder: loaded once per process
+_USAGE_DISK_VERSION = 1
+_USAGE_SAVE_S = 300.0	# at most one write per this time after the first; a restart reads the bytes appended since from the transcripts
 
 
-def _claude_usage_rows(path):
-	"""Usage rows of a Claude Code JSONL transcript, first row per message id. Reads only bytes appended since the last call
-	(complete lines); a shrunk or replaced file is read again from the start. Lines without a "usage" key are not parsed.
+def _usage_rows_path():
+	"""Path of the saved transcript usage rows in the state folder; None while the module is unbound."""
+	state = getattr(globals().get("M"), "STATE", None)
+	return os.path.join(state, "dashboard-usage-rows.json") if state else None
+
+
+def _load_usage_rows():
+	"""Fill the usage row cache from the state folder, once per process and state folder, so a restart parses only new transcript lines.
+
+	A missing, damaged or older-format file is ignored: the transcripts are read again."""
+	path = _usage_rows_path()
+	with _USAGE_ROWS_LOCK:
+		if not path or _USAGE_DISK["path"] == path:
+			return
+		_USAGE_DISK.update(path=path, saved_at=0.0, dirty=False)
+		try:
+			with open(path, encoding="utf-8") as f:
+				data = json.load(f)
+			if data["version"] != _USAGE_DISK_VERSION:
+				return
+			loaded = {p: {"ino": int(ino), "offset": int(offset), "rows": {mid: tuple(row) for mid, row in rows.items()}}
+			          for p, (ino, offset, rows) in data["files"].items()}
+			if any(len(row) != 5 for ent in loaded.values() for row in ent["rows"].values()):
+				return
+		except (OSError, ValueError, KeyError, TypeError, AttributeError):
+			return
+		for p, ent in loaded.items():
+			_USAGE_ROWS_CACHE.setdefault(p, ent)
+
+
+def _save_usage_rows():
+	"""Write the usage row cache (token counts and message ids, no prompt text) to the state folder when it changed, at most every _USAGE_SAVE_S."""
+	with _USAGE_ROWS_LOCK:
+		path = _USAGE_DISK["path"]
+		if not path or not _USAGE_DISK["dirty"] or 0 <= time.time() - _USAGE_DISK["saved_at"] < _USAGE_SAVE_S:
+			return
+		text = json.dumps({"version": _USAGE_DISK_VERSION, "files": {p: [e["ino"], e["offset"], e["rows"]] for p, e in _USAGE_ROWS_CACHE.items()}},
+		                  separators=(",", ":"))
+		_USAGE_DISK.update(saved_at=time.time(), dirty=False)
+	try:
+		_registry().write_atomic(path, text)
+	except OSError:
+		pass	# a read-only or full state folder costs only the faster start
+
+
+def _claude_usage_rows(path, fmt=None):
+	"""Usage rows of a transcript of the USAGE_LINE_FORMATS format FMT (None = the default format), first row per message id. Reads only
+	bytes appended since the last call (complete lines); a shrunk or replaced file is read again from the start.
 	Serialized: the dashboard serves requests on several threads."""
 	with _USAGE_ROWS_LOCK:
-		return _claude_usage_rows_locked(path)
+		return _claude_usage_rows_locked(path, fmt)
 
 
 _PARSED_EVENTS_CACHE = {}
 
 
 def _parsed_events(path, fmt, parser):
-	"""Parsed transcript events of a non-Claude format, cached per path until its mtime or size changes."""
+	"""Parsed transcript events of a format without usage lines, cached per path until its mtime or size changes."""
 	try:
 		st = os.stat(path)
 		key = (st.st_mtime_ns, st.st_size, fmt)
@@ -652,7 +756,7 @@ def _evict_usage_rows(current_paths):
 			_PARSED_EVENTS_CACHE.pop(p, None)
 
 
-def _claude_usage_rows_locked(path):
+def _claude_usage_rows_locked(path, fmt=None):
 	"""Parse the lines appended to a transcript since the cached offset and return all cached usage rows; the caller holds the lock.
 
 	Only complete lines are consumed; a truncated or replaced file resets the cache entry.
@@ -669,22 +773,11 @@ def _claude_usage_rows_locked(path):
 		end = data.rfind(b"\n")
 		if end >= 0:
 			ent["offset"] += end + 1
+			_USAGE_DISK["dirty"] = True
 			rows = ent["rows"]
-			for raw in data[:end + 1].splitlines():
-				if b'"usage"' not in raw:
-					continue
-				try:
-					r = json.loads(raw.decode("utf-8", errors="replace"))
-				except ValueError:
-					continue
-				if not isinstance(r, dict) or r.get("type") != "assistant":
-					continue
-				m = r.get("message") or {}
-				mid = m.get("id")
-				u = m.get("usage")
-				if u and mid not in rows:
-					rows[mid] = (_iso_to_utc_epoch(r.get("timestamp")), u.get("input_tokens"), u.get("cache_creation_input_tokens"),
-					             u.get("output_tokens"), u.get("cache_read_input_tokens"))
+			for mid, ts, inp, cc, out, cr in _registry().provider_of_format(fmt).usage_rows(fmt, data[:end + 1].splitlines()):
+				if mid not in rows:
+					rows[mid] = (_iso_to_utc_epoch(ts), inp, cc, out, cr)
 	return list(ent["rows"].values())
 
 
@@ -749,10 +842,11 @@ def _activity_ranges(stats_rows, now=None):
 	        for model, buckets in totals.items()}
 
 
-def _codex_context(events, contexts, launches, bindings, sid):
-	"""Bind a brief to the launched child by ID, independent of provider defaults or the parent model."""
+def _agent_context(events, contexts, launches, bindings, sid, provider=None):
+	"""Bind a brief to the launched child by ID, independent of provider defaults or the parent model. Works on the normalized
+	events of any format whose parser emits session_meta / agent_started events (include_agents=True); PROVIDER = the session's."""
 	session_id = None
-	row = {"kind": "agent", "provider": "gpt"}
+	row = {"kind": "agent", "provider": provider or P.DEFAULT_PROVIDER}
 	for ev in events:
 		if ev["kind"] == "session_meta" and ev.get("session_id"):
 			session_id = ev["session_id"]
@@ -760,7 +854,7 @@ def _codex_context(events, contexts, launches, bindings, sid):
 		elif ev["kind"] == "agent_started" and ev.get("agent_id") and ev.get("agent_path"):
 			# Child paths repeat between sessions. Only accept starts in the parent's own rollout.
 			if session_id and (sid == session_id or sid.endswith("-" + session_id)):
-				bindings[session_id, ev["agent_path"]] = ev
+				bindings[session_id, ev["agent_path"]] = dict(ev, provider=row["provider"])
 		elif ev["kind"] == "turn_context":
 			row.update(model=ev.get("model"), effort=ev.get("effort"))
 		elif ev["kind"] == "request":
@@ -778,29 +872,32 @@ def _codex_context(events, contexts, launches, bindings, sid):
 		contexts[session_id] = dict(row, agent_id=session_id)
 
 
-def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=None):
-	"""Return hourly token buckets for a trailing window, cached per range for dashboard refreshes."""
+def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=None, bucket_seconds=3600):
+	"""Return token buckets of BUCKET_SECONDS (default one hour; 900 = 15 min) for a trailing window, cached per range for dashboard refreshes."""
 	now_ts = time.time() if now is None else float(now)
 	window_days = max(1, int(window_days))
-	hour_count = window_days * 24
-	cache = _HOURLY_CACHE.get(window_days)
-	if now is None and cache and (now_ts - cache["ts"]) < 15.0:
+	bucket_seconds = max(60, int(bucket_seconds))
+	hour_count = window_days * 86400 // bucket_seconds
+	cache_key = window_days if bucket_seconds == 3600 else (window_days, bucket_seconds)
+	inputs_key = (len(stats_rows or ()), repr((stats_rows or [None])[-1]), repr(sorted(stats_rows or [], key=lambda r: -float(r.get("fresh") or 0))[:1]))
+	cache = _HOURLY_CACHE.get(cache_key)
+	if now is None and cache and cache.get("key") == inputs_key and (now_ts - cache["ts"]) < 15.0:
 		if agent_rows is not None:
 			agent_rows.extend(cache.get("agents", []))
 		return cache["data"]
 
-	end_hour = int(now_ts // 3600) * 3600
-	start_hour = end_hour - (hour_count - 1) * 3600
+	end_hour = int(now_ts // bucket_seconds) * bucket_seconds
+	start_hour = end_hour - (hour_count - 1) * bucket_seconds
 
 	def _empty_buckets():
 		"""Return one zeroed bucket per hour of the window, keyed by hour start epoch."""
 		out = {}
 		for i in range(hour_count):
-			h = start_hour + i * 3600
+			h = start_hour + i * bucket_seconds
 			out[h] = {
 				"epoch": h,
-				"hour": time.strftime("%H:00", time.localtime(h)),
-				"iso": time.strftime("%Y-%m-%dT%H:00Z", time.gmtime(h)),
+				"hour": time.strftime("%H:%M", time.localtime(h)),
+				"iso": time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(h)),
 				"input": 0,
 				"cache_creation": 0,
 				"output": 0,
@@ -810,14 +907,18 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 			}
 		return out
 
-	by_prov = {"all": _empty_buckets(), "claude": _empty_buckets(), "gemini": _empty_buckets(), "gpt": _empty_buckets()}
+	reg = _registry()
+	by_prov = {"all": _empty_buckets()}
+	for _p in reg.iter_providers():	# every provider with its own chart series (Provider.CHART_LABEL) is always present
+		if _p.CHART_LABEL:
+			by_prov[_p.NAME] = _empty_buckets()
 
 	def _add(prov, ts_epoch, inp, cc, out, cr, reqs=1):
 		"""Add one request's token counts to the hour bucket of `ts_epoch` for the provider and for "all"."""
 		if ts_epoch is None:
 			return
-		h = int(ts_epoch // 3600) * 3600
-		p = str(prov or "claude").lower()
+		h = int(ts_epoch // bucket_seconds) * bucket_seconds
+		p = str(prov or reg.DEFAULT_PROVIDER).lower()
 		if p not in by_prov:
 			by_prov[p] = _empty_buckets()
 		inp, cc, out, cr, reqs = int(inp or 0), int(cc or 0), int(out or 0), int(cr or 0), int(reqs or 0)
@@ -832,6 +933,7 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 			b["fresh"] += inp + cc + out
 			b["requests"] += reqs
 
+	_load_usage_rows()
 	parsed_paths = set()
 	contexts, launches, bindings = {}, {}, {}
 	try:
@@ -840,7 +942,7 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 		sessions = []
 
 	for s in sessions:
-		s_prov = s.get("provider") or "claude"
+		s_prov = s.get("provider") or P.DEFAULT_PROVIDER
 		for path, _kind in s.get("files") or []:
 			try:
 				if os.path.getmtime(path) < start_hour - 3600:
@@ -850,35 +952,27 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 			parsed_paths.add(os.path.abspath(path))
 			fmt = P.detect_transcript_format(path)
 			try:
-				if fmt in ("antigravity", "gemini-cli", "codex"):
-					parser = {
-						"antigravity": P.parse_antigravity_transcript,
-						"gemini-cli": P.parse_gemini_cli_transcript,
-						"codex": P.parse_codex_transcript,
-					}[fmt]
-					if fmt == "codex":
-						events = _parsed_events(path, fmt, lambda pth: parser(pth, include_agents=True))
-					else:
-						events = _parsed_events(path, fmt, parser)
-					if fmt == "codex":
-						_codex_context(events, contexts, launches, bindings, s.get("sid", ""))
+				if not P.has_usage_lines(fmt):
+					events = _parsed_events(path, fmt, lambda pth, f=fmt: P.parse_transcript(f, pth, include_agents=True))
+					_agent_context(events, contexts, launches, bindings, s.get("sid", ""), s_prov)
 					for ev in events:
 						if ev.get("kind") == "request":
 							_add(s_prov, _iso_to_utc_epoch(ev.get("ts")),
 							     ev.get("input"), ev.get("cache_creation"),
 							     ev.get("output"), ev.get("cache_read"), 1)
 				else:
-					for ts_epoch, inp, cc, out, cr in _claude_usage_rows(path):
+					for ts_epoch, inp, cc, out, cr in _claude_usage_rows(path, fmt):
 						_add(s_prov, ts_epoch, inp, cc, out, cr, 1)
 			except Exception:
 				continue
 
 	_evict_usage_rows({p for s in sessions for p, _k in (s.get("files") or [])})
+	_save_usage_rows()
 
 	# Fallback for stats_rows whose transcript file was not parsed on disk (e.g. synthetic fixtures or moved logs)
 	for r in stats_rows or []:
 		fp = r.get("file") or ""
-		r_prov = r.get("provider") or "claude"
+		r_prov = r.get("provider") or P.DEFAULT_PROVIDER
 		if r_prov not in by_prov:
 			by_prov[r_prov] = _empty_buckets()
 		if fp and os.path.abspath(fp) in parsed_paths:
@@ -905,19 +999,19 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 				r_in = r.get("fresh")
 			_add(r_prov, st_ep, r_in, r_cc, r_out, r.get("cache_read"), r.get("requests") or 1)
 
-	ordered = {p: [bm[start_hour + i * 3600] for i in range(hour_count)] for p, bm in by_prov.items()}
+	ordered = {p: [bm[start_hour + i * bucket_seconds] for i in range(hour_count)] for p, bm in by_prov.items()}
 	res = (ordered["all"], ordered)
 	# Reuse the existing chart scan. Never copy prompt text into the snapshot or the cache.
 	agents = [dict(row, kind="agent:" + launches.get(aid, "")) for aid, row in contexts.items()]
 	for (parent, path), launch in bindings.items():
 		child = contexts.get(launch["agent_id"], {})
-		agents.append(dict(child, kind="codex_path", provider="gpt", agent_id=launch["agent_id"],
+		agents.append(dict(child, kind="agent_path", provider=launch.get("provider") or P.DEFAULT_PROVIDER, agent_id=launch["agent_id"],
 		                   agent_path=path, parent=parent, start=launch.get("ts"),
 		                   model=launch.get("model") or child.get("model"), effort=launch.get("effort") or child.get("effort")))
 	if agent_rows is not None:
 		agent_rows.extend(agents)
 	if now is None:
-		_HOURLY_CACHE[window_days] = {"ts": now_ts, "data": res, "agents": agents}
+		_HOURLY_CACHE[cache_key] = {"ts": now_ts, "key": inputs_key, "data": res, "agents": agents}
 	return res
 
 
@@ -961,53 +1055,25 @@ def _tool_summary(name, args):
 	return _clip(name or "tool", 200)
 
 
-def _blocks_to_entries(role, content):
-	"""Return the log lines for one message `content` (a string or a list of text, tool_use and tool_result blocks)."""
-	out = []
-	if isinstance(content, str):
-		return [f"[{role}] {_clip(content, 600)}"] if content.strip() else []
-	for blk in content if isinstance(content, list) else []:
-		if not isinstance(blk, dict):
-			continue
-		btype = blk.get("type")
-		if btype in ("text", "output_text", "input_text") and str(blk.get("text") or "").strip():
-			out.append(f"[{role}] {_clip(blk['text'], 600)}")
-		elif btype == "tool_use":
-			out.append(f"[tool] {_tool_summary(blk.get('name') or 'tool', blk.get('input'))}")
-		elif btype == "tool_result":
-			res = blk.get("content")
-			if isinstance(res, list):
-				res = " ".join(str(b.get("text") or "") for b in res if isinstance(b, dict))
-			res = str(res or "")
-			out.append(f"[result] {len(res)} chars: {_clip(res, 160)}" if res.strip() else "[result] (empty)")
-	return out
-
-
 def _record_entries(rec):
-	"""Return the log lines for one transcript record of the Claude, Codex or Antigravity JSONL formats (generic fallback otherwise)."""
+	"""Return the log lines for one transcript record (the parts its provider names; a generic fallback for unknown shapes)."""
 	if not isinstance(rec, dict):
 		return []
-	rtype = rec.get("type")
-	msg = rec.get("message")
-	if isinstance(msg, dict) and rtype in ("assistant", "user"):
-		return _blocks_to_entries(rtype if rtype == "assistant" else "user", msg.get("content"))
-	payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else None
-	if rtype == "response_item" and payload:
-		ptype = payload.get("type")
-		if ptype == "message":
-			return _blocks_to_entries(payload.get("role") or "assistant", payload.get("content"))
-		if ptype == "function_call":
-			return [f"[tool] {_tool_summary(payload.get('name') or 'tool', payload.get('arguments'))}"]
-		if ptype == "function_call_output":
-			out = str(payload.get("output") or "")
-			return [f"[result] {len(out)} chars: {_clip(out, 160)}"]
-		return []
-	if rtype in ("session_meta", "event_msg", "turn_context", "token_usage_record", "progress", "system", "file-history-snapshot"):
-		return []
+	items = _registry().record_items(rec)
+	if items is not None:
+		out = []
+		for kind, name, value in items:
+			if kind == "text":
+				out.append(f"[{name}] {_clip(value, 600)}")
+			elif kind == "tool":
+				out.append(f"[tool] {_tool_summary(name, value)}")
+			else:
+				out.append("[result] (empty)" if value is None else f"[result] {len(value)} chars: {_clip(value, 160)}")
+		return out
 	for key in ("content", "text", "response", "message", "output"):
 		val = rec.get(key)
 		if isinstance(val, str) and val.strip():
-			return [f"[{str(rtype or 'event').lower()}] {_clip(val, 600)}"]
+			return [f"[{str(rec.get('type') or 'event').lower()}] {_clip(val, 600)}"]
 	return []
 
 

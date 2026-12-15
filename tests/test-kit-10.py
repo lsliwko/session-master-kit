@@ -5,10 +5,14 @@ config in the kit folder (+ older .claude/ location, precedence), config state_d
 (todo-open, agent-brief-hook) with the kit-folder config, migrate from tools/session-master/ (plugins, briefs, config, forwarders,
 same output through old and new paths, import through a forwarder, settings hint and --update-settings, idempotent), migrate a fork.
 Usage: python3 test-kit-10.py KIT_FOLDER_OR_ZIP"""
+import atexit
 import hashlib, importlib.util, json, os, shutil, subprocess, sys, tempfile, zipfile
 
 SRC = sys.argv[1]
+if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
+	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kit10-")
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 KIT = os.path.join(T, "kit")
 if os.path.isdir(SRC):
 	shutil.copytree(SRC, KIT, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "briefs", "plugins", "session-master-config.json"))

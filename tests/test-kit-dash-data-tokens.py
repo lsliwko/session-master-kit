@@ -68,15 +68,14 @@ def test_group_tokens_match_task_tokens():
 	assert tasks == attributed == 8000, (tasks, attributed)
 
 
-def test_group_order_and_page_rows():
-	"""Rows are sorted by weekly tokens (descending) with `unattributed` last; the page has one row per group with data-daily and data-weekly."""
+def test_group_order_and_api_rows():
+	"""Rows are sorted by weekly tokens (descending) with `unattributed` last; /api/v2/panels/task-groups has one row per group with the same daily and weekly tokens."""
 	s = F.snapshot()
 	assert s["tokens_by_task_group"][-1]["group"] == "unattributed"
 	weekly = [r["weekly_tokens"] for r in s["tokens_by_task_group"][:-1]]
 	assert weekly == sorted(weekly, reverse=True), weekly
-	html = F.page()
-	for r in s["tokens_by_task_group"]:
-		assert "data-group='%s' data-daily='%d' data-weekly='%d'" % (r["group"], r["daily_tokens"], r["weekly_tokens"]) in html, r
+	rows = F.api("/panels/task-groups")["rows"]
+	assert [(r["group"], r["daily_tokens"], r["weekly_tokens"]) for r in rows] == [(r["group"], r["daily_tokens"], r["weekly_tokens"]) for r in s["tokens_by_task_group"]], rows
 
 
 def test_agent_rows_add_up_to_the_window():
@@ -88,14 +87,13 @@ def test_agent_rows_add_up_to_the_window():
 	assert sorted(r["weekly_runs"] for r in rows) == [1, 1, 1, 1, 1] and sum(r["daily_runs"] for r in rows) == 4
 
 
-def test_agent_rows_sorted_and_on_page():
-	"""Rows sort by weekly tokens (descending); the page has one row per agent row with its figures."""
+def test_agent_rows_sorted_and_in_api():
+	"""Rows sort by weekly tokens (descending); /api/v2/panels/agents has one row per agent row with its figures."""
 	s = F.snapshot()
 	weekly = [r["weekly_tokens"] for r in s["tokens_by_agent"]]
 	assert weekly == sorted(weekly, reverse=True)
-	html = F.page()
-	for r in s["tokens_by_agent"]:
-		assert "data-daily='%d' data-weekly='%d'" % (r["daily_tokens"], r["weekly_tokens"]) in html, r
+	rows = F.api("/panels/agents")["rows"]
+	assert [(r["daily_tokens"], r["weekly_tokens"]) for r in rows] == [(r["daily_tokens"], r["weekly_tokens"]) for r in s["tokens_by_agent"]], rows
 
 
 def test_t145_4_agent_rows_add_up_to_the_window():

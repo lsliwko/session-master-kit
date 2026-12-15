@@ -18,7 +18,7 @@ import importlib.util, json, os, re, sys
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 _prev_bc = sys.dont_write_bytecode
 sys.dont_write_bytecode = True
-_pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers.py"))
+_pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers", "__init__.py"))
 P = importlib.util.module_from_spec(_pspec)
 _pspec.loader.exec_module(P)
 sys.dont_write_bytecode = _prev_bc

@@ -6,12 +6,27 @@ import os
 import sys
 import time
 
-if sys.platform.startswith("win"):
-	import builtins as _builtins
 
-	def open(file, mode="r", buffering=-1, encoding=None, errors=None, newline=None, **k):
-		"""open() that reads and writes text as UTF-8 by default (Windows default encodings differ)."""
-		return _builtins.open(file, mode, buffering, None if "b" in mode else (encoding or "utf-8"), errors, newline, **k)
+def _load_platform_compat():
+	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
+	mod = sys.modules.get("smk_platform_compat")
+	if mod is None:
+		import importlib.util as _ilu
+		prev = sys.dont_write_bytecode
+		sys.dont_write_bytecode = True
+		try:
+			spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
+			mod = _ilu.module_from_spec(spec)
+			sys.modules["smk_platform_compat"] = mod
+			spec.loader.exec_module(mod)
+		finally:
+			sys.dont_write_bytecode = prev
+	return mod
+
+
+PC = _load_platform_compat()
+
+open = PC.text_open  # text files are UTF-8 on every OS (plain open() off Windows)
 
 M = globals().get("M")
 
@@ -187,11 +202,12 @@ def report_data(lo, hi):
 		add("model", "count", r.get("model_id") or r.get("model") or "?", 1)
 	ov = {"transcripts": 0, "sessions": 0, "agents": 0, "reviews": 0, "requests": 0, "fresh": 0, "cache_read": 0, "base": [], "peak": [], "base_x_req": 0, "in": 0, "rereads": 0, "est_usd": 0.0, "cold_spikes": 0, "cold_tokens": 0}
 	pricing_cfg = M.CONFIG.get("pricing")
+	review_models = M.P.review_models()
 	for r in _jsonl(os.path.join(M.STATE_DIR, "session-stats.jsonl")):	# stats ledger: transcripts
 		if not inw(_utc_epoch(r.get("start"))):
 			continue
 		ov["transcripts"] += 1
-		is_rev = r.get("kind") == "review" or r.get("model") == "codex-auto-review"	# also rows recorded before T80
+		is_rev = r.get("kind") == "review" or r.get("model") in review_models	# also rows recorded before T80
 		ov["reviews" if is_rev else ("sessions" if r.get("kind") == "session" else "agents")] += 1	# T80: approval reviewers apart
 		ov["requests"] += int(M._num(r.get("requests")))
 		fresh_val = int(M._num(r.get("fresh"))) or int(M._num(r.get("input")) + M._num(r.get("cache_creation")) + M._num(r.get("output")))
@@ -203,7 +219,7 @@ def report_data(lo, hi):
 		ov["cold_tokens"] += int(M._num(r.get("cold_cache_tokens")))
 		row_usd = M.P.estimate_usd(r, pricing_cfg)
 		ov["est_usd"] += row_usd
-		prov = r.get("provider") or "claude"
+		prov = r.get("provider") or M.P.DEFAULT_PROVIDER
 		add("provider", "tokens", prov, fresh_val)
 		add("provider", "time", prov, int(M._num(r.get("duration_s"))))
 		add("provider", "usd", prov, row_usd)

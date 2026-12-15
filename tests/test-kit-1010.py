@@ -5,10 +5,14 @@ of stop-hook, kit events master_claim / inbox_post / q_asked / brief_written / a
 payload fields, the 4 KB string cap, api.emit custom events, api.sqlite (WAL, two writer processes, error isolation), the
 settings.plugin-hooks examples.
 Usage: python3 test-kit-1010.py KIT_FOLDER_OR_ZIP"""
+import atexit
 import json, os, shutil, subprocess, sys, tempfile, time, zipfile
 
 SRC = sys.argv[1]
+if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
+	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kit1010-")
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 P = os.path.join(T, "proj")
 os.makedirs(os.path.join(P, ".claude"))
 os.makedirs(os.path.join(P, "docs", "agent-status"))

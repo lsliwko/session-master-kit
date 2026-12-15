@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tests for the dashboard sub-agent console: transcript tail summaries for the Claude, Codex and generic JSONL layouts, the
-line and byte bounds, the status-file fallback, and the read-only `GET /api/agent-output` endpoint (known agent, unknown agent,
+line and byte bounds, the status-file fallback, and the read-only `GET /api/v2/agents/NAME/output` endpoint (known agent, unknown agent,
 path-injection attempts). Usage: python3 test-kit-agent-output.py [KIT_PROJECT_ROOT]"""
 import importlib.util
 import json
@@ -134,7 +134,7 @@ def free_port():
 
 
 class EndpointTests(unittest.TestCase):
-	"""GET /api/agent-output of a dashboard server started on a fixture project with one registered running agent."""
+	"""GET /api/v2/agents/NAME/output of a dashboard server started on a fixture project with one registered running agent."""
 
 	@classmethod
 	def setUpClass(cls):
@@ -192,40 +192,36 @@ class EndpointTests(unittest.TestCase):
 			cls.srv.kill()
 		shutil.rmtree(cls.T, ignore_errors=True)
 
-	def get(self, query):
-		"""Return (status, parsed JSON) of GET /api/agent-output with the raw `query` string."""
+	def get(self, name):
+		"""Return (status, parsed JSON; the `data` of a success) of GET /api/v2/agents/<name>/output with NAME as the raw path segment."""
 		try:
-			with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/agent-output{query}", timeout=60) as r:
-				return r.status, json.loads(r.read())
+			with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/v2/agents/{name}/output", timeout=60) as r:
+				return r.status, json.loads(r.read())["data"]
 		except urllib.error.HTTPError as err:
 			return err.code, json.loads(err.read())
 
 	def test_known_agent(self):
 		"""The registered agent returns its transcript summary; the page row is keyboard focusable and carries the agent name."""
-		code, body = self.get("?name=demo-agent")
+		code, body = self.get("demo-agent")
 		self.assertEqual(code, 200, body)
 		self.assertEqual(body["source"], "transcript")
 		self.assertEqual(body["lines"], ["[assistant] hello from <script>alert(1)</script>", "[tool] Bash echo hi"])
-		with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/", timeout=60) as r:
-			page = r.read().decode("utf-8")
-		self.assertIn("data-kind='agent' data-id='demo-agent'", page)
-		self.assertIn("role='button' tabindex='0'", page)
 
 	def test_unknown_and_malicious_names(self):
 		"""Unlisted names, paths and over-long names are answered with 404 and no file content."""
-		for q in ("", "?name=", "?name=nobody", "?name=../../etc/passwd", "?name=" + "a" * 100, "?name=%2Fetc%2Fpasswd"):
+		for q in ("", "nobody", "../../etc/passwd", "a" * 100, "%2Fetc%2Fpasswd"):
 			code, body = self.get(q)
 			self.assertEqual(code, 404, q)
 			self.assertFalse(body["ok"])
-			self.assertNotIn("lines", body)
+			self.assertNotIn("lines", json.dumps(body))
 
 	def test_get_only(self):
 		"""The endpoint rejects POST."""
-		req = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/agent-output?name=demo-agent", data=b"{}", method="POST",
+		req = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/v2/agents/demo-agent/output", data=b"{}", method="POST",
 		                             headers={"Content-Type": "application/json"})
 		with self.assertRaises(urllib.error.HTTPError) as ctx:
 			urllib.request.urlopen(req, timeout=30)
-		self.assertEqual(ctx.exception.code, 404)
+		self.assertEqual(ctx.exception.code, 405)
 
 
 if __name__ == "__main__":

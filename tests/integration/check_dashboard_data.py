@@ -1,0 +1,188 @@
+"""Integration checks of the dashboard data over HTTP: fixture server vs independent recomputation, cross-panel consistency, sanity, live read-only run."""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import dash_lib as D  # noqa: E402
+
+
+def _rows():
+	"""The session-stats rows of the fixture, read from its state folder."""
+	f = D.fixture()
+	with open(os.path.join(f.STATE, "session-stats.jsonl"), encoding="utf-8") as fh:
+		return [json.loads(line) for line in fh if line.strip()]
+
+
+def _age_s(row):
+	"""Age in seconds of a stats row (its start is a naive UTC minute timestamp)."""
+	import calendar
+	return time.time() - calendar.timegm(time.strptime(row["start"], "%Y-%m-%dT%H:%M"))
+
+
+def check_routes():
+	"""Dashboard server routes: page at /v2/dashboard (/ redirects there), server-id, favicon, kit-update answer; unknown route is 404; the API panels agree with `--json`."""
+	base = D.server()
+	for page in ("/", "/v2/dashboard"):
+		status, body = D.get(page)
+		assert status == 200 and b'x-data="dash"' in body, "page %s %s" % (page, status)
+	assert D.get("/api/server-id")[0] == 200
+	assert D.get("/favicon.png")[0] == 200
+	assert D.get("/api/v2/kit/update")[0] == 200
+	assert D.get("/nope")[0] == 404
+	assert D.get("/api/snapshot")[0] == 404
+	assert D.get("/api/v2/agents/zzz-unknown/output")[0] == 404
+	cli = D.api_snapshot()
+	meta = D.api("/meta")
+	assert (meta["project"], meta["kit_version"]) == (cli["project"], cli["kit_version"]), meta
+	tasks = D.api("/panels/tasks")
+	assert sorted(t["id"] for t in tasks["open"]) == sorted(int(re.match(r"T(\d+)", s).group(1)) for s in cli["open_tasks"]), "tasks panel differs from --json"
+	assert sorted(q["id"] for q in D.api("/panels/questions")["open"]) == sorted(int(re.match(r"Q(\d+)", s).group(1)) for s in cli["open_questions"]), "questions panel differs"
+	assert [p["name"] for p in D.api("/panels/processes")["rows"]] == [p["name"] for p in cli["procs"]], "processes panel differs from --json"
+	assert D.api("/panels/savings")["savings"] == cli["guard_savings"], "savings panel differs from --json"
+	return "PASS", "routes ok, %s" % base
+
+
+def check_totals_recomputed():
+	"""Totals/by_provider/usage windows equal an independent sum over the stats rows; cache hit % and USD add up."""
+	snap = D.api_snapshot()
+	rows = _rows()
+	t = snap["totals"]
+	assert t["transcripts"] == len(rows), (t["transcripts"], len(rows))
+	assert t["total_in"] == sum(r["total_in"] for r in rows)
+	assert t["fresh"] == sum(r["fresh"] for r in rows)
+	assert t["cache_read"] == sum(r["cache_read"] for r in rows)
+	assert abs(t["cache_hit_pct"] - round(100.0 * t["cache_read"] / t["total_in"], 1)) <= 0.1, t
+	bp = snap["by_provider"]
+	assert sum(v["sessions"] for v in bp.values()) == t["transcripts"]
+	assert sum(v["fresh"] for v in bp.values()) == t["fresh"] and sum(v["total_in"] for v in bp.values()) == t["total_in"]
+	assert abs(sum(v["est_usd"] for v in bp.values()) - t["est_usd"]) < 0.02, (bp, t["est_usd"])
+	for name, days in (("daily", 1), ("weekly", 7)):
+		win = [r for r in rows if _age_s(r) <= days * 86400]
+		w = snap["usage_windows"][name]
+		assert w["fresh"] == sum(r["fresh"] for r in win), (name, w["fresh"])
+		assert w["total_in"] == sum(r["total_in"] for r in win), name
+		assert w["sessions"] == sum(1 for r in win if r["kind"] == "session"), name
+		assert w["agents"] == sum(1 for r in win if r["kind"].startswith("agent")), name
+	return "PASS", "%d rows, fresh %d" % (len(rows), t["fresh"])
+
+
+def check_panels_add_up():
+	"""Task groups, agent rows and the usage windows carry the same token totals; % shares and hour buckets are consistent."""
+	snap = D.api_snapshot()
+	for name, key in (("daily", "daily_tokens"), ("weekly", "weekly_tokens")):
+		fresh = snap["usage_windows"][name]["fresh"]
+		assert sum(g[key] for g in snap["tokens_by_task_group"]) == fresh, (name, "groups vs window")
+		assert sum(a[key] for a in snap["tokens_by_agent"]) == fresh, (name, "agents vs window")
+	usd = sum(g["daily_usd"] for g in snap["tokens_by_task_group"])
+	assert abs(usd - snap["usage_windows"]["daily"]["est_usd"]) < 0.05 * max(1, len(snap["tokens_by_task_group"])), (usd, snap["usage_windows"]["daily"])
+	for key in ("all", "claude", "gemini", "gpt"):
+		series = snap["token_usage_30d_by_provider"][key]
+		assert len(series) == 720, (key, len(series))
+		epochs = [b["epoch"] for b in series]
+		assert all(b - a == 3600 for a, b in zip(epochs, epochs[1:])), key + " epochs not hourly"
+		assert epochs[-1] <= time.time() and epochs[-1] > time.time() - 7200, key + " last bucket not current"
+		for b in series:
+			assert b["fresh"] == b["input"] + b["cache_creation"] + b["output"], b
+		assert snap["hourly_tokens_24h_by_provider"][key] == series[-24:], key
+	allb = snap["token_usage_30d_by_provider"]["all"]
+	for field in ("input", "output", "cache_read", "fresh", "requests"):
+		parts = sum(b[field] for p in ("claude", "gemini", "gpt") for b in snap["token_usage_30d_by_provider"][p])
+		assert parts == sum(b[field] for b in allb), "all != sum of providers for " + field
+	g = {x["group"]: x for x in snap["tokens_by_task_group"]}
+	assert sum(x["open"] for x in g.values()) == len(snap["open_tasks"]), "open tasks across groups"
+	return "PASS", "groups/agents/windows agree, 720 hourly buckets"
+
+
+def check_tasks_questions():
+	"""Open/done tasks and questions agree between the lists, the detail records, the groups and the API panels; filters of the data hold."""
+	snap = D.api_snapshot()
+	ids = [int(re.match(r"T(\d+)", s).group(1)) for s in snap["open_tasks"]]
+	assert sorted(t["id"] for t in snap["tasks_detail"]) == sorted(ids), (ids, [t["id"] for t in snap["tasks_detail"]])
+	assert len(set(ids)) == len(ids), "duplicate open tasks"
+	done = [t["id"] for t in snap["recent_done_tasks"]]
+	assert not set(done) & set(ids), "task both open and done"
+	assert sorted(done) == [5, 6], done
+	by_state = {t["id"]: t for t in snap["tasks_detail"]}
+	assert by_state[3]["state"] == "paused" or "paused" in json.dumps(by_state[3]).lower(), "paused task not marked paused"
+	qids = [int(re.match(r"Q(\d+)", s).group(1)) for s in snap["open_questions"]]
+	assert sorted(q["id"] for q in snap["questions_detail"]) == sorted(qids), qids
+	assert 3 not in qids, "answered question still open"
+	panel = D.api("/panels/tasks")
+	assert sorted(t["id"] for t in panel["open"]) == sorted(ids), ("api open tasks", panel["open"])
+	assert sorted(t["id"] for t in panel["recent_done"]) == sorted(done), ("api done tasks", panel["recent_done"])
+	assert sorted(q["id"] for q in D.api("/panels/questions")["open"]) == sorted(qids)
+	states = {t["id"]: t["state"] for t in panel["open"] + panel["recent_done"]}
+	assert states[3] == "paused" and states[4] == "prerelease" and states[2] == "in_progress", states
+	return "PASS", "%d open, %d done, %d questions" % (len(ids), len(done), len(qids))
+
+
+def check_sanity():
+	"""No NaN/inf/negative numbers and no future timestamps in the snapshot; the API panels show no `NaN`/`undefined` text."""
+	snap = D.api_snapshot()
+	bad = D.bad_numbers(snap)
+	assert not bad, "bad numbers: " + "; ".join(bad[:8])
+	now = time.time() + 120
+	for b in snap["token_usage_30d_by_provider"]["all"]:
+		assert b["epoch"] <= now, "future bucket"
+	for row in _rows():
+		assert _age_s(row) > -120, "future stats row %s" % row["start"]
+	for panel in ("context", "efficiency", "providers", "task-groups", "agents", "tasks", "questions", "sqlite", "savings"):
+		text = json.dumps(D.api("/panels/" + panel))
+		for token in ("NaN", "Infinity", "undefined", "[object Object]"):
+			assert token not in text, "panel %s shows %r" % (panel, token)
+	return "PASS", "snapshot and API panels clean"
+
+
+def check_live_readonly():
+	"""Read-only run of `dashboard.py --json` against the real project state: sanity and internal consistency."""
+	import itlib
+	proj = itlib.PROJECT
+	kit = os.path.join(proj, "session-master-kit")
+	dash = os.path.join(kit, "dashboard.py")
+	if not os.path.isfile(dash):
+		dash = os.path.join(D.KIT, "dashboard.py")
+	env = {k: v for k, v in os.environ.items() if k not in ("SESSION_MASTER_DIR", "CLAUDE_MASTER_DIR")}	# the real state folder, not the runner's temp one
+	env.update(SESSION_MASTER_PROJECT_DIR=proj, CLAUDE_PROJECT_DIR=proj, MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_SELF_TEST="1", SMK_QUOTA_CACHE_ONLY="1")
+	r = subprocess.run([sys.executable, "-I", dash, "--json"], env=env, cwd=proj, capture_output=True, timeout=150)
+	if r.returncode:
+		return "FAIL", "--json exit %d: %s" % (r.returncode, r.stderr.decode("utf-8", "replace")[-300:])
+	snap = json.loads(r.stdout.decode("utf-8"))
+	bad = D.bad_numbers(snap)
+	assert not bad, "bad numbers in live snapshot: " + "; ".join(bad[:8])
+	ids = {int(re.match(r"T(\d+)", s).group(1)) for s in snap["open_tasks"]}
+	assert ids == {t["id"] for t in snap["tasks_detail"]}, "live open tasks vs detail"
+	for name, key in (("daily", "daily_tokens"), ("weekly", "weekly_tokens")):
+		fresh = snap["usage_windows"][name]["fresh"]
+		groups = sum(g[key] for g in snap["tokens_by_task_group"])
+		assert groups == fresh, "live groups %d vs %s window %d" % (groups, name, fresh)
+		agents = sum(a[key] for a in snap["tokens_by_agent"])	# ledger-only runs (no stats row) may add a little on top of the window
+		assert abs(agents - fresh) <= 0.02 * max(fresh, 1), "live agent rows %d vs %s window %d (> 2 %%)" % (agents, name, fresh)
+	bp = snap["by_provider"]
+	assert sum(v["sessions"] for v in bp.values()) == snap["totals"]["transcripts"]
+	return "PASS", "%d open tasks, %d transcripts" % (len(ids), snap["totals"]["transcripts"])
+
+
+def check_weekly_chart_labels():
+	"""The weekly series' last bar label is today's date, the one the heatmap below it shows as its newest day (bars are calendar days)."""
+	usage = D.api("/usage/tokens?range=7d")
+	labels, rows = [b["label"] for b in usage["series"]], usage["heatmap"]["rows"]
+	assert labels and rows, (labels, rows)
+	today = time.strftime("%b %d")
+	assert rows[0] == today, "heatmap newest day %s is not today %s" % (rows[0], today)
+	assert labels[-1] == rows[0], "BUG weekly series labels %s end at %s but the heatmap's newest day is %s" % (labels, labels[-1], rows[0])
+	return "PASS", "series %s..%s" % (labels[0], labels[-1])
+
+
+CHECKS = [
+	("dashboard_routes", check_routes),
+	("dashboard_totals_recomputed", check_totals_recomputed),
+	("dashboard_panels_add_up", check_panels_add_up),
+	("dashboard_tasks_questions", check_tasks_questions),
+	("dashboard_sanity", check_sanity),
+	("dashboard_weekly_chart_labels", check_weekly_chart_labels),
+	("dashboard_live_readonly", check_live_readonly),
+]

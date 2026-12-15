@@ -2,10 +2,14 @@
 """Session-master kit 9.7.0 tests, any OS (Python 3.8+, stdlib only): handover size check (claim + handover-age), start-load meter,
 todo-open.py, quotes-check.py, templates for the slim handover.
 Usage: python3 test-kit-slim.py KIT_FOLDER"""
+import atexit
 import json, os, shutil, subprocess, sys, tempfile
 
 SRC = sys.argv[1]
+if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
+	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kit97-")
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 P = os.path.join(T, "proj")
 shutil.copytree(SRC, P, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store"))
 for d in ("docs", ".claude/skills/start", "before"):

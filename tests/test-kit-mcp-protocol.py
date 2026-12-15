@@ -3,11 +3,13 @@
 deeply nested JSON, non-UTF-8 bytes, JSON batches, odd id types, a closed stdout (broken pipe), a 10 MB backend result, a backend
 that exits non-zero or prints binary, 300 requests in a row and a request flood without reading replies. The backend scripts are
 stubs in a temp copy of the kit. Usage: python3 -I test-kit-mcp-protocol.py [KIT_ROOT]"""
+import atexit
 import json, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[1]
 TMP = tempfile.mkdtemp(prefix="kitmcp-")
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed run
 KIT = os.path.join(TMP, "kit")
 os.makedirs(KIT)
 shutil.copy(ROOT / "session-master-kit" / "search-mcp.py", KIT)
@@ -27,11 +29,13 @@ def serve(data, timeout=120, close_stdout=False):
 	p = subprocess.Popen([sys.executable, "-I", SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV)
 	if close_stdout:
 		p.stdout.close()
+		p.stdout = None	# Windows: communicate() would start a reader thread on the closed pipe
 	try:
 		out, err = p.communicate(data, timeout=timeout)
 	except (BrokenPipeError, ValueError):
 		out, err = b"", p.stderr.read() if p.stderr else b""
 		p.wait(timeout=timeout)
+	out, err = out or b"", err or b""
 	replies = []
 	for l in out.decode("utf-8", "replace").splitlines():
 		replies.append(json.loads(l))
@@ -110,7 +114,7 @@ class Transport(unittest.TestCase):
 		"""When the client closes stdout the server stops without hanging; a traceback on stderr is tolerated only as BrokenPipeError."""
 		rc, rep, out, err = serve(req(1, "ping") * 3, close_stdout=True, timeout=30)
 		self.assertIsNotNone(rc)
-		self.assertTrue("Traceback" not in err or "BrokenPipeError" in err or "ValueError" in err, err[-300:])
+		self.assertTrue("Traceback" not in err or "BrokenPipeError" in err or "ValueError" in err or "[Errno 22]" in err, err[-300:])
 
 	def test_unicode_and_nul_queries(self):
 		"""A Unicode query reaches the backend unchanged; a NUL character, a blank query and a 513-char query are refused with -32602."""

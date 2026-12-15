@@ -15,13 +15,6 @@ import sys
 version = "1.0.0"
 requires = ">=10.1"
 
-PROVIDER_ALIASES = {"codex": "gpt", "openai": "gpt", "claude-code": "claude", "antigravity": "gemini"}
-PROVIDER_LABELS = {
-	"claude": "Claude Code", "gemini": "Gemini / Antigravity", "gpt": "OpenAI Codex",
-	"cursor": "Cursor", "windsurf": "Windsurf", "cline": "Cline / Roo Code",
-	"opencode": "OpenCode", "aider": "Aider", "copilot": "GitHub Copilot CLI",
-	"kiro": "Kiro / Amazon Q", "ollama": "Ollama",
-}
 NOTE_ID_RE = re.compile(r"^MI-(\d+)$")
 REQUEST_ID_RE = re.compile(r"^QREQ-(\d+)$")
 
@@ -31,12 +24,28 @@ def _timestamp():
 	return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _registry():
+	"""Return the provider registry module (providers/__init__.py) of the running master.py."""
+	m = _master_module()
+	reg = getattr(m, "P", None) if m else None
+	return reg if reg is not None else sys.modules.get("providers")
+
+
+def _provider_label(provider):
+	"""Return the display name of the provider id PROVIDER (skill label, then label, then the id)."""
+	reg = _registry()
+	prov = reg.get_provider(provider) if reg else None
+	return (prov.SKILL_LABEL or prov.LABEL or prov.NAME) if prov else provider
+
+
 def _provider(value):
-	"""Normalize a provider VALUE to a lower-case name."""
-	p = str(value or "").strip().lower()
-	p = PROVIDER_ALIASES.get(p, p)
-	if p not in PROVIDER_LABELS:
-		raise ValueError("provider is required; use one of: " + ", ".join(PROVIDER_LABELS))
+	"""Normalize a provider VALUE (id or alias) to a registered provider id."""
+	reg = _registry()
+	if reg is None:
+		raise ValueError("provider registry unavailable")
+	p = reg.canonical_provider(value)
+	if reg.get_provider(p) is None:
+		raise ValueError("provider is required; use one of: " + ", ".join(reg.provider_ids()))
 	return p
 
 
@@ -141,8 +150,7 @@ def _explicit_identity(args):
 	live = state == "alive" if state else bool(pid and m and m.alive(pid))
 	if not live:
 		raise ValueError("claim master before writing notes or reviewing question requests")
-	env_pid = next((os.environ.get(k) for k in ("SESSION_MASTER_PID", "CLAUDE_SESSION_PID", "GEMINI_SESSION_PID", "CODEX_SESSION_PID", "OPENAI_SESSION_PID")
-	               if os.environ.get(k, "").isdigit()), None)
+	env_pid = _registry().env_session_pid()
 	me = int(env_pid) if env_pid else (m.session_pid() if m else None)
 	if live and hasattr(m, "_owner_mismatch") and m._owner_mismatch(lock, me):
 		raise ValueError("master lock belongs to %s, session identity or fence mismatch" % (lock.get("name") or "unnamed session"))
@@ -169,7 +177,7 @@ def _explicit_identity(args):
 	model = str(getattr(args, "model", None) or os.environ.get("MASTER_MODEL") or "").strip() or None
 	return {
 		"provider": provider,
-		"provider_label": PROVIDER_LABELS[provider],
+		"provider_label": _provider_label(provider),
 		"master": name,
 		"session_pid": int(me) if me else None,
 		"fence_token": (lock or {}).get("fence_token") if current_lock else None,
@@ -430,13 +438,13 @@ def register(api):
 			rows = _read_events(requests_path)
 			ident = _next_id(rows, REQUEST_ID_RE, "request_id")
 			row = {"ts": _timestamp(), "request_id": ident, "event": "request", "status": "pending",
-			       "provider": provider, "provider_label": PROVIDER_LABELS[provider], "requester": args.requester,
+			       "provider": provider, "provider_label": _provider_label(provider), "requester": args.requester,
 			       "model": args.model, "task_id": args.task, "title": args.title.strip(), "text": args.text.strip(),
 			       "options": options, "default": args.default.strip() if args.default else None}
 			row = {k: v for k, v in row.items() if v not in (None, "")}
 			_append_line(requests_path, row)
 		message = "[Question request %s]\nRequester: %s / %s%s%s\nTitle: %s\nQuestion: %s" % (
-			ident, PROVIDER_LABELS[provider], args.requester, (" / " + args.model) if args.model else "",
+			ident, _provider_label(provider), args.requester, (" / " + args.model) if args.model else "",
 			(" / T%s" % args.task) if args.task else "", row["title"], row["text"])
 		if options:
 			message += "\nOptions: " + " ".join("(%s) %s" % (chr(97 + i), value) for i, value in enumerate(options))
@@ -529,8 +537,7 @@ def register(api):
 		lock = m.read_lock() if m else None
 		if not lock or not lock.get("pid"):
 			return None
-		env_pid = next((os.environ.get(k) for k in ("SESSION_MASTER_PID", "CLAUDE_SESSION_PID", "GEMINI_SESSION_PID", "CODEX_SESSION_PID", "OPENAI_SESSION_PID")
-		               if os.environ.get(k, "").isdigit()), None)
+		env_pid = _registry().env_session_pid()
 		me = int(env_pid) if env_pid else (m.session_pid() if m else None)
 		if not me or int(me) != int(lock["pid"]):
 			return None

@@ -113,7 +113,7 @@ class PluginAPI:
 		self.kit_version = kit_version()
 		self.project_dir = PROJECT
 		self.state_dir = STATE
-		self.platform = PLATFORM
+		self.platform = PC.platform_name()
 		self._rec = rec
 
 	def command(self, name, func, help="", args="", min_args=0):
@@ -362,7 +362,7 @@ class PluginAPI:
 			return res
 		try:
 			to = max(0.1, float(timeout))
-			kw = {"creationflags": 0x00000200} if is_windows() else {"start_new_session": True}	# CREATE_NEW_PROCESS_GROUP
+			kw = PC.group_kwargs()
 			e = None
 			if env:
 				e = dict(os.environ)
@@ -373,18 +373,7 @@ class PluginAPI:
 				out, err = p.communicate(timeout=to)
 			except subprocess.TimeoutExpired:
 				res["timed_out"] = True
-				try:
-					if is_windows():
-						subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], stdout=subprocess.DEVNULL,
-						               stderr=subprocess.DEVNULL, timeout=10)
-					else:
-						os.killpg(p.pid, signal.SIGKILL)
-				except Exception:
-					pass
-				try:
-					p.kill()
-				except Exception:
-					pass
+				PC.kill_tree(p)
 				try:
 					out, err = p.communicate(timeout=5)
 				except Exception:
@@ -429,31 +418,9 @@ class PluginAPI:
 			pass
 
 	def notify(self, text, title=None):
-		"""Desktop notification (macOS osascript, Linux notify-send, Windows PowerShell balloon); True when sent, False when no tool
-		is there, MASTER_NO_NOTIFY=1 is set or it failed. Waits at most 5 s."""
-		if os.environ.get("MASTER_NO_NOTIFY") == "1":
-			return False
-		title = str(title or "session-master: " + self.name)
-		text = str(text)
-		try:
-			if PLATFORM == "darwin" and shutil.which("osascript"):
-				q = lambda s: '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
-				argv = ["osascript", "-e", "display notification %s with title %s" % (q(text[:500]), q(title[:120]))]
-			elif is_windows() and shutil.which("powershell"):
-				q = lambda s: "'" + s.replace("'", "''") + "'"
-				argv = ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-				        "Add-Type -AssemblyName System.Windows.Forms; $n = New-Object System.Windows.Forms.NotifyIcon; "
-				        "$n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; "
-				        "$n.ShowBalloonTip(5000, %s, %s, 'Info'); Start-Sleep -Seconds 1; $n.Dispose()" % (q(title[:60]), q(text[:250]))]
-			elif shutil.which("notify-send"):
-				argv = ["notify-send", title[:120], text[:500]]
-			else:
-				return False
-			subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-			return True
-		except Exception as ex:
-			self.log("notify FAILED:", _oneline(ex))
-			return False
+		"""Record the message in plugin.log; always False (no desktop notification is sent)."""
+		self.log("notify:", str(title or ""), str(text)[:500])
+		return False
 
 	def log(self, *parts):
 		"""Append one timestamped line to <state dir>/plugins/<plugin>/plugin.log."""
@@ -735,12 +702,13 @@ def plugin_hook_event(event, data):
 
 
 def _command_lines():
-	"""Command lines of all running processes (`ps`), or [] where `ps` is unavailable."""
+	"""Command lines of all running processes (/proc on Linux, `ps` on macOS), or [] on Windows or where the table is unavailable."""
+	if not PC.cwd_known():	# no process command-line scan on Windows (the PowerShell table read is too slow here)
+		return []
 	try:
-		out = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True, timeout=10).stdout
+		return [r["cmd"] for r in proc_rows()]
 	except Exception:
 		return []
-	return out.splitlines()
 
 
 def agent_live_signs(e, window):
@@ -763,8 +731,18 @@ def agent_live_signs(e, window):
 			if any(n in line for n in needles) and not any(w in line for w in ("master.py", "ps -axo")):
 				signs.append("running command: %s" % line.strip()[:80])
 				break
+	now = time.time()
+	for key in ("transcript", "output", "log", "cache", "workdir", "work_dir"):
+		path = e.get(key)
+		try:
+			if isinstance(path, str) and path:
+				path = os.path.expanduser(path)
+				t = os.path.getmtime(path if os.path.isabs(path) else os.path.join(PROJECT, path))
+				if now - t < window:
+					signs.append("%s changed %d min ago" % (key, (now - t) // 60))
+		except (OSError, ValueError):
+			pass
 	try:
-		now = time.time()
 		for t, path in recent_files(e, 1):
 			if now - t < window:
 				signs.append("file changed %d min ago: %s" % ((now - t) // 60, path))
@@ -774,11 +752,13 @@ def agent_live_signs(e, window):
 
 
 def agents_stalled(minutes=None):
-	"""Watchdog: [(agent, why, key)] for RUNNING agents with no status file for MINUTES (default TOOLING["watchdog_minutes"] or 5) since
+	"""Watchdog: [(agent, why, key)] for RUNNING agents with no status file for MINUTES (default TOOLING["watchdog_minutes"], else task_loop stall_seconds, 1200 s) since
 	registration, or whose status file has no new line for MINUTES. A quiet status file is NOT reported while the agent shows live signs
 	(agent_live_signs: running processes, recently changed work files) until TOOLING["watchdog_live_minutes"] (default 60) have passed.
 	key changes when the status file changes."""
-	minutes = float(minutes if minutes is not None else TOOLING.get("watchdog_minutes", 5))
+	if minutes is None:
+		minutes = TOOLING.get("watchdog_minutes") or (CONFIG.get("task_loop") or {}).get("stall_seconds", 1200) / 60.0
+	minutes = float(minutes)
 	live_limit = max(float(TOOLING.get("watchdog_live_minutes", 60)), minutes)
 	now = time.time()
 	out = []
@@ -832,10 +812,11 @@ def watchdog_lines(minutes=None, mark=True):
 	return lines
 
 
-def _context_hook(kind, hook_event, first_arg, data, protocol="claude", extra=None):
+def _context_hook(kind, hook_event, first_arg, data, protocol=None, extra=None):
 	"""Run every loaded plugin's KIND callbacks (func(FIRST_ARG, data)); emit EXTRA texts plus the joined plugin texts in PROTOCOL's
-	native format."""
+	native format (default: providers.default_protocol())."""
 	import types
+	protocol = protocol or P.default_protocol()
 	recs = [r for r in _loaded_plugins() if r[kind]]
 	texts = [t for t in (extra or []) if t]
 	if kind == "prompt":	# T80: stalled-agent watchdog, only for the verified master session
@@ -862,8 +843,8 @@ def prompt_hook():
 	if raw is None:
 		return 0
 	proto, data = P.normalize_hook_payload(raw)
-	if proto == "antigravity" and int(raw.get("invocationNum") or 0) != 0:
-		P.emit_context_injection(proto, "PreInvocation", None)
+	if P.repeat_invocation(proto, raw):	# a repeated per-turn call within one turn
+		P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", None)
 		return 0
 	reasons = guard_reasons(data)
 	extra = [_submod("precompact_guard").critical_text(reasons, "prompt")] if reasons else None
@@ -949,7 +930,7 @@ def guard_reasons(data):
 			return []
 		lim = P.context_limits(P.provider_of_transcript(tp), CONFIG, P.saved_settings(STATE, CONFIG), model=P.last_model(tp) or None, state=STATE)
 		return G.stale_reasons(PROJECT, STATE, CONFIG, HANDOVER, data, lim["master_soft"],
-		                       lambda path: P.last_context_tokens(path, main_only=True))
+		                       lambda path: P.last_context_tokens(path, main_only=True), since_of=P.context_over_since)
 	except Exception:
 		return []
 
@@ -968,7 +949,7 @@ def _compaction_event(name, proto, data):
 		                         "master": is_master})
 		if is_master:
 			T.write_snapshot(STATE, snap, P.write_atomic)
-			if proto == "claude" and name == "PreCompact":
+			if name == "PreCompact" and P.protocol_has(proto, "precompact"):
 				print(T.summary_instructions(snap))
 		return
 	T.log_compaction(STATE, {"event": "post", "session_id": sid, "trigger": data.get("trigger") or ""})
@@ -991,7 +972,7 @@ def event_hook():
 	ev = HOOK_EVENT_NAMES.get(name)
 	if ev:
 		plugin_hook_event(ev, data)
-	if name == "PreCompact" and proto == "claude" and not data.get("agent_id"):
+	if name == "PreCompact" and P.protocol_has(proto, "precompact") and not data.get("agent_id"):
 		reasons = guard_reasons(data)	# 10.10.0: no compaction before the handover is rewritten
 		if reasons:
 			print(json.dumps({"decision": "block", "reason": _submod("precompact_guard").critical_text(reasons)}))
@@ -1096,9 +1077,9 @@ def post_hook():
 			else:
 				nudge = f"LARGE OUTPUT ({kb:.0f} KB from Read): consider `code-search.py` / `doc-search.py` or narrower line ranges to save context tokens."
 	if nudge:
-		if proto == "antigravity":
-			P.queue_antigravity_nudge(STATE, data.get("session_id") or "default", nudge)
-			print("{}")
+		if P.protocol_has(proto, "queued_nudges"):
+			P.queue_nudge(proto, STATE, data.get("session_id") or "default", nudge)
+			P.emit_post_tool_noop(proto)
 		else:
 			P.emit_context_injection(proto, data.get("hook_event_name") or "PostToolUse", nudge)
 	else:
@@ -1148,7 +1129,7 @@ def plugins_cmd(check=False):
 	dirs = plugin_dirs()
 	rp = os.path.realpath(PROJECT)
 	print("plugin API %s; folders: %s" % (PLUGIN_API_VERSION, ", ".join(
-		"%s%s" % (os.path.relpath(os.path.realpath(d), rp).replace("\\", "/") if _under(os.path.realpath(d), rp) else d,
+		"%s%s" % (PC.posix_path(os.path.relpath(os.path.realpath(d), rp)) if _under(os.path.realpath(d), rp) else d,
 		          "" if os.path.isdir(d) else " (missing)") for d in dirs)))
 	if os.environ.get("MASTER_NO_PLUGINS") == "1":
 		print("MASTER_NO_PLUGINS=1: no plugin loaded")

@@ -2,10 +2,14 @@
 """Session-master kit 9.8.0 tests, any OS (Python 3.8+, stdlib only): feedback-ledger.py (scan, verify pass/fail, waive-before, Stop hook
 block-once then summary, stop_hook_active), short usage errors of master.py, context_cap switched off in the config, model haiku in the token ledger.
 Usage: python3 test-kit-feedback.py KIT_FOLDER_OR_ZIP"""
+import atexit
 import json, os, shutil, subprocess, sys, tempfile, zipfile
 
 SRC = sys.argv[1]
+if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
+	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kit98-")
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 P = os.path.join(T, "proj")
 os.makedirs(os.path.join(P, ".claude"))
 os.makedirs(os.path.join(P, "docs", "agent-status"))

@@ -2,11 +2,15 @@
 """Session-master kit 9.2.0 feature tests, any OS (Python 3.8+, stdlib only): VERSION, stats, agent-done tokens from the ledger,
 doc-search, code-search, context-cap hook (agent vs main transcripts), claude fixtures from test-kit-fixture.py.
 Usage: python3 test-kit-features.py KIT_FOLDER_OR_ZIP"""
+import atexit
 import json, os, shutil, subprocess, sys, tempfile, zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = sys.argv[1]
+if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
+	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kit91-")
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 P = os.path.join(T, "proj")
 os.makedirs(os.path.join(P, ".claude"))
 os.makedirs(os.path.join(P, "docs", "agent-status"))
@@ -134,7 +138,7 @@ CSE = dict(BASE, CODE_SEARCH_DB=os.path.join(T, "cs", "code.sqlite"))
 os.makedirs(os.path.join(P, "svc", "src", "a"), exist_ok=True)
 os.makedirs(os.path.join(P, "web", "node_modules", "x"), exist_ok=True)
 os.makedirs(os.path.join(P, "gen"), exist_ok=True)
-open(os.path.join(P, "svc", "src", "a", "Base.java"), "w").write('package a;\n/** Base thing. Second. */\npublic abstract class Base implements Runnable {\n\tfinal static public String TYPE = "b";\n\t/** Does the work. */\n\tpublic void work(final int n) {\n\t\thelper(n); // fake( in comment\n\t\tString s = "fake(call) {";\n\t}\n\tprotected abstract int size();\n}\n')
+open(os.path.join(P, "svc", "src", "a", "Base.java"), "w").write('package a;\n/** Base thing. Second. */\npublic abstract class Base implements Runnable {\n\tfinal static public String TYPE = "b";\n\t/** Does the work. */\n\tpublic void work(final int n) {\n\t\thelper(n); // zqfakecall( in comment\n\t\tString s = "zqfakecall(call) {";\n\t}\n\tprotected abstract int size();\n}\n')
 open(os.path.join(P, "svc", "src", "a", "Sub.java"), "w").write('package a;\npublic class Sub extends Base {\n\tpublic int size() { return Slowed.TYPE.length(); }\n}\n')
 open(os.path.join(P, "svc", "src", "a", "Strings.java"), "w").write('package a;\npublic class Strings {\n\tpublic static String HELLO_WORLD_CONSTANT = "x";\n}\n')
 open(os.path.join(P, "svc", "tool.py"), "w").write('class Shape(Base):\n    """Draws a shape. More."""\n    def __init__(self, n):\n        self.n = n\n\n    def render_shape(self, canvas):\n        """Render onto canvas."""\n        helper(canvas)\n        return len(canvas)\n\n\ndef top_level(x):\n    return render_shape(x)\n')
@@ -150,7 +154,7 @@ rc, out = run(CS, "outline", "Base", env=CSE)
 ok("work(final int n)" in out and "size()" in out, "code-search outline")
 rc, out = run(CS, "callers", "helper", env=CSE)
 ok("Base.work" in out and "Shape.render_shape" in out, "code-search callers (Java + Python), comments and strings ignored")
-rc, out = run(CS, "callers", "fake", env=CSE)
+rc, out = run(CS, "callers", "zqfakecall", env=CSE)
 ok("0 call sites" in out, "code-search: calls in comments/strings not indexed")
 rc, out = run(CS, "hier", "Base", env=CSE)
 ok("Sub" in out and "Shape" in out, "code-search hier (Java subclass + Python subclass)")

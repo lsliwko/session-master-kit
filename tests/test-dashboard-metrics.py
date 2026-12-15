@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Offline checks for dashboard search and session metrics. Uses temporary indexes."""
-import html
 import importlib.util
 import json
 import os
@@ -24,6 +23,8 @@ def load(name):
 
 
 dashboard = load("dashboard")
+api = load("dashboard_api_v2")
+api.bind(vars(dashboard))
 sessions = load("session-stats")
 
 
@@ -51,13 +52,8 @@ class DashboardFilters(unittest.TestCase):
 
     def test_public_version_source(self):
         """Check: public version source."""
-        snap = dict(project="Demo", generated_at="", kit_version="1.0.0", procs=[], by_activity=[],
-                    open_tasks=[], open_questions=[], by_provider={}, master=dict(name="", alive=False),
-                    general_settings={"providers_catalog": []},
-                    context=dict(provider="", model="", last_tokens=0, soft=1, hard=2),
-                    totals=dict(est_usd=0, cache_hit_pct=0, cache_read=0, total_in=0, fresh=0, rereads=0, transcripts=0))
         url = dashboard._view.REPOSITORY_URL
-        self.assertIn('href="' + url + '"', dashboard.render_html(snap, auto_refresh=False))
+        self.assertEqual(url, "https://github.com/lsliwko/session-master-kit")
         with patch("http.client.HTTPSConnection") as connect:
             conn = connect.return_value
             response = conn.getresponse.return_value
@@ -89,21 +85,15 @@ class DashboardFilters(unittest.TestCase):
             self.assertIsNone(d._fetch_kit_version())
             self.assertIn("offline", d._KIT_FETCH_ERROR[0])
 
-    def test_ca_bundle_fallback(self):
-        """Check: ca bundle fallback."""
-        import ssl
+    def test_version_fetch_uses_platform_ssl_context(self):
+        """Check: the version fetch takes its TLS context from platform_compat (no certifi, no own CA list)."""
         d = dashboard
-        empty = MagicMock()
-        empty.cert_store_stats.return_value = {"x509_ca": 0}
-        calls = []
-        def create(cafile=None):
-            """Fake ssl.create_default_context: record CAFILE and return a marker."""
-            calls.append(cafile)
-            return empty if cafile is None else "ctx:" + cafile
-        with patch.object(ssl, "create_default_context", side_effect=create), \
-             patch.object(d.os.path, "isfile", side_effect=lambda p: p == d._CA_BUNDLES[1]):
-            self.assertEqual(d._kit_ssl_context(), "ctx:" + d._CA_BUNDLES[1])
-        self.assertEqual(calls, [None, d._CA_BUNDLES[1]])
+        self.assertFalse(hasattr(d, "_kit_ssl_context"))
+        with patch.object(d.PC, "ssl_context", return_value="ctx:pc") as sc, patch("http.client.HTTPSConnection") as conn:
+            conn.return_value.getresponse.return_value.status = 404
+            self.assertIsNone(d._fetch_kit_version())
+        sc.assert_called_once()
+        self.assertEqual(conn.call_args.kwargs["context"], "ctx:pc")
 
     def test_completed_model_is_agent_not_master(self):
         """Check: completed model is agent not master."""
@@ -133,13 +123,12 @@ class DashboardFilters(unittest.TestCase):
     def test_completed_pill_flags_top_and_master(self):
         """Check: completed pill flags top and master."""
         base = dict(id=1, title="x", state="done", importance="medium", models=[{"model": "master-m"}])
-        top = dashboard._view._render_task_cards([dict(base, completed_model="opus", completed_tier="top", completed_by="agent")], [], html.escape)
-        self.assertNotIn("master-m", top)
-        self.assertIn("opus [top]", top)
-        self.assertIn("#d29922", top)
-        mst = dashboard._view._render_task_cards([dict(base, completed_model="sonnet", completed_tier="mid", completed_by="master")], [], html.escape)
-        self.assertIn("(master)", mst)
-        self.assertNotIn("#d29922", mst)
+        top = api._task_models(dict(base, completed_model="opus", completed_tier="top", completed_by="agent"))
+        self.assertEqual([m["label"] for m in top], ["opus [top]"])
+        self.assertTrue(top[0]["strong"])
+        mst = api._task_models(dict(base, completed_model="sonnet", completed_tier="mid", completed_by="master"))
+        self.assertIn("(master)", mst[0]["label"])
+        self.assertFalse(mst[0]["strong"])
 
     def test_upgrade(self):
         """Check: upgrade."""
@@ -200,9 +189,7 @@ class TaskProjects(unittest.TestCase):
             done = dashboard._collect_recent_done_tasks()
         self.assertEqual([row["project"] for row in rows], ["", 'Kit & "Tools"'])
         self.assertEqual(done[0]["project"], rows[1]["project"])
-        cards = dashboard._render_task_cards(rows, [], html.escape)
-        self.assertIn("Unassigned", cards)
-        self.assertIn("data-project='Kit &amp; &quot;Tools&quot;'", cards)
+        self.assertEqual([api._task_view(row)["parts"][0] for row in rows], [api._repo_name(), 'Kit & "Tools"'])
 
     def test_dashboard_submission(self):
         """Check: dashboard submission."""
@@ -253,7 +240,6 @@ class TaskControls(unittest.TestCase):
         d = self.d
         task = d._lookup_open_task(1)[0]
         self.assertTrue(task["editable"])
-        self.assertIn("data-edit-task='1'", d._render_task_cards([task], [], html.escape, closable=True))
         self.assertFalse(d._edit_task(1, " ", "test")[0])
         self.assertFalse(d._edit_task(999, "bad", "test")[0])
         before = self.ledger.read_bytes()
@@ -317,8 +303,6 @@ class TaskControls(unittest.TestCase):
         before = self.ledger.read_bytes()
         done = d._collect_recent_done_tasks()
         self.assertEqual(done[0]["excerpt"], "Original result")
-        self.assertIn("data-reset-task='1'", d._render_task_cards(done, [], html.escape, resettable=True))
-        self.assertNotIn("data-reset-task", d._render_task_cards(done, [], html.escape))
         ok, msg = d._reset_task("T1")
         self.assertTrue(ok, msg)
         self.assertTrue(self.ledger.read_bytes().startswith(before))
@@ -343,7 +327,6 @@ class TaskControls(unittest.TestCase):
             self.cli("t-est", "1", "--state", "in_progress", "--note", text)
         task = d._lookup_open_task(1)[0]
         self.assertEqual(task["excerpt"], "second\nthird\nlast </script>")
-        self.assertNotIn("</script>", d._safe_json_for_script(task))
 
 
 class Metrics(unittest.TestCase):
@@ -450,7 +433,7 @@ class AgentTimeAndShutdown(unittest.TestCase):
         self.assertIsNone(L.active_seconds([0, 9000], []))
 
     def test_shutdown_endpoint(self):
-        """POST /api/shutdown stops the server only for a same-origin request with the right server id, and GET never does."""
+        """POST /api/v2/server/shutdown stops the server only for a same-origin request with the right server id, and GET never does."""
         import socket, threading, time, urllib.request, urllib.error
         with socket.socket() as sk:
             sk.bind(("127.0.0.1", 0))
@@ -475,7 +458,7 @@ class AgentTimeAndShutdown(unittest.TestCase):
                     h = {"Content-Type": "application/json"}
                     if origin:
                         h["Origin"] = origin
-                    req = urllib.request.Request(base + "/api/shutdown", json.dumps({"server_id": sid}).encode(), h)
+                    req = urllib.request.Request(base + "/api/v2/server/shutdown", json.dumps({"server_id": sid}).encode(), h)
                     try:
                         return urllib.request.urlopen(req, timeout=10).status
                     except urllib.error.HTTPError as err:
@@ -483,7 +466,7 @@ class AgentTimeAndShutdown(unittest.TestCase):
                 self.assertEqual(post("http://evil.example"), 403)
                 self.assertEqual(post(None), 403)
                 try:	# a GET must not shut the server down; a slow reply (timeout) is not a failure of this check
-                    urllib.request.urlopen(base + "/api/shutdown", timeout=15)
+                    urllib.request.urlopen(base + "/api/v2/server/shutdown", timeout=15)
                 except Exception:
                     pass
                 self.assertIsNone(proc.poll())
@@ -527,10 +510,10 @@ class AgentTimeAndShutdown(unittest.TestCase):
                     return c.getresponse().status
                 good = {"Host": f"127.0.0.1:{port}"}
                 self.assertEqual(req("GET", "/api/server-id", good), 200)
-                self.assertEqual(req("GET", "/api/snapshot", {"Host": "evil.example"}), 403)  # F2
+                self.assertEqual(req("GET", "/api/v2/meta", {"Host": "evil.example"}), 403)  # F2
                 body = b'{"x": 1}'
                 for origin in ("http://localhost.evil.com", "http://127.0.0.1:1", "http://127.0.0.1.evil.com"):  # F1
-                    self.assertEqual(req("POST", "/api/t-close", dict(good, Origin=origin), body), 403)
+                    self.assertEqual(req("POST", "/api/v2/tasks/1/close", dict(good, Origin=origin, **{"Content-Type": "application/json"}), body), 403)
             finally:
                 proc.terminate()
                 proc.wait(timeout=10)

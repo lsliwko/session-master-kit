@@ -42,14 +42,33 @@ FILE = item file name (with or without .json) or full path.
 """
 import datetime, glob, json, os, shlex, subprocess, sys, time
 
+
+def _load_platform_compat():
+	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
+	mod = sys.modules.get("smk_platform_compat")
+	if mod is None:
+		import importlib.util as _ilu
+		prev = sys.dont_write_bytecode
+		sys.dont_write_bytecode = True
+		try:
+			spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
+			mod = _ilu.module_from_spec(spec)
+			sys.modules["smk_platform_compat"] = mod
+			spec.loader.exec_module(mod)
+		finally:
+			sys.dont_write_bytecode = prev
+	return mod
+
+
+PC = _load_platform_compat()
+
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 # 10.0.0: installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
-PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
 _PROVIDERS = []
 
 
 def _providers():
-	"""Return the providers.py module next to this script (loaded once), or None when it cannot be loaded."""
+	"""Return the providers/__init__.py module next to this script (loaded once), or None when it cannot be loaded."""
 	if _PROVIDERS:
 		return _PROVIDERS[0]
 	import importlib.util
@@ -57,7 +76,7 @@ def _providers():
 	sys.dont_write_bytecode = True
 	mod = None
 	try:
-		spec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers.py"))
+		spec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers", "__init__.py"))
 		mod = importlib.util.module_from_spec(spec)
 		spec.loader.exec_module(mod)
 	except Exception:
@@ -69,7 +88,7 @@ def _providers():
 
 
 def _load_kit_config(project, kit_dir):
-	"""Return the merged kit configuration (JSON5 allowed; session-master-config.json first) via providers.py next to this script."""
+	"""Return the merged kit configuration (JSON5 allowed; session-master-config.json first) via providers/__init__.py next to this script."""
 	mod = _providers()
 	try:
 		return mod.load_config(project, kit_dir) if mod else {}
@@ -77,10 +96,11 @@ def _load_kit_config(project, kit_dir):
 		return {}
 
 
+PROJECT = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else ((_providers().env_project_dir() if _providers() else None) or os.getcwd())
 CFG = _load_kit_config(PROJECT, KIT_DIR).get("feedback_ledger") or {}
 if not isinstance(CFG, dict):
 	CFG = {}
-FDIR = os.path.join(PROJECT, os.environ.get("FEEDBACK_DIR") or CFG.get("dir", ".claude/feedback"))
+FDIR = os.path.join(PROJECT, os.environ.get("FEEDBACK_DIR") or CFG.get("dir") or os.path.join(_providers().default_project_dir() if _providers() else ".claude", "feedback"))
 GLOB = CFG.get("glob", "*.json")
 LEDGER = os.path.join(FDIR, "ledger.json")
 UNRESOLVED = ("OPEN", "FAIL", "QUESTION")
@@ -106,7 +126,7 @@ def load():
 		led = {}
 	except ValueError:
 		try:
-			os.replace(LEDGER, "%s.corrupt-%s" % (LEDGER, time.strftime("%Y%m%d-%H%M%S")))
+			PC.replace_atomic(LEDGER, "%s.corrupt-%s" % (LEDGER, time.strftime("%Y%m%d-%H%M%S")))
 			sys.stderr.write("feedback-ledger: ledger.json was corrupt; kept as ledger.json.corrupt-*; starting empty\n")
 		except OSError:
 			_STATE["read_failed"] = True
@@ -132,13 +152,13 @@ def save(led):
 		tmp = "%s.tmp.%d" % (LEDGER, os.getpid())
 		with open(tmp, "w", encoding="utf-8") as f:
 			f.write(text)
-		os.replace(tmp, LEDGER)
+		PC.replace_atomic(tmp, LEDGER)
 	_STATE["snapshot"] = text
 
 
 def _quote(text):
 	"""Quote TEXT as one shell argument for the platform shell (POSIX quoting; cmd.exe quoting on Windows)."""
-	return subprocess.list2cmdline([text]) if os.name == "nt" else shlex.quote(text)
+	return PC.quote_arg(text)
 
 
 def dig(d, path, default=""):
@@ -220,7 +240,7 @@ def verify(led, targets):
 		cmd = tpl.replace("{target}", _quote(t)).replace("{file}", _quote(tf)) \
 		         .replace("{files}", " ".join(_quote(os.path.join(FDIR, f)) for f in files))
 		try:
-			r = subprocess.run(cmd, shell=True, capture_output=True, text=True, cwd=PROJECT, timeout=float(CFG.get("verify_timeout", 600)))
+			r = PC.run_shell_capture(cmd, timeout=float(CFG.get("verify_timeout", 600)), cwd=PROJECT)
 		except Exception as ex:
 			print("%s: verify could not run: %s" % (t, ex))
 			rc_all = 1
@@ -279,7 +299,7 @@ def stop_hook():
 		print(json.dumps({"decision": "block", "reason":
 		      "FEEDBACK LEDGER: new feedback item(s) without a fix job: %s. Read each item, then start/assign a fix "
 		      "(`python3 -I %s assign TARGET JOB`), or waive/ack it with the user's words. Mention them in your reply."
-		      % (", ".join(new), os.path.relpath(SELF, PROJECT).replace("\\", "/"))}))
+		      % (", ".join(new), PC.posix_path(os.path.relpath(SELF, PROJECT)))}))
 		return
 	save(led)
 	un = unresolved(led)
@@ -289,7 +309,7 @@ def stop_hook():
 		fails = sum(1 for f, e in un if e["status"] in ("OPEN", "FAIL"))
 		print(json.dumps({"systemMessage": "FEEDBACK not yet respected: %d items on %d targets (%d need a fix, %d questions); "
 		      "no job: %s%s. Details: python3 -I %s report" % (len(un), len(targets), fails, len(un) - fails,
-		      ", ".join(nojob[:8]) or "-", " ..." if len(nojob) > 8 else "", os.path.relpath(SELF, PROJECT).replace("\\", "/"))}))
+		      ", ".join(nojob[:8]) or "-", " ..." if len(nojob) > 8 else "", PC.posix_path(os.path.relpath(SELF, PROJECT)))}))
 
 
 def need(a, n, usage):

@@ -1,0 +1,710 @@
+#!/usr/bin/env python3
+"""Claude Code: every Claude-specific constant and function of the kit (interface and defaults: Provider in providers/base.py).
+
+Python 3.8+ standard library only. Shared helpers are reached as `self.P.<name>` (the live view of providers/__init__.py),
+so test patches on providers/__init__.py still apply.
+"""
+import glob
+import json
+import os
+import re
+import shutil
+import time
+
+from provider_base import Provider
+
+
+class ClaudeProvider(Provider):
+	"""The Claude Code provider."""
+
+	NAME = "claude"
+	LABEL = "Claude Code"
+	ALIASES = ("claude-code",)
+	HOOKS_FILE = ".claude/settings.json"
+	BINS = ("claude",)
+	DIRS = ("~/.claude",)
+	ENVS = ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_PID", "ANTHROPIC_API_KEY")
+	SESSION_ENVS = ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_PID")	# variables that only a running Claude Code session sets
+	SESSION_ID_ENVS = ("CLAUDE_CODE_SESSION_ID",)
+	PID_ENVS = ("CLAUDE_SESSION_PID",)
+	PROJECT_DIR_ENVS = ("CLAUDE_PROJECT_DIR",)
+	MASTER_DIR_ENVS = ("CLAUDE_MASTER_DIR",)
+	RAG_DIR_ENVS = ("CLAUDE_RAG_DIR",)
+	SUBAGENT_CLI = "claude -p"
+	PROJECT_DIRS = (".claude",)
+	INSTRUCTION_FILES = ("CLAUDE.md",)
+	TIERS = {"top": "opus", "mid": "sonnet", "light": "haiku", "deep": "fable"}
+	PRICING = {
+		"opus": (15.0, 1.5, 18.75, 75.0),
+		"fable": (15.0, 1.5, 18.75, 75.0),	# default deep tier of the claude provider; priced like the top tier unless config "pricing" says otherwise
+		"sonnet": (3.0, 0.3, 3.75, 15.0),
+		"haiku": (0.8, 0.08, 1.0, 4.0),
+	}
+	KNOWN_MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]
+	EXEMPT_AGENT_TYPES = ("web-fetch", "claude-code-guide", "statusline-setup", "Explore")
+	MODEL_KEYWORDS = ("claude", "opus", "sonnet", "haiku", "fable")	# infer_provider_from_model
+	PREMIUM_KEYWORDS = (("fable", "deep"), ("opus", "top"))	# an unknown model id with these words is premium (premium_tier)
+	CHART_LABEL = "Claude Code"
+	DEFAULT_RULE = {
+		"complexity": "very_high",
+		"instructions": "Deep refactoring, architecture changes, complex debugging, and careful code edits.",
+	}
+	HELPER_PRIORITY = 2
+	SKILL_PATH = ".claude/skills/session-master-handover/SKILL.md"
+	SKILL_LABEL = "Claude Code"
+	COMPACT_COMMAND = "/compact"
+	COMPACT_SETTING = "modelSettings.<model>.autoCompactWindow in .claude/settings.local.json (>= 100000; `context-tune --apply-claude`)"
+	COMPACT_SETTINGS_FILE = os.path.join(".claude", "settings.local.json")
+	COMPACT_MARGIN = 35000	# Claude Code compacts about 33k tokens below the window (400k -> ~367k); rounded up
+	_COMPACT_MIN_WINDOW = 100000	# smallest autoCompactWindow Claude Code accepts
+	MODEL_WINDOWS = {"haiku": 200000, "sonnet": 1000000, "opus": 1000000, "fable": 1000000}
+	HELPER_CLI = {"bins": ("claude",), "model": "haiku", "model_flag": ["--model"],
+	              "argv": ["-p", "--no-session-persistence", "--safe-mode", "--tools="]}
+	HOOK_TEMPLATE_HOSTS = {"claude": "claude"}	# installer --provider names -> this provider
+	HOOK_EXAMPLE = "Claude example: merge %(kit)s/templates/hooks.claude.example.json into %(target)s/.claude/settings.json"
+	CONTEXT_CAP_EXAMPLE = "examples/hooks/claude.settings.context-cap.example.json"
+	PROTOCOLS = ("claude",)	# the default hook wire format (base.py emit_*; also used by Codex, Windsurf, Kiro and OpenCode)
+	PROTOCOL_FEATURES = {"claude": ("agent_model_hints", "precompact")}	# the Agent tool takes a model; PreCompact hooks exist
+	TRANSCRIPT_FORMATS = ("claude",)
+	EVENT_FORMATS = ("claude",)
+	USAGE_LINE_FORMATS = ("claude",)
+	SYNTHETIC_MODELS = ("<synthetic>",)	# API error or interrupted turn
+	DEFAULT_TRANSCRIPT = True	# the format a transcript with no recognised shape is read as
+	SNIFF_PRIORITY = 30
+	TRANSCRIPT_DIR_ENVS = ("CLAUDE_TRANSCRIPTS_DIR",)
+	TRANSCRIPT_EXCLUSIVE_OVERRIDE = True	# with only this folder override set, session discovery looks at this provider alone
+	QUOTA_SOURCE = "claude-telemetry"
+	QUOTA_HINT = (
+		"Claude Code writes no usage or remaining-allowance figure locally. Candidate sources to investigate: "
+		"(1) the status-line command input JSON (settings.json statusLine; recent Claude Code versions pass rate-limit "
+		"usage windows for subscription plans), (2) `rate_limit_info` / `apiErrorParams` rows in "
+		"~/.claude/projects/*/*.jsonl (written only when a limit is hit; already read by provider_quota "
+		"`claude-telemetry`), (3) the `/usage` command output, (4) a plan token budget in session-master.json "
+		"(`provider_quotas.budgets.claude.weekly_token_budget`, source `local-budget`)."
+	)
+
+	def detect_cmd(self, n, tail, stem):
+		"""True when the executable name N (with the script arguments TAIL, script file stem STEM) is Claude Code."""
+		if n == "claude":
+			return True
+		return n in ("node", "bun") and any(re.search(r"/claude-code/|/claude[/.]|/claude$", t) for t in tail)
+
+	def settings_files(self, project_dir):
+		"""Return .claude/settings.json and .claude/settings.local.json of PROJECT_DIR, then the user's ~/.claude/settings.json."""
+		return [os.path.join(project_dir, ".claude", "settings.json"), os.path.join(project_dir, ".claude", "settings.local.json"),
+		        os.path.expanduser("~/.claude/settings.json")]
+
+	def hook_template(self, host):
+		"""Return "claude.windows" on Windows (hook commands for cmd.exe), else HOST."""
+		return host + ".windows" if self.P.PC.is_windows() else host
+
+	def matches_process(self, cmd):
+		"""True when CMD is the claude CLI: executable `claude`, or node/bun with a claude-code script in its first three arguments."""
+		n = self.P.PC.exe_base(self.P.PC.exe_name(cmd))
+		if n == "claude":
+			return True
+		return n in ("node", "bun") and any(re.search(r"/claude-code/|/claude[/.]|/claude$", self.P.PC.posix_path(t))
+		                                    for t in self.P.PC.cmd_tokens(cmd)[1:4])
+
+	def memory_index(self, project_dir):
+		"""Return <config dir>/projects/<PROJECT_DIR, non-alphanumerics as '-'>/memory/MEMORY.md ($CLAUDE_CONFIG_DIR, else ~/.claude)."""
+		return os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects",
+		                    re.sub(r"[^A-Za-z0-9]", "-", project_dir), "memory", "MEMORY.md")
+
+	def session_title(self, pid):
+		"""Return the "name" of ~/.claude/sessions/PID.json (the title Claude Code shows), or ""; $SESSION_MASTER_CLAUDE_SESSIONS_DIR overrides the folder."""
+		folder = os.environ.get("SESSION_MASTER_CLAUDE_SESSIONS_DIR") or os.path.join(os.path.expanduser("~"), ".claude", "sessions")
+		try:
+			with open(os.path.join(folder, "%s.json" % pid), encoding="utf-8") as f:
+				data = json.load(f)
+			return str(data.get("name") or "").strip() if isinstance(data, dict) else ""
+		except (OSError, ValueError):
+			return ""
+
+	def session_env_extra(self, out, pid):
+		"""Add the Claude messaging socket of the process PID to the session metadata dict OUT."""
+		sock = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET", "")
+		if sock and pid and str(pid) in os.path.basename(sock):
+			out["socket"] = sock
+
+	def transcript_dir(self, project_dir):
+		"""Return the folder where Claude Code keeps the transcripts of PROJECT_DIR (every non-alphanumeric character of the path becomes '-')."""
+		return os.environ.get("CLAUDE_TRANSCRIPTS_DIR") or os.path.join(
+			os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"),
+			"projects", re.sub(r"[^A-Za-z0-9]", "-", project_dir))
+
+	def discover(self, project_dir):
+		"""Return the Claude Code session records of PROJECT_DIR: {provider, sid, main_path, mtime, files: [(path, kind)]}."""
+		sessions = []
+		cdir = self.transcript_dir(project_dir)
+		if os.path.isdir(cdir):
+			for p in glob.glob(os.path.join(cdir, "*.jsonl")):
+				sid = os.path.basename(p)[:-6]
+				files = [(p, "session")] + self._agent_files(cdir, sid)
+				try:
+					mt = os.path.getmtime(p)
+				except OSError:
+					mt = 0
+				sessions.append({"provider": "claude", "sid": sid, "main_path": p, "mtime": mt, "files": files})
+		return sessions
+
+	def _agent_files(self, folder, sid):
+		"""Return [(path, kind)] of the sub-agent transcripts of the session SID in FOLDER; kind is "agent[:description:model]"."""
+		out = []
+		for path in sorted(glob.glob(os.path.join(folder, sid, "subagents", "*.jsonl"))):
+			kind = "agent"
+			try:
+				with open(path[:-6] + ".meta.json", encoding="utf-8") as f:
+					meta = json.load(f)
+				kind = "agent:" + (meta.get("description") or "")[:40] + ":" + (meta.get("model") or "")
+			except Exception:
+				pass
+			out.append((path, kind))
+		return out
+
+	def session_files(self, project_dir, sid):
+		"""Return the main transcript <transcript_dir>/SID.jsonl (when it exists) and the transcripts of its sub-agents as [(path, kind)]."""
+		folder = self.transcript_dir(project_dir)
+		main = os.path.join(folder, sid + ".jsonl")
+		return ([(main, "session")] if os.path.exists(main) else []) + self._agent_files(folder, sid)
+
+	def is_agent_transcript(self, path, first=None):
+		"""True for a file in a `subagents` folder or a first record with "isSidechain": true."""
+		return "subagents" in self.P.PC.posix_path(path).split("/")[:-1] or (isinstance(first, dict) and first.get("isSidechain") is True)
+
+	def agent_transcript_path(self, main_path, session_id, agent_id):
+		"""Return <folder of MAIN_PATH>/<session id>/subagents/agent-<AGENT_ID>.jsonl when it exists, else ""."""
+		name = agent_id if agent_id.startswith("agent-") else "agent-" + agent_id
+		path = os.path.join(os.path.dirname(main_path), session_id or os.path.splitext(os.path.basename(main_path))[0], "subagents", name + ".jsonl")
+		return path if os.path.exists(path) else ""
+
+	def transcript_agent_id(self, path):
+		"""Return ID of a file name agent-ID.jsonl, else ""."""
+		stem = os.path.splitext(os.path.basename(path))[0]
+		return stem[6:] if stem.startswith("agent-") else ""
+
+	# ---- native auto-compaction (modelSettings.<model>.autoCompactWindow) ----
+
+	def compact_window(self, hard, agent_cap, native_margin=None):
+		"""Return the autoCompactWindow for a master HARD limit: at least 100000 and at least AGENT_CAP + the ~33k margin.
+
+		The window applies to sub-agents of the same model too; keeping it above the sub-agent cap lets them reach their context-cap
+		message before Claude Code compacts them. With NATIVE_MARGIN (idle-ready compaction) the window is also at least
+		HARD + COMPACT_MARGIN + NATIVE_MARGIN: Claude Code compacts about 33k below the window, so its own compaction only fires
+		after the master's hard limit and the kit decides when to compact.
+		"""
+		floor = max(self._COMPACT_MIN_WINDOW, int(hard), int(agent_cap) + self.COMPACT_MARGIN)
+		if native_margin is not None:
+			floor = max(floor, int(hard) + self.COMPACT_MARGIN + int(native_margin))
+		return int(floor)
+
+	def apply_compact_windows(self, settings_path, windows, write_atomic, dry_run=False):
+		"""Set `modelSettings.<model>.autoCompactWindow` for each {model: window} in WINDOWS in the Claude settings file SETTINGS_PATH.
+
+		Keeps every other key; creates the file when missing. Returns the list of (model, old, new) changes. Raises ValueError when
+		the file exists but is not a JSON object (it is never overwritten then).
+		"""
+		doc = {}
+		if os.path.exists(settings_path):
+			with open(settings_path, encoding="utf-8") as f:
+				text = f.read()
+			doc = json.loads(text) if text.strip() else {}
+			if not isinstance(doc, dict):
+				raise ValueError("%s is not a JSON object" % settings_path)
+		ms = doc.get("modelSettings")
+		if ms is not None and not isinstance(ms, dict):
+			raise ValueError("%s: modelSettings is not an object" % settings_path)
+		ms = dict(ms or {})
+		changes = []
+		for model, window in sorted(windows.items()):
+			entry = ms.get(model)
+			entry = dict(entry) if isinstance(entry, dict) else {}
+			old = entry.get("autoCompactWindow")
+			if old != window:
+				changes.append((model, old, window))
+				entry["autoCompactWindow"] = int(window)
+				ms[model] = entry
+		if changes and not dry_run:
+			doc["modelSettings"] = ms
+			parent = os.path.dirname(os.path.abspath(settings_path))
+			os.makedirs(parent, exist_ok=True)
+			write_atomic(settings_path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+		return changes
+
+	def held_compact_window(self, settings_path, model):
+		"""Return `modelSettings.<model>.autoCompactWindow` of the Claude settings file SETTINGS_PATH, or None when it is not there."""
+		try:
+			with open(settings_path, encoding="utf-8") as f:
+				return ((json.load(f).get("modelSettings") or {}).get(model) or {}).get("autoCompactWindow")
+		except (OSError, ValueError, AttributeError):
+			return None
+
+	# ---- quota ----
+
+	def quota_native(self, quota, state_dir, config, now, force_refresh=False):
+		"""Return (answer, recovered note): the /usage snapshot, else the rate-limit records of the transcripts (no extra error scan)."""
+		self._refresh_claude_usage(quota, state_dir, config, now, force_refresh)
+		probe = self._probe_claude_usage(quota, state_dir=state_dir, config=config, now=now, force_refresh=force_refresh)
+		note = ""
+		native = self._probe_claude_native(quota, now=now) if probe is None else None
+		if isinstance(native, dict):
+			if native.get("remaining_pct") is not None:
+				probe = native
+			elif native.get("recovered_note"):
+				note = native["recovered_note"]
+		return probe, note
+
+	def rate_limit_paths(self, now):
+		"""Return every Claude Code transcript (~/.claude/projects/*/*.jsonl; $CLAUDE_CONFIG_DIR overrides ~/.claude)."""
+		home = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
+		return glob.glob(os.path.join(home, "projects", "*", "*.jsonl"))
+
+	def quota_error(self, record):
+		"""Return the text of an "isApiErrorMessage" record, "" for an assistant message with usage, else the shared answer."""
+		msg = record.get("message")
+		if record.get("isApiErrorMessage") is True:
+			return (json.dumps(msg) if isinstance(msg, (dict, list)) else str(msg or "")) or None
+		if record.get("type") == "assistant" and isinstance(msg, dict) and msg.get("usage"):
+			return ""
+		return Provider.quota_error(self, record)
+
+	def quota_offline(self, quota, now):
+		"""Return the rate-limit records of the Claude Code transcripts (no CLI, no network)."""
+		return self._probe_claude_native(quota, now=now)
+
+	def _map_claude_rate_limit_window(self, rl_type, text=""):
+		"""Map a Claude rate-limit type or message to a window name (weekly, 5h, daily, monthly)."""
+		rt = str(rl_type or "").strip().lower()
+		if "seven_day" in rt or "week" in rt:
+			return "weekly"
+		if "five_hour" in rt or "5h" in rt:
+			return "5h"
+		if "one_day" in rt or "daily" in rt or "24h" in rt:
+			return "daily"
+		if "month" in rt or "thirty_day" in rt:
+			return "monthly"
+		tl = str(text or "").lower()
+		if "weekly" in tl:
+			return "weekly"
+		if "5-hour" in tl or "5 hour" in tl:
+			return "5h"
+		if "daily" in tl:
+			return "daily"
+		return "limit"
+
+	def _extract_claude_message_text(self, msg):
+		"""Plain text of a Claude message: a string, or the joined text parts of a content list."""
+		if isinstance(msg, str):
+			return msg.strip()
+		if not isinstance(msg, dict):
+			return ""
+		content = msg.get("content")
+		if isinstance(content, str):
+			return content.strip()
+		if isinstance(content, list):
+			parts = []
+			for blk in content:
+				if isinstance(blk, dict) and blk.get("type") == "text" and blk.get("text"):
+					parts.append(str(blk["text"]).strip())
+				elif isinstance(blk, str) and blk.strip():
+					parts.append(blk.strip())
+			return " ".join(parts).strip()
+		return ""
+
+	def _probe_claude_native(self, quota, now=None, lookback_seconds=7 * 86400):
+		"""Inspect recent Claude Code transcripts (up to 7d) for structured rate_limit_info and resetsAt."""
+		now_ts = time.time() if now is None else float(now)
+		claude_home = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
+		candidates = glob.glob(os.path.join(claude_home, "projects", "*", "*.jsonl"))
+		if not candidates:
+			return None
+		cut = now_ts - float(lookback_seconds)
+		recent = []
+		for fp in candidates:
+			try:
+				mt = os.path.getmtime(fp)
+				if mt >= cut:
+					recent.append((mt, fp))
+			except OSError:
+				pass
+		if not recent:
+			return None
+		recent.sort(reverse=True)
+
+		latest_ok_ts = None
+		latest_err = None
+		for mt, fp in recent[:10]:
+			try:
+				size = os.path.getsize(fp)
+				with open(fp, "rb") as f:
+					if size > 131072:
+						f.seek(size - 131072)
+						f.readline()
+					lines = f.read().decode("utf-8", errors="ignore").splitlines()
+			except Exception:
+				continue
+			for line in lines:
+				if not line or line[0] != "{":
+					continue
+				try:
+					d = json.loads(line)
+				except Exception:
+					continue
+				if not isinstance(d, dict):
+					continue
+				ts = quota._parse_iso_epoch(d.get("timestamp"))
+				if ts is None:
+					ts = mt
+				msg = d.get("message") if isinstance(d.get("message"), dict) else {}
+				api_params = d.get("apiErrorParams") if isinstance(d.get("apiErrorParams"), dict) else {}
+				rli = api_params.get("rate_limit_info") if isinstance(api_params.get("rate_limit_info"), dict) else None
+
+				is_rl_err = False
+				if isinstance(rli, dict) and str(rli.get("status") or "").lower() == "rejected":
+					is_rl_err = True
+				elif d.get("error") == "rate_limit" or d.get("apiError") == "usage_limit_reached":
+					is_rl_err = True
+				elif d.get("isApiErrorMessage") is True or d.get("type") in ("error", "api_error", "rate_limit"):
+					err_txt = self._extract_claude_message_text(msg) or json.dumps(d.get("error") or d.get("message") or "")
+					if any(pat.search(err_txt) for pat in quota._RATE_LIMIT_PATTERNS):
+						is_rl_err = True
+
+				if is_rl_err:
+					resets_ep = quota._parse_iso_epoch((rli or {}).get("resetsAt") or (rli or {}).get("resets_at"))
+					rl_type = str((rli or {}).get("rateLimitType") or (rli or {}).get("rate_limit_type") or "").strip()
+					plan_line = str(api_params.get("plan_limit_line") or "").strip()
+					msg_txt = self._extract_claude_message_text(msg)
+					detail = (plan_line or msg_txt or "Claude Code usage limit reached")[:180]
+					win = self._map_claude_rate_limit_window(rl_type, detail)
+					if latest_err is None or ts >= latest_err["ts"]:
+						latest_err = {
+							"ts": ts,
+							"resets_epoch": resets_ep,
+							"rate_limit_type": rl_type,
+							"window": win,
+							"detail": detail,
+						}
+					continue
+
+				# Genuine non-synthetic assistant completion marks quota recovery
+				if d.get("type") == "assistant" and d.get("isApiErrorMessage") is not True and msg.get("model") != "<synthetic>":
+					usage = msg.get("usage")
+					if isinstance(usage, dict):
+						tok_sum = (
+							int(usage.get("input_tokens") or 0)
+							+ int(usage.get("output_tokens") or 0)
+							+ int(usage.get("cache_read_input_tokens") or 0)
+							+ int(usage.get("cache_creation_input_tokens") or 0)
+						)
+						if tok_sum > 0 and (latest_ok_ts is None or ts > latest_ok_ts):
+							latest_ok_ts = ts
+
+		if latest_err is None:
+			return None
+
+		recovered = (latest_ok_ts is not None) and (latest_ok_ts > latest_err["ts"])
+		resets_ep = latest_err["resets_epoch"]
+		active = (not recovered) and (
+			(resets_ep is not None and resets_ep > now_ts)
+			or (resets_ep is None and (now_ts - latest_err["ts"]) <= 3600.0)
+		)
+		if active:
+			resets_str = quota._fmt_epoch_iso(resets_ep) if resets_ep else ""
+			win = latest_err["window"]
+			return {
+				"remaining_pct": 0.0,
+				"window": win,
+				"resets_at": resets_str,
+				"source": "claude-telemetry",
+				"plan": "",
+				"windows": [{
+					"slot": latest_err["rate_limit_type"] or win,
+					"window": win,
+					"used_pct": 100.0,
+					"remaining_pct": 0.0,
+					"resets_at": resets_str,
+				}],
+				"detail": latest_err["detail"],
+			}
+		ref_ep = resets_ep or latest_err["ts"]
+		if (now_ts - latest_err["ts"]) <= 86400.0:
+			ref_str = quota._fmt_epoch_iso(ref_ep)
+			return {
+				"recovered_note": f"Last limit reset {ref_str} (active)",
+				"last_reset_at": ref_str,
+			}
+		return None
+
+	_CLAUDE_USAGE_WINDOWS = (
+		("five_hour", "5h"),
+		("seven_day", "weekly"),
+	)
+
+	# one `/usage` line: "Current week (all models): 22% used · day 2 of 7 · resets Dec 21 at 2am (Europe/London)"
+	_USAGE_LINE = re.compile(r"^Current (session|week \(all models\)):\s*(\d+(?:\.\d+)?)% used(?:.*?\bresets ([^(\n]+))?", re.M)
+	_USAGE_RESET = re.compile(r"(?:([A-Z][a-z]{2}) (\d{1,2})(?:,? at|,) )?(\d{1,2})(?::(\d\d))?\s*([ap]m)")
+	_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+	def _usage_reset_epoch(self, text, now):
+		"""Epoch of a `/usage` reset time (local time, no year: "Dec 21 at 2am", "3:59pm"), the next one after NOW; 0.0 when not readable."""
+		m = self._USAGE_RESET.search(text or "")
+		if not m or (m.group(1) and m.group(1) not in self._MONTHS):
+			return 0.0
+		hour, minute = int(m.group(3)) % 12 + (12 if m.group(5) == "pm" else 0), int(m.group(4) or 0)
+		t = time.localtime(now)
+		for step in (0, 1):
+			if m.group(1):
+				day = (t.tm_year + step, self._MONTHS.index(m.group(1)) + 1, int(m.group(2)))
+			else:
+				day = (t.tm_year, t.tm_mon, t.tm_mday + step)
+			epoch = time.mktime(day + (hour, minute, 0, 0, 0, -1))
+			if epoch > now:
+				return epoch
+		return 0.0
+
+	def _parse_usage_text(self, text, now):
+		"""Return the plan windows (same form as statusline.py saves) of the `/usage` text."""
+		slots = {"session": "five_hour", "week (all models)": "seven_day"}
+		return [{"slot": slots[name], "used_pct": float(used), "resets_at": self._usage_reset_epoch(reset, now)}
+		        for name, used, reset in self._USAGE_LINE.findall(text or "")]
+
+	def _refresh_claude_usage(self, quota, state_dir, config, now, force_refresh=False):
+		"""Update claude-statusline.json from `claude -p /usage` (no model request) when it is missing or old.
+
+		Claude Code draws no status line in headless mode (`claude -p`, IDE plugins), so statusline.py never runs there. At most one
+		call per provider_quotas.claude_usage_ttl_seconds (default 300, also after a failed call); never in cache-only mode."""
+		cli = shutil.which("claude")
+		if not state_dir or not cli or quota.cache_only():
+			return
+		path = os.path.join(state_dir, "claude-statusline.json")
+		try:
+			with open(path, encoding="utf-8") as f:
+				doc = json.load(f)
+			last = max(float(doc.get("fetched_at") or 0.0), float(doc.get("checked_at") or 0.0))
+		except Exception:
+			doc, last = {}, 0.0
+		pq_cfg = (config or {}).get("provider_quotas") if isinstance(config, dict) else None
+		try:
+			ttl = float((pq_cfg or {}).get("claude_usage_ttl_seconds", 300))
+		except (AttributeError, TypeError, ValueError):
+			ttl = 300.0
+		if not force_refresh and 0.0 <= now - last < ttl:
+			return
+		windows = []
+		try:
+			os.makedirs(state_dir, exist_ok=True)
+			argv = [cli, "-p", "/usage", "--output-format", "json", "--no-session-persistence", "--safe-mode"]
+			proc = quota.PC.run_shell_capture(argv, 20, cwd=state_dir)
+			windows = self._parse_usage_text(json.loads(proc.stdout).get("result"), now)
+		except Exception:
+			pass
+		if windows:
+			doc = {"fetched_at": now, "source": "claude-usage", "windows": windows}
+		else:
+			doc = dict(doc if isinstance(doc, dict) else {}, checked_at=now)
+		try:
+			self.P.write_atomic(path, json.dumps(doc))
+		except OSError:
+			pass
+
+	def _probe_claude_usage(self, quota, state_dir=None, config=None, now=None, force_refresh=False):
+		"""Read the Claude plan windows (5h/weekly used %, reset) from <state dir>/claude-statusline.json (statusline.py or _refresh_claude_usage).
+
+		Windows whose reset time has passed are dropped; a file older than provider_quotas.claude_statusline_stale_hours (default 6)
+		is marked stale in `detail`. Returns None when the file is missing, unreadable or has no live window."""
+		if not state_dir:
+			return None
+		now_ts = time.time() if now is None else float(now)
+		try:
+			with open(os.path.join(state_dir, "claude-statusline.json"), encoding="utf-8") as f:
+				doc = json.load(f)
+		except Exception:
+			return None
+		if not isinstance(doc, dict) or not isinstance(doc.get("windows"), list):
+			return None
+		pq_cfg = (config or {}).get("provider_quotas") if isinstance(config, dict) else None
+		stale_h = 6.0
+		if isinstance(pq_cfg, dict) and pq_cfg.get("claude_statusline_stale_hours") is not None:
+			try:
+				stale_h = max(0.0, float(pq_cfg["claude_statusline_stale_hours"]))
+			except (TypeError, ValueError):
+				stale_h = 6.0
+		labels = dict(self._CLAUDE_USAGE_WINDOWS)
+		windows = []
+		for blk in doc["windows"]:
+			if not isinstance(blk, dict) or blk.get("slot") not in labels:
+				continue
+			try:
+				used = round(max(0.0, min(100.0, float(blk.get("used_pct")))), 1)
+				reset_ep = float(blk.get("resets_at") or 0.0)
+			except (TypeError, ValueError):
+				continue
+			if reset_ep and reset_ep <= now_ts:
+				continue
+			windows.append({
+				"slot": blk["slot"],
+				"window": labels[blk["slot"]],
+				"used_pct": used,
+				"remaining_pct": round(100.0 - used, 1),
+				"resets_at": quota._fmt_epoch_iso(reset_ep) if reset_ep else "",
+			})
+		if not windows:
+			return None
+		best = min(windows, key=lambda w: (w["remaining_pct"], 0 if w["window"] == "weekly" else 1))
+		detail = "Claude plan · " + " · ".join(f"{w['window']}: {w['used_pct']:.0f}% used ({w['remaining_pct']:.0f}% left)" for w in windows)
+		try:
+			age = now_ts - float(doc.get("fetched_at") or 0.0)
+		except (TypeError, ValueError):
+			age = 0.0
+		if stale_h and age > stale_h * 3600.0:
+			detail += f" (stale: last update {age / 3600.0:.0f} h ago)"
+		return {
+			"remaining_pct": best["remaining_pct"],
+			"window": best["window"],
+			"resets_at": best["resets_at"],
+			"source": str(doc.get("source") or "claude-statusline"),
+			"plan": "",
+			"windows": windows,
+			"detail": detail,
+		}
+
+	# ---- transcripts (Claude JSONL; the format every other format falls back to) ----
+
+	def _usage_real(self, r, u):
+		"""False for Claude `<synthetic>` records (API error / interrupted turn) and all-zero usage: they are not a model request."""
+		if ((r.get("message") or {}).get("model") or "") == "<synthetic>":
+			return False
+		return any(int(u.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"))
+
+	def sniff_record(self, r):
+		"""Return "claude" when the transcript record R has a Claude type, else None."""
+		if r.get("type") in ("assistant", "user", "system", "progress", "file-history-snapshot"):
+			return "claude"
+		return None
+
+	def ctx_from_record(self, fmt, r, main_only):
+		"""Last-request context tokens from the transcript record R: a 1-tuple, or None to look at the previous record."""
+		if r.get("type") == "system" and r.get("subtype") == "compact_boundary":
+			# a compaction after the last request: older usage records describe the dropped context
+			post = (r.get("compactMetadata") or {}).get("postTokens")
+			return (int(post) if isinstance(post, (int, float)) else 0,)
+		if r.get("type") != "assistant":
+			return None
+		if main_only and r.get("isSidechain"):
+			return None
+		u = (r.get("message") or {}).get("usage")
+		if u and isinstance(u, dict) and self._usage_real(r, u):	# skip <synthetic> / all-zero records
+			return (int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0),)
+		return None
+
+	def model_from_record(self, fmt, r, main_only):
+		"""Model id of the transcript record R: a 1-tuple, or None to look at the previous record."""
+		if r.get("type") == "assistant" and not (main_only and r.get("isSidechain")):
+			model = (r.get("message") or {}).get("model") or ""
+			if model and model != "<synthetic>":
+				return (str(model),)
+		return None
+
+	def ts_from_record(self, fmt, r, main_only):
+		"""UTC epoch seconds of the model turn of the transcript record R: a 1-tuple, or None to look at the previous record."""
+		if r.get("type") != "assistant":
+			return None
+		if main_only and r.get("isSidechain"):
+			return None
+		if (r.get("message") or {}).get("usage"):
+			return (self.P._iso_to_epoch(r.get("timestamp")),)
+		return None
+
+	def text_from_record(self, fmt, r, main_only=False):
+		"""Assistant text of the transcript record R: a 1-tuple, or None to look at the previous record."""
+		if r.get("type") != "assistant":
+			return None
+		content = (r.get("message") or {}).get("content")
+		if isinstance(content, str):
+			return (content,)
+		texts = [c.get("text", "") for c in content or [] if isinstance(c, dict) and c.get("type") == "text"]
+		if any(t.strip() for t in texts):
+			return ("\n".join(texts),)
+		return None
+
+	def usage_rows(self, fmt, lines):
+		"""Yield (message id, timestamp, input, cache creation, output, cache read) of the assistant records with usage in LINES.
+
+		Lines without a "usage" key are not parsed; a streamed message repeats its id on every record.
+		"""
+		for raw in lines:
+			if b'"usage"' not in raw:
+				continue
+			try:
+				r = json.loads(raw.decode("utf-8", errors="replace"))
+			except ValueError:
+				continue
+			if not isinstance(r, dict) or r.get("type") != "assistant":
+				continue
+			m = r.get("message") or {}
+			u = m.get("usage")
+			if u:
+				yield (m.get("id"), r.get("timestamp"), u.get("input_tokens"), u.get("cache_creation_input_tokens"), u.get("output_tokens"),
+				       u.get("cache_read_input_tokens"))
+
+	def record_items(self, r):
+		"""Return the message parts of an assistant or user record; progress, system and snapshot records have none."""
+		rtype = r.get("type")
+		if rtype in ("assistant", "user") and isinstance(r.get("message"), dict):
+			return self._content_items(rtype, r["message"].get("content"))
+		return [] if rtype in ("progress", "system", "file-history-snapshot") else None
+
+	def _result_len(self, content):
+		"""Approximate size in characters of a tool result (text length; a fixed cost per image)."""
+		if isinstance(content, str):
+			return len(content)
+		n = 0
+		for c in content if isinstance(content, list) else ():
+			if isinstance(c, dict):
+				if c.get("type") == "text":
+					n += len(c.get("text") or "")
+				elif c.get("type") == "image":
+					n += 6000	# ~1.5k tokens per screenshot, counted as chars*4
+				else:
+					n += len(json.dumps(c))
+		return n
+
+	def parse_events(self, fmt, path, include_timing=False, include_agents=False):
+		"""Yield the normalized events of a Claude Code JSONL transcript: requests, tool calls, tool results (OSError when unreadable).
+
+		A request counts once per message id. With INCLUDE_TIMING every record first gives a "record" event with its timestamp.
+		Arguments that are no object are reported as "?" (also those of a result whose tool call is not in the file).
+		"""
+		seen, tools = set(), {}	# message ids counted; tool_use id -> (name, arguments, timestamp)
+		with open(path, encoding="utf-8", errors="replace") as f:
+			for line in f:
+				try:
+					r = json.loads(line)
+				except ValueError:
+					continue
+				if not isinstance(r, dict):
+					continue
+				ts, rtype = r.get("timestamp"), r.get("type")
+				if include_timing:
+					yield {"kind": "record", "ts": ts}
+				m = r.get("message") or {}
+				if rtype == "assistant":
+					mid, u = m.get("id"), m.get("usage")
+					if u and mid not in seen:
+						seen.add(mid)
+						yield {"kind": "request", "ts": ts, "model": m.get("model") or "", "effort": m.get("effort") or m.get("reasoning_effort") or "",
+						       "input": u.get("input_tokens") or 0, "cache_read": u.get("cache_read_input_tokens") or 0,
+						       "cache_creation": u.get("cache_creation_input_tokens") or 0, "output": u.get("output_tokens") or 0}
+					for c in m.get("content") or []:
+						if isinstance(c, dict) and c.get("type") == "tool_use":
+							args = c.get("input") if isinstance(c.get("input"), dict) else "?"
+							tools[c.get("id")] = (c.get("name"), args, ts)
+							yield {"kind": "tool_use_only", "ts": ts, "tool": c.get("name"), "args": args}
+				elif rtype == "user" and isinstance(m.get("content"), list):
+					for c in m["content"]:
+						if isinstance(c, dict) and c.get("type") == "tool_result":
+							name, args, t_use = tools.get(c.get("tool_use_id"), ("?", "?", None))
+							yield {"kind": "tool_result", "ts": ts, "t_use": t_use, "tool": name, "args": args, "chars": self._result_len(c.get("content"))}
+
+
+PROVIDER = ClaudeProvider()

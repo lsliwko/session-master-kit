@@ -12,6 +12,9 @@ ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os
 spec = importlib.util.spec_from_file_location("pst_under_test", os.path.join(ROOT, "session-master-kit", "provider_self_test.py"))
 PST = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(PST)
+_pspec = importlib.util.spec_from_file_location("pst_providers", os.path.join(ROOT, "session-master-kit", "providers", "__init__.py"))
+P = importlib.util.module_from_spec(_pspec)
+_pspec.loader.exec_module(P)
 
 NOW = time.mktime(time.strptime("2026-12-14T12:00", "%Y-%m-%dT%H:%M"))
 failures = []
@@ -39,8 +42,9 @@ def open_notes(path):
 
 
 def entry(pid, models=("m1",), remaining=50.0):
-	"""Return a dashboard catalog entry."""
+	"""Return a dashboard catalog entry (quota_hint = Provider.QUOTA_HINT, as the dashboard fills it)."""
 	return {"id": pid, "label": pid.title(), "models": list(models), "model_discovery": "known" if models else "unsupported",
+	        "quota_hint": P.get_provider(pid).QUOTA_HINT,
 	        "quota": {"remaining_pct": remaining, "status": "ok", "source": "x" if remaining is not None else "local-stats", "detail": "d"}}
 
 

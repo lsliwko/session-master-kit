@@ -6,10 +6,8 @@ import hashlib
 import importlib.util
 import json
 import os
-import platform
 import re
 import sqlite3
-import subprocess
 import sys
 import time
 import uuid
@@ -25,8 +23,8 @@ _KIT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _load_providers():
-	"""Import providers.py from the kit folder."""
-	path = os.path.join(_KIT_DIR, "providers.py")
+	"""Import providers/__init__.py from the kit folder."""
+	path = os.path.join(_KIT_DIR, "providers", "__init__.py")
 	spec = importlib.util.spec_from_file_location("smk_host_telemetry_providers", path)
 	module = importlib.util.module_from_spec(spec)
 	spec.loader.exec_module(module)
@@ -92,12 +90,12 @@ def _db_path(store_dir):
 def _secure_store(store_dir):
 	"""Restrict the permissions of STORE_DIR to the owner (best effort)."""
 	try:
-		os.chmod(store_dir, 0o700)
+		P.PC.apply_mode(store_dir, 0o700)
 	except OSError:
 		pass
 	for suffix in ("", "-wal", "-shm"):
 		try:
-			os.chmod(_db_path(store_dir) + suffix, 0o600)
+			P.PC.apply_mode(_db_path(store_dir) + suffix, 0o600)
 		except OSError:
 			pass
 
@@ -199,74 +197,20 @@ def _host_identity(adapter):
 
 
 def _host_uptime():
-	"""Return the host uptime in seconds, or None when unknown."""
-	system = platform.system()
-	if system == "Linux":
-		try:
-			with open("/proc/uptime", encoding="ascii") as f:
-				return {"status": "observed", "value_seconds": float(f.read().split()[0]), "source": "os:/proc/uptime"}
-		except (OSError, ValueError, IndexError):
-			pass
-	elif system == "Darwin":
-		try:
-			boot = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True, timeout=2)
-			match = re.search(r"\bsec\s*=\s*(\d+)", boot.stdout)
-			if boot.returncode == 0 and match:
-				return {"status": "observed", "value_seconds": max(0, time.time() - int(match[1])), "source": "macOS kern.boottime"}
-		except (OSError, subprocess.SubprocessError):
-			pass
-	elif system == "Windows":
-		try:
-			import ctypes
-			ticks = ctypes.windll.kernel32.GetTickCount64
-			ticks.restype = ctypes.c_uint64
-			value = ticks() / 1000.0
-			return {"status": "observed", "value_seconds": float(value), "source": "Windows GetTickCount64"}
-		except Exception:
-			pass
-	return {"status": "unavailable", "value_seconds": None, "source": "host uptime API unavailable"}
+	"""Return the host uptime as a status dict (platform_compat.host_uptime)."""
+	return P.PC.host_uptime()
 
 
 def _process_uptime(pid):
-	"""Return the uptime of process PID in seconds, or None."""
-	try:
-		pid = int(pid)
-		if pid <= 0:
-			return {"status": "unavailable", "value_seconds": None, "source": "process ID unavailable"}
-		if platform.system() == "Linux":
-			with open("/proc/uptime", encoding="ascii") as f:
-				host_up = float(f.read().split()[0])
-			with open("/proc/%d/stat" % pid, encoding="ascii") as f:
-				stat = f.read()
-			fields = stat[stat.rfind(")") + 2:].split()
-			start_ticks = int(fields[19])
-			return {"status": "observed", "value_seconds": max(0.0, host_up - start_ticks / float(os.sysconf("SC_CLK_TCK"))), "source": "os:/proc/<pid>/stat"}
-		if platform.system() == "Darwin":
-			result = subprocess.run(["ps", "-o", "etime=", "-p", str(pid)], capture_output=True, text=True, timeout=2)
-			value = result.stdout.strip()
-			if result.returncode == 0 and re.fullmatch(r"(?:\d+-)?(?:\d+:)?\d+:\d+", value):
-				days, _, rest = value.rpartition("-")
-				seconds = sum(int(part) * (60 ** i) for i, part in enumerate(reversed(rest.split(":"))))
-				return {"status": "observed", "value_seconds": seconds + int(days or 0) * 86400, "source": "os:ps elapsed seconds"}
-	except (OSError, ValueError, IndexError, subprocess.SubprocessError):
-		pass
-	return {"status": "unavailable", "value_seconds": None, "source": "process start time unavailable"}
+	"""Return the uptime of process PID as a status dict (platform_compat.process_uptime)."""
+	return P.PC.process_uptime(pid)
 
 
 def _health_sample(pid):
 	"""Opt in to numeric process metrics only. Do not request command lines or environments."""
-	if not pid or os.name != "posix" or os.environ.get("SESSION_MASTER_HEALTH_SAMPLES") != "1":
+	if os.environ.get("SESSION_MASTER_HEALTH_SAMPLES") != "1":
 		return None
-	try:
-		if int(pid) <= 0:
-			return None
-		result = subprocess.run(["ps", "-p", str(int(pid)), "-o", "pcpu=,rss="], capture_output=True, text=True, timeout=2)
-		if result.returncode == 0 and re.fullmatch(r"\s*\d+(?:\.\d+)?\s+\d+\s*", result.stdout):
-			cpu, rss = result.stdout.split()
-			return float(cpu), int(rss) * 1024
-	except (OSError, ValueError, subprocess.SubprocessError):
-		pass
-	return None
+	return P.PC.process_sample(pid)
 
 
 def _availability(provider, session, host, event, master_claim_age, signal_status, session_pid=None):
@@ -285,8 +229,8 @@ def _availability(provider, session, host, event, master_claim_age, signal_statu
 		"observer_process_uptime": process,
 		"session_process_uptime": _process_uptime(session_pid) if session_pid else {"status": "unavailable", "value_seconds": None, "source": "provider session PID not exposed"},
 		"age_since_latest_master_claim": master_claim_age,
-		"cpu_snapshot": {"status": "observed" if sample else "unavailable", "value": sample[0] if sample else None, "source": "optional ps CPU percent"},
-		"memory_snapshot": {"status": "observed" if sample else "unavailable", "value_bytes": sample[1] if sample else None, "source": "optional ps RSS bytes"},
+		"cpu_snapshot": {"status": "observed" if sample else "unavailable", "value": sample[0] if sample else None, "source": "optional /proc CPU percent (Linux)"},
+		"memory_snapshot": {"status": "observed" if sample else "unavailable", "value_bytes": sample[1] if sample else None, "source": "optional /proc RSS bytes (Linux)"},
 		"session_start": {"status": "observed" if event == "session_start" and signal_status == "observed" else "unavailable", "source": "provider session hook"},
 		"session_resume": {"status": "observed" if event == "session_resume" and signal_status == "observed" else "unavailable", "source": "provider session hook"},
 		"last_seen": {"status": "observed" if event == "last_seen" and signal_status == "observed" else "unavailable", "source": "provider post-tool hook"},
@@ -358,10 +302,10 @@ def _append_record(store_dir, event, source, value=None, run_id=None, adapter=No
 	session = _session_identity(provider, hook_id)
 	host = _host_identity(adapter or _adapter_for(provider.get("value")))
 	# Keep forks distinct without persisting their raw provider identifiers.
-	thread = os.environ.get("CODEX_THREAD_ID") if provider.get("value") == "gpt" else None
+	thread = P.env_fork_ids(provider.get("value"))[1] if provider.get("value") else None
 	identity = {"host_id": host, "session_id": session}
 	if thread:
-		identity["thread_id"] = {"value": _identity_hash(thread, "thread"), "status": "observed", "source": "env:CODEX_THREAD_ID"}
+		identity["thread_id"] = {"value": _identity_hash(thread, "thread"), "status": "observed", "source": "env:provider fork thread id"}
 	conn = _connect(store_dir)
 	try:
 		conn.execute("BEGIN IMMEDIATE")

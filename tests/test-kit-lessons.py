@@ -6,10 +6,14 @@ Usage: python3 test-kit-lessons.py KIT_FOLDER
 Testing a project's own copy of master.py: KIT_TEST_MASTER=<its master.py>, KIT_TEST_STATE=<its state dir> (point $HOME at a temp
 folder first), KIT_TEST_STATUS_DIR / KIT_TEST_BRIEFS_DIR (its status/brief folders relative to the project) and
 KIT_TEST_CACHE_DIR (its agent cache folder, absolute) when they differ from the kit's defaults."""
+import atexit
 import json, os, shutil, subprocess, sys, tempfile, time
 
 SRC = sys.argv[1]
+if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
+	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kit96-")
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 P = os.path.join(T, "proj")
 shutil.copytree(SRC, P, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store"))
 COPY = bool(os.environ.get("KIT_TEST_MASTER"))

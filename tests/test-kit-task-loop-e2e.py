@@ -183,6 +183,7 @@ class Fixture:
 		shutil.rmtree(self.root, ignore_errors=True)
 
 
+@unittest.skipUnless(shutil.which("ps"), "the leftover-process check reads `ps`, which this system lacks")
 class LoopE2E(unittest.TestCase):
 	"""Real-process scenarios of the background task loop."""
 	def setUp(self):

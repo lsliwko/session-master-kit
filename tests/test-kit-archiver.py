@@ -3,11 +3,13 @@
 inbox posts and open items survive, ids never collide after archiving, a truncated line or non-UTF-8 bytes lose no other row, a writer
 appending during the archive keeps its row, and the unit helpers (`_atomic_write_lines`, `_append_jsonl_groups`, `_month_of`,
 `_parse_ts`) behave. Temp project and temp state folder only. Usage: python3 -I test-kit-archiver.py [KIT_ROOT]"""
+import atexit
 import glob, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[1]
 TMP = tempfile.mkdtemp(prefix="kitarch-")
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed run
 PROJ = os.path.join(TMP, "proj")
 STATE = os.path.join(TMP, "state")
 os.makedirs(os.path.join(PROJ, ".claude"))
@@ -277,7 +279,7 @@ class Archiver(unittest.TestCase):
 		self.assertNotEqual(rc, 0)
 		self.assertIn("non-negative", out + err)
 		self.assertNotEqual(cli("archive-state", "stray")[0], 0)
-		sleeper = subprocess.Popen(["sleep", "120"])
+		sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
 		try:
 			lock = os.path.join(STATE, "master.json")
 			j = json.load(open(lock))

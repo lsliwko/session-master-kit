@@ -52,7 +52,7 @@ cat > "$W/coveragerc" <<RC
 [run]
 parallel = True
 data_file = $W/.coverage
-include = */session-master-kit/*.py
+include = */session-master-kit/*.py, */session-master-kit/providers/*.py
 omit = */tests/*, */examples/*, */__pycache__/*
 [paths]
 source =
@@ -60,6 +60,7 @@ source =
     */session-master-kit
 [report]
 skip_empty = True
+ignore_errors = True
 RC
 echo "import os; exec('import coverage; coverage.process_startup()') if os.environ.get('COVERAGE_PROCESS_START') else None" > "$PTH"
 [ ${#CMD[@]} -gt 0 ] || CMD=(bash "$HERE/test-kit.sh" --summary)

@@ -19,7 +19,7 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
   python3 -I session-master-kit/master.py ack N        # master: posts up to N are handled (cursor in the state dir)
   python3 -I session-master-kit/master.py proc-add --from NAME PID "WHAT IT DOES" [--log FILE] [--status FILE]
                                                  # register a long-running process (registry procs.json in the state dir)
-  python3 -I session-master-kit/master.py agent-add --from NAME AGENT "WHAT IT DOES" --status FILE [--task N[,N]]   # register a sub-agent
+  python3 -I session-master-kit/master.py agent-add --from NAME AGENT "WHAT IT DOES" --status FILE [--task N[,N]] [--work-dir DIR | --no-work-dir]   # register a sub-agent
                                                  # (10.2.0: --task links it to tasks T<n>; its tokens go to them at agent-done)
   python3 -I session-master-kit/master.py agent-done AGENT [--tokens N --model M --kind K] [--task N[,N]] [--seconds S | --duration-ms MS]
                                                  [--files F --plus P --minus M --assets A]   # finished (+ token ledger line;
@@ -52,7 +52,7 @@ python3 -I session-master-kit/master.py q-cost N [--tokens T] [--usd X] | q-rule
                                                # --batch ID; q-asked N --reason TEXT; q-answer N TEXT --type default-ok|option|free-text|superseded
 python3 -I session-master-kit/master.py report [--daily|--weekly|--monthly|--days D] [--by task|category|kind|model|kit|activity|tool|file|questions] [--metric tokens|time|usd] [--top N] [--md]
                                                # 10.2.0: what consumes tokens / time / spend; trend vs the previous D days; --md writes a file
-python3 -I session-master-kit/master.py brief JOB [--provider P] [--model M] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]] [--register-only | --write FILE]   # 10.10.0: --register-only registers the job and prints one line (no template); --write FILE writes the skeleton to FILE (never overwrites). Default: writes the filled agent-brief skeleton to tooling.briefs_dir/JOB.md
+python3 -I session-master-kit/master.py brief JOB [--provider P] [--model M] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]] [--register-only | --write FILE] [--work-dir DIR | --no-work-dir]   # 10.10.0: --register-only registers the job and prints one line (no template); --write FILE writes the skeleton to FILE (never overwrites). Default: writes the filled agent-brief skeleton to tooling.briefs_dir/JOB.md
 python3 -I session-master-kit/master.py brief-check JOB   # exit 1 while the brief file still has <placeholders>
                                                # from the brief template; 9.3.0: also registers the agent (agent-add) + load WARNING
 python3 -I session-master-kit/master.py keep-list [--names]   # 9.6.0: jobs no cleanup may delete (named in an OPEN question; status says NOT installed / ready to install / waiting)
@@ -74,26 +74,26 @@ python3 -I session-master-kit/master.py help [CMD]  # focused usage for one subc
 python3 -I session-master-kit/master.py plugin-api  # concise Plugin API cheat sheet (events, api.* methods, hooks)
 python3 -I session-master-kit/master.py stats [show|record|backfill|summary [--days N]|brief|agent-tokens AGENT]   # 9.1.0: token statistics of sessions + agents (session-stats.py); no args = record + 3-line summary; `claim` and `agent-done` run it automatically
 python3 -I session-master-kit/master.py push-record HASH | push-check [--limit N]   # 10.10.0: daily push counter (ledger events; config push_limit_per_day, default 3, 0 = off); push-check exits 1 when the next push would exceed the limit
-python3 -I session-master-kit/master.py context-tune [--json] [--dry-run] [--ledger FILE] [--apply-claude [--settings FILE]]   # 10.9.0: per-model
+python3 -I session-master-kit/master.py context-tune [--json] [--dry-run] [--ledger FILE] [--apply MODEL] [--apply-claude [--settings FILE]]   # 10.9.0: per-model
                                                # master context limits from the session statistics incl. the restart cost (formula:
                                                # context_tuning.py; opt-in "context_tuning" for the hooks); --apply-claude writes Claude
-                                               # Code's per-model autoCompactWindow; `--history [N] [--model M]` prints the recompute trend
+                                               # Code's per-model autoCompactWindow; --apply MODEL makes the recommendation active; `--history [N] [--model M]` prints the trend
 python3 -I session-master-kit/master.py compact-ready [--json] [--transcript FILE]   # 10.10.0: READY / DEFERRED + reasons (running agents or processes,
                                                # unread inbox, stale handover, git merge in progress, recent activity) for the hard-limit compaction
-python3 -I session-master-kit/master.py copy JOB [--source DIR] [--dest DIR] | copies   # 10.10.0: own local clone per agent (committed
-                                               # HEAD of the source; registry <state>/copies.json; config "copies": source, dir, test)
+python3 -I session-master-kit/master.py copy JOB [--source DIR] [--dest DIR] | copies   # 10.10.0: own local copy per agent (any
+                                               # folder, no git; registry <state>/copies.json; config "copies": source, dir, test, ignore)
 python3 -I session-master-kit/master.py merge-copies JOB... [--target DIR] [--test CMD | --no-test] [--test-end] [--dry-run] [--force] [--keep-both] [--verbose]
-                                               # 10.10.0: each copy's changes -> git apply --3way into the target, in order, following
-                                               # renames; tests after each; stops at the first conflict/failure; rerun = resume; no commit
-python3 -I session-master-kit/master.py helper status [--json] | helper ask [--model M] [--timeout S] [--system TEXT] [--json] PROMPT|- | helper index [--docs] [--code] [--limit N]
-                                               # 10.10.0: optional local helper LLM (Ollama-compatible, "helper_llm", off by default):
+                                               # 10.10.0: each copy's changes -> three-way merge into the target, in order (no git);
+                                               # tests after each; stops at the first conflict/failure; rerun = resume; no commit
+python3 -I session-master-kit/master.py helper status [--json] | helper ask [--backend B] [--model M] [--timeout S] [--system TEXT] [--json] PROMPT|- | helper index [--docs] [--code] [--limit N]
+                                               # 10.10.0: optional local helper LLM (Ollama-compatible, "helper_llm", on when a backend is available):
                                                # status + latencies, one chat answer, embedding cache for search reranking (helper_llm.py)
 python3 -I session-master-kit/master.py platform-check   # v9: self-test of the OS helpers (locks, process table, keep-awake); exit 0 = OK
 python3 -I session-master-kit/master.py plugins [--check]   # 9.10.0: loaded/failed/disabled plugins (session-master-kit/plugins/*.py); --check: exit 1 on any problem
 python3 -I <kit checkout>/session-master-kit/master.py install PROJECT [--dry-run] [--prune]   # 10.0.0: install/upgrade into PROJECT/session-master-kit/ (keeps plugins/, briefs/, session-master-config.json); files that left the kit are listed, --prune moves them to .state/
 python3 -I session-master-kit/master.py migrate [--from DIR] [--update-settings] [--dry-run]   # 10.0.0: move an older install (tools/session-master/ or
                                                # a forked folder) here: plugins, briefs, config; thin forwarders at the old paths
-Works on macOS, Linux and Windows (Python 3.8+, stdlib only); all OS differences are in the PLATFORM HELPERS section below.
+Works on macOS, Linux and Windows (Python 3.8+, stdlib only); all OS differences are in platform_compat.py.
 Agents finish by writing `STATUS: DONE` (or `STATUS: FAILED <why>`) as the LAST line of their status file: procs/proc-wait/status-all
 then mark them done ("DONE (status file)") like agent-done.
 
@@ -124,11 +124,9 @@ def _include(name):
 	globals()["__doc__"] = doc
 
 # ======================================================================================================================
-# PLATFORM HELPERS (v9): every difference between macOS, Linux and Windows lives in this section. Python 3 stdlib only.
-#   locks:     lock_ex / lock_try / lock_un          (fcntl.flock | msvcrt.locking)
-#   processes: proc_rows / proc_row / ps / alive / proc_start_time / proc_cwd / is_detached / terminate
-#              (macOS: `ps`; Linux: /proc; Windows: ONE PowerShell Get-CimInstance Win32_Process call, cached ~1 s)
-#   spawn:     detach_kwargs / run_shell / keepawake_argv
+# OS DIFFERENCES: every difference between macOS, Linux and Windows lives in platform_compat.py (Python 3 stdlib only); master_lock.py
+# re-exports its names (lock_ex / lock_try / lock_un, proc_rows / proc_row / ps / alive / proc_start_time / proc_cwd / is_detached /
+# terminate, detach_kwargs / run_shell / keepawake_argv) for the plugin API.
 # ======================================================================================================================
 _include("master_lock")
 _include("master_state")
@@ -191,7 +189,7 @@ def _default_sender():
 def _usage_missing(cmd, a):
 	"""(usage line, what is missing) when the arguments of a subcommand are incomplete or wrong, else None."""
 	if cmd == "claim":
-		return ("claim NAME", "NAME") if len(a) != 1 else None
+		return ("claim NAME", "NAME") if len(a) != 1 or a[0].startswith("-") else None
 	if cmd == "post":
 		u = 'post --from NAME "TEXT"'
 		if a[:1] != ["--from"]:
@@ -206,7 +204,7 @@ def _usage_missing(cmd, a):
 				return (u, w)
 		return (u, "PID must be a number, got " + a[2]) if not _has_int(a[2]) else None
 	if cmd == "agent-add":
-		u = 'agent-add --from NAME AGENT "WHAT IT DOES" --status FILE [--task N[,N]]'
+		u = 'agent-add --from NAME AGENT "WHAT IT DOES" --status FILE [--task N[,N]] [--work-dir DIR | --no-work-dir]'
 		if a[:1] != ["--from"]:
 			return (u, "--from NAME")
 		for i, w in ((1, "NAME"), (2, "AGENT"), (3, "WHAT IT DOES")):
@@ -248,7 +246,7 @@ def _usage_missing(cmd, a):
 		return (cmd + " JOB" + (" [--provider P] [--model M] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2] [--task N[,N]] [--register-only | --write FILE]" if cmd == "brief" else ""), "JOB") \
 			if not a or a[0].startswith("-") else None
 	if cmd == "archive":
-		return ("archive JOB [JOB ...] | archive --orphaned-before DATE", "JOB") if not a else None
+		return ("archive JOB [JOB ...] [--keep-dir] | archive --orphaned-before DATE [--keep-dir]", "JOB") if not a else None
 	return None
 
 
@@ -568,6 +566,11 @@ def main():
 	if notice:
 		print(notice)
 		return
+	wd_opts = {}
+	if cmd == "agent-add":	# work-dir options are taken out before the positional parse
+		wd_opts["no_work_dir"] = "--no-work-dir" in args
+		args[:] = [a for a in args if a != "--no-work-dir"]
+		wd_opts["work_dir"] = _opt(args, "--work-dir")
 	usage_gate(cmd, args[1:])
 	if tooling_main(cmd, args[1:]):
 		return
@@ -612,9 +615,13 @@ def main():
 			rest = rest[2:]
 		proc_add(args[2], int(args[3]), args[4], **opts)
 	elif cmd == "agent-add" and len(args) in (7, 9) and args[1] == "--from" and args[5] == "--status" and (len(args) == 7 or args[7] == "--task"):
+		check_job_name(args[3])
 		tasks = parse_tasks(args[8]) if len(args) == 9 else None	# 10.2.0
 		load_warnings(skip_agent=args[3])
-		agent_add(args[2], args[3], args[4], args[6], tasks=tasks)
+		wdir = make_work_dir(args[3], wd_opts.get("work_dir"), wd_opts.get("no_work_dir"))
+		agent_add(args[2], args[3], args[4], args[6], tasks=tasks, work_dir=wdir)
+		if wdir:
+			print(f"work dir: {wdir}")
 	elif cmd == "agent-done" and len(args) >= 2:
 		opts = {}
 		rest = args[2:]

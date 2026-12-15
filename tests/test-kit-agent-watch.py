@@ -75,11 +75,11 @@ class Fx(unittest.TestCase):
 		put_json(p, data)
 
 	def stalled_agent(self, job, owner="tester"):
-		"""A registered agent with a 10 minute old status file."""
+		"""A registered agent with a 25 minute old status file."""
 		self.run_k("claim", "tester")
 		self.run_k("agent-add", "--from", owner, job, "work", "--status", "docs/agent-status/%s.md" % job)
 		self.age_registry(3600)
-		self.status(job, ["- working"], age=600)
+		self.status(job, ["- working"], age=1500)
 
 
 class TestWatchdogLiveSigns(Fx):
@@ -121,6 +121,7 @@ class TestWatchdogLiveSigns(Fx):
 		rc, out = self.run_k("prompt-hook", stdin=PAYLOAD)
 		self.assertNotIn("WATCHDOG", out)
 
+	@unittest.skipUnless(shutil.which("ps"), "command lines come from `ps`, which this system lacks")
 	def test_command_line_naming_the_job_suppresses_the_nag(self):
 		"""Check: command line naming the job suppresses the nag."""
 		self.stalled_agent("cmdjob")
@@ -139,6 +140,29 @@ class TestWatchdogLiveSigns(Fx):
 		put_json(os.path.join(self.P, "session-master-kit", "session-master-config.json"), {"tooling": {"watchdog_live_minutes": 8}})
 		rc, out = self.run_k("prompt-hook", stdin=PAYLOAD)
 		self.assertIn("WATCHDOG", out)
+
+	def test_default_threshold_is_task_loop_stall_seconds(self):
+		"""A status file quiet for 10 minutes is not announced with the default 1200 s; a lower task_loop.stall_seconds announces it."""
+		self.stalled_agent("slowjob")
+		self.status("slowjob", ["- working"], age=600)
+		self.assertNotIn("WATCHDOG", self.run_k("prompt-hook", stdin=PAYLOAD)[1])
+		put_json(os.path.join(self.P, "session-master-kit", "session-master-config.json"), {"task_loop": {"stall_seconds": 300}})
+		self.assertIn("WATCHDOG", self.run_k("prompt-hook", stdin=PAYLOAD)[1])
+
+	def test_registered_cache_dir_or_transcript_suppresses_the_nag(self):
+		"""A recently changed registry `cache` dir or `transcript` file counts as a live sign."""
+		for key, make in (("cache", os.makedirs), ("transcript", lambda p: put(p, "x\n"))):
+			self.stalled_agent(key + "job")
+			path = os.path.join(self.T, key + "-path")
+			make(path)
+			reg = os.path.join(self.state, "procs.json")
+			with open(reg) as f:
+				data = json.load(f)
+			for e in data:
+				if e.get("agent") == key + "job":
+					e[key] = path
+			put_json(reg, data)
+			self.assertNotIn("WATCHDOG", self.run_k("prompt-hook", stdin=PAYLOAD)[1], key)
 
 	def test_missing_status_file_is_still_announced(self):
 		"""Check: missing status file is still announced."""

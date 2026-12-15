@@ -13,7 +13,7 @@ import importlib.util, json, os, sys
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 _prev_bc = sys.dont_write_bytecode
 sys.dont_write_bytecode = True
-_pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers.py"))
+_pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers", "__init__.py"))
 P = importlib.util.module_from_spec(_pspec)
 _pspec.loader.exec_module(P)
 sys.dont_write_bytecode = _prev_bc
@@ -71,7 +71,7 @@ if str(inp.get("subagent_type")) in EXEMPT:
 if RULES in str(inp.get("prompt") or ""):
 	# model check: coding briefs should run on the mid tier unless the brief records a reason (MODEL: X (reason: ...))
 	model = str(inp.get("model") or "").strip()
-	prov = P.env_provider_hint() or "claude"
+	prov = P.env_provider_hint() or P.DEFAULT_PROVIDER
 	try:
 		tiers = P.model_tiers(CONFIG, {})
 		tier = P.premium_tier(model, prov, tiers) if model and prov in tiers else None
@@ -83,14 +83,14 @@ if RULES in str(inp.get("prompt") or ""):
 			'Blocked: Agent model "%s" is the %s tier. Coding sub-agents use the mid tier (model "%s") unless the brief records a '
 			'justification (`master.py brief JOB --model %s --model-reason TEXT --task N`, MODEL line "(reason: ...)").' % (model, tier, mid, tier))))
 	hints = []
-	if not model and proto == "claude":
+	model_hints = P.protocol_has(proto, "agent_model_hints")	# the host's Agent tool takes a model; replies in the default format
+	if not model and model_hints:
 		hints.append("No Agent `model` set: the sub-agent inherits the master's (top) model. Set model to the brief's MODEL line (mid tier) for coding tasks.")
 	nh = task_name_hint(inp)
-	if nh and proto == "claude":
+	if nh and model_hints:
 		hints.append(nh)
 	if hints:
-		print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow", "additionalContext": " ".join(hints)}}))
-		sys.exit(0)
+		sys.exit(P.emit_pre_tool_context(proto, " ".join(hints)))
 	sys.exit(P.emit_pre_tool_result(proto))
 text = BLOCKED.format(rules=RULES, template=TEMPLATE)
 try:

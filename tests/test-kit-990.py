@@ -2,10 +2,14 @@
 """Session-master kit 9.9.0 tests, any OS (Python 3.8+, stdlib only): q-add option-label warning, q-add --supersedes,
 "context_cap_hook": "off" silences the claim warning, proc-wait re-arm hint after SIGTERM (not on Windows), template/doc texts.
 Usage: python3 test-kit-990.py KIT_FOLDER_OR_ZIP"""
+import atexit
 import json, os, shutil, signal, subprocess, sys, tempfile, time, zipfile
 
 SRC = sys.argv[1]
+if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
+	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kit99-")
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 P = os.path.join(T, "proj")
 os.makedirs(os.path.join(P, ".claude"))
 os.makedirs(os.path.join(P, "docs", "agent-status"))
@@ -74,7 +78,7 @@ json.dump({"context_cap_hook": "off"}, open(os.path.join(P, ".claude", "session-
 rc, out, err = run("claim", "tester")
 ok("CONTEXT CAP hook NOT installed" not in out + err, '"context_cap_hook": "off" silences the claim warning')
 import importlib.util
-_ps = importlib.util.spec_from_file_location("sm_providers", os.path.join(P, "session-master-kit", "providers.py"))
+_ps = importlib.util.spec_from_file_location("sm_providers", os.path.join(P, "session-master-kit", "providers", "__init__.py"))
 _pm = importlib.util.module_from_spec(_ps)
 _ps.loader.exec_module(_pm)
 ex = _pm.json5_load(os.path.join(P, "session-master-config.json"))

@@ -6,10 +6,14 @@ type, blocks, prep cost, rule doc, re-ask reason. Both: ts with UTC offset, kit 
 `- Created:` lines only when present; entries without data byte-identical), t-list, t-history, q-history, ledger-stats, tokens --days,
 master-only refusals, plugin events, session-stats activities/targets/seconds, `report` sections, metrics, trend, --md.
 Usage: python3 test-kit-1020.py KIT_FOLDER"""
+import atexit
 import json, os, re, shutil, subprocess, sys, tempfile, time
 
 SRC = sys.argv[1]
+if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
+	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kit1020-")
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 fails = 0
 VERSION = open(os.path.join(SRC, "VERSION")).read().strip()
 TODAY = time.strftime("%Y-%m-%d")

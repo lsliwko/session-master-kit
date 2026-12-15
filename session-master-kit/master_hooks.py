@@ -18,10 +18,77 @@ def hook():
 	blocked = _hook_builtin_reason(data)
 	if blocked:
 		return P.emit_pre_tool_result(proto, denied_reason=blocked)
-	default_dec = "allow"
-	if proto == "antigravity" and data.get("raw_tool_name") == "run_command" and CONFIG.get("antigravity_shell_default"):
-		default_dec = str(CONFIG["antigravity_shell_default"])
+	try:
+		record_file_write(data)
+	except Exception:
+		pass
+	default_dec = P.shell_default(proto, data, CONFIG) or "allow"
 	return P.emit_pre_tool_result(proto, allow_reason=("plugin " + "; ".join(allow)) if allow else None, default_decision=default_dec)
+
+
+WRITE_LOG_MAX_BYTES = 1000000	# write-log.jsonl is cut to its newest half past this size
+
+
+def _text_lines(text):
+	"""Number of lines in TEXT (0 for anything that is not a non-empty string)."""
+	return len(text.splitlines()) if isinstance(text, str) and text else 0
+
+
+def _patch_counts(patch, path):
+	"""(plus, minus) of the apply_patch section for PATH, else of the whole PATCH when no section matches."""
+	sections, cur = {}, None
+	for line in patch.replace("\r\n", "\n").split("\n"):
+		m = re.match(r"\*\*\* (?:Add|Update|Delete) File: (.+)$", line)
+		if m:
+			cur = sections.setdefault(m.group(1).strip(), [0, 0])
+		elif cur is not None and line[:1] in ("+", "-") and not line.startswith(("+++", "---")):
+			cur[0 if line[0] == "+" else 1] += 1
+	norm = PC.posix_path(path)
+	for name, pm in sections.items():
+		if norm.endswith(PC.posix_path(name)):
+			return pm[0], pm[1]
+	return (sum(v[0] for v in sections.values()), sum(v[1] for v in sections.values()))
+
+
+def record_file_write(data):
+	"""11.0.0: append {ts, file, plus, minus} to STATE/write-log.jsonl for an Edit/Write/MultiEdit/apply_patch call (line counts from
+	the tool input); `t-done --auto-size` sums these records. The file is cut to its newest half past WRITE_LOG_MAX_BYTES."""
+	if data.get("tool_name") not in ("Edit", "Write", "MultiEdit", "apply_patch"):
+		return
+	inp = data.get("tool_input") or {}
+	path = inp.get("file_path") or inp.get("path") or ""
+	if not isinstance(path, str) or not path:	# patch only (codex payloads normalize to Edit with an empty path): the first file header names the path
+		patch = inp.get("command") or inp.get("input") or inp.get("patch")
+		m = re.search(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", patch if isinstance(patch, str) else "", re.M)
+		path = m.group(1).strip() if m else ""
+	if not isinstance(path, str) or not path:
+		return
+	if isinstance(inp.get("edits"), list):	# MultiEdit
+		plus = sum(_text_lines(e.get("new_string")) for e in inp["edits"] if isinstance(e, dict))
+		minus = sum(_text_lines(e.get("old_string")) for e in inp["edits"] if isinstance(e, dict))
+	elif isinstance(inp.get("content"), str):	# Write: the old file length is the removed side when known
+		plus, minus = _text_lines(inp["content"]), 0
+		try:
+			with open(path, encoding="utf-8", errors="replace") as f:
+				minus = _text_lines(f.read())
+		except OSError:
+			pass
+	elif "new_string" in inp or "old_string" in inp:
+		plus, minus = _text_lines(inp.get("new_string")), _text_lines(inp.get("old_string"))
+	else:	# apply_patch: the patch text
+		patch = inp.get("command") or inp.get("input") or inp.get("patch")
+		plus, minus = _patch_counts(patch, path) if isinstance(patch, str) else (0, 0)
+	log = os.path.join(STATE, "write-log.jsonl")
+	os.makedirs(STATE, exist_ok=True)
+	with open(log, "a", encoding="utf-8") as f:
+		f.write(json.dumps({"ts": round(time.time(), 1), "file": path, "plus": plus, "minus": minus}) + "\n")
+	if os.path.getsize(log) > WRITE_LOG_MAX_BYTES:
+		with open(log, encoding="utf-8", errors="replace") as f:
+			lines = f.readlines()
+		tmp = log + ".tmp%d" % os.getpid()
+		with open(tmp, "w", encoding="utf-8") as f:
+			f.writelines(lines[len(lines) // 2:])
+		PC.replace_atomic(tmp, log)
 
 
 def _hook_builtin_reason(data):
@@ -42,7 +109,7 @@ def _hook_builtin_reason(data):
 				diff_pid = bool(fl.get("pid") and me_fl and fl["pid"] != me_fl)
 				if diff_sid or diff_pid:
 					return f"BLOCKED (file lock): {rp} is claimed by {fl.get('owner')} (pid {fl.get('pid')}). Coordinate via master.py post or unlock-files."
-		if any(path.replace("\\", "/").endswith(p) for p in PROTECTED_FILES):	# Windows paths use backslashes
+		if any(PC.posix_path(path).endswith(p) for p in PROTECTED_FILES):	# Windows paths use backslashes
 			reason = f"{path} is written only by the master session"
 	elif tool == "Bash":
 		cmd = inp.get("command", "")
@@ -125,7 +192,7 @@ def agent_hook():
 		return
 	status = m.group(1)
 	if os.path.isabs(status) and _under(status, REPO):
-		status = rel_repo_path(status).replace("\\", "/")
+		status = PC.posix_path(rel_repo_path(status))
 	resp = data.get("tool_response")
 	if isinstance(resp, dict) and str(resp.get("status", "")).lower() in ("completed", "complete", "done"):
 		P.emit_post_tool_noop(proto)

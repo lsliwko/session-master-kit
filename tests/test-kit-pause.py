@@ -2,6 +2,7 @@
 """PAUSED task state tests (any OS, Python 3.8+, stdlib only): t-pause / t-resume (single and by project label), the tasks view, t-list
 ordering and --paused, t-status / t-done on a paused task, t-history, old ledgers without pause events, task loop and t-progress --next
 skipping paused tasks, dashboard card rendering. Usage: python3 test-kit-pause.py KIT_PROJECT_ROOT"""
+import atexit
 import importlib.util
 import json
 import os
@@ -11,7 +12,10 @@ import sys
 import tempfile
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
+	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kitpause-")
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 fails = 0
 EMPTY_T = "# Open tasks\n\n## Open\n\n## Done\n\n"
 
@@ -125,15 +129,17 @@ titles = {1: {"title": "a", "open": True, "ledger_status": "PAUSED: later (2026-
 loop = tp._loop_tasks(titles, [], 0)
 ok(loop["pending"] == [2], "task loop pending list skips the paused task: %s" % loop)
 
-# dashboard card
+# dashboard task view (/api/v2): paused state shows its colour and label, an idle task not
 sys.path.insert(0, os.path.join(SRC, "session-master-kit"))
+import types  # noqa: E402
 import dashboard_render as dr  # noqa: E402
-import html as _html  # noqa: E402
-card = lambda **kw: dr._render_task_cards([dict({"id": 7, "title": "t", "state": "paused", "importance": "medium", "project": "X"}, **kw)], [], _html.escape, closable=True)
-paused = card()
-ok("pill-paused" in paused and "data-state='paused'" in paused and "data-resume-task='7'" in paused and "data-pause-task" not in paused, "paused card: badge, data-state, Resume button")
-active = card(state="idle")
-ok("data-pause-task='7'" in active and "data-resume-task" not in active and "pill-paused" not in active, "active card: Pause button")
+import dashboard_api_v2 as api  # noqa: E402
+api.D = types.SimpleNamespace(_view=dr)
+view = lambda **kw: api._task_view(dict({"id": 7, "title": "t", "state": "paused", "importance": "medium", "project": "X"}, **kw))
+paused = view()
+ok(paused["progress"]["color"] == "warning" and "Paused" in paused["parts"], "paused task view: warning colour, Paused label")
+active = view(state="idle")
+ok(active["progress"]["color"] == "secondary" and "Paused" not in active["parts"] and "Not started" in active["parts"], "idle task view: no Paused label")
 
 shutil.rmtree(T, ignore_errors=True)
 print("ALL PASS" if not fails else "%d FAILED" % fails)

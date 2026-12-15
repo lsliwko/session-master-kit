@@ -3,19 +3,21 @@
 (missing, corrupt, wrong type, unreadable, backup once), `status_final` / `status_last` / `_looks_finished` / `_ends_with_report`
 (edge lines), `unregistered_status_files`, `sync_status_done` and `forward_done_reports` (once per agent, idempotent, no duplicate
 forward, owner = master skipped, old files skipped, failed post retried). Usage: python3 -I test-kit-master-state-units.py [KIT_ROOT]"""
+import atexit
 import importlib.util, io, json, os, shutil, subprocess, sys, tempfile, time, unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[1]
 TMP = tempfile.mkdtemp(prefix="kitmsu-")
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed run
 PROJ = os.path.join(TMP, "proj")
 STATE = os.path.join(TMP, "state")
 os.makedirs(os.path.join(PROJ, ".claude"))
 shutil.copytree(ROOT / "session-master-kit", os.path.join(PROJ, "session-master-kit"), ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
 for k in [k for k in os.environ if k.startswith(("MASTER_", "SESSION_MASTER", "CLAUDE_"))]:
 	del os.environ[k]
-HOLDER = subprocess.Popen(["sleep", "600"])	# the "session" process: a claim needs a live pid other than the test process itself
+HOLDER = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])	# the "session" process: a claim needs a live pid other than the test process itself
 os.environ.update(CLAUDE_PROJECT_DIR=PROJ, CLAUDE_MASTER_DIR=STATE, CLAUDE_SESSION_PID=str(HOLDER.pid), MASTER_NO_CAFFEINE="1",
                   MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1", MASTER_LEDGER_FILE=os.path.join(PROJ, "ledger.jsonl"),
                   MASTER_QUESTIONS_FILE=os.path.join(PROJ, "q.md"), MASTER_TASKS_FILE=os.path.join(PROJ, "t.md"), MASTER_NO_INBOX_HINT="1")

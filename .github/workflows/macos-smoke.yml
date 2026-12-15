@@ -1,0 +1,23 @@
+name: macos-smoke
+
+# Optional macOS startup check, kept out of the `tests` workflow: hosted macOS runners are often not assigned in time, and a
+# cancelled job marks its whole run as failed even with continue-on-error.
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macos-latest / CLI smoke (optional)
+    runs-on: macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify CLI startup and version
+        run: test "$(python3 -I session-master-kit/master.py version)" = "$(cat VERSION)"

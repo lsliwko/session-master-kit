@@ -19,7 +19,7 @@ jobs:
         include:
           - { os: ubuntu-latest, python: "3.12" }
           - { os: ubuntu-22.04, python: "3.8" }   # oldest supported Python
-          # macOS runs in the optional `macos` job below (see the reason there), not in this required matrix.
+          # macOS runs in the optional macos-smoke.yml workflow (see the reason there), not in this required matrix.
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -31,20 +31,6 @@ jobs:
         run: "! grep -rnE '^(import|from) (fcntl|msvcrt)' session-master-kit examples"
       - name: Kit tests (usage, registry, hooks, platform helpers, Windows mock, features, gaps)
         run: bash tests/test-kit.sh
-
-  macos:
-    # Hosted Macs are unreliable. Keep only a bounded startup smoke check here.
-    name: macos-latest / CLI smoke (optional)
-    runs-on: macos-latest
-    timeout-minutes: 5
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Verify CLI startup and version
-        run: test "$(python3 -I session-master-kit/master.py version)" = "$(cat VERSION)"
 
   windows:
     name: windows-latest / Python 3.12 (real Windows code paths)
@@ -65,8 +51,7 @@ jobs:
         run: python tests/test-kit-1081.py . -v
       - name: Windows config and root scripts
         run: python -I tests/test-kit-config-scripts.py . -v
-      - name: Windows master-state units and MCP transport (informational until verified on Windows)
-        continue-on-error: true
+      - name: Windows master-state units and MCP transport
         run: |
           python -I tests/test-kit-master-state-units.py .
           python -I tests/test-kit-mcp-protocol.py .
@@ -91,7 +76,7 @@ jobs:
     # After all tests pass on a push to main: if tag v<VERSION> does not exist yet, create it and a GitHub
     # release with the kit zip attached and the matching CHANGELOG.md section as release notes.
     name: Tag + release v<VERSION>
-    needs: [unix, windows]   # not `macos`: it is optional (see the macos job)
+    needs: [unix, windows]   # macOS is optional and lives in macos-smoke.yml
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     # One release job at a time: two quick pushes otherwise both see "no tag" and the second create fails.
     concurrency:

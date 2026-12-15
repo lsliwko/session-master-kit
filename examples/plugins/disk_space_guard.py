@@ -1,9 +1,12 @@
-"""Monitor available disk space; block writes/commands if < 5 GB free and suggest cache cleanup."""
+"""Monitor available disk space; block writes/commands if < 5 GB free and suggest cache cleanup.
+
+POSIX example (macOS/Linux): the default cleanup paths, the hint text and the command allowlist name POSIX tools; adapt them through
+plugins.disk_space_guard.cleanup_paths on other systems."""
 
 import os
 import re
 import shutil
-import subprocess
+import sys
 
 version = "1.0.0"
 
@@ -24,9 +27,22 @@ _DEFAULT_CLEANUP_PATHS = [
 	["Maven local repo", "~/.m2/repository"],
 	["Gradle caches", "~/.gradle/caches"],
 	["npm cache", "~/.npm"],
-	["Homebrew cache", "~/Library/Caches/Homebrew"],
-	["Docker Desktop raw data", "~/Library/Containers/com.docker.docker/Data"],
 ]
+
+
+def _pc():
+	"""The shared platform_compat module (loaded by master.py; loaded from the kit folder when run on its own)."""
+	mod = sys.modules.get("smk_platform_compat")
+	if mod is None:
+		import importlib.util
+		up = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))	# the kit folder, or examples/ in a kit checkout
+		path = next(p for p in (os.path.join(up, "platform_compat.py"),
+		                        os.path.join(os.path.dirname(up), "session-master-kit", "platform_compat.py")) if os.path.isfile(p))
+		spec = importlib.util.spec_from_file_location("smk_platform_compat", path)
+		mod = importlib.util.module_from_spec(spec)
+		sys.modules["smk_platform_compat"] = mod
+		spec.loader.exec_module(mod)
+	return mod
 
 
 def _is_cleanup_command(cmd):
@@ -52,16 +68,31 @@ def _cleanup_hints():
 	)
 
 
-def _dir_size_human(path):
-	"""Return the size of the folder PATH in a human readable unit."""
+def _dir_size_human(path, max_entries=200000):
+	"""Return the size of the folder PATH in a human readable unit (bounded walk; None when missing)."""
 	if not os.path.exists(path):
 		return None
+	total = 0
+	seen = 0
 	try:
-		p = subprocess.run(["du", "-sh", path], capture_output=True, text=True, timeout=2)
-		if p.returncode == 0 and p.stdout.strip():
-			return p.stdout.strip().split()[0]
+		for dirpath, _dirs, files in os.walk(path):
+			for name in files:
+				seen += 1
+				if seen > max_entries:
+					break
+				try:
+					total += os.lstat(os.path.join(dirpath, name)).st_size
+				except OSError:
+					pass
+			if seen > max_entries:
+				break
 	except Exception:
-		pass
+		return None
+	size = float(total)
+	for unit in ("B", "K", "M", "G"):
+		if size < 1024 or unit == "G":
+			return ("%.0f%s" % (size, unit)) if unit == "B" else ("%.1f%s" % (size, unit))
+		size /= 1024
 	return None
 
 
@@ -75,7 +106,7 @@ def register(api):
 	min_gb = float(os.environ.get("DISK_GUARD_MIN_FREE_GB") or (cfg or {}).get("min_free_gb", DEFAULT_MIN_FREE_GB))
 	root = getattr(api, "project_dir", None) or os.getcwd()	# 10.8.1: PluginAPI.project_dir (there is no project_root)
 	# config "cleanup_paths": [[label, path], ...]; relative paths are under the project
-	paths = (cfg or {}).get("cleanup_paths") if isinstance((cfg or {}).get("cleanup_paths"), list) else _DEFAULT_CLEANUP_PATHS
+	paths = (cfg or {}).get("cleanup_paths") if isinstance((cfg or {}).get("cleanup_paths"), list) else _DEFAULT_CLEANUP_PATHS + _pc().app_cache_folders()
 
 	def status_line():
 		"""Return the free disk space line for the status output."""
@@ -103,13 +134,13 @@ def register(api):
 		)
 
 	def disk_check_cmd(args):
-		"""Print free space and its state; with `--details` (or `-v`, or when space is low) also cache sizes and Docker usage."""
+		"""Print free space and its state; with `--details` (or `-v`, or when space is low) also cache sizes."""
 		free_gb, total_gb = _free_gib(root)
 		state = "CRITICAL (< stop limit)" if free_gb < min_gb else ("WARN" if free_gb < WARN_FREE_GB else "OK")
 		print(f"Disk space [{state}]: {free_gb:.2f} GiB free / {total_gb:.1f} GiB total (stop threshold: {min_gb:.1f} GiB)")
 		want_details = ("--details" in (args or [])) or ("-v" in (args or [])) or (free_gb < WARN_FREE_GB)
 		if not want_details:
-			print("(fast mode; pass `--details` for per-directory `du` and `docker system df` breakdown)")
+			print("(fast mode; pass `--details` for per-directory size breakdown)")
 			return
 		from concurrent.futures import ThreadPoolExecutor
 		candidates = []
@@ -123,14 +154,6 @@ def register(api):
 		for (label, path), sz in zip(candidates, sizes):
 			if sz:
 				print(f"  {sz:>8s}  {label:28s} {path}")
-		try:
-			p = subprocess.run(["docker", "system", "df"], capture_output=True, text=True, timeout=3)
-			if p.returncode == 0 and p.stdout.strip():
-				print("\nDocker disk usage (`docker system df`):")
-				for line in p.stdout.strip().splitlines():
-					print("  " + line)
-		except Exception:
-			pass
 		print("\n" + _cleanup_hints())
 
 	def pitfall(_job, _model, _board):

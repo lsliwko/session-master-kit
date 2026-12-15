@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Update a project's kit from this checkout: git pull --ff-only, then master.py install PROJECT (project configuration kept).
+# Update a project's kit from the newest GitHub archive (no git; --no-pull: from this checkout), then master.py install PROJECT (project configuration kept).
 # Usage: update.sh [--dir PROJECT] [--no-pull] [--dry-run]
 #   PROJECT = folder the kit is installed in (default: $SESSION_MASTER_PROJECT_DIR, else the current directory).
 # Run it from this kit checkout; implementation: session-master-kit/kit_cli.py.

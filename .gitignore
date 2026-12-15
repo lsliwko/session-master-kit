@@ -7,3 +7,4 @@ bench/.cache/
 bench/results/
 # per-project dashboard pid/log files
 session-master-kit/.state/
+docs/*.lock

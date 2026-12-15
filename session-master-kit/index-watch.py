@@ -24,17 +24,37 @@ import subprocess
 import sys
 import time
 
+
+def _load_platform_compat():
+	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
+	mod = sys.modules.get("smk_platform_compat")
+	if mod is None:
+		import importlib.util as _ilu
+		prev = sys.dont_write_bytecode
+		sys.dont_write_bytecode = True
+		try:
+			spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
+			mod = _ilu.module_from_spec(spec)
+			sys.modules["smk_platform_compat"] = mod
+			spec.loader.exec_module(mod)
+		finally:
+			sys.dont_write_bytecode = prev
+	return mod
+
+
+PC = _load_platform_compat()
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = ("code-search.py", "doc-search.py")
 DEFAULT_EVERY = 10
 
 
 def _providers():
-    """Load providers.py next to this script (no bytecode written)."""
+    """Load providers/__init__.py next to this script (no bytecode written)."""
     prev = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
     try:
-        spec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(HERE, "providers.py"))
+        spec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(HERE, "providers", "__init__.py"))
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         return mod
@@ -79,20 +99,15 @@ def write_state(rec):
     tmp = STATE + ".tmp%d" % os.getpid()
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(rec, f)
-    os.replace(tmp, STATE)
+    PC.replace_atomic(tmp, STATE)
 
 
 def alive(pid):
     """True when process PID exists and is an index-watch.py process."""
-    try:
-        os.kill(int(pid), 0)
-    except Exception:
+    if not PC.pid_alive(pid):
         return False
-    try:
-        cmd = subprocess.run(["ps", "-o", "command=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5).stdout
-    except Exception:
-        return True
-    return "index-watch.py" in cmd
+    cmd = PC.command_line_of(pid)
+    return True if cmd is None else "index-watch.py" in cmd
 
 
 def running():
@@ -122,7 +137,7 @@ def one_round():
     for s in SCRIPTS:
         try:
             r = subprocess.run([sys.executable, "-I", os.path.join(HERE, s), "index"], cwd=ROOT, env=env,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=600)
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600, **PC.text_kwargs())
             if r.returncode:
                 errs.append("%s exit %d: %s" % (s, r.returncode, (r.stderr or "").strip()[-300:]))
         except Exception as e:
@@ -132,10 +147,7 @@ def one_round():
 
 def cmd_run(a):
     """The loop: one round every A.every seconds until the state file names another pid (or none)."""
-    try:
-        os.nice(19)
-    except Exception:
-        pass
+    PC.lower_priority()
     rec = {"pid": os.getpid(), "every": a.every, "started": time.time(), "last_round": None, "last_ms": None, "last_error": ""}
     write_state(rec)
     stop = []
@@ -169,7 +181,7 @@ def cmd_start(a):
         return
     p = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "run", "--every", str(a.every)], cwd=ROOT,
                          env=dict(os.environ, SESSION_MASTER_PROJECT_DIR=ROOT),
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **PC.detach_kwargs())
     print("index-watch: started pid %d (every %d s)" % (p.pid, a.every))
 
 
@@ -181,10 +193,7 @@ def cmd_stop(a):
     if os.path.exists(STATE):
         write_state(rec)
     if pid and alive(pid):
-        try:
-            os.kill(int(pid), signal.SIGTERM)
-        except Exception:
-            pass
+        PC.stop_process(pid)
         print("index-watch: stopped pid %s" % pid)
     else:
         print("index-watch: not running")

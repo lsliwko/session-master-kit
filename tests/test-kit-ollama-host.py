@@ -4,6 +4,7 @@ import http.server
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -74,6 +75,19 @@ class OllamaHostTest(unittest.TestCase):
 		self.write_config('{ // remote box\n ollama_host: "http://gpu-box.local", }')
 		self.assertEqual(P.ollama_base_url(), "http://gpu-box.local:11434")
 
+	def test_config_without_project_variable(self):
+		"""Without a project variable the configuration of the project above the installed kit folder is used (ollama_host, ipv4_only)."""
+		shutil.rmtree(os.path.join(self.tmp, "session-master-kit"))
+		shutil.copytree(os.path.join(ROOT, "session-master-kit"), os.path.join(self.tmp, "session-master-kit"),
+			ignore=shutil.ignore_patterns("__pycache__", ".state", "session-master*.json"))
+		self.write_config('{ollama_host: "http://gpu-box.local", helper_llm: {ipv4_only: true}}')
+		env = {k: v for k, v in os.environ.items() if k not in ENV_KEYS}
+		code = ("import sys; sys.path.insert(0, sys.argv[1]); import providers as P; "
+			"print(P.ollama_base_url(), P.get_provider('ollama')._ipv4_only())")
+		r = subprocess.run([sys.executable, "-c", code, os.path.join(self.tmp, "session-master-kit")], cwd=self.tmp, env=env,
+			capture_output=True, text=True, timeout=60)
+		self.assertEqual(r.stdout.strip(), "http://gpu-box.local:11434 True", r.stderr)
+
 	def test_precedence(self):
 		"""SESSION_MASTER_OLLAMA_HOST beats the configuration, which beats OLLAMA_HOST (often a bind address)."""
 		self.write_config('{ollama_host: "http://cfg-host:1"}')
@@ -128,6 +142,35 @@ class OllamaHostTest(unittest.TestCase):
 		os.environ["SESSION_MASTER_OLLAMA_HOST"] = "http://unreachable.invalid:11434"
 		self.assertEqual(P.probe_ollama_models(), ("unavailable", []))
 		self.assertEqual(P._OLLAMA_PROBE_CACHE["http://unreachable.invalid:11434/api/tags"][1], "unavailable")
+
+	def test_expired_remote_answer_does_not_wait(self):
+		"""An expired answer is returned at once; one background thread asks the server again and updates the cache."""
+		url = "http://gpu-box.example:11434/api/tags"
+		os.environ["SESSION_MASTER_OLLAMA_HOST"] = "http://gpu-box.example:11434"
+		release, calls = threading.Event(), []
+
+		def slow_answer(url, timeout):
+			"""Answer only after RELEASE is set."""
+			calls.append(url)
+			release.wait(10)
+			return "available", ["new:1b"]
+
+		real = P._probe_ollama_url
+		P._probe_ollama_url = slow_answer
+		try:
+			P._OLLAMA_PROBE_CACHE[url] = (0, "unavailable", [])
+			self.assertEqual(P.probe_ollama_models(), ("unavailable", []))
+			self.assertEqual(P.probe_ollama_models(), ("unavailable", []))
+			release.set()
+			for _ in range(500):
+				if P._OLLAMA_PROBE_CACHE[url][0]:
+					break
+				threading.Event().wait(0.01)
+			self.assertEqual(P.probe_ollama_models(), ("available", ["new:1b"]))
+			self.assertEqual(len(calls), 1)
+		finally:
+			release.set()
+			P._probe_ollama_url = real
 
 	def test_unreachable_local(self):
 		"""A closed local port is reported as unavailable."""

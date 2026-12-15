@@ -3,11 +3,13 @@
 fence token with the wall clock stepped back 1 h or forward 1 day, and with writer and reader in different time zones. A live holder is
 never reclaimed, a dead holder's lease is reclaimed whatever the clock says, the fence token only grows. Runs in temp folders.
 Usage: python3 -I test-kit-clock-skew.py [KIT_ROOT]"""
+import atexit
 import glob, importlib.util, json, os, shutil, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[1]
 TMP = tempfile.mkdtemp(prefix="kitskew-")
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed run
 PROJ = os.path.join(TMP, "proj")
 STATE = os.path.join(TMP, "state")
 os.makedirs(os.path.join(PROJ, ".claude"))
@@ -123,7 +125,7 @@ class Skew(unittest.TestCase):
 
 	def test_etime_seconds_formats(self):
 		"""etime_seconds parses ps elapsed times mm:ss, hh:mm:ss and dd-hh:mm:ss, with padding."""
-		spec = importlib.util.spec_from_file_location("kit_lock", os.path.join(PROJ, "session-master-kit", "master_lock.py"))
+		spec = importlib.util.spec_from_file_location("kit_lock", os.path.join(PROJ, "session-master-kit", "platform_compat.py"))
 		src = Path(spec.origin).read_text(encoding="utf-8")
 		start = src.index("def etime_seconds")
 		ns = {}

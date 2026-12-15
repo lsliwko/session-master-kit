@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Dashboard data correctness, Questions panel: a fixture with two open questions of two projects and one answered question is read
-through `dashboard.py --json` and `--once`; counts, ids, projects, detail fields, task links, the cards of the page and the
+through `dashboard.py --json` and `/api/v2`; counts, ids, projects, detail fields, task links, the API cards and the
 `q-list` agreement are asserted with exact values, then answering and closing are followed through the dashboard.
 Usage: python3 test-kit-dash-data-questions.py KIT_PROJECT_ROOT"""
 import os
@@ -61,32 +61,18 @@ def test_q_list_matches():
 	assert sorted(int(m) for m in re.findall(r"^Q(\d+) ", out, flags=re.M)) == [1, 2], out[:300]
 
 
-def test_page_cards():
-	"""One card per open question with data-project, the title, the OPEN pill, the project label and the default in the meta line."""
-	html = F.page()
-	cards = re.findall(r"data-kind='question' data-project='([^']*)' data-id='(\d+)'", html)
-	assert sorted((int(i), p) for p, i in cards) == [(1, "fixproj"), (2, "otherproj")], cards
-	assert "<b>Q1</b> · Ship it" in html and "<b>Q2</b> · Other project question" in html
-	assert html.count("pill pill-idle'>OPEN") == 2, html.count("pill pill-idle'>OPEN")
-	assert "Default: (a) yes" in html and "Default: (b) no" in html
-	assert "<b>Q3</b>" not in html
+def test_api_cards():
+	"""/api/v2/panels/questions lists one entry per open question with its project, title, open status and default; Q3 is not listed."""
+	rows = F.api("/panels/questions")["open"]
+	assert sorted((r["id"], r["project"]) for r in rows) == [(1, "fixproj"), (2, "otherproj")], rows
+	assert [r["title"] for r in rows] == ["Ship it", "Other project question"], rows
+	assert [r["status"] for r in rows] == ["open", "open"] and [r["default"] for r in rows] == ["(a) yes", "(b) no"], rows
 
 
-def test_page_task_chips():
-	"""Q2 shows the chips T2 and T3 and no other question has chips."""
-	html = F.page()
-	card = html[html.index("data-kind='question' data-project='otherproj'"):]
-	card = card[:card.index("</div></div>") + 12]
-	assert re.findall(r"task-chip' role='button' tabindex='0' data-kind='task' data-id='(\d+)'", card) == ["2", "3"], card[-400:]
-	first = html[html.index("data-kind='question' data-project='fixproj'"):]
-	first = first[:first.index("data-kind='question' data-project='otherproj'")]
-	assert "task-chip" not in first
-
-
-def test_page_project_filter_has_question_projects():
-	"""The project filter lists the projects of questions too."""
-	html = F.page()
-	assert '<option value="p:otherproj">otherproj</option>' in html and '<option value="p:fixproj">fixproj</option>' in html
+def test_api_task_chips():
+	"""Q2 carries the task links 2 and 3 in the API and no other question has any."""
+	by_id = {r["id"]: r for r in F.api("/panels/questions")["open"]}
+	assert by_id[2]["tasks"] == [2, 3] and by_id[1]["tasks"] == [], by_id
 
 
 def test_zz_answer_and_close_follow_through():
@@ -95,8 +81,7 @@ def test_zz_answer_and_close_follow_through():
 	F.cli("q-answer", 2, "b", check=True)
 	s = F.fresh_snapshot()
 	assert s["questions_detail"] == [] and s["open_questions"] == []
-	html = F.fresh_page()
-	assert "No open questions" in html and "data-kind='question'" not in html
+	assert F.api("/panels/questions", fresh=True)["open"] == []
 	assert not re.findall(r"^Q\d+ ", F.cli("q-list")[1], flags=re.M)
 
 

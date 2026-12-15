@@ -2,13 +2,11 @@
 
 Install: copy this file to session-master-kit/plugins/keep_awake.py. Optional config in session-master-kit/session-master-config.json:
   "plugins": {"keep_awake": {"minutes": 60, "on_events": ["agent_add", "proc_add"]}}
-macOS: `caffeinate -dimsu -t SECONDS`; Linux: `systemd-inhibit --what=idle:sleep sleep SECONDS`; Windows: a Python child that calls
-SetThreadExecutionState. Systems without such a tool: the command reports "unsupported" and does nothing.
+macOS and Windows: a Python child that holds the OS no-idle-sleep request (see platform_compat.py). Other systems: the command reports "unsupported" and does nothing. No external program is started.
 State: <state dir>/plugins/keep_awake/keep-awake.json ({"pid", "until"}). Events in "on_events" (default agent_add, proc_add) extend it.
 """
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -17,39 +15,32 @@ import time
 version = "1.0.0"
 requires = ">=9.10"
 
-_WIN = ("import ctypes,time;ctypes.windll.kernel32.SetThreadExecutionState(0x80000000|0x1|0x2);time.sleep(%d)")
+def _pc():
+	"""The shared platform_compat module (loaded by master.py; loaded from the kit folder when run on its own)."""
+	mod = sys.modules.get("smk_platform_compat")
+	if mod is None:
+		import importlib.util
+		kit = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+		spec = importlib.util.spec_from_file_location("smk_platform_compat", os.path.join(kit, "platform_compat.py"))
+		mod = importlib.util.module_from_spec(spec)
+		sys.modules["smk_platform_compat"] = mod
+		spec.loader.exec_module(mod)
+	return mod
 
 
 def _argv(seconds):
-	"""Return the platform command that keeps the machine awake for SECONDS."""
-	if sys.platform == "darwin" and shutil.which("caffeinate"):
-		return ["caffeinate", "-dimsu", "-t", str(seconds)]
-	if sys.platform.startswith("linux") and shutil.which("systemd-inhibit"):
-		return ["systemd-inhibit", "--what=idle:sleep", "--why=session-master keep-awake", "sleep", str(seconds)]
-	if sys.platform == "win32":
-		return [sys.executable, "-c", _WIN % seconds]
-	return None
+	"""Return the platform command (a Python child) that keeps the machine awake for SECONDS."""
+	return _pc().keepawake_python_argv(seconds)
 
 
 def _alive(pid):
 	"""Return True when process PID is running."""
-	if not pid:
-		return False
-	if sys.platform == "win32":
-		r = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid, "/NH"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-		return str(pid) in r.stdout.decode("utf-8", "replace")
-	try:
-		os.kill(pid, 0)
-		return True
-	except OSError:
-		return False
+	return _pc().pid_running(pid)
 
 
 def _detach():
 	"""Return the Popen options that detach the child process."""
-	if sys.platform == "win32":
-		return {"creationflags": 0x00000008 | 0x00000200}	# DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-	return {"start_new_session": True}
+	return _pc().detach_kwargs_visible()
 
 
 def register(api):
@@ -75,13 +66,7 @@ def register(api):
 		"""Stop the running keep-awake process."""
 		st = read()
 		if _alive(st.get("pid")):
-			try:
-				if sys.platform == "win32":
-					subprocess.run(["taskkill", "/PID", str(st["pid"]), "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-				else:
-					os.kill(st["pid"], signal.SIGTERM)
-			except OSError:
-				pass
+			_pc().stop_process(st["pid"])	# on Windows this terminates the process
 		write({})
 
 	def start(minutes):

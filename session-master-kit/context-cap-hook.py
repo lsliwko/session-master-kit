@@ -25,7 +25,7 @@ import importlib.util, json, os, sys
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 _prev_bc = sys.dont_write_bytecode
 sys.dont_write_bytecode = True
-_pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers.py"))
+_pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers", "__init__.py"))
 P = importlib.util.module_from_spec(_pspec)
 _pspec.loader.exec_module(P)
 sys.dont_write_bytecode = _prev_bc
@@ -53,21 +53,16 @@ def is_agent_transcript(data):
 	tp = os.path.expanduser(data.get("transcript_path") or "")
 	if not tp or not os.path.exists(tp):
 		return None, None
-	parts = tp.replace("\\", "/").split("/")
-	if "subagents" in parts[:-1]:
+	if P.is_agent_transcript(tp):
 		return tp, os.path.basename(tp)
 	aid = data.get("agent_id")
 	if aid:
-		aid = str(aid)
-		name = aid if aid.startswith("agent-") else "agent-" + aid
-		cand = os.path.join(os.path.dirname(tp), data.get("session_id") or os.path.splitext(os.path.basename(tp))[0], "subagents", name + ".jsonl")
-		if os.path.exists(cand):
-			return cand, name + ".jsonl"
-		return None, None
+		cand = P.agent_transcript_path(tp, data.get("session_id"), str(aid))
+		return (cand, os.path.basename(cand)) if cand else (None, None)
 	try:
 		with open(tp, encoding="utf-8", errors="replace") as f:
 			first = json.loads(f.readline())
-		if first.get("isSidechain") is True:
+		if P.is_agent_transcript(tp, first):
 			return tp, os.path.basename(tp)
 	except Exception:
 		pass
@@ -82,7 +77,7 @@ def last_context(path, nbytes=262144):
 def cap_for(path=None):
 	"""Return (cap tokens, strong factor) for the transcript PATH: the environment, then provider-specific limits of the configuration."""
 	lim = P.resolve_provider_limits(CFG, path=path, defaults={"tokens": CAP, "strong_factor": FACTOR})
-	prov = P.provider_of_transcript(path) if path else (P.env_provider_hint() or "claude")
+	prov = P.provider_of_transcript(path) if path else (P.env_provider_hint() or P.DEFAULT_PROVIDER)
 	limits = P.context_limits(prov, _cfg, P.saved_settings(STATE, _cfg))
 	cap = P.safe_int(os.environ.get("CONTEXT_CAP_TOKENS") or limits["agent_context"], CAP)
 	factor = P.safe_float(lim.get("strong_factor"), FACTOR)
@@ -100,7 +95,7 @@ def check(path):
 		print("cannot read %s: %s" % (path, ex))
 		return 2
 	cap, factor = cap_for(path)
-	agent = "subagents" in os.path.abspath(path).replace("\\", "/").split("/")[:-1] or first.get("isSidechain") is True
+	agent = P.is_agent_transcript(os.path.abspath(path), first)
 	level = 0 if ctx < cap else (2 if ctx >= cap * factor else 1)
 	fire = agent and level > 0
 	print("%s: %s transcript, last context %dk tokens, cap %dk -> %s" % (os.path.basename(path), "sub-agent" if agent else "main-session",
@@ -158,8 +153,8 @@ def main():
 	else:
 		msg = ("CONTEXT CAP EXCEEDED (%dk tokens, %.1fx the cap of %dk): STOP NOW. Do not start another step. Write the status file "
 		       "(done / left / next command), the last line `STATUS: PARTIAL <what is left>`, and report in the brief's format." % (k, ctx / cap, cap // 1000))
-	if proto == "antigravity":
-		print("{}")
+	if P.protocol_has(proto, "queued_nudges"):	# a host that cannot inject text after a tool call: a no-op reply
+		P.emit_post_tool_noop(proto)
 	else:
 		P.emit_context_injection(proto, data.get("hook_event_name") or "PostToolUse", msg)
 		P.record_guard_event(STATE, "context", data, over_cap=ctx - cap)

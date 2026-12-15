@@ -25,7 +25,7 @@ def load(name, path):
 
 
 installer = load("session_master_installer", os.path.join(KIT, "installer.py"))
-providers = load("session_master_providers", os.path.join(KIT, "providers.py"))
+providers = load("session_master_providers", os.path.join(KIT, "providers", "__init__.py"))
 master = load("session_master_under_test", os.path.join(KIT, "master.py"))
 
 
@@ -57,7 +57,7 @@ class TestProviderHandoverSkills(unittest.TestCase):
 				for v in value: collect(v)
 		collect(hooks)
 		self.assertGreaterEqual(len(commands), 4)
-		self.assertTrue(all("${CODEX_PROJECT_DIR:-$(git rev-parse --show-toplevel)}" in c for c in commands))
+		self.assertTrue(all("${CODEX_PROJECT_DIR:-$PWD}" in c for c in commands))
 
 	def test_dry_run_install_refresh_and_preserve_user_files(self):
 		"""Dry runs write nothing; installs skip user-authored files and, without master_notes, omit the plugin steps."""

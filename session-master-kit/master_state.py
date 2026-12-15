@@ -100,8 +100,9 @@ def _norm_status(p):
 	return os.path.normpath(p if os.path.isabs(p) else os.path.join(REPO, p))
 
 
-def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False, tasks=None):
-	"""tasks (10.2.0): task numbers the agent works on; kept from an earlier entry of the same agent when not given."""
+def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False, tasks=None, work_dir=None):
+	"""tasks (10.2.0): task numbers the agent works on; kept from an earlier entry of the same agent when not given.
+	work_dir: absolute path of the agent's work folder (`archive` removes it); kept from an earlier entry when not given."""
 	me = me or session_pid()
 	if me is None and not quiet:
 		print("agent-add: the owning session process could not be detected; the agent stays RUNNING until its status file ends with STATUS", file=sys.stderr)
@@ -123,6 +124,9 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 		tl = list(tasks or []) or next((list(p["tasks"]) for p in prev if p.get("tasks")), [])
 		if tl:
 			entry["tasks"] = tl
+		wd = work_dir or next((p["work_dir"] for p in prev if p.get("work_dir")), None)
+		if wd:
+			entry["work_dir"] = wd
 		procs.append(entry)
 		write_procs(procs)
 	if not quiet:
@@ -160,7 +164,7 @@ def run_stats(args, quiet=False):
 	try:
 		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "session-stats.py")
 		r = subprocess.run([sys.executable, "-I", path] + list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=90,
-		                   env=dict(os.environ, CLAUDE_PROJECT_DIR=PROJECT, CLAUDE_MASTER_DIR=STATE))
+		                   env=P.child_env(PROJECT, STATE))
 		out = r.stdout.decode("utf-8", "replace")
 	except Exception:
 		return ""
@@ -260,6 +264,9 @@ def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None
 				item_event("t", tasks[0], "size", dict(size, agent=name))
 			except SystemExit as ex:
 				print(f"WARNING: change size not written to the tasks ledger: {ex}", file=sys.stderr)
+	for e in reg[-1:]:
+		if e.get("work_dir"):
+			print(f"work dir kept: {e['work_dir']} ({_dir_size_text(e['work_dir'])}); `master.py archive {name}` removes it")
 	if os.environ.get("MASTER_NO_STATS") != "1":
 		try:
 			run_stats(["brief"])
@@ -490,6 +497,8 @@ def adopt(master):
 		for e in procs:
 			if e.get("kind") == "agent":
 				if agent_state(e) != "DONE" and not e.get("archived"):
+					if e.get("owner") == master and agent_state(e) == "ORPHANED" and session_pid():	# restarted session of the same master: re-own
+						e["pid"], e["lstart"] = session_pid(), proc_start_time(session_pid())
 					live.append(e)
 				continue
 			if proc_alive(e):
@@ -659,7 +668,7 @@ def unreg_lines(claim_view=False):
 		      + (f"; after checking their results close the dead ones: `master.py archive {' '.join(nost[:12])}`" if nost else ""))
 		return len(rows)
 	for p, t, q, k in rows:
-		rel = rel_repo_path(p).replace("\\", "/")
+		rel = PC.posix_path(rel_repo_path(p))
 		how = (f"not in the registry: `master.py agent-add --from OWNER JOB \"what\" --status {rel}`" if k == "UNREGISTERED" else
 		       "registry says done, but the agent never wrote its STATUS line: died silently? check its result, start a fresh agent if needed")
 		print(f"{stem(p)} {'QUIET > 1 h ' if q else ''}{k} ({how}), status {_ago(t)} old | {status_last(p)}")
@@ -671,11 +680,11 @@ def load_warnings(skip_agent=None):
 	TOOLING["max_heavy_agents"] (default 4) registered agents are RUNNING (every RUNNING agent counts as heavy). Never blocks."""
 	lim = float(TOOLING.get("max_load", 12))
 	maxa = int(TOOLING.get("max_heavy_agents", 4))
-	ld = load_1min()
+	ld = load_1min()	# honours $MASTER_TEST_LOAD
 	if ld is None:
-		print("# load check: this OS has no load average (Windows): skipped", file=sys.stderr)
+		print("# load check: no load average available on this system: skipped", file=sys.stderr)
 	elif ld > lim:
-		print(f"WARNING: 1-minute load {ld:.1f} > {lim:g}: start no further heavy agent now (wait, or nice -n 20 + one heavy job)", file=sys.stderr)
+		print(f"WARNING: 1-minute load {ld:.1f} > {lim:g}: start no further heavy agent now (wait, or lower the priority and run one heavy job)", file=sys.stderr)
 	try:
 		run = [e for e in read_procs() if e.get("kind") == "agent" and not e.get("archived") and e.get("agent") != skip_agent
 		       and agent_state(e) == "RUNNING"]
@@ -686,11 +695,12 @@ def load_warnings(skip_agent=None):
 		      + ", ".join(e.get("agent", "?") for e in run[:8]) + " -> wait for one to finish", file=sys.stderr)
 
 
-def archive(names=(), before=None):
+def archive(names=(), before=None, keep_dir=False):
 	"""Mark agents archived (kept in the registry; procs/status-all/proc-wait skip them, `procs --all` shows them).
 	names: agent names/ids; before: archive every ORPHANED agent added before this date (YYYY-MM-DD[ HH:MM])."""
 	stamp = time.strftime("%Y-%m-%d %H:%M:%S")
 	done = []
+	dirs = []
 	matched = set()
 	with open(GUARD, "a+") as g:
 		lock_ex(g)
@@ -708,9 +718,14 @@ def archive(names=(), before=None):
 			if hit:
 				e["archived"] = stamp
 				done.append(e["agent"])
+				if e.get("work_dir"):
+					dirs.append(e["work_dir"])
 		write_procs(procs)
 	missing = [n for n in names if n not in matched]
 	print(f"archived {len(done)} agent(s): {', '.join(done) or '-'}" + (f"; not found/already archived: {', '.join(missing)}" if missing else ""))
+	if not keep_dir:
+		for d in dirs:
+			print(remove_work_dir(d))
 
 
 # ---- handover age (warns when the handover file is stale after big changes) ----
@@ -718,43 +733,48 @@ HANDOVER = CONFIG.get("handover_file") or next((f for f in PROTECTED_FILES if "h
 STALE_FILES, STALE_HOURS = 25, 3
 
 
+HANDOVER_WALK_SECONDS, HANDOVER_WALK_FILES = 2.0, 200000
+HANDOVER_SKIP_NAMES = (".git", ".state", "node_modules", "__pycache__", ".venv", "venv")
+HANDOVER_CAPPED = False	# True when the last handover_age() walk stopped at its time or file cap (the count is then a lower bound)
+
+
 def handover_age():
-	"""(minutes since docs/handover.md changed, tracked files changed after it, untracked files changed after it) or None.
-	Read-only git (GIT_OPTIONAL_LOCKS=0: no index refresh write)."""
+	"""(minutes since docs/handover.md changed, files changed after it, 0) or None. Walks the project with os.scandir (no git), skips
+	HANDOVER_SKIP_NAMES and TOOLING["skip_dirs"], and stops after HANDOVER_WALK_SECONDS or HANDOVER_WALK_FILES files
+	(HANDOVER_CAPPED is then True and the count a lower bound)."""
+	global HANDOVER_CAPPED
 	hp = os.path.join(REPO, HANDOVER)
 	try:
 		ht = os.path.getmtime(hp)
 	except OSError:
 		return None
-	try:
-		out = subprocess.run(["git", "-C", REPO, "status", "--porcelain=v1", "-z"], capture_output=True, text=True, timeout=30,
-		                     env=dict(os.environ, GIT_OPTIONAL_LOCKS="0")).stdout
-	except Exception:
-		out = ""
-	tracked = untracked = 0
-	items = out.split("\0")
-	i = 0
-	while i < len(items):
-		it = items[i]
-		i += 1
-		if len(it) < 4:
-			continue
-		code, path = it[:2], it[3:]
-		if code[0] in "RC":
-			i += 1	# -z: the rename source follows as its own item
-		if "D" in code or (_skip_dirs() and path.startswith(_skip_dirs())):
-			continue
-		p = os.path.join(REPO, path)
+	skip_top = _skip_dirs()
+	deadline = time.time() + HANDOVER_WALK_SECONDS
+	changed = seen = 0
+	HANDOVER_CAPPED = False
+	stack = [REPO]
+	while stack and not HANDOVER_CAPPED:
 		try:
-			if os.path.getmtime(p) <= ht or path.rstrip("/") == HANDOVER:
-				continue
+			with os.scandir(stack.pop()) as it:
+				entries = list(it)
 		except OSError:
 			continue
-		if code == "??":
-			untracked += 1
-		else:
-			tracked += 1
-	return int((time.time() - ht) / 60), tracked, untracked
+		for en in entries:
+			try:
+				if en.is_dir(follow_symlinks=False):
+					if en.name in HANDOVER_SKIP_NAMES or (en.path == os.path.join(REPO, en.name) and en.name in skip_top):
+						continue
+					stack.append(en.path)
+					continue
+				seen += 1
+				if en.is_file(follow_symlinks=False) and en.stat(follow_symlinks=False).st_mtime > ht and os.path.abspath(en.path) != os.path.abspath(hp):
+					changed += 1
+			except OSError:
+				continue
+			if seen >= HANDOVER_WALK_FILES or (seen % 256 == 0 and time.time() > deadline):
+				HANDOVER_CAPPED = True
+				break
+	return int((time.time() - ht) / 60), changed, 0
 
 
 def handover_stale_line(always=False):
@@ -769,9 +789,9 @@ def handover_stale_line(always=False):
 	plugin_event("handover_check", file=HANDOVER, handover_path=HANDOVER, minutes=mins, tracked=tracked, untracked=untracked,
 	             stale=bool(tracked > STALE_FILES or mins > STALE_HOURS * 60))
 	if tracked > STALE_FILES or mins > STALE_HOURS * 60:
-		print(f"HANDOVER STALE: {HANDOVER} changed {mins} min ago, {tracked} tracked (+{untracked} untracked) files changed after it -> rewrite it")
+		print(f"HANDOVER STALE: {HANDOVER} changed {mins} min ago, {tracked}{'+' if HANDOVER_CAPPED else ''} files changed after it -> rewrite it")
 	elif always:
-		print(f"handover ok: {HANDOVER} changed {mins} min ago, {tracked} tracked (+{untracked} untracked) files changed after it")
+		print(f"handover ok: {HANDOVER} changed {mins} min ago, {tracked}{'+' if HANDOVER_CAPPED else ''} files changed after it")
 	handover_size_line(always)
 
 
@@ -817,15 +837,15 @@ def start_load():
 	{"files": [extra paths], "memory_index": path, "token_chars": 4}."""
 	cfg = CONFIG.get("start_load", {})
 	paths, seen = [], set()
-	for f in ("CLAUDE.md", "GEMINI.md", "AGENTS.md"):
+	for f in P.instruction_files():
 		_start_imports(os.path.join(REPO, f), seen, paths)
 	for f in [HANDOVER, CONFIG.get("hard_rules_file", "docs/hard-rules.md")] + list(cfg.get("files", [])):
 		_start_imports(os.path.join(REPO, f), seen, paths)
-	for skill_root in (".claude", ".agents", ".gemini", ".codex"):
+	for skill_root in P.project_dirs():
 		for f in sorted(glob.glob(os.path.join(REPO, skill_root, "skills", "*", "SKILL.md"))):
 			_start_imports(f, seen, paths)
-	mem = cfg.get("memory_index") or os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects", re.sub(r"[^A-Za-z0-9]", "-", REPO), "memory", "MEMORY.md")
-	_start_imports(os.path.expanduser(mem), seen, paths)
+	for mem in ([cfg["memory_index"]] if cfg.get("memory_index") else P.memory_indexes(REPO)):
+		_start_imports(os.path.expanduser(mem), seen, paths)
 	per = int(cfg.get("token_chars", 4))
 	total = 0
 	rows = []
@@ -957,8 +977,8 @@ def _norm_lock_path(p):
 	ap = p if os.path.isabs(p) else os.path.join(REPO, p)
 	ap = os.path.normpath(ap)
 	if _under(ap, REPO):
-		return rel_repo_path(ap).replace("\\", "/")
-	return ap.replace("\\", "/")
+		return PC.posix_path(rel_repo_path(ap))
+	return PC.posix_path(ap)
 
 
 def read_file_locks(prune=True):
@@ -1192,7 +1212,7 @@ def rel_repo_path(path):
 def _under(path, root):
 	"""True when PATH is ROOT or inside it (case/separator normalised)."""
 	a, b = os.path.normcase(os.path.normpath(path)), os.path.normcase(os.path.normpath(root))
-	return a == b or a.startswith(b.rstrip("/\\") + os.sep) or a.startswith(b.rstrip("/\\") + "/")
+	return PC.path_under(a, b)
 
 
 def repo_sessions():
@@ -1271,11 +1291,10 @@ def _owner_mismatch(lock, me, session_id=None, fence_token=None):
 		except (TypeError, ValueError):
 			return f"{lock_label(lock)} (invalid fence token {raw_ft!r}, current #{cur_fence})"
 	sid = session_id or os.environ.get("SESSION_MASTER_SESSION_ID")
-	if lock.get("provider") == "gpt":
-		sid = sid or os.environ.get("CODEX_SESSION_ID")
-		thread = os.environ.get("CODEX_THREAD_ID")
-		if thread and lock.get("thread_id") and thread != lock["thread_id"]:
-			return f"{lock_label(lock)} (thread mismatch; fence #{cur_fence or 0})"
+	fork_sid, thread = P.env_fork_ids(lock.get("provider"))	# hosts whose forks share one session id (Provider.fork_ids)
+	sid = sid or fork_sid
+	if thread and lock.get("thread_id") and thread != lock["thread_id"]:
+		return f"{lock_label(lock)} (thread mismatch; fence #{cur_fence or 0})"
 	if sid and lock.get("session_id") and str(sid) != str(lock["session_id"]):
 		return f"{lock_label(lock)} (session_id mismatch; fence #{cur_fence or 0})"
 	if lock["pid"] != me:

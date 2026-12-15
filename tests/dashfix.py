@@ -3,19 +3,23 @@
 Builds an isolated project in a temporary folder: a copy of the kit (without plugins and without the project config, which is
 replaced by a fixed one), a state folder of its own and KNOWN inputs: tasks in every state with token and spend events,
 questions of two projects, session-stats rows, a token ledger, a process registry, a SQLite database with query metrics.
-`snapshot()` is `dashboard.py --json`, `page()` is `dashboard.py --once`. Imported by tests/test-kit-dash-data-*.py."""
+`snapshot()` is `dashboard.py --json`, `api(path)` is a GET of `/api/v2` + path on a dashboard server started once on the fixture. Imported by tests/test-kit-dash-data-*.py."""
+import atexit
 import datetime
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = tempfile.mkdtemp(prefix="kitdashdata-")
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed run
 PROJ = os.path.join(TMP, "fixproj")
 KIT = os.path.join(PROJ, "session-master-kit")
 STATE = os.path.join(TMP, "state")
@@ -175,15 +179,36 @@ def snapshot():
 	return _CACHE["snap"]
 
 
-def page():
-	"""The rendered page of the fixture (`dashboard.py --once`), computed once."""
+def set_server_env(extra):
+	"""Environment variables (dict) added when the fixture server is (re)started by the next fresh api() call; None clears them."""
+	_CACHE["server_env"] = dict(extra or {})
+
+
+def _server():
+	"""Port of a dashboard server started once on the fixture (stopped by cleanup() and at exit)."""
 	build()
-	if "page" not in _CACHE:
-		r = subprocess.run([sys.executable, "-I", DASH, "--once"], capture_output=True, env=ENV, cwd=PROJ, timeout=120)
-		if r.returncode:
-			raise RuntimeError("dashboard.py --once failed: " + r.stderr.decode("utf-8", "replace")[-800:])
-		_CACHE["page"] = r.stdout.decode("utf-8")
-	return _CACHE["page"]
+	if "server" not in _CACHE:
+		with socket.socket() as sock:
+			sock.bind(("127.0.0.1", 0))
+			port = sock.getsockname()[1]
+		proc = subprocess.Popen([sys.executable, "-I", DASH, "--port", str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(ENV, **_CACHE.get("server_env", {})), cwd=PROJ)
+		atexit.register(proc.kill)
+		_CACHE["server"] = (proc, port)
+		for _ in range(150):
+			try:
+				urllib.request.urlopen("http://127.0.0.1:%d/api/server-id" % port, timeout=2).read()
+				break
+			except OSError:
+				time.sleep(0.2)
+	return _CACHE["server"][1]
+
+
+def api(path, fresh=False):
+	"""The `data` of GET /api/v2 + PATH on the fixture server. FRESH restarts the server first (the files of the fixture were changed)."""
+	if fresh and "server" in _CACHE:
+		_CACHE.pop("server")[0].kill()
+	with urllib.request.urlopen("http://127.0.0.1:%d/api/v2%s" % (_server(), path), timeout=60) as r:
+		return json.loads(r.read().decode("utf-8"))["data"]
 
 
 def fresh_snapshot(env=None):
@@ -193,15 +218,6 @@ def fresh_snapshot(env=None):
 	if r.returncode:
 		raise RuntimeError("dashboard.py --json failed: " + r.stderr.decode("utf-8", "replace")[-800:])
 	return json.loads(r.stdout.decode("utf-8"))
-
-
-def fresh_page(env=None):
-	"""A new `dashboard.py --once` run; ENV adds environment variables."""
-	build()
-	r = subprocess.run([sys.executable, "-I", DASH, "--once"], capture_output=True, env=dict(ENV, **(env or {})), cwd=PROJ, timeout=120)
-	if r.returncode:
-		raise RuntimeError("dashboard.py --once failed: " + r.stderr.decode("utf-8", "replace")[-800:])
-	return r.stdout.decode("utf-8")
 
 
 class changed_files:
@@ -227,7 +243,9 @@ class changed_files:
 		return self
 
 	def __exit__(self, *exc):
-		"""Restore the old contents."""
+		"""Restore the old contents and drop the fixture server (it may have read the changed files)."""
+		if "server" in _CACHE:
+			_CACHE.pop("server")[0].kill()
 		for path, text in self.old.items():
 			if text is None:
 				if os.path.exists(path):
@@ -244,7 +262,9 @@ def jsonl_text(rows):
 
 
 def cleanup():
-	"""Release the master lock and delete the fixture."""
+	"""Stop the fixture server, release the master lock and delete the fixture."""
+	if "server" in _CACHE:
+		_CACHE.pop("server")[0].kill()
 	if os.path.isdir(PROJ):
 		cli("release")
 	shutil.rmtree(TMP, ignore_errors=True)

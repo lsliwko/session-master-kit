@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """10.9.0 tests: project labels of questions (`q-add --project`, default project, old entries), `q-list|t-list --project`, and the
-rendered dashboard (`data-project` on open questions, open tasks and completed tasks). Usage: python3 test-kit-1090-project.py [KIT_PROJECT_ROOT] [-v]"""
+dashboard snapshot (`project` on open questions, open tasks and completed tasks). Usage: python3 test-kit-1090-project.py [KIT_PROJECT_ROOT] [-v]"""
+import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -125,8 +125,8 @@ class QuestionProject(unittest.TestCase):
 		self.assertNotEqual(rc, 0, out)
 		self.assertNotIn("Q1", self.ok("q-list"))
 
-	def test_dashboard_html_has_project_on_questions_and_done_tasks(self):
-		"""The rendered dashboard marks open questions, open tasks and completed tasks with `data-project` and lists every project."""
+	def test_dashboard_data_has_project_on_questions_and_done_tasks(self):
+		"""The dashboard snapshot (`dashboard.py --json`) carries the project of open questions, open tasks and completed tasks."""
 		self.ok("claim", "m1090p")
 		self.ok("t-add", "--title", "open mine", "open default task")
 		self.ok("t-add", "--title", "open other", "--project", "Other App", "open other task")
@@ -134,17 +134,13 @@ class QuestionProject(unittest.TestCase):
 		self.ok("t-done", "3", "finished")
 		self.ok("q-add", "--title", "q default", "default question")
 		self.ok("q-add", "--title", "q other", "--project", "Other App", "other question")
-		out_file = os.path.join(self.tmp, "dash.html")
-		self.ok("dashboard", "--html", out_file)
-		page = self.read(os.path.relpath(out_file, self.proj))
-		tags = re.findall(r"data-kind='(task|question)'(?: data-state='[^']*')? data-project='([^']*)' data-id='(\d+)'", page)
-		self.assertIn(("question", "demo-proj", "1"), tags)
-		self.assertIn(("question", "Other App", "2"), tags)
-		self.assertIn(("task", "Other App", "3"), tags)
-		self.assertIn(("task", "demo-proj", "1"), tags)
-		self.assertIn('<option value="p:Other App">Other App</option>', page)
-		self.assertIn('<option value="p:demo-proj">demo-proj</option>', page)
-		self.assertIn('id="smk-question-count"', page)
+		r = subprocess.run([sys.executable, "-I", os.path.join(self.proj, "session-master-kit", "dashboard.py"), "--json"], cwd=self.proj,
+		                   env=self.env, capture_output=True, text=True, timeout=120)
+		self.assertEqual(r.returncode, 0, r.stderr)
+		snap = json.loads(r.stdout)
+		self.assertEqual({q["id"]: q["project"] for q in snap["questions_detail"]}, {1: "demo-proj", 2: "Other App"})
+		self.assertEqual({t["id"]: t["project"] for t in snap["tasks_detail"]}, {1: "demo-proj", 2: "Other App"})
+		self.assertEqual({t["id"]: t["project"] for t in snap["recent_done_tasks"]}, {3: "Other App"})
 
 
 if __name__ == "__main__":

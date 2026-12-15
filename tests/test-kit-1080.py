@@ -24,7 +24,10 @@ KIT = os.path.join(ROOT, "session-master-kit")
 
 def _mod(name):
 	"""Import the kit module NAME from its file and return it."""
-	spec = importlib.util.spec_from_file_location("t80_" + name.replace("-", "_"), os.path.join(KIT, name + ".py"))
+	path = os.path.join(KIT, name + ".py")
+	if not os.path.isfile(path):
+		path = os.path.join(KIT, name, "__init__.py")	# a package such as providers/
+	spec = importlib.util.spec_from_file_location("t80_" + name.replace("-", "_"), path)
 	m = importlib.util.module_from_spec(spec)
 	spec.loader.exec_module(m)
 	return m
@@ -206,7 +209,7 @@ class TestWatchdogAndClose(Fx):
 		self.assertTrue(cands, os.listdir(self.state))
 		p = cands[0]
 		data = json.load(open(p))
-		old = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 600))
+		old = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 1500))
 		for e in (data if isinstance(data, list) else data.get("procs", [])):
 			e["added"] = old
 		json.dump(data, open(p, "w"))
@@ -266,15 +269,13 @@ class TestHandover(Fx):
 	def test_handover_start_slim(self):
 		"""Check: handover start slim."""
 		self.plugins("fast_handover.py")
-		subprocess.run(["git", "init", "-q"], cwd=self.P)
 		for i in range(40):
 			open(os.path.join(self.P, "f%02d.txt" % i), "w").write("x")
 		self.run_k("claim", "older")
 		self.run_k("post", "--from", "dash", "something to read")
 		rc, out = self.run_k("handover-start", "tester")
-		self.assertIn("41 untracked", out)
-		self.assertIn("untracked", out)
-		git = out.split("--- GIT STATUS ---")[1]
+		self.assertIn("files changed (top 5 below", out)
+		git = out.split("--- CHANGED FILES (24 h) ---")[1]
 		self.assertLessEqual(len([l for l in git.strip().splitlines() if not l.startswith("LEDGER:")]), 7, git)
 		self.assertLess(out.count("something to read"), 2)
 		self.assertNotIn("INBOX:", out)

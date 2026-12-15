@@ -7,6 +7,7 @@ Usage: test-kit-index-watch.py [KIT_ROOT] (default: the repository root above th
 """
 import json
 import os
+import re
 import shutil
 import signal
 import sqlite3
@@ -48,16 +49,22 @@ class Watch(unittest.TestCase):
         self.rag = os.path.join(self.tmp, "rag")
         self.env = {k: v for k, v in os.environ.items() if k not in ENV_DROP}
         self.env.update(CLAUDE_PROJECT_DIR=self.proj, CLAUDE_MASTER_DIR=self.state, CLAUDE_RAG_DIR=self.rag, MASTER_NO_STATS="1")
+        self.pids = set()	# every watcher pid this test started
 
     def tearDown(self):
         """Stop the watcher (and kill a leftover process) and remove the temp project."""
         self.watch("stop")
-        rec = self.state_rec()
-        for pid in (rec.get("pid"),):
-            if pid and pid_alive(pid):
-                os.kill(pid, signal.SIGKILL)
-        subprocess.run(["pkill", "-9", "-f", self.tmp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)	# any watcher left behind
+        pids = set(self.pids) | {self.state_rec().get("pid")}
+        pids.discard(None)
+        end = time.time() + 20
+        while time.time() < end and any(pid_alive(p) for p in pids):
+            time.sleep(0.2)
+        left = [p for p in pids if pid_alive(p)]
+        for pid in left:
+            os.kill(pid, signal.SIGKILL)
+        shutil.which("pkill") and subprocess.run(["pkill", "-9", "-f", self.tmp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)	# any watcher left behind
         shutil.rmtree(self.tmp, ignore_errors=True)
+        self.assertEqual(left, [], "watcher still alive after stop")
 
     def write(self, rel, text):
         """Write TEXT to REL under the project."""
@@ -69,6 +76,7 @@ class Watch(unittest.TestCase):
     def watch(self, *args):
         """Run index-watch.py ARGS and return its stdout."""
         r = subprocess.run([sys.executable, "-I", WATCH] + list(args), cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=60)
+        self.pids.update(int(x) for x in re.findall(r"started pid (\d+)", r.stdout))
         return r.stdout + r.stderr
 
     def state_path(self):
@@ -83,7 +91,7 @@ class Watch(unittest.TestCase):
         except (OSError, ValueError):
             return {}
 
-    def wait(self, cond, what, secs=30):
+    def wait(self, cond, what, secs=60):
         """Poll COND every 0.2 s for SECS seconds; fail with WHAT when it never holds."""
         end = time.time() + secs
         while time.time() < end:
@@ -144,8 +152,8 @@ class Watch(unittest.TestCase):
 
     def test_no_metrics_rows(self):
         """Background rounds write no sqlite-metrics.jsonl rows; a manual query afterwards does."""
-        self.started()
-        time.sleep(3)
+        first = self.started() and self.state_rec()["last_round"]
+        self.wait(lambda: self.state_rec().get("last_round") != first, "second round")
         mp = os.path.join(self.state, "sqlite-metrics.jsonl")
         self.assertFalse(os.path.exists(mp), "rounds must not record metrics")
         self.watch("stop")
@@ -195,11 +203,12 @@ class Watch(unittest.TestCase):
         with open(os.path.join(self.state, "rag-index-watch.log"), encoding="utf-8") as f:
             self.assertIn("code-search.py exit", f.read())
 
+    @unittest.skipUnless(shutil.which("ps"), "the nice value is read with `ps`, which this system lacks")
     def test_runs_at_low_priority(self):
-        """The watcher process runs with nice 19."""
+        """The watcher process runs with nice 19 (or 20 when started from a niced run)."""
         pid = self.started()
         r = subprocess.run(["ps", "-o", "ni=", "-p", str(pid)], capture_output=True, text=True)
-        self.assertEqual(r.stdout.strip(), "19")
+        self.assertGreaterEqual(int(r.stdout.strip()), 19)	# 20 when the suite itself runs niced
 
 
 class Plugin(unittest.TestCase):
@@ -226,7 +235,7 @@ class Plugin(unittest.TestCase):
         """Stop the watcher and remove the temp project."""
         subprocess.run([sys.executable, "-I", os.path.join(self.proj, "session-master-kit", "index-watch.py"), "stop"],
                        cwd=self.proj, env=self.env, capture_output=True, timeout=60)
-        subprocess.run(["pkill", "-9", "-f", self.tmp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)	# any watcher left behind
+        shutil.which("pkill") and subprocess.run(["pkill", "-9", "-f", self.tmp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)	# any watcher left behind
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def config(self, plugin_cfg):

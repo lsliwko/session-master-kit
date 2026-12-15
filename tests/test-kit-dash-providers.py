@@ -19,7 +19,6 @@ def _load(name, path):
 
 
 D = _load("dash_providers_test", "session-master-kit/dashboard.py")
-R = _load("dash_providers_render_test", "session-master-kit/dashboard_render.py")
 
 USAGE = {"provider": "claude", "remaining_pct": None, "status": "unknown", "window": "", "resets_at": "", "source": "local-stats",
          "detail": "7d local usage", "plan": "", "windows": [], "recovered_note": "", "used_24h_tokens": 611000000,
@@ -32,12 +31,12 @@ def _catalog(config):
 	try:
 		D.M.CONFIG = config
 		D.M.STATE = tempfile.mkdtemp()
-		D.PQ = mock.Mock(spec=["probe_all_providers", "resolve_thresholds", "probe_codex_models"])
+		D.PQ = mock.Mock(spec=["probe_all_providers", "resolve_thresholds"])
 		D.PQ.resolve_thresholds.return_value = {}
 		D.PQ.probe_all_providers.return_value = {"claude": dict(USAGE)}
-		D.PQ.probe_codex_models.return_value = []
 		D.MQ = None
 		with mock.patch.object(D.M, "read_lock", return_value={"provider": "claude"}), \
+			mock.patch.object(D.P.get_provider("gpt"), "_probe_codex_models", return_value=[]), \
 			mock.patch.object(D.P, "probe_ollama_models", return_value=("unavailable", [])), \
 			mock.patch.object(D, "_general_settings_path", return_value=os.path.join(D.M.STATE, "missing.json")), \
 			mock.patch.object(D, "_detect_provider_available", return_value=True):
@@ -49,15 +48,6 @@ def _catalog(config):
 def _row(gs, pid="claude"):
 	"""Return the catalog row of provider PID."""
 	return next(r for r in gs["providers_catalog"] if r["id"] == pid)
-
-
-def _panel(gs):
-	"""Render the whole page for general settings GS and return the HTML."""
-	snap = dict(project="Demo", generated_at="", kit_version="1.0.0", procs=[], by_activity=[],
-	            open_tasks=[], open_questions=[], by_provider={}, master=dict(name="", alive=False),
-	            general_settings=gs, context=dict(provider="", model="", last_tokens=0, soft=1, hard=2),
-	            totals=dict(est_usd=0, cache_hit_pct=0, cache_read=0, total_in=0, fresh=0, rereads=0, transcripts=0))
-	return D.render_html(snap, auto_refresh=False)
 
 
 def test_claude_models_known_with_availability_note():
@@ -82,11 +72,13 @@ def test_unknown_quota_text_and_usage():
 	gs = _catalog({})
 	row = _row(gs)
 	assert row["quota"]["remaining_pct"] is None and row["quota"]["used_7d_tokens"] == 5516000000
-	html = _panel(gs)
-	i = html.index("data-gs-prov-row='claude'")
-	part = html[i:html.index("data-gs-prov-row=", i + 10)] if "data-gs-prov-row=" in html[i + 10:] else html[i:]
-	assert "No local quota source" in part, part[:2000]
-	assert "claude-opus-5-5" in part and "7d:" in part and "$10359.91" in part
+	A = _load("dash_providers_api_v2_test", "session-master-kit/dashboard_api_v2.py")
+	A.bind(vars(D))
+	view = A._quota_view(row["quota"])
+	details = " | ".join(view["details"])
+	assert "No local quota source" in details and "7d:" in details and "$10,359.91" in details, view
+	assert view["known"] is False and view["label"] == "7d: 5516.00M", view
+	assert "claude-opus-5-5" in row["models"]
 
 
 def test_gemini_models_known():

@@ -11,17 +11,17 @@ Copy, fill every section, keep it tight. The master checks the result against se
   Use `--provider P` when the target differs from the master. The task history records each justification.
 - ONE OWNER AGENT PER JOB while its feedback loop lasts: send the user's next correction to that agent (SendMessage) while its history is
   < ~150k tokens and the job is the same; FRESH agent (pointing at the status file) above that, when orphaned, or for a different job.
-- ONE OWNER PER SHARED ARTIFACT (9.9.0): while an agent is editing a file or asset (one large binary, one data file), follow-up requests
+- ONE OWNER PER SHARED ARTIFACT: while an agent is editing a file or asset (one large binary, one data file), follow-up requests
   for it go to that running agent (SendMessage), never to a second agent. When two agents must touch the same source file, each re-reads
   the exact lines right before every edit and edits only its own lines.
 - NUMBERS FIRST: run the numeric/automatic checks before looking at pictures or output; look only at flagged parts (small crops, short
   diffs), never whole large outputs at full size.
-- EXPENSIVE AGENTS (5.0.0): the top model keeps the DECISIONS (what to change, which result is acceptable, what to ask the user); repeated MEASURING loops (verify scripts, seam/lint checks, re-running a check after each tweak, contact sheets) go to a mid-tier helper agent that reports numbers only. One owner per job still applies.
-- Section search (9.1.0): briefs say "`doc-search q` before Read of docs > 20 KB"; agents past ~150k context finish and a fresh agent continues (opt-in hook `context-cap-hook.py`).
-- Code search (9.2.0): briefs say "`code-search` (callers/def/outline/uses/hier) before grep over source"; grep stays for text inside bodies and strings.
+- EXPENSIVE AGENTS: the top model keeps the DECISIONS (what to change, which result is acceptable, what to ask the user); repeated MEASURING loops (verify scripts, seam/lint checks, re-running a check after each tweak, contact sheets) go to a mid-tier helper agent that reports numbers only. One owner per job still applies.
+- Section search: briefs say "`doc-search q` before Read of docs > 20 KB"; agents past ~150k context finish and a fresh agent continues (opt-in hook `context-cap-hook.py`).
+- Code search: briefs say "`code-search` (callers/def/outline/uses/hier) before grep over source"; grep stays for text inside bodies and strings.
 - Short HOW TOs: each topic doc starts with a short rule list (<= ~60 lines), details below; briefs say "read the HOW TO section, grep the
   details for your topic".
-- **Batch user messages, debounced per group (4.0.0):** when a user message arrives that will be forwarded to an agent (or acted on), wait 20 s; every further RELATED message (same agent/job/topic) RESETS that group's 20 s timer; when 20 s pass with no new related message, send the whole group as ONE message. Each group has its own timer (an unrelated message starts its own group and never delays or resets another group). Urgent stop/cancel messages go out at once.
+- **Batch user messages, debounced per group:** when a user message arrives that will be forwarded to an agent (or acted on), wait 20 s; every further RELATED message (same agent/job/topic) RESETS that group's 20 s timer; when 20 s pass with no new related message, send the whole group as ONE message. Each group has its own timer (an unrelated message starts its own group and never delays or resets another group). Urgent stop/cancel messages go out at once.
 - Master: `master.py agent-done AGENT --tokens N --model M --kind K` (N from the agent's completion notice); `master.py tokens` shows
   where tokens go (per kind/model, biggest agents).
 
@@ -31,7 +31,7 @@ Copy, fill every section, keep it tight. The master checks the result against se
    Make minimal code changes: only the lines the task needs; no refactors, reformatting or docstring rewrites of untouched code.
    Report every bug you see, also outside your scope: found bugs are fixed first.
    Query the shared indexes at the start and again for each new topic or symbol. With MCP, use `search_docs` and `search_code` with {"query":"terms"} (stdio from the project root via `python3 -I session-master-kit/search-mcp.py`). Otherwise run `python3 -I session-master-kit/doc-search.py q "terms"` or `python3 -I session-master-kit/code-search.py q "terms"`. Read only matching ranges. Refresh the affected index after edits and rerun a focused query before reporting.
-   Then read: <the matching HOW TO(s); earlier status files of this job/area>. For any other doc use `python3 -I session-master-kit/doc-search.py q "question"` (or `section FILE "Heading"`) BEFORE reading it; never Read a doc > 20 KB whole. For source code: `python3 -I session-master-kit/code-search.py callers|def|outline|uses|hier ...` BEFORE `grep -rn` over source or Reading a class > 1k lines (9.2.0). Both use ONE shared SQLite RAG store (`docs.sqlite` / `code.sqlite`) shared with the master and all agents (9.5.0): never point them at your own cache; after creating or editing docs/source files, ALWAYS update the shared store with `python3 -I session-master-kit/doc-search.py index` and/or `python3 -I session-master-kit/code-search.py index` (`index` only re-reads changed files) so all agents see fresh references; tests with a temp repo set `CLAUDE_RAG_DIR` to a temp folder.
+   Then read: <the matching HOW TO(s); earlier status files of this job/area>. For any other doc use `python3 -I session-master-kit/doc-search.py q "question"` (or `section FILE "Heading"`) BEFORE reading it; never Read a doc > 20 KB whole. For source code: `python3 -I session-master-kit/code-search.py callers|def|outline|uses|hier ...` BEFORE `grep -rn` over source or Reading a class > 1k lines. Both use ONE shared SQLite RAG store (`docs.sqlite` / `code.sqlite`) shared with the master and all agents: never point them at your own cache; after creating or editing docs/source files, ALWAYS update the shared store with `python3 -I session-master-kit/doc-search.py index` and/or `python3 -I session-master-kit/code-search.py index` (`index` only re-reads changed files) so all agents see fresh references; tests with a temp repo set `CLAUDE_RAG_DIR` to a temp folder.
    Status file: docs/agent-status/<job>-<yyyymmdd>.md. Log as you go: one dated line per milestone (`- YYYY-MM-DD HH:MM what`;
    numbers, decisions). When you finish, the LAST line of the status file is `STATUS: DONE` (or `STATUS: FAILED <why>`): the
    master's registry marks you done from it (master.py procs/proc-wait/status-all).
@@ -46,7 +46,7 @@ Copy, fill every section, keep it tight. The master checks the result against se
    - <tests>          -> all green
    - <visual/quality check: what to look at, at what zoom>
 
-3a. STOP POINT (optional, 9.9.0; delete this field when unused): <an assumption this job rests on>. MEASURE it first (<how>). If the measurement contradicts it, stop
+3a. STOP POINT (optional; delete this field when unused): <an assumption this job rests on>. MEASURE it first (<how>). If the measurement contradicts it, stop
    BEFORE the costly part and report the measurement + options to the master as a question: (a) ... (b) ... (c) ..., cost of each,
    default (what a bare OK means). Label every option, the default too.
 
@@ -57,7 +57,8 @@ Copy, fill every section, keep it tight. The master checks the result against se
 
 5. INSTALL: <only via the install script / with backup>; never while the user has it open. No demo. Budget: <$ / none>.
 
-6. ENV: <OWN_CACHE_VAR>=$HOME/.cache/<project>/agents/<job> ($HOME not ~); never the shared output folder; nice -n 20; one heavy job
+6. ENV: WORK DIR <absolute path of $HOME/.cache/<project>/agents/<job>> (full job name; the master creates it before launch;
+   the stall check watches it); <OWN_CACHE_VAR>=that dir; never the shared output folder; nice -n 20; one heavy job
    at a time. Search big docs, don't read them whole. Review items only for the user into <review folder>/<job>/.
    CONTEXT: when your context passes ~150k tokens (a hook may tell you), write what is done / left to the status file, end it with `STATUS: DONE` or `STATUS: PARTIAL <left>` and report; a fresh agent continues. Read code by line range, keep command outputs small.
    PITFALL: source edits go through the Edit tool (keeps line endings and exact bytes); scripted rewrites (python/sed) only for

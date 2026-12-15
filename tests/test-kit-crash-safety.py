@@ -3,11 +3,13 @@
 lock, fence counter, inbox, stop-chain) leaves the old file intact and the next command works; a truncated last JSONL line (ledger,
 inbox) loses no earlier entry, warns once, and never swallows the next entry; a zero-length or garbage master.json is moved aside by
 `claim`. Everything runs in a temp project and temp state folder. Usage: python3 -I test-kit-crash-safety.py [KIT_ROOT]"""
+import atexit
 import glob, json, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[1]
 TMP = tempfile.mkdtemp(prefix="kitcrash-")
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed run
 PROJ = os.path.join(TMP, "proj")
 STATE = os.path.join(TMP, "state")
 os.makedirs(os.path.join(PROJ, ".claude"))

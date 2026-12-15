@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Dashboard data correctness, Providers and Context panels: a fixture project with known session-stats rows, a weekly token budget,
-tuned context limits and a RUNNING sub-agent is read through `dashboard.py --json` and `--once`. Asserted with exact values: the
+tuned context limits and a RUNNING sub-agent is read through `dashboard.py --json` and `/api/v2`. Asserted with exact values: the
 provider catalog (models, tiers, enabled/master flags), usage (24h, 7d tokens and USD) and its agreement with the usage windows,
 the allowance states of the budget (ok, low, exhausted), the self-test, the Context gauge limits (tuned, rule override, off)
 and the sub-agent gauges. T145 findings that are still wrong pin the CORRECT value and are listed as expected failures.
@@ -110,23 +110,21 @@ def test_allowance_states_follow_the_budget():
 	assert q["remaining_pct"] is None and q["status"] == "unknown" and q["source"] == "local-stats", q
 
 
-def test_page_provider_row():
-	"""The Claude row of the page: MASTER pill, usage line, source and the model tags; the other rows say NO LIMIT SET."""
-	html = F.page()
-	i = html.index("data-gs-prov-row='claude'")
-	part = html[i:html.index("data-gs-prov-row=", i + 10)]
-	assert "MASTER" in part and "1% used" in part and "99%</b> left" in part, part[:1500]
-	assert "local-budget" in part and "$9.80" in part and "claude-opus-5-5" in part
-	j = html.index("data-gs-prov-row='gemini'")
-	assert "NO LIMIT SET" in html[j:html.index("data-gs-prov-row=", j + 10)]
+def test_api_provider_row():
+	"""The Claude row of /api/v2/panels/providers: master, usage line, source, USD and model list; the other rows say `no limit set`."""
+	rows = {r["id"]: r for r in F.api("/panels/providers")["providers"]}
+	row = rows["claude"]
+	assert row["is_master"] and row["quota_view"]["label"] == "1% used \u00b7 99% left", row["quota_view"]
+	assert row["quota_view"]["details"] == ["Window: weekly", "7d: 137k ($9.80)", "local-budget"], row["quota_view"]
+	assert "claude-opus-5-5" in row["models"]
+	assert rows["gemini"]["quota_view"]["label"] == "no limit set", rows["gemini"]["quota_view"]
 
 
-def test_page_provider_row_exhausted_pill():
-	"""An exhausted allowance renders the EXHAUSTED pill with the used percentage."""
+def test_api_provider_row_exhausted():
+	"""An exhausted allowance shows the used percentage and the status `exhausted` in the API row."""
 	with _with_budget(140000):
-		html = F.fresh_page()
-	i = html.index("data-gs-prov-row='claude'")
-	assert "EXHAUSTED (98% used)" in html[i:html.index("data-gs-prov-row=", i + 10)]
+		row = next(r for r in F.api("/panels/providers", fresh=True)["providers"] if r["id"] == "claude")
+	assert row["quota"]["status"] == "exhausted" and row["quota_view"]["label"].startswith("EXHAUSTED \u00b7 98% used"), row["quota_view"]
 
 
 def test_self_test_ok_with_budget():
@@ -135,16 +133,20 @@ def test_self_test_ok_with_budget():
 	assert [(p["id"], p["status"], p["gaps"]) for p in r["providers"]] == [("claude", "OK", [])], r
 
 
-def test_self_test_gap_without_budget_and_page_line():
-	"""Without a budget the allowance gap is reported (with a note id) and the page shows `self-test: allowance missing`."""
+def test_self_test_gap_without_budget_and_api_line():
+	"""Without a budget the allowance gap is reported (with a note id) and /api/v2/panels/notes carries the self-test result."""
 	ledger = os.path.join(F.PROJ, "docs", "master-improvement-ledger.jsonl")
 	with _with_budget(None), F.changed_files({os.path.join(F.STATE, "provider-self-test.json"): None, ledger: None}):
 		env = {"MASTER_NO_SELF_TEST": ""}
 		r = F.fresh_snapshot(env)["provider_self_test"]
 		assert [(p["id"], p["status"], p["gaps"]) for p in r["providers"]] == [("claude", "GAP", ["allowance"])], r
 		assert re.match(r"MI-\d+", r["providers"][0]["notes"]["allowance"]), r
-		html = F.fresh_page(env)
-		assert "data-self-test='GAP'" in html and "allowance missing" in html
+		F.set_server_env(env)
+		try:
+			st = F.api("/panels/notes", fresh=True)["self_test"]
+		finally:
+			F.set_server_env(None)
+		assert [(p["id"], p["status"]) for p in st["providers"]] == [("claude", "GAP")], st
 
 
 def test_context_limits_tuned():
@@ -192,14 +194,13 @@ def test_subagent_gauge():
 	assert s["start"] and s["duration_s"] == 600
 
 
-def test_page_context_and_subagent_rows():
-	"""The page shows the gauge, `Subagents (1)` and the clickable sub-agent row with its RUNNING pill and the usage text."""
-	html = F.page()
-	assert "Subagents (1)" in html
-	row = html[html.index("class='subctx-row clickable'"):]
-	row = row[:row.index("<div class='meter meter-sm'>")]
-	assert "data-id='t9-running-job'" in row and "data-state='RUNNING'" in row and "pill pill-in_progress'>RUNNING" in row, row
-	assert "claude-sonnet-5-5" in row and "75.0k / 150.0k" in row.replace("75k / 150k", "75.0k / 150.0k"), row
+def test_api_context_and_subagent_rows():
+	"""/api/v2/panels/context lists the one sub-agent with its RUNNING state, model and usage (75000 of 150000)."""
+	c = F.api("/panels/context")["context"]
+	assert len(c["subagents"]) == 1
+	sub = c["subagents"][0]
+	assert (sub["name"], sub["state"], sub["model"], sub["last_tokens"], sub["cap"]) == ("t9-running-job", "RUNNING", "claude-sonnet-5-5", 75000, 150000), sub
+	assert [t["id"] for t in sub["tasks"]] == [7] and sub["tasks"][0]["title"], sub	# the task it was registered for, with its title
 
 
 def test_procs_registry_row():
@@ -207,7 +208,7 @@ def test_procs_registry_row():
 	s = F.snapshot()
 	assert s["procs"] == [{"kind": "agent", "name": "t9-running-job", "owner": "datafix", "state": "RUNNING", "what": "runs for the test",
 	                       "status": "docs/agent-status/t9-running-job.md"}], s["procs"]
-	assert "<tr class='data-row' data-state='RUNNING'><td>agent</td><td>t9-running-job</td>" in F.page()
+	assert F.api("/panels/processes")["rows"] == s["procs"]
 
 
 def test_t145_3_running_agent_without_label_matches_its_transcript():
@@ -223,6 +224,20 @@ def test_t145_3_running_agent_without_label_matches_its_transcript():
 	with F.changed_files({procs_path: json.dumps(entries), os.path.join(F.STATE, "session-stats.jsonl"): F.jsonl_text(rows)}):
 		subs = {s["name"]: s for s in F.fresh_snapshot()["context"]["subagents"]}
 	assert subs["t10-unlabelled-job"]["last_tokens"] == 33000 and subs["t10-unlabelled-job"]["requests"] == 7, subs
+
+
+def test_subagent_work_folder_in_context_panel():
+	"""T170: the sub-agent row shows its registry work_dir (path + size) and `Work folder: —` when the entry has none."""
+	assert F.api("/panels/context")["context"]["subagents"][0]["work_dir"] == ""
+	procs_path = os.path.join(F.STATE, "procs.json")
+	entries = json.load(open(procs_path, encoding="utf-8"))
+	wd = os.path.join(F.PROJ, "docs", "agent-status")
+	entries[0]["work_dir"] = wd
+	with F.changed_files({procs_path: json.dumps(entries)}):
+		sub = F.fresh_snapshot()["context"]["subagents"][0]
+		api_sub = F.api("/panels/context", fresh=True)["context"]["subagents"][0]
+	assert sub["work_dir"] == wd and "files" in sub["work_dir_size"], sub
+	assert api_sub["work_dir"] == wd and api_sub["work_dir_size"] == sub["work_dir_size"], api_sub
 
 
 if __name__ == "__main__":

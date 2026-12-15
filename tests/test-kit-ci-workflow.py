@@ -3,7 +3,7 @@
 (real code paths, `test-kit-windows.py --real`), every test script it names exists, no top-level fcntl/msvcrt import exists in the
 kit (the check CI runs), tests/test-kit-linux.sh covers Python 3.8 and the no-`ps` case, and coverage.sh degrades to a message when
 `coverage` is missing. Usage: python3 -I test-kit-ci-workflow.py [KIT_ROOT]"""
-import os, re, subprocess, sys, tempfile, unittest
+import os, re, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[1]
@@ -65,6 +65,7 @@ class Workflow(unittest.TestCase):
 	def test_coverage_script_without_coverage(self):
 		"""With no coverage binary reachable, coverage.sh prints `coverage not installed` and exits 0 without running tests."""
 		d = tempfile.mkdtemp(prefix="kitcov-")
+		self.addCleanup(shutil.rmtree, d, ignore_errors=True)
 		env = {"PATH": "/usr/bin:/bin", "HOME": d}
 		env["SMK_COVERAGE"] = os.path.join(d, "nowhere")
 		r = subprocess.run(["bash", str(ROOT / "tests" / "coverage.sh"), "--", "false"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -75,6 +76,35 @@ class Workflow(unittest.TestCase):
 		r = subprocess.run(["bash", str(ROOT / "tests" / "coverage.sh"), "--bogus"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
 		                   timeout=60)
 		self.assertEqual(r.returncode, 2)
+
+
+	def test_local_windows_mirror_matches_workflow(self):
+		"""tests/ci-local-windows.py generates a .bat that runs every python command of the windows job, in order."""
+		import importlib.util
+		spec = importlib.util.spec_from_file_location("ci_local_windows", ROOT / "tests" / "ci-local-windows.py")
+		mod = importlib.util.module_from_spec(spec)
+		spec.loader.exec_module(mod)
+		steps = mod.windows_steps(self.text)
+		cmds = [c for _, cs, _ in steps for c in cs]
+		self.assertGreaterEqual(len(cmds), 8)
+		wf_cmds = re.findall(r"(?m)^\s*(?:run: )?(python [^\n|]*?)(?:\s+2>&1.*)?$", self.text.split("  windows:")[1].split("  release:")[0])
+		self.assertEqual(cmds, [c.strip() for c in wf_cmds])
+		bat = mod.build_bat(steps, "X", "L")
+		pos = -1
+		for c in cmds:
+			self.assertGreater(bat.find(c), pos, c)
+			pos = bat.find(c)
+		self.assertIn("\r\necho STEP 1 ", bat)
+		self.assertIn("\r\necho RESULT 1 %errorlevel%\r\n", bat)
+		import tempfile
+		with tempfile.NamedTemporaryFile() as f:
+			f.write(b"a\n")
+			f.flush()
+			t1, off = mod.new_text(f.name, 0)
+			f.write(b"b\n")
+			f.flush()
+			t2, off2 = mod.new_text(f.name, off)
+		self.assertEqual((t1, t2, off2), ("a\n", "b\n", 4))
 
 
 if __name__ == "__main__":

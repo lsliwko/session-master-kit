@@ -20,7 +20,7 @@ KIT = os.path.join(ROOT, "session-master-kit")
 WINDOWS = os.name == "nt"
 _IGNORE = shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "plugins", "briefs", ".state", "session-master*.json")
 
-_spec = importlib.util.spec_from_file_location("kit_cfg_providers", os.path.join(KIT, "providers.py"))
+_spec = importlib.util.spec_from_file_location("kit_cfg_providers", os.path.join(KIT, "providers", "__init__.py"))
 P = importlib.util.module_from_spec(_spec)
 sys.modules["kit_cfg_providers"] = P
 _spec.loader.exec_module(P)
@@ -268,28 +268,23 @@ class ShellScripts(Project):
 			time.sleep(0.2)
 		self.fail("dashboard still listening after --stop")
 
-	def test_update_from_a_local_clone(self):
-		"""update.sh fast-forwards its checkout from a file:// remote, installs into the project and keeps the project's config."""
-		if not shutil.which("git"):
-			self.skipTest("git not available")
-		origin = os.path.join(self.tmp, "origin")
-		shutil.copytree(ROOT, origin, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", ".state"))
-		git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
-		for cmd in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "base"]):
-			subprocess.run(git + cmd, cwd=origin, check=True, capture_output=True)
-		clone = os.path.join(self.tmp, "clone")
-		subprocess.run(["git", "clone", "-q", "file://" + origin, clone], check=True, capture_output=True)
-		self.write(os.path.join(origin, "session-master-kit", "zz-marker.txt"), "marker\n")
-		for cmd in (["add", "-A"], ["commit", "-q", "-m", "more"]):
-			subprocess.run(git + cmd, cwd=origin, check=True, capture_output=True)
+	def test_update_from_a_local_archive(self):
+		"""update.sh downloads a kit zip (file:// URL), installs into the project and keeps the project's config."""
+		import zipfile
+		zpath = os.path.join(self.tmp, "kit-main.zip")
+		with zipfile.ZipFile(zpath, "w") as z:
+			for dirpath, dirs, files in os.walk(ROOT):
+				dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", ".state", "tests", "bench", "docs", "examples")]
+				for f in files:
+					full = os.path.join(dirpath, f)
+					z.write(full, "session-master-kit-main/" + os.path.relpath(full, ROOT).replace(os.sep, "/"))
+			z.writestr("session-master-kit-main/session-master-kit/zz-marker.txt", "marker\n")
 		mine = "// keep me\n{ todo_file: 'MINE.md', }\n"
 		self.write(os.path.join(self.kit, "session-master-config.json"), mine)
-		dry = self.script("update.sh", "--dir", self.proj, "--no-pull", "--dry-run", root=clone)
-		self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
-		self.assertFalse(os.path.exists(os.path.join(self.kit, "zz-marker.txt")))
-		r = self.script("update.sh", "--dir", self.proj, root=clone)
+		env = dict(self.env, SESSION_MASTER_UPDATE_URL="file://" + zpath)
+		r = self.script("update.sh", "--dir", self.proj, env=env)
 		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-		self.assertTrue(os.path.isfile(os.path.join(clone, "session-master-kit", "zz-marker.txt")), "checkout was pulled")
+		self.assertIn("downloaded", r.stdout)
 		self.assertTrue(os.path.isfile(os.path.join(self.kit, "zz-marker.txt")), "project was updated")
 		with open(os.path.join(self.kit, "session-master-config.json"), encoding="utf-8", newline="") as f:
 			self.assertEqual(f.read(), mine)

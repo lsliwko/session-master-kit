@@ -1,0 +1,23 @@
+/* Session Master Kit dashboard v2: the few rules Tabler does not provide. */
+[x-cloak] { display: none !important; }
+.d-contents { display: contents; }
+/* Panel grid: every height is n rows of 64px plus the 16px gaps between them, so two small panels are exactly as tall as one medium. */
+.panel-grid { display: grid; grid-template-columns: minmax(0, 1fr); grid-auto-rows: 64px; grid-auto-flow: row dense; gap: 16px; }
+.panel-small { grid-row: span 3; }
+.panel-medium { grid-row: span 6; }
+.panel-large { grid-row: span 9; }
+.panel-extra-large { grid-row: span 12; }
+@media (min-width: 1200px) { .panel-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .panel-wide { grid-column: 1 / -1; } }
+.panel-grid > [data-panel] > .card { height: 100%; }
+.panel-body { flex: 1 1 0; min-height: 0; overflow: auto; }
+.panel-chart .panel-body { display: flex; flex-direction: column; }
+.gear { font-size: 1.1rem; line-height: 1; }
+.card-header { cursor: grab; }
+.sortable-ghost { opacity: .4; }
+.cursor-pointer { cursor: pointer; }
+.kpi-label { font-size: .75rem; text-transform: uppercase; color: var(--tblr-secondary); }
+.chart { flex: 1 0 200px; }
+.chart-heat { flex: none; min-height: 60px; }
+.pre-wrap { white-space: pre-wrap; word-break: break-word; }
+.console { max-height: 60vh; overflow: auto; white-space: pre-wrap; font-size: .75rem; }
+@media (max-width:576px){.card-header{flex-wrap:wrap;row-gap:.5rem}.card-actions{flex-wrap:wrap;justify-content:flex-end}}

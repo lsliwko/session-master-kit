@@ -20,6 +20,8 @@ os.environ.pop("MASTER_TASKS_FILE", None)	# the fixtures write their own docs/op
 def load(name):
 	"""Import the kit module NAME from its file."""
 	path = kit / (name + ".py")
+	if not path.is_file():
+		path = kit / name / "__init__.py"	# a package such as providers/
 	spec = importlib.util.spec_from_file_location(name, path)
 	module = importlib.util.module_from_spec(spec)
 	spec.loader.exec_module(module)
@@ -34,8 +36,10 @@ def setUpModule():
 	root = Path(__file__).resolve().parents[1]
 	kit = Path(tmp.name) / "session-master-kit"
 	(kit / "plugins").mkdir(parents=True)
-	for script in ("master.py", "master_lock.py", "master_state.py", "master_hooks.py", "master_tooling.py", "master_plugins.py", "providers.py", "provider_quota.py"):
-		shutil.copy(root / "session-master-kit" / script, kit)
+	spec = importlib.util.spec_from_file_location("kitcopy", root / "tests" / "kitcopy.py")
+	kitcopy = importlib.util.module_from_spec(spec)
+	spec.loader.exec_module(kitcopy)
+	kitcopy.copy_kit(str(kit))	# the whole kit tree (a new module or providers/<name>.py needs no test edit)
 	shutil.copy(root / "examples/plugins/task_progress.py", kit / "plugins")
 	tp = load("plugins/task_progress")
 	providers = load("providers")
@@ -56,7 +60,7 @@ class LoopCheck(unittest.TestCase):
 		with contextlib.closing(sqlite3.connect(self.root / "task_progress.db", isolation_level=None)) as db:
 			tp._init_db(db)
 			db.executemany("INSERT INTO task_progress(task_id,state,updated_at,importance) VALUES(?,?,?,?)",
-			               [(3, "in_progress", 700, "high"), (4, "review", 701, "medium"),
+			               [(3, "in_progress", -300, "high"), (4, "review", 701, "medium"),
 			                (5, "blocked", 300, "medium"), (6, "idle", 300, "critical"),
 			                (7, "done", 1, "high")])
 		api = Mock(project_dir=str(self.root), state_dir=str(self.root), state_path=self.root.joinpath)
@@ -224,7 +228,7 @@ class LoopPush(unittest.TestCase):
 		rc, _ = self.run_in(lambda: None)
 		lines = self.run_in(self.prompt, "hi", {})[0]
 		self.assertTrue(any("start T6, T1 now IN PARALLEL" in l for l in lines))
-		self.assertTrue(any("task T3 stalled >5 min: check with sub-agent" in l for l in lines))
+		self.assertTrue(any("task T3 stalled >20 min: check with sub-agent" in l for l in lines))
 		first = self.run_in(self.stop, {})[0]
 		self.assertTrue(first)
 		self.assertIsNone(self.run_in(self.stop, {})[0], "same stop nudge is not repeated within 30 s")

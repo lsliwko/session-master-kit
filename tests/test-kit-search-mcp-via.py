@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """MCP search metrics (`via`), dashboard CLI/MCP split, `smk setup --mcp` merge and reread-guard `search_dir`."""
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -30,10 +31,10 @@ class McpVia(unittest.TestCase):
         (self.proj / "docs/a.md").write_text("# Alpha\n\nalpha searchable text\n")
         self.kit = self.proj / "session-master-kit"
         self.kit.mkdir()
-        for source in [*KIT.glob("*.py"), KIT / "VERSION"]:
-            shutil.copy(source, self.kit)
-        shutil.copytree(KIT / "assets", self.kit / "assets")
-        shutil.copytree(KIT / "templates", self.kit / "templates")
+        spec = importlib.util.spec_from_file_location("kitcopy", Path(__file__).resolve().parent / "kitcopy.py")
+        kitcopy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(kitcopy)
+        kitcopy.copy_kit(str(self.kit), str(KIT))	# the whole kit tree (scripts, providers/, assets/, templates/)
         self.env = {k: v for k, v in os.environ.items() if k not in ENV_DROP}
         self.env.update(CLAUDE_PROJECT_DIR=str(self.proj), CLAUDE_MASTER_DIR=str(self.tmp / "state"),
                         CLAUDE_RAG_DIR=str(self.tmp / "rag"), MASTER_NO_STATS="1")
@@ -75,10 +76,6 @@ class McpVia(unittest.TestCase):
         self.assertEqual(reads["doc-search"]["read_count"], 1)
         self.assertEqual(reads["doc-search via MCP"]["read_count"], 1)
         self.assertEqual(reads["doc-search via MCP"]["empty_reads"], 1)
-        page = subprocess.run([sys.executable, "-I", str(self.kit / "dashboard.py"), "--once"], cwd=self.proj, env=self.env,
-                              capture_output=True, text=True, timeout=60, check=True).stdout
-        for label in ("Docs RAG (CLI)", "Docs RAG (MCP)", "Code RAG (CLI)", "Code RAG (MCP)"):
-            self.assertIn(label, page)
 
     def test_setup_mcp_merge(self):
         """`smk setup --mcp` adds the server, keeps other servers, and is idempotent."""

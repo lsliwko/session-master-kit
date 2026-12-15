@@ -18,9 +18,12 @@ older than `context_tuning.max_age_hours` and the statistics changed):
   context, files read again, summary), R = r_cc W + r_out S, h = 1 (the summary request reads the full context once).
   Inputs are medians over the main-session rows of one model that ended within the last `window_days` days. The recommendation is
   rounded down to 10k and kept between the floor (`min_hard_limit` for the model's tier, and at least twice the start context) and
-  the ceiling (`max_hard_limit`, default the configured main_context hard limit; never above the model's context window). The active
-  limit moves only when the recommendation differs from it by more than `change_threshold`. Every saved recompute appends one line
-  per model to <state>/context-tune-history.jsonl.
+  the ceiling (`max_hard_limit`, default the configured main_context hard limit; never above the model's context window). The tuning
+  only RECOMMENDS (`recommended`, `recommended_soft`, with the cost per request of both): a recompute never moves the active limit
+  (`hard`, `soft`) of a model. A limit becomes active by `apply_limits` (dashboard button, `master.py context-tune --apply MODEL`, or
+  typed values): it is stored with `applied: true`, wins over the provider-wide limit, works with the tuning off, and survives every
+  recompute. `change_threshold` only sets the share by which a recommendation counts as noticeably different (`differs`). Every
+  saved recompute and every apply appends one line per model to <state>/context-tune-history.jsonl.
 
 Compaction safety: the PreCompact hook (`master.py event-hook`) writes a snapshot of the master role (name, pid, fence token, session
 id), the running sub-agents and the handover path to <state>/compact-snapshot.json; SessionStart with source `compact`
@@ -32,8 +35,29 @@ import json
 import math
 import os
 import statistics
+import sys
 import time
 from datetime import datetime, timezone
+
+
+def _load_platform_compat():
+	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
+	mod = sys.modules.get("smk_platform_compat")
+	if mod is None:
+		import importlib.util as _ilu
+		prev = sys.dont_write_bytecode
+		sys.dont_write_bytecode = True
+		try:
+			spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
+			mod = _ilu.module_from_spec(spec)
+			sys.modules["smk_platform_compat"] = mod
+			spec.loader.exec_module(mod)
+		finally:
+			sys.dont_write_bytecode = prev
+	return mod
+
+
+PC = _load_platform_compat()
 
 TUNED_FILE = "context-limits.json"
 HISTORY_FILE = "context-tune-history.jsonl"
@@ -46,9 +70,9 @@ DEFAULT_TUNE = {
 	"enabled": False,	# opt-in: the hooks use tuned limits and recompute them only when true (context-tune always works)
 	"min_hard_limit": {"top": 200000, "deep": 200000, "mid": 150000, "light": 100000, "default": 200000},	# floor per model tier
 	"max_hard_limit": None,	# ceiling (int or per-tier dict); None = the configured main_context hard limit of the provider
-	"model_windows": {},	# {model id substring: context window} over DEFAULT_MODEL_WINDOWS; the ceiling never exceeds it
+	"model_windows": {},	# {model id substring: context window} over default_model_windows(); the ceiling never exceeds it
 	"window_days": 7,	# rolling window: only sessions that ended in the last N days (0 = all)
-	"change_threshold": 0.10,	# the active limit moves only when the recommendation differs by more than this share
+	"change_threshold": 0.10,	# a recommendation counts as `differs` from the active limit beyond this share (nothing moves by itself)
 	"min_sessions": 3,	# main sessions of one model in the window needed before a limit is recommended for it
 	"min_requests": 20,	# shorter sessions say little about growth and are skipped
 	"warmup_requests": 10,	# first requests of a fresh session counted as restart cost, not useful work (1..START_REQUESTS)
@@ -58,30 +82,58 @@ DEFAULT_TUNE = {
 	"summary_tokens": 8000,	# S: output tokens of the compaction summary
 	"max_age_hours": 24,	# the hook recomputes when the cached result is older than this and the ledger changed
 	"history_max_lines": 2000,	# the history file is cut to its newest lines beyond this
-	"compact_buffer": 30000,	# `--apply-claude` writes autoCompactWindow = hard limit + this, so Claude Code's own compaction lands after the soft/hard limits
+	"compact_buffer": 45000,	# `--apply-claude` writes autoCompactWindow = hard limit + this: ~33k margin (Provider.COMPACT_MARGIN) + pending input, so Claude Code compacts after the hard limit
 }
 TIERS = ("top", "deep", "mid", "light", "default")
 
-# Context window per model id substring (longest match wins; config `context_tuning.model_windows` overrides). Unknown models: no cap.
-DEFAULT_MODEL_WINDOWS = {
-	"haiku": 200000, "sonnet": 1000000, "opus": 1000000, "fable": 1000000,
-	"gemini": 1000000, "gpt-5": 400000, "codex": 400000, "o3": 200000,
-	"deepseek": 128000, "qwen": 128000, "llama": 128000,
-}
-CLAUDE_MIN_WINDOW = 100000	# smallest autoCompactWindow Claude Code accepts
-CLAUDE_COMPACT_MARGIN = 35000	# Claude Code compacts about 33k tokens below the window (400k -> ~367k); rounded up
+_REGISTRY = None	# the providers registry: set by the loader (providers/__init__.py) or loaded once by _providers()
 
-# Manual compaction command per provider (typed by the user; no provider lets a hook or the model start it).
-COMPACT_COMMANDS = {"claude": "/compact", "gpt": "/compact", "gemini": "/compress", "copilot": "/compact", "opencode": "/compact"}
 
-# Native auto-compaction threshold setting per provider, shown by `context-tune` (the kit writes only the Claude setting).
-COMPACT_SETTINGS = {
-	"claude": "modelSettings.<model>.autoCompactWindow in .claude/settings.local.json (>= 100000; `context-tune --apply-claude`)",
-	"gpt": "model_auto_compact_token_limit = <hard> in the Codex config.toml",
-	"gemini": "model.compressionThreshold = <hard / model window> in the Gemini CLI settings.json (fraction; restart needed)",
-	"opencode": "compaction.buffer in opencode.json (share of the window kept free)",
-	"copilot": "no setting: Copilot CLI compacts at about 80-95 % of the window",
-}
+def _providers():
+	"""Return the providers registry (providers/__init__.py of this folder, loaded once per kit folder), or None when it cannot be loaded."""
+	global _REGISTRY
+	if _REGISTRY is None:
+		key = "smk_providers:" + os.path.dirname(os.path.abspath(__file__))
+		mod = sys.modules.get(key)
+		if mod is None:
+			import importlib.util as _ilu
+			prev = sys.dont_write_bytecode
+			sys.dont_write_bytecode = True
+			try:
+				spec = _ilu.spec_from_file_location(key, os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers", "__init__.py"))
+				mod = _ilu.module_from_spec(spec)
+				spec.loader.exec_module(mod)
+				sys.modules[key] = mod
+			except Exception:
+				return None
+			finally:
+				sys.dont_write_bytecode = prev
+		_REGISTRY = mod
+	return _REGISTRY
+
+
+def _provider_attr(provider, attr):
+	"""Return the attribute ATTR of the registered provider PROVIDER, or "" for an unknown provider or without the registry."""
+	P = _providers()
+	prov = P.get_provider(provider) if P is not None else None
+	return getattr(prov, attr, "") if prov is not None else ""
+
+
+def default_model_windows():
+	"""Return the context window per model id substring of every registered provider (Provider.MODEL_WINDOWS, merged).
+
+	The longest matching key wins; config `context_tuning.model_windows` overrides it. Unknown models: no cap.
+	"""
+	P = _providers()
+	out = {}
+	for prov in (P.iter_providers() if P is not None else ()):
+		out.update(prov.MODEL_WINDOWS)
+	return out
+
+
+def compact_setting(provider):
+	"""Return where PROVIDER sets its native auto-compaction threshold (Provider.COMPACT_SETTING), or "" when none is known."""
+	return _provider_attr(provider, "COMPACT_SETTING")
 
 
 def _is_num(v):
@@ -135,7 +187,7 @@ COMPACT_READY_DEFAULTS = {
 	"require_idle": True,	# the hard-limit compaction request waits until the master is idle and ready (`master.py compact-ready`)
 	"check_handover": True,	# a stale handover defers the compaction
 	"idle_seconds": 30,	# no model request for this long (checked by the hook; `compact-ready --transcript`)
-	"native_margin": 15000,	# Claude Code's own window sits this far above the kit's hard limit + CLAUDE_COMPACT_MARGIN
+	"native_margin": 15000,	# Claude Code's own window sits this far above the kit's hard limit + Provider.COMPACT_MARGIN
 	"ready_timeout": 6,	# seconds the hook waits for the readiness check; on a timeout or error it behaves as READY
 }
 
@@ -197,8 +249,8 @@ def compact_readiness(facts, cfg):
 
 
 def compact_command(provider):
-	"""Return the manual compaction command of PROVIDER (`/compact`, `/compress`), or None when the kit knows none."""
-	return COMPACT_COMMANDS.get((provider or "").lower())
+	"""Return the manual compaction command of PROVIDER (Provider.COMPACT_COMMAND, typed by the user), or None when the kit knows none."""
+	return _provider_attr(provider, "COMPACT_COMMAND") or None
 
 
 def model_tier(model, provider, tiers=None):
@@ -216,11 +268,8 @@ def model_tier(model, provider, tiers=None):
 			best = (len(alias), tier)
 	if best:
 		return best[1]
-	for words, tier in ((("fable",), "deep"), (("opus",), "top"), (("haiku", "nano", "lite"), "light"),
-	                    (("sonnet", "mini", "flash"), "mid")):
-		if any(w in name for w in words):
-			return tier
-	return "default"
+	P = _providers()
+	return (P.family_tier(name) if P is not None else "") or "default"
 
 
 def _key_in_name(key, name):
@@ -238,9 +287,9 @@ def _key_in_name(key, name):
 
 
 def model_window(model, windows=None):
-	"""Return the context window of MODEL (longest matching key of WINDOWS, then of DEFAULT_MODEL_WINDOWS), or None when unknown."""
+	"""Return the context window of MODEL (longest matching key of WINDOWS, then of default_model_windows()), or None when unknown."""
 	name = str(model or "").lower()
-	for table in (windows or {}, DEFAULT_MODEL_WINDOWS):
+	for table in (windows or {}, default_model_windows()):
 		for k in sorted(table, key=len, reverse=True):
 			if k and _key_in_name(k.lower(), name):
 				return int(table[k])
@@ -293,7 +342,10 @@ def session_samples(rows, min_requests=20):
 
 	Only rows of kind "session" with at least MIN_REQUESTS requests and a real model id are used. A sample holds base, peak,
 	requests, output per request, end time and the per-request tokens of the first requests (`start_requests`, or None).
+	A row without a provider counts for the registry's DEFAULT_PROVIDER.
 	"""
+	P = _providers()
+	default_provider = P.DEFAULT_PROVIDER if P is not None else ""
 	out = {}
 	for r in rows:
 		if not isinstance(r, dict) or r.get("kind") != "session":
@@ -310,7 +362,7 @@ def session_samples(rows, min_requests=20):
 		start = r.get("start_requests")
 		if not (isinstance(start, list) and all(isinstance(x, list) and len(x) == 4 for x in start)):
 			start = None
-		out.setdefault((r.get("provider") or "claude", model), []).append({
+		out.setdefault((r.get("provider") or default_provider, model), []).append({
 			"base": base, "peak": peak, "requests": n, "out": out_tokens / n, "end": row_end(r), "start": start})
 	return out
 
@@ -348,10 +400,10 @@ def recommend(rows, config, model_rates, hard_for=None, now=None, prev=None, tie
 	"""Return the tuning document for the ledger ROWS.
 
 	CONFIG is the kit config (context_tuning, main_context); MODEL_RATES(model) returns (input, cache_read, cache_creation, output)
-	USD per 1M tokens or None; HARD_FOR(provider) returns the configured (soft, hard); PREV is the previous document (its active
-	limits are kept while the new recommendation stays within `change_threshold`, and kept for models without enough data now);
-	TIERS is the provider tier table for the floor per tier. Models without prices or with too few sessions in the window are listed
-	with a `skipped` reason.
+	USD per 1M tokens or None; HARD_FOR(provider) returns the configured (soft, hard); PREV is the previous document: its active
+	limits (`hard`, `soft`, `applied`) are always carried over unchanged, also for models without enough data now. A model without a
+	previous limit has none (the configured limits apply). TIERS is the provider tier table for the floor per tier. Models without
+	prices or with too few sessions in the window are listed with a `skipped` reason.
 	"""
 	cfg = config if isinstance(config, dict) else {}
 	main_cfg = cfg.get("main_context") if isinstance(cfg.get("main_context"), dict) else {}
@@ -374,6 +426,10 @@ def recommend(rows, config, model_rates, hard_for=None, now=None, prev=None, tie
 		old_hard = old.get("hard") if type(old.get("hard")) is int and old.get("hard") > 0 else None
 		entry = {"provider": prov, "tier": tier, "sessions": len(recent), "sessions_total": len(samples), "ceiling": ceiling,
 		         "window": window, "previous": old_hard}
+		if old_hard and type(old.get("soft")) is int and old["soft"] > 0:
+			entry.update({"hard": old_hard, "soft": old["soft"]})	# the active limit never moves here
+			if old.get("applied") is True:
+				entry["applied"] = True
 		rates = model_rates(model)
 		if len(recent) < tune["min_sessions"]:
 			entry["skipped"] = "%d session(s) in the window (%s), %d needed" % (
@@ -381,8 +437,8 @@ def recommend(rows, config, model_rates, hard_for=None, now=None, prev=None, tie
 		elif not rates or not rates[1]:
 			entry["skipped"] = "no cache-read price for this model (config \"pricing\")"
 		if "skipped" in entry:
-			if old_hard and type(old.get("soft")) is int:
-				entry.update({"hard": old_hard, "soft": old["soft"], "kept": True})
+			if "hard" in entry:
+				entry["kept"] = True
 			doc["models"][model] = entry
 			continue
 		r_cr, r_cc, r_out = rates[1] / 1e6, rates[2] / 1e6, rates[3] / 1e6
@@ -400,25 +456,29 @@ def recommend(rows, config, model_rates, hard_for=None, now=None, prev=None, tie
 		opt = optimal_limit(warm, growth, restart_usd / r_cr, handover_n)
 		floor = min(max(tier_limit(tune["min_hard_limit"], tier) or 0, 2 * base), ceiling)
 		rec = max(min(_round_down(opt), ceiling), floor)
-		held = bool(old_hard and floor <= old_hard <= ceiling and abs(rec - old_hard) <= float(tune["change_threshold"]) * old_hard)
-		hard = old_hard if held else rec
 		ratio = float(soft_cfg) / float(hard_cfg) if hard_cfg else 2.0 / 3.0
-		soft = _round_down(base + (hard - base) * min(max(ratio, 0.1), 1.0), 1000) if hard > base else hard
-		if held and type(old.get("soft")) is int and old["soft"] < hard:
-			soft = old["soft"]
+		rec_soft = _round_down(base + (rec - base) * min(max(ratio, 0.1), 1.0), 1000) if rec > base else rec
 
 		def cost(limit):
 			"""Return the cost per useful request when restarting at LIMIT."""
 			return cost_per_request(limit, warm, growth, r_cr, restart_usd, handover_n, fixed)
 
-		at_ceiling, at_hard = cost(ceiling), cost(hard)
+		at_ceiling, at_rec = cost(ceiling), cost(rec)
+		at_active = cost(old_hard) if old_hard and old_hard > warm else None
 		entry.update({"measured": sum(1 for p in per if p[3]), "base": base, "warm": warm, "growth": round(growth, 1),
 		              "output_per_request": int(out_req), "restart_usd": round(restart_usd, 4), "handover_requests": handover_n,
-		              "optimum": int(opt), "floor": floor, "recommended": rec, "hard": hard, "soft": soft,
-		              "held": held, "changed": bool(old_hard and hard != old_hard),
-		              "usd_per_request_at_ceiling": round(at_ceiling, 4), "usd_per_request": round(at_hard, 4),
-		              "saving_pct": round(100.0 * (at_ceiling - at_hard) / at_ceiling, 1) if at_ceiling > 0 else 0.0})
+		              "optimum": int(opt), "floor": floor, "recommended": rec, "recommended_soft": rec_soft,
+		              "differs": bool(old_hard and abs(rec - old_hard) > float(tune["change_threshold"]) * old_hard),
+		              "cache_read_usd_per_token": r_cr, "fixed_usd": round(fixed, 6),
+		              "usd_per_request_at_ceiling": round(at_ceiling, 4), "usd_per_request_recommended": round(at_rec, 4),
+		              "saving_pct": round(100.0 * (at_ceiling - at_rec) / at_ceiling, 1) if at_ceiling > 0 else 0.0})
+		if at_active is not None:
+			entry["usd_per_request"] = round(at_active, 4)	# at the active limit
 		doc["models"][model] = entry
+	for model, e in ((prev or {}).get("models") or {}).items():	# an applied limit survives a model that has no statistics now
+		if model not in doc["models"] and isinstance(e, dict) and e.get("applied") is True and type(e.get("hard")) is int and type(e.get("soft")) is int:
+			doc["models"][model] = {k: e[k] for k in ("provider", "hard", "soft", "applied") if k in e}
+			doc["models"][model]["kept"] = True
 	return doc
 
 
@@ -438,17 +498,38 @@ def run_tune(state, config, P, ledger=None, save=True, now=None):
 		return int(lim["soft"]), int(lim["hard"])
 
 	pricing = cfg.get("pricing") if isinstance(cfg.get("pricing"), dict) else None
-	prev = load_tuned(state)
 	try:
 		tiers = P.model_tiers(cfg)
 	except Exception:
 		tiers = None
-	doc = recommend(rows, cfg, lambda m: P.model_rates(m, pricing), hard_for, now, prev=prev, tiers=tiers)
-	doc["ledger_rows"] = len(rows)
-	if save:
-		save_tuned(state, doc, P.write_atomic)
-		append_history(state, doc, tune_config(cfg)["history_max_lines"])
+	with _state_lock(state, save):	# load + save under the lock of apply_limits: a parallel apply is never lost
+		prev = load_tuned(state)
+		doc = recommend(rows, cfg, lambda m: P.model_rates(m, pricing), hard_for, now, prev=prev, tiers=tiers)
+		doc["ledger_rows"] = len(rows)
+		if save:
+			save_tuned(state, doc, P.write_atomic)
+			append_history(state, doc, tune_config(cfg)["history_max_lines"])
 	return doc
+
+
+class _NoLock:
+	"""Context manager that locks nothing (dry runs and a missing providers registry)."""
+
+	def __enter__(self):
+		"""Enter without locking."""
+		return self
+
+	def __exit__(self, *exc):
+		"""Leave without releasing anything."""
+		return False
+
+
+def _state_lock(state, wanted=True):
+	"""Return the context manager that holds the lock file of <STATE>/context-limits.json (providers.file_lock; none when WANTED is false)."""
+	P = _providers()
+	if not wanted or P is None or not hasattr(P, "file_lock"):
+		return _NoLock()
+	return P.file_lock(tuned_path(state))
 
 
 def read_ledger(path):
@@ -473,7 +554,7 @@ def history_path(state):
 
 def history_rows(doc):
 	"""Return the history lines of the tuning document DOC: one per model (time, old/new limit, inputs, sample size)."""
-	keys = ("provider", "tier", "previous", "hard", "soft", "recommended", "optimum", "held", "changed", "kept", "skipped",
+	keys = ("provider", "tier", "previous", "hard", "soft", "applied", "recommended", "recommended_soft", "optimum", "differs", "kept", "skipped",
 	        "sessions", "measured", "base", "warm", "growth", "restart_usd", "floor", "ceiling")
 	out = []
 	for model, e in sorted((doc.get("models") or {}).items()):
@@ -498,7 +579,7 @@ def append_history(state, doc, max_lines=2000):
 				tmp = path + ".tmp"
 				with open(tmp, "w", encoding="utf-8") as f:
 					f.writelines(lines[-int(max_lines):])
-				os.replace(tmp, path)
+				PC.replace_atomic(tmp, path)
 	except (OSError, TypeError, ValueError):
 		pass
 
@@ -521,28 +602,28 @@ def read_history(state, n=20, model=None):
 
 
 def active_summary(state, config):
-	"""Return {enabled, computed, models: {model: {hard, soft, previous, changed}}} of the cached tuning result (for the dashboard)."""
+	"""Return {enabled, computed, models: {model: {hard, soft, previous, applied, kept}}} of the active limits in the cached tuning result (for the dashboard)."""
 	tune = tune_config(config)
 	doc = load_tuned(state)
 	models = {}
 	for model, e in sorted((doc.get("models") or {}).items()):
 		if isinstance(e, dict) and type(e.get("hard")) is int:
-			models[model] = {k: e.get(k) for k in ("provider", "hard", "soft", "previous", "changed", "kept")}
+			models[model] = {k: e.get(k) for k in ("provider", "hard", "soft", "previous", "applied", "kept")}
 	return {"enabled": tune["enabled"], "computed": doc.get("computed") or "", "models": models}
 
 
-def claude_windows(doc, config, settings, P):
-	"""Return {model: autoCompactWindow} for the Claude models of the tuning document DOC.
+def compact_windows(provider, doc, config, settings, P):
+	"""Return {model: native auto-compaction window} for the PROVIDER models of the tuning document DOC (Provider.compact_window).
 
-	The hard limit per model is the dashboard's provider_rules.claude.master_context when set, else the tuned limit (tuning enabled),
-	else the ceiling, plus `context_tuning.compact_buffer` (default 30000). With the idle-ready compaction on (auto_compact, require_idle) the window keeps `native_margin` above the
-	hard limit plus Claude Code's own margin, so the kit's request comes first (claude_window).
+	The hard limit per model is the dashboard's provider_rules.<provider>.master_context when set, else the tuned limit (tuning enabled),
+	else the ceiling, plus `context_tuning.compact_buffer` (default 45000). With the idle-ready compaction on (auto_compact, require_idle)
+	the window keeps `native_margin` above the hard limit plus the host's own margin, so the kit's request comes first.
 	"""
 	cfg = config if isinstance(config, dict) else {}
 	cap_cfg = cfg.get("context_cap") if isinstance(cfg.get("context_cap"), dict) else {}
-	cap = int(P.resolve_provider_limits(cap_cfg, provider="claude", defaults={"tokens": 150000}).get("tokens") or 150000)
+	cap = int(P.resolve_provider_limits(cap_cfg, provider=provider, defaults={"tokens": 150000}).get("tokens") or 150000)
 	rules = (settings or {}).get("provider_rules") if isinstance(settings, dict) else None
-	rule = (rules or {}).get("claude") if isinstance(rules, dict) else None
+	rule = (rules or {}).get(provider) if isinstance(rules, dict) else None
 	fixed = rule.get("master_context") if isinstance(rule, dict) and type(rule.get("master_context")) is int else None
 	tune = tune_config(cfg)
 	tuned_on = tune["enabled"]
@@ -551,10 +632,15 @@ def claude_windows(doc, config, settings, P):
 	native_margin = ccfg["native_margin"] if ccfg["mode"] == "compact" and ccfg["require_idle"] else None
 	out = {}
 	for model, e in sorted((doc.get("models") or {}).items()):
-		if isinstance(e, dict) and e.get("provider") == "claude":
+		if isinstance(e, dict) and e.get("provider") == provider:
 			hard = fixed or (e.get("hard") if tuned_on and e.get("hard") else e.get("ceiling") or 300000)
-			out[model] = claude_window(int(hard) + buffer, cap, native_margin)
+			out[model] = P.get_provider(provider).compact_window(int(hard) + buffer, cap, native_margin)
 	return out
+
+
+def claude_windows(doc, config, settings, P):
+	"""Return compact_windows() of the provider "claude" (`context-tune --apply-claude`, config `claude_settings`)."""
+	return compact_windows("claude", doc, config, settings, P)
 
 
 def tuned_path(state):
@@ -579,13 +665,77 @@ def save_tuned(state, doc, write_atomic):
 
 
 def tuned_limits(state, model, config=None):
-	"""Return (soft, hard) tuned for MODEL in STATE, or None (tuning not enabled in CONFIG, no result, or model without a limit)."""
-	if not model or not tune_config(config)["enabled"]:
+	"""Return (soft, hard) of the active limit of MODEL in STATE, or None (no active limit, or an unapplied one while the tuning is off in CONFIG)."""
+	if not model:
 		return None
 	e = (load_tuned(state).get("models") or {}).get(model)
 	if isinstance(e, dict) and type(e.get("hard")) is int and type(e.get("soft")) is int and e["hard"] > 0:
+		if e.get("applied") is True or tune_config(config)["enabled"]:
+			return e["soft"], e["hard"]
+	return None
+
+
+def applied_limits(state, model):
+	"""Return (soft, hard) applied for MODEL (`apply_limits`: dashboard, `context-tune --apply`), or None; independent of `context_tuning.enabled`."""
+	e = (load_tuned(state).get("models") or {}).get(model) if model else None
+	if isinstance(e, dict) and e.get("applied") is True and type(e.get("hard")) is int and type(e.get("soft")) is int and e["hard"] > 0:
 		return e["soft"], e["hard"]
 	return None
+
+
+def cost_at(entry, limit):
+	"""Return the cost per useful request (USD) of restarting at LIMIT, from the inputs stored in the tuning ENTRY of a model, or None."""
+	try:
+		warm, growth, r_cr = float(entry["warm"]), float(entry["growth"]), float(entry["cache_read_usd_per_token"])
+		restart, n, fixed = float(entry["restart_usd"]), float(entry["handover_requests"]), float(entry["fixed_usd"])
+	except (KeyError, TypeError, ValueError):
+		return None
+	if not _is_num(limit) or limit <= warm:
+		return None
+	return cost_per_request(limit, warm, growth, r_cr, restart, n, fixed)
+
+
+def check_limits(config, model, hard, soft):
+	"""Return (hard, soft) as ints when they are valid limits for MODEL, else raise ValueError: positive whole numbers, soft <= hard, hard within the model window."""
+	for name, v in (("hard", hard), ("soft", soft)):
+		if type(v) is not int or v <= 0:
+			raise ValueError("The %s limit must be a positive whole number of tokens" % name)
+	if soft > hard:
+		raise ValueError("The soft limit must not be above the hard limit")
+	window = model_window(model, tune_config(config)["model_windows"])
+	if window and hard > window:
+		raise ValueError("The hard limit must not be above the context window of %s (%d tokens)" % (model, window))
+	return hard, soft
+
+
+def apply_limits(state, config, model, hard, soft, write_atomic, provider="", now=None):
+	"""Make (HARD, SOFT) the active limit of MODEL: `hard`, `soft` and `applied: true` in its entry of <STATE>/context-limits.json.
+
+	Creates the entry (with PROVIDER) when missing, keeps every other field and entry, appends one history line, and returns the
+	entry. Raises ValueError for an empty model or invalid limits (check_limits) and writes nothing then. The read-modify-write runs
+	under the lock of the state file, so a parallel recompute (run_tune) neither loses it nor is lost.
+	"""
+	model = str(model or "").strip()
+	if not model:
+		raise ValueError("A model is required")
+	hard, soft = check_limits(config, model, hard, soft)
+	now = time.time() if now is None else now
+	with _state_lock(state):
+		doc = load_tuned(state)
+		models = doc.setdefault("models", {})
+		if not isinstance(models, dict):
+			models = doc["models"] = {}
+		entry = models.get(model) if isinstance(models.get(model), dict) else {}
+		old = entry.get("hard") if type(entry.get("hard")) is int else None
+		entry.update({"hard": hard, "soft": soft, "applied": True, "previous": old})
+		if provider:
+			entry["provider"] = provider
+		entry.pop("kept", None)
+		models[model] = entry
+		save_tuned(state, doc, write_atomic)
+		append_history(state, {"computed": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now)), "mode": doc.get("mode"),
+		                       "models": {model: entry}}, tune_config(config)["history_max_lines"])
+	return entry
 
 
 def is_stale(state, config, ledger=None, now=None):
@@ -683,48 +833,36 @@ def reinject_text(snap, lock_line=None, agents=None, kit_rel="session-master-kit
 
 
 def claude_window(hard, agent_cap, native_margin=None):
-	"""Return the Claude Code autoCompactWindow for a master HARD limit: at least 100000 and at least AGENT_CAP + the ~33k margin.
-
-	The window applies to sub-agents of the same model too; keeping it above the sub-agent cap lets them reach their context-cap
-	message before Claude Code compacts them. With NATIVE_MARGIN (idle-ready compaction) the window is also at least
-	HARD + CLAUDE_COMPACT_MARGIN + NATIVE_MARGIN: Claude Code compacts about 33k below the window, so its own compaction only fires
-	after the master's hard limit and the kit decides when to compact.
-	"""
-	floor = max(CLAUDE_MIN_WINDOW, int(hard), int(agent_cap) + CLAUDE_COMPACT_MARGIN)
-	if native_margin is not None:
-		floor = max(floor, int(hard) + CLAUDE_COMPACT_MARGIN + int(native_margin))
-	return int(floor)
+	"""Return Provider.compact_window() of the provider "claude"."""
+	return _providers().get_provider("claude").compact_window(hard, agent_cap, native_margin)
 
 
 def apply_claude_windows(settings_path, windows, write_atomic, dry_run=False):
-	"""Set `modelSettings.<model>.autoCompactWindow` for each {model: window} in WINDOWS in the Claude settings file SETTINGS_PATH.
+	"""Return the changes of Provider.apply_compact_windows() of the provider "claude"."""
+	return _providers().get_provider("claude").apply_compact_windows(settings_path, windows, write_atomic, dry_run)
 
-	Keeps every other key; creates the file when missing. Returns the list of (model, old, new) changes. Raises ValueError when
-	the file exists but is not a JSON object (it is never overwritten then).
+
+def native_window_update(project, config, provider, model, hard, P):
+	"""Move the native auto-compaction window of MODEL after its hard limit became HARD; return {path, model, old, new} or None.
+
+	Only for a PROVIDER with a settings-file window (Provider.COMPACT_SETTINGS_FILE), and only when the settings file
+	(main_context.auto_compact.claude_settings, else the provider's default under PROJECT) already holds a window for MODEL
+	(Provider.held_compact_window): nothing is created. The window is computed by compact_windows (hard limit + compact_buffer, above
+	the sub-agent cap) and written by Provider.apply_compact_windows. Open sessions read the file at start, so they need a restart.
+	Errors leave the file as it was (None).
 	"""
-	doc = {}
-	if os.path.exists(settings_path):
-		with open(settings_path, encoding="utf-8") as f:
-			text = f.read()
-		doc = json.loads(text) if text.strip() else {}
-		if not isinstance(doc, dict):
-			raise ValueError("%s is not a JSON object" % settings_path)
-	ms = doc.get("modelSettings")
-	if ms is not None and not isinstance(ms, dict):
-		raise ValueError("%s: modelSettings is not an object" % settings_path)
-	ms = dict(ms or {})
-	changes = []
-	for model, window in sorted(windows.items()):
-		entry = ms.get(model)
-		entry = dict(entry) if isinstance(entry, dict) else {}
-		old = entry.get("autoCompactWindow")
-		if old != window:
-			changes.append((model, old, window))
-			entry["autoCompactWindow"] = int(window)
-			ms[model] = entry
-	if changes and not dry_run:
-		doc["modelSettings"] = ms
-		parent = os.path.dirname(os.path.abspath(settings_path))
-		os.makedirs(parent, exist_ok=True)
-		write_atomic(settings_path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
-	return changes
+	prov = P.get_provider(provider)
+	if prov is None or not prov.COMPACT_SETTINGS_FILE:
+		return None
+	target = compact_config((config or {}).get("main_context"))["claude_settings"] or prov.COMPACT_SETTINGS_FILE
+	path = target if os.path.isabs(target) else os.path.join(project, target)
+	try:
+		held = prov.held_compact_window(path, model)
+		if type(held) is not int:
+			return None
+		cfg = dict(config or {}, context_tuning=dict(tune_config(config), enabled=True))
+		windows = compact_windows(provider, {"models": {model: {"provider": provider, "hard": int(hard), "ceiling": int(hard)}}}, cfg, {}, P)
+		changes = prov.apply_compact_windows(path, windows, P.write_atomic)
+	except (OSError, ValueError, AttributeError, TypeError):
+		return None
+	return {"path": path, "model": model, "old": held, "new": windows.get(model)} if changes else None

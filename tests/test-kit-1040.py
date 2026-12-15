@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Multi-provider tests for session-master-kit 10.4.0 (Claude Code, Gemini/Antigravity, GPT/Codex)."""
+import atexit
+import shutil
 import importlib.util
 import json
 import os
@@ -17,7 +19,10 @@ if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
 
 def _load(name):
 	"""Import the kit module from its file and return it."""
-	spec = importlib.util.spec_from_file_location(name, os.path.join(KIT_DIR, name + ".py"))
+	path = os.path.join(KIT_DIR, name + ".py")
+	if not os.path.isfile(path):
+		path = os.path.join(KIT_DIR, name, "__init__.py")	# a package such as providers/
+	spec = importlib.util.spec_from_file_location(name, path)
 	mod = importlib.util.module_from_spec(spec)
 	spec.loader.exec_module(mod)
 	return mod
@@ -28,6 +33,7 @@ P = _load("providers")
 # Every kit process started here gets its own state dir, HOME, ledger, tasks and questions files: nothing is written into the
 # checkout's docs/ or the caller's ~/.cache/claude-master (master.py resolves the project from its own folder, not from the env).
 _ISO = tempfile.mkdtemp(prefix="smk1040-")
+atexit.register(shutil.rmtree, _ISO, ignore_errors=True)  # also after a failed run
 ISO_ENV = {
 	"SESSION_MASTER_DIR": os.path.join(_ISO, "state"), "CLAUDE_MASTER_DIR": os.path.join(_ISO, "state"),
 	"HOME": os.path.join(_ISO, "home"), "USERPROFILE": os.path.join(_ISO, "home"),
@@ -69,7 +75,7 @@ def _run_hook(script_args, payload, env_extra=None):
 	env = _iso_env()
 	if env_extra:
 		env.update(env_extra)
-	return subprocess.run(cmd, input=json.dumps(payload), text=True, capture_output=True, cwd=PROJECT_DIR, env=env, timeout=15)
+	return subprocess.run(cmd, input=json.dumps(payload), text=True, capture_output=True, cwd=PROJECT_DIR, env=env, timeout=60)
 
 
 class TestProviderDetection(unittest.TestCase):

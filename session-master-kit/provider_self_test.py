@@ -9,7 +9,28 @@ deduplication.
 """
 import json
 import os
+import sys
 import time
+
+
+def _load_platform_compat():
+	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
+	mod = sys.modules.get("smk_platform_compat")
+	if mod is None:
+		import importlib.util as _ilu
+		prev = sys.dont_write_bytecode
+		sys.dont_write_bytecode = True
+		try:
+			spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
+			mod = _ilu.module_from_spec(spec)
+			sys.modules["smk_platform_compat"] = mod
+			spec.loader.exec_module(mod)
+		finally:
+			sys.dont_write_bytecode = prev
+	return mod
+
+
+PC = _load_platform_compat()
 
 IN_USE_DAYS = 7
 THROTTLE_SECONDS = 600
@@ -17,17 +38,7 @@ GAPS = ("models", "allowance")
 STATE_FILE = "provider-self-test.json"
 OPEN_STATUSES = ("open", "doing", "blocked", "tasked")
 
-_HINTS = {
-	"claude": (
-		"Claude Code writes no usage or remaining-allowance figure locally. Candidate sources to investigate: "
-		"(1) the status-line command input JSON (settings.json statusLine; recent Claude Code versions pass rate-limit "
-		"usage windows for subscription plans), (2) `rate_limit_info` / `apiErrorParams` rows in "
-		"~/.claude/projects/*/*.jsonl (written only when a limit is hit; already read by provider_quota "
-		"`claude-telemetry`), (3) the `/usage` command output, (4) a plan token budget in session-master.json "
-		"(`provider_quotas.budgets.claude.weekly_token_budget`, source `local-budget`)."
-	),
-}
-_DEFAULT_HINT = (
+_DEFAULT_HINT = (	# a catalog entry's "quota_hint" (Provider.QUOTA_HINT) replaces this generic advice
 	"Look for a local usage or limit source of the provider CLI (status command, local telemetry or log files, "
 	"rate-limit errors in its transcripts) in provider_quota.py `probe_all_providers`, or set a plan budget "
 	"in session-master.json (`provider_quotas.budgets.<provider>.weekly_token_budget`, source `local-budget`)."
@@ -132,7 +143,7 @@ def _note_text(entry, provider, gap):
 		q = entry.get("quota") or {}
 		details = "%s is in use (session ledger, last %d days) but no remaining allowance is known (quota source=%s, status=%s, detail: %s)." % (
 			label, IN_USE_DAYS, q.get("source") or "none", q.get("status") or "unknown", q.get("detail") or "-")
-		hint = _HINTS.get(provider, _DEFAULT_HINT)
+		hint = entry.get("quota_hint") or _DEFAULT_HINT
 	expected = "The Providers panel shows the %s for %s." % ("model list" if gap == "models" else "remaining allowance", label)
 	recommendation = hint + " Verify: `python3 -I session-master-kit/dashboard.py --self-test` prints `%s OK`." % provider
 	return "Provider self-test: %s lacks %s" % (label, gap), details, expected, recommendation
@@ -151,11 +162,7 @@ def _locked(path):
 	"""Return an open exclusive lock file for the ledger PATH (best effort; released on close)."""
 	os.makedirs(os.path.dirname(path), exist_ok=True)
 	f = open(path + ".self-test.lock", "a+")
-	try:
-		import fcntl
-		fcntl.flock(f, fcntl.LOCK_EX)
-	except (ImportError, OSError):
-		pass
+	PC.lock_best_effort(f)
 	return f
 
 

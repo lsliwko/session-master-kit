@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline tests for guard telemetry. Copies kit scripts and assets into a disposable project."""
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -22,9 +23,10 @@ class GuardSavings(unittest.TestCase):
         self.root = Path(tmp.name)
         self.kit = self.root / "session-master-kit"
         self.kit.mkdir()
-        for source in [*KIT.glob("*.py"), KIT / "VERSION"]:
-            shutil.copy(source, self.kit)
-        shutil.copytree(KIT / "assets", self.kit / "assets")
+        spec = importlib.util.spec_from_file_location("kitcopy", Path(__file__).resolve().parent / "kitcopy.py")
+        kitcopy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(kitcopy)
+        kitcopy.copy_kit(str(self.kit), str(KIT))	# the whole kit tree (scripts, providers/, assets/, templates/)
         self.env = dict(PATH=os.environ["PATH"], HOME=tmp.name, MASTER_NO_STATS="1",
                         SESSION_MASTER_DIR=tmp.name + "/state", CLAUDE_RAG_DIR=tmp.name + "/rag",
                         CONTEXT_CAP_TOKENS="100", REREAD_GUARD_THRESHOLD="2")
@@ -60,9 +62,9 @@ class GuardSavings(unittest.TestCase):
         event.update(model="unknown", tool_use_id="new")
         self.cli("reread-guard-hook.py", data=event)
         self.assertIsNone(self.totals()["potential_usd"])
-        html = self.cli("dashboard.py", "--once")
-        self.assertIn("Cumulative Tokens &amp; Cost Saved", html)
-        self.assertIn("18 tokens · —", html)
+        saved = self.totals()
+        self.assertEqual((saved["reread"], saved["potential_tokens"], saved["tokens_saved"]), (2, 18, 0))
+        self.assertIsNone(saved["potential_usd"])
 
     def test_context(self):
         """Check: context."""

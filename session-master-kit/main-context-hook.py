@@ -7,9 +7,9 @@ session (input + cache_read + cache_creation tokens) and, once it is over the so
   hard (default 300k): end EVERY output with the banner line (default `TIME FOR NEW SESSION!`) and hand over now.
 Runs on every user message (UserPromptSubmit), not only at tool calls.
 Sub-agents are skipped (agent_id in the hook input or a sidechain/subagents transcript): context-cap-hook.py handles them.
-Per-model limits (opt-in "context_tuning"): when `master.py context-tune` (or this hook, once the cached result is older than
-context_tuning.max_age_hours) computed a limit for the model of the transcript's last request, it replaces the configured one
-(context_tuning.py, formula there).
+Per-model limits: a limit applied to the model of the transcript's last request (dashboard Apply button, `master.py context-tune
+--apply MODEL`) replaces the configured one. The tuning (opt-in "context_tuning"; `master.py context-tune` or this hook, once the
+cached result is older than context_tuning.max_age_hours) only recommends (context_tuning.py, formula there).
 Compaction (opt-in "auto_compact"): at the hard limit the session is told to rewrite the handover and ask the user for the provider's
 compaction command instead of a new session, but only once the master is idle and ready (`master.py compact-ready`: no running
 agents or processes, no unread inbox, handover not stale, no merge in progress, no activity for idle_seconds; until then one
@@ -28,13 +28,14 @@ import importlib.util, json, os, sys, time
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 _prev_bc = sys.dont_write_bytecode
 sys.dont_write_bytecode = True
-_pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers.py"))
+_pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers", "__init__.py"))
 P = importlib.util.module_from_spec(_pspec)
 _pspec.loader.exec_module(P)
 _tspec = importlib.util.spec_from_file_location("session_master_context_tuning", os.path.join(KIT_DIR, "context_tuning.py"))
 T = importlib.util.module_from_spec(_tspec)
 _tspec.loader.exec_module(T)
 sys.dont_write_bytecode = _prev_bc
+T._REGISTRY = P	# context_tuning reads the provider tables (compaction commands, model windows) from this registry
 if not P._CONTEXT_TUNING_MODULE:
 	P._CONTEXT_TUNING_MODULE.append(T)	# providers.context_limits() reuses the module loaded here instead of executing it again
 
@@ -61,8 +62,8 @@ def last_context(path, nbytes=524288):
 
 
 def provider_for(path=None):
-	"""Return the provider of the transcript PATH, else the session's provider hint, else "claude"."""
-	return P.provider_of_transcript(path) if path else (P.env_provider_hint() or "claude")
+	"""Return the provider of the transcript PATH, else the session's provider hint, else the default provider."""
+	return P.provider_of_transcript(path) if path else (P.env_provider_hint() or P.DEFAULT_PROVIDER)
 
 
 def limits_for(path=None, model=None):
@@ -113,7 +114,7 @@ def compact_deferral(path=None):
 		return []
 	cmd = [sys.executable, "-I", master, "compact-ready", "--json"] + (["--transcript", path] if path else [])
 	try:
-		r = subprocess.run(cmd, cwd=PROJECT, capture_output=True, text=True, timeout=float(cfg["ready_timeout"]))
+		r = subprocess.run(cmd, cwd=PROJECT, capture_output=True, timeout=float(cfg["ready_timeout"]), **P.PC.text_kwargs())
 		doc = json.loads(r.stdout)
 		return [] if doc.get("ready", True) else [str(x) for x in doc.get("reasons") or []]
 	except Exception:
@@ -188,7 +189,8 @@ def guard_notice(data, soft):
 		finally:
 			sys.dont_write_bytecode = _prev
 		handover = _FULL_CFG.get("handover_file") or "docs/handover.md"
-		reasons = G.stale_reasons(PROJECT, STATE, _FULL_CFG, handover, data, soft, last_context)
+		reasons = G.stale_reasons(PROJECT, STATE, _FULL_CFG, handover, data, soft, last_context,
+		                          since_of=P.context_over_since)
 		return G.critical_text(reasons, "prompt") if reasons else None
 	except Exception:
 		return None
@@ -337,11 +339,11 @@ def provider_policy_notice():
 			tiers = cfg_tiers.get(pid) if isinstance(cfg_tiers.get(pid), dict) else P.DEFAULT_MODEL_TIERS.get(pid, {})
 			raw_models = list(dict.fromkeys(str(v).strip() for v in tiers.values() if str(v or "").strip()))
 			is_loc = pid in getattr(P, "LOCAL_PROVIDERS", ())
-			if is_loc and hasattr(P, "detect_ollama_models"):
-				installed = P.detect_ollama_models()
-				avail = [m for m in raw_models if P.ollama_model_installed(m, installed)]
+			if is_loc:
+				installed = P.local_models(pid)[1]
+				avail = [m for m in raw_models if P.model_installed(pid, m, installed)]
 				for im in installed:
-					if not any(P.ollama_model_installed(im, [x]) for x in avail):
+					if not any(P.model_installed(pid, im, [x]) for x in avail):
 						avail.append(im)
 				if not avail:
 					local_unavailable.append(pid)
@@ -512,10 +514,10 @@ def main():
 	raw = json.load(sys.stdin)
 	proto, data = P.normalize_hook_payload(raw)
 	sid = str(data.get("session_id") or "default")
-	nudges = P.pop_antigravity_nudges(STATE, sid) if proto == "antigravity" else []
-	# Antigravity PreInvocation fires before every model call in a turn; only evaluate context size once per user turn (invocationNum == 0)
-	if proto == "antigravity" and int(raw.get("invocationNum") or 0) != 0:
-		P.emit_context_injection(proto, "PreInvocation", "\n".join(nudges) if nudges else None)
+	nudges = P.pop_nudges(proto, STATE, sid)	# [] unless the protocol has "queued_nudges"
+	# some hosts fire the per-turn hook before every model call of a turn; evaluate the context size once per user turn
+	if P.repeat_invocation(proto, raw):
+		P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", "\n".join(nudges) if nudges else None)
 		return
 	rag_msg = shared_rag_notice()
 	if data.get("agent_id"):
@@ -523,7 +525,7 @@ def main():
 		P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", sub_combined or None)
 		return
 	tp = os.path.expanduser(data.get("transcript_path") or "")
-	is_subagent = bool(tp and "subagents" in tp.replace("\\", "/").split("/")[:-1])
+	is_subagent = bool(tp and P.is_agent_transcript(tp))
 	msg = None
 	if tp and os.path.isfile(tp) and not is_subagent:
 		retune_if_stale()	# per-model limits from the session statistics (cached; recomputed at most every max_age_hours)

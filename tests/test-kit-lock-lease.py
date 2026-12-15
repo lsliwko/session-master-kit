@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """T63 lease locks and contention: >= 8 parallel processes (no lost writes, no exceptions), SIGKILLed holder reclaimed after its TTL,
 live/hung-but-alive holder never reclaimed, unknown owner preserved. Usage: python3 -I test-kit-lock-lease.py [KIT_ROOT]"""
+import atexit
+import shutil
 import importlib.util, json, os, signal, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[1]
 MASTER = str(ROOT / "session-master-kit/master.py")
 TMP = tempfile.mkdtemp(prefix="kitlease-")
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed run
 ENV = dict(os.environ, CLAUDE_MASTER_DIR=os.path.join(TMP, "state"), CLAUDE_PROJECT_DIR=TMP, MASTER_NO_CAFFEINE="1")
 HEADER = "import importlib.util,sys,os,json,time\nspec=importlib.util.spec_from_file_location('m',%r)\nM=importlib.util.module_from_spec(spec);sys.modules['m']=M;spec.loader.exec_module(M)\n" % MASTER
 WIN = sys.platform.startswith("win")

@@ -4,10 +4,14 @@
 Usage: python3 test-kit-gaps.py KIT_FOLDER_OR_ZIP
 Testing a project's own copy of master.py (same code, other project config): KIT_TEST_MASTER=<its master.py> (copied over the kit's),
 KIT_TEST_STATE=<the state dir that copy uses> (point $HOME at a temp folder first), KIT_TEST_COPY="SRC=DEST_IN_PROJECT;..." (extra files)."""
+import atexit
 import json, os, shutil, subprocess, sys, tempfile, time, zipfile
 
 SRC = sys.argv[1]
+if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
+	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kit93-")
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 P = os.path.join(T, "proj")
 os.makedirs(os.path.join(P, ".claude"))
 os.makedirs(os.path.join(P, "docs", "agent-status"))
@@ -128,7 +132,7 @@ rc, out = run("after-demo", "--pid", str(sl.pid), sys.executable + " -c \"open(r
 ok(rc == 0 and "started DETACHED pid" in out, "after-demo starts the watcher DETACHED")
 w = [e for e in procs() if "after-demo queue watcher" in e.get("what", "")]
 ok(len(w) == 1 and w[0].get("detached") is True, "watcher registered as detached")
-if w and not sys.platform.startswith("win"):
+if w and not sys.platform.startswith("win") and shutil.which("ps"):
 	pp = subprocess.run(["ps", "-o", "ppid=", "-p", str(w[0]["pid"])], stdout=subprocess.PIPE).stdout.decode().strip()
 	ok(pp == "1", "watcher's parent is init (pid 1), not the queuing process (ppid %s)" % pp)
 rc, out = run("procs")

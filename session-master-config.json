@@ -1,9 +1,9 @@
 // Session Master Kit configuration (JSON5: comments, trailing commas and unquoted keys are allowed).
 //
 // Install: copy this file to <project>/session-master-kit/session-master-config.json and keep only the settings you change.
-// Every setting is optional; the value shown is an example (the built-in default is named in the comment where it differs).
-// Load order: <project>/.claude/ first (older location), then <project>/session-master-kit/; keys of the later file replace the
-// same keys of the earlier one. In each folder the first existing name wins: session-master-config.json, session-master-config.json,
+// Every setting is optional. The value shown is an example; where the built-in default differs, the comment names it.
+// Load order: <project>/.claude/ first, then <project>/session-master-kit/; keys of the later file replace the same keys of the
+// earlier one. In each folder the first existing name wins: session-master-config.json, session-master.json,
 // session-master.example.json. Paths are relative to the project root unless they are absolute or start with "~".
 {
 	// ---- State and file locations -------------------------------------------------------------------------------------
@@ -139,12 +139,14 @@
 	// Host names are resolved IPv4-first, so mDNS names such as "gpu-box.local" answer without the IPv6 lookup delay.
 	// ollama_host: "http://gpu-box.local:11434",
 
-	// Optional helper LLM for small background jobs (helper_llm.py; `master.py helper status|ask|index`). Off by default.
+	// Optional helper LLM for small background jobs (helper_llm.py; `master.py helper status|ask|index`). On by default when a backend is available (an installed AI CLI, or ollama with model/embed_model); "enabled": false or env SESSION_MASTER_HELPER_LLM=0 switches it off.
 	// With it on, doc-search/code-search `q` rerank their best keyword matches with embed_model (preferred) or model, and print the
 	// keyword order unchanged when the server is busy, unreachable or slower than search_timeout. host: default the ollama_host
 	// setting. Further keys (defaults): timeout 120 (helper ask), search true, rerank_top_n 12, connect_timeout 1.5, down_ttl 60,
 	// options {temperature: 0}, keep_alive null, think null, ipv4_only false (true = resolve the host over IPv4 only, no AF_UNSPEC fallback). Env SESSION_MASTER_HELPER_LLM=0 switches it off.
-	helper_llm: { enabled: false, model: "", embed_model: "", search_timeout: 8 },
+	// backends: [] (ordered names of "ollama", "claude", "gemini", "gpt", "opencode", "aider", "copilot" for `helper ask`; empty = ollama plus every
+	// installed AI CLI the Providers settings do not switch off), backend_models: {} (model per backend; opencode only with free models).
+	helper_llm: { model: "", embed_model: "", search_timeout: 8 },
 
 	// ---- Plugins -------------------------------------------------------------------------------------------------------
 
@@ -201,10 +203,11 @@
 
 	// ---- Parallel working copies (`copy`, `merge-copies`) ---------------------------------------------------------------
 
-	// source: repository the copies are cloned from (default: the project's git work tree).
+	// source: folder the copies are made from (default: the project folder).
 	// dir: folder of each copy, "{job}" is replaced by the job name (default: <state_dir>/copies/{job}/repo).
 	// test: command merge-copies runs in the target after each applied copy (string or argv list; default: none).
-	copies: { source: "../shared-lib", dir: "~/.cache/myproject/agents/{job}/repo", test: "python3 -m pytest -q" },
+	// ignore: names or relative paths (fnmatch) left out of copies, besides .git, __pycache__ and .DS_Store.
+	copies: { source: "../shared-lib", dir: "~/.cache/myproject/agents/{job}/repo", test: "python3 -m pytest -q", ignore: ["*.log", "node_modules"] },
 
 	// ---- Tooling (briefs, agents, build hints) -------------------------------------------------------------------------
 

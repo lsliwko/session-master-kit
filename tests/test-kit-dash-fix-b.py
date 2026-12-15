@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Offline test: tokens-by-agent rows (other row, model alias merge, job names, no <synthetic>) and the provider 7d window."""
 
+import atexit
+import shutil
 import datetime
 import importlib.util
 import json
@@ -11,6 +13,7 @@ import time
 
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = tempfile.mkdtemp(prefix="smk-dashfixb-")
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed run
 for d in ("state", "home", "docs"):
 	os.makedirs(os.path.join(TMP, d), exist_ok=True)
 os.environ.update({

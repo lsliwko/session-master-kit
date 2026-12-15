@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Pre-compaction guard: handover fresh -> allow; stale over the soft limit -> CRITICAL line, one Stop block, PreCompact block;
 under the soft limit -> allow; stop_hook_active -> no second block; missing files -> fail open. Run: python3 -I tests/test-kit-precompact-guard.py [KIT_ROOT]"""
+import atexit
 import json, os, shutil, subprocess, sys, tempfile, time
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = tempfile.mkdtemp(prefix="kitguard-")
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed run
 PROJ = os.path.join(TMP, "proj")
 os.makedirs(os.path.join(PROJ, "docs"))
 shutil.copytree(os.path.join(ROOT, "session-master-kit"), os.path.join(PROJ, "session-master-kit"), ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
@@ -109,6 +111,24 @@ reset(500)
 hook("prompt-hook", payload(120000, "UserPromptSubmit"))
 hook("prompt-hook", payload(20000, "UserPromptSubmit"))
 check("under soft again: crossing cleared", not os.path.exists(os.path.join(STATE, "precompact-guard.json")))
+# files written after the request that passed the limit, but before the first hook call over it, are fresh
+def turns(*rows):
+	"""Write a transcript of (seconds ago, context) requests, oldest first; return the PreCompact payload for it."""
+	p = os.path.join(TMP, "turns.jsonl")
+	with open(p, "w") as f:
+		for ago, ctx in rows:
+			f.write(json.dumps({"type": "assistant", "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - ago)),
+			                    "message": {"model": "claude-x", "usage": {"input_tokens": 1, "cache_read_input_tokens": ctx}}}) + "\n")
+	return {"session_id": "S1", "hook_event_name": "PreCompact", "transcript_path": p, "trigger": "auto"}
+
+
+reset(100)
+check("written after the crossing request: allow", not blocked(hook("event-hook", turns((300, 90000), (200, 101000), (50, 120000)))[1]))
+check("crossing time = first request over soft", abs(json.load(open(os.path.join(STATE, "precompact-guard.json")))["crossed_ts"] - (time.time() - 200)) < 30)
+reset(250)
+check("written before the crossing request: blocked", blocked(hook("event-hook", turns((300, 90000), (200, 101000), (50, 120000)))[1]))
+reset(250)
+check("an earlier run over soft does not count", blocked(hook("event-hook", turns((400, 150000), (300, 30000), (200, 101000)))[1]))
 shutil.rmtree(TMP, ignore_errors=True)
 print("ALL OK" if not bad else "%d FAILED" % bad)
 sys.exit(1 if bad else 0)

@@ -539,6 +539,21 @@ def _read_json(path):
 		return None
 
 
+def _pc():
+	"""The shared platform_compat module (loaded by master.py; loaded from the kit folder when run on its own)."""
+	mod = sys.modules.get("smk_platform_compat")
+	if mod is None:
+		import importlib.util
+		up = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))	# the kit folder, or examples/ in a kit checkout
+		path = next(p for p in (os.path.join(up, "platform_compat.py"),
+		                        os.path.join(os.path.dirname(up), "session-master-kit", "platform_compat.py")) if os.path.isfile(p))
+		spec = importlib.util.spec_from_file_location("smk_platform_compat", path)
+		mod = importlib.util.module_from_spec(spec)
+		sys.modules["smk_platform_compat"] = mod
+		spec.loader.exec_module(mod)
+	return mod
+
+
 def _write_json(path, data):
 	"""Write DATA to PATH atomically (unique temp file, then rename; the rename is retried while another process holds the
 	file open, as Windows refuses it then); raises OSError when that fails."""
@@ -546,14 +561,7 @@ def _write_json(path, data):
 	try:
 		with open(tmp, "w", encoding="utf-8") as f:
 			json.dump(data, f)
-		for attempt in range(10):
-			try:
-				os.replace(tmp, path)
-				break
-			except PermissionError:
-				if attempt == 9:
-					raise
-				time.sleep(0.05)
+		_pc().replace_atomic(tmp, path, retries=10)
 	except BaseException:
 		try:
 			os.unlink(tmp)
@@ -625,17 +633,48 @@ def _agent_named(entry, name):
 	return bool(name) and name in (entry.get("agent"), entry.get("agent_id"))
 
 
+def _newest_mtime(directory, limit=200):
+	"""Newest mtime of DIRECTORY and of the entries in it and one level below (at most LIMIT entries scanned); None when unreadable."""
+	best, seen = None, 0
+	try:
+		stack = [(directory, 0)]
+		while stack:
+			path, depth = stack.pop()
+			best = max(best or 0, os.path.getmtime(path))
+			if depth > 1:
+				continue
+			with os.scandir(path) as it:
+				for entry in it:
+					seen += 1
+					if seen > limit:
+						return best
+					best = max(best, entry.stat().st_mtime)
+					if depth == 0 and entry.is_dir(follow_symlinks=False):
+						stack.append((entry.path, 1))
+	except (OSError, ValueError):
+		pass
+	return best
+
+
 def _agent_activity(entry, project_dir):
-	"""Last sign of life of an agent: the newest of its status file mtime, its log file mtime and its registration time; None
-	when none is known."""
+	"""Last sign of life of an agent: the newest of its status, log, transcript and output file mtimes, the newest file mtime of its
+	work dir (registry `cache`/`workdir`, or the env template TASK_LOOP_WORK_DIR with {job}; top level + 1 level, max 200
+	entries) and its registration time; None when none is known."""
 	times = [_epoch_of(entry.get("added"))]
-	for key in ("status", "log"):
+	for key in ("status", "log", "transcript", "output"):
 		path = entry.get(key)
 		if isinstance(path, str) and path:
 			try:
 				times.append(os.path.getmtime(path if os.path.isabs(path) else os.path.join(project_dir, path)))
 			except (OSError, ValueError):
 				pass
+	dirs = [entry.get(k) for k in ("cache", "workdir", "work_dir")]
+	template = os.environ.get("TASK_LOOP_WORK_DIR")
+	if template and entry.get("agent"):
+		dirs.append(template.replace("{job}", str(entry["agent"])))
+	for d in dirs:
+		if isinstance(d, str) and d:
+			times.append(_newest_mtime(os.path.expanduser(d if os.path.isabs(os.path.expanduser(d)) else os.path.join(project_dir, d))))
 	times = [t for t in times if t is not None]
 	return max(times) if times else None
 
@@ -787,57 +826,39 @@ def _loop_owner(master):
 	return lock
 
 
-QUOTA_SNAPSHOT_PROVIDERS = ("gpt", "gemini")	# providers with a local quota snapshot file (see _loop_quota_snapshot)
-
-
 def _loop_quota(state, provider, config, settings, now):
 	"""True when the loop may push work for `provider`. A fresh local snapshot (cache file or quota override) decides when there
-	is one. Without one, a provider that has a snapshot source (QUOTA_SNAPSHOT_PROVIDERS) or `task_loop.require_quota: true`
-	(strict mode) gives False; otherwise (no snapshot source, or `require_quota: false`) only an active rate-limit marker in
-	the provider's local transcripts blocks. Never starts a provider CLI or a network probe."""
+	is one. Without one, a provider that has a snapshot source (Provider.QUOTA_CACHE) or `task_loop.require_quota: true`
+	(strict mode) gives False; otherwise (no snapshot source, or `require_quota: false`) only local signals (Provider.quota_offline,
+	e.g. an active rate-limit marker in the provider's transcripts) block. Never starts a provider CLI or a network probe."""
 	path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "provider_quota.py")
 	spec = importlib.util.spec_from_file_location("task_loop_quota", path)
 	pq = importlib.util.module_from_spec(spec)
 	spec.loader.exec_module(pq)
+	prov = pq.P.get_provider(provider)	# None for a provider outside the registry (a plugin provider): generic checks only
 	threshold = pq.resolve_thresholds(config, settings)["block_below_pct"]
-	snapshot = _loop_quota_snapshot(pq, state, provider, config, threshold, now)
+	snapshot = _loop_quota_snapshot(pq, prov, state, provider, config, threshold, now)
 	if snapshot is not None:
 		return snapshot
 	raw = (config or {}).get("task_loop") if isinstance(config, dict) else None
 	require = raw.get("require_quota") if isinstance(raw, dict) else None
-	if require is True or (require is not False and provider in QUOTA_SNAPSHOT_PROVIDERS):
+	if require is True or (require is not False and prov is not None and prov.QUOTA_CACHE):
 		return False
 	try:
-		probe = pq._probe_claude_native(now=now) if provider == "claude" else pq._probe_recent_rate_limit_errors(provider, now=now)
+		probe = prov.quota_offline(pq, now) if prov is not None else pq._probe_recent_rate_limit_errors(provider, now=now)
 	except Exception:
 		return False
 	pct = probe.get("remaining_pct") if isinstance(probe, dict) else None
 	return pct is None or (type(pct) in (int, float) and threshold < pct)
 
 
-def _loop_quota_snapshot(pq, state, provider, config, threshold, now):
-	"""True/False from a fresh local quota snapshot (provider cache file or quota override), None when there is none."""
-	cache = {"gpt": ("codex-rate-limits-cache.json", "codex", 60),
-	         "gemini": ("agy-usage-cache.json", "agy", 120)}.get(provider)
+def _loop_quota_snapshot(pq, prov, state, provider, config, threshold, now):
+	"""True/False from a fresh local quota snapshot (Provider.quota_snapshot cache file, else a quota override), None when there is none."""
 	try:
-		if cache and os.path.isfile(os.path.join(state, cache[0])):
-			filename, key, default = cache
-			with open(os.path.join(state, filename), encoding="utf-8") as f:
-				data = json.load(f)
-			ttl = (config.get("provider_quotas") or {}).get(key + "_cache_ttl_seconds", default)
-			if data.get("error") or not 0 <= now - data["fetched_at"] < min(float(ttl), 300):
+		exists, fresh, pct = prov.quota_snapshot(state, config, now) if prov is not None else (False, False, None)
+		if exists:
+			if not fresh:
 				return None
-			epochs = data.get("reset_epochs", [])
-			if provider == "gemini":
-				# Gemini can include resets already reflected in this snapshot.
-				if not isinstance(epochs, list) or any(
-					type(epoch) not in (int, float) or not 0 < epoch < float("inf")
-					or data["fetched_at"] < epoch <= now for epoch in epochs
-				):
-					return None
-			elif any(epoch <= now for epoch in epochs):
-				return None
-			pct = data["probe"]["remaining_pct"]
 		else:
 			data = pq.load_quota_overrides(state).get(provider, {})
 			if not 0 <= now - data["updated_epoch"] < 300 or (data.get("resets_epoch") and data["resets_epoch"] <= now):
@@ -848,10 +869,26 @@ def _loop_quota_snapshot(pq, state, provider, config, threshold, now):
 		return None
 
 
-LOOP_DEFAULTS = {"max_parallel": 6, "stop_gap_seconds": 30, "inbox_gap_seconds": 120, "interval_seconds": 30, "stall_seconds": 300,
+LOOP_DEFAULTS = {"max_parallel": 6, "stop_gap_seconds": 30, "inbox_gap_seconds": 120, "interval_seconds": 30, "stall_seconds": 1200,
                  "repeat_seconds": 1800}
 WARN_GAP_SECONDS = 1800	# a "task loop warning" / "task loop error" line repeats at most this often
 HEAL_GAP_SECONDS = 60	# the prompt hook restarts a missing or hung loop at most this often
+
+
+_CFG_SEEN = {}
+
+def _reload_config(M):
+	"""Reload M.CONFIG in place when a config file changed (mtime) since the last round, so a running loop sees new settings."""
+	try:
+		paths = M.config_paths()
+		sig = tuple((p, os.path.getmtime(p) if os.path.exists(p) else None) for p in paths)
+		if _CFG_SEEN.setdefault("sig", sig) != sig:
+			fresh = M.load_config()
+			M.CONFIG.clear()
+			M.CONFIG.update(fresh)
+			_CFG_SEEN["sig"] = sig
+	except Exception:
+		pass
 
 
 def _loop_settings(config):
@@ -921,7 +958,7 @@ HELD_STATUS = ("blocked", "waiting", "hold", "on hold", "on_hold", "paused", "do
 NOT_STARTED_STATUS = ("idle", "open", "new", "todo", "to do", "to-do", "queued", "pending", "not started")
 
 
-def _loop_tasks(titles, rows, now, stall_seconds=300, agents=None, project_dir=None):
+def _loop_tasks(titles, rows, now, stall_seconds=1200, agents=None, project_dir=None):
 	"""Pending, stalled and unclosed task ids of the open ledger tasks (a ledger status starting with HELD_STATUS is skipped).
 	Pending: progress idle and a ledger status that is empty or says "not started" (NOT_STARTED_STATUS), highest importance
 	first; other free texts ("fixed in clone ...") are never pushed as new work. Stalled: progress in_progress and the last sign
@@ -1023,7 +1060,7 @@ def _loop_stopped(path):
 	return isinstance(saved, dict) and saved.get("stopped") is True
 
 
-def _loop_lines(tasks, running=0, max_parallel=6, stall_seconds=300, finished=()):
+def _loop_lines(tasks, running=0, max_parallel=6, stall_seconds=1200, finished=()):
 	"""The push texts for the master: pending work first (every runnable task up to the free agent slots, highest importance first,
 	to start in parallel; no free slot -> "all N slots busy; next: ..."), then stalled tasks, then finished-agent nudges."""
 	lines = []
@@ -1432,6 +1469,7 @@ def register(api):
 		went away and came back (a changed state), is posted when its last post is older than inbox_gap_seconds. Warning and
 		error lines repeat at most every WARN_GAP_SECONDS. A line is recorded as pushed only after its post succeeded.
 		-> (skip reason, lines, error or None, the new SINCE map)."""
+		_reload_config(M)
 		cfg = _loop_settings(M.CONFIG)
 		now = time.time()
 		try:
@@ -1801,7 +1839,7 @@ def register(api):
 			sub += ["--batch", batch]
 		sub += (["--"] if sep else []) + [" ".join(args)]
 
-		proc = subprocess.run(sub, capture_output=True, text=True)
+		proc = subprocess.run(sub, capture_output=True, **_main().PC.text_kwargs())
 		if proc.stdout:
 			sys.stdout.write(proc.stdout)
 		if proc.stderr:

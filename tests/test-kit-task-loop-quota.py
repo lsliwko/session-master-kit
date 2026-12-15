@@ -21,8 +21,10 @@ class QuotaGate(unittest.TestCase):
 		self.tmp = Path(tempfile.mkdtemp())
 		(self.tmp / "plugins").mkdir()
 		shutil.copy(ROOT / "examples/plugins/task_progress.py", self.tmp / "plugins/task_progress.py")
-		for name in ("provider_quota.py", "providers.py"):
-			shutil.copy(ROOT / "session-master-kit" / name, self.tmp / name)
+		spec = importlib.util.spec_from_file_location("kitcopy", ROOT / "tests" / "kitcopy.py")
+		kitcopy = importlib.util.module_from_spec(spec)
+		spec.loader.exec_module(kitcopy)
+		kitcopy.copy_kit(str(self.tmp))	# the whole kit tree (a new module or providers/<name>.py needs no test edit)
 		spec = importlib.util.spec_from_file_location("task_progress_quota_test", self.tmp / "plugins/task_progress.py")
 		self.tp = importlib.util.module_from_spec(spec)
 		spec.loader.exec_module(self.tp)
@@ -52,7 +54,7 @@ class QuotaGate(unittest.TestCase):
 				def exec_module(m):
 					"""Run the module, then replace its probes."""
 					orig(m)
-					m._probe_claude_native = lambda now=None: probe
+					m.P.get_provider("claude")._probe_claude_native = lambda quota, now=None: probe
 					m._probe_recent_rate_limit_errors = lambda prov, now=None: probe
 				spec.loader.exec_module = exec_module
 			return mod

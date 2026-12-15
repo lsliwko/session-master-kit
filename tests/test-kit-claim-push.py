@@ -3,6 +3,7 @@
 master at claim, no self-message hint after post by the master, handover skills naming plugin commands only when the plugin is
 installed, the "provided by plugin" notice for known plugin commands, and push-record / push-check with the daily limit.
 Usage: python3 test-kit-claim-push.py KIT_PROJECT_ROOT"""
+import atexit
 import json
 import os
 import shutil
@@ -12,7 +13,10 @@ import tempfile
 import time
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
+	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kitclaimpush-")
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 fails = 0
 SLEEPERS = []
 

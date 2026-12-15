@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Offline test: daily/weekly tokens by task group are attributed from agent job names, "doing:" status texts and titles."""
 
+import atexit
+import shutil
 import datetime
 import importlib.util
 import json
@@ -10,6 +12,7 @@ import tempfile
 
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = tempfile.mkdtemp(prefix="smk-taskgroups-")
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed run
 for d in ("state", "home", "docs"):
 	os.makedirs(os.path.join(TMP, d), exist_ok=True)
 os.environ.update({

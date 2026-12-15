@@ -16,7 +16,7 @@ import sys
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 _prev_bc = sys.dont_write_bytecode
 sys.dont_write_bytecode = True
-_pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers.py"))
+_pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers", "__init__.py"))
 P = importlib.util.module_from_spec(_pspec)
 _pspec.loader.exec_module(P)
 sys.dont_write_bytecode = _prev_bc
@@ -47,7 +47,7 @@ def _range_key(inp):
 
 def _is_kit_module(rel):
 	"""True when REL names master.py or one of its master_*.py parts inside the kit folder."""
-	base = rel.replace("\\", "/").rsplit("/", 1)[-1]
+	base = P.PC.posix_path(rel).rsplit("/", 1)[-1]
 	return "session-master-kit/" in rel and (base == "master.py" or (base.startswith("master_") and base.endswith(".py")))
 
 
@@ -66,10 +66,11 @@ def _count_lines_capped(path, cap):
 
 
 def _emit_nudge(proto, data, sid, msg, guard="tip"):
-	"""Deliver the nudge MSG in the protocol's format (queued for the next prompt on Antigravity) and record the guard event GUARD."""
-	if proto == "antigravity":
-		P.queue_antigravity_nudge(STATE, sid, msg)
-		print("{}")
+	"""Deliver the nudge MSG in the protocol's format (queued for the next prompt where the protocol has "queued_nudges") and record
+	the guard event GUARD."""
+	if P.protocol_has(proto, "queued_nudges"):
+		P.queue_nudge(proto, STATE, sid, msg)
+		P.emit_post_tool_noop(proto)
 	else:
 		P.emit_context_injection(proto, data.get("hook_event_name") or "PostToolUse", msg)
 	P.record_guard_event(STATE, guard, data, _cfg.get("pricing"))
@@ -129,7 +130,7 @@ def main():
 	P.locked_json_update(sf, bump)	# read-modify-write under a file lock: parallel sessions do not lose each other's counters
 	rec = box[0]
 
-	rel = os.path.relpath(abs_fp, PROJECT).replace("\\", "/") if P.path_inside(abs_fp, PROJECT) else fp
+	rel = P.PC.posix_path(os.path.relpath(abs_fp, PROJECT)) if P.path_inside(abs_fp, PROJECT) else fp
 	if rec["count"] >= THRESHOLD:
 		if _is_kit_module(rel):
 			msg = f"REREAD GUARD: `{rel}` was read {rec['count']}x unchanged; use `python3 -I session-master-kit/master.py help <cmd>` or `plugin-api` instead of reading the kit's command modules."

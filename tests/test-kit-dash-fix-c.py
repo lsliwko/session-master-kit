@@ -2,6 +2,8 @@
 """Offline regression tests for dashboard fixes: task_progress rows follow t-prerelease/t-resume, SQLite totals count only listed
 databases and skip agent working copies, the Processes panel caps finished rows and flags DONE without a STATUS line."""
 
+import atexit
+import shutil
 import importlib.util
 import os
 import sqlite3
@@ -11,13 +13,14 @@ import time
 
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = tempfile.mkdtemp(prefix="smk-dashfixc-")
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed run
 for d in ("state", "home", "docs"):
 	os.makedirs(os.path.join(TMP, d), exist_ok=True)
 os.environ.update({
 	"SESSION_MASTER_DIR": os.path.join(TMP, "state"), "CLAUDE_MASTER_DIR": os.path.join(TMP, "state"), "HOME": os.path.join(TMP, "home"),
 	"MASTER_LEDGER_FILE": os.path.join(TMP, "docs", "ledger.jsonl"), "MASTER_TASKS_FILE": os.path.join(TMP, "docs", "open-tasks.md"),
 	"MASTER_QUESTIONS_FILE": os.path.join(TMP, "docs", "open-questions.md"), "MASTER_NO_STATS": "1", "MASTER_NO_CAFFEINE": "1",
-	"SESSION_MASTER_PROJECT_DIR": TMP, "SMK_QUOTA_CACHE_ONLY": "1",
+	"SESSION_MASTER_PROJECT_DIR": TMP, "SMK_QUOTA_CACHE_ONLY": "1", "MASTER_NO_SELF_TEST": "1",
 })
 sys.path.insert(0, os.path.join(ROOT, "session-master-kit"))
 

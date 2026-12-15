@@ -1,10 +1,24 @@
 """Platform helpers, locks, leases, process table and master-lock primitives of master.py; run inside its namespace by master._include."""
-PLATFORM = sys.platform  # tests monkeypatch this ("win32", "linux", "darwin")
+def _load_platform_compat():
+	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
+	mod = sys.modules.get("smk_platform_compat")
+	if mod is None:
+		import importlib.util
+		prev = sys.dont_write_bytecode
+		sys.dont_write_bytecode = True
+		try:
+			path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py")
+			spec = importlib.util.spec_from_file_location("smk_platform_compat", path)
+			mod = importlib.util.module_from_spec(spec)
+			sys.modules["smk_platform_compat"] = mod
+			spec.loader.exec_module(mod)
+		finally:
+			sys.dont_write_bytecode = prev
+	return mod
 
 
-def is_windows():
-	"""True on Windows."""
-	return PLATFORM.startswith("win")
+PC = _load_platform_compat()
+open = PC.text_open  # text files are UTF-8 on every OS: shadow the builtin open() in this namespace only (plain open() off Windows)
 
 
 for _s in (sys.stdin, sys.stdout, sys.stderr):  # hook JSON and output are UTF-8 on every OS (Windows default is cp1252)
@@ -13,68 +27,11 @@ for _s in (sys.stdin, sys.stdout, sys.stderr):  # hook JSON and output are UTF-8
 	except Exception:
 		pass
 
-if is_windows():  # text files are UTF-8 on every OS: shadow the builtin open() in this module only
-	import builtins as _builtins
 
-	def open(file, mode="r", buffering=-1, encoding=None, errors=None, newline=None, **k):
-		"""open() that reads and writes text as UTF-8 by default (Windows default encodings differ)."""
-		return _builtins.open(file, mode, buffering, None if "b" in mode else (encoding or "utf-8"), errors, newline, **k)
-
-
-def lock_ex(f):
-	"""Exclusive lock on the open file F (blocks). Windows: one byte at offset 0 via msvcrt.locking, polled."""
-	if is_windows():
-		import msvcrt
-		n = 0
-		while True:
-			try:
-				f.seek(0)
-				msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-				return
-			except OSError:
-				time.sleep(_backoff(n, 0.02, 0.25))	# 10.8.0: bounded jittered backoff instead of a fixed 50 ms poll
-				n += 1
-	else:
-		import fcntl
-		fcntl.flock(f, fcntl.LOCK_EX)
-
-
-def lock_try(f):
-	"""Non-blocking exclusive lock: True = got it, False = somebody else holds it."""
-	if is_windows():
-		import msvcrt
-		try:
-			f.seek(0)
-			msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-			return True
-		except OSError:
-			return False
-	import fcntl
-	try:
-		fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-		return True
-	except OSError:
-		return False
-
-
-def lock_un(f):
-	"""Release the lock taken by lock_ex / lock_try on F."""
-	if is_windows():
-		import msvcrt
-		try:
-			f.seek(0)
-			msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-		except OSError:
-			pass
-	else:
-		import fcntl
-		fcntl.flock(f, fcntl.LOCK_UN)
-
-
-def _backoff(attempt, base=0.02, cap=0.5):
-	"""10.8.0: bounded exponential backoff with jitter (50-100 % of the step) so parallel agents do not retry in lockstep."""
-	import random
-	return min(cap, base * (2 ** min(int(attempt), 16))) * (0.5 + random.random() / 2)
+lock_ex = PC.lock_ex	# exclusive lock on an open file (blocks); lock_try = non-blocking; lock_un = release
+lock_try = PC.lock_try
+lock_un = PC.lock_un
+_backoff = PC.backoff
 
 
 # ---- 10.8.0 lease locks (T63): a lease is a file {pid, lstart, token, heartbeat, ttl}. The holder refreshes `heartbeat` every ttl/3.
@@ -191,7 +148,7 @@ def lease_acquire(path, ttl=None, holder="", timeout=None):
 		tok = {"pid": me, "lstart": my_start, "token": "%d-%d-%d" % (me, int(time.time() * 1000), n),
 		       "heartbeat": time.time(), "ttl": ttl, "holder": holder}
 		try:
-			fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0))
+			fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | PC.O_BINARY)
 		except FileExistsError:
 			fd, denied = None, 0
 		except PermissionError:	# Windows: PermissionError while the file is being deleted = busy; a permanent one (read-only folder) ends in OSError
@@ -267,31 +224,8 @@ class lease:
 		lease_release(self.path, self.tok)
 
 
-_PS_RE = re.compile(r"^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s+(.*)$")
-_WIN_PS_SCRIPT = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8;$ErrorActionPreference='SilentlyContinue';"
-                  "Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{p=[int]$_.ProcessId;pp=[int]$_.ParentProcessId;"
-                  "c=$(if($_.CommandLine){$_.CommandLine}else{$_.Name});"
-                  "s=$(if($_.CreationDate){([DateTimeOffset]$_.CreationDate).ToUnixTimeSeconds()}else{0})} } | ConvertTo-Json -Compress")
-_WIN_CACHE = [0.0, []]
-
-
-def etime_seconds(s):
-	"""Convert a `ps` elapsed time ([[dd-]hh:]mm:ss) to seconds."""
-	days, _, rest = s.strip().rpartition("-")
-	parts = [int(x) for x in rest.split(":")]
-	while len(parts) < 3:
-		parts.insert(0, 0)
-	return (int(days) if days else 0) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
-
-
-def _ps_env():
-	"""10.8.1: `ps lstart` is rendered in the observer's TZ and locale; a fixed UTC/C environment makes it comparable across processes."""
-	env = dict(os.environ)
-	lc_all = env.pop("LC_ALL", None)	# LC_ALL would override LC_TIME; keep its character set for the command column
-	if lc_all:
-		env["LC_CTYPE"] = lc_all
-	env.update({"TZ": "UTC0", "LC_TIME": "C"})
-	return env
+etime_seconds = PC.etime_seconds
+_ps_env = PC._ps_env
 
 
 _LSTART_FMT = "%a %b %d %H:%M:%S %Y"
@@ -332,89 +266,12 @@ def same_start(stored, current):
 	return len(nums) == 5 and nums == sorted([lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_sec, lt.tm_year])
 
 
-def _rows_ps(pid=None):
-	"""macOS (and Linux without /proc): rows from `ps`. Row = {pid, ppid, cmd, start (ps lstart text, UTC), age (seconds)}."""
-	args = ["ps", "-o", "pid=,ppid=,etime=,lstart=,command=", "-p", str(pid)] if pid else ["ps", "-axo", "pid=,ppid=,etime=,lstart=,command="]
-	try:
-		out = subprocess.run(args, capture_output=True, text=True, timeout=15, env=_ps_env()).stdout
-	except Exception:
-		return []
-	rows = []
-	for line in out.splitlines():
-		m = _PS_RE.match(line)
-		if m:
-			try:
-				age = etime_seconds(m.group(3))
-			except Exception:
-				age = 0
-			rows.append({"pid": int(m.group(1)), "ppid": int(m.group(2)), "cmd": m.group(5).strip(), "start": m.group(4), "age": age})
-	return rows
-
-
-def _row_proc(pid, hz=None, up=None):
-	"""Linux: one row from /proc/PID (None = gone or zombie)."""
-	try:
-		with open("/proc/%d/stat" % pid, "rb") as f:
-			s = f.read().decode("utf-8", "replace")
-		with open("/proc/%d/cmdline" % pid, "rb") as f:
-			raw = f.read().decode("utf-8", "replace")
-	except OSError:
-		return None
-	rest = s[s.rfind(")") + 2:].split()
-	if len(rest) < 20 or rest[0] == "Z":
-		return None
-	hz = hz or os.sysconf("SC_CLK_TCK")
-	if up is None:
-		try:
-			with open("/proc/uptime") as f:
-				up = float(f.read().split()[0])
-		except Exception:
-			up = 0.0
-	cmd = raw.replace("\0", " ").strip() or "[" + s[s.find("(") + 1:s.rfind(")")] + "]"
-	return {"pid": pid, "ppid": int(rest[1]), "cmd": cmd, "start": rest[19], "age": max(0, int(up - int(rest[19]) / float(hz)))}
-
-
-def _rows_win():
-	"""Windows: one PowerShell call, cached ~1 s per invocation."""
-	if time.time() - _WIN_CACHE[0] < 1.0 and _WIN_CACHE[1]:
-		return _WIN_CACHE[1]
-	rows = []
-	for exe in ("powershell", "pwsh"):
-		try:
-			out = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-Command", _WIN_PS_SCRIPT], capture_output=True, timeout=60).stdout
-			data = json.loads(out.decode("utf-8", "replace").strip() or "[]")
-		except Exception:
-			continue
-		if isinstance(data, dict):
-			data = [data]
-		now = time.time()
-		for d in data:
-			rows.append({"pid": int(d["p"]), "ppid": int(d["pp"]), "cmd": str(d.get("c") or ""), "start": str(d.get("s", 0)),
-			             "age": max(0, int(now - float(d.get("s") or now)))})
-		break
-	_WIN_CACHE[0], _WIN_CACHE[1] = time.time(), rows
-	return rows
-
-
-def _has_proc():
-	"""True when /proc is available (Linux)."""
-	return PLATFORM.startswith("linux") and os.path.isdir("/proc/self")
-
-
-def proc_rows():
-	"""All processes: list of {pid, ppid, cmd, start, age}."""
-	if is_windows():
-		return _rows_win()
-	if _has_proc():
-		try:
-			with open("/proc/uptime") as f:
-				up = float(f.read().split()[0])
-		except Exception:
-			up = 0.0
-		hz = os.sysconf("SC_CLK_TCK")
-		rows = (_row_proc(int(n), hz, up) for n in os.listdir("/proc") if n.isdigit())
-		return [r for r in rows if r]
-	return _rows_ps()
+_rows_ps = PC._rows_ps	# process-table readers: platform_compat.py
+_row_proc = PC._row_proc
+_rows_win = PC._rows_win
+_WIN_CACHE = PC._WIN_CACHE
+_has_proc = PC.has_proc
+proc_rows = PC.list_processes
 
 
 import threading as _threading
@@ -453,12 +310,7 @@ def proc_row(pid):
 			snap = _PROC_SNAP.rows = {r["pid"]: r for r in proc_rows()}
 			_PROC_SNAP.ts = time.time()
 		return snap.get(pid)
-	if is_windows():
-		return next((r for r in _rows_win() if r["pid"] == pid), None)
-	if _has_proc():
-		return _row_proc(pid)
-	rows = _rows_ps(pid)
-	return rows[0] if rows else None
+	return PC.process_row(pid)
 
 
 def ps(pid):
@@ -492,14 +344,8 @@ def owner_state(lock):
 			if start and row.get("start") in ("", "0", None):
 				return "unknown"
 			return "dead" if start and not same_start(start, row.get("start")) else "alive"
-		if is_windows():
-			# Never use kill(pid, 0) on Windows. Require a functioning process inventory.
-			rows = _rows_win()
-			if any(r["pid"] == os.getpid() for r in rows) and not any(r["pid"] == pid for r in rows):
-				return "dead"
-		else:
-			# A successful existence check alone cannot verify the process incarnation.
-			os.kill(pid, 0)
+		if PC.pid_alive(pid) is False:	# never os.kill(pid, 0) on Windows: platform_compat decides
+			return "dead"
 	except ProcessLookupError:
 		return "dead"
 	except (OSError, OverflowError, ValueError):
@@ -512,68 +358,23 @@ def is_detached(pid):
 	r = proc_row(pid)
 	if not r:
 		return False
-	if is_windows():
-		return not any(x["pid"] == r["ppid"] for x in _rows_win())
-	return r["ppid"] == 1
+	return PC.parent_gone(r)
 
 
-def proc_cwd(pid):
-	"""Working directory of a process; None when unknown (Windows has no cheap way)."""
-	if is_windows():
-		return None
-	if _has_proc():
-		try:
-			return os.readlink("/proc/%d/cwd" % int(pid))
-		except OSError:
-			return None
-	try:
-		out = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True, text=True, timeout=10).stdout
-	except Exception:
-		return None
-	return next((l[1:] for l in out.splitlines() if l.startswith("n")), None)
-
-
-def terminate(pid):
-	"""SIGTERM (POSIX) / TerminateProcess (Windows, via os.kill)."""
-	import signal
-	os.kill(int(pid), signal.SIGTERM)
-
-
-def cmd_tokens(cmd):
-	"""Command line -> tokens. Windows: quote-aware (paths with spaces); POSIX: plain split."""
-	if is_windows():
-		return [t.strip('"') for t in re.findall(r'"[^"]*"|\S+', cmd)]
-	return cmd.split()
-
-
-def exe_name(cmd):
-	"""Executable name of a command line (basename; Windows: lower case without .exe)."""
-	toks = cmd_tokens(cmd)
-	if not toks:
-		return ""
-	if not is_windows():
-		return os.path.basename(toks[0])
-	n = re.split(r"[\\/]", toks[0])[-1].lower()
-	return n[:-4] if n.endswith(".exe") else n
-
-
-def is_claude_cmd(cmd):
-	"""The claude CLI: executable `claude` (claude.exe on Windows), or node/bun running a claude-code script."""
-	n = exe_name(cmd)
-	if n == "claude":
-		return True
-	if n in ("node", "bun"):
-		return any(re.search(r"[\\/]claude-code[\\/]|[\\/]claude[\\/.]|[\\/]claude$", t) for t in cmd_tokens(cmd)[1:4])
-	return False
+_cwd_libproc = PC._cwd_libproc
+proc_cwd = PC.proc_cwd	# working directory of a process; None when unknown
+terminate = PC.terminate	# SIGTERM (POSIX) / TerminateProcess (Windows)
+cmd_tokens = PC.cmd_tokens
+exe_name = PC.exe_name
 
 
 def _load_providers():
-	"""Load providers.py from this folder (without writing bytecode) and return the module."""
+	"""Load providers/__init__.py from this folder (without writing bytecode) and return the module."""
 	import importlib.util
 	prev = sys.dont_write_bytecode
 	sys.dont_write_bytecode = True
 	try:
-		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers.py")
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers", "__init__.py")
 		spec = importlib.util.spec_from_file_location("session_master_providers", path)
 		mod = importlib.util.module_from_spec(spec)
 		spec.loader.exec_module(mod)
@@ -583,56 +384,29 @@ def _load_providers():
 
 
 P = _load_providers()
+is_claude_cmd = P.is_claude_cmd	# the claude CLI process test lives in providers/claude.py (Provider.matches_process)
 
 
 def detect_provider_cmd(cmd):
-	"""10.4.0: provider of CMD ('claude' | 'gemini' | 'gpt' | None)."""
-	return P.detect_provider_cmd(cmd, win=is_windows())
+	"""10.4.0: provider id of CMD (an entry of providers.PROVIDERS) or None."""
+	return P.detect_provider_cmd(cmd)
 
 
 def is_agent_session_cmd(cmd):
-	"""10.4.0: True for any supported AI session process (Claude, Gemini/Antigravity, GPT/Codex)."""
+	"""10.4.0: True for any supported AI session process (any registered provider)."""
 	return detect_provider_cmd(cmd) is not None
 
 
-def detach_kwargs():
-	"""Popen kwargs that detach the child from this process/terminal."""
-	if is_windows():
-		return {"creationflags": 0x00000008 | 0x00000200 | 0x08000000}  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
-	return {"start_new_session": True}
-
-
-def run_shell(cmd, cwd, out):
-	"""Run a queued command line, output into file OUT; returns the exit code. $MASTER_SHELL (path to bash) wins; else bash/sh on POSIX,
-	cmd.exe (shell=True) on Windows."""
-	kw = dict(cwd=cwd, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-	sh = os.environ.get("MASTER_SHELL")
-	if sh:
-		return subprocess.run([sh, "-c", cmd], **kw).returncode
-	if is_windows():
-		return subprocess.run(cmd, shell=True, **kw).returncode
-	return subprocess.run([shutil.which("bash") or "/bin/sh", "-c", cmd], **kw).returncode
-
-
-KEEPAWAKE_MARKER = "master-keep-awake"
-_WIN_AWAKE = ("import ctypes,time;ctypes.windll.kernel32.SetThreadExecutionState(0x80000000|0x1|0x2);time.sleep(%d)  # " + KEEPAWAKE_MARKER)
-
-
-def keepawake_argv(seconds):
-	"""Command that keeps the machine awake for SECONDS, or None when this OS has no tool (then keep-awake is a no-op)."""
-	if is_windows():
-		return [sys.executable, "-I", "-c", _WIN_AWAKE % seconds]
-	if shutil.which("caffeinate"):
-		return ["caffeinate", "-dimsu", "-t", str(seconds)]
-	if shutil.which("systemd-inhibit") and shutil.which("sleep"):
-		return ["systemd-inhibit", "--what=idle:sleep", "--who=session-master", "--why=agents working", "sleep", str(seconds)]
-	return None
+detach_kwargs = PC.detach_kwargs	# Popen kwargs that detach the child from this process/terminal
+run_shell = PC.run_shell	# run a queued command line, output into a file; returns the exit code
+KEEPAWAKE_MARKER = PC.KEEPAWAKE_MARKER
+keepawake_argv = PC.keepawake_argv	# command that keeps the machine awake for SECONDS, or None when this OS has no tool
 
 
 def keepawake_alive(pid):
 	"""True when PID is a running keep-awake process of the kit."""
 	r = proc_row(pid) if pid else None
-	return bool(r) and any(k in r["cmd"] for k in ("caffeinate", "systemd-inhibit", KEEPAWAKE_MARKER))
+	return bool(r) and PC.is_keepawake_cmd(r["cmd"])
 
 
 def load_1min():
@@ -640,27 +414,10 @@ def load_1min():
 	v = os.environ.get("MASTER_TEST_LOAD")
 	if v:
 		return float(v)
-	try:
-		return os.getloadavg()[0]
-	except (AttributeError, OSError):
-		return None
+	return PC.load_average()
 
 
-_SPAWN_DETACHED = ("import subprocess,sys\n"
-                   "kw={'creationflags':0x00000008|0x00000200|0x08000000} if sys.platform.startswith('win') else {'start_new_session':True}\n"
-                   "log=open(sys.argv[1],'a')\n"
-                   "p=subprocess.Popen(sys.argv[2:],stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,close_fds=True,**kw)\n"
-                   "print(p.pid)\n")
-
-
-def spawn_detached(argv, log):
-	"""9.3.0: start ARGV fully DETACHED from this session: a short-lived middle process starts it in a new session (Windows: detached
-	process group) and exits at once, so its parent is init (POSIX) / gone (Windows) and it outlives the session that queued it.
-	Output -> LOG (appended). Returns the pid."""
-	os.makedirs(os.path.dirname(os.path.abspath(log)), exist_ok=True)
-	r = subprocess.run([sys.executable, "-I", "-c", _SPAWN_DETACHED, log] + list(argv), stdin=subprocess.DEVNULL,
-	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
-	return int(r.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+spawn_detached = PC.spawn_detached	# start ARGV fully detached from this session; output -> LOG; returns the pid
 
 KIT_FOLDER = "session-master-kit"	# 10.0.0: installed folder name, <project>/session-master-kit/
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -675,8 +432,9 @@ def find_project():
 	if p:
 		return p
 	d = os.getcwd()
+	markers = [".git"] + P.project_dirs()
 	while d != os.path.dirname(d):
-		if any(os.path.isdir(os.path.join(d, m)) for m in (".git", ".claude", ".agents", ".gemini", ".codex")):
+		if any(os.path.isdir(os.path.join(d, m)) for m in markers):
 			return d
 		d = os.path.dirname(d)
 	return os.getcwd()
@@ -687,7 +445,7 @@ def config_paths(project=None, kit_dir=None):
 	session-master-config.json, session-master.json, session-master.example.json that exists (a missing file is still listed
 	under the primary name). Keys of a later file replace the same keys of an earlier one."""
 	project, kit_dir = project or PROJECT, kit_dir or KIT_DIR
-	return [P.config_file(d) or os.path.join(d, P.CONFIG_NAMES[0]) for d in (os.path.join(project, ".claude"), kit_dir)]
+	return [P.config_file(d) or os.path.join(d, P.CONFIG_NAMES[0]) for d in (os.path.join(project, P.default_project_dir()), kit_dir)]
 
 
 def load_config():
@@ -698,9 +456,7 @@ def load_config():
 PROJECT = find_project()
 KIT_REL = os.path.relpath(KIT_DIR, PROJECT).replace(os.sep, "/") if os.path.splitdrive(KIT_DIR)[0] == os.path.splitdrive(PROJECT)[0] else KIT_DIR
 CONFIG = load_config()
-STATE = P.env_state_dir() or (os.path.normpath(os.path.join(PROJECT, os.path.expanduser(CONFIG["state_dir"])))
-                              if CONFIG.get("state_dir") else
-                              os.path.expanduser("~/.cache/claude-master/" + os.path.basename(PROJECT)))
+STATE = P.state_dir(PROJECT, CONFIG)
 LOCK = os.path.join(STATE, "master.json")
 GUARD = LOCK + ".flock"
 FENCE_FILE = os.path.join(STATE, "master-fence.token")
@@ -710,7 +466,7 @@ CURSOR = INBOX.replace(".jsonl", ".cursor")
 MESSAGES = {
 	"blocked_protected": "protected files are written only by the master session",	# {file}
 	"blocked_master_only": "this command is master-only",	# {marker}; " (allowed with ...)" is added when private_marker is set
-	"blocked_rules": "see the project's AGENTS.md/CLAUDE.md 'Master session' rules.",
+	"blocked_rules": "see the project's " + "/".join(P.instruction_files()) + " 'Master session' rules.",
 	"stop_hook": "q-add before asking (the last message asks the user a question without a Q<n> number: master.py q-add --title T "
 	             "\"question\", then name it by number)",
 	"inbox_act": "-> act on them (handover 'Running'/'Open user items'), then: master.py ack {n}",
@@ -779,12 +535,12 @@ def session_pid_and_provider(start=None):
 
 
 def session_pid(start=None):
-	"""Nearest ancestor whose command is a supported agent session (claude, agy/gemini, codex), or session PID env var."""
+	"""Nearest ancestor whose command is a supported agent session (any registered provider), or session PID env var."""
 	return session_pid_and_provider(start)[0]
 
 
 def session_provider(start=None):
-	"""10.4.0: detected provider of the current session ('claude' | 'gemini' | 'gpt' | None). An explicit $SESSION_MASTER_PROVIDER wins."""
+	"""10.4.0: detected provider id of the current session (an entry of providers.PROVIDERS) or None. An explicit $SESSION_MASTER_PROVIDER wins."""
 	explicit = (os.environ.get("SESSION_MASTER_PROVIDER") or "").strip().lower()
 	if explicit in P.PROVIDERS:
 		return explicit
@@ -864,9 +620,10 @@ def _next_fence_token(old_lock=None):
 def session_ids(pid):
 	"""9.4.0 / 10.4.0: this session's provider, session id, and optional messaging socket."""
 	ids = P.env_session_ids(pid, provider=session_provider())
-	# Codex forks can share a root ID and agent process. A thread ID can exclude a sibling, never grant ownership.
-	if ids.get("provider") == "gpt" and os.environ.get("CODEX_THREAD_ID"):
-		ids["thread_id"] = os.environ["CODEX_THREAD_ID"]
+	# Forks of some hosts share a root ID and agent process. A thread ID can exclude a sibling, never grant ownership.
+	thread = P.env_fork_ids(ids.get("provider"))[1]
+	if thread:
+		ids["thread_id"] = thread
 	title = P.session_title(pid, ids.get("provider"))
 	if title:
 		ids["title"] = title
@@ -910,7 +667,7 @@ def claim(name):
 	             older_sessions=[p.get("name") for p in prev], lock_path=LOCK, inbox_path=INBOX)	# 10.1.0
 	for p in prev:
 		# a resumed/restarted session keeps its pid but ListAgents may show it under ANOTHER name than the one it claimed with; match it by pid/socket (cross-session messages show from="uds:<socket>"), archive it by session id.
-		title = P.session_title(p.get("pid"), p.get("provider") or "claude") or p.get("title") or ""
+		title = P.session_title(p.get("pid"), p.get("provider") or P.DEFAULT_PROVIDER) or p.get("title") or ""
 		shown = f"'{title}' (claimed as '{p['name']}')" if title and title != p["name"] else f"'{p['name']}'"
 		if title:
 			ids = f"; message it as '{title}' (the name the session list shows)" + (f"; messaging socket {p['socket']}" if p.get("socket") else "")

@@ -1,0 +1,650 @@
+#!/usr/bin/env python3
+"""OpenAI Codex / GPT: every Codex-specific constant and function of the kit (interface and defaults: Provider in providers/base.py).
+
+Python 3.8+ standard library only. Shared helpers are reached as `self.P.<name>` (the live view of providers/__init__.py),
+so test patches on providers/__init__.py still apply.
+"""
+import glob
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import threading
+import time
+
+from provider_base import Provider
+
+
+class GptProvider(Provider):
+	"""The OpenAI Codex / GPT provider."""
+
+	NAME = "gpt"
+	LABEL = "OpenAI / Codex (GPT)"
+	HOOKS_FILE = ".codex/hooks.json"
+	BINS = ("codex", "codex-cli")
+	DIRS = ("~/.codex",)
+	ENVS = ("CODEX_SESSION_ID", "OPENAI_SESSION_ID", "OPENAI_API_KEY")
+	SESSION_ENVS = ("CODEX_SESSION_ID", "OPENAI_SESSION_ID", "CODEX_SESSION_PID")
+	SESSION_ID_ENVS = ("CODEX_SESSION_ID", "OPENAI_SESSION_ID")
+	PID_ENVS = ("CODEX_SESSION_PID", "OPENAI_SESSION_PID")
+	PROJECT_DIR_ENVS = ("CODEX_PROJECT_DIR",)
+	MASTER_DIR_ENVS = ("CODEX_MASTER_DIR",)
+	SUBAGENT_CLI = "codex exec"
+	TIERS = {"top": "gpt-6.2-astra", "mid": "gpt-5-mini", "light": "gpt-5-nano", "deep": "o3"}
+	PRICING = {
+		"gpt-6": (1.25, 0.125, 1.25, 10.0),
+		"gpt-5-mini": (0.25, 0.025, 0.25, 2.0),
+		"gpt-5-nano": (0.05, 0.005, 0.05, 0.4),
+		"gpt-5": (1.25, 0.125, 1.25, 10.0),
+		"gpt-4o": (2.5, 1.25, 2.5, 10.0),
+		"codex": (1.25, 0.125, 1.25, 10.0),
+		"gpt": (1.25, 0.125, 1.25, 10.0),
+		"o3": (2.0, 0.5, 2.0, 8.0),
+	}
+	EXEMPT_AGENT_TYPES = ("explorer", "read-only")
+	SKILL_PATH = ".agents/skills/session-master-handover-gpt/SKILL.md"
+	PROJECT_DIRS = (".codex",)
+	INSTRUCTION_FILES = ("AGENTS.md",)
+	SKILL_LABEL = "OpenAI Codex"
+	COMPACT_COMMAND = "/compact"
+	COMPACT_SETTING = "model_auto_compact_token_limit = <hard> in the Codex config.toml"
+	MODEL_WINDOWS = {"gpt-5": 400000, "codex": 400000, "o3": 200000}
+	HELPER_CLI = {"bins": ("codex", "codex-cli"), "model": "", "model_flag": ["-m"],
+	              "argv": ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "-"], "sub": 1}
+	ALIASES = ("codex", "codex-cli", "openai")
+	HELPER_PRIORITY = 4
+	CHART_LABEL = "OpenAI / GPT"
+	DEFAULT_RULE = {
+		"complexity": "high",
+		"instructions": "Focused backend coding, algorithm & unit test implementation, build fixes, and code review.",
+	}
+	MODEL_LIST_NOTES = {"empty": "no models listed by Codex", "unavailable": "Codex model probe unavailable"}
+	REVIEW_MODELS = ("codex-auto-review",)
+	QUOTA_CACHE = ("codex-rate-limits-cache.json", "codex", 60)	# written by _probe_codex_app_server
+	HOOK_TEMPLATE_HOSTS = {"codex": "gpt"}	# installer --provider names -> this provider
+	PROTOCOLS = ("codex",)
+	TRANSCRIPT_FORMATS = ("codex",)
+	EVENT_FORMATS = ("codex",)
+	SESSION_KEY_PREFIX = "rollout-"	# rollout-<time>-<thread id>.jsonl
+	SNIFF_PRIORITY = 20
+	HOOK_DETECT_PRIORITY = 50	# asked last: a payload with provider "gpt" or a turn_id also matches the other shapes
+	TRANSCRIPT_DIR_ENVS = ("CODEX_TRANSCRIPTS_DIR",)
+	HOOK_EXAMPLE = "Codex example: merge %(kit)s/templates/hooks.codex.example.json into %(target)s/.codex/hooks.json; trust the project and review with /hooks"
+	HOOK_HINT = "Codex: hooks.codex.example.json -> .codex/hooks.json"
+
+	TOOL_ALIASES = {
+		"shell": "Bash",
+		"local_shell": "Bash",
+		"exec_command": "Bash",
+		"apply_patch": "Edit",
+		"spawn_agent": "Agent",
+	}
+	COMMAND_TOOLS = ("shell", "local_shell", "exec_command")	# tool names whose arguments hold the shell command
+	FILE_TOOLS = ("apply_patch",)	# tool names whose arguments hold a file path
+
+	def detect_cmd(self, n, tail, stem):
+		"""True when the executable name N (with the script arguments TAIL, script file stem STEM) is the Codex CLI."""
+		if n in ("codex", "codex-cli"):
+			return True
+		if n in ("node", "bun") and any(re.search(r"/(@openai/)?codex([/.]|$)", t) for t in tail):
+			return True
+		return n in ("python", "python3") and stem in ("codex", "codex-cli")
+
+	def claims_model(self, name):
+		"""True when the model id NAME (lower case) is an OpenAI model."""
+		bare = name.rsplit("/", 1)[-1]
+		return "gpt" in name or "codex" in name or bare.startswith(("o1", "o3", "o4"))
+
+	def fork_ids(self):
+		"""Return ($CODEX_SESSION_ID, $CODEX_THREAD_ID): Codex forks share a root session id, the thread id tells them apart."""
+		return os.environ.get("CODEX_SESSION_ID") or None, os.environ.get("CODEX_THREAD_ID") or None
+
+	# ---- models and quota ----
+
+	def live_models(self, quota):
+		"""Return (status, models) from the Codex app server's model list (cached); status "unavailable" without it or without QUOTA."""
+		visible = self._probe_codex_models() if quota is not None else None
+		if not isinstance(visible, list):
+			return ("unavailable", [])
+		return ("available" if visible else "empty", list(visible))
+
+	def quota_live(self, quota, state_dir, config, now, force_refresh=False):
+		"""Return the authenticated Codex account snapshot (app server), which comes before manual overrides, or None."""
+		return self._probe_codex_app_server(quota, state_dir=state_dir, config=config, now=now, force_refresh=force_refresh)
+
+	def quota_native(self, quota, state_dir, config, now, force_refresh=False):
+		"""Return (answer, ""): the rate-limit snapshot of the newest Codex rollout, else the recent rate-limit error scan."""
+		probe = self._probe_codex_native(quota, now=now)
+		if probe is None:
+			return Provider.quota_native(self, quota, state_dir, config, now, force_refresh)
+		return probe, ""
+
+	def _codex_visible_models(self, send, receive, timeout):
+		"""Return the complete picker list, or None on a failed or incomplete read."""
+		deadline = time.monotonic() + min(timeout, 2.0)
+		params = {"includeHidden": False, "limit": 100, "modelProvider": "openai"}
+		models = []
+		for request_id in range(3, 13):
+			send({"jsonrpc": "2.0", "id": request_id, "method": "model/list", "params": dict(params)})
+			message = receive(request_id, deadline)
+			page = message.get("result") if isinstance(message, dict) else None
+			if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+				return None
+			for entry in page["data"]:
+				if not isinstance(entry, dict):
+					return None
+				if entry.get("hidden", False) is not False:
+					continue
+				name = entry.get("model") or entry.get("id")
+				if not isinstance(name, str) or not name.strip():
+					return None
+				if name.strip() not in models:
+					models.append(name.strip())
+			cursor = page.get("nextCursor")
+			if cursor is None:
+				return models
+			if not isinstance(cursor, str) or not cursor or cursor == params.get("cursor"):
+				return None
+			params["cursor"] = cursor
+		return None
+
+	def _with_codex_app_server(self, codex_bin, request, timeout):
+		"""Run one metadata request through Codex app-server without handling auth tokens."""
+		proc = None
+		lines = queue.Queue()
+		try:
+			proc = subprocess.Popen(
+				[codex_bin, "app-server", "--listen", "stdio://"],
+				stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+				bufsize=1, **self.P.PC.text_kwargs(),
+			)
+			def _read_stdout():
+				"""Reader thread: push the app-server's output lines into a queue; None marks the end."""
+				try:
+					for line in proc.stdout:
+						lines.put(line)
+				finally:
+					lines.put(None)
+			threading.Thread(target=_read_stdout, daemon=True).start()
+
+			def _send(message):
+				"""Write one JSON-RPC message to the app-server's stdin."""
+				proc.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
+				proc.stdin.flush()
+
+			def _receive(request_id, deadline=None):
+				"""Return the response with REQUEST_ID, skipping other messages; None on timeout or end of output."""
+				if deadline is None:
+					deadline = time.monotonic() + timeout
+				while time.monotonic() < deadline:
+					try:
+						line = lines.get(timeout=max(0.01, deadline - time.monotonic()))
+					except queue.Empty:
+						return None
+					if line is None:
+						return None
+					try:
+						message = json.loads(line)
+					except (TypeError, ValueError):
+						continue
+					if isinstance(message, dict) and message.get("id") == request_id:
+						return message if "error" not in message else None
+				return None
+
+			_send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+				"clientInfo": {"name": "session-master-provider-quota", "title": "Session Master provider quota", "version": "1.0.0"},
+				"capabilities": {},
+			}})
+			if _receive(1) is None:
+				return None
+			_send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+			return request(_send, _receive, timeout)
+		except Exception:
+			return None
+		finally:
+			if proc is not None:
+				try:
+					proc.stdin.close()
+				except Exception:
+					pass
+				try:
+					proc.wait(timeout=1)
+				except Exception:
+					try:
+						proc.terminate()
+						proc.wait(timeout=1)
+					except Exception:
+						try:
+							proc.kill()
+						except Exception:
+							pass
+
+	_CODEX_MODELS_CACHE = None	# (key, expiry, models) of the last _probe_codex_models
+
+	def _probe_codex_models(self):
+		"""Dashboard-only metadata probe. Keep quota-only checks independent."""
+		codex_bin = shutil.which("codex")
+		if not codex_bin:
+			return None
+		key = (codex_bin, os.environ.get("CODEX_HOME"))
+		if self._CODEX_MODELS_CACHE is not None:
+			saved_key, expires, models = self._CODEX_MODELS_CACHE
+			if saved_key == key and time.monotonic() < expires:
+				return models
+		models = self._with_codex_app_server(codex_bin, self._codex_visible_models, 2.0)
+		self._CODEX_MODELS_CACHE = (key, time.monotonic() + (60 if models is not None else 15), models)
+		return models
+
+	def _request_codex_rate_limits(self, codex_bin, timeout=10):
+		"""Ask the Codex app-server for the account rate limits; the raw result dict or None."""
+		def _read(send, receive, _timeout):
+			"""Send the rate-limit request and return its result object, else None."""
+			send({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}})
+			response = receive(2)
+			return response.get("result") if isinstance(response, dict) and isinstance(response.get("result"), dict) else None
+		return self._with_codex_app_server(codex_bin, _read, timeout)
+
+	def _parse_codex_rate_limits_response(self, quota, response, now=None):
+		"""Normalize the authenticated app-server account/rateLimits/read response."""
+		if not isinstance(response, dict):
+			return None
+		now_ts = time.time() if now is None else float(now)
+		by_limit = response.get("rateLimitsByLimitId") or response.get("rate_limits_by_limit_id") or {}
+		limits = (by_limit.get("codex") if isinstance(by_limit, dict) else None) or response.get("rateLimits") or response.get("rate_limits") or {}
+		if not isinstance(limits, dict):
+			return None
+		windows = []
+		used_candidates = []
+		reset_epochs = []
+		for slot in ("primary", "secondary"):
+			block = limits.get(slot) or limits.get(slot + "Window") or limits.get(slot + "_window")
+			if not isinstance(block, dict):
+				continue
+			used = block.get("usedPercent", block.get("used_percent"))
+			if used is None:
+				continue
+			try:
+				used = max(0.0, min(100.0, float(used)))
+				duration = block.get("windowDurationMins", block.get("window_duration_mins", block.get("window_minutes")))
+				if duration is None and block.get("limit_window_seconds") is not None:
+					duration = float(block["limit_window_seconds"]) / 60.0
+				window_name = quota._format_window_minutes(duration) if duration else slot
+				resets_at = block.get("resetsAt", block.get("resets_at", block.get("reset_at")))
+				reset_epoch = quota._parse_iso_epoch(resets_at)
+				if reset_epoch and reset_epoch <= now_ts:
+					continue
+				remaining = round(100.0 - used, 1)
+				windows.append({"slot": slot, "window": window_name, "used_pct": round(used, 1),
+				                "remaining_pct": remaining, "resets_at": quota._fmt_epoch_iso(reset_epoch)})
+				used_candidates.append((used, window_name, reset_epoch))
+				if reset_epoch:
+					reset_epochs.append(reset_epoch)
+			except (TypeError, ValueError, OverflowError):
+				continue
+		if not used_candidates:
+			if response.get("ordinaryUsageAllowed") is not False and response.get("ordinary_usage_allowed") is not False:
+				return None
+			used_pct, best_window, reset_epoch = 100.0, "limit", None
+		else:
+			used_pct, best_window, reset_epoch = max(used_candidates, key=lambda row: row[0])
+		plan = str(limits.get("planType") or limits.get("plan_type") or "").strip()
+		limit_reached = limits.get("rateLimitReachedType") or limits.get("rate_limit_reached_type") or limits.get("spendControlReached") or limits.get("spend_control_reached")
+		if response.get("ordinaryUsageAllowed") is False or response.get("ordinary_usage_allowed") is False or limit_reached:
+			used_pct = 100.0
+		rem = round(max(0.0, min(100.0, 100.0 - used_pct)), 1)
+		parts = [f"{w['window']}: {w['used_pct']:.0f}% used" for w in windows]
+		detail = "OpenAI Codex" + (f" (plan: {plan})" if plan else "")
+		if parts:
+			detail += " · " + " · ".join(parts)
+		elif limit_reached:
+			detail += " · rate limit reached"
+		credits = limits.get("credits") if isinstance(limits.get("credits"), dict) else {}
+		if credits.get("hasCredits", credits.get("has_credits")) and credits.get("balance") is not None:
+			detail += f" · credits: {credits['balance']}"
+		return {
+			"remaining_pct": rem, "window": best_window, "resets_at": quota._fmt_epoch_iso(reset_epoch),
+			"source": "codex-app-server", "plan": plan, "windows": windows, "detail": detail,
+			"_reset_epochs": reset_epochs,
+		}
+
+	def _probe_codex_app_server(self, quota, state_dir=None, config=None, now=None, force_refresh=False):
+		"""Fetch current Codex quota from OpenAI via the signed-in Codex app-server."""
+		codex_bin = shutil.which("codex")
+		if not codex_bin:
+			return None
+		now_ts = time.time() if now is None else float(now)
+		pq_cfg = (config or {}).get("provider_quotas") if isinstance(config, dict) else None
+		ttl = 60.0
+		if isinstance(pq_cfg, dict) and pq_cfg.get("codex_cache_ttl_seconds") is not None:
+			try:
+				ttl = max(0.0, min(300.0, float(pq_cfg["codex_cache_ttl_seconds"])))
+			except (TypeError, ValueError):
+				ttl = 60.0
+		err_ttl = min(20.0, ttl) if ttl > 0 else 0.0
+		cache_path = os.path.join(state_dir, "codex-rate-limits-cache.json") if state_dir else None
+		if cache_path and not force_refresh and (ttl > 0 or quota.cache_only()):
+			try:
+				with open(cache_path, encoding="utf-8") as f:
+					cached = json.load(f)
+				if isinstance(cached, dict) and cached.get("codex_bin") == codex_bin:
+					age = now_ts - float(cached.get("fetched_at") or 0.0)
+					if cached.get("error") and 0.0 <= age < err_ttl:
+						return None
+					if isinstance(cached.get("probe"), dict) and 0.0 <= age < quota._cache_limit(ttl):
+						if not any(float(ep) <= now_ts for ep in cached.get("reset_epochs") or [] if ep):
+							return dict(cached["probe"])
+			except Exception:
+				pass
+		if quota.cache_only():	# 10.8.1: hooks never start the Codex app-server (10 s + 10 s waits); dashboard/CLI refresh the cache
+			return None
+		parsed = self._parse_codex_rate_limits_response(quota, self._request_codex_rate_limits(codex_bin), now=now_ts)
+		if cache_path:
+			try:
+				os.makedirs(state_dir, exist_ok=True)
+				if parsed is not None:
+					entry = {"fetched_at": now_ts, "codex_bin": codex_bin, "reset_epochs": parsed.pop("_reset_epochs", []), "probe": dict(parsed)}
+				else:
+					entry = {"fetched_at": now_ts, "codex_bin": codex_bin, "error": True}
+				self.P.write_atomic(cache_path, json.dumps(entry))	# 10.8.1: unique tmp + fsync + replace_retry
+			except Exception:
+				if parsed is not None:
+					parsed.pop("_reset_epochs", None)
+		elif parsed is not None:
+				parsed.pop("_reset_epochs", None)
+		return parsed
+
+	def _probe_codex_native(self, quota, now=None):
+		"""Read latest Codex rollout JSONL rate_limits telemetry (local, zero network)."""
+		now_ts = time.time() if now is None else float(now)
+		codex_home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
+		files = glob.glob(os.path.join(codex_home, "sessions", "*", "*", "*", "rollout-*.jsonl"))
+		files += glob.glob(os.path.join(codex_home, "sessions", "*", "rollout-*.jsonl"))
+		files = list(dict.fromkeys(files))
+		if not files:
+			return None
+		files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+		for fp in files[:10]:
+			try:
+				size = os.path.getsize(fp)
+				with open(fp, "rb") as f:
+					if size > 131072:
+						f.seek(size - 131072)
+						f.readline()
+					lines = f.read().decode("utf-8", errors="ignore").splitlines()
+				for line in reversed(lines):
+					if "rate_limits" not in line:
+						continue
+					d = json.loads(line)
+					rl = (d.get("payload") or {}).get("rate_limits")
+					if not isinstance(rl, dict):
+						continue
+					plan = str(rl.get("plan_type") or "").strip()
+					windows = []
+					used_candidates = []
+					best_resets = None
+					for slot in ("primary", "secondary"):
+						blk = rl.get(slot)
+						if not isinstance(blk, dict):
+							continue
+						resets_at = blk.get("resets_at")
+						# Skip expired windows
+						if resets_at and float(resets_at) < now_ts:
+							continue
+						up = blk.get("used_percent")
+						if up is not None:
+							u_val = max(0.0, min(100.0, float(up)))
+							r_val = round(100.0 - u_val, 1)
+							w_lbl = quota._format_window_minutes(blk.get("window_minutes"))
+							windows.append({
+								"slot": slot,
+								"window": w_lbl,
+								"used_pct": round(u_val, 1),
+								"remaining_pct": r_val,
+								"resets_at": quota._fmt_epoch_iso(resets_at),
+							})
+							used_candidates.append((u_val, w_lbl, resets_at))
+							if best_resets is None and resets_at:
+								best_resets = resets_at
+					if rl.get("rate_limit_reached_type") or rl.get("spend_control_reached"):
+						reason = rl.get("rate_limit_reached_type") or "spend_control"
+						return {
+							"remaining_pct": 0.0,
+							"window": windows[0]["window"] if windows else "limit",
+							"resets_at": quota._fmt_epoch_iso(best_resets),
+							"source": "codex-telemetry",
+							"plan": plan,
+							"windows": windows,
+							"detail": f"OpenAI Codex rate limit reached ({reason})" + (f" · plan: {plan}" if plan else ""),
+						}
+					if not used_candidates:
+						continue
+					used_pct, best_window, resets_at = max(used_candidates, key=lambda x: x[0])
+					rem_pct = round(max(0.0, min(100.0, 100.0 - used_pct)), 1)
+					win_parts = [f"{w['window']}: {w['used_pct']:.0f}% used" for w in windows]
+					credits = rl.get("credits") if isinstance(rl.get("credits"), dict) else {}
+					cred_bit = ""
+					if credits.get("has_credits") and credits.get("balance") is not None:
+						cred_bit = f" · credits: {credits.get('balance')}"
+					plan_bit = f" (plan: {plan})" if plan else ""
+					detail = f"OpenAI Codex{plan_bit} · " + " · ".join(win_parts) + cred_bit
+					return {
+						"remaining_pct": rem_pct,
+						"window": best_window,
+						"resets_at": quota._fmt_epoch_iso(resets_at),
+						"source": "codex-telemetry",
+						"plan": plan,
+						"windows": windows,
+						"detail": detail,
+					}
+			except Exception:
+				continue
+		return None
+
+	# ---- session discovery ----
+
+	def _sessions_dir(self):
+		"""Return the Codex session folder (the environment override, else ~/.codex/sessions when it exists), or None."""
+		env = os.environ.get("CODEX_TRANSCRIPTS_DIR")
+		if env:
+			return os.path.expanduser(env)
+		d = os.path.join(os.path.expanduser("~"), ".codex", "sessions")
+		return d if os.path.isdir(d) else None
+
+	def discover(self, project_dir):
+		"""Return the Codex session records of PROJECT_DIR (same shape as the claude provider's discover)."""
+		sessions = []
+		xdir = self._sessions_dir()
+		if xdir:
+			for p in glob.glob(os.path.join(xdir, "**", "*.jsonl"), recursive=True):
+				if not self.P._file_mentions_project(p, project_dir, head_bytes=32768):
+					continue
+				sid = os.path.splitext(os.path.basename(p))[0]
+				try:
+					mt = os.path.getmtime(p)
+				except OSError:
+					mt = 0
+				sessions.append({"provider": "gpt", "sid": sid, "main_path": p, "mtime": mt, "files": [(p, "session")]})
+		return sessions
+
+	# ---- hook wire format ----
+
+	def detect_protocol(self, data):
+		"""Return "codex" when the hook payload DATA has the Codex shape, else None."""
+		if "codex_session_id" in data or data.get("provider") == "gpt" or (
+			"turn_id" in data and data.get("hook_event_name") in ("PreToolUse", "PostToolUse")
+		):
+			return "codex"
+		return None
+
+	def normalize_tool(self, raw_tool, inp, raw_inp):
+		"""Fill the Claude-style Agent keys of INP from the Codex spawn_agent arguments RAW_INP; True when RAW_TOOL was handled here."""
+		if raw_tool != "spawn_agent":
+			return False
+		inp.setdefault("prompt", raw_inp.get("message") or "")
+		inp.setdefault("description", raw_inp.get("task_name") or "")
+		inp.setdefault("subagent_type", raw_inp.get("agent_type") or "")
+		return True
+
+	# ---- transcripts ----
+
+	def sniff_record(self, r):
+		"""Return "codex" when the transcript record R has a Codex type, else None."""
+		if r.get("type") in ("session_meta", "event_msg", "response_item"):
+			return "codex"
+		return None
+
+	def _usage(self, r):
+		"""Return (usage dict, payload) of a Codex token record, usage None when R carries none."""
+		payload = r.get("payload") if isinstance(r.get("payload"), dict) else {}
+		info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
+		return info.get("last_token_usage") or info.get("total_token_usage") or r.get("usage"), payload
+
+	def ctx_from_record(self, fmt, r, main_only):
+		"""Last-request context tokens from the transcript record R: a 1-tuple, or None to look at the previous record."""
+		u, _payload = self._usage(r)
+		if isinstance(u, dict) and (u.get("input_tokens") or u.get("cached_input_tokens")):
+			return (self.P._inclusive_input(u.get("input_tokens"), u.get("cached_input_tokens"))[0],)	# cached is part of input
+		return None
+
+	def model_from_record(self, fmt, r, main_only):
+		"""Model id of the transcript record R (a turn_context): a 1-tuple, or None."""
+		p = r.get("payload") if isinstance(r.get("payload"), dict) else {}
+		if r.get("type") == "turn_context" and p.get("model"):
+			return (str(p["model"]),)
+		return None
+
+	def ts_from_record(self, fmt, r, main_only):
+		"""UTC epoch seconds of the model turn in the transcript record R: a 1-tuple, or None."""
+		u, payload = self._usage(r)
+		if isinstance(u, dict) and (u.get("input_tokens") or u.get("cached_input_tokens")):
+			return (self.P._iso_to_epoch(r.get("timestamp") or payload.get("timestamp")),)
+		return None
+
+	def text_from_record(self, fmt, r, main_only=False):
+		"""Assistant text of the transcript record R: a 1-tuple, or None."""
+		payload = r.get("payload") if isinstance(r.get("payload"), dict) else {}
+		if payload.get("type") == "message" and payload.get("role") == "assistant":
+			parts = [c.get("text", "") for c in payload.get("content") or [] if isinstance(c, dict)]
+			if any(t.strip() for t in parts):
+				return ("\n".join(parts),)
+		return None
+
+	def record_items(self, r):
+		"""Return the parts of a `response_item` record (message, tool call, tool output); the bookkeeping records have none."""
+		rtype, payload = r.get("type"), r.get("payload")
+		if rtype == "response_item" and isinstance(payload, dict) and payload:
+			ptype = payload.get("type")
+			if ptype == "message":
+				return self._content_items(payload.get("role") or "assistant", payload.get("content"))
+			if ptype == "function_call":
+				return [("tool", payload.get("name") or "tool", payload.get("arguments"))]
+			if ptype == "function_call_output":
+				return [("result", None, str(payload.get("output") or ""))]
+			return []
+		return [] if rtype in ("session_meta", "event_msg", "turn_context", "token_usage_record") else None
+
+	def parse_events(self, fmt, path, include_timing=False, include_agents=False):
+		"""Return the normalized events of a Codex session JSONL file (INCLUDE_TIMING: turn events; INCLUDE_AGENTS: sub-agent links)."""
+		return self._parse_codex(path, include_timing, include_agents) if fmt == "codex" else []
+
+	def _parse_codex(self, path, include_timing=False, include_agents=False):
+		"""Return the list of normalized events of an OpenAI Codex / GPT session JSONL file (empty when unreadable)."""
+		events = []
+		calls_by_id = {}
+		model = ""
+		effort = ""
+		try:
+			f = open(path, encoding="utf-8", errors="replace")
+		except OSError:
+			return events
+		with f:
+			for line in f:
+				try:
+					r = json.loads(line)
+				except ValueError:
+					continue
+				if not isinstance(r, dict):
+					continue
+				ts = r.get("timestamp")
+				rtype = r.get("type")
+				payload = r.get("payload") if isinstance(r.get("payload"), dict) else {}
+				if include_agents and rtype == "event_msg" and payload.get("type") == "sub_agent_activity" and payload.get("kind") == "started":
+					events.append({"kind": "agent_started", "ts": ts, "agent_id": payload.get("agent_thread_id"),
+					               "agent_path": payload.get("agent_path"), "model": payload.get("model"),
+					               "effort": payload.get("reasoning_effort")})
+				if include_timing and (rtype == "session_meta" or (
+					rtype == "event_msg" and payload.get("type") in ("task_started", "task_complete", "turn_aborted")
+				)):
+					events.append({"kind": "session_meta" if rtype == "session_meta" else payload["type"], "ts": ts})
+				if rtype in ("session_meta", "turn_context", "token_usage_record"):
+					model = payload.get("model") or model
+					# A new turn can change effort or omit it entirely.
+					if rtype == "turn_context":
+						effort = payload.get("effort") or payload.get("reasoning_effort") or ""
+					if include_agents and rtype in ("session_meta", "turn_context"):
+						events.append({"kind": rtype, "ts": ts, "session_id": payload.get("id"),
+						               "model": model, "effort": effort})
+				elif rtype == "event_msg" and payload.get("type") == "token_count":
+					info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
+					u = info.get("last_token_usage") or {}
+					if u:
+						# Codex usage is inclusive: cached_input_tokens (and cache_write_input_tokens) are PART of input_tokens and
+						# reasoning_output_tokens is PART of output_tokens (total_tokens == input_tokens + output_tokens): count each once.
+						cached = int(u.get("cached_input_tokens") or 0)
+						_ctx, fresh = self.P._inclusive_input(u.get("input_tokens"), cached)
+						cwrite = min(int(u.get("cache_write_input_tokens") or 0), fresh)
+						events.append({
+							"kind": "request",
+							"ts": ts,
+							"model": model or payload.get("model") or "gpt",
+							**({"effort": effort} if isinstance(effort, str) and effort else {}),
+							"input": fresh - cwrite,
+							"cache_read": cached,
+							"cache_creation": cwrite,
+							"output": int(u.get("output_tokens") or 0),
+							"tool_uses": [],
+						})
+				elif rtype == "response_item":
+					ptype = payload.get("type")
+					if ptype == "function_call":
+						canon = self.P.canonical_tool_name(payload.get("name") or "")
+						try:
+							args = json.loads(payload.get("arguments") or "{}")
+						except Exception:
+							args = {"raw": payload.get("arguments") or ""}
+						cid = payload.get("call_id") or ""
+						calls_by_id[cid] = (canon, args, ts)
+						events.append({
+							"kind": "tool_use_only",
+							"ts": ts,
+							"tool": canon,
+							"args": args,
+						})
+					elif ptype == "function_call_output":
+						cid = payload.get("call_id") or ""
+						canon, args, t_use = calls_by_id.get(cid, ("?", {}, ts))
+						out = payload.get("output") or ""
+						# Only expose the child identifier to dashboard consumers, never the tool output.
+						link = {}
+						if include_agents and canon == "Agent":
+							try:
+								resp = json.loads(out) if isinstance(out, str) else out
+								if isinstance(resp, dict) and isinstance(resp.get("agent_id"), str):
+									link["agent_id"] = resp["agent_id"]
+							except ValueError:
+								pass
+						events.append({
+							**link,
+							"kind": "tool_result",
+							"ts": ts,
+							"t_use": t_use,
+							"tool": canon,
+							"args": args,
+							"chars": len(out) if isinstance(out, str) else len(json.dumps(out)),
+						})
+		return events
+
+
+PROVIDER = GptProvider()

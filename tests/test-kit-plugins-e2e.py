@@ -5,10 +5,14 @@ temp project with a temp HOME and real `python3 -I session-master-kit/master.py 
 4 a custom plugin on events + brief pitfalls, 5 broken / incompatible / disabled plugins, 6 a forked command moved into a plugin,
 7 kit upgrade keeps the plugins folder.
 Usage: python3 test-kit-plugins-e2e.py KIT_FOLDER_OR_ZIP"""
+import atexit
 import hashlib, json, os, shutil, subprocess, sys, tempfile, time, zipfile
 
 SRC = sys.argv[1]
+if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
+	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kitplug-e2e-")
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 KIT = os.path.join(T, "kit")
 if os.path.isdir(SRC):
 	shutil.copytree(SRC, KIT, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store"))

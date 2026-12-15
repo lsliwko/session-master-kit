@@ -3,10 +3,14 @@
 disabled / not-enabled plugins, command registration and name clashes, claim/status lines, lifecycle events with read-only payloads,
 brief pitfalls, hook decisions (deny wins), config sections, state paths, `plugins` and `plugins --check`, the example plugins.
 Usage: python3 test-kit-plugins.py KIT_FOLDER_OR_ZIP"""
+import atexit
 import json, os, shutil, subprocess, sys, tempfile, time, zipfile
 
 SRC = sys.argv[1]
+if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
+	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kitplug-")
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 P = os.path.join(T, "proj")
 os.makedirs(os.path.join(P, ".claude"))
 os.makedirs(os.path.join(P, "docs", "agent-status"))

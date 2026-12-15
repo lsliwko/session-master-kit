@@ -5,8 +5,11 @@ import importlib.util
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from unittest import mock
 
@@ -21,7 +24,7 @@ def _load(name, path):
 	return module
 
 
-P = _load("provider_models_test", "session-master-kit/providers.py")
+P = _load("provider_models_test", "session-master-kit/providers/__init__.py")
 D = _load("dashboard_models_test", "session-master-kit/dashboard.py")
 
 
@@ -80,12 +83,12 @@ def test_dashboard_provider_catalog_filters_and_messages():
 	try:
 		D.M.CONFIG = {"model_tiers": {"ollama": {"mid": "configured-only"}}}
 		D.M.STATE = tempfile.gettempdir()
-		D.PQ = mock.Mock(spec=["probe_all_providers", "resolve_thresholds", "probe_codex_models"])
+		D.PQ = mock.Mock(spec=["probe_all_providers", "resolve_thresholds"])
 		D.PQ.resolve_thresholds.return_value = {}
 		D.PQ.probe_all_providers.return_value = {}
-		D.PQ.probe_codex_models.return_value = ["gpt-6.3-astra"]
 		D.MQ = None
 		with mock.patch.object(D.M, "read_lock", return_value={"provider": "ollama"}), \
+			mock.patch.object(D.P.get_provider("gpt"), "_probe_codex_models", return_value=["gpt-6.3-astra"]) as codex_models, \
 			mock.patch.object(D.P, "probe_ollama_models", return_value=("available", ["installed:latest"])), \
 			mock.patch.object(D, "_general_settings_path", return_value=os.path.join(tempfile.gettempdir(), "missing-general-settings.json")), \
 			mock.patch.object(D, "_detect_provider_available", return_value=False):
@@ -98,7 +101,7 @@ def test_dashboard_provider_catalog_filters_and_messages():
 			gpt = next(row for row in catalog if row["id"] == "gpt")
 			assert gpt["available_models"] == ["gpt-6.3-astra"] and "gpt-6.3-astra" in D._render_provider_model_availability(gpt)
 			for names, label in (([], "no models listed"), (None, "probe unavailable")):
-				D.PQ.probe_codex_models.return_value = names
+				codex_models.return_value = names
 				gpt = next(row for row in D._read_general_settings()["providers_catalog"] if row["id"] == "gpt")
 				assert label in D._render_provider_model_availability(gpt)
 			D.P.probe_ollama_models.return_value = ("unavailable", [])
@@ -114,7 +117,7 @@ def test_dashboard_provider_catalog_filters_and_messages():
 			for m in ("sonnet", "cursor-fast", "opus"):
 				assert m in hosted_html, hosted_html
 			assert "Built-in tier map" in hosted_html and "not verified" in hosted_html
-			D.PQ.probe_codex_models.return_value = None
+			codex_models.return_value = None
 			gpt = next(row for row in D._read_general_settings()["providers_catalog"] if row["id"] == "gpt")
 			gpt_html = D._render_provider_model_availability(gpt)
 			assert "gpt-5-mini" in gpt_html and "Codex model probe unavailable" in gpt_html
@@ -190,12 +193,12 @@ def test_codex_catalog_pages_and_failures():
 	requests = []
 	pages = iter([{"data": [{"model": "a"}, {"model": "private", "hidden": True}], "nextCursor": "p2"},
 	              {"data": [{"id": "b"}, {"model": "a"}], "nextCursor": None}])
-	assert D.PQ._codex_visible_models(requests.append, lambda *_: {"result": next(pages)}, 1) == ["a", "b"]
+	assert D.P.get_provider("gpt")._codex_visible_models(requests.append, lambda *_: {"result": next(pages)}, 1) == ["a", "b"]
 	assert requests[0]["method"] == "model/list" and requests[0]["params"]["includeHidden"] is False
 	assert requests[1]["params"]["cursor"] == "p2"
 	for page, expected in (({"data": []}, []), ({"data": [None]}, None), ({"data": [{"model": 12}]}, None),
 	                       ({"data": [], "nextCursor": "repeated"}, None), (None, None)):
-		assert D.PQ._codex_visible_models(requests.append, lambda *_: {"result": page}, 1) == expected
+		assert D.P.get_provider("gpt")._codex_visible_models(requests.append, lambda *_: {"result": page}, 1) == expected
 
 
 def test_codex_metadata_transport_and_cache():
@@ -208,17 +211,18 @@ def test_codex_metadata_transport_and_cache():
 		return proc
 
 	replies = [{"id": 1, "result": {}}, {"id": 3, "error": {"code": -32601}}]
-	with mock.patch.object(D.PQ.shutil, "which", return_value="fixture"), \
-		mock.patch.object(D.PQ.subprocess, "Popen", side_effect=server) as popen, \
-		mock.patch.object(D.PQ, "_CODEX_MODELS_CACHE", None), \
-		mock.patch.object(D.PQ.time, "monotonic", return_value=0) as clock:
-		assert D.PQ.probe_codex_models() is None
+	gpt = D.P.get_provider("gpt")
+	with mock.patch.object(shutil, "which", return_value="fixture"), \
+		mock.patch.object(subprocess, "Popen", side_effect=server) as popen, \
+		mock.patch.object(gpt, "_CODEX_MODELS_CACHE", None), \
+		mock.patch.object(time, "monotonic", return_value=0) as clock:
+		assert gpt._probe_codex_models() is None
 		replies[1] = {"id": 2, "result": {"rateLimits": {"primary": {"usedPercent": 20}}}}
-		assert D.PQ._request_codex_rate_limits("fixture") == replies[1]["result"]
+		assert gpt._request_codex_rate_limits("fixture") == replies[1]["result"]
 		replies[1] = {"id": 3, "result": {"data": [{"model": "visible"}]}}
 		clock.return_value = 16
-		assert D.PQ.probe_codex_models() == ["visible"]
-		assert D.PQ.probe_codex_models() == ["visible"]
+		assert gpt._probe_codex_models() == ["visible"]
+		assert gpt._probe_codex_models() == ["visible"]
 		assert popen.call_count == 3
 
 

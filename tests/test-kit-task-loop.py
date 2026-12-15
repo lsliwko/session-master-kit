@@ -6,6 +6,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -52,7 +53,7 @@ class Lines(unittest.TestCase):
 
 	def test_stalled_text_uses_threshold(self):
 		"""Check: stalled text uses threshold."""
-		self.assertIn("T3 stalled >5 min", tp._loop_lines(tasks(stalled=[3]))[0])
+		self.assertIn("T3 stalled >20 min", tp._loop_lines(tasks(stalled=[3]))[0])
 		self.assertIn("T3 stalled >90 s", tp._loop_lines(tasks(stalled=[3]), stall_seconds=90)[0])
 		self.assertIn("stalled >10 min", tp._loop_lines(tasks(stalled=[3]), stall_seconds=600)[0])
 
@@ -67,7 +68,7 @@ class Settings(unittest.TestCase):
 	def test_defaults(self):
 		"""Check: defaults."""
 		self.assertEqual(tp._loop_settings({}), {"max_parallel": 6, "stop_gap_seconds": 30, "inbox_gap_seconds": 120,
-		                                         "interval_seconds": 30, "stall_seconds": 300, "repeat_seconds": 1800})
+		                                         "interval_seconds": 30, "stall_seconds": 1200, "repeat_seconds": 1800})
 		self.assertEqual(tp._loop_settings(None)["max_parallel"], 6)
 
 	def test_overrides_and_invalid(self):
@@ -76,8 +77,23 @@ class Settings(unittest.TestCase):
 		                     "inbox_gap_seconds": True}}
 		got = tp._loop_settings(cfg)
 		self.assertEqual((got["max_parallel"], got["stop_gap_seconds"]), (3, 10))
-		self.assertEqual((got["stall_seconds"], got["interval_seconds"], got["inbox_gap_seconds"]), (300, 30, 120))
+		self.assertEqual((got["stall_seconds"], got["interval_seconds"], got["inbox_gap_seconds"]), (1200, 30, 120))
 		self.assertEqual(tp._loop_settings({"task_loop": {"max_parallel": 0}})["max_parallel"], 6)
+
+	def test_config_reloaded_in_place_on_file_change(self):
+		"""A running loop reloads M.CONFIG in place when a config file's mtime changes."""
+		tmp = tempfile.TemporaryDirectory()
+		self.addCleanup(tmp.cleanup)
+		cfgfile = os.path.join(tmp.name, "c.json")
+		Path(cfgfile).write_text("{}")
+		M = SimpleNamespace(CONFIG={}, config_paths=lambda: [cfgfile], load_config=lambda: json.loads(Path(cfgfile).read_text()))
+		tp._CFG_SEEN.clear()
+		tp._reload_config(M)
+		self.assertEqual(tp._loop_settings(M.CONFIG)["stall_seconds"], 1200)
+		Path(cfgfile).write_text('{"task_loop": {"stall_seconds": 90}}')
+		os.utime(cfgfile, (time.time() + 5, time.time() + 5))
+		tp._reload_config(M)
+		self.assertEqual(tp._loop_settings(M.CONFIG)["stall_seconds"], 90)
 
 	def test_stall_threshold(self):
 		"""Check: stall threshold."""
@@ -343,8 +359,61 @@ class Hooks(unittest.TestCase):
 		self.row(119, "in_progress", self.now - 3600, by="job-a")
 		self.procs([{"kind": "agent", "agent": "job-a", "status": self.status_file("a.md", "working\n", 180), "tasks": [119]}])
 		self.assertIsNone(self.call(self.prompt, "hi", {}))
-		self.status_file("a.md", "working\n", 600)
-		self.assertIn("task T119 stalled >5 min", "\n".join(self.call(self.prompt, "hi", {}) or []))
+		self.status_file("a.md", "working\n", 1500)
+		self.assertIn("task T119 stalled >20 min", "\n".join(self.call(self.prompt, "hi", {}) or []))
+
+	def stale_agent(self, **extra):
+		"""Register a running agent with a stale status file and an old progress row."""
+		self.ledger((119, "in progress"))
+		self.row(119, "in_progress", self.now - 3600, by="job-a")
+		entry = {"kind": "agent", "agent": "job-a", "status": self.status_file("a.md", "working\n", 3000), "tasks": [119]}
+		entry.update(extra)
+		self.procs([entry])
+
+	def test_stale_agent_alone_is_stalled(self):
+		"""Baseline: every sign of life older than the threshold -> stalled."""
+		self.stale_agent()
+		self.assertIn("task T119 stalled", "\n".join(self.call(self.prompt, "hi", {}) or []))
+
+	def test_fresh_transcript_or_output_file_is_not_stalled(self):
+		"""A registered transcript or output file written recently counts as a sign of life."""
+		for key in ("transcript", "output"):
+			self.stale_agent(**{key: self.status_file(key + ".txt", "x", 60)})
+			self.assertIsNone(self.call(self.prompt, "hi", {}), key)
+
+	def test_fresh_work_dir_file_is_not_stalled(self):
+		"""A recently written file in the agent work dir (registry cache, one level deep) counts as a sign of life."""
+		work = self.root / "work"
+		(work / "sub").mkdir(parents=True)
+		for name in ("old.log", "sub/new.log"):
+			(work / name).write_text("x")
+			os.utime(work / name, (self.now - 3000, self.now - 3000))
+		os.utime(work, (self.now - 3000, self.now - 3000))
+		os.utime(work / "sub", (self.now - 3000, self.now - 3000))
+		self.stale_agent(cache=str(work))
+		self.assertIn("stalled", "\n".join(self.call(self.prompt, "hi", {}) or []))
+		os.utime(work / "sub/new.log", (self.now - 30, self.now - 30))
+		self.assertIsNone(self.call(self.prompt, "hi", {}))
+
+	def test_work_dir_template_env(self):
+		"""TASK_LOOP_WORK_DIR with {job} names the work dir when the registry entry has none; a missing dir is ignored."""
+		work = self.root / "job-a"
+		work.mkdir()
+		self.stale_agent()
+		with patch.dict(os.environ, {"TASK_LOOP_WORK_DIR": str(self.root / "{job}")}):
+			os.utime(work, (self.now - 10, self.now - 10))
+			self.assertIsNone(self.call(self.prompt, "hi", {}))
+		with patch.dict(os.environ, {"TASK_LOOP_WORK_DIR": str(self.root / "nope-{job}")}):
+			self.assertIn("stalled", "\n".join(self.call(self.prompt, "hi", {}) or []))
+
+	def test_newest_mtime_bounded(self):
+		"""The scan stops after the entry limit and returns None for a missing dir."""
+		d = self.root / "many"
+		d.mkdir()
+		for i in range(10):
+			(d / ("f%d" % i)).write_text("x")
+		self.assertIsNotNone(tp._newest_mtime(str(d), limit=3))
+		self.assertIsNone(tp._newest_mtime(str(self.root / "missing")))
 
 	def test_linked_agents_all_finished_not_stalled_nudged_once(self):
 		"""A task in progress (master wrote the last status) whose only linked agent finished is never "stalled": one finished nudge."""

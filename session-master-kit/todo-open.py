@@ -12,12 +12,12 @@ import os, re, sys
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 root = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
 def _load_kit_config(project, kit_dir):
-	"""Return the merged kit configuration (JSON5 allowed; session-master-config.json first) via providers.py next to this script."""
+	"""Return the merged kit configuration (JSON5 allowed; session-master-config.json first) via providers/__init__.py next to this script."""
 	import importlib.util
 	prev = sys.dont_write_bytecode
 	sys.dont_write_bytecode = True
 	try:
-		spec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers.py"))
+		spec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers", "__init__.py"))
 		mod = importlib.util.module_from_spec(spec)
 		spec.loader.exec_module(mod)
 		return mod.load_config(project, kit_dir)

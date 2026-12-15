@@ -37,7 +37,7 @@ class OwnerTest(unittest.TestCase):
 	def test_restricted_inventory_preserves_lock_and_blocks_writers(self):
 		"""Check: restricted inventory preserves lock and blocks writers."""
 		self.row.return_value = None
-		with patch.object(M, "is_windows", return_value=False), patch.object(M.os, "kill", side_effect=PermissionError):
+		with patch.object(M.PC, "is_windows", return_value=False), patch.object(M.os, "kill", side_effect=PermissionError):
 			self.assertEqual(M.owner_state(self.lock), "unknown")
 			self.assertIn("UNKNOWN", M.master_blocks(4567))
 			with patch.object(M, "session_pid_and_provider", return_value=(8888, "gpt")):
@@ -52,7 +52,7 @@ class OwnerTest(unittest.TestCase):
 	def test_windows_missing_inventory_never_signals_process(self):
 		"""Check: windows missing inventory never signals process."""
 		self.row.return_value = None
-		with patch.object(M, "is_windows", return_value=True), patch.object(M, "_rows_win", return_value=[]), patch.object(M.os, "kill") as kill:
+		with patch.object(M.PC, "is_windows", return_value=True), patch.object(M.PC, "_rows_win", return_value=[]), patch.object(M.os, "kill") as kill:
 			self.assertEqual(M.owner_state(self.lock), "unknown")
 			kill.assert_not_called()
 
@@ -79,7 +79,7 @@ class OwnerTest(unittest.TestCase):
 	def test_confirmed_exit_allows_recovery(self):
 		"""Check: confirmed exit allows recovery."""
 		self.row.return_value = None
-		with patch.object(M, "is_windows", return_value=False), patch.object(M.os, "kill", side_effect=ProcessLookupError):
+		with patch.object(M.PC, "is_windows", return_value=False), patch.object(M.os, "kill", side_effect=ProcessLookupError):
 			self.assertEqual(M.owner_state(self.lock), "dead")
 			self.assertIsNone(M.live_lock())
 			self.elect.assert_called_once()

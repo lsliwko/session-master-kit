@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Tests for compact test-kit.sh failure output and --summary, master.py brief --register-only/--write, clearer CLI errors."""
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -125,13 +126,14 @@ class TodoOpenMissingFile(unittest.TestCase):
 	"""T113: todo-open.py without a TODO file."""
 
 	def setUp(self):
-		"""Install todo-open.py and providers.py into <tmp>/proj/session-master-kit/ (the project root is the folder above)."""
+		"""Install the kit modules into <tmp>/proj/session-master-kit/ (the project root is the folder above)."""
 		self.tmp = tempfile.TemporaryDirectory()
 		self.proj = os.path.join(self.tmp.name, "proj")
 		kit = os.path.join(self.proj, "session-master-kit")
-		os.makedirs(kit)
-		for name in ("todo-open.py", "providers.py"):
-			shutil.copy(os.path.join(KIT, "session-master-kit", name), kit)
+		spec = importlib.util.spec_from_file_location("kitcopy", os.path.join(KIT, "tests", "kitcopy.py"))
+		kitcopy = importlib.util.module_from_spec(spec)
+		spec.loader.exec_module(kitcopy)
+		kitcopy.copy_kit(kit, os.path.join(KIT, "session-master-kit"))	# the whole kit tree (a new module or providers/<name>.py needs no test edit)
 		self.script = os.path.join(kit, "todo-open.py")
 
 	def tearDown(self):

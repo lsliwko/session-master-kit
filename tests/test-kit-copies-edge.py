@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-"""Edge cases of `copy` / `merge-copies` where data could be lost: a dirty target (staged and unstaged unrelated work survives), a
-conflicting file (other files of the target untouched, resolution resumes), a refused patch and --dry-run (target byte-identical),
-files renamed/moved in the target (`follow_moves`), CRLF and lone-CR content (`_eol`), deleted files (text and binary), binary files,
-Unicode and space paths, executable bit, a copy of a copy, an unknown job, an empty copy. Temp repos only.
+"""Edge cases of `copy` / `merge-copies` where data could be lost (no git): unrelated target work survives, a file edited on both
+sides merges, a conflicting file (other files of the target untouched, resolution resumes), a refused merge and --dry-run (target
+byte-identical), files renamed in the target (copy change on the old name stops), CRLF and lone-CR content, deleted files (text and
+binary), binary files, Unicode and space paths, executable bit, a copy of a copy, an unknown job, an empty copy. Temp folders only.
 Usage: python3 -I test-kit-copies-edge.py [KIT_ROOT]"""
+import atexit
 import hashlib, json, os, shutil, stat, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[1]
 T = tempfile.mkdtemp(prefix="kitcopyedge-")
-GIT_ENV = {"GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid", "GIT_COMMITTER_NAME": "Test",
-           "GIT_COMMITTER_EMAIL": "test@example.invalid", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 PROJ = os.path.join(T, "proj")
 STATE = os.path.join(T, "state")
 os.makedirs(os.path.join(PROJ, ".claude"))
 shutil.copytree(ROOT / "session-master-kit", os.path.join(PROJ, "session-master-kit"), ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
 ENV = dict(os.environ, CLAUDE_PROJECT_DIR=PROJ, CLAUDE_MASTER_DIR=STATE, SESSION_MASTER_DIR=STATE, CLAUDE_SESSION_PID=str(os.getpid()),
-           MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1", PYTHONIOENCODING="utf-8", **GIT_ENV)
+           MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1", PYTHONIOENCODING="utf-8")
 LINES = "".join("line %d\n" % i for i in range(1, 21))
 
 
@@ -25,14 +25,6 @@ def run(*args):
 	r = subprocess.run([sys.executable, "-I", os.path.join(PROJ, "session-master-kit", "master.py")] + list(args), stdout=subprocess.PIPE,
 	                   stderr=subprocess.STDOUT, env=ENV, cwd=PROJ, timeout=300)
 	return r.returncode, r.stdout.decode("utf-8", "replace")
-
-
-def git(repo, *args):
-	"""Run git in REPO and return stdout text (raises on failure)."""
-	r = subprocess.run(["git", "-C", repo] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(os.environ, **GIT_ENV))
-	if r.returncode != 0:
-		raise RuntimeError("git %s: %s" % (" ".join(args), r.stderr.decode("utf-8", "replace")))
-	return r.stdout.decode("utf-8", "replace")
 
 
 def write(path, data):
@@ -48,21 +40,13 @@ def read(path):
 		return f.read()
 
 
-def commit_all(repo, msg="c"):
-	"""Stage everything in REPO and commit."""
-	git(repo, "add", "-A")
-	git(repo, "commit", "-q", "-m", msg)
-
-
 def snapshot(repo):
-	"""Return {relative path: sha1} of every file of the working tree of REPO (without .git), plus the staged diff text."""
+	"""Return {relative path: sha1} of every file under REPO."""
 	out = {}
 	for dp, dn, fn in os.walk(repo):
-		dn[:] = [d for d in dn if d != ".git"]
 		for n in fn:
 			p = os.path.join(dp, n)
 			out[os.path.relpath(p, repo)] = hashlib.sha1(read(p)).hexdigest()
-	out["<staged>"] = git(repo, "diff", "--cached", "--raw")
 	return out
 
 
@@ -76,14 +60,12 @@ class Copies(unittest.TestCase):
 		self.R = os.path.join(T, "target dir", "r")	# a space in the path on purpose
 		shutil.rmtree(os.path.dirname(self.R), ignore_errors=True)
 		os.makedirs(self.R)
-		git(self.R, "init", "-q")
 		write(os.path.join(self.R, "a.txt"), LINES)
 		write(os.path.join(self.R, "b.txt"), "b1\nb2\nb3\n")
 		write(os.path.join(self.R, "c.txt"), "c\n")
 		write(os.path.join(self.R, "bin.dat"), bytes(range(256)) * 8)
 		write(os.path.join(self.R, "run.sh"), "#!/bin/sh\n")
 		os.chmod(os.path.join(self.R, "run.sh"), 0o644)
-		commit_all(self.R, "base")
 
 	def copy(self, job):
 		"""Create the copy JOB of the target and return its path."""
@@ -100,7 +82,6 @@ class Copies(unittest.TestCase):
 		c = self.copy("j1")
 		write(os.path.join(c, "a.txt"), LINES.replace("line 3\n", "line 3 copy\n"))
 		write(os.path.join(self.R, "b.txt"), "b1\nb2 staged\nb3\n")
-		git(self.R, "add", "b.txt")
 		write(os.path.join(self.R, "c.txt"), "c unstaged\n")
 		write(os.path.join(self.R, "untracked.txt"), "mine\n")
 		rc, out = self.merge("j1")
@@ -109,18 +90,23 @@ class Copies(unittest.TestCase):
 		self.assertEqual(read(os.path.join(self.R, "c.txt")), b"c unstaged\n")
 		self.assertEqual(read(os.path.join(self.R, "untracked.txt")), b"mine\n")
 		self.assertIn(b"line 3 copy", read(os.path.join(self.R, "a.txt")))
-		self.assertIn("b.txt", git(self.R, "diff", "--cached", "--name-only"), "the staged edit was unstaged")
 
-	def test_dirty_file_the_copy_touched_refuses_and_leaves_target_alone(self):
-		"""An unstaged edit of a file the copy also changed stops the merge before any write: the target is byte-identical."""
+	def test_file_edited_on_both_sides_merges_and_refusal_leaves_target_alone(self):
+		"""A file edited in other places on both sides merges; a refused merge (file deleted in the target) writes nothing."""
 		c = self.copy("j2")
 		write(os.path.join(c, "a.txt"), LINES.replace("line 3\n", "line 3 copy\n"))
-		write(os.path.join(c, "c.txt"), "c copy\n")
 		write(os.path.join(self.R, "a.txt"), LINES + "local\n")
-		before = snapshot(self.R)
 		rc, out = self.merge("j2")
+		self.assertEqual(rc, 0, out)
+		self.assertEqual(read(os.path.join(self.R, "a.txt")), LINES.replace("line 3\n", "line 3 copy\n").encode() + b"local\n")
+		c = self.copy("j2b")
+		write(os.path.join(c, "c.txt"), "c copy\n")
+		write(os.path.join(c, "b.txt"), "b1\nb2 copy\nb3\n")
+		os.remove(os.path.join(self.R, "b.txt"))
+		before = snapshot(self.R)
+		rc, out = self.merge("j2b")
 		self.assertEqual(rc, 1, out)
-		self.assertIn("unstaged changes in a.txt", out)
+		self.assertIn("b.txt was changed in the copy but deleted in the target", out)
 		self.assertEqual(snapshot(self.R), before, "the target changed although the merge refused")
 
 	def test_conflict_marks_one_file_other_files_clean_and_resume(self):
@@ -129,7 +115,6 @@ class Copies(unittest.TestCase):
 		write(os.path.join(c, "a.txt"), LINES.replace("line 2\n", "line 2 copy\n"))
 		write(os.path.join(c, "b.txt"), "b1\nb2\nb3\nb4 copy\n")
 		write(os.path.join(self.R, "a.txt"), LINES.replace("line 2\n", "line 2 target\n"))
-		commit_all(self.R, "target edit")
 		rc, out = self.merge("j3")
 		self.assertEqual(rc, 1, out)
 		self.assertIn("CONFLICTS in a.txt", out)
@@ -140,7 +125,6 @@ class Copies(unittest.TestCase):
 		self.assertEqual(rc, 1, out)
 		self.assertIn("unresolved", out)
 		write(os.path.join(self.R, "a.txt"), LINES.replace("line 2\n", "line 2 both\n"))
-		git(self.R, "add", "a.txt")
 		rc, out = self.merge("j3")
 		self.assertEqual(rc, 0, out)
 		self.assertEqual(read(os.path.join(self.R, "a.txt")), LINES.replace("line 2\n", "line 2 both\n").encode())
@@ -180,38 +164,33 @@ class Copies(unittest.TestCase):
 		if os.name != "nt":
 			self.assertTrue(os.stat(os.path.join(self.R, "run.sh")).st_mode & stat.S_IXUSR, "executable bit lost")
 
-	def test_renamed_and_moved_in_target(self):
-		"""A file the target renamed and a folder it moved: the copy's changes land at the new paths, nothing is recreated at the old ones."""
-		write(os.path.join(self.R, "lib", "m.txt"), LINES)
-		commit_all(self.R, "lib")
+	def test_renamed_in_target_is_delete_plus_add(self):
+		"""A file the target renamed counts as deleted: a copy change to the old name stops the merge and writes nothing; a copy that did not touch it merges."""
 		c = self.copy("j7")
-		write(os.path.join(c, "lib", "m.txt"), LINES.replace("line 5\n", "line 5 copy\n"))
-		write(os.path.join(c, "lib", "added.txt"), "added\n")
 		write(os.path.join(c, "b.txt"), "b1\nb2 copy\nb3\n")
-		git(self.R, "mv", "lib", "src")
-		git(self.R, "mv", "b.txt", "bee.txt")
-		commit_all(self.R, "move")
+		shutil.move(os.path.join(self.R, "b.txt"), os.path.join(self.R, "bee.txt"))
+		before = snapshot(self.R)
 		rc, out = self.merge("j7")
+		self.assertEqual(rc, 1, out)
+		self.assertIn("deleted in the target", out)
+		self.assertEqual(snapshot(self.R), before)
+		c = self.copy("j7b")
+		write(os.path.join(c, "c.txt"), "c copy\n")
+		rc, out = self.merge("j7b")
 		self.assertEqual(rc, 0, out)
-		self.assertIn(b"line 5 copy", read(os.path.join(self.R, "src", "m.txt")))
-		self.assertEqual(read(os.path.join(self.R, "src", "added.txt")), b"added\n")
-		self.assertEqual(read(os.path.join(self.R, "bee.txt")), b"b1\nb2 copy\nb3\n")
-		self.assertFalse(os.path.exists(os.path.join(self.R, "lib")))
-		self.assertFalse(os.path.exists(os.path.join(self.R, "b.txt")))
+		self.assertEqual(read(os.path.join(self.R, "c.txt")), b"c copy\n")
 
 	def test_crlf_and_lone_cr_exact(self):
-		"""A CRLF file with a lone CR keeps every byte when the copy edits it and the target moved it; an edit on a LF file stays LF."""
+		"""A CRLF file with a lone CR keeps every byte when the copy and the target edit different lines of it; an edit on a LF file stays LF."""
 		win = b"one\r\ntwo\r\nthree\rstill three\r\nfour\r\n"
 		write(os.path.join(self.R, "win.txt"), win)
-		commit_all(self.R, "win")
 		c = self.copy("j8")
 		write(os.path.join(c, "win.txt"), win.replace(b"four", b"FOUR"))
 		write(os.path.join(c, "b.txt"), "b1\nb2 copy\nb3\n")
-		git(self.R, "mv", "win.txt", "win2.txt")
-		commit_all(self.R, "mv win")
+		write(os.path.join(self.R, "win.txt"), win.replace(b"one", b"ONE"))
 		rc, out = self.merge("j8")
 		self.assertEqual(rc, 0, out)
-		self.assertEqual(read(os.path.join(self.R, "win2.txt")), win.replace(b"four", b"FOUR"))
+		self.assertEqual(read(os.path.join(self.R, "win.txt")), win.replace(b"four", b"FOUR").replace(b"one", b"ONE"))
 		self.assertEqual(read(os.path.join(self.R, "b.txt")), b"b1\nb2 copy\nb3\n")
 
 	def test_copy_of_a_copy(self):
@@ -241,6 +220,185 @@ class Copies(unittest.TestCase):
 		self.assertNotIn("Traceback", out)
 		rc, out = run("copy", "jy", "--source", self.R)
 		self.assertNotIn("Traceback", out)
+
+	def test_second_copy_of_registered_job_refused_while_unmerged(self):
+		"""`copy JOB --dest OTHER` on a job whose first copy holds unmerged work is refused (base and registry stay); after a merge it is allowed."""
+		c = self.copy("k1")
+		write(os.path.join(c, "a.txt"), LINES.replace("line 3\n", "line 3 copy\n"))
+		rc, out = run("copy", "k1", "--source", self.R, "--dest", os.path.join(T, "other-copy"))
+		self.assertEqual(rc, 1, out)
+		self.assertFalse(os.path.exists(os.path.join(T, "other-copy")))
+		rc, out = self.merge("k1")
+		self.assertEqual(rc, 0, out)
+		self.assertIn(b"line 3 copy", read(os.path.join(self.R, "a.txt")))
+		rc, out = run("copy", "k1", "--source", self.R, "--dest", os.path.join(T, "other-copy"))
+		self.assertEqual(rc, 0, out)
+		shutil.rmtree(os.path.join(T, "other-copy"), ignore_errors=True)
+
+	@unittest.skipIf(os.name == "nt", "symlinks")
+	def test_symlink_replacing_a_file_in_the_copy_does_not_delete_the_target_file(self):
+		"""A base file replaced by a symlink in the copy stops the merge (no delete of the target file)."""
+		c = self.copy("k2")
+		os.remove(os.path.join(c, "c.txt"))
+		os.symlink("b.txt", os.path.join(c, "c.txt"))
+		before = snapshot(self.R)
+		rc, out = self.merge("k2")
+		self.assertEqual(rc, 1, out)
+		self.assertIn("symlink", out)
+		self.assertEqual(snapshot(self.R), before)
+
+	@unittest.skipIf(os.name == "nt", "symlinks")
+	def test_target_symlinks_are_never_written_through(self):
+		"""A target folder or file that is a symlink (also a dangling one) stops the merge; nothing is created behind the link."""
+		outside = os.path.join(T, "outside")
+		shutil.rmtree(outside, ignore_errors=True)
+		os.makedirs(outside)
+		os.symlink(outside, os.path.join(self.R, "lnk"))
+		os.symlink(os.path.join(outside, "gone.txt"), os.path.join(self.R, "dangling.txt"))
+		c = self.copy("k3")
+		write(os.path.join(c, "lnk", "new.txt"), "x\n")
+		write(os.path.join(c, "dangling.txt"), "y\n")
+		rc, out = self.merge("k3")
+		self.assertEqual(rc, 1, out)
+		self.assertIn("symlink", out)
+		self.assertEqual(os.listdir(outside), [])
+
+	def test_file_folder_clash_stops_before_any_write(self):
+		"""A copy file below a path that is a FILE in the target (or a copy file where the target has a folder) stops the merge with nothing written."""
+		c = self.copy("k4")
+		write(os.path.join(c, "0first.txt"), "first\n")
+		write(os.path.join(c, "dirx", "b.txt"), "b\n")
+		write(os.path.join(c, "folder"), "a file in the copy\n")
+		write(os.path.join(self.R, "dirx"), "a file in the target\n")
+		os.makedirs(os.path.join(self.R, "folder"))
+		before = snapshot(self.R)
+		rc, out = self.merge("k4")
+		self.assertEqual(rc, 1, out)
+		self.assertNotIn("Traceback", out)
+		self.assertEqual(snapshot(self.R), before)
+		self.assertFalse(any(n.endswith(".smk-tmp") for _, _, fn in os.walk(self.R) for n in fn))
+
+	def test_copy_with_pre_1980_mtime(self):
+		"""A source file with a modification time before 1980 is copied and merged back."""
+		os.utime(os.path.join(self.R, "c.txt"), (0, 0))
+		c = self.copy("k5")
+		write(os.path.join(c, "c.txt"), "c copy\n")
+		rc, out = self.merge("k5")
+		self.assertEqual(rc, 0, out)
+		self.assertEqual(read(os.path.join(self.R, "c.txt")), b"c copy\n")
+
+	def test_quoted_markers_in_base_do_not_block(self):
+		"""A file that documents conflict markers (already in the base) does not block the merge of other files."""
+		doc = "Example:\n<<<<<<< ours\nx\n=======\ny\n>>>>>>> theirs\nend\n"
+		write(os.path.join(self.R, "doc.md"), doc)
+		c = self.copy("k6")
+		write(os.path.join(c, "doc.md"), doc.replace("end\n", "end2\n"))
+		rc, out = self.merge("k6")
+		self.assertEqual(rc, 0, out)
+		self.assertEqual(read(os.path.join(self.R, "doc.md")), doc.replace("end\n", "end2\n").encode())
+
+	def test_very_repetitive_file_edited_on_both_sides_stops_fast(self):
+		"""A file of 20000 identical lines edited on both sides is refused at once instead of running difflib for minutes."""
+		import time
+		same = "}\n" * 20000
+		write(os.path.join(self.R, "rep.txt"), same)
+		c = self.copy("k7")
+		write(os.path.join(c, "rep.txt"), "x\n" + same)
+		write(os.path.join(self.R, "rep.txt"), same + "y\n")
+		t0 = time.time()
+		rc, out = self.merge("k7")
+		self.assertEqual(rc, 1, out)
+		self.assertIn("too repetitive", out)
+		self.assertLess(time.time() - t0, 60)
+
+	def test_base_archive_that_does_not_match_the_manifest_is_not_used(self):
+		"""A base text whose hash differs from the manifest is treated as missing (no merge on a wrong base)."""
+		import zipfile
+		c = self.copy("k8")
+		zp = os.path.join(STATE, "copies", "base", "k8.zip")
+		with zipfile.ZipFile(zp, "w") as zf:
+			zf.writestr("a.txt", "not the base\n")
+		write(os.path.join(c, "a.txt"), LINES.replace("line 3\n", "line 3 copy\n"))
+		write(os.path.join(self.R, "a.txt"), LINES + "local\n")
+		before = snapshot(self.R)
+		rc, out = self.merge("k8")
+		self.assertEqual(rc, 1, out)
+		self.assertIn("no base text", out)
+		self.assertEqual(snapshot(self.R), before)
+
+	def test_reverted_target_applies_again(self):
+		"""After a successful merge, a target that was reverted by hand gets the copy's changes again on the same command."""
+		c = self.copy("k9")
+		write(os.path.join(c, "a.txt"), LINES.replace("line 3\n", "line 3 copy\n"))
+		write(os.path.join(c, "new.txt"), "n\n")
+		rc, out = self.merge("k9")
+		self.assertEqual(rc, 0, out)
+		write(os.path.join(self.R, "a.txt"), LINES)
+		os.remove(os.path.join(self.R, "new.txt"))
+		rc, out = self.merge("k9")
+		self.assertEqual(rc, 0, out)
+		self.assertNotIn("already applied", out)
+		self.assertIn(b"line 3 copy", read(os.path.join(self.R, "a.txt")))
+		self.assertEqual(read(os.path.join(self.R, "new.txt")), b"n\n")
+		rc, out = self.merge("k9")
+		self.assertIn("already applied", out)
+
+
+def _load_copies():
+	"""Import the kit's copies.py as a plain module (pure functions only)."""
+	import importlib.util
+	spec = importlib.util.spec_from_file_location("smk_copies_under_test", str(ROOT / "session-master-kit" / "copies.py"))
+	mod = importlib.util.module_from_spec(spec)
+	spec.loader.exec_module(mod)
+	return mod
+
+
+class MergeAlgorithm(unittest.TestCase):
+	"""3-way merge and helper functions without a project (expected outputs written out, no external tool)."""
+
+	@classmethod
+	def setUpClass(cls):
+		"""Load copies.py once."""
+		cls.C = _load_copies()
+
+	def merge(self, base, ours, theirs, keep_both=False):
+		"""Run merge3 on strings; return (merged text, conflicts)."""
+		m, n, _ = self.C.merge3(self.C._lines(base.encode()), self.C._lines(ours.encode()), self.C._lines(theirs.encode()), keep_both)
+		return b"".join(m).decode(), n
+
+	def test_identical_line_runs_do_not_swallow_a_deletion(self):
+		"""base }}} : target changes the first line, copy deletes one line: never the clean (wrong) result with three lines."""
+		text, n = self.merge("}\n}\n}\n", "Y\n}\n}\n", "}\n}\n")
+		self.assertTrue(n > 0 or text == "Y\n}\n", (text, n))
+		text, n = self.merge("}\n}\n}\n", "}\nX\n}\n}\n", "}\n}\n")
+		self.assertTrue(n > 0 or text.count("}") == 2, (text, n))
+		text, n = self.merge("b\nb\nb\n", "a\nY2\nb\nb\n", "b\nY2\nb\n")
+		self.assertTrue(n > 0 or text.count("Y2") == 1, (text, n))
+
+	def test_plain_merges_unchanged(self):
+		"""Separate edits merge clean, an identical edit on both sides is taken once, an overlapping edit conflicts."""
+		self.assertEqual(self.merge("a\nb\nc\nd\n", "A\nb\nc\nd\n", "a\nb\nc\nD\n"), ("A\nb\nc\nD\n", 0))
+		self.assertEqual(self.merge("a\nb\nc\n", "a\nB\nc\n", "a\nB\nc\n"), ("a\nB\nc\n", 0))
+		self.assertEqual(self.merge("}\n}\n}\n", "}\n}\n", "}\n}\n"), ("}\n}\n", 0))
+		self.assertEqual(self.merge("a\nb\nc\n", "a\nX\nc\n", "a\nY\nc\n")[1], 1)
+
+	def test_keep_both_at_eof_without_final_newline(self):
+		"""--keep-both with ours lacking a final newline puts the added lines on separate lines."""
+		self.assertEqual(self.merge("a\n", "a\nx", "a\ny\n", True), ("a\nx\ny\n", 0))
+
+	def test_conflict_markers_follow_crlf(self):
+		"""Markers and the padded last line use CRLF in a CRLF file."""
+		text, n = self.merge("a\r\nb\r\nc\r\n", "a\r\nB2\r\nc\r\n", "a\r\nB1\r\nc\r\n")
+		self.assertEqual(n, 1)
+		self.assertEqual(text, "a\r\n<<<<<<< ours\r\nB2\r\n=======\r\nB1\r\n>>>>>>> theirs\r\nc\r\n")
+		text, n = self.merge("a\r\nb", "a\r\nB2", "a\r\nB1")
+		self.assertEqual(text, "a\r\n<<<<<<< ours\r\nB2\r\n=======\r\nB1\r\n>>>>>>> theirs\r\n")
+
+	def test_names_that_are_not_utf8(self):
+		"""A file name with a surrogate-escaped byte hashes without an exception."""
+		name = b"bad\xff.txt".decode("utf-8", "surrogateescape")
+		self.assertTrue(self.C._base_id({name: ["0" * 64, 1, 1, 420]}))
+		self.assertTrue(self.C.changes_sha([{"kind": "A", "path": name, "sha": "x", "mode": 420}]))
 
 
 if __name__ == "__main__":

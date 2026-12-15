@@ -4,6 +4,7 @@
 Every request goes to a fake Ollama-compatible server on 127.0.0.1 started by the test; no real model is needed.
 """
 import http.server
+import importlib.util
 import json
 import os
 import shutil
@@ -130,9 +131,10 @@ class HelperTest(unittest.TestCase):
 		self.state = os.path.join(self.tmp, "state")
 		self.kit = os.path.join(self.proj, "session-master-kit")	# a copy: master.py takes its project from its own folder
 		os.makedirs(self.kit)
-		for n in os.listdir(KIT):
-			if n.endswith(".py") or n == "VERSION":
-				shutil.copy2(os.path.join(KIT, n), self.kit)
+		spec = importlib.util.spec_from_file_location("kitcopy", os.path.join(ROOT, "tests", "kitcopy.py"))
+		kitcopy = importlib.util.module_from_spec(spec)
+		spec.loader.exec_module(kitcopy)
+		kitcopy.copy_kit(self.kit, KIT)	# the whole kit tree (a new module or providers/<name>.py needs no test edit)
 		os.makedirs(os.path.join(self.proj, "docs"))
 		os.makedirs(self.state)
 
@@ -311,7 +313,8 @@ class HelperTest(unittest.TestCase):
 
 	def test_hooks_never_use_helper(self):
 		"""No hook script and no hook code of master.py loads the helper module."""
-		names = [n for n in os.listdir(KIT) if n.endswith("-hook.py")] + ["master_hooks.py", "providers.py"]
+		names = [n for n in os.listdir(KIT) if n.endswith("-hook.py")] + ["master_hooks.py", "platform_compat.py"]
+		names += [os.path.join("providers", n) for n in sorted(os.listdir(os.path.join(KIT, "providers"))) if n.endswith(".py")]	# the registry and the provider files; hooks load them
 		for n in names:
 			with open(os.path.join(KIT, n), encoding="utf-8") as f:
 				text = f.read()
@@ -464,6 +467,14 @@ class ResolverTest(unittest.TestCase):
 		self.assertEqual(self.calls, [socket.AF_INET, socket.AF_UNSPEC])
 		self.assertEqual(url, "http://[fe80::1]:%d/api/tags" % self.port)
 		self.assertEqual(host, "%s:%d" % (self.NAME, self.port))
+
+	def test_unresolvable_name_raises_once(self):
+		"""A name without any address raises OSError; the next call within the failure TTL does not look it up again."""
+		self.has_v4, self.any = False, []
+		for _ in range(2):
+			with self.assertRaises(OSError):
+				self.P.resolve_url("http://%s:%d/api/tags" % (self.NAME, self.port))
+		self.assertEqual(self.calls, [socket.AF_INET, socket.AF_UNSPEC])
 
 	def test_ipv4_only_has_no_fallback(self):
 		"""ipv4_only never asks for AF_UNSPEC: a name without an IPv4 address is unreachable."""

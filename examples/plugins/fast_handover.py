@@ -3,7 +3,7 @@
 Replaces 6-8 separate `master.py` subprocesses at session start with one in-process call (~150-200ms):
   - Claims master (with async background stats refresh so claim never blocks on transcript parsing)
   - Prints unread inbox posts, active agents/procs, open tasks (via t-progress/t-list), open questions,
-    `git status --short`, and instant (<1ms) free disk space.
+    changed files (mtime), and instant (<1ms) free disk space.
 """
 import os
 import shutil
@@ -36,13 +36,14 @@ def register(api):
 		if not os.path.isfile(stats_py):
 			return
 		try:
+			m = _main_mod()
 			subprocess.Popen(
 				[sys.executable, "-I", stats_py, "record"],
 				cwd=project_root,
 				stdout=subprocess.DEVNULL,
 				stderr=subprocess.DEVNULL,
 				stdin=subprocess.DEVNULL,
-				start_new_session=True,
+				**(m.PC.detach_kwargs() if m else {}),
 			)
 		except Exception:
 			pass
@@ -128,30 +129,45 @@ def register(api):
 		except SystemExit:
 			pass
 
-		# 6. Workspace git status (compact, bounded)
-		print("--- GIT STATUS ---")
+		# 6. Files changed in the last 24 h (mtime, bounded walk)
+		print("--- CHANGED FILES (24 h) ---")
 		try:
-			p = subprocess.run(["git", "status", "--short"], cwd=project_root, capture_output=True, text=True, timeout=3)
-			lines = (p.stdout or "").splitlines()
-			if not lines:
-				print("(clean working tree)")
-			elif "--git-full" in args or len(lines) <= 8:
-				for ln in lines[:30]:
+			import time
+			cutoff = time.time() - 86400
+			found = []
+			seen = 0
+			for dirpath, dirs, files in os.walk(project_root):
+				dirs[:] = [d for d in dirs if not d.startswith(".")]
+				for fn in files:
+					seen += 1
+					if seen > 20000:
+						break
+					fp = os.path.join(dirpath, fn)
+					try:
+						if os.lstat(fp).st_mtime >= cutoff:
+							found.append(os.path.relpath(fp, project_root))
+					except OSError:
+						pass
+				if seen > 20000:
+					break
+			if not found:
+				print("(no files changed)")
+			elif "--git-full" in args or len(found) <= 8:
+				for ln in found[:30]:
 					print(ln)
-				if len(lines) > 30:
-					print(f"... ({len(lines) - 30} more)")
-			else:	# T80: counted summary instead of a 30-line list
-				mod = sum(1 for ln in lines if not ln.startswith("??"))
-				print(f"{mod} modified, {len(lines) - mod} untracked (top 5 below; --git-full for all)")
-				for ln in lines[:5]:
+				if len(found) > 30:
+					print(f"... ({len(found) - 30} more)")
+			else:
+				print(f"{len(found)} files changed (top 5 below; --git-full for more)")
+				for ln in found[:5]:
 					print(ln)
 		except Exception as ex:
-			print(f"(git status error: {ex})")
+			print(f"(changed files error: {ex})")
 		return 0
 
 	api.command(
 		"handover-start",
 		cmd_handover_start,
 		args="<session-name> [--with-stats]",
-		help="single-shot fast session start: claim + inbox + status-all + procs + tasks + questions + git status + disk",
+		help="single-shot fast session start: claim + inbox + status-all + procs + tasks + questions + changed files + disk",
 	)

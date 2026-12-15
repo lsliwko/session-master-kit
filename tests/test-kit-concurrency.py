@@ -3,11 +3,13 @@
 state folder and one ledger; afterwards every post, question, task and registry entry is present exactly once, ids are unique and
 gap-free, every ledger and inbox line parses, no process printed a traceback, and the unread count matches. Also parallel appends to
 the model-quality store (`_locked_append`) and to the session-stats file. Temp project only. Usage: python3 -I test-kit-concurrency.py [KIT_ROOT]"""
+import atexit
 import collections, json, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[1]
 TMP = tempfile.mkdtemp(prefix="kitconc-")
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed run
 PROJ = os.path.join(TMP, "proj")
 STATE = os.path.join(TMP, "state")
 os.makedirs(os.path.join(PROJ, ".claude"))

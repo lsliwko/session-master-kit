@@ -252,7 +252,7 @@ def _archive_stats(cutoff_ep, dry_run=False):
 		ep = _parse_ts(ts_raw)
 		if cutoff_ep is None or (ep is not None and ep <= cutoff_ep):
 			ym = _month_of(ts_raw, ep)
-			prov = r.get("provider") or "claude"
+			prov = r.get("provider") or M.P.DEFAULT_PROVIDER
 			grouped.setdefault(ym, []).append(r)
 			arch_count += 1
 			rk = (ym, prov)

@@ -1,5 +1,5 @@
 @echo off
-rem Update a project's kit from this checkout: git pull --ff-only, then master.py install PROJECT (project configuration kept).
+rem Update a project's kit from the newest GitHub archive (no git; --no-pull: from this checkout), then master.py install PROJECT (project configuration kept).
 rem Usage: update.bat [--dir PROJECT] [--no-pull] [--dry-run]
 rem   PROJECT = folder the kit is installed in (default: %SESSION_MASTER_PROJECT_DIR%, else the current directory).
 rem Run it from this kit checkout; implementation: session-master-kit\kit_cli.py.

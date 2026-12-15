@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Cross-provider question-request and master-improvement plugin integration tests."""
+import atexit
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ SRC = Path(sys.argv[1]).resolve()
 KIT = SRC / "session-master-kit" if (SRC / "session-master-kit" / "master.py").is_file() else SRC
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "plugins" / "master_notes.py"
 TMP = Path(tempfile.mkdtemp(prefix="kit-master-notes-"))
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed run
 PROJECT = TMP / "project"
 STATE = TMP / "state"
 MASTER_NAME = "codex-master-notes-test"

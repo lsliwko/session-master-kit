@@ -4,6 +4,7 @@ Usage: python test-kit-windows.py KIT_FOLDER_OR_ZIP [--real | --mock]
   --real  (default on Windows): runs the real thing: lock, process table, session-pid fallback, keep-awake, q-add/t-add, hook pipes, after-demo.
   --mock  (default elsewhere): runs the Windows code paths on any OS with sys.platform monkeypatched (fake msvcrt, fake PowerShell output).
 Prints PASS/FAIL lines and ALL PASS / SOME FAILED (exit 0/1). Touches nothing outside its temp folder."""
+import atexit
 import importlib.util
 import json
 import os
@@ -28,6 +29,7 @@ def ok(cond, what):
 
 
 T = tempfile.mkdtemp(prefix="kit9win-")
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 P = os.path.join(T, "proj")
 os.makedirs(os.path.join(P, ".claude"))
 os.makedirs(os.path.join(P, "docs", "agent-status"))
@@ -175,8 +177,8 @@ def mock_tests():
 	"""Run the checks of the Windows code paths against mocked system calls."""
 	print("== mock tests (Windows paths on", sys.platform, ")")
 	m = load_master(ENV)
-	m.PLATFORM = "win32"
-	ok(m.is_windows(), "monkeypatched PLATFORM = win32")
+	m.PC.PLATFORM = "win32"
+	ok(m.PC.is_windows(), "monkeypatched PLATFORM = win32")
 	# quoted command lines
 	cl = '"C:\\Users\\X User\\AppData\\Roaming\\npm\\claude.exe" --resume abc'
 	ok(m.exe_name(cl) == "claude" and m.is_claude_cmd(cl), "exe_name/is_claude_cmd: quoted claude.exe with spaces")
@@ -266,7 +268,7 @@ def mock_tests():
 		ok(True, "keepawake_argv: code compiles")
 	except SyntaxError:
 		ok(False, "keepawake_argv: code compiles")
-	m.PLATFORM = sys.platform
+	m.PC.PLATFORM = sys.platform
 
 
 def main():

@@ -3,10 +3,14 @@
 markdown views identical to the pre-ledger layout, history, stats, reopen, ledger-import (idempotent, backups), hand-edit warning,
 corrupt last line, concurrent appends.
 Usage: python3 test-kit-ledger.py KIT_FOLDER"""
+import atexit
 import json, os, shutil, subprocess, sys, tempfile
 
 SRC = sys.argv[1]
+if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
+	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kit99l-")
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 fails = 0
 EMPTY_Q = "# Open questions\n\n## Open\n\n## Answered\n\n"
 EMPTY_T = "# Open tasks\n\n## Open\n\n## Done\n\n"

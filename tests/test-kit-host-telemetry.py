@@ -4,6 +4,7 @@
 import importlib.util
 import json
 import os
+import platform
 import shutil
 import stat
 import subprocess
@@ -272,7 +273,7 @@ def test_real_hook_dispatch_and_privacy():
 def test_windows_long_uptime():
 	"""Check: windows long uptime."""
 	import ctypes
-	with mock.patch.object(T.platform, "system", return_value="Windows"), mock.patch.object(ctypes, "windll", create=True) as dll:
+	with mock.patch.object(T.P.PC, "PLATFORM", "win32"), mock.patch.object(ctypes, "windll", create=True) as dll:
 		ticks = dll.kernel32.GetTickCount64
 		ticks.return_value = 60 * 86400 * 1000
 		assert T._host_uptime()["value_seconds"] == 60 * 86400
@@ -282,14 +283,17 @@ def test_windows_long_uptime():
 def test_opt_in_numeric_health_only():
 	"""Check: opt in numeric health only."""
 	with tempfile.TemporaryDirectory() as tmp, clean_provider_env(), mock.patch.object(T.os, "name", "posix"):
-		with mock.patch.object(T.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=" 1.2 4096\n")) as run:
-			assert T._health_sample(123) is None
-			run.assert_not_called()
-			os.environ["SESSION_MASTER_HEALTH_SAMPLES"] = "1"
-			assert T._health_sample(123) == (1.2, 4194304)
-			assert run.call_args.args[0] == ["ps", "-p", "123", "-o", "pcpu=,rss="]
-			run.return_value.stdout = "unexpected raw content"
-			assert T._health_sample(123) is None
+		assert T._health_sample(os.getpid()) is None
+		os.environ["SESSION_MASTER_HEALTH_SAMPLES"] = "1"
+		try:
+			got = T._health_sample(os.getpid())
+			if platform.system() == "Linux":
+				assert got is not None and got[0] >= 0.0 and got[1] > 0
+			else:
+				assert got is None
+			assert T._health_sample(0) is None
+		finally:
+			os.environ.pop("SESSION_MASTER_HEALTH_SAMPLES", None)
 		with mock.patch.object(T, "_health_sample", return_value=(0.0, 1024)) as sample:
 			T._on_master_claim(MappingProxyType({"pid": 123, "fence_token": 1}), tmp)
 			sample.assert_called_once_with(123)

@@ -2,6 +2,7 @@
 """10.8.1 regression tests: Windows-safe atomic writes, corrupt state files, lock/claim recovery, ps start-time comparison, token
 records (agent-done after t-tokens, correction records), kit-checkout ledger guard, quota probe parsing, example plugin guards,
 prompt-hook time box, dashboard script JSON. Usage: python3 test-kit-1081.py [KIT_PROJECT_ROOT] [-v]"""
+import atexit
 import faulthandler
 import importlib.util
 import json
@@ -33,6 +34,7 @@ def load(name, path):
 
 
 _ISO = tempfile.mkdtemp(prefix="kit1081-mod-")
+atexit.register(shutil.rmtree, _ISO, ignore_errors=True)  # also after a failed run
 os.environ["SESSION_MASTER_DIR"] = os.path.join(_ISO, "state")	# the in-process module never sees the real state dir
 os.environ["MASTER_LEDGER_FILE"] = os.path.join(_ISO, "ledger.jsonl")
 M = load("kit1081_master", os.path.join(KIT, "master.py"))
@@ -202,7 +204,7 @@ class AtomicFiles(unittest.TestCase):
 				raise PermissionError(13, "sharing violation")
 			return real(a, b)
 		dst = os.path.join(self.tmp, "f.json")
-		with mock.patch.object(P.os, "replace", side_effect=flaky):
+		with mock.patch.object(P.os, "replace", side_effect=flaky), mock.patch.object(P.PC, "PLATFORM", "win32"):	# the retry is Windows-only
 			P.write_atomic(dst, "{}")
 		self.assertEqual(len(calls), 3)
 		self.assertEqual(os.listdir(self.tmp), ["f.json"])
@@ -318,14 +320,6 @@ class QuotaAndHooks(unittest.TestCase):
 		self.assertLess(time.time() - t, 2)
 		self.assertEqual(hook._time_boxed(lambda: "fast", 2), "fast")
 		self.assertIsNone(hook._time_boxed(lambda: 1 / 0, 2))
-
-	def test_script_json_escapes_markup(self):
-		"""JSON embedded in the dashboard script contains no `<` or line separators and still decodes to the original data."""
-		render = load("kit1081_render", os.path.join(KIT, "dashboard_render.py"))
-		out = render._safe_json_for_script({"t": "</script><!--  "})
-		self.assertNotIn("<", out)
-		self.assertNotIn(" ", out)
-		self.assertEqual(json.loads(out)["t"], "</script><!--  ")
 
 
 class ExamplePlugins(unittest.TestCase):

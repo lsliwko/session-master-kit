@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Dashboard data correctness, Tasks panel: a fixture project with tasks in every state is read through `dashboard.py --json`
-and `--once`; ids, states, projects, categories, tokens, cost, ordering, the cards of the page and the task_progress rows are
+and `/api/v2`; ids, states, projects, categories, tokens, cost, ordering, the API entries and the task_progress rows are
 asserted with exact values. T145 findings that are still wrong pin the CORRECT value and are listed as expected failures.
 Usage: python3 test-kit-dash-data-tasks.py KIT_PROJECT_ROOT"""
 import os
@@ -97,32 +97,24 @@ def test_recent_done():
 	assert {d["id"]: d["project"] for d in done} == {5: "fixproj", 6: "fixproj"}
 
 
-def test_page_cards():
-	"""Rendered page: one card per open task with its state and project, the done ones under Recently Completed (2)."""
-	html = F.page()
-	cards = re.findall(r"data-kind='task' data-state='([a-z_]+)' data-project='([^']*)' data-id='(\d+)'", html)
-	got = {int(i): (st, pr) for st, pr, i in cards}
+def test_api_cards():
+	"""/api/v2/panels/tasks: one entry per open task with its state and project, the done ones under recent_done, three tasks with tokens."""
+	d = F.api("/panels/tasks")
+	got = {r["id"]: (r["state"], r["project"]) for r in d["open"] + d["recent_done"]}
 	assert got == {1: ("idle", "fixproj"), 2: ("in_progress", "otherproj"), 3: ("paused", "fixproj"), 4: ("prerelease", "fixproj"),
 	               7: ("in_progress", "fixproj"), 5: ("done", "fixproj"), 6: ("done", "fixproj")}, got
-	assert "Recently Completed (2)" in html
-	assert html.count("class='task-tok-chip'") == 3, html.count("class='task-tok-chip'")
+	assert len(d["recent_done"]) == 2 and len(d["open"]) == 5
+	assert sorted(r["id"] for r in d["open"] + d["recent_done"] if r["tokens_total"]) == [2, 5, 7]
 
 
-def test_page_titles_pills_and_filter():
-	"""Cards show `T<id> · title`, the state pill, and the project filter lists both projects (task and question projects)."""
-	html = F.page()
+def test_api_titles_states_and_projects():
+	"""The API entries carry `title`, the state of every kind and the project list names both projects (task and question projects)."""
+	d = F.api("/panels/tasks")
+	titles = {r["id"]: r["title"] for r in d["open"]}
 	for i, title in ((1, "Alpha open task"), (2, "Beta doing task"), (3, "Gamma paused task"), (7, "Eta open task with tokens")):
-		assert "<b>T%d</b> · %s" % (i, title) in html, i
-	for state in ("idle", "in_progress", "paused", "prerelease", "done"):
-		assert "pill pill-%s" % state in html, state
-	assert '<option value="p:fixproj">fixproj</option>' in html and '<option value="p:otherproj">otherproj</option>' in html
-
-
-def test_page_has_no_placeholder_text():
-	"""No literal None, undefined, NaN or Traceback in the rendered page."""
-	html = F.page()
-	for bad in ("None", "undefined", "NaN", "Traceback"):
-		assert not re.search(r"(?<![A-Za-z])%s(?![A-Za-z])" % bad, re.sub(r"<script.*?</script>|<style.*?</style>", "", html, flags=re.S)), bad
+		assert titles[i] == title, i
+	assert {r["state"] for r in d["open"] + d["recent_done"]} == {"idle", "in_progress", "paused", "prerelease", "done"}
+	assert d["projects"] == ["fixproj", "otherproj"], d["projects"]
 
 
 def test_t_list_matches_dashboard():

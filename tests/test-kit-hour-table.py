@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Tokens-per-hour table below the dashboard token charts: rows and cells from hourly buckets, empty hours, provider filter,
-fresh/all series, day boundaries, range rows, panel markup (the chart toggles apply to the table) and the static export.
+"""Tokens-per-hour heatmap of the dashboard usage API (`/api/v2/usage/tokens`): rows and cells from hourly buckets, empty hours,
+provider filter, fresh/all series, day boundaries, range rows and the daylight-saving repeat hour.
 Usage: python3 test-kit-hour-table.py [KIT_PROJECT_ROOT]"""
 import calendar
 import importlib.util
-import html
 import os
-import re
 import sys
 import time
+import types
 import unittest
 
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 and os.path.isdir(sys.argv[1]) else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -17,11 +16,15 @@ if len(sys.argv) > 1 and os.path.isdir(sys.argv[1]):
 os.environ["TZ"] = "UTC"	# local time = UTC so day boundaries are exact
 if hasattr(time, "tzset"):
 	time.tzset()
+sys.dont_write_bytecode = True
 _spec = importlib.util.spec_from_file_location("smk_dashboard_render", os.path.join(ROOT, "session-master-kit", "dashboard_render.py"))
 R = importlib.util.module_from_spec(_spec)
-sys.dont_write_bytecode = True
 _spec.loader.exec_module(R)
-E = html.escape
+_spec = importlib.util.spec_from_file_location("smk_dashboard_api_v2", os.path.join(ROOT, "session-master-kit", "dashboard_api_v2.py"))
+A = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(A)
+A.D = types.SimpleNamespace(_rollup_token_buckets=R._rollup_token_buckets,
+                            P=types.SimpleNamespace(iter_providers=lambda: [types.SimpleNamespace(NAME="claude"), types.SimpleNamespace(NAME="gpt")]))
 T0 = calendar.timegm((2026, 12, 14, 15, 0, 0))	# the last hour of every fixture: Mon 2026-12-14 15:00
 
 
@@ -37,92 +40,56 @@ def make_buckets(days, values=None):
 	return out
 
 
-def rows_of(table):
-	"""Return [(row label, [24 cell texts], total text)] of a table HTML."""
-	res = []
-	for tr in re.findall(r"<tr><th scope='row'>(.*?)</tr>", table, re.S):
-		label, rest = tr.split("</th>", 1)
-		cells = re.findall(r"<td[^>]*>(.*?)</td>", rest, re.S)
-		res.append((label, cells[:24], cells[24]))
-	return res
+def cells(buckets, days):
+	"""Return ({(row label, hour): (fresh, all, requests)}, [row labels]) of the heatmap of BUCKETS for DAYS days."""
+	hm = A._heatmap(buckets, days)
+	return {(hm["rows"][row], hour): (fresh, everything, reqs) for hour, row, fresh, everything, reqs in hm["cells"]}, hm["rows"]
 
 
 class HourTable(unittest.TestCase):
-	"""_hour_table(): one table per series."""
+	"""_heatmap(): one hour-of-day table per range."""
 
 	def test_cells_from_hourly_buckets(self):
-		"""A cell shows the hour's tokens (fresh = input + cache create + output); the day total adds the cells."""
+		"""A cell holds the hour's tokens (fresh = input + cache create + output, all adds cache read) and its requests."""
 		h = T0 - 2 * 3600	# 13:00
 		b = make_buckets(1, {h: {"input": 1500, "cache_creation": 500, "output": 1000, "cache_read": 40000, "requests": 3}})
-		fresh = rows_of(R._hour_table(b, 1, False, E))
-		self.assertEqual(len(fresh), 1)
-		label, cells, total = fresh[0]
-		self.assertEqual(label, "last 24 h")
-		self.assertEqual(cells[13], "3k")
-		self.assertEqual(total, "3k")
-		self.assertEqual(sum(1 for c in cells if c), 1)
-		allrow = rows_of(R._hour_table(b, 1, True, E))[0]
-		self.assertEqual(allrow[1][13], "43k")	# + cache read
-		self.assertEqual(allrow[2], "43k")
+		got, rows = cells(b, 1)
+		self.assertEqual(rows, ["last 24 h"])
+		self.assertEqual(got, {("last 24 h", 13): (3000, 43000, 3)})
 
 	def test_empty_hours_and_empty_table(self):
-		"""Hours without tokens are empty cells; no buckets give no table."""
-		self.assertEqual(R._hour_table([], 7, False, E), "")
-		t = R._hour_table(make_buckets(2), 7, False, E)
-		for _label, cells, total in rows_of(t):
-			self.assertEqual([c for c in cells if c], [])
-			self.assertEqual(total, "")
-
-	def test_tooltip_has_requests_and_split(self):
-		"""The title of a cell holds date, hour, requests and the token split."""
-		h = T0 - 3600
-		t = R._hour_table(make_buckets(1, {h: {"input": 2000, "cache_creation": 1000, "output": 3000, "cache_read": 9000, "requests": 4}}), 1, True, E)
-		m = re.search(r"title='([^']*)'", t)
-		tip = html.unescape(m.group(1))
-		self.assertIn("2026-12-14 14:00 (4 reqs)", tip)
-		for part in ("Input: 2k", "Cache create: 1k", "Output: 3k", "Cache read: 9k"):
-			self.assertIn(part, tip)
+		"""Hours without tokens give no cell; no buckets give no rows."""
+		self.assertEqual(A._heatmap([], 7), {"rows": [], "cells": []})
+		self.assertEqual(A._heatmap(make_buckets(2), 7)["cells"], [])
 
 	def test_day_boundaries_and_row_count(self):
 		"""Longer ranges give one row per local calendar day, newest first, exactly DAYS rows; hours land in the right day and column."""
 		last_midnight = calendar.timegm((2026, 12, 14, 0, 0, 0))
 		vals = {last_midnight - 3600: {"input": 7000, "requests": 1}, last_midnight: {"input": 9000, "requests": 1}}
 		b = make_buckets(30, vals)
-		t = R._hour_table(b, 7, False, E)
-		rows = rows_of(t)
+		got, rows = cells(b, 7)
 		self.assertEqual(len(rows), 7)
-		self.assertEqual([r[0] for r in rows][:3], ["Dec 14", "Dec 13", "Dec 12"])
-		self.assertEqual(rows[0][1][0], "9k")	# 00:00 today
-		self.assertEqual(rows[1][1][23], "7k")	# 23:00 yesterday
-		self.assertEqual(rows[0][2], "9k")
-		self.assertEqual(rows[1][2], "7k")
-		self.assertEqual(len(rows_of(R._hour_table(b, 30, False, E))), 30)
-		self.assertEqual(len(rows_of(R._hour_table(b, 14, False, E))), 14)
+		self.assertEqual(rows[:3], ["Dec 14", "Dec 13", "Dec 12"])
+		self.assertEqual(got[("Dec 14", 0)][0], 9000)	# 00:00 today
+		self.assertEqual(got[("Dec 13", 23)][0], 7000)	# 23:00 yesterday
+		self.assertEqual(len(cells(b, 30)[1]), 30)
+		self.assertEqual(len(cells(b, 14)[1]), 14)
 
 	def test_today_future_hours_empty_and_partial_first_day(self):
 		"""Hours after the last bucket stay empty; the oldest day is partial when the data starts mid-day."""
 		b = make_buckets(2, {T0: {"input": 100, "requests": 1}})	# window starts 2026-12-12 16:00
-		rows = rows_of(R._hour_table(b, 7, False, E))
+		got, rows = cells(b, 7)
 		self.assertEqual(len(rows), 3)
-		self.assertEqual(rows[0][1][15], "100")
-		self.assertEqual(rows[0][1][16:], [""] * 8)
-		self.assertEqual(rows[2][1][:16], [""] * 16)
+		self.assertEqual(got[(rows[0], 15)][0], 100)
+		self.assertEqual([h for (label, h) in got if label == rows[0]], [15])
 
 	def test_last_24h_row_covers_the_window(self):
 		"""The 24 hours row has one cell per hour of day taken from the last 24 buckets, across midnight."""
 		yesterday_20 = T0 - 19 * 3600
 		b = make_buckets(30, {yesterday_20: {"output": 5000, "requests": 1}, T0: {"output": 6000, "requests": 1}})
-		rows = rows_of(R._hour_table(b, 1, False, E))
-		self.assertEqual(rows[0][1][20], "5k")
-		self.assertEqual(rows[0][1][15], "6k")
-		self.assertEqual(rows[0][2], "11k")
-
-	def test_heat_levels(self):
-		"""The busiest cell gets heat-5, a tiny one heat-1."""
-		b = make_buckets(1, {T0: {"input": 100000}, T0 - 3600: {"input": 10}})
-		t = R._hour_table(b, 1, False, E)
-		self.assertIn("class='heat-5'", t)
-		self.assertIn("class='heat-1'", t)
+		got, rows = cells(b, 1)
+		self.assertEqual((got[("last 24 h", 20)][0], got[("last 24 h", 15)][0]), (5000, 6000))
+		self.assertEqual(sum(v[0] for v in got.values()), 11000)
 
 	def test_dst_repeat_hour_is_added(self):
 		"""Two buckets with the same local hour (daylight saving fall-back) add up into one cell."""
@@ -133,73 +100,48 @@ class HourTable(unittest.TestCase):
 		try:
 			a = calendar.timegm((2026, 10, 25, 0, 0, 0))	# 01:00 BST
 			b = [{"epoch": a + i * 3600, "input": 1000, "cache_creation": 0, "output": 0, "cache_read": 0, "requests": 1} for i in range(3)]
-			rows = rows_of(R._hour_table(b, 7, False, E))
-			self.assertEqual(rows[0][1][1], "2k")	# 01:00 BST and 01:00 GMT
+			got, rows = cells(b, 7)
+			self.assertEqual(got[(rows[0], 1)][0], 2000)	# 01:00 BST and 01:00 GMT
 		finally:
 			os.environ["TZ"] = "UTC"
 			time.tzset()
 
 
-class ChartPanel(unittest.TestCase):
-	"""_render_token_chart_ranges(): the tables sit inside the chart's provider, range and series containers."""
+class UsageProviders(unittest.TestCase):
+	"""_usage(): the heatmap follows the provider filter and the range."""
 
 	def setUp(self):
-		"""Hourly buckets for two providers."""
-		self.by_prov = {
+		"""Hourly buckets for three providers."""
+		self.snap = {"token_usage_30d_by_provider": {
 			"all": make_buckets(30, {T0: {"input": 4000, "requests": 2}, T0 - 3600: {"input": 1000, "requests": 1}}),
 			"claude": make_buckets(30, {T0: {"input": 1000, "requests": 1}}),
 			"gpt": make_buckets(30, {T0: {"input": 3000, "requests": 1}, T0 - 3600: {"input": 1000, "requests": 1}}),
-		}
+		}}
 
-	def render(self, by_prov=None):
-		"""Return the HTML of the upper chart group."""
-		_sel, _range, body = R._render_token_chart_ranges(by_prov or self.by_prov, E, "upper", "24h", include_provider_select=True)
-		return body
-
-	def views(self, body, prov, rng):
-		"""Return the HTML of one range view, cut to one provider view."""
-		rv = re.search(r"<div class='chart-range-view' data-chart-range='%s'.*?(?=<div class='chart-range-view'|$)" % rng, body, re.S).group(0)
-		pv = re.search(r"<div class='chart-prov-view' data-chart-prov='%s'.*?(?=<div class='chart-prov-view'|$)" % prov, rv, re.S).group(0)
-		return pv
-
-	def test_tables_per_range_provider_and_series(self):
-		"""Every range and provider view holds a fresh and an all-series table inside the matching mode container."""
-		body = self.render()
-		for rng, rows in (("24h", 1), ("weekly", 7), ("2weeks", 14), ("monthly", 30)):
-			for prov in ("all", "claude", "gpt"):
-				pv = self.views(body, prov, rng)
-				fresh = re.search(r"<div class='chart-mode-fresh'.*?(?=<div class='chart-mode-all')", pv, re.S).group(0)
-				self.assertEqual(fresh.count("<table class='hour-table'"), 1, (rng, prov))
-				self.assertEqual(len(rows_of(fresh)), rows, (rng, prov))
-				self.assertEqual(pv.count("<table class='hour-table'"), 2, (rng, prov))
+	def fresh15(self, prov, rng="24h"):
+		"""Fresh tokens of the 15:00 cell in the first heatmap row of provider PROV."""
+		hm = A._usage(self.snap, [rng, prov])["heatmap"]
+		return next(c[2] for c in hm["cells"] if c[0] == 15 and c[1] == 0)
 
 	def test_provider_filter(self):
 		"""The gpt view's cells hold gpt tokens only; the all view holds the sum."""
-		body = self.render()
-		self.assertEqual(rows_of(self.views(body, "gpt", "24h"))[0][1][15], "3k")
-		self.assertEqual(rows_of(self.views(body, "claude", "24h"))[0][1][15], "1k")
-		self.assertEqual(rows_of(self.views(body, "all", "24h"))[0][1][15], "4k")
+		self.assertEqual((self.fresh15("gpt"), self.fresh15("claude"), self.fresh15("all")), (3000, 1000, 4000))
 
 	def test_table_uses_hourly_buckets_not_rollup(self):
-		"""The weekly table has 24 hour columns per row (the chart rollup has one bar per day)."""
-		body = self.render()
-		pv = self.views(body, "all", "weekly")
-		self.assertEqual(pv.count("<th>00</th>"), 2)
-		self.assertEqual(len(rows_of(pv)[0][1]), 24)
+		"""The weekly heatmap has hour-of-day cells (0-23) in day rows, not one bar per day like the chart series."""
+		d = A._usage(self.snap, ["7d", "all"])
+		self.assertEqual(len(d["heatmap"]["rows"]), 7)
+		self.assertEqual({c[0] for c in d["heatmap"]["cells"]}, {14, 15})
+		self.assertEqual(d["bucket"], "1d")
 
-	def test_empty_usage_has_no_table(self):
-		"""Without any usage the panel shows its note and no table."""
-		body = self.render({"all": []})
-		self.assertNotIn("hour-table", body)
+	def test_range_rows(self):
+		"""Every range gives its number of heatmap rows."""
+		for rng, rows in (("24h", 1), ("7d", 7), ("14d", 14), ("30d", 30)):
+			self.assertEqual(len(A._usage(self.snap, [rng, "all"])["heatmap"]["rows"]), rows, rng)
 
-	def test_assets_style_the_table(self):
-		"""The stylesheet scrolls the table inside its own box and defines the five heat levels."""
-		with open(os.path.join(ROOT, "session-master-kit", "assets", "dashboard.css"), encoding="utf-8") as f:
-			css = f.read()
-		self.assertIn(".hour-table-wrap", css)
-		self.assertIn("overflow:auto", css.split(".hour-table-wrap")[1].split("}")[0])
-		for n in range(1, 6):
-			self.assertIn(".hour-table td.heat-%d" % n, css)
+	def test_empty_usage_has_no_cells(self):
+		"""Without any usage the heatmap has no cells."""
+		self.assertEqual(A._usage({"token_usage_30d_by_provider": {"all": []}}, ["24h", "all"])["heatmap"]["cells"], [])
 
 
 if __name__ == "__main__":

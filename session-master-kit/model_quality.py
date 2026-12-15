@@ -8,6 +8,26 @@ import re
 import sys
 import time
 
+
+def _load_platform_compat():
+	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
+	mod = sys.modules.get("smk_platform_compat")
+	if mod is None:
+		import importlib.util as _ilu
+		prev = sys.dont_write_bytecode
+		sys.dont_write_bytecode = True
+		try:
+			spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
+			mod = _ilu.module_from_spec(spec)
+			sys.modules["smk_platform_compat"] = mod
+			spec.loader.exec_module(mod)
+		finally:
+			sys.dont_write_bytecode = prev
+	return mod
+
+
+PC = _load_platform_compat()
+
 LEVELS = ("very_low", "low", "medium", "high", "very_high")
 QUALITY_LABELS = {"poor": 1, "fair": 2, "good": 3, "great": 4, "excellent": 5}
 
@@ -74,19 +94,11 @@ def _complexity(value):
 @contextmanager
 def _locked_append(path):
 	"""Context manager yielding the file PATH open for appending under an exclusive lock (a sidecar `.lock` file on Windows)."""
-	# Windows locks are mandatory. Lock a sidecar so concurrent readers can still open the JSONL.
-	if os.name == "nt":
-		import msvcrt
-		with open(path + ".lock", "a+b") as guard:
-			guard.seek(0)
-			msvcrt.locking(guard.fileno(), msvcrt.LK_LOCK, 1)
-			with open(path, "a", encoding="utf-8") as f:
-				yield f
-	else:
-		import fcntl
-		with open(path, "a", encoding="utf-8") as f:
-			fcntl.flock(f, fcntl.LOCK_EX)
-			yield f
+	f, guard = PC.append_locked(path)
+	try:
+		yield f
+	finally:
+		PC.close_locked(f, guard)
 
 
 def record_task_outcome(project_dir, task_id, models=None, complexity="", quality=None, confidence="", confidence_note="", category="", title="", note="", config=None):

@@ -3,10 +3,10 @@
 
 Usage:
   python3 -I session-master-kit/dashboard.py [--port 8765]          # run live HTTP dashboard (auto-refresh 5s)
-  python3 -I session-master-kit/dashboard.py --once [--html FILE]   # generate standalone HTML snapshot
   python3 -I session-master-kit/dashboard.py --json                 # print live JSON snapshot to stdout
   python3 -I session-master-kit/dashboard.py --self-test            # provider self-test: one line per provider in use, exit 1 on a gap
 """
+import copy
 import hashlib
 import html
 import importlib.util
@@ -21,6 +21,26 @@ import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def _load_platform_compat():
+	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
+	mod = sys.modules.get("smk_platform_compat")
+	if mod is None:
+		import importlib.util as _ilu
+		prev = sys.dont_write_bytecode
+		sys.dont_write_bytecode = True
+		try:
+			spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
+			mod = _ilu.module_from_spec(spec)
+			sys.modules["smk_platform_compat"] = mod
+			spec.loader.exec_module(mod)
+		finally:
+			sys.dont_write_bytecode = prev
+	return mod
+
+
+PC = _load_platform_compat()
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -76,10 +96,9 @@ def _context_tuning_summary():
 	except Exception:
 		return None
 
-_PROVIDER_LABELS = {
-	pid: (P.PROVIDER_METADATA.get(pid, {}).get("label") or pid)
-	for pid in P.PROVIDERS
-}
+REFRESH_SECONDS = 5	# default refresh interval of the page
+_PROVIDER_LABELS = {p.NAME: (p.LABEL or p.NAME) for p in P.iter_providers()}
+_REVIEW_MODELS = frozenset(m for p in P.iter_providers() for m in p.REVIEW_MODELS)
 
 
 def _detect_provider_available(prov):
@@ -94,52 +113,7 @@ def _general_settings_path():
 	return os.path.join(M.STATE, "general-settings.json")
 
 
-_DEFAULT_PROVIDER_RULES = {
-	"claude": {
-		"complexity": "very_high",
-		"instructions": "Deep refactoring, architecture changes, complex debugging, and careful code edits.",
-	},
-	"gemini": {
-		"complexity": "very_high",
-		"instructions": "Large-context codebase/doc research, visual/image work, web lookups, and synthesis.",
-	},
-	"gpt": {
-		"complexity": "high",
-		"instructions": "Focused backend coding, algorithm & unit test implementation, build fixes, and code review.",
-	},
-	"ollama": {
-		"complexity": "very_low",
-		"instructions": "Zero-cost local model ($0) for boilerplate, quick code/doc lookups, summaries, and offline checks.",
-	},
-	"cursor": {
-		"complexity": "medium",
-		"instructions": "Interactive multi-file code edits and scoped refactoring.",
-	},
-	"windsurf": {
-		"complexity": "medium",
-		"instructions": "Scoped code edits and codebase navigation.",
-	},
-	"cline": {
-		"complexity": "medium",
-		"instructions": "Autonomous edit-and-test coding loops.",
-	},
-	"opencode": {
-		"complexity": "medium",
-		"instructions": "Terminal-first code editing and test execution.",
-	},
-	"aider": {
-		"complexity": "medium",
-		"instructions": "Git-scoped code edits and test fixes.",
-	},
-	"copilot": {
-		"complexity": "medium",
-		"instructions": "Quick code completions, repo search, and doc lookups.",
-	},
-	"kiro": {
-		"complexity": "medium",
-		"instructions": "Spec-driven implementation and verification.",
-	},
-}
+_DEFAULT_PROVIDER_RULES = {p.NAME: dict(p.DEFAULT_RULE) for p in P.iter_providers() if p.DEFAULT_RULE}
 _COMPLEXITY_LEVELS = (("very_low", "Very Low"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("very_high", "Very High"))
 _COMPLEXITY_LABELS = dict(_COMPLEXITY_LEVELS)
 _MAX_INSTRUCTIONS_LEN = 2000
@@ -148,11 +122,15 @@ _MAX_INSTRUCTIONS_LEN = 2000
 def _context_rule(rule):
 	"""Retain only explicitly set per-provider limits, leaving project defaults dynamic."""
 	out = {}
-	for key in ("master_context", "agent_context"):
+	for key in ("master_context", "master_soft", "agent_context"):
 		if key in rule:
+			if key == "master_soft" and rule[key] is None:
+				continue	# no provider-wide soft limit
 			if type(rule[key]) is not int or rule[key] <= 0:
 				raise ValueError("Context limits must be positive whole token counts")
 			out[key] = rule[key]
+	if "master_soft" in out and out["master_soft"] > out.get("master_context", out["master_soft"]):
+		raise ValueError("The soft limit must not be above the hard limit")
 	if "task_loop_enabled" in rule:
 		if not isinstance(rule["task_loop_enabled"], bool):
 			raise ValueError("Task loop must be enabled or disabled")
@@ -181,12 +159,98 @@ def _normalize_provider_rules(raw_rules):
 	return out
 
 
+def _ktok(n):
+	"""Return the token count N as "152k"."""
+	return "%dk" % round(int(n) / 1000.0)
+
+
+def _model_limit_rows(pid, settings):
+	"""Return the per-model context limits of provider PID for the rules dialog, one row per model with a tuning entry.
+
+	A row holds the effective `hard` / `soft` (what the hooks use), its `source` (applied | provider | tuned | configured), the
+	model's `window`, the recommendation (`recommended`, `recommended_soft`, `matches`, `cost_change_pct` against the effective hard
+	limit) or the `reason` there is none, and the sentence `recommendation`. Nothing changes by itself: see _save_model_limits.
+	"""
+	if CT is None:
+		return []
+	try:
+		doc = CT.load_tuned(M.STATE)
+		tune = CT.tune_config(M.CONFIG)
+	except Exception:
+		return []
+	rules = settings.get("provider_rules") if isinstance(settings, dict) else None
+	rule = rules.get(pid) if isinstance(rules, dict) and isinstance(rules.get(pid), dict) else {}
+	rows = []
+	for model, e in sorted((doc.get("models") or {}).items()):
+		if not isinstance(e, dict) or e.get("provider") != pid:
+			continue
+		eff = P.context_limits(pid, M.CONFIG, settings, model=model, state=M.STATE)
+		hard, soft = eff["master_context"], eff["master_soft"]
+		source = "applied" if eff.get("applied") else ("provider" if type(rule.get("master_context")) is int else ("tuned" if eff.get("tuned") else "configured"))
+		row = {"model": model, "hard": hard, "soft": soft, "source": source, "window": CT.model_window(model, tune["model_windows"])}
+		rec, rec_soft = e.get("recommended"), e.get("recommended_soft")
+		if type(rec) is int and type(rec_soft) is int:
+			now_cost, rec_cost = CT.cost_at(e, hard), CT.cost_at(e, rec)
+			pct = round(100.0 * (rec_cost - now_cost) / now_cost) if now_cost and rec_cost is not None else None
+			row.update({"recommended": rec, "recommended_soft": rec_soft, "matches": hard == rec and soft == rec_soft, "cost_change_pct": pct})
+			row["recommendation"] = "Matches the recommendation" if row["matches"] else "Recommended: %s hard / %s soft%s" % (
+				_ktok(rec), _ktok(rec_soft), "" if pct is None else " \u00b7 cost per request %+d %%" % pct)
+		else:
+			row["reason"] = str(e.get("skipped") or "no recommendation yet")
+			row["recommendation"] = row["reason"][:1].upper() + row["reason"][1:]
+		rows.append(row)
+	return rows
+
+
+def _save_model_limits(provider, models):
+	"""Make per-model context limits of PROVIDER active: MODELS = {model: {"hard": N, "soft": N} | {"recommended": true}}.
+
+	All entries are validated first (context_tuning.check_limits, a recommendation must exist), then written (apply_limits); a Claude
+	model whose settings file already holds a native compaction window gets the new window. Returns (ok, payload) with the message,
+	the new `models` rows and the `windows` that were moved.
+	"""
+	if CT is None:
+		return False, {"error": "context_tuning module not available"}
+	if provider not in P.PROVIDERS:
+		return False, {"error": f"unknown provider: {provider}"}
+	if not isinstance(models, dict) or not models:
+		return False, {"error": "models must be an object {model: {hard, soft} | {recommended: true}}"}
+	doc = CT.load_tuned(M.STATE)
+	plan = []
+	for model, spec in models.items():
+		name = str(model or "").strip()
+		if not re.fullmatch(r"[\w./:@+_-]{1,120}", name) or not isinstance(spec, dict):
+			return False, {"error": f"Invalid model limits for {name or 'model'}"}
+		if spec.get("recommended") is True:
+			e = (doc.get("models") or {}).get(name) or {}
+			if type(e.get("recommended")) is not int or type(e.get("recommended_soft")) is not int:
+				return False, {"error": f"{name}: no recommendation ({e.get('skipped') or 'no statistics yet'})"}
+			hard, soft = e["recommended"], e["recommended_soft"]
+		else:
+			hard, soft = spec.get("hard"), spec.get("soft")
+		try:
+			CT.check_limits(M.CONFIG, name, hard, soft)
+		except ValueError as ex:
+			return False, {"error": f"{name}: {ex}"}
+		plan.append((name, hard, soft))
+	windows = []
+	for name, hard, soft in plan:
+		CT.apply_limits(M.STATE, M.CONFIG, name, hard, soft, P.write_atomic, provider=provider)
+		win = CT.native_window_update(M.PROJECT, M.CONFIG, provider, name, hard, P)
+		if win:
+			windows.append(win)
+	msg = "; ".join(f"{n}: {_ktok(h)} hard / {_ktok(s)} soft" for n, h, s in plan)
+	if windows:
+		msg += f" · {_PROVIDER_LABELS.get(provider, provider)} native window set to " + ", ".join(f"{_ktok(w['new'])} ({w['model']})" for w in windows) + "; open sessions may need a restart"
+	return True, dict(message="Limits applied: " + msg, models=_model_limit_rows(provider, P.saved_settings(M.STATE, M.CONFIG)), windows=windows)
+
+
 def _read_general_settings(master_provider=None):
 	"""Load project general settings (allowed session providers, per-provider task rules & instructions)."""
 	lock = M.read_lock() or {}
-	mp = (master_provider or lock.get("provider") or P.env_provider_hint() or "claude").strip().lower()
+	mp = (master_provider or lock.get("provider") or P.env_provider_hint() or P.DEFAULT_PROVIDER).strip().lower()
 	if mp not in P.PROVIDERS:
-		mp = "claude"
+		mp = P.DEFAULT_PROVIDER
 
 	raw = {}
 	merged_rules = {}
@@ -224,24 +288,22 @@ def _read_general_settings(master_provider=None):
 	)
 	quota_warnings = []
 	catalog = []
-	local_provs = set(getattr(P, "LOCAL_PROVIDERS", ("ollama",)))
-	ollama_status, ollama_installed = P.probe_ollama_models() if hasattr(P, "probe_ollama_models") else ("unavailable", [])
 	try:	# 10.8.1: one quality summary per snapshot (was re-read once per provider inside the loop)
 		quality_by_provider = (MQ.summarize_by_provider_and_model(M.PROJECT, M.CONFIG).get("by_provider") or {}) if MQ else {}
 	except Exception:
 		quality_by_provider = {}
-	for pid in P.PROVIDERS:
+	for prov in P.iter_providers():
+		pid = prov.NAME
 		tiers = cfg_tiers.get(pid) if isinstance(cfg_tiers.get(pid), dict) else P.DEFAULT_MODEL_TIERS.get(pid, {})
-		is_local = pid in local_provs
+		is_local = bool(prov.LOCAL)
 		installed_models = []
+		live = None if is_local else prov.live_models(PQ)
 		if is_local:
-			installed_models = list(ollama_installed)
+			model_discovery, installed = prov.local_models()
+			installed_models = list(installed)
 			models = installed_models
-			model_discovery = ollama_status
-		elif pid == "gpt":
-			visible = PQ.probe_codex_models() if hasattr(PQ, "probe_codex_models") else None
-			models = visible if isinstance(visible, list) else []
-			model_discovery = "available" if models else ("empty" if visible == [] else "unavailable")
+		elif live is not None:
+			model_discovery, models = live[0], list(live[1])
 		elif P.known_models(pid, M.CONFIG):
 			# No live listing exists for this provider's CLI: show the known models, flagged as unverified by model_discovery.
 			models = P.known_models(pid, M.CONFIG)
@@ -281,7 +343,9 @@ def _read_general_settings(master_provider=None):
 			"installed_models": installed_models,
 			"is_local": is_local,
 			"detected": _detect_provider_available(pid),
-			"selected_model": P.opencode_selected_model() if pid == "opencode" else "",
+			"selected_model": prov.selected_model(),
+			"model_list_note": prov.MODEL_LIST_NOTES.get(model_discovery, ""),
+			"quota_hint": prov.QUOTA_HINT,
 			"is_master": pid == mp,
 			"enabled": pid in effective,
 			"quota": q,
@@ -289,6 +353,7 @@ def _read_general_settings(master_provider=None):
 			"instructions": str(prule.get("instructions") or ""),
 			"complexity": str(prule.get("complexity") or ""),
 			**P.context_limits(pid, M.CONFIG, raw),
+			"model_limits": _model_limit_rows(pid, raw),
 			"quality_summary": quality_by_provider.get(pid) if MQ else None,
 		})
 	# Order: enabled first, then detected, then remaining — within each group prefer remaining quota and deprioritize low/exhausted
@@ -335,9 +400,9 @@ def _save_general_settings(
 ):
 	"""Persist allowed session providers, per-provider task rules, free-text instructions & quota thresholds."""
 	lock = M.read_lock() or {}
-	mp = (lock.get("provider") or P.env_provider_hint() or "claude").strip().lower()
+	mp = (lock.get("provider") or P.env_provider_hint() or P.DEFAULT_PROVIDER).strip().lower()
 	if mp not in P.PROVIDERS:
-		mp = "claude"
+		mp = P.DEFAULT_PROVIDER
 
 	existing = {}
 	try:
@@ -445,6 +510,8 @@ def _save_general_settings(
 			else:
 				complexity = str(prev_rule.get("complexity") or "")
 			cur_rules[pid] = dict(prev_rule, instructions=instr, complexity=complexity, **ctx)
+			if "master_soft" in v and v["master_soft"] is None:
+				cur_rules[pid].pop("master_soft", None)
 		doc["provider_rules"] = cur_rules
 
 	if apply_default_rules:
@@ -619,7 +686,7 @@ def _load_task_progress_db():
 
 
 def _infer_provider_from_model(model_name):
-	"""Provider id of a model name (shared inference in providers.py); '' when unknown."""
+	"""Provider id of a model name (shared inference in providers/__init__.py); '' when unknown."""
 	return P.infer_provider_from_model(model_name)
 
 
@@ -650,16 +717,12 @@ def _model_tier(model, provider=None):
 				return "deep"
 			if name == str(t.get("top") or "").lower():
 				return "top"
-		prem = P.premium_tier(name, provs[0] if provs else "claude", tiers)
+		prem = P.premium_tier(name, provs[0] if provs else P.DEFAULT_PROVIDER, tiers)
 		if prem:
 			return prem
 	except Exception:
 		pass
-	if any(k in name for k in ("haiku", "nano", "lite", "mini", "small", "flash", "7b")):
-		return "light"
-	if any(k in name for k in ("sonnet", "mid")):
-		return "mid"
-	return ""
+	return P.family_tier(name) or ("mid" if "mid" in name else "")
 
 
 def _collect_task_usage_by_id(stats_rows=None):
@@ -678,7 +741,7 @@ def _collect_task_usage_by_id(stats_rows=None):
 		if not sid:
 			continue
 		keys = [sid]
-		if len(sid) >= 8 and not sid.startswith("rollout-"):	# Codex ids share the prefix "rollout-": no 8-char alias
+		if len(sid) >= 8 and not P.has_session_prefix(sid):	# a prefix all sessions of a host share: no 8-char alias
 			keys.append(sid[:8])
 		kind = str(r.get("kind") or "")
 		rmodel = str(r.get("model") or "").strip()
@@ -717,7 +780,7 @@ def _collect_task_usage_by_id(stats_rows=None):
 		tail = s.rsplit("-", 1)[-1] if "-" in s else s
 		if len(tail) >= 6 and tail in sess_by_key:
 			return sess_by_key[tail]
-		if len(s) >= 8 and not s.startswith("rollout-") and s[:8] in sess_by_key:
+		if len(s) >= 8 and not P.has_session_prefix(s) and s[:8] in sess_by_key:
 			return sess_by_key[s[:8]]
 		return None
 
@@ -1157,19 +1220,14 @@ def _active_agent_stats(agents, rows, lock=None):
 	loose = []	# recordings of kind plain "agent" that no registration claims by id or label
 	for row in rows:
 		kind = row.get("kind") or ""
-		if kind == "codex_path" and lock and row.get("parent") and row["parent"] == (lock.get("thread_id") or lock.get("session_id")):
+		if kind in ("agent_path", "codex_path") and lock and row.get("parent") and row["parent"] == (lock.get("thread_id") or lock.get("session_id")):
 			bound[row["agent_path"]] = row
 			continue
 		if (kind != "agent" and not kind.startswith("agent:")) or row.get("archived") or row.get("idle"):
 			continue
 		path = row.get("file") or ""
 		stem = os.path.splitext(os.path.basename(path))[0]
-		# Claude uses agent-ID.jsonl, Antigravity uses ID/transcript.jsonl.
-		aid = row.get("agent_id")
-		if not aid and stem.startswith("agent-"):
-			aid = stem[6:]
-		if not aid and stem == "transcript":
-			aid = os.path.basename(os.path.dirname(path))
+		aid = row.get("agent_id") or P.transcript_agent_id(path)
 		name = by_id.get(aid) or kind.partition(":")[2].partition(":")[0] or stem
 		if name not in agents:	# "agent:T149 dashboard fix wave A:sonnet" -> the registered job "t149-dash-fix-a-..."
 			words = set(re.findall(r"[a-z0-9]+", name.lower()))
@@ -1215,9 +1273,44 @@ def _active_agent_stats(agents, rows, lock=None):
 
 _SNAP_FLIGHT = {"lock": threading.Lock(), "event": None}
 
+_WORK_DIR_SIZES = {}	# work folder -> (checked at, size text)
+
 # Live sub-agent name -> {"transcript", "status"} file paths, refreshed by every snapshot. The paths stay on the server: the
 # /api/agent-output endpoint resolves a listed agent name to them, so a request can never name an arbitrary file.
 _AGENT_SOURCES = {}
+_SNAP_CACHE = {}	# part name -> (key, value): results of the expensive snapshot parts, valid while their key is unchanged
+_SNAP_CACHE_LOCK = threading.Lock()
+
+
+def _file_sig(*paths):
+	"""Tuple of (path, mtime_ns, size) per path (None for a missing file): the cache key part of the files a result is read from."""
+	out = []
+	for p in paths:
+		try:
+			st = os.stat(p)
+			out.append((p, st.st_mtime_ns, st.st_size))
+		except OSError:
+			out.append((p, None, None))
+	return tuple(out)
+
+
+def _cached_part(name, key, compute):
+	"""Return compute() while KEY is unchanged since the last call for NAME, else recompute and remember it.
+	The caller always gets its own deep copy (later changes to it never reach the cache); a cache error recomputes."""
+	try:
+		with _SNAP_CACHE_LOCK:
+			hit = _SNAP_CACHE.get(name)
+		if hit is not None and hit[0] == key:
+			return copy.deepcopy(hit[1])
+	except Exception:
+		return compute()
+	value = compute()
+	try:
+		with _SNAP_CACHE_LOCK:
+			_SNAP_CACHE[name] = (key, copy.deepcopy(value))
+	except Exception:
+		pass
+	return value
 
 
 def agent_output(name):
@@ -1331,9 +1424,9 @@ def _collect_snapshot():
 	owner_id = lock.get("thread_id") or lock.get("session_id")
 	owner_found = False
 	for r in stats_rows:
-		prov = r.get("provider") or "claude"
+		prov = r.get("provider") or P.DEFAULT_PROVIDER
 		bp = by_provider.setdefault(prov, {"sessions": 0, "fresh": 0, "total_in": 0, "est_usd": 0.0})
-		if r.get("kind") == "review" or r.get("model") == "codex-auto-review":
+		if r.get("kind") == "review" or r.get("model") in _REVIEW_MODELS:
 			bp["reviews"] = bp.get("reviews", 0) + 1	# auto-reviews are not sessions
 		elif r.get("kind") == "archive_rollup":
 			pass	# a rollup of archived rows: its tokens count, it is no session
@@ -1347,7 +1440,7 @@ def _collect_snapshot():
 		if r.get("kind") == "session":
 			# Concurrent sessions can update the stats file after the master.
 			sid = str(r.get("session") or "")
-			if owner_id and (sid == owner_id or (sid.startswith("rollout-") and sid.endswith("-" + owner_id))):
+			if P.is_session_key(sid, owner_id):
 				owner_found = True
 			elif owner_found:
 				continue
@@ -1357,7 +1450,7 @@ def _collect_snapshot():
 			latest_timing = _recorded_session_timing(r)
 
 	limits_settings = P.saved_settings(M.STATE, M.CONFIG)
-	limits = P.context_limits(lock.get("provider") or latest_prov or "claude", M.CONFIG, limits_settings,
+	limits = P.context_limits(lock.get("provider") or latest_prov or P.DEFAULT_PROVIDER, M.CONFIG, limits_settings,
 	                          model=latest_model or None, state=M.STATE)	# the tuned limit of the master's model, as the hook uses it
 	lim = {"soft": limits["master_soft"], "hard": limits["master_context"]}
 	tuning = _context_tuning_summary()
@@ -1366,17 +1459,31 @@ def _collect_snapshot():
 		"""Context limit of one sub-agent of the provider PROV_NAME."""
 		return P.context_limits(prov_name, M.CONFIG, limits_settings)["agent_context"]
 
-	codex_rows = []
-	token_usage_30d_all, token_usage_30d_by_prov = _collect_hourly_tokens_24h(stats_rows, window_days=30, agent_rows=codex_rows)
-	agent_stats = _active_agent_stats(active_agents, stats_rows + codex_rows, lock)
+	context_rows = []
+	token_usage_30d_all, token_usage_30d_by_prov = _collect_hourly_tokens_24h(stats_rows, window_days=30, agent_rows=context_rows)
+	_, token_usage_15min_by_prov = _collect_hourly_tokens_24h(stats_rows, window_days=1, bucket_seconds=900)
+	agent_stats = _active_agent_stats(active_agents, stats_rows + context_rows, lock)
 	inbox_posts, inbox_cur = M.read_inbox() if hasattr(M, "read_inbox") else ([], 0)
 	unread_by_agent = _unread_by_agent(active_agents, inbox_posts, inbox_cur)
 	subagent_contexts = []
 	agent_sources = {}
+
+	def _work_dir_info(path):
+		"""(path, size text) of an agent work folder; the size is cached for a minute (no folder walk per request)."""
+		if not path:
+			return "", ""
+		hit = _WORK_DIR_SIZES.get(path)
+		if not hit or time.time() - hit[0] > 60:
+			try:
+				hit = (time.time(), M._dir_size_text(path, limit=20000) if os.path.isdir(path) else "missing")
+			except OSError:
+				hit = (time.time(), "")
+			_WORK_DIR_SIZES[path] = hit
+		return path, hit[1]
 	for name in active_agents:
 		r = agent_stats.get(name, {})
 		reg = active_agents[name]
-		prov = r.get("provider") or reg.get("provider") or latest_prov or lock.get("provider") or "claude"
+		prov = r.get("provider") or reg.get("provider") or latest_prov or lock.get("provider") or P.DEFAULT_PROVIDER
 		requested = re.search(r"registered by master\.py brief, model ([^()]+)\)", reg.get("what") or "")
 		model = r.get("model") or reg.get("observed_model") or ""
 		cap = _subagent_cap(prov)
@@ -1386,16 +1493,21 @@ def _collect_snapshot():
 		subagent_contexts.append({
 			"name": name[:48],
 			"provider": prov,
-			"model": "" if model in ("?", "gpt", "unknown", prov) else model,
+			"model": "" if model in ("?", "unknown", prov) or model in P.PROVIDERS else model,
 			"effort": r.get("effort") or r.get("reasoning_effort") or reg.get("observed_effort") or "",
 			"requested_model": reg.get("requested_model") or (requested.group(1) if requested else ""),
 			"inbox_unread": unread_by_agent.get(name, 0),
+			"tasks": list(reg.get("tasks") or []),
+			"work_dir": _work_dir_info(reg.get("work_dir"))[0],
+			"work_dir_size": _work_dir_info(reg.get("work_dir"))[1],
 			"last_tokens": last_c,
 			"peak_tokens": peak_c,
 			"soft": int(cap * 0.75),
 			"cap": cap,
 			"pct": min(100, int(last_c * 100 / max(cap, 1))),
 			"requests": int(r.get("requests") or 0),
+			"tokens_total": int(r.get("total_in") or 0) + int(r.get("output") or 0) or None,
+			"tokens_fresh": int(r.get("fresh") or 0) or None,
 			**_recorded_session_timing(r),
 			"state": "RUNNING",
 		})
@@ -1406,14 +1518,17 @@ def _collect_snapshot():
 
 	file_locks = M.read_file_locks(prune=True) if hasattr(M, "read_file_locks") else {}
 	inbox_unread = max(0, len(inbox_posts) - int(inbox_cur or 0))
-	usage_reports = _collect_window_breakdowns(stats_rows)
+	# The 24 h / 7 d windows move with the clock: a minute bucket is part of the key. Sources: stats, token ledger, task ledger, pricing/category config.
+	usage_reports = _cached_part("window_breakdowns", (
+		_file_sig(os.path.join(M.STATE_DIR, "session-stats.jsonl"), M.LEDGER, M.ledger_path()), int(time.time() // 60),
+		json.dumps([M.CONFIG.get("pricing"), M.CONFIG.get("task_category_hints")], sort_keys=True, default=str)), lambda: _collect_window_breakdowns(stats_rows))
 
 	hourly_all = token_usage_30d_all[-24:]
 	hourly_by_prov = {prov: buckets[-24:] for prov, buckets in token_usage_30d_by_prov.items()}
 	master_prov = lock.get("provider") or latest_prov or ""
 	general_settings = _read_general_settings(master_provider=master_prov)
 	for card in general_settings.get("providers_catalog") or []:	# the master's card shows the same (tuned) limits as the Context panel
-		if card.get("id") == (lock.get("provider") or latest_prov or "claude"):
+		if card.get("id") == (lock.get("provider") or latest_prov or P.DEFAULT_PROVIDER):
 			card["master_context"], card["master_soft"] = limits["master_context"], limits["master_soft"]
 	sqlite_stats = _collect_sqlite_stats()
 	self_test = _provider_self_test(general_settings, stats_rows)
@@ -1423,7 +1538,7 @@ def _collect_snapshot():
 		"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
 		"project": os.path.basename(M.PROJECT),
 		"kit_version": M.kit_version(),
-		"refresh_seconds": 5,
+		"refresh_seconds": REFRESH_SECONDS,
 		"master": {
 			"name": lock.get("name") or "(none)",
 			"pid": lock.get("pid"),
@@ -1464,8 +1579,10 @@ def _collect_snapshot():
 		"hourly_tokens_24h": hourly_all,
 		"hourly_tokens_24h_by_provider": hourly_by_prov,
 		"token_usage_30d_by_provider": token_usage_30d_by_prov,
+		"token_usage_24h_15min_by_provider": token_usage_15min_by_prov,
 		"tokens_by_task_group": usage_reports["by_task_group"],
 		"tokens_by_agent": usage_reports["by_agent"],
+		"tokens_by_agent_over_window": usage_reports["by_agent_over_window"],
 		"procs": procs,
 		"open_tasks": open_tasks,
 		"tasks_detail": tasks_detail,
@@ -1480,38 +1597,26 @@ def _collect_snapshot():
 	}
 
 
-# The renderer embeds the packaged assets for both HTTP and standalone HTML.
+# The render helpers format values for the v2 API (dashboard_api_v2.py).
 _view = _load("dashboard_render")
-_view.bind(M, TP, _COMPLEXITY_LABELS, _MAX_INSTRUCTIONS_LEN, _read_general_settings)
+_view.bind(M, TP)
 _fmt_k = _view._fmt_k
 _recorded_session_timing = _view._recorded_session_timing
 _active_time = _view._active_time
 _load_favicon = _view._load_favicon
-_safe_json_for_script = _view._safe_json_for_script
 _render_provider_model_availability = _view._render_provider_model_availability
-_render_task_cards = _view._render_task_cards
-_render_question_cards = _view._render_question_cards
-_render_improvement_notes = _view._render_improvement_notes
-_render_token_chart_24h = _view._render_token_chart_24h
-_render_token_chart_ranges = _view._render_token_chart_ranges
 _rollup_token_buckets = _view._rollup_token_buckets
-render_html = _view.render_html
 
 
 def _master_env():
 	"""Environment for running master.py from the dashboard: project and state folders, the claimed session, no keep-awake, no stats; returns (env, lock)."""
-	env = dict(os.environ)
-	env["SESSION_MASTER_PROJECT_DIR"] = M.PROJECT
-	env["CLAUDE_PROJECT_DIR"] = M.PROJECT
-	env["SESSION_MASTER_DIR"] = M.STATE
-	env["CLAUDE_MASTER_DIR"] = M.STATE
+	env = P.child_env(M.PROJECT, M.STATE)
 	env["MASTER_NO_CAFFEINE"] = "1"
 	env["MASTER_NO_STATS"] = "1"
 	lock = M.read_lock()
 	if isinstance(lock, dict):
 		if lock.get("pid"):
-			env["SESSION_MASTER_PID"] = str(lock["pid"])
-			env["CLAUDE_SESSION_PID"] = str(lock["pid"])
+			env.update(P.child_env(pid=lock["pid"], base=env))
 		if lock.get("fence_token") is not None:
 			env["SESSION_MASTER_FENCE_TOKEN"] = str(lock["fence_token"])
 		if lock.get("session_id"):
@@ -1539,8 +1644,8 @@ def _answer_question(qid, answer):
 			cwd=M.PROJECT,
 			env=env,
 			capture_output=True,
-			text=True,
 			timeout=20,
+			**PC.text_kwargs(),
 		)
 	except Exception as ex:
 		return False, f"failed to run q-answer: {ex}"
@@ -1560,12 +1665,12 @@ def _validated_task_override(provider, model):
 		raise ValueError("model override exceeds 80 chars")
 	if clean_model and not clean_prov:
 		clean_prov = _infer_provider_from_model(clean_model)
-	if clean_prov in getattr(P, "LOCAL_PROVIDERS", ("ollama",)):
-		discovery, installed_local = P.probe_ollama_models()
+	if clean_prov in P.LOCAL_PROVIDERS:
+		discovery, installed_local = P.local_models(clean_prov)
 		if discovery == "unavailable":
 			raise ValueError(f"model probe unavailable for {clean_prov}")
 		if clean_model:
-			if not P.ollama_model_installed(clean_model, installed_local):
+			if not P.model_installed(clean_prov, clean_model, installed_local):
 				raise ValueError(f"local model '{clean_model}' is not installed in {clean_prov}")
 		elif not installed_local:
 			raise ValueError(f"no local models are installed in {clean_prov}")
@@ -1636,7 +1741,7 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 		cmd += ["--", clean_desc]	# F6: a description starting with "-" is not a flag
 
 	try:
-		proc = subprocess.run(cmd, cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=20)
+		proc = subprocess.run(cmd, cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=20)
 	except Exception as ex:
 		return False, {"error": f"failed to run task add: {ex}"}
 	if proc.returncode != 0:
@@ -1664,7 +1769,7 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 					"--by", "dashboard",
 					"--note", triage_note,
 				],
-				cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=15,
+				cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=15,
 			)
 		except Exception:
 			pass
@@ -1691,7 +1796,7 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 	try:
 		p_post = subprocess.run(
 			[sys.executable, "-I", master_py, "post", "--from", "dashboard", inbox_text],
-			cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=15,
+			cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=15,
 		)
 		if p_post.returncode == 0:
 			m_post = re.search(r"posted #(\d+)", p_post.stdout or "")
@@ -1796,13 +1901,13 @@ def _reset_task(tid):
 	cmd = [sys.executable, "-I", os.path.join(KIT_DIR, "master.py")]
 	try:
 		result = subprocess.run(cmd + ["t-reopen", n, "--note", "Reset from dashboard"],
-		                       cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=20)
+		                       cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=20)
 		if result.returncode:
 			return False, (result.stderr or result.stdout or "Reset failed").strip()
 		# Older project-owned progress plugins lack the reopen handler.
 		if TP is not None and _load_task_progress_db()[0].get(int(n), {}).get("state") == "done":
 			result = subprocess.run(cmd + ["t-est", n, "--state", "idle", "--pct", "0", "--by", "dashboard", "--note", "Reopened"],
-			                       cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=20)
+			                       cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=20)
 			if result.returncode:
 				return False, f"T{n} reopened but progress could not be refreshed"
 	except (OSError, ValueError, subprocess.TimeoutExpired) as ex:
@@ -1820,7 +1925,7 @@ def _pause_task(tid, resume=False):
 	if not resume:
 		cmd.append("Paused from dashboard")
 	try:
-		result = subprocess.run(cmd, cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=20)
+		result = subprocess.run(cmd, cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=20)
 	except (OSError, subprocess.TimeoutExpired) as ex:
 		return False, f"Could not {'resume' if resume else 'pause'} task: {ex}"
 	if result.returncode:
@@ -1874,7 +1979,7 @@ def _edit_task(tid, title, description, changes=None):
 	cmd = [sys.executable, "-I", os.path.join(KIT_DIR, "master.py")]
 	try:
 		result = subprocess.run(cmd + ["t-set", str(n)] + fields,
-		                       cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=20)
+		                       cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=20)
 	except (OSError, ValueError, subprocess.TimeoutExpired) as ex:
 		return False, f"Could not edit task: {ex}"
 	if result.returncode:
@@ -1883,7 +1988,7 @@ def _edit_task(tid, title, description, changes=None):
 		if progress and TP is not None:
 			# Never set state or progress when editing a pending task.
 			result = subprocess.run(cmd + ["t-est", str(n), "--by", "dashboard"] + progress,
-			                        cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=20)
+			                        cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=20)
 			if result.returncode:
 				return False, "Task text saved, but priority or estimate update failed. Refresh to retry."
 		elif progress:
@@ -1928,7 +2033,7 @@ def _prioritize_task(tid):
 					"--by", "dashboard",
 					"--note", f"Prioritized from dashboard ({cur} -> {nxt})",
 				],
-				cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=20,
+				cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=20,
 			)
 		except Exception as ex:
 			return False, {"error": f"failed to prioritize task: {ex}"}
@@ -1947,7 +2052,7 @@ def _prioritize_task(tid):
 				sys.executable, "-I", master_py, "post", "--from", "dashboard",
 				f"Task T{n} prioritized from dashboard: {cur.upper()} -> {nxt.upper()} ({title}).",
 			],
-			cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=15,
+			cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=15,
 		)
 		if p_post.returncode == 0:
 			m_post = re.search(r"posted #(\d+)", p_post.stdout or "")
@@ -1987,7 +2092,7 @@ def _start_task(tid):
 					"--by", "dashboard",
 					"--note", "Started from dashboard",
 				],
-				cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=20,
+				cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=20,
 			)
 		except Exception as ex:
 			return False, {"error": f"failed to start task: {ex}"}
@@ -1997,7 +2102,7 @@ def _start_task(tid):
 	try:
 		p_st = subprocess.run(
 			[sys.executable, "-I", master_py, "t-status", str(n), "doing: started from dashboard"],
-			cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=20,
+			cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=20,
 		)
 		if p_st.returncode != 0 and TP is None:
 			return False, {"error": (p_st.stderr or p_st.stdout or f"exit {p_st.returncode}").strip()}
@@ -2019,7 +2124,7 @@ def _start_task(tid):
 	try:
 		p_post = subprocess.run(
 			[sys.executable, "-I", master_py, "post", "--from", "dashboard", inbox_text],
-			cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=15,
+			cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=15,
 		)
 		if p_post.returncode == 0:
 			m_post = re.search(r"posted #(\d+)", p_post.stdout or "")
@@ -2028,11 +2133,11 @@ def _start_task(tid):
 	except Exception:
 		pass
 
-	# Also queue an immediate Antigravity PreInvocation nudge if the master has a session_id
+	# Also queue it as an immediate nudge for the master's session (a no-op for hosts without queued nudges)
 	try:
 		sid = (lock or {}).get("session_id")
-		if sid and hasattr(P, "queue_antigravity_nudge"):
-			P.queue_antigravity_nudge(M.STATE, sid, f"DASHBOARD TRIGGER: {inbox_text}")
+		for prov in P.iter_providers() if sid else ():
+			prov.queue_nudge(M.STATE, sid, f"DASHBOARD TRIGGER: {inbox_text}")
 	except Exception:
 		pass
 
@@ -2073,7 +2178,7 @@ def _close_task(tid, outcome="done", result=""):
 	try:
 		proc = subprocess.run(
 			[sys.executable, "-I", master_py, "t-done", str(n), "--outcome", clean_out, "--", clean_res],	# 10.8.1: "--": result may start with "-"
-			cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=20,
+			cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=20,
 		)
 	except Exception as ex:
 		return False, f"failed to close task: {ex}"
@@ -2082,7 +2187,7 @@ def _close_task(tid, outcome="done", result=""):
 	try:
 		subprocess.run(
 			[sys.executable, "-I", master_py, "post", "--from", "dashboard", f"Task T{n} closed from dashboard ({clean_out}): {clean_res[:200]}"],
-			cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=15,
+			cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=15,
 		)
 	except Exception:
 		pass
@@ -2100,7 +2205,7 @@ def _close_question(qid, reason=""):
 		env, _lock = _master_env()
 		subprocess.run(
 			[sys.executable, "-I", os.path.join(KIT_DIR, "master.py"), "post", "--from", "dashboard", f"Question Q{n} closed from dashboard: {clean_reason[:200]}"],
-			cwd=M.PROJECT, env=env, capture_output=True, text=True, timeout=15,
+			cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=15,
 		)
 	except Exception:
 		pass
@@ -2112,29 +2217,7 @@ _KIT_VERSION_LOCK = threading.Lock()
 _UPGRADE_TITLE = "Upgrade local Session Master Kit"
 
 
-_CA_BUNDLES = ("/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
-               "/opt/homebrew/etc/ca-certificates/cert.pem", "/usr/local/etc/openssl@3/cert.pem")
 _KIT_FETCH_ERROR = [None]
-
-
-def _kit_ssl_context():
-	"""Verified TLS context. python.org macOS builds ship without CA certs when SSL_CERT_FILE is unset
-	(CERTIFICATE_VERIFY_FAILED, which silently hid the Upgrade button); fall back to a system CA bundle."""
-	import ssl
-	ctx = ssl.create_default_context()
-	if ctx.cert_store_stats().get("x509_ca"):
-		return ctx
-	for path in _CA_BUNDLES:
-		if os.path.isfile(path):
-			try:
-				return ssl.create_default_context(cafile=path)
-			except (OSError, ssl.SSLError):
-				continue
-	try:
-		import certifi
-		return ssl.create_default_context(cafile=certifi.where())
-	except Exception:
-		return ctx
 
 
 def _fetch_kit_version():
@@ -2144,7 +2227,7 @@ def _fetch_kit_version():
 	_KIT_FETCH_ERROR[0] = None
 	conn = None
 	try:
-		conn = http.client.HTTPSConnection("raw.githubusercontent.com", timeout=4, context=_kit_ssl_context())
+		conn = http.client.HTTPSConnection("raw.githubusercontent.com", timeout=4, context=PC.ssl_context())
 		conn.request("GET", urlsplit(_view.REPOSITORY_URL).path + "/main/VERSION")
 		response = conn.getresponse()
 		if response.status == 200:
@@ -2206,16 +2289,19 @@ def _handle_server_error(srv, request, client_address):
 def serve(port=8765):
 	"""Run the dashboard HTTP server on 127.0.0.1:`port` until it is shut down or restarted.
 
-	Serves the HTML page, the JSON snapshot API and the task and shutdown actions; requests with a foreign Host header are refused.
+	Serves the page at `/v2/dashboard` (`/` and `/v2` redirect there) and the REST API `/api/v2`, plus `/api/server-id` and the favicon; requests with a foreign Host header are refused.
 	"""
 	server_id = os.urandom(16).hex()
 	restarting = threading.Event()
 	shutting_down = threading.Event()
 	write_lock = threading.Lock()
 	command = [sys.executable, "-I", os.path.abspath(__file__)]
+	api_v2 = _load("dashboard_api_v2")	# the page + /api/v2 REST API (DASHBOARD-API.md)
+	api_v2.bind(globals())
+	v2_ctx = {"server_id": server_id, "command": command, "write_lock": write_lock, "restarting": restarting, "shutting_down": shutting_down}
 
 	class Handler(BaseHTTPRequestHandler):
-		"""Request handler of the dashboard: JSON and HTML responses plus the POST actions."""
+		"""Request handler of the dashboard: the page, the REST API and the favicon."""
 
 		def log_message(self, fmt, *args):
 			"""Silence the per-request access log."""
@@ -2240,11 +2326,11 @@ def serve(port=8765):
 			return False
 
 		def do_GET(self):
-			"""Answer GET requests: kit-update info, server id, favicon, the JSON snapshot or the rendered HTML page."""
+			"""Answer GET requests: the v2 page and API, the server id and the favicon."""
 			if not self._host_ok():
 				return
-			if self.path == "/api/kit-update":
-				self._send_json(200, _kit_update())
+			if api_v2.owns(self.path):
+				api_v2.handle(self, "GET", v2_ctx)
 				return
 			if self.path == "/api/server-id":
 				self._send_json(200, {"server_id": server_id})
@@ -2258,208 +2344,37 @@ def serve(port=8765):
 				self.end_headers()
 				self.wfile.write(body)
 				return
-			if self.path.startswith("/api/agent-output"):
-				name = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("name", [""])[0]
-				payload = agent_output(name)
-				self._send_json(200 if payload else 404, payload or {"ok": False, "error": "unknown agent"})
-				return
-			route = self.path.split("?", 1)[0]
-			if route not in ("/", "/index.html", "/api/snapshot"):
-				self._send_json(404, {"ok": False, "error": "not found"})
-				return
-			snap = shared_snapshot()	# single-flight
-			if route == "/api/snapshot":
-				self._send_json(200, snap)
-				return
-			body = render_html(snap, auto_refresh=True, server_id=server_id).encode("utf-8")
-			self.send_response(200)
-			self.send_header("Content-Type", "text/html; charset=utf-8")
-			self.send_header("Content-Length", str(len(body)))
-			self.end_headers()
-			self.wfile.write(body)
+			self._send_json(404, {"ok": False, "error": "not found"})
+
+		def _v2_write(self, method):
+			"""PUT, PATCH and DELETE exist only in API v2 (dashboard_api_v2 answers 404 for any other path)."""
+			if self._host_ok():
+				api_v2.handle(self, method, v2_ctx)
+
+		def do_PUT(self):
+			"""API v2 PUT."""
+			self._v2_write("PUT")
+
+		def do_PATCH(self):
+			"""API v2 PATCH."""
+			self._v2_write("PATCH")
+
+		def do_DELETE(self):
+			"""API v2 DELETE."""
+			self._v2_write("DELETE")
 
 		def do_POST(self):
-			"""Validate a POST (route, Origin, body size, JSON object) and dispatch it to _post under the write lock."""
+			"""API v2 POST."""
 			if not self._host_ok():
 				return
-			route = self.path.split("?", 1)[0]
-			if route not in ("/api/kit-upgrade", "/api/improvement-comment", "/api/restart", "/api/q-answer", "/api/t-add", "/api/t-edit", "/api/t-reset", "/api/t-close", "/api/t-start", "/api/t-prioritize", "/api/t-pause", "/api/t-resume", "/api/q-close", "/api/general-settings", "/api/provider-quota", "/api/shutdown"):
-				self._send_json(404, {"ok": False, "error": "not found"})
+			if api_v2.owns(self.path):
+				api_v2.handle(self, "POST", v2_ctx)
 				return
-			origin = self.headers.get("Origin") or ""
-			port_ = self.server.server_port
-			if origin and origin not in (f"http://127.0.0.1:{port_}", f"http://localhost:{port_}"):	# F1: exact scheme+host+port
-				self._send_json(403, {"ok": False, "error": "cross-origin POST blocked"})
-				return
-			try:
-				clen = int(self.headers.get("Content-Length") or "0")
-			except ValueError:
-				self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
-				return
-			if clen <= 0 or clen > 16384:
-				self._send_json(400, {"ok": False, "error": "body must be 1..16384 bytes"})
-				return
-			try:
-				data = json.loads(self.rfile.read(clen).decode("utf-8"))
-			except Exception:
-				self._send_json(400, {"ok": False, "error": "invalid JSON body"})
-				return
-			if not isinstance(data, dict):
-				self._send_json(400, {"ok": False, "error": "JSON object required"})
-				return
-			# Drain any active update before restarting. Reject duplicate requests during shutdown.
-			with write_lock:
-				if restarting.is_set():
-					self._send_json(409, {"error": "Dashboard is restarting"})
-					return
-				self._post(route, origin, data)
-
-		def _post(self, route, origin, data):
-			"""Handle one validated POST route; the caller holds the write lock."""
-			if route in ("/api/improvement-comment", "/api/restart", "/api/kit-upgrade", "/api/shutdown"):
-				host = self.headers.get("Host")
-				port = self.server.server_port
-				if host not in (f"127.0.0.1:{port}", f"localhost:{port}") or origin != "http://" + host:
-					self._send_json(403, {"error": "This action requires the local dashboard origin"})
-					return
-				if route == "/api/improvement-comment":
-					ident, text = data.get("id"), data.get("text")
-					if not isinstance(ident, str) or not re.fullmatch(r"MI-\d+", ident) or not isinstance(text, str) or not 1 <= len(text.strip()) <= 4000:
-						self._send_json(400, {"error": "Enter a note ID and a comment of 1–4000 characters."})
-						return
-					env, lock = _master_env()
-					if data.get("server_id") != server_id or not lock or not lock.get("fence_token") or data.get("fence") != lock["fence_token"]:
-						self._send_json(409, {"error": "Master or dashboard changed. Reload before commenting."})
-						return
-					try:
-						result = subprocess.run(command[:2] + [os.path.join(KIT_DIR, "master.py"), "improvements", "comment", ident, "--text=" + text],
-						                        cwd=M.PROJECT, env=env, capture_output=True, timeout=20)
-					except (OSError, subprocess.SubprocessError):
-						self._send_json(503, {"error": "Check the improvement ledger before retrying."})
-						return
-					if result.returncode:
-						self._send_json(409, {"error": "Cannot save. Check the master lock, note ID and master_notes plugin."})
-					else:
-						self._send_json(200, {"ok": True})
-					return
-				if data != {"server_id": server_id}:
-					self._send_json(409, {"error": "Dashboard changed. Reload the page first."})
-					return
-				if route == "/api/shutdown":
-					self._send_json(202, {"ok": True})
-					self.wfile.flush()
-					restarting.set()	# rejects further POSTs; no re-exec because shutting_down is set
-					shutting_down.set()
-					threading.Thread(target=self.server.shutdown, daemon=True).start()
-					return
-				if route == "/api/kit-upgrade":
-					ok, payload = _queue_kit_upgrade()
-					self._send_json(200 if ok else 409, dict(payload, ok=ok))
-					return
-				# Verify imports and rendering with the new files before giving up the working listener.
-				try:
-					subprocess.run(command + ["--once"], stdout=subprocess.DEVNULL, timeout=30, check=True)
-				except (OSError, subprocess.SubprocessError):
-					self._send_json(503, {"error": "New dashboard failed its startup check. Current server kept running. Check the server log."})
-					return
-				self._send_json(202, {"ok": True})
-				restarting.set()
-				self.server.shutdown()
-				return
-			if route == "/api/general-settings":
-				ok, payload = _save_general_settings(
-					enabled_providers=data.get("enabled_providers"),
-					follow_master_only=data.get("follow_master_only") if "follow_master_only" in data else None,
-					quota_thresholds=data.get("quota_thresholds"),
-					model_tiers=data.get("model_tiers"),
-					provider_rules=data.get("provider_rules") if "provider_rules" in data else None,
-					delegation_instructions=data.get("delegation_instructions") if "delegation_instructions" in data else None,
-					apply_default_rules=data.get("apply_default_rules") if "apply_default_rules" in data else None,
-				)
-				if ok:
-					self._send_json(200, payload)
-				else:
-					self._send_json(400, {"ok": False, "error": payload.get("error") or "failed to save settings"})
-				return
-			if route == "/api/provider-quota":
-				ok, payload = _update_provider_quota(
-					data.get("provider"),
-					remaining_pct=data.get("remaining_pct"),
-					window=data.get("window") or "weekly",
-					resets_at=data.get("resets_at") or "",
-					note=data.get("note") or "",
-					clear=bool(data.get("clear")),
-				)
-				if ok:
-					self._send_json(200, payload)
-				else:
-					self._send_json(400, {"ok": False, "error": payload.get("error") or "failed to update quota"})
-				return
-			if route == "/api/q-answer":
-				ok, msg = _answer_question(data.get("id"), data.get("answer"))
-				if ok:
-					self._send_json(200, {"ok": True, "message": msg})
-				else:
-					self._send_json(400, {"ok": False, "error": msg})
-				return
-			if route == "/api/t-reset":
-				ok, msg = _reset_task(data.get("id"))
-				self._send_json(200 if ok else 400, {"ok": ok, ("message" if ok else "error"): msg})
-				return
-			if route in ("/api/t-pause", "/api/t-resume"):
-				ok, msg = _pause_task(data.get("id"), resume=route == "/api/t-resume")
-				self._send_json(200 if ok else 400, {"ok": ok, ("message" if ok else "error"): msg})
-				return
-			if route == "/api/t-edit":
-				ok, msg = _edit_task(data.get("id"), data.get("title"), data.get("description", ""), data)
-				self._send_json(200 if ok else 400, {"ok": ok, ("message" if ok else "error"): msg})
-				return
-			if route == "/api/t-start":
-				ok, payload = _start_task(data.get("id"))
-				if ok:
-					self._send_json(200, payload)
-				else:
-					self._send_json(400, {"ok": False, "error": payload.get("error") or "failed to start task"})
-				return
-			if route == "/api/t-prioritize":
-				ok, payload = _prioritize_task(data.get("id"))
-				if ok:
-					self._send_json(200, payload)
-				else:
-					self._send_json(400, {"ok": False, "error": payload.get("error") or "failed to prioritize task"})
-				return
-			if route == "/api/t-close":
-				ok, msg = _close_task(data.get("id"), outcome=data.get("outcome") or "done", result=data.get("result") or "")
-				if ok:
-					self._send_json(200, {"ok": True, "message": msg})
-				else:
-					self._send_json(400, {"ok": False, "error": msg})
-				return
-			if route == "/api/q-close":
-				ok, msg = _close_question(data.get("id"), reason=data.get("reason") or "")
-				if ok:
-					self._send_json(200, {"ok": True, "message": msg})
-				else:
-					self._send_json(400, {"ok": False, "error": msg})
-				return
-			ok, payload = _add_task(
-				data.get("title"),
-				description=data.get("description") or "",
-				importance=data.get("importance") or "medium",
-				est=data.get("est") or "",
-				category=data.get("category") or "",
-				project=data.get("project"),
-				provider=data.get("provider") or "",
-				model=data.get("model") or "",
-			)
-			if ok:
-				self._send_json(200, payload)
-			else:
-				self._send_json(400, {"ok": False, "error": payload.get("error") or "failed to add task"})
+			self._send_json(404, {"ok": False, "error": "not found"})
 
 	srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
 	srv.handle_error = lambda request, client_address: _handle_server_error(srv, request, client_address)
-	print(f"session-master dashboard listening on http://127.0.0.1:{port}/  (JSON: /api/snapshot; Ctrl-C to stop)")
+	print(f"session-master dashboard listening on http://127.0.0.1:{port}{api_v2.PAGE_PATH}  (REST API: /api/v2; Ctrl-C to stop)")
 	# The server records its own pid, so `dashboard --stop` finds it after a restart that changed the process (Windows child start).
 	pidfile = os.path.join(KIT_DIR, ".state", f"dashboard-{srv.server_port}.pid")
 	try:
@@ -2484,17 +2399,14 @@ def serve(port=8765):
 	if restarting.is_set() and not shutting_down.is_set():
 		# Preserve the interpreter, project environment and actual bound port. No command comes from the request.
 		argv = command + ["--port", str(srv.server_port)]
-		if sys.platform.startswith("win"):
-			# 10.8.1: Windows os.execv does not quote argv (paths with spaces break) and detaches from the console:
-			# start the new server as a child with a properly quoted command line, then leave.
-			subprocess.Popen(argv)	# argv[0] is sys.executable (command above)
-			os._exit(0)
-		os.execv(sys.executable, argv)
-
+		PC.exec_replace(argv)
 
 def main(argv=None):
-	"""Command line entry point: `--json`, `--once`, `--html FILE` or serve on `--port` (default 8765)."""
+	"""Command line entry point: `--json`, `--self-test` or serve on `--port` (default 8765)."""
 	a = list(sys.argv[1:] if argv is None else argv)
+	if "--help" in a or "-h" in a:
+		print(__doc__.strip())
+		return 0
 	if "--self-test" in a:
 		result = _provider_self_test(_read_general_settings(), M._jsonl(os.path.join(M.STATE, "session-stats.jsonl")), force=True)
 		if result.get("error"):
@@ -2503,24 +2415,8 @@ def main(argv=None):
 		for line in PST.lines(result):
 			print(line)
 		return 1 if any(p["status"] == "GAP" for p in result["providers"]) else 0
-	if "--json" in a:
+	if "--json" in a or "--once" in a:	# --once: the startup check a server of kit 10.10.0 or older runs on this file before it restarts
 		print(json.dumps(collect_snapshot(), indent=2))
-		return 0
-	html_out = None
-	if "--html" in a:
-		i = a.index("--html")
-		if i + 1 >= len(a):
-			sys.exit("usage: dashboard.py [--port N] [--once] [--html FILE] [--json]")
-		html_out = a[i + 1]
-	if "--once" in a or html_out:
-		page = render_html(collect_snapshot(), auto_refresh=False)
-		if html_out:
-			os.makedirs(os.path.dirname(os.path.abspath(html_out)), exist_ok=True)
-			with open(html_out, "w", encoding="utf-8") as f:
-				f.write(page)
-			print(f"dashboard written: {html_out}")
-		else:
-			print(page)
 		return 0
 	port = 8765
 	if "--port" in a:

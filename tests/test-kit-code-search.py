@@ -4,6 +4,7 @@
 Every test builds a tiny fixture project in a temp dir with its own state/index folders and runs the script as a subprocess.
 Usage: test-kit-code-search.py [KIT_ROOT] (default: the repository root above this file).
 """
+import importlib.util
 import json
 import os
 import shutil
@@ -306,10 +307,10 @@ class IndexLifecycle(Base):
         with open(SCRIPT, encoding="utf-8") as f:
             src = f.read()
         patched = os.path.join(self.tmp, "kit")
-        os.makedirs(patched)
-        for f in os.listdir(KIT):
-            if f.endswith(".py"):
-                shutil.copy(os.path.join(KIT, f), patched)
+        spec = importlib.util.spec_from_file_location("kitcopy", os.path.join(os.path.dirname(os.path.abspath(__file__)), "kitcopy.py"))
+        kitcopy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(kitcopy)
+        kitcopy.copy_kit(patched, KIT)	# the whole kit tree (scripts, providers/, ...)
         with open(os.path.join(patched, "code-search.py"), "w", encoding="utf-8") as f:
             f.write(src.replace('PARSERS = {".java": parse_java, ".py": parse_python}',
                         'def _boom(src, rel, module):\n    if "Pet" in rel:\n        raise RuntimeError("boom")\n    return parse_java(src, rel, module)\n\n\nPARSERS = {".java": _boom, ".py": parse_python}'))

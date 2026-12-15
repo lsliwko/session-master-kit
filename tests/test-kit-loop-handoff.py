@@ -3,10 +3,14 @@
 payload has no transcript_path, (2) the on_stop docstring describes the stop chain, (3) plugin callback failures are logged to
 STATE/plugin-errors.jsonl and counted by `master.py plugins`.
 Usage: python3 test-kit-loop-handoff.py KIT_ROOT"""
+import atexit
 import json, os, shutil, subprocess, sys, tempfile
 
 SRC = sys.argv[1]
+if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
+	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kitloop-")
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 P = os.path.join(T, "proj")
 os.makedirs(os.path.join(P, ".claude"))
 os.makedirs(os.path.join(P, "docs", "agent-status"))

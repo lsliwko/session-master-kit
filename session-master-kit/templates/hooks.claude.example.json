@@ -1,4 +1,5 @@
 {
+  "statusLine": { "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/session-master-kit/statusline.py\"" },
   "hooks": {
     "PreToolUse": [
       { "matcher": "Edit|Write|MultiEdit|Bash",

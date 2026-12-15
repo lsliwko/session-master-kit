@@ -6,8 +6,8 @@
 - Advisory file claim leases (lock-files, unlock-files, file-locks, hook conflict block)
 - Safe Antigravity shell default decision (antigravity_shell_default: "ask")
 - Efficiency scorecard, estimated USD, and --by provider in report
-- Automatic git diff sizing (t-done --auto-size)
-- Live local dashboard (dashboard --json, --once, --html)
+- Automatic sizing from the write-hook log (t-done --auto-size)
+- Live local dashboard (dashboard --json)
 """
 import json
 import os
@@ -25,6 +25,43 @@ REPO_ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1
 KIT_SRC = os.path.join(REPO_ROOT, "session-master-kit")
 if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
 	sys.argv = [sys.argv[0]] + sys.argv[2:]
+
+
+def v2_call(port, method, path, body=None, timeout=30):
+	"""Send one request to /api/v2 + PATH of the dashboard on PORT; return (status, parsed JSON)."""
+	import urllib.error
+	import urllib.request
+	if os.name == "nt":
+		timeout = max(timeout, 20)	# a write starts several processes, which is slow on Windows
+	req = urllib.request.Request("http://127.0.0.1:%d/api/v2%s" % (port, path), method=method,
+	                             data=None if body is None else json.dumps(body).encode("utf-8"),
+	                             headers={"Content-Type": "application/json"} if body is not None else {})
+	try:
+		with urllib.request.urlopen(req, timeout=timeout) as resp:
+			return resp.status, json.loads(resp.read().decode("utf-8"))
+	except urllib.error.HTTPError as err:
+		return err.code, json.loads(err.read().decode("utf-8"))
+
+
+def v2_action(port, action, body):
+	"""Send the dashboard write ACTION (general-settings, t-add, t-start) with BODY to its /api/v2 resource; return (status, body) where a
+	success body is the action's data plus `ok` (general-settings: {"ok", "general_settings"}) and an error status is returned, not raised."""
+	timeout = 20 if os.name == "nt" else 5
+	if action == "general-settings":
+		status, res = v2_call(port, "PATCH", "/settings", body, timeout=timeout)
+		return status, {"ok": status == 200, "general_settings": res.get("data")}
+	if action == "t-add":
+		status, res = v2_call(port, "POST", "/tasks", body, timeout=timeout)
+	else:
+		status, res = v2_call(port, "POST", "/tasks/%s/start" % body["id"], {}, timeout=timeout)
+	return status, dict(res.get("data") or {}, ok=res.get("ok"))
+
+
+def v2_data(port, path, timeout=30):
+	"""The `data` of GET /api/v2 + PATH (200 expected)."""
+	status, body = v2_call(port, "GET", path, timeout=timeout)
+	assert status == 200, (path, status, body)
+	return body["data"]
 
 
 def fake_provider(directory, name, source):
@@ -89,7 +126,7 @@ class TestV1050Enhancements(unittest.TestCase):
 
 	def run_kit(self, script, *args, inp=None, env_extra=None):
 		"""Run the kit SCRIPT with ARGS (stdin INP, extra environment ENV_EXTRA) and return the completed process."""
-		env = dict(self.env)
+		env = dict(self.env, DISK_GUARD_MIN_FREE_GB="0")	# independent of the free disk space of the host
 		if env_extra:
 			env.update(env_extra)
 		return subprocess.run([sys.executable, "-I", os.path.join(self.kit, script), *args],
@@ -244,24 +281,9 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("coder", agents)
 		self.assertEqual(agents["coder"]["daily_tokens"], 12000)
 
-		html_file = os.path.join(self.tmp, "dash.html")
-		dash_html = self.run_kit("master.py", "dashboard", "--html", html_file)
-		self.assertEqual(dash_html.returncode, 0, dash_html.stderr)
-		self.assertTrue(os.path.isfile(html_file))
-		with open(html_file, encoding="utf-8") as f:
-			body = f.read()
-		self.assertIn("Session Master", body)
-		self.assertIn("gemini", body)
-		self.assertIn("Daily / Weekly Tokens by Task Group", body)
-		self.assertIn("Daily / Weekly Tokens by Agent", body)
-		self.assertIn("code", body)
-		self.assertIn("coder", body)
+		self.assertIn("gemini", snap["by_provider"])
 		self.assertIn("tasks_detail", snap)
 		self.assertIn("questions_detail", snap)
-		self.assertIn('id="smk-modal"', body)
-		self.assertIn("data-kind='task'", body)
-		self.assertIn("openTask(", body)
-		self.assertIn("openQuestion(", body)
 
 	def test_model_quality_parallel_appends(self):
 		"""Check: model quality parallel appends."""
@@ -273,8 +295,8 @@ class TestV1050Enhancements(unittest.TestCase):
 		with open(os.path.join(self.proj, "docs", "model-quality.jsonl"), encoding="utf-8") as records:
 			self.assertEqual(sorted(json.loads(line)["task_id"] for line in records), list("012345"))
 
-	def test_dashboard_details_state_persists_across_refreshes(self):
-		"""Check: dashboard details state persists across refreshes."""
+	def test_dashboard_snapshot_has_notes_and_recent_done(self):
+		"""The snapshot lists the completed task and the active improvement note with its recommendation."""
 		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
 		added = self.run_kit("master.py", "t-add", "--title", "Completed task", "A task to appear in Recently Completed")
 		self.assertEqual(added.returncode, 0, added.stderr)
@@ -283,20 +305,12 @@ class TestV1050Enhancements(unittest.TestCase):
 		# Seed an active note to verify the dashboard exposes its decision context.
 		with open(os.path.join(self.proj, "docs", "master-improvement-ledger.jsonl"), "w", encoding="utf-8") as notes:
 			notes.write(json.dumps({"event": "add", "note_id": "MI-0001", "title": "Quota status is stale", "details": "Use current account limits", "recommendation": "Read authenticated account state", "provider": "gpt", "provider_label": "OpenAI Codex", "priority": "high", "status": "open", "created_at": "2026-12-12T10:00:00Z"}) + "\n")
-		html_file = os.path.join(self.tmp, "details.html")
-		r = self.run_kit("master.py", "dashboard", "--html", html_file)
+		r = self.run_kit("master.py", "dashboard", "--json")
 		self.assertEqual(r.returncode, 0, r.stderr)
-		with open(html_file, encoding="utf-8") as f:
-			body = f.read()
-		self.assertIn("data-details-id='tasks-recent'", body)
-		self.assertIn('data-panel-id="improvements"', body)
-		self.assertIn("Quota status is stale", body)
-		self.assertIn("Read authenticated account state", body)
-		self.assertIn("const DETAILS_STATE_KEY = 'smk_details_v1'", body)
-		self.assertIn("details.addEventListener('toggle'", body)
-		self.assertIn("localStorage.setItem(DETAILS_STATE_KEY", body)
-		self.assertIn("localStorage.getItem(DETAILS_STATE_KEY", body)
-		self.assertIn("savedDetails[recentDetails.dataset.detailsId]", body)
+		snap = json.loads(r.stdout)
+		self.assertEqual([t["id"] for t in snap["recent_done_tasks"]], [1])
+		note = next(n for n in snap["improvement_notes_detail"] if n["note_id"] == "MI-0001")
+		self.assertEqual((note["title"], note["recommendation"]), ("Quota status is stale", "Read authenticated account state"))
 
 	def test_idle_pause_and_explicit_zero(self):
 		"""Check: idle pause and explicit zero."""
@@ -447,20 +461,9 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertEqual(untimed_ctx["start"], "")
 		self.assertIsNone(untimed_ctx["duration_s"])
 
-		dash_html = self.run_kit("master.py", "dashboard", "--once")
-		self.assertEqual(dash_html.returncode, 0, dash_html.stderr)
-		self.assertIn("data-kind='task'", dash_html.stdout)
-		self.assertIn("data-kind='question'", dash_html.stdout)
-		self.assertIn("imp-critical", dash_html.stdout)
-		self.assertIn("gdrive-agent", dash_html.stdout)
-		self.assertIn("gdrive-worker", dash_html.stdout)
-		self.assertIn("Started 2026-12-12T08:00 · Session span 1h · Active 15m", dash_html.stdout)
-		self.assertIn("Started 2026-12-12T09:15 · Session span 30m · Active 5m (est.)", dash_html.stdout)
-		self.assertIn("Started — · Session span —", dash_html.stdout)
-		self.assertIn("first-to-last recorded event and may include idle gaps", dash_html.stdout)
-		self.assertIn("Subagents (3)", dash_html.stdout)
-		self.assertIn("gemini-2.5-flash · effort high", dash_html.stdout)
-		self.assertNotIn("Running subagents only", dash_html.stdout)
+		self.assertEqual((snap["context"]["active_s"], snap["context"]["active_basis"]), (900, "turns"))
+		self.assertEqual((gdrive_ctx["active_s"], gdrive_ctx["active_basis"]), (300, "estimate"))
+		self.assertIsNone(untimed_ctx["active_s"])
 		with open(procs, "w", encoding="utf-8") as f:
 			json.dump([dict(worker, done=True)], f)
 		refresh = self.run_kit("master.py", "dashboard", "--json")
@@ -470,45 +473,10 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertGreater(sum(b["input"] + b["output"] for b in snap["hourly_tokens_24h"]), 0)
 		self.assertIn("gemini", snap["hourly_tokens_24h_by_provider"])
 		self.assertGreater(sum(b["input"] for b in snap["hourly_tokens_24h_by_provider"]["gemini"]), 0)
-		self.assertIn("Token Usage (Last 24h)", dash_html.stdout)
-		self.assertIn("aria-label='Upper token usage range'", dash_html.stdout)
-		self.assertIn("aria-label='Lower token usage range'", dash_html.stdout)
-		self.assertIn('"project_key"', dash_html.stdout)
-		self.assertIn("id='smk-chart-range-upper'", dash_html.stdout)
-		self.assertIn("id='smk-chart-range-lower'", dash_html.stdout)
-		self.assertIn("<option value='24h' selected>24 hours</option>", dash_html.stdout)
-		self.assertIn("<option value='weekly' selected>Weekly</option>", dash_html.stdout)
-		self.assertIn("data-chart-range='2weeks'", dash_html.stdout)
-		self.assertIn("data-chart-range='monthly'", dash_html.stdout)
-		self.assertLess(dash_html.stdout.index('data-panel-id="chart-24h"'), dash_html.stdout.index('data-panel-id="chart-history"'))
-		self.assertLess(dash_html.stdout.index('data-panel-id="chart-history"'), dash_html.stdout.index('data-panel-id="task-groups"'))
-		self.assertIn('rel="icon"', dash_html.stdout)
-		self.assertIn("smk-chart-fresh", dash_html.stdout)
-		self.assertIn("smk-chart-provider", dash_html.stdout)
-		self.assertIn("Claude Code", dash_html.stdout)
-		self.assertIn("Gemini", dash_html.stdout)
-		self.assertIn("GPT", dash_html.stdout)
-		self.assertIn("smk_panel_order", dash_html.stdout)
-		self.assertIn("smk_hidden_panels", dash_html.stdout)
-		self.assertIn("smk-panels-btn", dash_html.stdout)
-		self.assertIn("smk-refresh-select", dash_html.stdout)
-		self.assertIn("smk_refresh_sec", dash_html.stdout)
-		self.assertIn("/api/q-answer", dash_html.stdout)
-		self.assertIn("smk-q-answer-input", dash_html.stdout)
-		self.assertIn("panel-close", dash_html.stdout)
-		self.assertIn("panel-settings-btn", dash_html.stdout)
-		self.assertIn("smk_panel_settings", dash_html.stdout)
-		self.assertIn("PANEL_SCHEMAS", dash_html.stdout)
-		self.assertIn("recentLimit", dash_html.stdout)
-		self.assertIn("Last N completed tasks", dash_html.stdout)
-		self.assertIn("applyAllPanelSettings", dash_html.stdout)
-		self.assertIn('class="card-body"', dash_html.stdout)
-		self.assertIn("maxHeight", dash_html.stdout)
-		self.assertIn('data-panel-id="chart-24h" draggable="true"', dash_html.stdout)
-		self.assertNotIn("closest(':scope", dash_html.stdout)
+		self.assertTrue({"claude", "gemini", "gpt"} <= set(snap["token_usage_30d_by_provider"]))	# the chart series of every provider with a CHART_LABEL
 
 	def test_dashboard_answer_question_endpoint(self):
-		"""Check: dashboard answer question endpoint."""
+		"""POST /api/v2/questions/1/answer answers the question: the panel is empty and the answer is in the questions file."""
 		import socket, urllib.request
 		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
 		self.assertEqual(self.run_kit("master.py", "claim", "master-q").returncode, 0)
@@ -522,26 +490,16 @@ class TestV1050Enhancements(unittest.TestCase):
 			cwd=self.proj, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
 		)
 		try:
-			url = f"http://127.0.0.1:{port}/api/q-answer"
 			for _ in range(30):
 				try:
 					urllib.request.urlopen(f"http://127.0.0.1:{port}/api/server-id", timeout=1).read()
 					break
 				except Exception:
 					time.sleep(0.1)
-			req = urllib.request.Request(
-				url,
-				data=json.dumps({"id": 1, "answer": "(a) 10m"}).encode("utf-8"),
-				headers={"Content-Type": "application/json"},
-				method="POST",
-			)
-			with urllib.request.urlopen(req, timeout=20 if os.name == "nt" else 5) as resp:
-				body = json.loads(resp.read().decode("utf-8"))
-				self.assertEqual(resp.status, 200)
-				self.assertTrue(body["ok"])
-			with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=3) as resp:
-				snap = json.loads(resp.read().decode("utf-8"))
-				self.assertEqual(len(snap["open_questions"]), 0)
+			status, body = v2_call(port, "POST", "/questions/1/answer", {"answer": "(a) 10m"}, timeout=20 if os.name == "nt" else 5)
+			self.assertEqual(status, 200)
+			self.assertTrue(body["ok"])
+			self.assertEqual(len(v2_data(port, "/panels/questions")["open"]), 0)
 			with open(os.path.join(self.proj, "docs", "open-questions.md"), encoding="utf-8") as qf:
 				qmd = qf.read()
 				self.assertIn("(a) 10m", qmd)
@@ -549,7 +507,7 @@ class TestV1050Enhancements(unittest.TestCase):
 			stop_dashboard(srv)
 
 	def test_dashboard_add_task_endpoint_and_master_inbox(self):
-		"""Check: dashboard add task endpoint and master inbox."""
+		"""POST /api/v2/tasks creates a task and routes it to the master inbox; closing, settings and the policy hook follow."""
 		import socket, urllib.request, urllib.error
 		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
 		self.assertEqual(self.run_kit("master.py", "claim", "master-t").returncode, 0)
@@ -562,7 +520,6 @@ class TestV1050Enhancements(unittest.TestCase):
 			cwd=self.proj, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
 		)
 		try:
-			url = f"http://127.0.0.1:{port}/api/t-add"
 			for _ in range(30):
 				try:
 					urllib.request.urlopen(f"http://127.0.0.1:{port}/api/server-id", timeout=1).read()
@@ -570,51 +527,25 @@ class TestV1050Enhancements(unittest.TestCase):
 				except Exception:
 					time.sleep(0.1)
 
-			# Empty title must fail with HTTP 400
-			bad_req = urllib.request.Request(
-				url,
-				data=json.dumps({"title": "   "}).encode("utf-8"),
-				headers={"Content-Type": "application/json"},
-				method="POST",
-			)
-			with self.assertRaises(urllib.error.HTTPError) as ctx_err:
-				urllib.request.urlopen(bad_req, timeout=5)
-			self.assertEqual(ctx_err.exception.code, 400)
+			# Empty title must be refused (422)
+			self.assertEqual(v2_call(port, "POST", "/tasks", {"title": "   "}, timeout=5)[0], 422)
 
 			# Valid task submission creates T1 and routes to master inbox
-			req = urllib.request.Request(
-				url,
-				data=json.dumps({
-					"title": "Add Redis cache",
-					"description": "Cache search results with 5m TTL; decide key schema",
-					"importance": "high",
-					"category": "code",
-				}).encode("utf-8"),
-				headers={"Content-Type": "application/json"},
-				method="POST",
-			)
-			with urllib.request.urlopen(req, timeout=20 if os.name == "nt" else 5) as resp:
-				body = json.loads(resp.read().decode("utf-8"))
-				self.assertEqual(resp.status, 200)
-				self.assertTrue(body["ok"])
-				self.assertEqual(body["task_id"], 1)
-				self.assertEqual(body["inbox_post"], 1)
-				self.assertEqual(body["master"], "master-t")
+			status, body = v2_call(port, "POST", "/tasks", {
+				"title": "Add Redis cache",
+				"description": "Cache search results with 5m TTL; decide key schema",
+				"importance": "high",
+				"category": "code",
+			}, timeout=20 if os.name == "nt" else 5)
+			self.assertEqual(status, 201)
+			self.assertTrue(body["ok"])
+			self.assertEqual(body["data"]["task_id"], 1)
+			self.assertEqual(body["data"]["inbox_post"], 1)
+			self.assertEqual(body["data"]["master"], "master-t")
 
-			# Snapshot reflects open task + unread inbox count, HTML includes Add Task button
-			with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=3) as resp:
-				snap = json.loads(resp.read().decode("utf-8"))
-				self.assertEqual(len(snap["open_tasks"]), 1)
-				self.assertEqual(snap["master"]["inbox_unread"], 1)
-			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=15 if os.name == "nt" else 3) as resp:
-				html_page = resp.read().decode("utf-8")
-				self.assertIn("smk-add-task-btn", html_page)
-				self.assertIn("/api/t-add", html_page)
-				self.assertIn("/api/t-close", html_page)
-				self.assertIn("/api/q-close", html_page)
-				self.assertIn("data-close-kind='task'", html_page)
-				self.assertIn("-webkit-line-clamp:3", html_page)
-				self.assertIn("Inbox: <b>1</b> unread", html_page)
+			# The panels reflect the open task and the unread inbox count
+			self.assertEqual(len(v2_data(port, "/panels/tasks", timeout=15 if os.name == "nt" else 3)["open"]), 1)
+			self.assertEqual(v2_data(port, "/panels/context")["master"]["inbox_unread"], 1)
 
 			# Master inbox contains the submitted task for triage & decision
 			r_inbox = self.run_kit("master.py", "inbox")
@@ -641,69 +572,38 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertEqual(r_hook2.returncode, 0, r_hook2.stderr)
 			self.assertNotIn("MASTER INBOX:", r_hook2.stdout)
 
-			# Add a question, verify Close button on it, then close both task and question via POST endpoints
+			# Add a question, then close both task and question via the POST endpoints
 			self.assertEqual(self.run_kit("master.py", "q-add", "--title", "Use TLS?", "--default", "Yes", "Enable TLS?").returncode, 0)
-			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=15 if os.name == "nt" else 3) as resp:
-				self.assertIn("data-close-kind='question'", resp.read().decode("utf-8"))
+			time.sleep(2.2)	# the API reuses one snapshot for 2 s; the question was added through the CLI
+			self.assertEqual([q["id"] for q in v2_data(port, "/panels/questions")["open"]], [1])
 
-			close_t_req = urllib.request.Request(
-				f"http://127.0.0.1:{port}/api/t-close",
-				data=json.dumps({"id": 1, "outcome": "cancelled", "result": "No longer needed"}).encode("utf-8"),
-				headers={"Content-Type": "application/json"},
-				method="POST",
-			)
-			with urllib.request.urlopen(close_t_req, timeout=5) as resp:
-				cbody = json.loads(resp.read().decode("utf-8"))
-				self.assertEqual(resp.status, 200)
-				self.assertTrue(cbody["ok"])
+			status, cbody = v2_call(port, "POST", "/tasks/1/close", {"outcome": "cancelled", "result": "No longer needed"})
+			self.assertEqual(status, 200)
+			self.assertTrue(cbody["ok"])
 
-			close_q_req = urllib.request.Request(
-				f"http://127.0.0.1:{port}/api/q-close",
-				data=json.dumps({"id": 1, "reason": "Dismissed by user"}).encode("utf-8"),
-				headers={"Content-Type": "application/json"},
-				method="POST",
-			)
-			with urllib.request.urlopen(close_q_req, timeout=5) as resp:
-				qbody = json.loads(resp.read().decode("utf-8"))
-				self.assertEqual(resp.status, 200)
-				self.assertTrue(qbody["ok"])
+			status, qbody = v2_call(port, "POST", "/questions/1/close", {"reason": "Dismissed by user"}, timeout=5)
+			self.assertEqual(status, 200)
+			self.assertTrue(qbody["ok"])
 
-			with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=3) as resp:
-				snap2 = json.loads(resp.read().decode("utf-8"))
-				self.assertEqual(len(snap2["open_tasks"]), 0)
-				self.assertEqual(len(snap2["open_questions"]), 0)
-				self.assertEqual(len(snap2["recent_done_tasks"]), 1)
+			self.assertEqual(len(v2_data(port, "/panels/tasks", timeout=3)["open"]), 0)
+			self.assertEqual(len(v2_data(port, "/panels/questions")["open"]), 0)
+			self.assertEqual(len(v2_data(port, "/panels/tasks")["recent_done"]), 1)
 
 			# General Settings: default = master provider only; selecting >1 provider enables cross-provider models
-			gs0 = snap2["general_settings"]
+			gs0 = v2_data(port, "/panels/providers")["settings"]
 			self.assertTrue(gs0["follow_master_only"])
 			self.assertFalse(gs0["cross_provider_allowed"])
 			self.assertEqual(gs0["enabled_providers"], [gs0["master_provider"]])
 
 			# Reject empty provider selection
-			bad_gs = urllib.request.Request(
-				f"http://127.0.0.1:{port}/api/general-settings",
-				data=json.dumps({"enabled_providers": [], "follow_master_only": False}).encode("utf-8"),
-				headers={"Content-Type": "application/json"},
-				method="POST",
-			)
-			with self.assertRaises(urllib.error.HTTPError) as gs_err:
-				urllib.request.urlopen(bad_gs, timeout=5)
-			self.assertEqual(gs_err.exception.code, 400)
+			self.assertEqual(v2_call(port, "PATCH", "/settings", {"enabled_providers": [], "follow_master_only": False}, timeout=5)[0], 422)
 
 			# Enable two providers -> cross_provider_allowed=True & main-context-hook surfaces policy
-			multi_gs = urllib.request.Request(
-				f"http://127.0.0.1:{port}/api/general-settings",
-				data=json.dumps({"enabled_providers": ["claude", "gemini"], "follow_master_only": False}).encode("utf-8"),
-				headers={"Content-Type": "application/json"},
-				method="POST",
-			)
-			with urllib.request.urlopen(multi_gs, timeout=5) as resp:
-				gs_res = json.loads(resp.read().decode("utf-8"))
-				self.assertEqual(resp.status, 200)
-				self.assertTrue(gs_res["ok"])
-				self.assertTrue(gs_res["general_settings"]["cross_provider_allowed"])
-				self.assertEqual(gs_res["general_settings"]["enabled_providers"], ["claude", "gemini"])
+			status, gs_res = v2_call(port, "PATCH", "/settings", {"enabled_providers": ["claude", "gemini"], "follow_master_only": False}, timeout=5)
+			self.assertEqual(status, 200)
+			self.assertTrue(gs_res["ok"])
+			self.assertTrue(gs_res["data"]["cross_provider_allowed"])
+			self.assertEqual(gs_res["data"]["enabled_providers"], ["claude", "gemini"])
 
 			r_hook_pol = subprocess.run(
 				[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
@@ -715,16 +615,9 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertIn("gemini", r_hook_pol.stdout)
 
 			# Reset back to default (master provider only)
-			reset_gs = urllib.request.Request(
-				f"http://127.0.0.1:{port}/api/general-settings",
-				data=json.dumps({"follow_master_only": True}).encode("utf-8"),
-				headers={"Content-Type": "application/json"},
-				method="POST",
-			)
-			with urllib.request.urlopen(reset_gs, timeout=5) as resp:
-				gs_rst = json.loads(resp.read().decode("utf-8"))
-				self.assertTrue(gs_rst["general_settings"]["follow_master_only"])
-				self.assertFalse(gs_rst["general_settings"]["cross_provider_allowed"])
+			status, gs_rst = v2_call(port, "PATCH", "/settings", {"follow_master_only": True}, timeout=5)
+			self.assertTrue(gs_rst["data"]["follow_master_only"])
+			self.assertFalse(gs_rst["data"]["cross_provider_allowed"])
 			r_hook_rst = subprocess.run(
 				[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
 				input=hook_in, cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=10,
@@ -735,19 +628,12 @@ class TestV1050Enhancements(unittest.TestCase):
 
 	def test_t_done_auto_size(self):
 		"""Check: t done auto size."""
-		subprocess.run(["git", "-C", self.proj, "init", "-q"], check=True)
-		subprocess.run(["git", "-C", self.proj, "config", "user.email", "t@example.com"], check=True)
-		subprocess.run(["git", "-C", self.proj, "config", "user.name", "Test"], check=True)
-		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
-		p = os.path.join(self.proj, "demo.txt")
-		with open(p, "w", encoding="utf-8") as f:
-			f.write("line1\nline2\n")
-		subprocess.run(["git", "-C", self.proj, "add", "demo.txt"], check=True)
-		subprocess.run(["git", "-C", self.proj, "commit", "-q", "-m", "init"], check=True)
-		with open(p, "w", encoding="utf-8") as f:
-			f.write("line1\nline2-mod\nline3\n")
-
+		demo = os.path.join(self.proj, "demo.txt")
 		self.assertEqual(self.run_kit("master.py", "t-add", "--title", "Demo", "change demo").returncode, 0)
+		for tool_input in ({"file_path": demo, "old_string": "line2\n", "new_string": "line2-mod\nline3\n"},
+		                   {"file_path": demo, "old_string": "line1\n", "new_string": ""}):
+			r_hook = self.run_kit("master.py", "hook", inp=json.dumps({"tool_name": "Edit", "tool_input": tool_input}))
+			self.assertEqual(r_hook.returncode, 0, r_hook.stderr)
 		r_done = self.run_kit("master.py", "t-done", "1", "updated demo", "--auto-size")
 		self.assertEqual(r_done.returncode, 0, r_done.stderr)
 		ledger_p = os.path.join(self.proj, "docs", "ledger.jsonl")
@@ -757,7 +643,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertEqual(len(size_evs), 1)
 		self.assertEqual(size_evs[0]["files"], 1)
 		self.assertEqual(size_evs[0]["plus"], 2)
-		self.assertEqual(size_evs[0]["minus"], 1)
+		self.assertEqual(size_evs[0]["minus"], 2)
 
 	def test_antigravity_subagent_discovery_escaped_json(self):
 		"""Check: antigravity subagent discovery escaped json."""
@@ -1090,43 +976,30 @@ class TestV1050Enhancements(unittest.TestCase):
 				except Exception:
 					time.sleep(0.1)
 
-			def post_json(path, payload):
-				"""POST PAYLOAD as JSON to PATH on the local test server and return (status, decoded body)."""
-				req = urllib.request.Request(
-					f"http://127.0.0.1:{port}{path}",
-					data=json.dumps(payload).encode("utf-8"),
-					headers={"Content-Type": "application/json"},
-					method="POST",
-				)
-				with urllib.request.urlopen(req, timeout=20 if os.name == "nt" else 5) as resp:
-					return resp.status, json.loads(resp.read().decode("utf-8"))
-
 			# Prioritize ladder: low -> medium -> high -> critical -> already_max
 			for expected_prev, expected_next in (("low", "medium"), ("medium", "high"), ("high", "critical")):
-				code, body = post_json("/api/t-prioritize", {"id": 1})
+				code, body = v2_call(port, "POST", "/tasks/1/prioritize", {}, timeout=20 if os.name == "nt" else 5)
 				self.assertEqual(code, 200)
 				self.assertTrue(body["ok"])
-				self.assertEqual(body["prev_importance"], expected_prev)
-				self.assertEqual(body["importance"], expected_next)
-				self.assertFalse(body["already_max"])
-			code, body = post_json("/api/t-prioritize", {"id": 1})
+				self.assertEqual(body["data"]["prev_importance"], expected_prev)
+				self.assertEqual(body["data"]["importance"], expected_next)
+				self.assertFalse(body["data"]["already_max"])
+			code, body = v2_call(port, "POST", "/tasks/1/prioritize", {}, timeout=20 if os.name == "nt" else 5)
 			self.assertEqual(code, 200)
-			self.assertTrue(body["already_max"])
-			self.assertEqual(body["importance"], "critical")
+			self.assertTrue(body["data"]["already_max"])
+			self.assertEqual(body["data"]["importance"], "critical")
 
 			# Start task: marks in_progress and posts urgent trigger to master inbox
-			code, body = post_json("/api/t-start", {"id": 1})
+			code, body = v2_call(port, "POST", "/tasks/1/start", {}, timeout=20 if os.name == "nt" else 5)
 			self.assertEqual(code, 200)
 			self.assertTrue(body["ok"])
-			self.assertEqual(body["state"], "in_progress")
-			self.assertIsNotNone(body["inbox_post"])
+			self.assertEqual(body["data"]["state"], "in_progress")
+			self.assertIsNotNone(body["data"]["inbox_post"])
 
-			with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=3) as resp:
-				snap = json.loads(resp.read().decode("utf-8"))
-				t1 = snap["tasks_detail"][0]
-				self.assertEqual(t1["importance"], "critical")
-				self.assertEqual(t1["state"], "in_progress")
-				self.assertIn("doing: started from dashboard", t1["ledger_status"])
+			t1 = v2_data(port, "/panels/tasks", timeout=3)["open"][0]
+			self.assertEqual(t1["importance"], "critical")
+			self.assertEqual(t1["state"], "in_progress")
+			self.assertIn("doing: started from dashboard", t1["ledger_status"])
 
 			r_inbox = self.run_kit("master.py", "inbox")
 			self.assertIn("START TASK T1 NOW", r_inbox.stdout)
@@ -1184,6 +1057,10 @@ class TestV1050Enhancements(unittest.TestCase):
 			}) + "\n")
 		env_c = dict(self.env)
 		env_c["CODEX_HOME"] = codex_home
+		no_codex = os.path.join(self.tmp, "failing-codex-bin")	# found before an installed codex: the test never starts the real one
+		os.makedirs(no_codex, exist_ok=True)
+		fake_provider(no_codex, "codex", "import sys\nsys.exit(1)\n")
+		env_c["PATH"] = no_codex + os.pathsep + env_c.get("PATH", "")
 		r_gpt = subprocess.run(
 			[sys.executable, "-I", os.path.join(self.kit, "provider_quota.py"), "check", "gpt", "--json"],
 			cwd=self.proj, env=env_c, capture_output=True, text=True, timeout=10,
@@ -1254,7 +1131,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("QUOTA LOW WARNING", r_hook.stdout)
 		self.assertIn("gemini (12% daily left)", r_hook.stdout)
 
-		# 5. Dashboard POST /api/provider-quota & thresholds persistence
+		# 5. Dashboard /api/v2 provider quota & thresholds persistence
 		sock = socket.socket()
 		sock.bind(("127.0.0.1", 0))
 		port = sock.getsockname()[1]
@@ -1271,37 +1148,19 @@ class TestV1050Enhancements(unittest.TestCase):
 				except Exception:
 					time.sleep(0.1)
 
-			def post_json(path, payload):
-				"""POST PAYLOAD as JSON to PATH on the local test server and return (status, decoded body)."""
-				req = urllib.request.Request(
-					f"http://127.0.0.1:{port}{path}",
-					data=json.dumps(payload).encode("utf-8"),
-					headers={"Content-Type": "application/json"},
-					method="POST",
-				)
-				with urllib.request.urlopen(req, timeout=20 if os.name == "nt" else 5) as resp:
-					return resp.status, json.loads(resp.read().decode("utf-8"))
+			claude_row = next(r for r in v2_data(port, "/panels/providers", timeout=15 if os.name == "nt" else 3)["providers"] if r["id"] == "claude")
+			self.assertIn("99% used", claude_row["quota_view"]["label"])
 
-			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=15 if os.name == "nt" else 3) as resp:
-				html_page = resp.read().decode("utf-8")
-				self.assertIn("Session Master Kit", html_page)
-				self.assertIn('data-panel-id="general-settings"', html_page)
-				self.assertIn("Providers Settings", html_page)
-				self.assertNotIn('data-panel-id="used-quotas"', html_page)
-				self.assertNotIn('data-panel-id="providers"', html_page)
-				self.assertIn("gs-by-prov-table", html_page)
-				self.assertIn("99% used", html_page)
-
-			code, body = post_json("/api/general-settings", {
+			code, body = v2_call(port, "PATCH", "/settings", {
 				"quota_thresholds": {"warn_below_pct": 25, "block_below_pct": 10, "skip_exhausted": True},
-			})
+			}, timeout=20 if os.name == "nt" else 5)
 			self.assertEqual(code, 200)
-			self.assertEqual(body["general_settings"]["quota_thresholds"]["warn_below_pct"], 25.0)
-			self.assertEqual(body["general_settings"]["quota_thresholds"]["block_below_pct"], 10.0)
+			self.assertEqual(body["data"]["quota_thresholds"]["warn_below_pct"], 25.0)
+			self.assertEqual(body["data"]["quota_thresholds"]["block_below_pct"], 10.0)
 
-			code, body = post_json("/api/provider-quota", {"provider": "claude", "clear": True})
+			code, body = v2_call(port, "DELETE", "/providers/claude/quota", {})
 			self.assertEqual(code, 200)
-			claude_cat = [c for c in body["general_settings"]["providers_catalog"] if c["id"] == "claude"][0]
+			claude_cat = [c for c in v2_data(port, "/panels/providers")["providers"] if c["id"] == "claude"][0]
 			self.assertFalse(claude_cat["quota"]["has_override"])
 		finally:
 			stop_dashboard(srv)
@@ -1404,9 +1263,7 @@ class TestV1050Enhancements(unittest.TestCase):
 					if time.monotonic() >= deadline:
 						raise
 					time.sleep(0.1)
-			with urllib.request.urlopen(base + "/api/snapshot", timeout=30) as resp:
-				snap = json.load(resp)
-			sq = snap.get("sqlite") or {}
+			sq = v2_data(port, "/panels/sqlite", timeout=30)
 			self.assertGreaterEqual(sq.get("db_count", 0), 1)
 			self.assertGreater(sq.get("total_bytes", 0), 0)
 			self.assertGreaterEqual(sq.get("total_rows", 0), 3)
@@ -1429,18 +1286,8 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertGreaterEqual(docs_db["query_count"], 1)
 			self.assertIsNotNone(docs_db["probe_ms"])
 
-			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=30) as resp:
-				html_page = resp.read().decode("utf-8")
-				self.assertIn('data-panel-id="sqlite"', html_page)
-				self.assertIn("rag/docs.sqlite", html_page)
-				self.assertIn("openSqliteDb", html_page)
-				self.assertIn("RAG read yield", html_page)
-				self.assertIn("Index reuse and freshness", html_page)
-				self.assertIn("P95 command", html_page)
-				self.assertIn("Docs RAG", html_page)
-				self.assertIn("Code RAG", html_page)
-				self.assertIn("50.0%", html_page)
-				self.assertIn("not SQLite's internal page-cache hit rate", html_page)
+			self.assertIn("rag/docs.sqlite", [d["name"] for d in sq["dbs"]])
+			self.assertEqual(rag_reads["doc-search"]["yield_pct"], 50.0)
 		finally:
 			stop_dashboard(srv)
 
@@ -1564,18 +1411,15 @@ class TestV1050Enhancements(unittest.TestCase):
 			cwd=self.proj, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
 		)
 		try:
-			snap = None
+			gs0 = None
 			for _ in range(40):
 				try:
-					with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=2) as resp:
-						if resp.status == 200:
-							snap = json.loads(resp.read().decode("utf-8"))
-							break
+					gs0 = v2_data(port, "/panels/providers", timeout=2)["settings"]
+					break
 				except Exception:
 					time.sleep(0.1)
-			self.assertIsNotNone(snap, "dashboard server did not start")
+			self.assertIsNotNone(gs0, "dashboard server did not start")
 
-			gs0 = snap["general_settings"]
 			self.assertNotIn("activities_catalog", gs0)
 			self.assertEqual(gs0["provider_rules"], {})
 			self.assertEqual({pid: gs0["default_provider_rules"][pid]["complexity"] for pid in ("ollama", "gpt", "claude")}, {"ollama": "very_low", "gpt": "high", "claude": "very_high"})
@@ -1583,15 +1427,11 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertEqual(gs0["delegation_instructions"], "")
 
 			def _post_gs(body):
-				"""POST BODY as JSON to the general-settings endpoint of the local test server."""
-				req = urllib.request.Request(
-					f"http://127.0.0.1:{port}/api/general-settings",
-					data=json.dumps(body).encode("utf-8"),
-					headers={"Content-Type": "application/json"},
-					method="POST",
-				)
-				with urllib.request.urlopen(req, timeout=20 if os.name == "nt" else 5) as resp:
-					return resp.status, json.loads(resp.read().decode("utf-8"))
+				"""PATCH BODY to /api/v2/settings of the local test server; return (status, {"general_settings": the saved settings})."""
+				status, res = v2_call(port, "PATCH", "/settings", body, timeout=20 if os.name == "nt" else 5)
+				if status != 200:
+					raise urllib.error.HTTPError("/api/v2/settings", status, json.dumps(res), None, None)
+				return status, {"ok": True, "general_settings": res["data"]}
 
 			# Older clients may still submit activity lists. They do not constrain providers.
 			st, res = _post_gs({
@@ -1619,19 +1459,12 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertNotIn("activities_catalog", gs1)
 			self.assertEqual(gs1["delegation_instructions"], "Prefer light models for quick lookups.")
 
-			# Render the Rules and Model Tiers buttons without the legacy Tasks selector.
-			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
-				page = resp.read().decode("utf-8")
-			self.assertIn("data-gs-rules-button='gpt'", page)
-			self.assertIn("data-gs-tiers-prov='gpt'", page)
-			self.assertNotIn("data-gs-tasks-prov", page)
-			self.assertNotIn("smk-pr-acts", page)
-			self.assertNotIn("Add custom activity", page)
-			self.assertIn("Use for backend coding and unit tests.", page)
-			self.assertIn("gs-cplx-chip", page)
-			self.assertIn("Complexity: Very Low", page)
-			self.assertIn('id="smk-pt-complexity"', page)
-			self.assertIn("Prefer light models for quick lookups.", page)
+			# The providers panel carries the rule text and complexity of the row (and no legacy activities).
+			panel = v2_data(port, "/panels/providers", timeout=5)
+			gpt_row = next(r for r in panel["providers"] if r["id"] == "gpt")
+			self.assertEqual((gpt_row["instructions"], gpt_row["complexity"]), ("Use for backend coding and unit tests.", "very_low"))
+			self.assertNotIn("activities", gpt_row)
+			self.assertEqual(panel["settings"]["delegation_instructions"], "Prefer light models for quick lookups.")
 
 			# Partial update for gemini preserves gpt rules untouched
 			st2, res2 = _post_gs({
@@ -1664,24 +1497,9 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertNotIn("gemini", res3["general_settings"]["provider_rules"])
 			self.assertIn("gpt", res3["general_settings"]["provider_rules"])
 
-			# Invalid provider in provider_rules -> 400
-			bad_req = urllib.request.Request(
-				f"http://127.0.0.1:{port}/api/general-settings",
-				data=json.dumps({"provider_rules": {"unknown_prov": {"activities": ["editing"]}}}).encode("utf-8"),
-				headers={"Content-Type": "application/json"},
-				method="POST",
-			)
-			with self.assertRaises(urllib.error.HTTPError) as herr:
-				urllib.request.urlopen(bad_req, timeout=5)
-			self.assertEqual(herr.exception.code, 400)
-			bad_complexity_req = urllib.request.Request(
-				f"http://127.0.0.1:{port}/api/general-settings",
-				data=json.dumps({"provider_rules": {"gpt": {"complexity": "extreme"}}}).encode("utf-8"),
-				headers={"Content-Type": "application/json"}, method="POST",
-			)
-			with self.assertRaises(urllib.error.HTTPError) as herr:
-				urllib.request.urlopen(bad_complexity_req, timeout=5)
-			self.assertEqual(herr.exception.code, 400)
+			# Invalid provider in provider_rules -> 422
+			self.assertEqual(v2_call(port, "PATCH", "/settings", {"provider_rules": {"unknown_prov": {"activities": ["editing"]}}}, timeout=5)[0], 422)
+			self.assertEqual(v2_call(port, "PATCH", "/settings", {"provider_rules": {"gpt": {"complexity": "extreme"}}}, timeout=5)[0], 422)
 
 			# Reset to master-only + clear delegation instructions -> no PROVIDER POLICY / ROUTING / DELEGATION INSTRUCTIONS
 			st4, _ = _post_gs({"follow_master_only": True, "delegation_instructions": ""})
@@ -1763,19 +1581,20 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertEqual(t2["tokens_fresh"], 100000)
 		self.assertGreater(t2["tokens_est_usd"], 0.0)
 
-		# Rendered HTML includes model pill & token chips
-		html_out = os.path.join(self.tmp, "dash-tasks.html")
-		r_html = subprocess.run(
-			[sys.executable, "-I", os.path.join(self.kit, "dashboard.py"), "--once", "--html", html_out],
-			cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=15,
-		)
-		self.assertEqual(r_html.returncode, 0, r_html.stderr + r_html.stdout)
-		with open(html_out, encoding="utf-8") as hf:
-			page = hf.read()
-		self.assertIn("pill-model", page)
-		self.assertIn("gemini-4-neon-high", page)
-		self.assertIn("120k tok", page)
-		self.assertIn("~512k tok", page)
+		# The API view of each task carries the model chip and the token chip
+		import importlib.util
+		import types
+		views = {}
+		for name in ("dashboard_render", "dashboard_api_v2"):
+			spec = importlib.util.spec_from_file_location("t1050_" + name, os.path.join(self.kit, name + ".py"))
+			views[name] = importlib.util.module_from_spec(spec)
+			spec.loader.exec_module(views[name])
+		views["dashboard_api_v2"].D = types.SimpleNamespace(_view=views["dashboard_render"])
+		view1, view2 = (views["dashboard_api_v2"]._task_view(t) for t in (t1, t2))
+		self.assertEqual([m["label"] for m in view2["models"]], ["gemini-4-neon-high (master)"])
+		self.assertTrue(view1["models"][0]["label"].startswith("gpt-5"))
+		self.assertTrue(view1["tokens"]["label"].startswith("120k tok"))
+		self.assertTrue(view2["tokens"]["label"].startswith("~512k tok"))
 
 	def test_new_task_provider_model_override_and_default_provider_rules(self):
 		"""New Task dialog/API accepts optional provider/model override; General Settings applies sensible default provider rules."""
@@ -1802,19 +1621,12 @@ class TestV1050Enhancements(unittest.TestCase):
 				except Exception:
 					time.sleep(0.1)
 
-			def _post(path, body):
-				"""POST BODY as JSON to PATH on the local test server and return (status, decoded body)."""
-				req = urllib.request.Request(
-					f"http://127.0.0.1:{port}{path}",
-					data=json.dumps(body).encode("utf-8"),
-					headers={"Content-Type": "application/json"},
-					method="POST",
-				)
-				with urllib.request.urlopen(req, timeout=20 if os.name == "nt" else 5) as resp:
-					return resp.status, json.loads(resp.read().decode("utf-8"))
+			def _post(action, body):
+				"""Send the write action ACTION (general-settings, t-add, t-start) with BODY to /api/v2; return (status, decoded body)."""
+				return v2_action(port, action, body)
 
 			# 1. Sensible default rules via apply_default_rules
-			st, gs_res = _post("/api/general-settings", {
+			st, gs_res = _post("general-settings", {
 				"enabled_providers": ["claude", "gpt", "ollama"],
 				"follow_master_only": False,
 				"apply_default_rules": True,
@@ -1831,11 +1643,11 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertEqual(rules["ollama"]["complexity"], "very_low")
 
 			# Custom rule preserved when apply_default_rules is passed as a list for another provider
-			st_c, _ = _post("/api/general-settings", {
+			st_c, _ = _post("general-settings", {
 				"provider_rules": {"gpt": {"activities": ["compile/test runs"], "instructions": "Custom GPT rule"}},
 			})
 			self.assertEqual(st_c, 200)
-			st_l, gs_l = _post("/api/general-settings", {
+			st_l, gs_l = _post("general-settings", {
 				"enabled_providers": ["claude", "gpt", "ollama", "gemini"],
 				"follow_master_only": False,
 				"apply_default_rules": ["gpt", "gemini"],
@@ -1845,44 +1657,27 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertIn("gemini", gs_l["general_settings"]["provider_rules"])
 
 			# 2. Submit task with explicit provider & model override
-			st_t, t_res = _post("/api/t-add", {
+			st_t, t_res = _post("t-add", {
 				"title": "Write Kafka retry test",
 				"description": "Cover DLQ behavior",
 				"importance": "high",
 				"provider": "gpt",
 				"model": "gpt-5",
 			})
-			self.assertEqual(st_t, 200)
+			self.assertEqual(st_t, 201)
 			self.assertEqual(t_res["provider_override"], "gpt")
 			self.assertEqual(t_res["model_override"], "gpt-5")
 
-			# Invalid provider rejected with 400
-			bad_req = urllib.request.Request(
-				f"http://127.0.0.1:{port}/api/t-add",
-				data=json.dumps({"title": "Bad prov", "provider": "nonexistent"}).encode("utf-8"),
-				headers={"Content-Type": "application/json"},
-				method="POST",
-			)
-			with self.assertRaises(urllib.error.HTTPError) as herr:
-				urllib.request.urlopen(bad_req, timeout=5)
-			self.assertEqual(herr.exception.code, 400)
+			# Invalid provider rejected with 422
+			self.assertEqual(_post("t-add", {"title": "Bad prov", "provider": "nonexistent"})[0], 422)
 
-			# Snapshot & HTML expose override pill and New Task dropdown controls
-			with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=5) as resp:
-				snap = json.loads(resp.read().decode("utf-8"))
-			t1 = [t for t in snap["tasks_detail"] if t["id"] == 1][0]
+			# The tasks panel exposes the override
+			t1 = [t for t in v2_data(port, "/panels/tasks", timeout=5)["open"] if t["id"] == 1][0]
 			self.assertEqual(t1["override_provider"], "gpt")
 			self.assertEqual(t1["override_model"], "gpt-5")
 
-			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
-				page = resp.read().decode("utf-8")
-			self.assertIn("Override: gpt / gpt-5", page)
-			self.assertIn("smk-t-prov", page)
-			self.assertIn("smk-t-model", page)
-			self.assertIn("smk-gs-defaults", page)
-
 			# Starting the task includes override in master inbox message
-			st_s, _ = _post("/api/t-start", {"id": 1})
+			st_s, _ = _post("t-start", {"id": 1})
 			self.assertEqual(st_s, 200)
 			inbox_r = self.run_kit("master.py", "inbox")
 			self.assertIn("provider_override=gpt", inbox_r.stdout)
@@ -1917,18 +1712,11 @@ class TestV1050Enhancements(unittest.TestCase):
 				except Exception:
 					time.sleep(0.1)
 
-			def _post(path, body):
-				"""POST BODY as JSON to PATH on the local test server and return (status, decoded body)."""
-				req = urllib.request.Request(
-					f"http://127.0.0.1:{port}{path}",
-					data=json.dumps(body).encode("utf-8"),
-					headers={"Content-Type": "application/json"},
-					method="POST",
-				)
-				with urllib.request.urlopen(req, timeout=20 if os.name == "nt" else 5) as resp:
-					return resp.status, json.loads(resp.read().decode("utf-8"))
+			def _post(action, body):
+				"""Send the write action ACTION (general-settings, t-add, t-start) with BODY to /api/v2; return (status, decoded body)."""
+				return v2_action(port, action, body)
 
-			st, gs_res = _post("/api/general-settings", {
+			st, gs_res = _post("general-settings", {
 				"enabled_providers": ["claude", "ollama"],
 				"follow_master_only": False,
 			})
@@ -1941,16 +1729,12 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertNotIn("qwen2.5-coder:32b", by_name)
 			self.assertNotIn("qwen2.5-coder:14b", by_name)
 
-			# Merged Providers Settings lists only installed models and embeds Usage by Provider
-			with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
-				page = resp.read().decode("utf-8")
-			self.assertIn("Providers Settings", page)
-			self.assertNotIn('data-panel-id="used-quotas"', page)
-			self.assertNotIn('data-panel-id="providers"', page)
-			self.assertIn("gs-by-prov-table", page)
-			self.assertIn("gs-model-tag'>qwen2.5-coder:7b</span>", page)
-			self.assertNotIn("gs-model-tag'>qwen2.5-coder:32b", page)
-			self.assertNotIn("gs-model-tag unavail", page)
+			# The providers panel lists only installed models and the usage per provider
+			panel = v2_data(port, "/panels/providers", timeout=5)
+			row = next(r for r in panel["providers"] if r["id"] == "ollama")
+			self.assertEqual(row["models"], ["qwen2.5-coder:7b"])
+			self.assertTrue(all(d["available"] for d in row["models_detail"]))
+			self.assertIn("by_provider", panel)
 
 			# Hook advertises ONLY installed qwen2.5-coder:7b, never 32b/14b
 			hook_in = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "s-loc"})
@@ -1964,17 +1748,9 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertNotIn("qwen2.5-coder:14b", r_h1.stdout)
 
 			# New task accepts installed local model, rejects unpulled local model
-			st_ok, _ = _post("/api/t-add", {"title": "Local check", "provider": "ollama", "model": "qwen2.5-coder:7b"})
-			self.assertEqual(st_ok, 200)
-			bad_req = urllib.request.Request(
-				f"http://127.0.0.1:{port}/api/t-add",
-				data=json.dumps({"title": "Too big", "provider": "ollama", "model": "qwen2.5-coder:32b"}).encode("utf-8"),
-				headers={"Content-Type": "application/json"},
-				method="POST",
-			)
-			with self.assertRaises(urllib.error.HTTPError) as herr:
-				urllib.request.urlopen(bad_req, timeout=5)
-			self.assertEqual(herr.exception.code, 400)
+			st_ok, _ = _post("t-add", {"title": "Local check", "provider": "ollama", "model": "qwen2.5-coder:7b"})
+			self.assertEqual(st_ok, 201)
+			self.assertEqual(_post("t-add", {"title": "Too big", "provider": "ollama", "model": "qwen2.5-coder:32b"})[0], 422)
 
 			# When zero local models are installed, hook omits ollama from usable policy & emits LOCAL MODELS UNAVAILABLE
 			env_zero = dict(self.env)
@@ -2174,29 +1950,11 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertIn("2% left, exhausted", pol_line)
 
 		# 3. Dashboard providers_catalog orders enabled providers by remaining quota, deprioritizing exhausted cursor
-		sock = socket.socket()
-		sock.bind(("127.0.0.1", 0))
-		port = sock.getsockname()[1]
-		sock.close()
-		srv = subprocess.Popen(
-			[sys.executable, "-I", os.path.join(self.kit, "dashboard.py"), "--port", str(port)],
-			cwd=self.proj, env=env_r, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-		)
-		try:
-			snap = None
-			for _ in range(40):
-				try:
-					with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/snapshot", timeout=2) as resp:
-						if resp.status == 200:
-							snap = json.loads(resp.read().decode("utf-8"))
-							break
-				except Exception:
-					time.sleep(0.1)
-			self.assertIsNotNone(snap)
-			enabled_order = [c["id"] for c in snap["general_settings"]["providers_catalog"] if c["enabled"]]
-			self.assertEqual(enabled_order, ["ollama", "gpt", "claude", "gemini", "cursor"])
-		finally:
-			stop_dashboard(srv)
+		r_snap = subprocess.run([sys.executable, "-I", os.path.join(self.kit, "dashboard.py"), "--json"], cwd=self.proj, env=env_r,
+		                        capture_output=True, text=True, timeout=60)
+		self.assertEqual(r_snap.returncode, 0, r_snap.stderr)
+		enabled_order = [c["id"] for c in json.loads(r_snap.stdout)["general_settings"]["providers_catalog"] if c["enabled"]]
+		self.assertEqual(enabled_order, ["ollama", "gpt", "claude", "gemini", "cursor"])
 
 
 if __name__ == "__main__":

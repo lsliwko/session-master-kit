@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Offline test: a run present in both the token ledger and the session-stats agent rows is counted once."""
 
+import atexit
+import shutil
 import datetime
 import importlib.util
 import json
@@ -11,6 +13,7 @@ import time
 
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = tempfile.mkdtemp(prefix="smk-dashdc-")
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed run
 for d in ("state", "home", "docs"):
 	os.makedirs(os.path.join(TMP, d), exist_ok=True)
 os.environ.update({
@@ -73,6 +76,23 @@ def test_distinct_agents_both_counted():
 		{"time": TS, "agent": "lone", "tokens": 100, "model": "opus", "kind": "?"}], [_stats("agent:T8 other job:opus", 1100), _stats("agent:Big one:opus", 90000)])
 	assert sum(r["weekly_tokens"] for r in rows) == 1000 + 100 + 1100 + 90000, rows
 	assert sum(r["weekly_runs"] for r in rows) == 4, rows
+
+
+def test_record_named_by_task_number_counted_once():
+	"""A record whose tokens came from the statistics under the task number (``agent_id`` = ``t7``) is the transcript's own run."""
+	rows = _rows([{"time": TS, "agent": "t7-job-20261214", "tokens": 1000, "model": "opus", "kind": "?", "from_stats": True, "agent_id": "t7", "transcript": "agent-t7"}],
+		[_stats("agent:T7 do the job:opus", 1100)])
+	assert sum(r["weekly_tokens"] for r in rows) == 1100 and rows[0]["weekly_runs"] == 1, rows
+
+
+def test_resumed_agent_recorded_twice_counted_once():
+	"""Two records of one transcript (the agent was resumed) count once; another agent of the same task keeps its own row."""
+	one, two = _stats("agent:T7 do the job:opus", 1500), _stats("agent:T7 review:sonnet", 400, "claude-sonnet-5-5")
+	one["file"], two["file"] = "x/subagents/agent-a1.jsonl", "x/subagents/agent-a2.jsonl"
+	led = [{"time": TS, "agent": "t7-job-20261214", "tokens": n, "model": "claude-opus-5-5", "kind": "?", "from_stats": True, "agent_id": "a1", "transcript": "agent-a1"} for n in (1000, 1500)]
+	rows = _rows(led, [one, two])
+	assert sum(r["weekly_tokens"] for r in rows) == 1900 and sum(r["weekly_runs"] for r in rows) == 2, rows
+	assert {r["agent"]: r["weekly_tokens"] for r in rows}["t7-job-20261214"] == 1500, rows
 
 
 if __name__ == "__main__":

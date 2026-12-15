@@ -8,6 +8,7 @@ settings file, an install killed half-way (rerun completes it, `--drift` clean),
 `.mcp.json` merging. Also the pure helpers `_merge_hooks`, `_unique_object`, `_merge_mcp_entry`, and `migrate` with a repath of
 config paths, an invalid old config and `--update-settings` that would produce invalid JSON.
 Usage: python3 test-kit-installer-merge.py KIT_PROJECT_ROOT"""
+import atexit
 import importlib.util
 import json
 import os
@@ -21,6 +22,7 @@ SRC = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resol
 KIT = SRC / "session-master-kit"
 INSTALLER = KIT / "installer.py"
 T = Path(tempfile.mkdtemp(prefix="kitinstmerge-"))
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 HOME = T / "home"
 (HOME / ".claude").mkdir(parents=True)
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_", "SESSION_MASTER", "MASTER_"))}

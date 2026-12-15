@@ -23,4 +23,4 @@ include-package-data = false
 version = { file = "session-master-kit/VERSION" }
 
 [tool.setuptools.package-data]
-session_master_kit = ["*.py", "*.sh", "VERSION", "favicon.png", "templates/*.md", "templates/*.json", "assets/*.js", "assets/*.css", "assets/*.html"]
+session_master_kit = ["*.py", "*.sh", "VERSION", "favicon.png", "templates/*.md", "templates/*.json", "providers/*.py", "assets/v2/*.js", "assets/v2/*.css", "assets/v2/*.html"]

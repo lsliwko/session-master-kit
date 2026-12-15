@@ -44,6 +44,26 @@ Run with `python3 -I`.
 """
 import argparse, bisect, fnmatch, glob, json, os, re, sqlite3, sys, time
 
+
+def _load_platform_compat():
+    """Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
+    mod = sys.modules.get("smk_platform_compat")
+    if mod is None:
+        import importlib.util as _ilu
+        prev = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
+            mod = _ilu.module_from_spec(spec)
+            sys.modules["smk_platform_compat"] = mod
+            spec.loader.exec_module(mod)
+        finally:
+            sys.dont_write_bytecode = prev
+    return mod
+
+
+PC = _load_platform_compat()
+
 KEYWORDS = set("if for while switch catch synchronized return new throw else do try finally assert super this case instanceof sizeof "
                "int long short byte char float double boolean void".split())
 STOP = set("a an and are as at be by do does for from how i in is it of on or the to what when where which who why with my we our "
@@ -60,7 +80,7 @@ NEW_RE = re.compile(r"\bnew\s+([A-Z]\w*)")
 
 FRESH_SECONDS = 15  # queries run a quiet incremental index first when the last index is older than this (--no-index skips)
 DEFAULT_EXTS = [".java", ".py", ".js", ".jsx", ".ts", ".tsx", ".kt", ".cs", ".go", ".rs", ".c", ".cpp", ".h", ".hpp", ".swift", ".php", ".rb", ".scala"]
-DEFAULT_EXCLUDE_DIRS = [".git", ".hg", ".svn", ".idea", ".vscode", ".gradle", ".claude", "node_modules", "bower_components", "vendor", "third_party",
+DEFAULT_EXCLUDE_DIRS = [".git", ".hg", ".svn", ".idea", ".vscode", ".gradle", "node_modules", "bower_components", "vendor", "third_party",
                         "build", "dist", "out", "target", "bin", "obj", "__pycache__", ".venv", "venv", "env", ".tox", ".mypy_cache", ".cache",
                         ".next", "coverage", "site-packages"]
 CFG = {}
@@ -68,27 +88,36 @@ ROOT = "."
 _DATA_MODULE = []
 
 
-def _env_first(names):
-    """10.8.1: first non-empty env var of NAMES (same order as providers.env_project_dir / env_state_dir)."""
-    for k in names:
-        v = os.environ.get(k)
-        if v:
-            return v
-    return None
+_PROVIDERS_MODULE = []
 
 
-PROJECT_ENV = ("SESSION_MASTER_PROJECT_DIR", "CLAUDE_PROJECT_DIR", "GEMINI_PROJECT_DIR", "CODEX_PROJECT_DIR")
-STATE_ENV = ("SESSION_MASTER_DIR", "CLAUDE_MASTER_DIR", "GEMINI_MASTER_DIR", "CODEX_MASTER_DIR")
+def _registry():
+    """Return the providers registry (providers/__init__.py next to this script), executed once per process and reused."""
+    import importlib.util
+    if not _PROVIDERS_MODULE:
+        prev = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers", "__init__.py"))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _PROVIDERS_MODULE.append(mod)
+        finally:
+            sys.dont_write_bytecode = prev
+    return _PROVIDERS_MODULE[0]
+
+
+DEFAULT_EXCLUDE_DIRS += [d for d in _registry().project_dirs() if d not in DEFAULT_EXCLUDE_DIRS]	# the hosts' own project folders (.claude, ...)
 
 
 def find_project():
     """Return the project root: the configured project directory, else the nearest parent holding `.git` or `.claude`, else the cwd."""
-    p = _env_first(PROJECT_ENV)
+    p = _registry().env_project_dir()
     if p:
-        return os.path.abspath(p)
+        return p
     d = os.getcwd()
     while d != os.path.dirname(d):
-        if os.path.exists(os.path.join(d, ".git")) or os.path.isdir(os.path.join(d, ".claude")):	# .git is a FILE in a worktree
+        if os.path.exists(os.path.join(d, ".git")) or any(os.path.isdir(os.path.join(d, x)) for x in _registry().project_dirs()):	# .git is a FILE in a worktree
             return d
         d = os.path.dirname(d)
     return os.getcwd()
@@ -102,7 +131,7 @@ def main_repo(root):
             g = f.read().strip()
         if g.startswith("gitdir:"):
             gd = os.path.normpath(os.path.join(root, g[7:].strip()))
-            parts = gd.replace("\\", "/").split("/.git/worktrees/")
+            parts = PC.posix_path(gd).split("/.git/worktrees/")
             if len(parts) == 2:
                 return os.path.normpath(parts[0])
     except OSError:
@@ -111,37 +140,23 @@ def main_repo(root):
 
 
 def rag_dir(root):
-    """9.4.0: ONE index per project, shared by the master and every agent: $CLAUDE_RAG_DIR, else <state dir>/rag; state dir =
+    """9.4.0: ONE index per project, shared by the master and every agent: $SESSION_MASTER_RAG_DIR (alias $CLAUDE_RAG_DIR), else <state dir>/rag; state dir =
     $SESSION_MASTER_DIR (or a provider's *_MASTER_DIR) or ~/.cache/claude-master/<main checkout folder name> (worktrees resolve to the main checkout)."""
-    if os.environ.get("CLAUDE_RAG_DIR"):
-        return os.environ["CLAUDE_RAG_DIR"]
+    env = _registry().env_rag_dir()
+    if env:
+        return env
     main = main_repo(root)
     sd = project_config(main).get("state_dir")	# 10.0.0: config "state_dir"
-    st = _env_first(STATE_ENV) or (os.path.join(main, os.path.expanduser(sd)) if sd else
-                                   os.path.expanduser("~/.cache/claude-master/" + os.path.basename(main)))
+    st = _registry().state_dir(main, {"state_dir": sd})
     return os.path.join(st, "rag")
 
 
-_PROVIDERS_MODULE = []
-
-
 def _load_kit_config(project, kit_dir):
-    """Return the merged kit configuration (JSON5 allowed; session-master-config.json first) via providers.py next to this script.
+    """Return the merged kit configuration (JSON5 allowed; session-master-config.json first) via providers/__init__.py next to this script.
 
     The providers module is executed once per process and reused."""
-    import importlib.util
     try:
-        if not _PROVIDERS_MODULE:
-            prev = sys.dont_write_bytecode
-            sys.dont_write_bytecode = True
-            try:
-                spec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers.py"))
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                _PROVIDERS_MODULE.append(mod)
-            finally:
-                sys.dont_write_bytecode = prev
-        return _PROVIDERS_MODULE[0].load_config(project, kit_dir)
+        return _registry().load_config(project, kit_dir)
     except Exception:
         return {}
 
@@ -731,7 +746,7 @@ def cmd_index(a, quiet=False):
     # with a temp repo once replaced a whole project index this way)
     had = c.execute("select v from meta where k='root'").fetchone()
     if had and os.path.normcase(os.path.realpath(had[0])) != os.path.normcase(os.path.realpath(root)) and not getattr(a, "force_root", False):
-        print(f"refused: the shared index {db_path()} belongs to {had[0]}, not {root}. Index that project, set CLAUDE_RAG_DIR "
+        print(f"refused: the shared index {db_path()} belongs to {had[0]}, not {root}. Index that project, set SESSION_MASTER_RAG_DIR "
               f"(or CODE_SEARCH_DB) for a separate index, or pass --force-root to replace it.", file=sys.stderr)
         sys.exit(2)
     c.execute("insert or replace into meta values('root', ?)", (root,))
@@ -852,7 +867,7 @@ def _helper_setup(use):
         return None
     finally:
         sys.dont_write_bytecode = prev
-    cfg = H.helper_config(conf)
+    cfg = H.helper_config(conf, H.state_dir(main, conf))
     if use:
         cfg["search"] = True
     if H.search_mode(cfg) is None:
@@ -1071,12 +1086,11 @@ def _record_sqlite_metric(op, ms, ok=True, result_count=None, index_metrics=None
     try:
         main = main_repo(find_project())
         sd = project_config(main).get("state_dir")
-        st = _env_first(STATE_ENV) or (os.path.join(main, os.path.expanduser(sd)) if sd else
-                                       os.path.expanduser("~/.cache/claude-master/" + os.path.basename(main)))
+        st = _registry().state_dir(main, {"state_dir": sd})
         os.makedirs(st, exist_ok=True)
         mp = os.path.join(st, "sqlite-metrics.jsonl")
         try:
-            rel = os.path.relpath(db_path(), st).replace("\\", "/")
+            rel = PC.posix_path(os.path.relpath(db_path(), st))
             if rel.startswith(".."):
                 rel = os.path.basename(db_path())
         except Exception:
@@ -1096,7 +1110,7 @@ def _record_sqlite_metric(op, ms, ok=True, result_count=None, index_metrics=None
             tmp = "%s.%d.tmp" % (mp, os.getpid())
             with open(tmp, "w", encoding="utf-8") as f:
                 f.writelines(tail)
-            os.replace(tmp, mp)
+            PC.replace_atomic(tmp, mp)
     except Exception:
         pass
 

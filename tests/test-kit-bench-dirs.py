@@ -3,6 +3,7 @@
 bench/live_ab.py its results into the per-user bench folder ($SESSION_MASTER_BENCH_DIR, $XDG_CACHE_HOME, ~/.cache), never into
 the kit checkout; --out and --cache-dir still win; .gitignore keeps output of older runs ignored.
 Usage: python3 test-kit-bench-dirs.py KIT_PROJECT_ROOT"""
+import atexit
 import json
 import os
 import shutil
@@ -11,7 +12,10 @@ import sys
 import tempfile
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
+	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kitbench-")
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 fails = 0
 
 

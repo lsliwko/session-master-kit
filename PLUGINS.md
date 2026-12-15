@@ -1,10 +1,10 @@
 # Plugins: developing and adopting
 
-A plugin is a Python file that adds a project's own features beside an unmodified `master.py`: commands, lines printed by `claim` and `status`, handlers for lifecycle events and Claude Code hook events, text added to the session context (user prompt, session start), extra pitfall lines in briefs, allow/deny decisions in the PreToolUse hook, and kit actions (inbox post, numbered question or task, registered process, after-demo queue, lock, private SQLite database, desktop notification). The project keeps `master.py` identical to the kit copy, so a kit upgrade is a plain copy.
+A plugin is a Python file that adds a project's own features beside an unmodified `master.py`: commands, lines printed by `claim` and `status`, handlers for lifecycle events and Claude Code hook events, text added to the session context (user prompt, session start), extra pitfall lines in briefs, allow/deny decisions in the PreToolUse hook, and kit actions (inbox post, numbered question or task, registered process, after-demo queue, lock, private SQLite database, desktop notification). The project keeps `master.py` identical to the kit copy, so installing a newer kit is a plain copy.
 
 **Plugins never start agents.** The API has no call that starts a Claude agent or session; a plugin that needs work done asks the master with `api.post` or `api.ask`.
 
-Contents: 1 Purpose and trust model, 2 Quick start, 3 Folder layout, 4 Developing a plugin, 5 Worked examples, 6 Testing a plugin, 7 Adopting plugins in an existing project, 8 Upgrading the kit, 9 Troubleshooting, 10 Best practices, 11 Claude Code hook entries (10.1.0), 12 Actions and storage (10.1.0), 13 Data in events (10.1.0), 14 Master notes and sub-agent question requests, 15 Host telemetry.
+Contents: 1 Purpose and trust model, 2 Quick start, 3 Folder layout, 4 Developing a plugin, 5 Worked examples, 6 Testing a plugin, 7 Adopting plugins in an existing project, 8 Installing a newer kit with plugins, 9 Troubleshooting, 10 Best practices, 11 Hook entries, 12 Actions and storage, 13 Data in events, 14 Master notes and sub-agent question requests, 15 Host telemetry, 16 Search index keeper. The kit manual is [INSTRUCTIONS.md](INSTRUCTIONS.md).
 
 All commands below run from the project root as `python3 -I session-master-kit/master.py ...` (written `master.py ...` in the text).
 
@@ -48,8 +48,8 @@ Hook checks (`hook_check`) work through the existing `master.py hook` PreToolUse
 ```
 <project>/
   session-master-kit/
-    master.py, VERSION, ...         # kit files: replaced as a whole by a kit upgrade
-    plugins/                        # default plugins folder; not part of the kit, never overwritten by an upgrade
+    master.py, VERSION, ...         # kit files: replaced as a whole by `master.py install`
+    plugins/                        # default plugins folder; not part of the kit, never overwritten by an install
       deploy_gate.py
       my_feature.py
       _helpers.py                   # names starting with "_" are not loaded as plugins
@@ -80,7 +80,7 @@ Config keys in `session-master-kit/session-master-config.json`, object `"plugins
 ```python
 """Release notes: master.py release-note TEXT."""
 version = "1.0.0"
-requires = ">=9.10"
+requires = ">=10.0"
 
 def register(api):
 	def note(args):
@@ -97,7 +97,7 @@ Module-level metadata (all optional):
 |---|---|
 | docstring | its first line (up to 120 characters) is shown by `plugins` |
 | `version` | plugin version string (falls back to `__version__`, then `?`); shown by `plugins` |
-| `requires` | plugin API requirement, e.g. `">=9.10"` or `">=9.10, <10"` (section 4.9) |
+| `requires` | plugin API requirement, e.g. `">=10.0"` or `">=10.0, <11"` (section 4.9) |
 | `register(api)` | required; called once per process after the module is imported |
 
 `register` only registers. If it raises (or calls `sys.exit`), the plugin is `FAILED` and nothing it registered stays registered. Tabs are the kit's indentation; any consistent indentation works.
@@ -113,20 +113,20 @@ Module-level metadata (all optional):
 | `api.on_status(func)` | `func()` | `status` and `status-all` | same as `on_claim` |
 | `api.brief_pitfalls(func)` | `func(job, model, board)` | `brief JOB` | string or list of lines, appended to the PITFALLS block (after `tooling.pitfalls`), no prefix |
 | `api.hook_check(func)` | `func(tool_name, tool_input, data)` | `master.py hook` (PreToolUse), before the built-in checks | decision, see 4.4 |
-| `api.on_prompt(func)` (10.1.0) | `func(prompt, data)` | `master.py prompt-hook` (UserPromptSubmit) | None, a string or a list of lines: added to the session context for this prompt (section 11) |
-| `api.on_session_start(func)` (10.1.0) | `func(source, data)` | `master.py session-hook` (SessionStart; `source` = `startup`, `resume`, `clear`, `compact`) | same as `on_prompt`, added as SessionStart context |
-| `api.on_post_tool(func)` (10.1.0) | `func(tool_name, tool_input, data)` | `master.py post-hook` (PostToolUse) for the tools of that entry's matcher; `data["tool_response"]` holds the result | return value ignored (observe only) |
-| `api.on(event, func)` | `func(payload)` | after the action of `event` succeeded | return value ignored. An unknown event name raises `ValueError` (plugin `FAILED`); a non-callable `func` raises `TypeError`. Events: 4.3; custom `plugin.<plugin>.<event>` names (10.1.0) are accepted |
-| `api.emit(event, payload=None, **fields)` (10.1.0) | - | any time after `register` | fires the custom event `plugin.<this plugin>.<event>` (event: lower-case letters, digits, `_`; else `ValueError`) to every `api.on` subscriber, payload rules of section 13; returns the number of callbacks called. Nested emits deeper than 5 are dropped |
-| `api.post(text)` (10.1.0) | - | any time | post to the master inbox as `plugin:<name>`; post number or None (section 12) |
-| `api.ask(title, text, options=None, default=None)` (10.1.0) | - | any time | numbered question (`q-add`), options rendered `(a) ... (b) ...`; Q number, or None when refused (non-master session; use the optional master_notes q-request command for reviewable sub-agent requests) |
-| `api.task(title, text)` (10.1.0) | - | any time | numbered task (`t-add`, source `plugin:<name>`); T number or None |
-| `api.spawn(argv, what, log_path=None)` (10.1.0) | - | any time | starts the list `argv` detached (no shell), registered like `proc-add`; pid or None. Never for agents |
-| `api.after_demo(cmd)` (10.1.0) | - | any time | queues `cmd` like `master.py after-demo`; queue number or None (empty or leading `-` refused) |
-| `api.lock(name, timeout=10.0)` (10.1.0) | - | any time | context manager, cross-process lock file in the plugin's state folder; yields True (held) or False (timeout) |
-| `api.sqlite(name)` (10.1.0) | - | any time | `sqlite3` connection to the plugin's private database `<state dir>/plugins/<plugin>/<name>` (WAL, section 12) |
-| `api.notify(text, title=None)` (10.1.0) | - | any time | desktop notification; True when sent, False when no notifier, `MASTER_NO_NOTIFY=1` or an error |
-| `api.run(args, timeout=10, cwd=None, env=None)` (10.1.0) | - | any time | runs a short command (list, no shell), kills its process group on timeout; dict `{rc, stdout, stderr, timed_out, ok, error, stdout_path, stderr_path}` (section 12) |
+| `api.on_prompt(func)` | `func(prompt, data)` | `master.py prompt-hook` (UserPromptSubmit) | None, a string or a list of lines: added to the session context for this prompt (section 11) |
+| `api.on_session_start(func)` | `func(source, data)` | `master.py session-hook` (SessionStart; `source` = `startup`, `resume`, `clear`, `compact`) | same as `on_prompt`, added as SessionStart context |
+| `api.on_post_tool(func)` | `func(tool_name, tool_input, data)` | `master.py post-hook` (PostToolUse) for the tools of that entry's matcher; `data["tool_response"]` holds the result | return value ignored (observe only) |
+| `api.on(event, func)` | `func(payload)` | after the action of `event` succeeded | return value ignored. An unknown event name raises `ValueError` (plugin `FAILED`); a non-callable `func` raises `TypeError`. Events: 4.3; custom `plugin.<plugin>.<event>` names are accepted |
+| `api.emit(event, payload=None, **fields)` | - | any time after `register` | fires the custom event `plugin.<this plugin>.<event>` (event: lower-case letters, digits, `_`; else `ValueError`) to every `api.on` subscriber, payload rules of section 13; returns the number of callbacks called. Nested emits deeper than 5 are dropped |
+| `api.post(text)` | - | any time | post to the master inbox as `plugin:<name>`; post number or None (section 12) |
+| `api.ask(title, text, options=None, default=None)` | - | any time | numbered question (`q-add`), options rendered `(a) ... (b) ...`; Q number, or None when refused (non-master session; use the optional master_notes q-request command for reviewable sub-agent requests) |
+| `api.task(title, text)` | - | any time | numbered task (`t-add`, source `plugin:<name>`); T number or None |
+| `api.spawn(argv, what, log_path=None)` | - | any time | starts the list `argv` detached (no shell), registered like `proc-add`; pid or None. Never for agents |
+| `api.after_demo(cmd)` | - | any time | queues `cmd` like `master.py after-demo`; queue number or None (empty or leading `-` refused) |
+| `api.lock(name, timeout=10.0)` | - | any time | context manager, cross-process lock file in the plugin's state folder; yields True (held) or False (timeout) |
+| `api.sqlite(name)` | - | any time | `sqlite3` connection to the plugin's private database `<state dir>/plugins/<plugin>/<name>` (WAL, section 12) |
+| `api.notify(text, title=None)` | - | any time | writes the message to `plugin.log`; always False (no desktop notification) |
+| `api.run(args, timeout=10, cwd=None, env=None)` | - | any time | runs a short command (list, no shell), kills its process group on timeout; dict `{rc, stdout, stderr, timed_out, ok, error, stdout_path, stderr_path}` (section 12) |
 | `api.config(section=None)` | - | any time | copy of `"plugins": {section: {...}}` (default section: the plugin's own name); `{}` when missing or not an object. Changes to the copy do not persist |
 | `api.state_path(name)` | - | any time | path `<state dir>/plugins/<plugin>/<basename of name>`; the folder is created |
 | `api.log(*parts)` | - | any time | appends a timestamped line to `<state dir>/plugins/<plugin>/plugin.log`; write errors are swallowed |
@@ -141,39 +141,39 @@ This is the complete list of plugin events and context callbacks. `api.on(event,
 
 Effect: **observe** = return value ignored; **context** = returned text is added to the session context; **decision** = can deny or allow the tool call.
 
-| Event / callback | When it fires | Payload fields (`*_path` = file path, `*_size` added) | Effect | Since | Example use |
-|---|---|---|---|---|---|
-| `agent_add` | `agent-add`, `brief` (registration), `agent-hook` | `agent`, `owner`, `what`, `status` (as given), `agent_id`, `replaced`, `status_path`; `tasks` (task numbers) only when linked | observe | 9.10.0 (`status_path` 10.1.0, `tasks` 10.2.0) | start a keep-awake process |
-| `agent_done` | `agent-done` | `agent`, `tokens`, `model`, `kind`, `ledger_path` (token ledger); `tasks` only when linked | observe | 9.10.0 (`ledger_path` 10.1.0, `tasks` 10.2.0) | add a line to the agent's status file |
-| `proc_add` | `proc-add`, `api.spawn` | `pid`, `owner`, `what`, `log`, `status`, `log_path`, `status_path` | observe | 9.10.0 (paths 10.1.0) | keep-awake while long jobs run |
-| `proc_end` | `proc-wait` (a process ended, an agent stopped running or its status file says DONE) | `kind` (`proc` or `agent`), `pid`, `agent`, `owner`, `what`, `state`, `status`, `log` or `final`, `status_path`, `log_path` | observe | 9.10.0 (paths 10.1.0) | notify the user, tail the log |
-| `q_add` | `q-add`, `api.ask` | `id`, `title`, `board`, `where`, `asked`, `text`, `default`, `supersedes`, `questions_path`, `ledger_path` (ledger mode) | observe | 9.10.0 (paths 10.1.0) | mirror questions to a chat channel |
-| `q_asked` | `q-asked` | `id`, `title`, `date`, `questions_path`, `ledger_path` | observe | 10.1.0 | count how often a question was asked |
-| `q_answer` | `q-answer` | `id`, `title`, `date`, `text`, `questions_path`, `ledger_path` | observe | 9.10.0 (paths 10.1.0) | apply a config change chosen by the answer |
-| `t_add` | `t-add`, `api.task` | `id`, `title`, `source`, `added`, `text`, `tasks_path`, `ledger_path` | observe | 9.10.0 (paths 10.1.0) | mirror tasks to an issue tracker |
-| `t_status` | `t-status` | `id`, `title`, `date`, `text`, `tasks_path`, `ledger_path` | observe | 10.5.1 | start/pause task timers (`task_progress`) |
-| `t_done` | `t-done` | `id`, `title`, `date`, `text`, `tasks_path`, `ledger_path` | observe | 9.10.0 (paths 10.1.0) | release-note line |
-| `t_tokens` | `agent-done` of an agent linked to tasks, `t-tokens` (one event per task) | `id`, `title`, `tokens`, `seconds` (this share, None when unknown), `total`, `total_seconds` (task totals so far), `agents` (distinct agents on the task), `split` (tasks sharing the count), `agent`, `model`, `model_id`, `kind`, `note`, `tasks_path`, `ledger_path` | observe | 10.2.0 | budget warning when a task passes a limit |
-| `ledger_event` | `t-set`, `t-redo`, `t-spend`, `t-wait`, `t-link`, `t-size`, `t-check`, `q-cost`, `q-rule`, the size flags of `agent-done` | `kind` (`t`/`q`), `id`, `type` (ledger event name: `set`, `rework`, `spend`, `wait`, `link`, `size`, `check`, `cost`, `rule`), `fields` (JSON of the event fields), `tasks_path` or `questions_path`, `ledger_path` | observe | 10.2.0 | spend alarm, mirror checks to CI |
-| `handover_check` | `claim`, `procs`, `handover-age` | `file`, `handover_path`, `minutes`, `tracked`, `untracked`, `stale` | observe | 9.10.0 (`handover_path` 10.1.0) | warn when the handover is stale |
-| `master_claim` | `claim` (after the lock is written) | `name`, `pid`, `previous_master`, `older_sessions` (names), `lock_path`, `inbox_path` | observe | 10.1.0 | log master changes, notify |
-| `inbox_post` | `post`, `api.post` | `n`, `sender`, `text`, `master`, `inbox_path` | observe | 10.1.0 | desktop notification for a new post |
-| `brief_written` | `brief JOB` (skeleton file written) | `job`, `model`, `board`, `placeholders`, `brief_path` | observe | 10.1.0 | lint the brief file |
-| `after_demo_queued` | `after-demo`, `api.after_demo` | `id`, `command`, `pid`, `owner`, `position`, `log_path`, `queue_path` | observe | 10.1.0 | show the queue length |
-| `after_demo_done` | the detached after-demo watcher, after a queued command ended | `id`, `command`, `rc`, `owner`, `log_path`, `done_path` | observe | 10.1.0 | notify on a failed (rc != 0) command |
-| `stop` | `stop-hook` (Stop), before the built-in reminder | Claude Code hook fields: `session_id`, `transcript_path`, `cwd`, `hook_event_name`, `stop_hook_active`, ... | observe | 10.1.0 | session activity log |
-| `session_start` | `session-hook` (SessionStart) | hook fields incl. `source`, `transcript_path` | observe | 10.1.0 | record session starts |
-| `subagent_stop` | `event-hook` (SubagentStop) | hook fields incl. `stop_hook_active`, `transcript_path` | observe | 10.1.0 | check a finished agent's status file |
-| `pre_compact` | `event-hook` (PreCompact; Gemini CLI PreCompress since 10.9.0) | hook fields incl. `trigger` (`manual`/`auto`), `custom_instructions`, `transcript_path` | observe | 10.1.0 | copy the transcript before compaction |
-| `post_compact` | `event-hook` (PostCompact: Claude Code, Codex) | hook fields incl. `trigger`, `compact_summary` (Claude Code), `transcript_path` | observe | 10.9.0 | log the summary size |
-| `notification` | `event-hook` (Notification) | hook fields incl. `message`, `transcript_path` | observe | 10.1.0 | forward permission/idle notices |
-| `session_end` | `event-hook` (SessionEnd) | hook fields incl. `reason`, `transcript_path` | observe | 10.1.0 | clean up the session's temp files |
-| `plugin.<plugin>.<event>` | `api.emit` of that plugin | the emitter's fields (section 13 rules) | observe | 10.1.0 | plugin-to-plugin signals |
-| `on_prompt` callback | `prompt-hook` (UserPromptSubmit) | `func(prompt, data)`; `data` = hook fields incl. `transcript_path` | context | 10.1.0 | context-size warning, reminders |
-| `on_session_start` callback | `session-hook` (SessionStart) | `func(source, data)` | context | 10.1.0 | inject the current task list |
-| `on_post_tool` callback | `post-hook` (PostToolUse) | `func(tool_name, tool_input, data)`; `data["tool_response"]`, `tool_use_id` | observe | 10.1.0 | log finished tool calls |
-| `hook_check` callback | `hook` (PreToolUse) | `func(tool_name, tool_input, data)` | decision | 9.10.0 | write gates (4.4) |
-| `on_claim` / `on_status` / `brief_pitfalls` callbacks | `claim` / `status`, `status-all` / `brief` | see 4.5 | printed lines | 9.10.0 | extra warnings, pitfalls |
+| Event / callback | When it fires | Payload fields (`*_path` = file path, `*_size` added) | Effect | Example use |
+|---|---|---|---|---|
+| `agent_add` | `agent-add`, `brief` (registration), `agent-hook` | `agent`, `owner`, `what`, `status` (as given), `agent_id`, `replaced`, `status_path`; `tasks` (task numbers) only when linked | observe | start a keep-awake process |
+| `agent_done` | `agent-done` | `agent`, `tokens`, `model`, `kind`, `ledger_path` (token ledger); `tasks` only when linked | observe | add a line to the agent's status file |
+| `proc_add` | `proc-add`, `api.spawn` | `pid`, `owner`, `what`, `log`, `status`, `log_path`, `status_path` | observe | keep-awake while long jobs run |
+| `proc_end` | `proc-wait` (a process ended, an agent stopped running or its status file says DONE) | `kind` (`proc` or `agent`), `pid`, `agent`, `owner`, `what`, `state`, `status`, `log` or `final`, `status_path`, `log_path` | observe | notify the user, tail the log |
+| `q_add` | `q-add`, `api.ask` | `id`, `title`, `board`, `where`, `asked`, `text`, `default`, `supersedes`, `questions_path`, `ledger_path` (ledger mode) | observe | mirror questions to a chat channel |
+| `q_asked` | `q-asked` | `id`, `title`, `date`, `questions_path`, `ledger_path` | observe | count how often a question was asked |
+| `q_answer` | `q-answer` | `id`, `title`, `date`, `text`, `questions_path`, `ledger_path` | observe | apply a config change chosen by the answer |
+| `t_add` | `t-add`, `api.task` | `id`, `title`, `source`, `added`, `text`, `tasks_path`, `ledger_path` | observe | mirror tasks to an issue tracker |
+| `t_status` | `t-status` | `id`, `title`, `date`, `text`, `tasks_path`, `ledger_path` | observe | start/pause task timers (`task_progress`) |
+| `t_done` | `t-done` | `id`, `title`, `date`, `text`, `tasks_path`, `ledger_path` | observe | release-note line |
+| `t_tokens` | `agent-done` of an agent linked to tasks, `t-tokens` (one event per task) | `id`, `title`, `tokens`, `seconds` (this share, None when unknown), `total`, `total_seconds` (task totals so far), `agents` (distinct agents on the task), `split` (tasks sharing the count), `agent`, `model`, `model_id`, `kind`, `note`, `tasks_path`, `ledger_path` | observe | budget warning when a task passes a limit |
+| `ledger_event` | `t-set`, `t-redo`, `t-spend`, `t-wait`, `t-link`, `t-size`, `t-check`, `q-cost`, `q-rule`, the size flags of `agent-done` | `kind` (`t`/`q`), `id`, `type` (ledger event name: `set`, `rework`, `spend`, `wait`, `link`, `size`, `check`, `cost`, `rule`), `fields` (JSON of the event fields), `tasks_path` or `questions_path`, `ledger_path` | observe | spend alarm, mirror checks to CI |
+| `handover_check` | `claim`, `procs`, `handover-age` | `file`, `handover_path`, `minutes`, `tracked`, `untracked`, `stale` | observe | warn when the handover is stale |
+| `master_claim` | `claim` (after the lock is written) | `name`, `pid`, `previous_master`, `older_sessions` (names), `lock_path`, `inbox_path` | observe | log master changes, notify |
+| `inbox_post` | `post`, `api.post` | `n`, `sender`, `text`, `master`, `inbox_path` | observe | desktop notification for a new post |
+| `brief_written` | `brief JOB` (skeleton file written) | `job`, `model`, `board`, `placeholders`, `brief_path` | observe | lint the brief file |
+| `after_demo_queued` | `after-demo`, `api.after_demo` | `id`, `command`, `pid`, `owner`, `position`, `log_path`, `queue_path` | observe | show the queue length |
+| `after_demo_done` | the detached after-demo watcher, after a queued command ended | `id`, `command`, `rc`, `owner`, `log_path`, `done_path` | observe | notify on a failed (rc != 0) command |
+| `stop` | `stop-hook` (Stop), before the built-in reminder | Claude Code hook fields: `session_id`, `transcript_path`, `cwd`, `hook_event_name`, `stop_hook_active`, ... | observe | session activity log |
+| `session_start` | `session-hook` (SessionStart) | hook fields incl. `source`, `transcript_path` | observe | record session starts |
+| `subagent_stop` | `event-hook` (SubagentStop) | hook fields incl. `stop_hook_active`, `transcript_path` | observe | check a finished agent's status file |
+| `pre_compact` | `event-hook` (PreCompact; Gemini CLI: PreCompress) | hook fields incl. `trigger` (`manual`/`auto`), `custom_instructions`, `transcript_path` | observe | copy the transcript before compaction |
+| `post_compact` | `event-hook` (PostCompact: Claude Code, Codex) | hook fields incl. `trigger`, `compact_summary` (Claude Code), `transcript_path` | observe | log the summary size |
+| `notification` | `event-hook` (Notification) | hook fields incl. `message`, `transcript_path` | observe | forward permission/idle notices |
+| `session_end` | `event-hook` (SessionEnd) | hook fields incl. `reason`, `transcript_path` | observe | clean up the session's temp files |
+| `plugin.<plugin>.<event>` | `api.emit` of that plugin | the emitter's fields (section 13 rules) | observe | plugin-to-plugin signals |
+| `on_prompt` callback | `prompt-hook` (UserPromptSubmit) | `func(prompt, data)`; `data` = hook fields incl. `transcript_path` | context | context-size warning, reminders |
+| `on_session_start` callback | `session-hook` (SessionStart) | `func(source, data)` | context | inject the current task list |
+| `on_post_tool` callback | `post-hook` (PostToolUse) | `func(tool_name, tool_input, data)`; `data["tool_response"]`, `tool_use_id` | observe | log finished tool calls |
+| `hook_check` callback | `hook` (PreToolUse) | `func(tool_name, tool_input, data)` | decision | write gates (4.4) |
+| `on_claim` / `on_status` / `brief_pitfalls` callbacks | `claim` / `status`, `status-all` / `brief` | see 4.5 | printed lines | extra warnings, pitfalls |
 
 Some fields can be None (for example `tokens` when unknown). Use `payload.get("field")` for fields you do not control. The Claude Code hook fields are passed as Claude Code sends them (a key named `event` or `time` is replaced by the kit's own).
 
@@ -210,7 +210,7 @@ api.on_status(lambda: None)                                        # None or "" 
 ### 4.6 Config sections, state path, log
 
 - Config: `"plugins": {"my_feature": {"folders": ["dist"]}}` is read with `api.config()`, normally once in `register`. Every `master.py` call is a new process that reads the config file again.
-- State: use `api.state_path("name")` for flags, JSON and logs. It lives in the state dir, not in the repository, and survives kit upgrades. Do not write into the plugins folder.
+- State: use `api.state_path("name")` for flags, JSON and logs. It lives in the state dir, not in the repository, and survives a kit install. Do not write into the plugins folder.
 - Log: `api.log(...)` for a few diagnostic lines per action.
 
 ### 4.7 Error isolation
@@ -235,7 +235,7 @@ api.on_status(lambda: None)                                        # None or "" 
 
 ### 4.9 API versioning and requires
 
-The plugin API version is `api.version` (currently `10.2.0`; a plugin that uses a 10.1.0 call declares `requires = ">=10.1"`, one that subscribes to `t_tokens` `requires = ">=10.2"`) and follows the kit versioning: MINOR releases only add to the API, a MAJOR release may change it (the CHANGELOG lists what to adapt). `requires` is a comma-separated list of clauses with the operators `>=`, `>`, `<=`, `<`, `==`, `!=` and a version of one to three numbers; a bare version means `>=`. A malformed clause makes the plugin `FAILED` (`bad requires clause`). Declare the lowest API version your plugin needs, e.g. `requires = ">=9.10"`.
+The plugin API version is `api.version` (currently `10.2.0`). A plugin that uses `on_prompt`, `on_session_start`, `on_post_tool`, the actions of section 12 or an event introduced with them declares `requires = ">=10.1"`; one that subscribes to `t_tokens` or `ledger_event` declares `requires = ">=10.2"`. MINOR kit releases only add to the API; a MAJOR release may change it (the CHANGELOG lists what to adapt). `requires` is a comma-separated list of clauses with the operators `>=`, `>`, `<=`, `<`, `==`, `!=` and a version of one to three numbers; a bare version means `>=`. A malformed clause makes the plugin `FAILED` (`bad requires clause`). Declare the lowest API version your plugin needs, e.g. `requires = ">=10.0"`.
 
 ## 5. Worked examples
 
@@ -324,7 +324,7 @@ Points: `dict(payload)` copies the read-only mapping before JSON encoding; unkno
 | `stop_gap_seconds` | 30 | the same Stop-hook text is not repeated within this time (`stop_hook_active` still ends the chain) |
 | `inbox_gap_seconds` | 120 | the same background-loop inbox post is not repeated within this time |
 | `interval_seconds` | 30 | background-loop cycle |
-| `stall_seconds` | 300 | an active task without update for this long is reported as stalled |
+| `stall_seconds` | 1200 | an active task without update for this long is reported as stalled |
 | `require_quota` | true | the loop pushes only with a fresh local quota snapshot (provider cache file, or `provider-quotas.json` under 300 s old) above `block_below_pct`. `false`: a provider without a snapshot (Claude Code keeps no local quota percentage) runs unless its local transcripts show an active rate limit; a fresh snapshot still decides |
 
 ## 6. Testing a plugin
@@ -381,7 +381,7 @@ Adjust the three last checks to your plugin. To test a callback event, run the c
 
 ## 7. Adopting plugins in an existing project
 
-For a project whose `master.py` was edited locally (own commands, extra claim warnings, extra hook checks) the goal is: unmodified `master.py` + the same behaviour from plugins.
+A project whose `master.py` was edited locally (own commands, extra claim warnings, extra hook checks) can move each change into a plugin: the goal is an unmodified `master.py` with the same behaviour from plugins.
 
 Checklist:
 1. **Diff the fork against the kit.** `diff -u <kit>/session-master-kit/master.py <fork folder>/master.py` (or `git diff` against the commit that installed the kit). Write each change down as one line.
@@ -410,12 +410,12 @@ Notes for the move:
 - A fork's global variable or file in the state dir becomes `api.state_path(...)`.
 - If a fork command has the name of a later built-in command, the built-in wins and the plugin command is refused (`WARNING`); give the plugin command a new name and update its callers.
 
-## 8. Upgrading the kit with plugins installed
+## 8. Installing a newer kit with plugins
 
-- Run `python3 -I <new kit>/session-master-kit/master.py install <project>` (10.0.0; it replaces the kit files, both `VERSION` files included). The `plugins/` folder is not part of the kit and stays as it is.
-- Run `master.py plugins --check` after every upgrade. A plugin whose `requires` does not match the new `api.version` is `SKIPPED` with a message; the other plugins keep working.
+- Run `python3 -I <new kit>/session-master-kit/master.py install <project>`. It replaces the kit files, both `VERSION` files included. The `plugins/` folder is not part of the kit and stays as it is.
+- Run `master.py plugins --check` after every install. A plugin whose `requires` does not match the new `api.version` is `SKIPPED` with a message; the other plugins keep working.
 - A new built-in command with the same name as a plugin command takes precedence; the plugin command is refused with a warning (`plugins --check` exits 1) and needs a new name.
-- MINOR kit releases only add to the plugin API; read the CHANGELOG of a MAJOR release for changes to adapt.
+- MINOR kit releases only add to the plugin API; the CHANGELOG of a MAJOR release lists the changes to adapt.
 
 ## 9. Troubleshooting
 
@@ -424,13 +424,13 @@ Notes for the move:
 | `plugin NAME: failed: <error>` on stderr, `FAILED` in `plugins` | the file raised while loading: syntax error, import error, exception in `register`, no `register(api)` function, unknown event name, invalid or reserved plugin name, duplicate name. Fix the file, run `plugins --check`. `master.py` works without the plugin meanwhile |
 | `plugin NAME: command 'x' refused: ...`, `WARNING` in `plugins` | the name is a built-in command, was registered earlier by another plugin (name order), or is not lower-case letters/digits/`-`. Rename the plugin command |
 | `skipped: requires ..., plugin API is ...`, `SKIPPED` | `requires` does not match `api.version`. Upgrade the kit or adapt the plugin and its `requires` |
-| `bad requires clause` | `requires` is not of the form `>=9.10` / `>=9.10, <10` |
+| `bad requires clause` | `requires` is not of the form `>=10.0` / `>=10.0, <11` |
 | `DISABLED` | name in `"disabled"`, or `"enabled"` exists and does not list it |
 | nothing listed | wrong folder: the first line of `plugins` shows the folders and `(missing)`; or `MASTER_NO_PLUGINS=1` is set; or the file name starts with `_` |
 | `plugin NAME: event X failed: ...`, `on_claim failed`, `hook_check failed` | an exception in a callback. The command itself still worked. Fix the plugin |
 | a tool call is blocked: `BLOCKED (plugin): NAME: reason` | a `hook_check` of that plugin denied it; the reason names the plugin. Test it with `MASTER_NO_PLUGINS=1` to rule the plugin in or out. A deny applies to every session |
 | a plugin allow skips a prompt you wanted | `allow` decisions print `permissionDecision: "allow"`; narrow the match or return None |
-| a hook check never fires | the PreToolUse matcher in `settings.json` does not include that tool (default: `Edit|Write|MultiEdit|Bash`), or the `master.py hook` entry is missing |
+| a hook check never fires | the PreToolUse matcher in `settings.json` does not include that tool (default: `Edit\|Write\|MultiEdit\|Bash`), or the `master.py hook` entry is missing |
 | module not found inside a plugin | `python3 -I` does not put the plugin folder on `sys.path`; add it before the import |
 | config change has no effect | check the JSON syntax of `session-master-kit/session-master-config.json` and that the section name equals the plugin name |
 
@@ -448,9 +448,9 @@ First debugging steps: `master.py plugins` (state and registrations per plugin),
 - **Declare `requires` and `version`.** They show in `plugins` and make upgrades visible.
 - **Test with `plugins --check`** in the project's CI or test script.
 
-## 11. Claude Code hook entries (10.1.0)
+## 11. Hook entries
 
-The plugin callbacks and Claude Code events of 10.1.0 run only when the matching hook entry is in `.claude/settings.json`. Copy the entries you need from `examples/hooks/claude.settings.plugin-hooks.example.json` (Windows: `examples/hooks/claude.settings.plugin-hooks.windows.example.json`); each entry is optional and independent. A project without these entries behaves exactly as before.
+The plugin callbacks and Claude Code events run only when the matching hook entry is in `.claude/settings.json`. Copy the entries you need from `examples/hooks/claude.settings.plugin-hooks.example.json` (Windows: `examples/hooks/claude.settings.plugin-hooks.windows.example.json`); each entry is optional and independent.  A project without these entries still works; those callbacks then never run.
 
 | Hook event | Entry command | Runs | Output |
 |---|---|---|---|
@@ -484,7 +484,7 @@ def register(api):
 	api.on_prompt(warn)
 ```
 
-## 12. Actions and storage (10.1.0)
+## 12. Actions and storage
 
 Actions run the same code as the CLI command. Their console output goes to the plugin's `plugin.log` (never to a hook's stdout, so hook JSON stays valid). Every action fails open: a refusal or error is logged and the call returns None (False for `notify`); no action raises into the caller, and none blocks a hook.
 
@@ -497,7 +497,7 @@ Actions run the same code as the CLI command. Their console output goes to the p
 | `api.after_demo(cmd)` | `master.py after-demo CMD` | queue number | refused (None): empty command or one starting with `-` |
 | `api.lock(name, timeout=10.0)` | - | context manager yielding True/False | lock file `<state dir>/plugins/<plugin>/<name>.lock`, kit lock helpers (flock; Windows `msvcrt.locking`). False after `timeout` seconds: the block still runs, check the value |
 | `api.sqlite(name)` | - | `sqlite3.Connection` | see below |
-| `api.notify(text, title=None)` | - | True / False | macOS `osascript`, Linux `notify-send`, Windows PowerShell balloon; False when none is present or `MASTER_NO_NOTIFY=1`; waits at most 5 s |
+| `api.notify(text, title=None)` | - | True / False | logs the message to the plugin's `plugin.log`; always False (no desktop popup) |
 | `api.run(args, timeout=10, cwd=None, env=None)` | - | dict | see below |
 
 ### api.run(args, timeout=10, cwd=None, env=None)

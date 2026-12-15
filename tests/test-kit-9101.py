@@ -5,10 +5,14 @@
 2. Imported close events do not count as "closed today" in ledger-stats.
 3. Session detection: node processes running scripts of an MCP server folder named `.claude-code-*` are not Claude sessions.
 Usage: python3 test-kit-9101.py KIT_FOLDER"""
+import atexit
 import json, os, shutil, subprocess, sys, tempfile
 
 SRC = sys.argv[1]
+if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
+	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kit9101-")
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 fails = 0
 
 Q_MD = (

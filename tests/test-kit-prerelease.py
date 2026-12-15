@@ -3,6 +3,7 @@
 t-list, the shared held-task helper, task loop and t-progress --next skipping, t-release (all tasks and per project), t-resume /
 t-status / t-done on a pre-release task, a legacy ledger without the event, dashboard card.
 Usage: python3 test-kit-prerelease.py KIT_PROJECT_ROOT"""
+import atexit
 import importlib.util
 import json
 import os
@@ -12,7 +13,10 @@ import sys
 import tempfile
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
+	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kitprerel-")
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 fails = 0
 EMPTY_T = "# Open tasks\n\n## Open\n\n## Done\n\n"
 
@@ -132,12 +136,13 @@ titles = {1: {"title": "a", "open": True, "ledger_status": "DONE, PRE-RELEASE: n
 loop = tp._loop_tasks(titles, [], 0)
 ok(loop["pending"] == [2] and 1 not in loop["stalled"] and 1 not in loop["unclosed"], "task loop skips the pre-release task: %s" % loop)
 
-# dashboard card
+# dashboard task view (/api/v2)
+import types  # noqa: E402
 import dashboard_render as dr  # noqa: E402
-import html as _html  # noqa: E402
-card = lambda **kw: dr._render_task_cards([dict({"id": 7, "title": "t", "state": "prerelease", "importance": "medium", "project": "X"}, **kw)], [], _html.escape, closable=True)
-c = card()
-ok("pill-prerelease" in c and "DONE, PRE-RELEASE" in c and "data-state='prerelease'" in c and "data-resume-task='7'" in c, "pre-release card: badge, label, data-state, Resume button")
+import dashboard_api_v2 as api  # noqa: E402
+api.D = types.SimpleNamespace(_view=dr)
+c = api._task_view({"id": 7, "title": "t", "state": "prerelease", "importance": "medium", "project": "X"})
+ok(c["progress"]["color"] == "success" and "Done, pre-release" in c["parts"], "pre-release task view: success colour, label")
 
 shutil.rmtree(T, ignore_errors=True)
 print("ALL PASS" if not fails else "%d FAILED" % fails)

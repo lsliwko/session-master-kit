@@ -21,23 +21,12 @@ sys.dont_write_bytecode = True
 _spec.loader.exec_module(M)
 sys.dont_write_bytecode = _prev_bytecode
 
-WORK = ("java", "python", "caffeinate", "systemd-inhibit", "curl", "nohup", ".sh", "node", "master-keep-awake")
+WORK = ("java", "python", "curl", "nohup", ".sh", "node") + M.PC.KEEPAWAKE_NAMES
 
 
 def env_text(pid, cmd):
 	"""Command line plus environment text of a process (the environment only where it can be read)."""
-	if M.is_windows():
-		return cmd
-	if M._has_proc():
-		try:
-			with open("/proc/%d/environ" % pid, "rb") as f:
-				return cmd + " " + f.read().decode("utf-8", "replace").replace("\0", " ")
-		except OSError:
-			return cmd
-	try:
-		return subprocess.run(["ps", "eww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=10).stdout
-	except Exception:
-		return cmd
+	return M.PC.process_environment(pid, cmd)
 
 
 def fmt_age(s):
@@ -88,8 +77,8 @@ def main(argv):
 	# detached work (parent 1 / parent gone): project processes; match job names when given
 	project = M.PROJECT
 	for r in rows:
-		orphan = (r["ppid"] not in byp) if M.is_windows() else (r["ppid"] == 1)
-		if not orphan or r["pid"] == os.getpid() or not any(w in r["cmd"] for w in WORK):
+		orphan = M.PC.is_orphan(r, byp)
+		if not orphan or r["pid"] == os.getpid() or not any(w in r["cmd"].lower() for w in WORK):
 			continue
 		env = env_text(r["pid"], r["cmd"])
 		if jobs:

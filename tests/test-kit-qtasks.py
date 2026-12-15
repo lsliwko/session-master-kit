@@ -2,6 +2,7 @@
 """Question task links and unlabelled entries (any OS, Python 3.8+, stdlib only): q-add --task N[,N] stored and shown as `- Tasks:`
 (q-list, q-show, view, t-show open questions, report counts, dashboard chips), old single-task events, --unassigned for t-list / q-list /
 t-pause / t-resume, t-project / q-project (listed numbers and bulk). Usage: python3 test-kit-qtasks.py KIT_PROJECT_ROOT"""
+import atexit
 import json
 import os
 import shutil
@@ -10,7 +11,10 @@ import sys
 import tempfile
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
+	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kitqtasks-")
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 fails = 0
 OLD_Q = ("# Open questions\n\n## Open\n\n### Q1 | Old question\n- Asked: 2026-01-01 (last: 2026-01-01)\n- Board: -\n- Where: -\n"
          "- Question: Keep it? (a) yes (b) no\n- Status: open\n\n## Answered\n\n")
@@ -139,17 +143,6 @@ rc, out, _ = run("t-project", "99", "Beta")
 ok(rc != 0, "t-project with an unknown task exits non-zero")
 rc, out, _ = run("t-history", "1")
 ok("set" in out and "Beta" in out, "t-history shows the label event")
-
-# --- dashboard chips
-sys.path.insert(0, os.path.join(SRC, "session-master-kit"))
-import dashboard_render as dr  # noqa: E402
-import html as _html  # noqa: E402
-cards = dr._render_question_cards([{"id": 9, "title": "q", "project": "X", "tasks": [3, 4]}], [], _html.escape)
-ok("data-kind='task' data-id='3'" in cards and "data-kind='task' data-id='4'" in cards and cards.count("task-chip") == 2, "question card shows task chips")
-plain = dr._render_question_cards([{"id": 9, "title": "q", "project": "X"}], [], _html.escape)
-ok("task-chip" not in plain, "question card without tasks has no chips")
-js = open(os.path.join(SRC, "session-master-kit", "assets", "dashboard.js"), encoding="utf-8").read()
-ok("q.tasks" in js and "data-kind=\"task\"" in js, "question dialog renders task chips")
 
 shutil.rmtree(T, ignore_errors=True)
 print("ALL PASS" if not fails else "%d FAILED" % fails)

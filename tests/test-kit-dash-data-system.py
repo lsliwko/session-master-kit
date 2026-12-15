@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Dashboard data correctness, Processes, SQLite and Guard savings panels: a fixture project with a known process registry, a SQLite
-database with recorded query metrics and a guard-savings ledger is read through `dashboard.py --json` and `--once`. Exact
+database with recorded query metrics and a guard-savings ledger is read through `dashboard.py --json` and `/api/v2`. Exact
 values for states, row counts, sizes, timings and RAG yield/reuse, and the invariants between the summary and the per-database rows.
 T145 findings that are still wrong pin the CORRECT value and are listed as expected failures.
 Usage: python3 test-kit-dash-data-system.py KIT_PROJECT_ROOT"""
@@ -41,7 +41,7 @@ def _status_files(files):
 def _procs_fixture():
 	"""Registry text with: the RUNNING agent of the fixture, a DONE agent (final STATUS line), an ORPHANED agent (dead owner, no final
 	STATUS line), a live process (sleep) and a finished process. Returns (text, sleeper)."""
-	sleeper = subprocess.Popen(["sleep", "120"])
+	sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
 	F.cli("proc-add", "--from", "datafix", sleeper.pid, "sleeping helper", check=True)
 	entries = json.load(open(PROCS, encoding="utf-8"))
 	entries.append(_agent("t20-done-job", os.getpid(), "t20-done-job.md"))
@@ -57,7 +57,7 @@ def test_procs_states():
 		with F.changed_files(dict(_status_files({"t20-done-job.md": "- x\nSTATUS: DONE\n", "t21-orphan-job.md": "- x\n"}),
 		                          **{PROCS: json.dumps(entries)})):
 			s = F.fresh_snapshot()
-			html = F.fresh_page()
+			rows = F.api("/panels/processes", fresh=True)["rows"]
 	finally:
 		sleeper.kill()
 		sleeper.wait()
@@ -67,15 +67,15 @@ def test_procs_states():
 	procs = {p["name"]: p["state"] for p in s["procs"] if p["kind"] == "proc"}
 	assert sorted(procs.values()) == ["DONE", "RUNNING"] and procs[str(sleeper.pid)] == "RUNNING", procs
 	assert len(s["procs"]) == 5
-	assert html.count("<tr class='data-row' data-state='RUNNING'>") == 2 and html.count("data-state='DONE'") == 2
-	assert html.count("data-state='ORPHANED'") == 1
+	states = [r["state"] for r in rows]
+	assert states.count("RUNNING") == 2 and states.count("DONE") == 2 and states.count("ORPHANED") == 1 and len(rows) == 5, states
 
 
-def test_procs_page_empty_text():
-	"""An empty registry shows `No active processes or agents`."""
+def test_procs_api_empty():
+	"""An empty registry gives an empty /api/v2 processes list."""
 	with F.changed_files({PROCS: "[]"}):
-		html = F.fresh_page()
-	assert "No active processes or agents" in html
+		rows = F.api("/panels/processes", fresh=True)["rows"]
+	assert rows == []
 
 
 def test_t145_12_finished_agent_rows_are_capped():
@@ -123,12 +123,12 @@ def test_sqlite_probe_only_database():
 	con.close()
 	try:
 		s = F.fresh_snapshot()
-		html = F.fresh_page()
+		api_dbs = {x["name"]: x for x in F.api("/panels/sqlite", fresh=True)["dbs"]}
 	finally:
 		os.remove(other)
 	d = next(x for x in s["sqlite"]["dbs"] if x["name"] == "plain.db")
 	assert (d["query_count"], d["avg_query_ms"], d["query_source"], d["total_rows"]) == (0, None, "probe", 0), d
-	assert s["sqlite"]["db_count"] == 2 and "data-db='plain.db'" in html and "<span class='muted'>probe</span>" in html
+	assert s["sqlite"]["db_count"] == 2 and api_dbs["plain.db"]["query_source"] == "probe" and api_dbs["plain.db"]["query_count"] == 0
 
 
 def test_rag_reads():
@@ -144,21 +144,20 @@ def test_rag_reads():
 
 
 def test_t145_15_mcp_without_index_info_shows_a_dash():
-	"""T145 #15: MCP reads carry no index check, so the reuse is unknown (None) and the page shows a dash, never `None` or 0 %."""
+	"""T145 #15: MCP reads carry no index check, so the reuse is unknown (None), in the snapshot and in /api/v2, never 0 %."""
 	assert F.snapshot()["sqlite"]["rag_reads"]["doc-search via MCP"]["reuse_pct"] is None
-	html = F.page()
-	row = html[html.index("<tr><td>Docs RAG (MCP)</td><td>0</td>"):]
-	assert "<td>—</td>" in row[:row.index("</tr>")] and "None" not in row[:row.index("</tr>")], row[:300]
+	assert F.api("/panels/sqlite")["rag_reads"]["doc-search via MCP"]["reuse_pct"] is None
 
 
-def test_page_sqlite_rows_and_rag_tables():
-	"""The page lists the database with its sort data, the error count and the RAG rows of the four indexes."""
-	html = F.page()
-	assert "data-db='rag/code.sqlite'" in html and "data-queries='4'" in html and "data-rows='10'" in html
-	assert "Errors: <b>1</b>" in html and "Tables: <b>2</b>" in html
-	assert re.search(r"<tr><td>Code RAG \(CLI\)</td><td>2</td><td>1</td><td>1</td><td>50\.0%</td><td>2</td>", html)
-	assert re.search(r"<tr><td>Code RAG \(CLI\)</td><td>2</td><td>18</td><td>2</td><td>0</td><td>90\.0%</td>", html)
-	assert "<tr><td>Docs RAG (CLI)</td><td>0</td>" in html and "<tr><td>Code RAG (MCP)</td><td>0</td>" in html
+def test_api_sqlite_rows_and_rag_tables():
+	"""/api/v2/panels/sqlite carries the database with its sort data, the error count, the table count and the RAG rows."""
+	d = F.api("/panels/sqlite")
+	db = d["dbs"][0]
+	assert (db["name"], db["query_count"], db["total_rows"], db["error_count"], db["table_count"]) == ("rag/code.sqlite", 4, 10, 1, 2), db
+	c = d["rag_reads"]["code-search"]
+	assert (c["read_count"], c["matched_reads"], c["empty_reads"], c["result_rows"], c["yield_pct"]) == (2, 1, 1, 2, 50.0), c
+	assert (c["checks"], c["reused"], c["changed"], c["removed"], c["reuse_pct"]) == (2, 18, 2, 0, 90.0), c
+	assert d["rag_reads"] == F.snapshot()["sqlite"]["rag_reads"]
 
 
 def test_t145_13_agent_copies_are_not_counted():
@@ -186,7 +185,7 @@ def test_t145_14_summary_timing_matches_database_rows():
 
 def test_guard_savings_totals():
 	"""T145 #17: advisories count once per event id (reread 2, tip 1, context 1); verified savings stay 0; the potential adds up
-	(1700 tokens, $0.017) and the page names it `Potential` next to `Verified savings 0`."""
+	(1700 tokens, $0.017) and /api/v2 carries the same totals with the explanation note."""
 	rows = [{"guard": "reread", "event_id": "e1", "tokens_saved": 0, "potential_tokens": 1000, "potential_usd": 0.01},
 	        {"guard": "reread", "event_id": "e1", "tokens_saved": 0, "potential_tokens": 1000, "potential_usd": 0.01},
 	        {"guard": "reread", "event_id": "e2", "tokens_saved": 0, "potential_tokens": 500, "potential_usd": 0.005},
@@ -194,18 +193,18 @@ def test_guard_savings_totals():
 	        {"guard": "context", "event_id": "e4"}, {"guard": "other", "event_id": "e5", "potential_tokens": 99}]
 	with F.changed_files({os.path.join(F.STATE, "guard-savings.jsonl"): F.jsonl_text(rows)}):
 		g = F.fresh_snapshot()["guard_savings"]
-		html = F.fresh_page()
+		api = F.api("/panels/savings", fresh=True)
 	assert (g["reread"], g["tip"], g["context"], g["tokens_saved"], g["potential_tokens"], g["ledger_present"]) == (2, 1, 1, 0, 1700, True), g
 	assert abs(g["potential_usd"] - 0.017) < 1e-9 and g["estimated"] == 3 and g["priced"] == 3, g
-	assert "Verified savings <b>0 tokens" in html and "Potential reread savings <b>2k tokens · $0.017000</b>" in html
-	assert "cannot verify savings" in html
+	assert api["savings"]["tokens_saved"] == 0 and api["savings"]["potential_tokens"] == 1700 and abs(api["savings"]["potential_usd"] - 0.017) < 1e-9, api
+	assert api["note"] == "" and api["savings"]["reread"] == 2, api
 
 
 def test_guard_savings_without_ledger_is_explained():
-	"""Without guard-savings.jsonl the page says so instead of showing silent zeros."""
+	"""Without guard-savings.jsonl the API note says so instead of showing silent zeros."""
 	g = F.snapshot()["guard_savings"]
 	assert g["ledger_present"] is False and (g["reread"], g["tip"], g["context"], g["tokens_saved"]) == (0, 0, 0, 0)
-	assert "guard-savings.jsonl does not exist" in F.page()
+	assert "guard-savings.jsonl does not exist" in F.api("/panels/savings")["note"]
 
 
 if __name__ == "__main__":

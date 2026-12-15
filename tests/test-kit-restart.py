@@ -26,8 +26,8 @@ def wait_for_server(origin, previous=None):
 
 
 def restart(origin, server_id, expected):
-	"""POST /api/restart for SERVER_ID and check the EXPECTED status."""
-	request = urllib.request.Request(origin + "/api/restart", json.dumps({"server_id": server_id}).encode(),
+	"""POST /api/v2/server/restart for SERVER_ID and check the EXPECTED status."""
+	request = urllib.request.Request(origin + "/api/v2/server/restart", json.dumps({"server_id": server_id}).encode(),
 	                                 {"Content-Type": "application/json", "Origin": origin})
 	try:
 		with urllib.request.urlopen(request, timeout=35) as response:
@@ -48,8 +48,8 @@ with tempfile.TemporaryDirectory() as project:
 		port = sock.getsockname()[1]
 	origin = "http://127.0.0.1:%d" % port
 	command = [sys.executable, "-I", str(script)]
-	static = subprocess.check_output(command + ["--once"], cwd=project, timeout=30)
-	assert b'id="smk-restart"' not in static
+	for flag in ("--help", "--json", "--once"):	# the startup check of a restart; --once comes from servers of kit 10.10.0 or older
+		subprocess.run(command + [flag], cwd=project, timeout=60, check=True, stdout=subprocess.DEVNULL)
 	with subprocess.Popen(command + ["--port", str(port)], cwd=project, stderr=subprocess.DEVNULL) as server:
 		try:
 			current = wait_for_server(origin)
@@ -58,13 +58,13 @@ with tempfile.TemporaryDirectory() as project:
 			restart(origin, current, 503)
 			assert wait_for_server(origin) == current
 			script.write_text(source, encoding="utf-8")
-			template = kit / "assets/dashboard.html"
+			template = kit / "assets/v2/index.html"
 			template.write_text(template.read_text(encoding="utf-8").replace("Reset layout</button>", "Edit loaded</button>"), encoding="utf-8")
 			restart(origin, current, 202)
 			wait_for_server(origin, current)
 			with urllib.request.urlopen(origin + "/", timeout=30) as page:
 				body = page.read()
-			assert b'Edit loaded</button>' in body and b'id="smk-restart"' in body
+			assert b'Edit loaded</button>' in body
 		finally:
 			server.terminate()
 			server.wait(timeout=10)

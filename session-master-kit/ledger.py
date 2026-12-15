@@ -9,12 +9,27 @@ import subprocess
 import sys
 import time
 
-if sys.platform.startswith("win"):
-	import builtins as _builtins
 
-	def open(file, mode="r", buffering=-1, encoding=None, errors=None, newline=None, **k):
-		"""Windows: open() with UTF-8 as the default text encoding."""
-		return _builtins.open(file, mode, buffering, None if "b" in mode else (encoding or "utf-8"), errors, newline, **k)
+def _load_platform_compat():
+	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
+	mod = sys.modules.get("smk_platform_compat")
+	if mod is None:
+		import importlib.util as _ilu
+		prev = sys.dont_write_bytecode
+		sys.dont_write_bytecode = True
+		try:
+			spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
+			mod = _ilu.module_from_spec(spec)
+			sys.modules["smk_platform_compat"] = mod
+			spec.loader.exec_module(mod)
+		finally:
+			sys.dont_write_bytecode = prev
+	return mod
+
+
+PC = _load_platform_compat()
+
+open = PC.text_open  # text files are UTF-8 on every OS (plain open() off Windows)
 
 M = globals().get("M")
 
@@ -1871,28 +1886,39 @@ def push_check(limit=None):
 	return 0 if left > 0 else 1
 
 
-def _git_diff_numstat():
-	"""10.5.0: return (files, plus, minus) from git diff --numstat HEAD (fallback --cached), or None."""
-	for git_args in (["diff", "--numstat", "HEAD"], ["diff", "--numstat", "--cached"]):
-		try:
-			r = subprocess.run(["git", "-C", M.REPO] + git_args, capture_output=True, text=True, timeout=15)
-			if r.returncode != 0:
-				continue
-			files = plus = minus = 0
-			for line in r.stdout.splitlines():
-				parts = line.split("\t")
-				if len(parts) < 3:
+def _task_start_epoch(n):
+	"""Epoch seconds of task N's first non-idle status event, else of its add event (ts, then added date), else None."""
+	add = start = None
+	for ev in ledger_events(False):
+		if ev.get("kind") != "t" or str(ev.get("id")) != str(n):
+			continue
+		if ev.get("event") == "add" and add is None:
+			add = _epoch(ev.get("ts")) if not ev.get("imported") else None
+			add = add if add is not None else _epoch(ev.get("added"))
+		elif ev.get("event") == "status" and start is None and not str(ev.get("text")).lower().startswith(("open", "idle")):
+			start = _epoch(ev.get("ts"))
+	return start if start is not None else add
+
+
+def _write_log_size(n):
+	"""11.0.0: return (files, plus, minus) summed from STATE/write-log.jsonl (written by the PreToolUse hook) since task N started, or None."""
+	path = os.path.join(M.STATE, "write-log.jsonl")
+	since = _task_start_epoch(n) or 0
+	files, plus, minus = set(), 0, 0
+	try:
+		with open(path, encoding="utf-8", errors="replace") as f:
+			for line in f:
+				try:
+					r = json.loads(line)
+					if float(r["ts"]) >= since:
+						files.add(str(r["file"]))
+						plus += int(r.get("plus") or 0)
+						minus += int(r.get("minus") or 0)
+				except (ValueError, KeyError, TypeError):
 					continue
-				files += 1
-				if parts[0].isdigit():
-					plus += int(parts[0])
-				if parts[1].isdigit():
-					minus += int(parts[1])
-			if files:
-				return files, plus, minus
-		except Exception:
-			pass
-	return None
+	except OSError:
+		return None
+	return (len(files), plus, minus) if files else None
 
 
 def _current_session_model_provider():
@@ -1932,7 +1958,7 @@ def _current_session_model_provider():
 					sid = str(r.get("session") or "").strip()
 					# Codex transcript keys end in the thread UUID. Never credit an unrelated provider session.
 					# Without the lock's session or thread id nothing is attributed: a session NAME is user-chosen and can collide with another transcript key.
-					matches = bool(owner_id) and (sid == owner_id or (sid.startswith("rollout-") and sid.endswith("-" + owner_id)))
+					matches = M.P.is_session_key(sid, owner_id)
 					if matches:
 						model = rm
 						if rp:
@@ -1944,7 +1970,7 @@ def _current_session_model_provider():
 
 def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=None, auto_size=False, models=None, complexity="", quality=None, confidence="", confidence_note=""):
 	"""outcome (10.2.0): done|failed|superseded|cancelled|duplicate (stored only when given; --superseded-by / --duplicate-of imply it).
-	auto_size (10.5.0): when True, computes git diff --numstat (files/plus/minus) and records a size event."""
+	auto_size (10.5.0): when True, sums the hook's write log since the task started (files/plus/minus) and records a size event."""
 	head, opn, done = t_load()
 	e = t_find(n, opn)
 	d = date or time.strftime("%Y-%m-%d")
@@ -1954,7 +1980,7 @@ def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=No
 	if ledger_mode():
 		evs_to_add = []
 		if auto_size:
-			sz = _git_diff_numstat()
+			sz = _write_log_size(n)
 			if sz:
 				evs_to_add.append({"kind": "t", "id": n, "event": "size", "files": sz[0], "plus": sz[1], "minus": sz[2], "date": d})
 		ev = {"kind": "t", "id": n, "event": "done", "date": d, "text": text}

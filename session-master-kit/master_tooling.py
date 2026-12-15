@@ -10,7 +10,7 @@ TOOLING = {
 	"questions_file": "docs/open-questions.md",
 	"tasks_file": "docs/open-tasks.md",
 	"skip_dirs": [],	# top-level folders never looked into (procs "recent:", handover-age), e.g. ["backup", "assets"]
-	"watchdog_minutes": 5,	# watchdog: a RUNNING agent with a status file quiet for this long (or none this long after registration) is announced
+	"watchdog_minutes": None,	# watchdog (None = task_loop stall_seconds): a RUNNING agent with a status file quiet for this long (or none this long after registration) is announced
 	"watchdog_live_minutes": 60,	# watchdog: quiet limit while the agent shows live signs (running processes, recently changed work files)
 	"max_load": 12,	# 9.3.0: brief/agent-add WARN when the 1-minute load is higher (no load average on Windows: skipped)
 	"max_heavy_agents": 4,	# 9.3.0: brief/agent-add WARN when this many registered agents are RUNNING
@@ -64,7 +64,7 @@ def busy_matches(games_only=False):
 	"""Live processes that mean 'a demo is open' (TOOLING['busy']: {exe, regex, arg?}). Matched HERE on parsed `ps` output, never by a
 	pgrep pattern inside a shell command line: such a pattern matches the waiting shell itself (the pattern deadlocks)."""
 	found = []
-	flags = re.IGNORECASE if is_windows() else 0
+	flags = PC.regex_flags()
 	for r in proc_rows():
 		if r["pid"] == os.getpid() or not r["cmd"]:
 			continue
@@ -223,7 +223,7 @@ def name_job_after_tasks(job, tasks):
 	return job
 
 
-def brief(job, model="mid", board=None, owner=None, register=True, continues=None, tasks=None, provider=None, reason=None, repo=None, register_only=False, write=None):
+def brief(job, model="mid", board=None, owner=None, register=True, continues=None, tasks=None, provider=None, reason=None, repo=None, register_only=False, write=None, work_dir=None, no_work_dir=False):
 	"""Create the brief skeleton for the sub-agent `job` from the brief template and, with `register`, register the agent.
 
 	The model tier is resolved for the target provider; top and deep tiers require `reason` and linked `tasks`, which are
@@ -233,8 +233,9 @@ def brief(job, model="mid", board=None, owner=None, register=True, continues=Non
 	With `register_only` nothing is written or printed except one line; with `write` (a file path) the skeleton goes to that file
 	(refused when it exists) instead of the briefs directory.
 	"""
+	check_job_name(job)
 	# Resolve relative tiers in the target provider, independent of the master session's model.
-	provider = provider or session_provider() or P.env_provider_hint() or (read_lock() or {}).get("provider") or "claude"
+	provider = provider or session_provider() or P.env_provider_hint() or (read_lock() or {}).get("provider") or P.DEFAULT_PROVIDER
 	if provider not in P.PROVIDERS:
 		sys.exit("Unknown provider: " + str(provider))
 	settings = P.saved_settings(STATE, CONFIG)
@@ -245,7 +246,7 @@ def brief(job, model="mid", board=None, owner=None, register=True, continues=Non
 	if tier:
 		reason = " ".join((reason or "").split())
 		if not 20 <= len(reason) <= 500:
-			sys.exit("--model fable needs --fable-reason or --model-reason (20–500 characters)" if "fable" in model.lower() else
+			sys.exit("--model fable needs --fable-reason or --model-reason (20–500 characters)" if P.family_tier(model) == "deep" else
 			         "Top and deep sub-agents need --model-reason (20–500 characters)")
 		if register and not tasks:
 			sys.exit("Top and deep sub-agents need --task N[,N] for the justification")
@@ -258,6 +259,7 @@ def brief(job, model="mid", board=None, owner=None, register=True, continues=Non
 			ledger_append([{"kind": "t", "event": "model_reason", "id": n, "agent": job, "provider": provider,
 			                "model": model, "tier": tier, "reason": reason} for n in tasks])
 	job = name_job_after_tasks(job, tasks)	# T85
+	wdir = make_work_dir(job, work_dir, no_work_dir)
 	tpl_path = os.path.join(REPO, TOOLING.get("template") or KIT_REL + "/templates/brief-template.md")
 	text = open(tpl_path).read()
 	m = re.search(r"(?s)```\n(.*?)\n```", text)
@@ -267,6 +269,9 @@ def brief(job, model="mid", board=None, owner=None, register=True, continues=Non
 	if re.search(r"-\d{8}$", job):	# job already dated: no doubled date in the status file name
 		b = b.replace("<job>-<yyyymmdd>", job)
 	b = b.replace("<job>", job).replace("<yyyymmdd>", time.strftime("%Y%m%d"))
+	if wdir:
+		b = re.sub(r"<absolute path of [^\n<>]*(?:<[^\n<>]*>[^\n<>]*)*?/agents/" + re.escape(job) + ">", lambda _m: wdir, b)
+		print(f"# master.py brief: work dir {wdir}", file=sys.stderr)
 	if repo:	# T80: brief for work in ANOTHER repo/worktree; status file, registry and hard rules stay in this (coordination) project
 		repo = os.path.abspath(os.path.expanduser(repo))
 		if not os.path.isdir(repo):
@@ -332,11 +337,11 @@ def brief(job, model="mid", board=None, owner=None, register=True, continues=Non
 	# entry through the same status file)
 	r_named, r_any = _status_res()
 	sm = r_named.search(b) or r_any.search(b)
-	status = sm.group(1) if sm else os.path.join(TOOLING.get("status_dir", "docs/agent-status"), job + ".md").replace("\\", "/")
+	status = sm.group(1) if sm else PC.posix_path(os.path.join(TOOLING.get("status_dir", "docs/agent-status"), job + ".md"))
 	owner = owner or (read_lock() or {}).get("name") or "master"
 	load_warnings(skip_agent=job)
 	try:
-		agent_add(owner, job, f"brief {job} (registered by master.py brief, model {model})", status, quiet=True, tasks=tasks)
+		agent_add(owner, job, f"brief {job} (registered by master.py brief, model {model})", status, quiet=True, tasks=tasks, work_dir=wdir)
 		print(f"# master.py brief: registered agent {job} (owner {owner}, status file {status}"
 		      + (", tasks " + ",".join("T%d" % n for n in tasks) if tasks else "") + f"); `agent-done {job}` when it finishes", file=sys.stderr)
 	except Exception as ex:
@@ -374,6 +379,78 @@ def _agent_cache_dir():
 	"""Configured per-agent work-folder root (tooling.agent_cache_dir), or None."""
 	d = TOOLING.get("agent_cache_dir")
 	return os.path.expanduser(d) if d else None
+
+
+def _work_root():
+	"""Absolute work-folder root (tooling.agent_cache_dir; $VARS and ~ expanded, relative = from the project), or None."""
+	d = TOOLING.get("agent_cache_dir")
+	if not d:
+		return None
+	d = os.path.expanduser(os.path.expandvars(str(d)))
+	return os.path.abspath(d if os.path.isabs(d) else os.path.join(REPO, d))
+
+
+def check_job_name(job):
+	"""Exit 2 when JOB is not a plain agent name (whitespace, leading "-", "/" or ".." are refused)."""
+	if not job or re.search(r"\s", job) or job.startswith("-") or "/" in job or ".." in job:
+		print(f"invalid job name {job!r}: no whitespace, no leading '-', no '/' and no '..'", file=sys.stderr)
+		sys.exit(2)
+
+
+def make_work_dir(job, override=None, skip=False):
+	"""Create (mkdir -p) and return the absolute work folder of agent JOB: OVERRIDE, else <work root>/JOB; None when SKIP or when
+	neither an override nor tooling.agent_cache_dir is set."""
+	if skip:
+		return None
+	if override:
+		d = os.path.abspath(os.path.expanduser(os.path.expandvars(override)))
+	else:
+		root = _work_root()
+		if not root:
+			return None
+		if not job or job in (".", "..") or os.sep in job or "/" in job:
+			sys.exit(f"work dir: job name {job!r} is not a plain folder name")
+		d = os.path.join(root, job)
+	os.makedirs(d, exist_ok=True)
+	return d
+
+
+def _dir_size_text(path, limit=200000):
+	"""'N files, X MB' of a folder (scan stops after `limit` entries)."""
+	n = size = 0
+	for dp, _dn, fn in os.walk(path):
+		for f in fn:
+			n += 1
+			try:
+				size += os.lstat(os.path.join(dp, f)).st_size
+			except OSError:
+				pass
+			if n >= limit:
+				return f">{n} files, >{size / 1048576:.1f} MB"
+	return f"{n} files, {size / 1048576:.1f} MB"
+
+
+def remove_work_dir(path):
+	"""Delete the agent work folder PATH when it is a real folder strictly inside the configured root (never the root, never through a
+	symlink, never the root of the filesystem, the home, the project or the state folder). Returns the line to print."""
+	root = _work_root()
+	if not root or not path:
+		return f"work dir kept (no configured root): {path}"
+	rr = os.path.realpath(root)
+	rp = os.path.realpath(path)
+	if os.path.islink(path) or os.path.abspath(path) != rp:
+		return f"work dir kept (symlink): {path}"
+	if not os.path.isdir(rp):
+		return f"work dir already gone: {path}"
+	if rp == rr or not rp.startswith(rr.rstrip(os.sep) + os.sep):
+		return f"work dir kept (not strictly inside {root}): {path}"
+	for prot in (os.path.expanduser("~"), REPO, STATE, os.sep):
+		pp = os.path.realpath(prot)
+		if rp == pp or pp.startswith(rp.rstrip(os.sep) + os.sep):
+			return f"work dir kept (protected folder): {path}"
+	text = _dir_size_text(rp)
+	shutil.rmtree(rp)
+	return f"work dir removed: {path} ({text})"
 
 
 def keep_jobs():
@@ -659,10 +736,11 @@ def build_hint():
 		print("BUILD STALE and no code agent RUNNING -> compile the main build now (%s) | %s" % (TOOLING.get("build_cmd") or "your build", first))
 
 
-def context_cap_installed():
-	"""9.6.0: True when a settings file names context-cap-hook.py (the hook is opt-in)."""
-	for f in (os.path.join(REPO, ".claude", "settings.json"), os.path.join(REPO, ".claude", "settings.local.json"),
-	          os.path.expanduser("~/.claude/settings.json")):
+def context_cap_installed(prov=None):
+	"""9.6.0: True when a hook settings file of the provider object PROV (default: the default provider) names context-cap-hook.py
+	(the hook is opt-in)."""
+	prov = prov or P.get_provider(P.DEFAULT_PROVIDER)
+	for f in (prov.settings_files(REPO) if prov else []):
 		try:
 			with open(f, encoding="utf-8") as fh:
 				if "context-cap-hook" in fh.read():
@@ -682,14 +760,17 @@ def context_cap_off():
 
 
 def context_cap_line():
-	"""Print a warning when a Claude Code session lacks the context-cap hook (silent when disabled or for other providers)."""
+	"""Print a warning when the session's host lacks the context-cap hook (silent when disabled or for hosts without a
+	context-cap example, Provider.CONTEXT_CAP_EXAMPLE)."""
 	if context_cap_off():
 		return
-	if session_provider() not in (None, "claude"):	# T80: only Claude Code has the context-cap hook example; no nag for codex/gemini/... sessions
+	prov = P.get_provider(session_provider() or P.DEFAULT_PROVIDER)
+	if prov is None or not prov.CONTEXT_CAP_EXAMPLE:	# T80: no nag for hosts that have no context-cap hook
 		return
-	if not context_cap_installed():
-		print("CONTEXT CAP hook NOT installed (no context-cap-hook.py in .claude/settings*.json): sub-agents are never told to finish "
-		      "at the cap; merge examples/hooks/claude.settings.context-cap.example.json of the kit into .claude/settings.json")
+	if not context_cap_installed(prov):
+		print("CONTEXT CAP hook NOT installed (no context-cap-hook.py in %s): sub-agents are never told to finish at the cap; "
+		      "merge %s of the kit into %s" % (", ".join(os.path.relpath(f, REPO) if PC.path_under(f, REPO) else f
+		                                                 for f in prov.settings_files(REPO)), prov.CONTEXT_CAP_EXAMPLE, prov.HOOKS_FILE))
 
 
 def lessons_claim_lines():
@@ -789,8 +870,7 @@ CAFFEINE_ACTIONS = ("claim", "agent-add", "proc-add", "after-demo", "brief", "pr
 
 
 def caffeine(minutes=60, quiet=False):
-	"""(Re)start ONE detached keep-awake process owned by the master for MINUTES from now (0 = stop). macOS: `caffeinate -dimsu`;
-	Linux: `systemd-inhibit --what=idle:sleep sleep`; Windows: a Python child calling SetThreadExecutionState; no tool = no-op.
+	"""(Re)start ONE detached keep-awake process owned by the master for MINUTES from now (0 = stop). each OS uses its own keep-awake tool (see platform_compat.py); no tool = no-op.
 	Never shortens a longer keep-awake the master already holds."""
 	argv = keepawake_argv(max(1, int(minutes * 60)))
 	if not argv:
@@ -836,7 +916,7 @@ def caffeine_status():
 
 
 
-CONTEXT_TUNE_USAGE = ("usage: master.py context-tune [--json] [--dry-run] [--ledger FILE] [--apply-claude [--settings FILE]]\n"
+CONTEXT_TUNE_USAGE = ("usage: master.py context-tune [--json] [--dry-run] [--ledger FILE] [--apply MODEL] [--apply-claude [--settings FILE]]\n"
                       "       master.py context-tune --history [N] [--model MODEL] [--json]\n")
 
 
@@ -938,7 +1018,7 @@ def _context_tune_start_load():
 
 
 def _context_tune_history(T, args):
-	"""Print the newest N lines of the tuning history and the active-limit trend per model; return the exit code."""
+	"""Print the newest N lines of the tuning history and the recommendation trend per model; return the exit code."""
 	i = args.index("--history")
 	n = int(args[i + 1]) if i + 1 < len(args) and args[i + 1].isdigit() else 20
 	rows = T.read_history(STATE, n, _opt(args, "--model"))
@@ -957,15 +1037,38 @@ def _context_tune_history(T, args):
 			kept = ", limit %s kept" % _ktok(r["hard"]) if r.get("hard") else ""
 			print("  %s  %-24s skipped: %s%s" % (r.get("ts", "?"), model, r["skipped"], kept))
 		else:
-			state = "changed" if r.get("changed") else ("held" if r.get("held") else "new")
+			state = "applied" if r.get("applied") else ("differs" if r.get("differs") else ("active" if r.get("hard") else "none"))
 			print("  %s  %-24s %s -> %s %-7s (recommended %s, optimum %s)  sessions %s (measured %s)  start %s warm %s "
 			      "+%.1fk/request  restart $%.2f" % (r.get("ts", "?"), model, _ktok(r.get("previous")), _ktok(r.get("hard")), state,
 			      _ktok(r.get("recommended")), _ktok(r.get("optimum")), r.get("sessions", "-"), r.get("measured", "-"),
 			      _ktok(r.get("base")), _ktok(r.get("warm")), float(r.get("growth") or 0) / 1000.0, float(r.get("restart_usd") or 0)))
-		if type(r.get("hard")) is int and (not trend.get(model) or trend[model][-1] != r["hard"]):
-			trend.setdefault(model, []).append(r["hard"])
+		if type(r.get("recommended")) is int and (not trend.get(model) or trend[model][-1] != r["recommended"]):
+			trend.setdefault(model, []).append(r["recommended"])
 	for model, values in sorted(trend.items()):
-		print("  trend %-24s %s" % (model, " -> ".join(_ktok(v) for v in values)))
+		print("  trend %-24s %s (recommended)" % (model, " -> ".join(_ktok(v) for v in values)))
+	return 0
+
+
+def _context_tune_apply(T, doc, model, dry):
+	"""Make the recommendation of MODEL in the tuning document DOC its active limit (not with DRY); print the result and return the exit code."""
+	e = (doc.get("models") or {}).get(model)
+	if not isinstance(e, dict) or type(e.get("recommended")) is not int:
+		sys.stderr.write("context-tune: no recommendation for %s%s\n" % (model, ": " + e["skipped"] if isinstance(e, dict) and e.get("skipped") else
+		                 " (models: %s)" % (", ".join(sorted(doc.get("models") or {})) or "none")))
+		return 2
+	hard, soft = e["recommended"], e.get("recommended_soft") or e["recommended"]
+	if dry:
+		print("apply: %s -> %s hard / %s soft (dry run, nothing written)" % (model, _ktok(hard), _ktok(soft)))
+		return 0
+	try:
+		T.apply_limits(STATE, CONFIG, model, hard, soft, P.write_atomic, provider=e.get("provider") or "")
+	except ValueError as ex:
+		sys.stderr.write("context-tune: %s not changed: %s\n" % (model, ex))
+		return 2
+	print("apply: %s -> %s hard / %s soft (active, applied)" % (model, _ktok(hard), _ktok(soft)))
+	win = T.native_window_update(PROJECT, CONFIG, e.get("provider"), model, hard, P)
+	if win:
+		print("apply: native window %s %s -> %s in %s (open sessions need a restart)" % (model, win["old"], win["new"], win["path"]))
 	return 0
 
 
@@ -975,12 +1078,13 @@ def context_tune_cmd(args):
 	Reads <state>/session-stats.jsonl (or FILE), prints per model the inputs (sessions, start and warm-up context, growth, restart
 	cost) and the result (optimum, recommended and active limit, cost per useful request), or the JSON document, and saves it to
 	<state>/context-limits.json plus one history line per model unless --dry-run. --history [N] prints the newest N history lines
-	and the trend instead. --apply-claude also writes `modelSettings.<model>.autoCompactWindow` for the Claude models into the Claude
+	and the recommendation trend instead. The tuning only recommends: `--apply MODEL` makes the recommended hard and soft limit of MODEL its active
+	limit (also when the tuning is off; a native Claude window that is already set in the settings file moves with it). --apply-claude also writes `modelSettings.<model>.autoCompactWindow` for the Claude models into the Claude
 	settings file (default: main_context.auto_compact.claude_settings, else .claude/settings.local.json).
 	Returns the exit code (2 = bad arguments or unwritable settings file).
 	"""
 	T = _submod("context_tuning")
-	known = ("--json", "--dry-run", "--apply-claude", "--ledger", "--settings", "--history", "--model")
+	known = ("--json", "--dry-run", "--apply", "--apply-claude", "--ledger", "--settings", "--history", "--model")
 	bad = [a for i, a in enumerate(args) if a.startswith("-") and a not in known]
 	if bad:
 		sys.stderr.write(CONTEXT_TUNE_USAGE + "  unknown option: %s\n" % bad[0])
@@ -990,15 +1094,16 @@ def context_tune_cmd(args):
 	dry = "--dry-run" in args
 	main_cfg = CONFIG.get("main_context") if isinstance(CONFIG.get("main_context"), dict) else {}
 	ledger = _opt(args, "--ledger")
+	apply_model = _opt(args, "--apply", usage=CONTEXT_TUNE_USAGE)
 	doc = T.run_tune(STATE, CONFIG, P, ledger=ledger, save=not dry)
 	if "--json" in args:
 		print(json.dumps(doc, indent=1, sort_keys=True))
 	else:
 		models = doc.get("models") or {}
 		tune = T.tune_config(CONFIG)
-		tuned = sum(1 for e in models.values() if e.get("hard"))
+		tuned = sum(1 for e in models.values() if type(e.get("recommended")) is int)
 		compact = doc.get("mode") == "compact"
-		print("context-tune: %d model(s), %d with a limit, from %d ledger row(s); restart = %s%s" % (
+		print("context-tune: %d model(s), %d with a recommendation, from %d ledger row(s); restart = %s%s" % (
 		      len(models), tuned, doc.get("ledger_rows", 0),
 		      "compaction" if compact else "new session (warm-up %d requests + handover)" % tune["warmup_requests"],
 		      "" if dry else " -> " + T.tuned_path(STATE)))
@@ -1018,20 +1123,29 @@ def context_tune_cmd(args):
 			print("    inputs: start %s, useful work from %s, growth +%.1fk/request, output %d/request, restart $%.2f (%s) + %d "
 			      "request(s) at the limit" % (_ktok(e["base"]), _ktok(e["warm"]), e["growth"] / 1000.0, e.get("output_per_request", 0),
 			      e["restart_usd"], "summary + cache write" if compact else "warm-up + handover output", e.get("handover_requests", 0)))
-			state = "unchanged" if e.get("previous") == e["hard"] else ("new" if e.get("previous") is None else "changed")
-			if e.get("held") and e.get("recommended") != e["hard"]:
-				state = "held: recommendation within %g %%" % (100.0 * float(tune["change_threshold"]))
-			print("    result: optimum %s -> recommended %s (floor %s, ceiling %s, window %s); active hard %s -> %s soft %s (%s)" % (
-			      _ktok(e["optimum"]), _ktok(e["recommended"]), _ktok(e["floor"]), _ktok(e["ceiling"]), _ktok(e.get("window")),
-			      _ktok(e["previous"]) if e.get("previous") else "unset", _ktok(e["hard"]), _ktok(e["soft"]), state))
-			print("    cost per useful request: $%.3f at the ceiling -> $%.3f at the active limit (-%.1f%%)" % (
-			      e["usd_per_request_at_ceiling"], e["usd_per_request"], e["saving_pct"]))
+			if e.get("hard"):
+				active = "active %s hard / %s soft%s" % (_ktok(e["hard"]), _ktok(e["soft"]), " (applied)" if e.get("applied") else "")
+				active += "; the recommendation differs by more than %g %%" % (100.0 * float(tune["change_threshold"])) if e.get("differs") else ""
+			else:
+				active = "no active limit (the configured limits apply)"
+			print("    recommended: %s hard / %s soft (optimum %s, floor %s, ceiling %s, window %s); %s" % (
+			      _ktok(e["recommended"]), _ktok(e.get("recommended_soft")), _ktok(e["optimum"]), _ktok(e["floor"]), _ktok(e["ceiling"]),
+			      _ktok(e.get("window")), active))
+			print("    cost per useful request: $%.3f at the ceiling -> $%.3f at the recommended limit (-%.1f%%)%s" % (
+			      e["usd_per_request_at_ceiling"], e["usd_per_request_recommended"], e["saving_pct"],
+			      "; $%.3f at the active limit" % e["usd_per_request"] if e.get("usd_per_request") is not None else ""))
+			if not (e.get("hard") == e["recommended"] and e.get("soft") == e.get("recommended_soft")):
+				print("    apply: master.py context-tune --apply %s" % model)
 		provs = sorted({e.get("provider") for e in models.values() if e.get("provider")})
 		for p in provs:
-			if p in T.COMPACT_SETTINGS:
-				print("  native auto-compaction (%s): %s" % (p, T.COMPACT_SETTINGS[p]))
+			if T.compact_setting(p):
+				print("  native auto-compaction (%s): %s" % (p, T.compact_setting(p)))
+	if apply_model is not None:
+		rc = _context_tune_apply(T, doc, apply_model, dry)
+		if rc:
+			return rc
 	if "--apply-claude" in args:
-		target = _opt(args, "--settings") or T.compact_config(main_cfg)["claude_settings"] or os.path.join(".claude", "settings.local.json")
+		target = _opt(args, "--settings") or T.compact_config(main_cfg)["claude_settings"] or P.provider("claude").COMPACT_SETTINGS_FILE
 		path = target if os.path.isabs(target) else os.path.join(PROJECT, target)
 		windows = T.claude_windows(doc, CONFIG, P.saved_settings(STATE, CONFIG), P)
 		try:
@@ -1242,17 +1356,16 @@ def tooling_main(cmd, args):
 		file_locks_list()
 	elif cmd == "dashboard":
 		dash = os.path.join(KIT_DIR, "dashboard.py")
-		# 10.8.1: one-shot modes (--json/--once/--html) are time-boxed ($MASTER_DASHBOARD_TIMEOUT, default 120 s) so a hung snapshot
+		# 10.8.1: the one-shot mode (--json) is time-boxed ($MASTER_DASHBOARD_TIMEOUT, default 120 s) so a hung snapshot
 		# cannot hold the caller's pipes forever; the server mode runs until stopped.
-		one_shot = any(a in args for a in ("--json", "--once", "--html"))
+		one_shot = "--json" in args
 		try:
 			limit = float(os.environ.get("MASTER_DASHBOARD_TIMEOUT") or 120) if one_shot else None
 		except ValueError:
 			limit = 120.0
 		try:
 			rc = subprocess.run([sys.executable, "-I", dash] + args, timeout=limit,
-			                    env=dict(os.environ, SESSION_MASTER_PROJECT_DIR=PROJECT, CLAUDE_PROJECT_DIR=PROJECT,
-			                             SESSION_MASTER_DIR=STATE, CLAUDE_MASTER_DIR=STATE)).returncode
+			                    env=P.child_env(PROJECT, STATE)).returncode
 		except subprocess.TimeoutExpired:
 			sys.exit("dashboard: no result after %.0f s (MASTER_DASHBOARD_TIMEOUT); stopped" % limit)
 		sys.exit(rc)
@@ -1309,8 +1422,10 @@ def tooling_main(cmd, args):
 		else:
 			handover_stale_line(always=True)
 	elif cmd == "archive" and args:
+		keep_dir = "--keep-dir" in args
+		args = [a for a in args if a != "--keep-dir"]
 		before = _opt(args, "--orphaned-before")
-		archive(tuple(args), before)
+		archive(tuple(args), before, keep_dir=keep_dir)
 	elif cmd == "fence":
 		print(current_fence_token())
 	elif cmd == "context-tune":	# 10.9.0
@@ -1337,7 +1452,9 @@ def tooling_main(cmd, args):
 		model = _opt(args, "--model", "mid")
 		reason = _opt(args, "--model-reason") or _opt(args, "--fable-reason")
 		register_only = "--register-only" in args	# 10.10.0
-		args = [a for a in args if a != "--register-only"]
+		no_wd = "--no-work-dir" in args
+		args = [a for a in args if a not in ("--register-only", "--no-work-dir")]
+		wd_opt = _opt(args, "--work-dir")
 		write = _opt(args, "--write")
 		if register_only and write:
 			sys.exit("--register-only and --write exclude each other")
@@ -1348,7 +1465,7 @@ def tooling_main(cmd, args):
 		if args:
 			sys.exit("usage: master.py brief JOB [options] (see master.py help brief); unknown argument(s): " + " ".join(args) + "; nothing registered")
 		brief(job, model, board, owner, reg, continues, parse_tasks(task) if task else None, provider=provider, reason=reason, repo=repo,
-		      register_only=register_only, write=write)
+		      register_only=register_only, write=write, work_dir=wd_opt, no_work_dir=no_wd)
 	elif cmd == "brief-check" and len(args) == 1:
 		brief_check(args[0])
 	else:

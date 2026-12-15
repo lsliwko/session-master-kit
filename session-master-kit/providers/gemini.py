@@ -1,0 +1,841 @@
+#!/usr/bin/env python3
+"""Gemini CLI and Antigravity (agy): every Gemini-specific constant and function of the kit (interface and defaults: Provider in providers/base.py).
+
+Python 3.8+ standard library only. Shared helpers are reached as `self.P.<name>` (the live view of providers/__init__.py),
+so test patches on providers/__init__.py still apply.
+"""
+import datetime
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+
+from provider_base import Provider
+
+
+class GeminiProvider(Provider):
+	"""The Gemini CLI and Antigravity (agy) provider."""
+
+	NAME = "gemini"
+	LABEL = "Gemini / Antigravity"
+	HOOKS_FILE = ".agents/hooks.json"
+	BINS = ("agy", "gemini", "antigravity")
+	DIRS = ("~/.gemini",)
+	ENVS = ("ANTIGRAVITY_CONVERSATION_ID", "GEMINI_SESSION_ID", "GEMINI_API_KEY")
+	SESSION_ENVS = ("ANTIGRAVITY_CONVERSATION_ID", "GEMINI_SESSION_ID", "GEMINI_SESSION_PID")
+	SESSION_ID_ENVS = ("ANTIGRAVITY_CONVERSATION_ID", "GEMINI_SESSION_ID")
+	PID_ENVS = ("GEMINI_SESSION_PID",)
+	PROJECT_DIR_ENVS = ("GEMINI_PROJECT_DIR",)
+	MASTER_DIR_ENVS = ("GEMINI_MASTER_DIR",)
+	SUBAGENT_CLI = "gemini -p"
+	TIERS = {"top": "pro", "mid": "flash", "light": "flash_lite", "deep": "pro-high"}
+	PRICING = {
+		"gemini-4": (2.5, 0.25, 2.5, 15.0),
+		"gemini-2.5-pro": (1.25, 0.31, 1.25, 10.0),
+		"gemini-2.5-flash": (0.15, 0.0375, 0.15, 0.6),
+		"flash-lite": (0.075, 0.019, 0.075, 0.3),
+		"flash": (0.3, 0.075, 0.3, 1.2),
+		"pro": (2.5, 0.25, 2.5, 15.0),
+	}
+	KNOWN_MODELS = ["gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-3.5-flash-lite"]
+	EXEMPT_AGENT_TYPES = ("research", "browser", "image-generator")
+	MODEL_KEYWORDS = ("gemini", "flash", "neon", "pro-high")
+	SKILL_PATH = ".gemini/skills/session-master-handover/SKILL.md"
+	PROJECT_DIRS = (".agents", ".gemini")	# Antigravity, Gemini CLI
+	INSTRUCTION_FILES = ("GEMINI.md",)
+	SKILL_LABEL = "Gemini CLI / Antigravity"
+	COMPACT_COMMAND = "/compress"
+	COMPACT_SETTING = "model.compressionThreshold = <hard / model window> in the Gemini CLI settings.json (fraction; restart needed)"
+	MODEL_WINDOWS = {"gemini": 1000000}
+	HELPER_CLI = {"bins": ("gemini",), "model": "", "model_flag": ["-m"], "argv": ["-p", "{prompt}"]}
+	ALIASES = ("agy", "antigravity")
+	HOOK_TEMPLATE_HOSTS = {"antigravity": "gemini", "gemini-cli": "gemini"}	# installer --provider names -> this provider
+	_HOOK_HOST_FILES = {"gemini-cli": ".gemini/settings.json"}	# hook settings file per installer host when it differs from HOOKS_FILE
+	HELPER_PRIORITY = 3
+	CHART_LABEL = "Gemini"
+	DEFAULT_RULE = {
+		"complexity": "very_high",
+		"instructions": "Large-context codebase/doc research, visual/image work, web lookups, and synthesis.",
+	}
+	QUOTA_SOURCE = "antigravity-log"
+	QUOTA_CACHE = ("agy-usage-cache.json", "agy", 120)	# written by _probe_gemini_agy_usage
+	PROTOCOLS = ("antigravity", "gemini-cli")
+	PROTOCOL_FEATURES = {"antigravity": ("queued_nudges",)}	# Antigravity cannot inject text after a tool call: nudges wait for the next turn
+	TRANSCRIPT_FORMATS = ("antigravity", "gemini-cli")
+	EVENT_FORMATS = ("antigravity", "gemini-cli")
+	DOC_FORMATS = ("gemini-cli",)	# transcript formats that are one JSON document (doc_messages) instead of one JSON record per line
+	SNIFF_PRIORITY = 10	# asked first when a transcript format is guessed
+	HOOK_DETECT_PRIORITY = 10	# asked first when a hook payload is recognised
+	TRANSCRIPT_DIR_ENVS = ("ANTIGRAVITY_BRAIN_DIR", "GEMINI_TRANSCRIPTS_DIR", "GEMINI_CLI_TRANSCRIPTS_DIR")
+
+	TOOL_ALIASES = {
+		# Antigravity
+		"run_command": "Bash",
+		"edit_file": "Edit",
+		"write_file": "Write",
+		"read_file": "Read",
+		"invoke_subagent": "Agent",
+		"send_message": "SendMessage",
+		"search_web": "WebSearch",
+		"manage_task": "TaskOutput",
+		"manage_subagents": "TaskOutput",
+		# Gemini CLI
+		"run_shell_command": "Bash",
+		"replace": "Edit",
+		"read_many_files": "Read",
+		"google_web_search": "WebSearch",
+		"web_fetch": "WebFetch",
+		"search_file_content": "Grep",
+		"list_directory": "Glob",
+	}
+	COMMAND_TOOLS = ("run_shell_command",)	# tool names whose arguments hold the shell command
+	FILE_TOOLS = ("replace", "write_file", "read_file")	# tool names whose arguments hold a file path
+
+	def detect_cmd(self, n, tail, stem):
+		"""True when the executable name N (with the script arguments TAIL, script file stem STEM) is the agy / gemini CLI."""
+		if n in ("agy", "gemini", "antigravity"):
+			return True
+		if n in ("node", "bun") and any(re.search(r"/(@google/)?gemini-cli/|/gemini(\.js|\.mjs)?$|/antigravity(/|$)", t) for t in tail):
+			return True
+		return n in ("python", "python3") and stem in ("gemini", "gemini-cli", "antigravity", "agy")
+
+	def host_detected(self, host):
+		"""True when the Antigravity / Gemini CLI host named HOST ("antigravity" | "gemini-cli") is installed (installer --provider detection)."""
+		if host == "antigravity":
+			return shutil.which("agy") or shutil.which("antigravity")
+		return shutil.which("gemini") or os.path.isdir(os.path.join(os.path.expanduser("~"), ".gemini"))
+
+	def hook_file(self, host):
+		"""Return the hook settings file of HOST: .gemini/settings.json for the Gemini CLI, HOOKS_FILE for Antigravity."""
+		return self._HOOK_HOST_FILES.get(host) or self.HOOKS_FILE
+
+	# ---- quota ----
+
+	def quota_native(self, quota, state_dir, config, now, force_refresh=False):
+		"""Return (answer, recovered note): `agy usage`, else the Antigravity CLI log, else the recent rate-limit error scan."""
+		probe = self._probe_gemini_agy_usage(quota, state_dir=state_dir, config=config, now=now, force_refresh=force_refresh)
+		note = ""
+		if probe is None:
+			native = self._probe_gemini_native(quota, now=now)
+			if isinstance(native, dict):
+				if native.get("remaining_pct") is not None:
+					probe = native
+				elif native.get("recovered_note"):
+					note = native["recovered_note"]
+		if probe is None:
+			probe = quota._probe_recent_rate_limit_errors(self.NAME, now=now)
+		return probe, note
+
+	def rate_limit_paths(self, now):
+		"""Return the Antigravity transcripts (~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl; $GEMINI_HOME)."""
+		home = os.path.expanduser(os.environ.get("GEMINI_HOME") or "~/.gemini")
+		return glob.glob(os.path.join(home, "antigravity", "brain", "*", ".system_generated", "logs", "transcript.jsonl"))
+
+	def quota_resets_ok(self, data, now):
+		"""`agy usage` may list resets that happened before the fetch (already reflected); a reset after it, or a bad epoch, makes it stale."""
+		epochs = data.get("reset_epochs", [])
+		return isinstance(epochs, list) and not any(
+			type(epoch) not in (int, float) or not 0 < epoch < float("inf") or data["fetched_at"] < epoch <= now for epoch in epochs)
+
+	_GLOG_LINE_RE = re.compile(r"^([IWEF])(\d{2})(\d{2})\s+(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?\s+")
+	_RESET_IN_RE = re.compile(r"Resets in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?", re.I)
+
+	def _parse_glog_epoch(self, month_s, day_s, hh_s, mm_s, ss_s, now_ts):
+		"""Epoch seconds of a glog timestamp (no year): the current year, or the previous one near a year boundary."""
+		try:
+			now_dt = datetime.datetime.fromtimestamp(now_ts)
+			year = now_dt.year
+			dt = datetime.datetime(year, int(month_s), int(day_s), int(hh_s), int(mm_s), int(ss_s))
+			# Handle year boundary (e.g. Dec 31 log read on Jan 1)
+			if dt.timestamp() > now_ts + 86400.0 * 7:
+				dt = dt.replace(year=year - 1)
+			return dt.timestamp()
+		except Exception:
+			return None
+
+	def _find_agy_bin(self):
+		"""Locate the Antigravity CLI binary (`agy`), respecting AGY_BIN and GEMINI_HOME isolation."""
+		if "AGY_BIN" in os.environ:
+			val = str(os.environ.get("AGY_BIN") or "").strip()
+			if val.lower() in ("", "0", "none", "false", "off"):
+				return None
+			p = os.path.expanduser(val)
+			return p if (os.path.isfile(p) and os.access(p, os.X_OK)) else None
+		if "GEMINI_HOME" in os.environ:
+			return self.P.PC.find_program("agy", (os.path.join(os.environ["GEMINI_HOME"], "bin"),))
+		return self.P.PC.find_program("agy", ("$PATH", "~/.gemini/bin"))
+
+	def _parse_agy_usage_json(self, quota, raw_text, now_ts):
+		"""Parse `agy usage --json` output into a normalized Gemini quota probe dict."""
+		txt = str(raw_text or "").strip()
+		if not txt:
+			return None
+		idx = txt.find("{")
+		if idx < 0:
+			return None
+		try:
+			doc = json.loads(txt[idx:])
+		except Exception:
+			return None
+		if not isinstance(doc, dict):
+			return None
+		cmd = doc.get("command")
+		data = cmd.get("data") if isinstance(cmd, dict) else None
+		groups = data.get("groups") if isinstance(data, dict) else None
+		if not isinstance(groups, list) or not groups:
+			return None
+
+		gem_group = None
+		for grp in groups:
+			if not isinstance(grp, dict):
+				continue
+			gname = str(grp.get("name") or "").lower()
+			buckets = grp.get("buckets") if isinstance(grp.get("buckets"), list) else []
+			if "gemini" in gname or any(str((b or {}).get("id") or "").lower().startswith("gemini") for b in buckets if isinstance(b, dict)):
+				gem_group = grp
+				break
+		if gem_group is None and len(groups) == 1 and isinstance(groups[0], dict):
+			gem_group = groups[0]
+		if not isinstance(gem_group, dict):
+			return None
+
+		buckets = gem_group.get("buckets") if isinstance(gem_group.get("buckets"), list) else []
+		windows = []
+		for b in buckets:
+			if not isinstance(b, dict):
+				continue
+			frac = b.get("remaining_fraction")
+			if frac is None and b.get("remaining_pct") is not None:
+				try:
+					frac = float(b["remaining_pct"]) / 100.0
+				except (TypeError, ValueError):
+					frac = None
+			if frac is None:
+				continue
+			try:
+				rem_pct = round(max(0.0, min(100.0, float(frac) * 100.0)), 1)
+			except (TypeError, ValueError):
+				continue
+			used_pct = round(max(0.0, min(100.0, 100.0 - rem_pct)), 1)
+			win_lbl = str(b.get("window") or b.get("id") or "window").strip()
+			reset_ep = quota._parse_iso_epoch(b.get("reset_time") or b.get("resets_at"))
+			windows.append({
+				"slot": str(b.get("id") or win_lbl),
+				"window": win_lbl,
+				"used_pct": used_pct,
+				"remaining_pct": rem_pct,
+				"resets_at": quota._fmt_epoch_iso(reset_ep) if reset_ep else "",
+				"resets_epoch": reset_ep,
+			})
+		if not windows:
+			return None
+
+		best = min(windows, key=lambda w: (w["remaining_pct"], 0 if w["window"] == "weekly" else 1))
+		group_name = str(gem_group.get("name") or "Gemini Models").strip()
+		win_parts = [f"{w['window']}: {w['used_pct']:.0f}% used ({w['remaining_pct']:.0f}% left)" for w in windows]
+		detail = f"Antigravity ({group_name}) · " + " · ".join(win_parts)
+		clean_windows = [{k: v for k, v in w.items() if k != "resets_epoch"} for w in windows]
+		reset_epochs = [w["resets_epoch"] for w in windows if w.get("resets_epoch")]
+		return {
+			"remaining_pct": best["remaining_pct"],
+			"window": best["window"],
+			"resets_at": best["resets_at"],
+			"source": "agy-usage",
+			"plan": "",
+			"windows": clean_windows,
+			"detail": detail,
+			"_reset_epochs": reset_epochs,
+		}
+
+	def _probe_gemini_agy_usage(self, quota, state_dir=None, config=None, now=None, force_refresh=False):
+		"""Query Antigravity CLI (`agy usage --json`) for authoritative Gemini weekly/5h quota, with on-disk caching."""
+		agy_bin = self._find_agy_bin()
+		if not agy_bin:
+			return None
+		now_ts = time.time() if now is None else float(now)
+		pq_cfg = (config or {}).get("provider_quotas") if isinstance(config, dict) else None
+		ttl = 120.0
+		if isinstance(pq_cfg, dict) and pq_cfg.get("agy_cache_ttl_seconds") is not None:
+			try:
+				ttl = max(0.0, float(pq_cfg["agy_cache_ttl_seconds"]))
+			except (TypeError, ValueError):
+				ttl = 120.0
+		err_ttl = min(30.0, ttl) if ttl > 0 else 0.0
+		cache_path = os.path.join(state_dir, "agy-usage-cache.json") if state_dir else None
+
+		if cache_path and not force_refresh and (ttl > 0 or quota.cache_only()):
+			try:
+				with open(cache_path, encoding="utf-8") as f:
+					cached = json.load(f)
+				if isinstance(cached, dict) and cached.get("agy_bin") == agy_bin:
+					fetched_at = float(cached.get("fetched_at") or 0.0)
+					age = now_ts - fetched_at
+					if cached.get("error"):
+						if 0.0 <= age < err_ttl:
+							return None
+					elif isinstance(cached.get("probe"), dict) and 0.0 <= age < quota._cache_limit(ttl):
+						reset_eps = cached.get("reset_epochs") or []
+						expired_reset = any(fetched_at < float(ep) <= now_ts for ep in reset_eps if ep)
+						if not expired_reset:
+							return dict(cached["probe"])
+			except Exception:
+				pass
+		if quota.cache_only():	# 10.8.1: hooks never run `agy usage` (~3 s, 10 s timeout); dashboard/CLI refresh the cache
+			return None
+
+		parsed = None
+		try:
+			proc = subprocess.run([agy_bin, "usage", "--json"], capture_output=True, timeout=10, **self.P.PC.text_kwargs())
+			if proc.returncode == 0 and (proc.stdout or "").strip():
+				parsed = self._parse_agy_usage_json(quota, proc.stdout, now_ts)
+		except Exception:
+			parsed = None
+
+		if cache_path:
+			try:
+				os.makedirs(state_dir, exist_ok=True)
+				if parsed is not None:
+					reset_eps = parsed.pop("_reset_epochs", [])
+					entry = {"fetched_at": now_ts, "agy_bin": agy_bin, "probe": parsed, "reset_epochs": reset_eps}
+				else:
+					entry = {"fetched_at": now_ts, "agy_bin": agy_bin, "error": True}
+				self.P.write_atomic(cache_path, json.dumps(entry))	# 10.8.1: unique tmp + fsync + replace_retry
+			except Exception:
+				if parsed is not None:
+					parsed.pop("_reset_epochs", None)
+		elif parsed is not None:
+			parsed.pop("_reset_epochs", None)
+		return parsed
+
+	def _probe_gemini_native(self, quota, now=None):
+		"""Inspect Antigravity/Gemini local CLI logs for HTTP 429 RESOURCE_EXHAUSTED cooldown & recovery (zero network)."""
+		now_ts = time.time() if now is None else float(now)
+		gem_home = os.path.expanduser(os.environ.get("GEMINI_HOME") or "~/.gemini")
+		log_files = glob.glob(os.path.join(gem_home, "antigravity", "log", "cli-*.log"))
+		cli_link = os.path.join(gem_home, "antigravity", "cli.log")
+		if not log_files and os.path.isfile(cli_link):
+			log_files = [cli_link]
+		if not log_files:
+			return None
+		log_files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+
+		latest_err_ts = None
+		latest_reset_epoch = None
+		latest_ok_ts = None
+		for fp in log_files[:2]:
+			try:
+				size = os.path.getsize(fp)
+				with open(fp, "rb") as f:
+					if size > 524288:
+						f.seek(size - 524288)
+						f.readline()
+					lines = f.read().decode("utf-8", errors="ignore").splitlines()
+			except Exception:
+				continue
+			for line in lines:
+				m = self._GLOG_LINE_RE.match(line)
+				if not m:
+					continue
+				lvl, mo, dy, hh, mm, ss = m.groups()
+				ts = self._parse_glog_epoch(mo, dy, hh, mm, ss, now_ts)
+				if ts is None:
+					continue
+				if ("RESOURCE_EXHAUSTED" in line or "HTTP 429" in line or "Individual quota reached" in line):
+					if latest_err_ts is None or ts >= latest_err_ts:
+						latest_err_ts = ts
+						rm = self._RESET_IN_RE.search(line)
+						if rm and any(rm.groups()):
+							hrs = int(rm.group(1) or 0)
+							mins = int(rm.group(2) or 0)
+							secs = int(rm.group(3) or 0)
+							latest_reset_epoch = ts + hrs * 3600 + mins * 60 + secs
+						else:
+							latest_reset_epoch = None
+				elif lvl == "I" and ("streamGenerateContent" in line or "generateContent" in line):
+					if latest_ok_ts is None or ts >= latest_ok_ts:
+						latest_ok_ts = ts
+
+		if latest_err_ts is None:
+			return None
+
+		recovered_by_request = (latest_ok_ts is not None) and (latest_ok_ts > latest_err_ts)
+		active_cooldown = (
+			(not recovered_by_request)
+			and (
+				(latest_reset_epoch is not None and latest_reset_epoch > now_ts)
+				or (latest_reset_epoch is None and (now_ts - latest_err_ts) <= 3600.0)
+			)
+		)
+		if active_cooldown:
+			resets_str = quota._fmt_epoch_iso(latest_reset_epoch) if latest_reset_epoch else ""
+			detail = "Antigravity quota reached (429)" + (f" · resets {resets_str}" if resets_str else "")
+			return {
+				"remaining_pct": 0.0,
+				"window": "rolling",
+				"resets_at": resets_str,
+				"source": "antigravity-log",
+				"detail": detail,
+			}
+		# Recent 429 within last 24h that has already reset/recovered: surface context without falsely marking exhausted
+		if (now_ts - latest_err_ts) <= 86400.0:
+			ref_str = quota._fmt_epoch_iso(latest_reset_epoch or latest_err_ts)
+			return {
+				"recovered_note": f"Last 429 reset {ref_str} (active)",
+				"last_reset_at": ref_str,
+			}
+		return None
+
+	# ---- session discovery ----
+
+	def _brain_dirs(self):
+		"""Return the Antigravity `brain` folders that hold session transcripts (the environment override, else the existing ones under ~/.gemini)."""
+		env = os.environ.get("ANTIGRAVITY_BRAIN_DIR") or os.environ.get("GEMINI_TRANSCRIPTS_DIR")
+		if env:
+			return [os.path.expanduser(env)]
+		home = os.path.expanduser("~")
+		out = []
+		for sub in ("antigravity", "antigravity-ide", "antigravity-cli"):
+			d = os.path.join(home, ".gemini", sub, "brain")
+			if os.path.isdir(d):
+				out.append(d)
+		return out
+
+	def _cli_chat_dirs(self):
+		"""Return the folders that hold Gemini CLI chat files (the environment override, else ~/.gemini/tmp when it exists)."""
+		env = os.environ.get("GEMINI_CLI_TRANSCRIPTS_DIR")
+		if env:
+			return [os.path.expanduser(env)]
+		root = os.path.join(os.path.expanduser("~"), ".gemini", "tmp")
+		return [root] if os.path.isdir(root) else []
+
+	def _subagent_ids(self, path):
+		"""Find subagent conversationIds launched via invoke_subagent in an Antigravity transcript."""
+		found = []
+		try:
+			with open(path, encoding="utf-8", errors="replace") as f:
+				text = f.read()
+		except OSError:
+			return found
+		# Look for conversationId values returned after invoke_subagent (handles both raw JSON and JSON-escaped strings)
+		for m in re.finditer(r'\\?"conversationId\\?"\s*:\s*\\?"([0-9a-f-]{8,})\\?"', text):
+			cid = m.group(1)
+			if cid not in found:
+				found.append(cid)
+		return found
+
+	def discover(self, project_dir):
+		"""Return the Antigravity and Gemini CLI session records of PROJECT_DIR (same shape as the claude provider's discover)."""
+		sessions = []
+		subagent_cids = set()
+		by_cid = {}
+		for bdir in self._brain_dirs():
+			for p in glob.glob(os.path.join(bdir, "*", ".system_generated", "logs", "transcript.jsonl")):
+				cid = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(p))))
+				by_cid[cid] = p
+		# Identify subagent transcripts referenced by parent conversations
+		parent_subs = {}
+		for cid, p in by_cid.items():
+			if not self.P._file_mentions_project(p, project_dir):
+				continue
+			subs = [s for s in self._subagent_ids(p) if s != cid and s in by_cid]
+			if subs:
+				parent_subs[cid] = subs
+				subagent_cids.update(subs)
+		for cid, p in by_cid.items():
+			if cid in subagent_cids:
+				continue
+			if not self.P._file_mentions_project(p, project_dir):
+				continue
+			files = [(p, "session")]
+			for scid in parent_subs.get(cid, []):
+				files.append((by_cid[scid], "agent:" + scid[:8]))
+			try:
+				mt = os.path.getmtime(p)
+			except OSError:
+				mt = 0
+			sessions.append({"provider": "gemini", "sid": cid, "main_path": p, "mtime": mt, "files": files})
+
+		# Gemini CLI JSON sessions (~/.gemini/tmp/<hash>/chats/session-*.json)
+		proj_hash = hashlib.sha256(os.path.abspath(project_dir).encode("utf-8")).hexdigest()
+		for gdir in self._cli_chat_dirs():
+			for p in glob.glob(os.path.join(gdir, "*", "chats", "session-*.json")):
+				parent_hash = os.path.basename(os.path.dirname(os.path.dirname(p)))
+				if parent_hash != proj_hash and not self.P._file_mentions_project(p, project_dir):
+					continue
+				sid = os.path.splitext(os.path.basename(p))[0]
+				try:
+					mt = os.path.getmtime(p)
+				except OSError:
+					mt = 0
+				sessions.append({"provider": "gemini", "sid": sid, "main_path": p, "mtime": mt, "files": [(p, "session")]})
+		return sessions
+
+	# ---- hook wire formats (Antigravity and Gemini CLI) ----
+
+	def detect_protocol(self, data):
+		"""Return "antigravity" or "gemini-cli" when the hook payload DATA has the Antigravity / Gemini CLI shape, else None."""
+		if "toolCall" in data or "hookEventName" in data or "conversationId" in data or "workspacePaths" in data:
+			return "antigravity"
+		if data.get("hook_event_name") in ("BeforeTool", "AfterTool", "BeforeAgent", "AfterAgent", "PreCompress"):
+			return "gemini-cli"
+		return None
+
+	def normalize(self, proto, data, norm):
+		"""Fill the Claude-style keys of NORM from the Antigravity payload DATA (PROTO "antigravity"); returns NORM. Gemini CLI payloads (None) use the shared path."""
+		if proto != "antigravity":
+			return None
+		tc = data.get("toolCall") if isinstance(data.get("toolCall"), dict) else {}
+		raw_tool = tc.get("name") or data.get("tool_name") or ""
+		raw_args = tc.get("args") if isinstance(tc.get("args"), dict) else (data.get("tool_input") or {})
+		canon = self.P.canonical_tool_name(raw_tool)
+		inp = dict(raw_args)
+		if raw_tool == "run_command":
+			inp.setdefault("command", raw_args.get("CommandLine") or "")
+		elif raw_tool in ("edit_file", "write_file", "read_file"):
+			inp.setdefault("file_path", raw_args.get("Path") or "")
+		elif raw_tool == "invoke_subagent":
+			inp.setdefault("subagent_type", raw_args.get("TypeName") or "")
+			inp.setdefault("prompt", raw_args.get("Prompt") or "")
+			inp.setdefault("description", raw_args.get("Role") or "")
+		if canon:
+			norm["tool_name"] = canon
+			norm["raw_tool_name"] = raw_tool
+			norm["tool_input"] = inp
+		if "transcriptPath" in data:
+			norm.setdefault("transcript_path", data.get("transcriptPath"))
+		if "conversationId" in data:
+			norm.setdefault("session_id", data.get("conversationId"))
+		if "lastUserInput" in data:
+			norm.setdefault("prompt", data.get("lastUserInput"))
+		if "continuationActive" in data:
+			norm.setdefault("stop_hook_active", bool(data.get("continuationActive")))
+		if "hookEventName" in data:
+			norm.setdefault("hook_event_name", data.get("hookEventName"))
+		return norm
+
+	def emit_pre_tool(self, protocol, denied_reason=None, allow_reason=None, default_decision="allow"):
+		"""Answer a PreToolUse hook in the Antigravity / Gemini CLI format; returns the exit code (0)."""
+		if protocol == "antigravity":
+			if denied_reason:
+				print(json.dumps({"decision": "deny", "reason": denied_reason}))
+			else:
+				decision = default_decision if default_decision in ("allow", "ask", "force_ask") else "allow"
+				out = {"decision": decision}
+				if allow_reason:
+					out["reason"] = allow_reason
+				print(json.dumps(out))
+			return 0
+		if denied_reason:
+			print(json.dumps({"decision": "deny", "reason": denied_reason}))
+		else:
+			print(json.dumps({"decision": "allow"}))
+		return 0
+
+	def emit_post_tool_noop(self, protocol):
+		"""Answer a PostToolUse hook with nothing to say: `{}` for Antigravity, nothing for Gemini CLI. Returns 0."""
+		if protocol == "antigravity":
+			print("{}")
+		return 0
+
+	def emit_context(self, protocol, event_name, text):
+		"""Emit injected context in the Antigravity format; Gemini CLI uses the default format."""
+		if protocol != "antigravity":
+			return super().emit_context(protocol, event_name, text)
+		if not text:
+			print("{}")
+			return 0
+		print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": text}}]}))
+		return 0
+
+	def emit_stop(self, protocol, text, block=False):
+		"""Emit a Stop-hook reminder in the Antigravity format; Gemini CLI uses the default format."""
+		if protocol != "antigravity":
+			return super().emit_stop(protocol, text, block)
+		if not text:
+			print("{}")
+			return 0
+		print(json.dumps({"decision": "continue", "reason": text}))
+		return 0
+
+	# ---- nudges queued for the next PreInvocation (Antigravity has no way to inject text after a tool call) ----
+
+	def repeat_invocation(self, protocol, data):
+		"""True for an Antigravity PreInvocation after the first model call of a turn (invocationNum != 0)."""
+		return protocol == "antigravity" and int(data.get("invocationNum") or 0) != 0
+
+	def shell_default(self, protocol, data, config):
+		"""Return config "antigravity_shell_default" for an Antigravity run_command call, else None."""
+		if protocol == "antigravity" and data.get("raw_tool_name") == "run_command" and config.get("antigravity_shell_default"):
+			return str(config["antigravity_shell_default"])
+		return None
+
+	def _nudge_lock(self, state_dir):
+		"""Return the lock around the read-modify-write of pending-nudges.json in STATE_DIR (a providers.file_lock)."""
+		return self.P.file_lock(os.path.join(state_dir, "pending-nudges.json"))
+
+	def _nudge_text(self, x):
+		"""Entry -> message; old plain-string entries and new {"ts", "msg"} entries are both readable."""
+		return x.get("msg") if isinstance(x, dict) else x
+
+	def _nudge_fresh(self, x, now, ttl):
+		"""Plain strings (no timestamp) are kept; entries older than TTL are dropped."""
+		return not isinstance(x, dict) or (isinstance(x.get("ts"), (int, float)) and now - x["ts"] <= ttl)
+
+	def _nudge_write(self, nf, st):
+		"""Write the pending-nudges dictionary `st` to the file `nf` atomically."""
+		self.P.write_atomic(nf, json.dumps(st), fsync=False)
+
+	def queue_nudge(self, state_dir, session_id, msg, max_per_session=5, ttl=None, now=None):
+		"""Queue a short PostToolUse nudge for Antigravity to inject on the next PreInvocation (entries expire after TTL seconds, default 2 h)."""
+		if not state_dir or not msg:
+			return
+		sid = str(session_id or "default")
+		nf = os.path.join(state_dir, "pending-nudges.json")
+		now = time.time() if now is None else now
+		ttl = self.P.NUDGE_TTL_SECONDS if ttl is None else ttl
+		with self._nudge_lock(state_dir):
+			try:
+				with open(nf, encoding="utf-8") as f:
+					st = json.load(f)
+				if not isinstance(st, dict):
+					st = {}
+			except Exception:
+				st = {}
+			items = st.get(sid)
+			if not isinstance(items, list):
+				items = []
+			items = [x for x in items if self._nudge_fresh(x, now, ttl)]
+			if msg not in [self._nudge_text(x) for x in items]:
+				items.append({"ts": now, "msg": msg})
+			st[sid] = items[-max_per_session:]
+			if len(st) > 25:
+				for old_k in list(st.keys())[:-25]:
+					st.pop(old_k, None)
+			try:
+				os.makedirs(state_dir, exist_ok=True)
+				self._nudge_write(nf, st)
+			except Exception:
+				pass
+
+	def pop_nudges(self, state_dir, session_id, ttl=None, now=None):
+		"""Pop and return any queued PostToolUse nudges for SESSION_ID (list of strings); nudges older than TTL (default 2 h) are dropped."""
+		if not state_dir:
+			return []
+		sid = str(session_id or "default")
+		nf = os.path.join(state_dir, "pending-nudges.json")
+		now = time.time() if now is None else now
+		ttl = self.P.NUDGE_TTL_SECONDS if ttl is None else ttl
+		with self._nudge_lock(state_dir):
+			try:
+				with open(nf, encoding="utf-8") as f:
+					st = json.load(f)
+				if not isinstance(st, dict) or sid not in st:
+					return []
+				items = st.pop(sid, [])
+				self._nudge_write(nf, st)
+				if not isinstance(items, list):
+					return []
+				return [str(self._nudge_text(x)) for x in items if x and self._nudge_fresh(x, now, ttl) and self._nudge_text(x)]
+			except Exception:
+				return []
+
+	# ---- transcripts ----
+
+	def _read_doc(self, path):
+		"""Return the parsed Gemini CLI session JSON document at PATH, or None when it cannot be read."""
+		try:
+			with open(path, encoding="utf-8", errors="replace") as f:
+				return json.load(f)
+		except Exception:
+			return None
+
+	def sniff_path(self, path):
+		"""Return "gemini-cli" for a `.json` transcript file, else None."""
+		return "gemini-cli" if path.endswith(".json") else None
+
+	def sniff_record(self, r):
+		"""Return "antigravity" when the transcript record R has an Antigravity shape, else None."""
+		if "step_index" in r or r.get("type") in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC"):
+			return "antigravity"
+		return None
+
+	def doc_messages(self, path):
+		"""Messages of the Gemini CLI session document PATH, newest first; [] when the file cannot be read."""
+		doc = self._read_doc(path)
+		if not isinstance(doc, dict):
+			return []
+		return list(reversed(doc.get("messages") or []))
+
+	def ctx_from_record(self, fmt, r, main_only):
+		"""Last-request context tokens from the record R (an Antigravity line, or a Gemini CLI message): a 1-tuple, or None."""
+		if fmt == "gemini-cli":
+			t = r.get("tokens") or {}
+			if t:
+				return (self.P._inclusive_input(t.get("input"), t.get("cached"))[0],)
+			return None
+		if r.get("type") == "PLANNER_RESPONSE" and (r.get("input_tokens") or r.get("cache_read_tokens")):
+			return (int(r.get("input_tokens") or 0) + int(r.get("cache_read_tokens") or 0),)
+		return None
+
+	def model_from_record(self, fmt, r, main_only):
+		"""Model id of the Gemini CLI message R: a 1-tuple, or None (Antigravity records carry no model lookup here)."""
+		if fmt == "gemini-cli" and isinstance(r, dict) and r.get("model"):
+			return (str(r["model"]),)
+		return None
+
+	def ts_from_record(self, fmt, r, main_only):
+		"""UTC epoch seconds of the model turn in the record R: a 1-tuple, or None."""
+		if fmt == "gemini-cli":
+			if r.get("tokens") and r.get("timestamp"):
+				return (self.P._iso_to_epoch(r.get("timestamp")),)
+			return None
+		if r.get("type") == "PLANNER_RESPONSE" and (r.get("input_tokens") or r.get("cache_read_tokens")):
+			return (self.P._iso_to_epoch(r.get("created_at") or r.get("timestamp")),)
+		return None
+
+	def text_from_record(self, fmt, r, main_only=False):
+		"""Assistant text of the record R: a 1-tuple, or None."""
+		if fmt == "gemini-cli":
+			if r.get("type") in ("gemini", "assistant") and r.get("content"):
+				return (str(r["content"]),)
+			return None
+		if r.get("type") == "PLANNER_RESPONSE" and r.get("content"):
+			return (str(r["content"]),)
+		return None
+
+	def transcript_agent_id(self, path):
+		"""Return ID of a path ID/transcript.jsonl, else ""."""
+		folder, name = os.path.split(path)
+		return os.path.basename(folder) if os.path.splitext(name)[0] == "transcript" else ""
+
+	def parse_events(self, fmt, path, include_timing=False, include_agents=False):
+		"""Return the normalized events of an Antigravity transcript.jsonl or a Gemini CLI session-*.json (the flags do not apply)."""
+		if fmt == "antigravity":
+			return self._parse_antigravity(path)
+		if fmt == "gemini-cli":
+			return self._parse_gemini_cli(path)
+		return []
+
+	def _unquote_arg(self, v):
+		"""Return V without the JSON quoting Antigravity puts around string arguments."""
+		if isinstance(v, str) and len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+			try:
+				return json.loads(v)
+			except Exception:
+				return v[1:-1]
+		return v
+
+	def _clean_agy_args(self, args):
+		"""Return the Antigravity tool arguments ARGS with every string value unquoted ({} for a non-dict)."""
+		if not isinstance(args, dict):
+			return {}
+		return {k: self._unquote_arg(v) for k, v in args.items()}
+
+	def _parse_antigravity(self, path):
+		"""Return the list of normalized events of an Antigravity transcript.jsonl for session-stats.py (empty when unreadable)."""
+		events = []
+		pending_calls = []  # queue of (name, args, ts) awaiting GENERIC result steps
+		try:
+			f = open(path, encoding="utf-8", errors="replace")
+		except OSError:
+			return events
+		with f:
+			for line in f:
+				try:
+					r = json.loads(line)
+				except ValueError:
+					continue
+				if not isinstance(r, dict):
+					continue
+				ts = r.get("created_at") or r.get("timestamp")
+				rtype = r.get("type")
+				if rtype == "PLANNER_RESPONSE":
+					calls = []
+					for tc in r.get("tool_calls") or []:
+						if not isinstance(tc, dict):
+							continue
+						raw_name = tc.get("name") or ""
+						canon = self.P.canonical_tool_name(raw_name)
+						args = self._clean_agy_args(tc.get("args"))
+						if raw_name == "run_command":
+							args.setdefault("command", args.get("CommandLine") or "")
+						elif raw_name in ("read_file", "edit_file", "write_file"):
+							args.setdefault("file_path", args.get("Path") or "")
+						elif raw_name == "invoke_subagent":
+							args.setdefault("prompt", args.get("Prompt") or "")
+							args.setdefault("description", args.get("Role") or "")
+						calls.append((canon, args))
+						pending_calls.append((canon, args, ts))
+					events.append({
+						"kind": "request",
+						"ts": ts,
+						"model": r.get("model") or "",
+						"input": int(r.get("input_tokens") or 0),
+						"cache_read": int(r.get("cache_read_tokens") or 0),
+						"cache_creation": 0,
+						"output": int(r.get("output_tokens") or 0),
+						"tool_uses": calls,
+					})
+				elif rtype == "GENERIC" and pending_calls:
+					canon, args, t_use = pending_calls.pop(0)
+					content = r.get("content") or ""
+					events.append({
+						"kind": "tool_result",
+						"ts": ts,
+						"t_use": t_use,
+						"tool": canon,
+						"args": args,
+						"chars": len(content) if isinstance(content, str) else len(json.dumps(content)),
+					})
+		return events
+
+	def _parse_gemini_cli(self, path):
+		"""Return the list of normalized events of a Gemini CLI session-*.json file (empty when unreadable)."""
+		events = []
+		try:
+			with open(path, encoding="utf-8", errors="replace") as f:
+				doc = json.load(f)
+		except Exception:
+			return events
+		for m in doc.get("messages") or []:
+			if not isinstance(m, dict):
+				continue
+			ts = m.get("timestamp")
+			if m.get("type") in ("gemini", "assistant"):
+				t = m.get("tokens") or {}
+				calls = []
+				for tc in m.get("toolCalls") or []:
+					if not isinstance(tc, dict):
+						continue
+					canon = self.P.canonical_tool_name(tc.get("name") or "")
+					args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+					calls.append((canon, args))
+					res = tc.get("result") or ""
+					events.append({
+						"kind": "tool_result",
+						"ts": ts,
+						"t_use": ts,
+						"tool": canon,
+						"args": args,
+						"chars": len(res) if isinstance(res, str) else len(json.dumps(res)),
+					})
+				events.append({
+					"kind": "request",
+					"ts": ts,
+					"model": m.get("model") or "",
+					# Gemini `input` (promptTokenCount) includes `cached` (cachedContentTokenCount): uncached part only;
+					# `thoughts` are NOT part of `output` (candidatesTokenCount) and stay added.
+					"input": self.P._inclusive_input(t.get("input"), t.get("cached"))[1],
+					"cache_read": int(t.get("cached") or 0),
+					"cache_creation": 0,
+					"output": int(t.get("output") or 0) + int(t.get("thoughts") or 0),
+					"tool_uses": calls,
+				})
+		return events
+
+
+PROVIDER = GeminiProvider()
