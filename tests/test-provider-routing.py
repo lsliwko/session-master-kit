@@ -109,9 +109,20 @@ class TestRouting(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 m.brief("denied", model="top", provider="gpt", tasks=[1,2], reason=reason)
             self.assertEqual(len(path.read_text().splitlines()), 1)
-            m.brief("design", model="top", provider="gpt", tasks=[1], reason=reason)
-            event = json.loads(path.read_text().splitlines()[-1])
-            self.assertEqual((event["event"], event["model"], event["reason"]), ("model_reason", "gpt-6.2-astra", reason))
+            for model in ("mid", "gpt-6.2-sol"):
+                job = "normal-" + model
+                m.brief(job, model=model, provider="gpt", register=False)
+                brief = (self.root / "briefs" / (job + ".md")).read_text()
+                self.assertIn("MODEL: gpt-6.2-sol", brief)
+                self.assertNotIn("MODEL: gpt-6.2-sol (reason:", brief)
+            for model in ("top", "deep", "gpt-6.3-astra"):
+                with self.subTest(model=model), self.assertRaisesRegex(SystemExit, "--model-reason"):
+                    m.brief("denied", model=model, provider="gpt", tasks=[1])
+            for tier in ("top", "deep"):
+                m.brief("design-" + tier, model=tier, provider="gpt", tasks=[1], reason=reason)
+                event = json.loads(path.read_text().splitlines()[-1])
+                self.assertEqual((event["event"], event["model"], event["tier"], event["reason"]),
+                                 ("model_reason", "gpt-6.3-astra", tier, reason))
 
     def test_overrides(self):
         """Check: overrides."""
@@ -126,7 +137,7 @@ class TestRouting(unittest.TestCase):
         self.assertEqual(settings["provider_rules"], prior["provider_rules"])
         self.assertEqual(settings["quota_thresholds"], prior["quota_thresholds"])
         self.assertEqual(self.p.resolve_model_tier("mid", "gpt", {}, settings), "custom-mid")
-        self.assertEqual(self.p.resolve_model_tier("top", "gpt", {}, settings), "gpt-6.2-astra")
+        self.assertEqual(self.p.resolve_model_tier("top", "gpt", {}, settings), "gpt-6.3-astra")
         self.assertEqual(self.p.premium_tier("custom-deep", "gpt", gs["model_tiers"]), "deep")
 
     def test_premium_tier_ties_and_cross_provider(self):
@@ -140,6 +151,34 @@ class TestRouting(unittest.TestCase):
         # target provider's own default names are never flagged via another provider's top tier (override case)
         t2 = self.p.model_tiers({"model_tiers": {"claude": {"mid": "pro"}}}, {})
         self.assertIsNone(self.p.premium_tier("pro", "claude", t2))
+        for model, tier in (("gpt-6.2-sol", None), ("gpt-6-luna", None),
+                            ("gpt-6.3-astra", "top"), ("top", "top"), ("deep", "deep")):
+            with self.subTest(model=model):
+                self.assertEqual(self.p.premium_tier(model, "gpt", t), tier)
+
+    def test_codex_context_tiers(self):
+        """Classify the offered Codex models consistently in context tuning and the dashboard."""
+        tiers = self.p.model_tiers()
+        models = {"gpt-6.3-astra": "top", "gpt-6.2-astra": "top", "gpt-6.2-sol": "mid",
+                  "gpt-6.1-terra": "mid", "gpt-6.1-sol": "mid", "gpt-6-astra": "top",
+                  "gpt-6-sol": "mid", "gpt-6-luna": "light", "gpt-5.6-luna": "light"}
+        for model, tier in models.items():
+            with self.subTest(model=model):
+                self.assertEqual(self.d.CT.model_tier(model, "gpt", tiers), tier)
+                self.assertEqual(self.d._model_tier(model, "gpt"), tier)
+        self.assertEqual(self.p.family_tier("gpt-5.6-luna"), "light")
+
+    def test_codex_context_windows(self):
+        """Prefer specific GPT-6 windows and retain the historical defaults."""
+        model_window = self.d.CT.model_window
+        self.assertEqual(model_window("openai/gpt-6.2-sol-2026-12-15"), 500000)
+        for model in ("gpt-6.1-sol", "gpt-6.1-terra"):
+            self.assertEqual(model_window(model), 500000, model)
+        for model in ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"):
+            self.assertEqual(model_window(model), 272000, model)
+        self.assertEqual(model_window("gpt-6.2-sol", {"gpt-6": 300000, "gpt-6.2-sol": 450000}), 450000)
+        for model, window in (("gpt-5-mini", 400000), ("codex-mini", 400000), ("openai/o3", 200000)):
+            self.assertEqual(model_window(model), window, model)
 
     def test_activity_metadata_survives_rule_updates(self):
         """Check: activity metadata survives rule updates."""

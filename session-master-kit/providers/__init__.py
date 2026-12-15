@@ -1015,7 +1015,7 @@ def model_tiers(config=None, settings=None):
 	return tiers
 
 
-FAMILY_WORDS = (("light", ("haiku", "nano", "lite", "mini", "small", "flash", "7b")), ("mid", ("sonnet",)))	# model-family words of the non-premium tiers
+FAMILY_WORDS = (("light", ("haiku", "nano", "lite", "mini", "small", "flash", "7b", "luna")), ("mid", ("sonnet",)))	# model-family words of the non-premium tiers
 MODEL_FAMILIES = ("opus", "sonnet", "haiku")	# short model aliases that stand for one family (folded into the full model id)
 MODEL_SUFFIX_RE = re.compile(r":(?:" + "|".join(MODEL_FAMILIES) + r"|claude-[\w.-]+)$")	# ":<model>" at the end of a sub-agent label
 
@@ -1024,7 +1024,7 @@ def family_tier(model):
 	"""Return the tier ("deep", "top", "light" or "mid") that family words in the model id MODEL give, or "" when none matches.
 
 	The one keyword decision shared by every tier function: Provider.PREMIUM_KEYWORDS (top, deep) first, then FAMILY_WORDS
-	("mini" and "flash" are light). A provider's model_tiers table still wins where a caller checks it before this fallback.
+	and GPT-6 families. A provider's model_tiers table still wins where a caller checks it before this fallback.
 	"""
 	name = str(model or "").lower()
 	for prov in iter_providers():
@@ -1034,6 +1034,9 @@ def family_tier(model):
 	for tier, words in FAMILY_WORDS:
 		if any(re.search(r"(?<!ge)" + w, name) for w in words):	# "gemini" is not "mini"
 			return tier
+	gpt6 = re.search(r"\bgpt-6(?:\.\d+)?-(astra|sol|terra)\b", name)
+	if gpt6:
+		return "top" if gpt6.group(1) == "astra" else "mid"
 	return ""
 
 

@@ -7,6 +7,12 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 - **PATCH:** fixes and docs only.
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
+
+## 11.2.1 - 2026-12-15
+
+### Fixed
+- Codex model tiers use `gpt-6.3-astra` for top and deep, `gpt-6.2-sol` for mid, and `gpt-6-luna` for light. The model tiers dialog says what each tier is for. Context tuning recognizes GPT-6 model families and context windows.
+
 ## 11.2.0 - 2026-12-15
 
 ### Added

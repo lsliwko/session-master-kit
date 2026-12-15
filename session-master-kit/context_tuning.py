@@ -254,13 +254,12 @@ def compact_command(provider):
 def model_tier(model, provider, tiers=None):
 	"""Return the tier ("top", "deep", "mid", "light" or "default") of the model id MODEL.
 
-	TIERS is the provider -> {tier: model alias} table (providers.model_tiers); the longest alias contained in the id wins (mid and
-	light win ties, as in providers.premium_tier). Without a match, well-known family words decide (fable = deep, opus = top,
-	haiku/nano/lite = light, sonnet/mini/flash = mid).
+	TIERS is the provider -> {tier: model alias} table (providers.model_tiers). The longest alias contained in the id wins, with
+	ties resolved in mid, light, top, deep order as in providers.premium_tier. Without a match, providers.family_tier decides.
 	"""
 	name = str(model or "").lower().replace("_", "-")
 	best = None
-	for tier in ("mid", "light", "deep", "top"):
+	for tier in ("mid", "light", "top", "deep"):
 		alias = str(((tiers or {}).get(provider) or {}).get(tier) or "").lower().replace("_", "-")
 		if alias and alias in name and (best is None or len(alias) > best[0]):
 			best = (len(alias), tier)

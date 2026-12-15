@@ -373,6 +373,8 @@ while time.time() < end:
 		f.write(b"line %06d\\n" % n)
 		n += 1
 	time.sleep(float(sys.argv[4]))
+open(sys.argv[1] + "-end", "w").close()
+time.sleep(1)
 """
 F.SETTLE_S = 0.5
 w = child(WRITER, LOG, "7", "200", "1.1")
@@ -381,7 +383,7 @@ rounds = 0
 while w.poll() is None and time.time() < deadline:
 	time.sleep(0.3)
 	n = len(F.part_logs(dict(CONF, log_keep=50), False, REAL)[0])
-	rounds += n if w.poll() is None else 0	# a rotation after the writer's end says nothing about an open file
+	rounds += 0 if os.path.exists(LOG + "-end") else n	# the writer marks its end before it closes the file: later rotations say nothing about an open file
 w.wait()
 F.part_logs(dict(CONF, log_keep=50), False, REAL)
 text = b"".join(gzip.open(p).read() for p in sorted(glob.glob(LOG + ".*.gz"), key=lambda p: -int(p.split(".")[-2]))) + open(LOG, "rb").read()

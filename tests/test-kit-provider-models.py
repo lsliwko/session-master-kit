@@ -120,7 +120,7 @@ def test_dashboard_provider_catalog_filters_and_messages():
 			codex_models.return_value = None
 			gpt = next(row for row in D._read_general_settings()["providers_catalog"] if row["id"] == "gpt")
 			gpt_html = D._render_provider_model_availability(gpt)
-			assert "gpt-5-mini" in gpt_html and "Codex model probe unavailable" in gpt_html
+			assert "gpt-6.2-sol" in gpt_html and "Codex model probe unavailable" in gpt_html
 			gem = next(row for row in D._read_general_settings()["providers_catalog"] if row["id"] == "gemini")
 			assert "flash" in D._render_provider_model_availability(gem)
 			assert "no model list source" in D._render_provider_model_availability({"is_local": False, "models_detail": []})

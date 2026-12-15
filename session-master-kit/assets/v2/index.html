@@ -533,8 +533,8 @@
 
   <template x-if="modal.kind === 'tiers'"><form class="d-contents" @submit.prevent="submitModal('PATCH', '/settings', { model_tiers: { [modal.pc.id]: modal.tiers } })">
     <div class="modal-header"><h5 class="modal-title" x-text="'Model tiers · ' + modal.pc.label"></h5><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
-    <div class="modal-body"><p class="text-secondary">Use mid for routine work. Top and deep require a linked task and a justification for registered briefs.</p>
-      <div class="row g-2"><template x-for="tier in ['light','mid','top','deep']" :key="tier"><div class="col-md-6"><label class="form-label" x-text="tier"></label><input class="form-control" required maxlength="120" x-model="modal.tiers[tier]"></div></template></div>
+    <div class="modal-body"><p class="text-secondary">Top and deep require a linked task and a justification for registered briefs.</p>
+      <div class="row g-2"><template x-for="[tier, use] in [['light','Scans, mechanical work'],['mid','Default coding'],['top','Master, complex coding'],['deep','Architecture, design']]" :key="tier"><div class="col-md-6"><label class="form-label" :for="'tier-' + tier"><span x-text="tier"></span> <span class="text-secondary fw-normal" x-text="'· ' + use"></span></label><input class="form-control" :id="'tier-' + tier" required maxlength="120" x-model="modal.tiers[tier]"></div></template></div>
       <div class="alert alert-danger mt-2 mb-0" x-show="modal.error" x-text="modal.error"></div></div>
     <div class="modal-footer"><button type="button" class="btn" @click="modal.tiers = Object.assign({}, modal.defaults)">Use project defaults</button><button class="btn btn-primary" :disabled="busy">Save tiers</button></div>
   </form></template>

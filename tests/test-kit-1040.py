@@ -121,8 +121,10 @@ class TestProviderDetection(unittest.TestCase):
 		self.assertEqual(P.resolve_model_tier("top", provider="gemini"), "pro")
 		self.assertEqual(P.resolve_model_tier("mid", provider="gemini"), "flash")
 		self.assertEqual(P.resolve_model_tier("light", provider="gemini"), "flash_lite")
-		self.assertEqual(P.resolve_model_tier("top", provider="gpt"), "gpt-6.2-astra")
-		self.assertEqual(P.resolve_model_tier("deep", provider="gpt"), "o3")
+		self.assertEqual(P.resolve_model_tier("top", provider="gpt"), "gpt-6.3-astra")
+		self.assertEqual(P.resolve_model_tier("mid", provider="gpt"), "gpt-6.2-sol")
+		self.assertEqual(P.resolve_model_tier("light", provider="gpt"), "gpt-6-luna")
+		self.assertEqual(P.resolve_model_tier("deep", provider="gpt"), "gpt-6.3-astra")
 		self.assertEqual(P.resolve_model_tier("top", provider="cursor"), "claude-4-sonnet")
 		self.assertEqual(P.resolve_model_tier("top", provider="windsurf"), "swe-1")
 		self.assertEqual(P.resolve_model_tier("top", provider="ollama"), "qwen2.5-coder:32b")
@@ -426,6 +428,25 @@ class TestAgentModelCheck(unittest.TestCase):
 		self.assertIn("inherits", r.stdout)
 		r = _run_hook(["agent-brief-hook.py"], self._ev("look around", subagent_type="Explore", model="opus"), env)
 		self.assertEqual(r.returncode, 0)
+
+	def test_codex_model_policy(self):
+		"""Allow the Codex mid model and require a reason for both premium tiers and their shared ID."""
+		env = {"SESSION_MASTER_PROVIDER": "gpt"}
+		base = "Read docs/hard-rules.md first. MODEL: "
+		event = {"turn_id": "turn", "hook_event_name": "PreToolUse", "tool_name": "spawn_agent"}
+		event["tool_input"] = {"message": base + "gpt-6.2-sol", "model": "gpt-6.2-sol"}
+		r = _run_hook(["agent-brief-hook.py"], event, env)
+		self.assertEqual(r.returncode, 0, r.stderr)
+		for model, tier in (("top", "top"), ("deep", "deep"), ("gpt-6.3-astra", "top")):
+			with self.subTest(model=model):
+				event["tool_input"] = {"message": base + "gpt-6.3-astra", "model": model}
+				r = _run_hook(["agent-brief-hook.py"], event, env)
+				self.assertEqual(r.returncode, 2, r.stderr)
+				self.assertIn("the %s tier" % tier, r.stderr)
+				self.assertIn('mid tier (model "gpt-6.2-sol")', r.stderr)
+				event["tool_input"]["message"] += " (reason: verify the storage contract)"
+				r = _run_hook(["agent-brief-hook.py"], event, env)
+				self.assertEqual(r.returncode, 0, r.stderr)
 
 
 class TestMasterArgs(unittest.TestCase):

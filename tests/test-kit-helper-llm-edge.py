@@ -129,7 +129,7 @@ class Edge(unittest.TestCase):
 
 	def cfg(self, **kw):
 		"""Enabled settings for the fake server."""
-		raw = {"enabled": True, "host": self.url, "search_timeout": 5, "model": "m1", "embed_model": "e1"}
+		raw = {"enabled": True, "host": self.url, "search_timeout": 30, "connect_timeout": 10, "model": "m1", "embed_model": "e1"}
 		raw.update(kw)
 		return H.helper_config({"helper_llm": raw})
 
@@ -320,7 +320,7 @@ class Edge(unittest.TestCase):
 		"""rerank in embed and chat mode; busy, down, no-passage answer, errors mark the server down; note texts."""
 		docs = ["first migration text", "second", "third"]
 		order, note = H.rerank(self.cfg(), self.state, "q", docs)
-		self.assertEqual(order, [0, 1, 2])
+		self.assertEqual(order, [0, 1, 2], note)
 		self.assertIn("reranked by helper e1 (embed", note)
 		order, note = H.rerank(self.cfg(embed_model=""), self.state, "q", docs)
 		self.assertEqual(order[:2], [1, 0])

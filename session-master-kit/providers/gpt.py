@@ -32,7 +32,7 @@ class GptProvider(Provider):
 	PROJECT_DIR_ENVS = ("CODEX_PROJECT_DIR",)
 	MASTER_DIR_ENVS = ("CODEX_MASTER_DIR",)
 	SUBAGENT_CLI = "codex exec"
-	TIERS = {"top": "gpt-6.2-astra", "mid": "gpt-5-mini", "light": "gpt-5-nano", "deep": "o3"}
+	TIERS = {"top": "gpt-6.3-astra", "mid": "gpt-6.2-sol", "light": "gpt-6-luna", "deep": "gpt-6.3-astra"}
 	PRICING = {
 		"gpt-6": (1.25, 0.125, 1.25, 10.0),
 		"gpt-5-mini": (0.25, 0.025, 0.25, 2.0),
@@ -50,7 +50,8 @@ class GptProvider(Provider):
 	SKILL_LABEL = "OpenAI Codex"
 	COMPACT_COMMAND = "/compact"
 	COMPACT_SETTING = "model_auto_compact_token_limit = <hard> in the Codex config.toml"
-	MODEL_WINDOWS = {"gpt-5": 400000, "codex": 400000, "o3": 200000}
+	MODEL_WINDOWS = {"gpt-6": 272000, "gpt-6.2-sol": 500000, "gpt-6.1-sol": 500000, "gpt-6.1-terra": 500000,
+	                 "gpt-5": 400000, "codex": 400000, "o3": 200000}
 	HELPER_CLI = {"bins": ("codex", "codex-cli"), "model": "", "model_flag": ["-m"],
 	              "argv": ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "-"], "sub": 1}
 	ALIASES = ("codex", "codex-cli", "openai")

@@ -8,7 +8,7 @@
 ![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-64748b)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-4f46e5)](LICENSE)
 
-**Version 11.2.0** · [Quick start](#quick-start) · [Dashboard](#dashboard) · [Manual](INSTRUCTIONS.md) · [Plugins](PLUGINS.md) · [Changelog](CHANGELOG.md)
+**Version 11.2.1** · [Quick start](#quick-start) · [Dashboard](#dashboard) · [Manual](INSTRUCTIONS.md) · [Plugins](PLUGINS.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
@@ -257,10 +257,10 @@ A brief names a tier, and the kit picks the model. Ordinary implementation and r
 
 | Tier | Use it for | Claude | Gemini | GPT |
 |---|---|---|---|---|
-| `light` | Lookups and mechanical sweeps | haiku | flash_lite | gpt-5-nano |
-| `mid` | Implementation and review | sonnet | flash | gpt-5-mini |
-| `top` | Design and hard problems | opus | pro | gpt-6.2-astra |
-| `deep` | Research in several steps | fable | pro-high | o3 |
+| `light` | Scans and mechanical work | haiku | flash_lite | gpt-6-luna |
+| `mid` | Default coding and review | sonnet | flash | gpt-6.2-sol |
+| `top` | Master session and complex coding | opus | pro | gpt-6.3-astra |
+| `deep` | Architecture and design | fable | pro-high | gpt-6.3-astra |
 
 ```sh
 python3 -I session-master-kit/master.py brief scan   --task 9  --model light

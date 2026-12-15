@@ -6,7 +6,7 @@ Copy, fill every section, keep it tight. The master checks the result against se
 
 **Token rules (save tokens, keep decision quality):**
 - MODEL: Choose `mid` for implementation and reviews, `light` for read-only lookups and mechanical sweeps.
-  Reserve `top` for architecture, design decisions and exceptional complex work, and `deep` for demanding investigations.
+  Reserve `top` for complex coding, and `deep` for architecture, design and demanding investigations.
   Registered top/deep agents need an existing `--task N` and a specific `--model-reason "why"` (20–500 characters).
   Use `--provider P` when the target differs from the master. The task history records each justification.
 - ONE OWNER AGENT PER JOB while its feedback loop lasts: send the user's next correction to that agent (SendMessage) while its history is
