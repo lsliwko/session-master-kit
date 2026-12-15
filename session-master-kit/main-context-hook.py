@@ -26,15 +26,22 @@ Manual: main-context-hook.py --check TRANSCRIPT  -> "context Nk soft/hard -> ok|
 import importlib.util, json, os, sys, time
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
-_prev_bc = sys.dont_write_bytecode
-sys.dont_write_bytecode = True
-_pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers", "__init__.py"))
-P = importlib.util.module_from_spec(_pspec)
-_pspec.loader.exec_module(P)
-_tspec = importlib.util.spec_from_file_location("session_master_context_tuning", os.path.join(KIT_DIR, "context_tuning.py"))
-T = importlib.util.module_from_spec(_tspec)
-_tspec.loader.exec_module(T)
-sys.dont_write_bytecode = _prev_bc
+def _kit_loader():
+	"""Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+	mod = sys.modules.get("smk_kit_loader")
+	if mod is None:
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")
+		mod = type(sys)("smk_kit_loader")
+		mod.__file__ = path
+		with open(path, encoding="utf-8") as f:
+			exec(compile(f.read(), path, "exec"), mod.__dict__)
+		sys.modules["smk_kit_loader"] = mod
+	return mod
+
+
+_KL = _kit_loader()
+P = _KL.load("session_master_providers", os.path.join(KIT_DIR, "providers", "__init__.py"))
+T = _KL.load("session_master_context_tuning", os.path.join(KIT_DIR, "context_tuning.py"))
 T._REGISTRY = P	# context_tuning reads the provider tables (compaction commands, model windows) from this registry
 if not P._CONTEXT_TUNING_MODULE:
 	P._CONTEXT_TUNING_MODULE.append(T)	# providers.context_limits() reuses the module loaded here instead of executing it again
@@ -77,8 +84,8 @@ def limits_for(path=None, model=None):
 	if model is None and path:
 		model = P.last_model(path)
 	limits = P.context_limits(prov, _FULL_CFG, P.saved_settings(STATE, _FULL_CFG), model=model or None, state=STATE)
-	soft = int(os.environ.get("MAIN_CONTEXT_SOFT") or limits["master_soft"])
-	hard = int(os.environ.get("MAIN_CONTEXT_HARD") or limits["master_context"])
+	soft = P.safe_int(os.environ.get("MAIN_CONTEXT_SOFT"), limits["master_soft"])
+	hard = P.safe_int(os.environ.get("MAIN_CONTEXT_HARD"), limits["master_context"])
 	banner = lim.get("banner", BANNER)
 	return soft, hard, banner
 
@@ -180,7 +187,7 @@ def reinject_after_compaction(sid, ctx):
 def guard_notice(data, soft):
 	"""10.10.0: the CRITICAL pre-compaction line (precompact_guard.py) while the handover is stale over SOFT, else None; fails open."""
 	try:
-		spec = importlib.util.spec_from_file_location("session_master_precompact_guard", os.path.join(KIT_DIR, "precompact_guard.py"))
+		spec = _KL.spec("session_master_precompact_guard", os.path.join(KIT_DIR, "precompact_guard.py"))
 		G = importlib.util.module_from_spec(spec)
 		_prev = sys.dont_write_bytecode
 		sys.dont_write_bytecode = True
@@ -252,7 +259,7 @@ def _load_provider_quota():
 	prev = sys.dont_write_bytecode
 	sys.dont_write_bytecode = True
 	try:
-		spec = importlib.util.spec_from_file_location("session_master_provider_quota", pq_path)
+		spec = _KL.spec("session_master_provider_quota", pq_path)
 		mod = importlib.util.module_from_spec(spec)
 		spec.loader.exec_module(mod)
 		return mod
@@ -402,8 +409,14 @@ def provider_policy_notice():
 	try:
 		mq_path = os.path.join(KIT_DIR, "model_quality.py")
 		if os.path.isfile(mq_path):
-			spec = importlib.util.spec_from_file_location("session_master_model_quality", mq_path)
-			mq = importlib.util.module_from_spec(spec); spec.loader.exec_module(mq)
+			spec = _KL.spec("session_master_model_quality", mq_path)
+			mq = importlib.util.module_from_spec(spec)
+			_prev_bc = sys.dont_write_bytecode
+			sys.dont_write_bytecode = True	# no __pycache__ in the kit folder
+			try:
+				spec.loader.exec_module(mq)
+			finally:
+				sys.dont_write_bytecode = _prev_bc
 			if mq.load_records(PROJECT, _FULL_CFG):
 				hint = mq.format_routing_hint(PROJECT, enabled_providers=usable, config=_FULL_CFG)
 				if hint: notices.append(hint)
@@ -430,7 +443,7 @@ def unread_inbox_notice(session_id=None):
 		return None
 	posts = []
 	try:
-		with open(inbox_path, encoding="utf-8") as f:
+		with open(inbox_path, encoding="utf-8", errors="replace") as f:
 			for line in f:
 				if not line.strip():
 					continue

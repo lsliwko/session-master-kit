@@ -8,18 +8,26 @@ the whole file into context. Always fails open (exit 0).
 Config (optional) in session-master-kit/session-master-config.json:
   "reread_guard": {"enabled": true, "threshold": 3}
 """
-import importlib.util
 import json
 import os
 import sys
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
-_prev_bc = sys.dont_write_bytecode
-sys.dont_write_bytecode = True
-_pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers", "__init__.py"))
-P = importlib.util.module_from_spec(_pspec)
-_pspec.loader.exec_module(P)
-sys.dont_write_bytecode = _prev_bc
+def _kit_loader():
+	"""Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+	mod = sys.modules.get("smk_kit_loader")
+	if mod is None:
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")
+		mod = type(sys)("smk_kit_loader")
+		mod.__file__ = path
+		with open(path, encoding="utf-8") as f:
+			exec(compile(f.read(), path, "exec"), mod.__dict__)
+		sys.modules["smk_kit_loader"] = mod
+	return mod
+
+
+_KL = _kit_loader()
+P = _KL.load("session_master_providers", os.path.join(KIT_DIR, "providers", "__init__.py"))
 
 PROJECT = P.project_dir(KIT_DIR)
 _cfg = P.load_config(PROJECT, KIT_DIR)
@@ -104,6 +112,8 @@ def main():
 	except OSError:
 		mt = 0
 	sid = str(data.get("session_id") or "default")
+	if P.hook_agent_id(data):	# a sub-agent counts its own reads
+		sid += ":" + P.hook_agent_id(data)
 	rk = _range_key(inp)
 	track_key = abs_fp + rk
 	sf = os.path.join(STATE, "reread-guard.json")

@@ -25,7 +25,7 @@ class Mcp(unittest.TestCase):
 
     def setUp(self):
         """Create and index the project."""
-        self.tmp = os.path.realpath(tempfile.mkdtemp())
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="kitsearchmcp-"))
         self.proj = os.path.join(self.tmp, "proj")
         os.makedirs(os.path.join(self.proj, "docs"))
         os.makedirs(os.path.join(self.proj, ".claude"))

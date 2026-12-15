@@ -170,7 +170,7 @@ def test_quota_snapshot_contract():
 	prov = next((p for p in P.iter_providers() if p.QUOTA_CACHE), None)
 	if prov is None:
 		return
-	state = tempfile.mkdtemp()
+	state = tempfile.mkdtemp(prefix="kitprovmod-")
 	try:
 		assert prov.quota_snapshot(state, {}, 1000.0) == (False, False, None)
 		path = os.path.join(state, prov.QUOTA_CACHE[0])
@@ -280,7 +280,7 @@ def _fake_driver(kit):
 	tuning = _load("fake_tuning", os.path.join(kit, "context_tuning.py"))
 	out["tuning"] = {"window": tuning.default_model_windows().get("fakemodel"), "compact": tuning.compact_command("fake")}
 	quota = _load("fake_quota", os.path.join(kit, "provider_quota.py"))
-	state = tempfile.mkdtemp()
+	state = tempfile.mkdtemp(prefix="kitprovmod-")
 	out["quota"] = {"stats": "fake" in quota._collect_local_stats_usage(None),
 	                "pool": sorted(quota.probe_all_providers(state_dir=state, config={}, providers=["fake", "no-such-host"]))}
 	dash = _load("fake_dashboard", os.path.join(kit, "dashboard.py"))
@@ -315,7 +315,7 @@ def test_fake_provider_needs_one_file_and_one_registration():
 	spec = importlib.util.spec_from_file_location("kitcopy", os.path.join(ROOT, "tests", "kitcopy.py"))
 	kitcopy = importlib.util.module_from_spec(spec)
 	spec.loader.exec_module(kitcopy)
-	tmp = tempfile.mkdtemp()
+	tmp = tempfile.mkdtemp(prefix="kitprovmod-")
 	try:
 		proj = os.path.join(tmp, "proj")
 		kit = kitcopy.copy_kit(os.path.join(proj, "session-master-kit"), KIT)
@@ -399,7 +399,7 @@ def test_equivalence_with_pre_split_kit():
 	if not orig or os.name == "nt":
 		print("SKIP equivalence (set SMK_ORIG_KIT to a pre-split kit folder; POSIX only)")
 		return
-	tmp = tempfile.mkdtemp()
+	tmp = tempfile.mkdtemp(prefix="kitprovmod-")
 	try:
 		fakebin = os.path.join(tmp, "bin")
 		os.makedirs(fakebin)

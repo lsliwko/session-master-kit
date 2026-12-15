@@ -20,7 +20,7 @@ class Refresh(unittest.TestCase):
 
 	def setUp(self):
 		"""Create a project with one doc and one Python file, and an empty rag folder."""
-		self.tmp = os.path.realpath(tempfile.mkdtemp())
+		self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="kitsearchref-"))
 		self.proj = os.path.join(self.tmp, "proj")
 		os.makedirs(os.path.join(self.proj, "docs"))
 		os.makedirs(os.path.join(self.proj, ".claude"))

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Benchmark output folder tests (any OS, Python 3.8+, stdlib only): bench/offline.py writes its fact-sheet cache and results and
-bench/live_ab.py its results into the per-user bench folder ($SESSION_MASTER_BENCH_DIR, $XDG_CACHE_HOME, ~/.cache), never into
-the kit checkout; --out and --cache-dir still win; .gitignore keeps output of older runs ignored.
+"""Benchmark output folder tests (any OS, Python 3.8+, stdlib only): benchmark/offline.py writes its fact-sheet cache and results and
+benchmark/live_ab.py its results into the per-user bench folder ($SESSION_MASTER_BENCH_DIR, $XDG_CACHE_HOME, ~/.cache), never into
+the kit checkout; --out and --cache-dir still win; .gitignore ignores output inside the checkout.
 Usage: python3 test-kit-bench-dirs.py KIT_PROJECT_ROOT"""
 import atexit
 import json
@@ -43,12 +43,12 @@ with open(os.path.join(TDIR, "sess.jsonl"), "w") as f:
 
 
 def offline(env_extra, *args):
-	"""Run the copied bench/offline.py on the fixture with ENV_EXTRA; return (exit code, output)."""
+	"""Run the copied benchmark/offline.py on the fixture with ENV_EXTRA; return (exit code, output)."""
 	env = dict(os.environ, **env_extra)
 	for k in ("SESSION_MASTER_BENCH_DIR", "XDG_CACHE_HOME"):
 		if k not in env_extra:
 			env.pop(k, None)
-	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "bench", "offline.py"), "--project", PROJ, "--transcripts", TDIR,
+	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "benchmark", "offline.py"), "--project", PROJ, "--transcripts", TDIR,
 	                    "--jobs", "1", "--quiet"] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, timeout=120)
 	return r.returncode, r.stdout.decode("utf-8", "replace")
 
@@ -67,8 +67,8 @@ res, cache = files(os.path.join(BD, "results")), files(os.path.join(BD, "cache")
 ok(rc == 0 and len([n for n in res if n.endswith(".md")]) == 1 and len([n for n in res if n.endswith(".json")]) == 1,
    "offline.py writes its results into $SESSION_MASTER_BENCH_DIR/results", out + str(res))
 ok(len(cache) >= 1, "offline.py caches fact sheets in $SESSION_MASTER_BENCH_DIR/cache", str(cache))
-ok(not os.path.exists(os.path.join(KIT, "bench", ".cache")) and not os.path.exists(os.path.join(KIT, "bench", "results")),
-   "nothing is written into the kit checkout's bench folder", str(files(os.path.join(KIT, "bench"))))
+ok(not os.path.exists(os.path.join(KIT, "benchmark", ".cache")) and not os.path.exists(os.path.join(KIT, "benchmark", "results")),
+   "nothing is written into the kit checkout's bench folder", str(files(os.path.join(KIT, "benchmark"))))
 
 XDG = os.path.join(T, "xdg")
 rc, out = offline({"XDG_CACHE_HOME": XDG})
@@ -83,17 +83,17 @@ ok(rc == 0 and not os.path.exists(os.path.join(T, "nocache", "cache")), "--no-ca
 # live_ab.py: only its default result folder is checked (a dry run builds fixtures and calls nothing)
 spec_env = dict(os.environ, SESSION_MASTER_BENCH_DIR=os.path.join(T, "live"))
 r = subprocess.run([sys.executable, "-I", "-c", "import runpy; g = runpy.run_path(%r); print(g['default_bench_dir']())"
-                    % os.path.join(KIT, "bench", "live_ab.py")],
+                    % os.path.join(KIT, "benchmark", "live_ab.py")],
                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=spec_env, timeout=60)
 got = r.stdout.decode("utf-8", "replace").strip().splitlines()
 ok(r.returncode == 0 and got and got[-1] == os.path.join(T, "live"), "live_ab.py uses the same bench folder for its results", "\n".join(got))
-with open(os.path.join(KIT, "bench", "live_ab.py"), encoding="utf-8") as f:
+with open(os.path.join(KIT, "benchmark", "live_ab.py"), encoding="utf-8") as f:
 	src = f.read()
 ok('os.path.join(default_bench_dir(), "results")' in src and 'os.path.join(HERE, "results")' not in src, "live_ab.py --out defaults to <bench dir>/results")
 
 with open(os.path.join(KIT, ".gitignore"), encoding="utf-8") as f:
 	gi = f.read().split()
-ok("bench/.cache/" in gi and "bench/results/" in gi, ".gitignore keeps output of older runs ignored")
+ok("benchmark/.cache/" in gi and "benchmark/results/" in gi, ".gitignore ignores output inside the checkout")
 
 shutil.rmtree(T, ignore_errors=True)
 print("ALL PASS" if not fails else "%d FAILED" % fails)

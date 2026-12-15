@@ -2,7 +2,7 @@
 """Session-master kit 9.1.0: Windows-path tests, no bash needed (Python 3.8+, stdlib only).
 Usage: python test-kit-windows.py KIT_FOLDER_OR_ZIP [--real | --mock]
   --real  (default on Windows): runs the real thing: lock, process table, session-pid fallback, keep-awake, q-add/t-add, hook pipes, after-demo.
-  --mock  (default elsewhere): runs the Windows code paths on any OS with sys.platform monkeypatched (fake msvcrt, fake PowerShell output).
+  --mock  (default elsewhere): runs the Windows code paths on any OS with sys.platform monkeypatched (fake msvcrt, fake process table).
 Prints PASS/FAIL lines and ALL PASS / SOME FAILED (exit 0/1). Touches nothing outside its temp folder."""
 import atexit
 import importlib.util
@@ -95,6 +95,9 @@ def real_tests():
 	r = m.proc_row(s.pid)
 	ok(bool(r) and "time.sleep" in r["cmd"] and r["start"] not in ("", "0"), "process table: child found with command line + start time")
 	ok(any(x["pid"] == s.pid for x in m.proc_rows()), "process table: child in the full list")
+	if m.PC.is_windows():
+		ok(m.PC._win_start(s.pid) == r["start"], "process table: the Win32 start time equals the listed one (%s, %s)" % (m.PC._win_start(s.pid), r["start"]))
+	ok(r["ppid"] == os.getpid(), "process table: parent of the child")
 	ok(m.is_detached(os.getpid()) in (True, False), "is_detached runs")
 	# session-pid fallback: no claude ancestor -> $CLAUDE_SESSION_PID
 	base = m.session_pid()
@@ -178,6 +181,7 @@ def mock_tests():
 	print("== mock tests (Windows paths on", sys.platform, ")")
 	m = load_master(ENV)
 	m.PC.PLATFORM = "win32"
+	m.PC._win_start = lambda pid: None	# the listing decides, its processes do not exist
 	ok(m.PC.is_windows(), "monkeypatched PLATFORM = win32")
 	# quoted command lines
 	cl = '"C:\\Users\\X User\\AppData\\Roaming\\npm\\claude.exe" --resume abc'
@@ -188,31 +192,27 @@ def mock_tests():
 	ok(not m.is_claude_cmd("C:\\Windows\\System32\\cmd.exe /c claude"), "is_claude_cmd: cmd.exe /c claude is not the CLI")
 	ok(m.cmd_tokens('"C:\\a b\\java.exe" -jar x.jar') == ["C:\\a b\\java.exe", "-jar", "x.jar"], "cmd_tokens: quote-aware")
 	ok(m.detach_kwargs() == {"creationflags": 0x08 | 0x200 | 0x08000000}, "detach_kwargs: Windows creationflags")
-	# PowerShell table: list, single object, null command line
+	# process table
 	calls = []
 	table = [{"p": 100, "pp": 4, "c": cl, "s": 1700000000}, {"p": 200, "pp": 100, "c": "C:\\Windows\\System32\\cmd.exe", "s": 1700000100},
 	         {"p": 300, "pp": 999, "c": "", "s": 0}]
-	def fake_run(args, **kw):
-		"""Fake subprocess.run: record ARGS and return the prepared process table."""
-		calls.append(args)
-		return FakeCompleted(json.dumps(table).encode())
-	real_run = m.subprocess.run
-	m.subprocess.run = fake_run
+	def fake_table():
+		"""Fake Win32 process table: count the call and return rows of TABLE."""
+		calls.append(1)
+		return [{"pid": d["p"], "ppid": d["pp"], "cmd": d["c"], "start": str(d["s"]), "age": 0} for d in table]
+	real_run, real_table = m.subprocess.run, m.PC._rows_win_api
+	m.PC._rows_win_api = fake_table
 	m._WIN_CACHE[0] = 0
 	rows = m.proc_rows()
-	ok(len(rows) == 3 and rows[0]["pid"] == 100 and rows[0]["start"] == "1700000000", "PowerShell JSON list parsed")
+	ok(len(rows) == 3 and rows[0]["pid"] == 100 and rows[0]["start"] == "1700000000", "process table read")
 	n = len(calls)
 	m.proc_row(100)
 	m.alive(200)
-	ok(len(calls) == n, "process table cached within one invocation (1 PowerShell call)")
+	ok(len(calls) == n, "process table cached within one invocation (1 read)")
 	ok(m.ps(200) == (100, "C:\\Windows\\System32\\cmd.exe"), "ps(): ppid + command")
 	ok(m.session_pid(200) == 100, "session_pid: walks up to the claude.exe ancestor")
 	ok(m.is_detached(300) and not m.is_detached(200), "is_detached: parent missing = detached")
 	ok(m.proc_cwd(100) is None, "proc_cwd: None on Windows")
-	m._WIN_CACHE[0] = 0
-	table[:] = [{"p": 7, "pp": 0, "c": "x.exe", "s": 1}]
-	ok([r["pid"] for r in m.proc_rows()] == [7], "PowerShell JSON single object parsed")
-	ok("powershell" in calls[-1][0], "powershell is called")
 	# repo_sessions: no cwd -> command-line match
 	m._WIN_CACHE[0] = 0
 	table[:] = [{"p": 11, "pp": 1, "c": '"C:\\bin\\claude.exe" --cwd ' + m.REPO, "s": 1700000000},
@@ -223,7 +223,7 @@ def mock_tests():
 	table[:] = [{"p": 21, "pp": 1, "c": '"C:\\jdk\\bin\\Java.exe" -cp x com.Game', "s": 1700000000}]
 	m.BUSY_RULES = [{"exe": "java", "regex": "com\\.Game", "game": True}]
 	ok(len(m.busy_matches()) == 1, "busy_matches: Java.exe matches rule exe=java")
-	m.subprocess.run = real_run
+	m.PC._rows_win_api = real_table
 	# fake msvcrt locking
 	fake = types.ModuleType("msvcrt")
 	fake.LK_NBLCK, fake.LK_UNLCK = 2, 0

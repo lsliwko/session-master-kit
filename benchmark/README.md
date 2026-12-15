@@ -13,8 +13,8 @@ Caches and results go to a per-user bench folder outside the kit checkout: `$SES
 ## offline.py
 
 ```
-python3 -I bench/offline.py --project /path/to/project            # reads ~/.claude/projects/<encoded path>/*.jsonl and */subagents/*.jsonl
-python3 -I bench/offline.py --project . --compliance 0.3 --reduction 0.5
+python3 -I benchmark/offline.py --project /path/to/project            # reads ~/.claude/projects/<encoded path>/*.jsonl and */subagents/*.jsonl
+python3 -I benchmark/offline.py --project . --compliance 0.3 --reduction 0.5
 ```
 
 Writes `<bench dir>/results/offline-<project>-<date>.md` and `.json` (and prints the markdown). Flags: `--transcripts DIR`, `--out DIR`, `--cache-dir DIR`, `--threshold` (reread-guard, default 3), `--large-lines` (400), `--large-bytes` (16384), `--compliance`, `--reduction`, `--max-files N` (newest N), `--jobs N`, `--no-cache`.
@@ -33,9 +33,9 @@ Caveats: the counterfactual assumes the model reacts to a nudge the way `complia
 ## live_ab.py
 
 ```
-python3 -I bench/live_ab.py --dry-run                                   # builds the fixtures, prints plan and estimate, calls nothing
-python3 -I bench/live_ab.py --model haiku --tasks 2 --repeats 1 --max-usd 0.50
-python3 -I bench/live_ab.py --model sonnet --tasks 4 --repeats 5 --max-usd 8
+python3 -I benchmark/live_ab.py --dry-run                                   # builds the fixtures, prints plan and estimate, calls nothing
+python3 -I benchmark/live_ab.py --model haiku --tasks 2 --repeats 1 --max-usd 0.50
+python3 -I benchmark/live_ab.py --model sonnet --tasks 4 --repeats 5 --max-usd 8
 ```
 
 Flags: `--model`, `--tasks N` (1-4, first N of the list), `--repeats R`, `--max-usd`, `--est-usd-per-run`, `--timeout`, `--no-kit-docs`, `--no-token-hooks`, `--out`, `--keep`, `--dry-run`.

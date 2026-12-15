@@ -72,23 +72,21 @@ import time
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
-def _load_platform_compat():
-	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
-	mod = sys.modules.get("smk_platform_compat")
+def _kit_loader():
+	"""Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+	mod = sys.modules.get("smk_kit_loader")
 	if mod is None:
-		prev = sys.dont_write_bytecode
-		sys.dont_write_bytecode = True
-		try:
-			spec = importlib.util.spec_from_file_location("smk_platform_compat", os.path.join(KIT_DIR, "platform_compat.py"))
-			mod = importlib.util.module_from_spec(spec)
-			sys.modules["smk_platform_compat"] = mod
-			spec.loader.exec_module(mod)
-		finally:
-			sys.dont_write_bytecode = prev
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")
+		mod = type(sys)("smk_kit_loader")
+		mod.__file__ = path
+		with open(path, encoding="utf-8") as f:
+			exec(compile(f.read(), path, "exec"), mod.__dict__)
+		sys.modules["smk_kit_loader"] = mod
 	return mod
 
 
-PC = _load_platform_compat()
+_KL = _kit_loader()
+PC = _KL.load("smk_platform_compat", os.path.join(KIT_DIR, "platform_compat.py"), shared=True)
 LOG_FILE = "helper-llm.jsonl"
 DOWN_FILE = "helper-llm-down.json"
 LOCK_FILE = "helper-llm.lock"
@@ -129,7 +127,7 @@ def _providers():
 		prev = sys.dont_write_bytecode
 		sys.dont_write_bytecode = True
 		try:
-			spec = importlib.util.spec_from_file_location("session_master_providers_helper", os.path.join(KIT_DIR, "providers", "__init__.py"))
+			spec = _KL.spec("session_master_providers_helper", os.path.join(KIT_DIR, "providers", "__init__.py"))
 			mod = importlib.util.module_from_spec(spec)
 			spec.loader.exec_module(mod)
 			_PROVIDERS.append(mod)
@@ -260,6 +258,8 @@ def _lock_expired(path):
 	try:
 		with open(path, encoding="utf-8") as f:
 			d = json.load(f)
+		if PC.pid_alive(d.get("pid")) is False:	# the holder was killed: no wait for its expiry
+			return True
 		return _now() > float(d["ts"]) + float(d["max_age"])
 	except (OSError, ValueError, KeyError, TypeError):
 		try:
@@ -279,7 +279,7 @@ def try_lock(state, max_age):
 		os.makedirs(state, exist_ok=True)
 	except OSError:
 		return None
-	token = "%d-%.6f" % (os.getpid(), time.time())
+	token = "%d-%s" % (os.getpid(), os.urandom(8).hex())	# no time: the clock of Windows can stand still between two calls
 	for _ in range(2):
 		try:
 			fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -335,15 +335,17 @@ def log_event(state, op, ms, ok, **fields):
 		path = os.path.join(state, LOG_FILE)
 		rec = {"ts": round(_now(), 3), "op": op, "ms": round(float(ms), 1), "ok": bool(ok)}
 		rec.update({k: v for k, v in fields.items() if v is not None})
-		with open(path, "a", encoding="utf-8") as f:
-			f.write(json.dumps(rec, separators=(",", ":")) + "\n")
-		if os.path.getsize(path) > LOG_MAX_BYTES:
-			with open(path, encoding="utf-8", errors="replace") as f:
-				tail = f.readlines()[-1000:]
-			tmp = "%s.%d.tmp" % (path, os.getpid())
-			with open(tmp, "w", encoding="utf-8") as f:
-				f.writelines(tail)
-			PC.replace_atomic(tmp, path)
+		sf = PC.state_files()
+		with sf.locked(path, sf.HOOK_WAIT):	# parallel writers lose no line (Windows appends are not atomic)
+			with open(path, "a", encoding="utf-8") as f:
+				f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+			if os.path.getsize(path) > LOG_MAX_BYTES:
+				with open(path, encoding="utf-8", errors="replace") as f:
+					tail = f.readlines()[-1000:]
+				tmp = "%s.%d.tmp" % (path, os.getpid())
+				with open(tmp, "w", encoding="utf-8") as f:
+					f.writelines(tail)
+				PC.replace_atomic(tmp, path)
 	except Exception:
 		pass
 
@@ -588,7 +590,8 @@ def cli_chat(name, prompt, system=None, model=None, timeout=60.0):
 	if model:
 		argv[1 + spec.get("sub", 0):1 + spec.get("sub", 0)] = spec["model_flag"] + [model]
 	use_stdin = "{prompt}" not in spec["argv"]
-	work = tempfile.mkdtemp(prefix="smk-helper-")
+	P = _providers()
+	work = P.temp_folder(P.project_dir(KIT_DIR), "helper") if P else tempfile.mkdtemp(prefix="smk-helper-")
 	env = dict(os.environ, NO_COLOR="1")
 	try:
 		kw = PC.session_kwargs()

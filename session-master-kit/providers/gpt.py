@@ -225,7 +225,7 @@ class GptProvider(Provider):
 
 	def _probe_codex_models(self):
 		"""Dashboard-only metadata probe. Keep quota-only checks independent."""
-		codex_bin = shutil.which("codex")
+		codex_bin = self.P.PC.find_program("codex", ("$PATH", "$PACKAGES"))
 		if not codex_bin:
 			return None
 		key = (codex_bin, os.environ.get("CODEX_HOME"))
@@ -311,7 +311,7 @@ class GptProvider(Provider):
 
 	def _probe_codex_app_server(self, quota, state_dir=None, config=None, now=None, force_refresh=False):
 		"""Fetch current Codex quota from OpenAI via the signed-in Codex app-server."""
-		codex_bin = shutil.which("codex")
+		codex_bin = self.P.PC.find_program("codex", ("$PATH", "$PACKAGES"))
 		if not codex_bin:
 			return None
 		now_ts = time.time() if now is None else float(now)
@@ -364,7 +364,7 @@ class GptProvider(Provider):
 		files = list(dict.fromkeys(files))
 		if not files:
 			return None
-		files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+		files.sort(key=self.P.PC.safe_mtime, reverse=True)
 		for fp in files[:10]:
 			try:
 				size = os.path.getsize(fp)
@@ -458,7 +458,7 @@ class GptProvider(Provider):
 		xdir = self._sessions_dir()
 		if xdir:
 			for p in glob.glob(os.path.join(xdir, "**", "*.jsonl"), recursive=True):
-				if not self.P._file_mentions_project(p, project_dir, head_bytes=32768):
+				if not self.P.transcript_fits_project(p, project_dir, head_bytes=32768):
 					continue
 				sid = os.path.splitext(os.path.basename(p))[0]
 				try:

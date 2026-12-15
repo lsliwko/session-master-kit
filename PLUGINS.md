@@ -144,7 +144,7 @@ Effect: **observe** = return value ignored; **context** = returned text is added
 | Event / callback | When it fires | Payload fields (`*_path` = file path, `*_size` added) | Effect | Example use |
 |---|---|---|---|---|
 | `agent_add` | `agent-add`, `brief` (registration), `agent-hook` | `agent`, `owner`, `what`, `status` (as given), `agent_id`, `replaced`, `status_path`; `tasks` (task numbers) only when linked | observe | start a keep-awake process |
-| `agent_done` | `agent-done` | `agent`, `tokens`, `model`, `kind`, `ledger_path` (token ledger); `tasks` only when linked | observe | add a line to the agent's status file |
+| `agent_done` | once per agent, by the first that ends it: `agent-done`, its final STATUS line (seen by `procs`, `status-all`, `proc-wait`) or `archive`; not for an ORPHANED agent or one in the HANDOFF state. When `agent-done` brings the first token count after an event without one, the event is sent once more with `update` | `agent`, `tokens`, `model`, `kind` (None when not known yet), `ledger_path` (token ledger), `reason` (`agent-done`, `status file`, `archived`); `tasks` only when linked; `update` (true) only on the token update | observe | add a line to the agent's status file |
 | `proc_add` | `proc-add`, `api.spawn` | `pid`, `owner`, `what`, `log`, `status`, `log_path`, `status_path` | observe | keep-awake while long jobs run |
 | `proc_end` | `proc-wait` (a process ended, an agent stopped running or its status file says DONE) | `kind` (`proc` or `agent`), `pid`, `agent`, `owner`, `what`, `state`, `status`, `log` or `final`, `status_path`, `log_path` | observe | notify the user, tail the log |
 | `q_add` | `q-add`, `api.ask` | `id`, `title`, `board`, `where`, `asked`, `text`, `default`, `supersedes`, `questions_path`, `ledger_path` (ledger mode) | observe | mirror questions to a chat channel |
@@ -229,7 +229,7 @@ api.on_status(lambda: None)                                        # None or "" 
 - Files whose name starts with `_` are skipped (helper modules).
 - Plugins load in name order, once per process. The first plugin (by name) that registers a command name keeps it.
 - Two files with the same plugin name: the first is loaded, the second is `FAILED` as `duplicate plugin name`.
-- Plugins are imported with `python3 -I` (isolated mode): the plugin folder is not on `sys.path`. A plugin that imports a helper module adds its own folder to `sys.path` first. No `__pycache__` is written into the plugins folder.
+- Plugins are imported with `python3 -I` (isolated mode): the plugin folder is not on `sys.path`. A plugin that imports a helper module adds its own folder to `sys.path` first. Nothing is written into the plugins folder: no `__pycache__`; the compiled code of plugins in `session-master-kit/plugins/` is kept in `session-master-kit/.state/pycache/`. A changed plugin file takes effect at the next start.
 - `MASTER_NO_PLUGINS=1` in the environment loads no plugin at all (one command to rule plugins out while debugging).
 - Stay stdlib-only and OS-neutral like `master.py`; check `api.platform` for OS-specific paths.
 
@@ -320,7 +320,7 @@ Points: `dict(payload)` copies the read-only mapping before JSON encoding; unkno
 
 | Key | Default | Meaning |
 |---|---|---|
-| `max_parallel` | 6 | agent slots; free slots = this minus running agents |
+| `max_parallel` | 6 | agent slots; free slots = this minus running agents (lowered by `machine.max_agents` and by a quiet run of another project) |
 | `stop_gap_seconds` | 30 | the same Stop-hook text is not repeated within this time (`stop_hook_active` still ends the chain) |
 | `inbox_gap_seconds` | 120 | the same background-loop inbox post is not repeated within this time |
 | `interval_seconds` | 30 | background-loop cycle |
@@ -440,7 +440,7 @@ First debugging steps: `master.py plugins` (state and registrations per plugin),
 
 - **Fast callbacks.** Plugins load in every `master.py` process, including hooks that run before every tool call. Keep imports light, do no scanning of big folders, no sleeps.
 - **No network.** No downloads and no remote calls from a callback; a hook that waits on a network blocks the tool call.
-- **Idempotent state.** Commands and event callbacks can run twice or concurrently (several sessions). Write state atomically (write a temp file, then `os.replace`), tolerate a missing or half-written file (see `read()` in `keep_awake.py` and `activity_log.py`), and never assume an earlier callback ran.
+- **Idempotent state.** Commands and event callbacks can run twice or concurrently (several sessions). Write state atomically (`platform_compat.state_files()`: `write_json`, or `update_json(path, fn, hook=True)` for a locked read-modify-write), tolerate a missing or half-written file (see `read()` in `keep_awake.py` and `activity_log.py`), and never assume an earlier callback ran.
 - **One plugin per feature.** Small files with one concern are easier to enable, disable and review.
 - **Narrow decisions.** `deny` with a reason that names the fix; `allow` only for exact, harmless matches.
 - **Namespaced commands.** Use a project-specific command name so a future built-in does not collide.

@@ -9,6 +9,24 @@ Usage: python3 -I session-master-kit/todo-open.py [--file TODO.md] [--all]
   --all = print the whole file unchanged."""
 import os, re, sys
 
+try:
+	sys.stdout.reconfigure(encoding="utf-8", errors="replace")	# cp1252 consoles
+except Exception:
+	pass
+
+def _kit_loader():
+	"""Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+	mod = sys.modules.get("smk_kit_loader")
+	if mod is None:
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")
+		mod = type(sys)("smk_kit_loader")
+		mod.__file__ = path
+		with open(path, encoding="utf-8") as f:
+			exec(compile(f.read(), path, "exec"), mod.__dict__)
+		sys.modules["smk_kit_loader"] = mod
+	return mod
+
+
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 root = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
 def _load_kit_config(project, kit_dir):
@@ -17,7 +35,7 @@ def _load_kit_config(project, kit_dir):
 	prev = sys.dont_write_bytecode
 	sys.dont_write_bytecode = True
 	try:
-		spec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers", "__init__.py"))
+		spec = _kit_loader().spec("session_master_providers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers", "__init__.py"))
 		mod = importlib.util.module_from_spec(spec)
 		spec.loader.exec_module(mod)
 		return mod.load_config(project, kit_dir)
@@ -30,6 +48,8 @@ _cfg_todo = _load_kit_config(root, KIT_DIR).get("todo_file")
 name = _cfg_todo or "TODO.md"
 _explicit = bool(_cfg_todo)
 if "--file" in sys.argv:
+	if sys.argv.index("--file") + 1 >= len(sys.argv):
+		sys.exit("usage: todo-open.py [--file TODO.md] [--all]  (--file needs a file name)")
 	name = sys.argv[sys.argv.index("--file") + 1]
 	_explicit = True
 path = name if os.path.isabs(name) else os.path.join(root, name)

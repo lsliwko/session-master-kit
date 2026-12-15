@@ -15,9 +15,58 @@
 .card-header { cursor: grab; }
 .sortable-ghost { opacity: .4; }
 .cursor-pointer { cursor: pointer; }
+.badge[title]:not(a) { cursor: help; }
 .kpi-label { font-size: .75rem; text-transform: uppercase; color: var(--tblr-secondary); }
 .chart { flex: 1 0 200px; }
 .chart-heat { flex: none; min-height: 60px; }
 .pre-wrap { white-space: pre-wrap; word-break: break-word; }
 .console { max-height: 60vh; overflow: auto; white-space: pre-wrap; font-size: .75rem; }
 @media (max-width:576px){.card-header{flex-wrap:wrap;row-gap:.5rem}.card-actions{flex-wrap:wrap;justify-content:flex-end}}
+[data-bs-theme="light"] #kit-badge a { color: #003d78; }
+/* 390 px: no panel or dialog grows sideways; plain tables scroll inside their own box, sticky-header tables wrap their text instead. */
+.modal-body.row { margin-left: 0; margin-right: 0; }
+@media (max-width: 576px) {
+  .modal-body table, .panel-body table:not(:has(> thead.sticky-top)) { display: block; overflow-x: auto; }
+  .card-table tr th, .card-table tr td { overflow-wrap: anywhere; padding-left: .4rem; padding-right: .4rem; }
+}
+/* Overview strip, task filter bar and compact task rows. */
+.needs-strip { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; padding-top: .75rem; }
+.needs-strip strong { margin-right: .25rem; }
+.needs-dot { width: .5rem; height: .5rem; margin-right: .4rem; border-radius: 50%; background: var(--tblr-secondary); flex: none; }
+.task-filter { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; padding: .5rem var(--tblr-card-spacer-x, 1.25rem); border-bottom: 1px solid var(--tblr-border-color); }
+.task-filter input { flex: 0 1 14rem; width: auto; margin-left: auto; }
+.task-filter .text-secondary { flex: 0 0 100%; }
+.task-line { display: flex; flex-wrap: wrap; align-items: center; column-gap: .75rem; margin-top: .25rem; }
+.task-progress { display: flex; align-items: center; gap: .5rem; }
+.task-progress .progress { width: 6rem; }
+.task-line .task-note { flex: 1 1 14rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-line .text-danger { order: 1; flex: 0 0 100%; }
+@media (max-width: 576px) {
+  .needs-strip { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .needs-strip strong { grid-column: 1 / -1; }
+  .needs-strip .btn { justify-content: flex-start; }
+  .task-filter input { flex: 1 1 100%; }
+}
+/* T273: dialogs, messages */
+.smk-toasts { max-width: min(30rem, 100vw); max-height: 60vh; overflow-y: auto; }
+/* Loading sign of a panel without data; phone layout: one-line header with a menu, panels as tall as their content, table rows stacked. */
+.panel-waiting .panel-body::before { content: 'Loading…'; display: block; padding: .5rem; color: var(--tblr-secondary); }
+.menu-toggle { display: none; }
+@media (max-width: 576px) {
+  .menu-toggle { display: inline-flex; margin-left: auto; }
+  #top .navbar-brand { flex: 1 1 0; min-width: 0; display: block; overflow: hidden; text-overflow: ellipsis; padding: 0; margin: 0; }
+  #top:not(.menu-open) #kit-badge, #top:not(.menu-open) .container-fluid > .ms-auto { display: none !important; }
+  #top.menu-open .container-fluid > :not(.navbar-brand, .menu-toggle) { order: 1; }
+  .panel-grid { grid-auto-rows: auto; }
+  .panel-grid > [data-panel] { grid-row: auto; }
+  .panel-body { flex: none; overflow: visible; }
+  .chart { flex: none; height: 200px; }
+  .panel-body table thead, .modal-body table thead { display: none; }
+  .panel-body tbody, .modal-body tbody { display: block; }
+  .panel-body table tr, .modal-body table tr { display: flex; flex-wrap: wrap; gap: 0 .9rem; padding: .4rem 0; border-bottom: 1px solid var(--tblr-border-color); }
+  .panel-body.p-0 table tr { padding-left: 1rem; padding-right: 1rem; }
+  .panel-body table tr td, .modal-body table tr td { max-width: 100%; padding: 0; border: 0; box-shadow: none; background: none; overflow-wrap: anywhere; }
+  .panel-body tr td:first-child, .modal-body tr td:first-child { flex: 1 0 100%; padding-left: 0 !important; font-weight: 600; }
+  .panel-body tr td:not(:first-child)::before, .modal-body tr td:not(:first-child)::before { content: attr(data-label) ' '; color: var(--tblr-secondary); }
+  .panel-body tr td:empty, .modal-body tr td:empty { display: none; }
+}

@@ -5,6 +5,7 @@ cache-only mode with a fake `agy` script, a missing probe binary, the configured
 import atexit
 import importlib.util, json, os, shutil, stat, sys, tempfile, time, unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[1]
 TMP = tempfile.mkdtemp(prefix="kitquota-")
@@ -226,6 +227,71 @@ class AgyCache(unittest.TestCase):
 		r = Q.probe_provider_quota("gemini", state_dir=self.sd, config={}, now=NOW, _stats={}, _overrides={})
 		self.assertIn(r["source"], ("local-stats", "antigravity-log"))
 		self.assertIsNone(r["remaining_pct"])
+
+
+class CodexProvider(unittest.TestCase):
+	"""The Codex provider without its CLI: command and protocol detection, model list paging, transcript records."""
+
+	def test_detection(self):
+		"""The executable, the script of a runtime and the hook payload identify Codex; other commands and payloads do not."""
+		for n, tail, stem, want in (("codex", [], "", True), ("node", ["/x/@openai/codex/bin.js"], "", True), ("bun", ["/x/other.js"], "", False),
+		                            ("python3", [], "codex-cli", True), ("python3", [], "job", False), ("bash", [], "codex", False)):
+			self.assertEqual(GPT.detect_cmd(n, tail, stem), want, (n, tail, stem))
+		self.assertEqual([GPT.claims_model(m) for m in ("gpt-5", "openai/o3", "codex-mini", "sonnet")], [True, True, True, False])
+		for data, want in (({"codex_session_id": "a"}, "codex"), ({"provider": "gpt"}, "codex"), ({"turn_id": 1, "hook_event_name": "PreToolUse"}, "codex"),
+		                   ({"turn_id": 1, "hook_event_name": "Stop"}, None), ({}, None)):
+			self.assertEqual(GPT.detect_protocol(data), want, data)
+
+	def test_spawn_agent_input(self):
+		"""The arguments of spawn_agent fill the missing Agent keys only; another tool is not handled."""
+		inp = {"prompt": "kept"}
+		self.assertTrue(GPT.normalize_tool("spawn_agent", inp, {"message": "m", "task_name": "t"}))
+		self.assertEqual(inp, {"prompt": "kept", "description": "t", "subagent_type": ""})
+		self.assertFalse(GPT.normalize_tool("shell", {}, {}))
+
+	def models(self, *pages):
+		"""The model list read from PAGES, and the cursors that were asked for."""
+		sent, left = [], list(pages)
+		names = GPT._codex_visible_models(lambda m: sent.append(m["params"].get("cursor")), lambda *_a: {"result": left.pop(0)} if left else None, 1)
+		return names, sent
+
+	def test_model_list_pages(self):
+		"""Pages are joined without hidden and repeated models; an incomplete or malformed answer gives None, never a part of the list."""
+		first = {"data": [{"model": "a"}, {"id": "b"}, {"model": "h", "hidden": True}], "nextCursor": "c1"}
+		self.assertEqual(self.models(first, {"data": [{"model": " a "}, {"model": "c"}]}), (["a", "b", "c"], [None, "c1"]))
+		for bad in (None, {"data": "x"}, {"data": ["x"]}, {"data": [{"model": ""}]}, {"data": [], "nextCursor": "c1"}, {"data": [], "nextCursor": 5}):
+			self.assertIsNone(self.models(first, bad)[0], bad)
+		self.assertIsNone(self.models(*[{"data": [], "nextCursor": "c%d" % i} for i in range(20)])[0], "a list without an end")
+
+	def test_transcript_records(self):
+		"""Context size, model, time and text come from their records; other and malformed records give None."""
+		usage = {"type": "event_msg", "timestamp": "2026-01-01T00:00:00Z", "payload": {"info": {"last_token_usage": {"input_tokens": 100, "cached_input_tokens": 40}}}}
+		self.assertEqual(GPT.ctx_from_record("codex", usage, True), (100,))
+		self.assertEqual(GPT.ts_from_record("codex", usage, True), (1767225600.0,))
+		self.assertEqual(GPT.model_from_record("codex", {"type": "turn_context", "payload": {"model": "gpt-5"}}, True), ("gpt-5",))
+		message = {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"text": "one"}, "x", {"text": "two"}]}}
+		self.assertEqual(GPT.text_from_record("codex", message), ("one\ntwo",))
+		for read in (GPT.ctx_from_record, GPT.ts_from_record, GPT.model_from_record, GPT.text_from_record):
+			self.assertIsNone(read("codex", {"type": "event_msg", "payload": "x"}, True))
+		self.assertEqual([GPT.sniff_record({"type": t}) for t in ("session_meta", "user")], ["codex", None])
+
+	def test_record_items(self):
+		"""Tool calls and outputs become items; bookkeeping records have none and an unknown record gives None."""
+		item = lambda **p: GPT.record_items({"type": "response_item", "payload": p})
+		self.assertEqual(item(type="function_call", name="shell", arguments="{}"), [("tool", "shell", "{}")])
+		self.assertEqual(item(type="function_call_output", output=5), [("result", None, "5")])
+		self.assertEqual((item(type="reasoning"), GPT.record_items({"type": "turn_context"}), GPT.record_items({"type": "user"})), ([], [], None))
+
+	def test_sessions_of_the_project(self):
+		"""Only the sessions that name the project are found; without a session folder there are none."""
+		folder = tempfile.mkdtemp(dir=TMP)
+		for name, cwd in (("mine", "/work/shop"), ("other", "/work/blog")):
+			with open(os.path.join(folder, name + ".jsonl"), "w") as f:
+				f.write(json.dumps({"type": "session_meta", "payload": {"cwd": cwd}}) + "\n")
+		with mock.patch.dict(os.environ, {"CODEX_TRANSCRIPTS_DIR": folder}):
+			self.assertEqual([s["sid"] for s in GPT.discover("/work/shop")], ["mine"])
+		with mock.patch.object(GPT, "_sessions_dir", return_value=None):
+			self.assertEqual(GPT.discover("/work/shop"), [])
 
 
 class ProbeCommand(unittest.TestCase):

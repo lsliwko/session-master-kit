@@ -95,6 +95,21 @@ def test_resumed_agent_recorded_twice_counted_once():
 	assert {r["agent"]: r["weekly_tokens"] for r in rows}["t7-job-20261214"] == 1500, rows
 
 
+def test_running_session_counts_in_the_windows_it_overlaps():
+	"""A session started 30 h ago and still running counts in the 24 h window; one that ended 30 h ago only in the 7 d window."""
+	def row(kind, start_ago, duration):
+		"""Build a session stats row that started START_AGO seconds ago and lasted DURATION seconds."""
+		return {"file": "%s.jsonl" % kind, "provider": "claude", "kind": "session", "model": "claude-opus-5-5", "fresh": 7000, "requests": 3,
+			"start": time.strftime("%Y-%m-%dT%H:%M", time.gmtime(NOW - start_ago)), "duration_s": duration}
+	live, old = row("live", 30 * 3600, 29 * 3600), row("old", 60 * 3600, 20 * 3600)
+	with open(os.path.join(M.STATE_DIR, "session-stats.jsonl"), "w", encoding="utf-8") as f:
+		f.write(json.dumps(live) + "\n" + json.dumps(old) + "\n")
+	out = DM._collect_window_breakdowns([live, old])
+	agent = out["by_agent"][0]
+	assert agent["weekly_tokens"] == 14000 and agent["daily_tokens"] == 7000 and agent["daily_runs"] == 1, out["by_agent"]
+	assert out["windows"]["daily"]["sessions"] == 1 and out["windows"]["weekly"]["sessions"] == 2, out["windows"]
+
+
 if __name__ == "__main__":
 	failed = 0
 	for name, fn in sorted(globals().items()):

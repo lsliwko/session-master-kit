@@ -5,7 +5,7 @@ Replaces whole-doc Reads: returns only the top matching sections.
 Part of the session-master kit 9.1.0. Generic: the root is the project folder ($SESSION_MASTER_PROJECT_DIR / $CLAUDE_PROJECT_DIR / $GEMINI_PROJECT_DIR / $CODEX_PROJECT_DIR, else the nearest folder with .git or
 .claude above the current directory); works in any repo.
 
-  doc-search.py index [--root DIR] [--glob PAT ...]      incremental by mtime (default root: the project)
+  doc-search.py index [--root DIR] [--glob PAT ...]      incremental by mtime (default root: the project; --default-globs: back to the configured globs)
   doc-search.py q "question" [-k 3] [--cap 1500] [--helper|--no-helper]   top sections (heading path, file:lines, text)
   doc-search.py section FILE "Heading" [--cap N]          one section (heading substring, case-insensitive)
   doc-search.py toc FILE                                  headings with line numbers and sizes
@@ -26,24 +26,21 @@ Run with `python3 -I`.
 import argparse, glob, json, os, re, sqlite3, sys, time
 
 
-def _load_platform_compat():
-    """Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
-    mod = sys.modules.get("smk_platform_compat")
+def _kit_loader():
+    """Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+    mod = sys.modules.get("smk_kit_loader")
     if mod is None:
-        import importlib.util as _ilu
-        prev = sys.dont_write_bytecode
-        sys.dont_write_bytecode = True
-        try:
-            spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
-            mod = _ilu.module_from_spec(spec)
-            sys.modules["smk_platform_compat"] = mod
-            spec.loader.exec_module(mod)
-        finally:
-            sys.dont_write_bytecode = prev
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")
+        mod = type(sys)("smk_kit_loader")
+        mod.__file__ = path
+        with open(path, encoding="utf-8") as f:
+            exec(compile(f.read(), path, "exec"), mod.__dict__)
+        sys.modules["smk_kit_loader"] = mod
     return mod
 
 
-PC = _load_platform_compat()
+_KL = _kit_loader()
+PC = _KL.load("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"), shared=True)
 
 CHUNK = 1500  # soft split size for long sections (bytes)
 FRESH_SECONDS = 15  # q/section/toc run a quiet incremental index first when the last index is older than this (--no-index skips)
@@ -60,7 +57,7 @@ def _registry():
         prev = sys.dont_write_bytecode
         sys.dont_write_bytecode = True
         try:
-            spec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers", "__init__.py"))
+            spec = _KL.spec("session_master_providers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers", "__init__.py"))
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             _PROVIDERS_MODULE.append(mod)
@@ -190,8 +187,8 @@ def find_files(root, globs):
     seen = set()
     for g in globs:
         for p in glob.glob(os.path.join(root, g), recursive=True):
-            rel = os.path.relpath(p, root)
-            if os.path.isfile(p) and not rel.replace(os.sep, "/").startswith(EXCLUDE):
+            rel = os.path.relpath(p, root).replace(os.sep, "/")
+            if os.path.isfile(p) and not rel.startswith(EXCLUDE):
                 seen.add(rel)
     return sorted(seen)
 
@@ -207,9 +204,12 @@ def cmd_index(a, quiet=False):
         print(f"refused: the shared index {db_path()} belongs to {had[0]}, not {root}. Index that project, set SESSION_MASTER_RAG_DIR "
               f"for a separate index, or pass --force-root to replace it.", file=sys.stderr)
         sys.exit(2)
-    globs = a.glob or DEFAULT_GLOBS
+    stored = c.execute("select v from meta where k='globs'").fetchone()
+    custom = bool(a.glob) or bool(stored and not getattr(a, "default_globs", False))  # a plain run keeps the globs of the last explicit run
+    globs = a.glob or (json.loads(stored[0]) if custom else None) or DEFAULT_GLOBS
     files = find_files(root, globs)
     t0 = time.time()
+    c.execute("begin immediate")  # the old rows are read inside the write transaction: parallel runs do not index the same files twice
     known = {r[0]: r[1] for r in c.execute("select path, mtime from files")}
     n_new = n_chunks = 0
     reused = 0
@@ -227,14 +227,14 @@ def cmd_index(a, quiet=False):
         c.execute("insert or replace into files values(?,?,?)", (rel, mt, os.path.getsize(p)))
         n_new += 1
     removed = set(known) - set(files)
-    if a.glob:	# a narrower --glob must not drop the other indexed files: remove only files that are gone from disk
-        removed = {rel for rel in removed if not os.path.exists(os.path.join(root, rel))}
+    if custom:	# a narrower --glob must not drop the other indexed files: remove only files that are gone from disk
+        removed = {rel for rel in removed if rel != rel.replace(os.sep, "/") or not os.path.exists(os.path.join(root, rel))}	# or a row with the old Windows separators
     for rel in removed:
         drop(c, rel)
         c.execute("delete from files where path=?", (rel,))
     c.execute("insert or replace into meta values('root', ?)", (root,))
     c.execute("insert or replace into meta values('last_index', ?)", (str(time.time()),))
-    if a.glob:  # an explicit --glob set is remembered for the automatic refresh; without one the configured defaults apply
+    if custom:  # an explicit --glob set is remembered for the automatic refresh; without one the configured defaults apply
         c.execute("insert or replace into meta values('globs', ?)", (json.dumps(globs),))
     else:
         c.execute("delete from meta where k='globs'")
@@ -333,7 +333,7 @@ def _helper_module():
     prev = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
     try:
-        spec = importlib.util.spec_from_file_location("session_master_helper_llm", os.path.join(os.path.dirname(os.path.abspath(__file__)), "helper_llm.py"))
+        spec = _KL.spec("session_master_helper_llm", os.path.join(os.path.dirname(os.path.abspath(__file__)), "helper_llm.py"))
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         return mod
@@ -390,10 +390,11 @@ def cmd_q(a):
 def cmd_section(a):
     """`section FILE HEADING`: print one section of a document (capped); returns the number of chunks printed."""
     c = ready(a)
+    name = a.file.replace(os.sep, "/")	# the index holds "/" paths on every OS
     sql = "select path,l1,l2,heading,text from chunks where (path=? or path like ?) and lower(heading) %s lower(?) order by l1"
-    rows = c.execute(sql % "=", (a.file, "%/" + a.file, a.heading)).fetchall()  # exact section path first, then substring
+    rows = c.execute(sql % "=", (name, "%/" + name, a.heading)).fetchall()  # exact section path first, then substring
     if not rows:
-        rows = c.execute(sql % "like", (a.file, "%/" + a.file, "%" + a.heading + "%")).fetchall()
+        rows = c.execute(sql % "like", (name, "%/" + name, "%" + a.heading + "%")).fetchall()
     if not rows:
         print("no such section; try `toc FILE`")
         return 0
@@ -407,8 +408,9 @@ def cmd_section(a):
 def cmd_toc(a):
     """`toc FILE`: print the headings of a document with their line ranges and sizes; returns the heading count."""
     c = ready(a)
+    name = a.file.replace(os.sep, "/")
     rows = c.execute("select heading, min(l1), max(l2), sum(length(text)) from chunks where (path=? or path like ?) group by heading order by min(l1)",
-                     (a.file, "%/" + a.file)).fetchall()
+                     (name, "%/" + name)).fetchall()
     for h, l1, l2, n in rows:
         print(f"{l1:>6}-{l2:<6} {n:>7}B  {h}")
     return len(rows)
@@ -442,15 +444,17 @@ def _record_sqlite_metric(op, ms, ok=True, result_count=None, index_metrics=None
             rec["index"] = index_metrics
         if result_count is not None:
             rec["result_count"] = max(0, int(result_count))
-        with open(mp, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, separators=(",", ":")) + "\n")
-        if os.path.getsize(mp) > 262144:
-            with open(mp, encoding="utf-8", errors="replace") as f:
-                tail = f.readlines()[-1000:]
-            tmp = "%s.%d.tmp" % (mp, os.getpid())
-            with open(tmp, "w", encoding="utf-8") as f:
-                f.writelines(tail)
-            PC.replace_atomic(tmp, mp)
+        sf = PC.state_files()
+        with sf.locked(mp, sf.HOOK_WAIT):  # parallel writers lose no line (Windows appends are not atomic)
+            with open(mp, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+            if os.path.getsize(mp) > 262144:
+                with open(mp, encoding="utf-8", errors="replace") as f:
+                    tail = f.readlines()[-1000:]
+                tmp = "%s.%d.tmp" % (mp, os.getpid())
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.writelines(tail)
+                PC.replace_atomic(tmp, mp)
     except Exception:
         pass
 
@@ -463,7 +467,7 @@ def main():
         pass
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
-    p = sp.add_parser("index"); p.add_argument("--root", default=PROJECT); p.add_argument("--glob", action="append"); p.add_argument("--force-root", action="store_true"); p.set_defaults(f=cmd_index)
+    p = sp.add_parser("index"); p.add_argument("--root", default=PROJECT); p.add_argument("--glob", action="append"); p.add_argument("--default-globs", action="store_true"); p.add_argument("--force-root", action="store_true"); p.set_defaults(f=cmd_index)
     p = sp.add_parser("q"); p.add_argument("question"); p.add_argument("-k", type=int, default=3); p.add_argument("--cap", type=int, default=1500)
     p.add_argument("--helper", dest="helper", action="store_true", default=None, help="rerank with the helper LLM (helper_llm.enabled must be on)")
     p.add_argument("--no-helper", dest="helper", action="store_false", help="keyword order only"); p.set_defaults(f=cmd_q)

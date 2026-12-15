@@ -258,12 +258,12 @@ rc, out = run_raw("merge-copies", "k2", "--target", R, "--no-test", "--force", "
 ok(rc == 0 and "keep-both: cmds.txt hunk 1" in out and "k2: applied 1 file(s)" in out and "1 hunk(s) kept both" in out,
    "--keep-both resolves add/add entries on separate lines and reports the hunk", out)
 ok(read(os.path.join(R, "cmds.txt")) == "a\nb\nk1cmd\nk2cmd\nc\n", "ours first, then theirs, no markers")
-# the same list entry edited on ONE line is an edit/edit conflict: still stops, markers stay
-write(os.path.join(CK["k3"], "one.txt"), "x = a, b, k3\n")
+# a word replaced by one side is an edit/edit conflict: still stops, markers stay (inserted words: test-kit-copies-refresh.py)
+write(os.path.join(CK["k3"], "one.txt"), "x = a, k3\n")
 write(os.path.join(CK["k4"], "one.txt"), "x = a, b, k4\n")
 run_raw("merge-copies", "k3", "--target", R, "--no-test")
 rc, out = run_raw("merge-copies", "k4", "--target", R, "--no-test", "--keep-both")
-ok(rc == 1 and "one.txt (1 hunk)" in out and "keep-both:" not in out and "<<<<<<<" in read(os.path.join(R, "one.txt")), "entries edited on one line stay a real conflict", out)
+ok(rc == 1 and "one.txt (1 hunk)" in out and "keep-both:" not in out and "<<<<<<<" in read(os.path.join(R, "one.txt")), "a replaced word on one line stays a real conflict", out)
 write(os.path.join(R, "one.txt"), "x = a, b\n")
 # a file with one add/add hunk and one real conflict: the first is resolved, the second stops the merge
 write(os.path.join(CK["k6"], "m.txt"), "a\nb\nc\nk6x\nd\ne\nf\ng\nh\ni6\nj\n")

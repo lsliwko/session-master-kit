@@ -24,8 +24,8 @@ ENV = dict(os.environ, CLAUDE_PROJECT_DIR=PROJ, SESSION_MASTER_DIR=os.path.join(
 CHECK = os.path.join(TMP, "check.py")
 with open(CHECK, "w") as f:
 	f.write("import sys\nt = sys.argv[1]\nfor p in sys.argv[2:]:\n\tif 'bad' in p:\n\t\tprint('FAIL ' + p)\nsys.exit(1 if any('bad' in p for p in sys.argv[2:]) else 0)\n")
-CFG = {"feedback_ledger": {"target_file_field": "path", "verify": {"alpha": '%s %s {target} {files}' % (sys.executable, CHECK),
-       "beta": "exit 3", "gamma": "true {file}"}, "verify_timeout": 30}}
+CFG = {"feedback_ledger": {"target_file_field": "path", "verify": {"alpha": '"%s" "%s" {target} {files}' % (sys.executable, CHECK),
+       "beta": "exit 3", "gamma": '"%s" -c pass {file}' % sys.executable}, "verify_timeout": 30}}
 
 
 def item(name, **kw):

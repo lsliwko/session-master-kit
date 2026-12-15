@@ -9,7 +9,7 @@
 	// ---- State and file locations -------------------------------------------------------------------------------------
 
 	// Folder for the machine-local state (master lock, inbox, process registry, indexes, stats ledger).
-	// Default: ~/.cache/claude-master/<project folder name>. Env SESSION_MASTER_DIR overrides it.
+	// Default: ~/.cache/claude-master/<project folder name>, with a short hash added when another project of that name owns it. Env SESSION_MASTER_DIR overrides it.
 	state_dir: "~/.cache/claude-master/myproject",
 
 	// Files only the master session may write (hook-enforced). Path suffixes, relative to the project; a command line that mentions one and writes is blocked too.
@@ -64,11 +64,13 @@
 
 	// Context cap for sub-agents: "on" or "off" for the whole hook.
 	context_cap_hook: "on",
-	// tokens: cap for one sub-agent (default 150000); enabled: false switches the cap off; strong_factor: multiple of the cap
-	// at which the warning becomes a stop request (default 1.5); by_provider: per-provider token caps.
+	// tokens: cap for one sub-agent (default 200000); enabled: false switches the cap off; strong_factor: multiple of the cap
+	// at which the warning becomes a stop request (default 1.5); by_provider: per-provider token caps; by_model: caps per model
+	// (key = part of the model id), e.g. { haiku: { tokens: 120000 } }.
 	context_cap: {
-		tokens: 150000, enabled: true, strong_factor: 1.5,
-		by_provider: { claude: { tokens: 150000 }, gemini: { tokens: 250000 }, gpt: { tokens: 180000 } },
+		tokens: 200000, enabled: true, strong_factor: 1.5,
+		by_provider: { claude: { tokens: 200000 }, gemini: { tokens: 250000 }, gpt: { tokens: 180000 } },
+		by_model: {},
 	},
 
 	// Context size of the main session: soft = suggest a new session, hard = ask for one; banner = text printed above hard.
@@ -207,13 +209,49 @@
 	// dir: folder of each copy, "{job}" is replaced by the job name (default: <state_dir>/copies/{job}/repo).
 	// test: command merge-copies runs in the target after each applied copy (string or argv list; default: none).
 	// ignore: names or relative paths (fnmatch) left out of copies, besides .git, __pycache__ and .DS_Store.
-	copies: { source: "../shared-lib", dir: "~/.cache/myproject/agents/{job}/repo", test: "python3 -m pytest -q", ignore: ["*.log", "node_modules"] },
+	// keep_both: names or relative paths (fnmatch) of files in which additions of both sides are always kept, equal entries once
+	//   (default: ["CHANGELOG*"], [] = none).
+	copies: { source: "../shared-lib", dir: "~/.cache/myproject/agents/{job}/repo", test: "python3 -m pytest -q", ignore: ["*.log", "node_modules"], keep_both: ["CHANGELOG*", "docs/commands.md"] },
+
+	// ---- Clean-up of finished agents' folders (`sweep-work`) -----------------------------------------------------------
+
+	// enabled: false switches off the removal at agent-done and the periodic sweep of the task loop (the command still works).
+	// interval_hours: pause between two periodic sweeps (default 24). grace_hours: a folder changed after its agent finished
+	// stays that long (default 24).
+	work_sweep: { enabled: true, interval_hours: 24, grace_hours: 24 },
+
+	// Providers that get a takeover skill file from `install`, for example ["claude", "gpt"]. Not set: all of them at the first
+	// install; later only the files that are still there are refreshed.
+	// takeover_skills: ["claude"],
+
+	// ---- Several projects on one machine (`heavy`, `machine`) ------------------------------------------------------------
+
+	// max_heavy_runs: heavy runs at the same time on the machine (default 1). max_agents: running agents of all projects together
+	// (default 0 = no limit). heavy_commands: regular expressions of commands that the hook blocks outside `master.py heavy run`
+	// while another project does a heavy run (default none).
+	machine: { max_heavy_runs: 1, max_agents: 0, heavy_commands: ["tests/run-all", "\\bbenchmark\\.py"] },
+
+	// ---- Periodic maintenance (`maintenance`) --------------------------------------------------------------------------
+
+	// enabled: false switches off the periodic run of the task loop (the command still works). interval_hours: pause between two
+	// runs (default 24); the first round after a new master claim always runs. parts: false switches off one part.
+	// archive_days: age of the records the part `archive` moves into archive files (inbox, statistics and process registry only;
+	// the ledger and the status and brief files are only counted, `archive-state` moves them by hand).
+	// log_max_mb, log_keep: size at which a log file is rotated and the number of old log files kept.
+	// temp_days, state_days: age at which left-over temporary files and stale state files are removed.
+	// disk_min_gb: the part `health` warns below this free disk space.
+	maintenance: {
+		enabled: true, interval_hours: 24,
+		parts: { hooks: true, archive: true, logs: true, temp: true, stale: true, health: true },
+		archive_days: 30, log_max_mb: 5, log_keep: 3, temp_days: 2, state_days: 30, disk_min_gb: 10,
+	},
 
 	// ---- Tooling (briefs, agents, build hints) -------------------------------------------------------------------------
 
 	tooling: {
 		// Processes that mean "a demo or dev server is open": exe (regex on the program name), regex (on the arguments),
-		// optional arg (index of the argument to test) and game (true = counts for games-only checks).
+		// optional arg (index of the argument to test), game (true = counts for games-only checks) and scope ("machine" = also
+		// processes of other projects count; default: only those of this project).
 		busy: [{ exe: "node", regex: "dev-server[.]js" }],
 		template: "session-master-kit/templates/brief-template.md",          // brief skeleton
 		handover_template: "session-master-kit/templates/handover-template.md", // named when the handover grows too big

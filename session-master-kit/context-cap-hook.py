@@ -3,8 +3,9 @@
 
 A sub-agent whose history grows past the cap re-reads all of it from cache on every request, so its cost grows with every step.
 When the LAST request's context (input + cache_read + cache_creation tokens) is above the cap,
-the hook adds a message to the agent's context: write the status file, finish, a fresh agent continues. Once at the cap, a stronger
-message once at 1.5x the cap. The main session is never touched.
+the hook adds a message to the agent's context: finish when only a few steps are left, else write the status file with the last line
+`STATUS: HANDOFF`; a fresh agent continues (`master.py brief JOB --continue`). Once at the cap, a stronger message once at 1.5x the cap.
+The main session is never touched.
 
 How an agent is told from the main session (checked in this order):
   1. transcript_path lies in a ".../subagents/..." folder (agents' own transcripts live there)      [verified on real transcripts]
@@ -13,22 +14,32 @@ How an agent is told from the main session (checked in this order):
   3. first record of transcript_path has "isSidechain": true
 Nothing matches (main session, unknown layout) -> no output. Fails open: any error -> exit 0, no output.
 
-Config (optional) session-master-kit/session-master-config.json (or .claude/session-master-config.json): "context_cap": {"tokens": 150000, "enabled": true, "strong_factor": 1.5}  (or `"context_cap": false` = off)
+Config (optional) session-master-kit/session-master-config.json (or .claude/session-master-config.json): "context_cap": {"tokens": 200000, "enabled": true, "strong_factor": 1.5, "by_model": {"sonnet": {"tokens": 180000}}}  (or `"context_cap": false` = off)
+Per model and provider: providers.agent_limits(). A general limit stays 50000 below a known smaller context window (a 200k model: 150000).
 Env: CONTEXT_CAP_TOKENS overrides the cap, CONTEXT_CAP_OFF=1 disables. State (what was warned): <state dir>/context-cap.json.
 State dir = $CLAUDE_MASTER_DIR, else config "state_dir", else ~/.cache/claude-master/<project folder name>.
 Dry run (9.6.0): context-cap-hook.py --check TRANSCRIPT  -> last context + "WOULD FIRE level N" / "would not fire" (exit 0 / 1).
 Not firing? (9.6.0) The hook is OPT-IN: it fires only when a PostToolUse entry for it is in .claude/settings.json.
 `master.py claim` prints "CONTEXT CAP hook NOT installed" until it is.
 """
-import importlib.util, json, os, sys
+import json, os, sys
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
-_prev_bc = sys.dont_write_bytecode
-sys.dont_write_bytecode = True
-_pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers", "__init__.py"))
-P = importlib.util.module_from_spec(_pspec)
-_pspec.loader.exec_module(P)
-sys.dont_write_bytecode = _prev_bc
+def _kit_loader():
+	"""Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+	mod = sys.modules.get("smk_kit_loader")
+	if mod is None:
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")
+		mod = type(sys)("smk_kit_loader")
+		mod.__file__ = path
+		with open(path, encoding="utf-8") as f:
+			exec(compile(f.read(), path, "exec"), mod.__dict__)
+		sys.modules["smk_kit_loader"] = mod
+	return mod
+
+
+_KL = _kit_loader()
+P = _KL.load("session_master_providers", os.path.join(KIT_DIR, "providers", "__init__.py"))
 
 # Installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
 PROJECT = P.project_dir(KIT_DIR)
@@ -44,8 +55,10 @@ if CFG is False:	# "context_cap": false = cap switched off on purpose
 	CFG = {"enabled": False}
 elif not isinstance(CFG, dict):
 	CFG = {}
-CAP = P.safe_int(os.environ.get("CONTEXT_CAP_TOKENS") or CFG.get("tokens"), 150000)	# a bad value falls back: the hook must not fail
-FACTOR = P.safe_float(CFG.get("strong_factor"), 1.5)
+HANDOFF_TEXT = ("To hand over, write these points to your status file: Done (finished steps and their checks); Changed files (full paths); "
+                "Open steps (in order, with the next command); Running processes (pid and command, or none); and as the last line exactly "
+                "`STATUS: HANDOFF`. Then give a short report and stop. A fresh agent continues from the status file and does not redo the "
+                "finished steps. Without a status file in your brief, put the same points into your final report.")
 
 
 def is_agent_transcript(data):
@@ -75,13 +88,12 @@ def last_context(path, nbytes=262144):
 
 
 def cap_for(path=None):
-	"""Return (cap tokens, strong factor) for the transcript PATH: the environment, then provider-specific limits of the configuration."""
-	lim = P.resolve_provider_limits(CFG, path=path, defaults={"tokens": CAP, "strong_factor": FACTOR})
+	"""Return (cap tokens, strong factor) for the transcript PATH: the environment, then the limits of its model and provider."""
 	prov = P.provider_of_transcript(path) if path else (P.env_provider_hint() or P.DEFAULT_PROVIDER)
-	limits = P.context_limits(prov, _cfg, P.saved_settings(STATE, _cfg))
-	cap = P.safe_int(os.environ.get("CONTEXT_CAP_TOKENS") or limits["agent_context"], CAP)
-	factor = P.safe_float(lim.get("strong_factor"), FACTOR)
-	return cap, factor
+	model = P.last_model(path, main_only=False) if path else ""
+	cap, factor = P.agent_limits(_cfg, prov, model, P.saved_settings(STATE, _cfg))
+	env = P.safe_int(os.environ.get("CONTEXT_CAP_TOKENS"), 0)
+	return (env if env > 0 else cap), factor
 
 
 def check(path):
@@ -94,6 +106,9 @@ def check(path):
 	except Exception as ex:
 		print("cannot read %s: %s" % (path, ex))
 		return 2
+	if not ctx:
+		print("%s: context not available (no request with token counts in the transcript) -> would not fire" % os.path.basename(path))
+		return 1
 	cap, factor = cap_for(path)
 	agent = P.is_agent_transcript(os.path.abspath(path), first)
 	level = 0 if ctx < cap else (2 if ctx >= cap * factor else 1)
@@ -147,12 +162,12 @@ def main():
 		return
 	k = int(round(ctx / 1000.0))
 	if level == 1:
-		msg = ("CONTEXT CAP: your context is %dk tokens (cap %dk). Every further request re-reads all of it. Finish the step you are in, "
-		       "write what is done and what is left to your status file, end it with `STATUS: DONE` (or `STATUS: PARTIAL <what is left>`), "
-		       "and give your report now. A fresh agent continues from the status file." % (k, cap // 1000))
+		msg = ("CONTEXT CAP: your context is %dk tokens (cap %dk). Every further request re-reads all of it. If only a few more steps are left, "
+		       "finish them and end your status file with `STATUS: DONE`. Otherwise finish the step you are in and hand over. " % (k, cap // 1000))
 	else:
-		msg = ("CONTEXT CAP EXCEEDED (%dk tokens, %.1fx the cap of %dk): STOP NOW. Do not start another step. Write the status file "
-		       "(done / left / next command), the last line `STATUS: PARTIAL <what is left>`, and report in the brief's format." % (k, ctx / cap, cap // 1000))
+		msg = ("CONTEXT CAP EXCEEDED (%dk tokens, %.1fx the cap of %dk): STOP NOW. Do not start another step. Hand over "
+		       "(a finished job: `STATUS: DONE` as the last line). " % (k, ctx / cap, cap // 1000))
+	msg += HANDOFF_TEXT
 	if P.protocol_has(proto, "queued_nudges"):	# a host that cannot inject text after a tool call: a no-op reply
 		P.emit_post_tool_noop(proto)
 	else:

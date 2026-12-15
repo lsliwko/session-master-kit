@@ -119,7 +119,7 @@ def test_api_titles_states_and_projects():
 
 def test_t_list_matches_dashboard():
 	"""`t-list` shows exactly the open tasks of the dashboard."""
-	rc, out = F.cli("t-list")
+	rc, out = F.cli("t-list", "--flat")
 	ids = sorted(int(m) for m in re.findall(r"^T(\d+) ", out, flags=re.M))
 	assert ids == [1, 2, 3, 4, 7], (ids, out[:300])
 

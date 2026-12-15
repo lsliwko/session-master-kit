@@ -109,24 +109,44 @@ for verb, tpl in calls:
 
 # --- static: client behaviour that the API alone cannot show
 for what, text, needles in (
-	("Hide paused also hides pre-release tasks", APP, ["['paused', 'prerelease'].indexOf(t.state)"]),
+	("Labels of the task states idle and prerelease", APP, ["if (s === 'idle') return 'Not started'", "if (s === 'prerelease') return 'Done (pre-release)'"]),
+	("task state filter: groups, default Active, stored Hide paused = off shows all", APP, ["states: ['blocked']", "states: ['paused', 'postrelease']",
+	 "states: ['prerelease']", "this.opt('tasks', 'hidePaused') === false ? 'all' : 'active'"]),
+	("task filter bar: buttons with counts, search box, number of hidden tasks", PAGE, ["setOpt('tasks','group',g.id)", 'x-model="taskQuery"', "tasksHiddenText()", "showAllTasks()"]),
+	("overview strip and tab title use one function", APP + PAGE, ["this.overview().needs", "o: () => overview()", "document.title = tabTitle()", "o.questions + o.blocked"]),
+	("a task blocked by its provider only is not counted for the user", APP, ["!t.blocked_by_provider"]),
+	("task row: progress bar only with progress, other actions in a menu that is not clipped", PAGE, ['class="task-progress" x-show="taskPct(t) > 0"', """data-bs-popper-config='{"strategy":"fixed"}'"""]),
+	("processes: running first, finished ones folded with a count", APP + PAGE, ["running.concat(rows.filter", "'Finished (' + processesDone().length + ')'"]),
 	("pre-release task offers Resume (card and dialog)", PAGE, ["isResumable(t) ? 'resume' : 'pause'", "isResumable(modal.task) ? 'resume' : 'pause'"]),
 	("row limit says how many rows are hidden", PAGE, ["limitText(tasksShown(), 'tasks', 'open tasks')", "limitText(questionsShown(), 'questions', 'questions')", "'locks', 'locks'"]),
 	("task card shows the progress note", PAGE, ['class="small text-secondary task-note"']),
 	("task dialog: facts, history Est/Rem, Edit, Start/Prioritize disabled states",
-	 PAGE, ["taskRows(modal.task)", "<th>Est</th><th>Rem</th>", "openTaskForm(modal.task)", "modal.task.state === 'in_progress'", "modal.task.importance === 'critical'"]),
+	 PAGE, ["taskRows(modal.task)", "<th>Est</th><th>Rem</th>", "openTaskForm(modal.task)", "can(modal.task,'start')", "can(modal.task,'prioritize')"]),
 	("question dialog lists linked tasks", PAGE, ["modal.question.tasks", "openTask(n)"]),
 	("SQLite: avg column and detail rows", PAGE + APP, ["<th>Avg</th>", "db.avg_query_ms", "Live read probe", "WAL ", "freelist", "Last query", "db.error"]),
 	("project filter covers questions and completed tasks (no project = repository project)", APP + PAGE, ["recentShown()", "questionsShown()", "projectOf(x)"]),
 	("sorting of groups, agents, usage by provider and databases", APP + PAGE, ["'task-groups': { def", "agents: { def", "providers: { def", "sqlite: { def", "sorted(q().dbs, 'sqlite')"]),
 	("guard savings are part of the Efficiency card", APP + PAGE, ["also: ['savings']", "extra('savings')", "showSavings"]),
-	("Reopen only in the task dialog, after a confirmation", APP + PAGE, ["reopenTask(modal.task)", "confirm('Reopen T'"]),
+	("Reopen only in the task dialog, after a confirmation", APP + PAGE, ["reopenTask(modal.task)", "askConfirm('Reopen T'"]),
+	("T273 item 13: confirmations use the page's own dialog; restart/shutdown keep their server calls and tokens",
+	 APP + PAGE, ["modal.kind === 'confirm'", "confirmGo()", "askConfirm('Restart dashboard'", "askConfirm('Shut down dashboard'", "askConfirm('Reset layout'", "loadDefaultRules()",
+	              "'/server/restart', { server_id: this.meta.server_id }", "'/server/shutdown', { server_id: this.meta.server_id }", 'aria-label="Menu: theme, restart, shutdown"']),
+	("T273 item 14: equal messages merge with a count, errors stay until closed", APP + PAGE, ["t.count++", "if (kind === 'danger') return;", "dismissToast(t.id)", "' (x' + t.count + ')'", "Server not reachable. The page shows the data of"]),
+	("T273 item 5: Answer button, answer box before the folded details", PAGE, ["openQuestion(q.id)\">Answer</button>", "Details and command line"]),
+	("T273 item 10: task dialog folds ledger fields, progress reports and command line", APP + PAGE, ["Ledger fields, progress reports and command line", "'Progress source'"]),
+	("T273 item 16: estimate prefilled, close dialog names the item, quota date picker with offset", APP + PAGE, ["est: this.estText(t.est_seconds)", "modal.title ? ' ' + modal.title", 'type="datetime-local"', "isoWithOffset(modal.quota.resets_at)"]),
 	("sub-agent row: tasks, tokens, context, work folder", PAGE, ["a.tasks", "tokensText(a)", "contextText(a)", "a.work_dir_size"]),
 	("a hidden tab does not refresh; it refreshes when it becomes visible", APP, ["document.hidden) this.pending = true; else this.refresh()", "visibilitychange", "this.pending = false; this.refresh()"]),
 	("unsaved-change check, unload warning, dialog restore", APP, ["Discard unsaved changes?", "beforeunload", "restoreDialog", "saveDialog"]),
 	("panel options: reset, sub-agent/completed limits, efficiency toggles", PAGE, ["resetPanel(modal.pid)", "subagentsLimit", "recentLimit", "showRecent", "showDetails", "showColdCache"]),
 ):
 	ok(all(n in text for n in needles), "parity: " + what)
+
+# --- static: the default panel order names every panel once; the strip's panels exist
+panel_ids = re.findall(r"\bid: '([a-z-]+)'", APP[APP.index("const PANELS = ["):APP.index("];", APP.index("const PANELS = ["))])
+order, strip = (re.findall(r"'([a-z-]+)'", re.search(r"const %s = \[(.*?)\]" % name, APP).group(1)) for name in ("ORDER", "OVERVIEW"))
+ok(len(panel_ids) > 10 and sorted(order) == sorted(panel_ids), "default panel order names every panel once (%s)" % sorted(set(order) ^ set(panel_ids)))
+ok(order.index("tasks") < 3 and order.index("questions") < 3 and set(strip) <= set(panel_ids), "tasks and questions follow the context window; the strip reads known panels")
 
 # --- display views: model availability renderer, quota and task view rules
 _rs = importlib.util.spec_from_file_location("dashboard_render", os.path.join(KIT, "dashboard_render.py"))
@@ -197,12 +217,43 @@ ok("const HEIGHTS = ['small', 'medium', 'large', 'extra_large'];" in APP and "'h
    "T225: four fixed panel heights in the options, no Full height")
 ok("_snapshot()" not in API_MOD.split("def get_meta(")[1].split("\ndef ")[0], "GET /meta reads no snapshot: the page frame appears before the first data collection ends")
 ok("max-width:576px" in read("assets", "v2", "app.css") and ".card-actions{flex-wrap:wrap" in read("assets", "v2", "app.css"), "T216: card headers wrap on narrow windows")
+ok("box.checked = !on" in APP and "toggleProvider(pc, $event.target.checked, $event.target)" in PAGE, "T271: a refused provider switch is put back to the real state")
+ok("fmtStart(c().start)" in PAGE and "fmtStart(a.start)" in PAGE and "fmtStart(modal.agent.start)" in PAGE and "function fmtStart(" in APP, "T271: session start is shown in local time")
+ok("LIMITED.indexOf(modal.pid) >= 0" in PAGE and "const LIMITED = ['task-groups', 'agents', 'activities', 'tasks', 'questions', 'processes', 'locks']" in APP,
+   "T271: Rows shown is offered only for panels that apply it")
+ok(".modal-body.row { margin-left: 0; margin-right: 0; }" in CSS and "table:not(:has(> thead.sticky-top)) { display: block; overflow-x: auto; }" in CSS, "T271: tables scroll in their own box and row dialogs do not grow sideways at 390 px")
+ok('class="progress progress-sm flex-fill"><div class="progress-bar" :class="\'bg-\' + (modal.task.view' in PAGE and "view=_task_view(task)" in API_MOD, "T271: task dialog bar has the list colour and the percentage beside it")
+ok('<dl class="row g-0 small"><template x-for="f in (modal.question.fields' in PAGE and "options || []).length ? 'Answer, or pick an option above'" in PAGE, "T271: question dialog fields align and the placeholder names options only when there are some")
+ok("dbColor(db.status)" in PAGE and "dbColor(modal.db.status || 'ok')" in PAGE and "cap(db.status)" in PAGE and "dbColor(status) { return { ok: 'green', warn: 'yellow' }[status] || 'red'; }" in APP,
+   "T271: database status is green, yellow or red and written the same in list and dialog")
+ok("[data-bs-theme=\"light\"] #kit-badge a" in CSS, "T271: the header link is darker in the light scheme")
+prov = PAGE.split('data-panel="providers"')[1].split('<template x-for="p in PANELS.filter')[0]
+ok(prov.index("<details") < prov.index("Warn below %") < prov.index("Load default rules") < prov.index("Delegation instructions") < prov.index("</details>"),
+   "T274: provider thresholds, default rules and delegation text are in the folded Settings part")
+ok(prov.count('x-text="pc.quota_view.label"') == 2 and 'x-show="!showsBar(pc)"' in prov and '<template x-if="showsBar(pc)">' in prov and "% used'\"></span>" not in prov,
+   "T274: the quota is written once, beside the bar or without a bar in the first line")
+ok(prov.count("inUse(pc)") == 3 and "'Installed' : 'Not installed'" in prov, "T274: a provider that is switched off takes one line; Installed instead of Available")
+ok("panel-waiting" in APP and ".panel-waiting .panel-body::before { content: 'Loading…'" in CSS, "T274: a panel without data says that it loads")
+bars = re.findall(r"<div ([^>]*(?:=>[^>]*)*)class=\"progress ", PAGE)
+ok(len(bars) == PAGE.count('class="progress ') and all('role="progressbar"' in b and "aria-label=" in b and ":aria-valuenow=" in b for b in bars),
+   "T274: every progress bar has a role, a name and a value (%d)" % len(bars))
+ok('@click.prevent.stop="openAgent(a)"' in PAGE and '@click.prevent.stop="openDb(db.name)"' in PAGE, "T274: agent and database rows open by keyboard (a link in the row)")
+ok("'shown.bs.modal', function () { focusField(dlg); }" in APP and "nameDialog(el)" in APP and "opener.focus(" in APP,
+   "T274: the cursor starts in the first field of a dialog, fields and dialogs have names, the focus goes back on closing")
+ok("grid-row: auto" in CSS and "content: attr(data-label)" in CSS and "dataset.label" in APP and 'class="btn btn-sm menu-toggle"' in PAGE and "delayOnTouchOnly: true" in APP,
+   "T274: phone layout: header menu, panels as tall as their content, stacked table rows, a swipe over a header scrolls")
+ok("' · fence '" not in PAGE and "Cold-cache spikes '" not in PAGE and "fmtK(r.weight) + ' tokens'" in PAGE and ">All time</div>" in PAGE and "sourceText(t.view.progress.source)" in PAGE
+   and "'resets in '" in APP and "resetTitle(pc)" in PAGE, "T274: plain words, units and the time left until a quota reset")
+ok('x-for="p in modal.projects"' in PAGE and '<option value="+">New project…</option>' in PAGE and "if (f.project === '+') f.project = f.new_project.trim();" in APP,
+   "Add Task and Edit dialogs: the project is a list of the current projects plus a new name")
+ok("UNDECIDED: '(master decides)'" in APP and "(task ? this.meta.project : this.UNDECIDED)" in APP and "this.projectOf(x) === this.UNDECIDED" in APP,
+   "Add Task starts with (master decides); such a task is shown under every project filter")
 ok("catLabel(c) { return c === 'kit' ? 'Session Master Kit'" in APP and "showCategory(t)" in PAGE, "T212: category kit is shown as Session Master Kit, not repeated next to that project")
 ok("tokensText(a)" in PAGE and "contextText(a)" in PAGE and "a.tokens_total" in PAGE, "T213: sub-agent row and details show tokens used and context size (tokens left out when unknown)")
 ok("tokens_total" in read("dashboard.py"), "T213: snapshot sub-agent rows carry tokens_total and tokens_fresh")
 ok("times" in PAGE and "timesText(t.times)" in PAGE and "'Total time'" in APP, "completed list and task dialog show project, started, completed, total time")
 
-shutil.copytree(SRC, P, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "tests", "bench"))
+shutil.copytree(SRC, P, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "tests", "benchmark"))
 DOCS = os.path.join(T, "docs")
 os.makedirs(DOCS)
 ENV = dict(os.environ, CLAUDE_PROJECT_DIR=P, SESSION_MASTER_PROJECT_DIR=P, CLAUDE_MASTER_DIR=os.path.join(T, "state"),
@@ -373,6 +424,8 @@ try:
 	st, created, _h = call("POST", "/api/v2/tasks", {"title": "Created over v2", "description": "d", "importance": "low"}, ORIGIN)
 	ok(st == 201 and created["ok"] and created["data"].get("task_id"), "POST /tasks is 201 with task_id")
 	new_id = created["data"]["task_id"]
+	ok("(master decides)" in cli("t-show", str(new_id))[1] and "master.py t-project %s NAME" % new_id in cli("inbox")[1],
+	   "a task added without a project is stored as (master decides) and the inbox post asks the master to set it")
 	ok(err_ok(call("POST", "/api/v2/tasks", {"title": ""}, ORIGIN), 422, "unprocessable"), "empty title is 422")
 	st, tnew, _h = call("GET", "/api/v2/tasks/%s" % new_id)
 	ver = tnew["data"].get("edit_version")
@@ -383,7 +436,14 @@ try:
 	st, pres, _h = call("GET", "/api/v2/panels?ids=tasks")
 	pre = [t for t in pres["data"]["panels"]["tasks"]["data"]["open"] if t["id"] == new_id]
 	ok(bool(pre) and pre[0]["state"] == "prerelease", "pre-release task is listed open with state prerelease")
+	ok(bool(pre) and pre[0]["view"]["progress"]["text"] == "100%" and pre[0]["view"]["progress"]["color"] == "success", "pre-release task without a progress report shows a full green bar")
+	ok(pre and pre[0]["actions"] == ["resume", "close"], "pre-release task allows resume and close only")
+	ok(err_ok(call("POST", "/api/v2/tasks/%s/start" % new_id, {}, ORIGIN), 409, "conflict") and "PRE-RELEASE" in cli("t-show", str(new_id))[1],
+	   "start of a pre-release task is 409 and changes nothing")
 	ok(call("POST", "/api/v2/tasks/%s/resume" % new_id, {}, ORIGIN)[0] == 200, "resume of a pre-release task")
+	cli("t-postrelease", str(new_id))
+	ok(call("GET", "/api/v2/tasks/%s" % new_id)[1]["data"]["actions"] == ["resume", "prioritize", "close"], "post-release task has no start")
+	ok(call("POST", "/api/v2/tasks/%s/resume" % new_id, {}, ORIGIN)[0] == 200 and "T%s resumed from dashboard" % new_id in cli("inbox")[1], "resume is posted to the inbox")
 	st, pres, _h = call("GET", "/api/v2/panels?ids=tasks")
 	ok([t["state"] for t in pres["data"]["panels"]["tasks"]["data"]["open"] if t["id"] == new_id] != ["prerelease"], "resumed task is no longer pre-release")
 	ok(call("POST", "/api/v2/tasks/2/pause", {}, ORIGIN)[0] == 200 and call("POST", "/api/v2/tasks/2/resume", {}, ORIGIN)[0] == 200, "pause and resume")

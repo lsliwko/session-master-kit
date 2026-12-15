@@ -299,6 +299,11 @@ class Provider(object):
 		"""Return [(path, kind)] of the session SID of PROJECT_DIR and its sub-agents ([] when there is none)."""
 		return []
 
+	def hook_calls_since(self, project_dir, sid, since):
+		"""Return the ascending epochs of the calls of session SID after SINCE for which the host should have run the kit's prompt or post
+		hook, read from its transcript; None when the host cannot tell (no transcript, no such hook configured)."""
+		return None
+
 	def is_agent_transcript(self, path, first=None):
 		"""Return True when the transcript PATH (FIRST = its first record, when known) was written by a sub-agent, not a main session."""
 		return False
@@ -309,6 +314,10 @@ class Provider(object):
 
 	def transcript_agent_id(self, path):
 		"""Return the sub-agent id the transcript file name PATH carries, or ""."""
+		return ""
+
+	def hook_agent_id(self, data):
+		"""Return the sub-agent id a normalised hook payload DATA carries, or "" (the main session, or a host that sends none)."""
 		return ""
 
 	# ---- native auto-compaction ----

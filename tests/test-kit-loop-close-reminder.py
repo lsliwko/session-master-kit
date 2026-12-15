@@ -108,6 +108,25 @@ class CloseReminder(unittest.TestCase):
 		self.master.proc_alive = lambda e: False
 		self.assertEqual(self.reminders(), [])
 
+	def test_handed_off_agent_asks_for_its_successor(self):
+		"""`STATUS: HANDOFF`: the prompt hook asks for the successor; no close line, the task is not offered as pending."""
+		self.handed_off()
+		lines = self.run_in(self.prompt, "hi", {})[0]
+		self.assertEqual(len([l for l in lines if "brief jobA --continue" in l]), 1, lines)
+		self.assertEqual(self.reminders(lines), [])
+		self.assertFalse(any("start " in l and "T16" in l and "jobA" not in l for l in lines), lines)
+
+	def handed_off(self):
+		"""One agent of T16 in the handoff state."""
+		(self.root / "jobA.md").write_text("# jobA\nSTATUS: HANDOFF\n")
+		self.set_agents([agent("jobA", [16], status="jobA.md")])
+
+	def test_background_loop_asks_for_the_successor(self):
+		"""`task-loop run` posts the handoff line once, not on every round."""
+		self.handed_off()
+		self.run_clock(["run"], until=1100, interval=20)
+		self.assertEqual(len([p for p in self.inbox() if "brief jobA --continue" in p["text"]]), 1, self.inbox())
+
 	def test_link_by_progress_writer(self):
 		"""An agent linked only by `t-est --by` (updated_by) counts as the task's agent."""
 		with contextlib.closing(sqlite3.connect(self.root / "task_progress.db", isolation_level=None)) as db:

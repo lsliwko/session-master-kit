@@ -40,26 +40,24 @@ import time
 from datetime import datetime, timezone
 
 
-def _load_platform_compat():
-	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
-	mod = sys.modules.get("smk_platform_compat")
+def _kit_loader():
+	"""Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+	mod = sys.modules.get("smk_kit_loader")
 	if mod is None:
-		import importlib.util as _ilu
-		prev = sys.dont_write_bytecode
-		sys.dont_write_bytecode = True
-		try:
-			spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
-			mod = _ilu.module_from_spec(spec)
-			sys.modules["smk_platform_compat"] = mod
-			spec.loader.exec_module(mod)
-		finally:
-			sys.dont_write_bytecode = prev
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")
+		mod = type(sys)("smk_kit_loader")
+		mod.__file__ = path
+		with open(path, encoding="utf-8") as f:
+			exec(compile(f.read(), path, "exec"), mod.__dict__)
+		sys.modules["smk_kit_loader"] = mod
 	return mod
 
 
-PC = _load_platform_compat()
+_KL = _kit_loader()
+PC = _KL.load("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"), shared=True)
 
 TUNED_FILE = "context-limits.json"
+SEEN_FILE = "context-limits-seen.json"
 HISTORY_FILE = "context-tune-history.jsonl"
 SNAPSHOT_FILE = "compact-snapshot.json"
 COMPACTIONS_FILE = "compactions.jsonl"
@@ -100,7 +98,7 @@ def _providers():
 			prev = sys.dont_write_bytecode
 			sys.dont_write_bytecode = True
 			try:
-				spec = _ilu.spec_from_file_location(key, os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers", "__init__.py"))
+				spec = _KL.spec(key, os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers", "__init__.py"))
 				mod = _ilu.module_from_spec(spec)
 				spec.loader.exec_module(mod)
 				sys.modules[key] = mod
@@ -207,7 +205,7 @@ def compact_config(main_cfg):
 		if raw.get("mode") == "compact" or (raw.get("enabled") is True and raw.get("mode") != "new_session"):
 			out["mode"] = "compact"
 		if isinstance(raw.get("claude_settings"), str) and raw["claude_settings"].strip():
-			out["claude_settings"] = raw["claude_settings"].strip()
+			out["claude_settings"] = os.path.expanduser(raw["claude_settings"].strip())
 		for key in ("require_idle", "check_handover"):
 			if isinstance(raw.get(key), bool):
 				out[key] = raw[key]
@@ -390,9 +388,10 @@ def sample_inputs(s, rates, tune, mode="new_session"):
 	return warm, (peak - base) / float(n - 1), usd, False
 
 
-def _prev_entry(prev, model):
+def _prev_entry(prev, model, prov=None):
 	"""Return the entry of MODEL in the previous tuning document PREV, or {}."""
-	e = ((prev or {}).get("models") or {}).get(model) if isinstance(prev, dict) else None
+	models = ((prev or {}).get("models") or {}) if isinstance(prev, dict) else {}
+	e = models.get("%s/%s" % (prov, model)) or models.get(model)	# "provider/model" = the same model under a second provider
 	return e if isinstance(e, dict) else {}
 
 
@@ -422,7 +421,8 @@ def recommend(rows, config, model_rates, hard_for=None, now=None, prev=None, tie
 		if window:
 			ceiling = min(ceiling, window)
 		recent = [s for s in samples if cutoff is None or (s["end"] is not None and s["end"] >= cutoff)]
-		old = _prev_entry(prev, model)
+		old = _prev_entry(prev, model, prov)
+		mkey = model if (model not in doc["models"] or doc["models"][model].get("provider") == prov) else "%s/%s" % (prov, model)
 		old_hard = old.get("hard") if type(old.get("hard")) is int and old.get("hard") > 0 else None
 		entry = {"provider": prov, "tier": tier, "sessions": len(recent), "sessions_total": len(samples), "ceiling": ceiling,
 		         "window": window, "previous": old_hard}
@@ -439,7 +439,7 @@ def recommend(rows, config, model_rates, hard_for=None, now=None, prev=None, tie
 		if "skipped" in entry:
 			if "hard" in entry:
 				entry["kept"] = True
-			doc["models"][model] = entry
+			doc["models"][mkey] = entry
 			continue
 		r_cr, r_cc, r_out = rates[1] / 1e6, rates[2] / 1e6, rates[3] / 1e6
 		per = [sample_inputs(s, rates, tune, mode) for s in recent]
@@ -474,7 +474,7 @@ def recommend(rows, config, model_rates, hard_for=None, now=None, prev=None, tie
 		              "saving_pct": round(100.0 * (at_ceiling - at_rec) / at_ceiling, 1) if at_ceiling > 0 else 0.0})
 		if at_active is not None:
 			entry["usd_per_request"] = round(at_active, 4)	# at the active limit
-		doc["models"][model] = entry
+		doc["models"][mkey] = entry
 	for model, e in ((prev or {}).get("models") or {}).items():	# an applied limit survives a model that has no statistics now
 		if model not in doc["models"] and isinstance(e, dict) and e.get("applied") is True and type(e.get("hard")) is int and type(e.get("soft")) is int:
 			doc["models"][model] = {k: e[k] for k in ("provider", "hard", "soft", "applied") if k in e}
@@ -502,7 +502,7 @@ def run_tune(state, config, P, ledger=None, save=True, now=None):
 		tiers = P.model_tiers(cfg)
 	except Exception:
 		tiers = None
-	with _state_lock(state, save):	# load + save under the lock of apply_limits: a parallel apply is never lost
+	with _state_lock(state, save, PC.state_files().HOOK_WAIT):	# load + save under the lock of apply_limits: a parallel apply is never lost
 		prev = load_tuned(state)
 		doc = recommend(rows, cfg, lambda m: P.model_rates(m, pricing), hard_for, now, prev=prev, tiers=tiers)
 		doc["ledger_rows"] = len(rows)
@@ -513,7 +513,7 @@ def run_tune(state, config, P, ledger=None, save=True, now=None):
 
 
 class _NoLock:
-	"""Context manager that locks nothing (dry runs and a missing providers registry)."""
+	"""Context manager that locks nothing (dry runs)."""
 
 	def __enter__(self):
 		"""Enter without locking."""
@@ -524,27 +524,17 @@ class _NoLock:
 		return False
 
 
-def _state_lock(state, wanted=True):
-	"""Return the context manager that holds the lock file of <STATE>/context-limits.json (providers.file_lock; none when WANTED is false)."""
-	P = _providers()
-	if not wanted or P is None or not hasattr(P, "file_lock"):
+def _state_lock(state, wanted=True, wait=None):
+	"""Return the context manager that holds the lock file of <STATE>/context-limits.json (state_files.locked with WAIT seconds; none when WANTED is false)."""
+	if not wanted:
 		return _NoLock()
-	return P.file_lock(tuned_path(state))
+	sf = PC.state_files()
+	return sf.locked(tuned_path(state), sf.COMMAND_WAIT if wait is None else wait)
 
 
 def read_ledger(path):
 	"""Return the rows of a session-stats.jsonl ledger (bad lines skipped; [] when the file is missing)."""
-	rows = []
-	try:
-		with open(path, encoding="utf-8") as f:
-			for line in f:
-				try:
-					rows.append(json.loads(line))
-				except ValueError:
-					pass
-	except OSError:
-		pass
-	return rows
+	return PC.state_files().read_rows(path)
 
 
 def history_path(state):
@@ -568,36 +558,19 @@ def append_history(state, doc, max_lines=2000):
 	"""Append the history lines of DOC to <STATE>/context-tune-history.jsonl; keep the newest MAX_LINES lines. Errors are ignored."""
 	path = history_path(state)
 	try:
-		os.makedirs(state, exist_ok=True)
-		with open(path, "a", encoding="utf-8") as f:
-			for row in history_rows(doc):
-				f.write(json.dumps(row, sort_keys=True) + "\n")
+		sf = PC.state_files()
+		sf.append_jsonl(path, history_rows(doc), sort_keys=True)
 		if max_lines and os.path.getsize(path) > int(max_lines) * 400:
-			with open(path, encoding="utf-8") as f:
-				lines = f.readlines()
+			lines = [raw for _, _, raw in sf.read_jsonl(path)]
 			if len(lines) > max_lines:
-				tmp = path + ".tmp"
-				with open(tmp, "w", encoding="utf-8") as f:
-					f.writelines(lines[-int(max_lines):])
-				PC.replace_atomic(tmp, path)
+				sf.rewrite_jsonl(path, lines[-int(max_lines):])
 	except (OSError, TypeError, ValueError):
 		pass
 
 
 def read_history(state, n=20, model=None):
 	"""Return the newest N history rows of STATE (all models, or only MODEL), oldest first."""
-	rows = []
-	try:
-		with open(history_path(state), encoding="utf-8") as f:
-			for line in f:
-				try:
-					r = json.loads(line)
-				except ValueError:
-					continue
-				if isinstance(r, dict) and (model is None or r.get("model") == model):
-					rows.append(r)
-	except OSError:
-		return []
+	rows = [r for r in PC.state_files().read_rows(history_path(state)) if model is None or r.get("model") == model]
 	return rows[-int(n):] if n else rows
 
 
@@ -620,8 +593,6 @@ def compact_windows(provider, doc, config, settings, P):
 	the window keeps `native_margin` above the hard limit plus the host's own margin, so the kit's request comes first.
 	"""
 	cfg = config if isinstance(config, dict) else {}
-	cap_cfg = cfg.get("context_cap") if isinstance(cfg.get("context_cap"), dict) else {}
-	cap = int(P.resolve_provider_limits(cap_cfg, provider=provider, defaults={"tokens": 150000}).get("tokens") or 150000)
 	rules = (settings or {}).get("provider_rules") if isinstance(settings, dict) else None
 	rule = (rules or {}).get(provider) if isinstance(rules, dict) else None
 	fixed = rule.get("master_context") if isinstance(rule, dict) and type(rule.get("master_context")) is int else None
@@ -634,6 +605,7 @@ def compact_windows(provider, doc, config, settings, P):
 	for model, e in sorted((doc.get("models") or {}).items()):
 		if isinstance(e, dict) and e.get("provider") == provider:
 			hard = fixed or (e.get("hard") if tuned_on and e.get("hard") else e.get("ceiling") or 300000)
+			cap = P.agent_limits(cfg, provider, model, settings)[0]	# the window must not cut off a sub-agent before its own limit
 			out[model] = P.get_provider(provider).compact_window(int(hard) + buffer, cap, native_margin)
 	return out
 
@@ -659,8 +631,10 @@ def load_tuned(state):
 
 
 def save_tuned(state, doc, write_atomic):
-	"""Write the tuning document DOC to STATE with WRITE_ATOMIC(path, text)."""
+	"""Write the tuning document DOC to STATE with WRITE_ATOMIC(path, text); a damaged old file is backed up first, an unreadable one is
+	not overwritten (OSError)."""
 	os.makedirs(state, exist_ok=True)
+	PC.state_files().protect(tuned_path(state), dict)
 	write_atomic(tuned_path(state), json.dumps(doc, indent=1, sort_keys=True))
 
 
@@ -736,6 +710,48 @@ def apply_limits(state, config, model, hard, soft, write_atomic, provider="", no
 		append_history(state, {"computed": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now)), "mode": doc.get("mode"),
 		                       "models": {model: entry}}, tune_config(config)["history_max_lines"])
 	return entry
+
+
+def seen_path(state):
+	"""Return the path of the file that records the recommendations the user has been shown."""
+	return os.path.join(state, SEEN_FILE)
+
+
+def load_seen(state):
+	"""Return {model: {provider, hard, soft, time}} of the recommendations shown so far; {} when missing or unreadable."""
+	try:
+		with open(seen_path(state), encoding="utf-8") as f:
+			doc = json.load(f)
+		models = doc.get("models") if isinstance(doc, dict) else None
+		return {m: e for m, e in models.items() if isinstance(e, dict)} if isinstance(models, dict) else {}
+	except (OSError, ValueError):
+		return {}
+
+
+def is_new_recommendation(rec, active_hard, seen, threshold):
+	"""Return True when the recommended hard limit REC differs from ACTIVE_HARD by more than THRESHOLD (share) and was not shown
+	before: SEEN = the entry of load_seen for the model (or None) holds a hard limit that REC differs from by more than THRESHOLD."""
+	if type(rec) is not int or not active_hard or abs(rec - active_hard) <= threshold * active_hard:
+		return False
+	old = seen.get("hard") if isinstance(seen, dict) else None
+	return type(old) is not int or old <= 0 or abs(rec - old) > threshold * old
+
+
+def mark_seen(state, provider, recommendations, write_atomic, now=None):
+	"""Record RECOMMENDATIONS = {model: (hard, soft)} of PROVIDER as shown; returns the models written.
+
+	The read-modify-write runs under the state file lock. A damaged old file is backed up and replaced (state_files.protect);
+	an unreadable one raises OSError and nothing is written."""
+	now = time.time() if now is None else now
+	stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now))
+	with _state_lock(state):
+		models = load_seen(state)
+		for model, (hard, soft) in recommendations.items():
+			models[model] = {"provider": provider, "hard": hard, "soft": soft, "time": stamp}
+		os.makedirs(state, exist_ok=True)
+		PC.state_files().protect(seen_path(state), dict)
+		write_atomic(seen_path(state), json.dumps({"models": models}, indent=1, sort_keys=True))
+	return sorted(recommendations)
 
 
 def is_stale(state, config, ledger=None, now=None):

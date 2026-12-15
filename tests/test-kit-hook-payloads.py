@@ -78,8 +78,10 @@ class HookPayloads(unittest.TestCase):
 		self.assertEqual(bad, [], "\n" + "\n".join(bad))
 
 	def test_fast(self):
-		"""Check: no hook takes longer than the limit, also for the 5 MB payload."""
-		slow = ["%s / %s: %.1f s" % (h, p, s) for (h, p), (rc, o, e, s) in sorted(self.results.items()) if s > LIMIT]
+		"""Check: no hook takes longer than the limit, also for the 5 MB payload. The matrix runs six at once, so a slow one is measured again alone."""
+		argv, data = dict(HOOKS), dict(PAYLOADS)
+		again = {(h, p): run(argv[h], data[p])[3] for (h, p), res in sorted(self.results.items()) if res[3] > LIMIT}
+		slow = ["%s / %s: %.1f s" % (h, p, s) for (h, p), s in again.items() if s > LIMIT]
 		self.assertEqual(slow, [], "\n" + "\n".join(slow))
 
 	def test_write_gate_blocks_only_protected_paths(self):

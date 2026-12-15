@@ -43,7 +43,7 @@ jobs:
           python-version: "3.12"
       - name: Syntax check
         run: python -m compileall -q session-master-kit tests
-      - name: Windows locks, process table, PowerShell and keep-awake
+      - name: Windows locks, process table and keep-awake
         run: python tests/test-kit-windows.py . --real
       - name: Windows multi-provider tests
         run: python tests/test-kit-1040.py .
@@ -71,6 +71,8 @@ jobs:
             }
           }
           exit $LASTEXITCODE
+      - name: Windows portable test files (parallel sandboxes; tests/run-parallel.py NOT_PORTABLE lists the files that need POSIX tools)
+        run: python tests/run-parallel.py --windows --kit .
 
   release:
     # After all tests pass on a push to main: if tag v<VERSION> does not exist yet, create it and a GitHub

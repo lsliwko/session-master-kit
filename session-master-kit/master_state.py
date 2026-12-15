@@ -10,10 +10,8 @@ def _state_corrupt(path, why, empty):
 	"""10.8.1: a corrupt state file is copied to PATH.corrupt-<ts> once (with a warning) before a writer can replace it."""
 	if path not in _STATE_BACKED_UP:
 		_STATE_BACKED_UP.add(path)
-		bak = "%s.corrupt-%s" % (path, time.strftime("%Y%m%d-%H%M%S"))
 		try:
-			shutil.copy2(path, bak)
-			print("WARNING: %s is corrupt (%s): copied to %s; starting from an empty registry" % (path, why, bak), file=sys.stderr)
+			PC.state_files().backup_damaged(path, why)
 		except OSError:
 			pass
 	return empty
@@ -21,29 +19,21 @@ def _state_corrupt(path, why, empty):
 
 def _read_state_json(path, kind):
 	"""Read a JSON state file of type KIND (list/dict): missing -> empty; corrupt -> backup + empty; OS error -> empty + write refused."""
-	try:
-		with _open_retry(path, encoding="utf-8") as f:
-			data = json.load(f)
-	except FileNotFoundError:
-		_STATE_UNREADABLE.discard(path)
-		return kind()
-	except ValueError as e:
-		_STATE_UNREADABLE.discard(path)
-		return _state_corrupt(path, e, kind())
-	except OSError:
+	status, data, why = PC.state_files().load_json(path, kind)
+	if status == "unreadable":
 		_STATE_UNREADABLE.add(path)
 		return kind()
 	_STATE_UNREADABLE.discard(path)
-	if not isinstance(data, kind):
-		return _state_corrupt(path, "not a JSON " + kind.__name__, kind())
-	return data
+	if status == "damaged":
+		return _state_corrupt(path, why, kind())
+	return data if status == "ok" else kind()
 
 
 def _write_state_json(path, data):
 	"""Atomically write a state file; raise OSError instead when its previous content could not be read (to avoid overwriting it)."""
 	if path in _STATE_UNREADABLE:
 		raise OSError("%s could not be read; not overwriting it (retry)" % path)
-	_write_json_atomic(path, data, indent=1)
+	PC.state_files().write_json(path, data, indent=1, ensure_ascii=False)
 
 
 def read_procs():
@@ -100,9 +90,25 @@ def _norm_status(p):
 	return os.path.normpath(p if os.path.isabs(p) else os.path.join(REPO, p))
 
 
-def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False, tasks=None, work_dir=None):
-	"""tasks (10.2.0): task numbers the agent works on; kept from an earlier entry of the same agent when not given.
-	work_dir: absolute path of the agent's work folder (`archive` removes it); kept from an earlier entry when not given."""
+def infer_tasks(name, what=""):
+	"""Task numbers an agent serves, read from its job name (`t12-t15-...` prefix; else from the description `T12`), and only those that
+	exist in the tasks ledger (all of them when the ledger cannot be read). Returns (numbers, "name" | "description" | None)."""
+	m = re.match(r"((?:t\d+-)+)", str(name or "").lower())
+	src, nums = ("name", re.findall(r"t(\d+)", m.group(1))) if m else ("description", re.findall(r"(?<![0-9A-Za-z])[Tt](\d+)(?![0-9])", str(what or "")))
+	nums = [n for n in dict.fromkeys(int(x) for x in nums) if n > 0]
+	try:
+		known = {int(ev["id"]) for ev in _submod("ledger").ledger_events(False) if ev.get("kind") == "t" and ev.get("event") == "add"}
+		nums = [n for n in nums if n in known] if known else nums
+	except Exception:
+		pass
+	return (nums, src) if nums else ([], None)
+
+
+def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False, tasks=None, work_dir=None, job_kind=None, fresh=False):
+	"""tasks (10.2.0): task numbers the agent works on; kept from an earlier entry of the same agent when not given, else read from the
+	job name or the description (infer_tasks; entry field tasks_from). job_kind: the brief's kind (agent-done default kind).
+	work_dir: absolute path of the agent's work folder (`archive` removes it); kept from an earlier entry when not given.
+	fresh: a new agent continues the job; the agent id and the start time of the earlier entry are not kept."""
 	me = me or session_pid()
 	if me is None and not quiet:
 		print("agent-add: the owning session process could not be detected; the agent stays RUNNING until its status file ends with STATUS", file=sys.stderr)
@@ -114,16 +120,23 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 		procs = [e for e in old if not _same_agent(e, name, status, agent_id)]
 		entry = {"kind": "agent", "agent": name, "pid": me, "lstart": proc_start_time(me), "owner": owner, "what": what,
 		         "status": status, "added": time.strftime("%Y-%m-%d %H:%M:%S")}
-		aid = agent_id or next((p.get("agent_id") for p in prev if p.get("agent_id")), None)
+		aid = agent_id or next((p.get("agent_id") for p in prev if p.get("agent_id") and not fresh), None)
 		if aid:
 			entry["agent_id"] = aid
-		if prev:
+		if prev and not fresh:
 			entry["added"] = prev[0].get("added", entry["added"])
 		if by:
 			entry["by"] = by
 		tl = list(tasks or []) or next((list(p["tasks"]) for p in prev if p.get("tasks")), [])
+		if not tl:
+			tl, src = infer_tasks(name, what)
+			if tl:
+				entry["tasks_from"] = src
 		if tl:
 			entry["tasks"] = tl
+		jk = job_kind or next((p["job_kind"] for p in prev if p.get("job_kind")), None)
+		if jk:
+			entry["job_kind"] = jk
 		wd = work_dir or next((p["work_dir"] for p in prev if p.get("work_dir")), None)
 		if wd:
 			entry["work_dir"] = wd
@@ -181,11 +194,107 @@ def _agent_done_unlock_files(name):
 		pass
 
 
+def finish_agent(job, reason, line=None, **event):
+	"""The one end of the agent JOB (name or agent id) for every path; calling it again is harmless. Returns the entries it ended.
+
+	REASON and what it records in the registry entry:
+	  "agent-done"   done + ended (an existing end time stays)
+	  "status file"  the same + done_by / final; only when the status file ends with a final STATUS line and the entry is not done
+	  "archived"     nothing more (the caller has set the `archived` stamp)
+	  "orphaned"     ended + orphaned, only when the session is gone; the work is not finished, so no event and no marker
+	Then the file claims under the job name and the agent id are released, LINE is printed and the `agent_done` plugin event (fields
+	EVENT) is sent once per agent: the marker `finished` (time of the event) prevents a second one. Only the first known token count
+	after an event without one is sent too, with `update` true. An entry that was done before it had a marker gets the event from
+	`agent-done` only. Work folders are not touched here: callers that may delete them do it afterwards."""
+	now = time.strftime("%Y-%m-%d %H:%M:%S")
+	names, ended, send, update = {job}, [], reason == "agent-done", False
+	with open(GUARD, "a+") as g:
+		lock_ex(g)
+		procs = read_procs()
+		mine = [e for e in procs if e.get("kind") == "agent" and job in (e.get("agent"), e.get("agent_id"))]
+		if mine:
+			send = False
+		for e in mine:
+			final = status_final(e.get("status")) if reason == "status file" else None
+			if reason == "status file" and (e.get("done") or e.get("archived") or not final):
+				continue
+			if reason == "orphaned" and (e.get("ended") or agent_state(e) != "ORPHANED"):
+				continue
+			if reason == "archived" and not e.get("archived"):
+				continue
+			if reason != "orphaned":
+				if not e.get("finished"):
+					if reason == "agent-done" or not e.get("done"):
+						send, e["finished"] = True, now
+				elif event.get("tokens") is not None and not e.get("finished_tokens"):
+					send = update = True
+				if send and event.get("tokens") is not None:
+					e["finished_tokens"] = True
+			if reason in ("agent-done", "status file"):
+				if final:
+					e.update(done_by=reason, final=final)
+				e["done"] = True
+				if e.pop("orphaned", None):
+					e.pop("ended", None)	# an orphaned agent that resumed and finished: the end is now, not the time it was orphaned
+					e.pop("announced", None)
+			if reason != "archived" and not e.get("ended"):
+				e["ended"] = now
+			if reason == "orphaned":
+				e["orphaned"] = True
+			names.update((e.get("agent"), e.get("agent_id")))
+			ended.append(e)
+		if ended:
+			write_procs(procs)
+	if ended or not mine:
+		for n in names - {None, ""}:
+			_agent_done_unlock_files(n)
+	if line:
+		print(line)
+	if send:
+		tasks = event.pop("tasks", None)
+		payload = dict(dict(agent=job, tokens=None, model=None, kind=None, ledger_path=LEDGER, reason=reason), **event)
+		tasks = tasks or next((list(e["tasks"]) for e in reversed(ended) if e.get("tasks")), None)
+		if tasks:
+			payload["tasks"] = tasks	# 10.2.0, only when linked
+		if update:
+			payload["update"] = True
+		plugin_event("agent_done", **payload)
+	return ended
+
+
+def task_category(tasks):
+	"""Category of the first of TASKS that has one in the tasks ledger, else None (never raises)."""
+	try:
+		ledger = _submod("ledger")
+		facts = ledger.task_facts(ledger.ledger_events(False))
+		return next((facts[n]["category"] for n in tasks if facts.get(n, {}).get("category")), None)
+	except Exception:
+		return None
+
+
+def token_ledger_append(name, row, tasks=None, dedupe=True):
+	"""Append the token-ledger ROW of agent NAME under the registry lock. When the ledger already holds tokens of NAME nothing is
+	appended: that row is returned (and gets TASKS when it had none), else None. ROW None only looks the row up (and links it).
+	DEDUPE false (a job registered again = a new run): the row is always appended."""
+	sf = PC.state_files()
+	os.makedirs(os.path.dirname(LEDGER), exist_ok=True)
+	with open(GUARD, "a+") as g:
+		lock_ex(g)
+		rows = sf.read_jsonl(LEDGER, sf.is_object, errors="replace")
+		old = next((p for _, p, _ in rows if p and p.get("agent") == name and p.get("tokens") is not None), None) if dedupe else None
+		if old is None:
+			if row is not None:
+				sf.append_jsonl(LEDGER, [row])
+		elif tasks and not old.get("tasks"):
+			old["tasks"] = list(tasks)
+			sf.rewrite_jsonl(LEDGER, [p if p is not None else raw for _, p, raw in rows])
+		return old
+
+
 def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None, duration_ms=None, files=None, plus=None, minus=None, assets=None):
 	"""task (10.2.0): "N[,N]" task numbers; explicit wins, else the tasks of the registry entry (agent-add/brief --task). With known
 	tokens or time, every linked task gets a "tokens" event in the tasks ledger (task_tokens_add). Time (10.2.0): --seconds /
 	--duration-ms, else registration -> now of the registry entry. Model (10.2.0): the exact id is resolved when only an alias is given."""
-	_agent_done_unlock_files(name)
 	tasks = parse_tasks(task) if task else []
 	if tokens is not None:
 		tokens = parse_count(tokens)
@@ -200,10 +309,13 @@ def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None
 		pass
 	if not tasks:
 		tasks = next((list(e["tasks"]) for e in reversed(reg) if e.get("tasks")), [])
+	handoff = next((e for e in reversed(reg) if not e.get("archived") and agent_state(e) == "HANDOFF"), None)	# a successor continues its job
+	stopped = _status_mtime(handoff) if handoff else None
 	if seconds is None:
-		t0 = next((_epoch(e.get("added")) for e in reversed(reg) if not e.get("ended") and e.get("added")), None)
-		if t0 is not None:
-			seconds = max(int(time.time() - t0), 0)
+		ent = next((e for e in reversed(reg) if e.get("added") and (not e.get("ended") or e.get("done_by") == "status file" or e.get("orphaned"))), None)
+		t0 = _epoch(ent["added"]) if ent is not None else None
+		if t0 is not None:	# an agent already closed through its status file ran from registration to that close
+			seconds = max(int(((None if ent.get("orphaned") else _epoch(ent.get("ended"))) or stopped or time.time()) - t0), 0)
 	from_stats = False
 	stats_key = None
 	if tokens is None:	# 9.1.0: no --tokens -> take them from the session-stats ledger (best effort)
@@ -219,6 +331,13 @@ def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None
 					break
 		except Exception:
 			pass
+	dedupe = not reg or any(e.get("finished_tokens") for e in reg)	# the tokens of this run are already in the ledger
+	if tokens is None and tasks:	# a late link of a finished agent: its ledger row gets the tasks, its tokens go to them
+		old = token_ledger_append(name, None, tasks, dedupe)
+		if old:
+			tokens, model, from_stats = int(old.get("tokens", 0)), model or old.get("model"), False
+	if kind is None and (reg or tasks):	# the brief's kind, else the category of the first linked task
+		kind = next((e["job_kind"] for e in reversed(reg) if e.get("job_kind")), None) or task_category(tasks)
 	model_id = resolve_model_id(name, model) if (tokens is not None or tasks) else None
 	if tokens is not None:
 		row = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "agent": name, "tokens": int(tokens), "model": model or "?", "kind": kind or "?"}
@@ -232,29 +351,27 @@ def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None
 			row["from_stats"] = True	# the dashboard counts the matching session-stats row once
 			row["agent_id"] = stats_key
 			row["transcript"] = "agent-%s" % stats_key
-		os.makedirs(os.path.dirname(LEDGER), exist_ok=True)
-		with open(LEDGER, "a") as f:
-			f.write(json.dumps(row) + "\n")
-	with open(GUARD, "a+") as g:
-		lock_ex(g)
-		procs = read_procs()
-		for e in procs:
-			if e.get("kind") == "agent" and (e.get("agent") == name or e.get("agent_id") == name) and not e.get("ended"):
-				e["ended"] = time.strftime("%Y-%m-%d %H:%M:%S")
-				e["done"] = True
-		write_procs(procs)
-	print(f"agent {name} marked done" + (f" ({int(tokens):,} tokens{' from the stats ledger' if from_stats else ''}, {model or '?'}, {kind or '?'})" if tokens is not None else ""))
-	payload = dict(agent=name, tokens=int(tokens) if tokens is not None else None, model=model, kind=kind, ledger_path=LEDGER)
-	if tasks:
-		payload["tasks"] = tasks	# 10.2.0, only when linked
-	plugin_event("agent_done", **payload)
+		old = token_ledger_append(name, row, tasks, dedupe)
+		if old:	# a repeated agent-done: the ledger row stays single, a late --task links the existing row
+			print(f"NOTE: the token ledger already holds {int(old.get('tokens', 0)):,} tokens of agent {name}: not added again"
+			      + (f"; linked to {','.join('T%d' % n for n in tasks)}" if tasks and not old.get("tasks") else ""))
+			tokens, model, kind = int(old.get("tokens", 0)), model or old.get("model"), kind or old.get("kind")
+	if not reg:
+		print(f"WARNING: agent {name} is not in the registry (nothing to close; check the name)", file=sys.stderr)
+	line = f"agent {name} {'handed off, its job stays open' if handoff else 'marked done'}" + (f" ({int(tokens):,} tokens{' from the stats ledger' if from_stats else ''}, {model or '?'}, {kind or '?'})" if tokens is not None else "")
+	ledger_name = name
+	if handoff:	# not done: no end in the registry, no event; its own name in the tasks ledger, so the successor's tokens count too
+		ledger_name = "%s handoff %s" % (handoff["agent"], handoff.get("agent_id") or time.strftime("%m%d-%H%M%S", time.localtime(stopped)))
+		print(line + handoff_hint(handoff))
+	else:
+		finish_agent(name, "agent-done", line, tokens=int(tokens) if tokens is not None else None, model=model, kind=kind, tasks=tasks)
 	if tasks:
 		if tokens is None:
 			print("tasks %s: no token count known (no --tokens, nothing in the stats ledger); add it with `master.py t-tokens %s TOKENS --agent %s`"
 			      % (",".join("T%d" % n for n in tasks), ",".join(str(n) for n in tasks), name))
 		if tokens is not None or seconds is not None:
 			try:
-				task_tokens_add(tasks, int(tokens) if tokens is not None else None, agent=name, model=model or model_id, agent_kind=kind,
+				task_tokens_add(tasks, int(tokens) if tokens is not None else None, agent=ledger_name, model=model or model_id, agent_kind=kind,
 				                strict=False, seconds=seconds, skip_recorded=True)	# 10.8.1: no second record after t-tokens --agent
 			except SystemExit as ex:	# never fail agent-done over the tasks ledger
 				print(f"WARNING: tokens not written to the tasks ledger: {ex}", file=sys.stderr)
@@ -264,9 +381,8 @@ def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None
 				item_event("t", tasks[0], "size", dict(size, agent=name))
 			except SystemExit as ex:
 				print(f"WARNING: change size not written to the tasks ledger: {ex}", file=sys.stderr)
-	for e in reg[-1:]:
-		if e.get("work_dir"):
-			print(f"work dir kept: {e['work_dir']} ({_dir_size_text(e['work_dir'])}); `master.py archive {name}` removes it")
+	if not handoff:
+		_submod("work_sweep").complete(name)	# removes the work folder and the copy of this agent when nothing keeps them (else prints why)
 	if os.environ.get("MASTER_NO_STATS") != "1":
 		try:
 			run_stats(["brief"])
@@ -280,9 +396,12 @@ def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None
 
 
 def agent_state(e):
-	"""RUNNING (owner session alive, not done), DONE, or ORPHANED (owner session gone before done)."""
+	"""RUNNING (owner session alive, not done), DONE, HANDOFF (stopped at its context limit, a successor continues the job), or ORPHANED
+	(owner session gone before done)."""
 	if e.get("done") or status_final(e.get("status")):
 		return "DONE"
+	if status_handoff(e.get("status")):
+		return "HANDOFF"
 	if e.get("pid") is None:	# registered without a session pid (unsupported host): only the status file can end it
 		return "RUNNING"
 	return "RUNNING" if proc_alive(e) else "ORPHANED"
@@ -322,6 +441,25 @@ def status_final(p):
 	return None
 
 
+def status_handoff(p):
+	"""True when the last non-empty line of the status file P (trailing `TOKENS:` lines ignored) is `STATUS: HANDOFF`."""
+	lines = [l.strip() for l in _status_lines(p) if l.strip() and not l.strip().startswith("TOKENS:")]
+	return bool(lines) and re.match(r"STATUS: HANDOFF\b", lines[-1]) is not None
+
+
+def _status_mtime(e):
+	"""Time of the last change of the status file of the registry entry E (now when it cannot be read)."""
+	try:
+		return os.path.getmtime(status_abspath(e.get("status")))
+	except (OSError, TypeError):
+		return time.time()
+
+
+def handoff_hint(e):
+	"""The next step for the registry entry E of an agent in the state HANDOFF."""
+	return f" -> start its successor: master.py brief {e['agent']} --continue"
+
+
 def status_last(p):
 	"""Last `STATUS:` line, else last non-empty (log) line of the status file."""
 	lines = [l.strip() for l in _status_lines(p) if l.strip()]
@@ -331,24 +469,19 @@ def status_last(p):
 
 def sync_status_done():
 	"""Mark agents whose status file ends with `STATUS: DONE|FAILED` as done (like agent-done); returns the newly marked entries."""
-	cand = [e for e in read_procs() if e.get("kind") == "agent" and not e.get("done") and not e.get("archived")
+	procs = read_procs()
+	owners = {l.get("owner") for l in read_file_locks(prune=False).values() if isinstance(l, dict)} - {None, ""}
+	for e in procs:	# claims left behind when the lease was missed after the agent was marked done
+		if e.get("kind") == "agent" and e.get("done"):
+			for n in {e.get("agent"), e.get("agent_id")} & owners:
+				_agent_done_unlock_files(n)
+	cand = [e for e in procs if e.get("kind") == "agent" and not e.get("done") and not e.get("archived")
 	        and status_final(e.get("status"))]
 	if not cand:
 		return []
 	newly = []
-	with open(GUARD, "a+") as g:
-		lock_ex(g)
-		procs = read_procs()
-		for e in procs:
-			if e.get("kind") == "agent" and not e.get("done") and not e.get("archived"):
-				fin = status_final(e.get("status"))
-				if fin:
-					e["done"] = True
-					e["ended"] = e.get("ended") or time.strftime("%Y-%m-%d %H:%M:%S")
-					e["done_by"] = "status file"
-					e["final"] = fin
-					newly.append(e)
-		write_procs(procs)
+	for e in cand:
+		newly += finish_agent(e.get("agent"), "status file")
 	try:
 		forward_done_reports()	# the current master gets the report once, also when the owner session is no longer master
 	except Exception:
@@ -370,7 +503,7 @@ def done_report_text(e, n=6):
 
 def forward_done_reports(hours=6):
 	"""Post the final report of each agent whose status file ends with `STATUS: DONE|FAILED` (changed within HOURS) to the inbox of the
-	CURRENT master, once per agent (registry marker `reported`). Nothing is posted when the agent's owner is the current master (it
+	CURRENT master, once per agent (registry marker `reported`, set after the post; `reporting` = time of a post in progress, a claim older than 120 s is taken over, so a process killed before its post loses no report). Nothing is posted when the agent's owner is the current master (it
 	sees the report through proc-wait/status-all itself) or when no live named master exists; the marker is set in those cases too.
 	Return the number of posts."""
 	now = time.time()
@@ -378,6 +511,8 @@ def forward_done_reports(hours=6):
 	for e in read_procs():
 		if e.get("kind") != "agent" or e.get("archived") or e.get("reported") or not status_final(e.get("status")):
 			continue
+		if now - float(e.get("reporting") or 0) < 120:
+			continue	# another process is posting it
 		if e.get("done") and e.get("done_by") != "status file":
 			continue	# closed by agent-done: the owner has handled the report
 		sp = status_abspath(e.get("status"))
@@ -394,20 +529,35 @@ def forward_done_reports(hours=6):
 		lock_ex(g)
 		procs = read_procs()
 		for e in procs:
-			if any(e.get("agent") == c.get("agent") and e.get("status") == c.get("status") for c in cand) and not e.get("reported"):
-				e["reported"] = time.strftime("%Y-%m-%d %H:%M:%S")
+			if any(e.get("agent") == c.get("agent") and e.get("status") == c.get("status") for c in cand) and not e.get("reported") and now - float(e.get("reporting") or 0) >= 120:
+				e["reporting"] = now
 				claimed.append(dict(e))
 		if claimed:
 			write_procs(procs)
+	def settle(entries, sent):
+		"""Clear the `reporting` claim of ENTRIES; SENT entries get the `reported` marker, the others are retried by the next call."""
+		with open(GUARD, "a+") as g:
+			lock_ex(g, PC.state_files().COMMAND_WAIT)	# also in a hook: a claim left in place would hold the report back for 120 s
+			procs = read_procs()
+			for e in procs:
+				if any(e.get("agent") == c.get("agent") and e.get("status") == c.get("status") for c in entries):
+					e.pop("reporting", None)
+					if sent:
+						e["reported"] = time.strftime("%Y-%m-%d %H:%M:%S")
+			write_procs(procs)
+
 	lock = read_lock()
 	master = (lock or {}).get("name")
 	if not lock or owner_state(lock) != "alive" or not master:
+		settle(claimed, True)
 		return 0
 	import io
 	posted = 0
 	failed = []
+	sent = []
 	for e in claimed:
 		if e.get("owner") == master:
+			sent.append(e)
 			continue
 		text = "AGENT %s %s (owner %s): %s\n%s" % (e.get("agent"), (status_final(e.get("status")) or "DONE").replace("STATUS: ", ""),
 		                                           e.get("owner"), e.get("status"), done_report_text(e))
@@ -416,6 +566,7 @@ def forward_done_reports(hours=6):
 		try:
 			post("agent-report", text)
 			posted += 1
+			sent.append(e)
 		except BaseException as ex:
 			err = ex
 		finally:
@@ -423,14 +574,9 @@ def forward_done_reports(hours=6):
 		if err is not None:
 			print("forward_done_reports: %r" % err, file=sys.stderr)
 			failed.append(e)
-	if failed:	# a failed post keeps the report unforwarded: clear its marker so the next call retries
-		with open(GUARD, "a+") as g:
-			lock_ex(g)
-			procs = read_procs()
-			for e in procs:
-				if any(e.get("agent") == f.get("agent") and e.get("status") == f.get("status") for f in failed):
-					e.pop("reported", None)
-			write_procs(procs)
+	settle(sent, True)
+	if failed:	# a failed post keeps the report unforwarded: the next call retries
+		settle(failed, False)
 	return posted
 
 
@@ -524,6 +670,11 @@ def tail(path, n=2):
 		return []
 
 
+def unassigned_tag(e):
+	"""' [unassigned]' for a registered agent without a task link (`master.py agent-add ... --task N` or a later `agent-done AGENT --task N`), else ''."""
+	return "" if e.get("tasks") else " [unassigned]"
+
+
 def procs_list(show_all=False):
 	"""Print the registered processes and agents (state, owner, status file, copy folder, recent files); show_all adds finished ones."""
 	for e in sync_status_done():
@@ -539,7 +690,7 @@ def procs_list(show_all=False):
 			if st == "DONE" and not show_all:
 				continue
 			sp = status_abspath(e.get("status"))
-			hint = " -> owner session gone: start a FRESH agent from its status file" if st == "ORPHANED" else ""
+			hint = " -> owner session gone: start a FRESH agent from its status file" if st == "ORPHANED" else handoff_hint(e) if st == "HANDOFF" else ""
 			if st == "RUNNING" and sp and os.path.exists(sp) and time.time() - os.path.getmtime(sp) > 3600:
 				hint = " -> QUIET > 1 h: ask the owner session"
 			if e.get("archived"):
@@ -547,7 +698,7 @@ def procs_list(show_all=False):
 			mt = ""
 			if sp and os.path.exists(sp):
 				mt = f", status file updated {int((time.time() - os.path.getmtime(sp)) / 60)} min ago"
-			print(f"agent {e['agent']} {st} owner {e['owner']} (session pid {e['pid']}){mt}: {e['what']}{hint}")
+			print(f"agent {e['agent']} {st}{unassigned_tag(e)} owner {e['owner']} (session pid {e['pid']}){mt}: {e['what']}{hint}")
 			if e.get("status"):
 				print(f"    status file: {e['status']}")
 			cp = _submod("copies").copy_path(e["agent"]) if os.path.isfile(os.path.join(STATE, "copies.json")) else None	# 10.10.0
@@ -586,9 +737,12 @@ def status_all():
 			age = time.time() - os.path.getmtime(sp)
 			if st == "RUNNING" and age > 3600:
 				st = "QUIET"
-			print(f"{e['agent']} {st} ({e['owner']}), status {_ago(os.path.getmtime(sp))} old | {status_last(e['status'])}")
+			print(f"{e['agent']} {st}{unassigned_tag(e)} ({e['owner']}), status {_ago(os.path.getmtime(sp))} old | {status_last(e['status'])}{handoff_hint(e) if st == 'HANDOFF' else ''}")
 		else:
-			print(f"{e['agent']} {st} ({e['owner']}), no status file{' ' + e['status'] if e.get('status') else ''}")
+			print(f"{e['agent']} {st}{unassigned_tag(e)} ({e['owner']}), no status file{' ' + e['status'] if e.get('status') else ''}")
+	free = [e for e in rows if not e.get("tasks")]
+	if free:
+		print(f"unassigned: {len(free)} of {len(rows)} running agent(s) have no task (agent-add --from NAME AGENT WHAT --status FILE --task N)")
 	try:
 		close_lines()	# 9.6.0: NO STATUS LINE files whose work is over -> close-status command
 	except Exception:
@@ -695,13 +849,15 @@ def load_warnings(skip_agent=None):
 		      + ", ".join(e.get("agent", "?") for e in run[:8]) + " -> wait for one to finish", file=sys.stderr)
 
 
-def archive(names=(), before=None, keep_dir=False):
+def archive(names=(), before=None, keep_dir=False, force=False):
 	"""Mark agents archived (kept in the registry; procs/status-all/proc-wait skip them, `procs --all` shows them).
-	names: agent names/ids; before: archive every ORPHANED agent added before this date (YYYY-MM-DD[ HH:MM])."""
+	names: agent names/ids; before: archive every ORPHANED agent added before this date (YYYY-MM-DD[ HH:MM]).
+	A RUNNING agent is refused unless FORCE; the work folder of a job on the keep-list (keep_match) is never removed."""
 	stamp = time.strftime("%Y-%m-%d %H:%M:%S")
 	done = []
 	dirs = []
 	matched = set()
+	refused = []
 	with open(GUARD, "a+") as g:
 		lock_ex(g)
 		procs = read_procs()
@@ -715,17 +871,26 @@ def archive(names=(), before=None, keep_dir=False):
 				matched.update(n for n in names if n in (nm, base, e.get("agent_id")))
 			if not hit and before and e.get("added", "9999") < before and agent_state(e) == "ORPHANED":
 				hit = True
+			if hit and not force and agent_state(e) == "RUNNING":
+				refused.append(e["agent"])
+				continue
 			if hit:
 				e["archived"] = stamp
 				done.append(e["agent"])
 				if e.get("work_dir"):
-					dirs.append(e["work_dir"])
+					dirs.append((e["agent"], e["work_dir"]))
 		write_procs(procs)
+	for agent in done:
+		finish_agent(agent, "archived")
 	missing = [n for n in names if n not in matched]
 	print(f"archived {len(done)} agent(s): {', '.join(done) or '-'}" + (f"; not found/already archived: {', '.join(missing)}" if missing else ""))
+	if refused:
+		print(f"not archived (RUNNING, use --force): {', '.join(refused)}")
 	if not keep_dir:
-		for d in dirs:
-			print(remove_work_dir(d))
+		keep = keep_jobs() if dirs else {}
+		for agent, d in dirs:
+			why = keep_match(agent, keep)
+			print(f"work dir kept (keep-list: {'; '.join(why)}): {d}" if why else remove_work_dir(d))
 
 
 # ---- handover age (warns when the handover file is stale after big changes) ----
@@ -859,6 +1024,100 @@ def start_load():
 	return total
 
 
+def _load_rows(days):
+	"""Rows of the statistics ledger (optionally of the last DAYS days) that carry a base context; reviews are skipped."""
+	rows = []
+	try:
+		with open(os.path.join(STATE, "session-stats.jsonl"), encoding="utf-8", errors="replace") as f:
+			for l in f:
+				try:
+					r = json.loads(l)
+				except ValueError:
+					continue
+				if isinstance(r, dict) and r.get("base_context") and r.get("kind") not in ("review", "archive_rollup"):
+					rows.append(r)
+	except OSError:
+		return []
+	if days:
+		cut = time.strftime("%Y-%m-%dT%H:%M", time.gmtime(time.time() - days * 86400))
+		rows = [r for r in rows if r.get("start", "") >= cut]
+	return rows
+
+
+def _load_hints(paths, rows, per):
+	"""Hints for start-load, each with its number: a file over 2000 tokens, a line present in two loaded files, a loaded file that most agents read again."""
+	texts = {p: open(p, encoding="utf-8", errors="replace").read() for p in paths}
+	hints = []
+	for p, t in texts.items():
+		if len(t) // per > 2000:
+			hints.append("large file: %s ~%d tokens" % (rel_repo_path(p), len(t) // per))
+	where = {}
+	for p, t in texts.items():
+		for l in {x.strip() for x in t.splitlines() if len(x.strip()) >= 60}:
+			where.setdefault(l, set()).add(p)
+	dup = [l for l, ps in where.items() if len(ps) > 1]
+	if dup:
+		hints.append("text present twice: %d lines (~%d tokens) of 60+ chars appear in more than one loaded file, e.g. %r" % (
+			len(dup), sum(len(l) for l in dup) // per, dup[0][:60]))
+	ags = [r for r in rows if r.get("kind") != "session"]
+	if len(ags) >= 3:
+		for p in texts:
+			rel = rel_repo_path(p).replace(os.sep, "/")
+			n = sum(1 for r in ags if any(k.replace(os.sep, "/").startswith(rel) for k in (r.get("reread") or {})) or
+			        any(t.get("tool") == "Read" and str(t.get("what", "")).replace(os.sep, "/").startswith(rel) for t in r.get("targets") or []))
+			if n * 2 > len(ags):
+				hints.append("loaded and read again: %s is read by %d of %d agents although it is in the start context" % (rel, n, len(ags)))
+	return hints
+
+
+def start_load_report(args):
+	"""`start-load [--agents] [--days N]`: files loaded at start (start_load), the measured base context per provider/model from the
+	statistics ledger, the unitemised rest, and hints backed by numbers. Changes nothing."""
+	days = int(args[args.index("--days") + 1]) if "--days" in args and args.index("--days") + 1 < len(args) else 0
+	import io
+	saved, buf = sys.stdout, io.StringIO()
+	sys.stdout = buf
+	try:
+		total = start_load()
+	finally:
+		sys.stdout = saved
+	print(buf.getvalue().rstrip())
+	cfg = CONFIG.get("start_load", {})
+	per = int(cfg.get("token_chars", 4))
+	rows = _load_rows(days)
+	print("measured base context (first request of every transcript%s):" % (", last %d days" % days if days else ""))
+	seen = set()
+	groups = {}
+	for r in rows:
+		groups.setdefault(("session" if r.get("kind") == "session" else "agent", r.get("provider") or "?", r.get("model") or "?"), []).append(r)
+		seen.add(r.get("provider") or "?")
+	for (grp, prov, model), rs in sorted(groups.items()):
+		if grp == "agent" and "--agents" not in args:
+			continue
+		vals = sorted(r["base_context"] for r in rs)
+		print("  %-7s %-8s %-22s n=%-4d avg %6dk  median %6dk  min %6dk  max %6dk" % (
+			grp, prov, model[:22], len(vals), sum(vals) // len(vals) // 1000, vals[len(vals) // 2] // 1000, vals[0] // 1000, vals[-1] // 1000))
+	if "--agents" not in args and any(g[0] == "agent" for g in groups):
+		print("  (agents hidden: add --agents)")
+	for prov in P.iter_providers():
+		if prov.TRANSCRIPT_FORMATS and prov.NAME not in seen:
+			print("  %s: not available (no recorded transcript with a base context; run master.py stats backfill)" % (prov.LABEL or prov.NAME))
+	ses = [r["base_context"] for r in rows if r.get("kind") == "session"]
+	if ses:
+		rest = sum(ses) // len(ses) - total // per
+		print("  rest: host tools, system prompt, MCP servers (not itemised): ~%d tokens (average session base context minus the file estimate)" % max(rest, 0))
+	tot_in = sum(r.get("total_in", 0) for r in rows)
+	if tot_in:
+		print("  base context x requests = %.0f%% of all input tokens" % (100.0 * sum(r["base_context"] * r.get("requests", 0) for r in rows) / tot_in))
+	paths, seen_p = [], set()
+	for f in P.instruction_files():
+		_start_imports(os.path.join(REPO, f), seen_p, paths)
+	for f in [HANDOVER, CONFIG.get("hard_rules_file", "docs/hard-rules.md")] + list(cfg.get("files", [])):
+		_start_imports(os.path.join(REPO, f), seen_p, paths)
+	for h in _load_hints(paths, rows, per):
+		print("hint: " + h)
+
+
 def start_load_line():
 	"""Print one line with the estimated start load in tokens (best effort)."""
 	try:
@@ -890,8 +1149,18 @@ def proc_wait(pids):
 	except Exception:
 		pass
 	while True:
-		newly = [e for e in sync_status_done() if not pids or e["pid"] in pids]
+		sync_status_done()
+		cutoff = time.time() - 6 * 3600	# an agent closed through its status file is announced once, also when another command noticed the end first
+		newly = [e for e in read_procs() if e.get("kind") == "agent" and e.get("done_by") == "status file" and not e.get("announced")
+		         and not e.get("archived") and (not pids or e["pid"] in pids) and (_epoch(e.get("ended")) or 0) >= cutoff]
 		if newly:
+			with open(GUARD, "a+") as g:
+				lock_ex(g)
+				cur = read_procs()
+				for c in cur:
+					if any(c.get("agent") == e.get("agent") and c.get("added") == e.get("added") for e in newly):
+						c["announced"] = time.strftime("%Y-%m-%d %H:%M:%S")
+				write_procs(cur)
 			for e in newly:
 				print(f"AGENT {e['agent']} DONE (status file) ({e.get('owner')}): {e['what']} | {e.get('final')}")
 				print(f"    -> read status file {e['status']}; master.py agent-done {e['agent']} --tokens N --model M --kind K")
@@ -899,27 +1168,28 @@ def proc_wait(pids):
 				             state="DONE", status=e.get("status"), final=e.get("final"), status_path=e.get("status"))
 			return
 		procs = read_procs()
-		watch = [e for e in procs if (not pids or e["pid"] in pids) and not e.get("ended") and not e.get("archived")]
+		watch = [e for e in procs if (not pids or e["pid"] in pids) and not e.get("ended") and not e.get("archived")
+		         and not (e.get("handoff_seen") and e["handoff_seen"] == _status_mtime(e))]	# each handoff is announced once
 		ended = [e for e in watch if (agent_state(e) != "RUNNING" if e.get("kind") == "agent" else not proc_alive(e))]
 		if pids and not watch:
 			ended = [{"pid": p, "what": "(unregistered)", "owner": "?"} for p in pids if not alive(p)]
-		if ended or not watch:
+		if ended or (not watch and not (pids and any(alive(p) for p in pids))):	# a live unregistered pid is waited for
 			with open(GUARD, "a+") as g:
 				lock_ex(g)
 				cur = read_procs()
 				for e in cur:
-					if e.get("kind") == "agent":
-						if agent_state(e) == "ORPHANED" and not e.get("ended"):
-							e["ended"] = time.strftime("%Y-%m-%d %H:%M:%S")
-							e["orphaned"] = True
-						continue
-					if not proc_alive(e) and not e.get("ended"):
+					if e.get("kind") != "agent" and not proc_alive(e) and not e.get("ended"):
 						e["ended"] = time.strftime("%Y-%m-%d %H:%M:%S")
+					elif e.get("kind") == "agent" and agent_state(e) == "HANDOFF" and any(o.get("agent") == e.get("agent") for o in ended):
+						e["handoff_seen"] = _status_mtime(e)
 				write_procs(cur)
+			for e in cur:
+				if e.get("kind") == "agent" and not e.get("ended") and agent_state(e) == "ORPHANED":
+					finish_agent(e.get("agent"), "orphaned")
 			for e in ended:
 				if e.get("kind") == "agent":
 					print(f"AGENT {e['agent']} {agent_state(e)} ({e.get('owner')}): {e['what']}"
-					      f"{' -> start a FRESH agent from its status file' if agent_state(e) == 'ORPHANED' else ''}")
+					      f"{' -> start a FRESH agent from its status file' if agent_state(e) == 'ORPHANED' else handoff_hint(e) if agent_state(e) == 'HANDOFF' else ''}")
 				else:
 					print(f"ENDED pid {e['pid']} ({e.get('owner')}): {e['what']}")
 				for l in tail(e.get("log"), 5) if e.get("log") else []:
@@ -943,24 +1213,15 @@ def read_inbox():
 	"""Posts (one JSON object per line) + the ack cursor. 10.8.1: a corrupt line (interrupted post) becomes a placeholder post with a
 	one-time warning, so post numbers and the cursor stay aligned and inbox/claim/archive-state keep working."""
 	posts = []
-	try:
-		with _open_retry(INBOX, encoding="utf-8", errors="replace") as f:
-			for i, l in enumerate(f, 1):
-				if not l.strip():
-					continue
-				try:
-					p = json.loads(l)
-					if not isinstance(p, dict):
-						raise ValueError("not an object")
-				except ValueError:
-					if i not in _INBOX_WARNED:
-						_INBOX_WARNED.add(i)
-						print("WARNING: inbox line %d is not a valid post (kept as a placeholder): %s" % (i, l.strip()[:60]), file=sys.stderr)
-					p = {"ts": "", "from": "?", "pid": None, "text": "(unreadable post, inbox line %d)" % i, "corrupt": True,
-					     "raw": l.strip()[:2000]}
-				posts.append(p)
-	except FileNotFoundError:
-		posts = []
+	sf = PC.state_files()
+	for i, p, raw in sf.read_jsonl(INBOX, sf.is_object, errors="replace"):
+		if p is None:
+			l = raw.decode("utf-8", "replace")
+			if i not in _INBOX_WARNED:
+				_INBOX_WARNED.add(i)
+				print("WARNING: inbox line %d is not a valid post (kept as a placeholder): %s" % (i, l[:60]), file=sys.stderr)
+			p = {"ts": "", "from": "?", "pid": None, "text": "(unreadable post, inbox line %d)" % i, "corrupt": True, "raw": l[:2000]}
+		posts.append(p)
 	try:
 		with _open_retry(CURSOR) as f:
 			cur = int(f.read().strip() or 0)
@@ -974,7 +1235,8 @@ FILE_LOCKS = os.path.join(STATE, "file-locks.json")
 
 def _norm_lock_path(p):
 	"""Normalize a path for the file-lock table: repo-relative with forward slashes inside the repo, absolute otherwise."""
-	ap = p if os.path.isabs(p) else os.path.join(REPO, p)
+	p = PC.posix_path(p)
+	ap = p if os.path.isabs(p) or re.match(r"^[A-Za-z]:/", p) else os.path.join(REPO, p)
 	ap = os.path.normpath(ap)
 	if _under(ap, REPO):
 		return PC.posix_path(rel_repo_path(ap))
@@ -991,7 +1253,10 @@ def read_file_locks(prune=True):
 				"""Drop the dead entries from the file-lock registry (runs under the lease)."""
 				cur = read_file_locks(prune=False)
 				write_file_locks({k: v for k, v in cur.items() if k in live or v != locks.get(k)})
-			_with_file_locks_lease(_prune)
+			try:
+				_with_file_locks_lease(_prune)
+			except OSError:	# busy or not writable: the next read drops the entries
+				pass
 		return live
 	return locks
 
@@ -1010,7 +1275,7 @@ def _lock_files_locked(owner, paths, session_id=None):
 	if not me:	# 10.8.1: a claim held by the short-lived calling shell is pruned at the next read and would protect nothing
 		sys.exit("lock-files: cannot find this session's agent process (no supported agent ancestor); set SESSION_MASTER_PID to the "
 		         "long-lived session process and retry")
-	sid = session_id or P.env_session_ids(me).get("session_id") or ""
+	sid = session_id or P.env_session_ids(me, provider=session_provider()).get("session_id") or ""
 	locks = read_file_locks(prune=True)
 	conflicts = []
 	for raw_p in paths:
@@ -1018,7 +1283,7 @@ def _lock_files_locked(owner, paths, session_id=None):
 		cur = locks.get(rp)
 		same_holder = cur and cur.get("owner") == owner and (not sid or cur.get("session_id") == sid)
 		if cur and not same_holder:
-			if (sid and cur.get("session_id") and cur["session_id"] != sid) or (cur.get("pid") and cur.get("pid") != me):
+			if cur.get("owner") != owner or (sid and cur.get("session_id") and cur["session_id"] != sid) or (cur.get("pid") and cur.get("pid") != me):
 				conflicts.append(f"{rp} (held by {cur.get('owner')} pid {cur.get('pid')})")
 	if conflicts:
 		sys.exit("file lock conflict: " + "; ".join(conflicts))
@@ -1058,7 +1323,7 @@ def _with_file_locks_lease(fn, *a, **k):
 	"""10.8.0: the file-claim registry is read-modify-write: serialize it across processes with a heartbeat lease (re-entrant in-process)."""
 	if _FILE_LOCKS_HELD[0] > 0:
 		return fn(*a, **k)
-	with lease(FILE_LOCKS + ".lease", 15, "file-locks", timeout=60):
+	with lease(FILE_LOCKS + ".lease", 15, "file-locks", timeout=60 if LOCK_WAIT is None else LOCK_WAIT):
 		_FILE_LOCKS_HELD[0] += 1
 		try:
 			return fn(*a, **k)
@@ -1099,19 +1364,13 @@ def post(sender, text, to=None):
 		entry["to"] = to
 	with open(GUARD, "a+") as g:
 		lock_ex(g)
-		lead = ""
-		try:
-			with open(INBOX, "rb") as rf:	# a cut last line (writer killed mid-append) must not swallow this post
-				rf.seek(0, 2)
-				if rf.tell():
-					rf.seek(-1, 2)
-					lead = "" if rf.read(1) == b"\n" else "\n"
-		except OSError:
-			pass
-		with open(INBOX, "a") as f:
-			f.write(lead + json.dumps(entry, ensure_ascii=False) + "\n")
-		n = sum(1 for _ in open(INBOX))
-	lock = live_lock()
+		PC.state_files().append_jsonl(INBOX, [entry], ensure_ascii=False)	# a cut last line (writer killed mid-append) does not swallow this post
+		with open(INBOX, "rb") as cf:	# bytes: one invalid UTF-8 byte must not fail the post after it is stored
+			n = cf.read().count(b"\n")
+	try:
+		lock = live_lock()
+	except OSError:	# the post is stored: a busy lock must not make the caller post it again
+		lock = read_lock()
 	target = to or (lock_label(lock) if lock else "NONE")
 	if not to and lock and lock.get("pid") and lock.get("pid") == entry["pid"]:	# the poster IS the master: nobody to forward to
 		print(f"posted #{n}; you are the master: the post waits in the inbox for older or other sessions (`master.py inbox`)")
@@ -1121,17 +1380,18 @@ def post(sender, text, to=None):
 	return n
 
 
-def _inbox_own(e, lock):
+def _inbox_own(e, lock, me=-1):
 	"""T80: a post written by the current master itself (its own name, from the master's own process) is never 'unread' for it.
-	Other senders (dashboard, task-loop, agents) stay visible even when they share the session pid."""
+	Other senders (dashboard, task-loop, agents) stay visible even when they share the session pid. ME = session_pid() when the caller has it already (-1 = look it up)."""
 	if not lock or owner_state(lock) != "alive" or not lock.get("name"):
 		return False
-	return e.get("from") == lock.get("name") and e.get("pid") == lock.get("pid") and lock.get("pid") == session_pid()
+	return e.get("from") == lock.get("name") and e.get("pid") == lock.get("pid") and lock.get("pid") == (session_pid() if me == -1 else me)
 
 
 def inbox_collapse(unread, full=False, lock=None):
 	"""T80: (own posts skipped, display lines). Repetitive posts (same text apart from task numbers, from the same sender) fold into one line."""
-	own = [] if full else [i for i, e in unread if _inbox_own(e, lock)]
+	me = -1 if full or not unread else session_pid()	# one process lookup for all posts
+	own = [] if full else [i for i, e in unread if _inbox_own(e, lock, me)]
 	rest = [(i, e) for i, e in unread if i not in own]
 	groups = {}
 	for i, e in rest:
@@ -1196,15 +1456,19 @@ def status():
 	me = session_pid()
 	verified = state == "alive" and me == lock.get("pid") and not _owner_mismatch(lock, me)
 	print(f"this session pid {me}: {'MASTER' if verified else 'not master'}")
+	_submod("maintenance").hook_warning_line()
+	other = _submod("machine_runs").other_masters_line()
+	if other:
+		print(other)
 
 
 REPO = PROJECT
 
 
 def rel_repo_path(path):
-	"""10.8.1: PATH relative to the repo for messages; the absolute path when it is on another drive (Windows relpath raises ValueError)."""
+	"""10.8.1: PATH relative to the repo for messages, with forward slashes; the absolute path when it is on another drive (Windows relpath raises ValueError)."""
 	try:
-		return os.path.relpath(path, REPO)
+		return PC.posix_path(os.path.relpath(path, REPO))
 	except ValueError:
 		return os.path.abspath(path)
 
@@ -1215,14 +1479,31 @@ def _under(path, root):
 	return PC.path_under(a, b)
 
 
+def kit_project(path):
+	"""Nearest folder at or above PATH that has its own kit (`session-master-kit/master.py`), or None."""
+	path, last = os.path.normpath(path), None
+	while path != last:
+		if os.path.isfile(os.path.join(path, "session-master-kit", "master.py")):
+			return path
+		path, last = os.path.dirname(path), path
+	return None
+
+
+def _in_nested_project(path):
+	"""True when PATH lies in a folder below the repo that has its own kit (a worktree or another project inside this one)."""
+	other = kit_project(path)
+	return bool(other) and _under(other, REPO) and not _under(REPO, other)
+
+
 def repo_sessions():
-	"""Live agent sessions (Claude, Gemini/Antigravity, GPT/Codex) working in this repo: [(age_seconds, pid)], youngest first."""
+	"""Live agent sessions (Claude, Gemini/Antigravity, GPT/Codex) working in this repo: [(age_seconds, pid)], youngest first. A session
+	in a nested project with its own kit belongs to that project."""
 	found = []
 	for r in proc_rows():
 		if not is_agent_session_cmd(r["cmd"]):
 			continue
 		cwd = proc_cwd(r["pid"])
-		if (cwd and _under(cwd, REPO)) or P.cmd_mentions_repo(r["cmd"], REPO):
+		if (cwd and _under(cwd, REPO) and not _in_nested_project(cwd)) or P.cmd_mentions_repo(r["cmd"], REPO):
 			found.append((r["age"], r["pid"]))
 	return sorted(found)
 
@@ -1245,7 +1526,10 @@ def live_lock(locked=False):
 		if not start or start == "0":
 			return {"name": "unverified election candidate", "pid": None}
 		dead = [{"name": lk.get("name"), "pid": lk.get("pid"), "since": lk.get("since")}] if lk and lk.get("pid") else []
-		fence = _next_fence_token(lk)
+		try:
+			fence = _next_fence_token(lk)
+		except OSError:	# an unreadable fence file: ownership stays unknown, nothing is written
+			return {"name": "unverified election candidate", "pid": None}
 		lk = {"name": None, "pid": pid, "lstart": start, "fence_token": fence, "since": time.strftime("%Y-%m-%d %H:%M:%S"), "elected": True,
 		      "previous": [p for p in (lk or {}).get("previous", []) if owner_state(p) in ("alive", "unknown") and p.get("pid") != pid],
 		      "dead": dead}

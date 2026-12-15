@@ -113,15 +113,26 @@ class SmallScripts(unittest.TestCase):
 		self.assertEqual(rc, 0)
 		if os.name == "nt":
 			return
-		sess = subprocess.Popen([sys.executable, "-c", "import subprocess,time; subprocess.Popen(['sleep','60']); time.sleep(60)"])
+		sess = subprocess.Popen([sys.executable, "-c", "import subprocess,time; subprocess.Popen(['sleep','60']); time.sleep(60)"],
+		                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)	# the orphaned `sleep` must not keep a pipe of this test open
 		tag = "kitsmalljob%d" % os.getpid()
-		subprocess.run(["sh", "-c", "%s -c 'import time; time.sleep(60)' %s >/dev/null 2>&1 &" % (sys.executable, tag)])
+		other = os.path.join(TMP, "other-project")	# has its own kit: its job of the same name is not listed
+		os.makedirs(os.path.join(other, "session-master-kit"))
+		open(os.path.join(other, "session-master-kit", "master.py"), "w").close()
+		outside = os.path.join(TMP, "outside")
+		os.makedirs(outside)
+		for mark, cwd in (("-own", PROJ), ("-other", other), ("-outside", outside)):
+			subprocess.run(["sh", "-c", "%s -c 'import time; time.sleep(60)' %s >/dev/null 2>&1 &" % (sys.executable, tag + mark)], cwd=cwd,
+			               env={k: v for k, v in os.environ.items() if not k.startswith(("SESSION_MASTER", "PWD", "OLDPWD"))})
 		try:
 			time.sleep(1.0)
 			rc, o, _ = run("session-procs.py", [str(sess.pid), tag])
 			self.assertEqual(rc, 1)
 			self.assertIn("CHILD", o)
-			self.assertIn("DETACHED", o)
+			lines = {mark: [l for l in o.splitlines() if l.startswith("DETACHED") and tag + mark in l] for mark in ("-own", "-other", "-outside")}
+			self.assertEqual({k: len(v) for k, v in lines.items()}, {"-own": 1, "-other": 0, "-outside": 1}, o)
+			self.assertNotIn("outside this project", lines["-own"][0])
+			self.assertIn("outside this project", lines["-outside"][0])
 			for m in re.finditer(r"DETACHED\s+(\d+)", o):
 				try:
 					os.kill(int(m.group(1)), 15)
@@ -170,21 +181,23 @@ class SmallScripts(unittest.TestCase):
 		self.assertTrue(os.path.exists(os.path.join(PROJ, "cfgstate", "claude-statusline.json")))
 
 	def test_kit_cli(self):
-		"""Usage text, option errors, add-task without a kit, dashboard stop/port errors, update guards."""
+		"""Usage text, option errors, tasks-add without a kit, dashboard stop/port errors, update guards."""
 		rc, o, _ = run("kit_cli.py", [])
 		self.assertEqual(rc, 0)
-		self.assertIn("add-task", o)
+		self.assertIn("tasks-add", o)
 		self.assertEqual(run("kit_cli.py", ["nonsense"])[0], 2)
 		rc, o, _ = run("kit_cli.py", ["dashboard", "--help"])
 		self.assertEqual(rc, 0)
-		rc, o, e = run("kit_cli.py", ["add-task"])
+		rc, o, e = run("kit_cli.py", ["tasks-add"])
 		self.assertNotEqual(rc, 0)
-		self.assertIn("usage: add-task", e)
+		self.assertIn("usage: tasks-add", e)
 		empty = os.path.join(TMP, "emptyproj")
 		os.makedirs(empty)
-		rc, o, e = run("kit_cli.py", ["add-task", "--dir", empty, "--title", "t"])
+		rc, o, e = run("kit_cli.py", ["tasks-add", "--dir", empty, "--title", "t"])
 		self.assertIn("no kit installed", e)
-		self.assertNotEqual(run("kit_cli.py", ["add-task", "--title"])[0], 0)
+		self.assertNotEqual(run("kit_cli.py", ["tasks-add", "--title"])[0], 0)
+		self.assertIn("usage: tasks-list", run("kit_cli.py", ["tasks-list", "extra"])[2])
+		self.assertIn("no kit installed", run("kit_cli.py", ["tasks-list", "--dir", empty])[2])
 		self.assertIn("usage: dashboard", run("kit_cli.py", ["dashboard", "extra"])[2])
 		self.assertIn("--port needs a number", run("kit_cli.py", ["dashboard", "--port", "x"])[2])
 		rc, o, _ = run("kit_cli.py", ["dashboard", "--stop", "--port", "58123"])

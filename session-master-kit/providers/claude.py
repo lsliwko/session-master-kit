@@ -139,6 +139,8 @@ class ClaudeProvider(Provider):
 		cdir = self.transcript_dir(project_dir)
 		if os.path.isdir(cdir):
 			for p in glob.glob(os.path.join(cdir, "*.jsonl")):
+				if not self._own(p, project_dir):
+					continue
 				sid = os.path.basename(p)[:-6]
 				files = [(p, "session")] + self._agent_files(cdir, sid)
 				try:
@@ -147,6 +149,14 @@ class ClaudeProvider(Provider):
 					mt = 0
 				sessions.append({"provider": "claude", "sid": sid, "main_path": p, "mtime": mt, "files": files})
 		return sessions
+
+	def _own(self, transcript, project_dir):
+		"""True when the transcript belongs to PROJECT_DIR: different folders can share one encoded name (`app-b`, `app_b`, `app/b`), so the
+		transcript's own working folder decides (no `cwd` in it, or an explicit $CLAUDE_TRANSCRIPTS_DIR: it counts)."""
+		if os.environ.get("CLAUDE_TRANSCRIPTS_DIR"):
+			return True
+		cwd = self.P.transcript_cwd(transcript)
+		return not cwd or self.P.cwd_belongs(cwd, project_dir)
 
 	def _agent_files(self, folder, sid):
 		"""Return [(path, kind)] of the sub-agent transcripts of the session SID in FOLDER; kind is "agent[:description:model]"."""
@@ -166,7 +176,66 @@ class ClaudeProvider(Provider):
 		"""Return the main transcript <transcript_dir>/SID.jsonl (when it exists) and the transcripts of its sub-agents as [(path, kind)]."""
 		folder = self.transcript_dir(project_dir)
 		main = os.path.join(folder, sid + ".jsonl")
+		if os.path.exists(main) and not self._own(main, project_dir):
+			return []
 		return ([(main, "session")] if os.path.exists(main) else []) + self._agent_files(folder, sid)
+
+	def _kit_hook_matchers(self, project_dir, event, command):
+		"""Return ([matcher, ...], newest settings mtime) of the hooks for EVENT that run the kit command `master.py COMMAND`."""
+		matchers, newest = [], 0.0
+		for path in self.settings_files(project_dir):
+			try:
+				with open(path, encoding="utf-8") as f:
+					groups = json.load(f)["hooks"][event]
+				found = [str(g.get("matcher") or "") for g in groups for h in g.get("hooks") or []
+				         if re.search(r"master\.py[\"']?\s+%s\b" % re.escape(command), str(h.get("command") or ""))]
+				if found:
+					matchers += found
+					newest = max(newest, os.path.getmtime(path))
+			except (OSError, ValueError, KeyError, TypeError, AttributeError):
+				continue
+		return matchers, newest
+
+	def hook_calls_since(self, project_dir, sid, since):
+		"""Return the epochs of the typed prompts and of the successful tool calls that match the kit's configured hooks.
+
+		Only the main transcript counts. A settings file changed after SINCE moves SINCE forward: its hooks were not active before. Failed and
+		unanswered tool calls (PostToolUse does not run for them), slash commands and notifications are left out.
+		"""
+		posts, post_at = self._kit_hook_matchers(project_dir, "PostToolUse", "post-hook")
+		prompts, prompt_at = self._kit_hook_matchers(project_dir, "UserPromptSubmit", "prompt-hook")
+		path = os.path.join(self.transcript_dir(project_dir), sid + ".jsonl") if sid else ""
+		if not (posts or prompts) or not os.path.isfile(path):
+			return None
+		since = max(since, post_at, prompt_at)
+		done, out = set(), []	# ids of the tool calls that returned without an error (read newest first, so before their call)
+		for r in self.P._records_newest_first(path, self, "claude", 2097152):
+			ts = self.P._iso_to_epoch(r.get("timestamp"))
+			if ts is None or r.get("isSidechain"):
+				continue
+			if ts <= since:
+				break
+			msg = r.get("message") if isinstance(r.get("message"), dict) else {}
+			content = msg.get("content")
+			if r.get("type") == "user" and isinstance(content, str):
+				if prompts and not r.get("isMeta") and content.strip() and content.lstrip()[0] not in "<[/":
+					out.append(ts)
+				continue
+			for b in content if isinstance(content, list) else ():
+				if not isinstance(b, dict):
+					continue
+				if b.get("type") == "tool_result" and not b.get("is_error"):
+					done.add(b.get("tool_use_id"))
+				elif b.get("type") == "tool_use" and b.get("id") in done and any(self._matcher_hits(m, str(b.get("name") or "")) for m in posts):
+					out.append(ts)
+		return out[::-1]
+
+	def _matcher_hits(self, matcher, tool):
+		"""True when the hook MATCHER of a settings file (empty or "*" = every tool, else a regular expression) selects TOOL."""
+		try:
+			return matcher in ("", "*") or re.fullmatch(matcher, tool) is not None
+		except re.error:
+			return False
 
 	def is_agent_transcript(self, path, first=None):
 		"""True for a file in a `subagents` folder or a first record with "isSidechain": true."""
@@ -182,6 +251,11 @@ class ClaudeProvider(Provider):
 		"""Return ID of a file name agent-ID.jsonl, else ""."""
 		stem = os.path.splitext(os.path.basename(path))[0]
 		return stem[6:] if stem.startswith("agent-") else ""
+
+	def hook_agent_id(self, data):
+		"""Return the `agent_id` of a hook payload sent from inside a sub-agent, else ""."""
+		aid = data.get("agent_id")
+		return aid.strip() if isinstance(aid, str) else ""
 
 	# ---- native auto-compaction (modelSettings.<model>.autoCompactWindow) ----
 
@@ -204,10 +278,35 @@ class ClaudeProvider(Provider):
 		Keeps every other key; creates the file when missing. Returns the list of (model, old, new) changes. Raises ValueError when
 		the file exists but is not a JSON object (it is never overwritten then).
 		"""
+		if dry_run:
+			return self._compact_changes(settings_path, windows)[1]
+		sf = self.P.PC.state_files()
+		with sf.locked(settings_path):	# the host does not take this lock: the bytes are compared again before the replace
+			for _ in range(5):
+				before, changes, doc = self._compact_changes(settings_path, windows)
+				if not changes:
+					return changes
+				os.makedirs(os.path.dirname(os.path.abspath(settings_path)), exist_ok=True)
+				if self._settings_bytes(settings_path) == before:
+					write_atomic(settings_path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+					return changes
+			raise OSError("%s keeps changing; not written" % settings_path)
+
+	@staticmethod
+	def _settings_bytes(path):
+		"""Return the bytes of the file PATH, or None when it does not exist."""
+		try:
+			with open(path, "rb") as f:
+				return f.read()
+		except FileNotFoundError:
+			return None
+
+	def _compact_changes(self, settings_path, windows):
+		"""Return (file bytes read, [(model, old, new)] changes, the new settings document) for apply_compact_windows."""
+		raw = self._settings_bytes(settings_path)
 		doc = {}
-		if os.path.exists(settings_path):
-			with open(settings_path, encoding="utf-8") as f:
-				text = f.read()
+		if raw is not None:
+			text = raw.decode("utf-8")
 			doc = json.loads(text) if text.strip() else {}
 			if not isinstance(doc, dict):
 				raise ValueError("%s is not a JSON object" % settings_path)
@@ -224,12 +323,9 @@ class ClaudeProvider(Provider):
 				changes.append((model, old, window))
 				entry["autoCompactWindow"] = int(window)
 				ms[model] = entry
-		if changes and not dry_run:
+		if changes:
 			doc["modelSettings"] = ms
-			parent = os.path.dirname(os.path.abspath(settings_path))
-			os.makedirs(parent, exist_ok=True)
-			write_atomic(settings_path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
-		return changes
+		return raw, changes, doc
 
 	def held_compact_window(self, settings_path, model):
 		"""Return `modelSettings.<model>.autoCompactWindow` of the Claude settings file SETTINGS_PATH, or None when it is not there."""
@@ -690,7 +786,7 @@ class ClaudeProvider(Provider):
 				m = r.get("message") or {}
 				if rtype == "assistant":
 					mid, u = m.get("id"), m.get("usage")
-					if u and mid not in seen:
+					if u and mid not in seen and m.get("model") != "<synthetic>":	# the client's own placeholder records are no requests
 						seen.add(mid)
 						yield {"kind": "request", "ts": ts, "model": m.get("model") or "", "effort": m.get("effort") or m.get("reasoning_effort") or "",
 						       "input": u.get("input_tokens") or 0, "cache_read": u.get("cache_read_input_tokens") or 0,

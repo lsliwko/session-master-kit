@@ -8,8 +8,8 @@ the user's own hooks and memory do not leak in). Numbers come from claude's own 
 
 Needs Python 3.8+, the `claude` CLI and (for real runs) a logged-in account. `--dry-run` calls nothing and costs nothing.
 Examples:
-  python3 -I bench/live_ab.py --dry-run
-  python3 -I bench/live_ab.py --model haiku --tasks 2 --repeats 1 --max-usd 0.50
+  python3 -I benchmark/live_ab.py --dry-run
+  python3 -I benchmark/live_ab.py --model haiku --tasks 2 --repeats 1 --max-usd 0.50
 """
 import argparse
 import datetime

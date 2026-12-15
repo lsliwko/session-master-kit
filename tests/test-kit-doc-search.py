@@ -55,7 +55,7 @@ class Base(unittest.TestCase):
 
     def setUp(self):
         """Create the project with a few markdown files, empty state/rag folders and the environment."""
-        self.tmp = os.path.realpath(tempfile.mkdtemp())
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="kitdocsearch-"))
         self.proj = os.path.join(self.tmp, "proj")
         os.makedirs(os.path.join(self.proj, ".claude"))
         self.write("docs/guide.md", GUIDE)
@@ -92,7 +92,7 @@ class Base(unittest.TestCase):
     def run_ds(self, *args, rc=0, env=None, cwd=None):
         """Run doc-search.py; assert the exit code RC; return (stdout, stderr)."""
         r = subprocess.run([sys.executable, "-I", SCRIPT] + list(args), cwd=cwd or self.proj, env=env or self.env, capture_output=True, timeout=60)
-        out, err = r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
+        out, err = r.stdout.decode("utf-8", "replace").replace("\r\n", "\n"), r.stderr.decode("utf-8", "replace")
         self.assertIn(r.returncode, rc if isinstance(rc, tuple) else (rc,), "args %s\n%s\n%s" % (args, out, err))
         return out, err
 
@@ -175,6 +175,8 @@ class IndexLifecycle(Base):
         self.assertEqual(self.db().execute("select count(*) from files").fetchone()[0], 3)
         self.assertEqual(json.loads(self.db().execute("select v from meta where k='globs'").fetchone()[0]), ["README.md"])
         self.index()
+        self.assertEqual(json.loads(self.db().execute("select v from meta where k='globs'").fetchone()[0]), ["README.md"])
+        self.index("--default-globs")
         self.assertIsNone(self.db().execute("select v from meta where k='globs'").fetchone())
 
     def test_config_globs_and_exclude(self):

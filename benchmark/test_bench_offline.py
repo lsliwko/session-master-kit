@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit test for bench/offline.py on a tiny synthetic transcript (no network, a few seconds)."""
+"""Unit test for benchmark/offline.py on a tiny synthetic transcript (no network, a few seconds)."""
 import json
 import os
 import sys
@@ -24,7 +24,7 @@ def result(cid, text):
 
 
 class OfflineTest(unittest.TestCase):
-    """Usage totals, hook replay, search estimate, start-up load and CLI output of bench/offline.py on a synthetic transcript."""
+    """Usage totals, hook replay, search estimate, start-up load and CLI output of benchmark/offline.py on a synthetic transcript."""
 
     def setUp(self):
         """Create a small project and a transcript with rereads, an edit, a large Bash output and a code-search call."""

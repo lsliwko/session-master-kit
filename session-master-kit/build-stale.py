@@ -11,6 +11,24 @@ or brief names a newer file: it is still editing them, do not compile) or "NOTE:
 import os
 import sys
 
+try:
+	sys.stdout.reconfigure(encoding="utf-8", errors="replace")	# cp1252 consoles
+except Exception:
+	pass
+
+
+def _kit_loader():
+	"""Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+	mod = sys.modules.get("smk_kit_loader")
+	if mod is None:
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")
+		mod = type(sys)("smk_kit_loader")
+		mod.__file__ = path
+		with open(path, encoding="utf-8") as f:
+			exec(compile(f.read(), path, "exec"), mod.__dict__)
+		sys.modules["smk_kit_loader"] = mod
+	return mod
+
 
 def newest(root, exts, skip):
 	"""Return ((newest mtime, its path), file count, [(mtime, path) of every file]) for the source files under ROOT with the given extensions."""
@@ -85,7 +103,7 @@ def who_edits(paths):
 	status file or brief names one of the newer files -> "WAIT for agent X"; other RUNNING code agents -> "NOTE". Best effort."""
 	try:
 		import importlib.util
-		spec = importlib.util.spec_from_file_location("session_master", os.path.join(os.path.dirname(os.path.abspath(__file__)), "master.py"))
+		spec = _kit_loader().spec("session_master", os.path.join(os.path.dirname(os.path.abspath(__file__)), "master.py"))
 		m = importlib.util.module_from_spec(spec)
 		spec.loader.exec_module(m)
 		rows = m.code_agents(paths)

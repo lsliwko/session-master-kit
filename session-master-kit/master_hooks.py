@@ -80,15 +80,42 @@ def record_file_write(data):
 		plus, minus = _patch_counts(patch, path) if isinstance(patch, str) else (0, 0)
 	log = os.path.join(STATE, "write-log.jsonl")
 	os.makedirs(STATE, exist_ok=True)
-	with open(log, "a", encoding="utf-8") as f:
-		f.write(json.dumps({"ts": round(time.time(), 1), "file": path, "plus": plus, "minus": minus}) + "\n")
-	if os.path.getsize(log) > WRITE_LOG_MAX_BYTES:
-		with open(log, encoding="utf-8", errors="replace") as f:
-			lines = f.readlines()
-		tmp = log + ".tmp%d" % os.getpid()
-		with open(tmp, "w", encoding="utf-8") as f:
-			f.writelines(lines[len(lines) // 2:])
-		PC.replace_atomic(tmp, log)
+	sf = PC.state_files()
+	try:
+		with sf.locked(log, sf.HOOK_WAIT):	# append and cut under one lock: parallel writers lose no line
+			with open(log, "a", encoding="utf-8") as f:
+				f.write(json.dumps({"ts": round(time.time(), 1), "file": path, "plus": plus, "minus": minus}) + "\n")
+			if os.path.getsize(log) > WRITE_LOG_MAX_BYTES:
+				with open(log, encoding="utf-8", errors="replace") as f:
+					lines = f.readlines()
+				tmp = log + ".tmp%d" % os.getpid()
+				with open(tmp, "w", encoding="utf-8") as f:
+					f.writelines(lines[len(lines) // 2:])
+				PC.replace_atomic(tmp, log)
+	except sf.LockTimeout:	# a hook goes on without its record
+		pass
+
+
+def _hook_agent_owns(data, fl):
+	"""False when the hook input names a sub-agent (P.hook_agent_id) that is not the owner of the file claim FL (its id, or the registered
+	agent name of that id); True for the session itself (no agent id), so only the owner passes a claim of an agent."""
+	aid = P.hook_agent_id(data)
+	if not aid:
+		return True
+	names = {aid}
+	try:
+		names.update(e.get("agent") for e in read_procs() if e.get("kind") == "agent" and e.get("agent_id") == aid)
+	except Exception:
+		pass
+	return fl.get("owner") in names
+
+
+def _is_protected_path(path):
+	"""True when PATH (any separators, relative to the project or absolute) is one of PROTECTED_FILES (compared as normalised absolute paths)."""
+	if re.match(r"^[A-Za-z]:[\\/]", path) and not PC.is_windows():	# a drive path cannot be resolved against this project: compare the ending
+		return any(PC.posix_path(path).lower().endswith("/" + p.lower()) for p in PROTECTED_FILES)
+	ap = PC.path_key(path if os.path.isabs(path) or re.match(r"^[A-Za-z]:[\\/]", path) else os.path.join(REPO, PC.posix_path(path)))
+	return any(ap == PC.path_key(os.path.join(REPO, p)) for p in PROTECTED_FILES)
 
 
 def _hook_builtin_reason(data):
@@ -107,22 +134,32 @@ def _hook_builtin_reason(data):
 			if fl:
 				diff_sid = bool(fl.get("session_id") and hook_sid and fl["session_id"] != hook_sid)
 				diff_pid = bool(fl.get("pid") and me_fl and fl["pid"] != me_fl)
-				if diff_sid or diff_pid:
+				if diff_sid or diff_pid or not _hook_agent_owns(data, fl):
 					return f"BLOCKED (file lock): {rp} is claimed by {fl.get('owner')} (pid {fl.get('pid')}). Coordinate via master.py post or unlock-files."
-		if any(PC.posix_path(path).endswith(p) for p in PROTECTED_FILES):	# Windows paths use backslashes
+		if _is_protected_path(path):
 			reason = f"{path} is written only by the master session"
 	elif tool == "Bash":
 		cmd = inp.get("command", "")
 		if writes_protected(cmd):
-			reason = msg("blocked_protected", file=next(p for p in PROTECTED_FILES if p in cmd))
+			reason = msg("blocked_protected", file=next((p for p in PROTECTED_FILES if p in cmd), PROTECTED_FILES[0]))
 		elif MAIN_CACHE_TOOLS and MAIN_CACHE_TOOLS.search(cmd) and not (PRIVATE_MARKER and PRIVATE_MARKER in cmd):
 			custom = "blocked_master_only" in (CONFIG.get("messages") or {})
 			reason = msg("blocked_master_only", marker=PRIVATE_MARKER) + (
 				f" (allowed with {PRIVATE_MARKER} = your own build folder)" if PRIVATE_MARKER and not custom else "")
+		if not reason and (CONFIG.get("machine") or {}).get("heavy_commands"):
+			try:
+				busy = _submod("machine_runs").hook_reason(cmd)
+			except Exception:
+				busy = None
+			if busy:
+				return busy
 	if not reason:
 		return None
 	me = session_pid()
-	owner = master_blocks(me, session_id=data.get("session_id"))
+	try:
+		owner = master_blocks(me, session_id=data.get("session_id"))
+	except OSError as ex:	# no answer is not a permission
+		owner = "UNKNOWN (%s; retry)" % ex
 	if not owner:
 		return None
 	return (f"BLOCKED (master lock): {reason}. Master is {owner}. Send it what you need instead. "

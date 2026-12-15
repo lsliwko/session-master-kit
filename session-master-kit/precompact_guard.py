@@ -17,24 +17,21 @@ import sys
 import time
 
 
-def _load_platform_compat():
-	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
-	mod = sys.modules.get("smk_platform_compat")
+def _kit_loader():
+	"""Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+	mod = sys.modules.get("smk_kit_loader")
 	if mod is None:
-		import importlib.util as _ilu
-		prev = sys.dont_write_bytecode
-		sys.dont_write_bytecode = True
-		try:
-			spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
-			mod = _ilu.module_from_spec(spec)
-			sys.modules["smk_platform_compat"] = mod
-			spec.loader.exec_module(mod)
-		finally:
-			sys.dont_write_bytecode = prev
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")
+		mod = type(sys)("smk_kit_loader")
+		mod.__file__ = path
+		with open(path, encoding="utf-8") as f:
+			exec(compile(f.read(), path, "exec"), mod.__dict__)
+		sys.modules["smk_kit_loader"] = mod
 	return mod
 
 
-PC = _load_platform_compat()
+_KL = _kit_loader()
+PC = _KL.load("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"), shared=True)
 
 STATE_FILE = "precompact-guard.json"
 CRITICAL = "CRITICAL: write handover, reference docs, memory BEFORE compaction"

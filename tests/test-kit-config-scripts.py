@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """10.9.0 tests: JSON5 configuration (parser, file names and precedence, install keeps the user's file, shipped example) and the
-root-folder scripts add-task, dashboard and update (.sh on POSIX, .bat on Windows). Everything runs in temp folders with an isolated
+root-folder scripts tasks-add, tasks-list, dashboard and update (.sh on POSIX, .bat on Windows). Everything runs in temp folders with an isolated
 state directory. Usage: python3 test-kit-config-scripts.py [KIT_PROJECT_ROOT] [-v]"""
 import importlib.util
 import json
@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 import urllib.request
+from unittest import mock
 
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
@@ -207,7 +208,7 @@ class ConfigFiles(Project):
 
 @unittest.skipIf(WINDOWS, "POSIX shell scripts")
 class ShellScripts(Project):
-	"""add-task.sh, dashboard.sh and update.sh against a temp project."""
+	"""tasks-add.sh, tasks-list.sh, dashboard.sh and update.sh against a temp project."""
 
 	def script(self, name, *args, cwd=None, env=None, root=None):
 		"""Run the root script `name` (from `root`, default the kit checkout under test) with `args`; return the CompletedProcess."""
@@ -215,8 +216,8 @@ class ShellScripts(Project):
 		                      capture_output=True, text=True, timeout=120)
 
 	def test_scripts_exist_and_are_executable(self):
-		"""The three .sh files are executable and print usage on -h."""
-		for n in ("add-task", "dashboard", "update"):
+		"""The .sh files are executable and print usage on -h."""
+		for n in ("tasks-add", "tasks-list", "dashboard", "update"):
 			p = os.path.join(ROOT, n + ".sh")
 			self.assertTrue(os.access(p, os.X_OK), p)
 			r = self.script(n + ".sh", "-h")
@@ -224,10 +225,10 @@ class ShellScripts(Project):
 			self.assertIn("--dir", r.stdout)
 
 	def test_add_task_creates_a_ledger_entry(self):
-		"""add-task.sh runs t-add in the given project: the ledger gets the task, with the --project label."""
+		"""tasks-add.sh runs t-add in the given project: the ledger gets the task, with the --project label."""
 		rc, out = self.master("claim", "cfgtest")
 		self.assertEqual(rc, 0, out)
-		r = self.script("add-task.sh", "--dir", self.proj, "--project", "Some Label", "--title", "Wire it", "Do", "the", "thing")
+		r = self.script("tasks-add.sh", "--dir", self.proj, "--project", "Some Label", "--title", "Wire it", "Do", "the", "thing")
 		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 		self.assertIn("added T1", r.stdout)
 		with open(os.path.join(self.proj, "docs", "ledger.jsonl"), encoding="utf-8") as f:
@@ -237,12 +238,42 @@ class ShellScripts(Project):
 		self.assertIn("Some Label", json.dumps(added))
 		self.assertIn("Do the thing", json.dumps(added))
 
+	def test_add_task_without_a_project_asks_the_master(self):
+		"""Without --project the task is stored as "(master decides)", a post asks for the project, and t-project ends the open state."""
+		self.assertEqual(self.master("claim", "cfgtest")[0], 0)
+		env = {k: v for k, v in os.environ.items() if k != "MASTER_TASK_PROJECT"}
+		with mock.patch.dict(os.environ, env, clear=True):
+			r = self.script("tasks-add.sh", "--dir", self.proj, "--title", "Label me")
+		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+		self.assertIn("(master decides)", self.master("t-show", "1")[1])
+		self.assertIn("New task without a project: Label me", self.master("inbox")[1])
+		self.assertIn("Label me", self.master("t-list", "--unassigned")[1])
+		self.assertEqual(self.master("t-project", "1", "Real Name")[0], 0)
+		self.assertNotIn("Label me", self.master("t-list", "--unassigned")[1])
+
+	def test_tasks_list_prints_the_current_tasks(self):
+		"""tasks-list.sh prints the open tasks; a closed one only with --all; an unknown argument is refused."""
+		self.assertEqual(self.master("claim", "cfgtest")[0], 0)
+		for title in ("First job", "Second job"):
+			r = self.script("tasks-add.sh", "--dir", self.proj, "--project", title[:5], "--title", title)
+			self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+		self.assertEqual(self.master("t-done", "1", "finished")[0], 0)
+		r = self.script("tasks-list.sh", "--dir", self.proj)
+		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+		self.assertIn("Second job", r.stdout)
+		self.assertNotIn("First job", r.stdout)
+		r = self.script("tasks-list.sh", "--dir", self.proj, "--all")
+		self.assertIn("First job", r.stdout)
+		r = self.script("tasks-list.sh", "--dir", self.proj, "--all", "--project", "First")
+		self.assertNotIn("Second job", r.stdout)
+		self.assertIn("usage: tasks-list", self.script("tasks-list.sh", "--dir", self.proj, "extra").stderr)
+
 	def test_add_task_requires_title_and_installed_kit(self):
-		"""Without --title, or in a folder without the kit, add-task.sh fails with a message."""
-		r = self.script("add-task.sh", "--dir", self.proj)
+		"""Without --title, or in a folder without the kit, tasks-add.sh fails with a message."""
+		r = self.script("tasks-add.sh", "--dir", self.proj)
 		self.assertNotEqual(r.returncode, 0)
 		self.assertIn("usage", r.stdout + r.stderr)
-		r = self.script("add-task.sh", "--dir", self.tmp, "--title", "x")
+		r = self.script("tasks-add.sh", "--dir", self.tmp, "--title", "x")
 		self.assertNotEqual(r.returncode, 0)
 		self.assertIn("no kit installed", r.stdout + r.stderr)
 
@@ -274,7 +305,7 @@ class ShellScripts(Project):
 		zpath = os.path.join(self.tmp, "kit-main.zip")
 		with zipfile.ZipFile(zpath, "w") as z:
 			for dirpath, dirs, files in os.walk(ROOT):
-				dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", ".state", "tests", "bench", "docs", "examples")]
+				dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", ".state", "tests", "benchmark", "docs", "examples")]
 				for f in files:
 					full = os.path.join(dirpath, f)
 					z.write(full, "session-master-kit-main/" + os.path.relpath(full, ROOT).replace(os.sep, "/"))
@@ -301,13 +332,17 @@ class BatchScripts(Project):
 	"""The .bat wrappers run under cmd.exe."""
 
 	def test_add_task_bat(self):
-		"""add-task.bat adds a task in the temp project."""
+		"""tasks-add.bat adds a task in the temp project."""
 		rc, out = self.master("claim", "cfgtest")
 		self.assertEqual(rc, 0, out)
-		r = subprocess.run(["cmd", "/c", os.path.join(ROOT, "add-task.bat"), "--dir", self.proj, "--title", "Bat task", "text"], cwd=self.tmp, env=self.env,
+		r = subprocess.run(["cmd", "/c", os.path.join(ROOT, "tasks-add.bat"), "--dir", self.proj, "--title", "Bat task", "text"], cwd=self.tmp, env=self.env,
 		                   capture_output=True, text=True, timeout=120)
 		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 		self.assertIn("added T1", r.stdout)
+		r = subprocess.run(["cmd", "/c", os.path.join(ROOT, "tasks-list.bat"), "--dir", self.proj], cwd=self.tmp, env=self.env,
+		                   capture_output=True, text=True, timeout=120)
+		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+		self.assertIn("Bat task", r.stdout)
 
 
 class BatchFileSyntax(unittest.TestCase):
@@ -315,7 +350,7 @@ class BatchFileSyntax(unittest.TestCase):
 
 	def test_crlf_and_no_parenthesized_blocks(self):
 		"""Each .bat uses CRLF only, `@echo off`, and names the same kit_cli sub-command as its .sh."""
-		for n in ("add-task", "dashboard", "update"):
+		for n in ("tasks-add", "tasks-list", "dashboard", "update"):
 			with open(os.path.join(ROOT, n + ".bat"), "rb") as f:
 				data = f.read()
 			self.assertNotIn(b"\n", data.replace(b"\r\n", b""), n)

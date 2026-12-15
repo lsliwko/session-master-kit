@@ -17,7 +17,7 @@ BYTES_PER_GIB = 1024 ** 3
 def register(api):
 	"""Register the `handover-start` command."""
 	kit_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-	project_root = getattr(api, "project_root", None) or os.path.dirname(kit_dir)
+	project_root = getattr(api, "project_dir", None) or os.path.dirname(kit_dir)
 
 	def _main_mod():
 		# Running inside master.py as __main__ (or imported module)
@@ -150,6 +150,8 @@ def register(api):
 						pass
 				if seen > 20000:
 					break
+			if seen > 20000:
+				print("(scan stopped after 20000 files; the list may be incomplete)")
 			if not found:
 				print("(no files changed)")
 			elif "--git-full" in args or len(found) <= 8:

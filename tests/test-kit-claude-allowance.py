@@ -47,8 +47,14 @@ class ClaudeAllowance(unittest.TestCase):
 
 	def run_sl(self, stdin):
 		"""Run statusline.py with STDIN text; return (exit code, stdout, stderr)."""
-		p = subprocess.run([sys.executable, "-I", str(SL)], input=stdin, capture_output=True, text=True, env=self.env, timeout=20)
+		p = subprocess.run([sys.executable, "-I", str(SL)], input=stdin, capture_output=True, encoding="utf-8", env=self.env, timeout=20)
 		return p.returncode, p.stdout, p.stderr
+
+	def test_utf8_bytes(self):
+		"""Input and output are UTF-8 on every console code page."""
+		doc = json.dumps({"model": {"display_name": "Öpus ✓"}}, ensure_ascii=False).encode("utf-8")
+		p = subprocess.run([sys.executable, "-I", str(SL)], input=doc, capture_output=True, env=self.env, timeout=20)
+		self.assertEqual(p.stdout.decode("utf-8").strip(), "Öpus ✓")
 
 	def state_file(self):
 		"""Parsed claude-statusline.json or None."""

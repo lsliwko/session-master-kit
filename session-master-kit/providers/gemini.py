@@ -321,7 +321,7 @@ class GeminiProvider(Provider):
 			log_files = [cli_link]
 		if not log_files:
 			return None
-		log_files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+		log_files.sort(key=self.P.PC.safe_mtime, reverse=True)
 
 		latest_err_ts = None
 		latest_reset_epoch = None
@@ -464,7 +464,10 @@ class GeminiProvider(Provider):
 		for gdir in self._cli_chat_dirs():
 			for p in glob.glob(os.path.join(gdir, "*", "chats", "session-*.json")):
 				parent_hash = os.path.basename(os.path.dirname(os.path.dirname(p)))
-				if parent_hash != proj_hash and not self.P._file_mentions_project(p, project_dir):
+				if re.fullmatch(r"[0-9a-f]{64}", parent_hash):	# the folder name is the hash of the project path: it decides alone
+					if parent_hash != proj_hash:
+						continue
+				elif not self.P.transcript_fits_project(p, project_dir):
 					continue
 				sid = os.path.splitext(os.path.basename(p))[0]
 				try:
@@ -490,7 +493,7 @@ class GeminiProvider(Provider):
 			return None
 		tc = data.get("toolCall") if isinstance(data.get("toolCall"), dict) else {}
 		raw_tool = tc.get("name") or data.get("tool_name") or ""
-		raw_args = tc.get("args") if isinstance(tc.get("args"), dict) else (data.get("tool_input") or {})
+		raw_args = next((a for a in (tc.get("args"), data.get("tool_input")) if isinstance(a, dict)), {})
 		canon = self.P.canonical_tool_name(raw_tool)
 		inp = dict(raw_args)
 		if raw_tool == "run_command":
@@ -565,17 +568,13 @@ class GeminiProvider(Provider):
 
 	def repeat_invocation(self, protocol, data):
 		"""True for an Antigravity PreInvocation after the first model call of a turn (invocationNum != 0)."""
-		return protocol == "antigravity" and int(data.get("invocationNum") or 0) != 0
+		return protocol == "antigravity" and str(data.get("invocationNum") or 0).strip() != "0"
 
 	def shell_default(self, protocol, data, config):
 		"""Return config "antigravity_shell_default" for an Antigravity run_command call, else None."""
 		if protocol == "antigravity" and data.get("raw_tool_name") == "run_command" and config.get("antigravity_shell_default"):
 			return str(config["antigravity_shell_default"])
 		return None
-
-	def _nudge_lock(self, state_dir):
-		"""Return the lock around the read-modify-write of pending-nudges.json in STATE_DIR (a providers.file_lock)."""
-		return self.P.file_lock(os.path.join(state_dir, "pending-nudges.json"))
 
 	def _nudge_text(self, x):
 		"""Entry -> message; old plain-string entries and new {"ts", "msg"} entries are both readable."""
@@ -585,10 +584,6 @@ class GeminiProvider(Provider):
 		"""Plain strings (no timestamp) are kept; entries older than TTL are dropped."""
 		return not isinstance(x, dict) or (isinstance(x.get("ts"), (int, float)) and now - x["ts"] <= ttl)
 
-	def _nudge_write(self, nf, st):
-		"""Write the pending-nudges dictionary `st` to the file `nf` atomically."""
-		self.P.write_atomic(nf, json.dumps(st), fsync=False)
-
 	def queue_nudge(self, state_dir, session_id, msg, max_per_session=5, ttl=None, now=None):
 		"""Queue a short PostToolUse nudge for Antigravity to inject on the next PreInvocation (entries expire after TTL seconds, default 2 h)."""
 		if not state_dir or not msg:
@@ -597,14 +592,9 @@ class GeminiProvider(Provider):
 		nf = os.path.join(state_dir, "pending-nudges.json")
 		now = time.time() if now is None else now
 		ttl = self.P.NUDGE_TTL_SECONDS if ttl is None else ttl
-		with self._nudge_lock(state_dir):
-			try:
-				with open(nf, encoding="utf-8") as f:
-					st = json.load(f)
-				if not isinstance(st, dict):
-					st = {}
-			except Exception:
-				st = {}
+
+		def add(st):
+			"""Add the nudge to the session's list in the locked state ST."""
 			items = st.get(sid)
 			if not isinstance(items, list):
 				items = []
@@ -615,11 +605,7 @@ class GeminiProvider(Provider):
 			if len(st) > 25:
 				for old_k in list(st.keys())[:-25]:
 					st.pop(old_k, None)
-			try:
-				os.makedirs(state_dir, exist_ok=True)
-				self._nudge_write(nf, st)
-			except Exception:
-				pass
+		self.P.locked_json_update(nf, add)
 
 	def pop_nudges(self, state_dir, session_id, ttl=None, now=None):
 		"""Pop and return any queued PostToolUse nudges for SESSION_ID (list of strings); nudges older than TTL (default 2 h) are dropped."""
@@ -629,19 +615,23 @@ class GeminiProvider(Provider):
 		nf = os.path.join(state_dir, "pending-nudges.json")
 		now = time.time() if now is None else now
 		ttl = self.P.NUDGE_TTL_SECONDS if ttl is None else ttl
-		with self._nudge_lock(state_dir):
-			try:
-				with open(nf, encoding="utf-8") as f:
-					st = json.load(f)
-				if not isinstance(st, dict) or sid not in st:
-					return []
-				items = st.pop(sid, [])
-				self._nudge_write(nf, st)
-				if not isinstance(items, list):
-					return []
-				return [str(self._nudge_text(x)) for x in items if x and self._nudge_fresh(x, now, ttl) and self._nudge_text(x)]
-			except Exception:
-				return []
+		if not os.path.exists(nf):
+			return []
+		taken = []
+
+		def take(st):
+			"""Take the session's list out of the locked state ST (None = nothing to write)."""
+			if sid not in st:
+				return None
+			taken.append(st.pop(sid))
+			return st
+		sf = self.P.PC.state_files()
+		try:
+			sf.update_json(nf, take, wait=sf.HOOK_WAIT, fsync=False, tag="damaged")	# raises without the lock: the nudges stay queued
+		except Exception:
+			return []
+		items = taken[0] if taken and isinstance(taken[0], list) else []
+		return [str(self._nudge_text(x)) for x in items if x and self._nudge_fresh(x, now, ttl) and self._nudge_text(x)]
 
 	# ---- transcripts ----
 

@@ -1,7 +1,9 @@
 """Verify a loopback dashboard restart with a real on-disk edit, in a disposable kit."""
 import json
+import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -38,7 +40,22 @@ def restart(origin, server_id, expected):
 	assert status == expected, (status, expected)
 
 
+def stop_restarted(kit, port, first):
+	"""Windows: a restart leaves a new process (a child of the ended FIRST one); stop it, so that nothing uses the project folder."""
+	try:
+		pid = int((kit / ".state" / ("dashboard-%d.pid" % port)).read_text(encoding="utf-8").split()[0])
+	except (OSError, ValueError, IndexError):
+		return
+	if pid != first:
+		try:
+			os.kill(pid, signal.SIGTERM)
+		except OSError:
+			return
+		time.sleep(2)	# Windows frees the working folder of an ended process a moment later
+
+
 with tempfile.TemporaryDirectory() as project:
+	os.environ["SESSION_MASTER_STATE_ROOT"] = os.path.join(project, "state-root")	# the dashboard creates its state folder here
 	kit = Path(project) / "session-master-kit"
 	shutil.copytree(Path(sys.argv[1]) / "session-master-kit", kit, ignore=shutil.ignore_patterns(".state", "__pycache__"))
 	script = kit / "dashboard.py"
@@ -68,3 +85,4 @@ with tempfile.TemporaryDirectory() as project:
 		finally:
 			server.terminate()
 			server.wait(timeout=10)
+			stop_restarted(kit, port, server.pid)

@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""Parallel runner for the kit's Python test files (stdlib only, Python 3.8+, macOS / Linux / Windows).
+
+Every test file runs in its own sandbox folder: a copy of the kit checkout, its own state folder, home folder and temp folder, a fake
+`claude` that exits 1, and the environment variables tests/test-kit.sh exports. The sandbox is deleted when the file ends, also after
+a failure, a timeout, Ctrl-C or SIGTERM; the next run removes what a killed run left. The list of files and their arguments is read
+from the python3 calls in tests/test-kit.sh, so the shell script stays the one place that names the tests.
+
+Usage:
+  run-parallel.py --default-jobs                       print the default worker count (CPU count, at most 6)
+  run-parallel.py --run-folder PID                     create the temp folder of a test run and print its path (used by test-kit.sh)
+  run-parallel.py [--kit ROOT] [--jobs N] [--timeout S] [--only a.py,b.py] [--windows] [--out DIR]
+    --out DIR   write DIR/<file>.out and DIR/<file>.rc (rc is written last; used by test-kit.sh to read the results)
+    --windows   run only the files that do not need POSIX tools (NOT_PORTABLE lists the others with the reason)
+Without --out the results print as `PASS file` / `FAIL file` lines (failures with their output) and the exit code is 0 only when
+every file passed.
+"""
+import argparse
+import importlib.util
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ORPHAN_S = 3600  # age from which a run folder without a process id counts as left over
+DEFAULT_TIMEOUT = 600  # seconds per file: a hang fails that file instead of the whole run
+MAX_JOBS = 6
+
+# Files that cannot share the machine with other files: they run one after another after the parallel batch (reason each).
+SOLO = {
+	"test-kit-task-loop-e2e.py": "real detached loop processes with 15 s waits: failed once with six files running next to it",
+}
+
+# Files that run the slowest start first, so that the last worker is not left with one long file (measured wall times).
+SLOW_FIRST = ("test-kit-1050.py", "test-kit-dashboard-autorestart.py", "test-kit-concurrency.py")
+
+# Files the Windows run (--windows) skips (reason each). The first group has its own step in .github/workflows/tests.yml; the others are
+# unverified on Windows and use POSIX tools: whoever verifies one on Windows removes it from this list and the workflow runs it from then on.
+NOT_PORTABLE = {
+	"test-dashboard-metrics.py": "run by its own workflow step",
+	"test-kit-1010.py": "starts bash or a shell script",
+	"test-kit-1020.py": "starts bash or a shell script",
+	"test-kit-1040.py": "run by its own workflow step",
+	"test-kit-1050.py": "run by its own workflow step (error annotations)",
+	"test-kit-1081.py": "run by its own workflow step",
+	"test-kit-agent-watch.py": "reads or ends processes with ps / pkill / POSIX signals",
+	"test-kit-agent-work-dir.py": "relies on Unix file modes, `sleep` or fcntl",
+	"test-kit-ci-workflow.py": "starts bash or a shell script",
+	"test-kit-cli.py": "starts bash or a shell script",
+	"test-kit-config-scripts.py": "run by its own workflow step",
+	"test-kit-copies-edge.py": "starts bash or a shell script",
+	"test-kit-copies.py": "starts bash or a shell script",
+	"test-kit-crash-safety.py": "reads or ends processes with ps / pkill / POSIX signals",
+	"test-kit-features.py": "starts bash or a shell script",
+	"test-kit-fixes-256.py": "starts bash or a shell script",
+	"test-kit-gaps.py": "reads or ends processes with ps / pkill / POSIX signals",
+	"test-kit-handover-skills.py": "reads or ends processes with ps / pkill / POSIX signals",
+	"test-kit-helper-clis.py": "relies on Unix file modes, `sleep` or fcntl",
+	"test-kit-hooks-edge.py": "relies on Unix file modes, `sleep` or fcntl",
+	"test-kit-host-telemetry.py": "relies on Unix file modes, `sleep` or fcntl",
+	"test-kit-index-watch.py": "reads or ends processes with ps / pkill / POSIX signals",
+	"test-kit-installer-merge.py": "relies on Unix file modes, `sleep` or fcntl",
+	"test-kit-lock-lease.py": "starts bash or a shell script",
+	"test-kit-master-lock-edge.py": "reads or ends processes with ps / pkill / POSIX signals",
+	"test-kit-master-state-units.py": "run by its own workflow step",
+	"test-kit-mcp-protocol.py": "run by its own workflow step",
+	"test-kit-one-source.py": "reads or ends processes with ps / pkill / POSIX signals",
+	"test-kit-ownership.py": "reads or ends processes with ps / pkill / POSIX signals",
+	"test-kit-parallel.py": "sends SIGTERM and starts bash",
+	"test-kit-platform-compat.py": "starts bash or a shell script",
+	"test-kit-provider-modules.py": "starts bash or a shell script",
+	"test-kit-provider-quota-parsers.py": "starts bash or a shell script",
+	"test-kit-python-calls.py": "reads or ends processes with ps / pkill / POSIX signals",
+	"test-kit-small-scripts.py": "starts bash or a shell script",
+	"test-kit-state-fixes.py": "reads or ends processes with ps / pkill / POSIX signals",
+	"test-kit-summary.py": "starts bash or a shell script",
+	"test-kit-task-loop-e2e.py": "reads or ends processes with ps / pkill / POSIX signals",
+	"test-kit-task-loop.py": "starts bash or a shell script",
+	"test-kit-windows.py": "run by its own workflow step with --real (this runner would run the --mock form)",
+	"test-kit-work-sweep.py": "relies on Unix file modes, `sleep` or fcntl",
+	"test-task-loop-check.py": "starts bash or a shell script",
+}
+
+
+def default_jobs():
+	"""Return the default worker count: the CPU count, at most MAX_JOBS, at least 1."""
+	return max(1, min(MAX_JOBS, os.cpu_count() or 1))
+
+
+def parse_suite(text):
+	"""Return [(file name, flags, args)] for every `python3 [-flags] "$P/tests/X.py" ["$P"] [-v|--mock]` call in test-kit.sh text.
+
+	`"$P"` stays as the literal token and is replaced by the sandbox kit folder when the file runs. A file named twice keeps its first call."""
+	call = re.compile(r'(?<![\w-])python3 ((?:-[A-Za-z] )*)"\$(?:P/tests|HERE)/([\w.-]+\.py)"((?: (?:"\$P"|--?[\w-]+))*)')
+	seen, jobs = {os.path.basename(__file__)}, []  # this runner is no test
+	for line in text.splitlines():
+		if line.lstrip().startswith("#"):
+			continue
+		m = call.search(line)
+		if not m or m.group(2) in seen:
+			continue
+		seen.add(m.group(2))
+		jobs.append((m.group(2), m.group(1).split(), [a.strip('"') for a in m.group(3).split()]))
+	return jobs
+
+
+def _rmtree(path):
+	"""Delete a folder tree; read-only entries are made writable first. Never raises."""
+	def fix(func, p, _info):
+		"""Make P writable and retry; FUNC is the os function that failed."""
+		try:
+			os.chmod(p, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+			if func in (os.rmdir, os.unlink, os.remove):
+				func(p)
+			else:	# os.open / os.scandir / os.lstat: a folder without permissions; now readable
+				shutil.rmtree(p, ignore_errors=True)
+		except OSError:
+			pass
+	shutil.rmtree(path, onerror=fix)
+
+
+def _providers():
+	"""Return the provider registry of this checkout (project identifier, process check)."""
+	sys.dont_write_bytecode = True
+	spec = importlib.util.spec_from_file_location("run_parallel_providers", os.path.join(os.path.dirname(HERE), "session-master-kit", "providers", "__init__.py"))
+	mod = importlib.util.module_from_spec(spec)
+	spec.loader.exec_module(mod)
+	return mod
+
+
+def run_folder(root=None, pid=None):
+	"""Create and return the folder that holds everything of one test run: smkt-<8 hex digits of the checkout>-XXXXXXXX in ROOT (default: the
+	system temp folder), with the process id PID of the run (default: this process) in run.pid.
+
+	First the folders of ended runs of the same checkout are removed (a killed run cannot do it itself); one without a process id is removed
+	when it is older than ORPHAN_S. Folders of other checkouts and of running tests stay. The name is short because of the path limits of
+	sockets and Windows, and neutral because tests find their own processes by command-line text."""
+	P = _providers()
+	root = root or tempfile.gettempdir()
+	prefix = "smkt-%s-" % P.project_id(os.path.dirname(HERE))[-8:]
+	for name in os.listdir(root):
+		path = os.path.join(root, name)
+		if not name.startswith(prefix) or os.path.islink(path):
+			continue
+		try:
+			try:
+				with open(os.path.join(path, "run.pid"), encoding="utf-8") as f:
+					ended = not P.PC.pid_running(int(f.read()))
+			except (FileNotFoundError, ValueError):
+				ended = time.time() - os.path.getmtime(path) > ORPHAN_S
+			if ended:
+				_rmtree(path)
+		except OSError:  # another user's folder, or a file in it is still open
+			pass
+	path = tempfile.mkdtemp(prefix=prefix, dir=root)
+	with open(os.path.join(path, "run.pid"), "w", encoding="utf-8") as f:
+		f.write(str(pid or os.getpid()))
+	return path
+
+
+def _kill_group(proc):
+	"""Kill PROC and every process it started in its own session / group (best effort)."""
+	try:
+		if os.name == "posix":
+			os.killpg(proc.pid, signal.SIGKILL)
+		else:
+			proc.kill()
+	except (OSError, ProcessLookupError):
+		pass
+
+
+def _ignore(directory, names):
+	"""shutil.copytree ignore: cache folders, state, version control and benchmark results are not copied into a sandbox."""
+	skip = {n for n in names if n in (".git", ".DS_Store", "__pycache__", ".state") or n.endswith(".pyc")}
+	if os.path.basename(directory) == "benchmark" and "results" in names:
+		skip.add("results")
+	return skip
+
+
+class Runner:
+	"""Runs the parsed test files in sandboxes with a worker pool and a time limit per file."""
+
+	def __init__(self, kit, jobs, timeout, out, tmp_root):
+		"""KIT = pristine kit checkout to copy; JOBS = workers; TIMEOUT = seconds per file; OUT = result folder or None."""
+		self.kit, self.jobs, self.timeout, self.out = kit, jobs, timeout, out
+		self.root = run_folder(tmp_root)
+		self.running = {}  # file name -> Popen
+		self.lock = threading.Lock()
+		self.stopping = False
+		self.results = []  # (name, rc, seconds, output)
+
+	def sandbox_env(self, work):
+		"""Return the environment of one sandbox rooted at WORK (state, home, temp, fake claude, the variables test-kit.sh exports)."""
+		env = dict(os.environ)
+		env.pop("SESSION_MASTER_STATE_ROOT", None)  # the default state root lies in the sandbox's home folder
+		kit = os.path.join(work, "kit")
+		bindir = os.path.join(work, "bin")
+		for d in ("home", "tmp", "state", "bin"):
+			os.makedirs(os.path.join(work, d), exist_ok=True)
+		if os.name == "posix":
+			with open(os.path.join(bindir, "claude"), "w") as f:
+				f.write("#!/bin/sh\nexit 1\n")
+			os.chmod(os.path.join(bindir, "claude"), 0o755)
+		env.update({
+			"HOME": os.path.join(work, "home"), "USERPROFILE": os.path.join(work, "home"),
+			"TMPDIR": os.path.join(work, "tmp"), "TEMP": os.path.join(work, "tmp"), "TMP": os.path.join(work, "tmp"),
+			"CLAUDE_PROJECT_DIR": kit, "CLAUDE_MASTER_DIR": os.path.join(work, "state"), "MASTER_NO_CAFFEINE": "1",
+			"MASTER_QUESTIONS_FILE": os.path.join(work, "q.md"), "MASTER_TASKS_FILE": os.path.join(work, "t.md"),
+			"SESSION_MASTER_KIT_LEDGER_OK": "1", "AFTER_DEMO_POLL": "0.5", "PATH": bindir + os.pathsep + env.get("PATH", ""),
+		})
+		env.setdefault("CLAUDE_SESSION_PID", str(os.getpid()))
+		return env
+
+	def run_one(self, name, flags, args):
+		"""Run one test file in a fresh sandbox; return (rc, seconds, output). The sandbox is deleted afterwards."""
+		work = tempfile.mkdtemp("", "w", self.root)	# a neutral name: tests find their own processes by command-line text
+		start = time.time()
+		try:
+			kit = os.path.join(work, "kit")
+			shutil.copytree(self.kit, kit, ignore=_ignore)
+			os.makedirs(os.path.join(kit, ".claude"), exist_ok=True)
+			os.makedirs(os.path.join(kit, "docs", "agent-status"), exist_ok=True)
+			env = self.sandbox_env(work)
+			py = sys.executable if os.name == "nt" else shutil.which("python3", path=env["PATH"]) or sys.executable
+			cmd = [py] + flags + [os.path.join(kit, "tests", name)] + [kit if a == "$P" else a for a in args]
+			logf = open(os.path.join(work, "out.txt"), "wb")
+			try:
+				proc = subprocess.Popen(cmd, cwd=kit, env=env, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT,
+				                        start_new_session=(os.name == "posix"))
+				with self.lock:
+					self.running[name] = proc
+				try:
+					rc = proc.wait(timeout=self.timeout)
+					note = ""
+				except subprocess.TimeoutExpired:
+					rc, note = 124, "\nTIMEOUT: killed after %d s\n" % self.timeout
+				_kill_group(proc)
+				if self.stopping and rc != 0:
+					note = note or "\nINTERRUPTED\n"
+				proc.wait()
+			finally:
+				with self.lock:
+					self.running.pop(name, None)
+				logf.close()
+			with open(os.path.join(work, "out.txt"), "rb") as f:
+				output = f.read().decode("utf-8", "replace") + note
+			return rc, time.time() - start, output
+		finally:
+			_rmtree(work)
+
+	def finish(self, name, rc, secs, output):
+		"""Record one result; with an output folder write NAME.out then NAME.rc (the reader waits for the .rc file)."""
+		with self.lock:
+			self.results.append((name, rc, secs, output))
+		if self.out:
+			with open(os.path.join(self.out, name + ".out"), "w", encoding="utf-8") as f:
+				f.write(output)
+			tmp = os.path.join(self.out, name + ".rc.tmp")
+			with open(tmp, "w") as f:
+				f.write(str(rc))
+			os.replace(tmp, os.path.join(self.out, name + ".rc"))
+		else:
+			print("%s %s (%.0f s)" % ("PASS" if rc == 0 else "FAIL", name, secs), flush=True)
+			if rc != 0:
+				lines = output.splitlines()
+				print("\n".join("  " + l[:200] for l in [l for l in lines[:-30] if l.startswith("FAIL")] + lines[-30:]), flush=True)
+
+	def run(self, jobs):
+		"""Run JOBS (parallel ones with a worker pool, then the SOLO ones one at a time); return True when every file passed."""
+		parallel = [j for j in jobs if j[0] not in SOLO]
+		parallel.sort(key=lambda j: SLOW_FIRST.index(j[0]) if j[0] in SLOW_FIRST else len(SLOW_FIRST))
+		solo = [j for j in jobs if j[0] in SOLO]
+		queue = list(parallel)
+		qlock = threading.Lock()
+
+		def worker():
+			"""Take files from the queue until it is empty or the run is stopped."""
+			while not self.stopping:
+				with qlock:
+					if not queue:
+						return
+					name, flags, args = queue.pop(0)
+				try:
+					rc, secs, output = self.run_one(name, flags, args)
+				except Exception as exc:  # a sandbox that cannot be built fails that file only
+					rc, secs, output = 1, 0.0, "runner error: %r\n" % (exc,)
+				self.finish(name, rc, secs, output)
+
+		threads = [threading.Thread(target=worker) for _ in range(max(1, self.jobs))]
+		for t in threads:
+			t.start()
+		for t in threads:
+			while t.is_alive():
+				t.join(0.5)
+		for name, flags, args in solo:
+			if self.stopping:
+				break
+			try:
+				rc, secs, output = self.run_one(name, flags, args)
+			except Exception as exc:
+				rc, secs, output = 1, 0.0, "runner error: %r\n" % (exc,)
+			self.finish(name, rc, secs, output)
+		return all(r[1] == 0 for r in self.results) and len(self.results) == len(jobs)
+
+	def stop(self):
+		"""Kill every running test process group and stop taking new files."""
+		self.stopping = True
+		with self.lock:
+			procs = list(self.running.values())
+		for p in procs:
+			_kill_group(p)
+
+	def cleanup(self):
+		"""Delete the sandbox root."""
+		_rmtree(self.root)
+
+
+def main(argv):
+	"""Command line entry point; return the exit status."""
+	ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+	ap.add_argument("--default-jobs", action="store_true", help="print the default worker count and exit")
+	ap.add_argument("--run-folder", type=int, metavar="PID", help="create the temp folder of the test run with process id PID, print it and exit")
+	ap.add_argument("--kit", default=os.path.dirname(HERE), help="kit checkout root (default: the folder above tests/)")
+	ap.add_argument("--suite", default=os.path.join(HERE, "test-kit.sh"), help="shell script whose python3 calls name the files")
+	ap.add_argument("--jobs", type=int, default=0, help="workers (default: CPU count, at most %d)" % MAX_JOBS)
+	ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds per file")
+	ap.add_argument("--only", default="", help="comma-separated file names to run")
+	ap.add_argument("--windows", action="store_true", help="skip the files in NOT_PORTABLE")
+	ap.add_argument("--out", default="", help="folder for NAME.out / NAME.rc result files")
+	ap.add_argument("--list", action="store_true", help="print the files (with SOLO / NOT_PORTABLE marks) and exit")
+	a = ap.parse_args(argv)
+	if a.default_jobs:
+		print(default_jobs())
+		return 0
+	if a.run_folder:
+		print(run_folder(pid=a.run_folder))
+		return 0
+	with open(a.suite, encoding="utf-8") as f:
+		jobs = parse_suite(f.read())
+	if a.only:
+		want = set(a.only.split(","))
+		jobs = [j for j in jobs if j[0] in want]
+	if a.windows:
+		jobs = [j for j in jobs if j[0] not in NOT_PORTABLE]
+	if a.list:
+		for name, flags, args in jobs:
+			print(name, "SOLO: " + SOLO[name] if name in SOLO else "", "NOT PORTABLE: " + NOT_PORTABLE[name] if name in NOT_PORTABLE else "")
+		return 0
+	kit = os.path.abspath(a.kit)
+	if a.out:
+		os.makedirs(a.out, exist_ok=True)
+	runner = Runner(kit, a.jobs or default_jobs(), a.timeout, a.out or None, os.environ.get("TMPDIR") or None)
+
+	def on_signal(signum, _frame):
+		"""Ctrl-C / SIGTERM: stop the tests; the finally block below deletes the sandboxes."""
+		runner.stop()
+		raise KeyboardInterrupt
+
+	signal.signal(signal.SIGINT, on_signal)
+	if hasattr(signal, "SIGTERM"):
+		signal.signal(signal.SIGTERM, on_signal)
+	ok = False
+	try:
+		ok = runner.run(jobs)
+	except KeyboardInterrupt:
+		runner.stop()
+		print("interrupted", file=sys.stderr)
+		return 130
+	finally:
+		runner.stop()
+		runner.cleanup()
+		if a.out:
+			open(os.path.join(a.out, "all.done"), "w").close()
+	if not a.out:
+		bad = [r[0] for r in runner.results if r[1] != 0]
+		print("%d files, %d FAIL%s" % (len(jobs), len(bad), ": " + " ".join(bad) if bad else ""))
+	return 0 if ok else 1
+
+
+if __name__ == "__main__":
+	sys.exit(main(sys.argv[1:]))

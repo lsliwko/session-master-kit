@@ -34,21 +34,21 @@ def tearDownModule():
 
 
 class CommandLines(unittest.TestCase):
-	"""master_plugins._command_lines reads the process table instead of calling `ps`."""
+	"""master_plugins._command_rows reads the process table instead of calling `ps`."""
 
 	@unittest.skipIf(WIN, "no process command lines on Windows (empty list by design)")
 	def test_lists_own_command_line_without_subprocess(self):
 		"""The list holds this process's command line and no subprocess is started."""
 		with mock.patch.object(M.subprocess, "run", side_effect=AssertionError("ps called")) if M._has_proc() else mock.patch.object(M.PC, "_rows_ps", wraps=M._rows_ps):
-			lines = M._command_lines()
+			lines = [r["cmd"] for r in M._command_rows()]
 		self.assertTrue(any("test-kit-python-calls" in l for l in lines), lines[:3])
 
 	def test_windows_and_errors_give_empty_list(self):
 		"""Windows and an unreadable table both give []."""
 		with mock.patch.object(M.PC, "is_windows", return_value=True):
-			self.assertEqual(M._command_lines(), [])
+			self.assertEqual(M._command_rows(), [])
 		with mock.patch.object(M.PC, "is_windows", return_value=False), mock.patch.object(M, "proc_rows", side_effect=OSError):
-			self.assertEqual(M._command_lines(), [])
+			self.assertEqual(M._command_rows(), [])
 
 
 class IndexWatchAlive(unittest.TestCase):
@@ -63,7 +63,7 @@ class IndexWatchAlive(unittest.TestCase):
 		sp.loader.exec_module(cls.W)
 
 	def test_proc_cmdline_without_ps(self):
-		"""A /proc cmdline naming index-watch.py is alive, another one is not; `ps` is never run."""
+		"""A /proc cmdline naming this index-watch.py is alive, the watcher of another kit and another program are not; `ps` is never run."""
 		real_open = open
 
 		def fake_open(path, *a, **k):
@@ -72,7 +72,8 @@ class IndexWatchAlive(unittest.TestCase):
 				p = os.path.join(TMP, "cmdline")
 				return real_open(p, *a, **k)
 			return real_open(path, *a, **k)
-		for text, want in ((b"python3\0-I\0/x/index-watch.py\0run\0", True), (b"sleep\0600\0", False)):
+		own = os.path.join(KIT, "index-watch.py").encode()
+		for text, want in ((b"python3\0-I\0" + own + b"\0run\0", True), (b"python3\0-I\0/x/index-watch.py\0run\0", False), (b"sleep\0600\0", False)):
 			with real_open(os.path.join(TMP, "cmdline"), "wb") as f:
 				f.write(text)
 			with mock.patch.object(self.W.os, "kill"), mock.patch("builtins.open", fake_open), \

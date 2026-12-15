@@ -5,7 +5,6 @@ Install: copy this file to session-master-kit/plugins/activity_log.py. Optional 
 ("events" omitted = all events). The log lives in the kit state dir: <state dir>/plugins/activity_log/events.jsonl.
 `claim` prints how many events were recorded since the previous claim.
 """
-import json
 import os
 import sys
 
@@ -39,24 +38,18 @@ def register(api):
 	mark = api.state_path("claim-mark")
 
 	def read():
-		"""Return the recorded activity rows."""
-		try:
-			with open(path, encoding="utf-8") as f:
-				return [json.loads(l) for l in f if l.strip()]
-		except (OSError, ValueError):
-			return []
+		"""Return the recorded activity rows; a torn line is skipped, the rest stays readable."""
+		return _pc().state_files().read_rows(path)
 
 	def record(payload):
-		"""Append one activity row for PAYLOAD."""
-		with open(path, "a", encoding="utf-8") as f:
-			f.write(json.dumps(dict(payload), ensure_ascii=False, default=str) + "\n")
-		rows = read()
-		if len(rows) > max_lines:	# keep the newest max_lines
-			tmp = path + ".tmp"
-			with open(tmp, "w", encoding="utf-8") as f:
-				for r in rows[-max_lines:]:
-					f.write(json.dumps(r, ensure_ascii=False, default=str) + "\n")
-			_pc().replace_atomic(tmp, path)
+		"""Append one activity row for PAYLOAD and keep the newest max_lines lines. Events come from hooks: a lock that stays busy for
+		2 s raises LockTimeout and nothing is written."""
+		sf = _pc().state_files()
+		with sf.locked(path, sf.HOOK_WAIT):
+			sf.append_jsonl(path, [dict(payload)], ensure_ascii=False, default=str)
+			lines = sf.read_jsonl(path)
+			if len(lines) > max_lines:
+				sf.rewrite_jsonl(path, [raw for _, _, raw in lines[-max_lines:]], fsync=False)
 
 	def short(r):
 		"""Format the row R as a short one-line summary."""

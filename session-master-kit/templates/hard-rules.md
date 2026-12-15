@@ -5,7 +5,8 @@ report it to the master instead. Keep this list SHORT (one screen); details live
 Agents: write the line `Hard rules read: docs/hard-rules.md` at the top of your status file before your first real step.
 
 <!-- Fill in your project's rules. Examples of the kind that belong here: things that are expensive or impossible to undo, and things
-     agents got wrong before. Add a rule the same day the user corrects an agent on something absolute. -->
+     agents got wrong before. Add a rule the same day the user corrects an agent on something absolute.
+     Optional tag on a rule or heading: `[for: code, test]` = only for these kinds of job (`master.py rules --list`). -->
 
 ## Output / content
 1. <e.g. Generated images: only the generator's pixels; locally only stitch/scale/crop/encode. No hand fixes.>

@@ -231,6 +231,32 @@ class LoopE2E(unittest.TestCase):
 		time.sleep(2)
 		self.assertEqual(self.fx.loops(), [pid])
 
+	def test_loop_runs_maintenance(self):
+		"""The first round of a loop runs the maintenance as the master: an old statistics row is archived and the line is posted."""
+		stats = os.path.join(self.fx.state, "session-stats.jsonl")
+		os.makedirs(self.fx.state, exist_ok=True)
+		with open(stats, "w", encoding="utf-8") as f:
+			f.write(json.dumps({"provider": "claude", "start": "2020-01-01 00:00:00", "requests": 1}) + "\n")
+		self.one_loop(self.claim(self.a, "alpha"))
+		line = "task loop: maintenance: archived 1 statistics row(s)"
+		self.assertTrue(wait_for(lambda: [p for p in self.fx.inbox() if line in str(p.get("text"))], 30), self.fx.inbox())
+		with open(stats, encoding="utf-8") as f:
+			self.assertEqual([json.loads(l).get("kind") for l in f], ["archive_rollup"])
+
+	def test_slots_busy_notice_is_not_posted(self):
+		"""With every agent slot in use the loop posts other lines, but not the "slots busy" notice."""
+		cfg = dict(CONFIG, task_loop=dict(CONFIG["task_loop"], max_parallel=1))
+		with open(os.path.join(os.path.dirname(self.fx.master), "session-master-config.json"), "w", encoding="utf-8") as f:
+			json.dump(cfg, f)
+		self.a.run("t-add", "--title", "Beta", "Do beta")
+		with open(os.path.join(self.fx.state, "procs.json"), "w", encoding="utf-8") as f:
+			json.dump([{"kind": "agent", "agent": "job", "tasks": [1]}], f)
+		self.one_loop(self.claim(self.a, "alpha"))
+		rc, out, err = self.a.run("prompt-hook", stdin="{}")
+		self.assertIn("all 1 slots busy", out, err)
+		time.sleep(4)
+		self.assertEqual([p for p in self.fx.inbox() if "slots busy" in str(p.get("text"))], [])
+
 	def test_reclaim_by_other_session_replaces_loop(self):
 		"""A re-claim by another session ends the old fence's loop and starts exactly one loop for the new fence."""
 		old = self.one_loop(self.claim(self.a, "alpha"))
@@ -316,6 +342,55 @@ class LoopE2E(unittest.TestCase):
 		rc, out, err = self.a.run("prompt-hook", stdin=json.dumps({"prompt": "go", "hook_event_name": "UserPromptSubmit"}))
 		self.assertIn("background loop was not running; restarted it", out, err)
 		self.one_loop(fence)
+
+	def touch_kit_file(self):
+		"""Change a kit Python file the way an install does (a harmless appended comment)."""
+		with open(os.path.join(self.fx.project, "session-master-kit", "ledger.py"), "a", encoding="utf-8") as f:
+			f.write("\n# kit update\n")
+
+	def test_kit_change_replaces_loop(self):
+		"""A changed kit file replaces the loop by exactly one new process of the same fence; the old pid is gone."""
+		fence = self.claim(self.a, "alpha")
+		old = self.one_loop(fence)
+		self.touch_kit_file()
+		self.assertTrue(wait_for(lambda: old not in self.fx.loops(), 30), "old loop still runs")
+		new = self.one_loop(fence)
+		self.assertNotEqual(old, new)
+		time.sleep(3)
+		self.assertEqual(self.fx.loops(), [new])
+		rc, out, err = self.a.run("task-loop", "status")
+		self.assertIn("task loop: running pid %d" % new, out, err)
+
+	def test_pending_install_keeps_loop(self):
+		"""While an install is pending a changed kit file starts no new loop; the loop restarts once the install is done."""
+		old = self.one_loop(self.claim(self.a, "alpha"))
+		state = os.path.join(self.fx.project, "session-master-kit", ".state")
+		os.makedirs(state, exist_ok=True)
+		with open(os.path.join(state, "install.pending"), "w") as f:
+			f.write("upgrade")
+		self.touch_kit_file()
+		time.sleep(6)
+		self.assertEqual(self.fx.loops(), [old])
+		os.unlink(os.path.join(state, "install.pending"))
+		self.assertTrue(wait_for(lambda: old not in self.fx.loops(), 30), "old loop still runs")
+		self.one_loop(self.fx.pstate("task-loop-wanted.json")["fence_token"])
+
+	def test_no_kit_change_keeps_pid(self):
+		"""Without a kit change the loop keeps its pid."""
+		pid = self.one_loop(self.claim(self.a, "alpha"))
+		time.sleep(5)
+		self.assertEqual(self.fx.loops(), [pid])
+
+	def test_kit_change_keeps_stopped_loop_stopped(self):
+		"""A kit change after `task-loop stop` starts no loop."""
+		pid = self.one_loop(self.claim(self.a, "alpha"))
+		self.a.run("task-loop", "stop")
+		self.assertTrue(wait_for(lambda: pid not in self.fx.loops(), 15))
+		self.touch_kit_file()
+		time.sleep(4)
+		self.assertEqual(self.fx.loops(), [])
+		rc, out, err = self.a.run("task-loop", "status")
+		self.assertIn("not running; stopped", out, err)
 
 	def test_stop_chain_blocks_only_new_inbox_posts(self):
 		"""Stop hook: a normal stop blocks with the inbox line; a chained stop blocks again only when a new post arrived."""

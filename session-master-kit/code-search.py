@@ -45,24 +45,21 @@ Run with `python3 -I`.
 import argparse, bisect, fnmatch, glob, json, os, re, sqlite3, sys, time
 
 
-def _load_platform_compat():
-    """Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
-    mod = sys.modules.get("smk_platform_compat")
+def _kit_loader():
+    """Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+    mod = sys.modules.get("smk_kit_loader")
     if mod is None:
-        import importlib.util as _ilu
-        prev = sys.dont_write_bytecode
-        sys.dont_write_bytecode = True
-        try:
-            spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
-            mod = _ilu.module_from_spec(spec)
-            sys.modules["smk_platform_compat"] = mod
-            spec.loader.exec_module(mod)
-        finally:
-            sys.dont_write_bytecode = prev
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")
+        mod = type(sys)("smk_kit_loader")
+        mod.__file__ = path
+        with open(path, encoding="utf-8") as f:
+            exec(compile(f.read(), path, "exec"), mod.__dict__)
+        sys.modules["smk_kit_loader"] = mod
     return mod
 
 
-PC = _load_platform_compat()
+_KL = _kit_loader()
+PC = _KL.load("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"), shared=True)
 
 KEYWORDS = set("if for while switch catch synchronized return new throw else do try finally assert super this case instanceof sizeof "
                "int long short byte char float double boolean void".split())
@@ -98,7 +95,7 @@ def _registry():
         prev = sys.dont_write_bytecode
         sys.dont_write_bytecode = True
         try:
-            spec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers", "__init__.py"))
+            spec = _KL.spec("session_master_providers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers", "__init__.py"))
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             _PROVIDERS_MODULE.append(mod)
@@ -168,7 +165,7 @@ def data_module():
         prev = sys.dont_write_bytecode
         sys.dont_write_bytecode = True
         try:
-            spec = importlib.util.spec_from_file_location("session_master_data_index", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_index.py"))
+            spec = _KL.spec("session_master_data_index", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_index.py"))
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             _DATA_MODULE.append(mod)
@@ -767,7 +764,10 @@ def cmd_index(a, quiet=False):
     nf = ns = 0
     reused = 0
     for rel, kind in files:
-        mt = os.path.getmtime(os.path.join(root, rel))
+        try:
+            mt = os.path.getmtime(os.path.join(root, rel))
+        except OSError:  # dangling link, or a file deleted during the walk: skipped, the run goes on
+            continue
         if known.get(rel) == mt:
             reused += 1
             continue
@@ -860,7 +860,7 @@ def _helper_setup(use):
     prev = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
     try:
-        spec = importlib.util.spec_from_file_location("session_master_helper_llm", os.path.join(os.path.dirname(os.path.abspath(__file__)), "helper_llm.py"))
+        spec = _KL.spec("session_master_helper_llm", os.path.join(os.path.dirname(os.path.abspath(__file__)), "helper_llm.py"))
         H = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(H)
     except Exception:
@@ -965,8 +965,8 @@ def cmd_def(a):
 def cmd_outline(a):
     """`outline CLASS [REGEX]`: print the members of a class (line and signature), optionally filtered by a regex."""
     c = connect()
-    if "/" in a.cls or os.path.splitext(a.cls)[1].lower() in (".xml", ".properties", ".json", ".json5", ".yml", ".yaml"):
-        p = a.cls.lstrip("./")  # a data file: its entries with their lines
+    if "/" in a.cls or os.path.splitext(a.cls)[1].lower() in (".xml", ".properties", ".json", ".json5", ".yml", ".yaml") + tuple(DEFAULT_EXTS):
+        p = a.cls[2:] if a.cls.startswith("./") else a.cls  # a file: its entries or symbols with their lines
         ds = rows(c, "select * from dent where path=? or path like ? order by path, line, id", (p, "%/" + p))
         if ds:
             rx = re.compile(a.regex, re.I) if a.regex else None
@@ -974,6 +974,14 @@ def cmd_outline(a):
             many = len({r["path"] for r in ds}) > 1
             for r in shown:
                 print(f"{r['line']:>5}: {r['ctype']}  {r['sig'][:130]}" + (f"   [{r['path']}]" if many else ""))
+            return len(shown)
+        ss = rows(c, "select * from sym where path=? or path like ? order by line, id", (p, "%/" + p))
+        if ss:  # a source file: its symbols
+            rx = re.compile(a.regex, re.I) if a.regex else None
+            shown = [r for r in ss if rx is None or rx.search(r["name"] + " " + r["sig"])][:400]
+            many = len({r["path"] for r in ss}) > 1
+            for r in shown:
+                print(f"{r['line']:>5}: {r['sig'][:130]}" + (f"   [{r['path']}]" if many else ""))
             return len(shown)
     cl = rows(c, "select * from sym where kind='class' and name=?", (a.cls,))
     if not cl:
@@ -1102,15 +1110,17 @@ def _record_sqlite_metric(op, ms, ok=True, result_count=None, index_metrics=None
             rec["index"] = index_metrics
         if result_count is not None:
             rec["result_count"] = max(0, int(result_count))
-        with open(mp, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, separators=(",", ":")) + "\n")
-        if os.path.getsize(mp) > 262144:
-            with open(mp, encoding="utf-8", errors="replace") as f:
-                tail = f.readlines()[-1000:]
-            tmp = "%s.%d.tmp" % (mp, os.getpid())
-            with open(tmp, "w", encoding="utf-8") as f:
-                f.writelines(tail)
-            PC.replace_atomic(tmp, mp)
+        sf = PC.state_files()
+        with sf.locked(mp, sf.HOOK_WAIT):  # parallel writers lose no line (Windows appends are not atomic)
+            with open(mp, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+            if os.path.getsize(mp) > 262144:
+                with open(mp, encoding="utf-8", errors="replace") as f:
+                    tail = f.readlines()[-1000:]
+                tmp = "%s.%d.tmp" % (mp, os.getpid())
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.writelines(tail)
+                PC.replace_atomic(tmp, mp)
     except Exception:
         pass
 
@@ -1150,6 +1160,10 @@ def add_data_filter(p):
 
 def main(argv=None):
     """Parse ARGV (default: the command line), run the subcommand and record its timing in sqlite-metrics.jsonl."""
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # source text may hold characters a cp1252 output cannot encode
+    except Exception:
+        pass
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
     p = sp.add_parser("index"); p.add_argument("--root"); p.add_argument("--config"); p.add_argument("--force-root", action="store_true"); p.set_defaults(f=cmd_index)

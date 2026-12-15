@@ -114,7 +114,7 @@ class Helpers(unittest.TestCase):
 		finally:
 			os.chdir(old)
 		with mock.patch.object(S.P, "load_config", return_value={"state_dir": "st"}):
-			self.assertEqual(S._state_dir_config("/p"), "/p/st")
+			self.assertEqual(S._state_dir_config("/p"), os.path.join("/p", "st"))
 		with mock.patch.object(S.P, "load_config", return_value={}):
 			self.assertIsNone(S._state_dir_config("/p"))
 

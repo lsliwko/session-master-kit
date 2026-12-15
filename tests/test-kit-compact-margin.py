@@ -42,7 +42,8 @@ class CompactBuffer(unittest.TestCase):
 
 	def test_zero_buffer_is_old_behaviour(self):
 		"""Buffer 0 gives the unbuffered window (hard limit, never below the sub-agent cap + margin)."""
-		self.assertEqual(window({"context_tuning": {"compact_buffer": 0}}), 200000)
+		self.assertEqual(window({"context_tuning": {"compact_buffer": 0}}), 235000)	# 200000 sub-agent cap + 35000
+		self.assertEqual(window({"context_tuning": {"compact_buffer": 0}, "context_cap": {"tokens": 150000}}), 200000)
 		self.assertEqual(T.claude_window(200000, 150000), 200000)
 
 	def test_dry_run_writes_nothing(self):

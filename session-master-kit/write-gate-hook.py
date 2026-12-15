@@ -13,15 +13,24 @@ Config in session-master-kit/session-master-config.json (or the older .claude/se
                                                            env WRITE_GATE_FLAG overrides, for tests)
 Fails open on bad input. Exit 2 = blocked.
 """
-import importlib.util, json, os, re, sys
+import json, os, re, sys
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
-_prev_bc = sys.dont_write_bytecode
-sys.dont_write_bytecode = True
-_pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers", "__init__.py"))
-P = importlib.util.module_from_spec(_pspec)
-_pspec.loader.exec_module(P)
-sys.dont_write_bytecode = _prev_bc
+def _kit_loader():
+	"""Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+	mod = sys.modules.get("smk_kit_loader")
+	if mod is None:
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")
+		mod = type(sys)("smk_kit_loader")
+		mod.__file__ = path
+		with open(path, encoding="utf-8") as f:
+			exec(compile(f.read(), path, "exec"), mod.__dict__)
+		sys.modules["smk_kit_loader"] = mod
+	return mod
+
+
+_KL = _kit_loader()
+P = _KL.load("session_master_providers", os.path.join(KIT_DIR, "providers", "__init__.py"))
 
 # Installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
 PROJECT = P.project_dir(KIT_DIR)
@@ -47,17 +56,31 @@ if not DIRS or not os.path.exists(FLAG):
 tool = data.get("tool_name")
 inp = data.get("tool_input") or {}
 
-def hits(text):
-	"""Return the gated folders that TEXT (a path or a shell command) mentions."""
-	return [d for d in DIRS if d in (text or "")]
+def hits(text, cmd=False):
+	"""Return the gated folders that TEXT (a path or a shell command) mentions; backslashes count as `/` (Windows paths).
+	CMD: a `cd`/`pushd` into the folder counts too, because later paths are then relative to it."""
+	text = (text or "").replace("\\", "/")
+	return [d for d in DIRS if d in text or (cmd and re.search(r"\b(cd|pushd)\s+\S*" + re.escape(d.rstrip("/")), text))]
+
+
+def runs_install(cmd):
+	"""True when the command itself runs the install script (one of its first words, before any shell separator), not when it only mentions it."""
+	inst = INSTALL.replace("\\", "/")
+	for w in cmd.replace("\\", "/").split()[:8]:
+		if w.endswith(inst):
+			return True
+		if re.search(r"[;&|<>`]", w):
+			return False
+	return False
+
 
 blocked = []
 if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
 	blocked = hits(inp.get("file_path") or inp.get("notebook_path"))
 elif tool == "Bash":
 	cmd = inp.get("command") or ""
-	if INSTALL not in cmd and WRITE_RE.search(cmd):
-		blocked = hits(cmd)
+	if not runs_install(cmd) and WRITE_RE.search(cmd):
+		blocked = hits(cmd, cmd=True)
 if blocked:
 	reason = ("Blocked by the install gate: writes into %s go only through %s (it checks backup, verification and provenance). "
 	          "Gate flag: %s" % (", ".join(blocked), INSTALL, FLAG))

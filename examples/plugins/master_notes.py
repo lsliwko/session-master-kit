@@ -61,24 +61,17 @@ def _master_module():
 	return None
 
 
+def _state_files():
+	"""Return the kit's shared module for state files (state_files.py)."""
+	return sys.modules["smk_platform_compat"].state_files()
+
+
 def _read_events(path):
-	"""Return the events stored in the JSONL file PATH."""
-	rows = []
-	try:
-		with open(path, encoding="utf-8") as f:
-			for n, line in enumerate(f, 1):
-				if not line.strip():
-					continue
-				try:
-					row = json.loads(line)
-				except ValueError as ex:
-					raise ValueError("malformed JSONL at %s:%d: %s" % (path, n, ex))
-				if not isinstance(row, dict):
-					raise ValueError("non-object JSONL row at %s:%d" % (path, n))
-				rows.append(row)
-	except FileNotFoundError:
-		pass
-	return rows
+	"""Return the events stored in the JSONL file PATH; damaged lines are skipped and their number is reported on stderr."""
+	sf = _state_files()
+	lines = sf.read_jsonl(path, sf.is_object)
+	sf.report_damaged(path, [n for n, row, _ in lines if row is None])
+	return [row for _, row, _ in lines if row is not None]
 
 
 def _append(api, path, row):
@@ -110,10 +103,8 @@ def _note_guard(row):
 
 def _append_line(path, row):
 	"""Persist one compact JSONL event and fsync it so the audit trail survives a stopped session."""
-	with _note_guard(row), open(path, "a", encoding="utf-8", newline="\n") as f:
-		f.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
-		f.flush()
-		os.fsync(f.fileno())
+	with _note_guard(row):
+		_state_files().append_jsonl(path, [row], fsync=True, ensure_ascii=False, separators=(",", ":"))
 
 
 def _latest(rows, id_key):
@@ -132,9 +123,16 @@ def _latest(rows, id_key):
 	return items
 
 
-def _next_id(rows, pattern, key):
-	"""Return the next free id for PATTERN (number part of KEY) in ROWS."""
-	nums = [int(m.group(1)) for r in rows if (m := pattern.match(str(r.get(key, ""))))]
+def _next_id(path, pattern, key):
+	"""Return the next free id for PATTERN (number part of KEY) in the ledger PATH. An id that can still be read in a damaged line is used."""
+	sf, nums = _state_files(), []
+	for _, row, raw in sf.read_jsonl(path, sf.is_object):
+		if row is None:
+			found = re.search(r'"%s":\s*"([^"]*)"' % key, raw.decode("utf-8", "replace"))
+			row = {key: found.group(1)} if found else {}
+		m = pattern.match(str(row.get(key, "")))
+		if m:
+			nums.append(int(m.group(1)))
 	return "MI-%04d" % (max(nums or [0]) + 1) if key == "note_id" else "QREQ-%04d" % (max(nums or [0]) + 1)
 
 
@@ -237,7 +235,7 @@ def _display_note(row):
 		row.get("note_id", "?"), row.get("status", "open"), row.get("kind", "note"), row.get("title", ""),
 		provider_text, row.get("master", "?"), row.get("created_at", "?")))
 	print("  " + str(row.get("details", "")).replace("\n", "\n  "))
-	for field in ("observed", "expected", "impact", "evidence", "recommendation"):
+	for field in ("observation", "observed", "expected", "impact", "evidence", "recommendation"):
 		if row.get(field):
 			print("  %s: %s" % (field.capitalize(), str(row[field]).replace("\n", "\n  ")))
 	for comment in row.get("comments", []):
@@ -315,8 +313,7 @@ def register(api):
 			with api.lock("master-notes-ledgers", timeout=10.0) as held:
 				if not held:
 					raise RuntimeError("timed out waiting for the master notes ledger lock; nothing was written")
-				rows = _read_events(notes_path)
-				ident = _next_id(rows, NOTE_ID_RE, "note_id")
+				ident = _next_id(notes_path, NOTE_ID_RE, "note_id")
 				row = {"ts": _timestamp(), "note_id": ident, "event": "add", "status": "open",
 				       "created_at": _timestamp(), "provider": identity["provider"], "provider_label": identity["provider_label"],
 				       "master": identity["master"], "fence_token": identity["fence_token"], "model": identity["model"],
@@ -435,8 +432,7 @@ def register(api):
 		with api.lock("master-notes-ledgers", timeout=10.0) as held:
 			if not held:
 				raise RuntimeError("timed out waiting for the master notes ledger lock; nothing was written")
-			rows = _read_events(requests_path)
-			ident = _next_id(rows, REQUEST_ID_RE, "request_id")
+			ident = _next_id(requests_path, REQUEST_ID_RE, "request_id")
 			row = {"ts": _timestamp(), "request_id": ident, "event": "request", "status": "pending",
 			       "provider": provider, "provider_label": _provider_label(provider), "requester": args.requester,
 			       "model": args.model, "task_id": args.task, "title": args.title.strip(), "text": args.text.strip(),

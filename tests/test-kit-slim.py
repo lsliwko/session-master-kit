@@ -71,6 +71,30 @@ tot = int([l for l in out.splitlines() if "START LOAD TOTAL" in l][0].split()[0]
 ok(tot == len("@AGENTS.md\n@docs/handover.md\nmore\n") + 1000 + 400 + 500 + 300, "start-load total = sum of the file sizes (%d)" % tot)
 ok("~%6d tokens" % (tot // 4) in out, "start-load tokens = chars/4")
 
+# start-load: measured base context + hints (T277)
+rc, out = run("master.py", "start-load")
+ok("measured base context" in out and "not available" in out, "start-load: no ledger -> 'not available', no guess")
+rows = [{"file": "s%d.jsonl" % i, "provider": "claude", "kind": "session", "model": "m1", "start": "2999-01-01T00:00", "base_context": 40000 + i * 1000,
+         "requests": 10, "total_in": 500000, "reread": {}, "targets": []} for i in range(3)]
+rows += [{"file": "a%d.jsonl" % i, "provider": "claude", "kind": "agent x", "model": "m2", "start": "2999-01-01T00:00", "base_context": 30000,
+          "requests": 5, "total_in": 150000, "reread": {}, "targets": [{"tool": "Read", "what": "docs/hard-rules.md"}]} for i in range(3)]
+os.makedirs(os.path.join(T, "state"), exist_ok=True)
+w("../state/session-stats.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
+w("docs/hard-rules.md", "x" * 9000 + "\n" + "same long line that is present in two loaded files at the same time ok\n")
+w("docs/handover.md", "h" * 400 + "\nsame long line that is present in two loaded files at the same time ok\n")
+rc, out = run("master.py", "start-load")
+ok("session claude   m1" in out and "n=3" in out and "avg     41k" in out, "start-load: measured base context per provider/model")
+ok("m2" not in out and "agents hidden" in out, "start-load: agent rows only with --agents")
+ok("hint: large file: docs/hard-rules.md" in out, "start-load hint: large file with its tokens")
+ok("hint: text present twice: 1 lines" in out, "start-load hint: text present twice")
+ok("hint: loaded and read again: docs/hard-rules.md is read by 3 of 3 agents" in out, "start-load hint: loaded file read again by most agents")
+ok("host tools, system prompt, MCP servers (not itemised)" in out, "start-load: rest line")
+rc, out = run("master.py", "start-load", "--agents", "--days", "30")
+ok("agent   claude   m2" in out and "n=3" in out, "start-load --agents --days: agent rows shown")
+w("docs/hard-rules.md", "x" * 1000)
+w("docs/handover.md", "h" * 400)
+os.remove(os.path.join(T, "state", "session-stats.jsonl"))
+
 # todo-open
 w("TODO.md", "# Todo\n- open item one\n  note\n- done item A\n  AUDIT 2026-12-01: done - built it\n    more audit\n- open item two\n  AUDIT 2026-12-02: not verified yet\n- done item B\n  AUDIT 2026-12-03: closed - nope\n")
 rc, out = run("todo-open.py")

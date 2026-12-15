@@ -1,23 +1,5 @@
 """Platform helpers, locks, leases, process table and master-lock primitives of master.py; run inside its namespace by master._include."""
-def _load_platform_compat():
-	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
-	mod = sys.modules.get("smk_platform_compat")
-	if mod is None:
-		import importlib.util
-		prev = sys.dont_write_bytecode
-		sys.dont_write_bytecode = True
-		try:
-			path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py")
-			spec = importlib.util.spec_from_file_location("smk_platform_compat", path)
-			mod = importlib.util.module_from_spec(spec)
-			sys.modules["smk_platform_compat"] = mod
-			spec.loader.exec_module(mod)
-		finally:
-			sys.dont_write_bytecode = prev
-	return mod
-
-
-PC = _load_platform_compat()
+PC = _KL.load("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"), shared=True)
 open = PC.text_open  # text files are UTF-8 on every OS: shadow the builtin open() in this namespace only (plain open() off Windows)
 
 
@@ -28,8 +10,19 @@ for _s in (sys.stdin, sys.stdout, sys.stderr):  # hook JSON and output are UTF-8
 		pass
 
 
-lock_ex = PC.lock_ex	# exclusive lock on an open file (blocks); lock_try = non-blocking; lock_un = release
-lock_try = PC.lock_try
+LOCK_WAIT = None	# seconds lock_ex waits; None = state_files.COMMAND_WAIT, master.main() sets HOOK_WAIT for the hook commands
+
+
+def lock_ex(f, wait=None):
+	"""Exclusive lock on the open file F, for at most WAIT seconds (default LOCK_WAIT); raises state_files.LockTimeout when it stays
+	busy, so the code after it never runs without the lock."""
+	sf = PC.state_files()
+	wait = wait if wait is not None else LOCK_WAIT if LOCK_WAIT is not None else sf.COMMAND_WAIT
+	if not PC.lock_ex(f, timeout=wait):
+		raise sf.LockTimeout("%s is locked by another process (waited %g s)" % (getattr(f, "name", "lock file"), wait))
+
+
+lock_try = PC.lock_try	# non-blocking; lock_un = release
 lock_un = PC.lock_un
 _backoff = PC.backoff
 
@@ -60,22 +53,12 @@ def _write_json_atomic(path, data, indent=None):
 	P.write_atomic(path, json.dumps(data, indent=indent, ensure_ascii=False))
 
 
-def locked_json_update(path, fn, default=None):
+def locked_json_update(path, fn, default=None, wait=None):
 	"""Read-modify-write of the JSON file PATH under an exclusive lock on PATH.lock, so concurrent sessions never lose an update.
 	FN(state) mutates and returns the new state (None = leave the file untouched); the state is DEFAULT (or {}) when the file is
-	missing or invalid. The file is replaced atomically. Returns what FN returned."""
-	os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-	with open(path + ".lock", "a+") as g:
-		lock_ex(g)
-		try:
-			with _open_retry(path, encoding="utf-8") as f:
-				state = json.load(f)
-		except Exception:
-			state = {} if default is None else default
-		new = fn(state)
-		if new is not None:
-			_write_json_atomic(path, new)
-		return new
+	missing or invalid (an invalid file is backed up before it is replaced). The file is replaced atomically. Returns what FN returned;
+	raises OSError when the lock is not free within WAIT seconds (default as in lock_ex) or the file cannot be read or written."""
+	return PC.state_files().update_json(path, fn, default, wait=LOCK_WAIT if wait is None else wait, ensure_ascii=False)
 
 
 def _lease_read(path):
@@ -141,7 +124,7 @@ def lease_acquire(path, ttl=None, holder="", timeout=None):
 	ttl = float(ttl or LEASE_TTL)
 	os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
 	me = os.getpid()
-	my_start = proc_start_time(me)	# 10.8.1: once (Windows: one PowerShell process listing, not one per retry)
+	my_start = proc_start_time(me)	# once, not one lookup per retry
 	deadline = None if timeout is None else time.time() + timeout
 	n = denied = 0
 	while True:
@@ -375,7 +358,7 @@ def _load_providers():
 	sys.dont_write_bytecode = True
 	try:
 		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers", "__init__.py")
-		spec = importlib.util.spec_from_file_location("session_master_providers", path)
+		spec = _KL.spec("session_master_providers", path)
 		mod = importlib.util.module_from_spec(spec)
 		spec.loader.exec_module(mod)
 		return mod
@@ -403,10 +386,10 @@ KEEPAWAKE_MARKER = PC.KEEPAWAKE_MARKER
 keepawake_argv = PC.keepawake_argv	# command that keeps the machine awake for SECONDS, or None when this OS has no tool
 
 
-def keepawake_alive(pid):
-	"""True when PID is a running keep-awake process of the kit."""
+def keepawake_alive(pid, start=None):
+	"""True when PID is a running keep-awake process of the kit and, with START (recorded start time), still the same process."""
 	r = proc_row(pid) if pid else None
-	return bool(r) and PC.is_keepawake_cmd(r["cmd"])
+	return bool(r) and PC.is_keepawake_cmd(r["cmd"]) and (not start or same_start(start, r["start"]))
 
 
 def load_1min():
@@ -421,6 +404,16 @@ spawn_detached = PC.spawn_detached	# start ARGV fully detached from this session
 
 KIT_FOLDER = "session-master-kit"	# 10.0.0: installed folder name, <project>/session-master-kit/
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
+INSTALL_MARKER = "install.pending"	# in <kit folder>/.state/; holds text while an install or rollback changes the kit files
+
+
+def install_pending(kit_dir=None):
+	"""True while the kit files in KIT_DIR (default: this kit) are being replaced, or an install was killed before it was complete."""
+	try:
+		return os.path.getsize(os.path.join(kit_dir or KIT_DIR, ".state", INSTALL_MARKER)) > 0
+	except OSError:
+		return False
+
 
 
 def find_project():
@@ -443,8 +436,11 @@ def find_project():
 def config_paths(project=None, kit_dir=None):
 	"""10.9.0: config files in load order: <project>/.claude/ (older location), then the kit folder; in each folder the first of
 	session-master-config.json, session-master.json, session-master.example.json that exists (a missing file is still listed
-	under the primary name). Keys of a later file replace the same keys of an earlier one."""
+	under the primary name). Keys of a later file replace the same keys of an earlier one. A kit that runs from another folder
+	uses the file of the kit installed in the project when there is one."""
 	project, kit_dir = project or PROJECT, kit_dir or KIT_DIR
+	if P.config_file(os.path.join(project, KIT_FOLDER)):
+		kit_dir = os.path.join(project, KIT_FOLDER)
 	return [P.config_file(d) or os.path.join(d, P.CONFIG_NAMES[0]) for d in (os.path.join(project, P.default_project_dir()), kit_dir)]
 
 
@@ -499,16 +495,48 @@ WRITE_HINT = re.compile(r"sed\s+-i|open\([^)]*['\"][wa]|\.write|tee\s|cp\s|mv\s|
 _FD_REDIRECT = re.compile(r"\d*>&\d+|\d*>>?\s*/dev/null")
 
 
+_WRITE_HINT_OTHER = re.compile(r"sed\s+-i|open\([^)]*['\"][wa]|\.write|tee\s|python3?\s+-\s*<<")	# WRITE_HINT without cp / mv
+
+
+def _protected_spelling(stmt, cwd, files):
+	"""STMT with every word that names a protected file (relative to CWD; `.`, `..`, doubled and backslash separators and case
+	normalised as platform_compat decides) rewritten to the configured spelling of that file."""
+	keys = {PC.path_key(os.path.join(REPO, p)): p for p in files}
+
+	def fix(m):
+		"""The configured spelling for a word naming a protected file, else the word."""
+		w = PC.posix_path(m.group(0))
+		return keys.get(PC.path_key(w if os.path.isabs(w) else os.path.join(cwd, w)), m.group(0))
+	return re.sub(r"[^\s'\"<>|;&()=]+", fix, stmt)
+
+
+def _statement_writes_protected(stmt, files):
+	"""writes_protected() for ONE statement: a copy or move writes its LAST operand only."""
+	named = [p for p in files if p in stmt]
+	if not named:
+		return False
+	if _WRITE_HINT_OTHER.search(stmt):
+		return True
+	if WRITE_HINT.search(stmt):	# only cp / mv: the file counts when it is the destination
+		return stmt.split()[-1].strip("'\"") in named
+	plain = _FD_REDIRECT.sub(" ", stmt)
+	return any(re.search(r">>?\s*['\"]?\S*" + re.escape(p), plain) for p in named)
+
+
 def writes_protected(cmd, protected=None):
 	"""True when shell command CMD names a protected file and looks like writing it: an output redirect INTO the file (fd redirects
-	such as `2>&1` and `2>/dev/null` are ignored) or an editing/copy/write idiom (WRITE_HINT)."""
-	files = [p for p in (PROTECTED_FILES if protected is None else protected) if p in cmd]
-	if not files:
-		return False
-	if WRITE_HINT.search(cmd):
-		return True
-	plain = _FD_REDIRECT.sub(" ", cmd)
-	return any(re.search(r">>?\s*['\"]?\S*" + re.escape(p), plain) for p in files)
+	such as `2>&1` and `2>/dev/null` are ignored), an editing/write idiom (WRITE_HINT) or a cp / mv with the file as destination.
+	Words are compared as normalised paths (`docs/./x`, `docs//x`, a leading `cd DIR`)."""
+	files = list(PROTECTED_FILES if protected is None else protected)
+	cwd = REPO
+	for stmt in (re.split(r"&&|\|\||;", cmd) if re.search(r"\bcd\s", cmd) else [cmd]):
+		cd = re.match(r"\s*cd\s+['\"]?([^\s'\";&|]+)", stmt)
+		if cd:
+			cwd = os.path.join(cwd, PC.posix_path(cd.group(1)))
+			continue
+		if _statement_writes_protected(_protected_spelling(stmt, cwd, files), files):
+			return True
+	return False
 
 
 def session_pid_and_provider(start=None):
@@ -599,14 +627,43 @@ def current_fence_token():
 		return 0
 
 
+_FENCE_RE = re.compile(rb'"(?:actor_)?fence(?:_token)?":\s*"?(\d{1,15})\b')
+
+
+def _recorded_fence_token():
+	"""Return the highest fence token found in the files that record one (0 = none): the master lock and its backups, the other state
+	files, the inbox, the plugins' state, the JSONL ledgers next to the task ledger, and the archives. Reads the raw bytes, so a damaged
+	file counts too; an unreadable file is skipped."""
+	state = glob.escape(os.path.dirname(os.path.abspath(FENCE_FILE)))
+	docs = glob.escape(os.path.dirname(os.path.abspath(_submod("ledger").ledger_path())))
+	top = 0
+	for pattern in (glob.escape(LOCK) + "*", os.path.join(state, "*.json"), os.path.join(state, "master-inbox*.jsonl"),
+	                os.path.join(state, "archive", "*.jsonl"), os.path.join(state, "plugins", "*", "*.json"),
+	                os.path.join(docs, "*.jsonl"), os.path.join(docs, "archive", "*.jsonl")):
+		for path in glob.glob(pattern):
+			try:
+				with _builtins_open(path, "rb") as f:
+					for line in f:
+						top = max([top] + [int(n) for n in _FENCE_RE.findall(line)])
+			except OSError:
+				continue
+	return top
+
+
 def _next_fence_token(old_lock=None):
-	"""Allocate and persist the next strictly monotonic fencing token (caller holds GUARD lock)."""
-	cur = 0
+	"""Allocate and persist the next strictly monotonic fencing token (caller holds GUARD lock). Without a valid number in the fence
+	file it goes on after the highest recorded token; raises OSError when the fence file exists but cannot be read."""
 	try:
-		with open(FENCE_FILE) as f:
-			cur = int(f.read().strip() or 0)
-	except Exception:
-		cur = 0
+		with _open_retry(FENCE_FILE, "rb") as f:
+			raw = f.read().strip()
+	except FileNotFoundError:
+		raw = None
+	if raw is not None and re.match(rb"\d{1,15}$", raw):
+		cur = int(raw)
+	else:
+		cur = _recorded_fence_token()
+		if raw is not None:
+			print("WARNING: %s holds no valid number; going on after the highest recorded fence token, %d" % (FENCE_FILE, cur), file=sys.stderr)
 	if isinstance(old_lock, dict) and old_lock.get("fence_token") is not None:
 		try:
 			cur = max(cur, int(old_lock["fence_token"]))
@@ -630,6 +687,16 @@ def session_ids(pid):
 	return ids
 
 
+def _claim_state():
+	"""Record the project as the owner of its state folder before the lock is written. When another project of the same name owns the folder
+	found at start-up, the same command runs again as a child process, which finds the folder of this project."""
+	folder, other = P.claim_state_dir(PROJECT, CONFIG, STATE)
+	if other:
+		print(P.shared_state_warning(PROJECT, folder, other), file=sys.stderr)
+	if PC.path_key(folder) != PC.path_key(STATE):
+		sys.exit(subprocess.call([sys.executable] + (["-I"] if sys.flags.isolated else []) + [os.path.join(KIT_DIR, "master.py")] + sys.argv[1:]))
+
+
 def claim(name):
 	"""Make the calling session the master under `name`.
 
@@ -640,6 +707,10 @@ def claim(name):
 	me, prov = session_pid_and_provider()
 	if not me or me == os.getpid():
 		sys.exit("cannot find this session's agent process. Retry with host process access or a verified SESSION_MASTER_PID. Session IDs alone do not prove ownership.")
+	_claim_state()
+	main = P.main_checkout(PROJECT)
+	if main and os.path.isfile(os.path.join(main, "session-master-kit", "master.py")):
+		print("WARNING: %s is a git worktree; the main checkout is %s and has its own master lock and inbox." % (PROJECT, main), file=sys.stderr)
 	os.makedirs(os.path.dirname(LOCK), exist_ok=True)
 	with open(GUARD, "a+") as g:
 		lock_ex(g)
@@ -660,7 +731,10 @@ def claim(name):
 		if old.get("pid") and old.get("pid") != me and owner_state(old) == "alive":
 			prev.insert(0, {k: old.get(k) for k in ("name", "pid", "since", "session_id", "socket", "lstart", "title", "provider")})
 		prev = [p for p in prev if p.get("pid") != me]
-		fence = _next_fence_token(old)
+		try:
+			fence = _next_fence_token(old)
+		except OSError as ex:
+			sys.exit("cannot read or write the fence token (%s). Lock unchanged." % ex)
 		write_lock({"name": name, "pid": me, "lstart": start, "fence_token": fence, "since": time.strftime("%Y-%m-%d %H:%M:%S"), "previous": prev, **session_ids(me)})
 	print(f"MASTER = {name} (pid {me}, fence #{fence}" + (f", provider {prov}" if prov else "") + ")")
 	plugin_event("master_claim", name=name, pid=me, fence_token=fence, previous_master=old.get("name") if old.get("pid") != me else None,
@@ -687,6 +761,11 @@ def claim(name):
 	unreg_lines(claim_view=True)
 	handover_stale_line()
 	start_load_line()
+	_submod("maintenance").hook_warning_line()
+	_submod("machine_runs").register(name, me, start, prov)	# for the masters of other projects on this machine
+	other = _submod("machine_runs").other_masters_line()
+	if other:
+		print(other)
 	lessons_claim_lines()	# 9.6.0: close-status hints, context-cap check, build hint
 	plugin_print("claim")	# 9.10.0: plugin claim lines (load problems: stderr, printed by main)
 	if os.environ.get("MASTER_NO_STATS") != "1":

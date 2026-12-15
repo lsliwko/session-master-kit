@@ -147,19 +147,24 @@ class Branches(unittest.TestCase):
 			PC.kill_tree(proc)
 			self.assertEqual(run.call_args[0][0], ["taskkill", "/F", "/T", "/PID", "4242"])
 			proc.kill.assert_called()
-		with mock.patch.object(PC, "PLATFORM", "linux"), mock.patch.object(PC.os, "killpg", create=True) as kg:
+		with mock.patch.object(PC, "PLATFORM", "linux"), mock.patch.object(PC.os, "killpg", create=True) as kg, \
+		     mock.patch.object(signal, "SIGKILL", 9, create=True):	# Windows has no SIGKILL
 			PC.kill_tree(proc)
-			kg.assert_called_once_with(4242, signal.SIGKILL)
+			kg.assert_called_once_with(4242, 9)
 
 	def test_pid_alive_windows_never_signals(self):
-		"""On Windows the process table answers and os.kill is never called."""
+		"""On Windows the Win32 API answers, else the process table, and os.kill is never called."""
 		rows = [{"pid": os.getpid()}, {"pid": 77}]
-		with mock.patch.object(PC, "PLATFORM", "win32"), mock.patch.object(PC, "_rows_win", return_value=rows), \
-		     mock.patch.object(PC.os, "kill", side_effect=AssertionError("kill")):
-			self.assertTrue(PC.pid_alive(77))
-			self.assertFalse(PC.pid_alive(78))
-		with mock.patch.object(PC, "PLATFORM", "win32"), mock.patch.object(PC, "_rows_win", return_value=[]):
-			self.assertIsNone(PC.pid_alive(78))
+		with mock.patch.object(PC, "PLATFORM", "win32"), mock.patch.object(PC.os, "kill", side_effect=AssertionError("kill")):
+			with mock.patch.object(PC, "_win_start", side_effect=["100", ""]), mock.patch.object(PC, "_rows_win", side_effect=AssertionError("listing")):
+				self.assertTrue(PC.pid_alive(77))
+				self.assertFalse(PC.pid_alive(77))
+			with mock.patch.object(PC, "_win_start", return_value=None):
+				with mock.patch.object(PC, "_rows_win", return_value=rows):
+					self.assertTrue(PC.pid_alive(77))
+					self.assertFalse(PC.pid_alive(78))
+				with mock.patch.object(PC, "_rows_win", return_value=[]):
+					self.assertIsNone(PC.pid_alive(78))
 
 	def test_pid_alive_posix(self):
 		"""kill(pid, 0): ok = True, missing = False, permission = None; bad input = None."""
@@ -187,7 +192,8 @@ class Branches(unittest.TestCase):
 
 	def test_process_table_dispatch(self):
 		"""list_processes / process_row pick the Windows, /proc or ps reader."""
-		with mock.patch.object(PC, "_rows_win", return_value=[{"pid": 3}]), mock.patch.object(PC, "PLATFORM", "win32"):
+		with mock.patch.object(PC, "_rows_win", return_value=[{"pid": 3}]), mock.patch.object(PC, "PLATFORM", "win32"), \
+		     mock.patch.object(PC, "_WIN_CACHE", [0.0, []]):
 			self.assertEqual(PC.list_processes(), [{"pid": 3}])
 			self.assertEqual(PC.process_row(3), {"pid": 3})
 			self.assertIsNone(PC.process_row(4))
@@ -197,6 +203,17 @@ class Branches(unittest.TestCase):
 		with mock.patch.object(PC, "PLATFORM", "linux"), mock.patch.object(PC, "has_proc", return_value=True), \
 		     mock.patch.object(PC, "_row_proc", return_value={"pid": 6}):
 			self.assertEqual(PC.process_row(6), {"pid": 6})
+
+	def test_windows_row_without_listing(self):
+		"""process_row answers from the last listing while the start time matches; a reused, unverifiable or new pid reads the table again."""
+		old, new = {"pid": 8, "ppid": 4, "cmd": "a.exe", "start": "1700000000", "age": 1}, {"pid": 8, "ppid": 4, "cmd": "b.exe", "start": "1700000500", "age": 1}
+		for pid, start, want, listings in ((8, "1700000000", "a.exe", 0), (8, "1700000500", "b.exe", 1), (8, "", None, 0), (8, None, "b.exe", 1),
+		                                   (12, "", None, 0), (12, None, None, 1), (12, "1700000500", None, 1)):
+			with mock.patch.object(PC, "PLATFORM", "win32"), mock.patch.object(PC, "_WIN_CACHE", [1.0, [old]]) as cache, \
+			     mock.patch.object(PC, "_win_start", return_value=start), mock.patch.object(PC, "_rows_win", return_value=[new]) as rows:
+				row = PC.process_row(pid)
+			self.assertEqual((row and row["cmd"], rows.call_count), (want, listings), (pid, start))
+			self.assertEqual(cache[0], 0.0 if listings and start else 1.0, "a process newer than the listing makes it outdated")
 
 	def test_cwd_known_and_environment(self):
 		"""Windows has no cwd and no environment text."""
@@ -498,13 +515,6 @@ class WindowsLocks(unittest.TestCase):
 			PC.lock_un(f)
 			self.assertEqual(self.modes[-2:], [0, 0])
 
-	def test_append_uses_a_sidecar_lock(self):
-		"""append_locked locks PATH.lock, so readers can still open PATH."""
-		f, guard = PC.append_locked(self.path)
-		f.write("x\n")
-		PC.close_locked(f, guard)
-		self.assertEqual((Path(self.path).read_text(), os.path.exists(self.path + ".lock"), guard.closed), ("x\n", True, True))
-
 	def test_best_effort_never_raises(self):
 		"""A lock call that fails leaves the file unlocked without an error."""
 		for error in (ImportError, OSError):
@@ -515,23 +525,62 @@ class WindowsLocks(unittest.TestCase):
 class ProcessTables(unittest.TestCase):
 	"""The Windows and Linux process tables from stand-in sources."""
 
-	def _win(self, *outputs):
-		"""Return _rows_win() for the PowerShell answers OUTPUTS (bytes, or an exception), with an empty cache."""
-		answers = [o if isinstance(o, Exception) else types.SimpleNamespace(stdout=o) for o in outputs]
-		with mock.patch.object(PC, "_WIN_CACHE", [0.0, []]), mock.patch.object(PC.subprocess, "run", side_effect=answers):
-			first = PC._rows_win()
-			self.assertEqual(PC._rows_win() if first else first, first)	# the second call is answered from the cache
-			return first
+	def _api(self, procs, statuses=(0,)):
+		"""Return _rows_win_api() for PROCS (pid, ppid, start, threads, name, command line or None) with stand-in system libraries;
+		STATUSES are the answers of the table call."""
+		import ctypes
+		ptr, left = ctypes.sizeof(ctypes.c_void_p), list(statuses)
 
-	def test_windows_table(self):
-		"""A list or a single object is read; pwsh is tried when powershell fails; no answer gives no rows."""
-		row = {"p": 7, "pp": 1, "c": "x.exe -a", "s": int(time.time()) - 50}
-		got = self._win(json.dumps([row, {"p": 8, "pp": 7, "c": None, "s": 0}]).encode())
-		self.assertEqual([(r["pid"], r["ppid"], r["cmd"]) for r in got], [(7, 1, "x.exe -a"), (8, 7, "")])
-		self.assertIn(got[0]["age"], range(49, 60))
-		self.assertEqual(got[1]["age"], 0)
-		self.assertEqual([r["pid"] for r in self._win(OSError("no powershell"), json.dumps(row).encode())], [7])
-		self.assertEqual(self._win(OSError(), b"not json"), [])
+		def table(_cls, buf, size, _need):
+			"""Fill BUF like NtQuerySystemInformation."""
+			status = left.pop(0)
+			if status:
+				return status
+			at, out = 0, bytearray(size)
+			for n, (pid, ppid, start, threads, name, _cmd) in enumerate(procs):
+				text, step = name.encode("utf-16-le"), 512
+				for off, length, value in ((0, 4, step if n < len(procs) - 1 else 0), (4, 4, threads),
+				                           (32, 8, start * 10000000 + 116444736000000000 if start else 0), (56, 2, len(text)),
+				                           (56 + ptr, ptr, ctypes.addressof(buf) + at + 256 if name else 0), (56 + 3 * ptr, ptr, pid),
+				                           (56 + 4 * ptr, ptr, ppid)):
+					out[at + off:at + off + length] = value.to_bytes(length, "little")
+				out[at + 256:at + 256 + len(text)] = text
+				at += step
+			ctypes.memmove(buf, bytes(out), size)
+			return 0
+
+		def command(h, _cls, buf, _size, _need):
+			"""Fill BUF like NtQueryInformationProcess for the handle H (= the process id)."""
+			text = next(p[5] for p in procs if p[0] == h.value).encode("utf-16-le")
+			ctypes.memmove(buf, len(text).to_bytes(2 * ptr, "little") + text, 2 * ptr + len(text))
+			return 0
+
+		nt = types.SimpleNamespace(NtQuerySystemInformation=table, NtQueryInformationProcess=command)
+		k = types.SimpleNamespace(OpenProcess=mock.Mock(side_effect=lambda _a, _i, pid: next(pid if p[5] is not None else None for p in procs if p[0] == pid)),
+		                          CloseHandle=mock.Mock())
+		with mock.patch.object(ctypes, "WinDLL", side_effect=lambda name, **kw: {"ntdll": nt, "kernel32": k}[name], create=True):
+			rows = PC._rows_win_api()
+		self.assertEqual(k.CloseHandle.call_count, sum(1 for c in k.OpenProcess.call_args_list if next(p for p in procs if p[0] == c[0][2])[5] is not None))
+		return rows
+
+	def test_windows_api_table(self):
+		"""Ids, start time, command line or program name; ended processes are left out; a larger buffer is tried; an error gives None."""
+		start = int(time.time()) - 50
+		procs = [(0, 0, 0, 8, "", None), (4, 0, start, 100, "System", None), (70, 4, start, 1, "x.exe", '"C:\\x y\\x.exe" -a \u00fc'),
+		         (80, 70, start, 2, "empty.exe", ""), (90, 70, start, 0, "ended.exe", None)]
+		rows = self._api(procs, (0xC0000004 - (1 << 32), 0))
+		self.assertEqual([(r["pid"], r["ppid"], r["cmd"]) for r in rows],
+		                 [(0, 0, "System Idle Process"), (4, 0, "System"), (70, 4, '"C:\\x y\\x.exe" -a \u00fc'), (80, 70, "empty.exe")])
+		self.assertEqual([r["start"] for r in rows], ["0"] + [str(start)] * 3)
+		self.assertEqual(rows[0]["age"], 0)
+		self.assertIn(rows[1]["age"], range(49, 60))
+		self.assertIsNone(self._api(procs, (0xC0000022 - (1 << 32),)))
+
+	def test_windows_table_cache(self):
+		"""A second call within a second uses the cache; an unreadable table gives no rows and is read again."""
+		with mock.patch.object(PC, "_WIN_CACHE", [0.0, []]), mock.patch.object(PC, "_rows_win_api", side_effect=[None, [{"pid": 7}]]) as api:
+			self.assertEqual([PC._rows_win(), PC._rows_win(), PC._rows_win()], [[], [{"pid": 7}], [{"pid": 7}]])
+			self.assertEqual(api.call_count, 2)
 
 	def test_windows_parent_and_command_line(self):
 		"""parent_gone and command_line_of read the Windows table."""
@@ -623,19 +672,6 @@ class RealProcesses(unittest.TestCase):
 				child.kill()
 				child.wait()
 				child.stdout.close()
-
-	def test_append_locked_roundtrip(self):
-		"""append_locked / close_locked append a line under the lock and release it."""
-		with tempfile.TemporaryDirectory() as d:
-			p = os.path.join(d, "a.jsonl")
-			f, g = PC.append_locked(p)
-			f.write(json.dumps({"x": 1}) + "\n")
-			PC.close_locked(f, g)
-			f, g = PC.append_locked(p)
-			f.write("{}\n")
-			PC.close_locked(f, g)
-			with open(p) as fh:
-				self.assertEqual(len(fh.read().splitlines()), 2)
 
 	def test_spawn_detached_and_stop(self):
 		"""spawn_detached returns the pid of a live child whose parent is init; terminate stops it."""

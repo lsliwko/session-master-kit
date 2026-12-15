@@ -9,6 +9,11 @@ Usage: python3 -I session-master-kit/quotes-check.py --before DIR [--search GLOB
 Exit 0 = nothing missing, 1 = something missing (printed)."""
 import glob, os, re, sys
 
+try:
+	sys.stdout.reconfigure(encoding="utf-8", errors="replace")	# cp1252 consoles
+except Exception:
+	pass
+
 DEFAULT_GLOBS = ["AGENTS.md", "CLAUDE.md", "docs/**/*.md", ".claude/skills/**/*.md", "tools/**/*.md", "tools/**/*.py", "session-master-kit/**/*.md"]
 
 

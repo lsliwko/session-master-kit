@@ -92,12 +92,16 @@ class HandoverAge(unittest.TestCase):
 		self.assertTrue(M.HANDOVER_CAPPED)
 
 
+# no git in the search path
+NO_GIT_PATH = "/nonexistent"
+
+
 class UpdateFromArchive(unittest.TestCase):
 	"""kit_cli.py update downloads a zip (file:// URL in the test) and installs from it."""
 
 	def run_update(self, url, *extra):
 		"""Run `kit_cli.py update --dir <target>` with the update URL; return (exit code, output)."""
-		env = dict(os.environ, SESSION_MASTER_UPDATE_URL=url, PATH="/nonexistent")
+		env = dict(os.environ, SESSION_MASTER_UPDATE_URL=url, PATH=NO_GIT_PATH)
 		p = subprocess.run([sys.executable, "-I", str(CLI), "update", "--dir", self.target] + list(extra), env=env, capture_output=True, text=True, timeout=120)
 		return p.returncode, p.stdout + p.stderr
 
@@ -116,9 +120,23 @@ class UpdateFromArchive(unittest.TestCase):
 
 	def test_installs_from_zip(self):
 		"""The archive is downloaded, unpacked, and its master.py installs the files into the target."""
-		rc, out = self.run_update("file://" + self.zip)
+		rc, out = self.run_update(Path(self.zip).as_uri())
 		self.assertEqual(rc, 0, out)
 		self.assertTrue(os.path.isfile(os.path.join(self.target, "session-master-kit", "zz-marker.txt")), out)
+
+	def test_rollback_is_passed_on_without_download(self):
+		"""`update --rollback` puts the previous version back and never opens the download URL; --no-self-test reaches the installer."""
+		rc, out = self.run_update(Path(self.zip).as_uri(), "--no-self-test")
+		self.assertEqual(rc, 0, out)
+		marker = os.path.join(self.target, "session-master-kit", "zz-marker.txt")
+		with open(marker, "w") as f:
+			f.write("older\n")
+		rc, out = self.run_update(Path(self.zip).as_uri(), "--no-self-test")
+		self.assertEqual(rc, 0, out)
+		rc, out = self.run_update("file:///missing.zip", "--rollback")
+		self.assertEqual(rc, 0, out)
+		with open(marker) as f:
+			self.assertEqual(f.read(), "older\n")
 
 	def test_unreachable_url_installs_nothing(self):
 		"""A download that fails gives a clear message, exit 1 and no installed kit."""

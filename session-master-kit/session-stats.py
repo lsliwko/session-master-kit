@@ -21,18 +21,27 @@ tokens of the first 20 requests ("start_requests": [input, cache_read, cache_cre
 `context-tune`).
 "cost weight" = result tokens x requests that followed it (each later request re-reads it from cache): the real price of a big output.
 """
-import importlib.util, json, os, re, sys, time
+import json, os, re, sys, time
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
-_prev_bc = sys.dont_write_bytecode
-sys.dont_write_bytecode = True
-_pspec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(KIT_DIR, "providers", "__init__.py"))
-P = importlib.util.module_from_spec(_pspec)
-_pspec.loader.exec_module(P)
-sys.dont_write_bytecode = _prev_bc
+def _kit_loader():
+	"""Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+	mod = sys.modules.get("smk_kit_loader")
+	if mod is None:
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")
+		mod = type(sys)("smk_kit_loader")
+		mod.__file__ = path
+		with open(path, encoding="utf-8") as f:
+			exec(compile(f.read(), path, "exec"), mod.__dict__)
+		sys.modules["smk_kit_loader"] = mod
+	return mod
+
+
+_KL = _kit_loader()
+P = _KL.load("session_master_providers", os.path.join(KIT_DIR, "providers", "__init__.py"))
 
 
 def find_project():
@@ -334,40 +343,38 @@ def fmt(row):
 	return "\n".join(lines)
 
 
+def _archived_files():
+	"""The transcript files whose rows `archive-state` moved into archive/session-stats-*.jsonl (they are not recorded again)."""
+	out = set()
+	d = os.path.join(STATE, "archive")
+	for n in os.listdir(d) if os.path.isdir(d) else []:
+		if n.startswith("session-stats-") and n.endswith(".jsonl"):
+			out.update(r.get("file") for r in P.PC.state_files().read_rows(os.path.join(d, n)))
+	return out
+
+
 def upsert(rows):
-	"""Merge `rows` into the statistics ledger: rows with the same `file` replace the old ones, all other rows are kept."""
-	with P.file_lock(LEDGER):	# read-modify-write: parallel recorders must not drop each other's rows
-		old = []
-		if os.path.exists(LEDGER):
-			with open(LEDGER, encoding="utf-8", errors="replace") as f:
-				for l in f:
-					try:
-						old.append(json.loads(l))
-					except ValueError:
-						pass
+	"""Merge `rows` into the statistics ledger: rows with the same `file` replace the old ones, all other rows and damaged lines are kept."""
+	sf = P.PC.state_files()
+	with sf.locked(LEDGER):	# read-modify-write: parallel recorders must not drop each other's rows
+		lines = sf.read_jsonl(LEDGER, sf.is_object)
+		old = [o for _, o, _ in lines if o is not None]
 		keys = {r["file"] for r in rows}
-		old = [o for o in old if o.get("file") not in keys] + rows
-		P.write_atomic(LEDGER, "".join(json.dumps(o) + "\n" for o in old))	# 10.8.1: unique tmp (parallel runs shared "<ledger>.tmp") + replace_retry
+		done = _archived_files()
+		old = [o for o in old if o.get("file") not in keys] + [r for r in rows if r["file"] not in done]
+		sf.rewrite_jsonl(LEDGER, old + [raw for _, o, raw in lines if o is None])
 
 
 def _read_rows():
 	"""All rows of the statistics ledger (empty when it does not exist); unparsable lines are skipped."""
-	rows = []
-	if os.path.exists(LEDGER):
-		with open(LEDGER, encoding="utf-8", errors="replace") as f:
-			for l in f:
-				try:
-					rows.append(json.loads(l))
-				except ValueError:
-					pass
-	return rows
+	return [r for r in P.PC.state_files().read_rows(LEDGER) if r.get("kind") != "archive_rollup"]	# rollups of archived rows carry no per-tool data
 
 
 def summary(days):
 	"""Print where the tokens go over the ledger (optionally only the last DAYS days): tools, biggest results, heaviest agents."""
 	rows = _read_rows()
 	if days:
-		cut = time.strftime("%Y-%m-%dT%H:%M", time.localtime(time.time() - days * 86400))
+		cut = time.strftime("%Y-%m-%dT%H:%M", time.gmtime(time.time() - days * 86400))
 		rows = [r for r in rows if r.get("start", "") >= cut]
 	if not rows:
 		print("ledger empty:", LEDGER); return
@@ -460,8 +467,9 @@ def brief(provider=None):
 		print(f"stats: session {sid[:8]} req={r['requests']} in={k(r['total_in'])} out={k(r['output'])} base_ctx={k(r['base_context'])} peak_ctx={k(r['peak_context'])}{extra}")
 	if ags:
 		big = max(ags, key=lambda r: r["peak_context"])
+		over = sum(1 for r in ags if r["peak_context"] > P.AGENT_CAP)
 		print(f"stats: {len(ags)} agent(s) in={k(sum(r['total_in'] for r in ags))}; largest peak {k(big['peak_context'])} ({big['kind'][:40]})"
-		      + ("; OVER 150k: " + str(sum(1 for r in ags if r['peak_context'] > 150000)) if any(r['peak_context'] > 150000 for r in ags) else ""))
+		      + ("; OVER %s: %d" % (k(P.AGENT_CAP), over) if over else ""))
 	tw = Counter()
 	for r in rows:
 		for n, v in r["tools"].items():
@@ -475,11 +483,12 @@ def agent_tokens(key):
 	rows = _read_rows()
 	key = key.lower()
 	best = None
+	task_key = re.compile(r"(?<![a-z0-9])%s(?!\d)" % re.escape(key)) if re.fullmatch(r"t\d+", key) else None	# "t1" must not match "t14"
 	for r in rows:
 		if r["kind"] == "session":
 			continue
 		base = os.path.basename(r["file"]).lower()
-		if key in base or key in r["kind"].lower():
+		if (task_key.search(base) or task_key.search(r["kind"].lower())) if task_key else (key in base or key in r["kind"].lower()):
 			if not best or r.get("start", "") > best.get("start", ""):
 				best = r
 	if best:

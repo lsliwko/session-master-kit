@@ -20,7 +20,7 @@ PLUGIN_RESERVED = ("dirs", "files", "enabled", "disabled")	# keys of the "plugin
 BUILTIN_COMMANDS = frozenset((
 	"claim", "status", "who", "am-i", "hook", "post", "inbox", "ack", "proc-add", "agent-add", "agent-done", "tokens", "procs",
 	"proc-wait", "after-demo", "after-demo-watch", "after-demo-list", "after-demo-clear", "demo-open", "q-add", "q-list", "q-asked",
-	"q-answer", "q-history", "t-history", "q-reopen", "t-reopen", "ledger-stats", "ledger-import", "t-add", "t-list", "t-status",
+	"q-answer", "q-history", "t-history", "t-trace", "q-reopen", "t-reopen", "ledger-stats", "ledger-import", "t-add", "t-list", "t-status",
 	"t-done", "brief", "brief-check", "keep-list", "close-status", "q-note", "code-agents", "status-all", "archive", "start-load",
 	"handover-age", "agent-hook", "stop-hook", "version", "stats", "platform-check", "caffeine", "plugins", "plugin-api", "help", "install", "migrate",
 	"prompt-hook", "post-hook", "session-hook", "event-hook",
@@ -33,8 +33,8 @@ BUILTIN_COMMANDS = frozenset((
 	# 10.9.0
 	"t-pause", "t-resume", "context-tune",
 	# 10.10.0
-	"t-prerelease", "t-release", "t-project", "q-project", "push-record", "push-check", "compact-ready", "copy", "copies", "merge-copies",
-	"helper"))
+	"t-prerelease", "t-postrelease", "t-block", "t-release", "t-project", "q-project", "push-record", "push-check", "t-provider-check", "compact-ready", "copy", "copies", "copy-refresh", "merge-copies", "sweep-work", "maintenance",
+	"heavy", "machine", "helper", "rules"))
 _PLUGIN_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _PLUGIN_EVENT_CUSTOM = re.compile(r"^plugin\.[A-Za-z][A-Za-z0-9_]*\.[a-z][a-z0-9_]*$")	# 10.1.0: api.emit / api.on custom events
 _EMIT_DEPTH = [0]
@@ -412,8 +412,9 @@ class PluginAPI:
 			rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "tool": "plugin:" + self.name, "cwd": os.path.abspath(cwd or PROJECT),
 			       "command": cmd[:2000], "rc": res["rc"], "ok": res["ok"], "timed_out": res["timed_out"],
 			       "seconds": round(time.time() - t0, 3), "error": res["error"]}
-			with open(path, "a", encoding="utf-8") as f:
-				f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+			sf = PC.state_files()
+			with sf.locked(path, sf.HOOK_WAIT):	# parallel writers lose no line (Windows appends are not atomic)
+				sf.append_jsonl(path, [rec], ensure_ascii=False)
 		except Exception:
 			pass
 
@@ -445,7 +446,7 @@ def _load_plugin(rec):
 	old_bc = sys.dont_write_bytecode
 	sys.dont_write_bytecode = True	# no __pycache__ in the project's plugin folder
 	try:
-		spec = importlib.util.spec_from_file_location(modname, rec["path"])
+		spec = _KL.spec(modname, rec["path"])
 		mod = importlib.util.module_from_spec(spec)
 		sys.modules[modname] = mod
 		spec.loader.exec_module(mod)
@@ -539,12 +540,14 @@ def _plugin_error_log(rec, what, ex):
 		os.makedirs(STATE, exist_ok=True)
 		line = json.dumps({"ts": time.time(), "plugin": rec["name"], "hook": what, "type": type(ex).__name__,
 		                   "message": _oneline(ex)[:300]})
-		with open(path, "a", encoding="utf-8") as f:
-			f.write(line + "\n")
-		with open(path, encoding="utf-8") as f:
-			lines = f.read().splitlines()
-		if len(lines) > 400:
-			P.write_atomic(path, "\n".join(lines[-200:]) + "\n", fsync=False)
+		sf = PC.state_files()
+		with sf.locked(path, sf.HOOK_WAIT):	# parallel writers lose no line (Windows appends are not atomic)
+			with open(path, "a", encoding="utf-8") as f:
+				f.write(line + "\n")
+			with open(path, encoding="utf-8") as f:
+				lines = f.read().splitlines()
+			if len(lines) > 400:
+				P.write_atomic(path, "\n".join(lines[-200:]) + "\n", fsync=False)
 	except Exception:
 		pass
 
@@ -701,19 +704,20 @@ def plugin_hook_event(event, data):
 	plugin_event(event, **{k: v for k, v in data.items() if isinstance(k, str) and k not in ("event", "time")})
 
 
-def _command_lines():
-	"""Command lines of all running processes (/proc on Linux, `ps` on macOS), or [] on Windows or where the table is unavailable."""
-	if not PC.cwd_known():	# no process command-line scan on Windows (the PowerShell table read is too slow here)
+def _command_rows():
+	"""Rows of all running processes (/proc on Linux, `ps` on macOS), or [] on Windows or where the table is unavailable."""
+	if not PC.cwd_known():	# no process command-line scan on Windows
 		return []
 	try:
-		return [r["cmd"] for r in proc_rows()]
+		return proc_rows()
 	except Exception:
 		return []
 
 
 def agent_live_signs(e, window):
 	"""Reasons an agent registered as E is still working although its status file is quiet: a registered live process of its owner or
-	naming the agent, a process whose command line names its job folder (`tools/<job>/`, `agents/<job>`) or the status file, or a file
+	naming the agent, a process whose command line names its job folder (`tools/<job>/`, `agents/<job>`) or the status file
+	(not the process of another project with a job of the same name), or a file
 	under tools/<job>/ (or named in its status file) changed within WINDOW seconds. Empty list = no sign of life."""
 	name = e.get("agent") or ""
 	stem = os.path.splitext(os.path.basename(e.get("status") or ""))[0]
@@ -727,8 +731,13 @@ def agent_live_signs(e, window):
 			signs.append("registered process pid %s" % p.get("pid"))
 	needles = ["tools/%s/" % j for j in jobs] + ["agents/%s" % j for j in jobs] + ([e["status"]] if e.get("status") else [])
 	if needles:
-		for line in _command_lines():
+		folders = None
+		for row in _command_rows():
+			line = row["cmd"]
 			if any(n in line for n in needles) and not any(w in line for w in ("master.py", "ps -axo")):
+				folders = folders or own_folders([os.path.expanduser(e[k]) for k in ("work_dir", "workdir", "cache") if isinstance(e.get(k), str) and e[k]])
+				if PC.row_in_folders(row, folders) is False:
+					continue
 				signs.append("running command: %s" % line.strip()[:80])
 				break
 	now = time.time()
@@ -804,11 +813,17 @@ def watchdog_lines(minutes=None, mark=True):
 			seen.update(fresh)
 			return dict(sorted(seen.items(), key=lambda kv: kv[1])[-200:])
 		return None
+	sf = PC.state_files()
 	try:
-		locked_json_update(path, update)
+		if mark:
+			locked_json_update(path, update, wait=sf.HOOK_WAIT)
+		else:
+			update(sf.read_json(path, {}, dict))
+	except sf.LockTimeout:
+		pass	# nothing was recorded: the next call announces it
 	except Exception:
 		if not lines:	# state dir unwritable: still report
-			update({})
+			update(sf.read_json(path, {}, dict))
 	return lines
 
 
@@ -837,12 +852,32 @@ def _context_hook(kind, hook_event, first_arg, data, protocol=None, extra=None):
 	P.emit_context_injection(protocol, hook_event, "\n".join(texts) if texts else None)
 
 
+def hook_beat_path(sid):
+	"""Path of the heartbeat file (its mtime counts) the prompt and post hooks of host session SID leave in the state folder."""
+	return os.path.join(STATE, "hook-beats", re.sub(r"[^\w-]", "_", str(sid or "default"))[:80])
+
+
+def _hook_beat(sid):
+	"""Refresh the heartbeat of host session SID, at most once per minute (else only one stat call); never raises."""
+	path = hook_beat_path(sid)
+	try:
+		if not 0 <= time.time() - os.stat(path).st_mtime < 60:
+			os.utime(path)
+	except OSError:
+		try:
+			os.makedirs(os.path.dirname(path), exist_ok=True)
+			open(path, "a").close()
+		except OSError:
+			pass
+
+
 def prompt_hook():
 	"""10.1.0 / 10.4.0: UserPromptSubmit / PreInvocation hook. Runs plugin on_prompt callbacks and emits native context."""
 	raw = _read_hook_json()
 	if raw is None:
 		return 0
 	proto, data = P.normalize_hook_payload(raw)
+	_hook_beat(data.get("session_id"))
 	if P.repeat_invocation(proto, raw):	# a repeated per-turn call within one turn
 		P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", None)
 		return 0
@@ -1032,7 +1067,7 @@ def _maybe_auto_reindex(tool, tool_input):
 		due.append(True)
 		return st
 	try:
-		locked_json_update(stamp_path, stamp)
+		locked_json_update(stamp_path, stamp, wait=PC.state_files().HOOK_WAIT)
 	except Exception:
 		return
 	if not due:
@@ -1051,6 +1086,7 @@ def post_hook():
 	if raw is None:
 		return 0
 	proto, data = P.normalize_hook_payload(raw)
+	_hook_beat(data.get("session_id"))
 	tool = data.get("tool_name", "")
 	ti = data.get("tool_input", {})
 	recs = [r for r in _loaded_plugins() if r["post"]]

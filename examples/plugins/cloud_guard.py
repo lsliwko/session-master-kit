@@ -16,6 +16,7 @@ version = "1.0.0"
 
 _DEFAULT_TOOLS = ("aws", "gcloud", "az", "terraform", "tofu", "pulumi")
 _DEFAULT_MARKER = "SMK_CLOUD_APPROVED=1"
+_KUBECTL_CHANGE = r"kubectl\s+(?:delete|apply|create|replace|patch|scale|drain|rollout)\s+"	# default extra pattern: changes, not `kubectl get`
 
 
 def _build_regex(tools, extra_patterns):
@@ -32,9 +33,9 @@ def _build_regex(tools, extra_patterns):
 		return None
 	# 10.8.1: also wrapper prefixes (command/exec/time/nice/nohup/xargs/env flags, a leading backslash) and $(...)
 	return re.compile(
-		r"(?:^|&&|\|\||[;|\n(`]|\$\()\s*[\"']?\s*"
+		r"(?:^|&&|\|\||[;|&\n(`{!]|\$\(|\b(?:then|do|else)\b)\s*[\"']?\s*"
 		r"(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+|sudo\s+(?:-\S+\s+)*|env\s+(?:-\S+\s+)*|bash\s+|sh\s+|zsh\s+|command\s+|exec\s+|time\s+|"
-		r"nice\s+(?:-n\s*-?\d+\s+|-\d+\s+)?|nohup\s+|xargs\s+(?:-\S+\s+)*|\\)*)"
+		r"nice\s+(?:-n\s*-?\d+\s+|-\d+\s+)?|timeout\s+(?:-\S+\s+)*\d\S*\s+|nohup\s+|xargs\s+(?:-\S+\s+)*|\\)*)"
 		r"(?:" + "|".join(parts) + r")"
 	)
 
@@ -62,7 +63,7 @@ def register(api):
 		cfg = {}
 	marker = str(cfg.get("approval_marker") or _DEFAULT_MARKER)
 	tools = cfg.get("tools") if isinstance(cfg.get("tools"), list) else list(_DEFAULT_TOOLS)
-	extra = cfg.get("extra_patterns") if isinstance(cfg.get("extra_patterns"), list) else []
+	extra = cfg.get("extra_patterns") if isinstance(cfg.get("extra_patterns"), list) else [_KUBECTL_CHANGE]
 	cmd_re = _build_regex(tools, extra)
 
 	def check_hook(tool, tool_input, _data):

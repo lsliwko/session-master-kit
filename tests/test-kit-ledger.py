@@ -158,6 +158,19 @@ rc, out, err = run(PI, EI, "q-add", "--title", "New", "After import")
 ok(rc == 0 and "added Q4" in out, "numbering continues after the import")
 ok([e.get("project") for e in imp if e["kind"] == "t" and e["event"] == "add"] == ["proj", "proj"],
    "ledger import preserves target projects")
+# ---- import of markdown files with CRLF line ends
+PW, EW, QW, TW, LW = project("crlf")
+for src, dst in ((QL, QW), (TL, TW)):
+	with open(src, "rb") as f, open(dst, "wb") as g:
+		g.write(f.read().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+rc, out, err = run(PW, EW, "ledger-import")
+crlf = [json.loads(l) for l in open(LW, encoding="utf-8") if l.strip()] if os.path.exists(LW) else []
+ok(rc == 0 and [(e["kind"], e["id"], e["event"]) for e in crlf] == [(e["kind"], e["id"], e["event"]) for e in imp], "ledger-import reads markdown with CRLF line ends")
+ok(open(QW, newline="").read() == before_q and open(TW, newline="").read() == before_t, "views after a CRLF import hold every entry once")
+code = ("import importlib.util,sys\nsp=importlib.util.spec_from_file_location('m',sys.argv[1]);m=importlib.util.module_from_spec(sp);sp.loader.exec_module(m)\n"
+        "e=m._submod('ledger')._epoch\nprint(e('2026-12-14T12:00:00+02:00'),e('2026-12-14T05:00:00-05:00'),e('2026-12-14T10:00:00+00:00'))")
+r = subprocess.run([sys.executable, "-I", "-B", "-c", code, os.path.join(PW, "session-master-kit", "master.py")], env=EW, cwd=PW, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+ok(r.stdout.decode("utf-8", "replace").split() == ["1797242400.0"] * 3, "ledger times with a UTC offset give the same second")
 rc, out, err = run(PI, dict(EI, MASTER_TASK_PROJECT="Kit Tools"), "t-add", "--title", "Task", "details")
 ok(rc == 0 and "- Project: Kit Tools" in open(TI).read(), "task target may differ from the checkout")
 run(PI, EI, "t-set", "3", "--project", "Other", "--category", "code")

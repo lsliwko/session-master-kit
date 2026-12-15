@@ -1,33 +1,31 @@
 #!/usr/bin/env python3
 """Append-only Q<n>/T<n> JSONL ledger, markdown views, and task/question commands (lazy-loaded by master.py)."""
+import calendar
 import datetime
 import json
 import os
 import re
 import shutil
-import subprocess
 import sys
+import threading
 import time
 
 
-def _load_platform_compat():
-	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
-	mod = sys.modules.get("smk_platform_compat")
+def _kit_loader():
+	"""Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+	mod = sys.modules.get("smk_kit_loader")
 	if mod is None:
-		import importlib.util as _ilu
-		prev = sys.dont_write_bytecode
-		sys.dont_write_bytecode = True
-		try:
-			spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
-			mod = _ilu.module_from_spec(spec)
-			sys.modules["smk_platform_compat"] = mod
-			spec.loader.exec_module(mod)
-		finally:
-			sys.dont_write_bytecode = prev
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")
+		mod = type(sys)("smk_kit_loader")
+		mod.__file__ = path
+		with open(path, encoding="utf-8") as f:
+			exec(compile(f.read(), path, "exec"), mod.__dict__)
+		sys.modules["smk_kit_loader"] = mod
 	return mod
 
 
-PC = _load_platform_compat()
+_KL = _kit_loader()
+PC = _KL.load("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"), shared=True)
 
 open = PC.text_open  # text files are UTF-8 on every OS (plain open() off Windows)
 
@@ -64,29 +62,34 @@ def ledger_mode():
 	return os.path.exists(ledger_path()) or not (os.path.exists(q_path()) or os.path.exists(t_path()))
 
 
+def read_jsonl(path, valid=None):
+	"""Tolerant JSONL reader: return [(lineno, row, raw)] for the non-empty lines of PATH; each line is decoded and parsed on its own,
+	so bad bytes or bad JSON make only that line `row` None (`raw` = the stripped bytes of the line). `valid(row)` false = row None.
+	A missing file gives []."""
+	return PC.state_files().read_jsonl(path, valid)
+
+
+def _is_event(ev):
+	"""True for a ledger event object (has kind, id and event)."""
+	return isinstance(ev, dict) and "kind" in ev and "id" in ev and "event" in ev
+
+
 def ledger_events(warn=True):
 	"""Return the valid events of the ledger file in order; lines that are not JSON events are skipped (reported once when `warn`)."""
 	out = []
-	try:
-		f = _open_read(ledger_path(), encoding="utf-8")
-	except FileNotFoundError:
-		return out
-	with f:
-		for i, line in enumerate(f, 1):
-			line = line.strip()
-			if not line:
-				continue
-			try:
-				ev = json.loads(line)
-				if not (isinstance(ev, dict) and "kind" in ev and "id" in ev and "event" in ev):
-					raise ValueError("missing fields")
-			except Exception:
-				if warn and i not in _LEDGER_WARNED:
-					_LEDGER_WARNED.add(i)
-					print(f"WARNING: ledger line {i} is not a valid event (skipped): {line[:60]}", file=sys.stderr)
-				continue
-			out.append(ev)
+	for i, ev, raw in read_jsonl(ledger_path(), _is_event):
+		if ev is None:
+			if warn and i not in _LEDGER_WARNED:
+				_LEDGER_WARNED.add(i)
+				print(f"WARNING: ledger line {i} is not a valid event (skipped): {raw[:60].decode('utf-8', 'replace')}", file=sys.stderr)
+			continue
+		out.append(ev)
 	return out
+
+
+def ledger_damaged_lines():
+	"""Return the raw bytes of the ledger lines that are not valid events, so a rewrite of the file can carry them over."""
+	return [raw for _, ev, raw in read_jsonl(ledger_path(), _is_event) if ev is None]
 
 
 BATCH_SECONDS = 20	# 10.2.0: adds of one session within this many seconds share a batch id
@@ -104,6 +107,7 @@ def ts_now():
 
 
 _LEDGER_LOCK_HELD = [0]
+_LEDGER_THREAD_LOCK = threading.RLock()	# threads of one process take the ledger lock one at a time
 
 
 def _atomic_write_bytes(path, data):
@@ -123,18 +127,17 @@ def _ledger_flock_path():
 
 
 def _with_ledger_lock(fn):
-	"""Acquire co-located ledger flock (re-entrant within the same process) and run fn()."""
-	if _LEDGER_LOCK_HELD[0] > 0:
-		return fn()
-	lfp = _ledger_flock_path()
-	os.makedirs(os.path.dirname(lfp) or ".", exist_ok=True)
-	with open(lfp, "a+") as lf:
-		M.lock_ex(lf)
-		_LEDGER_LOCK_HELD[0] += 1
-		try:
+	"""Acquire co-located ledger flock (re-entrant within the same process) and run fn(); a lock that stays busy raises state_files.LockTimeout."""
+	with _LEDGER_THREAD_LOCK:
+		if _LEDGER_LOCK_HELD[0] > 0:
 			return fn()
-		finally:
-			_LEDGER_LOCK_HELD[0] -= 1
+		wait = getattr(M, "LOCK_WAIT", None)	# set in a hook
+		with PC.state_files().locked(_ledger_flock_path(), PC.state_files().COMMAND_WAIT if wait is None else wait, suffix=""):
+			_LEDGER_LOCK_HELD[0] += 1
+			try:
+				return fn()
+			finally:
+				_LEDGER_LOCK_HELD[0] -= 1
 
 
 def kit_checkout_guard(path):
@@ -175,7 +178,7 @@ def ledger_append(evs, new_kind=None):
 		nid = None
 		if new_kind:
 			wm_ids = [int(e.get("max_id") or 0) for e in old if e.get("event") == "watermark" and e.get("kind") == new_kind]
-			ev_ids = [int(e["id"]) for e in old if e.get("kind") == new_kind and e.get("id") is not None]
+			ev_ids = [int(e["id"]) for e in old if e.get("kind") == new_kind and str(e.get("id")).isdigit()]
 			nid = max(ev_ids + wm_ids + [0]) + 1
 		for ev in evs:	# 10.2.0: batch id of new items: the batch of this session's previous add when it is <= 20 s old, else a new one
 			if ev.get("event") == "add" and not ev.get("imported") and not ev.get("batch"):
@@ -212,7 +215,7 @@ def _q_block(n, title, asked, board, where, question, default, project=None, tas
 	dline = ("- Default (OK =): %s\n" % default) if default else ""
 	pline = ("- Project: %s\n" % project) if project else ""
 	pline += ("- Tasks: %s\n" % tasks_text(tasks)) if tasks else ""
-	return f"### Q{n} | {title}\n{pline}- Asked: {asked} (last: {asked})\n- Board: {board}\n- Where: {where}\n- Question: {question}\n{dline}- Status: open\n"
+	return f"### Q{n} | {title}\n{pline}- Asked: {asked} (last: {asked})\n- Board: {board}\n- Where: {where}\n- Question: {_task_text(question)}\n{dline}- Status: open\n"
 
 
 def task_ids(value):
@@ -244,6 +247,9 @@ def _with_tasks(block, tasks):
 	return re.sub(r"(?m)^### [TQ]\d+ .*?$", lambda m: m.group(0) + "\n" + line, block, count=1)
 
 
+PROJECT_UNDECIDED = "(master decides)"	# label of a task added without a project: the master sets the real one
+
+
 def task_project(value=None):
 	"""Target label only. Never use a task project as a checkout path."""
 	if value is None:
@@ -261,6 +267,19 @@ def _with_project(block, project):
 		return re.sub(r"(?m)^- Project: .*$", lambda m: line, block, count=1)
 	# Keep Status, Tokens, Ledger and Result contiguous for existing readers.
 	return re.sub(r"(?m)^### [TQ]\d+ .*?$", lambda m: m.group(0) + "\n" + line, block, count=1)
+
+
+def _load_model_quality(path):
+	"""Load model_quality.py from PATH without writing bytecode into the kit folder."""
+	import importlib.util
+	prev, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+	try:
+		spec = _KL.spec("smk_model_quality", path)
+		mq = importlib.util.module_from_spec(spec)
+		spec.loader.exec_module(mq)
+		return mq
+	finally:
+		sys.dont_write_bytecode = prev
 
 
 def _task_text(text):
@@ -284,7 +303,7 @@ def editable_task_ids():
 			status = q_field(ev.get("raw") or "", "Status")
 			if not status or status.lower().startswith(("open", "idle")):
 				ids.add(n)
-		elif event in ("done", "reopen", "tokens", "spend", "check", "size") or (
+		elif event in ("done", "prerelease", "reopen", "tokens", "spend", "check", "size") or (
 			event == "status" and not str(ev.get("text")).lower().startswith(("open", "idle"))):
 			ids.discard(n)
 	# Progress-only starts do not emit a ledger status. Check the full history, not the UI's recent slice.
@@ -316,9 +335,11 @@ def progress_states():
 		return {}
 
 
-def ledger_replay(kind, events):
-	"""(open blocks by id, closed blocks in closing order) of one kind, the same markdown entries the commands used to write."""
+def ledger_replay(kind, events, waits=None):
+	"""(open blocks by id, closed blocks in closing order) of one kind, the same markdown entries the commands used to write.
+	WAITS (a dict) receives {task number: (numbers it waits for, note, date)} of the open tasks with a t-block wait, free or not."""
 	blocks, base, state, closed, rawc = {}, {}, {}, [], set()
+	waits = {} if waits is None else waits
 	for ev in events:
 		if ev.get("event") == "watermark" or ev.get("kind") != kind:
 			continue
@@ -346,14 +367,23 @@ def ledger_replay(kind, events):
 			if kind == "q" and e == "asked":
 				blocks[n] = re.sub(r"(?m)^- Asked: (\S+) \(last: \S+\)$", lambda m: f"- Asked: {m.group(1)} (last: {d})", b)
 			elif kind == "t" and e == "status":
+				waits.pop(n, None)
 				blocks[n] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: {ev.get('text', '')} ({d})", b)
-			elif kind == "t" and e in ("pause", "resume", "prerelease"):
+			elif kind == "t" and e == "block":
+				waits[n] = ([str(x) for x in ev.get("on") or []], str(ev.get("reason") or ""), d)
+				if not is_held(b):	# a paused task stays paused; the wait shows when it is resumed
+					blocks[n] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: open ({d})", b)
+			elif kind == "t" and e in ("pause", "resume", "prerelease", "postrelease"):
+				if e == "prerelease" or (e == "resume" and not is_held(b)):	# finished, or resumed by hand: the wait ends
+					waits.pop(n, None)
 				# A paused task stays open: its Status line reads PAUSED (+ reason); a pre-release task reads
 				# "DONE, PRE-RELEASE" (+ note); resume restores "open".
 				if e == "pause":
 					note = "PAUSED" + (": " + str(ev["reason"]) if ev.get("reason") else "")
 				elif e == "prerelease":
 					note = PRERELEASE_STATUS + (": " + str(ev["reason"]) if ev.get("reason") else "")
+				elif e == "postrelease":
+					note = POSTRELEASE_STATUS + (": " + str(ev["reason"]) if ev.get("reason") else "")
 				else:
 					note = "open"
 				blocks[n] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: {note} ({d})", b)
@@ -375,10 +405,11 @@ def ledger_replay(kind, events):
 			elif kind == "q" and e in ("answer", "superseded"):
 				text = ev.get("text", "") if e == "answer" else f"superseded by Q{ev.get('by')}"
 				base[n] = b
-				blocks[n] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: answered {d}", b).rstrip("\n") + f"\n- Answer: {text}\n"
+				blocks[n] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: answered {d}", b).rstrip("\n") + f"\n- Answer: {_task_text(text)}\n"
 				state[n] = "closed"
 				closed.append(n)
 			elif kind == "t" and e == "done":
+				waits.pop(n, None)
 				base[n] = b
 				blocks[n] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: done {d}", b).rstrip("\n") + f"\n- Result: {ev.get('text', '')}\n"
 				state[n] = "closed"
@@ -388,6 +419,12 @@ def ledger_replay(kind, events):
 			blocks[n] = _raw_open_form(kind, base[n]) if kind == "t" else base[n]
 			state[n] = "open"
 			closed.remove(n)
+	if waits:	# BLOCKED is derived: only while a number the task waits for is open
+		busy = _open_numbers(events, blocks, state)
+		for n, (on, note, d) in waits.items():
+			left = [x for x in on if busy(x)]
+			if left and not is_held(blocks[n]):
+				blocks[n] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: {WAIT_STATUS}{', '.join(left)}{': ' + note if note else ''} ({d})", blocks[n])
 	# 10.2.0: "- Tokens:" / "- Created:" / "- Ledger:" lines after the Status line, only for items with such data (others byte-identical)
 	if kind == "t":
 		spans, summ, facts = task_spans(events), task_token_summary(events), task_facts(events)
@@ -396,6 +433,8 @@ def ledger_replay(kind, events):
 			project = facts.get(n, {}).get("project")
 			if project:
 				blocks[n] = _with_project(blocks[n], project)
+			if facts.get(n, {}).get("only_provider"):
+				lines.append("- Only provider: " + facts[n]["only_provider"])
 			ft = task_facts_text(facts[n]) if n in facts else ""
 			blocks[n] = _insert_after_status(blocks[n], lines + (["- Ledger: " + ft] if ft else []))
 	else:
@@ -409,6 +448,22 @@ def ledger_replay(kind, events):
 	return [blocks[n] for n in sorted(blocks) if state[n] == "open"], [blocks[n] for n in closed]
 
 
+def _open_numbers(events, blocks, state):
+	"""Return the test "is this number (`Q416`, `T271`) still waited for": an open question, or an open task (BLOCKS and STATE of the
+	task replay) that is not DONE, PRE-RELEASE. A number without events counts as closed when it was archived (watermark), else as open."""
+	questions = {"Q%d" % q_num(b) for b in ledger_replay("q", events)[0]}
+	known = {"%s%s" % (str(ev.get("kind")).upper(), ev.get("id")) for ev in events if ev.get("event") == "add"}
+	marks = {str(ev.get("kind")).upper(): int(_num(ev.get("max_id"))) for ev in events if ev.get("event") == "watermark"}
+
+	def is_open(ref):
+		"""True while the number REF is open."""
+		n = int(ref[1:]) if ref[1:].isdigit() else 0
+		if ref not in known:
+			return n > marks.get(ref[:1], 0)
+		return ref in questions if ref[0] == "Q" else state.get(n) == "open" and not is_prerelease(blocks[n])
+	return is_open
+
+
 def _raw_open_form(kind, b):
 	"""The open form of a verbatim closed entry (for reopen): result line dropped, status open."""
 	if kind == "q":
@@ -419,11 +474,16 @@ def _raw_open_form(kind, b):
 	return re.sub(r"(?m)^- Status: .*$", lambda mm: "- Status: open (%s)" % (m.group(1) if m else time.strftime("%Y-%m-%d")), b)
 
 
+def _read_markdown(path):
+	"""Return the text of a questions/tasks markdown file with CRLF line ends (an editor or a checkout on Windows) turned into LF."""
+	with _open_read(path, newline="", encoding="utf-8") as f:
+		return f.read().replace("\r\n", "\n")
+
+
 def _view_head(path, default):
 	"""Return the part of a markdown view above its "## Open" heading (`default` when the view does not exist)."""
 	try:
-		with _open_read(path, newline="", encoding="utf-8") as f:
-			return f.read().partition("\n## Open\n")[0].rstrip("\n") + "\n"
+		return _read_markdown(path).partition("\n## Open\n")[0].rstrip("\n") + "\n"
 	except FileNotFoundError:
 		return default
 
@@ -440,7 +500,7 @@ def _sha_file(path):
 
 def _views_file():
 	"""Return the file that stores the hashes of the generated markdown views."""
-	return os.path.join(M.STATE_DIR, "ledger-views.json")
+	return ledger_path() + ".views.json"
 
 
 def view_check(kind):
@@ -471,6 +531,8 @@ def write_view(kind):
 		views[key] = _sha_file(path)
 		_atomic_write_bytes(_views_file(), (json.dumps(views, indent=1) + "\n").encode("utf-8"))
 	_with_ledger_lock(_do_write)
+	if kind == "q" and any(ev.get("event") == "block" for ev in ledger_events(False)):	# tasks wait for questions: their Status follows
+		write_view("t")
 
 
 def ledger_hint():
@@ -532,7 +594,7 @@ def ledger_import():
 			mine[0]["raw"] = e
 			if is_closed:
 				mine[0]["raw_closed"] = True
-	before = {p: open(p, newline="").read() for p in files}
+	before = {p: _read_markdown(p) for p in files}
 	if evs:
 		ledger_append(evs)
 	else:
@@ -543,7 +605,7 @@ def ledger_import():
 		p = q_path() if k == "q" else t_path()
 		if p in before:
 			write_view(k)
-			if open(p, newline="").read() != before[p]:
+			if _read_markdown(p) != before[p]:
 				print(f"WARNING: {rel_repo(p)} differs from the old file after the import "
 				      f"(the entries could not be rebuilt exactly); the old file is {os.path.basename(p)}.pre-ledger.bak", file=sys.stderr)
 	print(f"imported {len(evs)} event(s) into {rel_repo(ledger_path())}; backups: *.pre-ledger.bak")
@@ -681,8 +743,15 @@ def fmt_dur(sec):
 
 
 def _epoch(s):
-	"""'YYYY-MM-DDTHH:MM:SS', 'YYYY-MM-DD HH:MM:SS' or 'YYYY-MM-DD' (local time) -> epoch seconds, else None."""
+	"""'YYYY-MM-DDTHH:MM:SS', 'YYYY-MM-DD HH:MM:SS' or 'YYYY-MM-DD' -> epoch seconds, else None; local time unless a UTC offset (+HH:MM) follows."""
 	s = str(s or "").strip().replace("T", " ")
+	m = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)([+-])(\d\d):(\d\d)$", s)
+	if m:
+		try:
+			off = (int(m.group(3)) * 60 + int(m.group(4))) * 60
+			return float(calendar.timegm(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")) - (off if m.group(2) == "+" else -off))
+		except ValueError:
+			return None
 	for f in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
 		try:
 			return time.mktime(time.strptime(s[:len(time.strftime(f, time.localtime(0)))], f))
@@ -963,7 +1032,7 @@ Q_SOURCES = ("chat", "demo", "review", "agent-report")
 ANSWER_TYPES = ("default-ok", "option", "free-text", "superseded")
 KIND_ALIASES = {"paint": "art", "icon": "art", "portrait": "art", "sprite": "art", "terrain": "art", "picture": "art", "map": "board",
                 "voiceover": "voice", "audio": "voice", "interlude": "video", "trailer": "video", "review": "test", "check": "test",
-                "doc": "docs", "text": "story", "dialog": "ui", "gui": "ui", "build": "ops", "release": "ops", "deploy": "ops"}
+                "doc": "docs", "document": "docs", "text": "story", "dialog": "ui", "gui": "ui", "build": "ops", "release": "ops", "deploy": "ops"}
 
 
 def check_choice(value, allowed, flag):
@@ -976,18 +1045,20 @@ def check_choice(value, allowed, flag):
 
 def kind_category(kind):
 	"""Task category of a free agent kind (board-fix -> board): config `kind_categories` (exact kind), then the first category or alias
-	(KIND_ALIASES, config `kind_aliases`) found in the kind, else None."""
+	(KIND_ALIASES, config `kind_aliases`) that starts a word of the kind (up to 3 letters: is the whole word), else None."""
 	if not kind or kind == "?":
 		return None
 	k = str(kind).lower()
 	exact = M.CONFIG.get("kind_categories") or {}
 	if k in exact:
 		return exact[k]
+	# "ui" is not in "build", "test" not in "latest"; a name of up to 3 letters must be the whole word ("gui" is not in "guide")
+	starts = lambda w: re.search(r"(?<![^\W_])" + re.escape(str(w).lower()) + (r"s?(?![^\W_])" if len(str(w)) <= 3 else ""), k)
 	for c in T_CATEGORIES:
-		if c in k:
+		if starts(c):
 			return c
 	for a, c in sorted(dict(KIND_ALIASES, **(M.CONFIG.get("kind_aliases") or {})).items(), key=lambda kv: -len(kv[0])):
-		if a in k:
+		if starts(a):
 			return c
 	return None
 
@@ -1029,6 +1100,11 @@ def task_facts(events, now=None):
 			for k in keys:
 				if ev.get(k):
 					f[k] = ev[k]
+			if ev.get("only_provider"):	# a task bound to one provider; the value "none" clears the binding
+				if ev["only_provider"] == "none":
+					f.pop("only_provider", None)
+				else:
+					f["only_provider"] = ev["only_provider"]
 		elif e == "done":
 			for k in ("outcome", "superseded_by", "duplicate_of"):
 				f.pop(k, None)
@@ -1227,10 +1303,60 @@ def _project_arg(value):
 		sys.exit(2)
 
 
+def _only_provider_arg(value):
+	"""Return the provider id (lower case) of --only-provider, or "none" (clears the binding); exit 2 when it is no provider."""
+	v = str(value).strip().lower()
+	if v != "none" and v not in M.P.PROVIDERS:
+		sys.stderr.write(f"usage: unknown provider: {value} (known: {', '.join(M.P.PROVIDERS)}, or none to clear)\n")
+		sys.exit(2)
+	return v
+
+
+def _task_override_provider(n):
+	"""Provider of the preferred provider/model override of task N (task-overrides.json in the state folder), or ""."""
+	try:
+		with open(os.path.join(M.STATE, "task-overrides.json"), encoding="utf-8") as f:
+			return str((json.load(f).get(str(n)) or {}).get("provider") or "").strip().lower()
+	except (OSError, ValueError, AttributeError):
+		return ""
+
+
+def only_provider_conflict(only, override):
+	"""Return the refusal text when the strict provider ONLY and the preferred provider OVERRIDE of a task name different providers, else ""."""
+	if only and only != "none" and override and override != only:
+		return f"the task prefers provider {override} (provider/model override) but may only run on {only}: change or clear the override first"
+	return ""
+
+
+def task_only_providers(events=None):
+	"""{task number: provider} of the tasks bound to one provider (--only-provider)."""
+	facts = task_facts(events if events is not None else ledger_events(False))
+	return {n: f["only_provider"] for n, f in facts.items() if f.get("only_provider")}
+
+
+def task_block_reason(provider):
+	"""Return "" when PROVIDER can run work now, else why it cannot (unknown, not allowed, disabled, not installed, quota used up)."""
+	ok, why = M._submod("provider_quota").provider_usable(provider, M.STATE, M.CONFIG, master_provider=(M.read_lock() or {}).get("provider"))
+	return "" if ok else why
+
+
+def task_provider_check(n, provider, only=None):
+	"""Return (True, "") when PROVIDER may run task N (not bound, or bound to PROVIDER and PROVIDER usable), else (False, text)."""
+	if only is None:
+		only = task_only_providers().get(n) if ledger_mode() else None
+	if not only:
+		return True, ""
+	if provider != only:
+		return False, f"T{n} can only be run by provider {only} (not {provider or 'an unknown provider'})"
+	why = task_block_reason(only)
+	return (False, f"T{n} is BLOCKED: only provider {only} may run it and {why}") if why else (True, "")
+
+
 # command -> (kind, event, positional choices or None, {flag: parser}, required flags, usage tail)
 LEDGER_FIELD_CMDS = {
 	"t-set": ("t", "set", None, {"category": lambda v: check_choice(v, T_CATEGORIES, "--category"), "project": _project_arg,
-	          "title": str, "text": str}, (), "[--category C] [--project NAME] [--title TITLE] [--text TASK]"),
+	          "title": str, "text": str, "only-provider": _only_provider_arg}, (),
+	          "[--category C] [--project NAME] [--title TITLE] [--text TASK] [--only-provider PROVIDER|none]"),
 	"t-redo": ("t", "rework", None, {"reason": lambda v: check_choice(v, REWORK_REASONS, "--reason"), "note": str}, ("reason",),
 	           "--reason markup|taste|bug|misread|other [--note TEXT]"),
 	"t-spend": ("t", "spend", None, {"usd": _USD, "provider": str, "requests": _INT, "redos": _INT, "note": str}, ("usd",),
@@ -1281,6 +1407,11 @@ def ledger_field_cmd(cmd, args):
 		sys.exit(2)
 	if event == "wait" and "reason" not in fields:
 		fields["reason"] = "other"
+	if "only-provider" in fields:
+		fields["only_provider"] = fields.pop("only-provider")
+		conflict = only_provider_conflict(fields["only_provider"], _task_override_provider(n))
+		if conflict:
+			sys.exit(conflict)
 	item_event(kind, n, event, fields)
 	print(f"{kind.upper()}{n} {event}: " + ", ".join(f"{k}={v}" for k, v in fields.items()))
 
@@ -1346,12 +1477,7 @@ def ledger_stats():
 		print(line)
 	rows = task_token_rows()
 	if rows:	# 10.2.0: only when the ledger has tokens events
-		unl = []
-		try:
-			with open(M.LEDGER) as f:
-				unl = [r for r in (json.loads(l) for l in f if l.strip()) if not r.get("tasks")]
-		except Exception:
-			pass
+		unl = [r for _, r, _ in read_jsonl(M.LEDGER, lambda r: isinstance(r, dict)) if r is not None and not r.get("tasks")]
 		print(f"tokens: {sum(r[1] for r in rows):,} on {len(rows)} task(s); unlinked agents in the token ledger: {len(unl)} "
 		      f"({sum(r.get('tokens', 0) for r in unl):,} tokens)")
 		print("tokens per task (top 10):")
@@ -1406,7 +1532,7 @@ def q_load():
 def _legacy_q_load():
 	"""Return (head, open entries, answered entries) parsed from the questions markdown file."""
 	try:
-		text = open(q_path(), newline="").read()
+		text = _read_markdown(q_path())
 	except FileNotFoundError:
 		text = Q_HEAD
 	head, _, rest = text.partition("\n## Open\n")
@@ -1526,6 +1652,7 @@ def q_add(question, board="-", where="-", title=None, asked=None, default=None, 
 	if not default and opts:
 		print("WARNING: Q%d has options %s but no --default: a bare OK will be ambiguous (q-add --default a|TEXT)" % (n, "/".join(sorted(opts))), file=sys.stderr)
 	old = None
+	waiting = _waiting_tasks() if supersedes else ()
 	if supersedes:	# 9.9.0: the old question moves to Answered as superseded
 		old = next((e for e in opn if q_num(e) == supersedes), None)
 		if old is None:
@@ -1538,14 +1665,15 @@ def q_add(question, board="-", where="-", title=None, asked=None, default=None, 
 			ans.append(old)
 	q_save(head, opn, ans)
 	print(f"added Q{n}: {title}" + (f" (Q{supersedes} superseded)" if supersedes and old is not None else ""))
+	_print_freed(waiting)
 	M.plugin_event("q_add", id=n, title=title, board=board, where=where, asked=d, text=question, default=dval, project=project,
 	             supersedes=supersedes if old is not None else None, **_qt_paths(q_path()))
 	return n
 
 
 def is_unassigned(e):
-	"""Return True when the task/question entry E has no `- Project:` line (entries older than project labels)."""
-	return not q_field(e, "Project")
+	"""Return True when the task/question entry E has no project: no `- Project:` line, or the master has still to decide it."""
+	return q_field(e, "Project") in ("", PROJECT_UNDECIDED)
 
 
 def entry_project(e):
@@ -1631,6 +1759,7 @@ def q_answer(n, text, date=None, atype=None):
 	"""atype (10.2.0): answer type; detected from the text when not given."""
 	head, opn, ans = q_load()
 	e = q_find(n, opn)
+	waiting = _waiting_tasks()
 	d = date or time.strftime("%Y-%m-%d")
 	if ledger_mode():
 		evs = ledger_events(False)
@@ -1647,6 +1776,7 @@ def q_answer(n, text, date=None, atype=None):
 	ans.append(e)
 	q_save(head, opn, ans)
 	print(f"Q{n} answered {d} and moved to Answered")
+	_print_freed(waiting)
 	M.plugin_event("q_answer", id=n, title=q_title(e), date=d, text=text, **_qt_paths(q_path()))
 
 
@@ -1675,7 +1805,7 @@ def t_load():
 def _legacy_t_load():
 	"""Return (head, open entries, done entries) parsed from the tasks markdown file."""
 	try:
-		text = open(t_path(), newline="").read()
+		text = _read_markdown(t_path())
 	except FileNotFoundError:
 		text = T_HEAD
 	head, _, rest = text.partition("\n## Open\n")
@@ -1707,15 +1837,17 @@ def t_find(n, opn):
 	sys.exit(f"T{n} is not open (see t-list)")
 
 
-def t_add(task, title, source="user", added=None, category=None, batch=None, project=None):
+def t_add(task, title, source="user", added=None, category=None, batch=None, project=None, only_provider=None):
 	"""category, batch (10.2.0): optional ledger fields (ledger mode). project (10.9.0): target project label; default
-	MASTER_TASK_PROJECT or the project folder name."""
+	MASTER_TASK_PROJECT or the project folder name. only_provider: the one provider that may run the task (ledger mode)."""
 	project = _project_arg(project)
+	if only_provider and not ledger_mode():
+		sys.exit("--only-provider needs the ledger: run `master.py ledger-import` once")
 	head, opn, done = t_load()
 	d = added or time.strftime("%Y-%m-%d")
 	if ledger_mode():
 		ev = {"kind": "t", "id": None, "event": "add", "title": title, "added": d, "source": source, "project": project, "text": task}
-		ev.update({k: v for k, v in (("category", category), ("batch", batch)) if v})
+		ev.update({k: v for k, v in (("category", category), ("batch", batch), ("only_provider", only_provider)) if v})
 		n = ledger_append([ev], new_kind="t")
 	else:
 		n = max([t_num(e) for e in opn + done] + [0]) + 1
@@ -1727,11 +1859,13 @@ def t_add(task, title, source="user", added=None, category=None, batch=None, pro
 
 
 PRERELEASE_STATUS = "DONE, PRE-RELEASE"
+POSTRELEASE_STATUS = "PAUSED (POST-RELEASE)"
+WAIT_STATUS = "BLOCKED: waits for "
 
 
 def is_paused(block):
-	"""Return True when the Status line of the task block starts with PAUSED (any case)."""
-	return (q_field(block, "Status") or "").lower().startswith("paused")
+	"""Return True when the Status line of the task block starts with PAUSED (any case) but not with PAUSED (POST-RELEASE)."""
+	return (q_field(block, "Status") or "").lower().startswith("paused") and not is_postrelease(block)
 
 
 def is_prerelease(block):
@@ -1739,20 +1873,49 @@ def is_prerelease(block):
 	return (q_field(block, "Status") or "").lower().startswith(PRERELEASE_STATUS.lower())
 
 
+def is_postrelease(block):
+	"""Return True when the Status line of the task block starts with PAUSED (POST-RELEASE) (any case): paused until the next release is completed."""
+	return (q_field(block, "Status") or "").lower().startswith(POSTRELEASE_STATUS.lower())
+
+
+def wait_reason(block):
+	"""Return "waits for Q416, T271: NOTE" when the Status line of the task block is the derived BLOCKED state of t-block, else ""."""
+	m = re.match(r"BLOCKED: (waits for [QT]\d+.*?)(?: \(\d{4}-\d\d-\d\d\))?$", q_field(block, "Status") or "")
+	return m.group(1) if m else ""
+
+
 def is_held(block):
-	"""Return True when the open task block is PAUSED or DONE, PRE-RELEASE: such a task stays in the open list and is skipped by the
-	task loop, the hooks and the dashboard activity views (the one test behind both states)."""
-	return is_paused(block) or is_prerelease(block)
+	"""Return True when the open task block is PAUSED, DONE, PRE-RELEASE, PAUSED (POST-RELEASE) or BLOCKED by t-block: such a task stays in the
+	open list and is skipped by the task loop, the hooks and the dashboard activity views (the one test behind all these states)."""
+	return is_paused(block) or is_prerelease(block) or is_postrelease(block) or bool(wait_reason(block))
 
 
-def t_list(show_all=False, full=False, project=None, paused_only=False, unassigned=False):
+def _waiting_tasks():
+	"""Return the numbers of the open tasks that are BLOCKED by t-block now."""
+	return {t_num(e) for e in t_load()[1] if wait_reason(e)}
+
+
+def _print_freed(before):
+	"""Print which of the tasks BEFORE (numbers that were BLOCKED by t-block) are free now."""
+	free = sorted(t_num(e) for e in t_load()[1] if t_num(e) in before and not is_held(e)) if before else []
+	if free:
+		print("no longer blocked: " + ", ".join(f"T{n}" for n in free))
+
+
+def t_list(show_all=False, full=False, project=None, paused_only=False, unassigned=False, only_provider=None, flat=False):
 	"""Print the open tasks (active first, then the paused ones) and, with show_all, the done tasks.
 
 	project keeps only that project's entries; paused_only lists just the paused open tasks; unassigned (10.10.0) keeps only
-	the entries without a `- Project:` line.
+	the entries without a project (see is_unassigned); only_provider keeps only the tasks bound to that provider (`- Only provider:` line).
+	A task bound to a provider that cannot be used now is listed as BLOCKED with the reason (derived, not stored).
+	Paused and pre-release tasks are grouped under their reason (one line with short titles); flat keeps one line per task, full prints every field.
 	"""
 	ledger_hint()
 	head, opn, done = t_load()
+	bound = task_only_providers() if ledger_mode() else {}
+	if only_provider is not None:
+		opn = [e for e in opn if bound.get(t_num(e)) == only_provider]
+		done = [e for e in done if bound.get(t_num(e)) == only_provider]
 	if unassigned:
 		opn = [e for e in opn if is_unassigned(e)]
 		done = [e for e in done if is_unassigned(e)]
@@ -1769,8 +1932,24 @@ def t_list(show_all=False, full=False, project=None, paused_only=False, unassign
 		summ, spans = task_token_summary(evs), task_spans(evs)
 	tok = lambda e: (" | tokens: " + tokens_note(summ[t_num(e)], span_text(spans.get(t_num(e))))) if t_num(e) in summ else ""
 	prog = progress_states()
+	why, groups = {}, {}
 	for e in sorted(opn, key=lambda x: (is_held(x), t_num(x))):
-		print(e if full else f"T{t_num(e)} [{prog.get(t_num(e)) if q_field(e, 'Status').lower().startswith('open') and t_num(e) in prog else q_field(e, 'Status')}] {q_title(e)} | {q_field(e, 'Task')[:110]}{tok(e)}")
+		if not (full or flat) and (is_paused(e) or is_prerelease(e) or is_postrelease(e)):
+			reason = re.sub(r"\s*\(\d{4}-\d\d-\d\d\)$", "", q_field(e, "Status"))
+			groups.setdefault(reason, []).append(f"T{t_num(e)} {q_title(e)[:40]}")
+			continue
+		state = prog.get(t_num(e)) if q_field(e, 'Status').lower().startswith('open') and t_num(e) in prog else q_field(e, 'Status')
+		block = ""
+		if bound.get(t_num(e)) and not is_held(e) and not state.lower().startswith(("review", "blocked")):
+			why.setdefault(bound[t_num(e)], task_block_reason(bound[t_num(e)]))
+			block = why[bound[t_num(e)]]
+		if full:
+			print(e + (f"- BLOCKED: {block}\n" if block else ""))
+		else:
+			print(f"T{t_num(e)} [{'blocked' if block else state}] {q_title(e)} | {q_field(e, 'Task')[:110]}"
+			      + (f" | only provider {bound[t_num(e)]}" + (f", BLOCKED: {block}" if block else "") if bound.get(t_num(e)) else "") + tok(e))
+	for reason, items in groups.items():
+		print(f"[{reason[:100]}] {len(items)}: " + "; ".join(items))
 	if show_all:
 		for e in done:
 			print(f"T{t_num(e)} DONE {q_title(e)} -> {q_field(e, 'Result')[:110]}{tok(e)}")
@@ -1799,12 +1978,50 @@ def t_pause(n, reason=""):
 
 
 def t_resume(n):
-	"""Resume paused task N (ledger event "resume"): Status returns to open. Exit with a message when the task is not paused."""
+	"""Resume paused task N (ledger event "resume"): Status returns to open. Exit with a message when the task is not paused.
+	On a task BLOCKED by t-block it ends the wait; a wait behind another state (PAUSED) stays and is printed."""
 	head, opn, done = t_load()
 	if not is_held(t_find(n, opn)):
 		sys.exit(f"T{n} is not paused")
 	item_event("t", n, "resume", {})
-	print(f"T{n} resumed")
+	left = wait_reason(t_find(n, t_load()[1]))
+	print(f"T{n} resumed" + (f", still BLOCKED: {left}" if left else ""))
+
+
+def t_block(n, on, note=""):
+	"""Let open task N wait for the questions and tasks ON (`Q416,T271`; ledger event "block"). It is BLOCKED while one of them is open and
+	free again without another command: a question is answered or closed, a task is closed or DONE, PRE-RELEASE. Replaces an earlier wait of N.
+	Exits for an unknown number, for N itself and for a wait in a circle."""
+	if not ledger_mode():
+		sys.exit("t-block needs the ledger: run `master.py ledger-import` once")
+	head, opn, done = t_load()
+	if is_prerelease(t_find(n, opn)):
+		sys.exit(f"T{n} is {PRERELEASE_STATUS}: t-resume {n} reopens it first")
+	refs = list(dict.fromkeys(x for x in re.split(r"[,\s]+", str(on).upper()) if x))
+	bad = [x for x in refs if not re.fullmatch(r"[QT][1-9][0-9]*", x)]
+	if bad or not refs:
+		sys.exit("--on needs question or task numbers such as Q416,T271" + (f" (not: {', '.join(bad)})" if bad else ""))
+	evs, waits = ledger_events(False), {}
+	known = {"%s%s" % (str(ev.get("kind")).upper(), ev.get("id")) for ev in evs if ev.get("event") == "add"}
+	bad = [x for x in refs if x not in known]
+	if bad:
+		sys.exit(f"no such question or task: {', '.join(bad)} (see q-list --all, t-list --all); T{n} not changed")
+	if f"T{n}" in refs:
+		sys.exit(f"T{n} cannot wait for itself")
+	ledger_replay("t", evs, waits)
+	paths, seen = [[x] for x in refs], set()
+	while paths:	# follow the waits of the tasks N would wait for; a way back to N is a circle
+		path = paths.pop()
+		for x in waits.get(int(path[-1][1:]), ((),))[0] if path[-1][0] == "T" else ():
+			if x == f"T{n}":
+				sys.exit(f"T{n} cannot wait in a circle: " + " -> ".join([x] + path + [x]))
+			if x not in seen:
+				seen.add(x)
+				paths.append(path + [x])
+	item_event("t", n, "block", {"on": refs, "reason": " ".join(str(note).split())[:300]})
+	e = t_find(n, t_load()[1])
+	print(f"T{n} BLOCKED: {wait_reason(e)}" if wait_reason(e) else f"T{n} waits for {', '.join(refs)}: " + (
+		"shown when it is resumed (" + q_field(e, "Status") + ")" if is_held(e) else "not blocked, nothing of it is open"))
 
 
 def t_prerelease(n, note=""):
@@ -1815,17 +2032,43 @@ def t_prerelease(n, note=""):
 	note = " ".join(str(note).split())[:300]
 	item_event("t", n, "prerelease", {"reason": note})
 	print(f"T{n} {PRERELEASE_STATUS}" + (f": {note}" if note else ""))
+	_print_freed({t_num(e) for e in opn if wait_reason(e)} - {n})
+
+
+def t_postrelease(n, note=""):
+	"""Pause open task N until the next release is completed (ledger event "postrelease"): it stays in the open list with Status
+	PAUSED (POST-RELEASE) (+ note) and is skipped like a paused task. t-release reopens it; t-resume / t-status reopen it by hand."""
+	head, opn, done = t_load()
+	t_find(n, opn)
+	note = " ".join(str(note).split())[:300]
+	item_event("t", n, "postrelease", {"reason": note})
+	print(f"T{n} {POSTRELEASE_STATUS}" + (f": {note}" if note else ""))
 
 
 def t_release(project=None, note=""):
-	"""Close every DONE, PRE-RELEASE task (of the Project label PROJECT when given) as done with the result NOTE; print one line per
-	task and a count line; return the task numbers."""
+	"""Close every DONE, PRE-RELEASE task (of the Project label PROJECT when given) as done with the result NOTE, then reopen every
+	PAUSED (POST-RELEASE) task of the same scope (also when no pre-release task existed); print one line per step and return the closed numbers."""
 	head, opn, done = t_load()
 	name = _project_arg(project) if project else None
 	hit = [t_num(e) for e in sorted(opn, key=t_num) if is_prerelease(e) and (name is None or (q_field(e, "Project") or "") == name)]
 	for n in hit:
 		t_done(n, note or "released")
+		if ledger_mode():	# T282: link to the pushed commit and kit version for t-trace
+			pushes = [e.get("hash") for e in ledger_events(False) if e.get("kind") == "push"]
+			ver = ""
+			try:
+				with open(os.path.join(M.KIT_DIR, "VERSION"), encoding="utf-8") as f:
+					ver = f.read().strip()
+			except OSError:
+				pass
+			ledger_append([{"kind": "t", "id": n, "event": "release", "push": pushes[-1] if pushes else "", "version": ver, "note": note or "released"}])
 	print(f"released {len(hit)} task(s)" + (f" of project {name}" if name else "") + (": " + ", ".join(f"T{n}" for n in hit) if hit else ""))
+	head, opn, done = t_load()
+	post = [t_num(e) for e in sorted(opn, key=t_num) if is_postrelease(e) and (name is None or (q_field(e, "Project") or "") == name)]
+	for n in post:
+		t_resume(n)
+	if post:
+		print(f"reopened {len(post)} PAUSED (POST-RELEASE) task(s)" + (f" of project {name}" if name else "") + ": " + ", ".join(f"T{n}" for n in post))
 	return hit
 
 
@@ -1834,7 +2077,7 @@ def t_pause_project(project, reason="", resume=False, unassigned=False):
 	label); print each affected task and return their numbers."""
 	head, opn, done = t_load()
 	name = "(unassigned)" if unassigned else _project_arg(project)
-	hit = [t_num(e) for e in sorted(opn, key=t_num) if ((is_unassigned(e)) if unassigned else (q_field(e, "Project") or "") == name) and (is_paused(e) if resume else not is_held(e))]
+	hit = [t_num(e) for e in sorted(opn, key=t_num) if ((is_unassigned(e)) if unassigned else (q_field(e, "Project") or "") == name) and (is_paused(e) if resume else not is_held(e) or wait_reason(e))]
 	for n in hit:
 		t_resume(n) if resume else t_pause(n, reason)
 	print(f"{'resumed' if resume else 'paused'} {len(hit)} task(s) of project {name}" + (": " + ", ".join(f"T{n}" for n in hit) if hit else ""))
@@ -1905,19 +2148,14 @@ def _write_log_size(n):
 	path = os.path.join(M.STATE, "write-log.jsonl")
 	since = _task_start_epoch(n) or 0
 	files, plus, minus = set(), 0, 0
-	try:
-		with open(path, encoding="utf-8", errors="replace") as f:
-			for line in f:
-				try:
-					r = json.loads(line)
-					if float(r["ts"]) >= since:
-						files.add(str(r["file"]))
-						plus += int(r.get("plus") or 0)
-						minus += int(r.get("minus") or 0)
-				except (ValueError, KeyError, TypeError):
-					continue
-	except OSError:
-		return None
+	for r in PC.state_files().read_rows(path):
+		try:
+			if float(r["ts"]) >= since:
+				files.add(str(r["file"]))
+				plus += int(r.get("plus") or 0)
+				minus += int(r.get("minus") or 0)
+		except (ValueError, KeyError, TypeError):
+			continue
 	return (len(files), plus, minus) if files else None
 
 
@@ -1987,9 +2225,7 @@ def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=No
 		try:
 			mq_path = os.path.join(M.KIT_DIR, "model_quality.py")
 			if os.path.isfile(mq_path):
-				import importlib.util
-				spec = importlib.util.spec_from_file_location("smk_model_quality", mq_path)
-				mq = importlib.util.module_from_spec(spec); spec.loader.exec_module(mq)
+				mq = _load_model_quality(mq_path)
 				resolved_models = mq.normalize_models(models if models is not None else ([{"provider": cur_prov, "model": cur_model}] if cur_model else []))
 			else:
 				resolved_models = models or ([{"provider": cur_prov, "model": cur_model}] if cur_model else [])
@@ -2009,10 +2245,7 @@ def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=No
 		ledger_append(evs_to_add)
 	if any(v not in (None, "") for v in (quality, complexity, confidence, confidence_note, models)):
 		try:
-			import importlib.util
-			mq_path = os.path.join(M.KIT_DIR, "model_quality.py")
-			spec = importlib.util.spec_from_file_location("smk_model_quality", mq_path)
-			mq = importlib.util.module_from_spec(spec); spec.loader.exec_module(mq)
+			mq = _load_model_quality(os.path.join(M.KIT_DIR, "model_quality.py"))
 			persist_models = models if models is not None else ([{"provider": cur_prov, "model": cur_model}] if cur_model else [])
 			mq.record_task_outcome(M.PROJECT, n, persist_models, complexity, quality, confidence, confidence_note,
 			                       category="", title=q_title(e), note=text, config=M.CONFIG)
@@ -2023,4 +2256,5 @@ def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=No
 	done.append(e)
 	t_save(head, opn, done)
 	print(f"T{n} done {d} and moved to Done")
+	_print_freed({t_num(x) for x in opn if wait_reason(x)})
 	M.plugin_event("t_done", id=n, title=q_title(e), date=d, text=text, **_qt_paths(t_path(), "tasks_path"))

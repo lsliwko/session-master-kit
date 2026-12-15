@@ -4,11 +4,10 @@ Every OS-specific branch and every OS-specific call (file locks, process table, 
 keep-awake, host uptime, shell quoting, console encodings) lives here; the rest of the kit calls these functions and never tests the
 platform itself. Tests monkeypatch the module-level PLATFORM ("win32", "linux", "darwin").
 
-Load it from a kit script without a package: `importlib.util.spec_from_file_location("smk_platform_compat", <kit dir>/platform_compat.py)`
-and register the module as sys.modules["smk_platform_compat"] so every caller shares one PLATFORM.
+Load it from a kit script without a package: `_KL.load("smk_platform_compat", <kit dir>/platform_compat.py, shared=True)` (kit_loader.py);
+the module is registered as sys.modules["smk_platform_compat"] so every caller shares one PLATFORM.
 """
 import builtins
-import json
 import os
 import random
 import re
@@ -44,6 +43,26 @@ def has_proc():
 	return PLATFORM.startswith("linux") and os.path.isdir("/proc/self")
 
 
+def state_files():
+	"""Return the module state_files.py (JSON and JSONL state files with one error policy), loaded from this folder on first use."""
+	mod = sys.modules.get("smk_state_files")
+	if mod is None:
+		import importlib.util
+		prev = sys.dont_write_bytecode
+		sys.dont_write_bytecode = True
+		try:
+			kl = sys.modules.get("smk_kit_loader")	# compiled-code cache; missing when a script loaded this file directly
+			spec = (kl.spec if kl else importlib.util.spec_from_file_location)(
+				"smk_state_files", os.path.join(os.path.dirname(os.path.abspath(__file__)), "state_files.py"))
+			mod = importlib.util.module_from_spec(spec)
+			mod.PC = sys.modules[__name__]
+			spec.loader.exec_module(mod)
+			sys.modules["smk_state_files"] = mod
+		finally:
+			sys.dont_write_bytecode = prev
+	return mod
+
+
 # ---- text files ----
 
 def text_open(file, mode="r", buffering=-1, encoding=None, errors=None, newline=None, **k):
@@ -61,24 +80,18 @@ def backoff(attempt, base=0.02, cap=0.5):
 
 
 def lock_ex(f, timeout=None):
-	"""Exclusive lock on the open file F (blocks). Windows: one byte at offset 0 via msvcrt.locking, polled (TIMEOUT seconds, then
-	False). Returns True when the lock is held."""
-	if is_windows():
-		import msvcrt
-		n = 0
-		t0 = time.time()
-		while True:
-			try:
-				f.seek(0)
-				msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-				return True
-			except OSError:
-				if timeout is not None and time.time() - t0 >= timeout:
-					return False
-				time.sleep(backoff(n, 0.02, 0.25))
-				n += 1
-	import fcntl
-	fcntl.flock(f, fcntl.LOCK_EX)
+	"""Exclusive lock on the open file F. Returns True when the lock is held, False when it is not free within TIMEOUT seconds; without
+	TIMEOUT it waits without a limit. Windows: one byte at offset 0 via msvcrt.locking, always polled."""
+	if timeout is None and not is_windows():
+		import fcntl
+		fcntl.flock(f, fcntl.LOCK_EX)
+		return True
+	n, t0 = 0, time.monotonic()
+	while not lock_try(f):
+		if timeout is not None and time.monotonic() - t0 >= timeout:
+			return False
+		time.sleep(backoff(n, 0.02, 0.25))
+		n += 1
 	return True
 
 
@@ -114,42 +127,18 @@ def lock_un(f):
 		fcntl.flock(f, fcntl.LOCK_UN)
 
 
-def lock_best_effort(f):
-	"""Exclusive lock on F that never raises (an unsupported platform or a failing lock call leaves F unlocked)."""
+def lock_best_effort(f, timeout=30.0):
+	"""Exclusive lock on F that never raises and waits at most TIMEOUT seconds (an unsupported platform, a failing lock call or a lock that
+	stays busy leaves F unlocked)."""
 	try:
-		lock_ex(f)
+		lock_ex(f, timeout)
 	except (ImportError, OSError):
 		pass
-
-
-def append_locked(path):
-	"""Open PATH for appending text (UTF-8) under an exclusive lock and return (file, guard); close both with close_locked().
-	Windows locks are mandatory: the lock is taken on a sidecar `.lock` file so readers can still open PATH."""
-	guard = None
-	if is_windows():
-		guard = builtins.open(path + ".lock", "a+b")
-		lock_ex(guard)
-		f = builtins.open(path, "a", encoding="utf-8")
-		return f, guard
-	f = builtins.open(path, "a", encoding="utf-8")
-	lock_ex(f)
-	return f, guard
-
-
-def close_locked(f, guard):
-	"""Close the pair returned by append_locked (releases the lock)."""
-	f.close()
-	if guard is not None:
-		guard.close()
 
 
 # ---- process table ----
 
 _PS_RE = re.compile(r"^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s+(.*)$")
-_WIN_PS_SCRIPT = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8;$ErrorActionPreference='SilentlyContinue';"
-                  "Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{p=[int]$_.ProcessId;pp=[int]$_.ParentProcessId;"
-                  "c=$(if($_.CommandLine){$_.CommandLine}else{$_.Name});"
-                  "s=$(if($_.CreationDate){([DateTimeOffset]$_.CreationDate).ToUnixTimeSeconds()}else{0})} } | ConvertTo-Json -Compress")
 _WIN_CACHE = [0.0, []]
 
 
@@ -214,30 +203,57 @@ def _row_proc(pid, hz=None, up=None):
 	return {"pid": pid, "ppid": int(rest[1]), "cmd": cmd, "start": rest[19], "age": max(0, int(up - int(rest[19]) / float(hz)))}
 
 
+def _rows_win_api():
+	"""Windows: the process table from the Win32 API (a few milliseconds); None when it cannot be read. A process that this user may not
+	open is listed with its program name instead of its command line."""
+	try:
+		import ctypes
+		nt, k, need = ctypes.WinDLL("ntdll"), ctypes.WinDLL("kernel32"), ctypes.c_ulong()
+		k.OpenProcess.restype = ctypes.c_void_p
+		size, status = 1 << 19, 0xC0000004
+		while status == 0xC0000004 and size <= 1 << 26:	# STATUS_INFO_LENGTH_MISMATCH: more processes than fit
+			buf = ctypes.create_string_buffer(size)
+			status = nt.NtQuerySystemInformation(5, buf, size, ctypes.byref(need)) & 0xFFFFFFFF	# SystemProcessInformation
+			size *= 2
+		if status:
+			return None
+		raw, base, ptr, cmdline = buf.raw, ctypes.addressof(buf), ctypes.sizeof(ctypes.c_void_p), ctypes.create_string_buffer(1 << 16)
+
+		def num(at, length):
+			"""Unsigned number of LENGTH bytes at offset AT."""
+			return int.from_bytes(raw[at:at + length], "little")
+
+		rows, at, step, now = [], 0, 1, time.time()
+		while step:	# SYSTEM_PROCESS_INFORMATION: next entry 0, threads 4, created 32, name 56 (length, pointer), pid and parent after it
+			step, pid, created, name = num(at, 4), num(at + 56 + 3 * ptr, ptr), num(at + 32, 8), num(at + 56 + ptr, ptr) - base
+			cmd = raw[name:name + num(at + 56, 2)].decode("utf-16-le", "replace") if name > 0 else "System Idle Process"
+			h = k.OpenProcess(0x1000, False, pid) if pid else None	# PROCESS_QUERY_LIMITED_INFORMATION
+			if h:
+				h = ctypes.c_void_p(h)
+				if nt.NtQueryInformationProcess(h, 60, cmdline, len(cmdline), ctypes.byref(need)) == 0:	# ProcessCommandLineInformation
+					length = int.from_bytes(cmdline[:2], "little")
+					cmd = cmdline[2 * ptr:2 * ptr + length].decode("utf-16-le", "replace") or cmd
+				k.CloseHandle(h)
+			start = (created - 116444736000000000) // 10000000 if created else 0
+			if num(at + 4, 4):	# no threads = already ended
+				rows.append({"pid": pid, "ppid": num(at + 56 + 4 * ptr, ptr), "cmd": cmd, "start": str(start),
+				             "age": max(0, int(now - start)) if start else 0})
+			at += step
+		return rows
+	except Exception:
+		return None
+
+
 def _rows_win():
-	"""Windows: one PowerShell call, cached ~1 s per invocation."""
-	if time.time() - _WIN_CACHE[0] < 1.0 and _WIN_CACHE[1]:
-		return _WIN_CACHE[1]
-	rows = []
-	for exe in ("powershell", "pwsh"):
-		try:
-			out = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-Command", _WIN_PS_SCRIPT], capture_output=True, timeout=60).stdout
-			data = json.loads(out.decode("utf-8", "replace").strip() or "[]")
-		except Exception:
-			continue
-		if isinstance(data, dict):
-			data = [data]
-		now = time.time()
-		for d in data:
-			rows.append({"pid": int(d["p"]), "ppid": int(d["pp"]), "cmd": str(d.get("c") or ""), "start": str(d.get("s", 0)),
-			             "age": max(0, int(now - float(d.get("s") or now)))})
-		break
-	_WIN_CACHE[0], _WIN_CACHE[1] = time.time(), rows
-	return rows
+	"""Windows: the process table, cached ~1 s per invocation; [] when it cannot be read."""
+	if time.time() - _WIN_CACHE[0] >= 1.0 or not _WIN_CACHE[1]:
+		_WIN_CACHE[1] = _rows_win_api() or []
+		_WIN_CACHE[0] = time.time()
+	return _WIN_CACHE[1]
 
 
 def list_processes():
-	"""All processes: list of {pid, ppid, cmd, start, age} (Linux /proc, macOS `ps`, Windows one PowerShell call)."""
+	"""All processes: list of {pid, ppid, cmd, start, age} (Linux /proc, macOS `ps`, Windows the Win32 API)."""
 	if is_windows():
 		return _rows_win()
 	if has_proc():
@@ -252,9 +268,39 @@ def list_processes():
 	return _rows_ps()
 
 
+def _win_start(pid):
+	"""Windows: start time of the running process PID as in the process table (epoch seconds as text), "" when there is no such process,
+	None when the Win32 API cannot tell."""
+	try:
+		import ctypes
+		k = ctypes.WinDLL("kernel32", use_last_error=True)
+		k.OpenProcess.restype = ctypes.c_void_p
+		h = k.OpenProcess(0x1000, False, int(pid))	# PROCESS_QUERY_LIMITED_INFORMATION
+		if not h:
+			return "" if ctypes.get_last_error() == 87 else None	# ERROR_INVALID_PARAMETER: no such process
+		h, code, times = ctypes.c_void_p(h), ctypes.c_ulong(), [ctypes.c_uint64() for _ in range(4)]
+		try:
+			if not k.GetExitCodeProcess(h, ctypes.byref(code)) or not k.GetProcessTimes(h, *[ctypes.byref(t) for t in times]):
+				return None
+		finally:
+			k.CloseHandle(h)
+		return str((times[0].value - 116444736000000000) // 10000000) if code.value == 259 else ""	# 259 = STILL_ACTIVE
+	except Exception:
+		return None
+
+
 def process_row(pid):
-	"""The process-table row of PID read now (None when it does not exist)."""
+	"""The process-table row of PID read now (None when it does not exist). Windows: a process of the last listing is checked by its start
+	time, so a lookup under a lock reads no new table; a process that started after it is read from a new one."""
 	if is_windows():
+		if _WIN_CACHE[0]:
+			row, start = next((r for r in _WIN_CACHE[1] if r["pid"] == pid), None), _win_start(pid)
+			if start == "":
+				return None
+			if row is not None and start and start == row["start"]:
+				return dict(row, age=max(0, int(time.time() - float(start))))
+			if start:
+				_WIN_CACHE[0] = 0.0	# the process started after the last listing
 		return next((r for r in _rows_win() if r["pid"] == pid), None)
 	if has_proc():
 		return _row_proc(pid)
@@ -264,12 +310,15 @@ def process_row(pid):
 
 def pid_alive(pid):
 	"""Existence of PID: True = a process answered, False = it does not exist, None = cannot tell. NEVER os.kill(pid, 0) on Windows
-	(it terminates the process): there the process table decides (None when the table does not show this process itself)."""
+	(it terminates the process): there the Win32 API decides, else the process table (None when it does not show this process itself)."""
 	try:
 		pid = int(pid)
 	except (TypeError, ValueError):
 		return None
 	if is_windows():
+		start = _win_start(pid)
+		if start is not None:
+			return start != ""
 		rows = _rows_win()
 		if any(r["pid"] == pid for r in rows):
 			return True
@@ -328,6 +377,15 @@ def proc_cwd(pid):
 	except Exception:
 		return None
 	return next((l[1:] for l in out.splitlines() if l.startswith("n")), None)
+
+
+def process_cwds(pids):
+	"""Working folders of the processes PIDS that can be read cheaply (no program is started per process); empty on Windows."""
+	if is_windows():
+		return []
+	if PLATFORM == "darwin":
+		return [c for c in map(_cwd_libproc, pids) if c]
+	return [c for c in map(proc_cwd, pids) if c] if has_proc() else []
 
 
 def cwd_known():
@@ -410,6 +468,36 @@ def exe_base(name):
 def posix_path(p):
 	"""Path text with every backslash turned into a forward slash (stable keys and display on every OS); empty for None/empty."""
 	return (p or "").replace("\\", "/")
+
+
+def path_key(p):
+	"""Comparison key of a path: normalised (`.`, `..`, doubled separators), separators as "/", lower-cased on Windows and macOS (case-insensitive file systems)."""
+	k = posix_path(os.path.normpath(posix_path(p))) if p else ""
+	return k.lower() if PLATFORM.startswith(("win", "darwin")) else k
+
+
+def names_path(text, path):
+	"""True when TEXT (a command line or environment text) names PATH or a path below it: either separator, whole folder names only
+	(`/work/app` is not found in `/work/app-2`)."""
+	key = path_key(path)
+	if key.strip("/") in ("", "."):
+		return False
+	text = posix_path(text)
+	if PLATFORM.startswith(("win", "darwin")):
+		text = text.lower()
+	return re.search(re.escape(key) + r"(?![^/\s\0\"':;,)\]])", text) is not None
+
+
+def row_in_folders(row, folders):
+	"""Does the process ROW (list_processes) belong to one of FOLDERS: True when its command line names one or its working folder lies in
+	one, False when neither does, None when its working folder cannot be read. Starts no program."""
+	both = [f for folder in folders if folder for f in {os.path.abspath(folder), os.path.realpath(folder)}]
+	if any(names_path(row["cmd"], f) for f in both):
+		return True
+	cwds = process_cwds([row["pid"]])
+	if not cwds:
+		return None
+	return any(path_under(path_key(c), path_key(f)) for c in cwds for f in both)
 
 
 def strip_trailing_sep(p):
@@ -517,6 +605,56 @@ def run_shell_capture(cmd, timeout=5, cwd=None):
 	return subprocess.run(args, capture_output=True, timeout=timeout, shell=shell, cwd=cwd, stdin=subprocess.DEVNULL, **text_kwargs())
 
 
+def command_args(command):
+	"""Return the Popen arguments that run COMMAND, a list. A single entry that is no program is a command line for the shell: $MASTER_SHELL,
+	else bash or sh on POSIX and cmd.exe on Windows."""
+	found = shutil.which(command[0])
+	if len(command) > 1 or found:
+		return {"args": [found or command[0]] + command[1:]}
+	sh = os.environ.get("MASTER_SHELL") or (None if is_windows() else shutil.which("bash") or "/bin/sh")
+	return {"args": [sh, "-c", command[0]]} if sh else {"args": command[0], "shell": True}
+
+
+def exit_code(returncode):
+	"""Return the exit code to pass on for the Popen RETURNCODE: 128 + N for a process ended by the signal N (POSIX); a Windows status above
+	the range of sys.exit as its signed value."""
+	if returncode < 0 and not is_windows():
+		return 128 - returncode
+	return returncode - 2 ** 32 if returncode > 0x7fffffff else returncode
+
+
+def on_stop_signals(handler):
+	"""Call HANDLER for the signals that ask this process to end (SIGTERM, SIGHUP, Windows SIGBREAK), except for those that are ignored (nohup)."""
+	for name in ("SIGTERM", "SIGHUP", "SIGBREAK"):
+		number = getattr(signal, name, None)
+		try:
+			if number is not None and signal.getsignal(number) != signal.SIG_IGN:
+				signal.signal(number, handler)
+		except ValueError:	# not the main thread
+			pass
+
+
+def stop_tree(pid, force=False):
+	"""Stop the process PID and everything it started, found through the process table (POSIX: SIGTERM, with FORCE SIGKILL; Windows: taskkill)."""
+	if is_windows():
+		subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+		return
+	children = {}
+	for row in list_processes():
+		children.setdefault(row["ppid"], []).append(row["pid"])
+	todo, seen = [pid], set()
+	while todo:
+		one = todo.pop()
+		if one in seen:
+			continue
+		seen.add(one)
+		todo += children.get(one, [])
+		try:
+			os.kill(one, signal.SIGKILL if force else signal.SIGTERM)
+		except OSError:
+			pass
+
+
 def exec_replace(argv):
 	"""Replace this process with argv[0] ARGV. Windows: os.execv does not quote argv and detaches from the console, so the new
 	process starts as a child and this one exits."""
@@ -524,6 +662,20 @@ def exec_replace(argv):
 		subprocess.Popen(argv)
 		os._exit(0)
 	os.execv(sys.executable, argv)
+
+
+def folder_key(path):
+	"""Return a short stable key of the folder PATH (hash of its real path); a dashboard publishes it as `project_key`."""
+	import hashlib
+	return hashlib.sha256(os.fsencode(os.path.realpath(path))).hexdigest()[:20]
+
+
+def exclusive_bind(sock):
+	"""Make SOCK refuse a port another socket already listens on. Windows: SO_EXCLUSIVEADDRUSE (SO_REUSEADDR there lets two servers
+	share one port); elsewhere SO_REUSEADDR already fails on a listening port, so nothing is changed."""
+	if is_windows():
+		import socket
+		sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
 
 
 def quote_arg(text):
@@ -677,6 +829,14 @@ def find_program(name, folders=("$PATH",)):
 	return None
 
 
+def safe_mtime(path):
+	"""Modification time of PATH, 0.0 when it does not exist (a file that vanished between a listing and a sort)."""
+	try:
+		return os.path.getmtime(path)
+	except OSError:
+		return 0.0
+
+
 def user_data_dir():
 	"""Per-user data folder of the XDG rule: $XDG_DATA_HOME, else ~/.local/share (tools that follow it do so on every OS)."""
 	return os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
@@ -722,7 +882,7 @@ _MAC_AWAKE = ("import ctypes,ctypes.util,time\n"
               "io.IOPMAssertionCreateWithName.argtypes=[ctypes.c_void_p,ctypes.c_uint32,ctypes.c_void_p,ctypes.c_void_p]\n"
               "i=ctypes.c_uint32()\n"
               "io.IOPMAssertionCreateWithName(mk(b'NoIdleSleepAssertion'),255,mk(b'session-master keep-awake'),ctypes.byref(i))\n"
-              "time.sleep(%d)")
+              "time.sleep(%d)  # " + KEEPAWAKE_MARKER)
 
 
 def keepawake_argv(seconds):
@@ -750,6 +910,18 @@ def keepawake_python_argv(seconds):
 def is_keepawake_cmd(cmd):
 	"""True when the command line CMD belongs to a keep-awake process of the kit."""
 	return any(k in cmd for k in KEEPAWAKE_NAMES)
+
+
+def pid_is_keepawake(pid, start=None):
+	"""True when process PID is running and its command line is one of the kit's keep-awake processes (a stored pid may have been
+	reused by an unrelated process). With START (the recorded start time of the process table) it must also be the same process."""
+	if not pid_running(pid):
+		return False
+	if start:
+		row = process_row(int(pid))
+		return bool(row) and row["start"] == start and is_keepawake_cmd(row["cmd"])
+	cmd = command_line_of(pid)
+	return bool(cmd) and is_keepawake_cmd(cmd)
 
 
 def pid_running(pid):

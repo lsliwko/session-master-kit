@@ -5,7 +5,7 @@ Session identity uses available provider host/session metadata; never substitute
 Install (10.0.0): this folder is <project>/session-master-kit/ (master.py, tools, templates/, plugins/, session-master-config.json);
 `master.py install PROJECT` copies it there, `master.py migrate` moves an older tools/session-master/ (or a fork) into it.
 Project: the folder above <project>/session-master-kit/; other locations: $SESSION_MASTER_PROJECT_DIR and provider-specific compatibility aliases, else the nearest folder with .git/.claude.
-State dir: $SESSION_MASTER_DIR (provider-specific compatibility aliases are also accepted), else config "state_dir", else ~/.cache/claude-master/<project folder name>/ (legacy default; lock, inbox, procs registry).
+State dir: $SESSION_MASTER_DIR (provider-specific compatibility aliases are also accepted), else config "state_dir", else ~/.cache/claude-master/<project folder name>/, or <name>-<hash>/ when another project of that name owns the first one ( lock, inbox, procs registry).
 Project config (optional): session-master-kit/session-master-config.json (older location .claude/session-master-config.json is read too; the
 kit-folder file wins per key), see INSTRUCTIONS.md.
 
@@ -35,24 +35,28 @@ python3 -I session-master-kit/master.py after-demo [--pid N] [--from NAME] "COMM
 python3 -I session-master-kit/master.py after-demo-list | after-demo-clear | demo-open [--any]
 python3 -I session-master-kit/master.py q-add --title T [--board B] [--where "x,y"] [--asked D] [--default a|TEXT] [--supersedes N] "QUESTION"   # docs/open-questions.md; 9.9.0: label EVERY option "(a) ... (b) ..."; --supersedes N closes Q N as superseded
 python3 -I session-master-kit/master.py q-list [--all] [--full] | q-asked N | q-answer N "ANSWER" [--date D]
-python3 -I session-master-kit/master.py q-show N | t-show N | q-history N | t-history N | q-reopen N | t-reopen N | ledger-stats | ledger-import   # 9.9.0: append-only ledger (docs/ledger.jsonl) is the source of truth; the .md files are views
-python3 -I session-master-kit/master.py t-add --title T [--source S] "TASK"   # tasks file (numbered T<n>, master-only)
-python3 -I session-master-kit/master.py t-list [--all] [--full] [--paused] | t-status N "doing: ..." | t-done N "RESULT" [--date D]
+python3 -I session-master-kit/master.py q-show N | t-show N | q-history N | t-history N | q-reopen N | t-reopen N | t-trace N [--md|--json] | ledger-stats | ledger-import   # 9.9.0: append-only ledger (docs/ledger.jsonl) is the source of truth; the .md files are views
+python3 -I session-master-kit/master.py t-add --title T [--source S] [--only-provider P] "TASK"   # tasks file (numbered T<n>, master-only); --only-provider: ONLY provider P may run it
+python3 -I session-master-kit/master.py t-list [--all] [--full | --flat] [--paused] [--only-provider P] | t-status N "doing: ..." | t-done N "RESULT" [--date D]
 python3 -I session-master-kit/master.py t-pause N [REASON] | t-resume N | t-pause --project NAME [REASON] | t-resume --project NAME   # PAUSED task state: stays open, skipped by the task loop
-python3 -I session-master-kit/master.py t-prerelease N [NOTE] | t-release [--project NAME] [NOTE]   # 10.10.0: DONE, PRE-RELEASE state (finished, waits for the release): stays open, skipped by the task loop; t-release closes them all
+python3 -I session-master-kit/master.py t-block N --on Q416[,T271...] [NOTE]   # BLOCKED: waits for these questions and tasks; free again by itself when they are answered or done; t-resume N ends the wait by hand
+python3 -I session-master-kit/master.py t-prerelease N [NOTE] | t-postrelease N [NOTE] | t-release [--project NAME] [NOTE]   # 10.10.0: DONE, PRE-RELEASE state (finished, waits for the release): stays open, skipped by the task loop; t-release closes them all and reopens the PAUSED (POST-RELEASE) tasks (paused until the next release)
 python3 -I session-master-kit/master.py t-list|q-list|t-pause|t-resume ... --unassigned | t-project N[,N] NAME | q-project N[,N] NAME | t-project|q-project --unassigned NAME   # 10.10.0: entries without a project label
 python3 -I session-master-kit/master.py t-tokens N[,N] TOKENS [--seconds S] [--model M] [--agent A] [--kind K] [--note TEXT]   # 10.2.0: tokens + time
                                                # spent on a task (manual entry; split evenly over several tasks); t-list/t-history/ledger-stats/tokens show them
-python3 -I session-master-kit/master.py t-set N --category C | t-redo N --reason R [--note T] | t-spend N --usd X [--provider P] [--requests R] [--redos K]
+python3 -I session-master-kit/master.py t-set N --category C | t-set N --only-provider P|none | t-provider-check --provider P N[,N] | t-redo N --reason R [--note T] | t-spend N --usd X [--provider P] [--requests R] [--redos K]
 python3 -I session-master-kit/master.py t-wait N start|end [--reason question|demo|review|other] | t-link N [--q N[,N]] [--demo ID] [--review PATH]
 python3 -I session-master-kit/master.py t-size N [--files F] [--plus P] [--minus M] [--assets A] | t-check N [--run R] [--passed P] [--failed F] [--recheck yes|no]
 python3 -I session-master-kit/master.py q-cost N [--tokens T] [--usd X] | q-rule N --doc PATH   # 10.2.0: ledger fields (views: "- Ledger:" line when present)
                                                # also: t-add --category C --batch ID; t-done --outcome O [--superseded-by N] [--duplicate-of N];
                                                # t-reopen N --reason R; q-add --task N[,N] --agent JOB --session NAME --model ID --source S --category C --blocks N
                                                # --batch ID; q-asked N --reason TEXT; q-answer N TEXT --type default-ok|option|free-text|superseded
-python3 -I session-master-kit/master.py report [--daily|--weekly|--monthly|--days D] [--by task|category|kind|model|kit|activity|tool|file|questions] [--metric tokens|time|usd] [--top N] [--md]
+python3 -I session-master-kit/master.py report [--daily|--weekly|--monthly|--days D] [--by task|category|kind|model|kit|activity|tool|file|questions|estimates] [--metric tokens|time|usd] [--top N] [--md]
                                                # 10.2.0: what consumes tokens / time / spend; trend vs the previous D days; --md writes a file
-python3 -I session-master-kit/master.py brief JOB [--provider P] [--model M] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]] [--register-only | --write FILE] [--work-dir DIR | --no-work-dir]   # 10.10.0: --register-only registers the job and prints one line (no template); --write FILE writes the skeleton to FILE (never overwrites). Default: writes the filled agent-brief skeleton to tooling.briefs_dir/JOB.md
+python3 -I session-master-kit/master.py brief JOB [--provider P] [--model M] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]] [--register-only | --write FILE] [--work-dir DIR | --no-work-dir] [--kind K[,K]]   # 10.10.0: --register-only registers the job and prints one line (no template); --write FILE writes the skeleton to FILE (never overwrites). Default: writes the filled agent-brief skeleton to tooling.briefs_dir/JOB.md. --kind: the agent reads only the hard rules of these kinds
+python3 -I session-master-kit/master.py brief JOB --continue [--model M] [--model-reason TEXT] [--provider P] [--kind K[,K]] [--from OWNER] [--task N[,N]] [--write FILE] [--no-register]   # the short brief of the agent that continues JOB after `STATUS: HANDOFF` (same status file, work folder, copy, tasks)
+python3 -I session-master-kit/master.py rules [--kind K[,K]] [--list]   # the hard rules for these kinds of job, word for word (tag `[for: art, board]` on a
+                                               # rule or heading; kinds = task_categories); --list: one line per rule with its kinds
 python3 -I session-master-kit/master.py brief-check JOB   # exit 1 while the brief file still has <placeholders>
                                                # from the brief template; 9.3.0: also registers the agent (agent-add) + load WARNING
 python3 -I session-master-kit/master.py keep-list [--names]   # 9.6.0: jobs no cleanup may delete (named in an OPEN question; status says NOT installed / ready to install / waiting)
@@ -63,12 +67,19 @@ python3 -I session-master-kit/master.py code-agents [FILE ...]   # 9.6.0: RUNNIN
 python3 -I session-master-kit/master.py status-all   # every not-done agent: status-file age + last STATUS/log line (1 line each);
                                                # 9.3.0: + UNREGISTERED status files (24 h, no final STATUS line), QUIET > 1 h
 python3 -I session-master-kit/master.py archive AGENT... | archive --orphaned-before YYYY-MM-DD   # hide old/orphaned agents (kept; procs --all shows them)
-python3 -I session-master-kit/master.py start-load    # 9.7.0: chars / ~tokens of every file loaded at session start (CLAUDE.md chain, handover, hard rules, skills, memory index) + total
+python3 -I session-master-kit/master.py start-load [--agents] [--days N]    # 9.7.0: chars / ~tokens of every file loaded at session start (CLAUDE.md chain, handover, hard rules, skills, memory index) + total
 python3 -I session-master-kit/master.py handover-age # minutes since the handover changed + files changed after it (HANDOVER STALE)
+python3 -I session-master-kit/master.py archive-state [--older-than DAYS] [--dry-run] [--only inbox,ledger,stats,procs,files]   # master-only: move old closed records into archive/
 python3 -I session-master-kit/master.py agent-hook   # PostToolUse hook on the Agent tool: auto agent-add (fails open)
 python3 -I session-master-kit/master.py stop-hook    # Stop hook: question to the user without a Q<n> -> reminder (fails open)
 python3 -I session-master-kit/master.py prompt-hook  # 10.1.0: UserPromptSubmit hook: plugin on_prompt texts -> additionalContext (fails open)
 python3 -I session-master-kit/master.py post-hook    # 10.1.0: PostToolUse hook: plugin on_post_tool + large-output nudge + optional auto-reindex (fails open)
+python3 -I session-master-kit/master.py session-hook | event-hook   # 10.1.0: SessionStart hook / observe-only lifecycle events (PreCompact, PostCompact, SessionEnd ...) for plugins and compaction (fail open)
+python3 -I session-master-kit/master.py lock-files JOB PATH... [--session ID] | unlock-files JOB [PATH...] | file-locks   # 10.5.0: advisory file claims between agents; agent-done releases them
+python3 -I session-master-kit/master.py fence   # 10.5.0: the current fencing token of the master lock
+python3 -I session-master-kit/master.py caffeine [MINUTES|stop|status]   # keep-awake process of the master (one per project)
+python3 -I session-master-kit/master.py dashboard [--port N] [--json]   # 10.5.0: web dashboard server; --json prints one snapshot and ends
+python3 -I session-master-kit/master.py after-demo-watch   # internal: the detached watcher that after-demo starts
 python3 -I session-master-kit/master.py version     # kit version (VERSION file; 9.3.0)
 python3 -I session-master-kit/master.py help [CMD]  # focused usage for one subcommand (avoids reading master.py)
 python3 -I session-master-kit/master.py plugin-api  # concise Plugin API cheat sheet (events, api.* methods, hooks)
@@ -80,22 +91,45 @@ python3 -I session-master-kit/master.py context-tune [--json] [--dry-run] [--led
                                                # Code's per-model autoCompactWindow; --apply MODEL makes the recommendation active; `--history [N] [--model M]` prints the trend
 python3 -I session-master-kit/master.py compact-ready [--json] [--transcript FILE]   # 10.10.0: READY / DEFERRED + reasons (running agents or processes,
                                                # unread inbox, stale handover, git merge in progress, recent activity) for the hard-limit compaction
-python3 -I session-master-kit/master.py copy JOB [--source DIR] [--dest DIR] | copies   # 10.10.0: own local copy per agent (any
-                                               # folder, no git; registry <state>/copies.json; config "copies": source, dir, test, ignore)
+python3 -I session-master-kit/master.py copy JOB [--source DIR] [--dest DIR] | copies [--overlap]   # 10.10.0: own local copy per agent (any
+                                               # folder, no git; registry <state>/copies.json; config "copies": source, dir, test, ignore,
+                                               # keep_both); --overlap: files changed in more than one open copy
+python3 -I session-master-kit/master.py copy-refresh JOB [--target DIR] [--keep-both] [--write-markers]
+                                               # brings the newer state of the target into an open copy and makes it the copy's base;
+                                               # conflicts are listed and nothing is written, unless --write-markers
 python3 -I session-master-kit/master.py merge-copies JOB... [--target DIR] [--test CMD | --no-test] [--test-end] [--dry-run] [--force] [--keep-both] [--verbose]
                                                # 10.10.0: each copy's changes -> three-way merge into the target, in order (no git);
                                                # tests after each; stops at the first conflict/failure; rerun = resume; no commit
+python3 -I session-master-kit/master.py sweep-work [--dry-run] [--grace-hours H]
+                                               # removes work folders and project copies of finished agents (also at agent-done and once per
+                                               # interval by the master's task loop); --dry-run lists every folder with size and reason;
+                                               # config "work_sweep": enabled, interval_hours (24), grace_hours (24); master-only unless --dry-run
+python3 -I session-master-kit/master.py maintenance [--dry-run] [--part NAME[,NAME]]
+                                               # runs the maintenance parts now (hooks, archive, logs, temp, stale, health); the master's task loop
+                                               # runs them once per interval; --dry-run lists what would be done and changes nothing;
+                                               # config "maintenance": enabled, interval_hours (24), parts, limits; master-only unless --dry-run
+python3 -I session-master-kit/master.py heavy run [--what TEXT] [--minutes N] [--quiet] [--wait SECONDS | --no-wait] -- COMMAND...
+                                               # runs a long test or benchmark in a machine-wide slot shared with the sessions of all projects:
+                                               # waits for its turn (first come first served), passes the exit code on, 75 = not free in time;
+                                               # one argument = a shell command line; --quiet: alone, and no agent starts of other projects
+python3 -I session-master-kit/master.py heavy start --what TEXT [--minutes N] [--quiet] [--wait SECONDS] | heavy end [ID] | heavy list [--json]
+                                               # holds the slot for this session until `heavy end`; after twice its announced time (60 min) it may be taken
+python3 -I session-master-kit/master.py machine [--json]   # live masters of all projects on this machine, their running agents and the heavy runs;
+                                               # config "machine": max_heavy_runs (1), max_agents (0 = off), heavy_commands (regexes for the hook)
 python3 -I session-master-kit/master.py helper status [--json] | helper ask [--backend B] [--model M] [--timeout S] [--system TEXT] [--json] PROMPT|- | helper index [--docs] [--code] [--limit N]
                                                # 10.10.0: optional local helper LLM (Ollama-compatible, "helper_llm", on when a backend is available):
                                                # status + latencies, one chat answer, embedding cache for search reranking (helper_llm.py)
 python3 -I session-master-kit/master.py platform-check   # v9: self-test of the OS helpers (locks, process table, keep-awake); exit 0 = OK
 python3 -I session-master-kit/master.py plugins [--check]   # 9.10.0: loaded/failed/disabled plugins (session-master-kit/plugins/*.py); --check: exit 1 on any problem
 python3 -I <kit checkout>/session-master-kit/master.py install PROJECT [--dry-run] [--prune]   # 10.0.0: install/upgrade into PROJECT/session-master-kit/ (keeps plugins/, briefs/, session-master-config.json); files that left the kit are listed, --prune moves them to .state/
+                                               # the installed kit is tested (--no-self-test skips it); a failure puts the previous version back,
+                                               # `install PROJECT --rollback` does so on request; exit 1 = failed, previous version back; 3 = incomplete
 python3 -I session-master-kit/master.py migrate [--from DIR] [--update-settings] [--dry-run]   # 10.0.0: move an older install (tools/session-master/ or
                                                # a forked folder) here: plugins, briefs, config; thin forwarders at the old paths
 Works on macOS, Linux and Windows (Python 3.8+, stdlib only); all OS differences are in platform_compat.py.
 Agents finish by writing `STATUS: DONE` (or `STATUS: FAILED <why>`) as the LAST line of their status file: procs/proc-wait/status-all
-then mark them done ("DONE (status file)") like agent-done.
+then mark them done ("DONE (status file)") like agent-done. `STATUS: HANDOFF` = stopped at the context limit: neither done nor
+failed, the job stays open for its successor (brief JOB --continue).
 
 Master-only (v8): the protected files (default handover, questions file, tasks file) and master.py's q-/t- writes.
 Master-only (blocked for other sessions while the master's process lives):
@@ -114,13 +148,27 @@ import sys
 import time
 
 
+def _kit_loader():
+	"""Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+	mod = sys.modules.get("smk_kit_loader")
+	if mod is None:
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")
+		mod = type(sys)("smk_kit_loader")
+		mod.__file__ = path
+		with open(path, encoding="utf-8") as f:
+			exec(compile(f.read(), path, "exec"), mod.__dict__)
+		sys.modules["smk_kit_loader"] = mod
+	return mod
+
+
+_KL = _kit_loader()
+
+
 def _include(name):
 	"""T62: run the sibling source file <name>.py inside this module's own namespace (master.py is split into master_*.py parts)."""
 	path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".py")
-	with open(path, encoding="utf-8") as f:
-		src = f.read()
 	doc = globals().get("__doc__")	# a part's own module docstring must not replace the help text
-	exec(compile(src, path, "exec"), globals())
+	exec(_KL.code(path), globals())
 	globals()["__doc__"] = doc
 
 # ======================================================================================================================
@@ -243,7 +291,7 @@ def _usage_missing(cmd, a):
 	if cmd in ("t-show", "q-show"):
 		return (cmd + " N", "N (a number, e.g. 12 or %s12)" % cmd[0].upper()) if len(a) != 1 or item_number(a[0]) is None else None
 	if cmd in ("brief", "brief-check"):
-		return (cmd + " JOB" + (" [--provider P] [--model M] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2] [--task N[,N]] [--register-only | --write FILE]" if cmd == "brief" else ""), "JOB") \
+		return (cmd + " JOB" + (" [--provider P] [--model M] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2] [--task N[,N]] [--register-only | --write FILE] [--kind K[,K]] [--continue]" if cmd == "brief" else ""), "JOB") \
 			if not a or a[0].startswith("-") else None
 	if cmd == "archive":
 		return ("archive JOB [JOB ...] [--keep-dir] | archive --orphaned-before DATE [--keep-dir]", "JOB") if not a else None
@@ -315,7 +363,7 @@ Registration methods on `api`:
   api.on_claim(func) / api.on_status(func)                  # 1-line summary printed on claim / status / status-all
   api.brief_pitfalls(func)                                  # func(job, model, board) -> str | list[str] added to brief
   api.config(default=None)                                  # plugin config block from session-master-config.json -> plugins.<name>
-  api.state_dir() / api.sqlite(filename="state.db")         # isolated state folder / sqlite3 connection
+  api.state_dir / api.sqlite(filename="state.db")         # isolated state folder / sqlite3 connection
   api.project_dir / api.kit_dir / api.state_root            # paths
 
 Kit events (PLUGIN_EVENTS):
@@ -363,7 +411,6 @@ _SUBMOD_EXPORTS = {
 	'_YN': 'ledger',
 	'_bad_value': 'ledger',
 	'_field_date': 'ledger',
-	'_git_diff_numstat': 'ledger',
 	'_insert_after_status': 'ledger',
 	'_legacy_q_load': 'ledger',
 	'_legacy_t_load': 'ledger',
@@ -448,7 +495,7 @@ def _submod(name):
 		_prev = sys.dont_write_bytecode
 		sys.dont_write_bytecode = True
 		try:
-			spec = importlib.util.spec_from_file_location("session_master_" + name, os.path.join(KIT_DIR, name + ".py"))
+			spec = _KL.spec("session_master_" + name, os.path.join(KIT_DIR, name + ".py"))
 			mod = importlib.util.module_from_spec(spec)
 			mod.M = sys.modules.get(__name__) or _SELF_PROXY
 			spec.loader.exec_module(mod)
@@ -531,12 +578,13 @@ def main():
 		sys.exit(help_command(args[1] if len(args) > 1 else None))
 	if cmd == "plugin-api":
 		sys.exit(plugin_api_cheatsheet())
-	if cmd == "install":	# 10.0.0: install PROJECT [--dry-run] [--prune]
-		rest = [a for a in args[1:] if a not in ("--dry-run", "--prune")]
+	if cmd == "install":	# 10.0.0: install PROJECT [--dry-run] [--prune] [--no-self-test] [--rollback]
+		rest = [a for a in args[1:] if a not in ("--dry-run", "--prune", "--no-self-test", "--rollback")]
 		if len(rest) != 1 or rest[0].startswith("-"):
-			sys.stderr.write("usage: master.py install PROJECT [--dry-run] [--prune]\n  missing or wrong: PROJECT (the project folder)\n")
+			sys.stderr.write("usage: master.py install PROJECT [--dry-run] [--prune] [--no-self-test] [--rollback]\n  missing or wrong: PROJECT (the project folder)\n")
 			sys.exit(2)
-		sys.exit(install_kit(rest[0], dry="--dry-run" in args, prune="--prune" in args))
+		sys.exit(install_kit(rest[0], dry="--dry-run" in args, prune="--prune" in args,
+		                     self_test="--no-self-test" not in args, rollback="--rollback" in args))
 	if cmd == "migrate":	# 10.0.0: migrate [--from DIR] [--update-settings] [--dry-run]
 		rest = [a for a in args[1:] if a not in ("--dry-run", "--update-settings")]
 		src = None
@@ -548,6 +596,9 @@ def main():
 		sys.exit(migrate(src, update_settings="--update-settings" in args, dry="--dry-run" in args))
 	if cmd == "plugins":	# 9.10.0: plugins [--check]
 		sys.exit(plugins_cmd("--check" in args[1:]))
+	if cmd in ("hook", "agent-hook", "stop-hook", "prompt-hook", "post-hook", "session-hook", "event-hook"):
+		global LOCK_WAIT
+		LOCK_WAIT = PC.state_files().HOOK_WAIT	# a hook never waits long: it skips its write
 	if cmd in ("prompt-hook", "post-hook", "session-hook", "event-hook"):	# 10.1.0: plugin hooks; fail open, always exit 0
 		try:
 			{"prompt-hook": prompt_hook, "post-hook": post_hook, "session-hook": session_hook, "event-hook": event_hook}[cmd]()
@@ -628,6 +679,9 @@ def main():
 		while len(rest) >= 2 and rest[0] in ("--tokens", "--model", "--kind", "--task", "--seconds", "--duration-ms", "--files", "--plus", "--minus", "--assets"):
 			opts[rest[0][2:].replace("-", "_")] = rest[1]
 			rest = rest[2:]
+		if rest:
+			sys.stderr.write("agent-done: unknown or incomplete option %s; nothing was changed\n" % " ".join(rest))
+			sys.exit(2)
 		agent_done(args[1], **opts)
 	elif cmd == "tokens":
 		tokens_report(args[args.index("--days") + 1] if "--days" in args else None)
@@ -645,15 +699,24 @@ def main():
 		print("yes" if not owner else f"no, master is {owner}")
 		sys.exit(0 if not owner else 1)
 	elif cmd == "hook":
-		try:
-			sys.exit(hook())
-		except SystemExit:
-			raise
-		except Exception:
-			sys.exit(0)
+		import io
+		payload = sys.stdin.read()	# kept, so that a retry during an install sees the same payload
+		for attempt in range(10):
+			sys.stdin = io.StringIO(payload)
+			try:
+				sys.exit(hook())
+			except SystemExit:
+				raise
+			except Exception:
+				if attempt == 9 or not install_pending():	# fail open, but not while the kit files are being replaced
+					sys.exit(0)
+				time.sleep(0.3)
 	else:
 		sys.exit(unknown_command_text(cmd))
 
 
 if __name__ == "__main__":
-	main()
+	try:
+		main()
+	except PC.state_files().LockTimeout as ex:
+		sys.exit("ERROR: %s" % ex)

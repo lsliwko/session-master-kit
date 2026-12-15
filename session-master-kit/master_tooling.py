@@ -41,6 +41,7 @@ AFTER_SEQ = os.path.join(STATE_DIR, "after-demo.seq")
 AFTER_LOG = os.path.join(STATE_DIR, "after-demo.log")
 AFTER_DONE = os.path.join(STATE_DIR, "after-demo-done.jsonl")
 AFTER_WATCH_LOCK = os.path.join(STATE_DIR, "after-demo-watcher.lock")
+AFTER_WATCH_PID = os.path.join(STATE_DIR, "after-demo-watcher.pid.json")	# {"pid", "lstart"} of the watcher that holds the lock
 
 
 def _read_json(path, default):
@@ -53,17 +54,28 @@ def _read_json(path, default):
 
 
 def _write_json(path, data):
-	"""Atomically write `data` as indented JSON."""
-	_write_json_atomic(path, data, indent=1)	# 10.8.1: unique tmp + fsync + replace_retry (was a shared "<path>.tmp")
+	"""Atomically write `data` as indented JSON; a damaged old file is backed up first, an unreadable one is not overwritten (OSError)."""
+	PC.state_files().write_json(path, data, indent=1, ensure_ascii=False)
 
 
 BUSY_RULES = json.loads(os.environ["AFTER_DEMO_BUSY"]) if os.environ.get("AFTER_DEMO_BUSY") else TOOLING.get("busy", [])	# env: tests only
 
 
+def own_folders(extra=()):
+	"""Folders whose processes belong to this project: the project, its state folder, the work-folder root of its agents, its working
+	copies (copies.json) and EXTRA."""
+	try:
+		copies = [e.get("path") for e in _submod("copies").read_registry().values() if isinstance(e, dict)]
+	except Exception:
+		copies = []
+	return [f for f in [REPO, STATE, _work_root()] + copies + list(extra) if isinstance(f, str) and f]
+
+
 def busy_matches(games_only=False):
-	"""Live processes that mean 'a demo is open' (TOOLING['busy']: {exe, regex, arg?}). Matched HERE on parsed `ps` output, never by a
-	pgrep pattern inside a shell command line: such a pattern matches the waiting shell itself (the pattern deadlocks)."""
-	found = []
+	"""Live processes that mean 'a demo is open' (TOOLING['busy']: {exe, regex, arg?, scope?}). Matched HERE on parsed `ps` output, never by a
+	pgrep pattern inside a shell command line: such a pattern matches the waiting shell itself (the pattern deadlocks). A process that
+	belongs to another project (PC.row_in_folders is False) counts only for a rule with "scope": "machine"."""
+	found, folders = [], None
 	flags = PC.regex_flags()
 	for r in proc_rows():
 		if r["pid"] == os.getpid() or not r["cmd"]:
@@ -77,9 +89,14 @@ def busy_matches(games_only=False):
 				continue
 			arg = b.get("arg")
 			text = " ".join(toks[1:]) if arg is None else (toks[arg] if len(toks) > arg else "")
-			if re.search(b["regex"], text):
-				found.append((r["pid"], r["cmd"][:110]))
-				break
+			if not re.search(b["regex"], text):
+				continue
+			if b.get("scope") != "machine":
+				folders = folders or own_folders()
+				if PC.row_in_folders(r, folders) is False:
+					continue
+			found.append((r["pid"], r["cmd"][:110]))
+			break
 	return found
 
 
@@ -90,15 +107,17 @@ def _log(msg):
 
 
 def _watcher_running():
-	"""True when the after-demo watcher process holds its lock."""
+	"""True when the after-demo watcher process holds its lock and the process it recorded (pid + start time) is alive; a probe of
+	another command that holds the lock for a moment does not count."""
 	fd = open(AFTER_WATCH_LOCK, "a+")
 	try:
 		if lock_try(fd):
 			lock_un(fd)
 			return False
-		return True
 	finally:
 		fd.close()
+	rec = _read_json(AFTER_WATCH_PID, {})
+	return isinstance(rec, dict) and bool(rec.get("pid")) and proc_alive(rec)
 
 
 def after_demo_add(cmd, pid=None, owner="master"):
@@ -110,10 +129,13 @@ def after_demo_add(cmd, pid=None, owner="master"):
 		lock_ex(g)
 		q = _read_json(AFTER_Q, [])
 		try:
-			seq = int(open(AFTER_SEQ).read().strip() or 0) + 1
+			last = int(open(AFTER_SEQ).read().strip() or 0)
 		except Exception:
-			seq = 1
-		open(AFTER_SEQ, "w").write(str(seq))
+			last = 0
+		sf = PC.state_files()
+		ids = [x.get("id") for x in q if isinstance(x, dict)] + [r.get("id") for _, r, _ in sf.read_jsonl(AFTER_DONE, sf.is_object, errors="replace") if r]
+		seq = max([last] + [i for i in ids if isinstance(i, int)]) + 1	# above every id in use, also when the counter file is damaged
+		sf.write_file(AFTER_SEQ, str(seq))
 		q.append({"id": seq, "cmd": cmd, "cwd": os.getcwd(), "pid": pid, "lstart": proc_start_time(pid) if pid else None,
 		          "from": owner, "added": time.strftime("%Y-%m-%d %H:%M:%S")})
 		_write_json(AFTER_Q, q)
@@ -139,6 +161,7 @@ def after_demo_watch():
 	"""Detached watcher: runs queued commands in order. Head entry waits for its PID, else for 'no demo open' for 2 polls in a row.
 	No time limit. Ends when the queue is empty (the next `after-demo` starts a new one)."""
 	poll = float(os.environ.get("AFTER_DEMO_POLL", "3"))
+	wait = float("inf")	# detached, nobody waits for it: a busy lock must not end it with commands left in the queue
 	wfd = open(AFTER_WATCH_LOCK, "a+")
 	for _ in range(10):
 		if lock_try(wfd):
@@ -146,10 +169,11 @@ def after_demo_watch():
 		time.sleep(0.3)
 	else:
 		return
+	_write_json(AFTER_WATCH_PID, {"pid": os.getpid(), "lstart": proc_start_time(os.getpid())})
 	_log(f"watcher pid {os.getpid()} started")
 	while True:
 		with open(GUARD, "a+") as g:
-			lock_ex(g)
+			lock_ex(g, wait)
 			q = _read_json(AFTER_Q, [])
 			if not q:
 				lock_un(wfd)	# released under the guard: an add that comes later starts a new watcher
@@ -165,17 +189,29 @@ def after_demo_watch():
 			while quiet < 2:
 				quiet = 0 if busy_matches() else quiet + 1
 				time.sleep(poll)
+		with open(GUARD, "a+") as g:
+			lock_ex(g, wait)
+			q = _read_json(AFTER_Q, [])
+			cur = next((x for x in q if x["id"] == e["id"]), None)
+			if cur is None:	# cleared while it waited
+				_log(f"#{e['id']} cancelled (removed from the queue), not run")
+				continue
+			if cur.get("started"):	# a watcher that died while running it already started it
+				_log(f"#{e['id']} was started by an earlier watcher, not run again")
+				_write_json(AFTER_Q, [x for x in q if x["id"] != e["id"]])
+				continue
+			cur["started"] = time.strftime("%Y-%m-%d %H:%M:%S")
+			_write_json(AFTER_Q, q)
 		_log(f"#{e['id']} start: {e['cmd']}")
 		cwd = e["cwd"] if os.path.isdir(e.get("cwd", "")) else REPO
 		with open(AFTER_LOG, "a") as lf:
 			rc = run_shell(e["cmd"], cwd, lf)
 		_log(f"#{e['id']} finished rc={rc}")
 		with open(GUARD, "a+") as g:
-			lock_ex(g)
+			lock_ex(g, wait)
 			q = [x for x in _read_json(AFTER_Q, []) if x["id"] != e["id"]]
 			_write_json(AFTER_Q, q)
-			with open(AFTER_DONE, "a") as f:
-				f.write(json.dumps({"id": e["id"], "cmd": e["cmd"], "rc": rc, "finished": time.strftime("%Y-%m-%d %H:%M:%S")}) + "\n")
+			PC.state_files().append_jsonl(AFTER_DONE, [{"id": e["id"], "cmd": e["cmd"], "rc": rc, "finished": time.strftime("%Y-%m-%d %H:%M:%S")}])
 		plugin_event("after_demo_done", id=e["id"], command=e["cmd"], rc=rc, owner=e.get("from"), log_path=AFTER_LOG,
 		             done_path=AFTER_DONE)	# 10.1.0 (in the detached watcher process)
 
@@ -216,6 +252,8 @@ def name_job_after_tasks(job, tasks):
 	"""T85: sub-agents should be named after the task numbers they serve. NON-breaking: the job is never renamed (callers pass the
 	same name to agent-done/agent-add); one hint line is printed when the job lacks a served task id."""
 	if not tasks:
+		if infer_tasks(job)[0]:	# the registry links the agent from the job name
+			return job
 		print("# master.py brief: hint: link the tasks with --task N[,N] and name jobs after them, e.g. t60-t63-%s" % job, file=sys.stderr)
 		return job
 	if any(not re.search(r"(?<![0-9a-z])t%d(?![0-9])" % n, job.lower()) for n in dict.fromkeys(tasks)):
@@ -223,21 +261,22 @@ def name_job_after_tasks(job, tasks):
 	return job
 
 
-def brief(job, model="mid", board=None, owner=None, register=True, continues=None, tasks=None, provider=None, reason=None, repo=None, register_only=False, write=None, work_dir=None, no_work_dir=False):
-	"""Create the brief skeleton for the sub-agent `job` from the brief template and, with `register`, register the agent.
-
-	The model tier is resolved for the target provider; top and deep tiers require `reason` and linked `tasks`, which are
-	recorded in the ledger. The template is filled with the job name, date, model, earlier status files (`continues` first),
-	configured pitfalls and, for another project (`repo`), its paths. The skeleton is written to the briefs directory (an existing
-	brief is printed, not overwritten) and the agent is added to the process registry.
-	With `register_only` nothing is written or printed except one line; with `write` (a file path) the skeleton goes to that file
-	(refused when it exists) instead of the briefs directory.
-	"""
-	check_job_name(job)
+def _brief_provider(provider, tasks):
+	"""Return the target provider of a brief (PROVIDER, else the session's); exit when it is unknown or may not run one of TASKS."""
 	# Resolve relative tiers in the target provider, independent of the master session's model.
 	provider = provider or session_provider() or P.env_provider_hint() or (read_lock() or {}).get("provider") or P.DEFAULT_PROVIDER
 	if provider not in P.PROVIDERS:
 		sys.exit("Unknown provider: " + str(provider))
+	for n in tasks or ():	# a task bound to one provider (t-set --only-provider) is briefed only for that provider, and only while it is usable
+		ok, why = _submod("ledger").task_provider_check(n, provider)
+		if not ok:
+			sys.exit(why)
+	return provider
+
+
+def _brief_model(job, model, provider, reason, tasks, register):
+	"""Return (model, text of the MODEL line) for the tier or model id MODEL; a top or deep tier needs REASON and, with REGISTER, TASKS
+	in the ledger, where the reason is recorded."""
 	settings = P.saved_settings(STATE, CONFIG)
 	tiers = P.model_tiers(CONFIG, settings)
 	requested = model.strip().lower() or "mid"
@@ -258,6 +297,127 @@ def brief(job, model="mid", board=None, owner=None, register=True, continues=Non
 				sys.exit("Each top or deep sub-agent task must exist in the task ledger")
 			ledger_append([{"kind": "t", "event": "model_reason", "id": n, "agent": job, "provider": provider,
 			                "model": model, "tier": tier, "reason": reason} for n in tasks])
+	return model, f"{model} (reason: {reason})" if tier else model
+
+
+CONTINUE_BRIEF = """You continue the job {job} in the project {repo}. An earlier agent stopped before the end ({state}); its work stays as it is.
+0. RULES: Read {rules} first (whole) and write `Hard rules read: {rules}` as a new line in the status file.
+1. Read the status file whole. Status file: {status}. Append to it, never overwrite it: one dated line per milestone.
+2. Read the original brief: {original}. Its goal, checks, limits and report format are valid for you too.
+3. Check the state before the first edit: the changed files the status file lists exist with the changes; every process it lists is
+   finished, or yours to watch or stop.
+4. Do NOT redo the steps the status file lists as done. Continue with "Open steps", in their order.
+5. WORK DIR: {work_dir}
+   COPY (the project copy the earlier agent edited): {copy}
+   TASKS: {tasks}
+6. When you finish: the report in the original brief's format; the LAST line of the status file is `STATUS: DONE` (or
+   `STATUS: FAILED <why>`; `STATUS: HANDOFF` when you reach the context limit yourself).
+7. MODEL: {model}
+"""
+
+
+def brief_continue(job, model=None, owner=None, register=True, tasks=None, provider=None, reason=None, write=None, kind=None):
+	"""Write the short brief of the agent that continues JOB after `STATUS: HANDOFF` (also FAILED, PARTIAL, or the owner session is gone).
+
+	Job name, status file, work folder, copy and tasks stay the same. The brief goes to briefs_dir/JOB-continue[-N].md (WRITE: to that
+	file; tooling.brief_write false: printed only). MODEL: else the MODEL line of the original brief, else `mid`. KIND: else the kinds
+	of the original brief. With REGISTER the successor replaces the registry entry and a line in the status file ends the handoff state.
+	"""
+	check_job_name(job)
+	old = next((e for e in reversed(read_procs()) if e.get("kind") == "agent" and job in (e.get("agent"), e.get("agent_id"))), {})
+	job = old.get("agent") or job
+	status = old.get("status") or PC.posix_path(os.path.join(TOOLING.get("status_dir", "docs/agent-status"), job + ".md"))
+	spath = status_abspath(status)
+	if not os.path.isfile(spath):
+		sys.exit(f"brief {job} --continue: no status file {status}: nothing to continue (use `brief {job}`)")
+	final = status_final(status) or ""
+	if final.startswith("STATUS: DONE"):
+		sys.exit(f"brief {job} --continue: the status file ends with `STATUS: DONE`; for follow-up work use `brief NEWJOB --continues {job}`")
+	state = agent_state(old) if old else "HANDOFF" if status_handoff(status) else "not registered"
+	if state == "RUNNING" and not old.get("archived"):
+		sys.exit(f"brief {job} --continue: the agent is still RUNNING; wait for `STATUS: HANDOFF` in {status}, or stop it and use "
+		         f"`archive {job} --force --keep-dir` first")
+	bdir = os.path.join(REPO, briefs_dir())
+	original = next((p for p in (os.path.join(bdir, job + ".md"), os.path.join(REPO, "tools", job, "brief.md")) if os.path.isfile(p)), None)
+	first = ""
+	if original:
+		with open(original, encoding="utf-8", errors="replace") as f:
+			first = f.read()
+	wpath = os.path.abspath(os.path.expanduser(write)) if write else os.path.join(bdir, job + "-continue.md")
+	if write and os.path.exists(wpath):
+		sys.exit(f"--write {write}: file exists, not overwritten (nothing written, nothing registered)")
+	n = 1
+	while os.path.exists(wpath):
+		n += 1
+		wpath = os.path.join(bdir, "%s-continue-%d.md" % (job, n))
+	kind = kind or next(iter(re.findall(r"rules --kind ([a-z,]+)", first)), None)
+	kinds = _submod("hard_rules").parse_kinds(kind) if kind else None
+	tasks = list(tasks or old.get("tasks") or [])
+	provider = _brief_provider(provider, tasks)
+	line = re.search(r"(?m)^\W*(?:\d+\.\s*)?\W*MODEL:\s*([A-Za-z0-9][^\n]*)$", first)
+	if model or not line:
+		display = _brief_model(job, model or "mid", provider, reason, tasks, register)[1]
+	else:
+		display = line.group(1).strip()
+	wdir = old.get("work_dir") if os.path.isdir(old.get("work_dir") or "") else make_work_dir(job)
+	text = CONTINUE_BRIEF.format(
+		job=job, repo=REPO, state=final or state, rules=_submod("hard_rules").rules_file(), status=status, model=display,
+		original=rel_repo_path(original) if original else "<path of the original brief>", work_dir=wdir or "none",
+		copy=_submod("copies").copy_path(job) or "none (work in the project as the original brief says)",
+		tasks=", ".join("T%d" % t for t in tasks) or "none linked")
+	if kinds:
+		text = _submod("hard_rules").brief_text(text, kinds)
+	if not write and not TOOLING.get("brief_write", True):
+		print(text)
+		where = "printed above"
+	else:
+		os.makedirs(os.path.dirname(wpath), exist_ok=True)
+		with open(wpath, "w", encoding="utf-8") as f:
+			f.write(text)
+		where = write or rel_repo_path(wpath)
+		print(f"# master.py brief: brief of the successor written to {where}")
+	if not original:
+		print(f"# master.py brief: no original brief of {job} found: fill its path in point 2", file=sys.stderr)
+	if not register:
+		return
+	if old.get("agent_id"):	# file claims the stopped agent made under its own id would block the successor
+		unlock_files(old["agent_id"], quiet=True)
+	owner = owner or (read_lock() or {}).get("name") or "master"
+	load_warnings(skip_agent=job)
+	agent_add(owner, job, f"continue {job} (registered by master.py brief, model {display.split(' ')[0]})", status, quiet=True, tasks=tasks,
+	          work_dir=wdir, fresh=True)
+	with open(spath, "rb") as f:
+		data = f.read()
+	nl = "\r\n" if b"\r\n" in data else "\n"
+	with open(spath, "a", encoding="utf-8", newline="") as f:
+		f.write((nl if data and not data.endswith(b"\n") else "") + "- %s successor briefed: %s%s" % (time.strftime("%Y-%m-%d %H:%M"), where, nl))
+	print(f"# master.py brief: registered agent {job} (owner {owner}, status file {status}): start a fresh agent with this brief now", file=sys.stderr)
+
+
+def brief(job, model="mid", board=None, owner=None, register=True, continues=None, tasks=None, provider=None, reason=None, repo=None, register_only=False, write=None, work_dir=None, no_work_dir=False, kind=None):
+	"""Create the brief skeleton for the sub-agent `job` from the brief template and, with `register`, register the agent.
+
+	The model tier is resolved for the target provider; top and deep tiers require `reason` and linked `tasks`, which are
+	recorded in the ledger. The template is filled with the job name, date, model, earlier status files (`continues` first),
+	configured pitfalls and, for another project (`repo`), its paths. The skeleton is written to the briefs directory (an existing
+	brief is printed, not overwritten) and the agent is added to the process registry.
+	With `register_only` nothing is written or printed except one line; with `write` (a file path) the skeleton goes to that file
+	(refused when it exists) instead of the briefs directory. With `kind` (`code` or `code,test`) the rules line names
+	`master.py rules --kind` instead of the whole hard-rules file.
+	"""
+	check_job_name(job)
+	# every exit that depends only on the arguments comes before the first side effect (work folder, ledger event, registry)
+	if write and not register_only and os.path.exists(os.path.abspath(os.path.expanduser(write))):
+		sys.exit(f"--write {write}: file exists, not overwritten (nothing written, nothing registered)")
+	if repo and not os.path.isdir(os.path.abspath(os.path.expanduser(repo))):
+		sys.exit(f"--repo {os.path.abspath(os.path.expanduser(repo))}: no such folder")
+	for c in [x for x in (continues or "").split(",") if x]:
+		cp = os.path.join(REPO, TOOLING.get("status_dir", "docs/agent-status"), c if c.endswith(".md") else c + ".md")
+		if not os.path.exists(cp):
+			sys.exit(f"--continues {c}: no status file {rel_repo_path(cp)}")
+	kinds = _submod("hard_rules").parse_kinds(kind) if kind is not None else None
+	provider = _brief_provider(provider, tasks)
+	model, display = _brief_model(job, model, provider, reason, tasks, register)
 	job = name_job_after_tasks(job, tasks)	# T85
 	wdir = make_work_dir(job, work_dir, no_work_dir)
 	tpl_path = os.path.join(REPO, TOOLING.get("template") or KIT_REL + "/templates/brief-template.md")
@@ -265,21 +425,23 @@ def brief(job, model="mid", board=None, owner=None, register=True, continues=Non
 	m = re.search(r"(?s)```\n(.*?)\n```", text)
 	if not m:
 		sys.exit(f"no ``` block in {tpl_path}")
-	b = m.group(1)
+	rules = _submod("hard_rules").rules_file()
+	b = m.group(1).replace("docs/hard-rules.md", rules)
 	if re.search(r"-\d{8}$", job):	# job already dated: no doubled date in the status file name
 		b = b.replace("<job>-<yyyymmdd>", job)
 	b = b.replace("<job>", job).replace("<yyyymmdd>", time.strftime("%Y%m%d"))
 	if wdir:
 		b = re.sub(r"<absolute path of [^\n<>]*(?:<[^\n<>]*>[^\n<>]*)*?/agents/" + re.escape(job) + ">", lambda _m: wdir, b)
 		print(f"# master.py brief: work dir {wdir}", file=sys.stderr)
+	if kinds:
+		b = _submod("hard_rules").brief_text(b, kinds, absolute=bool(repo))
 	if repo:	# T80: brief for work in ANOTHER repo/worktree; status file, registry and hard rules stay in this (coordination) project
 		repo = os.path.abspath(os.path.expanduser(repo))
 		if not os.path.isdir(repo):
 			sys.exit(f"--repo {repo}: no such folder")
 		b = b.replace("<Project> repo <absolute path>.", f"{os.path.basename(repo)} repo {repo} (work ONLY there; coordination project {REPO} holds the status file, registry and hard rules).")
-		b = b.replace("Read docs/hard-rules.md first", f"Read {os.path.join(REPO, 'docs/hard-rules.md')} first", 1)
+		b = b.replace(f"Read {rules} first", f"Read {os.path.join(REPO, rules)} first", 1)
 		b = b.replace("Status file: docs/agent-status/", f"Status file: {os.path.join(REPO, TOOLING.get('status_dir', 'docs/agent-status'))}/", 1)
-	display = f"{model} (reason: {reason})" if tier else model
 	b = re.sub(r"<(?:top \| sonnet \| haiku(?: \| fable)?|mid \| light \| top \| deep)>", lambda _m: display, b)
 	# earlier status files of this job / board
 	sdir = os.path.join(REPO, TOOLING.get("status_dir", "docs/agent-status"))
@@ -341,7 +503,7 @@ def brief(job, model="mid", board=None, owner=None, register=True, continues=Non
 	owner = owner or (read_lock() or {}).get("name") or "master"
 	load_warnings(skip_agent=job)
 	try:
-		agent_add(owner, job, f"brief {job} (registered by master.py brief, model {model})", status, quiet=True, tasks=tasks, work_dir=wdir)
+		agent_add(owner, job, f"brief {job} (registered by master.py brief, model {model})", status, quiet=True, tasks=tasks, work_dir=wdir, job_kind=(kind or "").split(",")[0] or None)
 		print(f"# master.py brief: registered agent {job} (owner {owner}, status file {status}"
 		      + (", tasks " + ",".join("T%d" % n for n in tasks) if tasks else "") + f"); `agent-done {job}` when it finishes", file=sys.stderr)
 	except Exception as ex:
@@ -430,10 +592,11 @@ def _dir_size_text(path, limit=200000):
 	return f"{n} files, {size / 1048576:.1f} MB"
 
 
-def remove_work_dir(path):
+def remove_work_dir(path, root=None):
 	"""Delete the agent work folder PATH when it is a real folder strictly inside the configured root (never the root, never through a
-	symlink, never the root of the filesystem, the home, the project or the state folder). Returns the line to print."""
-	root = _work_root()
+	symlink, never the root of the filesystem, the home, the project or the state folder). Returns the line to print.
+	ROOT replaces the configured work root (the sweep uses it for project copies)."""
+	root = root or _work_root()
 	if not root or not path:
 		return f"work dir kept (no configured root): {path}"
 	rr = os.path.realpath(root)
@@ -527,6 +690,8 @@ def close_status(job, reason):
 	p = job if os.path.isfile(job) else os.path.join(sdir, job + ".md")
 	if not os.path.isfile(p):
 		sys.exit("close-status: no status file %s" % rel_repo_path(p))
+	if not _under(os.path.abspath(p), sdir):
+		sys.exit("close-status: %s is not inside the status folder %s" % (rel_repo_path(p), rel_repo_path(sdir)))
 	if _looks_finished(p):
 		print("close-status: %s already ends with a STATUS line: unchanged" % rel_repo_path(p))
 		return
@@ -578,7 +743,7 @@ def close_candidates(days=None):
 		for e in done:
 			if re.search(r"(?<![\w-])(" + re.escape(job) + "|" + re.escape(_job_key(job)) + r")(?![\w-])", e) and len(_job_key(job)) >= 6:
 				why.append("T%d done" % t_num(e))
-		if now - t > 86400:
+		if now - t > 86400 and not status_handoff(p):	# a handed-off job waits for its successor
 			why.append("quiet %d h" % ((now - t) // 3600))
 		if why:
 			out.append((job, p, why))
@@ -599,11 +764,14 @@ def _nag_once(rows, hours=24):
 		for r in fresh:
 			seen[r[0]] = now
 		return {k: v for k, v in seen.items() if now - v < 7 * 86400}
+	sf = PC.state_files()
 	try:
 		locked_json_update(path, update)
+	except sf.LockTimeout:
+		pass	# nothing was recorded: the next call announces it
 	except Exception:
 		if not fresh:
-			update({})
+			update(sf.read_json(path, {}, dict))
 	return fresh
 
 
@@ -769,16 +937,44 @@ def context_cap_line():
 		return
 	if not context_cap_installed(prov):
 		print("CONTEXT CAP hook NOT installed (no context-cap-hook.py in %s): sub-agents are never told to finish at the cap; "
-		      "merge %s of the kit into %s" % (", ".join(os.path.relpath(f, REPO) if PC.path_under(f, REPO) else f
+		      "merge %s of the kit into %s, or set \"context_cap_hook\": \"off\" in the configuration file for no cap" % (", ".join(os.path.relpath(f, REPO) if PC.path_under(f, REPO) else f
 		                                                 for f in prov.settings_files(REPO)), prov.CONTEXT_CAP_EXAMPLE, prov.HOOKS_FILE))
+
+
+def tier_question_lines():
+	"""claim: one open question per enabled provider whose tier table lacks a usable model (P.tier_gaps), with a recommendation per tier.
+
+	Enabled providers = general settings "enabled_providers" unless "follow_master_only" (default true) or none is saved: then the
+	session's provider. The question's Where field `tier-models:PROVIDER:TIERS` is the key: no second question while one for the
+	provider is open, none again for the same tier set once answered. Nothing is configured automatically."""
+	settings = P.saved_settings(STATE, CONFIG)
+	saved = [p for p in dict.fromkeys(settings.get("enabled_providers") or []) if p in P.PROVIDERS]
+	enabled = [session_provider() or P.DEFAULT_PROVIDER] if settings.get("follow_master_only", True) or not saved else saved
+	_, opn, ans = q_load()
+	for pid in enabled:
+		gaps = P.tier_gaps(pid, CONFIG, settings)
+		if not gaps:
+			continue
+		key = "tier-models:%s:%s" % (pid, ",".join(gaps))
+		prefix = "tier-models:%s:" % pid
+		if any(q_field(e, "Where").startswith(prefix) for e in opn) or any(q_field(e, "Where") == key for e in ans):
+			continue
+		cur = P.model_tiers(CONFIG, settings).get(pid) or {}
+		rec = "; ".join("%s=%s" % (t, m or "no listed model fits") for t, m in gaps.items())
+		now = "; ".join("%s=%s" % (t, cur.get(t) or "unset") for t in gaps)
+		text = ("Provider %s has no usable model for tier(s) %s. Which models should it use? (a) use the recommendation: %s; "
+		        "(b) keep the current names: %s. To apply (a) set model_tiers.%s in session-master-config.json or in the dashboard "
+		        "Providers settings; nothing is set automatically." % (pid, ", ".join(gaps), rec, now, pid))
+		q_add(text, board=pid, where=key, title="Model tiers for %s: %s" % (pid, ", ".join(gaps)),
+		      default="a" if all(gaps.values()) else "b")
 
 
 def lessons_claim_lines():
 	"""claim: 9.6.0 lines (each best effort)."""
-	for fn in (lambda: close_lines(claim_view=True), context_cap_line, build_hint, ledger_hint):
+	for fn in (lambda: close_lines(claim_view=True), context_cap_line, build_hint, ledger_hint, tier_question_lines):
 		try:
 			fn()
-		except Exception:
+		except (Exception, SystemExit):
 			pass
 
 
@@ -885,7 +1081,7 @@ def _caffeine_locked(argv, minutes, quiet):
 	"""Body of caffeine(), run under the caffeine lock: reuse a running keep-awake that covers MINUTES, else restart it."""
 	st = _read_json(CAFFEINE, {})
 	pid, until = st.get("pid"), st.get("until", 0)
-	running = keepawake_alive(pid)
+	running = keepawake_alive(pid, st.get("lstart"))
 	want = time.time() + minutes * 60
 	if minutes and running and until >= want - 120:	# already covers the next MINUTES (2 min slack: no restart on every call)
 		return
@@ -899,8 +1095,10 @@ def _caffeine_locked(argv, minutes, quiet):
 		if not quiet:
 			print("caffeine: stopped")
 		return
+	if "-c" in argv:	# a Python child: the process list shows the project it belongs to
+		argv = argv + [PROJECT]
 	p = subprocess.Popen(argv, **detach_kwargs(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-	_write_json(CAFFEINE, {"pid": p.pid, "until": want})
+	_write_json(CAFFEINE, {"pid": p.pid, "lstart": proc_start_time(p.pid), "until": want})
 	if not quiet:
 		print(f"caffeine: machine kept awake until {time.strftime('%H:%M', time.localtime(want))} (pid {p.pid})")
 
@@ -1252,6 +1450,8 @@ def tooling_main(cmd, args):
 			if args:
 				sys.exit(f"usage: master.py {cmd} N [--reason {'|'.join(_submod('ledger').REWORK_REASONS)}] [--note TEXT]")
 			item_reopen(k, n, check_choice(reason, _submod("ledger").REWORK_REASONS, "--reason") if k == "t" else reason, note)
+	elif cmd == "t-trace":	# whole stored history of one task (task_trace.py)
+		_submod("task_trace").command(args)
 	elif cmd in ("t-show", "q-show") and len(args) == 1 and args[0].lstrip("QqTt").isdigit():	# T80
 		_submod("ledger").item_show(cmd[0], int(args[0].lstrip("QqTt")))
 	elif cmd in ("t-set", "t-redo", "t-spend", "t-wait", "t-link", "t-size", "t-check", "q-cost", "q-rule"):	# 10.2.0
@@ -1263,7 +1463,7 @@ def tooling_main(cmd, args):
 	elif cmd == "ledger-import":
 		ledger_import()
 	elif cmd == "t-add":
-		usage = 'usage: master.py t-add --title "short title" [--source S] [--added YYYY-MM-DD] [--category C] [--batch ID] [--project NAME] "task"'
+		usage = 'usage: master.py t-add --title "short title" [--source S] [--added YYYY-MM-DD] [--category C] [--batch ID] [--project NAME] [--only-provider PROVIDER] "task"'
 		literal = None
 		if "--" in args:	# everything after a bare "--" is task text, even if it starts with "-"
 			k = args.index("--")
@@ -1272,19 +1472,34 @@ def tooling_main(cmd, args):
 		category, batch = _opt(args, "--category", usage=usage), _opt(args, "--batch", usage=usage)	# 10.2.0
 		project = _opt(args, "--project", usage=usage)	# 10.9.0
 		project = _submod("ledger")._project_arg(project) if project else None
+		only_provider = _opt(args, "--only-provider", usage=usage)
+		if only_provider and _submod("ledger")._only_provider_arg(only_provider) == "none":
+			sys.exit("usage: --only-provider needs a provider id (none only clears it with t-set)")
+		only_provider = _submod("ledger")._only_provider_arg(only_provider) if only_provider else None
 		if literal is not None:
 			args = args + literal
 			if not args or not title:
 				sys.exit(missing_args_text(usage, title, args, "task text"))
 		elif not args or not title or args[0].startswith("-"):
 			sys.exit(missing_args_text(usage, title, args, "task text"))
-		t_add(" ".join(args), title, source, added, check_choice(category, _submod("ledger").T_CATEGORIES, "--category"), batch, project)
+		t_add(" ".join(args), title, source, added, check_choice(category, _submod("ledger").T_CATEGORIES, "--category"), batch, project, only_provider)
 	elif cmd == "t-list":
 		project = _opt(args, "--project")	# 10.9.0
+		only_provider = _opt(args, "--only-provider")
 		if project and "--unassigned" in args:
-			sys.exit("usage: master.py t-list [--all] [--full] [--paused] [--project NAME | --unassigned]")
+			sys.exit("usage: master.py t-list [--all] [--full | --flat] [--paused] [--project NAME | --unassigned] [--only-provider PROVIDER]")
 		t_list("--all" in args, "--full" in args, _submod("ledger")._project_arg(project) if project else None,
-		       paused_only="--paused" in args, unassigned="--unassigned" in args)
+		       paused_only="--paused" in args, unassigned="--unassigned" in args,
+		       only_provider=_submod("ledger")._only_provider_arg(only_provider) if only_provider else None, flat="--flat" in args)
+	elif cmd == "t-provider-check":	# exit 1 with the reason when PROVIDER may not run one of the tasks N[,N] (bound to another provider, or BLOCKED)
+		provider = _opt(args, "--provider")
+		if not provider or len(args) != 1 or not re.fullmatch(r"[Tt]?\d+(,[Tt]?\d+)*", args[0]):
+			sys.exit("usage: master.py t-provider-check --provider PROVIDER N[,N]")
+		for n in [int(x.lstrip("Tt")) for x in args[0].split(",")]:
+			ok, why = _submod("ledger").task_provider_check(n, provider.strip().lower())
+			if not ok:
+				sys.exit(why)
+		print("ok")
 	elif cmd in ("t-project", "q-project"):	# 10.10.0
 		_submod("ledger").project_cmd(cmd, args)
 	elif cmd == "push-record":	# 10.10.0
@@ -1300,7 +1515,16 @@ def tooling_main(cmd, args):
 		if not args or not args[0].lstrip("Tt").isdigit():
 			sys.exit("usage: master.py t-prerelease N [NOTE]")
 		_submod("ledger").t_prerelease(int(args[0].lstrip("Tt")), " ".join(args[1:]))
-	elif cmd == "t-release":	# 10.10.0: close every DONE, PRE-RELEASE task
+	elif cmd == "t-postrelease":	# paused until the next release is completed
+		if not args or not args[0].lstrip("Tt").isdigit():
+			sys.exit("usage: master.py t-postrelease N [NOTE]")
+		_submod("ledger").t_postrelease(int(args[0].lstrip("Tt")), " ".join(args[1:]))
+	elif cmd == "t-block":	# waits for questions or other tasks; free again by itself
+		on = _opt(args, "--on")
+		if not on or not args or not args[0].lstrip("Tt").isdigit():
+			sys.exit("usage: master.py t-block N --on Q416[,T271...] [NOTE]")
+		_submod("ledger").t_block(int(args[0].lstrip("Tt")), on, " ".join(args[1:]))
+	elif cmd == "t-release":	# 10.10.0: close every DONE, PRE-RELEASE task; reopens PAUSED (POST-RELEASE) tasks
 		project = _opt(args, "--project")
 		_submod("ledger").t_release(_submod("ledger")._project_arg(project) if project is not None else None, " ".join(args))
 	elif cmd in ("t-pause", "t-resume"):
@@ -1413,8 +1637,10 @@ def tooling_main(cmd, args):
 	elif cmd == "status-all":
 		status_all()
 		plugin_print("status")
-	elif cmd == "start-load":	# 9.7.0
-		start_load()
+	elif cmd == "start-load":	# 9.7.0; --agents / --days N: measured base context + hints
+		start_load_report(args)
+	elif cmd == "rules":	# the hard rules for one or more kinds of job (hard_rules.py)
+		sys.exit(_submod("hard_rules").cli(args))
 	elif cmd == "handover-age":
 		a = handover_age()
 		if not a:
@@ -1423,9 +1649,10 @@ def tooling_main(cmd, args):
 			handover_stale_line(always=True)
 	elif cmd == "archive" and args:
 		keep_dir = "--keep-dir" in args
-		args = [a for a in args if a != "--keep-dir"]
+		force = "--force" in args
+		args = [a for a in args if a not in ("--keep-dir", "--force")]
 		before = _opt(args, "--orphaned-before")
-		archive(tuple(args), before, keep_dir=keep_dir)
+		archive(tuple(args), before, keep_dir=keep_dir, force=force)
 	elif cmd == "fence":
 		print(current_fence_token())
 	elif cmd == "context-tune":	# 10.9.0
@@ -1436,7 +1663,13 @@ def tooling_main(cmd, args):
 		sys.exit(_submod("helper_llm").cli(args, CONFIG, STATE, PROJECT))
 	elif cmd == "archive-state":
 		_submod("archiver").cli(args)
-	elif cmd in ("copy", "copies", "merge-copies"):	# 10.10.0: per-agent clones and their 3-way merge (copies.py)
+	elif cmd == "sweep-work":	# periodic clean-up of finished agents' work folders and copies (work_sweep.py)
+		sys.exit(_submod("work_sweep").cli(args))
+	elif cmd == "maintenance":	# the periodic maintenance parts by hand (maintenance.py)
+		sys.exit(_submod("maintenance").cli(args))
+	elif cmd in ("heavy", "machine"):	# heavy runs and live masters of all projects on this machine (machine_runs.py)
+		sys.exit(_submod("machine_runs").cli(cmd, args))
+	elif cmd in ("copy", "copies", "copy-refresh", "merge-copies"):	# 10.10.0: per-agent clones and their 3-way merge (copies.py)
 		sys.exit(_submod("copies").cli(cmd, args))
 	elif cmd in ("agent-hook", "stop-hook"):	# hooks: fail open, always exit 0
 		try:
@@ -1449,11 +1682,12 @@ def tooling_main(cmd, args):
 		reg = "--no-register" not in args
 		args = [a for a in args if a != "--no-register"]
 		task = _opt(args, "--task")	# 10.2.0
-		model = _opt(args, "--model", "mid")
+		model = _opt(args, "--model")
 		reason = _opt(args, "--model-reason") or _opt(args, "--fable-reason")
 		register_only = "--register-only" in args	# 10.10.0
 		no_wd = "--no-work-dir" in args
-		args = [a for a in args if a not in ("--register-only", "--no-work-dir")]
+		successor = "--continue" in args
+		args = [a for a in args if a not in ("--register-only", "--no-work-dir", "--continue")]
 		wd_opt = _opt(args, "--work-dir")
 		write = _opt(args, "--write")
 		if register_only and write:
@@ -1461,11 +1695,17 @@ def tooling_main(cmd, args):
 		if register_only and not reg:
 			sys.exit("--register-only with --no-register does nothing")
 		board, owner, continues = _opt(args, "--board"), _opt(args, "--from"), _opt(args, "--continues")
-		provider, repo = _opt(args, "--provider"), _opt(args, "--repo")
+		provider, repo, kind = _opt(args, "--provider"), _opt(args, "--repo"), _opt(args, "--kind")
 		if args:
 			sys.exit("usage: master.py brief JOB [options] (see master.py help brief); unknown argument(s): " + " ".join(args) + "; nothing registered")
-		brief(job, model, board, owner, reg, continues, parse_tasks(task) if task else None, provider=provider, reason=reason, repo=repo,
-		      register_only=register_only, write=write, work_dir=wd_opt, no_work_dir=no_wd)
+		if successor:
+			if board or continues or repo or register_only or wd_opt or no_wd:
+				sys.exit("--continue keeps the job's status file, work folder, copy and tasks: only --model, --model-reason, --provider, --kind, "
+				         "--from, --task, --write and --no-register go with it; nothing registered")
+			brief_continue(job, model, owner, reg, parse_tasks(task) if task else None, provider=provider, reason=reason, write=write, kind=kind)
+			return True
+		brief(job, model or "mid", board, owner, reg, continues, parse_tasks(task) if task else None, provider=provider, reason=reason, repo=repo,
+		      register_only=register_only, write=write, work_dir=wd_opt, no_work_dir=no_wd, kind=kind)
 	elif cmd == "brief-check" and len(args) == 1:
 		brief_check(args[0])
 	else:

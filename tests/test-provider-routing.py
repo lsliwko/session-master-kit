@@ -48,7 +48,8 @@ class TestRouting(unittest.TestCase):
         """Check: opencode."""
         self.assertEqual(self.p.opencode_selected_model(), "")
         self.assertEqual(self.p.detect_provider_cmd("node /tmp/opencode-ai/bin/opencode run"), "opencode")
-        with mock.patch.object(self.p.shutil, "which", side_effect=lambda name: name == "/opt/homebrew/bin/opencode"):
+        with mock.patch.object(self.p.PC, "PLATFORM", "darwin"), \
+                mock.patch.object(self.p.shutil, "which", side_effect=lambda name: name == "/opt/homebrew/bin/opencode"):
             self.assertTrue(self.p.detect_provider_available("opencode"))
         db = self.root / "opencode/opencode.db"
         db.parent.mkdir()

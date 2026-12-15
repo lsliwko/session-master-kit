@@ -13,24 +13,21 @@ import sys
 import time
 
 
-def _load_platform_compat():
-	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
-	mod = sys.modules.get("smk_platform_compat")
+def _kit_loader():
+	"""Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+	mod = sys.modules.get("smk_kit_loader")
 	if mod is None:
-		import importlib.util as _ilu
-		prev = sys.dont_write_bytecode
-		sys.dont_write_bytecode = True
-		try:
-			spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
-			mod = _ilu.module_from_spec(spec)
-			sys.modules["smk_platform_compat"] = mod
-			spec.loader.exec_module(mod)
-		finally:
-			sys.dont_write_bytecode = prev
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")
+		mod = type(sys)("smk_kit_loader")
+		mod.__file__ = path
+		with open(path, encoding="utf-8") as f:
+			exec(compile(f.read(), path, "exec"), mod.__dict__)
+		sys.modules["smk_kit_loader"] = mod
 	return mod
 
 
-PC = _load_platform_compat()
+_KL = _kit_loader()
+PC = _KL.load("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"), shared=True)
 
 IN_USE_DAYS = 7
 THROTTLE_SECONDS = 600
@@ -93,19 +90,7 @@ def check_provider(entry):
 
 def _read_rows(path):
 	"""Return the JSON rows of the ledger PATH (missing file = no rows; bad lines are skipped)."""
-	rows = []
-	try:
-		with open(path, encoding="utf-8") as f:
-			for line in f:
-				try:
-					row = json.loads(line)
-				except ValueError:
-					continue
-				if isinstance(row, dict):
-					rows.append(row)
-	except OSError:
-		pass
-	return rows
+	return PC.state_files().read_rows(path)
 
 
 def _replay(rows):
@@ -151,22 +136,19 @@ def _note_text(entry, provider, gap):
 
 def _append(path, row):
 	"""Append one compact JSON event to the ledger PATH and fsync it."""
-	os.makedirs(os.path.dirname(path), exist_ok=True)
-	with open(path, "a", encoding="utf-8", newline="\n") as f:
-		f.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
-		f.flush()
-		os.fsync(f.fileno())
+	PC.state_files().append_jsonl(path, [row], fsync=True, ensure_ascii=False, separators=(",", ":"))
 
 
-def _locked(path):
-	"""Return an open exclusive lock file for the ledger PATH (best effort; released on close)."""
-	os.makedirs(os.path.dirname(path), exist_ok=True)
-	f = open(path + ".self-test.lock", "a+")
+def _locked(path, lock_path=None):
+	"""Return an open exclusive lock file for the ledger PATH, LOCK_PATH when given (best effort; released on close)."""
+	lock_path = lock_path or path + ".self-test.lock"
+	os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+	f = open(lock_path, "a+")
 	PC.lock_best_effort(f)
 	return f
 
 
-def evaluate(catalog, stats_rows, notes_path, now=None):
+def evaluate(catalog, stats_rows, notes_path, now=None, lock_path=None):
 	"""Run the self-test: open one note per new gap, close notes whose gap is fixed.
 
 	Returns {"checked_at", "providers": [{"id", "status": "OK"|"GAP"|"UNUSED", "gaps", "notes": {gap: id}}], "changed"}.
@@ -175,7 +157,7 @@ def evaluate(catalog, stats_rows, notes_path, now=None):
 	stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
 	in_use = providers_in_use(stats_rows, now)
 	by_id = {c["id"]: c for c in catalog}
-	lock = _locked(notes_path)
+	lock = _locked(notes_path, lock_path)
 	try:
 		rows = _read_rows(notes_path)
 		open_notes = {}
@@ -242,11 +224,10 @@ def run_throttled(catalog, stats_rows, notes_path, state_dir, now=None, interval
 				return dict(last["result"], changed=False)
 		except (OSError, ValueError, TypeError):
 			pass
-	result = evaluate(catalog, stats_rows, notes_path, now)
+	# the improvement-notes plugin appends under this lock file: one lock for both writers of the ledger
+	result = evaluate(catalog, stats_rows, notes_path, now, os.path.join(state_dir, "plugins", "master_notes", "master-notes-ledgers.lock"))
 	try:
-		os.makedirs(state_dir, exist_ok=True)
-		with open(path, "w", encoding="utf-8") as f:
-			json.dump({"ts": now, "result": result}, f)
+		PC.state_files().write_json(path, {"ts": now, "result": result})
 	except OSError:
 		pass
 	return result

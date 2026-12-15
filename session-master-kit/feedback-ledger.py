@@ -21,6 +21,7 @@ Config: session-master-kit/session-master-config.json (or the older .claude/sess
    "verify": "python3 tools/check.py {target} {files}",   check command template (string, or {"TARGET": "...", "*": "..."})
    "verify_timeout": 600}
   {target} = the target, {file} = target file, {files} = the item files of the target (OPEN/FAIL/PASS, space separated).
+  The template is split into words and run without a shell; a word that is exactly {files} becomes one argument per item file.
   Exit 0 = pass. Optional per-file lines `FAIL <item file name> ...` on stdout mark single items; exit != 0 without such lines fails all.
   Env FEEDBACK_DIR overrides "dir". Paths are relative to the project (the folder above session-master-kit/; elsewhere
   $CLAUDE_PROJECT_DIR, default: the current directory).
@@ -40,27 +41,29 @@ Usage:
                                                    to 8 targets without a job); fails open on any error
 FILE = item file name (with or without .json) or full path.
 """
-import datetime, glob, json, os, shlex, subprocess, sys, time
+import datetime, glob, json, os, shlex, shutil, subprocess, sys, time
+
+try:
+	sys.stdout.reconfigure(encoding="utf-8", errors="replace")	# cp1252 consoles
+except Exception:
+	pass
 
 
-def _load_platform_compat():
-	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
-	mod = sys.modules.get("smk_platform_compat")
+def _kit_loader():
+	"""Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+	mod = sys.modules.get("smk_kit_loader")
 	if mod is None:
-		import importlib.util as _ilu
-		prev = sys.dont_write_bytecode
-		sys.dont_write_bytecode = True
-		try:
-			spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
-			mod = _ilu.module_from_spec(spec)
-			sys.modules["smk_platform_compat"] = mod
-			spec.loader.exec_module(mod)
-		finally:
-			sys.dont_write_bytecode = prev
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")
+		mod = type(sys)("smk_kit_loader")
+		mod.__file__ = path
+		with open(path, encoding="utf-8") as f:
+			exec(compile(f.read(), path, "exec"), mod.__dict__)
+		sys.modules["smk_kit_loader"] = mod
 	return mod
 
 
-PC = _load_platform_compat()
+_KL = _kit_loader()
+PC = _KL.load("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"), shared=True)
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 # 10.0.0: installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
@@ -76,7 +79,7 @@ def _providers():
 	sys.dont_write_bytecode = True
 	mod = None
 	try:
-		spec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers", "__init__.py"))
+		spec = _KL.spec("session_master_providers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers", "__init__.py"))
 		mod = importlib.util.module_from_spec(spec)
 		spec.loader.exec_module(mod)
 	except Exception:
@@ -136,29 +139,61 @@ def load():
 		_STATE["read_failed"] = True
 		led = {}
 	_STATE["snapshot"] = json.dumps(led, indent=1, sort_keys=True)
+	_STATE["base"] = json.loads(_STATE["snapshot"])
 	return led
 
 
-def save(led):
-	"""Write the ledger atomically (unique temp name, retry on Windows sharing violations), only when it changed since load() and the file was readable."""
+def _merge_into_disk(led):
+	"""Return the ledger as it is on disk now with the fields this process changed since load() applied; another command that saved
+	in between keeps its changes. A new item is taken whole."""
+	try:
+		with open(LEDGER, encoding="utf-8") as f:
+			disk = json.load(f)
+		if not isinstance(disk, dict):
+			return led
+	except (OSError, ValueError):
+		return led
+	base = _STATE.get("base") or {}
+	for k, e in led.items():
+		b, d = base.get(k), disk.get(k)
+		if not isinstance(b, dict) or not isinstance(d, dict):
+			disk[k] = e
+			continue
+		for fld, v in e.items():
+			if b.get(fld) != v:
+				d[fld] = v
+	return disk
+
+
+def save(led, wait=None):
+	"""Write the ledger atomically (unique temp name, retry on Windows sharing violations), only when it changed since load() and the
+	file was readable. Raises OSError when the lock is not free within WAIT seconds (default state_files.COMMAND_WAIT)."""
 	text = json.dumps(led, indent=1, sort_keys=True)
 	if _STATE["read_failed"] or text == _STATE["snapshot"]:
 		return
-	mod = _providers()
-	if mod:
-		mod.write_atomic(LEDGER, text)
-	else:
-		os.makedirs(FDIR, exist_ok=True)
-		tmp = "%s.tmp.%d" % (LEDGER, os.getpid())
-		with open(tmp, "w", encoding="utf-8") as f:
-			f.write(text)
-		PC.replace_atomic(tmp, LEDGER)
+	sf = PC.state_files()
+	with sf.locked(LEDGER, sf.COMMAND_WAIT if wait is None else wait):
+		merged = dict(_merge_into_disk(led))
+		led.clear()
+		led.update(merged)
+		text = json.dumps(led, indent=1, sort_keys=True)
+		sf.write_json(LEDGER, led, indent=1, sort_keys=True)
 	_STATE["snapshot"] = text
 
 
-def _quote(text):
-	"""Quote TEXT as one shell argument for the platform shell (POSIX quoting; cmd.exe quoting on Windows)."""
-	return PC.quote_arg(text)
+def _verify_argv(tpl, target, tfile, paths):
+	"""Return the verify command as an argument list (it runs without a shell): TPL is split into words and each placeholder is
+	filled inside its word, so item names from a feedback file are never interpreted by a shell; a word that is exactly {files}
+	becomes one argument per item file."""
+	argv = []
+	for w in PC.split_command(tpl):
+		if len(w) > 1 and w[0] == w[-1] == '"':
+			w = w[1:-1]	# Windows split keeps the quotes
+		if w == "{files}":
+			argv.extend(paths)
+		else:
+			argv.append(w.replace("{target}", target).replace("{file}", tfile).replace("{files}", " ".join(paths)))
+	return argv
 
 
 def dig(d, path, default=""):
@@ -237,8 +272,14 @@ def verify(led, targets):
 			rc_all = 1
 			continue
 		tf = led[files[-1]].get("file") or t
-		cmd = tpl.replace("{target}", _quote(t)).replace("{file}", _quote(tf)) \
-		         .replace("{files}", " ".join(_quote(os.path.join(FDIR, f)) for f in files))
+		cmd = _verify_argv(tpl, t, tf, [os.path.join(FDIR, f) for f in files])
+		if not shutil.which(cmd[0] if cmd else ""):	# a shell builtin or alias: the platform shell runs it, with the item names quoted
+			if PC.is_windows() and any(c in "".join(cmd) for c in '&|<>^%"'):
+				print("%s: verify command is not an executable and an item name has shell characters; not run" % t)
+				rc_all = 1
+				continue
+			cmd = tpl.replace("{target}", PC.quote_arg(t)).replace("{file}", PC.quote_arg(tf)) \
+			         .replace("{files}", " ".join(PC.quote_arg(os.path.join(FDIR, f)) for f in files))
 		try:
 			r = PC.run_shell_capture(cmd, timeout=float(CFG.get("verify_timeout", 600)), cwd=PROJECT)
 		except Exception as ex:
@@ -295,13 +336,13 @@ def stop_hook():
 	if new and not data.get("stop_hook_active"):
 		for f in new:
 			led[f]["announced"] = True
-		save(led)
+		save(led, PC.state_files().HOOK_WAIT)
 		print(json.dumps({"decision": "block", "reason":
 		      "FEEDBACK LEDGER: new feedback item(s) without a fix job: %s. Read each item, then start/assign a fix "
 		      "(`python3 -I %s assign TARGET JOB`), or waive/ack it with the user's words. Mention them in your reply."
 		      % (", ".join(new), PC.posix_path(os.path.relpath(SELF, PROJECT)))}))
 		return
-	save(led)
+	save(led, PC.state_files().HOOK_WAIT)
 	un = unresolved(led)
 	if un:
 		targets = sorted({e["target"] for f, e in un})
@@ -405,4 +446,7 @@ def main():
 
 
 if __name__ == "__main__":
-	sys.exit(main())
+	try:
+		sys.exit(main())
+	except OSError as ex:
+		sys.exit("feedback-ledger: %s" % ex)

@@ -9,6 +9,7 @@
 - Automatic sizing from the write-hook log (t-done --auto-size)
 - Live local dashboard (dashboard --json)
 """
+import atexit
 import json
 import os
 import shutil
@@ -95,11 +96,12 @@ class TestV1050Enhancements(unittest.TestCase):
 	def setUp(self):
 		"""Install the kit into a fresh temporary project and build an environment that points all kit state at the temp folder."""
 		self.tmp = tempfile.mkdtemp(prefix="smk1050_")
+		atexit.register(shutil.rmtree, self.tmp, ignore_errors=True)	# again at the end: a late child process may write after tearDown
 		self.proj = os.path.join(self.tmp, "proj")
 		os.makedirs(self.proj)
 		self.state = os.path.join(self.tmp, "state")
 		r = subprocess.run([sys.executable, "-I", os.path.join(KIT_SRC, "master.py"), "install", self.proj],
-		                   capture_output=True, text=True, timeout=30)
+		                   capture_output=True, text=True, timeout=30, env=dict(os.environ, SESSION_MASTER_STATE_ROOT=os.path.join(self.tmp, "state-root")))
 		self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
 		self.kit = os.path.join(self.proj, "session-master-kit")
 		self.env = os.environ.copy()

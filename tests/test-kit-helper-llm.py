@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.join(os.path.dirname(__file__), ".."))
 KIT = os.path.join(ROOT, "session-master-kit")
@@ -76,7 +77,7 @@ class _Fake(http.server.BaseHTTPRequestHandler):
 				self._send(200, {"embedding": _vec(data.get("prompt", ""))})
 			else:
 				self._send(404, {"error": "404 page not found"} if self.path != "/api/chat" else {})
-		except (BrokenPipeError, ConnectionResetError):
+		except ConnectionError:	# the client gave up (reset, aborted or broken pipe)
 			pass
 
 	def log_message(self, *a):
@@ -265,12 +266,14 @@ class HelperTest(unittest.TestCase):
 	def test_unreachable_marks_down(self):
 		"""A closed port: no order, a skip marker; the next call is skipped without a connection attempt."""
 		cfg = H.helper_config({"helper_llm": {"enabled": True, "model": "m", "host": "http://127.0.0.1:%d" % _free_port()}})
-		t0 = time.monotonic()
-		order, note = H.rerank(cfg, self.state, "q", ["a", "b"])
-		self.assertIsNone(order)
-		self.assertIn("unreachable", note)
-		self.assertLess(time.monotonic() - t0, 3.0)
-		order, note = H.rerank(cfg, self.state, "q", ["a", "b"])
+		with mock.patch.object(socket, "create_connection", side_effect=socket.create_connection) as connect:
+			order, note = H.rerank(cfg, self.state, "q", ["a", "b"])
+			self.assertIsNone(order)
+			self.assertIn("unreachable", note)
+			self.assertEqual(connect.call_count, 1)	# one attempt with the short limit; no wall-clock check (Windows uses the whole limit)
+			self.assertLessEqual(connect.call_args[1]["timeout"], 1.5)
+			order, note = H.rerank(cfg, self.state, "q", ["a", "b"])
+			self.assertEqual(connect.call_count, 1)
 		self.assertIsNone(order)
 		self.assertIn("helper skipped", note)
 		self.assertIsNotNone(H.down_reason(self.state, cfg))

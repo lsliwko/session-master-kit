@@ -484,7 +484,10 @@ def _command(args, store_dir):
 
 def register(api):
 	"""Register the telemetry hooks and the `host-telemetry` command."""
-	store_dir = _store_dir(api.project_dir)
+	if os.environ.get("SMK_HOST_TELEMETRY_CACHE_DIR"):
+		store_dir = _store_dir(api.project_dir)
+	else:	# the kit's own state folder (the same one the other plugins use), whatever the config file's syntax
+		store_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(api.state_path("x")))), "host-telemetry")
 	api.command("host-telemetry", lambda args: _command(args, store_dir), help="record or inspect local host/session health observations", args="[record|--json] [--limit N]")
 	api.on("master_claim", lambda payload: _on_master_claim(payload, store_dir))
 	api.on("session_start", lambda payload: _on_session_event("session_start", payload, store_dir))

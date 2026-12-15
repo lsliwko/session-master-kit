@@ -52,7 +52,8 @@ class OwnerTest(unittest.TestCase):
 	def test_windows_missing_inventory_never_signals_process(self):
 		"""Check: windows missing inventory never signals process."""
 		self.row.return_value = None
-		with patch.object(M.PC, "is_windows", return_value=True), patch.object(M.PC, "_rows_win", return_value=[]), patch.object(M.os, "kill") as kill:
+		with patch.object(M.PC, "is_windows", return_value=True), patch.object(M.PC, "_rows_win", return_value=[]), \
+		     patch.object(M.PC, "_win_start", return_value=None), patch.object(M.os, "kill") as kill:
 			self.assertEqual(M.owner_state(self.lock), "unknown")
 			kill.assert_not_called()
 

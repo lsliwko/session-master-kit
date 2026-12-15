@@ -16,24 +16,35 @@ source folder (git-free: any folder tree; Python standard library only) and reco
   4. test: the configured test command runs after each copy.
 
 Output is one line per copy (applied or skipped, files, test PASS/FAIL counts, keep-both hunks, conflicted files with their hunk
-counts); `--verbose` adds the detail lines (header, test command and log). `--keep-both` resolves conflict hunks in which both sides
-only ADD lines at the same place (command lists, usage lines, test registrations): ours first, then theirs, each resolved hunk is
-reported; edit/edit conflicts still stop the merge. When no test command is given and the target holds tests/test-kit.sh and bash
+counts) and every conflict with its file, line and the ours / base / theirs lines; `--verbose` adds the detail lines (header, test
+command and log). `--keep-both` resolves conflict hunks in which both sides only ADD lines at the same place (command lists, usage
+lines, test registrations) or only insert words into lines: ours first, then theirs, each resolved hunk is reported; edit/edit
+conflicts still stop the merge. Files of config copies.keep_both (default CHANGELOG*) are always merged this way, and an entry or
+heading added by both sides is kept once. Insertions into a line are not merged by default: one line is mostly one statement, and
+two insertions that are right alone can be wrong together. When no test command is given and the target holds tests/test-kit.sh and bash
 exists, `tests/test-kit.sh --summary` runs once after the last copy.
 
 The merge stops at the first conflict, refused copy or failed test run and prints what to do next. Running the same command
 again after resolving the markers resumes: copies already applied with the same changes are skipped. Nothing is committed.
 
+`copy-refresh JOB` brings the newer state of the target into an open copy: the same 3-way merge, written into the copy (there ours = the
+copy, theirs = the target), then that target state becomes the copy's base. A later merge-copies applies only the agent's own changes
+and gives the same result as a direct merge. Conflicts are listed and nothing is written; `--write-markers` writes them into the copy.
+
 Usage:
   python3 -I session-master-kit/master.py copy JOB [--source DIR] [--dest DIR]
-  python3 -I session-master-kit/master.py copies
+  python3 -I session-master-kit/master.py copies [--overlap]
+  python3 -I session-master-kit/master.py copy-refresh JOB [--target DIR] [--keep-both] [--write-markers]
   python3 -I session-master-kit/master.py merge-copies JOB... [--target DIR] [--test CMD | --no-test] [--test-end] [--dry-run] [--force] [--keep-both] [--verbose]
 
 Config (session-master-config.json, all optional):
-  "copies": {"source": "DIR", "dir": "DIR/{job}/repo", "test": "CMD" or ["argv", ...], "ignore": ["glob", ...]}
-  ignore: names or relative paths (fnmatch) left out of copies and merges, on top of .git, __pycache__ and .DS_Store.
+  "copies": {"source": "DIR", "dir": "DIR/{job}/repo", "test": "CMD" or ["argv", ...], "ignore": ["glob", ...],
+             "keep_both": ["glob", ...]}
+  ignore: names or relative paths (fnmatch) left out of copies and merges, on top of .git, __pycache__, .DS_Store and the kit's .state/pycache.
+  keep_both: names or relative paths merged as with --keep-both, entries added by both sides once (default ["CHANGELOG*"]; [] = none).
 """
 import collections
+import contextlib
 import difflib
 import fnmatch
 import hashlib
@@ -48,39 +59,40 @@ import time
 import zipfile
 
 
-def _load_platform_compat():
-	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
-	mod = sys.modules.get("smk_platform_compat")
+def _kit_loader():
+	"""Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+	mod = sys.modules.get("smk_kit_loader")
 	if mod is None:
-		import importlib.util as _ilu
-		prev = sys.dont_write_bytecode
-		sys.dont_write_bytecode = True
-		try:
-			spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
-			mod = _ilu.module_from_spec(spec)
-			sys.modules["smk_platform_compat"] = mod
-			spec.loader.exec_module(mod)
-		finally:
-			sys.dont_write_bytecode = prev
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")
+		mod = type(sys)("smk_kit_loader")
+		mod.__file__ = path
+		with open(path, encoding="utf-8") as f:
+			exec(compile(f.read(), path, "exec"), mod.__dict__)
+		sys.modules["smk_kit_loader"] = mod
 	return mod
 
 
-PC = _load_platform_compat()
+_KL = _kit_loader()
+PC = _KL.load("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"), shared=True)
 
 M = globals().get("M")	# injected by master._submod()
 
 JOB_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 USAGE = {
 	"copy": "usage: master.py copy JOB [--source DIR] [--dest DIR]",
-	"copies": "usage: master.py copies",
+	"copies": "usage: master.py copies [--overlap]",
+	"copy-refresh": "usage: master.py copy-refresh JOB [--target DIR] [--keep-both] [--write-markers]",
 	"merge-copies": "usage: master.py merge-copies JOB... [--target DIR] [--test CMD | --no-test] [--test-end] [--dry-run] [--force] [--keep-both] [--verbose]",
 }
 
+COPY_LOCK_WAIT = 10	# seconds merge-copies and copy-refresh wait for each other on one copy
 TEST_TIMEOUT_S = 3600	# a test command that runs longer is reported as FAIL
 BASE_TEXT_MAX = 1 << 20	# text files up to this size keep their base content for 3-way merges
 DIFF_COST_MAX = 5000000	# difflib work estimate (see _cost) above which a file is not merged line by line
-DEFAULT_IGNORE = (".git", "__pycache__", ".DS_Store")
+DEFAULT_IGNORE = (".git", "__pycache__", ".DS_Store", "*.state/pycache*")	# the last one: compiled code of the kit (kit_loader.py)
+KEEP_BOTH_DEFAULT = ("CHANGELOG*",)	# config copies.keep_both: files in which lines added by both sides are always kept
 CHUNK = 1 << 20
+CONFLICTS_SHOWN, CONFLICT_ROWS, CONFLICT_WIDTH = 20, 3, 160	# conflict report: hunks per file, lines per side, characters per line
 MARK_OURS, MARK_SEP, MARK_THEIRS = b"<<<<<<< ours\n", b"=======\n", b">>>>>>> theirs\n"
 
 
@@ -174,12 +186,48 @@ def _base_zip_path(job):
 	return os.path.join(copies_dir(), "base", job + ".zip")
 
 
+def _next_base_path(job):
+	"""Return the path of the base data that copy-refresh prepares; the file exists only while a refresh runs or after it was killed."""
+	return os.path.join(copies_dir(), "base", job + ".next.zip")
+
+
+def base_files(job):
+	"""Return the paths of all base data of JOB (manifest, text archive, refresh data, lock), for cleaning up."""
+	return [_manifest_path(job), _base_zip_path(job), _next_base_path(job), os.path.join(copies_dir(), "base", job + ".lock")]
+
+
+@contextlib.contextmanager
+def _copy_lock(job):
+	"""Context manager: only one merge-copies or copy-refresh works on the copy of JOB at a time; raise MergeStop when it stays busy."""
+	copy_info(job)
+	lock = PC.state_files().locked(os.path.join(copies_dir(), "base", job), COPY_LOCK_WAIT)
+	try:
+		lock.__enter__()
+	except OSError as ex:
+		raise MergeStop("%s: the copy is in use by another merge-copies or copy-refresh (%s)" % (job, ex))
+	try:
+		yield
+	finally:
+		lock.__exit__()
+
+
 # ---- tree walking, hashing, copying ----
 
 def _ignored(rel, name):
 	"""Return True when the file or folder REL (relative path with "/", last part NAME) matches the ignore list."""
 	pats = list(DEFAULT_IGNORE) + [str(x) for x in (_cfg().get("ignore") or []) if x]
 	return any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel, p) for p in pats)
+
+
+def _keep_both_style(rel):
+	"""Return how the file REL is treated by config copies.keep_both (default CHANGELOG*): "" (not listed), "markdown" or "text"."""
+	pats = _cfg().get("keep_both")
+	pats = KEEP_BOTH_DEFAULT if pats is None else [pats] if isinstance(pats, str) else pats if isinstance(pats, (list, tuple)) else ()
+	name = rel.rsplit("/", 1)[-1]
+	if not any(fnmatch.fnmatch(name, str(p)) or fnmatch.fnmatch(rel, str(p)) for p in pats):
+		return ""
+	ext = os.path.splitext(name)[1].lower()
+	return "markdown" if ext in (".md", ".markdown", ".mdx") or (not ext and name.upper().startswith("CHANGELOG")) else "text"
 
 
 def _walk(top, exclude=()):
@@ -303,6 +351,8 @@ def make_copy(job, source=None, dest=None):
 		sys.stderr.write("copy: the destination %s contains the source\n" % dst)
 		return 1
 	os.makedirs(dst, exist_ok=True)
+	if os.path.exists(_next_base_path(job)):
+		os.remove(_next_base_path(job))	# left by a killed refresh of an earlier copy
 	try:
 		need, free = _tree_size(src, [M.STATE, copies_dir(), dst]), shutil.disk_usage(dst).free
 		if need > free // 2:
@@ -314,7 +364,7 @@ def make_copy(job, source=None, dest=None):
 	except BaseException:	# disk full or interrupted: leave no partial copy behind
 		shutil.rmtree(dst, ignore_errors=True)
 		raise
-	update_registry(job, {"path": dst, "source": src, "base": manifest["id"], "created": _now(), "files": n}, drop=("merge", "branch"))
+	update_registry(job, {"path": dst, "source": src, "base": manifest["id"], "created": _now(), "files": n}, drop=("merge", "branch", "refresh"))
 	print("copy: %s (base %s of %s, %d file(s))" % (dst, _short(manifest["id"]), src, n))
 	print("work only in the copy; merge with: master.py merge-copies %s" % job)
 	return 0
@@ -347,13 +397,16 @@ def _link_in_path(top, rel):
 	return False
 
 
-def scan_changes(info):
-	"""Return the changes of a copy against its manifest as [{"path", "kind" A/M/D, "sha", "mode"}] sorted by path."""
+def scan_changes(info, exclude=(), where="the copy"):
+	"""Return the changes of a copy against its manifest as [{"path", "kind" A/M/D, "sha", "mode"}] sorted by path.
+
+	INFO "path" may also name another folder (copy-refresh scans the target): WHERE names it in messages, EXCLUDE lists folders to skip.
+	"""
 	man = info["manifest"]
 	files = man["files"]
 	racy_ns = int(man.get("created_ns", 0)) - 3 * 10 ** 9	# a file touched about when the copy was made is hashed even if size and time match
 	out, seen = [], set()
-	for rel, p in _walk(info["path"]):
+	for rel, p in _walk(info["path"], exclude):
 		seen.add(rel)
 		st = os.stat(p)
 		e = files.get(rel)
@@ -368,8 +421,8 @@ def scan_changes(info):
 	for rel in files:
 		if rel not in seen and not _ignored(rel, rel.rsplit("/", 1)[-1]):
 			if _link_in_path(info["path"], rel):
-				raise MergeStop("%s is a symlink in the copy (it was a file in the base); symlinks are not transferred: "
-				                "replace it with a regular file or restore the file" % rel)
+				raise MergeStop("%s is a symlink in %s (it was a file in the base); symlinks are not transferred: "
+				                "replace it with a regular file or restore the file" % (rel, where))
 			out.append({"path": rel, "kind": "D", "sha": None, "mode": files[rel][3]})
 	out.sort(key=lambda c: c["path"])
 	return out
@@ -448,21 +501,294 @@ def _only_added(base, side):
 	return ins
 
 
-def keep_both_hunk(ours, base, theirs):
-	"""Return the merged lines of one conflict hunk in which both sides only ADD lines, or None for a real edit/edit conflict.
+def keep_both_hunk(ours, base, theirs, style="", eol=b"\n"):
+	"""Return (merged lines, words ours inserted into lines, words theirs inserted) of one conflict hunk in which both sides only ADD
+	something, or None for a real edit/edit conflict.
 
-	Every line of BASE stays; at each place the lines added by ours come first, then those added by theirs (so two entries added at
-	the same place of a list end up in the order ours, theirs).
+	A side either adds whole lines or inserts words into lines (merge_inline; the number of lines is the same then). Every line of BASE
+	stays; at each place the lines added by ours come first, then those added by theirs (so two entries added at the same place of a
+	list end up in the order ours, theirs). STYLE: see _join_added. A missing final newline is no change of the last line: EOL is added
+	while merging, and the result ends like the side its last line comes from.
 	"""
-	a, b = _only_added(base, ours), _only_added(base, theirs)
-	if a is None or b is None:
+	o, b, t = _with_eol(ours, eol), _with_eol(base, eol), _with_eol(theirs, eol)
+	add_o, add_t = _only_added(b, o), _only_added(b, t)
+	if (add_o is None and len(o) != len(b)) or (add_t is None and len(t) != len(b)):
 		return None
-	out = []
-	for i in range(len(base) + 1):
-		out += a.get(i, []) + b.get(i, [])
-		if i < len(base):
-			out.append(base[i])
-	return [l if l.endswith(b"\n") else l + b"\n" for l in out[:-1]] + out[-1:]	# a side without final newline must not join the next line
+	out, words = [], ([], [])
+	for i in range(len(b) + 1):
+		out += _join_added((add_o or {}).get(i, []), (add_t or {}).get(i, []), style)
+		if i < len(b):
+			line = merge_inline(b[i], o[i] if add_o is None else b[i], t[i] if add_t is None else b[i])
+			if line is None:
+				return None
+			out.append(line[0])
+			for side in (0, 1):
+				words[side].extend(line[1 + side:2 + side] if line[1 + side] else [])
+	if (add_t or {}).get(len(b)):
+		bare = t != theirs
+	elif (add_o or {}).get(len(b)):
+		bare = o != ours
+	else:
+		bare = (o != ours) if (o != ours) != (b != base) else (t != theirs)
+	return out[:-1] + [out[-1][:-len(eol)]] if bare and out and out[-1].endswith(eol) else out, b" ".join(words[0]), b" ".join(words[1])
+
+
+def _with_eol(lines, eol):
+	"""Return LINES with EOL added to a last line that has no line ending (so that no other line can join it)."""
+	return lines if not lines or lines[-1].endswith(b"\n") else lines[:-1] + [lines[-1] + eol]
+
+
+# ---- files of config copies.keep_both ----
+
+def _fence(line):
+	"""Return True when LINE opens or closes a fenced code block."""
+	s = line.strip()
+	return s[:3] == b"~~~" or (s[:3] == b"```" and b"```" not in s[3:])
+
+
+def _entries(lines, style):
+	"""Group LINES into entries that are only compared as a whole; return a list of line lists.
+
+	An entry is a line plus what follows it and belongs to it: more indented lines, lines without a letter or digit (brackets), fenced
+	code and blank lines. In a "text" file (any list or code) lines with such a structure are one single entry.
+	"""
+	out, fence, indent = [], False, 0
+	for l in lines:
+		s, pad, mark = l.strip(), len(l) - len(l.lstrip()), _fence(l)
+		if out and (not s or (out[-1][0].strip() and (fence or mark or pad > indent or not re.search(rb"[\w\x80-\xff]", s)))):
+			out[-1].append(l)
+		else:
+			out.append([l])
+			indent = pad
+		fence = fence != mark
+	if style == "text" and any(l.strip() for e in out for l in e[1:]):
+		return [list(lines)]
+	return out
+
+
+def _entry_key(entry):
+	"""Return what two equal entries have in common: their lines without line endings and blank lines (empty for blank lines only)."""
+	return tuple(l.rstrip() for l in entry if l.strip())
+
+
+def _sections(lines):
+	"""Split markdown LINES at their headings (not inside fenced code); return [[path, heading line list, body lines], ...].
+
+	The path holds the heading texts from the top level down; the first section (path ()) is the text before the first heading.
+	"""
+	out, stack, fence = [[(), [], []]], [], False
+	for l in lines:
+		m = None if fence else re.match(rb"(#{1,6})[ \t]+\S", l)
+		if m:
+			stack = [h for h in stack if h[0] < len(m.group(1))] + [(len(m.group(1)), l.strip())]
+			out.append([tuple(h[1] for h in stack), [l], []])
+		else:
+			out[-1][2].append(l)
+			fence = fence != _fence(l)
+	return out
+
+
+def _core(lines):
+	"""Return (LINES without the blank lines at their end, those blank lines)."""
+	n = len(lines)
+	while n and not lines[n - 1].strip():
+		n -= 1
+	return lines[:n], lines[n:]
+
+
+def _join_added(ours, theirs, style):
+	"""Return the lines added by both sides at one place: ours, then theirs.
+
+	With a STYLE (file listed in copies.keep_both) an entry that both sides added word for word is kept once. In a "markdown" file the
+	lines before the first added heading belong to the section at this place, so they come before the headings of both sides.
+	"""
+	if not style or not ours or not theirs:
+		return ours + theirs
+	rest = []
+	if style == "markdown":
+		parts = []
+		for side in (ours, theirs):
+			secs = _sections(side)
+			body, blank = _core(secs[0][2]) if len(secs) > 1 else (secs[0][2], [])
+			parts.append(body)
+			rest += blank + [l for s in secs[1:] for l in s[1] + s[2]]
+		ours, theirs = parts
+	have = set(_entry_key(e) for e in _entries(ours, style))
+	return ours + [l for e in _entries(theirs, style) if not _entry_key(e) or _entry_key(e) not in have for l in e] + rest
+
+
+def _tidy_sections(merged, ours, theirs):
+	"""Return the markdown lines MERGED with a heading or entry that both sides added to one section kept once.
+
+	A heading that stands once in ours and once in theirs but twice in MERGED: the second section is joined to the first one. An entry
+	that occurs in a section more often than in ours and in theirs was added by both: the surplus is dropped. Sections whose heading
+	path is not unique on one side are left alone.
+	"""
+	sides = [_sections(x) for x in (ours, theirs)]
+	paths = [collections.Counter(s[0] for s in x) for x in sides]
+	res = []
+	for s in _sections(merged):
+		path = s[0]
+		first = next((r for r in res if r[0] == path), None)
+		if first is not None and all(p[path] == 1 for p in paths):
+			body, blank = _core(first[2])
+			lead = next((i for i, l in enumerate(s[2]) if l.strip()), len(s[2]))
+			more, blank2 = _core(s[2][lead:])
+			if body and more:
+				gap = [] if re.match(rb"\s*([-*+]|\d+[.)])\s", more[0]) else s[2][:1]
+				first[2] = body + gap + more + max(blank, blank2, key=len)
+			elif more:
+				first[2] = s[2]
+			continue
+		at = max([i + 1 for i, r in enumerate(res) if r[0][:len(path) - 1] == path[:-1]] or [len(res)]) if path else len(res)
+		res.insert(at, s)	# after the last section below its parent: the end, unless the parent was joined to an earlier one
+	seen_paths = collections.Counter(r[0] for r in res)
+	counts = [collections.Counter((s[0], _entry_key(e)) for s in x for e in _entries(s[2], "markdown")) for x in sides]
+	for r in res:
+		if seen_paths[r[0]] > 1 or any(p[r[0]] > 1 for p in paths):
+			continue
+		seen, body = collections.Counter(), []
+		for e in _entries(r[2], "markdown"):
+			k = (r[0], _entry_key(e))
+			seen[k] += 1
+			if k[1] and all(c[k] for c in counts) and seen[k] > max(c[k] for c in counts):
+				body += _core(e)[1] if body and body[-1].strip() else []
+			else:
+				body += e
+		r[2] = body
+	return [l for r in res for l in r[1] + r[2]]
+
+
+def _misplaced(base, ours, theirs, merged):
+	"""Return True when a line that ours or theirs added to a markdown file stands only under another heading in MERGED."""
+	lines = lambda ls: collections.Counter((s[0], l.strip()) for s in _sections(ls) for l in s[2] if l.strip())
+	b, m = lines(base), lines(merged)
+	texts = set(k[1] for k in m)
+	return any(n > b[k] and k not in m and k[1] in texts for side in (ours, theirs) for k, n in lines(side).items())
+
+
+def merge_file(base, ours, theirs, keep_both=False, style="", details=None, swap=False):
+	"""merge3 for one file, with the rules for files of config copies.keep_both (STYLE, see _keep_both_style); same result as merge3.
+
+	In a "markdown" file doubled headings and entries are joined afterwards. When an added line would end up under another heading than
+	on its own side, the file is merged without keeping both additions instead.
+	"""
+	found = []
+	merged, conflicts, kept = merge3(base, ours, theirs, keep_both or bool(style), style, found, swap)
+	if style == "markdown":
+		eol = _eol_of(ours)
+		if not conflicts:
+			bare = bool(merged) and not merged[-1].endswith(b"\n")
+			tidy = _tidy_sections(_with_eol(merged, eol), _with_eol(ours, eol), _with_eol(theirs, eol))
+			if tidy != _with_eol(merged, eol):
+				n = sum(1 for l in merged if l.strip()) - sum(1 for l in tidy if l.strip())
+				kept = kept + [(None, "%d line(s) added by both sides kept once" % n)]
+				merged = tidy[:-1] + [tidy[-1][:-len(eol)]] if bare and tidy[-1].endswith(eol) else tidy
+		if _misplaced(base, ours, theirs, merged):
+			found = []
+			merged, conflicts, kept = merge3(base, ours, theirs, False, "", found, swap)
+	if details is not None:
+		details.extend(found)
+	return merged, conflicts, kept
+
+
+# ---- changes inside one line ----
+
+_TOKEN = re.compile(rb"-*[\w\x80-\xff]+(?:[./:-]+[\w\x80-\xff]+)*|[ \t]+|.", re.S)
+_WORD = re.compile(rb"[\w\x80-\xff]")
+
+
+def _list_item(tokens):
+	"""Return what makes the inserted TOKENS whole list items: (b"," or b";" or b"|" or b" ", "lead" or "trail"), else None.
+
+	`, "x"` and `"x", ` are items with their separator in front or behind; with blanks as separator only options, bracket groups and
+	names with an inner `-`, `.`, `/` or `_` count (`[--force]`, `test-a.py`), because plain words are text, not a list.
+	"""
+	text = b"".join(tokens)
+	core = text.strip()
+	for a, b in ((b"(", b")"), (b"[", b"]"), (b"{", b"}")):
+		depth = 0
+		for ch in (text[i:i + 1] for i in range(len(text))):
+			depth += (ch == a) - (ch == b)
+			if depth < 0:
+				return None
+		if depth:
+			return None
+	if not _WORD.search(core) or any(core.count(q) % 2 for q in (b'"', b"'", b"`")):
+		return None
+	head, tail = core[:1], core[-1:]
+	seps = (b",", b";", b"|")
+	if head in seps and tail not in seps and core[1:2] not in seps:
+		return head, "lead"
+	if tail in seps and head not in seps and core[-2:-1] not in seps:
+		return tail, "trail"
+	if head in seps or tail in seps or text[:1].isspace() == text[-1:].isspace():
+		return None
+	if all(re.match(rb"(-+\w|\[.*\]$|[\w\x80-\xff]+([./-]|_(?=\w)))", w) for w in re.findall(rb"\[[^\]]*\]|\S+", core)):
+		return b" ", "lead" if text[:1].isspace() else "trail"
+	return None
+
+
+def _item_texts(tokens):
+	"""Return the set of list items (else the whole text) in the inserted TOKENS, to find what both sides inserted."""
+	text = b"".join(tokens)
+	parts = re.split(rb"[,;|]", text) if re.search(rb"[,;|]", text) else text.split() if _list_item(tokens) else [text]
+	return set(p.strip() for p in parts if p.strip())
+
+
+def merge_inline(base, ours, theirs):
+	"""Merge one line into which one or both sides only inserted words; return (line, text inserted by ours, by theirs) or None.
+
+	None (a conflict) when a side deletes or replaces a word, when both insert the same item, and when both insert at one place (no word
+	of BASE between the insertions) unless these are whole list items of one kind (_list_item): ours first, then theirs.
+	"""
+	if ours == base == theirs:
+		return base, b"", b""
+	if not _WORD.search(base):
+		return None	# nothing to recognise the line by
+	ends = [l[len(l.rstrip(b"\r\n")):] for l in (base, ours, theirs)]
+	b, o, t = (_TOKEN.findall(l[:len(l) - len(e)]) for l, e in zip((base, ours, theirs), ends))
+	if _cost(b, o) > DIFF_COST_MAX or _cost(b, t) > DIFF_COST_MAX:
+		return None
+	ins = []	# [first possible place, last possible place, place, inserted tokens, side]
+	for side, toks in enumerate((o, t)):
+		for r in _regions(b, toks):
+			if r[0] != r[1]:
+				return None
+			ins.append(_span(b, r) + (r[0], r[2], side))
+	added = [[x for x in ins if x[4] == side] for side in (0, 1)]
+	if any(_item_texts(x[3]) & _item_texts(y[3]) for x in added[0] for y in added[1]):
+		return None
+	ins.sort(key=lambda x: x[:2])
+	out, pos, i = [], 0, 0
+	while i < len(ins):
+		group, hi = [ins[i]], ins[i][1]
+		i += 1
+		while i < len(ins) and (ins[i][0] <= hi or not any(_WORD.search(w) for w in b[hi:ins[i][0]])):
+			hi = max(hi, ins[i][1])
+			group.append(ins[i])
+			i += 1
+		if len(set(x[4] for x in group)) == 1:	# one side only
+			for _lo, _hi, at, rep, _side in sorted(group, key=lambda x: x[2]):
+				out += b[pos:at] + rep
+				pos = at
+			continue
+		if len(group) != 2:
+			return None
+		group.sort(key=lambda x: x[4])
+		for at in range(max(x[0] for x in group), min(x[1] for x in group) + 1):
+			reps = []
+			for _lo, _hi, i1, rep, _side in group:	# the same insertion, moved along equal neighbour tokens to place AT
+				k = (at - i1) % len(rep)
+				reps.append(rep[k:] + rep[:k])
+			if _list_item(reps[0]) and _list_item(reps[0]) == _list_item(reps[1]):
+				out += b[pos:at] + reps[0] + reps[1]
+				pos = at
+				break
+		else:
+			return None
+	end = ends[1] if ends[1] != ends[0] else ends[2]
+	return b"".join(out + b[pos:]) + end, b" ".join(b"".join(x[3]).strip() for x in added[0]), b" ".join(b"".join(x[3]).strip() for x in added[1])
 
 
 def _regions(base, side):
@@ -506,19 +832,27 @@ def _render(base, regs, lo, hi):
 	return out + base[p:hi]
 
 
-def merge3(base, ours, theirs, keep_both=False):
+def _eol_of(lines):
+	"""Return the line ending of a file given as line list (CRLF when one of its first 50 lines has it)."""
+	return b"\r\n" if any(l.endswith(b"\r\n") for l in lines[:50]) else b"\n"
+
+
+def merge3(base, ours, theirs, keep_both=False, style="", details=None, swap=False):
 	"""3-way line merge of the line lists BASE, OURS and THEIRS; return (merged lines, remaining conflict count, kept-both hunks).
 
-	Each kept-both entry is (hunk number, lines added by ours, lines added by theirs). Differences that touch or overlap form one
-	hunk; a hunk changed by one side only, or identically by both, merges; otherwise it is a conflict (marker block, or both
-	additions kept when KEEP_BOTH and both sides only add lines).
+	Each kept-both entry is (hunk number, what was kept). Differences that touch or overlap form one hunk; a hunk changed by one side
+	only, or identically by both, merges; otherwise it is a conflict (marker block, or both additions kept when KEEP_BOTH and both
+	sides only add lines or insert words into lines, see keep_both_hunk). DETAILS (a list) gets one dict per
+	conflict for conflict_report. SWAP exchanges the two sides in markers and DETAILS, not in the merge itself.
 	"""
 	allr = [(r, "o") for r in _regions(base, ours)] + [(r, "t") for r in _regions(base, theirs)]
 	spans = {id(r): _span(base, r) for r, _ in allr}
 	allr.sort(key=lambda x: (spans[id(x[0])][0], spans[id(x[0])][1]))
-	eol = b"\r\n" if any(l.endswith(b"\r\n") for l in ours[:50]) else b"\n"	# conflict markers follow the file's line ending
+	eol = _eol_of(ours)	# conflict markers follow the file's line ending
+	names = ("theirs", "ours") if swap else ("ours", "theirs")
 	m_ours, m_sep, m_theirs = MARK_OURS[:-1] + eol, MARK_SEP[:-1] + eol, MARK_THEIRS[:-1] + eol
 	out, pos, conflicts, kept, n = [], 0, 0, [], 0
+	shift = [0, 0]	# line number in ours / theirs minus line number in base
 	i = 0
 	while i < len(allr):
 		lo, hi = spans[id(allr[i][0])]
@@ -539,16 +873,58 @@ def merge3(base, ours, theirs, keep_both=False):
 			out += tt
 		else:
 			n += 1
-			both = keep_both_hunk(ot, base[lo:hi], tt) if keep_both else None
+			both = keep_both_hunk(ot, base[lo:hi], tt, style, eol) if keep_both else None
 			if both is not None:
-				out += both
-				kept.append((n, len(ot) - (hi - lo), len(tt) - (hi - lo)))
+				out += both[0]
+				what = []
+				if len(ot) + len(tt) > 2 * (hi - lo) or not both[1] + both[2]:
+					what.append("kept %s (+%d line(s)) then %s (+%d line(s))" % (names[0], len(ot) - (hi - lo), names[1], len(tt) - (hi - lo)))
+				what += ["words inserted by %s: %s" % (who, _clip(_printable(x), 60)) for who, x in zip(names, both[1:]) if x]
+				kept.append((n, "; ".join(what)))
 			else:
 				conflicts += 1
-				fix = lambda ls: ls if not ls or ls[-1].endswith(b"\n") else ls[:-1] + [ls[-1] + eol]
-				out += [m_ours] + fix(ot) + [m_sep] + fix(tt) + [m_theirs]
+				first, second = (tt, ot) if swap else (ot, tt)
+				if details is not None:
+					details.append({"marker": len(out) + 1, "line": lo + shift[1 if swap else 0] + 1, "ours": first, "base": base[lo:hi], "theirs": second})
+				out += [m_ours] + _with_eol(first, eol) + [m_sep] + _with_eol(second, eol) + [m_theirs]
+		shift = [shift[0] + len(ot) - (hi - lo), shift[1] + len(tt) - (hi - lo)]
 	out += base[pos:]
 	return out, conflicts, kept
+
+
+def _printable(data):
+	"""Return the bytes DATA as one line of text: no line ending, other control characters as blanks."""
+	return "".join(c if c.isprintable() else " " for c in data.decode("utf-8", "replace").rstrip("\r\n"))
+
+
+def _clip(text, width):
+	"""Return TEXT cut to WIDTH characters."""
+	return text if len(text) <= width else text[:width - 3] + "..."
+
+
+def conflict_report(path, details, written):
+	"""Return the output lines for the conflicts DETAILS (from merge3) of the file PATH: file, line, then ours, base and theirs.
+
+	At most CONFLICT_ROWS lines per side; a long beginning that is equal on all sides is cut, so the difference is visible. WRITTEN: the
+	line number is that of the marker in the written file, else that of the hunk in ours.
+	"""
+	out = []
+	for d in details[:CONFLICTS_SHOWN]:
+		out.append("  conflict: %s line %d" % (path, d["marker" if written else "line"]))
+		sides = [(name, [_printable(l) for l in d[name]]) for name in ("ours", "base", "theirs")]
+		for name, rows in sides:
+			shown = []
+			for i, row in enumerate(rows[:CONFLICT_ROWS]):
+				same = [r[i] for _n, r in sides if len(r) > i]
+				equal = len(os.path.commonprefix(same)) if len(set(same)) > 1 else 0
+				shown.append(_clip("..." + row[equal - 30:] if equal > 40 else row, CONFLICT_WIDTH))
+			if len(rows) > CONFLICT_ROWS:
+				shown.append("(+%d more line(s))" % (len(rows) - CONFLICT_ROWS))
+			for i, row in enumerate(shown or ["(no line)"]):
+				out.append("    %-8s%s" % (name + ":" if i == 0 else "", row))
+	if len(details) > CONFLICTS_SHOWN:
+		out.append("  conflict: %s: %d more hunk(s)" % (path, len(details) - CONFLICTS_SHOWN))
+	return out
 
 
 def _marker_count(data):
@@ -566,6 +942,11 @@ def _has_markers(target, path):
 	"""Return True when the file PATH of TARGET still holds a conflict block of ours/theirs markers."""
 	data = _read(os.path.join(target, *path.split("/"))) or b""
 	return b"<<<<<<< ours" in data and b">>>>>>> theirs" in data and conflict_hunks(target, path) > 0
+
+
+def _unresolved(job, top, paths):
+	"""Return those of PATHS that hold more conflict markers in the folder TOP than in JOB's base (markers quoted there are no conflicts)."""
+	return [p for p in paths if _has_markers(top, p) and conflict_hunks(top, p) > _marker_count(_base_text(job, p))]
 
 
 def _described(paths, target):
@@ -596,10 +977,11 @@ def _target_problem(target, rel):
 	return ""
 
 
-def plan_merge(job, info, changes, target, keep_both=False):
+def plan_merge(job, info, changes, target, keep_both=False, swap=False):
 	"""Decide for every change what the target gets; return (actions, state, totals). Writes nothing.
 
-	An action is {"path", "op" write/delete/skip, "data", "mode", "conflicts", "kept"}. Raise MergeStop (all problems listed) when
+	An action is {"path", "op" write/delete/skip, "data", "mode", "conflicts", "kept", "details"}. SWAP: see merge3. A mode (permission
+	bits) that only the target changed is kept. Raise MergeStop (all problems listed) when
 	a file cannot be merged: changed in the copy but deleted in the target, new on both sides with different content, deleted in the
 	copy but changed in the target, or changed on both sides and binary/oversized/without base text.
 	"""
@@ -614,6 +996,9 @@ def plan_merge(job, info, changes, target, keep_both=False):
 		tpath = os.path.join(target, *rel.split("/"))
 		tdata = _read(tpath)
 		bsha = (base_files.get(rel) or [None])[0]
+		mode = c["mode"]
+		if c["kind"] == "M" and tdata is not None and mode == base_files[rel][3]:
+			mode = _mode(os.stat(tpath))
 		cdata = None if c["kind"] == "D" else _read(os.path.join(info["path"], *rel.split("/")))
 		bdata = _base_text(job, rel) if c["kind"] != "A" else None
 		if bdata is not None and hashlib.sha256(bdata).hexdigest() != bsha:
@@ -637,16 +1022,17 @@ def plan_merge(job, info, changes, target, keep_both=False):
 		elif tdata is None:
 			problems.append("%s was changed in the copy but deleted in the target since the copy's base" % rel)
 		elif tdata == cdata:
-			actions.append({"path": rel, "op": "write" if c["mode"] != _mode(os.stat(tpath)) else "skip", "data": cdata, "mode": c["mode"]})
+			actions.append({"path": rel, "op": "write" if mode != _mode(os.stat(tpath)) else "skip", "data": cdata, "mode": mode})
 		elif hashlib.sha256(tdata).hexdigest() == bsha:
-			actions.append({"path": rel, "op": "write", "data": cdata, "mode": c["mode"]})
+			actions.append({"path": rel, "op": "write", "data": cdata, "mode": mode})
 		elif bdata is None or not _is_text(tdata) or not _is_text(cdata) or len(tdata) > BASE_TEXT_MAX or len(cdata) > BASE_TEXT_MAX or _too_costly(bdata, tdata, cdata):
 			problems.append("%s changed on both sides and cannot be merged line by line (binary, oversized, too repetitive or no base text)" % rel)
 		else:
-			merged, nconf, kept = merge3(_lines(bdata), _lines(tdata), _lines(cdata), keep_both)
+			details = []
+			merged, nconf, kept = merge_file(_lines(bdata), _lines(tdata), _lines(cdata), keep_both, _keep_both_style(rel), details, swap)
 			if nconf:
 				state = "conflict"
-			actions.append({"path": rel, "op": "write", "data": b"".join(merged), "mode": c["mode"], "conflicts": nconf, "kept": kept})
+			actions.append({"path": rel, "op": "write", "data": b"".join(merged), "mode": mode, "conflicts": nconf, "kept": kept, "details": details})
 	if problems:
 		raise MergeStop("%s: %s" % (job, "; ".join(problems)))
 	return actions, state, {"files": len(changes), "plus": plus, "minus": minus}
@@ -753,6 +1139,35 @@ def _reverted(info, changes, target):
 	return True
 
 
+def _record_merge(job, rec, changes):
+	"""T282: add a "merge" event (agent, counts, changed paths) to the ledger of every task the agent was registered for (t-trace)."""
+	try:
+		led = M._submod("ledger")
+		tasks = [int(x) for e in M.read_procs() if e.get("kind") == "agent" and job in (e.get("agent"), e.get("agent_id")) for x in e.get("tasks") or []]
+		if tasks and led.ledger_mode():
+			led.ledger_append([{"kind": "t", "id": n, "event": "merge", "agent": job, "files": rec["files"], "plus": rec["plus"], "minus": rec["minus"],
+			                    "paths": [c["path"] for c in changes][:100]} for n in sorted(set(tasks))])
+	except Exception:
+		pass
+
+
+def _report_kept(actions, out):
+	"""Print every hunk of ACTIONS in which the additions of both sides were kept; return the number of hunks."""
+	hunks = 0
+	for a in actions:
+		for n, what in a.get("kept") or []:
+			hunks += 1 if n else 0
+			out("  keep-both: %s%s: %s" % (a["path"], " hunk %d" % n if n else "", what))
+	return hunks
+
+
+def _check_refresh_markers(job, top, reg):
+	"""Raise MergeStop while files of the copy TOP still hold the conflict markers that copy-refresh --write-markers put there."""
+	left = _unresolved(job, top, ((reg.get(job) or {}).get("refresh") or {}).get("conflicts") or [])
+	if left:
+		raise MergeStop("%s: the copy still has conflict markers of copy-refresh in %s; resolve them in %s first" % (job, _described(left, top), top))
+
+
 def merge_one(job, target, argv, opts, reg, out):
 	"""Merge the copy of JOB into TARGET (scan, plan, write, test); return the totals dict. Raise MergeStop to stop.
 
@@ -771,6 +1186,9 @@ def merge_one(job, target, argv, opts, reg, out):
 			out("%s: %s" % (job, text))
 
 	info = copy_info(job, reg)
+	if os.path.exists(_next_base_path(job)):
+		raise MergeStop("%s: a refresh of the copy was interrupted; run copy-refresh %s to finish it" % (job, job))
+	_check_refresh_markers(job, info["path"], reg)
 	changes = scan_changes(info)
 	sha = changes_sha(changes)
 	last = (reg.get(job) or {}).get("merge") or {}
@@ -787,8 +1205,10 @@ def merge_one(job, target, argv, opts, reg, out):
 					summary("already applied, skipped")
 					return {"files": 0, "plus": 0, "minus": 0}
 				det("%s: recorded as applied, but the target holds none of the changes (reverted?); applying again" % job)
-			if last.get("state") in ("conflict", "tests-failed"):
-				left = [p for p in last.get("conflicts") or [] if _has_markers(target, p)]
+			if last.get("state") in ("conflict", "tests-failed") and _reverted(info, changes, target):
+				det("%s: recorded as %s, but the target holds none of the changes (reverted?); applying again" % (job, last["state"]))
+			elif last.get("state") in ("conflict", "tests-failed"):
+				left = _unresolved(job, target, last.get("conflicts") or [])
 				if left:
 					raise MergeStop("%s: conflicts still unresolved in %s: %s. Fix the markers, then run the same "
 					                "merge-copies command again" % (job, target, _described(left, target)))
@@ -807,12 +1227,14 @@ def merge_one(job, target, argv, opts, reg, out):
 			raise MergeStop("%s: the copy changed since it was merged into %s (%s, %s); applying it again would repeat those changes. "
 			                "Use --force to apply the current changes anyway" % (job, target, last.get("state"), last.get("ts")))
 	if not opts["dry"]:
-		left = [c["path"] for c in changes if _has_markers(target, c["path"])
-		        and conflict_hunks(target, c["path"]) > _marker_count(_base_text(job, c["path"]))]	# markers quoted in the base are not conflicts
+		left = _unresolved(job, target, [c["path"] for c in changes])
 		if left:
 			raise MergeStop("%s: the target %s has unresolved conflicts (%s); resolve them first" % (job, target, ", ".join(left)))
 	actions, state, tot = plan_merge(job, info, changes, target, keep_both=opts.get("keep_both", False))
 	det("%s: %d file(s) +%d -%d from %s (base %s)" % (job, tot["files"], tot["plus"], tot["minus"], info["path"], _short(info["base"])))
+	for a in actions:
+		for line in conflict_report(a["path"], a.get("details") or [], not opts["dry"]):
+			out(line)
 	if opts["dry"]:
 		verdict = {"applied": "applies cleanly", "conflict": "applies WITH CONFLICTS"}[state]
 		det("  dry run: %s" % verdict)
@@ -820,11 +1242,7 @@ def merge_one(job, target, argv, opts, reg, out):
 		return dict(tot, dry_state=state)
 	rec = {"target": target, "sha": sha, "files": tot["files"], "plus": tot["plus"], "minus": tot["minus"], "ts": _now()}
 	apply_actions(target, actions)
-	kept = 0
-	for a in actions:
-		for n, ao, at in a.get("kept") or []:
-			kept += 1
-			out("  keep-both: %s hunk %d: kept ours (+%d line(s)) then theirs (+%d line(s))" % (a["path"], n, ao, at))
+	kept = _report_kept(actions, out)
 	if state == "conflict":
 		bad = [a["path"] for a in actions if a.get("conflicts")]
 		update_registry(job, {"merge": dict(rec, state="conflict", conflicts=bad)})
@@ -839,6 +1257,7 @@ def merge_one(job, target, argv, opts, reg, out):
 			update_registry(job, {"merge": dict(rec, state="tests-failed")})
 			raise MergeStop("%s: tests fail after applying it; fix them in the target, then run the same command again" % job)
 	update_registry(job, {"merge": dict(rec, state="applied")})
+	_record_merge(job, rec, changes)
 	summary("applied %d file(s) +%d -%d%s%s" % (tot["files"], tot["plus"], tot["minus"], ", %d hunk(s) kept both" % kept if kept else "",
 	                                          ", tests " + tested if tested else ""))
 	return tot
@@ -884,7 +1303,8 @@ def merge_copies(jobs, target=None, test=None, no_test=False, test_end=False, dr
 		bad = 0
 		for job in jobs:
 			try:
-				r = merge_one(job, tgt, argv, opts, read_registry(), out)
+				with _copy_lock(job):
+					r = merge_one(job, tgt, argv, opts, read_registry(), out)
 			except MergeStop as ex:
 				if not dry:
 					raise
@@ -908,6 +1328,199 @@ def merge_copies(jobs, target=None, test=None, no_test=False, test_end=False, dr
 	except MergeStop as ex:
 		out("STOPPED: %s" % ex)
 		return 1
+
+
+# ---- copy-refresh ----
+
+def _sha_now(path):
+	"""Return the sha256 of the file PATH, or None when it does not exist."""
+	try:
+		return _sha_file(path)
+	except OSError:
+		return None
+
+
+def _adopt_base(job, done=None):
+	"""Make the base data prepared in JOB.next.zip the base of the copy; return the paths left on the old base.
+
+	Only files that hold their refreshed content move on: those in DONE, or (DONE None: after an interrupted refresh) those whose content
+	equals the planned one. The others keep their old base entry, so every file always fits its base.
+	"""
+	info = copy_info(job)
+	files, left, new = dict(info["manifest"]["files"]), [], set()
+	tmp = _base_zip_path(job) + ".smk-tmp"
+	with zipfile.ZipFile(_next_base_path(job)) as nxt, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as out:
+		for rel, (entry, write, sha) in json.loads(nxt.read("next.json").decode("utf-8")).items():
+			if write and not (rel in done if done is not None else _sha_now(os.path.join(info["path"], *rel.split("/"))) == sha):
+				left.append(rel)
+				continue
+			new.add(rel)
+			files.pop(rel, None)
+			if entry:
+				files[rel] = entry
+		texts = set(nxt.namelist())
+		for rel in sorted(new):
+			if rel in files and "text/" + rel in texts:
+				out.writestr(rel, nxt.read("text/" + rel))
+		if zipfile.is_zipfile(_base_zip_path(job)):
+			with zipfile.ZipFile(_base_zip_path(job)) as old:
+				for rel in old.namelist():
+					if rel in files and rel not in new:
+						out.writestr(rel, old.read(rel))
+	PC.replace_atomic(tmp, _base_zip_path(job))
+	M._write_state_json(_manifest_path(job), dict(info["manifest"], id=_base_id(files), files=files))
+	update_registry(job, {"base": _base_id(files), "files": len(files)}, drop=("merge",))
+	os.remove(_next_base_path(job))
+	return sorted(left)
+
+
+def _plan_refresh(job, info, target, mine, new, keep_both):
+	"""Decide what the copy gets from TARGET; return (all actions, those that change a file, prepared base {path: (entry, data)}).
+
+	MINE / NEW: the changes of the copy / of the target against the base. The files both changed are planned by plan_merge exactly as
+	merge-copies would merge them, so a later merge gives the same result. Raise MergeStop when a file cannot be merged.
+	"""
+	top, base = info["path"], info["manifest"]["files"]
+	actions = plan_merge(job, info, mine, target, keep_both, swap=True)[0]
+	mine, new = {c["path"]: c for c in mine}, {c["path"]: c for c in new}
+	nxt = {}
+	for rel in sorted(set(mine) | set(new)):
+		p = os.path.join(target, *rel.split("/"))
+		st = os.stat(p) if os.path.isfile(p) else None
+		data = _read(p) if st else None
+		want = new[rel]["sha"] if rel in new else (base.get(rel) or [None])[0]
+		if (hashlib.sha256(data).hexdigest() if data is not None else None) != want:
+			raise MergeStop("%s: %s changed in the target during the refresh; nothing was written, run the command again" % (job, rel))
+		if rel in new:
+			nxt[rel] = ([want, st.st_size, st.st_mtime_ns, _mode(st)] if st else None, data)
+	todo, problems = [], []
+	for a in actions:	# the copy gets what merge-copies would leave in the target
+		own = mine[a["path"]]
+		if a["op"] == "skip" and own["kind"] != "D":
+			a.update(op="write", data=nxt[a["path"]][1], mode=nxt[a["path"]][0][3])
+		if a["op"] == "write" and (hashlib.sha256(a["data"]).hexdigest(), a["mode"]) != (own["sha"], own["mode"]):
+			todo.append(dict(a, old=own["sha"]))
+	for rel in sorted(set(new) - set(mine)):
+		why = _target_problem(top, rel).replace("the target", "the copy")
+		if why:
+			problems.append("%s %s; nothing was written" % (rel, why))
+		old = (base.get(rel) or [None])[0]
+		todo.append({"path": rel, "op": "delete", "old": old} if nxt[rel][0] is None else
+		            {"path": rel, "op": "write", "data": nxt[rel][1], "mode": nxt[rel][0][3], "old": old})
+	if problems:
+		raise MergeStop("%s: %s" % (job, "; ".join(problems)))
+	return actions, todo, nxt
+
+
+def refresh_copy(job, target=None, keep_both=False, write_markers=False, out=print):
+	"""Bring the newer state of TARGET (default: the source of the copy) into the copy of JOB; return the exit code (0 done, 1 stopped).
+
+	Line conflicts are printed and nothing is written, unless WRITE_MARKERS puts the markers into the copy (ours = the copy). Each file is
+	replaced atomically, and only while it still has the content the plan was made for, so an agent can go on working in the copy.
+	"""
+	try:
+		with _copy_lock(job):
+			info, reg = copy_info(job), read_registry()
+			tgt = _abs(target) if target else info["source"] or ""
+			if not os.path.isdir(tgt) or _same(tgt, info["path"]):
+				raise MergeStop("%s: the target %s is not a folder outside the copy; pass --target DIR" % (job, tgt or "(none)"))
+			if os.path.exists(_next_base_path(job)):
+				left = _adopt_base(job)
+				out("  finished the base of an interrupted refresh%s" % (", still to refresh: " + ", ".join(left) if left else ""))
+				info = copy_info(job)
+			last = (reg.get(job) or {}).get("merge") or {}
+			if last.get("state") in ("conflict", "tests-failed"):
+				raise MergeStop("%s: its merge into %s is not finished (%s); finish it with merge-copies first" % (job, last.get("target"), last["state"]))
+			_check_refresh_markers(job, info["path"], reg)
+			mine = scan_changes(info)
+			new = scan_changes(dict(info, path=tgt), [M.STATE, copies_dir(), info["path"]], "the target")
+			left = _unresolved(job, tgt, sorted(set(c["path"] for c in mine + new)))
+			if left:
+				raise MergeStop("%s: the target %s has unresolved conflicts (%s); resolve them first" % (job, tgt, _described(left, tgt)))
+			if not new:
+				out("%s: already up to date with %s" % (job, tgt))
+				return 0
+			actions, todo, nxt = _plan_refresh(job, info, tgt, mine, new, keep_both)
+			bad = [a["path"] for a in actions if a.get("conflicts")]
+			for a in actions:
+				for line in conflict_report(a["path"], a.get("details") or [], write_markers):
+					out(line)
+			if bad and not write_markers:
+				raise MergeStop("%s: the copy and the target changed the same lines in %s; nothing was written. Change the copy so that the lines "
+				                "agree, or use --write-markers to get the conflict markers (ours = the copy) into the copy" % (job, ", ".join(bad)))
+			_write_refresh(job, info["path"], todo, nxt, {"target": tgt, "ts": _now(), "files": len(new), "conflicts": bad})
+			kept = _report_kept(actions, out)
+			out("%s: refreshed from %s: %d changed file(s) there, %d written into the copy%s" % (
+			    job, tgt, len(new), len(todo), ", %d hunk(s) kept both" % kept if kept else ""))
+			if bad:
+				raise MergeStop("%s: conflict markers written into the copy: %s. Resolve them there (ours = the copy, theirs = the target)"
+				                % (job, _described(bad, info["path"])))
+			return 0
+	except MergeStop as ex:
+		out("STOPPED: %s" % ex)
+		return 1
+
+
+def _write_refresh(job, top, todo, nxt, rec):
+	"""Write the actions TODO into the copy TOP and make NXT ({path: (manifest entry or None, data)}) its base; REC is kept in the registry.
+
+	Raise MergeStop when a file no longer has the content the plan was made for: before the first write nothing is changed, later the files
+	written so far stay refreshed and the same command continues with the rest.
+	"""
+	path = lambda a: os.path.join(top, *a["path"].split("/"))
+	changed = [a["path"] for a in todo if _sha_now(path(a)) != a["old"]]
+	if changed:
+		raise MergeStop("%s: changed in the copy during the refresh: %s; nothing was written, run the command again" % (job, ", ".join(changed)))
+	after = {a["path"]: hashlib.sha256(a["data"]).hexdigest() if a["op"] == "write" else None for a in todo}
+	tmp = _next_base_path(job) + ".smk-tmp"
+	with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as zf:
+		zf.writestr("next.json", json.dumps({rel: [e, rel in after, after.get(rel)] for rel, (e, _data) in nxt.items()}))
+		for rel, (_e, data) in nxt.items():
+			if data is not None and len(data) <= BASE_TEXT_MAX and _is_text(data):
+				zf.writestr("text/" + rel, data)
+	PC.replace_atomic(tmp, _next_base_path(job))
+	update_registry(job, {"refresh": rec})	# before the first write: a stopped refresh may already have written conflict markers
+	done = set()
+	try:
+		for a in todo:
+			if _sha_now(path(a)) != a["old"]:
+				raise MergeStop("%s: %s changed in the copy during the refresh; %d of %d file(s) were written, run the command again for the "
+				                "rest" % (job, a["path"], len(done), len(todo)))
+			apply_actions(top, [a])
+			done.add(a["path"])
+	except OSError as ex:
+		raise MergeStop("%s: cannot write %s (%s); %d of %d file(s) were written, run the command again for the rest" % (job, a["path"], ex, len(done), len(todo)))
+	finally:
+		_adopt_base(job, done)
+
+
+# ---- listing ----
+
+def list_overlap(out=print):
+	"""Print the files changed in more than one open copy of the same source, with the job names; return 0.
+
+	Open: the folder exists and its present changes are not applied yet. A copy that cannot be checked is named.
+	"""
+	reg, found, count = read_registry(), {}, 0
+	for job in sorted(reg):
+		if not os.path.isdir(reg[job].get("path") or ""):
+			continue
+		try:
+			changes = scan_changes(copy_info(job, reg))
+		except MergeStop as ex:
+			out("%s: not checked: %s" % (job, ex))
+			continue
+		m = reg[job].get("merge") or {}
+		if m.get("state") == "applied" and m.get("sha") == changes_sha(changes):
+			continue
+		count += 1
+		for c in changes:
+			found.setdefault((os.path.normcase(os.path.realpath(reg[job].get("source") or "?")), c["path"]), []).append(job)
+	both = [k for k in sorted(found) if len(found[k]) > 1]
+	for k in both:
+		out("%s: %s" % (k[1] if len(set(x[0] for x in both)) == 1 else os.path.join(k[0], *k[1].split("/")), ", ".join(found[k])))
+	out("%d file(s) changed in more than one of %d open cop%s" % (len(both), count, "y" if count == 1 else "ies"))
+	return 0
 
 
 def list_copies(out=print):
@@ -941,7 +1554,7 @@ def copy_path(job):
 
 
 def cli(cmd, raw_args):
-	"""Entry point of the `copy`, `copies` and `merge-copies` commands; return the exit code."""
+	"""Entry point of the `copy`, `copies`, `copy-refresh` and `merge-copies` commands; return the exit code."""
 	args = list(raw_args)
 	try:
 		if cmd == "copy":
@@ -951,10 +1564,17 @@ def cli(cmd, raw_args):
 				return 2
 			return make_copy(args[0], source, dest)
 		if cmd == "copies":
-			if args:
+			if args not in ([], ["--overlap"]):
 				sys.stderr.write(USAGE[cmd] + "\n")
 				return 2
-			return list_copies()
+			return list_overlap() if args else list_copies()
+		if cmd == "copy-refresh":
+			target = M._opt(args, "--target")
+			jobs = [a for a in args if a not in ("--keep-both", "--write-markers")]
+			if len(jobs) != 1 or jobs[0].startswith("-"):
+				sys.stderr.write(USAGE[cmd] + "\n")
+				return 2
+			return refresh_copy(jobs[0], target, keep_both="--keep-both" in args, write_markers="--write-markers" in args)
 		flags = {f: f in args for f in ("--no-test", "--test-end", "--dry-run", "--force", "--keep-both", "--verbose")}
 		args = [a for a in args if a not in flags]
 		target, test = M._opt(args, "--target"), M._opt(args, "--test")

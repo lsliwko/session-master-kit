@@ -41,7 +41,7 @@ class Base(unittest.TestCase):
 
     def setUp(self):
         """Create the project, state and index folders and the environment; index nothing yet."""
-        self.tmp = os.path.realpath(tempfile.mkdtemp())
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="kitsearchdata-"))
         self.proj = os.path.join(self.tmp, "proj")
         os.makedirs(os.path.join(self.proj, ".claude"))
         self.write("code/helper.py", PY)
@@ -76,7 +76,7 @@ class Base(unittest.TestCase):
 
     def run_cs(self, *args):
         """Run code-search.py ARGS in the project; returns the CompletedProcess."""
-        return subprocess.run([sys.executable, "-I", SCRIPT] + list(args), cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=60)
+        return subprocess.run([sys.executable, "-I", SCRIPT] + list(args), cwd=self.proj, env=self.env, capture_output=True, encoding="utf-8", timeout=60)
 
     def cs(self, *args):
         """Run code-search.py ARGS (without the automatic index), assert exit 0 (1 = nothing found, with a message) and return stdout."""
@@ -308,7 +308,7 @@ class Behaviour(Base):
         if os.path.exists(mp):
             os.remove(mp)
         env = dict(self.env, SMK_SEARCH_NO_METRICS="1")
-        subprocess.run([sys.executable, "-I", SCRIPT, "def", "host", "--data", "--no-index"], cwd=self.proj, env=env, capture_output=True, text=True, timeout=60)
+        subprocess.run([sys.executable, "-I", SCRIPT, "def", "host", "--data", "--no-index"], cwd=self.proj, env=env, capture_output=True, encoding="utf-8", timeout=60)
         self.assertFalse(os.path.exists(mp))
         self.cs("def", "host", "--data")
         self.assertTrue(os.path.exists(mp))

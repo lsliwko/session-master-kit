@@ -7,24 +7,21 @@ import sys
 import time
 
 
-def _load_platform_compat():
-	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
-	mod = sys.modules.get("smk_platform_compat")
+def _kit_loader():
+	"""Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+	mod = sys.modules.get("smk_kit_loader")
 	if mod is None:
-		import importlib.util as _ilu
-		prev = sys.dont_write_bytecode
-		sys.dont_write_bytecode = True
-		try:
-			spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
-			mod = _ilu.module_from_spec(spec)
-			sys.modules["smk_platform_compat"] = mod
-			spec.loader.exec_module(mod)
-		finally:
-			sys.dont_write_bytecode = prev
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")
+		mod = type(sys)("smk_kit_loader")
+		mod.__file__ = path
+		with open(path, encoding="utf-8") as f:
+			exec(compile(f.read(), path, "exec"), mod.__dict__)
+		sys.modules["smk_kit_loader"] = mod
 	return mod
 
 
-PC = _load_platform_compat()
+_KL = _kit_loader()
+PC = _KL.load("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"), shared=True)
 
 open = PC.text_open  # text files are UTF-8 on every OS (plain open() off Windows)
 
@@ -37,14 +34,17 @@ def bind(master_mod):
 	M = master_mod
 
 
+def unassigned_line(rows):
+	"""'unassigned agents: N of M (X% of the agent tokens)' for the token-ledger ROWS without a task link."""
+	unl = [r for r in rows if not r.get("tasks")]
+	tot = sum(r.get("tokens", 0) for r in rows)
+	pct = sum(r.get("tokens", 0) for r in unl) * 100.0 / tot if tot else 0.0
+	return f"unassigned agents: {len(unl)} of {len(rows)} ({pct:.0f}% of the agent tokens); link one later with `master.py agent-done AGENT --task N`"
+
+
 def tokens_report(days=None):
 	"""Token ledger: total per kind and per model, and the 10 biggest agents."""
-	rows = []
-	try:
-		with open(M.LEDGER) as f:
-			rows = [json.loads(l) for l in f if l.strip()]
-	except FileNotFoundError:
-		pass
+	rows = _jsonl(M.LEDGER)
 	cut = None
 	if days:
 		cut = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - float(days) * 86400))
@@ -59,6 +59,8 @@ def tokens_report(days=None):
 			print("  " + line)
 		unl = [r for r in rows if not r.get("tasks")]
 		print(f"  on tasks: {sum(t for _, t, _, _ in task_rows):,}; unlinked agents: {len(unl)} ({sum(r.get('tokens', 0) for r in unl):,} tokens)")
+	if rows:
+		print(unassigned_line(rows))
 	if not rows:
 		return
 	for key in ("kind", "model"):
@@ -80,7 +82,7 @@ def tokens_report(days=None):
 # token ledger (token-ledger.jsonl: agents, kind, model, seconds), the tasks/questions ledger (task tokens/time/spend/waits/rework,
 # question provenance and answer types) and the stats ledger (session-stats.jsonl: per transcript tools, activities, targets with
 # cost weight = result tokens x later requests, and tool-call seconds). With --days D every table compares with the D days before.
-REPORT_SECTIONS = ("task", "category", "kind", "model", "provider", "kit", "activity", "tool", "file", "questions")
+REPORT_SECTIONS = ("task", "category", "kind", "model", "provider", "kit", "activity", "tool", "file", "questions", "estimates")
 
 
 def _utc_epoch(s):
@@ -93,19 +95,10 @@ def _utc_epoch(s):
 
 def _jsonl(path):
 	"""Read the JSON objects of a JSONL file (invalid lines are skipped)."""
-	out = []
 	try:
-		with open(path, encoding="utf-8") as f:
-			for l in f:
-				try:
-					d = json.loads(l)
-					if isinstance(d, dict):
-						out.append(d)
-				except ValueError:
-					pass
+		return [d for _, d, _ in M._submod("ledger").read_jsonl(path, lambda d: isinstance(d, dict)) if d is not None]
 	except OSError:
-		pass
-	return out
+		return []
 
 
 INFER_HINTS = {"dashboard": "ui", "search": "code", "index": "code", "hook": "code", "plugin": "code", "loop": "code", "port": "code",
@@ -135,8 +128,31 @@ def infer_category(names, title=""):
 	return None
 
 
-def report_data(lo, hi):
-	"""All report numbers of the window [lo, hi) (epoch seconds) as {section: {metric: {label: value}}} + rates + overview."""
+def normalise_models(by_model):
+	"""Merge the model rows of BY_MODEL ({label: value} per metric): `<synthetic>` placeholders are dropped, a bare family alias
+	(`opus`) joins the exact id of that family (`claude-opus-5-5`) found in the data, a `(sessions)` suffix is kept."""
+	synth = M.P.synthetic_models()
+	full = {}
+	for k, v in by_model.items():
+		base = k.replace(" (sessions)", "")
+		fam = M.P.model_family(base)
+		if fam and base != fam and base not in synth and (fam not in full or v > by_model.get(full[fam], 0)):
+			full[fam] = k
+	out = {}
+	for k, v in by_model.items():
+		base, suf = (k[:-len(" (sessions)")], " (sessions)") if k.endswith(" (sessions)") else (k, "")
+		if base in synth:
+			continue
+		if base in M.P.MODEL_FAMILIES and base in full:
+			base = full[base].replace(" (sessions)", "")
+		out[base + suf] = out.get(base + suf, 0) + v
+	return out
+
+
+def report_data(lo, hi, overlap=False):
+	"""All report numbers of the window [lo, hi) (epoch seconds) as {section: {metric: {label: value}}} + rates + overview.
+
+	OVERLAP: a transcript row counts (whole) when its run [start, start + duration_s] overlaps the window, not only when it started inside it."""
 	inw = lambda t: t is not None and lo <= t < hi
 	evs = M.ledger_events(False) if os.path.exists(M.ledger_path()) else []
 	titles = {int(e["id"]): e.get("title", "") for e in evs if e.get("kind") == "t" and e.get("event") == "add" and str(e.get("id")).isdigit()}
@@ -200,11 +216,12 @@ def report_data(lo, hi):
 			add("model", m, r.get("model_id") or r.get("model") or "?", v)
 		add("kind", "count", r.get("kind") or "?", 1)
 		add("model", "count", r.get("model_id") or r.get("model") or "?", 1)
-	ov = {"transcripts": 0, "sessions": 0, "agents": 0, "reviews": 0, "requests": 0, "fresh": 0, "cache_read": 0, "base": [], "peak": [], "base_x_req": 0, "in": 0, "rereads": 0, "est_usd": 0.0, "cold_spikes": 0, "cold_tokens": 0}
+	ov = {"transcripts": 0, "sessions": 0, "agents": 0, "reviews": 0, "requests": 0, "fresh": 0, "cache_read": 0, "base": [], "peak": [], "base_x_req": 0, "in": 0, "rereads": 0, "est_usd": 0.0, "cold_spikes": 0, "cold_tokens": 0, "reread_files": {}, "outputs": {}, "long_agents": []}
 	pricing_cfg = M.CONFIG.get("pricing")
 	review_models = M.P.review_models()
 	for r in _jsonl(os.path.join(M.STATE_DIR, "session-stats.jsonl")):	# stats ledger: transcripts
-		if not inw(_utc_epoch(r.get("start"))):
+		st = _utc_epoch(r.get("start"))
+		if not (inw(st) or (overlap and st is not None and st < hi and st + M._num(r.get("duration_s")) >= lo)):
 			continue
 		ov["transcripts"] += 1
 		is_rev = r.get("kind") == "review" or r.get("model") in review_models	# also rows recorded before T80
@@ -215,6 +232,14 @@ def report_data(lo, hi):
 		ov["cache_read"] += int(M._num(r.get("cache_read")))
 		ov["in"] += int(M._num(r.get("total_in")))
 		ov["rereads"] += sum(max(int(M._num(c)) - 1, 0) for c in (r.get("reread") or {}).values())
+		for pth, c in (r.get("reread") or {}).items():	# files read again (count - 1 extra reads)
+			ov["reread_files"][pth] = ov["reread_files"].get(pth, 0) + max(int(M._num(c)) - 1, 0)
+		for b in r.get("targets") or []:	# largest single command / tool outputs
+			if b.get("result_tokens"):
+				k = f"{b.get('tool')}: {str(b.get('what'))[:70]}"
+				ov["outputs"][k] = max(ov["outputs"].get(k, 0), int(M._num(b.get("result_tokens"))))
+		if r.get("peak_context") and r.get("kind") != "session":
+			ov["long_agents"].append((int(r["peak_context"]), str(r.get("kind") or "?")[:60], int(M._num(r.get("duration_s")))))
 		ov["cold_spikes"] += int(M._num(r.get("cold_cache_spikes")))
 		ov["cold_tokens"] += int(M._num(r.get("cold_cache_tokens")))
 		row_usd = M.P.estimate_usd(r, pricing_cfg)
@@ -253,7 +278,22 @@ def report_data(lo, hi):
 			add("file", "tokens", k, int(M._num(b.get("cost_weight"))))
 			add("file", "time", k, M._num(b.get("seconds")))
 	# questions: provenance counts, answer types; tasks: rework, waits
-	rates = {"closed": 0, "reworked": 0, "rework_events": 0, "answers": 0, "default_ok": 0, "wait": 0, "work": sum(sec["task"]["time"].values())}
+	rates = {"closed": 0, "reworked": 0, "rework_events": 0, "answers": 0, "default_ok": 0, "wait": 0, "work": sum(sec["task"]["time"].values()),
+	         "q_waits": [], "q_open": 0}
+	for m in sec["model"]:
+		sec["model"][m] = normalise_models(sec["model"][m])
+	q_added, q_done = {}, {}	# question id -> asked / answered epoch, for ALL questions (not only the blocking ones)
+	for e in evs:
+		if e.get("kind") == "q" and not e.get("imported") and str(e.get("id")).isdigit():
+			if e.get("event") == "add":
+				q_added.setdefault(int(e["id"]), M._epoch(e.get("ts")))
+			elif e.get("event") in ("answer", "superseded"):
+				q_done.setdefault(int(e["id"]), M._epoch(e.get("ts")))
+	for n, t0 in q_added.items():
+		if n not in q_done:
+			rates["q_open"] += 1
+		elif t0 is not None and inw(q_done[n]):
+			rates["q_waits"].append(max(int(q_done[n] - t0), 0))
 	for e in evs:
 		t = M._epoch(e.get("ts"))
 		if not inw(t):
@@ -303,7 +343,7 @@ def _classify(tool, summary):
 	if not _STATS_MOD:
 		try:
 			import importlib.util
-			spec = importlib.util.spec_from_file_location("session_stats_kit", os.path.join(M.KIT_DIR, "session-stats.py"))
+			spec = _KL.spec("session_stats_kit", os.path.join(M.KIT_DIR, "session-stats.py"))
 			mod = importlib.util.module_from_spec(spec)
 			spec.loader.exec_module(mod)
 			_STATS_MOD.append(mod)
@@ -326,6 +366,30 @@ def _trend(v, p):
 	return f"{(v - p) * 100.0 / p:+.0f}%"
 
 
+def _waiting_line(rates):
+	"""Waiting line: time from question asked to answered for ALL answered questions (median, longest) and the still open ones."""
+	w = sorted(rates["q_waits"])
+	if not w:
+		return f"question wait: no question answered in the window, {rates['q_open']} still open"
+	return (f"question wait (all answered questions): {len(w)} answered, median {M.fmt_dur(w[len(w) // 2])}, longest {M.fmt_dur(w[-1])}, "
+	        f"{rates['q_open']} still open")
+
+
+def _waste_lines(ov):
+	"""Biggest-waste lines: files read again without a change, largest single outputs, agents with the highest peak context (tokens + hint)."""
+	out = []
+	top = lambda d, n=3: sorted(d.items(), key=lambda kv: (-kv[1], kv[0]))[:n]
+	rr = [(k, v) for k, v in top(ov["reread_files"]) if v]
+	if rr:
+		out.append("waste, files read again: " + "; ".join(f"{k[:60]} x{v}" for k, v in rr) + " (hint: search or read line ranges instead of re-reading)")
+	if ov["outputs"]:
+		out.append("waste, largest outputs: " + "; ".join(f"{k[:60]} {M.fmt_tokens(v)}" for k, v in top(ov["outputs"])) + " (hint: filter or limit the output)")
+	if ov["long_agents"]:
+		out.append("waste, longest agents (peak context): " + "; ".join(f"{k} {M.fmt_tokens(p)} ({M.fmt_dur(d)})" for p, k, d in sorted(ov["long_agents"], reverse=True)[:3])
+		           + " (hint: split the job so one agent stays small)")
+	return out
+
+
 REPORT_TITLES = {"task": "tasks", "category": "task categories", "kind": "agent kinds", "model": "models", "provider": "providers", "kit": "kit versions",
                  "activity": "activities (tool calls)", "tool": "tools", "file": "files and commands", "questions": "questions"}
 METRIC_NOTE = {"tokens": "tokens", "time": "time", "usd": "spend", "count": "count"}
@@ -333,13 +397,16 @@ METRIC_NOTE = {"tokens": "tokens", "time": "time", "usd": "spend", "count": "cou
 
 def report(days=None, by=None, metric="tokens", top=10, md=False):
 	"""Print the usage report tables (tokens, time, spend) with trends; MD writes a markdown file."""
+	if by == "estimates":
+		print("\n".join(estimate_report(days)))
+		return
 	if os.environ.get("MASTER_NO_STATS") != "1":
 		M.run_stats(["record"], quiet=True)
 	now = time.time()
 	lo = now - float(days) * 86400 if days else 0
 	cur, rates, ov = report_data(lo, now + 1)
 	prev = report_data(lo - float(days) * 86400, lo)[0] if days else None
-	sections = [by] if by else list(REPORT_SECTIONS)
+	sections = [by] if by else [s for s in REPORT_SECTIONS if s != "estimates"]
 	out = [f"# Token and time report ({'last %s day(s), trend vs the %s day(s) before' % (days, days) if days else 'all time'}; "
 	       f"{time.strftime('%Y-%m-%d %H:%M')}; kit {M.kit_version()})"]
 	if not by:
@@ -354,6 +421,11 @@ def report(days=None, by=None, metric="tokens", top=10, md=False):
 		tw = rates["wait"] + rates["work"]
 		ws = f"author wait {M.fmt_dur(rates['wait'])} vs agent time {M.fmt_dur(rates['work'])}" + (f" ({rates['wait'] * 100.0 / tw:.0f}% waiting)" if tw else "")
 		out.append(f"rates: rework {rr}, {rates['rework_events']} rework events; {dk}; {ws}")
+		out.append(_waiting_line(rates))
+		lrows = [r for r in _jsonl(M.LEDGER) if (r.get("time") or "") >= time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(lo))]
+		if lrows:
+			out.append(unassigned_line(lrows))
+		out.extend(_waste_lines(ov))
 		if ov["in"] or ov["rereads"] or ov["est_usd"] or ov["cold_spikes"]:
 			chr_pct = (ov["cache_read"] * 100.0 / ov["in"]) if ov["in"] else 0.0
 			eff = f"efficiency: cache hit {chr_pct:.0f}%, re-reads {ov['rereads']}"
@@ -365,6 +437,7 @@ def report(days=None, by=None, metric="tokens", top=10, md=False):
 		if ov.get("old_rows"):
 			out.append(f"note: {ov['old_rows']} transcript row(s) recorded before 10.2.0 have activities by tool name only; "
 			           "`master.py stats record --all` re-reads the transcripts that still exist")
+	n_head = len(out)	# overview lines (all go into the markdown file)
 	tables = []
 	for s in sections:
 		m = "count" if s == "questions" else metric
@@ -413,7 +486,7 @@ def report(days=None, by=None, metric="tokens", top=10, md=False):
 		d = (d if os.path.isabs(d) else os.path.join(M.REPO, d)) if d else os.path.join(M.STATE_DIR, "reports")
 		os.makedirs(d, exist_ok=True)
 		p = os.path.join(d, "report-%s.md" % time.strftime("%Y%m%d-%H%M%S"))
-		md_lines = [out[0], ""] + (["- " + out[1], "- " + out[2], ""] if not by else [])
+		md_lines = [out[0], ""] + (["- " + x for x in out[1:n_head]] + [""] if not by else [])
 		for title, rows, total in tables:
 			md_lines += [f"## {title}", "", f"Total: {total}", "", "| item | value | share | trend |", "|---|---:|---:|---:|"]
 			md_lines += [f"| {k.replace('|', '/')} | {v} | {sh} | {tr} |" for k, v, sh, tr in rows] + [""]
@@ -421,6 +494,101 @@ def report(days=None, by=None, metric="tokens", top=10, md=False):
 			f.write("\n".join(md_lines))
 		print(f"\nreport written: {p}")
 	return 0
+
+
+MIN_ESTIMATE_TASKS = 5	# fewer finished tasks than this in a group = "too few data"
+SIZE_BANDS = ((1800, "S <30m"), (7200, "M 30m-2h"), (28800, "L 2h-8h"), (None, "XL >8h"))	# bands of the first estimate
+_EST_CACHE = {}
+
+
+def size_band(seconds):
+	"""Size band label of a planned duration in seconds."""
+	return next(label for limit, label in SIZE_BANDS if limit is None or seconds < limit)
+
+
+def estimate_rows(lo=0):
+	"""[(task id, category, size band, first estimate s, actual s)] of finished tasks (state done) that have both: the FIRST estimate
+	(initial_est_seconds, not the last one) and recorded active time (accumulated_seconds, the time in progress states). Cached per database
+	file modification time and window start."""
+	db = os.path.join(M.STATE, "plugins", "task_progress", "task_progress.db")
+	if not os.path.isfile(db):
+		return []
+	key = (db, os.path.getmtime(db), lo)
+	if key in _EST_CACHE:
+		return _EST_CACHE[key]
+	import sqlite3
+	from contextlib import closing
+	try:
+		with closing(sqlite3.connect(M.P.sqlite_ro_uri(db), uri=True, timeout=2)) as conn:
+			got = conn.execute("SELECT task_id, initial_est_seconds, accumulated_seconds FROM task_progress WHERE state = 'done' "
+			                   "AND initial_est_seconds > 0 AND accumulated_seconds > 0 AND COALESCE(completed_at, updated_at, 0) >= ?", (lo,)).fetchall()
+	except sqlite3.Error:
+		return []
+	try:
+		facts = M.task_facts(M.ledger_events(False)) if os.path.exists(M.ledger_path()) else {}
+	except Exception:
+		facts = {}
+	rows = [(int(t), (facts.get(int(t)) or {}).get("category") or "uncategorized", size_band(e), float(e), float(a)) for t, e, a in got]
+	_EST_CACHE.clear()
+	_EST_CACHE[key] = rows
+	return rows
+
+
+def _median(vals):
+	"""Median of a non-empty list of numbers."""
+	import statistics
+	return statistics.median(vals)
+
+
+def estimate_groups(rows):
+	"""{(category, band): [n, median planned, median actual, median actual/planned]} of the rows from estimate_rows."""
+	groups = {}
+	for _t, cat, band, est, act in rows:
+		groups.setdefault((cat, band), []).append((est, act))
+	return {k: [len(v), _median([e for e, _a in v]), _median([a for _e, a in v]), _median([a / e for e, a in v])] for k, v in groups.items()}
+
+
+def estimate_report(days=None):
+	"""Lines of `report --by estimates`: per category and size band the number of finished tasks, median planned, median actual and their ratio."""
+	lo = time.time() - float(days) * 86400 if days else 0
+	rows = estimate_rows(lo)
+	out = ["# Planned against actual time (first estimate against recorded active time of done tasks, " + ("last %s day(s)" % days if days else "all time") + ")"]
+	if not rows:
+		return out + ["  (no finished task has both a first estimate and recorded time)"]
+	out.append("  %-34s %4s %10s %10s %7s" % ("category / size", "n", "planned", "actual", "ratio"))
+	for (cat, band), (n, est, act, ratio) in sorted(estimate_groups(rows).items()):
+		label = "%s / %s" % (cat, band)
+		if n < MIN_ESTIMATE_TASKS:
+			out.append("  %-34s %4d   too few data (fewer than %d tasks)" % (label, n, MIN_ESTIMATE_TASKS))
+		else:
+			out.append("  %-34s %4d %10s %10s %6.2fx" % (label, n, M.fmt_dur(est), M.fmt_dur(act), ratio))
+	allr = [a / e for _t, _c, _b, e, a in rows]
+	out.append("  %-34s %4d %10s %10s %6.2fx" % ("all tasks", len(rows), M.fmt_dur(_median([r[3] for r in rows])), M.fmt_dur(_median([r[4] for r in rows])), _median(allr))
+	           if len(rows) >= MIN_ESTIMATE_TASKS else "  %-34s %4d   too few data (fewer than %d tasks)" % ("all tasks", len(rows), MIN_ESTIMATE_TASKS))
+	return out
+
+
+def estimate_hint(category, est_seconds):
+	"""(expected actual seconds, text) from the median ratio actual/planned of finished tasks: the same category and size band, else the same
+	category, else all tasks, each only with at least MIN_ESTIMATE_TASKS tasks; None when no scope has enough tasks."""
+	if not est_seconds or est_seconds <= 0:
+		return None
+	rows, cat, band = estimate_rows(), category or "uncategorized", size_band(est_seconds)
+	for what, sel in (("category %s, size %s" % (cat, band), [r for r in rows if r[1] == cat and r[2] == band]),
+	                  ("category %s" % cat, [r for r in rows if r[1] == cat]), ("all categories", rows)):
+		if len(sel) >= MIN_ESTIMATE_TASKS:
+			ratio = _median([r[4] / r[3] for r in sel])
+			return est_seconds * ratio, "expected %s = %.2fx the plan (median of %d similar tasks: %s)" % (M.fmt_dur(est_seconds * ratio), ratio, len(sel), what)
+	return None
+
+
+def estimate_hint_task(task_id, est_seconds):
+	"""estimate_hint for task TASK_ID: its ledger category is looked up first."""
+	try:
+		cat = (M.task_facts(M.ledger_events(False)).get(int(task_id)) or {}).get("category")
+	except Exception:
+		cat = None
+	return estimate_hint(cat, est_seconds)
 
 
 def report_cmd(args):

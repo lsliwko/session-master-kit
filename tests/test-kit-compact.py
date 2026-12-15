@@ -492,7 +492,7 @@ class TuneCommand(Project):
 		rc, out, err = self.run_k("master.py", "context-tune", "--apply-claude", "--settings", target)
 		self.assertEqual(rc, 0, err)
 		ms = jload(target)["modelSettings"]
-		self.assertGreaterEqual(ms["claude-opus-5-5"]["autoCompactWindow"], 150000 + T._providers().get_provider("claude").COMPACT_MARGIN)
+		self.assertGreaterEqual(ms["claude-opus-5-5"]["autoCompactWindow"], 200000 + T._providers().get_provider("claude").COMPACT_MARGIN)
 		self.assertNotIn("gpt-5", ms)
 
 

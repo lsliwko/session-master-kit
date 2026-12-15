@@ -25,24 +25,21 @@ import sys
 import time
 
 
-def _load_platform_compat():
-	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
-	mod = sys.modules.get("smk_platform_compat")
+def _kit_loader():
+	"""Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+	mod = sys.modules.get("smk_kit_loader")
 	if mod is None:
-		import importlib.util as _ilu
-		prev = sys.dont_write_bytecode
-		sys.dont_write_bytecode = True
-		try:
-			spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
-			mod = _ilu.module_from_spec(spec)
-			sys.modules["smk_platform_compat"] = mod
-			spec.loader.exec_module(mod)
-		finally:
-			sys.dont_write_bytecode = prev
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")
+		mod = type(sys)("smk_kit_loader")
+		mod.__file__ = path
+		with open(path, encoding="utf-8") as f:
+			exec(compile(f.read(), path, "exec"), mod.__dict__)
+		sys.modules["smk_kit_loader"] = mod
 	return mod
 
 
-PC = _load_platform_compat()
+_KL = _kit_loader()
+PC = _KL.load("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"), shared=True)
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -66,7 +63,7 @@ def _load_providers():
 	prev = sys.dont_write_bytecode
 	sys.dont_write_bytecode = True
 	try:
-		spec = importlib.util.spec_from_file_location("smk_pq_providers", os.path.join(KIT_DIR, "providers", "__init__.py"))
+		spec = _KL.spec("smk_pq_providers", os.path.join(KIT_DIR, "providers", "__init__.py"))
 		mod = importlib.util.module_from_spec(spec)
 		spec.loader.exec_module(mod)
 		return mod
@@ -186,9 +183,10 @@ def save_quota_override(state_dir, provider, remaining_pct=None, window="weekly"
 	if clean_win not in ("5h", "daily", "weekly", "monthly", "rolling", "custom"):
 		clean_win = "weekly"
 	resets_epoch = _parse_iso_epoch(resets_at)
+	if str(resets_at or "").strip() and resets_epoch is None:
+		return False, "resets_at must be an ISO date/time or an epoch number"
 	os.makedirs(state_dir, exist_ok=True)
-	data = load_quota_overrides(state_dir)
-	data[prov] = {
+	entry = {
 		"remaining_pct": round(pct, 1),
 		"window": clean_win,
 		"resets_at": str(resets_at or "").strip(),
@@ -198,14 +196,11 @@ def save_quota_override(state_dir, provider, remaining_pct=None, window="weekly"
 		"updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
 		"updated_epoch": time.time(),
 	}
-	path = _quotas_file(state_dir)
-	tmp = f"{path}.tmp.{os.getpid()}"
-	with open(tmp, "w", encoding="utf-8") as f:
-		json.dump(data, f, indent=2)
-		f.flush()
-		os.fsync(f.fileno())
-	P.replace_retry(tmp, path)
-	return True, data[prov]
+	try:
+		P.locked_json_update(_quotas_file(state_dir), lambda data: data.__setitem__(prov, entry), hook=False)
+	except OSError as ex:
+		return False, f"quota not saved: {ex}"
+	return True, entry
 
 
 def clear_quota_override(state_dir, provider):
@@ -213,17 +208,12 @@ def clear_quota_override(state_dir, provider):
 	prov = str(provider or "").strip().lower()
 	if prov not in P.PROVIDERS:
 		return False, f"unknown provider: {prov}"
-	data = load_quota_overrides(state_dir)
-	if prov in data:
-		del data[prov]
+	if prov in load_quota_overrides(state_dir):
 		os.makedirs(state_dir, exist_ok=True)
-		path = _quotas_file(state_dir)
-		tmp = f"{path}.tmp.{os.getpid()}"
-		with open(tmp, "w", encoding="utf-8") as f:
-			json.dump(data, f, indent=2)
-			f.flush()
-			os.fsync(f.fileno())
-		P.replace_retry(tmp, path)
+		try:
+			P.locked_json_update(_quotas_file(state_dir), lambda data: (data.pop(prov, None), None)[1], hook=False)
+		except OSError as ex:
+			return False, f"quota not cleared: {ex}"
 	return True, f"cleared quota override for {prov}"
 
 
@@ -630,6 +620,46 @@ def _provider_present(provider):
 		return bool(P.detect_provider_available(provider))
 	except Exception:
 		return False
+
+
+def provider_usable(provider, state_dir=None, config=None, general_settings=None, master_provider=None, now=None, quota=None):
+	"""Return (True, "") when PROVIDER can run work now, else (False, reason). The one decision behind tasks bound to a provider.
+
+	Checks, in order: known provider; allowed by the Providers settings (follow-master-only: only the master's provider; an explicit list:
+	only the listed providers); installed here (CLI or config dir, no network call); quota not used up (cached or local snapshot only, never a
+	live probe; missing quota data does not block). QUOTA is an already probed quota dict of the provider.
+	"""
+	prov = str(provider or "").strip().lower()
+	if prov not in P.PROVIDERS:
+		return False, f"unknown provider: {prov or '(none)'}"
+	if state_dir is None or config is None:
+		_proj, def_state, def_cfg = _resolve_project_and_config()
+		state_dir = state_dir or def_state
+		config = config if config is not None else def_cfg
+	settings = general_settings if general_settings is not None else P.saved_settings(state_dir, config)
+	listed = [p for p in (settings.get("enabled_providers") or []) if p in P.PROVIDERS]
+	if settings.get("follow_master_only", True) or not listed:
+		master = str(master_provider or "").strip().lower()
+		if master not in P.PROVIDERS:
+			master = P.env_provider_hint() or P.DEFAULT_PROVIDER
+		if prov != master:
+			return False, f"{prov} is not allowed for sessions and agents (the Providers settings follow the master provider {master} only)"
+	elif prov not in listed:
+		return False, f"{prov} is disabled in the Providers settings"
+	if not P.detect_provider_available(prov):
+		return False, f"{prov} is not installed on this machine"
+	if quota is None:
+		prev = CACHE_ONLY[0]
+		CACHE_ONLY[0] = True
+		try:
+			quota = probe_provider_quota(prov, state_dir=state_dir, config=config, general_settings=settings, now=now)
+		except Exception:
+			quota = None
+		finally:
+			CACHE_ONLY[0] = prev
+	if isinstance(quota, dict) and quota.get("status") == "exhausted" and (quota.get("thresholds") or DEFAULT_THRESHOLDS).get("skip_exhausted", True):
+		return False, f"{prov} quota is used up ({quota.get('detail') or 'no quota left'})"
+	return True, ""
 
 
 def check_delegation(provider, state_dir=None, config=None, general_settings=None, enabled_providers=None, now=None, force_refresh=False):

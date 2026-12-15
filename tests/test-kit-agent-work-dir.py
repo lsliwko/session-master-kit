@@ -15,7 +15,7 @@ ROOT = os.path.join(T, "agents")
 ST = os.path.join(T, "state")
 for d in (os.path.join(P, "docs", "agent-status"), os.path.join(P, ".claude"), ROOT):
 	os.makedirs(d, exist_ok=True)
-json.dump({"tooling": {"agent_cache_dir": ROOT}}, open(os.path.join(P, ".claude", "session-master-config.json"), "w"))
+json.dump({"tooling": {"agent_cache_dir": ROOT}, "work_sweep": {"enabled": False}}, open(os.path.join(P, ".claude", "session-master-config.json"), "w"))
 ENV = dict(os.environ, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=ST, CLAUDE_SESSION_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1",
            MASTER_NO_STATS="1", MASTER_TEST_LOAD="1", MASTER_NO_BUILD_CHECK="1", AFTER_DEMO_BUSY="[]", PYTHONIOENCODING="utf-8")
 M = os.path.join(P, "session-master-kit", "master.py")
@@ -73,11 +73,11 @@ ok(not any(" " in n or n.startswith("-") for n in os.listdir(ROOT)), "work root 
 # agent-done keeps
 open(os.path.join(wd, "deliver.patch"), "w").write("x" * 2048)
 rc, out = run("agent-done", "alpha")
-ok(rc == 0 and os.path.isdir(wd) and "work dir kept" in out and "1 files" in out, "agent-done keeps the dir and prints path + size", out)
+ok(rc == 0 and os.path.isdir(wd), "agent-done keeps the dir while work_sweep is switched off", out)
 # archive removes; --keep-dir keeps
-rc, out = run("archive", "alpha")
+rc, out = run("archive", "alpha", "--force")
 ok(not os.path.exists(wd) and "work dir removed" in out, "archive removes the work dir", out)
-rc, out = run("archive", "delta", "--keep-dir")
+rc, out = run("archive", "delta", "--keep-dir", "--force")
 ok(os.path.isdir(os.path.join(ROOT, "delta")), "archive --keep-dir keeps it", out)
 # guard: outside root, root itself, symlink, home
 outside = os.path.join(T, "outside")
@@ -92,7 +92,7 @@ for job, path in (("evil1", outside), ("evil2", ROOT), ("evil3", link), ("evil4"
 	lst.append({"kind": "agent", "agent": job, "pid": None, "owner": "boss", "what": "x", "status": "docs/agent-status/%s.md" % job,
 	            "added": time.strftime("%Y-%m-%d %H:%M:%S"), "work_dir": path})
 json.dump(doc, open(procs_path, "w"))
-rc, out = run("archive", "evil1", "evil2", "evil3", "evil4", "evil5")
+rc, out = run("archive", "evil1", "evil2", "evil3", "evil4", "evil5", "--force")
 ok(rc == 0 and os.path.isdir(outside) and os.path.exists(os.path.join(outside, "keep.txt")) and os.path.isdir(ROOT) and os.path.isdir(os.path.expanduser("~"))
    and out.count("work dir kept") == 5 and "removed" not in out.replace("archived", ""), "guard refuses outside root, root, symlink, home, /", out)
 # stall check sees the dir (registry work_dir is a sign of life)

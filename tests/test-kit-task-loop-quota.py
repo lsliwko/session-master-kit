@@ -18,7 +18,7 @@ class QuotaGate(unittest.TestCase):
 	"""`_loop_quota` for providers with and without a local quota snapshot source."""
 	def setUp(self):
 		"""Copy the plugin and the quota modules into a temp kit and load the plugin from there."""
-		self.tmp = Path(tempfile.mkdtemp())
+		self.tmp = Path(tempfile.mkdtemp(prefix="kitloopquota-"))
 		(self.tmp / "plugins").mkdir()
 		shutil.copy(ROOT / "examples/plugins/task_progress.py", self.tmp / "plugins/task_progress.py")
 		spec = importlib.util.spec_from_file_location("kitcopy", ROOT / "tests" / "kitcopy.py")

@@ -53,7 +53,7 @@ check = os.path.join(P, "tools", "check.py")
 os.makedirs(os.path.dirname(check), exist_ok=True)
 open(check, "w").write("import sys, os\nbad = [os.path.basename(f) for f in sys.argv[2:] if 'bad' in f]\n"
                        "[print('FAIL', b, 'broken') for b in bad]\nsys.exit(1 if bad else 0)\n")
-json.dump({"context_cap": False, "feedback_ledger": {"verify": "python3 tools/check.py {target} {files}"}},
+json.dump({"context_cap": False, "feedback_ledger": {"verify": '"%s" tools/check.py {target} {files}' % sys.executable.replace("\\", "/")}},
           open(os.path.join(P, ".claude", "session-master-config.json"), "w"))
 
 item("a-1.json", "A", "2026-01-01 10:00", issues=2)

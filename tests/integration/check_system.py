@@ -79,7 +79,7 @@ def _c_index_watch():
 
 
 def _c_keep_awake():
-	"""The OS keep-awake helper (caffeinate / systemd-inhibit / PowerShell) starts and is killed."""
+	"""The OS keep-awake helper (caffeinate / systemd-inhibit / a Python child) starts and is killed."""
 	L = master_mod()
 	argv = L.keepawake_argv(30)
 	if not argv:

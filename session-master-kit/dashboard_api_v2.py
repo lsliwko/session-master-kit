@@ -30,12 +30,23 @@ USAGE_RANGES = (("24h", "24 hours", 1), ("7d", "7 days", 7), ("14d", "14 days", 
 TASK_PRIORITIES = ("low", "medium", "high", "critical")
 TASK_OUTCOMES = ("done", "cancelled", "superseded", "duplicate", "failed")
 QUOTA_WINDOWS = ("weekly", "daily", "5h", "rolling", "monthly")
+# What an open task allows in each state: the page shows these buttons, POST /tasks/{id}/{action} answers 409 for the others.
+TASK_STATE_ACTIONS = {
+	"in_progress": ("pause", "prioritize", "close"),
+	"review": ("pause", "prioritize", "close"),
+	"done": ("close",),	# progress says done, the ledger entry is still open
+	"paused": ("start", "resume", "prioritize", "close"),
+	"postrelease": ("resume", "prioritize", "close"),
+	"prerelease": ("resume", "close"),
+	"waiting": ("resume", "prioritize", "close"),	# state blocked by t-block (`waits_for`): resume ends the wait
+}
+TASK_DEFAULT_ACTIONS = ("start", "pause", "prioritize", "close")	# idle, blocked, failed
 TASK_LIST_OMIT = ("history", "fields", "task")	# long fields: served by GET /tasks/{id} only
 SETTINGS_KEYS = ("enabled_providers", "follow_master_only", "quota_thresholds", "model_tiers", "provider_rules",
                  "delegation_instructions", "apply_default_rules")
 
 D = None	# the dashboard module (bound by dashboard.py)
-_MEMO = {"lock": threading.Lock(), "at": 0.0, "snap": None}
+_MEMO = {"lock": threading.Lock(), "at": 0.0, "snap": None, "writes": 0, "live_lock": threading.Lock(), "live_at": 0.0, "live": None}
 
 
 class ApiError(Exception):
@@ -88,21 +99,47 @@ def _provider_list():
 
 # ---- snapshot and versions ----
 
+def _memo(name, at):
+	"""The reused snapshot NAME ("snap" or "live") while it is younger than SNAPSHOT_MAX_AGE_S, else None. The caller holds the lock."""
+	return _MEMO[name] if _MEMO[name] is not None and time.time() - _MEMO[at] < SNAPSHOT_MAX_AGE_S else None
+
+
 def _snapshot():
-	"""The dashboard snapshot, reused for SNAPSHOT_MAX_AGE_S so one refresh round computes it once."""
+	"""The dashboard snapshot, reused for SNAPSHOT_MAX_AGE_S so one refresh round computes it once. The live part read just before
+	is not collected again."""
 	with _MEMO["lock"]:
-		if _MEMO["snap"] is not None and time.time() - _MEMO["at"] < SNAPSHOT_MAX_AGE_S:
-			return _MEMO["snap"]
-	snap = D.shared_snapshot()
+		snap, live, writes = _memo("snap", "at"), _memo("live", "live_at"), _MEMO["writes"]
+	if snap is not None:
+		return snap
+	if live is None:
+		snap = D.shared_snapshot()
+	else:	# the computation joined here can be older than the live part: the live values win
+		snap = dict(D.shared_snapshot(live), **{k: v for k, v in live.items() if k not in ("context", "generated_at") and not k.startswith("_")})
 	with _MEMO["lock"]:
-		_MEMO["snap"], _MEMO["at"] = snap, time.time()
+		if _MEMO["writes"] == writes:	# a write that ran meanwhile makes this snapshot stale: do not keep it
+			_MEMO["snap"], _MEMO["at"] = snap, time.time()
+	return snap
+
+
+def _live_snapshot():
+	"""The quick part of the snapshot (LIVE_PANELS and single tasks or questions need no more), reused like _snapshot(); never waits
+	for a statistics computation."""
+	with _MEMO["live_lock"]:	# requests that arrive together share one collection
+		with _MEMO["lock"]:
+			snap, writes = _memo("snap", "at") or _memo("live", "live_at"), _MEMO["writes"]
+		if snap is None:
+			snap = D.live_snapshot()
+			with _MEMO["lock"]:
+				if _MEMO["writes"] == writes:
+					_MEMO["live"], _MEMO["live_at"] = snap, time.time()
 	return snap
 
 
 def _invalidate():
-	"""Drop the reused snapshot after a write so the next read shows the change."""
+	"""Drop the reused snapshots after a write so the next read shows the change."""
 	with _MEMO["lock"]:
-		_MEMO["snap"] = None
+		_MEMO["snap"] = _MEMO["live"] = None
+		_MEMO["writes"] += 1
 
 
 def version_of(data):
@@ -240,14 +277,21 @@ def _task_view(t):
 	except (TypeError, ValueError):
 		pct = 0
 	overdue, rem, est, init_est = bool(t.get("overdue")), t.get("remaining_seconds"), t.get("est_seconds"), t.get("initial_est_seconds")
-	color = ("danger" if overdue or state == "failed" else "warning" if state in ("blocked", "paused")
+	color = ("danger" if overdue or state == "failed" else "warning" if state in ("blocked", "paused", "postrelease")
 	         else "success" if state in ("done", "review", "prerelease") else "blue" if state == "in_progress" else "secondary")
 	est_txt = fmt_dur(est) if est is not None else "no est"
 	if init_est is not None and est is not None and init_est != est:
 		est_txt += f" (was {fmt_dur(init_est)})"
 	parts = [t.get("project") or _repo_name(), "Est " + est_txt]
-	if state in ("paused", "prerelease", "idle"):
-		parts.append({"paused": "Paused", "prerelease": "Done, pre-release", "idle": "Not started"}[state])
+	if est and state not in ("done", "failed"):
+		try:
+			hint = D.M._submod("reporting").estimate_hint(t.get("category"), est)
+		except Exception:
+			hint = None
+		if hint:
+			parts.append(hint[1].replace("expected ", "Expected ~", 1))
+	if state in ("paused", "prerelease", "postrelease", "idle"):
+		parts.append({"paused": "Paused", "prerelease": "Done (pre-release)", "postrelease": "Paused (post-release)", "idle": "Not started"}[state])
 	elif state == "done":
 		parts.append("Actual " + fmt_dur(t.get("elapsed_seconds") or 0))
 	else:
@@ -314,6 +358,12 @@ def _task_times(t, done_at):
 	        "started_recorded": bool(started), "completed": completed, "total": total}
 
 
+def _task_actions(t):
+	"""Actions the open task T allows now; a task whose only allowed provider cannot be used has no start."""
+	acts = TASK_STATE_ACTIONS.get("waiting" if t.get("waits_for") else t.get("state"), TASK_DEFAULT_ACTIONS)
+	return [a for a in acts if not (a == "start" and t.get("only_provider_blocked"))]
+
+
 def _task_list_item(item, done_at=None):
 	"""A task without its long fields (history, field table, full text), with its display parts under "view" and times under "times"."""
 	return dict({k: v for k, v in item.items() if k not in TASK_LIST_OMIT}, view=_task_view(item), times=_task_times(item, done_at or {}))
@@ -322,7 +372,7 @@ def _task_list_item(item, done_at=None):
 def _panel_tasks(snap, _args):
 	"""Open tasks and recently completed tasks (list form) plus the projects they belong to."""
 	done_at = _done_epochs()
-	open_ = [_task_list_item(t, done_at) for t in snap.get("tasks_detail") or []]
+	open_ = [dict(_task_list_item(t, done_at), actions=_task_actions(t)) for t in snap.get("tasks_detail") or []]
 	done = [_task_list_item(t, done_at) for t in snap.get("recent_done_tasks") or []]
 	projects = sorted({t.get("project") for t in open_ + done if t.get("project")})
 	return {"open": open_, "recent_done": done, "projects": projects}
@@ -428,6 +478,7 @@ PANELS = (
 	("sqlite", "SQLite", _panel_sqlite),
 )
 _PANEL_BY_ID = {pid: fn for pid, _title, fn in PANELS}
+LIVE_PANELS = ("context", "tasks", "questions", "processes", "locks")	# built from the live part alone: a request for only these waits for no statistics
 
 
 def panel_data(snap, spec):
@@ -443,7 +494,7 @@ def panel_data(snap, spec):
 
 def _project_key():
 	"""Short stable key of the project folder (browser storage namespace)."""
-	return hashlib.sha256(os.fsencode(os.path.realpath(D.M.PROJECT))).hexdigest()[:20]
+	return D.PC.folder_key(D.M.PROJECT)
 
 
 def _task_categories():
@@ -480,10 +531,16 @@ def get_panels(_ctx, query):
 		spec, sep, ver = item.rpartition("=")
 		if sep and spec:
 			known[spec] = ver
-	snap = _snapshot()
+	snap = _live_snapshot() if all(spec in LIVE_PANELS for spec in ids) else _snapshot()
 	panels = {}
 	for spec in ids:
-		data = panel_data(snap, spec)
+		try:
+			data = panel_data(snap, spec)
+		except ApiError:
+			raise
+		except Exception as ex:	# one broken panel gets its own error entry; the others still answer
+			panels[spec] = {"version": "error", "error": "%s: %s" % (type(ex).__name__, ex)}
+			continue
 		ver = version_of(data)
 		panels[spec] = {"version": ver, "unchanged": True} if known.get(spec) == ver else {"version": ver, "data": data}
 	return {"generated_at": snap.get("generated_at"), "panels": panels}
@@ -511,20 +568,24 @@ def _find_task(snap, tid):
 
 def get_task(_ctx, _query, tid):
 	"""One task with history, field table, open flag and the CLI command that reports progress for it."""
-	task, is_open = _find_task(_snapshot(), tid)
-	return dict(task, open=is_open, times=_task_times(task, _done_epochs()),
+	task, is_open = _find_task(_live_snapshot(), tid)
+	try:
+		trace = D.M._submod("task_trace").trace(int(task.get("id")))
+	except Exception:
+		trace = None
+	return dict(task, open=is_open, trace=trace, view=_task_view(task), actions=_task_actions(task) if is_open else ["reopen"], times=_task_times(task, _done_epochs()),
 	            cli=f'python3 -I session-master-kit/master.py t-est {task.get("id")} --state in_progress --pct 50 --remaining 30m --by agent-name --note "milestone"')
 
 
 def get_tasks(_ctx, _query):
 	"""Open and recently completed tasks (list form)."""
-	return _panel_tasks(_snapshot(), [])
+	return _panel_tasks(_live_snapshot(), [])
 
 
 def get_question(_ctx, _query, qid):
 	"""One open question with its quick answer options and the CLI command that answers it."""
 	n = _parse_id(qid, "Q")
-	for q in _snapshot().get("questions_detail") or []:
+	for q in _live_snapshot().get("questions_detail") or []:
 		if int(str(q.get("id")).lstrip("Qq") or 0) == n:
 			options = []
 			for opt in re.findall(r"\([a-z]\)\s*[^()\n;]+", str(q.get("question") or ""), re.I)[:6]:
@@ -535,7 +596,30 @@ def get_question(_ctx, _query, qid):
 
 def get_questions(_ctx, _query):
 	"""Open questions."""
-	return _panel_questions(_snapshot(), [])
+	return _panel_questions(_live_snapshot(), [])
+
+
+INBOX_FILTERS = ("all", "unread", "read")
+INBOX_DEFAULT_LIMIT, INBOX_MAX_LIMIT = 50, 500
+
+
+def get_inbox(_ctx, query):
+	"""Inbox posts, newest first: ?filter=all|unread|read&limit=N (default 50, cap 500). Read-only: the ack cursor never moves.
+	Unread = every post after the cursor, the number of the master line's inbox_unread."""
+	flt = query.get("filter", ["all"])[0]
+	if flt not in INBOX_FILTERS:
+		raise ApiError(400, "bad_request", "filter must be one of " + ", ".join(INBOX_FILTERS))
+	raw = query.get("limit", [str(INBOX_DEFAULT_LIMIT)])[0]
+	if not re.fullmatch(r"[0-9]{1,9}", raw) or not 1 <= int(raw) <= INBOX_MAX_LIMIT:
+		raise ApiError(400, "bad_request", "limit must be a number from 1 to %d" % INBOX_MAX_LIMIT)
+	posts, cur = D.M.read_inbox()
+	cur = min(max(int(cur or 0), 0), len(posts))
+	items = [{"id": i, "ts": p.get("ts") or "", "from": p.get("from") or "", "to": p.get("to") or "", "text": str(p.get("text") or ""),
+	          "unread": i > cur, "corrupt": bool(p.get("corrupt"))} for i, p in enumerate(posts, 1)]
+	counts = {"all": len(items), "unread": len(items) - cur, "read": cur}
+	picked = [x for x in items if flt == "all" or (flt == "unread") == x["unread"]]
+	total = len(picked)
+	return {"items": picked[::-1][:int(raw)], "counts": counts, "total": total, "filter": flt, "limit": int(raw)}
 
 
 def get_agent_output(_ctx, _query, name):
@@ -601,7 +685,7 @@ def _result(ok, payload, status=200):
 
 def _open_task_or_404(tid):
 	"""Id of an open task; 404 when the task is not open."""
-	task, is_open = _find_task(_snapshot(), tid)
+	task, is_open = _find_task(_live_snapshot(), tid)
 	if not is_open:
 		raise ApiError(409, "conflict", "task T%s is not open" % task.get("id"))
 	return task["id"]
@@ -611,7 +695,8 @@ def post_task(_ctx, body):
 	"""Create a task (201)."""
 	return _result(*D._add_task(body.get("title"), description=body.get("description") or "", importance=body.get("importance") or "medium",
 	                            est=body.get("est") or "", category=body.get("category") or "", project=body.get("project"),
-	                            provider=body.get("provider") or "", model=body.get("model") or ""), status=201)
+	                            provider=body.get("provider") or "", model=body.get("model") or "",
+	                            only_provider=body.get("only_provider") or ""), status=201)
 
 
 def patch_task(_ctx, body, tid):
@@ -623,11 +708,15 @@ def patch_task(_ctx, body, tid):
 def post_task_action(_ctx, body, tid, action):
 	"""start | pause | resume | prioritize | reopen | close a task."""
 	if action == "reopen":
-		task, is_open = _find_task(_snapshot(), tid)
+		task, is_open = _find_task(_live_snapshot(), tid)
 		if is_open:
 			raise ApiError(409, "conflict", "task T%s is open" % task.get("id"))
 		return _result(*D._reset_task(task["id"]))
 	n = _open_task_or_404(tid)
+	task = _find_task(_live_snapshot(), tid)[0]
+	if action not in _task_actions(task):
+		why = "BLOCKED (%s)" % task["waits_for"] if task.get("waits_for") else "BLOCKED (%s)" % task["only_provider_blocked"] if action == "start" and task.get("only_provider_blocked") else str(task.get("state")).replace("_", " ")
+		raise ApiError(409, "conflict", "T%s is %s: %s is not possible" % (n, why, action))
 	if action == "start":
 		return _result(*D._start_task(n))
 	if action == "prioritize":
@@ -678,6 +767,12 @@ def post_context_limits(_ctx, body, provider):
 	return _result(*D._save_model_limits(provider, body.get("models")))
 
 
+def post_context_limits_seen(_ctx, _body, provider):
+	"""Mark the limit recommendations of PROVIDER as shown (its rules dialog was opened); no limit changes."""
+	_known_provider(provider)
+	return _result(*D._mark_limits_seen(provider))
+
+
 def _known_provider(provider):
 	"""404 unless PROVIDER is registered."""
 	if provider not in registered_providers():
@@ -718,6 +813,8 @@ def post_server_action(ctx, body, action, handler=None):
 	if action == "shutdown":
 		ctx["after"] = "shutdown"
 		return 202, {"action": "shutdown"}
+	if D.M.install_pending():
+		raise ApiError(409, "conflict", "a kit install is running or was interrupted; the current server keeps running")
 	try:
 		subprocess.run(ctx["command"] + ["--json"], stdout=subprocess.DEVNULL, timeout=60, check=True)
 	except (OSError, subprocess.SubprocessError):
@@ -755,7 +852,9 @@ ROUTES = (
 	("PUT", r"/providers/" + _SEG + r"/quota", put_quota),
 	("DELETE", r"/providers/" + _SEG + r"/quota", delete_quota),
 	("POST", r"/providers/" + _SEG + r"/context-limits", post_context_limits),
+	("POST", r"/providers/" + _SEG + r"/context-limits-seen", post_context_limits_seen),
 	("POST", r"/notes/" + _SEG + r"/comments", post_note_comment),
+	("GET", r"/inbox", get_inbox),
 	("GET", r"/agents/" + _SEG + r"/output", get_agent_output),
 	("GET", r"/sqlite/databases/(.+)", get_database),
 	("GET", r"/kit/update", get_kit_update),
@@ -891,3 +990,8 @@ def handle(handler, method, ctx):
 					handler.server.shutdown()
 	except ApiError as err:
 		_send_error(handler, err)
+	except Exception as ex:	# a bad state value must answer with a JSON error, not a closed connection
+		try:
+			_send_error(handler, ApiError(500, "internal_error", "%s: %s" % (type(ex).__name__, ex)))
+		except Exception:
+			pass

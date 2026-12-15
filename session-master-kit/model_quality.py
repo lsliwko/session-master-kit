@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Permanent, zero-dependency model quality records for task routing."""
 import argparse
-from contextlib import contextmanager
 import json
 import os
 import re
@@ -9,27 +8,58 @@ import sys
 import time
 
 
-def _load_platform_compat():
-	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
-	mod = sys.modules.get("smk_platform_compat")
+def _kit_loader():
+	"""Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+	mod = sys.modules.get("smk_kit_loader")
 	if mod is None:
-		import importlib.util as _ilu
-		prev = sys.dont_write_bytecode
-		sys.dont_write_bytecode = True
-		try:
-			spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
-			mod = _ilu.module_from_spec(spec)
-			sys.modules["smk_platform_compat"] = mod
-			spec.loader.exec_module(mod)
-		finally:
-			sys.dont_write_bytecode = prev
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")
+		mod = type(sys)("smk_kit_loader")
+		mod.__file__ = path
+		with open(path, encoding="utf-8") as f:
+			exec(compile(f.read(), path, "exec"), mod.__dict__)
+		sys.modules["smk_kit_loader"] = mod
 	return mod
 
 
-PC = _load_platform_compat()
+_KL = _kit_loader()
+PC = _KL.load("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"), shared=True)
 
 LEVELS = ("very_low", "low", "medium", "high", "very_high")
 QUALITY_LABELS = {"poor": 1, "fair": 2, "good": 3, "great": 4, "excellent": 5}
+
+
+_SIZE_TAG = re.compile(r"^(\d[\d.]*[bkm]?|latest)(-[\w.-]+)?$", re.I)	# a model tag such as `8b`, `70b-instruct`, `latest`
+
+
+_PROVIDERS = []
+
+
+def _providers():
+	"""The providers package (loaded from this folder once, no bytecode written), or None when it cannot be loaded."""
+	if _PROVIDERS:
+		return _PROVIDERS[0]
+	try:
+		import importlib.util
+		prev = sys.dont_write_bytecode
+		sys.dont_write_bytecode = True
+		try:
+			spec = _KL.spec("session_master_providers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers", "__init__.py"))
+			mod = importlib.util.module_from_spec(spec)
+			spec.loader.exec_module(mod)
+			_PROVIDERS.append(mod)
+			return mod
+		finally:
+			sys.dont_write_bytecode = prev
+	except Exception:
+		return None
+
+
+def _is_model_tag(left, right):
+	"""True when `LEFT:RIGHT` is one model name with a tag (`qwen3:8b`) and LEFT is no known provider id."""
+	if not _SIZE_TAG.match(right.strip()):
+		return False
+	P = _providers()
+	return P is None or P.get_provider(left) is None
 
 
 def normalize_models(raw_models, default_provider=""):
@@ -45,7 +75,7 @@ def normalize_models(raw_models, default_provider=""):
 			role = str(raw.get("role") or "").strip()
 		elif isinstance(raw, str):
 			value = raw.strip()
-			if ":" in value:
+			if ":" in value and not _is_model_tag(*value.split(":", 1)):
 				provider, model = value.split(":", 1)
 				provider, model = provider.strip(), model.strip()
 			else:
@@ -69,36 +99,16 @@ def _store_path(project_dir, config=None):
 
 def load_records(project_dir, config=None):
 	"""Return the quality records of the store as a list of dicts; blank, corrupt and non-object lines are skipped, a missing file gives []."""
-	records = []
-	try:
-		with open(_store_path(project_dir, config), encoding="utf-8") as f:
-			for line in f:
-				if not line.strip():
-					continue
-				try:
-					value = json.loads(line)
-				except ValueError:
-					continue
-				if isinstance(value, dict):
-					records.append(value)
-	except FileNotFoundError:
-		return []
-	return records
+	sf = PC.state_files()
+	path = _store_path(project_dir, config)
+	lines = sf.read_jsonl(path, sf.is_object)
+	sf.report_damaged(path, [i for i, row, _ in lines if row is None])
+	return [row for _, row, _ in lines if row is not None]
 
 
 def _complexity(value):
 	"""Normalise a complexity label: lower case, spaces and dashes become underscores (`Very High` -> `very_high`)."""
 	return re.sub(r"[ -]+", "_", str(value or "").strip().lower())
-
-
-@contextmanager
-def _locked_append(path):
-	"""Context manager yielding the file PATH open for appending under an exclusive lock (a sidecar `.lock` file on Windows)."""
-	f, guard = PC.append_locked(path)
-	try:
-		yield f
-	finally:
-		PC.close_locked(f, guard)
 
 
 def record_task_outcome(project_dir, task_id, models=None, complexity="", quality=None, confidence="", confidence_note="", category="", title="", note="", config=None):
@@ -117,11 +127,9 @@ def record_task_outcome(project_dir, task_id, models=None, complexity="", qualit
 		"complexity": level, "quality": int(quality) if quality is not None else None, "confidence": confidence,
 		"confidence_note": str(confidence_note or "")[:300], "category": category, "title": title, "note": note}
 	path = _store_path(project_dir, config)
-	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-	with _locked_append(path) as f:
-		f.write(json.dumps(record, ensure_ascii=False) + "\n")
-		f.flush()
-		os.fsync(f.fileno())
+	sf = PC.state_files()
+	with sf.locked(path, suffix=".flock"):	# the name that projects already keep out of version control
+		sf.append_jsonl(path, [record], fsync=True, ensure_ascii=False)
 	return record
 
 
@@ -184,11 +192,13 @@ def main(argv=None):
 	s.add_argument("--json", action="store_true")
 	a = p.parse_args(argv)
 	project = os.environ.get("SESSION_MASTER_PROJECT_DIR") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+	P = _providers()
+	config = P.load_config(project) if P else None	# `model_quality.file` applies to the command line too
 	if a.cmd == "record":
 		print(json.dumps(record_task_outcome(project, a.task_id, a.models, a.complexity, a.quality, a.confidence, a.confidence_note,
-		                                     a.category, a.title, a.note), ensure_ascii=False))
+		                                     a.category, a.title, a.note, config=config), ensure_ascii=False))
 	else:
-		print(json.dumps(summarize_by_provider_and_model(project), indent=2 if a.json else None, ensure_ascii=False))
+		print(json.dumps(summarize_by_provider_and_model(project, config), indent=2 if a.json else None, ensure_ascii=False))
 
 
 if __name__ == "__main__":

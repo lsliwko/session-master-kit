@@ -11,24 +11,21 @@ import sys
 import time
 
 
-def _load_platform_compat():
-	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
-	mod = sys.modules.get("smk_platform_compat")
+def _kit_loader():
+	"""Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+	mod = sys.modules.get("smk_kit_loader")
 	if mod is None:
-		import importlib.util as _ilu
-		prev = sys.dont_write_bytecode
-		sys.dont_write_bytecode = True
-		try:
-			spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
-			mod = _ilu.module_from_spec(spec)
-			sys.modules["smk_platform_compat"] = mod
-			spec.loader.exec_module(mod)
-		finally:
-			sys.dont_write_bytecode = prev
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")
+		mod = type(sys)("smk_kit_loader")
+		mod.__file__ = path
+		with open(path, encoding="utf-8") as f:
+			exec(compile(f.read(), path, "exec"), mod.__dict__)
+		sys.modules["smk_kit_loader"] = mod
 	return mod
 
 
-PC = _load_platform_compat()
+_KL = _kit_loader()
+PC = _KL.load("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"), shared=True)
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = "claude-statusline.json"
@@ -73,8 +70,7 @@ def format_line(doc, windows):
 def state_dir():
 	"""Return the kit state folder (same resolution as provider_quota), or None when it cannot be determined."""
 	proj = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else os.getcwd()
-	sys.path.insert(0, KIT_DIR)
-	import providers
+	providers = _KL.load("providers", os.path.join(KIT_DIR, "providers", "__init__.py"))
 	return providers.state_dir(proj, providers.load_config(proj, KIT_DIR))
 
 
@@ -96,6 +92,11 @@ def save(doc, windows, now=None):
 def main():
 	"""Read stdin, print the line, save the windows; any error prints a minimal line and exits 0."""
 	doc = {}
+	try:
+		sys.stdin.reconfigure(encoding="utf-8")	# the host writes and reads UTF-8, whatever the console code page is
+		sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+	except Exception:
+		pass
 	try:
 		raw = sys.stdin.read()
 		doc = json.loads(raw) if raw.strip() else {}

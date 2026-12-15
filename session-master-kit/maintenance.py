@@ -1,0 +1,316 @@
+"""Periodic maintenance of the kit's own state (session-master kit submodule, lazy-loaded by master.py).
+
+A fail-safe for what a hook or a hand-started command normally does. The master's task loop calls `loop_step` every round; it runs
+the parts at most once per interval, and once in the first round after a new master claim. `master.py maintenance [--dry-run]
+[--part NAME[,NAME]]` runs the same parts by hand.
+
+Parts, in this order: hooks (the host session works, but its kit hooks leave no heartbeat), archive (old inbox posts, statistics and
+registry entries go to archive files), logs, temp, stale (maintenance_files.py) and health (ledger, databases, state folder, disk
+space: warnings only; search indexes: maintenance_indexes.py rebuilds a damaged one and starts a dead watcher again). Every part is `part_NAME(conf, dry, now) -> (actions, warnings)`: two lists of one-line texts. DRY changes nothing
+and the actions say what would be done. A part that fails becomes one warning, the other parts still run.
+
+Config (project config file):
+  "maintenance": {"enabled": true, "interval_hours": 24, "parts": {"hooks": true, "archive": true, "logs": true, "temp": true,
+                  "stale": true, "health": true}, "archive_days": 30, "log_max_mb": 5, "log_keep": 3, "temp_days": 2, "state_days": 30,
+                  "disk_min_gb": 10}
+  enabled=false switches off the periodic run and the hook warning of `status` and `claim` (the command still works).
+Python standard library only."""
+import glob
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+
+M = globals().get("M")	# injected by master._submod()
+
+PARTS = ("hooks", "archive", "logs", "temp", "stale", "health")
+FILE_PARTS = ("logs", "temp", "stale")	# implemented in maintenance_files.py
+DEFAULTS = {"interval_hours": 24.0, "archive_days": 30.0, "log_max_mb": 5.0, "log_keep": 3, "temp_days": 2.0, "state_days": 30.0,
+            "disk_min_gb": 10.0}
+MINIMUM = {"interval_hours": 0.1, "archive_days": 1, "log_max_mb": 0.01, "log_keep": 0, "temp_days": 0.1, "state_days": 1, "disk_min_gb": 0}
+WARN_REPEAT_S = 7 * 86400	# an unchanged warning is posted again after this time
+BEAT_MARGIN_S = 120	# calls this soon after a heartbeat or a kit update prove nothing (a heartbeat is refreshed once per minute)
+SILENT_CALLS = 5	# so many hook calls without a heartbeat ...
+SILENT_SPAN_S = 300	# ... spread over at least this time mean that the hooks do not run
+DB_CHECK_S = 5.0	# time limit of the check of one database
+USAGE = "usage: master.py maintenance [--dry-run] [--part NAME[,NAME]]  (parts: %s)\n" % ", ".join(PARTS)
+
+
+def settings():
+	"""Return the "maintenance" config block merged with the defaults (a missing or invalid value falls back to its default)."""
+	raw = M.CONFIG.get("maintenance")
+	raw = raw if isinstance(raw, dict) else {}
+	parts = raw.get("parts") if isinstance(raw.get("parts"), dict) else {}
+	out = {"enabled": raw.get("enabled") is not False, "parts": {p: parts.get(p) is not False for p in PARTS}}
+	for key, default in DEFAULTS.items():
+		val = raw.get(key)
+		good = isinstance(val, (int, float)) and not isinstance(val, bool) and MINIMUM[key] <= val < float("inf")
+		out[key] = type(default)(val) if good else default
+	return out
+
+
+# ---- part: hooks ----
+
+def _kit_changed():
+	"""Return the epoch of the last change of the installed kit (its hooks run the new code from then on)."""
+	times = [0.0]
+	for name in ("VERSION", "master_plugins.py"):
+		try:
+			st = os.stat(os.path.join(M.KIT_DIR, name))
+			times += [st.st_mtime, st.st_ctime]
+		except OSError:
+			pass
+	return max(times)
+
+
+def hook_warning():
+	"""Return the warning text when the live master session made hook calls but its prompt and post hooks left no heartbeat, else None.
+
+	The provider reads the calls from the host's transcript (Provider.hook_calls_since); without that knowledge, without configured
+	hooks or without calls since the last heartbeat or kit update there is no warning."""
+	lock = M.read_lock() or {}
+	prov, sid = M.P.get_provider(lock.get("provider")), lock.get("session_id")
+	if not prov or not sid or M.owner_state(lock) != "alive":
+		return None
+	try:
+		beat = os.path.getmtime(M.hook_beat_path(sid))
+	except OSError:
+		beat = None
+	calls = prov.hook_calls_since(M.PROJECT, str(sid), max(beat or 0.0, _kit_changed()) + BEAT_MARGIN_S)
+	if not calls or len(calls) < SILENT_CALLS or calls[-1] - calls[0] < SILENT_SPAN_S:
+		return None
+	last = time.strftime("%Y-%m-%d %H:%M", time.localtime(beat)) if beat else "never"
+	return ("hooks of the master session do not run: %d call(s) without a hook heartbeat (last heartbeat: %s); check the hook commands in "
+	        "%s, then restart the session" % (len(calls), last, prov.HOOKS_FILE))
+
+
+def hook_warning_line():
+	"""Print the hook warning for `status` and `claim` (it must be visible when no hook runs); never raises."""
+	try:
+		conf = settings()
+		text = hook_warning() if conf["enabled"] and conf["parts"]["hooks"] else None
+	except Exception:
+		return
+	if text:
+		print("WARNING: " + text)
+
+
+def part_hooks(conf, dry, now):
+	"""Warn when the hooks of the master session are silent; remove heartbeat files older than state_days."""
+	text = hook_warning()
+	old = []
+	for path in glob.glob(os.path.join(glob.escape(os.path.dirname(M.hook_beat_path(""))), "*")):
+		try:
+			if os.path.isfile(path) and not os.path.islink(path) and now - os.path.getmtime(path) > conf["state_days"] * 86400:
+				if not dry:
+					os.remove(path)
+				old.append(path)
+		except OSError:
+			pass
+	return ["%s %d old hook heartbeat file(s)" % ("would remove" if dry else "removed", len(old))] if old else [], [text] if text else []
+
+
+# ---- part: archive ----
+
+def part_archive(conf, dry, now):
+	"""Archive old inbox posts, statistics rows and finished registry entries; only count the ledger items and files that are due.
+
+	The ledger and the status and brief files are project documents: `archive-state` moves them by hand. The inbox waits while a post
+	is unread, because archiving renumbers the posts and the master may be about to acknowledge by number."""
+	A, days = M._submod("archiver"), conf["archive_days"]
+	posts, cursor = M.read_inbox()
+	targets = ("stats", "procs") if cursor < len(posts) else ("inbox", "stats", "procs")
+	labels = {"inbox": "inbox post(s)", "stats": "statistics row(s)", "procs": "registry entries"}
+	res = A.archive_state(days, targets, dry_run=dry)
+	actions = ["%s %d %s" % ("would archive" if dry else "archived", res[t]["archived"], labels[t]) for t in targets if res[t]["archived"]]
+	due = A.archive_state(days, ("ledger", "files"), dry_run=True)
+	items, files = due["ledger"]["archived_items"], due["files"]["archived"]
+	if not items and not files:
+		return actions, []
+	return actions, ["%d closed ledger item(s) and %d finished status or brief file(s) are older than %g days; by hand: "
+	                 "master.py archive-state --older-than %g --only ledger,files" % (items, files, days, days)]
+
+
+# ---- part: health ----
+
+def databases():
+	"""Return the paths of the kit's SQLite databases: state folder, plugin folders, index folder (agent copies are not searched)."""
+	rag = M.P.env_rag_dir() or os.path.join(M.STATE, "rag")
+	folders = [glob.escape(M.STATE), os.path.join(glob.escape(os.path.join(M.STATE, "plugins")), "*"), glob.escape(rag)]
+	found = [p for d in folders for ext in ("db", "sqlite", "sqlite3") for p in glob.glob(os.path.join(d, "*." + ext))]
+	return sorted({os.path.realpath(p) for p in found if os.path.isfile(p)})
+
+
+def _quick_check(uri, limit):
+	"""Run PRAGMA quick_check on the read-only database URI for at most LIMIT seconds; return (state, text), see check_database."""
+	import sqlite3
+	end = time.monotonic() + limit
+	try:
+		conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+		try:
+			conn.set_progress_handler(lambda: time.monotonic() > end, 10000)
+			row = conn.execute("PRAGMA quick_check(1)").fetchone()
+		finally:
+			conn.close()
+	except sqlite3.OperationalError as ex:	# not readable now: says nothing about the content
+		return "unknown" if re.search("interrupted|locked|busy", str(ex)) else "error", str(ex)
+	except sqlite3.DatabaseError as ex:
+		return "damaged", str(ex)
+	return ("ok", "") if row and row[0] == "ok" else ("damaged", str(row[0] if row else "no answer").splitlines()[-1])
+
+
+def check_database(path, dry=False, limit=DB_CHECK_S):
+	"""Check the SQLite file PATH; return (state, text): "ok", "damaged", "error" (cannot be opened) or "unknown" (busy, or not done in LIMIT s).
+
+	No file is created next to a database that has no write-ahead log."""
+	uri = M.P.sqlite_ro_uri(path)
+	if not os.path.exists(path + "-wal"):
+		res = _quick_check(uri + "&immutable=1", limit)
+		if res[0] in ("ok", "unknown"):
+			return res	# an error can also come from a writer that started meanwhile: checked again below
+	elif dry and not os.path.exists(path + "-shm"):
+		return "unknown", ""	# a left-over log: opening the database would create its index file
+	return _quick_check(uri if not dry or os.path.exists(path + "-wal") else uri + "&immutable=1", limit)
+
+
+def part_health(conf, dry, now):
+	"""Check ledger, databases, state folder and free disk space (warnings only); repair the search indexes and their watcher."""
+	actions, warnings = [], []
+	L = M._submod("ledger")
+	try:
+		bad = len(L.ledger_damaged_lines())
+		if bad:
+			warnings.append("ledger %s has %d damaged line(s), which are skipped; repair or remove them by hand" % (L.ledger_path(), bad))
+	except OSError as ex:
+		warnings.append("ledger %s cannot be read (%s); check its permissions" % (L.ledger_path(), ex.strerror or ex))
+	X = M._submod("maintenance_indexes")
+	for path in databases():
+		state, err = check_database(path, dry) if path not in X.search_indexes() else ("", "")
+		if state in ("damaged", "error"):
+			warnings.append("database %s fails its check (%s); restore it from a backup, or move it away so that the kit creates a new one" % (path, err))
+	try:
+		if not dry:
+			tempfile.TemporaryFile(dir=M.STATE).close()
+		elif not os.access(M.STATE, os.W_OK):
+			raise PermissionError(13, "Permission denied")
+	except OSError as ex:
+		warnings.append("state folder %s is not writable (%s); check its permissions and the disk" % (M.STATE, ex.strerror or ex))
+	seen = set()
+	for folder in (M.STATE, M.PROJECT):
+		try:
+			dev, free = os.stat(folder).st_dev, shutil.disk_usage(folder).free / 1024.0 ** 3
+		except OSError:
+			continue
+		if dev not in seen and free < conf["disk_min_gb"]:
+			warnings.append("only %.1f GB free on the disk of %s (limit %g GB); free some space" % (free, folder, conf["disk_min_gb"]))
+		seen.add(dev)
+	for what, func in (("search index check", X.check_indexes), ("index watcher check", X.check_watcher)):
+		try:
+			done, found = func(dry)
+			actions += done
+			warnings += found
+		except Exception as ex:	# the warnings above stay
+			warnings.append("%s failed: %s" % (what, " ".join(str(ex).split()) or type(ex).__name__))
+	return actions, warnings
+
+
+# ---- core ----
+
+def _part_function(name):
+	"""Return the function of part NAME, or None when its module is not installed."""
+	if name not in FILE_PARTS:
+		return globals()["part_" + name]
+	if not os.path.isfile(os.path.join(M.KIT_DIR, "maintenance_files.py")):
+		return None
+	return getattr(M._submod("maintenance_files"), "part_" + name, None)
+
+
+def run_parts(names, conf, dry, now):
+	"""Run the parts NAMES in the fixed order; return [(part, actions, warnings)]. A part that raises gives one warning."""
+	out = []
+	for name in PARTS:
+		if name not in names:
+			continue
+		try:
+			func = _part_function(name)
+			if func is None:
+				continue
+			actions, warnings = func(conf, dry, now)
+			out.append((name, list(actions), list(warnings)))
+		except (Exception, SystemExit) as ex:	# archive_state exits when the master check fails
+			out.append((name, [], ["part %s failed: %s" % (name, " ".join(str(ex).split()) or type(ex).__name__)]))
+	return out
+
+
+def _warn_key(text):
+	"""Identity of a warning: its text without the counts, dates and sizes that change from run to run (digits in paths stay)."""
+	return " ".join(w if "/" in w or "\\" in w else re.sub(r"\d+(?:\.\d+)?", "N", w) for w in text.split())
+
+
+def _state_path():
+	"""Return the path of the maintenance state file (last run, its master fence, warnings already posted)."""
+	return os.path.join(M.STATE, "maintenance.json")
+
+
+def _num(val):
+	"""Return VAL when it is a number, else 0."""
+	return val if isinstance(val, (int, float)) and not isinstance(val, bool) else 0
+
+
+def loop_step(now=None):
+	"""One round of the master's task loop: run the enabled parts when the interval is over or the master fence is new.
+
+	Return one summary line, or None when nothing was done and no warning is new (an unchanged warning counts as new again after 7 days).
+	The state is written before the work, so a crash or a slow part is not repeated every round; OSError when it cannot be written."""
+	conf = settings()
+	if not conf["enabled"]:
+		return None
+	now = time.time() if now is None else now
+	fence = M.current_fence_token()
+	state = M._read_state_json(_state_path(), dict)
+	if state.get("fence") == fence and 0 <= now - _num(state.get("last")) < conf["interval_hours"] * 3600:
+		return None
+	warned = state.get("warned") if isinstance(state.get("warned"), dict) else {}
+	M._write_state_json(_state_path(), {"last": now, "fence": fence, "warned": warned})
+	res = run_parts([p for p in PARTS if conf["parts"][p]], conf, False, now)
+	actions = [a for _, acts, _ in res for a in acts]
+	fresh, keep = [], {}
+	for text in (w for _, _, warns in res for w in warns):
+		key = _warn_key(text)
+		if not 0 <= now - _num(warned.get(key)) < WARN_REPEAT_S:
+			fresh.append(text)
+			keep[key] = now
+		else:
+			keep.setdefault(key, warned[key])
+	M._write_state_json(_state_path(), {"last": now, "fence": fence, "warned": keep})
+	if not actions and not fresh:
+		return None
+	return "maintenance: " + " | ".join((["; ".join(actions)] if actions else []) + ["WARNING: " + w for w in fresh])
+
+
+def cli(args, out=print):
+	"""`master.py maintenance [--dry-run] [--part NAME[,NAME]]`; return the exit code. A real run is master-only.
+
+	Without --part the parts enabled in the config run. Every action and warning is printed; the schedule of the task loop stays."""
+	dry = "--dry-run" in args
+	rest = [a for a in args if a != "--dry-run"]
+	conf = settings()
+	names = [p for p in PARTS if conf["parts"][p]]
+	if rest[:1] == ["--part"] and len(rest) == 2:
+		names, rest = [n.strip() for n in rest[1].split(",")], []
+	if rest or not set(names) <= set(PARTS):
+		sys.stderr.write(USAGE)
+		return 2
+	if not dry:
+		owner = M.master_blocks(M.session_pid())
+		if owner:
+			out("BLOCKED (master lock): maintenance is master-only. Master is %s." % owner)
+			return 1
+	for name, actions, warnings in run_parts(names, conf, dry, time.time()):
+		for line in actions + ["WARNING: " + w for w in warnings] or ["nothing to do"]:
+			out("%-8s %s" % (name, line))
+	if dry:
+		out("dry run: nothing changed")
+	return 0

@@ -153,8 +153,8 @@ class Edge(unittest.TestCase):
 		os.environ["SESSION_MASTER_DIR"] = self.tmp
 		self.assertEqual(H.state_dir("/p", {}), os.path.abspath(self.tmp))
 		del os.environ["SESSION_MASTER_DIR"]
-		self.assertEqual(H.state_dir("/p", {"state_dir": "st"}), os.path.join("/p", "st"))
-		self.assertTrue(H.state_dir("/some/proj", {}).endswith(os.path.join("claude-master", "proj")))
+		self.assertEqual(os.path.normpath(H.state_dir("/p", {"state_dir": "st"})), os.path.normpath("/p/st"))
+		self.assertTrue(os.path.normpath(H.state_dir("/some/proj", {})).endswith(os.path.join("claude-master", "proj")))
 		self.assertTrue(H.base_url({"host": "http://h:1/"}).startswith("http://h:1"))
 
 	def test_down_marker(self):
@@ -260,7 +260,7 @@ class Edge(unittest.TestCase):
 		self.assertIn("not JSON", str(cm.exception))
 		dead = self.cfg(host="http://127.0.0.1:%d" % free_port())
 		with self.assertRaises(H.HelperError) as cm:
-			H._http("GET", "/api/tags", dead, timeout=1)
+			H._http("GET", "/api/tags", dead, timeout=10)	# Windows reports a refused connection after about 2 s
 		self.assertIn("request failed", str(cm.exception))
 		with self.assertRaises(H.HelperError) as cm:
 			H.check_reachable(dead)

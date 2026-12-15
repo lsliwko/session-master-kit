@@ -61,14 +61,14 @@ ok(_re.search(r"^## " + _re.escape(v1) + r"(\s|$)", open(os.path.join(P, "CHANGE
 ok("version" in run("master.py", "--help")[1] and "stats" in run("master.py", "--help")[1], "usage lists version + stats")
 
 # ---- stats ----
-fixture(160000)
+fixture(210000)
 rc, out = run("master.py", "stats")
-ok(rc == 0 and "stats: session sess1 req=3" in out and "OVER 150k: 1" in out, "stats: record + summary lines (session + agent over 150k)")
+ok(rc == 0 and "stats: session sess1 req=3" in out and "OVER 200k: 1" in out, "stats: record + summary lines (session + agent over 200k)")
 ledger = os.path.join(ST, "session-stats.jsonl")
 rows = [json.loads(l) for l in open(ledger, encoding="utf-8")]
 ok(len(rows) == 2 and {r["kind"].split(":")[0] for r in rows} == {"session", "agent"}, "stats ledger has 1 session row + 1 agent row in the kit state dir")
 ag = [r for r in rows if r["kind"] != "session"][0]
-ok(ag["peak_context"] == 159900 and ag["requests"] == 3 and ag["tools"]["Read"]["calls"] == 3, "stats: agent peak context / requests / tool calls")
+ok(ag["peak_context"] == 209900 and ag["requests"] == 3 and ag["tools"]["Read"]["calls"] == 3, "stats: agent peak context / requests / tool calls")
 rc, out = run("master.py", "stats")
 ok(len([l for l in open(ledger, encoding="utf-8")]) == 2, "stats rerun replaces rows (still 2)")
 rc, out = run("master.py", "stats", "agent-tokens", "abc123")
@@ -76,7 +76,7 @@ ok(out.strip() == "1815 claude-test", "stats agent-tokens abc123 = input + cache
 rc, out = run("master.py", "stats", "summary")
 ok(rc == 0 and "transcripts 2" in out, "stats summary")
 rc, out = run("master.py", "stats", "show")
-ok(rc == 0 and "peak_ctx=160k" in out, "stats show")
+ok(rc == 0 and "peak_ctx=210k" in out, "stats show")
 
 # ---- claim runs stats; agent-done takes tokens from the ledger ----
 env2 = dict(BASE, CLAUDE_MASTER_DIR=os.path.join(T, "state2"))
@@ -93,7 +93,7 @@ rc, out = run("master.py", "tokens", env=env2)
 ok("1,815" in out or "1815" in out, "tokens report shows the ledger line")
 rc, out = run("master.py", "agent-done", "job-none", env=env2)
 ok(rc == 0 and "marked done" in out and "tokens" not in out.split("marked done")[1].split("\n")[0], "agent-done of an unknown agent: no tokens, no failure")
-rc, out = run("master.py", "agent-done", "job-a", "--tokens", "42", "--model", "m", "--kind", "k", env=env2)
+rc, out = run("master.py", "agent-done", "job-c", "--tokens", "42", "--model", "m", "--kind", "k", env=env2)
 ok("42 tokens, m, k" in out, "agent-done --tokens still wins")
 env3 = dict(BASE, CLAUDE_MASTER_DIR=os.path.join(T, "state3"), CLAUDE_TRANSCRIPTS_DIR=os.path.join(T, "nothing"))
 rc, out = run("master.py", "claim", "t3", env=env3)
@@ -213,16 +213,16 @@ def cap(data, state, **env):
 	return rc, out.strip()
 
 
-fixture(160000)
+fixture(210000)
 rc, out = cap({"transcript_path": agent_tp, "session_id": "sess1", "hook_event_name": "PostToolUse"}, "cap1")
 msg = json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else ""
-ok(rc == 0 and "CONTEXT CAP:" in msg and "160k" in msg and "status file" in msg, "cap hook: agent transcript 160k > 150k -> finish message")
+ok(rc == 0 and "CONTEXT CAP:" in msg and "210k" in msg and "status file" in msg, "cap hook: agent transcript 210k > 200k -> finish message")
 ok(json.loads(out)["hookSpecificOutput"]["hookEventName"] == "PostToolUse", "cap hook: output names the hook event")
 rc, out = cap({"transcript_path": agent_tp, "session_id": "sess1"}, "cap1")
 ok(rc == 0 and out == "", "cap hook: warns only once at the cap")
-fixture(240000)
+fixture(310000)
 rc, out = cap({"transcript_path": agent_tp, "session_id": "sess1"}, "cap1")
-ok("CONTEXT CAP EXCEEDED" in out and "STOP NOW" in out, "cap hook: stronger message at 1.5x (240k)")
+ok("CONTEXT CAP EXCEEDED" in out and "STOP NOW" in out, "cap hook: stronger message at 1.5x (310k)")
 rc, out = cap({"transcript_path": agent_tp, "session_id": "sess1"}, "cap1")
 ok(out == "", "cap hook: strong message only once")
 rc, out = cap({"transcript_path": main_tp, "session_id": "sess1"}, "cap2")

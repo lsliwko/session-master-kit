@@ -5,6 +5,7 @@ Install: copy this file to session-master-kit/plugins/rag_index.py. Config in se
 Starts the watcher on `claim`, at session start and on every user prompt when it is not running (cheap check: pid + ps).
 Silent: adds no context text. Stop for good: set "enabled": false, then `python3 -I session-master-kit/index-watch.py stop`.
 """
+import json
 import os
 import subprocess
 import sys
@@ -18,8 +19,26 @@ def _watch():
 	return os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "index-watch.py")
 
 
-def ensure(every):
+def _running(state_file):
+	"""True when the pid in the watcher's state file is the live index-watch.py process of this kit (no Python start; False when unknown)."""
+	pc = sys.modules.get("smk_platform_compat")
+	if pc is None or not state_file:
+		return False
+	try:
+		with open(state_file, encoding="utf-8") as f:
+			pid = json.load(f).get("pid")
+		if not pid or not pc.pid_alive(pid):
+			return False
+		cmd = pc.command_line_of(pid)
+		return cmd is None or any(pc.names_path(cmd, p) for p in (os.path.abspath(_watch()), os.path.realpath(_watch())))
+	except Exception:
+		return False
+
+
+def ensure(every, state_file=None):
 	"""Run `index-watch.py start` (a no-op when the watcher runs); errors are swallowed."""
+	if _running(state_file):
+		return
 	try:
 		w = _watch()
 		if os.path.exists(w):
@@ -39,19 +58,21 @@ def register(api):
 	except (TypeError, ValueError):
 		every = 10
 
+	state_file = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(api.state_path("x")))), "rag-index-watch.json")
+
 	def on_claim():
 		"""Start the index watcher when the session is claimed."""
-		ensure(every)
+		ensure(every, state_file)
 		return None
 
 	def on_session(source, data):
 		"""Start the index watcher at session start."""
-		ensure(every)
+		ensure(every, state_file)
 		return None
 
 	def on_prompt(prompt, data):
 		"""Start the index watcher on a user prompt if it is not running."""
-		ensure(every)
+		ensure(every, state_file)
 		return None
 
 	api.on_claim(on_claim)

@@ -30,12 +30,14 @@ class Setup(unittest.TestCase):
         (home / ".claude").mkdir(parents=True)
         self.env = dict(PATH=os.environ["PATH"], HOME=str(home), USERPROFILE=str(home),
                         PIP_NO_INDEX="1", PIP_DISABLE_PIP_VERSION_CHECK="1")
+        if os.name == "nt":  # no program starts without these
+            self.env.update({k: os.environ[k] for k in ("SYSTEMROOT", "PATHEXT", "COMSPEC", "TEMP", "TMP") if k in os.environ})
         self.settings = self.project / ".claude/settings.json"
 
     def command(self, *args, cwd=None, stdin="", code=0):
         """Run ARGS in the project (stdin STDIN) and check the exit code is CODE; return the result."""
         result = subprocess.run(args, input=stdin, cwd=cwd or self.project, env=self.env,
-                                capture_output=True, text=True, timeout=40)
+                                capture_output=True, text=True, timeout=300)
         self.assertEqual(result.returncode, code, result.stderr)
         return result.stdout
 

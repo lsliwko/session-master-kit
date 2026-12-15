@@ -46,7 +46,7 @@ def run(*args, stdin=None):
 	"""Run master.py ARGS (stdin STDIN); return (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", M] + list(args), input=stdin.encode() if stdin else None, stdout=subprocess.PIPE,
 	                   stderr=subprocess.PIPE, env=ENV, cwd=R, timeout=120)
-	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
+	return r.returncode, r.stdout.decode("utf-8", "replace").replace("\r\n", "\n"), r.stderr.decode("utf-8", "replace")
 
 
 def config(c):

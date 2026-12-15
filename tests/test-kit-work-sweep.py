@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Clean-up of finished agents' work folders and project copies (work_sweep.py): the decision (removed or kept + reason), agent-done,
+the master loop step (interval, off switch, delete errors) and the `sweep-work` command with --dry-run. Everything runs in a temporary
+project; nothing outside it is touched.
+Usage: python3 test-kit-work-sweep.py KIT_FOLDER"""
+import atexit
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+SRC = sys.argv[1]
+if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
+	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
+T = os.path.realpath(tempfile.mkdtemp(prefix="kitsweep-"))
+atexit.register(shutil.rmtree, T, ignore_errors=True)
+P = os.path.join(T, "proj")
+shutil.copytree(SRC, P, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store"))
+ROOT = os.path.join(T, "agents")
+ST = os.path.join(T, "state")
+SRCDIR = os.path.join(T, "source")
+TARGET = os.path.join(T, "target")
+OUTSIDE = os.path.join(T, "outside")
+STATUS = os.path.join(P, "docs", "agent-status")
+for d in (STATUS, os.path.join(P, ".claude"), ROOT, SRCDIR, TARGET, OUTSIDE):
+	os.makedirs(d, exist_ok=True)
+open(os.path.join(SRCDIR, "a.txt"), "w").write("one\n")
+open(os.path.join(TARGET, "a.txt"), "w").write("one\n")
+open(os.path.join(OUTSIDE, "keep.txt"), "w").write("precious")
+CONF = os.path.join(P, ".claude", "session-master-config.json")
+
+
+def write_config(**sweep):
+	"""Write the project config: work root, copies inside the work folder of each job, optional work_sweep block."""
+	cfg = {"tooling": {"agent_cache_dir": ROOT}, "copies": {"source": SRCDIR, "dir": os.path.join(ROOT, "{job}", "repo")}}
+	if sweep:
+		cfg["work_sweep"] = sweep
+	json.dump(cfg, open(CONF, "w"))
+
+
+write_config()
+D = os.path.join(P, "docs")
+ENV = dict(os.environ, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=ST, SESSION_MASTER_DIR=ST, CLAUDE_SESSION_PID=str(os.getpid()),
+           MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_TEST_LOAD="1", MASTER_NO_BUILD_CHECK="1", AFTER_DEMO_BUSY="[]",
+           MASTER_QUESTIONS_FILE=os.path.join(D, "q.md"), MASTER_TASKS_FILE=os.path.join(D, "t.md"),
+           MASTER_LEDGER_FILE=os.path.join(D, "ledger.jsonl"), SESSION_MASTER_KIT_LEDGER_OK="1", PYTHONIOENCODING="utf-8")
+M = os.path.join(P, "session-master-kit", "master.py")
+fails = 0
+NOW = time.time()
+DAY = 86400
+
+
+def ok(cond, what, extra=""):
+	"""Print a PASS or FAIL line for COND."""
+	global fails
+	print(("PASS " if cond else "FAIL ") + what + ("" if cond else "\n" + str(extra)))
+	fails += 0 if cond else 1
+
+
+def run(*args, py=None):
+	"""Run master.py with ARGS (or the python snippet PY with the kit importable); return (exit code, stdout + stderr)."""
+	cmd = [sys.executable, "-I", M] + list(args)
+	if py:
+		cmd = [sys.executable, "-I", "-c", "import sys; sys.path.insert(0, %r); import master as m\n%s" % (os.path.dirname(M), py)]
+	r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=180)
+	return r.returncode, r.stdout.decode("utf-8", "replace")
+
+
+def age(path, days):
+	"""Set the mtime of PATH and everything below it (symlinks themselves untouched) to DAYS days ago."""
+	t = NOW - days * DAY
+	for dp, dn, fn in os.walk(path, topdown=False):
+		for n in fn + dn:
+			p = os.path.join(dp, n)
+			try:
+				os.utime(p, (t, t), follow_symlinks=False)
+			except (NotImplementedError, OSError):
+				pass
+	os.utime(path, (t, t))
+
+
+def agent(job, final="STATUS: DONE", lines=(), tasks=None, files=("x.txt",), work_dir=None, ended_days=3, file_days=4, **extra):
+	"""Register agent JOB directly (work folder with FILES, status file) and return its folder. final=None: no STATUS line (running)."""
+	wd = work_dir or os.path.join(ROOT, job)
+	os.makedirs(wd, exist_ok=True)
+	for f in files:
+		open(os.path.join(wd, f), "w").write("data " * 100)
+	age(wd, file_days)
+	sp = os.path.join(STATUS, job + ".md")
+	open(sp, "w").write("Hard rules read: docs/hard-rules.md\n" + "".join(l + "\n" for l in lines) + ((final + "\n") if final else ""))
+	t = NOW - ended_days * DAY
+	os.utime(sp, (t, t))
+	entry = {"kind": "agent", "agent": job, "pid": None, "owner": "boss", "what": "x", "status": sp,
+	         "added": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t - 3600)), "work_dir": wd}
+	if tasks:
+		entry["tasks"] = tasks
+	entry.update(extra)
+	path = os.path.join(ST, "procs.json")
+	procs = json.load(open(path)) if os.path.exists(path) else []
+	procs.append(entry)
+	json.dump(procs, open(path, "w"))
+	return wd
+
+
+def make_copy(job, change=False, merge=None):
+	"""`copy JOB` into <root>/JOB/repo (config); optionally change it and record a merge state; return the copy folder."""
+	rc, out = run("copy", job)
+	cp = os.path.join(ROOT, job, "repo")
+	assert rc == 0 and os.path.isdir(cp), out
+	if change:
+		open(os.path.join(cp, "new.txt"), "w").write("changed\n")
+	if merge == "applied":
+		rc, out = run("merge-copies", job, "--target", TARGET, "--no-test")
+		assert rc == 0, out
+	elif merge:
+		reg = json.load(open(os.path.join(ST, "copies.json")))
+		reg[job]["merge"] = {"state": merge, "target": TARGET, "sha": "x", "conflicts": []}
+		json.dump(reg, open(os.path.join(ST, "copies.json"), "w"))
+	age(os.path.dirname(cp), 4)
+	return cp
+
+
+def alive(*paths):
+	"""True when every path still exists."""
+	return all(os.path.lexists(p) for p in paths)
+
+
+rc, out = run("claim", "boss")
+ok(rc == 0, "claim", out)
+
+# --- kept reasons and removals, judged through the dry run first (it must delete nothing) ---
+w_done = agent("done-old")
+w_running = agent("running-job", final=None)
+w_keep = agent("keepme", lines=["- 2026-12-01 waiting for the author"])
+w_task = agent("task-open", tasks=[1])
+rc, out = run("t-add", "--title", "open task", "something to do")
+ok(rc == 0, "t-add for the open-task case", out)
+w_recent = agent("recent-change", ended_days=3)
+open(os.path.join(w_recent, "late.txt"), "w").write("written after the end")
+os.utime(w_recent, None)
+w_unmerged = agent("unmerged", files=())
+c_unmerged = make_copy("unmerged", change=True)
+w_conflict = agent("conflicted", files=())
+c_conflict = make_copy("conflicted", change=True, merge="conflict")
+w_merged = agent("merged-ok", files=())
+c_merged = make_copy("merged-ok", change=True, merge="applied")
+w_unchanged = agent("unchanged-copy", files=())
+c_unchanged = make_copy("unchanged-copy")
+w_orphan = agent("orphaned", final=None, pid=2 ** 22 + 7, lstart="Thu Jan  1 00:00:01 1970")
+w_archived = agent("archived-job", archived="2026-12-01 10:00:00")
+w_link = os.path.join(ROOT, "linked")
+os.symlink(OUTSIDE, w_link)
+agent("linked", work_dir=w_link)
+stranger = os.path.join(ROOT, "stranger")
+os.makedirs(stranger)
+open(os.path.join(stranger, "x.txt"), "w").write("not ours")
+w_sym = agent("has-symlink-inside", files=("y.txt",))
+os.symlink(OUTSIDE, os.path.join(w_sym, "ext"))
+age(w_sym, 4)
+w_proc = agent("process-inside")
+proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+atexit.register(proc.kill)
+rc, out = run("proc-add", "--from", "boss", str(proc.pid), "a helper job", "--log", os.path.join(w_proc, "run.log"))
+ok(rc == 0, "proc-add of a process logging into the folder", out)
+open(os.path.join(w_proc, "run.log"), "w").write("x")
+age(w_proc, 4)
+
+before = sorted(os.listdir(ROOT))
+rc, dry = run("sweep-work", "--dry-run")
+ok(rc == 0 and sorted(os.listdir(ROOT)) == before and alive(w_done, c_merged, c_unmerged), "dry run deletes nothing", dry)
+
+
+def verdict(job, kind="work"):
+	"""Return the dry-run line of JOB (kind work/copy)."""
+	return next((l for l in dry.splitlines() if (" %-4s %-40s" % (kind, job)) in l), "")
+
+
+for job, what in (("done-old", "REMOVE"), ("running-job", "KEEP"), ("keepme", "KEEP"), ("task-open", "KEEP"), ("recent-change", "KEEP"),
+                  ("orphaned", "KEEP"), ("archived-job", "KEEP"), ("linked", "KEEP"), ("process-inside", "KEEP"),
+                  ("has-symlink-inside", "REMOVE")):
+	line = verdict(job)
+	ok(line.startswith(what) and " MB" in line, "dry run: %s -> %s (with size and reason)" % (job, what), line or dry)
+ok("not finished (RUNNING)" in verdict("running-job"), "reason: agent not finished", verdict("running-job"))
+ok("keep-list" in verdict("keepme"), "reason: keep-list", verdict("keepme"))
+ok("T1" in verdict("task-open"), "reason: linked task open", verdict("task-open"))
+ok("changed" in verdict("recent-change") and "grace" in verdict("recent-change"), "reason: changed after completion within grace", verdict("recent-change"))
+ok("ORPHANED" in verdict("orphaned"), "reason: orphaned agent", verdict("orphaned"))
+ok("archived" in verdict("archived-job"), "reason: archived", verdict("archived-job"))
+ok("symlink" in verdict("linked"), "reason: symlink", verdict("linked"))
+ok("process" in verdict("process-inside") and "logs" in verdict("process-inside"), "reason: registered process logs into it", verdict("process-inside"))
+ok(verdict("unmerged", "copy").startswith("KEEP") and "not merged" in verdict("unmerged", "copy"), "copy with unmerged changes kept", verdict("unmerged", "copy"))
+ok(verdict("conflicted", "copy").startswith("KEEP") and "conflict" in verdict("conflicted", "copy"), "copy with unresolved conflict kept", verdict("conflicted", "copy"))
+ok(verdict("merged-ok", "copy").startswith("REMOVE"), "merged copy removable", verdict("merged-ok", "copy"))
+ok(verdict("unchanged-copy", "copy").startswith("REMOVE"), "unchanged copy removable", verdict("unchanged-copy", "copy"))
+ok(verdict("unmerged").startswith("KEEP") and "holds a kept copy" in verdict("unmerged"), "work folder holding a kept copy kept", verdict("unmerged"))
+ok("stranger" in dry and "unknown folder" in dry and "KEEP" in next(l for l in dry.splitlines() if "stranger" in l), "unknown folder listed, kept", dry)
+
+# --- the real sweep through the loop step (interval and off switch respected) ---
+rc, out = run(py="print(m._submod('work_sweep').loop_step(now=%r))" % NOW)
+ok(rc == 0 and "work sweep: removed" in out and "folder(s)" in out and " MB" in out, "loop step: first round sweeps and returns one log line", out)
+ok(not alive(w_done, w_sym, c_merged, c_unchanged, os.path.join(ROOT, "merged-ok"), os.path.join(ROOT, "unchanged-copy")),
+   "finished + merged + old folders are removed")
+ok(alive(w_running, w_keep, w_task, w_recent, w_unmerged, c_unmerged, c_conflict, w_orphan, w_archived, w_link, stranger, w_proc, OUTSIDE,
+         os.path.join(OUTSIDE, "keep.txt")), "every kept folder survives, also the symlink target and the unknown folder")
+ok(os.path.isfile(os.path.join(OUTSIDE, "keep.txt")), "symlink inside a removed folder: the target survives")
+ok(os.path.isfile(os.path.join(STATUS, "done-old.md")) and os.path.isfile(os.path.join(ST, "procs.json")), "status file and registry stay")
+reg = json.load(open(os.path.join(ST, "copies.json")))
+ok(reg["merged-ok"].get("swept") and not os.path.exists(os.path.join(ST, "copies", "base", "merged-ok.json")),
+   "removed copy: registry entry stays with a swept stamp, base data removed", reg.get("merged-ok"))
+
+rc, out = run("t-add", "--title", "second task", "second")
+agent("second-old", tasks=[2])
+rc, out = run(py="print(m._submod('work_sweep').loop_step(now=%r))" % (NOW + 3600))
+ok(rc == 0 and out.strip() == "None" and alive(os.path.join(ROOT, "second-old")), "loop step: a newly finished agent with an open task stays", out)
+rc, out = run("t-done", "2", "reviewed")
+rc, out = run(py="print(m._submod('work_sweep').loop_step(now=%r))" % (NOW + 7200))
+ok(rc == 0 and out.strip() == "None" and alive(os.path.join(ROOT, "second-old")), "loop step inside the interval does nothing", out)
+rc, out = run(py="print(m._submod('work_sweep').loop_step(now=%r))" % (NOW + 25 * 3600))
+ok("work sweep: removed" in out and not alive(os.path.join(ROOT, "second-old")) and not alive(w_recent),
+   "loop step after the interval sweeps again (the grace time of the recent change is over too)", out)
+rc, out = run(py="print(m._submod('work_sweep').loop_step(now=%r))" % (NOW + 60 * 3600))
+ok(out.strip() == "None", "nothing removed: no log line", out)
+
+# --- the loop notices a finished agent once, without waiting for the interval ---
+agent("fresh-done", ended_days=0, file_days=0)
+rc, out = run(py="print(m._submod('work_sweep').loop_step(now=%r))" % (NOW + 61 * 3600))
+ok("removed 1 folder(s)" in out and not alive(os.path.join(ROOT, "fresh-done")), "loop step removes a newly finished agent's folder at once", out)
+
+# --- off switch ---
+write_config(enabled=False)
+agent("off-job")
+rc, out = run(py="print(m._submod('work_sweep').loop_step(now=%r))" % (NOW + 200 * 3600))
+ok(out.strip() == "None" and alive(os.path.join(ROOT, "off-job")), "enabled=false: the loop step removes nothing", out)
+rc, out = run("agent-done", "off-job")
+ok(rc == 0 and alive(os.path.join(ROOT, "off-job")), "enabled=false: agent-done removes nothing", out)
+rc, out = run("sweep-work")
+ok(rc == 0 and not alive(os.path.join(ROOT, "off-job")), "enabled=false: the command still works by hand", out)
+write_config()
+
+# --- agent-done: removed at completion when nothing keeps it, else the reason ---
+agent("fin-now", final=None, ended_days=0, file_days=0, pid=None)
+rc, out = run("agent-done", "fin-now")
+ok(rc == 0 and "work dir removed" in out and not alive(os.path.join(ROOT, "fin-now")), "agent-done removes the folder of the finished agent", out)
+agent("fin-task", final=None, tasks=[1], ended_days=0, file_days=0)
+rc, out = run("agent-done", "fin-task")
+ok(rc == 0 and alive(os.path.join(ROOT, "fin-task")) and "work dir kept" in out and "T1" in out, "agent-done keeps the folder while its task is open, says why", out)
+rc, out = run("t-done", "1", "reviewed")
+rc, out = run("sweep-work")
+ok(rc == 0 and not alive(os.path.join(ROOT, "fin-task")) and "work sweep: removed" in out, "after t-done the sweep removes it", out)
+
+# --- delete errors never stop the loop ---
+agent("locked-1")
+agent("locked-2")
+snippet = ("import os\nreal = m.remove_work_dir\n"
+           "def bad(path, root=None):\n"
+           "\tif path.endswith('locked-1'):\n\t\traise PermissionError('file is locked')\n"
+           "\treturn real(path, root=root)\n"
+           "m.remove_work_dir = bad\n"
+           "print(m._submod('work_sweep').loop_step(now=%r))\n" % (NOW + 300 * 3600))
+rc, out = run(py=snippet)
+ok(rc == 0 and "removed 1 folder(s)" in out and "1 delete(s) failed" in out and alive(os.path.join(ROOT, "locked-1"))
+   and not alive(os.path.join(ROOT, "locked-2")), "a failing delete keeps that folder, the others go, the loop step returns normally", out)
+rc, out = run("sweep-work")
+ok(not alive(os.path.join(ROOT, "locked-1")), "the next sweep tries the kept folder again", out)
+
+# --- master only, usage ---
+rc, out = run("sweep-work", "--bogus")
+ok(rc == 2 and "usage" in out, "usage error", out)
+rc, out = run("sweep-work", "--grace-hours", "x")
+ok(rc == 2, "bad --grace-hours", out)
+agent("grace-zero", ended_days=3, file_days=0)
+os.utime(os.path.join(ROOT, "grace-zero"), None)
+open(os.path.join(ROOT, "grace-zero", "late.txt"), "w").write("later")
+rc, out = run("sweep-work", "--dry-run")
+ok("grace-zero" in out and "KEEP" in next(l for l in out.splitlines() if "grace-zero" in l), "recent change keeps the folder (default grace)", out)
+rc, out = run("sweep-work", "--dry-run", "--grace-hours", "0")
+ok("REMOVE" in next(l for l in out.splitlines() if "grace-zero" in l), "--grace-hours 0 lets it go", out)
+
+print("ALL PASS" if not fails else "%d FAILED" % fails)
+sys.exit(1 if fails else 0)

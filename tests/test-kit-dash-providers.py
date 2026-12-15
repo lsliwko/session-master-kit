@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Offline test: the dashboard Providers panel shows the Claude row with usage and known models, and states a missing quota source."""
 
+import atexit
 import importlib.util
 import os
+import shutil
 import sys
 import tempfile
 from unittest import mock
@@ -30,7 +32,8 @@ def _catalog(config):
 	original = (D.M.CONFIG, D.M.STATE, D.PQ, D.MQ)
 	try:
 		D.M.CONFIG = config
-		D.M.STATE = tempfile.mkdtemp()
+		D.M.STATE = tempfile.mkdtemp(prefix="kitdashprov-")
+		atexit.register(shutil.rmtree, D.M.STATE, ignore_errors=True)
 		D.PQ = mock.Mock(spec=["probe_all_providers", "resolve_thresholds"])
 		D.PQ.resolve_thresholds.return_value = {}
 		D.PQ.probe_all_providers.return_value = {"claude": dict(USAGE)}

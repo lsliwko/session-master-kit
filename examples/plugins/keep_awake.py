@@ -3,7 +3,8 @@
 Install: copy this file to session-master-kit/plugins/keep_awake.py. Optional config in session-master-kit/session-master-config.json:
   "plugins": {"keep_awake": {"minutes": 60, "on_events": ["agent_add", "proc_add"]}}
 macOS and Windows: a Python child that holds the OS no-idle-sleep request (see platform_compat.py). Other systems: the command reports "unsupported" and does nothing. No external program is started.
-State: <state dir>/plugins/keep_awake/keep-awake.json ({"pid", "until"}). Events in "on_events" (default agent_add, proc_add) extend it.
+State: <state dir>/plugins/keep_awake/keep-awake.json ({"pid", "lstart" = start time of that process, "until"}),
+written under keep-awake.json.lock, so parallel starts leave one process. The project path is the last argument of the process. Events in "on_events" (default agent_add, proc_add) extend it.
 """
 import json
 import os
@@ -33,9 +34,9 @@ def _argv(seconds):
 	return _pc().keepawake_python_argv(seconds)
 
 
-def _alive(pid):
-	"""Return True when process PID is running."""
-	return _pc().pid_running(pid)
+def _alive(st):
+	"""Return True when the process of the state record ST is running and is the keep-awake process that was recorded."""
+	return _pc().pid_is_keepawake(st.get("pid"), st.get("lstart"))
 
 
 def _detach():
@@ -59,36 +60,45 @@ def register(api):
 
 	def write(d):
 		"""Store the keep-awake state D."""
-		with open(path, "w") as f:
-			json.dump(d, f)
+		_pc().state_files().write_json(path, d)
+
+	def locked():
+		"""Return the lock that every check-and-change of the state holds."""
+		return _pc().state_files().locked(path, 10)
 
 	def stop():
-		"""Stop the running keep-awake process."""
+		"""Stop the running keep-awake process (the caller holds the lock)."""
 		st = read()
-		if _alive(st.get("pid")):
+		if _alive(st):
 			_pc().stop_process(st["pid"])	# on Windows this terminates the process
 		write({})
 
 	def start(minutes):
-		"""Start a keep-awake process for MINUTES."""
+		"""Start a keep-awake process for MINUTES unless one covers them."""
+		with locked():
+			return start_locked(minutes)
+
+	def start_locked(minutes):
+		"""Body of start(), run under the lock."""
 		argv = _argv(max(1, int(minutes * 60)))
 		if not argv:
 			write({"unsupported": True})
 			return "keep-awake: unsupported on this system (no-op)"
 		st = read()
 		until = time.time() + minutes * 60
-		if _alive(st.get("pid")) and st.get("until", 0) >= until - 120:
+		if _alive(st) and st.get("until", 0) >= until - 120:
 			return "keep-awake: already on until %s (pid %s)" % (time.strftime("%H:%M", time.localtime(st["until"])), st["pid"])
 		stop()
-		p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_detach())
-		write({"pid": p.pid, "until": until})
+		p = subprocess.Popen(argv + [api.project_dir], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_detach())
+		row = _pc().process_row(p.pid) or {}
+		write({"pid": p.pid, "lstart": row.get("start") or "", "until": until})
 		api.log("started pid", p.pid, "for", minutes, "min")
 		return "keep-awake: on until %s (pid %d)" % (time.strftime("%H:%M", time.localtime(until)), p.pid)
 
 	def status_line():
 		"""Return the keep-awake line for the status output."""
 		st = read()
-		if st.get("until", 0) > time.time() and _alive(st.get("pid")):
+		if st.get("until", 0) > time.time() and _alive(st):
 			return "keep-awake: on until %s (pid %s)" % (time.strftime("%H:%M", time.localtime(st["until"])), st["pid"])
 		return "keep-awake: off" + ("" if _argv(1) else " (unsupported on this system)")
 
@@ -98,7 +108,8 @@ def register(api):
 		if a == "status":
 			print(status_line())
 		elif a == "stop":
-			stop()
+			with locked():
+				stop()
 			print("keep-awake: stopped")
 		else:
 			try:

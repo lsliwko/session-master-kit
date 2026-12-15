@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/banner.svg" alt="Session Master Kit: one master session, many coding agents, one shared plan" width="100%">
+<img src="docs/banner.svg" alt="Session Master Kit: one master session, many coding agents, one shared plan, mixed providers" width="100%">
 
 [![tests](https://github.com/lsliwko/session-master-kit/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/lsliwko/session-master-kit/actions/workflows/tests.yml)
 ![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776ab)
@@ -8,13 +8,15 @@
 ![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-64748b)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-4f46e5)](LICENSE)
 
-**Version 11.0.0** · [Quick start](#quick-start) · [Dashboard](#dashboard) · [Manual](INSTRUCTIONS.md) · [Plugins](PLUGINS.md) · [Changelog](CHANGELOG.md)
+**Version 11.1.0** · [Quick start](#quick-start) · [Dashboard](#dashboard) · [Manual](INSTRUCTIONS.md) · [Plugins](PLUGINS.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
-Run several AI coding sessions on one project without losing track of them. One session is the **master**: it plans, writes
-briefs and reviews results. Sub-agents do the work. Tasks, questions, messages and token use are kept in plain files next to
-your code, so the next session, from any supported provider, continues where the last one stopped.
+Run several AI coding sessions on one project without losing track of them. **Mixed providers are supported:** Claude Code,
+Codex, Gemini, GitHub Copilot and others can work on the same project at the same time, and the kit takes care of the
+communication between them through a shared inbox. One session is the **master**: it plans, writes briefs and reviews results.
+Sub-agents do the work. Tasks, questions, messages and token use are kept in plain files next to your code, so the next
+session, from any supported provider, continues where the last one stopped.
 
 <img src="docs/dashboard-overview.png" alt="Dashboard: context window, sub-agents, efficiency and token usage" width="100%">
 
@@ -80,6 +82,26 @@ Checks the remaining allowance of a provider before work is delegated to it, the
 
 ### 🧩 Plugins
 Add commands, hooks and checks in your own files. The kit itself stays unmodified.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 🧾 Full task history
+`t-trace N` joins the request, state changes, questions, agents, tokens and changed files of one task in time order.
+
+</td>
+<td valign="top">
+
+### 🧹 Maintains itself
+Archives old records, rotates logs, removes the folders of finished agents and refreshes stale search indexes.
+
+</td>
+<td valign="top">
+
+### ↩️ Safe updates
+`install` tests the new version in a temporary project and can go back to the previous one with `--rollback`.
 
 </td>
 </tr>
@@ -168,7 +190,8 @@ The file is JSON5 and explains every setting in a comment.
 | Script | What it does |
 |---|---|
 | `dashboard.sh` | Starts the dashboard in the background and prints its address; `--stop` ends it |
-| `add-task.sh` | Adds a task to the project's ledger |
+| `tasks-add.sh` | Adds a task to the project's ledger |
+| `tasks-list.sh` | Prints the project's current tasks; `--all` adds the closed ones |
 | `update.sh` | Downloads the newest kit and installs it into the project |
 
 </details>
@@ -176,10 +199,10 @@ The file is JSON5 and explains every setting in a comment.
 ## Dashboard
 
 ```sh
-python3 -I session-master-kit/dashboard.py --port 8765
+python3 -I session-master-kit/dashboard.py
 ```
 
-Open <http://localhost:8765/v2/dashboard>. The page refreshes itself, pauses while you work in a dialog and remembers your panel order,
+Open the address it prints (first free port from 8765, e.g. <http://localhost:8765/v2/dashboard>). The page refreshes itself, pauses while you work in a dialog and remembers your panel order,
 panel settings and colour scheme.
 
 <img src="docs/dashboard-tasks.png" alt="Dashboard: open tasks with status, importance, model, progress and tokens" width="100%">
@@ -207,7 +230,7 @@ The server needs only Python and listens on your machine. The page loads its int
 Measured on one multi-module project: sub-agents before and after the token rules of version 9.1.0, document search against whole
 files, code search against `grep`. Cache reads are included. Your numbers depend on your workload. See the
 [full report](https://github.com/lsliwko/session-master-kit/blob/v10.2.0/README.md#measured-token-savings), or measure your own
-project with the [benchmark scripts](bench/README.md).
+project with the [benchmark scripts](benchmark/README.md).
 
 ## Supported agents
 
@@ -254,10 +277,12 @@ All of them start with `python3 -I session-master-kit/master.py`, for example `m
 | Command | What it does |
 |---|---|
 | `status-all` | Everything that runs: agents, processes, orphans |
-| `t-list`, `q-list`, `t-history N` | Open tasks and questions, the full history of one task |
+| `t-list`, `q-list`, `t-history N`, `t-trace N` | Open tasks and questions, the ledger events of one task, its joined trace (agents, files, release) |
 | `post`, `inbox` | Messages between sessions, also across providers |
 | `report --weekly --by model` | Tokens, time and cost; `t-tokens` and `t-spend` add what the transcripts cannot show |
-| `copy JOB`, `merge-copies JOB...` | [Parallel working copies](INSTRUCTIONS.md#parallel-working-copies) with a three-way merge |
+| `maintenance --dry-run` | What the [periodic maintenance](INSTRUCTIONS.md#periodic-maintenance) would archive, rotate or remove |
+| `install PROJECT --rollback` | Puts the [previous kit version](INSTRUCTIONS.md#self-test-and-rollback) back |
+| `copy JOB`, `copy-refresh JOB`, `merge-copies JOB...` | [Parallel working copies](INSTRUCTIONS.md#parallel-working-copies) with a three-way merge |
 | `context-tune` | [Context limits](INSTRUCTIONS.md#context-limits-and-compaction) per model, computed from your own sessions |
 | `helper status` | An [optional local model](INSTRUCTIONS.md#helper-llm-optional-local-model) that improves the order of search results |
 | `quota` | Remaining allowance per provider |
@@ -297,11 +322,13 @@ Every release is tested on Ubuntu (Python 3.8 and 3.12) and Windows.
 | `session-master-kit/` | The folder that is installed into a project |
 | `session-master-kit/master.py` | Command line entry; the `master_*.py` files are its parts |
 | `session-master-kit/dashboard.py`, `assets/` | Dashboard server, REST API and page |
+| `session-master-kit/kit_loader.py` | Loads the kit's modules and keeps their compiled code in `.state/pycache/` |
 | `session-master-kit/platform_compat.py` | All code that depends on the operating system |
+| `session-master-kit/state_files.py` | Reading, writing and locking of the state files (JSON, JSONL) |
 | `session-master-kit/providers/` | One file per supported agent |
 | `session-master-kit/templates/` | Hard rules, brief, handover, skill and hook templates |
 | `examples/` | Example plugins and hook settings |
-| `bench/` | Benchmark scripts |
+| `benchmark/` | Benchmark scripts |
 | `tests/` | Tests for macOS, Linux and Windows |
 
 </details>
@@ -310,7 +337,7 @@ Every release is tested on Ubuntu (Python 3.8 and 3.12) and Windows.
 
 [**INSTRUCTIONS.md**](INSTRUCTIONS.md) full manual · [**PLUGINS.md**](PLUGINS.md) plugin guide ·
 [**DASHBOARD-API.md**](DASHBOARD-API.md) REST API · [**CHANGELOG.md**](CHANGELOG.md) releases ·
-[**bench/README.md**](bench/README.md) benchmarks
+[**benchmark/README.md**](benchmark/README.md) benchmarks
 
 ## Licence
 

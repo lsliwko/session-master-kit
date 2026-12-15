@@ -39,7 +39,7 @@ class Watch(unittest.TestCase):
 
     def setUp(self):
         """Create the project, state and rag folders and the environment."""
-        self.tmp = os.path.realpath(tempfile.mkdtemp())
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="kitindexwatch-"))
         self.proj = os.path.join(self.tmp, "proj")
         os.makedirs(os.path.join(self.proj, "docs"))
         os.makedirs(os.path.join(self.proj, ".claude"))
@@ -216,7 +216,7 @@ class Plugin(unittest.TestCase):
 
     def setUp(self):
         """Install a copy of the kit with the plugin into a temp project."""
-        self.tmp = os.path.realpath(tempfile.mkdtemp())
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="kitindexwatch-"))
         self.proj = os.path.join(self.tmp, "proj")
         os.makedirs(os.path.join(self.proj, "docs"))
         os.makedirs(os.path.join(self.proj, ".claude"))

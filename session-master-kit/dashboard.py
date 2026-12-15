@@ -2,7 +2,7 @@
 """Zero-dependency local usage & orchestration dashboard for session-master-kit (10.5.0).
 
 Usage:
-  python3 -I session-master-kit/dashboard.py [--port 8765]          # run live HTTP dashboard (auto-refresh 5s)
+  python3 -I session-master-kit/dashboard.py [--port N]             # run live HTTP dashboard (auto-refresh 5s)
   python3 -I session-master-kit/dashboard.py --json                 # print live JSON snapshot to stdout
   python3 -I session-master-kit/dashboard.py --self-test            # provider self-test: one line per provider in use, exit 1 on a gap
 """
@@ -23,24 +23,21 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-def _load_platform_compat():
-	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
-	mod = sys.modules.get("smk_platform_compat")
+def _kit_loader():
+	"""Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+	mod = sys.modules.get("smk_kit_loader")
 	if mod is None:
-		import importlib.util as _ilu
-		prev = sys.dont_write_bytecode
-		sys.dont_write_bytecode = True
-		try:
-			spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
-			mod = _ilu.module_from_spec(spec)
-			sys.modules["smk_platform_compat"] = mod
-			spec.loader.exec_module(mod)
-		finally:
-			sys.dont_write_bytecode = prev
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")
+		mod = type(sys)("smk_kit_loader")
+		mod.__file__ = path
+		with open(path, encoding="utf-8") as f:
+			exec(compile(f.read(), path, "exec"), mod.__dict__)
+		sys.modules["smk_kit_loader"] = mod
 	return mod
 
 
-PC = _load_platform_compat()
+_KL = _kit_loader()
+PC = _KL.load("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"), shared=True)
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -50,7 +47,7 @@ def _load(name):
 	prev = sys.dont_write_bytecode
 	sys.dont_write_bytecode = True
 	try:
-		spec = importlib.util.spec_from_file_location("smk_" + name, os.path.join(KIT_DIR, name + ".py"))
+		spec = _KL.spec("smk_" + name, os.path.join(KIT_DIR, name + ".py"))
 		mod = importlib.util.module_from_spec(spec)
 		spec.loader.exec_module(mod)
 		return mod
@@ -73,7 +70,7 @@ def _load_task_progress_plugin():
 	prev = sys.dont_write_bytecode
 	sys.dont_write_bytecode = True
 	try:
-		spec = importlib.util.spec_from_file_location("smk_plugin_task_progress", path)
+		spec = _KL.spec("smk_plugin_task_progress", path)
 		mod = importlib.util.module_from_spec(spec)
 		spec.loader.exec_module(mod)
 		return mod
@@ -176,6 +173,7 @@ def _model_limit_rows(pid, settings):
 	try:
 		doc = CT.load_tuned(M.STATE)
 		tune = CT.tune_config(M.CONFIG)
+		seen = CT.load_seen(M.STATE)
 	except Exception:
 		return []
 	rules = settings.get("provider_rules") if isinstance(settings, dict) else None
@@ -192,7 +190,8 @@ def _model_limit_rows(pid, settings):
 		if type(rec) is int and type(rec_soft) is int:
 			now_cost, rec_cost = CT.cost_at(e, hard), CT.cost_at(e, rec)
 			pct = round(100.0 * (rec_cost - now_cost) / now_cost) if now_cost and rec_cost is not None else None
-			row.update({"recommended": rec, "recommended_soft": rec_soft, "matches": hard == rec and soft == rec_soft, "cost_change_pct": pct})
+			row.update({"recommended": rec, "recommended_soft": rec_soft, "matches": hard == rec and soft == rec_soft, "cost_change_pct": pct,
+			            "new": CT.is_new_recommendation(rec, hard, seen.get(model), tune["change_threshold"])})
 			row["recommendation"] = "Matches the recommendation" if row["matches"] else "Recommended: %s hard / %s soft%s" % (
 				_ktok(rec), _ktok(rec_soft), "" if pct is None else " \u00b7 cost per request %+d %%" % pct)
 		else:
@@ -200,6 +199,25 @@ def _model_limit_rows(pid, settings):
 			row["recommendation"] = row["reason"][:1].upper() + row["reason"][1:]
 		rows.append(row)
 	return rows
+
+
+def _mark_limits_seen(provider):
+	"""Record the recommendations of every model of PROVIDER as shown (the rules dialog was opened). Returns (ok, {models: [...]}).
+
+	Limits are not touched. Nothing is written when the provider has no recommendation."""
+	if CT is None:
+		return False, {"error": "context_tuning module not available"}
+	if provider not in P.PROVIDERS:
+		return False, {"error": f"unknown provider: {provider}"}
+	doc = CT.load_tuned(M.STATE)
+	recs = {m: (e["recommended"], e["recommended_soft"]) for m, e in (doc.get("models") or {}).items()
+	        if isinstance(e, dict) and e.get("provider") == provider and type(e.get("recommended")) is int and type(e.get("recommended_soft")) is int}
+	if not recs:
+		return True, {"models": []}
+	try:
+		return True, {"models": CT.mark_seen(M.STATE, provider, recs, P.write_atomic)}
+	except OSError as ex:
+		return False, {"error": f"could not record the shown recommendations: {ex}"}
 
 
 def _save_model_limits(provider, models):
@@ -331,6 +349,7 @@ def _read_general_settings(master_provider=None):
 			lbl = _PROVIDER_LABELS.get(pid, pid)
 			quota_warnings.append(f"No local models installed for {lbl}" if model_discovery == "empty" else f"Model probe unavailable for {lbl}")
 		prule = merged_rules.get(pid) or {}
+		_limit_rows = _model_limit_rows(pid, raw)
 		catalog.append({
 			"id": pid,
 			"label": _PROVIDER_LABELS.get(pid, pid),
@@ -353,7 +372,8 @@ def _read_general_settings(master_provider=None):
 			"instructions": str(prule.get("instructions") or ""),
 			"complexity": str(prule.get("complexity") or ""),
 			**P.context_limits(pid, M.CONFIG, raw),
-			"model_limits": _model_limit_rows(pid, raw),
+			"model_limits": _limit_rows,
+			"new_limits": [{"model": r["model"], "hard": r["recommended"], "soft": r["recommended_soft"]} for r in _limit_rows if r.get("new")],
 			"quality_summary": quality_by_provider.get(pid) if MQ else None,
 		})
 	# Order: enabled first, then detected, then remaining — within each group prefer remaining quota and deprioritize low/exhausted
@@ -389,7 +409,16 @@ def _read_general_settings(master_provider=None):
 	}
 
 
-def _save_general_settings(
+def _save_general_settings(*args, **kwargs):
+	"""Persist the general settings under a file lock (parallel saves do not lose each other's change); see _save_general_settings_locked."""
+	try:
+		with PC.state_files().locked(_general_settings_path()):
+			return _save_general_settings_locked(*args, **kwargs)
+	except OSError as ex:
+		return False, {"error": f"settings not saved: {ex}"}
+
+
+def _save_general_settings_locked(
 	enabled_providers=None,
 	follow_master_only=None,
 	quota_thresholds=None,
@@ -405,12 +434,15 @@ def _save_general_settings(
 		mp = P.DEFAULT_PROVIDER
 
 	existing = {}
+	damaged = None
 	try:
 		with open(_general_settings_path(), encoding="utf-8") as f:
 			d = json.load(f)
 		if isinstance(d, dict):
 			existing = d
-	except Exception:
+	except ValueError:
+		damaged = P.keep_damaged(_general_settings_path())	# never overwrite an unreadable file with defaults
+	except FileNotFoundError:
 		pass
 
 	doc = dict(existing)
@@ -567,6 +599,8 @@ def _save_general_settings(
 		return False, {"error": f"failed to write general settings: {ex}"}
 
 	gs = _read_general_settings(master_provider=mp)
+	if damaged:
+		return True, {"ok": True, "general_settings": gs, "warning": "the old settings file was unreadable and is kept as " + os.path.basename(damaged)}
 	return True, {"ok": True, "general_settings": gs}
 
 
@@ -660,7 +694,8 @@ def _load_task_progress_db():
 				progress_by_id[int(d["task_id"])] = TP.compute_view(d, now=now)
 			hcur = conn.execute(
 				"SELECT task_id, ts, actor, state, progress_pct, est_seconds, remaining_seconds, note "
-				"FROM task_progress_history ORDER BY id DESC LIMIT 200"
+				"FROM task_progress_history h WHERE id IN "	# the newest 20 rows of EACH task, not 200 rows over all tasks
+					"(SELECT id FROM task_progress_history WHERE task_id = h.task_id ORDER BY id DESC LIMIT 20) ORDER BY id DESC"
 			)
 			for tid_h, ts, actor, st, pct, est_s, rem_s, note in hcur.fetchall():
 				lst = history_by_id.setdefault(int(tid_h), [])
@@ -982,6 +1017,7 @@ def _collect_tasks_detail(task_usage=None):
 
 	open_tasks = []
 	tasks_detail = []
+	block_reasons = {}
 	try:
 		_, opn_t, _ = M.t_load()
 		editable = M._submod("ledger").editable_task_ids()
@@ -1021,18 +1057,30 @@ def _collect_tasks_detail(task_usage=None):
 					"note": "",
 				}
 			item = dict(view)
-			if M._submod("ledger").is_held(block):	# a PAUSED or DONE, PRE-RELEASE ledger status wins over any progress state
-				item["state"] = "prerelease" if M._submod("ledger").is_prerelease(block) else "paused"
+			if M._submod("ledger").is_held(block):	# a PAUSED, PAUSED (POST-RELEASE) or DONE, PRE-RELEASE ledger status wins over any progress state
+				item["state"] = "prerelease" if M._submod("ledger").is_prerelease(block) else "postrelease" if M._submod("ledger").is_postrelease(block) else "blocked" if M._submod("ledger").wait_reason(block) else "paused"
 				item["paused"] = True
+				if item["state"] == "prerelease":	# finished work, also without a progress report
+					item.update(progress_pct=100, progress_source="ledger")
 			item["id"] = tid
 			item["editable"] = tid in editable and view.get("state") == "idle"
 			item["title"] = title
 			item["ledger_status"] = ledger_status
+			item["waits_for"] = M._submod("ledger").wait_reason(block)	# "waits for Q416, T271: NOTE" while t-block holds the task
 			item["task"] = fields.get("Task", "")
 			item["project"] = fields.get("Project", "")
 			item["added"] = fields.get("Added", "")
 			item["source"] = fields.get("Source", "")
 			item["ledger"] = fields.get("Ledger", "")
+			item["only_provider"] = fields.get("Only provider", "").strip().lower()
+			item["only_provider_blocked"] = ""
+			if item["only_provider"]:	# BLOCKED is derived: the provider cannot be used now; a state the user set stays
+				if item["only_provider"] not in block_reasons:
+					block_reasons[item["only_provider"]] = M._submod("ledger").task_block_reason(item["only_provider"])
+				item["only_provider_blocked"] = block_reasons[item["only_provider"]]
+				if item["only_provider_blocked"] and item["state"] in ("idle", "in_progress"):
+					item["state"] = "blocked"
+					item["blocked_by_provider"] = True	# waits for the provider only, not for the user
 			category = re.search(r"(?:^|; )category ([^;]+)", item["ledger"])
 			item["category"] = category.group(1) if category else ""
 			item["fields"] = [{"key": k, "value": fields[k]} for k in field_order]
@@ -1096,6 +1144,7 @@ def _collect_recent_done_tasks(limit=50, task_usage=None):
 			item["added"] = fields.get("Added", "")
 			item["source"] = fields.get("Source", "")
 			item["ledger"] = fields.get("Ledger", "")
+			item["only_provider"] = fields.get("Only provider", "").strip().lower()
 			item["fields"] = [{"key": k, "value": fields[k]} for k in field_order]
 			item["history"] = history_by_id.get(tid, [])
 			_apply_task_usage(item, usage_by_id.get(tid))
@@ -1157,20 +1206,16 @@ def _collect_improvement_notes_detail(path=None):
 	try:
 		notes_path = path or os.path.join(M.PROJECT, "docs", "master-improvement-ledger.jsonl")
 		items = {}
-		with open(notes_path, encoding="utf-8") as f:
-			for line in f:
-				if not line.strip():
-					continue
-				row = json.loads(line)
-				ident = row.get("note_id")
-				if not ident:
-					continue
-				if row.get("event") == "add":
-					items[ident] = dict(row)
-				elif ident in items and row.get("event") == "comment":
-					items[ident].setdefault("comments", []).append({"ts": row["ts"], "text": row["text"]})
-				elif ident in items:
-					items[ident].update(row)
+		for row in PC.state_files().read_rows(notes_path):	# a torn line is skipped, the other notes stay visible
+			ident = row.get("note_id")
+			if not ident:
+				continue
+			if row.get("event") == "add":
+				items[ident] = dict(row)
+			elif ident in items and row.get("event") == "comment":
+				items[ident].setdefault("comments", []).append({"ts": row["ts"], "text": row["text"]})
+			elif ident in items:
+				items[ident].update(row)
 		active = [row for row in items.values() if row.get("status", "open") in ("open", "doing", "blocked")]
 		status_order = {"doing": 0, "open": 1, "blocked": 2}
 		return sorted(active, key=lambda row: (status_order.get(row.get("status", "open"), 1), row.get("created_at", ""), row.get("note_id", "")))
@@ -1325,9 +1370,10 @@ def agent_output(name):
 	return dict(_metrics.agent_output_tail(src["transcript"], src["status"]), name=name, generated_at=time.strftime("%Y-%m-%d %H:%M:%S"))
 
 
-def shared_snapshot():
+def shared_snapshot(live=None):
 	"""10.8.1: single-flight snapshot for the HTTP server: a request that arrives while another request computes a snapshot waits
-	for that one and reuses it (N parallel page loads = one computation, not N). Nothing is cached after the computation ends."""
+	for that one and reuses it (N parallel page loads = one computation, not N). Nothing is cached after the computation ends.
+	LIVE = live_snapshot() result to build on when this request computes."""
 	with _SNAP_FLIGHT["lock"]:
 		ev = _SNAP_FLIGHT["event"]
 		leader = ev is None
@@ -1340,9 +1386,9 @@ def shared_snapshot():
 				raise ev.error	# the leader's failure is this round's result: followers do not repeat the failing computation
 			if ev.result is not None:
 				return ev.result
-		return collect_snapshot()
+		return collect_snapshot(live)
 	try:
-		ev.result = collect_snapshot()
+		ev.result = collect_snapshot(live)
 		return ev.result
 	except BaseException as ex:
 		ev.error = ex
@@ -1353,21 +1399,37 @@ def shared_snapshot():
 		ev.set()
 
 
-def collect_snapshot():
+def collect_snapshot(live=None):
 	"""Assemble live project snapshot from master.json, procs.json, ledger.jsonl, file-locks.json, and session-stats.jsonl.
+	LIVE = a result of live_snapshot() to build on (its parts are not collected again).
 	10.8.1: one process-table read for the whole snapshot (was one `ps -p PID` per registry entry on macOS)."""
+	if live is not None:	# every PID lookup belongs to the live part
+		return _collect_snapshot(live)
+	return _with_proc_table(_collect_snapshot)
+
+
+def live_snapshot():
+	"""The quick part of the snapshot: master lock, processes, tasks, questions, file locks and context gauges. It reads no transcript
+	and records no statistics: token figures are those of the last record. Keys starting with "_" are for collect_snapshot(live)."""
+	def build():
+		"""Collect the live part and the context gauges from the recorded statistics."""
+		live = _collect_live()
+		known = list((_metrics._HOURLY_CACHE.get(30) or {}).get("agents") or [])	# agent rows the last full snapshot found in transcripts
+		return dict(live, context=_context_part(live, live["_stats_rows"], known, quick=True)[0])
+	return _with_proc_table(build)
+
+
+def _with_proc_table(build):
+	"""BUILD() with one process-table read for all its PID lookups."""
 	if hasattr(M, "proc_table_snapshot"):
 		with M.proc_table_snapshot():
-			return _collect_snapshot()
-	return _collect_snapshot()
+			return build()
+	return build()
 
 
-def _collect_snapshot():
-	"""Build the dictionary the dashboard renders: master lock, processes, tasks, questions, token statistics and context gauges.
-
-	Reads the lock, the process registry, the inbox, the file locks and session-stats.jsonl; refreshes the statistics first.
-	"""
-	_maybe_refresh_stats()
+def _collect_live():
+	"""Master lock, processes, tasks, questions and file locks as snapshot keys, plus the raw "_lock", "_agents" (name -> registry
+	entry), "_inbox" (posts, cursor), "_stats_rows" and "_stats_sig" (its file signature) the other parts are built from."""
 	lock = M.read_lock() or {}
 	master_state = M.owner_state(lock)
 	procs = []
@@ -1399,24 +1461,44 @@ def _collect_snapshot():
 		drop = set(finished[:-FINISHED_PROCS_MAX])
 		procs = [p for i, p in enumerate(procs) if i not in drop]
 
-	stats_rows = M._jsonl(os.path.join(M.STATE, "session-stats.jsonl"))
-	task_usage = _collect_task_usage_by_id(stats_rows=stats_rows)
+	stats_path = os.path.join(M.STATE, "session-stats.jsonl")
+	stats_sig = _file_sig(stats_path)
+	stats_rows = M._jsonl(stats_path)
+	task_usage =_collect_task_usage_by_id(stats_rows=stats_rows)
 	open_tasks, tasks_detail = _collect_tasks_detail(task_usage=task_usage)
 	recent_done_tasks = _collect_recent_done_tasks(task_usage=task_usage)
 	open_questions, questions_detail = _collect_questions_detail()
-	# Keep improvement notes in the snapshot so the dashboard panel shares the same consistent render data.
-	improvement_notes_detail = _collect_improvement_notes_detail()
-	pricing = M.CONFIG.get("pricing")
-	total_in = sum(int(r.get("total_in") or 0) for r in stats_rows)
-	cache_read = sum(int(r.get("cache_read") or 0) for r in stats_rows)
-	total_fresh = sum(int(r.get("fresh") or 0) for r in stats_rows)
-	est_usd = sum(P.estimate_usd(r, pricing) for r in stats_rows)
-	rereads = sum(max(int(c) - 1, 0) for r in stats_rows for c in (r.get("reread") or {}).values())
-	cold_spikes = sum(int(r.get("cold_cache_spikes") or 0) for r in stats_rows)
-	cold_tokens = sum(int(r.get("cold_cache_tokens") or 0) for r in stats_rows)
+	inbox_posts, inbox_cur = M.read_inbox() if hasattr(M, "read_inbox") else ([], 0)
+	return {
+		"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+		"project": os.path.basename(M.PROJECT),
+		"kit_version": M.kit_version(),
+		"refresh_seconds": REFRESH_SECONDS,
+		"master": {
+			"name": lock.get("name") or "(none)",
+			"pid": lock.get("pid"),
+			"fence_token": lock.get("fence_token"),
+			"provider": lock.get("provider") or "",
+			"alive": master_state == "alive",
+			"state": master_state,
+			"since": lock.get("since") or "",
+			"inbox_unread": max(0, len(inbox_posts) - int(inbox_cur or 0)),
+		},
+		"procs": procs,
+		"open_tasks": open_tasks,
+		"tasks_detail": tasks_detail,
+		"recent_done_tasks": recent_done_tasks,
+		"open_questions": open_questions,
+		"questions_detail": questions_detail,
+		"file_locks": M.read_file_locks(prune=True) if hasattr(M, "read_file_locks") else {},
+		"_lock": lock, "_agents": active_agents, "_inbox": (inbox_posts, inbox_cur), "_stats_rows": stats_rows, "_stats_sig": stats_sig,
+	}
 
-	by_provider = {}
-	by_activity = {}
+
+def _context_part(live, stats_rows, context_rows, quick=False):
+	"""(context gauges of the master and its running sub-agents, context limits of the master, {agent name: source files}) for the
+	LIVE part of a snapshot; CONTEXT_ROWS = further agent recordings found in transcripts; QUICK = measure no work folder."""
+	lock, active_agents = live["_lock"], live["_agents"]
 	latest_ctx = 0
 	latest_model = ""
 	latest_prov = ""
@@ -1424,19 +1506,6 @@ def _collect_snapshot():
 	owner_id = lock.get("thread_id") or lock.get("session_id")
 	owner_found = False
 	for r in stats_rows:
-		prov = r.get("provider") or P.DEFAULT_PROVIDER
-		bp = by_provider.setdefault(prov, {"sessions": 0, "fresh": 0, "total_in": 0, "est_usd": 0.0})
-		if r.get("kind") == "review" or r.get("model") in _REVIEW_MODELS:
-			bp["reviews"] = bp.get("reviews", 0) + 1	# auto-reviews are not sessions
-		elif r.get("kind") == "archive_rollup":
-			pass	# a rollup of archived rows: its tokens count, it is no session
-		else:
-			bp["sessions"] += 1
-		bp["fresh"] += int(r.get("fresh") or 0)
-		bp["total_in"] += int(r.get("total_in") or 0)
-		bp["est_usd"] += P.estimate_usd(r, pricing)
-		for act, av in (r.get("activities") or {}).items():
-			by_activity[act] = by_activity.get(act, 0) + int(av.get("cost_weight") or 0)
 		if r.get("kind") == "session":
 			# Concurrent sessions can update the stats file after the master.
 			sid = str(r.get("session") or "")
@@ -1446,25 +1515,19 @@ def _collect_snapshot():
 				continue
 			latest_ctx = int(r.get("last_context") or r.get("peak_context") or 0)
 			latest_model = r.get("model") or ""
-			latest_prov = prov
+			latest_prov = r.get("provider") or P.DEFAULT_PROVIDER
 			latest_timing = _recorded_session_timing(r)
 
 	limits_settings = P.saved_settings(M.STATE, M.CONFIG)
 	limits = P.context_limits(lock.get("provider") or latest_prov or P.DEFAULT_PROVIDER, M.CONFIG, limits_settings,
 	                          model=latest_model or None, state=M.STATE)	# the tuned limit of the master's model, as the hook uses it
-	lim = {"soft": limits["master_soft"], "hard": limits["master_context"]}
-	tuning = _context_tuning_summary()
 
-	def _subagent_cap(prov_name):
-		"""Context limit of one sub-agent of the provider PROV_NAME."""
-		return P.context_limits(prov_name, M.CONFIG, limits_settings)["agent_context"]
+	def _subagent_cap(prov_name, model_name):
+		"""Context limit of one sub-agent of the provider PROV_NAME that runs MODEL_NAME."""
+		return P.agent_limits(M.CONFIG, prov_name, model_name, limits_settings)[0]
 
-	context_rows = []
-	token_usage_30d_all, token_usage_30d_by_prov = _collect_hourly_tokens_24h(stats_rows, window_days=30, agent_rows=context_rows)
-	_, token_usage_15min_by_prov = _collect_hourly_tokens_24h(stats_rows, window_days=1, bucket_seconds=900)
 	agent_stats = _active_agent_stats(active_agents, stats_rows + context_rows, lock)
-	inbox_posts, inbox_cur = M.read_inbox() if hasattr(M, "read_inbox") else ([], 0)
-	unread_by_agent = _unread_by_agent(active_agents, inbox_posts, inbox_cur)
+	unread_by_agent = _unread_by_agent(active_agents, *live["_inbox"])
 	subagent_contexts = []
 	agent_sources = {}
 
@@ -1473,6 +1536,8 @@ def _collect_snapshot():
 		if not path:
 			return "", ""
 		hit = _WORK_DIR_SIZES.get(path)
+		if quick:
+			return path, hit[1] if hit else ""
 		if not hit or time.time() - hit[0] > 60:
 			try:
 				hit = (time.time(), M._dir_size_text(path, limit=20000) if os.path.isdir(path) else "missing")
@@ -1486,7 +1551,7 @@ def _collect_snapshot():
 		prov = r.get("provider") or reg.get("provider") or latest_prov or lock.get("provider") or P.DEFAULT_PROVIDER
 		requested = re.search(r"registered by master\.py brief, model ([^()]+)\)", reg.get("what") or "")
 		model = r.get("model") or reg.get("observed_model") or ""
-		cap = _subagent_cap(prov)
+		cap = _subagent_cap(prov, model)
 		last_c = int(r.get("last_context") or r.get("peak_context") or 0)
 		peak_c = int(r.get("peak_context") or last_c)
 		agent_sources[name[:48]] = {"transcript": r.get("file") or "", "status": M.status_abspath(reg.get("status")) or ""}
@@ -1511,13 +1576,67 @@ def _collect_snapshot():
 			**_recorded_session_timing(r),
 			"state": "RUNNING",
 		})
-	subagent_contexts = subagent_contexts[:50]
+	return {
+		"last_tokens": latest_ctx,
+		**latest_timing,
+		"soft": int(limits["master_soft"]),
+		"hard": int(limits["master_context"]),
+		"model": latest_model,
+		"provider": latest_prov,
+		"tuned": bool(limits.get("tuned")),
+		"tuning": _context_tuning_summary(),
+		"subagents": subagent_contexts[:50],
+	}, limits, agent_sources
+
+
+def _collect_snapshot(live=None):
+	"""Build the dictionary the dashboard renders: the live part (LIVE, or collected now) plus token statistics and context gauges.
+
+	Reads the lock, the process registry, the inbox, the file locks and session-stats.jsonl; refreshes the statistics first.
+	"""
+	_maybe_refresh_stats()
+	if live is None:
+		live = _collect_live()
+	stats_rows, stats_path = live["_stats_rows"], os.path.join(M.STATE, "session-stats.jsonl")
+	if _file_sig(stats_path) != live["_stats_sig"]:	# recorded since the live part was collected
+		stats_rows = M._jsonl(stats_path)
+	lock = live["_lock"]
+	# Keep improvement notes in the snapshot so the dashboard panel shares the same consistent render data.
+	improvement_notes_detail = _collect_improvement_notes_detail()
+	pricing = M.CONFIG.get("pricing")
+	total_in = sum(int(r.get("total_in") or 0) for r in stats_rows)
+	cache_read = sum(int(r.get("cache_read") or 0) for r in stats_rows)
+	total_fresh = sum(int(r.get("fresh") or 0) for r in stats_rows)
+	est_usd = sum(P.estimate_usd(r, pricing) for r in stats_rows)
+	rereads = sum(max(int(c) - 1, 0) for r in stats_rows for c in (r.get("reread") or {}).values())
+	cold_spikes = sum(int(r.get("cold_cache_spikes") or 0) for r in stats_rows)
+	cold_tokens = sum(int(r.get("cold_cache_tokens") or 0) for r in stats_rows)
+
+	by_provider = {}
+	by_activity = {}
+	for r in stats_rows:
+		prov = r.get("provider") or P.DEFAULT_PROVIDER
+		bp = by_provider.setdefault(prov, {"sessions": 0, "fresh": 0, "total_in": 0, "est_usd": 0.0})
+		if r.get("kind") == "review" or r.get("model") in _REVIEW_MODELS:
+			bp["reviews"] = bp.get("reviews", 0) + 1	# auto-reviews are not sessions
+		elif r.get("kind") == "archive_rollup":
+			pass	# a rollup of archived rows: its tokens count, it is no session
+		else:
+			bp["sessions"] += 1
+		bp["fresh"] += int(r.get("fresh") or 0)
+		bp["total_in"] += int(r.get("total_in") or 0)
+		bp["est_usd"] += P.estimate_usd(r, pricing)
+		for act, av in (r.get("activities") or {}).items():
+			by_activity[act] = by_activity.get(act, 0) + int(av.get("cost_weight") or 0)
+
+	context_rows = []
+	token_usage_30d_all, token_usage_30d_by_prov = _collect_hourly_tokens_24h(stats_rows, window_days=30, agent_rows=context_rows)
+	_, token_usage_15min_by_prov = _collect_hourly_tokens_24h(stats_rows, window_days=1, bucket_seconds=900)
+	context, limits, agent_sources = _context_part(live, stats_rows, context_rows)
 	for stale in [k for k in list(_AGENT_SOURCES) if k not in agent_sources]:	# never an empty moment for /api/agent-output
 		_AGENT_SOURCES.pop(stale, None)
 	_AGENT_SOURCES.update(agent_sources)
 
-	file_locks = M.read_file_locks(prune=True) if hasattr(M, "read_file_locks") else {}
-	inbox_unread = max(0, len(inbox_posts) - int(inbox_cur or 0))
 	# The 24 h / 7 d windows move with the clock: a minute bucket is part of the key. Sources: stats, token ledger, task ledger, pricing/category config.
 	usage_reports = _cached_part("window_breakdowns", (
 		_file_sig(os.path.join(M.STATE_DIR, "session-stats.jsonl"), M.LEDGER, M.ledger_path()), int(time.time() // 60),
@@ -1525,42 +1644,20 @@ def _collect_snapshot():
 
 	hourly_all = token_usage_30d_all[-24:]
 	hourly_by_prov = {prov: buckets[-24:] for prov, buckets in token_usage_30d_by_prov.items()}
-	master_prov = lock.get("provider") or latest_prov or ""
+	master_prov = lock.get("provider") or context["provider"] or ""
 	general_settings = _read_general_settings(master_provider=master_prov)
 	for card in general_settings.get("providers_catalog") or []:	# the master's card shows the same (tuned) limits as the Context panel
-		if card.get("id") == (lock.get("provider") or latest_prov or P.DEFAULT_PROVIDER):
+		if card.get("id") == (master_prov or P.DEFAULT_PROVIDER):
 			card["master_context"], card["master_soft"] = limits["master_context"], limits["master_soft"]
 	sqlite_stats = _collect_sqlite_stats()
 	self_test = _provider_self_test(general_settings, stats_rows)
 	if self_test.get("changed"):
 		improvement_notes_detail = _collect_improvement_notes_detail()	# the self-test opened or closed notes
 	return {
+		**{k: v for k, v in live.items() if not k.startswith("_")},
 		"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-		"project": os.path.basename(M.PROJECT),
-		"kit_version": M.kit_version(),
-		"refresh_seconds": REFRESH_SECONDS,
-		"master": {
-			"name": lock.get("name") or "(none)",
-			"pid": lock.get("pid"),
-			"fence_token": lock.get("fence_token"),
-			"provider": lock.get("provider") or "",
-			"alive": master_state == "alive",
-			"state": master_state,
-			"since": lock.get("since") or "",
-			"inbox_unread": inbox_unread,
-		},
 		"general_settings": general_settings,
-		"context": {
-			"last_tokens": latest_ctx,
-			**latest_timing,
-			"soft": int(lim.get("soft", 200000)),
-			"hard": int(lim.get("hard", 300000)),
-			"model": latest_model,
-			"provider": latest_prov,
-			"tuned": bool(limits.get("tuned")),
-			"tuning": tuning,
-			"subagents": subagent_contexts,
-		},
+		"context": context,
 		"totals": {
 			"transcripts": sum(1 for r in stats_rows if r.get("kind") != "archive_rollup"),
 			"total_in": total_in,
@@ -1583,15 +1680,8 @@ def _collect_snapshot():
 		"tokens_by_task_group": usage_reports["by_task_group"],
 		"tokens_by_agent": usage_reports["by_agent"],
 		"tokens_by_agent_over_window": usage_reports["by_agent_over_window"],
-		"procs": procs,
-		"open_tasks": open_tasks,
-		"tasks_detail": tasks_detail,
-		"recent_done_tasks": recent_done_tasks,
-		"open_questions": open_questions,
-		"questions_detail": questions_detail,
 		"improvement_notes_detail": improvement_notes_detail,
 		"provider_self_test": self_test,
-		"file_locks": file_locks,
 		"sqlite": sqlite_stats,
 		"guard_savings": _guard_savings(),
 	}
@@ -1677,15 +1767,28 @@ def _validated_task_override(provider, model):
 	return clean_prov, clean_model
 
 
-def _add_task(title, description="", importance="medium", est="", category="", provider="", model="", project=None):
+def _validated_only_provider(value, override_provider=""):
+	"""Return the provider id of a task bound to one provider ("" = not bound); raise ValueError for an unknown provider or when it
+	contradicts the preferred provider override."""
+	only = str(value or "").strip().lower()
+	if only and only not in P.PROVIDERS:
+		raise ValueError(f"unknown provider: {only}")
+	conflict = M._submod("ledger").only_provider_conflict(only, str(override_provider or "").strip().lower())
+	if conflict:
+		raise ValueError(conflict)
+	return only
+
+
+def _add_task(title, description="", importance="medium", est="", category="", provider="", model="", project=None, only_provider=""):
 	"""Add a new task via master.py (t-reg / t-add) and post it to the master inbox for triage & decision."""
 	clean_title = re.sub(r"\s+", " ", str(title or "")).strip()
 	if not clean_title:
 		return False, {"error": "task title cannot be empty"}
 	if len(clean_title) > 200:
 		return False, {"error": "task title exceeds 200 chars"}
+	L = M._submod("ledger")
 	try:
-		project = M._submod("ledger").task_project(project)
+		project = L.task_project(L.PROJECT_UNDECIDED if project is None else project)
 	except ValueError as ex:
 		return False, {"error": str(ex)}
 	clean_desc = str(description or "").strip()
@@ -1704,6 +1807,7 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 		return False, {"error": "invalid estimate"}
 	try:
 		clean_prov, clean_model = _validated_task_override(provider, model)
+		clean_only = _validated_only_provider(only_provider, clean_prov)
 	except ValueError as ex:
 		return False, {"error": str(ex)}
 
@@ -1729,6 +1833,8 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 		]
 		if clean_cat:
 			cmd += ["--category", clean_cat]
+		if clean_only:
+			cmd += ["--only-provider", clean_only]
 		cmd += ["--", clean_desc]	# F6: a description starting with "-" is not a flag
 	else:
 		cmd = [
@@ -1738,6 +1844,8 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 		]
 		if clean_cat:
 			cmd += ["--category", clean_cat]
+		if clean_only:
+			cmd += ["--only-provider", clean_only]
 		cmd += ["--", clean_desc]	# F6: a description starting with "-" is not a flag
 
 	try:
@@ -1752,16 +1860,17 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 	m_tid = re.search(r"\bT(\d+)\b", out)
 	tid = int(m_tid.group(1)) if m_tid else None
 
+	warnings = []	# steps that failed without stopping the add
 	if tid is not None and (clean_prov or clean_model):
 		try:
 			_save_task_model_override(tid, clean_prov, clean_model)
-		except Exception:
-			pass
+		except Exception as ex:
+			warnings.append(f"model override not saved: {ex}")
 
 	# When task_progress plugin is installed and user did not pass --est, still record importance & triage note
 	if TP is not None and not clean_est and tid is not None:
 		try:
-			subprocess.run(
+			p_est = subprocess.run(
 				[
 					sys.executable, "-I", master_py, "t-est", str(tid),
 					"--state", "idle",
@@ -1771,8 +1880,10 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 				],
 				cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=15,
 			)
-		except Exception:
-			pass
+			if p_est.returncode != 0:
+				warnings.append("importance and triage note not saved: " + (p_est.stderr or p_est.stdout or f"exit {p_est.returncode}").strip())
+		except Exception as ex:
+			warnings.append(f"importance and triage note not saved: {ex}")
 
 	# Route to master session inbox so master processes & decides
 	meta_bits = [f"priority={clean_imp}", f"project={project}"]
@@ -1784,6 +1895,10 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 		meta_bits.append(f"provider_override={clean_prov}")
 	if clean_model:
 		meta_bits.append(f"model_override={clean_model}")
+	if clean_only:
+		meta_bits.append(f"only_provider={clean_only}")
+	if project == L.PROJECT_UNDECIDED:
+		meta_bits.append(f"NO PROJECT SET: set it now with `master.py t-project {tid if tid is not None else 'N'} NAME`")
 	desc_snip = re.sub(r"\s+", " ", clean_desc).strip()
 	if len(desc_snip) > 220:
 		desc_snip = desc_snip[:217] + "..."
@@ -1811,13 +1926,17 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 		msg += f" & sent to master inbox (#{post_num} -> {master_name})."
 	else:
 		msg += f" for master {master_name}."
+	if warnings:
+		msg += " Warning: " + "; ".join(warnings)
 	return True, {
 		"ok": True,
 		"task_id": tid,
+		"warnings": warnings,
 		"inbox_post": post_num,
 		"master": master_name,
 		"provider_override": clean_prov,
 		"model_override": clean_model,
+		"only_provider": clean_only,
 		"message": msg,
 	}
 
@@ -1841,16 +1960,18 @@ def _save_task_model_override(tid, provider="", model=""):
 	"""Store the provider and model chosen for task `tid` in the model-override file; both empty removes the override."""
 	path = _task_model_overrides_path()
 	os.makedirs(os.path.dirname(path), exist_ok=True)
-	data = _load_task_model_overrides()
-	if provider or model:
-		data[str(tid)] = {
-			"provider": str(provider or "").strip().lower(),
-			"model": str(model or "").strip(),
-			"updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-		}
-	else:
-		data.pop(str(tid), None)
-	P.write_atomic(path, json.dumps(data, indent=2))
+
+	def update(data):
+		"""Set or drop the override of the task in the locked state."""
+		if provider or model:
+			data[str(tid)] = {
+				"provider": str(provider or "").strip().lower(),
+				"model": str(model or "").strip(),
+				"updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+			}
+		else:
+			data.pop(str(tid), None)
+	P.locked_json_update(path, update, hook=False)
 
 
 def _task_priority_overrides_path():
@@ -1872,9 +1993,7 @@ def _save_task_priority_override(tid, imp):
 	"""Store the importance `imp` chosen for task `tid` in task-priorities.json (written through a temp file and replaced)."""
 	path = _task_priority_overrides_path()
 	os.makedirs(os.path.dirname(path), exist_ok=True)
-	data = _load_task_priority_overrides()
-	data[str(tid)] = imp
-	P.write_atomic(path, json.dumps(data, indent=2))
+	P.locked_json_update(path, lambda data: data.__setitem__(str(tid), imp), hook=False)
 
 
 def _lookup_open_task(tid):
@@ -1930,7 +2049,13 @@ def _pause_task(tid, resume=False):
 		return False, f"Could not {'resume' if resume else 'pause'} task: {ex}"
 	if result.returncode:
 		return False, (result.stderr or result.stdout or "Failed").strip()
-	return True, f"T{n} {'resumed' if resume else 'paused'}."
+	done = "resumed" if resume else "paused"
+	try:
+		subprocess.run(cmd[:3] + ["post", "--from", "dashboard", f"Task T{n} {done} from dashboard" + ("." if resume else ": stop work on it.")],
+		               cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=15)
+	except (OSError, subprocess.TimeoutExpired):
+		pass
+	return True, f"T{n} {done}."
 
 
 def _edit_task(tid, title, description, changes=None):
@@ -1973,6 +2098,16 @@ def _edit_task(tid, title, description, changes=None):
 	if (provider, model) != (task["override_provider"], task["override_model"]):
 		try:
 			override = _validated_task_override(provider, model)
+		except ValueError as ex:
+			return False, str(ex)
+	if "only_provider" in changes and str(changes["only_provider"] or "").strip().lower() != task.get("only_provider", ""):
+		try:
+			fields += ["--only-provider", _validated_only_provider(changes["only_provider"], override[0] if override is not None else provider) or "none"]
+		except ValueError as ex:
+			return False, str(ex)
+	elif task.get("only_provider") and override is not None:
+		try:
+			_validated_only_provider(task["only_provider"], override[0])
 		except ValueError as ex:
 			return False, str(ex)
 	env, _ = _master_env()
@@ -2078,10 +2213,15 @@ def _start_task(tid):
 	if err:
 		return False, {"error": err}
 	n = int(task["id"])
+	if task.get("waits_for"):
+		return False, {"error": f"T{n} is BLOCKED: {task['waits_for']}"}
+	if task.get("only_provider_blocked"):
+		return False, {"error": f"T{n} is BLOCKED: only provider {task['only_provider']} may run it and {task['only_provider_blocked']}"}
 	title = task.get("title") or f"T{n}"
 	imp = str(task.get("importance") or "medium").strip().lower()
 	env, lock = _master_env()
 	master_py = os.path.join(KIT_DIR, "master.py")
+	warnings = []	# steps that failed without stopping the start
 
 	if TP is not None:
 		try:
@@ -2106,15 +2246,22 @@ def _start_task(tid):
 		)
 		if p_st.returncode != 0 and TP is None:
 			return False, {"error": (p_st.stderr or p_st.stdout or f"exit {p_st.returncode}").strip()}
+		if p_st.returncode != 0:
+			warnings.append("ledger status not updated: " + (p_st.stderr or p_st.stdout or f"exit {p_st.returncode}").strip())
 	except Exception as ex:
 		if TP is None:
 			return False, {"error": f"failed to update task status: {ex}"}
+		warnings.append(f"ledger status not updated: {ex}")
 
 	ov_bits = []
 	if task.get("override_provider"):
 		ov_bits.append(f"provider_override={task['override_provider']}")
 	if task.get("override_model"):
 		ov_bits.append(f"model_override={task['override_model']}")
+	if task.get("only_provider"):
+		ov_bits.append(f"only_provider={task['only_provider']}" + (
+			"" if (lock or {}).get("provider") == task["only_provider"] else
+			f" (the master runs {(lock or {}).get('provider') or 'another provider'}: delegate with `master.py brief JOB --provider {task['only_provider']} --task {n}`)"))
 	meta_str = ", ".join([f"priority={imp}"] + ov_bits)
 	inbox_text = (
 		f"START TASK T{n} NOW (triggered from dashboard): {title} "
@@ -2147,6 +2294,8 @@ def _start_task(tid):
 		msg += f" & triggered master {master_name} (#{post_num})."
 	else:
 		msg += f" for master {master_name}."
+	if warnings:
+		msg += " Warning: " + "; ".join(warnings)
 	return True, {
 		"ok": True,
 		"task_id": n,
@@ -2154,6 +2303,7 @@ def _start_task(tid):
 		"inbox_post": post_num,
 		"master": master_name,
 		"message": msg,
+		"warnings": warnings,
 	}
 
 
@@ -2274,7 +2424,52 @@ def _queue_kit_upgrade():
 	if info["task_id"]:
 		return True, {"task_id": info["task_id"]}
 	return _add_task(_UPGRADE_TITLE, f"Upgrade this project's local Session Master Kit from {info['installed']} to {info['latest']}. "
-	                 "Preserve project settings, plugins and local changes. Verify the upgrade.")
+	                 "Preserve project settings, plugins and local changes. Verify the upgrade.", project=M._submod("ledger").task_project())
+
+
+_AUTO_RESTART_SECONDS = 5
+
+
+def _kit_signature():
+	"""The changed-state of the kit: path, size and modification time of VERSION and of every *.py under the kit folder."""
+	sig = []
+	for base, dirs, files in os.walk(KIT_DIR):
+		dirs[:] = [d for d in dirs if d != "__pycache__"]
+		for name in files:
+			if name == "VERSION" or name.endswith(".py"):
+				path = os.path.join(base, name)
+				try:
+					st = os.stat(path)
+				except OSError:
+					continue
+				sig.append((path, st.st_size, st.st_mtime_ns))
+	return sorted(sig)
+
+
+def _watch_kit_files(srv, command, restarting, shutting_down, write_lock, interval=None):
+	"""Restart this server on the same port when the kit files changed. A change that stays the same for one more check (the install
+	is finished) must pass `dashboard.py --json` on the new code; a failure is logged and the current server keeps serving until
+	the files change again. It waits while an install is pending. `SESSION_MASTER_DASHBOARD_AUTO_RESTART=0` switches it off."""
+	interval = interval or _AUTO_RESTART_SECONDS
+	known, pending = _kit_signature(), None
+	while not shutting_down.is_set() and not restarting.is_set():
+		time.sleep(interval)
+		cur = _kit_signature()
+		if cur == known or M.install_pending():
+			pending = None
+		elif cur != pending:
+			pending = cur
+		else:
+			try:
+				subprocess.run(command + ["--json"], stdout=subprocess.DEVNULL, timeout=60, check=True)
+			except (OSError, subprocess.SubprocessError):
+				print("dashboard: kit files changed but the new code failed its startup check; the current server keeps running", file=sys.stderr)
+				known, pending = cur, None
+				continue
+			with write_lock:
+				restarting.set()
+			srv.shutdown()
+			return
 
 
 def _handle_server_error(srv, request, client_address):
@@ -2286,8 +2481,78 @@ def _handle_server_error(srv, request, client_address):
 	ThreadingHTTPServer.handle_error(srv, request, client_address)
 
 
-def serve(port=8765):
-	"""Run the dashboard HTTP server on 127.0.0.1:`port` until it is shut down or restarted.
+DEFAULT_PORT = 8765
+PORT_SEARCH_COUNT = 100
+
+
+class _DashboardServer(ThreadingHTTPServer):
+	"""ThreadingHTTPServer whose port bind is exclusive on every platform (Windows would otherwise let two servers share a port)."""
+	allow_reuse_address = not PC.is_windows()
+
+	def server_bind(self):
+		"""Bind exclusively (see platform_compat.exclusive_bind)."""
+		PC.exclusive_bind(self.socket)
+		super().server_bind()
+
+
+def _start_port():
+	"""First port of the search: $SESSION_MASTER_DASHBOARD_START_PORT (tests), else 8765."""
+	try:
+		return int(os.environ.get("SESSION_MASTER_DASHBOARD_START_PORT") or DEFAULT_PORT)
+	except ValueError:
+		return DEFAULT_PORT
+
+
+def _bind_server(handler, port):
+	"""Return a bound server. PORT None: the first free port from the start port (at most 100 tried, each bound directly). A given PORT is
+	retried for $SESSION_MASTER_DASHBOARD_BIND_WAIT seconds (default 3, the old process of a restart may still hold it), then the
+	function prints one line on stderr and exits with code 1."""
+	if port is None:
+		first = _start_port()
+		for candidate in range(first, first + PORT_SEARCH_COUNT):
+			try:
+				return _DashboardServer(("127.0.0.1", candidate), handler)
+			except OSError:
+				continue
+		print(f"dashboard: no free port from {first} to {first + PORT_SEARCH_COUNT - 1}", file=sys.stderr)
+		sys.exit(1)
+	try:
+		wait = float(os.environ.get("SESSION_MASTER_DASHBOARD_BIND_WAIT") or 3)
+	except ValueError:
+		wait = 3.0
+	deadline = time.time() + wait
+	while True:
+		try:
+			return _DashboardServer(("127.0.0.1", port), handler)
+		except OSError as ex:
+			if time.time() >= deadline:
+				print(f"dashboard: port {port} is already in use or cannot be bound ({ex}); give another --port or none to take the next free one", file=sys.stderr)
+				sys.exit(1)
+			time.sleep(0.2)
+
+
+def running_dashboard():
+	"""Return (port, pid) of a dashboard of this project that still runs (pid file, live pid that is dashboard.py, serves this project), else None."""
+	import glob
+	import urllib.request
+	for path in sorted(glob.glob(os.path.join(glob.escape(KIT_DIR), ".state", "dashboard-*.pid"))):
+		m = re.match(r"dashboard-(\d+)\.pid$", os.path.basename(path))
+		try:
+			with open(path, encoding="utf-8") as f:
+				pid = int(f.read().strip())
+			if not m or PC.pid_alive(pid) is False or "dashboard.py" not in (PC.command_line_of(pid) or ""):
+				continue
+			port = int(m.group(1))
+			with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v2/meta", timeout=3) as r:
+				if json.loads(r.read().decode("utf-8"))["data"]["project_key"] == PC.folder_key(M.PROJECT):
+					return port, pid
+		except (OSError, ValueError, KeyError, TypeError):
+			continue
+	return None
+
+
+def serve(port=None):
+	"""Run the dashboard HTTP server on 127.0.0.1:`port` until it is shut down or restarted; PORT None takes the first free port from 8765.
 
 	Serves the page at `/v2/dashboard` (`/` and `/v2` redirect there) and the REST API `/api/v2`, plus `/api/server-id` and the favicon; requests with a foreign Host header are refused.
 	"""
@@ -2372,18 +2637,20 @@ def serve(port=8765):
 				return
 			self._send_json(404, {"ok": False, "error": "not found"})
 
-	srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+	srv = _bind_server(Handler, port)
+	port = srv.server_port
 	srv.handle_error = lambda request, client_address: _handle_server_error(srv, request, client_address)
 	print(f"session-master dashboard listening on http://127.0.0.1:{port}{api_v2.PAGE_PATH}  (REST API: /api/v2; Ctrl-C to stop)")
 	# The server records its own pid, so `dashboard --stop` finds it after a restart that changed the process (Windows child start).
 	pidfile = os.path.join(KIT_DIR, ".state", f"dashboard-{srv.server_port}.pid")
 	try:
-		if os.environ.get("SESSION_MASTER_PROJECT_DIR"):	# started by `dashboard` (kit_cli) for a project
-			os.makedirs(os.path.dirname(pidfile), exist_ok=True)
-			with open(pidfile, "w", encoding="utf-8") as pf:
-				pf.write(str(os.getpid()))
+		os.makedirs(os.path.dirname(pidfile), exist_ok=True)
+		with open(pidfile, "w", encoding="utf-8") as pf:
+			pf.write(str(os.getpid()))
 	except OSError:
 		pass
+	if os.environ.get("SESSION_MASTER_DASHBOARD_AUTO_RESTART") != "0":
+		threading.Thread(target=_watch_kit_files, args=(srv, command, restarting, shutting_down, write_lock), daemon=True).start()
 	try:
 		srv.serve_forever()
 	except KeyboardInterrupt:
@@ -2402,7 +2669,7 @@ def serve(port=8765):
 		PC.exec_replace(argv)
 
 def main(argv=None):
-	"""Command line entry point: `--json`, `--self-test` or serve on `--port` (default 8765)."""
+	"""Command line entry point: `--json`, `--self-test` or serve on `--port` (default: the first free port from 8765; a running dashboard of this kit is only announced)."""
 	a = list(sys.argv[1:] if argv is None else argv)
 	if "--help" in a or "-h" in a:
 		print(__doc__.strip())
@@ -2418,10 +2685,15 @@ def main(argv=None):
 	if "--json" in a or "--once" in a:	# --once: the startup check a server of kit 10.10.0 or older runs on this file before it restarts
 		print(json.dumps(collect_snapshot(), indent=2))
 		return 0
-	port = 8765
+	port = None
 	if "--port" in a:
 		i = a.index("--port")
 		port = int(a[i + 1])
+	else:
+		running = running_dashboard()
+		if running:
+			print(f"dashboard already running (pid {running[1]}): http://127.0.0.1:{running[0]}/v2/dashboard")
+			return 0
 	serve(port)
 	return 0
 

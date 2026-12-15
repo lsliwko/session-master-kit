@@ -1,17 +1,29 @@
 #!/bin/bash
 # Checks the session-master kit (10.0.0; the kit checkout, or a zip of it; the installable folder is session-master-kit/) in a temp folder: usage, commands against a temp registry, hook pipe-tests,
 # platform helpers (locks, process table, keep-awake, after-demo, session-procs.py), Windows code paths (mock), no names.
-# Usage: tests/test-kit.sh [--summary] [KIT_FOLDER|ZIP]   (default: the folder above tests/)   (touches nothing outside its temp folder; Linux: also runs in Docker)
+# Usage: tests/test-kit.sh [--summary] [--jobs N] [KIT_FOLDER|ZIP]   (default: the folder above tests/)   (touches nothing outside its temp folder; Linux: also runs in Docker)
 #   --summary: print only FAIL lines (with their capped detail lines), per-test-file totals and one final count line.
+#   --jobs N: run the Python test files in N parallel sandboxes (tests/run-parallel.py; default: CPU count, at most 6); --jobs 1 = one after the other
+#   in this script's own order. The shell checks below run as one more job next to the sandboxes; the output order is the same in both modes.
 #   Failure detail lines are cut to 160 characters and capped at 20 per check ("N more"), so a failing check never floods the log.
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ARGS=()
 SUMMARY=0
-for a in "$@"; do if [ "$a" = "--summary" ]; then SUMMARY=1; else ARGS+=("$a"); fi; done
+JOBS=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--summary) SUMMARY=1 ;;
+		--jobs) JOBS="${2:-}"; shift ;;
+		--jobs=*) JOBS="${1#--jobs=}" ;;
+		*) ARGS+=("$1") ;;
+	esac
+	shift
+done
+case "$JOBS" in ""|[1-9]|[1-9][0-9]) ;; *) echo "--jobs needs a number of 1 or more" >&2; exit 2 ;; esac
 if [ "$SUMMARY" = 1 ] && [ -z "${TEST_KIT_INNER:-}" ]; then
 	# The inner run ends with a marker line carrying its exit status; the verdict is ALL PASS only for exit 0, no FAIL line and the
 	# final line of the inner run being "ALL PASS" (an aborted run prints its last step and output lines instead).
-	{ TEST_KIT_INNER=1 bash "$0" ${ARGS[@]+"${ARGS[@]}"} 2>&1; echo "@@KIT-EXIT $?"; } | awk '
+	{ TEST_KIT_INNER=1 bash "$0" ${JOBS:+--jobs "$JOBS"} ${ARGS[@]+"${ARGS[@]}"} 2>&1; echo "@@KIT-EXIT $?"; } | awk '
 		/^@@KIT-EXIT / { rc = $2; next }
 		{ raw[++nraw] = $0; last = $0 }
 		/^WARNING: checkout files changed/ { print; next }
@@ -34,12 +46,13 @@ if [ "$SUMMARY" = 1 ] && [ -z "${TEST_KIT_INNER:-}" ]; then
 fi
 SRC="${ARGS[0]:-$HERE/..}"
 if [ -d "$SRC" ] && [ ! -f "$SRC/INSTRUCTIONS.md" ]; then echo "not a kit checkout (no INSTRUCTIONS.md): $SRC" >&2; exit 2; fi
-T=$(mktemp -d); P="$T/proj"
-trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$T"' EXIT
+T=$(python3 -I "$HERE/run-parallel.py" --run-folder $$) && [ -d "$T" ] || exit 1	# also removes the folders of killed runs of this checkout
+P="$T/proj"
+trap 'kill $(jobs -p) 2>/dev/null; [ -z "${RUNNER:-}" ] || wait "$RUNNER" 2>/dev/null; rm -rf "$T"' EXIT
 mkdir -p "$P/.claude" "$P/docs/agent-status"
 : > "$T/started"	# files of this checkout newer than this marker changed during the run (warning at the end)
 if [ -d "$SRC" ]; then
-	(cd "$SRC" && tar -c --exclude=.git --exclude=.DS_Store --exclude=__pycache__ --exclude=.state --exclude=bench/results .) | tar -x -C "$P" || exit 1
+	(cd "$SRC" && tar -c --exclude=.git --exclude=.DS_Store --exclude=__pycache__ --exclude=.state --exclude=benchmark/results .) | tar -x -C "$P" || exit 1
 else
 	python3 -c "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$SRC" "$P" || exit 1
 fi
@@ -47,6 +60,30 @@ export CLAUDE_SESSION_PID=$$ CLAUDE_PROJECT_DIR="$P" CLAUDE_MASTER_DIR="$T/state
 export SESSION_MASTER_KIT_LEDGER_OK=1	# $P is a temp copy of a kit checkout: its ledger may be written (10.8.1 kit-checkout guard)
 mkdir "$T/bin" && printf '#!/bin/sh\nexit 1\n' > "$T/bin/claude" && chmod +x "$T/bin/claude"	# no test starts the installed CLI
 export PATH="$T/bin:$PATH"
+export TMPDIR="$T/tmp" TEMP="$T/tmp" TMP="$T/tmp"; mkdir -p "$TMPDIR"	# everything the tests create in the temp folder goes away with $T
+export HOME="$T/home" USERPROFILE="$T/home"; mkdir -p "$HOME"	# and so do the default state folders and everything else below the home folder
+unset SESSION_MASTER_STATE_ROOT
+[ -n "$JOBS" ] || JOBS=$(python3 -I "$HERE/run-parallel.py" --default-jobs)
+if [ "$JOBS" -gt 1 ]; then
+	# Parallel mode: tests/run-parallel.py runs every Python test file in its own sandbox (kit copy, state, home, temp folder) from a pristine
+	# snapshot of $P and writes NAME.out / NAME.rc into $T/par. The python3 function below hands a test file's stored output and exit status to
+	# the unchanged `python3 FILE ... | filter; ok ${PIPESTATUS[0]}` lines of this script, so labels and order stay as in a serial run.
+	mkdir -p "$T/par" && cp -R "$P" "$T/pristine" || exit 1
+	python3 -I "$HERE/run-parallel.py" --kit "$T/pristine" --jobs "$JOBS" --out "$T/par" &
+	RUNNER=$!
+	python3() {
+		local a s="" b
+		for a in "$@"; do case "$a" in -*) ;; *) s="$a"; break ;; esac; done
+		b="${s##*/}"
+		case "$s" in *.py) [ "${s%/*}" = "$P/tests" ] || [ "${s%/*}" = "$HERE" ] || { command python3 "$@"; return $?; } ;; *) command python3 "$@"; return $? ;; esac
+		while [ ! -f "$T/par/$b.rc" ]; do
+			kill -0 "$RUNNER" 2>/dev/null || { [ -f "$T/par/$b.rc" ] || { command python3 "$@"; return $?; }; break; }	# runner gone: run it here
+			sleep 0.2
+		done
+		cat "$T/par/$b.out"
+		return "$(cat "$T/par/$b.rc")"
+	}
+fi
 M() { python3 -I "$P/session-master-kit/master.py" "$@"; }
 fail=0
 # 10.10.0: failure detail output is compact: each line cut to 160 characters, at most 20 lines per check
@@ -80,7 +117,7 @@ M status-all | grep -q "job-a RUNNING.*step one"; ok $? "status-all"
 printf 'STATUS: DONE\n' >> "$P/docs/agent-status/job-a.md"
 M procs | grep -q "job-a DONE (status file)"; ok $? "STATUS: DONE -> done"
 M agent-add --from me old-job "old" --status docs/agent-status/old.md >/dev/null
-M archive old-job | grep -q "archived 1"; ok $? "archive"
+M archive old-job --force | grep -q "archived 1"; ok $? "archive"
 M procs --all | grep -q "old-job.*archived"; ok $? "procs --all shows archived"
 M handover-age >/dev/null 2>&1; ok $? "handover-age runs (no handover file, no git)"
 printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done.\nShould I deploy it?"}]}}' > "$T/tr.jsonl"
@@ -204,6 +241,9 @@ python3 -I "$HERE/test-kit-restart.py" "$P"; ok $? "dashboard restart from disk 
 python3 -I "$HERE/test-kit-ownership.py" "$P"; ok $? "master ownership, process visibility and fencing"
 python3 -I "$HERE/test-kit-lock-lease.py" "$P" 2>&1 | grep -v "Warning\|^  \|^$"; ok ${PIPESTATUS[0]} "T63 lease locks: contention, SIGKILL reclaim, live/unknown holders preserved"
 python3 -I "$HERE/test-kit-provider-models.py" "$P"; ok $? "verified provider model discovery (offline Codex and Ollama)"
+python3 -I "$HERE/test-kit-t253-fixes.py" "$P"; ok $? "core audit fixes: tolerant JSONL, archive keeps damaged lines, merge-copies revert, dashboard --stop, feedback merge/no shell, write gate, hook merge, small scripts (test-kit-t253-fixes.py)"
+python3 -I "$HERE/test-kit-tier-question.py" "$P"; ok $? "tier question at claim: one question per provider with missing tier models, recommendations, no repeat (test-kit-tier-question.py)"
+python3 -I "$HERE/test-kit-state-fixes.py" "$P"; ok $? "state fixes: agent claims, archive, inbox, after-demo watcher, agent finished step, protected paths (test-kit-state-fixes.py)"
 # Stream each dashboard case, retaining the Python exit status even if tee succeeds.
 python3 -u "$HERE/test-kit-1050.py" "$P" -v 2>&1 | tee "$T/k1050.txt"
 ok "${PIPESTATUS[0]}" "10.5.0 enhancements (reread guard, per-provider caps, mailbox, file locks, shell default, USD/efficiency report, dashboard, auto-size; test-kit-1050.py)"
@@ -216,17 +256,19 @@ python3 -I "$P/tests/test-kit-1090-project.py" "$P" 2>&1 | grep -v "^\.*$" | tai
 python3 -I "$P/tests/test-kit-ollama-host.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "Ollama host from config/env, IPv4-first lookup, cached probe (test-kit-ollama-host.py)"
 python3 -I "$P/tests/test-kit-helper-llm.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "Optional helper LLM (config, chat/generate/embed endpoints, deadline, skip marker, one-request lock, doc/code-search reranking with keyword fallback, master.py helper; test-kit-helper-llm.py)"
 has "^## Helper LLM" "$P/INSTRUCTIONS.md" && has "helper_llm" "$P/session-master-config.json" && has "master.py helper" "$P/README.md"; ok $? "INSTRUCTIONS/README/config example document the helper LLM"
-python3 -I "$P/tests/test-kit-config-scripts.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "JSON5 config, config file names/precedence, install keeps config, add-task/dashboard/update scripts (test-kit-config-scripts.py)"
+python3 -I "$P/tests/test-kit-config-scripts.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "JSON5 config, config file names/precedence, install keeps config, tasks-add/tasks-list/dashboard/update scripts (test-kit-config-scripts.py)"
 python3 -I "$P/tests/test-kit-agent-output.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "Dashboard sub-agent console (transcript tail summaries, bounds, status fallback, /api/agent-output; test-kit-agent-output.py)"
 python3 -I "$P/tests/test-kit-1081.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "10.8.1 fixes (atomic writes with retry, corrupt state recovery, ps start times, token records, kit-checkout guard, quota probe, guards; test-kit-1081.py)"
 python3 -I "$P/tests/test-kit-1080.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "T80 log-analysis improvements (compact help, t-show, inbox, brief --repo, watchdog, close --auto, drift, nudge TTL; test-kit-1080.py)"
 python3 -I "$P/tests/test-kit-agent-watch.py" "$P" 2>&1 | grep -v "Warning\|open(\|json\.\|_warn" | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "Watchdog live signs (processes, changed work files, long limit) and DONE reports forwarded to the current master once (test-kit-agent-watch.py)"
 python3 -I "$P/tests/test-kit-cli.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "compact test-kit.sh failure output + --summary, brief --register-only/--write, clearer CLI errors (test-kit-cli.py)"
 python3 -I "$P/tests/test-task-loop-check.py"; ok $? "Task loop check for pending work, stalled tasks, quota and ownership"
+python3 -I "$P/tests/test-kit-task-trace.py" "$P" 2>&1 | tail -12; ok ${PIPESTATUS[0]} "t-trace: joined history of one task, named missing links, --md/--json (test-kit-task-trace.py)"
 python3 -I "$P/tests/test-kit-task-owner.py"; ok $? "T83 task owner: finished agent returns its in_progress task to idle"
 python3 -I "$P/tests/test-kit-pause.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "PAUSED task state (t-pause/t-resume, bulk by project, views, loop skips paused, old ledgers, dashboard card; test-kit-pause.py)"
 python3 -I "$P/tests/test-kit-qtasks.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "Question task links (q-add --task N[,N], Tasks line, t-show) and unlabelled entries (--unassigned, t-project, q-project; test-kit-qtasks.py)"
 python3 -I "$P/tests/test-kit-claim-push.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "claim names the older session by title, post hint, handover skill vs installed plugins, plugin command notice, daily push counter; test-kit-claim-push.py"
+python3 -I "$P/tests/test-kit-machine-runs.py" "$P" 2>&1 | grep -v "^PASS"; ok ${PIPESTATUS[0]} "several projects on one machine: live masters, heavy runs (queue, stale slots, exit codes, quiet), inbox posts, hook, agent limit (test-kit-machine-runs.py)"
 python3 -I "$P/tests/test-kit-copies.py" "$P" 2>&1 | grep -v "^PASS"; ok ${PIPESTATUS[0]} "Parallel working copies (copy, copies, merge-copies: manifest scan, 3-way line merge, conflicts + resume, deleted/new-on-both-sides, ignore list, tests, dry run; no git; test-kit-copies.py)"
 python3 -I "$P/tests/test-kit-hour-table.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "Dashboard tokens-per-hour table (rows and cells from hourly buckets, empty hours, provider and series views, day boundaries, ranges; test-kit-hour-table.py)"
 python3 -I "$P/tests/test-kit-token-chart-15min.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "Dashboard 24 hours token chart in 15-minute buckets replaces the hour table (bucketing, ranges; test-kit-token-chart-15min.py)"
@@ -235,8 +277,14 @@ python3 -I "$P/tests/test-kit-bench-dirs.py" "$P" 2>&1 | grep -v "^PASS"; ok ${P
 python3 -I "$P/tests/test-provider-routing.py"; ok $? "Provider model tiers, routing, context limits and settings"
 python3 -I "$P/tests/test-kit-compact.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "Per-model context limits and compaction safety (restart-cost formula, floor/ceiling/window, smoothing + threshold, history, opt-in, context-tune, hook at/below the limits per provider, state re-injection; test-kit-compact.py)"
 python3 -I "$P/tests/test-kit-compact-idle.py" "$P" 2>&1 | grep -v "^\.*$" | tail -30; ok ${PIPESTATUS[0]} "Idle-and-ready compaction (compact-ready READY and each deferral reason, readiness function, config defaults, hook deferred/ready/off/failed check, native window margin; test-kit-compact-idle.py)"
+python3 -I "$P/tests/test-kit-weekly-report.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "Weekly report: one name per model, question wait line, waste lines (test-kit-weekly-report.py)"
 python3 -I "$P/tests/test-kit-summary.py" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "--summary reports an aborted run as ABORTED, never as ALL PASS (test-kit-summary.py)"
 python3 -I "$P/tests/test-kit-prerelease.py" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "DONE, PRE-RELEASE task state: t-prerelease, loop and dashboard skip, t-release closes all (test-kit-prerelease.py)"
+python3 -I "$P/tests/test-kit-only-provider.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "Tasks bound to one provider: t-add/t-set --only-provider, derived BLOCKED state (every reason), brief and Agent hook refusal, task loop and t-progress --next skip, dashboard and API v2 (test-kit-only-provider.py)"
+python3 -I "$P/tests/test-kit-task-block.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "Tasks that wait for questions and tasks: t-block, derived BLOCKED state, refusals, freed tasks printed, archive, task loop, dashboard and API v2 (test-kit-task-block.py)"
+python3 -I "$P/tests/test-kit-dashboard-autorestart.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "Dashboard restarts itself after kit files changed: same port, one process, failed startup check keeps the old server, off switch (test-kit-dashboard-autorestart.py)"
+python3 -I "$P/tests/test-kit-dashboard-port.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "Dashboard port: first free port from the start port, explicit taken port exits 1, running dashboard announced, --stop, restart keeps the port (test-kit-dashboard-port.py)"
+python3 -I "$P/tests/test-kit-task-actions.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "Task buttons: every action in every task state (allowed or 409 and unchanged), page buttons, inbox posts, clock stops at a pause (test-kit-task-actions.py)"
 python3 -I "$P/tests/test-kit-search-refresh.py" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "doc-search and code-search refresh a stale index before a query, --no-index skips it (test-kit-search-refresh.py)"
 python3 -I "$P/tests/test-kit-search-mcp-via.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "MCP search metrics via=mcp, dashboard CLI/MCP split, setup --mcp merge, reread-guard search_dir (test-kit-search-mcp-via.py)"
 python3 -I "$P/tests/test-kit-code-search.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "code-search: index lifecycle, parsers, every query command, config keys, metrics (test-kit-code-search.py)"
@@ -259,18 +307,30 @@ python3 -I "$P/tests/test-kit-precompact-guard.py" "$P" 2>&1 | tail -3; ok ${PIP
 python3 -I "$P/tests/test-kit-compact-margin.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "Claude autoCompactWindow = hard limit + context_tuning.compact_buffer (default 45000, configured, 0 = old, dry run writes nothing; test-kit-compact-margin.py)"
 python3 -I "$P/tests/test-kit-dashboard-api.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "dashboard POST API over HTTP: routes, bad JSON, oversize body, Origin/Host, CLI agreement (test-kit-dashboard-api.py)"
 python3 -I "$P/tests/test-kit-context-limits-api.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "recommended per-model context limits over HTTP: providers panel rows, apply route, validation, native window, provider-wide soft limit (test-kit-context-limits-api.py)"
+python3 -I "$P/tests/test-kit-limits-seen.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "new limit recommendations on the provider row: badge data, seen marker route, threshold, damaged file, guards (test-kit-limits-seen.py)"
 python3 -I "$P/tests/test-kit-installer-merge.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "installer over foreign hooks, invalid JSON, read-only dir, rerun, killed install, odd paths (test-kit-installer-merge.py)"
+python3 -I "$P/tests/test-kit-install-rollback.py" "$P" 2>&1 | grep -v "^PASS" | tail -5; ok ${PIPESTATUS[0]} "install self-test, previous version back after a failure, --rollback, killed install, failed restore (test-kit-install-rollback.py)"
 python3 -I "$P/tests/test-kit-crash-safety.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "crash safety: cut state files, torn inbox lines, killed writers (test-kit-crash-safety.py)"
 python3 -I "$P/tests/test-kit-archiver.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "archiver: watermark ids, repeated archives (test-kit-archiver.py)"
 python3 -I "$P/tests/test-kit-provider-quota-parsers.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "provider quota parsers (test-kit-provider-quota-parsers.py)"
 python3 -I "$P/tests/test-kit-copies-edge.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "agent copies edge cases (test-kit-copies-edge.py)"
+python3 -I "$P/tests/test-kit-copies-refresh.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "agent copies: keep_both files, one-line merges, conflict report, copy-refresh, overlap (test-kit-copies-refresh.py)"
+python3 -I "$P/tests/test-kit-estimates.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "Estimate accuracy: size bands, too-few-data limit, report --by estimates, derived expectation by category/size (test-kit-estimates.py)"
+python3 -I "$P/tests/test-kit-state-files.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "state_files.py: damaged and unreadable files, locks for commands and hooks, parallel writers, kept lines (test-kit-state-files.py)"
+python3 -I "$P/tests/test-kit-state-bugs.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "busy guard lock, fence tokens, damaged lines, one-time announcements, dashboard pid file, plugin output files (test-kit-state-bugs.py)"
 python3 -I "$P/tests/test-kit-concurrency.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "parallel writers on shared state (test-kit-concurrency.py)"
 python3 -I "$P/tests/test-kit-master-state-units.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "master state units (test-kit-master-state-units.py)"
 python3 -I "$P/tests/test-kit-claim-reown.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "claim re-owns the agents of a restarted master (test-kit-claim-reown.py)"
 python3 -I "$P/tests/test-kit-claim-name.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "claim rejects an option-like NAME (test-kit-claim-name.py)"
+python3 -I "$P/tests/test-kit-clashes.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "clashes between sessions and projects (test-kit-clashes.py)"
 python3 -I "$P/tests/test-kit-auto-size-nogit.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "t-done --auto-size from the hook write log, no git, log trim (test-kit-auto-size-nogit.py)"
 python3 -I "$P/tests/test-kit-nogit-core.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "handover_age folder walk + caps, kit update from a zip, no git (test-kit-nogit-core.py)"
 python3 -I "$P/tests/test-kit-agent-work-dir.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "agent work dir in the registry: create, keep at agent-done, guarded removal at archive (test-kit-agent-work-dir.py)"
+python3 -I "$P/tests/test-kit-agent-tasks.py" "$P" 2>&1 | grep -v "^PASS" | tail -5; ok ${PIPESTATUS[0]} "agents belong to tasks: link from name/description, unassigned, default kind, late link, one ledger row, resumed orphan (test-kit-agent-tasks.py)"
+python3 -I "$P/tests/test-kit-work-sweep.py" "$P" 2>&1 | grep -v "^PASS" | tail -5; ok ${PIPESTATUS[0]} "work-folder and copy clean-up of finished agents: reasons to keep, removal, loop step, interval, off switch, delete errors (test-kit-work-sweep.py)"
+python3 -I "$P/tests/test-kit-maintenance.py" "$P" 2>&1 | grep -v "^PASS" | tail -5; ok ${PIPESTATUS[0]} "periodic maintenance: interval, new fence, off switches, dry run, failing part, repeated warnings, silent hooks, archive in the task loop, health, search indexes, index watcher (test-kit-maintenance.py)"
+python3 -I "$P/tests/test-kit-maintenance-files.py" "$P" 2>&1 | grep -v "^PASS" | tail -5; ok ${PIPESTATUS[0]} "maintenance of files: log rotation, old temp and state folders, stale leases, locks and pid records, reasons to keep, dry run (test-kit-maintenance-files.py)"
+python3 -I "$P/tests/test-kit-project-identity.py" "$P" 2>&1 | tail -5; ok ${PIPESTATUS[0]} "two projects of one name: own state folder, lock, inbox and process list, moved project, damaged owner file, parallel claims, shared state_dir, worktree, processes of the other project left alone (test-kit-project-identity.py)"
 python3 -I "$P/tests/test-kit-mcp-protocol.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "MCP protocol transport (test-kit-mcp-protocol.py)"
 python3 -I "$P/tests/test-kit-ci-workflow.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "CI workflow shape (test-kit-ci-workflow.py)"
 python3 -I "$P/tests/test-kit-hook-payloads.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "every hook survives garbage payloads: exit 0, no traceback (test-kit-hook-payloads.py)"
@@ -278,6 +338,8 @@ python3 -I "$P/tests/test-kit-clock-skew.py" "$P" 2>&1 | tail -3; ok ${PIPESTATU
 python3 -I "$P/tests/test-kit-code-search-data.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "code-search data entries: formats, filters, limits, parser_sig re-parse (test-kit-code-search-data.py)"
 python3 -I "$P/tests/test-kit-index-watch.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "index-watch: start/stop/takeover, rounds index code+docs without metrics, rag_index plugin (test-kit-index-watch.py)"
 python3 -I "$P/tests/test-kit-model-quality.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "model_quality: normalisation, store, validation, summary, hint, CLI (test-kit-model-quality.py)"
+python3 -I "$P/tests/test-kit-rules-per-type.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "hard rules by kind of job: tags, inheritance, doubtful tags, rules command, brief --kind, brief hook (test-kit-rules-per-type.py)"
+python3 -I "$P/tests/test-kit-agent-handoff.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "agent handoff at the context limit: limits per model, HANDOFF state, task loop, brief --continue (test-kit-agent-handoff.py)"
 python3 -I "$P/tests/test-kit-hooks-edge.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "master.py hooks edge paths: file/master lock denials, agent-hook ids, stop chain (test-kit-hooks-edge.py)"
 python3 -I "$P/tests/test-kit-small-scripts.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "build-stale, quotes-check, session-procs, statusline, kit_cli (test-kit-small-scripts.py)"
 python3 -I "$P/tests/test-kit-feedback-cli.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "feedback-ledger command line: scan, verify, installed, assign, waive, baseline, stop-hook (test-kit-feedback-cli.py)"
@@ -285,6 +347,10 @@ python3 -I "$P/tests/test-kit-session-stats-cli.py" "$P" 2>&1 | tail -3; ok ${PI
 python3 -I "$P/tests/test-kit-dash-metrics-helpers.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "dashboard_metrics helpers: usage-row cache, parsed-event cache, ISO epoch, percentile (test-kit-dash-metrics-helpers.py)"
 python3 -I "$P/tests/test-kit-dashboard-api-more.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "dashboard API: t-start, t-reset, general-settings, provider-quota, favicon, agent-output (test-kit-dashboard-api-more.py)"
 python3 -I "$P/tests/test-kit-dashboard-v2.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "dashboard v2: /v2 page, pinned CDN + SRI, page calls = routes, /api/v2 contract (test-kit-dashboard-v2.py)"
+python3 -I "$P/tests/test-kit-dashboard-inbox.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "dashboard v2 inbox dialog: GET /inbox counts, filters, order, limits, read-only cursor, header link (test-kit-dashboard-inbox.py)"
+python3 -I "$P/tests/test-kit-dashboard-hints.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "dashboard v2 tag hints: a tooltip on every tag, a text for every state (test-kit-dashboard-hints.py)"
+python3 -I "$P/tests/test-kit-compiled-cache.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "compiled-code cache: changed source of the same size and time, damaged files, unwritable folder, installer, plugins/ untouched (test-kit-compiled-cache.py)"
+python3 -I "$P/tests/test-kit-dash-fix-t255.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "dashboard audit fixes: locked state files, torn lines, panel errors, task_progress races, page script (test-kit-dash-fix-t255.py)"
 python3 -I "$P/tests/test-kit-helper-llm-edge.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "helper_llm edges: lock expiry, log rotation, HTTP errors, config (test-kit-helper-llm-edge.py)"
 python3 -I "$P/tests/test-kit-helper-clis.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "helper_llm AI CLI backends: detection, order, fallback, free-model filter, argv (fake CLIs; test-kit-helper-clis.py)"
 python3 -I "$P/tests/test-kit-provider-quota-edge.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "provider_quota edges: transcript scan, rank tiers, delegation check, CLI (test-kit-provider-quota-edge.py)"
@@ -295,6 +361,7 @@ python3 -I "$P/tests/test-kit-session-stats-edge.py" "$P" 2>&1 | tail -3; ok ${P
 python3 -I "$P/tests/test-kit-provider-self-test.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "provider self-test: gaps open one note, dedupe, resolve, in-use rule (test-kit-provider-self-test.py)"
 python3 -I "$P/tests/test-kit-provider-modules.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "provider interface: same members per provider, registry + unknown fallback, a fake provider reaches every consumer (test-kit-provider-modules.py)"
 python3 -I "$P/tests/test-kit-dash-providers.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "dashboard providers: known models per provider, unknown-quota text, usage from ledgers (test-kit-dash-providers.py)"
+python3 -I "$P/tests/test-kit-provider-gemini.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "gemini provider: agy lookup, usage JSON parse + cache, 429 log scan, discovery, hook payloads, nudges, both transcript formats (test-kit-provider-gemini.py)"
 python3 -I "$P/tests/test-kit-dash-task-groups.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "dashboard task groups inferred from job names, status text and titles (test-kit-dash-task-groups.py)"
 python3 -I "$P/tests/test-kit-dash-savings.py" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "dashboard savings panel explains a missing guard-savings ledger (test-kit-dash-savings.py)"
 python3 -I "$P/tests/test-kit-task-loop-quota.py" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "Task loop without a local quota percentage (require_quota off, inbox line, restart; test-kit-task-loop-quota.py)"
@@ -324,7 +391,15 @@ has "session-master-kit/plugins/" "$P/PLUGINS.md" && has "plugins --check" "$P/P
 python3 "$HERE/test-kit-master-notes.py" "$P" >"$T/master-notes.txt" 2>&1; ok $? "10.7.0 question requests and cross-provider master improvement ledger (test-kit-master-notes.py)"
 rest "$T/master-notes.txt"
 python3 -I "$P/tests/integration/run.py" --list >/dev/null && ! grep -rqs "integration/run" "$P/.github"; ok $? "manual integration runner lists its checks and no CI workflow runs it (tests/integration/run.py)"
+python3 -I "$P/tests/test-kit-one-source.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "one source per value: model tier, state/project/transcript folders, lenient ps decoding (test-kit-one-source.py)"
+python3 -I "$P/tests/test-kit-fixes-256.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "tool fixes: index runs, pid reuse, killed helper lock, archived statistics, synthetic records, cloud guard forms (test-kit-fixes-256.py)"
+python3 -I "$P/tests/test-kit-parallel.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "parallel runner: suite parsing, sandbox clean-up after pass / fail / timeout / SIGTERM, result files, --jobs check (test-kit-parallel.py)"
+# Every tests/test-kit-*.py file is run above; the manual helpers are listed here (they are no tests).
+UNLISTED=""
+for f in "$P"/tests/test-kit-*.py; do b="${f##*/}"; case "$b" in test-kit-fixture.py) continue;; esac; grep -qF "$b" "$HERE/test-kit.sh" || UNLISTED="$UNLISTED $b"; done
+[ -z "$UNLISTED" ]; ok $? "every tests/test-kit-*.py is run by this suite (manual helper: test-kit-fixture.py; not run:${UNLISTED:- none})"
 CHANGED="$(find "$HERE" "$HERE/../session-master-kit" -type f -newer "$T/started" ! -path '*/__pycache__/*' ! -path '*/.state/*' ! -name .DS_Store 2>/dev/null | head -n 5 | tr '\n' ' ')"
 [ -z "$CHANGED" ] || echo "WARNING: checkout files changed during this run, failures may come from that: $CHANGED"
+[ -z "${RUNNER:-}" ] || wait "$RUNNER" 2>/dev/null
 rm -rf "$T"
 [ $fail = 0 ] && echo "ALL PASS" || { echo "SOME FAILED"; exit 1; }

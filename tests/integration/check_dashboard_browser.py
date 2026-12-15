@@ -92,12 +92,13 @@ try {
     const text = id => js(`(document.querySelector('[data-panel="${id}"]') || {}).innerText || ''`);
     check(`${L}: tasks panel shows the fixture tasks`, /Alpha open task/.test(await text('tasks')) && /Eta open task with tokens/.test(await text('tasks')), (await text('tasks')).slice(0, 80).replace(/\n/g, ' '));
     check(`${L}: questions panel shows the fixture questions`, /Ship it/.test(await text('questions')), (await text('questions')).slice(0, 80).replace(/\n/g, ' '));
+    for (let i = 0; i < 60 && !/t2-beta-job/.test(await text('agents')); i++) await sleep(250);	// the statistics come in a later request
     check(`${L}: agents panel shows the fixture agents`, /t2-beta-job/.test(await text('agents')), (await text('agents')).slice(0, 80).replace(/\n/g, ' '));
     const bad = await js(`${PANELS}.filter(e => /NaN|undefined|\\[object/.test(e.innerText)).map(e => e.dataset.panel).join(',')`);
     check(`${L}: no NaN/undefined text in a panel`, bad === '', bad);
     const tiles = await js(`(() => {
       const r = Array.from(document.querySelectorAll('#grid > [data-panel]')).filter(e => e.offsetHeight).map(e => ({ id: e.dataset.panel, b: e.firstElementChild.getBoundingClientRect() }));
-      const bad = r.filter(x => ![224, 464, 704, 944].includes(Math.round(x.b.height))).map(x => x.id + ' height ' + Math.round(x.b.height));
+      const bad = r.filter(x => innerWidth > 576 && ![224, 464, 704, 944].includes(Math.round(x.b.height))).map(x => x.id + ' height ' + Math.round(x.b.height));
       // per column: each panel starts 16 px below the one above it (full-width panels belong to every column)
       for (const x of new Set(r.map(p => Math.round(p.b.left) + 5))) {
         const col = r.filter(p => p.b.left < x && p.b.right > x).sort((p, q) => p.b.top - q.b.top);
@@ -105,7 +106,7 @@ try {
       }
       return bad.join(', ');
     })()`);
-    check(`${L}: panels have a fixed height and stack without gaps`, tiles === '', tiles);
+    check(`${L}: panels ${w > 576 ? 'have a fixed height and ' : ''}stack without gaps`, tiles === '', tiles);
     check(`${L}: no script or console error`, errors.length === 0, errors.slice(0, 3).join(' ; '));
     const wideRaw = await js(`JSON.stringify({doc: document.documentElement.scrollWidth, win: window.innerWidth,
       sticking: Array.from(document.querySelectorAll('body *')).filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.right > window.innerWidth + 1 && !e.closest('.table-responsive, .modal, .dropdown-menu, [style*="overflow"], .panel-body'); }).slice(0, 3).map(e => e.tagName.toLowerCase() + '.' + (e.getAttribute('class') || '')).join(' ; ')})`);

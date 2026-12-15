@@ -437,8 +437,8 @@ def _collect_window_breakdowns(stats_rows):
 	now = time.time()
 	day_lo, week_lo, hi = now - 86400, now - 7 * 86400, now + 60
 
-	sec_day, _, ov_day = M.report_data(day_lo, hi)
-	sec_week, _, ov_week = M.report_data(week_lo, hi)
+	sec_day, _, ov_day = M.report_data(day_lo, hi, overlap=True)
+	sec_week, _, ov_week = M.report_data(week_lo, hi, overlap=True)
 
 	# Task counts per group (category) from ledger.jsonl so active/done groups always appear
 	group_counts = {}
@@ -494,6 +494,16 @@ def _collect_window_breakdowns(stats_rows):
 	if any(rest.values()):	# usage not tied to a task: the rows add up to the window totals
 		by_task_group.append({"group": "unattributed", "open": 0, "done": 0, **rest})
 
+	spans = {}	# id(stats row) -> (start, end) epochs, parsed once
+
+	def _run_overlaps(r, lo, hi):
+		"""True when the stats row's run [start, start + duration_s] overlaps the window [lo, hi): its whole totals count in that window."""
+		span = spans.get(id(r))
+		if span is None:
+			st = M._utc_epoch(r.get("start"))
+			span = spans[id(r)] = (st, None if st is None else st + M._num(r.get("duration_s")))
+		return span[0] is not None and span[0] < hi and span[1] >= lo
+
 	# Agent split: combine sub-agent token-ledger.jsonl runs + session-stats.jsonl sessions/agents
 	agents_map = {}
 
@@ -523,7 +533,7 @@ def _collect_window_breakdowns(stats_rows):
 
 	ledger_rows = list(M._jsonl(M.LEDGER))
 	stats_cand = [r for r in stats_rows if str(r.get("kind") or "").startswith("agent") and r.get("model") not in _registry().synthetic_models()
-		and (M._utc_epoch(r.get("start")) or 0) >= week_lo and (M._utc_epoch(r.get("start")) or 0) < hi]
+		and _run_overlaps(r, week_lo, hi)]
 	stats_label = {}	# id(stats row) -> ledger row naming it
 	ledger_matched = set()	# id(ledger row) counted through its stats row
 	for r in ledger_rows:
@@ -590,8 +600,7 @@ def _collect_window_breakdowns(stats_rows):
 			led[1] += tok
 
 	for r in stats_rows:
-		ts = M._utc_epoch(r.get("start"))
-		if ts is None or ts < week_lo or ts >= hi:
+		if not _run_overlaps(r, week_lo, hi):
 			continue
 		lr = stats_label.get(id(r))
 		if lr is not None:
@@ -600,7 +609,7 @@ def _collect_window_breakdowns(stats_rows):
 			fresh = _stats_fresh(r)
 			row["weekly_tokens"] += fresh
 			row["weekly_runs"] += 1
-			if ts >= day_lo:
+			if _run_overlaps(r, day_lo, hi):
 				row["daily_tokens"] += fresh
 				row["daily_runs"] += 1
 			continue
@@ -619,7 +628,7 @@ def _collect_window_breakdowns(stats_rows):
 		row = _agent_row(label, model)
 		row["weekly_tokens"] += fresh
 		row["weekly_runs"] += 1
-		if ts >= day_lo:
+		if _run_overlaps(r, day_lo, hi):
 			row["daily_tokens"] += fresh
 			row["daily_runs"] += 1
 

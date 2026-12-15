@@ -125,7 +125,7 @@ class TestWatchdogLiveSigns(Fx):
 	def test_command_line_naming_the_job_suppresses_the_nag(self):
 		"""Check: command line naming the job suppresses the nag."""
 		self.stalled_agent("cmdjob")
-		pr = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "/x/agents/cmdjob/kit"])
+		pr = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "/x/agents/cmdjob/kit"], cwd=self.P)
 		self.addCleanup(pr.wait)
 		self.addCleanup(pr.kill)
 		rc, out = self.run_k("prompt-hook", stdin=PAYLOAD)

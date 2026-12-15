@@ -21,27 +21,25 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import time
 
 
-def _load_platform_compat():
-	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
-	mod = sys.modules.get("smk_platform_compat")
+def _kit_loader():
+	"""Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+	mod = sys.modules.get("smk_kit_loader")
 	if mod is None:
-		import importlib.util
-		prev = sys.dont_write_bytecode
-		sys.dont_write_bytecode = True
-		try:
-			spec = importlib.util.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "platform_compat.py"))
-			mod = importlib.util.module_from_spec(spec)
-			sys.modules["smk_platform_compat"] = mod
-			spec.loader.exec_module(mod)
-		finally:
-			sys.dont_write_bytecode = prev
+		path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "kit_loader.py")
+		mod = type(sys)("smk_kit_loader")
+		mod.__file__ = path
+		with open(path, encoding="utf-8") as f:
+			exec(compile(f.read(), path, "exec"), mod.__dict__)
+		sys.modules["smk_kit_loader"] = mod
 	return mod
 
 
-PC = _load_platform_compat()
+_KL = _kit_loader()
+PC = _KL.load("smk_platform_compat", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "platform_compat.py"), shared=True)
 
 
 # ---- 10.8.1: Windows-safe atomic file operations. On Windows os.replace()/os.unlink() fail with PermissionError (WinError 5/32)
@@ -104,27 +102,9 @@ def sqlite_ro_uri(path):
 	return pathlib.Path(os.path.abspath(path)).as_uri() + "?mode=ro"
 
 
-_TMP_SEQ = __import__("itertools").count()
-
-
 def write_atomic(path, data, fsync=True):
 	"""Write DATA (str or bytes) to a unique sibling temp file, fsync it, then replace_retry() it into PATH; the temp file is removed on error."""
-	os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-	tmp = "%s.tmp.%d.%d.%d" % (path, os.getpid(), int(time.time() * 1e6), next(_TMP_SEQ))	# unique per process and per call
-	raw = data.encode("utf-8") if isinstance(data, str) else data
-	try:
-		with open(tmp, "wb") as f:
-			f.write(raw)
-			if fsync:
-				f.flush()
-				os.fsync(f.fileno())
-		replace_retry(tmp, path)
-	except BaseException:
-		try:
-			os.unlink(tmp)
-		except OSError:
-			pass
-		raise
+	PC.state_files().write_file(path, data, fsync, replace_retry)
 
 # ---- Provider registry: every provider-specific constant and function lives in providers/<name>.py ----
 # Each provider file defines a subclass of Provider (providers/base.py: the whole interface, every member with a documented default)
@@ -167,7 +147,7 @@ class _Self(object):
 def _exec_file(mod_name, path):
 	"""Load the Python file PATH as a new module named MOD_NAME and return it."""
 	import importlib.util
-	spec = importlib.util.spec_from_file_location(mod_name, path)
+	spec = _KL.spec(mod_name, path)
 	mod = importlib.util.module_from_spec(spec)
 	spec.loader.exec_module(mod)
 	return mod
@@ -452,21 +432,149 @@ def project_dir(kit_dir):
 	return env_project_dir() or os.getcwd()
 
 
+OWNER_FILE = "project.json"	# in a state folder: {"path": project folder that owns it, "mount": true when that is the root of a disk}
+MACHINE_FOLDER = "machine"	# in state_root(): the files that the masters of all projects share (machine_runs.py)
+
+
+def project_id(project):
+	"""Return the identifier of PROJECT: <folder name, safe characters only>-<8 hex digits of the SHA-256 of its normalised real path>."""
+	key = PC.path_key(os.path.realpath(project))
+	name = re.sub(r"[^A-Za-z0-9._-]+", "-", key.rstrip("/").rsplit("/", 1)[-1]).strip(".-")[:24] or "project"
+	return "%s-%s" % (name, hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()[:8])
+
+
+def temp_folder(project, purpose):
+	"""Create a folder for PURPOSE (lower-case letters) in the system temp folder and return its path: smk-<project_id>-<purpose>-XXXXXXXX.
+	The maintenance removes a forgotten one, and only for the project named in it."""
+	return tempfile.mkdtemp(prefix="smk-%s-%s-" % (project_id(project), purpose))
+
+
+def state_root():
+	"""Return the folder of the default state folders: $SESSION_MASTER_STATE_ROOT, else ~/.cache/claude-master."""
+	return os.path.abspath(os.path.expanduser(os.environ.get("SESSION_MASTER_STATE_ROOT") or "~/.cache/claude-master"))
+
+
+def state_owner(folder):
+	"""Return the project path in the owner file of the state folder FOLDER, or None without a readable one."""
+	try:
+		with open(os.path.join(folder, OWNER_FILE), encoding="utf-8") as f:
+			path = json.load(f)["path"]
+		return path if isinstance(path, str) and path else None
+	except (OSError, ValueError, KeyError, TypeError, RecursionError):
+		return None
+
+
+def _same_project(a, b):
+	"""True when the folders A and B are one project folder."""
+	return PC.path_key(os.path.realpath(a)) == PC.path_key(os.path.realpath(b))
+
+
+def _project_gone(path):
+	"""True when nothing exists at PATH; False when it exists, cannot be checked, or its drive is not connected."""
+	try:
+		os.lstat(path)
+	except (FileNotFoundError, NotADirectoryError):
+		drive = os.path.splitdrive(path)[0]
+		return not drive or os.path.exists(drive + os.sep)
+	except (OSError, ValueError):
+		pass
+	return False
+
+
+def _lock_pid(folder):
+	"""Return the process id of the master session in the state folder FOLDER when that process runs, else None."""
+	try:
+		with open(os.path.join(folder, "master.json"), encoding="utf-8") as f:
+			pid = json.load(f).get("pid")
+		return pid if type(pid) is int and PC.pid_running(pid) else None
+	except (OSError, ValueError, AttributeError, OverflowError):
+		return None
+
+
 def state_dir(project, config=None):
-	"""Return the state folder of PROJECT: the environment override, else config "state_dir" (relative to the project), else ~/.cache/claude-master/<project folder name>."""
+	"""Return the state folder of PROJECT: the environment override, else config "state_dir" (relative to the project), else a folder below
+	state_root(): <project folder name>, or <project_id> when that one belongs to another project of the same name (or is MACHINE_FOLDER). Writes nothing."""
 	env = env_state_dir()
 	if env:
 		return env
 	cfg_dir = (config or {}).get("state_dir")
 	if cfg_dir:
 		return os.path.normpath(os.path.join(project, os.path.expanduser(str(cfg_dir))))
-	return os.path.expanduser("~/.cache/claude-master/" + os.path.basename(PC.strip_trailing_sep(os.path.abspath(project))))
+	base = os.path.join(state_root(), os.path.basename(PC.strip_trailing_sep(os.path.abspath(project))))
+	if os.path.basename(base).lower() == MACHINE_FOLDER:
+		return os.path.join(state_root(), project_id(project))
+	owner = state_owner(base)
+	if owner and _same_project(owner, project):
+		return base
+	own = os.path.join(state_root(), project_id(project))
+	if os.path.exists(os.path.join(own, OWNER_FILE)):	# claimed before: the answer stays the same when BASE becomes free
+		return own
+	if owner and (not _project_gone(owner) or _lock_pid(base)):
+		return own
+	return base	# not owned yet, or the project of this state folder was moved
+
+
+def _running_owner(folder, project):
+	"""Return the other project folder of the same name in which the master session of the state folder FOLDER (without an owner file) works,
+	or None when there is none or the system does not tell (Windows)."""
+	pid = _lock_pid(folder)
+	path = os.path.realpath((PC.proc_cwd(pid) if pid else None) or project)
+	while path != os.path.dirname(path) and not _same_project(path, project):
+		if os.path.basename(path) == os.path.basename(folder) and os.path.isdir(os.path.join(path, "session-master-kit")):
+			return path
+		path = os.path.dirname(path)
+	return None
+
+
+def _claim_folder(project, folder):
+	"""Make PROJECT the owner of the state folder FOLDER when it has no owner or its project is gone. Return the path of the existing project
+	that owns it, else None."""
+	owner = state_owner(folder)
+	if owner and _same_project(owner, project):
+		return None
+	sf = PC.state_files()
+	with sf.locked(os.path.join(folder, "master.json"), sf.COMMAND_WAIT, ".flock"):	# the guard of the master lock: one claim at a time
+		owner = state_owner(folder)
+		if owner and (_same_project(owner, project) or not _project_gone(owner)):
+			return None if _same_project(owner, project) else owner
+		other = None if owner else _running_owner(folder, project)
+		path = os.path.realpath(other or project)
+		write_atomic(os.path.join(folder, OWNER_FILE), json.dumps({"path": path, "mount": True} if os.path.ismount(path) else {"path": path}))
+		return other
+
+
+def claim_state_dir(project, config=None, folder=None):
+	"""Record PROJECT as the owner of its state folder (FOLDER = the one this process uses, default state_dir()). Return (state folder, other): OTHER is the existing project that owns a state folder
+	set by the environment or the configuration, else None. A default folder that belongs to another project is never returned."""
+	folder = folder or state_dir(project, config)
+	other = _claim_folder(project, folder)
+	if other and not env_state_dir() and not (config or {}).get("state_dir"):	# another project was first: the next answer is <project_id>
+		folder = state_dir(project, config)
+		other = _claim_folder(project, folder)
+	return folder, other
+
+
+def main_checkout(project):
+	"""Main checkout of the git worktree PROJECT (`.git` file "gitdir: MAIN/.git/worktrees/NAME"), or None when PROJECT is no worktree."""
+	try:
+		with open(os.path.join(project, ".git"), encoding="utf-8") as f:
+			line = f.read().strip()
+	except (OSError, ValueError):
+		return None
+	parts = PC.posix_path(os.path.normpath(os.path.join(project, line[7:].strip()))).split("/.git/worktrees/")
+	return os.path.normpath(parts[0]) if line.startswith("gitdir:") and len(parts) == 2 else None
+
+
+def shared_state_warning(project, folder, other):
+	"""Return the warning line for the state folder FOLDER that PROJECT uses although it belongs to the project OTHER."""
+	return ("WARNING: the state folder %s belongs to the project %s; %s uses it too, so both share one master lock, inbox and process list. "
+	        "Give each project its own \"state_dir\" (configuration) or SESSION_MASTER_DIR." % (folder, other, os.path.realpath(project)))
 
 
 def safe_int(value, default):
-	"""Return int(VALUE), or DEFAULT when VALUE is missing or not a number (configuration and environment values must never crash a hook)."""
+	"""Return int(VALUE), or DEFAULT when VALUE is missing, `true` or not a number (configuration and environment values must never crash a hook)."""
 	try:
-		return int(value) if value not in (None, "") else default
+		return int(value) if value not in (None, "") and value is not True else default
 	except (TypeError, ValueError):
 		try:
 			return int(float(value))
@@ -703,9 +811,13 @@ def default_project_dir():
 
 
 def config_paths(project, kit_dir=None):
-	"""Return the configuration files that exist, in load order: <project>/<default host folder>/ (older location), then the kit folder."""
-	kit_dir = kit_dir or os.path.join(project, "session-master-kit")
-	return [p for p in (config_file(os.path.join(project, default_project_dir())), config_file(kit_dir)) if p]
+	"""Return the configuration files that exist, in load order: <project>/<default host folder>/ (older location), then the kit folder installed
+	in the project. KIT_DIR (the running kit) counts only when that folder has no configuration file."""
+	own = config_file(os.path.join(project, "session-master-kit")) or (config_file(kit_dir) if kit_dir else None)
+	return [p for p in (config_file(os.path.join(project, default_project_dir())), own) if p]
+
+
+_CONFIG_WARNED = set()
 
 
 def load_config(project, kit_dir=None):
@@ -714,7 +826,10 @@ def load_config(project, kit_dir=None):
 	for p in config_paths(project, kit_dir):
 		try:
 			d = json5_load(p)
-		except Exception:
+		except Exception as e:
+			if p not in _CONFIG_WARNED:  # a file with a syntax error means defaults; say so once per process
+				_CONFIG_WARNED.add(p)
+				sys.stderr.write("session-master: configuration file %s is not readable (%s); defaults apply\n" % (p, str(e)[:120]))
 			continue
 		if isinstance(d, dict):
 			cfg.update(d)
@@ -770,7 +885,8 @@ def env_session_ids(pid, provider=None):
 	if provider:
 		out["provider"] = provider
 	sid = os.environ.get("SESSION_MASTER_SESSION_ID") or ""
-	for k in tuple(k for p in providers() for k in p.SESSION_ID_ENVS):
+	own = _provider_obj(provider) if provider else None
+	for k in tuple(k for p in ([own] if own else providers()) for k in p.SESSION_ID_ENVS):	# a known provider reads only its own variables
 		sid = sid or os.environ.get(k) or ""
 	if sid:
 		out["session_id"] = sid
@@ -856,9 +972,7 @@ def cmd_mentions_repo(cmd, repo):
 	"""True when CMD explicitly targets REPO (e.g. Antigravity's --add-dir=<repo> or workspace path)."""
 	if not cmd or not repo:
 		return False
-	norm_repo = os.path.normcase(os.path.normpath(repo))
-	norm_cmd = os.path.normcase(cmd)
-	return norm_repo in norm_cmd
+	return PC.names_path(cmd, repo)
 
 
 # ---- Model Tiering ----
@@ -934,6 +1048,25 @@ def resolve_model_tier(model, provider=None, config=None, settings=None):
 	prov = (provider or env_provider_hint() or DEFAULT_PROVIDER).lower()
 	model = (model or "mid").strip() or "mid"
 	return model_tiers(config, settings).get(prov, {}).get(model.lower(), model)
+
+
+def tier_gaps(provider, config=None, settings=None, models=None):
+	"""Return {tier: recommended model or ""} for the tiers of PROVIDER without a usable model.
+
+	A tier is missing when the merged tier table (model_tiers) has no name for it, or when the model list (MODELS, default
+	known_models) is not empty and no model in it equals the tier's name or contains it (case-insensitive, "_" read as "-",
+	so the alias "opus" matches "claude-opus-5-5"). The recommendation is the first listed model whose family_tier is the
+	tier ("" = none fits). No network call: only the configured or built-in list is used."""
+	tiers = model_tiers(config, settings).get(provider) or {}
+	names = list(models) if models is not None else known_models(provider, config)
+	low = [str(m).lower().replace("_", "-") for m in names]
+	gaps = {}
+	for tier in ("top", "mid", "light", "deep"):
+		name = str(tiers.get(tier) or "").lower().replace("_", "-")
+		if name and (not low or any(name == m or name in m for m in low)):
+			continue
+		gaps[tier] = next((m for m in names if family_tier(m) == tier), "")
+	return gaps
 
 
 def premium_tier(model, provider, tiers):
@@ -1096,7 +1229,9 @@ NUDGE_TTL_SECONDS = 2 * 3600	# T80: a queued nudge older than this is dropped (a
 
 
 class file_lock:
-	"""Exclusive lock on `<path>.lock` for a read-modify-write of the shared file PATH (best effort, never raises)."""
+	"""Exclusive lock on `<path>.lock` for a read-modify-write of the shared file PATH. Raises state_files.LockTimeout when another
+	process holds it for 2 s; the body runs without the lock only when the lock file cannot be opened. For plugins; kit code uses
+	state_files.locked."""
 
 	def __init__(self, path):
 		"""Remember the lock file name for PATH."""
@@ -1104,13 +1239,17 @@ class file_lock:
 		self.f = None
 
 	def __enter__(self):
-		"""Open the lock file and wait for the exclusive lock (up to ~2 s on Windows)."""
+		"""Open the lock file and wait up to 2 s for the exclusive lock."""
+		held = True
 		try:
 			os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
 			self.f = open(self.path, "a+")
-			PC.lock_ex(self.f, timeout=2.0)
+			held = PC.lock_ex(self.f, timeout=2.0)
 		except Exception:
 			pass
+		if not held:
+			self.__exit__()
+			raise PC.state_files().LockTimeout("%s is locked by another process (waited 2 s)" % self.path)
 		return self
 
 	def __exit__(self, *exc):
@@ -1122,28 +1261,29 @@ class file_lock:
 			pass
 
 
-def locked_json_update(path, update, default=None):
+def keep_damaged(path):
+	"""Move the unreadable state file PATH aside to `<path>.damaged-<time>` so a rewrite does not destroy it; returns the new name or None."""
+	aside = "%s.damaged-%s" % (path, time.strftime("%Y%m%d-%H%M%S"))
+	try:
+		PC.replace_atomic(path, aside)
+		return aside
+	except OSError:
+		return None
+
+
+def locked_json_update(path, update, default=None, hook=True):
 	"""Read the JSON file PATH (DEFAULT, or {}, when missing or corrupt), call UPDATE(state), write the result atomically; returns the new state.
 
-	UPDATE may mutate the state in place and return None, or return a replacement. The whole step runs under file_lock(PATH), so
-	parallel hooks do not lose each other's updates; a read-only state folder leaves the file untouched and still returns the state.
+	UPDATE may mutate the state in place and return None, or return a replacement. The whole step runs under the lock `<path>.lock`, so
+	parallel hooks do not lose each other's updates. A corrupt file is copied to `<path>.damaged-<time>` before the new state is written.
+	With HOOK (default) nothing is raised: without the lock, or with a file that cannot be read or written, the file stays untouched and
+	the state is still returned. HOOK false (commands): these cases raise OSError. See state_files.update_json.
 	"""
-	with file_lock(path):
-		try:
-			with open(path, encoding="utf-8") as f:
-				state = json.load(f)
-		except (OSError, ValueError):
-			state = None
-		if state is None:
-			state = {} if default is None else default
+	def run(state):
+		"""UPDATE with "mutated in place" (None) turned into the state."""
 		result = update(state)
-		if result is not None:
-			state = result
-		try:
-			write_atomic(path, json.dumps(state), fsync=False)
-		except OSError:
-			pass
-		return state
+		return state if result is None else result
+	return PC.state_files().update_json(path, run, default, hook=hook, fsync=False, tag="damaged", replace=replace_retry)
 
 
 def queue_nudge(protocol, state_dir, session_id, msg, max_per_session=5, ttl=None, now=None):
@@ -1193,7 +1333,7 @@ def _project_mention_cache_path(project_dir):
 	if sd and os.path.isdir(sd):
 		return os.path.join(sd, "session-project-cache.json")
 	local_sd = os.path.join(os.path.abspath(project_dir), "session-master-kit", ".state")
-	if os.path.isdir(local_sd):
+	if os.path.isdir(local_sd) and os.listdir(local_sd) != ["pycache"]:	# a folder with only compiled code (kit_loader.py) is no state folder
 		return os.path.join(local_sd, "session-project-cache.json")
 	return None
 
@@ -1245,7 +1385,7 @@ def _file_mentions_project(path, project_dir, head_bytes=131072):
 		mt = int(st.st_mtime)
 	except OSError:
 		return False
-	ckey = f"v3|{path}|{norm_p}|{head_bytes}"	# 10.8.1: v3 = boundary-aware match (v2 entries matched path prefixes)
+	ckey = f"v4|{path}|{norm_p}|{head_bytes}"	# v4: older rows were also written for sessions that fit other projects (v3: boundary-aware match)
 	ent = _PROJ_MENTION_CACHE.get(ckey)
 	if isinstance(ent, dict):
 		# Once file exceeds head_bytes, first head_bytes are immutable; otherwise validate size+mtime
@@ -1266,6 +1406,88 @@ def _file_mentions_project(path, project_dir, head_bytes=131072):
 	_PROJ_MENTION_CACHE[ckey] = {"match": matched, "sz": sz, "mt": mt}
 	_PROJ_MENTION_CACHE_DIRTY = True
 	return matched
+
+
+_CWD_CACHE = {}
+
+
+def transcript_cwd(path):
+	"""Return the working folder a JSONL transcript starts in (the first `cwd` of its first records, also inside `payload`), or None.
+
+	Only the first lines are read. A found folder never changes; a miss is tried again once the file has grown.
+	"""
+	try:
+		size = os.path.getsize(path)
+	except OSError:
+		return None
+	ent = _CWD_CACHE.get(path)
+	if ent and (ent[1] or ent[0] == size):
+		return ent[1]
+	cwd = None
+	try:
+		with open(path, "rb") as f:
+			for _ in range(12):
+				line = f.readline(4194304)
+				if not line:
+					break
+				try:
+					rec = json.loads(line.decode("utf-8", "replace"))
+				except ValueError:
+					continue
+				pay = rec.get("payload") if isinstance(rec, dict) else None
+				val = rec.get("cwd") if isinstance(rec, dict) else None
+				val = val or (pay.get("cwd") if isinstance(pay, dict) else None)
+				if isinstance(val, str) and val:
+					cwd = val
+					break
+	except OSError:
+		return None
+	_CWD_CACHE[path] = (size, cwd)
+	return cwd
+
+
+_KNOWN = {}	# state_root() -> (time, project folders): asked once per transcript
+
+
+def known_project_dirs():
+	"""Return the project folders the kit knows on this machine: the owners of the default state folders (read again after 10 s)."""
+	root = state_root()
+	at, dirs = _KNOWN.get(root, (None, []))
+	if at is None or time.monotonic() - at > 10:
+		try:
+			dirs = [x for x in (state_owner(os.path.join(root, name)) for name in os.listdir(root)) if x]
+		except OSError:
+			dirs = []
+		_KNOWN[root] = (time.monotonic(), dirs)
+	return dirs
+
+
+def _inside_either(path, folder):
+	"""True when PATH is FOLDER or lies below it, by the path as written or by the resolved paths."""
+	return path_inside(path, folder) or path_inside(os.path.realpath(path), os.path.realpath(folder))
+
+
+def _same_dir(a, b):
+	"""True when the folders A and B are the same, by the path as written or resolved."""
+	return PC.strip_trailing_sep(os.path.abspath(a)) == PC.strip_trailing_sep(os.path.abspath(b)) or os.path.realpath(a) == os.path.realpath(b)
+
+
+def cwd_belongs(cwd, project_dir):
+	"""True when the working folder CWD is PROJECT_DIR or lies inside it and no deeper known kit project holds it."""
+	if not _inside_either(cwd, project_dir):
+		return False
+	return not any(not _same_dir(q, project_dir) and _inside_either(q, project_dir) and _inside_either(cwd, q) for q in known_project_dirs())
+
+
+def transcript_fits_project(path, project_dir, head_bytes=131072):
+	"""True when the transcript PATH belongs to PROJECT_DIR: its working folder decides; without one, the file counts only when
+	it names PROJECT_DIR and no other known kit project."""
+	cwd = transcript_cwd(path)
+	if cwd:
+		return cwd_belongs(cwd, project_dir)
+	if not _file_mentions_project(path, project_dir, head_bytes=head_bytes):
+		return False
+	return not any(not _same_dir(q, project_dir) and _file_mentions_project(path, q, head_bytes=head_bytes) for q in known_project_dirs())
 
 
 def discover_sessions(project_dir, provider=None):
@@ -1382,6 +1604,12 @@ def transcript_agent_id(path):
 	return next(filter(None, (p.transcript_agent_id(path) for p in iter_providers())), "")
 
 
+def hook_agent_id(data):
+	"""Return the sub-agent id of the normalised hook payload DATA (Provider.hook_agent_id of the provider owning its protocol), or ""."""
+	owner = protocol_owner(data.get("_protocol")) if isinstance(data, dict) else None
+	return (owner.hook_agent_id(data) if owner else "") or ""
+
+
 def has_session_prefix(key):
 	"""True when the session key KEY starts with a prefix all sessions of its host share (Provider.SESSION_KEY_PREFIX)."""
 	return any(p.SESSION_KEY_PREFIX and key.startswith(p.SESSION_KEY_PREFIX) for p in iter_providers())
@@ -1408,8 +1636,45 @@ def resolve_provider_limits(cfg, path=None, defaults=None, provider=None):
 	return out
 
 
+AGENT_CAP = 200000	# context limit of a sub-agent without a configured one
+AGENT_CAP_ROOM = 50000	# room a general limit leaves below a known model window, else the host compacts before the limit is reached
+
+
+def agent_limits(config, provider, model=None, settings=None):
+	"""Return (context limit in tokens, strong factor) of a sub-agent of PROVIDER that runs MODEL.
+
+	Limit, highest priority first: `context_cap.by_model` (longest key that occurs in the model id; {"tokens", "strong_factor"}), the
+	dashboard's provider_rules.<provider>.agent_context, context_cap.by_provider, context_cap.tokens, AGENT_CAP. A limit that is not
+	set for the model stays AGENT_CAP_ROOM below the model's context window when that window is known. Bad values are skipped.
+	"""
+	cap = config.get("context_cap")
+	lim = resolve_provider_limits(cap, provider=provider)
+	tuning = _context_tuning_module() if model else None
+	by_model = lim.get("by_model") if isinstance(lim.get("by_model"), dict) else {}
+	own = {}
+	for key in sorted(by_model, key=len, reverse=True) if tuning else ():
+		if key and isinstance(by_model[key], dict) and tuning._key_in_name(key.lower(), str(model).lower()):
+			own = by_model[key]
+			break
+	factor = safe_float(own.get("strong_factor"), safe_float(lim.get("strong_factor"), 1.5))
+	tokens = safe_int(own.get("tokens"), 0)
+	if tokens > 0:
+		return tokens, factor
+	rules = (settings or {}).get("provider_rules")
+	rule = rules.get(provider) if isinstance(rules, dict) else None
+	base = cap if isinstance(cap, dict) else {}
+	for value in (rule.get("agent_context") if isinstance(rule, dict) else None, lim.get("tokens"), base.get("tokens"), AGENT_CAP):
+		tokens = safe_int(value, 0)
+		if tokens > 0:
+			break
+	window = tuning.model_window(model) if tuning else None
+	if window and window > 2 * AGENT_CAP_ROOM:
+		tokens = min(tokens, window - AGENT_CAP_ROOM)
+	return tokens, factor
+
+
 def context_limits(provider, config, settings, model=None, state=None):
-	"""Return the role-specific token limits shared by the dashboard and the hooks.
+	"""Return the role-specific token limits shared by the dashboard and the hooks (`agent_context`: the provider's, see agent_limits()).
 
 	Master limits, highest priority first: the limit applied to MODEL (dashboard button or `master.py context-tune --apply`, stored in
 	<STATE>/context-limits.json with its soft limit; only when MODEL and STATE are given; works with the tuning off), the dashboard's
@@ -1418,7 +1683,6 @@ def context_limits(provider, config, settings, model=None, state=None):
 	itself only recommends. A soft limit is never above its hard limit.
 	"""
 	main = resolve_provider_limits(config.get("main_context"), provider=provider, defaults={"soft": 200000, "hard": 300000})
-	sub = resolve_provider_limits(config.get("context_cap"), provider=provider, defaults={"tokens": 150000})
 	rules = settings.get("provider_rules")
 	rule = rules.get(provider) if isinstance(rules, dict) else None
 	rule = rule if isinstance(rule, dict) else {}
@@ -1437,7 +1701,7 @@ def context_limits(provider, config, settings, model=None, state=None):
 	else:
 		hard, soft = limit("master_context", hard_base), limit("master_soft", soft_base)
 	out = {"master_context": hard, "master_soft": min(soft, hard),
-	       "agent_context": limit("agent_context", sub["tokens"]), "task_loop_enabled": rule.get("task_loop_enabled") is not False}
+	       "agent_context": agent_limits(config, provider, settings=settings)[0], "task_loop_enabled": rule.get("task_loop_enabled") is not False}
 	if applied:
 		out["applied"] = True
 	elif tuned and type(rule.get("master_context")) is not int:
@@ -1459,7 +1723,7 @@ def _context_tuning_module():
 		prev = sys.dont_write_bytecode
 		sys.dont_write_bytecode = True
 		try:
-			spec = importlib.util.spec_from_file_location("session_master_context_tuning", path)
+			spec = _KL.spec("session_master_context_tuning", path)
 			mod = importlib.util.module_from_spec(spec)
 			spec.loader.exec_module(mod)
 			mod._REGISTRY = _Self()	# context_tuning reads the provider tables from this registry instead of loading another copy

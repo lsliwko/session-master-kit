@@ -39,7 +39,7 @@ def windows_steps(text):
 def build_bat(steps, src, log, step_timeout=600):
     """Return the .bat text: copy the kit to a local temp folder, run each command, log `RESULT i code`."""
     out = ["@echo off", "setlocal", "set PYTHONUTF8=1", 'set "W=%TEMP%\\smk-ci"', 'rmdir /s /q "%W%" 2>nul',
-           'xcopy /E /I /Q /Y "%s" "%%W%%" >nul' % src, 'cd /d "%W%"']
+           'xcopy /E /H /I /Q /Y "%s" "%%W%%" >nul' % src, 'cd /d "%W%"']
     i = 0
     for name, cmds, _ in steps:
         for c in cmds:

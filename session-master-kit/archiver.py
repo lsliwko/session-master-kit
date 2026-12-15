@@ -38,18 +38,8 @@ def _parse_ts(val):
 
 def _parse_jsonl_bytes(raw):
 	"""JSONL bytes -> list of dict rows (bad lines skipped)."""
-	out = []
-	for line in raw.decode("utf-8", "replace").splitlines():
-		line = line.strip()
-		if not line:
-			continue
-		try:
-			r = json.loads(line)
-		except ValueError:
-			continue
-		if isinstance(r, dict):
-			out.append(r)
-	return out
+	sf = M.PC.state_files()
+	return [row for _, row, _ in sf.parse_jsonl(raw, sf.is_object) if row is not None]
 
 
 def _month_of(ts_str, fallback_ep=None):
@@ -61,7 +51,7 @@ def _month_of(ts_str, fallback_ep=None):
 
 
 def _append_jsonl_groups(archive_dir, prefix, grouped_rows):
-	"""Append rows grouped by YYYY-MM into <archive_dir>/<prefix>-YYYY-MM.jsonl with flush+fsync."""
+	"""Append rows (bytes = an unchanged line) grouped by YYYY-MM into <archive_dir>/<prefix>-YYYY-MM.jsonl with flush+fsync."""
 	os.makedirs(archive_dir, exist_ok=True)
 	written = []
 	for ym in sorted(grouped_rows):
@@ -69,25 +59,23 @@ def _append_jsonl_groups(archive_dir, prefix, grouped_rows):
 		if not rows:
 			continue
 		dest = os.path.join(archive_dir, f"{prefix}-{ym}.jsonl")
-		with open(dest, "a", encoding="utf-8") as f:
-			for r in rows:
-				f.write(json.dumps(r, ensure_ascii=False) + "\n")
-			f.flush()
-			os.fsync(f.fileno())
+		M.PC.state_files().append_jsonl(dest, rows, fsync=True, ensure_ascii=False)
 		written.append(dest)
 	return written
 
 
-def _atomic_write_lines(path, rows):
-	"""JSONL rows -> unique temp file -> fsync -> replace_retry (10.8.1: retried on Windows sharing violations)."""
-	M.P.write_atomic(path, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
+def _atomic_write_lines(path, rows, raw=()):
+	"""JSONL rows -> unique temp file -> fsync -> replace (retried on Windows sharing violations).
+	RAW = bytes lines that are not valid rows; they are written unchanged after the rows."""
+	M.PC.state_files().rewrite_jsonl(path, list(rows) + list(raw), ensure_ascii=False)
 
 
 def _archive_inbox(cutoff_ep, dry_run=False):
 	"""Move acknowledged inbox posts older than `cutoff_ep` (all of them when None) into monthly archive files.
 
 	Unread posts are never archived. The inbox is rewritten atomically and the read cursor is reset to the kept acknowledged
-	posts. Return {"archived", "kept", "files"}; nothing is written when `dry_run` is true.
+	posts. Lines that are not valid posts are first copied unchanged to archive/damaged-inbox-lines.jsonl: the rewritten inbox holds only
+	their placeholders. Return {"archived", "kept", "files"}; nothing is written when `dry_run` is true.
 	"""
 	posts, cur = M.read_inbox()
 	if not posts or cur <= 0:
@@ -108,6 +96,9 @@ def _archive_inbox(cutoff_ep, dry_run=False):
 		return {"archived": 0, "kept": len(posts), "files": []}
 	files = []
 	if not dry_run:
+		sf = M.PC.state_files()
+		damaged = [raw for _, p, raw in sf.read_jsonl(M.INBOX, sf.is_object) if p is None]
+		sf.append_jsonl(os.path.join(M.STATE, "archive", "damaged-inbox-lines.jsonl"), damaged, fsync=True)
 		files = _append_jsonl_groups(os.path.join(M.STATE, "archive"), "master-inbox", to_arch)
 		kept = keep_acked + unread
 		_atomic_write_lines(M.INBOX, kept)
@@ -208,7 +199,7 @@ def _archive_ledger_locked(cutoff_ep, dry_run=False):
 			"""Write the archive rows, then replace the ledger with the kept rows and refresh the views (runs under the ledger lock)."""
 			arch_dir = os.path.join(os.path.dirname(lp) or M.REPO, "archive")
 			written = _append_jsonl_groups(arch_dir, "ledger", grouped)
-			_atomic_write_lines(lp, final_rows)
+			_atomic_write_lines(lp, final_rows, L.ledger_damaged_lines())
 			L.write_view("t")
 			L.write_view("q")
 			return written
@@ -222,6 +213,14 @@ def _archive_ledger_locked(cutoff_ep, dry_run=False):
 
 
 def _archive_stats(cutoff_ep, dry_run=False):
+	"""Archive the statistics rows under the lock session-stats.py takes for its rewrite (none for a dry run); see _archive_stats_locked."""
+	if dry_run:
+		return _archive_stats_locked(cutoff_ep, dry_run)
+	with M.PC.state_files().locked(os.path.join(M.STATE, "session-stats.jsonl")):
+		return _archive_stats_locked(cutoff_ep)
+
+
+def _archive_stats_locked(cutoff_ep, dry_run=False):
 	"""Move session-stats rows older than `cutoff_ep` (all when None) into monthly archive files, leaving per-month rollup rows.
 
 	The rollups keep the totals per month and provider in the live file, so reports stay complete. Rows appended while the
@@ -235,8 +234,10 @@ def _archive_stats(cutoff_ep, dry_run=False):
 			raw = f.read()
 	except OSError:
 		return {"archived": 0, "kept": 0, "rollups": 0, "files": []}
-	size0 = len(raw)	# 10.8.1: session-stats.py appends without GUARD: rows appended after this read are re-read before the rewrite
+	size0 = len(raw)	# rows appended by another writer after this read are re-read before the rewrite
 	rows = _parse_jsonl_bytes(raw)
+	sf_mod = M.PC.state_files()
+	damaged = [line for _, row, line in sf_mod.parse_jsonl(raw, sf_mod.is_object) if row is None]	# kept by the rewrite
 	if not rows:
 		return {"archived": 0, "kept": 0, "rollups": 0, "files": []}
 
@@ -286,24 +287,39 @@ def _archive_stats(cutoff_ep, dry_run=False):
 		try:
 			with open(sf, "rb") as f:
 				f.seek(size0)
-				final_rows += _parse_jsonl_bytes(f.read())
+				for _, row, line in sf_mod.parse_jsonl(f.read(), sf_mod.is_object):
+					(damaged if row is None else final_rows).append(line if row is None else row)
 		except OSError:
 			pass
-		_atomic_write_lines(sf, final_rows)
+		_atomic_write_lines(sf, final_rows, damaged)
 	return {"archived": arch_count, "kept": len(final_rows), "rollups": len(rollups), "files": files}
 
 
+def _has_folder(e, copies):
+	"""True while the work folder or the project copy of agent entry E exists: the folder clean-up (work_sweep.py) needs the entry."""
+	job = e.get("agent")
+	if not job:
+		return False
+	root = M._work_root()
+	paths = [e.get("work_dir"), os.path.join(root, job) if root else None]
+	paths += [(c or {}).get("path") for n, c in copies.items() if M._job_key(n) == M._job_key(job)]
+	return any(p and os.path.lexists(p) for p in paths)
+
+
 def _archive_procs(cutoff_ep, dry_run=False):
-	"""Move finished/archived registry entries older than CUTOFF_EP into monthly archive files; returns counts and written files."""
+	"""Move finished/archived registry entries older than CUTOFF_EP into monthly archive files; returns counts and written files.
+
+	An agent entry stays while its work folder or project copy exists."""
 	procs = M.read_procs()
 	if not procs:
 		return {"archived": 0, "kept": 0, "files": []}
 	grouped = {}
 	kept = []
 	arch_count = 0
+	copies = M._submod("copies").read_registry()
 	for e in procs:
 		is_finished = bool(e.get("archived") or e.get("done") or e.get("ended"))
-		if not is_finished:
+		if not is_finished or _has_folder(e, copies):
 			kept.append(e)
 			continue
 		ts_raw = e.get("ended") or e.get("done") or e.get("archived") or e.get("added") or ""
@@ -383,6 +399,19 @@ def _archive_files(cutoff_ep, dry_run=False):
 	return {"archived": len(moved), "files": moved}
 
 
+def _caller_pid():
+	"""Session pid the master check runs for: the session of this process, or the master's when this process is its task loop.
+
+	The task loop is detached, so it has no session among its parents. It counts for the master only while its own pid record
+	(pid, start time, fence) names this process and the fence of the lock, and the master process is alive."""
+	rec = M._read_state_json(os.path.join(M.STATE, "plugins", "task_progress", "task-loop.pid.json"), dict)
+	lock = M.read_lock() or {}
+	if (rec.get("pid") == os.getpid() and rec.get("fence_token") and rec["fence_token"] == lock.get("fence_token")
+			and M.owner_state({"pid": rec["pid"], "lstart": rec.get("lstart")}) == "alive" and M.owner_state(lock) == "alive"):
+		return lock.get("pid")
+	return M.session_pid()
+
+
 def archive_state(older_than_days=30, targets=None, dry_run=False):
 	"""Run archiving routines under GUARD lock (master-only + fencing-token enforced)."""
 	sel = tuple(targets) if targets else ALL_TARGETS
@@ -395,7 +424,7 @@ def archive_state(older_than_days=30, targets=None, dry_run=False):
 	with open(M.GUARD, "a+") as g:
 		M.lock_ex(g)
 		if not dry_run:
-			owner = M.master_blocks(M.session_pid(), locked=True)
+			owner = M.master_blocks(_caller_pid(), locked=True)
 			if owner:
 				sys.exit(f"BLOCKED (master lock): archive-state is master-only. Master is {owner}.")
 		results = {}

@@ -2,7 +2,8 @@
 """index-watch: background re-index of the code and docs search indexes every N seconds (default 10).
 
   index-watch.py start [--every 10]   start the watcher (detached, nice 19); no-op when one already runs
-  index-watch.py stop                 stop it (it also stops by itself when its pid in the state file is removed or replaced)
+  index-watch.py stop [--restart]     stop it and record that this was on purpose (--restart: a start follows); it also stops
+                                      by itself when its pid in the state file is removed or replaced
   index-watch.py status               running pid, interval, last round, last error
   index-watch.py run [--every 10]     the loop itself, in the foreground (what `start` launches)
 
@@ -12,7 +13,8 @@ A round that is still busy delays the next one; rounds never overlap. Queries ke
 the last one is older than 15 s) for the time the watcher is not running.
 The example plugin examples/plugins/rag_index.py starts it on claim, session start and every prompt.
 Project: $SESSION_MASTER_PROJECT_DIR (or a provider's *_PROJECT_DIR), else the folder above `session-master-kit/`, else the cwd.
-State: <state dir>/rag-index-watch.json (pid, every, started, last round, last error); log <state dir>/rag-index-watch.log
+State: <state dir>/rag-index-watch.json (pid, every, started, last round, last error, mono = monotonic clock at the last round,
+stopped = true after `stop`); log <state dir>/rag-index-watch.log
 (errors only, trimmed to 200 lines). Run with `python3 -I`.
 """
 import argparse
@@ -25,24 +27,21 @@ import sys
 import time
 
 
-def _load_platform_compat():
-	"""Load platform_compat.py (every OS-specific call of the kit) from this folder once, shared through sys.modules."""
-	mod = sys.modules.get("smk_platform_compat")
+def _kit_loader():
+	"""Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+	mod = sys.modules.get("smk_kit_loader")
 	if mod is None:
-		import importlib.util as _ilu
-		prev = sys.dont_write_bytecode
-		sys.dont_write_bytecode = True
-		try:
-			spec = _ilu.spec_from_file_location("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"))
-			mod = _ilu.module_from_spec(spec)
-			sys.modules["smk_platform_compat"] = mod
-			spec.loader.exec_module(mod)
-		finally:
-			sys.dont_write_bytecode = prev
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")
+		mod = type(sys)("smk_kit_loader")
+		mod.__file__ = path
+		with open(path, encoding="utf-8") as f:
+			exec(compile(f.read(), path, "exec"), mod.__dict__)
+		sys.modules["smk_kit_loader"] = mod
 	return mod
 
 
-PC = _load_platform_compat()
+_KL = _kit_loader()
+PC = _KL.load("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"), shared=True)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = ("code-search.py", "doc-search.py")
@@ -54,7 +53,7 @@ def _providers():
     prev = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
     try:
-        spec = importlib.util.spec_from_file_location("session_master_providers", os.path.join(HERE, "providers", "__init__.py"))
+        spec = _KL.spec("session_master_providers", os.path.join(HERE, "providers", "__init__.py"))
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         return mod
@@ -103,11 +102,11 @@ def write_state(rec):
 
 
 def alive(pid):
-    """True when process PID exists and is an index-watch.py process."""
+    """True when process PID exists and runs this index-watch.py (not the watcher of another project)."""
     if not PC.pid_alive(pid):
         return False
     cmd = PC.command_line_of(pid)
-    return True if cmd is None else "index-watch.py" in cmd
+    return True if cmd is None else any(PC.names_path(cmd, p) for p in (os.path.abspath(__file__), os.path.realpath(__file__)))
 
 
 def running():
@@ -148,7 +147,8 @@ def one_round():
 def cmd_run(a):
     """The loop: one round every A.every seconds until the state file names another pid (or none)."""
     PC.lower_priority()
-    rec = {"pid": os.getpid(), "every": a.every, "started": time.time(), "last_round": None, "last_ms": None, "last_error": ""}
+    rec = {"pid": os.getpid(), "every": a.every, "started": time.time(), "mono": time.monotonic(), "last_round": None, "last_ms": None,
+           "last_error": ""}
     write_state(rec)
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
@@ -162,7 +162,7 @@ def cmd_run(a):
         cur = read_state()
         if cur.get("pid") != os.getpid():
             break
-        cur.update(last_round=time.time(), last_ms=int((time.time() - t0) * 1000), last_error=err)
+        cur.update(last_round=time.time(), mono=time.monotonic(), last_ms=int((time.time() - t0) * 1000), last_error=err)
         write_state(cur)
         end = t0 + a.every
         while not stop and time.time() < end:
@@ -175,21 +175,27 @@ def cmd_run(a):
 
 def cmd_start(a):
     """Start the detached watcher unless one runs; prints its pid."""
-    pid = running()
-    if pid:
-        print("index-watch: running pid %s" % pid)
-        return
-    p = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "run", "--every", str(a.every)], cwd=ROOT,
-                         env=dict(os.environ, SESSION_MASTER_PROJECT_DIR=ROOT),
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **PC.detach_kwargs())
-    print("index-watch: started pid %d (every %d s)" % (p.pid, a.every))
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    with open(STATE + ".lock", "a+") as guard:  # check and spawn under one lock: two starts never run two watchers
+        if not PC.lock_ex(guard, timeout=30):
+            sys.exit("index-watch: another start holds the lock for 30 s; nothing started")
+        pid = running()
+        if pid:
+            print("index-watch: running pid %s" % pid)
+            return
+        p = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "run", "--every", str(a.every)], cwd=ROOT,
+                             env=dict(os.environ, SESSION_MASTER_PROJECT_DIR=ROOT),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **PC.detach_kwargs())
+        if read_state().get("pid") != p.pid:  # the next start sees the new watcher at once, before it has written its own record
+            write_state({"pid": p.pid, "every": a.every, "started": time.time(), "last_round": None, "last_ms": None, "last_error": ""})
+        print("index-watch: started pid %d (every %d s)" % (p.pid, a.every))
 
 
 def cmd_stop(a):
-    """Stop the watcher (SIGTERM and clear the pid in the state file)."""
+    """Stop the watcher (SIGTERM and clear the pid in the state file); without A.restart the state says that it must stay stopped."""
     rec = read_state()
     pid = rec.get("pid")
-    rec["pid"] = None
+    rec.update(pid=None, stopped=not a.restart)
     if os.path.exists(STATE):
         write_state(rec)
     if pid and alive(pid):
@@ -220,7 +226,9 @@ def main():
         p = sp.add_parser(name)
         p.add_argument("--every", type=int, default=DEFAULT_EVERY)
         p.set_defaults(f=f)
-    sp.add_parser("stop").set_defaults(f=cmd_stop)
+    p = sp.add_parser("stop")
+    p.add_argument("--restart", action="store_true", help="a start follows: the maintenance may start the watcher again")
+    p.set_defaults(f=cmd_stop)
     sp.add_parser("status").set_defaults(f=cmd_status)
     a = ap.parse_args()
     a.f(a)

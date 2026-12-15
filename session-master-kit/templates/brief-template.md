@@ -10,14 +10,14 @@ Copy, fill every section, keep it tight. The master checks the result against se
   Registered top/deep agents need an existing `--task N` and a specific `--model-reason "why"` (20–500 characters).
   Use `--provider P` when the target differs from the master. The task history records each justification.
 - ONE OWNER AGENT PER JOB while its feedback loop lasts: send the user's next correction to that agent (SendMessage) while its history is
-  < ~150k tokens and the job is the same; FRESH agent (pointing at the status file) above that, when orphaned, or for a different job.
+  < ~200k tokens and the job is the same; FRESH agent (pointing at the status file) above that, when orphaned, or for a different job.
 - ONE OWNER PER SHARED ARTIFACT: while an agent is editing a file or asset (one large binary, one data file), follow-up requests
   for it go to that running agent (SendMessage), never to a second agent. When two agents must touch the same source file, each re-reads
   the exact lines right before every edit and edits only its own lines.
 - NUMBERS FIRST: run the numeric/automatic checks before looking at pictures or output; look only at flagged parts (small crops, short
   diffs), never whole large outputs at full size.
 - EXPENSIVE AGENTS: the top model keeps the DECISIONS (what to change, which result is acceptable, what to ask the user); repeated MEASURING loops (verify scripts, seam/lint checks, re-running a check after each tweak, contact sheets) go to a mid-tier helper agent that reports numbers only. One owner per job still applies.
-- Section search: briefs say "`doc-search q` before Read of docs > 20 KB"; agents past ~150k context finish and a fresh agent continues (opt-in hook `context-cap-hook.py`).
+- Section search: briefs say "`doc-search q` before Read of docs > 20 KB"; agents past ~200k context hand over (`STATUS: HANDOFF`, opt-in hook `context-cap-hook.py`) and a fresh agent continues (`master.py brief JOB --continue`).
 - Code search: briefs say "`code-search` (callers/def/outline/uses/hier) before grep over source"; grep stays for text inside bodies and strings.
 - Short HOW TOs: each topic doc starts with a short rule list (<= ~60 lines), details below; briefs say "read the HOW TO section, grep the
   details for your topic".
@@ -59,8 +59,9 @@ Copy, fill every section, keep it tight. The master checks the result against se
 
 6. ENV: WORK DIR <absolute path of $HOME/.cache/<project>/agents/<job>> (full job name; the master creates it before launch;
    the stall check watches it); <OWN_CACHE_VAR>=that dir; never the shared output folder; nice -n 20; one heavy job
-   at a time. Search big docs, don't read them whole. Review items only for the user into <review folder>/<job>/.
-   CONTEXT: when your context passes ~150k tokens (a hook may tell you), write what is done / left to the status file, end it with `STATUS: DONE` or `STATUS: PARTIAL <left>` and report; a fresh agent continues. Read code by line range, keep command outputs small.
+   at a time: start long tests and benchmarks with `python3 -I session-master-kit/master.py heavy run -- COMMAND` (it waits for its turn
+   on this machine, also behind other projects). Search big docs, don't read them whole. Review items only for the user into <review folder>/<job>/.
+   CONTEXT: when your context passes ~200k tokens (a hook may tell you) and more than a few steps are left, write the finished steps, changed files, open steps (next command) and running processes to the status file, end it with `STATUS: HANDOFF` and report; a fresh agent continues. Read code by line range, keep command outputs small.
    PITFALL: source edits go through the Edit tool (keeps line endings and exact bytes); scripted rewrites (python/sed) only for
    byte-safe data files (an inline rewrite can silently damage source code).
 

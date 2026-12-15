@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Unit tests of master_lock.py edge paths (loaded in-process in a temp project): leases (acquire, timeout, stale takeover,
-heartbeat, context manager, states), ps / proc / PowerShell process-table parsing with fakes, process snapshots, owner_state
+heartbeat, context manager, states), ps / proc / Windows process-table reading with fakes, process snapshots, owner_state
 branches, Windows command-line helpers, keep-awake command, load average, writes_protected, lock file reads, fence tokens.
 Usage: python3 -I test-kit-master-lock-edge.py [KIT_ROOT]"""
 import atexit
@@ -168,15 +168,14 @@ class ProcessTable(unittest.TestCase):
 			self.assertEqual(M.proc_rows(), [{"pid": 1}])
 
 	def test_rows_win(self):
-		"""The PowerShell JSON (list or single object) becomes rows; the result is cached; failures give []."""
-		doc = json.dumps({"p": 5, "pp": 1, "c": "cmd.exe", "s": 0})
+		"""The rows of the Win32 API are cached; an unreadable table gives []."""
 		M._WIN_CACHE[0], M._WIN_CACHE[1] = 0.0, []
-		with mock.patch.object(M.subprocess, "run", fake_run(doc.encode())):
+		with mock.patch.object(M.PC, "_rows_win_api", return_value=[{"pid": 5}]):
 			rows = M._rows_win()
 		self.assertEqual(rows[0]["pid"], 5)
 		self.assertIs(M._rows_win(), rows)
 		M._WIN_CACHE[0], M._WIN_CACHE[1] = 0.0, []
-		with mock.patch.object(M.subprocess, "run", side_effect=OSError):
+		with mock.patch.object(M.PC, "_rows_win_api", return_value=None):
 			self.assertEqual(M._rows_win(), [])
 		M._WIN_CACHE[0], M._WIN_CACHE[1] = 0.0, []
 
@@ -199,10 +198,11 @@ class ProcessTable(unittest.TestCase):
 		self.assertIsNone(M.ps(2147483000))
 
 	def test_windows_lookups(self):
-		"""Windows branches: proc_row from the PowerShell rows, is_detached by missing parent, no cwd, quote-aware tokens."""
+		"""Windows branches: proc_row from the Windows rows, is_detached by missing parent, no cwd, quote-aware tokens."""
 		rows = [{"pid": 10, "ppid": 99, "cmd": '"C:\\Program Files\\x.exe" -a', "start": "1", "age": 1},
 		        {"pid": 11, "ppid": 10, "cmd": "y", "start": "1", "age": 1}]
-		with mock.patch.object(M.PC, "PLATFORM", "win32"), mock.patch.object(M.PC, "_rows_win", return_value=rows):
+		with mock.patch.object(M.PC, "PLATFORM", "win32"), mock.patch.object(M.PC, "_rows_win", return_value=rows), \
+		     mock.patch.object(M.PC, "_win_start", return_value=None):
 			self.assertEqual(M.proc_row(10)["pid"], 10)
 			self.assertIsNone(M.proc_row(12))
 			self.assertTrue(M.is_detached(10))

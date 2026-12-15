@@ -71,9 +71,11 @@ for title, proj in (("Alpha one", "Alpha"), ("Alpha two", "Alpha"), ("Beta one",
 rc, out, _ = run("t-prerelease", "1", "merged", "in", "the", "clone")
 ok(rc == 0 and "T1 DONE, PRE-RELEASE: merged in the clone" in out, "t-prerelease N NOTE prints the state: " + out)
 ok("- Status: DONE, PRE-RELEASE: merged in the clone (" in view().partition("## Done")[0], "the tasks view shows the Status line and the task stays open")
-rc, out, _ = run("t-list")
+rc, out, _ = run("t-list", "--flat")
 lines = [l for l in out.splitlines() if l.startswith("T")]
-ok(lines[-1].startswith("T1 [DONE, PRE-RELEASE: merged in the clone") and lines[0].startswith("T2 "), "t-list shows the state and sorts it after the active tasks: " + out)
+ok(lines[-1].startswith("T1 [DONE, PRE-RELEASE: merged in the clone") and lines[0].startswith("T2 "), "t-list --flat shows the state and sorts it after the active tasks: " + out)
+rc, out, _ = run("t-list")
+ok(out.splitlines()[0].startswith("T2 ") and out.splitlines()[-1].startswith("[DONE, PRE-RELEASE: merged in the clone] 1: T1 "), "t-list groups the pre-release task under its reason after the active ones: " + out)
 rc, out, err = run("t-prerelease", "99")
 ok(rc != 0 and "T99" in (out + err), "unknown task is refused")
 rc, out, err = run("t-prerelease")
@@ -142,7 +144,66 @@ import dashboard_render as dr  # noqa: E402
 import dashboard_api_v2 as api  # noqa: E402
 api.D = types.SimpleNamespace(_view=dr)
 c = api._task_view({"id": 7, "title": "t", "state": "prerelease", "importance": "medium", "project": "X"})
-ok(c["progress"]["color"] == "success" and "Done, pre-release" in c["parts"], "pre-release task view: success colour, label")
+ok(c["progress"]["color"] == "success" and "Done (pre-release)" in c["parts"], "pre-release task view: success colour, label")
+
+# PAUSED (POST-RELEASE): paused until the next release is completed
+# (the legacy-ledger check above left a corrupt line in the ledger: reset ledger and view)
+open(LEDGER, "w", encoding="utf-8").write("")
+open(TASKS, "w", encoding="utf-8").write(EMPTY_T)
+run("ledger-import")
+for title, proj in (("Alpha post", "Alpha"), ("Alpha pre", "Alpha"), ("Beta post", "Beta"), ("Alpha active", "Alpha")):
+	run("t-add", "--title", title, "Do " + title, project=proj)
+rc, out, _ = run("t-postrelease", "1", "wait", "for", "next", "release")
+ok(rc == 0 and "T1 PAUSED (POST-RELEASE): wait for next release" in out, "t-postrelease N NOTE prints the state: " + out)
+ok("- Status: PAUSED (POST-RELEASE): wait for next release (" in view().partition("## Done")[0], "the tasks view shows the Status line and the task stays open")
+rc, out, _ = run("t-list", "--flat")
+lines = [l for l in out.splitlines() if l.startswith("T")]
+ok(lines[-1].startswith("T1 [PAUSED (POST-RELEASE): wait for next release") and lines[0].startswith("T2 "), "t-list --flat shows the state after the active tasks: " + out)
+rc, out, _ = run("t-list")
+ok(out.splitlines()[-1].startswith("[PAUSED (POST-RELEASE): wait for next release] 1: T1 "), "t-list groups the post-release task under its reason: " + out)
+rc, out, err = run("t-postrelease", "99")
+ok(rc != 0 and "T99" in (out + err), "t-postrelease of an unknown task is refused")
+rc, out, err = run("t-postrelease")
+ok(rc != 0 and "usage" in (out + err), "t-postrelease without N prints usage")
+ok(lg.is_postrelease(blk("PAUSED (POST-RELEASE): n")) and lg.is_postrelease(blk("paused (post-release)")) and not lg.is_paused(blk("PAUSED (POST-RELEASE): n")) and not lg.is_postrelease(blk("PAUSED: n")) and lg.is_held(blk("PAUSED (POST-RELEASE)")) and not lg.is_postrelease(blk("open")), "is_postrelease is case-insensitive and held")
+titles = {1: {"title": "a", "open": True, "ledger_status": "PAUSED (POST-RELEASE): n (2026-12-15)"}, 2: {"title": "b", "open": True, "ledger_status": "open (2026-12-15)"}}
+loop = tp._loop_tasks(titles, [], 0)
+ok(loop["pending"] == [2] and 1 not in loop["stalled"] and 1 not in loop["unclosed"], "task loop skips the PAUSED (POST-RELEASE) task: %s" % loop)
+# resume by hand
+rc, out, _ = run("t-resume", "1")
+ok(rc == 0 and "T1 resumed" in out and "PAUSED (POST-RELEASE)" not in view(), "t-resume reopens a PAUSED (POST-RELEASE) task by hand")
+# t-pause --project leaves it alone, t-resume --project keeps its meaning for PAUSED
+run("t-postrelease", "1", "again")
+rc, out, _ = run("t-pause", "--project", "Alpha", "x")
+ok("paused 2 task(s) of project Alpha: T2, T4" in out, "t-pause --project leaves the PAUSED (POST-RELEASE) task alone: " + out)
+run("t-resume", "--project", "Alpha")
+ok("PAUSED (POST-RELEASE): again" in view(), "t-resume --project does not touch the PAUSED (POST-RELEASE) task")
+# t-release: project scope, with and without pre-release tasks
+run("t-postrelease", "3", "beta waits")
+run("t-prerelease", "2", "alpha done")
+rc, out, _ = run("t-release", "--project", "Alpha", "shipped")
+ok(rc == 0 and "released 1 task(s) of project Alpha: T2" in out and "reopened 1 PAUSED (POST-RELEASE) task(s) of project Alpha: T1" in out, "t-release --project closes the pre-release task and reopens that project's PAUSED (POST-RELEASE) task: " + out)
+ok("PAUSED (POST-RELEASE): beta waits" in view().partition("## Done")[0] and "PAUSED (POST-RELEASE): again" not in view(), "the other project's PAUSED (POST-RELEASE) task stays paused")
+rc, out, _ = run("t-release", "--project", "Beta")
+ok(rc == 0 and "released 0 task(s) of project Beta" in out and "reopened 1 PAUSED (POST-RELEASE) task(s) of project Beta: T3" in out and "PAUSED (POST-RELEASE)" not in view(), "t-release reopens PAUSED (POST-RELEASE) tasks also without any pre-release task: " + out)
+rc, out, _ = run("t-release")
+ok(rc == 0 and "reopened" not in out, "t-release with nothing held is a no-op")
+# rebuild of the views from the ledger keeps the state
+run("t-postrelease", "4", "rebuild")
+open(TASKS, "w", encoding="utf-8").write(EMPTY_T)
+run("t-add", "--title", "Rebuild trigger", "Do it", project="Alpha")  # a ledger write regenerates the view
+ok("- Status: PAUSED (POST-RELEASE): rebuild (" in view().partition("## Done")[0], "the view rebuilt from the ledger keeps the PAUSED (POST-RELEASE) state")
+# a ledger without the event loads as before
+events = [json.loads(l) for l in open(LEDGER, encoding="utf-8") if l.strip()]
+open(LEDGER, "w", encoding="utf-8").write("".join(json.dumps(e) + "\n" for e in events if e.get("event") != "postrelease"))
+open(TASKS, "w", encoding="utf-8").write(EMPTY_T)
+rc, out, _ = run("t-list")
+ok(rc == 0 and "PAUSED (POST-RELEASE)" not in out, "a ledger without postrelease events replays and lists normally")
+# dashboard task view
+c = api._task_view({"id": 8, "title": "t", "state": "postrelease", "importance": "medium", "project": "X"})
+ok(c["progress"]["color"] == "warning" and "Paused (post-release)" in c["parts"], "dashboard API task view: warning colour, label Paused (post-release)")
+appjs = open(os.path.join(SRC, "session-master-kit", "assets", "v2", "app.js"), encoding="utf-8").read()
+ok("return this.can(t, 'resume')" in appjs and "'postrelease']" in appjs and "'Paused (post-release)'" in appjs, "dashboard page: resumable, part of the Paused filter, label")
 
 shutil.rmtree(T, ignore_errors=True)
 print("ALL PASS" if not fails else "%d FAILED" % fails)

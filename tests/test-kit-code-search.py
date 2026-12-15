@@ -122,7 +122,7 @@ class Base(unittest.TestCase):
 
     def setUp(self):
         """Create the project (Java, Python, JS, XML), empty state/rag folders and the environment."""
-        self.tmp = os.path.realpath(tempfile.mkdtemp())
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="kitcodesearch-"))
         self.proj = os.path.join(self.tmp, "proj")
         os.makedirs(os.path.join(self.proj, ".claude"))
         self.write("src/com/x/Animal.java", ANIMAL)

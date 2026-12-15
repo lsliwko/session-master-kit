@@ -2,9 +2,9 @@
 """Concurrent writers: 6 processes run a mix of post, q-add, t-add, t-status, agent-add/agent-done and claim at the same time against one
 state folder and one ledger; afterwards every post, question, task and registry entry is present exactly once, ids are unique and
 gap-free, every ledger and inbox line parses, no process printed a traceback, and the unread count matches. Also parallel appends to
-the model-quality store (`_locked_append`) and to the session-stats file. Temp project only. Usage: python3 -I test-kit-concurrency.py [KIT_ROOT]"""
+the model-quality store (`record_task_outcome`) and to the session-stats file. Temp project only. Usage: python3 -I test-kit-concurrency.py [KIT_ROOT]"""
 import atexit
-import collections, json, os, shutil, subprocess, sys, tempfile, unittest
+import collections, glob, json, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[1]
@@ -106,27 +106,38 @@ class Concurrency(unittest.TestCase):
 				self.assertIn("agent-w%d-%d" % (w, i), done)
 
 	def test_model_quality_appends(self):
-		"""Parallel `_locked_append` writers lose no line and never interleave inside a line."""
-		store = os.path.join(TMP, "mq.jsonl")
+		"""Parallel `record_task_outcome` writers lose no line and never interleave inside a line."""
+		proj = os.path.join(TMP, "mq")
 		code = ("import sys,importlib.util,json\nsp=importlib.util.spec_from_file_location('mq',sys.argv[1]);m=importlib.util.module_from_spec(sp);sp.loader.exec_module(m)\n"
-		        "for i in range(40):\n    with m._locked_append(sys.argv[2]) as f:\n        f.write(json.dumps({'w':sys.argv[3],'i':i,'pad':'x'*3000})+'\\n')\n")
-		ps = [subprocess.Popen([sys.executable, "-I", "-c", code, os.path.join(KIT, "model_quality.py"), store, str(w)], stderr=subprocess.PIPE) for w in range(WORKERS)]
+		        "for i in range(40):\n    m.record_task_outcome(sys.argv[2], i, title=sys.argv[3], note='x'*3000)\n")
+		ps = [subprocess.Popen([sys.executable, "-I", "-c", code, os.path.join(KIT, "model_quality.py"), proj, str(w)], stderr=subprocess.PIPE) for w in range(WORKERS)]
 		for p in ps:
 			p.communicate(timeout=300)
 			self.assertEqual(p.returncode, 0)
-		rows = [json.loads(l) for l in lines(store)]
+		rows = [json.loads(l) for l in lines(glob.glob(os.path.join(proj, "**", "*.jsonl"), recursive=True)[0])]
 		self.assertEqual(len(rows), WORKERS * 40)
-		self.assertEqual(len({(r["w"], r["i"]) for r in rows}), WORKERS * 40)
+		self.assertEqual(len({(r["title"], r["task_id"]) for r in rows}), WORKERS * 40)
 
 	def test_stats_appends(self):
-		"""Parallel appenders of session-stats rows (O_APPEND lines) keep every row whole."""
+		"""Parallel appenders of session-stats rows (the lock and append of state_files, as every writer of the file) keep every row whole."""
 		sf = os.path.join(TMP, "stats.jsonl")
-		code = ("import sys,json\nfor i in range(60):\n    with open(sys.argv[1],'a',encoding='utf-8') as f:\n"
-		        "        f.write(json.dumps({'w':sys.argv[2],'i':i,'pad':'y'*2000})+'\\n')\n")
-		ps = [subprocess.Popen([sys.executable, "-I", "-c", code, sf, str(w)]) for w in range(WORKERS)]
+		code = ("import sys\nsys.path.insert(0, sys.argv[3])\nimport platform_compat as PC\nS = PC.state_files()\nfor i in range(60):\n"
+		        "    with S.locked(sys.argv[1]):\n        S.append_jsonl(sys.argv[1], [{'w':sys.argv[2],'i':i,'pad':'y'*2000}])\n")
+		ps = [subprocess.Popen([sys.executable, "-I", "-B", "-c", code, sf, str(w), KIT]) for w in range(WORKERS)]
 		for p in ps:
 			p.wait(timeout=300)
 		self.assertEqual(len([json.loads(l) for l in lines(sf)]), WORKERS * 60)
+
+	def test_log_appends(self):
+		"""Parallel writers of a timing log (helper_llm.log_event) lose no line."""
+		state = os.path.join(TMP, "logs")
+		code = ("import sys\nsys.path.insert(0, sys.argv[1])\nimport helper_llm as H\nfor i in range(40):\n"
+		        "    H.log_event(sys.argv[2], 'w' + sys.argv[3], i, True)\n")
+		ps = [subprocess.Popen([sys.executable, "-I", "-B", "-c", code, KIT, state, str(w)]) for w in range(WORKERS)]
+		for p in ps:
+			self.assertEqual(p.wait(timeout=300), 0)
+		rows = [json.loads(l) for l in lines(os.path.join(state, "helper-llm.jsonl"))]
+		self.assertEqual(len({(r["op"], r["ms"]) for r in rows}), WORKERS * 40)
 
 
 if __name__ == "__main__":

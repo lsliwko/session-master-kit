@@ -203,7 +203,7 @@ class HelperClis(unittest.TestCase):
 		self.assertIn("SYS\n\nPROMPT", by["copilot"]["argv"])
 		self.assertEqual(by["aider"]["argv"][-2:], ["--message", "SYS\n\nPROMPT"])
 		for c in by.values():
-			self.assertTrue(os.path.basename(c["cwd"]).startswith("smk-helper-"), c["cwd"])
+			self.assertTrue(os.path.basename(c["cwd"]).startswith("smk-%s-helper-" % H._providers().project_id(ROOT)), c["cwd"])
 			self.assertFalse(os.path.exists(c["cwd"]))
 
 	def test_cli_ask_backend_and_privacy(self):

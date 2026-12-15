@@ -115,7 +115,7 @@ def walk(obj, path=""):
 		yield path, obj
 
 
-def bad_numbers(snap, negative_ok=("overdue", "previous", "delta", "diff", "offset", "skew", "age", "remaining", "ttl")):
+def bad_numbers(snap, negative_ok=("overdue", "previous", "delta", "diff", "offset", "skew", "age", "remaining", "ttl", "change_pct")):
 	"""List NaN/inf leaves and negative numbers in a snapshot (keys whose name hints a signed value are exempt)."""
 	bad = []
 	for path, v in walk(snap):

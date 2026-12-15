@@ -41,7 +41,8 @@ if [ -z "$SITE" ]; then
 	echo "coverage not installed for $PY (import coverage failed)"
 	exit 0
 fi
-W="$(mktemp -d)"
+TMPROOT="${TMPDIR:-/tmp}"
+W="$(mktemp -d "${TMPROOT%/}/kitcov-run-XXXXXXXX")"
 PTH="$SITE/smk-coverage.pth"
 cleanup() { rm -f "$PTH"; rm -rf "$W"; }
 trap cleanup EXIT
