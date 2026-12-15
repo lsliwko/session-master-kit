@@ -158,7 +158,7 @@ def ledger_append(evs, new_kind=None):
 	"""Atomically append events under GUARD + co-located ledger flock (temp file + fsync + os.replace).
 	With new_kind the first event (id None) gets the next free id of that kind, taken under the same lock; that id is returned."""
 	kit_checkout_guard(ledger_path())
-	master_only_write(rel_repo(ledger_path()))
+	me = master_only_write(rel_repo(ledger_path()))	# the session of this process never changes: looked up once, before the locks
 	try:
 		session = (M.read_lock() or {}).get("name") or "master"
 	except Exception:
@@ -167,7 +167,7 @@ def ledger_append(evs, new_kind=None):
 	os.makedirs(os.path.dirname(lp) or ".", exist_ok=True)
 	def _do_append():
 		"""Append the events with the lock held: assign the next id and batch id, stamp the metadata, rewrite the file atomically."""
-		master_only_write(rel_repo(lp), locked=True)
+		master_only_write(rel_repo(lp), locked=True, me=me)
 		# Check under the write lock so a stale dashboard cannot replace work already started.
 		for ev in evs:
 			if ev.get("kind") == "t" and ev.get("event") == "set" and ("title" in ev or "text" in ev):
@@ -1549,15 +1549,18 @@ def rel_repo(path):
 		return os.path.abspath(path)
 
 
-def master_only_write(what, locked=False):
-	"""Questions/tasks files are written only by the master session; exit with a BLOCKED message for any other session."""
+def master_only_write(what, locked=False, me=None):
+	"""Questions/tasks files are written only by the master session; exit with a BLOCKED message for any other session.
+	ME = session_pid() when the caller has it already. Returns it."""
 	try:
-		owner = M.master_blocks(M.session_pid(), locked=locked)
+		me = me or M.session_pid()
+		owner = M.master_blocks(me, locked=locked)
 	except Exception:
 		sys.exit(f"BLOCKED (master lock): cannot verify ownership for {what}")
 	if owner:
 		sys.exit(f"BLOCKED (master lock): {what} is written only by the master session. Master is {owner}: "
 		         f"`master.py post --from YOU \"...\"` + SendMessage it instead.")
+	return me
 
 
 def q_save(head, opn, ans):
@@ -2055,12 +2058,7 @@ def t_release(project=None, note=""):
 		t_done(n, note or "released")
 		if ledger_mode():	# T282: link to the pushed commit and kit version for t-trace
 			pushes = [e.get("hash") for e in ledger_events(False) if e.get("kind") == "push"]
-			ver = ""
-			try:
-				with open(os.path.join(M.KIT_DIR, "VERSION"), encoding="utf-8") as f:
-					ver = f.read().strip()
-			except OSError:
-				pass
+			ver = M.kit_version()
 			ledger_append([{"kind": "t", "id": n, "event": "release", "push": pushes[-1] if pushes else "", "version": ver, "note": note or "released"}])
 	print(f"released {len(hit)} task(s)" + (f" of project {name}" if name else "") + (": " + ", ".join(f"T{n}" for n in hit) if hit else ""))
 	head, opn, done = t_load()

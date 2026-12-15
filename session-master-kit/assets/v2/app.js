@@ -339,6 +339,7 @@ document.addEventListener('alpine:init', function () {
         try {
           const res = await api('GET', '/panels?ids=' + encodeURIComponent(specs.join(',')) + '&known=' + encodeURIComponent(known.join(',')));
           if (seq !== this.seq) return false;	// an older answer must not overwrite a newer one
+          if (this.serverChanged(res.server_id)) return false;
           Object.keys(res.panels).forEach((s) => {
             const p = res.panels[s];
             if (!p.unchanged) { this.panels[s] = p; this.receivedAt[s] = Date.now(); }
@@ -353,6 +354,14 @@ document.addEventListener('alpine:init', function () {
           this.error = e.message || 'error';
           return false;
         }
+      },
+      // Another server process answers (restart, upgrade): load its page and script. An open dialog or unsaved input delays the reload to a
+      // later refresh; until then the data is still shown.
+      serverChanged(id) {
+        if (!id || id === this.meta.server_id || this.modal.kind || document.querySelector('[data-dirty="1"]')) return false;
+        this.planned = true;
+        location.reload();
+        return true;
       },
       d(id) {
         const p = PANELS.find(function (x) { return x.id === id; });

@@ -323,12 +323,14 @@ def test_limits():
 	"""max_heavy_runs, quiet runs, a heavy run inside another one and the shell form."""
 	for p in (A, B):
 		p.config(max_heavy_runs=2)
-	runs = [A.job("m1", 3), B.job("m2", 3)]
+	runs = [A.job("m1", 60), B.job("m2", 60)]	# ended below, so that a slow start does not matter
 	ok(until(lambda: len(held()) == 2), "max_heavy_runs 2: two runs at once")
 	quiet = A.job("silent", 2, "--quiet")
 	until(queued)
 	late = B.job("late", 0)
 	until(lambda: len(queued()) == 2)
+	for name in ("m1", "m2"):
+		open(os.path.join(T, name + ".end"), "w").close()
 	ok([p.wait(60) for p in runs + [quiet, late]] == [0] * 4, "all end")
 	ok(log_lines()[-4:] == ["start silent", "end silent", "start late", "end late"], "a quiet run starts alone and nothing starts beside it")
 	for p in (A, B):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Main-session context hook (session-master kit 9.6.0, opt-in). UserPromptSubmit hook, no matcher.
+"""Main-session context hook (opt-in). UserPromptSubmit hook, no matcher.
 
 The master session itself grows expensive too. On EVERY user message this hook reads the last request's context of the MAIN
 session (input + cache_read + cache_creation tokens) and, once it is over the soft limit, adds a line to the session's context:

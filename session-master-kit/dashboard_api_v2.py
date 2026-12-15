@@ -521,8 +521,9 @@ def get_meta(ctx, _query):
 	}
 
 
-def get_panels(_ctx, query):
-	"""Aggregate read: ?ids=a,b:arg&known=a:<version>,... -> {panels: {spec: {version, data} | {version, unchanged}}}."""
+def get_panels(ctx, query):
+	"""Aggregate read: ?ids=a,b:arg&known=a:<version>,... -> {server_id, panels: {spec: {version, data} | {version, unchanged}}}. The page
+	reloads itself when `server_id` is not the one it was loaded from (restarted or upgraded server)."""
 	ids = [s for s in (query.get("ids", [""])[0] or "").split(",") if s] or [pid for pid, _t, _f in PANELS if pid != "usage"]
 	if len(ids) > 40:
 		raise ApiError(400, "bad_request", "at most 40 panels per request")
@@ -543,7 +544,7 @@ def get_panels(_ctx, query):
 			continue
 		ver = version_of(data)
 		panels[spec] = {"version": ver, "unchanged": True} if known.get(spec) == ver else {"version": ver, "data": data}
-	return {"generated_at": snap.get("generated_at"), "panels": panels}
+	return {"generated_at": snap.get("generated_at"), "server_id": ctx.get("server_id"), "panels": panels}
 
 
 def get_panel(_ctx, _query, spec):
@@ -919,6 +920,11 @@ def _serve_page(handler, route):
 			body = f.read()
 	except OSError:
 		raise ApiError(404, "not_found", "asset missing: " + name)
+	if name == "index.html":	# the static title gets the project name, so that tabs of several projects differ without the script
+		import html
+		project = os.path.basename(D.M.PROJECT)
+		if project and project.encode("utf-8") not in body.split(b"</title>")[0]:
+			body = body.replace(b"<title>", ("<title>%s · " % html.escape(project)).encode("utf-8"), 1)
 	_send(handler, 200, body, ctype, {"Referrer-Policy": "no-referrer"})
 
 

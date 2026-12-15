@@ -90,13 +90,14 @@ def _note_guard(row):
 		yield
 		return
 	m = _master_module()
+	me = m.P.env_session_pid() or m.session_pid()	# before the guard: other sessions wait for it
 	with open(m.GUARD, "a+") as guard:
 		m.lock_ex(guard)
 		lock = m.read_lock()
 		fence = row.get("actor_fence_token", row.get("fence_token"))
 		if not lock or not row.get("actor_identity_verified", row.get("identity_verified")) or fence != lock.get("fence_token"):
 			raise ValueError("claim master before writing improvement notes")
-		if m.master_blocks(m.P.env_session_pid() or m.session_pid(), fence_token=fence, locked=True):
+		if m.master_blocks(me, fence_token=fence, locked=True):
 			raise ValueError("master changed before note write")
 		yield
 

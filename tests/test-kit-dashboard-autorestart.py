@@ -138,6 +138,11 @@ ok(a.wait(lambda d: d.server_id(), 60), "dashboard started on its own port")
 sid0, pid0 = a.server_id(), a.wait(lambda d: d.pid(), 10)
 ok(bool(sid0) and bool(pid0) and a.marker() is None, "server id answers and the pid file exists (pid %s)" % pid0)
 
+b = Dash("off", {"SESSION_MASTER_DASHBOARD_AUTO_RESTART": "0"})	# its changed-kit wait runs next to the waits of the first dashboard
+ok(b.wait(lambda d: d.server_id(), 60), "second dashboard (auto restart off) started")
+sidb = b.server_id()
+b.patch("m1")
+
 time.sleep(14)
 ok(a.server_id() == sid0 and a.pid() == pid0, "no change: same server process after several checks")
 
@@ -170,11 +175,6 @@ with open(bad, "w", encoding="utf-8", newline="") as f:
 	f.write(good)
 ok(a.wait(lambda d: d.marker() == "m2", 90), "module fixed: the server restarts with the new code")
 
-b = Dash("off", {"SESSION_MASTER_DASHBOARD_AUTO_RESTART": "0"})
-ok(b.wait(lambda d: d.server_id(), 60), "second dashboard (auto restart off) started")
-sidb = b.server_id()
-b.patch("m1")
-time.sleep(22)
 ok(b.server_id() == sidb and b.marker() is None, "off switch: a changed kit does not restart the server")
 
 print("FAILS: %d" % fails)

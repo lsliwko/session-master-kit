@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -128,6 +129,101 @@ class OwnerTest(unittest.TestCase):
 		self.assertEqual(raised.exception.code, 4)
 		self.assertIn("UNKNOWN", output.getvalue())
 		self.assertEqual(M.read_lock(), self.lock)
+
+
+RESUME = """
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("resume_master", sys.argv[1])
+M = importlib.util.module_from_spec(spec); sys.modules["resume_master"] = M; spec.loader.exec_module(M)
+M.session_pid_and_provider = lambda start=None: (int(sys.argv[3]), sys.argv[4] or None)
+M.repo_sessions = lambda: []
+M.session_hook() if sys.argv[2] == "session" else M.prompt_hook()
+"""
+
+
+class ResumedSession(unittest.TestCase):
+	"""A restarted session (same session id, new process) gets the master role back through the session or prompt hook."""
+	def setUp(self):
+		"""Create a state folder, one live process per session and the lock of an ended one."""
+		tmp = tempfile.TemporaryDirectory()
+		self.addCleanup(tmp.cleanup)
+		self.state = os.path.join(tmp.name, "state")
+		os.makedirs(self.state)
+		self.env = {k: v for k, v in os.environ.items() if not k.startswith(("SESSION_MASTER", "CLAUDE", "CODEX", "MASTER_"))}
+		self.env.update(SESSION_MASTER_DIR=self.state, SESSION_MASTER_STATE_ROOT=os.path.join(tmp.name, "root"), MASTER_NO_PLUGINS="1",
+		                MASTER_LEDGER_FILE=os.path.join(tmp.name, "ledger.jsonl"))
+		self.live = [self.process("import time; time.sleep(120)") for _ in range(2)]
+		gone = self.process("pass")
+		gone.wait()
+		self.lock = {"name": "boss", "pid": gone.pid, "lstart": "first", "fence_token": 7, "provider": "claude", "session_id": "sid-1"}
+
+	def process(self, code):
+		"""Start a Python process running CODE; it is ended with the test."""
+		p = subprocess.Popen([sys.executable, "-I", "-c", code])
+		self.addCleanup(p.wait)
+		self.addCleanup(p.kill)
+		return p
+
+	def start(self, lock, hook="session", payload=None, provider="claude", pid=None, env=None):
+		"""Write LOCK (unless None) and start the HOOK of a session with process PID; returns the hook process."""
+		if lock is not None:
+			Path(self.state, "master.json").write_text(json.dumps(lock))
+		p = subprocess.Popen([sys.executable, "-I", "-c", RESUME, str(ROOT / "session-master-kit/master.py"), hook, str(pid or self.live[0].pid), provider],
+		                     env=dict(self.env, **(env or {})), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+		event = {"session": "SessionStart", "prompt": "UserPromptSubmit"}[hook]
+		p.stdin.write(json.dumps(dict({"hook_event_name": event, "session_id": "sid-1", "source": "resume", "prompt": "go"}, **(payload or {}))))
+		p.stdin.close()
+		p.stdin = None
+		return p
+
+	def finish(self, p):
+		"""Wait for the hook process P; returns (its output, the lock afterwards)."""
+		out, err = p.communicate(timeout=60)
+		self.assertEqual(p.returncode, 0, err)
+		return out, json.loads(Path(self.state, "master.json").read_text())
+
+	def test_same_session_gets_the_role_back(self):
+		"""Both hooks claim for the new process under the old name with a new fence token and answer with one JSON line."""
+		for hook in ("session", "prompt"):
+			with self.subTest(hook=hook):
+				out, lock = self.finish(self.start(self.lock, hook))
+				self.assertEqual((lock["name"], lock["pid"], lock["session_id"], lock["provider"]), ("boss", self.live[0].pid, "sid-1", "claude"))
+				self.assertGreater(lock["fence_token"], 7)
+				text = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+				self.assertIn("Master role: RECLAIMED", text)
+				self.assertEqual(len(text.splitlines()), 1)
+
+	def test_every_other_case_leaves_the_lock(self):
+		"""Another or empty id, another provider or thread, a live, unknown or elected owner, and a sub-agent change nothing."""
+		live = dict(self.lock, pid=self.live[1].pid, lstart=M.proc_start_time(self.live[1].pid))
+		cases = {
+			"other id": (self.lock, {"payload": {"session_id": "sid-2"}}),
+			"empty id": (dict(self.lock, session_id=""), {"payload": {"session_id": ""}}),
+			"no id, same name": ({k: v for k, v in self.lock.items() if k != "session_id"}, {}),
+			"other provider": (dict(self.lock, provider="gpt"), {}),
+			"unknown provider": ({k: v for k, v in self.lock.items() if k != "provider"}, {"provider": ""}),
+			"other thread": (dict(self.lock, provider="gpt", thread_id="a"), {"provider": "gpt", "env": {"CODEX_THREAD_ID": "b"}}),
+			"live owner": (live, {}),
+			"unknown owner": (dict(self.lock, pid=0), {}),
+			"elected session": (dict(live, name=None, elected=True, session_id=None, dead=[self.lock]), {}),
+			"sub-agent id": (self.lock, {"payload": {"agent_id": "a1"}}),
+			"sub-agent transcript": (self.lock, {"payload": {"transcript_path": "/x/sid-1/subagents/agent-a1.jsonl"}}),
+		}
+		for name, (lock, options) in cases.items():
+			with self.subTest(case=name):
+				out, after = self.finish(self.start(lock, **options))
+				self.assertEqual(after, lock)
+				self.assertNotIn("RECLAIMED", out)
+
+	def test_two_processes_with_one_id(self):
+		"""Two restarts of one session at the same time: one owner, one new fence token, one message."""
+		for _ in range(3):
+			first = self.start(self.lock)
+			runs = [self.finish(p) for p in (first, self.start(None, pid=self.live[1].pid))]
+			lock = json.loads(Path(self.state, "master.json").read_text())
+			self.assertEqual(sum("RECLAIMED" in out for out, _ in runs), 1)
+			self.assertIn(lock["pid"], [p.pid for p in self.live])
+			self.assertIn("pid %d, fence #%d" % (lock["pid"], lock["fence_token"]), "".join(out for out, _ in runs))
 
 
 if __name__ == "__main__":

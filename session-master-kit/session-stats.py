@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Token + tool statistics of Claude Code sessions and their sub-agents, read from the transcripts (session-master kit 9.1.0;
-10.2.0: per-row "activities" (tool calls classified by DEFAULT_ACTIVITIES / config "report"), "targets" (top 15 tool+target by cost
-weight), "fresh" tokens and seconds per tool call (tool_use -> tool_result); read by `master.py report`).
+"""Token + tool statistics of Claude Code sessions and their sub-agents, read from the transcripts.
+Per-row "activities" (tool calls classified by DEFAULT_ACTIVITIES / config "report"), "targets" (top 15 tool+target by cost
+weight), "fresh" tokens and seconds per tool call (tool_use -> tool_result); read by `master.py report`.
 
 Usage (project root; normally through `master.py stats`):
   session-stats.py brief                       record the newest session + its sub-agents and print 3 summary lines

@@ -1,4 +1,4 @@
-"""State & ledger archiver submodule (session-master kit 10.7.0, lazy-loaded by master.py).
+"""State & ledger archiver submodule (lazy-loaded by master.py).
 
 Archives old/closed records out of active state files into timestamped archive files without losing history:
   - inbox:  acked posts in .state/master-inbox.jsonl -> .state/archive/master-inbox-YYYY-MM.jsonl

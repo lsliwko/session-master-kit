@@ -341,7 +341,9 @@ def help_command(topic=None):
 	load_plugins()
 	if t in _PLUGIN_CMDS:
 		c = _PLUGIN_CMDS[t]
-		hits.append(f"python3 -I {KIT_REL}/master.py {t} {c['args']}   # {c['help']} (plugin {c['rec']['name']})")
+		line = f"python3 -I {KIT_REL}/master.py {t} {c['args']}   # {c['help']} (plugin {c['rec']['name']})"
+		if line not in hits:	# usage_text() already lists the commands of loaded plugins
+			hits.append(line)
 	if not hits:
 		print(f"no help entry for '{topic}'. Run `python3 -I {KIT_REL}/master.py --help` or `plugin-api`.")
 		return 1
@@ -565,6 +567,9 @@ for _n, _m in _LAZY_FUNCS.items():
 	globals()[_n] = _lazy_forwarder(_m, _n)
 # ==== end lazy-loaded submodules ====
 
+_HELP_SKIP = ("hook", "agent-hook", "stop-hook", "prompt-hook", "post-hook", "session-hook", "event-hook", "help", "post")
+
+
 def main():
 	"""Dispatch the command line: hooks, plugin commands, then built-in commands; exit with the command's status."""
 	args = sys.argv[1:]
@@ -572,10 +577,19 @@ def main():
 		sys.exit(usage_text())
 	cmd = args[0]
 	if cmd in ("-h", "--help"):
+		print("Session Master Kit " + kit_version())
 		print(usage_text())
 		sys.exit(0)
 	if cmd == "help":
 		sys.exit(help_command(args[1] if len(args) > 1 else None))
+	if len(args) > 1 and args[1] in ("-h", "--help") and cmd not in _HELP_SKIP:	# T319: `COMMAND --help` prints the help, runs nothing
+		import contextlib, io
+		buf = io.StringIO()
+		with contextlib.redirect_stdout(buf):
+			rc = help_command(cmd)
+		if rc == 0:
+			sys.stdout.write(buf.getvalue())
+			sys.exit(0)
 	if cmd == "plugin-api":
 		sys.exit(plugin_api_cheatsheet())
 	if cmd == "install":	# 10.0.0: install PROJECT [--dry-run] [--prune] [--no-self-test] [--rollback]
@@ -634,7 +648,7 @@ def main():
 		# who [--me NAME]: live master's name. No live master -> youngest repo session is elected; if that is the
 		# caller and --me is given, it claims at once. Exit 0 = name printed, 3 = elected but unnamed, 1 = no session.
 		me_name = args[2] if len(args) == 3 and args[1] == "--me" else None
-		lock = live_lock()
+		lock = live_lock(record=False)	# read-only: the election is recorded by `claim` or a protected write
 		if not lock:
 			print("NONE")
 			sys.exit(1)

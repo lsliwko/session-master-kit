@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Print the user's TODO file without AUDIT blocks and with finished items shortened to one line (session-master kit 9.7.0).
+"""Print the user's TODO file without AUDIT blocks and with finished items shortened to one line.
 The file is never edited. An item starts at a line beginning with "- " (or a "### " heading); everything up to the next such line
 belongs to it. AUDIT block = a line starting with "  AUDIT" plus the following lines indented by 2+ spaces. An item is DONE when its
 LAST AUDIT block starts with "AUDIT <date>: done" or "closed" (case-insensitive); done items become titles in one line "done: ...".

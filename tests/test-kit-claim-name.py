@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`claim` rejects an option-like NAME (`claim --help`, `claim -h`) with the usage line instead of taking the master lock under it.
+"""`claim` rejects an option-like NAME (`claim --help`, `claim -h`) with its help text instead of taking the master lock under it.
 Usage: python3 -I test-kit-claim-name.py [KIT_ROOT]"""
 import atexit
 import shutil
@@ -33,7 +33,7 @@ def run(*args):
 
 for bad in ("--help", "-h"):
 	code, out = run("claim", bad)
-	ok(code != 0 and "claim NAME" in out and "MASTER = " + bad not in out, "claim %s prints usage, exit != 0" % bad)
+	ok(code == 0 and "claim NAME" in out and "MASTER = " + bad not in out, "claim %s prints the help of claim" % bad)
 	code, out = run("who")
 	ok(bad not in out, "claim %s took no lock" % bad)
 code, out = run("claim", "kit-test-master")

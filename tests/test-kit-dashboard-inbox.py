@@ -53,6 +53,7 @@ ok("this.opt('context', 'inboxLimit', 50)" in APP and "setOpt('context','inboxLi
    "number of messages shown: saved setting in the panel options and in the dialog, default 50")
 ok('class="btn btn-link btn-sm p-0 align-baseline text-decoration-underline inbox-link"' in PAGE and "openInbox()" in PAGE and "'inbox unread '" in PAGE,
    "'inbox unread N' is an underlined button that opens the inbox dialog")
+ok('"\'Inbox: \' + (o().inbox ?? \'—\') + \' unread\'"' in PAGE, "header button names the inbox")
 ok("modal.kind === 'inbox'" in PAGE and "No unread messages" in PAGE and "'No messages'" in PAGE and "Show more" in PAGE and "'Showing '" in PAGE,
    "inbox dialog: filter, empty states, Showing N of M, Show more")
 ok("p.text" in PAGE and "x-html" not in PAGE[PAGE.index("modal.kind === 'inbox'"):PAGE.index("modal.kind === 'agent'")], "message text is shown as text (x-text), never HTML")

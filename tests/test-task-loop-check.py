@@ -90,7 +90,8 @@ class LoopCheck(unittest.TestCase):
 		                        cwd=kit.parent, env={"SESSION_MASTER_DIR": str(self.root)},
 		                        capture_output=True, text=True, timeout=10)
 		self.assertEqual(result.returncode, 0, result.stderr)
-		self.assertIn("usage: master.py task-loop-check", result.stderr + result.stdout)
+		self.assertIn("task-loop-check [--pause | --resume]", result.stderr + result.stdout)
+		self.assertEqual(result.stdout.count("task-loop-check [--pause"), 1, result.stdout)	# `COMMAND --help` prints the help once and runs nothing
 
 	def test_pending_order_and_stall_boundary(self):
 		"""Check: pending order and stall boundary."""
@@ -441,6 +442,18 @@ class Hardening(unittest.TestCase):
 		self.assertIn("pushes skipped: quota low or unconfirmed", self.run_in(self.cmds["task-loop"], ["status"])[1])
 		(self.root / "general-settings.json").write_text('{"provider_rules":{"gpt":{"task_loop_enabled":false}}}')
 		self.assertIn("pushes skipped: task loop disabled", self.run_in(self.cmds["task-loop"], ["status"])[1])
+
+	def test_loop9_status_starting_until_first_heartbeat(self):
+		"""`task-loop status` says "starting" for 30 s after a spawn without a loop record, and "not running" otherwise."""
+		status = lambda: self.run_in(self.cmds["task-loop"], ["status"])[1]
+		self.assertIn("not running", status())
+		(self.root / "task-loop-spawned.json").write_text(json.dumps({"time": 995}))
+		self.assertIn("starting (started", status())
+		self.run_in(self.cmds["task-loop"], ["stop"])
+		self.assertIn("not running; stopped", status())
+		(self.root / "task-loop-pause.json").unlink()
+		(self.root / "task-loop-spawned.json").write_text(json.dumps({"time": 910}))
+		self.assertIn("not running", status())
 
 	def test_loop10_unchanged_lines_back_off(self):
 		"""LOOP-10: an unchanged push line is reposted at most every repeat_seconds (30 min), not every inbox gap."""

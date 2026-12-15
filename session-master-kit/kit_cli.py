@@ -316,11 +316,20 @@ def cmd_update(args):
 			shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _kit_version_text():
+	"""The kit version (from the VERSION file, through the version function of master.py); loaded only when help is printed."""
+	try:
+		return _KL.load("smk_master_for_version", os.path.join(os.path.dirname(os.path.abspath(__file__)), "master.py")).kit_version()
+	except Exception:
+		return "unknown"
+
+
 def main(argv=None):
 	"""Dispatch the sub-command named by the first argument and return its exit code."""
 	a = list(sys.argv[1:] if argv is None else argv)
 	cmds = {"tasks-add": cmd_tasks_add, "tasks-list": cmd_tasks_list, "dashboard": cmd_dashboard, "update": cmd_update}
 	if not a or a[0] in ("-h", "--help") or a[0] not in cmds:
+		print("Session Master Kit " + _kit_version_text())
 		print(__doc__)
 		return 0 if (not a or a[0] in ("-h", "--help")) else 2
 	if len(a) > 1 and a[1] in ("-h", "--help"):

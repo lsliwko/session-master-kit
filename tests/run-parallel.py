@@ -38,23 +38,23 @@ SOLO = {
 	"test-kit-task-loop-e2e.py": "real detached loop processes with 15 s waits: failed once with six files running next to it",
 }
 
-# Files that run the slowest start first, so that the last worker is not left with one long file (measured wall times).
-SLOW_FIRST = ("test-kit-1050.py", "test-kit-dashboard-autorestart.py", "test-kit-concurrency.py")
+# Files that run the slowest start first, so that the last worker is not left with one long file (longest first; wall times measured on
+# Windows and macOS with four to six workers, files not listed keep the order of test-kit.sh).
+SLOW_FIRST = (
+	"test-kit-install-rollback.py", "test-kit-dashboard-autorestart.py", "test-kit-maintenance-files.py", "test-kit-code-search.py",
+	"test-kit-maintenance.py", "test-kit-doc-search.py", "test-kit-1050.py", "test-kit-task-actions.py", "test-kit-dash-fix-t255.py",
+	"test-kit-copies-refresh.py", "test-kit-state-bugs.py", "test-kit-concurrency.py", "test-kit-plugins-e2e.py", "test-kit-state-fixes.py",
+)
 
-# Files the Windows run (--windows) skips (reason each). The first group has its own step in .github/workflows/tests.yml; the others are
+# Files the Windows run (--windows) skips (reason each). test-kit-windows.py has its own step in .github/workflows/tests.yml; the others are
 # unverified on Windows and use POSIX tools: whoever verifies one on Windows removes it from this list and the workflow runs it from then on.
 NOT_PORTABLE = {
-	"test-dashboard-metrics.py": "run by its own workflow step",
 	"test-kit-1010.py": "starts bash or a shell script",
 	"test-kit-1020.py": "starts bash or a shell script",
-	"test-kit-1040.py": "run by its own workflow step",
-	"test-kit-1050.py": "run by its own workflow step (error annotations)",
-	"test-kit-1081.py": "run by its own workflow step",
 	"test-kit-agent-watch.py": "reads or ends processes with ps / pkill / POSIX signals",
 	"test-kit-agent-work-dir.py": "relies on Unix file modes, `sleep` or fcntl",
 	"test-kit-ci-workflow.py": "starts bash or a shell script",
 	"test-kit-cli.py": "starts bash or a shell script",
-	"test-kit-config-scripts.py": "run by its own workflow step",
 	"test-kit-copies-edge.py": "starts bash or a shell script",
 	"test-kit-copies.py": "starts bash or a shell script",
 	"test-kit-crash-safety.py": "reads or ends processes with ps / pkill / POSIX signals",
@@ -69,8 +69,6 @@ NOT_PORTABLE = {
 	"test-kit-installer-merge.py": "relies on Unix file modes, `sleep` or fcntl",
 	"test-kit-lock-lease.py": "starts bash or a shell script",
 	"test-kit-master-lock-edge.py": "reads or ends processes with ps / pkill / POSIX signals",
-	"test-kit-master-state-units.py": "run by its own workflow step",
-	"test-kit-mcp-protocol.py": "run by its own workflow step",
 	"test-kit-one-source.py": "reads or ends processes with ps / pkill / POSIX signals",
 	"test-kit-ownership.py": "reads or ends processes with ps / pkill / POSIX signals",
 	"test-kit-parallel.py": "sends SIGTERM and starts bash",
@@ -87,6 +85,23 @@ NOT_PORTABLE = {
 	"test-kit-work-sweep.py": "relies on Unix file modes, `sleep` or fcntl",
 	"test-task-loop-check.py": "starts bash or a shell script",
 }
+
+
+def annotations(name, output):
+	"""Return the GitHub Actions annotation lines of the failed test file NAME: one `::error` for the file, one per traceback frame of
+	NAME inside a test_ function, and a `::notice` for every other frame and every exception name (at most 30 lines)."""
+	lines = ["::error file=tests/%s::%s failed" % (name, name)]
+	for line in output.splitlines():
+		m = re.search(r'File ".*[\\/]([\w-]+\.py)", line (\d+), in (\w+)', line)
+		if m and m.group(1) == name and m.group(3).startswith("test_"):
+			lines.append("::error file=tests/%s,line=%s::%s" % (name, m.group(2), m.group(3)))
+		elif m:
+			lines.append("::notice::%s line %s in %s" % m.groups())
+		else:
+			m = re.match(r"(\w+(?:Error|Exception|Timeout|Disconnect))[: ]", line)
+			if m:
+				lines.append("::notice::" + m.group(1))
+	return lines[:30]
 
 
 def default_jobs():
@@ -271,6 +286,8 @@ class Runner:
 			if rc != 0:
 				lines = output.splitlines()
 				print("\n".join("  " + l[:200] for l in [l for l in lines[:-30] if l.startswith("FAIL")] + lines[-30:]), flush=True)
+				if os.environ.get("GITHUB_ACTIONS") == "true":
+					print("\n".join(annotations(name, output)), flush=True)
 
 	def run(self, jobs):
 		"""Run JOBS (parallel ones with a worker pool, then the SOLO ones one at a time); return True when every file passed."""

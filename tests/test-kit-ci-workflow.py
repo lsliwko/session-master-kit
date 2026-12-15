@@ -86,7 +86,7 @@ class Workflow(unittest.TestCase):
 		spec.loader.exec_module(mod)
 		steps = mod.windows_steps(self.text)
 		cmds = [c for _, cs, _ in steps for c in cs]
-		self.assertGreaterEqual(len(cmds), 8)
+		self.assertGreaterEqual(len(cmds), 3)
 		wf_cmds = re.findall(r"(?m)^\s*(?:run: )?(python [^\n|]*?)(?:\s+2>&1.*)?$", self.text.split("  windows:")[1].split("  release:")[0])
 		self.assertEqual(cmds, [c.strip() for c in wf_cmds])
 		bat = mod.build_bat(steps, "X", "L")

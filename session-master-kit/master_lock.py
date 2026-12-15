@@ -154,7 +154,7 @@ def lease_acquire(path, ttl=None, holder="", timeout=None):
 						continue
 		if deadline is not None and time.time() >= deadline:
 			raise TimeoutError("lease %s held by %s" % (path, (_lease_read(path) or {}).get("holder") or "unknown"))
-		time.sleep(_backoff(n))
+		time.sleep(_backoff(n, 0.005, 0.25))
 		n += 1
 
 
@@ -269,6 +269,7 @@ class proc_table_snapshot:
 		"""Read the process table (unless an outer block already did) and increase the nesting depth of this thread."""
 		depth = getattr(_PROC_SNAP, "depth", 0)
 		if depth == 0 or getattr(_PROC_SNAP, "rows", None) is None:
+			_WIN_CACHE[0] = 0.0	# a listing cached before this block may show a process that has ended since
 			_PROC_SNAP.rows = {r["pid"]: r for r in proc_rows()}
 			_PROC_SNAP.ts = time.time()
 		_PROC_SNAP.depth = depth + 1
@@ -697,12 +698,43 @@ def _claim_state():
 		sys.exit(subprocess.call([sys.executable] + (["-I"] if sys.flags.isolated else []) + [os.path.join(KIT_DIR, "master.py")] + sys.argv[1:]))
 
 
-def claim(name):
+def _same_session(lock, ids):
+	"""True when LOCK is a named lock of a process proven dead and IDS (session_ids()) are those of the same host session: equal non-empty
+	session id and provider, and the same thread id (or none on both sides)."""
+	return bool(lock.get("name") and ids.get("session_id") and ids.get("provider")
+	            and all(lock.get(k) == ids.get(k) for k in ("session_id", "provider", "thread_id"))
+	            and owner_state(lock) == "dead")
+
+
+def resume_master(data):
+	"""Give a restarted or resumed master session its role back: the hook payload DATA carries the session id of the lock and the process
+	of the lock is proven dead. Returns the line for the session, or None when nothing changed. Hook input of a sub-agent (it carries the
+	session id of its main session) never claims."""
+	import contextlib
+	import io
+	sid, lock = data.get("session_id"), read_lock() or {}
+	if not isinstance(sid, str) or not sid.strip() or lock.get("session_id") != sid or data.get("agent_id") or P.hook_agent_id(data) \
+	   or P.transcript_agent_id(str(data.get("transcript_path") or "")) or owner_state(lock) != "dead":
+		return None
+	try:
+		with contextlib.redirect_stdout(io.StringIO()):	# the stdout of a hook is its JSON answer
+			claim(lock.get("name"), session_id=sid)
+	except (Exception, SystemExit):	# refused, or stopped after the lock was written: the lock tells
+		pass
+	new = read_lock() or {}
+	if new.get("fence_token") == lock.get("fence_token") or new.get("session_id") != sid or new.get("pid") != session_pid():
+		return None
+	return ("Master role: RECLAIMED. This session was restarted (same session id, its old process %s is gone) and is MASTER `%s` again: pid %s, fence #%s."
+	        % (lock.get("pid"), new.get("name"), new.get("pid"), new.get("fence_token")))
+
+
+def claim(name, session_id=None):
 	"""Make the calling session the master under `name`.
 
 	Under the guard lock: moves a corrupt lock aside, refuses when the previous owner cannot be verified or the fence token
 	is stale, records still-running older masters, writes the lock with a new fence token and prints the start-up hints
 	(older sessions, unread inbox, adopted processes, statistics). Exits with a message when the session process is unknown.
+	With SESSION_ID (resume_master) it claims only a lock of that same host session whose process is dead, and skips the hints.
 	"""
 	me, prov = session_pid_and_provider()
 	if not me or me == os.getpid():
@@ -712,16 +744,20 @@ def claim(name):
 	if main and os.path.isfile(os.path.join(main, "session-master-kit", "master.py")):
 		print("WARNING: %s is a git worktree; the main checkout is %s and has its own master lock and inbox." % (PROJECT, main), file=sys.stderr)
 	os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+	start, ids = proc_start_time(me), session_ids(me)	# facts of this session: looked up before the guard
+	if session_id:
+		ids["session_id"] = session_id
 	with open(GUARD, "a+") as g:
 		lock_ex(g)
 		old = read_lock() or {}
+		if session_id and not _same_session(old, ids):	# checked under the guard: of two processes with one session id the first wins
+			sys.exit("the master lock does not belong to an ended process of this session. Lock unchanged.")
 		if lock_unreadable(old):	# 10.8.1: a corrupt master.json holds no owner facts; an explicit claim moves it aside
 			bak = backup_unreadable_lock()
 			print("master lock was unreadable -> moved to %s; writing a new lock" % (bak or "(already gone)"), file=sys.stderr)
 			old = {}
 		if owner_state(old) == "unknown":
 			sys.exit("master ownership UNKNOWN: cannot verify the prior process. Retry with host process access. Lock unchanged.")
-		start = proc_start_time(me)
 		if not start or start == "0":
 			sys.exit("cannot verify this session's process start time. Lock unchanged.")
 		expected = os.environ.get("SESSION_MASTER_FENCE_TOKEN")
@@ -735,10 +771,14 @@ def claim(name):
 			fence = _next_fence_token(old)
 		except OSError as ex:
 			sys.exit("cannot read or write the fence token (%s). Lock unchanged." % ex)
-		write_lock({"name": name, "pid": me, "lstart": start, "fence_token": fence, "since": time.strftime("%Y-%m-%d %H:%M:%S"), "previous": prev, **session_ids(me)})
+		write_lock({"name": name, "pid": me, "lstart": start, "fence_token": fence, "since": time.strftime("%Y-%m-%d %H:%M:%S"), "previous": prev, **ids})
 	print(f"MASTER = {name} (pid {me}, fence #{fence}" + (f", provider {prov}" if prov else "") + ")")
 	plugin_event("master_claim", name=name, pid=me, fence_token=fence, previous_master=old.get("name") if old.get("pid") != me else None,
 	             older_sessions=[p.get("name") for p in prev], lock_path=LOCK, inbox_path=INBOX)	# 10.1.0
+	if session_id:	# inside a hook: no hints, little time
+		adopt(name)
+		_submod("machine_runs").register(name, me, start, prov)
+		return
 	for p in prev:
 		# a resumed/restarted session keeps its pid but ListAgents may show it under ANOTHER name than the one it claimed with; match it by pid/socket (cross-session messages show from="uds:<socket>"), archive it by session id.
 		title = P.session_title(p.get("pid"), p.get("provider") or P.DEFAULT_PROVIDER) or p.get("title") or ""

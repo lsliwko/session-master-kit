@@ -140,6 +140,40 @@ class Parallel(unittest.TestCase):
 		with open(os.path.join(path, "run.pid")) as f:
 			self.assertEqual(f.read(), "1")
 
+	def suite_names(self):
+		"""The test file names that tests/test-kit.sh calls."""
+		with open(os.path.join(HERE, "test-kit.sh"), encoding="utf-8") as f:
+			return [j[0] for j in RP.parse_suite(f.read())]
+
+	def test_slow_files_start_first(self):
+		"""With one worker the files of SLOW_FIRST start before the others, in the order of the list; every name in the list is a suite file."""
+		self.assertTrue(set(RP.SLOW_FIRST) <= set(self.suite_names()))
+		self.assertEqual(len(RP.SLOW_FIRST), len(set(RP.SLOW_FIRST)))
+		old, RP.SLOW_FIRST = RP.SLOW_FIRST, ("b-fail.py", "a-pass.py")
+		self.addCleanup(setattr, RP, "SLOW_FIRST", old)
+		r = RP.Runner(self.kit, 1, 20, None, self.tmp)
+		r.run([("x-first.py", [], []), ("a-pass.py", [], ["$P"]), ("b-fail.py", [], [])])
+		r.cleanup()
+		self.assertEqual([x[0] for x in r.results][:2], ["b-fail.py", "a-pass.py"])
+
+	def test_windows_run_lists(self):
+		"""Only test-kit-windows.py keeps its own workflow step; every NOT_PORTABLE and procps-files.txt name is a suite file."""
+		names = set(self.suite_names())
+		self.assertTrue(set(RP.NOT_PORTABLE) <= names)
+		self.assertEqual([n for n, why in RP.NOT_PORTABLE.items() if "own workflow step" in why], ["test-kit-windows.py"])
+		with open(os.path.join(HERE, "procps-files.txt"), encoding="utf-8") as f:
+			listed = [l.strip() for l in f if l.strip() and not l.startswith("#")]
+		self.assertTrue(listed and set(listed) <= names)
+		self.assertEqual(len(listed), len(set(listed)))
+
+	def test_annotations(self):
+		"""A failed file gets one ::error line, a ::error per test_ frame of that file and ::notice lines for other frames and exceptions."""
+		out = 'Traceback (most recent call last):\n  File "C:\\w\\tests\\t-one.py", line 12, in test_x\n    helper()\n' \
+		      '  File "/w/tests/other.py", line 3, in helper\nAssertionError: no\n'
+		self.assertEqual(RP.annotations("t-one.py", out), ["::error file=tests/t-one.py::t-one.py failed", "::error file=tests/t-one.py,line=12::test_x",
+		                                                   "::notice::other.py line 3 in helper", "::notice::AssertionError"])
+		self.assertEqual(len(RP.annotations("t-one.py", out * 40)), 30)
+
 	def test_jobs_option_of_the_shell_script(self):
 		"""test-kit.sh refuses a --jobs value that is not a number."""
 		r = subprocess.run(["bash", os.path.join(HERE, "test-kit.sh"), "--jobs", "x"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)

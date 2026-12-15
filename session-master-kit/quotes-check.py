@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Safe rule moving (session-master kit 9.7.0): every "quoted text" (>= 6 chars) and every date (YYYY-MM-DD) of the OLD copies of the
+"""Safe rule moving: every "quoted text" (>= 6 chars) and every date (YYYY-MM-DD) of the OLD copies of the
 files you slimmed must still appear somewhere in the project's docs. Result must be `missing=0`.
 Workflow: copy the files to slim into a folder (the BEFORE folder), cut/move text (move VERBATIM into a reference doc), run this.
 Usage: python3 -I session-master-kit/quotes-check.py --before DIR [--search GLOB ...] [--no-dates]

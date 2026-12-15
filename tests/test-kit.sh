@@ -64,18 +64,27 @@ export TMPDIR="$T/tmp" TEMP="$T/tmp" TMP="$T/tmp"; mkdir -p "$TMPDIR"	# everythi
 export HOME="$T/home" USERPROFILE="$T/home"; mkdir -p "$HOME"	# and so do the default state folders and everything else below the home folder
 unset SESSION_MASTER_STATE_ROOT
 [ -n "$JOBS" ] || JOBS=$(python3 -I "$HERE/run-parallel.py" --default-jobs)
+# TEST_KIT_ONLY_FILE=LIST: run only the Python test files named in LIST (one per line, # comments); the checks of the others print SKIP.
+# The filter lives in the parallel mode, so a single worker becomes two.
+ONLY=""
+if [ -n "${TEST_KIT_ONLY_FILE:-}" ]; then
+	ONLY=$(grep -vE '^(#|[[:space:]]*$)' "$TEST_KIT_ONLY_FILE" | tr -d '\r' | tr '\n' ,) || exit 1
+	ONLY="${ONLY%,}"
+	[ "$JOBS" -gt 1 ] || JOBS=2
+fi
 if [ "$JOBS" -gt 1 ]; then
 	# Parallel mode: tests/run-parallel.py runs every Python test file in its own sandbox (kit copy, state, home, temp folder) from a pristine
 	# snapshot of $P and writes NAME.out / NAME.rc into $T/par. The python3 function below hands a test file's stored output and exit status to
 	# the unchanged `python3 FILE ... | filter; ok ${PIPESTATUS[0]}` lines of this script, so labels and order stay as in a serial run.
 	mkdir -p "$T/par" && cp -R "$P" "$T/pristine" || exit 1
-	python3 -I "$HERE/run-parallel.py" --kit "$T/pristine" --jobs "$JOBS" --out "$T/par" &
+	python3 -I "$HERE/run-parallel.py" --kit "$T/pristine" --jobs "$JOBS" --out "$T/par" ${ONLY:+--only "$ONLY"} &
 	RUNNER=$!
 	python3() {
 		local a s="" b
 		for a in "$@"; do case "$a" in -*) ;; *) s="$a"; break ;; esac; done
 		b="${s##*/}"
 		case "$s" in *.py) [ "${s%/*}" = "$P/tests" ] || [ "${s%/*}" = "$HERE" ] || { command python3 "$@"; return $?; } ;; *) command python3 "$@"; return $? ;; esac
+		[ -z "$ONLY" ] || case ",$ONLY," in *",$b,"*) ;; *) : > "$T/skipped"; return 0 ;; esac
 		while [ ! -f "$T/par/$b.rc" ]; do
 			kill -0 "$RUNNER" 2>/dev/null || { [ -f "$T/par/$b.rc" ] || { command python3 "$@"; return $?; }; break; }	# runner gone: run it here
 			sleep 0.2
@@ -92,7 +101,10 @@ rest() { grep -v "^PASS" "$1" | cut -c1-160 | head -20; return 0; }
 # 10.8.1: grep -q that names the missing pattern and file when it fails (a docs check FAIL then says what is missing)
 has() { grep -q "$@" && return 0; echo "  not found: grep -q $*"; return 1; }
 ok() {
-	if [ "$1" = 0 ]; then
+	if [ -f "$T/skipped" ]; then
+		rm -f "$T/skipped"
+		echo "SKIP $2"
+	elif [ "$1" = 0 ]; then
 		echo "PASS $2"
 	else
 		echo "FAIL $2"
@@ -322,6 +334,8 @@ python3 -I "$P/tests/test-kit-concurrency.py" "$P" 2>&1 | tail -3; ok ${PIPESTAT
 python3 -I "$P/tests/test-kit-master-state-units.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "master state units (test-kit-master-state-units.py)"
 python3 -I "$P/tests/test-kit-claim-reown.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "claim re-owns the agents of a restarted master (test-kit-claim-reown.py)"
 python3 -I "$P/tests/test-kit-claim-name.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "claim rejects an option-like NAME (test-kit-claim-name.py)"
+python3 -I "$P/tests/test-kit-upgrade-hints.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "who writes nothing, install names differing plugins and running processes (test-kit-upgrade-hints.py)"
+python3 -I "$P/tests/test-kit-upgrade-hints2.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "COMMAND --help, install hint lines, SessionStart templates, dashboard port/title, no version in docstrings (test-kit-upgrade-hints2.py)"
 python3 -I "$P/tests/test-kit-clashes.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "clashes between sessions and projects (test-kit-clashes.py)"
 python3 -I "$P/tests/test-kit-auto-size-nogit.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "t-done --auto-size from the hook write log, no git, log trim (test-kit-auto-size-nogit.py)"
 python3 -I "$P/tests/test-kit-nogit-core.py" "$P" 2>&1 | tail -3; ok ${PIPESTATUS[0]} "handover_age folder walk + caps, kit update from a zip, no git (test-kit-nogit-core.py)"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Context-cap hook for SUB-AGENTS (session-master kit 9.1.0, opt-in). PostToolUse hook, no matcher.
+"""Context-cap hook for SUB-AGENTS (opt-in). PostToolUse hook, no matcher.
 
 A sub-agent whose history grows past the cap re-reads all of it from cache on every request, so its cost grows with every step.
 When the LAST request's context (input + cache_read + cache_creation tokens) is above the cap,

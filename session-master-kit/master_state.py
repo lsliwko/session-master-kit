@@ -57,16 +57,16 @@ def proc_alive(e):
 
 def proc_add(owner, pid, what, log=None, status=None, detached=None):
 	"""Register a running process (PID) with its owner, description, log and status file in the registry."""
-	if not alive(pid):
+	row = proc_row(pid)	# one lookup, before the guard
+	if not row:
 		sys.exit(f"pid {pid} is not running")
 	os.makedirs(os.path.dirname(PROCS), exist_ok=True)
 	with open(GUARD, "a+") as g:
 		lock_ex(g)
 		procs = [e for e in read_procs() if e["pid"] != pid or not proc_alive(e)]
-		cmd = (ps(pid) or (0, ""))[1]
-		procs.append({"pid": pid, "lstart": proc_start_time(pid), "owner": owner, "what": what, "cmd": cmd[:200],
+		procs.append({"pid": pid, "lstart": row["start"], "owner": owner, "what": what, "cmd": row["cmd"][:200],
 		              "log": os.path.abspath(log) if log else None, "status": status, "added": time.strftime("%Y-%m-%d %H:%M:%S"),
-		              "detached": is_detached(pid) if detached is None else bool(detached)})
+		              "detached": PC.parent_gone(row) if detached is None else bool(detached)})
 		write_procs(procs)
 	print(f"registered pid {pid} for {owner}: {what}")
 	plugin_event("proc_add", pid=pid, owner=owner, what=what, log=os.path.abspath(log) if log else None, status=status,
@@ -113,12 +113,13 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 	if me is None and not quiet:
 		print("agent-add: the owning session process could not be detected; the agent stays RUNNING until its status file ends with STATUS", file=sys.stderr)
 	os.makedirs(os.path.dirname(PROCS), exist_ok=True)
+	start, inferred = proc_start_time(me), ([], None) if tasks else infer_tasks(name, what)	# before the guard
 	with open(GUARD, "a+") as g:
 		lock_ex(g)
 		old = read_procs()
 		prev = [e for e in old if _same_agent(e, name, status, agent_id)]
 		procs = [e for e in old if not _same_agent(e, name, status, agent_id)]
-		entry = {"kind": "agent", "agent": name, "pid": me, "lstart": proc_start_time(me), "owner": owner, "what": what,
+		entry = {"kind": "agent", "agent": name, "pid": me, "lstart": start, "owner": owner, "what": what,
 		         "status": status, "added": time.strftime("%Y-%m-%d %H:%M:%S")}
 		aid = agent_id or next((p.get("agent_id") for p in prev if p.get("agent_id") and not fresh), None)
 		if aid:
@@ -129,7 +130,7 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 			entry["by"] = by
 		tl = list(tasks or []) or next((list(p["tasks"]) for p in prev if p.get("tasks")), [])
 		if not tl:
-			tl, src = infer_tasks(name, what)
+			tl, src = inferred
 			if tl:
 				entry["tasks_from"] = src
 		if tl:
@@ -154,11 +155,11 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 LEDGER = os.path.join(os.path.dirname(PROCS), "token-ledger.jsonl")	# one line per finished agent
 
 
-VERSION_FALLBACK = "10.0.0"
+VERSION_FALLBACK = "unknown"
 
 
 def kit_version():
-	"""Contents of the VERSION file next to this script (or one folder up = kit checkout root), else the built-in fallback."""
+	"""Contents of the VERSION file next to this script (or one folder up = kit checkout root), else "unknown"."""
 	here = os.path.dirname(os.path.abspath(__file__))
 	for p in (os.path.join(here, "VERSION"), os.path.join(here, "..", "VERSION")):
 		try:
@@ -640,20 +641,21 @@ def adopt(master):
 		lock_ex(g)
 		procs = read_procs()
 		live = []
-		for e in procs:
-			if e.get("kind") == "agent":
-				if agent_state(e) != "DONE" and not e.get("archived"):
-					if e.get("owner") == master and agent_state(e) == "ORPHANED" and session_pid():	# restarted session of the same master: re-own
-						e["pid"], e["lstart"] = session_pid(), proc_start_time(session_pid())
+		with proc_table_snapshot():	# read after the registry: it holds every registered process that still runs
+			for e in procs:
+				if e.get("kind") == "agent":
+					if agent_state(e) != "DONE" and not e.get("archived"):
+						if e.get("owner") == master and agent_state(e) == "ORPHANED" and session_pid():	# restarted session of the same master: re-own
+							e["pid"], e["lstart"] = session_pid(), proc_start_time(session_pid())
+						live.append(e)
+					continue
+				if proc_alive(e):
+					if e["owner"] != master:
+						e.setdefault("adopted_from", []).append(e["owner"])
+						e["owner"] = master
 					live.append(e)
-				continue
-			if proc_alive(e):
-				if e["owner"] != master:
-					e.setdefault("adopted_from", []).append(e["owner"])
-					e["owner"] = master
-				live.append(e)
-			else:
-				e["ended"] = e.get("ended") or time.strftime("%Y-%m-%d %H:%M:%S")
+				else:
+					e["ended"] = e.get("ended") or time.strftime("%Y-%m-%d %H:%M:%S")
 		write_procs(procs)
 	return live
 
@@ -1178,9 +1180,9 @@ def proc_wait(pids):
 				lock_ex(g)
 				cur = read_procs()
 				for e in cur:
-					if e.get("kind") != "agent" and not proc_alive(e) and not e.get("ended"):
+					if e.get("kind") != "agent" and not e.get("ended") and not proc_alive(e):
 						e["ended"] = time.strftime("%Y-%m-%d %H:%M:%S")
-					elif e.get("kind") == "agent" and agent_state(e) == "HANDOFF" and any(o.get("agent") == e.get("agent") for o in ended):
+					elif e.get("kind") == "agent" and any(o.get("agent") == e.get("agent") for o in ended) and agent_state(e) == "HANDOFF":
 						e["handoff_seen"] = _status_mtime(e)
 				write_procs(cur)
 			for e in cur:
@@ -1247,7 +1249,8 @@ def read_file_locks(prune=True):
 	"""10.5.0: advisory file claim leases {rel_path: {owner, pid, since}}. Prunes dead PIDs."""
 	locks = _read_state_json(FILE_LOCKS, dict)	# 10.8.1: corrupt -> backup + warning; failed read -> writes refused
 	if prune and locks:
-		live = {k: v for k, v in locks.items() if not v.get("pid") or alive(v.get("pid"))}
+		gone = {p for p in {v.get("pid") for v in locks.values()} if p and owner_state({"pid": p}) == "dead"}	# one lookup per process
+		live = {k: v for k, v in locks.items() if v.get("pid") not in gone}
 		if len(live) != len(locks):
 			def _prune():
 				"""Drop the dead entries from the file-lock registry (runs under the lease)."""
@@ -1266,16 +1269,21 @@ def write_file_locks(locks):
 	_write_state_json(FILE_LOCKS, locks)	# 10.8.1: fsync + replace_retry; refused after a failed read
 
 
-def _lock_files_locked(owner, paths, session_id=None):
-	"""Record advisory file claims for `owner` on `paths`; the caller holds the file-lock lease.
-
-	Exits when the session process is unknown or another live holder already claims one of the paths.
-	"""
-	me = session_pid()
+def lock_files(owner, paths, session_id=None):
+	"""Claim the file locks for PATHS on behalf of OWNER; exits when the session process is unknown."""
+	me = session_pid()	# the lookups of this process need no lease
 	if not me:	# 10.8.1: a claim held by the short-lived calling shell is pruned at the next read and would protect nothing
 		sys.exit("lock-files: cannot find this session's agent process (no supported agent ancestor); set SESSION_MASTER_PID to the "
 		         "long-lived session process and retry")
 	sid = session_id or P.env_session_ids(me, provider=session_provider()).get("session_id") or ""
+	return _with_file_locks_lease(_lock_files_locked, owner, paths, me, sid)
+
+
+def _lock_files_locked(owner, paths, me, sid):
+	"""Record advisory file claims for OWNER on PATHS (session process ME, session id SID or ""); the caller holds the file-lock lease.
+
+	Exits when another live holder already claims one of the paths.
+	"""
 	locks = read_file_locks(prune=True)
 	conflicts = []
 	for raw_p in paths:
@@ -1331,11 +1339,6 @@ def _with_file_locks_lease(fn, *a, **k):
 			_FILE_LOCKS_HELD[0] -= 1
 
 
-def lock_files(owner, paths, session_id=None):
-	"""Claim the file locks for PATHS on behalf of OWNER."""
-	return _with_file_locks_lease(_lock_files_locked, owner, paths, session_id)
-
-
 def unlock_files(owner, paths=None, quiet=False):
 	"""Release the file locks of OWNER (all, or the given PATHS)."""
 	return _with_file_locks_lease(_unlock_files_locked, owner, paths, quiet)
@@ -1383,9 +1386,9 @@ def post(sender, text, to=None):
 def _inbox_own(e, lock, me=-1):
 	"""T80: a post written by the current master itself (its own name, from the master's own process) is never 'unread' for it.
 	Other senders (dashboard, task-loop, agents) stay visible even when they share the session pid. ME = session_pid() when the caller has it already (-1 = look it up)."""
-	if not lock or owner_state(lock) != "alive" or not lock.get("name"):
+	if not lock or not lock.get("name") or e.get("from") != lock["name"] or e.get("pid") != lock.get("pid"):
 		return False
-	return e.get("from") == lock.get("name") and e.get("pid") == lock.get("pid") and lock.get("pid") == (session_pid() if me == -1 else me)
+	return lock.get("pid") == (session_pid() if me == -1 else me) and owner_state(lock) == "alive"	# process lookups last
 
 
 def inbox_collapse(unread, full=False, lock=None):
@@ -1431,9 +1434,10 @@ def inbox(recipient=None, full=False):
 def ack(n):
 	"""Advance the inbox read cursor to post number `n` (never backwards, never past the last post); master only."""
 	os.makedirs(os.path.dirname(GUARD), exist_ok=True)
+	me = session_pid()
 	with open(GUARD, "a+") as g:
 		lock_ex(g)
-		owner = master_blocks(session_pid(), locked=True)
+		owner = master_blocks(me, locked=True)
 		if owner:
 			sys.exit(f"BLOCKED (master lock): inbox ack is master-only. Master is {owner}.")
 		posts, cur = read_inbox()
@@ -1450,9 +1454,9 @@ def status():
 		return
 	state = owner_state(lock)
 	label = {"alive": "ALIVE", "dead": "DEAD (lock void)", "unknown": "UNKNOWN (verify host access)"}[state]
-	print(f"master: {lock.get('name')} pid {lock.get('pid')} since {lock.get('since')} {label} fence #{lock.get('fence_token', 0)}")
+	print(f"master: {lock_label(lock)} pid {lock.get('pid')} since {lock.get('since')} {label} fence #{lock.get('fence_token', 0)}")
 	for p in lock.get("previous", []):
-		print(f"older: {p['name']} pid {p['pid']} {owner_state(p)}")
+		print(f"older: {lock_label(p)} pid {p['pid']} {owner_state(p)}")
 	me = session_pid()
 	verified = state == "alive" and me == lock.get("pid") and not _owner_mismatch(lock, me)
 	print(f"this session pid {me}: {'MASTER' if verified else 'not master'}")
@@ -1508,8 +1512,10 @@ def repo_sessions():
 	return sorted(found)
 
 
-def live_lock(locked=False):
-	"""The live master lock; with no live master, ELECT the youngest repo session and record it."""
+def live_lock(locked=False, record=True):
+	"""The live master lock; with no live master, ELECT the youngest repo session and record it.
+
+	RECORD=False only names the session that would be elected (nothing is written: no lock, no fence counter)."""
 	lock = read_lock()
 	if lock and owner_state(lock) != "dead":
 		return lock
@@ -1525,6 +1531,8 @@ def live_lock(locked=False):
 		start = proc_start_time(pid)
 		if not start or start == "0":
 			return {"name": "unverified election candidate", "pid": None}
+		if not record:
+			return {"name": None, "pid": pid, "lstart": start, "elected": True, "previous": [], "dead": []}
 		dead = [{"name": lk.get("name"), "pid": lk.get("pid"), "since": lk.get("since")}] if lk and lk.get("pid") else []
 		try:
 			fence = _next_fence_token(lk)
@@ -1535,7 +1543,7 @@ def live_lock(locked=False):
 		      "dead": dead}
 		write_lock(lk)
 		return lk
-	if locked:
+	if locked or not record:
 		return _elect()
 	os.makedirs(os.path.dirname(LOCK), exist_ok=True)
 	with open(GUARD, "a+") as g:
@@ -1550,7 +1558,11 @@ def lock_label(lock):
 
 def master_blocks(me, session_id=None, fence_token=None, locked=False):
 	"""Return the master's label if a live master other than `me` exists, or if session_id/fence_token is stale."""
-	lock = live_lock(locked=locked)
+	lock = read_lock()
+	state = owner_state(lock)
+	if state in ("none", "dead"):
+		lock = live_lock(locked=locked)
+		state = owner_state(lock)
 	if not lock:
 		token = fence_token if fence_token is not None else os.environ.get("SESSION_MASTER_FENCE_TOKEN")
 		if token is not None and str(token).strip():
@@ -1559,7 +1571,7 @@ def master_blocks(me, session_id=None, fence_token=None, locked=False):
 	if lock_unreadable(lock):	# 10.8.1: name the fix instead of a dead end
 		return ("UNKNOWN (master lock %s is unreadable; the master session runs `master.py claim NAME` to move it aside and "
 		        "write a new lock)" % LOCK)
-	if owner_state(lock) != "alive":
+	if state != "alive":
 		return "UNKNOWN (cannot verify master process, retry with host process access)"
 	return _owner_mismatch(lock, me, session_id, fence_token)
 

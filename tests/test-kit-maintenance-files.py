@@ -51,6 +51,7 @@ sys.path.insert(0, KIT)
 import master as m	# noqa: E402
 
 F = m._submod("maintenance_files")
+F.SETTLE_S = 0.05	# the log cut waits this long for a quiet file; the two tests with a live writer below use the real 0.5 s
 PC = m.PC
 WIN = PC.is_windows()
 ROOT_USER = not WIN and os.geteuid() == 0
@@ -373,6 +374,7 @@ while time.time() < end:
 		n += 1
 	time.sleep(float(sys.argv[4]))
 """
+F.SETTLE_S = 0.5
 w = child(WRITER, LOG, "7", "200", "1.1")
 deadline = time.time() + 30
 rounds = 0
@@ -397,6 +399,7 @@ w.wait()
 nums = [int(n) for n in re.findall(rb"line (\d{6})\n", open(LOG, "rb").read())]
 ok(not acts and any("in use" in x for x in warns) and nums == list(range(len(nums))) and not glob.glob(LOG + ".*"), "a log that is written all the time stays whole, with a warning", (acts, warns))
 F.BUSY_S = 5.0
+F.SETTLE_S = 0.05
 if not WIN:
 	put(LOG, "first\n" * 500)
 	os.chmod(LOG, 0o600)

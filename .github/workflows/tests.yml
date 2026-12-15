@@ -45,33 +45,7 @@ jobs:
         run: python -m compileall -q session-master-kit tests
       - name: Windows locks, process table and keep-awake
         run: python tests/test-kit-windows.py . --real
-      - name: Windows multi-provider tests
-        run: python tests/test-kit-1040.py .
-      - name: Windows 10.8.1 regression tests
-        run: python tests/test-kit-1081.py . -v
-      - name: Windows config and root scripts
-        run: python -I tests/test-kit-config-scripts.py . -v
-      - name: Windows master-state units and MCP transport
-        run: |
-          python -I tests/test-kit-master-state-units.py .
-          python -I tests/test-kit-mcp-protocol.py .
-      - name: Windows dashboard metrics
-        run: python -I tests/test-dashboard-metrics.py -v
-      - name: Windows dashboard and feature tests
-        run: |
-          python -u tests/test-kit-1050.py . -v 2>&1 | ForEach-Object {
-            Write-Output $_
-            if ($_ -match 'File ".*[\\/]([\w-]+[.]py)", line (\d+), in (\w+)') {
-              Write-Output "::notice::$($Matches[1]) line $($Matches[2]) in $($Matches[3])"
-            } elseif ($_ -match '^(\w+(?:Error|Exception|Timeout|Disconnect))[: ]') {
-              Write-Output "::notice::$($Matches[1])"
-            }
-            if ($_ -match 'test-kit-1050[.]py", line (\d+), in (test_\w+)') {
-              Write-Output "::error file=tests/test-kit-1050.py,line=$($Matches[1])::$($Matches[2])"
-            }
-          }
-          exit $LASTEXITCODE
-      - name: Windows portable test files (parallel sandboxes; tests/run-parallel.py NOT_PORTABLE lists the files that need POSIX tools)
+      - name: Windows portable test files (parallel sandboxes, failures annotated; tests/run-parallel.py NOT_PORTABLE lists the files that need POSIX tools)
         run: python tests/run-parallel.py --windows --kit .
 
   release:

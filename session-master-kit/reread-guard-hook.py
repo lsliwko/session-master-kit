@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Duplicate-read guard hook (session-master kit 10.5.0, opt-in). PostToolUse hook on Read / read_file.
+"""Duplicate-read guard hook (opt-in). PostToolUse hook on Read / read_file.
 
 Tracks (file_path, mtime) reads per session in <state_dir>/reread-guard.json. When the same unchanged file is read
 >= threshold times (default 3), emits a 1-line nudge suggesting `code-search.py` or `doc-search.py` instead of re-reading

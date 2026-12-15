@@ -322,7 +322,7 @@ class PluginAPI:
 		@contextlib.contextmanager
 		def cm():
 			"""Context manager for api.lock: an exclusive named lock with timeout."""
-			f, got = None, False
+			f, got, n = None, False, 0
 			try:
 				f = open(api.state_path(os.path.basename(str(name)) + ".lock"), "a+")
 				end = time.time() + max(0.0, float(timeout))
@@ -333,7 +333,8 @@ class PluginAPI:
 					if time.time() >= end:
 						api.log("lock", name, "timeout after", timeout)
 						break
-					time.sleep(0.05)
+					time.sleep(PC.backoff(n, 0.005, 0.1))
+					n += 1
 			except Exception as ex:
 				api.log("lock", name, "FAILED:", _oneline(ex))
 			try:
@@ -881,8 +882,10 @@ def prompt_hook():
 	if P.repeat_invocation(proto, raw):	# a repeated per-turn call within one turn
 		P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", None)
 		return 0
+	extra = [resume_master(data)]	# before anything that elects a new master
 	reasons = guard_reasons(data)
-	extra = [_submod("precompact_guard").critical_text(reasons, "prompt")] if reasons else None
+	if reasons:
+		extra.append(_submod("precompact_guard").critical_text(reasons, "prompt"))
 	_context_hook("prompt", data.get("hook_event_name") or "UserPromptSubmit", data.get("prompt") if isinstance(data.get("prompt"), str) else "", data, protocol=proto, extra=extra)
 	return 0
 
@@ -890,15 +893,16 @@ def prompt_hook():
 def session_hook():
 	"""10.1.0 / 10.4.0: SessionStart hook. Fires session_start plugin event + on_session_start callbacks.
 
-	With source `compact` it first adds the master state back (compaction_reinject_text) for the master session.
+	A restarted master session gets its role back first (resume_master). With source `compact` the master state is added back
+	(compaction_reinject_text) for the master session.
 	"""
 	raw = _read_hook_json()
 	if raw is None:
 		return 0
 	proto, data = P.normalize_hook_payload(raw)
 	source = data.get("source") if isinstance(data.get("source"), str) else ""
+	extra = [resume_master(data)]	# before anything that elects a new master
 	plugin_hook_event("session_start", data)
-	extra = []
 	if source == "compact" and not data.get("agent_id"):
 		try:
 			extra.append(compaction_reinject_text(data))

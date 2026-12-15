@@ -1466,7 +1466,11 @@ def register(api):
 		return rec if rec and rec.get("fence_token") == fence and _loop_state(rec) in ("alive", "unknown") else None
 
 	def _spawn_loop():
-		"""Start the loop as a detached process."""
+		"""Start the loop as a detached process; the time is noted, so that `task-loop status` can say "starting" until the first heartbeat."""
+		try:
+			_write_json(api.state_path("task-loop-spawned.json"), {"time": time.time()})
+		except OSError:
+			pass
 		kwargs = _main().detach_kwargs() if hasattr(_main(), "detach_kwargs") else {}
 		subprocess.Popen([sys.executable, "-I", master_py, "task-loop", "run"], cwd=project_dir, stdin=subprocess.DEVNULL,
 		                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
@@ -1778,7 +1782,9 @@ def register(api):
 			if beat is not None:
 				text += " (heartbeat %ds ago)" % max(0, int(time.time() - beat))
 		else:
-			text = "not running"
+			spawned = _read_json(api.state_path("task-loop-spawned.json"))
+			when = _num(spawned.get("time")) if isinstance(spawned, dict) else None
+			text = "starting (started %ds ago, no heartbeat yet)" % max(0, int(time.time() - when)) if when is not None and 0 <= time.time() - when < 30 and not _loop_stopped(pause) else "not running"
 		paused = _pause_state(pause, owner)
 		if _loop_stopped(pause):
 			text += "; stopped (master.py task-loop start resumes it)"
@@ -2341,7 +2347,7 @@ def register(api):
 		args="[--all] [--json] [--next] [--history N]",
 		min_args=0,
 	)
-	api.command("task-loop-check", cmd_loop_check, args="[--pause | --resume]", help="check pending tasks and 5-minute progress stalls once using local quota")
+	api.command("task-loop-check", cmd_loop_check, args="[--pause | --resume]", help="check pending tasks and progress stalls (task_loop.stall_seconds) once using local quota")
 	api.command("task-loop", cmd_task_loop, args="start | stop | status", help="background loop that pushes the master (inbox) about pending and stalled tasks; stop = off until start (also across re-claims)")
 	api.on_prompt(on_prompt_loop)
 	api.on_stop(on_stop_loop)

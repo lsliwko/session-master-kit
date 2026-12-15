@@ -358,6 +358,7 @@ try:
 	panel_ids = [p["id"] for p in m["panels"] if p["id"] != "usage"]
 	ok(st == 200 and sorted(res["data"]["panels"]) == sorted(panel_ids), "GET /panels returns every panel by default")
 	ok(all("version" in v and "data" in v for v in res["data"]["panels"].values()), "each panel has version and data")
+	ok(res["data"]["server_id"] == SID, "GET /panels names the server process (the page reloads when it changes)")
 	known = ",".join("%s=%s" % (k, v["version"]) for k, v in res["data"]["panels"].items())
 	st, res2, _h = call("GET", "/api/v2/panels?ids=" + ",".join(panel_ids) + "&known=" + urllib.parse.quote(known, safe=""))
 	ok(st == 200 and all(v.get("unchanged") for v in res2["data"]["panels"].values()), "known versions -> unchanged panels without data")

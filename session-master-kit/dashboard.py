@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency local usage & orchestration dashboard for session-master-kit (10.5.0).
+"""Zero-dependency local usage & orchestration dashboard for session-master-kit.
 
 Usage:
   python3 -I session-master-kit/dashboard.py [--port N]             # run live HTTP dashboard (auto-refresh 5s)
@@ -2503,6 +2503,17 @@ def _start_port():
 		return DEFAULT_PORT
 
 
+def _port_holder(port):
+	"""Text " (held by the dashboard of project NAME)" when the answer on 127.0.0.1:PORT tells the project of a dashboard, else "". Waits at most 1 second."""
+	import urllib.request
+	try:
+		with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v2/meta", timeout=1) as r:
+			name = json.loads(r.read().decode("utf-8"))["data"]["project"]
+		return f" (held by the dashboard of project {name})" if isinstance(name, str) and name else ""
+	except (OSError, ValueError, KeyError, TypeError):
+		return ""
+
+
 def _bind_server(handler, port):
 	"""Return a bound server. PORT None: the first free port from the start port (at most 100 tried, each bound directly). A given PORT is
 	retried for $SESSION_MASTER_DASHBOARD_BIND_WAIT seconds (default 3, the old process of a restart may still hold it), then the
@@ -2526,7 +2537,7 @@ def _bind_server(handler, port):
 			return _DashboardServer(("127.0.0.1", port), handler)
 		except OSError as ex:
 			if time.time() >= deadline:
-				print(f"dashboard: port {port} is already in use or cannot be bound ({ex}); give another --port or none to take the next free one", file=sys.stderr)
+				print(f"dashboard: port {port} is already in use or cannot be bound ({ex}){_port_holder(port)}; give another --port or none to take the next free one", file=sys.stderr)
 				sys.exit(1)
 			time.sleep(0.2)
 
@@ -2672,6 +2683,7 @@ def main(argv=None):
 	"""Command line entry point: `--json`, `--self-test` or serve on `--port` (default: the first free port from 8765; a running dashboard of this kit is only announced)."""
 	a = list(sys.argv[1:] if argv is None else argv)
 	if "--help" in a or "-h" in a:
+		print("Session Master Kit " + M.kit_version())
 		print(__doc__.strip())
 		return 0
 	if "--self-test" in a:

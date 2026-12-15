@@ -208,7 +208,7 @@ def _provider_handover_skill(provider, label, notes=False):
 		"1. Read `docs/hard-rules.md` completely, then read `docs/handover.md` and `docs/open-tasks.md`.",
 		"2. Identify this session using the host application's session name and provider. Claim master with `python3 -I session-master-kit/master.py claim <session-name>`.",
 		"3. Review the claim output for older live sessions and unread inbox posts. Do not assume a provider's session is stopped just because its UI looks idle; communicate through `master.py post` and verify process status where possible.",
-		"4. Reconcile shared state: run `inbox`, `status-all`, `t-list`, and `q-list`. Acknowledge inbox posts only after reading them. Check `lock-files` before editing shared files. Write every command out as `python3 -I session-master-kit/master.py CMD`: a shell variable that holds the whole command (`$M inbox`) fails in zsh; for several commands define a function, `m() { python3 -I session-master-kit/master.py \"$@\"; }`, in the same shell call.",
+		"4. Reconcile shared state: run `inbox`, `status-all`, `t-list`, and `q-list`. Acknowledge inbox posts only after reading them. Check `file-locks` before editing shared files. Write every command out as `python3 -I session-master-kit/master.py CMD`: a shell variable that holds the whole command (`$M inbox`) fails in zsh; for several commands define a function, `m() { python3 -I session-master-kit/master.py \"$@\"; }`, in the same shell call.",
 		step5,
 		"6. Start the highest-priority runnable task, including linked improvements, without waiting for a prompt. If input or approval is pending, continue independent work. Respect stop requests and safety rules. Otherwise keep going until no authorized work can advance. Start long tests and benchmarks with `python3 -I session-master-kit/master.py heavy run -- COMMAND` (benchmarks with `--quiet`): it waits while a session of another project on this machine does one. Log takeover findings and decisions and rewrite `docs/handover.md` after major changes.",
 		"7. When handing off, post a concise status with completed work, checks, blockers, and the next action. The receiving session must claim master and reconcile its inbox before proceeding.", "",
@@ -260,7 +260,9 @@ def install_manual(target, dry=False):
 
 
 def missing_hooks(target):
-	"""Print the hook entries of the kit's templates that the hook settings of the project TARGET do not have; hosts without a settings file are left out."""
+	"""Print the hook entries of the kit's templates that the hook settings of the project TARGET do not have; hosts without a settings file are left out.
+	Returns True when settings were checked and nothing is missing."""
+	checked = missing = False
 	for host, provider in _HOOK_HOSTS.items():
 		prov = _PM.provider(provider)
 		path = os.path.join(target, prov.hook_file(host))
@@ -273,12 +275,123 @@ def missing_hooks(target):
 			lines = [line for line in _hook_lines(_merge_hooks(settings, template)) if line[:2] not in {b[:2] for b in before}]
 		except (ValueError, AttributeError, TypeError):
 			continue	# settings that are no plain JSON, or of another form
+		checked = True
 		if lines:
+			missing = True
 			print("hooks of the kit that %s does not have (optional):" % prov.hook_file(host))
 			for event, _key, command in lines:
 				print("  %s: %s" % (event, command))
 			print("  add them all (shows the changes and asks first): python3 -I %s setup %s --provider %s" % (
 				PC.quote_arg(os.path.join(M.KIT_DIR, "installer.py")), PC.quote_arg(target), host))
+	return checked and not missing
+
+
+def _plugin_diffs(target):
+	"""Names of the plugins in TARGET's kit folder whose file differs from the same-named file in this checkout's examples/plugins/ (nothing when this kit is no checkout)."""
+	src = os.path.join(os.path.dirname(M.KIT_DIR), "examples", "plugins")
+	dst = os.path.join(target, M.KIT_FOLDER, "plugins")
+	try:
+		names = sorted(n for n in os.listdir(dst) if n.endswith(".py") and os.path.isfile(os.path.join(src, n)))
+	except OSError:
+		return []
+	return [n for n in names if not _same_file(os.path.join(src, n), os.path.join(dst, n))]
+
+
+def _examples_record(target):
+	"""Path of the file in the state folder of TARGET that holds the SHA-256 of each shipped example plugin at the last install."""
+	return os.path.join(M.P.state_dir(target, M.P.load_config(target, os.path.join(target, M.KIT_FOLDER))), "plugin-examples.json")
+
+
+def _read_examples_record(target):
+	"""{plugin file name: SHA-256 of the example shipped at the last install}, empty when none was recorded."""
+	try:
+		with open(_examples_record(target), encoding="utf-8") as f:
+			d = json.load(f)
+		return d if isinstance(d, dict) else {}
+	except (OSError, ValueError):
+		return {}
+
+
+def _write_examples_record(target):
+	"""Record the SHA-256 of every example plugin of this kit checkout, so that the next install can tell an unchanged plugin from an edited one."""
+	src = os.path.join(os.path.dirname(M.KIT_DIR), "examples", "plugins")
+	try:
+		rec = {n: _sha256(os.path.join(src, n)) for n in sorted(os.listdir(src)) if n.endswith(".py")}
+		_atomic_write(_examples_record(target), json.dumps(rec, indent=1))
+	except OSError:
+		pass	# no checkout examples, or a state folder that cannot be written: the next install says "unknown"
+
+
+def plugin_differences(target, dry=False):
+	"""Print the installed plugins of TARGET that differ from the examples of this kit checkout, with the compare command and whether the
+	plugin equals the example of the previous install (known from the record of the last install). Plugins are never changed."""
+	names = _plugin_diffs(target)
+	record = _read_examples_record(target)
+	if not dry:
+		_write_examples_record(target)
+	if not names:
+		return
+	print("plugins of %s/plugins/ that differ from examples/plugins/ of this kit (an older example or a local change; they are not touched):" % M.KIT_FOLDER)
+	for n in names:
+		try:
+			installed = _sha256(os.path.join(target, M.KIT_FOLDER, "plugins", n))
+		except OSError:
+			installed = None
+		state = "unknown (no record of the previous example)" if n not in record else (
+			"equals the example of the previous install (can be copied without loss)" if record[n] == installed else "has local edits")
+		print("  %s [%s]: python3 -I %s --diff %s %s" % (n, state, PC.quote_arg(os.path.join(M.KIT_DIR, "installer.py")),
+		      PC.quote_arg(os.path.join(target, M.KIT_FOLDER, "plugins", n)), PC.quote_arg(os.path.join(os.path.dirname(M.KIT_DIR), "examples", "plugins", n))))
+
+
+_SELF_RESTART_FROM = (11, 1, 0)	# first kit version whose dashboard and task loop restart themselves after the kit files changed
+
+
+def _version_tuple(text):
+	"""(major, minor, patch) of a version text like 11.1.0, or None."""
+	m = re.match(r"(\d+)\.(\d+)\.(\d+)", text or "")
+	return tuple(int(x) for x in m.groups()) if m else None
+
+
+def _target_states(target, dest):
+	"""State folders of the project TARGET to look in: its configured or default folder (never the calling session's SESSION_MASTER_DIR) and DEST/.state. Writes nothing."""
+	cfg = M.P.load_config(target, dest)
+	if M.P.env_state_dir():	# that folder belongs to the calling session
+		main = os.path.normpath(os.path.join(target, os.path.expanduser(str(cfg["state_dir"])))) if cfg.get("state_dir") else None
+	else:
+		main = M.P.state_dir(target, cfg)
+	return [d for i, d in enumerate([main, os.path.join(dest, ".state")]) if d and d not in ([main, os.path.join(dest, ".state")][:i])]
+
+
+def running_processes(target):
+	"""Print what the running dashboard and task loop of TARGET do with the new code (they are never stopped or started)."""
+	dest = os.path.join(target, M.KIT_FOLDER)
+	states = _target_states(target, dest)
+	master = PC.quote_arg(os.path.join(dest, "master.py"))
+	cli = PC.quote_arg(os.path.join(dest, "kit_cli.py"))
+	try:
+		kc = _KL.load("smk_kit_cli", os.path.join(M.KIT_DIR, "kit_cli.py"))
+		found = next((f for f in (kc._running_dashboard(st, target) for st in states) if f), None)
+		if found:
+			port, pid = found
+			try:
+				import urllib.request
+				with urllib.request.urlopen("http://127.0.0.1:%d/api/v2/meta" % port, timeout=3) as r:
+					ver = _version_tuple(json.loads(r.read().decode("utf-8"))["data"].get("kit_version"))
+			except Exception:
+				ver = None
+			if ver and ver >= _SELF_RESTART_FROM:
+				print("dashboard (pid %d, port %d): restarts itself with the new code a few seconds after the install (not with SESSION_MASTER_DASHBOARD_AUTO_RESTART=0; then: python3 -I %s dashboard --dir %s --stop, then the same without --stop)"
+				      % (pid, port, cli, PC.quote_arg(target)))
+			else:
+				print("dashboard (pid %d, port %d): keeps the old code until it is restarted: python3 -I %s dashboard --dir %s --stop, then python3 -I %s dashboard --dir %s"
+				      % (pid, port, cli, PC.quote_arg(target), cli, PC.quote_arg(target)))
+	except Exception:
+		pass	# no dashboard record readable: nothing to say
+	rec = next((r for r in (M._read_state_json(os.path.join(st, "plugins", "task_progress", "task-loop.pid.json"), dict) for st in states) if r), {})
+	pid = rec.get("pid")
+	if isinstance(pid, int) and not isinstance(pid, bool) and PC.pid_alive(pid) and "task-loop" in (PC.command_line_of(pid) or ""):
+		print("task loop (pid %d): a loop of kit version %d.%d.%d or newer restarts itself with the new code, an older one keeps the old code until it is restarted by the master session: python3 -I %s task-loop stop, then python3 -I %s task-loop start"
+		      % ((pid,) + _SELF_RESTART_FROM + (master, master)))
 
 
 def _hook_lines(settings):
@@ -434,8 +547,34 @@ def _copy_kit(dest, dry=False, prune=False):
 				os.makedirs(os.path.dirname(os.path.join(keep, rel)), exist_ok=True)
 				PC.replace_atomic(os.path.join(dest, rel), os.path.join(keep, rel))
 		if "providers.py" in stale and not (prune and not dry):
+			users = _providers_py_users(os.path.dirname(dest))
 			print("WARNING: %s/providers.py is the registry of an older kit; the registry is now the providers/ package. A script that "
-			      "loads providers.py by path keeps the old registry: move it away (master.py install PROJECT --prune) once nothing uses it." % M.KIT_FOLDER)
+			      "loads providers.py by path keeps the old registry: move it away (master.py install PROJECT --prune) once nothing uses it.%s"
+			      % (M.KIT_FOLDER, " Files that name providers.py: " + ", ".join(users) if users else ""))
+
+
+def _providers_py_users(target, limit=10, max_size=200000, max_files=2000):
+	"""Relative paths (at most LIMIT) of the *.py and *.sh files in the kit's plugins/ folder and in tools/ and scripts/ of TARGET that name providers.py.
+	Hidden folders, `node_modules` and files above MAX_SIZE bytes are skipped; at most MAX_FILES files are read."""
+	found, seen = [], 0
+	for top in (os.path.join(M.KIT_FOLDER, "plugins"), "tools", "scripts"):
+		for root, dirs, files in os.walk(os.path.join(target, top)):
+			dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in ("node_modules", "__pycache__"))
+			for f in sorted(files):
+				path = os.path.join(root, f)
+				if not f.endswith((".py", ".sh")):
+					continue
+				seen += 1
+				try:
+					if seen > max_files or os.path.getsize(path) > max_size:
+						continue
+					if "providers.py" in _read_text(path):
+						found.append(os.path.relpath(path, target).replace(os.sep, "/"))
+				except OSError:
+					continue
+				if len(found) >= limit:
+					return found
+	return found
 
 
 def _install_checked(target, dest, prune, self_test, marker):
@@ -598,16 +737,19 @@ def install_kit(target, dry=False, prune=False, self_test=True, rollback=False, 
 		print("OLDER INSTALL found: %s/ -> python3 -I %s/master.py migrate   (plugins, briefs, config move; forwarders at the old paths)"
 		      % (old[0], M.KIT_FOLDER))
 	install_manual(target, dry)
+	plugin_differences(target, dry)
+	running_processes(target)
 	install_provider_handover_skills(target, dry=dry)
-	if report_hooks:
-		missing_hooks(target)
+	complete = missing_hooks(target) if report_hooks else False
 	try:
 		provider = M.session_provider()
 	except Exception:
 		provider = None
 	prov = _PM.provider(provider)
 	example = prov.HOOK_EXAMPLE if prov else ""
-	if example:
+	if complete:
+		print("hooks: complete, nothing to merge")
+	elif example:
 		print("hooks: " + example % {"kit": M.KIT_FOLDER, "target": target})
 	else:
 		hints = "; ".join(p.HOOK_HINT for p in _PM.providers() if p.HOOK_HINT)
@@ -1022,6 +1164,14 @@ def cli():
 			print("usage: installer.py --drift TARGET  (project folder or kit folder of an installed copy)", file=sys.stderr)
 			return 2
 		return _drift(args[1], kit)
+	if args[0] == "--diff":	# installer.py --diff FILE FILE: unified diff of two plugin files
+		if len(args) != 3:
+			print("usage: installer.py --diff INSTALLED_FILE KIT_FILE", file=sys.stderr)
+			return 2
+		import difflib
+		lines = [open(a, encoding="utf-8").read().splitlines(True) for a in args[1:]]
+		sys.stdout.writelines(difflib.unified_diff(lines[0], lines[1], args[1], args[2]))
+		return 0 if lines[0] == lines[1] else 1
 	if args[0] == "--version":
 		print((kit / "VERSION").read_text(encoding="utf-8").strip())
 		return 0

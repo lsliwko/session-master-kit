@@ -57,7 +57,7 @@
   <button type="button" class="btn btn-sm" @click="goToTasks('active')" title="Tasks in progress"><i class="needs-dot" :class="o().running && 'bg-blue'"></i><span x-text="countText(o().running, 'task running', 'tasks running')"></span></button>
   <button type="button" class="btn btn-sm" @click="goTo('context')" title="Running sub-agents of the master session"><i class="needs-dot" :class="o().agents && 'bg-blue'"></i><span x-text="countText(o().agents, 'agent running', 'agents running')"></span></button>
   <button type="button" class="btn btn-sm" @click="goTo('providers')" title="Lowest remaining quota of the enabled providers"><i class="needs-dot" :class="o().quota && 'bg-' + o().quota.quota_view.color"></i><span x-text="o().quota ? o().quota.label + ' ' + Math.round(o().quota.quota_view.left_pct) + '% left' : 'No quota data'"></span></button>
-  <button type="button" class="btn btn-sm" @click="openInbox()" title="Messages the master session has not read yet; opens the inbox"><i class="needs-dot" :class="o().inbox && 'bg-azure'"></i><span x-text="countText(o().inbox, 'unread message', 'unread messages')"></span></button>
+  <button type="button" class="btn btn-sm" @click="openInbox()" title="Opens the inbox: all messages to the master session, read and unread"><i class="needs-dot" :class="o().inbox && 'bg-azure'"></i><span x-text="'Inbox: ' + (o().inbox ?? '—') + ' unread'"></span></button>
 </nav>
 
 <div class="page-body"><div class="container-fluid">

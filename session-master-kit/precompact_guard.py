@@ -1,4 +1,4 @@
-"""Pre-compaction guard (kit 10.10.0): no compaction of the master session before the handover (and optionally the memory folder)
+"""Pre-compaction guard: no compaction of the master session before the handover (and optionally the memory folder)
 was rewritten.
 
 Once the master's context passes the soft limit, the moment of the first crossing is stored in `<STATE>/precompact-guard.json`.

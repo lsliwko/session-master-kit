@@ -7,6 +7,36 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 - **PATCH:** fixes and docs only.
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
+## 11.2.0 - 2026-12-15
+
+### Added
+- Hook templates for Claude Code (`hooks.claude.example.json`, `hooks.claude.windows.example.json`) have a SessionStart entry for `master.py session-hook` (timeout 10).
+- `install` records the SHA-256 of every shipped example plugin in the state folder (`plugin-examples.json`, not on `--dry-run`); the next install says for each differing plugin whether it equals the example of the previous install (can be copied without loss), has local edits, or is `unknown` (no record yet).
+- `task-loop status` shows `starting` for 30 seconds after the loop was spawned, until its first heartbeat.
+- The dashboard page title starts with the project name when it did not contain it.
+- **Dashboard:** an open page reloads itself at its next refresh when the server was restarted or upgraded from outside (`server_id` in the answer of `GET /panels`); an open dialog or unsaved input delays the reload.
+- **Restarted master session:** a resumed session (same session id and provider, old process proven dead) gets the master role back with a new fence token in `session-hook` or `prompt-hook`, with one line that says so. Never from a live or unknown owner, by name alone, or for a sub-agent. Tests in `tests/test-kit-ownership.py`.
+
+### Changed
+- The inbox button in the dashboard header reads `Inbox: N unread`.
+- `master.py who` no longer writes: with no live master it prints the session that would be elected and leaves `master.json`, the fence counter and the guard file unchanged (`live_lock(record=False)`); `who --me NAME` still claims when the caller is that session. Writes, hooks and `claim` elect and record as before.
+- `status` prints an unnamed elected session with its label (`UNNAMED pid N (...)`) instead of `None`, also in the `older:` lines; the stored lock is unchanged.
+- `install` (and `--dry-run`) lists installed plugins that differ from the same-named file in the checkout's `examples/plugins/` (an older example or a local change, nothing is changed) with a compare command, and states what a running dashboard and task loop of the target do with the new code (self-restart from 11.1.0, otherwise the restart commands). New `installer.py --diff INSTALLED KIT`.
+- Brief template: sub-agents run test suites and long commands in the foreground with a sufficient timeout or wait for the host's completion notice, never poll with sleep or leave sleep watchers, and send the final report exactly once.
+- **Shorter locks:** the state guard, the ledger lock and the file-claim lease are no longer held during lookups of the calling session, `claim` and the file claims look each process up once instead of once per entry, waiting commands retry sooner, and `inbox` no longer looks the master up once per post. Tests in `tests/test-kit-lock-lease.py`.
+- Shorter test runs: `tests/run-parallel.py` starts the 14 slowest files first; the Windows CI job runs every portable file inside the parallel runner (only `test-kit-windows.py --real` keeps its own step) and the runner prints `::error` / `::notice` annotations for failed files; the Linux image with procps runs only the process-table tests listed in `tests/procps-files.txt` (`TEST_KIT_ONLY_FILE`); the dashboard auto-restart and log-rotation tests wait less without dropping a check.
+
+### Fixed
+- **File claims:** a host that cannot list processes no longer drops the file claims of live sessions; a claim is pruned only when its process is proven dead.
+- **Working copies:** `copy` and `merge-copies` leave out the folder of the agent status files (`tooling.status_dir`), so a status file that an agent wrote inside its copy no longer arrives in the target.
+- `master.py COMMAND --help` (also `-h`) prints the help of the command, like `master.py help COMMAND`, for built-in and plugin commands; it no longer runs the command. Hook commands, `post` and a command without help entry are unchanged. `help` no longer prints a plugin command line twice.
+- The first docstring line of the modules `archiver.py`, `quotes-check.py`, `todo-open.py`, `context-cap-hook.py`, `reread-guard-hook.py`, `main-context-hook.py`, `precompact_guard.py`, `session-stats.py` and `dashboard.py` no longer carries a kit version; a test checks that no module does. `master.py --help`, `dashboard.py --help` and `kit_cli.py --help` print `Session Master Kit <version>` from the `VERSION` file (function `kit_version`); the fallback of that function is `unknown` (was `10.0.0`), and `t-release` reads the version through it.
+- `install` prints `hooks: complete, nothing to merge` when the hook settings of the project have every entry of the templates, instead of the merge hint.
+- The `install` warning about `providers.py` names the files in `plugins/`, `tools/` and `scripts/` (`*.py`, `*.sh`, at most 10) that mention it.
+- The generated takeover skill names the read-only command `file-locks` (it said `lock-files`).
+- The dashboard names the project of the dashboard that holds the port when `--port` is in use; its module docstring no longer carries a version.
+- Help of `task-loop-check` named a fixed 5-minute limit; the limit is `task_loop.stall_seconds`. The JSON keys `pending`, `stalled` and `unclosed` are documented in INSTRUCTIONS.md. Since 10.10.0 the default stall limit of the task loop is 20 minutes (before: 5) and `task-loop-check` has the key `unclosed`.
+
 ## 11.1.0 - 2026-12-15
 
 ### Added

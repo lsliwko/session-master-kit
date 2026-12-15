@@ -214,8 +214,8 @@ def _copy_lock(job):
 # ---- tree walking, hashing, copying ----
 
 def _ignored(rel, name):
-	"""Return True when the file or folder REL (relative path with "/", last part NAME) matches the ignore list."""
-	pats = list(DEFAULT_IGNORE) + [str(x) for x in (_cfg().get("ignore") or []) if x]
+	"""Return True when the file or folder REL (relative path with "/", last part NAME) matches the ignore list or is the folder of the agent status files."""
+	pats = list(DEFAULT_IGNORE) + [M.TOOLING.get("status_dir") or "docs/agent-status"] + [str(x) for x in (_cfg().get("ignore") or []) if x]
 	return any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel, p) for p in pats)
 
 

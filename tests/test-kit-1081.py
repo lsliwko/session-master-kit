@@ -292,7 +292,7 @@ class StartTimes(unittest.TestCase):
 		"""File claims are refused with a hint about SESSION_MASTER_PID when no session process is found."""
 		with mock.patch.object(M, "session_pid", return_value=None):
 			with self.assertRaisesRegex(SystemExit, "SESSION_MASTER_PID"):
-				M._lock_files_locked("job", ["a.txt"])
+				M.lock_files("job", ["a.txt"])
 
 
 class QuotaAndHooks(unittest.TestCase):

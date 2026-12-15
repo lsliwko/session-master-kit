@@ -90,7 +90,7 @@ def lock_ex(f, timeout=None):
 	while not lock_try(f):
 		if timeout is not None and time.monotonic() - t0 >= timeout:
 			return False
-		time.sleep(backoff(n, 0.02, 0.25))
+		time.sleep(backoff(n, 0.005, 0.1))
 		n += 1
 	return True
 
