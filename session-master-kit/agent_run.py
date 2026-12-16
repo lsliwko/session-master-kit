@@ -167,6 +167,10 @@ def _run(opts, queued=()):
 		model, effort = entry.get("observed_model") or entry.get("requested_model"), entry.get("observed_effort")
 	else:
 		model, effort = _launch_selection(opts, provider, brief, entry)
+		brief_text = brief.decode("utf-8-sig", errors="replace")
+		launch_text, limit = M._brief_run_context(brief_text, provider.NAME, model, entry.get("context_limit"))
+		if launch_text != brief_text:
+			brief = launch_text.encode("utf-8")
 	config = {"agent_sandbox": {provider.NAME: previous["sandbox"]}} if previous else M.CONFIG
 	args = provider.agent_command(config, str(root), str(work), str(index), str(report), model, None if previous else effort)
 	sandbox = "off" if args[args.index("--sandbox") + 1] == "danger-full-access" else "workspace"
@@ -200,11 +204,12 @@ def _run(opts, queued=()):
 		M.agent_add(M.session_owner_name(M.session_pid()), opts.job, f"foreground agent {opts.job}", None,
 		            quiet=True, work_dir=str(work), provider=provider.NAME, model=model, job_kind=kind, prompt=brief_text)
 	launch = dict(provider=provider.NAME, root=str(root), work=str(work), index=str(index), sandbox=sandbox)
+	context = {"context_limit": limit} if not follow_up and (limit or entry.get("context_limit")) else {}
 	run = _record(opts.job, dict(agent_run=launch, provider=provider.NAME, work_dir=str(work), log=str(log),
 	                            agent_id=session, requested_model=model, observed_model=model if previous else None,
 	                            launcher_pid=os.getpid(), launcher_lstart=M.proc_start_time(os.getpid()),
 	                            worker_pid=None, worker_lstart=None, worker_exit=None, followup_from=source_run,
-	                            observed_effort=effort, launch_effort=effort, **({"job_kind": kind} if kind else {})),
+	                            observed_effort=effort, launch_effort=effort, **context, **({"job_kind": kind} if kind else {})),
 	              reopen=follow_up or bool(entry.get("agent_run")), new_run=True,
 	              expected_run=entry.get("run_id"))["run_id"]
 	M.PC.lower_priority()

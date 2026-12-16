@@ -61,6 +61,7 @@ class Provider(object):
 	PREMIUM_KEYWORDS = ()	# (word, tier) pairs: an unknown model id containing WORD is premium tier TIER
 	MODEL_WINDOWS = {}	# model id substring -> context window in tokens
 	COMPACT_COMMAND = ""	# command the user types to compact the context ("" = none)
+	MODEL_SWITCH_COMMAND = ""	# command the user types to choose a model ("" = generic guidance)
 	COMPACT_SETTING = ""	# where the host's own auto-compaction threshold is set ("" = no setting known)
 	COMPACT_SETTINGS_FILE = ""	# project-relative settings file apply_compact_windows() writes by default ("" = the host has no such setting)
 	COMPACT_MARGIN = 0	# tokens below its configured window at which the host compacts on its own
@@ -243,6 +244,10 @@ class Provider(object):
 		"""Return the folder where the host keeps the transcripts of PROJECT_DIR, or None."""
 		return None
 
+	def request_transcript(self, project_dir, session_id):
+		"""Return (main transcript path, format) for tail-only model lookup of SESSION_ID, or None if unavailable."""
+		return None
+
 	def sniff_path(self, path):
 		"""Return the transcript format of the file PATH when its name or shape is this provider's, else None."""
 		return None
@@ -362,8 +367,8 @@ class Provider(object):
 		"""
 		return ()
 
-	def _usage_db_rows(self, path, since, read):
-		"""Cache projected rows while the read-only database and its WAL have the same size and mtime."""
+	def _usage_db_rows(self, path, since, read, cache_rows=True):
+		"""Read projected rows, optionally caching them until the database or its WAL changes."""
 		def signature(file):
 			"""Return the file identity and revision."""
 			st = file.stat()
@@ -378,7 +383,7 @@ class Provider(object):
 		with _USAGE_LOCK:
 			try:
 				sig = revision()
-				cache = self.__dict__.setdefault("_usage_db_cache", {})
+				cache = self.__dict__.setdefault("_usage_db_cache", {}) if cache_rows else {}
 				cached = cache.get(read)
 				if cached and cached[:2] == (path, sig) and cached[2] <= since:
 					return cached[3]
@@ -395,7 +400,8 @@ class Provider(object):
 					rows = tuple(read(conn, since))
 				if revision() != sig:
 					return ()
-				cache[read] = (path, sig, since, rows)
+				if cache_rows:
+					cache[read] = (path, sig, since, rows)
 				return rows
 			except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
 				return ()
@@ -539,6 +545,10 @@ class Provider(object):
 	def quota_live(self, quota, state_dir, config, now, force_refresh=False):
 		"""Return a live account quota answer that comes before manual overrides, or None."""
 		return None
+
+	def quota_extra(self, quota, state_dir, config, now):
+		"""Return a display-only detail independent of provider availability and ranking."""
+		return ""
 
 	def quota_native(self, quota, state_dir, config, now, force_refresh=False):
 		"""Return (quota answer or None, recovered note) from the host's own signals (default: recent rate-limit errors)."""

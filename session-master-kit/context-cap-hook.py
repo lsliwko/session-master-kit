@@ -87,13 +87,47 @@ def last_context(path, nbytes=262144):
 	return P.last_context_tokens(path, main_only=False, nbytes=nbytes)
 
 
-def cap_for(path=None):
-	"""Return (cap tokens, strong factor) for the transcript PATH: the environment, then the limits of its model and provider."""
+def _assigned_cap(path, agent_id):
+	"""Read the registered cap, or the initial brief before a native Agent call has returned its ID."""
+	ids = {str(a) for a in (agent_id, P.transcript_agent_id(path)) if a}
+	ids |= {P.transcript_agent_id(a + ".jsonl") for a in ids} - {""}
+	for row in reversed(P.agent_context_rows(STATE)):
+		name = str(row.get("agent_id") or "")
+		if name in ids or P.transcript_agent_id(name + ".jsonl") in ids:
+			return row["context_limit"].get("tokens")
+	try:
+		with open(path, encoding="utf-8", errors="replace") as f:
+			remaining = 1024 * 1024
+			while remaining:
+				line = f.readline(remaining)
+				if not line:
+					break
+				remaining -= len(line)
+				try:
+					record = json.loads(line)
+				except ValueError:
+					continue
+				if isinstance(record, dict):
+					items = P.record_items(record) or ()
+					text = "\n".join(value for kind, role, value in items if kind == "text" and role == "user" and isinstance(value, str))
+					if text:
+						return P.brief_context_limit(text).get("tokens")
+	except OSError:
+		pass
+	return None
+
+
+def cap_for(path=None, agent_id=None):
+	"""Return the effective cap and strong factor shared with the brief and dashboard."""
 	prov = P.provider_of_transcript(path) if path else (P.env_provider_hint() or P.DEFAULT_PROVIDER)
 	model = P.last_model(path, main_only=False) if path else ""
-	cap, factor = P.agent_limits(_cfg, prov, model, P.saved_settings(STATE, _cfg))
-	env = P.safe_int(os.environ.get("CONTEXT_CAP_TOKENS"), 0)
-	return (env if env > 0 else cap), factor
+	assigned = _assigned_cap(path, agent_id) if path else None
+	return P.agent_limits(_cfg, prov, model, P.saved_settings(STATE, _cfg), assigned)
+
+
+def _cap_text(cap):
+	"""Show exact cap tokens while preserving the compact label for whole thousands."""
+	return f"{cap // 1000}k" if cap % 1000 == 0 else f"{cap:,} tokens"
 
 
 def check(path):
@@ -113,8 +147,8 @@ def check(path):
 	agent = P.is_agent_transcript(os.path.abspath(path), first)
 	level = 0 if ctx < cap else (2 if ctx >= cap * factor else 1)
 	fire = agent and level > 0
-	print("%s: %s transcript, last context %dk tokens, cap %dk -> %s" % (os.path.basename(path), "sub-agent" if agent else "main-session",
-	      ctx // 1000, cap // 1000, ("WOULD FIRE level %d (%s)" % (level, "finish now" if level == 1 else "STOP NOW")) if fire else "would not fire"))
+	print("%s: %s transcript, last context %dk tokens, cap %s -> %s" % (os.path.basename(path), "sub-agent" if agent else "main-session",
+	      ctx // 1000, _cap_text(cap), ("WOULD FIRE level %d (%s)" % (level, "finish now" if level == 1 else "STOP NOW")) if fire else "would not fire"))
 	return 0 if fire else 1
 
 
@@ -139,7 +173,7 @@ def main():
 		P.emit_post_tool_noop(proto)
 		return
 	ctx = last_context(path)
-	cap, factor = cap_for(path)
+	cap, factor = cap_for(path, data.get("agent_id"))
 	if ctx < cap:
 		P.emit_post_tool_noop(proto)
 		return
@@ -162,11 +196,11 @@ def main():
 		return
 	k = int(round(ctx / 1000.0))
 	if level == 1:
-		msg = ("CONTEXT CAP: your context is %dk tokens (cap %dk). Every further request re-reads all of it. If only a few more steps are left, "
-		       "finish them and end your status file with `STATUS: DONE`. Otherwise finish the step you are in and hand over. " % (k, cap // 1000))
+		msg = ("CONTEXT CAP: your context is %dk tokens (cap %s). Every further request re-reads all of it. If only a few more steps are left, "
+		       "finish them and end your status file with `STATUS: DONE`. Otherwise finish the step you are in and hand over. " % (k, _cap_text(cap)))
 	else:
-		msg = ("CONTEXT CAP EXCEEDED (%dk tokens, %.1fx the cap of %dk): STOP NOW. Do not start another step. Hand over "
-		       "(a finished job: `STATUS: DONE` as the last line). " % (k, ctx / cap, cap // 1000))
+		msg = ("CONTEXT CAP EXCEEDED (%dk tokens, %.1fx the cap of %s): STOP NOW. Do not start another step. Hand over "
+		       "(a finished job: `STATUS: DONE` as the last line). " % (k, ctx / cap, _cap_text(cap)))
 	msg += HANDOFF_TEXT
 	if P.protocol_has(proto, "queued_nudges"):	# a host that cannot inject text after a tool call: a no-op reply
 		P.emit_post_tool_noop(proto)

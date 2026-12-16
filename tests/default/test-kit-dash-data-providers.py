@@ -104,7 +104,7 @@ def test_api_provider_row():
 	rows = {r["id"]: r for r in F.api("/panels/providers")["providers"]}
 	row = rows["claude"]
 	assert row["is_master"] and row["quota_view"]["label"] == "1% used \u00b7 99% left", row["quota_view"]
-	assert row["quota_view"]["details"] == ["Window: weekly", "7d: 137k ($9.80)", "local-budget"], row["quota_view"]
+	assert row["quota_view"]["details"] == ["Window: weekly", "7d: 137k ($2.65)", "local-budget"], row["quota_view"]
 	assert "claude-opus-5-5" in row["models"]
 	assert rows["gemini"]["quota_view"]["label"] == "no limit set", rows["gemini"]["quota_view"]
 

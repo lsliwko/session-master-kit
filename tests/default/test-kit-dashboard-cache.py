@@ -121,22 +121,22 @@ def test_consumer_mutation_does_not_leak():
 
 
 def test_minute_bucket_rollover():
-	"""The window part is recomputed once the clock passes into the next minute, and not before."""
+	"""The report reuses its chart sample and moves the cutoffs when the chart sample refreshes."""
 	d = dash()
 	real_time, real_part = time.time, d._collect_window_breakdowns
 	calls = []
-	d._collect_window_breakdowns = lambda rows: calls.append(1) or real_part(rows)
+	d._collect_window_breakdowns = lambda rows, **kwargs: calls.append(1) or real_part(rows, **kwargs)
 	base = (int(real_time() // 60) + 5) * 60 + 10	# a fixed second inside a minute
 	try:
 		d.time.time = lambda: float(base)
 		snap(True)
 		n = len(calls)
+		d.time.time = lambda: float(base + 10)
+		snap(True)
+		assert len(calls) == n, "recomputed within the lifetime of the chart sample"
 		d.time.time = lambda: float(base + 30)
 		snap(True)
-		assert len(calls) == n, "recomputed inside the same minute"
-		d.time.time = lambda: float(base + 61)
-		snap(True)
-		assert len(calls) == n + 1, "not recomputed in the next minute"
+		assert len(calls) == n + 1, "not recomputed when the chart sample expired"
 	finally:
 		d.time.time = real_time
 		d._collect_window_breakdowns = real_part

@@ -8,18 +8,20 @@ import shutil
 import subprocess
 import sys
 import threading
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dash_lib as D  # noqa: E402
 
 MARKER = "Refresh marker task"
+MASTER_SESSION = "browser-master"
 _RESULT = {}
 
 SCRIPT = r"""
 // Usage: node dash_browser.mjs URL. Prints `PASS|FAIL name | detail`; `NOCHROME` / `NOCDN reason` when the page cannot be checked.
 // After the load checks it prints `CHANGE` and waits for a line on stdin (the fixture was changed), then refreshes once.
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -27,6 +29,7 @@ import { createInterface } from 'node:readline';
 const url = process.argv[2];
 const marker = process.argv[3];
 const viewOnly = process.argv.includes('--view-only');
+const screenshots = process.env.SMK_DASHBOARD_SCREENSHOTS;
 const chromePath = ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(existsSync);
 if (!chromePath) { console.log('NOCHROME'); process.exit(3); }
 const profile = mkdtempSync(join(tmpdir(), 'smk-browser-'));
@@ -235,6 +238,7 @@ async function checkPanels() {
         `theme ${wide.theme} document ${wide.doc} window ${wide.win} ${wide.sticking}`);
       const clipped = await js(`(${selectorLayout})()`);
       check(`${L} ${theme}: project selector layout has no clipping or overlap`, clipped === '', clipped);
+      await checkMasterModelWarning(L, theme);
     }
     if (w === 1280) {
       await checkProjects();
@@ -245,6 +249,7 @@ async function checkPanels() {
   }
   await open(1280, 720);
   const before = await js(`document.body.innerText.includes(${JSON.stringify(marker)})`);
+  const beforeWarning = await js(`!!document.querySelector('[data-master-model-warning]')`);
   console.log('CHANGE');
   const answer = await lines.next();
   await js(`window.__noReload = true`);
@@ -252,7 +257,45 @@ async function checkPanels() {
   const seen = await waitFor(`document.body.innerText.includes(${JSON.stringify(marker)})`, 10000);
   const same = await js(`window.__noReload === true`);
   check('refresh shows the changed task without a reload', before === false && seen && same === true, `before ${before}, after ${seen}, same page ${same}, reply ${answer.value}`);
+  const cleared = await waitFor(`!document.querySelector('[data-master-model-warning]')`, 10000);
+  check('master model warning clears on refresh after a top request', beforeWarning && cleared && same === true);
   check('changed page: no script or console error', errors.length === 0, errors.slice(0, 3).join(' ; '));
+}
+
+async function checkMasterModelWarning(size, theme) {
+  const result = await js(`(() => {
+    const warnings = document.querySelectorAll('[data-master-model-warning]');
+    const warning = warnings[0];
+    if (warnings.length !== 1 || !warning.checkVisibility()) return {count: warnings.length};
+    const row = warning.closest('.list-group-item');
+    const icon = warning.querySelector('[aria-hidden="true"]');
+    const text = warning.querySelector('[x-text]');
+    const range = document.createRange();
+    range.selectNodeContents(text);
+    const box = warning.getBoundingClientRect();
+    const lines = Array.from(range.getClientRects());
+    const fits = lines.length > 0 && lines.every(r => r.left >= box.left && r.right <= box.right && r.top >= box.top && r.bottom <= box.bottom);
+    return {count: warnings.length, master: row.querySelector('.bg-purple-lt')?.textContent,
+      icon: icon?.textContent.trim(), alert: warning.classList.contains('alert-warning'), text: text.textContent,
+      fits: fits && box.left >= 0 && box.right <= innerWidth};
+  })()`);
+  const ok = result.count === 1 && result.master === 'Master' && result.icon && result.alert && result.fits &&
+    result.text.includes('claude-sonnet-5-5 (mid tier)') && result.text.includes('opus or fable') && result.text.includes('/model');
+  check(`${size} ${theme}: master model warning fits on the master provider row`, !!ok, JSON.stringify(result));
+  if (ok && screenshots) {
+    await js(`(async () => {
+      document.querySelector('[data-panel="providers"]').scrollIntoView({block: 'start', behavior: 'instant'});
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    })()`);
+    const inView = await js(`(() => {
+      const warning = document.querySelector('[data-master-model-warning]');
+      const r = warning.getBoundingClientRect();
+      return r.top >= 0 && r.bottom <= innerHeight && warning.contains(document.elementFromPoint(r.left + 15, r.top + 8));
+    })()`);
+    if (!inView) throw new Error('Providers warning is outside the screenshot viewport');
+    const shot = await send('Page.captureScreenshot', {format: 'png', captureBeyondViewport: false});
+    writeFileSync(join(screenshots, `t499-providers-${size}-${theme}.png`), Buffer.from(shot.result.data, 'base64'));
+  }
 }
 
 function selectorLayout() {
@@ -410,12 +453,18 @@ def _project_files(f):
 		row["project_id"] = "other" if row["session"] == "agent-aaa" else "home"
 	stats[1]["activities"] = {"searching fixture": {"calls": 1, "result_tokens": 10, "cost_weight": 400, "seconds": 1}}
 	projects = ("home", "other")
+	lock_path = os.path.join(f.STATE, "master.json")
+	with open(lock_path, encoding="utf-8") as stream:
+		lock = json.load(stream)
+	lock["session_id"] = MASTER_SESSION
 	return {
 		os.path.join(f.KIT, "session-master-config.json"): json.dumps(dict(f.CONFIG, project_name="Fixture Home", projects={"other": {"folder": "../other"}})),
 		ledger: f.jsonl_text(events),
 		procs_path: json.dumps(procs),
 		os.path.join(f.STATE, "session-stats.jsonl"): f.jsonl_text(stats),
 		os.path.join(f.STATE, "dashboard-view-settings.json"): None,
+		lock_path: json.dumps(lock),
+		os.path.join(f.TMP, MASTER_SESSION + ".jsonl"): _master_model_request("claude-sonnet-5-5"),
 		os.path.join(f.STATE, "token-ledger.jsonl"): f.jsonl_text([
 			dict(project_id=p, provider="claude", agent=job, model=model, result="good", tokens=n)
 			for p, job, model, n in [("home", "t5-eps-job", "claude-sonnet-5-5", 5000), ("other", "t2-beta-job", "claude-opus-5-5", 1000)]]),
@@ -430,6 +479,11 @@ def _project_files(f):
 			dict(project_id=p, name=p + "-pack", source="local_pack", time=f.utc(-60), duration_s=1, result="passed")
 			for p in projects]),
 	}
+
+
+def _master_model_request(model):
+	"""Return one JSONL assistant request for the fixture master's transcript."""
+	return json.dumps({"type": "assistant", "message": {"model": model}}) + "\n"
 
 
 def _run_browser(view_only=False):
@@ -450,7 +504,7 @@ def _run_browser(view_only=False):
 		shutil.copyfile(os.path.join(f.STATE, "rag", "code.sqlite"), index)
 		D.stop_server()
 		try:
-			with f.changed_files(_project_files(f)):
+			with f.changed_files(_project_files(f)), patch.dict(f.ENV, CLAUDE_TRANSCRIPTS_DIR=f.TMP):
 				try:
 					rows, err = _browser(node, False)
 				finally:
@@ -482,6 +536,8 @@ def _browser(node, view_only):
 				return None, reason
 			if line == "CHANGE":
 				D.fixture().cli("t-add", "--title", MARKER, "refresh text", check=True)
+				with open(os.path.join(D.fixture().TMP, MASTER_SESSION + ".jsonl"), "a", encoding="utf-8") as transcript:
+					transcript.write(_master_model_request("claude-opus-5-5"))
 				p.stdin.write(b"changed\n")
 				p.stdin.flush()
 			elif line.startswith(("PASS ", "FAIL ")):
@@ -524,6 +580,7 @@ CHECKS = [
 	("dashboard_browser_overflow", _group("overflow")),
 	("dashboard_browser_projects", _group("project selector")),
 	("dashboard_browser_home_name", _group("home name")),
+	("dashboard_browser_master_model", _group("master model warning")),
 	("dashboard_browser_refresh", _group("refresh")),
 	("dashboard_browser_view", _group("view", view_only=True)),
 ]

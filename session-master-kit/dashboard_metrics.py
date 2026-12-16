@@ -643,6 +643,9 @@ def _match_token_runs(stats_rows, ledger_rows, links=None, masters=None):
 				elif is_session and seconds and start > begin + 59 and end + 59 < finish:
 					# A shorter rollout wholly inside the recorded job is not its foreground session.
 					continue
+				elif is_session and seconds and abs(finish - end) > 120:
+					# Minute precision can make a short startup rollout overlap a much longer job.
+					continue
 				elif jobs and sr_jobs and not jobs & sr_jobs:
 					continue
 				elif legacy_task and agent[1:] in sr_jobs:
@@ -710,12 +713,14 @@ def _task_events_with_run_tokens(events, ledger_rows, ledger_matched, stats_rows
 			start, end = _run_span(sr)
 			total = _stats_fresh(sr)
 			usd = _registry().estimate_usd(sr, M.CONFIG.get("pricing"))
-			if sr.get("_native"):
-				part = sr["_native"][window[2]]
+			measured = sr.get("_native") or sr.get("_request_windows")
+			if measured and window:
+				part = measured[window[2]]
 				total, usd = part["fresh"], part["est_usd"]
 		if start is None:
 			continue
 		share, remainder = divmod(total, len(tasks))
+		output_share, extra_output = divmod(int(M._num((sr or {}).get("output"))), len(tasks))
 		for n, task in enumerate(tasks):
 			key = (project, name, str(task))
 			if key not in charges and re.search(r"-\d{8}$", name):
@@ -732,7 +737,8 @@ def _task_events_with_run_tokens(events, ledger_rows, ledger_matched, stats_rows
 						break
 			for i in indices:
 				result[i] = dict(events[i], tokens=0)
-			if window and (start >= window[1] or end < window[0]):
+			if window and not (sr and (sr.get("_native") or sr.get("_request_windows"))) and (
+					start >= window[1] or end < window[0]):
 				continue
 			stamp = max(start, window[0] + 1) if window else start
 			event = dict(kind="t", event="tokens", id=task, project_id=project, agent=name,
@@ -741,13 +747,95 @@ def _task_events_with_run_tokens(events, ledger_rows, ledger_matched, stats_rows
 			             ts=datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc).isoformat(timespec="seconds"))
 			if usd is not None:
 				event["_run_usd"] = usd / len(tasks)
+				event["_run_output"] = output_share + (0 if n else extra_output)
 			result.append(event)
 	return result
 
 
-def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, events=None):
+def _task_events_with_run_seconds(events):
+	"""Use per-invocation durations when a foreground run has a timestamped completion receipt."""
+	runs = {}
+	for filename in ("codex-runs.jsonl", "agent-runs.jsonl"):
+		for row in M._jsonl(os.path.join(M.STATE, filename)):
+			end = M._epoch(row.get("ended"))
+			if end is not None and row.get("job") and row.get("seconds") is not None:
+				runs.setdefault((row.get("project_id", "home"), row["job"]), []).append((end, row["seconds"]))
+	used = {}
+	spans = {}
+	result = []
+	for ev in events:
+		if ev.get("kind") == "t" and ev.get("event") == "tokens" and ev.get("seconds") is not None and not ev.get("correction"):
+			key = (ev.get("project_id", "home"), ev.get("agent"))
+			end = M._epoch(ev.get("ts"))
+			matches = [(stamp, sec) for stamp, sec in runs.get(key, ()) if end is not None and abs(end - stamp) < 180]
+			if matches:
+				stamp, sec = min(matches, key=lambda r: abs(end - r[0]))
+				run = (*key, stamp, sec)
+				tasks = used.setdefault(run, set())
+				if ev["id"] not in tasks:
+					split = int(ev.get("split") or 1)
+					seconds = round(M._num(sec))
+					share, remainder = divmod(seconds, split)
+					finish = end if stamp <= end < stamp + 60 else stamp
+					ev = dict(ev, seconds=share + (0 if tasks else remainder), total_seconds=seconds,
+					          ts=datetime.datetime.fromtimestamp(finish, datetime.timezone.utc).isoformat(timespec="seconds"))
+					tasks.add(ev["id"])
+					spans.setdefault((*key, ev["id"]), []).append((stamp, split))
+				else:
+					ev = dict(ev, seconds=0)
+		result.append(ev)
+	for (project, job, task), matched in spans.items():
+		first, last = min(matched), max(matched)
+		if first[1] != last[1]:
+			continue
+		for stamp, sec in runs[project, job]:
+			if first[0] < stamp < last[0]:
+				tasks = used.setdefault((project, job, stamp, sec), set())
+				if task in tasks:
+					continue
+				seconds = round(M._num(sec))
+				share, remainder = divmod(seconds, first[1])
+				result.append(dict(kind="t", event="tokens", id=task, project_id=project, agent=job,
+				                   seconds=share + (0 if tasks else remainder), total_seconds=seconds,
+				                   ts=datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc).isoformat(timespec="seconds")))
+				tasks.add(task)
+	return result
+
+
+def _with_request_windows(stats_rows, request_windows, now=None):
+	"""Pair request timestamps with their transcript summaries and include newly discovered transcripts."""
+	by_stem = {}
+	for path in request_windows:
+		by_stem.setdefault(os.path.basename(path), []).append(path)
+	result, claimed = [], set()
+	now = time.time() if now is None else now
+	for row in stats_rows:
+		p = row.get("file")
+		path = os.path.abspath(p) if p else ""
+		if p and path not in request_windows:
+			candidates = by_stem.get(os.path.basename(p), ())
+			if not os.path.isabs(p) and len(candidates) == 1 and candidates[0].endswith(os.sep + os.path.normpath(p)):
+				path = candidates[0]
+		if path in request_windows:
+			if path not in claimed:
+				result.append(dict(row, _request_windows=request_windows[path]["_request_windows"]))
+				claimed.add(path)
+		else:
+			start = _run_span(row)[0]
+			measured = {}
+			for window, duration in (("24h", 86400), ("7d", 7 * 86400)):
+				present = start is not None and now - duration <= start <= now
+				measured[window] = dict(
+					fresh=_stats_fresh(row) if present else 0, total_in=int(M._num(row.get("total_in"))) if present else 0,
+					est_usd=_registry().estimate_usd(row, M.CONFIG.get("pricing")) if present else 0.0, sessions=int(present))
+			result.append(dict(row, _request_windows=measured))
+	result.extend(row for path, row in request_windows.items() if path not in claimed)
+	return result
+
+
+def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, events=None, now=None):
 	"""Build daily (24h) and weekly (7d) token usage splits by task group (category) and agent."""
-	now = time.time()
+	now = time.time() if now is None else now
 	day_lo, week_lo, hi = now - 86400, now - 7 * 86400, now + 60
 
 	if ledger_rows is None:
@@ -760,22 +848,40 @@ def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, ev
 	evs = events if events is not None else (M.ledger_events(False) if os.path.exists(M.ledger_path()) else [])
 	if project_id:
 		evs = [r for r in evs if r.get("project_id", "home") == project_id]
-	transcripts = [r for r in stats_rows if not r.get("_native")]
+	transcripts = [r for r in stats_rows if not (r.get("_native") or r.get("_request_windows"))]
+	providers = {}
+
+	def provider_usage(provider, window, tokens, usd, sessions):
+		"""Accumulate the same measured usage for the Providers panel and local budgets."""
+		if not provider or provider == "?":
+			return
+		values = providers.setdefault(provider, {})
+		for key, amount in (("tokens_" + window, tokens), ("usd_" + window, usd)):
+			values[key] = values.get(key, 0) + amount
+		if window == "7d":
+			values["sessions_7d"] = values.get("sessions_7d", 0) + sessions
 
 	def breakdown(lo, window):
 		"""Credit named jobs first, then master sessions up to the remaining measured usage."""
 		events = _task_events_with_run_tokens(evs, ledger_rows, ledger_matched, stats_rows, stats_label, links, (lo, hi, window))
 		sec, _, totals = M.report_data(lo, hi, overlap=True, events=events, stats_rows=transcripts)
+		split = sec["provider"]
+		for provider, tokens in split["tokens"].items():
+			provider_usage(provider, window, tokens, split["usd"].get(provider, 0.0), split["count"].get(provider, 0))
 		master_tokens, master_usd = 0, 0.0
 		for row in stats_rows:
-			if row.get("kind") != "session":
-				continue
-			if row.get("_native"):
-				part = row["_native"][window]
-				for field, key in (("fresh", "fresh"), ("in", "total_in"), ("est_usd", "est_usd"), ("sessions", "sessions")):
+			measured = row.get("_native") or row.get("_request_windows")
+			if measured:
+				part = measured[window]
+				for field, key in (("fresh", "fresh"), ("in", "total_in"), ("est_usd", "est_usd")):
 					totals[field] += part[key]
+				kind = "reviews" if row.get("kind") == "review" else ("sessions" if row.get("kind") == "session" else "agents")
+				totals[kind] += part["sessions"]
 				tokens, usd = part["fresh"], part["est_usd"]
+				provider_usage(row.get("provider") or _registry().DEFAULT_PROVIDER, window, tokens, usd, part["sessions"])
 			else:
+				if row.get("kind") != "session":
+					continue
 				start, end = _run_span(row)
 				if start is None or start >= hi or end < lo:
 					continue
@@ -787,17 +893,27 @@ def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, ev
 
 	sec_day, ov_day, day_master, day_cost = breakdown(day_lo, "24h")
 	sec_week, ov_week, week_master, week_cost = breakdown(week_lo, "7d")
+	ledger_fallback = []
 	for row in ledger_rows:
 		ts = M._epoch(row.get("time"))
 		if id(row) in ledger_matched or ts is None or ts >= hi:
 			continue
 		tokens = int(M._num(row.get("tokens")))
 		model = row.get("model_id") or row.get("model")
-		for lo, totals in ((day_lo, ov_day), (week_lo, ov_week)):
-			if ts >= lo:
+		provider = _registry().canonical_provider(row.get("provider"))
+		if provider in ("", "?"):
+			provider = _registry().infer_provider_from_model(model) or "unknown"
+		cost = _registry().estimate_usd({"model": model, "input": tokens}, M.CONFIG.get("pricing"))
+		if tokens and week_lo <= ts <= now:
+			ledger_fallback.append(dict(start=datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).isoformat(),
+			                            model=model, provider=provider or "unknown", input=tokens, requests=0,
+			                            project_id=row.get("project_id", "home")))
+		for lo, totals, window in ((day_lo, ov_day, "24h"), (week_lo, ov_week, "7d")):
+			if lo <= ts <= now:
 				totals["fresh"] += tokens
 				totals["agents"] += 1
-				totals["est_usd"] += _registry().estimate_usd({"model": model, "input": tokens}, M.CONFIG.get("pricing"))
+				totals["est_usd"] += cost
+				provider_usage(provider, window, tokens, cost, 0)
 
 	for section, totals, tokens, usd in ((sec_day, ov_day, day_master, day_cost), (sec_week, ov_week, week_master, week_cost)):
 		for field, amount, limit in (("tokens", tokens, totals["fresh"]), ("usd", usd, totals["est_usd"])):
@@ -862,8 +978,9 @@ def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, ev
 
 	def _run_overlaps(r, lo, hi):
 		"""True when the stats row's run [start, start + duration_s] overlaps the window [lo, hi): its whole totals count in that window."""
-		if r.get("_native"):
-			return bool(r["_native"]["24h" if lo == day_lo else "7d"]["sessions"])
+		measured = r.get("_native") or r.get("_request_windows")
+		if measured:
+			return bool(measured["24h" if lo == day_lo else "7d"]["sessions"])
 		span = spans.get(id(r))
 		if span is None:
 			span = spans[id(r)] = _run_span(r)
@@ -908,18 +1025,20 @@ def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, ev
 		if not _run_overlaps(r, week_lo, hi):
 			continue
 		lr = stats_label.get(id(r))
+		measured = r.get("_native") or r.get("_request_windows")
+		fresh = measured["7d"]["fresh"] if measured else _stats_fresh(r)
+		daily = measured["24h"]["fresh"] if measured else fresh
 		if lr is not None:
 			name = lr.get("agent") or lr.get("kind") or "agent"
 			row = _agent_row(name, r.get("model") or lr.get("model_id") or lr.get("model") or "",
 			                 r.get("effort") or r.get("reasoning_effort") or lr.get("effort"), lr)
-			fresh = _stats_fresh(r)
 			row["weekly_tokens"] += fresh
 			row["weekly_runs"] += 1
 			if r.get("kind") == "session":
 				ov_week["sessions"] -= 1
 				ov_week["agents"] += 1
 			if _run_overlaps(r, day_lo, hi):
-				row["daily_tokens"] += r["_native"]["24h"]["fresh"] if r.get("_native") else fresh
+				row["daily_tokens"] += daily
 				row["daily_runs"] += 1
 				if r.get("kind") == "session":
 					ov_day["sessions"] -= 1
@@ -932,12 +1051,11 @@ def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, ev
 			continue
 		kind_short = _registry().MODEL_SUFFIX_RE.sub("", str(kind))
 		label = f"{prov} ({kind_short})"
-		fresh = _stats_fresh(r)
 		row = _agent_row(label, model, r.get("effort") or r.get("reasoning_effort"), r)
 		row["weekly_tokens"] += fresh
 		row["weekly_runs"] += 1
 		if _run_overlaps(r, day_lo, hi):
-			row["daily_tokens"] += r["_native"]["24h"]["fresh"] if r.get("_native") else fresh
+			row["daily_tokens"] += daily
 			row["daily_runs"] += 1
 
 	over_window = {k: max(0, sum(r[k] for r in agents_map.values()) - int((ov_day if k == "daily_tokens" else ov_week).get("fresh", 0))) for k in ("daily_tokens", "weekly_tokens")}
@@ -982,16 +1100,18 @@ def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, ev
 			},
 		},
 		"by_task_group": by_task_group,
+		"by_provider": providers,
+		"ledger_fallback": ledger_fallback,
 		"by_agent": by_agent,
 		"by_agent_over_window": {"daily": over_window["daily_tokens"], "weekly": over_window["weekly_tokens"]},
 	}
 
 
 _HOURLY_CACHE = {}
-_USAGE_ROWS_CACHE = {}	# transcript path -> {"ino", "offset", "rows": {message id: (epoch, in, cache_creation, out, cache_read)}}
+_USAGE_ROWS_CACHE = {}	# transcript path -> {"ino", "offset", "rows": {message id: (epoch, in, cache_creation, out, cache_read, model)}}
 _USAGE_ROWS_LOCK = threading.Lock()
 _USAGE_DISK = {"path": None, "saved_at": 0.0, "dirty": False}	# the copy of _USAGE_ROWS_CACHE in the state folder: loaded once per process
-_USAGE_DISK_VERSION = 1
+_USAGE_DISK_VERSION = 2
 _USAGE_SAVE_S = 300.0	# at most one write per this time after the first; a restart reads the bytes appended since from the transcripts
 
 
@@ -1017,7 +1137,7 @@ def _load_usage_rows():
 				return
 			loaded = {p: {"ino": int(ino), "offset": int(offset), "rows": {mid: tuple(row) for mid, row in rows.items()}}
 			          for p, (ino, offset, rows) in data["files"].items()}
-			if any(len(row) != 5 for ent in loaded.values() for row in ent["rows"].values()):
+			if any(len(row) != 6 for ent in loaded.values() for row in ent["rows"].values()):
 				return
 		except (OSError, ValueError, KeyError, TypeError, AttributeError):
 			return
@@ -1096,9 +1216,9 @@ def _claude_usage_rows_locked(path, fmt=None):
 			ent["offset"] += end + 1
 			_USAGE_DISK["dirty"] = True
 			rows = ent["rows"]
-			for mid, ts, inp, cc, out, cr in _registry().provider_of_format(fmt).usage_rows(fmt, data[:end + 1].splitlines()):
+			for mid, ts, inp, cc, out, cr, model in _registry().provider_of_format(fmt).usage_rows(fmt, data[:end + 1].splitlines()):
 				if mid not in rows:
-					rows[mid] = (_iso_to_utc_epoch(ts), inp, cc, out, cr)
+					rows[mid] = (_iso_to_utc_epoch(ts), inp, cc, out, cr, model)
 	return list(ent["rows"].values())
 
 
@@ -1180,9 +1300,13 @@ def _agent_context(events, contexts, launches, bindings, sid, provider=None):
 			row.update(model=ev.get("model"), effort=ev.get("effort"))
 		elif ev["kind"] == "request":
 			row.update(model=ev.get("model"), effort=ev.get("effort"))
-			row["last_context"] = int(ev.get("input") or 0) + int(ev.get("cache_read") or 0)
+			fresh_in = sum(int(ev.get(k) or 0) for k in ("input", "cache_creation"))
+			row["last_context"] = fresh_in + int(ev.get("cache_read") or 0)
 			row["peak_context"] = max(row.get("peak_context", 0), row["last_context"])
 			row["requests"] = row.get("requests", 0) + 1
+			row["total_in"] = row.get("total_in", 0) + row["last_context"]
+			row["output"] = row.get("output", 0) + int(ev.get("output") or 0)
+			row["fresh"] = row.get("fresh", 0) + fresh_in + int(ev.get("output") or 0)
 		elif ev["kind"] == "tool_result" and ev.get("agent_id"):
 			args = ev.get("args") or {}
 			match = re.search(r"(?:briefs|agent-status)/([\w.-]+)\.md\b", str(args.get("message") or args.get("prompt") or ""))
@@ -1325,15 +1449,17 @@ def _project_usage(stats_rows, usage_events):
 	return parts, events, owners
 
 
-def _project_windows(parts, events, pricing, project_id=None):
+def _project_windows(parts, events, pricing, project_id=None, request_windows=None, now=None):
 	"""Reconcile transcripts and ledger rows under the same identities in All and individual views."""
 	keys = [project_id] if project_id else parts
 	rows = [row for key in keys for row in parts[key]["stats"]]
+	if request_windows is not None:
+		rows = _with_request_windows(rows, request_windows, now)
 	ledger = [row for key in keys for row in parts[key]["ledger"]]
 	for key in keys:
 		if parts[key]["native"]:
-			rows.extend(_native_runs(parts[key]["native"], pricing, key))
-	return _collect_window_breakdowns(rows, project_id=project_id, ledger_rows=ledger, events=events)
+			rows.extend(_native_runs(parts[key]["native"], pricing, key, now=now))
+	return _collect_window_breakdowns(rows, project_id=project_id, ledger_rows=ledger, events=events, now=now)
 
 
 def _usage_project(row):
@@ -1341,13 +1467,13 @@ def _usage_project(row):
 	return M.PROJECTS.of(row[3]) if getattr(M, "PROJECTS", None) else "home"
 
 
-def _native_runs(events, pricing, project_id=""):
+def _native_runs(events, pricing, project_id="", now=None):
 	"""Represent each provider session once for job matching, keeping exact message totals per window."""
 	sessions = {}
 	for provider, row in events:
 		owner = _usage_project(row) if project_id == "" else project_id
 		sessions.setdefault((owner, provider, row[2]), []).append((provider, row))
-	now = time.time()
+	now = time.time() if now is None else now
 	runs = []
 	for (project, provider, sid), items in sessions.items():
 		totals = _store_usage_totals(items, pricing, now)
@@ -1361,7 +1487,7 @@ def _native_runs(events, pricing, project_id=""):
 	return runs
 
 
-def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=None, bucket_seconds=3600, usage_events=None, project_id=None, owners=None):
+def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=None, bucket_seconds=3600, usage_events=None, project_id=None, owners=None, request_windows=None, rolling_series=None):
 	"""Return token buckets of BUCKET_SECONDS (default one hour; 900 = 15 min) for a trailing window, cached per range for dashboard refreshes."""
 	now_ts = time.time() if now is None else float(now)
 	window_days = max(1, int(window_days))
@@ -1371,60 +1497,67 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 	if project_id:
 		cache_key = (cache_key, project_id)
 	end_hour = int(now_ts // bucket_seconds) * bucket_seconds
-	start_hour = end_hour - (hour_count - 1) * bucket_seconds
+	cutoff = now_ts - window_days * 86400 if bucket_seconds == 900 or window_days == 7 else end_hour - (hour_count - 1) * bucket_seconds
+	start_hour = int(cutoff // bucket_seconds) * bucket_seconds
 	if usage_events is None:
 		usage_events = _store_usage_events(start_hour)
+	pricing = getattr(globals().get("M"), "CONFIG", {}).get("pricing")
 	inputs_key = (len(stats_rows or ()), repr((stats_rows or [None])[-1]),
-	              repr(sorted(stats_rows or [], key=lambda r: -float(r.get("fresh") or 0))[:1]), hash(usage_events), hash(tuple((owners or {}).items())))
+	              repr(sorted(stats_rows or [], key=lambda r: -float(r.get("fresh") or 0))[:1]), hash(usage_events), hash(tuple((owners or {}).items())),
+	              request_windows is not None, rolling_series is not None, repr(pricing))
 	cache = _HOURLY_CACHE.get(cache_key)
 	if now is None and cache and cache.get("key") == inputs_key and (now_ts - cache["ts"]) < 15.0:
 		if agent_rows is not None:
 			agent_rows.extend(cache.get("agents", []))
+		if request_windows is not None:
+			request_windows.update(cache["window_rows"])
+		if rolling_series is not None:
+			rolling_series.update(cache["rolling_series"])
 		return cache["data"]
 
-	def _empty_buckets():
-		"""Return one zeroed bucket per hour of the window, keyed by hour start epoch."""
-		out = {}
-		for i in range(hour_count):
-			h = start_hour + i * bucket_seconds
-			out[h] = {
-				"epoch": h,
-				"hour": time.strftime("%H:%M", time.localtime(h)),
-				"iso": time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(h)),
-				"input": 0,
-				"cache_creation": 0,
-				"output": 0,
-				"cache_read": 0,
-				"fresh": 0,
-				"requests": 0,
-			}
-		return out
-
 	reg = _registry()
-	by_prov = {"all": _empty_buckets()}
-	for _p in reg.iter_providers():	# every provider with its own chart series (Provider.CHART_LABEL) is always present
-		if _p.CHART_LABEL:
-			by_prov[_p.NAME] = _empty_buckets()
+	rates = {}
+	cuts = (("24h", now_ts - 86400), ("7d", now_ts - 7 * 86400))
+	window_rows = {}
+	charts = {"main": (cutoff, bucket_seconds, {})}
+	if rolling_series is not None:
+		charts.update({"24h": (cuts[0][1], 900, {}), "7d": (cuts[1][1], 3600, {})})
+	labels = ["all"] + [provider.NAME for provider in reg.iter_providers() if provider.CHART_LABEL]
+	for lo, step, chart in charts.values():
+		chart.update({provider: _chart_buckets(lo, now_ts, step) for provider in labels})
 
-	def _add(prov, ts_epoch, inp, cc, out, cr, reqs=1):
+	def _add(prov, ts_epoch, inp, cc, out, cr, reqs=1, model=None, measured=None):
 		"""Add one request's token counts to the hour bucket of `ts_epoch` for the provider and for "all"."""
-		if ts_epoch is None:
+		if ts_epoch is None or not cutoff <= ts_epoch <= now_ts:
 			return
-		h = int(ts_epoch // bucket_seconds) * bucket_seconds
 		p = str(prov or reg.DEFAULT_PROVIDER).lower()
-		if p not in by_prov:
-			by_prov[p] = _empty_buckets()
 		inp, cc, out, cr, reqs = int(inp or 0), int(cc or 0), int(out or 0), int(cr or 0), int(reqs or 0)
-		for key in ("all", p):
-			b = by_prov[key].get(h)
-			if b is None:
+		if measured is not None and ts_epoch >= cuts[-1][1]:
+			if model not in rates:
+				rates[model] = reg.model_rates(model, pricing) or (0, 0, 0, 0)
+			r_in, r_cr, r_cc, r_out = rates[model]
+			cost = (inp * r_in + cr * r_cr + cc * r_cc + out * r_out) / 1_000_000
+			for key, lo in cuts:
+				if ts_epoch >= lo:
+					part = measured[key]
+					part["fresh"] += inp + cc + out
+					part["total_in"] += inp + cc + cr
+					part["est_usd"] += cost
+					part["sessions"] = 1
+		for lo, step, chart in charts.values():
+			if ts_epoch < lo:
 				continue
-			b["input"] += inp
-			b["cache_creation"] += cc
-			b["output"] += out
-			b["cache_read"] += cr
-			b["fresh"] += inp + cc + out
-			b["requests"] += reqs
+			if p not in chart:
+				chart[p] = _chart_buckets(lo, now_ts, step)
+			h = int(ts_epoch // step) * step
+			for key in ("all", p):
+				b = chart[key][h]
+				b["input"] += inp
+				b["cache_creation"] += cc
+				b["output"] += out
+				b["cache_read"] += cr
+				b["fresh"] += inp + cc + out
+				b["requests"] += reqs
 
 	for prov, (_mid, stamp, _sid, _cwd, _model, inp, cc, out, cr, _usd) in usage_events:
 		if start_hour <= stamp <= now_ts:
@@ -1444,7 +1577,7 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 
 	for s in sessions:
 		s_prov = s.get("provider") or P.DEFAULT_PROVIDER
-		for path, _kind in s.get("files") or []:
+		for path, kind in s.get("files") or []:
 			if project_id:
 				stem = _transcript_key(path).rsplit("/", 1)[-1]
 				if (owners or {}).get((s_prov, stem), s.get("project_id")) != project_id:
@@ -1456,8 +1589,9 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 					continue
 			except OSError:
 				continue
-			parsed_paths.add(os.path.abspath(path))
 			fmt = P.detect_transcript_format(path)
+			measured = None if request_windows is None else {
+				key: dict(fresh=0, total_in=0, est_usd=0.0, sessions=0) for key, _ in cuts}
 			try:
 				if not P.has_usage_lines(fmt):
 					events = _parsed_events(path, fmt, lambda pth, f=fmt: P.parse_transcript(f, pth, include_agents=True))
@@ -1466,12 +1600,18 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 						if ev.get("kind") == "request":
 							_add(s_prov, _iso_to_utc_epoch(ev.get("ts")),
 							     ev.get("input"), ev.get("cache_creation"),
-							     ev.get("output"), ev.get("cache_read"), 1)
+							     ev.get("output"), ev.get("cache_read"), model=ev.get("model"), measured=measured)
 				else:
-					for ts_epoch, inp, cc, out, cr in _claude_usage_rows(path, fmt):
-						_add(s_prov, ts_epoch, inp, cc, out, cr, 1)
+					for ts_epoch, inp, cc, out, cr, *models in _claude_usage_rows(path, fmt):
+						_add(s_prov, ts_epoch, inp, cc, out, cr, model=models[0] if models else None, measured=measured)
 			except Exception:
 				continue
+			parsed_paths.add(os.path.abspath(path))
+			if measured is not None:
+				window_rows[os.path.abspath(path)] = dict(provider=s_prov, kind=kind, file=os.path.abspath(path),
+				                                          session=s.get("sid"), project_id=s.get("project_id", "home"),
+				                                          start=time.strftime("%Y-%m-%dT%H:%M", time.gmtime(os.path.getmtime(path))),
+				                                          _request_windows=measured)
 
 	if not project_id:
 		_evict_usage_rows({p for s in sessions for p, _k in (s.get("files") or [])})
@@ -1481,8 +1621,9 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 	for r in stats_rows or []:
 		fp = r.get("file") or ""
 		r_prov = r.get("provider") or P.DEFAULT_PROVIDER
-		if r_prov not in by_prov:
-			by_prov[r_prov] = _empty_buckets()
+		for lo, step, chart in charts.values():
+			if r_prov not in chart:
+				chart[r_prov] = _chart_buckets(lo, now_ts, step)
 		if fp and os.path.abspath(fp) in parsed_paths:
 			continue
 		if fp and os.path.abspath(os.path.join(M.PROJECT, fp)) in parsed_paths:
@@ -1505,9 +1646,9 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 			r_out = r.get("output")
 			if r_in is None and r_cc is None and r_out is None and r.get("fresh"):
 				r_in = r.get("fresh")
-			_add(r_prov, st_ep, r_in, r_cc, r_out, r.get("cache_read"), r.get("requests") or 1)
+			_add(r_prov, st_ep, r_in, r_cc, r_out, r.get("cache_read"), r["requests"] if "requests" in r else 1)
 
-	ordered = {p: [bm[start_hour + i * bucket_seconds] for i in range(hour_count)] for p, bm in by_prov.items()}
+	ordered = {p: list(buckets.values()) for p, buckets in charts["main"][2].items()}
 	res = (ordered["all"], ordered)
 	# Reuse the existing chart scan. Never copy prompt text into the snapshot or the cache.
 	agents = [dict(row, kind="agent:" + launches.get(aid, "")) for aid, row in contexts.items()]
@@ -1518,9 +1659,49 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 		                   model=launch.get("model") or child.get("model"), effort=launch.get("effort") or child.get("effort")))
 	if agent_rows is not None:
 		agent_rows.extend(agents)
+	if request_windows is not None:
+		request_windows.update(window_rows)
+	rolling = {}
+	if rolling_series is not None:
+		rolling = {key: {p: list(buckets.values()) for p, buckets in charts[key][2].items()}
+		           for key in ("24h", "7d")}
+		rolling.update(now=now_ts)
+		rolling_series.update(rolling)
 	if now is None:
-		_HOURLY_CACHE[cache_key] = {"ts": now_ts, "key": inputs_key, "data": res, "agents": agents}
+		_HOURLY_CACHE[cache_key] = {"ts": now_ts, "key": inputs_key, "data": res, "agents": agents,
+		                          "window_rows": window_rows, "rolling_series": rolling}
 	return res
+
+
+def _chart_buckets(lo, hi, step):
+	"""Initialize timestamped buckets, including partial buckets at the edges."""
+	return {h: dict(epoch=h, hour=time.strftime("%H:%M", time.localtime(h)),
+	                iso=time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(h)),
+	                input=0, cache_creation=0, output=0, cache_read=0, fresh=0, requests=0)
+	        for h in range(int(lo // step) * step, int(hi // step) * step + 1, step)}
+
+
+def _chart_with_ledger(rolling, window, rows):
+	"""Plot ledger-only token estimates once, without changing the cached request series."""
+	series = rolling.get(window, {})
+	if not rows or not series:
+		return series
+	now = rolling["now"]
+	step, period = (900, 86400) if window == "24h" else (3600, 7 * 86400)
+	result = {provider: [dict(bucket) for bucket in buckets] for provider, buckets in series.items()}
+	origin = result["all"][0]["epoch"]
+	for row in rows:
+		stamp = _iso_to_utc_epoch(row.get("start"))
+		if stamp is None or not now - period <= stamp <= now:
+			continue
+		provider = row["provider"]
+		if provider not in result:
+			result[provider] = list(_chart_buckets(now - period, now, step).values())
+		index = (int(stamp // step) * step - origin) // step
+		for key in ("all", provider):
+			result[key][index]["input"] += row["input"]
+			result[key][index]["fresh"] += row["input"]
+	return result
 
 
 AGENT_OUTPUT_MAX_LINES = 200

@@ -111,12 +111,12 @@ if names_rules(str(inp.get("prompt") or "")):
 	model = str(inp.get("model") or "").strip()
 	prov = P.env_provider_hint() or P.DEFAULT_PROVIDER
 	try:
-		tiers = P.model_tiers(CONFIG, {})
+		tiers = P.model_tiers(CONFIG, P.saved_settings(P.state_dir(PROJECT, CONFIG), CONFIG))
 		tier = P.premium_tier(model, prov, tiers) if model and prov in tiers else None
 	except Exception:
 		tier = None
 	if tier and "(reason:" not in (inp.get("prompt") or ""):
-		mid = (P.model_tiers(CONFIG, {}).get(prov) or {}).get("mid", "mid")
+		mid = tiers[prov]["mid"]
 		sys.exit(P.emit_pre_tool_result(proto, denied_reason=(
 			'Blocked: Agent model "%s" is the %s tier. Coding sub-agents use the mid tier (model "%s") unless the brief records a '
 			'justification (`master.py brief JOB --model %s --model-reason TEXT --task N`, MODEL line "(reason: ...)").' % (model, tier, mid, tier))))

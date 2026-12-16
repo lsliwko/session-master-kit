@@ -202,7 +202,8 @@
 
 	// Provider quota probing: cache lifetimes in seconds and own probe commands per provider (argv or command line that prints
 	// the remaining quota). Default: built-in probes.
-	provider_quotas: { codex_cache_ttl_seconds: 30, agy_cache_ttl_seconds: 60, probe_commands: {} },
+	// Set openrouter_free_requests to false to disable the optional daily request count on the OpenCode row.
+	provider_quotas: { codex_cache_ttl_seconds: 30, agy_cache_ttl_seconds: 60, openrouter_free_requests: true, probe_commands: {} },
 
 	// Dashboard: favicon = path of the page icon. Default: the kit's own.
 	// dashboard: { favicon: "docs/favicon.png" },

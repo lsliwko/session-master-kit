@@ -144,6 +144,8 @@ current hard limit (null when unknown). The tuning only recommends; a limit chan
 carry `master_context` (provider-wide hard limit), `master_soft` (provider-wide soft limit) and `agent_context`; they apply to models without
 a limit of their own.
 
+When the verified master is on a mid- or light-tier model, its provider row includes `master_model_warning` with the model, tier, expected models and switch command or guidance.
+
 Copilot CLI and OpenCode usage comes from read-only host SQLite stores and is scoped by the project and its registered copies.
 `by_provider`, `usage_windows` and chart series include that usage. OpenCode's recorded USD cost includes zero-cost calls.
 Copilot's cached account quota may supply `plan`, `resets_at` and `windows` entries with `entitlement`, `remaining`,

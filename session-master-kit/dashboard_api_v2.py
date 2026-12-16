@@ -198,7 +198,9 @@ def _quota_view(q):
 	windows = q.get("windows") or []
 	units = [w["detail"] for w in windows if w.get("detail")]
 	metadata = ["%s: %s" % (label, q[key]) for key, label in (("plan", "Plan"), ("resets_at", "Resets")) if q.get(key)]
-	show_details = bool(units or q.get("store_usage"))
+	if q.get("extra_detail"):
+		metadata.append(q["extra_detail"])
+	show_details = bool(units or q.get("store_usage") or q.get("extra_detail"))
 	if rem is None:
 		details = ["24h: %s ($%s)" % (fmt_k(u24), format(usd24, ",.2f")), "7d: %s ($%s)" % (fmt_k(u7), format(usd7, ",.2f"))]
 		if not q.get("unknown_label") and q.get("source") in (None, "", "none", "local-stats"):
@@ -232,16 +234,31 @@ def _quota_view(q):
 	        "details": details, "show_details": show_details}
 
 
+def _provider_master_model_warning(snap):
+	"""Return (provider, warning) for the verified master of the current Providers panel refresh."""
+	master = snap.get("master") or {}
+	if not master.get("alive"):
+		return None, None
+	lock = D.M.read_lock() or {}
+	if any(lock.get(key) != master.get(key) for key in ("provider", "pid", "fence_token")):
+		return None, None
+	warning = D.M._submod("maintenance").current_master_model_warning(lock, D.M.load_config())
+	return lock.get("provider"), warning
+
+
 def _panel_providers(snap, _args):
 	"""Provider rows in registration order (settings, quota and model views), shared settings and usage per provider."""
 	settings = dict(snap.get("general_settings") or {})
 	catalog = {pc.get("id"): pc for pc in settings.pop("providers_catalog", None) or []}
+	provider, warning = _provider_master_model_warning(snap)
 	rows = []
 	for item in _provider_list():
 		pc = dict(catalog.get(item["id"]) or {}, **item)
 		pc["models"], pc["models_note"] = _models_view(pc)
 		pc["quota_view"] = _quota_view(pc.get("quota"))
 		pc.setdefault("enabled", False)
+		if warning and item["id"] == provider:
+			pc["master_model_warning"] = warning
 		rows.append(pc)
 	return {"settings": settings, "providers": rows,
 	        "by_provider": snap.get("by_provider") or {}, "usage_windows": snap.get("usage_windows") or {}}
@@ -334,7 +351,9 @@ def _task_view(t):
 	if init_est is not None and est is not None and init_est != est:
 		est_txt += f" (was {fmt_dur(init_est)})"
 	parts = [_row_project(t), "Est " + est_txt]
-	if est and state not in ("done", "failed"):
+	if t.get("paused") and state in ("in_progress", "review"):
+		parts.append("Paused in ledger")
+	if est and state not in ("done", "failed", "review"):
 		try:
 			hint = D.M._submod("reporting").estimate_hint(t.get("category"), est)
 		except Exception:
@@ -347,11 +366,11 @@ def _task_view(t):
 		parts.append("Actual " + fmt_dur(t.get("elapsed_seconds") or 0))
 	else:
 		parts.append("Elapsed " + fmt_dur(t.get("elapsed_seconds") or 0))
-		if overdue and rem is not None:
+		if state != "review" and overdue and rem is not None:
 			parts.append("Overdue +" + fmt_dur(abs(rem)))
-		elif rem is not None:
+		elif state != "review" and rem is not None:
 			parts.append("Rem " + fmt_dur(rem))
-		if t.get("eta_display") and t["eta_display"] != "—":
+		if state != "review" and t.get("eta_display") and t["eta_display"] != "—":
 			parts.append("ETA " + str(t["eta_display"]))
 	if t.get("agent_elapsed_s"):
 		active = t.get("agent_active_s")
@@ -413,7 +432,10 @@ def _task_times(t, done_at):
 
 def _task_actions(t):
 	"""Actions the open task T allows now; a task whose only allowed provider cannot be used has no start."""
-	acts = TASK_STATE_ACTIONS.get("waiting" if t.get("waits_for") else t.get("state"), TASK_DEFAULT_ACTIONS)
+	state = t.get("state")
+	if t.get("paused") and state in ("in_progress", "review"):
+		state = "paused"
+	acts = TASK_STATE_ACTIONS.get("waiting" if t.get("waits_for") else state, TASK_DEFAULT_ACTIONS)
 	if t.get("state") != "prerelease":
 		acts += ("block-on-question",)
 	return [a for a in acts if not (a == "start" and t.get("only_provider_blocked"))]
@@ -487,7 +509,8 @@ def _usage(snap, args):
 		raise ApiError(404, "not_found", "no token usage for provider " + provider)
 	hourly = hourly_all[provider] or []
 	quarter = (snap.get("token_usage_24h_15min_by_provider") or {}).get(provider)
-	buckets = quarter if days == 1 and quarter else D._rollup_token_buckets(hourly, days)
+	weekly = (snap.get("token_usage_7d_by_provider") or {}).get(provider) if days == 7 else None
+	buckets = quarter if days == 1 and quarter else D._rollup_token_buckets(weekly or hourly, days, exact=bool(weekly))
 	keys = ("input", "cache_creation", "output", "cache_read", "fresh", "requests")
 	series = [dict({k: int(b.get(k) or 0) for k in keys}, label=b.get("hour") or "", epoch=b.get("epoch")) for b in buckets]
 	totals = {k: sum(row[k] for row in series) for k in keys}

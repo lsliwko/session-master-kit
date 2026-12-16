@@ -767,7 +767,14 @@ def claim(name, session_id=None):
 		except OSError as ex:
 			sys.exit("cannot read or write the fence token (%s). Lock unchanged." % ex)
 		write_lock({"name": name, "pid": me, "lstart": start, "fence_token": fence, "since": time.strftime("%Y-%m-%d %H:%M:%S"), "previous": prev, **ids})
+		stored_name = P.store_project_name(PROJECT, KIT_DIR) if not session_id and "project_name" not in CONFIG else None
 	print(f"MASTER = {name} (pid {me}, fence #{fence}" + (f", provider {prov}" if prov else "") + ")")
+	if stored_name:
+		project_name, settings_path = stored_name
+		CONFIG["project_name"] = project_name
+		if PROJECTS:
+			PROJECTS.rows["home"]["name"] = project_name
+		print(f"Stored project name {project_name!r}. Change project_name in {settings_path}.")
 	plugin_event("master_claim", name=name, pid=me, fence_token=fence, previous_master=old.get("name") if old.get("pid") != me else None,
 	             older_sessions=[p.get("name") for p in prev], lock_path=LOCK, inbox_path=INBOX)	# 10.1.0
 	if session_id:	# inside a hook: no hints, little time

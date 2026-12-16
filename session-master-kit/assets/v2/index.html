@@ -172,6 +172,9 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
               <button class="btn btn-sm" @click="openQuota(pc)">Set quota</button>
             </div>
           </div>
+          <template x-if="pc.master_model_warning"><div class="alert alert-warning d-flex align-items-start gap-2 px-2 py-1 my-2 small" role="status" data-master-model-warning>
+            <span class="flex-shrink-0" aria-hidden="true">⚠</span><span class="text-break" x-text="pc.master_model_warning"></span>
+          </div></template>
           <template x-if="showsBar(pc)"><div class="d-flex align-items-center gap-2 my-1">
             <div role="progressbar" :aria-label="'Quota used of ' + pc.label" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="pc.quota_view.used_pct" class="progress progress-sm flex-fill" :title="'Quota used: ' + pc.quota_view.used_pct + '%'"><div class="progress-bar" :class="'bg-' + pc.quota_view.color" :style="'width:' + pc.quota_view.used_pct + '%'"></div></div>
             <span class="badge flex-shrink-0" :class="'bg-' + pc.quota_view.color + '-lt'" :title="quotaTitle(pc)" x-text="pc.quota_view.label"></span>

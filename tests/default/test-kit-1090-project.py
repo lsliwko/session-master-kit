@@ -42,6 +42,8 @@ class QuestionProject(unittest.TestCase):
 		os.makedirs(os.path.join(self.proj, "docs", "agent-status"))
 		shutil.copytree(KIT, os.path.join(self.proj, "session-master-kit"),
 		                ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "plugins", "briefs", ".state", "session-master-config.json"))
+		with open(os.path.join(self.proj, "session-master-kit", "session-master-config.json"), "w", encoding="utf-8") as f:
+			json.dump({"project_name": None}, f)
 		self.state = os.path.join(self.tmp, "state")
 		os.makedirs(self.state)
 		home = os.path.join(self.tmp, "home")

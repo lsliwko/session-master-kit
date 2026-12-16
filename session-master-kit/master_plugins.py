@@ -21,7 +21,7 @@ BUILTIN_COMMANDS = frozenset((
 	"claim", "status", "who", "am-i", "hook", "post", "inbox", "ack", "proc-add", "agent-add", "agent-run", "agent-message", "agent-done", "tokens", "procs",
 	"proc-wait", "after-demo", "after-demo-watch", "after-demo-list", "after-demo-clear", "demo-open", "q-add", "q-ask", "q-reply", "q-list", "q-asked",
 	"q-answer", "q-done", "q-history", "t-history", "t-trace", "q-reopen", "t-reopen", "ledger-stats", "ledger-import", "t-add", "t-amend", "t-list", "t-status",
-	"t-done", "brief", "brief-check", "keep-list", "close-status", "q-note", "q-picture", "q-edit", "code-agents", "status-all", "archive", "start-load",
+	"t-done", "brief", "brief-check", "brief-launch", "keep-list", "close-status", "q-note", "q-picture", "q-edit", "code-agents", "status-all", "archive", "start-load",
 	"handover-age", "agent-hook", "stop-hook", "version", "stats", "platform-check", "caffeine", "plugins", "plugin-api", "help", "install", "migrate",
 	"prompt-hook", "post-hook", "session-hook", "event-hook",
 	# 10.2.0
@@ -1081,6 +1081,49 @@ def _tool_output_bytes(data, raw):
 	return 0
 
 
+def _agent_draft_nudge(data, raw):
+	"""Warn a sub-agent once after roughly 20k tokens of read output without a recorded edit."""
+	agent = P.hook_agent_id(data) or P.transcript_agent_id(str(data.get("transcript_path") or ""))
+	exempt = CONFIG.get("brief_hook_exempt_types", P.DEFAULT_EXEMPT_AGENT_TYPES)
+	if not agent or str(data.get("agent_type")) in (exempt if isinstance(exempt, (list, tuple)) else P.DEFAULT_EXEMPT_AGENT_TYPES):
+		return None
+	tool = data.get("tool_name")
+	wrote = tool in ("Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch")
+	if wrote:
+		paths = _edit_paths(data)
+		status_dir = PC.path_key(os.path.realpath(os.path.join(REPO, TOOLING.get("status_dir", "docs/agent-status"))))
+		if paths and all(PC.path_key(path).startswith(status_dir.rstrip("/") + "/") for path in paths):
+			return None	# required status check-ins do not count as a draft
+	if not wrote and tool not in ("Read", "Grep", "Glob", "Bash", "WebFetch", "WebSearch"):
+		return None
+	response = data.get("tool_response")
+	if isinstance(response, dict) and (response.get("is_error") or response.get("success") is False):
+		return None
+	size = 0 if wrote else _tool_output_bytes(data, raw)
+	if not wrote and not size:
+		return None
+	key = str(data.get("session_id") or "") + "/" + agent
+	threshold = 80000	# approximate four UTF-8 bytes per token
+	sf = PC.state_files()
+
+	def record(state):
+		"""Accumulate read bytes while the agent has neither edited nor been warned."""
+		before = P.safe_int(state.get(key), 0)
+		if before < 0 or before >= threshold:
+			return None
+		state[key] = -1 if wrote else before + size
+		return state
+
+	try:
+		state = sf.update_json(os.path.join(STATE, "agent-draft.json"), record, wait=sf.HOOK_WAIT, fsync=False)
+	except OSError:
+		return None
+	if state and state[key] >= threshold:
+		return ("SAVE AN EARLY DRAFT: You have read about %s tokens of tool output without an edit. "
+		        "Save a draft of your deliverable or findings before reading further." % format(state[key] // 4, ","))
+	return None
+
+
 def _maybe_auto_reindex(tool, tool_input):
 	"""Opt-in debounced background re-index of doc-search.py / code-search.py after Edit/Write."""
 	ar = CONFIG.get("auto_reindex")
@@ -1129,7 +1172,7 @@ def _maybe_auto_reindex(tool, tool_input):
 
 
 def post_hook():
-	"""10.1.0 / 10.4.0: PostToolUse hook. Runs plugin on_post_tool callbacks + optional large-output nudge & auto-reindex."""
+	"""Run PostToolUse callbacks, agent draft and large-output nudges, and optional auto-reindex."""
 	import types
 	raw = _read_hook_json()
 	if raw is None:
@@ -1156,15 +1199,16 @@ def post_hook():
 	lg = CONFIG.get("large_output_guard")
 	lg_enabled = (lg.get("enabled", True) is not False) if isinstance(lg, dict) else (lg is not False)
 	lg_bytes = int(lg.get("threshold_bytes", 16384)) if isinstance(lg, dict) else 16384
-	nudge = None
+	nudges = [_agent_draft_nudge(data, raw)]
 	if lg_enabled and tool in ("Bash", "Read") and lg_bytes > 0:
 		out_sz = _tool_output_bytes(data, raw)
 		if out_sz >= lg_bytes:
 			kb = out_sz / 1024.0
 			if tool == "Bash":
-				nudge = f"LARGE OUTPUT ({kb:.0f} KB from Bash): consider a `--compact` wrapper script or piping through head/grep to save context tokens."
+				nudges.append(f"LARGE OUTPUT ({kb:.0f} KB from Bash): consider a `--compact` wrapper script or piping through head/grep to save context tokens.")
 			else:
-				nudge = f"LARGE OUTPUT ({kb:.0f} KB from Read): consider `code-search.py` / `doc-search.py` or narrower line ranges to save context tokens."
+				nudges.append(f"LARGE OUTPUT ({kb:.0f} KB from Read): consider `code-search.py` / `doc-search.py` or narrower line ranges to save context tokens.")
+	nudge = "\n".join(filter(None, nudges))
 	if nudge:
 		if P.protocol_has(proto, "queued_nudges"):
 			P.queue_nudge(proto, STATE, data.get("session_id") or "default", nudge)

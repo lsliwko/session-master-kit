@@ -97,6 +97,85 @@ def hook_warning_line():
 		print("WARNING: " + text)
 
 
+def _master_model_key(lock, config=None):
+	"""Return the warning state key for the lock holder when model checks are enabled."""
+	raw = (M.CONFIG if config is None else config).get("task_loop")
+	if not lock or (isinstance(raw, dict) and raw.get("master_model_check") is False):
+		return None
+	sid = lock.get("thread_id") or lock.get("session_id")
+	provider = lock.get("provider")
+	if isinstance(provider, str) and provider and isinstance(sid, str) and sid and sid == os.path.basename(sid):
+		return provider, sid
+	return None
+
+
+def master_model_warning(lock):
+	"""Return the last active model warning of the live lock holder for status output."""
+	key = _master_model_key(lock)
+	if not key:
+		return None
+	path = os.path.join(M.STATE, "master-model.json")
+	_, state, _ = M.P.PC.state_files().load_json(path, dict)
+	entry = (state or {}).get(":".join(key))
+	return entry.get("warning") if isinstance(entry, dict) else None
+
+
+def _master_model_observation(provider, sid, config):
+	"""Return the latest observed model, its tier and any warning for the exact main session."""
+	prov = M.P.get_provider(provider)
+	transcript = prov.request_transcript(M.PROJECT, sid) if prov else None
+	model = M.P.last_model(transcript[0], main_only=True, fmt=transcript[1]) if transcript else ""
+	if not model:
+		return model, None, None
+	tiers = M.P.model_tiers(config, M.P.saved_settings(M.STATE, config))
+	choices = tiers.get(provider, {})
+	top, mid = (choices.get(t, "").lower().replace("_", "-") for t in ("top", "mid"))
+	expected = list(dict.fromkeys(choices[t] for t in ("top", "deep") if choices.get(t)))
+	if not expected or (top and top == mid):
+		return model, None, None
+	tier = M._submod("context_tuning").model_tier(model, provider, tiers)
+	if tier not in ("mid", "light"):
+		return model, tier, None
+	switch = ("Use %s to switch models." % prov.MODEL_SWITCH_COMMAND if prov.MODEL_SWITCH_COMMAND
+	          else "Switch models in the provider's model selector.")
+	line = "Master is using %s (%s tier). Expected a top or deep model (%s). %s" % (model, tier, " or ".join(expected), switch)
+	return model, tier, " ".join(line.split())
+
+
+def current_master_model_warning(lock, config):
+	"""Read the warning for a verified master lock without consulting or changing inbox delivery state."""
+	identity = _master_model_key(lock, config)
+	return _master_model_observation(*identity, config)[2] if identity else None
+
+
+def master_model_step(lock, post):
+	"""Check the live lock holder each task-loop tick and post once per observed run on a mid or light model."""
+	identity = _master_model_key(lock)
+	if not identity:
+		return
+	model, tier, warning = _master_model_observation(*identity, M.CONFIG)
+	path = os.path.join(M.STATE, "master-model.json")
+	state = M._read_state_json(path, dict)
+	key = ":".join(identity)
+	prior = state.get(key)
+	prior = prior if isinstance(prior, dict) else {}
+	if tier in ("top", "deep"):
+		entry = {}
+	elif warning:
+		entry = {"model": model, "warning": warning}
+	else:
+		entry = {"model": prior["model"]} if prior.get("model") else {}
+	if entry == prior:
+		return
+	if warning and model != prior.get("model") and not post("task loop warning: " + warning, lock["fence_token"]):
+		return
+	if entry:
+		state[key] = entry
+	else:
+		state.pop(key)
+	M._write_state_json(path, state)
+
+
 def part_hooks(conf, dry, now):
 	"""Warn when the hooks of the master session are silent; remove heartbeat files older than state_days."""
 	text = hook_warning()

@@ -26,7 +26,7 @@ def bind(master, progress):
 	M, TP = master, progress
 
 
-def _rollup_token_buckets(buckets, days):
+def _rollup_token_buckets(buckets, days, exact=False):
 	"""Aggregate the trailing hourly buckets into daily bars for longer chart ranges."""
 	window = list(buckets or [])[-int(days) * 24:]
 	if days == 1:
@@ -36,7 +36,7 @@ def _rollup_token_buckets(buckets, days):
 		if b.get("epoch") is not None:
 			by_day.setdefault(time.strftime("%Y-%m-%d", time.localtime(b["epoch"])), []).append(b)
 	rolled = []
-	for key in sorted(by_day)[-int(days):]:
+	for key in (sorted(by_day) if exact else sorted(by_day)[-int(days):]):
 		group = by_day[key]
 		row = {"epoch": group[0].get("epoch"), "hour": time.strftime("%b %d", time.localtime(group[0].get("epoch") or 0))}
 		for key2 in ("input", "cache_creation", "output", "cache_read", "fresh", "requests"):

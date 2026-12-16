@@ -584,7 +584,7 @@ def active_summary(state, config):
 	return {"enabled": tune["enabled"], "computed": doc.get("computed") or "", "models": models}
 
 
-def compact_windows(provider, doc, config, settings, P):
+def compact_windows(provider, doc, config, settings, P, state=None):
 	"""Return {model: native auto-compaction window} for the PROVIDER models of the tuning document DOC (Provider.compact_window).
 
 	The hard limit per model is the dashboard's provider_rules.<provider>.master_context when set, else the tuned limit (tuning enabled),
@@ -600,18 +600,24 @@ def compact_windows(provider, doc, config, settings, P):
 	buffer = int(tune["compact_buffer"])
 	ccfg = compact_config(cfg.get("main_context"))
 	native_margin = ccfg["native_margin"] if ccfg["mode"] == "compact" and ccfg["require_idle"] else None
+	active = [row for row in P.agent_context_rows(state) if row.get("provider") == provider] if state else []
+	cap_config = cfg.get("context_cap")
+	estimate = isinstance(cap_config, dict) and cap_config.get("estimate_per_agent") is True
 	out = {}
 	for model, e in sorted((doc.get("models") or {}).items()):
 		if isinstance(e, dict) and e.get("provider") == provider:
 			hard = fixed or (e.get("hard") if tuned_on and e.get("hard") else e.get("ceiling") or 300000)
-			cap = P.agent_limits(cfg, provider, model, settings)[0]	# the window must not cut off a sub-agent before its own limit
+			caps = [row["context_limit"]["tokens"] for row in active if _key_in_name(
+				str(row.get("observed_model") or row.get("requested_model") or row.get("brief_model") or model).lower(), model.lower())]
+			assigned = P.agent_context_ceiling(cfg, model) if estimate else max(caps, default=None)
+			cap = max(P.agent_limits(cfg, provider, model, settings)[0], P.agent_limits(cfg, provider, model, settings, assigned)[0])
 			out[model] = P.get_provider(provider).compact_window(int(hard) + buffer, cap, native_margin)
 	return out
 
 
-def claude_windows(doc, config, settings, P):
+def claude_windows(doc, config, settings, P, state=None):
 	"""Return compact_windows() of the provider "claude" (`context-tune --apply-claude`, config `claude_settings`)."""
-	return compact_windows("claude", doc, config, settings, P)
+	return compact_windows("claude", doc, config, settings, P, state)
 
 
 def tuned_path(state):
@@ -877,7 +883,8 @@ def native_window_update(project, config, provider, model, hard, P):
 		if type(held) is not int:
 			return None
 		cfg = dict(config or {}, context_tuning=dict(tune_config(config), enabled=True))
-		windows = compact_windows(provider, {"models": {model: {"provider": provider, "hard": int(hard), "ceiling": int(hard)}}}, cfg, {}, P)
+		doc = {"models": {model: {"provider": provider, "hard": int(hard), "ceiling": int(hard)}}}
+		windows = compact_windows(provider, doc, cfg, {}, P, P.state_dir(project, cfg))
 		changes = prov.apply_compact_windows(path, windows, P.write_atomic)
 	except (OSError, ValueError, AttributeError, TypeError):
 		return None

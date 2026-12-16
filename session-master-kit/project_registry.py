@@ -1,6 +1,10 @@
 """Route work to registered folders while retaining one local coordination home."""
+import configparser
+import html
 import os
 import re
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 
 def canonical(path):
@@ -24,6 +28,94 @@ def configured_project_name(config):
 		if 0 < len(name) <= 120 and len(name.splitlines()) == 1 and "\0" not in value:
 			return name
 	return None
+
+
+def _slug_name(slug):
+	"""Turn a repository or folder slug into a readable label."""
+	words = re.sub(r"[\W_]+", " ", slug).strip()
+	return configured_project_name({"project_name": words.title()})
+
+
+def _readme_name(project):
+	"""Clean the first Markdown heading, skipping fenced code and badge markup."""
+	try:
+		text = (project / "README.md").read_text(encoding="utf-8-sig")
+	except (OSError, ValueError):
+		return None
+	previous, fence = "", ""
+	for line in re.sub(r"<!--.*?-->", "", text, flags=re.S).splitlines():
+		marker = re.match(r" {0,3}(`{3,}|~{3,})", line)
+		if marker:
+			run = marker[1]
+			if not fence:
+				fence = run
+			elif run.startswith(fence) and not line[marker.end():].strip():
+				fence = ""
+			previous = ""
+			continue
+		if fence:
+			continue
+		atx = re.match(r" {0,3}#{1,6}(?:[ \t]+(.*)|$)", line)
+		if atx:
+			heading = re.sub(r"[ \t]+#+[ \t]*$", "", atx[1] or "")
+			break
+		if previous and re.fullmatch(r" {0,3}(?:=+|-+)[ \t]*", line):
+			heading = previous
+			break
+		previous = line.strip() if not line.startswith(("    ", "\t")) else ""
+	else:
+		return None
+	target = r"(?:\((?:[^()]|\([^()]*\))*\)|\[[^\]]*\])"
+	badge = r"!\[[^\]]*\](?:" + target + r")?"
+	heading = re.sub(r"\[\s*" + badge + r"\s*\](?:" + target + r")?|" + badge, " ", heading)
+	heading = re.sub(r"\[([^\]]+)\]" + target, r"\1", heading)
+	heading = html.unescape(re.sub(r"</?[A-Za-z][^>]*>", "", heading))
+	heading = re.sub(r"(\*\*|__|\*|_|~~|`)(\S(?:.*?\S)?)\1", r"\2", heading)
+	heading = re.sub(r"^[^\w(]+|[^\w)#+]+$", "", " ".join(heading.split())).strip("_ ")
+	if heading.islower() and re.fullmatch(r"\w+(?:[-._]\w+)+", heading):
+		return _slug_name(heading)
+	if any(ch.isalnum() for ch in heading):
+		return configured_project_name({"project_name": heading})
+	return None
+
+
+def _remote_name(project):
+	"""Read local Git metadata for origin or the first remote that yields a label."""
+	git_dir = project / ".git"
+	try:
+		if git_dir.is_file():
+			line = git_dir.read_text(encoding="utf-8").strip()
+			if not line.startswith("gitdir:"):
+				return None
+			git_dir = project / line[7:].strip()
+		common = git_dir / "commondir"
+		if common.is_file():
+			git_dir = git_dir / common.read_text(encoding="utf-8").strip()
+		config = configparser.ConfigParser(interpolation=None, strict=False, delimiters=("=",),
+		                                   allow_no_value=True, inline_comment_prefixes=("#", ";"))
+		config.read(git_dir / "config", encoding="utf-8")
+	except (OSError, ValueError, configparser.Error):
+		return None
+	sections = sorted(config.sections(), key=lambda section: section.lower() != 'remote "origin"')
+	for section in sections:
+		if not re.fullmatch(r'remote\s+".+"', section, re.I):
+			continue
+		url = (config.get(section, "url", fallback="") or "").strip().strip('"')
+		try:
+			path = urlsplit(url).path if "://" in url else url.replace("\\", "/").rsplit(":", 1)[-1]
+		except ValueError:
+			continue
+		slug = unquote(path.rstrip("/").rsplit("/", 1)[-1])
+		name = _slug_name(re.sub(r"\.git$", "", slug, flags=re.I))
+		if name:
+			return name
+	return None
+
+
+def guess_project_name(project):
+	"""Prefer the README heading, then a Git remote, then the folder slug."""
+	folder = Path(project)
+	return _readme_name(folder) or _remote_name(folder) or _slug_name(folder.name)
 
 
 class Registry:

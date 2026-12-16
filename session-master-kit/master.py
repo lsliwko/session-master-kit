@@ -66,12 +66,12 @@ python3 -I session-master-kit/master.py q-cost N [--tokens T] [--usd X] | q-rule
                                                # --batch ID; q-asked N --reason TEXT; q-answer N TEXT --type default-ok|option|free-text|superseded
 python3 -I session-master-kit/master.py report [--daily|--weekly|--monthly|--days D] [--by task|category|kind|model|kit|activity|tool|file|questions|estimates] [--metric tokens|time|usd] [--top N] [--md]
                                                # 10.2.0: what consumes tokens / time / spend; trend vs the previous D days; --md writes a file
-python3 -I session-master-kit/master.py brief JOB [--provider P] [--model M] [--effort LEVEL] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]] [--register-only | --write FILE] [--work-dir DIR | --no-work-dir] [--kind K[,K]]   # Takes an open task number or creates a task for a new job label. Use the resulting tN-prefixed name for agent commands. Without --provider, recommend by kind and cached quota. --write FILE writes the skeleton to FILE (never overwrites). --kind: the agent reads only the hard rules of these kinds
-python3 -I session-master-kit/master.py brief JOB --continue [--model M] [--effort LEVEL] [--model-reason TEXT] [--provider P] [--kind K[,K]] [--from OWNER] [--task N[,N]] [--write FILE] [--no-register]   # the short brief of the agent that continues JOB after `STATUS: HANDOFF` (same status file, work folder, copy, tasks)
+python3 -I session-master-kit/master.py brief JOB [--provider P] [--model M] [--effort LEVEL] [--context-limit TOKENS] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]] [--register-only | --write FILE] [--work-dir DIR | --no-work-dir] [--kind K[,K]]   # Takes an open task number or creates a task for a new job label. Use the resulting tN-prefixed name for agent commands. Without --provider, recommend by kind and cached quota. --write FILE writes the skeleton to FILE (never overwrites). --kind: the agent reads only the hard rules of these kinds
+python3 -I session-master-kit/master.py brief JOB --continue [--model M] [--effort LEVEL] [--context-limit TOKENS] [--model-reason TEXT] [--provider P] [--kind K[,K]] [--from OWNER] [--task N[,N]] [--write FILE] [--no-register]   # the short brief of the agent that continues JOB after `STATUS: HANDOFF` (same status file, work folder, copy, tasks)
 python3 -I session-master-kit/master.py rules [--kind K[,K]] [--list]   # the hard rules for these kinds of job, word for word (tag `[for: art, board]` on a
                                                # rule or heading; kinds = task_categories); --list: one line per rule with its kinds
-python3 -I session-master-kit/master.py brief-check JOB   # exit 1 while the brief file still has <placeholders>
-                                               # from the brief template; 9.3.0: also registers the agent (agent-add) + load WARNING
+python3 -I session-master-kit/master.py brief-check JOB [--file FILE]   # exit 1 while the brief file still has <placeholders>
+python3 -I session-master-kit/master.py brief-launch JOB [--file FILE] [--provider P]   # check and register a ready brief, print Agent input
 python3 -I session-master-kit/master.py keep-list [--names]   # 9.6.0: jobs no cleanup may delete (named in an OPEN question; status says NOT installed / ready to install / waiting)
 python3 -I session-master-kit/master.py close-status --all "REASON" [--min-hours 24] [--dry]   # 9.7.0: close every --list row quiet that long
 python3 -I session-master-kit/master.py close-status JOB "REASON" | close-status --list   # 9.6.0: append a dated line + STATUS: DONE (claim/status-all print it for finished jobs without a STATUS line)
@@ -316,8 +316,10 @@ def _usage_missing(cmd, a):
 		return (cmd + " N", "N (a number, e.g. 12 or %s12)" % cmd[0].upper()) if len(a) != 1 or item_number(a[0]) is None else None
 	if cmd == "q-picture" and (len(a) < 2 or not re.fullmatch(r"[Qq]?[0-9]+", a[0])):
 		return ("q-picture N PATH [PATH ...]", "a question number and at least one picture path")
-	if cmd in ("brief", "brief-check"):
-		return (cmd + " JOB" + (" [--provider P] [--model M] [--effort LEVEL] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2] [--task N[,N]] [--register-only | --write FILE] [--kind K[,K]] [--continue]" if cmd == "brief" else ""), "JOB") \
+	if cmd in ("brief", "brief-check", "brief-launch"):
+		options = {"brief": " [--provider P] [--model M] [--effort LEVEL] [--context-limit TOKENS] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2] [--task N[,N]] [--register-only | --write FILE] [--kind K[,K]] [--continue]",
+		           "brief-check": " [--file FILE]", "brief-launch": " [--file FILE] [--provider P]"}
+		return (cmd + " JOB" + options[cmd], "JOB") \
 			if not a or a[0].startswith("-") else None
 	if cmd == "archive":
 		return ("archive JOB [JOB ...] [--keep-dir] | archive --orphaned-before DATE [--keep-dir]", "JOB") if not a else None

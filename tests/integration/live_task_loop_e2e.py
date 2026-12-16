@@ -232,14 +232,23 @@ class LoopE2E(unittest.TestCase):
 		self.assertEqual(self.fx.loops(), [pid])
 
 	def test_loop_runs_maintenance(self):
-		"""The first round of a loop runs the maintenance as the master: an old statistics row is archived and the line is posted."""
+		"""The first round archives old statistics and logs the result without posting it to the master inbox."""
 		stats = os.path.join(self.fx.state, "session-stats.jsonl")
 		os.makedirs(self.fx.state, exist_ok=True)
 		with open(stats, "w", encoding="utf-8") as f:
 			f.write(json.dumps({"provider": "claude", "start": "2020-01-01 00:00:00", "requests": 1}) + "\n")
 		self.one_loop(self.claim(self.a, "alpha"))
 		line = "task loop: maintenance: archived 1 statistics row(s)"
-		self.assertTrue(wait_for(lambda: [p for p in self.fx.inbox() if line in str(p.get("text"))], 30), self.fx.inbox())
+		def logged():
+			"""Read the plugin log once the loop has created it."""
+			try:
+				with open(os.path.join(self.fx.plugin_state, "plugin.log"), encoding="utf-8") as f:
+					return line in f.read()
+			except FileNotFoundError:
+				return False
+
+		self.assertTrue(wait_for(logged, 30), line)
+		self.assertFalse(any("task loop: maintenance:" in str(p.get("text")) for p in self.fx.inbox()), self.fx.inbox())
 		with open(stats, encoding="utf-8") as f:
 			self.assertEqual([json.loads(l).get("kind") for l in f], ["archive_rollup"])
 

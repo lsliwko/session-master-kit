@@ -49,13 +49,13 @@ class Bucketing(unittest.TestCase):
 	"""_collect_hourly_tokens_24h with bucket_seconds."""
 
 	def test_request_lands_in_its_quarter(self):
-		"""96 buckets of 15 minutes; a stats row at 14:37 lands in the 14:30 bucket and in the hourly 14:00 bucket."""
+		"""The rolling 24h keeps both partial boundary buckets and puts 14:37 in the 14:30 bucket."""
 		M = load("dashboard_metrics")
 		row = {"start": "2026-12-14T14:37:00Z", "input": 100, "cache_creation": 0, "output": 50, "cache_read": 0, "requests": 2,
 		       "provider": "claude", "file": ""}
 		M._HOURLY_CACHE.clear()
 		allq, _ = M._collect_hourly_tokens_24h([row], now=T0 + 600, bucket_seconds=900)
-		self.assertEqual(len(allq), 96)
+		self.assertEqual(len(allq), 97)
 		hit = [b for b in allq if b["requests"]]
 		self.assertEqual([b["hour"] for b in hit], ["14:30"])
 		self.assertEqual(hit[0]["fresh"], 150)

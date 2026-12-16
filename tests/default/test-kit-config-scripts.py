@@ -233,6 +233,7 @@ class ShellScripts(Project):
 
 	def test_add_task_without_a_project_asks_the_master(self):
 		"""Without --project the task is stored as "(master decides)", a post asks for the project, and t-project ends the open state."""
+		self.write(os.path.join(self.kit, "session-master-config.json"), '{"project_name": null}')
 		self.assertEqual(self.master("claim", "cfgtest")[0], 0)
 		env = {k: v for k, v in os.environ.items() if k != "MASTER_TASK_PROJECT"}
 		with mock.patch.dict(os.environ, env, clear=True):

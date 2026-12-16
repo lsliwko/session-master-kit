@@ -25,6 +25,7 @@ version = "1.0.0"
 
 CANONICAL_STATES = ("idle", "in_progress", "blocked", "review", "done", "failed")
 ACTIVE_STATES = frozenset(("in_progress", "review"))
+TIMED_STATES = frozenset(("in_progress",))
 TERMINAL_STATES = frozenset(("done", "failed"))
 
 IMPORTANCE_RANKS = {
@@ -238,6 +239,46 @@ def _init_db(conn):
 			conn.execute("ROLLBACK")
 			raise
 	conn.execute("CREATE INDEX IF NOT EXISTS idx_tph_task ON task_progress_history(task_id, ts)")
+	_remove_review_time(conn)
+
+
+def _remove_review_time(conn):
+	"""Subtract review spans accrued by older versions once, within the current attempt."""
+	if conn.execute("PRAGMA user_version").fetchone()[0] >= 1:
+		return
+	conn.execute("BEGIN IMMEDIATE")
+	try:
+		if conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+			review = {}
+			previous = {}
+			estimates = {}
+			for tid, ts, state, note, est, remaining in conn.execute(
+				"SELECT task_id, ts, state, note, est_seconds, remaining_seconds FROM task_progress_history ORDER BY task_id, ts, id"
+			):
+				if state == "idle" and note in ("Reopened", "Resumed"):
+					review.pop(tid, None)
+				elif tid in previous and previous[tid][1] == "review":
+					review[tid] = review.get(tid, 0) + max(0, ts - previous[tid][0])
+					# A first estimate entered as whole-minute remaining work left an odd-second total.
+					if (previous[tid][2] is None and est and remaining and est % 60 and remaining % 60 == 0
+							and est - remaining >= round(review[tid])):
+						estimates[tid] = (est, est - round(review[tid]))
+				previous[tid] = (ts, state, est)
+			conn.executemany(
+				"UPDATE task_progress SET accumulated_seconds = MAX(0, accumulated_seconds - ?) WHERE task_id = ?",
+				[(seconds, tid) for tid, seconds in review.items()],
+			)
+			conn.execute("UPDATE task_progress SET started_at = NULL, eta_epoch = NULL WHERE state = 'review'")
+			conn.executemany(
+				"UPDATE task_progress SET est_seconds = ?, initial_est_seconds = ? "
+				"WHERE task_id = ? AND est_seconds = ? AND initial_est_seconds = ?",
+				[(fixed, fixed, tid, old, old) for tid, (old, fixed) in estimates.items()],
+			)
+			conn.execute("PRAGMA user_version = 1")
+		conn.execute("COMMIT")
+	except Exception:
+		conn.execute("ROLLBACK")
+		raise
 
 
 def _has_cols(conn, table):
@@ -298,8 +339,9 @@ def compute_view(row, now=None):
 		explicit_flag = stored_pct is not None and int(stored_pct) > 0
 	explicit_pct = stored_pct if explicit_flag else None
 
-	elapsed = acc + (max(0.0, now - float(started_at)) if started_at is not None and state in ACTIVE_STATES else 0.0)
-	has_elapsed_basis = (started_at is not None and state in ACTIVE_STATES) or acc > 0
+	running = started_at is not None and state in TIMED_STATES
+	elapsed = acc + (max(0.0, now - float(started_at)) if running else 0.0)
+	has_elapsed_basis = running or acc > 0
 	elapsed_i = int(round(elapsed))
 
 	remaining_i = None
@@ -326,9 +368,9 @@ def compute_view(row, now=None):
 		if est is not None and est > 0:
 			remaining_f = float(est) - elapsed
 			remaining_i = int(round(remaining_f))
-			if remaining_f < 0:
+			if remaining_f < 0 and state != "review":
 				overdue = True
-			if state in ACTIVE_STATES:
+			if running:
 				eta_epoch = now + remaining_f
 		if explicit_pct is not None:
 			pct = max(0, min(100, int(explicit_pct)))
@@ -418,11 +460,11 @@ def _upsert_task_progress(
 		progress_is_explicit = True
 
 	# Account for elapsed time up to `now` when active
-	if prev_state in ACTIVE_STATES and started_at is not None:
+	if prev_state in TIMED_STATES and started_at is not None:
 		acc += max(0.0, now - float(started_at))
 		started_at = now
 
-	if new_state in ACTIVE_STATES:
+	if new_state in TIMED_STATES:
 		if started_at is None:
 			started_at = now
 		completed_at = None
@@ -430,7 +472,7 @@ def _upsert_task_progress(
 		started_at = None
 		completed_at = now
 	else:
-		# idle or blocked: pause clock
+		# Idle, blocked and review pause the work clock.
 		started_at = None
 		completed_at = None
 
@@ -467,7 +509,7 @@ def _upsert_task_progress(
 
 	eta_epoch = None
 	rem_for_hist = remaining_seconds
-	if new_state in ACTIVE_STATES and new_est is not None:
+	if new_state in TIMED_STATES and new_est is not None:
 		rem_calc = float(new_est) - acc
 		eta_epoch = now + rem_calc
 		if rem_for_hist is None:
@@ -1542,8 +1584,8 @@ def register(api):
 		_notify_mark([text])
 		return True
 
-	def _post_master(text):
-		"""Append to the master inbox (observe-only: no election, unlike master.post); raises when the inbox cannot be written."""
+	def _post_master(text, expected_fence=None):
+		"""Append to the master inbox without election. Return false if EXPECTED_FENCE no longer owns the lock."""
 		M = _main()
 		entry = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "from": "task-loop", "pid": os.getpid(), "text": text}
 		try:
@@ -1555,7 +1597,12 @@ def register(api):
 		os.makedirs(os.path.dirname(M.INBOX), exist_ok=True)
 		with open(M.GUARD, "a+") as guard:
 			M.lock_ex(guard)
+			if expected_fence is not None:
+				if (M.read_lock() or {}).get("fence_token") != expected_fence:
+					return False
+				entry["fence"] = expected_fence
 			_pc().state_files().append_jsonl(M.INBOX, [entry], ensure_ascii=False)
+		return True
 
 	def _finished_due(line):
 		"""False for a finished/orphaned-agent nudge ("agent JOB ...") that was already pushed once (kept for 24 h)."""
@@ -1693,11 +1740,11 @@ def register(api):
 		return not isinstance(saved, dict) or saved.get("token") != tok["token"]
 
 	def _loop_tick(M, lock, since):
-		"""One loop round: revert tasks of finished agents, then post each due push line to the inbox. SINCE maps each line of
+		"""One loop round: revert tasks of finished agents, post due work and log routine notices. SINCE maps each line of
 		the previous round to the time it (re)appeared (None in the first round: every line counts as present all along). A
 		line already posted since it appeared repeats at most every repeat_seconds (an unchanged state); a new line, or one that
 		went away and came back (a changed state), is posted when its last post is older than inbox_gap_seconds. Warning and
-		error lines repeat at most every WARN_GAP_SECONDS. A line is recorded as pushed only after its post succeeded.
+		error lines repeat at most every WARN_GAP_SECONDS. Inbox posts are recorded as pushed only after success.
 		-> (skip reason, lines, error or None, the new SINCE map)."""
 		_reload_config(M)
 		cfg = _loop_settings(M.CONFIG)
@@ -1727,28 +1774,43 @@ def register(api):
 				continue
 			last = _num(seen.get(line))
 			gap = cfg["repeat_seconds"] if last is not None and last >= since[line] else cfg["inbox_gap_seconds"]
-			if line.startswith((WARNING_PREFIX, ERROR_PREFIX)):
+			diagnostic = line.startswith((WARNING_PREFIX, ERROR_PREFIX))
+			if diagnostic:
 				gap = max(gap, WARN_GAP_SECONDS)
 			if not _notify_due(line, gap):
 				continue
-			try:
-				_post_master(line)
-			except Exception as ex:
-				error = "inbox post failed (%s)" % _short_error(ex)
-				continue
+			if diagnostic:
+				api.log(line)
+			else:
+				try:
+					_post_master(line)
+				except Exception as ex:
+					error = "inbox post failed (%s)" % _short_error(ex)
+					continue
 			_notify_mark([line] + _finished_keys([line]))
 		try:
 			sweep = M._submod("work_sweep").loop_step()
 			if sweep:
-				_post_master("task loop: " + sweep)
+				api.log("task loop: " + sweep)
 		except Exception as ex:
-			error = error or "work sweep failed (%s)" % _short_error(ex)
+			failure = "work sweep failed (%s)" % _short_error(ex)
+			api.log("task loop: " + failure)
+			error = error or failure
 		try:
 			upkeep = M._submod("maintenance").loop_step()
 			if upkeep:
-				_post_master("task loop: " + upkeep)
+				api.log("task loop: " + upkeep)
 		except Exception as ex:
-			error = error or "maintenance failed (%s)" % _short_error(ex)
+			failure = "maintenance failed (%s)" % _short_error(ex)
+			api.log("task loop: " + failure)
+			error = error or failure
+		if skip not in ("paused", "task loop disabled"):
+			try:
+				M._submod("maintenance").master_model_step(lock, _post_master)
+			except Exception as ex:
+				failure = "master model check failed (%s)" % _short_error(ex)
+				api.log("task loop: " + failure)
+				error = error or failure
 		return skip, lines, error, since
 
 	def _run_loop(M):

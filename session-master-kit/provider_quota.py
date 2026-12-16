@@ -564,6 +564,7 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 		"plan": (probe.get("plan") or "") if probe else "",
 		"windows": (probe.get("windows") or []) if probe else [],
 		"recovered_note": recovered_note,
+		"extra_detail": pobj.quota_extra(_QUOTA, state_dir, config, now_ts) if pobj is not None else "",
 		"used_24h_tokens": st["tokens_24h"],
 		"used_7d_tokens": st["tokens_7d"],
 		"used_24h_usd": st["usd_24h"],
@@ -573,14 +574,15 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 	}
 
 
-def probe_all_providers(state_dir=None, config=None, general_settings=None, now=None, force_refresh=False, providers=None, usage_stats=None):
+def probe_all_providers(state_dir=None, config=None, general_settings=None, now=None, force_refresh=False, providers=None, usage_stats=None, measured_usage=False):
 	"""Probe quota status for every known provider (10.8.1: or only PROVIDERS, e.g. the enabled ones)."""
 	now_ts = time.time() if now is None else float(now)
 	if state_dir is None or config is None:
 		_proj, def_state, def_cfg = _resolve_project_and_config()
 		state_dir = state_dir or def_state
 		config = config if config is not None else def_cfg
-	stats = _collect_local_stats_usage(state_dir, config=config, now=now_ts)
+	stats = (_collect_local_stats_usage(state_dir, config=config, now=now_ts) if not measured_usage else
+	         {p: dict(tokens_24h=0, tokens_7d=0, usd_24h=0.0, usd_7d=0.0, sessions_7d=0) for p in P.provider_ids()})
 	for pid, usage in (usage_stats or {}).items():
 		if pid in stats:
 			for key in stats[pid]:

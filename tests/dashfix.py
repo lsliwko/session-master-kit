@@ -37,7 +37,8 @@ for _k in ("MASTER_TASK_PROJECT", "CLAUDE_RAG_DIR"):
 MASTER = os.path.join(KIT, "master.py")
 DASH = os.path.join(KIT, "dashboard.py")
 NOW = time.time()
-CONFIG = {"provider_quotas": {"budgets": {"claude": {"weekly_token_budget": 10000000}}}, "context_tuning": {"enabled": True}}
+CONFIG = {"project_name": None, "provider_quotas": {"budgets": {"claude": {"weekly_token_budget": 10000000}}},
+          "context_tuning": {"enabled": True}}
 TUNED = {"computed": "2026-12-14 10:00:00", "models": {"claude-opus-5-5": {"provider": "claude", "hard": 180000, "soft": 120000, "previous": 200000}}}
 
 

@@ -42,7 +42,7 @@ def test_group_rows_exact():
 def test_group_usd_includes_spend_and_priced_tokens():
 	"""Group costs include recorded spend, output and cache reads for matched transcripts."""
 	g = _groups(F.snapshot())
-	assert g["code"]["daily_usd"] == 1.41, g["code"]
+	assert g["code"]["daily_usd"] == 1.35, g["code"]
 	assert g["board"]["daily_usd"] > 0 and g["ui"]["daily_usd"] >= 0 and g["uncategorized"]["daily_usd"] == 0.0
 	assert g["code"]["daily_usd"] == g["code"]["weekly_usd"]
 

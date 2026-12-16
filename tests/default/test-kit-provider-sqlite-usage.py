@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Provider SQLite usage and quota with synthetic databases and a stubbed quota command."""
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
 import datetime
 import importlib
+import io
 import json
 from pathlib import Path
 import sqlite3
@@ -200,6 +201,115 @@ class UsageTests(unittest.TestCase):
 			conn.execute("UPDATE session_message SET time_created = ? WHERE id = 'assistant'", (stamp + 2000,))
 		q = PQ.probe_provider_quota("opencode", str(self.root), {}, now=self.now)
 		self.assertEqual((q["status"], q["remaining_pct"]), ("unknown", None))
+
+
+class OpenRouterTests(unittest.TestCase):
+	"""Exercise the provider, transport and dashboard with an isolated OpenCode data directory."""
+
+	def setUp(self):
+		"""Replace the HTTPS opener and the data directory before any quota probes run."""
+		tmp = tempfile.TemporaryDirectory()
+		self.addCleanup(tmp.cleanup)
+		self.root = Path(tmp.name)
+		self.state = self.root / "state"
+		self.db = self.root / "opencode" / "opencode.db"
+		self.db.parent.mkdir()
+		self.key = "synthetic-openrouter-secret"
+		self.now = 86400 * 20000
+		for target in (patch.object(P.PC, "user_data_dir", return_value=str(self.root)),
+		               patch.object(P.PC, "CA_BUNDLES", ()), patch.object(PQ, "cache_only", return_value=False)):
+			target.start()
+			self.addCleanup(target.stop)
+		build = patch("urllib.request.build_opener")
+		self.build = build.start()
+		self.addCleanup(build.stop)
+		self.open = self.build.return_value.open
+		self.payload = {"free_model_daily_requests": {"used": 9, "limit": 50, "remaining": 41}, "label": self.key}
+		self.open.side_effect = lambda *a, **kw: io.BytesIO(json.dumps({"data": self.payload}).encode())
+
+	def seed(self, active=1, kind="key", integration="openrouter"):
+		"""Add one synthetic credential to the fixture store."""
+		with closing(sqlite3.connect(str(self.db))) as conn, conn:
+			conn.execute("CREATE TABLE IF NOT EXISTS credential(integration_id TEXT, active INTEGER, value TEXT)")
+			conn.execute("INSERT INTO credential VALUES (?, ?, ?)", (integration, active, json.dumps({"type": kind, "key": self.key})))
+
+	def probe(self, delta=0, config=None, **kwargs):
+		"""Check every probe, including failures, for secret disclosure."""
+		output = io.StringIO()
+		with redirect_stdout(output), redirect_stderr(output):
+			q = PQ.probe_provider_quota("opencode", str(self.state), config or {}, now=self.now + delta, _stats={}, **kwargs)
+			view = API._quota_view(q)
+		self.assertNotIn(self.key, output.getvalue() + json.dumps([q, view]))
+		self.assertNotIn(self.key, repr(P.provider("opencode").__dict__))
+		for path in self.state.glob("*"):
+			self.assertNotIn(self.key.encode(), path.read_bytes())
+		return q, view
+
+	def test_active_key_and_cache(self):
+		"""Show the allowance, reject redirects and throttle even forced refreshes."""
+		self.seed()
+		with closing(sqlite3.connect(str(self.db))) as conn:
+			conn.execute("PRAGMA journal_mode=WAL")
+		before = list(self.db.parent.iterdir())
+		q, view = self.probe()
+		self.assertEqual(list(self.db.parent.iterdir()), before)
+		self.assertEqual((q["remaining_pct"], q["status"], view["label"]), (None, "unknown", "No published limit"))
+		self.assertTrue(view["show_details"])
+		self.assertIn("OpenRouter free requests: 41 of 50 left today", view["details"])
+		req = self.open.call_args.args[0]
+		self.assertEqual((req.get_method(), req.full_url), ("GET", "https://openrouter.ai/api/v1/key"))
+		self.assertEqual(req.get_header("Authorization"), "Bearer " + self.key)
+		self.assertLessEqual(self.open.call_args.kwargs["timeout"], 3)
+		self.assertIsNone(self.build.call_args.args[0]().redirect_request(req, None, 302, "", {}, "https://other.invalid/"))
+		self.assertEqual(self.probe(599, force_refresh=True)[1], view)
+		self.assertEqual(self.open.call_count, 1)
+		self.probe(600)
+		self.assertEqual(self.open.call_count, 2)
+
+	def test_missing_inactive_and_wrong_type(self):
+		"""Only an active OpenRouter key can trigger a request."""
+		self.assertFalse(self.probe()[0]["extra_detail"])
+		self.assertFalse(self.db.exists())
+		self.seed(active=0)
+		self.seed(kind="oauth")
+		self.seed(integration="other")
+		self.assertFalse(self.probe()[0]["extra_detail"])
+		self.open.assert_not_called()
+
+	def test_legacy_login_and_switch(self):
+		"""The optional legacy login obeys the same configuration and cache-only mode."""
+		self.db.with_name("auth.json").write_text(json.dumps({"openrouter": {"type": "api", "key": self.key}}), encoding="utf-8")
+		disabled = {"provider_quotas": {"openrouter_free_requests": False}}
+		self.assertFalse(self.probe(config=disabled)[0]["extra_detail"])
+		with patch.object(PQ, "cache_only", return_value=True):
+			self.assertFalse(self.probe()[0]["extra_detail"])
+		self.open.assert_not_called()
+		self.assertTrue(self.probe()[0]["extra_detail"])
+		self.assertFalse(self.probe(config=disabled)[0]["extra_detail"])
+		self.assertEqual(self.open.call_count, 1)
+
+	def test_missing_field_and_network_error(self):
+		"""Missing counts and errors that echo the key stay private and respect the retry interval."""
+		self.seed()
+		self.payload.clear()
+		self.assertFalse(self.probe()[0]["extra_detail"])
+		self.open.side_effect = OSError("request failed " + self.key)
+		for delta in (599, 600, 601):
+			self.assertFalse(self.probe(delta)[0]["extra_detail"])
+		self.assertEqual(self.open.call_count, 2)
+
+	def test_midnight_and_zero_remaining(self):
+		"""Discard yesterday's counts and keep routing unchanged even at zero free requests."""
+		self.seed()
+		self.payload["free_model_daily_requests"].update(used=50, remaining=0)
+		q, view = self.probe(-1)
+		self.assertIn("OpenRouter free requests: 0 of 50 left today", view["details"])
+		baseline, _ = self.probe()
+		self.assertFalse(baseline["extra_detail"])
+		self.assertEqual(self.open.call_count, 1)
+		self.assertEqual(PQ.provider_quota_rank_key("opencode", q), PQ.provider_quota_rank_key("opencode", baseline))
+		with patch.object(P, "detect_provider_available", return_value=True):
+			self.assertEqual(PQ.provider_usable("opencode", str(self.state), {}, {}, "opencode", quota=q), (True, ""))
 
 
 class QuotaTests(unittest.TestCase):

@@ -8,6 +8,27 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 11.7.0 - 2026-12-16
+
+### Added
+
+- The first master claim fills in a missing `project_name` from the README heading, Git remote or project folder and prints where to edit it.
+- Agent briefs require an early saved draft, and the post-tool hook reminds sub-agents that have read about 20,000 tokens without a draft edit.
+- The task loop warns when the master session's latest request uses a mid- or light-tier model.
+- The dashboard Providers panel shows the active master model warning on the master's provider row.
+- The OpenCode row shows remaining daily OpenRouter free requests when available, independently of provider quota and ranking.
+
+### Changed
+
+- The background task loop logs work sweeps, periodic maintenance and routine diagnostics in its plugin log. The master inbox carries actionable task notices.
+- Briefs for text work use the task instructions and prose checks. `brief-launch` checks and registers a ready brief, then prints the resolved Agent settings.
+- Briefs can estimate or set a per-agent context cap, shared by the hook, dashboard and handoff.
+
+### Fixed
+
+- `brief-check` finds briefs written to a custom path with `brief --write`.
+- The dashboard uses published model rates and recorded cache and output counts for cost estimates, aligns usage windows by request time, shows live Codex usage, and corrects elapsed time and status on task cards.
+
 ## 11.6.0 - 2026-12-16
 
 ### Added

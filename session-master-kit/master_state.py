@@ -134,10 +134,12 @@ def infer_tasks(name, what=""):
 	return (nums, src) if nums else ([], None)
 
 
-def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False, tasks=None, work_dir=None, job_kind=None, fresh=False, provider=None, model=None, effort=None, prompt=""):
+def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False, tasks=None, work_dir=None, job_kind=None, fresh=False, provider=None, model=None, effort=None, prompt="", brief_path=None, context_limit=None):
 	"""tasks (10.2.0): task numbers the agent works on; kept from an earlier entry of the same agent when not given, else read from the
 	job name or the description (infer_tasks; entry field tasks_from). job_kind: the brief's kind (agent-done default kind).
 	work_dir: absolute path of the agent's work folder (`archive` removes it); kept from an earlier entry when not given.
+	brief_path: the original brief's custom path, kept when the agent hook merges into the entry.
+	context_limit: an assigned token cap and reason. An empty mapping clears a prior assignment.
 	Re-registering a finished job starts a new run and supersedes any final status from its previous run.
 	fresh: a new agent continues the job; the agent id and the start time of the earlier entry are not kept."""
 	me = me or session_pid()
@@ -150,6 +152,8 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 		old = read_procs()
 		prev = [e for e in old if _same_agent(e, name, status, agent_id)]
 		procs = [e for e in old if not _same_agent(e, name, status, agent_id)]
+		if by == "agent-hook" and prev and prev[0].get("brief_path"):
+			name = prev[0]["agent"]
 		entry = {"kind": "agent", "agent": name, "pid": me, "lstart": start, "owner": owner, "what": what,
 		         "status": status, "added": time.strftime("%Y-%m-%d %H:%M:%S")}
 		final = bool(prev and status_final(status))
@@ -184,6 +188,13 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 		wd = work_dir or next((p["work_dir"] for p in prev if p.get("work_dir")), None)
 		if wd:
 			entry["work_dir"] = wd
+		bp = brief_path or next((p["brief_path"] for p in prev if p.get("brief_path")), None)
+		if bp:
+			entry["brief_path"] = bp
+		if context_limit is None:
+			context_limit = P.brief_context_limit(prompt) or (prev[0].get("context_limit") if prev and not fresh else None)
+		if context_limit:
+			entry["context_limit"] = context_limit
 		source = _submod("agent_metadata").Sources()
 		provider, model, jk = source.resolve({}, entry, prompt=prompt, use_transcript=False)
 		for key, value in (("provider", provider), ("brief_model", model), ("job_kind", jk)):
@@ -1629,6 +1640,10 @@ def status():
 	verified = state == "alive" and me == lock.get("pid") and not _owner_mismatch(lock, me)
 	print(f"this session pid {me}: {'MASTER' if verified else 'not master'}")
 	_submod("maintenance").hook_warning_line()
+	if state == "alive":
+		warning = _submod("maintenance").master_model_warning(lock)
+		if warning:
+			print("WARNING: " + warning)
 	other = _submod("machine_runs").other_masters_line()
 	if other:
 		print(other)

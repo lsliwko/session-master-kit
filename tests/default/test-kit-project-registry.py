@@ -242,7 +242,7 @@ class Projects(unittest.TestCase):
 				groups = {r["group"]: r["daily_tokens"] for r in view["tokens_by_task_group"]}
 				self.assertEqual(sum(groups.values()), expected)
 				self.assertEqual(groups.get("code"), 33 if key == "extra" else None)
-			self.assertEqual(parsed.call_count, 2)
+			self.assertEqual(parsed.call_count, 1)
 			self.assertIs(d.project_snapshot(snap, "all"), snap)
 			parts, tasks, _ = d._metrics._project_usage(stats, native)
 			total = d._metrics._project_windows(parts, tasks, m.CONFIG.get("pricing"))

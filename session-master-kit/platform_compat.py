@@ -938,19 +938,37 @@ def split_command(spec):
 CA_BUNDLES = ("/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt")	# macOS/BSD, Debian, RHEL
 
 
-def urlopen_https(url, timeout=60, opener=None):
+def urlopen_https(url, timeout=60, opener=None, headers=None):
 	"""urllib.request.urlopen(URL) that verifies certificates: first with the default SSL context, then with each system CA bundle in
 	CA_BUNDLES that exists (Python builds without installed CA certificates fail the default context). Verification is never disabled.
 	OPENER(url, timeout, context) is a test hook (default urlopen). Non-https URLs go straight to urlopen. Raises OSError naming the
-	fix when every option fails certificate verification."""
+	fix when every option fails certificate verification. Requests with HEADERS require HTTPS and reject redirects."""
 	import ssl
 	import urllib.error
 	import urllib.request
 
+	class NoRedirect(urllib.request.HTTPRedirectHandler):
+		"""Refuse redirects for requests carrying private headers."""
+
+		def redirect_request(self, *args):
+			"""Let urllib report the redirect as an HTTP error."""
+			return None
+
+	request = url
+	if headers:
+		if not str(url).lower().startswith("https://"):
+			raise ValueError("Request headers require HTTPS")
+		request = urllib.request.Request(url)
+		for name, value in headers.items():
+			request.add_unredirected_header(name, value)
+
 	def call(ctx):
 		"""One urlopen attempt with the SSL context CTX."""
 		if opener is not None:
-			return opener(url, timeout, ctx)
+			return opener(request, timeout, ctx)
+		if headers:
+			client = urllib.request.build_opener(NoRedirect, urllib.request.HTTPSHandler(context=ctx))
+			return client.open(request, timeout=timeout)
 		return urllib.request.urlopen(url, timeout=timeout, context=ctx)
 
 	if not str(url).lower().startswith("https:"):

@@ -36,6 +36,10 @@ class GptProvider(Provider):
 	EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 	TIERS = {"top": "gpt-6.3-astra", "mid": "gpt-6.2-sol", "light": "gpt-6-luna", "deep": "gpt-6.3-astra"}
 	PRICING = {
+		"gpt-6.3-astra": (8.0, 0.40, 10.0, 40.0),
+		"gpt-6.2-sol": (2.0, 0.10, 2.50, 10.0),
+		"gpt-6.1-terra": (1.0, 0.05, 1.25, 5.0),
+		"gpt-6-luna": (0.10, 0.01, 0.125, 0.50),
 		"gpt-6": (1.25, 0.125, 1.25, 10.0),
 		"gpt-5-mini": (0.25, 0.025, 0.25, 2.0),
 		"gpt-5-nano": (0.05, 0.005, 0.05, 0.4),
@@ -51,6 +55,7 @@ class GptProvider(Provider):
 	INSTRUCTION_FILES = ("AGENTS.md",)
 	SKILL_LABEL = "OpenAI Codex"
 	COMPACT_COMMAND = "/compact"
+	MODEL_SWITCH_COMMAND = "/model"
 	COMPACT_SETTING = "model_auto_compact_token_limit = <hard> in the Codex config.toml"
 	MODEL_WINDOWS = {"gpt-6": 272000, "gpt-6.2-sol": 500000, "gpt-6.1-sol": 500000, "gpt-6.1-terra": 500000,
 	                 "gpt-5": 400000, "codex": 400000, "o3": 200000}
@@ -578,6 +583,22 @@ class GptProvider(Provider):
 		d = os.path.join(os.path.expanduser("~"), ".codex", "sessions")
 		return d if os.path.isdir(d) else None
 
+	def request_transcript(self, project_dir, session_id):
+		"""Find the rollout named for the lock holder's exact thread or session ID and cache a successful lookup."""
+		folder = self._sessions_dir()
+		if not folder:
+			return None
+		key = folder, session_id
+		cached_key, path = getattr(self, "_request_path", (None, None))
+		if cached_key != key or not os.path.isfile(path):
+			pattern = os.path.join(glob.escape(folder), "**", "*" + glob.escape(session_id) + ".jsonl")
+			path = next((p for p in glob.iglob(pattern, recursive=True)
+			             if self.P.is_session_key(os.path.basename(p)[:-6], session_id) and os.path.isfile(p)), None)
+			if not path:
+				return None
+			self._request_path = key, path
+		return path, "codex"
+
 	def discover(self, project_dir):
 		"""Return the Codex session records of PROJECT_DIR (same shape as the claude provider's discover)."""
 		sessions = []
@@ -651,9 +672,7 @@ class GptProvider(Provider):
 			if folder and path:
 				path = os.path.join(folder, path)
 			elif folder and session_id:
-				paths = glob.iglob(os.path.join(folder, "**", "*" + glob.escape(session_id) + ".jsonl"), recursive=True)
-				path = next((p for p in paths if self.P.is_session_key(os.path.basename(p)[:-6], session_id)
-				             and self.P.transcript_fits_project(p, project_dir, head_bytes=32768)), None)
+				path = self._session_transcript(session_id, (project_dir,))
 			else:
 				path = None
 		if path:
@@ -668,10 +687,19 @@ class GptProvider(Provider):
 				return len(events), dict(latest) if latest else None
 		return super().compaction_summary(project_dir, session_id, log_path=log_path)
 
+	def _session_transcript(self, session_id, roots):
+		"""Find an exact Codex rollout in one of the allowed working folders."""
+		folder = self._sessions_dir()
+		if folder and session_id:
+			paths = glob.iglob(os.path.join(folder, "**", "*" + glob.escape(session_id) + ".jsonl"), recursive=True)
+			return next((p for p in paths if self.P.is_session_key(os.path.basename(p)[:-6], session_id)
+			             and any(self.P.transcript_fits_project(p, root, head_bytes=32768) for root in roots)), None)
+		return None
+
 	def model_from_record(self, fmt, r, main_only):
 		"""Model id of the transcript record R (a turn_context): a 1-tuple, or None."""
 		p = r.get("payload") if isinstance(r.get("payload"), dict) else {}
-		if r.get("type") == "turn_context" and p.get("model"):
+		if r.get("type") == "turn_context" and p.get("model") and p["model"] != "<synthetic>":
 			return (str(p["model"]),)
 		return None
 

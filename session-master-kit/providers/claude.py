@@ -37,10 +37,24 @@ class ClaudeProvider(Provider):
 	INSTRUCTION_FILES = ("CLAUDE.md",)
 	TIERS = {"top": "opus", "mid": "sonnet", "light": "haiku", "deep": "fable"}
 	PRICING = {
-		"opus": (15.0, 1.5, 18.75, 75.0),
-		"fable": (15.0, 1.5, 18.75, 75.0),	# default deep tier of the claude provider; priced like the top tier unless config "pricing" says otherwise
-		"sonnet": (3.0, 0.3, 3.75, 15.0),
-		"haiku": (0.8, 0.08, 1.0, 4.0),
+		"opus": (4.0, 0.20, 5.0, 20.0),
+		"fable": (8.0, 0.20, 10.0, 40.0),
+		"sonnet": (2.0, 0.10, 2.50, 10.0),
+		"haiku": (0.10, 0.01, 0.125, 0.50),
+		"opus-5": (5.0, 0.50, 6.25, 25.0),
+		"opus-5-5": (4.0, 0.20, 5.0, 20.0),
+		"opus-4": (15.0, 1.50, 18.75, 75.0),
+		**{"opus-4-" + minor: (5.0, 0.50, 6.25, 25.0) for minor in ("5", "6", "7", "8")},
+		"fable-5": (10.0, 1.0, 12.50, 50.0),
+		"fable-5-1": (10.0, 0.25, 12.50, 50.0),
+		"fable-5-2": (8.0, 0.20, 10.0, 40.0),
+		"sonnet-5": (2.0, 0.20, 2.50, 10.0),
+		"sonnet-5-5": (2.0, 0.10, 2.50, 10.0),
+		"sonnet-4": (3.0, 0.30, 3.75, 15.0),
+		"haiku-4-5": (1.0, 0.10, 1.25, 5.0),
+		"3-5-haiku": (0.8, 0.08, 1.0, 4.0),
+		"3-5-sonnet": (3.0, 0.30, 3.75, 15.0),
+		"3-7-sonnet": (3.0, 0.30, 3.75, 15.0),
 	}
 	KNOWN_MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]
 	EXEMPT_AGENT_TYPES = ("web-fetch", "claude-code-guide", "statusline-setup", "Explore")
@@ -55,6 +69,7 @@ class ClaudeProvider(Provider):
 	SKILL_PATH = ".claude/skills/session-master-handover/SKILL.md"
 	SKILL_LABEL = "Claude Code"
 	COMPACT_COMMAND = "/compact"
+	MODEL_SWITCH_COMMAND = "/model"
 	COMPACT_SETTING = "modelSettings.<model>.autoCompactWindow in .claude/settings.local.json (>= 100000; `context-tune --apply-claude`)"
 	COMPACT_SETTINGS_FILE = os.path.join(".claude", "settings.local.json")
 	COMPACT_MARGIN = 35000	# Claude Code compacts about 33k tokens below the window (400k -> ~367k); rounded up
@@ -142,6 +157,11 @@ class ClaudeProvider(Provider):
 		return os.environ.get("CLAUDE_TRANSCRIPTS_DIR") or os.path.join(
 			os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"),
 			"projects", re.sub(r"[^A-Za-z0-9]", "-", project_dir))
+
+	def request_transcript(self, project_dir, session_id):
+		"""Look up the named main transcript directly in the project's Claude transcript folder."""
+		path = os.path.join(self.transcript_dir(project_dir), session_id + ".jsonl")
+		return (path, "claude") if os.path.isfile(path) and not self.is_agent_transcript(path) else None
 
 	def discover(self, project_dir):
 		"""Return the Claude Code session records of PROJECT_DIR: {provider, sid, main_path, mtime, files: [(path, kind)]}."""
@@ -772,7 +792,7 @@ class ClaudeProvider(Provider):
 		return None
 
 	def usage_rows(self, fmt, lines):
-		"""Yield (message id, timestamp, input, cache creation, output, cache read) of the assistant records with usage in LINES.
+		"""Yield (message id, timestamp, input, cache creation, output, cache read, model) for assistant usage in LINES.
 
 		Lines without a "usage" key are not parsed; a streamed message repeats its id on every record.
 		"""
@@ -789,7 +809,7 @@ class ClaudeProvider(Provider):
 			u = m.get("usage")
 			if u:
 				yield (m.get("id"), r.get("timestamp"), u.get("input_tokens"), u.get("cache_creation_input_tokens"), u.get("output_tokens"),
-				       u.get("cache_read_input_tokens"))
+				       u.get("cache_read_input_tokens"), m.get("model"))
 
 	def record_items(self, r):
 		"""Return the message parts of an assistant or user record; progress, system and snapshot records have none."""

@@ -159,7 +159,7 @@ def retune_if_stale(now=None):
 		target = T.compact_config(CFG)["claude_settings"]
 		if target:
 			path = target if os.path.isabs(target) else os.path.join(PROJECT, target)
-			T.apply_claude_windows(path, T.claude_windows(doc, _FULL_CFG, P.saved_settings(STATE, _FULL_CFG), P), P.write_atomic)
+			T.apply_claude_windows(path, T.claude_windows(doc, _FULL_CFG, P.saved_settings(STATE, _FULL_CFG), P, STATE), P.write_atomic)
 		return doc
 	except Exception:
 		return None

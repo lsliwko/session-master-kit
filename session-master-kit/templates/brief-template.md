@@ -10,7 +10,7 @@ Copy, fill every section, keep it tight. The master checks the result against se
   Registered top/deep agents need an existing `--task N` and a specific `--model-reason "why"` (20–500 characters).
   Use `--provider P` when the target differs from the master. The task history records each justification.
 - ONE OWNER AGENT PER JOB while its feedback loop lasts: send the user's next correction to that agent (SendMessage) while its history is
-  < ~200k tokens and the job is the same; FRESH agent (pointing at the status file) above that, when orphaned, or for a different job.
+  below the brief's context limit and the job is the same. Start a fresh agent after a handoff, when orphaned, or for a different job.
 - Start agents as soon as each has its own copy or a disjoint claimed file set and resource limits allow it. For edits in the
   shared tree, claim the paths with `master.py lock-files JOB PATH...`. Send follow-up edits for a held file or asset to its
   owner. If another job must wait, name the file and owner in the handover or the `t-block` reason.
@@ -43,6 +43,7 @@ Copy, fill every section, keep it tight. The master checks the result against se
 
 2. GOAL in one sentence + what DONE looks like.
    Design before coding. For large work, plan two ordered steps or two jobs so design precedes implementation.
+   After the first focused reads, save an early draft of the deliverable or findings in the WORK DIR or an authorized output file before reading broadly.
    Answer open judgement calls before implementation and record them in the brief.
    Name the <file paths and line ranges to read or edit>.
 
@@ -68,8 +69,6 @@ Copy, fill every section, keep it tight. The master checks the result against se
    the stall check watches it); <OWN_CACHE_VAR>=that dir; never the shared output folder; nice -n 20; one heavy job
    at a time: start long tests and benchmarks with `python3 -I session-master-kit/master.py heavy run -- COMMAND` (it waits for its turn
    on this machine, also behind other projects). Review items only for the user into <review folder>/<job>/.
-   CONTEXT: above ~200k tokens (opt-in `context-cap-hook.py`), with more than a few steps left, log finished steps, changed files,
-   next command and running processes. End the status file with `STATUS: HANDOFF` and report. Continue with `master.py brief JOB --continue`.
    PITFALL: source edits go through the Edit tool. Use scripted rewrites only for byte-safe data files.
 
 7. REPORT: exactly this 6-line format, one line each, no extra prose (details go into the status file):

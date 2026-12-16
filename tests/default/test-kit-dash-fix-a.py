@@ -49,9 +49,9 @@ with open(os.environ["MASTER_LEDGER_FILE"], "w", encoding="utf-8") as f:
 
 
 def test_group_usd_from_tokens_events():
-	"""T145 #1: a tokens event with a priced model gives the group USD (1M sonnet input tokens = $3)."""
+	"""T145 #1: a tokens event with a priced model gives the group USD (1M Sonnet 5.5 input tokens = $2)."""
 	rows = {r["group"]: r for r in DM._collect_window_breakdowns([])["by_task_group"]}
-	assert rows["kit"]["daily_usd"] == 3.0 and rows["kit"]["weekly_usd"] == 3.0, rows
+	assert rows["kit"]["daily_usd"] == 2.0 and rows["kit"]["weekly_usd"] == 2.0, rows
 
 
 def test_unattributed_row_adds_up():

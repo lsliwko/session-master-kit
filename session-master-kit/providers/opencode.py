@@ -90,6 +90,76 @@ class OpencodeProvider(Provider):
 		"""Use the recorded rate-limit signal when available."""
 		return self.quota_offline(quota, now), ""
 
+	def _openrouter_key(self):
+		"""Read the active API key without retaining credential rows in the usage cache."""
+		def read(conn, since):
+			"""Restrict the query to active OpenRouter credentials."""
+			return conn.execute("SELECT value FROM credential WHERE integration_id='openrouter' AND active=1")
+
+		path = self._usage_db_path()
+		for (value,) in self._usage_db_rows(path, 0, read, cache_rows=False):
+			try:
+				entry = json.loads(value)
+			except (TypeError, ValueError, RecursionError):
+				continue
+			if isinstance(entry, dict) and entry.get("type") == "key" and isinstance(entry.get("key"), str) and entry["key"]:
+				return entry["key"]
+		auth = self.P.PC.state_files().read_json(path.with_name("auth.json"), {}, dict)
+		entry = auth.get("openrouter")
+		if isinstance(entry, dict) and entry.get("type") in ("api", "key") and isinstance(entry.get("key"), str):
+			return entry["key"]
+		return ""
+
+	def _openrouter_counts(self, data):
+		"""Select only valid integer request counts from an API response or cache entry."""
+		if isinstance(data, dict):
+			left, limit = data.get("remaining"), data.get("limit")
+			if type(left) is int and type(limit) is int and 0 <= left <= limit:
+				return {"remaining": left, "limit": limit}
+		return {}
+
+	def _openrouter_request(self, key):
+		"""Fetch the UTC daily allowance. Discard all response metadata and transport diagnostics."""
+		try:
+			with self.P.PC.urlopen_https("https://openrouter.ai/api/v1/key", timeout=3,
+			                             headers={"Authorization": "Bearer " + key}) as response:
+				data = json.loads(response.read(65536))
+			return self._openrouter_counts(data["data"]["free_model_daily_requests"])
+		except Exception:
+			# Transport exceptions may contain request headers.
+			return {}
+
+	def quota_extra(self, quota, state_dir, config, now):
+		"""Show the OpenRouter daily allowance independently of OpenCode's own quota."""
+		settings = (config or {}).get("provider_quotas")
+		if not state_dir or (isinstance(settings, dict) and settings.get("openrouter_free_requests") is False):
+			return ""
+		path = str(pathlib.Path(state_dir) / "openrouter-free-requests.json")
+		files = self.P.PC.state_files()
+		try:
+			with files.locked(path, wait=0.05):
+				entry = files.read_json(path, {}, dict)
+				stamp = entry.get("fetched_at")
+				if type(stamp) in (int, float) and -600 < now - stamp < 600:
+					# Never display yesterday's allowance or bypass the cooldown at UTC midnight.
+					counts = self._openrouter_counts(entry) if stamp <= now and stamp // 86400 == now // 86400 else {}
+				else:
+					if quota.cache_only():
+						return ""
+					key = self._openrouter_key()
+					if not key or not re.fullmatch(r"[!-~]+", key):
+						return ""
+					# Reserve the interval before sending, including failed and interrupted requests.
+					self.P.write_atomic(path, json.dumps({"fetched_at": now}))
+					counts = self._openrouter_request(key)
+					if counts:
+						self.P.write_atomic(path, json.dumps(dict(counts, fetched_at=now)))
+		except (OSError, ValueError, OverflowError, RecursionError):
+			return ""
+		if not counts:
+			return ""
+		return "OpenRouter free requests: {remaining} of {limit} left today".format(**counts)
+
 	def _json_extract(self, raw, *keys):
 		"""Fallback for SQLite builds without JSON functions, projecting only the requested keys."""
 		try:

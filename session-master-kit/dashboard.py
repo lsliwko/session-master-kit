@@ -265,7 +265,7 @@ def _save_model_limits(provider, models):
 	return True, dict(message="Limits applied: " + msg, models=_model_limit_rows(provider, P.saved_settings(M.STATE, M.CONFIG)), windows=windows)
 
 
-def _read_general_settings(master_provider=None, usage_stats=None):
+def _read_general_settings(master_provider=None, usage_stats=None, native_providers=()):
 	"""Load project general settings (allowed session providers, per-provider task rules & instructions)."""
 	lock = M.read_lock() or {}
 	mp = (master_provider or lock.get("provider") or P.env_provider_hint() or P.DEFAULT_PROVIDER).strip().lower()
@@ -302,7 +302,8 @@ def _read_general_settings(master_provider=None, usage_stats=None):
 	cross_provider_allowed = (len(effective) > 1) or (effective != [mp])
 	cfg_tiers = P.model_tiers(M.CONFIG, raw)
 	cfg_efforts = P.model_tier_efforts(M.CONFIG, raw)
-	quotas = PQ.probe_all_providers(state_dir=M.STATE, config=M.CONFIG, general_settings=raw, usage_stats=usage_stats) if PQ is not None else {}
+	quotas = PQ.probe_all_providers(state_dir=M.STATE, config=M.CONFIG, general_settings=raw, usage_stats=usage_stats,
+	                               measured_usage=usage_stats is not None) if PQ is not None else {}
 	thresholds = (
 		PQ.resolve_thresholds(config=M.CONFIG, general_settings=raw)
 		if PQ is not None else {"warn_below_pct": 20.0, "block_below_pct": 5.0, "skip_exhausted": True}
@@ -340,7 +341,7 @@ def _read_general_settings(master_provider=None, usage_stats=None):
 			"resets_at": "", "source": "none", "detail": "", "used_24h_tokens": 0, "used_7d_tokens": 0,
 			"used_24h_usd": 0.0, "used_7d_usd": 0.0, "has_override": False,
 		}
-		if usage_stats and pid in usage_stats:
+		if pid in native_providers:
 			q["store_usage"] = True
 		if pid in effective and q.get("status") in ("exhausted", "low"):
 			lbl = _PROVIDER_LABELS.get(pid, pid)
@@ -704,6 +705,7 @@ def _load_task_progress_db():
 				try:	# revert tasks still in_progress for a finished agent (best effort, own writable connection)
 					w = sqlite3.connect(db_path, timeout=2.0, isolation_level=None)
 					try:
+						TP._remove_review_time(w)
 						TP.reconcile_owners(w, os.path.join(M.STATE, "procs.json"), M.REPO)
 					finally:
 						w.close()
@@ -858,11 +860,12 @@ def _collect_task_usage_by_id(stats_rows=None):
 		except Exception:
 			evs = []
 
-	if evs and stats_rows:
+	if stats_rows or evs:
 		ledger_rows = M._jsonl(M.LEDGER)
 		links = _metrics._run_links(stats_rows, ledger_rows)
 		labels, matched = _metrics._match_token_runs(stats_rows, ledger_rows, links)
 		evs = _metrics._task_events_with_run_tokens(evs, ledger_rows, matched, stats_rows, labels, links)
+		evs = _metrics._task_events_with_run_seconds(evs)
 
 	per_task = {}
 	for ev in evs:
@@ -878,17 +881,26 @@ def _collect_task_usage_by_id(stats_rows=None):
 			"seconds": 0,
 			"models": {},
 			"agents": [],
+			"charges": [],
+			"paused_at": None,
+			"latest_agent_start": None,
 		})
 		etype = ev.get("event")
 		if etype == "done":
 			st["done_ev"] = ev
 		elif etype == "reopen":
 			st["done_ev"] = None
+		elif etype == "pause" or (etype == "status" and str(ev.get("text") or "").lower().startswith("paused")):
+			st["paused_at"] = M._epoch(ev.get("ts"))
+		elif etype == "resume":
+			st["paused_at"] = None
 		elif etype == "tokens":
 			tok = int(ev.get("tokens") or 0)
 			sec = int(ev.get("seconds") or 0)
 			st["tokens"] += tok
 			st["seconds"] += sec
+			if tok or "_run_usd" in ev:
+				st["charges"].append(ev)
 			mk = str(ev.get("model_id") or ev.get("model") or "").strip()
 			if mk and tok > 0:
 				st["models"][mk] = st["models"].get(mk, 0) + tok
@@ -897,6 +909,9 @@ def _collect_task_usage_by_id(stats_rows=None):
 			ag = str(ev.get("agent") or "").strip()
 			if ag and ag not in st["agents"]:
 				st["agents"].append(ag)
+			if ag and sec > 0 and (ended := M._epoch(ev.get("ts"))) is not None:
+				start = ended - int(ev.get("total_seconds") or sec)
+				st["latest_agent_start"] = max(st["latest_agent_start"] or start, start)
 
 	done_per_session = {}
 	for tid, st in per_task.items():
@@ -945,22 +960,16 @@ def _collect_task_usage_by_id(stats_rows=None):
 		tokens_session_tasks = 0
 		tokens_models = dict(st["models"])
 
-		if st["tokens"] > 0:
+		if st["tokens"] > 0 or any("_run_usd" in ev for ev in st["charges"]):
 			tokens_total = st["tokens"]
 			tokens_source = "ledger"
-			if tokens_models:
-				tokens_est_usd = round(
-					sum(
-						float(P.estimate_usd({"model": m, "input": tok, "cache_read": 0, "cache_creation": 0, "output": 0}, pricing) or 0.0)
-						for m, tok in tokens_models.items() if tok > 0
-					),
-					4,
-				)
-			elif completed_model:
-				tokens_est_usd = round(
-					float(P.estimate_usd({"model": completed_model, "input": tokens_total, "cache_read": 0, "cache_creation": 0, "output": 0}, pricing) or 0.0),
-					4,
-				)
+			if all("_run_usd" in ev for ev in st["charges"]):
+				tokens_fresh = tokens_total
+				tokens_output = sum(ev.get("_run_output", 0) for ev in st["charges"])
+			tokens_est_usd = round(max(0.0, sum(
+				ev["_run_usd"] if "_run_usd" in ev else P.estimate_usd(
+					{"model": ev.get("model_id") or ev.get("model") or completed_model, "input": ev.get("tokens")}, pricing)
+				for ev in st["charges"])), 4)
 		elif sess_info and (sess_info["total_in"] > 0 or sess_info["output"] > 0):
 			k = max(1, done_per_session.get(done_sess, 1))
 			tokens_total = (sess_info["total_in"] + sess_info["output"]) // k
@@ -990,6 +999,9 @@ def _collect_task_usage_by_id(stats_rows=None):
 			"tokens_seconds": int(st["seconds"]),
 			"agent_elapsed_s": (agent_time.get(tid) or {}).get("elapsed"),
 			"agent_active_s": (agent_time.get(tid) or {}).get("active"),
+			"paused_at": st["paused_at"],
+			"worked_after_pause": (st["paused_at"] is not None and st["latest_agent_start"] is not None
+			                       and st["latest_agent_start"] > st["paused_at"]),
 		}
 	return out
 
@@ -1036,13 +1048,19 @@ def _task_excerpt(item, result=None):
 	return "\n".join(reversed(notes))[-600:]
 
 
-def _collect_tasks_detail(task_usage=None, dependencies=None):
+def _collect_tasks_detail(task_usage=None, dependencies=None, workers=()):
 	"""Merge open tasks from ledger/open-tasks.md with live progress, status, ETA, and history from task_progress.db."""
 	progress_by_id, history_by_id = _load_task_progress_db()
 	prio_overrides = _load_task_priority_overrides() if TP is None else {}
 	model_overrides = _load_task_model_overrides()
 	imp_rank_map = {"low": 1, "medium": 2, "high": 3, "critical": 4}
 	usage_by_id = task_usage if isinstance(task_usage, dict) else {}
+	worker_starts = {}
+	for worker in workers:
+		if worker.get("agent_id") or worker.get("launcher_pid"):
+			start = M._epoch(worker.get("added")) or 0
+			for task in worker.get("tasks") or ():
+				worker_starts[task] = max(worker_starts.get(task, 0), start)
 
 	open_tasks = []
 	tasks_detail = []
@@ -1089,9 +1107,14 @@ def _collect_tasks_detail(task_usage=None, dependencies=None):
 					"note": "",
 				}
 			item = dict(view)
-			if M._submod("ledger").is_held(block):	# a PAUSED, PAUSED (POST-RELEASE) or DONE, PRE-RELEASE ledger status wins over any progress state
+			if ledger.is_held(block):
 				item["state"] = "prerelease" if M._submod("ledger").is_prerelease(block) else "postrelease" if M._submod("ledger").is_postrelease(block) else "blocked" if M._submod("ledger").wait_reason(block) else "paused"
 				item["paused"] = True
+				usage = usage_by_id.get(tid) or {}
+				paused_at = usage.get("paused_at")
+				if (item["state"] == "paused" and view.get("state") in ("in_progress", "review")
+						and (usage.get("worked_after_pause") or (paused_at is not None and worker_starts.get(tid, 0) > paused_at))):
+					item["state"] = view["state"]
 				if item["state"] == "prerelease":	# finished work, also without a progress report
 					item.update(progress_pct=100, progress_source="ledger")
 			item["id"] = tid
@@ -1125,6 +1148,8 @@ def _collect_tasks_detail(task_usage=None, dependencies=None):
 			item["history"] = history_by_id.get(tid, [])
 			item["excerpt"] = _task_excerpt(item)
 			_apply_task_usage(item, usage_by_id.get(tid))
+			if item["state"] == "review" and item.get("agent_elapsed_s"):
+				item["elapsed_seconds"] = max(item["elapsed_seconds"], item["agent_elapsed_s"])
 			ov_pm = model_overrides.get(str(tid)) or {}
 			item["override_provider"] = str(ov_pm.get("provider") or "")
 			item["override_model"] = str(ov_pm.get("model") or "")
@@ -1408,6 +1433,32 @@ def _active_agent_stats(agents, rows, lock=None):
 	return result
 
 
+def _live_codex_stats(reg):
+	"""Read the live foreground rollout, including launches from registered working copies."""
+	provider = P.get_provider("gpt")
+	sid = reg.get("agent_id")
+	if not sid and reg.get("work_dir"):
+		log = os.path.join(reg["work_dir"], "codex.log")
+		try:
+			if os.path.getmtime(log) + 1 >= (M._epoch(reg.get("added")) or 0):
+				with open(log, encoding="utf-8", errors="replace") as stream:
+					sid = provider._agent_startup(stream.read(8192).splitlines()).get("agent_id")
+		except OSError:
+			pass
+	if not sid:
+		return {}
+	root = M.PROJECTS.folder(reg.get("project_id", "home")) if M.PROJECTS else M.PROJECT
+	run = reg.get("agent_run") or {}
+	copy = M._submod("copies").copy_path(reg["agent"]) if os.path.isfile(os.path.join(M.STATE, "copies.json")) else None
+	path = provider._session_transcript(sid, tuple(p for p in (root, run.get("root"), copy) if p))
+	if not path:
+		return {}
+	events = _metrics._parsed_events(path, "codex", lambda p: P.parse_transcript("codex", p, include_agents=True))
+	contexts = {}
+	_metrics._agent_context(events, contexts, {}, {}, sid, "gpt")
+	return dict(contexts[sid], file=path) if sid in contexts else {}
+
+
 _SNAP_FLIGHT = {"lock": threading.Lock(), "event": None}
 
 _WORK_DIR_SIZES = {}	# work folder -> (checked at, size text)
@@ -1530,6 +1581,11 @@ def _collect_live():
 		if e.get("archived"):
 			continue
 		st = M.agent_state(e) if e.get("kind") == "agent" else ("RUNNING" if M.proc_alive(e) else "DONE")
+		if (st == "RUNNING" and e.get("kind") == "agent" and P.canonical_provider(e.get("provider")) == "gpt"
+				and not (e.get("agent_id") or e.get("launcher_pid"))
+				and "agent_path=" not in (e.get("what") or "")
+				and "registered by master.py brief" in (e.get("what") or "")):
+			st = "REGISTERED"
 		if e.get("agent") and M.active_agent(e, st):
 			active_agents[e["agent"]] = e
 		if st == "DONE" and e.get("kind") == "agent" and e.get("status") and not M.status_final(e.get("status")):
@@ -1556,7 +1612,7 @@ def _collect_live():
 	stats_rows = M._jsonl(stats_path)
 	task_usage =_collect_task_usage_by_id(stats_rows=stats_rows)
 	dependencies = {}
-	open_tasks, tasks_detail = _collect_tasks_detail(task_usage=task_usage, dependencies=dependencies)
+	open_tasks, tasks_detail = _collect_tasks_detail(task_usage=task_usage, dependencies=dependencies, workers=active_agents.values())
 	recent_done_tasks = _collect_recent_done_tasks(task_usage=task_usage)
 	open_questions, questions_detail, other_questions = _collect_questions_detail(dependencies)
 	ledger = M._submod("ledger")
@@ -1655,10 +1711,6 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 		count, last = summary if summary is not None else (None, None)
 		return {"compaction_count": count, "last_compaction": last}
 
-	def _subagent_cap(prov_name, model_name):
-		"""Context limit of one sub-agent of the provider PROV_NAME that runs MODEL_NAME."""
-		return P.agent_limits(M.CONFIG, prov_name, model_name, limits_settings)[0]
-
 	agent_stats = _active_agent_stats(active_agents, stats_rows + context_rows, lock)
 	unread_by_agent = _unread_by_agent(active_agents, *live["_inbox"])
 	subagent_contexts = []
@@ -1681,10 +1733,13 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 	for name in active_agents:
 		r = agent_stats.get(name, {})
 		reg = active_agents[name]
+		if P.canonical_provider(reg.get("provider")) == "gpt" and "agent_path=" not in (reg.get("what") or ""):
+			r = {**r, **_live_codex_stats(reg)}
 		prov = r.get("provider") or reg.get("provider") or latest_prov or lock.get("provider") or P.DEFAULT_PROVIDER
 		requested = re.search(r"registered by master\.py brief, model ([^()]+)\)", reg.get("what") or "")
 		model = r.get("model") or reg.get("observed_model") or ""
-		cap = _subagent_cap(prov, model)
+		cap_model = model or reg.get("requested_model") or reg.get("brief_model")
+		cap = P.agent_limits(M.CONFIG, prov, cap_model, limits_settings, (reg.get("context_limit") or {}).get("tokens"))[0]
 		last_c = int(r.get("last_context") or r.get("peak_context") or 0)
 		peak_c = int(r.get("peak_context") or last_c)
 		agent_sources[name] = {"transcript": r.get("file") or "", "status": M.status_abspath(reg.get("status")) or ""}
@@ -1792,16 +1847,22 @@ def project_snapshot(snapshot, key, panels=None):
 		pricing = M.CONFIG.get("pricing")
 		if wants("models"):
 			view["model_feedback"] = M._submod("model_feedback").table(stats_rows=stats, runs=ledger)
+		request_windows, rolling = {}, {}
+		if wants("usage", "task-groups", "agents", "efficiency"):
+			_, hourly = _collect_hourly_tokens_24h(stats, window_days=30, usage_events=native, project_id=key, owners=owners,
+			                                      request_windows=request_windows, rolling_series=rolling)
+			report = _metrics._project_windows(parts, events, pricing, key, request_windows, now=rolling.get("now"))
 		if wants("usage"):
-			for days, seconds, field in ((30, 3600, "token_usage_30d_by_provider"), (1, 900, "token_usage_24h_15min_by_provider")):
-				_, series = _collect_hourly_tokens_24h(stats, window_days=days, bucket_seconds=seconds,
-				                                       usage_events=native, project_id=key, owners=owners)
+			for field, series in (
+				("token_usage_30d_by_provider", hourly),
+				("token_usage_24h_15min_by_provider", _metrics._chart_with_ledger(rolling, "24h", report["ledger_fallback"])),
+				("token_usage_7d_by_provider", _metrics._chart_with_ledger(rolling, "7d", report["ledger_fallback"])),
+			):
 				view[field] = dict(series)
 				# A provider picked in All can have no requests in this project.
-				for provider in snapshot.get(field, {}).keys() - view[field].keys():
+				for provider in (snapshot.get(field, {}).keys() - view[field].keys()) if "all" in series else ():
 					view[field][provider] = [{k: v if k in ("epoch", "hour", "iso") else 0 for k, v in b.items()} for b in series["all"]]
 		if wants("task-groups", "agents", "efficiency"):
-			report = _metrics._project_windows(parts, events, pricing, key)
 			view["usage_windows"] = report["windows"]
 			view["tokens_by_task_group"] = [dict(row, project_id=key) for row in report["by_task_group"]]
 			view["tokens_by_agent"] = report["by_agent"]
@@ -1850,10 +1911,10 @@ def _collect_snapshot(live=None):
 		for act, av in (r.get("activities") or {}).items():
 			by_activity[act] = by_activity.get(act, 0) + int(av.get("cost_weight") or 0)
 
-	context_rows = []
+	context_rows, request_windows, rolling = [], {}, {}
 	token_usage_30d_all, token_usage_30d_by_prov = _collect_hourly_tokens_24h(
-		stats_rows, window_days=30, agent_rows=context_rows, usage_events=usage_events)
-	_, token_usage_15min_by_prov = _collect_hourly_tokens_24h(stats_rows, window_days=1, bucket_seconds=900, usage_events=usage_events)
+		stats_rows, window_days=30, agent_rows=context_rows, usage_events=usage_events, request_windows=request_windows, rolling_series=rolling)
+	as_of = rolling.get("now")
 	context, limits, agent_sources = _context_part(live, stats_rows, context_rows)
 	for stale in [k for k in list(_AGENT_SOURCES) if k not in agent_sources]:	# never an empty moment for /api/agent-output
 		_AGENT_SOURCES.pop(stale, None)
@@ -1863,26 +1924,26 @@ def _collect_snapshot(live=None):
 		"""Use the same project links when deduplicating in the combined and filtered views."""
 		if M.PROJECTS:
 			parts, events, _ = _metrics._project_usage(stats_rows, usage_events)
-			return _metrics._project_windows(parts, events, pricing)
-		return _collect_window_breakdowns(stats_rows + _metrics._native_runs(usage_events, pricing))
+			return _metrics._project_windows(parts, events, pricing, request_windows=request_windows, now=as_of)
+		return _collect_window_breakdowns(_metrics._with_request_windows(stats_rows, request_windows, as_of)
+		                                  + _metrics._native_runs(usage_events, pricing, now=as_of), now=as_of)
 
 	# The 24 h / 7 d windows move with the clock: a minute bucket is part of the key. Sources: stats, token ledger, task ledger, pricing/category config.
 	usage_reports = _cached_part("window_breakdowns", (
 		_file_sig(os.path.join(M.STATE_DIR, "session-stats.jsonl"), M.LEDGER, M.ledger_path(), M.PROCS, M.LOCK,
 		          os.path.join(M.STATE, "agent-runs.jsonl"), os.path.join(M.STATE, "codex-runs.jsonl")), hash(usage_events), int(time.time() // 60),
+		repr(request_windows), as_of,
 		json.dumps([M.CONFIG.get("pricing"), M.CONFIG.get("task_category_hints")], sort_keys=True, default=str)),
 		window_breakdowns)
 	usage_windows = {key: dict(value) for key, value in usage_reports["windows"].items()}
-	quota_usage = {}
 	task_groups = [dict(row) for row in usage_reports["by_task_group"]]
-	for window in ("24h", "7d"):
-		for pid, row in store[window].items():
-			quota_usage.setdefault(pid, {}).update({"tokens_" + window: row["fresh"], "usd_" + window: row["est_usd"]})
+	token_usage_15min_by_prov = _metrics._chart_with_ledger(rolling, "24h", usage_reports["ledger_fallback"])
+	token_usage_7d_by_prov = _metrics._chart_with_ledger(rolling, "7d", usage_reports["ledger_fallback"])
 
 	hourly_all = token_usage_30d_all[-24:]
 	hourly_by_prov = {prov: buckets[-24:] for prov, buckets in token_usage_30d_by_prov.items()}
 	master_prov = lock.get("provider") or context["provider"] or ""
-	general_settings = _read_general_settings(master_provider=master_prov, usage_stats=quota_usage)
+	general_settings = _read_general_settings(master_provider=master_prov, usage_stats=usage_reports["by_provider"], native_providers=by_provider.keys() & store["7d"].keys())
 	for card in general_settings.get("providers_catalog") or []:	# the master's card shows the same (tuned) limits as the Context panel
 		if card.get("id") == (master_prov or P.DEFAULT_PROVIDER):
 			card["master_context"], card["master_soft"] = limits["master_context"], limits["master_soft"]
@@ -1911,6 +1972,7 @@ def _collect_snapshot(live=None):
 		"hourly_tokens_24h_by_provider": hourly_by_prov,
 		"token_usage_30d_by_provider": token_usage_30d_by_prov,
 		"token_usage_24h_15min_by_provider": token_usage_15min_by_prov,
+		"token_usage_7d_by_provider": token_usage_7d_by_prov,
 		"tokens_by_task_group": task_groups,
 		"tokens_by_agent": usage_reports["by_agent"],
 		"tokens_by_agent_over_window": usage_reports["by_agent_over_window"],

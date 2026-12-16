@@ -68,7 +68,8 @@ ENV["SESSION_MASTER_DASHBOARD_AUTO_RESTART"] = "0"
 MASTER = os.path.join(P, "session-master-kit", "master.py")
 DASH = os.path.join(P, "session-master-kit", "dashboard.py")
 with open(os.path.join(P, "session-master-kit", "session-master-config.json"), "w", encoding="utf-8") as f:
-	json.dump({"model_tiers": {"claude": {"mid": "sonnet, medium"}}}, f)
+	# Keep the unassigned default when claim would otherwise infer a project name.
+	json.dump({"project_name": None, "model_tiers": {"claude": {"mid": "sonnet, medium"}}}, f)
 ENV["CODEX_HOME"] = os.path.join(T, "codex")
 os.makedirs(ENV["CODEX_HOME"])
 with open(os.path.join(ENV["CODEX_HOME"], "models_cache.json"), "w", encoding="utf-8") as f:

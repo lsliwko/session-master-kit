@@ -902,6 +902,78 @@ def load_config(project, kit_dir=None):
 	return cfg
 
 
+def _insert_project_name(text, settings, name):
+	"""Insert the first field of a JSON5 object without reformatting existing text."""
+	parser = _Json5Parser(text)
+	parser.ws()
+	parser.i += 1  # opening brace of the validated object
+	start = parser.i + int(text.startswith("\ufeff"))
+	space = re.match(r"[ \t\r\n]*", text[start:])[0]
+	newline = re.search(r"(\r?\n)([ \t]*)$", space)
+	prefix = newline[0] if newline else space
+	colon, comma = ": ", ""
+	if settings:
+		parser.ws()
+		parser.key()
+		offset = parser.i + int(text.startswith("\ufeff"))
+		colon = re.match(r"[ \t]*:[ \t]*", text[offset:])
+		colon, comma = (colon[0] if colon else ": "), ","
+	elif newline:
+		prefix += "\t" if "\t" in prefix else "  "
+	return text[:start] + prefix + '"project_name"' + colon + json.dumps(name, ensure_ascii=False) + comma + text[start:]
+
+
+def store_project_name(project, kit_dir):
+	"""Try to name the project under the claim guard. Return the name and path only after writing."""
+	try:
+		if os.path.isfile(os.path.join(project, "tests", "run-packs.py")) and config_file(project):
+			return None  # source checkout, including the fixtures that copy it
+		paths = config_paths(project, kit_dir)
+		local = os.path.join(project, "session-master-kit")
+		path = next((p for p in reversed(paths) if path_inside(os.path.realpath(p), os.path.realpath(project))), None)
+		if not path:
+			if paths or not os.path.isdir(local):
+				return None
+			path = os.path.join(local, CONFIG_NAMES[0])
+		if os.path.islink(path) or not path_inside(os.path.realpath(path), os.path.realpath(project)):
+			return None
+		name = _project_registry_module().guess_project_name(project)
+		if not name:
+			return None
+		text, settings, mode = "{}\n", {}, 0
+		for candidate in paths:
+			with open(candidate, encoding="utf-8", newline="") as stream:
+				raw = stream.read()
+			values = json5_loads(raw.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n"))
+			if not isinstance(values, dict) or "project_name" in values:
+				return None
+			if candidate == path:
+				text, settings = raw, values
+				mode = PC.mode_bits(os.stat(candidate))
+				if (mode and not mode & 0o222) or not os.access(candidate, os.W_OK):
+					return None
+		directory = os.path.dirname(path)
+		directory_mode = PC.mode_bits(os.stat(directory))
+		if (directory_mode and not directory_mode & 0o222) or not os.access(directory, os.W_OK):
+			return None
+		def replace(tmp, dest):
+			"""Preserve the settings file's permission bits on the atomic replacement."""
+			if path not in paths:
+				if not PC.move_exclusive(tmp, dest):
+					raise FileExistsError(dest)
+				return
+			with open(dest, encoding="utf-8", newline="") as stream:
+				if stream.read() != text:
+					raise OSError("settings changed during claim")
+			PC.apply_mode(tmp, mode)
+			replace_retry(tmp, dest)
+
+		PC.state_files().write_file(path, _insert_project_name(text, settings, name), replace=replace)
+		return name, path
+	except Exception:
+		return None  # a guess or a configuration write must never interrupt the claim
+
+
 def child_env(project=None, state=None, pid=None, base=None):
 	"""Return the environment (a copy of BASE, default os.environ) for a child kit process: the neutral names SESSION_MASTER_PROJECT_DIR /
 	SESSION_MASTER_DIR / SESSION_MASTER_PID plus the same value under the names of the DEFAULT_PROVIDER, for each of PROJECT, STATE, PID that is not None."""
@@ -1773,12 +1845,43 @@ def resolve_provider_limits(cfg, path=None, defaults=None, provider=None):
 
 AGENT_CAP = 200000	# context limit of a sub-agent without a configured one
 AGENT_CAP_ROOM = 50000	# room a general limit leaves below a known model window, else the host compacts before the limit is reached
+BRIEF_CONTEXT_LINE = re.compile(r"(?m)^[ \t]*CONTEXT: ([\d,]+) tokens \(([^\r\n]*)\)\.[ \t]*\r?$")
 
 
-def agent_limits(config, provider, model=None, settings=None):
+def agent_context_ceiling(config, model=None):
+	"""Upper bound for estimated and manual per-agent caps, including the model's context window."""
+	cfg = config.get("context_cap")
+	maximum = safe_int(cfg.get("max_agent_tokens"), 400000) if isinstance(cfg, dict) else 400000
+	ceiling = maximum if maximum > 0 else 400000
+	if model:
+		tuning = _context_tuning_module()
+		window = tuning.model_window(model, tuning.tune_config(config)["model_windows"])
+		if window:
+			ceiling = min(ceiling, window - AGENT_CAP_ROOM if window > 2 * AGENT_CAP_ROOM else window)
+	return ceiling
+
+
+def brief_context_limit(text):
+	"""Recover an assigned limit from the generated CONTEXT line, leaving default limits unset."""
+	match = BRIEF_CONTEXT_LINE.search(text)
+	if match and match[2].startswith(("manual override", "estimate: ")):
+		tokens = safe_int(match[1].replace(",", ""), 0)
+		if tokens > 0:
+			return {"tokens": tokens, "reason": match[2]}
+	return {}
+
+
+def agent_context_rows(state):
+	"""Read the active agent registrations that carry a per-agent cap."""
+	rows = PC.state_files().read_json(os.path.join(state, "procs.json"), [], kind=list)
+	return [r for r in rows if isinstance(r, dict) and r.get("kind") == "agent" and not (r.get("done") or r.get("archived"))
+	        and isinstance(r.get("context_limit"), dict) and type(r["context_limit"].get("tokens")) is int and r["context_limit"]["tokens"] > 0]
+
+
+def agent_limits(config, provider, model=None, settings=None, agent_cap=None):
 	"""Return (context limit in tokens, strong factor) of a sub-agent of PROVIDER that runs MODEL.
 
-	Limit, highest priority first: `context_cap.by_model` (longest key that occurs in the model id; {"tokens", "strong_factor"}), the
+	Limit, highest priority first: CONTEXT_CAP_TOKENS, the assigned AGENT_CAP, `context_cap.by_model` (longest matching model key), the
 	dashboard's provider_rules.<provider>.agent_context, context_cap.by_provider, context_cap.tokens, AGENT_CAP. A limit that is not
 	set for the model stays AGENT_CAP_ROOM below the model's context window when that window is known. Bad values are skipped.
 	"""
@@ -1792,6 +1895,11 @@ def agent_limits(config, provider, model=None, settings=None):
 			own = by_model[key]
 			break
 	factor = safe_float(own.get("strong_factor"), safe_float(lim.get("strong_factor"), 1.5))
+	env = safe_int(os.environ.get("CONTEXT_CAP_TOKENS"), 0)
+	if env > 0:
+		return env, factor
+	if type(agent_cap) is int and agent_cap > 0:
+		return min(agent_cap, agent_context_ceiling(config, model)), factor
 	tokens = safe_int(own.get("tokens"), 0)
 	if tokens > 0:
 		return tokens, factor
@@ -2013,12 +2121,12 @@ def context_over_since(path, limit, main_only=True, nbytes=8388608):
 	return since
 
 
-def _last_record(path, fn, nbytes, default, main_only=False, tail=True):
+def _last_record(path, fn, nbytes, default, main_only=False, tail=True, fmt=None):
 	"""Run the provider's record function FN ("ctx_from_record", ...) over the newest records of the transcript PATH, newest first.
 
 	The first record for which it returns a 1-tuple gives the answer; DEFAULT when none does or the file cannot be read.
 	"""
-	fmt = detect_transcript_format(path)
+	fmt = fmt or detect_transcript_format(path)
 	prov = provider_of_format(fmt)
 	if prov is None:
 		return default
@@ -2038,9 +2146,9 @@ def last_context_tokens(path, main_only=False, nbytes=524288):
 	return _last_record(path, "ctx_from_record", nbytes, 0, main_only)
 
 
-def last_model(path, main_only=True, nbytes=262144):
-	"""Return the model id of the last real request in the transcript PATH, or "" when unknown."""
-	return _last_record(path, "model_from_record", nbytes, "", main_only)
+def last_model(path, main_only=True, nbytes=262144, fmt=None):
+	"""Return the last real request's model id or "". Pass the known format FMT to skip reading the transcript header."""
+	return _last_record(path, "model_from_record", nbytes, "", main_only, fmt=fmt)
 
 
 def _iso_to_epoch(s):

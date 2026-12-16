@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""Offline regressions for dashboard pricing, task clocks and request-time usage."""
+import datetime
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def load(path):
+	"""Load a kit file without installing it or interacting with a live session."""
+	spec = importlib.util.spec_from_file_location(path.stem, path)
+	module = importlib.util.module_from_spec(spec)
+	spec.loader.exec_module(module)
+	return module
+
+
+D = load(ROOT / "session-master-kit/dashboard.py")
+M, DM = D.M, D._metrics
+API = D._load("dashboard_api_v2")
+API.bind(vars(D))
+TP = load(ROOT / "examples/plugins/task_progress.py")
+NOW = 1800000432
+
+
+def stamp(seconds):
+	"""Render a fixture epoch in UTC."""
+	return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).isoformat()
+
+
+class DashboardAccounting(unittest.TestCase):
+	"""Check accounting from recorded events and transcripts to dashboard rows."""
+
+	def test_standard_rates(self):
+		"""Model IDs keep their own list rates, and configuration overrides still win."""
+		for model, rates in (
+			("claude-opus-5-5", (4, .2, 5, 20)),
+			("claude-fable-5-2", (8, .2, 10, 40)),
+			("claude-sonnet-5-5", (2, .1, 2.5, 10)),
+			("claude-haiku-5-5", (.1, .01, .125, .5)),
+			("claude-opus-4-1", (15, 1.5, 18.75, 75)),
+			("gpt-6.3-astra", (8, .4, 10, 40)),
+		):
+			self.assertEqual(D.P.model_rates(model), rates)
+		self.assertEqual(D.P.model_rates("claude-opus-5-5", {"opus": [1, 2, 3, 4]}), (1, 2, 3, 4))
+
+	def test_task_prices_use_token_split(self):
+		"""A matched agent contributes cache hits, cache writes and output at their own prices."""
+		model = "claude-opus-5-5"
+		stats = [dict(agent_id="worker", kind="agent", start=stamp(NOW - 300), model=model,
+		              input=10000, cache_read=100000, cache_creation=20000, output=30000)]
+		runs = [dict(agent="worker", time=stamp(NOW), agent_id="worker", tasks=[1, 2], model=model, tokens=60000)]
+		with patch.object(M, "_jsonl", side_effect=lambda p: runs if p == M.LEDGER else []), \
+		     patch.object(M, "read_procs", return_value=[]), patch.object(M._submod("ledger"), "ledger_events", return_value=[]):
+			tasks = D._collect_task_usage_by_id(stats)
+		for task in tasks.values():
+			self.assertEqual((task["tokens_total"], task["tokens_output"], task["tokens_est_usd"]), (30000, 15000, .38))
+
+	def test_short_startup_is_not_the_agent_run(self):
+		"""A short unrelated rollout overlapping a long job's start leaves the recorded task charge intact."""
+		model = "gpt-6.3-astra"
+		stats = [dict(kind="session", provider="gpt", model=model, start=stamp(NOW - 810), duration_s=7, fresh=500)]
+		run = dict(agent="worker", time=stamp(NOW), tasks=[1], model=model, tokens=50000, seconds=800)
+		evs = [dict(kind="t", event="tokens", id=1, agent="worker", ts=stamp(NOW), model=model, tokens=50000, seconds=800)]
+		with patch.object(M, "_jsonl", side_effect=lambda p: [run] if p == M.LEDGER else []), \
+		     patch.object(M, "read_procs", return_value=[]), patch.object(M._submod("ledger"), "ledger_events", return_value=evs):
+			self.assertEqual(D._collect_task_usage_by_id(stats)[1]["tokens_total"], 50000)
+
+	def test_review_clock_and_migration(self):
+		"""Review freezes elapsed time and ETA, including review intervals in an existing database."""
+		with sqlite3.connect(":memory:", isolation_level=None) as conn:
+			with patch.object(TP, "TIMED_STATES", TP.ACTIVE_STATES):
+				TP._init_db(conn)
+				TP.upsert_task_progress(conn, 1, state="in_progress", now=100)
+				TP.upsert_task_progress(conn, 1, state="review", now=150)
+				TP.upsert_task_progress(conn, 1, state="in_progress", remaining_seconds=600, now=2150)
+				TP.upsert_task_progress(conn, 1, state="review", now=2200)
+			conn.execute("PRAGMA user_version = 0")
+			TP._remove_review_time(conn)
+			TP._remove_review_time(conn)
+			review = TP.compute_view(TP._get_row(conn, 1), now=9000)
+			self.assertEqual((review["elapsed_seconds"], review["est_seconds"], review["eta_epoch"]), (100, 650, None))
+			restarted = TP.upsert_task_progress(conn, 1, state="in_progress", now=9000)
+			self.assertEqual(restarted["eta_epoch"], 9550)
+			review = TP.upsert_task_progress(conn, 1, state="review", now=9100)
+			self.assertEqual((review["elapsed_seconds"], review["eta_epoch"]), (200, None))
+
+	def test_follow_up_receipts(self):
+		"""Substitute per-run durations and include a completed middle run without a task time event."""
+		runs = [dict(job="worker", ended=stamp(NOW + ago), seconds=duration)
+		        for ago, duration in ((0, 10), (1000, 20), (2000, 30))]
+		events = [dict(kind="t", event="tokens", id=1, agent="worker", ts=stamp(NOW + offset), seconds=duration)
+		          for offset, duration in ((0, 10), (1980, 2000))]
+		with patch.object(M, "_jsonl", side_effect=lambda p: runs if p.endswith("codex-runs.jsonl") else []):
+			fixed = DM._task_events_with_run_seconds(events)
+		self.assertEqual(sum(row["seconds"] for row in fixed), 60)
+		self.assertEqual(M.task_token_summary(fixed)[1]["elapsed"], 60)
+
+	def test_registered_brief_is_not_running(self):
+		"""A Codex brief is visible in Processes but stays out of running Context until there is a launch."""
+		brief = dict(kind="agent", agent="queued", provider="gpt", what="registered by master.py brief")
+		worker = dict(kind="agent", agent="worker", provider="gpt", what="foreground worker", launcher_pid=1)
+		with patch.object(M, "read_procs", return_value=[brief, worker]), patch.object(M, "agent_state", return_value="RUNNING"), \
+		     patch.object(M, "active_agent", side_effect=lambda e, state: state == "RUNNING"), \
+		     patch.object(M, "read_lock", return_value={}), patch.object(M, "_jsonl", return_value=[]), \
+		     patch.object(D, "_collect_task_usage_by_id", return_value={}), patch.object(D, "_collect_tasks_detail", return_value=([], [])), \
+		     patch.object(D, "_collect_recent_done_tasks", return_value=[]), patch.object(D, "_collect_questions_detail", return_value=([], [], [])), \
+		     patch.object(D, "_add_task_question_links"), patch.object(D, "_task_loop_status", return_value={}), \
+		     patch.object(M, "read_file_locks", return_value={}), patch.object(M, "read_inbox", return_value=([], 0)), \
+		     patch.object(M._submod("ledger"), "ledger_events", return_value=[]):
+			live = D._collect_live()
+		self.assertEqual([row["state"] for row in live["procs"]], ["REGISTERED", "RUNNING"])
+		self.assertEqual(list(live["_agents"]), ["worker"])
+
+	def test_live_codex_reads_current_rollout(self):
+		"""A foreground log binds its Codex rollout and exposes fresh, cached and context counts."""
+		with tempfile.TemporaryDirectory() as folder:
+			log, transcript = Path(folder) / "codex.log", Path(folder) / "rollout-worker.jsonl"
+			log.write_text("model: gpt-6.3-astra\nsession id: worker\n", encoding="utf-8")
+			events = [dict(type="session_meta", timestamp=stamp(NOW), payload=dict(id="worker", cwd=folder)),
+			          dict(type="turn_context", timestamp=stamp(NOW), payload=dict(model="gpt-6.3-astra")),
+			          dict(type="event_msg", timestamp=stamp(NOW), payload=dict(type="token_count", info=dict(last_token_usage={
+			               "input_tokens": 1000, "cached_input_tokens": 700, "cache_write_input_tokens": 100, "output_tokens": 10})))]
+			transcript.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+			with patch.object(M, "PROJECTS", None), patch.object(M, "PROJECT", folder), patch.object(M, "STATE", folder), \
+			     patch.object(D.P.get_provider("gpt"), "_sessions_dir", return_value=folder):
+				row = D._live_codex_stats(dict(agent="worker", work_dir=folder))
+		self.assertEqual((row["model"], row["requests"], row["last_context"], row["fresh"], row["total_in"]),
+		                 ("gpt-6.3-astra", 1, 1000, 310, 1000))
+
+	def test_usage_windows_share_request_timestamps(self):
+		"""A long session's requests are counted in the same Providers, Efficiency and Token Usage windows."""
+		with tempfile.TemporaryDirectory() as folder:
+			path = Path(folder) / "session.jsonl"
+			model = "claude-opus-5-5"
+			requests = [(NOW - 2 * 86400, 8000), (NOW - 86400 - 1, 4000), (NOW - 86400 + 1, 2000), (NOW - 60, 1000)]
+			path.write_text("".join(json.dumps(dict(type="assistant", timestamp=stamp(ts), message={
+				"id": str(i), "model": model, "usage": {"input_tokens": n, "cache_read_input_tokens": n, "output_tokens": n}}))
+				+ "\n" for i, (ts, n) in enumerate(requests)), encoding="utf-8")
+			os.utime(path, (NOW, NOW))
+			stats = [dict(kind="session", file=str(path), session="session", provider="claude", model=model,
+			              start=stamp(requests[0][0]), duration_s=2 * 86400, fresh=30000)]
+			discovered = [dict(provider="claude", sid="session", files=[(str(path), "session")])]
+			with patch.object(D.P, "discover_sessions", return_value=discovered), patch.object(M, "PROJECTS", None), \
+			     patch.object(M, "_jsonl", return_value=[]), patch.object(M, "read_procs", return_value=[]), \
+			     patch.object(M, "read_lock", return_value={}), patch.object(M, "ledger_path", return_value=str(path.parent / "missing")), \
+			     patch.object(DM, "_load_usage_rows"), patch.object(DM, "_save_usage_rows"), patch.object(DM.time, "time", return_value=NOW):
+				windows, rolling = {}, {}
+				DM._collect_hourly_tokens_24h(stats, now=NOW, window_days=30, usage_events=(),
+				                             request_windows=windows, rolling_series=rolling)
+				report = DM._collect_window_breakdowns(DM._with_request_windows(stats, windows))
+				for key, window, tokens, usd in (("daily", "24h", 6000, .0726), ("weekly", "7d", 30000, .363)):
+					self.assertEqual(sum(row["fresh"] for row in rolling[window]["all"]), tokens)
+					self.assertEqual(report["windows"][key]["fresh"], tokens)
+					self.assertEqual(report["by_provider"]["claude"]["tokens_" + window], tokens)
+					self.assertAlmostEqual(report["by_provider"]["claude"]["usd_" + window], usd)
+
+	def test_recorded_work_after_pause(self):
+		"""An older pause remains visible while the task displays its later review progress."""
+		block = "### T1 | Pending\n- Status: PAUSED (2027-01-01)"
+		events = [dict(kind="t", event="pause", id=1, ts=stamp(NOW - 600)),
+		          dict(kind="t", event="tokens", id=1, ts=stamp(NOW), seconds=120, agent="worker")]
+		view = dict(state="review", importance="medium", est_seconds=600, elapsed_seconds=100, progress_pct=100)
+		ledger = M._submod("ledger")
+		with patch.object(ledger, "ledger_events", return_value=events), patch.object(M, "_jsonl", return_value=[]), \
+		     patch.object(M, "read_procs", return_value=[]), patch.object(M, "t_load", return_value=("", [block], [])), \
+		     patch.object(D, "_load_task_progress_db", return_value=({1: view}, {})):
+			_, rows = D._collect_tasks_detail(task_usage=D._collect_task_usage_by_id([]))
+		self.assertEqual((rows[0]["state"], rows[0]["paused"], rows[0]["elapsed_seconds"]), ("review", True, 120))
+		self.assertIn("Paused in ledger", API._task_view(rows[0])["parts"])
+
+
+if __name__ == "__main__":
+	unittest.main(verbosity=2)
