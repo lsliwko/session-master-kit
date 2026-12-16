@@ -284,8 +284,7 @@ class Runner:
 		else:
 			print("%s %s (%.0f s)" % ("PASS" if rc == 0 else "FAIL", name, secs), flush=True)
 			if rc != 0:
-				lines = output.splitlines()
-				print("\n".join("  " + l[:200] for l in [l for l in lines[:-30] if l.startswith("FAIL")] + lines[-30:]), flush=True)
+				print("\n".join("  " + l for l in output.splitlines()), flush=True)
 				if os.environ.get("GITHUB_ACTIONS") == "true":
 					print("\n".join(annotations(name, output)), flush=True)
 

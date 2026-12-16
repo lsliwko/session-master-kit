@@ -2,6 +2,7 @@
 """Tests for compact test-kit.sh failure output and --summary, master.py brief --register-only/--write, clearer CLI errors."""
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -189,34 +190,20 @@ class TestKitSh(unittest.TestCase):
 		self.assertIn("--summary", s)
 		self.assertIn("TEST_KIT_INNER", s)
 
-	def test_hits_caps_lines(self):
-		"""hits() cuts lines to 160 characters and prints at most 20 plus a count of the rest."""
+	def test_output_is_complete(self):
+		"""hits() and show() print every line in full length, indented; no test file output is cut with tail or head."""
 		s = self.script()
-		start = s.index("hits() {")
-		end = s.index("\n", s.index("rest() {")) + 1
-		defs = s[start:end]
+		start = s.index("show() {")
+		defs = s[start:s.index("\n", s.index("hits() {")) + 1]
 		f = os.path.join(self.tmp, "big.txt")
+		rows = ["PASS a", "FAIL b " + "y" * 5000] + ["L%d" % i for i in range(50)]
 		with open(f, "w") as h:
-			for i in range(50):
-				h.write("L%d " % i + "x" * 5000 + "\n")
-		out = subprocess.run(["bash", "-c", defs + '\nhits "$1"', "bash", f], capture_output=True, text=True).stdout
-		lines = out.splitlines()
-		self.assertEqual(len(lines), 21)
-		self.assertTrue(all(len(x) <= 160 for x in lines[:20]))
-		self.assertIn("30 more", lines[20])
-		self.assertLess(len(out), 4000)
-
-	def test_rest_drops_pass_lines(self):
-		"""rest() hides PASS lines and caps the rest."""
-		s = self.script()
-		start = s.index("hits() {")
-		end = s.index("\n", s.index("rest() {")) + 1
-		f = os.path.join(self.tmp, "r.txt")
-		with open(f, "w") as h:
-			h.write("PASS a\nFAIL b " + "y" * 500 + "\n")
-		out = subprocess.run(["bash", "-c", s[start:end] + '\nrest "$1"', "bash", f], capture_output=True, text=True).stdout
-		self.assertNotIn("PASS", out)
-		self.assertLessEqual(len(out.strip()), 170)
+			h.write("\n".join(rows) + "\n")
+		for call in ('hits "$1"', 'cat "$1" | show'):
+			out = subprocess.run(["bash", "-c", defs + "\n" + call, "bash", f], capture_output=True, text=True).stdout
+			self.assertEqual(out.splitlines(), ["  " + r for r in rows])
+		cut = [l for l in s.splitlines() if l.startswith("python3") and "/tests/" in l and re.search(r"\| (tail|head) ", l)]
+		self.assertEqual(cut, [])
 
 	def test_summary_filter(self):
 		"""The awk summary filter keeps FAIL lines with their detail, hides PASS lines and ends with the counts."""
@@ -231,6 +218,12 @@ class TestKitSh(unittest.TestCase):
 		self.assertNotIn("PASS one", out)
 		self.assertIn("file test-kit-a.py: 1 PASS, 1 FAIL", out)
 		self.assertIn("2 PASS, 1 FAIL", out)
+		long = "y" * 500
+		feed = "  PASS inner\n  FAIL the check " + long + "\n" + "  PASS later\n" * 40 + "FAIL file (test-kit-b.py)\nSOME FAILED\n"
+		out = subprocess.run(["awk", prog], input=feed, capture_output=True, text=True).stdout
+		self.assertIn("  FAIL the check " + long, out)	# named although 40 lines follow
+		self.assertNotIn("PASS inner", out)
+		self.assertIn("0 PASS, 1 FAIL", out)	# the indented lines of a test file are not counted
 
 	@classmethod
 	def setUpClass(cls):

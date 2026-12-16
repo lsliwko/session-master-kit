@@ -8,6 +8,15 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 11.3.1 - 2026-12-16
+
+### Fixed
+- The tests compare file content independently of the line endings of the checkout (Windows).
+- The time limit test of the temp folder clean-up passes on a busy machine.
+
+### Changed
+- The test runner prints the complete output of every test, and `--summary` names each failed check.
+
 ## 11.3.0 - 2026-12-16
 
 - Detect Devin Desktop installations and support Devin Local project hooks under the existing `windsurf` provider. Legacy Windsurf launchers and Cascade hooks remain supported.

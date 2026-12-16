@@ -385,7 +385,7 @@ try:
 		install_marker.write_text("upgrade", encoding="utf-8")
 		asset.write_bytes(asset_before + b" ")
 		ok(call("GET", "/api/v2/meta")[1]["data"].get("page_version") == page_version
-		   and call("GET", "/v2/assets/app.js")[1] == APP, "pending install retains the last complete page and assets")
+		   and call("GET", "/v2/assets/app.js")[1] == asset_before.decode("utf-8"), "pending install retains the last complete page and assets")
 	finally:
 		asset.write_bytes(asset_before)
 		install_marker.unlink()

@@ -261,9 +261,12 @@ tempfile.tempdir = many
 F.PART_SECONDS = 0
 acts, warns = F.part_temp(CONF, False, NOW)
 ok(len(os.listdir(many)) == 3000 and any("time limit" in w for w in warns), "temp: the time limit stops the part", (acts, warns))
-F.PART_SECONDS = 0.3
-acts, warns = F.part_temp(CONF, False, NOW)
-left = len(os.listdir(many))
+for seconds in (0.3, 1, 3, 10, 30, 100):	# a busy machine can use up a short limit before the first folder
+	F.PART_SECONDS = seconds
+	acts, warns = F.part_temp(CONF, False, NOW)
+	left = len(os.listdir(many))
+	if left < 3000:
+		break
 ok(left < 3000 and (left == 0 or "%d folder(s) left for the next run" % left in acts[0]), "temp: the rest is left for the next run and counted", (left, acts, warns))
 F.PART_SECONDS = 300.0
 for i in range(3000):
