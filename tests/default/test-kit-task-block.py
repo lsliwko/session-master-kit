@@ -122,13 +122,13 @@ ok(status(1) == "BLOCKED: waits for Q1, T2: needs the colour", "the tasks view s
 ev = events()[-1]
 ok((ev["event"], ev["id"], ev["on"], ev["reason"]) == ("block", 1, ["Q1", "T2"], "needs the colour"), "the ledger holds one block event: %s" % ev)
 lines = [l for l in run("t-list")[1].splitlines() if l.startswith("T")]
-ok(lines[-1].startswith("T1 [BLOCKED (question Q1): waits for Q1, T2: needs the colour"), "t-list shows the question wait after active tasks: " + lines[-1])
+ok(lines[-1].startswith("T1 [Blocked by: Q1, T2: needs the colour"), "t-list shows both dependencies after active tasks: " + lines[-1])
 for args in (("t-list", "--full"), ("t-show", "1"), ("status-all",)):
-	ok("BLOCKED (question Q1)" in run(*args)[1], " ".join(args) + " identifies the open question")
+	ok("Blocked by: Q1, T2" in run(*args)[1], " ".join(args) + " identifies both blockers")
 ok(1 not in offered() and 2 in offered(), "the loop does not offer the blocked task")
 rc, out = run("q-answer", "1", "blue")
 ok(rc == 0 and "no longer blocked" not in out and status(1) == "BLOCKED: waits for T2: needs the colour", "one of two is closed: still blocked, only the open one is named: " + status(1))
-ok("BLOCKED (question" not in run("t-show", "1")[1], "t-show falls back to the task wait after the question is answered")
+ok("Blocked by: T2" in run("t-show", "1")[1], "t-show names only the task wait after the question is answered")
 rc, out = run("t-done", "2", "made")
 ok(rc == 0 and "no longer blocked: T1" in out and status(1) == "open" and 1 in offered(), "t-done of the last one frees the task, the loop offers it at once: " + out)
 run("t-reopen", "2")
@@ -206,9 +206,9 @@ r = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, 
 ok(b"T1 is BLOCKED: waits for Q4" in r.stdout, "the start function refuses a blocked task: " + r.stdout.decode("utf-8", "replace")[-200:])
 with open(os.path.join(KIT, "assets", "v2", "index.html"), encoding="utf-8") as f:
 	page = f.read()
-ok("'Blocked: ' + t.waits_for" in page and "'Blocked: ' + modal.task.waits_for" in page, "page: reason in the line and in the tooltip")
+ok("t.waits_for || hint(" in page and "modal.task.waits_for || hint(" in page, "page: the dependency label retains its reason tooltip")
 ok(all(part in page for part in ("q.blocking_tasks", "modal.question.blocking_tasks", "openTask(n)",
-                                "modal.task.waiting_questions", "modal.task.answered_questions", "openQuestion(n)",
+                                "modal.task.blocked_by", "openDependency(ref)", "modal.task.answered_questions", "openQuestion(n)",
                                 "modal.question.answer_impact", "' still waits for '", "'Frees T'")),
    "page: links in both directions, separate answered questions and release preview")
 

@@ -103,7 +103,7 @@ ok(rc == 0, "plugin with requires >=10.2 loads (plugin API 10.2.0)")
 # ---- link agents to tasks
 rc, out, err = run(P, E, "brief", "job1-20260110", "--model", "sonnet", "--task", "T1")
 procs = json.load(open(os.path.join(ST, "procs.json")))
-ok(rc == 0 and [e.get("tasks") for e in procs if e.get("agent") == "job1-20260110"] == [[1]] and "tasks T1" in err, "brief --task T1: registry tasks [1]")
+ok(rc == 0 and [e.get("tasks") for e in procs if e.get("agent") == "t1-job1-20260110"] == [[1]] and "tasks T1" in err, "brief --task T1: registry tasks [1]")
 rc, out, err = run(P, E, "agent-add", "--from", "me", "job2", "work", "--status", "docs/agent-status/job2.md", "--task", "1,2")
 procs = json.load(open(os.path.join(ST, "procs.json")))
 ok(rc == 0 and [e.get("tasks") for e in procs if e.get("agent") == "job2"] == [[1, 2]] and "(tasks T1,T2)" in out, "agent-add --task 1,2")
@@ -116,9 +116,9 @@ for bad, why in ((["--task"], "--task"), (["--task", "x1"], "x1"), (["extra"], "
 run(P, E, "agent-add", "--from", "me", "jobreg", "timed", "--status", "docs/agent-status/jobreg.md", "--task", "3")
 
 # ---- agent-done: tokens, time, model id
-rc, out, err = run(P, E, "agent-done", "job1-20260110", "--tokens", "1000", "--model", "claude-sonnet-5-5", "--kind", "board-fix", "--seconds", "60")
+rc, out, err = run(P, E, "agent-done", "t1-job1-20260110", "--tokens", "1000", "--model", "claude-sonnet-5-5", "--kind", "board-fix", "--seconds", "60")
 tk = events(LED, "tokens")
-ok(rc == 0 and len(tk) == 1 and tk[0]["id"] == 1 and tk[0]["tokens"] == 1000 and tk[0]["seconds"] == 60 and tk[0]["agent"] == "job1-20260110"
+ok(rc == 0 and len(tk) == 1 and tk[0]["id"] == 1 and tk[0]["tokens"] == 1000 and tk[0]["seconds"] == 60 and tk[0]["agent"] == "t1-job1-20260110"
    and tk[0]["model"] == "claude-sonnet-5-5" and tk[0]["agent_kind"] == "board-fix" and tk[0]["kind"] == "t", "agent-done (registry link): tokens + seconds event")
 ok("T1: +1,000 tokens, +1m agent time" in out, "agent-done prints the task share")
 rc, out, err = run(P, E, "agent-done", "job2", "--tokens", "1001", "--model", "top", "--duration-ms", "120000")

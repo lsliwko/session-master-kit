@@ -12,6 +12,7 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
   python3 -I session-master-kit/master.py claim NAME   # this session becomes master (run at session start)
   python3 -I session-master-kit/master.py status       # who is master, alive?, older sessions
   python3 -I session-master-kit/master.py who [--me NAME]  # live master name; no live master -> youngest repo session elected (--me: claim if it is me)
+  python3 -I session-master-kit/master.py projects     # local registry, including home
   python3 -I session-master-kit/master.py am-i         # exit 0 = this session is master (or no live master)
   python3 -I session-master-kit/master.py hook         # PreToolUse hook (.claude/settings.json): blocks master-only actions
   python3 -I session-master-kit/master.py post --from NAME "TEXT"   # durable copy of a report/question for the master; prints master name
@@ -37,21 +38,24 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
 python3 -I session-master-kit/master.py after-demo [--pid N] [--from NAME] "COMMAND"   # queue: runs when the open demo/process (TOOLING busy rules) is gone, or PID N ends
                                                # (9.3.0: the watcher runs DETACHED, own log; a COMMAND starting with "-" is refused)
 python3 -I session-master-kit/master.py after-demo-list | after-demo-clear | demo-open [--any]
-python3 -I session-master-kit/master.py q-add --title T [--board B] [--where "x,y"] [--asked D] [--default a|TEXT] [--supersedes N] [--picture PATH ...] "QUESTION"   # docs/open-questions.md; 9.9.0: label EVERY option "(a) ... (b) ..."; --supersedes N closes Q N as superseded
+python3 -I session-master-kit/master.py q-add --title T [--topic LABEL] [--approval] [--picture PATH ...] [--board B] [--where "x,y"] [--asked D] [--default a|TEXT] [--supersedes N] "QUESTION"   # docs/open-questions.md; 9.9.0: label EVERY text option "(a) ... (b) ..."; --supersedes N closes Q N as superseded
 python3 -I session-master-kit/master.py q-list [--all|--master] [--full] | q-asked N | q-answer N "ANSWER" [--date D] | q-done N [REASON]
-python3 -I session-master-kit/master.py q-ask [--project NAME] "QUESTION"  # start a question from the author
+python3 -I session-master-kit/master.py q-ask [--project NAME] [--topic LABEL] "QUESTION"  # start a question from the author
+python3 -I session-master-kit/master.py q-review N approve A|B|C [--note TEXT] | q-review N redo --note TEXT
+python3 -I session-master-kit/master.py q-topic N LABEL | q-export N  # set the topic (empty clears it), or export the topic's decisions
 python3 -I session-master-kit/master.py q-reply N [--project NAME] "RESPONSE"  # choose a project when the author left it to the master
 python3 -I session-master-kit/master.py q-reopen N [--default a|TEXT] ["MORE DETAILS?"]  # ask the author again on the same number
 python3 -I session-master-kit/master.py q-show N | t-show N | q-history N | t-history N | t-reopen N | t-trace N [--md|--json] | ledger-stats | ledger-import   # 9.9.0: append-only ledger (docs/ledger.jsonl) is the source of truth; the .md files are views
-python3 -I session-master-kit/master.py t-add --title T [--source S] [--only-provider P] "TASK"   # tasks file (numbered T<n>, master-only); --only-provider: ONLY provider P may run it
+python3 -I session-master-kit/master.py t-add --title T [--source S] [--only-provider P] [--after "T271, version 11.5.0"] "TASK"
 python3 -I session-master-kit/master.py t-list [--all] [--full | --flat] [--paused] [--only-provider P] | t-status N "doing: ..." | t-done N "RESULT" [--date D]
+python3 -I session-master-kit/master.py t-amend N "EXTRA INSTRUCTIONS"   # append to an open or paused task that is not started (original text kept); use it instead of a second t-add
 python3 -I session-master-kit/master.py t-pause N [REASON] | t-resume N | t-pause --project NAME [REASON] | t-resume --project NAME   # PAUSED task state: stays open, skipped by the task loop
-python3 -I session-master-kit/master.py t-block N --on Q416[,T271...] [NOTE]   # BLOCKED: waits for these questions and tasks; free again by itself when they are answered or done; t-resume N ends the wait by hand
+python3 -I session-master-kit/master.py t-block N --on "Q416,T271,version 11.5.0" [NOTE]   # waits for each dependency; t-resume N ends the wait by hand
 python3 -I session-master-kit/master.py t-prerelease N [NOTE] | t-postrelease N [NOTE] | t-release [--project NAME | --all-projects] [--dry-run] [N[,N...]] [NOTE]   # Close pre-release tasks and reopen post-release tasks in the current project by default. --dry-run previews both actions.
 python3 -I session-master-kit/master.py t-list|q-list|t-pause|t-resume ... --unassigned | t-project N[,N] NAME | q-project N[,N] NAME | t-project|q-project --unassigned NAME   # 10.10.0: entries without a project label
 python3 -I session-master-kit/master.py t-tokens N[,N] TOKENS [--seconds S] [--model M] [--agent A] [--kind K] [--note TEXT]   # 10.2.0: tokens + time
                                                # spent on a task (manual entry; split evenly over several tasks); t-list/t-history/ledger-stats/tokens show them
-python3 -I session-master-kit/master.py t-set N --category C | t-set N --only-provider P|none | t-provider-check --provider P N[,N] | t-redo N --reason R [--note T] | t-spend N --usd X [--provider P] [--requests R] [--redos K]
+python3 -I session-master-kit/master.py t-set N --category C | t-set N --only-provider P|none | t-set N --after DEPENDENCIES|none | t-provider-check --provider P N[,N] | t-redo N --reason R [--note T] | t-spend N --usd X [--provider P] [--requests R] [--redos K]
 python3 -I session-master-kit/master.py t-wait N start|end [--reason question|demo|review|other] | t-link N [--q N[,N]] [--demo ID] [--review PATH]
 python3 -I session-master-kit/master.py t-size N [--files F] [--plus P] [--minus M] [--assets A] | t-check N [--run R] [--passed P] [--failed F] [--recheck yes|no]
 python3 -I session-master-kit/master.py q-cost N [--tokens T] [--usd X] | q-rule N --doc PATH   # 10.2.0: ledger fields (views: "- Ledger:" line when present)
@@ -60,7 +64,7 @@ python3 -I session-master-kit/master.py q-cost N [--tokens T] [--usd X] | q-rule
                                                # --batch ID; q-asked N --reason TEXT; q-answer N TEXT --type default-ok|option|free-text|superseded
 python3 -I session-master-kit/master.py report [--daily|--weekly|--monthly|--days D] [--by task|category|kind|model|kit|activity|tool|file|questions|estimates] [--metric tokens|time|usd] [--top N] [--md]
                                                # 10.2.0: what consumes tokens / time / spend; trend vs the previous D days; --md writes a file
-python3 -I session-master-kit/master.py brief JOB [--provider P] [--model M] [--effort LEVEL] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]] [--register-only | --write FILE] [--work-dir DIR | --no-work-dir] [--kind K[,K]]   # Without --provider, recommend by kind and cached quota. --register-only registers the job and prints one line (no template); --write FILE writes the skeleton to FILE (never overwrites). Default: writes the filled agent-brief skeleton to tooling.briefs_dir/JOB.md. --kind: the agent reads only the hard rules of these kinds
+python3 -I session-master-kit/master.py brief JOB [--provider P] [--model M] [--effort LEVEL] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]] [--register-only | --write FILE] [--work-dir DIR | --no-work-dir] [--kind K[,K]]   # Takes an open task number or creates a task for a new job label. Use the resulting tN-prefixed name for agent commands. Without --provider, recommend by kind and cached quota. --write FILE writes the skeleton to FILE (never overwrites). --kind: the agent reads only the hard rules of these kinds
 python3 -I session-master-kit/master.py brief JOB --continue [--model M] [--effort LEVEL] [--model-reason TEXT] [--provider P] [--kind K[,K]] [--from OWNER] [--task N[,N]] [--write FILE] [--no-register]   # the short brief of the agent that continues JOB after `STATUS: HANDOFF` (same status file, work folder, copy, tasks)
 python3 -I session-master-kit/master.py rules [--kind K[,K]] [--list]   # the hard rules for these kinds of job, word for word (tag `[for: art, board]` on a
                                                # rule or heading; kinds = task_categories); --list: one line per rule with its kinds
@@ -76,6 +80,8 @@ python3 -I session-master-kit/master.py status-all   # every not-done agent: sta
 python3 -I session-master-kit/master.py archive AGENT... | archive --orphaned-before YYYY-MM-DD   # hide old/orphaned agents (kept; procs --all shows them)
 python3 -I session-master-kit/master.py start-load [--agents] [--days N]    # 9.7.0: chars / ~tokens of every file loaded at session start (CLAUDE.md chain, handover, hard rules, skills, memory index) + total
 python3 -I session-master-kit/master.py handover-age # minutes since the handover changed + files changed after it (HANDOVER STALE)
+python3 -I session-master-kit/master.py handover-refresh [--preview] # generate Running, Waiting and Next from current project state
+python3 -I session-master-kit/master.py ci-timings-import JOBS.json [JOBS.json ...] # add exported CI job durations to the dashboard
 python3 -I session-master-kit/master.py archive-state [--older-than DAYS] [--dry-run] [--only inbox,ledger,stats,procs,files]   # master-only: move old closed records into archive/
 python3 -I session-master-kit/master.py agent-hook   # PostToolUse hook on the Agent tool: auto agent-add (fails open)
 python3 -I session-master-kit/master.py stop-hook    # Stop hook: question to the user without a Q<n> -> reminder (fails open)
@@ -292,7 +298,7 @@ def _usage_missing(cmd, a):
 	if cmd == "close-status" and a[:1] == ["--all"] and _opt_value_missing(a, "--min-hours", _has_num):
 		return ('close-status --all "REASON" [--min-hours H] [--dry]', "a number after --min-hours")
 	if cmd == "q-ask" and not a:
-		return ('q-ask [--project NAME] "QUESTION"', "the question")
+		return ('q-ask [--project NAME] [--topic LABEL] "QUESTION"', "the question")
 	if cmd in ("q-reply", "q-reopen") and (not a or not re.fullmatch(r"[Qq]?[1-9][0-9]*", a[0]) or (cmd == "q-reply" and len(a) < 2)):
 		return (cmd + (' N [--project NAME] "RESPONSE"' if cmd == "q-reply" else ' N [--default TEXT] ["DETAILS"]'), "question number or text")
 	if cmd in ("q-asked", "q-answer", "q-done", "t-status", "t-done"):
@@ -302,6 +308,8 @@ def _usage_missing(cmd, a):
 		if not a or item_number(a[0]) is None:
 			return (u, "N (a number, e.g. 12 or %s12)" % cmd[0].upper())
 		return (u, "the text") if cmd not in ("q-asked", "q-done") and len(a) < 2 else None
+	if cmd == "t-amend":
+		return ('t-amend N "EXTRA INSTRUCTIONS"', "a task number and the text") if len(a) < 2 or item_number(a[0]) is None else None
 	if cmd in ("t-show", "q-show"):
 		return (cmd + " N", "N (a number, e.g. 12 or %s12)" % cmd[0].upper()) if len(a) != 1 or item_number(a[0]) is None else None
 	if cmd in ("brief", "brief-check"):
@@ -604,6 +612,14 @@ def main():
 		if rc == 0:
 			sys.stdout.write(buf.getvalue())
 			sys.exit(0)
+	if cmd == "projects":
+		print(json.dumps(PROJECTS.rows if PROJECTS else {"home": {"folder": PROJECT}}, indent=2))
+		return
+	if cmd in ("post", "proc-add", "agent-add", "agent-run", "brief", "lock-files", "unlock-files", "tokens") and "--project" in args:
+		key = _opt(args, "--project")
+		if not PROJECTS or key not in PROJECTS.rows:
+			sys.exit("unknown project: " + str(key))
+		PROJECTS.selected = key
 	if cmd == "plugin-api":
 		sys.exit(plugin_api_cheatsheet())
 	if cmd == "install":	# 10.0.0: install PROJECT [--dry-run] [--prune] [--no-self-test] [--rollback]
@@ -724,7 +740,7 @@ def main():
 			sys.exit("usage: master.py models [--kind K] [--json]")
 		_submod("model_feedback").show(kind, bool(opts))
 	elif cmd == "tokens":
-		tokens_report(args[args.index("--days") + 1] if "--days" in args else None)
+		tokens_report(args[args.index("--days") + 1] if "--days" in args else None, project_id=PROJECTS.selected if PROJECTS else None)
 	elif cmd == "procs":
 		procs_list("--all" in args)
 	elif cmd == "proc-wait":

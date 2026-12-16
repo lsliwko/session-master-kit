@@ -36,9 +36,38 @@ def _write_state_json(path, data):
 	PC.state_files().write_json(path, data, indent=1, ensure_ascii=False)
 
 
+def project_for_tasks(tasks, fallback=None):
+	"""Resolve one registered target for an agent, rejecting conflicting task assignments."""
+	if not PROJECTS:
+		return "home"
+	ids = set(tasks or ())
+	owners = {e["id"]: e.get("project_id", "home") for e in _submod("ledger").ledger_events(False)
+	          if e.get("kind") == "t" and e.get("id") in ids} if ids else {}
+	keys = set(owners.values())
+	if PROJECTS.selected:
+		keys.add(PROJECTS.selected)
+	if len(keys) > 1:
+		sys.exit("agent tasks must belong to one project")
+	key = next(iter(keys), fallback or PROJECTS.current())
+	if key not in PROJECTS.rows:
+		sys.exit("unknown project: " + key)
+	return key
+
+
+def agent_project(name):
+	"""Look up a registered sender by job or host id, including completed runs."""
+	if PROJECTS:
+		return next((e.get("project_id", "home") for e in reversed(read_procs())
+		             if e.get("kind") == "agent" and name in (e.get("agent"), e.get("agent_id"))), None)
+
+
 def read_procs():
 	"""Return the process registry as a list (empty when missing or corrupt)."""
-	return _read_state_json(PROCS, list)
+	rows = _read_state_json(PROCS, list)
+	if PROJECTS:
+		for row in rows:
+			row.setdefault("project_id", "home")
+	return rows
 
 
 def write_procs(procs):
@@ -64,7 +93,8 @@ def proc_add(owner, pid, what, log=None, status=None, detached=None):
 	with open(GUARD, "a+") as g:
 		lock_ex(g)
 		procs = [e for e in read_procs() if e["pid"] != pid or not proc_alive(e)]
-		procs.append({"pid": pid, "lstart": row["start"], "owner": owner, "what": what, "cmd": row["cmd"][:200],
+		procs.append({"project_id": (PROJECTS.selected or agent_project(owner) or PROJECTS.of(proc_cwd(pid) or os.getcwd()) or "home") if PROJECTS else "home",
+		              "pid": pid, "lstart": row["start"], "owner": owner, "what": what, "cmd": row["cmd"][:200],
 		              "log": os.path.abspath(log) if log else None, "status": status, "added": time.strftime("%Y-%m-%d %H:%M:%S"),
 		              "detached": PC.parent_gone(row) if detached is None else bool(detached)})
 		write_procs(procs)
@@ -93,7 +123,7 @@ def _norm_status(p):
 def infer_tasks(name, what=""):
 	"""Task numbers an agent serves, read from its job name (`t12-t15-...` prefix; else from the description `T12`), and only those that
 	exist in the tasks ledger (all of them when the ledger cannot be read). Returns (numbers, "name" | "description" | None)."""
-	m = re.match(r"((?:t\d+-)+)", str(name or "").lower())
+	m = re.match(r"((?:t\d+(?:-|$))+)", str(name or "").lower())
 	src, nums = ("name", re.findall(r"t(\d+)", m.group(1))) if m else ("description", re.findall(r"(?<![0-9A-Za-z])[Tt](\d+)(?![0-9])", str(what or "")))
 	nums = [n for n in dict.fromkeys(int(x) for x in nums) if n > 0]
 	try:
@@ -144,6 +174,7 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 				entry["tasks_from"] = src
 		if tl:
 			entry["tasks"] = tl
+		entry["project_id"] = project_for_tasks(tl, prev[0].get("project_id") if prev else None)
 		jk = job_kind or next((p["job_kind"] for p in prev if p.get("job_kind")), None)
 		if jk:
 			entry["job_kind"] = jk
@@ -231,7 +262,7 @@ def finish_agent(job, reason, line=None, **event):
 			send = False
 		for e in mine:
 			final = status_final(e.get("status")) if reason == "status file" else None
-			if reason == "status file" and (e.get("done") or e.get("archived") or not final):
+			if reason == "status file" and (e.get("done") or e.get("archived") or not final or foreground_launcher_alive(e)):
 				continue
 			if reason == "orphaned" and (e.get("ended") or agent_state(e) != "ORPHANED"):
 				continue
@@ -296,7 +327,7 @@ def agent_runs(rows):
 	"""Apply late verdicts to the preceding run of the same job without counting another run."""
 	runs, last = [], {}
 	for row in rows:
-		name = str(row.get("agent") or "")
+		name = (row.get("project_id", "home"), str(row.get("agent") or ""))
 		if row.get("event") == "verdict":
 			if name in last and isinstance(row.get("feedback"), dict):
 				last[name].update(row["feedback"])
@@ -316,7 +347,9 @@ def token_ledger_append(name, row, tasks=None, dedupe=True):
 		lock_ex(g)
 		rows = sf.read_jsonl(LEDGER, sf.is_object, errors="replace")
 		run_id = (row or {}).get("run_id")
+		key = (row or {}).get("project_id") or agent_project(name) or project_for_tasks(tasks)
 		old = next((p for _, p, _ in reversed(rows) if p and p.get("agent") == name and p.get("event") != "verdict"
+		            and p.get("project_id", "home") == key
 		            and (dedupe or (run_id and run_id == p.get("run_id")))), None)
 		if old is None:
 			if row is not None:
@@ -325,7 +358,7 @@ def token_ledger_append(name, row, tasks=None, dedupe=True):
 			old["tasks"] = list(tasks)
 			sf.rewrite_jsonl(LEDGER, [p if p is not None else raw for _, p, raw in rows])
 		if old and row:
-			current = agent_runs([dict(p) for _, p, _ in rows if p and p.get("agent") == name])[-1]
+			current = agent_runs([dict(p) for _, p, _ in rows if p and p.get("agent") == name and p.get("project_id", "home") == key])[-1]
 			known = _submod("agent_metadata").known
 			feedback = {k: row[k] for k in ("result", "rework", "note") if k in row}
 			for key in ("provider", "model", "model_id", "kind"):
@@ -334,7 +367,7 @@ def token_ledger_append(name, row, tasks=None, dedupe=True):
 			if "tokens" not in current and "tokens" in row:
 				feedback["tokens"] = row["tokens"]
 			if any(current.get(k) != v for k, v in feedback.items()):
-				sf.append_jsonl(LEDGER, [dict(time=row["time"], agent=name, event="verdict", feedback=feedback)])
+				sf.append_jsonl(LEDGER, [dict(time=row["time"], project_id=old.get("project_id", "home"), agent=name, event="verdict", feedback=feedback)])
 		return old
 
 
@@ -396,7 +429,8 @@ def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None
 	model = metadata.known(model, model_id, entry.get("brief_model")) or None
 	record = tokens is not None or model is not None or result is not None or note is not None or rework is not None
 	if record:
-		row = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "agent": name, "provider": provider or "?",
+		row = {"project_id": entry.get("project_id") or project_for_tasks(tasks),
+		       "time": time.strftime("%Y-%m-%d %H:%M:%S"), "agent": name, "provider": provider or "?",
 		       "model": model or "?", "kind": kind or "?"}
 		effort = entry.get("launch_effort", entry.get("brief_effort"))
 		if effort:
@@ -471,20 +505,33 @@ def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None
 
 def active_agent(e, state=None):
 	"""The dashboard and message writer must agree even when a paused worker's owner is still alive."""
+	foreground = bool(e.get("launcher_pid") and not e.get("worker_exit"))
+	status = status_last(e.get("status"))
 	return (e.get("kind") == "agent" and not e.get("archived") and not e.get("idle") and
+	        not ("launcher_pid" in e and not foreground) and
 	        (state or agent_state(e)) == "RUNNING" and
 	        str(e.get("state") or "running").upper() in ("RUNNING", "ACTIVE", "WORKING", "IN_PROGRESS") and
-	        not re.match(r"^STATUS:\s*(IDLE|PAUSED|BLOCKED|WAITING|STOPPED|CANCELLED|ARCHIVED|DONE|FAILED|PARTIAL)\b",
-	                     status_last(e.get("status")), re.I))
+	        not re.match(r"^STATUS:\s*(IDLE|PAUSED|BLOCKED|WAITING|STOPPED|CANCELLED|ARCHIVED)\b", status, re.I) and
+	        (foreground or not STATUS_FINAL.match(status.upper())))
+
+
+def foreground_launcher_alive(e):
+	"""A foreground job is owned by its launcher until dispatch and receipts finish."""
+	pid, start = e.get("launcher_pid"), e.get("launcher_lstart")
+	return bool(pid and (proc_alive(dict(pid=pid, lstart=start)) if start else PC.pid_alive(pid) is True))
 
 
 def agent_state(e):
 	"""RUNNING (owner session alive, not done), DONE, HANDOFF (stopped at its context limit, a successor continues the job), or ORPHANED
 	(owner session gone before done)."""
+	if foreground_launcher_alive(e):
+		return "RUNNING"
 	if e.get("done") or status_final(e.get("status")):
 		return "DONE"
 	if status_handoff(e.get("status")):
 		return "HANDOFF"
+	if e.get("worker_exit"):
+		return "DONE"
 	if e.get("pid") is None:	# registered without a session pid (unsupported host): only the status file can end it
 		return "RUNNING"
 	return "RUNNING" if proc_alive(e) else "ORPHANED"
@@ -555,7 +602,7 @@ def sync_status_done():
 			for n in {e.get("agent"), e.get("agent_id")} & owners:
 				_agent_done_unlock_files(n)
 	cand = [e for e in procs if e.get("kind") == "agent" and not e.get("done") and not e.get("archived")
-	        and status_final(e.get("status"))]
+	        and not foreground_launcher_alive(e) and status_final(e.get("status"))]
 	if not cand:
 		return []
 	newly = []
@@ -588,7 +635,8 @@ def forward_done_reports(hours=6):
 	now = time.time()
 	cand = []
 	for e in read_procs():
-		if e.get("kind") != "agent" or e.get("archived") or e.get("reported") or not status_final(e.get("status")):
+		if (e.get("kind") != "agent" or e.get("archived") or e.get("reported") or
+		    foreground_launcher_alive(e) or not status_final(e.get("status"))):
 			continue
 		if now - float(e.get("reporting") or 0) < 120:
 			continue	# another process is posting it
@@ -643,7 +691,10 @@ def forward_done_reports(hours=6):
 		saved, sys.stdout = sys.stdout, io.StringIO()
 		err = None
 		try:
-			post("agent-report", text)
+			if PROJECTS:
+				post("agent-report", text, project_id=e["project_id"])
+			else:
+				post("agent-report", text)
 			posted += 1
 			sent.append(e)
 		except BaseException as ex:
@@ -763,6 +814,7 @@ def procs_list(show_all=False):
 	if not procs:
 		print("no registered processes")
 	for e in procs:
+		tag = "[" + e.get("project_id", "home") + "] " if PROJECTS else ""
 		if e.get("archived") and not show_all:
 			continue
 		if e.get("kind") == "agent":
@@ -778,7 +830,7 @@ def procs_list(show_all=False):
 			mt = ""
 			if sp and os.path.exists(sp):
 				mt = f", status file updated {int((time.time() - os.path.getmtime(sp)) / 60)} min ago"
-			print(f"agent {e['agent']} {st}{unassigned_tag(e)} owner {e['owner']} (session pid {e['pid']}){mt}: {e['what']}{hint}")
+			print(f"{tag}agent {e['agent']} {st}{unassigned_tag(e)} owner {e['owner']} (session pid {e['pid']}){mt}: {e['what']}{hint}")
 			if e.get("status"):
 				print(f"    status file: {e['status']}")
 			cp = _submod("copies").copy_path(e["agent"]) if os.path.isfile(os.path.join(STATE, "copies.json")) else None	# 10.10.0
@@ -793,7 +845,7 @@ def procs_list(show_all=False):
 		if not up and not show_all:
 			continue
 		state = "RUNNING" if up else f"ended {e.get('ended', '?')}"
-		print(f"pid {e['pid']} {state} owner {e['owner']}{' (adopted from ' + ','.join(e['adopted_from']) + ')' if e.get('adopted_from') else ''}"
+		print(f"{tag}pid {e['pid']} {state} owner {e['owner']}{' (adopted from ' + ','.join(e['adopted_from']) + ')' if e.get('adopted_from') else ''}"
 		      f"{' detached' if e.get('detached') else ' CHILD of a session (dies with it)'}: {e['what']}")
 		for l in tail(e["log"]) if e.get("log") else []:
 			print(f"    log| {l}")
@@ -803,7 +855,7 @@ def procs_list(show_all=False):
 
 
 def status_all():
-	"""Print active agent status and tasks that are blocked on an open question."""
+	"""Print active agent status and tasks with unmet dependencies."""
 	for e in sync_status_done():
 		print(f"{e['agent']}: DONE (status file) | {e.get('final')}")
 	rows = [e for e in read_procs() if e.get("kind") == "agent" and not e.get("archived") and agent_state(e) != "DONE"]
@@ -823,7 +875,7 @@ def status_all():
 	free = [e for e in rows if not e.get("tasks")]
 	if free:
 		print(f"unassigned: {len(free)} of {len(rows)} running agent(s) have no task (agent-add --from NAME AGENT WHAT --status FILE --task N)")
-	_submod("ledger").list_question_waits()
+	_submod("ledger").list_task_waits()
 	try:
 		close_lines()	# 9.6.0: NO STATUS LINE files whose work is over -> close-status command
 	except Exception:
@@ -1056,7 +1108,8 @@ HANDOVER_LIMITS.update(CONFIG.get("handover", {}))
 def handover_size_line(always=False):
 	"""Warn when the handover file is over ~60 lines or ~5k chars (config "handover": {"max_lines", "max_chars"})."""
 	try:
-		txt = open(os.path.join(REPO, HANDOVER), encoding="utf-8", errors="replace").read()
+		with open(os.path.join(REPO, HANDOVER), encoding="utf-8", errors="replace") as f:
+			txt = f.read()
 	except OSError:
 		return
 	n, c = len(txt.splitlines()), len(txt)
@@ -1309,6 +1362,8 @@ def read_inbox():
 				_INBOX_WARNED.add(i)
 				print("WARNING: inbox line %d is not a valid post (kept as a placeholder): %s" % (i, l[:60]), file=sys.stderr)
 			p = {"ts": "", "from": "?", "pid": None, "text": "(unreadable post, inbox line %d)" % i, "corrupt": True, "raw": l[:2000]}
+		if PROJECTS:
+			p.setdefault("project_id", "home")
 		posts.append(p)
 	try:
 		with _open_retry(CURSOR) as f:
@@ -1324,6 +1379,8 @@ FILE_LOCKS = os.path.join(STATE, "file-locks.json")
 def _norm_lock_path(p):
 	"""Normalize a path for the file-lock table: repo-relative with forward slashes inside the repo, absolute otherwise."""
 	p = PC.posix_path(p)
+	if PROJECTS:
+		p = os.path.realpath(os.path.join(PROJECTS.folder(PROJECTS.current()), p))
 	ap = p if os.path.isabs(p) or re.match(r"^[A-Za-z]:/", p) else os.path.join(REPO, p)
 	ap = os.path.normpath(ap)
 	if _under(ap, REPO):
@@ -1334,6 +1391,9 @@ def _norm_lock_path(p):
 def read_file_locks(prune=True):
 	"""10.5.0: advisory file claim leases {rel_path: {owner, pid, since}}. Prunes dead PIDs."""
 	locks = _read_state_json(FILE_LOCKS, dict)	# 10.8.1: corrupt -> backup + warning; failed read -> writes refused
+	if PROJECTS:
+		for v in locks.values():
+			v.setdefault("project_id", "home")
 	if prune and locks:
 		gone = {p for p in {v.get("pid") for v in locks.values()} if p and owner_state({"pid": p}) == "dead"}	# one lookup per process
 		live = {k: v for k, v in locks.items() if v.get("pid") not in gone}
@@ -1384,7 +1444,7 @@ def _lock_files_locked(owner, paths, me, sid):
 	now_s = time.strftime("%Y-%m-%d %H:%M:%S")
 	for raw_p in paths:
 		rp = _norm_lock_path(raw_p)
-		rec = {"owner": owner, "pid": me, "since": now_s}
+		rec = {"owner": owner, "pid": me, "since": now_s, "project_id": (PROJECTS.of(rp) if PROJECTS and os.path.isabs(rp) else None) or "home"}
 		if sid:
 			rec["session_id"] = sid
 		locks[rp] = rec
@@ -1402,6 +1462,8 @@ def _unlock_files_locked(owner, paths=None, quiet=False):
 	targets = {_norm_lock_path(p) for p in paths} if paths else None
 	removed = 0
 	for rp in list(locks.keys()):
+		if PROJECTS and PROJECTS.selected and not paths and locks[rp].get("project_id", "home") != PROJECTS.selected:
+			continue
 		if locks[rp].get("owner") == owner and (targets is None or rp in targets):
 			locks.pop(rp, None)
 			removed += 1
@@ -1437,15 +1499,17 @@ def file_locks_list():
 		print("no active file locks")
 		return
 	for rp, info in sorted(locks.items()):
-		print(f"{rp}  owner={info.get('owner')}  pid={info.get('pid')}  since={info.get('since')}")
+		tag = "[" + info.get("project_id", "home") + "] " if PROJECTS else ""
+		print(f"{tag}{rp}  owner={info.get('owner')}  pid={info.get('pid')}  since={info.get('since')}")
 
 
-def post(sender, text, to=None, quiet=False):
+def post(sender, text, to=None, quiet=False, project_id=None):
 	"""Append a post from SENDER (optionally addressed TO a session) to the inbox and print the follow-up hint; return its number.
 
 	The hint names the master to message, or says the poster is the master (nothing to forward). QUIET suppresses the hint."""
 	os.makedirs(os.path.dirname(INBOX), exist_ok=True)
 	entry = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "from": sender, "pid": session_pid(), "text": text}
+	entry["project_id"] = project_id or ((PROJECTS.selected or agent_project(sender) or PROJECTS.current()) if PROJECTS else "home")
 	ft = current_fence_token()
 	if ft > 0:
 		entry["fence"] = ft
@@ -1485,19 +1549,20 @@ def inbox_collapse(unread, full=False, lock=None):
 	rest = [(i, e) for i, e in unread if i not in own]
 	groups = {}
 	for i, e in rest:
-		key = (e.get("from"), e.get("to"), re.sub(r"\bT\d+\b", "Tn", e.get("text", "")))
+		key = (e.get("from"), e.get("to"), re.sub(r"\bT\d+\b", "Tn", e.get("text", "")), e.get("project_id", "home"))
 		groups.setdefault(key, []).append((i, e))
 	lines, done = [], set()
 	for i, e in rest:
-		key = (e.get("from"), e.get("to"), re.sub(r"\bT\d+\b", "Tn", e.get("text", "")))
+		key = (e.get("from"), e.get("to"), re.sub(r"\bT\d+\b", "Tn", e.get("text", "")), e.get("project_id", "home"))
 		g = groups[key]
+		tag = "[" + key[3] + "] " if PROJECTS else ""
 		if full or len(g) < 3:
 			to_tag = f" [to {e['to']}]" if e.get("to") else ""
-			lines.append(f"#{i} {e['ts']} {e['from']}{to_tag}: {e['text']}")
+			lines.append(f"{tag}#{i} {e['ts']} {e['from']}{to_tag}: {e['text']}")
 		elif key not in done:
 			done.add(key)
 			ids = ",".join(re.findall(r"\bT\d+\b", " ".join(x["text"] for _, x in g))[:12])
-			lines.append(f"#{g[0][0]}-#{g[-1][0]} {g[-1][1]['ts']} {e['from']}: \"{key[2][:80]}\" x{len(g)}" + (f" ({ids}{',...' if len(g) > 12 else ''})" if ids else ""))
+			lines.append(f"{tag}#{g[0][0]}-#{g[-1][0]} {g[-1][1]['ts']} {e['from']}: \"{key[2][:80]}\" x{len(g)}" + (f" ({ids}{',...' if len(g) > 12 else ''})" if ids else ""))
 	return len(own), lines
 
 

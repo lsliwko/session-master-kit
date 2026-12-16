@@ -113,6 +113,7 @@ def classify(tool, summary, rules=None):
 
 
 CWD = find_project()
+PROJECTS = P.project_registry(KIT_DIR, _config(CWD))
 ACTIVITY_RULES = activity_rules(_config(CWD))
 STATE = P.env_state_dir() or _state_dir_config(CWD) or P.state_dir(CWD)
 LEDGER = os.path.join(STATE, "session-stats.jsonl")
@@ -333,13 +334,18 @@ def fmt(row):
 	return "\n".join(lines)
 
 
+def _transcript_key(row):
+	"""Identical relative transcript names in different roots are distinct."""
+	return (row.get("project_id", "home"), row.get("file")) if PROJECTS else row.get("file")
+
+
 def _archived_files():
 	"""The transcript files whose rows `archive-state` moved into archive/session-stats-*.jsonl (they are not recorded again)."""
 	out = set()
 	d = os.path.join(STATE, "archive")
 	for n in os.listdir(d) if os.path.isdir(d) else []:
 		if n.startswith("session-stats-") and n.endswith(".jsonl"):
-			out.update(r.get("file") for r in P.PC.state_files().read_rows(os.path.join(d, n)))
+			out.update(_transcript_key(r) for r in P.PC.state_files().read_rows(os.path.join(d, n)))
 	return out
 
 
@@ -349,9 +355,9 @@ def upsert(rows):
 	with sf.locked(LEDGER):	# read-modify-write: parallel recorders must not drop each other's rows
 		lines = sf.read_jsonl(LEDGER, sf.is_object)
 		old = [o for _, o, _ in lines if o is not None]
-		keys = {r["file"] for r in rows}
+		keys = {_transcript_key(r) for r in rows}
 		done = _archived_files()
-		old = [o for o in old if o.get("file") not in keys] + [r for r in rows if r["file"] not in done]
+		old = [o for o in old if _transcript_key(o) not in keys] + [r for r in rows if _transcript_key(r) not in done]
 		sf.rewrite_jsonl(LEDGER, old + [raw for _, o, raw in lines if o is None])
 
 
@@ -399,7 +405,11 @@ def summary(days):
 
 def all_sessions(provider=None):
 	"""All discovered sessions of the project, newest first, optionally for one provider."""
-	return P.discover_sessions(CWD, provider=provider)
+	if not PROJECTS:
+		return P.discover_sessions(CWD, provider=provider)
+	sessions = [dict(s, project_id=key) for key in PROJECTS.rows
+	            for s in P.discover_sessions(PROJECTS.folder(key), provider=provider)]
+	return sorted(sessions, key=lambda s: s["mtime"], reverse=True)
 
 
 def newest_session(provider=None):
@@ -411,10 +421,16 @@ def newest_session(provider=None):
 def collect_sessions(sess_list, echo):
 	"""Analyse every transcript of the given sessions and return their ledger rows (printed when `echo`)."""
 	rows = []
+	agents = {}
+	if PROJECTS:
+		procs = P.PC.state_files().read_json(os.path.join(STATE, "procs.json"), default=[], kind=list)
+		agents = {r["agent_id"]: r.get("project_id", "home") for r in procs if r.get("agent_id")}
 	for s in sess_list:
 		for p, kind in s["files"]:
 			row = analyse(p, kind, provider=s["provider"])
 			row["session"] = s["sid"]
+			aid = P.transcript_agent_id(p) or os.path.splitext(os.path.basename(p))[0]
+			row["project_id"] = agents.get(aid, s.get("project_id", "home"))
 			rows.append(row)
 			if echo:
 				print(fmt(row))

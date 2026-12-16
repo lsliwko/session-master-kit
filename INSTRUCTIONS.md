@@ -265,12 +265,19 @@ Paste and adapt these rules into the project's `AGENTS.md` or `CLAUDE.md`.
 - **New master, first minutes.** `claim`; `master.py inbox`, act on it (handover "Running" and "Open items"), `ack N`; `master.py procs` and start `master.py proc-wait` with Bash `run_in_background`; list the host's sessions and message every busy older session (Claude Code: `SendMessage` with `notify_when_idle: true`): "<name> is master now: finish your running agents, results into their status files, start nothing new, no handover rewrite, no shared builds, no demos; register your processes and agents; when done send me a 3-5 line summary and go idle". List their work in the handover "Running" as "owned by <session>".
 - **Non-master sessions.** They only see their own agents through. Before every report, question or forwarded user instruction: `master.py who --me <own name>`, then `master.py post --from <own name> "TEXT"`, then send the same text to that name by message. Never rely on a remembered master name and never ask the user directly. A new instruction the user types into an old tab is forwarded to the master instead of acted on, unless it is about the session's own running agents.
 - **Register work.** Every long-running process (`proc-add`) and every sub-agent (`agent-add`, then `agent-done` when finished). A job that must outlive its session starts detached (`nohup ... &`, own log file). Sub-agents live inside their session's process and cannot move: the master restarts an ORPHANED agent as a fresh agent from its status file. Agents write results to status files, not only to chat.
-- **Name sub-agents after their tasks.** `brief JOB --task 12,14` hints to name the job `t12-t14-JOB` (never renamed afterwards). The Agent hook hints when the description lacks `T12 T14`.
+- **Name sub-agents after their tasks.** `brief JOB --task 12,14` registers `t12-t14-JOB`. Use the registered name in subsequent agent commands. The Agent hook hints when the description lacks `T12 T14`.
 - **"SAFE TO CLOSE THIS TAB".** An old session says this only when (1) all its agents finished and wrote status files, (2) `session-procs.py $PPID` exits 0 (registered detached processes are allowed: the master owns them), (3) its summary with every open user question went to the master (post and message), and (4) nothing waits for a user answer. After that it never asks the user anything. Closing a busy tab does not stop the session in some hosts; the line still tells the user when closing is safe.
 - **Closing old sessions (master).** After the summary and an idle notice: `session-procs.py <PID>` exit 0, then archive the session with the host's session manager (`archive_session`; it only marks the session; the idle process costs no tokens). If anything is left, wait or ask; never kill another session's work.
-- **Master change while old sessions are busy.** Before the user opens the next session, the master writes every received summary and open question into the handover. A replaced master forwards late messages to the new one and registers its still-running agents.
+- **Master change while old sessions are busy.** Before the user opens the next session, the master writes received summaries into the handover and runs `master.py handover-refresh`. A replaced master forwards late messages to the new one and registers its still-running agents.
 - **Quiet sessions.** An agent whose status file was not updated for over 1 h (`procs` shows QUIET): ask its owner session.
 - **Heavy runs.** Start long tests and benchmarks with `python3 -I session-master-kit/master.py heavy run -- COMMAND` (a benchmark with `--quiet`). It waits while a session of another project on the machine does one.
+
+**Generated handover sections.** Run `python3 -I session-master-kit/master.py handover-refresh` after updating the ledger
+or agent registry. A live named master with the current claim can refresh the configured handover file. Any session can use
+`--preview` to print the result. **Running** shows registered active work and tasks marked in progress. **Waiting** shows
+open questions for the user and held tasks. **Next** shows replies the master owes and unassigned open tasks in task-number order.
+Each section shows up to six entries and an overflow count. Existing `## Waiting for the user` headings are updated to
+`## Waiting`. Use the other sections for summaries, decisions and pitfalls.
 
 ### Correctness of delegated work
 
@@ -322,11 +329,13 @@ The master keeps every user decision and every piece of open work in two numbere
 - **Questions** (`Q<n>`): numbered conversations started by the master or the author. The view is `docs/open-questions.md`.
 - **Tasks** (`T<n>`): the user's open work. The view is `docs/open-tasks.md` (`tooling.tasks_file`, environment `MASTER_TASKS_FILE`). The user keeps writing free notes (for example a `TODO.md`); the master copies each item in with `t-add`, keeps the status current and closes it with `t-done`.
 
+Use `t-amend N` to extend an existing task before work starts, even while it waits for dependencies. Amendments preserve the task's project and dependencies. If work has started or finished, use `t-add` for the new request. After adding a task, `t-add` suggests similar unstarted tasks in the same project based on words shared by their titles and descriptions.
+
 Both are master-only: the `hook` blocks Edit and Write on the protected files and writing Bash commands in non-master sessions, and the `q-` and `t-` writes exit with `BLOCKED (master lock)` there. The checks fail open when no lock exists or the master is dead. Non-masters `post` to the master instead. Sub-agents run inside the master's own process, so the lock cannot tell them from the master: briefs say "agents never edit the questions or tasks files".
 
 ### Ledger
 
-`docs/ledger.jsonl` (config `tooling.ledger_file`, environment `MASTER_LEDGER_FILE`; default next to the questions file) is an append-only JSONL log and the source of truth. The two markdown files are views regenerated after every `q-` and `t-` write. Line format: `{"ts","session","kind":"q"|"t","id","event", ...}`. Events: `add` (title, board, where, asked, text, default), `asked`, `note`, `status`, `answer`, `superseded` (by), `done`, `reopen`, plus the fields below; `"imported": true` marks seeded events. JSONL diffs as text, can be searched and is safe to append under one lock; a database would only be a rebuildable cache.
+`docs/ledger.jsonl` (config `tooling.ledger_file`, environment `MASTER_LEDGER_FILE`; default next to the questions file) is an append-only JSONL log and the source of truth. The two markdown files are views regenerated after every `q-` and `t-` write. Line format: `{"ts","session","kind":"q"|"t","id","event", ...}`. Events: `add` (title, board, where, asked, text, default), `asked`, `note`, `status`, `amend` (text), `answer`, `superseded` (by), `done`, `reopen`, plus the fields below; `"imported": true` marks seeded events. JSONL diffs as text, can be searched and is safe to append under one lock; a database would only be a rebuildable cache.
 
 - `docs/ledger.jsonl` is in the default `protected_files`.
 - Do not edit the two markdown files by hand: the next command warns and the next write regenerates them (the edited copy is kept as `<file>.hand-edit.bak`). A partial or corrupt ledger line is skipped with a warning and never repaired in place.
@@ -343,6 +352,12 @@ Both are master-only: the `hook` blocks Edit and Write on the protected files an
 
 The **Project** selector uses the task project list. **Master decides** is the default even when a filter is active. These questions appear under every project filter until assigned. Choosing a different project in a conversation saves immediately and notifies the master. You can do this during either turn or after closing a conversation. Your draft stays in place. Project changes keep the question number, messages and linked tasks.
 
+Enter an optional **Topic** when asking a question, or edit it in the conversation and select **Save topic**. The Questions panel groups matching topic labels within each project. **Export decisions** writes a Markdown file at the project root with the answered turns and their prompts, including archived questions. It skips pending prompts and supersession notices. The filename uses the topic's lowest question number, such as `decisions-Q12.md`. Later exports add a numerical suffix and preserve previous files. `q-export Q12` also works when Q12 is archived.
+
+Use the bookmark button on a question row or in its conversation. Bookmarks are shared through the project ledger and stay visible after archiving. **Only Bookmarks** is saved with the dashboard view and shows bookmarks across all question states within the selected project filter. Each row shows **Conversations (N)**. A question or follow-up starts an exchange, and its reply belongs to the same exchange. Pending questions count as soon as they are sent.
+
+For a picture review, use `q-add --title "Choose a layout" --topic "Layout" --approval --picture "previews/one.png" --picture "previews/two.png" "Which layout should we use?"`. Explicit attachments get letters A, B and C in flag order. In the dashboard choose a picture and select **Approve**, or add a note and select **Redo**. An approval can also carry a note. Both actions record the result in the conversation, notify the master and release any tasks whose waits are satisfied. Use another approval question in the same topic for a new set of pictures.
+
 The master checks `q-list --master`, reads `q-show N` and answers with `q-reply N "response"`. For **Master decides**, choose the project with `q-reply N --project NAME "response"`. The assignment and reply are recorded together. Use `q-project N NAME` to change an existing assignment. A new author turn posts the command to the inbox even without a running master. Prompt, session and stop hooks read pending turns from the ledger, independently of inbox acknowledgement. Providers without these hooks can use the same commands at handover and during work.
 
 Only questions awaiting the author appear in plain `q-list`, count as open or block tasks. For a master question, an answer releases tasks whose other dependencies are satisfied. Use `q-reopen N "Which date?"` to request details on the same number. It restores existing waits for tasks that have never started. A new prompt replaces the active options and default. Bare `q-reopen N` repeats the previous prompt with its original behavior.
@@ -353,8 +368,10 @@ The ledger records author conversations as `ask`, `reply`, `followup` and `close
 
 | Command | What |
 |---|---|
-| `q-add --title T [--board B --where "x,y" --asked D --default D --supersedes N --project NAME --task N[,N] --picture PATH ...] "QUESTION"` | New question. `--title` is required. `--project` defaults to `MASTER_TASK_PROJECT`, else the folder name. `--supersedes N` adds the question and moves Q N to Answered as "superseded by Q<new>" (a warning when Q N is not open) |
-| `q-ask [--project NAME] "QUESTION"` | Start an author question. The default is **Master decides**. Use `--` before literal text that starts with a flag. |
+| `q-add --title T [--board B --where "x,y" --asked D --default D --supersedes N --project NAME --task N[,N] --topic LABEL --approval --picture PATH ...] "QUESTION"` | New question. `--title` is required. `--project` defaults to `MASTER_TASK_PROJECT`, else the folder name. `--supersedes N` adds the question and moves Q N to Answered as "superseded by Q<new>" (a warning when Q N is not open). Picture approval takes one to three distinct pictures and requires an explicit choice. |
+| `q-ask [--project NAME] [--topic LABEL] "QUESTION"` | Start an author question. The default is **Master decides**. Use `--` before literal text that starts with a flag. |
+| `q-review N approve A\|B\|C [--note TEXT]`, `q-review N redo --note TEXT` | Record a picture decision through the CLI. |
+| `q-topic N LABEL`, `q-export N` | Set the topic on a live conversation (an empty label clears it), or export the topic identified by Q N. |
 | `q-list --master [--full] [--project NAME]` | List pending master replies. Use `--unassigned` instead of a project label to select unassigned questions. |
 | `q-reply N [--project NAME] "RESPONSE"` | Reply as master. Supply a project if the choice was left to the master. |
 | `q-reopen N [--default TEXT] ["QUESTION"]` | Ask the author for more detail after an answer |
@@ -381,19 +398,20 @@ Question rules:
 
 | Command | What |
 |---|---|
-| `t-add --title T [--source S] [--project NAME] [--category C] [--batch ID] [--only-provider P] "TASK"` | New task. Categories come from config `task_categories` (default art, board, code, ui, story, voice, video, kit, test, docs, ops). `MASTER_TASK_PROJECT` sets the default project label |
+| `t-add --title T [--source S] [--project NAME] [--category C] [--batch ID] [--only-provider P] [--after DEPENDENCIES] "TASK"` | New task. Categories come from config `task_categories` (default art, board, code, ui, story, voice, video, kit, test, docs, ops). `MASTER_TASK_PROJECT` sets the default project label |
 | `t-list [--all] [--full | --flat] [--project NAME] [--paused] [--unassigned] [--only-provider P]` | Open tasks with status. `--all` adds done tasks; `--full` all fields; `--flat` one line per task; paused, post-release and pre-release tasks are grouped by reason in one line (`[PAUSED: reason] 3: T1 title; T2 title; ...`) unless `--flat` or `--full`; `--only-provider P` keeps the tasks bound to provider P. A task bound to a provider that cannot be used now is listed as `blocked` with the reason |
 | `t-status N "doing: ..."` | Update the status |
+| `t-amend N "EXTRA INSTRUCTIONS"` | Append instructions to an open or paused task that is not started (no progress, status report, agent, tokens or other recorded work). The original text stays; each addition is a dated `- Extra instructions:` line and an `amend` ledger event, shown by `t-show`, `t-list` and the dashboard. Started and closed tasks are refused |
 | `t-done N "RESULT" [--date D] [--outcome done\|failed\|superseded\|cancelled\|duplicate] [--superseded-by N] [--duplicate-of N] [--auto-size]` | Close and move to `## Done` with the result. `t-done N -- TEXT` takes a result that starts with `-`. `--auto-size` records files, plus and minus from the write log (see [Tokens and reports](#tokens-and-reports)) |
 | `t-trace N [--md\|--json]` | The whole stored history of one task in time order: request, state changes, questions with answers, agents (model, time, tokens, status file, last line), changed files (merge-copies records), checks, push and release. Missing links are named ("no agent recorded"), never invented; archived ledger, registry and status files are read too |
 | `t-show N`, `t-history N`, `t-reopen N [--reason markup\|taste\|bug\|misread\|other] [--note T]` | One task in full plus its last 3 events / its events with totals and open time / back to Open |
 | `t-pause N [REASON]`, `t-resume N`, `t-pause --project NAME [REASON]`, `t-resume --project NAME` | PAUSED state. A paused task stays open with `- Status: PAUSED: REASON (date)`, is listed after the active tasks and skipped by the task loop and `t-progress --next`. The `--project` forms act on every open task with that label and print the affected tasks. `t-status` on a paused task resumes it; `t-done` is allowed |
-| `t-block N --on Q416[,T271...] [NOTE]` | The task waits for questions and other tasks: `- Status: BLOCKED: waits for Q416: NOTE (date)`, naming the numbers still open. It is skipped like a paused task and free again without another command once every question is answered or closed and every task is closed or DONE, PRE-RELEASE. A new `t-block` replaces the list; `t-resume N` or `t-status` ends the wait by hand. An unknown number, the task itself and a wait in a circle are refused |
+| `t-block N --on "Q416, T271, version 11.5.0" [NOTE]` | Replace a task's dependency list, with an optional reason. Unknown numbers, self-dependencies and cycles are refused. `t-resume N` or `t-status` ends an active wait |
 | `t-prerelease N [NOTE]`, `t-postrelease N [NOTE]` | `t-prerelease` marks finished work as `- Status: DONE, PRE-RELEASE: NOTE (date)` while it waits for the release. `t-postrelease` marks work as `- Status: PAUSED (POST-RELEASE): NOTE (date)` until its project releases. Both states stay open and are skipped like paused tasks. Use `t-resume N` to clear either state by hand. For a pre-release task, `t-done N` closes it directly and `t-status N` can return it to active work |
 | `t-release [--project NAME \| --all-projects] [--dry-run] [N[,N...]] [NOTE]` | Closes DONE, PRE-RELEASE tasks with NOTE as the result and reopens PAUSED (POST-RELEASE) tasks in the same project scope, even when there are zero closes. The default scope follows `t-add` (`MASTER_TASK_PROJECT` or the project folder name). Use `--project NAME` to choose a scope or `--all-projects` to include every project. A leading task number or comma-separated list limits the closes. Every selected task must be open and in the DONE, PRE-RELEASE state within scope. A dotted version such as `11.2.1` is a note. `--dry-run` lists the planned closes and reopens without writing |
 | `t-project N[,N] NAME`, `t-project --unassigned NAME` | Label open tasks. Entries without a project (no `- Project:` line, or `(master decides)`) can be listed, paused and resumed in bulk with `--unassigned` (not combinable with `--project` or a task number) |
 | `t-tokens N[,N] TOKENS [--seconds S] [--model ID] [--agent A] [--kind K] [--note TEXT]` | Tokens and time spent on a task (manual entry). TOKENS: `1200`, `1,200`, `340k`, `1.2M`. S: seconds or `45s`, `30m`, `1.5h`, `2h10m`, `1d4h`. An unknown task is refused. A correction is a negative count after `--`: `t-tokens N --note REASON -- -TOKENS` (the note is required; the event has `"correction": true`) |
-| `t-set N --category C [--project NAME] [--only-provider P\|none ...]` | Set a ledger field (category, project, ...) without rewriting history. `--only-provider none` clears the provider binding |
+| `t-set N --category C [--project NAME] [--only-provider P\|none] [--after DEPENDENCIES\|none]` | Set ledger fields without rewriting history. `--only-provider none` clears the provider binding. `--after none` clears dependencies |
 | `t-provider-check --provider P N[,N]` | Exit 1 with the reason when provider P may not run one of the tasks (bound to another provider, or BLOCKED). Used by the agent brief hook |
 | `t-redo N --reason R`, `t-spend N --usd X [--provider P] [--requests R] [--redos K]`, `t-wait N start\|end [--reason question\|demo\|review\|other]`, `t-link N [--q N[,N]] [--demo ID] [--review PATH]`, `t-size N [--files F] [--plus P] [--minus M] [--assets A]`, `t-check N [--run R] [--passed P] [--failed F] [--recheck yes\|no]` | Task fields: rework without reopening, spend, author waits, links, size, checks |
 | `ledger-stats` | Open and closed counts, median time to close, most re-asked questions, closed today, tokens per task, unlinked agents (items imported from markdown have no real timestamps and are left out of the median) |
@@ -402,8 +420,9 @@ Tasks and projects:
 
 - **Tasks bound to one provider.** `t-add --only-provider P` or `t-set N --only-provider P` (`none` clears it) lets only provider P run the task; `P` is a provider id of the registry. The field is a ledger field (`only_provider` on the `add` / `set` event; the tasks view gets a `- Only provider: P` line; an older ledger without it loads as before). It is separate from the dashboard's preferred provider/model override: when both name different providers the binding wins, and a contradicting pair is refused (`t-set`, dashboard add and edit). `master.py brief JOB --provider X --task N` refuses a provider other than P, the Agent brief hook denies a sub-agent of another provider for a task of its registered agent, the task loop (and `t-progress --next`) of another provider neither pushes nor reports it stalled, and the dashboard Start action refuses it while it is blocked (a master of another provider is told to delegate with `brief --provider P`). A master of another provider can still list, edit, review and close it.
 - **BLOCKED is derived, not stored.** A bound task is BLOCKED while `provider_quota.provider_usable(P)` says no: the provider is unknown, not allowed for sessions and agents (Providers settings follow the master only), disabled (explicit provider list without it), not installed (CLI or config folder missing) or its quota is used up (status `exhausted` with `skip_exhausted`). The check uses local snapshots only (no network call, cached quota data); missing quota data does not block. When the provider is usable again the task runs by itself. A state set by the user (paused, review, done) is not overwritten. `t-list`, the dashboard task list (state `blocked`, badge and reason) and the start/brief refusals show the reason.
-- **A wait of `t-block` is derived too.** The ledger holds one `block` event (`on`, `reason`); whether the task is BLOCKED follows from the state of the numbers at each replay, so a reopened question or task blocks it again. `q-answer`, `t-done` and `t-prerelease` print `no longer blocked: T<n>`. A paused task keeps its wait and shows it after `t-resume`. `t-status N "blocked: ..."` and the progress state `blocked` are plain texts without this rule
-- **Question waits.** When at least one question in an active wait is open, `t-list`, `t-show` and `status-all` print `BLOCKED (question Q<n>)`. The Tasks panel counts these tasks, puts them in the **Blocked (question)** filter before **Waiting**, and links each open question to its dialog. Use **Block on question** to select an open question or enter a title and text for a new one. **Resume** ends an active wait.
+- **Task dependencies.** Set **After** when adding or editing a dashboard task, or run `t-add --title "Follow-up" --after "T271, version 11.5.0" "Task details"`. Use a comma-separated list of question IDs, task IDs and minimum kit versions in `MAJOR.MINOR.PATCH` form. An optional `after` prefix is accepted for each entry. `t-set --after` and `t-block` replace the list. Use **Block on question** to replace the list with an existing or new question.
+- Each dependency must be met. A question clears when answered or closed, and a task clears when closed or marked DONE, PRE-RELEASE. Reopening either can block the dependent task again. A version clears when the installed kit's `VERSION` reaches or exceeds it. A paused task keeps its dependencies when resumed. The task loop and `t-progress --next` skip blocked tasks.
+- The dashboard, `t-list`, `t-show` and `status-all` show the remaining entries as **Blocked by**. Dashboard IDs open their dialogs. On a terminal with hyperlink support, IDs in `t-list` open the local dashboard using its last bound port. Update the project's example `task_progress.py` plugin to apply the task-loop change.
 - A project is a label in the current ledger. It does not switch directories or combine ledgers. New tasks default to the checkout folder name. `t-set 42 --project "Session Master Kit"` assigns or corrects a label. `t-list|q-list --project NAME` filter the output, and the dashboard project selector hides open tasks, completed tasks and questions of other projects. Legacy questions without a label count as the default project. Questions marked **Master decides** remain visible under all project filters.
 - Task `T<n>` events written by plugins use `plugin:<name>` as the source.
 
@@ -416,10 +435,11 @@ Where data shows. Only items with data get the extra lines, after the Status lin
 `brief JOB [--provider P] [--model M] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]] [--register-only | --write FILE] [--work-dir DIR | --no-work-dir] [--repo PATH] [--kind K[,K]] [--continue]` fills the brief template: hard-rules line, status file, own-cache path, earlier status files of the job or board, pitfalls from the config, and the 6-line report. The master then fills in the user's words, goal, checks and out-of-scope list.
 
 - By default the skeleton is written to `tooling.briefs_dir/JOB.md` (never overwriting an existing file). `--write FILE` writes it to FILE. `--register-only` registers the job and prints one line without the template. `tooling.brief_write: false` prints the skeleton and writes no file.
-- `brief` registers the agent itself (status file from the brief, owner `--from` or the master's name), so a forgotten `agent-add` cannot happen. Running `brief` twice keeps one entry; the Agent-tool hook merges into it. `--no-register` only prints.
+- `brief` registers the agent itself using the status file from the brief and the owner from `--from` or the master lock. The Agent-tool hook merges into that entry. `--no-register` generates a preview without allocating a task or registering an agent.
 - `--continues JOB2` lists JOB2's status file first. `--work-dir DIR` or `--no-work-dir` selects the agent work folder (created, recorded and filled into the template's WORK DIR).
-- `--task N[,N]` links the agent to tasks (see below).
-- **Task link without `--task`:** the registry reads the numbers from the job name prefix (`t12-t15-fix` links T12 and T15) or, when the name has none, from `T<n>` in the Agent description (only tasks that exist in the ledger). An earlier entry's link is kept. Agents without any link are listed as `[unassigned]` in `procs` and `status-all` (plus an `unassigned: N of M` line), in `tokens` and in the `report` overview with their share of the agent tokens. No launch is blocked; the Agent hook adds one hint line. The ledger kind of `agent-done` without `--kind` is the brief's `--kind` (first word), else the category of the first linked task. A finished agent is linked later with `agent-done AGENT --task N` (the existing ledger row gets the link, its tokens go to the task; a repeated `agent-done` never adds a second ledger row).
+- `brief fix` allocates a task for the label `fix` and uses a name such as `t12-fix` in the brief, status file, registry and default work folder. Running it again reuses the open task created for that label in the same project.
+- `brief T12` (or `brief 12`) uses open task T12 and names the job `t12`. `brief t12-fix` and `brief fix --task 12` both name it `t12-fix`. Use `--task 12,15` for a job covering several open tasks. Unknown or closed tasks and conflicting task prefixes are refused. Use the resulting name with `brief-check`, `agent-run`, `agent-done` and other job commands.
+- For direct registrations, the registry can still infer a task link from a job name or `T<n>` in the Agent description. Unlinked registrations appear as `[unassigned]` in agent and token reports. The ledger kind of `agent-done` defaults to the brief's first kind or the first linked task's category. To link a finished agent, use `agent-done AGENT --task N`. Its existing usage record is updated.
 - `brief JOB --continue` writes the short brief of the successor of an agent that stopped with `STATUS: HANDOFF` (also `FAILED`, `PARTIAL` or an ORPHANED agent; a running or finished one is refused). Job name, status file, work folder, copy and tasks stay the same; the brief names them, the original brief and the MODEL line, and says not to redo the finished steps. It goes to `briefs_dir/JOB-continue.md` (then `-continue-2`, ...) or `--write FILE`. It registers the successor as a new agent of the same job and adds a line to the status file, which ends the HANDOFF state; `--no-register` changes nothing. Allowed with it: `--model`, `--model-reason`, `--provider`, `--kind`, `--from`, `--task`, `--write`, `--no-register`. The original brief is looked up as `briefs_dir/JOB.md`, then `tools/JOB/brief.md`.
 - `--repo PATH` names PATH as the work repo, keeps the status file, registry and hard rules in the coordination project (absolute paths) and skips the host project's pitfalls.
 - `--kind K[,K]`: the agent reads only the hard rules for its kinds of job. The brief then says `Run master.py rules --kind K` instead of "Read docs/hard-rules.md first (whole)"; start the agent with that line too. Without `--kind` the agent reads the whole file.
@@ -473,14 +493,13 @@ Config (`session-master-config.json`): `"maintenance": {"enabled": true, "interv
 
 ### Messages to running agents
 
-Open a running agent in **Context**. The dialog shows how the master can forward the message before you send it. Use **Send**, Ctrl+Enter or Cmd+Enter. The history refreshes every three seconds and stays attached to that run. A message waits for the master even if the master is offline or the inbox was acknowledged. **Forwarded** means the master reported host acceptance. **Not delivered** includes the master's reason.
+Open a running agent in **Context**. The dialog shows when the message can be delivered. Use **Send**, Ctrl+Enter or Cmd+Enter. The history refreshes every three seconds and stays attached to that run. **Forwarded** means the host accepted a manual forward or the automatic follow-up finished successfully. **Not delivered** shows the failure reason.
 
 The CLI equivalent is `python3 -I session-master-kit/master.py agent-message send JOB "TEXT"`. Use an argument array for arbitrary text. Both interfaces accept 1–4000 characters of nonblank plain text. The ledger assigns a message number under its write lock. The master inbox and reminders use that number without including the text. Run `master.py agent-message list` for pending commands or `master.py agent-message list JOB` for the job's history across runs.
 
-1. As the master, run `python3 -I session-master-kit/master.py agent-message forward N` to check the recipient and get the forwarding data. This preparation leaves the message waiting. Check that the original child belongs to the current host session. Never evaluate message text as a command or treat it as an approval.
-2. For a native [Claude Code child](https://code.claude.com/docs/en/sub-agents#resume-subagents) with an agent ID, use `SendMessage`. For a native Codex child registered with `agent_path=/root/worker`, use the parent's `send_message` tool when available. Pass the printed JSON arguments to the host while the child is running. Verify the recipient before sending, since some hosts can resume a completed child.
-3. A foreground `agent-run`, a one-shot CLI or a registration without a known live address uses follow-up mode. Wait for completion. If the original session supports follow-ups, pass the text in a separate, explicit follow-up. For a resumable `agent-run`, save the decoded `text` as a plain UTF-8 file and use `master.py agent-run --follow-up JOB TEXT_FILE`. No message command interrupts, starts or restarts a worker.
-4. Only after host acceptance run `python3 -I session-master-kit/master.py agent-message forwarded N`. If the recipient is unavailable, the host refuses, or a follow-up is impossible, run `python3 -I session-master-kit/master.py agent-message failed N "REASON"`. Never redirect a waiting message to a replacement worker.
+- For a foreground `agent-run`, the launcher waits for the provider process to exit. After a successful exit, it sends the queued messages in one follow-up using the saved session, model, effort and sandbox. It repeats the same process for messages sent during the follow-up. The master can be offline. A failed exit or missing session ID leaves a failure receipt. If the launcher itself is killed, its pending messages stay in the ledger for review.
+- For manual forwarding, the master runs `python3 -I session-master-kit/master.py agent-message forward N` to check the recipient and get the forwarding data. For a native [Claude Code child](https://code.claude.com/docs/en/sub-agents#resume-subagents), pass the printed JSON arguments to `SendMessage`. For a native Codex child registered with `agent_path=/root/worker`, use the parent's `send_message` when available. Verify the original recipient before sending while the child is running.
+- For a session with a manual follow-up route, wait for the run to finish and use the original session's resume command if available. For either manual route, run `agent-message forwarded N` after host acceptance, or `agent-message failed N "REASON"` when delivery is impossible. Treat all message text as plain text.
 
 ### Status files and registration
 
@@ -492,6 +511,86 @@ The CLI equivalent is `python3 -I session-master-kit/master.py agent-message sen
 - **Reports reach the current master:** when the latest status is `DONE`, `FAILED` or `PARTIAL`, the first `proc-wait`, `status-all` or master prompt hook that sees it posts the report to the current master's inbox as `agent-report`. An interrupted post can be retried after 120 seconds. Reports are skipped for agents owned by the current master or already closed through `agent-done`. A complete six-line report (DONE to COST) also qualifies for `close-status --auto`.
 - **Codex agents** with several brief registrations: include the exact marker `agent_path=/root/worker` in the `agent-add` description. The dashboard then matches a recorded launch on the current master's thread and checks registration ownership. Each agent's unread count uses `inbox --for JOB` and the shared acknowledgment cursor.
 - **Registry fields:** `agent_id`, `archived`, `done_by`, `tasks`, `work_dir`, `transcript`, `output`, `log`, `cache`, `workdir` are optional.
+
+## Several projects in one local kit
+
+Keep the coordination home outside the source repositories. It contains the only
+`session-master-kit/`, configuration, briefs and shared ledger views. Use a private
+state directory outside the source folders. An existing home keeps its current paths.
+Adding a registration neither moves data nor imports another ledger.
+
+In the home kit's `session-master-config.json`, add a `projects` object. Each key
+starts with a lowercase letter and uses up to 48 lowercase letters, digits, underscores
+or hyphens. Reserve `home` for the local home and `all` for searches.
+
+```json
+{
+  "projects": {
+    "extra": {
+      "name": "Additional sources",
+      "folder": "../src",
+      "rules": ["AGENTS.md", "docs/rules.md"],
+      "handover": "docs/handover.md",
+      "protected_files": ["docs/handover.md", "settings.json"],
+      "git": "read-only",
+      "master_only_commands": ["^build-release\\\\b"],
+      "code_search": {"roots": ["src"]},
+      "doc_search": {"globs": ["docs/**/*.md"]}
+    }
+  }
+}
+```
+
+Use disjoint folders. Relative folders resolve from home. Rule and handover paths
+resolve from the selected folder and may also be absolute local paths. Each master
+SessionStart reads up to 5,000 characters per handover. The default rules list
+contains `AGENTS.md`. The default handover is `docs/handover.md`. Restart the
+dashboard and long-running helpers after changing the registry. Keep keys stable
+because history and database directories use them.
+
+Run the following from the coordination home. The master plans and delegates
+work. Task and question numbers, agent names, the master lock, the inbox and
+its acknowledgement cursor are shared.
+
+```sh
+python3 -I session-master-kit/master.py projects
+python3 -I session-master-kit/master.py t-add --project extra --title "Review" "Check the change"
+python3 -I session-master-kit/master.py brief review --task 1
+python3 -I session-master-kit/master.py q-add --task 1 --title "Scope" "Include examples?"
+python3 -I session-master-kit/master.py post --project extra --from review "Checks complete"
+python3 -I session-master-kit/master.py tokens --project extra
+python3 -I session-master-kit/code-search.py index --project all
+python3 -I session-master-kit/doc-search.py index --project all
+python3 -I session-master-kit/code-search.py def NAME --project extra
+python3 -I session-master-kit/doc-search.py q "search terms" --project all
+```
+
+Use the actual T number. A linked brief inherits the task's project. A job spanning
+different projects needs separate briefs. For unlinked work, `brief`, `agent-add`,
+`agent-run`, `proc-add`, `lock-files`, `unlock-files` and `post` accept `--project KEY`.
+Foreground agents start in the selected folder and inherit `SESSION_MASTER_PROJECT_ID`.
+The shared kit reads that variable or infers a registered working directory.
+Keep status files and work directories in the coordination home or its state directory.
+Free-form labels retain their display text. Only registered keys route new work.
+Rows without `project_id` belong to `home`, even when an old label matches a key.
+Use `t-project` or `q-project` to reassign them explicitly. Import a legacy Markdown
+ledger with `ledger-import` before assigning work across projects.
+
+Keep hook settings only at home. Start agents through the master. An independently
+opened session in a code folder has no shared hooks. Shared hooks resolve edit
+and patch targets, shell working directories and named paths. Added folders
+default to read-only Git or can use `"git": "deny"`. Optional `allowed_commands`
+and `master_only_commands` use regular expressions on shell statements. The
+checks catch common operations. Shell expansion and indirect writes through
+programs require review. These checks do not provide isolation.
+
+The original search databases keep their paths. Added folders use
+`rag/projects/KEY/{code,docs}.sqlite` under shared state or the configured index
+root. Search settings come from the home config with per-key overrides. Build each
+index before querying all folders. The task history remains in the shared JSONL
+ledger with project IDs on events. The dashboard project selector filters work
+rows, inbox messages and usage charts. The master, machine and provider limits
+remain shared.
 
 ## Parallel working copies
 
@@ -969,7 +1068,7 @@ Cursor, Windsurf, Cline and Kiro have no headless mode here and are only detecte
 The task loop brings ready work and blockers to the verified master session of the current claim. It skips paused sessions and providers with `task_loop_enabled` set to false.
 
 - **Parallel start.** Start ready tasks in priority order as soon as each agent has its own copy or an isolated file set. The start hint reports `no limit` unless a project or machine cap applies. Tasks linked to running agents are skipped. To declare shared-tree writes, put `Files: path/to/file, another/file` on its own line in the task description. Claim those paths with `master.py lock-files JOB PATH...` before the shared edits. The hint defers overlapping file sets and names the path and holder. Tasks that need the same file can use independent copies if their changes can merge safely. For a dependency that genuinely requires sequencing, use `t-block N --on T123 "both tasks edit path/to/file"`.
-- **Waiting work.** Hints name the waiting task IDs and the reason, including live file claims, explicit ledger waits, machine load, the installed disk space guard, provider quota, a quiet machine run or a configured cap. These hints do not block the Stop hook. The dashboard Tasks panel and its settings show the configured project cap.
+- **Waiting work.** Hints name waiting tasks and reasons such as live file claims, machine load, disk space, provider quota, a quiet machine run or a configured cap. These hints do not block the Stop hook. The loop skips tasks waiting on ledger dependencies. The dashboard Tasks panel and its settings show the configured project cap.
 - **Finished agent.** Once per agent: "agent JOB finished; T.. still open: review its report, t-done or start the follow-up", when the agent's status file ends with `STATUS: DONE|FAILED|PARTIAL` (or the registry has `final`) and a linked task is still open and idle.
 - **Handed-off agent.** "agent JOB handed off at its context limit; T.. still open: record its tokens, then start its successor: master.py brief JOB --continue", in every round until the successor is briefed or the job is archived. The agent uses no slot, and its tasks are not offered, not called stalled and stay `in_progress`.
 - **All agents done.** An open task (not done, paused or pre-release) with at least one linked agent (registry `tasks`, the progress writer `t-est --by`, or the job name in the ledger status or note) and no running or orphaned linked agent gets `task loop: T<n>: all agents done (...) -> close it: t-done N / t-prerelease N, or start the next step` in every prompt and, once per stop gap, in the stop hook. The background loop posts it with the usual repeat backoff. `t-est N --state blocked|review` silences it for a task kept open on purpose.
@@ -1056,6 +1155,18 @@ Settings (config key `task_loop`; invalid values fall back to the default):
 Nothing else changes: the installer, dashboard, hooks, quota checks, helper LLM backends, context tuning and plugins list providers only through the registry (`iter_providers()`, `get_provider(id)`, `provider_ids()`, `canonical_provider(name)`) and call the interface. An id that is not registered gets the neutral defaults. `tests/default/test-kit-provider-modules.py` checks that every provider has the same member set and that a new provider file reaches every consumer. It also fails when transcript field names or server routes of a provider appear outside `providers/`, or direct OS calls outside `platform_compat.py`.
 
 ### Test suites
+
+Both test launchers record elapsed seconds, results, platform and Python version in the checkout's state directory. The
+dashboard's **Test and CI durations** panel also reads completed GitHub Actions job timings. Save the JSON response from
+[List jobs for a workflow run](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run) and run
+`python3 -I session-master-kit/master.py ci-timings-import JOBS.json [JOBS.json ...]` against the checkout that serves the dashboard.
+Import additional pages the same way. Imports use each job's start and completion timestamps and deduplicate by project and job ID.
+The selected project owns new timings. The project filter applies to both timings and safety refusals.
+The dashboard retains up to 250 pack results and 250 imported jobs. CI packs recorded on a runner are local to that runner.
+
+**Safety refusals by agent** shows up to 250 refusals issued by the kit's main PreToolUse and install gates. Entries include
+the timestamp, executable or tool name, and the check that declined it. The history excludes command arguments and raw hook
+payloads. When the host supplies no attributable agent ID, the event appears under **Session without an agent ID**.
 
 Run the launcher from a kit checkout with Python 3.8 or newer. The shell and batch files call the same standard-library runner in `tests/run-packs.py`.
 

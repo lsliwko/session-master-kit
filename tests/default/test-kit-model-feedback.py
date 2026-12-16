@@ -265,6 +265,7 @@ class Feedback(unittest.TestCase):
 		job = "handoff-20261215"
 		work = self.root / "work"
 		self.cmd("brief", job, "--work-dir", str(work), "--write", str(work / "brief.md"), "--kind", "code")
+		job = "t1-" + job
 		(self.docs / "agent-status" / (job + ".md")).write_text("STATUS: HANDOFF\n")
 		self.cmd("agent-done", job, "--tokens", "90")
 		self.cmd("agent-done", job, "--tokens", "90")

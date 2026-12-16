@@ -6,6 +6,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -120,6 +121,43 @@ class Messages(unittest.TestCase):
 				self.command("forward", "1")
 		self.assertEqual(len(self.messages.history()), 1)
 		self.command("failed", "1", "Recipient stopped")
+
+	def test_automatic_receipts(self):
+		"""Only the launcher can resolve its own queued messages after its child exits."""
+		self.entry.update(agent_run={"provider": "gpt"}, launcher_pid=os.getpid())
+		self.master.write_procs([self.entry])
+		self.assertIn("automatic follow-up", self.command("send", "worker", "First"))
+		self.command("send", "worker", "Second")
+		self.assertTrue(self.messages.detail("worker")["automatic"])
+		self.assertNotIn("agent-message forward", self.master.read_inbox()[0][0]["text"])
+		rows = self.messages.pending_followups("worker", "a")
+		self.assertEqual([r["text"] for r in rows], ["First", "Second"])
+		self.assertEqual(self.messages.pending_followups("worker", "wrong"), [])
+		with self.assertRaises(SystemExit):
+			self.messages.finish_followups(rows)
+		self.master.write_procs([dict(self.entry, run_id="b", followup_from="a", worker_exit=1)])
+		with self.assertRaises(SystemExit):
+			self.messages.send("worker", "Late", "a", "followup")
+		with self.assertRaises(SystemExit):
+			self.command("forwarded", "1")
+		with patch.object(self.master, "master_blocks", return_value="other"):
+			self.messages.finish_followups(rows)
+		self.assertEqual([r["state"] for r in self.messages.detail("worker", "a")["messages"]],
+		                 ["forwarded", "forwarded"])
+
+	def test_missing_resume_session(self):
+		"""Record why an ended run cannot resume and never launch a replacement."""
+		self.entry.update(agent_run={"provider": "gpt"}, launcher_pid=os.getpid(), agent_id=None)
+		self.master.write_procs([self.entry])
+		self.command("send", "worker", "Keep this in the history")
+		ended = dict(self.entry, worker_exit=1)
+		self.master.write_procs([ended])
+		runner = self.master._submod("agent_run")
+		with patch.object(runner, "_run", return_value=(0, ended)) as run:
+			self.assertEqual(runner._run_chain(SimpleNamespace(job="worker")), 0)
+			run.assert_called_once()
+		row = self.messages.history()[1]
+		self.assertEqual((row["state"], row["reason"]), ("failed", "The run did not report a resumable session ID."))
 
 	def test_limits(self):
 		"""Message text and failure reasons use the same limit."""

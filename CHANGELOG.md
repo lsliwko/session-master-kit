@@ -8,6 +8,33 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 11.5.0 - 2026-12-16
+
+### Added
+
+- Set task dependencies on questions, tasks and minimum installed kit versions with the dashboard's **After** field or `--after`.
+- Review up to three labelled pictures in the dashboard. Select A, B or C and approve, or request a redo with a note.
+- Group question conversations by project and topic and export their recorded decisions to Markdown, including archived decisions.
+- Bookmark questions from the list or conversation, save the **Only Bookmarks** filter, and see the number of exchanges on each row.
+- Messages queued during a foreground `agent-run` resume its saved session automatically after a successful exit. Messages from the same run are delivered together in send order.
+- `brief` allocates or reuses a task for a job label and uses its task number in the job name. Pass an open task number or `--task N[,N]` to brief existing work.
+- Generate the handover's Running, Waiting and Next sections from current project records with `handover-refresh`. Updates require the master claim.
+- Review kit safety refusals by agent and test pack durations in the dashboard. Import completed GitHub Actions job durations with `ci-timings-import`.
+- Register additional code folders in one local kit. Tasks, questions, agents, processes, locks, inbox posts and usage carry project IDs. Existing records default to `home`.
+- Search separate code and documentation databases by project or across all projects. The dashboard filters project rows and token charts. Shared hooks check the paths being touched.
+- `t-amend N "extra instructions"` appends to an open or paused task that is not started and keeps the original text. Started and closed tasks are refused. The additions show in `t-show`, `t-list` and the dashboard.
+- `t-add` prints similar open tasks that are not started, with the `t-amend` command. It still adds the task.
+
+### Changed
+
+- The dashboard and `t-list` show **Blocked by** with links to the outstanding questions and tasks. The task loop skips dependency-blocked work without nudging the master.
+- The takeover skills and templates tell the master to extend a task that is not started instead of adding a second one.
+
+### Fixed
+
+- Dashboard v2 saves valid view settings when stale or invalid entries are present, reports discarded paths, and cleans up the browser's layout.
+- Layout changes still sync when the browser cannot hash project and model filters with Web Crypto.
+
 ## 11.4.0 - 2026-12-16
 
 ### Added

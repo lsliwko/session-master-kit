@@ -39,8 +39,10 @@ class Conversations(unittest.TestCase):
 			input=json.dumps(dict(session_id="chat", **data)), capture_output=True, text=True).stdout
 
 	def test_blocked_question_filter(self):
-		"""The dashboard can persist the task filter for question waits."""
-		self.assertTrue(self.client.api._valid_view({"layout": {"opts": {"tasks": {"group": "question"}}}}))
+		"""The dashboard accepts the dependency filter and the saved question filter it replaces."""
+		for group in ("blocked", "question"):
+			saved = {"layout": {"opts": {"tasks": {"group": group}}}}
+			self.assertEqual(self.client.api._clean_view(saved), (saved, []))
 
 	def test_archived_projects(self):
 		"""Task details resolve only the missing question projects, including an unlabeled archive entry."""

@@ -75,7 +75,7 @@ BASE = "http://127.0.0.1:%d" % PORT
 
 def call(method, path, body=None, origin=BASE):
 	"""Send one API v2 request with the page's origin; return (status, data or error object)."""
-	req = urllib.request.Request(BASE + "/api/v2" + path, method=method, data=json.dumps(body or {}).encode() if method == "POST" else None,
+	req = urllib.request.Request(BASE + "/api/v2" + path, method=method, data=json.dumps(body or {}).encode() if method in ("POST", "PATCH") else None,
 	                             headers={"Content-Type": "application/json", "Origin": origin})
 	try:
 		with urllib.request.urlopen(req, timeout=60) as r:
@@ -128,7 +128,7 @@ run("t-pause", "8")
 run("t-add", "--title", "Provider wait", "--only-provider", "gemini", "text")
 run("t-add", "--title", "Manual status", "text")
 run("t-status", "10", "BLOCKED: waits for Q4")
-ok("BLOCKED (question" not in run("t-show", "10")[1], "manual status text cannot create a question wait")
+ok("Blocked by:" not in run("t-show", "10")[1], "manual status text cannot create a dependency wait")
 log = open(os.path.join(T, "dashboard.log"), "wb")
 srv = subprocess.Popen([sys.executable, "-I", os.path.join(KIT, "dashboard.py"), "--port", str(PORT)], env=ENV, cwd=P, stdout=log, stderr=log)
 try:
@@ -142,6 +142,7 @@ try:
 	ok(t.get("block_kind") == "question" and t.get("blocking_questions") == [4], "task detail identifies its open question")
 	listed = {t["id"]: t for t in call("GET", "/panels/tasks")[1]["open"]}
 	ok(listed[7].get("block_kind") == "question" and listed[7].get("blocking_questions") == [4], "tasks panel classifies a mixed wait as a question wait")
+	ok(listed[7].get("blocked_by") == ["Q4", "T6"], "tasks panel exposes both clickable blockers")
 	ok(listed[8]["state"] == "paused" and listed[8].get("block_kind") == "", "paused task keeps the paused state and has no active block")
 	ok(listed[9]["state"] == "blocked" and listed[9].get("block_kind") == "provider", "provider block has its own kind")
 	ok(listed[10]["state"] == "blocked" and listed[10].get("block_kind") == "", "manual block belongs to Waiting without a dependency kind")
@@ -245,6 +246,17 @@ try:
 	run("q-done", "15")
 	ok(len(release_posts(19)) == 1 and "progress is done" in release_posts(19)[0],
 	   "closing the final question reports an existing completed state without suggesting a start")
+
+	before = len(events())
+	code, _ = call("POST", "/tasks", {"title": "Invalid wait", "after": "T999"})
+	ok(code == 422 and len(events()) == before, "invalid dependency cannot leave a newly created task behind")
+	code, result = call("POST", "/tasks", {"title": "Release follow-up", "after": "after version 99.0.0, after T7", "est": "20m"})
+	path = "/tasks/" + str(result.get("task_id", 0))
+	task = call("GET", path)[1]
+	ok(code == 201 and task.get("blocked_by") == ["version 99.0.0", "T7"] and task.get("editable"),
+	   "dashboard add stores both dependencies with the estimate")
+	code, _ = call("PATCH", path, {"version": task.get("edit_version"), "title": task.get("title"), "description": "updated", "after": ""})
+	ok(code == 200 and call("GET", path)[1].get("blocked_by") == [], "dashboard edit clears the dependencies")
 finally:
 	srv.terminate()
 	srv.wait(30)

@@ -8,7 +8,7 @@
 ![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-64748b)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-4f46e5)](LICENSE)
 
-**Version 11.4.0** · [Quick start](#quick-start) · [Dashboard](#dashboard) · [Manual](INSTRUCTIONS.md) · [Plugins](PLUGINS.md) · [Changelog](CHANGELOG.md)
+**Version 11.5.0** · [Quick start](#quick-start) · [Dashboard](#dashboard) · [Manual](INSTRUCTIONS.md) · [Plugins](PLUGINS.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
@@ -41,7 +41,7 @@ Numbered `T<n>` and `Q<n>` items in an append-only ledger, with Markdown views, 
 <td width="33%" valign="top">
 
 ### 🤖 Briefed agents
-`brief JOB` writes the brief from a template. Agents answer with a six-line report and a status file.
+`brief JOB` takes an open task number or creates a task for a new label, then writes the brief using the resulting job name. Use the printed name for later agent commands. Agents answer with a six-line report and a status file.
 
 </td>
 </tr>
@@ -158,12 +158,11 @@ python3 -I session-master-kit/session-master-kit/installer.py setup /path/to/pro
 ```sh
 python3 -I session-master-kit/master.py claim my-session       # become master
 python3 -I session-master-kit/master.py t-add --title "Login page" "Add a login page"
+python3 -I session-master-kit/master.py t-amend 1 "Add a reset link"   # more instructions for a task not started yet
 python3 -I session-master-kit/master.py brief login-page --task 1
 python3 -I session-master-kit/master.py t-done 1 "Login page added, tests pass"
 python3 -I session-master-kit/master.py report --weekly --by task
 ```
-
-You can also ask your agent: *"Install the Session Master Kit from https://github.com/lsliwko/session-master-kit."*
 
 <details>
 <summary><b>Other ways to install</b>: global command, manual copy, MCP search</summary>
@@ -217,7 +216,7 @@ panel settings and colour scheme. A new browser or address starts with the view 
 
 - **See** the context size of the master and its agents, tokens by hour, task and agent, estimated cost, cache hit rate, search
   statistics, running processes and file locks.
-- **Act** on tasks and questions: add, start, prioritize, close, answer and comment. **Block on question** lets a task wait for an existing or new question. The Tasks panel counts these tasks under **Blocked (question)** and links to the questions.
+- **Act** on tasks and questions: add, start, prioritize, close, answer and comment. Use **After** to wait for a task or kit version, or **Block on question** to wait for an existing or new question. The Tasks panel groups these dependencies under **Blocked by** and links the task and question numbers.
 - **Configure** providers, model tiers, context limits and quota thresholds.
 
 The charts and provider cards include local GitHub Copilot CLI and OpenCode usage for the project. A signed-in GitHub CLI supplies
@@ -315,6 +314,8 @@ All of them start with `python3 -I session-master-kit/master.py`, for example `m
 | `status-all` | Active agents, orphans and tasks blocked on an open question |
 | `agent-run JOB BRIEF_FILE` | Run a [foreground Codex job](INSTRUCTIONS.md#foreground-agent-jobs) with a workspace sandbox by default and print its report |
 | `q-ask`, `q-list --master`, `q-reply`, `q-reopen` | Either side can start a numbered conversation. Use **Add question** to choose a project or leave it to the master. Change projects in the conversation at any time. |
+| `q-add --approval`, `q-review` | Review up to three picture choices in the dashboard, approve a letter, or send a redo note. |
+| `q-topic`, `q-export` | Group question conversations by project and topic. Use **Export decisions** to write the topic's decisions to Markdown in the project. |
 | `t-list`, `q-list`, `t-history N`, `t-trace N` | Open tasks and questions, the ledger events of one task, its joined trace (agents, files, release) |
 | `post`, `inbox` | Messages between sessions, also across providers |
 | `report --weekly --by model` | Tokens, time and cost; `t-tokens` and `t-spend` add what the transcripts cannot show |

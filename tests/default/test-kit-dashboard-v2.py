@@ -109,9 +109,10 @@ for what, text, needles in (
 	 "states: ['prerelease']", "this.opt('tasks', 'hidePaused') === false ? 'all' : 'active'"]),
 	("task filter bar: buttons with counts, search box, number of hidden tasks", PAGE, ["setOpt('tasks','group',g.id)", 'x-model="taskQuery"', "tasksHiddenText()", "showAllTasks()"]),
 	("overview strip and tab title use one function", APP + PAGE, ["this.overview().needs", "o: () => overview()", "document.title = tabTitle()", "o.questions + o.blocked"]),
-	("the task filter and overview use the server's question block kind", APP, ["t.block_kind === 'question'", "taskGroup(t) === 'question'"]),
-	("question waits are shown ahead of other waiting tasks and link to the question dialog", APP + PAGE,
-	 ["label: QUESTION_BLOCK_LABEL", "goToTasks('question')", "t.blocking_questions", "modal.task.waiting_questions", "openQuestion(n)"]),
+	("the task filter and overview use the server's dependency list", APP, ["t.blocked_by?.length", "taskGroup(t) === 'blocked'"]),
+	("dependency waits are grouped together and link to task or question dialogs", APP + PAGE,
+	 ["label: DEPENDENCY_BLOCK_LABEL", "goToTasks('blocked')", "t.blocked_by", "modal.task.blocked_by", "openDependency(ref)",
+	  "this.openQuestion(id) : this.openTask(id)", "openDependency(location.hash.slice(1))", "x-model=\"modal.form.after\""]),
 	("question rows and dialogs link to blocked tasks, with a preview of what answering will release", PAGE,
 	 ["q.blocking_tasks", "modal.question.blocking_tasks", "openTask(n)", "modal.question.answer_impact", "' still waits for '", "'Frees T'", "modal.task.answered_questions"]),
 	("task row: progress bar only with progress, other actions in a menu that is not clipped", PAGE, ['class="task-progress" x-show="taskPct(t) > 0"', """data-bs-popper-config='{"strategy":"fixed"}'"""]),
@@ -132,6 +133,9 @@ for what, text, needles in (
 	              "'/server/restart', { server_id: this.meta.server_id }", "'/server/shutdown', { server_id: this.meta.server_id }", 'aria-label="Menu: theme, restart, shutdown"']),
 	("T273 item 14: equal messages merge with a count, errors stay until closed", APP + PAGE, ["t.count++", "if (kind === 'danger') return;", "dismissToast(t.id)", "' (x' + t.count + ')'", "Server not reachable. The page shows the data of"]),
 	("T273 item 5: Answer button, answer box before the folded details", PAGE, ["openQuestion(q.id)\">Answer</button>", "Details and command line"]),
+	("Question rows and dialogs can toggle bookmarks, and the saved filter includes closed questions", APP + PAGE,
+	 ["toggleQuestionBookmark(q)", "toggleQuestionBookmark(modal.question)", "'/bookmark'", "Only Bookmarks",
+	  "setOpt('questions','onlyBookmarks'", "rows.concat(closed).filter(q => q.bookmarked", "Conversations ("]),
 	("T273 item 10: task dialog folds ledger fields, progress reports and command line", APP + PAGE, ["Ledger fields, progress reports and command line", "'Progress source'"]),
 	("T273 item 16: estimate prefilled, close dialog names the item, quota date picker with offset", APP + PAGE, ["est: this.estText(t.est_seconds)", "modal.title ? ' ' + modal.title", 'type="datetime-local"', "isoWithOffset(modal.quota.resets_at)"]),
 	("sub-agent row: tasks, tokens, context, work folder", PAGE, ["a.tasks", "tokensText(a)", "contextText(a)", "a.work_dir_size"]),
@@ -208,9 +212,9 @@ ok(dd({"tables": [{"name": "other"}]}) == "" and dd({}) == "", "database descrip
 # --- T205 / T211: page parity of the sub-agent row and the capitalised tags
 ok(PAGE.count("Work folder: ") >= 2 and "a.work_dir_size" in PAGE and "modal.agent.work_dir_size" in PAGE and "agentMeta(a)" in PAGE and "activeText(a)" in PAGE,
    "sub-agent row and details show work folder with size, provider/model/effort/inbox, timing")
-ok("function cap(" in APP and "QUESTION_BLOCK_LABEL : cap(t.state)" in APP
+ok("function cap(" in APP and "DEPENDENCY_BLOCK_LABEL + ':' : cap(t.state)" in APP
    and all(n in PAGE for n in ("taskStateLabel(t)", "cap(t.importance)", "cap(a.state)", "cap(r.state)", "taskStateLabel(modal.task)")),
-   "status, priority and state tags use shared labels, including the question block label")
+   "status, priority and state tags use shared labels, including the dependency block label")
 ok("cap(" not in "".join(re.findall(r'x-text="[^"]*(?:t\.model|m\.label|\.completed_model)[^"]*"', PAGE)), "model names never go through cap()")
 ok("dimension: 4" in APP and "Math.sqrt(" in APP and "inRange" in APP, "T215: heatmap colours by the sqrt of the tokens dimension (not requests), per-theme one-hue ramp")
 usage_charts = APP.split("drawCharts() {", 1)[1].split("chart(id, option", 1)[0]

@@ -68,7 +68,8 @@ def own_folders(extra=()):
 		copies = [e.get("path") for e in _submod("copies").read_registry().values() if isinstance(e, dict)]
 	except Exception:
 		copies = []
-	return [f for f in [REPO, STATE, _work_root()] + copies + list(extra) if isinstance(f, str) and f]
+	registered = [r["folder"] for k, r in PROJECTS.rows.items() if k != "home"] if PROJECTS else []
+	return [f for f in [REPO, STATE, _work_root()] + registered + copies + list(extra) if isinstance(f, str) and f]
 
 
 def busy_matches(games_only=False):
@@ -248,17 +249,27 @@ def briefs_dir():
 	return TOOLING.get("briefs_dir") or KIT_REL + "/briefs"
 
 
-def name_job_after_tasks(job, tasks):
-	"""T85: sub-agents should be named after the task numbers they serve. NON-breaking: the job is never renamed (callers pass the
-	same name to agent-done/agent-add); one hint line is printed when the job lacks a served task id."""
-	if not tasks:
-		if infer_tasks(job)[0]:	# the registry links the agent from the job name
-			return job
-		print("# master.py brief: hint: link the tasks with --task N[,N] and name jobs after them, e.g. t60-t63-%s" % job, file=sys.stderr)
-		return job
-	if any(not re.search(r"(?<![0-9a-z])t%d(?![0-9])" % n, job.lower()) for n in dict.fromkeys(tasks)):
-		print("# master.py brief: hint: name jobs after their tasks, e.g. %s-%s" % ("-".join("t%d" % n for n in dict.fromkeys(tasks)), job), file=sys.stderr)
-	return job
+def _brief_tasks(job, tasks):
+	"""Resolve explicit task numbers or a task-prefixed job and return its label and open tasks."""
+	prefix = re.match(r"(?i)(?:t[0-9]+(?:-|$))+", job)
+	named = [int(n) for n in re.findall(r"[Tt]([0-9]+)", prefix[0])] if prefix else []
+	if re.fullmatch(r"[0-9]+", job):
+		named = [int(job)]
+	label = job[prefix.end():] if prefix else ("" if named else job)
+	selected = list(dict.fromkeys(tasks or named))
+	if named and not set(named).issubset(selected):
+		sys.exit("Job task prefix disagrees with --task. Supply a label or matching task numbers.")
+	if selected:
+		ledger = _submod("ledger")
+		opened = ledger.t_load()[1]
+		for n in selected:
+			ledger.t_find(n, opened)
+	return label, selected
+
+
+def _task_job(label, tasks):
+	"""Use only allocated task IDs as the job's numeric prefix."""
+	return "-".join([*(f"t{n}" for n in tasks), *([label] if label else [])])
 
 
 def _brief_provider(provider, tasks):
@@ -421,6 +432,8 @@ def brief_continue(job, model=None, owner=None, register=True, tasks=None, provi
 	"""
 	check_job_name(job)
 	old = next((e for e in reversed(read_procs()) if e.get("kind") == "agent" and job in (e.get("agent"), e.get("agent_id"))), {})
+	if PROJECTS and write and PROJECTS.of(write) not in (None, "home"):
+		sys.exit("brief file inside added project")
 	job = old.get("agent") or job
 	status = old.get("status") or PC.posix_path(os.path.join(TOOLING.get("status_dir", "docs/agent-status"), job + ".md"))
 	spath = status_abspath(status)
@@ -453,6 +466,7 @@ def brief_continue(job, model=None, owner=None, register=True, tasks=None, provi
 	kind = kind or next(iter(re.findall(r"rules --kind ([a-z,]+)", first)), None) or old.get("job_kind")
 	kinds = _brief_rule_kinds(kind)
 	tasks = list(tasks or old.get("tasks") or [])
+	key = project_for_tasks(tasks, old.get("project_id"))
 	line = BRIEF_MODEL_LINE.search(first)
 	original_model = line.group(1).split()[0] if line else None
 	source = old.get("provider") or P.infer_provider_from_model(original_model)
@@ -467,14 +481,20 @@ def brief_continue(job, model=None, owner=None, register=True, tasks=None, provi
 			effort = P.validate_effort(provider, model, effort if effort is not None else old.get("brief_effort", prior[1] if prior else ""))
 		except ValueError as exc:
 			sys.exit(str(exc))
+	rules = _submod("hard_rules").rules_file()
+	if key != "home":
+		rules = os.path.join(REPO, rules)
+		status = spath
 	text = CONTINUE_BRIEF.format(
-		job=job, repo=REPO, state=final or state, rules=_submod("hard_rules").rules_file(), status=status, model=display,
-		original=rel_repo_path(original) if original else "<path of the original brief>", work_dir=wdir or "none",
+		job=job, repo=PROJECTS.folder(key) if PROJECTS else REPO, state=final or state, rules=rules, status=status, model=display,
+		original=(original if key != "home" else rel_repo_path(original)) if original else "<path of the original brief>", work_dir=wdir or "none",
 		copy=_submod("copies").copy_path(job) or "none (work in the project as the original brief says)",
 		tasks=", ".join("T%d" % t for t in tasks) or "none linked")
 	text = _brief_effort_text(text, provider, model, effort)
 	if kinds:
 		text = _submod("hard_rules").brief_text(text, kinds)
+	if key != "home":
+		text = PROJECTS.instructions(key) + text
 	if not write and not TOOLING.get("brief_write", True):
 		print(text)
 		where = "printed above"
@@ -511,9 +531,18 @@ def brief(job, model=None, board=None, owner=None, register=True, continues=None
 	brief is printed, not overwritten) and the agent is added to the process registry.
 	With `register_only` nothing is written or printed except one line; with `write` (a file path) the skeleton goes to that file
 	(refused when it exists) instead of the briefs directory. With `kind` (`code` or `code,test`) the rules line names
-	`master.py rules --kind` instead of the whole hard-rules file.
+	`master.py rules --kind` instead of the whole hard-rules file. A registered brief takes its job number from an open task,
+	allocating a task for a new label when no number was given.
 	"""
 	check_job_name(job)
+	label, tasks = _brief_tasks(job, tasks)
+	key = project_for_tasks(tasks) if PROJECTS else "home"
+	if PROJECTS and write and PROJECTS.of(write) not in (None, "home"):
+		sys.exit("brief file inside added project")
+	if PROJECTS and key != "home":
+		if repo and PROJECTS.of(repo) != key:
+			sys.exit("--repo conflicts with task project " + key)
+		repo = repo or PROJECTS.folder(key)
 	# every exit that depends only on the arguments comes before the first side effect (work folder, ledger event, registry)
 	if write and not register_only and os.path.exists(os.path.abspath(os.path.expanduser(write))):
 		sys.exit(f"--write {write}: file exists, not overwritten (nothing written, nothing registered)")
@@ -524,15 +553,26 @@ def brief(job, model=None, board=None, owner=None, register=True, continues=None
 		if not os.path.exists(cp):
 			sys.exit(f"--continues {c}: no status file {rel_repo_path(cp)}")
 	kinds = _brief_rule_kinds(kind)
+	ledger = _submod("ledger")
+	project = key if PROJECTS else None
+	if register and not tasks:
+		existing = ledger._brief_task_number(ledger.t_load()[1], label, ledger._project_arg(project))
+		if existing is not None:
+			tasks = [existing]
+	if tasks:
+		job = _task_job(label, tasks)
 	provider, model = _recommend_brief(provider, model, tasks, kind)
-	model, display, effort = _brief_model(job, model, provider, reason, tasks, register, effort)
-	job = name_job_after_tasks(job, tasks)	# T85
-	wdir = make_work_dir(job, work_dir, no_work_dir)
 	tpl_path = os.path.join(REPO, TOOLING.get("template") or KIT_REL + "/templates/brief-template.md")
 	text = open(tpl_path).read()
 	m = re.search(r"(?s)```\n(.*?)\n```", text)
 	if not m:
 		sys.exit(f"no ``` block in {tpl_path}")
+	model, display, effort = _brief_model(job, model, provider, reason, tasks, register, effort)
+	if register and not tasks:
+		tasks = [ledger.t_add(label, label, source="brief", category=kinds[0] if kinds else None, project=project, reuse_brief=True)]
+		job = _task_job(label, tasks)
+		_brief_provider(provider, tasks)
+	wdir = make_work_dir(job, work_dir, no_work_dir)
 	rules = _submod("hard_rules").rules_file()
 	b = m.group(1).replace("docs/hard-rules.md", rules)
 	if re.search(r"-\d{8}$", job):	# job already dated: no doubled date in the status file name
@@ -573,6 +613,8 @@ def brief(job, model=None, board=None, owner=None, register=True, continues=None
 	if pit:
 		extra = "\n   PITFALLS (filled by master.py brief):\n" + "\n".join("   - " + p for p in pit) + "\n"
 		b = re.sub(r"(?m)^7\. REPORT:", lambda mm: extra.lstrip("\n") + "\n7. REPORT:", b, count=1)
+	if key != "home":
+		b = PROJECTS.instructions(key) + b
 	left = sorted(set(re.findall(r"<[^<>\n]{2,60}>", b)))
 	# write the skeleton to the briefs dir so the master only edits sections 1-4 in place; an existing brief is never overwritten
 	bdir = os.path.join(REPO, briefs_dir())
@@ -581,23 +623,25 @@ def brief(job, model=None, board=None, owner=None, register=True, continues=None
 		print(f"# master.py brief: registering {job} only (no brief written; placeholders in the template: {len(left)})")
 	elif write:	# 10.10.0: --write FILE: the filled template goes to FILE; an existing file is never overwritten
 		wpath = os.path.abspath(os.path.expanduser(write))
-		if os.path.exists(wpath):
-			sys.exit(f"--write {write}: file exists, not overwritten (nothing written, nothing registered)")
 		os.makedirs(os.path.dirname(wpath), exist_ok=True)
-		with open(wpath, "w") as f:
-			f.write(b + "\n")
+		try:
+			with open(wpath, "x") as f:
+				f.write(b + "\n")
+		except FileExistsError:
+			sys.exit(f"--write {write}: file exists, not overwritten")
 		print(f"# master.py brief: skeleton written to {write}; placeholders left: {len(left)}")
 	elif not TOOLING.get("brief_write", True):	# 10.0.0: tooling.brief_write false = print only (the master saves/edits it)
 		print(b)
 		print(f"\n# master.py brief: {msg('brief_fill')}; placeholders left: {len(left)}", file=sys.stderr)
 	else:
-		if os.path.exists(bpath):
+		os.makedirs(bdir, exist_ok=True)
+		try:
+			with open(bpath, "x") as f:
+				f.write(b + "\n")
+		except FileExistsError:
 			print(b)
 			print(f"\n# master.py brief: {rel_repo_path(bpath)} already exists: NOT overwritten (skeleton printed above)", file=sys.stderr)
 		else:
-			os.makedirs(bdir, exist_ok=True)
-			with open(bpath, "w") as f:
-				f.write(b + "\n")
 			print(f"# master.py brief: skeleton written to {rel_repo_path(bpath)}")
 			plugin_event("brief_written", job=job, model=model, board=board or "", placeholders=len(left), brief_path=bpath)	# 10.1.0
 		print(f"# master.py brief: {msg('brief_fill')} in that file; "
@@ -683,6 +727,8 @@ def make_work_dir(job, override=None, skip=False):
 		if not job or job in (".", "..") or os.sep in job or "/" in job:
 			sys.exit(f"work dir: job name {job!r} is not a plain folder name")
 		d = os.path.join(root, job)
+	if PROJECTS and PROJECTS.of(d) not in (None, "home"):
+		sys.exit("work folder inside added project")
 	os.makedirs(d, exist_ok=True)
 	return d
 
@@ -1521,10 +1567,13 @@ def tooling_main(cmd, args):
 		after_demo_clear()
 	elif cmd == "q-add":
 		usage = ('usage: master.py q-add --title "short title" [--board B] [--where "x,y"] [--asked YYYY-MM-DD] [--default a|TEXT] [--supersedes N]\n'
-		         '        [--task N[,N]] [--agent JOB] [--session NAME] [--model ID] [--source chat|demo|review|agent-report] [--category C] [--blocks N[,N]] [--batch ID] [--project NAME] [--picture PATH ...] "question"\n'
+		         '        [--task N[,N]] [--agent JOB] [--session NAME] [--model ID] [--source chat|demo|review|agent-report] [--category C] [--blocks N[,N]] [--batch ID] [--project NAME] [--topic LABEL] [--approval] [--picture PATH ...] "question"\n'
 		         '(--title is required; nothing was added)')
 		pictures = _picture_args(args, usage)
-		kw = {k: _opt(args, "--" + k, usage=usage) for k in ("board", "where", "title", "asked", "default", "supersedes")}
+		kw = {k: _opt(args, "--" + k, usage=usage) for k in ("board", "where", "title", "asked", "default", "supersedes", "topic")}
+		if "--approval" in args:
+			args.remove("--approval")
+			kw["approval"] = True
 		pv = {k: _opt(args, "--" + k, usage=usage) for k in ("task", "agent", "session", "model", "source", "category", "blocks", "batch")}	# 10.2.0
 		project = _opt(args, "--project", usage=usage)	# 10.9.0: validated by q_add
 		if not args or not kw.get("title") or args[0].startswith("-"):
@@ -1549,9 +1598,28 @@ def tooling_main(cmd, args):
 			cut = args.index("--")
 			args, literal = args[:cut], args[cut + 1:]
 		project = _opt(args, "--project")
+		topic = _opt(args, "--topic") if cmd == "q-ask" else None
 		if any(a.startswith("--") for a in args):
 			sys.exit(f"Unknown option for {cmd}. Use -- before literal text.")
-		_submod("ledger").chat_write("reply" if n else "ask", n, " ".join(args + literal), project)
+		_submod("ledger").chat_write("reply" if n else "ask", n, " ".join(args + literal), project, topic=topic)
+	elif cmd == "q-topic":
+		if len(args) != 2 or item_number(args[0]) is None:
+			sys.exit('usage: master.py q-topic N "LABEL"')
+		_submod("ledger").chat_write("set", item_number(args[0]), topic=args[1])
+	elif cmd == "q-export":
+		if len(args) != 1 or item_number(args[0]) is None:
+			sys.exit("usage: master.py q-export N")
+		try:
+			print(_submod("question_topics").export(item_number(args[0]))["message"])
+		except OSError as ex:
+			sys.exit(f"Could not export decisions: {ex}")
+	elif cmd == "q-review":
+		usage = "usage: master.py q-review N approve A|B|C [--note TEXT] | q-review N redo --note TEXT"
+		note = _opt(args, "--note", "", usage=usage)
+		if len(args) not in (2, 3) or item_number(args[0]) is None:
+			sys.exit(usage)
+		option = args[2].upper() if len(args) == 3 else None
+		_submod("ledger").q_review(item_number(args[0]), args[1], option, note)
 	elif cmd == "q-list":
 		project = _opt(args, "--project")	# 10.9.0
 		if ((project and "--unassigned" in args) or ("--master" in args and "--all" in args)
@@ -1608,7 +1676,7 @@ def tooling_main(cmd, args):
 	elif cmd == "ledger-import":
 		ledger_import()
 	elif cmd == "t-add":
-		usage = 'usage: master.py t-add --title "short title" [--source S] [--added YYYY-MM-DD] [--category C] [--batch ID] [--project NAME] [--only-provider PROVIDER] "task"'
+		usage = 'usage: master.py t-add --title "short title" [--source S] [--added YYYY-MM-DD] [--category C] [--batch ID] [--project NAME] [--only-provider PROVIDER] [--after DEPENDENCIES] "task"'
 		literal = None
 		if "--" in args:	# everything after a bare "--" is task text, even if it starts with "-"
 			k = args.index("--")
@@ -1618,6 +1686,7 @@ def tooling_main(cmd, args):
 		project = _opt(args, "--project", usage=usage)	# 10.9.0
 		project = _submod("ledger")._project_arg(project) if project else None
 		only_provider = _opt(args, "--only-provider", usage=usage)
+		after = _opt(args, "--after", usage=usage)
 		if only_provider and _submod("ledger")._only_provider_arg(only_provider) == "none":
 			sys.exit("usage: --only-provider needs a provider id (none only clears it with t-set)")
 		only_provider = _submod("ledger")._only_provider_arg(only_provider) if only_provider else None
@@ -1627,7 +1696,7 @@ def tooling_main(cmd, args):
 				sys.exit(missing_args_text(usage, title, args, "task text"))
 		elif not args or not title or args[0].startswith("-"):
 			sys.exit(missing_args_text(usage, title, args, "task text"))
-		t_add(" ".join(args), title, source, added, check_choice(category, _submod("ledger").T_CATEGORIES, "--category"), batch, project, only_provider)
+		t_add(" ".join(args), title, source, added, check_choice(category, _submod("ledger").T_CATEGORIES, "--category"), batch, project, only_provider, after=after)
 	elif cmd == "t-list":
 		project = _opt(args, "--project")	# 10.9.0
 		only_provider = _opt(args, "--only-provider")
@@ -1664,10 +1733,10 @@ def tooling_main(cmd, args):
 		if not args or not args[0].lstrip("Tt").isdigit():
 			sys.exit("usage: master.py t-postrelease N [NOTE]")
 		_submod("ledger").t_postrelease(int(args[0].lstrip("Tt")), " ".join(args[1:]))
-	elif cmd == "t-block":	# waits for questions or other tasks; free again by itself
+	elif cmd == "t-block":
 		on = _opt(args, "--on")
 		if not on or not args or not args[0].lstrip("Tt").isdigit():
-			sys.exit("usage: master.py t-block N --on Q416[,T271...] [NOTE]")
+			sys.exit('usage: master.py t-block N --on "Q416,T271,version 11.5.0" [NOTE]')
 		_submod("ledger").t_block(int(args[0].lstrip("Tt")), on, " ".join(args[1:]))
 	elif cmd == "t-release":
 		usage = "usage: master.py t-release [--project NAME | --all-projects] [--dry-run] [N[,N...]] [NOTE]"
@@ -1705,6 +1774,12 @@ def tooling_main(cmd, args):
 			lg.t_pause(int(args[0].lstrip("Tt")), " ".join(args[1:]))
 		else:
 			lg.t_resume(int(args[0].lstrip("Tt")))
+	elif cmd == "t-amend" and len(args) >= 2 and item_number(args[0]) is not None:
+		k = args.index("--") if "--" in args else len(args)	# everything after a bare "--" is literal text
+		options, text = args[1:k], args[1:k] + args[k + 1:]
+		if not text or "-h" in options or "--help" in options:
+			sys.exit('usage: master.py t-amend N "EXTRA INSTRUCTIONS"')
+		_submod("ledger").t_amend(item_number(args[0]), " ".join(text))
 	elif cmd == "t-status" and len(args) >= 2:
 		t_status(item_number(args[0]), " ".join(args[1:]))
 	elif cmd == "t-done" and len(args) >= 2:
@@ -1811,6 +1886,10 @@ def tooling_main(cmd, args):
 			print("no handover file")
 		else:
 			handover_stale_line(always=True)
+	elif cmd == "handover-refresh":
+		_submod("handover").cli(args)
+	elif cmd == "ci-timings-import":
+		_submod("run_history").import_ci(args)
 	elif cmd == "archive" and args:
 		keep_dir = "--keep-dir" in args
 		force = "--force" in args

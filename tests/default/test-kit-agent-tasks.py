@@ -91,7 +91,7 @@ run("t-add", "--title", "Two", "Second task")
 # link from the job name / the description / nothing
 run("brief", "t2-named", "--no-work-dir")
 e = entry("t2-named") or {}
-ok(e.get("tasks") == [2] and e.get("tasks_from") == "name", "brief links the agent from the t<N>- job name", e)
+ok(e.get("tasks") == [2], "brief links the agent from the t<N>- job name", e)
 add("t1-t2-both")
 ok((entry("t1-t2-both") or {}).get("tasks") == [1, 2], "two numbers in the job name link both tasks")
 add("described", "fix T2 in the report")

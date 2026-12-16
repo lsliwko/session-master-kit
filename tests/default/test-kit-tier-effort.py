@@ -145,7 +145,7 @@ class TierEffort(unittest.TestCase):
 				run = self.cmd("brief", job, "--provider", "claude", "--no-work-dir", "--write", str(brief), *flags)
 				self.assertEqual(run.returncode, 0, run.stderr)
 				text = brief.read_text(encoding="utf-8")
-				entry = next(row for row in json.loads((self.state / "procs.json").read_text(encoding="utf-8")) if row["agent"] == job)
+				entry = next(row for row in json.loads((self.state / "procs.json").read_text(encoding="utf-8")) if row["agent"].endswith("-" + job))
 				self.assertEqual((entry["brief_model"], entry["brief_effort"]), ("sonnet", effort))
 				self.assertIn("MODEL: sonnet", text)
 				if effort:

@@ -23,7 +23,7 @@ TOOLS = {
 def schema(kind):
     """Advertise the options of the selected index search tool."""
     string = {"type": "string", "minLength": 1, "maxLength": INDEX["MAX_QUERY_LENGTH"]}
-    fields = {"query": string, "op": {"type": "string", "enum": INDEX["QUERY_OPS"][kind], "default": "q"},
+    fields = {"query": string, "project": string, "op": {"type": "string", "enum": INDEX["QUERY_OPS"][kind], "default": "q"},
               "limit": {"type": "integer", "minimum": 1, "maximum": INDEX["MAX_LIMIT"]}}
     if kind == "docs":
         fields["file"] = {**string, "description": "Project-relative path with forward slashes, required for section only."}
@@ -88,7 +88,11 @@ def dispatch(method, params):
         kind = TOOLS[name][0]
         query_only = args.keys() == {"query"}
         try:
+            args = dict(args)
+            project = args.pop("project", None)
             op, options = INDEX["query_options"](kind, args)
+            if project is not None:
+                options["project"] = project
         except ValueError as ex:
             if query_only:
                 return error(-32602, f"Expected only a nonblank query string of up to {INDEX['MAX_QUERY_LENGTH']} characters")

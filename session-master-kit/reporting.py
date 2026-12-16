@@ -42,14 +42,16 @@ def unassigned_line(rows):
 	return f"unassigned agents: {len(unl)} of {len(rows)} ({pct:.0f}% of the agent tokens); link one later with `master.py agent-done AGENT --task N`"
 
 
-def tokens_report(days=None):
+def tokens_report(days=None, project_id=None):
 	"""Token ledger: total per kind and per model, and the 10 biggest agents."""
 	rows = _jsonl(M.LEDGER)
+	if project_id:
+		rows = [r for r in rows if r.get("project_id", "home") == project_id]
 	cut = None
 	if days:
 		cut = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - float(days) * 86400))
 		rows = [r for r in rows if r.get("time", "") >= cut]
-	task_rows = M.task_token_rows(cut)	# 10.2.0: per-task section from the tasks ledger
+	task_rows = M.task_token_rows(cut, project_id=project_id)	# 10.2.0: per-task section from the tasks ledger
 	if not rows and not task_rows:
 		print("token ledger empty (master.py agent-done AGENT --tokens N [--model M] [--kind K])")
 		return
@@ -63,10 +65,10 @@ def tokens_report(days=None):
 		print(unassigned_line(rows))
 	if not rows:
 		return
-	for key in ("kind", "model"):
+	for key in (("project_id", "kind", "model") if M.PROJECTS else ("kind", "model")):
 		agg = {}
 		for r in rows:
-			a = agg.setdefault(r.get(key, "?"), [0, 0])
+			a = agg.setdefault(r.get(key, "home" if key == "project_id" else "?"), [0, 0])
 			a[0] += 1; a[1] += r.get("tokens", 0)
 		print(f"by {key}:")
 		for k, (n, t) in sorted(agg.items(), key=lambda kv: -kv[1][1]):

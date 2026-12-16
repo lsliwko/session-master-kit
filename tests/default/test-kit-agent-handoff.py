@@ -17,7 +17,7 @@ ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].sta
 if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
 	sys.argv = [sys.argv[0]] + sys.argv[2:]
 KIT = os.path.join(ROOT, "session-master-kit")
-JOB = "t5-job-20261215"
+JOB = "t1-job-20261215"
 OPUS, HAIKU = "claude-opus-5-5", "claude-haiku-4-5"
 
 

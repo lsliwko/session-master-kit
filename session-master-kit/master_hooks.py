@@ -8,15 +8,23 @@ def hook():
 	if not isinstance(raw, dict):
 		return 0
 	proto, data = P.normalize_hook_payload(raw)
+	if PROJECTS:
+		data["project_id"] = PROJECTS.of(_hook_cwd(data)) or "home"
+		paths = _edit_paths(data)
+		if paths:
+			data["project_id"] = PROJECTS.of(paths[0]) or "home"
 	deny, allow = [], []
 	try:	# 9.10.0: plugin hook_check decisions; a deny blocks for every session, deny wins over allow
 		deny, allow = plugin_hook_checks(data)
 	except Exception:
 		pass
 	if deny:
+		_record_refusal(data, "Plugin check")
 		return P.emit_pre_tool_result(proto, denied_reason="BLOCKED (plugin): " + "; ".join(deny))
 	blocked = _hook_builtin_reason(data)
 	if blocked:
+		gate = re.match(r"BLOCKED \((master lock|file lock)\)", blocked)
+		_record_refusal(data, gate[1].capitalize() if gate else "Built-in check")
 		return P.emit_pre_tool_result(proto, denied_reason=blocked)
 	try:
 		record_file_write(data)
@@ -32,6 +40,14 @@ def hook():
 		except Exception:
 			pass
 	return P.emit_pre_tool_result(proto, allow_reason=("plugin " + "; ".join(allow)) if allow else None, default_decision=default_dec)
+
+
+def _record_refusal(data, gate):
+	"""Keep the original deny response even if the history module cannot load."""
+	try:
+		_submod("run_history").record_refusal(P, STATE, data, gate)
+	except Exception:
+		pass
 
 
 WRITE_LOG_MAX_BYTES = 1000000	# write-log.jsonl is cut to its newest half past this size
@@ -92,7 +108,7 @@ def record_file_write(data):
 	try:
 		with sf.locked(log, sf.HOOK_WAIT):	# append and cut under one lock: parallel writers lose no line
 			with open(log, "a", encoding="utf-8") as f:
-				f.write(json.dumps({"ts": round(time.time(), 1), "file": path, "plus": plus, "minus": minus}) + "\n")
+				f.write(json.dumps({"ts": round(time.time(), 1), "project_id": data.get("project_id", "home"), "file": path, "plus": plus, "minus": minus}) + "\n")
 			if os.path.getsize(log) > WRITE_LOG_MAX_BYTES:
 				with open(log, encoding="utf-8", errors="replace") as f:
 					lines = f.readlines()
@@ -126,14 +142,98 @@ def _is_protected_path(path):
 	return any(ap == PC.path_key(os.path.join(REPO, p)) for p in PROTECTED_FILES)
 
 
+def _hook_cwd(data):
+	"""Resolve relative tool paths against the host's real working directory."""
+	inp = data.get("tool_input") or {}
+	cwd = inp.get("workdir") or inp.get("cwd") or data.get("cwd") or os.getcwd()
+	return os.path.realpath(os.path.join(REPO, cwd)) if isinstance(cwd, str) else REPO
+
+
+def _edit_paths(data):
+	"""Include every patch target and rename destination, even for a pathless tool call."""
+	if data.get("tool_name") not in ("Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"):
+		return []
+	inp = data.get("tool_input") or {}
+	path = inp.get("file_path") or inp.get("path") or inp.get("notebook_path")
+	paths = [path] if isinstance(path, str) and path else []
+	patch = inp.get("patch") or inp.get("input") or inp.get("command")
+	if isinstance(patch, str):
+		paths.extend(re.findall(r"^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$", patch, re.M))
+	return [os.path.realpath(os.path.join(_hook_cwd(data), PC.posix_path(p.strip()))) for p in paths]
+
+
+def _protected_targets(key):
+	"""Canonical names of the master-only files of one registered folder."""
+	row = PROJECTS.rows[key]
+	files = list(row.get("protected_files", PROTECTED_FILES))
+	if row.get("handover"):
+		files.append(row["handover"])
+	return {PC.path_key(os.path.realpath(os.path.join(row["folder"], p))) for p in files}
+
+
+def _project_shell(data, command):
+	"""Check the working folder and every named path, including cd and git -C."""
+	import shlex
+	cwd = _hook_cwd(data)
+	for stmt in re.split(r"&&|\|\||[;|\n]", command):
+		try:
+			words = shlex.split(re.sub(r"([<>]+)", r" \1 ", stmt))
+		except ValueError:
+			words = stmt.split()
+		if not words:
+			continue
+		if words[0] == "cd" and len(words) > 1:
+			cwd = os.path.realpath(os.path.join(cwd, os.path.expanduser(words[-1])))
+			continue
+		operands = [w.split("=", 1)[-1] for w in words]
+		# Quoted filenames in a script argument are not separate shell words.
+		operands.extend(re.findall(r"""["']([^"']+)["']""", stmt))
+		paths = [os.path.realpath(os.path.join(cwd, os.path.expanduser(PC.posix_path(w)))) for w in operands]
+		keys = {PROJECTS.of(p) for p in paths + [cwd]} - {None}
+		for key in sorted(keys):
+			row = PROJECTS.rows[key]
+			if key != "home":
+				allowed = row.get("allowed_commands", CONFIG.get("allowed_commands"))
+				if allowed is not None and not any(re.search(p, stmt.strip()) for p in allowed):
+					return True, "command outside allowed_commands for " + key
+				for i, word in enumerate(words):
+					if os.path.basename(word).lower() in ("git", "git.exe"):
+						if row.get("git") == "deny" or not _submod("git_guard").allowed(words[i + 1:]):
+							return True, "git policy for " + key
+			protected = _protected_targets(key)
+			targets = {i for i, path in enumerate(paths) if PC.path_key(path) in protected}
+			if targets:
+				redirect = any(0 < i < len(words) and words[i - 1] in (">", ">>") for i in targets)
+				copy = "cp" in words and len(words) - 1 in targets
+				if redirect or copy or _WRITE_HINT_OTHER.search(stmt) or re.search(r"\b(mv|rm|unlink|truncate|touch|chmod)\b", stmt):
+					return False, msg("blocked_protected", file=key)
+			if any(re.search(p, stmt) for p in row.get("master_only_commands", [])):
+				return False, msg("blocked_master_only", marker="")
+	return False, None
+
+
 def _hook_builtin_reason(data):
 	"""Reason why the built-in rules block this tool call (protected files, file locks, master-only commands), else None."""
 	tool = data.get("tool_name", "")
 	inp = data.get("tool_input", {}) or {}
+	agent = P.hook_agent_id(data) or P.transcript_agent_id(str(data.get("transcript_path") or ""))
+	if agent:
+		handover_path = PC.path_key(os.path.join(REPO, HANDOVER))
+		path = inp.get("file_path") or inp.get("notebook_path") or ""
+		cmd = inp.get("command") or ""
+		preview = re.fullmatch(r"\s*[^;&|<>\n]+\bmaster\.py[\"']?\s+handover-refresh\s+--preview\s*", cmd)
+		if ((tool in ("Edit", "Write", "MultiEdit", "NotebookEdit") and path
+		     and PC.path_key(os.path.join(REPO, PC.posix_path(path))) == handover_path)
+		    or (tool == "Bash" and (writes_protected(cmd, (HANDOVER,))
+		        or re.search(r"\bmaster\.py\b[\"']?\s+handover-refresh\b", cmd)
+		        and not preview))):
+			return "BLOCKED (master lock): only the master session can refresh or edit the handover."
 	reason = None
-	if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
-		path = inp.get("file_path", "") or inp.get("notebook_path", "")
-		if path:
+	if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"):
+		paths = _edit_paths(data) if PROJECTS else [inp.get("file_path", "") or inp.get("notebook_path", "")]
+		for path in paths:
+			if not path:
+				continue
 			rp = _norm_lock_path(path)
 			flocks = read_file_locks(prune=True)
 			fl = flocks.get(rp)
@@ -144,11 +244,16 @@ def _hook_builtin_reason(data):
 				diff_pid = bool(fl.get("pid") and me_fl and fl["pid"] != me_fl)
 				if diff_sid or diff_pid or not _hook_agent_owns(data, fl):
 					return f"BLOCKED (file lock): {rp} is claimed by {fl.get('owner')} (pid {fl.get('pid')}). Coordinate via master.py post or unlock-files."
-		if _is_protected_path(path):
-			reason = f"{path} is written only by the master session"
+			protected = PC.path_key(path) in _protected_targets(PROJECTS.of(path) or "home") if PROJECTS else _is_protected_path(path)
+			if protected:
+				reason = f"{path} is written only by the master session"
 	elif tool == "Bash":
 		cmd = inp.get("command", "")
-		if writes_protected(cmd):
+		if PROJECTS:
+			deny, reason = _project_shell(data, cmd)
+			if deny:
+				return "BLOCKED: " + reason
+		if not PROJECTS and writes_protected(cmd):
 			reason = msg("blocked_protected", file=next((p for p in PROTECTED_FILES if p in cmd), PROTECTED_FILES[0]))
 		elif MAIN_CACHE_TOOLS and MAIN_CACHE_TOOLS.search(cmd) and not (PRIVATE_MARKER and PRIVATE_MARKER in cmd):
 			custom = "blocked_master_only" in (CONFIG.get("messages") or {})
@@ -163,6 +268,8 @@ def _hook_builtin_reason(data):
 				return busy
 	if not reason:
 		return None
+	if PROJECTS and (P.hook_agent_id(data) or os.environ.get("SESSION_MASTER_PROJECT_ID")):
+		return "BLOCKED (agent): " + reason
 	me = session_pid()
 	try:
 		owner = master_blocks(me, session_id=data.get("session_id"))

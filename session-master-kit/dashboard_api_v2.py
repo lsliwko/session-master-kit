@@ -46,7 +46,7 @@ TASK_STATE_ACTIONS = {
 	"waiting": ("resume", "prioritize", "close"),	# state blocked by t-block (`waits_for`): resume ends the wait
 }
 TASK_DEFAULT_ACTIONS = ("start", "pause", "prioritize", "close")	# idle, blocked, failed
-TASK_LIST_OMIT = ("history", "fields", "task")	# long fields: served by GET /tasks/{id} only
+TASK_LIST_OMIT = ("history", "fields", "task", "extra_instructions")	# long fields: served by GET /tasks/{id} only
 SETTINGS_KEYS = ("enabled_providers", "follow_master_only", "quota_thresholds", "model_tiers", "provider_rules",
                  "delegation_instructions", "apply_default_rules")
 
@@ -57,10 +57,11 @@ _MEMO = {"lock": threading.Lock(), "at": 0.0, "snap": None, "writes": 0, "live_l
 class ApiError(Exception):
 	"""An API failure: HTTP status, machine-readable code and a message for people."""
 
-	def __init__(self, status, code, message, headers=None):
-		"""Keep the HTTP status, error code, message and optional extra response headers."""
+	def __init__(self, status, code, message, headers=None, *, dropped=()):
+		"""Keep the error response metadata and any discarded settings paths."""
 		Exception.__init__(self, message)
 		self.status, self.code, self.message, self.headers = status, code, message, headers or {}
+		self.dropped = dropped
 
 
 class _Namespace(object):
@@ -256,6 +257,16 @@ def _panel_agents(snap, _args):
 	return {"rows": snap.get("tokens_by_agent") or [], "over_window": snap.get("tokens_by_agent_over_window") or {}}
 
 
+def _panel_refusals(_snap, _args):
+	"""Show locally recorded command and tool refusals by agent."""
+	return {"groups": D.M._submod("run_history").refusal_groups(D.PC.state_files(), D.M.STATE, _snap.get("_project_id"))}
+
+
+def _panel_test_timings(_snap, _args):
+	"""Show test pack results and CI job durations from the local history."""
+	return {"rows": D.M._submod("run_history").timings(D.PC.state_files(), D.M.STATE, _snap.get("_project_id"))}
+
+
 def _panel_activities(snap, _args):
 	"""Activity weights per model ("all" = every model) and range (24h, 7d, 30d, all) as [{name, weight}]."""
 	ranges = snap.get("activity_ranges") or {"": {"all": snap.get("by_activity") or []}}
@@ -306,7 +317,7 @@ def _task_view(t):
 	est_txt = fmt_dur(est) if est is not None else "no est"
 	if init_est is not None and est is not None and init_est != est:
 		est_txt += f" (was {fmt_dur(init_est)})"
-	parts = [t.get("project") or _repo_name(), "Est " + est_txt]
+	parts = [t.get("project_id") or t.get("project") or _repo_name(), "Est " + est_txt]
 	if est and state not in ("done", "failed"):
 		try:
 			hint = D.M._submod("reporting").estimate_hint(t.get("category"), est)
@@ -329,6 +340,8 @@ def _task_view(t):
 	if t.get("agent_elapsed_s"):
 		active = t.get("agent_active_s")
 		parts.append("Agent elapsed " + fmt_dur(t["agent_elapsed_s"]) + " · active " + (fmt_dur(active) if active is not None else "n/a"))
+	if t.get("extra_instructions"):
+		parts.append("Extra instructions added")
 	if t.get("updated_by"):
 		parts.append("by " + str(t["updated_by"]))
 	tokens = None
@@ -378,7 +391,7 @@ def _task_times(t, done_at):
 			total = fmt_dur(max(0, end - time.mktime(time.strptime(started, "%Y-%m-%d %H:%M"))))
 		except ValueError:
 			pass
-	return {"project": t.get("project") or _repo_name(), "started": started or (("Added " + added + " (no recorded start)") if added else "—"),
+	return {"project": t.get("project_id") or t.get("project") or _repo_name(), "started": started or (("Added " + added + " (no recorded start)") if added else "—"),
 	        "started_recorded": bool(started), "completed": completed, "total": total}
 
 
@@ -427,7 +440,7 @@ def _panel_processes(snap, _args):
 def _panel_locks(snap, _args):
 	"""File locks as [{path, owner, pid}]."""
 	locks = snap.get("file_locks") or {}
-	return {"rows": [dict(path=p, owner=(v or {}).get("owner"), pid=(v or {}).get("pid")) for p, v in sorted(locks.items())]}
+	return {"rows": [dict(path=p, owner=(v or {}).get("owner"), pid=(v or {}).get("pid"), project_id=(v or {}).get("project_id", "home")) for p, v in sorted(locks.items())]}
 
 
 def _panel_savings(snap, _args):
@@ -507,9 +520,11 @@ PANELS = (
 	("locks", "File locks", _panel_locks),
 	("savings", "Guard savings", _panel_savings),
 	("sqlite", "SQLite", _panel_sqlite),
+	("refusals", "Safety refusals by agent", _panel_refusals),
+	("test-timings", "Test and CI durations", _panel_test_timings),
 )
 _PANEL_BY_ID = {pid: fn for pid, _title, fn in PANELS}
-LIVE_PANELS = ("context", "tasks", "questions", "processes", "locks")	# built from the live part alone: a request for only these waits for no statistics
+LIVE_PANELS = ("context", "tasks", "questions", "processes", "locks", "refusals", "test-timings")
 _VIEW_PANELS = (set(_PANEL_BY_ID) - {"usage", "savings"}) | {"usage-recent", "usage-history"}
 _VIEW_OPTIONS = {
 	"height": ("small", "medium", "large", "extra_large"), "wide": bool, "limit": int,
@@ -523,8 +538,9 @@ _PANEL_VIEW_OPTIONS = {
 	"providers": {"showAll": bool, "settingsOpen": bool, "showUsage": bool},
 	"usage-recent": _USAGE_VIEW_OPTIONS, "usage-history": _USAGE_VIEW_OPTIONS,
 	"activities": {"range": ("24h", "7d", "30d", "all"), "model": "digest"},
-	"tasks": {"group": ("active", "question", "waiting", "paused", "prerelease", "all"), "project": "digest",
+	"tasks": {"group": ("active", "blocked", "question", "waiting", "paused", "prerelease", "all"), "project": "digest",
 	          "onlyProvider": "providers", "showRecent": bool, "recentOpen": bool, "recentLimit": int, "hidePaused": bool},
+	"questions": {"onlyBookmarks": bool},
 	"processes": {"runningOnly": bool, "doneOpen": bool},
 }
 
@@ -545,29 +561,70 @@ def _valid_view_option(rule, value):
 	return isinstance(rule, tuple) and value in rule
 
 
-def _valid_view(settings):
-	"""Validate every stored field, including panel ids and nested option values."""
-	if not isinstance(settings, dict) or settings.keys() - {"theme", "layout"}:
-		return False
-	if "theme" in settings and settings["theme"] not in ("light", "dark"):
-		return False
-	layout = settings.get("layout", {})
-	if not isinstance(layout, dict) or layout.keys() - {"order", "hidden", "opts", "refresh"}:
-		return False
-	for key in ("order", "hidden"):
-		ids = layout.get(key, [])
-		if not isinstance(ids, list) or len(ids) > len(_VIEW_PANELS) or any(not isinstance(pid, str) or pid not in _VIEW_PANELS for pid in ids):
-			return False
-	if "refresh" in layout and not _valid_view_option(int, layout["refresh"]):
-		return False
-	opts = layout.get("opts", {})
-	if not isinstance(opts, dict) or opts.keys() - _VIEW_PANELS:
-		return False
-	for pid, values in opts.items():
-		rules = {**_VIEW_OPTIONS, **_PANEL_VIEW_OPTIONS.get(pid, {})}
-		if not isinstance(values, dict) or any(not _valid_view_option(rules.get(key), value) for key, value in values.items()):
-			return False
-	return True
+def _view_pointer(path, key):
+	"""Append a key or index to a JSON Pointer."""
+	return path + "/" + str(key).replace("~", "~0").replace("/", "~1")
+
+
+def _clean_view(settings):
+	"""Return the valid settings and the JSON Pointers of rejected entries."""
+	dropped = []
+
+	def fields(obj, path, validate):
+		"""Keep valid keys, including explicitly empty objects used to reset settings."""
+		if not isinstance(obj, dict):
+			dropped.append(path)
+			return None
+		result = {}
+		for key, value in obj.items():
+			child = validate(key, value, _view_pointer(path, key))
+			if child is not None:
+				result[key] = child
+		return result if result or not obj else None
+
+	def option(rule, value, path):
+		"""Keep a typed option or record its path."""
+		if _valid_view_option(rule, value):
+			return value
+		dropped.append(path)
+
+	def panel_options(panel, values, path):
+		"""Validate the options of a known panel."""
+		if panel not in _VIEW_PANELS:
+			dropped.append(path)
+			return None
+		rules = {**_VIEW_OPTIONS, **_PANEL_VIEW_OPTIONS.get(panel, {})}
+		return fields(values, path, lambda key, value, child: option(rules.get(key), value, child))
+
+	def panel_ids(value, path):
+		"""Keep the first occurrence of each valid panel id."""
+		if not isinstance(value, list):
+			dropped.append(path)
+			return None
+		ids, seen = [], set()
+		for index, panel in enumerate(value):
+			if isinstance(panel, str) and panel in _VIEW_PANELS and panel not in seen:
+				ids.append(panel)
+				seen.add(panel)
+			else:
+				dropped.append(_view_pointer(path, index))
+		return ids if ids or not value else None
+
+	def layout_field(key, value, path):
+		"""Validate one collection or setting inside a layout."""
+		if key in ("order", "hidden"):
+			return panel_ids(value, path)
+		if key == "opts":
+			return fields(value, path, panel_options)
+		return option(int if key == "refresh" else None, value, path)
+
+	def view_field(key, value, path):
+		"""Validate the theme or layout and discard unknown fields."""
+		if key == "layout":
+			return fields(value, path, layout_field)
+		return option(("light", "dark") if key == "theme" else None, value, path)
+
+	return fields(settings, "", view_field) or {}, dropped
 
 
 def _view_path():
@@ -581,21 +638,20 @@ def get_view_settings(_ctx, _query):
 		with open(_view_path(), "rb") as f:
 			raw = f.read(MAX_BODY + 1)
 		if len(raw) <= MAX_BODY:
-			settings = json.loads(raw)
-			if _valid_view(settings):
-				return settings
+			return _clean_view(json.loads(raw))[0]
 	except (OSError, ValueError, RecursionError):
 		pass
 	return {}
 
 
 def patch_view_settings(_ctx, body):
-	"""Atomically replace only the supplied view fields."""
-	if not body or not _valid_view(body):
-		raise ApiError(400, "bad_request", "invalid dashboard view settings")
-	settings = D.PC.state_files().update_json(_view_path(), lambda old: {**(old if _valid_view(old) else {}), **body},
+	"""Atomically replace the accepted view fields and report discarded paths."""
+	clean, dropped = _clean_view(body)
+	if not clean:
+		raise ApiError(400, "bad_request", "invalid dashboard view settings", dropped=dropped)
+	settings = D.PC.state_files().update_json(_view_path(), lambda old: {**_clean_view(old)[0], **clean},
 	                                            tag="damaged", separators=(",", ":"))
-	return 200, settings
+	return 200, {**settings, "dropped": dropped}
 
 
 def panel_data(snap, spec):
@@ -645,6 +701,7 @@ def get_meta(ctx, _query):
 	"""Page bootstrap data: project, versions, server id, providers, panels and the option lists of every form. Reads no snapshot, so
 	the page frame appears at once while the first data collection after a start is still running."""
 	return {
+		"projects": {k: r["name"] for k, r in D.M.PROJECTS.rows.items()} if getattr(D.M, "PROJECTS", None) else {},
 		"project": os.path.basename(D.M.PROJECT), "project_key": _project_key(), "kit_version": ctx["kit_version"],
 		"server_id": ctx["server_id"], "page_version": _page_assets()[0], "restart_error": ctx.get("restart_error", ""),
 		"repository_url": D._view.REPOSITORY_URL,
@@ -658,6 +715,16 @@ def get_meta(ctx, _query):
 	}
 
 
+def _scope(snap, query):
+	"""Select registered rows without modifying shared cached snapshots."""
+	key = query.get("project", [""])[0]
+	if not key or key == "all":
+		return snap
+	if not D.M.PROJECTS or key not in D.M.PROJECTS.rows:
+		raise ApiError(400, "bad_request", "unknown project")
+	return D.project_snapshot(snap, key)
+
+
 def get_panels(ctx, query):
 	"""Aggregate panel read with the current page version and server id."""
 	ids = [s for s in (query.get("ids", [""])[0] or "").split(",") if s] or [pid for pid, _t, _f in PANELS if pid != "usage"]
@@ -669,6 +736,7 @@ def get_panels(ctx, query):
 		if sep and spec:
 			known[spec] = ver
 	snap = _live_snapshot() if all(spec in LIVE_PANELS for spec in ids) else _snapshot()
+	snap = _scope(snap, query)
 	panels = {}
 	for spec in ids:
 		try:
@@ -686,12 +754,13 @@ def get_panels(ctx, query):
 
 def get_panel(_ctx, _query, spec):
 	"""One panel's data."""
-	return panel_data(_snapshot(), urllib.parse.unquote(spec))
+	spec = urllib.parse.unquote(spec)
+	return panel_data(_scope(_live_snapshot() if spec in ("refusals", "test-timings") else _snapshot(), _query), spec)
 
 
 def get_usage(_ctx, query):
 	"""Token usage of ?range=24h|7d|14d|30d&provider=all|<provider id>."""
-	return _usage(_snapshot(), [query.get("range", ["24h"])[0], query.get("provider", ["all"])[0]])
+	return _usage(_scope(_snapshot(), query), [query.get("range", ["24h"])[0], query.get("provider", ["all"])[0]])
 
 
 def _find_task(snap, tid):
@@ -714,7 +783,7 @@ def get_task(_ctx, _query, tid):
 		missing.difference_update(q["id"] for q in snap.get("other_questions") or [])
 		if missing:
 			archived = D.M._submod("ledger").archived_questions(missing)
-			task = dict(task, archived_question_projects={str(n): D.M.q_field(b, "Project") or _repo_name() for n, b in archived.items()})
+			task = dict(task, archived_question_projects={str(n): D.M.q_field(b, "Project ID") or D.M.q_field(b, "Project") or _repo_name() for n, b in archived.items()})
 	try:
 		trace = D.M._submod("task_trace").trace(int(task.get("id")))
 	except Exception:
@@ -725,14 +794,14 @@ def get_task(_ctx, _query, tid):
 
 def get_tasks(_ctx, _query):
 	"""Open and recently completed tasks (list form)."""
-	return _panel_tasks(_live_snapshot(), [])
+	return _panel_tasks(_scope(_live_snapshot(), _query), [])
 
 
 def _find_question(qid, detail=None):
 	"""Reload an open, answered or archived question by number."""
 	n = _parse_id(qid, "Q")
 	ledger = D.M._submod("ledger")
-	opened, answered, author, threads = ledger.question_snapshot()
+	opened, answered, author, threads = ledger.question_snapshot(archive_ids=(n,))
 	if detail is not None:
 		detail.update(threads.get(n, {}))
 	if n in author:
@@ -741,12 +810,6 @@ def _find_question(qid, detail=None):
 		for block in blocks:
 			if D.M.q_num(block) == n:
 				return block, is_open
-	block = ledger.archived_questions({n}, threads).get(n)
-	if detail is not None:
-		detail.update(threads.get(n, {}))
-		detail["archived"] = True
-	if block is not None:
-		return block, False
 	raise ApiError(404, "not_found", "question Q%d not found" % n)
 
 
@@ -757,15 +820,23 @@ def get_question(_ctx, _query, qid):
 	ledger = D.M._submod("ledger")
 	impact = ledger.question_task_waits().get(D.M.q_num(block), ()) if is_open else ()
 	q = D._question_detail(block, impact)
-	q.update({key: thread[key] for key in ("starter", "turn", "messages", "revision")})
+	if D.M.PROJECTS:
+		q["project_id"] = thread.get("project_id", "home")
+	q.update({key: thread[key] for key in ("starter", "turn", "messages", "revision", "bookmarked", "exchange_count")})
 	q["fields"] = [f for f in q["fields"] if f["key"] != "Conversation"]
 	pictures = [row for row, _ in ledger.q_picture_entries(block, dimensions=True)]
+	if q["approval"]:
+		pictures.sort(key=lambda row: row.get("option", "Z"))
 	options = []
-	if is_open:
+	if is_open and not q["approval"]:
 		for opt in re.findall(r"\([a-z]\)\s*[^()\n;]+", q["question"], re.I)[:6]:
 			options.append(re.sub(r"[?.!,;\s]+$", "", opt.strip()))
-	cli = f'python3 -I session-master-kit/master.py q-answer {q["id"]} "answer text"' if is_open else ""
-	return dict(q, open=is_open, can_set_project=ledger.ledger_mode() and not thread.get("archived"),
+	cli = ""
+	if is_open:
+		command = f'q-review {q["id"]} approve A' if q["approval"] else f'q-answer {q["id"]} "answer text"'
+		cli = "python3 -I session-master-kit/master.py " + command
+	can_bookmark = ledger.ledger_mode()
+	return dict(q, open=is_open, can_bookmark=can_bookmark, can_set_project=can_bookmark and not thread.get("archived"),
 	            has_pictures=bool(pictures), pictures=pictures, options=options, cli=cli)
 
 
@@ -784,7 +855,7 @@ def get_question_picture(_ctx, query, qid, index):
 
 def get_questions(_ctx, _query):
 	"""Open questions."""
-	return _panel_questions(_live_snapshot(), [])
+	return _panel_questions(_scope(_live_snapshot(), _query), [])
 
 
 INBOX_FILTERS = ("all", "unread", "read")
@@ -803,7 +874,13 @@ def get_inbox(_ctx, query):
 	posts, cur = D.M.read_inbox()
 	cur = min(max(int(cur or 0), 0), len(posts))
 	items = [{"id": i, "ts": p.get("ts") or "", "from": p.get("from") or "", "to": p.get("to") or "", "text": str(p.get("text") or ""),
-	          "unread": i > cur, "corrupt": bool(p.get("corrupt"))} for i, p in enumerate(posts, 1)]
+	          "project_id": p.get("project_id", "home"), "unread": i > cur, "corrupt": bool(p.get("corrupt"))} for i, p in enumerate(posts, 1)]
+	key = query.get("project", [""])[0]
+	if key and key != "all":
+		if not D.M.PROJECTS or key not in D.M.PROJECTS.rows:
+			raise ApiError(400, "bad_request", "unknown project")
+		items = [item for item in items if item["project_id"] == key]
+		cur = sum(not item["unread"] for item in items)
 	counts = {"all": len(items), "unread": len(items) - cur, "read": cur}
 	picked = [x for x in items if flt == "all" or (flt == "unread") == x["unread"]]
 	total = len(picked)
@@ -904,7 +981,7 @@ def post_task(_ctx, body):
 	return _result(*D._add_task(body.get("title"), description=body.get("description") or "", importance=body.get("importance") or "medium",
 	                            est=body.get("est") or "", category=body.get("category") or "", project=body.get("project"),
 	                            provider=body.get("provider") or "", model=body.get("model") or "",
-	                            only_provider=body.get("only_provider") or ""), status=201)
+	                            only_provider=body.get("only_provider") or "", after=body.get("after", "")), status=201)
 
 
 def patch_task(_ctx, body, tid):
@@ -951,9 +1028,17 @@ def post_task_action(_ctx, body, tid, action):
 
 def post_question(_ctx, body):
 	"""Create an author question on the shared sequence."""
-	if set(body) - {"text", "project"} or ("project" in body and not isinstance(body["project"], str)):
-		raise ApiError(400, "bad_request", "Provide text and an optional project")
-	return _result(*D._question_write("ask", text=body.get("text"), project=body.get("project")), status=201)
+	if set(body) - {"text", "project", "topic"} or any(not isinstance(body[key], str) for key in {"project", "topic"} & body.keys()):
+		raise ApiError(400, "bad_request", "Provide text and an optional project and topic")
+	return _result(*D._question_write("ask", text=body.get("text"), project=body.get("project"), topic=body.get("topic")), status=201)
+
+
+def patch_question_bookmark(_ctx, body, qid):
+	"""Set one bookmark independently of the displayed conversation revision."""
+	if set(body) != {"bookmarked"} or type(body["bookmarked"]) is not bool:
+		raise ApiError(400, "bad_request", "Provide bookmarked as true or false")
+	block, _ = _find_question(qid)
+	return _result(*D._question_write("bookmark", D.M.q_num(block), bookmarked=body["bookmarked"]))
 
 
 def post_question_action(_ctx, body, qid, action):
@@ -966,13 +1051,26 @@ def post_question_action(_ctx, body, qid, action):
 		if set(body) != {"project", "revision"} or not isinstance(body["project"], str):
 			raise ApiError(400, "bad_request", "Provide a project and the current revision")
 		return _result(*D._question_write("set", q["id"], project=body["project"], revision=rev))
+	if action == "topic" and q["can_set_project"]:
+		if set(body) != {"topic", "revision"} or not isinstance(body["topic"], str):
+			raise ApiError(400, "bad_request", "Provide a topic and the current revision")
+		return _result(*D._question_write("set", q["id"], revision=rev, topic=body["topic"]))
+	if action == "export" and q["topic"]:
+		if set(body) != {"revision"}:
+			raise ApiError(400, "bad_request", "Provide the current revision")
+		return _result(*D._question_write("export", q["id"], revision=rev))
 	if q["starter"] == "author":
 		if action == "followup" and q["turn"] in ("answered", "closed") and not set(body) - {"text", "revision"}:
 			return _result(*D._question_write(action, q["id"], body.get("text"), revision=rev))
 		if action == "close" and q["turn"] == "answered" and not set(body) - {"revision"}:
 			return _result(*D._question_write(action, q["id"], revision=rev))
 	elif q["open"]:
-		if action == "answer":
+		if action == "review" and q["approval"]:
+			if not {"action", "revision"} <= body.keys() or set(body) - {"action", "revision", "option", "note"}:
+				raise ApiError(400, "bad_request", "Provide a review action and the current revision")
+			return _result(*D._question_write("review", q["id"], revision=rev,
+			                                  decision={key: val for key, val in body.items() if key != "revision"}))
+		if action == "answer" and not q["approval"]:
 			return _result(*D._answer_question(qid, body.get("answer"), rev))
 		if action == "close":
 			return _result(*D._close_question(qid, reason=body.get("reason") or "", revision=rev))
@@ -1117,25 +1215,25 @@ def get_index(_ctx, query, kind):
 	params = {key: values[0] for key, values in query.items()}
 	if params.pop("format", "json") not in ("json", "text"):
 		raise ApiError(400, "bad_request", "invalid index operation or format")
-	return _index_call(kind, "query", params=params)
+	return _index_call(kind, "query", project=params.pop("project", None), params=params)
 
 
 def get_index_status(_ctx, query, kind):
 	"""Report the last complete scan and indexed file count."""
-	if query:
-		raise ApiError(400, "bad_request", "status takes no parameters")
-	return _index_call(kind, "status")
+	if set(query) - {"project"} or len(query.get("project", [None])) != 1:
+		raise ApiError(400, "bad_request", "expected an optional project")
+	return _index_call(kind, "status", project=query.get("project", [None])[0])
 
 
 def post_index_update(ctx, body, kind, handler=None):
 	"""Run the incremental indexer for all files or a set of project-relative files."""
 	_require_server(ctx, handler, body)
 	paths = body.get("paths", [])
-	if set(body) - {"server_id", "paths"} or ("paths" in body and (
+	if set(body) - {"server_id", "paths", "project"} or ("paths" in body and (
 			not isinstance(paths, list) or not 1 <= len(paths) <= 100 or
 			any(not isinstance(p, str) or not p.strip() or len(p) > 512 for p in paths))):
 		raise ApiError(400, "bad_request", "expected server_id and optional paths (1-100 files, up to 512 characters each)")
-	return 200, _index_call(kind, "update", paths=paths)
+	return 200, _index_call(kind, "update", paths=paths, project=body.get("project"))
 
 
 # ---- routing ----
@@ -1157,7 +1255,8 @@ ROUTES = (
 	("POST", r"/questions", post_question),
 	("GET", r"/questions/" + _SEG, get_question),
 	("GET", r"/questions/" + _SEG + r"/pictures/" + _SEG, get_question_picture),
-	("POST", r"/questions/" + _SEG + r"/(answer|close|followup|project)", post_question_action),
+	("PATCH", r"/questions/" + _SEG + r"/bookmark", patch_question_bookmark),
+	("POST", r"/questions/" + _SEG + r"/(answer|close|followup|project|topic|review|export)", post_question_action),
 	("PATCH", r"/settings", patch_settings),
 	("PUT", r"/providers/" + _SEG + r"/quota", put_quota),
 	("DELETE", r"/providers/" + _SEG + r"/quota", delete_quota),
@@ -1214,7 +1313,10 @@ def _send_json(handler, status, payload, headers=None):
 
 def _send_error(handler, err):
 	"""Write the error envelope of ERR."""
-	_send_json(handler, err.status, {"ok": False, "error": {"code": err.code, "message": err.message}}, err.headers)
+	error = {"code": err.code, "message": err.message}
+	if err.dropped:
+		error["dropped"] = err.dropped
+	_send_json(handler, err.status, {"ok": False, "error": error}, err.headers)
 
 
 def _serve_page(handler, route):

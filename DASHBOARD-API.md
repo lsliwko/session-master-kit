@@ -4,6 +4,20 @@ The dashboard server (`session-master-kit/dashboard.py`, `http://127.0.0.1:PORT`
 `/api/v2` and a page that is a thin client of it, served at `/v2/dashboard`; `/`, `/index.html` and `/v2` answer `302` to that address, and the assets stay under `/v2/assets/`. `/api/server-id` (a liveness probe used by the
 `dashboard` command) and the favicon stay; every other path answers `404`. Implementation: `session-master-kit/dashboard_api_v2.py`; contract test: `tests/default/test-kit-dashboard-v2.py`.
 
+## Project selection
+
+With a local registry, `GET /meta` includes `projects`, a map of project IDs to
+display names. The existing `project_key` still identifies the dashboard instance.
+Use `?project=KEY` on panels, tasks, questions, inbox and usage reads. Omitting it
+selects the whole instance. Inbox filtering preserves global post numbers and
+does not move the cursor. Task and question writes accept the key in the existing
+`project` field. Use `project_id` for routing and treat missing IDs as `home`.
+
+Index queries take `project=KEY` or `project=all`. A combined query returns
+labelled text and a `projects` array with each project's response. The limit
+applies per project. Index status takes one optional key, and updates take one
+optional `project` in the JSON body. MCP searches accept the same query selector.
+
 ## Conventions
 
 | Topic | Rule |
@@ -44,8 +58,8 @@ Error codes and statuses:
 | `GET /usage/tokens?range=24h\|7d\|14d\|30d&provider=all\|<id>` | token usage: `{range, provider, providers, bucket, series, totals, heatmap}` |
 | `GET /tasks` | `{open, recent_done, projects}` (list form, without `history`, `fields`, `task`, with `view`, see below) |
 | `GET /tasks/{id}` | one task (`12` or `T12`) with `history`, `fields`, `open`, `cli` (progress command) and `trace` (the `t-trace` data: `timeline`, `agents`, `files`, `release`, `missing`; null when the task has no ledger events). For answered questions missing from the live list, `archived_question_projects` maps archived question numbers to their project names. |
-| `GET /questions` | `{open, other}` for this endpoint and the Questions panel. Only `open` contains questions awaiting the author, including `has_pictures`. `other` holds author threads and closed summaries |
-| `GET /questions/{id}` | one open, answered or archived question (`3` or `Q3`) with `starter`, `turn`, `revision`, ordered `messages` (each has `side`, `time`, `text`), `open`, `pictures` and, when open, `options` (quick answers parsed from `(a) ...`) and `cli` |
+| `GET /questions` | `{open, other}` for this endpoint and the Questions panel. Both lists include `topic`, `bookmarked`, `can_bookmark` and `exchange_count`. Only `open` contains questions awaiting the author, including `has_pictures` and `approval`. `other` holds author threads and closed summaries, including bookmarked archives. |
+| `GET /questions/{id}` | one open, answered or archived question (`3` or `Q3`) with `starter`, `turn`, `topic`, `revision`, `bookmarked`, `can_bookmark`, `exchange_count`, ordered `messages` (each has `side`, `time`, `text`), `open`, `pictures`, `approval` and, when open, `options` (quick answers parsed from `(a) ...`) and `cli`. Candidate pictures include an `option` letter. A review message includes `decision` with `action`, `note` and, for approvals, `option` and `picture`. |
 | `GET /questions/{id}/pictures/{index}` | original raster bytes with the matching image content type, `nosniff` and `no-store`; unavailable pictures or indices return `404` |
 | `GET /inbox?filter=all\|unread\|read&limit=N` | inbox posts newest first: `{items: [{id, ts, from, to, text, unread, corrupt}], counts: {all, unread, read}, total, filter, limit}`; `unread` = posts after the read cursor (the master line's `inbox_unread`); `limit` 1-500 (default 50), `total` = posts matching the filter; 400 on a bad `filter` or `limit`; read-only, never moves the cursor |
 | `GET /agents/{name}/output` | recent output lines of a live sub-agent |
@@ -58,13 +72,18 @@ Every task item (list and single form) carries `only_provider` (the one provider
 `state` `blocked` unless the user set a state (paused, pre-release, review, done); `POST /tasks/{id}/start` answers `422` with the reason.
 The state is derived on every read, never stored. Such a task also carries `blocked_by_provider` `true`: it waits for the provider, not for the user.
 
-Every task item also carries `waits_for`: why `t-block` holds the task (`waits for Q416, T271: NOTE`, only the numbers still open), `""`
-otherwise. Such a task has `state` `blocked` and the actions `resume` (ends the wait), `prioritize`, `close` and `block-on-question`.
+`GET /tasks/{id}` also returns `extra_instructions`: the dated text appended by `t-amend` (`""` when none). The list leaves it out
+and marks such a task in `view.parts`.
+
+
+Task items carry `after` (the saved dependency list as a string), `blocked_by` (the unmet active references, such as
+`["Q416", "T271", "version 11.5.0"]`), and `waits_for` (the active wait and its optional note as display text).
+A dependency-blocked task has `state` `blocked` and the actions `resume` (ends the wait), `prioritize`, `close` and `block-on-question`.
 Requests to start or pause answer `409` with the reason. `block_kind` is `question` when the active wait includes an open question,
-`task` for other `t-block` waits, `provider` for a provider block, and `""` otherwise. `blocking_questions` contains the numeric IDs
+`task` for other dependency waits, `provider` for a provider block, and `""` otherwise. `blocking_questions` contains the numeric IDs
 of the open questions in the active wait, or an empty list.
 
-Task items also carry `waiting_questions` and `answered_questions`, the numeric question IDs in the current `t-block` wait grouped by
+Task items also carry `waiting_questions` and `answered_questions`, the numeric question IDs in the current dependency list grouped by
 whether they are open or closed. These include a paused task's retained wait. Question items carry `blocking_tasks`, the numeric IDs
 of open tasks waiting for that question, and `answer_impact` rows with `task_id`, `remaining` (references such as `Q12` or `T8` that would
 still block the task), and `paused` (whether the task will stay paused when its dependencies clear).
@@ -75,9 +94,14 @@ Shares are fractions of judged runs and are null without verdicts. Missing media
 Question picture entries carry a numeric `index`, file `name`, `available` flag and `width` and `height` when the header has readable dimensions. Use the index as returned by question detail. The picture route takes only the question number and index and resolves the reference again on each read. Files must be inside the project or the current user's Desktop, use an allowed raster format matching their extension, and be at most 64 MB. Symlinks, reparse points, hard-linked files and special files are excluded.
 
 Panel specs: `context`, `efficiency`, `providers`, `task-groups`, `agents`, `models`, `activities`, `tasks`, `questions`, `notes`,
-`processes`, `locks`, `savings`, `sqlite`, and `usage:<range>:<provider>` (same data as `GET /usage/tokens`). Versions are
+`processes`, `locks`, `savings`, `sqlite`, `refusals`, `test-timings`, and `usage:<range>:<provider>` (same data as `GET /usage/tokens`). Versions are
 content hashes, so a client that sends its known versions gets only the panels that changed. Reads within 2 seconds share one
 data collection; every write drops it.
+
+`refusals` returns `{groups: [{project_id, agent, events: [{time, tool, gate}]}]}` with the newest refusal first within each group.
+`test-timings` returns `{rows: [{project_id, time, source, name, duration_s, result, ...}]}` in descending start-time order.
+`source` is `local_pack`, `ci_pack`, or `ci_job`. Pack rows include `platform`, `python` and `counts` (`pass`, `fail`, `skip`).
+CI job rows include `id`, `run_id` and `workflow`. Both panels support direct and aggregate reads without scanning session statistics.
 
 Context panel: `{master, context}`; each row of `context.subagents` has its context (`last_tokens`, `peak_tokens`, `soft`, `cap`), `tokens_total` /
 `tokens_fresh` (null when unknown), `effort` (observed or selected reasoning effort when known), `work_dir` with `work_dir_size`, and `tasks` `[{id, title}]` (the tasks it was registered for; the title is empty
@@ -125,20 +149,24 @@ with quarter-hour data), 1 hour or 1 day. Heatmap: `rows` (day labels, newest fi
 
 | Method and path | Body | Result |
 |---|---|---|
-| `POST /tasks` | `title`, `description`, `importance`, `est`, `category`, `project`, `provider`, `model`, `only_provider` | `201 {task_id, only_provider, ...}`; `only_provider` binds the task to one provider (`provider` stays a preference); an unknown provider or a `provider` that names another provider gives `422`; without `project` the task is stored as `(master decides)` and the inbox post asks the master to set it |
-| `PATCH /tasks/{id}` | `version` (the task's `edit_version`), `title`, `description`, optional `importance`, `est`, `category`, `project`, `provider`, `model`, `only_provider` (`""` clears it) | `200`; only never-started open tasks |
+| `POST /tasks` | `title`, `description`, `importance`, `est`, `category`, `project`, `provider`, `model`, `only_provider`, optional `after` (comma-separated references such as `T271, version 11.5.0`) | `201 {task_id, only_provider, ...}`; an invalid dependency, unknown provider or conflicting provider preference gives `422`; without `project` the task is stored as `(master decides)` and the inbox post asks the master to set it |
+| `PATCH /tasks/{id}` | `version` (the task's `edit_version`), `title`, `description`, optional `importance`, `est`, `category`, `project`, `provider`, `model`, `only_provider`, `after` (`""` clears either of the last two fields) | `200`; only never-started open tasks |
 | `POST /tasks/{id}/start\|pause\|resume\|prioritize` | none | `200`; `409` when the task's state does not allow the action (the `actions` list of an open task holds the allowed ones) |
 | `POST /tasks/{id}/block-on-question` | `question_id` for an existing open question, or `title` and `text` for a new one | `200`; replaces the task's dependency list. A new question and its wait are written together. The task must be open and eligible for `t-block` |
 | `POST /tasks/{id}/close` | `outcome` (`done`, `cancelled`, `superseded`, `duplicate`, `failed`), `result` | `200` |
 | `POST /tasks/{id}/reopen` | none | `200`; closed tasks only |
 | `POST /agents/{name}/messages` | `run_id`, `mode` from the displayed run and plain `text` | `201` with `message_id` and refreshed history. A changed mode or inactive or replaced run returns `409`. |
-| `POST /questions` | `text`, optional `project` | `201` with `question_id`. The default is `(master decides)`. |
+| `POST /questions` | `text`, optional `project` and `topic` | `201` with `question_id`. The default project is `(master decides)`. |
 | `POST /questions/{id}/project` | `project`, `revision` | `200` with `question_id`. Saves immediately and posts the new label to the master inbox. |
-| `POST /questions/{id}/answer` | `answer`, optional `revision` | `200` |
+| `POST /questions/{id}/topic` | `topic`, `revision` | `200` with `question_id`. An empty topic clears the label. |
+| `PATCH /questions/{id}/bookmark` | boolean `bookmarked` | `200` with `question_id` and `bookmarked`. Saves the bookmark independently of the conversation revision and inbox. |
+| `POST /questions/{id}/export` | `revision` | `200` with `path` (relative to the project root), `decisions` (count) and `message`. Writes a new file. |
+| `POST /questions/{id}/review` | `action` (`approve` or `redo`), `revision`, `option` (required for approve), `note` (required for redo) | `200` with `question_id`. Records the decision and closes the approval question. |
+| `POST /questions/{id}/answer` | `answer`, optional `revision` | `200` for ordinary questions. Picture decisions use `/review`. |
 | `POST /questions/{id}/followup` | `text`, optional `revision` | `200` |
 | `POST /questions/{id}/close` | optional `revision`, optional `reason` for master questions only | `200` |
 | `PATCH /settings` | one or more of `enabled_providers`, `follow_master_only`, `quota_thresholds`, `model_tiers`, `provider_rules`, `delegation_instructions`, `apply_default_rules` | `200` with the new settings; a `provider_rules.{id}` object may hold `master_context`, `master_soft` (`null` removes it; at most `master_context`), `agent_context`, `task_loop_enabled`, `instructions`, `complexity`, and only the keys sent change |
-| `PATCH /view-settings` | `theme` (`light` or `dark`), `layout` (`order`, `hidden`, `opts`, `refresh`), or both | `200` with the saved view. Each supplied field is replaced. `layout: {}` resets the layout. Unknown keys and invalid values give `400` |
+| `PATCH /view-settings` | `theme` (`light` or `dark`), `layout` (`order`, `hidden`, `opts`, `refresh`), or both | `200` with the saved view and a `dropped` array of JSON Pointers. Each accepted top-level field is replaced. `layout: {}` resets the layout. A non-object body or a patch with no valid settings gives `400`. |
 | `POST /providers/{id}/context-limits` | `models` `{model: {hard, soft} \| {recommended: true}}` | `200 {message, models, windows}`: makes the limits active for each model (applied limits win over the provider-wide ones and need no enabled tuning); `422` for invalid limits (not positive whole numbers, soft above hard, hard above the model window) or `recommended` without a recommendation, nothing is written then. `models` are the new `model_limits` rows; `windows` `[{path, model, old, new}]` lists the Claude native compaction windows that were moved (only when the settings file already holds one for the model) |
 | `POST /providers/{id}/context-limits-seen` | none | `200 {models}`: records the current recommendations of the provider's models as shown (`<state>/context-limits-seen.json`: provider, hard, soft, time); no limit changes. Sent when the Rules dialog opens |
 | `PUT /providers/{id}/quota` | `remaining_pct`, `window`, `resets_at`, `note` | `200` |
@@ -147,9 +175,11 @@ with quarter-hour data), 1 hour or 1 day. Heatmap: `rows` (day labels, newest fi
 | `POST /kit/upgrade` | `server_id` | `200` |
 | `POST /server/restart\|shutdown` | `server_id` | `202`; restart first checks the new code with `dashboard.py --json` |
 
-Use the full URL-encoded agent `name` and `run_id` from the context panel. Agent message detail returns `run_id`, `running`, `master_online`, `mode` (`live` or `followup`), `tool` (empty for follow-ups) and `messages` in send order. Each message has `id`, `time`, `text`, `mode`, `state` and `reason`. A send queues 1–4000 characters of nonblank text, including when the master is offline. An optional `warning` indicates an inbox write failure after the ledger was saved. The master can recover the queue with `master.py agent-message list`. Only a master CLI receipt changes `waiting` to `forwarded` or `failed` with a reason. A forwarded message has been handed to the host and may still be unread.
+Use the full URL-encoded agent `name` and `run_id` from the context panel. Agent message detail returns `run_id`, `running`, `master_online`, `mode` (`live` or `followup`), `tool` (empty for follow-ups), `automatic` and `messages` in send order. Each message has `id`, `time`, `text`, `mode`, `automatic`, `state` and `reason`. A send queues 1–4000 characters of nonblank text, including when the master is offline. An optional `warning` indicates an inbox write failure after the ledger was saved. The master can inspect the queue with `master.py agent-message list`. When `automatic` is true, the foreground launcher resumes after successful exit and records `forwarded` or `failed`. The master records receipts for manual forwarding.
 
 When the detail response has `can_set_project: true`, either side can change a question’s project in any turn, including after closure. The label must be a single line of 1–120 characters. Send `(master decides)` to leave the choice to the master. Project changes advance `revision` without adding a message or changing the turn. Read the new revision before sending an answer or follow-up. A stale revision returns HTTP 409.
+
+With `can_bookmark: true`, a bookmark can be set in any turn, including for archived questions. The Questions panel stores its bookmark filter as the boolean `layout.opts.questions.onlyBookmarks` in the view settings. The `exchange_count` includes each initial question or follow-up and counts its reply in the same exchange.
 
 Question numbers are shared. `starter` and message `side` are `author` or `master`. Only `turn: "author"` has `open: true` and accepts an answer. An author question starts at `master`, moves to `answered` after a CLI reply and to `closed` on explicit close. A follow-up from either `answered` or `closed` returns it to `master`. Send the integer `revision` from the detail response to reject stale writes with HTTP 409. Message text must be nonblank and at most 4000 characters. Treat messages as plain text. Projects requiring approvals in chat still require them there.
 
@@ -206,7 +236,11 @@ The overview row and the tab title count from the panel specs `context`, `questi
 requests also while those panels are hidden.
 The colour mode is Tabler's `data-bs-theme` (`localStorage` key `smk-v2-theme`). The initial HTML carries project preferences
 for missing browser settings. The theme is set before the stylesheets load and follows `prefers-color-scheme` when no preference is saved.
-Changes are also saved to `<state>/dashboard-view-settings.json`. Project and model filters are stored there as SHA-256 digests.
+Changes are also saved to `<state>/dashboard-view-settings.json`. The server drops unknown and invalid entries, including duplicate
+panel IDs. The `dropped` array identifies entries by their paths in the request, including original array indexes. When a patch
+contains only rejected entries, `error.dropped` contains those paths and the saved view stays as it was. The page removes rejected
+entries from the browser's layout and shows one notice with their paths. Project and model filters are stored on the server as
+SHA-256 digests. When Web Crypto is unavailable, their labels stay in the browser and the rest of the layout can still sync.
 
 `kit_version` is the version loaded by the running server. `page_version` hashes the installed kit version and the contents of `index.html`,
 `app.js` and `app.css`. The HTML embeds the same value in `meta[name="smk-page-version"]` and attaches it to the asset URLs. The page and local assets carry `Cache-Control: no-store`.

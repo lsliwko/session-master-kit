@@ -98,19 +98,19 @@ ok(rc == 0 and "UNREGISTERED: 2 agent status file(s)" in out and "ghost-dead" in
 
 # ---- gap 1: brief registers the agent ----
 rc, out, err = run("brief", "newjob-20261207", split=True)
-reg = [e for e in procs() if e.get("agent") == "newjob-20261207"]
-ok(rc == 0 and len(reg) == 1 and reg[0]["status"] == "docs/agent-status/newjob-20261207.md", "brief registers the agent with the brief's status file")
+reg = [e for e in procs() if e.get("agent") == "t1-newjob-20261207"]
+ok(rc == 0 and len(reg) == 1 and reg[0]["status"] == "docs/agent-status/t1-newjob-20261207.md", "brief registers the agent with the brief's status file")
 ok(reg and reg[0]["owner"] == "tester", "brief: owner = the master's name from the lock")
-ok("newjob-20261207-20" not in out and "registered agent newjob-20261207" in err, "brief: dated job -> no doubled date; registration note on stderr")
+ok("newjob-20261207-20" not in out and "registered agent t1-newjob-20261207" in err, "brief: dated job -> no doubled date; registration note on stderr")
 run("brief", "newjob-20261207")
-ok(len([e for e in procs() if e.get("agent") == "newjob-20261207"]) == 1, "brief twice: still one registry entry")
+ok(len([e for e in procs() if e.get("agent") == "t1-newjob-20261207"]) == 1, "brief twice: still one registry entry")
 rc, out = run("brief", "plainjob", "--no-register", "--from", "boss")
 ok(rc == 0 and not [e for e in procs() if e.get("agent") == "plainjob"], "brief --no-register registers nothing")
 rc, out = run("brief", "otherjob", "--from", "boss")
-ok([e.get("owner") for e in procs() if e.get("agent") == "otherjob"] == ["boss"], "brief --from sets the owner")
-status_file("newjob-20261207", "- started\n")
+ok([e.get("owner") for e in procs() if e.get("agent") == "t2-otherjob"] == ["boss"], "brief --from sets the owner")
+status_file("t1-newjob-20261207", "- started\n")
 rc, out = run("status-all")
-ok("newjob-20261207 UNREGISTERED" not in out, "a briefed agent's status file is not UNREGISTERED")
+ok("t1-newjob-20261207 UNREGISTERED" not in out, "a briefed agent's status file is not UNREGISTERED")
 rc, out = run("brief", "--model", "x")
 ok(rc != 0, "brief with a flag instead of JOB -> usage error")
 
@@ -123,7 +123,7 @@ ok(rc != 0 and not os.path.exists(os.path.join(ST, "master-inbox.jsonl")), "post
 rc, out = run("q-add", "--title", "t", "--bogus", "question?")
 ok(rc != 0 and not os.path.exists(os.path.join(T, "q.md")), "q-add with an unknown flag -> usage error, nothing written")
 rc, out = run("t-add", "--title", "t", "--bogus", "task")
-ok(rc != 0 and not os.path.exists(os.path.join(T, "t.md")), "t-add with an unknown flag -> usage error, nothing written")
+ok(rc != 0 and "bogus" in out and "### T3 " not in open(os.path.join(T, "t.md"), encoding="utf-8").read(), "t-add with an unknown flag -> usage error, nothing written")
 
 # ---- gap 5: load + heavy-agent WARNINGs (never block) ----
 rc, out, err = run("brief", "loadjob", env=dict(BASE, MASTER_TEST_LOAD="18"), split=True)

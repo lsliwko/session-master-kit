@@ -88,8 +88,8 @@ class BriefModes(Iso):
 		self.assertEqual(r.returncode, 0, r.stderr)
 		self.assertLessEqual(len(r.stdout.strip().splitlines()), 1)
 		self.assertNotIn("STATUS: DONE", r.stdout)
-		self.assertFalse(os.path.exists(os.path.join(self.proj, "session-master-kit", "briefs", "jobr.md")))
-		self.assertIn("jobr", self.run_master("procs").stdout)
+		self.assertFalse(os.path.exists(os.path.join(self.proj, "session-master-kit", "briefs", "t1-jobr.md")))
+		self.assertIn("t1-jobr", self.run_master("procs").stdout)
 
 	def test_write_file(self):
 		"""--write FILE writes the filled template there, prints one line, and refuses to overwrite."""
@@ -112,7 +112,7 @@ class BriefModes(Iso):
 
 	def test_default_unchanged(self):
 		"""Without the new options the skeleton is written or printed as before."""
-		leaked = os.path.join(os.path.dirname(MASTER), "briefs", "jobd.md")	# the brief goes to the kit's own briefs/ folder
+		leaked = os.path.join(os.path.dirname(MASTER), "briefs", "t1-jobd.md")	# the brief goes to the kit's own briefs/ folder
 		existed = os.path.exists(leaked)
 		try:
 			r = self.run_master("brief", "jobd")

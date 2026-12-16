@@ -66,13 +66,20 @@ def _registry():
     return _PROVIDERS_MODULE[0]
 
 
+PROJECTS = _registry().project_registry(os.path.dirname(os.path.abspath(__file__)))
+if PROJECTS and __name__ == "__main__":
+    PROJECTS.search_cli(__file__, sys.argv)
+
+
 def find_project():
     """Return the project root using the shared provider registry."""
-    return _registry().find_project()
+    return PROJECTS.folder(PROJECTS.current()) if PROJECTS else _registry().find_project()
 
 
 def main_repo(root):
     """9.4.0: a git worktree (`.git` file "gitdir: <main>/.git/worktrees/<name>") maps to its main checkout (shared index)."""
+    if PROJECTS:
+        return root
     try:
         with open(os.path.join(root, ".git"), encoding="utf-8") as f:
             g = f.read().strip()
@@ -98,9 +105,9 @@ def _load_kit_config(project, kit_dir):
     except Exception:
         return {}
 
-_CONF = _load_kit_config(PROJECT, os.path.join(PROJECT, "session-master-kit"))	# the kit folder's file wins over the older .claude/ location
-STATE = _registry().state_dir(PROJECT, _CONF)
-RAG_DIR = _registry().env_rag_dir() or os.path.join(STATE, "rag")	# 9.4.0: ONE index shared by the master and every agent
+_CONF = PROJECTS.search_config(PROJECTS.current()) if PROJECTS else _load_kit_config(PROJECT, os.path.join(PROJECT, "session-master-kit"))	# the kit folder's file wins over the older .claude/ location
+STATE = PROJECTS.state if PROJECTS else _registry().state_dir(PROJECT, _CONF)
+RAG_DIR = PROJECTS.index(PROJECTS.current()) if PROJECTS else _registry().env_rag_dir() or os.path.join(STATE, "rag")	# 9.4.0: ONE index shared by the master and every agent
 CFG = _CONF.get("doc_search", {}) if isinstance(_CONF.get("doc_search", {}), dict) else {}
 DEFAULT_GLOBS = CFG.get("globs", _registry().instruction_files() + ["README.md", "docs/**/*.md"])
 EXCLUDE = tuple(CFG.get("exclude", ["docs/agent-status/", "docs/open-questions.md", "docs/open-tasks.md"]))  # status files, master-only logs: noise
@@ -188,6 +195,8 @@ def find_files(root, globs):
 def cmd_index(a, quiet=False, paths=None, allow_path=None, timeout=30):
     """Index changed documents, optionally restricted to PATHS. Only a full scan advances last_index."""
     root = os.path.abspath(a.root)
+    if PROJECTS and os.path.realpath(root) != find_project():
+        sys.exit("index root must match the selected project")
     force_root = getattr(a, "force_root", False)
     if not force_root and _registry().is_home_or_parent(root):
         print(f"refused: {root} is the home directory or one of its ancestors. Pass --force-root to index it.", file=sys.stderr)
@@ -446,6 +455,8 @@ def _record_sqlite_metric(op, ms, ok=True, result_count=None, index_metrics=None
         except Exception:
             rel = "rag/docs.sqlite"
         rec = {"ts": round(time.time(), 3), "db": rel, "tool": "doc-search", "op": str(op), "ms": round(float(ms), 3), "ok": bool(ok)}
+        if PROJECTS:
+            rec["project_id"] = PROJECTS.current()
         if os.environ.get("SESSION_MASTER_SEARCH_VIA"):
             rec["via"] = os.environ["SESSION_MASTER_SEARCH_VIA"][:16]
         if index_metrics is not None:

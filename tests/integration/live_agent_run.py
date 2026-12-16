@@ -87,6 +87,57 @@ class AgentRun(base.AgentRun):
 		self.assertEqual(args[args.index("--add-dir"):args.index("--add-dir") + 4], ["--add-dir", str(self.work), "--add-dir", old_index])
 		self.assertIn("Follow-up started.", (self.work / "status.md").read_text())
 
+	def test_queued_follow_up(self):
+		"""Hold a fake worker open while two messages queue, then check the single resumed invocation."""
+		status = self.root / "status.md"
+		(self.state / "procs.json").write_text(json.dumps([
+			dict(kind="agent", agent="job", status=str(status), owner="test", what="test foreground run")]))
+		ledger = self.root / "messages.jsonl"
+		self.env["MASTER_LEDGER_FILE"] = str(ledger)
+		command = self.command("job", self.brief, "--root", self.state, config={"agent_sandbox": {"gpt": "off"}})
+		texts = ["First\n$(literal) ☃", "Second"]
+
+		def cli(*args):
+			"""Run a kit command in the same isolated project and state as the launcher."""
+			return subprocess.run([*command[:3], *args], cwd=self.root, env=self.env, capture_output=True,
+			                      encoding="utf-8", timeout=20)
+
+		with subprocess.Popen(command, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+		                      env=dict(self.env, PAUSE="1"), text=True) as running:
+			try:
+				deadline = time.monotonic() + 10
+				while time.monotonic() < deadline and running.poll() is None:
+					entry = next(iter(self.registry()), {})
+					if entry.get("agent_id") == SESSION:
+						break
+					time.sleep(0.02)
+				self.assertEqual(entry.get("agent_id"), SESSION)
+				status.write_text("STATUS: DONE\n", encoding="utf-8")
+				for text in texts:
+					result = cli("agent-message", "send", "job", text)
+					self.assertEqual(result.returncode, 0, result.stderr)
+					self.assertIn("automatic follow-up", result.stdout)
+				procs = cli("procs")
+				self.assertEqual(procs.returncode, 0, procs.stderr)
+				self.assertIn("job RUNNING", procs.stdout)
+				self.assertFalse((self.state / "agent-runs.jsonl").exists())
+				self.assertIsNone(running.poll())
+				self.assertEqual(self.registry()[0]["run_id"], entry["run_id"])
+			finally:
+				if self.work.is_dir():
+					(self.work / "release").touch()
+				_, stderr = running.communicate(timeout=20)
+		self.assertEqual(running.returncode, 0, stderr)
+		self.assertEqual((self.work / "prompt.md").read_text(encoding="utf-8"), "\n\n".join(texts))
+		self.assertEqual([r["follow_up"] for r in self.stats()], [False, True])
+		self.assertEqual([r["session"] for r in self.stats()], [SESSION, SESSION])
+		self.assertNotEqual(self.registry()[0]["run_id"], entry["run_id"])
+		args = json.loads(next(line for line in (self.work / "codex.log").read_text().splitlines() if line.startswith("[")))
+		self.assertEqual(args[-3:], ["resume", SESSION, "-"])
+		self.assertEqual(args[args.index("--sandbox") + 1], "danger-full-access")
+		rows = [json.loads(line) for line in cli("agent-message", "list", "job").stdout.splitlines()]
+		self.assertEqual([(row["text"], row["state"]) for row in rows], [(t, "forwarded") for t in texts])
+
 
 if __name__ == "__main__":
 	cases.run(AgentRun)

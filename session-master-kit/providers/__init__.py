@@ -476,6 +476,17 @@ OWNER_FILE = "project.json"	# in a state folder: {"path": project folder that ow
 MACHINE_FOLDER = "machine"	# in state_root(): the files that the masters of all projects share (machine_runs.py)
 
 
+def project_registry(kit_dir, config=None, state=None):
+	"""Load the optional registry from the coordination home only."""
+	home = project_dir(kit_dir)
+	if config is None:
+		config = load_config(home, kit_dir)
+	if not config.get("projects"):
+		return None
+	module = _KL.load("smk_project_registry", os.path.join(kit_dir, "project_registry.py"), shared=True)
+	return module.Registry(home, state or state_dir(home, config), config, env_rag_dir())
+
+
 def project_id(project):
 	"""Return the identifier of PROJECT: <folder name, safe characters only>-<8 hex digits of the SHA-256 of its normalised real path>."""
 	key = PC.path_key(os.path.realpath(project))

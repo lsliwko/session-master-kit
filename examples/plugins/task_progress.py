@@ -854,13 +854,14 @@ def _tasks_md(project_dir, master=None):
 
 
 def _load_ledger_titles(project_dir, master=None):
-	"""Read task titles and open/done status from the tasks view (`_tasks_md`, read-only)."""
+	"""Read the task view, refreshing statuses in memory when a kit upgrade can satisfy a version wait."""
 	tasks_md = _tasks_md(project_dir, master)
 	out = {}
 	if not os.path.exists(tasks_md):
 		return out
 	section = "open"
 	cur_id = None
+	has_version_wait = False
 	with open(tasks_md, encoding="utf-8", errors="replace") as f:
 		for line in f:
 			# Indented lines belong to the task description, even if they look like headings.
@@ -881,9 +882,16 @@ def _load_ledger_titles(project_dir, master=None):
 				out[cur_id]["ledger_status"] = s[len("- Status:"):].strip()
 			elif cur_id is not None and s.startswith("- Only provider:"):
 				out[cur_id]["only_provider"] = s[len("- Only provider:"):].strip().lower()
+			elif cur_id is not None and s.startswith("- After: ") and "version " in s and section == "open":
+				has_version_wait = True
 			elif cur_id is not None and s.startswith(("- Task: Files: ", "  Files: ")):
 				files = out[cur_id].setdefault("files", [])
 				files.extend(p.strip() for p in s.split("Files: ", 1)[1].split(",") if p.strip())
+	main = master or sys.modules.get("__main__")
+	if has_version_wait and callable(getattr(main, "t_load", None)):
+		for block in main.t_load()[1]:
+			if main.t_num(block) in out:
+				out[main.t_num(block)]["ledger_status"] = main.q_field(block, "Status")
 	return out
 
 
@@ -1264,9 +1272,8 @@ def _read_progress_rows(path):
 
 
 def _loop_file_claims(tasks, titles, master, running):
-	"""Attach shared file sets, registered agents' file claims, live locks and explicit ledger waits."""
-	tasks["waiting"] = {tid: status[len("BLOCKED: "):] for tid, meta in titles.items() if meta.get("open")
-	                    and (status := meta.get("ledger_status", "")).startswith("BLOCKED: waits for ")}
+	"""Attach shared file sets, registered agents' file claims and live locks."""
+	tasks["waiting"] = {}
 	files = {tid: titles[tid]["files"] for tid in tasks["pending"] if titles[tid].get("files")}
 	if files:
 		normalize = getattr(master, "_norm_lock_path", os.path.normpath)
@@ -1370,8 +1377,10 @@ def _loop_snapshot(api, master, owner, now=None, watchdog=True):
 				slots, limit_note = 0, resource
 		except Exception as ex:
 			warnings.append(WARNING_PREFIX + "machine resource check failed (%s)" % _short_error(ex))
-	end_lines = (_handoff_lines(agents, titles, project_dir) + close_lines + _finished_lines(finished, running, titles, rows)
-	             + _orphan_lines(agents, running, titles))
+	nudge_titles = {tid: meta for tid, meta in titles.items() if not meta.get("ledger_status", "").lower().startswith("blocked: waits for ")}
+	# Handoffs without linked tasks still surface.
+	end_lines = (_handoff_lines(agents, nudge_titles, project_dir) + close_lines + _finished_lines(finished, running, nudge_titles, rows)
+	             + _orphan_lines(agents, running, nudge_titles))
 	lines = _loop_lines(tasks, len(running), slots, cfg["stall_seconds"], end_lines, limit_note)
 	if lines and lines[0].startswith("task loop: %d pending," % len(tasks["pending"])) and hasattr(master, "_submod"):
 		try:
@@ -1476,7 +1485,7 @@ def register(api):
 		now = time.time()
 		agents = _mark_orphans(_agent_entries(os.path.join(api.state_dir, "procs.json")), project_dir,
 		                       getattr(master, "proc_alive", None))
-		titles = _load_ledger_titles(project_dir)
+		titles = _load_ledger_titles(project_dir, master)
 		tasks = _loop_tasks(titles, rows, now, _loop_settings(master.CONFIG)["stall_seconds"], agents, project_dir, provider,
 		                    _unusable_providers(titles, master, api.state_dir, provider))
 		busy = {t for e in agents if _agent_running(e, project_dir) or _agent_handoff(e, project_dir) for t in _tasks_of(e)}
@@ -2058,7 +2067,7 @@ def register(api):
 		usage = (
 			'usage: master.py t-reg --title "short title" --est <duration> '
 			'[--importance critical|high|medium|low] [--state idle|in_progress|blocked|review] '
-			'[--pct 0..100] [--category C] [--source S] [--batch ID] [--only-provider P] [--by NAME] [--note "..."] "task description"'
+			'[--pct 0..100] [--category C] [--source S] [--batch ID] [--only-provider P] [--after DEPENDENCIES] [--by NAME] [--note "..."] "task description"'
 		)
 		args = list(raw_args)
 		try:
@@ -2071,6 +2080,7 @@ def register(api):
 			source = _pop_opt(args, "--source")
 			batch = _pop_opt(args, "--batch")
 			only_provider = _pop_opt(args, "--only-provider")
+			after = _pop_opt(args, "--after")
 			added = _pop_opt(args, "--added")
 			actor = _pop_opt(args, "--by", "master")
 			note = _pop_opt(args, "--note", "")
@@ -2106,6 +2116,8 @@ def register(api):
 			sub += ["--batch", batch]
 		if only_provider:
 			sub += ["--only-provider", only_provider]
+		if after is not None:
+			sub += ["--after", after]
 		sub += (["--"] if sep else []) + [" ".join(args)]
 
 		proc = subprocess.run(sub, capture_output=True, **_main().PC.text_kwargs())

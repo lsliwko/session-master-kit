@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""T85 tests: sub-agents named after task numbers (brief --task rename, Agent hook hint). Usage: python3 test-kit-1090.py [KIT_PROJECT_ROOT]"""
+"""Check job names derived from task numbers and the Agent hook naming hint."""
 import json
 import os
 import shutil
@@ -17,7 +17,7 @@ KIT = os.path.join(ROOT, "session-master-kit")
 
 
 class T(unittest.TestCase):
-	"""Naming of sub-agents after their tasks: the brief command's hint and the Agent hook's hint."""
+	"""Check task allocation, brief names and the Agent hook naming hint."""
 
 	def setUp(self):
 		"""Copy the kit into a temp project with an isolated state directory and environment."""
@@ -50,14 +50,16 @@ class T(unittest.TestCase):
 		d = os.path.join(self.P, "session-master-kit", "briefs")
 		return sorted(os.listdir(d)) if os.path.isdir(d) else []
 
-	def test_brief_hint_no_rename(self):
-		"""`brief` suggests a task-based job name when the name lacks the task numbers, but keeps the given name."""
+	def test_brief_uses_task_numbers(self):
+		"""An explicit task list determines the job prefix and does not allocate extra IDs."""
 		for n in (60, 63):
 			self.add_task("task %d" % n)
 		self.add_task("x")
 		rc, out = self.run_k("brief", "Loop", "--task", "1,2")
-		self.assertIn("name jobs after their tasks, e.g. t1-t2-Loop", out)
-		self.assertIn("Loop.md", self.brief_files())
+		self.assertEqual(rc, 0, out)
+		self.assertEqual(self.brief_files(), ["t1-t2-Loop.md"])
+		self.assertIn("registered agent t1-t2-Loop", out)
+		self.assertNotIn("T4", self.run_k("t-list")[1])
 
 	def test_already_named_unchanged(self):
 		"""A job name that already contains its task number is used as given."""
@@ -66,11 +68,29 @@ class T(unittest.TestCase):
 		self.assertIn("t1-keep.md", self.brief_files())
 		self.assertNotIn("t1-t1", "".join(self.brief_files()))
 
-	def test_no_task_unchanged_with_hint(self):
-		"""Check: no task unchanged with hint."""
-		rc, out = self.run_k("brief", "plainjob")
-		self.assertIn("plainjob.md", self.brief_files())
-		self.assertIn("hint", out)
+	def test_allocates_and_reuses_task(self):
+		"""A plain label allocates the next task, and retrying keeps the job and the original brief."""
+		self.add_task("existing")
+		for _ in range(2):
+			rc, out = self.run_k("brief", "plainjob")
+			self.assertEqual(rc, 0, out)
+		self.assertIn("NOT overwritten", out)
+		self.assertEqual(self.brief_files(), ["t2-plainjob.md"])
+		tasks = self.run_k("t-list")[1]
+		self.assertIn("T2", tasks)
+		self.assertNotIn("T3", tasks)
+
+	def test_numeric_names_require_matching_open_tasks(self):
+		"""A missing or conflicting number cannot reserve a job name or allocate a task."""
+		self.add_task("existing")
+		for args in (("t2-other",), ("t2-other", "--task", "1"), ("2",)):
+			rc, out = self.run_k("brief", *args)
+			self.assertNotEqual(rc, 0, out)
+		self.assertEqual(self.brief_files(), [])
+		rc, out = self.run_k("brief", "T1")
+		self.assertEqual(rc, 0, out)
+		self.assertEqual(self.brief_files(), ["t1.md"])
+		self.assertNotIn("T2", self.run_k("t-list")[1])
 
 	def hook(self, desc):
 		"""Run the Agent brief hook for a task-linked brief with the agent description `desc` and return the process result."""

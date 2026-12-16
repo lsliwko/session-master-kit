@@ -133,9 +133,10 @@ def one_round():
     """Run every index script once; returns the error text, or "" when all succeeded."""
     env = dict(os.environ, SMK_SEARCH_NO_METRICS="1", SESSION_MASTER_PROJECT_DIR=ROOT)
     errs = []
+    scope = ["--project", "all"] if _providers().project_registry(HERE) else []
     for s in SCRIPTS:
         try:
-            r = subprocess.run([sys.executable, "-I", os.path.join(HERE, s), "index"], cwd=ROOT, env=env,
+            r = subprocess.run([sys.executable, "-I", os.path.join(HERE, s), "index", *scope], cwd=ROOT, env=env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600, **PC.text_kwargs())
             if r.returncode:
                 errs.append("%s exit %d: %s" % (s, r.returncode, (r.stderr or "").strip()[-300:]))

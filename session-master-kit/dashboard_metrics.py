@@ -57,7 +57,7 @@ def _percentile(vals, pct):
 	return float(s[idx])
 
 
-def _read_sqlite_metrics():
+def _read_sqlite_metrics(project_id=None):
 	"""Read recorded SQLite query metrics from .state/sqlite-metrics.jsonl grouped by DB key."""
 	by_db = {}
 	rag_reads = {}
@@ -66,6 +66,8 @@ def _read_sqlite_metrics():
 	metric_rows = 0
 	for row in M._jsonl(_sqlite_metrics_path()):
 		if not isinstance(row, dict):
+			continue
+		if project_id and row.get("project_id", "home") != project_id:
 			continue
 		db_key = _registry().PC.posix_path(str(row.get("db") or "")).lstrip("./")
 		if not db_key:
@@ -169,6 +171,8 @@ def _walk_sqlite_dbs():
 						rel = os.path.basename(full)
 				except Exception:
 					rel = fn
+				if getattr(M, "PROJECTS", None) and root != M.STATE:
+					rel = "rag/" + _registry().PC.posix_path(os.path.relpath(full, root))
 				found.append((rel, full))
 	return found
 
@@ -343,9 +347,9 @@ def _guard_savings():
 	return totals
 
 
-def _collect_sqlite_stats():
+def _collect_sqlite_stats(project_id=None):
 	"""Collect size, storage/PRAGMA, row counts, and query timing metrics for all SQLite DBs."""
-	metrics_by_db, all_ms, total_errors, rag_read_metrics, metric_rows = _read_sqlite_metrics()
+	metrics_by_db, all_ms, total_errors, rag_read_metrics, metric_rows = _read_sqlite_metrics(project_id) if project_id else _read_sqlite_metrics()
 	rag_reads = {}
 	for tool, row in rag_read_metrics.items():
 		count = row["read_count"]
@@ -360,6 +364,10 @@ def _collect_sqlite_stats():
 	dbs = []
 	shown_ms = []	# query timings of the listed databases only, so the totals match the rows
 	for rel, full in _discover_sqlite_dbs():
+		if getattr(M, "PROJECTS", None):
+			owner = next((k for k in M.PROJECTS.rows if os.path.dirname(full) == M.PROJECTS.index(k)), "home")
+			if project_id and owner != project_id:
+				continue
 		d = _inspect_sqlite_db(rel, full)
 		if "size_bytes" not in d:	# the file vanished between discovery and inspection
 			continue
@@ -397,6 +405,8 @@ def _collect_sqlite_stats():
 			d["status"] = "warn"
 		else:
 			d["status"] = "ok"
+		if getattr(M, "PROJECTS", None):
+			d["project_id"] = owner
 		dbs.append(d)
 
 	dbs.sort(key=lambda x: (-x["total_bytes"], x["name"]))
@@ -505,6 +515,8 @@ def _match_token_runs(stats_rows, ledger_rows):
 		legacy_task = lr.get("from_stats") and re.fullmatch(r"t\d+", agent)
 		pool = candidates if path or sessions or agent else by_model.get(model, ())
 		for sr, start, end, sr_model, sr_jobs, sr_path, sr_agents, sr_sessions in pool:
+			if sr.get("project_id", "home") != lr.get("project_id", "home"):
+				continue
 			is_session = sr.get("kind") == "session"
 			if path and sr_path and (path == sr_path or sr_path.endswith("/" + path) or path.endswith("/" + sr_path)):
 				priority = 0
@@ -588,14 +600,18 @@ def _task_events_with_run_tokens(events, ledger_rows, ledger_matched, window=Non
 	return result
 
 
-def _collect_window_breakdowns(stats_rows):
+def _collect_window_breakdowns(stats_rows, project_id=None):
 	"""Build daily (24h) and weekly (7d) token usage splits by task group (category) and agent."""
 	now = time.time()
 	day_lo, week_lo, hi = now - 86400, now - 7 * 86400, now + 60
 
 	ledger_rows = list(M._jsonl(M.LEDGER))
+	if project_id:
+		ledger_rows = [r for r in ledger_rows if r.get("project_id", "home") == project_id]
 	stats_label, ledger_matched = _match_token_runs(stats_rows, ledger_rows)
 	evs = M.ledger_events(False) if os.path.exists(M.ledger_path()) else []
+	if project_id:
+		evs = [r for r in evs if r.get("project_id", "home") == project_id]
 	day_events = _task_events_with_run_tokens(evs, ledger_rows, ledger_matched, (day_lo, hi))
 	week_events = _task_events_with_run_tokens(evs, ledger_rows, ledger_matched, (week_lo, hi))
 	sec_day, _, ov_day = M.report_data(day_lo, hi, overlap=True, events=day_events, stats_rows=stats_rows)
@@ -677,11 +693,11 @@ def _collect_window_breakdowns(stats_rows):
 	# Agent split: combine sub-agent token-ledger.jsonl runs + session-stats.jsonl sessions/agents
 	agents_map = {}
 
-	def _agent_row(agent_key, model_name, effort):
+	def _agent_row(agent_key, model_name, effort, source):
 		"""Return the accumulator row for one (agent label, model) pair and retain any recorded effort."""
-		key = (agent_key, model_name or "")
+		key = (agent_key, model_name or "", source.get("project_id", "home"))
 		row = agents_map.setdefault(key, {
-			"agent": agent_key,
+			"agent": agent_key, "project_id": key[2],
 			"model": model_name or "",
 			"daily_tokens": 0,
 			"weekly_tokens": 0,
@@ -702,7 +718,7 @@ def _collect_window_breakdowns(stats_rows):
 		name = r.get("kind") if r.get("kind") not in (None, "", "?") else (r.get("agent") or "agent")
 		model = r.get("model_id") or r.get("model") or ""
 		tok = int(M._num(r.get("tokens")))
-		row = _agent_row(name, model, r.get("effort"))
+		row = _agent_row(name, model, r.get("effort"), r)
 		row["weekly_tokens"] += tok
 		row["weekly_runs"] += 1
 		if ts >= day_lo:
@@ -716,7 +732,7 @@ def _collect_window_breakdowns(stats_rows):
 		if lr is not None:
 			name = lr.get("agent") or lr.get("kind") or "agent"
 			row = _agent_row(name, r.get("model") or lr.get("model_id") or lr.get("model") or "",
-			                 r.get("effort") or r.get("reasoning_effort") or lr.get("effort"))
+			                 r.get("effort") or r.get("reasoning_effort") or lr.get("effort"), lr)
 			fresh = _stats_fresh(r)
 			row["weekly_tokens"] += fresh
 			row["weekly_runs"] += 1
@@ -738,7 +754,7 @@ def _collect_window_breakdowns(stats_rows):
 		kind_short = _registry().MODEL_SUFFIX_RE.sub("", str(kind))
 		label = f"{prov} ({kind_short})"
 		fresh = _stats_fresh(r)
-		row = _agent_row(label, model, r.get("effort") or r.get("reasoning_effort"))
+		row = _agent_row(label, model, r.get("effort") or r.get("reasoning_effort"), r)
 		row["weekly_tokens"] += fresh
 		row["weekly_runs"] += 1
 		if _run_overlaps(r, day_lo, hi):
@@ -756,17 +772,17 @@ def _collect_window_breakdowns(stats_rows):
 	merged = {}
 	for r in agents_map.values():
 		model = full_ids[r["model"]][0] if r["model"] in full_ids else r["model"]
-		row = merged.setdefault((r["agent"], model), {**r, "model": model, "daily_tokens": 0, "weekly_tokens": 0, "daily_runs": 0, "weekly_runs": 0, "efforts": set()})
+		row = merged.setdefault((r["project_id"], r["agent"], model), {**r, "model": model, "daily_tokens": 0, "weekly_tokens": 0, "daily_runs": 0, "weekly_runs": 0, "efforts": set()})
 		row["efforts"].update(r["efforts"])
 		for k in ("daily_tokens", "weekly_tokens", "daily_runs", "weekly_runs"):
 			row[k] += r[k]
 	ranked = sorted(merged.values(), key=lambda r: (-r["weekly_tokens"], -r["daily_tokens"], r["agent"]))
-	by_agent = ranked[:50]
+	by_agent = ranked if getattr(M, "PROJECTS", None) else ranked[:50]
 	for row in by_agent:
 		efforts = sorted(row.pop("efforts"))
 		if efforts:
 			row["efforts"] = efforts
-	if len(ranked) > 50:	# the cut rows stay visible so the table adds up to the window totals
+	if len(by_agent) < len(ranked):	# the cut rows stay visible so the table adds up to the window totals
 		by_agent.append({"agent": f"other ({len(ranked) - 50} more)", "model": "", **{k: sum(r[k] for r in ranked[50:]) for k in ("daily_tokens", "weekly_tokens", "daily_runs", "weekly_runs")}})
 
 	return {
@@ -1003,7 +1019,7 @@ def _store_usage_events(since):
 	if "M" not in globals():
 		return ()
 	reg = _registry()
-	roots = [M.PROJECT]
+	roots = [r["folder"] for r in M.PROJECTS.rows.values()] if getattr(M, "PROJECTS", None) else [M.PROJECT]
 	copies = reg.PC.state_files().read_json(os.path.join(M.STATE, "copies.json"), default={}, kind=dict)
 	roots.extend(entry["path"] for entry in copies.values() if isinstance(entry, dict)
 	             and isinstance(entry.get("path"), str) and "\0" not in entry["path"] and os.path.isabs(entry["path"]))
@@ -1060,13 +1076,15 @@ def _add_unattributed(groups, window, usage):
 	row[window + "_usd"] = round(row[window + "_usd"] + usd, 2)
 
 
-def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=None, bucket_seconds=3600, usage_events=None):
+def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=None, bucket_seconds=3600, usage_events=None, project_id=None):
 	"""Return token buckets of BUCKET_SECONDS (default one hour; 900 = 15 min) for a trailing window, cached per range for dashboard refreshes."""
 	now_ts = time.time() if now is None else float(now)
 	window_days = max(1, int(window_days))
 	bucket_seconds = max(60, int(bucket_seconds))
 	hour_count = window_days * 86400 // bucket_seconds
 	cache_key = window_days if bucket_seconds == 3600 else (window_days, bucket_seconds)
+	if project_id:
+		cache_key = (cache_key, project_id)
 	end_hour = int(now_ts // bucket_seconds) * bucket_seconds
 	start_hour = end_hour - (hour_count - 1) * bucket_seconds
 	if usage_events is None:
@@ -1131,7 +1149,11 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 	parsed_paths = set()
 	contexts, launches, bindings = {}, {}, {}
 	try:
-		sessions = P.discover_sessions(M.PROJECT)
+		if getattr(M, "PROJECTS", None):
+			keys = [project_id] if project_id else M.PROJECTS.rows
+			sessions = [s for k in keys for s in P.discover_sessions(M.PROJECTS.folder(k))]
+		else:
+			sessions = P.discover_sessions(M.PROJECT)
 	except Exception:
 		sessions = []
 
@@ -1160,7 +1182,8 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 			except Exception:
 				continue
 
-	_evict_usage_rows({p for s in sessions for p, _k in (s.get("files") or [])})
+	if not project_id:
+		_evict_usage_rows({p for s in sessions for p, _k in (s.get("files") or [])})
 	_save_usage_rows()
 
 	# Fallback for stats_rows whose transcript file was not parsed on disk (e.g. synthetic fixtures or moved logs)

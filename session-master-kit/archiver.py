@@ -120,7 +120,8 @@ def _archive_ledger_locked(cutoff_ep, dry_run=False):
 
 	Events of an item whose last state is done, answered or superseded go to monthly archive files. The ledger is rewritten
 	with watermark events (highest used T and Q numbers) followed by the kept events, and the task and question views are
-	regenerated. Return {"archived_items", "archived_events", "kept_events", "files"}; nothing is written when `dry_run` is true.
+	regenerated. Bookmark events stay in the active ledger for archive lookup. Return
+	{"archived_items", "archived_events", "kept_events", "files"}; nothing is written when `dry_run` is true.
 	"""
 	L = M._submod("ledger")
 	lp = L.ledger_path()
@@ -178,7 +179,8 @@ def _archive_ledger_locked(cutoff_ep, dry_run=False):
 			key = (k, int(nid)) if (k in ("t", "q") and nid is not None) else None
 		except (TypeError, ValueError):
 			key = None
-		if key in arch_keys:
+		# The bookmarked archive can be found from the live ledger without scanning every archive on panel refresh.
+		if key in arch_keys and not (k == "q" and ev["event"] == "bookmark"):
 			ym = _month_of(closed_ts.get(key) or ev.get("ts"))
 			grouped.setdefault(ym, []).append(ev)
 			arch_ev_count += 1
@@ -256,9 +258,9 @@ def _archive_stats_locked(cutoff_ep, dry_run=False):
 			prov = r.get("provider") or M.P.DEFAULT_PROVIDER
 			grouped.setdefault(ym, []).append(r)
 			arch_count += 1
-			rk = (ym, prov)
+			rk = (ym, prov, r.get("project_id", "home"))
 			ru = rollups.setdefault(rk, {
-				"kind": "archive_rollup",
+				"kind": "archive_rollup", "project_id": rk[2],
 				"provider": prov,
 				"start": f"{ym}-01T00:00",
 				"file": f"archive/session-stats-{ym}.jsonl",

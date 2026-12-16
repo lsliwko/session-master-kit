@@ -108,14 +108,21 @@ def _registry():
 DEFAULT_EXCLUDE_DIRS += [d for d in _registry().project_dirs() if d not in DEFAULT_EXCLUDE_DIRS]	# the hosts' own project folders (.claude, ...)
 
 
+PROJECTS = _registry().project_registry(os.path.dirname(os.path.abspath(__file__)))
+if PROJECTS and __name__ == "__main__":
+    PROJECTS.search_cli(__file__, sys.argv)
+
+
 def find_project():
     """Return the project root using the shared provider registry."""
-    return _registry().find_project()
+    return PROJECTS.folder(PROJECTS.current()) if PROJECTS else _registry().find_project()
 
 
 def main_repo(root):
     """9.4.0: a git worktree (`.git` file "gitdir: <main>/.git/worktrees/<name>") maps to its main checkout, so agents started in a
     worktree share the main project's index instead of building their own."""
+    if PROJECTS:
+        return root
     try:
         with open(os.path.join(root, ".git"), encoding="utf-8") as f:
             g = f.read().strip()
@@ -193,6 +200,8 @@ def parser_sig():
 
 def project_config(root):
     """10.0.0: <root>/.claude/session-master-config.json, then <root>/session-master-kit/session-master-config.json on top (that one wins per key)."""
+    if PROJECTS:
+        return PROJECTS.search_config(PROJECTS.current())
     return _load_kit_config(root, os.path.join(root, "session-master-kit"))
 
 
@@ -215,7 +224,9 @@ def load_config(root, cfg_file=None):
 
 def db_path():
     """Path of the code index database ($CODE_SEARCH_DB, the configured `db`, else code.sqlite in the shared rag folder); creates its folder."""
-    if os.environ.get("CODE_SEARCH_DB"):
+    if PROJECTS and PROJECTS.current() != "home":
+        p = os.path.join(PROJECTS.index(PROJECTS.current()), "code.sqlite")
+    elif os.environ.get("CODE_SEARCH_DB"):
         p = os.environ["CODE_SEARCH_DB"]
     elif CFG.get("db"):
         p = os.path.join(ROOT, CFG["db"])
@@ -730,6 +741,8 @@ def index_signature():
 def cmd_index(a, quiet=False, paths=None, allow_path=None, timeout=30):
     """Index changed files, optionally restricted to PATHS. Only a full scan advances last_index."""
     root = os.path.abspath(a.root or main_repo(find_project()))	# 9.4.0: a worktree agent refreshes the shared main index
+    if PROJECTS and os.path.realpath(root) != find_project():
+        sys.exit("index root must match the selected project")
     force_root = getattr(a, "force_root", False)
     if not force_root and _registry().is_home_or_parent(root):
         print(f"refused: {root} is the home directory or one of its ancestors. Pass --force-root to index it.", file=sys.stderr)
@@ -1112,7 +1125,7 @@ def _record_sqlite_metric(op, ms, ok=True, result_count=None, index_metrics=None
     try:
         main = main_repo(find_project())
         sd = project_config(main).get("state_dir")
-        st = _registry().state_dir(main, {"state_dir": sd})
+        st = PROJECTS.state if PROJECTS else _registry().state_dir(main, {"state_dir": sd})
         os.makedirs(st, exist_ok=True)
         mp = os.path.join(st, "sqlite-metrics.jsonl")
         try:
@@ -1122,6 +1135,8 @@ def _record_sqlite_metric(op, ms, ok=True, result_count=None, index_metrics=None
         except Exception:
             rel = "rag/code.sqlite"
         rec = {"ts": round(time.time(), 3), "db": rel, "tool": "code-search", "op": str(op), "ms": round(float(ms), 3), "ok": bool(ok)}
+        if PROJECTS:
+            rec["project_id"] = PROJECTS.current()
         if os.environ.get("SESSION_MASTER_SEARCH_VIA"):
             rec["via"] = os.environ["SESSION_MASTER_SEARCH_VIA"][:16]
         if index_metrics is not None:

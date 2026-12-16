@@ -442,6 +442,7 @@ PROJECT = find_project()
 KIT_REL = os.path.relpath(KIT_DIR, PROJECT).replace(os.sep, "/") if os.path.splitdrive(KIT_DIR)[0] == os.path.splitdrive(PROJECT)[0] else KIT_DIR
 CONFIG = load_config()
 STATE = P.state_dir(PROJECT, CONFIG)
+PROJECTS = P.project_registry(KIT_DIR, CONFIG, STATE)
 LOCK = os.path.join(STATE, "master.json")
 GUARD = LOCK + ".flock"
 FENCE_FILE = os.path.join(STATE, "master-fence.token")
@@ -474,6 +475,8 @@ def msg(key, **fields):
 
 
 PROTECTED_FILES = tuple(CONFIG.get("protected_files", ["docs/handover.md", "docs/open-questions.md", "docs/open-tasks.md", "docs/ledger.jsonl"]))
+if CONFIG.get("handover_file") and CONFIG["handover_file"] not in PROTECTED_FILES:
+	PROTECTED_FILES += (CONFIG["handover_file"],)
 # Existing project configurations predate the optional improvement ledger.
 if "docs/master-improvement-ledger.jsonl" not in PROTECTED_FILES:
 	PROTECTED_FILES += ("docs/master-improvement-ledger.jsonl",)
@@ -573,6 +576,8 @@ def read_lock():
 		with _open_retry(LOCK) as f:
 			lock = json.load(f)
 		if isinstance(lock, dict) and lock:
+			if PROJECTS:
+				lock.setdefault("project_id", "home")
 			return lock
 	except FileNotFoundError:
 		return None
@@ -598,6 +603,8 @@ def backup_unreadable_lock():
 
 def write_lock(data):
 	"""Atomically write the master lock file."""
+	if PROJECTS:
+		data.setdefault("project_id", "home")
 	_write_json_atomic(LOCK, data, indent=1)	# 10.8.1: unique tmp + fsync + replace_retry
 
 

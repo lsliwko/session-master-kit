@@ -40,14 +40,14 @@ def _environment(root, work, index):
 	return env
 
 
-def _record(job, fields, reopen=False):
-	"""Update the existing agent row under the registry lock and reopen its status on follow-up."""
+def _record(job, fields, reopen=False, new_run=False, expected_run=None):
+	"""Update the same run under the registry lock and reopen its status for a successor."""
 	with open(M.GUARD, "a+") as guard:
 		M.lock_ex(guard)
 		rows = M.read_procs()
 		entry = next((e for e in reversed(rows) if e.get("kind") == "agent" and e.get("agent") == job), None)
-		if entry is None:
-			raise ValueError(f"agent record for {job} disappeared during the run")
+		if entry is None or (expected_run and entry.get("run_id") != expected_run):
+			raise ValueError(f"agent record for {job} changed during the run")
 		if reopen:
 			path = Path(M.status_abspath(entry.get("status")) or Path(fields["work_dir"]) / "status.md")
 			path.parent.mkdir(parents=True, exist_ok=True)
@@ -63,11 +63,13 @@ def _record(job, fields, reopen=False):
 				if key.startswith("done") or key in ("ended", "final", "orphaned", "archived", "finished", "finished_tokens",
 				                                      "announced", "reported", "reporting"):
 					del entry[key]
+		if new_run:
 			pid = M.session_pid()
 			entry.update(added=time.strftime("%Y-%m-%d %H:%M:%S"), run_id=os.urandom(12).hex(),
 			             pid=pid, lstart=M.proc_start_time(pid))
 		entry.update(fields)
 		M.write_procs(rows)
+		return entry
 
 
 def _startup_lines(log, proc):
@@ -124,12 +126,17 @@ def _launch_selection(opts, provider, brief, registered):
 	return (model if opts.model or brief_model or effort else None), effort
 
 
-def _run(opts):
-	"""Run a fresh or resumed job under its exclusive launch lock."""
-	entry = next((e for e in reversed(M.read_procs()) if e.get("kind") == "agent" and e.get("agent") == opts.job), {})
-	previous = entry.get("agent_run") if opts.follow_up else None
+def _run(opts, queued=()):
+	"""Run one invocation using the original session and launch options for any follow-up."""
+	messages = M._submod("agent_messages")
+	entry = messages._entry(opts.job) or {}
+	follow_up = opts.follow_up or bool(queued)
+	source_run = queued[0]["run_id"] if queued else None
+	if source_run and (source_run != entry.get("run_id") or entry.get("launcher_pid") != os.getpid() or entry.get("archived")):
+		raise ValueError(f"agent record for {opts.job} changed before the follow-up")
+	previous = entry.get("agent_run") if follow_up else None
 	session = None
-	if opts.follow_up:
+	if follow_up:
 		if not previous:
 			raise ValueError(f"no earlier run of {opts.job}")
 		session = entry.get("agent_id")
@@ -139,13 +146,28 @@ def _run(opts):
 	provider = M.P.get_provider(M.P.canonical_provider(name))
 	if not provider:
 		raise ValueError(f"unknown provider: {name}")
-	root = Path(previous["root"]) if previous else (opts.root or Path(M.PROJECT)).expanduser().absolute()
+	key = entry.get("project_id") or (M.project_for_tasks(M.infer_tasks(opts.job)[0]) if M.PROJECTS else "home")
+	if M.PROJECTS and M.PROJECTS.selected and key != M.PROJECTS.selected:
+		raise ValueError("project conflicts with registered job")
+	target = M.PROJECTS.folder(key) if M.PROJECTS else M.PROJECT
+	root = Path(previous["root"]) if previous else (opts.root or Path(target)).expanduser().absolute()
+	if M.PROJECTS and (M.PROJECTS.of(str(root)) or "home") != key:
+		raise ValueError("working directory conflicts with registered project")
 	if not root.is_dir():
 		raise ValueError(f"no working directory: {root}")
-	brief = opts.brief.expanduser().read_bytes()
+	brief = ("\n\n".join(row["text"] for row in queued).encode("utf-8") if queued else
+	         opts.brief.expanduser().read_bytes())
 	cache = Path(M._work_root() or Path(M.STATE) / "agents")
 	work = Path(previous["work"]) if previous else Path(entry.get("work_dir") or cache / opts.job).expanduser().absolute()
 	index = Path(previous["index"]) if previous else Path(M.P.env_rag_dir() or Path(M.STATE) / "rag").expanduser().absolute()
+	if M.PROJECTS:
+		index = Path(M.PROJECTS.index(key))
+		if M.PROJECTS.of(str(work)) not in (None, "home"):
+			raise ValueError("work folder inside added project")
+		if key != "home":
+			header = M.PROJECTS.instructions(key).encode()
+			if not brief.startswith(header):
+				brief = header + brief
 	prompt, report = work / "prompt.md", work / "report.md"
 	if previous:
 		model, effort = entry.get("observed_model") or entry.get("requested_model"), entry.get("observed_effort")
@@ -163,12 +185,15 @@ def _run(opts):
 	outputs = {p.resolve() for p in (prompt, report, log)}
 	if previous:
 		outputs.add(Path(M.status_abspath(entry.get("status")) or work / "status.md").resolve())
-	if opts.brief.expanduser().resolve() in outputs:
+	if not queued and opts.brief.expanduser().resolve() in outputs:
 		raise ValueError("brief file conflicts with a job output")
-	rules = b"" if opts.follow_up else _ground_rules(outputs)
+	rules = b"" if follow_up else _ground_rules(outputs)
 	work.mkdir(parents=True, exist_ok=True)
 	index.mkdir(parents=True, exist_ok=True)
 	env = _environment(root, work, index)
+	if M.PROJECTS:
+		env["SESSION_MASTER_PROJECT_ID"] = key
+		env["SESSION_MASTER_RAG_DIR"] = M.PROJECTS.rag
 	M.P.write_atomic(str(prompt), rules + brief)
 	M.P.write_atomic(str(report), b"")
 	M.P.write_atomic(str(log), b"")
@@ -181,41 +206,83 @@ def _run(opts):
 		M.agent_add(M.session_owner_name(M.session_pid()), opts.job, f"foreground agent {opts.job}", None,
 		            quiet=True, work_dir=str(work), provider=provider.NAME, model=model, job_kind=kind, prompt=brief_text)
 	launch = dict(provider=provider.NAME, root=str(root), work=str(work), index=str(index), sandbox=sandbox)
-	_record(opts.job, dict(agent_run=launch, provider=provider.NAME, work_dir=str(work), log=str(log),
-	                      agent_id=session, requested_model=model, observed_model=model if previous else None,
-	                      worker_pid=None, worker_lstart=None, worker_exit=None,
-	                      observed_effort=effort, launch_effort=effort, **({"job_kind": kind} if kind else {})), reopen=opts.follow_up)
+	run = _record(opts.job, dict(agent_run=launch, provider=provider.NAME, work_dir=str(work), log=str(log),
+	                            agent_id=session, requested_model=model, observed_model=model if previous else None,
+	                            launcher_pid=os.getpid(), launcher_lstart=M.proc_start_time(os.getpid()),
+	                            worker_pid=None, worker_lstart=None, worker_exit=None, followup_from=source_run,
+	                            observed_effort=effort, launch_effort=effort, **({"job_kind": kind} if kind else {})),
+	              reopen=follow_up or bool(entry.get("agent_run")), new_run=True,
+	              expected_run=entry.get("run_id"))["run_id"]
 	M.PC.lower_priority()
 	started = time.monotonic()
 	with prompt.open("rb") as src, log.open("wb") as out, log.open("rb") as tail:
 		with subprocess.Popen([os.path.abspath(executable), *args[1:]], cwd=root, env=env, stdin=src,
 		                      stdout=out, stderr=subprocess.STDOUT) as proc:
 			try:
-				_record(opts.job, dict(worker_pid=proc.pid, worker_lstart=M.proc_start_time(proc.pid)))
+				_record(opts.job, dict(worker_pid=proc.pid, worker_lstart=M.proc_start_time(proc.pid)), expected_run=run)
 				observed = provider._agent_startup(_startup_lines(tail, proc))
 				if observed:
+					if session and observed.get("agent_id", session) != session:
+						raise ValueError("provider reported a different session on resume")
 					if not model and observed.get("observed_model"):
 						observed["requested_model"] = observed["observed_model"]
-					_record(opts.job, observed)
+					_record(opts.job, observed, expected_run=run)
 				rc = proc.wait()
 			except BaseException:
 				if proc.poll() is None:
 					proc.kill()
 				raise
-	_record(opts.job, dict(worker_exit=time.time()))
+	ended = _record(opts.job, dict(worker_exit=time.time()), expected_run=run)
 	seconds = round(time.monotonic() - started, 3)
 	stats = _run_stats(provider, log)
 	tokens = stats["tokens"]
-	row = dict(stats, job=opts.job, kind=kind, provider=provider.NAME,
+	row = dict(stats, project_id=key, job=opts.job, kind=kind, provider=provider.NAME,
 	           model=observed.get("observed_model", model), effort=observed.get("observed_effort", effort),
-	           seconds=seconds, exit=rc, follow_up=opts.follow_up, session=observed.get("agent_id", session))
+	           seconds=seconds, exit=rc, follow_up=follow_up, session=observed.get("agent_id", session))
 	with open(M.GUARD, "a+") as guard:
 		M.lock_ex(guard)
 		M.PC.state_files().append_jsonl(Path(M.STATE) / "agent-runs.jsonl", [row])
 	print(f"{args[0]} exit {rc}, {tokens if tokens is not None else 'unknown'} tokens")
 	if report.is_file():
 		print(report.read_text(encoding="utf-8", errors="replace"), end="")
-	return rc
+	return rc, ended
+
+
+def _run_chain(opts):
+	"""Drain messages after each child exits, keeping the exclusive job lock across resumes."""
+	messages = M._submod("agent_messages")
+	queued = []
+	try:
+		while True:
+			rc, ended = _run(opts, queued)
+			reason = f"Provider exited with code {rc}." if rc else ""
+			messages.finish_followups(queued, reason)
+			queued = messages.pending_followups(opts.job, ended["run_id"])
+			if not queued:
+				return rc
+			if not reason and not ended.get("agent_id"):
+				reason = "The run did not report a resumable session ID."
+			status = M.status_last(ended.get("status")).upper().split()
+			if not reason and (ended.get("archived") or status[:2] in (["STATUS:", "STOPPED"], ["STATUS:", "CANCELLED"])):
+				reason = "The agent was stopped or archived."
+			if reason:
+				messages.finish_followups(queued, reason)
+				print(f"Automatic follow-up skipped. {reason}", file=sys.stderr)
+				return rc
+	except (OSError, ValueError, KeyboardInterrupt) as exc:
+		entry = messages._entry(opts.job) or {}
+		if entry.get("launcher_pid") == os.getpid():
+			run = entry["run_id"]
+			_record(opts.job, dict(worker_exit=time.time()), expected_run=run)
+			pending = messages.pending_followups(opts.job, run)
+			if entry.get("followup_from"):
+				pending.extend(messages.pending_followups(opts.job, entry["followup_from"]))
+			messages.finish_followups(pending, f"Foreground run interrupted: {exc}" if str(exc) else "Foreground run interrupted.")
+		raise
+	finally:
+		entry = messages._entry(opts.job) or {}
+		if entry.get("launcher_pid") == os.getpid():
+			_record(opts.job, dict(launcher_pid=None), expected_run=entry["run_id"])
 
 
 def main(argv):
@@ -242,6 +309,6 @@ def main(argv):
 		with (locks / (opts.job + ".lock")).open("a+b") as lock:
 			if not M.lock_try(lock):
 				raise ValueError(f"job {opts.job} is still running")
-			return _run(opts)
+			return _run_chain(opts)
 	except (OSError, ValueError) as exc:
 		parser.error(str(exc))

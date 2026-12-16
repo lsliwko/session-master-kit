@@ -325,7 +325,7 @@ class Hooks(unittest.TestCase):
 		self.assertIsNone(self.call(self.stop, {}))
 
 	def test_prompt_starts_independent_tasks_and_names_shared_files(self):
-		"""Held locks, agents' declared files and other starts each defer their own conflicts."""
+		"""File conflicts are reported and explicit dependency waits are silent."""
 		(self.root / "docs/open-tasks.md").write_text(
 			"## Open\n### T1 | lock clash\n- Task: Files: ./shared.py\n- Status: open\n"
 			"### T2 | ready\n- Task: edit a file\n  Files: next.py\n- Status: open\n"
@@ -341,8 +341,7 @@ class Hooks(unittest.TestCase):
 		self.assertIn("no limit: start T2, T4 now IN PARALLEL", lines[0])
 		self.assertEqual(lines[1:], ["task loop: waiting T1 — file conflict on shared.py held by running-job",
 		                            "task loop: waiting T3 — file conflict on next.py also needed by T2",
-		                            "task loop: waiting T7 — file conflict on third.py held by new-job",
-		                            "task loop: waiting T5 — waits for T2: both edit settings.py"])
+		                            "task loop: waiting T7 — file conflict on third.py held by new-job"])
 		self.master.owner_state = lambda lock: "dead"
 		self.assertIn("start T1, T2, T4", self.call(self.prompt, "hi", {})[0])
 

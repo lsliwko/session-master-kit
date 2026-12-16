@@ -20,7 +20,7 @@ PLUGIN_RESERVED = ("dirs", "files", "enabled", "disabled")	# keys of the "plugin
 BUILTIN_COMMANDS = frozenset((
 	"claim", "status", "who", "am-i", "hook", "post", "inbox", "ack", "proc-add", "agent-add", "agent-run", "agent-message", "agent-done", "tokens", "procs",
 	"proc-wait", "after-demo", "after-demo-watch", "after-demo-list", "after-demo-clear", "demo-open", "q-add", "q-ask", "q-reply", "q-list", "q-asked",
-	"q-answer", "q-done", "q-history", "t-history", "t-trace", "q-reopen", "t-reopen", "ledger-stats", "ledger-import", "t-add", "t-list", "t-status",
+	"q-answer", "q-done", "q-history", "t-history", "t-trace", "q-reopen", "t-reopen", "ledger-stats", "ledger-import", "t-add", "t-amend", "t-list", "t-status",
 	"t-done", "brief", "brief-check", "keep-list", "close-status", "q-note", "code-agents", "status-all", "archive", "start-load",
 	"handover-age", "agent-hook", "stop-hook", "version", "stats", "platform-check", "caffeine", "plugins", "plugin-api", "help", "install", "migrate",
 	"prompt-hook", "post-hook", "session-hook", "event-hook",
@@ -34,7 +34,7 @@ BUILTIN_COMMANDS = frozenset((
 	"t-pause", "t-resume", "context-tune",
 	# 10.10.0
 	"t-prerelease", "t-postrelease", "t-block", "t-release", "t-project", "q-project", "push-record", "push-check", "t-provider-check", "compact-ready", "copy", "copies", "copy-refresh", "merge-copies", "sweep-work", "maintenance",
-	"heavy", "machine", "helper", "rules"))
+	"heavy", "machine", "helper", "rules", "handover-refresh", "ci-timings-import"))
 _PLUGIN_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _PLUGIN_EVENT_CUSTOM = re.compile(r"^plugin\.[A-Za-z][A-Za-z0-9_]*\.[a-z][a-z0-9_]*$")	# 10.1.0: api.emit / api.on custom events
 _EMIT_DEPTH = [0]
@@ -914,6 +914,8 @@ def session_hook():
 	proto, data = P.normalize_hook_payload(raw)
 	source = data.get("source") if isinstance(data.get("source"), str) else ""
 	extra = [resume_master(data)]	# before anything that elects a new master
+	if PROJECTS and not data.get("agent_id") and not os.environ.get("SESSION_MASTER_PROJECT_ID"):
+		extra.append(PROJECTS.handovers(HANDOVER))
 	plugin_hook_event("session_start", data)
 	if source == "compact" and not data.get("agent_id"):
 		try:
@@ -1096,6 +1098,13 @@ def _maybe_auto_reindex(tool, tool_input):
 		return
 	stamp_path = os.path.join(STATE, "auto-reindex.json")
 	key = "doc" if is_doc else "code"
+	scope = []
+	if PROJECTS:
+		target = PROJECTS.of(fp)
+		if not target:
+			return
+		key += ":" + target
+		scope = ["--project", target]
 	now = time.time()
 	due = []
 
@@ -1113,7 +1122,7 @@ def _maybe_auto_reindex(tool, tool_input):
 	if not due:
 		return
 	try:
-		subprocess.Popen([sys.executable, "-I", script, "index"], cwd=PROJECT, **detach_kwargs(),
+		subprocess.Popen([sys.executable, "-I", script, "index", *scope], cwd=PROJECT, **detach_kwargs(),
 		                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 	except Exception:
 		pass
@@ -1137,7 +1146,11 @@ def post_hook():
 			for f in rec["post"]:
 				_plugin_call(rec, "on_post_tool", f, tool, inp, ro)
 
-	_maybe_auto_reindex(tool, ti)
+	if PROJECTS:
+		for path in _edit_paths(data):
+			_maybe_auto_reindex("Edit", {"file_path": path})
+	else:
+		_maybe_auto_reindex(tool, ti)
 
 	# Large-output token nudge (enabled by default; disable via "large_output_guard": {"enabled": false})
 	lg = CONFIG.get("large_output_guard")

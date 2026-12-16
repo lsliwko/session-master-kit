@@ -17,6 +17,7 @@ description: "Start a session on <project>: load the handover notes, tools and w
 
 ## 2. Tools (one line each; the full list lives in the tools doc, search it)
 - <build / test / lookup tools of the project>
+- Before `t-add`: if a request touches a task that is not started, extend it with `master.py t-amend N "..."`; add a task only when that one is running or done.
 - Master: `session-master-kit/master.py` (claim, who, post, inbox, brief, q-add/q-list, t-list, status-all, procs, start-load).
 
 ## 3. Rules (all in AGENTS.md + docs/hard-rules.md)

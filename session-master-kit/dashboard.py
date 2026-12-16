@@ -668,7 +668,7 @@ def _parse_md_fields(block):
 				order.append(k)
 		elif cur_key is not None and (line.startswith("  ") or line.startswith("\t")):
 			# Remove the Markdown indent only. Task descriptions can contain nested lists and code.
-			fields[cur_key] = fields[cur_key] + "\n" + (line[2:] if cur_key == "Task" and line.startswith("  ") else line.strip())
+			fields[cur_key] = fields[cur_key] + "\n" + (line[2:] if cur_key in ("Task", "Extra instructions") and line.startswith("  ") else line.strip())
 	return fields, order
 
 
@@ -1062,7 +1062,7 @@ def _collect_tasks_detail(task_usage=None, dependencies=None):
 			view = progress_by_id.get(tid)
 			if view is None:
 				ls_low = (ledger_status or "").lower()
-				inferred = "in_progress" if ls_low.startswith(("doing", "in_progress", "in progress")) else (
+				inferred = "idle" if tid in active_waits else "in_progress" if ls_low.startswith(("doing", "in_progress", "in progress")) else (
 					"blocked" if ls_low.startswith(("blocked", "waiting", "paused", "hold")) else "idle"
 				)
 				ov_imp = prio_overrides.get(str(tid), "medium")
@@ -1099,6 +1099,7 @@ def _collect_tasks_detail(task_usage=None, dependencies=None):
 			item["ledger_status"] = ledger_status
 			item["waits_for"] = M._submod("ledger").wait_reason(block)	# "waits for Q416, T271: NOTE" while t-block holds the task
 			item["task"] = fields.get("Task", "")
+			item["extra_instructions"] = fields.get("Extra instructions", "")
 			item["project"] = fields.get("Project", "")
 			item["added"] = fields.get("Added", "")
 			item["source"] = fields.get("Source", "")
@@ -1114,6 +1115,7 @@ def _collect_tasks_detail(task_usage=None, dependencies=None):
 					item["blocked_by_provider"] = True	# waits for the provider only, not for the user
 			item.update(ledger.task_block_info(active_waits.get(tid), item.get("blocked_by_provider")))
 			wait = dependencies.get(tid, {})
+			item["after"] = ", ".join(wait.get("on", []))
 			item["waiting_questions"] = wait.get("questions", [])
 			item["answered_questions"] = wait.get("answered", [])
 			category = re.search(r"(?:^|; )category ([^;]+)", item["ledger"])
@@ -1165,7 +1167,7 @@ def _collect_recent_done_tasks(limit=50, task_usage=None):
 			}
 			item = dict(view)
 			item["state"] = "done"
-			item.update(block_kind="", blocking_questions=[], waiting_questions=[], answered_questions=[])
+			item.update(block_kind="", blocking_questions=[], blocked_by=[], after="", waiting_questions=[], answered_questions=[])
 			item["excerpt"] = _task_excerpt(item, done_events.get(str(tid), {}).get("text") or fields.get("Result", ""))
 			if fields.get("Result") and len(fields["Result"]) > len(item.get("note") or ""):
 				item["note"] = fields["Result"]
@@ -1176,6 +1178,7 @@ def _collect_recent_done_tasks(limit=50, task_usage=None):
 			item["title"] = title
 			item["ledger_status"] = ledger_status
 			item["task"] = fields.get("Task", "")
+			item["extra_instructions"] = fields.get("Extra instructions", "")
 			item["project"] = fields.get("Project", "")
 			item["added"] = fields.get("Added", "")
 			item["source"] = fields.get("Source", "")
@@ -1200,6 +1203,8 @@ def _question_detail(block, impact=()):
 		"id": M.q_num(block),
 		# 10.9.0: entries without a Project field belong to the default project (project folder name)
 		"project": fields.get("Project") or os.path.basename(M.PROJECT),
+		"topic": fields.get("Topic", ""),
+		"approval": bool(fields.get("Approval options")),
 		"title": M.q_title(block),
 		"question": fields.get("Question", ""),
 		"asked": fields.get("Asked", ""),
@@ -1216,25 +1221,31 @@ def _question_detail(block, impact=()):
 
 
 def _collect_questions_detail(dependencies=None):
-	"""Collect open questions with full structured fields (including `project`) for clickable dashboard details."""
+	"""Collect question rows with their exchanges and bookmark state, including bookmarked archives."""
 	open_questions = []
 	questions_detail = []
 	other = []
 	try:
 		ledger = M._submod("ledger")
-		opn_q, answered, author, threads = ledger.question_snapshot()
+		opn_q, answered, author, threads = ledger.question_snapshot(include_bookmarked_archives=True)
+		can_bookmark = ledger.ledger_mode()
 		impacts = ledger.question_task_waits(dependencies)
 		for block in sorted(opn_q, key=M.q_num):
 			first = block.splitlines()[0] if block else ""
 			open_questions.append(first.replace("### ", "", 1))
+			thread = threads[M.q_num(block)]
 			questions_detail.append(dict(_question_detail(block, impacts.get(M.q_num(block), ())),
-			                             starter="master", turn="author", revision=threads[M.q_num(block)]["revision"],
+			                             starter="master", turn="author", revision=thread["revision"], can_bookmark=can_bookmark,
+			                             bookmarked=thread["bookmarked"], exchange_count=thread["exchange_count"],
 			                             has_pictures=next(ledger.q_picture_entries(block), None) is not None))
 		for block in reversed(answered + list(author.values())):
 			n = M.q_num(block)
 			thread = threads[n]
 			other.append({"id": n, "project": M.q_field(block, "Project") or os.path.basename(M.PROJECT),
+			              **({"project_id": thread.get("project_id", "home")} if M.PROJECTS else {}),
+			              "topic": M.q_field(block, "Topic"),
 			              "title": M.q_title(block), "starter": thread["starter"], "turn": thread["turn"],
+			              "can_bookmark": can_bookmark, "bookmarked": thread["bookmarked"], "exchange_count": thread["exchange_count"],
 			              "revision": thread["revision"], "asked": thread["messages"][-1]["time"][:10]})
 	except Exception:
 		pass
@@ -1495,6 +1506,7 @@ def _collect_live():
 			st = "DONE (no STATUS line)"	# marked done without a final STATUS line in its status file
 		effort = e.get("launch_effort", e.get("brief_effort"))
 		procs.append({
+			**({"project_id": e.get("project_id", "home")} if M.PROJECTS else {}),
 			"kind": e.get("kind", "proc"),
 			"name": e.get("agent") or str(e.get("pid") or ""),
 			"owner": e.get("owner") or "",
@@ -1517,6 +1529,11 @@ def _collect_live():
 	open_tasks, tasks_detail = _collect_tasks_detail(task_usage=task_usage, dependencies=dependencies)
 	recent_done_tasks = _collect_recent_done_tasks(task_usage=task_usage)
 	open_questions, questions_detail, other_questions = _collect_questions_detail(dependencies)
+	if M.PROJECTS:
+		owners = M._submod("ledger").project_ids(M.ledger_events(False))
+		for kind, items in (("t", tasks_detail + recent_done_tasks), ("q", questions_detail + other_questions)):
+			for item in items:
+				item.setdefault("project_id", owners.get((kind, str(item["id"])), "home"))
 	inbox_posts, inbox_cur = M.read_inbox() if hasattr(M, "read_inbox") else ([], 0)
 	return {
 		"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1524,7 +1541,7 @@ def _collect_live():
 		"kit_version": M.kit_version(),
 		"refresh_seconds": REFRESH_SECONDS,
 		"master": {
-			"name": lock.get("name") or "(none)",
+			"project_id": lock.get("project_id", "home"), "name": lock.get("name") or "(none)",
 			"pid": lock.get("pid"),
 			"fence_token": lock.get("fence_token"),
 			"provider": lock.get("provider") or "",
@@ -1639,6 +1656,7 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 		peak_c = int(r.get("peak_context") or last_c)
 		agent_sources[name] = {"transcript": r.get("file") or "", "status": M.status_abspath(reg.get("status")) or ""}
 		subagent_contexts.append({
+			"project_id": reg.get("project_id", "home"),
 			"name": name, "run_id": M._submod("agent_messages").run_id(reg),
 			"provider": prov,
 			"model": "" if model in ("?", "unknown", prov) or model in P.PROVIDERS else model,
@@ -1676,6 +1694,75 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 	}, limits, agent_sources
 
 
+def _usage_totals(stats_rows, by_provider, pricing):
+	"""Calculate the efficiency panel for the whole instance or a filtered snapshot."""
+	total_in = sum(int(r.get("total_in") or 0) for r in stats_rows)
+	cache_read = sum(int(r.get("cache_read") or 0) for r in stats_rows)
+	total_fresh = sum(int(r.get("fresh") or 0) for r in stats_rows)
+	est_usd = sum(P.estimate_usd(r, pricing) for r in stats_rows)
+	rereads = sum(max(int(c) - 1, 0) for r in stats_rows for c in (r.get("reread") or {}).values())
+	cold_spikes = sum(int(r.get("cold_cache_spikes") or 0) for r in stats_rows)
+	cold_tokens = sum(int(r.get("cold_cache_tokens") or 0) for r in stats_rows)
+
+	native_sessions = sum(r["sessions"] for r in by_provider.values())
+	total_in += sum(r["total_in"] for r in by_provider.values())
+	cache_read += sum(r["cache_read"] for r in by_provider.values())
+	total_fresh += sum(r["fresh"] for r in by_provider.values())
+	est_usd += sum(r["est_usd"] for r in by_provider.values())
+	return {
+		"transcripts": native_sessions + sum(1 for r in stats_rows if r.get("kind") != "archive_rollup"),
+		"total_in": total_in,
+		"cache_read": cache_read,
+		"cache_hit_pct": round(cache_read * 100.0 / total_in, 1) if total_in else 0.0,
+		"fresh": total_fresh,
+		"est_usd": round(est_usd, 2),
+		"rereads": rereads,
+		"cold_cache_spikes": cold_spikes,
+		"cold_cache_tokens": cold_tokens,
+	}
+
+
+def project_snapshot(snapshot, key):
+	"""Filter a copy, leaving the shared master and machine gauges intact."""
+	if not key or key == "all":
+		return snapshot
+	registry = M.PROJECTS
+	if not registry or key not in registry.rows:
+		raise ValueError("unknown project")
+
+	def matches(row):
+		"""Missing identifiers denote the original home."""
+		return row.get("project_id", "home") == key
+
+	view = dict(snapshot, _project_id=key)
+	for field in ("tasks_detail", "recent_done_tasks", "questions_detail", "other_questions", "procs", "tokens_by_agent"):
+		view[field] = [r for r in snapshot.get(field, ()) if matches(r)]
+	view["file_locks"] = {p: v for p, v in snapshot.get("file_locks", {}).items() if matches(v)}
+	if "sqlite" in snapshot:
+		view["sqlite"] = _collect_sqlite_stats(project_id=key)
+	ctx = snapshot.get("context") or {}
+	view["context"] = dict(ctx, subagents=[r for r in ctx.get("subagents", ()) if matches(r)])
+	if "_usage_events" in snapshot:
+		stats = [r for r in snapshot["_stats_rows"] if matches(r)]
+		native = tuple(item for item in snapshot["_usage_events"] if (registry.of(item[1][3]) or "home") == key)
+		for days, seconds, field in ((30, 3600, "token_usage_30d_by_provider"), (1, 900, "token_usage_24h_15min_by_provider")):
+			_, view[field] = _collect_hourly_tokens_24h(stats, window_days=days, bucket_seconds=seconds,
+			                                           usage_events=native, project_id=key)
+		report = _collect_window_breakdowns(stats, project_id=key)
+		store = _metrics._store_usage_totals(native, M.CONFIG.get("pricing"))
+		view["totals"] = _usage_totals(stats, store["all"], M.CONFIG.get("pricing"))
+		view["usage_windows"] = report["windows"]
+		for window, name in (("24h", "daily"), ("7d", "weekly")):
+			_metrics._add_unattributed(report["by_task_group"], name, store[window].values())
+			for row in store[window].values():
+				for field in ("fresh", "total_in", "est_usd", "sessions"):
+					view["usage_windows"][name][field] += row[field]
+		view["tokens_by_task_group"] = [dict(row, project_id=key) for row in report["by_task_group"]]
+		view["tokens_by_agent_over_window"] = report["by_agent_over_window"]
+		view["activity_ranges"] = _activity_ranges(stats)
+	return view
+
+
 def _collect_snapshot(live=None):
 	"""Build the dictionary the dashboard renders: the live part (LIVE, or collected now) plus token statistics and context gauges.
 
@@ -1693,20 +1780,10 @@ def _collect_snapshot(live=None):
 	pricing = M.CONFIG.get("pricing")
 	usage_events = _metrics._store_usage_events(0)
 	store = _metrics._store_usage_totals(usage_events, pricing)
-	total_in = sum(int(r.get("total_in") or 0) for r in stats_rows)
-	cache_read = sum(int(r.get("cache_read") or 0) for r in stats_rows)
-	total_fresh = sum(int(r.get("fresh") or 0) for r in stats_rows)
-	est_usd = sum(P.estimate_usd(r, pricing) for r in stats_rows)
-	rereads = sum(max(int(c) - 1, 0) for r in stats_rows for c in (r.get("reread") or {}).values())
-	cold_spikes = sum(int(r.get("cold_cache_spikes") or 0) for r in stats_rows)
-	cold_tokens = sum(int(r.get("cold_cache_tokens") or 0) for r in stats_rows)
-
 	by_provider = store["all"]
-	native_sessions = sum(r["sessions"] for r in by_provider.values())
-	total_in += sum(r["total_in"] for r in by_provider.values())
-	cache_read += sum(r.pop("cache_read") for r in by_provider.values())
-	total_fresh += sum(r["fresh"] for r in by_provider.values())
-	est_usd += sum(r["est_usd"] for r in by_provider.values())
+	totals = _usage_totals(stats_rows, by_provider, pricing)
+	for row in by_provider.values():
+		row.pop("cache_read")
 	by_activity = {}
 	for r in stats_rows:
 		prov = r.get("provider") or P.DEFAULT_PROVIDER
@@ -1759,21 +1836,12 @@ def _collect_snapshot(live=None):
 	if self_test.get("changed"):
 		improvement_notes_detail = _collect_improvement_notes_detail()	# the self-test opened or closed notes
 	return {
+		**({"_stats_rows": stats_rows, "_usage_events": usage_events} if M.PROJECTS else {}),
 		**{k: v for k, v in live.items() if not k.startswith("_")},
 		"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
 		"general_settings": general_settings,
 		"context": context,
-		"totals": {
-			"transcripts": native_sessions + sum(1 for r in stats_rows if r.get("kind") != "archive_rollup"),
-			"total_in": total_in,
-			"cache_read": cache_read,
-			"cache_hit_pct": round(cache_read * 100.0 / total_in, 1) if total_in else 0.0,
-			"fresh": total_fresh,
-			"est_usd": round(est_usd, 2),
-			"rereads": rereads,
-			"cold_cache_spikes": cold_spikes,
-			"cold_cache_tokens": cold_tokens,
-		},
+		"totals": totals,
 		"by_provider": by_provider,
 		"by_activity": sorted(by_activity.items(), key=lambda kv: -kv[1])[:30],
 		"activity_ranges": _activity_ranges(stats_rows),
@@ -1842,28 +1910,47 @@ def _agent_message_write(job, body):
 	return True, json.loads(proc.stdout.splitlines()[-1])
 
 
-def _question_write(action, n=None, text="", project=None, revision=None):
+def _question_write(action, n=None, text="", project=None, revision=None, topic=None, decision=None, bookmarked=None):
 	"""Send data on stdin to the guarded ledger writer in the same environment as other dashboard actions."""
 	env, _ = _master_env()
+	payload = [action, n, text, project, revision]
+	if topic is not None or decision is not None or bookmarked is not None:
+		payload.append({"topic": topic, "decision": decision, "bookmarked": bookmarked})
 	script = (
 		"import json, sys\n"
 		"sys.path.insert(0, sys.argv[1])\n"
 		"import master\n"
-		"action, n, text, project, revision = json.load(sys.stdin)\n"
+		"action, n, text, project, revision, *extra = json.load(sys.stdin)\n"
+		"options = extra[0] if extra else {}\n"
 		"ledger = master._submod('ledger')\n"
 		"if action == 'answer': ledger.q_answer(n, text, revision=revision)\n"
-		"else: print(json.dumps({'question_id': ledger.chat_write(action, n, text, project, revision)}))\n"
+		"elif action == 'review':\n"
+		"    decision = options['decision']\n"
+		"    ledger.q_review(n, revision=revision, **decision)\n"
+		"    key = ledger.project_ids(ledger.ledger_events(False)).get(('q', str(n)), 'home')\n"
+		"    try: master.post('dashboard', f'Picture review for Q{n}: {decision[\"action\"]}. See master.py q-show {n}.', quiet=True, project_id=key)\n"
+		"    except OSError as ex: print(f'Q{n} saved. Inbox unavailable: {ex}', file=sys.stderr)\n"
+		"elif action == 'bookmark':\n"
+		"    ledger.set_question_bookmark(n, options['bookmarked'])\n"
+		"    print(json.dumps({'question_id': n, 'bookmarked': options['bookmarked']}))\n"
+		"elif action == 'export':\n"
+		"    try: print(json.dumps(master._submod('question_topics').export(n, revision)))\n"
+		"    except OSError as ex: sys.exit('Could not export decisions: ' + str(ex))\n"
+		"else: print(json.dumps({'question_id': ledger.chat_write(action, n, text, project, revision, options.get('topic'))}))\n"
 	)
 	try:
 		proc = subprocess.run([sys.executable, "-I", "-c", script, KIT_DIR], cwd=M.PROJECT, env=env, capture_output=True,
-		                      input=json.dumps([action, n, text, project, revision]), timeout=20, **PC.text_kwargs())
+		                      input=json.dumps(payload), timeout=20, **PC.text_kwargs())
 	except (OSError, subprocess.TimeoutExpired) as ex:
 		return False, f"Could not save question: {ex}"
 	if proc.returncode:
 		return False, (proc.stderr or proc.stdout).strip()
-	if action == "answer":
+	if action in ("answer", "review"):
 		return True, {"question_id": n, "message": proc.stdout.strip()}
-	n = json.loads(proc.stdout.splitlines()[-1])["question_id"]
+	data = json.loads(proc.stdout.splitlines()[-1])
+	if action in ("export", "bookmark"):
+		return True, data
+	n = data["question_id"]
 	return True, {"question_id": n, "message": f"Q{n} saved"}
 
 
@@ -1917,13 +2004,15 @@ def _validated_only_provider(value, override_provider=""):
 	return only
 
 
-def _add_task(title, description="", importance="medium", est="", category="", provider="", model="", project=None, only_provider=""):
+def _add_task(title, description="", importance="medium", est="", category="", provider="", model="", project=None, only_provider="", after=""):
 	"""Add a new task via master.py (t-reg / t-add) and post it to the master inbox for triage & decision."""
 	clean_title = re.sub(r"\s+", " ", str(title or "")).strip()
 	if not clean_title:
 		return False, {"error": "task title cannot be empty"}
 	if len(clean_title) > 200:
 		return False, {"error": "task title exceeds 200 chars"}
+	if not isinstance(after, str) or len(after) > 4000:
+		return False, {"error": "Dependencies must be a list such as T271, version 11.5.0"}
 	L = M._submod("ledger")
 	try:
 		project = L.task_project(L.PROJECT_UNDECIDED if project is None else project)
@@ -1973,7 +2062,6 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 			cmd += ["--category", clean_cat]
 		if clean_only:
 			cmd += ["--only-provider", clean_only]
-		cmd += ["--", clean_desc]	# F6: a description starting with "-" is not a flag
 	else:
 		cmd = [
 			sys.executable, "-I", master_py, "t-add",
@@ -1984,7 +2072,9 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 			cmd += ["--category", clean_cat]
 		if clean_only:
 			cmd += ["--only-provider", clean_only]
-		cmd += ["--", clean_desc]	# F6: a description starting with "-" is not a flag
+	if after.strip():
+		cmd += ["--after", after]
+	cmd += ["--", clean_desc]	# F6: a description starting with "-" is not a flag
 
 	try:
 		proc = subprocess.run(cmd, cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=20)
@@ -2048,7 +2138,7 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 	post_num = None
 	try:
 		p_post = subprocess.run(
-			[sys.executable, "-I", master_py, "post", "--from", "dashboard", inbox_text],
+			[sys.executable, "-I", master_py, "post", "--from", "dashboard", inbox_text, *_post_project("t", tid)],
 			cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=15,
 		)
 		if p_post.returncode == 0:
@@ -2191,6 +2281,14 @@ def _block_task_on_question(tid, qid=None, title=None, text=None):
 	return proc.returncode == 0, (proc.stderr if proc.returncode and proc.stderr else proc.stdout).strip()
 
 
+def _post_project(kind, n):
+	"""Pass the current ledger owner to dashboard-generated inbox notices."""
+	if not M.PROJECTS:
+		return []
+	key = M._submod("ledger").project_ids(M.ledger_events(False)).get((kind, str(n)), "home")
+	return ["--project", key]
+
+
 def _pause_task(tid, resume=False):
 	"""Pause (or resume) open task T<tid> through the guarded master CLI and return (ok, message)."""
 	if not re.fullmatch(r"[Tt]?[1-9][0-9]*", str(tid)):
@@ -2208,7 +2306,7 @@ def _pause_task(tid, resume=False):
 		return False, (result.stderr or result.stdout or "Failed").strip()
 	done = "resumed" if resume else "paused"
 	try:
-		subprocess.run(cmd[:3] + ["post", "--from", "dashboard", f"Task T{n} {done} from dashboard" + ("." if resume else ": stop work on it.")],
+		subprocess.run(cmd[:3] + ["post", "--from", "dashboard", *_post_project("t", n), f"Task T{n} {done} from dashboard" + ("." if resume else ": stop work on it.")],
 		               cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=15)
 	except (OSError, subprocess.TimeoutExpired):
 		pass
@@ -2227,6 +2325,11 @@ def _edit_task(tid, title, description, changes=None):
 		return False, "Enter a title of up to 200 characters and a description of up to 4000 characters"
 	n = task["id"]
 	fields = ["--title", title, "--text", description.strip() or title]
+	if "after" in changes and changes["after"] != task.get("after", ""):
+		after = changes["after"]
+		if not isinstance(after, str) or len(after) > 4000:
+			return False, "Dependencies must be a list such as T271, version 11.5.0"
+		fields += ["--after", after.strip() or "none"]
 	if changes.get("category"):
 		if changes["category"] not in M._submod("ledger").T_CATEGORIES:
 			return False, "Invalid task category"
@@ -2341,7 +2444,7 @@ def _prioritize_task(tid):
 	try:
 		p_post = subprocess.run(
 			[
-				sys.executable, "-I", master_py, "post", "--from", "dashboard",
+				sys.executable, "-I", master_py, "post", "--from", "dashboard", *_post_project("t", n),
 				f"Task T{n} prioritized from dashboard: {cur.upper()} -> {nxt.upper()} ({title}).",
 			],
 			cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=15,
@@ -2427,7 +2530,7 @@ def _start_task(tid):
 	post_num = None
 	try:
 		p_post = subprocess.run(
-			[sys.executable, "-I", master_py, "post", "--from", "dashboard", inbox_text],
+			[sys.executable, "-I", master_py, "post", "--from", "dashboard", inbox_text, *_post_project("t", tid)],
 			cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=15,
 		)
 		if p_post.returncode == 0:
@@ -2493,7 +2596,7 @@ def _close_task(tid, outcome="done", result=""):
 		return False, (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
 	try:
 		subprocess.run(
-			[sys.executable, "-I", master_py, "post", "--from", "dashboard", f"Task T{n} closed from dashboard ({clean_out}): {clean_res[:200]}"],
+			[sys.executable, "-I", master_py, "post", "--from", "dashboard", *_post_project("t", n), f"Task T{n} closed from dashboard ({clean_out}): {clean_res[:200]}"],
 			cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=15,
 		)
 	except Exception:
@@ -2511,7 +2614,7 @@ def _close_question(qid, reason="", revision=None):
 		n = int(str(qid).lstrip("Qq"))
 		env, _lock = _master_env()
 		subprocess.run(
-			[sys.executable, "-I", os.path.join(KIT_DIR, "master.py"), "post", "--from", "dashboard", f"Question Q{n} closed from dashboard: {clean_reason[:200]}"],
+			[sys.executable, "-I", os.path.join(KIT_DIR, "master.py"), "post", "--from", "dashboard", *_post_project("q", n), f"Question Q{n} closed from dashboard: {clean_reason[:200]}"],
 			cwd=M.PROJECT, env=env, capture_output=True, **PC.text_kwargs(), timeout=15,
 		)
 	except Exception:

@@ -91,6 +91,41 @@ def _query(tool, db, kind, op, allowed, q, limit, file=None):
 
 def run(kind, op, options, *, resolve_project=False):
 	"""Check the configured database and its owner before using the project's search tool."""
+	providers = _kit_loader().load("smk_index_providers", os.path.join(KIT, "providers", "__init__.py"))
+	registry = providers.project_registry(KIT)
+	options = dict(options)
+	key = options.pop("project", None)
+	if not registry and key is None:
+		return _run(kind, op, options, resolve_project)
+	key = key if key is not None else registry.current()
+	if not registry or not isinstance(key, str) or (key not in registry.rows and not (key == "all" and op not in ("update", "status"))):
+		return {"error": [400, "bad_request", "unknown project"]}
+	prior = os.environ.get("SESSION_MASTER_PROJECT_ID")
+	results = []
+	try:
+		for target in (registry.rows if key == "all" else [key]):
+			os.environ["SESSION_MASTER_PROJECT_ID"] = target
+			data = _run(kind, op, options, True)
+			if "error" in data:
+				data["error"][2] = "[" + target + "] " + data["error"][2]
+				return data
+			data["project_id"] = target
+			if "text" in data:
+				data["text"] = "[" + target + "]\n" + data["text"]
+			results.append(data)
+	finally:
+		if prior is None:
+			os.environ.pop("SESSION_MASTER_PROJECT_ID", None)
+		else:
+			os.environ["SESSION_MASTER_PROJECT_ID"] = prior
+	if key != "all":
+		return results[0]
+	return {"index": kind, "op": results[0]["op"], "count": sum(r["count"] or 0 for r in results),
+	        "text": "\n".join(r["text"] for r in results), "projects": results}
+
+
+def _run(kind, op, options, resolve_project):
+	"""Execute one request with the selected project and its own read snapshot."""
 	if op == "query":
 		try:
 			op, options = query_options(kind, options["params"], http=True)

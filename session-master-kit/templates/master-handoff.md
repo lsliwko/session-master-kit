@@ -19,6 +19,8 @@ Keep the checklist SHORT (~1.5k chars): it is read at every session start.
 
 ## Work cycle
 At startup, when a blocker clears, after a task finishes or stalls, and before stopping, repeat these steps.
+A new request that touches a task that is not started (open or paused) goes into that task: `master.py t-amend N "extra instructions"`. Add a new task with `t-add` only when the existing one is running or done. `t-add` names similar tasks.
+
 1. Run `master.py improvements queue` if master_notes is installed to link actionable notes to tasks. Check `master.py t-list` for the highest-priority runnable work, including newly linked tasks.
 2. Start ready work in parallel as soon as each agent has its own copy or an isolated file set and resource limits allow it.
    Group compatible work that shares files into one `master.py brief JOB --task N,M`. If work must be sequenced, record the

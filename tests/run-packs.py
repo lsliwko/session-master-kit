@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Select test packs and report their results. Both platform launchers call this file."""
 from collections import Counter
+from datetime import datetime, timezone
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -11,6 +13,21 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON = [sys.executable, "-I", "-X", "utf8"]
+
+
+def record_timings(records):
+	"""Send completed pack results to the checkout's dashboard state in one pass."""
+	kit = ROOT / "session-master-kit"
+	spec = importlib.util.spec_from_file_location("smk_pack_loader", kit / "kit_loader.py")
+	loader = importlib.util.module_from_spec(spec)
+	spec.loader.exec_module(loader)
+	providers = loader.load("session_master_providers", str(kit / "providers" / "__init__.py"))
+	history = loader.load("session_master_run_history", str(kit / "run_history.py"))
+	config = providers.load_config(str(ROOT), str(kit))
+	state = providers.state_dir(str(ROOT), config)
+	registry = providers.project_registry(str(kit), config, state)
+	for name, started, duration, counts in records:
+		history.record_pack(providers.PC, state, name, started, duration, counts, registry.current() if registry else "home")
 
 
 def smoke():
@@ -59,17 +76,25 @@ def main(args):
 		print("usage: tests.sh | tests.bat [--smoke | --integration]", file=sys.stderr)
 		return 2
 	failed = False
+	records = []
 	for name in packs:
 		print("== %s ==" % name, flush=True)
+		started = datetime.now(timezone.utc).isoformat(timespec="seconds")
 		start = time.monotonic()
 		try:
 			counts = smoke() if name == "smoke" else suite(name)
 		except Exception:
 			traceback.print_exc()
 			counts = Counter(FAIL=1)
+		duration = time.monotonic() - start
 		print("%s: %d PASS, %d FAIL, %d SKIP (%.2fs)" %
-		      (name, counts["PASS"], counts["FAIL"], counts["SKIP"], time.monotonic() - start), flush=True)
+		      (name, counts["PASS"], counts["FAIL"], counts["SKIP"], duration), flush=True)
+		records.append((name, started, duration, counts))
 		failed |= bool(counts["FAIL"])
+	try:
+		record_timings(records)
+	except (OSError, ValueError) as ex:
+		print("WARNING: could not save test pack timings: %s" % ex, file=sys.stderr)
 	return int(failed)
 
 

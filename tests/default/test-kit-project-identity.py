@@ -333,16 +333,20 @@ class OtherProcesses(unittest.TestCase):
 
 	def test_busy_rules(self):
 		"""A rule counts this project's processes, with "scope": "machine" those of every project; an unreadable working folder counts."""
-		other = child(B, "demo-window-z")
+		other, own = os.getpid() + 1, os.getpid() + 2
+		rows = [{"pid": other, "cmd": "python demo-window-z"}]
+		folders = {other: [B], own: [A]}
 		rule = {"regex": "demo-window-z"}
-		with mock.patch.object(M, "BUSY_RULES", [rule]):
-			self.assertEqual(M.busy_matches(), [])
-			with mock.patch.object(M.PC, "process_cwds", return_value=[]):
-				self.assertEqual([p for p, _ in M.busy_matches()], [other.pid])
-			own = child(A, "demo-window-z")
-			self.assertEqual([p for p, _ in M.busy_matches()], [own.pid])
-		with mock.patch.object(M, "BUSY_RULES", [dict(rule, scope="machine")]):
-			self.assertEqual({p for p, _ in M.busy_matches()}, {own.pid, other.pid})
+		with mock.patch.object(M, "proc_rows", return_value=rows), \
+		     mock.patch.object(M.PC, "process_cwds", side_effect=lambda pids: folders[pids[0]]):
+			with mock.patch.object(M, "BUSY_RULES", [rule]):
+				self.assertEqual(M.busy_matches(), [])
+				with mock.patch.object(M.PC, "process_cwds", return_value=[]):
+					self.assertEqual([p for p, _ in M.busy_matches()], [other])
+				rows.append({"pid": own, "cmd": "python demo-window-z"})
+				self.assertEqual([p for p, _ in M.busy_matches()], [own])
+			with mock.patch.object(M, "BUSY_RULES", [dict(rule, scope="machine")]):
+				self.assertEqual({p for p, _ in M.busy_matches()}, {own, other})
 
 	def test_own_folders(self):
 		"""Working copies and extra folders belong to the project; a damaged registry does not matter."""

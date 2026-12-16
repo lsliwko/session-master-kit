@@ -69,6 +69,7 @@ class Workflow(unittest.TestCase):
 		spec.loader.exec_module(packs)
 		with patch.object(packs, "smoke", return_value=packs.Counter(PASS=1)) as smoke, \
 		     patch.object(packs, "suite", side_effect=lambda p: packs.Counter(FAIL=int(p == "default"))) as suite, \
+		     patch.object(packs, "record_timings") as timings, \
 		     contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
 			self.assertEqual(packs.main([]), 1)
 			smoke.assert_called_once_with()
@@ -84,6 +85,8 @@ class Workflow(unittest.TestCase):
 			self.assertIn("usage:", err.getvalue())
 			self.assertEqual(smoke.call_count, 3)
 			self.assertEqual(suite.call_count, 2)
+			self.assertEqual([[row[0] for row in call.args[0]] for call in timings.call_args_list],
+			                 [["smoke", "default"], ["smoke"], ["smoke", "default", "integration"]])
 
 	def test_timeouts_set(self):
 		"""Each test job has a timeout, so a hang cannot hold a runner for hours."""

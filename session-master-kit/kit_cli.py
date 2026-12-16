@@ -81,13 +81,15 @@ def split_opts(args, names, flags=()):
 def cmd_tasks_add(args):
 	"""Add a task to the project's task ledger with `master.py t-add`; --project sets the task's project label. Without a label the
 	task is stored as "(master decides)" and a post asks the master session to set the project. Return the exit code."""
-	opts, rest = split_opts(args, ("--dir", "--project", "--title", "--source"))
+	opts, rest = split_opts(args, ("--dir", "--project", "--title", "--source", "--after"))
 	if not opts.get("--title"):
-		sys.exit("usage: tasks-add [--dir PROJECT] [--project LABEL] --title TITLE [--source S] [TEXT ...]")
+		sys.exit("usage: tasks-add [--dir PROJECT] [--project LABEL] --title TITLE [--source S] [--after DEPENDENCIES] [TEXT ...]")
 	master = installed_master(project_dir(opts.get("--dir")))
 	argv = [sys.executable, "-I", master, "t-add", "--title", opts["--title"]]
 	if opts.get("--source"):
 		argv += ["--source", opts["--source"]]
+	if "--after" in opts:
+		argv += ["--after", opts["--after"]]
 	argv.append(" ".join(rest) if rest else opts["--title"])
 	env = dict(os.environ)
 	if opts.get("--project"):

@@ -1,6 +1,7 @@
 """Run-scoped dashboard messages. Only the master can use the parent host's messaging tools."""
 import hashlib
 import json
+import os
 import re
 import sys
 
@@ -28,6 +29,8 @@ def _route(entry):
 	target = host.agent_message_target(entry) if host and "agent_run" not in entry else None
 	if target:
 		return dict(mode="live", tool=target[0], argument=target[1], target=target[2])
+	if "launcher_pid" in entry:
+		return dict(mode="followup", tool="", target="", automatic=True)
 	return dict(mode="followup", tool="", target=entry.get("agent_id") or "")
 
 
@@ -42,7 +45,7 @@ def history(events=None):
 		n = ev["id"]
 		if ev["event"] == "send":
 			rows[n] = dict(id=n, job=ev["job"], run_id=ev["run_id"], time=ev["ts"], text=ev["text"],
-			               state="waiting", reason="", **ev["route"])
+			               project_id=ev.get("project_id", "home"), state="waiting", reason="", **ev["route"])
 		elif n in rows and ev["event"] in ("forwarded", "failed"):
 			rows[n].update(state=ev["event"], reason=ev.get("reason", ""))
 	return rows
@@ -61,8 +64,10 @@ def detail(job, run=None):
 	route = _route(entry) if current else rows[0]
 	lock = M.read_lock() or {}
 	online = bool(lock.get("name") and M.owner_state(lock) == "alive")
-	messages = [{k: m[k] for k in ("id", "time", "text", "state", "reason", "mode")} for m in rows]
-	return dict(run_id=run, running=running, master_online=online, mode=route["mode"], tool=route["tool"], messages=messages)
+	messages = [dict({k: m[k] for k in ("id", "time", "text", "state", "reason", "mode")},
+	                 project_id=m["project_id"], automatic=m.get("automatic", False)) for m in rows]
+	return dict(run_id=run, running=running, master_online=online, mode=route["mode"], tool=route["tool"],
+	            automatic=route.get("automatic", False), messages=messages)
 
 
 def _pending(n):
@@ -77,6 +82,8 @@ def _ready(row, receipt=False):
 	"""Check the intended recipient before presenting data or accepting a forwarding receipt."""
 	entry = _entry(row["job"])
 	same = entry and run_id(entry) == row["run_id"]
+	if row.get("automatic"):
+		sys.exit("The foreground launcher delivers this message automatically when the run exits.")
 	if row["mode"] == "live":
 		if not same or not M.active_agent(entry) or any(row.get(k) != v for k, v in _route(entry).items()):
 			sys.exit("Live recipient changed or stopped. Record a failure if it could not be reached.")
@@ -88,7 +95,7 @@ def _ready(row, receipt=False):
 		sys.exit("Wait for the run to finish before forwarding a follow-up.")
 
 
-def check_write(ev):
+def check_write(ev, automatic=False):
 	"""Called under the ledger and registry locks, before ID assignment or receipt append."""
 	if ev["event"] == "send":
 		entry = _entry(ev["job"])
@@ -97,17 +104,46 @@ def check_write(ev):
 			sys.exit("Agent changed or stopped. Reopen its details before sending.")
 		ev["route"] = route
 		del ev["mode"]
+	elif automatic:
+		row = _pending(ev["id"])
+		entry = _entry(row["job"]) or {}
+		sources = {entry.get("followup_from")}
+		if ev["event"] == "failed":
+			sources.add(run_id(entry))
+		if (ev["event"] not in ("forwarded", "failed") or not row.get("automatic") or
+		    not entry.get("worker_exit") or entry.get("launcher_pid") != os.getpid() or row["run_id"] not in sources):
+			sys.exit("Automatic receipt does not match the foreground launcher and its completed run.")
 	else:
 		if M.owner_state(M.read_lock()) != "alive":
 			sys.exit("A live master is required to record forwarding.")
 		row = _pending(ev["id"])
 		if ev["event"] == "forwarded":
 			_ready(row, receipt=True)
+		elif row.get("automatic"):
+			entry = _entry(row["job"]) or {}
+			if row["run_id"] in (run_id(entry), entry.get("followup_from")) and M.foreground_launcher_alive(entry):
+				sys.exit("The foreground launcher is still handling this message.")
 
 
-def _hint(n, mode, job):
+def pending_followups(job, run):
+	"""Return queued messages for this exact foreground run, in ledger order."""
+	return [r for r in history().values() if r.get("automatic") and r["state"] == "waiting"
+	        and (r["job"], r["run_id"]) == (job, run)]
+
+
+def finish_followups(rows, reason=""):
+	"""Record the launcher outcome without depending on the current master session."""
+	if rows:
+		M._submod("ledger").ledger_append(
+			[dict(kind="agent_message", event="failed" if reason else "forwarded", id=r["id"], reason=reason) for r in rows],
+			automatic_receipt=True)
+
+
+def _hint(n, mode, job, automatic=False):
 	"""Only program-generated IDs occur in commands. The body stays in the ledger."""
 	cmd = f"python3 -I {M.KIT_REL}/master.py agent-message"
+	if automatic:
+		return f"Agent message {n} for {json.dumps(job)}: queued for automatic follow-up when this run exits."
 	step = ("Pass the text as a manual follow-up only after this run ends." if mode == "followup" else
 	        "Use the indicated host tool with the JSON arguments while the child is running.")
 	return (f"Agent message {n} for {json.dumps(job)}: {cmd} forward {n}. {step} "
@@ -132,10 +168,10 @@ def send(job, text, run_id, mode):
 	ledger = M._submod("ledger")
 	if not ledger.ledger_mode():
 		sys.exit("Agent messages need the ledger. Run master.py ledger-import first.")
-	ev = dict(kind="agent_message", event="send", job=job, run_id=run_id, mode=mode, text=_text(text))
+	ev = dict(kind="agent_message", event="send", project_id=M.agent_project(job) or "home", job=job, run_id=run_id, mode=mode, text=_text(text))
 	n = ledger.ledger_append([ev], new_kind="agent_message")
 	try:
-		M.post("dashboard", _hint(n, mode, job), quiet=True)
+		M.post("dashboard", _hint(n, mode, job, ev["route"].get("automatic", False)), quiet=True, project_id=ev["project_id"])
 	except OSError:
 		return dict(message_id=n, warning="Saved. Inbox unavailable. The master can use agent-message list.")
 	return dict(message_id=n)
@@ -148,7 +184,9 @@ def cli(args):
 		if not d or not d["running"]:
 			sys.exit("Unknown or inactive agent.")
 		saved = send(args[1], args[2], d["run_id"], d["mode"])
-		print(f"Agent message {saved['message_id']}: Waiting for master" + ("" if d["master_online"] else " (offline)"))
+		waiting = "Queued for automatic follow-up" if d["automatic"] else (
+			"Waiting for master" + ("" if d["master_online"] else " (offline)"))
+		print(f"Agent message {saved['message_id']}: {waiting}")
 		if saved.get("warning"):
 			print(saved["warning"])
 		return
@@ -157,7 +195,7 @@ def cli(args):
 			if len(args) == 2 and row["job"] == args[1]:
 				print(json.dumps(row))
 			elif len(args) == 1 and row["state"] == "waiting":
-				print(_hint(row["id"], row["mode"], row["job"]))
+				print(_hint(row["id"], row["mode"], row["job"], row.get("automatic", False)))
 		return
 	if args and len(args) == {"forward": 2, "forwarded": 2, "failed": 3}.get(args[0]) and re.fullmatch("[1-9][0-9]{0,14}", args[1]):
 		action, n = args[0], int(args[1])

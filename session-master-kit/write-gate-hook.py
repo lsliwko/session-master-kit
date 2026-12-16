@@ -84,5 +84,14 @@ elif tool == "Bash":
 if blocked:
 	reason = ("Blocked by the install gate: writes into %s go only through %s (it checks backup, verification and provenance). "
 	          "Gate flag: %s" % (", ".join(blocked), INSTALL, FLAG))
+	try:
+		registry = P.project_registry(KIT_DIR, CONFIG, _STATE)
+		if registry:
+			path = inp.get("file_path") or inp.get("notebook_path") or ""
+			cwd = inp.get("cwd") or data.get("cwd") or os.getcwd()
+			data["project_id"] = registry.of(os.path.join(cwd, path)) or "home"
+		_KL.load("session_master_run_history", os.path.join(KIT_DIR, "run_history.py")).record_refusal(P, _STATE, data, "Install gate")
+	except Exception:
+		pass
 	sys.exit(P.emit_pre_tool_result(proto, denied_reason=reason))
 sys.exit(P.emit_pre_tool_result(proto))

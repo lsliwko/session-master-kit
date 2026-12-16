@@ -76,6 +76,62 @@ class Routes(unittest.TestCase):
 		self.assertEqual(self.client.request("GET", "/api/v2/meta", {"If-None-Match": headers["ETag"]})[0], 304)
 		self.assertEqual(self.client.request("POST", "/api/v2/tasks", {"Origin": "http://other.invalid"})[0], 403)
 
+	def test_view_settings_keep_valid_siblings(self):
+		"""One PATCH keeps valid entries, reports original paths and stores only the clean view."""
+		route = "/view-settings"
+		self.call("PATCH", route, {"theme": "light", "layout": {"refresh": 30}})
+		reply = self.call("PATCH", route, {"theme": "invalid-theme", "extra/key~": "rejected-value", "layout": {
+			"order": ["tasks", "old-panel", "tasks", {}, "notes"],
+			"hidden": [],
+			"refresh": 5.5,
+			"obsolete": True,
+			"opts": {
+				"tasks": {"group": "question", "recentLimit": 0, "wide": False,
+				          "project": {"sha256": "invalid-digest"}, "key/~": "rejected-value"},
+				"notes": None,
+				"retired": {"wide": True},
+			},
+		}})
+		saved = {"theme": "light", "layout": {"order": ["tasks", "notes"], "hidden": [],
+				 "opts": {"tasks": {"group": "question", "recentLimit": 0, "wide": False}}}}
+		self.assertCountEqual(reply.pop("dropped"), [
+			"/theme", "/extra~1key~0", "/layout/order/1", "/layout/order/2", "/layout/order/3",
+			"/layout/refresh", "/layout/obsolete", "/layout/opts/tasks/project",
+			"/layout/opts/tasks/key~1~0", "/layout/opts/notes", "/layout/opts/retired",
+		])
+		self.assertEqual(reply, saved)
+		self.assertEqual(self.call("GET", route), saved)
+		self.assertEqual(json.loads(Path(self.client.api._view_path()).read_text()), saved)
+
+	def test_view_settings_reject_empty_and_invalid_only_patches(self):
+		"""Rejected-only writes preserve the file, and a non-object body is a bad request."""
+		route = "/view-settings"
+		layout = {"hidden": ["notes"], "refresh": 0}
+		self.call("PATCH", route, {"theme": "dark", "layout": layout})
+		path = Path(self.client.api._view_path())
+		before = path.read_bytes()
+		for body in ([], False, {}, "text"):
+			with self.subTest(body=body):
+				self.assertEqual(self.call("PATCH", route, body, 400)["code"], "bad_request")
+		error = self.call("PATCH", route, {"layout": {"order": [1], "opts": {"tasks": {"wide": 1}},
+		                                             "refresh": True}}, 400)
+		self.assertCountEqual(error["dropped"], ["/layout/order/0", "/layout/opts/tasks/wide", "/layout/refresh"])
+		self.assertEqual(path.read_bytes(), before)
+		self.assertEqual(self.call("PATCH", route, {"theme": "light", "layout": {"hidden": ["old"]}}),
+		                 {"theme": "light", "layout": layout, "dropped": ["/layout/hidden/0"]})
+		self.assertEqual(self.call("PATCH", route, {"layout": {}}), {"theme": "light", "layout": {}, "dropped": []})
+
+	def test_view_settings_read_and_merge_legacy_data(self):
+		"""Keep valid stored fields when an older layout contains invalid entries."""
+		route = "/view-settings"
+		path = Path(self.client.api._view_path())
+		self.call("PATCH", route, {"layout": {}})
+		path.write_text(json.dumps({"theme": "dark", "layout": {"hidden": ["notes", "notes", "retired"], "refresh": -1}}))
+		layout = {"hidden": ["notes"]}
+		self.assertEqual(self.call("GET", route), {"theme": "dark", "layout": layout})
+		self.assertEqual(self.call("PATCH", route, {"theme": "light", "layout": None}),
+		                 {"theme": "light", "layout": layout, "dropped": ["/layout"]})
+
 	def test_page_and_settings(self):
 		"""Cover redirects, title, static assets and preference validation without a listener."""
 		get = self.client.request
