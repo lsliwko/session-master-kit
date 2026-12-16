@@ -83,8 +83,8 @@ def api_snapshot():
 	return fixture().fresh_snapshot()
 
 
-def stop():
-	"""Stop the fixture server and delete the fixture project (idempotent)."""
+def stop_server():
+	"""Stop the fixture server before changing its configuration."""
 	p = _STATE["proc"]
 	if p is not None and p.poll() is None:
 		p.terminate()
@@ -94,6 +94,11 @@ def stop():
 			p.kill()
 			p.wait(5)
 	_STATE["proc"] = None
+
+
+def stop():
+	"""Stop the fixture server and delete the fixture project (idempotent)."""
+	stop_server()
 	if _STATE["fix"] is not None:
 		try:
 			_STATE["fix"].cleanup()

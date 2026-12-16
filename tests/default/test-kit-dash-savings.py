@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for the dashboard savings panel note: explains zero totals, silent when guard events exist."""
+"""Tests for the dashboard savings panel note when guard advisories are missing."""
 import importlib.util
 import os
 import sys
@@ -14,7 +14,7 @@ _spec.loader.exec_module(R)
 
 
 class SavingsNote(unittest.TestCase):
-	"""The savings panel says why it shows zeros."""
+	"""The savings panel explains missing guard advisories."""
 
 	def test_missing_ledger(self):
 		"""No ledger file: the note names the file and the writer hooks."""
@@ -23,9 +23,10 @@ class SavingsNote(unittest.TestCase):
 		self.assertIn("reread-guard-hook.py", note)
 
 	def test_empty_ledger(self):
-		"""Ledger present without events: the note explains the zero verified total."""
+		"""An empty ledger is explained without reporting verified savings."""
 		note = R._savings_note({"reread": 0, "tip": 0, "context": 0, "ledger_present": True})
 		self.assertIn("no reread, tip or context events", note)
+		self.assertNotIn("Verified savings", note)
 
 	def test_events(self):
 		"""Guard events recorded: no note."""

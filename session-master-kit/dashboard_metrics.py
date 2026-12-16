@@ -70,6 +70,10 @@ def _read_sqlite_metrics(project_id=None):
 		if project_id and row.get("project_id", "home") != project_id:
 			continue
 		db_key = _registry().PC.posix_path(str(row.get("db") or "")).lstrip("./")
+		if getattr(M, "PROJECTS", None) and db_key in ("code.sqlite", "docs.sqlite"):
+			# External index directories record the basename only.
+			key = row.get("project_id", "home")
+			db_key = ("rag/" if key == "home" else "rag/projects/%s/" % key) + db_key
 		if not db_key:
 			continue
 		try:
@@ -324,21 +328,23 @@ def _inspect_sqlite_db(rel, full):
 	}
 
 
-def _guard_savings():
+def _guard_savings(project_id=None):
 	"""Count each advisory once. Context overruns may overlap rereads, so never sum them as savings."""
 	seen = set()
 	totals = dict(reread=0, tip=0, context=0, priced=0, estimated=0, potential_tokens=0,
-	              potential_usd=0.0, tokens_saved=0, usd_saved=0.0)
+	              potential_usd=0.0)
 	ledger = os.path.join(M.STATE, "guard-savings.jsonl")
 	totals["ledger_present"] = os.path.isfile(ledger)
 	for row in M._jsonl(ledger):
+		if project_id and row.get("project_id") != project_id:
+			continue
 		guard, key = row.get("guard"), row.get("event_id")
 		if guard not in ("reread", "tip", "context") or (key and key in seen):
 			continue
 		if key:
 			seen.add(key)
 		totals[guard] += 1
-		for field in ("tokens_saved", "usd_saved", "potential_tokens", "potential_usd"):
+		for field in ("potential_tokens", "potential_usd"):
 			totals[field] += row.get(field) or 0
 		totals["estimated"] += bool(row.get("potential_tokens"))
 		totals["priced"] += row.get("potential_usd") is not None
@@ -365,8 +371,14 @@ def _collect_sqlite_stats(project_id=None):
 	shown_ms = []	# query timings of the listed databases only, so the totals match the rows
 	for rel, full in _discover_sqlite_dbs():
 		if getattr(M, "PROJECTS", None):
-			owner = next((k for k in M.PROJECTS.rows if os.path.dirname(full) == M.PROJECTS.index(k)), "home")
-			if project_id and owner != project_id:
+			# Only project indexes are private. The coordination databases serve every registered folder.
+			owner = None
+			if os.path.basename(full) in ("code.sqlite", "docs.sqlite"):
+				folder = os.path.normcase(os.path.realpath(os.path.dirname(full)))
+				owner = next((k for k in M.PROJECTS.rows if folder == M.PROJECTS.index(k)), None)
+				if owner is None and rel.startswith("rag/projects/"):
+					owner = rel.split("/")[2]
+			if project_id and owner and owner != project_id:
 				continue
 		d = _inspect_sqlite_db(rel, full)
 		if "size_bytes" not in d:	# the file vanished between discovery and inspection
@@ -407,6 +419,7 @@ def _collect_sqlite_stats(project_id=None):
 			d["status"] = "ok"
 		if getattr(M, "PROJECTS", None):
 			d["project_id"] = owner
+			d["shared"] = owner is None
 		dbs.append(d)
 
 	dbs.sort(key=lambda x: (-x["total_bytes"], x["name"]))
@@ -448,11 +461,6 @@ def _stats_fresh(row):
 	return int(M._num(row.get("fresh"))) or int(sum(M._num(row.get(k)) for k in ("input", "cache_creation", "output")))
 
 
-def _job_ids(*texts):
-	"""Return the task numbers (t<N>) in job names and transcript titles."""
-	return set(re.findall(r"\bt(\d+)\b", " ".join(map(str, texts)).lower()))
-
-
 def _run_span(row):
 	"""Return the UTC start and end of a stats row, or two None values."""
 	start = M._utc_epoch(row.get("start"))
@@ -481,14 +489,96 @@ def _transcript_key(path):
 
 def _session_keys(row, stem=""):
 	"""Return the stored session IDs and the transcript stem when available."""
-	return {str(k) for k in (row.get("session"), row.get("session_id"), stem) if k}
+	keys = {str(k) for k in (row.get("session"), row.get("session_id"), stem) if k}
+	return keys | {re.sub(r"^rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-", "", key) for key in keys}
 
 
-def _match_token_runs(stats_rows, ledger_rows):
-	"""Map matched ledger rows to transcripts and matched transcripts to their naming ledger rows."""
+def _run_tasks(row, registration=None):
+	"""Prefer explicit task links, then a job prefix or the first word of an agent description."""
+	registration = registration or {}
+	for item in (row, registration):
+		tasks = M._submod("ledger").task_ids(item.get("tasks") or item.get("task"))
+		if tasks:
+			return tasks
+	name = row.get("agent") or row.get("job") or registration.get("agent") or ""
+	description = str(row.get("kind") or "").partition("agent:")[2]
+	for text in (name, registration.get("what"), row.get("description"), description):
+		prefix = re.match(r"^\s*((?:t\d+-)*t\d+)\b", str(text or ""), re.I)
+		if prefix:
+			return list(dict.fromkeys(map(int, re.findall(r"\d+", prefix[1]))))
+	return []
+
+
+def _run_links(stats_rows, ledger_rows):
+	"""Index job names and host IDs by project. Run histories preserve foreground IDs across restarts."""
+	reg = _registry()
+	by_name, by_id, by_run, links = {}, {}, {}, {}
+	for entry in M.read_procs():
+		if entry.get("kind") != "agent" or not entry.get("agent"):
+			continue
+		key = entry.get("project_id", "home")
+		by_name[key, entry["agent"]] = entry
+		if entry.get("run_id"):
+			by_run[key, entry["run_id"]] = entry
+		for aid in (entry.get("agent_id"), entry.get("session_id"), entry.get("session")):
+			if aid:
+				by_id[key, aid] = entry
+	for filename in ("codex-runs.jsonl", "agent-runs.jsonl"):
+		for run in M._jsonl(os.path.join(M.STATE, filename)):
+			key, job = run.get("project_id", "home"), run.get("job")
+			if job and run.get("session"):
+				by_id[key, run["session"]] = dict(by_name.get((key, job), {}), agent=job,
+				                                  provider=run.get("provider") or "gpt")
+	identified = {(key, entry["agent"]) for (key, _), entry in by_id.items()}
+	for row in ledger_rows:
+		key = row.get("project_id", "home")
+		entry = by_run.get((key, row.get("run_id"))) or by_name.get((key, row.get("agent")))
+		links[id(row)] = dict(row, tasks=_run_tasks(row, entry), _identified=(key, row.get("agent")) in identified)
+	for row in stats_rows:
+		key = row.get("project_id", "home")
+		kind = str(row.get("kind") or "")
+		if row.get("model") in reg.synthetic_models() or not (kind.startswith("agent") or kind == "session"):
+			continue
+		path = _transcript_key(row.get("file") or row.get("transcript_path") or row.get("transcript"))
+		ids = [row.get("agent_id"), reg.transcript_agent_id(path)]
+		if kind == "session":	# a sub-agent's session field names its parent
+			ids.extend(_session_keys(row, path.rsplit("/", 1)[-1]))
+		name = row.get("agent") or row.get("job") or kind.partition("agent:")[2].partition(":")[0]
+		entry = by_run.get((key, row.get("run_id"))) or next((by_id[key, aid] for aid in ids if (key, aid) in by_id), by_name.get((key, name)))
+		if entry and entry.get("provider") and row.get("provider") and reg.canonical_provider(entry["provider"]) != reg.canonical_provider(row["provider"]):
+			entry = None
+		tasks = _run_tasks(row, entry)
+		if entry or tasks or row.get("job") or row.get("agent") or row.get("agent_id"):
+			links[id(row)] = dict(entry or {}, agent=(entry or {}).get("agent") or name, tasks=tasks, project_id=key)
+	return links
+
+
+def _master_sessions(stats_rows):
+	"""Protect the current master and historical parent sessions from model/time matching."""
+	reg = _registry()
+	lock = M.read_lock() or {}
+	parents = {(r.get("project_id", "home"), r.get("session")) for r in stats_rows if str(r.get("kind")).startswith("agent") and r.get("session")}
+	masters = set()
+	for row in stats_rows:
+		if row.get("kind") != "session" or row.get("model") in reg.synthetic_models():
+			continue
+		keys = _session_keys(row, _transcript_key(row.get("file")).rsplit("/", 1)[-1])
+		# Foreground rollouts and native stores can also contain unregistered workers.
+		if (lock.get("session_id") in keys or (row.get("project_id", "home"), row.get("session")) in parents
+		    or (keys and not row.get("_native") and _run_model(row)[0] != "gpt")):
+			masters.add(id(row))
+	return masters
+
+
+def _match_token_runs(stats_rows, ledger_rows, links=None, masters=None):
+	"""Match exact identities before time estimates. Return one job label per transcript and one transcript per ledger row."""
+	if links is None:
+		links = _run_links(stats_rows, ledger_rows)
+	if masters is None:
+		masters = _master_sessions(stats_rows)
 	reg = _registry()
 	synthetic = reg.synthetic_models()
-	candidates, by_model = [], {}
+	candidates, by_model, by_job = [], {}, {}
 	for sr in stats_rows:
 		kind = str(sr.get("kind") or "")
 		start, end = _run_span(sr)
@@ -498,7 +588,10 @@ def _match_token_runs(stats_rows, ledger_rows):
 		stem = path.rsplit("/", 1)[-1]
 		model = _run_model(sr)
 		agents = (stem, sr.get("agent_id"), reg.transcript_agent_id(path))
-		candidate = (sr, start, end, model, _job_ids(kind), path, agents, _session_keys(sr, stem))
+		link = links.get(id(sr), {})
+		candidate = (sr, start, end, model, set(map(str, link.get("tasks", ()))), path, agents, _session_keys(sr, stem))
+		if link.get("agent"):
+			by_job.setdefault((sr.get("project_id", "home"), link["agent"]), []).append(candidate)
 		candidates.append(candidate)
 		by_model.setdefault(model, []).append(candidate)
 
@@ -508,31 +601,51 @@ def _match_token_runs(stats_rows, ledger_rows):
 		seconds = M._num(lr.get("seconds"))
 		begin = None if finish is None else finish - max(0, seconds)
 		model = _run_model(lr)
-		jobs = _job_ids(lr.get("agent"), *("t%s" % t for t in lr.get("tasks") or []))
+		jobs = set(map(str, links[id(lr)]["tasks"]))
 		path = _transcript_key(lr.get("transcript_path") or lr.get("transcript") or lr.get("file"))
 		sessions = _session_keys(lr)
 		agent = str(lr.get("agent_id") or "")
 		legacy_task = lr.get("from_stats") and re.fullmatch(r"t\d+", agent)
-		pool = candidates if path or sessions or agent else by_model.get(model, ())
+		named = by_job.get((lr.get("project_id", "home"), lr.get("agent")))
+		pool = candidates if path or sessions or agent else named or by_model.get(model, ())
 		for sr, start, end, sr_model, sr_jobs, sr_path, sr_agents, sr_sessions in pool:
 			if sr.get("project_id", "home") != lr.get("project_id", "home"):
 				continue
 			is_session = sr.get("kind") == "session"
+			if is_session and lr.get("provider") and sr.get("provider") and model[0] != sr_model[0]:
+				continue
 			if path and sr_path and (path == sr_path or sr_path.endswith("/" + path) or path.endswith("/" + sr_path)):
 				priority = 0
 			elif agent and agent in sr_agents:
 				priority = 0
-			elif not agent and (not path or is_session) and any(reg.is_session_key(key, sid) for key in sr_sessions for sid in sessions):
+			elif is_session and agent and any(reg.is_session_key(key, agent) for key in sr_sessions):
+				priority = 0
+			elif is_session and not agent and any(reg.is_session_key(key, sid) for key in sr_sessions for sid in sessions):
 				priority = 1
 			else:
 				if sessions or ((path or agent) and not legacy_task):
 					continue
+				if named:
+					if links.get(id(sr), {}).get("agent") != lr.get("agent"):
+						continue
+					priority = 1
+				elif id(sr) in masters or sr.get("_native") or (is_session and sr_model[0] != "gpt"):
+					continue
+				elif links[id(lr)]["_identified"] and not legacy_task:
+					continue
+				elif legacy_task and agent[1:] in sr_jobs and model == sr_model and _stats_fresh(sr) == M._num(lr.get("tokens")):
+					priority = 2
+				elif links.get(id(sr), {}).get("agent") and not (jobs & sr_jobs):
+					continue
 				# The summary stores the start rounded down to a minute.
-				if finish is None or finish < start or begin > end + 59:
+				elif finish is None or finish < start or begin > end + 59:
 					continue
-				if jobs and sr_jobs and not jobs & sr_jobs:
+				elif is_session and seconds and start > begin + 59 and end + 59 < finish:
+					# A shorter rollout wholly inside the recorded job is not its foreground session.
 					continue
-				if legacy_task and agent[1:] in sr_jobs:
+				elif jobs and sr_jobs and not jobs & sr_jobs:
+					continue
+				elif legacy_task and agent[1:] in sr_jobs:
 					priority = 2
 				elif all(model) and model == sr_model:
 					priority = 3 if jobs & sr_jobs else 4
@@ -548,74 +661,132 @@ def _match_token_runs(stats_rows, ledger_rows):
 			continue
 		label = stats_label.get(id(sr))
 		if label is None:
-			stats_label[id(sr)] = lr
+			link = links.get(id(sr), {})
+			tasks = (links[id(lr)]["tasks"] if lr.get("tasks") else link.get("tasks")) or links[id(lr)]["tasks"]
+			stats_label[id(sr)] = dict(links[id(lr)], tasks=tasks)
+		elif score[0] == 2 and _stats_fresh(sr) == M._num(lr.get("tokens")):
+			# Older summaries also recorded the same transcript under its task number.
+			ledger_matched[id(lr)] = sr
+			continue
 		elif not (lr.get("agent") and lr.get("agent") == label.get("agent")
 				and (score[0] < 2 or (lr.get("run_id") and lr.get("run_id") == label.get("run_id")))):
 			continue
+		elif links[id(lr)]["tasks"]:
+			label["tasks"] = list(dict.fromkeys(label["tasks"] + links[id(lr)]["tasks"]))
 		ledger_matched[id(lr)] = sr
+	for sr in stats_rows:
+		if id(sr) in links:
+			stats_label.setdefault(id(sr), links[id(sr)])
 	return stats_label, ledger_matched
 
 
-def _task_events_with_run_tokens(events, ledger_rows, ledger_matched, window=None):
-	"""Use transcript totals for linked task events while retaining standalone task entries."""
-	runs = {}
-	for lr in ledger_rows:
-		if id(lr) in ledger_matched and lr.get("agent") and lr.get("tasks"):
-			runs.setdefault(lr["agent"], []).append(lr)
-	claimed, by_stats = set(), {}
-	for i, e in enumerate(events):
-		if e.get("kind") != "t" or e.get("event") != "tokens" or e.get("correction") or e.get("tokens") is None:
-			continue
-		name = str(e.get("agent") or "").partition(" handoff ")[0]
-		task = str(e.get("id"))
-		ts = M._epoch(e.get("ts"))
-		matches = []
-		for lr in runs.get(name, ()):
-			tasks = list(map(str, lr["tasks"]))
-			if task not in tasks or (id(lr), task) in claimed:
-				continue
-			total = int(M._num(lr.get("tokens")))
-			share, remainder = divmod(total, len(tasks))
-			if int(M._num(e["tokens"])) == share + (remainder if task == tasks[0] else 0):
-				matches.append(lr)
-		if matches:
-			lr = min(matches, key=lambda r: abs((M._epoch(r.get("time")) or 0) - (ts or 0)))
-			claimed.add((id(lr), task))
-			by_stats.setdefault(id(ledger_matched[id(lr)]), []).append((i, task, ledger_matched[id(lr)]))
+def _task_events_with_run_tokens(events, ledger_rows, ledger_matched, stats_rows, labels, links, window=None):
+	"""Replace task charges for linked jobs once per transcript, preserving timing and standalone entries."""
 	result = list(events)
-	for entries in by_stats.values():
-		sr = entries[0][2]
-		start, end = _run_span(sr)
-		tasks = dict.fromkeys(task for _, task, _ in entries)
-		share, remainder = divmod(_stats_fresh(sr), len(tasks))
-		amounts = {task: share + (remainder if i == 0 else 0) for i, task in enumerate(tasks)}
-		for i, task, _ in entries:
-			event = result[i] = dict(events[i], tokens=amounts.pop(task, 0))
-			if window is not None:
-				lo, hi = window
-				if start >= hi or end < lo:
-					event["tokens"] = 0
-				else:
-					event["ts"] = datetime.datetime.fromtimestamp(max(start, lo + 1), datetime.timezone.utc).isoformat(timespec="seconds")
+	charges, task_links, unnamed = {}, {}, {}
+	for i, event in enumerate(events):
+		if event.get("kind") != "t" or event.get("event") != "tokens" or event.get("correction"):
+			continue
+		if not event.get("agent"):
+			key = (event.get("project_id", "home"), str(event.get("id")), int(M._num(event.get("tokens"))))
+			unnamed.setdefault(key, []).append(i)
+		else:
+			key = (event.get("project_id", "home"), str(event["agent"]).partition(" handoff ")[0], str(event.get("id")))
+			charges.setdefault(key, []).append(i)
+			if key[2].isdigit():
+				task_links.setdefault(key[:2], {})[int(key[2])] = None
+	runs = [(r, labels[id(r)]) for r in stats_rows if id(r) in labels]
+	runs.extend((None, links[id(r)]) for r in ledger_rows if id(r) not in ledger_matched and r.get("tokens") is not None)
+	for sr, label in runs:
+		name, project = label.get("agent") or "", label.get("project_id", "home")
+		tasks = label.get("tasks") or task_links.get((project, name))
+		if not tasks:
+			continue
+		if sr is None:
+			start = end = M._epoch(label.get("time"))
+			total = int(M._num(label.get("tokens")))
+			usd = None
+		else:
+			start, end = _run_span(sr)
+			total = _stats_fresh(sr)
+			usd = _registry().estimate_usd(sr, M.CONFIG.get("pricing"))
+			if sr.get("_native"):
+				part = sr["_native"][window[2]]
+				total, usd = part["fresh"], part["est_usd"]
+		if start is None:
+			continue
+		share, remainder = divmod(total, len(tasks))
+		for n, task in enumerate(tasks):
+			key = (project, name, str(task))
+			if key not in charges and re.search(r"-\d{8}$", name):
+				key = (project, name[:-9], str(task))
+			amount = share + (0 if n else remainder)
+			indices = charges.pop(key, ())
+			if not indices and amount:
+				# Older task events can lack the job name. Consume only one equal charge during the run.
+				pool = unnamed.get((project, str(task), amount), ())
+				for i in pool:
+					if start - 59 <= (M._epoch(events[i].get("ts")) or 0) <= end + 59:
+						indices = [i]
+						pool.remove(i)
+						break
+			for i in indices:
+				result[i] = dict(events[i], tokens=0)
+			if window and (start >= window[1] or end < window[0]):
+				continue
+			stamp = max(start, window[0] + 1) if window else start
+			event = dict(kind="t", event="tokens", id=task, project_id=project, agent=name,
+			             model=(sr or {}).get("model") or label.get("model_id") or label.get("model"),
+			             agent_kind=label.get("job_kind") or label.get("kind"), tokens=amount,
+			             ts=datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc).isoformat(timespec="seconds"))
+			if usd is not None:
+				event["_run_usd"] = usd / len(tasks)
+			result.append(event)
 	return result
 
 
-def _collect_window_breakdowns(stats_rows, project_id=None):
+def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, events=None):
 	"""Build daily (24h) and weekly (7d) token usage splits by task group (category) and agent."""
 	now = time.time()
 	day_lo, week_lo, hi = now - 86400, now - 7 * 86400, now + 60
 
-	ledger_rows = list(M._jsonl(M.LEDGER))
+	if ledger_rows is None:
+		ledger_rows = list(M._jsonl(M.LEDGER))
 	if project_id:
-		ledger_rows = [r for r in ledger_rows if r.get("project_id", "home") == project_id]
-	stats_label, ledger_matched = _match_token_runs(stats_rows, ledger_rows)
-	evs = M.ledger_events(False) if os.path.exists(M.ledger_path()) else []
+		ledger_rows = [r for r in ledger_rows if r.get("project_id") == project_id]
+	links = _run_links(stats_rows, ledger_rows)
+	masters = _master_sessions(stats_rows)
+	stats_label, ledger_matched = _match_token_runs(stats_rows, ledger_rows, links, masters)
+	evs = events if events is not None else (M.ledger_events(False) if os.path.exists(M.ledger_path()) else [])
 	if project_id:
 		evs = [r for r in evs if r.get("project_id", "home") == project_id]
-	day_events = _task_events_with_run_tokens(evs, ledger_rows, ledger_matched, (day_lo, hi))
-	week_events = _task_events_with_run_tokens(evs, ledger_rows, ledger_matched, (week_lo, hi))
-	sec_day, _, ov_day = M.report_data(day_lo, hi, overlap=True, events=day_events, stats_rows=stats_rows)
-	sec_week, _, ov_week = M.report_data(week_lo, hi, overlap=True, events=week_events, stats_rows=stats_rows)
+	transcripts = [r for r in stats_rows if not r.get("_native")]
+
+	def breakdown(lo, window):
+		"""Credit named jobs first, then master sessions up to the remaining measured usage."""
+		events = _task_events_with_run_tokens(evs, ledger_rows, ledger_matched, stats_rows, stats_label, links, (lo, hi, window))
+		sec, _, totals = M.report_data(lo, hi, overlap=True, events=events, stats_rows=transcripts)
+		master_tokens, master_usd = 0, 0.0
+		for row in stats_rows:
+			if row.get("kind") != "session":
+				continue
+			if row.get("_native"):
+				part = row["_native"][window]
+				for field, key in (("fresh", "fresh"), ("in", "total_in"), ("est_usd", "est_usd"), ("sessions", "sessions")):
+					totals[field] += part[key]
+				tokens, usd = part["fresh"], part["est_usd"]
+			else:
+				start, end = _run_span(row)
+				if start is None or start >= hi or end < lo:
+					continue
+				tokens, usd = _stats_fresh(row), _registry().estimate_usd(row, M.CONFIG.get("pricing"))
+			if id(row) in masters and id(row) not in stats_label:
+				master_tokens += tokens
+				master_usd += usd
+		return sec, totals, master_tokens, master_usd
+
+	sec_day, ov_day, day_master, day_cost = breakdown(day_lo, "24h")
+	sec_week, ov_week, week_master, week_cost = breakdown(week_lo, "7d")
 	for row in ledger_rows:
 		ts = M._epoch(row.get("time"))
 		if id(row) in ledger_matched or ts is None or ts >= hi:
@@ -627,6 +798,12 @@ def _collect_window_breakdowns(stats_rows, project_id=None):
 				totals["fresh"] += tokens
 				totals["agents"] += 1
 				totals["est_usd"] += _registry().estimate_usd({"model": model, "input": tokens}, M.CONFIG.get("pricing"))
+
+	for section, totals, tokens, usd in ((sec_day, ov_day, day_master, day_cost), (sec_week, ov_week, week_master, week_cost)):
+		for field, amount, limit in (("tokens", tokens, totals["fresh"]), ("usd", usd, totals["est_usd"])):
+			values = section["category"][field]
+			if amount:
+				values["master"] = values.get("master", 0) + min(amount, max(0, limit - sum(values.values())))
 
 	# Task counts per group (category) from ledger.jsonl so active/done groups always appear
 	group_counts = {}
@@ -685,6 +862,8 @@ def _collect_window_breakdowns(stats_rows, project_id=None):
 
 	def _run_overlaps(r, lo, hi):
 		"""True when the stats row's run [start, start + duration_s] overlaps the window [lo, hi): its whole totals count in that window."""
+		if r.get("_native"):
+			return bool(r["_native"]["24h" if lo == day_lo else "7d"]["sessions"])
 		span = spans.get(id(r))
 		if span is None:
 			span = spans[id(r)] = _run_span(r)
@@ -740,7 +919,7 @@ def _collect_window_breakdowns(stats_rows, project_id=None):
 				ov_week["sessions"] -= 1
 				ov_week["agents"] += 1
 			if _run_overlaps(r, day_lo, hi):
-				row["daily_tokens"] += fresh
+				row["daily_tokens"] += r["_native"]["24h"]["fresh"] if r.get("_native") else fresh
 				row["daily_runs"] += 1
 				if r.get("kind") == "session":
 					ov_day["sessions"] -= 1
@@ -758,7 +937,7 @@ def _collect_window_breakdowns(stats_rows, project_id=None):
 		row["weekly_tokens"] += fresh
 		row["weekly_runs"] += 1
 		if _run_overlaps(r, day_lo, hi):
-			row["daily_tokens"] += fresh
+			row["daily_tokens"] += r["_native"]["24h"]["fresh"] if r.get("_native") else fresh
 			row["daily_runs"] += 1
 
 	over_window = {k: max(0, sum(r[k] for r in agents_map.values()) - int((ov_day if k == "daily_tokens" else ov_week).get("fresh", 0))) for k in ("daily_tokens", "weekly_tokens")}
@@ -802,7 +981,7 @@ def _collect_window_breakdowns(stats_rows, project_id=None):
 				"agents": int(ov_week.get("agents", 0)),
 			},
 		},
-		"by_task_group": by_task_group[:50],
+		"by_task_group": by_task_group,
 		"by_agent": by_agent,
 		"by_agent_over_window": {"daily": over_window["daily_tokens"], "weekly": over_window["weekly_tokens"]},
 	}
@@ -1062,21 +1241,127 @@ def _store_usage_totals(events, pricing, now=None):
 	return totals
 
 
-def _add_unattributed(groups, window, usage):
-	"""Add native provider USAGE rows to the unattributed entry of GROUPS, so the groups add up to the WINDOW ("daily" or "weekly") total."""
-	usage = list(usage)
-	tokens, usd = sum(r["fresh"] for r in usage), sum(r["est_usd"] for r in usage)
-	if not tokens and not usd:
-		return
-	row = next((g for g in groups if g["group"] == "unattributed"), None)
-	if row is None:
-		row = {"group": "unattributed", "open": 0, "done": 0, "daily_tokens": 0, "weekly_tokens": 0, "daily_usd": 0.0, "weekly_usd": 0.0}
-		groups.append(row)
-	row[window + "_tokens"] += tokens
-	row[window + "_usd"] = round(row[window + "_usd"] + usd, 2)
+def _unique_usage_events(stats_rows, events):
+	"""Keep native messages only for sessions without a transcript in the same provider and project."""
+	known = set()
+	for row in stats_rows:
+		if row.get("kind") == "session" and row.get("model") not in _registry().synthetic_models():
+			for key in _session_keys(row, _transcript_key(row.get("file")).rsplit("/", 1)[-1]):
+				known.add((row.get("project_id", "home"), _registry().canonical_provider(row.get("provider")), key))
+	return tuple((provider, row) for provider, row in events
+	             if (_usage_project(row), provider, row[2]) not in known)
 
 
-def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=None, bucket_seconds=3600, usage_events=None, project_id=None):
+def _project_usage(stats_rows, usage_events):
+	"""Partition inputs before aggregation. Only the combined view uses the unlinked partition."""
+	events = M.ledger_events(False) if os.path.exists(M.ledger_path()) else []
+	tasks = {str(e.get("id")): e.get("project_id") for e in events if e.get("kind") == "t"}
+	registry = M.PROJECTS
+	jobs, ids = {}, {}
+
+	def unique(table, key, owner):
+		"""Remember conflicts instead of picking the last project to use a name."""
+		if key and owner:
+			if table.setdefault(key, owner) != owner:
+				table[key] = None
+
+	def identities(row):
+		"""Child transcripts inherit the parent session field, so only use their own IDs."""
+		path = _transcript_key(row.get("file") or row.get("transcript_path") or row.get("transcript"))
+		keys = {row.get("agent_id"), row.get("run_id"), _registry().transcript_agent_id(path)}
+		if not str(row.get("kind")).startswith("agent:") and row.get("kind") != "agent":
+			keys.update(_session_keys(row, path.rsplit("/", 1)[-1]))
+		return keys - {None, ""}
+
+	def resolve(row):
+		"""Use the recorded owner, a unique host/job link, a task link or the working directory."""
+		if row.get("project_id"):
+			return row["project_id"]
+		known = {ids[k] for k in identities(row) if k in ids}
+		if known:
+			return next(iter(known)) if len(known) == 1 else None
+		name = row.get("agent") or row.get("job") or str(row.get("kind")).partition("agent:")[2].partition(":")[0]
+		owners = {tasks[str(n)] for n in _run_tasks(row) if str(n) in tasks}
+		if owners:
+			return next(iter(owners)) if len(owners) == 1 else None
+		cwd = row.get("cwd")
+		return jobs.get(name) or (registry.of(cwd) if isinstance(cwd, str) and os.path.isabs(cwd) else None)
+
+	ledger = M._jsonl(M.LEDGER)
+	procs = _registry().PC.state_files().read_json(os.path.join(M.STATE, "procs.json"), default=[], kind=list)
+	history = [r for filename in ("agent-runs.jsonl", "codex-runs.jsonl") for r in M._jsonl(os.path.join(M.STATE, filename))]
+	for row in procs + ledger + history:
+		if not isinstance(row, dict) or not (row.get("agent") or row.get("job")):
+			continue
+		owner = resolve(row)
+		unique(jobs, row.get("agent") or row.get("job"), owner)
+		for ident in identities(row):
+			unique(ids, ident, owner)
+
+	parts = {key: {"stats": [], "ledger": [], "native": []} for key in (*registry.rows, None)}
+	for row in ledger:
+		owner = resolve(row)
+		parts.get(owner, parts[None])["ledger"].append(dict(row, project_id=owner))
+	owners = {}
+	for row in stats_rows:
+		owner = resolve(row)
+		if row.get("file"):
+			stem = _transcript_key(row["file"]).rsplit("/", 1)[-1]
+			owners[row.get("provider") or _registry().DEFAULT_PROVIDER, stem] = owner
+		parts.get(owner, parts[None])["stats"].append(dict(row, project_id=owner))
+	copies = _registry().PC.state_files().read_json(os.path.join(M.STATE, "copies.json"), default={}, kind=dict)
+	folders = {}
+	for provider, row in usage_events:
+		cwd = row[3]
+		if cwd not in folders:
+			folders[cwd] = registry.of(cwd)
+			if not folders[cwd]:
+				for job, entry in copies.items():
+					if isinstance(entry, dict) and entry.get("path") and _registry().cwd_belongs(cwd, entry["path"]):
+						folders[cwd] = entry.get("project_id") or jobs.get(job) or (registry.of(entry["source"]) if entry.get("source") else None)
+						break
+		owner = ids.get(row[2], folders[cwd])
+		parts.get(owner, parts[None])["native"].append((provider, row))
+	return parts, events, owners
+
+
+def _project_windows(parts, events, pricing, project_id=None):
+	"""Reconcile transcripts and ledger rows under the same identities in All and individual views."""
+	keys = [project_id] if project_id else parts
+	rows = [row for key in keys for row in parts[key]["stats"]]
+	ledger = [row for key in keys for row in parts[key]["ledger"]]
+	for key in keys:
+		if parts[key]["native"]:
+			rows.extend(_native_runs(parts[key]["native"], pricing, key))
+	return _collect_window_breakdowns(rows, project_id=project_id, ledger_rows=ledger, events=events)
+
+
+def _usage_project(row):
+	"""Resolve a native message's working directory as in the project dashboard."""
+	return M.PROJECTS.of(row[3]) if getattr(M, "PROJECTS", None) else "home"
+
+
+def _native_runs(events, pricing, project_id=""):
+	"""Represent each provider session once for job matching, keeping exact message totals per window."""
+	sessions = {}
+	for provider, row in events:
+		owner = _usage_project(row) if project_id == "" else project_id
+		sessions.setdefault((owner, provider, row[2]), []).append((provider, row))
+	now = time.time()
+	runs = []
+	for (project, provider, sid), items in sessions.items():
+		totals = _store_usage_totals(items, pricing, now)
+		empty = dict(fresh=0, est_usd=0.0, total_in=0, sessions=0)
+		parts = {w: totals[w].get(provider, empty) for w in ("24h", "7d")}
+		start = min(row[1] for _, row in items)
+		end = max(row[1] for _, row in items)
+		runs.append(dict(project_id=project, provider=provider, session=sid, kind="session", model=items[-1][1][4],
+		                 start=time.strftime("%Y-%m-%dT%H:%M", time.gmtime(start)), duration_s=end - start + 59,
+		                 fresh=parts["7d"]["fresh"], _native=parts))
+	return runs
+
+
+def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=None, bucket_seconds=3600, usage_events=None, project_id=None, owners=None):
 	"""Return token buckets of BUCKET_SECONDS (default one hour; 900 = 15 min) for a trailing window, cached per range for dashboard refreshes."""
 	now_ts = time.time() if now is None else float(now)
 	window_days = max(1, int(window_days))
@@ -1090,7 +1375,7 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 	if usage_events is None:
 		usage_events = _store_usage_events(start_hour)
 	inputs_key = (len(stats_rows or ()), repr((stats_rows or [None])[-1]),
-	              repr(sorted(stats_rows or [], key=lambda r: -float(r.get("fresh") or 0))[:1]), hash(usage_events))
+	              repr(sorted(stats_rows or [], key=lambda r: -float(r.get("fresh") or 0))[:1]), hash(usage_events), hash(tuple((owners or {}).items())))
 	cache = _HOURLY_CACHE.get(cache_key)
 	if now is None and cache and cache.get("key") == inputs_key and (now_ts - cache["ts"]) < 15.0:
 		if agent_rows is not None:
@@ -1150,8 +1435,8 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 	contexts, launches, bindings = {}, {}, {}
 	try:
 		if getattr(M, "PROJECTS", None):
-			keys = [project_id] if project_id else M.PROJECTS.rows
-			sessions = [s for k in keys for s in P.discover_sessions(M.PROJECTS.folder(k))]
+			# Sub-agents can write their transcripts under a different project's master.
+			sessions = [dict(s, project_id=k) for k in M.PROJECTS.rows for s in P.discover_sessions(M.PROJECTS.folder(k))]
 		else:
 			sessions = P.discover_sessions(M.PROJECT)
 	except Exception:
@@ -1160,6 +1445,12 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 	for s in sessions:
 		s_prov = s.get("provider") or P.DEFAULT_PROVIDER
 		for path, _kind in s.get("files") or []:
+			if project_id:
+				stem = _transcript_key(path).rsplit("/", 1)[-1]
+				if (owners or {}).get((s_prov, stem), s.get("project_id")) != project_id:
+					continue
+			if os.path.abspath(path) in parsed_paths:
+				continue
 			try:
 				if os.path.getmtime(path) < start_hour - 3600:
 					continue

@@ -58,7 +58,7 @@ class GuardSavings(unittest.TestCase):
         for _ in range(2):
             self.assertIn("REREAD GUARD", self.cli("reread-guard-hook.py", data=event))
         first = self.totals()
-        self.assertEqual((first["reread"], first["potential_tokens"], first["tokens_saved"]), (1, 9, 0))
+        self.assertEqual((first["reread"], first["potential_tokens"]), (1, 9))
         self.assertAlmostEqual(first["potential_usd"], 0.000018)
         self.assertEqual(first, self.totals())
         self.assertNotRegex(self.log.read_text(), "sensitive|private|testmodel")
@@ -66,7 +66,7 @@ class GuardSavings(unittest.TestCase):
         self.cli("reread-guard-hook.py", data=event)
         self.assertIsNone(self.totals()["potential_usd"])
         saved = self.totals()
-        self.assertEqual((saved["reread"], saved["potential_tokens"], saved["tokens_saved"]), (2, 18, 0))
+        self.assertEqual((saved["reread"], saved["potential_tokens"]), (2, 18))
         self.assertIsNone(saved["potential_usd"])
 
     def test_context(self):
@@ -81,7 +81,7 @@ class GuardSavings(unittest.TestCase):
         self.assertNotIn("private", self.log.read_text())
         self.assertEqual(json.loads(self.log.read_text())["over_cap"], 20)
         totals = self.totals()
-        self.assertEqual((totals["context"], totals["tokens_saved"], totals["potential_tokens"]), (1, 0, 0))
+        self.assertEqual((totals["context"], totals["potential_tokens"]), (1, 0))
 
 
 if __name__ == "__main__":

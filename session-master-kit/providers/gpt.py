@@ -710,9 +710,10 @@ class GptProvider(Provider):
 		return self._parse_codex(path, include_timing, include_agents) if fmt == "codex" else []
 
 	def _parse_codex(self, path, include_timing=False, include_agents=False):
-		"""Return the list of normalized events of an OpenAI Codex / GPT session JSONL file (empty when unreadable)."""
+		"""Return normalized Codex events, including compaction boundaries (empty when unreadable)."""
 		events = []
 		calls_by_id = {}
+		compaction_links = set()
 		model = ""
 		effort = ""
 		try:
@@ -730,6 +731,13 @@ class GptProvider(Provider):
 				ts = r.get("timestamp")
 				rtype = r.get("type")
 				payload = r.get("payload") if isinstance(r.get("payload"), dict) else {}
+				compaction = self._compaction_row(r)
+				if compaction is not None:
+					link, _ = compaction
+					if not link or link not in compaction_links:
+						events.append({"kind": "compaction", "ts": ts})
+						if link:
+							compaction_links.add(link)
 				if include_agents and rtype == "event_msg" and payload.get("type") == "sub_agent_activity" and payload.get("kind") == "started":
 					events.append({"kind": "agent_started", "ts": ts, "agent_id": payload.get("agent_thread_id"),
 					               "agent_path": payload.get("agent_path"), "model": payload.get("model"),

@@ -2,7 +2,9 @@
 
 Chrome is driven over the DevTools protocol by a Node script with no npm packages. The view check blocks CDN requests.
 Checks skip without Node or Chrome. Panel rendering also needs the CDN libraries."""
+import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -214,6 +216,7 @@ async function checkPanels() {
     })()`);
     check(`${L}: panels ${w > 576 ? 'have a fixed height and ' : ''}stack without gaps`, tiles === '', tiles);
     const originalTheme = await js(`document.documentElement.dataset.bsTheme`);
+    if (w === 390) await js(`document.querySelector('.menu-toggle').click()`);
     for (const theme of ['light', 'dark']) {
       const wideRaw = await js(`(() => {
         document.documentElement.dataset.bsTheme = '${theme}';
@@ -230,6 +233,12 @@ async function checkPanels() {
       const wide = JSON.parse(wideRaw);
       check(`${L} ${theme}: no horizontal page overflow`, wide.theme === theme && wide.doc <= wide.win && wide.sticking === '',
         `theme ${wide.theme} document ${wide.doc} window ${wide.win} ${wide.sticking}`);
+      const clipped = await js(`(${selectorLayout})()`);
+      check(`${L} ${theme}: project selector layout has no clipping or overlap`, clipped === '', clipped);
+    }
+    if (w === 1280) {
+      await checkProjects();
+      await checkHomeName();
     }
     await js(`document.documentElement.dataset.bsTheme = ${JSON.stringify(originalTheme)}`);
     check(`${L}: no script or console error`, errors.length === 0, errors.slice(0, 3).join(' ; '));
@@ -245,7 +254,182 @@ async function checkPanels() {
   check('refresh shows the changed task without a reload', before === false && seen && same === true, `before ${before}, after ${seen}, same page ${same}, reply ${answer.value}`);
   check('changed page: no script or console error', errors.length === 0, errors.slice(0, 3).join(' ; '));
 }
+
+function selectorLayout() {
+  const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+  const issues = [];
+  for (const region of document.querySelectorAll('#top, .card-header')) {
+    const controls = Array.from(region.querySelectorAll('select, button, .card-title, .navbar-brand, .form-check')).filter(visible);
+    if (!controls.some(e => e.matches('.project-select'))) continue;
+    const name = region.closest('[data-panel]')?.dataset.panel || 'top bar';
+    const box = region.getBoundingClientRect();
+    controls.forEach((e, i) => {
+      const r = e.getBoundingClientRect();
+      if (r.left < Math.max(0, box.left) - 1 || r.right > Math.min(innerWidth, box.right) + 1 ||
+          r.top < box.top - 1 || r.bottom > box.bottom + 1 || r.width < 1) issues.push(name + ': clipped ' + e.outerHTML.slice(0, 90));
+      for (const other of controls.slice(i + 1)) {
+        const q = other.getBoundingClientRect();
+        if (Math.min(r.right, q.right) - Math.max(r.left, q.left) > 1 &&
+            Math.min(r.bottom, q.bottom) - Math.max(r.top, q.top) > 1) issues.push(name + ': overlapping controls');
+      }
+    });
+  }
+  return issues.join(', ');
+}
+
+async function checkProjects() {
+  const fixtures = {
+    context: ['t9-running-job', 'other-running-job'],
+    efficiency: ['3.0k · $0.03', '5.0k · $0.05'],
+    'usage-recent': null, 'usage-history': null,
+    'task-groups': ['code', 'board'],
+    agents: ['t5-eps-job', 't2-beta-job'],
+    activities: ['reading docs', 'searching fixture'],
+    tasks: ['Alpha open task', 'Beta doing task'],
+    questions: ['Ship it', 'Other project question'],
+    models: ['claude-sonnet-5-5', 'claude-opus-5-5'],
+    processes: ['t9-running-job', 'other-running-job'],
+    locks: ['home.txt', 'other.txt'],
+    sqlite: ['[Fixture Home] rag/code.sqlite', '[other] rag/projects/other/code.sqlite'],
+    refusals: ['home-refusal', 'other-refusal'],
+    'test-timings': ['home-pack', 'other-pack'],
+  };
+  const ids = Object.keys(fixtures);
+  await js(`window.projectProbe = {
+    panel: id => document.querySelector('[data-panel="' + id + '"]'),
+    get top() { return document.querySelector('#top .project-select'); },
+    select(id) { return id ? this.panel(id).querySelector('.project-select') : this.top; },
+    change(id, value) { const e = this.select(id); e.value = value; e.dispatchEvent(new Event('change', {bubbles: true})); },
+    text(id) { return this.panel(id).querySelector('.panel-body').innerText.trim(); },
+    chart(id) {
+      const option = selector => echarts.getInstanceByDom(this.panel(id).querySelector(selector))?.getOption();
+      const bars = option('.chart')?.series?.map(s => s.data);
+      const heat = option('.chart-heat')?.series?.[0].data.map(c => c.value.slice(0, 4));
+      return bars && heat ? JSON.stringify([bars, heat]) : '';
+    },
+    ids: ${JSON.stringify(ids)}
+  }`);
+  const probe = expr => js(`(p => ${expr})(projectProbe)`);
+  const wait = expr => waitFor(`(p => ${expr})(projectProbe)`, 3500);
+  const actual = await probe(`[...document.querySelectorAll('[data-panel] .project-select')].filter(e => e.offsetWidth).map(e => e.closest('[data-panel]').dataset.panel).sort()`);
+  check('project selectors cover all 15 panels', JSON.stringify(actual) === JSON.stringify([...ids].sort()), (actual || []).join(', '));
+  const initial = await probe(`Object.fromEntries(p.ids.map(id => [id, p.text(id)]))`);
+  const chartRanges = { 'usage-recent': '24h', 'usage-history': '7d' };
+  const scopedCharts = {};
+  for (const project of ['', 'home', 'other']) {
+    scopedCharts[project] = await js(`(async () => Object.fromEntries(await Promise.all(
+      Object.entries(${JSON.stringify(chartRanges)}).map(async ([id, range]) => {
+        const {data} = await (await fetch('/api/v2/usage/tokens?range=' + range + '&provider=all${project ? '&project=' + project : ''}')).json();
+        const bars = ['input', 'cache_creation', 'output'].map(key => data.series.map(b => b[key]));
+        return [id, JSON.stringify([bars, data.heatmap.cells.map(c => [c[0], c[1], c[2], c[4]])])];
+      }))))()`);
+  }
+  const allCharts = scopedCharts[''];
+  check('project selector charts show fixture data', await wait(`Object.entries(${JSON.stringify(allCharts)}).every(([id, chart]) => p.chart(id) === chart)`));
+  check('panel Guard savings shows only potential savings', /Potential savings/i.test(initial.efficiency) && !/Verified saved|Verified savings/i.test(initial.efficiency));
+  for (const id of ids) {
+    const key = JSON.stringify(id);
+    const read = `p.text(${key})`;
+    const chart = `p.chart(${key})`;
+    const [home, other] = fixtures[id] || [];
+    const scoped = {};
+    for (const [project, include, exclude] of [['other', other, home], ['home', home, other]]) {
+      await probe(`p.change(${key}, '${project}')`);
+      const ready = fixtures[id] ? `${read}.includes(${JSON.stringify(include)}) && !${read}.includes(${JSON.stringify(exclude)})`
+        : `${chart} === ${JSON.stringify(scopedCharts[project][id])} && ${read} !== ${JSON.stringify(initial[id])}`;
+      scoped[project] = await wait(`p.select(${key}).value === '${project}' && p.top.value === '__mixed__' &&
+        p.ids.filter(id => id !== ${key}).every(id => p.select(id).value === '') && !!(${ready})`);
+      scoped[project + 'Text'] = await probe(read);
+    }
+    await probe(`p.change(${key}, '')`);
+    const all = fixtures[id] ? (id === 'efficiency' ? `${read}.includes('8.0k · $0.08')` :
+      `${read}.includes(${JSON.stringify(home)}) && ${read}.includes(${JSON.stringify(other)})`)
+      : `${read} === ${JSON.stringify(initial[id])} && ${chart} === ${JSON.stringify(allCharts[id])}`;
+    const reset = await wait(`p.top.value === '' && p.select(${key}).value === '' && ${all}`);
+    const differs = fixtures[id] ? scoped.homeText !== scoped.otherText : scopedCharts.home[id] !== scopedCharts.other[id];
+    check('project selector changes and resets ' + id, scoped.other && scoped.home && reset && differs,
+      `other ${scoped.other}, home ${scoped.home}, all ${reset}` +
+        (scoped.other && scoped.home ? '' : ` | other: ${scoped.otherText.slice(0, 220)} | home: ${scoped.homeText.slice(0, 220)}`));
+  }
+  for (const project of ['other', 'home', '']) {
+    await probe(`p.change(null, '${project}')`);
+    const expected = project ? Object.fromEntries(Object.entries(fixtures).filter(([, m]) => m)
+      .map(([id, m]) => [id, project === 'home' ? m : [...m].reverse()])) : { ...fixtures, efficiency: ['8.0k · $0.08'] };
+    const expression = `((markers, charts) => p.ids.filter(id => p.select(id).value !== '${project}' ||
+      p.panel(id).classList.contains('panel-waiting') ||
+      (markers[id] ? markers[id].some((marker, i) => p.text(id).includes(marker) !== (!'${project}' || i === 0)) :
+        !charts[id] || p.chart(id) !== charts[id])))(${JSON.stringify(expected)}, ${JSON.stringify(scopedCharts[project])})`;
+    const ok = await wait(`p.top.value === '${project}' && ${expression}.length === 0`);
+    check('project selectors global ' + (project || 'All'), ok, (await probe(expression)).join(', '));
+  }
+}
+
+async function checkHomeName() {
+  const homepage = await js(`({
+    title: document.title,
+    options: [...document.querySelectorAll('.project-select option[value="home"]')].map(e => e.textContent),
+    task: [...document.querySelectorAll('[data-panel="tasks"] .list-group-item')].find(e => e.innerText.includes('Alpha open task')).innerText,
+    question: [...document.querySelectorAll('[data-panel="questions"] .list-group-item')].find(e => e.innerText.includes('Ship it')).innerText,
+  })`);
+  check('home name in dashboard title, selectors and existing rows',
+    homepage.title.includes('Fixture Home') && homepage.options.length === 16 && homepage.options.every(x => x.includes('Fixture Home')) &&
+    homepage.task.includes('Fixture Home') && homepage.question.includes('Fixture Home'), JSON.stringify(homepage).slice(0, 350));
+  for (const [panel, button] of [['tasks', '+ Add task'], ['questions', '+ Add question']]) {
+    await js(`[...document.querySelectorAll('[data-panel="${panel}"] button')].find(e => e.textContent.trim() === '${button}').click()`);
+    const selected = await waitFor(`[...document.querySelectorAll('.modal.show select')].some(e => e.selectedOptions[0]?.textContent === 'Fixture Home')`, 2500);
+    check('home name defaults in ' + button + ' dialog', selected);
+    await js(`document.querySelector('.modal.show .btn-close').click()`);
+    await waitFor(`!document.querySelector('.modal.show')`, 2500);
+  }
+  const labels = await js(`(async () => {
+    const task = await api('POST', '/tasks', {title: 'Default dashboard task'});
+    const question = await api('POST', '/questions', {text: 'Default dashboard question'});
+    const t = await api('GET', '/tasks/' + task.task_id);
+    const q = await api('GET', '/questions/' + question.question_id);
+    return [t.project, q.project];
+  })()`);
+  check('home name is stored by dashboard task and question creation', JSON.stringify(labels) === '["Fixture Home","Fixture Home"]', JSON.stringify(labels));
+}
 """
+
+
+def _project_files(f):
+	"""Give both registered projects distinguishable fixture data in every scoped panel."""
+	ledger = f.ENV["MASTER_LEDGER_FILE"]
+	with open(ledger, encoding="utf-8") as stream:
+		events = [json.loads(line) for line in stream if line.strip()]
+	for event in events:
+		event["project_id"] = "other" if event.get("kind") in ("t", "q") and str(event.get("id")) == "2" else "home"
+	procs_path = os.path.join(f.STATE, "procs.json")
+	with open(procs_path, encoding="utf-8") as stream:
+		procs = json.load(stream)
+	running = next(row for row in procs if row.get("agent") == "t9-running-job")
+	procs.append(dict(running, agent="other-running-job", tasks=[2], project_id="other"))
+	stats = f.stats_rows()
+	for row in stats:
+		row["project_id"] = "other" if row["session"] == "agent-aaa" else "home"
+	stats[1]["activities"] = {"searching fixture": {"calls": 1, "result_tokens": 10, "cost_weight": 400, "seconds": 1}}
+	projects = ("home", "other")
+	return {
+		os.path.join(f.KIT, "session-master-config.json"): json.dumps(dict(f.CONFIG, project_name="Fixture Home", projects={"other": {"folder": "../other"}})),
+		ledger: f.jsonl_text(events),
+		procs_path: json.dumps(procs),
+		os.path.join(f.STATE, "session-stats.jsonl"): f.jsonl_text(stats),
+		os.path.join(f.STATE, "dashboard-view-settings.json"): None,
+		os.path.join(f.STATE, "token-ledger.jsonl"): f.jsonl_text([
+			dict(project_id=p, provider="claude", agent=job, model=model, result="good", tokens=n)
+			for p, job, model, n in [("home", "t5-eps-job", "claude-sonnet-5-5", 5000), ("other", "t2-beta-job", "claude-opus-5-5", 1000)]]),
+		os.path.join(f.STATE, "guard-savings.jsonl"): f.jsonl_text([
+			dict(project_id=p, guard="tip", event_id=p, potential_tokens=n, potential_usd=n / 100000)
+			for p, n in zip(projects, (3000, 5000))]),
+		os.path.join(f.STATE, "file-locks.json"): json.dumps({
+			p + ".txt": dict(owner=p, pid=os.getpid(), project_id=p) for p in projects}),
+		os.path.join(f.STATE, "command-refusals.json"): json.dumps([
+			dict(project_id=p, agent=p + "-refusal", tool="Read", gate="fixture") for p in projects]),
+		os.path.join(f.STATE, "test-pack-timings.json"): json.dumps([
+			dict(project_id=p, name=p + "-pack", source="local_pack", time=f.utc(-60), duration_s=1, result="passed")
+			for p in projects]),
+	}
 
 
 def _run_browser(view_only=False):
@@ -253,11 +437,32 @@ def _run_browser(view_only=False):
 	result = _RESULT.setdefault(view_only, {})
 	if "lines" in result:
 		return result["lines"], result.get("err")
-	import shutil
 	node = shutil.which("node")
 	if not node:
 		result.update(lines=None, err="node not installed")
 		return None, result["err"]
+	if view_only:
+		rows, err = _browser(node, True)
+	else:
+		f = D.fixture()
+		index = os.path.join(f.STATE, "rag", "projects", "other", "code.sqlite")
+		os.makedirs(os.path.dirname(index), exist_ok=True)
+		shutil.copyfile(os.path.join(f.STATE, "rag", "code.sqlite"), index)
+		D.stop_server()
+		try:
+			with f.changed_files(_project_files(f)):
+				try:
+					rows, err = _browser(node, False)
+				finally:
+					D.stop_server()
+		finally:
+			os.unlink(index)
+	result.update(lines=rows, err=err)
+	return rows, err
+
+
+def _browser(node, view_only):
+	"""Drive Chrome against the current fixture server."""
 	base = D.server()
 	import itlib
 	path = os.path.join(itlib.TMP, "dash_browser.mjs")
@@ -274,7 +479,6 @@ def _run_browser(view_only=False):
 			if line.startswith(("NOCHROME", "NOCDN")):
 				p.wait(10)
 				reason = "Chrome not installed" if line.startswith("NOCHROME") else "CDN libraries did not load: " + line[6:140]
-				result.update(lines=None, err=reason)
 				return None, reason
 			if line == "CHANGE":
 				D.fixture().cli("t-add", "--title", MARKER, "refresh text", check=True)
@@ -282,15 +486,15 @@ def _run_browser(view_only=False):
 				p.stdin.flush()
 			elif line.startswith(("PASS ", "FAIL ")):
 				rows.append(line)
-		p.wait(10)
+		code = p.wait(10)
 	finally:
 		timer.cancel()
 		itlib.kill(p)
-	if not rows:
+	if code or not rows:
 		err = "no output: " + p.stderr.read().decode("utf-8", "replace")[-300:]
-		result.update(lines=[], err=err)
 		return [], err
-	result.update(lines=rows, err=None)
+	if getattr(itlib, "VERBOSE", False):
+		print("  Browser fixture: " + base + "\n" + "\n".join("  " + row for row in rows))
 	return rows, None
 
 
@@ -303,6 +507,8 @@ def _group(pattern, view_only=False):
 			return "SKIP", err
 		if err:
 			return "FAIL", err
+		if any(ln.startswith(("FAIL browser run", "FAIL view browser run")) for ln in rows):
+			return "FAIL", next(ln for ln in rows if ln.startswith(("FAIL browser run", "FAIL view browser run")))
 		mine = [ln for ln in rows if pattern in ln.split(" | ")[0]]
 		assert mine, "no browser results for " + pattern
 		bad = [ln for ln in mine if ln.startswith("FAIL")]
@@ -316,6 +522,8 @@ CHECKS = [
 	("dashboard_browser_panels", _group("panel")),
 	("dashboard_browser_errors", _group("error")),
 	("dashboard_browser_overflow", _group("overflow")),
+	("dashboard_browser_projects", _group("project selector")),
+	("dashboard_browser_home_name", _group("home name")),
 	("dashboard_browser_refresh", _group("refresh")),
 	("dashboard_browser_view", _group("view", view_only=True)),
 ]

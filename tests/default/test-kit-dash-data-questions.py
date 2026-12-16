@@ -204,6 +204,34 @@ def test_zzz_late_attachment_survives_answer():
 	assert F.api("/questions/%d" % qid)["pictures"] == [earlier, {"index": later["index"], "name": "later.png", "available": False}]
 
 
+def test_zzz_q_picture():
+	"""Append validated paths to the same open question without an inbox post or a new approval choice."""
+	project = Path(F.PROJ)
+	for name, body in (("choice.png", _PNG), ("detail one.png", _PNG), ("detail two.gif", _GIF)):
+		(project / name).write_bytes(body)
+	qid = _question("More detail", "Approve this layout?", "--approval", "--picture", "choice.png")
+	ledger = Path(F.ENV["MASTER_LEDGER_FILE"])
+	inbox = Path(F.STATE) / "master-inbox.jsonl"
+	before = ledger.read_bytes()
+	inbox_before = inbox.read_bytes() if inbox.exists() else None
+	rc, out = F.cli("q-picture", qid, "detail one.png", "missing.png")
+	assert rc and "missing.png" in out and before == ledger.read_bytes(), out
+	rc, out = F.cli("q-picture", 3, "detail one.png")
+	assert rc and "Q3 is not open" in out and before == ledger.read_bytes(), out
+
+	F.cli("q-picture", "Q%d" % qid, "detail one.png", "detail two.gif", "detail one.png", check=True)
+	_, out = F.cli("q-show", qid, check=True)
+	assert "Pictures: A choice.png, detail one.png, detail two.gif" in out, out
+	event = json.loads(ledger.read_bytes()[len(before):])
+	assert (event["kind"], event["id"], event["event"]) == ("q", qid, "picture"), event
+	assert (inbox.read_bytes() if inbox.exists() else None) == inbox_before
+	detail = F.api("/questions/%d" % qid)
+	assert (detail["id"], detail["open"], detail["revision"]) == (qid, True, 1), detail
+	assert [(p["name"], p.get("option")) for p in detail["pictures"]] == [
+		("choice.png", "A"), ("detail one.png", None), ("detail two.gif", None),
+	], detail
+
+
 def test_zzz_legacy_markdown_and_import_keep_pictures():
 	"""An attachment and a multiline text reference survive legacy mode and ledger import."""
 	project = Path(F.PROJ)

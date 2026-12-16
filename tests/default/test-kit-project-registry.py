@@ -6,8 +6,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -167,6 +169,109 @@ class Projects(unittest.TestCase):
 			with mock.patch.object(m, "PROJECT", folder):
 				result = m._submod("question_topics").export(n)
 				self.assertIn("Project extra", (Path(folder) / result["path"]).read_text())
+
+	def test_project_question_links(self):
+		"""A linked question uses its registered folder for attachments and edited message links."""
+		m, d = self.m, self.d
+		api = d._load("dashboard_api_v2")
+		api.bind(vars(d))
+		ledger = m._submod("ledger")
+		with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {
+			"MASTER_LEDGER_FILE": str(Path(folder) / "ledger.jsonl"), "MASTER_TASKS_FILE": str(Path(folder) / "tasks.md"),
+			"MASTER_QUESTIONS_FILE": str(Path(folder) / "questions.md")}), \
+		     mock.patch.object(m, "session_pid", return_value=os.getpid()), contextlib.redirect_stdout(io.StringIO()):
+			m.write_lock({"pid": os.getpid(), "name": "fixture", "lstart": m.proc_start_time(os.getpid())})
+			for name in ("choice.gif", "detail.gif"):
+				path = self.code / name
+				path.write_bytes(b"GIF89a\x01\0\x01\0")
+				self.addCleanup(path.unlink)
+			t = m.t_add("Review", "Review", project="extra")
+			n = m.q_add("Choose", title="Review", prov={"task": t}, pictures=["choice.gif"])
+			ledger.q_edit(n, text="Read [summary](summary.md).")
+			before = api.get_question({}, {}, str(n))
+			ledger.q_add_pictures(n, ["detail.gif"])
+			detail = api.get_question({}, {}, str(n))
+			self.assertEqual(before["revision"], detail["revision"])
+			self.assertEqual([p["name"] for p in detail["pictures"]], ["choice.gif", "detail.gif"])
+			self.assertEqual(detail["messages"][0]["parts"][1]["reference"], "summary.md")
+			snap = d._collect_live()
+			with mock.patch.object(api, "_live_snapshot", return_value=snap):
+				self.assertFalse(api.get_questions({}, {"project": ["home"]})["open"])
+				row, = api.get_questions({}, {"project": ["extra"]})["open"]
+				task, = api.get_tasks({}, {"project": ["extra"]})["open"]
+			self.assertEqual((row["id"], row["has_pictures"], row["attachment_count"]), (n, True, 2))
+			self.assertEqual(task["linked_questions"], [{"id": n, "state": "open"}])
+
+	def test_project_reports(self):
+		"""Filter before computing groups, model outcomes and both charts, including child transcripts."""
+		d, m = self.d, self.m
+		api = d._load("dashboard_api_v2")
+		api.bind(vars(d))
+		now = time.time() - 300
+		start = time.strftime("%Y-%m-%dT%H:%M", time.gmtime(now))
+		events = [dict(kind="t", event="add", id=7, ts=start, category="code", project_id="extra")]
+		ledger = [dict(agent="t7-build", tokens=33, result="good"), dict(agent="other", project_id="home", tokens=11, result="bad"),
+		          dict(agent="unknown", tokens=99, result="bad")]
+		path = str(self.home / "summary.jsonl")
+		stats = [dict(kind="agent:T7 build", file=path, fresh=33, start=start,
+		              activity_hours={str(int(now)): {"model": {"reading docs": 7, "reading code": 9}}}),
+		         dict(kind="session", project_id="home", fresh=11, start=start,
+		              activity_hours={str(int(now)): {"model": {"task tracking": 4, "git": 2}}}),
+		         dict(kind="session", fresh=99, start=start)]
+		native = tuple(("local", (sid, now, sid, str(cwd), "model", amount, 0, 0, 0, 0.0))
+		               for sid, cwd, amount in (("a", self.code, 3), ("b", self.state, 51)))
+		snap = dict(_stats_rows=stats, _usage_events=native, token_usage_30d_by_provider={"absent": []},
+		            token_usage_24h_15min_by_provider={"absent": []})
+		with mock.patch.object(m, "ledger_path", return_value=__file__), mock.patch.object(m, "ledger_events", return_value=events), \
+		     mock.patch.object(m, "_jsonl", side_effect=lambda p: ledger if p == m.LEDGER else []), \
+		     mock.patch.object(d.P, "discover_sessions", side_effect=lambda p: [{"files": [(path, "agent")]}] if p == str(self.home) else []), \
+		     mock.patch.object(d.P, "detect_transcript_format", return_value="stub"), mock.patch.object(d.P, "has_usage_lines", return_value=True), \
+		     mock.patch.object(d._metrics, "_claude_usage_rows", return_value=[(now, 33, 0, 0, 0)]) as parsed, \
+		     mock.patch.object(d._metrics, "_save_usage_rows"), mock.patch.object(d._metrics, "_load_usage_rows"):
+			Path(path).touch()
+			self.addCleanup(Path(path).unlink)
+			for key, expected, quality in (("extra", 36, 1), ("home", 11, 0)):
+				view = d.project_snapshot(snap, key, {"usage", "task-groups", "models", "activities"})
+				activities = api._panel_activities(view, [])["data"]["all"]["24h"]
+				self.assertEqual({a["name"]: a["weight"] for a in activities},
+				                 {"reading docs": 7, "reading code": 9} if key == "extra" else {"task tracking": 4, "git": 2})
+				for window in ("24h", "7d"):
+					self.assertEqual(api._usage(view, [window, "all"])["totals"]["fresh"], expected)
+					self.assertEqual(api._usage(view, [window, "absent"])["totals"]["fresh"], 0)
+				self.assertEqual([(r["runs"], r["quality"]) for r in view["model_feedback"]], [(1, quality)])
+				groups = {r["group"]: r["daily_tokens"] for r in view["tokens_by_task_group"]}
+				self.assertEqual(sum(groups.values()), expected)
+				self.assertEqual(groups.get("code"), 33 if key == "extra" else None)
+			self.assertEqual(parsed.call_count, 2)
+			self.assertIs(d.project_snapshot(snap, "all"), snap)
+			parts, tasks, _ = d._metrics._project_usage(stats, native)
+			total = d._metrics._project_windows(parts, tasks, m.CONFIG.get("pricing"))
+			self.assertEqual(sum(r["daily_tokens"] for r in total["by_task_group"]), 36 + 11 + 99 + 51)
+			self.assertIsNone(parts[None]["stats"][0]["project_id"])
+
+	def test_project_databases(self):
+		"""Private indexes retain their own query timings and each project sees the shared database."""
+		d, m = self.d, self.m
+		with tempfile.TemporaryDirectory() as folder, mock.patch.object(m.PROJECTS, "rag", str(Path(folder).resolve() / "rag")):
+			folder = Path(folder).resolve()
+			files = [("shared.db", str(Path(folder) / "shared.db"))]
+			for key in m.PROJECTS.rows:
+				for name in ("code.sqlite", "docs.sqlite"):
+					path = Path(m.PROJECTS.index(key)) / name
+					path.parent.mkdir(parents=True, exist_ok=True)
+					files.append((path.relative_to(folder).as_posix(), str(path)))
+			for _, path in files:
+				with contextlib.closing(sqlite3.connect(path)) as db:
+					db.execute("create table sample(id integer)")
+			metrics = [dict(db="code.sqlite", ms=ms, project_id=key) for key, ms in (("extra", 5), ("home", 3))]
+			with mock.patch.object(d._metrics, "_discover_sqlite_dbs", return_value=files), mock.patch.object(m, "_jsonl", return_value=metrics):
+				snap = {"sqlite": d._collect_sqlite_stats()}
+				self.assertEqual(snap["sqlite"]["db_count"], 5)
+				for key, ms in (("extra", 5), ("home", 3)):
+					rows = d.project_snapshot(snap, key, {"sqlite"})["sqlite"]["dbs"]
+					self.assertCountEqual([r["project_id"] for r in rows], [key, key, None])
+					self.assertEqual([r["name"] for r in rows if r["shared"]], ["shared.db"])
+					self.assertEqual([r["avg_query_ms"] for r in rows if r["query_count"]], [ms])
 
 	def test_usage(self):
 		"""Dashboard totals, groups and chart input must exclude other project rows."""

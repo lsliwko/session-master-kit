@@ -640,6 +640,94 @@ def regex_flags():
 	return re.IGNORECASE if is_windows() else 0
 
 
+def local_desktop_path(reference):
+	"""Accept native paths and local file URIs, excluding network and device syntax."""
+	from pathlib import PureWindowsPath
+	from urllib.parse import unquote, urlsplit
+
+	if not reference or any(ord(c) < 32 for c in reference):
+		raise ValueError("invalid local path")
+	if reference.lower().startswith("file:"):
+		uri = urlsplit(reference)
+		if (not reference.lower().startswith("file://") or uri.netloc.lower() not in ("", "localhost")
+		        or not uri.path.startswith("/") or uri.query or uri.fragment):
+			raise ValueError("invalid local file URI")
+		reference = unquote(uri.path)
+		if is_windows() and re.match(r"^/[A-Za-z]:/", reference):
+			reference = reference[1:]
+	if any(ord(c) < 32 for c in reference) or reference.startswith(("//", "\\\\")):
+		raise ValueError("invalid local path")
+	if is_windows():
+		path = PureWindowsPath(reference)
+		if (path.anchor and not re.fullmatch(r"[A-Za-z]:\\", path.anchor)
+		        or any(":" in part or part.endswith((".", " ")) and part != ".."
+		               or PureWindowsPath(part).is_reserved() for part in path.parts[bool(path.anchor):])):
+			raise ValueError("invalid Windows path")
+	elif re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", reference):
+		raise ValueError("expected a local path")
+	return reference
+
+
+_DESKTOP_PACKAGES = frozenset((
+	".action", ".app", ".appex", ".bundle", ".framework", ".kext", ".mpkg", ".pkg", ".plugin",
+	".prefpane", ".service", ".workflow",
+))
+_DESKTOP_LAUNCHABLE = frozenset((
+	".ahk", ".alias", ".applescript", ".application", ".appimage", ".awk", ".bas", ".bash", ".bat",
+	".bin", ".cjs", ".cmd", ".com", ".command", ".cpl", ".csh", ".desktop", ".dll", ".exe",
+	".fish", ".groovy", ".hta", ".ins", ".isp", ".jar", ".js", ".jse", ".ksh", ".lnk", ".lua",
+	".mjs", ".msc", ".msi", ".msix", ".msp", ".php", ".pif", ".pl", ".ps1", ".ps1xml", ".ps2",
+	".psc1", ".psd1", ".psm1", ".py", ".pyc", ".pyw", ".pyz", ".pyzw", ".rb", ".reg", ".run",
+	".scf", ".scpt", ".scptd", ".scr", ".sct", ".settingcontent-ms", ".sh", ".shb", ".shs",
+	".sys", ".tcl", ".tcsh", ".url", ".vb", ".vbe", ".vbs", ".webloc", ".website", ".ws",
+	".wsc", ".wsf", ".wsh", ".zsh",
+))
+_EXECUTABLE_HEADERS = (
+	b"#!", b"MZ", b"\x7fELF", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf",
+	b"\xbf\xba\xfe\xca", b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf",
+	b"\xcf\xfa\xed\xfe",
+)
+
+
+def desktop_reveal_folder(path, original, mode):
+	"""Return a safe containing folder for a script, executable, launcher or application package."""
+	for component in reversed((path, *path.parents)):
+		if component.suffix.lower() in _DESKTOP_PACKAGES:
+			return component.parent
+	suffixes = {path.suffix.lower(), original.suffix.lower()}
+	if suffixes & _DESKTOP_PACKAGES:
+		return path.parent
+	if stat.S_ISDIR(mode):
+		return None
+	launchable = _DESKTOP_LAUNCHABLE
+	if is_windows():
+		launchable = launchable.union(filter(None, os.environ.get("PATHEXT", "").lower().split(";")))
+	if mode & 0o111 or suffixes & launchable:
+		return path.parent
+	try:
+		with picture_path(str(path)) as stream:
+			header = stream.read(16)
+			if (header.startswith(_EXECUTABLE_HEADERS)
+			        or header[:4] in (b"book", b"alis") and b"\0" in header[4:]):
+				return path.parent
+	except OSError:
+		return path.parent
+	return None
+
+
+def open_desktop_path(path, *, directory):
+	"""Send an already checked, absolute path to the native file manager or default viewer."""
+	path = str(path)
+	if is_windows():
+		os.startfile(path, "explore" if directory else "open")
+		return
+	if PLATFORM == "darwin":
+		command = ["/usr/bin/open", "-a", "Finder", path] if directory else ["/usr/bin/open", path]
+	else:
+		command = ["xdg-open", path]
+	subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 # ---- spawn / kill ----
 
 def detach_kwargs():

@@ -16,6 +16,16 @@ def inside(path, root):
 		return False
 
 
+def configured_project_name(config):
+	"""Return the home name when it can also serve as a task or question label."""
+	value = config.get("project_name")
+	if isinstance(value, str):
+		name = value.strip()
+		if 0 < len(name) <= 120 and len(name.splitlines()) == 1 and "\0" not in value:
+			return name
+	return None
+
+
 class Registry:
 	"""Validated local configuration. Keys never come from folder names or task text."""
 
@@ -26,7 +36,7 @@ class Registry:
 		self.config = config
 		self.state = state
 		self.rag = canonical(rag or os.path.join(state, "rag"))
-		self.rows = {"home": {"folder": canonical(home), "name": os.path.basename(home)}}
+		self.rows = {"home": {"folder": canonical(home), "name": configured_project_name(config) or os.path.basename(home)}}
 		for key, entry in config["projects"].items():
 			if not re.fullmatch("[a-z][a-z0-9_-]{0,47}", key) or key in ("home", "all"):
 				raise ValueError("invalid or reserved project key: " + key)

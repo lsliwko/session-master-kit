@@ -476,6 +476,22 @@ OWNER_FILE = "project.json"	# in a state folder: {"path": project folder that ow
 MACHINE_FOLDER = "machine"	# in state_root(): the files that the masters of all projects share (machine_runs.py)
 
 
+def _project_registry_module(kit_dir=None):
+	"""Load the project registry and its display-name rules."""
+	kit = kit_dir or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+	return _KL.load("smk_project_registry", os.path.join(kit, "project_registry.py"), shared=True)
+
+
+def configured_project_name(config):
+	"""Return the optional name of the coordination home."""
+	return _project_registry_module().configured_project_name(config) if "project_name" in config else None
+
+
+def home_project_name(project, config):
+	"""Display name of the coordination home."""
+	return configured_project_name(config) or os.path.basename(project)
+
+
 def project_registry(kit_dir, config=None, state=None):
 	"""Load the optional registry from the coordination home only."""
 	home = project_dir(kit_dir)
@@ -483,8 +499,7 @@ def project_registry(kit_dir, config=None, state=None):
 		config = load_config(home, kit_dir)
 	if not config.get("projects"):
 		return None
-	module = _KL.load("smk_project_registry", os.path.join(kit_dir, "project_registry.py"), shared=True)
-	return module.Registry(home, state or state_dir(home, config), config, env_rag_dir())
+	return _project_registry_module(kit_dir).Registry(home, state or state_dir(home, config), config, env_rag_dir())
 
 
 def project_id(project):

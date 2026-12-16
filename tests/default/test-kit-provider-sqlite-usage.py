@@ -274,18 +274,15 @@ class QuotaTests(unittest.TestCase):
 		self.assertEqual(PQ.rank_providers_by_quota(["opencode", "copilot"], {"opencode": q, "copilot": {"status": "ok", "remaining_pct": 70}}),
 		                 ["copilot", "opencode"])
 
-	def test_native_usage_joins_the_unattributed_group(self):
-		"""Task group rows add up to the window total; unused windows add no row and known groups stay unchanged."""
-		game = {"group": "game", "open": 1, "done": 0, "daily_tokens": 5, "weekly_tokens": 7, "daily_usd": 0.0, "weekly_usd": 0.0}
-		groups = [dict(game)]
-		DM._add_unattributed(groups, "daily", [])
-		self.assertEqual(groups, [game])
-		usage = [{"fresh": 900, "est_usd": 0.01}, {"fresh": 100, "est_usd": 0.02}]
-		DM._add_unattributed(groups, "weekly", usage)
-		DM._add_unattributed(groups, "daily", usage[:1])
-		self.assertEqual(groups[0], game)
-		self.assertEqual(groups[1:], [{"group": "unattributed", "open": 0, "done": 0, "daily_tokens": 900, "weekly_tokens": 1000,
-		                              "daily_usd": 0.01, "weekly_usd": 0.03}])
+	def test_native_usage_excludes_only_same_provider_session(self):
+		"""A transcript covers the same native session but leaves other providers and projects intact."""
+		stats = [dict(provider="copilot", kind="session", session="same")]
+		events = tuple((p, ("m", self.now, s, self.state, "model", 5, 0, 3, 7, 0.01))
+		               for p, s in (("copilot", "same"), ("opencode", "same"), ("copilot", "other")))
+		with patch.object(DM, "M", SimpleNamespace(PROJECTS=None), create=True), patch.object(DM, "P", P):
+			self.assertEqual(DM._unique_usage_events(stats, events), events[1:])
+			stats[0]["project_id"] = "another"
+			self.assertEqual(DM._unique_usage_events(stats, events), events)
 
 
 if __name__ == "__main__":

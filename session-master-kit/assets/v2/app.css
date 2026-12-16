@@ -12,7 +12,9 @@
 .panel-body { flex: 1 1 0; min-height: 0; overflow: auto; }
 .panel-chart .panel-body { display: flex; flex-direction: column; }
 .gear { font-size: 1.1rem; line-height: 1; }
-.card-header { cursor: grab; }
+.card-header { cursor: grab; flex-wrap: wrap; row-gap: .5rem; }
+.card-actions { min-width: 0; max-width: 100%; flex-wrap: wrap; }
+.project-select { width: auto; min-width: 0; max-width: min(16rem, 100%); text-overflow: ellipsis; }
 .sortable-ghost { opacity: .4; }
 .cursor-pointer { cursor: pointer; }
 .badge[title]:not(a) { cursor: help; }

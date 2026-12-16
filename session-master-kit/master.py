@@ -39,6 +39,8 @@ python3 -I session-master-kit/master.py after-demo [--pid N] [--from NAME] "COMM
                                                # (9.3.0: the watcher runs DETACHED, own log; a COMMAND starting with "-" is refused)
 python3 -I session-master-kit/master.py after-demo-list | after-demo-clear | demo-open [--any]
 python3 -I session-master-kit/master.py q-add --title T [--topic LABEL] [--approval] [--picture PATH ...] [--board B] [--where "x,y"] [--asked D] [--default a|TEXT] [--supersedes N] "QUESTION"   # docs/open-questions.md; 9.9.0: label EVERY text option "(a) ... (b) ..."; --supersedes N closes Q N as superseded
+python3 -I session-master-kit/master.py q-picture N PATH [PATH ...]  # attach pictures to an open question without sending a notification
+python3 -I session-master-kit/master.py q-edit N [--title T] [--default D] [--project NAME] [--text "QUESTION"]  # edit supplied fields of an open question
 python3 -I session-master-kit/master.py q-list [--all|--master] [--full] | q-asked N | q-answer N "ANSWER" [--date D] | q-done N [REASON]
 python3 -I session-master-kit/master.py q-ask [--project NAME] [--topic LABEL] "QUESTION"  # start a question from the author
 python3 -I session-master-kit/master.py q-review N approve A|B|C [--note TEXT] | q-review N redo --note TEXT
@@ -312,6 +314,8 @@ def _usage_missing(cmd, a):
 		return ('t-amend N "EXTRA INSTRUCTIONS"', "a task number and the text") if len(a) < 2 or item_number(a[0]) is None else None
 	if cmd in ("t-show", "q-show"):
 		return (cmd + " N", "N (a number, e.g. 12 or %s12)" % cmd[0].upper()) if len(a) != 1 or item_number(a[0]) is None else None
+	if cmd == "q-picture" and (len(a) < 2 or not re.fullmatch(r"[Qq]?[0-9]+", a[0])):
+		return ("q-picture N PATH [PATH ...]", "a question number and at least one picture path")
 	if cmd in ("brief", "brief-check"):
 		return (cmd + " JOB" + (" [--provider P] [--model M] [--effort LEVEL] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2] [--task N[,N]] [--register-only | --write FILE] [--kind K[,K]] [--continue]" if cmd == "brief" else ""), "JOB") \
 			if not a or a[0].startswith("-") else None

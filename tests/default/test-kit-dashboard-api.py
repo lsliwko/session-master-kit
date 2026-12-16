@@ -76,6 +76,31 @@ class Routes(unittest.TestCase):
 		self.assertEqual(self.client.request("GET", "/api/v2/meta", {"If-None-Match": headers["ETag"]})[0], 304)
 		self.assertEqual(self.client.request("POST", "/api/v2/tasks", {"Origin": "http://other.invalid"})[0], 403)
 
+	def test_project_view_settings(self):
+		"""All project controls can persist distinct digests and can reset to All together."""
+		route = "/view-settings"
+		panels = self.client.api._PROJECT_PANELS
+		self.assertEqual(len(panels), 15)
+		opts = {p: {"project": {"sha256": "%064x" % n}} for n, p in enumerate(sorted(panels))}
+		self.call("PATCH", route, {"layout": {"opts": opts}})
+		self.assertEqual(self.call("GET", route)["layout"]["opts"], opts)
+		opts = {p: {"project": ""} for p in panels}
+		reply = self.call("PATCH", route, {"layout": {"opts": dict(opts, notes={"project": ""}, providers={"project": ""})}})
+		self.assertCountEqual(reply["dropped"], ["/layout/opts/notes/project", "/layout/opts/providers/project"])
+		self.assertEqual(self.call("GET", route)["layout"]["opts"], opts)
+
+	def test_project_controls(self):
+		"""Keep the global selector, dynamic chart template and validator in agreement."""
+		assets = Path(__file__).resolve().parents[2] / "session-master-kit" / "assets" / "v2"
+		js = (assets / "app.js").read_text(encoding="utf-8")
+		html = (assets / "index.html").read_text(encoding="utf-8")
+		ids = js.split("const PROJECT_PANELS = [", 1)[1].split("];", 1)[0].replace("'", "").split(", ")
+		self.assertCountEqual(ids, self.client.api._PROJECT_PANELS)
+		self.assertIn("setGlobalProject($event.target.value)", html)
+		self.assertIn("syncProjectSelect($el, p.id)", html)
+		for panel in set(ids) - {"usage-recent", "usage-history"}:
+			self.assertIn("syncProjectSelect($el, '%s')" % panel, html)
+
 	def test_view_settings_keep_valid_siblings(self):
 		"""One PATCH keeps valid entries, reports original paths and stores only the clean view."""
 		route = "/view-settings"

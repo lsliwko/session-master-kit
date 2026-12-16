@@ -787,7 +787,7 @@ class GeminiProvider(Provider):
 		return events
 
 	def _parse_gemini_cli(self, path):
-		"""Return the list of normalized events of a Gemini CLI session-*.json file (empty when unreadable)."""
+		"""Return Gemini CLI events in request-then-result order (empty when unreadable)."""
 		events = []
 		try:
 			with open(path, encoding="utf-8", errors="replace") as f:
@@ -801,6 +801,7 @@ class GeminiProvider(Provider):
 			if m.get("type") in ("gemini", "assistant"):
 				t = m.get("tokens") or {}
 				calls = []
+				results = []
 				for tc in m.get("toolCalls") or []:
 					if not isinstance(tc, dict):
 						continue
@@ -808,7 +809,7 @@ class GeminiProvider(Provider):
 					args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
 					calls.append((canon, args))
 					res = tc.get("result") or ""
-					events.append({
+					results.append({
 						"kind": "tool_result",
 						"ts": ts,
 						"t_use": ts,
@@ -828,6 +829,7 @@ class GeminiProvider(Provider):
 					"output": int(t.get("output") or 0) + int(t.get("thoughts") or 0),
 					"tool_uses": calls,
 				})
+				events.extend(results)
 		return events
 
 

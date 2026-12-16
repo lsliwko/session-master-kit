@@ -96,6 +96,10 @@ def cmd_tasks_add(args):
 		env["MASTER_TASK_PROJECT"] = opts["--project"]
 	if env.get("MASTER_TASK_PROJECT"):
 		return subprocess.call(argv, env=env)
+	kit = os.path.dirname(master)
+	providers = _KL.load("session_master_providers", os.path.join(KIT_DIR, "providers", "__init__.py"), shared=True)
+	if providers.configured_project_name(providers.load_config(os.path.dirname(kit), kit)):
+		return subprocess.call(argv, env=env)
 	env["MASTER_TASK_PROJECT"] = "(master decides)"	# ledger.PROJECT_UNDECIDED
 	code = subprocess.call(argv, env=env)
 	if code == 0:

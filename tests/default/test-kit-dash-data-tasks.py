@@ -56,13 +56,13 @@ def test_titles_and_text():
 
 
 def test_tokens_per_task():
-	"""Token chips: T2 1000 (opus), T7 2000 (haiku), T5 5000 (sonnet, done); tasks without events have 0 and source none."""
+	"""Task chips combine transcript totals with standalone charges and retain recorded seconds."""
 	s = F.snapshot()
 	t = _open(s)
 	done = {d["id"]: d for d in s["recent_done_tasks"]}
-	assert (t[2]["tokens_total"], t[2]["tokens_source"], t[2]["tokens_models"]) == (1000, "ledger", {"claude-opus-5-5": 1000})
-	assert (t[7]["tokens_total"], t[7]["tokens_models"]) == (2000, {"claude-haiku-5-5": 2000})
-	assert (done[5]["tokens_total"], done[5]["tokens_models"]) == (5000, {"claude-sonnet-5-5": 5000})
+	assert (t[2]["tokens_total"], t[2]["tokens_source"], t[2]["tokens_models"]) == (20000, "ledger", {"claude-opus-5-5": 20000})
+	assert (t[7]["tokens_total"], t[7]["tokens_models"]) == (5000, {"claude-haiku-5-5": 2000, "claude-sonnet-5-5": 3000})
+	assert (done[5]["tokens_total"], done[5]["tokens_models"]) == (10000, {"claude-sonnet-5-5": 10000})
 	for i in (1, 3, 4):
 		assert (t[i]["tokens_total"], t[i]["tokens_source"], t[i]["tokens_est_usd"]) == (0, "none", 0.0), t[i]["tokens_source"]
 	assert done[6]["tokens_total"] == 0

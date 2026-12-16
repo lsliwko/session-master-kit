@@ -33,19 +33,16 @@ def test_usage_windows_exact():
 def test_group_rows_exact():
 	"""Task groups: code (T5), ui (T7), board (T2) carry their recorded tokens; uncategorized has the open/done counts of the rest."""
 	g = _groups(F.snapshot())
-	assert (g["code"]["open"], g["code"]["done"], g["code"]["daily_tokens"], g["code"]["weekly_tokens"]) == (0, 1, 5000, 5000), g["code"]
-	assert (g["ui"]["open"], g["ui"]["done"], g["ui"]["daily_tokens"]) == (1, 0, 2000), g["ui"]
-	assert (g["board"]["open"], g["board"]["done"], g["board"]["daily_tokens"]) == (1, 0, 1000), g["board"]
+	assert (g["code"]["open"], g["code"]["done"], g["code"]["daily_tokens"], g["code"]["weekly_tokens"]) == (0, 1, 10000, 10000), g["code"]
+	assert (g["ui"]["open"], g["ui"]["done"], g["ui"]["daily_tokens"]) == (1, 0, 5000), g["ui"]
+	assert (g["board"]["open"], g["board"]["done"], g["board"]["daily_tokens"]) == (1, 0, 20000), g["board"]
 	assert (g["uncategorized"]["open"], g["uncategorized"]["done"], g["uncategorized"]["daily_tokens"]) == (3, 1, 0), g["uncategorized"]
 
 
 def test_group_usd_includes_spend_and_priced_tokens():
-	"""T145 #1 (fixed): the USD of a group is its recorded spend plus the priced tokens (code: 1.25 + T5's tokens); a group with only
-	tokens has a price too."""
-	s = F.snapshot()
-	g = _groups(s)
-	t5 = next(d for d in s["recent_done_tasks"] if d["id"] == 5)
-	assert abs(g["code"]["daily_usd"] - (1.25 + t5["tokens_est_usd"])) <= 0.011, (g["code"], t5["tokens_est_usd"])
+	"""Group costs include recorded spend, output and cache reads for matched transcripts."""
+	g = _groups(F.snapshot())
+	assert g["code"]["daily_usd"] == 1.41, g["code"]
 	assert g["board"]["daily_usd"] > 0 and g["ui"]["daily_usd"] >= 0 and g["uncategorized"]["daily_usd"] == 0.0
 	assert g["code"]["daily_usd"] == g["code"]["weekly_usd"]
 
@@ -57,15 +54,17 @@ def test_groups_add_up_to_the_windows():
 	assert sum(r["daily_tokens"] for r in g) == s["usage_windows"]["daily"]["fresh"] == 133000, [(r["group"], r["daily_tokens"]) for r in g]
 	assert sum(r["weekly_tokens"] for r in g) == s["usage_windows"]["weekly"]["fresh"] == 137000
 	un = _groups(s)["unattributed"]
-	assert (un["open"], un["done"], un["daily_tokens"], un["weekly_tokens"]) == (0, 0, 125000, 129000), un
+	assert (un["open"], un["done"], un["daily_tokens"], un["weekly_tokens"]) == (0, 0, 0, 2000), un
+	master = _groups(s)["master"]
+	assert (master["daily_tokens"], master["weekly_tokens"]) == (98000, 100000), master
 
 
 def test_group_tokens_match_task_tokens():
-	"""The attributed tokens of the groups are the token events of the tasks (T2 1000 + T5 5000 + T7 2000)."""
+	"""The groups for numbered tasks agree with task chips after job reconciliation."""
 	s = F.snapshot()
 	tasks = sum(t["tokens_total"] for t in s["tasks_detail"] + s["recent_done_tasks"])
-	attributed = sum(r["daily_tokens"] for r in s["tokens_by_task_group"] if r["group"] != "unattributed")
-	assert tasks == attributed == 8000, (tasks, attributed)
+	attributed = sum(r["daily_tokens"] for r in s["tokens_by_task_group"] if r["group"] not in ("master", "unattributed"))
+	assert tasks == attributed == 35000, (tasks, attributed)
 
 
 def test_group_order_and_api_rows():

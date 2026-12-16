@@ -208,9 +208,9 @@ with open(os.path.join(KIT, "assets", "v2", "index.html"), encoding="utf-8") as 
 	page = f.read()
 ok("t.waits_for || hint(" in page and "modal.task.waits_for || hint(" in page, "page: the dependency label retains its reason tooltip")
 ok(all(part in page for part in ("q.blocking_tasks", "modal.question.blocking_tasks", "openTask(n)",
-                                "modal.task.blocked_by", "openDependency(ref)", "modal.task.answered_questions", "openQuestion(n)",
+                                "modal.task.blocked_by", "openDependency(ref)", "taskQuestionLinks(modal.task, true)", "openQuestion(n)",
                                 "modal.question.answer_impact", "' still waits for '", "'Frees T'")),
-   "page: links in both directions, separate answered questions and release preview")
+   "page: links in both directions, linked questions and release preview")
 
 shutil.rmtree(T, ignore_errors=True)
 print("ALL PASS" if not fails else "%d FAILED" % fails)

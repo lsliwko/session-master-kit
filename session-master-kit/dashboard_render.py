@@ -10,15 +10,14 @@ TP = None	# the task-progress module; bind() sets it, _fmt_dur has a plain fallb
 
 
 def _savings_note(savings):
-	"""Return an HTML line explaining why the savings panel shows zeros, or "" when guard events exist."""
+	"""Explain missing guard advisories, or return "" when events exist."""
 	if savings.get("reread", 0) + savings.get("tip", 0) + savings.get("context", 0):
 		return ""
 	if not savings.get("ledger_present"):
-		return ("<p class='muted'>No savings recorded yet: guard-savings.jsonl does not exist in the state directory. "
+		return ("<p class='muted'>No guard advisories recorded yet: guard-savings.jsonl does not exist in the state directory. "
 		        "It is written by the reread-guard-hook.py and context-cap-hook.py PostToolUse hooks; "
 		        "register them in the provider hook configuration to fill this panel.</p>")
-	return ("<p class='muted'>No savings recorded yet: guard-savings.jsonl has no reread, tip or context events. "
-	        "Verified savings stay 0 because the hooks advise after a tool call and cannot confirm a prevented read.</p>")
+	return "<p class='muted'>No guard advisories recorded yet: guard-savings.jsonl has no reread, tip or context events.</p>"
 
 
 def bind(master, progress):

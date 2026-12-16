@@ -9,12 +9,12 @@ M = globals().get("M")
 RESULTS = ("good", "fixed", "partial", "bad")
 
 
-def table(kind=None, stats_rows=None):
-	"""Group runs in ledger order with the recorded and recoverable metadata."""
+def table(kind=None, stats_rows=None, runs=None):
+	"""Group the supplied project runs or the entire ledger before computing shares and medians."""
 	groups = {}
 	metadata = M._submod("agent_metadata")
 	sources = metadata.Sources(stats_rows)
-	for index, row in enumerate(M._jsonl(M.LEDGER)):
+	for index, row in enumerate(M._jsonl(M.LEDGER) if runs is None else runs):
 		if kind and metadata.known(row.get("kind")) not in ("", kind):
 			continue
 		provider, model, job = (value or metadata.NOT_RECORDED for value in sources.resolve(row))

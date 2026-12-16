@@ -8,6 +8,29 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 11.6.0 - 2026-12-16
+
+### Added
+
+- Set `project_name` to name the home project in the dashboard and supply its default task and question label.
+- Attach pictures to an open question with `q-picture N PATH [PATH ...]`. The pictures appear in `q-show` and the dashboard without sending a notification.
+- Edit the title, default, project or text of an open question with `q-edit`. The ledger records the edit and the dashboard shows the updated question under the same number.
+- Open local file and folder links from dashboard question conversations. Links to scripts, executables and application bundles show their containing folder.
+- The dashboard top bar selects a registered project for all 15 project-aware panels, including hidden panels. Panels remember individual overrides and the top bar shows Mixed when they differ. Both token charts, task groups and model results keep unlinked usage in All projects. SQLite shows the selected project's indexes alongside shared databases.
+
+### Changed
+
+- The dashboard Guard savings section shows potential token and cost savings. Dashboard JSON omits the former verified totals.
+- Session statistics classify shell reads of code and documentation, kit commands, and common read-only Git commands as separate activities.
+
+### Fixed
+
+- Browser integration checks exercise all 15 project selectors, the global selector, and selector layout at desktop and phone widths in both themes.
+- Tool result cost weight counts requests only until the next compaction. New rows identify the formula and existing rows keep their recorded weights until refreshed.
+- Re-registering a finished job starts a new run. The work-folder sweep protects running agents and live workers, even when the linked task is closed.
+- Dashboard task rows and dialogs show linked questions with their current state. Click a question number to open its conversation.
+- The dashboard credits agent and foreground runs to tasks using registry links, run history, job prefixes and leading task numbers. Master sessions have their own `master` category. Transcript, native provider and ledger records for the same run count once.
+
 ## 11.5.0 - 2026-12-16
 
 ### Added

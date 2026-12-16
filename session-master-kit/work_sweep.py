@@ -10,8 +10,8 @@ removed or is kept and why; `remove_work_dir` does the delete. Three callers use
 Only folders the kit knows are candidates: an agent registry entry (work folder, or <root>/<agent name>) or a copies registry entry,
 inside the configured work root or copies folder. A folder in the work root that no registry knows is listed, never deleted.
 
-A folder is kept when: the agent is not finished (running, orphaned, unknown, archived on request); its job is on the keep-list (or
-the keep-list cannot be computed); a linked task is still open; the copy has unmerged changes or an unresolved conflict; the work
+A folder is kept when: the agent is not finished (running, orphaned, unknown, archived on request) or its worker is still alive;
+its job is on the keep-list (or the keep-list cannot be computed); a linked task is still open; the copy has unmerged changes or an unresolved conflict; the work
 folder holds a kept copy; a registered process (not an agent) runs in it; or it was changed after the agent finished and that change
 is younger than the grace time.
 
@@ -175,14 +175,22 @@ class Context:
 		return [e for n, es in self.agents.items() if M._job_key(n) == key for e in es]
 
 
+def _agent_state(e):
+	"""Return the agent state for cleanup, keeping a live worker even after its status reports completion."""
+	pid, start = e.get("worker_pid"), e.get("worker_lstart")
+	if pid and not e.get("worker_exit") and (M.proc_alive(dict(pid=pid, lstart=start)) if start else M.PC.pid_alive(pid) is True):
+		return "RUNNING"
+	return M.agent_state(e)
+
+
 def _agent_reason(ctx, job):
-	"""Return (finished entries, reason to keep or None) for the agent of JOB: finished, not on the keep-list, no open task."""
+	"""Return (entries, reason to keep or None) for JOB, considering agent activity before the keep-list and linked tasks."""
 	entries = ctx.entries_of(job)
 	if not entries:
 		return [], "agent unknown (not in the agent registry)"
 	if any(e.get("archived") for e in entries):
 		return entries, "agent archived (work dir kept on request)"
-	states = [M.agent_state(e) for e in entries]
+	states = [_agent_state(e) for e in entries]
 	if any(s != "DONE" for s in states):
 		return entries, "agent not finished (%s)" % ", ".join(sorted(set(states)))
 	if ctx.keep_error is not None:
@@ -208,10 +216,10 @@ def _grace_reason(ctx, entries, newest):
 	return "changed %d min ago, after the agent finished (grace %g h)" % ((ctx.now - newest) / 60, ctx.cfg["grace_hours"])
 
 
-def _process_reason(ctx, path):
+def _process_reason(procs, path):
 	"""Return a reason to keep when a registered process works in PATH (its log or, where the OS tells, its working folder)."""
 	rp = os.path.realpath(path)
-	for e in ctx.procs:
+	for e in procs:
 		log = e.get("log")
 		if log and (os.path.realpath(log) + os.sep).startswith(rp.rstrip(os.sep) + os.sep):
 			return "process %s (pid %s) logs into it" % (e.get("what", "?")[:40], e.get("pid"))
@@ -269,7 +277,7 @@ def decide(ctx, kind, job, path, entries=None):
 	why = _grace_reason(ctx, entries, newest)
 	if why:
 		return False, why
-	why = _process_reason(ctx, path)
+	why = _process_reason(ctx.procs, path)
 	if why:
 		return False, why
 	if kind == "copy":
@@ -327,6 +335,25 @@ def collect(ctx):
 	return items, unknown
 
 
+def _remove_if_finished(job, path, root=None):
+	"""Recheck agent and process activity under the registry lock before deleting PATH."""
+	with open(M.GUARD, "a+") as guard:
+		M.lock_ex(guard)
+		rows = M.read_procs()
+		key = M._job_key(job)
+		rp = os.path.realpath(path)
+		entries = [e for e in rows if e.get("kind") == "agent" and
+		           (M._job_key(e.get("agent")) == key or
+		            (e.get("work_dir") and (os.path.realpath(e["work_dir"]) == rp or _inside(e["work_dir"], rp))))]
+		if not entries or any(_agent_state(e) != "DONE" for e in entries):
+			return "work dir kept during recheck (agent state): %s" % path
+		procs = [e for e in rows if e.get("kind") != "agent" and e.get("pid") is not None and M.proc_alive(e)]
+		why = _process_reason(procs, rp)
+		if why:
+			return "work dir kept during recheck (%s): %s" % (why, path)
+		return M.remove_work_dir(path, root=root)
+
+
 def _remove_copy(ctx, item):
 	"""Delete a copy folder (and its job folder when that is empty afterwards) and its base data; return the 'removed' line or a reason."""
 	cm, path, job = ctx.copies_mod, item["path"], item["job"]
@@ -334,7 +361,7 @@ def _remove_copy(ctx, item):
 	if root is None:
 		return "copy kept (not inside the copies folder): %s" % path
 	target = os.path.dirname(path) if os.path.basename(os.path.dirname(path)) == job and _inside(os.path.dirname(path), root) else path
-	line = M.remove_work_dir(target, root=root)
+	line = _remove_if_finished(job, target, root=root)
 	if line.startswith("work dir removed"):
 		for p in cm.base_files(job):
 			try:
@@ -349,15 +376,15 @@ def _remove_copy(ctx, item):
 
 
 def apply(ctx, items):
-	"""Delete every item decided "ok". A failed delete (locked file, permission) keeps the folder for the next sweep and never stops
-	the others. Return (removed count, removed bytes, failed count, lines)."""
+	"""Delete eligible items that still pass the activity check. A failed delete keeps the folder for the next sweep.
+	Return (removed count, removed bytes, failed count, lines)."""
 	n = size = failed = 0
 	lines = []
 	for it in items:
 		if not it["ok"]:
 			continue
 		try:
-			line = _remove_copy(ctx, it) if it["kind"] == "copy" else M.remove_work_dir(it["path"])
+			line = _remove_copy(ctx, it) if it["kind"] == "copy" else _remove_if_finished(it["job"], it["path"])
 		except Exception as ex:
 			failed += 1
 			lines.append("delete failed, kept for the next sweep: %s (%s)" % (it["path"], str(ex) or type(ex).__name__))
@@ -365,7 +392,7 @@ def apply(ctx, items):
 		lines.append(line)
 		if line.startswith("work dir removed"):
 			n, size = n + 1, size + it.get("bytes", 0)
-		elif not line.startswith("work dir already gone"):
+		elif not line.startswith(("work dir already gone", "work dir kept during recheck")):
 			failed += 1
 	return n, size, failed, lines
 
@@ -432,7 +459,7 @@ def loop_step(now=None):
 		st = _read_state()
 		noticed = [n for n in st.get("noticed") or [] if isinstance(n, str)]
 		agents = _agents()
-		fresh = [n for n, es in agents.items() if n not in noticed and all(M.agent_state(e) == "DONE" for e in es)]
+		fresh = [n for n, es in agents.items() if n not in noticed and all(_agent_state(e) == "DONE" for e in es)]
 		due = now - float(st.get("last") or 0) >= cfg["interval_hours"] * 3600
 		if not fresh and not due:
 			return None

@@ -8,10 +8,23 @@ The dashboard server (`session-master-kit/dashboard.py`, `http://127.0.0.1:PORT`
 
 With a local registry, `GET /meta` includes `projects`, a map of project IDs to
 display names. The existing `project_key` still identifies the dashboard instance.
+With `project_name` configured, `project` uses that name and `default_project`
+gives the default label for dashboard task and question creation.
 Use `?project=KEY` on panels, tasks, questions, inbox and usage reads. Omitting it
 selects the whole instance. Inbox filtering preserves global post numbers and
 does not move the cursor. Task and question writes accept the key in the existing
-`project` field. Use `project_id` for routing and treat missing IDs as `home`.
+`project` field. Use `project_id` for routing. Legacy coordination records default to
+`home`. Runs without an identifiable project appear only in All projects. Usage
+and model outcomes are filtered before grouping, including both usage charts.
+SQLite summary and database detail reads include shared databases and the selected
+project's code and documentation indexes.
+
+The top bar sets `layout.opts[panel].project` on every project-aware panel,
+including hidden panels. The saved view uses an empty string for All projects
+and a SHA-256 digest for a project ID. Mixed is derived from differing panel
+choices when the view loads or changes. Provider quotas and self-improvement
+notes are shared. Context filters sub-agents and inbox posts while keeping the
+master gauge visible. Without a registry, Tasks and Questions use local labels.
 
 Index queries take `project=KEY` or `project=all`. A combined query returns
 labelled text and a `projects` array with each project's response. The limit
@@ -30,7 +43,7 @@ optional `project` in the JSON body. MCP searches accept the same query selector
 | Write body | JSON object, at most 16384 bytes, `Content-Type: application/json`; an empty body counts as `{}` |
 | Host | `Host` must be `127.0.0.1:<port>` or `localhost:<port>` (else `403`; DNS-rebinding guard) |
 | Origin | when sent, `Origin` must be this server (else `403`) |
-| Server control | `POST /server/*`, `/kit/upgrade`, index updates and note comments need `Origin` = this server and `server_id` from `GET /meta` in the body |
+| Protected actions | `POST /server/*`, `/kit/upgrade`, index updates, note comments and opening a question path need `Origin` = this server and `server_id` from `GET /meta` in the body |
 | Caching | every answer carries `Cache-Control: no-store` |
 
 Error codes and statuses:
@@ -93,6 +106,8 @@ Shares are fractions of judged runs and are null without verdicts. Missing media
 
 Question picture entries carry a numeric `index`, file `name`, `available` flag and `width` and `height` when the header has readable dimensions. Use the index as returned by question detail. The picture route takes only the question number and index and resolves the reference again on each read. Files must be inside the project or the current user's Desktop, use an allowed raster format matching their extension, and be at most 64 MB. Symlinks, reparse points, hard-linked files and special files are excluded.
 
+Question messages also carry ordered `parts` for display. Each part has plain `text` and eligible local links include a `reference` for the open request. Render labels as text. The original `text` on the message is unchanged.
+
 Panel specs: `context`, `efficiency`, `providers`, `task-groups`, `agents`, `models`, `activities`, `tasks`, `questions`, `notes`,
 `processes`, `locks`, `savings`, `sqlite`, `refusals`, `test-timings`, and `usage:<range>:<provider>` (same data as `GET /usage/tokens`). Versions are
 content hashes, so a client that sends its known versions gets only the panels that changed. Reads within 2 seconds share one
@@ -100,6 +115,7 @@ data collection; every write drops it.
 
 `refusals` returns `{groups: [{project_id, agent, events: [{time, tool, gate}]}]}` with the newest refusal first within each group.
 `test-timings` returns `{rows: [{project_id, time, source, name, duration_s, result, ...}]}` in descending start-time order.
+`savings` returns `{savings: {...}, note}` with advisory counts and estimated `potential_tokens` and `potential_usd`. The dollar estimate is null when cost coverage is incomplete or unavailable.
 `source` is `local_pack`, `ci_pack`, or `ci_job`. Pack rows include `platform`, `python` and `counts` (`pass`, `fail`, `skip`).
 CI job rows include `id`, `run_id` and `workflow`. Both panels support direct and aggregate reads without scanning session statistics.
 
@@ -149,14 +165,14 @@ with quarter-hour data), 1 hour or 1 day. Heatmap: `rows` (day labels, newest fi
 
 | Method and path | Body | Result |
 |---|---|---|
-| `POST /tasks` | `title`, `description`, `importance`, `est`, `category`, `project`, `provider`, `model`, `only_provider`, optional `after` (comma-separated references such as `T271, version 11.5.0`) | `201 {task_id, only_provider, ...}`; an invalid dependency, unknown provider or conflicting provider preference gives `422`; without `project` the task is stored as `(master decides)` and the inbox post asks the master to set it |
+| `POST /tasks` | `title`, `description`, `importance`, `est`, `category`, `project`, `provider`, `model`, `only_provider`, optional `after` (comma-separated references such as `T271, version 11.5.0`) | `201 {task_id, only_provider, ...}`; an invalid dependency, unknown provider or conflicting provider preference gives `422`. Omitting `project` uses the configured default or `(master decides)`. |
 | `PATCH /tasks/{id}` | `version` (the task's `edit_version`), `title`, `description`, optional `importance`, `est`, `category`, `project`, `provider`, `model`, `only_provider`, `after` (`""` clears either of the last two fields) | `200`; only never-started open tasks |
 | `POST /tasks/{id}/start\|pause\|resume\|prioritize` | none | `200`; `409` when the task's state does not allow the action (the `actions` list of an open task holds the allowed ones) |
 | `POST /tasks/{id}/block-on-question` | `question_id` for an existing open question, or `title` and `text` for a new one | `200`; replaces the task's dependency list. A new question and its wait are written together. The task must be open and eligible for `t-block` |
 | `POST /tasks/{id}/close` | `outcome` (`done`, `cancelled`, `superseded`, `duplicate`, `failed`), `result` | `200` |
 | `POST /tasks/{id}/reopen` | none | `200`; closed tasks only |
 | `POST /agents/{name}/messages` | `run_id`, `mode` from the displayed run and plain `text` | `201` with `message_id` and refreshed history. A changed mode or inactive or replaced run returns `409`. |
-| `POST /questions` | `text`, optional `project` and `topic` | `201` with `question_id`. The default project is `(master decides)`. |
+| `POST /questions` | `text`, optional `project` and `topic` | `201` with `question_id`. Omitting `project` uses the configured default or `(master decides)`. |
 | `POST /questions/{id}/project` | `project`, `revision` | `200` with `question_id`. Saves immediately and posts the new label to the master inbox. |
 | `POST /questions/{id}/topic` | `topic`, `revision` | `200` with `question_id`. An empty topic clears the label. |
 | `PATCH /questions/{id}/bookmark` | boolean `bookmarked` | `200` with `question_id` and `bookmarked`. Saves the bookmark independently of the conversation revision and inbox. |
@@ -165,6 +181,7 @@ with quarter-hour data), 1 hour or 1 day. Heatmap: `rows` (day labels, newest fi
 | `POST /questions/{id}/answer` | `answer`, optional `revision` | `200` for ordinary questions. Picture decisions use `/review`. |
 | `POST /questions/{id}/followup` | `text`, optional `revision` | `200` |
 | `POST /questions/{id}/close` | optional `revision`, optional `reason` for master questions only | `200` |
+| `POST /questions/{id}/open-path` | `reference` from a message part and `server_id` | `200` with `action` set to `opened` or `revealed` on dispatch to the host desktop. An unmentioned, missing or out-of-scope path returns `404`. A dispatch failure returns `503`. |
 | `PATCH /settings` | one or more of `enabled_providers`, `follow_master_only`, `quota_thresholds`, `model_tiers`, `provider_rules`, `delegation_instructions`, `apply_default_rules` | `200` with the new settings; a `provider_rules.{id}` object may hold `master_context`, `master_soft` (`null` removes it; at most `master_context`), `agent_context`, `task_loop_enabled`, `instructions`, `complexity`, and only the keys sent change |
 | `PATCH /view-settings` | `theme` (`light` or `dark`), `layout` (`order`, `hidden`, `opts`, `refresh`), or both | `200` with the saved view and a `dropped` array of JSON Pointers. Each accepted top-level field is replaced. `layout: {}` resets the layout. A non-object body or a patch with no valid settings gives `400`. |
 | `POST /providers/{id}/context-limits` | `models` `{model: {hard, soft} \| {recommended: true}}` | `200 {message, models, windows}`: makes the limits active for each model (applied limits win over the provider-wide ones and need no enabled tuning); `422` for invalid limits (not positive whole numbers, soft above hard, hard above the model window) or `recommended` without a recommendation, nothing is written then. `models` are the new `model_limits` rows; `windows` `[{path, model, old, new}]` lists the Claude native compaction windows that were moved (only when the settings file already holds one for the model) |
@@ -182,6 +199,12 @@ When the detail response has `can_set_project: true`, either side can change a q
 With `can_bookmark: true`, a bookmark can be set in any turn, including for archived questions. The Questions panel stores its bookmark filter as the boolean `layout.opts.questions.onlyBookmarks` in the view settings. The `exchange_count` includes each initial question or follow-up and counts its reply in the same exchange.
 
 Question numbers are shared. `starter` and message `side` are `author` or `master`. Only `turn: "author"` has `open: true` and accepts an answer. An author question starts at `master`, moves to `answered` after a CLI reply and to `closed` on explicit close. A follow-up from either `answered` or `closed` returns it to `master`. Send the integer `revision` from the detail response to reject stale writes with HTTP 409. Message text must be nonblank and at most 4000 characters. Treat messages as plain text. Projects requiring approvals in chat still require them there.
+
+Task rows include `linked_questions` with each question's numeric `id` and `state` (`open` or `answered`). Opening a link loads the question by number even when the Questions panel selects another project.
+
+Relative picture paths and message links use the question's registered project folder. Pictures must remain inside that folder or the user's Desktop after a project change. Open question rows and details expose `attachment_count` so a client can refresh explicit attachments without a change to the conversation revision.
+
+The open-path route reloads the question and checks the reference against its saved messages on every click. The path must resolve to an existing file or folder inside the question's project or the dashboard user's home. Scripts, executables, shortcuts and application bundles reveal their containing folder.
 
 `PATCH /settings` accepts a tier value such as `{"model_tiers":{"claude":{"mid":"sonnet, high"}}}`. Use a bare model ID or
 append `, auto` to clear the effort. An unknown effort returns `422` with the allowed levels and leaves the saved settings intact.

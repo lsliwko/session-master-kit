@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Token + tool statistics of Claude Code sessions and their sub-agents, read from the transcripts.
+"""Token + tool statistics of sessions and their sub-agents, read from the transcripts.
 Per-row "activities" (tool calls classified by DEFAULT_ACTIVITIES / config "report"), "targets" (top 15 tool+target by cost
 weight), "fresh" tokens and seconds per tool call (tool_use -> tool_result); read by `master.py report`.
 
@@ -16,10 +16,11 @@ Transcripts: $CLAUDE_TRANSCRIPTS_DIR, else ($CLAUDE_CONFIG_DIR or ~/.claude)/pro
 
 Per transcript: API requests (deduped by message id), input / cache_read / cache_creation / output tokens, peak + last context,
 model, duration; tool calls per tool with the size of what they returned (chars/4 ~ tokens: that is what lands in context and is
-re-read from cache on every later request); the biggest results; files Read more than once; sub-agent briefs' size; for main sessions the
+re-read on later requests until compaction); the biggest results; files Read more than once; sub-agent briefs' size; for main sessions the
 tokens of the first 20 requests ("start_requests": [input, cache_read, cache_creation, output] each; the warm-up cost used by
 `context-tune`).
-"cost weight" = result tokens x requests that followed it (each later request re-reads it from cache): the real price of a big output.
+"cost weight" = estimated result tokens x later requests before the next compaction (or transcript end).
+Rows without "cost_weight_basis" use the legacy, whole-transcript formula.
 """
 import json, os, re, sys, time
 from collections import Counter, defaultdict
@@ -60,21 +61,52 @@ def _config(project):
 	return P.load_config(project, KIT_DIR)
 
 
-# 10.2.0: activity of a tool call = the first rule that matches (tools: tool names; tools_match: regex on the tool name; match: regex on
+DOC_EXTENSIONS = r"(?:md|txt|rst|adoc|html?)"
+CODE_EXTENSIONS = (r"(?:java|kt|scala|py|js|mjs|ts|tsx|jsx|go|rs|c|cc|cpp|h|hpp|cs|swift|m|rb|php|sh|"
+                   r"xml|json|ya?ml|toml|gradle|properties|sql|css)")
+_SHELL_WORD = r"""(?:"[^"\n]*"|'[^'\n]*'|[^\s"';&|<>]+)"""
+_SHELL_PATH = r"""(?:[^\s"';&|<>]*[/\\])?"""
+_SHELL_PREFIX = (r"^\s*(?:cd\s+" + _SHELL_WORD + r"\s*(?:&&|;)\s*)?(?:command\s+|env\s+)?"
+                 r"(?:\w+=" + _SHELL_WORD + r"\s+)*(?:nice\s+(?:-n\s+\d+\s+)?)?")
+_SHELL_START = _SHELL_PREFIX + _SHELL_PATH
+_SHELL_SCRIPT = _SHELL_START + r"(?:(?:python(?:3(?:\.\d+)?)?|bash|sh)(?:\s+-\S+)*\s+" + _SHELL_PATH + r")?"
+_SHELL_READ = (_SHELL_START + r"(?:cat|head|tail|sed|awk)"
+               r"(?![^;&|<>]*\s(?:-i\S*|--in-place(?:=\S*)?)(?=\s|$))"
+               r"\s+(?:" + _SHELL_WORD + r"\s+)*?")
+_SHELL_ARG_END = r"(?=$|[\s;&|<>])"
+
+
+def _shell_read(extensions):
+	"""Match a simple shell reader with a bare or quoted filename of a known type."""
+	return _SHELL_READ + (r"""(?:"[^"\n]*\.{ext}"|'[^'\n]*\.{ext}'|[^\s"';&|<>]*\.{ext})"""
+	                      .format(ext=extensions)) + _SHELL_ARG_END
+
+
+# Activity of a tool call = the first rule that matches (tools: tool names; tools_match: regex on the tool name; match: regex on
 # the call summary = file path / command / pattern, case-insensitive). Config "report": {"activities": [...]} replaces these rules,
 # "activities_add": [...] puts rules in front of them. No rule matches -> "other".
 DEFAULT_ACTIVITIES = [
 	{"name": "agent spawning", "tools": ["Agent", "Task", "SendMessage", "TaskStop"]},
 	{"name": "waiting/monitoring", "tools": ["Monitor", "TaskOutput", "BashOutput", "KillShell"]},
-	{"name": "waiting/monitoring", "tools": ["Bash"], "match": r"\b(sleep|proc-wait|wait|watch|pgrep|tail\s+-f|status-all|procs|ps)\b"},
+	{"name": "waiting/monitoring", "tools": ["Bash"], "full_command": True, "match": _SHELL_START + r"tail\s+(?:" + _SHELL_WORD
+	 + r"\s+)*?(?:-\w*f\w*|--follow(?:=\w+)?)(?=\s|$)"},
+	{"name": "task tracking", "tools": ["Bash"], "full_command": True, "match": _SHELL_SCRIPT +
+	 r"(?:master\.py|kit_cli\.py|session-(?:stats|procs)\.py|task-trace\.py|agent-messages\.py|tasks-(?:add|list)\.(?:sh|bat))(?=\s|$)"},
+	{"name": "git", "tools": ["Bash"], "full_command": True, "match": _SHELL_START + r"git\s+"
+	 r"(?:(?:-C|-c|--git-dir|--work-tree)(?:\s+|=)" + _SHELL_WORD + r"\s+|--(?:no-pager|no-optional-locks)\s+)*"
+	 r"(?:(?:status|diff|log|show|rev-parse|rev-list|ls-files|ls-tree|grep|blame|shortlog|describe|merge-base|cat-file|for-each-ref|show-ref)"
+	 + _SHELL_ARG_END + r"|(?:branch|tag|remote)\s*$|branch\s+--(?:list|show-current)\b|tag\s+(?:-l|--list)\b|remote\s+-v\s*$)"},
+	{"name": "reading docs", "tools": ["Bash"], "full_command": True,
+	 "match": _shell_read(DOC_EXTENSIONS) + "|" + _SHELL_SCRIPT + r"doc-search(?:\.py)?(?=\s|$)"},
+	{"name": "reading code", "tools": ["Bash"], "full_command": True, "match": _shell_read(CODE_EXTENSIONS)},
+	{"name": "waiting/monitoring", "tools": ["Bash"], "match": r"\b(sleep|proc-wait|wait|watch|pgrep|status-all|procs|ps)\b"},
 	{"name": "compile/test runs", "tools": ["Bash"], "match": r"\b(compile|javac|gradle|gradlew|mvn|ant|make|cmake|pytest|unittest|junit|"
 	                                                           r"tests?|build|tsc|cargo|npm\s+(run|test|ci)|yarn|go\s+(build|test))\b"},
 	{"name": "image work", "match": r"\.(png|jpe?g|gif|webp|bmp|tiff?)\b|screenshot|\b(sips|magick|convert|ffmpeg|img)\b"},
 	{"name": "image work", "tools_match": r"screenshot|image"},
 	{"name": "editing", "tools": ["Edit", "Write", "MultiEdit", "NotebookEdit"]},
-	{"name": "reading docs", "tools": ["Read", "Grep", "Glob", "Bash"], "match": r"\.(md|txt|rst|adoc|html?)\b|doc-search"},
-	{"name": "reading code", "tools": ["Read"], "match": r"\.(java|kt|scala|py|js|mjs|ts|tsx|jsx|go|rs|c|cc|cpp|h|hpp|cs|swift|m|rb|php|sh|"
-	                                                     r"xml|json|ya?ml|toml|gradle|properties|sql)\b"},
+	{"name": "reading docs", "tools": ["Read", "Grep", "Glob"], "match": r"\." + DOC_EXTENSIONS + r"\b|doc-search"},
+	{"name": "reading code", "tools": ["Read"], "match": r"\." + CODE_EXTENSIONS + r"\b"},
 	{"name": "searching", "tools": ["Grep", "Glob", "ToolSearch"]},
 	{"name": "searching", "tools": ["Bash"], "match": r"^\s*(grep|rg|find|ls|fd|ag)\b|code-search"},
 	{"name": "web", "tools": ["WebFetch", "WebSearch"]},
@@ -93,20 +125,22 @@ def activity_rules(cfg):
 			if not isinstance(r, dict) or not r.get("name") or not (r.get("tools") or r.get("tools_match") or r.get("match")):
 				continue
 			out.append((r["name"], set(r.get("tools") or []), re.compile(r["tools_match"], re.I) if r.get("tools_match") else None,
-			            re.compile(r["match"], re.I) if r.get("match") else None))
+			            re.compile(r["match"], re.I) if r.get("match") else None, r.get("full_command") is True))
 		except (re.error, TypeError):
 			continue
 	return out
 
 
 def classify(tool, summary, rules=None):
-	"""Return the name of the first activity rule matching a tool call, else "other"."""
-	for name, tools, tm, m in (ACTIVITY_RULES if rules is None else rules):
+	"""Return the first matching activity, using the display summary unless a shell rule needs the full command."""
+	full = summary or ""
+	summary = full[:90]
+	for name, tools, tm, m, full_command in (ACTIVITY_RULES if rules is None else rules):
 		if tools and tool not in tools:
 			continue
 		if tm and not tm.search(tool or ""):
 			continue
-		if m and not m.search(summary or ""):
+		if m and not m.search(full if full_command and tool == "Bash" else summary):
 			continue
 		return name
 	return "other"
@@ -119,15 +153,15 @@ STATE = P.env_state_dir() or _state_dir_config(CWD) or P.state_dir(CWD)
 LEDGER = os.path.join(STATE, "session-stats.jsonl")
 
 
-def short(inp):
-	"""One-line summary (<= 90 chars) of a tool call input: its file path, command, pattern, query or other main argument."""
+def short(inp, limit=90):
+	"""Summarize the main tool argument on one line, with no truncation when LIMIT is None."""
 	if not isinstance(inp, dict):
 		return ""
 	for k in ("file_path", "command", "pattern", "query", "url", "description", "prompt", "skill", "to"):
 		if k in inp and inp[k]:
 			v = P.PC.strip_root(str(inp[k]), CWD).replace("\n", " ")
-			return v[:90]
-	return json.dumps(inp)[:90]
+			return v[:limit]
+	return json.dumps(inp)[:limit]
 
 
 def _read_key(inp):
@@ -144,6 +178,12 @@ def _read_key(inp):
 
 COLD_SPIKE_THRESHOLD = 30000
 START_REQUESTS = 20	# per-request tokens of this many first requests go into "start_requests" (warm-up cost for context tuning)
+COST_WEIGHT_BASIS = "until_compaction"
+
+
+def _large_context_drop(previous, current):
+	"""Infer a compaction from a drop of at least 20k tokens and 40% of the previous known context."""
+	return 0 < current <= previous - 20000 and current * 5 <= previous * 3
 
 
 def _ts(s):
@@ -208,7 +248,7 @@ class _SessionTiming:
 
 
 def analyse(path, kind, provider=None):
-	"""Return the ledger row of the transcript PATH (KIND "session" or "agent"): tokens, context, timing, tools, start_requests."""
+	"""Summarize PATH, using explicit compactions or inferred context drops to bound tool result weights."""
 	fmt = P.detect_transcript_format(path)
 	prov = provider or P.provider_id_of_format(fmt)
 	usage = Counter()
@@ -219,7 +259,9 @@ def analyse(path, kind, provider=None):
 	per_tool = defaultdict(lambda: [0, 0, 0, 0])  # calls, result chars, cost weight, seconds (10.2.0: tool_use -> tool_result)
 	big, reads = [], Counter()
 	req_index = 0
-	results = []  # (request index at result, chars, name, summary, sec, timestamp, model)
+	results = []  # (request index at result, chars, name, summary, activity, sec, timestamp, model)
+	compactions, inferred = [], []  # (number of preceding results, number of preceding requests)
+	previous_context = 0
 	brief_chars = 0
 	cold_spikes = 0
 	cold_tokens = 0
@@ -241,6 +283,9 @@ def analyse(path, kind, provider=None):
 				cold_spikes += 1
 				cold_tokens += ev_in
 			ctx = ev_in + ev_cr + (ev.get("cache_creation") or 0)
+			if _large_context_drop(previous_context, ctx):
+				inferred.append((len(results), req_index - 1))
+			previous_context = ctx
 			if len(start_reqs) < START_REQUESTS:
 				start_reqs.append([ev_in, ev_cr, ev.get("cache_creation") or 0, ev.get("output") or 0])
 			peak, last = max(peak, ctx), ctx
@@ -252,6 +297,8 @@ def analyse(path, kind, provider=None):
 					reads[_read_key(cargs)] += 1
 				if cname == "Agent":
 					brief_chars += len(str((cargs or {}).get("prompt") or ""))
+		elif ek == "compaction":
+			compactions.append((len(results), req_index))
 		elif ek == "tool_use_only":
 			cname, cargs = ev.get("tool"), ev.get("args") or {}
 			if cname == "Read":
@@ -260,23 +307,26 @@ def analyse(path, kind, provider=None):
 				brief_chars += len(str((cargs if isinstance(cargs, dict) else {}).get("prompt") or ""))
 		elif ek == "tool_result":
 			cname = ev.get("tool") or "?"
-			summ = short(ev.get("args") or {})
+			summ = short(ev.get("args") or {}, None if cname == "Bash" else 90)
 			t_use = _ts(ev.get("t_use"))
 			t_res = _ts(ts)
 			sec = max(t_res - t_use, 0) if t_use is not None and t_res is not None else 0
-			results.append((req_index, ev.get("chars") or 0, cname, summ, sec, t_res, model))
+			results.append((req_index, ev.get("chars") or 0, cname, summ[:90], classify(cname, summ), sec, t_res, model))
 	acts = defaultdict(lambda: [0, 0, 0, 0])	# 10.2.0: per activity: calls, result chars, cost weight, seconds
 	targets = defaultdict(lambda: [0, 0, 0, 0])	# 10.2.0: per (tool, target)
 	# Capture the result hour and model without storing additional tool inputs or outputs.
 	activity_hours = {}
-	for (ri, n, name, summ, sec, stamp, used_model) in results:
-		later = max(req_index - ri, 1)
+	ends = iter((compactions or inferred) + [(len(results), req_index)])
+	end_result, end_request = next(ends)
+	for index, (ri, n, name, summ, activity, sec, stamp, used_model) in enumerate(results):
+		while index == end_result:
+			end_result, end_request = next(ends)
+		later = end_request - ri
 		pt = per_tool[name]
 		pt[0] += 1
 		pt[1] += n
 		pt[2] += (n // 4) * later
 		pt[3] += sec
-		activity = classify(name, summ)
 		hour = str(int(stamp // 3600) * 3600) if stamp is not None else "?"
 		weights = activity_hours.setdefault(hour, {}).setdefault(used_model or "?", {})
 		weights[activity] = weights.get(activity, 0) + (n // 4) * later
@@ -302,6 +352,7 @@ def analyse(path, kind, provider=None):
 		"requests": req_index, "input": usage["input_tokens"], "cache_read": usage["cache_read_input_tokens"],
 		"cache_creation": usage["cache_creation_input_tokens"], "output": usage["output_tokens"], "total_in": total_in,
 		"peak_context": peak, "last_context": last, "base_context": first, "brief_chars": brief_chars,
+		"cost_weight_basis": COST_WEIGHT_BASIS,
 		"tools": {k: {"calls": v[0], "result_tokens": v[1] // 4, "cost_weight": v[2], "seconds": v[3]} for k, v in per_tool.items()},
 		"activity_hours": activity_hours,
 		"activities": {k: {"calls": v[0], "result_tokens": v[1] // 4, "cost_weight": v[2], "seconds": v[3]} for k, v in acts.items()},
@@ -388,7 +439,10 @@ def summary(days):
 	print(f"transcripts {len(rows)}: sessions {tot['session_n']} in {k(tot['session_in'])} out {k(tot['session_out'])}; "
 	      f"agents {tot['agent_n']} in {k(tot['agent_in'])} out {k(tot['agent_out'])}"
 	      + (f"; approval reviews {tot['review_n']} (not counted as sessions)" if tot['review_n'] else ""))
-	print("tools by cost weight (result tokens x later requests):")
+	print("tools by cost weight (result tokens x later requests before compaction):")
+	legacy = sum("cost_weight_basis" not in r for r in rows)
+	if legacy:
+		print(f"  {legacy} transcript(s) still have legacy whole-transcript weights. Recompute with stats backfill.")
 	for n, v in sorted(tw.items(), key=lambda kv: -kv[1]["cost_weight"])[:12]:
 		print(f"  {n:28} calls {v['calls']:6} result {v['result_tokens']/1000:8,.0f}k  weight {v['cost_weight']/1e6:8,.1f}M")
 	print("biggest results (summed per tool+target over all transcripts):")
@@ -481,7 +535,7 @@ def brief(provider=None):
 		for n, v in r["tools"].items():
 			tw[n] += v["cost_weight"]
 	if tw:
-		print("stats: tool cost weight (result tokens x later requests): " + ", ".join(f"{n} {v/1e6:,.1f}M" for n, v in tw.most_common(3)) + f"  -> {LEDGER}")
+		print("stats: tool cost weight (result tokens x later requests before compaction): " + ", ".join(f"{n} {v/1e6:,.1f}M" for n, v in tw.most_common(3)) + f"  -> {LEDGER}")
 
 
 def agent_tokens(key):

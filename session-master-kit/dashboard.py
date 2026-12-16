@@ -860,8 +860,9 @@ def _collect_task_usage_by_id(stats_rows=None):
 
 	if evs and stats_rows:
 		ledger_rows = M._jsonl(M.LEDGER)
-		_, matched = _metrics._match_token_runs(stats_rows, ledger_rows)
-		evs = _metrics._task_events_with_run_tokens(evs, ledger_rows, matched)
+		links = _metrics._run_links(stats_rows, ledger_rows)
+		labels, matched = _metrics._match_token_runs(stats_rows, ledger_rows, links)
+		evs = _metrics._task_events_with_run_tokens(evs, ledger_rows, matched, stats_rows, labels, links)
 
 	per_task = {}
 	for ev in evs:
@@ -1201,10 +1202,10 @@ def _question_detail(block, impact=()):
 	fields, field_order = _parse_md_fields(block)
 	return {
 		"id": M.q_num(block),
-		# 10.9.0: entries without a Project field belong to the default project (project folder name)
-		"project": fields.get("Project") or os.path.basename(M.PROJECT),
+		"project": fields.get("Project") or P.home_project_name(M.PROJECT, M.CONFIG),
 		"topic": fields.get("Topic", ""),
 		"approval": bool(fields.get("Approval options")),
+		"attachment_count": len(M._submod("ledger").q_attached_pictures(block)),
 		"title": M.q_title(block),
 		"question": fields.get("Question", ""),
 		"asked": fields.get("Asked", ""),
@@ -1241,8 +1242,9 @@ def _collect_questions_detail(dependencies=None):
 		for block in reversed(answered + list(author.values())):
 			n = M.q_num(block)
 			thread = threads[n]
-			other.append({"id": n, "project": M.q_field(block, "Project") or os.path.basename(M.PROJECT),
+			other.append({"id": n, "project": M.q_field(block, "Project") or P.home_project_name(M.PROJECT, M.CONFIG),
 			              **({"project_id": thread.get("project_id", "home")} if M.PROJECTS else {}),
+			              "tasks": [int(x) for x in re.findall(r"T(\d+)", M.q_field(block, "Tasks"))],
 			              "topic": M.q_field(block, "Topic"),
 			              "title": M.q_title(block), "starter": thread["starter"], "turn": thread["turn"],
 			              "can_bookmark": can_bookmark, "bookmarked": thread["bookmarked"], "exchange_count": thread["exchange_count"],
@@ -1250,6 +1252,34 @@ def _collect_questions_detail(dependencies=None):
 	except Exception:
 		pass
 	return open_questions, questions_detail, other
+
+
+def _add_task_question_links(tasks, opened, other, events):
+	"""Attach the current state of each distinct linked or dependency question to its task."""
+	if not tasks:
+		return
+	ledger = M._submod("ledger")
+
+	def archived_links():
+		"""Index archived question IDs and task provenance once per archive revision."""
+		adds = [ev for ev in ledger.archived_question_events() if ev["event"] == "add"]
+		return {int(ev["id"]): "answered" for ev in adds}, {
+			n: facts["q"] for n, facts in ledger.task_facts(adds).items()
+		}
+
+	paths = ledger.archived_question_paths() if ledger.ledger_mode() else []
+	states, archive_links = _cached_part("task_question_archives", _file_sig(*paths), archived_links) if paths else ({}, {})
+	links = {}
+	for q in opened + other:
+		states[q["id"]] = "open" if q["turn"] in ("author", "master") else "answered"
+		for n in q.get("tasks", []):
+			links.setdefault(n, set()).add(q["id"])
+	facts = ledger.task_facts(events)
+	for task in tasks:
+		n = task["id"]
+		ids = links.get(n, set()).union(archive_links.get(n, ()), task["waiting_questions"], task["answered_questions"])
+		ids.update(int(q) for q in facts.get(n, {}).get("q", []) if str(q).isdigit())
+		task["linked_questions"] = [{"id": q, "state": states[q]} for q in sorted(ids) if q in states]
 
 
 def _provider_self_test(general_settings, stats_rows, force=False):
@@ -1529,15 +1559,18 @@ def _collect_live():
 	open_tasks, tasks_detail = _collect_tasks_detail(task_usage=task_usage, dependencies=dependencies)
 	recent_done_tasks = _collect_recent_done_tasks(task_usage=task_usage)
 	open_questions, questions_detail, other_questions = _collect_questions_detail(dependencies)
+	ledger = M._submod("ledger")
+	events = ledger.ledger_events(False)
+	_add_task_question_links(tasks_detail + recent_done_tasks, questions_detail, other_questions, events)
 	if M.PROJECTS:
-		owners = M._submod("ledger").project_ids(M.ledger_events(False))
+		owners = ledger.project_ids(events)
 		for kind, items in (("t", tasks_detail + recent_done_tasks), ("q", questions_detail + other_questions)):
 			for item in items:
 				item.setdefault("project_id", owners.get((kind, str(item["id"])), "home"))
 	inbox_posts, inbox_cur = M.read_inbox() if hasattr(M, "read_inbox") else ([], 0)
 	return {
 		"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-		"project": os.path.basename(M.PROJECT),
+		"project": P.home_project_name(M.PROJECT, M.CONFIG),
 		"kit_version": M.kit_version(),
 		"refresh_seconds": REFRESH_SECONDS,
 		"master": {
@@ -1722,7 +1755,7 @@ def _usage_totals(stats_rows, by_provider, pricing):
 	}
 
 
-def project_snapshot(snapshot, key):
+def project_snapshot(snapshot, key, panels=None):
 	"""Filter a copy, leaving the shared master and machine gauges intact."""
 	if not key or key == "all":
 		return snapshot
@@ -1730,36 +1763,53 @@ def project_snapshot(snapshot, key):
 	if not registry or key not in registry.rows:
 		raise ValueError("unknown project")
 
+	def wants(*ids):
+		"""Keep live requests independent of statistics and database discovery."""
+		return panels is None or not panels.isdisjoint(ids)
+
 	def matches(row):
-		"""Missing identifiers denote the original home."""
+		"""Legacy coordination records belong to the original home."""
 		return row.get("project_id", "home") == key
 
 	view = dict(snapshot, _project_id=key)
-	for field in ("tasks_detail", "recent_done_tasks", "questions_detail", "other_questions", "procs", "tokens_by_agent"):
+	for field in ("tasks_detail", "recent_done_tasks", "questions_detail", "other_questions", "procs"):
 		view[field] = [r for r in snapshot.get(field, ()) if matches(r)]
 	view["file_locks"] = {p: v for p, v in snapshot.get("file_locks", {}).items() if matches(v)}
-	if "sqlite" in snapshot:
+	view["tokens_by_agent"] = [r for r in snapshot.get("tokens_by_agent", ()) if r.get("project_id") == key]
+	if "sqlite" in snapshot and wants("sqlite"):
 		view["sqlite"] = _collect_sqlite_stats(project_id=key)
 	ctx = snapshot.get("context") or {}
 	view["context"] = dict(ctx, subagents=[r for r in ctx.get("subagents", ()) if matches(r)])
-	if "_usage_events" in snapshot:
-		stats = [r for r in snapshot["_stats_rows"] if matches(r)]
-		native = tuple(item for item in snapshot["_usage_events"] if (registry.of(item[1][3]) or "home") == key)
-		for days, seconds, field in ((30, 3600, "token_usage_30d_by_provider"), (1, 900, "token_usage_24h_15min_by_provider")):
-			_, view[field] = _collect_hourly_tokens_24h(stats, window_days=days, bucket_seconds=seconds,
-			                                           usage_events=native, project_id=key)
-		report = _collect_window_breakdowns(stats, project_id=key)
-		store = _metrics._store_usage_totals(native, M.CONFIG.get("pricing"))
-		view["totals"] = _usage_totals(stats, store["all"], M.CONFIG.get("pricing"))
-		view["usage_windows"] = report["windows"]
-		for window, name in (("24h", "daily"), ("7d", "weekly")):
-			_metrics._add_unattributed(report["by_task_group"], name, store[window].values())
-			for row in store[window].values():
-				for field in ("fresh", "total_in", "est_usd", "sessions"):
-					view["usage_windows"][name][field] += row[field]
-		view["tokens_by_task_group"] = [dict(row, project_id=key) for row in report["by_task_group"]]
-		view["tokens_by_agent_over_window"] = report["by_agent_over_window"]
-		view["activity_ranges"] = _activity_ranges(stats)
+	if wants("context") and ("_inbox" in snapshot or "_unread" in snapshot):
+		posts, cursor = snapshot.get("_inbox", ([], 0))
+		unread = snapshot.get("_unread", {}).get(key, 0) if "_unread" in snapshot else sum(matches(p) for p in posts[int(cursor or 0):])
+		view["master"] = dict(snapshot.get("master") or {}, inbox_unread=unread)
+	if wants("savings"):
+		view["guard_savings"] = _metrics._guard_savings(key)
+	if wants("usage", "activities", "models", "efficiency", "task-groups", "agents"):
+		parts, events, owners = _metrics._project_usage(snapshot.get("_stats_rows", ()), snapshot.get("_usage_events", ()))
+		stats, native, ledger = parts[key]["stats"], tuple(parts[key]["native"]), parts[key]["ledger"]
+		pricing = M.CONFIG.get("pricing")
+		if wants("models"):
+			view["model_feedback"] = M._submod("model_feedback").table(stats_rows=stats, runs=ledger)
+		if wants("usage"):
+			for days, seconds, field in ((30, 3600, "token_usage_30d_by_provider"), (1, 900, "token_usage_24h_15min_by_provider")):
+				_, series = _collect_hourly_tokens_24h(stats, window_days=days, bucket_seconds=seconds,
+				                                       usage_events=native, project_id=key, owners=owners)
+				view[field] = dict(series)
+				# A provider picked in All can have no requests in this project.
+				for provider in snapshot.get(field, {}).keys() - view[field].keys():
+					view[field][provider] = [{k: v if k in ("epoch", "hour", "iso") else 0 for k, v in b.items()} for b in series["all"]]
+		if wants("task-groups", "agents", "efficiency"):
+			report = _metrics._project_windows(parts, events, pricing, key)
+			view["usage_windows"] = report["windows"]
+			view["tokens_by_task_group"] = [dict(row, project_id=key) for row in report["by_task_group"]]
+			view["tokens_by_agent"] = report["by_agent"]
+			view["tokens_by_agent_over_window"] = report["by_agent_over_window"]
+		if wants("efficiency"):
+			view["totals"] = _usage_totals(stats, _metrics._store_usage_totals(native, pricing)["all"], pricing)
+		if wants("activities"):
+			view["activity_ranges"] = _activity_ranges(stats)
 	return view
 
 
@@ -1778,7 +1828,7 @@ def _collect_snapshot(live=None):
 	# Keep improvement notes in the snapshot so the dashboard panel shares the same consistent render data.
 	improvement_notes_detail = _collect_improvement_notes_detail()
 	pricing = M.CONFIG.get("pricing")
-	usage_events = _metrics._store_usage_events(0)
+	usage_events = _metrics._unique_usage_events(stats_rows, _metrics._store_usage_events(0))
 	store = _metrics._store_usage_totals(usage_events, pricing)
 	by_provider = store["all"]
 	totals = _usage_totals(stats_rows, by_provider, pricing)
@@ -1809,20 +1859,25 @@ def _collect_snapshot(live=None):
 		_AGENT_SOURCES.pop(stale, None)
 	_AGENT_SOURCES.update(agent_sources)
 
+	def window_breakdowns():
+		"""Use the same project links when deduplicating in the combined and filtered views."""
+		if M.PROJECTS:
+			parts, events, _ = _metrics._project_usage(stats_rows, usage_events)
+			return _metrics._project_windows(parts, events, pricing)
+		return _collect_window_breakdowns(stats_rows + _metrics._native_runs(usage_events, pricing))
+
 	# The 24 h / 7 d windows move with the clock: a minute bucket is part of the key. Sources: stats, token ledger, task ledger, pricing/category config.
 	usage_reports = _cached_part("window_breakdowns", (
-		_file_sig(os.path.join(M.STATE_DIR, "session-stats.jsonl"), M.LEDGER, M.ledger_path()), int(time.time() // 60),
-		json.dumps([M.CONFIG.get("pricing"), M.CONFIG.get("task_category_hints")], sort_keys=True, default=str)), lambda: _collect_window_breakdowns(stats_rows))
+		_file_sig(os.path.join(M.STATE_DIR, "session-stats.jsonl"), M.LEDGER, M.ledger_path(), M.PROCS, M.LOCK,
+		          os.path.join(M.STATE, "agent-runs.jsonl"), os.path.join(M.STATE, "codex-runs.jsonl")), hash(usage_events), int(time.time() // 60),
+		json.dumps([M.CONFIG.get("pricing"), M.CONFIG.get("task_category_hints")], sort_keys=True, default=str)),
+		window_breakdowns)
 	usage_windows = {key: dict(value) for key, value in usage_reports["windows"].items()}
 	quota_usage = {}
 	task_groups = [dict(row) for row in usage_reports["by_task_group"]]
-	for window, name in (("24h", "daily"), ("7d", "weekly")):
-		_metrics._add_unattributed(task_groups, name, store[window].values())
+	for window in ("24h", "7d"):
 		for pid, row in store[window].items():
-			for key in ("fresh", "total_in", "est_usd", "sessions"):
-				usage_windows[name][key] += row[key]
 			quota_usage.setdefault(pid, {}).update({"tokens_" + window: row["fresh"], "usd_" + window: row["est_usd"]})
-		usage_windows[name]["est_usd"] = round(usage_windows[name]["est_usd"], 2)
 
 	hourly_all = token_usage_30d_all[-24:]
 	hourly_by_prov = {prov: buckets[-24:] for prov, buckets in token_usage_30d_by_prov.items()}
@@ -1832,11 +1887,17 @@ def _collect_snapshot(live=None):
 		if card.get("id") == (master_prov or P.DEFAULT_PROVIDER):
 			card["master_context"], card["master_soft"] = limits["master_context"], limits["master_soft"]
 	sqlite_stats = _collect_sqlite_stats()
+	unread = {}
+	if M.PROJECTS:
+		posts, cursor = live["_inbox"]
+		for post in posts[int(cursor or 0):]:
+			owner = post.get("project_id", "home")
+			unread[owner] = unread.get(owner, 0) + 1
 	self_test = _provider_self_test(general_settings, stats_rows)
 	if self_test.get("changed"):
 		improvement_notes_detail = _collect_improvement_notes_detail()	# the self-test opened or closed notes
 	return {
-		**({"_stats_rows": stats_rows, "_usage_events": usage_events} if M.PROJECTS else {}),
+		**({"_stats_rows": stats_rows, "_usage_events": usage_events, "_unread": unread} if M.PROJECTS else {}),
 		**{k: v for k, v in live.items() if not k.startswith("_")},
 		"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
 		"general_settings": general_settings,
@@ -2014,8 +2075,9 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 	if not isinstance(after, str) or len(after) > 4000:
 		return False, {"error": "Dependencies must be a list such as T271, version 11.5.0"}
 	L = M._submod("ledger")
+	use_home_default = project is None and P.configured_project_name(M.CONFIG)
 	try:
-		project = L.task_project(L.PROJECT_UNDECIDED if project is None else project)
+		project = L.dashboard_task_project() if project is None else L.task_project(project)
 	except ValueError as ex:
 		return False, {"error": str(ex)}
 	clean_desc = str(description or "").strip()
@@ -2040,7 +2102,8 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 
 	env, lock = _master_env()
 	master_py = os.path.join(KIT_DIR, "master.py")
-	env["MASTER_TASK_PROJECT"] = project
+	if not use_home_default:
+		env["MASTER_TASK_PROJECT"] = project
 	ov_parts = [x for x in (clean_prov, clean_model) if x]
 	triage_note = (
 		f"Submitted via dashboard (override: {' / '.join(ov_parts)}) — awaiting master triage"

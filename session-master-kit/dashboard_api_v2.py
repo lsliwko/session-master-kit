@@ -295,12 +295,28 @@ def _task_models(t):
 	return [{"label": label, "strong": tier in ("top", "deep"), "title": " · ".join(title)}]
 
 
+def _configured_name():
+	"""Read the optional display name when the dashboard has a project configuration."""
+	config = getattr(getattr(D, "M", None), "CONFIG", {})
+	return D.P.configured_project_name(config) if "project_name" in config else None
+
+
 def _repo_name():
-	"""Folder name of this repository (the project shown for a task without a project); "Unassigned" when it is not known."""
+	"""Home display name or "Unassigned" when the home is unknown."""
 	try:
-		return os.path.basename(os.path.realpath(D.M.PROJECT)) or "Unassigned"
+		return _configured_name() or os.path.basename(os.path.realpath(D.M.PROJECT)) or "Unassigned"
 	except (AttributeError, TypeError):
 		return "Unassigned"
+
+
+def _row_project(row):
+	"""Format the home ID for display while preserving the stored label on the row."""
+	key = row.get("project_id")
+	label = row.get("project")
+	name = _configured_name()
+	if name and (key == "home" or (not key and label == os.path.basename(D.M.PROJECT))):
+		return name
+	return key or label or _repo_name()
 
 
 def _task_view(t):
@@ -317,7 +333,7 @@ def _task_view(t):
 	est_txt = fmt_dur(est) if est is not None else "no est"
 	if init_est is not None and est is not None and init_est != est:
 		est_txt += f" (was {fmt_dur(init_est)})"
-	parts = [t.get("project_id") or t.get("project") or _repo_name(), "Est " + est_txt]
+	parts = [_row_project(t), "Est " + est_txt]
 	if est and state not in ("done", "failed"):
 		try:
 			hint = D.M._submod("reporting").estimate_hint(t.get("category"), est)
@@ -391,7 +407,7 @@ def _task_times(t, done_at):
 			total = fmt_dur(max(0, end - time.mktime(time.strptime(started, "%Y-%m-%d %H:%M"))))
 		except ValueError:
 			pass
-	return {"project": t.get("project_id") or t.get("project") or _repo_name(), "started": started or (("Added " + added + " (no recorded start)") if added else "—"),
+	return {"project": _row_project(t), "started": started or (("Added " + added + " (no recorded start)") if added else "—"),
 	        "started_recorded": bool(started), "completed": completed, "total": total}
 
 
@@ -526,6 +542,7 @@ PANELS = (
 _PANEL_BY_ID = {pid: fn for pid, _title, fn in PANELS}
 LIVE_PANELS = ("context", "tasks", "questions", "processes", "locks", "refusals", "test-timings")
 _VIEW_PANELS = (set(_PANEL_BY_ID) - {"usage", "savings"}) | {"usage-recent", "usage-history"}
+_PROJECT_PANELS = _VIEW_PANELS - {"providers", "notes"}
 _VIEW_OPTIONS = {
 	"height": ("small", "medium", "large", "extra_large"), "wide": bool, "limit": int,
 	"sortBy": ("weekly", "daily", "group", "agent", "provider", "est_usd", "fresh", "total_in", "sessions",
@@ -538,7 +555,7 @@ _PANEL_VIEW_OPTIONS = {
 	"providers": {"showAll": bool, "settingsOpen": bool, "showUsage": bool},
 	"usage-recent": _USAGE_VIEW_OPTIONS, "usage-history": _USAGE_VIEW_OPTIONS,
 	"activities": {"range": ("24h", "7d", "30d", "all"), "model": "digest"},
-	"tasks": {"group": ("active", "blocked", "question", "waiting", "paused", "prerelease", "all"), "project": "digest",
+	"tasks": {"group": ("active", "blocked", "question", "waiting", "paused", "prerelease", "all"),
 	          "onlyProvider": "providers", "showRecent": bool, "recentOpen": bool, "recentLimit": int, "hidePaused": bool},
 	"questions": {"onlyBookmarks": bool},
 	"processes": {"runningOnly": bool, "doneOpen": bool},
@@ -594,6 +611,8 @@ def _clean_view(settings):
 			dropped.append(path)
 			return None
 		rules = {**_VIEW_OPTIONS, **_PANEL_VIEW_OPTIONS.get(panel, {})}
+		if panel in _PROJECT_PANELS:
+			rules["project"] = "digest"
 		return fields(values, path, lambda key, value, child: option(rules.get(key), value, child))
 
 	def panel_ids(value, path):
@@ -700,9 +719,12 @@ def _page_assets():
 def get_meta(ctx, _query):
 	"""Page bootstrap data: project, versions, server id, providers, panels and the option lists of every form. Reads no snapshot, so
 	the page frame appears at once while the first data collection after a start is still running."""
+	name = _configured_name()
 	return {
 		"projects": {k: r["name"] for k, r in D.M.PROJECTS.rows.items()} if getattr(D.M, "PROJECTS", None) else {},
-		"project": os.path.basename(D.M.PROJECT), "project_key": _project_key(), "kit_version": ctx["kit_version"],
+		"project": D.P.home_project_name(D.M.PROJECT, D.M.CONFIG), "project_key": _project_key(), "kit_version": ctx["kit_version"],
+		**({"project_name": name, "project_folder": os.path.basename(D.M.PROJECT),
+		    "default_project": D.M._submod("ledger").dashboard_task_project()} if name else {}),
 		"server_id": ctx["server_id"], "page_version": _page_assets()[0], "restart_error": ctx.get("restart_error", ""),
 		"repository_url": D._view.REPOSITORY_URL,
 		"refresh_seconds": D.REFRESH_SECONDS, "providers": _provider_list(),
@@ -715,14 +737,14 @@ def get_meta(ctx, _query):
 	}
 
 
-def _scope(snap, query):
+def _scope(snap, query, panels=None):
 	"""Select registered rows without modifying shared cached snapshots."""
 	key = query.get("project", [""])[0]
 	if not key or key == "all":
 		return snap
 	if not D.M.PROJECTS or key not in D.M.PROJECTS.rows:
 		raise ApiError(400, "bad_request", "unknown project")
-	return D.project_snapshot(snap, key)
+	return D.project_snapshot(snap, key, panels)
 
 
 def get_panels(ctx, query):
@@ -736,7 +758,7 @@ def get_panels(ctx, query):
 		if sep and spec:
 			known[spec] = ver
 	snap = _live_snapshot() if all(spec in LIVE_PANELS for spec in ids) else _snapshot()
-	snap = _scope(snap, query)
+	snap = _scope(snap, query, {spec.partition(":")[0] for spec in ids})
 	panels = {}
 	for spec in ids:
 		try:
@@ -755,12 +777,12 @@ def get_panels(ctx, query):
 def get_panel(_ctx, _query, spec):
 	"""One panel's data."""
 	spec = urllib.parse.unquote(spec)
-	return panel_data(_scope(_live_snapshot() if spec in ("refusals", "test-timings") else _snapshot(), _query), spec)
+	return panel_data(_scope(_live_snapshot() if spec in ("refusals", "test-timings") else _snapshot(), _query, {spec.partition(":")[0]}), spec)
 
 
 def get_usage(_ctx, query):
 	"""Token usage of ?range=24h|7d|14d|30d&provider=all|<provider id>."""
-	return _usage(_scope(_snapshot(), query), [query.get("range", ["24h"])[0], query.get("provider", ["all"])[0]])
+	return _usage(_scope(_snapshot(), query, {"usage"}), [query.get("range", ["24h"])[0], query.get("provider", ["all"])[0]])
 
 
 def _find_task(snap, tid):
@@ -779,6 +801,7 @@ def get_task(_ctx, _query, tid):
 	task, is_open = _find_task(snap, tid)
 	# Archived answers have no row in the live Questions panel. Resolve them only on opening the task.
 	missing = set(task.get("answered_questions") or [])
+	missing.update(q["id"] for q in task.get("linked_questions", []) if q["state"] == "answered")
 	if missing:
 		missing.difference_update(q["id"] for q in snap.get("other_questions") or [])
 		if missing:
@@ -794,7 +817,7 @@ def get_task(_ctx, _query, tid):
 
 def get_tasks(_ctx, _query):
 	"""Open and recently completed tasks (list form)."""
-	return _panel_tasks(_scope(_live_snapshot(), _query), [])
+	return _panel_tasks(_scope(_live_snapshot(), _query, {"tasks"}), [])
 
 
 def _find_question(qid, detail=None):
@@ -813,8 +836,18 @@ def _find_question(qid, detail=None):
 	raise ApiError(404, "not_found", "question Q%d not found" % n)
 
 
-def get_question(_ctx, _query, qid):
-	"""One question, its picture metadata and any available answer controls."""
+def _question_paths(thread):
+	"""Use the recorded project folder for relative paths, including on a shared dashboard."""
+	registry = D.M.PROJECTS
+	project_id = thread.get("project_id", "home")
+	if registry and project_id not in registry.rows:
+		return None
+	project = registry.folder(project_id) if registry else D.M.PROJECT
+	return D.M._submod("question_paths").QuestionPaths(project)
+
+
+def get_question(_ctx, query, qid):
+	"""One question, its linked message text, picture metadata and available answer controls."""
 	thread = {}
 	block, is_open = _find_question(qid, thread)
 	ledger = D.M._submod("ledger")
@@ -823,6 +856,10 @@ def get_question(_ctx, _query, qid):
 	if D.M.PROJECTS:
 		q["project_id"] = thread.get("project_id", "home")
 	q.update({key: thread[key] for key in ("starter", "turn", "messages", "revision", "bookmarked", "exchange_count")})
+	if query is not None:
+		paths, cache = _question_paths(thread), {}
+		if paths is not None:
+			q["messages"] = [dict(msg, parts=paths.parts(msg["text"], cache)) for msg in q["messages"]]
 	q["fields"] = [f for f in q["fields"] if f["key"] != "Conversation"]
 	pictures = [row for row, _ in ledger.q_picture_entries(block, dimensions=True)]
 	if q["approval"]:
@@ -853,9 +890,32 @@ def get_question_picture(_ctx, query, qid, index):
 	raise ApiError(404, "not_found", "This picture no longer exists or is unavailable.")
 
 
+def post_question_open_path(ctx, body, qid, handler=None):
+	"""Open a saved message's scoped local path on the dashboard host."""
+	_require_server(ctx, handler, body)
+	reference = body.get("reference")
+	if set(body) != {"server_id", "reference"} or not isinstance(reference, str) or not 1 <= len(reference) <= 4000:
+		raise ApiError(400, "bad_request", "expected server_id and a path reference")
+	thread = {}
+	_find_question(qid, thread)
+	paths = D.M._submod("question_paths")
+	if not any(reference == candidate for msg in thread["messages"]
+	           for _, _, _, candidate in paths.references(msg["text"])):
+		raise ApiError(404, "not_found", "This path is not in the question.")
+	try:
+		scope = _question_paths(thread)
+		if scope is None:
+			raise ValueError("The question's project folder is unavailable.")
+		return 200, {"action": scope.open(reference)}
+	except ValueError as ex:
+		raise ApiError(404, "not_found", str(ex))
+	except OSError:
+		raise ApiError(503, "unavailable", "Could not open this path on the dashboard host.")
+
+
 def get_questions(_ctx, _query):
 	"""Open questions."""
-	return _panel_questions(_scope(_live_snapshot(), _query), [])
+	return _panel_questions(_scope(_live_snapshot(), _query, {"questions"}), [])
 
 
 INBOX_FILTERS = ("all", "unread", "read")
@@ -932,7 +992,7 @@ def _db_description(db):
 def get_database(_ctx, _query, name):
 	"""One SQLite database with tables, indexes, recent queries and a one-line description of its content."""
 	name = urllib.parse.unquote(name)
-	for db in (_snapshot().get("sqlite") or {}).get("dbs") or []:
+	for db in (_scope(_snapshot(), _query, {"sqlite"}).get("sqlite") or {}).get("dbs") or []:
 		if db.get("name") == name:
 			return dict(db, description=_db_description(db))
 	raise ApiError(404, "not_found", "unknown database " + name)
@@ -1122,7 +1182,7 @@ def _known_provider(provider):
 
 
 def _require_server(ctx, handler, body):
-	"""Server-control and comment actions: Origin must be this dashboard and body.server_id must match."""
+	"""Require this dashboard's Origin and a matching body.server_id for sensitive actions."""
 	host = handler.headers.get("Host") or ""
 	if (handler.headers.get("Origin") or "") != "http://" + host:
 		raise ApiError(403, "forbidden", "this action requires the dashboard origin")
@@ -1255,6 +1315,7 @@ ROUTES = (
 	("POST", r"/questions", post_question),
 	("GET", r"/questions/" + _SEG, get_question),
 	("GET", r"/questions/" + _SEG + r"/pictures/" + _SEG, get_question_picture),
+	("POST", r"/questions/" + _SEG + r"/open-path", post_question_open_path),
 	("PATCH", r"/questions/" + _SEG + r"/bookmark", patch_question_bookmark),
 	("POST", r"/questions/" + _SEG + r"/(answer|close|followup|project|topic|review|export)", post_question_action),
 	("PATCH", r"/settings", patch_settings),
@@ -1275,7 +1336,7 @@ ROUTES = (
 	("POST", r"/kit/upgrade", post_kit_upgrade),
 	("POST", r"/server/(restart|shutdown)", post_server_action),
 )
-_NEEDS_HANDLER = (post_note_comment, post_server_action, post_kit_upgrade, post_index_update)
+_NEEDS_HANDLER = (post_note_comment, post_server_action, post_kit_upgrade, post_index_update, post_question_open_path)
 
 
 def _match(method, route):
@@ -1337,7 +1398,7 @@ def _serve_page(handler, route):
 	body = files[name]
 	if name == "index.html":	# the static title gets the project name, so that tabs of several projects differ without the script
 		import html
-		project = os.path.basename(D.M.PROJECT)
+		project = D.P.home_project_name(D.M.PROJECT, D.M.CONFIG)
 		if project and project.encode("utf-8") not in body.split(b"</title>")[0]:
 			body = body.replace(b"<title>", ("<title>%s · " % html.escape(project)).encode("utf-8"), 1)
 		settings = json.dumps(get_view_settings(None, None), separators=(",", ":")).replace("<", "\\u003c")

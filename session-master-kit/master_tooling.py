@@ -1591,6 +1591,19 @@ def tooling_main(cmd, args):
 		        "blocks": parse_tasks(pv["blocks"]) if pv["blocks"] else None}
 		kw["pictures"] = pictures
 		q_add(" ".join(args), prov=prov, batch=pv["batch"], project=project, **{k: v for k, v in kw.items() if v})
+	elif cmd == "q-picture":
+		_submod("ledger").q_add_pictures(item_number(args[0]), args[1:])
+	elif cmd == "q-edit":
+		import argparse
+		parser = argparse.ArgumentParser(prog="master.py q-edit", add_help=False, allow_abbrev=False)
+		parser.add_argument("number", metavar="N")
+		for flag, label in (("title", "T"), ("default", "D"), ("project", "NAME"), ("text", "QUESTION")):
+			parser.add_argument("--" + flag, metavar=label)
+		fields = vars(parser.parse_args(args))
+		number = fields.pop("number")
+		if not re.fullmatch(r"[Qq]?[0-9]+", number) or all(value is None for value in fields.values()):
+			parser.error("provide a question number and at least one field to edit")
+		_submod("ledger").q_edit(item_number(number), **fields)
 	elif cmd in ("q-ask", "q-reply"):
 		n = item_number(args.pop(0)) if cmd == "q-reply" else None
 		literal = []

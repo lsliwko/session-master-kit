@@ -6,6 +6,9 @@
 // earlier one. In each folder the first existing name wins: session-master-config.json, session-master.json,
 // session-master.example.json. Paths are relative to the project root unless they are absolute or start with "~".
 {
+	// Optional display name and default task and question label for the home project.
+	// project_name: "Workspace",
+
 	// ---- State and file locations -------------------------------------------------------------------------------------
 
 	// Folder for the machine-local state (master lock, inbox, process registry, indexes, stats ledger).

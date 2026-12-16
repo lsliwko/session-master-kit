@@ -21,8 +21,9 @@ def check_projects():
 			(root / "docs" / "guide.md").write_text("# Heading\n\nSharedWord " + text + "\n")
 			(root / "src").mkdir()
 			(root / "src" / "sample.py").write_text("def shared_symbol():\n    return '" + text + "'\n")
-		config = {"projects": {"extra": {"folder": str(code), "rules": ["rules.md"]}}, "code_search": {"roots": ["src"]}}
-		(kit / "session-master-config.json").write_text(json.dumps(config))
+		config = {"project_name": "Fixture Home", "projects": {"extra": {"folder": str(code), "rules": ["rules.md"]}}, "code_search": {"roots": ["src"]}}
+		config_path = kit / "session-master.json"
+		config_path.write_text(json.dumps(config))
 		env = {k: v for k, v in os.environ.items() if not any(x in k for x in ("MASTER", "PROJECT_DIR", "RAG_DIR", "CODE_SEARCH", "SMK_", "SESSION_ID"))}
 		env.update(HOME=str(base), USERPROFILE=str(base), SESSION_MASTER_DIR=str(state), SESSION_MASTER_PID=str(os.getpid()),
 		           MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1", MASTER_NO_BUILD_CHECK="1")
@@ -34,7 +35,8 @@ def check_projects():
 			assert not r.returncode, (tool, args, r.stdout, r.stderr)
 			return r.stdout
 
-		assert set(json.loads(run("master", "projects"))) == {"home", "extra"}
+		registry = json.loads(run("master", "projects"))
+		assert set(registry) == {"home", "extra"} and registry["home"]["name"] == "Fixture Home", registry
 		run("master", "claim", "fixture")
 		run("master", "t-add", "--project", "extra", "--title", "title", "details")
 		run("master", "brief", "work", "--task", "1")
@@ -52,7 +54,36 @@ def check_projects():
 			if kind == "docs":
 				assert "First" not in result["projects"][1]["text"] and "Second" not in result["projects"][0]["text"]
 		assert sorted(str(p.relative_to(code).as_posix()) for p in code.rglob("*")) == ["docs", "docs/guide.md", "src", "src/sample.py"]
-	return "PASS", "two roots, shared ledger and inbox, four local databases"
+		run("master", "t-add", "--title", "Home task", "details")
+		run("master", "q-add", "--title", "Home question", "details")
+		run("kit_cli", "tasks-add", "--dir", str(home), "--title", "Script task")
+		env["MASTER_TASK_PROJECT"] = "Explicit label"
+		run("master", "t-add", "--title", "Override task", "details")
+		run("master", "q-add", "--title", "Override question", "details")
+		del env["MASTER_TASK_PROJECT"]
+		config_path.write_text(json.dumps({"project_name": "Fixture Home"}))
+		run("master", "t-add", "--title", "Standalone task", "details")
+		run("master", "q-add", "--title", "Standalone question", "details")
+		snap = json.loads(run("dashboard", "--json"))
+		assert snap["project"] == "Fixture Home", snap["project"]
+		tasks = {row["title"]: row["project"] for row in snap["tasks_detail"]}
+		questions = {row["title"]: row["project"] for row in snap["questions_detail"]}
+		assert [tasks[name] for name in ("Home task", "Script task", "Override task", "Standalone task")] == [
+			"Fixture Home", "Fixture Home", "Explicit label", "Fixture Home"], tasks
+		assert [questions[name] for name in ("Home question", "Override question", "Standalone question")] == [
+			"Fixture Home", "Explicit label", "Fixture Home"], questions
+		config_path.write_text(json.dumps({"project_name": "extra", "projects": config["projects"]}))
+		run("master", "t-add", "--title", "Named home", "details")
+		run("master", "t-add", "--project", "extra", "--title", "Registered target", "details")
+		snap = json.loads(run("dashboard", "--json"))
+		tasks = {row["title"]: (row["project"], row["project_id"]) for row in snap["tasks_detail"]}
+		assert tasks["Named home"] == ("extra", "home") and tasks["Registered target"] == ("extra", "extra"), tasks
+		config_path.write_text("{}")
+		run("master", "t-add", "--title", "Unnamed home", "details")
+		snap = json.loads(run("dashboard", "--json"))
+		assert snap["project"] == "local"
+		assert any(row["title"] == "Unnamed home" and row["project"] == "local" for row in snap["tasks_detail"])
+	return "PASS", "two roots, four indexes, home name with and without a registry, and task/question defaults"
 
 
 CHECKS = [("project-registry", check_projects)]

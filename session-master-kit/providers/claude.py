@@ -814,7 +814,7 @@ class ClaudeProvider(Provider):
 		return n
 
 	def parse_events(self, fmt, path, include_timing=False, include_agents=False):
-		"""Yield the normalized events of a Claude Code JSONL transcript: requests, tool calls, tool results (OSError when unreadable).
+		"""Yield requests, tool calls, tool results and compaction boundaries from Claude JSONL (OSError when unreadable).
 
 		A request counts once per message id. With INCLUDE_TIMING every record first gives a "record" event with its timestamp.
 		Arguments that are no object are reported as "?" (also those of a result whose tool call is not in the file).
@@ -831,6 +831,8 @@ class ClaudeProvider(Provider):
 				ts, rtype = r.get("timestamp"), r.get("type")
 				if include_timing:
 					yield {"kind": "record", "ts": ts}
+				if self._compact_boundary(r) is not None:
+					yield {"kind": "compaction", "ts": ts}
 				m = r.get("message") or {}
 				if rtype == "assistant":
 					mid, u = m.get("id"), m.get("usage")

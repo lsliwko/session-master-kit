@@ -94,6 +94,15 @@ def test_record_named_by_task_number_counted_once():
 	assert sum(r["weekly_tokens"] for r in rows) == 1100 and rows[0]["weekly_runs"] == 1, rows
 
 
+def test_task_alias_of_an_exact_record_counts_once():
+	"""Legacy task-number aliases can duplicate a transcript already recorded by its host ID."""
+	stats = [dict(_stats("agent:T7 build:opus", 1500), agent_id="worker")]
+	ledger = [dict(time=TS, agent=name, tokens=1500, model="opus", from_stats=True, agent_id=aid)
+	          for name, aid in (("t7-build", "worker"), ("another-job", "t7"))]
+	rows = _rows(ledger, stats)
+	assert [(r["agent"], r["weekly_tokens"]) for r in rows] == [("t7-build", 1500)], rows
+
+
 def test_resumed_agent_recorded_twice_counted_once():
 	"""Two records of one transcript (the agent was resumed) count once; another agent of the same task keeps its own row."""
 	one, two = _stats("agent:T7 do the job:opus", 1500), _stats("agent:T7 review:sonnet", 400, "claude-sonnet-5-5")
@@ -186,6 +195,18 @@ def test_time_and_provider_limit_fallback():
 	assert sum(r["weekly_runs"] for r in rows) == 3, rows
 
 
+def test_missing_foreground_session_cannot_claim_an_unrelated_rollout():
+	"""A known but missing session and a shorter nested run both preclude a time-only match."""
+	path = os.path.join(M.STATE, "agent-runs.jsonl")
+	_write(path, [dict(job="t7-build", provider="gpt", session="missing")])
+	ledger = [dict(time=TS, agent="t7-build", provider="gpt", model="gpt-6.3-astra", tokens=1000, seconds=300)]
+	try:
+		assert sum(r["weekly_tokens"] for r in _rows(ledger, [_codex("other", 25)])) == 1025
+	finally:
+		_write(path, [])
+	assert sum(r["weekly_tokens"] for r in _rows(ledger, [_codex("child", 25, start_ago=750, duration=10)])) == 1025
+
+
 def test_exact_match_uses_transcript_window_and_splits_task_tokens():
 	"""A late ledger entry follows its transcript's window and retains its task split."""
 	sid = "12345678-1234-1234-1234-123456789abc"
@@ -223,6 +244,73 @@ def test_running_session_counts_in_the_windows_it_overlaps():
 	agent = out["by_agent"][0]
 	assert agent["weekly_tokens"] == 14000 and agent["daily_tokens"] == 7000 and agent["daily_runs"] == 1, out["by_agent"]
 	assert out["windows"]["daily"]["sessions"] == 1 and out["windows"]["weekly"]["sessions"] == 2, out["windows"]
+
+
+def test_unnamed_charge_does_not_duplicate_a_description_match():
+	"""A task event lacking an agent name and an equal transcript charge share a single credit."""
+	_write(M.LEDGER, [])
+	_write(M.ledger_path(), [dict(ts=TS, kind="t", event="add", id=7, category="code"),
+	                         dict(ts=TS, kind="t", event="tokens", id=7, tokens=123)])
+	try:
+		report = DM._collect_window_breakdowns([_stats("agent:T7 build", 123)])
+		assert sum(g["daily_tokens"] for g in report["by_task_group"]) == report["windows"]["daily"]["fresh"] == 123
+	finally:
+		_write(M.ledger_path(), [])
+
+
+def test_registry_prefix_description_and_master():
+	"""Direct host links beat descriptions. Embedded references and a parent's session ID cannot claim an agent."""
+	registry = [dict(kind="agent", agent="t8-worker", agent_id="child", tasks=[7]),
+	            dict(kind="agent", agent="t8-other", agent_id="other", project_id="elsewhere", tasks=[7])]
+	events = [dict(ts=TS, kind="t", event="add", id=n, category=c) for n, c in ((7, "code"), (8, "ui"), (9, "master"))]
+	stats = [dict(_stats("session", 500), session="main"), dict(_stats("agent:T8 ignored", 101), file="main/subagents/agent-child.jsonl", session="main"),
+	         dict(_stats("agent:T8 design", 202), agent_id="other"), dict(_stats("agent:see T7", 33), session="main")]
+	_write(M.LEDGER, [dict(time=TS, agent="t7-extra", tokens=55)])
+	_write(M.ledger_path(), events)
+	try:
+		with patch.object(M, "read_procs", return_value=registry):
+			report = DM._collect_window_breakdowns(stats)
+		assert "master" in M.T_CATEGORIES
+		groups = {g["group"]: g["daily_tokens"] for g in report["by_task_group"]}
+		assert groups == {"code": 156, "ui": 202, "master": 500, "unattributed": 33}, groups
+		assert sum(groups.values()) == report["windows"]["daily"]["fresh"]
+	finally:
+		_write(M.ledger_path(), [])
+
+
+def test_foreground_history_without_task_charges():
+	"""Repeated history entries name one rollout. A simultaneous master and an unlinked session stay separate."""
+	path = os.path.join(M.STATE, "codex-runs.jsonl")
+	_write(path, [dict(job="t7-build", session="worker")] * 2)
+	_write(M.LEDGER, [dict(time=TS, agent="t7-build", provider="gpt", model="gpt-6.3-astra", seconds=300, tasks=[7])])
+	_write(M.ledger_path(), [dict(ts=TS, kind="t", event="add", id=7, category="code")])
+	try:
+		with patch.object(M, "read_lock", return_value=dict(session_id="main")):
+			report = DM._collect_window_breakdowns([_codex("main", 500), _codex("rollout-2026-12-01T01-00-00-worker", 321), _codex("unknown", 9)])
+		groups = {g["group"]: g["weekly_tokens"] for g in report["by_task_group"]}
+		assert groups == {"code": 321, "master": 500, "unattributed": 9}, groups
+		assert report["windows"]["weekly"]["fresh"] == 830
+	finally:
+		_write(M.ledger_path(), [])
+		_write(path, [])
+
+
+def test_native_session_replaces_ledger_and_keeps_message_windows():
+	"""A linked native session replaces the ledger estimate once. Only the unknown session is unattributed."""
+	_write(M.LEDGER, [dict(time=TS, agent="worker", provider="opencode", tokens=999, tasks=[7])])
+	_write(M.ledger_path(), [dict(ts=TS, kind="t", event="add", id=7, category="test"),
+	                         dict(ts=TS, kind="t", event="tokens", id=7, agent="worker", tokens=999)])
+	native = [("opencode", (i, NOW - ago, sid, TMP, "m", amount, 0, 0, 8, 0.1))
+	          for i, (sid, ago, amount) in enumerate((("linked", 100, 50), ("linked", 120000, 60), ("unknown", 100, 5)))]
+	try:
+		with patch.object(M, "read_procs", return_value=[dict(kind="agent", agent="worker", agent_id="linked", tasks=[7])]):
+			report = DM._collect_window_breakdowns(DM._native_runs(native, None))
+		groups = {g["group"]: (g["daily_tokens"], g["weekly_tokens"], g["weekly_usd"]) for g in report["by_task_group"]}
+		assert groups == {"test": (50, 110, 0.2), "unattributed": (5, 5, 0.1)}, groups
+		for window, expected in (("daily", 55), ("weekly", 115)):
+			assert report["windows"][window]["fresh"] == sum(r[window + "_tokens"] for r in report["by_agent"]) == expected
+	finally:
+		_write(M.ledger_path(), [])
 
 
 def test_live_readonly_check_uses_candidate_dashboard():

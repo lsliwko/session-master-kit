@@ -5,8 +5,9 @@
 forward, owner = master skipped, old files skipped, failed post retried). Usage: python3 -I test-kit-master-state-units.py [KIT_ROOT]"""
 import atexit
 import importlib.util, io, json, os, shutil, subprocess, sys, tempfile, time, unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 TMP = tempfile.mkdtemp(prefix="kitmsu-")
@@ -288,6 +289,59 @@ class Registry(unittest.TestCase):
 		n, err = quiet(M.forward_done_reports)
 		self.assertEqual(n, 0)
 		self.assertNotIn("Traceback", err)
+
+
+class WorkSweep(unittest.TestCase):
+	"""Exercise sweep decisions and deletion with real registry entries in the temp project."""
+
+	def setUp(self):
+		"""Create one completed job with a closed linked task and a work folder."""
+		shutil.rmtree(STATE, ignore_errors=True)
+		self.root = Path(tempfile.mkdtemp(dir=TMP)).resolve()
+		self.work = self.root / "follow-up"
+		self.work.mkdir()
+		self.sweep = M._submod("work_sweep")
+		mocks = ExitStack()
+		self.addCleanup(mocks.close)
+		mocks.enter_context(patch.dict(M.TOOLING, {"agent_cache_dir": str(self.root)}))
+		mocks.enter_context(patch.object(M, "t_load", return_value=([], [])))
+		self.status = Path(status("sweep-follow-up", ""))
+		self.add()
+		self.prior_report = b"previous report\r\nSTATUS: DONE\r\n"
+		self.status.write_bytes(self.prior_report)
+		quiet(M.finish_agent, "follow-up", "agent-done")
+
+	def add(self):
+		"""Register the job with the owning session under the normal registry lock."""
+		return quiet(M.agent_add, "boss", "follow-up", "work", str(self.status), me=HOLDER.pid, tasks=[1], quiet=True)
+
+	def test_reregistration_protects_finished_jobs_folder(self):
+		"""Re-registering with the old report survives both a previously collected sweep and the next loop sweep."""
+		ctx = self.sweep.Context()
+		items, _ = self.sweep.collect(ctx)
+		self.assertTrue(items[0]["ok"])
+		old_run = M.read_procs()[0]["run_id"]
+		self.add()
+		entry, = M.read_procs()
+		self.assertNotEqual(entry["run_id"], old_run)
+		self.assertEqual(M.agent_state(entry), "RUNNING")
+		self.assertEqual(quiet(M.sync_status_done)[0], [])
+		self.assertTrue(self.status.read_bytes().startswith(self.prior_report))
+		self.assertEqual(self.sweep.apply(ctx, items)[:3], (0, 0, 0))
+		self.assertIsNone(self.sweep.loop_step())
+		self.assertTrue(self.work.is_dir())
+		self.status.write_bytes(b"new report\r\nSTATUS: DONE\r\n")
+		self.assertIn("removed 1 folder(s)", self.sweep.loop_step())
+		self.assertFalse(self.work.exists())
+
+	def test_live_worker_protects_finished_jobs_folder(self):
+		"""A worker that outlives its final report still protects the work folder."""
+		entry, = M.read_procs()
+		entry.update(worker_pid=HOLDER.pid, worker_lstart=M.proc_start_time(HOLDER.pid))
+		M.write_procs([entry])
+		self.assertEqual(M.agent_state(entry), "DONE")
+		self.assertIsNone(self.sweep.loop_step())
+		self.assertTrue(self.work.is_dir())
 
 
 if __name__ == "__main__":

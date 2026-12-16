@@ -9,7 +9,8 @@ const LIBS = { Alpine: 'Alpine.js', bootstrap: 'Tabler', echarts: 'ECharts', Sor
 const CDN_HOST = 'cdn.jsdelivr.net';
 const charts = new Map();	// chart DOM id -> ECharts instance (kept outside Alpine's reactive state)
 const LIVE = ['context', 'tasks', 'questions', 'processes', 'locks', 'refusals', 'test-timings'];	// matches LIVE_PANELS of the API
-const VIEW_FILTERS = [['tasks', 'project', ''], ['activities', 'model', 'all']];
+const PROJECT_PANELS = ['tasks', 'questions', 'context', 'efficiency', 'usage-recent', 'usage-history', 'task-groups', 'agents', 'activities', 'models', 'processes', 'locks', 'sqlite', 'refusals', 'test-timings'];
+const VIEW_FILTERS = [...PROJECT_PANELS.map(id => [id, 'project', '']), ['activities', 'model', 'all']];
 let viewPatch = {}, viewTimer, viewWrite = Promise.resolve();
 let opener = null;	// element that had the focus before the dialog opened; gets it back when the dialog closes
 if (!window.bootstrap && window.tabler) window.bootstrap = window.tabler.bootstrap;	// Tabler's bundle exports Bootstrap as tabler.bootstrap
@@ -292,6 +293,7 @@ document.addEventListener('alpine:init', function () {
         this.versionCheckedAt = performance.now();
         try { this.meta = await api('GET', '/meta'); } catch (e) { this.toast(e.message, 'danger'); setTimeout(() => this.init(), 5000); return; }	// retry: a failed first load must not leave the page dead
         this.loadLayout();
+        await this.restoreViewFilters().catch(function () {});
         this.$nextTick(() => this.mountGrid());
         setInterval(() => { this.now = Date.now(); this.checkVersion(); }, 1000);
         window.addEventListener('resize', function () { charts.forEach(function (c) { c.resize(); }); });
@@ -423,18 +425,20 @@ document.addEventListener('alpine:init', function () {
       },
       async restoreViewFilters() {
         if (!window.crypto?.subtle) return;
+        let changed = false;
         for (const [panel, key] of VIEW_FILTERS) {
           const stored = this.opt(panel, key);
           if (!stored?.sha256) continue;
-          const labels = panel === 'tasks' ? this.projectOptions().map((p) => p.id) : this.d(panel)?.models || [];
+          const labels = key === 'project' ? this.projectOptions().map((p) => p.id) : this.d(panel)?.models || [];
           if (!labels.length) continue;
           const digests = await Promise.all(labels.map(viewDigest));
           const index = digests.indexOf(stored.sha256);
           if (index >= 0 && this.opt(panel, key) === stored) {
             this.layout.opts[panel][key] = labels[index];
-            if (key === 'project' && this.projectParam()) this.refresh();
+            if (key === 'project' && this.projectParam(panel)) changed = true;
           }
         }
+        if (changed && this.seq) this.refresh();
       },
       isHidden(id) { return Array.isArray(this.layout.hidden) && this.layout.hidden.includes(id); },
       toggleHidden(id) {
@@ -456,7 +460,7 @@ document.addEventListener('alpine:init', function () {
       },
       panelHeight(p) { const height = this.opt(p.id, 'height'); return HEIGHTS.includes(height) ? height : p.height || 'medium'; },
       panelClass(p) { return 'panel-' + this.panelHeight(p).replace('_', '-') + (this.isWide(p) ? ' panel-wide' : '') + (p.chart ? ' panel-chart' : '')
-        + (!this.error && !this.panels[this.spec(p)] ? ' panel-waiting' : ''); },	// no data yet: app.css shows "Loading…"
+        + (!this.error && !this.panels[this.panelKey(p)] ? ' panel-waiting' : ''); },	// no data yet: app.css shows "Loading…"
       mountGrid() {
         const grid = document.getElementById('grid');
         const order = Array.isArray(this.layout.order) ? this.layout.order.filter((id) => ORDER.includes(id)) : [];
@@ -482,6 +486,7 @@ document.addEventListener('alpine:init', function () {
       spec(p) {
         return p.data === 'usage' ? 'usage:' + this.opt(p.id, 'range', p.range) + ':' + this.opt(p.id, 'provider', 'all') : (p.data || p.id);
       },
+      panelKey(p) { return this.spec(p) + this.projectParam(p.id); },
       refreshInterval() {
         const value = this.layout.refresh;
         return Number.isInteger(value) && value >= 0 && value <= 86400 ? value : this.meta.refresh_seconds;
@@ -491,12 +496,11 @@ document.addEventListener('alpine:init', function () {
         const seconds = this.refreshInterval();
         if (seconds > 0) this.timer = setTimeout(() => { if (document.hidden) this.pending = true; else this.refresh(); }, seconds * 1000);
       },
-      // Two requests: the live panels (tasks, questions, context, ...) first, then the statistics, which can take seconds. The second one
-      // asks for the context again: its token figures are renewed together with the statistics.
+      // Batch by project within each phase. Context is refreshed again with the statistics.
       async refresh() {
         clearTimeout(this.timer);
-        const specs = Array.from(new Set(PANELS.filter((p) => !this.isHidden(p.id)).flatMap((p) => [this.spec(p)].concat(p.also || [])).concat(OVERVIEW)));
-        const known = specs.filter((s) => this.panels[s]).map((s) => s + '=' + this.panels[s].version);
+        const specs = PANELS.filter(p => !this.isHidden(p.id) || OVERVIEW.includes(p.id)).map(p => p.id);
+        const known = this.panels;
         const seq = ++this.seq;
         const ok = await this.load(specs.filter((s) => LIVE.includes(s)), known, seq)
           && await this.load(specs.filter((s) => s === 'context' || !LIVE.includes(s)), known, seq);
@@ -504,18 +508,32 @@ document.addEventListener('alpine:init', function () {
         if (ok) this.error = '';
         this.schedule();
       },
-      // One aggregate read; false when it failed or a newer refresh started meanwhile. A failure keeps the data of every panel.
-      async load(specs, known, seq) {
-        if (!specs.length) return true;
+      // Equal chart ranges can have different owners. Cache versions and responses under the same scoped key.
+      async load(ids, known, seq) {
+        const batches = new Map();
+        for (const id of ids) {
+          const panel = PANELS.find(p => p.id === id), query = this.projectParam(id);
+          if (!batches.has(query)) batches.set(query, new Set());
+          const specs = batches.get(query);
+          specs.add(this.spec(panel));
+          for (const extra of panel.also || []) specs.add(extra);
+        }
+        const results = await Promise.all(Array.from(batches, ([query, specs]) => {
+          const versions = [...specs].filter(s => known[s + query]).map(s => s + '=' + known[s + query].version);
+          return this.loadBatch([...specs], versions, seq, query);
+        }));
+        return results.every(Boolean);
+      },
+      async loadBatch(specs, known, seq, query) {
         try {
-          const res = await api('GET', '/panels?ids=' + encodeURIComponent(specs.join(',')) + '&known=' + encodeURIComponent(known.join(',')) + this.projectParam());
+          const res = await api('GET', '/panels?ids=' + encodeURIComponent(specs.join(',')) + '&known=' + encodeURIComponent(known.join(',')) + query);
           if (seq !== this.seq) return false;	// an older answer must not overwrite a newer one
           if (this.serverChanged(res)) return false;
           Object.keys(res.panels).forEach((s) => {
             const p = res.panels[s];
-            if (!p.unchanged) { this.panels[s] = p; this.receivedAt[s] = Date.now(); }
+            if (!p.unchanged) { this.panels[s + query] = p; this.receivedAt[s + query] = Date.now(); }
           });
-          if (res.panels.questions && !res.panels.questions.unchanged) this.refreshQuestion();
+          if (res.panels.questions && (!res.panels.questions.unchanged || this.projectParam('questions'))) this.refreshQuestion();
           this.restoreViewFilters().catch(function () {});
           this.generatedAt = res.generated_at;
           this.online = true;
@@ -552,11 +570,11 @@ document.addEventListener('alpine:init', function () {
       reloadPage() { location.reload(); },
       d(id) {
         const p = PANELS.find(function (x) { return x.id === id; });
-        const entry = this.panels[this.spec(p)];
+        const entry = this.panels[this.panelKey(p)];
         return entry ? entry.data : null;
       },
 
-      extra(spec) { return this.panels[spec] ? this.panels[spec].data : null; },	// data of an `also` panel
+      extra(spec) { return this.panels[spec + this.projectParam('efficiency')]?.data || null; },	// data of an `also` panel
 
       // ---- overview: the strip at the top and the tab title use the same numbers (null = not loaded) ----
       overview() {
@@ -591,7 +609,6 @@ document.addEventListener('alpine:init', function () {
       // A counter leads to a list with the same number of rows: filters that hide some of them are cleared.
       goToQuestions() {
         this.showClosed = false;
-        if (this.opt('tasks', 'project', '')) this.setOpt('tasks', 'project', '');
         this.goTo('questions');
       },
       goToTasks(group) {
@@ -733,7 +750,7 @@ document.addEventListener('alpine:init', function () {
         if (s.kind === 'task') await this.openTask(s.id);
         else if (s.kind === 'question' || s.kind === 'addQuestion') {
           if (s.kind === 'question') await this.openQuestion(s.id);
-          else this.openModal('addQuestion', { answer: '', project: s.project || this.UNDECIDED, topic: '' });
+          else this.openModal('addQuestion', { answer: '', project: s.project || this.defaultProjectChoice(), topic: '' });
           setTimeout(() => {
             if (this.modal.kind !== s.kind || this.modal.question?.id !== s.id) return;
             this.modal.answer = s.answer;
@@ -749,16 +766,55 @@ document.addEventListener('alpine:init', function () {
       },
 
       // ---- tasks ----
-      // Project filter of the Tasks panel: also applied to questions and recently completed tasks; no project = this repository's project.
-      UNDECIDED: '(master decides)',	// label of a task or question added without a project (ledger.PROJECT_UNDECIDED); shown under every project filter
-      projectParam() {
-        const key = this.opt('tasks', 'project', '');
-        return key && Object.hasOwn(this.meta.projects || {}, key) ? '&project=' + encodeURIComponent(key) : '';
+      // The global value is derived from saved panel choices, including hidden panels.
+      projectPanels() { return this.meta.projects?.home ? PROJECT_PANELS : ['tasks', 'questions']; },
+      projectChoice(id) {
+        const value = this.opt(id, 'project', '');
+        if (typeof value !== 'string') return '';
+        return this.meta.projects?.home ? (Object.hasOwn(this.meta.projects, value) ? value : '') : this.displayProject(value);
       },
-      projectTag(x) { return this.meta.projects?.home && x.project_id ? '[' + x.project_id + '] ' : ''; },
-      projectOf(x) { return x.project_id || x.project || this.meta.project; },
-      inProject(x) {
-        const p = this.opt('tasks', 'project', '');
+      globalProject() {
+        const choices = new Set(this.projectPanels().map(id => this.projectChoice(id)));
+        return choices.size === 1 ? choices.values().next().value : null;
+      },
+      setGlobalProject(value) {
+        if (!isViewObject(this.layout.opts)) this.layout.opts = {};
+        for (const id of this.projectPanels()) {
+          this.layout.opts[id] = { ...this.layout.opts[id], project: value };
+        }
+        this.saveLayout();
+        this.refresh();
+      },
+      // Native options keep project names as text. Rebuild only when the available projects change.
+      syncProjectSelect(select, id) {
+        const choices = this.projectOptions(), signature = JSON.stringify(choices);
+        if (select.dataset.choices !== signature) {
+          select.replaceChildren(new Option('All projects', ''), ...choices.map(p => new Option(p.label, p.id)));
+          if (!id) select.add(new Option('Mixed', '__mixed__'));
+          select.dataset.choices = signature;
+        }
+        const value = id ? this.projectChoice(id) : this.globalProject();
+        if (!id) {
+          const mixed = select.lastElementChild;
+          mixed.disabled = true;
+          mixed.hidden = value !== null;
+        }
+        if (value === null) select.selectedIndex = select.options.length - 1;
+        else select.value = value;
+      },
+      UNDECIDED: '(master decides)',	// label of a task or question added without a project (ledger.PROJECT_UNDECIDED); shown under every project filter
+      projectParam(id, first = false) {
+        const key = PROJECT_PANELS.includes(id) && this.projectChoice(id);
+        return key && Object.hasOwn(this.meta.projects || {}, key) ? (first ? '?' : '&') + 'project=' + encodeURIComponent(key) : '';
+      },
+      displayProject(key) {
+        const home = this.meta.projects?.home ? 'home' : this.meta.project_folder;
+        return key === home && this.meta.project_name ? this.meta.project_name : key;
+      },
+      projectTag(x) { return this.meta.projects?.home && x.project_id ? '[' + this.displayProject(x.project_id) + '] ' : ''; },
+      projectOf(x) { return x.project_id || this.displayProject(x.project) || this.meta.project; },
+      inProject(x, panel = 'tasks') {
+        const p = this.projectChoice(panel);
         return !p || this.projectOf(x) === p || this.projectOf(x) === this.UNDECIDED;
       },
       catLabel(c) { return c === 'kit' ? 'Session Master Kit' : cap(c); },
@@ -770,13 +826,23 @@ document.addEventListener('alpine:init', function () {
         const items = (t ? t.open.concat(t.recent_done) : []).concat(q ? q.open.concat(q.other || []) : []);
         return Array.from(new Set(items.map((x) => this.projectOf(x)))).sort().map(n => ({ id: n, label: this.projectLabel(n) }));
       },
-      projectLabel(name) { return name === this.UNDECIDED ? 'Master decides' : name; },
-      projectNames(current) {
-        return Array.from(new Set([this.UNDECIDED].concat(this.projectOptions().map(p => p.id).concat(this.meta.project, current).sort())));
+      defaultProjectChoice() { return this.meta.default_project ? '' : this.UNDECIDED; },
+      projectLabel(name) {
+        if (name === this.UNDECIDED) return 'Master decides';
+        return name === '' ? this.meta.default_project : this.displayProject(name);
+      },
+      projectNames(current, adding = false) {
+        const home = this.meta.projects?.home && this.meta.project_name ? 'home' : this.meta.project;
+        const names = new Set([this.UNDECIDED].concat(this.projectOptions().map(p => p.id).concat(home, current).sort()));
+        if (adding && this.meta.default_project) {
+          names.add('');
+          if (current !== home && this.meta.default_project === this.projectLabel(home)) names.delete(home);
+        }
+        return Array.from(names);
       },
       // Every word of the search box must occur in the number, title, project, category, note or last updater.
       inSearch(t) {
-        const text = ['T' + t.id, t.title, this.projectOf(t), this.catLabel(t.category), t.note, t.updated_by].join(' ').toLowerCase();
+        const text = ['T' + t.id, t.title, this.projectOf(t), this.displayProject(this.projectOf(t)), this.catLabel(t.category), t.note, t.updated_by].join(' ').toLowerCase();
         return this.taskQuery.toLowerCase().split(/\s+/).every(function (w) { return text.indexOf(w) >= 0; });
       },
       // Open tasks after the project, provider and search filters, before the state filter.
@@ -811,6 +877,7 @@ document.addEventListener('alpine:init', function () {
         const opts = this.layout.opts.tasks;
         this.layout.opts.tasks = { ...(isViewObject(opts) ? opts : {}), group: 'all', project: '', onlyProvider: '' };
         this.saveLayout();
+        this.refresh();
       },
       recentShown() {
         const d = this.d('tasks');
@@ -823,8 +890,8 @@ document.addEventListener('alpine:init', function () {
         const closed = this.showClosed || onlyBookmarks ? other.filter(q => q.turn === 'closed').sort((a, b) => b.id - a.id) : [];
         const rows = this.showClosed && !onlyBookmarks ? closed
           : other.filter(q => q.turn === 'answered').concat(d.open, other.filter(q => q.turn === 'master'));
-        if (onlyBookmarks) return rows.concat(closed).filter(q => q.bookmarked && this.inProject(q));
-        return rows.filter(q => this.inProject(q));
+        if (onlyBookmarks) return rows.concat(closed).filter(q => q.bookmarked && this.inProject(q, 'questions'));
+        return rows.filter(q => this.inProject(q, 'questions'));
       },
       questionGroups() {
         const groups = new Map();
@@ -839,7 +906,7 @@ document.addEventListener('alpine:init', function () {
       taskPct(t) {
         const est = Number(t.est_seconds);
         if (t.progress_source !== 'time' || ['in_progress', 'review'].indexOf(t.state) < 0 || !(est > 0)) return t.progress_pct || 0;
-        const elapsed = Number(t.elapsed_seconds || 0) + (this.now - (this.receivedAt.tasks || this.now)) / 1000;
+        const elapsed = Number(t.elapsed_seconds || 0) + (this.now - (this.receivedAt['tasks' + this.projectParam('tasks')] || this.now)) / 1000;
         return Math.max(0, Math.min(99, Math.round(elapsed * 100 / est)));
       },
       dbColor(status) { return { ok: 'green', warn: 'yellow' }[status] || 'red'; },
@@ -915,10 +982,10 @@ document.addEventListener('alpine:init', function () {
         return rows;
       },
       openTaskForm(task) {
-        const t = task || {}, project = t.project || (task ? this.meta.project : this.UNDECIDED);
+        const t = task || {}, project = t.project || (task ? this.meta.project : this.defaultProjectChoice());
         this.openModal('taskForm', {
           editing: task ? t.id : null, version: t.edit_version, est_seconds: t.est_seconds,
-          projects: this.projectNames(project),
+          projects: this.projectNames(project, !task),
           form: { title: t.title || '', description: t.task || '', after: t.after || '', importance: t.importance || 'medium', category: t.category || '',
             est: this.estText(t.est_seconds), project: project, new_project: '', provider: t.override_provider || '', model: t.override_model || '', only_provider: t.only_provider || '' },
         });
@@ -941,7 +1008,10 @@ document.addEventListener('alpine:init', function () {
         if (f.project === '+') f.project = f.new_project.trim();
         delete f.new_project;
         if (this.modal.editing) this.submitModal('PATCH', '/tasks/' + this.modal.editing, Object.assign(f, { version: this.modal.version }));
-        else this.submitModal('POST', '/tasks', f);
+        else {
+          if (f.project === '' && this.meta.default_project) delete f.project;
+          this.submitModal('POST', '/tasks', f);
+        }
       },
       openClose(kind, id, title) { this.openModal('close', { revision: this.modal.question?.revision, target: kind, id: id, title: title || '', outcome: 'done', text: '' }); },
       submitClose() {
@@ -954,7 +1024,7 @@ document.addEventListener('alpine:init', function () {
       // ---- questions ----
       questionProject(q) {
         const project = this.projectOf(q);
-        return project === this.UNDECIDED ? this.meta.project + ' (Master decides)' : project;
+        return project === this.UNDECIDED ? this.meta.project + ' (Master decides)' : this.displayProject(project);
       },
       /** Find the current panel summary for a conversation. */
       questionRow(n) {
@@ -965,6 +1035,17 @@ document.addEventListener('alpine:init', function () {
         const archived = this.modal.task?.archived_question_projects?.[n];
         const q = this.questionRow(n) || (archived && { project: archived });
         return 'Q' + n + (q ? ' · ' + this.questionProject(q) : '');
+      },
+      /** Omit questions already displayed as blockers or in the dialog's waiting list. */
+      taskQuestionLinks(task, dialog = false) {
+        const shown = new Set(task.blocked_by || []);
+        if (dialog && !shown.size) {
+          for (const n of task.waiting_questions || []) shown.add('Q' + n);
+        }
+        return (task.linked_questions || []).filter(q => !shown.has('Q' + q.id));
+      },
+      taskQuestionRef(q) {
+        return this.questionRef(q.id) + (q.state === 'open' ? ' (Open)' : ' (Answered or closed)');
       },
       questionState(q) {
         return { master: 'Waiting for master', answered: 'Answered', author: 'Your turn', closed: 'Closed' }[q.turn];
@@ -980,15 +1061,15 @@ document.addEventListener('alpine:init', function () {
           if (item?.id === q.id) item.bookmarked = saved.bookmarked;
         }
       },
-      async refreshQuestion() {
+      async refreshQuestion(force = false) {
         const m = this.modal;
         if (m.kind !== 'question' || this.hiding) return;
         const q = m.question, row = this.questionRow(q.id);
-        if (row?.revision === q.revision) {
+        if (!force && row?.revision === q.revision && row.attachment_count === q.attachment_count) {
           q.bookmarked = row.bookmarked;
           return;
         }
-        if (!row && !q.bookmarked) return;
+        if (!force && !row && !q.bookmarked && !this.projectParam('questions')) return;
         try {
           const next = await api('GET', '/questions/' + q.id);
           if (this.modal !== m || next.revision < m.question.revision) return;
@@ -1030,6 +1111,7 @@ document.addEventListener('alpine:init', function () {
           q.project = project;
           if (q.project_id) q.project_id = Object.hasOwn(this.meta.projects, project) ? project : 'home';
           q.revision++;
+          if (q.project_id) await this.refreshQuestion(true);
         } else if (!saved) {
           select.value = m.question.project;
           this.refresh();
@@ -1041,7 +1123,7 @@ document.addEventListener('alpine:init', function () {
         if (m.kind === 'addQuestion') {
           if (await this.act('POST', '/questions', { text, project: m.project || undefined, topic: m.topic || undefined })) {
             this.showClosed = false;
-            if (m.project && !this.inProject(m)) this.setOpt('tasks', 'project', '');
+            if ((m.project || this.meta.default_project) && !this.inProject(m, 'questions')) this.setOpt('questions', 'project', '');
             this.closeModal();
           }
           return;
@@ -1055,6 +1137,12 @@ document.addEventListener('alpine:init', function () {
       },
       questionPictureUrl(picture) {
         return API + '/questions/' + this.modal.question.id + '/pictures/' + picture.index;
+      },
+      /** Open a saved path on the dashboard host without changing the question or its draft. */
+      async openQuestionPath(reference) {
+        try {
+          await api('POST', '/questions/' + this.modal.question.id + '/open-path', { reference, server_id: this.meta.server_id });
+        } catch (e) { this.toast(e.message, 'danger'); }
       },
       // Splits a text at its question numbers ("waits for Q15"), so the page can show each number as a link to the question dialog.
       questionParts(text) {
@@ -1246,7 +1334,7 @@ document.addEventListener('alpine:init', function () {
       async loadInbox() {
         const m = this.modal;
         try {
-          const data = await api('GET', '/inbox?filter=' + m.filter + '&limit=' + m.limit + this.projectParam());
+          const data = await api('GET', '/inbox?filter=' + m.filter + '&limit=' + m.limit + this.projectParam('context'));
           if (this.modal === m && data.filter === m.filter && data.limit === m.limit) { m.data = data; m.error = ''; }
         } catch (e) { if (this.modal === m) m.error = e.message; }
       },
@@ -1261,7 +1349,7 @@ document.addEventListener('alpine:init', function () {
         this.submitModal('POST', '/notes/' + this.modal.note.note_id + '/comments', { text: this.modal.text, fence: n.fence, server_id: this.meta.server_id }, 'Comment saved');
       },
       async openDb(name) {
-        try { this.openModal('db', { db: await api('GET', '/sqlite/databases/' + encodeURIComponent(name)) }); } catch (e) { this.toast(e.message, 'danger'); }
+        try { this.openModal('db', { db: await api('GET', '/sqlite/databases/' + encodeURIComponent(name) + this.projectParam('sqlite', true)) }); } catch (e) { this.toast(e.message, 'danger'); }
       },
 
       // ---- server ----

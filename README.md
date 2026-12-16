@@ -8,7 +8,7 @@
 ![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-64748b)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-4f46e5)](LICENSE)
 
-**Version 11.5.0** · [Quick start](#quick-start) · [Dashboard](#dashboard) · [Manual](INSTRUCTIONS.md) · [Plugins](PLUGINS.md) · [Changelog](CHANGELOG.md)
+**Version 11.6.0** · [Quick start](#quick-start) · [Dashboard](#dashboard) · [Manual](INSTRUCTIONS.md) · [Plugins](PLUGINS.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
@@ -217,6 +217,7 @@ panel settings and colour scheme. A new browser or address starts with the view 
 - **See** the context size of the master and its agents, tokens by hour, task and agent, estimated cost, cache hit rate, search
   statistics, running processes and file locks.
 - **Act** on tasks and questions: add, start, prioritize, close, answer and comment. Use **After** to wait for a task or kit version, or **Block on question** to wait for an existing or new question. The Tasks panel groups these dependencies under **Blocked by** and links the task and question numbers.
+- **Open local paths** from a question or reply. Use an absolute path, a home-relative path such as `~/notes.txt`, or a path relative to the question's project. Quote paths with spaces or use Markdown links such as `[Draft](<docs/first draft.md>)`. The dashboard host opens folders in its file manager and files in their default viewer. Scripts and executables reveal their containing folder. The link target must exist inside the project or the dashboard user's home.
 - **Configure** providers, model tiers, context limits and quota thresholds.
 
 The charts and provider cards include local GitHub Copilot CLI and OpenCode usage for the project. A signed-in GitHub CLI supplies

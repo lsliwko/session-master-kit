@@ -44,10 +44,65 @@ class Conversations(unittest.TestCase):
 			saved = {"layout": {"opts": {"tasks": {"group": group}}}}
 			self.assertEqual(self.client.api._clean_view(saved), (saved, []))
 
+	def test_edit(self):
+		"""CLI edits update the dashboard and history without changing the question number or posting."""
+		name = "edit-preview.gif"
+		(Path(F.PROJ) / name).write_bytes(b"GIF89a\x01\0\x01\0")
+		n = self.ledger.q_add("Original prompt?", title="Original title", project="First",
+		                      pictures=[name], prov={"task": 1}, topic="Planning")
+		path = "/%d" % n
+		before = self.call(path)
+		inbox = self.ledger.M.read_inbox()
+		text = "Which view? (a) list (b) grid\n- Status: still part of the prompt"
+		F.cli("q-edit", "Q%d" % n, "--title", "Updated title", "--default", "a", "--project", "Second", "--text", text, check=True)
+		current = self.call(path)
+		self.assertEqual((current["id"], current["title"], current["project"], current["default"], current["question"]),
+		                 (n, "Updated title", "Second", "(a) list", text))
+		for field in ("status", "asked", "topic", "tasks", "pictures", "turn", "exchange_count"):
+			self.assertEqual(current[field], before[field], field)
+		self.assertEqual(current["messages"], [dict(before["messages"][0], text=text, parts=[{"text": text}])])
+		self.assertEqual(current["revision"], before["revision"] + 1)
+		self.call(path + "/answer", {"answer": "old", "revision": before["revision"]}, 409)
+
+		F.cli("q-edit", n, "--text", "Which density? (a) dense (b) sparse", check=True)
+		self.assertEqual(self.call(path)["default"], "(a) list")
+		F.cli("q-edit", n, "--default", "b", check=True)
+		self.assertEqual(self.call(path)["default"], "(b) sparse")
+		F.cli("q-edit", n, "--default", "", check=True)
+		self.assertEqual(self.call(path)["default"], "")
+		self.assertEqual(self.ledger.M.read_inbox(), inbox)
+		history = F.cli("q-history", n, check=True)[1]
+		self.assertRegex(history, rf"Q{n} add [^\n]*\btitle=Original title")
+		self.assertRegex(history, rf"Q{n} edit [^\n]*\btitle=Updated title")
+		self.assertEqual(history.count(f"Q{n} edit "), 4)
+		show = F.cli("q-show", n, check=True)[1]
+		self.assertIn(f"### Q{n} | Updated title", show)
+		self.assertIn("\n- Question: Which density? (a) dense (b) sparse\n", show)
+
+	def test_edit_open_guard(self):
+		"""The write guard rejects answered and superseded questions and permits edits after reopening."""
+		n = self.ledger.q_add("Old prompt?", title="Old title")
+		other = self.ledger.q_add("New prompt?", title="New title", supersedes=n)
+		ledger_file = Path(F.ENV["MASTER_LEDGER_FILE"])
+		before = ledger_file.read_bytes()
+		for number in (3, n):
+			rc, out = F.cli("q-edit", number, "--title", "Rejected")
+			self.assertTrue(rc and f"Q{number} is not open" in out, out)
+		rc, out = F.cli("q-edit", other, "--title", "Extra\n- Status: invalid")
+		self.assertTrue(rc and "Invalid value for --title" in out, out)
+		self.assertEqual(ledger_file.read_bytes(), before)
+
+		self.ledger.q_answer(other, "First answer")
+		self.ledger.item_reopen("q", other, text="Reopened prompt?")
+		F.cli("q-edit", other, "--text", "Revised prompt?", check=True)
+		detail = self.call("/%d" % other)
+		self.assertEqual((detail["id"], detail["open"], detail["question"]), (other, True, "Revised prompt?"))
+		self.assertEqual([m["text"] for m in detail["messages"]], ["New prompt?", "First answer", "Revised prompt?"])
+
 	def test_archived_projects(self):
 		"""Task details resolve only the missing question projects, including an unlabeled archive entry."""
 		api = self.client.api
-		task = {"id": 1, "answered_questions": [3, 41, 42]}
+		task = {"id": 1, "answered_questions": [3, 41], "linked_questions": [{"id": 42, "state": "answered"}]}
 		snap = {"tasks_detail": [task], "other_questions": [{"id": 3}]}
 		label = "Release planning " + "x" * 100
 		blocks = {41: "### Q41 | Old\n- Project: " + label + "\n", 42: "### Q42 | Legacy\n"}
@@ -56,6 +111,45 @@ class Conversations(unittest.TestCase):
 		lookup.assert_called_once_with({41, 42})
 		self.assertEqual(detail["archived_question_projects"], {"41": label, "42": "fixproj"})
 		self.assertNotIn("archived_question_projects", task)
+
+	def test_task_question_links(self):
+		"""CLI links appear in task lists and details, including after answering and archiving."""
+		_, out = F.cli("q-add", "--task", "7,5", "--title", "Review", "Ready?", check=True)
+		n = int(re.search(r"added Q(\d+)", out)[1])
+
+		def get(path):
+			"""Read task data through the dashboard dispatcher without a socket."""
+			code, _, raw = self.client.request("GET", "/api/v2/tasks" + path)
+			self.assertEqual(code, 200, raw[:500])
+			return json.loads(raw)["data"]
+
+		def check(state, blockers):
+			"""Compare the list rows and detail for the same question and state."""
+			expected = [{"id": n, "state": state}]
+			rows = get("")
+			self.assertEqual(next(t for t in rows["open"] if t["id"] == 7)["linked_questions"], expected)
+			self.assertEqual(next(t for t in rows["recent_done"] if t["id"] == 5)["linked_questions"], expected)
+			detail = get("/7")
+			self.assertEqual(detail["linked_questions"], expected)
+			self.assertEqual(detail["blocking_questions"], blockers)
+
+		check("open", [])
+		F.cli("t-block", 7, "--on", "Q%d" % n, check=True)
+		check("open", [n])
+		F.cli("q-answer", n, "Ready", check=True)
+		check("answered", [])
+		self.assertFalse(self.call("/%d" % n)["open"])
+
+		archived = [ev for ev in self.ledger.ledger_events() if ev["kind"] == "q" and ev["id"] == n]
+		folder = Path(F.DOCS) / "task-link-archive"
+		path = folder / "ledger.jsonl"
+		F.write_jsonl(path, [ev for ev in self.ledger.ledger_events() if ev not in archived] +
+		              [{"kind": "q", "event": "watermark", "id": n, "max_id": n}])
+		F.write_jsonl(folder / "archive" / "ledger-2026-01.jsonl", archived)
+		with patch.dict(os.environ, MASTER_LEDGER_FILE=str(path), MASTER_TASKS_FILE=str(folder / "t.md"),
+		                MASTER_QUESTIONS_FILE=str(folder / "q.md")):
+			check("answered", [])
+			self.assertFalse(self.call("/%d" % n)["can_set_project"])
 
 	def test_author(self):
 		"""Inbox, hooks and master queue survive acknowledgement, then clear on a reply."""
@@ -161,6 +255,8 @@ class Conversations(unittest.TestCase):
 			self.assertEqual(self.call("/41")["project"], "fixproj")
 			with self.assertRaises(SystemExit):
 				self.ledger.chat_write("ask", text="Needs import")
+			with self.assertRaisesRegex(SystemExit, "ledger-import"):
+				self.ledger.q_edit(41, title="Needs import")
 			events = [{"kind": "q", "event": "add", "id": 41, "title": "Original", "asked": "2020-02-03", "text": "Line\ntwo"}]
 			F.write_jsonl(env["MASTER_LEDGER_FILE"], events)
 			self.assertEqual(self.ledger.q_load()[1], [block])

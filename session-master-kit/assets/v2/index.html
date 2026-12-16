@@ -40,6 +40,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
     <div class="ms-auto d-flex gap-2 align-items-center flex-wrap">
       <button class="btn btn-sm btn-success" x-show="kitUpdate && kitUpdate.available" @click="upgrade()" :disabled="busy || (kitUpdate && kitUpdate.task_id)"
               x-text="kitUpdate && kitUpdate.task_id ? 'Upgrade queued · T' + kitUpdate.task_id : 'Upgrade to ' + (kitUpdate ? kitUpdate.latest : '')"></button>
+      <select class="form-select form-select-sm project-select" aria-label="Project for all panels" title="Set the project on all panels" x-effect="syncProjectSelect($el)" @change="setGlobalProject($event.target.value)"><option value="">All projects</option></select>
       <select class="form-select form-select-sm w-auto" aria-label="Refresh interval" :value="refreshInterval()" @change="layout.refresh = Number($event.target.value); saveLayout()">
         <option value="0">Refresh off</option><option value="5">5 s</option><option value="10">10 s</option>
         <option value="30">30 s</option><option value="60">60 s</option><option value="300">5 min</option>
@@ -89,7 +90,9 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
 
 <div data-panel="context" :class="panelClass(PANELS[0])" x-show="!isHidden('context')">
   <div class="card"><div class="card-header"><h3 class="card-title">Context window</h3>
-    <div class="card-actions"><button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'context' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+    <div class="card-actions d-flex gap-2 align-items-center">
+      <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('context')" x-effect="syncProjectSelect($el, 'context')" @change="setOpt('context','project',$event.target.value)"></select>
+      <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'context' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body">
     <template x-if="d('context')"><div x-data="{ c: () => d('context').context, m: () => d('context').master }">
       <div class="d-flex flex-wrap align-items-baseline column-gap-2 row-gap-1"><div class="h1 m-0" x-text="fmtK(c().last_tokens)"></div>
@@ -119,7 +122,9 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
 
 <div data-panel="efficiency" :class="panelClass(PANELS[1])" x-show="!isHidden('efficiency')">
   <div class="card"><div class="card-header"><h3 class="card-title">Efficiency</h3>
-    <div class="card-actions"><button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'efficiency' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+    <div class="card-actions d-flex gap-2 align-items-center">
+      <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('efficiency')" x-effect="syncProjectSelect($el, 'efficiency')" @change="setOpt('efficiency','project',$event.target.value)"></select>
+      <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'efficiency' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body">
     <template x-if="d('efficiency')"><div x-data="{ t: () => d('efficiency').totals, w: () => d('efficiency').usage_windows }">
       <div class="small text-secondary mb-1" title="Every session in the statistics file of this project">All time</div>
@@ -136,12 +141,9 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         <tbody><template x-for="k in ['daily','weekly']" :key="k"><tr x-show="w()[k]"><td x-text="cap(k)"></td><td x-text="fmtK((w()[k]||{}).fresh)"></td>
           <td x-text="fmtK((w()[k]||{}).total_in)"></td><td x-text="fmtUsd((w()[k]||{}).est_usd)"></td><td x-text="(w()[k]||{}).sessions"></td></tr></template></tbody></table>
     </div></template>
-    <template x-if="opt('efficiency','showSavings',true) && extra('savings')"><div class="mt-3" x-data="{ s: () => (extra('savings') || {}).savings || {} }">
+    <template x-if="opt('efficiency','showSavings',true) && extra('savings') && (!projectChoice('efficiency') || extra('savings').savings.estimated)"><div class="mt-3" x-data="{ s: () => (extra('savings') || {}).savings || {} }">
       <h4 class="mb-2">Guard savings</h4>
-      <div class="row g-2">
-        <div class="col-6"><div class="kpi-label">Verified saved</div><div class="h3 m-0" x-text="fmtK(s().tokens_saved) + ' · ' + fmtUsd(s().usd_saved)"></div></div>
-        <div class="col-6"><div class="kpi-label">Potential</div><div class="h3 m-0" x-text="fmtK(s().potential_tokens) + ' · ' + fmtUsd(s().potential_usd)"></div></div>
-      </div>
+      <div class="kpi-label">Potential savings</div><div class="h3 m-0" x-text="fmtK(s().potential_tokens) + ' · ' + fmtUsd(s().potential_usd)"></div>
       <div class="small text-secondary mt-1" x-text="'Events: ' + (s().reread || 0) + ' reread, ' + (s().tip || 0) + ' tip, ' + (s().context || 0) + ' context; ' + (s().priced || 0) + ' priced, ' + (s().estimated || 0) + ' estimated'"></div>
       <p class="small text-secondary mt-1 mb-0" x-show="(extra('savings') || {}).note" x-text="(extra('savings') || {}).note"></p>
     </div></template>
@@ -211,6 +213,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
 <div :data-panel="p.id" :class="panelClass(p)" x-show="!isHidden(p.id)">
   <div class="card"><div class="card-header"><h3 class="card-title" x-text="p.title"></h3>
     <div class="card-actions d-flex gap-2 align-items-center">
+      <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes(p.id)" x-effect="syncProjectSelect($el, p.id)" @change="setOpt(p.id,'project',$event.target.value)"></select>
       <select class="form-select form-select-sm w-auto" aria-label="Range" :value="opt(p.id,'range',p.range)" @change="setOpt(p.id,'range',$event.target.value)">
         <template x-for="r in meta.usage_ranges" :key="r.id"><option :value="r.id" x-text="r.label" :selected="r.id === opt(p.id,'range',p.range)"></option></template></select>
       <select class="form-select form-select-sm w-auto" aria-label="Provider" @change="setOpt(p.id,'provider',$event.target.value)">
@@ -230,7 +233,9 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
 
 <div data-panel="task-groups" :class="panelClass(PANELS[5])" x-show="!isHidden('task-groups')">
   <div class="card"><div class="card-header"><h3 class="card-title">Tokens by task group</h3>
-    <div class="card-actions"><button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'task-groups' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+    <div class="card-actions d-flex gap-2 align-items-center">
+      <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('task-groups')" x-effect="syncProjectSelect($el, 'task-groups')" @change="setOpt('task-groups','project',$event.target.value)"></select>
+      <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'task-groups' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body p-0">
     <table class="table table-sm table-striped card-table mb-0"><thead class="sticky-top"><tr><th>Group</th><th>Open</th><th>Done</th><th title="Tokens of runs that overlap the last 24 h; a run counts with all its tokens">24 h</th><th title="Tokens of runs that overlap the last 7 d; a run counts with all its tokens">7 d</th><th>24 h $</th><th>7 d $</th></tr></thead>
       <tbody><template x-for="r in limited(sorted(d('task-groups') ? d('task-groups').rows : [], 'task-groups'), 'task-groups')" :key="r.group"><tr>
@@ -241,7 +246,9 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
 
 <div data-panel="agents" :class="panelClass(PANELS[6])" x-show="!isHidden('agents')">
   <div class="card"><div class="card-header"><h3 class="card-title">Tokens by agent</h3>
-    <div class="card-actions"><button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'agents' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+    <div class="card-actions d-flex gap-2 align-items-center">
+      <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('agents')" x-effect="syncProjectSelect($el, 'agents')" @change="setOpt('agents','project',$event.target.value)"></select>
+      <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'agents' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body p-0">
     <table class="table table-sm table-striped card-table mb-0"><thead class="sticky-top"><tr><th>Agent</th><th>Model</th><th title="Tokens of runs that overlap the last 24 h; a run counts with all its tokens">24 h</th><th title="Tokens of runs that overlap the last 7 d; a run counts with all its tokens">7 d</th><th>Runs 24 h / 7 d</th></tr></thead>
       <tbody><template x-for="(r, i) in limited(sorted(d('agents') ? d('agents').rows : [], 'agents'), 'agents')" :key="i"><tr>
@@ -254,13 +261,14 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
 <div data-panel="activities" :class="panelClass(PANELS[7])" x-show="!isHidden('activities')">
   <div class="card"><div class="card-header"><h3 class="card-title">Activities</h3>
     <div class="card-actions d-flex gap-2">
+      <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('activities')" x-effect="syncProjectSelect($el, 'activities')" @change="setOpt('activities','project',$event.target.value)"></select>
       <select class="form-select form-select-sm w-auto" aria-label="Model" @change="setOpt('activities','model',$event.target.value)">
         <template x-for="m in (d('activities') ? d('activities').models : ['all'])" :key="m"><option :value="m" :selected="m === opt('activities','model','all')" x-text="m === 'all' ? 'All models' : m"></option></template></select>
       <select class="form-select form-select-sm w-auto" aria-label="Range" @change="setOpt('activities','range',$event.target.value)">
         <template x-for="r in ['24h','7d','30d','all']" :key="r"><option :value="r" :selected="r === opt('activities','range','all')" x-text="r === 'all' ? 'All time' : ((meta.usage_ranges.find(x => x.id === r) || {}).label || r)"></option></template></select>
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'activities' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body">
-    <template x-if="d('activities')"><div x-data="{ rows: () => ((d('activities').data[opt('activities','model','all')] || {})[opt('activities','range','all')] || []) }">
+    <template x-if="d('activities')"><div x-data="{ rows: () => ((d('activities').data[opt('activities','model','all')] || d('activities').data.all || {})[opt('activities','range','all')] || []) }">
       <template x-for="r in limited(rows(), 'activities')" :key="r.name"><div class="mb-2">
         <div class="d-flex small"><span x-text="r.name"></span><span class="ms-auto text-secondary" title="Tokens of the tool results, counted again for every later request that read them" x-text="fmtK(r.weight) + ' tokens'"></span></div>
         <div role="progressbar" :aria-label="'Share of ' + r.name" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="Math.round(100 * r.weight / Math.max(1, ...rows().map(x => x.weight)))" class="progress progress-sm"><div class="progress-bar bg-indigo" :style="'width:' + (100 * r.weight / Math.max(1, ...rows().map(x => x.weight))) + '%'"></div></div>
@@ -277,9 +285,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
     <span class="badge bg-purple-lt" title="Open tasks blocked on dependencies" x-show="d('tasks')" x-text="'Blocked ' + overview().blocked"></span>
   </h3>
     <div class="card-actions d-flex gap-2 align-items-center">
-      <select class="form-select form-select-sm w-auto" aria-label="Project" @change="setOpt('tasks','project',$event.target.value)">
-        <option value="">All projects</option>
-        <template x-for="pr in projectOptions()" :key="pr.id"><option :value="pr.id" :selected="pr.id === opt('tasks','project','')" x-text="pr.label"></option></template></select>
+      <select class="form-select form-select-sm project-select" aria-label="Project" x-show="projectPanels().includes('tasks')" x-effect="syncProjectSelect($el, 'tasks')" @change="setOpt('tasks','project',$event.target.value)"></select>
       <select class="form-select form-select-sm w-auto" aria-label="Only provider" title="Filter by the provider a task is bound to" @change="setOpt('tasks','onlyProvider',$event.target.value)">
         <option value="">Any provider</option><option value="*" :selected="opt('tasks','onlyProvider','') === '*'">Bound to a provider</option>
         <template x-for="p in meta.providers" :key="p.id"><option :value="p.id" :selected="p.id === opt('tasks','onlyProvider','')" x-text="'Only ' + p.label"></option></template></select>
@@ -329,6 +335,9 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         <div class="small text-secondary"><span x-text="t.view.parts.join(' · ')"></span>
           <span class="badge bg-teal-lt ms-1" x-show="t.view.tokens" :title="t.view.tokens && t.view.tokens.title" x-text="t.view.tokens && t.view.tokens.label"></span></div>
         <div class="small text-danger" x-show="t.only_provider_blocked" x-text="'Blocked: ' + t.only_provider_blocked"></div>
+        <div class="small" x-data="{ links: () => taskQuestionLinks(t) }" x-show="links().length">Questions
+          <template x-for="(q, i) in links()" :key="q.id"><span><span x-text="i ? ', ' : ''"></span><a :href="'#Q' + q.id" class="question-project" @click.prevent="openQuestion(q.id)" x-text="taskQuestionRef(q)"></a></span></template>
+        </div>
         <div class="small text-secondary task-note" x-show="t.note" :title="t.note" x-text="t.note"></div>
         </div>
       </div></template>
@@ -343,6 +352,9 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           <span class="badge bg-green-lt" :title="hint('state', t.state)" x-text="cap(t.state)"></span>
           <template x-for="m in t.view.models" :key="m.label"><span class="badge" :class="m.strong ? 'bg-orange-lt' : 'bg-indigo-lt'" :title="m.title || 'Model that worked on the task'" x-text="m.label"></span></template>
           <span class="badge bg-teal-lt" x-show="t.view.tokens" :title="t.view.tokens && t.view.tokens.title" x-text="t.view.tokens && t.view.tokens.label"></span>
+          <div class="small w-100" x-data="{ links: () => taskQuestionLinks(t) }" x-show="links().length">Questions
+            <template x-for="(q, i) in links()" :key="q.id"><span><span x-text="i ? ', ' : ''"></span><a :href="'#Q' + q.id" class="question-project" @click.prevent="openQuestion(q.id)" x-text="taskQuestionRef(q)"></a></span></template>
+          </div>
           <div class="small text-secondary w-100 times" x-text="timesText(t.times)"></div></div></template>
       </div>
     </details>
@@ -352,7 +364,8 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
 <div data-panel="questions" :class="panelClass(PANELS[9])" x-show="!isHidden('questions')">
   <div class="card"><div class="card-header"><h3 class="card-title" x-text="'Questions · ' + questionsShown().length"></h3>
     <div class="card-actions d-flex gap-2 align-items-center">
-      <button class="btn btn-sm btn-primary" @click="openModal('addQuestion', { answer: '', project: UNDECIDED, topic: '' })">+ Add question</button>
+      <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('questions')" x-effect="syncProjectSelect($el, 'questions')" @change="setOpt('questions','project',$event.target.value)"></select>
+      <button class="btn btn-sm btn-primary" @click="openModal('addQuestion', { answer: '', project: defaultProjectChoice(), topic: '' })">+ Add question</button>
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'questions' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body">
     <div class="d-flex flex-wrap gap-3 mb-1">
@@ -407,7 +420,9 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
 
 <div data-panel="models" :class="panelClass(PANELS[14])" x-show="!isHidden('models')">
   <div class="card"><div class="card-header"><h3 class="card-title">Agent results by model</h3>
-    <div class="card-actions"><button class="btn btn-sm btn-ghost-secondary gear" @click.prevent="openModal('panel', { pid: 'models' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+    <div class="card-actions d-flex gap-2 align-items-center">
+      <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('models')" x-effect="syncProjectSelect($el, 'models')" @change="setOpt('models','project',$event.target.value)"></select>
+      <button class="btn btn-sm btn-ghost-secondary gear" @click.prevent="openModal('panel', { pid: 'models' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body p-0"><table class="table table-sm table-striped card-table mb-0">
     <thead class="sticky-top"><tr><th>Provider / model</th><th>Kind</th><th>Runs</th><th>Judged</th><th>Good</th><th>Fixed</th><th>Partial</th><th>Bad</th><th>Median tokens</th><th>Median s</th><th>Recent notes</th></tr></thead>
     <tbody><template x-for="(r, i) in (d('models') ? d('models').rows : [])" :key="i"><tr>
@@ -422,6 +437,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
 <div data-panel="processes" :class="panelClass(PANELS[11])" x-show="!isHidden('processes')">
   <div class="card"><div class="card-header"><h3 class="card-title">Processes</h3>
     <div class="card-actions d-flex gap-2 align-items-center">
+      <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('processes')" x-effect="syncProjectSelect($el, 'processes')" @change="setOpt('processes','project',$event.target.value)"></select>
       <label class="form-check m-0"><input type="checkbox" class="form-check-input" :checked="opt('processes','runningOnly',false)" @change="setOpt('processes','runningOnly',$event.target.checked)"><span class="form-check-label">Running only</span></label>
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'processes' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body p-0">
@@ -442,7 +458,9 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
 
 <div data-panel="locks" :class="panelClass(PANELS[12])" x-show="!isHidden('locks')">
   <div class="card"><div class="card-header"><h3 class="card-title">File locks</h3>
-    <div class="card-actions"><button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'locks' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+    <div class="card-actions d-flex gap-2 align-items-center">
+      <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('locks')" x-effect="syncProjectSelect($el, 'locks')" @change="setOpt('locks','project',$event.target.value)"></select>
+      <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'locks' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body p-0">
     <table class="table table-sm card-table mb-0"><thead><tr><th>Path</th><th>Owner</th><th>PID</th></tr></thead>
       <tbody><template x-for="r in limited(d('locks') ? d('locks').rows : [], 'locks')" :key="r.path"><tr><td x-text="projectTag(r) + r.path"></td><td x-text="r.owner"></td><td x-text="r.pid"></td></tr></template></tbody></table>
@@ -453,7 +471,9 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
 
 <div data-panel="refusals" :class="panelClass(PANELS[15])" x-show="!isHidden('refusals')">
   <div class="card"><div class="card-header"><h3 class="card-title">Safety refusals by agent</h3>
-    <div class="card-actions"><button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'refusals' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+    <div class="card-actions d-flex gap-2 align-items-center">
+      <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('refusals')" x-effect="syncProjectSelect($el, 'refusals')" @change="setOpt('refusals','project',$event.target.value)"></select>
+      <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'refusals' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body">
     <template x-if="d('refusals')"><div>
       <p class="text-secondary mb-0" x-show="!d('refusals').groups.length">No safety refusals recorded.</p>
@@ -469,7 +489,9 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
 
 <div data-panel="test-timings" :class="panelClass(PANELS[16])" x-show="!isHidden('test-timings')">
   <div class="card"><div class="card-header"><h3 class="card-title">Test and CI durations</h3>
-    <div class="card-actions"><button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'test-timings' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+    <div class="card-actions d-flex gap-2 align-items-center">
+      <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('test-timings')" x-effect="syncProjectSelect($el, 'test-timings')" @change="setOpt('test-timings','project',$event.target.value)"></select>
+      <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'test-timings' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body">
     <template x-if="d('test-timings')"><div>
       <p class="text-secondary mb-0" x-show="!d('test-timings').rows.length">No test or CI timings recorded.</p>
@@ -487,13 +509,15 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
 
 <div data-panel="sqlite" :class="panelClass(PANELS[13])" x-show="!isHidden('sqlite')">
   <div class="card"><div class="card-header"><h3 class="card-title">SQLite</h3>
-    <div class="card-actions"><button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'sqlite' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+    <div class="card-actions d-flex gap-2 align-items-center">
+      <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('sqlite')" x-effect="syncProjectSelect($el, 'sqlite')" @change="setOpt('sqlite','project',$event.target.value)"></select>
+      <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'sqlite' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body">
     <template x-if="d('sqlite')"><div x-data="{ q: () => d('sqlite') }">
       <div class="small text-secondary" x-text="'SQLite ' + (q().sqlite_version || '') + ' · ' + (q().db_count || 0) + ' databases · ' + fmtBytes(q().total_bytes) + ' (WAL ' + fmtBytes(q().total_wal_bytes) + ') · ' + fmtK(q().total_rows) + ' rows · wasted ' + (q().wasted_pct || 0) + '% · queries ' + (q().total_queries || 0) + ' (errors ' + (q().total_errors || 0) + ') · avg ' + fmtMs(q().avg_query_ms || 0) + ' · p95 ' + fmtMs(q().p95_query_ms || 0)"></div>
       <table class="table table-sm table-hover mt-2"><thead><tr><th>Database</th><th>Size</th><th>Rows</th><th>Wasted</th><th>Queries</th><th>Avg</th><th>p95</th><th>Status</th></tr></thead>
         <tbody><template x-for="db in sorted(q().dbs, 'sqlite')" :key="db.name"><tr class="cursor-pointer" @click="openDb(db.name)">
-          <td><a href="#" @click.prevent.stop="openDb(db.name)" x-text="projectTag(db) + db.name"></a></td><td x-text="fmtBytes(db.total_bytes)"></td><td x-text="fmtK(db.total_rows)"></td><td x-text="(db.wasted_pct || 0) + '%'"></td>
+          <td><a href="#" @click.prevent.stop="openDb(db.name)" x-text="(db.shared ? '[Shared] ' : projectTag(db)) + db.name"></a></td><td x-text="fmtBytes(db.total_bytes)"></td><td x-text="fmtK(db.total_rows)"></td><td x-text="(db.wasted_pct || 0) + '%'"></td>
           <td x-text="db.query_count || 0"></td><td x-text="fmtMs(db.avg_query_ms)"></td><td x-text="fmtMs(db.p95_query_ms)"></td><td><span class="badge" :class="'bg-' + dbColor(db.status) + '-lt'" :title="hint('database', db.status)" x-text="cap(db.status)"></span></td></tr></template></tbody></table>
       <div class="small text-secondary mb-2" x-show="!(q().dbs || []).length">No databases.</div>
       <table class="table table-sm mb-0" x-show="Object.keys(q().rag_reads || {}).length"><thead><tr><th>RAG tool</th><th>Reads</th><th>Yield</th><th>Index reuse</th><th>Avg</th><th>Last refresh</th></tr></thead>
@@ -558,8 +582,8 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <div class="small mb-2" x-show="!modal.task.blocked_by?.length && (modal.task.waiting_questions || []).length">Waiting for
         <template x-for="(n, i) in (modal.task.waiting_questions || [])" :key="n"><span><span x-text="i ? ', ' : ''"></span><a href="#" class="question-project" @click.prevent="openQuestion(n)" x-text="questionRef(n)"></a></span></template>
       </div>
-      <div class="small mb-2" x-show="(modal.task.answered_questions || []).length">Answered or closed
-        <template x-for="(n, i) in (modal.task.answered_questions || [])" :key="n"><span><span x-text="i ? ', ' : ''"></span><a href="#" class="question-project" @click.prevent="openQuestion(n)" x-text="questionRef(n)"></a></span></template>
+      <div class="small mb-2" x-data="{ links: () => taskQuestionLinks(modal.task, true) }" x-show="links().length">Questions
+        <template x-for="(q, i) in links()" :key="q.id"><span><span x-text="i ? ', ' : ''"></span><a :href="'#Q' + q.id" class="question-project" @click.prevent="openQuestion(q.id)" x-text="taskQuestionRef(q)"></a></span></template>
       </div>
       <div class="d-flex align-items-center gap-2 mb-2" x-show.important="modal.task.progress_source !== 'none'"><div role="progressbar" aria-label="Progress of the task" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="taskPct(modal.task)" class="progress progress-sm flex-fill"><div class="progress-bar" :class="'bg-' + (modal.task.view ? modal.task.view.progress.color : 'blue')" :style="'width:' + taskPct(modal.task) + '%'"></div></div><span class="small text-nowrap" x-text="taskPct(modal.task) + '%'"></span></div>
       <div class="mb-2" x-show="modal.task.task"><div class="kpi-label">Task description</div><pre class="pre-wrap mb-0" x-text="modal.task.task"></pre></div>
@@ -617,7 +641,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <div class="col-12"><label class="form-label required">Title</label><input class="form-control" required maxlength="200" x-model="modal.form.title"></div>
       <div class="col-12"><label class="form-label">Description</label><textarea class="form-control" rows="4" maxlength="4000" x-model="modal.form.description"></textarea></div>
       <div class="col-12"><label class="form-label" for="task-after">After</label><input id="task-after" class="form-control" maxlength="4000" placeholder="T271, version 11.5.0" x-model="modal.form.after"></div>
-      <div class="col-md-4"><label class="form-label">Project</label><select class="form-select" x-model="modal.form.project"><template x-for="p in modal.projects" :key="p"><option :value="p" x-text="p"></option></template><option value="+">New project…</option></select>
+      <div class="col-md-4"><label class="form-label">Project</label><select class="form-select" x-model="modal.form.project"><template x-for="p in modal.projects" :key="p"><option :value="p" x-text="meta.project_name ? projectLabel(p) : p"></option></template><option value="+">New project…</option></select>
         <template x-if="modal.form.project === '+'"><input class="form-control mt-2" required maxlength="80" placeholder="Project name" aria-label="Project name" x-model="modal.form.new_project"></template></div>
       <div class="col-md-4"><label class="form-label">Priority</label><select class="form-select" x-model="modal.form.importance"><template x-for="p in meta.task_priorities" :key="p"><option :value="p" x-text="cap(p)"></option></template></select></div>
       <div class="col-md-4"><label class="form-label">Category</label><select class="form-select" x-model="modal.form.category"><option value="">(none)</option><template x-for="c in meta.task_categories" :key="c"><option :value="c" x-text="catLabel(c)"></option></template></select></div>
@@ -651,7 +675,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
     <div class="modal-body">
       <label class="form-label" for="question-project">Project</label>
       <select class="form-select mb-3" id="question-project" x-model="modal.project">
-        <template x-for="p in projectNames(modal.project)" :key="p"><option :value="p" :selected="p === modal.project" x-text="projectLabel(p)"></option></template>
+        <template x-for="p in projectNames(modal.project, true)" :key="p"><option :value="p" :selected="p === modal.project" x-text="projectLabel(p)"></option></template>
       </select>
       <label class="form-label" for="question-topic">Topic (optional)</label>
       <input id="question-topic" class="form-control mb-3" maxlength="120" x-model="modal.topic">
@@ -697,7 +721,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           :class="msg.side === 'author' ? 'align-self-end bg-blue-lt' : 'align-self-start bg-secondary-lt'">
           <div class="d-flex gap-2 flex-wrap small mb-1"><strong x-text="msg.side === 'author' ? 'Author' : 'Master'"></strong>
             <time :datetime="msg.time" :title="msg.time" x-text="msg.time.replace('T',' ').slice(0,16)"></time></div>
-          <div class="pre-wrap text-body" x-text="msg.text"></div>
+          <div class="pre-wrap text-body"><template x-for="(part,j) in (msg.parts || [{ text: msg.text }])" :key="j"><span><template x-if="part.reference"><a href="#" title="Open on the dashboard host" @click.prevent="openQuestionPath(part.reference)" x-text="part.text"></a></template><template x-if="!part.reference"><span x-text="part.text"></span></template></span></template></div>
         </div></template>
       </div>
       <div class="small mb-2" x-show="(modal.question.blocking_tasks || []).length">Blocks

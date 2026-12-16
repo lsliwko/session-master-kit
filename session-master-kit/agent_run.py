@@ -51,13 +51,7 @@ def _record(job, fields, reopen=False, new_run=False, expected_run=None):
 		if reopen:
 			path = Path(M.status_abspath(entry.get("status")) or Path(fields["work_dir"]) / "status.md")
 			path.parent.mkdir(parents=True, exist_ok=True)
-			with path.open("a+b") as status:
-				newline = b"\n"
-				if status.seek(0, os.SEEK_END):
-					status.seek(max(0, status.tell() - 8192))
-					if b"\r\n" in status.read():
-						newline = b"\r\n"
-				status.write(newline + (time.strftime("%Y-%m-%d %H:%M:%S") + " Follow-up started.").encode() + newline)
+			M._append_agent_restart(path)
 			entry["status"] = str(path)
 			for key in list(entry):
 				if key.startswith("done") or key in ("ended", "final", "orphaned", "archived", "finished", "finished_tokens",

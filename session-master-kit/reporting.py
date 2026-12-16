@@ -206,7 +206,9 @@ def report_data(lo, hi, overlap=False, events=None, stats_rows=None):
 				add("task", m, label(n), v)
 				add("category", m, cat(n), v)
 				add("kit", m, e.get("kit") or "before 10.2.0", v)
-			est = M.P.estimate_usd({"model": e.get("model"), "input": int(M._num(e.get("tokens")))}, M.CONFIG.get("pricing"))	# as the tasks panel
+			est = e.get("_run_usd")	# dashboard transcript or native message cost, including cache and output
+			if est is None:
+				est = M.P.estimate_usd({"model": e.get("model"), "input": int(M._num(e.get("tokens")))}, M.CONFIG.get("pricing"))
 			add("task", "usd", label(n), est)
 			add("category", "usd", cat(n), est)
 		elif e.get("event") == "spend":

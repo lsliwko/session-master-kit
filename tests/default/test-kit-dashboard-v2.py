@@ -114,7 +114,7 @@ for what, text, needles in (
 	 ["label: DEPENDENCY_BLOCK_LABEL", "goToTasks('blocked')", "t.blocked_by", "modal.task.blocked_by", "openDependency(ref)",
 	  "this.openQuestion(id) : this.openTask(id)", "openDependency(location.hash.slice(1))", "x-model=\"modal.form.after\""]),
 	("question rows and dialogs link to blocked tasks, with a preview of what answering will release", PAGE,
-	 ["q.blocking_tasks", "modal.question.blocking_tasks", "openTask(n)", "modal.question.answer_impact", "' still waits for '", "'Frees T'", "modal.task.answered_questions"]),
+	 ["q.blocking_tasks", "modal.question.blocking_tasks", "openTask(n)", "modal.question.answer_impact", "' still waits for '", "'Frees T'"]),
 	("task row: progress bar only with progress, other actions in a menu that is not clipped", PAGE, ['class="task-progress" x-show="taskPct(t) > 0"', """data-bs-popper-config='{"strategy":"fixed"}'"""]),
 	("processes: running first, finished ones folded with a count", APP + PAGE, ["running.concat(rows.filter", "'Finished (' + processesDone().length + ')'"]),
 	("pre-release task offers Resume (card and dialog)", PAGE, ["isResumable(t) ? 'resume' : 'pause'", "isResumable(modal.task) ? 'resume' : 'pause'"]),
@@ -234,6 +234,9 @@ ok('x-text="questionProject(q)"' in PAGE.split('data-panel="questions"', 1)[1].s
 ok('questionProject(q)' in PAGE.split('id="block-question"', 1)[1].split('</fieldset>', 1)[0]
    and 'questionRef(p.question)' in PAGE and 'questionRef(n)' in PAGE and 'archived_question_projects' in APP,
    "Task question choices, waits and answered links show the question project")
+ok(PAGE.count('x-text="taskQuestionRef(q)"') == 3 and PAGE.count('@click.prevent="openQuestion(q.id)" x-text="taskQuestionRef(q)"') == 3
+   and "filter(q => !shown.has('Q' + q.id))" in APP,
+   "Open and completed task rows and the task dialog link to question state without repeating blockers")
 ok("grid-auto-flow: row dense" in CSS and all(".panel-%s { grid-row: span %d; }" % row in CSS for row in (("small", 3), ("medium", 6), ("large", 9), ("extra-large", 12))),
    "T224: panels sit on a dense grid and each height is a whole number of grid rows")
 ok("const HEIGHTS = ['small', 'medium', 'large', 'extra_large'];" in APP and "'height',$event.target.value" in PAGE and "maxHeight" not in APP + PAGE and "'Full'" not in PAGE,
@@ -269,8 +272,9 @@ ok("' · fence '" not in PAGE and "Cold-cache spikes '" not in PAGE and "fmtK(r.
    and "'resets in '" in APP and "resetTitle(pc)" in PAGE, "T274: plain words, units and the time left until a quota reset")
 ok('x-for="p in modal.projects"' in PAGE and '<option value="+">New project…</option>' in PAGE and "if (f.project === '+') f.project = f.new_project.trim();" in APP,
    "Add Task and Edit dialogs: the project is a list of the current projects plus a new name")
-ok("UNDECIDED: '(master decides)'" in APP and "(task ? this.meta.project : this.UNDECIDED)" in APP and "this.projectOf(x) === this.UNDECIDED" in APP,
-   "Add Task starts with (master decides); such a task is shown under every project filter")
+ok("UNDECIDED: '(master decides)'" in APP and "(task ? this.meta.project : this.defaultProjectChoice())" in APP
+   and "this.meta.default_project ? '' : this.UNDECIDED" in APP and "this.projectOf(x) === this.UNDECIDED" in APP,
+   "Add Task uses the configured default and falls back to (master decides)")
 ok("catLabel(c) { return c === 'kit' ? 'Session Master Kit'" in APP and "showCategory(t)" in PAGE, "T212: category kit is shown as Session Master Kit, not repeated next to that project")
 ok("tokensText(a)" in PAGE and "contextText(a)" in PAGE and "a.tokens_total" in PAGE, "T213: sub-agent row and details show tokens used and context size (tokens left out when unknown)")
 ok("tokens_total" in read("dashboard.py"), "T213: snapshot sub-agent rows carry tokens_total and tokens_fresh")

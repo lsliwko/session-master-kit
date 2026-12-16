@@ -934,7 +934,7 @@ class Transcripts(Env):
 		self.assertEqual(G._parse_antigravity(os.path.join(TMP, "nothing.jsonl")), [])
 
 	def test_parse_gemini_cli(self):
-		"""Assistant messages become requests with the uncached input and thoughts added to the output, plus one tool_result per tool call."""
+		"""A request reports uncached input and output with thoughts, followed by its tool results."""
 		doc_ = {"messages": [
 			{"type": "user", "content": "q"},
 			"junk",
@@ -948,11 +948,11 @@ class Transcripts(Env):
 		]}
 		p = write(os.path.join(TMP, "g", "session-1.json"), json.dumps(doc_))
 		ev = G.parse_events("gemini-cli", p)
-		self.assertEqual([e["kind"] for e in ev], ["tool_result", "tool_result", "tool_result", "request", "request"])
-		self.assertEqual((ev[0]["tool"], ev[0]["chars"], ev[0]["args"]), ("Bash", 3, {"command": "ls"}))
-		self.assertEqual((ev[1]["tool"], ev[1]["args"], ev[1]["chars"]), ("Read", {}, len(json.dumps({"k": 1}))))
-		self.assertEqual((ev[2]["tool"], ev[2]["chars"]), ("WebFetch", 0))
-		req = ev[3]
+		self.assertEqual([e["kind"] for e in ev], ["request", "tool_result", "tool_result", "tool_result", "request"])
+		self.assertEqual((ev[1]["tool"], ev[1]["chars"], ev[1]["args"]), ("Bash", 3, {"command": "ls"}))
+		self.assertEqual((ev[2]["tool"], ev[2]["args"], ev[2]["chars"]), ("Read", {}, len(json.dumps({"k": 1}))))
+		self.assertEqual((ev[3]["tool"], ev[3]["chars"]), ("WebFetch", 0))
+		req = ev[0]
 		self.assertEqual((req["model"], req["input"], req["cache_read"], req["output"]), ("gm", 70, 30, 15))
 		self.assertEqual(len(req["tool_uses"]), 3)
 		self.assertEqual((ev[4]["input"], ev[4]["output"], ev[4]["tool_uses"]), (0, 0, []))
