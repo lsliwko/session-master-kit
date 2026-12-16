@@ -20,6 +20,8 @@ class AiderProvider(Provider):
 	SESSION_ENVS = ENVS
 	SESSION_ID_ENVS = ENVS
 	SUBAGENT_CLI = "aider --message"
+	EFFORT_LEVELS = ("low", "medium", "high")
+	EFFORT_FLAG = "--reasoning-effort"
 	TIERS = {"top": "sonnet", "mid": "deepseek-chat", "light": "gpt-5-mini", "deep": "opus"}
 	PRICING = {
 		"deepseek-chat": (0.27, 0.07, 0.27, 1.1),
@@ -34,6 +36,10 @@ class AiderProvider(Provider):
 	HELPER_PRIORITY = 6
 	MODEL_WINDOWS = {"deepseek": 128000}
 	DEFAULT_RULE = {"complexity": "medium", "instructions": "Git-scoped code edits and test fixes."}
+
+	def model_effort_levels(self):
+		"""Return the Aider aliases known to lack named reasoning levels."""
+		return dict.fromkeys(("sonnet", "opus", "deepseek-chat", "deepseek-reasoner", "r1"), ())
 
 	def detect_cmd(self, n, tail, stem):
 		"""True when the executable name N (with the script arguments TAIL, script file stem STEM) is Aider."""

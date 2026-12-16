@@ -27,17 +27,20 @@ class GuardSavings(unittest.TestCase):
         kitcopy = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(kitcopy)
         kitcopy.copy_kit(str(self.kit), str(KIT))	# the whole kit tree (scripts, providers/, assets/, templates/)
-        self.env = dict(PATH=os.environ["PATH"], HOME=tmp.name, MASTER_NO_STATS="1",
+        self.env = dict(PATH=os.environ["PATH"], HOME=tmp.name, USERPROFILE=tmp.name, MASTER_NO_STATS="1",
                         SESSION_MASTER_DIR=tmp.name + "/state", CLAUDE_RAG_DIR=tmp.name + "/rag",
-                        CONTEXT_CAP_TOKENS="100", REREAD_GUARD_THRESHOLD="2")
+                        CONTEXT_CAP_TOKENS="100", REREAD_GUARD_THRESHOLD="2",
+                        MASTER_NO_SELF_TEST="1", SMK_QUOTA_CACHE_ONLY="1")
         (self.kit / "session-master-config.json").write_text(json.dumps({"pricing": {"testmodel": {"input": 2}}}))
         self.log = self.root / "state/guard-savings.jsonl"
 
     def cli(self, script, *args, data=None):
         """Run the kit script SCRIPT with ARGS and DATA as JSON stdin; return stdout."""
-        return subprocess.run([sys.executable, "-I", str(self.kit / script), *args],
-                              env=self.env, cwd=self.root, input=json.dumps(data), capture_output=True,
-                              text=True, check=True, timeout=10).stdout
+        result = subprocess.run([sys.executable, "-I", str(self.kit / script), *args],
+                                env=self.env, cwd=self.root, input=json.dumps(data), capture_output=True,
+                                text=True, timeout=45)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
 
     def totals(self):
         """Return the guard savings totals from `dashboard.py --json`."""

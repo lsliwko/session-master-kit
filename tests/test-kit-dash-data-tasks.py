@@ -3,6 +3,7 @@
 and `/api/v2`; ids, states, projects, categories, tokens, cost, ordering, the API entries and the task_progress rows are
 asserted with exact values. T145 findings that are still wrong pin the CORRECT value and are listed as expected failures.
 Usage: python3 test-kit-dash-data-tasks.py KIT_PROJECT_ROOT"""
+import json
 import os
 import re
 import sqlite3
@@ -105,6 +106,25 @@ def test_api_cards():
 	               7: ("in_progress", "fixproj"), 5: ("done", "fixproj"), 6: ("done", "fixproj")}, got
 	assert len(d["recent_done"]) == 2 and len(d["open"]) == 5
 	assert sorted(r["id"] for r in d["open"] + d["recent_done"] if r["tokens_total"]) == [2, 5, 7]
+
+
+def test_api_task_loop_status_and_hints():
+	"""The dashboard displays no limit, a positive cap and the claimed path holding a task back."""
+	assert F.snapshot()["task_loop"]["label"] == "no limit"
+	config = os.path.join(F.KIT, "session-master-config.json")
+	claims = os.path.join(F.STATE, "file-locks.json")
+	tasks_view = F.ENV["MASTER_TASKS_FILE"]
+	with open(tasks_view, encoding="utf-8") as f:
+		tasks = f.read().replace("- Task: alpha text", "- Task: alpha text\n  Files: shared.py")
+	for limit, label in ((0, "no limit"), (2, "2")):
+		with F.changed_files({config: json.dumps(dict(F.CONFIG, task_loop={"max_parallel": limit, "require_quota": False})),
+		                      claims: json.dumps({"shared.py": {"owner": "test-owner", "pid": os.getpid()}}), tasks_view: tasks}):
+			status = F.api("/panels/tasks", fresh=True)["task_loop"]
+			assert (status["max_parallel"], status["label"]) == (limit, label), status
+			assert "task loop: waiting T1 — file conflict on shared.py held by test-owner" in status["hints"], status
+	with F.changed_files({config: json.dumps(dict(F.CONFIG, plugins={"disabled": ["task_progress"]}))}):
+		status = F.api("/panels/tasks", fresh=True)["task_loop"]
+		assert status["label"] == "no limit" and status["reason"] == "task loop disabled" and not status["hints"], status
 
 
 def test_api_titles_states_and_projects():

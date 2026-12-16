@@ -24,6 +24,8 @@ class OllamaProvider(Provider):
 	SESSION_ENVS = ("OLLAMA_SESSION_ID",)
 	SESSION_ID_ENVS = ("OLLAMA_SESSION_ID",)
 	SUBAGENT_CLI = "ollama run"
+	EFFORT_LEVELS = ("false", "true", "low", "medium", "high")
+	MODEL_ID_CASE_SENSITIVE = False
 	CLAIM_PRIORITY = 0	# asked first in infer_provider_from_model: `name:tag` ids are local models whatever the name says
 	LOCAL = True	# a local model server: no per-token price, models come from the server
 	TIERS = {"top": "qwen2.5-coder:32b", "mid": "qwen2.5-coder:14b", "light": "qwen2.5-coder:7b", "deep": "deepseek-r1:32b"}
@@ -76,6 +78,34 @@ class OllamaProvider(Provider):
 			if self._norm_local_model(m) == target:
 				return True
 		return False
+
+	def effort_args(self, model, effort):
+		"""Set the CLI's optional-value think flag without changing the model ID."""
+		return ["--think=" + effort] if effort else []
+
+	def model_effort_levels(self):
+		"""Return levels for installed tags of the GPT-OSS family."""
+		return {name: ("low", "medium", "high") for name in self.offered_models() if self._norm_local_model(name).split(":")[0] == "gpt-oss"}
+
+	def offered_models(self):
+		"""Read installed model names from local manifests without contacting the server."""
+		from pathlib import Path
+		from urllib.parse import urlsplit
+		try:
+			if not self._is_loopback_host(urlsplit(self._base_url()).hostname or ""):
+				return []
+			root = Path(os.environ.get("OLLAMA_MODELS") or "~/.ollama/models").expanduser() / "manifests"
+			models = set()
+			for path in root.glob("*/*/*/*"):
+				if path.is_file():
+					host, namespace, model, tag = path.relative_to(root).parts
+					name = "/".join(part for part in (host if host != "registry.ollama.ai" else "", namespace if namespace != "library" else "", model) if part)
+					models.add(name + ":" + tag)
+					if tag == "latest":
+						models.add(name)
+			return sorted(models)
+		except (OSError, ValueError, RuntimeError):
+			return []
 
 	def local_models(self, timeout=None):
 		"""Return (status, models) of the Ollama server through providers.probe_ollama_models (the name tests and plugins patch).

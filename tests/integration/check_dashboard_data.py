@@ -2,8 +2,10 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -138,16 +140,17 @@ def check_sanity():
 
 
 def check_live_readonly():
-	"""Read-only run of `dashboard.py --json` against the real project state: sanity and internal consistency."""
+	"""Read-only run of the candidate dashboard against real project state: sanity and internal consistency."""
 	import itlib
 	proj = itlib.PROJECT
-	kit = os.path.join(proj, "session-master-kit")
-	dash = os.path.join(kit, "dashboard.py")
-	if not os.path.isfile(dash):
-		dash = os.path.join(D.KIT, "dashboard.py")
 	env = {k: v for k, v in os.environ.items() if k not in ("SESSION_MASTER_DIR", "CLAUDE_MASTER_DIR")}	# the real state folder, not the runner's temp one
 	env.update(SESSION_MASTER_PROJECT_DIR=proj, CLAUDE_PROJECT_DIR=proj, MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_SELF_TEST="1", SMK_QUOTA_CACHE_ONLY="1")
-	r = subprocess.run([sys.executable, "-I", dash, "--json"], env=env, cwd=proj, capture_output=True, timeout=150)
+	# An installed session-master-kit directory always uses its parent as the project.
+	with tempfile.TemporaryDirectory(prefix="candidate-dashboard-", dir=itlib.TMP) as tmp:
+		kit = os.path.join(tmp, "kit")
+		shutil.copytree(D.KIT, kit, ignore=shutil.ignore_patterns(".state", "__pycache__"))
+		dash = os.path.join(kit, "dashboard.py")
+		r = subprocess.run([sys.executable, "-I", dash, "--json"], env=env, cwd=proj, capture_output=True, timeout=150)
 	if r.returncode:
 		return "FAIL", "--json exit %d: %s" % (r.returncode, r.stderr.decode("utf-8", "replace")[-300:])
 	snap = json.loads(r.stdout.decode("utf-8"))
@@ -159,10 +162,11 @@ def check_live_readonly():
 		fresh = snap["usage_windows"][name]["fresh"]
 		groups = sum(g[key] for g in snap["tokens_by_task_group"])
 		assert groups == fresh, "live groups %d vs %s window %d" % (groups, name, fresh)
-		agents = sum(a[key] for a in snap["tokens_by_agent"])	# ledger-only runs (no stats row) may add a little on top of the window
+		agents = sum(a[key] for a in snap["tokens_by_agent"])
 		assert abs(agents - fresh) <= 0.02 * max(fresh, 1), "live agent rows %d vs %s window %d (> 2 %%)" % (agents, name, fresh)
 	bp = snap["by_provider"]
-	assert sum(v["sessions"] for v in bp.values()) == snap["totals"]["transcripts"]
+	counted = sum(v["sessions"] + v.get("reviews", 0) for v in bp.values())
+	assert counted == snap["totals"]["transcripts"], "live provider sessions %d vs transcripts %d" % (counted, snap["totals"]["transcripts"])
 	return "PASS", "%d open tasks, %d transcripts" % (len(ids), snap["totals"]["transcripts"])
 
 

@@ -87,6 +87,16 @@ def test_agent_rows_add_up_to_the_window():
 	assert sorted(r["weekly_runs"] for r in rows) == [1, 1, 1, 1, 1] and sum(r["daily_runs"] for r in rows) == 4
 
 
+def test_agent_effort_in_api():
+	"""Effort appears beside the model in the agent panel without changing token totals."""
+	stats = F.stats_rows()
+	stats[1]["effort"] = "high"
+	with F.changed_files({STATS: F.jsonl_text(stats)}):
+		rows = F.api("/panels/agents", fresh=True)["rows"]
+	assert [r["efforts"] for r in rows if "efforts" in r] == [["high"]], rows
+	assert sum(r["weekly_tokens"] for r in rows) == 137000, rows
+
+
 def test_agent_rows_sorted_and_in_api():
 	"""Rows sort by weekly tokens (descending); /api/v2/panels/agents has one row per agent row with its figures."""
 	s = F.snapshot()

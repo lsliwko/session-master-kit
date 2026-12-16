@@ -121,7 +121,10 @@ try:
 	listed = {t["id"]: t for t in call("GET", "/tasks")[1]["open"]}
 	for n, state, action, allowed in jobs:
 		before = call("GET", "/tasks/%d" % n)[1]
-		ok(before["state"] == state and set(before["actions"]) == set(allowed) | {"close"} and listed[n]["actions"] == before["actions"],
+		expected = set(allowed) | {"close"}
+		if state != "prerelease":
+			expected.add("block-on-question")
+		ok(before["state"] == state and set(before["actions"]) == expected and listed[n]["actions"] == before["actions"],
 		   "%s: allowed actions %s (list and dialog)" % (state, ", ".join(before["actions"]))) if action == "start" else None
 		code, res = call("POST", "/tasks/%d/%s" % (n, action))
 		after = call("GET", "/tasks/%d" % n)[1]

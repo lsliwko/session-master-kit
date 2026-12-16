@@ -498,9 +498,13 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 	# 1. Manual/CLI override (unless expired past resets_epoch)
 	ov = overrides.get(prov)
 	if probe is None and isinstance(ov, dict) and ov.get("remaining_pct") is not None:
-		re_ep = ov.get("resets_epoch") or _parse_iso_epoch(ov.get("resets_at"))
-		if not re_ep or re_ep > now_ts:
-			rem = round(max(0.0, min(100.0, float(ov["remaining_pct"]))), 1)
+		re_ep = _parse_iso_epoch(ov.get("resets_epoch") or ov.get("resets_at"))
+		try:
+			value = float(ov["remaining_pct"])
+		except (TypeError, ValueError):
+			value = None
+		if value is not None and (not re_ep or re_ep > now_ts):
+			rem = round(max(0.0, min(100.0, value)), 1)
 			win = str(ov.get("window") or "weekly")
 			note = str(ov.get("note") or "").strip()
 			probe = {
@@ -510,6 +514,18 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 				"source": str(ov.get("source") or "manual"),
 				"detail": note or f"{rem:.0f}% {win} remaining (recorded {ov.get('updated_at') or ''})".strip(),
 			}
+
+	# A stale balance cannot authorize work, but a recorded block with a future reset still applies.
+	if probe is None and cache_only() and pobj is not None and pobj.QUOTA_CACHE:
+		try:
+			with open(os.path.join(state_dir, pobj.QUOTA_CACHE[0]), encoding="utf-8") as f:
+				cache = json.load(f)
+			last = cache["probe"]
+			if (not cache.get("error") and cache["fetched_at"] <= now_ts < (_parse_iso_epoch(last["resets_at"]) or 0)
+			        and last["remaining_pct"] <= thresholds["block_below_pct"]):
+				probe = dict(last, window=last.get("window", ""), source=last.get("source", "cache"), detail=last.get("detail", ""))
+		except (OSError, ValueError, KeyError, TypeError):
+			pass
 
 	# 2. Optional user-configured CLI probe command
 	if probe is None and isinstance(config, dict) and not cache_only():
@@ -530,7 +546,7 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 		probe = _probe_budget_fallback(prov, st, config=config)
 
 	rem_pct = probe["remaining_pct"] if probe else None
-	status = _classify(rem_pct, thresholds)
+	status = (probe or {}).get("status") or _classify(rem_pct, thresholds)
 	default_detail = (
 		f"7d local usage: {st['tokens_7d']:,} tok (${st['usd_7d']:.2f})" if st["tokens_7d"] > 0 else "No quota signal recorded"
 	)
@@ -544,6 +560,7 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 		"resets_at": probe["resets_at"] if probe else "",
 		"source": probe["source"] if probe else (((pobj.QUOTA_SOURCE if pobj is not None else "") or "local-stats") if recovered_note else "local-stats"),
 		"detail": probe["detail"] if probe else default_detail,
+		"unknown_label": probe.get("unknown_label", "") if probe else (pobj.QUOTA_UNKNOWN_LABEL if pobj is not None else ""),
 		"plan": (probe.get("plan") or "") if probe else "",
 		"windows": (probe.get("windows") or []) if probe else [],
 		"recovered_note": recovered_note,
@@ -556,7 +573,7 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 	}
 
 
-def probe_all_providers(state_dir=None, config=None, general_settings=None, now=None, force_refresh=False, providers=None):
+def probe_all_providers(state_dir=None, config=None, general_settings=None, now=None, force_refresh=False, providers=None, usage_stats=None):
 	"""Probe quota status for every known provider (10.8.1: or only PROVIDERS, e.g. the enabled ones)."""
 	now_ts = time.time() if now is None else float(now)
 	if state_dir is None or config is None:
@@ -564,6 +581,10 @@ def probe_all_providers(state_dir=None, config=None, general_settings=None, now=
 		state_dir = state_dir or def_state
 		config = config if config is not None else def_cfg
 	stats = _collect_local_stats_usage(state_dir, config=config, now=now_ts)
+	for pid, usage in (usage_stats or {}).items():
+		if pid in stats:
+			for key in stats[pid]:
+				stats[pid][key] += usage.get(key, 0)
 	overrides = load_quota_overrides(state_dir)
 	known = P.provider_ids()
 	pool = [p for p in (providers if providers is not None else known) if p in known]
@@ -610,6 +631,37 @@ def rank_providers_by_quota(providers, quotas, local_providers=None):
 	"""Return providers ordered by remaining quota preference (highest remaining first, exhausted last)."""
 	qmap = quotas if isinstance(quotas, dict) else {}
 	return sorted(providers, key=lambda p: provider_quota_rank_key(p, qmap.get(p), local_providers=local_providers))
+
+
+def cached_order(state, config, settings, master=None, backends=None, now=None):
+	"""Return usable providers and their snapshots in quota order. Helper backends have their own installation and enablement checks."""
+	pool = backends
+	if pool is None:
+		pool = [p for p in settings.get("enabled_providers") or [] if p in P.PROVIDERS]
+		if settings.get("follow_master_only", True) or not pool:
+			pool = [master]
+	prev = CACHE_ONLY[0]
+	try:
+		set_cache_only()
+		quotas = probe_all_providers(state, config or {}, settings, now=now, providers=pool)
+	finally:
+		set_cache_only(prev)
+	usable = []
+	for pid in dict.fromkeys(pool):
+		q = quotas.get(pid, {})
+		if q.get("status") == "exhausted":
+			continue
+		if backends is not None or pid == master or provider_usable(pid, state, config, settings, master, quota=q)[0]:
+			usable.append(pid)
+	return rank_providers_by_quota(usable, quotas), quotas
+
+
+def quota_label(pid, quotas):
+	"""Describe the cached remaining allowance without inventing a percentage."""
+	pct = quotas.get(pid, {}).get("remaining_pct")
+	if pct is not None:
+		return f"{pct:g}% remaining"
+	return "local" if pid in P.LOCAL_PROVIDERS else "quota unknown"
 
 
 def _provider_present(provider):
@@ -679,7 +731,8 @@ def check_delegation(provider, state_dir=None, config=None, general_settings=Non
 		alts = [p for p in pool if all_q[p]["status"] == "low"]
 
 	if q["status"] == "exhausted" and th.get("skip_exhausted", True):
-		reason = f"{prov} quota exhausted ({q['remaining_pct']}% {q['window']} <= {th['block_below_pct']}% threshold)"
+		why = f"{q['remaining_pct']}% {q['window']} <= {th['block_below_pct']}% threshold" if q["remaining_pct"] is not None else q["detail"]
+		reason = f"{prov} quota exhausted ({why})"
 		return {"allowed": False, "provider": prov, "status": "exhausted", "quota": q, "reason": reason, "alternatives": alts, "ranked_providers": ranked_all}
 	if q["status"] == "low":
 		reason = f"{prov} quota low ({q['remaining_pct']}% {q['window']} <= {th['warn_below_pct']}% warn threshold)"

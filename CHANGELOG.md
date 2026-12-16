@@ -8,10 +8,60 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 11.3.0 - 2026-12-16
+
+- Detect Devin Desktop installations and support Devin Local project hooks under the existing `windsurf` provider. Legacy Windsurf launchers and Cascade hooks remain supported.
+- Project discovery ignores provider folders at and above the user home. Code and documentation indexes require `--force-root` to scan those directories.
+- The task loop defaults to unlimited parallel agents. Start hints name ready tasks and identify what holds up waiting tasks, including shared file claims, machine load, disk space, provider quota and optional configured caps. The Tasks dashboard shows the project cap and current hints.
+- `master.py index-use [JOB] [--json]` reports CLI and MCP searches, grep-style calls and whole-file reads by agent. `agent-done` warns after ten scans without an index search.
+- The pre-tool hook suggests the matching search command once per session and index on recursive source or documentation searches. Set `index_hints` to false to disable it.
+- `setup --mcp` merges project search servers for selected or detected hosts and prints manual entries for global configurations. The installer drift check closes version files after reading them.
+- Code and documentation queries can read an existing index in a read-only sandbox and flag potentially stale results.
+- Visible dashboard tabs check for page or server changes even with refresh off. Open dialogs and unsaved edits delay reload, and each server version can trigger one automatic reload per tab.
+- The dashboard validates a stable installed kit version before restarting on its existing port. A failed check or replacement keeps the old server available and reports the cause in the header and log.
+
+### Added
+- Question rows and dialogs link to the tasks they block and preview which tasks an answer will free. When a task's final dependency clears, its linked progress block clears and the master receives an inbox notice with the recorded answers. Use `q-done N [REASON]` to close a question from the CLI.
+- Open question dependencies appear as **Blocked (question)** in the dashboard and `BLOCKED (question Q<n>)` in the CLI. The Tasks panel groups and counts these waits, links to the questions, and can block a task on an existing or new question.
+- `copy JOB` uses file-system clones on supported macOS and Linux volumes, reads each clone to build its merge base, and reports how many files were cloned. Ordinary copies retain the half-free-space check.
+- The dashboard remembers the last port it bound and tries it before searching for a free port. It also saves view preferences in project state and uses them when browser preferences are absent.
+- Dashboard token usage for GitHub Copilot CLI and OpenCode from their local SQLite stores, plus cached Copilot account allowances.
+- Questions accept picture attachments and display clickable previews in the dashboard dialog.
+- Per-tier reasoning effort, one-job brief overrides, and offline model availability warnings in the dashboard and maintenance health check.
+- Dashboard `/api/v2/index/{code,docs}` supports JSON and CLI text queries, index status and guarded incremental updates for all or selected files.
+- MCP `search_code` and `search_docs` accept the dashboard search operations and result limits, including file-specific documentation sections.
+- The dashboard Context window shows session compaction counts and the time and token sizes of the latest compaction when available.
+- `master.py agent-run` runs a foreground Codex job with per-project sandbox selection, a read-only git guard and per-job prompt, log and report files.
+- `agent-run` prepends `templates/agent-ground-rules.md` to each brief. Set `agent_ground_rules` in `session-master-kit/session-master-config.json` to `false` or a replacement path relative to the project root or absolute. The brief template names design steps, line ranges and acceptance checks.
+- `agent-run --follow-up JOB TEXT_FILE` reopens the agent record and resumes the saved Codex session with its original model, reasoning effort and sandbox. Foreground runs record observed startup metadata and append per-run statistics to `agent-runs.jsonl` in the state folder.
+- A provider without a saved complexity tag uses its built-in default (Claude and Gemini: Very High) in the Rules panel and the routing notice. Choosing "(not set)" keeps the tag empty.
+- Cached quota ranking for briefs, automatic helper selection and task loop start hints.
+- Agent verdicts, rework counts and notes in the token ledger. The `models` command and dashboard summarize results by kind.
+- Periodic maintenance proposes instruction changes in the improvement ledger and closes recovered patterns.
+
+### Changed
+- OpenCode tier defaults name free models only: DeepSeek V4.1 Flash Free (top, deep), Hy4 Flash Free (mid), Muse Ember 1.1 Free (light). Saved tiers keep precedence.
+- GitHub Copilot tier defaults use `auto`, the only selection of its free plan.
+
+### Fixed
+- `master.py t-release` defaults to the project's task label for both closes and reopens. Use `--project NAME` or `--all-projects` to set the scope. An optional task number or comma-separated list limits pre-release closes and is validated before any task changes. `--dry-run` previews the closes and reopens without writing.
+- Codex uses its configured model for ordinary briefs before the built-in fallback.
+- Continuation briefs locate the original brief in the job work folder.
+- The foreground git guard allows branch listings and current-branch queries.
+- Dashboard token totals count a run found in both ledgers once, using transcript fresh tokens under the job name. Ledger-only runs remain included in usage windows.
+- Dashboard prices show a dash when unavailable and `$0.00` for a known zero.
+- Dashboard overview labels wrap on narrow screens.
+- Maintenance removes abandoned dashboard restart folders after the configured temporary-folder retention period.
+- Task group rows and the session total include usage read from GitHub Copilot and OpenCode stores, so they add up to the provider and window totals.
+- Dashboard elements with a layout display class stay hidden while their condition is false.
+- Search commands release SQLite handles. Copilot usage and Ollama model discovery handle an unavailable home directory.
+- Opt-in host telemetry on macOS samples lifetime CPU percentage and resident memory with one bounded `ps` call per observation.
+
 ## 11.2.1 - 2026-12-15
 
 ### Fixed
 - Codex model tiers use `gpt-6.3-astra` for top and deep, `gpt-6.2-sol` for mid, and `gpt-6-luna` for light. The model tiers dialog says what each tier is for. Context tuning recognizes GPT-6 model families and context windows.
+
 
 ## 11.2.0 - 2026-12-15
 

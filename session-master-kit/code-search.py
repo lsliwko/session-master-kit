@@ -22,7 +22,8 @@ Every query subcommand first runs a quiet incremental index when the last one is
 `--no-index` skips it). `index-watch.py` keeps the index fresh in the background (every 10 s); its rounds set
 SMK_SEARCH_NO_METRICS=1 so they write no query metrics. A db that was never built, or built with another configuration, is not touched: run `index`.
 
-Root: --root, else $SESSION_MASTER_PROJECT_DIR / $CLAUDE_PROJECT_DIR / $GEMINI_PROJECT_DIR / $CODEX_PROJECT_DIR, else the nearest folder with .git or .claude above the current directory.
+Root: --root, else $SESSION_MASTER_PROJECT_DIR or a provider alias, else the nearest directory with .git or a project-local provider folder, else the current directory.
+Indexing the home directory or one of its ancestors requires --force-root.
 Configuration (optional): <project>/session-master-kit/session-master-config.json (or .claude/session-master-config.json) "code_search" (or --config
 FILE with the same keys, or the object itself):
   "roots":              ["."]            folders (globs, relative to the root) to scan, e.g. ["services/*/src", "lib"]
@@ -108,16 +109,8 @@ DEFAULT_EXCLUDE_DIRS += [d for d in _registry().project_dirs() if d not in DEFAU
 
 
 def find_project():
-    """Return the project root: the configured project directory, else the nearest parent holding `.git` or `.claude`, else the cwd."""
-    p = _registry().env_project_dir()
-    if p:
-        return p
-    d = os.getcwd()
-    while d != os.path.dirname(d):
-        if os.path.exists(os.path.join(d, ".git")) or any(os.path.isdir(os.path.join(d, x)) for x in _registry().project_dirs()):	# .git is a FILE in a worktree
-            return d
-        d = os.path.dirname(d)
-    return os.getcwd()
+    """Return the project root using the shared provider registry."""
+    return _registry().find_project()
 
 
 def main_repo(root):
@@ -232,11 +225,11 @@ def db_path():
     return p
 
 
-def connect(create=True):
+def connect(create=True, timeout=30):
     """Open the index database (WAL mode) and create its tables on first use."""
     if not CFG and ROOT == ".":
         load_config(find_project())
-    c = sqlite3.connect(db_path(), timeout=30)
+    c = sqlite3.connect(db_path(), timeout=timeout)
     # 9.4.0: one index shared by the master and all agents: WAL lets searches read while another agent re-indexes
     c.execute("pragma journal_mode=wal")
     c.executescript("""
@@ -734,15 +727,19 @@ def index_signature():
     return json.dumps(CFG, sort_keys=True) + "|2"
 
 
-def cmd_index(a, quiet=False):
-    """`index`: (re)index changed files into the shared index and print the counts (nothing when QUIET)."""
+def cmd_index(a, quiet=False, paths=None, allow_path=None, timeout=30):
+    """Index changed files, optionally restricted to PATHS. Only a full scan advances last_index."""
     root = os.path.abspath(a.root or main_repo(find_project()))	# 9.4.0: a worktree agent refreshes the shared main index
+    force_root = getattr(a, "force_root", False)
+    if not force_root and _registry().is_home_or_parent(root):
+        print(f"refused: {root} is the home directory or one of its ancestors. Pass --force-root to index it.", file=sys.stderr)
+        sys.exit(2)
     load_config(root, a.config)
-    c = connect()
+    c = connect(timeout=timeout)
     # 9.4.0: the shared index belongs to one root; indexing another folder into it would drop every file of the project (a test
     # with a temp repo once replaced a whole project index this way)
     had = c.execute("select v from meta where k='root'").fetchone()
-    if had and os.path.normcase(os.path.realpath(had[0])) != os.path.normcase(os.path.realpath(root)) and not getattr(a, "force_root", False):
+    if had and os.path.normcase(os.path.realpath(had[0])) != os.path.normcase(os.path.realpath(root)) and not force_root:
         print(f"refused: the shared index {db_path()} belongs to {had[0]}, not {root}. Index that project, set SESSION_MASTER_RAG_DIR "
               f"(or CODE_SEARCH_DB) for a separate index, or pass --force-root to replace it.", file=sys.stderr)
         sys.exit(2)
@@ -750,20 +747,30 @@ def cmd_index(a, quiet=False):
     t0 = time.time()
     sig = index_signature()
     old = c.execute("select v from meta where k='config'").fetchone()
+    psig = parser_sig()
+    parser_changed = (c.execute("select v from meta where k='parser_sig'").fetchone() or [None])[0] != psig
+    if paths is not None and (not old or old[0] != sig or parser_changed):
+        raise ValueError("full scan required after a configuration or parser change")
     if old and old[0] != sig:  # configuration changed: files are re-read even if their mtime did not change
         for t in ("files", "sym", "cls", "ref", "fts", "dent", "dfts"):
             c.execute("delete from " + t)
     c.execute("insert or replace into meta values('config', ?)", (sig,))
     known = {r[0]: r[1] for r in c.execute("select path, mtime from files")}
     known_all = set(known)
-    psig = parser_sig()
-    if (c.execute("select v from meta where k='parser_sig'").fetchone() or [None])[0] != psig:
+    if parser_changed:
         known = {}  # parser code changed: re-parse every file once (unchanged mtimes would keep rows of the old parser)
     files = find_files(root)
+    if paths is not None:
+        files = [(f, kind) for f, kind in files if f in paths]
+        known_all.intersection_update(paths)
     dc = data_cfg()
     nf = ns = 0
     reused = 0
+    cur = set()
     for rel, kind in files:
+        if allow_path and not allow_path(rel):
+            continue
+        cur.add(rel)
         try:
             mt = os.path.getmtime(os.path.join(root, rel))
         except OSError:  # dangling link, or a file deleted during the walk: skipped, the run goes on
@@ -798,13 +805,13 @@ def cmd_index(a, quiet=False):
             print("parse error", rel, e, file=sys.stderr)
         c.execute("insert or replace into files values(?,?,?)", (rel, mt, kind))
         nf += 1
-    cur = {f for f, _ in files}
     removed = known_all - cur
     for rel in removed:
         drop(c, rel)
         c.execute("delete from files where path=?", (rel,))
     c.execute("insert or replace into meta values('parser_sig', ?)", (psig,))
-    c.execute("insert or replace into meta values('last_index', ?)", (str(time.time()),))
+    if paths is None:
+        c.execute("insert or replace into meta values('last_index', ?)", (str(time.time()),))
     c.commit()
     a.index_metrics = {"reused": reused, "changed": nf, "removed": len(removed)}
     tot = c.execute("select count(*) from sym").fetchone()[0]
@@ -892,10 +899,10 @@ def data_q(c, text, k):
     return out
 
 
-def cmd_q(a):
+def cmd_q(a, c=None):
     """Print the symbols best matching the words of a.text (BM25, optionally reranked by the helper LLM), then matching data entries
     (`--code` / `--data` restrict to one kind); return the count."""
-    c = connect()
+    c = c or ready(a)
     fq = fts_query(a.text)
     if not fq:
         print("no terms")
@@ -937,9 +944,9 @@ def split_name(n):
     return n.split(".", 1) if "." in n else (None, n)
 
 
-def cmd_def(a):
+def cmd_def(a, c=None):
     """`def NAME`: print where a class, method or field is defined."""
-    c = connect()
+    c = c or ready(a)
     ow, nm = split_name(a.name)
     only_data, only_code = getattr(a, "data", False), getattr(a, "code", False)
     rs = []
@@ -962,15 +969,16 @@ def cmd_def(a):
     return len(rs) + len(ds)
 
 
-def cmd_outline(a):
+def cmd_outline(a, c=None):
     """`outline CLASS [REGEX]`: print the members of a class (line and signature), optionally filtered by a regex."""
-    c = connect()
+    c = c or ready(a)
+    limit = getattr(a, "limit", None)
     if "/" in a.cls or os.path.splitext(a.cls)[1].lower() in (".xml", ".properties", ".json", ".json5", ".yml", ".yaml") + tuple(DEFAULT_EXTS):
         p = a.cls[2:] if a.cls.startswith("./") else a.cls  # a file: its entries or symbols with their lines
         ds = rows(c, "select * from dent where path=? or path like ? order by path, line, id", (p, "%/" + p))
         if ds:
             rx = re.compile(a.regex, re.I) if a.regex else None
-            shown = [r for r in ds if rx is None or rx.search(r["name"] + " " + r["sig"])][:400]
+            shown = [r for r in ds if rx is None or rx.search(r["name"] + " " + r["sig"])][:limit or 400]
             many = len({r["path"] for r in ds}) > 1
             for r in shown:
                 print(f"{r['line']:>5}: {r['ctype']}  {r['sig'][:130]}" + (f"   [{r['path']}]" if many else ""))
@@ -978,7 +986,7 @@ def cmd_outline(a):
         ss = rows(c, "select * from sym where path=? or path like ? order by line, id", (p, "%/" + p))
         if ss:  # a source file: its symbols
             rx = re.compile(a.regex, re.I) if a.regex else None
-            shown = [r for r in ss if rx is None or rx.search(r["name"] + " " + r["sig"])][:400]
+            shown = [r for r in ss if rx is None or rx.search(r["name"] + " " + r["sig"])][:limit or 400]
             many = len({r["path"] for r in ss}) > 1
             for r in shown:
                 print(f"{r['line']:>5}: {r['sig'][:130]}" + (f"   [{r['path']}]" if many else ""))
@@ -989,11 +997,15 @@ def cmd_outline(a):
         return 0
     result_count = 0
     for k in cl[:3]:
+        if result_count == limit:
+            break
         print(f"== {k['path']}:{k['line']}  {k['sig']}")
         result_count += 1
         rs = rows(c, "select * from sym where path=? and owner=? order by line", (k["path"], a.cls))
         rx = re.compile(a.regex, re.I) if a.regex else None
         for r in rs:
+            if result_count == limit:
+                break
             line = f"{r['line']:>5}: {r['sig'][:130]}"
             if r["kind"] == "class" or (rx is None or rx.search(r["name"] + " " + r["sig"])):
                 print(line)
@@ -1009,9 +1021,9 @@ def limited(lines, n):
         print(f"... {len(lines)-n} more (raise -n)")
 
 
-def cmd_callers(a):
+def cmd_callers(a, c=None):
     """`callers NAME`: print the methods that call NAME (by name) with the file and line of the call."""
-    c = connect()
+    c = c or ready(a)
     rs = rows(c, "select r.line cl, r.path, r.kind rk, s.owner, s.name, s.kind from ref r left join sym s on s.id=r.caller "
                  "where r.name=? and r.kind in ('call','new') order by r.path, r.line", (a.name,))
     if a.module:
@@ -1025,9 +1037,9 @@ def cmd_callers(a):
     return len(out)
 
 
-def cmd_callees(a):
+def cmd_callees(a, c=None):
     """`callees SYMBOL`: print the names called from a method or class."""
-    c = connect()
+    c = c or ready(a)
     ow, nm = split_name(a.sym)
     sql = "select s.id, s.owner, s.name, s.path, s.line from sym s where s.name=? and s.kind in ('method','ctor','class')" + (" and s.owner=?" if ow else "")
     ss = rows(c, sql, (nm, ow) if ow else (nm,))
@@ -1039,9 +1051,9 @@ def cmd_callees(a):
     return min(len(ss), 5)
 
 
-def cmd_uses(a):
+def cmd_uses(a, c=None):
     """`uses TYPE`: print the `TYPE.TYPE`, `new TYPE(` and `TYPE.member` uses and the data-file references naming TYPE."""
-    c = connect()
+    c = c or ready(a)
     rs = rows(c, "select r.line cl, r.path, r.kind rk, s.owner, s.name from ref r left join sym s on s.id=r.caller "
                  "where r.name=? and r.kind in ('type','new','qual') order by r.kind, r.path, r.line", (a.type,))
     out = [f"{r['path']}:{r['cl']}  {r['rk'] if r['rk']!='type' else 'TYPE'} in " + (f"{r['owner']}.{r['name']}" if r["owner"] else (r["name"] or "-")) for r in rs]
@@ -1052,9 +1064,9 @@ def cmd_uses(a):
     return len(rs) + len(xs)
 
 
-def cmd_hier(a):
+def cmd_hier(a, c=None):
     """`hier CLASS`: print the superclass chain, the interfaces and the direct subclasses and implementors."""
-    c = connect()
+    c = c or ready(a)
     cl = rows(c, "select * from cls where name=?", (a.cls,))
     if not cl:
         print("no such class")
@@ -1075,9 +1087,9 @@ def cmd_hier(a):
     return 1 + len(sub)
 
 
-def cmd_stats(a):
+def cmd_stats(a, c=None):
     """`stats`: print the index location and its file, symbol and reference counts."""
-    c = connect()
+    c = c or ready(a)
     print(db_path(), os.path.getsize(db_path()) // 1024 // 1024, "MB",
           c.execute("select count(*) from files").fetchone()[0], "files",
           c.execute("select count(*) from sym").fetchone()[0], "symbols",
@@ -1125,30 +1137,33 @@ def _record_sqlite_metric(op, ms, ok=True, result_count=None, index_metrics=None
         pass
 
 
-def refresh(a):
+def ready(a):
+    """Open the index for a search, allowing a read-only copy in restricted environments."""
+    if not CFG and ROOT == ".":
+        load_config(find_project())
+    usage = _KL.load("smk_index_use", os.path.join(os.path.dirname(__file__), "index_use.py"), shared=True)
+    return usage.query_connection(db_path(), connect, refresh, a)
+
+
+def refresh(a, c):
     """Run a quiet incremental index when the last one is older than FRESH_SECONDS (same root as the last `index`).
 
     Skipped while the db was never built or its configuration signature differs from the current one (an explicit `index`
     rebuilds it); a failure (locked db, missing root) is reported on stderr and the query runs on the existing index.
     """
-    try:
-        c = connect()
-        meta = dict(c.execute("select k, v from meta").fetchall())
-        built = c.execute("select count(*) from files").fetchone()[0] > 0
-        c.close()
-        if not built or time.time() - float(meta.get("last_index") or 0) <= FRESH_SECONDS:
-            return
-        root = meta.get("root") or main_repo(find_project())
-        if not os.path.isdir(root):
-            return
-        load_config(root, None)
-        if meta.get("config") != index_signature():
-            return
-        args = argparse.Namespace(root=root, config=None, force_root=False)
-        cmd_index(args, quiet=True)
-        a.index_metrics = args.index_metrics
-    except (sqlite3.Error, OSError, ValueError) as e:
-        print(f"(auto index skipped: {e})", file=sys.stderr)
+    meta = dict(c.execute("select k, v from meta").fetchall())
+    built = c.execute("select count(*) from files").fetchone()[0] > 0
+    if not built or time.time() - float(meta.get("last_index") or 0) <= FRESH_SECONDS:
+        return
+    root = meta.get("root") or main_repo(find_project())
+    if not os.path.isdir(root) or _registry().is_home_or_parent(root):
+        return
+    load_config(root, None)
+    if meta.get("config") != index_signature():
+        return
+    args = argparse.Namespace(root=root, config=None, force_root=False)
+    cmd_index(args, quiet=True)
+    a.index_metrics = args.index_metrics
 
 
 def add_data_filter(p):
@@ -1158,12 +1173,8 @@ def add_data_filter(p):
     g.add_argument("--data", action="store_true", help="data entries only (needs code_search.data_entries)")
 
 
-def main(argv=None):
-    """Parse ARGV (default: the command line), run the subcommand and record its timing in sqlite-metrics.jsonl."""
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # source text may hold characters a cp1252 output cannot encode
-    except Exception:
-        pass
+def parse_args(argv=None):
+    """Resolve the command, arguments and defaults shared by CLI and dashboard searches."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
     p = sp.add_parser("index"); p.add_argument("--root"); p.add_argument("--config"); p.add_argument("--force-root", action="store_true"); p.set_defaults(f=cmd_index)
@@ -1180,15 +1191,27 @@ def main(argv=None):
     for name, sub in sp.choices.items():
         if name not in ("index", "stats"):
             sub.add_argument("--no-index", action="store_true", help="skip the automatic quick index before the query")
-    a = ap.parse_args(argv)
-    if a.f not in (cmd_index, cmd_stats) and not a.no_index:
-        refresh(a)
+    return ap.parse_args(argv)
+
+
+def main(argv=None):
+    """Parse ARGV (default: the command line), run the subcommand and record its timing in sqlite-metrics.jsonl."""
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # source text may hold characters a cp1252 output cannot encode
+    except Exception:
+        pass
+    a = parse_args(argv)
     t0 = time.perf_counter()
     ok = False
     result_count = None
     try:
         # Search commands return only a count so telemetry measures yield without storing query or result text.
-        result_count = a.f(a)
+        if a.cmd == "index":
+            result_count = a.f(a)
+        else:
+            from contextlib import closing
+            with closing(ready(a)) as c:
+                result_count = a.f(a, c)
         ok = True
     finally:
         _record_sqlite_metric(a.cmd, (time.perf_counter() - t0) * 1000.0, ok=ok,

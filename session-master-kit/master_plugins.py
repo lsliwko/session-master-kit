@@ -18,9 +18,9 @@ HOOK_EVENT_NAMES = {"Stop": "stop", "SessionStart": "session_start", "SubagentSt
                     "PostCompact": "post_compact", "PreCompress": "pre_compact"}	# hook_event_name -> plugin event (PreCompress: Gemini CLI)
 PLUGIN_RESERVED = ("dirs", "files", "enabled", "disabled")	# keys of the "plugins" config object, never plugin names
 BUILTIN_COMMANDS = frozenset((
-	"claim", "status", "who", "am-i", "hook", "post", "inbox", "ack", "proc-add", "agent-add", "agent-done", "tokens", "procs",
+	"claim", "status", "who", "am-i", "hook", "post", "inbox", "ack", "proc-add", "agent-add", "agent-run", "agent-done", "tokens", "procs",
 	"proc-wait", "after-demo", "after-demo-watch", "after-demo-list", "after-demo-clear", "demo-open", "q-add", "q-list", "q-asked",
-	"q-answer", "q-history", "t-history", "t-trace", "q-reopen", "t-reopen", "ledger-stats", "ledger-import", "t-add", "t-list", "t-status",
+	"q-answer", "q-done", "q-history", "t-history", "t-trace", "q-reopen", "t-reopen", "ledger-stats", "ledger-import", "t-add", "t-list", "t-status",
 	"t-done", "brief", "brief-check", "keep-list", "close-status", "q-note", "code-agents", "status-all", "archive", "start-load",
 	"handover-age", "agent-hook", "stop-hook", "version", "stats", "platform-check", "caffeine", "plugins", "plugin-api", "help", "install", "migrate",
 	"prompt-hook", "post-hook", "session-hook", "event-hook",

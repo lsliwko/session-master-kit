@@ -21,6 +21,7 @@ import tempfile
 import time
 import types
 import urllib.parse
+from pathlib import Path
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
@@ -54,6 +55,13 @@ def read(*parts):
 
 
 PAGE, APP, API_MOD = read("assets", "v2", "index.html"), read("assets", "v2", "app.js"), read("dashboard_api_v2.py")
+
+fmt_usd = APP[APP.index("function fmtUsd("):APP.index("function total(")]
+ok("n == null || Number.isNaN(value)" in fmt_usd and "return '—'" in fmt_usd and "value.toLocaleString" in fmt_usd,
+   "unknown prices use a dash and numeric prices keep currency formatting")
+usd_bindings = re.findall(r'x-text="([^"]*fmtUsd\([^"]*)"', PAGE)
+ok(bool(usd_bindings) and all(not re.search(r"\|\|\s*0\b", binding) for binding in usd_bindings),
+   "price bindings pass missing values to the currency formatter")
 
 # --- static: CDN pinning and SRI
 tags = re.findall(r"<(?:script|link)\b[^>]*>", PAGE)
@@ -114,7 +122,11 @@ for what, text, needles in (
 	 "states: ['prerelease']", "this.opt('tasks', 'hidePaused') === false ? 'all' : 'active'"]),
 	("task filter bar: buttons with counts, search box, number of hidden tasks", PAGE, ["setOpt('tasks','group',g.id)", 'x-model="taskQuery"', "tasksHiddenText()", "showAllTasks()"]),
 	("overview strip and tab title use one function", APP + PAGE, ["this.overview().needs", "o: () => overview()", "document.title = tabTitle()", "o.questions + o.blocked"]),
-	("a task blocked by its provider only is not counted for the user", APP, ["!t.blocked_by_provider"]),
+	("the task filter and overview use the server's question block kind", APP, ["t.block_kind === 'question'", "taskGroup(t) === 'question'"]),
+	("question waits are shown ahead of other waiting tasks and link to the question dialog", APP + PAGE,
+	 ["label: QUESTION_BLOCK_LABEL", "goToTasks('question')", "t.blocking_questions", "modal.task.waiting_questions", "openQuestion(n)"]),
+	("question rows and dialogs link to blocked tasks, with a preview of what answering will release", PAGE,
+	 ["q.blocking_tasks", "modal.question.blocking_tasks", "openTask(n)", "modal.question.answer_impact", "' still waits for '", "'Frees T'", "modal.task.answered_questions"]),
 	("task row: progress bar only with progress, other actions in a menu that is not clipped", PAGE, ['class="task-progress" x-show="taskPct(t) > 0"', """data-bs-popper-config='{"strategy":"fixed"}'"""]),
 	("processes: running first, finished ones folded with a count", APP + PAGE, ["running.concat(rows.filter", "'Finished (' + processesDone().length + ')'"]),
 	("pre-release task offers Resume (card and dialog)", PAGE, ["isResumable(t) ? 'resume' : 'pause'", "isResumable(modal.task) ? 'resume' : 'pause'"]),
@@ -136,6 +148,9 @@ for what, text, needles in (
 	("T273 item 10: task dialog folds ledger fields, progress reports and command line", APP + PAGE, ["Ledger fields, progress reports and command line", "'Progress source'"]),
 	("T273 item 16: estimate prefilled, close dialog names the item, quota date picker with offset", APP + PAGE, ["est: this.estText(t.est_seconds)", "modal.title ? ' ' + modal.title", 'type="datetime-local"', "isoWithOffset(modal.quota.resets_at)"]),
 	("sub-agent row: tasks, tokens, context, work folder", PAGE, ["a.tasks", "tokensText(a)", "contextText(a)", "a.work_dir_size"]),
+	("tier dialog: labeled effort and model controls, disabled Auto and offline warnings", PAGE,
+	 ["'tier-effort-' + tier", '<option value="" :selected="!modal.efforts[tier]">Auto</option>', 'This CLI has no effort setting',
+	  'Model absent from the local model list', ':disabled="!tierEffortLevels(tier).length"', 'resetTiers()']),
 	("a hidden tab does not refresh; it refreshes when it becomes visible", APP, ["document.hidden) this.pending = true; else this.refresh()", "visibilitychange", "this.pending = false; this.refresh()"]),
 	("unsaved-change check, unload warning, dialog restore", APP, ["Discard unsaved changes?", "beforeunload", "restoreDialog", "saveDialog"]),
 	("panel options: reset, sub-agent/completed limits, efficiency toggles", PAGE, ["resetPanel(modal.pid)", "subagentsLimit", "recentLimit", "showRecent", "showDetails", "showColdCache"]),
@@ -206,8 +221,9 @@ ok(dd({"tables": [{"name": "other"}]}) == "" and dd({}) == "", "database descrip
 # --- T205 / T211: page parity of the sub-agent row and the capitalised tags
 ok(PAGE.count("Work folder: ") >= 2 and "a.work_dir_size" in PAGE and "modal.agent.work_dir_size" in PAGE and "agentMeta(a)" in PAGE and "activeText(a)" in PAGE,
    "sub-agent row and details show work folder with size, provider/model/effort/inbox, timing")
-ok("function cap(" in APP and all(n in PAGE for n in ("cap(t.state)", "cap(t.importance)", "cap(a.state)", "cap(r.state)", "cap(modal.task.state)")),
-   "status, priority and state tags go through the cap() label helper")
+ok("function cap(" in APP and "QUESTION_BLOCK_LABEL : cap(t.state)" in APP
+   and all(n in PAGE for n in ("taskStateLabel(t)", "cap(t.importance)", "cap(a.state)", "cap(r.state)", "taskStateLabel(modal.task)")),
+   "status, priority and state tags use shared labels, including the question block label")
 ok("cap(" not in "".join(re.findall(r'x-text="[^"]*(?:t\.model|m\.label|\.completed_model)[^"]*"', PAGE)), "model names never go through cap()")
 ok("dimension: 4" in APP and "Math.sqrt(" in APP and "inRange" in APP, "T215: heatmap colours by the sqrt of the tokens dimension (not requests), per-theme one-hue ramp")
 CSS = read("assets", "v2", "app.css")
@@ -262,8 +278,15 @@ ENV = dict(os.environ, CLAUDE_PROJECT_DIR=P, SESSION_MASTER_PROJECT_DIR=P, CLAUD
            MASTER_LEDGER_FILE=os.path.join(DOCS, "l.jsonl"), SESSION_MASTER_KIT_LEDGER_OK="1", AGY_BIN="none",
            SMK_QUOTA_CACHE_ONLY="1", PYTHONIOENCODING="utf-8")
 ENV.pop("MASTER_TASK_PROJECT", None)
+ENV["SESSION_MASTER_DASHBOARD_AUTO_RESTART"] = "0"
 MASTER = os.path.join(P, "session-master-kit", "master.py")
 DASH = os.path.join(P, "session-master-kit", "dashboard.py")
+with open(os.path.join(P, "session-master-kit", "session-master-config.json"), "w", encoding="utf-8") as f:
+	json.dump({"model_tiers": {"claude": {"mid": "sonnet, medium"}}}, f)
+ENV["CODEX_HOME"] = os.path.join(T, "codex")
+os.makedirs(ENV["CODEX_HOME"])
+with open(os.path.join(ENV["CODEX_HOME"], "models_cache.json"), "w", encoding="utf-8") as f:
+	json.dump({"models": [{"slug": "gpt-example", "supported_reasoning_levels": [{"effort": "low"}]}]}, f)
 
 
 def cli(*args):
@@ -346,6 +369,38 @@ try:
 	ok(len(m["providers"]) >= 1 and all(set(p) == {"id", "label"} for p in m["providers"]), "meta.providers lists the registry")
 	ok(call("GET", "/api/v2/meta", headers={"If-None-Match": h["etag"]})[0] == 304, "If-None-Match with the current ETag is 304")
 	SID = m["server_id"]
+	with open(os.path.join(KIT, "assets", "v2", "index.html"), encoding="utf-8") as f:
+		tags = re.findall(r'<[a-zA-Z][^<>"]*(?:"[^"]*"[^<>"]*)*>', f.read())
+	stuck = [t[:120] for t in tags if re.search(r'\sx-show="', t) and re.search(r'(?<![:\w-])class="(?:[^"]*\s)?d-(?:inline-)?(?:flex|block|grid|inline|table)\b', t)]
+	ok(not stuck, "x-show on an element with a d-* display class uses x-show.important (the class is !important): %s" % stuck)
+	page_version = m.get("page_version")
+	ok(bool(page_version) and ('name="smk-page-version" content="%s"' % page_version) in call("GET", "/v2/dashboard")[1],
+	   "page and meta share the page version")
+	for path in ("/v2/dashboard", "/v2/assets/app.js", "/v2/assets/app.css"):
+		ok(call("GET", path)[2].get("cache-control") == "no-store", path + " is never cached")
+	install_marker = Path(DASH).parent / ".state" / "install.pending"
+	asset = Path(DASH).parent / "assets/v2/app.js"
+	asset_before = asset.read_bytes()
+	try:
+		install_marker.write_text("upgrade", encoding="utf-8")
+		asset.write_bytes(asset_before + b" ")
+		ok(call("GET", "/api/v2/meta")[1]["data"].get("page_version") == page_version
+		   and call("GET", "/v2/assets/app.js")[1] == APP, "pending install retains the last complete page and assets")
+	finally:
+		asset.write_bytes(asset_before)
+		install_marker.unlink()
+	for rel in ("assets/v2/index.html", "assets/v2/app.js", "assets/v2/app.css", "VERSION"):
+		file = Path(DASH).parent / rel
+		original = file.read_bytes()
+		try:
+			file.write_bytes(original + b" " if rel != "VERSION" else original.rstrip() + b"-test-version\n")
+			changed = call("GET", "/api/v2/meta")[1]["data"]
+			panels = call("GET", "/api/v2/panels?ids=tasks")[1]["data"]
+			ok(bool(changed.get("page_version")) and changed.get("page_version") != page_version and changed["server_id"] == SID
+			   and panels.get("page_version") == changed.get("page_version"), rel + " changes the page version without a restart")
+		finally:
+			file.write_bytes(original)
+		ok(call("GET", "/api/v2/meta")[1]["data"].get("page_version") == page_version, rel + " restores the original page version")
 	pids = [p["id"] for p in m["providers"]]
 
 	# --- no hard-coded provider ids in the v2 files
@@ -421,6 +476,29 @@ try:
 	ok(err_ok(call("POST", "/api/v2/tasks", raw=b"[1]", headers=ORIGIN), 400), "JSON array is 400")
 	ok(err_ok(call("POST", "/api/v2/tasks", raw=json.dumps({"pad": "y" * 20000}).encode(), headers=ORIGIN), 413, "too_large"),"oversize body is 413")
 
+	# --- project view preferences
+	view_path = "/api/v2/view-settings"
+	layout = {"order": ["tasks", "context"], "hidden": ["models"], "refresh": 0,
+	          "opts": {"tasks": {"height": "large", "wide": True, "limit": 10}, "usage-recent": {"range": "7d", "mode": "all"}}}
+	view = {"theme": "dark", "layout": layout}
+	ok(call("GET", view_path)[1].get("data") == {}, "view settings start empty")
+	ok(call("PATCH", view_path, {"layout": layout}, ORIGIN)[0] == 200 and call("PATCH", view_path, {"theme": "dark"}, ORIGIN)[0] == 200,
+	   "layout and theme can be updated independently")
+	ok(call("GET", view_path)[1].get("data") == view, "view settings round trip")
+	view_file = os.path.join(ENV["SESSION_MASTER_DIR"], "dashboard-view-settings.json")
+	ok(os.path.isfile(view_file) and json.loads(Path(view_file).read_text(encoding="utf-8")) == view, "project state contains the saved view")
+	ok(err_ok(call("PATCH", view_path, {"unknown": True}, ORIGIN), 400), "unknown view key is rejected")
+	ok(err_ok(call("PATCH", view_path, {"layout": {"opts": {"tasks": {"note": "text"}}}}, ORIGIN), 400), "unknown panel option is rejected")
+	ok(err_ok(call("PATCH", view_path, {"layout": {"opts": {"tasks": {"project": "text"}}}}, ORIGIN), 400), "raw project label is rejected")
+	ok(err_ok(call("PATCH", view_path, {"layout": {"opts": {"activities": {"model": "text"}}}}, ORIGIN), 400), "raw model name is rejected")
+	ok(err_ok(call("PATCH", view_path, {"theme": "x" * 20000}, ORIGIN), 413), "oversize view settings are rejected")
+	ok(err_ok(call("PATCH", view_path, {"theme": "light"}, {"Origin": "http://evil.example"}), 403), "foreign Origin cannot change the view")
+	page = call("GET", "/v2/dashboard")[1]
+	bootstrap = re.search(r'<script type="application/json" id="view-settings">([^<]*)</script>', page)
+	ok(bootstrap is not None and json.loads(bootstrap.group(1)) == view, "initial HTML carries the saved settings in the page head")
+	ok(call("PATCH", view_path, {"layout": {}}, ORIGIN)[0] == 200 and call("GET", view_path)[1].get("data") == {"theme": "dark", "layout": {}},
+	   "reset restores default layout and preserves theme")
+
 	# --- tasks
 	st, created, _h = call("POST", "/api/v2/tasks", {"title": "Created over v2", "description": "d", "importance": "low"}, ORIGIN)
 	ok(st == 201 and created["ok"] and created["data"].get("task_id"), "POST /tasks is 201 with task_id")
@@ -443,7 +521,7 @@ try:
 	   "start of a pre-release task is 409 and changes nothing")
 	ok(call("POST", "/api/v2/tasks/%s/resume" % new_id, {}, ORIGIN)[0] == 200, "resume of a pre-release task")
 	cli("t-postrelease", str(new_id))
-	ok(call("GET", "/api/v2/tasks/%s" % new_id)[1]["data"]["actions"] == ["resume", "prioritize", "close"], "post-release task has no start")
+	ok(call("GET", "/api/v2/tasks/%s" % new_id)[1]["data"]["actions"] == ["resume", "prioritize", "close", "block-on-question"], "post-release task has no start")
 	ok(call("POST", "/api/v2/tasks/%s/resume" % new_id, {}, ORIGIN)[0] == 200 and "T%s resumed from dashboard" % new_id in cli("inbox")[1], "resume is posted to the inbox")
 	st, pres, _h = call("GET", "/api/v2/panels?ids=tasks")
 	ok([t["state"] for t in pres["data"]["panels"]["tasks"]["data"]["open"] if t["id"] == new_id] != ["prerelease"], "resumed task is no longer pre-release")
@@ -460,7 +538,8 @@ try:
 
 	# --- questions
 	ok(call("POST", "/api/v2/questions/1/answer", {"answer": "a"}, ORIGIN)[0] == 200, "answer question")
-	ok(err_ok(call("GET", "/api/v2/questions/1"), 404), "answered question is gone")
+	st, answered, _h = call("GET", "/api/v2/questions/1")
+	ok(st == 200 and answered["data"]["open"] is False and answered["data"]["options"] == [] and not answered["data"]["cli"], "answered question detail stays readable")
 	ok(err_ok(call("POST", "/api/v2/questions/2/answer", {"answer": ""}, ORIGIN), 422), "empty answer is 422")
 	ok(call("POST", "/api/v2/questions/2/close", {"reason": "not needed"}, ORIGIN)[0] == 200, "close question")
 
@@ -468,6 +547,26 @@ try:
 	ok(err_ok(call("PATCH", "/api/v2/settings", {}, ORIGIN), 400) and err_ok(call("PATCH", "/api/v2/settings", {"bogus": 1}, ORIGIN), 400), "settings: empty or unknown keys are 400")
 	st, s, _h = call("PATCH", "/api/v2/settings", {"quota_thresholds": {"warn_below_pct": 30, "block_below_pct": 5, "skip_exhausted": True}}, ORIGIN)
 	ok(st == 200 and s["data"].get("quota_thresholds", {}).get("warn_below_pct") == 30, "PATCH /settings returns the new settings")
+	st, s, _h = call("PATCH", "/api/v2/settings", {"model_tiers": {"claude": {"mid": "sonnet, high"}}}, ORIGIN)
+	ok(st == 200 and s["data"]["model_tiers"]["claude"]["mid"] == "sonnet" and s["data"]["model_tier_efforts"]["claude"]["mid"] == "high",
+	   "tier settings store effort separately from the model in API responses")
+	bad_effort = call("PATCH", "/api/v2/settings", {"model_tiers": {"claude": {"mid": "sonnet, changed"}}}, ORIGIN)
+	ok(err_ok(bad_effort, 422) and "Unknown effort" in bad_effort[1]["error"]["message"], "unknown tier effort returns a specific 422")
+	st, s, _h = call("PATCH", "/api/v2/settings", {"model_tiers": {"claude": {"mid": "sonnet, auto"}}}, ORIGIN)
+	ok(st == 200 and s["data"]["model_tier_efforts"]["claude"]["mid"] == "", "Auto clears the saved effort")
+	pc = next(row for row in s["data"]["providers_catalog"] if row["id"] == "windsurf")
+	ok(pc["effort_levels"] == [] and pc["offered_models"] == [], "unsupported CLI supplies Auto only and no availability list")
+	st, s, _h = call("PATCH", "/api/v2/settings", {"model_tiers": {"claude": {"mid": "sonnet, medium"}}}, ORIGIN)
+	with open(os.path.join(ENV["SESSION_MASTER_DIR"], "general-settings.json"), encoding="utf-8") as f:
+		doc = json.load(f)
+	ok(st == 200 and s["data"]["default_model_tier_efforts"]["claude"]["mid"] == "medium" and "claude" not in doc["model_tiers"],
+	   "reset to project defaults restores configured effort and removes the tier override")
+	pc = next(row for row in s["data"]["providers_catalog"] if row["id"] == "gpt")
+	ok(pc["offered_models"] == ["gpt-example"] and pc["effort_levels_by_model"] == {"gpt-example": ["low"]},
+	   "provider catalog exposes offline availability and model-specific effort levels")
+	bad_model_effort = call("PATCH", "/api/v2/settings", {"model_tiers": {"gpt": {"mid": "gpt-example, high"}}}, ORIGIN)
+	ok(err_ok(bad_model_effort, 422) and "Choose Auto, low" in bad_model_effort[1]["error"]["message"],
+	   "tier validation uses the selected Codex model's levels")
 	st, _b, _h = call("PUT", "/api/v2/providers/%s/quota" % pids[0], {"remaining_pct": 50, "window": "weekly"}, ORIGIN)
 	ok(st == 200, "PUT /providers/{id}/quota")
 	ok(call("DELETE", "/api/v2/providers/%s/quota" % pids[0], None, ORIGIN)[0] == 200, "DELETE /providers/{id}/quota")

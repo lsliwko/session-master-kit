@@ -1,6 +1,7 @@
-"""Integration check of the dashboard page (served at /) in a real headless Chrome: panels rendered with fixture data, no script or console error, no horizontal overflow at two window sizes, one refresh shows a changed task.
+"""Headless Chrome checks for view preferences, panel rendering with fixture data, console errors, overflow and refresh.
 
-Chrome is driven over the DevTools protocol by a small Node script (embedded below, written to a temp file); no npm packages. SKIP without node, Chrome or the CDN libraries."""
+Chrome is driven over the DevTools protocol by a Node script with no npm packages. The view check blocks CDN requests.
+Checks skip without Node or Chrome. Panel rendering also needs the CDN libraries."""
 import os
 import subprocess
 import sys
@@ -16,18 +17,18 @@ SCRIPT = r"""
 // Usage: node dash_browser.mjs URL. Prints `PASS|FAIL name | detail`; `NOCHROME` / `NOCDN reason` when the page cannot be checked.
 // After the load checks it prints `CHANGE` and waits for a line on stdin (the fixture was changed), then refreshes once.
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
 const url = process.argv[2];
 const marker = process.argv[3];
+const viewOnly = process.argv.includes('--view-only');
 const chromePath = ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(existsSync);
 if (!chromePath) { console.log('NOCHROME'); process.exit(3); }
-const port = 9600 + Math.floor(Math.random() * 300);
 const profile = mkdtempSync(join(tmpdir(), 'smk-browser-'));
-const chrome = spawn(chromePath, ['--headless=new', `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, '--no-first-run', '--disable-gpu', 'about:blank'], { stdio: 'ignore' });
+const chrome = spawn(chromePath, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--disable-background-networking', '--disable-gpu', 'about:blank'], { stdio: 'ignore' });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let ws; let seq = 0; const pending = new Map(); let loads = 0; let errors = [];
 const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
@@ -57,11 +58,98 @@ async function open(w, h) {
 }
 const PANELS = `Array.from(document.querySelectorAll('[data-panel]')).filter(e => e.offsetParent !== null)`;
 
+async function checkView() {
+  await send('Network.enable');
+  await send('Network.setBlockedURLs', { urls: ['https://*'] });
+  await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }] });
+  async function loadView() {
+    loads = 0;
+    await send('Page.navigate', { url });
+    for (let t = 0; t < 15000 && !loads; t += 100) await sleep(100);
+    return js(`(async () => {
+      window.Alpine = { data: (_, factory) => { window.view = factory(); } };
+      document.dispatchEvent(new Event('alpine:init'));
+      view.meta = (await (await fetch('/api/v2/meta')).json()).data;
+      view.loadLayout();
+      return [view.theme, view.layout.refresh, view.layout.hidden, localStorage.getItem('smk-v2-theme')];
+    })()`);
+  }
+  await loadView();
+  check('view first visit starts with empty browser preferences', await js(`localStorage.length === 0`));
+  const seeded = await js(`fetch('/api/v2/view-settings', {method: 'PATCH', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({theme: 'dark', layout: {refresh: 0, hidden: ['models']}})}).then(r => r.ok)`);
+  const fresh = await loadView();
+  check('view first load adopts project layout and theme', seeded && JSON.stringify(fresh) === '["dark",0,["models"],"dark"]', JSON.stringify(fresh));
+  await js(`localStorage.setItem('smk-v2-theme', 'light'); localStorage.setItem(view.storageKey(), JSON.stringify({refresh: 60, hidden: ['notes']}));`);
+  const existing = await loadView();
+  check('view existing browser preferences win', JSON.stringify(existing) === '["light",60,["notes"],"light"]', JSON.stringify(existing));
+  await js(`(() => {
+    window.writes = 0;
+    const fetchOriginal = window.fetch;
+    window.fetch = (url, init) => { if (url === '/api/v2/view-settings' && init?.method === 'PATCH') writes++; return fetchOriginal(url, init); };
+    view.$nextTick = () => {};
+    view.schedule = () => {};
+    view.layout.refresh = 30;
+    view.layout.opts.tasks = {project: 'fixture label'};
+    view.saveLayout();
+    view.toggleTheme();
+  })()`);
+  const recorded = await waitFor(`fetch('/api/v2/view-settings').then(r => r.json()).then(r => r.data?.layout?.refresh === 30)`, 4000);
+  check('view changes use one debounced write and store filter digests', recorded && await js(`(async () => {
+    const saved = (await (await fetch('/api/v2/view-settings')).json()).data;
+    return writes === 1 && saved.theme === 'dark' && /^[0-9a-f]{64}$/.test(saved.layout.opts.tasks.project.sha256)
+      && JSON.parse(localStorage.getItem(view.storageKey())).opts.tasks.project === 'fixture label';
+  })()`));
+  await js(`localStorage.clear()`);
+  await loadView();
+  check('view restores a saved filter when its label appears in panel data', await js(`(async () => {
+    view.panels.tasks = {data: {open: [{project: 'fixture label'}], recent_done: []}};
+    await view.restoreViewFilters();
+    return view.opt('tasks', 'project') === 'fixture label';
+  })()`));
+  const versions = await js(`(async () => {
+    const results = {};
+    const original = view.meta;
+    const next = { ...original, page_version: 'new-page' };
+    let probes = 0, reloads = 0;
+    view.reloadPage = () => { reloads++; };
+    view.layout.refresh = 0;
+    window.fetch = async () => { probes++; return new Response(JSON.stringify({ok: true, data: next})); };
+    Object.defineProperty(document, 'hidden', {value: true, configurable: true});
+    view.versionCheckedAt = performance.now() - 60001;
+    await view.checkVersion();
+    results.hidden = probes === 0;
+    Object.defineProperty(document, 'hidden', {value: false, configurable: true});
+    view.modal = {kind: 'question', answer: 'typed draft'};
+    await view.checkVersion();
+    await view.checkVersion();
+    results.dialog = view.newVersion && probes === 1 && reloads === 0 && view.modal.answer === 'typed draft';
+    view.modal = {kind: null};
+    view.versionCheckedAt = performance.now() - 60001;
+    await view.checkVersion();
+    results.off = probes === 2 && reloads === 1;
+    view.planned = false;
+    view.serverChanged(next);
+    results.loop = view.newVersion && reloads === 1;
+    view.serverChanged({ ...original, server_id: 'new-process' });
+    results.server = reloads === 2;
+    return results;
+  })()`);
+  check('view version probe waits for a visible tab', versions.hidden === true, JSON.stringify(versions));
+  check('view open dialog retains its text and delays a reload', !!versions.dialog);
+  check('view version probe reloads with automatic refresh off', versions.off === true);
+  check('view cached page receives one automatic reload for a server value', !!versions.loop);
+  check('view a changed server id also reloads', versions.server === true);
+}
+
 try {
   let target;
   for (let i = 0; i < 60 && !target; i++) {
     await sleep(200);
-    try { target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(t => t.type === 'page'); } catch (_) {}
+    try {
+      const port = Number(readFileSync(join(profile, 'DevToolsActivePort'), 'utf8').split('\n')[0]);
+      if (port) target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(t => t.type === 'page');
+    } catch (_) {}
   }
   if (!target) throw new Error('Chrome did not start');
   ws = new WebSocket(target.webSocketDebuggerUrl);
@@ -76,9 +164,27 @@ try {
   });
   for (const d of ['Page', 'Runtime', 'Log']) await send(d + '.enable');
 
+  if (viewOnly) await checkView();
+  else await checkPanels();
+} catch (e) {
+  console.log('FAIL ' + (viewOnly ? 'view browser run' : 'browser run') + ' | ' + e.message);
+} finally {
+  if (chrome.exitCode === null && chrome.signalCode === null) {
+    const exited = new Promise(r => chrome.once('exit', r));
+    try { ws?.send(JSON.stringify({ id: ++seq, method: 'Browser.close' })); } catch (_) {}
+    await Promise.race([exited, sleep(1500)]);
+    if (chrome.exitCode === null && chrome.signalCode === null) chrome.kill('SIGKILL');
+    await Promise.race([exited, sleep(1500)]);
+  }
+  ws?.close();
+  rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
+  process.exit(0);
+}
+
+async function checkPanels() {
   const loaded = await open(1280, 720);
   const notice = await js(`(() => { const n = document.getElementById('cdn-notice'); return n && !n.hidden ? n.textContent : ''; })()`);
-  if (notice) { console.log('NOCDN ' + notice); process.exit(4); }
+  if (notice) { console.log('NOCDN ' + notice); return; }
   const sizes = [[1280, 720], [390, 844]];
   for (const [w, h] of sizes) {
     const L = `${w}x${h}`;
@@ -107,12 +213,26 @@ try {
       return bad.join(', ');
     })()`);
     check(`${L}: panels ${w > 576 ? 'have a fixed height and ' : ''}stack without gaps`, tiles === '', tiles);
+    const originalTheme = await js(`document.documentElement.dataset.bsTheme`);
+    for (const theme of ['light', 'dark']) {
+      const wideRaw = await js(`(() => {
+        document.documentElement.dataset.bsTheme = '${theme}';
+        const sticking = Array.from(document.querySelectorAll('body *')).filter(e => {
+          const r = e.getBoundingClientRect();
+          return r.width > 0 && r.right > window.innerWidth + 1 && !e.closest('.table-responsive, .modal, .dropdown-menu, [style*="overflow"], .panel-body');
+        }).slice(0, 3).map(e => {
+          const region = e.closest('[data-panel], nav, header');
+          return (region?.dataset.panel || region?.getAttribute('aria-label') || '') + ' ' + e.tagName.toLowerCase() + ' ' + e.textContent.trim().slice(0, 60);
+        }).join(' ; ');
+        return JSON.stringify({doc: document.documentElement.scrollWidth, win: window.innerWidth, theme: document.documentElement.dataset.bsTheme, sticking});
+      })()`);
+      if (typeof wideRaw !== 'string') throw new Error('overflow probe failed: ' + JSON.stringify(wideRaw));
+      const wide = JSON.parse(wideRaw);
+      check(`${L} ${theme}: no horizontal page overflow`, wide.theme === theme && wide.doc <= wide.win && wide.sticking === '',
+        `theme ${wide.theme} document ${wide.doc} window ${wide.win} ${wide.sticking}`);
+    }
+    await js(`document.documentElement.dataset.bsTheme = ${JSON.stringify(originalTheme)}`);
     check(`${L}: no script or console error`, errors.length === 0, errors.slice(0, 3).join(' ; '));
-    const wideRaw = await js(`JSON.stringify({doc: document.documentElement.scrollWidth, win: window.innerWidth,
-      sticking: Array.from(document.querySelectorAll('body *')).filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.right > window.innerWidth + 1 && !e.closest('.table-responsive, .modal, .dropdown-menu, [style*="overflow"], .panel-body'); }).slice(0, 3).map(e => e.tagName.toLowerCase() + '.' + (e.getAttribute('class') || '')).join(' ; ')})`);
-    if (typeof wideRaw !== 'string') throw new Error('overflow probe failed: ' + JSON.stringify(wideRaw));
-    const wide = JSON.parse(wideRaw);
-    check(`${L}: no horizontal page overflow`, wide.doc <= wide.win + 1 && wide.sticking === '', `document ${wide.doc} window ${wide.win} ${wide.sticking}`);
   }
   await open(1280, 720);
   const before = await js(`document.body.innerText.includes(${JSON.stringify(marker)})`);
@@ -124,32 +244,27 @@ try {
   const same = await js(`window.__noReload === true`);
   check('refresh shows the changed task without a reload', before === false && seen && same === true, `before ${before}, after ${seen}, same page ${same}, reply ${answer.value}`);
   check('changed page: no script or console error', errors.length === 0, errors.slice(0, 3).join(' ; '));
-} catch (e) {
-  console.log('FAIL browser run | ' + e.message);
-} finally {
-  try { ws && ws.close(); } catch (_) {}
-  chrome.kill('SIGKILL');
-  try { rmSync(profile, { recursive: true, force: true }); } catch (_) {}
-  process.exit(0);
 }
 """
 
 
-def _run_browser():
+def _run_browser(view_only=False):
 	"""Run the browser script once against the fixture server (cached); return (result lines or None, skip reason or None)."""
-	if "lines" in _RESULT:
-		return _RESULT["lines"], _RESULT.get("err")
+	result = _RESULT.setdefault(view_only, {})
+	if "lines" in result:
+		return result["lines"], result.get("err")
 	import shutil
 	node = shutil.which("node")
 	if not node:
-		_RESULT.update(lines=None, err="node not installed")
-		return None, _RESULT["err"]
+		result.update(lines=None, err="node not installed")
+		return None, result["err"]
 	base = D.server()
 	import itlib
 	path = os.path.join(itlib.TMP, "dash_browser.mjs")
 	with open(path, "w", encoding="utf-8") as f:
 		f.write(SCRIPT)
-	p = itlib.spawn([node, path, base + "/", MARKER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+	args = [node, path, base + "/", MARKER] + (["--view-only"] if view_only else [])
+	p = itlib.spawn(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 	timer = threading.Timer(150, p.kill)
 	timer.start()
 	rows = []
@@ -157,9 +272,9 @@ def _run_browser():
 		for raw in p.stdout:
 			line = raw.decode("utf-8", "replace").rstrip()
 			if line.startswith(("NOCHROME", "NOCDN")):
-				p.kill()
+				p.wait(10)
 				reason = "Chrome not installed" if line.startswith("NOCHROME") else "CDN libraries did not load: " + line[6:140]
-				_RESULT.update(lines=None, err=reason)
+				result.update(lines=None, err=reason)
 				return None, reason
 			if line == "CHANGE":
 				D.fixture().cli("t-add", "--title", MARKER, "refresh text", check=True)
@@ -173,17 +288,17 @@ def _run_browser():
 		itlib.kill(p)
 	if not rows:
 		err = "no output: " + p.stderr.read().decode("utf-8", "replace")[-300:]
-		_RESULT.update(lines=[], err=err)
+		result.update(lines=[], err=err)
 		return [], err
-	_RESULT.update(lines=rows, err=None)
+	result.update(lines=rows, err=None)
 	return rows, None
 
 
-def _group(pattern):
+def _group(pattern, view_only=False):
 	"""Build a check passing when every browser result whose name contains PATTERN passed (SKIP without node, Chrome or CDN)."""
 	def run():
 		"""Evaluate the browser results of one topic."""
-		rows, err = _run_browser()
+		rows, err = _run_browser(view_only)
 		if rows is None:
 			return "SKIP", err
 		if err:
@@ -202,4 +317,5 @@ CHECKS = [
 	("dashboard_browser_errors", _group("error")),
 	("dashboard_browser_overflow", _group("overflow")),
 	("dashboard_browser_refresh", _group("refresh")),
+	("dashboard_browser_view", _group("view", view_only=True)),
 ]

@@ -22,7 +22,7 @@ Configuration ("helper_llm" in session-master-config.json; `"helper_llm": true` 
   options         {"temperature": 0}   Ollama "options" for chat/generate requests (e.g. num_ctx, num_predict)
   keep_alive      null      Ollama keep_alive value sent with requests (e.g. "30m"); null = the server's default
   think           null      Ollama "think" value for reasoning models (false, true, "low"); null = not sent
-  backends        []        ordered backend names for `helper ask` (and chat-mode reranking): "ollama", "claude", "gemini", "gpt"
+  backends        auto      cached quota order or ordered backend names for `helper ask` (and chat-mode reranking): "ollama", "claude", "gemini", "gpt"
                             (codex), "opencode", "aider", "copilot". Listing a name enables it. Empty = default order (ollama, opencode,
                             claude, gemini, gpt, copilot, aider) with ollama always tried and every installed CLI, unless the Providers
                             settings hold an explicit list (general-settings.json "enabled_providers", follow_master_only false):
@@ -550,24 +550,35 @@ def backend_model(cfg, name, override=None):
 	return cfg.get("model") if name in HTTP_BACKENDS else CLI_SPECS[name]["model"]
 
 
-def backend_list(cfg, state, config=None):
+def backend_list(cfg, state, config=None, rank=True):
 	"""Return the backend names to try, in order: cfg "backends" (listing enables) or the default order filtered by the Providers settings.
 
 	In the default order an HTTP backend is always a candidate (its own errors explain a missing model); a CLI is a candidate when it is
 	installed and the Providers settings do not switch it off (see provider_choice); a "free_only" CLI also needs a free model. Listed CLIs that are not
 	installed are skipped here (status shows them as missing).
 	"""
-	explicit = cfg.get("backends") or []
-	if explicit:
-		return [n for n in explicit if n in HTTP_BACKENDS or cli_path(n)]
-	choice = provider_choice(state, config)
-	return [n for n in BACKEND_ORDER if n in HTTP_BACKENDS or (cli_path(n) and (choice is None or n in choice)
-	        and not (CLI_SPECS[n].get("free_only") and not is_free_model(backend_model(cfg, n), n)))]
+	explicit = cfg.get("backends")
+	if explicit and explicit != "auto":
+		names = [n for n in explicit if n in HTTP_BACKENDS or cli_path(n)]
+	else:
+		choice = provider_choice(state, config)
+		names = [n for n in BACKEND_ORDER if n in HTTP_BACKENDS or (cli_path(n) and (choice is None or n in choice)
+		         and not (CLI_SPECS[n].get("free_only") and not is_free_model(backend_model(cfg, n), n)))]
+	return _quota_order(names, state, config, explicit and explicit != "auto") if rank else names
+
+
+def _quota_order(names, state, config, explicit):
+	"""Exclude exhausted helpers, keeping a configured list in the given order."""
+	if not names or not state or not os.path.isfile(os.path.join(KIT_DIR, "provider_quota.py")):
+		return names
+	pq = _KL.load("smk_helper_quota", os.path.join(KIT_DIR, "provider_quota.py"), shared=True)
+	order, _ = pq.cached_order(state, config, _providers().saved_settings(state, config), backends=names)
+	return [n for n in names if n in order] if explicit else order
 
 
 def auto_available(cfg, state, config=None):
 	"""Return True when at least one backend can serve a request: a CLI of backend_list, or ollama with a chat or embedding model set."""
-	names = backend_list(cfg, state, config)
+	names = backend_list(cfg, state, config, rank=False)
 	return any(n not in HTTP_BACKENDS or cfg.get("model") or cfg.get("embed_model") for n in names)
 
 
@@ -641,7 +652,7 @@ def run_chat(cfg, state, config, prompt, system=None, model=None, timeout=None, 
 	ONLY (a backend name) tries just that backend. MODEL applies to ONLY, else to the first backend tried. The TIMEOUT budget (default
 	cfg timeout) is split: each backend gets an equal share of what is left. Timings are the caller's business (it logs backend and ms, never text).
 	"""
-	names = [only] if only else backend_list(cfg, state, config)
+	names = _quota_order([only], state, config, True) if only else backend_list(cfg, state, config)
 	if not names:
 		raise HelperError("no helper backend available (install an AI CLI, list one in helper_llm.backends, or tick one in the Providers settings)")
 	deadline = time.monotonic() + float(timeout or cfg["timeout"])
@@ -1005,6 +1016,9 @@ def cli(args, config, state, project):
 		if sub == "ask":
 			only = _opt(args, "--backend")
 			only = BACKEND_ALIASES.get((only or "").lower(), (only or "").lower()) or None
+			if only == "auto":
+				only = None
+				cfg = dict(cfg, backends=[])
 			if only and only not in BACKEND_ORDER:
 				raise ValueError("--backend " + only)
 			model = _opt(args, "--model")

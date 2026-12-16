@@ -53,8 +53,10 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 
@@ -245,9 +247,57 @@ def _walk(top, exclude=()):
 				yield rel, p
 
 
-def _tree_size(top, exclude=()):
-	"""Return the bytes of all files _walk yields for TOP."""
-	return sum(os.path.getsize(p) for _rel, p in _walk(top, exclude))
+def _copy_sizes(top, exclude, clone):
+	"""Return total file bytes and, for clones, an upper estimate for the ZIP and manifest."""
+	need, base_need = 0, 256 if clone else 0
+	for rel, path in _walk(top, exclude):
+		size = os.path.getsize(path)
+		need += size
+		if clone:
+			# Allow for JSON escaping, ZIP headers, and deflate overhead for possible base text.
+			base_need += 512 + 12 * len(os.fsencode(rel))
+			if size <= BASE_TEXT_MAX:
+				base_need += size + size // 1000 + 32
+	return need, base_need
+
+
+@contextlib.contextmanager
+def _temporary_file(folder, prefix):
+	"""Reserve a path on the required volume and remove it if it was not moved into place."""
+	fd, path = tempfile.mkstemp(dir=folder, prefix=prefix)
+	try:
+		os.close(fd)
+		yield path
+	finally:
+		with contextlib.suppress(FileNotFoundError):
+			os.unlink(path)
+
+
+def _probe_clone(src, dst):
+	"""Probe cloning on the destination volume without writing in the source."""
+	try:
+		if os.stat(src).st_dev != os.stat(dst).st_dev:
+			return False
+		with _temporary_file(dst, ".smk-clone-") as path:
+			with open(path, "wb") as fh:
+				fh.write(b"copy-on-write\n")
+			if PC.clone_file(path, path + ".clone"):
+				os.unlink(path + ".clone")
+				return True
+			return False
+	except OSError:
+		return False
+
+
+def _copy_budget(src, dst, need, reserve=0):
+	"""Return the byte budget for ordinary writes, keeping space for a base on the same volume."""
+	free = shutil.disk_usage(dst).free
+	if need > free // 2:
+		raise MergeStop("%s holds %d MB, more than half of the %d MB free at %s; choose a smaller --source or extend "
+		                "the config copies.ignore" % (src, need >> 20, free >> 20, dst))
+	if need > free - reserve:
+		raise MergeStop("ordinary copies and the base archive need more space at %s" % dst)
+	return min(free // 2, free - reserve)
 
 
 def _sha_file(path):
@@ -277,36 +327,54 @@ def _base_id(files):
 	return h.hexdigest()
 
 
-def _copy_tree(src, dst, job):
-	"""Copy SRC into DST (ignore list applied), write JOB's manifest and base text archive; return (manifest dict, file count)."""
+def _copy_tree(src, dst, archive, clone, need, reserve):
+	"""Copy SRC into DST, save the base text into ARCHIVE and return the manifest and number of cloned files."""
 	files = {}
-	os.makedirs(os.path.join(copies_dir(), "base"), exist_ok=True)
+	cloned = 0
+	budget = None if clone else _copy_budget(src, dst, need)
 	exclude = [M.STATE, copies_dir(), dst]
-	with zipfile.ZipFile(_base_zip_path(job), "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as zf:
+	with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as zf:
 		for rel, p in _walk(src, exclude):
 			st = os.stat(p)
 			out = os.path.join(dst, *rel.split("/"))
 			os.makedirs(os.path.dirname(out), exist_ok=True)
+			is_clone = clone and PC.clone_file(p, out)
+			if is_clone:
+				cloned += 1
+			elif clone:
+				# A successful volume probe can still be followed by an unclonable file.
+				clone = False
+				budget = _copy_budget(src, dst, max(need, st.st_size), reserve)
+			need -= st.st_size
 			h = hashlib.sha256()
 			head = b""
 			kept, size = [], 0	# the bytes hashed and copied are the bytes archived (one read)
-			with open(p, "rb") as fi, open(out, "wb") as fo:
+			writer = contextlib.nullcontext() if is_clone else open(out, "wb")
+			with writer as fo, open(out if is_clone else p, "rb") as fi:
 				for chunk in iter(lambda: fi.read(CHUNK), b""):
 					if not head:
 						head = chunk
 					h.update(chunk)
-					fo.write(chunk)
+					if fo is not None:
+						budget -= len(chunk)
+						if budget < 0:
+							raise MergeStop("source changed during the copy and exceeds the space reserved at %s" % dst)
+						fo.write(chunk)
 					size += len(chunk)
 					if size <= BASE_TEXT_MAX:
 						kept.append(chunk)
-			shutil.copystat(p, out)
-			files[rel] = [h.hexdigest(), st.st_size, st.st_mtime_ns, _mode(st)]
+			if is_clone:
+				# Apply the sampled metadata without restoring source flags onto the clone.
+				os.chmod(out, stat.S_IMODE(st.st_mode))
+				os.utime(out, ns=(st.st_atime_ns, st.st_mtime_ns))
+			else:
+				shutil.copystat(p, out)
+				st = os.stat(out)
+			files[rel] = [h.hexdigest(), size, st.st_mtime_ns, _mode(st)]
 			if size <= BASE_TEXT_MAX and _is_text(head):
 				zf.writestr(rel, b"".join(kept))
 	manifest = {"created_ns": time.time_ns(), "id": _base_id(files), "files": files}
-	with open(_manifest_path(job), "w", encoding="utf-8") as fh:
-		json.dump(manifest, fh)
-	return manifest, len(files)
+	return manifest, cloned
 
 
 # ---- copy ----
@@ -354,18 +422,28 @@ def make_copy(job, source=None, dest=None):
 	if os.path.exists(_next_base_path(job)):
 		os.remove(_next_base_path(job))	# left by a killed refresh of an earlier copy
 	try:
-		need, free = _tree_size(src, [M.STATE, copies_dir(), dst]), shutil.disk_usage(dst).free
-		if need > free // 2:
-			shutil.rmtree(dst, ignore_errors=True)
-			sys.stderr.write("copy: %s holds %d MB, more than half of the %d MB free at %s; choose a smaller --source or extend "
-			                 "the config copies.ignore\n" % (src, need >> 20, free >> 20, dst))
-			return 1
-		manifest, n = _copy_tree(src, dst, job)
+		clone = _probe_clone(src, dst)
+		need, base_need = _copy_sizes(src, [M.STATE, copies_dir(), dst], clone)
+		base = os.path.dirname(_base_zip_path(job))
+		os.makedirs(base, exist_ok=True)
+		if clone and base_need > shutil.disk_usage(base).free:
+			raise MergeStop("base archive and manifest need up to %d bytes at %s" % (base_need, base))
+		reserve = base_need if clone and os.stat(base).st_dev == os.stat(dst).st_dev else 0
+		with _temporary_file(base, ".smk-copy-") as archive:
+			manifest, cloned = _copy_tree(src, dst, archive, clone, need, reserve)
+			PC.state_files().write_file(_manifest_path(job), json.dumps(manifest))
+			PC.replace_atomic(archive, _base_zip_path(job))
+	except MergeStop as ex:
+		shutil.rmtree(dst, ignore_errors=True)
+		sys.stderr.write("copy: %s\n" % ex)
+		return 1
 	except BaseException:	# disk full or interrupted: leave no partial copy behind
 		shutil.rmtree(dst, ignore_errors=True)
 		raise
+	n = len(manifest["files"])
 	update_registry(job, {"path": dst, "source": src, "base": manifest["id"], "created": _now(), "files": n}, drop=("merge", "branch", "refresh"))
-	print("copy: %s (base %s of %s, %d file(s))" % (dst, _short(manifest["id"]), src, n))
+	method = (", cloned" if cloned == n else ", %d cloned" % cloned) if cloned else ""
+	print("copy: %s (base %s of %s, %d file(s)%s)" % (dst, _short(manifest["id"]), src, n, method))
 	print("work only in the copy; merge with: master.py merge-copies %s" % job)
 	return 0
 

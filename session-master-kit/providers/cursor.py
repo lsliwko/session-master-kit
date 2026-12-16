@@ -22,6 +22,7 @@ class CursorProvider(Provider):
 	SESSION_ENVS = ENVS
 	SESSION_ID_ENVS = ("CURSOR_SESSION_ID",)
 	TIERS = {"top": "claude-4-sonnet", "mid": "cursor-fast", "light": "cursor-small", "deep": "claude-4-opus"}
+	EFFORT_LEVELS = ("low", "medium", "high")
 	SKILL_PATH = ".agents/skills/session-master-handover-cursor/SKILL.md"
 	SKILL_LABEL = "Cursor"
 	HOOK_TEMPLATE_HOSTS = {"cursor": "cursor"}	# installer --provider names -> this provider
@@ -34,6 +35,14 @@ class CursorProvider(Provider):
 		"afterFileEdit": "Edit",
 		"beforeReadFile": "Read",
 	}
+
+	def effort_args(self, model, effort):
+		"""Select effort through Cursor's parameterized model flag, retaining other overrides."""
+		if not effort:
+			return []
+		name, _, suffix = model.partition("[")
+		parts = [part for part in suffix.rstrip("]").split(",") if part and not part.startswith("effort=")]
+		return ["--model", name + "[" + ",".join([*parts, "effort=" + effort]) + "]"]
 
 	def detect_cmd(self, n, tail, stem):
 		"""True when the executable name N (with the script arguments TAIL, script file stem STEM) is the Cursor agent CLI."""

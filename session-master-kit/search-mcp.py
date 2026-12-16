@@ -3,34 +3,61 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 
 
 KIT = Path(__file__).resolve().parent
+INDEX_WORKER = KIT / "dashboard_index.py"
+INDEX = runpy.run_path(str(INDEX_WORKER))
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 TOOLS = {
-    "search_docs": ("doc-search.py", "Find project documentation excerpts with source locations."),
-    "search_code": ("code-search.py", "Find indexed code symbols and signatures with source locations."),
+    "search_docs": ("docs", "Use `q` for ranked documentation excerpts or `section` for one heading in a project-relative `file`."),
+    "search_code": ("code", "Use `q` for ranked symbol search, `def` to locate definitions, `outline` to list a class or file, "
+                    "`callers` to find calls to a name, `callees` to find calls from a symbol, `uses` to find type references, "
+                    "or `hier` to inspect inheritance and interfaces."),
 }
-SCHEMA = {"type": "object", "required": ["query"], "additionalProperties": False,
-          "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 512}}}
 
 
-def search(script, query):
-    """Run the CLI search `q` of SCRIPT (code-search.py or doc-search.py) and wrap its output as an MCP tool result."""
+def schema(kind):
+    """Advertise the options of the selected index search tool."""
+    string = {"type": "string", "minLength": 1, "maxLength": INDEX["MAX_QUERY_LENGTH"]}
+    fields = {"query": string, "op": {"type": "string", "enum": INDEX["QUERY_OPS"][kind], "default": "q"},
+              "limit": {"type": "integer", "minimum": 1, "maximum": INDEX["MAX_LIMIT"]}}
+    if kind == "docs":
+        fields["file"] = {**string, "description": "Project-relative path with forward slashes, required for section only."}
+    return {"type": "object", "required": ["query"], "additionalProperties": False, "properties": fields}
+
+
+def search(kind, op, options, query_only):
+    """Run a CLI query or a shared snapshot query and wrap its output as an MCP result."""
+    script = INDEX["SCRIPTS"][kind]
+    command = [sys.executable, "-I", "-X", "utf8"]
+    env = dict(os.environ, SESSION_MASTER_SEARCH_VIA="mcp")
+    flags = {}
     try:
-        # Reuse the CLI's project resolution, result limits, cache refresh and metrics.
-        result = subprocess.run([sys.executable, "-I", "-X", "utf8", str(KIT / script), "q", "--", query],
-                                stdin=subprocess.DEVNULL, capture_output=True,
-                                env=dict(os.environ, SESSION_MASTER_SEARCH_VIA="mcp"), timeout=35)
-        text = result.stdout.decode("utf-8", "replace").strip()
-        if result.returncode != 0 and not (result.returncode == 1 and not result.stderr.strip()):  # exit 1 without stderr = no results; a crash also exits 1 but writes a traceback
-            raise subprocess.SubprocessError("exit %d" % result.returncode)
-        return {"content": [{"type": "text", "text": text}]}
-    except (OSError, subprocess.SubprocessError, UnicodeError):
-        return {"isError": True, "content": [{"type": "text",
-                "text": f"Search failed. Check the index with python3 -I session-master-kit/{script} index."}]}
+        if query_only:
+            result = subprocess.run(command + [str(KIT / script), "q", "--", options["q"]], stdin=subprocess.DEVNULL,
+                                    capture_output=True, env=env, timeout=35)
+            text = result.stdout.decode("utf-8", "replace").strip()
+            if result.returncode != 0 and not (result.returncode == 1 and not result.stderr.strip()):  # exit 1 without stderr = no results; a crash also exits 1 but writes a traceback
+                raise subprocess.SubprocessError("exit %d" % result.returncode)
+        else:
+            result = subprocess.run(command + [str(INDEX_WORKER), kind, op, "--resolve-project"],
+                                    input=json.dumps(options).encode(), capture_output=True, env=env, timeout=35, check=True)
+            data = json.loads(result.stdout)
+            if "error" in data:
+                status, _, text = data["error"]
+                if status == 400:
+                    return error(-32602, text)
+                flags["isError"] = True
+            else:
+                text = data["text"]
+    except (OSError, subprocess.SubprocessError, ValueError):
+        flags["isError"] = True
+        text = f"Search failed. Check the index with python3 -I session-master-kit/{script} index."
+    return {"result": {**flags, "content": [{"type": "text", "text": text}]}}
 
 
 def error(code, message):
@@ -50,17 +77,23 @@ def dispatch(method, params):
     if method == "ping":
         return {"result": {}}
     if method == "tools/list":
-        return {"result": {"tools": [{"name": name, "description": desc, "inputSchema": SCHEMA}
-                                     for name, (_, desc) in TOOLS.items()]}}
+        return {"result": {"tools": [{"name": name, "description": desc, "inputSchema": schema(kind)}
+                                     for name, (kind, desc) in TOOLS.items()]}}
     if method == "tools/call":
         name, args = params.get("name"), params.get("arguments")
         if not isinstance(name, str) or name not in TOOLS:
             return error(-32602, "Unknown tool")
-        query = args.get("query") if isinstance(args, dict) else None
-        if (not isinstance(query, str) or not query.strip() or len(query) > 512
-                or "\0" in query or len(args) != 1):
-            return error(-32602, "Expected only a nonblank query string of up to 512 characters")
-        return {"result": search(TOOLS[name][0], query)}
+        if not isinstance(args, dict):
+            return error(-32602, "Expected object arguments")
+        kind = TOOLS[name][0]
+        query_only = args.keys() == {"query"}
+        try:
+            op, options = INDEX["query_options"](kind, args)
+        except ValueError as ex:
+            if query_only:
+                return error(-32602, f"Expected only a nonblank query string of up to {INDEX['MAX_QUERY_LENGTH']} characters")
+            return error(-32602, str(ex))
+        return search(kind, op, options, query_only)
     return error(-32601, "Method not found")
 
 

@@ -120,7 +120,7 @@ else:
 # ---- texts
 ok("7200000" in text(M) and "7200000" in text(os.path.join(P, "INSTRUCTIONS.md")), "proc-wait usage and INSTRUCTIONS name timeout 7200000")
 bt = text(os.path.join(P, "session-master-kit", "templates", "brief-template.md"))
-ok("STOP POINT" in bt and "ONE OWNER PER SHARED ARTIFACT" in bt, "brief template has STOP POINT and the shared-artifact owner rule")
+ok("STOP POINT" in bt and "master.py lock-files" in bt and "held file or asset" in bt, "brief template has STOP POINT and the shared-artifact owner rule")
 ins = text(os.path.join(P, "INSTRUCTIONS.md"))
 ok("additionalDirectories" in ins and "Read(//<home>/Desktop/Screenshot*)" in ins, "INSTRUCTIONS names additionalDirectories and a Read allow rule for drop folders")
 shutil.rmtree(T, ignore_errors=True)

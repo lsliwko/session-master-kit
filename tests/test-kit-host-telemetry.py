@@ -287,7 +287,7 @@ def test_opt_in_numeric_health_only():
 		os.environ["SESSION_MASTER_HEALTH_SAMPLES"] = "1"
 		try:
 			got = T._health_sample(os.getpid())
-			if platform.system() == "Linux":
+			if platform.system() in ("Linux", "Darwin"):
 				assert got is not None and got[0] >= 0.0 and got[1] > 0
 			else:
 				assert got is None

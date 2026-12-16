@@ -8,12 +8,14 @@ Load it from a kit script without a package: `_KL.load("smk_platform_compat", <k
 the module is registered as sys.modules["smk_platform_compat"] so every caller shares one PLATFORM.
 """
 import builtins
+import contextlib
 import os
 import random
 import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -511,6 +513,95 @@ def path_under(path, root):
 	return a == root or a.startswith(b + os.sep) or a.startswith(b + "/")
 
 
+def _regular_picture(st):
+	"""Use only single-link regular files."""
+	if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+		raise OSError("not a single-link regular file")
+
+
+def _windows_picture_path(path, directory, stack):
+	"""Pin each Windows directory, rejecting reparse points before using it."""
+	import ctypes
+	from ctypes import wintypes as w
+	import msvcrt
+	from pathlib import Path
+
+	kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+	create = kernel.CreateFileW
+	create.argtypes = (w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE)
+	create.restype = w.HANDLE
+	close = kernel.CloseHandle
+	close.argtypes = (w.HANDLE,)
+	info = kernel.GetFileInformationByHandleEx
+	info.argtypes = (w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD)
+	file_type = kernel.GetFileType
+	file_type.argtypes = (w.HANDLE,)
+	parts = Path(path).parts
+	current = parts[0]
+	if not re.fullmatch(r"[A-Za-z]:\\", current):
+		raise OSError("picture paths require a local drive")
+	for i, part in enumerate(parts):
+		if i:
+			if ":" in part or part.endswith((".", " ")) or Path(part).is_reserved():
+				raise OSError("invalid picture path component")
+			current = os.path.join(current, part)
+		is_dir = directory or i + 1 < len(parts)
+		# OPEN_REPARSE_POINT | BACKUP_SEMANTICS; omit FILE_SHARE_DELETE while using this path.
+		handle = create(current, 0x80 if is_dir else 0x80000000, 3 if is_dir else 1, None, 3, 0x02200000, None)
+		if handle == ctypes.c_void_p(-1).value:
+			raise FileNotFoundError("picture path missing or unavailable")
+		with contextlib.ExitStack() as own:
+			own.callback(close, handle)
+			flags = (w.DWORD * 2)()
+			if (not info(handle, 9, flags, ctypes.sizeof(flags)) or flags[0] & 0x400
+			        or bool(flags[0] & 0x10) != is_dir or file_type(handle) != 1):
+				raise OSError("picture path is not a regular disk path")
+			if is_dir:
+				stack.enter_context(own.pop_all())
+			else:
+				fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+				own.pop_all()  # the descriptor now owns the handle
+				return fd
+	return os.listdir(path)
+
+
+def _posix_picture_path(path, directory, stack):
+	"""Walk from the filesystem root using directory descriptors and no-follow opens."""
+	parts = path.split(os.sep)
+	flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+	parent = os.open(os.sep, flags)
+	stack.callback(os.close, parent)
+	for part in parts[1:] if directory else parts[1:-1]:
+		parent = os.open(part, flags, dir_fd=parent)
+		stack.callback(os.close, parent)
+	if directory:
+		return os.listdir(parent)
+	name = parts[-1]
+	before = os.stat(name, dir_fd=parent, follow_symlinks=False)
+	_regular_picture(before)
+	fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+	try:
+		if not os.path.samestat(before, os.fstat(fd)):
+			raise OSError("picture changed during open")
+	except BaseException:
+		os.close(fd)
+		raise
+	return fd
+
+
+@contextlib.contextmanager
+def picture_path(path, directory=False):
+	"""Read a scoped absolute picture path without following links or opening a known special file."""
+	with contextlib.ExitStack() as stack:
+		result = (_windows_picture_path if is_windows() else _posix_picture_path)(path, directory, stack)
+		if directory:
+			yield result
+		else:
+			with os.fdopen(result, "rb") as f:
+				_regular_picture(os.fstat(f.fileno()))
+				yield f
+
+
 def strip_root(text, root):
 	"""TEXT without the "ROOT/" prefix of every path in it (Windows: also "ROOT\\"), so paths below ROOT read relative."""
 	text = text.replace(root + "/", "")
@@ -664,6 +755,45 @@ def exec_replace(argv):
 	os.execv(sys.executable, argv)
 
 
+_REPLACEMENT_READY = "SESSION_MASTER_REPLACEMENT_READY"
+
+
+def replacement_ready_file():
+	"""Consume the one-use readiness path so later children inherit only the normal environment."""
+	return os.environ.pop(_REPLACEMENT_READY, None)
+
+
+def start_replacement(argv, state, version, timeout=10):
+	"""Start ARGV with inherited log handles and wait for VERSION to report readiness.
+
+	The caller releases the listener before calling. On a failed handoff the child is reaped so the caller can bind again.
+	"""
+	import tempfile
+	with tempfile.TemporaryDirectory(prefix="dashboard-restart-", dir=state) as tmp:
+		ready = os.path.join(tmp, "ready")
+		proc = subprocess.Popen(argv, stdout=sys.stdout, stderr=sys.stderr, env=dict(os.environ, **{_REPLACEMENT_READY: ready}))
+		started = False
+		try:
+			deadline = time.monotonic() + timeout
+			while time.monotonic() < deadline:
+				code = proc.poll()
+				if code is not None:
+					raise OSError("replacement exited with status %d" % code)
+				try:
+					with open(ready, encoding="utf-8") as f:
+						started = f.read() == version
+				except FileNotFoundError:
+					pass
+				if started:
+					return
+				time.sleep(0.1)
+			raise OSError("replacement did not become ready")
+		finally:
+			if not started:
+				proc.kill()
+				proc.wait()
+
+
 def folder_key(path):
 	"""Return a short stable key of the folder PATH (hash of its real path); a dashboard publishes it as `project_key`."""
 	import hashlib
@@ -735,6 +865,50 @@ def _ca_context(ssl, path):
 
 
 # ---- files ----
+
+def clone_file(src, dst):
+	"""Clone a regular file into a new DST. Return False on failure and remove any output created by this call."""
+	created = False
+	try:
+		if PLATFORM == "darwin":
+			import ctypes
+			clonefile = ctypes.CDLL(None).clonefile
+			clonefile.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32)
+			clonefile.restype = ctypes.c_int
+			encoded_dst = os.fsencode(dst)
+			if b"\0" in encoded_dst or not stat.S_ISREG(os.lstat(src).st_mode):
+				return False
+			# NOFOLLOW | NOOWNERCOPY. The system call leaves no destination on error.
+			if clonefile(os.fsencode(src), encoded_dst, 0x0003) != 0:
+				return False
+			created = True
+			st = os.lstat(dst)
+			if not stat.S_ISREG(st.st_mode):
+				os.unlink(dst)
+				return False
+			blocked = stat.UF_IMMUTABLE | stat.UF_APPEND | stat.SF_IMMUTABLE | stat.SF_APPEND
+			if st.st_flags & blocked:
+				os.chflags(dst, st.st_flags & ~blocked)
+		elif PLATFORM.startswith("linux"):
+			import fcntl
+			fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+			try:
+				if not stat.S_ISREG(os.fstat(fd).st_mode):
+					return False
+				with open(dst, "xb") as out:
+					created = True
+					fcntl.ioctl(out.fileno(), 0x40049409, fd)  # FICLONE
+			finally:
+				os.close(fd)
+		else:
+			return False
+		return True
+	except (OSError, AttributeError, ImportError, ValueError):
+		if created:
+			with contextlib.suppress(FileNotFoundError):
+				os.unlink(dst)
+		return False
+
 
 def mode_bits(st):
 	"""Permission bits of a stat result (0 on Windows, where they carry no meaning)."""
@@ -995,24 +1169,33 @@ def process_uptime(pid):
 
 
 def process_sample(pid):
-	"""(cpu percent since start, resident bytes) of process PID on Linux (/proc), else None."""
+	"""(CPU percent since start, resident bytes) on Linux or macOS, or None when unavailable."""
 	if not pid or os.name != "posix":
 		return None
 	try:
-		if int(pid) <= 0:
+		pid = int(pid)
+		if pid <= 0:
 			return None
+		if PLATFORM == "darwin":
+			out = subprocess.run(["ps", "-p", str(pid), "-o", "time=,etime=,rss="], capture_output=True,
+			                     text=True, check=True, timeout=2, env=dict(os.environ, LC_ALL="C")).stdout
+			cpu_time, elapsed_time, rss = out.split()
+			whole, _, fraction = cpu_time.partition(".")
+			cpu_seconds = etime_seconds(whole) + float("0." + fraction)
+			elapsed = etime_seconds(elapsed_time)
+			return (cpu_seconds / elapsed * 100.0 if elapsed > 0 else 0.0), int(rss) * 1024
 		if PLATFORM.startswith("linux"):
 			with open("/proc/uptime", encoding="ascii") as f:
 				host_up = float(f.read().split()[0])
-			with open("/proc/%d/stat" % int(pid), encoding="ascii") as f:
+			with open("/proc/%d/stat" % pid, encoding="ascii") as f:
 				stat = f.read()
 			fields = stat[stat.rfind(")") + 2:].split()
 			tick = float(os.sysconf("SC_CLK_TCK"))
 			elapsed = host_up - int(fields[19]) / tick
 			cpu = (int(fields[11]) + int(fields[12])) / tick / elapsed * 100.0 if elapsed > 0 else 0.0
-			with open("/proc/%d/statm" % int(pid), encoding="ascii") as f:
+			with open("/proc/%d/statm" % pid, encoding="ascii") as f:
 				rss = int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
 			return cpu, rss
-	except (OSError, ValueError, IndexError):
+	except (OSError, ValueError, IndexError, TypeError, OverflowError, subprocess.SubprocessError):
 		pass
 	return None

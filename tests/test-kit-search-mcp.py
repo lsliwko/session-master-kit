@@ -94,6 +94,42 @@ class Mcp(unittest.TestCase):
             self.assertEqual(t["inputSchema"]["required"], ["query"])
             self.assertFalse(t["inputSchema"]["additionalProperties"])
             self.assertEqual(t["inputSchema"]["properties"]["query"]["maxLength"], 512)
+        for kind, ops in (("code", ["q", "def", "outline", "callers", "callees", "uses", "hier"]),
+                          ("docs", ["q", "section"])):
+            tool = tools["search_" + kind]
+            props = tool["inputSchema"]["properties"]
+            self.assertEqual(props["op"]["enum"], ops)
+            self.assertEqual(props["op"]["default"], "q")
+            self.assertEqual(props["limit"], {"type": "integer", "minimum": 1, "maximum": 100})
+            self.assertEqual("file" in props, kind == "docs")
+            for op in ops:
+                self.assertIn(f"`{op}`", tool["description"])
+
+    def test_option_validation(self):
+        """Reject unknown operations, invalid limits, and file arguments outside section lookups."""
+        invalid = [("code", {"op": op}) for op in ("update", "section", "", None, [], {})]
+        invalid += [("code", {"limit": limit}) for limit in (0, 101, -1, 1.5, "1", True, None, [])]
+        invalid += [("docs", {"op": "def"}), ("docs", {"file": "docs/a.md"}), ("code", {"file": "mod.py"}),
+                    ("docs", {"op": "section"}), ("code", {"op": "outline", "query": "../mod.py"})]
+        invalid += [("docs", {"op": "section", "file": path})
+                    for path in (None, 1, "", " ", "x" * 513, "x\0y", "../a.md")]
+        invalid += [("docs", {"q": "alias"}), ("docs", {"format": "text"})]
+        replies = self.serve(*(self.call("search_" + kind, {"query": "Alpha", **options}, i)
+                               for i, (kind, options) in enumerate(invalid)))
+        self.assertEqual(len(replies), len(invalid))
+        for i, reply in enumerate(replies):
+            self.assert_error(reply, -32602, i)
+
+    def test_query_only_matches_original_cli_output(self):
+        """Query-only calls keep the original CLI output, whitespace and validation error."""
+        for kind, script in (("code", "code-search.py"), ("docs", "doc-search.py")):
+            query = "gryphon"
+            cli = subprocess.run([sys.executable, "-I", "-X", "utf8", os.path.join(KIT, script), "q", "--", query],
+                                 cwd=self.proj, env=self.env, capture_output=True, timeout=35, check=True)
+            reply = self.one(self.call("search_" + kind, {"query": query}))
+            self.assertEqual(reply["result"], {"content": [{"type": "text", "text": cli.stdout.decode("utf-8").strip()}]})
+        reply = self.one(self.call("search_code", {"query": " "}))
+        self.assertEqual(reply["error"]["message"], "Expected only a nonblank query string of up to 512 characters")
 
     def test_ping_and_string_ids(self):
         """ping returns an empty result; string and integer ids are echoed, also id 0."""

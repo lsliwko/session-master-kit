@@ -26,26 +26,36 @@ def tasks(pending=(), stalled=()):
 
 class Lines(unittest.TestCase):
 	"""Line texts and slot math."""
+	def test_unlimited_starts_more_than_six_tasks(self):
+		"""Missing and zero limits offer every pending task, even with agents already running."""
+		pending = tasks(range(1, 9))
+		for opts in ({}, {"max_parallel": 0}):
+			with self.subTest(opts=opts):
+				(line,) = tp._loop_lines(pending, running=7, **opts)
+				self.assertIn("no limit", line)
+				self.assertIn("start T1, T2, T3, T4, T5, T6, T7, T8", line)
+
 	def test_free_slots_name_all_runnable_up_to_slots(self):
 		"""Check: free slots name all runnable up to slots."""
-		(line,) = tp._loop_lines(tasks([1, 2, 3, 4, 5]), running=2, max_parallel=6)
+		line, waiting = tp._loop_lines(tasks([1, 2, 3, 4, 5]), running=2, max_parallel=6)
 		self.assertIn("5 pending, 2 agents running, 4 free slots: start T1, T2, T3, T4 now IN PARALLEL", line)
 		self.assertIn("sequence only real conflicts", line)
 		self.assertNotIn("T5", line)
+		self.assertEqual(waiting, "task loop: waiting T5 — task_loop.max_parallel 6")
 
 	def test_fewer_tasks_than_slots(self):
 		"""Check: fewer tasks than slots."""
 		(line,) = tp._loop_lines(tasks([7, 8]), running=0, max_parallel=6)
 		self.assertIn("2 pending, 0 agents running, 6 free slots: start T7, T8 now IN PARALLEL", line)
 
-	def test_all_slots_busy(self):
-		"""Check: all slots busy."""
+	def test_configured_limit_names_waiting_tasks(self):
+		"""Every deferred task is named with the configured cap and the stop can continue."""
 		(line,) = tp._loop_lines(tasks([3, 4, 5, 6, 9]), running=6, max_parallel=6)
-		self.assertEqual(line, "task loop: 5 pending, all 6 slots busy; next: T3, T4, T5")
+		self.assertEqual(line, "task loop: waiting T3, T4, T5, T6, T9 — task_loop.max_parallel 6")
 		self.assertNotIn("start", line)
 		self.assertFalse(tp._loop_blocking(line))
 		(over,) = tp._loop_lines(tasks([3]), running=9, max_parallel=6)
-		self.assertIn("slots busy", over)
+		self.assertIn("waiting T3 — task_loop.max_parallel 6", over)
 
 	def test_no_pending_no_line(self):
 		"""Check: no pending no line."""
@@ -67,9 +77,9 @@ class Settings(unittest.TestCase):
 	"""task_loop.* config with defaults."""
 	def test_defaults(self):
 		"""Check: defaults."""
-		self.assertEqual(tp._loop_settings({}), {"max_parallel": 6, "stop_gap_seconds": 30, "inbox_gap_seconds": 120,
+		self.assertEqual(tp._loop_settings({}), {"max_parallel": 0, "stop_gap_seconds": 30, "inbox_gap_seconds": 120,
 		                                         "interval_seconds": 30, "stall_seconds": 1200, "repeat_seconds": 1800})
-		self.assertEqual(tp._loop_settings(None)["max_parallel"], 6)
+		self.assertEqual(tp._loop_settings(None)["max_parallel"], 0)
 
 	def test_overrides_and_invalid(self):
 		"""Check: overrides and invalid."""
@@ -78,7 +88,7 @@ class Settings(unittest.TestCase):
 		got = tp._loop_settings(cfg)
 		self.assertEqual((got["max_parallel"], got["stop_gap_seconds"]), (3, 10))
 		self.assertEqual((got["stall_seconds"], got["interval_seconds"], got["inbox_gap_seconds"]), (1200, 30, 120))
-		self.assertEqual(tp._loop_settings({"task_loop": {"max_parallel": 0}})["max_parallel"], 6)
+		self.assertEqual(tp._loop_settings({"task_loop": {"max_parallel": 0}})["max_parallel"], 0)
 
 	def test_config_reloaded_in_place_on_file_change(self):
 		"""A running loop reloads M.CONFIG in place when a config file's mtime changes."""
@@ -288,7 +298,7 @@ class Hooks(unittest.TestCase):
 		"""Check: prompt every time stop blocks with gap."""
 		self.procs([{"kind": "agent", "agent": "a%d" % i, "tasks": [i]} for i in (1, 2)])
 		first = self.call(self.prompt, "hi", {})
-		self.assertIn("6 pending, 2 agents running, 4 free slots: start T3, T4, T5, T6 now IN PARALLEL", first[0])
+		self.assertIn("6 pending, 2 agents running, no limit: start T3, T4, T5, T6, T7, T8 now IN PARALLEL", first[0])
 		self.assertEqual(self.call(self.prompt, "again", {}), first, "prompt hook repeats every prompt")
 		stop = self.call(self.stop, {})
 		self.assertTrue(stop and "start T3" in stop[0])
@@ -306,12 +316,53 @@ class Hooks(unittest.TestCase):
 		self.now += 50
 		self.assertTrue(self.call(self.stop, {}))
 
-	def test_all_slots_busy_does_not_block_stop(self):
-		"""Check: all slots busy does not block stop."""
+	def test_configured_limit_does_not_block_stop(self):
+		"""A start deferred by the configured cap does not block Stop."""
 		self.master.CONFIG = {"task_loop": {"max_parallel": 2}}
 		self.procs([{"kind": "agent", "agent": "a%d" % i, "tasks": [i]} for i in (1, 2)])
-		self.assertIn("all 2 slots busy; next: T3, T4, T5", self.call(self.prompt, "hi", {})[0])
+		self.assertIn("waiting T3, T4, T5, T6, T7, T8 — task_loop.max_parallel 2", self.call(self.prompt, "hi", {})[0])
 		self.assertIsNone(self.call(self.stop, {}))
+
+	def test_prompt_starts_independent_tasks_and_names_shared_files(self):
+		"""Held locks, agents' declared files and other starts each defer their own conflicts."""
+		(self.root / "docs/open-tasks.md").write_text(
+			"## Open\n### T1 | lock clash\n- Task: Files: ./shared.py\n- Status: open\n"
+			"### T2 | ready\n- Task: edit a file\n  Files: next.py\n- Status: open\n"
+			"### T3 | batch clash\n- Task: Files: next.py\n- Status: open\n"
+			"### T4 | own copy\n- Status: open\n"
+			"### T5 | explicit wait\n- Status: BLOCKED: waits for T2: both edit settings.py\n"
+			"### T6 | running\n- Task: Files: third.py\n- Status: open\n"
+			"### T7 | registry clash\n- Task: Files: third.py\n- Status: open\n")
+		self.procs([{"kind": "agent", "agent": "new-job", "tasks": [6]}])
+		self.master.read_file_locks = lambda **kw: {"shared.py": {"owner": "running-job", "pid": 11}}
+		self.master.owner_state = lambda lock: "alive"
+		lines = self.call(self.prompt, "hi", {})
+		self.assertIn("no limit: start T2, T4 now IN PARALLEL", lines[0])
+		self.assertEqual(lines[1:], ["task loop: waiting T1 — file conflict on shared.py held by running-job",
+		                            "task loop: waiting T3 — file conflict on next.py also needed by T2",
+		                            "task loop: waiting T7 — file conflict on third.py held by new-job",
+		                            "task loop: waiting T5 — waits for T2: both edit settings.py"])
+		self.master.owner_state = lambda lock: "dead"
+		self.assertIn("start T1, T2, T4", self.call(self.prompt, "hi", {})[0])
+
+	def test_prompt_names_load_disk_and_quota(self):
+		"""Resource checks name the waiting task and leave the stop hook unblocked."""
+		(self.root / "docs/open-tasks.md").write_text("## Open\n### T1 | pending\n- Status: open\n")
+		self.master.load_1min = lambda: 18
+		self.master.load_limit_reason = lambda value: f"1-minute load {value:g} > 12"
+		self.assertEqual(self.call(self.prompt, "hi", {}), ["task loop: waiting T1 — 1-minute load 18 > 12"])
+		self.assertIsNone(self.call(self.stop, {}))
+		self.master.load_limit_reason = lambda value: ""
+		spec = importlib.util.spec_from_file_location("disk_test", ROOT / "examples/plugins/disk_space_guard.py")
+		disk = importlib.util.module_from_spec(spec)
+		spec.loader.exec_module(disk)
+		self.master.CONFIG = {"plugins": {"disk_space_guard": {"min_free_gb": 6}}}
+		with patch.dict(sys.modules, {"session_master_plugin_disk_space_guard": disk}), \
+		     patch.object(disk, "_free_gib", return_value=(5, 100)):
+			self.assertIn("waiting T1 — free disk space 5.00 GiB below 6 GiB", self.call(self.prompt, "hi", {})[0])
+		with patch.object(tp, "_loop_quota", return_value=False):
+			reason, lines = tp._loop_snapshot(self.api, self.master, self.owner)
+		self.assertEqual((reason, lines), ("quota low or unconfirmed", ["task loop: waiting T1 — quota low or unconfirmed"]))
 
 	def test_no_pending_no_block(self):
 		"""Check: no pending no block."""

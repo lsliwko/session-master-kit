@@ -3,7 +3,12 @@
 a dead holder, detached spawn and process-group kill of children the test starts itself.
 Usage: python3 -I test-kit-platform-compat.py [KIT_ROOT]"""
 import importlib.util, io, json, os, signal, subprocess, sys, tempfile, time, types, unittest
-from pathlib import Path
+import ctypes
+import errno
+import ntpath
+import stat
+from pathlib import Path, PureWindowsPath
+from contextlib import ExitStack
 from unittest import mock
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[1]
@@ -15,6 +20,76 @@ POSIX = os.name == "posix"
 SLEEP = [sys.executable, "-I", "-c", "import time;time.sleep(60)"]
 
 
+class WindowsPicturePaths(unittest.TestCase):
+	"""Open local picture paths through a stub Win32 API on every test host."""
+
+	def setUp(self):
+		"""Track every handle and supply a stable directory and file layout."""
+		stack = ExitStack()
+		self.addCleanup(stack.close)
+		self.kernel = mock.Mock()
+		self.attributes = {10: 0x10, 11: 0x10, 12: 0}
+		self.handles = {"C:\\": 10, r"C:\photos": 11, r"C:\photos\preview.png": 12}
+		self.kernel.CreateFileW.side_effect = lambda path, *_: self.handles.get(path, ctypes.c_void_p(-1).value)
+		self.kernel.GetFileType.return_value = 1
+
+		def attributes(handle, _kind, flags, _size):
+			"""Write the directory and reparse-point attribute bits."""
+			flags[0] = self.attributes[handle]
+			return True
+
+		self.kernel.GetFileInformationByHandleEx.side_effect = attributes
+		self.convert = mock.Mock()
+		stack.enter_context(mock.patch.object(PC, "PLATFORM", "win32"))
+		stack.enter_context(mock.patch.object(ctypes, "WinDLL", return_value=self.kernel, create=True))
+		stack.enter_context(mock.patch.dict(sys.modules, {"msvcrt": types.SimpleNamespace(open_osfhandle=self.convert)}))
+		stack.enter_context(mock.patch("pathlib.Path", PureWindowsPath))
+		windows_os = types.SimpleNamespace(**dict(vars(os), path=ntpath, O_BINARY=getattr(os, "O_BINARY", 0)))
+		stack.enter_context(mock.patch.object(PC, "os", windows_os))
+
+	def test_read_owns_file_descriptor(self):
+		"""Directories stay pinned while the descriptor owns and closes the opened file."""
+		with tempfile.TemporaryDirectory() as folder, open(os.path.join(folder, "preview.png"), "w+b") as file:
+			file.write(b"picture")
+			file.seek(0)
+			fd = os.dup(file.fileno())
+			self.convert.return_value = fd
+			with PC.picture_path(r"C:\photos\preview.png") as stream:
+				self.assertEqual(stream.read(), b"picture")
+				self.kernel.CloseHandle.assert_not_called()
+			self.assertTrue(stream.closed)
+		self.assertEqual(self.kernel.CloseHandle.call_args_list, [mock.call(11), mock.call(10)])
+		self.assertEqual([c.args[2] for c in self.kernel.CreateFileW.call_args_list], [3, 3, 1])
+
+	def test_list_and_reject_paths(self):
+		"""Directory listings pin all parents and reject network paths, aliases and reparse points."""
+		with mock.patch.object(PC.os, "listdir", return_value=["preview.png"]):
+			with PC.picture_path(r"C:\photos", directory=True) as names:
+				self.assertEqual(names, ["preview.png"])
+				self.kernel.CloseHandle.assert_not_called()
+		self.assertEqual(self.kernel.CloseHandle.call_args_list, [mock.call(11), mock.call(10)])
+		for path, error in ((r"\\server\share\file.png", "local drive"), (r"C:\photos\preview.png:stream", "component"),
+		                    (r"C:\photos\NUL.png", "component"), (r"C:\photos\missing.png", "missing")):
+			with self.subTest(path=path), self.assertRaisesRegex(OSError, error):
+				with PC.picture_path(path):
+					self.fail("invalid path opened")
+		self.attributes[11] = 0x410
+		self.kernel.CloseHandle.reset_mock()
+		with self.assertRaisesRegex(OSError, "regular disk path"):
+			with PC.picture_path(r"C:\photos\preview.png"):
+				self.fail("reparse point opened")
+		self.assertEqual(self.kernel.CloseHandle.call_args_list, [mock.call(11), mock.call(10)])
+		self.convert.assert_not_called()
+
+	def test_failed_descriptor_conversion_releases_handle(self):
+		"""A failure before transferring a file handle releases the file and both parents."""
+		self.convert.side_effect = OSError("descriptor unavailable")
+		with self.assertRaisesRegex(OSError, "descriptor unavailable"):
+			with PC.picture_path(r"C:\photos\preview.png"):
+				self.fail("conversion succeeded")
+		self.assertEqual(self.kernel.CloseHandle.call_args_list, [mock.call(12), mock.call(11), mock.call(10)])
+
+
 class Branches(unittest.TestCase):
 	"""PLATFORM decides every branch."""
 
@@ -24,6 +99,87 @@ class Branches(unittest.TestCase):
 			with mock.patch.object(PC, "PLATFORM", name):
 				self.assertEqual(PC.platform_name(), name)
 				self.assertEqual(PC.is_windows(), win)
+
+	def test_replacement_handoff_and_timeout(self):
+		"""A matching readiness record keeps the child, and a timeout reaps it; both clean the handoff."""
+		with tempfile.TemporaryDirectory() as state:
+			child = mock.Mock()
+			child.poll.return_value = None
+
+			def ready(*args, env, **kwargs):
+				"""Publish readiness exactly where the replacement received its one-use path."""
+				with mock.patch.dict(os.environ, env, clear=True):
+					path = PC.replacement_ready_file()
+					self.assertIsNone(PC.replacement_ready_file())
+				Path(path).write_text("fixture-version", encoding="utf-8")
+				return child
+
+			with mock.patch.object(PC.subprocess, "Popen", side_effect=ready):
+				PC.start_replacement(["replacement"], state, "fixture-version")
+			child.kill.assert_not_called()
+			self.assertEqual(os.listdir(state), [])
+			with mock.patch.object(PC.subprocess, "Popen", return_value=child), \
+			     mock.patch.object(PC.time, "monotonic", side_effect=[0, 2]):
+				with self.assertRaisesRegex(OSError, "did not become ready"):
+					PC.start_replacement(["replacement"], state, "fixture-version", timeout=1)
+			child.kill.assert_called_once_with()
+			child.wait.assert_called_once_with()
+			self.assertEqual(os.listdir(state), [])
+
+	def test_linux_process_numbers(self):
+		"""Use the Linux tick rate and page size to normalize CPU, memory and uptime."""
+		fields = ["0"] * 20
+		fields[11], fields[12], fields[19] = "600", "400", "1000"
+		proc = {"/proc/uptime": "100.0 0", "/proc/42/stat": "42 (two words) " + " ".join(fields), "/proc/42/statm": "10 4"}
+		host_os = types.SimpleNamespace(**dict(vars(os), name="posix", sysconf={"SC_CLK_TCK": 100, "SC_PAGE_SIZE": 4096}.__getitem__))
+		with mock.patch.object(PC, "PLATFORM", "linux"), mock.patch.object(PC, "os", host_os), \
+		     mock.patch.object(PC, "open", side_effect=lambda path, **kwargs: io.StringIO(proc[path]), create=True):
+			self.assertEqual(PC.host_uptime()["value_seconds"], 100.0)
+			self.assertEqual(PC.process_uptime(42)["value_seconds"], 90.0)
+			cpu, memory = PC.process_sample(42)
+			self.assertAlmostEqual(cpu, 100 / 9)
+			self.assertEqual(memory, 16384)
+			self.assertEqual(PC.process_uptime(0)["status"], "unavailable")
+		with mock.patch.object(PC, "PLATFORM", "linux"), \
+		     mock.patch.object(PC, "open", side_effect=FileNotFoundError, create=True):
+			self.assertEqual(PC.host_uptime()["status"], "unavailable")
+			self.assertEqual(PC.process_uptime(42)["status"], "unavailable")
+
+	def test_windows_pid_and_host_uptime(self):
+		"""Release the process handle after querying it and convert tick counts to seconds."""
+		kernel = mock.Mock()
+		kernel.OpenProcess.return_value = 77
+		kernel.GetTickCount64.return_value = 12500
+
+		def exit_status(handle, out):
+			"""Report a process still running."""
+			out._obj.value = 259
+			return True
+
+		kernel.GetExitCodeProcess.side_effect = exit_status
+		with mock.patch.object(PC, "PLATFORM", "win32"), \
+		     mock.patch.object(ctypes, "windll", types.SimpleNamespace(kernel32=kernel), create=True):
+			self.assertTrue(PC.pid_running(42))
+			self.assertEqual(kernel.CloseHandle.call_args.args[0].value, 77)
+			self.assertEqual(PC.host_uptime()["value_seconds"], 12.5)
+			kernel.OpenProcess.return_value = None
+			self.assertFalse(PC.pid_running(42))
+			kernel.GetTickCount64.side_effect = OSError("unavailable")
+			self.assertEqual(PC.host_uptime()["status"], "unavailable")
+
+	def test_platform_shell_and_exit_status(self):
+		"""A configured shell wins, and signal or Windows exit codes keep their meaning."""
+		with mock.patch.object(PC.shutil, "which", return_value=None):
+			with mock.patch.dict(os.environ, {"MASTER_SHELL": "/fixture/sh"}), \
+			     mock.patch.object(PC.subprocess, "run", return_value=types.SimpleNamespace(returncode=7)) as shell:
+				self.assertEqual(PC.command_args(["fixture command"]), {"args": ["/fixture/sh", "-c", "fixture command"]})
+				self.assertEqual(PC.run_shell("fixture command", ".", None), 7)
+				self.assertEqual(shell.call_args.args[0], ["/fixture/sh", "-c", "fixture command"])
+			with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(PC, "PLATFORM", "win32"):
+				self.assertEqual(PC.command_args(["fixture command"]), {"args": "fixture command", "shell": True})
+				self.assertEqual(PC.exit_code(0xC0000005), -1073741819)
+			with mock.patch.object(PC, "PLATFORM", "linux"):
+				self.assertEqual(PC.exit_code(-15), 143)
 
 	def test_has_proc_only_on_linux(self):
 		"""/proc is used on linux only."""
@@ -228,16 +384,32 @@ class Branches(unittest.TestCase):
 				self.assertEqual(run.call_args[0][0][0], "ps")
 
 	def test_host_numbers(self):
-		"""Host uptime and process numbers: Linux /proc, Windows API, else unavailable."""
+		"""Host and process uptime are unavailable on macOS."""
 		with mock.patch.object(PC, "PLATFORM", "darwin"):
 			self.assertEqual(PC.host_uptime()["status"], "unavailable")
 			self.assertEqual(PC.process_uptime(os.getpid())["status"], "unavailable")
-			self.assertIsNone(PC.process_sample(os.getpid()))
 		self.assertEqual(PC.process_uptime(0)["status"], "unavailable")
 		if sys.platform.startswith("linux"):
 			self.assertEqual(PC.host_uptime()["status"], "observed")
 			self.assertEqual(PC.process_uptime(os.getpid())["status"], "observed")
 			self.assertEqual(len(PC.process_sample(os.getpid())), 2)
+
+	def test_macos_process_sample(self):
+		"""A single numeric ps request returns lifetime CPU percent and resident bytes."""
+		with mock.patch.object(PC, "PLATFORM", "darwin"), mock.patch.object(PC.os, "name", "posix"), \
+		     mock.patch.object(PC.subprocess, "run", return_value=mock.Mock(stdout=" 1:15.25  02:30  2048\n")) as run:
+			self.assertEqual(PC.process_sample(12), (75.25 / 150 * 100, 2048 * 1024))
+			run.assert_called_once()
+			self.assertEqual(run.call_args.args[0], ["ps", "-p", "12", "-o", "time=,etime=,rss="])
+			self.assertLessEqual(run.call_args.kwargs["timeout"], 2)
+			run.return_value.stdout = "0:00.00 00:00 1\n"
+			self.assertEqual(PC.process_sample(12), (0.0, 1024))
+			for out in ("", "0:10.00 invalid 1\n"):
+				run.return_value.stdout = out
+				self.assertIsNone(PC.process_sample(12))
+			for failure in (OSError(), subprocess.TimeoutExpired("ps", 2), subprocess.CalledProcessError(1, "ps")):
+				run.side_effect = failure
+				self.assertIsNone(PC.process_sample(12))
 
 	def test_text_open_utf8_default_on_windows(self):
 		"""Windows text mode defaults to UTF-8; binary mode is untouched; other systems pass the arguments through."""
@@ -414,6 +586,76 @@ class FilesAndPrograms(unittest.TestCase):
 		self.tmp = tempfile.TemporaryDirectory()
 		self.addCleanup(self.tmp.cleanup)
 		self.a, self.b = os.path.join(self.tmp.name, "a"), os.path.join(self.tmp.name, "b")
+
+	def test_clone_unavailable(self):
+		"""Unsupported platforms and a missing macOS symbol leave the destination absent."""
+		Path(self.a).write_bytes(b"base")
+		for platform in ("win32", "freebsd", "darwin"):
+			with mock.patch.object(PC, "PLATFORM", platform), mock.patch("ctypes.CDLL", return_value=object()):
+				self.assertFalse(PC.clone_file(self.a, self.b))
+			self.assertFalse(os.path.lexists(self.b))
+
+	def test_clone_rejects_invalid_destination(self):
+		"""A path with an embedded NUL leaves no file at its prefix."""
+		Path(self.a).write_bytes(b"base")
+		self.assertFalse(PC.clone_file(self.a, self.b + "\0suffix"))
+		self.assertFalse(os.path.lexists(self.b))
+
+	def test_clone_linux_errors_remove_only_new_file(self):
+		"""A failed ioctl may have written to the output. The helper removes it and preserves pre-existing files."""
+		Path(self.a).write_bytes(b"base")
+		os.chmod(self.a, 0o444)
+
+		def check_ioctl(dst, request, src):
+			self.assertEqual(request, 0x40049409)
+			self.assertEqual(os.read(src, 4), b"base")
+			os.write(dst, b"partial")
+			raise OSError(error, os.strerror(error))
+
+		with mock.patch.object(PC, "PLATFORM", "linux"), mock.patch.dict(sys.modules, {"fcntl": types.SimpleNamespace(ioctl=check_ioctl)}):
+			for error in (errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.EPERM):
+				with self.subTest(error=error):
+					self.assertFalse(PC.clone_file(self.a, self.b))
+					self.assertFalse(os.path.lexists(self.b))
+			Path(self.b).write_bytes(b"keep")
+			self.assertFalse(PC.clone_file(self.a, self.b))
+			self.assertEqual(Path(self.b).read_bytes(), b"keep")
+		os.chmod(self.a, 0o600)
+
+	def test_clone_real_snapshot(self):
+		"""Real same-volume clones are independent in both directions, including a read-only source."""
+		Path(self.a).write_bytes(b"base\n")
+		os.chmod(self.a, 0o444)
+		self.addCleanup(os.chmod, self.a, 0o600)
+		if not PC.clone_file(self.a, self.b):
+			self.assertFalse(os.path.lexists(self.b))
+			self.skipTest("temporary file system does not support cloning")
+		self.addCleanup(os.chmod, self.b, 0o600)
+		self.assertFalse(os.path.samefile(self.a, self.b))
+		os.chmod(self.b, 0o600)
+		Path(self.b).write_bytes(b"copy edit\n")
+		self.assertEqual(Path(self.a).read_bytes(), b"base\n")
+		os.chmod(self.a, 0o600)
+		Path(self.a).write_bytes(b"source edit\n")
+		self.assertEqual(Path(self.b).read_bytes(), b"copy edit\n")
+
+	@unittest.skipUnless(hasattr(os, "chflags"), "BSD file flags")
+	def test_clone_drops_immutable_flags(self):
+		"""A clone of a user-immutable file can be edited without changing the source flags."""
+		Path(self.a).write_bytes(b"base\n")
+		try:
+			os.chflags(self.a, stat.UF_IMMUTABLE)
+		except OSError:
+			self.skipTest("temporary file system does not support immutable flags")
+		self.addCleanup(os.chflags, self.a, 0)
+		if not PC.clone_file(self.a, self.b):
+			self.assertFalse(os.path.lexists(self.b))
+			self.skipTest("temporary file system does not support cloning this file")
+		self.addCleanup(os.chflags, self.b, 0)
+		self.assertFalse(os.stat(self.b).st_flags & stat.UF_IMMUTABLE)
+		Path(self.b).write_bytes(b"copy edit\n")
+		self.assertEqual(Path(self.a).read_bytes(), b"base\n")
+		self.assertTrue(os.stat(self.a).st_flags & stat.UF_IMMUTABLE)
 
 	def test_move_exclusive(self):
 		"""With and without hard links: the file moves, an existing target is never replaced and the source then stays."""

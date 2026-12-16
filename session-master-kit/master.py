@@ -21,9 +21,12 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
                                                  # register a long-running process (registry procs.json in the state dir)
   python3 -I session-master-kit/master.py agent-add --from NAME AGENT "WHAT IT DOES" --status FILE [--task N[,N]] [--work-dir DIR | --no-work-dir]   # register a sub-agent
                                                  # (10.2.0: --task links it to tasks T<n>; its tokens go to them at agent-done)
-  python3 -I session-master-kit/master.py agent-done AGENT [--tokens N --model M --kind K] [--task N[,N]] [--seconds S | --duration-ms MS]
+  python3 -I session-master-kit/master.py index-use [JOB] [--json]   # search and whole-file read counts from agent transcripts
+  python3 -I session-master-kit/master.py agent-run JOB BRIEF_FILE [--provider P] [--model M] [--effort LEVEL] [--root DIR]
+  python3 -I session-master-kit/master.py agent-done AGENT [--tokens N --model M --kind K] [--task N[,N]] [--seconds S | --duration-ms MS] [--result good|fixed|partial|bad] [--rework N] [--note TEXT]
                                                  [--files F --plus P --minus M --assets A]   # finished (+ token ledger line;
                                                  # 10.2.0: + "tokens" events (tokens, time, model id) of the linked tasks, split evenly)
+  python3 -I session-master-kit/master.py models [--kind K] [--json]   # agent results by provider, model and kind, with medians and recent notes
   python3 -I session-master-kit/master.py tokens [--days D]   # token ledger: per kind/model totals, biggest agents (10.2.0: + per task)
   python3 -I session-master-kit/master.py procs [--all] # registered processes + agents: owner, state, what, log tail
   python3 -I session-master-kit/master.py proc-wait [PID ...]  # blocks until one (default: any registered live) process ends; run with
@@ -33,14 +36,14 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
 python3 -I session-master-kit/master.py after-demo [--pid N] [--from NAME] "COMMAND"   # queue: runs when the open demo/process (TOOLING busy rules) is gone, or PID N ends
                                                # (9.3.0: the watcher runs DETACHED, own log; a COMMAND starting with "-" is refused)
 python3 -I session-master-kit/master.py after-demo-list | after-demo-clear | demo-open [--any]
-python3 -I session-master-kit/master.py q-add --title T [--board B] [--where "x,y"] [--asked D] [--default a|TEXT] [--supersedes N] "QUESTION"   # docs/open-questions.md; 9.9.0: label EVERY option "(a) ... (b) ..."; --supersedes N closes Q N as superseded
-python3 -I session-master-kit/master.py q-list [--all] [--full] | q-asked N | q-answer N "ANSWER" [--date D]
+python3 -I session-master-kit/master.py q-add --title T [--board B] [--where "x,y"] [--asked D] [--default a|TEXT] [--supersedes N] [--picture PATH ...] "QUESTION"   # docs/open-questions.md; 9.9.0: label EVERY option "(a) ... (b) ..."; --supersedes N closes Q N as superseded
+python3 -I session-master-kit/master.py q-list [--all] [--full] | q-asked N | q-answer N "ANSWER" [--date D] | q-done N [REASON]
 python3 -I session-master-kit/master.py q-show N | t-show N | q-history N | t-history N | q-reopen N | t-reopen N | t-trace N [--md|--json] | ledger-stats | ledger-import   # 9.9.0: append-only ledger (docs/ledger.jsonl) is the source of truth; the .md files are views
 python3 -I session-master-kit/master.py t-add --title T [--source S] [--only-provider P] "TASK"   # tasks file (numbered T<n>, master-only); --only-provider: ONLY provider P may run it
 python3 -I session-master-kit/master.py t-list [--all] [--full | --flat] [--paused] [--only-provider P] | t-status N "doing: ..." | t-done N "RESULT" [--date D]
 python3 -I session-master-kit/master.py t-pause N [REASON] | t-resume N | t-pause --project NAME [REASON] | t-resume --project NAME   # PAUSED task state: stays open, skipped by the task loop
 python3 -I session-master-kit/master.py t-block N --on Q416[,T271...] [NOTE]   # BLOCKED: waits for these questions and tasks; free again by itself when they are answered or done; t-resume N ends the wait by hand
-python3 -I session-master-kit/master.py t-prerelease N [NOTE] | t-postrelease N [NOTE] | t-release [--project NAME] [NOTE]   # 10.10.0: DONE, PRE-RELEASE state (finished, waits for the release): stays open, skipped by the task loop; t-release closes them all and reopens the PAUSED (POST-RELEASE) tasks (paused until the next release)
+python3 -I session-master-kit/master.py t-prerelease N [NOTE] | t-postrelease N [NOTE] | t-release [--project NAME | --all-projects] [--dry-run] [N[,N...]] [NOTE]   # Close pre-release tasks and reopen post-release tasks in the current project by default. --dry-run previews both actions.
 python3 -I session-master-kit/master.py t-list|q-list|t-pause|t-resume ... --unassigned | t-project N[,N] NAME | q-project N[,N] NAME | t-project|q-project --unassigned NAME   # 10.10.0: entries without a project label
 python3 -I session-master-kit/master.py t-tokens N[,N] TOKENS [--seconds S] [--model M] [--agent A] [--kind K] [--note TEXT]   # 10.2.0: tokens + time
                                                # spent on a task (manual entry; split evenly over several tasks); t-list/t-history/ledger-stats/tokens show them
@@ -53,8 +56,8 @@ python3 -I session-master-kit/master.py q-cost N [--tokens T] [--usd X] | q-rule
                                                # --batch ID; q-asked N --reason TEXT; q-answer N TEXT --type default-ok|option|free-text|superseded
 python3 -I session-master-kit/master.py report [--daily|--weekly|--monthly|--days D] [--by task|category|kind|model|kit|activity|tool|file|questions|estimates] [--metric tokens|time|usd] [--top N] [--md]
                                                # 10.2.0: what consumes tokens / time / spend; trend vs the previous D days; --md writes a file
-python3 -I session-master-kit/master.py brief JOB [--provider P] [--model M] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]] [--register-only | --write FILE] [--work-dir DIR | --no-work-dir] [--kind K[,K]]   # 10.10.0: --register-only registers the job and prints one line (no template); --write FILE writes the skeleton to FILE (never overwrites). Default: writes the filled agent-brief skeleton to tooling.briefs_dir/JOB.md. --kind: the agent reads only the hard rules of these kinds
-python3 -I session-master-kit/master.py brief JOB --continue [--model M] [--model-reason TEXT] [--provider P] [--kind K[,K]] [--from OWNER] [--task N[,N]] [--write FILE] [--no-register]   # the short brief of the agent that continues JOB after `STATUS: HANDOFF` (same status file, work folder, copy, tasks)
+python3 -I session-master-kit/master.py brief JOB [--provider P] [--model M] [--effort LEVEL] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]] [--register-only | --write FILE] [--work-dir DIR | --no-work-dir] [--kind K[,K]]   # Without --provider, recommend by kind and cached quota. --register-only registers the job and prints one line (no template); --write FILE writes the skeleton to FILE (never overwrites). Default: writes the filled agent-brief skeleton to tooling.briefs_dir/JOB.md. --kind: the agent reads only the hard rules of these kinds
+python3 -I session-master-kit/master.py brief JOB --continue [--model M] [--effort LEVEL] [--model-reason TEXT] [--provider P] [--kind K[,K]] [--from OWNER] [--task N[,N]] [--write FILE] [--no-register]   # the short brief of the agent that continues JOB after `STATUS: HANDOFF` (same status file, work folder, copy, tasks)
 python3 -I session-master-kit/master.py rules [--kind K[,K]] [--list]   # the hard rules for these kinds of job, word for word (tag `[for: art, board]` on a
                                                # rule or heading; kinds = task_categories); --list: one line per rule with its kinds
 python3 -I session-master-kit/master.py brief-check JOB   # exit 1 while the brief file still has <placeholders>
@@ -62,7 +65,7 @@ python3 -I session-master-kit/master.py brief-check JOB   # exit 1 while the bri
 python3 -I session-master-kit/master.py keep-list [--names]   # 9.6.0: jobs no cleanup may delete (named in an OPEN question; status says NOT installed / ready to install / waiting)
 python3 -I session-master-kit/master.py close-status --all "REASON" [--min-hours 24] [--dry]   # 9.7.0: close every --list row quiet that long
 python3 -I session-master-kit/master.py close-status JOB "REASON" | close-status --list   # 9.6.0: append a dated line + STATUS: DONE (claim/status-all print it for finished jobs without a STATUS line)
-python3 -I session-master-kit/master.py q-note N[,N]   # 9.6.0: demo turn-log text: options + what a bare OK means (q-add --default a|TEXT)
+python3 -I session-master-kit/master.py q-note N[,N] | q-note N --picture PATH [--picture PATH ...]   # print demo turn-log text or attach pictures to one open question
 python3 -I session-master-kit/master.py code-agents [FILE ...]   # 9.6.0: RUNNING agents whose status/brief names FILE (build-stale.py prints WAIT for them)
 python3 -I session-master-kit/master.py status-all   # every not-done agent: status-file age + last STATUS/log line (1 line each);
                                                # 9.3.0: + UNREGISTERED status files (24 h, no final STATUS line), QUIET > 1 h
@@ -116,9 +119,9 @@ python3 -I session-master-kit/master.py heavy start --what TEXT [--minutes N] [-
                                                # holds the slot for this session until `heavy end`; after twice its announced time (60 min) it may be taken
 python3 -I session-master-kit/master.py machine [--json]   # live masters of all projects on this machine, their running agents and the heavy runs;
                                                # config "machine": max_heavy_runs (1), max_agents (0 = off), heavy_commands (regexes for the hook)
-python3 -I session-master-kit/master.py helper status [--json] | helper ask [--backend B] [--model M] [--timeout S] [--system TEXT] [--json] PROMPT|- | helper index [--docs] [--code] [--limit N]
+python3 -I session-master-kit/master.py helper status [--json] | helper ask [--backend auto|B] [--model M] [--timeout S] [--system TEXT] [--json] PROMPT|- | helper index [--docs] [--code] [--limit N]
                                                # 10.10.0: optional local helper LLM (Ollama-compatible, "helper_llm", on when a backend is available):
-                                               # status + latencies, one chat answer, embedding cache for search reranking (helper_llm.py)
+                                               # status + latencies, one chat answer (auto uses cached quota), embedding cache for search reranking (helper_llm.py)
 python3 -I session-master-kit/master.py platform-check   # v9: self-test of the OS helpers (locks, process table, keep-awake); exit 0 = OK
 python3 -I session-master-kit/master.py plugins [--check]   # 9.10.0: loaded/failed/disabled plugins (session-master-kit/plugins/*.py); --check: exit 1 on any problem
 python3 -I <kit checkout>/session-master-kit/master.py install PROJECT [--dry-run] [--prune]   # 10.0.0: install/upgrade into PROJECT/session-master-kit/ (keeps plugins/, briefs/, session-master-config.json); files that left the kit are listed, --prune moves them to .state/
@@ -162,6 +165,8 @@ def _kit_loader():
 
 
 _KL = _kit_loader()
+if __name__ == "__main__" and sys.argv[1:2] == ["t-release"]:
+	_KL.CACHE_WRITES = False  # Dry runs and rejected selections leave a cold cache untouched.
 
 
 def _include(name):
@@ -268,7 +273,7 @@ def _usage_missing(cmd, a):
 			return (u, "N[,N] after --task") if len(a) == 7 else (None if len(a) == 8 else (u, "too many arguments (quote the text)"))
 		return (u, "too many arguments (quote the text)")
 	if cmd == "agent-done":
-		return ("agent-done AGENT [--tokens N] [--model M] [--kind K] [--task N[,N]] [--seconds S | --duration-ms MS]", "AGENT") if not a else None
+		return ("agent-done AGENT [--tokens N] [--model M] [--kind K] [--task N[,N]] [--seconds S | --duration-ms MS] [--result good|fixed|partial|bad] [--rework N] [--note TEXT]", "AGENT") if not a else None
 	if cmd == "ack":
 		return ("ack N", "N (a number)") if len(a) != 1 or not _has_int(a[0]) else None
 	if cmd == "proc-wait":
@@ -282,16 +287,17 @@ def _usage_missing(cmd, a):
 		return ("tokens [--days D]", "a number after --days")
 	if cmd == "close-status" and a[:1] == ["--all"] and _opt_value_missing(a, "--min-hours", _has_num):
 		return ('close-status --all "REASON" [--min-hours H] [--dry]', "a number after --min-hours")
-	if cmd in ("q-asked", "q-answer", "t-status", "t-done"):
+	if cmd in ("q-asked", "q-answer", "q-done", "t-status", "t-done"):
 		u = {"q-asked": "q-asked N", "q-answer": 'q-answer N "ANSWER" [--date YYYY-MM-DD]', "t-status": 't-status N "STATUS TEXT"',
+		     "q-done": 'q-done N [REASON]',
 		     "t-done": 't-done N "RESULT" [--date YYYY-MM-DD]'}[cmd]
 		if not a or item_number(a[0]) is None:
 			return (u, "N (a number, e.g. 12 or %s12)" % cmd[0].upper())
-		return (u, "the text") if cmd != "q-asked" and len(a) < 2 else None
+		return (u, "the text") if cmd not in ("q-asked", "q-done") and len(a) < 2 else None
 	if cmd in ("t-show", "q-show"):
 		return (cmd + " N", "N (a number, e.g. 12 or %s12)" % cmd[0].upper()) if len(a) != 1 or item_number(a[0]) is None else None
 	if cmd in ("brief", "brief-check"):
-		return (cmd + " JOB" + (" [--provider P] [--model M] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2] [--task N[,N]] [--register-only | --write FILE] [--kind K[,K]] [--continue]" if cmd == "brief" else ""), "JOB") \
+		return (cmd + " JOB" + (" [--provider P] [--model M] [--effort LEVEL] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2] [--task N[,N]] [--register-only | --write FILE] [--kind K[,K]] [--continue]" if cmd == "brief" else ""), "JOB") \
 			if not a or a[0].startswith("-") else None
 	if cmd == "archive":
 		return ("archive JOB [JOB ...] [--keep-dir] | archive --orphaned-before DATE [--keep-dir]", "JOB") if not a else None
@@ -623,7 +629,7 @@ def main():
 		me = _default_sender()
 		if me:
 			args[1:1] = ["--from", me]
-	if cmd not in ("hook", "agent-hook", "stop-hook"):
+	if cmd not in ("hook", "agent-hook", "stop-hook", "t-release"):
 		plugin_report()	# 9.10.0: one line per failed/skipped plugin (stderr)
 	if plugin_command(cmd, args[1:]):
 		return
@@ -637,6 +643,8 @@ def main():
 		args[:] = [a for a in args if a != "--no-work-dir"]
 		wd_opts["work_dir"] = _opt(args, "--work-dir")
 	usage_gate(cmd, args[1:])
+	if cmd == "agent-run":
+		sys.exit(_submod("agent_run").main(args[1:]))
 	if tooling_main(cmd, args[1:]):
 		return
 	if cmd == "claim" and len(args) == 2:
@@ -687,16 +695,24 @@ def main():
 		agent_add(args[2], args[3], args[4], args[6], tasks=tasks, work_dir=wdir)
 		if wdir:
 			print(f"work dir: {wdir}")
+	elif cmd == "index-use":
+		_submod("index_use").cli(args[1:])
 	elif cmd == "agent-done" and len(args) >= 2:
 		opts = {}
 		rest = args[2:]
-		while len(rest) >= 2 and rest[0] in ("--tokens", "--model", "--kind", "--task", "--seconds", "--duration-ms", "--files", "--plus", "--minus", "--assets"):
+		while len(rest) >= 2 and rest[0] in ("--tokens", "--model", "--kind", "--task", "--seconds", "--duration-ms", "--files", "--plus", "--minus", "--assets", "--result", "--rework", "--note"):
 			opts[rest[0][2:].replace("-", "_")] = rest[1]
 			rest = rest[2:]
 		if rest:
 			sys.stderr.write("agent-done: unknown or incomplete option %s; nothing was changed\n" % " ".join(rest))
 			sys.exit(2)
 		agent_done(args[1], **opts)
+	elif cmd == "models":
+		opts = args[1:]
+		kind = _opt(opts, "--kind")
+		if opts not in ([], ["--json"]):
+			sys.exit("usage: master.py models [--kind K] [--json]")
+		_submod("model_feedback").show(kind, bool(opts))
 	elif cmd == "tokens":
 		tokens_report(args[args.index("--days") + 1] if "--days" in args else None)
 	elif cmd == "procs":

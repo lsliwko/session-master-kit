@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """DONE, PRE-RELEASE task state tests (any OS, Python 3.8+, stdlib only): t-prerelease, the Status text in the tasks view and
-t-list, the shared held-task helper, task loop and t-progress --next skipping, t-release (all tasks and per project), t-resume /
+t-list, the shared held-task helper, task loop and t-progress --next skipping, scoped and dry-run t-release, t-resume /
 t-status / t-done on a pre-release task, a legacy ledger without the event, dashboard card.
 Usage: python3 test-kit-prerelease.py KIT_PROJECT_ROOT"""
 import atexit
@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
@@ -33,7 +34,7 @@ def project():
 	"""Return (project dir, env, tasks view path, ledger path) of a fresh isolated copy of the kit with an empty ledger."""
 	p = os.path.join(T, "p")
 	P = os.path.join(p, "proj")
-	shutil.copytree(SRC, P, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store"))
+	shutil.copytree(SRC, P, ignore=shutil.ignore_patterns(".git", ".state", "__pycache__", ".DS_Store"))
 	os.makedirs(os.path.join(P, ".claude"), exist_ok=True)
 	d = os.path.join(p, "docs")
 	os.makedirs(d)
@@ -63,6 +64,15 @@ def view():
 	return open(TASKS, encoding="utf-8").read()
 
 
+def snapshot():
+	"""Capture files and directories so read-only commands can be checked even with a cold cache."""
+	return {p: (p.read_bytes(), p.stat().st_mtime_ns) if p.is_file() else None for p in Path(T).rglob("*")}
+
+
+before = snapshot()
+rc, out, _ = run("t-release", "--dry-run")
+ok(rc == 0 and "would close 0 task(s)" in out and "would reopen 0" in out and snapshot() == before,
+   "dry run on a fresh project previews both actions without creating state or cache files: " + out)
 run("ledger-import")
 for title, proj in (("Alpha one", "Alpha"), ("Alpha two", "Alpha"), ("Beta one", "Beta"), ("Beta two", "Beta")):
 	run("t-add", "--title", title, "Do " + title, project=proj)
@@ -96,7 +106,7 @@ ok("- Status: doing: more work (" in view() and "PRE-RELEASE" not in view(), "t-
 rc, out, _ = run("t-resume", "2")
 ok(rc != 0, "t-resume of an active task is still refused")
 
-# t-release: per project, then all; one line per task
+# t-release: explicit and default projects, then all projects
 run("t-prerelease", "1", "n1")
 run("t-prerelease", "3", "n3")
 run("t-prerelease", "4", "n4")
@@ -105,8 +115,16 @@ ok(rc == 0 and "released 2 task(s) of project Beta: T3, T4" in out and "T1 DONE,
 done_part = view().partition("## Done")[2]
 ok("### T3" in done_part and "### T4" in done_part and "shipped 10.10.0" in done_part, "released tasks are done with the note as result")
 ok("DONE, PRE-RELEASE: n1" in view().partition("## Done")[0], "the other project's pre-release task stays open")
-rc, out, _ = run("t-release")
-ok(rc == 0 and "released 1 task(s): T1" in out and "### T1" in view().partition("## Done")[2], "t-release without a project closes the rest: " + out)
+run("t-add", "--title", "Default project task", "Finish it")
+run("t-prerelease", "5")
+run("t-postrelease", "2", "after Alpha ships")
+rc, out, _ = run("t-release", "11.2.1")
+ok(rc == 0 and f"released 1 task(s) of project {os.path.basename(P)}: T5" in out and "- Result: 11.2.1" in view().partition("## Done")[2],
+   "t-release uses the same project fallback as t-add and keeps a dotted version as the note: " + out)
+ok("DONE, PRE-RELEASE: n1" in view() and "PAUSED (POST-RELEASE): after Alpha ships" in view(), "default project leaves other projects' tasks alone")
+rc, out, _ = run("t-release", "--all-projects")
+ok(rc == 0 and "released 1 task(s): T1" in out and "reopened 1 PAUSED (POST-RELEASE) task(s): T2" in out,
+   "t-release --all-projects closes and reopens across projects: " + out)
 rc, out, _ = run("t-release")
 ok(rc == 0 and "released 0 task(s)" in out, "t-release with nothing to close is a no-op")
 run("t-prerelease", "2")
@@ -178,12 +196,33 @@ rc, out, _ = run("t-pause", "--project", "Alpha", "x")
 ok("paused 2 task(s) of project Alpha: T2, T4" in out, "t-pause --project leaves the PAUSED (POST-RELEASE) task alone: " + out)
 run("t-resume", "--project", "Alpha")
 ok("PAUSED (POST-RELEASE): again" in view(), "t-resume --project does not touch the PAUSED (POST-RELEASE) task")
-# t-release: project scope, with and without pre-release tasks
+# t-release: selected task numbers and project-scoped reopening
 run("t-postrelease", "3", "beta waits")
 run("t-prerelease", "2", "alpha done")
-rc, out, _ = run("t-release", "--project", "Alpha", "shipped")
-ok(rc == 0 and "released 1 task(s) of project Alpha: T2" in out and "reopened 1 PAUSED (POST-RELEASE) task(s) of project Alpha: T1" in out, "t-release --project closes the pre-release task and reopens that project's PAUSED (POST-RELEASE) task: " + out)
+for title, proj in (("Alpha later one", "Alpha"), ("Beta later", "Beta"), ("Alpha later two", "Alpha")):
+	run("t-add", "--title", title, "Do " + title, project=proj)
+for n in ("5", "6", "7"):
+	run("t-prerelease", n)
+before = snapshot()
+rc, out, _ = run("t-release", "2", "--dry-run", project="Alpha")
+ok(rc == 0 and out.splitlines() == ["would close 1 task(s) of project Alpha: T2",
+                                     "would reopen 1 PAUSED (POST-RELEASE) task(s) of project Alpha: T1"] and snapshot() == before,
+   "dry run previews selected closes and project-scoped reopens without writing: " + out)
+for numbers, bad in (("2,4", "T4"), ("2,6", "T6"), ("2,99", "T99")):
+	rc, out, err = run("t-release", numbers, project="Alpha")
+	ok(rc != 0 and bad in err and snapshot() == before, "invalid selection leaves all tasks untouched: " + numbers + " " + out + err)
+rc, out, err = run("t-release", "--project", "Alpha", "--all-projects")
+ok(rc != 0 and "--all-projects" in err and snapshot() == before, "conflicting project options leave all tasks untouched: " + out + err)
+rc, out, _ = run("t-release", "2", "shipped", project="Alpha")
+ok(rc == 0 and "released 1 task(s) of project Alpha: T2" in out and "reopened 1 PAUSED (POST-RELEASE) task(s) of project Alpha: T1" in out,
+   "t-release N NOTE uses MASTER_TASK_PROJECT for closes and reopens: " + out)
+open_part, _, done_part = view().partition("## Done")
+ok(all(f"### T{n} " in open_part for n in (5, 6, 7)) and "- Result: shipped" in done_part, "selected release defers other tasks and preserves the note")
 ok("PAUSED (POST-RELEASE): beta waits" in view().partition("## Done")[0] and "PAUSED (POST-RELEASE): again" not in view(), "the other project's PAUSED (POST-RELEASE) task stays paused")
+rc, out, _ = run("t-release", "7,5", "--project", "Alpha")
+ok(rc == 0 and "released 2 task(s) of project Alpha: T5, T7" in out, "t-release accepts a comma-separated task selection: " + out)
+run("t-release", "6", "--project", "Beta")
+run("t-postrelease", "3", "beta waits again")
 rc, out, _ = run("t-release", "--project", "Beta")
 ok(rc == 0 and "released 0 task(s) of project Beta" in out and "reopened 1 PAUSED (POST-RELEASE) task(s) of project Beta: T3" in out and "PAUSED (POST-RELEASE)" not in view(), "t-release reopens PAUSED (POST-RELEASE) tasks also without any pre-release task: " + out)
 rc, out, _ = run("t-release")

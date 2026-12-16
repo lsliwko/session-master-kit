@@ -381,9 +381,9 @@ def provider_policy_notice():
 		for pid in effective_usable:
 			rule = raw_rules.get(pid)
 			if not isinstance(rule, dict):
-				continue
+				rule = {}
 			note = " ".join(str(rule.get("instructions") or "").split())[:400]
-			complexity = " ".join(str(rule.get("complexity") or "").replace("_", " ").replace("-", " ").split())
+			complexity = " ".join(P.rule_complexity(pid, rule).replace("_", " ").replace("-", " ").split())
 			if note or complexity:
 				segs = []
 				if note:

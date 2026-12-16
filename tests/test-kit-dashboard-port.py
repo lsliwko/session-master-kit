@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dashboard port choice (any OS, Python 3.8+, stdlib only): without --port the first free port from the start port is taken, an explicit
+"""Dashboard port choice (any OS, Python 3.8+, stdlib only): without --port try the last bound port before searching from the start port; an explicit
 taken port is one stderr line and a non-zero exit, a running dashboard of the same kit is announced and not started twice (dashboard.py and
 kit_cli.py), `--stop` stops only that dashboard, a restart keeps the port, a stale pid file is ignored. The start port is injected
 (SESSION_MASTER_DASHBOARD_START_PORT) so no check touches port 8765; every run has its own kit copy and state folder.
@@ -8,12 +8,14 @@ import atexit
 import http.client
 import json
 import os
+import random
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
@@ -55,10 +57,7 @@ def ok(cond, what):
 def free_run(n):
 	"""Return B such that ports B..B+n-1 on 127.0.0.1 can all be bound now (never 8765 in the run)."""
 	for _ in range(50):
-		s = socket.socket()
-		s.bind(("127.0.0.1", 0))
-		base = s.getsockname()[1]
-		s.close()
+		base = random.randrange(20000, 30000 - n)	# outside the usual ephemeral range used by our HTTP probes
 		held = []
 		try:
 			for p in range(base, base + n):
@@ -70,7 +69,7 @@ def free_run(n):
 		finally:
 			for t in held:
 				t.close()
-		if len(held) == n and not 8765 - n < base <= 8765:
+		if len(held) == n:
 			return base
 	raise SystemExit("no free port run")
 
@@ -136,6 +135,15 @@ def pidfiles():
 	return sorted(n for n in (os.listdir(PIDDIR) if os.path.isdir(PIDDIR) else []) if n.startswith("dashboard-") and n.endswith(".pid"))
 
 
+def start_and_stop(port, *args):
+	"""Start the test project's dashboard, verify its announced port and stop it."""
+	code, out, err = run("kit_cli.py", "dashboard", "--dir", root, *args)
+	ok(code == 0 and "dashboard started" in out and ("127.0.0.1:%d/v2/dashboard" % port) in out,
+	   "dashboard binds %d (%s %s)" % (port, out.strip(), err.strip()))
+	code, out, err = run("kit_cli.py", "dashboard", "--dir", root, "--stop")
+	ok(code == 0 and wait(lambda: server_id(port) is None, 20), "test dashboard stopped (%s %s)" % (out.strip(), err.strip()))
+
+
 # 1. the start port is taken by another program: the next one is bound
 block(BASE)
 srv1 = subprocess.Popen([sys.executable, "-I", os.path.join(KIT, "dashboard.py")], env=ENV, cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -187,11 +195,13 @@ ok(pidfiles() == ["dashboard-%d.pid" % (BASE + 3)] and not server_id(BASE + 4), 
 # 7. stale pid file of a dead process is ignored; port 8765-range untouched
 code, out, err = run("kit_cli.py", "dashboard", "--dir", root, "--stop")
 ok(code == 0 and wait(lambda: server_id(BASE + 3) is None, 20), "stop after the restart")
-with open(os.path.join(PIDDIR, "dashboard-%d.pid" % (BASE + 5)), "w", encoding="utf-8") as f:
+stale = os.path.join(PIDDIR, "dashboard-%d.pid" % (BASE + 5))
+with open(stale, "w", encoding="utf-8") as f:
 	f.write("999999")
 srv2 = subprocess.Popen([sys.executable, "-I", os.path.join(KIT, "dashboard.py")], env=ENV, cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 procs.append(srv2)
 ok(wait(lambda: server_id(BASE + 3), 60), "a stale pid file for another port does not stop a new start (port %d)" % (BASE + 3))
+os.remove(stale)
 
 # 8. a second project whose pid file names the dashboard of the first one (reused pid): it is neither announced nor stopped
 root2 = os.path.join(T, "other", os.path.basename(root))
@@ -206,6 +216,24 @@ for what in ("--stop", "--port"):
 	r = subprocess.run([sys.executable, "-I", os.path.join(KIT2, "kit_cli.py"), "dashboard", "--dir", root2] + args, env=ENV, cwd=root2, stdin=subprocess.DEVNULL,
 	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=90)
 	ok(r.returncode != 0 and srv2.poll() is None and server_id(BASE + 3), "another project's dashboard is left alone by %s (%s)" % (what, r.stdout.strip()))
+
+# 9. a successful exact bind becomes the next automatic choice, even when a lower port is free
+run("kit_cli.py", "dashboard", "--dir", root, "--stop")
+saved = os.path.join(state, "dashboard-port")
+start_and_stop(BASE + 6, "--port", str(BASE + 6))
+ok(os.path.isfile(saved), "successful exact bind records the port in the project state")
+start_and_stop(BASE + 6)
+block(BASE + 6)
+code, _, _ = run("dashboard.py", "--port", str(BASE + 6))
+ok(code != 0 and os.path.isfile(saved) and Path(saved).read_text(encoding="utf-8").strip() == str(BASE + 6),
+   "failed exact bind leaves the remembered port alone")
+start_and_stop(BASE + 3)
+ok(os.path.isfile(saved) and Path(saved).read_text(encoding="utf-8").strip() == str(BASE + 3), "the successful fallback becomes the remembered port")
+os.makedirs(state, exist_ok=True)
+for broken in (b"\xff", b"not a port", b"70000", b"0"):
+	with open(saved, "wb") as f:
+		f.write(broken)
+	start_and_stop(BASE + 3)
 
 print("FAILS: %d" % fails)
 sys.exit(1 if fails else 0)

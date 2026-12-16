@@ -5,6 +5,8 @@
 Usage: python3 -I test-kit-copies-refresh.py [KIT_ROOT]"""
 import atexit
 import contextlib
+import hashlib
+import io
 import json
 import os
 import random
@@ -14,6 +16,8 @@ import sys
 import tempfile
 import types
 import unittest
+import zipfile
+from unittest import mock
 
 ROOT = os.path.abspath(sys.argv.pop(1) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 T = tempfile.mkdtemp(prefix="kitcopyrefresh-")
@@ -275,6 +279,111 @@ class ConflictReport(unittest.TestCase):
 		self.assertIn("base:   (no line)", got)
 
 
+class CloneCopy(unittest.TestCase):
+	"""Copy creation with supported, unsupported and partially supported cloning."""
+
+	def setUp(self):
+		"""Isolate the source, destination and state for each case."""
+		tmp = tempfile.TemporaryDirectory(dir=T)
+		self.addCleanup(tmp.cleanup)
+		self.source, self.dest, state = (os.path.join(tmp.name, name) for name in ("src", "dst", "state"))
+		os.makedirs(state)
+		state_patch = mock.patch.multiple(CM.M, STATE=state, GUARD=os.path.join(state, "guard"))
+		state_patch.start()
+		self.addCleanup(state_patch.stop)
+
+	def copy(self, clone, free=None):
+		"""Create a copy with a stubbed clone helper and optional free-space reading."""
+		output = io.StringIO()
+		usage = shutil.disk_usage(self.source)._replace(free=free) if free is not None else None
+		with contextlib.ExitStack() as stack:
+			self.clone = stack.enter_context(mock.patch.object(CM.PC, "clone_file", create=True, side_effect=clone))
+			if usage is not None:
+				stack.enter_context(mock.patch.object(shutil, "disk_usage", return_value=usage))
+			stack.enter_context(contextlib.redirect_stdout(output))
+			stack.enter_context(contextlib.redirect_stderr(output))
+			rc = CM.make_copy("j", self.source, self.dest)
+		return rc, output.getvalue()
+
+	def test_clone_snapshot_and_metadata(self):
+		"""The destination bytes, hash, size and archive agree even when the source changes after cloning."""
+		p = os.path.join(self.source, "a.txt")
+		write(p, b"frozen\n")
+		os.chmod(p, 0o751)
+		os.utime(p, (1700000000, 1700000000))
+		st = os.stat(p)
+
+		def clone(src, dst):
+			write(dst, read(src))
+			if src == p:
+				write(p, b"new source content\n")
+			return True
+
+		rc, out = self.copy(clone)
+		self.assertEqual(rc, 0, out)
+		self.assertIn(", cloned)", out)
+		self.assertEqual(self.clone.call_count, 2)
+		copied = os.path.join(self.dest, "a.txt")
+		self.assertEqual(read(copied), b"frozen\n")
+		self.assertEqual(os.stat(copied).st_mtime_ns, st.st_mtime_ns)
+		self.assertEqual(CM._mode(os.stat(copied)), CM._mode(st))
+		self.assertEqual(CM.copy_info("j")["manifest"]["files"]["a.txt"],
+		                 [hashlib.sha256(b"frozen\n").hexdigest(), 7, st.st_mtime_ns, CM._mode(st)])
+		with zipfile.ZipFile(CM._base_zip_path("j")) as archive:
+			self.assertEqual(archive.read("a.txt"), b"frozen\n")
+
+	def test_unsupported_probe_uses_normal_copy_and_half_free_rule(self):
+		"""One failed probe skips all file clones and retains the ordinary space threshold."""
+		for name in ("a", "b"):
+			write(os.path.join(self.source, name), b"file\n")
+		rc, out = self.copy(lambda src, dst: False, free=19)
+		self.assertEqual(rc, 1, out)
+		self.assertIn("more than half", out)
+		self.assertFalse(os.path.exists(self.dest))
+		rc, out = self.copy(lambda src, dst: False, free=20)
+		self.assertEqual(rc, 0, out)
+		self.assertNotIn("cloned", out)
+		self.assertEqual(self.clone.call_count, 1)
+		self.assertEqual(read(os.path.join(self.dest, "a")), b"file\n")
+
+	def test_probe_allows_large_clone_and_guards_fallback(self):
+		"""Large files need no archive data, but a failed file clone rechecks the ordinary copy budget."""
+		write(os.path.join(self.source, "a"), b"base\n")
+		large = os.path.join(self.source, "b")
+		write(large, b"\0" * (CM.BASE_TEXT_MAX + 1))
+		write(os.path.join(self.source, "c"), b"last\n")
+
+		def clone(src, dst):
+			if src == large:
+				return False
+			write(dst, read(src))
+			return True
+
+		rc, out = self.copy(clone, free=65536)
+		self.assertEqual(rc, 1, out)
+		self.assertIn("more than half", out)
+		self.assertFalse(os.path.exists(self.dest))
+		self.assertFalse(os.path.exists(CM._base_zip_path("j")))
+		self.assertNotIn("j", CM.read_registry())
+		rc, out = self.copy(clone)
+		self.assertEqual(rc, 0, out)
+		self.assertIn(", 1 cloned)", out)
+		self.assertEqual(self.clone.call_count, 3)
+		self.assertEqual(read(os.path.join(self.dest, "b")), read(large))
+
+	def test_clone_checks_archive_space(self):
+		"""The base has a space limit of its own, and a large clone fits when the base fits."""
+		write(os.path.join(self.source, "a"), b"\0" * (CM.BASE_TEXT_MAX + 1))
+		clone = lambda src, dst: bool(shutil.copyfile(src, dst))
+		rc, out = self.copy(clone, free=10)
+		self.assertEqual(rc, 1, out)
+		self.assertIn("base archive", out)
+		self.assertFalse(os.path.exists(self.dest))
+		rc, out = self.copy(clone, free=65536)
+		self.assertEqual(rc, 0, out)
+		self.assertIn(", cloned)", out)
+
+
 class Refresh(unittest.TestCase):
 	"""copy-refresh in this process: fresh state folder and target per test."""
 
@@ -322,7 +431,7 @@ class Refresh(unittest.TestCase):
 	def direct(self, **kw):
 		"""Return the target tree a direct merge of the copy would give (the target itself stays as it is)."""
 		keep = os.path.join(T, "r", "keep")
-		shutil.copytree(self.R, keep)
+		shutil.copytree(self.R, keep, copy_function=lambda a, b: shutil.copystat(a, b) if CM.PC.clone_file(a, b) else shutil.copy2(a, b))
 		self.merge(**kw)
 		want = tree(self.R)
 		shutil.rmtree(self.R)
@@ -563,7 +672,7 @@ class Refresh(unittest.TestCase):
 						write(p, b"".join(lines[:at] + [b"- new %d\n" % rnd.randint(1, 5)] + lines[at:]))
 			out = []
 			keep = os.path.join(T, "r", "keep")
-			shutil.copytree(self.R, keep)
+			shutil.copytree(self.R, keep, copy_function=lambda a, b: shutil.copystat(a, b) if CM.PC.clone_file(a, b) else shutil.copy2(a, b))
 			direct = CM.merge_copies(["j"], no_test=True, out=out.append)
 			want = tree(self.R)
 			shutil.rmtree(self.R)

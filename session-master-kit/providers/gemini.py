@@ -32,6 +32,9 @@ class GeminiProvider(Provider):
 	PROJECT_DIR_ENVS = ("GEMINI_PROJECT_DIR",)
 	MASTER_DIR_ENVS = ("GEMINI_MASTER_DIR",)
 	SUBAGENT_CLI = "gemini -p"
+	EFFORT_LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
+	EFFORT_FLAG = "--effort"
+	EFFORT_CLI = "agy"
 	TIERS = {"top": "pro", "mid": "flash", "light": "flash_lite", "deep": "pro-high"}
 	PRICING = {
 		"gemini-4": (2.5, 0.25, 2.5, 15.0),

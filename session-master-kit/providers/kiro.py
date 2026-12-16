@@ -20,6 +20,9 @@ class KiroProvider(Provider):
 	SESSION_ENVS = ENVS
 	SESSION_ID_ENVS = ENVS
 	TIERS = {"top": "claude-sonnet-4", "mid": "claude-sonnet-4", "light": "claude-haiku-4", "deep": "claude-opus-4"}
+	EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+	EFFORT_FLAG = "--effort"
+	EFFORT_CLI = "kiro-cli chat"
 	SKILL_PATH = ".kiro/skills/session-master-handover/SKILL.md"
 	SKILL_LABEL = "Kiro / Amazon Q"
 	DEFAULT_RULE = {"complexity": "medium", "instructions": "Spec-driven implementation and verification."}

@@ -3,6 +3,7 @@ import calendar
 import datetime
 import json
 import os
+import posixpath
 import re
 import sqlite3
 import threading
@@ -432,18 +433,188 @@ def _collect_sqlite_stats():
 	}
 
 
+def _stats_fresh(row):
+	"""Return fresh tokens, including rows written before the fresh field was stored."""
+	return int(M._num(row.get("fresh"))) or int(sum(M._num(row.get(k)) for k in ("input", "cache_creation", "output")))
+
+
+def _job_ids(*texts):
+	"""Return the task numbers (t<N>) in job names and transcript titles."""
+	return set(re.findall(r"\bt(\d+)\b", " ".join(map(str, texts)).lower()))
+
+
+def _run_span(row):
+	"""Return the UTC start and end of a stats row, or two None values."""
+	start = M._utc_epoch(row.get("start"))
+	return (start, None if start is None else start + M._num(row.get("duration_s")))
+
+
+def _run_model(row):
+	"""Return the provider and model family of a ledger or transcript row."""
+	reg = _registry()
+	model = str(row.get("model_id") or row.get("model") or "").strip().lower()
+	provider = reg.canonical_provider(row.get("provider"))
+	if provider in ("", "?"):
+		provider = reg.infer_provider_from_model(model)
+	model = re.sub(r"-(?:\d{4}-\d{2}-\d{2}|\d{8})$", "", model)
+	if provider == "gpt":
+		model = re.sub(r"^(gpt-\d+)\.\d+(?=-|$)", r"\1", model)
+	return provider, reg.model_family(model) or (model if model != "?" else "")
+
+
+def _transcript_key(path):
+	"""Normalize path separators and transcript extensions across supported platforms."""
+	if not path:
+		return ""
+	return re.sub(r"\.jsonl?$", "", posixpath.normpath(os.path.normcase(str(path)).replace("\\", "/")))
+
+
+def _session_keys(row, stem=""):
+	"""Return the stored session IDs and the transcript stem when available."""
+	return {str(k) for k in (row.get("session"), row.get("session_id"), stem) if k}
+
+
+def _match_token_runs(stats_rows, ledger_rows):
+	"""Map matched ledger rows to transcripts and matched transcripts to their naming ledger rows."""
+	reg = _registry()
+	synthetic = reg.synthetic_models()
+	candidates, by_model = [], {}
+	for sr in stats_rows:
+		kind = str(sr.get("kind") or "")
+		start, end = _run_span(sr)
+		if start is None or sr.get("model") in synthetic or not (kind == "session" or kind.startswith("agent")):
+			continue
+		path = _transcript_key(sr.get("file") or sr.get("transcript_path") or sr.get("transcript"))
+		stem = path.rsplit("/", 1)[-1]
+		model = _run_model(sr)
+		agents = (stem, sr.get("agent_id"), reg.transcript_agent_id(path))
+		candidate = (sr, start, end, model, _job_ids(kind), path, agents, _session_keys(sr, stem))
+		candidates.append(candidate)
+		by_model.setdefault(model, []).append(candidate)
+
+	edges = []
+	for lr in ledger_rows:
+		finish = M._epoch(lr.get("time"))
+		seconds = M._num(lr.get("seconds"))
+		begin = None if finish is None else finish - max(0, seconds)
+		model = _run_model(lr)
+		jobs = _job_ids(lr.get("agent"), *("t%s" % t for t in lr.get("tasks") or []))
+		path = _transcript_key(lr.get("transcript_path") or lr.get("transcript") or lr.get("file"))
+		sessions = _session_keys(lr)
+		agent = str(lr.get("agent_id") or "")
+		legacy_task = lr.get("from_stats") and re.fullmatch(r"t\d+", agent)
+		pool = candidates if path or sessions or agent else by_model.get(model, ())
+		for sr, start, end, sr_model, sr_jobs, sr_path, sr_agents, sr_sessions in pool:
+			is_session = sr.get("kind") == "session"
+			if path and sr_path and (path == sr_path or sr_path.endswith("/" + path) or path.endswith("/" + sr_path)):
+				priority = 0
+			elif agent and agent in sr_agents:
+				priority = 0
+			elif not agent and (not path or is_session) and any(reg.is_session_key(key, sid) for key in sr_sessions for sid in sessions):
+				priority = 1
+			else:
+				if sessions or ((path or agent) and not legacy_task):
+					continue
+				# The summary stores the start rounded down to a minute.
+				if finish is None or finish < start or begin > end + 59:
+					continue
+				if jobs and sr_jobs and not jobs & sr_jobs:
+					continue
+				if legacy_task and agent[1:] in sr_jobs:
+					priority = 2
+				elif all(model) and model == sr_model:
+					priority = 3 if jobs & sr_jobs else 4
+				else:
+					continue
+			distance = abs(finish - end) if finish is not None else 0
+			score = (priority, priority == 1 and not is_session, distance, abs(begin - start) if seconds and begin is not None else 0)
+			edges.append((score, lr, sr))
+
+	stats_label, ledger_matched = {}, {}
+	for score, lr, sr in sorted(edges, key=lambda e: e[0]):
+		if id(lr) in ledger_matched:
+			continue
+		label = stats_label.get(id(sr))
+		if label is None:
+			stats_label[id(sr)] = lr
+		elif not (lr.get("agent") and lr.get("agent") == label.get("agent")
+				and (score[0] < 2 or (lr.get("run_id") and lr.get("run_id") == label.get("run_id")))):
+			continue
+		ledger_matched[id(lr)] = sr
+	return stats_label, ledger_matched
+
+
+def _task_events_with_run_tokens(events, ledger_rows, ledger_matched, window=None):
+	"""Use transcript totals for linked task events while retaining standalone task entries."""
+	runs = {}
+	for lr in ledger_rows:
+		if id(lr) in ledger_matched and lr.get("agent") and lr.get("tasks"):
+			runs.setdefault(lr["agent"], []).append(lr)
+	claimed, by_stats = set(), {}
+	for i, e in enumerate(events):
+		if e.get("kind") != "t" or e.get("event") != "tokens" or e.get("correction") or e.get("tokens") is None:
+			continue
+		name = str(e.get("agent") or "").partition(" handoff ")[0]
+		task = str(e.get("id"))
+		ts = M._epoch(e.get("ts"))
+		matches = []
+		for lr in runs.get(name, ()):
+			tasks = list(map(str, lr["tasks"]))
+			if task not in tasks or (id(lr), task) in claimed:
+				continue
+			total = int(M._num(lr.get("tokens")))
+			share, remainder = divmod(total, len(tasks))
+			if int(M._num(e["tokens"])) == share + (remainder if task == tasks[0] else 0):
+				matches.append(lr)
+		if matches:
+			lr = min(matches, key=lambda r: abs((M._epoch(r.get("time")) or 0) - (ts or 0)))
+			claimed.add((id(lr), task))
+			by_stats.setdefault(id(ledger_matched[id(lr)]), []).append((i, task, ledger_matched[id(lr)]))
+	result = list(events)
+	for entries in by_stats.values():
+		sr = entries[0][2]
+		start, end = _run_span(sr)
+		tasks = dict.fromkeys(task for _, task, _ in entries)
+		share, remainder = divmod(_stats_fresh(sr), len(tasks))
+		amounts = {task: share + (remainder if i == 0 else 0) for i, task in enumerate(tasks)}
+		for i, task, _ in entries:
+			event = result[i] = dict(events[i], tokens=amounts.pop(task, 0))
+			if window is not None:
+				lo, hi = window
+				if start >= hi or end < lo:
+					event["tokens"] = 0
+				else:
+					event["ts"] = datetime.datetime.fromtimestamp(max(start, lo + 1), datetime.timezone.utc).isoformat(timespec="seconds")
+	return result
+
+
 def _collect_window_breakdowns(stats_rows):
 	"""Build daily (24h) and weekly (7d) token usage splits by task group (category) and agent."""
 	now = time.time()
 	day_lo, week_lo, hi = now - 86400, now - 7 * 86400, now + 60
 
-	sec_day, _, ov_day = M.report_data(day_lo, hi, overlap=True)
-	sec_week, _, ov_week = M.report_data(week_lo, hi, overlap=True)
+	ledger_rows = list(M._jsonl(M.LEDGER))
+	stats_label, ledger_matched = _match_token_runs(stats_rows, ledger_rows)
+	evs = M.ledger_events(False) if os.path.exists(M.ledger_path()) else []
+	day_events = _task_events_with_run_tokens(evs, ledger_rows, ledger_matched, (day_lo, hi))
+	week_events = _task_events_with_run_tokens(evs, ledger_rows, ledger_matched, (week_lo, hi))
+	sec_day, _, ov_day = M.report_data(day_lo, hi, overlap=True, events=day_events, stats_rows=stats_rows)
+	sec_week, _, ov_week = M.report_data(week_lo, hi, overlap=True, events=week_events, stats_rows=stats_rows)
+	for row in ledger_rows:
+		ts = M._epoch(row.get("time"))
+		if id(row) in ledger_matched or ts is None or ts >= hi:
+			continue
+		tokens = int(M._num(row.get("tokens")))
+		model = row.get("model_id") or row.get("model")
+		for lo, totals in ((day_lo, ov_day), (week_lo, ov_week)):
+			if ts >= lo:
+				totals["fresh"] += tokens
+				totals["agents"] += 1
+				totals["est_usd"] += _registry().estimate_usd({"model": model, "input": tokens}, M.CONFIG.get("pricing"))
 
 	# Task counts per group (category) from ledger.jsonl so active/done groups always appear
 	group_counts = {}
 	try:
-		evs = M.ledger_events(False) if os.path.exists(M.ledger_path()) else []
 		facts = M.task_facts(evs)
 		open_ids = set()
 		done_ids = set()
@@ -500,87 +671,29 @@ def _collect_window_breakdowns(stats_rows):
 		"""True when the stats row's run [start, start + duration_s] overlaps the window [lo, hi): its whole totals count in that window."""
 		span = spans.get(id(r))
 		if span is None:
-			st = M._utc_epoch(r.get("start"))
-			span = spans[id(r)] = (st, None if st is None else st + M._num(r.get("duration_s")))
+			span = spans[id(r)] = _run_span(r)
 		return span[0] is not None and span[0] < hi and span[1] >= lo
 
 	# Agent split: combine sub-agent token-ledger.jsonl runs + session-stats.jsonl sessions/agents
 	agents_map = {}
 
-	def _agent_row(agent_key, model_name):
-		"""Return the accumulator row for one (agent label, model) pair, creating it on first use."""
+	def _agent_row(agent_key, model_name, effort):
+		"""Return the accumulator row for one (agent label, model) pair and retain any recorded effort."""
 		key = (agent_key, model_name or "")
-		return agents_map.setdefault(key, {
+		row = agents_map.setdefault(key, {
 			"agent": agent_key,
 			"model": model_name or "",
 			"daily_tokens": 0,
 			"weekly_tokens": 0,
 			"daily_runs": 0,
 			"weekly_runs": 0,
+			"efforts": set(),
 		})
+		if isinstance(effort, str) and effort:
+			row["efforts"].add(effort)
+		return row
 
-	# Ledger rows written from a transcript carry its agent id; the matching session-stats row is the same run, so count it once.
-	claimed = set()
-	# Ledger rows whose run also has a session-stats agent row (same job id, or run time and token count close) are one run:
-	# the transcript-measured stats row supplies the tokens, the ledger row supplies the name.
-	def _stats_fresh(r):
-		"""Return the fresh (non-cached) token count of a session-stats row."""
-		return int(M._num(r.get("fresh"))) or int(M._num(r.get("input")) + M._num(r.get("cache_creation")) + M._num(r.get("output")))
-
-	def _job_ids(*texts):
-		"""Return the set of task-number tokens (``t<N>``) found in the given texts."""
-		return {m for t in texts for m in re.findall(r"\bt(\d+)\b", str(t).lower())}
-
-	ledger_rows = list(M._jsonl(M.LEDGER))
-	stats_cand = [r for r in stats_rows if str(r.get("kind") or "").startswith("agent") and r.get("model") not in _registry().synthetic_models()
-		and _run_overlaps(r, week_lo, hi)]
-	stats_label = {}	# id(stats row) -> ledger row naming it
-	ledger_matched = set()	# id(ledger row) counted through its stats row
 	for r in ledger_rows:
-		ts = M._epoch(r.get("time"))
-		if ts is None or ts < week_lo or ts >= hi:
-			continue
-		tok = int(M._num(r.get("tokens")))
-		ids = _job_ids(r.get("agent"), *(["t%s" % t for t in r.get("tasks") or []]))
-		best = None
-		from_stats, again = bool(r.get("from_stats")), False	# again: a later record of a run that already has its name (a resumed agent)
-		for sr in stats_cand:
-			labelled = id(sr) in stats_label
-			if labelled and not from_stats:
-				continue
-			start = M._utc_epoch(sr.get("start"))
-			if not (start - 120 <= ts <= start + M._num(sr.get("duration_s")) + 86400):
-				continue
-			sids = _job_ids(str(sr.get("kind"))[6:])
-			stem = os.path.splitext(os.path.basename(str(sr.get("file") or "")))[0]
-			if from_stats and stem in (r.get("transcript"), r.get("agent_id")):
-				dist = -2
-			elif ids and sids:
-				if not ids & sids:
-					continue
-				dist = -1
-			else:
-				dist = abs(_stats_fresh(sr) - tok) / max(tok, 1)
-				if dist > 0.6:
-					continue
-			if labelled:
-				again = again or dist < 0
-				if dist == -2:	# its own transcript: never take another run's row
-					best = None
-					break
-				continue
-			if best is None or dist < best[0]:
-				best = (dist, sr)
-		if best:
-			stats_label[id(best[1])] = r
-		if best or again:
-			ledger_matched.add(id(r))
-	ledger_only = {}	# id(agent row) -> [row, daily, weekly]: tokens of ledger runs with no stats row
-	for r in ledger_rows:
-		if r.get("from_stats"):
-			for key in (r.get("agent_id"), r.get("transcript")):
-				if key:
-					claimed.add(str(key))
 		ts = M._epoch(r.get("time"))
 		if ts is None or ts < week_lo or ts >= hi:
 			continue
@@ -589,50 +702,49 @@ def _collect_window_breakdowns(stats_rows):
 		name = r.get("kind") if r.get("kind") not in (None, "", "?") else (r.get("agent") or "agent")
 		model = r.get("model_id") or r.get("model") or ""
 		tok = int(M._num(r.get("tokens")))
-		row = _agent_row(name, model)
+		row = _agent_row(name, model, r.get("effort"))
 		row["weekly_tokens"] += tok
 		row["weekly_runs"] += 1
-		led = ledger_only.setdefault(id(row), [row, 0, 0])
-		led[2] += tok
 		if ts >= day_lo:
 			row["daily_tokens"] += tok
 			row["daily_runs"] += 1
-			led[1] += tok
 
 	for r in stats_rows:
 		if not _run_overlaps(r, week_lo, hi):
 			continue
 		lr = stats_label.get(id(r))
 		if lr is not None:
-			name = lr.get("kind") if lr.get("kind") not in (None, "", "?") else (lr.get("agent") or "agent")
-			row = _agent_row(name, lr.get("model_id") or lr.get("model") or r.get("model") or "")
+			name = lr.get("agent") or lr.get("kind") or "agent"
+			row = _agent_row(name, r.get("model") or lr.get("model_id") or lr.get("model") or "",
+			                 r.get("effort") or r.get("reasoning_effort") or lr.get("effort"))
 			fresh = _stats_fresh(r)
 			row["weekly_tokens"] += fresh
 			row["weekly_runs"] += 1
+			if r.get("kind") == "session":
+				ov_week["sessions"] -= 1
+				ov_week["agents"] += 1
 			if _run_overlaps(r, day_lo, hi):
 				row["daily_tokens"] += fresh
 				row["daily_runs"] += 1
+				if r.get("kind") == "session":
+					ov_day["sessions"] -= 1
+					ov_day["agents"] += 1
 			continue
-		prov = r.get("provider") or P.DEFAULT_PROVIDER
+		prov = r.get("provider") or _registry().DEFAULT_PROVIDER
 		kind = r.get("kind") or "session"
-		if claimed and str(kind).startswith("agent"):
-			stem = os.path.splitext(os.path.basename(str(r.get("file") or "")))[0]
-			if stem in claimed or _registry().transcript_agent_id(str(r.get("file") or "")) in claimed:
-				continue
 		model = r.get("model") or ""
 		if model in _registry().synthetic_models():	# API error / interrupted turn: not a model request
 			continue
 		kind_short = _registry().MODEL_SUFFIX_RE.sub("", str(kind))
 		label = f"{prov} ({kind_short})"
-		fresh = int(M._num(r.get("fresh"))) or int(M._num(r.get("input")) + M._num(r.get("cache_creation")) + M._num(r.get("output")))
-		row = _agent_row(label, model)
+		fresh = _stats_fresh(r)
+		row = _agent_row(label, model, r.get("effort") or r.get("reasoning_effort"))
 		row["weekly_tokens"] += fresh
 		row["weekly_runs"] += 1
 		if _run_overlaps(r, day_lo, hi):
 			row["daily_tokens"] += fresh
 			row["daily_runs"] += 1
 
-	# Ledger-only runs are the only rows that can push the table above the usage window: report the excess explicitly.
 	over_window = {k: max(0, sum(r[k] for r in agents_map.values()) - int((ov_day if k == "daily_tokens" else ov_week).get("fresh", 0))) for k in ("daily_tokens", "weekly_tokens")}
 
 	# One model, one row: fold the short aliases (opus/sonnet/haiku) into the full model id seen for that family.
@@ -644,11 +756,16 @@ def _collect_window_breakdowns(stats_rows):
 	merged = {}
 	for r in agents_map.values():
 		model = full_ids[r["model"]][0] if r["model"] in full_ids else r["model"]
-		row = merged.setdefault((r["agent"], model), {**r, "model": model, "daily_tokens": 0, "weekly_tokens": 0, "daily_runs": 0, "weekly_runs": 0})
+		row = merged.setdefault((r["agent"], model), {**r, "model": model, "daily_tokens": 0, "weekly_tokens": 0, "daily_runs": 0, "weekly_runs": 0, "efforts": set()})
+		row["efforts"].update(r["efforts"])
 		for k in ("daily_tokens", "weekly_tokens", "daily_runs", "weekly_runs"):
 			row[k] += r[k]
 	ranked = sorted(merged.values(), key=lambda r: (-r["weekly_tokens"], -r["daily_tokens"], r["agent"]))
 	by_agent = ranked[:50]
+	for row in by_agent:
+		efforts = sorted(row.pop("efforts"))
+		if efforts:
+			row["efforts"] = efforts
 	if len(ranked) > 50:	# the cut rows stay visible so the table adds up to the window totals
 		by_agent.append({"agent": f"other ({len(ranked) - 50} more)", "model": "", **{k: sum(r[k] for r in ranked[50:]) for k in ("daily_tokens", "weekly_tokens", "daily_runs", "weekly_runs")}})
 
@@ -881,22 +998,86 @@ def _agent_context(events, contexts, launches, bindings, sid, provider=None):
 		contexts[session_id] = dict(row, agent_id=session_id)
 
 
-def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=None, bucket_seconds=3600):
+def _store_usage_events(since):
+	"""Return native usage events whose session folder belongs to the project or a registered copy."""
+	if "M" not in globals():
+		return ()
+	reg = _registry()
+	roots = [M.PROJECT]
+	copies = reg.PC.state_files().read_json(os.path.join(M.STATE, "copies.json"), default={}, kind=dict)
+	roots.extend(entry["path"] for entry in copies.values() if isinstance(entry, dict)
+	             and isinstance(entry.get("path"), str) and "\0" not in entry["path"] and os.path.isabs(entry["path"]))
+	belongs = {}
+	events = []
+	for provider in reg.iter_providers():
+		seen = set()
+		for row in provider.usage_events(since):
+			mid, _stamp, sid, cwd = row[:4]
+			if not isinstance(cwd, str) or "\0" in cwd or not os.path.isabs(cwd):
+				continue
+			if cwd not in belongs:
+				belongs[cwd] = any(reg.cwd_belongs(cwd, root) for root in roots)
+			if belongs[cwd] and (sid, mid) not in seen:
+				seen.add((sid, mid))
+				events.append((provider.NAME, row))
+	return tuple(events)
+
+
+def _store_usage_totals(events, pricing, now=None):
+	"""Summarize native usage per provider for the provider table and its rolling usage windows."""
+	now = time.time() if now is None else now
+	windows = (("all", float("inf")), ("24h", 86400), ("7d", 7 * 86400))
+	totals = {key: {} for key, _ in windows}
+	for provider, (_mid, stamp, sid, _cwd, model, inp, cc, out, cr, usd) in events:
+		if usd is None:
+			usd = _registry().estimate_usd(dict(model=model, input=inp, cache_creation=cc, output=out, cache_read=cr), pricing)
+		for key, length in windows:
+			if not 0 <= now - stamp <= length:
+				continue
+			row = totals[key].setdefault(provider, dict(fresh=0, total_in=0, cache_read=0, est_usd=0.0, sessions=set()))
+			row["fresh"] += inp + cc + out
+			row["total_in"] += inp + cc + cr
+			row["cache_read"] += cr
+			row["est_usd"] += usd
+			row["sessions"].add(sid)
+	for by_provider in totals.values():
+		for row in by_provider.values():
+			row["sessions"] = len(row["sessions"])
+	return totals
+
+
+def _add_unattributed(groups, window, usage):
+	"""Add native provider USAGE rows to the unattributed entry of GROUPS, so the groups add up to the WINDOW ("daily" or "weekly") total."""
+	usage = list(usage)
+	tokens, usd = sum(r["fresh"] for r in usage), sum(r["est_usd"] for r in usage)
+	if not tokens and not usd:
+		return
+	row = next((g for g in groups if g["group"] == "unattributed"), None)
+	if row is None:
+		row = {"group": "unattributed", "open": 0, "done": 0, "daily_tokens": 0, "weekly_tokens": 0, "daily_usd": 0.0, "weekly_usd": 0.0}
+		groups.append(row)
+	row[window + "_tokens"] += tokens
+	row[window + "_usd"] = round(row[window + "_usd"] + usd, 2)
+
+
+def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=None, bucket_seconds=3600, usage_events=None):
 	"""Return token buckets of BUCKET_SECONDS (default one hour; 900 = 15 min) for a trailing window, cached per range for dashboard refreshes."""
 	now_ts = time.time() if now is None else float(now)
 	window_days = max(1, int(window_days))
 	bucket_seconds = max(60, int(bucket_seconds))
 	hour_count = window_days * 86400 // bucket_seconds
 	cache_key = window_days if bucket_seconds == 3600 else (window_days, bucket_seconds)
-	inputs_key = (len(stats_rows or ()), repr((stats_rows or [None])[-1]), repr(sorted(stats_rows or [], key=lambda r: -float(r.get("fresh") or 0))[:1]))
+	end_hour = int(now_ts // bucket_seconds) * bucket_seconds
+	start_hour = end_hour - (hour_count - 1) * bucket_seconds
+	if usage_events is None:
+		usage_events = _store_usage_events(start_hour)
+	inputs_key = (len(stats_rows or ()), repr((stats_rows or [None])[-1]),
+	              repr(sorted(stats_rows or [], key=lambda r: -float(r.get("fresh") or 0))[:1]), hash(usage_events))
 	cache = _HOURLY_CACHE.get(cache_key)
 	if now is None and cache and cache.get("key") == inputs_key and (now_ts - cache["ts"]) < 15.0:
 		if agent_rows is not None:
 			agent_rows.extend(cache.get("agents", []))
 		return cache["data"]
-
-	end_hour = int(now_ts // bucket_seconds) * bucket_seconds
-	start_hour = end_hour - (hour_count - 1) * bucket_seconds
 
 	def _empty_buckets():
 		"""Return one zeroed bucket per hour of the window, keyed by hour start epoch."""
@@ -941,6 +1122,10 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 			b["cache_read"] += cr
 			b["fresh"] += inp + cc + out
 			b["requests"] += reqs
+
+	for prov, (_mid, stamp, _sid, _cwd, _model, inp, cc, out, cr, _usd) in usage_events:
+		if start_hour <= stamp <= now_ts:
+			_add(prov, stamp, inp, cc, out, cr)
 
 	_load_usage_rows()
 	parsed_paths = set()

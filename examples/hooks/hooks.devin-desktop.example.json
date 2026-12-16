@@ -1,0 +1,25 @@
+{
+  "PreToolUse": [
+    {
+      "matcher": "^exec$",
+      "hooks": [
+        { "type": "command", "command": "python3 -I session-master-kit/master.py hook" }
+      ]
+    },
+    {
+      "matcher": "^(edit|write)$",
+      "hooks": [
+        { "type": "command", "command": "python3 -I session-master-kit/master.py hook" },
+        { "type": "command", "command": "python3 -I session-master-kit/write-gate-hook.py" }
+      ]
+    }
+  ],
+  "PostToolUse": [
+    {
+      "matcher": "^(edit|write)$",
+      "hooks": [
+        { "type": "command", "command": "python3 -I session-master-kit/master.py post-hook" }
+      ]
+    }
+  ]
+}

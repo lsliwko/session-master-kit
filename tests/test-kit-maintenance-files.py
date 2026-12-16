@@ -37,7 +37,7 @@ def cleanup():
 
 atexit.register(cleanup)
 P, HOME, TMP, ST, WORK = (os.path.join(T, n) for n in ("proj", "home", "tmp", "state", "agents"))
-shutil.copytree(SRC, P, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "node_modules"))
+shutil.copytree(SRC, P, ignore=shutil.ignore_patterns(".git", ".state", "__pycache__", ".DS_Store", "node_modules"))
 for d in (HOME, TMP, ST, WORK, os.path.join(P, ".claude")):
 	os.makedirs(d, exist_ok=True)
 json.dump({"tooling": {"agent_cache_dir": WORK}}, open(os.path.join(P, ".claude", "session-master-config.json"), "w"))
@@ -137,7 +137,10 @@ for dp, _dn, fn in os.walk(os.path.join(SRC, "session-master-kit")):
 		if n.endswith(".py"):
 			text = open(os.path.join(dp, n), encoding="utf-8", errors="replace").read()
 			bare += [n + ": " + x for x in re.findall(r".*(?:mkdtemp|TemporaryDirectory)\(.*", text) if "def temp_folder" not in x]
-ok(sorted(x.split(":")[0] for x in bare) == ["__init__.py", "helper_llm.py"], "the kit makes temp folders only with providers.temp_folder (helper_llm.py: also without providers)", bare)
+# platform_compat is loaded by providers and must stay independent. Its restart folder belongs to the project state.
+restart_call = 'platform_compat.py: \twith tempfile.TemporaryDirectory(prefix="dashboard-restart-", dir=state) as tmp:'
+ok(bare.count(restart_call) == 1 and sorted(x.split(":")[0] for x in bare if x != restart_call) == ["__init__.py", "helper_llm.py"],
+   "the kit uses providers.temp_folder except for the standalone helper and the state-local restart handoff", bare)
 
 # ---- temp: what goes and what stays ----
 goes = [folder(OWN + "abcd1234"), folder(OWN.replace("-sweep-", "-helper-") + "ab_d1234")]
@@ -229,6 +232,23 @@ real_remove, F._remove = F._remove, lambda p: (_ for _ in ()).throw(PermissionEr
 acts, warns = F.part_temp(CONF, False, NOW)
 ok(os.path.isdir(one) and any("could not be deleted" in w and "denied" in w for w in warns), "temp: a failed delete is one warning", (acts, warns))
 F._remove = real_remove
+
+# ---- temp: a dashboard restart interrupted before its handoff ----
+restart = child("import os, sys; sys.path.insert(0, sys.argv[1]); import platform_compat as p\n"
+                "p.subprocess.Popen = lambda *a, **kw: os._exit(17)\np.start_replacement([], sys.argv[2], 'fixture')", KIT, ST)
+ok(restart.wait(10) == 17, "an interrupted restart leaves its temporary folder")
+old_restarts = glob.glob(os.path.join(ST, "dashboard-restart-*"))
+ok(len(old_restarts) == 1, "the restart handoff was created under project state", old_restarts)
+active_restart = folder("dashboard-restart-active12", ST)
+os.utime(active_restart, (NOW - 60, NOW - 60))
+unrelated = folder("dashboard-restart-not-a-handoff", ST)
+acts, warns = F.part_temp(CONF, True, NOW)
+ok(len(old_restarts) == 1 and os.path.isdir(old_restarts[0])
+   and any(old_restarts[0] in a for a in acts), "restart cleanup names the abandoned handoff in dry run", (acts, warns))
+acts, warns = F.part_temp(CONF, False, NOW)
+ok(len(old_restarts) == 1 and not any(os.path.lexists(old_restarts[0] + suffix) for suffix in ("", ".del")),
+   "maintenance removes the interrupted restart handoff", (acts, warns))
+ok(os.path.isdir(active_restart) and os.path.isdir(unrelated), "maintenance preserves recent and unrelated state folders")
 
 # ---- temp: many folders, time limit ----
 many = os.path.join(T, "many")

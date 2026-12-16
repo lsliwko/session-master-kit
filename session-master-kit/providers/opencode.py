@@ -5,7 +5,10 @@ Python 3.8+ standard library only. Shared helpers are reached as `self.P.<name>`
 so test patches on providers/__init__.py still apply.
 """
 import json
+import math
+import pathlib
 import re
+import sqlite3
 import time
 
 from provider_base import Provider
@@ -16,6 +19,7 @@ class OpencodeProvider(Provider):
 
 	NAME = "opencode"
 	LABEL = "OpenCode"
+	CHART_LABEL = "OpenCode"
 	HOOKS_FILE = ".opencode/opencode.json"
 	BINS = ("opencode",)
 	BIN_DIRS = ("$PATH", "$PACKAGES", "~/.opencode/bin")
@@ -24,7 +28,9 @@ class OpencodeProvider(Provider):
 	SESSION_ENVS = ENVS
 	SESSION_ID_ENVS = ENVS
 	SUBAGENT_CLI = "opencode run"
-	TIERS = {"top": "claude-sonnet-4", "mid": "gpt-5-mini", "light": "gemini-2.5-flash", "deep": "o3"}
+	EFFORT_LEVELS = ("low", "medium", "high", "max")
+	TIERS = {"top": "opencode/deepseek-v4.1-flash-free", "mid": "opencode/hy4-flash-free", "light": "opencode/muse-ember-1.1-free",
+	         "deep": "opencode/deepseek-v4.1-flash-free"}	# free models only; a saved tier replaces each default
 	SKILL_PATH = ".opencode/skills/session-master-handover/SKILL.md"
 	SKILL_LABEL = "OpenCode"
 	COMPACT_COMMAND = "/compact"
@@ -43,6 +49,11 @@ class OpencodeProvider(Provider):
 	}
 	COMMAND_TOOLS = ("bash",)	# tool names whose arguments hold the shell command
 	FILE_TOOLS = ("edit", "write", "read")	# tool names whose arguments hold a file path
+	QUOTA_UNKNOWN_LABEL = "No published limit"
+
+	def effort_args(self, model, effort):
+		"""Select reasoning effort as the model variant for this run."""
+		return ["--model", model.partition("#")[0] + "#" + effort] if effort else []
 
 	def detect_cmd(self, n, tail, stem):
 		"""True when the executable name N (with the script arguments TAIL) is OpenCode."""
@@ -55,28 +66,119 @@ class OpencodeProvider(Provider):
 		m = (model or "").strip()
 		return bool(m) and ((m.startswith("opencode/") and m.endswith("-free")) or Provider.is_free_model(self, m))
 
-	def selected_model(self):
-		"""Only read recent model metadata, never attribute another project's sessions or tokens."""
-		import sqlite3
-		from contextlib import closing
-		from pathlib import Path
-		db = Path(self.P.PC.user_data_dir()) / "opencode/opencode.db"
+	def _usage_db_path(self):
+		"""Return the OpenCode database under the host's XDG data folder."""
+		return pathlib.Path(self.P.PC.user_data_dir()) / "opencode" / "opencode.db"
+
+	def usage_events(self, since):
+		"""Return per-message usage from the available SQLite schemas."""
+		return (row for stamp, _code, row in self._usage_db_rows(self._usage_db_path(), since, self._read_usage)
+		        if stamp >= since and row is not None)
+
+	def quota_offline(self, quota, now):
+		"""Report a recent HTTP 429 until a later successful message or the end of the lookback."""
+		cut = now - 3600
+		rows = self._usage_db_rows(self._usage_db_path(), cut, self._read_usage)
+		latest = max(((stamp, code == 429) for stamp, code, row in rows
+		              if cut <= stamp <= now and (code == 429 or (code is None and row is not None))), default=None)
+		if latest and latest[1]:
+			return {"remaining_pct": None, "status": "exhausted", "unknown_label": "Rate limited", "window": "limit",
+			        "resets_at": "", "source": "opencode-sqlite-error", "detail": "Recent HTTP 429 recorded by OpenCode"}
+		return None
+
+	def quota_native(self, quota, state_dir, config, now, force_refresh=False):
+		"""Use the recorded rate-limit signal when available."""
+		return self.quota_offline(quota, now), ""
+
+	def _json_extract(self, raw, *keys):
+		"""Fallback for SQLite builds without JSON functions, projecting only the requested keys."""
 		try:
-			if not db.is_file():
-				return ""
-			with closing(sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.1)) as conn:
-				# OpenCode stores timestamps in milliseconds. Ignore stale and archived selections.
-				row = conn.execute("SELECT model FROM session_v2 WHERE time_archived IS NULL AND model IS NOT NULL "
-				                   "AND time_updated >= ? ORDER BY time_updated DESC LIMIT 1", (int((time.time()-30*86400)*1000),)).fetchone()
-			data = json.loads(row[0]) if row else {}
-			if not isinstance(data, dict):
-				return ""
-			pid, model = data.get("providerID"), data.get("id")
-			if all(isinstance(v, str) and re.fullmatch(r"[\w./:@+_-]{1,160}", v) for v in (pid, model)):
-				return pid + "/" + model
-		except (OSError, sqlite3.Error, ValueError, TypeError):
-			pass
+			data = json.loads(raw)
+		except (TypeError, ValueError, RecursionError):
+			data = {}
+		values = []
+		for key in keys:
+			value = data
+			for part in key[2:].split("."):
+				value = value.get(part) if isinstance(value, dict) else None
+			values.append(value if type(value) in (int, float, str) else None)
+		return values[0] if len(values) == 1 else json.dumps(values)
+
+	def _setup_json(self, conn):
+		"""Register the projection fallback when SQLite was built without JSON support."""
+		try:
+			conn.execute("SELECT json_extract('{}', '$.id')").fetchone()
+			return "CASE WHEN json_valid({0}) THEN {0} END"
+		except sqlite3.OperationalError as exc:
+			if "no such function" not in str(exc).lower():
+				raise
+			conn.create_function("json_extract", -1, self._json_extract)
+			return "{0}"
+
+	def _read_usage(self, conn, since):
+		"""Project assistant metadata only. Prefer the current record when a message exists in both layouts."""
+		tables = {row[0] for row in conn.execute(
+			"SELECT name FROM sqlite_master WHERE type='table' AND name IN ('session_v2','session_message','session','message')")}
+		data = self._setup_json(conn).format("m.data")
+		seen = set()
+		for session, message, provider_key, model_key, role, modern in (
+			("session_v2", "session_message", "$.model.providerID", "$.model.id", "m.type", True),
+			("session", "message", "$.providerID", "$.modelID", "json_extract({}, '$.role')".format(data), False),
+		):
+			if not {session, message}.issubset(tables):
+				continue
+			rows = conn.execute(
+				f"SELECT m.id, m.time_created, m.session_id, s.directory, json_extract({data}, ?, ?, "
+				"'$.tokens.input', '$.tokens.cache.write', '$.tokens.output', '$.tokens.cache.read', '$.tokens.reasoning', '$.cost', "
+				"'$.error.status', '$.error.data.statusCode') "
+				f"FROM {message} m JOIN {session} s ON s.id = m.session_id WHERE m.time_created >= ? AND {role} = 'assistant'",
+				(provider_key, model_key, int(since * 1000)))
+			for mid, millis, sid, cwd, payload in rows:
+				if payload is None or (sid, mid) in seen:
+					continue
+				if not isinstance(millis, (int, float)) or not math.isfinite(millis):
+					continue
+				pid, model, inp, write, out, read, reasoning, cost, status, legacy_status = json.loads(payload)
+				code = status if status is not None else legacy_status
+				code = 429 if code in (429, "429") else (0 if code is not None else None)
+				stamp = millis / 1000
+				if all(value is None for value in (inp, write, out, read, reasoning, cost)):
+					if code == 429:
+						seen.add((sid, mid))
+						yield stamp, 429, None
+					continue
+				model = self._model_id(pid, model)
+				inp, write, out, read, reasoning = (max(0, n) if type(n) is int else 0 for n in (inp, write, out, read, reasoning))
+				# The current schema records visible output separately from reasoning. Legacy output may already include it.
+				cost = float(cost) if type(cost) in (int, float) and 0 <= cost and math.isfinite(cost) else None
+				if cost is None and self.is_free_model(model):
+					cost = 0.0
+				seen.add((sid, mid))
+				yield stamp, code, (
+					mid, stamp, sid, cwd, model, inp, write, out + (reasoning if modern else 0), read, cost)
+
+	def _model_id(self, provider, model):
+		"""Return a validated provider/model id, or an empty string."""
+		if all(isinstance(v, str) and re.fullmatch(r"[\w./:@+_-]{1,160}", v) for v in (provider, model)):
+			return provider + "/" + model
 		return ""
+
+	def _read_selected_model(self, conn, since):
+		"""Project the most recent unarchived model selection."""
+		data = self._setup_json(conn).format("model")
+		return conn.execute(f"SELECT time_updated, json_extract({data}, '$.providerID', '$.id') "
+		                    "FROM session_v2 WHERE time_archived IS NULL AND model IS NOT NULL "
+		                    "AND time_updated >= ? ORDER BY time_updated DESC LIMIT 1", (int(since * 1000),))
+
+	def selected_model(self):
+		"""Return recent model metadata without attributing its session or tokens to a project."""
+		since = time.time() - 30 * 86400
+		rows = self._usage_db_rows(self._usage_db_path(), int(since), self._read_selected_model)
+		try:
+			stamp, data = rows[0]
+			return self._model_id(*json.loads(data)) if data and stamp >= since * 1000 else ""
+		except (IndexError, ValueError, TypeError):
+			return ""
 
 
 PROVIDER = OpencodeProvider()

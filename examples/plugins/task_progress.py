@@ -781,14 +781,14 @@ def _parse_task_id(raw):
 	return int(s)
 
 
-def _tasks_md(project_dir):
+def _tasks_md(project_dir, master=None):
 	"""The tasks view the kit writes: $MASTER_TASKS_FILE, else the `tooling.tasks_file` setting of the running master.py, else
 	docs/open-tasks.md under PROJECT_DIR (the same order as the kit's ledger)."""
 	env = os.environ.get("MASTER_TASKS_FILE")
 	if env:
 		return env
 	try:
-		main = sys.modules.get("__main__")
+		main = master or sys.modules.get("__main__")
 		rel = (getattr(main, "TOOLING", None) or {}).get("tasks_file")
 		if isinstance(rel, str) and rel:
 			return os.path.join(getattr(main, "REPO", None) or project_dir, rel)
@@ -797,9 +797,9 @@ def _tasks_md(project_dir):
 	return os.path.join(project_dir, "docs", "open-tasks.md")
 
 
-def _load_ledger_titles(project_dir):
+def _load_ledger_titles(project_dir, master=None):
 	"""Read task titles and open/done status from the tasks view (`_tasks_md`, read-only)."""
-	tasks_md = _tasks_md(project_dir)
+	tasks_md = _tasks_md(project_dir, master)
 	out = {}
 	if not os.path.exists(tasks_md):
 		return out
@@ -825,6 +825,9 @@ def _load_ledger_titles(project_dir):
 				out[cur_id]["ledger_status"] = s[len("- Status:"):].strip()
 			elif cur_id is not None and s.startswith("- Only provider:"):
 				out[cur_id]["only_provider"] = s[len("- Only provider:"):].strip().lower()
+			elif cur_id is not None and s.startswith(("- Task: Files: ", "  Files: ")):
+				files = out[cur_id].setdefault("files", [])
+				files.extend(p.strip() for p in s.split("Files: ", 1)[1].split(",") if p.strip())
 	return out
 
 
@@ -920,7 +923,7 @@ def _loop_quota_snapshot(pq, prov, state, provider, config, threshold, now):
 		return None
 
 
-LOOP_DEFAULTS = {"max_parallel": 6, "stop_gap_seconds": 30, "inbox_gap_seconds": 120, "interval_seconds": 30, "stall_seconds": 1200,
+LOOP_DEFAULTS = {"max_parallel": 0, "stop_gap_seconds": 30, "inbox_gap_seconds": 120, "interval_seconds": 30, "stall_seconds": 1200,
                  "repeat_seconds": 1800}
 WARN_GAP_SECONDS = 1800	# a "task loop warning" / "task loop error" line repeats at most this often
 HEAL_GAP_SECONDS = 60	# the prompt hook restarts a missing or hung loop at most this often
@@ -944,8 +947,8 @@ def _reload_config(M):
 
 def _loop_settings(config):
 	"""The `task_loop.*` settings from the kit config dict: max_parallel, stop_gap_seconds, inbox_gap_seconds (first repeat of an
-	inbox post), repeat_seconds (repeat of an unchanged inbox post), interval_seconds and stall_seconds. A missing, non-numeric
-	or non-positive value falls back to its default (`LOOP_DEFAULTS`)."""
+	inbox post), repeat_seconds (repeat of an unchanged inbox post), interval_seconds and stall_seconds. Zero max_parallel means
+	unlimited. Missing and invalid settings fall back to `LOOP_DEFAULTS`."""
 	raw = (config or {}).get("task_loop") if isinstance(config, dict) else None
 	raw = raw if isinstance(raw, dict) else {}
 	out = {}
@@ -1115,20 +1118,37 @@ def _loop_stopped(path):
 	return isinstance(saved, dict) and saved.get("stopped") is True
 
 
-def _loop_lines(tasks, running=0, max_parallel=6, stall_seconds=1200, finished=(), limit_note=""):
-	"""The push texts for the master: pending work first (every runnable task up to the free agent slots, highest importance first,
-	to start in parallel; no free slot -> "all N slots busy; next: ...", with LIMIT_NOTE), then stalled tasks, then finished-agent nudges."""
+WAITING_PREFIX = "task loop: waiting "
+
+
+def _loop_lines(tasks, running=0, max_parallel=0, stall_seconds=1200, finished=(), limit_note=""):
+	"""Name startable tasks in priority order, then waiting tasks and reasons, stalls and finished-agent nudges."""
 	lines = []
 	pending = tasks["pending"]
-	if pending:
-		free = max(0, max_parallel - running)
-		if free:
-			lines.append("task loop: %d pending, %d agents running, %d free slots: start %s now IN PARALLEL "
-			             "(own copy per agent or split by file set; sequence only real conflicts)" % (
-				len(pending), running, free, ", ".join("T%d" % t for t in pending[:free])))
+	free = max(0, max_parallel - running) if max_parallel or limit_note else None
+	start = []
+	waiting = {}
+	claimed = {path: f"held by {owner}" for path, owner in (tasks.get("claims") or {}).items()}
+	files = tasks.get("files") or {}
+	for tid in pending:
+		paths = files.get(tid, ())
+		conflicts = [f"{p} {claimed[p]}" for p in paths if p in claimed]
+		if conflicts:
+			reason = "file conflict on " + ", ".join(conflicts)
+		elif free is not None and len(start) >= free:
+			reason = limit_note or f"task_loop.max_parallel {max_parallel}"
 		else:
-			lines.append("task loop: %d pending, all %d slots busy%s; next: %s" % (
-				len(pending), max_parallel, limit_note, ", ".join("T%d" % t for t in pending[:3])))
+			start.append(f"T{tid}")
+			claimed.update({p: f"also needed by T{tid}" for p in paths})
+			continue
+		waiting.setdefault(reason, []).append(f"T{tid}")
+	if start:
+		slots = "no limit" if free is None else f"{free} free slots"
+		lines.append(f"task loop: {len(pending)} pending, {running} agents running, {slots}: start {', '.join(start)} now IN PARALLEL "
+		             "(own copy per agent or claim an isolated file set; sequence only real conflicts and name them)")
+	for tid, reason in (tasks.get("waiting") or {}).items():
+		waiting.setdefault(reason, []).append(f"T{tid}")
+	lines.extend(WAITING_PREFIX + ", ".join(ids) + " — " + reason for reason, ids in waiting.items())
 	span = "%d min" % (stall_seconds // 60) if stall_seconds % 60 == 0 else "%d s" % stall_seconds
 	for tid in tasks["stalled"]:
 		lines.append("task loop: task T%d stalled >%s: check with sub-agent (master.py t-progress, status file)" % (tid, span))
@@ -1166,9 +1186,8 @@ ERROR_PREFIX = "task loop error: "
 
 
 def _loop_blocking(line):
-	"""True when a push line should block the Stop hook: everything except the "all N slots busy" notice (nothing to start) and
-	the loop's own warning and error lines."""
-	return "slots busy" not in line and not line.startswith((WARNING_PREFIX, ERROR_PREFIX))
+	"""True when a line offers work that can block the Stop hook."""
+	return not line.startswith((WAITING_PREFIX, WARNING_PREFIX, ERROR_PREFIX))
 
 
 def _short_error(ex):
@@ -1187,7 +1206,34 @@ def _read_progress_rows(path):
 		return _all_rows(conn)
 
 
-def _loop_snapshot(api, master, owner, now=None):
+def _loop_file_claims(tasks, titles, master, running):
+	"""Attach shared file sets, registered agents' file claims, live locks and explicit ledger waits."""
+	tasks["waiting"] = {tid: status[len("BLOCKED: "):] for tid, meta in titles.items() if meta.get("open")
+	                    and (status := meta.get("ledger_status", "")).startswith("BLOCKED: waits for ")}
+	files = {tid: titles[tid]["files"] for tid in tasks["pending"] if titles[tid].get("files")}
+	if files:
+		normalize = getattr(master, "_norm_lock_path", os.path.normpath)
+		tasks["files"] = {tid: list(dict.fromkeys(normalize(p) for p in paths)) for tid, paths in files.items()}
+		needed = {p for paths in tasks["files"].values() for p in paths}
+		claims = {normalize(p): agent.get("agent") or f"T{tid}" for agent in running for tid in _tasks_of(agent)
+		          for p in titles.get(tid, {}).get("files", ())}
+		claims.update({p: lock.get("owner") or f"PID {lock.get('pid')}" for p, lock in master.read_file_locks(prune=False).items()
+		               if p in needed and master.owner_state({"pid": lock.get("pid")}) != "dead"})
+		tasks["claims"] = claims
+
+
+def _loop_start_limit(master, project_dir):
+	"""Return a reason to defer starts using the existing machine-load and optional disk-guard thresholds."""
+	load_reason = master.load_limit_reason(master.load_1min()) if hasattr(master, "load_limit_reason") else ""
+	if load_reason:
+		return load_reason
+	guard = sys.modules.get("session_master_plugin_disk_space_guard")
+	if hasattr(guard, "agent_start_block"):
+		return guard.agent_start_block(project_dir, (master.CONFIG.get("plugins") or {}).get("disk_space_guard"))
+	return ""
+
+
+def _loop_snapshot(api, master, owner, now=None, watchdog=True):
 	"""-> (skip reason or None, lines). Observes only: pause file, provider settings, local task state and local quota snapshots.
 	Fails open: an unreadable source (pause file, provider settings, progress database, ledger, registry, quota check) gives a
 	safe default plus a non-blocking "task loop warning: ..." line, so a broken file is visible and never silences the loop."""
@@ -1215,7 +1261,7 @@ def _loop_snapshot(api, master, owner, now=None):
 	cfg = _loop_settings(master.CONFIG)
 	project_dir = getattr(api, "project_dir", None) or os.getcwd()
 	try:
-		titles = _load_ledger_titles(project_dir)
+		titles = _load_ledger_titles(project_dir, master)
 	except Exception as ex:
 		titles = {}
 		warnings.append(WARNING_PREFIX + "task ledger unreadable (%s)" % _short_error(ex))
@@ -1224,12 +1270,11 @@ def _loop_snapshot(api, master, owner, now=None):
 	except Exception as ex:
 		quota_ok = False
 		warnings.append(WARNING_PREFIX + "quota check failed (%s); no task pushes until it works" % _short_error(ex))
-	if not quota_ok:
-		return "quota low or unconfirmed", warnings
 	agents = _mark_orphans(_agent_entries(os.path.join(api.state_dir, "procs.json")), project_dir,
 	                       getattr(master, "proc_alive", None))
+	unusable = _unusable_providers(titles, master, api.state_dir, owner["provider"])
 	tasks = _loop_tasks(titles, rows, now, cfg["stall_seconds"], agents, project_dir, owner["provider"],
-	                    _unusable_providers(titles, master, api.state_dir, owner["provider"]))
+	                    unusable)
 	running, finished = _agent_registry(None, project_dir, agents)
 	busy = {t for e in agents if e in running or _agent_handoff(e, project_dir) for t in _tasks_of(e)}
 	try:
@@ -1239,15 +1284,52 @@ def _loop_snapshot(api, master, owner, now=None):
 		closing_ids, close_lines = [], []
 		warnings.append(WARNING_PREFIX + "all-agents-done check failed (%s)" % _short_error(ex))
 	tasks = dict(tasks, pending=[t for t in tasks["pending"] if t not in busy and t not in closing_ids])
+	try:
+		_loop_file_claims(tasks, titles, master, running)
+	except Exception as ex:
+		waiting = [tid for tid in tasks["pending"] if titles[tid].get("files")]
+		tasks["pending"] = [tid for tid in tasks["pending"] if tid not in waiting]
+		tasks.setdefault("waiting", {}).update({tid: "file claims unreadable (%s)" % _short_error(ex) for tid in waiting})
+	if unusable:
+		progress = _rows_by_id(rows)
+		for tid, meta in titles.items():
+			provider = meta.get("only_provider")
+			status = meta.get("ledger_status", "").lower()
+			if (provider in unusable and meta.get("open") and tid not in busy and tid not in closing_ids
+			        and progress.get(tid, {}).get("state", "idle") == "idle"
+			        and (not status or status.startswith(NOT_STARTED_STATUS))):
+				tasks["waiting"][tid] = f"{provider} — {unusable[provider]}"
+	if not quota_ok:
+		reason = "quota low or unconfirmed"
+		return reason, _loop_lines(dict(tasks, stalled=[], unclosed=[]), max_parallel=0, limit_note=reason) + warnings
 	try:	# agents and quiet runs of other projects on this machine
 		slots, limit_note = master._submod("machine_runs").agent_slots(cfg["max_parallel"])
 	except Exception:
 		slots, limit_note = cfg["max_parallel"], ""
-	lines = _loop_lines(tasks, len(running), slots, cfg["stall_seconds"],
-	                    _handoff_lines(agents, titles, project_dir) + close_lines + _finished_lines(finished, running, titles, rows)
-	                    + _orphan_lines(agents, running, titles), limit_note)
+	if tasks["pending"]:
+		try:
+			resource = _loop_start_limit(master, project_dir)
+			if resource:
+				slots, limit_note = 0, resource
+		except Exception as ex:
+			warnings.append(WARNING_PREFIX + "machine resource check failed (%s)" % _short_error(ex))
+	end_lines = (_handoff_lines(agents, titles, project_dir) + close_lines + _finished_lines(finished, running, titles, rows)
+	             + _orphan_lines(agents, running, titles))
+	lines = _loop_lines(tasks, len(running), slots, cfg["stall_seconds"], end_lines, limit_note)
+	if lines and lines[0].startswith("task loop: %d pending," % len(tasks["pending"])) and hasattr(master, "_submod"):
+		try:
+			pq = master._submod("provider_quota")
+			order, quotas = pq.cached_order(api.state_dir, master.CONFIG, settings, owner["provider"], now=now)
+			hint = ", ".join("%s (%s)" % (p, pq.quota_label(p, quotas)) for p in order)
+			if hint:
+				lines[0] += ". Provider order for unbound tasks within capability limits: " + hint
+			else:
+				lines = _loop_lines(tasks, len(running), 0, cfg["stall_seconds"], end_lines, "no eligible provider with quota remaining")
+		except Exception as ex:
+			warnings.append(WARNING_PREFIX + "provider ranking failed (%s)" % _short_error(ex))
 	try:
-		lines = list(lines) + [str(l) for l in master.watchdog_lines() or []]	# T80: stalled sub-agents (once per state)
+		if watchdog:
+			lines += [str(l) for l in master.watchdog_lines() or []]	# T80: stalled sub-agents (once per state)
 	except Exception:
 		pass
 	return None, lines + warnings
@@ -1567,7 +1649,7 @@ def register(api):
 		seen = _notify_seen()
 		error = None
 		for line in lines:
-			if "slots busy" in line or not _finished_due(line):
+			if line.startswith(WAITING_PREFIX) or not _finished_due(line):
 				continue
 			last = _num(seen.get(line))
 			gap = cfg["repeat_seconds"] if last is not None and last >= since[line] else cfg["inbox_gap_seconds"]
@@ -1773,7 +1855,7 @@ def register(api):
 		return 0
 
 	def _loop_status(M, owner, pause):
-		"""Print one status line: loop process and heartbeat, stop or pause state, last error and why pushes are skipped."""
+		"""Print loop health, the configured cap and reasons tasks must wait."""
 		rec = _loop_record()
 		state = _loop_state(rec) if rec else "dead"
 		if state in ("alive", "hung", "unknown"):
@@ -1794,16 +1876,22 @@ def register(api):
 			text += "; session paused"
 		if rec and rec.get("error"):
 			text += "; last error: %s" % rec["error"]
+		limit = _loop_settings(M.CONFIG)["max_parallel"]
+		text += "; parallel agents: " + (str(limit) if limit else "no limit")
 		if owner:
 			try:
-				skip = _loop_snapshot(api, M, owner)[0]
+				skip, lines = _loop_snapshot(api, M, owner, watchdog=False)
 			except Exception as ex:
-				skip = "check failed (%s)" % _short_error(ex)
+				skip, lines = "check failed (%s)" % _short_error(ex), []
 			if skip and skip != "paused":
 				text += "; pushes skipped: %s" % skip
 		else:
+			lines = []
 			text += "; no verified master here"
 		print("task loop: " + text)
+		for line in lines:
+			if line.startswith(WAITING_PREFIX):
+				print(line)
 		return 0
 
 	def on_prompt_loop(prompt, data):
@@ -1830,7 +1918,7 @@ def register(api):
 		return lines + [l for l in (heal, inbox) if l] or None
 
 	def on_stop_loop(data):
-		"""Stop hook text: lines that give work to start (pending tasks with a free slot, stalled tasks, finished agents) and the
+		"""Stop hook text: lines that give work to start (startable tasks, stalled tasks, finished agents) and the
 		unread-inbox line, each repeated at most every task_loop.stop_gap_seconds. A stop right after a blocked stop
 		(stop_hook_active) gets only lines that block for the first time in this stop chain (task-loop-stop-chain.json), so new
 		inbox posts still block and repeats end the chain. Empty -> the stop is not blocked."""

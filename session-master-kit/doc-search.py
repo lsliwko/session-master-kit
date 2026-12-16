@@ -2,8 +2,8 @@
 """doc-search: section retrieval over markdown docs (SQLite FTS5, BM25, stdlib only, no server).
 
 Replaces whole-doc Reads: returns only the top matching sections.
-Part of the session-master kit 9.1.0. Generic: the root is the project folder ($SESSION_MASTER_PROJECT_DIR / $CLAUDE_PROJECT_DIR / $GEMINI_PROJECT_DIR / $CODEX_PROJECT_DIR, else the nearest folder with .git or
-.claude above the current directory); works in any repo.
+Root: --root, else $SESSION_MASTER_PROJECT_DIR or a provider alias, else the nearest directory with .git or a project-local provider folder, else the current directory.
+Indexing the home directory or one of its ancestors requires --force-root.
 
   doc-search.py index [--root DIR] [--glob PAT ...]      incremental by mtime (default root: the project; --default-globs: back to the configured globs)
   doc-search.py q "question" [-k 3] [--cap 1500] [--helper|--no-helper]   top sections (heading path, file:lines, text)
@@ -67,16 +67,8 @@ def _registry():
 
 
 def find_project():
-    """Return the project root: the configured project directory, else the nearest parent holding `.git` or `.claude`, else the cwd."""
-    p = _registry().env_project_dir()
-    if p:
-        return p
-    d = os.getcwd()
-    while d != os.path.dirname(d):
-        if os.path.exists(os.path.join(d, ".git")) or any(os.path.isdir(os.path.join(d, x)) for x in _registry().project_dirs()):	# .git is a FILE in a worktree
-            return d
-        d = os.path.dirname(d)
-    return os.getcwd()
+    """Return the project root using the shared provider registry."""
+    return _registry().find_project()
 
 
 def main_repo(root):
@@ -121,9 +113,9 @@ def db_path():
     return os.path.join(d, "docs.sqlite")
 
 
-def connect():
+def connect(timeout=30):
     """Open the index database (WAL mode) and create its tables on first use."""
-    c = sqlite3.connect(db_path(), timeout=30)
+    c = sqlite3.connect(db_path(), timeout=timeout)
     # 9.4.0: one index shared by the master and all agents: WAL lets searches read while another agent re-indexes
     c.execute("pragma journal_mode=wal")
     c.execute("create table if not exists files(path text primary key, mtime real, size int)")
@@ -193,14 +185,18 @@ def find_files(root, globs):
     return sorted(seen)
 
 
-def cmd_index(a, quiet=False):
-    """`index`: (re)index the changed documents of the project into the shared index and print the counts (nothing when QUIET)."""
+def cmd_index(a, quiet=False, paths=None, allow_path=None, timeout=30):
+    """Index changed documents, optionally restricted to PATHS. Only a full scan advances last_index."""
     root = os.path.abspath(a.root)
-    c = connect()
+    force_root = getattr(a, "force_root", False)
+    if not force_root and _registry().is_home_or_parent(root):
+        print(f"refused: {root} is the home directory or one of its ancestors. Pass --force-root to index it.", file=sys.stderr)
+        sys.exit(2)
+    c = connect(timeout=timeout)
     # 9.4.0: the shared index belongs to one root; indexing another folder into it would drop every doc of the project
     c.execute("create table if not exists meta(k text primary key, v text)")
     had = c.execute("select v from meta where k='root'").fetchone()
-    if had and os.path.normcase(os.path.realpath(had[0])) != os.path.normcase(os.path.realpath(root)) and not getattr(a, "force_root", False):
+    if had and os.path.normcase(os.path.realpath(had[0])) != os.path.normcase(os.path.realpath(root)) and not force_root:
         print(f"refused: the shared index {db_path()} belongs to {had[0]}, not {root}. Index that project, set SESSION_MASTER_RAG_DIR "
               f"for a separate index, or pass --force-root to replace it.", file=sys.stderr)
         sys.exit(2)
@@ -208,12 +204,18 @@ def cmd_index(a, quiet=False):
     custom = bool(a.glob) or bool(stored and not getattr(a, "default_globs", False))  # a plain run keeps the globs of the last explicit run
     globs = a.glob or (json.loads(stored[0]) if custom else None) or DEFAULT_GLOBS
     files = find_files(root, globs)
+    if paths is not None:
+        files = [f for f in files if f in paths]
     t0 = time.time()
     c.execute("begin immediate")  # the old rows are read inside the write transaction: parallel runs do not index the same files twice
     known = {r[0]: r[1] for r in c.execute("select path, mtime from files")}
     n_new = n_chunks = 0
     reused = 0
+    current = set()
     for rel in files:
+        if allow_path and not allow_path(rel):
+            continue
+        current.add(rel)
         p = os.path.join(root, rel)
         mt = os.path.getmtime(p)
         if known.get(rel) == mt:
@@ -226,14 +228,18 @@ def cmd_index(a, quiet=False):
             n_chunks += 1
         c.execute("insert or replace into files values(?,?,?)", (rel, mt, os.path.getsize(p)))
         n_new += 1
-    removed = set(known) - set(files)
+    removed = set(known) - current
+    if paths is not None:
+        removed.intersection_update(paths)
     if custom:	# a narrower --glob must not drop the other indexed files: remove only files that are gone from disk
-        removed = {rel for rel in removed if rel != rel.replace(os.sep, "/") or not os.path.exists(os.path.join(root, rel))}	# or a row with the old Windows separators
+        removed = {rel for rel in removed if (allow_path and not allow_path(rel)) or rel != rel.replace(os.sep, "/")
+                   or not os.path.exists(os.path.join(root, rel))}
     for rel in removed:
         drop(c, rel)
         c.execute("delete from files where path=?", (rel,))
     c.execute("insert or replace into meta values('root', ?)", (root,))
-    c.execute("insert or replace into meta values('last_index', ?)", (str(time.time()),))
+    if paths is None:
+        c.execute("insert or replace into meta values('last_index', ?)", (str(time.time()),))
     if custom:  # an explicit --glob set is remembered for the automatic refresh; without one the configured defaults apply
         c.execute("insert or replace into meta values('globs', ?)", (json.dumps(globs),))
     else:
@@ -300,31 +306,27 @@ def cap(t, n, q=""):
 
 
 def ready(a):
-    """Open the db for a query; first run a quiet incremental index when the last one is older than FRESH_SECONDS.
+    """Open the index for a search, allowing a read-only copy in restricted environments."""
+    usage = _KL.load("smk_index_use", os.path.join(os.path.dirname(__file__), "index_use.py"), shared=True)
+    return usage.query_connection(db_path(), connect, refresh_index, a)
+
+
+def refresh_index(a, c):
+    """Run a quiet incremental index when the last one is older than FRESH_SECONDS.
 
     The refresh reuses the root and globs of the last explicit `index`, so a custom --glob set is kept. It is skipped with
     `--no-index` and while the db was never built; a refresh that fails (locked db, missing root) is reported on stderr and
     the query runs on the existing index.
     """
-    c = connect()
-    if getattr(a, "no_index", False):
-        return c
     c.execute("create table if not exists meta(k text primary key, v text)")
     meta = dict(c.execute("select k, v from meta").fetchall())
     built = c.execute("select count(*) from files").fetchone()[0] > 0
-    try:
-        if built and time.time() - float(meta.get("last_index") or 0) > FRESH_SECONDS:
-            root = meta.get("root") or PROJECT
-            if os.path.isdir(root):
-                c.close()
-                args = argparse.Namespace(root=root, glob=json.loads(meta["globs"]) if meta.get("globs") else None)
-                cmd_index(args, quiet=True)
-                a.index_metrics = args.index_metrics
-                c = connect()
-    except (sqlite3.Error, OSError, ValueError) as e:
-        print(f"(auto index skipped: {e})", file=sys.stderr)
-        c = connect()
-    return c
+    if built and time.time() - float(meta.get("last_index") or 0) > FRESH_SECONDS:
+        root = meta.get("root") or PROJECT
+        if os.path.isdir(root) and not _registry().is_home_or_parent(root):
+            args = argparse.Namespace(root=root, glob=json.loads(meta["globs"]) if meta.get("globs") else None)
+            cmd_index(args, quiet=True)
+            a.index_metrics = args.index_metrics
 
 
 def _helper_module():
@@ -374,9 +376,9 @@ def helper_pool(k, use):
     return max(k, n if isinstance(n, int) and 2 <= n <= 100 else 12)
 
 
-def cmd_q(a):
+def cmd_q(a, c=None):
     """Print the sections best matching a.question (BM25, optionally reranked by the helper LLM); return the count."""
-    c = ready(a)
+    c = c or ready(a)
     rows = helper_rerank(search(c, a.question, helper_pool(a.k, a.helper)), a.question, a.k, a.helper)
     if not rows:
         print("no match (run `index`?)")
@@ -387,9 +389,9 @@ def cmd_q(a):
     return len(rows)
 
 
-def cmd_section(a):
+def cmd_section(a, c=None):
     """`section FILE HEADING`: print one section of a document (capped); returns the number of chunks printed."""
-    c = ready(a)
+    c = c or ready(a)
     name = a.file.replace(os.sep, "/")	# the index holds "/" paths on every OS
     sql = "select path,l1,l2,heading,text from chunks where (path=? or path like ?) and lower(heading) %s lower(?) order by l1"
     rows = c.execute(sql % "=", (name, "%/" + name, a.heading)).fetchall()  # exact section path first, then substring
@@ -405,9 +407,9 @@ def cmd_section(a):
     return len(out)
 
 
-def cmd_toc(a):
+def cmd_toc(a, c=None):
     """`toc FILE`: print the headings of a document with their line ranges and sizes; returns the heading count."""
-    c = ready(a)
+    c = c or ready(a)
     name = a.file.replace(os.sep, "/")
     rows = c.execute("select heading, min(l1), max(l2), sum(length(text)) from chunks where (path=? or path like ?) group by heading order by min(l1)",
                      (name, "%/" + name)).fetchall()
@@ -416,9 +418,9 @@ def cmd_toc(a):
     return len(rows)
 
 
-def cmd_stats(a):
+def cmd_stats(a, c=None):
     """`stats`: print the index path, size, file count and chunk count."""
-    c = connect()
+    c = c or ready(a)
     print(db_path(), os.path.getsize(db_path()) // 1024, "KB",
           c.execute("select count(*) from files").fetchone()[0], "files",
           c.execute("select count(*) from chunks").fetchone()[0], "chunks")
@@ -459,12 +461,8 @@ def _record_sqlite_metric(op, ms, ok=True, result_count=None, index_metrics=None
         pass
 
 
-def main():
-    """Parse the command line, run the subcommand and record its timing in sqlite-metrics.jsonl."""
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
+def parse_args(argv=None):
+    """Resolve the command, arguments and defaults shared by CLI and dashboard searches."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
     p = sp.add_parser("index"); p.add_argument("--root", default=PROJECT); p.add_argument("--glob", action="append"); p.add_argument("--default-globs", action="store_true"); p.add_argument("--force-root", action="store_true"); p.set_defaults(f=cmd_index)
@@ -476,13 +474,27 @@ def main():
     p = sp.add_parser("stats"); p.set_defaults(f=cmd_stats)
     for name in ("q", "section", "toc"):
         sp.choices[name].add_argument("--no-index", action="store_true", help="skip the automatic quick index before the query")
-    a = ap.parse_args()
+    return ap.parse_args(argv)
+
+
+def main():
+    """Parse the command line, run the subcommand and record its timing in sqlite-metrics.jsonl."""
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    a = parse_args()
     t0 = time.perf_counter()
     ok = False
     result_count = None
     try:
         # Search commands return only a count so telemetry measures yield without storing query or result text.
-        result_count = a.f(a)
+        if a.cmd == "index":
+            result_count = a.f(a)
+        else:
+            from contextlib import closing
+            with closing(ready(a)) as c:
+                result_count = a.f(a, c)
         ok = True
     finally:
         _record_sqlite_metric(a.cmd, (time.perf_counter() - t0) * 1000.0, ok=ok,

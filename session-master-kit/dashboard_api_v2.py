@@ -1,17 +1,19 @@
 """Dashboard REST API v2 and the /v2/dashboard page.
 
-Resource-oriented JSON over the data and actions of dashboard.py: one envelope for every answer, ETag/If-None-Match on every
-read, per-panel reads (and one aggregate read that returns only the panels that changed), HTTP verbs for actions. The page
+Resource-oriented JSON over the data and actions of dashboard.py: JSON envelopes with ETag/If-None-Match on the data reads,
+per-panel reads (and one aggregate read that returns only the panels that changed), HTTP verbs for actions. The page
 at /v2/dashboard (assets/v2/) is a thin client of this API. Reference: DASHBOARD-API.md in the kit repository.
 
 dashboard.py binds this module once (`bind(dashboard_module)`) and routes every path for which `owns(path)` is true here.
 """
+import contextlib
 import hashlib
 import html
 import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -23,6 +25,9 @@ PAGE_PATH = "/v2/dashboard"
 REDIRECT_PATHS = ("/", "/index.html", "/v2", "/v2/", PAGE_PATH + "/")	# answered with a redirect to PAGE_PATH
 ASSET_PREFIX = "/v2/assets/"
 ASSET_TYPES = {"app.js": "application/javascript; charset=utf-8", "app.css": "text/css; charset=utf-8"}
+_PAGE_FILES = {name: os.path.join(ASSET_DIR, name) for name in ("index.html", *ASSET_TYPES)}
+_PAGE_CACHE_LOCK = threading.Lock()
+_PAGE_CACHE = (None, "", {})
 MAX_BODY = 16384
 SNAPSHOT_MAX_AGE_S = 2.0	# requests of one refresh round (aggregate read + chart reads) share one snapshot computation
 
@@ -178,33 +183,41 @@ def _quota_view(q):
 	fmt_k, status, rem = D._view._fmt_k, q.get("status") or "unknown", q.get("remaining_pct")
 	u24, u7 = int(q.get("used_24h_tokens") or 0), int(q.get("used_7d_tokens") or 0)
 	usd24, usd7 = float(q.get("used_24h_usd") or 0.0), float(q.get("used_7d_usd") or 0.0)
+	windows = q.get("windows") or []
+	units = [w["detail"] for w in windows if w.get("detail")]
+	metadata = ["%s: %s" % (label, q[key]) for key, label in (("plan", "Plan"), ("resets_at", "Resets")) if q.get(key)]
+	show_details = bool(units or q.get("store_usage"))
 	if rem is None:
 		details = ["24h: %s ($%s)" % (fmt_k(u24), format(usd24, ",.2f")), "7d: %s ($%s)" % (fmt_k(u7), format(usd7, ",.2f"))]
-		if q.get("source") in (None, "", "none", "local-stats"):
-			details.append("No local quota source (plan limit unknown; usage from session ledgers)")
+		if not q.get("unknown_label") and q.get("source") in (None, "", "none", "local-stats"):
+			details.append("No local quota source (plan limit unknown)")
 		if q.get("recovered_note"):
 			details.append(str(q["recovered_note"]))
-		return {"known": False, "used_pct": None, "left_pct": None, "color": "secondary",
-		        "label": "7d: " + fmt_k(u7) if u7 > 0 else "no limit set", "details": details}
+		limited = status == "exhausted"
+		if limited and q.get("detail"):
+			details.append(q["detail"])
+		return {"known": False, "used_pct": None, "left_pct": None, "color": "danger" if limited else "secondary",
+		        "label": q.get("unknown_label") or ("7d: " + fmt_k(u7) if u7 > 0 else "no limit set"),
+		        "details": details + metadata + units, "show_details": show_details}
 	used = round(max(0.0, min(100.0, 100.0 - float(rem))), 1)
 	label = "%.0f%% used · %.0f%% left" % (used, float(rem))
 	if status in ("exhausted", "low"):
 		label = status.upper() + " · " + label
 	details = []
-	windows = q.get("windows") or []
-	if len(windows) > 1:
+	if units:
+		details.extend(units)
+	elif len(windows) > 1:
 		details.append(" / ".join("%s: %.0f%% used" % (w.get("window") or "", float(w.get("used_pct") or 0)) for w in windows))
 	elif q.get("window"):
 		details.append("Window: " + str(q["window"]))
-	for key, name in (("plan", "Plan"), ("resets_at", "Resets")):
-		if q.get(key):
-			details.append("%s: %s" % (name, q[key]))
+	details.extend(metadata)
 	if u7 > 0:
 		details.append("7d: %s ($%s)" % (fmt_k(u7), format(usd7, ",.2f")))
 	if q.get("source"):
 		details.append(str(q["source"]))
 	color = "danger" if status == "exhausted" else ("warning" if status == "low" else "success")
-	return {"known": True, "used_pct": used, "left_pct": round(float(rem), 1), "color": color, "label": label, "details": details}
+	return {"known": True, "used_pct": used, "left_pct": round(float(rem), 1), "color": color, "label": label,
+	        "details": details, "show_details": show_details}
 
 
 def _panel_providers(snap, _args):
@@ -361,6 +374,8 @@ def _task_times(t, done_at):
 def _task_actions(t):
 	"""Actions the open task T allows now; a task whose only allowed provider cannot be used has no start."""
 	acts = TASK_STATE_ACTIONS.get("waiting" if t.get("waits_for") else t.get("state"), TASK_DEFAULT_ACTIONS)
+	if t.get("state") != "prerelease":
+		acts += ("block-on-question",)
 	return [a for a in acts if not (a == "start" and t.get("only_provider_blocked"))]
 
 
@@ -375,7 +390,10 @@ def _panel_tasks(snap, _args):
 	open_ = [dict(_task_list_item(t, done_at), actions=_task_actions(t)) for t in snap.get("tasks_detail") or []]
 	done = [_task_list_item(t, done_at) for t in snap.get("recent_done_tasks") or []]
 	projects = sorted({t.get("project") for t in open_ + done if t.get("project")})
-	return {"open": open_, "recent_done": done, "projects": projects}
+	panel = {"open": open_, "recent_done": done, "projects": projects}
+	if snap.get("task_loop") is not None:
+		panel["task_loop"] = snap["task_loop"]
+	return panel
 
 
 def _panel_questions(snap, _args):
@@ -472,6 +490,7 @@ PANELS = (
 	("tasks", "Tasks", _panel_tasks),
 	("questions", "Open questions", _panel_questions),
 	("notes", "Self-improvement notes", _panel_notes),
+	("models", "Agent results by model", lambda snap, args: {"rows": snap.get("model_feedback") or []}),
 	("processes", "Processes", _panel_processes),
 	("locks", "File locks", _panel_locks),
 	("savings", "Guard savings", _panel_savings),
@@ -479,6 +498,92 @@ PANELS = (
 )
 _PANEL_BY_ID = {pid: fn for pid, _title, fn in PANELS}
 LIVE_PANELS = ("context", "tasks", "questions", "processes", "locks")	# built from the live part alone: a request for only these waits for no statistics
+_VIEW_PANELS = (set(_PANEL_BY_ID) - {"usage", "savings"}) | {"usage-recent", "usage-history"}
+_VIEW_OPTIONS = {
+	"height": ("small", "medium", "large", "extra_large"), "wide": bool, "limit": int,
+	"sortBy": ("weekly", "daily", "group", "agent", "provider", "est_usd", "fresh", "total_in", "sessions",
+	           "bytes", "avg_ms", "queries", "rows", "name"),
+}
+_USAGE_VIEW_OPTIONS = {"range": tuple(row[0] for row in USAGE_RANGES), "provider": "providers", "mode": ("fresh", "all")}
+_PANEL_VIEW_OPTIONS = {
+	"context": {"subagentsLimit": int, "inboxLimit": int, "showSubagents": bool},
+	"efficiency": {"showDetails": bool, "showColdCache": bool, "showSavings": bool},
+	"providers": {"showAll": bool, "settingsOpen": bool, "showUsage": bool},
+	"usage-recent": _USAGE_VIEW_OPTIONS, "usage-history": _USAGE_VIEW_OPTIONS,
+	"activities": {"range": ("24h", "7d", "30d", "all"), "model": "digest"},
+	"tasks": {"group": ("active", "waiting", "paused", "prerelease", "all"), "project": "digest",
+	          "onlyProvider": "providers", "showRecent": bool, "recentOpen": bool, "recentLimit": int, "hidePaused": bool},
+	"processes": {"runningOnly": bool, "doneOpen": bool},
+}
+
+
+def _valid_view_option(rule, value):
+	"""Match a view control's type or fixed choices. Text labels are represented by SHA-256 digests."""
+	if rule is bool:
+		return type(value) is bool
+	if rule is int:
+		return type(value) is int and 0 <= value <= 86400
+	if rule == "providers":
+		return isinstance(value, str) and (value in ("", "all", "*") or value in registered_providers())
+	if rule == "digest":
+		if isinstance(value, dict) and value.keys() == {"sha256"}:
+			digest = value["sha256"]
+			return isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+		return value in ("", "all")
+	return isinstance(rule, tuple) and value in rule
+
+
+def _valid_view(settings):
+	"""Validate every stored field, including panel ids and nested option values."""
+	if not isinstance(settings, dict) or settings.keys() - {"theme", "layout"}:
+		return False
+	if "theme" in settings and settings["theme"] not in ("light", "dark"):
+		return False
+	layout = settings.get("layout", {})
+	if not isinstance(layout, dict) or layout.keys() - {"order", "hidden", "opts", "refresh"}:
+		return False
+	for key in ("order", "hidden"):
+		ids = layout.get(key, [])
+		if not isinstance(ids, list) or len(ids) > len(_VIEW_PANELS) or any(not isinstance(pid, str) or pid not in _VIEW_PANELS for pid in ids):
+			return False
+	if "refresh" in layout and not _valid_view_option(int, layout["refresh"]):
+		return False
+	opts = layout.get("opts", {})
+	if not isinstance(opts, dict) or opts.keys() - _VIEW_PANELS:
+		return False
+	for pid, values in opts.items():
+		rules = {**_VIEW_OPTIONS, **_PANEL_VIEW_OPTIONS.get(pid, {})}
+		if not isinstance(values, dict) or any(not _valid_view_option(rules.get(key), value) for key, value in values.items()):
+			return False
+	return True
+
+
+def _view_path():
+	"""The view preferences file in the project state folder."""
+	return os.path.join(D.M.STATE, "dashboard-view-settings.json")
+
+
+def get_view_settings(_ctx, _query):
+	"""Read the bounded preferences file for the API and the initial page."""
+	try:
+		with open(_view_path(), "rb") as f:
+			raw = f.read(MAX_BODY + 1)
+		if len(raw) <= MAX_BODY:
+			settings = json.loads(raw)
+			if _valid_view(settings):
+				return settings
+	except (OSError, ValueError, RecursionError):
+		pass
+	return {}
+
+
+def patch_view_settings(_ctx, body):
+	"""Atomically replace only the supplied view fields."""
+	if not body or not _valid_view(body):
+		raise ApiError(400, "bad_request", "invalid dashboard view settings")
+	settings = D.PC.state_files().update_json(_view_path(), lambda old: {**(old if _valid_view(old) else {}), **body},
+	                                            tag="damaged", separators=(",", ":"))
+	return 200, settings
 
 
 def panel_data(snap, spec):
@@ -505,12 +610,32 @@ def _task_categories():
 		return list(D.M.CONFIG.get("task_categories") or ("code", "ui", "test", "docs", "ops", "kit"))
 
 
+def _page_assets():
+	"""Return the page version and source bytes. Unchanged file sizes and mtimes reuse the cached hash and sources."""
+	global _PAGE_CACHE
+	with _PAGE_CACHE_LOCK:
+		stamp = D._file_sig(*_PAGE_FILES.values(), *D.M.VERSION_PATHS)
+		if stamp != _PAGE_CACHE[0] and (_PAGE_CACHE[0] is None or not D.M.install_pending()):
+			digest = hashlib.sha256(D.M.kit_version().encode("utf-8"))
+			files = {}
+			for name, path in _PAGE_FILES.items():
+				try:
+					with open(path, "rb") as f:
+						files[name] = f.read()
+				except OSError:
+					continue
+				digest.update(name.encode("ascii") + hashlib.sha256(files[name]).digest())
+			_PAGE_CACHE = stamp, digest.hexdigest(), files
+		return _PAGE_CACHE[1:]
+
+
 def get_meta(ctx, _query):
 	"""Page bootstrap data: project, versions, server id, providers, panels and the option lists of every form. Reads no snapshot, so
 	the page frame appears at once while the first data collection after a start is still running."""
 	return {
-		"project": os.path.basename(D.M.PROJECT), "project_key": _project_key(), "kit_version": D.M.kit_version(),
-		"server_id": ctx["server_id"], "repository_url": D._view.REPOSITORY_URL,
+		"project": os.path.basename(D.M.PROJECT), "project_key": _project_key(), "kit_version": ctx["kit_version"],
+		"server_id": ctx["server_id"], "page_version": _page_assets()[0], "restart_error": ctx.get("restart_error", ""),
+		"repository_url": D._view.REPOSITORY_URL,
 		"refresh_seconds": D.REFRESH_SECONDS, "providers": _provider_list(),
 		"panels": [{"id": pid, "title": title} for pid, title, _fn in PANELS],
 		"usage_ranges": [{"id": key, "label": label} for key, label, _d in USAGE_RANGES],
@@ -522,8 +647,7 @@ def get_meta(ctx, _query):
 
 
 def get_panels(ctx, query):
-	"""Aggregate read: ?ids=a,b:arg&known=a:<version>,... -> {server_id, panels: {spec: {version, data} | {version, unchanged}}}. The page
-	reloads itself when `server_id` is not the one it was loaded from (restarted or upgraded server)."""
+	"""Aggregate panel read with the current page version and server id."""
 	ids = [s for s in (query.get("ids", [""])[0] or "").split(",") if s] or [pid for pid, _t, _f in PANELS if pid != "usage"]
 	if len(ids) > 40:
 		raise ApiError(400, "bad_request", "at most 40 panels per request")
@@ -544,7 +668,8 @@ def get_panels(ctx, query):
 			continue
 		ver = version_of(data)
 		panels[spec] = {"version": ver, "unchanged": True} if known.get(spec) == ver else {"version": ver, "data": data}
-	return {"generated_at": snap.get("generated_at"), "server_id": ctx.get("server_id"), "panels": panels}
+	return {"generated_at": snap.get("generated_at"), "server_id": ctx.get("server_id"), "page_version": _page_assets()[0],
+	        "restart_error": ctx.get("restart_error", ""), "panels": panels}
 
 
 def get_panel(_ctx, _query, spec):
@@ -583,16 +708,46 @@ def get_tasks(_ctx, _query):
 	return _panel_tasks(_live_snapshot(), [])
 
 
-def get_question(_ctx, _query, qid):
-	"""One open question with its quick answer options and the CLI command that answers it."""
+def _find_question(qid):
+	"""Reload an open, answered or archived question by number."""
 	n = _parse_id(qid, "Q")
-	for q in _live_snapshot().get("questions_detail") or []:
-		if int(str(q.get("id")).lstrip("Qq") or 0) == n:
-			options = []
-			for opt in re.findall(r"\([a-z]\)\s*[^()\n;]+", str(q.get("question") or ""), re.I)[:6]:
-				options.append(re.sub(r"[?.!,;\s]+$", "", opt.strip()))
-			return dict(q, options=options, cli=f'python3 -I session-master-kit/master.py q-answer {n} "answer text"')
+	_, opened, answered = D.M.q_load()
+	for blocks, is_open in ((opened, True), (answered, False)):
+		for block in blocks:
+			if D.M.q_num(block) == n:
+				return block, is_open
+	block = D.M._submod("ledger").archived_questions({n}).get(n)
+	if block is not None:
+		return block, False
 	raise ApiError(404, "not_found", "question Q%d not found" % n)
+
+
+def get_question(_ctx, _query, qid):
+	"""One question, its picture metadata and any available answer controls."""
+	block, is_open = _find_question(qid)
+	ledger = D.M._submod("ledger")
+	impact = ledger.question_task_waits().get(D.M.q_num(block), ()) if is_open else ()
+	q = D._question_detail(block, impact)
+	pictures = [row for row, _ in ledger.q_picture_entries(block, dimensions=True)]
+	options = []
+	if is_open:
+		for opt in re.findall(r"\([a-z]\)\s*[^()\n;]+", q["question"], re.I)[:6]:
+			options.append(re.sub(r"[?.!,;\s]+$", "", opt.strip()))
+	cli = f'python3 -I session-master-kit/master.py q-answer {q["id"]} "answer text"' if is_open else ""
+	return dict(q, open=is_open, has_pictures=bool(pictures), pictures=pictures, options=options, cli=cli)
+
+
+def get_question_picture(_ctx, query, qid, index):
+	"""Read one raster picture addressed only by its question number and index."""
+	block, _ = _find_question(qid)
+	if not query and re.fullmatch(r"[0-9]{1,15}", index):
+		for row, path in D.M._submod("ledger").q_picture_entries(block):
+			if row["index"] == int(index) and row["available"]:
+				try:
+					return D.M._submod("question_pictures").read(path)
+				except (OSError, ValueError):
+					break
+	raise ApiError(404, "not_found", "This picture no longer exists or is unavailable.")
 
 
 def get_questions(_ctx, _query):
@@ -707,7 +862,7 @@ def patch_task(_ctx, body, tid):
 
 
 def post_task_action(_ctx, body, tid, action):
-	"""start | pause | resume | prioritize | reopen | close a task."""
+	"""Start, pause, resume, prioritize, reopen, close or block an open task on a question."""
 	if action == "reopen":
 		task, is_open = _find_task(_live_snapshot(), tid)
 		if is_open:
@@ -724,6 +879,18 @@ def post_task_action(_ctx, body, tid, action):
 		return _result(*D._prioritize_task(n))
 	if action in ("pause", "resume"):
 		return _result(*D._pause_task(n, resume=action == "resume"))
+	if action == "block-on-question":
+		if set(body) == {"question_id"}:
+			qid = _parse_id(body["question_id"], "Q")
+			if not _find_question(qid)[1]:
+				raise ApiError(409, "conflict", f"Q{qid} is no longer open")
+			return _result(*D._block_task_on_question(n, qid=qid))
+		if set(body) != {"title", "text"} or any(not isinstance(body[k], str) or not body[k].strip() for k in body):
+			raise ApiError(400, "bad_request", "provide question_id or a question title and text")
+		title, text = " ".join(body["title"].split()), body["text"].strip()
+		if len(title) > 200 or len(text) > 4000:
+			raise ApiError(400, "bad_request", "question title and text must be at most 200 and 4000 characters")
+		return _result(*D._block_task_on_question(n, title=title, text=text))
 	outcome = body.get("outcome") or "done"
 	if outcome not in TASK_OUTCOMES:
 		raise ApiError(400, "bad_request", "outcome must be one of " + ", ".join(TASK_OUTCOMES))
@@ -744,6 +911,8 @@ def patch_settings(_ctx, body):
 	if unknown or not body:
 		raise ApiError(400, "bad_request", "body needs one or more of " + ", ".join(SETTINGS_KEYS) + (" (unknown: " + ", ".join(unknown) + ")" if unknown else ""))
 	ok, payload = D._save_general_settings(**{k: body[k] for k in SETTINGS_KEYS if k in body})
+	if not ok:
+		raise ApiError(422, "unprocessable", payload["error"])
 	status, data = _result(ok, payload)
 	return status, data.get("general_settings", data)
 
@@ -833,11 +1002,75 @@ def post_kit_upgrade(ctx, body, handler=None):
 	return 200, {k: v for k, v in payload.items() if k != "ok"}
 
 
+# ---- shared search indexes ----
+
+_INDEX_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _index_write():
+	"""Serialize index updates without queuing callers or holding the dashboard write lock."""
+	if not _INDEX_LOCK.acquire(blocking=False):
+		raise ApiError(409, "busy", "index update in progress")
+	try:
+		yield
+	finally:
+		_INDEX_LOCK.release()
+
+
+def _index_call(kind, op, **options):
+	"""Run one isolated search command against the dashboard project and state folder."""
+	env = D.P.child_env(D.M.PROJECT, D.M.STATE)
+	env["SESSION_MASTER_SEARCH_VIA"] = "http"
+	try:
+		result = subprocess.run([sys.executable, "-I", "-X", "utf8", os.path.join(KIT_DIR, "dashboard_index.py"), kind, op],
+		                        input=json.dumps(options).encode(), capture_output=True, cwd=D.M.PROJECT, env=env,
+		                        timeout=240 if op == "update" else 35, check=True)
+		data = json.loads(result.stdout)
+	except subprocess.TimeoutExpired:
+		raise ApiError(503, "unavailable", kind + " index command timed out")
+	except (OSError, subprocess.SubprocessError, ValueError):
+		raise ApiError(503, "unavailable", kind + " index command failed; check the search tools and index")
+	if "error" in data:
+		raise ApiError(*data["error"])
+	return data
+
+
+def get_index(_ctx, query, kind):
+	"""Check HTTP query parameters and pass search options to the index worker."""
+	if any(len(values) != 1 for values in query.values()):
+		raise ApiError(400, "bad_request", "duplicate index parameter")
+	params = {key: values[0] for key, values in query.items()}
+	if params.pop("format", "json") not in ("json", "text"):
+		raise ApiError(400, "bad_request", "invalid index operation or format")
+	return _index_call(kind, "query", params=params)
+
+
+def get_index_status(_ctx, query, kind):
+	"""Report the last complete scan and indexed file count."""
+	if query:
+		raise ApiError(400, "bad_request", "status takes no parameters")
+	return _index_call(kind, "status")
+
+
+def post_index_update(ctx, body, kind, handler=None):
+	"""Run the incremental indexer for all files or a set of project-relative files."""
+	_require_server(ctx, handler, body)
+	paths = body.get("paths", [])
+	if set(body) - {"server_id", "paths"} or ("paths" in body and (
+			not isinstance(paths, list) or not 1 <= len(paths) <= 100 or
+			any(not isinstance(p, str) or not p.strip() or len(p) > 512 for p in paths))):
+		raise ApiError(400, "bad_request", "expected server_id and optional paths (1-100 files, up to 512 characters each)")
+	return 200, _index_call(kind, "update", paths=paths)
+
+
 # ---- routing ----
 
 _SEG = r"([^/]+)"
 ROUTES = (
 	("GET", r"/meta", get_meta),
+	("GET", r"/view-settings", get_view_settings),
+	("PATCH", r"/view-settings", patch_view_settings),
 	("GET", r"/panels", get_panels),
 	("GET", r"/panels/" + _SEG, get_panel),
 	("GET", r"/usage/tokens", get_usage),
@@ -845,9 +1078,10 @@ ROUTES = (
 	("POST", r"/tasks", post_task),
 	("GET", r"/tasks/" + _SEG, get_task),
 	("PATCH", r"/tasks/" + _SEG, patch_task),
-	("POST", r"/tasks/" + _SEG + r"/(start|pause|resume|prioritize|reopen|close)", post_task_action),
+	("POST", r"/tasks/" + _SEG + r"/(start|pause|resume|prioritize|reopen|close|block-on-question)", post_task_action),
 	("GET", r"/questions", get_questions),
 	("GET", r"/questions/" + _SEG, get_question),
+	("GET", r"/questions/" + _SEG + r"/pictures/" + _SEG, get_question_picture),
 	("POST", r"/questions/" + _SEG + r"/(answer|close)", post_question_action),
 	("PATCH", r"/settings", patch_settings),
 	("PUT", r"/providers/" + _SEG + r"/quota", put_quota),
@@ -858,11 +1092,14 @@ ROUTES = (
 	("GET", r"/inbox", get_inbox),
 	("GET", r"/agents/" + _SEG + r"/output", get_agent_output),
 	("GET", r"/sqlite/databases/(.+)", get_database),
+	("GET", r"/index/(code|docs)", get_index),
+	("GET", r"/index/(code|docs)/status", get_index_status),
+	("POST", r"/index/(code|docs)/update", post_index_update),
 	("GET", r"/kit/update", get_kit_update),
 	("POST", r"/kit/upgrade", post_kit_upgrade),
 	("POST", r"/server/(restart|shutdown)", post_server_action),
 )
-_NEEDS_HANDLER = (post_note_comment, post_server_action, post_kit_upgrade)
+_NEEDS_HANDLER = (post_note_comment, post_server_action, post_kit_upgrade, post_index_update)
 
 
 def _match(method, route):
@@ -915,16 +1152,22 @@ def _serve_page(handler, route):
 		ctype = ASSET_TYPES.get(name)
 		if ctype is None:
 			raise ApiError(404, "not_found", "no such asset")
-	try:
-		with open(os.path.join(ASSET_DIR, name), "rb") as f:
-			body = f.read()
-	except OSError:
+	version, files = _page_assets()
+	if name not in files:
 		raise ApiError(404, "not_found", "asset missing: " + name)
+	body = files[name]
 	if name == "index.html":	# the static title gets the project name, so that tabs of several projects differ without the script
 		import html
 		project = os.path.basename(D.M.PROJECT)
 		if project and project.encode("utf-8") not in body.split(b"</title>")[0]:
 			body = body.replace(b"<title>", ("<title>%s · " % html.escape(project)).encode("utf-8"), 1)
+		settings = json.dumps(get_view_settings(None, None), separators=(",", ":")).replace("<", "\\u003c")
+		body = body.replace(b'id="view-settings">{}', b'id="view-settings">' + settings.encode("ascii"), 1)
+		stamp = version.encode("ascii")
+		body = body.replace(b'name="smk-page-version" content=""', b'name="smk-page-version" content="' + stamp + b'"', 1)
+		for asset in ASSET_TYPES:
+			url = (ASSET_PREFIX + asset).encode("ascii")
+			body = body.replace(url + b'"', url + b'?v=' + stamp + b'"', 1)
 	_send(handler, 200, body, ctype, {"Referrer-Policy": "no-referrer"})
 
 
@@ -964,11 +1207,25 @@ def handle(handler, method, ctx):
 			_serve_page(handler, route)
 			return
 		fn, args = _match(method, route[len(PREFIX):] or "/")
+		index = fn in (get_index, get_index_status, post_index_update)
+		if index and (len(split.query) > MAX_BODY or (method != "GET" and split.query)):
+			raise ApiError(400, "bad_request", "invalid index query string")
 		if method == "GET":
-			data = fn(ctx, urllib.parse.parse_qs(split.query), *args)
+			query = urllib.parse.parse_qs(split.query, keep_blank_values=index or fn is get_question_picture)
+			data = fn(ctx, query, *args)
+			if fn is get_question_picture:
+				body, mime = data
+				_send(handler, 200, body, mime, {"Cross-Origin-Resource-Policy": "same-origin"})
+				return
+			plain = fn is get_index and query.get("format") == ["text"]
+			if plain:
+				data = data["text"]
 			ver = version_of(data)
 			if handler.headers.get("If-None-Match") == ver:
-				_send(handler, 304, b"", "application/json; charset=utf-8", {"ETag": ver})
+				_send(handler, 304, b"", "text/plain; charset=utf-8" if plain else "application/json; charset=utf-8", {"ETag": ver})
+				return
+			if plain:
+				_send(handler, 200, data.encode("utf-8"), "text/plain; charset=utf-8", {"ETag": ver})
 				return
 			_send_json(handler, 200, {"ok": True, "data": data, "version": ver}, {"ETag": ver})
 			return
@@ -978,12 +1235,13 @@ def handle(handler, method, ctx):
 			raise ApiError(403, "forbidden", "cross-origin request blocked")
 		body = _read_body(handler)
 		call_ctx = dict(ctx)
-		with ctx["write_lock"]:
+		with _index_write() if fn is post_index_update else ctx["write_lock"]:
 			if ctx["restarting"].is_set():
 				raise ApiError(409, "conflict", "dashboard is restarting")
 			extra = {"handler": handler} if fn in _NEEDS_HANDLER else {}
 			status, data = fn(call_ctx, body, *args, **extra)
-			_invalidate()
+			if fn is not patch_view_settings:
+				_invalidate()
 			_send_json(handler, status, {"ok": True, "data": data})
 			after = call_ctx.get("after")
 			if after:

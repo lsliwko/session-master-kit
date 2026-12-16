@@ -520,15 +520,16 @@ def _matches(pattern, command):
 
 
 def agent_slots(max_parallel):
-	"""Return (number of agents this project may run at once, note for the task loop). Both stay (MAX_PARALLEL, "") unless
-	"machine.max_agents" is set or another project does a quiet run."""
+	"""Return the project cap and its reason. Zero with no reason means unlimited, zero with a reason means no starts."""
 	quiet = next((s for s in slots() if s.get("quiet") and not _is_own(s)), None)
 	if quiet:
-		return 0, " (quiet heavy run: %s)" % _text(quiet)
+		return 0, "quiet heavy run: %s" % _text(quiet)
 	cap = settings()["max_agents"]
 	if not cap:
 		return max_parallel, ""
 	with M.proc_table_snapshot():
 		used = sum(len(agents(e)) for e in others())
-	limit = min(max_parallel, max(0, cap - used))
-	return limit, " (machine.max_agents %d, %d agents of other projects)" % (cap, used) if limit < max_parallel else ""
+	limit = max(0, cap - used)
+	if max_parallel and max_parallel <= limit:
+		return max_parallel, ""
+	return limit, "machine.max_agents %d (%d agents of other projects)" % (cap, used)

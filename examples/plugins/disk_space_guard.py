@@ -56,6 +56,18 @@ def _free_gib(path):
 	return usage.free / BYTES_PER_GIB, usage.total / BYTES_PER_GIB
 
 
+def _minimum_free_gib(config):
+	"""Use the same configured disk threshold for tool calls and task starts."""
+	return float(os.environ.get("DISK_GUARD_MIN_FREE_GB") or (config or {}).get("min_free_gb", DEFAULT_MIN_FREE_GB))
+
+
+def agent_start_block(project_dir, config):
+	"""Describe low project disk space, or return an empty string."""
+	minimum = _minimum_free_gib(config)
+	free, _ = _free_gib(project_dir)
+	return f"free disk space {free:.2f} GiB below {minimum:g} GiB (master.py disk-check)" if free < minimum else ""
+
+
 def _cleanup_hints():
 	"""Return the text listing common cache and build directories and commands to free disk space."""
 	return (
@@ -103,7 +115,7 @@ def register(api):
 	a status line, a check hook that still allows cleanup commands, and the `disk-check` command.
 	"""
 	cfg = api.config() if hasattr(api, "config") else {}
-	min_gb = float(os.environ.get("DISK_GUARD_MIN_FREE_GB") or (cfg or {}).get("min_free_gb", DEFAULT_MIN_FREE_GB))
+	min_gb = _minimum_free_gib(cfg)
 	root = getattr(api, "project_dir", None) or os.getcwd()	# 10.8.1: PluginAPI.project_dir (there is no project_root)
 	# config "cleanup_paths": [[label, path], ...]; relative paths are under the project
 	paths = (cfg or {}).get("cleanup_paths") if isinstance((cfg or {}).get("cleanup_paths"), list) else _DEFAULT_CLEANUP_PATHS + _pc().app_cache_folders()

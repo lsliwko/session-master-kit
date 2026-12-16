@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -21,6 +22,7 @@ import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 
 def _kit_loader():
@@ -136,7 +138,7 @@ def _context_rule(rule):
 
 
 def _normalize_provider_rules(raw_rules):
-	"""Ignore legacy task filters while preserving instructions and complexity."""
+	"""Ignore legacy task filters while preserving instructions and complexity (the provider's default unless the rule names one)."""
 	if not isinstance(raw_rules, dict):
 		return {}
 	out = {}
@@ -145,13 +147,13 @@ def _normalize_provider_rules(raw_rules):
 		if pid not in P.PROVIDERS or not isinstance(v, dict):
 			continue
 		instr = str(v.get("instructions") or "").strip()[:_MAX_INSTRUCTIONS_LEN]
-		complexity_raw = str(v.get("complexity") or "").strip().lower().replace("-", "_").replace(" ", "_")
+		complexity_raw = P.rule_complexity(pid, v).strip().lower().replace("-", "_").replace(" ", "_")
 		complexity = complexity_raw if complexity_raw in _COMPLEXITY_LABELS else ""
 		try:
 			ctx = _context_rule(v)
 		except ValueError:
 			ctx = {}
-		if instr or complexity or ctx:
+		if instr or "complexity" in v or ctx:
 			out[pid] = {"instructions": instr, "complexity": complexity, **ctx}
 	return out
 
@@ -263,7 +265,7 @@ def _save_model_limits(provider, models):
 	return True, dict(message="Limits applied: " + msg, models=_model_limit_rows(provider, P.saved_settings(M.STATE, M.CONFIG)), windows=windows)
 
 
-def _read_general_settings(master_provider=None):
+def _read_general_settings(master_provider=None, usage_stats=None):
 	"""Load project general settings (allowed session providers, per-provider task rules & instructions)."""
 	lock = M.read_lock() or {}
 	mp = (master_provider or lock.get("provider") or P.env_provider_hint() or P.DEFAULT_PROVIDER).strip().lower()
@@ -299,7 +301,8 @@ def _read_general_settings(master_provider=None):
 
 	cross_provider_allowed = (len(effective) > 1) or (effective != [mp])
 	cfg_tiers = P.model_tiers(M.CONFIG, raw)
-	quotas = PQ.probe_all_providers(state_dir=M.STATE, config=M.CONFIG, general_settings=raw) if PQ is not None else {}
+	cfg_efforts = P.model_tier_efforts(M.CONFIG, raw)
+	quotas = PQ.probe_all_providers(state_dir=M.STATE, config=M.CONFIG, general_settings=raw, usage_stats=usage_stats) if PQ is not None else {}
 	thresholds = (
 		PQ.resolve_thresholds(config=M.CONFIG, general_settings=raw)
 		if PQ is not None else {"warn_below_pct": 20.0, "block_below_pct": 5.0, "skip_exhausted": True}
@@ -337,11 +340,16 @@ def _read_general_settings(master_provider=None):
 			"resets_at": "", "source": "none", "detail": "", "used_24h_tokens": 0, "used_7d_tokens": 0,
 			"used_24h_usd": 0.0, "used_7d_usd": 0.0, "has_override": False,
 		}
+		if usage_stats and pid in usage_stats:
+			q["store_usage"] = True
 		if pid in effective and q.get("status") in ("exhausted", "low"):
-			pct_s = f"{q['remaining_pct']:.0f}%" if q.get("remaining_pct") is not None else "?"
-			win_s = f" {q['window']}" if q.get("window") else ""
 			lbl = _PROVIDER_LABELS.get(pid, pid)
-			if q.get("status") == "exhausted" and thresholds.get("skip_exhausted", True):
+			skip = q["status"] == "exhausted" and thresholds.get("skip_exhausted", True)
+			pct_s = f"{q['remaining_pct']:.0f}%" if q.get("remaining_pct") is not None else ""
+			win_s = f" {q['window']}" if q.get("window") else ""
+			if q.get("remaining_pct") is None:
+				quota_warnings.append(f"{'Auto-skip ' if skip else ''}{lbl} ({q['detail']})")
+			elif skip:
 				quota_warnings.append(f"Auto-skip {lbl} ({pct_s}{win_s} left <= {thresholds['block_below_pct']:.0f}%)")
 			else:
 				quota_warnings.append(f"Low quota: {lbl} ({pct_s}{win_s} left)")
@@ -369,8 +377,13 @@ def _read_general_settings(master_provider=None):
 			"enabled": pid in effective,
 			"quota": q,
 			"model_tiers": tiers,
+			"model_tier_efforts": cfg_efforts.get(pid, {}),
+			"effort_levels": prov.EFFORT_LEVELS,
+			"effort_levels_by_model": prov.model_effort_levels(),
+			"offered_models": prov.offered_models(),
+			"offered_model_case_sensitive": prov.MODEL_ID_CASE_SENSITIVE,
 			"instructions": str(prule.get("instructions") or ""),
-			"complexity": str(prule.get("complexity") or ""),
+			"complexity": P.rule_complexity(pid, prule),
 			**P.context_limits(pid, M.CONFIG, raw),
 			"model_limits": _limit_rows,
 			"new_limits": [{"model": r["model"], "hard": r["recommended"], "soft": r["recommended_soft"]} for r in _limit_rows if r.get("new")],
@@ -398,7 +411,9 @@ def _read_general_settings(master_provider=None):
 		"cross_provider_allowed": cross_provider_allowed,
 		"provider_rules": merged_rules,
 		"default_model_tiers": P.model_tiers(M.CONFIG),
+		"default_model_tier_efforts": P.model_tier_efforts(M.CONFIG),
 		"model_tiers": cfg_tiers,
+		"model_tier_efforts": cfg_efforts,
 		"default_provider_rules": _DEFAULT_PROVIDER_RULES,
 		"complexity_levels": [{"id": key, "label": label} for key, label in _COMPLEXITY_LEVELS],
 		"delegation_instructions": delegation_instructions,
@@ -479,18 +494,24 @@ def _save_general_settings_locked(
 			return False, {"error": "model_tiers must be an object"}
 		saved_tiers = dict(doc["model_tiers"]) if isinstance(doc.get("model_tiers"), dict) else {}
 		defaults = P.model_tiers(M.CONFIG)
+		default_efforts = P.model_tier_efforts(M.CONFIG)
 		for pid, changes in model_tiers.items():
 			if pid not in P.PROVIDERS or not isinstance(changes, dict):
 				return False, {"error": "Invalid provider or tier mapping"}
 			values = dict(saved_tiers[pid]) if isinstance(saved_tiers.get(pid), dict) else {}
-			for tier, model in changes.items():
-				if tier not in (P.DEFAULT_MODEL_TIERS.get(pid) or {}) or not isinstance(model, str) or not re.fullmatch(r"[\w./:@+_-]{1,120}", model.strip()):
+			for tier, value in changes.items():
+				model, effort = P.parse_model_tier(value) if isinstance(value, str) else ("", "")
+				if tier not in defaults.get(pid, {}) or not re.fullmatch(r"[\w./:@+_-]{1,120}", model):
 					return False, {"error": f"Invalid model ID for {pid} {tier}"}
+				try:
+					effort = P.validate_effort(pid, model, effort)
+				except ValueError as exc:
+					return False, {"error": str(exc)}
 				# Inherit defaults after reset, including later project configuration changes.
-				if model.strip() == defaults[pid][tier]:
+				if model == defaults[pid][tier] and effort == default_efforts[pid][tier]:
 					values.pop(tier, None)
 				else:
-					values[tier] = model.strip()
+					values[tier] = f"{model}, {effort}" if effort else model
 			if values:
 				saved_tiers[pid] = values
 			else:
@@ -531,7 +552,7 @@ def _save_general_settings_locked(
 			if "complexity" in v:
 				raw_complexity = v.get("complexity")
 				if raw_complexity is None:
-					complexity = ""
+					complexity = None	# back to the provider's default
 				elif isinstance(raw_complexity, str):
 					complexity_key = raw_complexity.strip().lower().replace("-", "_").replace(" ", "_")
 					if complexity_key and complexity_key not in _COMPLEXITY_LABELS:
@@ -540,8 +561,10 @@ def _save_general_settings_locked(
 				else:
 					return False, {"error": f"provider_rules.{pid}.complexity must be a string"}
 			else:
-				complexity = str(prev_rule.get("complexity") or "")
+				complexity = prev_rule.get("complexity")
 			cur_rules[pid] = dict(prev_rule, instructions=instr, complexity=complexity, **ctx)
+			if complexity is None:
+				cur_rules[pid].pop("complexity")
 			if "master_soft" in v and v["master_soft"] is None:
 				cur_rules[pid].pop("master_soft", None)
 		doc["provider_rules"] = cur_rules
@@ -835,6 +858,11 @@ def _collect_task_usage_by_id(stats_rows=None):
 		except Exception:
 			evs = []
 
+	if evs and stats_rows:
+		ledger_rows = M._jsonl(M.LEDGER)
+		_, matched = _metrics._match_token_runs(stats_rows, ledger_rows)
+		evs = _metrics._task_events_with_run_tokens(evs, ledger_rows, matched)
+
 	per_task = {}
 	for ev in evs:
 		if not isinstance(ev, dict) or ev.get("kind") != "t":
@@ -1007,7 +1035,7 @@ def _task_excerpt(item, result=None):
 	return "\n".join(reversed(notes))[-600:]
 
 
-def _collect_tasks_detail(task_usage=None):
+def _collect_tasks_detail(task_usage=None, dependencies=None):
 	"""Merge open tasks from ledger/open-tasks.md with live progress, status, ETA, and history from task_progress.db."""
 	progress_by_id, history_by_id = _load_task_progress_db()
 	prio_overrides = _load_task_priority_overrides() if TP is None else {}
@@ -1019,8 +1047,11 @@ def _collect_tasks_detail(task_usage=None):
 	tasks_detail = []
 	block_reasons = {}
 	try:
-		_, opn_t, _ = M.t_load()
-		editable = M._submod("ledger").editable_task_ids()
+		active_waits = {}
+		dependencies = {} if dependencies is None else dependencies
+		_, opn_t, _ = M.t_load(active_waits, dependencies)
+		ledger = M._submod("ledger")
+		editable = ledger.editable_task_ids()
 		for block in sorted(opn_t, key=M.t_num):
 			first = block.splitlines()[0] if block else ""
 			open_tasks.append(first.replace("### ", "", 1))
@@ -1081,6 +1112,10 @@ def _collect_tasks_detail(task_usage=None):
 				if item["only_provider_blocked"] and item["state"] in ("idle", "in_progress"):
 					item["state"] = "blocked"
 					item["blocked_by_provider"] = True	# waits for the provider only, not for the user
+			item.update(ledger.task_block_info(active_waits.get(tid), item.get("blocked_by_provider")))
+			wait = dependencies.get(tid, {})
+			item["waiting_questions"] = wait.get("questions", [])
+			item["answered_questions"] = wait.get("answered", [])
 			category = re.search(r"(?:^|; )category ([^;]+)", item["ledger"])
 			item["category"] = category.group(1) if category else ""
 			item["fields"] = [{"key": k, "value": fields[k]} for k in field_order]
@@ -1130,6 +1165,7 @@ def _collect_recent_done_tasks(limit=50, task_usage=None):
 			}
 			item = dict(view)
 			item["state"] = "done"
+			item.update(block_kind="", blocking_questions=[], waiting_questions=[], answered_questions=[])
 			item["excerpt"] = _task_excerpt(item, done_events.get(str(tid), {}).get("text") or fields.get("Result", ""))
 			if fields.get("Result") and len(fields["Result"]) > len(item.get("note") or ""):
 				item["note"] = fields["Result"]
@@ -1157,34 +1193,41 @@ def _collect_recent_done_tasks(limit=50, task_usage=None):
 	return done_detail
 
 
-def _collect_questions_detail():
+def _question_detail(block, impact=()):
+	"""Structured fields of one question, shared by the panel and detail endpoint."""
+	fields, field_order = _parse_md_fields(block)
+	return {
+		"id": M.q_num(block),
+		# 10.9.0: entries without a Project field belong to the default project (project folder name)
+		"project": fields.get("Project") or os.path.basename(M.PROJECT),
+		"title": M.q_title(block),
+		"question": fields.get("Question", ""),
+		"asked": fields.get("Asked", ""),
+		"board": fields.get("Board", ""),
+		"where": fields.get("Where", ""),
+		"default": fields.get("Default (OK =)", ""),
+		"status": fields.get("Status", "open"),
+		# 10.10.0: task numbers the question comes from (the `- Tasks: T1, T2` line)
+		"tasks": [int(x) for x in re.findall(r"T(\d+)", fields.get("Tasks", ""))],
+		"blocking_tasks": [row["task_id"] for row in impact],
+		"answer_impact": list(impact),
+		"fields": [{"key": k, "value": fields[k]} for k in field_order if k != "Pictures"],
+	}
+
+
+def _collect_questions_detail(dependencies=None):
 	"""Collect open questions with full structured fields (including `project`) for clickable dashboard details."""
 	open_questions = []
 	questions_detail = []
-	default_project = os.path.basename(M.PROJECT)
 	try:
 		_, opn_q, _ = M.q_load()
+		ledger = M._submod("ledger")
+		impacts = ledger.question_task_waits(dependencies)
 		for block in sorted(opn_q, key=M.q_num):
 			first = block.splitlines()[0] if block else ""
 			open_questions.append(first.replace("### ", "", 1))
-			qid = M.q_num(block)
-			title = M.q_title(block)
-			fields, field_order = _parse_md_fields(block)
-			questions_detail.append({
-				"id": qid,
-				# 10.9.0: entries without a Project field belong to the default project (project folder name)
-				"project": fields.get("Project") or default_project,
-				"title": title,
-				"question": fields.get("Question", ""),
-				"asked": fields.get("Asked", ""),
-				"board": fields.get("Board", ""),
-				"where": fields.get("Where", ""),
-				"default": fields.get("Default (OK =)", ""),
-				"status": fields.get("Status", "open"),
-				# 10.10.0: task numbers the question comes from (the `- Tasks: T1, T2` line)
-				"tasks": [int(x) for x in re.findall(r"T(\d+)", fields.get("Tasks", ""))],
-				"fields": [{"key": k, "value": fields[k]} for k in field_order],
-			})
+			questions_detail.append(dict(_question_detail(block, impacts.get(M.q_num(block), ())),
+			                             has_pictures=next(ledger.q_picture_entries(block), None) is not None))
 	except Exception:
 		pass
 	return open_questions, questions_detail
@@ -1409,8 +1452,8 @@ def collect_snapshot(live=None):
 
 
 def live_snapshot():
-	"""The quick part of the snapshot: master lock, processes, tasks, questions, file locks and context gauges. It reads no transcript
-	and records no statistics: token figures are those of the last record. Keys starting with "_" are for collect_snapshot(live)."""
+	"""The quick part of the snapshot: master lock, processes, tasks, questions, file locks and context gauges. The token figures
+	use the recorded statistics and compactions use an incremental transcript cache. Keys starting with "_" are for collect_snapshot(live)."""
 	def build():
 		"""Collect the live part and the context gauges from the recorded statistics."""
 		live = _collect_live()
@@ -1447,12 +1490,14 @@ def _collect_live():
 				active_agents[e["agent"]] = e
 		if st == "DONE" and e.get("kind") == "agent" and e.get("status") and not M.status_final(e.get("status")):
 			st = "DONE (no STATUS line)"	# marked done without a final STATUS line in its status file
+		effort = e.get("launch_effort", e.get("brief_effort"))
 		procs.append({
 			"kind": e.get("kind", "proc"),
 			"name": e.get("agent") or str(e.get("pid") or ""),
 			"owner": e.get("owner") or "",
 			"state": st,
 			"what": e.get("what") or "",
+			**({"effort": effort} if effort else {}),
 			"status": e.get("status") or "",
 		})
 
@@ -1465,9 +1510,10 @@ def _collect_live():
 	stats_sig = _file_sig(stats_path)
 	stats_rows = M._jsonl(stats_path)
 	task_usage =_collect_task_usage_by_id(stats_rows=stats_rows)
-	open_tasks, tasks_detail = _collect_tasks_detail(task_usage=task_usage)
+	dependencies = {}
+	open_tasks, tasks_detail = _collect_tasks_detail(task_usage=task_usage, dependencies=dependencies)
 	recent_done_tasks = _collect_recent_done_tasks(task_usage=task_usage)
-	open_questions, questions_detail = _collect_questions_detail()
+	open_questions, questions_detail = _collect_questions_detail(dependencies)
 	inbox_posts, inbox_cur = M.read_inbox() if hasattr(M, "read_inbox") else ([], 0)
 	return {
 		"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1491,8 +1537,29 @@ def _collect_live():
 		"open_questions": open_questions,
 		"questions_detail": questions_detail,
 		"file_locks": M.read_file_locks(prune=True) if hasattr(M, "read_file_locks") else {},
+		"task_loop": _task_loop_status(lock, master_state),
 		"_lock": lock, "_agents": active_agents, "_inbox": (inbox_posts, inbox_cur), "_stats_rows": stats_rows, "_stats_sig": stats_sig,
 	}
+
+
+def _task_loop_status(lock, master_state):
+	"""Show the configured project cap and current start or wait hints without running the watchdog."""
+	if not hasattr(TP, "WAITING_PREFIX"):
+		return None
+	limit = TP._loop_settings(M.CONFIG)["max_parallel"]
+	status = {"max_parallel": limit, "label": str(limit) if limit else "no limit", "reason": None, "hints": []}
+	if master_state == "alive" and lock.get("provider"):
+		api = SimpleNamespace(project_dir=M.REPO, state_dir=M.STATE,
+		                      state_path=lambda name: os.path.join(M.STATE, "plugins", "task_progress", name))
+		try:
+			if not any(p["name"] == "task_progress" and p["state"] == "loaded" for p in M.load_plugins()):
+				return dict(status, reason="task loop disabled")
+			reason, lines = TP._loop_snapshot(api, M, lock, watchdog=False)
+			status.update(reason=reason, hints=[line for line in lines if line.startswith(TP.WAITING_PREFIX)
+			                                    or line.startswith("task loop: ") and " now IN PARALLEL " in line])
+		except Exception as ex:
+			status["reason"] = "start check failed (%s)" % TP._short_error(ex)
+	return status
 
 
 def _context_part(live, stats_rows, context_rows, quick=False):
@@ -1502,6 +1569,7 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 	latest_ctx = 0
 	latest_model = ""
 	latest_prov = ""
+	latest_row = {}
 	latest_timing = _recorded_session_timing({})
 	owner_id = lock.get("thread_id") or lock.get("session_id")
 	owner_found = False
@@ -1513,6 +1581,7 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 				owner_found = True
 			elif owner_found:
 				continue
+			latest_row = r
 			latest_ctx = int(r.get("last_context") or r.get("peak_context") or 0)
 			latest_model = r.get("model") or ""
 			latest_prov = r.get("provider") or P.DEFAULT_PROVIDER
@@ -1521,6 +1590,16 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 	limits_settings = P.saved_settings(M.STATE, M.CONFIG)
 	limits = P.context_limits(lock.get("provider") or latest_prov or P.DEFAULT_PROVIDER, M.CONFIG, limits_settings,
 	                          model=latest_model or None, state=M.STATE)	# the tuned limit of the master's model, as the hook uses it
+	log_path = os.path.join(M.STATE, CT.COMPACTIONS_FILE) if CT else None
+
+	def _compactions(prov_name, session_id, path):
+		"""Compaction fields for the session shown in a context gauge."""
+		prov = P.get_provider(P.canonical_provider(prov_name))
+		session_id = session_id if isinstance(session_id, str) else None
+		path = path if isinstance(path, str) else None
+		summary = prov.compaction_summary(M.PROJECT, session_id, path, log_path) if prov else None
+		count, last = summary if summary is not None else (None, None)
+		return {"compaction_count": count, "last_compaction": last}
 
 	def _subagent_cap(prov_name, model_name):
 		"""Context limit of one sub-agent of the provider PROV_NAME that runs MODEL_NAME."""
@@ -1559,13 +1638,14 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 			"name": name[:48],
 			"provider": prov,
 			"model": "" if model in ("?", "unknown", prov) or model in P.PROVIDERS else model,
-			"effort": r.get("effort") or r.get("reasoning_effort") or reg.get("observed_effort") or "",
+			"effort": r.get("effort") or r.get("reasoning_effort") or reg.get("observed_effort") or reg.get("launch_effort", reg.get("brief_effort")) or "",
 			"requested_model": reg.get("requested_model") or (requested.group(1) if requested else ""),
 			"inbox_unread": unread_by_agent.get(name, 0),
 			"tasks": list(reg.get("tasks") or []),
 			"work_dir": _work_dir_info(reg.get("work_dir"))[0],
 			"work_dir_size": _work_dir_info(reg.get("work_dir"))[1],
 			"last_tokens": last_c,
+			**_compactions(prov, r.get("agent_id") or reg.get("agent_id"), r.get("file")),
 			"peak_tokens": peak_c,
 			"soft": int(cap * 0.75),
 			"cap": cap,
@@ -1576,8 +1656,11 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 			**_recorded_session_timing(r),
 			"state": "RUNNING",
 		})
+	master_row = latest_row if owner_found or not owner_id else {}
 	return {
 		"last_tokens": latest_ctx,
+		**_compactions(lock.get("provider") or master_row.get("provider") or P.DEFAULT_PROVIDER,
+		               owner_id or master_row.get("session"), master_row.get("file")),
 		**latest_timing,
 		"soft": int(limits["master_soft"]),
 		"hard": int(limits["master_context"]),
@@ -1597,13 +1680,15 @@ def _collect_snapshot(live=None):
 	_maybe_refresh_stats()
 	if live is None:
 		live = _collect_live()
-	stats_rows, stats_path = live["_stats_rows"], os.path.join(M.STATE, "session-stats.jsonl")
-	if _file_sig(stats_path) != live["_stats_sig"]:	# recorded since the live part was collected
-		stats_rows = M._jsonl(stats_path)
+	elif _file_sig(os.path.join(M.STATE, "session-stats.jsonl")) != live["_stats_sig"]:
+		live = _with_proc_table(_collect_live)	# refresh task tokens along with the stats
+	stats_rows = live["_stats_rows"]
 	lock = live["_lock"]
 	# Keep improvement notes in the snapshot so the dashboard panel shares the same consistent render data.
 	improvement_notes_detail = _collect_improvement_notes_detail()
 	pricing = M.CONFIG.get("pricing")
+	usage_events = _metrics._store_usage_events(0)
+	store = _metrics._store_usage_totals(usage_events, pricing)
 	total_in = sum(int(r.get("total_in") or 0) for r in stats_rows)
 	cache_read = sum(int(r.get("cache_read") or 0) for r in stats_rows)
 	total_fresh = sum(int(r.get("fresh") or 0) for r in stats_rows)
@@ -1612,7 +1697,12 @@ def _collect_snapshot(live=None):
 	cold_spikes = sum(int(r.get("cold_cache_spikes") or 0) for r in stats_rows)
 	cold_tokens = sum(int(r.get("cold_cache_tokens") or 0) for r in stats_rows)
 
-	by_provider = {}
+	by_provider = store["all"]
+	native_sessions = sum(r["sessions"] for r in by_provider.values())
+	total_in += sum(r["total_in"] for r in by_provider.values())
+	cache_read += sum(r.pop("cache_read") for r in by_provider.values())
+	total_fresh += sum(r["fresh"] for r in by_provider.values())
+	est_usd += sum(r["est_usd"] for r in by_provider.values())
 	by_activity = {}
 	for r in stats_rows:
 		prov = r.get("provider") or P.DEFAULT_PROVIDER
@@ -1630,8 +1720,9 @@ def _collect_snapshot(live=None):
 			by_activity[act] = by_activity.get(act, 0) + int(av.get("cost_weight") or 0)
 
 	context_rows = []
-	token_usage_30d_all, token_usage_30d_by_prov = _collect_hourly_tokens_24h(stats_rows, window_days=30, agent_rows=context_rows)
-	_, token_usage_15min_by_prov = _collect_hourly_tokens_24h(stats_rows, window_days=1, bucket_seconds=900)
+	token_usage_30d_all, token_usage_30d_by_prov = _collect_hourly_tokens_24h(
+		stats_rows, window_days=30, agent_rows=context_rows, usage_events=usage_events)
+	_, token_usage_15min_by_prov = _collect_hourly_tokens_24h(stats_rows, window_days=1, bucket_seconds=900, usage_events=usage_events)
 	context, limits, agent_sources = _context_part(live, stats_rows, context_rows)
 	for stale in [k for k in list(_AGENT_SOURCES) if k not in agent_sources]:	# never an empty moment for /api/agent-output
 		_AGENT_SOURCES.pop(stale, None)
@@ -1641,11 +1732,21 @@ def _collect_snapshot(live=None):
 	usage_reports = _cached_part("window_breakdowns", (
 		_file_sig(os.path.join(M.STATE_DIR, "session-stats.jsonl"), M.LEDGER, M.ledger_path()), int(time.time() // 60),
 		json.dumps([M.CONFIG.get("pricing"), M.CONFIG.get("task_category_hints")], sort_keys=True, default=str)), lambda: _collect_window_breakdowns(stats_rows))
+	usage_windows = {key: dict(value) for key, value in usage_reports["windows"].items()}
+	quota_usage = {}
+	task_groups = [dict(row) for row in usage_reports["by_task_group"]]
+	for window, name in (("24h", "daily"), ("7d", "weekly")):
+		_metrics._add_unattributed(task_groups, name, store[window].values())
+		for pid, row in store[window].items():
+			for key in ("fresh", "total_in", "est_usd", "sessions"):
+				usage_windows[name][key] += row[key]
+			quota_usage.setdefault(pid, {}).update({"tokens_" + window: row["fresh"], "usd_" + window: row["est_usd"]})
+		usage_windows[name]["est_usd"] = round(usage_windows[name]["est_usd"], 2)
 
 	hourly_all = token_usage_30d_all[-24:]
 	hourly_by_prov = {prov: buckets[-24:] for prov, buckets in token_usage_30d_by_prov.items()}
 	master_prov = lock.get("provider") or context["provider"] or ""
-	general_settings = _read_general_settings(master_provider=master_prov)
+	general_settings = _read_general_settings(master_provider=master_prov, usage_stats=quota_usage)
 	for card in general_settings.get("providers_catalog") or []:	# the master's card shows the same (tuned) limits as the Context panel
 		if card.get("id") == (master_prov or P.DEFAULT_PROVIDER):
 			card["master_context"], card["master_soft"] = limits["master_context"], limits["master_soft"]
@@ -1659,7 +1760,7 @@ def _collect_snapshot(live=None):
 		"general_settings": general_settings,
 		"context": context,
 		"totals": {
-			"transcripts": sum(1 for r in stats_rows if r.get("kind") != "archive_rollup"),
+			"transcripts": native_sessions + sum(1 for r in stats_rows if r.get("kind") != "archive_rollup"),
 			"total_in": total_in,
 			"cache_read": cache_read,
 			"cache_hit_pct": round(cache_read * 100.0 / total_in, 1) if total_in else 0.0,
@@ -1672,15 +1773,16 @@ def _collect_snapshot(live=None):
 		"by_provider": by_provider,
 		"by_activity": sorted(by_activity.items(), key=lambda kv: -kv[1])[:30],
 		"activity_ranges": _activity_ranges(stats_rows),
-		"usage_windows": usage_reports["windows"],
+		"usage_windows": usage_windows,
 		"hourly_tokens_24h": hourly_all,
 		"hourly_tokens_24h_by_provider": hourly_by_prov,
 		"token_usage_30d_by_provider": token_usage_30d_by_prov,
 		"token_usage_24h_15min_by_provider": token_usage_15min_by_prov,
-		"tokens_by_task_group": usage_reports["by_task_group"],
+		"tokens_by_task_group": task_groups,
 		"tokens_by_agent": usage_reports["by_agent"],
 		"tokens_by_agent_over_window": usage_reports["by_agent_over_window"],
 		"improvement_notes_detail": improvement_notes_detail,
+		"model_feedback": _cached_part("model_feedback", _file_sig(M.LEDGER), lambda: M._submod("model_feedback").table()),
 		"provider_self_test": self_test,
 		"sqlite": sqlite_stats,
 		"guard_savings": _guard_savings(),
@@ -2032,6 +2134,25 @@ def _reset_task(tid):
 	except (OSError, ValueError, subprocess.TimeoutExpired) as ex:
 		return False, f"Could not reset task: {ex}"
 	return True, f"T{n} reopened."
+
+
+def _block_task_on_question(tid, qid=None, title=None, text=None):
+	"""Run the ledger's t-block with the claimed master session, including q-add for a new question."""
+	env, _ = _master_env()
+	script = (
+		"import json, sys\n"
+		"sys.path.insert(0, sys.argv[1])\n"
+		"import master\n"
+		"n, qid, title, text = json.load(sys.stdin)\n"
+		"master._submod('ledger').t_block(n, 'Q%d' % qid if qid else None, "
+		"question=(title, text) if qid is None else None, require_question=qid)\n"
+	)
+	try:
+		proc = subprocess.run([sys.executable, "-I", "-c", script, KIT_DIR], input=json.dumps([tid, qid, title, text]),
+		                      cwd=M.PROJECT, env=env, capture_output=True, timeout=20, **PC.text_kwargs())
+	except (OSError, subprocess.TimeoutExpired) as ex:
+		return False, f"Could not block task: {ex}"
+	return proc.returncode == 0, (proc.stderr if proc.returncode and proc.stderr else proc.stdout).strip()
 
 
 def _pause_task(tid, resume=False):
@@ -2428,15 +2549,16 @@ def _queue_kit_upgrade():
 
 
 _AUTO_RESTART_SECONDS = 5
+_VERSION_CHECK_SECONDS = 30
 
 
 def _kit_signature():
-	"""The changed-state of the kit: path, size and modification time of VERSION and of every *.py under the kit folder."""
+	"""The path, size and modification time of the Python files under the kit folder."""
 	sig = []
 	for base, dirs, files in os.walk(KIT_DIR):
-		dirs[:] = [d for d in dirs if d != "__pycache__"]
+		dirs[:] = [d for d in dirs if d not in ("__pycache__", ".state")]
 		for name in files:
-			if name == "VERSION" or name.endswith(".py"):
+			if name.endswith(".py"):
 				path = os.path.join(base, name)
 				try:
 					st = os.stat(path)
@@ -2446,30 +2568,82 @@ def _kit_signature():
 	return sorted(sig)
 
 
-def _watch_kit_files(srv, command, restarting, shutting_down, write_lock, interval=None):
-	"""Restart this server on the same port when the kit files changed. A change that stays the same for one more check (the install
-	is finished) must pass `dashboard.py --json` on the new code; a failure is logged and the current server keeps serving until
-	the files change again. It waits while an install is pending. `SESSION_MASTER_DASHBOARD_AUTO_RESTART=0` switches it off."""
-	interval = interval or _AUTO_RESTART_SECONDS
+def _restart_error(ctx, target, reason):
+	"""Show a failed automatic restart in the log and on the dashboard."""
+	ctx["restart_error"] = "Dashboard restart for %s failed: %s" % (target, reason)
+	print(ctx["restart_error"], file=sys.stderr, flush=True)
+
+
+def _check_restart(command, sources=()):
+	"""Compile the supplied sources without writing bytecode, then exercise startup on disk."""
+	for path, _size, _mtime in sources:
+		with open(path, "rb") as f:
+			compile(f.read(), path, "exec")
+	subprocess.run(command + ["--json"], stdout=subprocess.DEVNULL, timeout=60, check=True)
+
+
+def _watch_kit_files(srv, ctx, attempted):
+	"""Watch VERSION at most twice a minute and retain the existing watch for local source edits."""
 	known, pending = _kit_signature(), None
-	while not shutting_down.is_set() and not restarting.is_set():
-		time.sleep(interval)
-		cur = _kit_signature()
-		if cur == known or M.install_pending():
-			pending = None
-		elif cur != pending:
-			pending = cur
-		else:
-			try:
-				subprocess.run(command + ["--json"], stdout=subprocess.DEVNULL, timeout=60, check=True)
-			except (OSError, subprocess.SubprocessError):
-				print("dashboard: kit files changed but the new code failed its startup check; the current server keeps running", file=sys.stderr)
-				known, pending = cur, None
-				continue
-			with write_lock:
-				restarting.set()
-			srv.shutdown()
+	version_stamp = ctx["version_stamp"]
+	latest = ctx.get("observed_version", ctx["kit_version"])
+	pending_version = None
+	restarting, shutting_down = ctx["restarting"], ctx["shutting_down"]
+	now = time.monotonic()
+	next_files, next_version = now + _AUTO_RESTART_SECONDS, now + _VERSION_CHECK_SECONDS
+	while not restarting.is_set() and not shutting_down.wait(max(0, min(next_files, next_version) - time.monotonic())):
+		if restarting.is_set():
 			return
+		now = time.monotonic()
+		version = None
+		installing = M.install_pending()
+		if now >= next_version:
+			next_version = now + _VERSION_CHECK_SECONDS
+			version_stamp = _file_sig(*M.VERSION_PATHS)
+			ctx["version_stamp"] = version_stamp
+			latest = M.kit_version()
+			ctx["observed_version"] = latest
+			candidate = latest if not installing and latest not in (ctx["kit_version"], M.VERSION_FALLBACK) else None
+			if candidate and candidate == pending_version and candidate not in attempted:
+				version = candidate
+			pending_version = candidate
+		if installing:
+			pending = pending_version = None
+		if now >= next_files:
+			next_files = now + _AUTO_RESTART_SECONDS
+			cur = _kit_signature()
+		else:
+			cur = None
+		if version is None:
+			if cur is None:
+				continue
+			if installing or latest != ctx["kit_version"] or _file_sig(*M.VERSION_PATHS) != version_stamp or cur == known:
+				pending = None
+				continue
+			if cur != pending:
+				pending = cur
+				continue
+		else:
+			cur = cur if cur is not None else _kit_signature()
+		error = None
+		try:
+			_check_restart(ctx["command"], cur if version else ())
+		except (OSError, SyntaxError, ValueError, subprocess.SubprocessError) as ex:
+			error = str(ex)
+		if M.install_pending() or _file_sig(*M.VERSION_PATHS) != version_stamp or _kit_signature() != cur:
+			pending = pending_version = None
+			continue
+		if version:
+			attempted.add(version)
+		if error is not None:
+			_restart_error(ctx, version or "changed kit files", error)
+			known, pending = cur, None
+			continue
+		if not restarting.is_set() and not shutting_down.is_set():
+			ctx["restart_version"] = version
+			restarting.set()
+			srv.shutdown()
+		return
 
 
 def _handle_server_error(srv, request, client_address):
@@ -2489,10 +2663,58 @@ class _DashboardServer(ThreadingHTTPServer):
 	"""ThreadingHTTPServer whose port bind is exclusive on every platform (Windows would otherwise let two servers share a port)."""
 	allow_reuse_address = not PC.is_windows()
 
+	def __init__(self, address, handler):
+		"""Track requests independently of the daemon threads so restart can drain them with a deadline."""
+		self._active = set()
+		self._request_done = threading.Condition()
+		self.ready = None
+		super().__init__(address, handler)
+
 	def server_bind(self):
 		"""Bind exclusively (see platform_compat.exclusive_bind)."""
 		PC.exclusive_bind(self.socket)
 		super().server_bind()
+
+	def process_request(self, request, address):
+		"""Register an accepted request before starting its worker."""
+		with self._request_done:
+			self._active.add(request)
+		try:
+			super().process_request(request, address)
+		except BaseException:
+			self._finished(request)
+			raise
+
+	def process_request_thread(self, request, address):
+		"""Release the request from the restart drain after the response or disconnect."""
+		try:
+			super().process_request_thread(request, address)
+		finally:
+			self._finished(request)
+
+	def _finished(self, request):
+		"""Wake a draining listener when a worker finishes."""
+		with self._request_done:
+			self._active.discard(request)
+			self._request_done.notify_all()
+
+	def drain(self, timeout=5):
+		"""Give requests time to finish once the listener is closed, then release any remaining connections."""
+		with self._request_done:
+			self._request_done.wait_for(lambda: not self._active, timeout=timeout)
+			for request in self._active:
+				try:
+					request.shutdown(socket.SHUT_RDWR)
+				except OSError:
+					pass
+				request.close()
+
+	def service_actions(self):
+		"""Signal readiness once the replacement has entered the request loop."""
+		if self.ready:
+			path, version = self.ready
+			PC.state_files().write_file(path, version, fsync=False)
+			self.ready = None
 
 
 def _start_port():
@@ -2501,6 +2723,20 @@ def _start_port():
 		return int(os.environ.get("SESSION_MASTER_DASHBOARD_START_PORT") or DEFAULT_PORT)
 	except ValueError:
 		return DEFAULT_PORT
+
+
+def _last_port(path):
+	"""Read the last bound port, ignoring missing, damaged and out-of-range values."""
+	try:
+		with open(path, "rb") as f:
+			raw = f.read(17)
+		if len(raw) <= 16 and raw.strip().isdigit():
+			port = int(raw)
+			if 1 <= port <= 65535:
+				return port
+	except OSError:
+		pass
+	return None
 
 
 def _port_holder(port):
@@ -2514,13 +2750,15 @@ def _port_holder(port):
 		return ""
 
 
-def _bind_server(handler, port):
-	"""Return a bound server. PORT None: the first free port from the start port (at most 100 tried, each bound directly). A given PORT is
+def _bind_server(handler, port, remembered=None, restoring=False):
+	"""Return a bound server. PORT None: try REMEMBERED, then search from the start port (at most 100 search candidates). A given PORT is
 	retried for $SESSION_MASTER_DASHBOARD_BIND_WAIT seconds (default 3, the old process of a restart may still hold it), then the
-	function prints one line on stderr and exits with code 1."""
+	function prints one line on stderr and exits with code 1. RESTORING keeps retrying the previously bound port."""
 	if port is None:
 		first = _start_port()
-		for candidate in range(first, first + PORT_SEARCH_COUNT):
+		candidates = [remembered] if remembered is not None else []
+		candidates.extend(p for p in range(first, first + PORT_SEARCH_COUNT) if p != remembered)
+		for candidate in candidates:
 			try:
 				return _DashboardServer(("127.0.0.1", candidate), handler)
 			except OSError:
@@ -2536,7 +2774,7 @@ def _bind_server(handler, port):
 		try:
 			return _DashboardServer(("127.0.0.1", port), handler)
 		except OSError as ex:
-			if time.time() >= deadline:
+			if not restoring and time.time() >= deadline:
 				print(f"dashboard: port {port} is already in use or cannot be bound ({ex}){_port_holder(port)}; give another --port or none to take the next free one", file=sys.stderr)
 				sys.exit(1)
 			time.sleep(0.2)
@@ -2562,8 +2800,8 @@ def running_dashboard():
 	return None
 
 
-def serve(port=None):
-	"""Run the dashboard HTTP server on 127.0.0.1:`port` until it is shut down or restarted; PORT None takes the first free port from 8765.
+def serve(port=None, args=()):
+	"""Run the dashboard HTTP server until shut down or restarted; PORT None tries the last port before searching from 8765.
 
 	Serves the page at `/v2/dashboard` (`/` and `/v2` redirect there) and the REST API `/api/v2`, plus `/api/server-id` and the favicon; requests with a foreign Host header are refused.
 	"""
@@ -2572,9 +2810,14 @@ def serve(port=None):
 	shutting_down = threading.Event()
 	write_lock = threading.Lock()
 	command = [sys.executable, "-I", os.path.abspath(__file__)]
+	ready_file = PC.replacement_ready_file()
+	if ready_file and M.install_pending():
+		sys.exit("dashboard: installation resumed before the replacement could start")
+	version_stamp, kit_version = _file_sig(*M.VERSION_PATHS), M.kit_version()
 	api_v2 = _load("dashboard_api_v2")	# the page + /api/v2 REST API (DASHBOARD-API.md)
 	api_v2.bind(globals())
-	v2_ctx = {"server_id": server_id, "command": command, "write_lock": write_lock, "restarting": restarting, "shutting_down": shutting_down}
+	v2_ctx = {"server_id": server_id, "kit_version": kit_version, "version_stamp": version_stamp, "command": command, "write_lock": write_lock,
+	          "restarting": restarting, "shutting_down": shutting_down}
 
 	class Handler(BaseHTTPRequestHandler):
 		"""Request handler of the dashboard: the page, the REST API and the favicon."""
@@ -2648,39 +2891,72 @@ def serve(port=None):
 				return
 			self._send_json(404, {"ok": False, "error": "not found"})
 
-	srv = _bind_server(Handler, port)
-	port = srv.server_port
-	srv.handle_error = lambda request, client_address: _handle_server_error(srv, request, client_address)
-	print(f"session-master dashboard listening on http://127.0.0.1:{port}{api_v2.PAGE_PATH}  (REST API: /api/v2; Ctrl-C to stop)")
-	# The server records its own pid, so `dashboard --stop` finds it after a restart that changed the process (Windows child start).
-	pidfile = os.path.join(KIT_DIR, ".state", f"dashboard-{srv.server_port}.pid")
-	try:
-		os.makedirs(os.path.dirname(pidfile), exist_ok=True)
-		with open(pidfile, "w", encoding="utf-8") as pf:
-			pf.write(str(os.getpid()))
-	except OSError:
-		pass
-	if os.environ.get("SESSION_MASTER_DASHBOARD_AUTO_RESTART") != "0":
-		threading.Thread(target=_watch_kit_files, args=(srv, command, restarting, shutting_down, write_lock), daemon=True).start()
-	try:
-		srv.serve_forever()
-	except KeyboardInterrupt:
-		pass
-	finally:
-		srv.server_close()
+	port_path = os.path.join(M.STATE, "dashboard-port")
+	attempted = set()
+	restoring = False
+	while True:
+		srv = _bind_server(Handler, port, _last_port(port_path) if port is None else None, restoring=restoring)
+		port = srv.server_port
 		try:
-			with open(pidfile, encoding="utf-8") as pf:
-				if pf.read().strip() == str(os.getpid()):
-					os.remove(pidfile)
+			PC.state_files().write_file(port_path, str(port) + "\n")
 		except OSError:
 			pass
-	if restarting.is_set() and not shutting_down.is_set():
-		# Preserve the interpreter, project environment and actual bound port. No command comes from the request.
-		argv = command + ["--port", str(srv.server_port)]
-		PC.exec_replace(argv)
+		srv.handle_error = lambda request, client_address: _handle_server_error(srv, request, client_address)
+		print(f"session-master dashboard listening on http://127.0.0.1:{port}{api_v2.PAGE_PATH}  (REST API: /api/v2; Ctrl-C to stop)", flush=True)
+		pidfile = os.path.join(KIT_DIR, ".state", f"dashboard-{port}.pid")
+		try:
+			os.makedirs(os.path.dirname(pidfile), exist_ok=True)
+			with open(pidfile, "w", encoding="utf-8") as pf:
+				pf.write(str(os.getpid()))
+		except OSError:
+			pass
+		if ready_file:
+			srv.ready = (ready_file, v2_ctx["kit_version"])
+			ready_file = None
+		if M.CONFIG.get("dashboard_auto_restart", True) and os.environ.get("SESSION_MASTER_DASHBOARD_AUTO_RESTART") != "0":
+			threading.Thread(target=_watch_kit_files, args=(srv, v2_ctx, attempted), daemon=True).start()
+		try:
+			srv.serve_forever()
+		except KeyboardInterrupt:
+			shutting_down.set()
+		finally:
+			srv.server_close()
+			srv.drain()
+			try:
+				with open(pidfile, encoding="utf-8") as pf:
+					if pf.read().strip() == str(os.getpid()):
+						os.remove(pidfile)
+			except OSError:
+				pass
+		if not restarting.is_set() or shutting_down.is_set():
+			return
+		argv = command + list(args)
+		if "--port" in args:
+			argv[len(command) + args.index("--port") + 1] = str(port)
+		else:
+			argv += ["--port", str(port)]
+		automatic = "restart_version" in v2_ctx
+		version = v2_ctx.pop("restart_version", None)
+		if M.install_pending() or (automatic and _file_sig(*M.VERSION_PATHS) != v2_ctx["version_stamp"]):
+			attempted.discard(version)
+			restarting.clear()
+			restoring = True
+			continue
+		print("dashboard: restarting on port %s%s" % (port, " for kit " + version if version else ""), file=sys.stderr, flush=True)
+		if not version:
+			PC.exec_replace(argv)
+			return
+		try:
+			PC.start_replacement(argv, M.STATE, version)
+			return
+		except OSError as ex:
+			_restart_error(v2_ctx, version, str(ex))
+			restarting.clear()
+			restoring = True
+
 
 def main(argv=None):
-	"""Command line entry point: `--json`, `--self-test` or serve on `--port` (default: the first free port from 8765; a running dashboard of this kit is only announced)."""
+	"""Command line entry point: `--json`, `--self-test` or serve on `--port` (default: last port, then search from 8765)."""
 	a = list(sys.argv[1:] if argv is None else argv)
 	if "--help" in a or "-h" in a:
 		print("Session Master Kit " + M.kit_version())
@@ -2706,7 +2982,7 @@ def main(argv=None):
 		if running:
 			print(f"dashboard already running (pid {running[1]}): http://127.0.0.1:{running[0]}/v2/dashboard")
 			return 0
-	serve(port)
+	serve(port, a)
 	return 0
 
 

@@ -234,14 +234,15 @@ class LoopPush(unittest.TestCase):
 		self.assertTrue(first)
 		self.assertIsNone(self.run_in(self.stop, {})[0], "same stop nudge is not repeated within 30 s")
 
-	def test_no_push_when_unverified_paused_or_low_quota(self):
-		"""Check: no push when unverified paused or low quota."""
+	def test_prompt_skips_unverified_and_paused_owners_and_names_low_quota(self):
+		"""Only a verified, unpaused owner sees the waiting tasks and low-quota reason."""
 		self.master.owner_state.return_value = "unknown"
 		self.assertIsNone(self.run_in(self.prompt, "hi", {})[0])
 		self.master.owner_state.return_value = "alive"
 		self.snapshot["probe"]["remaining_pct"] = 3
 		self.cache.write_text(json.dumps(self.snapshot))
-		self.assertIsNone(self.run_in(self.prompt, "hi", {})[0])
+		self.assertEqual(self.run_in(self.prompt, "hi", {})[0], ["task loop: waiting T6, T1 — quota low or unconfirmed"])
+		self.assertIsNone(self.run_in(self.stop, {})[0])
 		self.snapshot["probe"]["remaining_pct"] = 80
 		self.cache.write_text(json.dumps(self.snapshot))
 		self.run_in(self.cmds["task-loop"], ["stop"])
@@ -419,10 +420,10 @@ class Hardening(unittest.TestCase):
 		                                                    "tasks": [6]}]))
 		self.master.proc_alive = lambda e: True
 		lines = self.run_in(self.prompt, "hi", {})[0]
-		self.assertTrue(any("1 pending, 1 agents running, 5 free slots: start T1 " in l for l in lines), lines)
+		self.assertTrue(any("1 pending, 1 agents running, no limit: start T1 " in l for l in lines), lines)
 		self.master.proc_alive = lambda e: False
 		lines = self.run_in(self.prompt, "hi", {})[0]
-		self.assertTrue(any("2 pending, 0 agents running, 6 free slots: start T6, T1 " in l for l in lines), lines)
+		self.assertTrue(any("2 pending, 0 agents running, no limit: start T6, T1 " in l for l in lines), lines)
 		self.assertTrue(any(l.startswith("agent job-o orphaned") and "T6 still open" in l for l in lines), lines)
 		self.assertFalse(any(l.startswith("agent job-o") for l in self.run_in(self.prompt, "hi", {})[0]), "nudged once")
 

@@ -176,8 +176,10 @@ def check_database(path, dry=False, limit=DB_CHECK_S):
 
 
 def part_health(conf, dry, now):
-	"""Check ledger, databases, state folder and free disk space (warnings only); repair the search indexes and their watcher."""
-	actions, warnings = [], []
+	"""Check ledger, databases, state folder, disk space and tier models. Repair the search indexes and their watcher."""
+	settings = M.P.saved_settings(M.STATE, M.CONFIG)
+	M.P.model_tier_efforts(M.CONFIG, settings)
+	actions, warnings = [], list(M.P.tier_model_warnings(M.CONFIG, settings))
 	L = M._submod("ledger")
 	try:
 		bad = len(L.ledger_damaged_lines())
@@ -213,6 +215,7 @@ def part_health(conf, dry, now):
 			warnings += found
 		except Exception as ex:	# the warnings above stay
 			warnings.append("%s failed: %s" % (what, " ".join(str(ex).split()) or type(ex).__name__))
+	actions += M._submod("model_feedback").maintain(dry, now)
 	return actions, warnings
 
 

@@ -83,6 +83,25 @@ class Setup(unittest.TestCase):
             self.assertEqual(self.settings.read_text(), invalid)
             self.assertFalse((self.project / "session-master-kit").exists())
 
+    def test_devin_desktop_hooks(self):
+        """Detect Devin Desktop and merge its standalone hooks file alongside Cascade's."""
+        (Path(self.env["HOME"]) / ".devin").mkdir()
+        rel = ".devin/hooks.v1.json"
+        self.assertIn(rel, self.setup("--dry-run").replace("\\", "/"))
+        path = self.project / rel
+        path.parent.mkdir()
+        custom = {"matcher": "^exec$", "hooks": [{"type": "command", "command": "custom"}]}
+        initial = json.dumps({"PreToolUse": [custom]}).encode()
+        path.write_bytes(initial)
+        self.setup("--provider", "devin-desktop", "--provider", "windsurf", "--yes")
+        updated = json.loads(path.read_bytes())
+        self.assertNotIn("hooks", updated)
+        self.assertEqual(updated["PreToolUse"][0]["hooks"][0], custom["hooks"][0])
+        self.assertIn("master.py hook", updated["PreToolUse"][0]["hooks"][1]["command"])
+        self.assertEqual(path.with_suffix(".json.bak").read_bytes(), initial)
+        self.assertTrue((self.project / ".windsurf/hooks.json").is_file())
+        self.assertEqual(self.setup("--provider", "devin-desktop", "--yes").count("unchanged "), 1)
+
     @unittest.skipIf(os.name == "nt", "symlink permissions vary on Windows")
     def test_no_symlink_escape(self):
         """Check: no symlink escape."""

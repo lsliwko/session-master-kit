@@ -1,0 +1,203 @@
+"""Validate and discover raster pictures attached to questions."""
+from functools import lru_cache
+import hashlib
+import os
+from pathlib import Path
+import re
+
+PC = M.PC
+MAX_BYTES = 64 * 1024 * 1024
+FOLDER_LIMIT = 12
+_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+          ".gif": "image/gif", ".webp": "image/webp"}
+_REFERENCES = re.compile(r"""(?:^|[\s(\[=>,;])(?:`([^`\r\n]+)`|"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s`'"<>()\[\]{},;]+))""")
+
+
+@lru_cache(maxsize=8)
+def _roots(project, home):
+	"""Resolve trusted project and home anchors, leaving every referenced component unchecked until the safe open."""
+	project_root = os.path.realpath(project)
+	desktop_root = os.path.join(os.path.realpath(home), "Desktop")
+	roots = [(os.path.join(home, "Desktop"), desktop_root), (desktop_root, desktop_root)]
+	if not M.P.is_home_or_parent(project_root):
+		roots.extend(((project, project_root), (project_root, project_root)))
+	return roots
+
+
+def _scoped_path(project, reference):
+	"""Resolve a literal path under the project or Desktop before opening any of its components."""
+	if not reference or any(ord(c) < 32 for c in reference) or "://" in reference:
+		raise ValueError("invalid picture path")
+	if reference.startswith(("~/", "~\\")):
+		reference = os.path.expanduser(reference)
+	if ".." in Path(reference).parts:
+		raise ValueError("picture paths cannot contain '..'")
+	path = os.path.normpath(os.path.join(project, reference))
+	for root, anchor in _roots(project, os.path.expanduser("~")):
+		try:
+			if os.path.normcase(os.path.commonpath([path, root])) == os.path.normcase(root):
+				return os.path.normpath(os.path.join(anchor, os.path.relpath(path, root)))
+		except ValueError:
+			continue
+	raise ValueError("picture must be inside the project or Desktop")
+
+
+def _media_type(header):
+	"""Identify the allowed formats by their signatures."""
+	if header.startswith(b"\x89PNG\r\n\x1a\n"):
+		return "image/png"
+	if header.startswith(b"\xff\xd8\xff"):
+		return "image/jpeg"
+	if header.startswith((b"GIF87a", b"GIF89a")):
+		return "image/gif"
+	if header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+		return "image/webp"
+	return None
+
+
+def _check_picture(f, path):
+	"""Check the opened file and return its media type and size, with the stream at offset zero."""
+	expected = _TYPES.get(Path(path).suffix.lower())
+	if not expected:
+		raise ValueError("use a PNG, JPG, JPEG, GIF or WebP picture")
+	size = os.fstat(f.fileno()).st_size
+	if size > MAX_BYTES:
+		raise ValueError("picture exceeds 64 MB")
+	mime = _media_type(f.read(12))
+	f.seek(0)
+	if mime != expected:
+		raise ValueError("file contents do not match the picture extension")
+	return mime, size
+
+
+def _dimensions(f, mime):
+	"""Read dimensions that are readily available in the picture header."""
+	data = f.read(32 if mime != "image/jpeg" else 65536)
+	if mime == "image/png" and data[12:16] == b"IHDR" and len(data) >= 24:
+		return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+	if mime == "image/gif" and len(data) >= 10:
+		return int.from_bytes(data[6:8], "little"), int.from_bytes(data[8:10], "little")
+	if mime == "image/webp" and len(data) >= 30:
+		if data[12:16] == b"VP8X":
+			return 1 + int.from_bytes(data[24:27], "little"), 1 + int.from_bytes(data[27:30], "little")
+		if data[12:16] == b"VP8 " and data[23:26] == b"\x9d\x01\x2a":
+			return int.from_bytes(data[26:28], "little") & 0x3fff, int.from_bytes(data[28:30], "little") & 0x3fff
+		if data[12:16] == b"VP8L" and data[20] == 0x2f:
+			bits = int.from_bytes(data[21:25], "little")
+			return 1 + (bits & 0x3fff), 1 + ((bits >> 14) & 0x3fff)
+	if mime == "image/jpeg":
+		i = 2
+		while i + 8 < len(data) and data[i] == 0xff:
+			marker = data[i + 1]
+			if marker == 0xff:
+				i += 1
+				continue
+			length = int.from_bytes(data[i + 2:i + 4], "big")
+			if marker in (0xda, 0xd9) or length < 2:
+				break
+			if marker in (0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf) and length >= 7:
+				return int.from_bytes(data[i + 7:i + 9], "big"), int.from_bytes(data[i + 5:i + 7], "big")
+			i += 2 + length
+	return None
+
+
+def validate(project, paths):
+	"""Validate all CLI attachments before a write, preserving their first occurrence."""
+	checked = []
+	for raw in paths:
+		try:
+			path = _scoped_path(project, raw)
+			with PC.picture_path(path) as f:
+				_check_picture(f, path)
+		except FileNotFoundError:
+			raise ValueError("--picture %s: file does not exist or is unavailable" % raw)
+		except (OSError, ValueError) as ex:
+			raise ValueError("--picture %s: %s" % (raw, ex))
+		if path not in checked:
+			checked.append(path)
+	return checked
+
+
+def _mentioned(project, text):
+	"""Extract literal path tokens, allowing quoted spaces and Markdown code spans or links."""
+	for match in _REFERENCES.finditer(text):
+		code, double, single, bare = match.groups()
+		raw = code or double or single or bare.rstrip(".!?:")
+		is_file = Path(raw).suffix.lower() in _TYPES
+		start, end = match.span(4)
+		folder_name = bare and (re.search(r"\b(?:folder|directory)\s+$", text[max(0, start - 32):start], re.I)
+		                       or re.match(r"\s+(?:folder|directory)\b", text[end:end + 32], re.I))
+		if is_file or code or double or single or "/" in raw or "\\" in raw or folder_name:
+			try:
+				yield _scoped_path(project, raw), is_file
+			except ValueError:
+				continue
+
+
+def _picture_info(path, index, dimensions):
+	"""Return metadata for a current, validated picture."""
+	try:
+		with PC.picture_path(path) as f:
+			mime, _ = _check_picture(f, path)
+			size = _dimensions(f, mime) if dimensions else None
+	except (OSError, ValueError):
+		return None
+	row = {"index": index, "name": os.path.basename(path), "available": True}
+	if size and all(size):
+		row.update(width=size[0], height=size[1])
+	return row
+
+
+def entries(project, text, attached, dimensions=False):
+	"""Yield (metadata, path) in display order with stable indices if one picture disappears."""
+	paths = {}
+	folders = {}
+	for path, is_file in _mentioned(project, text):
+		if is_file:
+			paths[path] = False
+		else:
+			folders[path] = None
+	for raw in attached:
+		try:
+			paths[_scoped_path(project, raw)] = True
+		except ValueError:
+			continue
+	for index, (path, explicit) in enumerate(paths.items()):
+		row = _picture_info(path, index, dimensions)
+		if row is not None or explicit:
+			yield row or {"index": index, "name": os.path.basename(path), "available": False}, path
+	used = set(paths)
+	indices = set()
+	for folder in folders:
+		try:
+			with PC.picture_path(folder, directory=True) as names:
+				names = sorted(names)
+		except (OSError, ValueError):
+			continue
+		count = 0
+		for name in names:
+			path = os.path.join(folder, name)
+			if path in used or Path(name).suffix.lower() not in _TYPES:
+				continue
+			# Separate directory indices from direct references and keep them stable across directory edits.
+			index = (1 << 48) + int.from_bytes(hashlib.sha256(os.fsencode(path)).digest()[:6], "big")
+			if index in indices:
+				continue
+			row = _picture_info(path, index, dimensions)
+			if row is not None:
+				used.add(path)
+				indices.add(index)
+				yield row, path
+				count += 1
+				if count == FOLDER_LIMIT:
+					break
+
+
+def read(path):
+	"""Return the bytes and MIME type, validating the opened file again before serving."""
+	with PC.picture_path(path) as f:
+		mime, size = _check_picture(f, path)
+		body = f.read(size + 1)
+	if len(body) != size or _media_type(body) != mime:
+		raise ValueError("picture changed during read")
+	return body, mime

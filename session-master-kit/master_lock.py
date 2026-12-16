@@ -418,20 +418,8 @@ def install_pending(kit_dir=None):
 
 
 def find_project():
-	"""10.0.0: master.py in <project>/session-master-kit/ -> <project> (independent of cwd, so imported tools resolve the same project).
-	Other locations: $SESSION_MASTER_PROJECT_DIR and provider-specific compatibility aliases, else nearest folder above cwd with project markers."""
-	if os.path.basename(KIT_DIR) == KIT_FOLDER:
-		return os.path.dirname(KIT_DIR)
-	p = P.env_project_dir()
-	if p:
-		return p
-	d = os.getcwd()
-	markers = [".git"] + P.project_dirs()
-	while d != os.path.dirname(d):
-		if any(os.path.isdir(os.path.join(d, m)) for m in markers):
-			return d
-		d = os.path.dirname(d)
-	return os.getcwd()
+	"""Return the installed or discovered project from the shared provider registry."""
+	return P.project_dir(KIT_DIR)
 
 
 def config_paths(project=None, kit_dir=None):

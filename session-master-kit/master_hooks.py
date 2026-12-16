@@ -23,6 +23,14 @@ def hook():
 	except Exception:
 		pass
 	default_dec = P.shell_default(proto, data, CONFIG) or "allow"
+	command = (data.get("tool_input") or {}).get("command")
+	if data.get("tool_name") == "Bash" and CONFIG.get("index_hints", True) and isinstance(command, str) and re.search(r"\b(?:[ef]?grep|rg)\s", command):
+		try:
+			hint = _submod("index_use").hint(data)
+			if hint:
+				return _submod("index_use").emit_hint(proto, hint, allow, default_dec)
+		except Exception:
+			pass
 	return P.emit_pre_tool_result(proto, allow_reason=("plugin " + "; ".join(allow)) if allow else None, default_decision=default_dec)
 
 
@@ -236,8 +244,10 @@ def agent_hook():
 		return
 	job = os.path.splitext(os.path.basename(status))[0]
 	me = session_pid()
+	prov = P.protocol_owner(proto)
+	effort = inp.get("effort")
 	agent_add(session_owner_name(me), job, (inp.get("description") or job)[:120], status, agent_id=_find_agent_id(resp), me=me,
-	          by="agent-hook", quiet=True)
+	          by="agent-hook", quiet=True, effort=effort if prov and effort in prov.EFFORT_LEVELS else None)
 	if os.environ.get("MASTER_NO_CAFFEINE") != "1":
 		try:
 			caffeine(60, quiet=True)

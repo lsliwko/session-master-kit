@@ -30,7 +30,7 @@ class TestRouting(unittest.TestCase):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        stack.enter_context(mock.patch.dict(os.environ, {"HOME": str(self.root), "XDG_DATA_HOME": str(self.root),
+        stack.enter_context(mock.patch.dict(os.environ, {"HOME": str(self.root), "USERPROFILE": str(self.root), "XDG_DATA_HOME": str(self.root),
             "SESSION_MASTER_DIR": str(self.root), "MASTER_LEDGER_FILE": str(self.root / "ledger.jsonl")}, clear=True))
         self.d = load("dashboard")
         self.p = self.d.P
@@ -43,6 +43,11 @@ class TestRouting(unittest.TestCase):
         self.d._detect_provider_available = lambda pid: False
         self.p.probe_ollama_models = lambda: ("empty", [])
         self.settings = self.root / "general-settings.json"
+
+    def test_ollama_manifests_without_home(self):
+        """Unavailable home-directory metadata leaves the list of local manifests empty."""
+        with mock.patch.object(Path, "expanduser", side_effect=RuntimeError("home unavailable")):
+            self.assertEqual(self.p.provider("ollama").offered_models(), [])
 
     def test_opencode(self):
         """Check: opencode."""

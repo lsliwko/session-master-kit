@@ -3,10 +3,14 @@
 'use strict';
 
 const API = '/api/v2';
+const PAGE_VERSION = document.querySelector('meta[name="smk-page-version"]')?.content;
+const VERSION_CHECK_MS = 60000;
 const LIBS = { Alpine: 'Alpine.js', bootstrap: 'Tabler', echarts: 'ECharts', Sortable: 'SortableJS' };
 const CDN_HOST = 'cdn.jsdelivr.net';
 const charts = new Map();	// chart DOM id -> ECharts instance (kept outside Alpine's reactive state)
 const LIVE = ['context', 'tasks', 'questions', 'processes', 'locks'];	// panels the server answers without statistics (LIVE_PANELS of the API)
+const VIEW_FILTERS = [['tasks', 'project', ''], ['activities', 'model', 'all']];
+let viewPatch = {}, viewTimer, viewWrite = Promise.resolve();
 let opener = null;	// element that had the focus before the dialog opened; gets it back when the dialog closes
 if (!window.bootstrap && window.tabler) window.bootstrap = window.tabler.bootstrap;	// Tabler's bundle exports Bootstrap as tabler.bootstrap
 
@@ -84,7 +88,11 @@ function hint(kind, value) {
   const key = String(value == null ? '' : value).toLowerCase();
   return (HINTS[kind] || {})[key] || cap(kind) + ': ' + cap(key);
 }
-function fmtUsd(n) { return '$' + Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+function fmtUsd(n) {
+  const value = Number(n);
+  if (n == null || Number.isNaN(value)) return '—';
+  return '$' + value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
 function total(rows, key) { return (rows || []).reduce(function (sum, r) { return sum + Number(r[key] || 0); }, 0); }
 // Session start as stored (UTC, no zone) shown in the browser's local time as YYYY-MM-DD HH:MM; anything unparseable stays as it is.
 function fmtStart(s) {
@@ -93,6 +101,15 @@ function fmtStart(s) {
   if (isNaN(d.getTime())) return raw;
   const p = function (n) { return (n < 10 ? '0' : '') + n; };
   return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+// The last compaction tooltip uses the known details only.
+function compactionTitle(last) {
+  if (!last) return null;
+  const details = [];
+  if (last.timestamp) details.push(fmtStart(last.timestamp));
+  if (last.pre_tokens != null) details.push(last.pre_tokens.toLocaleString() + ' tokens before');
+  if (last.post_tokens != null) details.push(last.post_tokens.toLocaleString() + ' tokens after');
+  return details.length ? 'Last compaction · ' + details.join(' · ') : null;
 }
 // Time left until a quota reset: "resets in 2 d 19 h", "reset is due" when it has passed, '' when the time cannot be read.
 // The server writes its local time without a zone; a number is epoch seconds.
@@ -162,21 +179,27 @@ const PANELS = [
   { id: 'processes', title: 'Processes' },
   { id: 'locks', title: 'File locks', height: 'small' },
   { id: 'sqlite', title: 'SQLite', wide: true },
+  { id: 'models', title: 'Agent results by model', wide: true },
 ];
 
 // Default panel order: what runs and what waits first, statistics below. A panel order saved in the browser wins.
-const ORDER = ['context', 'questions', 'tasks', 'processes', 'notes', 'locks', 'providers', 'efficiency', 'task-groups', 'agents', 'activities', 'usage-recent', 'usage-history', 'sqlite'];
+const ORDER = ['context', 'questions', 'tasks', 'processes', 'notes', 'locks', 'providers', 'efficiency', 'task-groups', 'agents', 'models', 'activities', 'usage-recent', 'usage-history', 'sqlite'];
 const OVERVIEW = ['context', 'questions', 'tasks', 'providers'];	// panel data behind the strip at the top and the tab title; read also while such a panel is hidden
 
-// State filter of the Tasks panel. A state belongs to the group that lists it, every other state to Active.
+// State filter of the Tasks panel.
+const QUESTION_BLOCK_LABEL = 'Blocked (question)';
 const TASK_GROUPS = [
   { id: 'active', label: 'Active', hint: 'Running, in review or not started' },
+  { id: 'question', label: QUESTION_BLOCK_LABEL, hint: 'Blocked until an open question is answered or closed' },
   { id: 'waiting', label: 'Waiting', states: ['blocked'], hint: 'Blocked until a problem is solved or a provider can be used' },
   { id: 'paused', label: 'Paused', states: ['paused', 'postrelease'], hint: 'Paused, also until the next release' },
   { id: 'prerelease', label: 'Pre-release', states: ['prerelease'], hint: 'Finished, waits for the next release' },
   { id: 'all', label: 'All', hint: 'Every open task' },
 ];
-function taskGroup(t) { return (TASK_GROUPS.find(function (g) { return g.states && g.states.indexOf(t.state) >= 0; }) || TASK_GROUPS[0]).id; }
+function taskGroup(t) {
+  if (t.block_kind === 'question') return 'question';
+  return (TASK_GROUPS.find(function (g) { return g.states && g.states.indexOf(t.state) >= 0; }) || TASK_GROUPS[0]).id;
+}
 
 // Per-panel sort choices (panel options): id -> default and {choice: [field, 'asc'|'desc']}; labels for the options dialog.
 const LIMITED = ['task-groups', 'agents', 'activities', 'tasks', 'questions', 'processes', 'locks'];	// panels that honour "Rows shown"
@@ -195,8 +218,8 @@ class ApiFailure extends Error {
   constructor(status, code, message) { super(message); this.status = status; this.code = code; }
 }
 
-async function api(method, path, body) {
-  const init = { method: method, headers: { Accept: 'application/json' } };
+async function api(method, path, body, keepalive = false) {
+  const init = { method: method, headers: { Accept: 'application/json' }, keepalive: keepalive };
   if (body !== undefined) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body); }
   let resp;
   try { resp = await fetch(API + path, init); } catch (e) { throw new ApiFailure(0, 'network', 'dashboard server not reachable'); }
@@ -206,6 +229,21 @@ async function api(method, path, body) {
     throw new ApiFailure(resp.status, err.code || 'error', err.message || ('HTTP ' + resp.status));
   }
   return json.data;
+}
+
+async function viewDigest(value) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function sharedLayout(layout) {
+  // Copy the view before hashing labels so localStorage keeps its existing format.
+  const copy = JSON.parse(layout);
+  for (const [panel, key, empty] of VIEW_FILTERS) {
+    const opts = copy.opts?.[panel], value = opts?.[key];
+    if (typeof value === 'string' && value !== empty) opts[key] = { sha256: await viewDigest(value) };
+  }
+  return copy;
 }
 
 document.addEventListener('alpine:init', function () {
@@ -221,15 +259,22 @@ document.addEventListener('alpine:init', function () {
       pristine: null, skipConfirm: false, planned: false, hiding: false,	// dialog input snapshot (unsaved-change check), planned page reload
       theme: document.documentElement.dataset.bsTheme,	// Tabler colour mode; set in the page head
       pending: false,	// a timed refresh came due while the tab was hidden; done when it becomes visible
+      versionCheckedAt: null, newVersion: '', restartError: '',
 
       async init() {
         if (!window.bootstrap || !window.echarts || !window.Sortable) return;
+        if (document.hidden) { document.addEventListener('visibilitychange', () => this.init(), { once: true }); return; }
+        this.versionCheckedAt = performance.now();
         try { this.meta = await api('GET', '/meta'); } catch (e) { this.toast(e.message, 'danger'); setTimeout(() => this.init(), 5000); return; }	// retry: a failed first load must not leave the page dead
         this.loadLayout();
         this.$nextTick(() => this.mountGrid());
-        setInterval(() => { this.now = Date.now(); }, 1000);
+        setInterval(() => { this.now = Date.now(); this.checkVersion(); }, 1000);
         window.addEventListener('resize', function () { charts.forEach(function (c) { c.resize(); }); });
-        document.addEventListener('visibilitychange', () => { if (!document.hidden && this.pending) { this.pending = false; this.refresh(); } });
+        document.addEventListener('visibilitychange', () => {
+          if (document.hidden) return;
+          this.checkVersion();
+          if (this.pending) { this.pending = false; this.refresh(); }
+        });
         const dlg = document.getElementById('dlg');
         dlg.addEventListener('hide.bs.modal', (ev) => {
           if (!this.skipConfirm && this.isDirty() && !confirm('Discard unsaved changes?')) ev.preventDefault();
@@ -243,21 +288,63 @@ document.addEventListener('alpine:init', function () {
           ev.preventDefault();
           ev.returnValue = '';
         });
-        window.addEventListener('pagehide', () => this.saveDialog());
-        this.restoreDialog();
+        window.addEventListener('pagehide', () => { this.saveDialog(); this.flushView(); });
+        await this.restoreDialog();
+        if (this.serverChanged(this.meta)) return;
         this.refresh();
         api('GET', '/kit/update').then((d) => { this.kitUpdate = d; }).catch(function () {});
       },
 
-      // ---- layout (browser localStorage, per project) ----
+      // ---- layout and theme (localStorage with project defaults) ----
       storageKey() { return 'smk-v2-layout-' + this.meta.project_key; },
       loadLayout() {
-        try { Object.assign(this.layout, JSON.parse(localStorage.getItem(this.storageKey()) || '{}')); } catch (e) { /* defaults */ }
+        let saved = viewSettings.layout;
+        try {
+          const local = localStorage.getItem(this.storageKey());
+          if (local !== null) saved = JSON.parse(local);
+          else if (saved) localStorage.setItem(this.storageKey(), JSON.stringify(saved));
+        } catch (e) { /* use available settings */ }
+        Object.assign(this.layout, saved);
         if (!this.layout.refresh && this.layout.refresh !== 0) this.layout.refresh = this.meta.refresh_seconds;
       },
-      saveLayout() { localStorage.setItem(this.storageKey(), JSON.stringify(this.layout)); this.schedule(); },
+      queueView(key, value) {
+        viewPatch[key] = value;
+        clearTimeout(viewTimer);
+        viewTimer = setTimeout(() => this.flushView(), 250);
+      },
+      flushView() {
+        clearTimeout(viewTimer);
+        if (!Object.keys(viewPatch).length) return viewWrite;
+        const write = viewWrite.then(async () => {
+          if (!Object.keys(viewPatch).length) return;
+          const patch = viewPatch;
+          viewPatch = {};
+          try {
+            const body = { ...patch };
+            if (patch.layout !== undefined) body.layout = await sharedLayout(patch.layout);
+            await api('PATCH', '/view-settings', body, true);
+          } catch (e) {
+            viewPatch = { ...patch, ...viewPatch };
+            throw e;
+          }
+        });
+        viewWrite = write.catch((e) => { this.toast(e.message, 'danger'); });
+        return write;
+      },
+      saveLayout() {
+        const layout = JSON.stringify(this.layout);
+        try { localStorage.setItem(this.storageKey(), layout); } catch (e) { /* storage unavailable */ }
+        this.queueView('layout', layout);
+        this.schedule();
+      },
       resetLayout() { this.askConfirm('Reset layout', 'Show all panels in the default order and sizes? The page reloads.', 'Reset layout', () => this.doResetLayout()); },
-      doResetLayout() { localStorage.removeItem(this.storageKey()); this.planned = true; location.reload(); },
+      async doResetLayout() {
+        this.queueView('layout', '{}');
+        try { await this.flushView(); } catch (e) { return; }
+        try { localStorage.removeItem(this.storageKey()); } catch (e) { /* storage unavailable */ }
+        this.planned = true;
+        location.reload();
+      },
       resetPanel(id) {
         delete this.layout.opts[id];
         this.saveLayout();
@@ -266,6 +353,7 @@ document.addEventListener('alpine:init', function () {
       },
       opt(id, key, dflt) { const o = this.layout.opts[id] || {}; return o[key] === undefined ? dflt : o[key]; },
       setOpt(id, key, value) {
+        if (this.opt(id, key) === value) return;
         this.layout.opts[id] = Object.assign({}, this.layout.opts[id] || {}, { [key]: value });
         this.saveLayout();
         if (key === 'range' || key === 'provider') this.refresh();
@@ -274,10 +362,22 @@ document.addEventListener('alpine:init', function () {
       toggleTheme() {
         this.theme = this.theme === 'dark' ? 'light' : 'dark';
         document.documentElement.dataset.bsTheme = this.theme;
-        localStorage.setItem('smk-v2-theme', this.theme);
+        try { localStorage.setItem('smk-v2-theme', this.theme); } catch (e) { /* storage unavailable */ }
+        this.queueView('theme', this.theme);
         charts.forEach(function (c) { c.dispose(); });	// ECharts takes its theme at init
         charts.clear();
         this.$nextTick(() => this.drawCharts());
+      },
+      async restoreViewFilters() {
+        for (const [panel, key] of VIEW_FILTERS) {
+          const stored = this.opt(panel, key);
+          if (!stored?.sha256) continue;
+          const labels = panel === 'tasks' ? this.projectOptions().map((p) => p.id) : this.d(panel)?.models || [];
+          if (!labels.length) continue;
+          const digests = await Promise.all(labels.map(viewDigest));
+          const index = digests.indexOf(stored.sha256);
+          if (index >= 0 && this.opt(panel, key) === stored) this.layout.opts[panel][key] = labels[index];
+        }
       },
       isHidden(id) { return this.layout.hidden.indexOf(id) >= 0; },
       toggleHidden(id) {
@@ -313,6 +413,12 @@ document.addEventListener('alpine:init', function () {
       },
 
       // ---- data refresh ----
+      async checkVersion() {
+        const now = performance.now();
+        if (document.hidden || this.planned || (this.versionCheckedAt !== null && now - this.versionCheckedAt < VERSION_CHECK_MS)) return;
+        this.versionCheckedAt = now;
+        try { this.serverChanged(await api('GET', '/meta')); } catch (e) { /* retry at the next check */ }
+      },
       spec(p) {
         return p.data === 'usage' ? 'usage:' + this.opt(p.id, 'range', p.range) + ':' + this.opt(p.id, 'provider', 'all') : (p.data || p.id);
       },
@@ -339,11 +445,12 @@ document.addEventListener('alpine:init', function () {
         try {
           const res = await api('GET', '/panels?ids=' + encodeURIComponent(specs.join(',')) + '&known=' + encodeURIComponent(known.join(',')));
           if (seq !== this.seq) return false;	// an older answer must not overwrite a newer one
-          if (this.serverChanged(res.server_id)) return false;
+          if (this.serverChanged(res)) return false;
           Object.keys(res.panels).forEach((s) => {
             const p = res.panels[s];
             if (!p.unchanged) { this.panels[s] = p; this.receivedAt[s] = Date.now(); }
           });
+          this.restoreViewFilters().catch(function () {});
           this.generatedAt = res.generated_at;
           this.online = true;
           if (specs.some((s) => s.indexOf('usage') === 0)) this.$nextTick(() => this.drawCharts());
@@ -355,14 +462,28 @@ document.addEventListener('alpine:init', function () {
           return false;
         }
       },
-      // Another server process answers (restart, upgrade): load its page and script. An open dialog or unsaved input delays the reload to a
-      // later refresh; until then the data is still shown.
-      serverChanged(id) {
-        if (!id || id === this.meta.server_id || this.modal.kind || document.querySelector('[data-dirty="1"]')) return false;
+      serverChanged(server) {
+        this.restartError = server.restart_error || '';
+        const changed = (server.server_id && server.server_id !== this.meta.server_id)
+          || (PAGE_VERSION && server.page_version && server.page_version !== PAGE_VERSION);
+        this.newVersion = changed ? [server.server_id, server.page_version].join('.') : '';
+        return this.reloadVersion(false);
+      },
+      reloadBlocked() {
+        return document.hidden || !!this.modal.kind || this.busy || !!this.taskQuery || !!document.querySelector('[data-dirty="1"]');
+      },
+      reloadVersion(manual) {
+        if (!this.newVersion || this.planned || this.reloadBlocked()) return false;
+        const key = 'smk-v2-reloaded-' + this.meta.project_key + '-' + this.newVersion;
+        try {
+          if (!manual && sessionStorage.getItem(key)) return false;
+          sessionStorage.setItem(key, '1');
+        } catch (e) { if (!manual) return false; }
         this.planned = true;
-        location.reload();
+        this.reloadPage();
         return true;
       },
+      reloadPage() { location.reload(); },
       d(id) {
         const p = PANELS.find(function (x) { return x.id === id; });
         const entry = this.panels[this.spec(p)];
@@ -377,7 +498,7 @@ document.addEventListener('alpine:init', function () {
         const quotas = this.catalog().filter(function (p) { return (p.enabled || p.is_master) && p.quota_view.known; });
         const o = {
           questions: questions ? questions.open.length : null,
-          blocked: tasks ? tasks.open.filter((t) => this.waitsForUser(t)).length : null,
+          blocked: tasks ? tasks.open.filter((t) => taskGroup(t) === 'question').length : null,
           running: tasks ? tasks.open.filter(function (t) { return t.state === 'in_progress'; }).length : null,
           agents: ctx ? (ctx.context.subagents || []).filter(function (a) { return a.state === 'RUNNING'; }).length : null,
           inbox: ctx ? ctx.master.inbox_unread || 0 : null,
@@ -386,8 +507,6 @@ document.addEventListener('alpine:init', function () {
         o.needs = questions && tasks ? o.questions + o.blocked : null;
         return o;
       },
-      // A blocked task that waits only for its provider or for another task (`waits_for` names no question) is not the user's turn.
-      waitsForUser(t) { return t.state === 'blocked' && !t.blocked_by_provider && (!t.waits_for || /\bQ\d/.test(t.waits_for.split(':')[0])); },
       countText(n, one, many) { return (n == null ? '—' : n) + ' ' + (n === 1 ? one : many); },
       tabTitle() {
         const n = this.overview().needs;
@@ -610,6 +729,8 @@ document.addEventListener('alpine:init', function () {
       stateColor(state) {
         return { in_progress: 'blue', review: 'purple', paused: 'yellow', done: 'green', blocked: 'red' }[state] || 'secondary';
       },
+      taskStateLabel(t) { return taskGroup(t) === 'question' ? QUESTION_BLOCK_LABEL : cap(t.state); },
+      taskStateColor(t) { return taskGroup(t) === 'question' ? 'purple' : this.stateColor(t.state); },
       // Task chips: quality ("Q: 4/5") or complexity of the work.
       chipHint(c) { return c.indexOf('Q: ') === 0 ? 'Quality of the result, 1 (poor) to 5 (very good)' : 'Complexity of the task'; },
       prioColor(p) { return { critical: 'red', high: 'orange', medium: 'blue', low: 'secondary' }[p] || 'secondary'; },
@@ -620,6 +741,16 @@ document.addEventListener('alpine:init', function () {
       can(t, action) { return (t.actions || []).indexOf(action) >= 0 && !(action === 'prioritize' && t.importance === 'critical'); },
       isResumable(t) { return this.can(t, 'resume'); },
       taskAction(id, action) { return this.act('POST', '/tasks/' + id + '/' + action, {}).then((ok) => { if (ok && this.modal.kind === 'task') this.closeModal(); }); },
+      async openTaskBlock(t) {
+        try {
+          const { open } = await api('GET', '/questions');
+          this.openModal('taskBlock', { id: t.id, questions: open, choice: open.length ? '' : 'new', title: '', text: '' });
+        } catch (e) { this.toast(e.message, 'danger'); }
+      },
+      submitTaskBlock() {
+        const m = this.modal, body = m.choice === 'new' ? { title: m.title, text: m.text } : { question_id: m.choice };
+        return this.submitModal('POST', '/tasks/' + m.id + '/block-on-question', body);
+      },
       reopenTask(t) { this.askConfirm('Reopen T' + t.id, 'Reopen T' + t.id + ' ' + t.title + '?', 'Reopen', () => this.taskAction(t.id, 'reopen')); },
       async editTask(id) {
         try { this.openTaskForm(await api('GET', '/tasks/' + id)); } catch (e) { this.toast(e.message, 'danger'); }
@@ -698,12 +829,15 @@ document.addEventListener('alpine:init', function () {
       },
 
       // ---- questions ----
+      questionPictureUrl(picture) {
+        return API + '/questions/' + this.modal.question.id + '/pictures/' + picture.index;
+      },
       async openQuestion(id) {
         try { this.openModal('question', { question: await api('GET', '/questions/' + id), answer: '' }); } catch (e) { this.toast(e.message, 'danger'); }
       },
 
       // ---- providers ----
-      inUse(pc) { return pc.enabled || pc.is_master; },	// a provider that is switched off takes one line
+      inUse(pc) { return pc.enabled || pc.is_master; },
       showsBar(pc) { return this.inUse(pc) && pc.quota_view.known; },	// the quota tag stands beside the bar, or in the first line without one
       // Quota facts of a provider; the reset is shown as the time left, its date and time stay in the tooltip.
       quotaDetails(pc) {
@@ -718,7 +852,7 @@ document.addEventListener('alpine:init', function () {
       catalog() { const pr = this.d('providers'); return pr ? pr.providers : []; },
       providerRows() {
         // API order = provider registry order; enabled state as the API returns it
-        return this.catalog().filter((pc) => this.opt('providers', 'showAll', false) || pc.enabled || pc.detected || pc.is_master);
+        return this.catalog().filter((pc) => this.opt('providers', 'showAll', false) || pc.enabled || pc.detected || pc.is_master || pc.quota_view.show_details);
       },
       toggleProvider(pc, on, box) {
         const enabled = this.catalog().filter(function (x) { return x.id === pc.id ? on : x.enabled; }).map(function (x) { return x.id; });
@@ -729,8 +863,38 @@ document.addEventListener('alpine:init', function () {
       },
       settings(body, okText) { return this.act('PATCH', '/settings', body, okText); },
       openTiers(pc) {
-        const pr = this.d('providers');
-        this.openModal('tiers', { pc: pc, tiers: Object.assign({}, pc.model_tiers), defaults: (pr.settings.default_model_tiers || {})[pc.id] || {} });
+        const settings = this.d('providers').settings;
+        this.openModal('tiers', { pc: pc, tiers: { ...pc.model_tiers }, efforts: { ...pc.model_tier_efforts },
+          defaults: (settings.default_model_tiers || {})[pc.id] || {}, defaultEfforts: (settings.default_model_tier_efforts || {})[pc.id] || {} });
+      },
+      // A model-specific empty list disables the control for that model.
+      tierEffortLevels(tier) {
+        const pc = this.modal.pc, model = (this.modal.tiers[tier] || '').trim();
+        const byModel = pc.effort_levels_by_model || {};
+        return Object.prototype.hasOwnProperty.call(byModel, model) ? byModel[model] : (pc.effort_levels || []);
+      },
+      // Keep the selection only when the new model supports it.
+      changeTierModel(tier, model) {
+        this.modal.tiers[tier] = model;
+        if (!this.tierEffortLevels(tier).includes(this.modal.efforts[tier])) this.modal.efforts[tier] = '';
+      },
+      // A warning requires an offline list from this provider.
+      tierModelMissing(tier) {
+        const pc = this.modal.pc, offered = pc.offered_models || [], model = (this.modal.tiers[tier] || '').trim();
+        const key = m => pc.offered_model_case_sensitive === false ? m.toLowerCase() : m;
+        return model && offered.length && !offered.some(m => key(m) === key(model));
+      },
+      // Restore both fields from the project settings.
+      resetTiers() {
+        this.modal.tiers = { ...this.modal.defaults };
+        this.modal.efforts = { ...this.modal.defaultEfforts };
+      },
+      // Auto is serialized as a bare model ID.
+      submitTiers() {
+        const m = this.modal;
+        const tiers = Object.fromEntries(Object.entries(m.tiers).map(([tier, model]) =>
+          [tier, m.efforts[tier] ? model + ', ' + m.efforts[tier] : model]));
+        return this.submitModal('PATCH', '/settings', { model_tiers: { [m.pc.id]: tiers } });
       },
       openRules(pc) {
         const dflt = (this.d('providers').settings.default_provider_rules || {})[pc.id] || {};
@@ -812,6 +976,8 @@ document.addEventListener('alpine:init', function () {
       activeText(a) { return fmtDur(a.active_s) + ({ partial: ' (so far)', estimate: ' (est.)' }[a.active_basis] || ''); },
       // Current context size of the agent's session (last request) against its limit; tokens used in total (left out when unknown).
       contextText(a) { return 'Context ' + fmtK(a.last_tokens) + ' / ' + fmtK(a.cap) + (a.peak_tokens > a.last_tokens ? ' (peak ' + fmtK(a.peak_tokens) + ')' : ''); },
+      compactionText(n) { return n == null ? '' : n + (n === 1 ? ' compaction' : ' compactions'); },
+      compactionTitle,
       tokensText(a) { return 'Tokens used ' + fmtK(a.tokens_total) + (a.tokens_fresh ? ' (fresh ' + fmtK(a.tokens_fresh) + ')' : ''); },
       timesText(x) { return x ? [x.project, (/^Added/.test(x.started) ? '' : 'Started ') + x.started, 'Completed ' + x.completed, 'Total ' + x.total].join(' · ') : ''; },
       async openAgent(agent) {

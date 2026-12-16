@@ -3,6 +3,7 @@ import atexit
 import json
 import math
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -119,6 +120,8 @@ def bad_numbers(snap, negative_ok=("overdue", "previous", "delta", "diff", "offs
 	"""List NaN/inf leaves and negative numbers in a snapshot (keys whose name hints a signed value are exempt)."""
 	bad = []
 	for path, v in walk(snap):
+		if v == -1 and re.fullmatch(r"\.model_feedback\[\d+\]\.last", path):
+			continue	# no verdict has been recorded for this model
 		if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
 			bad.append("%s=%r" % (path, v))
 		elif isinstance(v, (int, float)) and not isinstance(v, bool) and v < 0 and not any(h in path.lower() for h in negative_ok):

@@ -11,6 +11,7 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 
@@ -32,6 +33,7 @@ class GptProvider(Provider):
 	PROJECT_DIR_ENVS = ("CODEX_PROJECT_DIR",)
 	MASTER_DIR_ENVS = ("CODEX_MASTER_DIR",)
 	SUBAGENT_CLI = "codex exec"
+	EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 	TIERS = {"top": "gpt-6.3-astra", "mid": "gpt-6.2-sol", "light": "gpt-6-luna", "deep": "gpt-6.3-astra"}
 	PRICING = {
 		"gpt-6": (1.25, 0.125, 1.25, 10.0),
@@ -85,6 +87,95 @@ class GptProvider(Provider):
 	COMMAND_TOOLS = ("shell", "local_shell", "exec_command")	# tool names whose arguments hold the shell command
 	FILE_TOOLS = ("apply_patch",)	# tool names whose arguments hold a file path
 
+	def _agent_sandbox_args(self, config, work, index):
+		"""Disable the Codex sandbox only for explicit agent_sandbox.gpt = off. Otherwise grant the two extra workspace folders."""
+		settings = config.get("agent_sandbox", {})
+		mode = settings.get(self.NAME, "workspace") if isinstance(settings, dict) else None
+		if mode == "off":
+			return ["--sandbox", "danger-full-access"]
+		if mode != "workspace":
+			print("agent-run: invalid agent_sandbox.gpt (expected workspace or off), using workspace", file=sys.stderr)
+		return ["--sandbox", "workspace-write", "--add-dir", work, "--add-dir", index]
+
+	def effort_args(self, model, effort):
+		"""Format the Codex configuration override as a single TOML argument."""
+		return ["-c", "model_reasoning_effort=" + json.dumps(effort)] if effort else []
+
+	def agent_command(self, config, root, work, index, report, model=None, effort=None):
+		"""Run a full job in ROOT, including copies without .git. A login shell would reorder PATH ahead of the git guard."""
+		args = ["codex", "exec", "-c", "allow_login_shell=false", "-C", root, "--skip-git-repo-check"]
+		args += self._agent_sandbox_args(config, work, index)
+		if model:
+			args += ["-m", model]
+		return args + self.effort_args(model, effort) + ["--color", "never", "-o", report, "-"]
+
+	def _agent_resume(self, args, session, effort):
+		"""Resume an exact session using its observed reasoning effort and the original launch options."""
+		override = ["-c", "model_reasoning_effort=" + json.dumps(effort)] if effort else []
+		return args[:-1] + override + ["resume", session, args[-1]]
+
+	def _agent_startup(self, lines):
+		"""Read Codex's startup metadata before the prompt or any tool output enters the log."""
+		fields = {"model": "observed_model", "reasoning effort": "observed_effort", "session id": "agent_id"}
+		observed = {}
+		for line in lines:
+			line = line.rstrip("\r\n")
+			if line in ("user", "exec", "codex"):
+				break
+			key, _, value = line.partition(": ")
+			if key in fields and value:
+				if key == "session id" and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", value):
+					continue
+				observed[fields[key]] = value
+				if key == "session id":
+					break
+		return observed
+
+	def _agent_calls(self, lines):
+		"""Yield shell and MCP invocations from one exec log, before Codex prints their results."""
+		command = None
+		for line in lines:
+			line = line.rstrip("\r\n")
+			if line == "exec":
+				command = []
+			elif command is not None:
+				match = re.fullmatch(r"(.*) in (?:/|[a-zA-Z]:[/\\]|\\\\).*", line)
+				if match:
+					yield "Bash", {"command": "\n".join([*command, match[1]])}
+					command = None
+				else:
+					command.append(line)
+			elif line.startswith("mcp: ") and line.endswith(" started"):
+				yield line[len("mcp: "):-len(" started")], {}
+
+	def agent_tokens(self, lines):
+		"""Read the last Codex tokens used count, on the header line or the following line."""
+		count = None
+		pending = False
+		for line in lines:
+			line = line.strip()
+			header = re.match(r"tokens used\b[: ]*", line, re.I)
+			value = line[header.end():] if header else line
+			if (header or pending) and re.fullmatch(r"[0-9][0-9,]*", value):
+				count = int(value.replace(",", ""))
+			pending = bool(header and not value)
+		return count
+
+	def _configured_model(self):
+		"""Read the root model only, ignoring profile and tool sections even on Python without tomllib."""
+		home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
+		try:
+			with open(os.path.join(home, "config.toml"), encoding="utf-8-sig") as f:
+				for line in f:
+					if line.lstrip().startswith("["):
+						break
+					match = re.fullmatch(r"""\s*model\s*=\s*(['"])([a-zA-Z0-9_./:-]+)\1\s*(?:#.*)?""", line.strip())
+					if match:
+						return match.group(2)
+		except (OSError, UnicodeError):
+			pass
+		return ""
+
 	def detect_cmd(self, n, tail, stem):
 		"""True when the executable name N (with the script arguments TAIL, script file stem STEM) is the Codex CLI."""
 		if n in ("codex", "codex-cli"):
@@ -103,6 +194,32 @@ class GptProvider(Provider):
 		return os.environ.get("CODEX_SESSION_ID") or None, os.environ.get("CODEX_THREAD_ID") or None
 
 	# ---- models and quota ----
+
+	def _cached_models(self):
+		"""Read model metadata from the Codex cache without starting the CLI."""
+		home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
+		try:
+			with open(os.path.join(home, "models_cache.json"), encoding="utf-8-sig") as f:
+				doc = json.load(f)
+			models = doc.get("models") if isinstance(doc, dict) else None
+			return {m["slug"]: m for m in models if isinstance(m, dict) and isinstance(m.get("slug"), str) and m["slug"]} if isinstance(models, list) else {}
+		except (OSError, ValueError):
+			return {}
+
+	def model_effort_levels(self):
+		"""Use the cache's levels for known models, including models hidden from the picker."""
+		out = {}
+		for slug, model in self._cached_models().items():
+			levels = model.get("supported_reasoning_levels")
+			if isinstance(levels, list):
+				out[slug] = list(dict.fromkeys(row["effort"] for row in levels if isinstance(row, dict)
+				                              and isinstance(row.get("effort"), str) and re.fullmatch(r"[a-z][a-z0-9_-]*", row["effort"])
+				                              and row["effort"] != "auto"))
+		return out
+
+	def offered_models(self):
+		"""Return the picker models from the local cache."""
+		return [slug for slug, row in self._cached_models().items() if row.get("visibility", "list") == "list"]
 
 	def live_models(self, quota):
 		"""Return (status, models) from the Codex app server's model list (cached); status "unavailable" without it or without QUOTA."""
@@ -391,7 +508,7 @@ class GptProvider(Provider):
 							continue
 						resets_at = blk.get("resets_at")
 						# Skip expired windows
-						if resets_at and float(resets_at) < now_ts:
+						if resets_at and float(resets_at) <= now_ts:
 							continue
 						up = blk.get("used_percent")
 						if up is not None:
@@ -408,6 +525,8 @@ class GptProvider(Provider):
 							used_candidates.append((u_val, w_lbl, resets_at))
 							if best_resets is None and resets_at:
 								best_resets = resets_at
+					if not windows and any(isinstance(rl.get(s), dict) and rl[s].get("resets_at") for s in ("primary", "secondary")):
+						continue
 					if rl.get("rate_limit_reached_type") or rl.get("spend_control_reached"):
 						reason = rl.get("rate_limit_reached_type") or "spend_control"
 						return {
@@ -509,6 +628,40 @@ class GptProvider(Provider):
 			return (self.P._inclusive_input(u.get("input_tokens"), u.get("cached_input_tokens"))[0],)	# cached is part of input
 		return None
 
+	def _compaction_row(self, record):
+		"""Read the timestamp and optional link between Codex compaction records."""
+		kind = record.get("type")
+		payload = record.get("payload")
+		payload = payload if isinstance(payload, dict) else {}
+		if kind == "compacted" or (kind == "response_item" and payload.get("type") == "compaction"):
+			link = payload.get("compaction_response_id" if kind == "compacted" else "id")
+			return link if isinstance(link, str) else None, self._compaction_detail(record.get("timestamp"))
+		return None
+
+	def compaction_summary(self, project_dir, session_id, path=None, log_path=None):
+		"""Count compaction records in the Codex rollout for this session."""
+		if not path or not os.path.isabs(path):
+			folder = self._sessions_dir()
+			if folder and path:
+				path = os.path.join(folder, path)
+			elif folder and session_id:
+				paths = glob.iglob(os.path.join(folder, "**", "*" + glob.escape(session_id) + ".jsonl"), recursive=True)
+				path = next((p for p in paths if self.P.is_session_key(os.path.basename(p)[:-6], session_id)
+				             and self.P.transcript_fits_project(p, project_dir, head_bytes=32768)), None)
+			else:
+				path = None
+		if path:
+			rows = self._compaction_records(path, self._compaction_row)
+			if rows is not None:
+				events = {}
+				for idx, (link, detail) in enumerate(rows):
+					key = link or idx
+					if key not in events or detail["timestamp"]:
+						events[key] = detail
+				latest = next(reversed(events.values()), None)
+				return len(events), dict(latest) if latest else None
+		return super().compaction_summary(project_dir, session_id, log_path=log_path)
+
 	def model_from_record(self, fmt, r, main_only):
 		"""Model id of the transcript record R (a turn_context): a 1-tuple, or None."""
 		p = r.get("payload") if isinstance(r.get("payload"), dict) else {}
@@ -599,7 +752,7 @@ class GptProvider(Provider):
 						events.append({
 							"kind": "request",
 							"ts": ts,
-							"model": model or payload.get("model") or "gpt",
+							"model": model or payload.get("model") or _model or "gpt",
 							**({"effort": effort} if isinstance(effort, str) and effort else {}),
 							"input": fresh - cwrite,
 							"cache_read": cached,
@@ -649,3 +802,6 @@ class GptProvider(Provider):
 
 
 PROVIDER = GptProvider()
+_model = PROVIDER._configured_model()
+if _model and _model not in (PROVIDER.TIERS["top"], PROVIDER.TIERS["deep"]):
+	PROVIDER.TIERS = dict(PROVIDER.TIERS, mid=_model)

@@ -2,7 +2,7 @@
 
   part_logs   rotates the kit's log files above "log_max_mb": the old content goes to NAME.1.gz (NAME.2.gz is older, ...), "log_keep"
               generations stay.
-  part_temp   removes folders that the kit made for this project and left in the temp folder ("temp_days") and state folders of projects
+  part_temp   removes the project's abandoned temp folders and dashboard restart folders ("temp_days"), and state folders of projects
               that no longer exist ("state_days"); counts work folders that no registry knows (never deleted).
   part_stale  removes leases, locks and pid records of ended processes, marks ended processes in the registry, and names agents and kit
               processes without an owner (never stopped).
@@ -421,16 +421,15 @@ def _gone(path):
 		return False
 
 
-def _temp_folders(root, limit):
-	"""Return the folders of this project (providers.temp_folder) directly in the temp folder ROOT that belong to this user and are older than
-	LIMIT, oldest first. A folder of another project, or one without a project identifier, is never returned."""
+def _temp_folders(root, limit, pattern):
+	"""Return folders with names matching PATTERN directly under ROOT that belong to this user and are older than LIMIT, oldest first."""
 	uid = getattr(os, "getuid", lambda: None)()
-	own = re.compile(r"smk-%s-[a-z]+-[A-Za-z0-9_]{8}(?:\.del)?$" % re.escape(M.P.project_id(M.REPO)))
+	own = re.compile(pattern)
 	found = []
 	with os.scandir(root) as it:
 		for e in it:
 			try:
-				if not e.is_dir(follow_symlinks=False) or not own.match(e.name):
+				if not e.is_dir(follow_symlinks=False) or not own.fullmatch(e.name):
 					continue
 				st = e.stat(follow_symlinks=False)
 			except OSError:
@@ -508,12 +507,18 @@ def part_temp(conf, dry, now):
 	"""Remove old temp folders of the kit and state folders of vanished projects; count unknown work folders."""
 	actions, warnings = [], []
 	temp = os.path.realpath(tempfile.gettempdir())
+	deadline = time.monotonic() + PART_SECONDS
+	limit = now - _num(conf, "temp_days", 2) * 86400
 	if not _holds(temp, M.REPO) and not _unsafe_root(temp):	# a test project in the temp folder never cleans the folders of other runs
-		deadline = time.monotonic() + PART_SECONDS
-		limit = now - _num(conf, "temp_days", 2) * 86400
-		a, w = _clean("temp folders", _temp_folders(temp, limit), limit, dry, deadline)
+		own = r"smk-%s-[a-z]+-[A-Za-z0-9_]{8}(?:\.del)?" % re.escape(M.P.project_id(M.REPO))
+		a, w = _clean("temp folders", _temp_folders(temp, limit, own), limit, dry, deadline)
 		actions, warnings = actions + a, warnings + w
 		a, w = _clean("state of vanished projects", _state_folders(M.P.state_root()), now - _num(conf, "state_days", 30) * 86400, dry, deadline)
+		actions, warnings = actions + a, warnings + w
+	if os.path.isdir(M.STATE) and not _unsafe_root(M.STATE):
+		restart_limit = min(limit, now - PID_MIN_AGE_S)	# allow a handoff to finish even when temp_days is zero
+		restarts = _temp_folders(M.STATE, restart_limit, r"dashboard-restart-[A-Za-z0-9_]{8}(?:\.del)?")
+		a, w = _clean("dashboard restart folders", restarts, restart_limit, dry, deadline)
 		actions, warnings = actions + a, warnings + w
 	line = _unknown_work_dirs(time.monotonic() + PART_SECONDS / 3)
 	return actions, warnings + ([line] if line else [])

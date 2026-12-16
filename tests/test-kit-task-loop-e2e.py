@@ -119,7 +119,7 @@ class Fixture:
 				f.write(text)
 		env = {k: v for k, v in os.environ.items() if not k.startswith(DROP_ENV)}
 		env.update(HOME=os.path.join(self.root, "home"), CLAUDE_PROJECT_DIR=self.project, CLAUDE_MASTER_DIR=self.state,
-		           MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_QUESTIONS_FILE=q, MASTER_TASKS_FILE=t,
+		           MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_TEST_LOAD="1", MASTER_QUESTIONS_FILE=q, MASTER_TASKS_FILE=t,
 		           MASTER_LEDGER_FILE=os.path.join(docs, "ledger.jsonl"), SESSION_MASTER_KIT_LEDGER_OK="1",
 		           SESSION_MASTER_CLAUDE_SESSIONS_DIR=os.path.join(self.root, "sessions"), PYTHONIOENCODING="utf-8")
 		self.env = env
@@ -243,8 +243,8 @@ class LoopE2E(unittest.TestCase):
 		with open(stats, encoding="utf-8") as f:
 			self.assertEqual([json.loads(l).get("kind") for l in f], ["archive_rollup"])
 
-	def test_slots_busy_notice_is_not_posted(self):
-		"""With every agent slot in use the loop posts other lines, but not the "slots busy" notice."""
+	def test_configured_limit_names_waiting_task_without_posting_to_inbox(self):
+		"""The prompt and status name deferred work without creating an unread inbox nudge."""
 		cfg = dict(CONFIG, task_loop=dict(CONFIG["task_loop"], max_parallel=1))
 		with open(os.path.join(os.path.dirname(self.fx.master), "session-master-config.json"), "w", encoding="utf-8") as f:
 			json.dump(cfg, f)
@@ -253,9 +253,12 @@ class LoopE2E(unittest.TestCase):
 			json.dump([{"kind": "agent", "agent": "job", "tasks": [1]}], f)
 		self.one_loop(self.claim(self.a, "alpha"))
 		rc, out, err = self.a.run("prompt-hook", stdin="{}")
-		self.assertIn("all 1 slots busy", out, err)
+		line = "waiting T2 — task_loop.max_parallel 1"
+		self.assertIn(line, json.loads(out)["hookSpecificOutput"]["additionalContext"], err)
+		_, out, err = self.a.run("task-loop", "status")
+		self.assertIn(line, out, err)
 		time.sleep(4)
-		self.assertEqual([p for p in self.fx.inbox() if "slots busy" in str(p.get("text"))], [])
+		self.assertFalse(any(line in str(p.get("text")) for p in self.fx.inbox()), self.fx.inbox())
 
 	def test_reclaim_by_other_session_replaces_loop(self):
 		"""A re-claim by another session ends the old fence's loop and starts exactly one loop for the new fence."""

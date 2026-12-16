@@ -18,6 +18,7 @@ from importlib.machinery import SourceFileLoader
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 CACHE_DIR = os.path.join(KIT_DIR, ".state", "pycache")
+CACHE_WRITES = True
 
 
 def _cache_file(path):
@@ -69,7 +70,7 @@ class _Loader(SourceFileLoader):
 		code = _read(file, key) if file else None
 		if code is None:
 			code = self.source_to_code(source, path)
-			if file:
+			if file and CACHE_WRITES:
 				_write(file, key, code)
 		return code
 

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 PROJECT_DIR = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KIT_DIR = os.path.join(PROJECT_DIR, "session-master-kit")
@@ -80,6 +81,69 @@ def _run_hook(script_args, payload, env_extra=None):
 
 class TestProviderDetection(unittest.TestCase):
 	"""Provider detection from process commands, model tier resolution and hook payloads of the editor-based providers."""
+
+	def test_windsurf_installation_detection(self):
+		"""Find either desktop release from its launcher or user directory."""
+		with tempfile.TemporaryDirectory(dir=_ISO) as root:
+			bin_dir = os.path.join(root, "bin")
+			os.mkdir(bin_dir)
+			with mock.patch.dict(os.environ, {"HOME": root, "USERPROFILE": root, "PATH": bin_dir,
+			                                "APPDATA": os.path.join(root, "roaming"), "PATHEXT": ".EXE"}):
+				self.assertFalse(P.detect_provider_available("windsurf"))
+				for name, expected in (("devin-desktop", True), ("windsurf", True), ("surf", True), ("devin", False)):
+					with self.subTest(launcher=name):
+						path = os.path.join(bin_dir, name + (".exe" if os.name == "nt" else ""))
+						with open(path, "w"):
+							pass
+						os.chmod(path, 0o700)
+						detected = P.detect_provider_available("windsurf")
+						os.remove(path)
+						self.assertEqual(detected, expected)
+				for name, expected in ((".devin", True), ("Library/Application Support/Devin", True),
+				                       (".config/Devin/User", True), ("roaming/Devin/User", True),
+				                       (".codeium/windsurf", True), (".windsurf", True), (".config/devin", False),
+				                       ("roaming/devin", False)):
+					with self.subTest(directory=name):
+						path = os.path.join(root, name)
+						os.makedirs(path, exist_ok=True)
+						detected = P.detect_provider_available("windsurf")
+						os.rmdir(path)
+						self.assertEqual(detected, expected)
+
+	def test_windsurf_process_detection(self):
+		"""Identify desktop commands independently of the separate terminal agent."""
+		for cmd, win in (("/usr/local/bin/devin-desktop .", False), ("Devin.app", False),
+		                 ('"C:\\Program Files\\Devin\\devin-desktop.cmd" .', True),
+		                 ("windsurf .", False), ("surf .", False), ("cascade", False)):
+			with self.subTest(command=cmd):
+				self.assertEqual(P.detect_provider_cmd(cmd, win=win), "windsurf")
+		self.assertIsNone(P.detect_provider_cmd("/usr/local/bin/devin", win=False))
+		self.assertIsNone(P.detect_provider_cmd("devin.exe", win=True))
+
+	def test_devin_local_hook_protocol(self):
+		"""The desktop agent's shell hook normalizes to the kit's shell tool under the Windsurf provider."""
+		payload = {"hook_event_name": "PreToolUse", "tool_name": "exec", "tool_input": {"command": "echo hello"},
+		           "session_id": "session-1", "prompt_id": "prompt-1"}
+		with mock.patch.dict(os.environ, {"DEVIN_PROJECT_DIR": _ISO}):
+			proto, norm = P.normalize_hook_payload(payload)
+			edit = dict(payload, tool_name="edit", tool_input={"path": "example.py"})
+			_, edit_norm = P.normalize_hook_payload(edit)
+			self.assertEqual(edit_norm["tool_name"], "Edit")
+			self.assertEqual(edit_norm["tool_input"]["file_path"], "example.py")
+			self.assertEqual(P.detect_hook_protocol({"hook_event_name": "PreToolUse", "tool_name": "Bash"}), "claude")
+		self.assertEqual(proto, "devin-local")
+		self.assertEqual(P.protocol_owner(proto).NAME, "windsurf")
+		self.assertEqual(norm["tool_name"], "Bash")
+		self.assertEqual(norm["tool_input"]["command"], "echo hello")
+		self.assertEqual(norm["session_id"], "session-1")
+		with tempfile.TemporaryDirectory(dir=_ISO) as state:
+			with open(os.path.join(state, "file-locks.json"), "w", encoding="utf-8") as f:
+				json.dump({"example.py": {"owner": "test", "session_id": "other"}}, f)
+			env = {"SESSION_MASTER_DIR": state, "DEVIN_PROJECT_DIR": PROJECT_DIR}
+			blocked = _run_hook(["master.py", "hook"], edit, env)
+			self.assertEqual(blocked.returncode, 2, blocked.stderr)
+			self.assertIn("BLOCKED (file lock): example.py", blocked.stderr)
+			self.assertEqual(_run_hook(["master.py", "hook"], payload, env).returncode, 0)
 
 	def test_master_help_is_provider_neutral(self):
 		"""`master.py --help` describes the master lock without naming a single provider."""
@@ -195,6 +259,7 @@ class TestMultiProtocolHooks(unittest.TestCase):
 		"""`smk setup` merges templates/; the documented copies in examples/hooks/ must be the same hooks for every host."""
 		pairs = {"hooks.antigravity.example.json": "hooks.antigravity.example.json", "hooks.copilot.example.json": "hooks.copilot.example.json",
 		         "hooks.cursor.example.json": "hooks.cursor.example.json", "hooks.windsurf.example.json": "hooks.windsurf.example.json",
+		         "hooks.devin-desktop.example.json": "hooks.devin-desktop.example.json",
 		         "hooks.codex.example.json": "settings.hooks.codex.example.json",
 		         "hooks.gemini-cli.example.json": "settings.hooks.gemini-cli.example.json",
 		         "hooks.claude.example.json": "claude.settings.hooks.example.json",
@@ -203,7 +268,8 @@ class TestMultiProtocolHooks(unittest.TestCase):
 		self.assertEqual(sorted(n for n in os.listdir(tdir) if n.startswith("hooks.") and n.endswith(".json")), sorted(pairs))
 		for tmpl, doc in pairs.items():
 			with open(os.path.join(tdir, tmpl), encoding="utf-8") as a, open(os.path.join(ddir, doc), encoding="utf-8") as b:
-				self.assertEqual(json.load(a).get("hooks"), json.load(b).get("hooks"), "%s differs from examples/hooks/%s" % (tmpl, doc))
+				template, example = json.load(a), json.load(b)
+				self.assertEqual(template.get("hooks", template), example.get("hooks", example), "%s differs from examples/hooks/%s" % (tmpl, doc))
 
 	def test_codex_native_events(self):
 		"""The Codex hook template matches its example and covers Codex's native tool events."""

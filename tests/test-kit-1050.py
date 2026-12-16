@@ -1477,7 +1477,15 @@ class TestV1050Enhancements(unittest.TestCase):
 			self.assertEqual(st2, 200)
 			gs2 = res2["general_settings"]
 			self.assertEqual(gs2["provider_rules"]["gpt"], gs1["provider_rules"]["gpt"])
-			self.assertNotIn("gemini", gs2["provider_rules"])
+			self.assertEqual(gs2["provider_rules"]["gemini"], {"instructions": "", "complexity": ""}, "an explicit empty complexity stays empty")
+
+			# Clearing the complexity returns to the provider's default; a rule without one uses the default too
+			gs2b = _post_gs({"provider_rules": {"gemini": {"complexity": None, "instructions": "Review"}}})[1]["general_settings"]
+			self.assertEqual(gs2b["provider_rules"]["gemini"], {"instructions": "Review", "complexity": "very_high"})
+			rows = {r["id"]: r for r in gs2b["providers_catalog"]} if "providers_catalog" in gs2b else {}
+			if rows:
+				self.assertEqual(rows["claude"]["complexity"], "very_high", "no saved rule: the built-in default")
+			self.assertIsNone(_post_gs({"provider_rules": {"gemini": None}})[1]["general_settings"]["provider_rules"].get("gemini"))
 
 			# main-context-hook surfaces PROVIDER POLICY + cli hint + PROVIDER ROUTING + DELEGATION INSTRUCTIONS
 			hook_in = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "s-route"})

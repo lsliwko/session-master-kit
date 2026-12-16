@@ -10,6 +10,8 @@ import os
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = tempfile.mkdtemp(prefix="smk-dashdc-")
@@ -20,7 +22,7 @@ os.environ.update({
 	"SESSION_MASTER_DIR": os.path.join(TMP, "state"), "CLAUDE_MASTER_DIR": os.path.join(TMP, "state"), "HOME": os.path.join(TMP, "home"),
 	"MASTER_LEDGER_FILE": os.path.join(TMP, "docs", "ledger.jsonl"), "MASTER_TASKS_FILE": os.path.join(TMP, "docs", "open-tasks.md"),
 	"MASTER_QUESTIONS_FILE": os.path.join(TMP, "docs", "open-questions.md"), "MASTER_NO_STATS": "1", "MASTER_NO_CAFFEINE": "1",
-	"SESSION_MASTER_PROJECT_DIR": TMP,
+	"SESSION_MASTER_PROJECT_DIR": TMP, "SMK_QUOTA_CACHE_ONLY": "1", "MASTER_NO_SELF_TEST": "1",
 })
 sys.path.insert(0, os.path.join(ROOT, "session-master-kit"))
 
@@ -47,9 +49,15 @@ START = time.strftime("%Y-%m-%dT%H:%M", time.gmtime(NOW - 900))
 
 def _rows(ledger, stats):
 	"""Write the ledger fixture and return the by_agent rows for the stats fixture."""
-	with open(os.path.join(TMP, "state", "token-ledger.jsonl"), "w", encoding="utf-8") as f:
-		f.write("".join(json.dumps(r) + "\n" for r in ledger))
+	_write(M.LEDGER, ledger)
+	_write(os.path.join(M.STATE_DIR, "session-stats.jsonl"), stats)
 	return DM._collect_window_breakdowns(stats)["by_agent"]
+
+
+def _write(path, rows):
+	"""Write synthetic JSONL state."""
+	with open(path, "w", encoding="utf-8") as f:
+		f.writelines(json.dumps(row) + "\n" for row in rows)
 
 
 def _stats(kind, fresh, model="claude-opus-5-5"):
@@ -64,16 +72,17 @@ def test_same_job_counted_once():
 	assert [r["agent"] for r in rows] == ["t7-job-20261214"] and rows[0]["weekly_runs"] == 1, rows
 
 
-def test_same_run_by_tokens_counted_once():
-	"""Without a job id the run time and a close token count pair the rows."""
+def test_same_run_by_model_family_counted_once():
+	"""The legacy Claude model alias and the full model ID match."""
 	rows = _rows([{"time": TS, "agent": "art-x", "tokens": 5000, "model": "opus", "kind": "art"}], [_stats("agent:Paint things:opus", 5200)])
-	assert sum(r["weekly_tokens"] for r in rows) == 5200 and rows[0]["agent"] == "art", rows
+	assert sum(r["weekly_tokens"] for r in rows) == 5200 and rows[0]["agent"] == "art-x", rows
 
 
 def test_distinct_agents_both_counted():
-	"""Different jobs, or a token count far apart, stay two rows."""
+	"""Different task IDs and different models keep concurrent jobs distinct."""
 	rows = _rows([{"time": TS, "agent": "t7-job-20261214", "tokens": 1000, "model": "opus", "kind": "?"},
-		{"time": TS, "agent": "lone", "tokens": 100, "model": "opus", "kind": "?"}], [_stats("agent:T8 other job:opus", 1100), _stats("agent:Big one:opus", 90000)])
+		{"time": TS, "agent": "lone", "tokens": 100, "model": "sonnet", "kind": "?"}],
+		[_stats("agent:T8 other job:opus", 1100), _stats("agent:Big one:haiku", 90000, "claude-haiku-5-5")])
 	assert sum(r["weekly_tokens"] for r in rows) == 1000 + 100 + 1100 + 90000, rows
 	assert sum(r["weekly_runs"] for r in rows) == 4, rows
 
@@ -95,6 +104,112 @@ def test_resumed_agent_recorded_twice_counted_once():
 	assert {r["agent"]: r["weekly_tokens"] for r in rows}["t7-job-20261214"] == 1500, rows
 
 
+def _codex(sid, fresh, start_ago=900, duration=300):
+	"""Build a foreground Codex session row, as stored by session-stats."""
+	return {"file": "sessions/%s.jsonl" % sid, "session": sid, "kind": "session", "provider": "gpt",
+		"model": "gpt-6.3-astra", "start": time.strftime("%Y-%m-%dT%H:%M", time.gmtime(NOW - start_ago)),
+		"duration_s": duration, "fresh": fresh, "total_in": fresh}
+
+
+def test_codex_cli_count_reconciled_across_dashboard():
+	"""Use session fresh tokens for a linked job and keep a job without a transcript."""
+	main = _codex("main", 8000, start_ago=3000)
+	old = _codex("old", 5000, start_ago=172800)
+	job = _codex("worker", 30000)
+	ledger = [
+		{"time": TS, "agent": "compile-job", "provider": "codex", "model": "gpt-6.3-astra-2026-12-01",
+		 "kind": "code", "tokens": 100000, "seconds": 300, "tasks": [7]},
+		{"time": TS, "agent": "offline-job", "provider": "gpt", "model": "gpt-6.2-sol",
+		 "kind": "?", "tokens": 12000, "seconds": 300, "tasks": [8]},
+	]
+	stats = [main, old, job]
+	_write(M.LEDGER, ledger)
+	_write(os.path.join(M.STATE_DIR, "session-stats.jsonl"), stats)
+	_write(M.ledger_path(), [
+		{"ts": TS, "kind": "t", "id": tid, "event": "add", "title": "Build", "category": "code"}
+		for tid in (7, 8)
+	] + [
+		{"ts": TS, "kind": "t", "id": r["tasks"][0], "event": "tokens", "agent": r["agent"],
+		 "model": r["model"], "tokens": r["tokens"]} for r in ledger
+	])
+	try:
+		out = DM._collect_window_breakdowns(stats)
+		dashboard = _load("dashdc_dashboard", "session-master-kit/dashboard.py")
+		tasks = dashboard._collect_task_usage_by_id(stats)
+		windows = tuple(out["windows"][w]["fresh"] for w in ("daily", "weekly"))
+		groups, agents = [
+			tuple(sum(r[w + "_tokens"] for r in out[key]) for w in ("daily", "weekly"))
+			for key in ("by_task_group", "by_agent")
+		]
+		task_tokens = tuple(tasks[n]["tokens_total"] for n in (7, 8))
+		print(f"synthetic fresh tokens daily/weekly: usage {windows}, groups {groups}, agents {agents}; tasks {task_tokens}")
+		assert windows == groups == agents == (50000, 55000)
+		assert task_tokens == (30000, 12000)
+		assert out["by_agent_over_window"] == {"daily": 0, "weekly": 0}
+		named = {r["agent"]: (r["daily_tokens"], r["daily_runs"]) for r in out["by_agent"]}
+		assert named["compile-job"] == (30000, 1) and named["offline-job"] == (12000, 1), named
+		stats_path = os.path.join(M.STATE_DIR, "session-stats.jsonl")
+		_write(stats_path, [main, old])
+		live = dashboard.live_snapshot()
+		assert {r["id"]: r["tokens_total"] for r in live["tasks_detail"]} == {7: 100000, 8: 12000}
+		_write(stats_path, stats)
+		snapshot = dashboard.collect_snapshot(live)
+		refreshed_tasks = {r["id"]: r["tokens_total"] for r in snapshot["tasks_detail"]}
+		assert snapshot["usage_windows"]["daily"]["fresh"] == 50000 and refreshed_tasks == {7: 30000, 8: 12000}, refreshed_tasks
+	finally:
+		_write(M.ledger_path(), [])
+
+
+def test_exact_identity_has_priority_and_cannot_be_stolen():
+	"""Reserve the exact session and path matches before matching overlapping jobs."""
+	one, two, three = _codex("one", 3000), _codex("two", 4000), _codex("three", 5000)
+	base = {"time": TS, "model": "gpt-6.3-astra", "provider": "gpt", "tokens": 1000, "seconds": 300}
+	rows = _rows([
+		{**base, "agent": "by-time"},
+		{**base, "agent": "by-id", "session_id": "one"},
+		{**base, "agent": "by-path", "transcript": os.path.join(TMP, two["file"])},
+		{**base, "agent": "different-job", "session_id": "one"},
+		{**base, "agent": "missing", "session_id": "absent"},
+		{**base, "agent": "by-id", "session_id": "one", "run_id": "follow-up"},
+	], [one, two, three])
+	assert {r["agent"]: (r["weekly_tokens"], r["weekly_runs"]) for r in rows} == {
+		"by-id": (3000, 1), "by-path": (4000, 1), "by-time": (5000, 1),
+		"different-job": (1000, 1), "missing": (1000, 1),
+	}, rows
+
+
+def test_time_and_provider_limit_fallback():
+	"""A close token count does not pair rows from another provider or another run."""
+	stats = [_codex("early", 1100, start_ago=3600), {**_codex("foreign", 1100), "provider": "other"}]
+	rows = _rows([{"time": TS, "agent": "offline-job", "model": "gpt-6.3-astra", "tokens": 1000, "seconds": 300}], stats)
+	assert sum(r["weekly_tokens"] for r in rows) == 3200, rows
+	assert sum(r["weekly_runs"] for r in rows) == 3, rows
+
+
+def test_exact_match_uses_transcript_window_and_splits_task_tokens():
+	"""A late ledger entry follows its transcript's window and retains its task split."""
+	sid = "12345678-1234-1234-1234-123456789abc"
+	stats = [_codex("rollout-2026-12-01T01-00-00-" + sid, 5001, start_ago=172800)]
+	ledger = [{"time": TS, "agent": "split-job", "session_id": sid, "tokens": 20000, "tasks": [7, 8]}]
+	_write(M.LEDGER, ledger)
+	events = [
+		{"ts": TS, "kind": "t", "id": tid, "event": "add", "title": "Build", "category": category}
+		for tid, category in ((7, "code"), (8, "test"))
+	] + [
+		{"ts": TS, "kind": "t", "id": tid, "event": "tokens", "agent": "split-job", "tokens": 10000}
+		for tid in (7, 8)
+	]
+	_write(M.ledger_path(), events)
+	try:
+		out = DM._collect_window_breakdowns(stats)
+		groups = {r["group"]: (r["daily_tokens"], r["weekly_tokens"]) for r in out["by_task_group"]}
+		assert groups == {"code": (0, 2501), "test": (0, 2500)}, groups
+		assert [(r["agent"], r["daily_tokens"], r["weekly_tokens"]) for r in out["by_agent"]] == [("split-job", 0, 5001)]
+		assert out["windows"]["daily"]["fresh"] == 0 and out["windows"]["weekly"]["fresh"] == 5001
+	finally:
+		_write(M.ledger_path(), [])
+
+
 def test_running_session_counts_in_the_windows_it_overlaps():
 	"""A session started 30 h ago and still running counts in the 24 h window; one that ended 30 h ago only in the 7 d window."""
 	def row(kind, start_ago, duration):
@@ -108,6 +223,22 @@ def test_running_session_counts_in_the_windows_it_overlaps():
 	agent = out["by_agent"][0]
 	assert agent["weekly_tokens"] == 14000 and agent["daily_tokens"] == 7000 and agent["daily_runs"] == 1, out["by_agent"]
 	assert out["windows"]["daily"]["sessions"] == 1 and out["windows"]["weekly"]["sessions"] == 2, out["windows"]
+
+
+def test_live_readonly_check_uses_candidate_dashboard():
+	"""The live check must use the candidate even if the checked project has a dashboard installed."""
+	data = _load("dashdc_integration_data", "tests/integration/check_dashboard_data.py")
+	with tempfile.TemporaryDirectory(dir=TMP) as project:
+		installed = os.path.join(project, "session-master-kit")
+		os.makedirs(installed)
+		with open(os.path.join(installed, "dashboard.py"), "w", encoding="utf-8") as f:
+			f.write("# Installed dashboard\n")
+		with patch.dict(sys.modules, {"itlib": SimpleNamespace(PROJECT=project, TMP=TMP)}), \
+		     patch.object(data.subprocess, "run", return_value=SimpleNamespace(returncode=1, stderr=b"fixture")) as run:
+			data.check_live_readonly()
+		argv = run.call_args[0][0]
+		kit = os.path.dirname(argv[2])
+		assert os.path.basename(kit) == "kit" and os.path.dirname(os.path.dirname(kit)) == TMP, argv
 
 
 if __name__ == "__main__":

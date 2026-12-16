@@ -45,18 +45,8 @@ P = _KL.load("session_master_providers", os.path.join(KIT_DIR, "providers", "__i
 
 
 def find_project():
-	"""10.0.0 / 10.4.0: in <project>/session-master-kit/ -> <project>; else project env var or nearest VCS/agent root."""
-	if os.path.basename(KIT_DIR) == "session-master-kit":
-		return os.path.dirname(KIT_DIR)
-	p = P.env_project_dir()
-	if p:
-		return p
-	d = os.getcwd()
-	while d != os.path.dirname(d):
-		if any(os.path.isdir(os.path.join(d, m)) for m in (".git",) + tuple(P.project_dirs())):
-			return d
-		d = os.path.dirname(d)
-	return os.getcwd()
+	"""Return the installed or discovered project from the shared provider registry."""
+	return P.project_dir(KIT_DIR)
 
 
 def _state_dir_config(project):

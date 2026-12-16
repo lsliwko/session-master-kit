@@ -11,14 +11,12 @@ Copy, fill every section, keep it tight. The master checks the result against se
   Use `--provider P` when the target differs from the master. The task history records each justification.
 - ONE OWNER AGENT PER JOB while its feedback loop lasts: send the user's next correction to that agent (SendMessage) while its history is
   < ~200k tokens and the job is the same; FRESH agent (pointing at the status file) above that, when orphaned, or for a different job.
-- ONE OWNER PER SHARED ARTIFACT: while an agent is editing a file or asset (one large binary, one data file), follow-up requests
-  for it go to that running agent (SendMessage), never to a second agent. When two agents must touch the same source file, each re-reads
-  the exact lines right before every edit and edits only its own lines.
+- Start agents as soon as each has its own copy or a disjoint claimed file set and resource limits allow it. For edits in the
+  shared tree, claim the paths with `master.py lock-files JOB PATH...`. Send follow-up edits for a held file or asset to its
+  owner. If another job must wait, name the file and owner in the handover or the `t-block` reason.
 - NUMBERS FIRST: run the numeric/automatic checks before looking at pictures or output; look only at flagged parts (small crops, short
   diffs), never whole large outputs at full size.
 - EXPENSIVE AGENTS: the top model keeps the DECISIONS (what to change, which result is acceptable, what to ask the user); repeated MEASURING loops (verify scripts, seam/lint checks, re-running a check after each tweak, contact sheets) go to a mid-tier helper agent that reports numbers only. One owner per job still applies.
-- Section search: briefs say "`doc-search q` before Read of docs > 20 KB"; agents past ~200k context hand over (`STATUS: HANDOFF`, opt-in hook `context-cap-hook.py`) and a fresh agent continues (`master.py brief JOB --continue`).
-- Code search: briefs say "`code-search` (callers/def/outline/uses/hier) before grep over source"; grep stays for text inside bodies and strings.
 - Short HOW TOs: each topic doc starts with a short rule list (<= ~60 lines), details below; briefs say "read the HOW TO section, grep the
   details for your topic".
 - **Batch user messages, debounced per group:** when a user message arrives that will be forwarded to an agent (or acted on), wait 20 s; every further RELATED message (same agent/job/topic) RESETS that group's 20 s timer; when 20 s pass with no new related message, send the whole group as ONE message. Each group has its own timer (an unrelated message starts its own group and never delays or resets another group). Urgent stop/cancel messages go out at once.
@@ -28,11 +26,14 @@ Copy, fill every section, keep it tight. The master checks the result against se
 ```
 <Project> repo <absolute path>.
 0. RULES: Read docs/hard-rules.md first (whole) and write `Hard rules read: docs/hard-rules.md` at the top of your status file.
-   Make minimal code changes: only the lines the task needs; no refactors, reformatting or docstring rewrites of untouched code.
+   Keep refactors, reformatting and docstring rewrites outside the job unless requested.
    Report every bug you see, also outside your scope: found bugs are fixed first.
    Run test suites and other long commands in the foreground with a timeout long enough for them; a command started in the background is waited for until the host's completion notice. Never poll with sleep and never leave sleep watchers running. Send the final report exactly once.
-   Query the shared indexes at the start and again for each new topic or symbol. With MCP, use `search_docs` and `search_code` with {"query":"terms"} (stdio from the project root via `python3 -I session-master-kit/search-mcp.py`). Otherwise run `python3 -I session-master-kit/doc-search.py q "terms"` or `python3 -I session-master-kit/code-search.py q "terms"`. Read only matching ranges. Refresh the affected index after edits and rerun a focused query before reporting.
-   Then read: <the matching HOW TO(s); earlier status files of this job/area>. For any other doc use `python3 -I session-master-kit/doc-search.py q "question"` (or `section FILE "Heading"`) BEFORE reading it; never Read a doc > 20 KB whole. For source code: `python3 -I session-master-kit/code-search.py callers|def|outline|uses|hier ...` BEFORE `grep -rn` over source or Reading a class > 1k lines. Both use ONE shared SQLite RAG store (`docs.sqlite` / `code.sqlite`) shared with the master and all agents: never point them at your own cache; after creating or editing docs/source files, ALWAYS update the shared store with `python3 -I session-master-kit/doc-search.py index` and/or `python3 -I session-master-kit/code-search.py index` (`index` only re-reads changed files) so all agents see fresh references; tests with a temp repo set `CLAUDE_RAG_DIR` to a temp folder.
+   Use the project’s shared indexes for each new topic or symbol. Query MCP `search_docs` or `search_code`, or run `python3 -I`
+   with `session-master-kit/doc-search.py` (`q`, `section`) or `session-master-kit/code-search.py` (`q`, `callers`, `def`, `outline`, `uses`, `hier`).
+   The local dashboard index endpoints are in DASHBOARD-API.md. Run the affected `index` command after edits and rerun a focused query.
+   Tests with a temp repo set `CLAUDE_RAG_DIR` to a temp folder.
+   Then read: <the matching HOW TO(s); earlier status files of this job/area>.
    Status file: docs/agent-status/<job>-<yyyymmdd>.md. Log as you go: one dated line per milestone (`- YYYY-MM-DD HH:MM what`;
    numbers, decisions). When you finish, the LAST line of the status file is `STATUS: DONE` (or `STATUS: FAILED <why>`): the
    master's registry marks you done from it (master.py procs/proc-wait/status-all).
@@ -41,11 +42,16 @@ Copy, fill every section, keep it tight. The master checks the result against se
    "<exact quote>"  (<paths>)
 
 2. GOAL in one sentence + what DONE looks like.
+   Design before coding. For large work, plan two ordered steps or two jobs so design precedes implementation.
+   Answer open judgement calls before implementation and record them in the brief.
+   Name the <file paths and line ranges to read or edit>.
 
 3. ACCEPTANCE CHECKS (commands + pass thresholds; all must pass; paste the result lines into the status file):
    - <check command>  -> <threshold>
-   - <tests>          -> all green
+   - <test names and commands> -> all green
+   - <steps in the running program and expected result, where applicable>
    - <visual/quality check: what to look at, at what zoom>
+   - <acceptance check the master reruns and result to inspect>
 
 3a. STOP POINT (optional; delete this field when unused): <an assumption this job rests on>. MEASURE it first (<how>). If the measurement contradicts it, stop
    BEFORE the costly part and report the measurement + options to the master as a question: (a) ... (b) ... (c) ..., cost of each,
@@ -61,10 +67,10 @@ Copy, fill every section, keep it tight. The master checks the result against se
 6. ENV: WORK DIR <absolute path of $HOME/.cache/<project>/agents/<job>> (full job name; the master creates it before launch;
    the stall check watches it); <OWN_CACHE_VAR>=that dir; never the shared output folder; nice -n 20; one heavy job
    at a time: start long tests and benchmarks with `python3 -I session-master-kit/master.py heavy run -- COMMAND` (it waits for its turn
-   on this machine, also behind other projects). Search big docs, don't read them whole. Review items only for the user into <review folder>/<job>/.
-   CONTEXT: when your context passes ~200k tokens (a hook may tell you) and more than a few steps are left, write the finished steps, changed files, open steps (next command) and running processes to the status file, end it with `STATUS: HANDOFF` and report; a fresh agent continues. Read code by line range, keep command outputs small.
-   PITFALL: source edits go through the Edit tool (keeps line endings and exact bytes); scripted rewrites (python/sed) only for
-   byte-safe data files (an inline rewrite can silently damage source code).
+   on this machine, also behind other projects). Review items only for the user into <review folder>/<job>/.
+   CONTEXT: above ~200k tokens (opt-in `context-cap-hook.py`), with more than a few steps left, log finished steps, changed files,
+   next command and running processes. End the status file with `STATUS: HANDOFF` and report. Continue with `master.py brief JOB --continue`.
+   PITFALL: source edits go through the Edit tool. Use scripted rewrites only for byte-safe data files.
 
 7. REPORT: exactly this 6-line format, one line each, no extra prose (details go into the status file):
    DONE: <what changed / installed, files>
@@ -73,6 +79,7 @@ Copy, fill every section, keep it tight. The master checks the result against se
    RULES: <hard rules read; any rule broken: which, why>
    QUESTIONS: <for the user, numbered; or none>
    (each question with options names them (a)/(b) and the DEFAULT a bare "OK" means; the master adds it with q-add --default)
+   For questions about pictures, pass `--picture PATH` once per picture when adding the question.
    If master_notes is installed, submit questions with master.py q-request; do not write to the master-only Q ledger. Otherwise include the structured request in your report and post it to the master.
    COST: <paid API calls / $; or none>
    Rules/pitfalls learned -> the HOW TO now.

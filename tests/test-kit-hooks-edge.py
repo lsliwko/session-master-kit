@@ -101,8 +101,9 @@ class HooksEdge(unittest.TestCase):
 				return {}
 		self.assertEqual(call("no status here", {})[0], 0)
 		self.assertNotIn("nostatus", jobs())
-		self.assertEqual(call("Status file: docs/agent-status/ja-20261214.md", {"result": [{"x": {"agentId": "nested-id-1"}}]})[0], 0)
+		self.assertEqual(call("Status file: docs/agent-status/ja-20261214.md", {"result": [{"x": {"agentId": "nested-id-1"}}]}, effort="high")[0], 0)
 		self.assertEqual(jobs()["ja-20261214"]["agent_id"], "nested-id-1")
+		self.assertEqual(jobs()["ja-20261214"]["brief_effort"], "high")
 		call("Status file: " + os.path.join(PROJ, "docs/agent-status/jb-20261214.md"), "agent_id: text-id-22")
 		self.assertEqual(jobs()["jb-20261214"]["agent_id"], "text-id-22")
 		call("Status file: docs/agent-status/jc-20261214.md", [{"agent_id": "list-id-3"}])

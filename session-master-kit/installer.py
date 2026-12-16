@@ -127,7 +127,7 @@ def drift_report(target):
 		return 2
 	here = set(kit_payload())
 	there = set(kit_payload(dest))
-	rd = lambda d: (open(os.path.join(d, "VERSION"), encoding="utf-8").read().strip() if os.path.isfile(os.path.join(d, "VERSION")) else "?")
+	rd = _kit_version
 	diff, size = [], lambda p: os.path.getsize(p)
 	for rel in sorted(here & there):
 		a, b = os.path.join(M.KIT_DIR, rel), os.path.join(dest, rel)
@@ -271,8 +271,9 @@ def missing_hooks(target):
 		try:
 			settings = json.loads(_read_text(path))
 			template = json.loads(_read_text(os.path.join(M.KIT_DIR, "templates", "hooks." + prov.hook_template(host) + ".example.json")))
-			before = set(_hook_lines(settings))
-			lines = [line for line in _hook_lines(_merge_hooks(settings, template)) if line[:2] not in {b[:2] for b in before}]
+			standalone = "hooks" not in template and "session-master" not in template
+			before = {line[:2] for line in _hook_lines(settings, standalone)}
+			lines = [line for line in _hook_lines(_merge_hooks(settings, template), standalone) if line[:2] not in before]
 		except (ValueError, AttributeError, TypeError):
 			continue	# settings that are no plain JSON, or of another form
 		checked = True
@@ -380,7 +381,7 @@ def running_processes(target):
 			except Exception:
 				ver = None
 			if ver and ver >= _SELF_RESTART_FROM:
-				print("dashboard (pid %d, port %d): restarts itself with the new code a few seconds after the install (not with SESSION_MASTER_DASHBOARD_AUTO_RESTART=0; then: python3 -I %s dashboard --dir %s --stop, then the same without --stop)"
+				print("dashboard (pid %d, port %d): restarts itself with the new code after the install if automatic restart is enabled. Manual restart: python3 -I %s dashboard --dir %s --stop, then the same without --stop"
 				      % (pid, port, cli, PC.quote_arg(target)))
 			else:
 				print("dashboard (pid %d, port %d): keeps the old code until it is restarted: python3 -I %s dashboard --dir %s --stop, then python3 -I %s dashboard --dir %s"
@@ -394,10 +395,11 @@ def running_processes(target):
 		      % ((pid,) + _SELF_RESTART_FROM + (master, master)))
 
 
-def _hook_lines(settings):
+def _hook_lines(settings, standalone=False):
 	"""[(event, kit script and arguments or the whole command, command)] of the hook settings SETTINGS."""
 	out = []
-	for event, entries in (settings.get("hooks") or settings.get("session-master") or {}).items():
+	events = settings if standalone else settings.get("hooks") or settings.get("session-master") or {}
+	for event, entries in events.items():
 		for entry in entries:
 			for hook in entry.get("hooks", [entry]):
 				command = hook.get("bash") or hook.get("command") or ""
@@ -741,6 +743,8 @@ def install_kit(target, dry=False, prune=False, self_test=True, rollback=False, 
 	running_processes(target)
 	install_provider_handover_skills(target, dry=dry)
 	complete = missing_hooks(target) if report_hooks else False
+	if report_hooks:
+		print("Optional project search servers: python3 -I %s/installer.py setup %s --mcp --dry-run" % (M.KIT_FOLDER, PC.quote_arg(target)))
 	try:
 		provider = M.session_provider()
 	except Exception:
@@ -975,8 +979,8 @@ def _merge_hooks(settings, template):
 		raise ValueError("settings must be a JSON object")
 	if "version" in template and settings.setdefault("version", template["version"]) != template["version"]:
 		raise ValueError("incompatible hooks version")
-	key = "hooks" if "hooks" in template else "session-master"
-	events = settings.setdefault(key, {})
+	key = next((key for key in ("hooks", "session-master") if key in template), None)
+	events = settings.setdefault(key, {}) if key else settings
 	if not isinstance(events, dict):
 		raise ValueError("invalid hook section")
 
@@ -1001,7 +1005,7 @@ def _merge_hooks(settings, template):
 			else:
 				items[0].append(new)
 
-	for event, entries in template[key].items():
+	for event, entries in (template[key] if key else template).items():
 		current = events.setdefault(event, [])
 		validate(current)
 		for entry in entries:
@@ -1044,12 +1048,15 @@ def _save_hooks(path, original, data):
 			os.unlink(tmp)
 
 
-def _merge_mcp_entry(settings):
+def _merge_mcp_entry(settings, host="claude"):
 	"""Return SETTINGS (parsed `.mcp.json`) with the `session-master-search` server added; other servers and an existing entry stay as they are."""
-	servers = settings.setdefault("mcpServers", {})
+	key = "mcp" if host == "opencode" else "mcpServers"
+	servers = settings.setdefault(key, {})
 	if not isinstance(servers, dict):
-		raise ValueError("mcpServers is not an object")
-	servers.setdefault("session-master-search", {"command": "python3", "args": ["-I", "session-master-kit/search-mcp.py"]})
+		raise ValueError(key + " is not an object")
+	args = ["-I", "session-master-kit/search-mcp.py"]
+	entry = {"type": "local", "command": ["python3"] + args} if host == "opencode" else {"command": "python3", "args": args}
+	servers.setdefault("session-master-search", entry)
 	return settings
 
 
@@ -1070,9 +1077,11 @@ def _setup(args, kit):
 	from pathlib import Path
 	parser = argparse.ArgumentParser(prog="smk setup", description="Install the kit and merge project hooks in a trusted project.")
 	parser.add_argument("project", nargs="?", default=".")
-	parser.add_argument("--provider", action="append", choices=_HOOK_HOSTS, help="repeat to select hosts instead of detection")
+	search = _KL.load("smk_index_use", str(kit / "index_use.py"), shared=True)
+	choices = sorted(set(_HOOK_HOSTS) | set(search.PROJECT_CONFIG) | set(search.MANUAL_CONFIG))
+	parser.add_argument("--provider", action="append", choices=choices, help="repeat to select hosts instead of detection")
 	parser.add_argument("--dry-run", action="store_true")
-	parser.add_argument("--mcp", action="store_true", help="also merge the session-master-search server into the project's .mcp.json")
+	parser.add_argument("--mcp", action="store_true", help="register search in project MCP settings and list manual entries")
 	parser.add_argument("--yes", action="store_true", help="approve all listed changes without prompting")
 	opts = parser.parse_args(args)
 	root = Path(opts.project).expanduser().resolve()
@@ -1085,9 +1094,15 @@ def _setup(args, kit):
 
 	def detected(host):
 		"""True when the host application of that provider is installed on this machine."""
-		return _PM.provider(_HOOK_HOSTS[host]).host_detected(host)
+		if host in ("cline", "roo"):
+			return shutil.which(host)
+		provider = _PM.provider(_HOOK_HOSTS.get(host, host))
+		return provider and provider.host_detected(host)
 
-	hosts = list(dict.fromkeys(opts.provider or [host for host in _HOOK_HOSTS if detected(host)]))
+	selected = list(dict.fromkeys(opts.provider or [host for host in choices if detected(host)]))
+	hosts = [host for host in selected if host in _HOOK_HOSTS]
+	if not opts.mcp:
+		print("Optional search server: setup --mcp for", ", ".join(selected) or "selected providers")
 	print("Project:", root, "\nHook hosts:", ", ".join(hosts) or "none detected")
 	print("Hooks execute project code. Review and approve trust separately in each host.")
 	if dest != kit:
@@ -1116,20 +1131,7 @@ def _setup(args, kit):
 			parser.error(f"cannot merge {path}: {e}")
 		print("merge and back up" if original is not None else "create", path)
 	if opts.mcp:
-		path = root / ".mcp.json"
-		if path.resolve() != path:
-			parser.error("refusing linked settings: " + str(path))
-		original = path.read_bytes() if path.exists() else None
-		try:
-			settings = json.loads(original, object_pairs_hook=_unique_object) if original is not None else {}
-			merged = _merge_mcp_entry(settings)
-		except ValueError as e:
-			parser.error(f"cannot merge {path}: {e}")
-		if original is not None and merged == json.loads(original):
-			print("unchanged", path)
-		else:
-			changes[path] = original, (json.dumps(merged, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode()
-			print("merge and back up" if original is not None else "create", path)
+		search.plan_mcp(root, selected, changes, _unique_object, _merge_mcp_entry, _PM.json5_loads)
 	if opts.dry_run:
 		return 0
 	if not opts.yes and input("Apply changes? [y/N] ").strip().lower() not in ("y", "yes"):
@@ -1149,7 +1151,7 @@ def cli():
 	kit = Path(__file__).resolve().parent
 	args = sys.argv[1:]
 	if not args or args[0] in ("-h", "--help"):
-		print("smk setup [PROJECT] [--dry-run] [--provider HOST] [--yes]\n"
+		print("smk setup [PROJECT] [--dry-run] [--provider HOST] [--mcp] [--yes]\n"
 		      "smk install PROJECT [--dry-run] [--prune] [--no-self-test] [--rollback]\nsmk dashboard [OPTIONS]\n"
 		      "smk COMMAND [ARGS...]   Run a master.py command in a trusted project. See smk help.")
 		return 0
@@ -1169,7 +1171,7 @@ def cli():
 			print("usage: installer.py --diff INSTALLED_FILE KIT_FILE", file=sys.stderr)
 			return 2
 		import difflib
-		lines = [open(a, encoding="utf-8").read().splitlines(True) for a in args[1:]]
+		lines = [Path(a).read_text(encoding="utf-8").splitlines(True) for a in args[1:]]
 		sys.stdout.writelines(difflib.unified_diff(lines[0], lines[1], args[1], args[2]))
 		return 0 if lines[0] == lines[1] else 1
 	if args[0] == "--version":

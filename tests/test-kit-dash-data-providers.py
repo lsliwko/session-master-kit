@@ -211,6 +211,18 @@ def test_procs_registry_row():
 	assert F.api("/panels/processes")["rows"] == s["procs"]
 
 
+def test_selected_agent_effort():
+	"""The agent context and process views show the selected effort before a transcript records it."""
+	path = os.path.join(F.STATE, "procs.json")
+	with open(path, encoding="utf-8") as handle:
+		entries = json.load(handle)
+	entries[0]["brief_effort"] = "high"
+	with F.changed_files({path: json.dumps(entries)}):
+		snapshot = F.fresh_snapshot()
+	assert snapshot["context"]["subagents"][0]["effort"] == "high"
+	assert snapshot["procs"][0]["effort"] == "high"
+
+
 def test_t145_3_running_agent_without_label_matches_its_transcript():
 	"""T145 #3: a RUNNING agent whose transcript row has no job label (kind plain `agent`, new since its registration, no agent_id
 	in the registry) still gets its figures from that transcript (assumption: the only unclaimed transcript started after the

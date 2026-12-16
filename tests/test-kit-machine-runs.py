@@ -107,6 +107,7 @@ class Project:
 		self.config()
 		self.session = sleeper()
 		self.env = {k: v for k, v in os.environ.items() if not k.startswith(("SESSION_MASTER", "CLAUDE", "MASTER_", "CODEX", "GEMINI", "CURSOR"))}
+		self.env["MASTER_TEST_LOAD"] = "1"	# independent of the real load
 		self.env.update(SESSION_MASTER_STATE_ROOT=ROOT, SESSION_MASTER_PROVIDER=provider, MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1",
 		                PYTHONIOENCODING="utf-8", SESSION_MASTER_CLAUDE_SESSIONS_DIR=os.path.join(T, "sessions"))
 		for k in ("COVERAGE_PROCESS_START", "SMK_COVERAGE"):
@@ -392,15 +393,17 @@ def test_inprocess():
 	loop = importlib.util.module_from_spec(s)
 	s.loader.exec_module(loop)
 	ok(M.STATE == A.state and R.agent_slots(6) == (6, ""), "max_agents off: own limit")
+	ok(R.agent_slots(0) == (0, ""), "max_agents off: unlimited project stays unlimited")
 	with open(os.path.join(B.state, "procs.json"), "w") as f:
 		json.dump([B.agent() for _ in range(3)], f)
 	M.CONFIG["machine"] = {"max_agents": 5}
 	ok(R.agent_slots(6)[0] == 2 and "3 agents of other projects" in R.agent_slots(6)[1], "max_agents 5 and 3 foreign agents: 2 left")
+	ok(R.agent_slots(0) == R.agent_slots(6), "machine cap applies to the unlimited project too")
 	ok(R.agent_slots(1) == (1, ""), "a lower own limit stays")
 	M.CONFIG["machine"] = {"max_agents": 2, "max_heavy_runs": True, "heavy_commands": "x"}
-	slots, note = R.agent_slots(6)
+	slots, note = R.agent_slots(0)
 	(line,) = loop._loop_lines({"pending": [1], "stalled": []}, 0, slots, limit_note=note)
-	ok(slots == 0 and "all 0 slots busy (machine.max_agents 2" in line and not loop._loop_blocking(line), "no slot left: the loop does not push: " + line)
+	ok(slots == 0 and "waiting T1 — machine.max_agents 2" in line and not loop._loop_blocking(line), "machine cap names the waiting task: " + line)
 	ok(R.settings() == {"max_heavy_runs": 1, "max_agents": 2, "heavy_commands": []}, "invalid settings fall back to their defaults")
 	M.CONFIG["machine"] = "damaged"
 
@@ -412,10 +415,10 @@ def test_inprocess():
 	loop._load_ledger_titles = lambda *a: {1: {"open": True, "title": "t", "ledger_status": ""}}
 	loop._loop_quota = lambda *a: True
 	lines = loop._loop_snapshot(Api, M, {"provider": "claude", "pid": A.session.pid})[1]
-	ok(any("6 free slots" in x for x in lines), "the task loop starts agents without limits: %s" % lines)
+	ok(any("no limit: start T1" in x for x in lines), "the task loop starts agents without limits: %s" % lines)
 	B.run("heavy", "start", "--quiet", "--what", "benchmark")
 	lines = loop._loop_snapshot(Api, M, {"provider": "claude", "pid": A.session.pid})[1]
-	ok(any("slots busy (quiet heavy run: benchmark (beta" in x for x in lines) and not any("free slots" in x for x in lines), "quiet run of another project: no new agents: %s" % lines)
+	ok(any("waiting T1 — quiet heavy run: benchmark (beta" in x for x in lines) and not any("free slots" in x for x in lines), "quiet run of another project: no new agents: %s" % lines)
 	ok("start no new agents" in A.posts()[-1]["text"], "the post about a quiet run says so")
 	B.run("heavy", "end")
 	os.unlink(os.path.join(B.state, "procs.json"))

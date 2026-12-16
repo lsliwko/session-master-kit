@@ -134,7 +134,10 @@ ok(rc == 1 and "not a folder" in out, "copy refuses a source that is not a folde
 os.makedirs(os.path.join(T, "occupied"))
 rc, out = run("copy", "jobo", "--source", R, "--dest", os.path.join(T, "occupied"))
 ok(rc == 1 and "not the registered copy" in out, "copy refuses an existing folder that is not its registered copy")
-SMALL = ("import collections, runpy, shutil, sys\n"
+SMALL = ("import collections, os, runpy, shutil, sys\n"
+         "sys.path.insert(0, os.path.dirname(sys.argv[1]))\nimport platform_compat\n"
+         "platform_compat.clone_file = lambda src, dst: False\n"
+         "sys.modules['smk_platform_compat'] = platform_compat\n"
          "shutil.disk_usage = lambda path: collections.namedtuple('U', 'total used free')(100, 90, 10)\n"
          "sys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name='__main__')\n")
 r = subprocess.run([sys.executable, "-I", "-c", SMALL, os.path.join(P, "session-master-kit", "master.py"), "copy", "jobbig", "--source", R],

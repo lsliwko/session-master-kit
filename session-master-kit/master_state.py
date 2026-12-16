@@ -104,7 +104,7 @@ def infer_tasks(name, what=""):
 	return (nums, src) if nums else ([], None)
 
 
-def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False, tasks=None, work_dir=None, job_kind=None, fresh=False):
+def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False, tasks=None, work_dir=None, job_kind=None, fresh=False, provider=None, model=None, effort=None):
 	"""tasks (10.2.0): task numbers the agent works on; kept from an earlier entry of the same agent when not given, else read from the
 	job name or the description (infer_tasks; entry field tasks_from). job_kind: the brief's kind (agent-done default kind).
 	work_dir: absolute path of the agent's work folder (`archive` removes it); kept from an earlier entry when not given.
@@ -124,8 +124,17 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 		aid = agent_id or next((p.get("agent_id") for p in prev if p.get("agent_id") and not fresh), None)
 		if aid:
 			entry["agent_id"] = aid
+		entry["run_id"] = (prev[0].get("run_id") if prev and not fresh and not prev[0].get("done") else None) or os.urandom(12).hex()
 		if prev and not fresh:
 			entry["added"] = prev[0].get("added", entry["added"])
+		for key, value in (("provider", provider), ("brief_model", model)):
+			value = value or (prev[0].get(key) if prev and not fresh else None)
+			if value:
+				entry[key] = value
+		if effort is None and prev and not fresh:
+			effort = prev[0].get("brief_effort")
+		if effort is not None:
+			entry["brief_effort"] = effort
 		if by:
 			entry["by"] = by
 		tl = list(tasks or []) or next((list(p["tasks"]) for p in prev if p.get("tasks")), [])
@@ -156,12 +165,12 @@ LEDGER = os.path.join(os.path.dirname(PROCS), "token-ledger.jsonl")	# one line p
 
 
 VERSION_FALLBACK = "unknown"
+VERSION_PATHS = tuple(os.path.join(os.path.dirname(os.path.abspath(__file__)), part, "VERSION") for part in ("", ".."))
 
 
 def kit_version():
 	"""Contents of the VERSION file next to this script (or one folder up = kit checkout root), else "unknown"."""
-	here = os.path.dirname(os.path.abspath(__file__))
-	for p in (os.path.join(here, "VERSION"), os.path.join(here, "..", "VERSION")):
+	for p in VERSION_PATHS:
 		try:
 			with open(p, encoding="utf-8") as f:
 				v = f.read().strip()
@@ -273,6 +282,20 @@ def task_category(tasks):
 		return None
 
 
+def agent_runs(rows):
+	"""Apply late verdicts to the preceding run of the same job without counting another run."""
+	runs, last = [], {}
+	for row in rows:
+		name = str(row.get("agent") or "")
+		if row.get("event") == "verdict":
+			if name in last and isinstance(row.get("feedback"), dict):
+				last[name].update(row["feedback"])
+		else:
+			runs.append(row)
+			last[name] = row
+	return runs
+
+
 def token_ledger_append(name, row, tasks=None, dedupe=True):
 	"""Append the token-ledger ROW of agent NAME under the registry lock. When the ledger already holds tokens of NAME nothing is
 	appended: that row is returned (and gets TASKS when it had none), else None. ROW None only looks the row up (and links it).
@@ -282,20 +305,36 @@ def token_ledger_append(name, row, tasks=None, dedupe=True):
 	with open(GUARD, "a+") as g:
 		lock_ex(g)
 		rows = sf.read_jsonl(LEDGER, sf.is_object, errors="replace")
-		old = next((p for _, p, _ in rows if p and p.get("agent") == name and p.get("tokens") is not None), None) if dedupe else None
+		run_id = (row or {}).get("run_id")
+		old = next((p for _, p, _ in reversed(rows) if p and p.get("agent") == name and p.get("event") != "verdict"
+		            and (dedupe or (run_id and run_id == p.get("run_id")))), None)
 		if old is None:
 			if row is not None:
 				sf.append_jsonl(LEDGER, [row])
 		elif tasks and not old.get("tasks"):
 			old["tasks"] = list(tasks)
 			sf.rewrite_jsonl(LEDGER, [p if p is not None else raw for _, p, raw in rows])
+		if old and row:
+			feedback = {k: row[k] for k in ("result", "rework", "note") if k in row}
+			if "tokens" not in old and "tokens" in row:
+				feedback["tokens"] = row["tokens"]
+			if feedback:
+				current = agent_runs([dict(p) for _, p, _ in rows if p and p.get("agent") == name])[-1]
+				if "tokens" in current:
+					feedback.pop("tokens", None)
+				if any(current.get(k) != v for k, v in feedback.items()):
+					sf.append_jsonl(LEDGER, [dict(time=row["time"], agent=name, event="verdict", feedback=feedback)])
 		return old
 
 
-def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None, duration_ms=None, files=None, plus=None, minus=None, assets=None):
+def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None, duration_ms=None, files=None, plus=None, minus=None, assets=None, result=None, rework=None, note=None):
 	"""task (10.2.0): "N[,N]" task numbers; explicit wins, else the tasks of the registry entry (agent-add/brief --task). With known
 	tokens or time, every linked task gets a "tokens" event in the tasks ledger (task_tokens_add). Time (10.2.0): --seconds /
 	--duration-ms, else registration -> now of the registry entry. Model (10.2.0): the exact id is resolved when only an alias is given."""
+	if result is not None and result not in ("good", "fixed", "partial", "bad"):
+		sys.exit("--result must be good, fixed, partial or bad")
+	if rework is not None and not re.fullmatch(r"[0-9]+", str(rework)):
+		sys.exit("--rework must be a nonnegative integer")
 	tasks = parse_tasks(task) if task else []
 	if tokens is not None:
 		tokens = parse_count(tokens)
@@ -311,6 +350,8 @@ def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None
 	if not tasks:
 		tasks = next((list(e["tasks"]) for e in reversed(reg) if e.get("tasks")), [])
 	handoff = next((e for e in reversed(reg) if not e.get("archived") and agent_state(e) == "HANDOFF"), None)	# a successor continues its job
+	if handoff:
+		result = "partial"
 	stopped = _status_mtime(handoff) if handoff else None
 	if seconds is None:
 		ent = next((e for e in reversed(reg) if e.get("added") and (not e.get("ended") or e.get("done_by") == "status file" or e.get("orphaned"))), None)
@@ -335,13 +376,30 @@ def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None
 	dedupe = not reg or any(e.get("finished_tokens") for e in reg)	# the tokens of this run are already in the ledger
 	if tokens is None and tasks:	# a late link of a finished agent: its ledger row gets the tasks, its tokens go to them
 		old = token_ledger_append(name, None, tasks, dedupe)
-		if old:
+		if old and "tokens" in old:
 			tokens, model, from_stats = int(old.get("tokens", 0)), model or old.get("model"), False
 	if kind is None and (reg or tasks):	# the brief's kind, else the category of the first linked task
 		kind = next((e["job_kind"] for e in reversed(reg) if e.get("job_kind")), None) or task_category(tasks)
-	model_id = resolve_model_id(name, model) if (tokens is not None or tasks) else None
-	if tokens is not None:
-		row = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "agent": name, "tokens": int(tokens), "model": model or "?", "kind": kind or "?"}
+	entry = reg[-1] if reg else {}
+	model = model or entry.get("brief_model")
+	record = tokens is not None or model is not None or result is not None or note is not None or rework is not None
+	model_id = resolve_model_id(name, model) if record or tasks else None
+	if record:
+		provider = entry.get("provider") or P.infer_provider_from_model(model_id or model) or session_provider()
+		row = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "agent": name, "provider": provider or "?", "model": model or "?", "kind": kind or "?"}
+		effort = entry.get("launch_effort", entry.get("brief_effort"))
+		if effort:
+			row["effort"] = effort
+		if entry.get("run_id"):
+			row["run_id"] = entry["run_id"]
+		if tokens is not None:
+			row["tokens"] = int(tokens)
+		if result:
+			row["result"] = result
+		if rework is not None:
+			row["rework"] = int(rework)
+		if note is not None:
+			row["note"] = note
 		if tasks:
 			row["tasks"] = tasks	# 10.2.0: linked rows; rows without "tasks" are the unlinked agents of ledger-stats / tokens
 		if seconds is not None:
@@ -353,7 +411,7 @@ def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None
 			row["agent_id"] = stats_key
 			row["transcript"] = "agent-%s" % stats_key
 		old = token_ledger_append(name, row, tasks, dedupe)
-		if old:	# a repeated agent-done: the ledger row stays single, a late --task links the existing row
+		if old and "tokens" in old:	# a repeated agent-done: the ledger row stays single, a late --task links the existing row
 			print(f"NOTE: the token ledger already holds {int(old.get('tokens', 0)):,} tokens of agent {name}: not added again"
 			      + (f"; linked to {','.join('T%d' % n for n in tasks)}" if tasks and not old.get("tasks") else ""))
 			tokens, model, kind = int(old.get("tokens", 0)), model or old.get("model"), kind or old.get("kind")
@@ -382,6 +440,7 @@ def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None
 				item_event("t", tasks[0], "size", dict(size, agent=name))
 			except SystemExit as ex:
 				print(f"WARNING: change size not written to the tasks ledger: {ex}", file=sys.stderr)
+	_submod("index_use").done(name, reg)
 	if not handoff:
 		_submod("work_sweep").complete(name)	# removes the work folder and the copy of this agent when nothing keeps them (else prints why)
 	if os.environ.get("MASTER_NO_STATS") != "1":
@@ -725,7 +784,7 @@ def procs_list(show_all=False):
 
 
 def status_all():
-	"""One line per not-done, not-archived agent: name, state, status-file age, last STATUS line or last log line."""
+	"""Print active agent status and tasks that are blocked on an open question."""
 	for e in sync_status_done():
 		print(f"{e['agent']}: DONE (status file) | {e.get('final')}")
 	rows = [e for e in read_procs() if e.get("kind") == "agent" and not e.get("archived") and agent_state(e) != "DONE"]
@@ -745,6 +804,7 @@ def status_all():
 	free = [e for e in rows if not e.get("tasks")]
 	if free:
 		print(f"unassigned: {len(free)} of {len(rows)} running agent(s) have no task (agent-add --from NAME AGENT WHAT --status FILE --task N)")
+	_submod("ledger").list_question_waits()
 	try:
 		close_lines()	# 9.6.0: NO STATUS LINE files whose work is over -> close-status command
 	except Exception:
@@ -831,16 +891,23 @@ def unreg_lines(claim_view=False):
 	return len(rows)
 
 
+def load_limit_reason(load):
+	"""Describe measured 1-minute load above the configured threshold, or return an empty string."""
+	tooling = CONFIG.get("tooling")
+	lim = float(tooling.get("max_load", TOOLING["max_load"]) if isinstance(tooling, dict) else TOOLING["max_load"])
+	return f"1-minute load {load:.1f} > {lim:g}" if load is not None and load > lim else ""
+
+
 def load_warnings(skip_agent=None):
-	"""9.3.0 (kit gap 5): WARNING lines on stderr when the 1-minute load is over TOOLING["max_load"] (default 12) or at least
-	TOOLING["max_heavy_agents"] (default 4) registered agents are RUNNING (every RUNNING agent counts as heavy). Never blocks."""
-	lim = float(TOOLING.get("max_load", 12))
-	maxa = int(TOOLING.get("max_heavy_agents", 4))
-	ld = load_1min()	# honours $MASTER_TEST_LOAD
+	"""Warn about high 1-minute load or a configured heavy-agent count. Never blocks."""
+	ld = load_1min()
 	if ld is None:
 		print("# load check: no load average available on this system: skipped", file=sys.stderr)
-	elif ld > lim:
-		print(f"WARNING: 1-minute load {ld:.1f} > {lim:g}: start no further heavy agent now (wait, or lower the priority and run one heavy job)", file=sys.stderr)
+	elif reason := load_limit_reason(ld):
+		print(f"WARNING: {reason}: start no further heavy agent now (wait, or lower the priority and run one heavy job)", file=sys.stderr)
+	maxa = int(TOOLING.get("max_heavy_agents", 0))
+	if maxa <= 0:
+		return
 	try:
 		run = [e for e in read_procs() if e.get("kind") == "agent" and not e.get("archived") and e.get("agent") != skip_agent
 		       and agent_state(e) == "RUNNING"]
@@ -1354,10 +1421,10 @@ def file_locks_list():
 		print(f"{rp}  owner={info.get('owner')}  pid={info.get('pid')}  since={info.get('since')}")
 
 
-def post(sender, text, to=None):
+def post(sender, text, to=None, quiet=False):
 	"""Append a post from SENDER (optionally addressed TO a session) to the inbox and print the follow-up hint; return its number.
 
-	The hint names the master to message, or says the poster is the master (nothing to forward)."""
+	The hint names the master to message, or says the poster is the master (nothing to forward). QUIET suppresses the hint."""
 	os.makedirs(os.path.dirname(INBOX), exist_ok=True)
 	entry = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "from": sender, "pid": session_pid(), "text": text}
 	ft = current_fence_token()
@@ -1374,11 +1441,12 @@ def post(sender, text, to=None):
 		lock = live_lock()
 	except OSError:	# the post is stored: a busy lock must not make the caller post it again
 		lock = read_lock()
-	target = to or (lock_label(lock) if lock else "NONE")
-	if not to and lock and lock.get("pid") and lock.get("pid") == entry["pid"]:	# the poster IS the master: nobody to forward to
-		print(f"posted #{n}; you are the master: the post waits in the inbox for older or other sessions (`master.py inbox`)")
-	else:
-		print(f"posted #{n}" + (f" (to {to})" if to else "") + f"; now message the same text to: {target}")
+	if not quiet:
+		target = to or (lock_label(lock) if lock else "NONE")
+		if not to and lock and lock.get("pid") and lock.get("pid") == entry["pid"]:	# the poster IS the master: nobody to forward to
+			print(f"posted #{n}; you are the master: the post waits in the inbox for older or other sessions (`master.py inbox`)")
+		else:
+			print(f"posted #{n}" + (f" (to {to})" if to else "") + f"; now message the same text to: {target}")
 	plugin_event("inbox_post", n=n, sender=sender, text=text, master=(lock or {}).get("name"), inbox_path=INBOX)	# 10.1.0
 	return n
 

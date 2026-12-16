@@ -13,6 +13,7 @@ atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed r
 KIT = os.path.join(TMP, "kit")
 os.makedirs(KIT)
 shutil.copy(ROOT / "session-master-kit" / "search-mcp.py", KIT)
+shutil.copy(ROOT / "session-master-kit" / "dashboard_index.py", KIT)
 SERVER = os.path.join(KIT, "search-mcp.py")
 STUB = "import sys\nq = sys.argv[-1]\n%s\n"
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_", "SESSION_MASTER", "MASTER_"))}

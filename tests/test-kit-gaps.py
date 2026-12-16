@@ -152,11 +152,13 @@ rc, out, err = run("agent-add", "--from", "me", "lowjob", "x", "--status", "docs
 ok(rc == 0 and "WARNING: 1-minute load" not in err, "no load warning at load 1")
 for j in ("h1", "h2"):
 	run("agent-add", "--from", "me", j, "x", "--status", "docs/agent-status/%s.md" % j)
-n_run = len([e for e in procs() if e.get("kind") == "agent" and not e.get("done")])
 rc, out, err = run("agent-add", "--from", "me", "h5", "x", "--status", "docs/agent-status/h5.md", split=True)
-ok(rc == 0 and ("agents registered RUNNING (limit 4" in err) == (n_run >= 4), "agent-add warns when >= 4 agents are RUNNING (%d)" % n_run)
+ok(rc == 0 and "agents registered RUNNING" not in err, "agent-add has no default count warning")
 if not os.environ.get("KIT_TEST_MASTER"):	# a project copy keeps its config in its own code
 	cfg = os.path.join(P, ".claude", "session-master-config.json")
+	json.dump({"tooling": {"max_heavy_agents": 1}}, open(cfg, "w"))
+	rc, out, err = run("brief", "countjob", split=True)
+	ok(rc == 0 and "agents registered RUNNING (limit 1" in err, "brief warns at an explicitly configured count")
 	json.dump({"tooling": {"max_load": 30, "max_heavy_agents": 99}}, open(cfg, "w"))
 	rc, out, err = run("brief", "cfgjob", env=dict(BASE, MASTER_TEST_LOAD="18"), split=True)
 	ok("WARNING" not in err, "config max_load / max_heavy_agents raise the limits")

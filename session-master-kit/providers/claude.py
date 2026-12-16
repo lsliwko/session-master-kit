@@ -31,6 +31,8 @@ class ClaudeProvider(Provider):
 	MASTER_DIR_ENVS = ("CLAUDE_MASTER_DIR",)
 	RAG_DIR_ENVS = ("CLAUDE_RAG_DIR",)
 	SUBAGENT_CLI = "claude -p"
+	EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+	EFFORT_FLAG = "--effort"
 	PROJECT_DIRS = (".claude",)
 	INSTRUCTION_FILES = ("CLAUDE.md",)
 	TIERS = {"top": "opus", "mid": "sonnet", "light": "haiku", "deep": "fable"}
@@ -82,6 +84,14 @@ class ClaudeProvider(Provider):
 		"`claude-telemetry`), (3) the `/usage` command output, (4) a plan token budget in session-master.json "
 		"(`provider_quotas.budgets.claude.weekly_token_budget`, source `local-budget`)."
 	)
+
+	def model_effort_levels(self):
+		"""Return known exceptions to the effort levels of the current model families."""
+		legacy = ("low", "medium", "high", "max")
+		return {"claude-opus-4-6": legacy, "claude-sonnet-4-6": legacy,
+		        "claude-haiku-4-5": (), "claude-haiku-4-5-20251001": (),
+		        "claude-sonnet-4-5": (), "claude-sonnet-4-5-20250929": (),
+		        "claude-opus-4-5": (), "claude-opus-4-5-20251101": ()}
 
 	def detect_cmd(self, n, tail, stem):
 		"""True when the executable name N (with the script arguments TAIL, script file stem STEM) is Claude Code."""
@@ -680,9 +690,10 @@ class ClaudeProvider(Provider):
 
 	def ctx_from_record(self, fmt, r, main_only):
 		"""Last-request context tokens from the transcript record R: a 1-tuple, or None to look at the previous record."""
-		if r.get("type") == "system" and r.get("subtype") == "compact_boundary":
+		metadata = self._compact_boundary(r)
+		if metadata is not None:
 			# a compaction after the last request: older usage records describe the dropped context
-			post = (r.get("compactMetadata") or {}).get("postTokens")
+			post = metadata.get("postTokens")
 			return (int(post) if isinstance(post, (int, float)) else 0,)
 		if r.get("type") != "assistant":
 			return None
@@ -692,6 +703,38 @@ class ClaudeProvider(Provider):
 		if u and isinstance(u, dict) and self._usage_real(r, u):	# skip <synthetic> / all-zero records
 			return (int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0),)
 		return None
+
+	def _compact_boundary(self, record):
+		"""Read metadata from a Claude compaction boundary, including older boundaries without metadata."""
+		if record.get("type") == "system" and record.get("subtype") == "compact_boundary":
+			metadata = record.get("compactMetadata")
+			return metadata if isinstance(metadata, dict) else {}
+		return None
+
+	def _compaction_boundary_row(self, record):
+		"""Extract compaction details and the sidechain flag, without retaining transcript text."""
+		metadata = self._compact_boundary(record)
+		if metadata is not None:
+			return bool(record.get("isSidechain")), self._compaction_detail(
+				record.get("timestamp"), metadata.get("preTokens"), metadata.get("postTokens"))
+		return None
+
+	def compaction_summary(self, project_dir, session_id, path=None, log_path=None):
+		"""Count Claude boundaries in this session, with completed kit hooks as a fallback."""
+		folder = self.transcript_dir(project_dir)
+		if path:
+			path = os.path.join(folder, path)
+		elif session_id and os.path.basename(session_id) == session_id:
+			candidate = os.path.join(folder, session_id + ".jsonl")
+			if self._own(candidate, project_dir):
+				path = candidate
+		if path:
+			rows = self._compaction_records(path, self._compaction_boundary_row)
+			if rows is not None:
+				is_agent = self.is_agent_transcript(path)
+				events = [detail for sidechain, detail in rows if is_agent or not sidechain]
+				return len(events), dict(events[-1]) if events else None
+		return super().compaction_summary(project_dir, session_id, log_path=log_path)
 
 	def model_from_record(self, fmt, r, main_only):
 		"""Model id of the transcript record R: a 1-tuple, or None to look at the previous record."""

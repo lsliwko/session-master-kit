@@ -4,6 +4,7 @@ by one server, an unchanged kit keeps the same process, a changed module that fa
 answering (and a later fix restarts it), and SESSION_MASTER_DASHBOARD_AUTO_RESTART=0 switches it off. Temporary projects, free ports.
 Usage: python3 test-kit-dashboard-autorestart.py KIT_PROJECT_ROOT"""
 import atexit
+import hashlib
 import http.client
 import json
 import os
@@ -19,10 +20,13 @@ if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md"
 	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kitdashrestart-")
 procs = []
+dashboards = []
 
 
 def cleanup():
 	"""Stop every dashboard this test started and remove the temporary folder."""
+	for dashboard in dashboards:
+		dashboard.shutdown()
 	for p in procs:
 		try:
 			p.kill()
@@ -56,13 +60,13 @@ def free_port():
 class Dash:
 	"""One dashboard on its own copy of the kit, own port and own state."""
 
-	def __init__(self, name, extra_env=None):
+	def __init__(self, name, extra_env=None, config=None):
 		"""Copy the kit and prepare its docs and state folders."""
 		self.root = os.path.join(T, name)
 		shutil.copytree(SRC, self.root, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "tests", "benchmark"))
 		docs = os.path.join(self.root, "docs")
 		os.makedirs(docs, exist_ok=True)
-		state = os.path.join(T, name + "-state")
+		self.state = state = os.path.join(T, name + "-state")
 		self.env = dict(os.environ, CLAUDE_PROJECT_DIR=self.root, SESSION_MASTER_PROJECT_DIR=self.root, CLAUDE_MASTER_DIR=state,
 		                SESSION_MASTER_DIR=state, CLAUDE_SESSION_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1",
 		                MASTER_NO_SELF_TEST="1", MASTER_QUESTIONS_FILE=os.path.join(docs, "q.md"), MASTER_TASKS_FILE=os.path.join(docs, "t.md"),
@@ -70,12 +74,23 @@ class Dash:
 		                SMK_QUOTA_CACHE_ONLY="1", PYTHONIOENCODING="utf-8", **(extra_env or {}))
 		self.env.pop("MASTER_TASK_PROJECT", None)
 		self.kit = os.path.join(self.root, "session-master-kit")
+		if config is not None:
+			with open(os.path.join(self.kit, "session-master-config.json"), "w", encoding="utf-8") as f:
+				json.dump(config, f)
+		path = os.path.join(self.kit, "dashboard.py")
+		with open(path, encoding="utf-8", newline="") as f:
+			code = f.read()
+		with open(path, "w", encoding="utf-8", newline="") as f:
+			f.write(code.replace("_VERSION_CHECK_SECONDS = 30", "_VERSION_CHECK_SECONDS = 1"))
 		self.last = None
 		self.port = free_port()
 		assert self.port != 8765
-		self.proc = subprocess.Popen([sys.executable, "-I", os.path.join(self.kit, "dashboard.py"), "--port", str(self.port)],
-		                             env=self.env, cwd=self.root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+		self.log = os.path.join(T, name + ".log")
+		with open(self.log, "ab") as log:
+			self.proc = subprocess.Popen([sys.executable, "-I", os.path.join(self.kit, "dashboard.py"), "--port", str(self.port)],
+			                             env=self.env, cwd=self.root, stdout=log, stderr=log)
 		procs.append(self.proc)
+		dashboards.append(self)
 
 	def get(self, path):
 		"""GET PATH; return the parsed JSON or None when the server does not answer."""
@@ -127,6 +142,32 @@ class Dash:
 		except (OSError, ValueError):
 			return None
 
+	def version(self, text):
+		"""Write a release number into this fixture's installed VERSION file."""
+		with open(os.path.join(self.kit, "VERSION"), "w", encoding="utf-8") as f:
+			f.write(text + "\n")
+
+	def meta(self):
+		"""Read the current server build and any restart error."""
+		return (self.get("/api/v2/meta") or {}).get("data", {})
+
+	def shutdown(self):
+		"""Stop the answering process only when it identifies the fixture's project."""
+		meta = self.meta()
+		key = hashlib.sha256(os.fsencode(os.path.realpath(self.root))).hexdigest()[:20]
+		if meta.get("project_key") != key:
+			return
+		try:
+			c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+			origin = "http://127.0.0.1:%d" % self.port
+			c.request("POST", "/api/v2/server/shutdown", json.dumps({"server_id": meta["server_id"]}),
+			          {"Origin": origin, "Content-Type": "application/json"})
+			c.getresponse().read()
+			c.close()
+			self.wait(lambda d: d.server_id() is None, 10)
+		except (OSError, http.client.HTTPException):
+			pass
+
 def pid_alive(pid):
 	"""True when a process with PID exists (os.kill(pid, 0) is no check on Windows)."""
 	return subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import platform_compat as p; sys.exit(not p.pid_alive(int(sys.argv[2])))",
@@ -142,6 +183,11 @@ b = Dash("off", {"SESSION_MASTER_DASHBOARD_AUTO_RESTART": "0"})	# its changed-ki
 ok(b.wait(lambda d: d.server_id(), 60), "second dashboard (auto restart off) started")
 sidb = b.server_id()
 b.patch("m1")
+b.version("90.1.0")
+c = Dash("config-off", config={"dashboard_auto_restart": False})
+ok(c.wait(lambda d: d.server_id(), 60), "dashboard with project auto restart disabled started")
+sidc = c.server_id()
+c.version("90.4.0")
 
 time.sleep(14)
 ok(a.server_id() == sid0 and a.pid() == pid0, "no change: same server process after several checks")
@@ -176,6 +222,45 @@ with open(bad, "w", encoding="utf-8", newline="") as f:
 ok(a.wait(lambda d: d.marker() == "m2", 90), "module fixed: the server restarts with the new code")
 
 ok(b.server_id() == sidb and b.marker() is None, "off switch: a changed kit does not restart the server")
+
+sid2 = a.server_id()
+with open(pending, "w") as f:
+	f.write("upgrade")
+a.version("90.2.0")
+time.sleep(3)
+ok(a.server_id() == sid2 and a.meta().get("kit_version") != "90.2.0", "a pending upgrade keeps the old server and running version")
+os.unlink(pending)
+ok(a.wait(lambda d: d.server_id() not in (None, sid2) and d.meta().get("kit_version") == "90.2.0", 24),
+   "new stable kit version answers on the same port")
+
+sid3 = a.server_id()
+with open(bad, "a", encoding="utf-8") as f:
+	f.write("\ndef broken(:\n")
+a.version("90.3.0")
+ok(a.wait(lambda d: "90.3.0" in (d.meta().get("restart_error") or ""), 18) and a.server_id() == sid3,
+   "broken release leaves the old server listening and exposes the reason")
+with open(bad, "w", encoding="utf-8", newline="") as f:
+	f.write(good)
+time.sleep(4)
+ok(a.server_id() == sid3 and bool(a.meta().get("restart_error")), "fixing files in the failed version does not retry it")
+ok(b.server_id() == sidb and b.meta().get("kit_version") != "90.1.0", "off switch ignores a new version on disk")
+ok(c.server_id() == sidc and c.meta().get("kit_version") != "90.4.0", "project configuration disables automatic restarts")
+
+# This release compiles and passes --json, but exits before it starts the HTTP server.
+path = os.path.join(a.kit, "dashboard.py")
+with open(path, encoding="utf-8", newline="") as f:
+	code = f.read()
+with open(path, "w", encoding="utf-8", newline="") as f:
+	f.write(code.replace('if __name__ == "__main__":', 'if __name__ == "__main__":\n\tif "--json" not in sys.argv:\n\t\tsys.exit(41)', 1))
+a.version("90.5.0")
+ok(a.wait(lambda d: "status 41" in (d.meta().get("restart_error") or ""), 22) and a.server_id() == sid3,
+   "failed replacement bind/start restores the original server on the same port")
+with open(a.log, encoding="utf-8") as f:
+	log = f.read()
+ok("restarting on port %d for kit 90.2.0" % a.port in log and "90.5.0 failed" in log,
+   "successful and failed handoffs are logged to the original file")
+with open(os.path.join(a.state, "dashboard-port"), encoding="utf-8") as f:
+	ok(int(f.read()) == a.port, "restart and failed handoff preserve the remembered port")
 
 print("FAILS: %d" % fails)
 sys.exit(1 if fails else 0)

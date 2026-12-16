@@ -3,11 +3,25 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="smk-page-version" content="">
 <title>Session Master Kit dashboard</title>
+<script type="application/json" id="view-settings">{}</script>
+<script>
+const viewSettings = JSON.parse(document.getElementById('view-settings').textContent);
+{
+  const key = 'smk-v2-theme';
+  let theme = viewSettings.theme;
+  try {
+    const local = localStorage.getItem(key);
+    if (local === 'dark' || local === 'light') theme = local;
+    else if (theme) localStorage.setItem(key, theme);
+  } catch (e) { /* storage unavailable */ }
+  document.documentElement.dataset.bsTheme = theme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+}
+</script>
 <link rel="icon" href="/favicon.png">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/core@1.8.3/dist/css/tabler.min.css" integrity="sha384-SJ/B8zhuPJlnusQibN0MgL+TjX3aAjoavsMpJ9E0fVuhL5I40klFEItO3S+qUHU3" crossorigin="anonymous">
 <link rel="stylesheet" href="/v2/assets/app.css">
-<script>document.documentElement.dataset.bsTheme = localStorage.getItem('smk-v2-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');</script>
 </head>
 <body x-data="dash">
 <div id="cdn-notice" class="alert alert-danger m-3" role="alert" hidden></div>
@@ -15,8 +29,13 @@
 <header class="navbar navbar-expand-md d-print-none" id="top" :class="menuOpen && 'menu-open'">
   <div class="container-fluid gap-2 flex-wrap">
     <span class="navbar-brand" x-text="'Session Master Kit — ' + meta.project"></span>
-    <span class="badge bg-secondary-lt text-wrap text-start" id="kit-badge" title="Installed kit version, its repository and the time of the shown data"><span x-text="'kit ' + meta.kit_version"></span> · <a :href="meta.repository_url" target="_blank" rel="noopener" class="text-break" x-text="meta.repository_url"></a><span x-show="generatedAt" x-text="' · ' + generatedAt"></span></span>
+    <span class="badge bg-secondary-lt text-wrap text-start" id="kit-badge" title="Kit version loaded by the server, its repository and the time of the shown data"><span x-text="'kit ' + meta.kit_version"></span> · <a :href="meta.repository_url" target="_blank" rel="noopener" class="text-break" x-text="meta.repository_url"></a><span x-show="generatedAt" x-text="' · ' + generatedAt"></span></span>
     <span class="badge bg-danger-lt" x-show="error || !online" title="The last request failed; the page shows the last data it received" x-text="error || 'server not reachable'">server not reachable</span>
+    <span class="badge bg-warning-lt" role="status" x-show="restartError" x-text="restartError" title="The dashboard kept its previous server after a restart failed"></span>
+    <span class="d-inline-flex gap-1 align-items-center" x-show.important="newVersion">
+      <span class="badge bg-warning-lt" role="status" title="The dashboard page or server has changed">New version available</span>
+      <button type="button" class="btn btn-sm" :disabled="reloadBlocked()" @click="reloadVersion(true)">Reload</button>
+    </span>
     <button type="button" class="btn btn-sm menu-toggle" @click="menuOpen = !menuOpen" :aria-expanded="menuOpen" aria-controls="top" aria-label="Header controls" title="Header controls">☰</button>
     <div class="ms-auto d-flex gap-2 align-items-center flex-wrap">
       <button class="btn btn-sm btn-success" x-show="kitUpdate && kitUpdate.available" @click="upgrade()" :disabled="busy || (kitUpdate && kitUpdate.task_id)"
@@ -53,7 +72,7 @@
 <nav class="needs-strip container-fluid" aria-label="Overview" x-data="{ o: () => overview() }" x-show="generatedAt" x-effect="document.title = tabTitle()">
   <strong x-text="o().needs === 0 ? 'Nothing needs you' : 'Needs you'"></strong>
   <button type="button" class="btn btn-sm" @click="goToQuestions()" title="Questions that wait for your answer"><i class="needs-dot" :class="o().questions && 'bg-orange'"></i><span x-text="countText(o().questions, 'open question', 'open questions')"></span></button>
-  <button type="button" class="btn btn-sm" @click="goToTasks('waiting')" title="Blocked tasks that wait for you. A task that waits only for its provider is not counted"><i class="needs-dot" :class="o().blocked && 'bg-red'"></i><span x-text="countText(o().blocked, 'blocked task', 'blocked tasks')"></span></button>
+  <button type="button" class="btn btn-sm" @click="goToTasks('question')" title="Tasks blocked on open questions"><i class="needs-dot" :class="o().blocked && 'bg-purple'"></i><span x-text="countText(o().blocked, 'task blocked on a question', 'tasks blocked on questions')"></span></button>
   <button type="button" class="btn btn-sm" @click="goToTasks('active')" title="Tasks in progress"><i class="needs-dot" :class="o().running && 'bg-blue'"></i><span x-text="countText(o().running, 'task running', 'tasks running')"></span></button>
   <button type="button" class="btn btn-sm" @click="goTo('context')" title="Running sub-agents of the master session"><i class="needs-dot" :class="o().agents && 'bg-blue'"></i><span x-text="countText(o().agents, 'agent running', 'agents running')"></span></button>
   <button type="button" class="btn btn-sm" @click="goTo('providers')" title="Lowest remaining quota of the enabled providers"><i class="needs-dot" :class="o().quota && 'bg-' + o().quota.quota_view.color"></i><span x-text="o().quota ? o().quota.label + ' ' + Math.round(o().quota.quota_view.left_pct) + '% left' : 'No quota data'"></span></button>
@@ -72,8 +91,9 @@
     <div class="card-actions"><button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'context' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body">
     <template x-if="d('context')"><div x-data="{ c: () => d('context').context, m: () => d('context').master }">
-      <div class="d-flex align-items-baseline gap-2"><div class="h1 m-0" x-text="fmtK(c().last_tokens)"></div>
-        <div class="text-secondary" x-text="'of ' + fmtK(c().hard) + ' (soft ' + fmtK(c().soft) + ') · ' + (c().model || '')"></div></div>
+      <div class="d-flex flex-wrap align-items-baseline column-gap-2 row-gap-1"><div class="h1 m-0" x-text="fmtK(c().last_tokens)"></div>
+        <div class="text-secondary text-break" x-text="'of ' + fmtK(c().hard) + ' (soft ' + fmtK(c().soft) + ') · ' + (c().model || '')"></div>
+        <span class="badge bg-secondary-lt text-nowrap" x-show="c().compaction_count != null" :title="compactionTitle(c().last_compaction)" x-text="compactionText(c().compaction_count)"></span></div>
       <div role="progressbar" aria-label="Context used" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="Math.min(100, Math.round(100 * (c().last_tokens || 0) / (c().hard || 1)))" class="progress progress-sm my-2"><div class="progress-bar" :style="'width:' + Math.min(100, 100 * (c().last_tokens || 0) / (c().hard || 1)) + '%'"
         :class="c().last_tokens >= c().hard ? 'bg-danger' : c().last_tokens >= c().soft ? 'bg-warning' : 'bg-success'"></div></div>
       <div class="small text-secondary" x-text="'Started ' + (fmtStart(c().start) || '—') + ' · span ' + fmtDur(c().duration_s) + ' · active ' + fmtDur(c().active_s) + (c().tuned ? ' · tuned limits' : '')"></div>
@@ -86,7 +106,8 @@
             <span class="badge ms-auto" :class="'bg-' + (a.state === 'RUNNING' ? 'blue' : 'secondary') + '-lt'" :title="hint('process', a.state)" x-text="cap(a.state)"></span></div>
           <div role="progressbar" :aria-label="'Context used by ' + a.name" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="Math.round(a.pct || 0)" class="progress progress-sm my-1" :title="fmtK(a.last_tokens) + ' / ' + fmtK(a.cap)"><div class="progress-bar" :class="a.last_tokens >= a.cap ? 'bg-danger' : a.last_tokens >= a.soft ? 'bg-warning' : 'bg-success'" :style="'width:' + (a.pct || 0) + '%'"></div></div>
           <div class="small text-secondary" x-text="'Started ' + (fmtStart(a.start) || '—') + ' · span ' + fmtDur(a.duration_s) + ' · active ' + activeText(a)"></div>
-          <div class="small text-secondary" x-text="contextText(a) + (a.tokens_total ? ' · ' + tokensText(a) : '')"></div>
+          <div class="small text-secondary"><span x-text="contextText(a) + (a.tokens_total ? ' · ' + tokensText(a) : '')"></span>
+            <span class="badge bg-secondary-lt text-nowrap" x-show="a.compaction_count != null" :title="compactionTitle(a.last_compaction)" x-text="compactionText(a.compaction_count)"></span></div>
           <div class="small text-secondary" x-show="(a.tasks || []).length">Tasks: <template x-for="(t, i) in (a.tasks || [])" :key="t.id"><span><span x-show="i">, </span><a href="#" @click.prevent.stop="openTask(t.id)" x-text="'T' + t.id + (t.title ? ' ' + t.title : '')"></a></span></template></div>
           <div class="small text-secondary text-break" :title="a.work_dir" x-text="'Work folder: ' + (a.work_dir ? a.work_dir + (a.work_dir_size ? ' (' + a.work_dir_size + ')' : '') : '—')"></div>
         </div></template></div></div>
@@ -152,7 +173,7 @@
             <div role="progressbar" :aria-label="'Quota used of ' + pc.label" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="pc.quota_view.used_pct" class="progress progress-sm flex-fill" :title="'Quota used: ' + pc.quota_view.used_pct + '%'"><div class="progress-bar" :class="'bg-' + pc.quota_view.color" :style="'width:' + pc.quota_view.used_pct + '%'"></div></div>
             <span class="badge flex-shrink-0" :class="'bg-' + pc.quota_view.color + '-lt'" :title="quotaTitle(pc)" x-text="pc.quota_view.label"></span>
           </div></template>
-          <div class="small text-secondary" x-show="inUse(pc)" :title="resetTitle(pc)" x-text="quotaDetails(pc).join(' · ')"></div>
+          <div class="small text-secondary" x-show="inUse(pc) || pc.quota_view.show_details" :title="resetTitle(pc)" x-text="quotaDetails(pc).join(' · ')"></div>
           <div class="small" x-show="inUse(pc)"><span class="text-secondary">Models: </span><template x-for="m in pc.models" :key="m"><span class="badge bg-secondary-lt me-1" title="Model of this provider" x-text="m"></span></template><span class="text-secondary" x-text="pc.models_note"></span></div>
           <div class="small text-secondary" x-show="inUse(pc) && (pc.quality_summary||{}).count" x-text="'Quality: avg ' + (pc.quality_summary||{}).avg_quality + ' over ' + (pc.quality_summary||{}).count + ' tasks'"></div>
         </div></template>
@@ -223,7 +244,7 @@
   <div class="card-body panel-body p-0">
     <table class="table table-sm table-striped card-table mb-0"><thead class="sticky-top"><tr><th>Agent</th><th>Model</th><th title="Tokens of runs that overlap the last 24 h; a run counts with all its tokens">24 h</th><th title="Tokens of runs that overlap the last 7 d; a run counts with all its tokens">7 d</th><th>Runs 24 h / 7 d</th></tr></thead>
       <tbody><template x-for="(r, i) in limited(sorted(d('agents') ? d('agents').rows : [], 'agents'), 'agents')" :key="i"><tr>
-        <td x-text="r.agent"></td><td x-text="r.model"></td><td x-text="fmtK(r.daily_tokens)"></td><td x-text="fmtK(r.weekly_tokens)"></td><td x-text="r.daily_runs + ' / ' + r.weekly_runs"></td></tr></template></tbody></table>
+        <td x-text="r.agent"></td><td><span x-text="r.model"></span><small class="d-block text-secondary" x-show.important="r.efforts" x-text="r.efforts && ('Effort ' + r.efforts.join(', '))"></small></td><td x-text="fmtK(r.daily_tokens)"></td><td x-text="fmtK(r.weekly_tokens)"></td><td x-text="r.daily_runs + ' / ' + r.weekly_runs"></td></tr></template></tbody></table>
     <div class="small text-secondary px-3 py-2" x-show="limitText((d('agents') ? d('agents').rows : []), 'agents', 'agents')"><span x-text="limitText((d('agents') ? d('agents').rows : []), 'agents', 'agents')"></span> · <a href="#" @click.prevent="openModal('panel', { pid: 'agents' })">⚙ settings</a></div>
     <div class="small text-secondary px-3 py-2" x-show="d('agents')" x-text="d('agents') && ('All agents: ' + fmtK(total(d('agents').rows, 'daily_tokens')) + ' in 24 h, ' + fmtK(total(d('agents').rows, 'weekly_tokens')) + ' in 7 d')"></div>
   </div></div>
@@ -250,7 +271,10 @@
 </div>
 
 <div data-panel="tasks" :class="panelClass(PANELS[8])" x-show="!isHidden('tasks')">
-  <div class="card"><div class="card-header"><h3 class="card-title" x-text="countTitle('Open tasks', tasksShown().length, d('tasks') ? d('tasks').open.length : 0)"></h3>
+  <div class="card"><div class="card-header"><h3 class="card-title">
+    <span x-text="countTitle('Open tasks', tasksShown().length, d('tasks') ? d('tasks').open.length : 0)"></span>
+    <span class="badge bg-purple-lt" title="Open tasks waiting for an answer" x-show="d('tasks')" x-text="'Blocked (question) ' + overview().blocked"></span>
+  </h3>
     <div class="card-actions d-flex gap-2 align-items-center">
       <select class="form-select form-select-sm w-auto" aria-label="Project" @change="setOpt('tasks','project',$event.target.value)">
         <option value="">All projects</option>
@@ -260,6 +284,10 @@
         <template x-for="p in meta.providers" :key="p.id"><option :value="p.id" :selected="p.id === opt('tasks','onlyProvider','')" x-text="'Only ' + p.label"></option></template></select>
       <button class="btn btn-sm btn-primary" @click="openTaskForm(null)">+ Add task</button>
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'tasks' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+  <template x-if="d('tasks')?.task_loop"><div class="px-3 pt-2 small text-secondary" x-data="{ loop: () => d('tasks').task_loop }">
+    <div x-text="'Project agent limit: ' + loop().label + (loop().reason ? ' · ' + loop().reason : '')"></div>
+    <template x-for="line in loop().hints" :key="line"><div x-text="line"></div></template>
+  </div></template>
   <div class="task-filter" x-show="d('tasks')">
     <div class="btn-list" role="group" aria-label="Task state" x-data="{ n: () => taskCounts() }">
       <template x-for="g in TASK_GROUPS" :key="g.id"><button type="button" class="btn btn-sm" :class="taskFilter() === g.id && 'active'" :aria-pressed="taskFilter() === g.id" :title="g.hint" @click="setOpt('tasks','group',g.id)" x-text="g.label + ' (' + n()[g.id] + ')'"></button></template></div>
@@ -271,7 +299,8 @@
       <template x-for="t in limited(tasksShown(), 'tasks')" :key="t.id"><div class="list-group-item px-0 py-2">
         <div class="d-flex gap-2 align-items-start flex-wrap">
           <a href="#" class="fw-bold" @click.prevent="openTask(t.id)" x-text="'T' + t.id + ' ' + t.title"></a>
-          <span class="badge" :class="'bg-' + stateColor(t.state) + '-lt'" :title="t.waits_for ? 'Blocked: ' + t.waits_for : hint('state', t.state)" x-text="cap(t.state)"></span>
+          <span class="badge" :class="'bg-' + taskStateColor(t) + '-lt'" :title="t.waits_for ? 'Blocked: ' + t.waits_for : hint('state', t.state)" x-text="taskStateLabel(t)"></span>
+          <template x-for="n in (t.blocking_questions || [])" :key="n"><a href="#" class="small" @click.prevent="openQuestion(n)" x-text="'Q' + n"></a></template>
           <span class="badge" :class="'bg-' + prioColor(t.importance) + '-lt'" :title="hint('priority', t.importance)" x-text="cap(t.importance)"></span>
           <span class="badge bg-azure-lt" x-show="t.override_provider || t.override_model" title="Preferred provider and model" x-text="[t.override_provider, t.override_model].filter(Boolean).join(' · ')"></span>
           <span class="badge" :class="t.only_provider_blocked ? 'bg-red-lt' : 'bg-purple-lt'" x-show="t.only_provider" :title="t.only_provider_blocked ? 'Blocked: ' + t.only_provider_blocked : 'Only this provider may run the task'" x-text="'Only ' + providerLabel(t.only_provider)"></span>
@@ -284,6 +313,7 @@
             <div class="dropdown"><button type="button" class="btn btn-sm" data-bs-toggle="dropdown" data-bs-popper-config='{"strategy":"fixed"}' aria-haspopup="true" :aria-label="'More actions for T' + t.id" title="More actions">⋯</button>
               <div class="dropdown-menu dropdown-menu-end">
                 <button type="button" class="dropdown-item" x-show="can(t,'prioritize')" @click="taskAction(t.id,'prioritize')" :disabled="busy">Prioritize</button>
+                <button type="button" class="dropdown-item" x-show="can(t,'block-on-question')" @click="openTaskBlock(t)" :disabled="busy">Block on question</button>
                 <button type="button" class="dropdown-item" x-show="t.editable" @click="editTask(t.id)">Edit</button>
                 <button type="button" class="dropdown-item text-danger" @click="openClose('task', t.id, t.title)">Close</button>
               </div></div>
@@ -323,7 +353,11 @@
     <div class="list-group list-group-flush">
       <template x-for="q in limited(questionsShown(), 'questions')" :key="q.id"><div class="list-group-item px-0 d-flex gap-2 align-items-start">
         <div class="flex-fill"><a href="#" class="fw-bold" @click.prevent="openQuestion(q.id)" x-text="'Q' + q.id + ' ' + q.title"></a>
-          <div class="small text-secondary" x-text="[q.project, q.asked, q.default ? 'default: ' + q.default : '', (q.tasks||[]).map(t => 'T' + t).join(' ')].filter(Boolean).join(' · ')"></div></div>
+          <span x-show="q.has_pictures" role="img" aria-label="Has pictures" title="Has pictures">🖼</span>
+          <div class="small text-secondary" x-text="[q.project, q.asked, q.default ? 'default: ' + q.default : '', (q.tasks||[]).map(t => 'T' + t).join(' ')].filter(Boolean).join(' · ')"></div>
+          <div class="small" x-show="(q.blocking_tasks || []).length">Blocks
+            <template x-for="(n, i) in (q.blocking_tasks || [])" :key="n"><span><span x-text="i ? ', ' : ''"></span><a href="#" @click.prevent="openTask(n)" x-text="'T' + n"></a></span></template>
+          </div></div>
         <button class="btn btn-sm btn-primary" @click="openQuestion(q.id)">Answer</button>
         <button class="btn btn-sm btn-outline-secondary" @click="openClose('question', q.id, q.title)">Close</button></div></template>
     </div>
@@ -349,6 +383,18 @@
   </div></div>
 </div>
 
+<div data-panel="models" :class="panelClass(PANELS[14])" x-show="!isHidden('models')">
+  <div class="card"><div class="card-header"><h3 class="card-title">Agent results by model</h3>
+    <div class="card-actions"><button class="btn btn-sm btn-ghost-secondary gear" @click.prevent="openModal('panel', { pid: 'models' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+  <div class="card-body panel-body p-0"><table class="table table-sm table-striped card-table mb-0">
+    <thead class="sticky-top"><tr><th>Provider / model</th><th>Kind</th><th>Runs</th><th>Judged</th><th>Good</th><th>Fixed</th><th>Partial</th><th>Bad</th><th>Median tokens</th><th>Median s</th><th>Recent notes</th></tr></thead>
+    <tbody><template x-for="(r, i) in (d('models') ? d('models').rows : [])" :key="i"><tr>
+      <td x-text="r.provider + ' / ' + r.model"></td><td x-text="r.kind"></td><td x-text="r.runs"></td><td x-text="r.judged"></td>
+      <template x-for="k in ['good','fixed','partial','bad']" :key="k"><td x-text="r.judged ? Math.round(100 * r.shares[k]) + '%' : '–'"></td></template>
+      <td x-text="r.median_tokens ?? '–'"></td><td x-text="r.median_seconds ?? '–'"></td><td x-text="r.notes.join(' · ')"></td>
+    </tr></template></tbody></table></div></div>
+</div>
+
 <div data-panel="processes" :class="panelClass(PANELS[11])" x-show="!isHidden('processes')">
   <div class="card"><div class="card-header"><h3 class="card-title">Processes</h3>
     <div class="card-actions d-flex gap-2 align-items-center">
@@ -357,14 +403,14 @@
   <div class="card-body panel-body p-0">
     <table class="table table-sm table-striped card-table mb-0"><thead class="sticky-top"><tr><th>Kind</th><th>Name</th><th>State</th><th>What</th></tr></thead>
       <tbody><template x-for="(r, i) in limited(processesShown(), 'processes')" :key="i"><tr>
-        <td x-text="r.kind"></td><td x-text="r.name"></td><td><span class="badge" :class="r.state === 'RUNNING' ? 'bg-blue-lt' : 'bg-secondary-lt'" :title="hint('process', r.state)" x-text="cap(r.state)"></span></td><td x-text="r.what"></td></tr></template></tbody></table>
+        <td x-text="r.kind"></td><td x-text="r.name"></td><td><span class="badge" :class="r.state === 'RUNNING' ? 'bg-blue-lt' : 'bg-secondary-lt'" :title="hint('process', r.state)" x-text="cap(r.state)"></span></td><td><span x-text="r.what"></span><span class="small text-secondary" x-show="r.effort" x-text="' · effort ' + r.effort"></span></td></tr></template></tbody></table>
     <div class="small text-secondary px-3 py-2" x-show="d('processes') && !processesShown().length" x-text="processesDone().length ? 'No running processes.' : 'No processes.'"></div>
     <div class="small text-secondary px-3 py-2" x-show="limitText(processesShown(), 'processes', 'processes')"><span x-text="limitText(processesShown(), 'processes', 'processes')"></span> · <a href="#" @click.prevent="openModal('panel', { pid: 'processes' })">⚙ settings</a></div>
     <details x-show="processesDone().length" :open="opt('processes','doneOpen',false)" @toggle="setOpt('processes','doneOpen',$event.target.open)">
       <summary class="text-secondary px-3 py-2" x-text="'Finished (' + processesDone().length + ')'"></summary>
       <table class="table table-sm table-striped card-table mb-0"><thead class="sticky-top"><tr><th>Kind</th><th>Name</th><th>State</th><th>What</th></tr></thead>
         <tbody><template x-for="(r, i) in limited(processesDone(), 'processes')" :key="i"><tr>
-          <td x-text="r.kind"></td><td x-text="r.name"></td><td><span class="badge bg-secondary-lt" :title="hint('process', r.state)" x-text="cap(r.state)"></span></td><td x-text="r.what"></td></tr></template></tbody></table>
+          <td x-text="r.kind"></td><td x-text="r.name"></td><td><span class="badge bg-secondary-lt" :title="hint('process', r.state)" x-text="cap(r.state)"></span></td><td><span x-text="r.what"></span><span class="small text-secondary" x-show="r.effort" x-text="' · effort ' + r.effort"></span></td></tr></template></tbody></table>
       <div class="small text-secondary px-3 py-2" x-show="limitText(processesDone(), 'processes', 'finished processes')"><span x-text="limitText(processesDone(), 'processes', 'finished processes')"></span> · <a href="#" @click.prevent="openModal('panel', { pid: 'processes' })">⚙ settings</a></div>
     </details>
   </div></div>
@@ -422,6 +468,10 @@
         <template x-for="n in [10, 25, 50, 100, 500]" :key="n"><option :value="n" :selected="inboxLimit() === n" x-text="n"></option></template></select></div>
       <div class="col-md-6" x-show="modal.pid === 'tasks'"><label class="form-label">Completed tasks shown</label><select class="form-select" @change="setOpt('tasks','recentLimit',Number($event.target.value))">
         <template x-for="n in [3, 5, 10, 25, 0]" :key="n"><option :value="n" :selected="opt('tasks','recentLimit',5) === n" x-text="n || 'All'"></option></template></select></div>
+      <template x-if="modal.pid === 'tasks' && d('tasks')?.task_loop"><div class="col-md-6">
+        <div class="form-label">Project agent limit</div><div x-text="d('tasks').task_loop.label"></div>
+        <div class="form-hint">Set task_loop.max_parallel in the kit configuration. Use 0 for no limit.</div>
+      </div></template>
       <div class="col-12" x-show="modal.pid === 'tasks'"><label class="form-check form-switch"><input type="checkbox" class="form-check-input" :checked="opt('tasks','showRecent',true)"
         @change="setOpt('tasks','showRecent',$event.target.checked)"><span class="form-check-label">Show recently completed</span></label></div>
       <div class="col-12" x-show="modal.pid === 'efficiency'"><label class="form-check form-switch"><input type="checkbox" class="form-check-input" :checked="opt('efficiency','showDetails',true)"
@@ -441,9 +491,15 @@
   <template x-if="modal.kind === 'task'"><div class="d-contents">
     <div class="modal-header"><h5 class="modal-title" x-text="'T' + modal.task.id + ' ' + modal.task.title"></h5><button class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
     <div class="modal-body">
-      <div class="d-flex gap-2 mb-2"><span class="badge" :class="'bg-' + stateColor(modal.task.state) + '-lt'" :title="modal.task.waits_for ? 'Blocked: ' + modal.task.waits_for : hint('state', modal.task.state)" x-text="cap(modal.task.state)"></span>
+      <div class="d-flex gap-2 mb-2 flex-wrap"><span class="badge" :class="'bg-' + taskStateColor(modal.task) + '-lt'" :title="modal.task.waits_for ? 'Blocked: ' + modal.task.waits_for : hint('state', modal.task.state)" x-text="taskStateLabel(modal.task)"></span>
         <span class="badge" :class="'bg-' + prioColor(modal.task.importance) + '-lt'" :title="hint('priority', modal.task.importance)" x-text="cap(modal.task.importance)"></span></div>
-      <div class="d-flex align-items-center gap-2 mb-2" x-show="modal.task.progress_source !== 'none'"><div role="progressbar" aria-label="Progress of the task" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="taskPct(modal.task)" class="progress progress-sm flex-fill"><div class="progress-bar" :class="'bg-' + (modal.task.view ? modal.task.view.progress.color : 'blue')" :style="'width:' + taskPct(modal.task) + '%'"></div></div><span class="small text-nowrap" x-text="taskPct(modal.task) + '%'"></span></div>
+      <div class="small mb-2" x-show="(modal.task.waiting_questions || []).length">Waiting for
+        <template x-for="(n, i) in (modal.task.waiting_questions || [])" :key="n"><span><span x-text="i ? ', ' : ''"></span><a href="#" @click.prevent="openQuestion(n)" x-text="'Q' + n"></a></span></template>
+      </div>
+      <div class="small mb-2" x-show="(modal.task.answered_questions || []).length">Answered or closed
+        <template x-for="(n, i) in (modal.task.answered_questions || [])" :key="n"><span><span x-text="i ? ', ' : ''"></span><a href="#" @click.prevent="openQuestion(n)" x-text="'Q' + n"></a></span></template>
+      </div>
+      <div class="d-flex align-items-center gap-2 mb-2" x-show.important="modal.task.progress_source !== 'none'"><div role="progressbar" aria-label="Progress of the task" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="taskPct(modal.task)" class="progress progress-sm flex-fill"><div class="progress-bar" :class="'bg-' + (modal.task.view ? modal.task.view.progress.color : 'blue')" :style="'width:' + taskPct(modal.task) + '%'"></div></div><span class="small text-nowrap" x-text="taskPct(modal.task) + '%'"></span></div>
       <div class="mb-2" x-show="modal.task.task"><div class="kpi-label">Task description</div><pre class="pre-wrap mb-0" x-text="modal.task.task"></pre></div>
       <div class="mb-2" x-show="modal.task.excerpt"><div class="kpi-label" x-text="modal.task.state === 'done' ? 'Completion summary' : 'Recent progress'"></div><pre class="pre-wrap mb-0" x-text="modal.task.excerpt"></pre></div>
       <dl class="row g-0 small"><template x-for="r in taskRows(modal.task)" :key="r[0]"><div class="d-contents"><dt class="col-3" x-text="r[0]"></dt><dd class="col-9" x-text="r[1]"></dd></div></template></dl>
@@ -464,10 +520,29 @@
         <button class="btn btn-primary" x-show="modal.task.editable" @click="openTaskForm(modal.task)">Edit</button>
         <button class="btn" x-show="can(modal.task,'start')" @click="taskAction(modal.task.id,'start')" :disabled="busy">Start</button>
         <button class="btn" x-show="can(modal.task,'prioritize')" @click="taskAction(modal.task.id,'prioritize')" :disabled="busy">Prioritize</button>
+        <button class="btn" x-show="can(modal.task,'block-on-question')" @click="openTaskBlock(modal.task)" :disabled="busy">Block on question</button>
         <button class="btn" x-show="can(modal.task,'pause') || can(modal.task,'resume')" @click="taskAction(modal.task.id, isResumable(modal.task) ? 'resume' : 'pause')" :disabled="busy" x-text="isResumable(modal.task) ? 'Resume' : 'Pause'"></button>
         <button class="btn btn-outline-danger" @click="openClose('task', modal.task.id, modal.task.title)">Close task</button></div></template>
       <template x-if="!modal.task.open"><button class="btn" @click="reopenTask(modal.task)" :disabled="busy">Reopen</button></template>
     </div></div></template>
+
+  <template x-if="modal.kind === 'taskBlock'"><form class="d-contents" @submit.prevent="submitTaskBlock()">
+    <div class="modal-header"><h5 class="modal-title" x-text="'Block T' + modal.id + ' on question'"></h5><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+    <div class="modal-body">
+      <label for="block-question" class="form-label required">Question</label>
+      <select id="block-question" class="form-select" required x-model="modal.choice">
+        <option value="" disabled>Choose an open question</option>
+        <template x-for="q in modal.questions" :key="q.id"><option :value="q.id" x-text="'Q' + q.id + ' ' + q.title"></option></template>
+        <option value="new">New question…</option>
+      </select>
+      <template x-if="modal.choice === 'new'"><div class="mt-2">
+        <label for="block-question-title" class="form-label required">Title</label><input id="block-question-title" class="form-control mb-2" required maxlength="200" x-model="modal.title">
+        <label for="block-question-text" class="form-label required">Question text</label><textarea id="block-question-text" class="form-control" rows="4" required maxlength="4000" x-model="modal.text"></textarea>
+      </div></template>
+      <div class="alert alert-danger mt-2 mb-0" x-show="modal.error" x-text="modal.error"></div>
+    </div>
+    <div class="modal-footer"><button type="button" class="btn" data-bs-dismiss="modal">Cancel</button><button class="btn btn-primary" :disabled="busy">Block task</button></div>
+  </form></template>
 
   <template x-if="modal.kind === 'taskForm'"><form class="d-contents" @submit.prevent="submitTaskForm()">
     <div class="modal-header"><h5 class="modal-title" x-text="modal.editing ? 'Edit T' + modal.editing : 'Add task'"></h5><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
@@ -507,21 +582,42 @@
     <div class="modal-header"><h5 class="modal-title" x-text="'Q' + modal.question.id + ' ' + modal.question.title"></h5><button class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
     <div class="modal-body">
       <pre class="pre-wrap" x-text="modal.question.question"></pre>
+      <div class="small mb-2" x-show="(modal.question.blocking_tasks || []).length">Blocks
+        <template x-for="(n, i) in (modal.question.blocking_tasks || [])" :key="n"><span><span x-text="i ? ', ' : ''"></span><a href="#" @click.prevent="openTask(n)" x-text="'T' + n"></a></span></template>
+      </div>
+      <div class="question-pictures mb-2" x-show="(modal.question.pictures || []).length">
+        <template x-for="p in (modal.question.pictures || [])" :key="p.index">
+          <div class="question-picture" x-data="{ missing: !p.available }">
+            <template x-if="!missing"><a :href="questionPictureUrl(p)" target="_blank" rel="noopener" :title="'Open full size · ' + p.name">
+              <img :src="questionPictureUrl(p)" :alt="p.name" :width="p.width || null" :height="p.height || null"
+                   loading="lazy" decoding="async" @error="missing = true">
+            </a></template>
+            <div class="small text-secondary text-break" role="status" x-show="missing">
+              <span x-text="p.name"></span> · This picture no longer exists or is unavailable.
+            </div>
+          </div>
+        </template>
+      </div>
+      <div x-show="modal.question.open">
       <div class="mb-2" x-show="modal.question.default"><b>Default (OK):</b> <span x-text="modal.question.default"></span></div>
       <div class="btn-list mb-2"><button class="btn btn-sm" x-show="modal.question.default" @click="modal.answer = 'OK'">Accept default (OK)</button>
         <template x-for="o in modal.question.options" :key="o"><button class="btn btn-sm" @click="modal.answer = o" x-text="o.length > 42 ? o.slice(0, 40) + '…' : o"></button></template></div>
       <textarea class="form-control" rows="3" maxlength="4000" :placeholder="(modal.question.options || []).length ? 'Answer, or pick an option above' : 'Answer'" x-model="modal.answer"></textarea>
+      <template x-for="item in (modal.question.answer_impact || [])" :key="item.task_id">
+        <div class="small text-secondary mt-1" x-text="item.remaining.length ? 'T' + item.task_id + ' still waits for ' + item.remaining.join(', ') : 'Frees T' + item.task_id + (item.paused ? ' · stays paused' : '')"></div>
+      </template>
+      </div>
       <details class="mt-2"><summary class="small text-secondary">Details and command line</summary>
       <div class="small text-secondary mb-2" x-text="[modal.question.asked, modal.question.board && modal.question.board !== '-' ? 'board ' + modal.question.board : ''].filter(Boolean).join(' · ')"></div>
       <div class="mb-2" x-show="(modal.question.tasks || []).length"><b>Tasks:</b>
         <template x-for="n in (modal.question.tasks || [])" :key="n"><a href="#" class="badge bg-blue-lt ms-1" :title="'Open task T' + n" @click.prevent="openTask(n)" x-text="'T' + n"></a></template></div>
       <dl class="row g-0 small"><template x-for="f in (modal.question.fields || []).filter(f => ['Question','Default (OK =)','Tasks'].indexOf(f.key) < 0)" :key="f.key"><div class="d-contents"><dt class="col-3" x-text="f.key"></dt><dd class="col-9" x-text="f.value"></dd></div></template></dl>
-      <div class="small text-secondary mt-2">Answer from the command line:</div><pre class="pre-wrap" x-text="modal.question.cli"></pre>
+      <div x-show="modal.question.cli"><div class="small text-secondary mt-2">Answer from the command line:</div><pre class="pre-wrap" x-text="modal.question.cli"></pre></div>
 
       </details>
       <div class="alert alert-danger mb-0" x-show="modal.error" x-text="modal.error"></div>
     </div>
-    <div class="modal-footer"><button class="btn btn-outline-danger" @click="openClose('question', modal.question.id, modal.question.title)">Close question</button>
+    <div class="modal-footer" x-show="modal.question.open"><button class="btn btn-outline-danger" @click="openClose('question', modal.question.id, modal.question.title)">Close question</button>
       <button class="btn btn-primary" :disabled="busy || !modal.answer.trim()" @click="submitModal('POST', '/questions/' + modal.question.id + '/answer', { answer: modal.answer })">Submit answer</button></div>
   </div></template>
 
@@ -531,12 +627,28 @@
     <div class="modal-footer"><button class="btn" data-bs-dismiss="modal">Cancel</button><button class="btn btn-primary" x-text="modal.okLabel" @click="confirmGo()"></button></div>
   </div></template>
 
-  <template x-if="modal.kind === 'tiers'"><form class="d-contents" @submit.prevent="submitModal('PATCH', '/settings', { model_tiers: { [modal.pc.id]: modal.tiers } })">
+  <template x-if="modal.kind === 'tiers'"><form class="d-contents" @submit.prevent="submitTiers()">
     <div class="modal-header"><h5 class="modal-title" x-text="'Model tiers · ' + modal.pc.label"></h5><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
-    <div class="modal-body"><p class="text-secondary">Top and deep require a linked task and a justification for registered briefs.</p>
-      <div class="row g-2"><template x-for="[tier, use] in [['light','Scans, mechanical work'],['mid','Default coding'],['top','Master, complex coding'],['deep','Architecture, design']]" :key="tier"><div class="col-md-6"><label class="form-label" :for="'tier-' + tier"><span x-text="tier"></span> <span class="text-secondary fw-normal" x-text="'· ' + use"></span></label><input class="form-control" :id="'tier-' + tier" required maxlength="120" x-model="modal.tiers[tier]"></div></template></div>
+    <div class="modal-body"><p class="small text-secondary mb-2" x-text="['Allowance', modal.pc.quota_view.label].concat(modal.pc.quota_view.details).join(' · ')"></p>
+      <p class="text-secondary">Top and deep require a linked task and a justification for registered briefs.</p>
+      <div class="row g-3"><template x-for="[tier, use] in [['light','Scans, mechanical work'],['mid','Default coding'],['top','Master, complex coding'],['deep','Architecture, design']]" :key="tier">
+        <div class="col-md-6"><div class="row g-2">
+          <div class="col-7"><label class="form-label" :for="'tier-' + tier" x-text="tier + ' model'"></label>
+            <input class="form-control" :id="'tier-' + tier" :aria-describedby="'tier-use-' + tier + ' tier-warning-' + tier" required maxlength="120" :value="modal.tiers[tier]" @input="changeTierModel(tier, $event.target.value)">
+          </div>
+          <div class="col-5"><label class="form-label" :for="'tier-effort-' + tier">Effort</label>
+            <select class="form-select" :id="'tier-effort-' + tier" :aria-describedby="'tier-effort-help-' + tier" :disabled="!tierEffortLevels(tier).length" x-model="modal.efforts[tier]">
+              <option value="" :selected="!modal.efforts[tier]">Auto</option>
+              <template x-for="level in tierEffortLevels(tier)" :key="level"><option :value="level" :selected="level === modal.efforts[tier]" x-text="level"></option></template>
+            </select>
+          </div>
+        </div>
+        <div class="small text-secondary mt-1" :id="'tier-use-' + tier" x-text="use"></div>
+        <div class="small text-secondary" :id="'tier-effort-help-' + tier" :hidden="!!tierEffortLevels(tier).length" x-text="modal.pc.effort_levels.length ? 'This model has no effort setting' : 'This CLI has no effort setting'"></div>
+        <div class="small fw-medium" :id="'tier-warning-' + tier" :hidden="!tierModelMissing(tier)">Model absent from the local model list</div></div>
+      </template></div>
       <div class="alert alert-danger mt-2 mb-0" x-show="modal.error" x-text="modal.error"></div></div>
-    <div class="modal-footer"><button type="button" class="btn" @click="modal.tiers = Object.assign({}, modal.defaults)">Use project defaults</button><button class="btn btn-primary" :disabled="busy">Save tiers</button></div>
+    <div class="modal-footer"><button type="button" class="btn" @click="resetTiers()">Use project defaults</button><button class="btn btn-primary" :disabled="busy">Save tiers</button></div>
   </form></template>
 
   <template x-if="modal.kind === 'rules'"><form class="d-contents" @submit.prevent="submitRules(false)">
@@ -601,7 +713,7 @@
           <div class="pre-wrap" x-text="p.text"></div>
         </div></template>
       </div>
-      <div class="d-flex gap-2 align-items-center mt-2" x-show="modal.data && modal.data.total > modal.data.items.length">
+      <div class="d-flex gap-2 align-items-center mt-2" x-show.important="modal.data && modal.data.total > modal.data.items.length">
         <span class="small text-secondary" x-text="'Showing ' + (modal.data ? modal.data.items.length : 0) + ' of ' + (modal.data ? modal.data.total : 0)"></span>
         <button type="button" class="btn btn-sm" x-show="modal.limit < 500" @click="inboxMore()">Show more</button></div>
       <div class="alert alert-danger mt-2 mb-0" x-show="modal.error" x-text="modal.error"></div></div>

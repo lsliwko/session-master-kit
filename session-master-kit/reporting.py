@@ -96,7 +96,8 @@ def _utc_epoch(s):
 def _jsonl(path):
 	"""Read the JSON objects of a JSONL file (invalid lines are skipped)."""
 	try:
-		return [d for _, d, _ in M._submod("ledger").read_jsonl(path, lambda d: isinstance(d, dict)) if d is not None]
+		rows = [d for _, d, _ in M._submod("ledger").read_jsonl(path, lambda d: isinstance(d, dict)) if d is not None]
+		return M.agent_runs(rows) if path == M.LEDGER else rows
 	except OSError:
 		return []
 
@@ -149,12 +150,13 @@ def normalise_models(by_model):
 	return out
 
 
-def report_data(lo, hi, overlap=False):
+def report_data(lo, hi, overlap=False, events=None, stats_rows=None):
 	"""All report numbers of the window [lo, hi) (epoch seconds) as {section: {metric: {label: value}}} + rates + overview.
 
-	OVERLAP: a transcript row counts (whole) when its run [start, start + duration_s] overlaps the window, not only when it started inside it."""
+	With overlap, count the whole transcript run when it overlaps the window.
+	The dashboard can supply task events with reconciled tokens and its current stats rows."""
 	inw = lambda t: t is not None and lo <= t < hi
-	evs = M.ledger_events(False) if os.path.exists(M.ledger_path()) else []
+	evs = events if events is not None else (M.ledger_events(False) if os.path.exists(M.ledger_path()) else [])
 	titles = {int(e["id"]): e.get("title", "") for e in evs if e.get("kind") == "t" and e.get("event") == "add" and str(e.get("id")).isdigit()}
 	facts = M.task_facts(evs)
 	sec = {s: {"tokens": {}, "time": {}, "usd": {}, "count": {}} for s in REPORT_SECTIONS}
@@ -219,7 +221,9 @@ def report_data(lo, hi, overlap=False):
 	ov = {"transcripts": 0, "sessions": 0, "agents": 0, "reviews": 0, "requests": 0, "fresh": 0, "cache_read": 0, "base": [], "peak": [], "base_x_req": 0, "in": 0, "rereads": 0, "est_usd": 0.0, "cold_spikes": 0, "cold_tokens": 0, "reread_files": {}, "outputs": {}, "long_agents": []}
 	pricing_cfg = M.CONFIG.get("pricing")
 	review_models = M.P.review_models()
-	for r in _jsonl(os.path.join(M.STATE_DIR, "session-stats.jsonl")):	# stats ledger: transcripts
+	if stats_rows is None:
+		stats_rows = _jsonl(os.path.join(M.STATE_DIR, "session-stats.jsonl"))
+	for r in stats_rows:	# stats ledger: transcripts
 		st = _utc_epoch(r.get("start"))
 		if not (inw(st) or (overlap and st is not None and st < hi and st + M._num(r.get("duration_s")) >= lo)):
 			continue

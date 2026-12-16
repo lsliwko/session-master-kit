@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""Provider SQLite usage and quota with synthetic databases and a stubbed quota command."""
+from contextlib import closing
+import datetime
+import importlib
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / "session-master-kit"))
+PQ = importlib.import_module("provider_quota")
+P = PQ.P
+DM = importlib.import_module("dashboard_metrics")
+API = importlib.import_module("dashboard_api_v2")
+API.D = SimpleNamespace(_view=importlib.import_module("dashboard_render"))
+
+
+def seed_copilot(db, stamp, project, copy):
+	"""Make usage calls from the project, its copy, and a sibling project."""
+	with closing(sqlite3.connect(str(db))) as conn, conn:
+		conn.executescript("""
+			CREATE TABLE sessions(id TEXT PRIMARY KEY, cwd TEXT);
+			CREATE TABLE assistant_usage_events(event_id TEXT, session_id TEXT, model TEXT,
+			 input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, created_at TEXT);
+		""")
+		conn.executemany("INSERT INTO sessions VALUES (?, ?)", [
+			("s", str(project / "src")), ("copy", str(copy / "src")), ("other", str(project.with_name(project.name + "-other"))),
+		])
+		conn.executemany("INSERT INTO assistant_usage_events VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [
+			(sid, sid, "fixture-model", 100, 9, 60, 2, stamp) for sid in ("s", "copy", "other")
+		])
+
+
+def seed_opencode(db, stamp, project, modern, cost=0):
+	"""Make one assistant and one user record using the selected schema."""
+	with closing(sqlite3.connect(str(db))) as conn, conn:
+		if modern:
+			conn.executescript("""
+				CREATE TABLE session_v2(id TEXT PRIMARY KEY, directory TEXT);
+				CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, data TEXT);
+			""")
+			conn.execute("INSERT INTO session_v2 VALUES ('s', ?)", (str(project),))
+		else:
+			conn.executescript("""
+				CREATE TABLE session(id TEXT PRIMARY KEY, directory TEXT);
+				CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+			""")
+			conn.execute("INSERT INTO session VALUES ('s', ?)", (str(project),))
+		for role in ("assistant", "user"):
+			payload = {"tokens": {"input": 20, "output": 5, "reasoning": 3, "cache": {"read": 100, "write": 2}},
+			           "cost": cost, "content": ["fixture text"], "role": role}
+			if modern:
+				payload["model"] = {"providerID": "opencode", "id": "fixture-free"}
+				conn.execute("INSERT INTO session_message VALUES (?, 's', ?, ?, ?)", (role, role, stamp, json.dumps(payload)))
+			else:
+				payload.update(modelID="fixture-paid", providerID="remote")
+				conn.execute("INSERT INTO message VALUES (?, 's', ?, ?)", (role, stamp, json.dumps(payload)))
+
+
+class UsageTests(unittest.TestCase):
+	"""Validate project scoping, query failures, and accounting."""
+
+	def setUp(self):
+		"""Point the providers at fixture stores."""
+		tmp = tempfile.TemporaryDirectory()
+		self.addCleanup(tmp.cleanup)
+		self.root = Path(tmp.name)
+		self.project, self.copy = self.root / "project", self.root / "copy"
+		self.cp = self.root / "session-store.db"
+		self.oc = self.root / "opencode.db"
+		self.now = int(time.time())
+		self.stamp = datetime.datetime.fromtimestamp(self.now - 60, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+		self.copilot, self.opencode = P.provider("copilot"), P.provider("opencode")
+		for provider, db in ((self.copilot, self.cp), (self.opencode, self.oc)):
+			mock = patch.object(provider, "_usage_db_path", return_value=db, create=True)
+			mock.start()
+			self.addCleanup(mock.stop)
+
+	def test_copilot_cache_is_part_of_input_and_project_filter(self):
+		"""Cache tokens have their own buckets, and registered copies join the main project."""
+		seed_copilot(self.cp, self.stamp, self.project, self.copy)
+		self.assertEqual(len(list(self.copilot.usage_events(self.now - 120))), 3)
+		master = SimpleNamespace(PROJECT=str(self.project), STATE=str(self.root), P=P)
+		(self.root / "copies.json").write_text(json.dumps({"job": {"path": str(self.copy)}}), encoding="utf-8")
+		with patch.object(DM, "M", master, create=True), patch.object(DM, "P", P), patch.object(P, "known_project_dirs", return_value=[]), \
+		     patch.object(P, "discover_sessions", return_value=[]), patch.object(DM, "_load_usage_rows"), patch.object(DM, "_save_usage_rows"):
+			all_buckets, series = DM._collect_hourly_tokens_24h([], now=self.now)
+		for buckets in (all_buckets, series["copilot"]):
+			self.assertEqual(tuple(sum(b[key] for b in buckets) for key in ("input", "cache_read", "cache_creation", "output", "requests")),
+			                 (76, 120, 4, 18, 2))
+
+	def test_copilot_offset_at_midnight(self):
+		"""A timestamp on the previous local day still belongs to the UTC window."""
+		seed_copilot(self.cp, "2026-12-14T20:00:00-05:00", self.project, self.copy)
+		midnight = datetime.datetime(2026, 12, 15, tzinfo=datetime.timezone.utc).timestamp()
+		self.assertEqual([row[1] for row in self.copilot.usage_events(midnight)], [midnight + 3600] * 3)
+
+	def test_copilot_usage_without_home(self):
+		"""A missing home directory makes the optional usage store unavailable."""
+		with patch.object(Path, "home", side_effect=RuntimeError("home unavailable")):
+			self.assertEqual(list(type(self.copilot)().usage_events(0)), [])
+
+	def test_opencode_both_schemas_and_recorded_cost(self):
+		"""Check both schema layouts, message-only accounting, and the recorded zero cost."""
+		stamp = (self.now - 60) * 1000
+		seed_opencode(self.oc, stamp, self.project, True)
+		seed_opencode(self.oc, stamp, self.project, False, cost=0.125)
+		rows = list(self.opencode.usage_events(0))
+		self.assertEqual(rows, [("assistant", stamp / 1000, "s", str(self.project), "opencode/fixture-free", 20, 2, 8, 100, 0.0)])
+		with closing(sqlite3.connect(str(self.oc))) as conn, conn:
+			conn.execute("DROP TABLE session_message")
+		self.assertEqual(list(self.opencode.usage_events(0)),
+		                 [("assistant", stamp / 1000, "s", str(self.project), "remote/fixture-paid", 20, 2, 5, 100, 0.125)])
+		self.assertEqual(list(self.opencode.usage_events(self.now)), [])
+
+	def test_missing_broken_and_locked_stores(self):
+		"""Unreadable stores yield no usage, then recover after a writer releases its lock."""
+		for db, provider in ((self.cp, self.copilot), (self.oc, self.opencode)):
+			self.assertEqual(list(provider.usage_events(0)), [])
+			db.write_bytes(b"corrupt")
+			self.assertEqual(list(provider.usage_events(0)), [])
+			db.unlink()
+			with closing(sqlite3.connect(str(db))) as conn, conn:
+				conn.execute("CREATE TABLE unrelated(data TEXT)")
+			self.assertEqual(list(provider.usage_events(0)), [])
+			if db == self.cp:
+				seed_copilot(db, self.stamp, self.project, self.copy)
+			else:
+				seed_opencode(db, self.now * 1000, self.project, True)
+			with closing(sqlite3.connect(str(db))) as conn, conn:
+				conn.execute("BEGIN EXCLUSIVE")
+				self.assertEqual(list(provider.usage_events(0)), [])
+			self.assertGreater(len(list(provider.usage_events(0))), 0)
+
+	def test_wal_invalidates_cached_rows(self):
+		"""An append that changes only the write-ahead log refreshes cached usage."""
+		seed_opencode(self.oc, self.now * 1000, self.project, True)
+		with closing(sqlite3.connect(str(self.oc))) as conn, conn:
+			conn.execute("PRAGMA journal_mode=WAL")
+			conn.execute("PRAGMA wal_autocheckpoint=0")
+			conn.execute("UPDATE session_message SET time_created = time_created + 1000")
+			conn.commit()
+			self.assertEqual(len(list(self.opencode.usage_events(0))), 1)
+			before = self.oc.stat().st_mtime_ns
+			conn.execute("INSERT INTO session_message SELECT 'second', session_id, type, time_created, data "
+			             "FROM session_message WHERE id='assistant'")
+			conn.commit()
+			self.assertEqual(self.oc.stat().st_mtime_ns, before)
+			self.assertEqual(len(list(self.opencode.usage_events(0))), 2)
+
+	def test_idle_wal_does_not_create_sidecars(self):
+		"""The reader leaves a closed, checkpointed store as it found it."""
+		seed_opencode(self.oc, self.now * 1000, self.project, True)
+		with closing(sqlite3.connect(str(self.oc))) as conn:
+			conn.execute("PRAGMA journal_mode=WAL")
+		before = sorted(self.root.iterdir())
+		self.assertEqual(len(list(self.opencode.usage_events(0))), 1)
+		self.assertEqual(sorted(self.root.iterdir()), before)
+
+	def test_old_sqlite_projects_only_usage(self):
+		"""Builds without native JSON functions use the Python projection for the older schema."""
+		seed_opencode(self.oc, self.now * 1000, self.project, False, cost=0.125)
+
+		class NoJson(sqlite3.Connection):
+			"""Simulate an SQLite build without the JSON extension."""
+
+			def execute(self, sql, parameters=()):
+				"""Reject the feature probe and let SQL use the registered fallback."""
+				if sql.startswith("SELECT json_extract('{}'"):
+					raise sqlite3.OperationalError("no such function: json_extract")
+				return super().execute(sql, parameters)
+
+		connect = sqlite3.connect
+		with patch("sqlite3.connect", side_effect=lambda *args, **kwargs: connect(*args, factory=NoJson, **kwargs)):
+			rows = list(self.opencode.usage_events(0))
+		self.assertEqual(rows, [("assistant", self.now, "s", str(self.project), "remote/fixture-paid", 20, 2, 5, 100, 0.125)])
+
+	def test_rate_limit_is_local_and_expires_without_a_percentage(self):
+		"""A recent recorded 429 marks the provider until a success or the end of the lookback."""
+		stamp = (self.now - 60) * 1000
+		seed_opencode(self.oc, stamp, self.project, True)
+		with closing(sqlite3.connect(str(self.oc))) as conn, conn:
+			conn.execute("INSERT INTO session_message VALUES ('429', 's', 'assistant', ?, ?)",
+			             (stamp + 1000, json.dumps({"error": {"status": 429, "message": "fixture error text"}})))
+		q = PQ.probe_provider_quota("opencode", str(self.root), {}, now=self.now)
+		self.assertEqual((q["status"], q["remaining_pct"], API._quota_view(q)["label"]), ("exhausted", None, "Rate limited"))
+		self.assertEqual(len(list(self.opencode.usage_events(0))), 1)
+		q = PQ.probe_provider_quota("opencode", str(self.root), {}, now=self.now + 3600)
+		self.assertEqual((q["status"], q["remaining_pct"]), ("unknown", None))
+		with closing(sqlite3.connect(str(self.oc))) as conn, conn:
+			conn.execute("UPDATE session_message SET time_created = ? WHERE id = 'assistant'", (stamp + 2000,))
+		q = PQ.probe_provider_quota("opencode", str(self.root), {}, now=self.now)
+		self.assertEqual((q["status"], q["remaining_pct"]), ("unknown", None))
+
+
+class QuotaTests(unittest.TestCase):
+	"""Verify handling of optional fields, excluded plans, and cache-only hooks."""
+
+	def setUp(self):
+		"""Make an isolated quota cache and prevent real quota requests."""
+		tmp = tempfile.TemporaryDirectory()
+		self.addCleanup(tmp.cleanup)
+		self.state = tmp.name
+		self.now = 1797379200
+		self.provider = P.provider("copilot")
+		self.addCleanup(PQ.set_cache_only, False)
+		finder = patch.object(P.PC, "find_program", return_value="gh-fixture")
+		self.finder = finder.start()
+		self.addCleanup(finder.stop)
+		runner = patch("subprocess.run")
+		self.runner = runner.start()
+		self.addCleanup(runner.stop)
+
+	def probe(self, data=None, now=None, force=False, returncode=0):
+		"""Return quota for fixture DATA using the normal dispatch."""
+		self.runner.return_value = subprocess.CompletedProcess([], returncode, json.dumps(data), "")
+		return PQ.probe_provider_quota("copilot", self.state, {}, now=self.now if now is None else now, force_refresh=force)
+
+	def test_paid_snapshot_and_cache(self):
+		"""Premium allowance governs routing on a paid plan, and refreshes at most every five minutes."""
+		data = {"copilot_plan": "pro", "quota_reset_date": "2027-01-01", "quota_snapshots": {
+			"chat": {"unlimited": True}, "premium_interactions": {
+				"entitlement": 300, "remaining": 30, "percent_remaining": 10, "overage_permitted": False},
+		}}
+		q = self.probe(data)
+		self.assertEqual((q["plan"], q["resets_at"], q["remaining_pct"], q["status"]), ("pro", "2027-01-01", 10, "low"))
+		self.assertIn("30 / 300", q["detail"])
+		self.assertIn("Overage off", " ".join(API._quota_view(q)["details"]))
+		self.assertEqual(self.probe({}, now=self.now + 299, force=True)["remaining_pct"], 10)
+		PQ.set_cache_only()
+		self.assertEqual(self.probe({}, now=self.now + 301, force=True)["remaining_pct"], 10)
+		self.assertEqual(self.runner.call_count, 1)
+		PQ.set_cache_only(False)
+		self.probe(data, now=self.now + 301)
+		self.assertEqual(self.runner.call_count, 2)
+
+	def test_free_snapshot(self):
+		"""An excluded premium allowance leaves routing based on the monthly chat allowance."""
+		q = self.probe({"copilot_plan": "individual", "access_type_sku": "free_limited_copilot", "quota_snapshots": {
+			"chat": {"entitlement": 200, "remaining": 199, "percent_remaining": 99.9},
+			"premium_interactions": {"entitlement": 0, "remaining": 0, "percent_remaining": 0, "unlimited": False},
+		}})
+		self.assertEqual((q["plan"], q["remaining_pct"], q["status"]), ("Free", 99.9, "ok"))
+		self.assertIn("Premium requests: Not included", q["detail"])
+
+	def test_missing_fields_cli_and_sign_in(self):
+		"""Incomplete payloads, a missing executable, and an auth failure all keep quota unknown."""
+		self.finder.return_value = None
+		self.assertIsNone(self.probe({})["remaining_pct"])
+		self.runner.assert_not_called()
+		self.finder.return_value = "gh-fixture"
+		self.assertIsNone(self.probe({}, now=self.now + 301, returncode=1)["remaining_pct"])
+		self.assertIsNone(self.probe({}, now=self.now + 400, force=True)["remaining_pct"])
+		self.assertEqual(self.runner.call_count, 1)
+		q = self.probe({"quota_snapshots": {"chat": {"remaining": 12}, "completions": False}}, now=self.now + 602)
+		self.assertIsNone(q["remaining_pct"])
+		self.assertIn("Chat: 12 remaining", q["detail"])
+
+	def test_opencode_has_no_published_percentage(self):
+		"""Show the published-limit status without changing the existing unknown ranking."""
+		with patch.object(P.provider("opencode"), "_usage_db_path", return_value=Path(self.state) / "missing.db"):
+			q = PQ.probe_provider_quota("opencode", self.state, {}, now=self.now)
+		self.assertIsNone(q["remaining_pct"])
+		self.assertEqual(API._quota_view(q)["label"], "No published limit")
+		self.assertEqual(PQ.rank_providers_by_quota(["opencode", "copilot"], {"opencode": q, "copilot": {"status": "ok", "remaining_pct": 70}}),
+		                 ["copilot", "opencode"])
+
+	def test_native_usage_joins_the_unattributed_group(self):
+		"""Task group rows add up to the window total; unused windows add no row and known groups stay unchanged."""
+		game = {"group": "game", "open": 1, "done": 0, "daily_tokens": 5, "weekly_tokens": 7, "daily_usd": 0.0, "weekly_usd": 0.0}
+		groups = [dict(game)]
+		DM._add_unattributed(groups, "daily", [])
+		self.assertEqual(groups, [game])
+		usage = [{"fresh": 900, "est_usd": 0.01}, {"fresh": 100, "est_usd": 0.02}]
+		DM._add_unattributed(groups, "weekly", usage)
+		DM._add_unattributed(groups, "daily", usage[:1])
+		self.assertEqual(groups[0], game)
+		self.assertEqual(groups[1:], [{"group": "unattributed", "open": 0, "done": 0, "daily_tokens": 900, "weekly_tokens": 1000,
+		                              "daily_usd": 0.01, "weekly_usd": 0.03}])
+
+
+if __name__ == "__main__":
+	unittest.main()

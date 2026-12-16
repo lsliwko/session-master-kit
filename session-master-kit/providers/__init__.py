@@ -380,16 +380,17 @@ def opencode_selected_model():
 	return provider("opencode").selected_model()
 
 
-def detect_provider_available(provider):
-	"""Best-effort local availability check for any provider in PROVIDERS."""
+def detect_provider_available(provider, *, bins=None, dirs=None):
+	"""Check local availability of PROVIDER, optionally using only one host's bins and dirs."""
 	meta = PROVIDER_METADATA.get(provider)
 	if not meta:
 		return False
-	for b in meta.get("bins") or ():
+	for b in meta["bins"] if bins is None else bins:
 		if PC.find_program(b, meta.get("bin_dirs") or ("$PATH",)):
 			return True
-	for d in meta.get("dirs") or ():
-		if os.path.isdir(os.path.expanduser(d)):
+	for d in meta["dirs"] if dirs is None else dirs:
+		path = os.path.expanduser(os.path.expandvars(d))
+		if os.path.isabs(path) and os.path.isdir(path):
 			return True
 	return False
 
@@ -405,6 +406,45 @@ def env_project_dir():
 		if v:
 			return os.path.abspath(v)
 	return None
+
+
+def is_home_or_parent(path):
+	"""Return whether PATH resolves to the current user's home or one of its ancestors."""
+	home = os.path.expanduser("~")
+	if not os.path.isabs(home):
+		return False
+	home = os.path.realpath(home)
+	path = os.path.realpath(path)
+	if os.path.normcase(os.path.join(home, "")).startswith(os.path.normcase(os.path.join(path, ""))):
+		return True
+	while True:  # realpath can preserve alternate spellings on case-insensitive file systems
+		try:
+			if os.path.samefile(path, home):
+				return True
+		except OSError:
+			pass
+		parent = os.path.dirname(home)
+		if parent == home:
+			return False
+		home = parent
+
+
+def find_project():
+	"""Use the configured project, nearest project marker, or the current directory."""
+	configured = env_project_dir()
+	if configured:
+		return configured
+	start = folder = os.getcwd()
+	markers = project_dirs()
+	while True:
+		if os.path.exists(os.path.join(folder, ".git")):  # worktrees have a .git file
+			return folder
+		if any(os.path.isdir(os.path.join(folder, marker)) for marker in markers) and not is_home_or_parent(folder):
+			return folder
+		parent = os.path.dirname(folder)
+		if parent == folder:
+			return start
+		folder = parent
 
 
 def env_state_dir():
@@ -426,10 +466,10 @@ def env_rag_dir():
 
 
 def project_dir(kit_dir):
-	"""Return the project folder of a kit installed in KIT_DIR: the folder above `session-master-kit/`, else $SESSION_MASTER_PROJECT_DIR, else the cwd."""
+	"""Return the project containing an installed kit, or discover it from the environment and cwd."""
 	if os.path.basename(kit_dir) == "session-master-kit":
 		return os.path.dirname(kit_dir)
-	return env_project_dir() or os.getcwd()
+	return find_project()
 
 
 OWNER_FILE = "project.json"	# in a state folder: {"path": project folder that owns it, "mount": true when that is the root of a disk}
@@ -975,6 +1015,14 @@ def cmd_mentions_repo(cmd, repo):
 	return PC.names_path(cmd, repo)
 
 
+def rule_complexity(pid, rule=None):
+	"""Return the task complexity of the saved RULE of a provider, or the provider's default when the rule has no "complexity" key."""
+	if isinstance(rule, dict) and "complexity" in rule:
+		return str(rule["complexity"] or "")
+	prov = provider(pid)
+	return str(prov.DEFAULT_RULE.get("complexity") or "") if prov else ""
+
+
 # ---- Model Tiering ----
 
 def saved_settings(state, config):
@@ -1002,17 +1050,75 @@ def known_models(provider, config=None):
 	return list(KNOWN_PROVIDER_MODELS.get(provider, []))
 
 
-def model_tiers(config=None, settings=None):
-	"""Merge partial overrides tier-by-tier. Dashboard choices take precedence over project defaults."""
-	tiers = {p: dict(v) for p, v in DEFAULT_MODEL_TIERS.items()}
+def parse_model_tier(value):
+	"""Split a tier string into its model ID and normalized effort (empty means Auto)."""
+	model, *rest = re.split(r",(?![^\[\]]*\])", value, maxsplit=1)
+	effort = rest[0].strip().lower() if rest else ""
+	return model.strip(), effort if effort != "auto" else ""
+
+
+def validate_effort(pid, model, effort):
+	"""Return a normalized CLI effort or raise with the levels available for the model."""
+	effort = (effort or "").strip().lower()
+	if effort in ("", "auto"):
+		return ""
+	prov = provider(pid)
+	levels = prov.effort_levels(model) if prov else ()
+	if effort not in levels:
+		raise ValueError(f"Unknown effort {effort!r} for {pid} model {model!r}. Choose {', '.join(('Auto', *levels))}.")
+	return effort
+
+
+def _tier_entries(config, settings):
+	"""Merge partial overrides tier by tier. Dashboard choices take precedence over project defaults."""
+	tiers = {pid: {tier: parse_model_tier(value) for tier, value in mapping.items()}
+	         for pid, mapping in DEFAULT_MODEL_TIERS.items()}
 	for source in (config, settings):
 		overrides = source.get("model_tiers") if isinstance(source, dict) else None
 		for pid, mapping in (overrides.items() if isinstance(overrides, dict) else ()):
 			if pid in tiers and isinstance(mapping, dict):
 				for key, name in mapping.items():
-					if key in tiers[pid] and isinstance(name, str) and name.strip():
-						tiers[pid][key] = name.strip()
+					if key in tiers[pid] and isinstance(name, str):
+						entry = parse_model_tier(name)
+						if entry[0]:
+							tiers[pid][key] = entry
 	return tiers
+
+
+def model_tiers(config=None, settings=None):
+	"""Return only model IDs for the effective tiers."""
+	return {pid: {tier: model for tier, (model, _) in tiers.items()}
+	        for pid, tiers in _tier_entries(config, settings).items()}
+
+
+_REPORTED_TIER_EFFORTS = set()
+
+
+def model_tier_efforts(config=None, settings=None):
+	"""Return validated efforts for the effective tiers, reporting invalid entries once per process."""
+	result = {}
+	for pid, tiers in _tier_entries(config, settings).items():
+		result[pid] = {}
+		for tier, (model, effort) in tiers.items():
+			try:
+				result[pid][tier] = validate_effort(pid, model, effort)
+			except ValueError as exc:
+				key = (pid, tier, model, effort)
+				if key not in _REPORTED_TIER_EFFORTS:
+					_REPORTED_TIER_EFFORTS.add(key)
+					print(f"model_tiers.{pid}.{tier}: {exc} Using Auto.", file=sys.stderr)
+				result[pid][tier] = ""
+	return result
+
+
+def tier_model_warnings(config, settings):
+	"""Yield one warning per tier whose model is absent from the provider's offline list."""
+	tiers = model_tiers(config, settings)
+	for prov in iter_providers():
+		offered = prov.offered_models()
+		for tier, model in tiers.get(prov.NAME, {}).items():
+			if offered and not prov.model_installed(model, offered):
+				yield f"model_tiers.{prov.NAME}.{tier}: {model!r} is absent from the local model list"
 
 
 FAMILY_WORDS = (("light", ("haiku", "nano", "lite", "mini", "small", "flash", "7b", "luna")), ("mid", ("sonnet",)))	# model-family words of the non-premium tiers

@@ -9,9 +9,20 @@ interface.
 Adding a provider: write providers/<name>.py with `class XProvider(Provider)` and `PROVIDER = XProvider()`, then add the name
 to `PROVIDERS` in providers/__init__.py. See INSTRUCTIONS.md "How to add a provider".
 """
+from collections import OrderedDict
+from contextlib import closing
+import datetime
 import json
 import os
+from pathlib import Path
+import sqlite3
 import sys
+import threading
+
+
+_COMPACTION_CACHE = OrderedDict()
+_COMPACTION_LOCK = threading.Lock()
+_USAGE_LOCK = threading.Lock()
 
 
 class Provider(object):
@@ -40,6 +51,10 @@ class Provider(object):
 	TIERS = {}	# tier name (top, mid, light, deep) -> model id
 	PRICING = {}	# model id substring -> USD per 1M tokens (input, cache_read, cache_creation, output)
 	KNOWN_MODELS = ()	# model ids offered without a live listing
+	EFFORT_LEVELS = ()	# CLI levels when model-specific metadata is unavailable
+	EFFORT_FLAG = ""
+	EFFORT_CLI = ""	# executable when effort belongs to a different CLI in this provider family
+	MODEL_ID_CASE_SENSITIVE = True
 	EXEMPT_AGENT_TYPES = ()	# sub-agent types the agent-brief hook lets through without a brief
 	MODEL_KEYWORDS = ()	# words of a model id that belong to this provider (claims_model)
 	CLAIM_PRIORITY = 50	# order in which providers are asked to claim a model id (lower first)
@@ -94,6 +109,7 @@ class Provider(object):
 	# ---- quota ----
 	QUOTA_SOURCE = ""	# source label of a quota answer that only carries a recovered note
 	QUOTA_HINT = ""	# self-test advice where to find this host's remaining allowance ("" = the generic advice)
+	QUOTA_UNKNOWN_LABEL = ""	# display label when the provider has no published percentage
 	QUOTA_CACHE = ()	# local quota snapshot the live probe writes: (state file name, config TTL key prefix, default TTL s); () = none
 
 	P = None	# live view of providers/__init__.py (shared helpers); set by bind()
@@ -243,6 +259,79 @@ class Provider(object):
 		"""Return (context tokens of the last request,) read from RECORD, or None to look at the previous record."""
 		return None
 
+	def compaction_summary(self, project_dir, session_id, path=None, log_path=None):
+		"""Return (count, latest detail) for a session, or None when there is no compaction source for it."""
+		if not session_id or not log_path:
+			return None
+		count, before, latest = 0, None, None
+		for sid, event, ts, tokens in self._compaction_records(log_path, self._compaction_hook_row) or ():
+			if sid != session_id:
+				continue
+			if event == "pre":
+				before = tokens
+			else:
+				count += 1
+				latest = self._compaction_detail(ts, before)
+				before = None
+		return (count, latest) if count else None
+
+	def _compaction_hook_row(self, record):
+		"""Read the fields needed to pair a kit pre hook with a completed post hook."""
+		event = record.get("event")
+		if event in ("pre", "post") and record.get("session_id"):
+			ts = record.get("ts")
+			try:
+				stamp = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).isoformat()
+			except (TypeError, ValueError, OverflowError, OSError):
+				stamp = None
+			return record["session_id"], event, stamp, record.get("context") or None
+		return None
+
+	def _compaction_detail(self, timestamp, before=None, after=None):
+		"""Provide the latest compaction time and known nonnegative token sizes."""
+		return {"timestamp": timestamp if isinstance(timestamp, str) and timestamp else None,
+		        "pre_tokens": before if type(before) is int and before >= 0 else None,
+		        "post_tokens": after if type(after) is int and after >= 0 else None}
+
+	def _compaction_records(self, path, extract):
+		"""Cache extracted compaction records and scan only appended complete JSONL lines."""
+		key = (path, extract)
+		with _COMPACTION_LOCK:
+			try:
+				st = os.stat(path)
+				identity, size = (st.st_dev, st.st_ino), st.st_size
+				sig = (identity, size, st.st_mtime_ns, st.st_ctime_ns)
+				old_sig, offset, records = _COMPACTION_CACHE.get(key, (None, 0, ()))
+				if sig == old_sig:
+					_COMPACTION_CACHE.move_to_end(key)
+					return records
+				if old_sig and (identity != old_sig[0] or size <= old_sig[1]):
+					offset, records = 0, ()
+				added = []
+				with open(path, "rb") as stream:
+					stream.seek(offset)
+					while offset < size:
+						line = stream.readline(size - offset)
+						if not line.endswith(b"\n"):
+							break
+						offset += len(line)
+						try:
+							record = json.loads(line)
+						except (ValueError, RecursionError):
+							continue
+						item = extract(record) if isinstance(record, dict) else None
+						if item is not None:
+							added.append(item)
+			except OSError:
+				_COMPACTION_CACHE.pop(key, None)
+				return None
+			records += tuple(added)
+			_COMPACTION_CACHE[key] = (sig, offset, records)
+			_COMPACTION_CACHE.move_to_end(key)
+			if len(_COMPACTION_CACHE) > 128:
+				_COMPACTION_CACHE.popitem(last=False)
+			return records
+
 	def model_from_record(self, fmt, record, main_only):
 		"""Return (model id,) read from RECORD, or None to look at the previous record."""
 		return None
@@ -265,6 +354,51 @@ class Provider(object):
 		LINES are raw JSONL lines (bytes) of a USAGE_LINE_FORMATS format FMT; one message id can occur more than once.
 		"""
 		return ()
+
+	def usage_events(self, since):
+		"""Yield (id, epoch seconds, session id, directory, model, input, cache creation, output, cache read, USD).
+
+		SINCE is inclusive. Input excludes both cache counters. A missing USD figure is None.
+		"""
+		return ()
+
+	def _usage_db_rows(self, path, since, read):
+		"""Cache projected rows while the read-only database and its WAL have the same size and mtime."""
+		def signature(file):
+			"""Return the file identity and revision."""
+			st = file.stat()
+			return st.st_ino, st.st_size, st.st_mtime_ns
+
+		def revision():
+			"""Return the revisions of the database and the optional WAL."""
+			return signature(path), signature(wal) if wal.exists() else None
+
+		path = Path(path)
+		wal, shm = Path(str(path) + "-wal"), Path(str(path) + "-shm")
+		with _USAGE_LOCK:
+			try:
+				sig = revision()
+				cache = self.__dict__.setdefault("_usage_db_cache", {})
+				cached = cache.get(read)
+				if cached and cached[:2] == (path, sig) and cached[2] <= since:
+					return cached[3]
+				uri = self.P.sqlite_ro_uri(path) + "&readonly_shm=1"
+				if not (sig[1] and shm.is_file()):
+					with path.open("rb") as stream:
+						header = stream.read(20)
+					if header[18:20] == b"\x02\x02":
+						if sig[1] or shm.exists():
+							return ()
+						# An idle, checkpointed WAL database needs no sidecars. Reject a concurrent change.
+						uri += "&immutable=1"
+				with closing(sqlite3.connect(uri, uri=True, timeout=0.05)) as conn:
+					rows = tuple(read(conn, since))
+				if revision() != sig:
+					return ()
+				cache[read] = (path, sig, since, rows)
+				return rows
+			except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
+				return ()
 
 	def record_items(self, record):
 		"""Return the readable parts of the JSON-lines record RECORD as (kind, name, value) tuples, or None when it is not this provider's.
@@ -336,6 +470,14 @@ class Provider(object):
 		"""Return the window the host settings file SETTINGS_PATH already holds for MODEL, or None (no file, no entry, no such setting)."""
 		return None
 
+	def agent_command(self, config, root, work, index, report, model=None, effort=None):
+		"""Build the foreground agent argv for a brief on stdin, with the final answer written to REPORT."""
+		raise ValueError(f"{self.NAME}: agent jobs not supported")
+
+	def agent_tokens(self, lines):
+		"""Return the token count from the agent log lines when available."""
+		return None
+
 	# ---- helper LLM over HTTP (HELPER_HTTP providers) ----
 	# REQUEST(method, path, payload=None) sends one JSON request and returns the decoded answer; it raises an error whose text starts
 	# with the HTTP status code, and it keeps the deadline.
@@ -352,6 +494,22 @@ class Provider(object):
 		return None
 
 	# ---- models ----
+	def model_effort_levels(self):
+		"""Return locally known effort levels by model ID, including empty lists for models without a setting."""
+		return {}
+
+	def effort_levels(self, model):
+		"""Return the levels for MODEL, or the CLI's general levels when the model is unknown."""
+		return self.model_effort_levels().get(model, self.EFFORT_LEVELS)
+
+	def effort_args(self, model, effort):
+		"""Return the CLI arguments for an explicit effort. Auto produces no arguments."""
+		return [self.EFFORT_FLAG, effort] if self.EFFORT_FLAG and effort else []
+
+	def offered_models(self):
+		"""Return model IDs from an offline list. An empty list means availability is unknown."""
+		return []
+
 	def local_models(self, timeout=None):
 		"""Return (status, models) of a local model server: status "available", "empty" or "unavailable" (TIMEOUT None = default)."""
 		return ("unavailable", [])

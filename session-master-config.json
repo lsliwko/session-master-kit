@@ -42,11 +42,16 @@
 
 	// Model names per provider and tier: top (master, complex coding), mid (default coding), light (scans, mechanical work), deep (architecture, design).
 	// Partial overrides are merged tier by tier over the built-in table; models are preferences, not guarantees.
+	// Use "model, effort" to set reasoning effort for a tier, e.g. "opus, high". Omit the effort or use "auto" for the provider default.
 	model_tiers: {
 		claude: { top: "opus", mid: "sonnet", light: "haiku", deep: "fable" },
 		gemini: { top: "pro", mid: "flash", light: "flash_lite", deep: "pro-high" },
 		gpt: { top: "gpt-6.3-astra", mid: "gpt-6.2-sol", light: "gpt-6-luna", deep: "gpt-6.3-astra" },
 	},
+
+	// Foreground jobs only (master.py agent-run). To disable the sandbox in a trusted project use agent_sandbox: { gpt: "off" }.
+	// With off the agent can write everywhere and use the internet. The git guard only prevents accidents.
+	agent_sandbox: { gpt: "workspace" },
 
 	// Dashboard-level defaults (tier choices, provider rules); values saved in the dashboard (general-settings.json in the
 	// state folder) replace these per key. Default: {}.
@@ -107,6 +112,9 @@
 	// Large tool-output guard: tool results over threshold_bytes get a hint to use a compact wrapper.
 	large_output_guard: { enabled: true, threshold_bytes: 16384 },
 
+	// Suggest an available search index on recursive scans once per session and index. Set false to disable.
+	index_hints: true,
+
 	// Re-index code/doc search automatically after file changes (cooldown_seconds between runs). Default: disabled.
 	auto_reindex: { enabled: false, cooldown_seconds: 30 },
 
@@ -146,7 +154,7 @@
 	// keyword order unchanged when the server is busy, unreachable or slower than search_timeout. host: default the ollama_host
 	// setting. Further keys (defaults): timeout 120 (helper ask), search true, rerank_top_n 12, connect_timeout 1.5, down_ttl 60,
 	// options {temperature: 0}, keep_alive null, think null, ipv4_only false (true = resolve the host over IPv4 only, no AF_UNSPEC fallback). Env SESSION_MASTER_HELPER_LLM=0 switches it off.
-	// backends: [] (ordered names of "ollama", "claude", "gemini", "gpt", "opencode", "aider", "copilot" for `helper ask`; empty = ollama plus every
+	// backends: "auto" (cached quota order), or a list (ordered names of "ollama", "claude", "gemini", "gpt", "opencode", "aider", "copilot" for `helper ask`; empty = ollama plus every
 	// installed AI CLI the Providers settings do not switch off), backend_models: {} (model per backend; opencode only with free models).
 	helper_llm: { model: "", embed_model: "", search_timeout: 8 },
 
@@ -230,6 +238,8 @@
 	// (default 0 = no limit). heavy_commands: regular expressions of commands that the hook blocks outside `master.py heavy run`
 	// while another project does a heavy run (default none).
 	machine: { max_heavy_runs: 1, max_agents: 0, heavy_commands: ["tests/run-all", "\\bbenchmark\\.py"] },
+	// Task loop starts ready work in isolated copies or on separate file sets. 0 (or omitted) means no project cap.
+	// task_loop: { max_parallel: 0 },
 
 	// ---- Periodic maintenance (`maintenance`) --------------------------------------------------------------------------
 
@@ -261,8 +271,8 @@
 		questions_file: "docs/open-questions.md",                             // view of the question ledger
 		tasks_file: "docs/open-tasks.md",                                     // view of the task ledger
 		ledger_file: "docs/ledger.jsonl",                                     // append-only task/question ledger
-		max_load: 12,                                                         // warn when the 1-minute load average is higher
-		max_heavy_agents: 4,                                                  // warn when this many agents are RUNNING
+		max_load: 12,                                                         // warn and defer task-loop starts above this 1-minute load
+		max_heavy_agents: 0,                                                  // optional count warning for brief/agent-add; 0 disables it
 		// Further keys (defaults): skip_dirs [], agent_cache_dir null, keep_days 14, close_scan_days 14, code_exts null,
 		// build_check null (argv; exit 1 = build stale), build_cmd null (hint shown as "compile now"), pitfalls (list of brief lines).
 	},
