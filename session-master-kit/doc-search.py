@@ -192,7 +192,13 @@ def cmd_index(a, quiet=False, paths=None, allow_path=None, timeout=30):
     if not force_root and _registry().is_home_or_parent(root):
         print(f"refused: {root} is the home directory or one of its ancestors. Pass --force-root to index it.", file=sys.stderr)
         sys.exit(2)
-    c = connect(timeout=timeout)
+    from contextlib import closing
+    with closing(connect(timeout=timeout)) as c:
+        return _index_files(c, a, root, force_root, quiet, paths, allow_path)
+
+
+def _index_files(c, a, root, force_root, quiet, paths, allow_path):
+    """Apply a full or partial index update using the caller's open database."""
     # 9.4.0: the shared index belongs to one root; indexing another folder into it would drop every doc of the project
     c.execute("create table if not exists meta(k text primary key, v text)")
     had = c.execute("select v from meta where k='root'").fetchone()

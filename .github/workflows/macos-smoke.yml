@@ -13,11 +13,11 @@ jobs:
   macos:
     name: macos-latest / CLI smoke (optional)
     runs-on: macos-latest
-    timeout-minutes: 5
+    timeout-minutes: 4
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Verify CLI startup and version
-        run: test "$(python3 -I session-master-kit/master.py version)" = "$(cat VERSION)"
+      - name: Smoke tests
+        run: ./tests.sh --smoke

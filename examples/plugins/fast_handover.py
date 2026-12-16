@@ -126,6 +126,7 @@ def register(api):
 				pass
 		try:
 			M.q_list()
+			M.q_list(master=True)
 		except SystemExit:
 			pass
 

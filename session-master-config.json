@@ -239,6 +239,8 @@
 	// while another project does a heavy run (default none).
 	machine: { max_heavy_runs: 1, max_agents: 0, heavy_commands: ["tests/run-all", "\\bbenchmark\\.py"] },
 	// Task loop starts ready work in isolated copies or on separate file sets. 0 (or omitted) means no project cap.
+	// completion_nudges: false disables the inbox check for quiet agents that may have finished.
+	// completion_quiet_seconds: how long output and process activity must be quiet before a nudge (default 300).
 	// task_loop: { max_parallel: 0 },
 
 	// ---- Periodic maintenance (`maintenance`) --------------------------------------------------------------------------

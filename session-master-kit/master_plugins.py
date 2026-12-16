@@ -18,8 +18,8 @@ HOOK_EVENT_NAMES = {"Stop": "stop", "SessionStart": "session_start", "SubagentSt
                     "PostCompact": "post_compact", "PreCompress": "pre_compact"}	# hook_event_name -> plugin event (PreCompress: Gemini CLI)
 PLUGIN_RESERVED = ("dirs", "files", "enabled", "disabled")	# keys of the "plugins" config object, never plugin names
 BUILTIN_COMMANDS = frozenset((
-	"claim", "status", "who", "am-i", "hook", "post", "inbox", "ack", "proc-add", "agent-add", "agent-run", "agent-done", "tokens", "procs",
-	"proc-wait", "after-demo", "after-demo-watch", "after-demo-list", "after-demo-clear", "demo-open", "q-add", "q-list", "q-asked",
+	"claim", "status", "who", "am-i", "hook", "post", "inbox", "ack", "proc-add", "agent-add", "agent-run", "agent-message", "agent-done", "tokens", "procs",
+	"proc-wait", "after-demo", "after-demo-watch", "after-demo-list", "after-demo-clear", "demo-open", "q-add", "q-ask", "q-reply", "q-list", "q-asked",
 	"q-answer", "q-done", "q-history", "t-history", "t-trace", "q-reopen", "t-reopen", "ledger-stats", "ledger-import", "t-add", "t-list", "t-status",
 	"t-done", "brief", "brief-check", "keep-list", "close-status", "q-note", "code-agents", "status-all", "archive", "start-load",
 	"handover-age", "agent-hook", "stop-hook", "version", "stats", "platform-check", "caffeine", "plugins", "plugin-api", "help", "install", "migrate",
@@ -828,6 +828,16 @@ def watchdog_lines(minutes=None, mark=True):
 	return lines
 
 
+def question_reminders(data):
+	"""Return pending reply commands only to a verified master, never to a sub-agent."""
+	try:
+		if not data.get("agent_id") and (read_lock() or {}).get("name") and not master_blocks(session_pid()):
+			return _submod("ledger").pending_questions()
+	except Exception:
+		pass
+	return []
+
+
 def _context_hook(kind, hook_event, first_arg, data, protocol=None, extra=None):
 	"""Run every loaded plugin's KIND callbacks (func(FIRST_ARG, data)); emit EXTRA texts plus the joined plugin texts in PROTOCOL's
 	native format (default: providers.default_protocol())."""
@@ -835,6 +845,8 @@ def _context_hook(kind, hook_event, first_arg, data, protocol=None, extra=None):
 	protocol = protocol or P.default_protocol()
 	recs = [r for r in _loaded_plugins() if r[kind]]
 	texts = [t for t in (extra or []) if t]
+	if kind in ("prompt", "session"):
+		texts.extend(question_reminders(data))
 	if kind == "prompt":	# T80: stalled-agent watchdog, only for the verified master session
 		try:
 			if not master_blocks(session_pid()):
@@ -930,6 +942,8 @@ def compaction_snapshot(data):
 	snap = {"session_id": str(data.get("session_id") or ""), "trigger": data.get("trigger") or "", "master": lock.get("name"),
 	        "pid": lock.get("pid"), "fence": lock.get("fence_token"), "agents": _running_agents(), "handover": HANDOVER,
 	        "context": ctx, "provider": lock.get("provider") or ""}
+	if is_master:
+		snap["master_questions"] = question_reminders(data)
 	return is_master, snap
 
 
@@ -998,10 +1012,27 @@ def _compaction_event(name, proto, data):
 		P.write_atomic(os.path.join(STATE, T.SNAPSHOT_FILE), json.dumps(snap, indent=1))
 
 
+def _record_native_stop(data):
+	"""Record a stop attempt for a known native agent without closing its registration."""
+	agent_id = P.hook_agent_id(data)
+	pid = session_pid() if agent_id else None
+	if not pid:
+		return
+	with open(GUARD, "a+") as guard:
+		lock_ex(guard, PC.state_files().HOOK_WAIT)
+		rows = read_procs()
+		entry = next((e for e in reversed(rows) if e.get("kind") == "agent" and e.get("by") == "agent-hook"
+		              and e.get("agent_id") == agent_id and e.get("pid") == pid), None)
+		if entry and not (entry.get("done") or entry.get("archived") or entry.get("ended")):
+			entry["native_stop"] = {"time": time.time(), "transcript": data.get("agent_transcript_path")}
+			write_procs(rows)
+
+
 def event_hook():
-	"""10.1.0 / 10.4.0: observe-only hook for lifecycle events in HOOK_EVENT_NAMES.
+	"""Observe lifecycle events in HOOK_EVENT_NAMES.
 
 	PreCompact / PreCompress / PostCompact of the main session (no agent_id) also run the compaction safety (_compaction_event).
+	SubagentStop records a possible end, since another hook may keep the native agent running.
 	"""
 	raw = _read_hook_json()
 	if raw is None:
@@ -1011,6 +1042,11 @@ def event_hook():
 	ev = HOOK_EVENT_NAMES.get(name)
 	if ev:
 		plugin_hook_event(ev, data)
+	if name == "SubagentStop":
+		try:
+			_record_native_stop(data)
+		except Exception:
+			pass
 	if name == "PreCompact" and P.protocol_has(proto, "precompact") and not data.get("agent_id"):
 		reasons = guard_reasons(data)	# 10.10.0: no compaction before the handover is rewritten
 		if reasons:

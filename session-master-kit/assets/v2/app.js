@@ -174,7 +174,7 @@ const PANELS = [
   { id: 'agents', title: 'Tokens by agent' },
   { id: 'activities', title: 'Activities' },
   { id: 'tasks', title: 'Tasks', height: 'large', wide: true },
-  { id: 'questions', title: 'Open questions' },
+  { id: 'questions', title: 'Questions' },
   { id: 'notes', title: 'Self-improvement notes', height: 'small' },
   { id: 'processes', title: 'Processes' },
   { id: 'locks', title: 'File locks', height: 'small' },
@@ -249,7 +249,7 @@ async function sharedLayout(layout) {
 document.addEventListener('alpine:init', function () {
   Alpine.data('dash', function () {
     return {
-      TASK_GROUPS: TASK_GROUPS, taskQuery: '',	// search text of the Tasks panel, not stored
+      TASK_GROUPS: TASK_GROUPS, taskQuery: '', showClosed: false,	// search text of the Tasks panel, not stored
       PANELS: PANELS, SORTS: SORTS, cap: cap, hint: hint, fmtK: fmtK, fmtDur: fmtDur, fmtBytes: fmtBytes, fmtUsd: fmtUsd, fmtMs: fmtMs, fmtStart: fmtStart, fmtPct: fmtPct, total: total, HEIGHTS: HEIGHTS, LIMITED: LIMITED,
       meta: { project: '', kit_version: '', providers: [], panels: [], usage_ranges: [], task_categories: [], task_priorities: [],
         task_outcomes: [], quota_windows: [], complexity_levels: [] },	// replaced by GET /meta
@@ -356,8 +356,8 @@ document.addEventListener('alpine:init', function () {
         if (this.opt(id, key) === value) return;
         this.layout.opts[id] = Object.assign({}, this.layout.opts[id] || {}, { [key]: value });
         this.saveLayout();
+        this.$nextTick(() => this.drawCharts());
         if (key === 'range' || key === 'provider') this.refresh();
-        else this.$nextTick(() => this.drawCharts());
       },
       toggleTheme() {
         this.theme = this.theme === 'dark' ? 'light' : 'dark';
@@ -450,6 +450,7 @@ document.addEventListener('alpine:init', function () {
             const p = res.panels[s];
             if (!p.unchanged) { this.panels[s] = p; this.receivedAt[s] = Date.now(); }
           });
+          if (res.panels.questions && !res.panels.questions.unchanged) this.refreshQuestion();
           this.restoreViewFilters().catch(function () {});
           this.generatedAt = res.generated_at;
           this.online = true;
@@ -498,13 +499,14 @@ document.addEventListener('alpine:init', function () {
         const quotas = this.catalog().filter(function (p) { return (p.enabled || p.is_master) && p.quota_view.known; });
         const o = {
           questions: questions ? questions.open.length : null,
+          answers: questions ? (questions.other || []).filter(q => q.turn === 'answered').length : null,
           blocked: tasks ? tasks.open.filter((t) => taskGroup(t) === 'question').length : null,
           running: tasks ? tasks.open.filter(function (t) { return t.state === 'in_progress'; }).length : null,
           agents: ctx ? (ctx.context.subagents || []).filter(function (a) { return a.state === 'RUNNING'; }).length : null,
           inbox: ctx ? ctx.master.inbox_unread || 0 : null,
           quota: quotas.reduce(function (low, p) { return low && low.quota_view.left_pct <= p.quota_view.left_pct ? low : p; }, null),
         };
-        o.needs = questions && tasks ? o.questions + o.blocked : null;
+        o.needs = questions && tasks ? o.questions + o.blocked + o.answers : null;
         return o;
       },
       countText(n, one, many) { return (n == null ? '—' : n) + ' ' + (n === 1 ? one : many); },
@@ -523,7 +525,8 @@ document.addEventListener('alpine:init', function () {
       },
       // A counter leads to a list with the same number of rows: filters that hide some of them are cleared.
       goToQuestions() {
-        if (this.d('questions') && this.questionsShown().length < this.d('questions').open.length) this.setOpt('tasks', 'project', '');
+        this.showClosed = false;
+        if (this.opt('tasks', 'project', '')) this.setOpt('tasks', 'project', '');
         this.goTo('questions');
       },
       goToTasks(group) {
@@ -540,13 +543,16 @@ document.addEventListener('alpine:init', function () {
       drawCharts() {
         PANELS.filter((p) => p.chart && !this.isHidden(p.id)).forEach((p) => {
           const data = this.d(p.id);
-          if (!data) return;
+          const heat = document.getElementById('heat-' + p.id);
+          if (!data || !heat) return;
+          // Set the heatmap height before ECharts measures the bar's remaining space in the flex column.
+          heat.style.height = (30 + 22 * data.heatmap.rows.length) + 'px';
           const all = this.opt(p.id, 'mode', 'fresh') === 'all';
           const keys = all ? ['input', 'cache_creation', 'output', 'cache_read'] : ['input', 'cache_creation', 'output'];
           const names = { input: 'Input', cache_creation: 'Cache creation', output: 'Output', cache_read: 'Cache read' };
           const colors = { input: '#4299e1', cache_creation: '#0ca678', output: '#f76707', cache_read: '#ae3ec9' };
           this.chart('chart-' + p.id, {
-            tooltip: { trigger: 'axis', valueFormatter: fmtK }, legend: { top: 0 },
+            tooltip: { trigger: 'axis', valueFormatter: fmtK }, legend: { type: 'scroll', top: 0, itemWidth: 14, itemGap: 8 },
             grid: { left: 50, right: 10, top: 30, bottom: 30 },
             xAxis: { type: 'category', data: data.series.map(function (b) { return b.label; }) },
             yAxis: { type: 'value', minInterval: 1, axisLabel: { formatter: fmtK } },
@@ -559,7 +565,7 @@ document.addEventListener('alpine:init', function () {
             const tokens = all ? c[3] : c[2], share = Math.sqrt(tokens) / top;
             return { value: [c[0], c[1], tokens, c[4], Math.sqrt(tokens)], label: { color: dark ? (share < 0.6 ? '#ffffff' : '#0b1b2e') : (share < 0.5 ? '#1b2a4a' : '#ffffff') } };
           });
-          const roomy = function () { return document.getElementById('heat-' + p.id).clientWidth >= 800; };	// 24 numbers do not fit a narrow chart
+          const roomy = function () { return heat.clientWidth >= 800; };	// 24 numbers do not fit a narrow chart
           this.chart('heat-' + p.id, {
             tooltip: { formatter: function (x) { return data.heatmap.rows[x.value[1]] + ' ' + String(x.value[0]).padStart(2, '0') + ':00 — ' + fmtK(x.value[2]) + ' tokens, ' + x.value[3] + ' requests'; } },
             grid: { left: 70, right: 10, top: 5, bottom: 25 },
@@ -567,13 +573,12 @@ document.addEventListener('alpine:init', function () {
             yAxis: { type: 'category', data: data.heatmap.rows, inverse: true },
             visualMap: { show: false, dimension: 4, min: 0, max: top, inRange: { color: dark ? ['#1b3a5c', '#3b82c4', '#9fd3ff'] : ['#e8f0fe', '#6b8fe8', '#1e3a8a'] } },
             series: [{ type: 'heatmap', data: cells, label: { show: data.heatmap.rows.length <= 7, formatter: function (x) { return roomy() ? fmtK(x.value[2]) : ''; }, fontSize: 9 } }],
-          }, 30 + 22 * data.heatmap.rows.length);
+          });
         });
       },
-      chart(id, option, height) {
+      chart(id, option) {
         const el = document.getElementById(id);
         if (!el) return;
-        if (height) el.style.height = height + 'px';
         let c = charts.get(id);
         if (!c || c.getDom() !== el) { c = echarts.init(el, document.documentElement.dataset.bsTheme === 'dark' ? 'dark' : null); charts.set(id, c); }
         c.setOption(Object.assign({ backgroundColor: 'transparent', animation: false }, option), true);
@@ -634,6 +639,8 @@ document.addEventListener('alpine:init', function () {
       // Typed input of the open dialog as one string; the panel-options dialog applies its choices at once and is never "unsaved".
       inputsState() {
         if (this.modal.kind === 'panel') return '';
+        if (this.modal.kind === 'question') return this.modal.answer;	// project changes save immediately
+        if (this.modal.kind === 'agent') return this.modal.text;
         return JSON.stringify(Array.from(document.querySelectorAll('#dlg .modal-body input, #dlg .modal-body textarea, #dlg .modal-body select'), function (el) { return [el.value, el.checked]; }));
       },
       isDirty() { return this.modal.kind && this.pristine !== null && this.inputsState() !== this.pristine; },
@@ -644,7 +651,10 @@ document.addEventListener('alpine:init', function () {
         const m = this.modal;
         try {
           if (m.kind === 'task') sessionStorage.setItem(this.dialogKey(), JSON.stringify({ kind: 'task', id: m.task.id }));
-          else if (m.kind === 'question') sessionStorage.setItem(this.dialogKey(), JSON.stringify({ kind: 'question', id: m.question.id, answer: m.answer }));
+          else if (m.kind === 'question' || m.kind === 'addQuestion') {
+            sessionStorage.setItem(this.dialogKey(), JSON.stringify({ kind: m.kind, id: m.question?.id, answer: m.answer, project: m.project,
+              scroll: document.querySelector('#dlg .modal-body')?.scrollTop || 0 }));
+          }
         } catch (e) { /* storage disabled: the unsaved-input warning still applies */ }
       },
       async restoreDialog() {
@@ -652,9 +662,15 @@ document.addEventListener('alpine:init', function () {
         try { s = JSON.parse(sessionStorage.getItem(this.dialogKey()) || 'null'); sessionStorage.removeItem(this.dialogKey()); } catch (e) { /* none */ }
         if (!s) return;
         if (s.kind === 'task') await this.openTask(s.id);
-        else if (s.kind === 'question') {
-          await this.openQuestion(s.id);
-          if (s.answer) setTimeout(() => { if (this.modal.kind === 'question') this.modal.answer = s.answer; }, 100);	// after the snapshot: counts as typed
+        else if (s.kind === 'question' || s.kind === 'addQuestion') {
+          if (s.kind === 'question') await this.openQuestion(s.id);
+          else this.openModal('addQuestion', { answer: '', project: s.project || this.UNDECIDED });
+          setTimeout(() => {
+            if (this.modal.kind !== s.kind || this.modal.question?.id !== s.id) return;
+            this.modal.answer = s.answer;
+            const body = document.querySelector('#dlg .modal-body');
+            if (body) body.scrollTop = s.scroll;
+          }, 100);	// after the snapshot: counts as typed
         }
       },
       async submitModal(method, path, body, okText) {
@@ -663,7 +679,7 @@ document.addEventListener('alpine:init', function () {
 
       // ---- tasks ----
       // Project filter of the Tasks panel: also applied to questions and recently completed tasks; no project = this repository's project.
-      UNDECIDED: '(master decides)',	// label of a task added without a project (ledger.PROJECT_UNDECIDED); shown under every project filter
+      UNDECIDED: '(master decides)',	// label of a task or question added without a project (ledger.PROJECT_UNDECIDED); shown under every project filter
       projectOf(x) { return x.project || this.meta.project; },
       inProject(x) {
         const p = this.opt('tasks', 'project', '');
@@ -674,8 +690,12 @@ document.addEventListener('alpine:init', function () {
       showCategory(t) { return !!t.category && this.catLabel(t.category) !== this.projectOf(t); },
       projectOptions() {
         const t = this.d('tasks'), q = this.d('questions');
-        const items = (t ? t.open.concat(t.recent_done) : []).concat(q ? q.open : []);
-        return Array.from(new Set(items.map((x) => this.projectOf(x)))).sort().map(function (n) { return { id: n, label: n }; });
+        const items = (t ? t.open.concat(t.recent_done) : []).concat(q ? q.open.concat(q.other || []) : []);
+        return Array.from(new Set(items.map((x) => this.projectOf(x)))).sort().map(n => ({ id: n, label: this.projectLabel(n) }));
+      },
+      projectLabel(name) { return name === this.UNDECIDED ? 'Master decides' : name; },
+      projectNames(current) {
+        return Array.from(new Set([this.UNDECIDED].concat(this.projectOptions().map(p => p.id).concat(this.meta.project, current).sort())));
       },
       // Every word of the search box must occur in the number, title, project, category, note or last updater.
       inSearch(t) {
@@ -716,7 +736,11 @@ document.addEventListener('alpine:init', function () {
       },
       questionsShown() {
         const d = this.d('questions');
-        return d ? d.open.filter((q) => this.inProject(q)) : [];
+        if (!d) return [];
+        const other = d.other || [];
+        const rows = this.showClosed ? other.filter(q => q.turn === 'closed').sort((a, b) => b.id - a.id)
+          : other.filter(q => q.turn === 'answered').concat(d.open, other.filter(q => q.turn === 'master'));
+        return rows.filter(q => this.inProject(q));
       },
       countTitle(label, shown, all) { return label + ' (' + (shown < all ? shown + ' of ' + all : all) + ')'; },
       taskPct(t) {
@@ -796,7 +820,7 @@ document.addEventListener('alpine:init', function () {
         const t = task || {}, project = t.project || (task ? this.meta.project : this.UNDECIDED);
         this.openModal('taskForm', {
           editing: task ? t.id : null, version: t.edit_version, est_seconds: t.est_seconds,
-          projects: Array.from(new Set([this.UNDECIDED].concat(this.projectOptions().map((p) => p.id).concat(this.meta.project, project).sort()))),
+          projects: this.projectNames(project),
           form: { title: t.title || '', description: t.task || '', importance: t.importance || 'medium', category: t.category || '',
             est: this.estText(t.est_seconds), project: project, new_project: '', provider: t.override_provider || '', model: t.override_model || '', only_provider: t.only_provider || '' },
         });
@@ -821,16 +845,82 @@ document.addEventListener('alpine:init', function () {
         if (this.modal.editing) this.submitModal('PATCH', '/tasks/' + this.modal.editing, Object.assign(f, { version: this.modal.version }));
         else this.submitModal('POST', '/tasks', f);
       },
-      openClose(kind, id, title) { this.openModal('close', { target: kind, id: id, title: title || '', outcome: 'done', text: '' }); },
+      openClose(kind, id, title) { this.openModal('close', { revision: this.modal.question?.revision, target: kind, id: id, title: title || '', outcome: 'done', text: '' }); },
       submitClose() {
+        if (this.busy || this.hiding) return;
         const m = this.modal;
         if (m.target === 'task') this.submitModal('POST', '/tasks/' + m.id + '/close', { outcome: m.outcome, result: m.text });
-        else this.submitModal('POST', '/questions/' + m.id + '/close', { reason: m.text });
+        else this.submitModal('POST', '/questions/' + m.id + '/close', { reason: m.text, revision: m.revision });
       },
 
       // ---- questions ----
+      questionProject(q) {
+        const project = this.projectOf(q);
+        return project === this.UNDECIDED ? this.meta.project + ' (Master decides)' : project;
+      },
+      questionRef(n) {
+        const rows = this.d('questions');
+        const archived = this.modal.task?.archived_question_projects?.[n];
+        const q = rows?.open.find(q => q.id === n) || rows?.other?.find(q => q.id === n) || (archived && { project: archived });
+        return 'Q' + n + (q ? ' · ' + this.questionProject(q) : '');
+      },
+      questionState(q) {
+        return { master: 'Waiting for master', answered: 'Answered', author: 'Your turn', closed: 'Closed' }[q.turn];
+      },
+      canWrite(q) { return q.open || (q.starter === 'author' && q.turn !== 'master'); },
+      async refreshQuestion() {
+        const m = this.modal;
+        if (m.kind !== 'question' || this.hiding) return;
+        const d = this.d('questions'), q = m.question;
+        const row = d.open.concat(d.other || []).find(r => r.id === q.id);
+        if (!row || row.revision === q.revision) return;
+        try {
+          const next = await api('GET', '/questions/' + q.id);
+          if (this.modal !== m || next.revision <= m.question.revision) return;
+          const body = document.querySelector('#dlg .question-body'), top = body?.scrollTop;
+          m.question = next;
+          this.$nextTick(() => { if (body) body.scrollTop = top; });
+        } catch (e) { m.error = e.message; }
+      },
+      async changeQuestionProject(select) {
+        const m = this.modal, q = m.question, project = select.value, revision = q.revision;
+        if (this.busy || project === q.project) return;
+        m.error = '';
+        const saved = await this.act('POST', '/questions/' + q.id + '/project', { project, revision }, 'Project saved');
+        if (this.modal !== m) return;
+        if (saved && m.question.revision === revision) {
+          q.project = project;
+          q.revision++;
+        } else if (!saved) {
+          select.value = m.question.project;
+          this.refresh();
+        }
+      },
+      async sendQuestion(close = false) {
+        const m = this.modal, q = m.question, text = m.answer.trim();
+        if (this.busy || this.hiding || (!close && !text)) return;
+        if (m.kind === 'addQuestion') {
+          if (await this.act('POST', '/questions', { text, project: m.project || undefined })) {
+            this.showClosed = false;
+            if (m.project && !this.inProject(m)) this.setOpt('tasks', 'project', '');
+            this.closeModal();
+          }
+          return;
+        }
+        if (!this.canWrite(q)) return;
+        const revision = q.revision;
+        if (close && q.open) return this.openClose('question', q.id, q.title);
+        if (close) return this.submitModal('POST', '/questions/' + q.id + '/close', { revision });
+        if (q.open) return this.submitModal('POST', '/questions/' + q.id + '/answer', { answer: text, revision });
+        return this.submitModal('POST', '/questions/' + q.id + '/followup', { text, revision });
+      },
       questionPictureUrl(picture) {
         return API + '/questions/' + this.modal.question.id + '/pictures/' + picture.index;
+      },
+      // Splits a text at its question numbers ("waits for Q15"), so the page can show each number as a link to the question dialog.
+      questionParts(text) {
+        return String(text || '').split(/\b(Q\d+)\b/).filter(Boolean)
+          .map((part) => ({ text: part, question: /^Q\d+$/.test(part) ? Number(part.slice(1)) : 0 }));
       },
       async openQuestion(id) {
         try { this.openModal('question', { question: await api('GET', '/questions/' + id), answer: '' }); } catch (e) { this.toast(e.message, 'danger'); }
@@ -982,13 +1072,34 @@ document.addEventListener('alpine:init', function () {
       timesText(x) { return x ? [x.project, (/^Added/.test(x.started) ? '' : 'Started ') + x.started, 'Completed ' + x.completed, 'Total ' + x.total].join(' · ') : ''; },
       async openAgent(agent) {
         const name = agent.name;
-        this.openModal('agent', { name: name, agent: agent, output: null });
+        this.openModal('agent', { name, agent, output: null, chat: null, text: '', sending: false, revision: 0, pollError: '', outputError: '' });
+        const m = this.modal;
         const poll = async () => {
-          if (this.modal.kind !== 'agent' || this.modal.name !== name) return;
-          try { this.modal.output = await api('GET', '/agents/' + encodeURIComponent(name) + '/output'); this.modal.error = ''; } catch (e) { this.modal.error = e.message; }
+          if (this.modal !== m) return;
+          const revision = m.revision;
+          try {
+            const data = await api('GET', '/agents/' + encodeURIComponent(name) + '/messages?run_id=' + encodeURIComponent(agent.run_id));
+            if (!m.sending && revision === m.revision) { m.chat = data; m.pollError = ''; }
+          } catch (e) { m.pollError = e.message; }
+          if (m.chat?.running) {
+            try { m.output = await api('GET', '/agents/' + encodeURIComponent(name) + '/output'); m.outputError = ''; }
+            catch (e) { m.outputError = e.message; }
+          }
           setTimeout(poll, 3000);
         };
         poll();
+      },
+      async sendAgentMessage() {
+        const m = this.modal;
+        if (!m.chat?.running || m.pollError || m.sending || !m.text.trim()) return;
+        m.sending = true;
+        m.revision++;
+        try {
+          m.chat = await api('POST', '/agents/' + encodeURIComponent(m.name) + '/messages',
+            { run_id: m.chat.run_id, mode: m.chat.mode, text: m.text });
+          m.text = '';
+          m.error = m.chat.warning || '';
+        } catch (e) { m.error = e.message; } finally { m.sending = false; }
       },
       async loadInbox() {
         const m = this.modal;

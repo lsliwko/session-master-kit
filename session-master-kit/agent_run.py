@@ -106,7 +106,8 @@ def _launch_selection(opts, provider, brief, registered):
 	brief_model, brief_effort = None, None
 	if registered.get("brief_model") and registered.get("provider") in (None, pid):
 		brief_model, brief_effort = registered["brief_model"], registered.get("brief_effort")
-	else:
+	# A prior run may have recorded only the model. An empty effort still means explicit Auto.
+	if brief_effort is None:
 		text = brief.decode("utf-8-sig", errors="replace")
 		line = M.BRIEF_MODEL_LINE.search(text)
 		if line:
@@ -171,18 +172,26 @@ def _run(opts):
 	M.P.write_atomic(str(prompt), rules + brief)
 	M.P.write_atomic(str(report), b"")
 	M.P.write_atomic(str(log), b"")
+	brief_text = "" if previous else brief.decode("utf-8-sig", errors="replace")
+	kind = entry.get("job_kind")
+	if not kind:
+		_, _, kind = M._submod("agent_metadata").Sources().resolve(
+			dict(agent=opts.job, provider=provider.NAME, model=model), entry, prompt=brief_text, use_transcript=False)
 	if not entry:
-		M.agent_add(M.session_owner_name(M.session_pid()), opts.job, f"foreground agent {opts.job}", None, quiet=True, work_dir=str(work))
+		M.agent_add(M.session_owner_name(M.session_pid()), opts.job, f"foreground agent {opts.job}", None,
+		            quiet=True, work_dir=str(work), provider=provider.NAME, model=model, job_kind=kind, prompt=brief_text)
 	launch = dict(provider=provider.NAME, root=str(root), work=str(work), index=str(index), sandbox=sandbox)
 	_record(opts.job, dict(agent_run=launch, provider=provider.NAME, work_dir=str(work), log=str(log),
 	                      agent_id=session, requested_model=model, observed_model=model if previous else None,
-	                      observed_effort=effort, launch_effort=effort), reopen=opts.follow_up)
+	                      worker_pid=None, worker_lstart=None, worker_exit=None,
+	                      observed_effort=effort, launch_effort=effort, **({"job_kind": kind} if kind else {})), reopen=opts.follow_up)
 	M.PC.lower_priority()
 	started = time.monotonic()
 	with prompt.open("rb") as src, log.open("wb") as out, log.open("rb") as tail:
 		with subprocess.Popen([os.path.abspath(executable), *args[1:]], cwd=root, env=env, stdin=src,
 		                      stdout=out, stderr=subprocess.STDOUT) as proc:
 			try:
+				_record(opts.job, dict(worker_pid=proc.pid, worker_lstart=M.proc_start_time(proc.pid)))
 				observed = provider._agent_startup(_startup_lines(tail, proc))
 				if observed:
 					if not model and observed.get("observed_model"):
@@ -193,10 +202,11 @@ def _run(opts):
 				if proc.poll() is None:
 					proc.kill()
 				raise
+	_record(opts.job, dict(worker_exit=time.time()))
 	seconds = round(time.monotonic() - started, 3)
 	stats = _run_stats(provider, log)
 	tokens = stats["tokens"]
-	row = dict(stats, job=opts.job, kind=entry.get("job_kind"), provider=provider.NAME,
+	row = dict(stats, job=opts.job, kind=kind, provider=provider.NAME,
 	           model=observed.get("observed_model", model), effort=observed.get("observed_effort", effort),
 	           seconds=seconds, exit=rc, follow_up=opts.follow_up, session=observed.get("agent_id", session))
 	with open(M.GUARD, "a+") as guard:

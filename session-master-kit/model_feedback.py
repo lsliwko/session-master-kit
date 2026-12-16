@@ -9,18 +9,17 @@ M = globals().get("M")
 RESULTS = ("good", "fixed", "partial", "bad")
 
 
-def table(kind=None):
-	"""Group runs in ledger order. Missing measurements and unjudged runs do not enter medians and scores respectively."""
+def table(kind=None, stats_rows=None):
+	"""Group runs in ledger order with the recorded and recoverable metadata."""
 	groups = {}
+	metadata = M._submod("agent_metadata")
+	sources = metadata.Sources(stats_rows)
 	for index, row in enumerate(M._jsonl(M.LEDGER)):
-		job = str(row.get("kind") or "?")
+		if kind and metadata.known(row.get("kind")) not in ("", kind):
+			continue
+		provider, model, job = (value or metadata.NOT_RECORDED for value in sources.resolve(row))
 		if kind and job != kind:
 			continue
-		model = str(row.get("model_id") or row.get("model") or "?")
-		provider = row.get("provider") or M.P.infer_provider_from_model(model)
-		if not provider:
-			provider = next((p for p, tiers in M.P.DEFAULT_MODEL_TIERS.items() if model in tiers.values()), "?")
-		provider = str(provider)
 		key = provider, model, job
 		group = groups.setdefault(key, dict(provider=provider, model=model, kind=job, runs=0, judged=0,
 		                                   counts=dict.fromkeys(RESULTS, 0), notes=[], tokens=[], seconds=[], last=-1))
@@ -62,7 +61,8 @@ def show(kind, as_json):
 
 def supported(rows, minimum=3):
 	"""Return rows with enough judged evidence and a known model and kind."""
-	return [r for r in rows if r["judged"] >= minimum and "?" not in (r["kind"], r["model"], r["provider"])]
+	known = M._submod("agent_metadata").known
+	return [r for r in rows if r["judged"] >= minimum and all(known(r[k]) for k in ("kind", "model", "provider"))]
 
 
 def patterns(rows, config):

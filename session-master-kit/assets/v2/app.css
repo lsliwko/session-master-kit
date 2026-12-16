@@ -20,6 +20,17 @@
 .chart { flex: 1 0 200px; }
 .chart-heat { flex: none; min-height: 60px; }
 .pre-wrap { white-space: pre-wrap; word-break: break-word; }
+.question-row, .question-message { min-width: 0; overflow-wrap: anywhere; }
+.question-project { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* The native select handles input while its visible value can wrap over several lines. */
+.question-select { min-width: 0; height: auto; }
+.question-select:focus-within { outline: 2px solid var(--tblr-primary); }
+[data-panel="tasks"] .card-actions { max-width: 100%; min-width: 0; }
+[data-panel="tasks"] .card-actions select { max-width: 100%; min-width: 0; }
+.question-message { max-width: 92%; }
+.agent-history { max-height: 32vh; overflow: auto; }
+.question-state { flex-shrink: 0; max-width: 40%; white-space: normal; }
+.question-body .btn-list .btn { white-space: normal; overflow-wrap: anywhere; }
 .question-pictures { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); gap: .5rem; }
 .question-picture { min-width: 0; }
 .question-picture a { display: block; padding: .25rem; border: 1px solid var(--tblr-border-color); border-radius: var(--tblr-border-radius); }

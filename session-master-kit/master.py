@@ -20,6 +20,7 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
   python3 -I session-master-kit/master.py proc-add --from NAME PID "WHAT IT DOES" [--log FILE] [--status FILE]
                                                  # register a long-running process (registry procs.json in the state dir)
   python3 -I session-master-kit/master.py agent-add --from NAME AGENT "WHAT IT DOES" --status FILE [--task N[,N]] [--work-dir DIR | --no-work-dir]   # register a sub-agent
+  python3 -I session-master-kit/master.py agent-message send JOB "TEXT" | list [JOB] | forward N | forwarded N | failed N "REASON"
                                                  # (10.2.0: --task links it to tasks T<n>; its tokens go to them at agent-done)
   python3 -I session-master-kit/master.py index-use [JOB] [--json]   # search and whole-file read counts from agent transcripts
   python3 -I session-master-kit/master.py agent-run JOB BRIEF_FILE [--provider P] [--model M] [--effort LEVEL] [--root DIR]
@@ -37,8 +38,11 @@ python3 -I session-master-kit/master.py after-demo [--pid N] [--from NAME] "COMM
                                                # (9.3.0: the watcher runs DETACHED, own log; a COMMAND starting with "-" is refused)
 python3 -I session-master-kit/master.py after-demo-list | after-demo-clear | demo-open [--any]
 python3 -I session-master-kit/master.py q-add --title T [--board B] [--where "x,y"] [--asked D] [--default a|TEXT] [--supersedes N] [--picture PATH ...] "QUESTION"   # docs/open-questions.md; 9.9.0: label EVERY option "(a) ... (b) ..."; --supersedes N closes Q N as superseded
-python3 -I session-master-kit/master.py q-list [--all] [--full] | q-asked N | q-answer N "ANSWER" [--date D] | q-done N [REASON]
-python3 -I session-master-kit/master.py q-show N | t-show N | q-history N | t-history N | q-reopen N | t-reopen N | t-trace N [--md|--json] | ledger-stats | ledger-import   # 9.9.0: append-only ledger (docs/ledger.jsonl) is the source of truth; the .md files are views
+python3 -I session-master-kit/master.py q-list [--all|--master] [--full] | q-asked N | q-answer N "ANSWER" [--date D] | q-done N [REASON]
+python3 -I session-master-kit/master.py q-ask [--project NAME] "QUESTION"  # start a question from the author
+python3 -I session-master-kit/master.py q-reply N [--project NAME] "RESPONSE"  # choose a project when the author left it to the master
+python3 -I session-master-kit/master.py q-reopen N [--default a|TEXT] ["MORE DETAILS?"]  # ask the author again on the same number
+python3 -I session-master-kit/master.py q-show N | t-show N | q-history N | t-history N | t-reopen N | t-trace N [--md|--json] | ledger-stats | ledger-import   # 9.9.0: append-only ledger (docs/ledger.jsonl) is the source of truth; the .md files are views
 python3 -I session-master-kit/master.py t-add --title T [--source S] [--only-provider P] "TASK"   # tasks file (numbered T<n>, master-only); --only-provider: ONLY provider P may run it
 python3 -I session-master-kit/master.py t-list [--all] [--full | --flat] [--paused] [--only-provider P] | t-status N "doing: ..." | t-done N "RESULT" [--date D]
 python3 -I session-master-kit/master.py t-pause N [REASON] | t-resume N | t-pause --project NAME [REASON] | t-resume --project NAME   # PAUSED task state: stays open, skipped by the task loop
@@ -287,6 +291,10 @@ def _usage_missing(cmd, a):
 		return ("tokens [--days D]", "a number after --days")
 	if cmd == "close-status" and a[:1] == ["--all"] and _opt_value_missing(a, "--min-hours", _has_num):
 		return ('close-status --all "REASON" [--min-hours H] [--dry]', "a number after --min-hours")
+	if cmd == "q-ask" and not a:
+		return ('q-ask [--project NAME] "QUESTION"', "the question")
+	if cmd in ("q-reply", "q-reopen") and (not a or not re.fullmatch(r"[Qq]?[1-9][0-9]*", a[0]) or (cmd == "q-reply" and len(a) < 2)):
+		return (cmd + (' N [--project NAME] "RESPONSE"' if cmd == "q-reply" else ' N [--default TEXT] ["DETAILS"]'), "question number or text")
 	if cmd in ("q-asked", "q-answer", "q-done", "t-status", "t-done"):
 		u = {"q-asked": "q-asked N", "q-answer": 'q-answer N "ANSWER" [--date YYYY-MM-DD]', "t-status": 't-status N "STATUS TEXT"',
 		     "q-done": 'q-done N [REASON]',
@@ -645,6 +653,8 @@ def main():
 	usage_gate(cmd, args[1:])
 	if cmd == "agent-run":
 		sys.exit(_submod("agent_run").main(args[1:]))
+	if cmd == "agent-message":
+		return _submod("agent_messages").cli(args[1:])
 	if tooling_main(cmd, args[1:]):
 		return
 	if cmd == "claim" and len(args) == 2:

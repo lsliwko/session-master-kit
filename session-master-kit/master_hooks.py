@@ -247,7 +247,9 @@ def agent_hook():
 	prov = P.protocol_owner(proto)
 	effort = inp.get("effort")
 	agent_add(session_owner_name(me), job, (inp.get("description") or job)[:120], status, agent_id=_find_agent_id(resp), me=me,
-	          by="agent-hook", quiet=True, effort=effort if prov and effort in prov.EFFORT_LEVELS else None)
+	          by="agent-hook", quiet=True, provider=prov.NAME if prov else None,
+	          model=_submod("agent_metadata").known(inp.get("model")) or None, prompt=prompt,
+	          effort=effort if prov and effort in prov.EFFORT_LEVELS else None)
 	if os.environ.get("MASTER_NO_CAFFEINE") != "1":
 		try:
 			caffeine(60, quiet=True)
@@ -331,7 +333,7 @@ def _stop_nudge_text(data):
 	"""10.8.0: texts of the plugins' on_stop callbacks (fails open)."""
 	import types
 	ro = types.MappingProxyType(dict(data))
-	texts = []
+	texts = question_reminders(data)
 	for rec in _loaded_plugins():
 		for f in rec["stop"]:
 			try:

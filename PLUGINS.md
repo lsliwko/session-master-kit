@@ -329,7 +329,7 @@ Points: `dict(payload)` copies the read-only mapping before JSON encoding; unkno
 
 ## 6. Testing a plugin
 
-The kit's tests (`tests/test-kit-plugins.py`, `tests/test-kit-plugins-e2e.py`) use real `python3 -I master.py` calls in a temporary project; nothing is mocked. The recipe:
+The kit's tests (`tests/default/test-kit-plugins.py`, `tests/default/test-kit-plugins-e2e.py`) use real `python3 -I master.py` calls in a temporary project; nothing is mocked. The recipe:
 
 1. Create a temp directory with a project folder (`.claude/`, `docs/agent-status/`), copy the kit's `session-master-kit/` into it (or `master.py install`), put the plugin under `session-master-kit/plugins/`.
 2. Use a temp state dir so the real one is untouched: environment `CLAUDE_PROJECT_DIR` (project), `CLAUDE_MASTER_DIR` (state dir), `CLAUDE_SESSION_PID` (any live pid, e.g. the test's own), `MASTER_NO_CAFFEINE=1`, `MASTER_NO_STATS=1`; remove `MASTER_NO_PLUGINS` from the environment.
@@ -377,7 +377,7 @@ ok(rc == 2 and "BLOCKED (plugin)" in err, "hook denies")
 sys.exit(1 if fails else 0)
 ```
 
-Adjust the three last checks to your plugin. To test a callback event, run the command that fires it (for example `t-add --title Ship "ship the build"` or `agent-add --from NAME JOB WHAT --status docs/agent-status/JOB.md`; set `MASTER_QUESTIONS_FILE` and `MASTER_TASKS_FILE` to temp files as `tests/test-kit-plugins.py` does) and read the plugin's state file. `plugins --check` in CI catches load errors without running any plugin code besides `register`.
+Adjust the three last checks to your plugin. To test a callback event, run the command that fires it (for example `t-add --title Ship "ship the build"` or `agent-add --from NAME JOB WHAT --status docs/agent-status/JOB.md`; set `MASTER_QUESTIONS_FILE` and `MASTER_TASKS_FILE` to temp files as `tests/default/test-kit-plugins.py` does) and read the plugin's state file. `plugins --check` in CI catches load errors without running any plugin code besides `register`.
 
 ## 7. Adopting plugins in an existing project
 

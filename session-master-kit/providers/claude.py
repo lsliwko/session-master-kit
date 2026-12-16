@@ -251,6 +251,11 @@ class ClaudeProvider(Provider):
 		"""True for a file in a `subagents` folder or a first record with "isSidechain": true."""
 		return "subagents" in self.P.PC.posix_path(path).split("/")[:-1] or (isinstance(first, dict) and first.get("isSidechain") is True)
 
+	def agent_message_target(self, entry):
+		"""Address the native child by ID. A brief's job name alone need not be a host name."""
+		if entry.get("agent_id"):
+			return "SendMessage", "to", entry["agent_id"]
+
 	def agent_transcript_path(self, main_path, session_id, agent_id):
 		"""Return <folder of MAIN_PATH>/<session id>/subagents/agent-<AGENT_ID>.jsonl when it exists, else ""."""
 		name = agent_id if agent_id.startswith("agent-") else "agent-" + agent_id

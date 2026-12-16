@@ -3,19 +3,21 @@
 Builds an isolated project in a temporary folder: a copy of the kit (without plugins and without the project config, which is
 replaced by a fixed one), a state folder of its own and KNOWN inputs: tasks in every state with token and spend events,
 questions of two projects, session-stats rows, a token ledger, a process registry, a SQLite database with query metrics.
-`snapshot()` is `dashboard.py --json`, `api(path)` is a GET of `/api/v2` + path on a dashboard server started once on the fixture. Imported by tests/test-kit-dash-data-*.py."""
+`snapshot()` is `dashboard.py --json`, `api(path)` is a GET of `/api/v2` + path through the handler in memory. Imported by tests/default/test-kit-dash-data-*.py."""
 import atexit
 import datetime
 import json
 import os
 import shutil
-import socket
+import io
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
+import urllib.error
+
+import fixture_cli
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = tempfile.mkdtemp(prefix="kitdashdata-")
@@ -25,7 +27,7 @@ KIT = os.path.join(PROJ, "session-master-kit")
 STATE = os.path.join(TMP, "state")
 DOCS = os.path.join(TMP, "docs")
 ENV = dict(os.environ, CLAUDE_PROJECT_DIR=PROJ, SESSION_MASTER_PROJECT_DIR=PROJ, CLAUDE_MASTER_DIR=STATE, SESSION_MASTER_DIR=STATE,
-           CLAUDE_SESSION_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_SELF_TEST="1",
+           CLAUDE_SESSION_PID=str(os.getppid()), SESSION_MASTER_PROVIDER="claude", MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_SELF_TEST="1",
            MASTER_QUESTIONS_FILE=os.path.join(DOCS, "q.md"), MASTER_TASKS_FILE=os.path.join(DOCS, "t.md"),
            MASTER_LEDGER_FILE=os.path.join(DOCS, "l.jsonl"), SESSION_MASTER_KIT_LEDGER_OK="1", AGY_BIN="none",
            SMK_QUOTA_CACHE_ONLY="1", PYTHONIOENCODING="utf-8")
@@ -46,7 +48,7 @@ def utc(offset_s):
 
 def cli(*args, check=False):
 	"""Run master.py ARGS in the fixture project; return (exit code, stdout + stderr)."""
-	r = subprocess.run([sys.executable, "-I", MASTER] + [str(a) for a in args], capture_output=True, env=ENV, cwd=PROJ, timeout=120)
+	r = fixture_cli.run([sys.executable, "-I", MASTER] + [str(a) for a in args], capture_output=True, env=ENV, cwd=PROJ, timeout=120)
 	out = (r.stdout + r.stderr).decode("utf-8", "replace")
 	if check and r.returncode:
 		raise RuntimeError("master.py %s failed: %s" % (" ".join(map(str, args)), out))
@@ -180,35 +182,27 @@ def snapshot():
 
 
 def set_server_env(extra):
-	"""Environment variables (dict) added when the fixture server is (re)started by the next fresh api() call; None clears them."""
+	"""Extra environment variables for fixture requests. None clears them."""
 	_CACHE["server_env"] = dict(extra or {})
 
 
-def _server():
-	"""Port of a dashboard server started once on the fixture (stopped by cleanup() and at exit)."""
+def request(path, headers=None):
+	"""Dispatch a fixture GET in an isolated interpreter, with no port or background server."""
 	build()
-	if "server" not in _CACHE:
-		with socket.socket() as sock:
-			sock.bind(("127.0.0.1", 0))
-			port = sock.getsockname()[1]
-		proc = subprocess.Popen([sys.executable, "-I", DASH, "--port", str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(ENV, **_CACHE.get("server_env", {})), cwd=PROJ)
-		atexit.register(proc.kill)
-		_CACHE["server"] = (proc, port)
-		for _ in range(150):
-			try:
-				urllib.request.urlopen("http://127.0.0.1:%d/api/server-id" % port, timeout=2).read()
-				break
-			except OSError:
-				time.sleep(0.2)
-	return _CACHE["server"][1]
+	r = subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(__file__), "dash_request.py"), KIT, path,
+	                    json.dumps(headers or {})], env=dict(ENV, **_CACHE.get("server_env", {})), cwd=PROJ,
+	                   capture_output=True, check=True, timeout=120)
+	meta, data = r.stdout.split(b"\n", 1)
+	status, response_headers = json.loads(meta)
+	return status, response_headers, data
 
 
 def api(path, fresh=False):
-	"""The `data` of GET /api/v2 + PATH on the fixture server. FRESH restarts the server first (the files of the fixture were changed)."""
-	if fresh and "server" in _CACHE:
-		_CACHE.pop("server")[0].kill()
-	with urllib.request.urlopen("http://127.0.0.1:%d/api/v2%s" % (_server(), path), timeout=60) as r:
-		return json.loads(r.read().decode("utf-8"))["data"]
+	"""Return the GET response data. Every request sees a fresh fixture."""
+	status, headers, body = request("/api/v2" + path)
+	if status >= 400:
+		raise urllib.error.HTTPError(path, status, body.decode("utf-8"), headers, io.BytesIO(body))
+	return json.loads(body)["data"]
 
 
 def fresh_snapshot(env=None):
@@ -243,9 +237,7 @@ class changed_files:
 		return self
 
 	def __exit__(self, *exc):
-		"""Restore the old contents and drop the fixture server (it may have read the changed files)."""
-		if "server" in _CACHE:
-			_CACHE.pop("server")[0].kill()
+		"""Restore the old contents."""
 		for path, text in self.old.items():
 			if text is None:
 				if os.path.exists(path):
@@ -262,9 +254,7 @@ def jsonl_text(rows):
 
 
 def cleanup():
-	"""Stop the fixture server, release the master lock and delete the fixture."""
-	if "server" in _CACHE:
-		_CACHE.pop("server")[0].kill()
+	"""Release the master lock and delete the fixture."""
 	if os.path.isdir(PROJ):
 		cli("release")
 	shutil.rmtree(TMP, ignore_errors=True)

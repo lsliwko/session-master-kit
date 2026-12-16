@@ -291,6 +291,9 @@ def report_data(lo, hi, overlap=False, events=None, stats_rows=None):
 		if e.get("kind") == "q" and not e.get("imported") and str(e.get("id")).isdigit():
 			if e.get("event") == "add":
 				q_added.setdefault(int(e["id"]), M._epoch(e.get("ts")))
+			elif e.get("event") == "reopen" and int(e["id"]) in q_added:
+				q_added[int(e["id"])] = M._epoch(e.get("ts"))
+				q_done.pop(int(e["id"]), None)
 			elif e.get("event") in ("answer", "superseded"):
 				q_done.setdefault(int(e["id"]), M._epoch(e.get("ts")))
 	for n, t0 in q_added.items():

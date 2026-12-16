@@ -1219,18 +1219,26 @@ def _collect_questions_detail(dependencies=None):
 	"""Collect open questions with full structured fields (including `project`) for clickable dashboard details."""
 	open_questions = []
 	questions_detail = []
+	other = []
 	try:
-		_, opn_q, _ = M.q_load()
 		ledger = M._submod("ledger")
+		opn_q, answered, author, threads = ledger.question_snapshot()
 		impacts = ledger.question_task_waits(dependencies)
 		for block in sorted(opn_q, key=M.q_num):
 			first = block.splitlines()[0] if block else ""
 			open_questions.append(first.replace("### ", "", 1))
 			questions_detail.append(dict(_question_detail(block, impacts.get(M.q_num(block), ())),
+			                             starter="master", turn="author", revision=threads[M.q_num(block)]["revision"],
 			                             has_pictures=next(ledger.q_picture_entries(block), None) is not None))
+		for block in reversed(answered + list(author.values())):
+			n = M.q_num(block)
+			thread = threads[n]
+			other.append({"id": n, "project": M.q_field(block, "Project") or os.path.basename(M.PROJECT),
+			              "title": M.q_title(block), "starter": thread["starter"], "turn": thread["turn"],
+			              "revision": thread["revision"], "asked": thread["messages"][-1]["time"][:10]})
 	except Exception:
 		pass
-	return open_questions, questions_detail
+	return open_questions, questions_detail, other
 
 
 def _provider_self_test(general_settings, stats_rows, force=False):
@@ -1403,7 +1411,7 @@ def _cached_part(name, key, compute):
 
 def agent_output(name):
 	"""Return the bounded recent-output payload for the live sub-agent `name`, or None when no such agent is listed."""
-	if not name or len(name) > 48:
+	if not name:
 		return None
 	if name not in _AGENT_SOURCES:
 		shared_snapshot()
@@ -1481,13 +1489,8 @@ def _collect_live():
 		if e.get("archived"):
 			continue
 		st = M.agent_state(e) if e.get("kind") == "agent" else ("RUNNING" if M.proc_alive(e) else "DONE")
-		if e.get("kind") == "agent" and e.get("agent") and st == "RUNNING":
-			# A live owner PID can outlast a paused or idle worker.
-			state = str(e.get("state") or "running").upper()
-			if not e.get("idle") and state in ("RUNNING", "ACTIVE", "WORKING", "IN_PROGRESS") and not re.match(
-				r"^STATUS:\s*(IDLE|PAUSED|BLOCKED|WAITING|STOPPED|CANCELLED|ARCHIVED|DONE|FAILED|PARTIAL)\b", M.status_last(e.get("status")), re.I
-			):
-				active_agents[e["agent"]] = e
+		if e.get("agent") and M.active_agent(e, st):
+			active_agents[e["agent"]] = e
 		if st == "DONE" and e.get("kind") == "agent" and e.get("status") and not M.status_final(e.get("status")):
 			st = "DONE (no STATUS line)"	# marked done without a final STATUS line in its status file
 		effort = e.get("launch_effort", e.get("brief_effort"))
@@ -1513,7 +1516,7 @@ def _collect_live():
 	dependencies = {}
 	open_tasks, tasks_detail = _collect_tasks_detail(task_usage=task_usage, dependencies=dependencies)
 	recent_done_tasks = _collect_recent_done_tasks(task_usage=task_usage)
-	open_questions, questions_detail = _collect_questions_detail(dependencies)
+	open_questions, questions_detail, other_questions = _collect_questions_detail(dependencies)
 	inbox_posts, inbox_cur = M.read_inbox() if hasattr(M, "read_inbox") else ([], 0)
 	return {
 		"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1536,6 +1539,7 @@ def _collect_live():
 		"recent_done_tasks": recent_done_tasks,
 		"open_questions": open_questions,
 		"questions_detail": questions_detail,
+		"other_questions": other_questions,
 		"file_locks": M.read_file_locks(prune=True) if hasattr(M, "read_file_locks") else {},
 		"task_loop": _task_loop_status(lock, master_state),
 		"_lock": lock, "_agents": active_agents, "_inbox": (inbox_posts, inbox_cur), "_stats_rows": stats_rows, "_stats_sig": stats_sig,
@@ -1633,9 +1637,9 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 		cap = _subagent_cap(prov, model)
 		last_c = int(r.get("last_context") or r.get("peak_context") or 0)
 		peak_c = int(r.get("peak_context") or last_c)
-		agent_sources[name[:48]] = {"transcript": r.get("file") or "", "status": M.status_abspath(reg.get("status")) or ""}
+		agent_sources[name] = {"transcript": r.get("file") or "", "status": M.status_abspath(reg.get("status")) or ""}
 		subagent_contexts.append({
-			"name": name[:48],
+			"name": name, "run_id": M._submod("agent_messages").run_id(reg),
 			"provider": prov,
 			"model": "" if model in ("?", "unknown", prov) or model in P.PROVIDERS else model,
 			"effort": r.get("effort") or r.get("reasoning_effort") or reg.get("observed_effort") or reg.get("launch_effort", reg.get("brief_effort")) or "",
@@ -1782,7 +1786,7 @@ def _collect_snapshot(live=None):
 		"tokens_by_agent": usage_reports["by_agent"],
 		"tokens_by_agent_over_window": usage_reports["by_agent_over_window"],
 		"improvement_notes_detail": improvement_notes_detail,
-		"model_feedback": _cached_part("model_feedback", _file_sig(M.LEDGER), lambda: M._submod("model_feedback").table()),
+		"model_feedback": M._submod("model_feedback").table(stats_rows=stats_rows),
 		"provider_self_test": self_test,
 		"sqlite": sqlite_stats,
 		"guard_savings": _guard_savings(),
@@ -1800,12 +1804,14 @@ _render_provider_model_availability = _view._render_provider_model_availability
 _rollup_token_buckets = _view._rollup_token_buckets
 
 
-def _master_env():
+def _master_env(allow_offline=False):
 	"""Environment for running master.py from the dashboard: project and state folders, the claimed session, no keep-awake, no stats; returns (env, lock)."""
 	env = P.child_env(M.PROJECT, M.STATE)
 	env["MASTER_NO_CAFFEINE"] = "1"
 	env["MASTER_NO_STATS"] = "1"
 	lock = M.read_lock()
+	if allow_offline and M.owner_state(lock) == "dead":
+		return env, None	# do not borrow a dead session's PID, identity or fence
 	if isinstance(lock, dict):
 		if lock.get("pid"):
 			env.update(P.child_env(pid=lock["pid"], base=env))
@@ -1816,35 +1822,65 @@ def _master_env():
 	return env, lock
 
 
-def _answer_question(qid, answer):
-	"""Answer open question Q<qid> via master.py q-answer (preserving ledger, views, and plugin events)."""
+def _agent_message_write(job, body):
+	"""Run the protected writer with the displayed run and message passed as JSON on stdin."""
+	env, _ = _master_env(allow_offline=True)
+	script = (
+		"import json, sys\n"
+		"sys.path.insert(0, sys.argv[1])\n"
+		"import master\n"
+		"job, body = json.load(sys.stdin)\n"
+		"print(json.dumps(master._submod('agent_messages').send(job, **body)))\n"
+	)
+	try:
+		proc = subprocess.run([sys.executable, "-I", "-c", script, KIT_DIR], cwd=M.PROJECT, env=env, capture_output=True,
+		                      input=json.dumps([job, body]), timeout=20, **PC.text_kwargs())
+	except (OSError, subprocess.TimeoutExpired) as ex:
+		return False, f"Check message history before retrying: {ex}"
+	if proc.returncode:
+		return False, (proc.stderr or proc.stdout).strip()
+	return True, json.loads(proc.stdout.splitlines()[-1])
+
+
+def _question_write(action, n=None, text="", project=None, revision=None):
+	"""Send data on stdin to the guarded ledger writer in the same environment as other dashboard actions."""
+	env, _ = _master_env()
+	script = (
+		"import json, sys\n"
+		"sys.path.insert(0, sys.argv[1])\n"
+		"import master\n"
+		"action, n, text, project, revision = json.load(sys.stdin)\n"
+		"ledger = master._submod('ledger')\n"
+		"if action == 'answer': ledger.q_answer(n, text, revision=revision)\n"
+		"else: print(json.dumps({'question_id': ledger.chat_write(action, n, text, project, revision)}))\n"
+	)
+	try:
+		proc = subprocess.run([sys.executable, "-I", "-c", script, KIT_DIR], cwd=M.PROJECT, env=env, capture_output=True,
+		                      input=json.dumps([action, n, text, project, revision]), timeout=20, **PC.text_kwargs())
+	except (OSError, subprocess.TimeoutExpired) as ex:
+		return False, f"Could not save question: {ex}"
+	if proc.returncode:
+		return False, (proc.stderr or proc.stdout).strip()
+	if action == "answer":
+		return True, {"question_id": n, "message": proc.stdout.strip()}
+	n = json.loads(proc.stdout.splitlines()[-1])["question_id"]
+	return True, {"question_id": n, "message": f"Q{n} saved"}
+
+
+def _answer_question(qid, answer, revision=None):
+	"""Validate an author answer and use the same locked write as q-answer."""
 	try:
 		n = int(str(qid).lstrip("Qq"))
 	except (TypeError, ValueError):
 		return False, "invalid question id"
 	if n <= 0:
 		return False, "question id must be positive"
-	text = str(answer or "").strip()
+	text = answer.strip() if isinstance(answer, str) else ""
 	if not text:
 		return False, "answer cannot be empty"
 	if len(text) > 4000:
 		return False, "answer exceeds 4000 chars"
-	env, _lock = _master_env()
-	try:
-		proc = subprocess.run(
-			[sys.executable, "-I", os.path.join(KIT_DIR, "master.py"), "q-answer", str(n), "--", text],
-			cwd=M.PROJECT,
-			env=env,
-			capture_output=True,
-			timeout=20,
-			**PC.text_kwargs(),
-		)
-	except Exception as ex:
-		return False, f"failed to run q-answer: {ex}"
-	if proc.returncode != 0:
-		err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-		return False, err
-	return True, (proc.stdout or f"Q{n} answered").strip()
+	return _question_write("answer", n, text, revision=revision)
 
 
 def _validated_task_override(provider, model):
@@ -2465,10 +2501,10 @@ def _close_task(tid, outcome="done", result=""):
 	return True, f"T{n} closed ({clean_out})."
 
 
-def _close_question(qid, reason=""):
+def _close_question(qid, reason="", revision=None):
 	"""Close open question Q<qid> via master.py q-answer and notify master inbox."""
 	clean_reason = re.sub(r"\s+", " ", str(reason or "")).strip() or "Closed from dashboard"
-	ok, msg = _answer_question(qid, clean_reason)
+	ok, msg = _answer_question(qid, clean_reason, revision)
 	if not ok:
 		return False, msg
 	try:
@@ -2924,8 +2960,9 @@ def serve(port=None, args=()):
 			srv.drain()
 			try:
 				with open(pidfile, encoding="utf-8") as pf:
-					if pf.read().strip() == str(os.getpid()):
-						os.remove(pidfile)
+					owner = pf.read().strip()
+				if owner == str(os.getpid()):
+					os.remove(pidfile)
 			except OSError:
 				pass
 		if not restarting.is_set() or shutting_down.is_set():

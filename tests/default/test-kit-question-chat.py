@@ -1,0 +1,277 @@
+"""Deterministic conversation tests with real ledger files, CLI processes and an in-memory dashboard."""
+from concurrent.futures import ThreadPoolExecutor
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import dashfix as F
+from dash_request import Client
+
+
+class Conversations(unittest.TestCase):
+	"""Use distinct question numbers for each scenario in the isolated fixture."""
+
+	@classmethod
+	def setUpClass(cls):
+		"""Build the private fixture and load its actual HTTP handler without a socket."""
+		F.build()
+		os.environ.update(F.ENV)
+		cls.client = Client(F.KIT)
+		cls.ledger = cls.client.api.D.M._submod("ledger")
+
+	def call(self, path="", body=None, status=200, origin="http://127.0.0.1:8000"):
+		"""Return the checked data envelope or the expected error."""
+		code, _, raw = self.client.request("GET" if body is None else "POST", "/api/v2/questions" + path,
+			{"Content-Type": "application/json", "Origin": origin}, b"" if body is None else json.dumps(body).encode())
+		self.assertEqual(code, status, raw[:500])
+		return json.loads(raw)["data" if code < 400 else "error"]
+
+	def hook(self, cmd, **data):
+		"""Send one native hook payload to the claimed fixture session."""
+		return subprocess.run([sys.executable, "-I", F.MASTER, cmd], env=F.ENV, cwd=F.PROJ, check=True,
+			input=json.dumps(dict(session_id="chat", **data)), capture_output=True, text=True).stdout
+
+	def test_blocked_question_filter(self):
+		"""The dashboard can persist the task filter for question waits."""
+		self.assertTrue(self.client.api._valid_view({"layout": {"opts": {"tasks": {"group": "question"}}}}))
+
+	def test_archived_projects(self):
+		"""Task details resolve only the missing question projects, including an unlabeled archive entry."""
+		api = self.client.api
+		task = {"id": 1, "answered_questions": [3, 41, 42]}
+		snap = {"tasks_detail": [task], "other_questions": [{"id": 3}]}
+		label = "Release planning " + "x" * 100
+		blocks = {41: "### Q41 | Old\n- Project: " + label + "\n", 42: "### Q42 | Legacy\n"}
+		with patch.object(api, "_live_snapshot", return_value=snap), patch.object(self.ledger, "archived_questions", return_value=blocks) as lookup:
+			detail = api.get_task(None, None, "1")
+		lookup.assert_called_once_with({41, 42})
+		self.assertEqual(detail["archived_question_projects"], {"41": label, "42": "fixproj"})
+		self.assertNotIn("archived_question_projects", task)
+
+	def test_author(self):
+		"""Inbox, hooks and master queue survive acknowledgement, then clear on a reply."""
+		text = "Which version?\n<em>literal</em>\n- Status: closed\n### Q555 | data"
+		n = self.call("", {"text": text, "project": "Second"}, 201)["question_id"]
+		path, hint = "/%s" % n, "q-reply %s " % n
+		self.assertEqual(self.call(path)["turn"], "master")
+		self.assertNotIn(n, [q["id"] for q in self.call()["open"]])
+		self.assertNotIn("Which version?", F.cli("q-list")[1])
+		self.assertIn(hint, F.cli("q-list", "--master", "--project", "Second")[1])
+		self.assertNotIn(hint, F.cli("q-list", "--master", "--unassigned")[1])
+		self.assertIn(hint, F.cli("inbox")[1])
+		F.cli("ack", len(self.ledger.M.read_inbox()[0]), check=True)
+		self.assertIn(hint, self.hook("prompt-hook", prompt="next"))
+		master = self.client.api.D.M
+		with patch.object(master, "read_lock", side_effect=OSError):
+			self.assertEqual(master.question_reminders({}), [])
+		with patch.object(master, "master_blocks", return_value=None):
+			is_master, snapshot = master.compaction_snapshot({"session_id": "chat"})
+			self.assertTrue(is_master)
+			self.assertIn(hint, master._submod("context_tuning").summary_instructions(snapshot))
+		self.assertIn(hint, self.hook("stop-hook"))
+		self.assertNotIn(hint, self.hook("stop-hook", stop_hook_active=True))
+		self.assertNotIn(hint, self.hook("prompt-hook", agent_id="worker"))
+		for args in (("q-answer", n, "no"), ("q-asked", n), ("q-reopen", n), ("t-block", 1, "--on", "Q%d" % n)):
+			self.assertNotEqual(F.cli(*args)[0], 0)
+		self.call(path + "/close", {}, 409)
+		F.cli("q-reply", n, "One", check=True)
+		self.assertNotIn(hint, self.hook("prompt-hook"))
+		self.assertEqual(self.call(path)["turn"], "answered")
+		self.call(path + "/followup", {"text": "  "}, 422)
+		self.call(path + "/followup", {"text": "Why?", "revision": 2})
+		self.assertIn(hint, F.cli("inbox")[1])
+		F.cli("q-reply", n, "Two\nlines", check=True)
+		self.call(path + "/close", {"revision": 2}, 409)
+		self.call(path + "/close", {"revision": 4})
+		q = self.call(path)
+		self.assertEqual(q["turn"], "closed")
+		self.assertEqual([m["side"] for m in q["messages"]], ["author", "master"] * 2)
+		self.assertEqual([m["text"] for m in q["messages"]], [text, "One", "Why?", "Two\nlines"])
+		self.assertTrue(all(m["time"] for m in q["messages"]))
+		self.call(path + "/followup", {"text": "Again"})
+		self.assertEqual(self.call(path)["turn"], "master")
+		self.assertIn("Two", F.cli("q-show", n, check=True)[1])
+		self.assertIn("followup", F.cli("q-history", n, check=True)[1])
+		F.cli("q-project", n, "Third", check=True)
+		self.assertEqual(self.call(path)["project"], "Third")
+		F.cli("q-cost", n, "--tokens", "2", check=True)
+		F.cli("q-rule", n, "--doc", "notes.md", check=True)
+		self.assertIn("notes.md", F.cli("q-show", n, check=True)[1])
+		F.cli("q-reply", n, "All done", check=True)
+
+	def test_guards(self):
+		"""Reject malformed bodies, unknown switches and replies sent to the wrong side."""
+		self.call("", {"text": "bad", "side": "master"}, 400)
+		self.call("", {"text": "bad"}, 403, "https://example.invalid")
+		self.call("", {"text": "x" * 20000}, 413)
+		for text in ("", " ", [], "x" * 4001):
+			self.call("", {"text": text}, 422)
+		for args in (("q-ask",), ("q-ask", "--bad"), ("q-list", "--all", "--master"), ("q-reply", 1, "wrong"),
+		             ("q-reply", "x"), ("q-reopen", "Q3", " "), ("q-reopen", "T3"), ("q-answer", 1, " ")):
+			rc, out = F.cli(*args)
+			self.assertTrue(rc and "Traceback" not in out, (args, out))
+		for name in ("q-ask", "q-reply", "q-reopen"):
+			self.assertIn(name, F.cli(name, "--help", check=True)[1])
+
+	def test_handover(self):
+		"""A handover checks both queues even if optional inbox, progress or stats helpers are unavailable."""
+		path = Path(F.SRC) / "examples" / "plugins" / "fast_handover.py"
+		spec = importlib.util.spec_from_file_location("fixture_handover", str(path))
+		plugin = importlib.util.module_from_spec(spec)
+		spec.loader.exec_module(plugin)
+		api = Mock(project_dir=F.PROJ)
+		plugin.register(api)
+		command = api.command.call_args[0][1]
+		for error in (OSError, SystemExit):
+			master = Mock(_PLUGIN_CMDS={"t-progress": Mock(side_effect=error)})
+			master.inbox.side_effect = error
+			master.status_all.side_effect = master.procs_list.side_effect = SystemExit
+			master.PC.detach_kwargs.return_value = {}
+			master.__file__ = F.MASTER
+			# Both an imported master and a CLI master must reach the two queues.
+			modules = {"fixture" if error is OSError else "__main__": master}
+			with patch.object(plugin, "sys", Mock(modules=modules, executable=sys.executable)), \
+			     patch.object(plugin.subprocess, "Popen", side_effect=OSError), \
+			     patch.object(plugin.os, "walk", return_value=[]), patch.object(plugin.shutil, "disk_usage", side_effect=OSError), \
+			     patch.object(plugin.os.path, "isfile", return_value=error is OSError):
+				self.assertEqual(command([]), 0)
+				master.q_list.assert_not_called()
+				self.assertEqual(command(["handover"]), 0)
+			self.assertEqual(master.q_list.call_count, 2)
+			master.q_list.assert_called_with(master=True)
+
+	def test_legacy(self):
+		"""An old Markdown fixture and equivalent pre-chat events retain their fields and ordering."""
+		block = "### Q41 | Original\n- Asked: 2020-02-03 (last: 2020-02-03)\n- Board: -\n- Where: -\n- Question: Line\n  two\n- Status: open\n"
+		qfile = Path(F.DOCS) / "legacy.md"
+		qfile.write_bytes(("# Questions\n\n## Open\n\n" + block + "\n## Answered\n\n").replace("\n", "\r\n").encode())
+		env = dict(MASTER_QUESTIONS_FILE=str(qfile), MASTER_LEDGER_FILE=str(qfile) + ".jsonl", MASTER_TASKS_FILE=str(qfile) + ".tasks")
+		with patch.dict(os.environ, env):
+			self.assertEqual(self.ledger.q_load()[1], [block])
+			self.assertEqual(self.call("/41")["messages"][0]["text"], "Line\ntwo")
+			self.assertEqual(self.call("/41")["project"], "fixproj")
+			with self.assertRaises(SystemExit):
+				self.ledger.chat_write("ask", text="Needs import")
+			events = [{"kind": "q", "event": "add", "id": 41, "title": "Original", "asked": "2020-02-03", "text": "Line\ntwo"}]
+			F.write_jsonl(env["MASTER_LEDGER_FILE"], events)
+			self.assertEqual(self.ledger.q_load()[1], [block])
+			self.assertEqual(self.ledger.ledger_replay("q", events + [{"kind": "q", "id": 42, "event": "unknown"}])[0], [block])
+			self.assertTrue(self.ledger.is_unassigned(block))
+			events[0].update(raw=block + "- Answer: One\n  Two\n", raw_closed=True)
+			events.append({"kind": "q", "event": "answer", "id": 41, "text": "One", "imported": True})
+			self.assertEqual(self.ledger.question_threads(events)[41]["messages"][-1]["text"], "One\nTwo")
+
+	def test_master(self):
+		"""A fresh prompt keeps the number and history but changes the active default and reblocks only idle work."""
+		for tid in (1, 7):
+			F.cli("t-block", tid, "--on", "Q1", check=True)
+		self.call("/1/answer", {"answer": "a"})
+		self.assertNotIn("BLOCKED", F.cli("t-show", 1)[1])
+		F.cli("q-reopen", 1, "--default", "b", "Where? (a) here (b) there", check=True)
+		detail = self.call("/1")
+		self.assertEqual(detail["blocking_tasks"], [1])
+		self.assertEqual(detail["default"], "(b) there")
+		self.assertEqual(detail["options"], ["(a) here", "(b) there"])
+		self.call("/1/answer", {"answer": "late", "revision": 1}, 409)
+		self.call("/1/answer", {"answer": "OK"})
+		self.assertEqual(len(self.call("/1")["messages"]), 4)
+		self.assertNotIn("BLOCKED", F.cli("t-show", 1)[1])
+		self.assertIn("Ship?", F.cli("q-show", 1)[1])
+		F.cli("report", "--by", "questions", check=True)
+		F.cli("q-reopen", 1, "One last detail?", check=True)
+		self.assertEqual(self.call("/1")["default"], "")
+		self.assertIn("One last detail?", F.cli("q-list", "--full", check=True)[1])
+		self.call("/1/close", {"reason": "complete"})
+
+	def test_offline(self):
+		"""A new project can receive a question before its first claim and recover it after ack."""
+		state = Path(F.TMP) / "unclaimed"
+		state.mkdir()
+		env = dict(SESSION_MASTER_DIR=str(state), CLAUDE_MASTER_DIR=str(state), MASTER_LEDGER_FILE=str(state / "events"),
+		           MASTER_QUESTIONS_FILE=str(state / "questions.md"), MASTER_TASKS_FILE=str(state / "tasks.md"))
+		with patch.dict(F.ENV, env):
+			F.cli("q-ask", "First message", check=True)
+			self.assertIn("q-reply 1", F.cli("inbox", check=True)[1])
+			F.cli("claim", "first", check=True)
+			F.cli("ack", "1", check=True)
+			self.assertIn("q-reply 1", self.hook("session-hook", source="startup"))
+			self.assertIn("First message", F.cli("q-list", "--master", "--full", check=True)[1])
+			F.cli("q-reply", "Q1", "--project", "First", "Received", check=True)
+			self.assertNotIn("q-reply 1", self.hook("session-hook", source="startup"))
+
+	def test_projects(self):
+		"""Assignment and stale changes leave the turn, messages and task state intact."""
+		n = self.call("", {"text": "Where?"}, 201)["question_id"]
+		path = "/%d" % n
+		hint = "q-reply %d --project NAME" % n
+		self.assertEqual(self.call(path)["project"], self.ledger.PROJECT_UNDECIDED)
+		self.assertIn(hint, self.hook("prompt-hook"))
+		self.assertIn(hint, F.cli("q-list", "--master", "--unassigned")[1])
+		for args in ((), ("--project", " "), ("--project", self.ledger.PROJECT_UNDECIDED)):
+			self.assertNotEqual(F.cli("q-reply", n, "No", *args)[0], 0)
+		F.cli("q-reply", n, "--project", "First", "Here", check=True)
+		q = self.call(path)
+		self.assertEqual((q["revision"], q["project"], q["turn"]), (2, "First", "answered"))
+		for project, code in ((False, 400), ("", 422), ("two\nlines", 422), ("a" * 121, 422)):
+			self.call(path + "/project", {"project": project, "revision": 2}, code)
+		self.call(path + "/project", {"project": "Second"}, 400)
+		self.call(path + "/project", {"project": "Second", "revision": 2})
+		self.call(path + "/project", {"project": "Stale", "revision": 2}, 409)
+		with self.assertRaises(SystemExit):
+			self.ledger.chat_write("set", n, project="Stale", revision=2)
+		self.assertEqual(self.call(path)["messages"], q["messages"])
+		self.assertEqual(next(r["project"] for r in self.call()["other"] if r["id"] == n), "Second")
+		self.assertIn("Q%d project changed to Second" % n, F.cli("inbox")[1])
+		self.call(path + "/followup", {"text": "Really?", "revision": 3})
+		self.assertNotEqual(F.cli("q-reply", n, "--project", "First", "Stale")[0], 0)
+		self.assertIn("Really?", F.cli("q-show", n)[1])
+		self.call(path + "/project", {"project": self.ledger.PROJECT_UNDECIDED, "revision": 4})
+		self.assertIn(hint, self.hook("prompt-hook"))
+		F.cli("q-project", n, "Third", check=True)
+		F.cli("q-reply", n, "Yes", check=True)
+		self.call(path + "/close", {"revision": 7})
+		self.call(path + "/project", {"project": "Fourth", "revision": 8})
+		self.assertEqual(self.call(path)["turn"], "closed")
+		self.assertIn("- Project: Fourth", F.cli("q-show", n)[1])
+
+	def test_master_project(self):
+		"""Project changes on a master question survive answering, closing and asking for details."""
+		self.call("/2/project", {"project": "Second", "revision": 1})
+		self.call("/2/answer", {"answer": "Yes", "revision": 1}, 409)
+		self.call("/2/answer", {"answer": "Yes", "revision": 2})
+		self.call("/2/project", {"project": "Third", "revision": 3})
+		self.assertEqual(self.call("/2")["project"], "Third")
+		F.cli("q-reopen", 2, "When?", check=True)
+		self.assertEqual(self.call("/2")["project"], "Third")
+		self.assertIn("Q2", F.cli("q-list", "--project", "Third")[1])
+		self.assertIn("Q2 project changed to Third", F.cli("inbox")[1])
+		self.call("/2/answer", {"answer": "Now", "revision": 5})
+
+	def test_race(self):
+		"""Both writers use the same initial revision. Exactly one author action can win, in either order."""
+		out = F.cli("q-ask", "--", "--literal", check=True)[1]
+		n = int(re.search(r"Q(\d+) saved", out)[1])
+		F.cli("q-reply", n, "--project", "Second", "Visible", check=True)
+		def write(action):
+			"""Run a contending transition against the same initial turn."""
+			try:
+				self.ledger.chat_write(action, n, "More" if action == "followup" else "", revision=2)
+				return True
+			except SystemExit:
+				return False
+		with ThreadPoolExecutor(2) as pool:
+			self.assertEqual(sum(pool.map(write, ("close", "followup"))), 1)
+		q = self.call("/%d" % n)
+		self.assertEqual(q["revision"], 3)
+		self.assertEqual(q["messages"][1]["text"], "Visible")
+
+
+if __name__ == "__main__":
+	unittest.main(argv=[sys.argv[0]])

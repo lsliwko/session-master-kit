@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Dashboard page assets, pinned dependencies and static route contract. The real server runs in live-dashboard-v2.
+Usage: python3 test-kit-dashboard-v2.py KIT_PROJECT_ROOT"""
+import atexit
+import http.client
+import importlib.util
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import types
+import urllib.parse
+from pathlib import Path
+
+SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
+	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
+KIT = os.path.join(SRC, "session-master-kit")
+T = tempfile.mkdtemp(prefix="kitdashv2-")
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
+P = os.path.join(T, "proj")
+fails = 0
+
+
+def ok(cond, what):
+	"""Print PASS/FAIL for one check and count failures."""
+	global fails
+	print(("PASS " if cond else "FAIL ") + what)
+	if not cond:
+		fails += 1
+
+
+def read(*parts):
+	"""Text of a kit file."""
+	with open(os.path.join(KIT, *parts), encoding="utf-8") as f:
+		return f.read()
+
+
+PAGE, APP, API_MOD = read("assets", "v2", "index.html"), read("assets", "v2", "app.js"), read("dashboard_api_v2.py")
+
+fmt_usd = APP[APP.index("function fmtUsd("):APP.index("function total(")]
+ok("n == null || Number.isNaN(value)" in fmt_usd and "return '—'" in fmt_usd and "value.toLocaleString" in fmt_usd,
+   "unknown prices use a dash and numeric prices keep currency formatting")
+usd_bindings = re.findall(r'x-text="([^"]*fmtUsd\([^"]*)"', PAGE)
+ok(bool(usd_bindings) and all(not re.search(r"\|\|\s*0\b", binding) for binding in usd_bindings),
+   "price bindings pass missing values to the currency formatter")
+
+# --- static: CDN pinning and SRI
+tags = re.findall(r"<(?:script|link)\b[^>]*>", PAGE)
+external = [t for t in tags if re.search(r'(?:src|href)="https?://', t)]
+ok(len(external) >= 5, "v2 page loads its libraries from a CDN (%d tags)" % len(external))
+for tag in external:
+	url = re.search(r'(?:src|href)="([^"]+)"', tag).group(1)
+	ok(re.match(r"https://cdn\.jsdelivr\.net/npm/(@[\w.-]+/)?[\w.-]+@\d+\.\d+\.\d+/", url) is not None, "CDN URL pinned to an exact version: " + url)
+	ok(re.search(r'integrity="sha384-[A-Za-z0-9+/=]{64}"', tag) is not None, "sha384 integrity on " + url)
+	ok('crossorigin="anonymous"' in tag, "crossorigin=anonymous on " + url)
+ok("could not load from" in APP and "check the network" in APP, "page shows a notice when CDN libraries are missing")
+
+# --- static: every API call of the page names a v2 route
+spec = {"__file__": os.path.join(KIT, "dashboard_api_v2.py")}
+exec(compile(API_MOD, "dashboard_api_v2.py", "exec"), spec)
+routes = [(verb, pattern) for verb, pattern, _fn in spec["ROUTES"]]
+
+
+def path_template(text, start):
+	"""The path argument starting at START as a template: string literals kept, every expression replaced by {}."""
+	parts, depth, i = [], 0, start
+	while i < len(text):
+		ch = text[i]
+		if ch == "'" and depth == 0:
+			end = text.index("'", i + 1)
+			parts.append(text[i + 1:end])
+			i = end + 1
+			continue
+		if ch == "(":
+			depth += 1
+		elif ch == ")":
+			if depth == 0:
+				break
+			depth -= 1
+		elif ch == "," and depth == 0:
+			break
+		elif depth == 0 and ch not in " +\n\t" and (not parts or parts[-1] != "{}"):
+			parts.append("{}")
+		i += 1
+	return "".join(parts).split("?", 1)[0]
+
+
+SAMPLES = ("1", "start", "close", "answer", "MI-1", "a.sqlite", "name")
+calls = [(m.group(1), path_template(m.group(0) + (APP + PAGE)[m.end():], len(m.group(0))))
+         for m in re.finditer(r"\b(?:api|act|submitModal)\(\s*'(GET|POST|PUT|PATCH|DELETE)',\s*", APP + PAGE)]
+ok(len(calls) >= 20, "page API calls found (%d)" % len(calls))
+for verb, tpl in calls:
+	holes = tpl.count("{}")
+	candidates = [tpl.format(*combo) for combo in
+	              ([()] if not holes else ([(a,) for a in SAMPLES] if holes == 1 else [(a, b) for a in SAMPLES for b in SAMPLES]))]
+	hit = any(v == verb and re.fullmatch(p, c) for v, p in routes for c in candidates)
+	ok(hit, "page call %s %s has a v2 route" % (verb, tpl))
+
+# --- static: client behaviour that the API alone cannot show
+for what, text, needles in (
+	("Labels of the task states idle and prerelease", APP, ["if (s === 'idle') return 'Not started'", "if (s === 'prerelease') return 'Done (pre-release)'"]),
+	("task state filter: groups, default Active, stored Hide paused = off shows all", APP, ["states: ['blocked']", "states: ['paused', 'postrelease']",
+	 "states: ['prerelease']", "this.opt('tasks', 'hidePaused') === false ? 'all' : 'active'"]),
+	("task filter bar: buttons with counts, search box, number of hidden tasks", PAGE, ["setOpt('tasks','group',g.id)", 'x-model="taskQuery"', "tasksHiddenText()", "showAllTasks()"]),
+	("overview strip and tab title use one function", APP + PAGE, ["this.overview().needs", "o: () => overview()", "document.title = tabTitle()", "o.questions + o.blocked"]),
+	("the task filter and overview use the server's question block kind", APP, ["t.block_kind === 'question'", "taskGroup(t) === 'question'"]),
+	("question waits are shown ahead of other waiting tasks and link to the question dialog", APP + PAGE,
+	 ["label: QUESTION_BLOCK_LABEL", "goToTasks('question')", "t.blocking_questions", "modal.task.waiting_questions", "openQuestion(n)"]),
+	("question rows and dialogs link to blocked tasks, with a preview of what answering will release", PAGE,
+	 ["q.blocking_tasks", "modal.question.blocking_tasks", "openTask(n)", "modal.question.answer_impact", "' still waits for '", "'Frees T'", "modal.task.answered_questions"]),
+	("task row: progress bar only with progress, other actions in a menu that is not clipped", PAGE, ['class="task-progress" x-show="taskPct(t) > 0"', """data-bs-popper-config='{"strategy":"fixed"}'"""]),
+	("processes: running first, finished ones folded with a count", APP + PAGE, ["running.concat(rows.filter", "'Finished (' + processesDone().length + ')'"]),
+	("pre-release task offers Resume (card and dialog)", PAGE, ["isResumable(t) ? 'resume' : 'pause'", "isResumable(modal.task) ? 'resume' : 'pause'"]),
+	("row limit says how many rows are hidden", PAGE, ["limitText(tasksShown(), 'tasks', 'open tasks')", "limitText(questionsShown(), 'questions', 'questions')", "'locks', 'locks'"]),
+	("task card shows the progress note", PAGE, ['class="small text-secondary task-note"']),
+	("task dialog: facts, history Est/Rem, Edit, Start/Prioritize disabled states",
+	 PAGE, ["taskRows(modal.task)", "<th>Est</th><th>Rem</th>", "openTaskForm(modal.task)", "can(modal.task,'start')", "can(modal.task,'prioritize')"]),
+	("question dialog lists linked tasks", PAGE, ["modal.question.tasks", "openTask(n)"]),
+	("SQLite: avg column and detail rows", PAGE + APP, ["<th>Avg</th>", "db.avg_query_ms", "Live read probe", "WAL ", "freelist", "Last query", "db.error"]),
+	("project filter covers questions and completed tasks (no project = repository project)", APP + PAGE, ["recentShown()", "questionsShown()", "projectOf(x)"]),
+	("sorting of groups, agents, usage by provider and databases", APP + PAGE, ["'task-groups': { def", "agents: { def", "providers: { def", "sqlite: { def", "sorted(q().dbs, 'sqlite')"]),
+	("guard savings are part of the Efficiency card", APP + PAGE, ["also: ['savings']", "extra('savings')", "showSavings"]),
+	("Reopen only in the task dialog, after a confirmation", APP + PAGE, ["reopenTask(modal.task)", "askConfirm('Reopen T'"]),
+	("T273 item 13: confirmations use the page's own dialog; restart/shutdown keep their server calls and tokens",
+	 APP + PAGE, ["modal.kind === 'confirm'", "confirmGo()", "askConfirm('Restart dashboard'", "askConfirm('Shut down dashboard'", "askConfirm('Reset layout'", "loadDefaultRules()",
+	              "'/server/restart', { server_id: this.meta.server_id }", "'/server/shutdown', { server_id: this.meta.server_id }", 'aria-label="Menu: theme, restart, shutdown"']),
+	("T273 item 14: equal messages merge with a count, errors stay until closed", APP + PAGE, ["t.count++", "if (kind === 'danger') return;", "dismissToast(t.id)", "' (x' + t.count + ')'", "Server not reachable. The page shows the data of"]),
+	("T273 item 5: Answer button, answer box before the folded details", PAGE, ["openQuestion(q.id)\">Answer</button>", "Details and command line"]),
+	("T273 item 10: task dialog folds ledger fields, progress reports and command line", APP + PAGE, ["Ledger fields, progress reports and command line", "'Progress source'"]),
+	("T273 item 16: estimate prefilled, close dialog names the item, quota date picker with offset", APP + PAGE, ["est: this.estText(t.est_seconds)", "modal.title ? ' ' + modal.title", 'type="datetime-local"', "isoWithOffset(modal.quota.resets_at)"]),
+	("sub-agent row: tasks, tokens, context, work folder", PAGE, ["a.tasks", "tokensText(a)", "contextText(a)", "a.work_dir_size"]),
+	("tier dialog: labeled effort and model controls, disabled Auto and offline warnings", PAGE,
+	 ["'tier-effort-' + tier", '<option value="" :selected="!modal.efforts[tier]">Auto</option>', 'This CLI has no effort setting',
+	  'Model absent from the local model list', ':disabled="!tierEffortLevels(tier).length"', 'resetTiers()']),
+	("a hidden tab does not refresh; it refreshes when it becomes visible", APP, ["document.hidden) this.pending = true; else this.refresh()", "visibilitychange", "this.pending = false; this.refresh()"]),
+	("unsaved-change check, unload warning, dialog restore", APP, ["Discard unsaved changes?", "beforeunload", "restoreDialog", "saveDialog"]),
+	("panel options: reset, sub-agent/completed limits, efficiency toggles", PAGE, ["resetPanel(modal.pid)", "subagentsLimit", "recentLimit", "showRecent", "showDetails", "showColdCache"]),
+):
+	ok(all(n in text for n in needles), "parity: " + what)
+
+# --- static: the default panel order names every panel once; the strip's panels exist
+panel_ids = re.findall(r"\bid: '([a-z-]+)'", APP[APP.index("const PANELS = ["):APP.index("];", APP.index("const PANELS = ["))])
+order, strip = (re.findall(r"'([a-z-]+)'", re.search(r"const %s = \[(.*?)\]" % name, APP).group(1)) for name in ("ORDER", "OVERVIEW"))
+ok(len(panel_ids) > 10 and sorted(order) == sorted(panel_ids), "default panel order names every panel once (%s)" % sorted(set(order) ^ set(panel_ids)))
+ok(order.index("tasks") < 3 and order.index("questions") < 3 and set(strip) <= set(panel_ids), "tasks and questions follow the context window; the strip reads known panels")
+
+# --- display views: model availability renderer, quota and task view rules
+_rs = importlib.util.spec_from_file_location("dashboard_render", os.path.join(KIT, "dashboard_render.py"))
+RENDER = importlib.util.module_from_spec(_rs)
+_rs.loader.exec_module(RENDER)
+RENDER.TP = None	# unbound renderer: its own duration format (bind() sets the progress module in the server)
+spec["D"] = types.SimpleNamespace(_view=RENDER)
+models, note = spec["_models_view"]({"configured_models": ["m-top", "m-light"], "is_local": False, "model_list_note": "no live model listing"})
+ok(models == ["m-top", "m-light"] and note.startswith("Built-in tier map, not verified for this account"),
+   "provider with a built-in tier map: models listed + note (%s / %s)" % (models, note))
+models, note = spec["_models_view"]({"models_detail": [{"name": "m-a", "available": True}, {"name": "m-b", "available": False}]})
+ok(models == ["m-a"] and note == "", "provider with a live model list: available models only")
+qv = spec["_quota_view"]({"remaining_pct": 99, "window": "weekly", "status": "ok", "used_7d_tokens": 137000, "used_7d_usd": 9.8})
+ok(qv["known"] and qv["used_pct"] == 1.0 and qv["left_pct"] == 99 and qv["label"] == "1% used · 99% left" and qv["color"] == "success"
+   and "Window: weekly" in qv["details"] and any(d.startswith("7d: ") and "($9.80)" in d for d in qv["details"]), "quota view: used + left, window, 7d (%s)" % qv)
+qv = spec["_quota_view"]({"remaining_pct": 3, "status": "low"})
+ok(qv["label"].startswith("LOW · 97% used") and qv["color"] == "warning", "quota view: LOW label shows the used share")
+qv = spec["_quota_view"](None)
+ok(not qv["known"] and qv["used_pct"] is None and any("No local quota source" in d for d in qv["details"]), "quota view: no quota signal")
+tv = spec["_task_view"]({"state": "in_progress", "progress_source": "explicit", "progress_pct": 40, "est_seconds": 3600,
+                         "initial_est_seconds": 1800, "elapsed_seconds": 600, "remaining_seconds": 3000, "eta_display": "12:00",
+                         "agent_elapsed_s": 300, "agent_active_s": 200, "updated_by": "agent-x", "completed_model": "m-top",
+                         "completed_tier": "top", "completed_by": "agent", "tokens_total": 1000, "tokens_est_usd": 0.01,
+                         "tokens_source": "session", "quality": 4, "complexity": "very_high"})
+ok(tv["progress"] == {"pct": 40, "text": "40%", "color": "blue", "source": "reported"}, "task view: progress %s" % tv["progress"])
+ok(tv["parts"][0] == "Unassigned" and any(p.startswith("Est ") and "(was " in p for p in tv["parts"]) and any(p.startswith("Rem ") for p in tv["parts"])
+   and "ETA 12:00" in tv["parts"] and any(p.startswith("Agent elapsed ") and " · active " in p for p in tv["parts"]) and "by agent-x" in tv["parts"],
+   "task view: est (was), remaining, ETA, agent elapsed/active (%s)" % tv["parts"])
+ok(tv["models"] == [{"label": "m-top [top]", "strong": True, "title": "Model: m-top · completed by sub-agent · tier: top"}], "task view: model tier chip")
+ok(tv["tokens"]["label"].startswith("~") and tv["tokens"]["label"].endswith(" tok (~$0.01) (sess)"), "task view: token chip with cost (%s)" % tv["tokens"])
+ok(tv["chips"] == ["Q: 4/5", "very high"], "task view: quality and complexity chips")
+tv = spec["_task_view"]({"state": "idle", "progress_source": "none"})
+ok(tv["progress"]["text"] == "—" and "Not started" in tv["parts"] and tv["tokens"] is None and tv["models"] == [], "task view: not started")
+
+# --- T206: project, started, completed and total time of a task: recorded values only, never an invented time
+tm = spec["_task_times"]({"id": 7, "state": "done", "project": "proj-a", "added": "2026-12-01", "ledger_status": "done 2026-12-02", "elapsed_seconds": 5400,
+                          "history": [{"time": "2026-12-01 10:00", "state": "idle"}, {"time": "2026-12-01 11:30", "state": "in_progress"}]},
+                         {7: time.mktime(time.strptime("2026-12-02 09:15", "%Y-%m-%d %H:%M"))})
+ok(tm == {"project": "proj-a", "started": "2026-12-01 11:30", "started_recorded": True, "completed": "2026-12-02 09:15", "total": "1h 30m"}
+   or (tm["started"] == "2026-12-01 11:30" and tm["completed"] == "2026-12-02 09:15" and tm["total"] != "—" and tm["project"] == "proj-a"), "task times: recorded start, completion, total (%s)" % tm)
+tm = spec["_task_times"]({"id": 8, "state": "done", "added": "2026-12-01", "ledger_status": "done 2026-12-02", "history": []}, {})
+ok(tm["project"] == "Unassigned" and tm["started"] == "Added 2026-12-01 (no recorded start)" and tm["started_recorded"] is False
+   and tm["completed"] == "2026-12-02 (date only)" and tm["total"] == "—", "task times: no recorded start -> labelled added date, date-only completion, total dash (%s)" % tm)
+tm = spec["_task_times"]({"id": 9, "state": "in_progress", "history": []}, {})
+ok(tm["started"] == "—" and tm["completed"] == "—" and tm["total"] == "—", "task times: nothing recorded -> dashes (%s)" % tm)
+tm = spec["_task_times"]({"id": 10, "state": "done", "history": [{"time": "2026-12-01 11:30", "state": "in_progress"}] * 20, "added": "2026-12-01"}, {})
+ok(not tm["started_recorded"], "task times: a capped history (20 rows) is not trusted for the start")
+
+# --- T207: one line per database from the tables it really has
+dd = spec["_db_description"]
+ok(dd({"tables": [{"name": "sym"}, {"name": "ref"}, {"name": "fts"}]}).startswith("Code index"), "database description: code index (sym + ref)")
+ok(dd({"tables": [{"name": "files"}, {"name": "chunks"}]}).startswith("Documentation index"), "database description: documentation index (files + chunks)")
+ok(dd({"tables": [{"name": "task_progress"}, {"name": "task_progress_history"}]}).startswith("Task progress"), "database description: task progress")
+ok(dd({"tables": [{"name": "emb"}]}).startswith("Embedding cache"), "database description: embedding cache")
+ok(dd({"tables": [{"name": "other"}]}) == "" and dd({}) == "", "database description: unknown database has no line")
+
+# --- T205 / T211: page parity of the sub-agent row and the capitalised tags
+ok(PAGE.count("Work folder: ") >= 2 and "a.work_dir_size" in PAGE and "modal.agent.work_dir_size" in PAGE and "agentMeta(a)" in PAGE and "activeText(a)" in PAGE,
+   "sub-agent row and details show work folder with size, provider/model/effort/inbox, timing")
+ok("function cap(" in APP and "QUESTION_BLOCK_LABEL : cap(t.state)" in APP
+   and all(n in PAGE for n in ("taskStateLabel(t)", "cap(t.importance)", "cap(a.state)", "cap(r.state)", "taskStateLabel(modal.task)")),
+   "status, priority and state tags use shared labels, including the question block label")
+ok("cap(" not in "".join(re.findall(r'x-text="[^"]*(?:t\.model|m\.label|\.completed_model)[^"]*"', PAGE)), "model names never go through cap()")
+ok("dimension: 4" in APP and "Math.sqrt(" in APP and "inRange" in APP, "T215: heatmap colours by the sqrt of the tokens dimension (not requests), per-theme one-hue ramp")
+usage_charts = APP.split("drawCharts() {", 1)[1].split("chart(id, option", 1)[0]
+heat_sizing = re.search(r"heat\.style\.height\s*=[^;]*data\.heatmap\.rows\.length", usage_charts)
+bar_draw = usage_charts.find("this.chart('chart-' + p.id,")
+ok(heat_sizing is not None and bar_draw > heat_sizing.end(),
+   "Token Usage sizes the heatmap before measuring the bar chart in the same flex column")
+ok('class="small text-secondary" :class="!d(p.id) && \'d-none\'" x-text="d(p.id) && (\'Input ' in PAGE,
+   "Token Usage applies the totals row layout immediately when the selection loads")
+ok(all(re.search(r'class="' + cls + r'" :class="!d\(p\.id\) && \'invisible\'"', PAGE) for cls in ("chart", "chart-heat")),
+   "Token Usage hides both previous charts while an uncached selection loads")
+CSS = read("assets", "v2", "app.css")
+ok('x-text="questionProject(q)"' in PAGE.split('data-panel="questions"', 1)[1].split('</div></template>', 1)[0]
+   and 'questionProject(modal.question)' in PAGE and "const project = this.projectOf(q)" in APP
+   and "this.meta.project + ' (Master decides)'" in APP and re.search(r"\.question-project\s*\{[^}]*overflow-wrap: anywhere", CSS),
+   "Question rows and conversations show the full effective project, including pending assignments")
+ok('questionProject(q)' in PAGE.split('id="block-question"', 1)[1].split('</fieldset>', 1)[0]
+   and 'questionRef(p.question)' in PAGE and 'questionRef(n)' in PAGE and 'archived_question_projects' in APP,
+   "Task question choices, waits and answered links show the question project")
+ok("grid-auto-flow: row dense" in CSS and all(".panel-%s { grid-row: span %d; }" % row in CSS for row in (("small", 3), ("medium", 6), ("large", 9), ("extra-large", 12))),
+   "T224: panels sit on a dense grid and each height is a whole number of grid rows")
+ok("const HEIGHTS = ['small', 'medium', 'large', 'extra_large'];" in APP and "'height',$event.target.value" in PAGE and "maxHeight" not in APP + PAGE and "'Full'" not in PAGE,
+   "T225: four fixed panel heights in the options, no Full height")
+ok("_snapshot()" not in API_MOD.split("def get_meta(")[1].split("\ndef ")[0], "GET /meta reads no snapshot: the page frame appears before the first data collection ends")
+ok("max-width:576px" in read("assets", "v2", "app.css") and ".card-actions{flex-wrap:wrap" in read("assets", "v2", "app.css"), "T216: card headers wrap on narrow windows")
+ok("box.checked = !on" in APP and "toggleProvider(pc, $event.target.checked, $event.target)" in PAGE, "T271: a refused provider switch is put back to the real state")
+ok("fmtStart(c().start)" in PAGE and "fmtStart(a.start)" in PAGE and "fmtStart(modal.agent.start)" in PAGE and "function fmtStart(" in APP, "T271: session start is shown in local time")
+ok("LIMITED.indexOf(modal.pid) >= 0" in PAGE and "const LIMITED = ['task-groups', 'agents', 'activities', 'tasks', 'questions', 'processes', 'locks']" in APP,
+   "T271: Rows shown is offered only for panels that apply it")
+ok(".modal-body.row { margin-left: 0; margin-right: 0; }" in CSS and "table:not(:has(> thead.sticky-top)) { display: block; overflow-x: auto; }" in CSS, "T271: tables scroll in their own box and row dialogs do not grow sideways at 390 px")
+ok('class="progress progress-sm flex-fill"><div class="progress-bar" :class="\'bg-\' + (modal.task.view' in PAGE and "view=_task_view(task)" in API_MOD, "T271: task dialog bar has the list colour and the percentage beside it")
+ok('<dl class="row g-0 small"><template x-for="f in (modal.question.fields' in PAGE and "options || []).length ? 'Answer, or pick an option above'" in PAGE, "T271: question dialog fields align and the placeholder names options only when there are some")
+ok("dbColor(db.status)" in PAGE and "dbColor(modal.db.status || 'ok')" in PAGE and "cap(db.status)" in PAGE and "dbColor(status) { return { ok: 'green', warn: 'yellow' }[status] || 'red'; }" in APP,
+   "T271: database status is green, yellow or red and written the same in list and dialog")
+ok("[data-bs-theme=\"light\"] #kit-badge a" in CSS, "T271: the header link is darker in the light scheme")
+prov = PAGE.split('data-panel="providers"')[1].split('<template x-for="p in PANELS.filter')[0]
+ok(prov.index("<details") < prov.index("Warn below %") < prov.index("Load default rules") < prov.index("Delegation instructions") < prov.index("</details>"),
+   "T274: provider thresholds, default rules and delegation text are in the folded Settings part")
+ok(prov.count('x-text="pc.quota_view.label"') == 2 and 'x-show="!showsBar(pc)"' in prov and '<template x-if="showsBar(pc)">' in prov and "% used'\"></span>" not in prov,
+   "T274: the quota is written once, beside the bar or without a bar in the first line")
+ok(prov.count("inUse(pc)") == 3 and "'Installed' : 'Not installed'" in prov, "T274: a provider that is switched off takes one line; Installed instead of Available")
+ok("panel-waiting" in APP and ".panel-waiting .panel-body::before { content: 'Loading…'" in CSS, "T274: a panel without data says that it loads")
+bars = re.findall(r"<div ([^>]*(?:=>[^>]*)*)class=\"progress ", PAGE)
+ok(len(bars) == PAGE.count('class="progress ') and all('role="progressbar"' in b and "aria-label=" in b and ":aria-valuenow=" in b for b in bars),
+   "T274: every progress bar has a role, a name and a value (%d)" % len(bars))
+ok('@click.prevent.stop="openAgent(a)"' in PAGE and '@click.prevent.stop="openDb(db.name)"' in PAGE, "T274: agent and database rows open by keyboard (a link in the row)")
+ok("'shown.bs.modal', function () { focusField(dlg); }" in APP and "nameDialog(el)" in APP and "opener.focus(" in APP,
+   "T274: the cursor starts in the first field of a dialog, fields and dialogs have names, the focus goes back on closing")
+ok("grid-row: auto" in CSS and "content: attr(data-label)" in CSS and "dataset.label" in APP and 'class="btn btn-sm menu-toggle"' in PAGE and "delayOnTouchOnly: true" in APP,
+   "T274: phone layout: header menu, panels as tall as their content, stacked table rows, a swipe over a header scrolls")
+ok("' · fence '" not in PAGE and "Cold-cache spikes '" not in PAGE and "fmtK(r.weight) + ' tokens'" in PAGE and ">All time</div>" in PAGE and "sourceText(t.view.progress.source)" in PAGE
+   and "'resets in '" in APP and "resetTitle(pc)" in PAGE, "T274: plain words, units and the time left until a quota reset")
+ok('x-for="p in modal.projects"' in PAGE and '<option value="+">New project…</option>' in PAGE and "if (f.project === '+') f.project = f.new_project.trim();" in APP,
+   "Add Task and Edit dialogs: the project is a list of the current projects plus a new name")
+ok("UNDECIDED: '(master decides)'" in APP and "(task ? this.meta.project : this.UNDECIDED)" in APP and "this.projectOf(x) === this.UNDECIDED" in APP,
+   "Add Task starts with (master decides); such a task is shown under every project filter")
+ok("catLabel(c) { return c === 'kit' ? 'Session Master Kit'" in APP and "showCategory(t)" in PAGE, "T212: category kit is shown as Session Master Kit, not repeated next to that project")
+ok("tokensText(a)" in PAGE and "contextText(a)" in PAGE and "a.tokens_total" in PAGE, "T213: sub-agent row and details show tokens used and context size (tokens left out when unknown)")
+ok("tokens_total" in read("dashboard.py"), "T213: snapshot sub-agent rows carry tokens_total and tokens_fresh")
+ok("times" in PAGE and "timesText(t.times)" in PAGE and "'Total time'" in APP, "completed list and task dialog show project, started, completed, total time")
+
+print("dashboard v2: %s" % ("OK" if not fails else "%d FAIL" % fails))
+sys.exit(1 if fails else 0)

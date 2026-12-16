@@ -96,7 +96,7 @@ def _read_sqlite_metrics():
 		tool = rec["tool"]
 		index = row.get("index")
 		if ok and tool in ("doc-search", "code-search") and (result_count is not None or isinstance(index, dict)):
-			stats = rag_reads.setdefault(tool + " via MCP" if row.get("via") == "mcp" else tool, {
+			stats = rag_reads.setdefault(tool + {"mcp": " via MCP", "http": " via REST API"}.get(row.get("via"), ""), {
 				"read_count": 0, "matched_reads": 0, "empty_reads": 0, "result_rows": 0, "ms": [],
 				"checks": 0, "reused": 0, "changed": 0, "removed": 0, "last_check": "", "last_refresh": "",
 			})

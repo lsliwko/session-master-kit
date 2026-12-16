@@ -25,6 +25,9 @@ def quota_check(provider):
 	if q.get("resets_at"):
 		assert PQ._parse_iso_epoch(q["resets_at"]), "resets_at not parseable: %r" % q["resets_at"]
 	assert q.get("status") in ("ok", "low", "exhausted", "unknown"), "status %r" % q.get("status")
+	if (provider == "gpt" and pct is None and q["status"] == "unknown" and q.get("source") == "local-stats"
+	        and not (q.get("windows") or q.get("plan") or q.get("has_override") or q.get("resets_at"))):
+		raise Skip("no Codex account quota data available (requires a signed-in provider)")
 	return "%s pct=%s window=%s source=%s" % (q["status"], pct, q.get("window") or "-", q.get("source"))
 
 
@@ -34,6 +37,8 @@ def _make_quota_check(provider, must_have_pct):
 		"""Quota probe of one provider."""
 		detail = quota_check(provider)
 		if must_have_pct and "pct=None" in detail:
+			if provider == "gpt" and not modules()[0].PC.find_program("codex", ("$PATH", "$PACKAGES")):
+				raise Skip("Codex CLI unavailable for the live quota probe")
 			raise AssertionError("installed provider reports no remaining percentage: " + detail)
 		return detail
 	fn.__name__ = "check_quota_" + provider

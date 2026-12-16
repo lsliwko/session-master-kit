@@ -741,6 +741,8 @@ def keep_jobs():
 	keep = {}
 	try:
 		opn = q_load()[1]
+		threads, author = _submod("ledger").conversations()
+		opn.extend(block for n, block in author.items() if threads[n]["turn"] != "closed")
 	except Exception:
 		opn = []
 	for e in opn:
@@ -1540,11 +1542,22 @@ def tooling_main(cmd, args):
 		        "blocks": parse_tasks(pv["blocks"]) if pv["blocks"] else None}
 		kw["pictures"] = pictures
 		q_add(" ".join(args), prov=prov, batch=pv["batch"], project=project, **{k: v for k, v in kw.items() if v})
+	elif cmd in ("q-ask", "q-reply"):
+		n = item_number(args.pop(0)) if cmd == "q-reply" else None
+		literal = []
+		if "--" in args:
+			cut = args.index("--")
+			args, literal = args[:cut], args[cut + 1:]
+		project = _opt(args, "--project")
+		if any(a.startswith("--") for a in args):
+			sys.exit(f"Unknown option for {cmd}. Use -- before literal text.")
+		_submod("ledger").chat_write("reply" if n else "ask", n, " ".join(args + literal), project)
 	elif cmd == "q-list":
 		project = _opt(args, "--project")	# 10.9.0
-		if project and "--unassigned" in args:
-			sys.exit("usage: master.py q-list [--all] [--full] [--project NAME | --unassigned]")
-		q_list("--all" in args, "--full" in args, _submod("ledger")._project_arg(project) if project else None, unassigned="--unassigned" in args)
+		if ((project and "--unassigned" in args) or ("--master" in args and "--all" in args)
+		        or set(args) - {"--unassigned", "--master", "--full", "--all"}):
+			sys.exit("usage: master.py q-list [--all|--master] [--full] [--project NAME | --unassigned]")
+		q_list("--all" in args, "--full" in args, _submod("ledger")._project_arg(project) if project else None, unassigned="--unassigned" in args, master="--master" in args)
 	elif cmd == "q-asked" and args:
 		reason = _opt(args, "--reason")	# 10.2.0
 		if len(args) != 1:
@@ -1558,7 +1571,7 @@ def tooling_main(cmd, args):
 		date = _opt(args, "--date")
 		atype = check_choice(_opt(args, "--type"), _submod("ledger").ANSWER_TYPES, "--type")	# 10.2.0
 		text = " ".join(args[1:] + literal)
-		if not text:
+		if not text.strip() or not args:
 			sys.exit("usage: master.py q-answer N [--date D] [--type T] [--] ANSWER TEXT")
 		q_answer(item_number(args[0]), text, date, atype)
 	elif cmd == "q-done":
@@ -1573,6 +1586,12 @@ def tooling_main(cmd, args):
 			item_history(k, n)
 		else:
 			reason, note = _opt(args, "--reason"), _opt(args, "--note")	# 10.2.0
+			if k == "q" and args:
+				default = _opt(args, "--default")
+				if not args or any(a.startswith("--") for a in args):
+					sys.exit('usage: master.py q-reopen N [--default TEXT] "DETAILS"')
+				item_reopen(k, n, reason, note, text=" ".join(args), default=default)
+				return True
 			if args:
 				sys.exit(f"usage: master.py {cmd} N [--reason {'|'.join(_submod('ledger').REWORK_REASONS)}] [--note TEXT]")
 			item_reopen(k, n, check_choice(reason, _submod("ledger").REWORK_REASONS, "--reason") if k == "t" else reason, note)

@@ -93,4 +93,16 @@ def _c_keep_awake():
 	return "%s ran and was stopped" % argv[0]
 
 
-CHECKS = [("process_table", wrap(_c_process_table)), ("platform_check", wrap(_c_platform_check)), ("push_counter", wrap(_c_push_counter)), ("index_watch", wrap(_c_index_watch)), ("keep_awake", wrap(_c_keep_awake))]
+def _c_windows():
+	"""Run the real Windows process, command and hook checks outside the lock smoke test."""
+	if os.name != "nt":
+		raise Skip("requires Windows")
+	rc, out = run([sys.executable, "-I", os.path.join(ROOT, "tests", "integration", "windows_commands.py"), ROOT],
+	              env={k: v for k, v in os.environ.items() if not k.startswith(("SESSION_MASTER_", "MASTER_", "CLAUDE_"))})
+	if getattr(itlib, "VERBOSE", False):
+		print("\n".join("  " + line for line in out.splitlines()), flush=True)
+	assert rc == 0, out
+	return "process table, commands and hook pipes"
+
+
+CHECKS = [("windows_commands", wrap(_c_windows)), ("process_table", wrap(_c_process_table)), ("platform_check", wrap(_c_platform_check)), ("push_counter", wrap(_c_push_counter)), ("index_watch", wrap(_c_index_watch)), ("keep_awake", wrap(_c_keep_awake))]

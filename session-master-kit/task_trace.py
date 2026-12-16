@@ -105,7 +105,7 @@ def trace(n, events=None, procs=None):
 			rows.append({"time": _when(e), "kind": "task add", "text": "%s (source %s)" % (add.get("title", ""), add.get("source", "?"))})
 	for q in qids:
 		for e in events:
-			if e.get("kind") == "q" and e.get("id") == q and e.get("event") in ("add", "asked", "answer", "superseded"):
+			if e.get("kind") == "q" and e.get("id") == q and e.get("event") in ("add", "asked", "answer", "superseded", "reopen"):
 				text = e.get("text") or ""
 				rows.append({"time": _when(e), "kind": "Q%s %s" % (q, e["event"]), "text": str(text)[:200]})
 				if e["event"] == "answer":

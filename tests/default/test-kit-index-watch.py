@@ -1,0 +1,71 @@
+"""Exercise watcher commands with an isolated state file and no child processes."""
+import importlib.util
+import io
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from unittest.mock import patch
+
+
+class Watcher(unittest.TestCase):
+	"""Use a controlled process table, signal handler and clock."""
+
+	def setUp(self):
+		"""Load the watcher in a fresh state directory."""
+		tmp = tempfile.TemporaryDirectory()
+		self.addCleanup(tmp.cleanup)
+		root = Path(__file__).resolve().parents[2]
+		spec = importlib.util.spec_from_file_location("watch_fixture", root / "session-master-kit" / "index-watch.py")
+		self.w = importlib.util.module_from_spec(spec)
+		with patch.dict(os.environ, SESSION_MASTER_PROJECT_DIR=str(root), SESSION_MASTER_DIR=tmp.name):
+			spec.loader.exec_module(self.w)
+		self.assertEqual(Path(self.w.STATE).parent, Path(tmp.name))
+
+	def command(self, *args):
+		"""Return stdout for an in-process command."""
+		with patch.object(sys, "argv", ["index-watch.py", *args]), redirect_stdout(io.StringIO()) as out:
+			self.w.main()
+			return out.getvalue()
+
+	def test_start_status_stop(self):
+		"""Repeated starts share a PID. Only a deliberate stop suppresses a restart."""
+		w = self.w
+		with patch.object(w.subprocess, "Popen") as spawn, patch.object(w, "alive", return_value=True), \
+		     patch.object(w.PC, "stop_process") as stop:
+			spawn.return_value.pid = 42
+			self.assertIn("not running", self.command("status"))
+			self.assertIn("started pid 42", self.command("start", "--every", "7"))
+			self.assertIn("running pid 42", self.command("start"))
+			spawn.assert_called_once()
+			self.assertIn("every 7 s", self.command("status"))
+			self.assertIn("stopped pid 42", self.command("stop"))
+			stop.assert_called_once_with(42)
+			self.assertTrue(w.read_state()["stopped"])
+			self.assertIn("not running", self.command("stop", "--restart"))
+			self.assertFalse(w.read_state()["stopped"])
+
+	def test_failure_and_signal(self):
+		"""One round records both failures, logs them and clears the PID on a simulated signal."""
+		w = self.w
+		fail = w.subprocess.CompletedProcess([], 2, stderr="bad index")
+		with patch.object(w.PC, "lower_priority") as lower, patch.object(w.signal, "signal") as register, \
+		     patch.object(w.subprocess, "run", side_effect=[fail, OSError("missing")]) as run, \
+		     patch.object(w.time, "time", return_value=100), patch.object(w.time, "sleep") as tick:
+			tick.side_effect = lambda _: register.call_args[0][1]()
+			self.command("run")
+			lower.assert_called_once()
+			self.assertEqual(run.call_count, 2)
+			for call in run.call_args_list:
+				self.assertEqual(call[1]["env"]["SMK_SEARCH_NO_METRICS"], "1")
+			rec = w.read_state()
+			self.assertIsNone(rec["pid"])
+			self.assertEqual(rec["last_round"], 100)
+			self.assertIn("bad index", rec["last_error"])
+			self.assertIn("missing", Path(w.LOG).read_text())
+
+
+if __name__ == "__main__":
+	unittest.main(argv=[sys.argv[0]])

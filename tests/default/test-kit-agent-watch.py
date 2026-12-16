@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Tests for the live-sign aware agent watchdog and for forwarding agent DONE reports to the current master.
+Usage: python3 test-kit-agent-watch.py [KIT_PROJECT_ROOT]"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import warnings
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import fixture_cli
+
+warnings.simplefilter("ignore")
+ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
+	sys.argv = [sys.argv[0]] + sys.argv[2:]
+KIT = os.path.join(ROOT, "session-master-kit")
+PAYLOAD = json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "hi"})
+REPORT = ["- 2026-12-14 10:00 work", "DONE: built it", "CHECKS: tests pass", "JUDGEMENT CALLS: none", "RULES: read", "QUESTIONS: none", "COST: none",
+          "STATUS: DONE"]
+
+
+def put(path, text):
+	"""Write TEXT to PATH and close the file."""
+	with open(path, "w") as f:
+		f.write(text)
+
+
+def put_json(path, data):
+	"""Write DATA as JSON to PATH and close the file."""
+	with open(path, "w") as f:
+		json.dump(data, f)
+
+
+class Fx(unittest.TestCase):
+	"""A temp project with a copy of the kit; the parent of the in-process CLI is the master session (CLAUDE_SESSION_PID)."""
+
+	def setUp(self):
+		"""Create the temp project, the kit copy and the environment of the master session."""
+		self.T = tempfile.mkdtemp(prefix="kitwatch-")
+		self.addCleanup(shutil.rmtree, self.T, True)
+		self.P = os.path.join(self.T, "proj")
+		os.makedirs(os.path.join(self.P, "docs", "agent-status"))
+		shutil.copytree(KIT, os.path.join(self.P, "session-master-kit"), ignore=shutil.ignore_patterns(
+			".git", "__pycache__", ".DS_Store", "briefs", "plugins", ".state", "session-master-config.json"))
+		self.state = os.path.join(self.T, "state")
+		self.env = dict(os.environ, CLAUDE_PROJECT_DIR=self.P, SESSION_MASTER_PROJECT_DIR=self.P, CLAUDE_MASTER_DIR=self.state, CLAUDE_RAG_DIR=self.state,
+		                CLAUDE_SESSION_PID=str(os.getppid()), MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", PYTHONIOENCODING="utf-8")
+		for k in ("MASTER_NO_PLUGINS", "SESSION_MASTER_PROVIDER", "MASTER_LEDGER_FILE", "MASTER_TASKS_FILE", "MASTER_QUESTIONS_FILE", "MASTER_PROJECT_ONLY"):
+			self.env.pop(k, None)
+		self.M = os.path.join(self.P, "session-master-kit", "master.py")
+
+	def run_k(self, *args, stdin=None):
+		"""Run master.py ARGS in the fixture; return (exit code, stdout + stderr)."""
+		r = fixture_cli.run([sys.executable, "-I", self.M, *args], input=stdin, capture_output=True, text=True, cwd=self.P, env=self.env, timeout=60)
+		if args[0] == "claim":
+			self.assertEqual(r.returncode, 0, r.stderr)
+		return r.returncode, r.stdout + r.stderr
+
+	def status(self, job, lines, age=0):
+		"""Write the status file of JOB; AGE seconds old."""
+		p = os.path.join(self.P, "docs", "agent-status", job + ".md")
+		put(p, "\n".join(lines) + "\n")
+		if age:
+			os.utime(p, (time.time() - age, time.time() - age))
+		return p
+
+	def age_registry(self, seconds):
+		"""Move every registry entry's `added` time SECONDS into the past."""
+		p = os.path.join(self.state, "procs.json")
+		with open(p) as f:
+			data = json.load(f)
+		old = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - seconds))
+		for e in data:
+			e["added"] = old
+		put_json(p, data)
+
+	def stalled_agent(self, job, owner="tester"):
+		"""A registered agent with a 25 minute old status file."""
+		self.run_k("claim", "tester")
+		self.run_k("agent-add", "--from", owner, job, "work", "--status", "docs/agent-status/%s.md" % job)
+		self.age_registry(3600)
+		self.status(job, ["- working"], age=1500)
+
+
+class TestWatchdogLiveSigns(Fx):
+	"""Watchdog: a quiet status file is not announced while the agent shows live signs."""
+	def test_quiet_agent_is_announced(self):
+		"""Check: quiet agent is announced."""
+		self.stalled_agent("quietjob")
+		rc, out = self.run_k("prompt-hook", stdin=PAYLOAD)
+		self.assertIn("WATCHDOG", out)
+		self.assertIn("quietjob", out)
+
+	def test_recent_work_file_suppresses_the_nag(self):
+		"""Check: recent work file suppresses the nag."""
+		self.stalled_agent("filejob")
+		d = os.path.join(self.P, "tools", "filejob")
+		os.makedirs(d)
+		put(os.path.join(d, "run.log"), "still going\n")
+		rc, out = self.run_k("prompt-hook", stdin=PAYLOAD)
+		self.assertNotIn("WATCHDOG", out)
+
+	def test_old_work_file_does_not_suppress_the_nag(self):
+		"""Check: old work file does not suppress the nag."""
+		self.stalled_agent("oldfilejob")
+		d = os.path.join(self.P, "tools", "oldfilejob")
+		os.makedirs(d)
+		f = os.path.join(d, "run.log")
+		put(f, "x\n")
+		os.utime(f, (time.time() - 1800, time.time() - 1800))
+		rc, out = self.run_k("prompt-hook", stdin=PAYLOAD)
+		self.assertIn("WATCHDOG", out)
+
+	def test_registered_live_process_suppresses_the_nag(self):
+		"""Check: registered live process suppresses the nag."""
+		self.stalled_agent("procjob")
+		pr = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+		self.addCleanup(pr.wait)
+		self.addCleanup(pr.kill)
+		self.run_k("proc-add", "--from", "tester", str(pr.pid), "procjob long test run")
+		rc, out = self.run_k("prompt-hook", stdin=PAYLOAD)
+		self.assertNotIn("WATCHDOG", out)
+
+	@unittest.skipUnless(shutil.which("ps"), "command lines come from `ps`, which this system lacks")
+	def test_command_line_naming_the_job_suppresses_the_nag(self):
+		"""Check: command line naming the job suppresses the nag."""
+		self.stalled_agent("cmdjob")
+		pr = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()", "/x/agents/cmdjob/kit"], stdin=subprocess.PIPE, cwd=self.P)
+		self.addCleanup(pr.wait)
+		self.addCleanup(pr.kill)
+		rc, out = self.run_k("prompt-hook", stdin=PAYLOAD)
+		self.assertNotIn("WATCHDOG", out)
+
+	def test_live_signs_expire_after_the_long_limit(self):
+		"""Check: live signs expire after the long limit."""
+		self.stalled_agent("longjob")
+		d = os.path.join(self.P, "tools", "longjob")
+		os.makedirs(d)
+		put(os.path.join(d, "run.log"), "x\n")
+		put_json(os.path.join(self.P, "session-master-kit", "session-master-config.json"), {"tooling": {"watchdog_live_minutes": 8}})
+		rc, out = self.run_k("prompt-hook", stdin=PAYLOAD)
+		self.assertIn("WATCHDOG", out)
+
+	def test_default_threshold_is_task_loop_stall_seconds(self):
+		"""A status file quiet for 10 minutes is not announced with the default 1200 s; a lower task_loop.stall_seconds announces it."""
+		self.stalled_agent("slowjob")
+		self.status("slowjob", ["- working"], age=600)
+		self.assertNotIn("WATCHDOG", self.run_k("prompt-hook", stdin=PAYLOAD)[1])
+		put_json(os.path.join(self.P, "session-master-kit", "session-master-config.json"), {"task_loop": {"stall_seconds": 300}})
+		self.assertIn("WATCHDOG", self.run_k("prompt-hook", stdin=PAYLOAD)[1])
+
+	def test_registered_cache_dir_or_transcript_suppresses_the_nag(self):
+		"""A recently changed registry `cache` dir or `transcript` file counts as a live sign."""
+		for key, make in (("cache", os.makedirs), ("transcript", lambda p: put(p, "x\n"))):
+			self.stalled_agent(key + "job")
+			path = os.path.join(self.T, key + "-path")
+			make(path)
+			reg = os.path.join(self.state, "procs.json")
+			with open(reg) as f:
+				data = json.load(f)
+			for e in data:
+				if e.get("agent") == key + "job":
+					e[key] = path
+			put_json(reg, data)
+			self.assertNotIn("WATCHDOG", self.run_k("prompt-hook", stdin=PAYLOAD)[1], key)
+
+	def test_missing_status_file_is_still_announced(self):
+		"""Check: missing status file is still announced."""
+		self.run_k("claim", "tester")
+		self.run_k("agent-add", "--from", "tester", "nofile", "work", "--status", "docs/agent-status/nofile.md")
+		self.age_registry(3600)
+		d = os.path.join(self.P, "tools", "nofile")
+		os.makedirs(d)
+		put(os.path.join(d, "run.log"), "x\n")
+		rc, out = self.run_k("prompt-hook", stdin=PAYLOAD)
+		self.assertIn("no status file", out)
+
+
+class TestDoneReportForwarding(Fx):
+	"""Final agent reports are posted once to the inbox of the current master."""
+	def inbox_text(self):
+		"""Return the full inbox listing of the fixture project."""
+		return self.run_k("inbox", "--full")[1]
+
+	def test_report_reaches_current_master_once(self):
+		"""Check: report reaches current master once."""
+		self.run_k("claim", "newmaster")
+		self.run_k("agent-add", "--from", "oldmaster", "jobx", "work", "--status", "docs/agent-status/jobx.md")
+		self.status("jobx", REPORT)
+		rc, out = self.run_k("status-all")
+		txt = self.inbox_text()
+		self.assertIn("AGENT jobx DONE", txt)
+		self.assertIn("CHECKS: tests pass", txt)
+		self.assertIn("agent-report", txt)
+		self.run_k("status-all")
+		self.run_k("prompt-hook", stdin=PAYLOAD)
+		self.assertEqual(self.inbox_text().count("AGENT jobx DONE"), 1)
+
+	def test_watchdog_hook_forwards_without_proc_wait(self):
+		"""Check: watchdog hook forwards without proc wait."""
+		self.run_k("claim", "newmaster")
+		self.run_k("agent-add", "--from", "oldmaster", "jobh", "work", "--status", "docs/agent-status/jobh.md")
+		self.status("jobh", ["- working", "STATUS: FAILED could not compile"])
+		self.run_k("prompt-hook", stdin=PAYLOAD)
+		txt = self.inbox_text()
+		self.assertIn("AGENT jobh FAILED", txt)
+		self.assertIn("STATUS: FAILED could not compile", txt)
+
+	def test_no_post_when_owner_is_master(self):
+		"""Check: no post when owner is master."""
+		self.run_k("claim", "newmaster")
+		self.run_k("agent-add", "--from", "newmaster", "joby", "work", "--status", "docs/agent-status/joby.md")
+		self.status("joby", REPORT)
+		self.run_k("status-all")
+		self.assertNotIn("AGENT joby", self.inbox_text())
+
+	def test_no_post_after_agent_done(self):
+		"""Check: no post after agent done."""
+		self.run_k("claim", "newmaster")
+		self.run_k("agent-add", "--from", "oldmaster", "jobz", "work", "--status", "docs/agent-status/jobz.md")
+		self.run_k("agent-done", "jobz", "--tokens", "10", "--model", "m", "--kind", "code")
+		self.status("jobz", REPORT)
+		self.run_k("status-all")
+		self.assertNotIn("AGENT jobz", self.inbox_text())
+
+	def test_old_finished_status_files_are_not_replayed(self):
+		"""Check: old finished status files are not replayed."""
+		self.run_k("claim", "newmaster")
+		self.run_k("agent-add", "--from", "oldmaster", "jobold", "work", "--status", "docs/agent-status/jobold.md")
+		self.status("jobold", REPORT, age=3 * 86400)
+		self.run_k("status-all")
+		self.assertNotIn("AGENT jobold", self.inbox_text())
+
+
+if __name__ == "__main__":
+	unittest.main(verbosity=2)

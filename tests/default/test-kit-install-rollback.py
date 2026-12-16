@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Installer self-test primitives. Complete installs run in live-install-transactions."""
+import atexit
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+SRC = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
+KIT = SRC / "session-master-kit"
+T = Path(tempfile.mkdtemp(prefix="kitinstroll-")).resolve()
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
+HOME, STATE = T / "home", T / "state"
+HOME.mkdir()
+LEDGER = T / "ledger.jsonl"
+LEDGER.write_text("{}\n")
+ENV = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_", "SESSION_MASTER", "MASTER_"))}
+ENV.update(HOME=str(HOME), USERPROFILE=str(HOME), SESSION_MASTER_DIR=str(STATE), MASTER_LEDGER_FILE=str(LEDGER), MASTER_NO_CAFFEINE="1",
+           MASTER_NO_STATS="1", PYTHONIOENCODING="utf-8")
+fails = 0
+
+
+def ok(cond, what):
+	"""Print PASS/FAIL for one check and count failures."""
+	global fails
+	print(("PASS " if cond else "FAIL ") + what)
+	if not cond:
+		fails += 1
+
+
+def source(name, version, files=None, append=None, remove=()):
+	"""Make a kit checkout NAME with VERSION: FILES {path: text} replaced or added, APPEND {path: text} added at the end, REMOVE deleted."""
+	kit = T / "src" / name / "session-master-kit"
+	shutil.copytree(KIT, kit, ignore=shutil.ignore_patterns("__pycache__", ".DS_Store", ".state"))
+	(kit / "VERSION").write_text(version + "\n")
+	for rel, text in (files or {}).items():
+		(kit / rel).parent.mkdir(parents=True, exist_ok=True)
+		(kit / rel).write_text(text, encoding="utf-8")
+	for rel, text in (append or {}).items():
+		with open(str(kit / rel), "a", encoding="utf-8") as f:
+			f.write(text)
+	for rel in remove:
+		(kit / rel).unlink()
+	return kit
+
+
+V1 = source("v1", "1.0.0", {"gone_later.py": '"""Old module."""\n'})
+
+os.environ.update({k: v for k, v in ENV.items() if k.startswith(("SESSION_MASTER", "MASTER_"))})
+sys.argv = ["master.py"]
+spec = importlib.util.spec_from_file_location("smk_rollback_master", str(V1 / "master.py"))
+M = importlib.util.module_from_spec(spec)
+sys.modules["smk_rollback_master"] = M
+spec.loader.exec_module(M)
+# ---- 9. the parts of the self-test on their own
+check = M._submod("install_check")
+sys.stdin = open(os.devnull)	# a hook script without a guard reads its event while it loads
+ok(check.load_modules(str(V1)) == [], "every module of a good kit loads")
+loose = T / "loose"
+(loose / "providers").mkdir(parents=True)
+(loose / "master.py").write_text("X = 1\n")
+(loose / "late.py").write_text("raise RuntimeError('late')\n")
+(loose / "script.py").write_text("import sys\nsys.exit(0)\n")
+(loose / "providers" / "base.py").write_text("B = 1\n")
+(loose / "providers" / "one.py").write_text("from provider_base import B\n")
+ok(check.load_modules(str(loose)) == [("late.py", "RuntimeError: late")], "a module that fails while it loads is named, a script that exits is not")
+(loose / "master.py").write_text("raise ValueError('no')\n")
+ok(check.load_modules(str(loose)) == [("master.py", "ValueError: no")], "a master.py that fails is the only cause named")
+(loose / "late.py").write_text("def broken(:\n")
+ok([n for n, r in check.load_modules(str(loose))] == ["late.py"], "a file that does not compile is the only cause named")
+ok(check.hook_event("agent-brief-hook.py", [], "p")["tool_name"] == "Agent" and check.hook_event("codex-patch-hook.py", [], "p")["tool_name"] == "apply_patch"
+   and check.hook_event("write-gate-hook.py", [], "p")["tool_name"] == "Bash", "each hook script gets an event of its tool")
+ok(check._judge_hook("write-gate-hook.py", "{broken").startswith("invalid JSON") and check._judge_hook("write-gate-hook.py", "text") == ""
+   and check._judge_hook("statusline.py", "{broken") == "" and check._judge_hook("write-gate-hook.py", '{"decision": "block"}').startswith("a harmless event"),
+   "the output of a hook is judged: broken JSON and a block fail, plain text and the status line pass")
+
+print("FAILS: %d" % fails)
+sys.exit(1 if fails else 0)

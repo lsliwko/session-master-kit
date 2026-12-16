@@ -1,0 +1,298 @@
+"""Dashboard routes with real fixture files and an in-memory HTTP handler."""
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import dashfix as F
+from dash_request import Client
+
+
+class Routes(unittest.TestCase):
+	"""No listener or background process. The fixture CLI and the dispatcher share a ledger."""
+
+	@classmethod
+	def setUpClass(cls):
+		"""Build and claim the private fixture project."""
+		F.build()
+		os.environ.update(F.ENV)
+		cls.client = Client(F.KIT)
+		cls.client.api.SNAPSHOT_MAX_AGE_S = float("inf")
+
+	def call(self, method, path, body=None, expected=200):
+		"""Check the JSON envelope before returning the data or error."""
+		headers = {"Content-Type": "application/json", "Origin": "http://127.0.0.1:8000"}
+		status, _, raw = self.client.request(method, "/api/v2" + path, headers, json.dumps(body).encode() if body is not None else b"")
+		self.assertEqual(status, expected, (path, raw[:300]))
+		reply = json.loads(raw)
+		self.assertEqual(reply["ok"], expected < 400)
+		return reply["data" if reply["ok"] else "error"]
+
+	def test_cli_write(self):
+		"""A cached list, CLI block, and direct detail agree before the lifetime expires."""
+		self.call("GET", "/questions")
+		F.cli("t-block", "1", "--on", "Q1", check=True)
+		detail = self.call("GET", "/questions/1")
+		listed = next(q for q in self.call("GET", "/questions")["open"] if q["id"] == 1)
+		self.assertEqual(detail["blocking_tasks"], [1])
+		self.assertEqual(listed["blocking_tasks"], [1])
+		self.call("POST", "/tasks/1/start", {}, 409)
+		self.call("POST", "/questions/1/answer", {"answer": "a"})
+		self.assertFalse(self.call("GET", "/questions/1")["open"])
+		self.assertEqual(self.call("GET", "/tasks/1")["state"], "idle")
+
+	def test_task_actions(self):
+		"""Create, pause, resume, close and reopen a task through the dispatcher."""
+		tid = self.call("POST", "/tasks", {"title": "New task"}, 201)["task_id"]
+		path = "/tasks/%s" % tid
+		self.call("POST", path + "/pause", {})
+		self.assertEqual(self.call("GET", path)["state"], "paused")
+		self.call("POST", path + "/resume", {})
+		self.call("POST", path + "/close", {"outcome": "invalid"}, 400)
+		self.call("POST", path + "/close", {"result": "finished"})
+		self.call("POST", path + "/start", {}, 409)
+		self.call("POST", path + "/reopen", {})
+		self.assertTrue(self.call("GET", path)["open"])
+		self.call("POST", "/tasks/999/start", {}, 404)
+
+	def test_preferences_and_guards(self):
+		"""Settings, conditional reads and validation use the same handler as the dashboard."""
+		self.call("PATCH", "/view-settings", {"theme": "dark"})
+		self.call("PATCH", "/view-settings", {"layout": {"order": ["tasks"]}})
+		self.assertEqual(self.call("GET", "/view-settings")["theme"], "dark")
+		self.call("PATCH", "/settings", {"unknown": True}, 400)
+		self.call("PATCH", "/view-settings", {"theme": "x" * 20000}, 413)
+		self.call("PUT", "/providers/claude/quota", {"remaining_pct": 50})
+		self.call("DELETE", "/providers/claude/quota")
+		self.call("GET", "/inbox?limit=0", expected=400)
+		self.call("GET", "/inbox?limit=5")
+		self.call("GET", "/panels?ids=tasks,questions")
+		status, headers, _ = self.client.request("GET", "/api/v2/meta")
+		self.assertEqual(status, 200)
+		self.assertEqual(self.client.request("GET", "/api/v2/meta", {"If-None-Match": headers["ETag"]})[0], 304)
+		self.assertEqual(self.client.request("POST", "/api/v2/tasks", {"Origin": "http://other.invalid"})[0], 403)
+
+	def test_page_and_settings(self):
+		"""Cover redirects, title, static assets and preference validation without a listener."""
+		get = self.client.request
+		self.assertEqual(get("GET", "/")[0], 302)
+		status, _, body = get("GET", "/v2/dashboard")
+		self.assertEqual(status, 200)
+		self.assertIn(os.path.basename(F.PROJ).encode(), body.split(b"</title>")[0])
+		self.assertEqual(get("GET", "/v2/assets/missing.js")[0], 404)
+		self.assertEqual(get("GET", "/favicon.ico")[0], 200)
+		self.assertEqual(get("GET", "/unknown")[0], 404)
+		self.assertEqual(get("GET", "/api/server-id", {"Host": "other.invalid"})[0], 403)
+		self.call("PATCH", "/settings", {"follow_master_only": True})
+		self.call("PATCH", "/settings", {"enabled_providers": ["claude"], "delegation_instructions": "Read first."})
+		self.call("PATCH", "/settings", {"provider_rules": []}, 422)
+		self.assertEqual(self.call("GET", "/sqlite/databases/rag%2Fcode.sqlite")["query_count"], 4)
+		self.call("GET", "/sqlite/databases/missing", expected=404)
+		self.call("GET", "/tasks")
+
+	def test_limits(self):
+		"""Validate the whole plan before writing. No provider or native settings are changed."""
+		ct = self.client.api.D.CT
+		model = "claude-opus-5-5"
+		route = "/providers/claude/context-limits"
+		rec = {"provider": "claude", "recommended": 240000, "recommended_soft": 180000}
+		with patch.object(ct, "load_tuned", return_value={"models": {model: rec}}), \
+		     patch.object(ct, "apply_limits") as apply, patch.object(ct, "native_window_update", return_value=None), \
+		     patch.object(ct, "mark_seen", return_value=[model]) as seen:
+			self.call("POST", "/providers/missing/context-limits", {}, 404)
+			for models in ({}, {"bad model": {}}, {"unknown": {"recommended": True}}, {model: {"hard": 1, "soft": 5}}):
+				self.call("POST", route, {"models": models}, 422)
+			apply.assert_not_called()
+			self.call("POST", route + "-seen", {})
+			seen.assert_called_once()
+			self.call("POST", route, {"models": {model: {"recommended": True}}})
+			self.assertEqual(apply.call_args[0][2:5], (model, 240000, 180000))
+
+	def test_comments_and_restart(self):
+		"""The server id and master fence must match before a comment or restart can run."""
+		api = self.client.api
+		ctx = {"server_id": "current", "command": ["python", "-I", "dashboard.py"]}
+		handler = Mock(headers={"Host": "localhost", "Origin": "http://localhost"})
+		body = {"server_id": "current", "fence": 7, "text": "comment"}
+		with patch("dashboard._master_env", return_value=({}, {"fence_token": 7})), \
+		     patch.object(api.subprocess, "run") as run, patch.object(api.D.M, "install_pending", return_value=False):
+			for bad in (dict(body, server_id="old"), dict(body, fence=5), dict(body, text="")):
+				with self.assertRaises(api.ApiError):
+					api.post_note_comment(ctx, bad, "MI-1", handler)
+			run.assert_not_called()
+			run.return_value.returncode = 0
+			self.assertEqual(api.post_note_comment(ctx, body, "MI-1", handler)[0], 201)
+			run.side_effect = OSError
+			with self.assertRaises(api.ApiError):
+				api.post_server_action(ctx, body, "restart", handler)
+			self.assertNotIn("after", ctx)
+			run.side_effect = None
+			self.assertEqual(api.post_server_action(ctx, body, "restart", handler)[0], 202)
+			self.assertEqual(ctx["after"], "restart")
+
+	def test_priority_and_block(self):
+		"""Priority changes, start and question linking use the fixture ledger."""
+		tid = self.call("POST", "/tasks", {"title": "Triage"}, 201)["task_id"]
+		path = "/tasks/%s/" % tid
+		self.assertEqual(self.call("POST", path + "prioritize", {})["importance"], "high")
+		self.call("POST", path + "start", {})
+		self.call("POST", path + "block-on-question", {}, 400)
+		self.call("POST", path + "block-on-question", {"title": "Decision", "text": "Proceed?"})
+		self.assertTrue(self.call("GET", path[:-1])["waits_for"])
+
+	def test_restart_observations(self):
+		"""A pending install breaks the sequence of two matching version reads."""
+		import dashboard as d
+		ctx = dict(kit_version="old", version_stamp=(), command=[], restarting=threading.Event(), shutting_down=Mock())
+		ctx["shutting_down"].is_set.return_value = False
+		clock = [0]
+
+		def advance(delay):
+			"""Advance the fake clock until four version checks have run."""
+			clock[0] += delay
+			return clock[0] > 120
+
+		ctx["shutting_down"].wait.side_effect = advance
+		server, attempted = Mock(), set()
+		with patch.object(d, "time") as timer, patch.object(d, "_kit_signature", return_value=("kit",)), \
+		     patch.object(d.M, "install_pending", side_effect=lambda: clock[0] == 60), \
+		     patch.object(d.M, "kit_version", return_value="new"), patch.object(d, "_check_restart") as check:
+			timer.monotonic.side_effect = lambda: clock[0]
+			d._watch_kit_files(server, ctx, attempted)
+			self.assertEqual(clock[0], 120)
+			check.assert_called_once()
+			server.shutdown.assert_called_once()
+			self.assertEqual(attempted, {"new"})
+
+	def test_port_search(self):
+		"""Try the remembered port first and skip occupied candidates without binding a socket."""
+		import dashboard as d
+		with patch.object(d, "_start_port", return_value=8000), \
+		     patch.object(d, "_DashboardServer", side_effect=[OSError, OSError, "server"]) as bind:
+			self.assertEqual(d._bind_server(None, None, remembered=8001), "server")
+			self.assertEqual([c[0][0][1] for c in bind.call_args_list], [8001, 8000, 8002])
+
+	def test_pending_requests(self):
+		"""Register a request before dispatch. Drain outstanding requests and publish readiness once."""
+		import dashboard as d
+		with patch.object(d.ThreadingHTTPServer, "__init__", return_value=None):
+			server = d._DashboardServer(None, None)
+		request = Mock()
+		with patch.object(d.ThreadingHTTPServer, "process_request") as start, \
+		     patch.object(d.ThreadingHTTPServer, "process_request_thread"):
+			start.side_effect = OSError
+			with self.assertRaises(OSError):
+				server.process_request(request, None)
+			self.assertFalse(server._active)
+			start.side_effect = None
+			server.process_request(request, None)
+			server.process_request_thread(request, None)
+			server.drain(0)
+			request.close.assert_not_called()
+			server.process_request(request, None)
+			request.shutdown.side_effect = OSError
+			server.drain(0)
+			request.close.assert_called_once()
+		ready = Path(F.TMP) / "ready"
+		server.ready = (str(ready), "next")
+		server.service_actions()
+		self.assertEqual(ready.read_text(), "next")
+		self.assertIsNone(server.ready)
+
+	def test_replacement_failure(self):
+		"""A failed replacement rebinds the original port, and both listeners are closed and drained."""
+		import dashboard as d
+		first, second = Mock(server_port=8123), Mock(server_port=8123)
+		second.serve_forever.side_effect = KeyboardInterrupt
+
+		def watch(target, args, daemon):
+			"""Request one version restart without launching a watcher."""
+			server, ctx, attempted = args
+			if server is first:
+				ctx["restart_version"] = "next"
+				ctx["restarting"].set()
+			else:
+				self.assertIn("failed", ctx["restart_error"])
+			return Mock()
+
+		with patch.object(d, "_bind_server", side_effect=[first, second]) as bind, \
+		     patch.object(d.PC, "start_replacement", side_effect=OSError("unavailable")) as replace, \
+		     patch.object(d.PC, "exec_replace") as execute, patch.object(d.M, "install_pending", return_value=False), \
+		     patch.dict(d.M.CONFIG, dashboard_auto_restart=True), patch.dict(os.environ, SESSION_MASTER_DASHBOARD_AUTO_RESTART="1"), \
+		     patch.object(d.threading, "Thread", side_effect=watch):
+			self.assertEqual(d.main(["--port", "8123"]), 0)
+			self.assertEqual(replace.call_args[0][0][-2:], ["--port", "8123"])
+			execute.assert_not_called()
+			self.assertTrue(bind.call_args[1]["restoring"])
+			for server in (first, second):
+				server.drain.assert_called_once()
+				server.server_close.assert_called_once()
+			self.assertFalse((Path(F.KIT) / ".state" / "dashboard-8123.pid").exists())
+
+	def test_existing_server(self):
+		"""A remembered port is only a hint. A live PID must also serve this project."""
+		import dashboard as d
+		with patch.object(d, "KIT_DIR", F.TMP), patch.object(d.PC, "pid_alive", return_value=True), \
+		     patch.object(d.PC, "command_line_of", return_value="dashboard.py"), patch("urllib.request.urlopen") as get:
+			state = Path(F.TMP) / ".state"
+			state.mkdir(exist_ok=True)
+			marker = state / "dashboard-8012.pid"
+			marker.write_text("123")
+			response = get.return_value.__enter__.return_value
+			response.read.return_value = b'{"data":{"project":"other","project_key":"other"}}'
+			self.assertIsNone(d.running_dashboard())
+			self.assertIn("other", d._port_holder(8012))
+			response.read.return_value = json.dumps({"data": {"project_key": d.PC.folder_key(d.M.PROJECT)}}).encode()
+			self.assertEqual(d.running_dashboard(), (8012, 123))
+			with patch.object(d, "serve") as serve:
+				self.assertEqual(d.main([]), 0)
+				serve.assert_not_called()
+			port = state / "dashboard-port"
+			for value, expected in (("bad", None), ("65536", None), ("8012", 8012)):
+				port.write_text(value)
+				self.assertEqual(d._last_port(str(port)), expected)
+			get.side_effect = OSError
+			self.assertIsNone(d.running_dashboard())
+			self.assertEqual(d._port_holder(8012), "")
+
+	def test_kit_signature(self):
+		"""Only installed Python files affect the restart check. Compile the observed source before startup."""
+		import dashboard as d
+		root = Path(F.TMP) / "watch"
+		(root / ".state").mkdir(parents=True)
+		source = root / "app.py"
+		source.write_text("pass")
+		(root / ".state" / "temp.py").write_text("ignored")
+		with patch.object(d, "KIT_DIR", str(root)), patch.object(d.subprocess, "run") as run:
+			files = d._kit_signature()
+			self.assertEqual([p for p, _, _ in files], [str(source)])
+			d._check_restart(["fixture"], files)
+			self.assertEqual(run.call_args[0][0], ["fixture", "--json"])
+			source.write_text("def broken(:")
+			with self.assertRaises(SyntaxError):
+				d._check_restart(["fixture"], d._kit_signature())
+			run.assert_called_once()
+
+	def test_pending_asset_bytes(self):
+		"""A CRLF asset is served byte for byte until the install is complete."""
+		api = self.client.api
+		asset = Path(F.TMP) / "fixture.js"
+		original = b"one\r\ntwo\r\n"
+		asset.write_bytes(original)
+		with patch.dict(api._PAGE_FILES, {"app.js": str(asset)}), patch.object(api.D.M, "install_pending", return_value=False) as pending:
+			version, files = api._page_assets()
+			self.assertEqual(files["app.js"], original)
+			pending.return_value = True
+			asset.write_bytes(original + b"three")
+			self.assertEqual(api._page_assets()[0], version)
+			self.assertEqual(self.client.request("GET", "/v2/assets/app.js")[2], original)
+			pending.return_value = False
+			self.assertNotEqual(api._page_assets()[0], version)
+
+
+if __name__ == "__main__":
+	unittest.main(argv=[sys.argv[0]])

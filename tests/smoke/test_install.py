@@ -1,0 +1,55 @@
+"""Python-only checks for platform imports and a fresh installation."""
+import ast
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+KIT = ROOT / "session-master-kit"
+PYTHON = [sys.executable, "-I", "-X", "utf8"]
+
+
+class Install(unittest.TestCase):
+	"""Check the checkout and its installed command."""
+	def test_syntax(self):
+		"""Compile without importing modules or writing bytecode into the checkout."""
+		for folder in (KIT, ROOT / "tests", ROOT / "examples"):
+			for path in folder.rglob("*.py"):
+				compile(path.read_bytes(), str(path), "exec")
+
+	def test_platform_imports(self):
+		"""Platform-specific modules must be imported behind a guard."""
+		bad = []
+		for folder in (KIT, ROOT / "examples"):
+			for path in folder.rglob("*.py"):
+				for node in ast.parse(path.read_bytes(), filename=str(path)).body:
+					if isinstance(node, ast.Import):
+						names = [alias.name for alias in node.names]
+					elif isinstance(node, ast.ImportFrom):
+						names = [node.module]
+					else:
+						continue
+					if {"fcntl", "msvcrt"}.intersection(names):
+						bad.append("%s:%d" % (path.relative_to(ROOT), node.lineno))
+		if bad:
+			raise ValueError("unguarded platform imports in " + ", ".join(bad))
+
+	def test_install(self):
+		"""Exercise the installed CLI without the full process-table self-test."""
+		with tempfile.TemporaryDirectory(prefix="kit smoke ") as tmp:
+			project = Path(tmp) / "project"
+			project.mkdir()
+			env = {k: v for k, v in os.environ.items() if not k.startswith(("SESSION_MASTER_", "CLAUDE_", "MASTER_"))}
+			env.update(PATH="", HOME=tmp, USERPROFILE=tmp, SESSION_MASTER_PROJECT_DIR=str(project),
+			           SESSION_MASTER_DIR=str(Path(tmp) / "state"), MASTER_NO_CAFFEINE="1")
+			subprocess.run(PYTHON + [KIT / "master.py", "install", project, "--no-self-test"], cwd=project, env=env, check=True, timeout=150)
+			cmd = PYTHON + [project / KIT.name / "master.py"]
+			for arg in ("q-list", "t-list"):
+				subprocess.run(cmd + [arg], cwd=project, env=env, check=True, timeout=30)
+			version = subprocess.check_output(cmd + ["version"], cwd=project, env=env, timeout=30).decode().strip()
+			print(version)
+			if version != (ROOT / "VERSION").read_text(encoding="ascii").strip():
+				raise ValueError("installed version does not match VERSION")

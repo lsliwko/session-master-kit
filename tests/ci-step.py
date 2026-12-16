@@ -7,6 +7,8 @@ import subprocess, sys
 def main():
     """Run the command; on timeout kill the tree (taskkill /T on Windows) and return 124."""
     limit, cmd = int(sys.argv[1]), sys.argv[2:]
+    if sys.platform == "win32" and cmd[0].lower().endswith(".bat"):
+        cmd = ["cmd.exe", "/d", "/c"] + cmd
     p = subprocess.Popen(cmd)
     try:
         return p.wait(timeout=limit)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration checks for everything with an external dependency (provider CLIs, GitHub, Ollama, process table, git, sockets).
+"""Integration checks for external dependencies, long tests and timing-sensitive scenarios (real sockets, process lifetimes, deadlines and load).
 
 Run by hand on a developer machine before every release; NOT part of tests/test-kit.sh and NOT run by CI.
 Usage: python3 -I tests/integration/run.py [--list] [--only NAME[,NAME]] [--json] [--timeout S] [--project DIR]
@@ -61,6 +61,13 @@ def run_one(name, fn, timeout):
 			box["r"] = ("FAIL", str(ex))
 		except Exception as ex:
 			box["r"] = ("FAIL", "%s: %s" % (type(ex).__name__, ex))
+	# A sandboxed check owns its process group. Let it reap the children before returning.
+	if hasattr(fn, "process_timeout"):
+		if timeout is not None:
+			fn.process_timeout = timeout
+		work()
+		return box["r"]
+	timeout = 60 if timeout is None else timeout
 	t = threading.Thread(target=work, daemon=True)
 	t.start()
 	t.join(timeout)
@@ -73,9 +80,11 @@ def main():
 	ap.add_argument("--list", action="store_true")
 	ap.add_argument("--only")
 	ap.add_argument("--json", action="store_true")
-	ap.add_argument("--timeout", type=int, default=60)
+	ap.add_argument("--verbose", action="store_true", help="show the output of each sandboxed scenario")
+	ap.add_argument("--timeout", type=int, default=None)
 	ap.add_argument("--project")
 	a = ap.parse_args()
+	itlib.VERBOSE = a.verbose and not a.json
 	itlib.configure(a.project or os.environ.get("SESSION_MASTER_PROJECT_DIR") or itlib.ROOT)
 	discover()
 	names = [n for n, _ in CHECKS]

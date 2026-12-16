@@ -1,0 +1,63 @@
+"""Live scenarios for test-kit-platform-compat.py. Run via integration/run.py."""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cases
+
+base = cases.fixture("test-kit-platform-compat")
+PC = base.PC
+SLEEP = base.SLEEP
+signal = base.signal
+subprocess = base.subprocess
+tempfile = base.tempfile
+time = base.time
+
+
+class RealProcesses(base.RealProcesses):
+	"""Exercise detached processes and process group shutdown."""
+	def test_spawn_detached_and_stop(self):
+		"""spawn_detached returns the pid of a live child whose parent is init; terminate stops it."""
+		with tempfile.TemporaryDirectory() as d:
+			pid = PC.spawn_detached(SLEEP, os.path.join(d, "out.log"))
+			try:
+				self.assertTrue(PC.pid_alive(pid))
+				self.assertTrue(PC.pid_running(pid))
+				deadline = time.time() + 5
+				row = None
+				while time.time() < deadline:
+					row = PC.process_row(pid)
+					if row and row["ppid"] == 1:
+						break
+					time.sleep(0.1)
+				self.assertTrue(row and PC.parent_gone(row))
+			finally:
+				PC.stop_process(pid)
+			deadline = time.time() + 5
+			while time.time() < deadline and PC.process_row(pid):
+				time.sleep(0.1)
+			self.assertIsNone(PC.process_row(pid))
+
+	def test_kill_tree_kills_group(self):
+		"""kill_tree stops a child started with group_kwargs together with its own child."""
+		code = "import subprocess,sys,time\nc=subprocess.Popen([sys.executable,'-I','-c','import time;time.sleep(60)'])\nprint(c.pid,flush=True)\ntime.sleep(60)"
+		proc = subprocess.Popen([sys.executable, "-I", "-c", code], stdout=subprocess.PIPE, **PC.group_kwargs())
+		grand = int(proc.stdout.readline())
+		try:
+			PC.kill_tree(proc)
+			proc.wait(timeout=5)
+			deadline = time.time() + 5
+			while time.time() < deadline and PC.pid_alive(grand) and PC.process_row(grand):
+				time.sleep(0.1)
+			self.assertIsNone(PC.process_row(grand))
+		finally:
+			proc.stdout.close()
+			try:
+				os.kill(grand, signal.SIGKILL)
+			except OSError:
+				pass
+
+
+if __name__ == "__main__":
+	cases.run(RealProcesses)

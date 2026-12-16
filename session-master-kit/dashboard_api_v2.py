@@ -104,6 +104,15 @@ def _provider_list():
 
 # ---- snapshot and versions ----
 
+def _check_ledger():
+	"""Discard both snapshots after a CLI write. Called with the memo lock held, before starting a read."""
+	stamp = D._file_sig(D.M.ledger_path(), D.M.q_path(), D.M.t_path())
+	if stamp != _MEMO.get("ledger"):
+		_MEMO["ledger"] = stamp
+		_MEMO["snap"] = _MEMO["live"] = None
+		_MEMO["writes"] += 1
+
+
 def _memo(name, at):
 	"""The reused snapshot NAME ("snap" or "live") while it is younger than SNAPSHOT_MAX_AGE_S, else None. The caller holds the lock."""
 	return _MEMO[name] if _MEMO[name] is not None and time.time() - _MEMO[at] < SNAPSHOT_MAX_AGE_S else None
@@ -113,6 +122,7 @@ def _snapshot():
 	"""The dashboard snapshot, reused for SNAPSHOT_MAX_AGE_S so one refresh round computes it once. The live part read just before
 	is not collected again."""
 	with _MEMO["lock"]:
+		_check_ledger()
 		snap, live, writes = _memo("snap", "at"), _memo("live", "live_at"), _MEMO["writes"]
 	if snap is not None:
 		return snap
@@ -131,6 +141,7 @@ def _live_snapshot():
 	for a statistics computation."""
 	with _MEMO["live_lock"]:	# requests that arrive together share one collection
 		with _MEMO["lock"]:
+			_check_ledger()
 			snap, writes = _memo("snap", "at") or _memo("live", "live_at"), _MEMO["writes"]
 		if snap is None:
 			snap = D.live_snapshot()
@@ -398,7 +409,8 @@ def _panel_tasks(snap, _args):
 
 def _panel_questions(snap, _args):
 	"""Open questions."""
-	return {"open": [{k: v for k, v in q.items() if k != "fields"} for q in snap.get("questions_detail") or []]}
+	return {"open": [{k: v for k, v in q.items() if k != "fields"} for q in snap.get("questions_detail") or []],
+	        "other": snap.get("other_questions") or []}
 
 
 def _panel_notes(snap, _args):
@@ -511,7 +523,7 @@ _PANEL_VIEW_OPTIONS = {
 	"providers": {"showAll": bool, "settingsOpen": bool, "showUsage": bool},
 	"usage-recent": _USAGE_VIEW_OPTIONS, "usage-history": _USAGE_VIEW_OPTIONS,
 	"activities": {"range": ("24h", "7d", "30d", "all"), "model": "digest"},
-	"tasks": {"group": ("active", "waiting", "paused", "prerelease", "all"), "project": "digest",
+	"tasks": {"group": ("active", "question", "waiting", "paused", "prerelease", "all"), "project": "digest",
 	          "onlyProvider": "providers", "showRecent": bool, "recentOpen": bool, "recentLimit": int, "hidePaused": bool},
 	"processes": {"runningOnly": bool, "doneOpen": bool},
 }
@@ -694,7 +706,15 @@ def _find_task(snap, tid):
 
 def get_task(_ctx, _query, tid):
 	"""One task with history, field table, open flag and the CLI command that reports progress for it."""
-	task, is_open = _find_task(_live_snapshot(), tid)
+	snap = _live_snapshot()
+	task, is_open = _find_task(snap, tid)
+	# Archived answers have no row in the live Questions panel. Resolve them only on opening the task.
+	missing = set(task.get("answered_questions") or [])
+	if missing:
+		missing.difference_update(q["id"] for q in snap.get("other_questions") or [])
+		if missing:
+			archived = D.M._submod("ledger").archived_questions(missing)
+			task = dict(task, archived_question_projects={str(n): D.M.q_field(b, "Project") or _repo_name() for n, b in archived.items()})
 	try:
 		trace = D.M._submod("task_trace").trace(int(task.get("id")))
 	except Exception:
@@ -708,15 +728,23 @@ def get_tasks(_ctx, _query):
 	return _panel_tasks(_live_snapshot(), [])
 
 
-def _find_question(qid):
+def _find_question(qid, detail=None):
 	"""Reload an open, answered or archived question by number."""
 	n = _parse_id(qid, "Q")
-	_, opened, answered = D.M.q_load()
+	ledger = D.M._submod("ledger")
+	opened, answered, author, threads = ledger.question_snapshot()
+	if detail is not None:
+		detail.update(threads.get(n, {}))
+	if n in author:
+		return author[n], False
 	for blocks, is_open in ((opened, True), (answered, False)):
 		for block in blocks:
 			if D.M.q_num(block) == n:
 				return block, is_open
-	block = D.M._submod("ledger").archived_questions({n}).get(n)
+	block = ledger.archived_questions({n}, threads).get(n)
+	if detail is not None:
+		detail.update(threads.get(n, {}))
+		detail["archived"] = True
 	if block is not None:
 		return block, False
 	raise ApiError(404, "not_found", "question Q%d not found" % n)
@@ -724,17 +752,21 @@ def _find_question(qid):
 
 def get_question(_ctx, _query, qid):
 	"""One question, its picture metadata and any available answer controls."""
-	block, is_open = _find_question(qid)
+	thread = {}
+	block, is_open = _find_question(qid, thread)
 	ledger = D.M._submod("ledger")
 	impact = ledger.question_task_waits().get(D.M.q_num(block), ()) if is_open else ()
 	q = D._question_detail(block, impact)
+	q.update({key: thread[key] for key in ("starter", "turn", "messages", "revision")})
+	q["fields"] = [f for f in q["fields"] if f["key"] != "Conversation"]
 	pictures = [row for row, _ in ledger.q_picture_entries(block, dimensions=True)]
 	options = []
 	if is_open:
 		for opt in re.findall(r"\([a-z]\)\s*[^()\n;]+", q["question"], re.I)[:6]:
 			options.append(re.sub(r"[?.!,;\s]+$", "", opt.strip()))
 	cli = f'python3 -I session-master-kit/master.py q-answer {q["id"]} "answer text"' if is_open else ""
-	return dict(q, open=is_open, has_pictures=bool(pictures), pictures=pictures, options=options, cli=cli)
+	return dict(q, open=is_open, can_set_project=ledger.ledger_mode() and not thread.get("archived"),
+	            has_pictures=bool(pictures), pictures=pictures, options=options, cli=cli)
 
 
 def get_question_picture(_ctx, query, qid, index):
@@ -776,6 +808,26 @@ def get_inbox(_ctx, query):
 	picked = [x for x in items if flt == "all" or (flt == "unread") == x["unread"]]
 	total = len(picked)
 	return {"items": picked[::-1][:int(raw)], "counts": counts, "total": total, "filter": flt, "limit": int(raw)}
+
+
+def get_agent_messages(_ctx, query, name):
+	"""Return the forwarding policy and history for one run, including after completion."""
+	data = D.M._submod("agent_messages").detail(urllib.parse.unquote(name), query.get("run_id", [None])[0])
+	if not data:
+		raise ApiError(404, "not_found", "Unknown agent run.")
+	return data
+
+
+def post_agent_message(_ctx, body, name):
+	"""Only queue here. The master confirms the actual host action through the CLI."""
+	if set(body) != {"run_id", "mode", "text"} or not all(isinstance(v, str) for v in body.values()):
+		raise ApiError(400, "bad_request", "Provide run_id, mode and text as strings.")
+	job = urllib.parse.unquote(name)
+	data = get_agent_messages(None, {}, name)
+	if not data["running"] or any(body[k] != data[k] for k in ("run_id", "mode")):
+		raise ApiError(409, "conflict", "Agent changed or stopped. Reopen its details before sending.")
+	status, result = _result(*D._agent_message_write(job, body), status=201)
+	return status, dict(result, **D.M._submod("agent_messages").detail(job, body["run_id"]))
 
 
 def get_agent_output(_ctx, _query, name):
@@ -897,12 +949,34 @@ def post_task_action(_ctx, body, tid, action):
 	return _result(*D._close_task(n, outcome=outcome, result=body.get("result") or ""))
 
 
+def post_question(_ctx, body):
+	"""Create an author question on the shared sequence."""
+	if set(body) - {"text", "project"} or ("project" in body and not isinstance(body["project"], str)):
+		raise ApiError(400, "bad_request", "Provide text and an optional project")
+	return _result(*D._question_write("ask", text=body.get("text"), project=body.get("project")), status=201)
+
+
 def post_question_action(_ctx, body, qid, action):
-	"""answer | close an open question."""
-	get_question(None, None, qid)	# 404 for an unknown question
-	if action == "answer":
-		return _result(*D._answer_question(qid, body.get("answer")))
-	return _result(*D._close_question(qid, reason=body.get("reason") or ""))
+	"""Check the visible turn here and again under the ledger lock in the writer."""
+	q = get_question(None, None, qid)
+	rev = body.get("revision", q["revision"])
+	if type(rev) is not int or rev != q["revision"]:
+		raise ApiError(409, "conflict", "Question changed. Read the latest messages before sending.")
+	if action == "project" and q["can_set_project"]:
+		if set(body) != {"project", "revision"} or not isinstance(body["project"], str):
+			raise ApiError(400, "bad_request", "Provide a project and the current revision")
+		return _result(*D._question_write("set", q["id"], project=body["project"], revision=rev))
+	if q["starter"] == "author":
+		if action == "followup" and q["turn"] in ("answered", "closed") and not set(body) - {"text", "revision"}:
+			return _result(*D._question_write(action, q["id"], body.get("text"), revision=rev))
+		if action == "close" and q["turn"] == "answered" and not set(body) - {"revision"}:
+			return _result(*D._question_write(action, q["id"], revision=rev))
+	elif q["open"]:
+		if action == "answer":
+			return _result(*D._answer_question(qid, body.get("answer"), rev))
+		if action == "close":
+			return _result(*D._close_question(qid, reason=body.get("reason") or "", revision=rev))
+	raise ApiError(409, "conflict", "This action is unavailable for the current question.")
 
 
 def patch_settings(_ctx, body):
@@ -1080,9 +1154,10 @@ ROUTES = (
 	("PATCH", r"/tasks/" + _SEG, patch_task),
 	("POST", r"/tasks/" + _SEG + r"/(start|pause|resume|prioritize|reopen|close|block-on-question)", post_task_action),
 	("GET", r"/questions", get_questions),
+	("POST", r"/questions", post_question),
 	("GET", r"/questions/" + _SEG, get_question),
 	("GET", r"/questions/" + _SEG + r"/pictures/" + _SEG, get_question_picture),
-	("POST", r"/questions/" + _SEG + r"/(answer|close)", post_question_action),
+	("POST", r"/questions/" + _SEG + r"/(answer|close|followup|project)", post_question_action),
 	("PATCH", r"/settings", patch_settings),
 	("PUT", r"/providers/" + _SEG + r"/quota", put_quota),
 	("DELETE", r"/providers/" + _SEG + r"/quota", delete_quota),
@@ -1091,6 +1166,8 @@ ROUTES = (
 	("POST", r"/notes/" + _SEG + r"/comments", post_note_comment),
 	("GET", r"/inbox", get_inbox),
 	("GET", r"/agents/" + _SEG + r"/output", get_agent_output),
+	("GET", r"/agents/" + _SEG + r"/messages", get_agent_messages),
+	("POST", r"/agents/" + _SEG + r"/messages", post_agent_message),
 	("GET", r"/sqlite/databases/(.+)", get_database),
 	("GET", r"/index/(code|docs)", get_index),
 	("GET", r"/index/(code|docs)/status", get_index_status),

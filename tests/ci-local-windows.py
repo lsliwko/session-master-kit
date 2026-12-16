@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def windows_steps(text):
-    """Return [(name, [commands], informational)] of the `windows` job's python steps in the workflow text."""
+    """Return [(name, [commands], informational)] of the `windows` job's test steps in the workflow text."""
     m = re.search(r"(?ms)^  windows:\n(.*?)(?=^  \w[\w-]*:\n|\Z)", text)
     block = m.group(1) if m else ""
     steps = []
@@ -29,7 +29,7 @@ def windows_steps(text):
         cmds = []
         for ln in lines:
             ln = ln.strip()
-            if ln.startswith("python"):
+            if ln.startswith(("python", "tests.bat ")):
                 cmds.append(re.sub(r"\s+2>&1\s*\|.*$", "", ln))
         if cmds:
             steps.append((name.group(1).strip(), cmds, "continue-on-error: true" in chunk))

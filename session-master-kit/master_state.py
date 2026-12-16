@@ -104,7 +104,7 @@ def infer_tasks(name, what=""):
 	return (nums, src) if nums else ([], None)
 
 
-def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False, tasks=None, work_dir=None, job_kind=None, fresh=False, provider=None, model=None, effort=None):
+def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False, tasks=None, work_dir=None, job_kind=None, fresh=False, provider=None, model=None, effort=None, prompt=""):
 	"""tasks (10.2.0): task numbers the agent works on; kept from an earlier entry of the same agent when not given, else read from the
 	job name or the description (infer_tasks; entry field tasks_from). job_kind: the brief's kind (agent-done default kind).
 	work_dir: absolute path of the agent's work folder (`archive` removes it); kept from an earlier entry when not given.
@@ -150,6 +150,11 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 		wd = work_dir or next((p["work_dir"] for p in prev if p.get("work_dir")), None)
 		if wd:
 			entry["work_dir"] = wd
+		source = _submod("agent_metadata").Sources()
+		provider, model, jk = source.resolve({}, entry, prompt=prompt, use_transcript=False)
+		for key, value in (("provider", provider), ("brief_model", model), ("job_kind", jk)):
+			if value:
+				entry[key] = value
 		procs.append(entry)
 		write_procs(procs)
 	if not quiet:
@@ -209,7 +214,7 @@ def finish_agent(job, reason, line=None, **event):
 
 	REASON and what it records in the registry entry:
 	  "agent-done"   done + ended (an existing end time stays)
-	  "status file"  the same + done_by / final; only when the status file ends with a final STATUS line and the entry is not done
+	  "status file"  the same + done_by / final; only when the latest STATUS is final and the entry is not done
 	  "archived"     nothing more (the caller has set the `archived` stamp)
 	  "orphaned"     ended + orphaned, only when the session is gone; the work is not finished, so no event and no marker
 	Then the file claims under the job name and the agent id are released, LINE is printed and the `agent_done` plugin event (fields
@@ -244,6 +249,11 @@ def finish_agent(job, reason, line=None, **event):
 				if final:
 					e.update(done_by=reason, final=final)
 				e["done"] = True
+				provider, model_id, kind = _submod("agent_metadata").Sources().resolve(
+					{key: event.get(key) for key in ("provider", "model_id", "model", "kind", "tasks", "tokens")}, e)
+				for key, value in (("provider", provider), ("model_id", model_id), ("job_kind", kind)):
+					if value:
+						e[key] = value
 				if e.pop("orphaned", None):
 					e.pop("ended", None)	# an orphaned agent that resumed and finished: the end is now, not the time it was orphaned
 					e.pop("announced", None)
@@ -315,15 +325,16 @@ def token_ledger_append(name, row, tasks=None, dedupe=True):
 			old["tasks"] = list(tasks)
 			sf.rewrite_jsonl(LEDGER, [p if p is not None else raw for _, p, raw in rows])
 		if old and row:
+			current = agent_runs([dict(p) for _, p, _ in rows if p and p.get("agent") == name])[-1]
+			known = _submod("agent_metadata").known
 			feedback = {k: row[k] for k in ("result", "rework", "note") if k in row}
-			if "tokens" not in old and "tokens" in row:
+			for key in ("provider", "model", "model_id", "kind"):
+				if known(row.get(key)) and not known(current.get(key)):
+					feedback[key] = row[key]
+			if "tokens" not in current and "tokens" in row:
 				feedback["tokens"] = row["tokens"]
-			if feedback:
-				current = agent_runs([dict(p) for _, p, _ in rows if p and p.get("agent") == name])[-1]
-				if "tokens" in current:
-					feedback.pop("tokens", None)
-				if any(current.get(k) != v for k, v in feedback.items()):
-					sf.append_jsonl(LEDGER, [dict(time=row["time"], agent=name, event="verdict", feedback=feedback)])
+			if any(current.get(k) != v for k, v in feedback.items()):
+				sf.append_jsonl(LEDGER, [dict(time=row["time"], agent=name, event="verdict", feedback=feedback)])
 		return old
 
 
@@ -378,15 +389,15 @@ def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None
 		old = token_ledger_append(name, None, tasks, dedupe)
 		if old and "tokens" in old:
 			tokens, model, from_stats = int(old.get("tokens", 0)), model or old.get("model"), False
-	if kind is None and (reg or tasks):	# the brief's kind, else the category of the first linked task
-		kind = next((e["job_kind"] for e in reversed(reg) if e.get("job_kind")), None) or task_category(tasks)
 	entry = reg[-1] if reg else {}
-	model = model or entry.get("brief_model")
+	metadata = _submod("agent_metadata")
+	provider, model_id, kind = metadata.Sources().resolve(
+		dict(agent=name, model=model, kind=kind, tasks=tasks, tokens=tokens, agent_id=stats_key), entry)
+	model = metadata.known(model, model_id, entry.get("brief_model")) or None
 	record = tokens is not None or model is not None or result is not None or note is not None or rework is not None
-	model_id = resolve_model_id(name, model) if record or tasks else None
 	if record:
-		provider = entry.get("provider") or P.infer_provider_from_model(model_id or model) or session_provider()
-		row = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "agent": name, "provider": provider or "?", "model": model or "?", "kind": kind or "?"}
+		row = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "agent": name, "provider": provider or "?",
+		       "model": model or "?", "kind": kind or "?"}
 		effort = entry.get("launch_effort", entry.get("brief_effort"))
 		if effort:
 			row["effort"] = effort
@@ -406,6 +417,8 @@ def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None
 			row["seconds"] = seconds	# 10.2.0
 		if model_id and model_id != model:
 			row["model_id"] = model_id	# 10.2.0
+		if entry.get("agent_id"):
+			row["agent_id"] = entry["agent_id"]
 		if from_stats and stats_key:
 			row["from_stats"] = True	# the dashboard counts the matching session-stats row once
 			row["agent_id"] = stats_key
@@ -423,7 +436,8 @@ def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None
 		ledger_name = "%s handoff %s" % (handoff["agent"], handoff.get("agent_id") or time.strftime("%m%d-%H%M%S", time.localtime(stopped)))
 		print(line + handoff_hint(handoff))
 	else:
-		finish_agent(name, "agent-done", line, tokens=int(tokens) if tokens is not None else None, model=model, kind=kind, tasks=tasks)
+		finish_agent(name, "agent-done", line, tokens=int(tokens) if tokens is not None else None, model=model, kind=kind or None,
+		             provider=provider or None, model_id=model_id or None, tasks=tasks)
 	if tasks:
 		if tokens is None:
 			print("tasks %s: no token count known (no --tokens, nothing in the stats ledger); add it with `master.py t-tokens %s TOKENS --agent %s`"
@@ -453,6 +467,15 @@ def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None
 	except Exception:
 		pass
 
+
+
+def active_agent(e, state=None):
+	"""The dashboard and message writer must agree even when a paused worker's owner is still alive."""
+	return (e.get("kind") == "agent" and not e.get("archived") and not e.get("idle") and
+	        (state or agent_state(e)) == "RUNNING" and
+	        str(e.get("state") or "running").upper() in ("RUNNING", "ACTIVE", "WORKING", "IN_PROGRESS") and
+	        not re.match(r"^STATUS:\s*(IDLE|PAUSED|BLOCKED|WAITING|STOPPED|CANCELLED|ARCHIVED|DONE|FAILED|PARTIAL)\b",
+	                     status_last(e.get("status")), re.I))
 
 
 def agent_state(e):
@@ -494,17 +517,14 @@ def _status_lines(p, nbytes=16384):
 
 
 def status_final(p):
-	"""The `STATUS: DONE|FAILED ...` line when it is the LAST non-empty line of the status file, else None."""
-	lines = [l for l in _status_lines(p) if l.strip()]
-	if lines and STATUS_FINAL.match(lines[-1].strip()):
-		return lines[-1].strip()
-	return None
+	"""Return the latest STATUS line if it declares the agent finished."""
+	line = PC.latest_agent_status(status_abspath(p))
+	return line if line and STATUS_FINAL.match(line) else None
 
 
 def status_handoff(p):
-	"""True when the last non-empty line of the status file P (trailing `TOKENS:` lines ignored) is `STATUS: HANDOFF`."""
-	lines = [l.strip() for l in _status_lines(p) if l.strip() and not l.strip().startswith("TOKENS:")]
-	return bool(lines) and re.match(r"STATUS: HANDOFF\b", lines[-1]) is not None
+	"""True when the latest STATUS declares a handoff."""
+	return bool(re.match(r"STATUS: HANDOFF\b", PC.latest_agent_status(status_abspath(p)) or ""))
 
 
 def _status_mtime(e):
@@ -522,13 +542,12 @@ def handoff_hint(e):
 
 def status_last(p):
 	"""Last `STATUS:` line, else last non-empty (log) line of the status file."""
-	lines = [l.strip() for l in _status_lines(p) if l.strip()]
-	st = [l for l in lines if l.startswith("STATUS:")]
-	return (st[-1] if st else (lines[-1] if lines else "")) [:140]
+	line = PC.latest_agent_status(status_abspath(p))
+	return (line or next((l.strip() for l in reversed(_status_lines(p)) if l.strip()), ""))[:140]
 
 
 def sync_status_done():
-	"""Mark agents whose status file ends with `STATUS: DONE|FAILED` as done (like agent-done); returns the newly marked entries."""
+	"""Mark agents whose latest STATUS is DONE, FAILED or PARTIAL and return the newly marked entries."""
 	procs = read_procs()
 	owners = {l.get("owner") for l in read_file_locks(prune=False).values() if isinstance(l, dict)} - {None, ""}
 	for e in procs:	# claims left behind when the lease was missed after the agent was marked done
@@ -562,7 +581,7 @@ def done_report_text(e, n=6):
 
 
 def forward_done_reports(hours=6):
-	"""Post the final report of each agent whose status file ends with `STATUS: DONE|FAILED` (changed within HOURS) to the inbox of the
+	"""Post the final report of each agent whose latest STATUS is final (changed within HOURS) to the inbox of the
 	CURRENT master, once per agent (registry marker `reported`, set after the post; `reporting` = time of a post in progress, a claim older than 120 s is taken over, so a process killed before its post loses no report). Nothing is posted when the agent's owner is the current master (it
 	sees the report through proc-wait/status-all itself) or when no live named master exists; the marker is set in those cases too.
 	Return the number of posts."""
@@ -815,7 +834,7 @@ _STATUS_ANY = re.compile(r"\bSTATUS: (DONE|FAILED|PARTIAL)\b")
 
 
 def _looks_finished(p):
-	"""Scan only (status_final stays strict): the last non-empty line, ignoring trailing `TOKENS:` lines (written by agent-done), names
+	"""Scan only for manual close suggestions. The last non-empty line, ignoring trailing `TOKENS:` lines, names
 	`STATUS: DONE|FAILED|PARTIAL` anywhere (agents sometimes write `...; STATUS: DONE`)."""
 	lines = [l.strip() for l in _status_lines(p) if l.strip()]
 	while lines and lines[-1].startswith("TOKENS:"):
@@ -843,7 +862,7 @@ def unregistered_status_files(hours=24):
 	"""9.3.0 (kit gap 1+2): agent status files (TOOLING["status_dir"]/*.md) changed in the last HOURS without a final
 	`STATUS: DONE|FAILED ...` line and with no live registry entry: "UNREGISTERED" (no entry at all: an agent started without agent-add
 	was invisible to claim/status-all) or "NO STATUS LINE" (the registry marks it done, the agent never wrote STATUS: died silently?).
-	Returns [(path, mtime, quiet, kind)], newest first; quiet = not updated for over 1 h."""
+	Returns [(path, mtime, quiet, kind)], newest first, then by name; quiet = not updated for over 1 h."""
 	sdir = os.path.join(REPO, TOOLING.get("status_dir", "docs/agent-status"))
 	entries = {}
 	for e in read_procs():
@@ -864,7 +883,7 @@ def unregistered_status_files(hours=24):
 		if es and all(e.get("archived") for e in es):
 			continue
 		out.append((p, t, now - t > 3600, "NO STATUS LINE" if es else "UNREGISTERED"))
-	return sorted(out, key=lambda x: x[1], reverse=True)
+	return sorted(out, key=lambda x: (-x[1], x[0]))
 
 
 def unreg_lines(claim_view=False):

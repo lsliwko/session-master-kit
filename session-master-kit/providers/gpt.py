@@ -87,6 +87,12 @@ class GptProvider(Provider):
 	COMMAND_TOOLS = ("shell", "local_shell", "exec_command")	# tool names whose arguments hold the shell command
 	FILE_TOOLS = ("apply_patch",)	# tool names whose arguments hold a file path
 
+	def agent_message_target(self, entry):
+		"""Only an explicit native agent path identifies a child addressable by the parent."""
+		match = re.search(r"(?:^|\s)agent_path=(/root/[\w./-]+)(?:\s|$)", entry.get("what") or "")
+		if match:
+			return "send_message", "target", match[1]
+
 	def _agent_sandbox_args(self, config, work, index):
 		"""Disable the Codex sandbox only for explicit agent_sandbox.gpt = off. Otherwise grant the two extra workspace folders."""
 		settings = config.get("agent_sandbox", {})

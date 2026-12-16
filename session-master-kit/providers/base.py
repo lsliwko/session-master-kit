@@ -442,6 +442,10 @@ class Provider(object):
 		"""Return True when the transcript PATH (FIRST = its first record, when known) was written by a sub-agent, not a main session."""
 		return False
 
+	def agent_message_target(self, entry):
+		"""Native (tool, recipient argument, address) when the registration identifies a host child."""
+		return None
+
 	def agent_transcript_path(self, main_path, session_id, agent_id):
 		"""Return the existing transcript of the sub-agent AGENT_ID of the main transcript MAIN_PATH (session SESSION_ID), or ""."""
 		return ""

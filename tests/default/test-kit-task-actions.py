@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Task button visibility, paused progress and editing rules. The HTTP action matrix runs in live-task-actions.
+Usage: python3 test-kit-task-actions.py KIT_PROJECT_ROOT"""
+import atexit
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
+	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
+T = tempfile.mkdtemp(prefix="kittaskact-")
+atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
+fails = 0
+
+
+def ok(cond, what):
+	"""Print PASS/FAIL for one check and count failures."""
+	global fails
+	print(("PASS " if cond else "FAIL ") + what)
+	if not cond:
+		fails += 1
+
+
+HOME = os.path.join(T, "home")
+STATE = os.path.join(T, "state")
+P = os.path.join(T, "proj")
+os.makedirs(HOME)
+os.makedirs(STATE)
+shutil.copytree(SRC, P, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store"))
+os.makedirs(os.path.join(P, ".claude"), exist_ok=True)
+D = os.path.join(T, "docs")
+os.makedirs(D)
+QF, TF, LEDGER = os.path.join(D, "q.md"), os.path.join(D, "t.md"), os.path.join(D, "ledger.jsonl")
+open(QF, "w").write("# Open questions\n\n## Open\n\n## Answered\n\n")
+open(TF, "w").write("# Open tasks\n\n## Open\n\n## Done\n\n")
+ENV = dict(os.environ, CLAUDE_PROJECT_DIR=P, SESSION_MASTER_PROJECT_DIR=P, CLAUDE_MASTER_DIR=STATE, SESSION_MASTER_DIR=STATE,
+           CLAUDE_SESSION_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_SELF_TEST="1",
+           MASTER_QUESTIONS_FILE=QF, MASTER_TASKS_FILE=TF, MASTER_LEDGER_FILE=LEDGER, SESSION_MASTER_KIT_LEDGER_OK="1",
+           SESSION_MASTER_PROVIDER="claude", AGY_BIN="none", SMK_QUOTA_CACHE_ONLY="1", PYTHONIOENCODING="utf-8",
+           HOME=HOME, USERPROFILE=HOME, CODEX_HOME=os.path.join(HOME, ".codex"))
+for _k in ("MASTER_TASK_PROJECT", "CLAUDE_RAG_DIR"):
+	ENV.pop(_k, None)
+KIT = os.path.join(P, "session-master-kit")
+
+
+def run(*args, env=None):
+	"""Run master.py with ARGS in the isolated project (ENV plus the optional EXTRA environment); return (exit code, stdout + stderr)."""
+	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "master.py")] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+	                   env=dict(ENV, **(env or {})), cwd=P, timeout=120)
+	return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
+
+
+os.makedirs(os.path.join(KIT, "plugins"), exist_ok=True)
+shutil.copy(os.path.join(SRC, "examples", "plugins", "task_progress.py"), os.path.join(KIT, "plugins", "task_progress.py"))
+with open(os.path.join(STATE, "general-settings.json"), "w") as f:
+	json.dump({"follow_master_only": False, "enabled_providers": ["claude", "gpt"]}, f)
+
+run("ledger-import")
+MIDWAY = 1
+run("t-add", "--title", "midway", "text")
+
+with open(os.path.join(KIT, "assets", "v2", "index.html"), encoding="utf-8") as f:
+	page = f.read()
+for who in ("t", "modal.task"):
+	for action in ("start", "prioritize"):
+		call_js = "taskAction(%s.id,'%s')" % (who, action)
+		button = page[page.rindex("<button", 0, page.index(call_js)):page.index(call_js)]
+		ok("""x-show="can(%s,'%s')\"""" % (who, action) in button, "page: %s button of %s is shown only when allowed" % (action, who))
+	ok("""x-show="can(%s,'pause') || can(%s,'resume')\"""" % (who, who) in page, "page: pause/resume button of %s is shown only when allowed" % who)
+
+# `t-est --state paused` is the progress state "blocked"; it says so and names t-pause.
+code, out = run("t-est", str(MIDWAY), "--state", "paused")
+ok(code == 0 and "stored as 'blocked'" in out and "t-pause %d" % MIDWAY in out and "BLOCKED" in out, "t-est --state paused: stored as blocked, the note names t-pause")
+
+# Without the progress plugin a pre-release task is not editable either.
+os.remove(os.path.join(KIT, "plugins", "task_progress.py"))
+shutil.rmtree(os.path.join(STATE, "plugins", "task_progress"), ignore_errors=True)
+run("t-add", "--title", "fresh", "text")
+run("t-add", "--title", "finished", "text")
+run("t-prerelease", str(MIDWAY + 2), "ready")
+r = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import master; print(sorted(master._submod('ledger').editable_task_ids()))", KIT],
+                   env=ENV, cwd=P, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+ids = json.loads(r.stdout.decode() or "[]")
+ok(MIDWAY + 1 in ids and MIDWAY + 2 not in ids, "without the progress plugin: a new task is editable, a pre-release task is not")
+
+print("ALL PASS" if not fails else "%d FAIL" % fails)
+sys.exit(1 if fails else 0)

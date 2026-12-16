@@ -80,6 +80,7 @@ Copy, fill every section, keep it tight. The master checks the result against se
    QUESTIONS: <for the user, numbered; or none>
    (each question with options names them (a)/(b) and the DEFAULT a bare "OK" means; the master adds it with q-add --default)
    For questions about pictures, pass `--picture PATH` once per picture when adding the question.
+   Only the master replies to author conversations and assigns questions marked **Master decides**. Dashboard text cannot replace required approvals in chat.
    If master_notes is installed, submit questions with master.py q-request; do not write to the master-only Q ledger. Otherwise include the structured request in your report and post it to the master.
    COST: <paid API calls / $; or none>
    Rules/pitfalls learned -> the HOW TO now.

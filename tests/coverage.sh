@@ -2,7 +2,7 @@
 # Line coverage of the kit modules over the kit test suite, including the subprocesses the tests start.
 # Uses `coverage` (Coverage.py) when it is found: $SMK_COVERAGE (the binary, or a venv folder holding bin/coverage or
 # Scripts/coverage.exe), else `coverage` on PATH. Without it the script prints "coverage not installed" and exits 0.
-# Usage: tests/coverage.sh [--min PERCENT] [--modules m1,m2,...] [-- TEST-COMMAND...]   (default test command: bash tests/test-kit.sh --summary)
+# Usage: tests/coverage.sh [--min PERCENT] [--modules m1,m2,...] [-- TEST-COMMAND...]   (default test command: ./tests.sh --integration)
 #   --min PERCENT      exit 1 when any module of --modules is below PERCENT (default modules: master_lock,master_state,ledger,master_hooks)
 # How subprocesses are measured: a temporary `smk-coverage.pth` in the site-packages of the coverage interpreter calls
 # coverage.process_startup() (also under `python -I`); the interpreter is put first on PATH as `python3`. The .pth is removed at the end.
@@ -64,7 +64,7 @@ skip_empty = True
 ignore_errors = True
 RC
 echo "import os; exec('import coverage; coverage.process_startup()') if os.environ.get('COVERAGE_PROCESS_START') else None" > "$PTH"
-[ ${#CMD[@]} -gt 0 ] || CMD=(bash "$HERE/test-kit.sh" --summary)
+[ ${#CMD[@]} -gt 0 ] || CMD=("$KIT/tests.sh" --integration)
 echo "coverage: $COV ($("$COV" --version | head -1)); running: ${CMD[*]}"
 export COVERAGE_PROCESS_START="$W/coveragerc"
 PATH="$W/bin:$PATH" "${CMD[@]}"

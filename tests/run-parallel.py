@@ -3,14 +3,14 @@
 
 Every test file runs in its own sandbox folder: a copy of the kit checkout, its own state folder, home folder and temp folder, a fake
 `claude` that exits 1, and the environment variables tests/test-kit.sh exports. The sandbox is deleted when the file ends, also after
-a failure, a timeout, Ctrl-C or SIGTERM; the next run removes what a killed run left. The list of files and their arguments is read
-from the python3 calls in tests/test-kit.sh, so the shell script stays the one place that names the tests.
+a failure, a timeout, Ctrl-C or SIGTERM; the next run removes what a killed run left. Default checks are discovered in tests/default/.
+An explicit --suite can still supply a custom shell fixture.
 
 Usage:
   run-parallel.py --default-jobs                       print the default worker count (CPU count, at most 6)
   run-parallel.py --run-folder PID                     create the temp folder of a test run and print its path (used by test-kit.sh)
   run-parallel.py [--kit ROOT] [--jobs N] [--timeout S] [--only a.py,b.py] [--windows] [--out DIR]
-    --out DIR   write DIR/<file>.out and DIR/<file>.rc (rc is written last; used by test-kit.sh to read the results)
+    --out DIR   write DIR/<file>.out and DIR/<file>.rc (rc is written last)
     --windows   run only the files that do not need POSIX tools (NOT_PORTABLE lists the others with the reason)
 Without --out the results print as `PASS file` / `FAIL file` lines (failures with their output) and the exit code is 0 only when
 every file passed.
@@ -34,20 +34,17 @@ DEFAULT_TIMEOUT = 600  # seconds per file: a hang fails that file instead of the
 MAX_JOBS = 6
 
 # Files that cannot share the machine with other files: they run one after another after the parallel batch (reason each).
-SOLO = {
-	"test-kit-task-loop-e2e.py": "real detached loop processes with 15 s waits: failed once with six files running next to it",
-}
+SOLO = {}
 
 # Files that run the slowest start first, so that the last worker is not left with one long file (longest first; wall times measured on
-# Windows and macOS with four to six workers, files not listed keep the order of test-kit.sh).
+# Windows and macOS with four to six workers, files not listed keep alphabetical order).
 SLOW_FIRST = (
-	"test-kit-install-rollback.py", "test-kit-dashboard-autorestart.py", "test-kit-maintenance-files.py", "test-kit-code-search.py",
-	"test-kit-maintenance.py", "test-kit-doc-search.py", "test-kit-1050.py", "test-kit-task-actions.py", "test-kit-dash-fix-t255.py",
+	"test-kit-install-rollback.py", "test-kit-maintenance-files.py", "test-kit-code-search.py",
+	"test-kit-maintenance.py", "test-kit-doc-search.py", "test-kit-1050.py", "test-kit-dash-fix-t255.py",
 	"test-kit-copies-refresh.py", "test-kit-state-bugs.py", "test-kit-concurrency.py", "test-kit-plugins-e2e.py", "test-kit-state-fixes.py",
 )
 
-# Files the Windows run (--windows) skips (reason each). test-kit-windows.py has its own step in .github/workflows/tests.yml; the others are
-# unverified on Windows and use POSIX tools: whoever verifies one on Windows removes it from this list and the workflow runs it from then on.
+# Windows exclusions. The real Windows checks are split between smoke and integration.
 NOT_PORTABLE = {
 	"test-kit-1010.py": "starts bash or a shell script",
 	"test-kit-1020.py": "starts bash or a shell script",
@@ -65,7 +62,6 @@ NOT_PORTABLE = {
 	"test-kit-helper-clis.py": "relies on Unix file modes, `sleep` or fcntl",
 	"test-kit-hooks-edge.py": "relies on Unix file modes, `sleep` or fcntl",
 	"test-kit-host-telemetry.py": "relies on Unix file modes, `sleep` or fcntl",
-	"test-kit-index-watch.py": "reads or ends processes with ps / pkill / POSIX signals",
 	"test-kit-installer-merge.py": "relies on Unix file modes, `sleep` or fcntl",
 	"test-kit-lock-lease.py": "starts bash or a shell script",
 	"test-kit-master-lock-edge.py": "reads or ends processes with ps / pkill / POSIX signals",
@@ -79,9 +75,8 @@ NOT_PORTABLE = {
 	"test-kit-small-scripts.py": "starts bash or a shell script",
 	"test-kit-state-fixes.py": "reads or ends processes with ps / pkill / POSIX signals",
 	"test-kit-summary.py": "starts bash or a shell script",
-	"test-kit-task-loop-e2e.py": "reads or ends processes with ps / pkill / POSIX signals",
 	"test-kit-task-loop.py": "starts bash or a shell script",
-	"test-kit-windows.py": "run by its own workflow step with --real (this runner would run the --mock form)",
+	"test-kit-windows.py": "mock Windows paths, covered natively by the Windows smoke and integration checks",
 	"test-kit-work-sweep.py": "relies on Unix file modes, `sleep` or fcntl",
 	"test-task-loop-check.py": "starts bash or a shell script",
 }
@@ -90,11 +85,11 @@ NOT_PORTABLE = {
 def annotations(name, output):
 	"""Return the GitHub Actions annotation lines of the failed test file NAME: one `::error` for the file, one per traceback frame of
 	NAME inside a test_ function, and a `::notice` for every other frame and every exception name (at most 30 lines)."""
-	lines = ["::error file=tests/%s::%s failed" % (name, name)]
+	lines = ["::error file=tests/default/%s::%s failed" % (name, name)]
 	for line in output.splitlines():
 		m = re.search(r'File ".*[\\/]([\w-]+\.py)", line (\d+), in (\w+)', line)
 		if m and m.group(1) == name and m.group(3).startswith("test_"):
-			lines.append("::error file=tests/%s,line=%s::%s" % (name, m.group(2), m.group(3)))
+			lines.append("::error file=tests/default/%s,line=%s::%s" % (name, m.group(2), m.group(3)))
 		elif m:
 			lines.append("::notice::%s line %s in %s" % m.groups())
 		else:
@@ -109,8 +104,15 @@ def default_jobs():
 	return max(1, min(MAX_JOBS, os.cpu_count() or 1))
 
 
+def discover(kit):
+	"""Every test*.py in tests/default runs with the copy containing it as its project."""
+	folder = os.path.join(kit, "tests", "default")
+	return [(name, ["-I"], []) for name in sorted(os.listdir(folder))
+	        if name.startswith("test") and name.endswith(".py") and os.path.isfile(os.path.join(folder, name))]
+
+
 def parse_suite(text):
-	"""Return [(file name, flags, args)] for every `python3 [-flags] "$P/tests/X.py" ["$P"] [-v|--mock]` call in test-kit.sh text.
+	"""Return [(file name, flags, args)] for every `python3 [-flags] "$P/tests/X.py" ["$P"] [-v|--mock]` call in a custom suite.
 
 	`"$P"` stays as the literal token and is replaced by the sandbox kit folder when the file runs. A file named twice keeps its first call."""
 	call = re.compile(r'(?<![\w-])python3 ((?:-[A-Za-z] )*)"\$(?:P/tests|HERE)/([\w.-]+\.py)"((?: (?:"\$P"|--?[\w-]+))*)')
@@ -202,8 +204,9 @@ def _ignore(directory, names):
 class Runner:
 	"""Runs the parsed test files in sandboxes with a worker pool and a time limit per file."""
 
-	def __init__(self, kit, jobs, timeout, out, tmp_root):
+	def __init__(self, kit, jobs, timeout, out, tmp_root, verbose=False, folder=""):
 		"""KIT = pristine kit checkout to copy; JOBS = workers; TIMEOUT = seconds per file; OUT = result folder or None."""
+		self.verbose, self.folder = verbose, folder
 		self.kit, self.jobs, self.timeout, self.out = kit, jobs, timeout, out
 		self.root = run_folder(tmp_root)
 		self.running = {}  # file name -> Popen
@@ -244,7 +247,7 @@ class Runner:
 			os.makedirs(os.path.join(kit, "docs", "agent-status"), exist_ok=True)
 			env = self.sandbox_env(work)
 			py = sys.executable if os.name == "nt" else shutil.which("python3", path=env["PATH"]) or sys.executable
-			cmd = [py] + flags + [os.path.join(kit, "tests", name)] + [kit if a == "$P" else a for a in args]
+			cmd = [py] + flags + [os.path.join(kit, "tests", self.folder, name)] + [kit if a == "$P" else a for a in args]
 			logf = open(os.path.join(work, "out.txt"), "wb")
 			try:
 				proc = subprocess.Popen(cmd, cwd=kit, env=env, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT,
@@ -256,6 +259,10 @@ class Runner:
 					note = ""
 				except subprocess.TimeoutExpired:
 					rc, note = 124, "\nTIMEOUT: killed after %d s\n" % self.timeout
+				except BaseException:
+					_kill_group(proc)
+					proc.wait()
+					raise
 				_kill_group(proc)
 				if self.stopping and rc != 0:
 					note = note or "\nINTERRUPTED\n"
@@ -283,10 +290,10 @@ class Runner:
 			os.replace(tmp, os.path.join(self.out, name + ".rc"))
 		else:
 			print("%s %s (%.0f s)" % ("PASS" if rc == 0 else "FAIL", name, secs), flush=True)
-			if rc != 0:
+			if self.verbose or rc != 0:
 				print("\n".join("  " + l for l in output.splitlines()), flush=True)
-				if os.environ.get("GITHUB_ACTIONS") == "true":
-					print("\n".join(annotations(name, output)), flush=True)
+			if rc != 0 and os.environ.get("GITHUB_ACTIONS") == "true":
+				print("\n".join(annotations(name, output)), flush=True)
 
 	def run(self, jobs):
 		"""Run JOBS (parallel ones with a worker pool, then the SOLO ones one at a time); return True when every file passed."""
@@ -344,10 +351,11 @@ def main(argv):
 	ap.add_argument("--default-jobs", action="store_true", help="print the default worker count and exit")
 	ap.add_argument("--run-folder", type=int, metavar="PID", help="create the temp folder of the test run with process id PID, print it and exit")
 	ap.add_argument("--kit", default=os.path.dirname(HERE), help="kit checkout root (default: the folder above tests/)")
-	ap.add_argument("--suite", default=os.path.join(HERE, "test-kit.sh"), help="shell script whose python3 calls name the files")
+	ap.add_argument("--suite", help="use a custom shell fixture instead of tests/default")
 	ap.add_argument("--jobs", type=int, default=0, help="workers (default: CPU count, at most %d)" % MAX_JOBS)
 	ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds per file")
 	ap.add_argument("--only", default="", help="comma-separated file names to run")
+	ap.add_argument("--verbose", action="store_true", help="print all output and Windows exclusions")
 	ap.add_argument("--windows", action="store_true", help="skip the files in NOT_PORTABLE")
 	ap.add_argument("--out", default="", help="folder for NAME.out / NAME.rc result files")
 	ap.add_argument("--list", action="store_true", help="print the files (with SOLO / NOT_PORTABLE marks) and exit")
@@ -358,12 +366,24 @@ def main(argv):
 	if a.run_folder:
 		print(run_folder(pid=a.run_folder))
 		return 0
-	with open(a.suite, encoding="utf-8") as f:
-		jobs = parse_suite(f.read())
+	if a.suite:
+		with open(a.suite, encoding="utf-8") as f:
+			jobs = parse_suite(f.read())
+	else:
+		jobs = discover(a.kit)
+	if not jobs:
+		ap.error("no tests discovered")
 	if a.only:
 		want = set(a.only.split(","))
+		missing = want.difference(j[0] for j in jobs)
+		if missing:
+			ap.error("unknown test files: " + ", ".join(sorted(missing)))
 		jobs = [j for j in jobs if j[0] in want]
 	if a.windows:
+		if a.verbose and not a.list:
+			for name, _, _ in jobs:
+				if name in NOT_PORTABLE:
+					print("SKIP %s: %s" % (name, NOT_PORTABLE[name]), flush=True)
 		jobs = [j for j in jobs if j[0] not in NOT_PORTABLE]
 	if a.list:
 		for name, flags, args in jobs:
@@ -372,7 +392,7 @@ def main(argv):
 	kit = os.path.abspath(a.kit)
 	if a.out:
 		os.makedirs(a.out, exist_ok=True)
-	runner = Runner(kit, a.jobs or default_jobs(), a.timeout, a.out or None, os.environ.get("TMPDIR") or None)
+	runner = Runner(kit, a.jobs or default_jobs(), a.timeout, a.out or None, os.environ.get("TMPDIR") or None, verbose=a.verbose, folder="" if a.suite else "default")
 
 	def on_signal(signum, _frame):
 		"""Ctrl-C / SIGTERM: stop the tests; the finally block below deletes the sandboxes."""

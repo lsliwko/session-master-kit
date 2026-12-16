@@ -819,6 +819,7 @@ def summary_instructions(snap):
 		lines.append("- No sub-agents were running.")
 	if snap.get("handover"):
 		lines.append("- The handover file `%s` holds the current state and next steps; read it again after compaction." % snap["handover"])
+	lines.extend("- " + line for line in snap.get("master_questions", []))
 	lines.append("- Keep the open next step and any question waiting for the user.")
 	return "\n".join(lines)
 

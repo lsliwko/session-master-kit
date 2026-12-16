@@ -522,18 +522,12 @@ def _upsert_task_progress(
 
 
 def _status_final_line(project_dir, path, states="DONE|FAILED|PARTIAL"):
-	"""The `STATUS: ...` line of one of STATES when it is the last non-empty line of an agent status file, else None."""
+	"""The latest STATUS when it names one of STATES."""
 	if not path:
 		return None
 	p = path if os.path.isabs(path) else os.path.join(project_dir, path)
-	try:
-		with open(p, "rb") as f:
-			f.seek(0, 2)
-			f.seek(max(0, f.tell() - 16384))
-			lines = [l.strip() for l in f.read().decode("utf-8", "replace").splitlines() if l.strip()]
-	except Exception:
-		return None
-	return lines[-1] if lines and re.match(r"^STATUS: (%s)\b" % states, lines[-1]) else None
+	line = _pc().latest_agent_status(p)
+	return line if line and re.match(r"^STATUS: (%s)\b" % states, line) else None
 
 
 def _num(val, default=None):
@@ -609,7 +603,7 @@ def _agent_final(entry, project_dir):
 
 
 def _agent_handoff(entry, project_dir):
-	"""True when a registry ENTRY stopped at its context limit (last line `STATUS: HANDOFF`) and waits for a successor."""
+	"""True when a registry ENTRY's latest STATUS is HANDOFF and it waits for a successor."""
 	status = entry.get("status")
 	return not (entry.get("archived") or entry.get("done")) and isinstance(status, str) and bool(_status_final_line(project_dir, status, "HANDOFF"))
 
@@ -713,6 +707,68 @@ def _agent_activity(entry, project_dir):
 			times.append(_newest_mtime(os.path.expanduser(d if os.path.isabs(os.path.expanduser(d)) else os.path.join(project_dir, d))))
 	times = [t for t in times if t is not None]
 	return max(times) if times else None
+
+
+_REVIEW_REPORT = re.compile(r"^\s*(?:(?:[-*]|#{1,6})\s+)?(?:\*\*)?(?:DONE:\s*)?"
+                            r"(?:final report|(?:[^.;:!?]+? (?:is|are) )?ready for review)\b", re.I)
+
+
+def _completion_text(entry, project_dir, ends_with_report):
+	"""Look for a final status or report in the current output block."""
+	if _agent_final(entry, project_dir):
+		return True
+	for key in ("status", "output", "log"):
+		value = entry.get(key)
+		if not isinstance(value, str) or not value:
+			continue
+		try:
+			with open(os.path.join(project_dir, value), "rb") as f:
+				size = f.seek(0, os.SEEK_END)
+				if f.seek(max(0, size - 16384)):
+					f.readline()
+				lines = [line for line in f.read().decode("utf-8", "replace").splitlines() if line.strip()]
+		except (OSError, ValueError):
+			continue
+		last_status = max((i for i, line in enumerate(lines) if line.startswith("STATUS:")), default=-1)
+		lines = lines[last_status + 1:]
+		if any(_REVIEW_REPORT.match(line) for line in lines[-30:]) or ends_with_report(lines):
+			return True
+	return False
+
+
+def _completion_nudges(agents, project_dir, master, now, quiet):
+	"""Suggest checking quiet, unclosed agents with evidence of completion."""
+	nudges = {}
+	ends_with_report = getattr(master, "_ends_with_report", lambda lines: False)
+	for e in agents:
+		job = e.get("agent") or e.get("agent_id")
+		if not job or any(e.get(k) for k in ("done", "ended", "archived", "orphaned", "idle")) or _agent_handoff(e, project_dir):
+			continue
+		activity = _agent_activity(e, project_dir)
+		stopped = e.get("native_stop")
+		if isinstance(stopped, dict):
+			transcript = stopped.get("transcript")
+			if isinstance(transcript, str) and transcript:
+				try:
+					activity = max(activity or 0, os.path.getmtime(transcript))
+				except OSError:
+					continue
+		attempt = _num(stopped.get("time")) if isinstance(stopped, dict) else None
+		exit_time = _num(e.get("worker_exit"))
+		native_end = attempt is not None and (activity is None or activity <= attempt)
+		last = max((v for v in (activity, attempt if native_end else None, exit_time) if v is not None), default=None)
+		if last is None or now - last < quiet:
+			continue
+		ended = exit_time is not None or (native_end and not e.get("worker_pid"))
+		pid = e.get("worker_pid") or e.get("pid")
+		if pid is not None and not ended:
+			start = e.get("worker_lstart") if e.get("worker_pid") else e.get("lstart")
+			if master.owner_state({"pid": pid, "lstart": start}) != "dead":
+				continue
+			ended = True
+		if ended or _completion_text(e, project_dir, ends_with_report):
+			nudges[job] = f"agent {job} may have finished: read its output, then run master.py agent-done {job} if complete"
+	return nudges
 
 
 def _run_starter(conn, tid):
@@ -924,7 +980,7 @@ def _loop_quota_snapshot(pq, prov, state, provider, config, threshold, now):
 
 
 LOOP_DEFAULTS = {"max_parallel": 0, "stop_gap_seconds": 30, "inbox_gap_seconds": 120, "interval_seconds": 30, "stall_seconds": 1200,
-                 "repeat_seconds": 1800}
+                 "repeat_seconds": 1800, "completion_quiet_seconds": 300}
 WARN_GAP_SECONDS = 1800	# a "task loop warning" / "task loop error" line repeats at most this often
 HEAL_GAP_SECONDS = 60	# the prompt hook restarts a missing or hung loop at most this often
 
@@ -948,7 +1004,7 @@ def _reload_config(M):
 def _loop_settings(config):
 	"""The `task_loop.*` settings from the kit config dict: max_parallel, stop_gap_seconds, inbox_gap_seconds (first repeat of an
 	inbox post), repeat_seconds (repeat of an unchanged inbox post), interval_seconds and stall_seconds. Zero max_parallel means
-	unlimited. Missing and invalid settings fall back to `LOOP_DEFAULTS`."""
+	unlimited. Completion nudges can be switched off and have their own quiet period."""
 	raw = (config or {}).get("task_loop") if isinstance(config, dict) else None
 	raw = raw if isinstance(raw, dict) else {}
 	out = {}
@@ -956,6 +1012,7 @@ def _loop_settings(config):
 		val = raw.get(key)
 		ok = isinstance(val, (int, float)) and not isinstance(val, bool) and 0 < val < float("inf")
 		out[key] = (int(val) if key == "max_parallel" else val) if ok and (key != "max_parallel" or val >= 1) else default
+	out["completion_nudges"] = raw.get("completion_nudges") is not False
 	return out
 
 
@@ -1645,6 +1702,14 @@ def register(api):
 		except Exception:
 			pass
 		skip, lines = _loop_snapshot(api, M, lock)
+		if cfg["completion_nudges"] and skip not in ("paused", "task loop disabled"):
+			try:
+				agents = _agent_entries(api.state_path("procs.json"))
+				nudges = _completion_nudges(agents, project_dir, M, now, cfg["completion_quiet_seconds"])
+				lines = [line for line in lines if not any(line.startswith(f"agent {job} ") for job in nudges)]
+				lines.extend(nudges.values())
+			except Exception as ex:
+				lines.append(WARNING_PREFIX + "agent completion check failed (%s)" % _short_error(ex))
 		since = {l: (since.get(l, now) if since is not None else float("-inf")) for l in lines}
 		seen = _notify_seen()
 		error = None

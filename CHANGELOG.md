@@ -8,6 +8,40 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 11.4.0 - 2026-12-16
+
+### Added
+- Start a numbered conversation from the dashboard or CLI. Read replies in **Needs you**, continue the discussion or close it. Sending another message reopens a closed conversation.
+- Use `q-reopen N "question"` to ask for details on a master question. History, task links and picture attachments stay available. Pending turns appear in `q-list --master`, the inbox and session hooks.
+- Select a project in **Add question** or leave **Master decides** selected. Changing the project keeps the draft and notifies the master. Use `q-reply N --project NAME "response"` or `q-project N NAME` to assign a project.
+- Question rows, conversations, task links and the question picker show the full project name. Long names wrap. Questions awaiting assignment show the default project and **Master decides**.
+- Dashboard v2 running agent details now show a message composer, forwarding method, offline queue notice, and per-run history with explicit master receipts and failure reasons.
+- Added guarded agent message REST routes and the `agent-message` CLI. Inbox commands reference ledger IDs. Native host tools can forward during a run, while one-shot jobs require an explicit follow-up after completion.
+- `tests.sh` and `tests.bat` run smoke and default tests. Use `--smoke` for smoke alone or `--integration` for all three packs. Each pack reports results and elapsed time.
+- The task loop reminds the master to review quiet agents that may have finished and record their result.
+
+### Changed
+- The dashboard remembers the **Blocked (question)** filter.
+- The Codex quota check reports a skip when no account quota data is available.
+- The dashboard checks the question revision before accepting a reply or close request.
+- GitHub Actions runs the smoke pack on Ubuntu, Windows and optional macOS runners. The local integration pack covers slow, timing-sensitive and external checks.
+
+### Fixed
+- Dashboard v2 keeps the Token Usage bar chart and hourly heatmap from overlapping when the range or provider changes.
+- Agent results recover provider, model and job kind where recorded and show how to add a verdict.
+- The latest agent status controls completion even when notes or a report follow it.
+
+## 11.3.2 - 2026-12-16
+
+### Fixed
+- Dashboard task and question lists refresh after CLI writes, even within the snapshot reuse interval.
+- Status files with equal modification times appear in name order.
+- Question numbers in "Blocked" lines and task loop notes open the question dialog.
+- Searches through the REST API have their own rows in the search table (`code-search via REST API`, `doc-search via REST API`).
+
+### Changed
+- Manual integration checks cover live servers, detached processes, timing limits and long scenarios. CI uses isolated fixtures with a 2-second target per check and 8 seconds per test file.
+
 ## 11.3.1 - 2026-12-16
 
 ### Fixed

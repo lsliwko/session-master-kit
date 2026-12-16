@@ -67,6 +67,33 @@ def state_files():
 
 # ---- text files ----
 
+_AGENT_RESTART = re.compile(rb"^(?:- \d{4}-\d\d-\d\d \d\d:\d\d successor briefed: |"
+                            rb"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d Follow-up started\.$)")
+
+
+def latest_agent_status(path):
+	"""Read backward to the latest line-start STATUS, recognizing the kit's existing restart records."""
+	try:
+		with open(path, "rb") as f:
+			end = f.seek(0, os.SEEK_END)
+			partial = b""
+			while end:
+				start = max(0, end - 16384)
+				f.seek(start)
+				lines = f.read(end - start).split(b"\n")
+				lines[-1] += partial
+				partial = lines.pop(0) if start else b""
+				for line in reversed(lines):
+					if line.startswith(b"STATUS:"):
+						return line.decode("utf-8", "replace").rstrip()
+					if _AGENT_RESTART.match(line.rstrip()):
+						return "STATUS: RUNNING"
+				end = start
+	except (OSError, TypeError, ValueError):
+		pass
+	return None
+
+
 def text_open(file, mode="r", buffering=-1, encoding=None, errors=None, newline=None, **k):
 	"""open() that reads and writes text as UTF-8 by default on Windows (its default encodings differ); plain open() elsewhere."""
 	if not is_windows():

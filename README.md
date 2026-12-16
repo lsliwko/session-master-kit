@@ -8,7 +8,7 @@
 ![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-64748b)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-4f46e5)](LICENSE)
 
-**Version 11.3.1** · [Quick start](#quick-start) · [Dashboard](#dashboard) · [Manual](INSTRUCTIONS.md) · [Plugins](PLUGINS.md) · [Changelog](CHANGELOG.md)
+**Version 11.4.0** · [Quick start](#quick-start) · [Dashboard](#dashboard) · [Manual](INSTRUCTIONS.md) · [Plugins](PLUGINS.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
@@ -49,7 +49,7 @@ Numbered `T<n>` and `Q<n>` items in an append-only ledger, with Markdown views, 
 <td valign="top">
 
 ### 🔍 Search, not whole files
-Section search for documents and symbol search for code, backed by SQLite, also as an MCP server.
+Section search for documents and symbol search for code, backed by SQLite, also as an MCP server and a [REST API](DASHBOARD-API.md#code-and-docs-indexes).
 
 </td>
 <td valign="top">
@@ -141,6 +141,8 @@ stateDiagram-v2
 
 ## Quick start
 
+Ask your agent to "install from https://github.com/lsliwko/session-master-kit".
+
 **1. Install into your project.** The installer lists every file and hook setting it would change, then asks.
 
 ```sh
@@ -199,6 +201,8 @@ The file is JSON5 and explains every setting in a comment.
 </details>
 
 ## Dashboard
+
+Dashboard starts (by default) on [http://localhost:8765](http://localhost:8765).
 
 ```sh
 python3 -I session-master-kit/dashboard.py
@@ -310,6 +314,7 @@ All of them start with `python3 -I session-master-kit/master.py`, for example `m
 |---|---|
 | `status-all` | Active agents, orphans and tasks blocked on an open question |
 | `agent-run JOB BRIEF_FILE` | Run a [foreground Codex job](INSTRUCTIONS.md#foreground-agent-jobs) with a workspace sandbox by default and print its report |
+| `q-ask`, `q-list --master`, `q-reply`, `q-reopen` | Either side can start a numbered conversation. Use **Add question** to choose a project or leave it to the master. Change projects in the conversation at any time. |
 | `t-list`, `q-list`, `t-history N`, `t-trace N` | Open tasks and questions, the ledger events of one task, its joined trace (agents, files, release) |
 | `post`, `inbox` | Messages between sessions, also across providers |
 | `report --weekly --by model` | Tokens, time and cost; `t-tokens` and `t-spend` add what the transcripts cannot show |
@@ -365,6 +370,10 @@ Every release is tested on Ubuntu (Python 3.8 and 3.12) and Windows.
 | `tests/` | Tests for macOS, Linux and Windows |
 
 </details>
+
+## Tests
+
+Run `./tests.sh` on Linux or macOS, or `tests.bat` on Windows. Both run smoke and default checks. Use `--smoke` for the Python-only checks used by GitHub Actions. Use `--integration` for all three packs before a release. The [test guide](INSTRUCTIONS.md#test-suites) covers discovery, coverage and optional dependencies.
 
 ## Documentation
 

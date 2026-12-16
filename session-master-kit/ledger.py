@@ -173,6 +173,9 @@ def ledger_append(evs, new_kind=None, question_block=None, require_question=None
 		"""Append the events with the lock held: assign the next id and batch id, stamp the metadata, rewrite the file atomically."""
 		nonlocal releases, release_time
 		master_only_write(rel_repo(lp), locked=True, me=me)
+		for ev in evs:
+			if ev["kind"] == "agent_message":
+				M._submod("agent_messages").check_write(ev)
 		# Check under the write lock so a stale dashboard cannot replace work already started.
 		for ev in evs:
 			if ev.get("kind") == "t" and ev.get("event") == "set" and ("title" in ev or "text" in ev):
@@ -181,7 +184,9 @@ def ledger_append(evs, new_kind=None, question_block=None, require_question=None
 			if ev.get("kind") == "q" and ev.get("event") == "picture":
 				q_find(int(ev["id"]), ledger_replay("q", ledger_events(False))[0])
 		cur_fence = M.current_fence_token() if hasattr(M, "current_fence_token") else 0
-		old = ledger_events(False) if (new_kind or require_question or closing or any(ev.get("event") == "add" and not ev.get("imported") and not ev.get("batch") for ev in evs)) else []
+		turns = [ev for ev in evs if ev["kind"] == "q" and not ev.get("imported") and
+		         ev["event"] in ("reply", "close", "followup", "reopen", "answer", "set")]
+		old = ledger_events(False) if (turns or new_kind or require_question or closing or any(ev.get("event") == "add" and not ev.get("imported") and not ev.get("batch") for ev in evs)) else []
 		if question_block is not None or require_question is not None:
 			block = question_block if question_block is not None else evs[0]
 			_blockable_task(block["id"], ledger_replay("t", old)[0])
@@ -192,6 +197,16 @@ def ledger_append(evs, new_kind=None, question_block=None, require_question=None
 			for ev in closing:
 				if ev["kind"] == "q" and ev["event"] == "answer":
 					q_find(ev["id"], opened)
+		if turns:
+			threads = question_threads(old)
+			for ev in turns:
+				_check_turn(ev, threads)
+				if ev["event"] == "reopen" and ev.get("text"):
+					# Snapshot exceptions once. Later progress must not change the result of replay.
+					waits = {}
+					ledger_replay("t", old, waits)
+					idle = editable_task_ids()
+					ev["skip_tasks"] = [tid for tid, (refs, _, _) in waits.items() if tid not in idle and "Q%d" % ev["id"] in refs]
 		if closing and any(ev["kind"] == "t" and ev["event"] == "block" for ev in old):
 			releases = _question_releases(old, evs)
 			if releases:
@@ -276,7 +291,7 @@ def _with_tasks(block, tasks):
 	return re.sub(r"(?m)^### [TQ]\d+ .*?$", lambda m: m.group(0) + "\n" + line, block, count=1)
 
 
-PROJECT_UNDECIDED = "(master decides)"	# label of a task added without a project: the master sets the real one
+PROJECT_UNDECIDED = "(master decides)"	# label of a task or question added without a project: the master sets the real one
 
 
 def task_project(value=None):
@@ -365,6 +380,147 @@ def progress_states(include_terminal=False):
 		return {}
 
 
+def question_threads(events):
+	"""Return messages and the current turn by Q number. Messages, closes and project changes advance the revision."""
+	threads, raw_answers = {}, {}
+	for ev in events:
+		if ev.get("kind") != "q" or not str(ev.get("id")).isdigit():
+			continue
+		n, action = int(ev["id"]), ev.get("event")
+		if action in ("add", "ask") and n not in threads:
+			if ev.get("raw_closed") and ev.get("raw"):
+				raw_answers[n] = _question_text(ev["raw"], "Answer")
+			threads[n] = {"starter": "author" if action == "ask" else "master", "messages": [],
+			              "title": ev.get("title", ""), "project": ev.get("project"), "revision": 0}
+		elif n not in threads:
+			continue
+		elif action not in ("set", "reply", "followup", "answer", "superseded", "reopen", "close"):
+			continue
+		thread = threads[n]
+		if action in ("reply", "set") and ev.get("project"):
+			thread["project"] = ev["project"]
+		thread["revision"] += 1
+		if action == "set":
+			continue
+		if action == "close":
+			thread["turn"] = "closed"
+			continue
+		side = "master" if action in ("add", "reply", "reopen", "superseded") else "author"
+		text = ev.get("text", "")
+		if action == "answer" and n in raw_answers:
+			text = raw_answers.pop(n) or text
+		elif action == "reopen" and not text:
+			text = thread["messages"][-2]["text"] if len(thread["messages"]) >= 2 else thread["messages"][0]["text"]
+		elif action == "superseded":
+			text = "Superseded by Q%s" % ev.get("by")
+		stamp = ev.get("ts") if not ev.get("imported") else None
+		thread["messages"].append({"side": side, "time": stamp or ev.get("asked") or ev.get("date") or "", "text": text})
+		thread["turn"] = {"add": "author", "reopen": "author", "ask": "master", "followup": "master",
+		                  "reply": "answered"}.get(action, "closed")
+	return threads
+
+
+def _transcript(thread):
+	"""Indent even field-like message lines so they cannot change the Markdown structure."""
+	return "- Conversation:\n" + "".join("  %s %s\n    %s\n" % (
+		m["side"].title(), m["time"], "\n    ".join(m["text"].splitlines())) for m in thread["messages"])
+
+
+def author_blocks(threads, events):
+	"""Render author conversations separately from the queue of questions for the author."""
+	blocks = {}
+	facts = q_facts(events)
+	for n, thread in threads.items():
+		if thread["starter"] != "author":
+			continue
+		first = thread["messages"][0]
+		status = {"master": "Waiting for master", "answered": "Answered", "closed": "Closed"}[thread["turn"]]
+		block = _q_block(n, thread["title"], first["time"][:10], "-", "-", first["text"], None, thread["project"])
+		block = block.replace("\n- Status: open\n", "\n- Status: %s\n" % status)
+		info = q_facts_text(facts[n]) if n in facts else ""
+		blocks[n] = block + ("- Ledger: " + info + "\n" if info else "") + _transcript(thread)
+	return blocks
+
+
+def _check_turn(ev, threads):
+	"""Validate a write against the ledger read inside the append lock, including stale browser submissions."""
+	n = ev["id"]
+	thread = threads.get(n)
+	action = ev["event"]
+	allowed = {"reply": ("master",), "followup": ("answered", "closed"), "close": ("answered",),
+	           "reopen": ("closed",), "answer": ("author",)}
+	starter = "master" if action in ("reopen", "answer") else "author"
+	if (not thread or ev.pop("_revision", thread["revision"]) != thread["revision"]
+	        or (action != "set" and (thread["starter"] != starter or thread["turn"] not in allowed[action]))):
+		sys.exit(f"Q{n} changed or cannot accept {action} now. Read the latest conversation with master.py q-show {n}.")
+	if action == "reply":
+		if ev.get("project", thread["project"]) == PROJECT_UNDECIDED:
+			sys.exit(f"Choose a project with q-reply {n} --project NAME or q-project {n} NAME first.")
+		if "project" in ev and thread["project"] not in (None, PROJECT_UNDECIDED, ev["project"]):
+			sys.exit(f"Q{n} already has a project. Check q-show {n} and use q-project {n} NAME to change it.")
+
+
+def reply_hint(n, thread):
+	"""Keep message and project text out of hook commands, including when the master must choose a project."""
+	choose = " --project NAME" if thread["project"] == PROJECT_UNDECIDED else ""
+	return (f"Author question Q{n} (revision {thread['revision']}): read master.py q-show {n}, "
+	        f'reply with python3 -I {M.KIT_REL}/master.py q-reply {n}{choose} "response"')
+
+
+def pending_questions():
+	"""Pending master turns survive inbox acknowledgement and a change of master."""
+	events = ledger_events(False)
+	hints = [reply_hint(n, t) for n, t in question_threads(events).items() if t["turn"] == "master"]
+	return hints + M._submod("agent_messages").reminders(events)
+
+
+def chat_write(action, n=None, text="", project=None, revision=None):
+	"""Write a message, close or change a project. Notify the master after a dashboard write succeeds."""
+	if not ledger_mode():
+		sys.exit("Conversations need the ledger. Run master.py ledger-import first.")
+	ev = {"kind": "q", "event": action, "id": n}
+	if action not in ("close", "set"):
+		if not isinstance(text, str) or not text.strip() or len(text) > 4000 or "\0" in text:
+			sys.exit("A message needs 1 to 4000 characters.")
+		ev["text"] = text.strip()
+	if revision is not None:
+		ev["_revision"] = revision
+	if action == "ask":
+		ev.update(title=ev["text"].splitlines()[0][:90], project=PROJECT_UNDECIDED if project is None else _project_arg(project))
+		n = ledger_append([ev], new_kind="q")
+		ev["id"] = n
+	else:
+		if action == "set" or (action == "reply" and project is not None):
+			ev["project"] = _project_arg(project)
+		ledger_append([ev])
+	_item_event_saved(ev)
+	if action in ("ask", "followup", "set"):
+		try:
+			if action == "set":
+				notice = f"Q{n} project changed to {ev['project']} in the dashboard."
+				if ev["project"] == PROJECT_UNDECIDED:
+					notice += f" Choose a project with master.py q-project {n} NAME."
+			else:
+				turn = question_threads(ledger_events(False))[n]
+				notice = reply_hint(n, turn) + f" (project: {turn['project']})"
+			M.post("dashboard", notice, quiet=True)
+		except OSError as ex:
+			print(f"Q{n} saved. Inbox unavailable: {ex}", file=sys.stderr)
+	print(f"Q{n} saved")
+	return n
+
+
+def _new_prompt(block, ev, date):
+	"""Replace the live prompt and its default while keeping the original attachments and task links."""
+	if not ev.get("text"):
+		return block
+	block = re.sub(r"(?m)^- Question: .*(?:\n[ \t].*)*", lambda m: "- Question: " + _task_text(ev["text"]), block, count=1)
+	block = re.sub(r"(?m)^- Default \(OK =\): .*\n", "", block)
+	if ev.get("default"):
+		block = block.replace("\n- Status:", "\n- Default (OK =): " + ev["default"] + "\n- Status:", 1)
+	return re.sub(r"(?m)^- Asked: (\S+) \(last: \S+\)$", lambda m: f"- Asked: {m[1]} (last: {date})", block)
+
+
 def ledger_replay(kind, events, waits=None, active_waits=None, dependencies=None, announced=None):
 	"""(open blocks by id, closed blocks in closing order) of one kind, the same markdown entries the commands used to write.
 	WAITS (a dict) receives {task number: (numbers it waits for, note, date)} of the open tasks with a t-block wait, free or not.
@@ -373,6 +529,14 @@ def ledger_replay(kind, events, waits=None, active_waits=None, dependencies=None
 	blocks, base, state, closed, rawc = {}, {}, {}, [], set()
 	waits = {} if waits is None else waits
 	for ev in events:
+		if kind == "t" and ev.get("kind") == "q" and ev.get("event") == "reopen" and ev.get("text"):
+			ref = "Q%s" % ev.get("id")
+			for tid, (refs, _, _) in waits.items():
+				if ref in refs:
+					if tid in ev.get("skip_tasks", ()):
+						refs.remove(ref)
+					elif announced is not None:
+						announced.discard(tid)
 		if ev.get("event") == "watermark" or ev.get("kind") != kind:
 			continue
 		try:
@@ -394,6 +558,10 @@ def ledger_replay(kind, events, waits=None, active_waits=None, dependencies=None
 					rawc.add(n)
 		elif n not in blocks or e == "tokens":	# 10.2.0: tokens events are summed below (open and closed tasks)
 			continue
+		elif kind == "q" and e == "set" and ev.get("project"):
+			blocks[n] = _with_project(blocks[n], ev["project"])
+			if n in base:
+				base[n] = _with_project(base[n], ev["project"])
 		elif state[n] == "open":
 			b = blocks[n]
 			if kind == "q" and e == "asked":
@@ -425,10 +593,6 @@ def ledger_replay(kind, events, waits=None, active_waits=None, dependencies=None
 				else:
 					note = "open"
 				blocks[n] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: {note} ({d})", b)
-			elif kind == "q" and e == "set":
-				# 10.10.0: label an existing question (q-project)
-				if ev.get("project"):
-					blocks[n] = _with_project(b, ev["project"])
 			elif kind == "t" and e == "set":
 				if "title" in ev:
 					b = f"### T{n} | {ev['title']}\n" + b.partition("\n")[2]
@@ -454,7 +618,7 @@ def ledger_replay(kind, events, waits=None, active_waits=None, dependencies=None
 				closed.append(n)
 		elif e == "reopen" and n in base:
 			# A task returns to the queue, not to a prior "doing" or "review" status.
-			blocks[n] = _raw_open_form(kind, base[n]) if kind == "t" else base[n]
+			blocks[n] = _raw_open_form(kind, base[n]) if kind == "t" else _new_prompt(base[n], ev, d)
 			state[n] = "open"
 			closed.remove(n)
 	if waits:	# BLOCKED is derived: only while a number the task waits for is open
@@ -484,7 +648,10 @@ def ledger_replay(kind, events, waits=None, active_waits=None, dependencies=None
 			blocks[n] = _insert_after_status(blocks[n], lines + (["- Ledger: " + ft] if ft else []))
 	else:
 		facts = q_facts(events)
+		threads = question_threads(events) if any(ev.get("kind") == "q" and ev.get("event") == "reopen" for ev in events) else {}
 		for n in blocks:
+			if n in threads and len(threads[n]["messages"]) > 2:
+				blocks[n] += _transcript(threads[n])
 			if n in facts and facts[n]["prov"].get("task") and not q_field(blocks[n], "Tasks"):
 				blocks[n] = _with_tasks(blocks[n], facts[n]["prov"]["task"])
 			if n in facts:
@@ -522,7 +689,7 @@ def question_task_waits(dependencies=None):
 	return result
 
 
-def archived_questions(ids):
+def archived_questions(ids, threads=None):
 	"""Read the requested closed question blocks from the monthly ledger archives."""
 	if not ids:
 		return {}
@@ -530,6 +697,8 @@ def archived_questions(ids):
 	pattern = os.path.join(os.path.dirname(ledger_path()), "archive", "ledger-*.jsonl")
 	events = [ev for path in sorted(glob.glob(pattern)) for _, ev, _ in read_jsonl(path, _is_event)
 	          if ev is not None and ev.get("kind") == "q" and str(ev["id"]).isdigit() and int(ev["id"]) in ids]
+	if threads is not None:
+		threads.update(question_threads(events))
 	return {q_num(block): block for block in ledger_replay("q", events)[1]}
 
 
@@ -590,7 +759,7 @@ def _finish_question_releases(releases, released_at):
 def _raw_open_form(kind, b):
 	"""The open form of a verbatim closed entry (for reopen): result line dropped, status open."""
 	if kind == "q":
-		b = re.sub(r"(?m)^- Answer: .*\n?", "", b)
+		b = re.sub(r"(?m)^- Answer: .*(?:\n[ \t].*)*\n?", "", b)
 		return re.sub(r"(?m)^- Status: .*$", "- Status: open", b)
 	b = re.sub(r"(?m)^- Result: .*\n?", "", b)
 	m = re.search(r"(?m)^- Added: (\S+)", b)
@@ -642,8 +811,13 @@ def write_view(kind):
 	def _do_write():
 		"""Regenerate the view file of KIND from the ledger (keeps a backup copy when the file was edited by hand)."""
 		path, headdef, tail = (q_path(), Q_HEAD, "Answered") if kind == "q" else (t_path(), T_HEAD, "Done")
-		opn, closed = ledger_replay(kind, ledger_events())
+		events = ledger_events()
+		opn, closed = ledger_replay(kind, events)
 		text = _view_head(path, headdef) + "\n## Open\n\n" + "\n".join(opn) + f"\n## {tail}\n\n" + "\n".join(closed)
+		if kind == "q":
+			author = author_blocks(question_threads(events), events)
+			if author:
+				text += "\n## From author\n\n" + "\n".join(author.values())
 		views = M._read_json(_views_file(), {})
 		key = os.path.abspath(path)
 		cur = _sha_file(path)
@@ -764,6 +938,10 @@ def item_show(kind, n):
 	head, opn, done = (t_load(active_waits) if kind == "t" else q_load())
 	num = t_num if kind == "t" else q_num
 	found = [e for e in list(opn) + list(done) if num(e) == int(n)]
+	if kind == "q" and not found:
+		block = conversations()[1].get(int(n)) or archived_questions({int(n)}).get(int(n))
+		if block:
+			found.append(block)
 	if not found:
 		sys.exit(f"{kind.upper()}{n} not found (see {kind}-list --all)")
 	block = _display_task_block(found[0], active_waits.get(int(n))) if kind == "t" else found[0]
@@ -1402,7 +1580,7 @@ def item_event(kind, n, event, fields, must_exist=True, require_question=None):
 	if not ledger_mode():
 		sys.exit(f"{kind}-{event} needs the ledger: run `master.py ledger-import` once")
 	evs = ledger_events(False)
-	if must_exist and not any(e.get("kind") == kind and e.get("event") == "add" and str(e.get("id")) == str(n) for e in evs):
+	if must_exist and not any(e.get("kind") == kind and e.get("event") in (("add", "ask") if kind == "q" else ("add",)) and str(e.get("id")) == str(n) for e in evs):
 		sys.exit(f"no such {'task' if kind == 't' else 'question'}: {kind.upper()}{n} (see {kind}-list --all)")
 	ev = {"kind": kind, "id": n, "event": event, "date": time.strftime("%Y-%m-%d")}
 	ev.update({k: v for k, v in fields.items() if v is not None and v != "" and v != []})
@@ -1554,7 +1732,7 @@ def ledger_field_cmd(cmd, args):
 
 
 def project_cmd(cmd, args):
-	"""t-project / q-project (10.10.0): `N[,N...] NAME` labels the listed open tasks/questions, `--unassigned NAME` labels every open
+	"""t-project / q-project (10.10.0): `N[,N...] NAME` labels the listed tasks/questions, `--unassigned NAME` labels every open
 	entry that has no project label (ledger events "set" with the project)."""
 	kind = cmd[0]
 	usage = f"usage: master.py {cmd} N[,N...] NAME | {cmd} --unassigned NAME"
@@ -1562,6 +1740,9 @@ def project_cmd(cmd, args):
 	if args[:1] == ["--unassigned"] and len(args) == 2:
 		head, opn, other = t_load() if kind == "t" else q_load()
 		num = t_num if kind == "t" else q_num
+		if kind == "q":
+			threads, author = conversations()
+			opn.extend(block for n, block in author.items() if threads[n]["turn"] != "closed")
 		ids = [num(e) for e in sorted(opn, key=num) if is_unassigned(e)]
 		name = _project_arg(args[1])
 	elif len(args) == 2 and re.match(r"^[TtQq]?\d+([,\s]+[TtQq]?\d+)*$", args[0]):
@@ -1623,8 +1804,8 @@ def ledger_stats():
 	print(f"events: {len(evs)} in {rel_repo(ledger_path())}")
 
 
-def item_reopen(kind, n, reason=None, note=None):
-	"""reason/note (10.2.0, tasks): why it is reopened (rework: markup|taste|bug|misread|other)."""
+def item_reopen(kind, n, reason=None, note=None, text=None, default=None):
+	"""Reopen an item, optionally recording a new question and default or a task rework reason and note."""
 	if not ledger_mode():
 		sys.exit("reopen needs the ledger: run `master.py ledger-import` first")
 	evs = ledger_events()
@@ -1633,6 +1814,16 @@ def item_reopen(kind, n, reason=None, note=None):
 	if not any(b.startswith(pat) for b in closed):
 		sys.exit(f"{kind.upper()}{n} is not closed (nothing to reopen)")
 	ev = {"kind": kind, "id": n, "event": "reopen", "date": time.strftime("%Y-%m-%d")}
+	if text is not None:
+		if not text.strip() or len(text) > 4000:
+			sys.exit("A message needs 1 to 4000 characters.")
+		ev["text"] = text.strip()
+		if default:
+			if len(default.splitlines()) != 1:
+				sys.exit("Use a single line for --default")
+			key = default.strip().strip("()").lower()
+			options = M.q_options(text)
+			ev["default"] = f"({key}) {options[key]}" if key in options else default.strip()
 	ev.update({k: v for k, v in (("reason", reason), ("note", note)) if v})
 	ledger_append([ev])
 	write_view(kind)
@@ -1643,7 +1834,7 @@ def item_reopen(kind, n, reason=None, note=None):
 
 
 # ---- open-questions file (numbered, board + marker coordinates, date asked, status; master re-asks the oldest) ----
-Q_HEAD = ("# Open questions for the user\n\n"
+Q_HEAD = ("# Questions\n\n"
           "Numbered; each entry: question, board + marker coordinates, date asked, status. Master: after every closed demo re-ask the next one\n"
           "(`master.py q-list` shows ASK NEXT = least recently asked), then `q-asked N`; when the user answers: `q-answer N \"answer\"`\n"
           "(moves it to Answered). New: `q-add --board B --where \"x,y\" --title T \"question\"`. Edit by hand is fine; keep the `### Q<n> | title` headers.\n"
@@ -1655,6 +1846,33 @@ Q_HEAD = M.CONFIG.get("questions_head") or Q_HEAD	# 10.0.0: head of a NEW questi
 def q_path():
 	"""Return the questions markdown file ($MASTER_QUESTIONS_FILE or tooling `questions_file`)."""
 	return os.environ.get("MASTER_QUESTIONS_FILE") or os.path.join(M.REPO, M.TOOLING.get("questions_file", "docs/open-questions.md"))
+
+
+def conversations(events=None):
+	"""Return indexed threads and author Markdown blocks from the same ledger snapshot."""
+	events = ledger_events(False) if events is None else events
+	threads = question_threads(events)
+	return threads, author_blocks(threads, events)
+
+
+def question_snapshot():
+	"""Read open, answered and author blocks with the corresponding turns from one consistent snapshot."""
+	if ledger_mode():
+		events = ledger_events()
+		opened, answered = ledger_replay("q", events)
+		threads, author = conversations(events)
+	else:
+		_, opened, answered = _legacy_q_load()
+		threads, author = {}, {}
+		for block in opened + answered:
+			messages = [{"side": "master", "time": q_asked_dates(block)[0], "text": _question_text(block)}]
+			if block in answered:
+				answer = re.search(r"(?m)^- Answer: (.*(?:\n[ \t].*)*)", block)
+				messages.append({"side": "author", "time": _field_date(block, "Status") or "",
+				                 "text": answer[1].replace("\n  ", "\n") if answer else ""})
+			threads[q_num(block)] = {"starter": "master", "turn": "author" if block in opened else "closed",
+			                         "messages": messages, "revision": len(messages)}
+	return opened, answered, author, threads
 
 
 def q_load():
@@ -1721,9 +1939,9 @@ def q_field(e, name):
 	return m.group(1).strip() if m else ""
 
 
-def _question_text(e):
-	"""Read the Question field, including indented continuation lines."""
-	m = re.search(r"(?m)^- Question: (.*(?:\n[ \t].*)*)", e)
+def _question_text(e, field="Question"):
+	"""Read the Question or Answer field, including indented continuation lines."""
+	m = re.search(r"(?m)^- " + field + r": (.*(?:\n[ \t].*)*)", e)
 	return "\n".join(line.strip() for line in m.group(1).splitlines()) if m else ""
 
 
@@ -1737,8 +1955,9 @@ def q_attached_pictures(e):
 
 
 def q_picture_entries(e, dimensions=False):
-	"""Resolve explicit attachments and literal references in a question block."""
-	return M._submod("question_pictures").entries(M.PROJECT, _question_text(e), q_attached_pictures(e), dimensions)
+	"""Resolve explicit attachments and literal references, including prompts before a follow-up."""
+	history = e.partition("\n- Conversation:\n")[2]
+	return M._submod("question_pictures").entries(M.PROJECT, history or _question_text(e), q_attached_pictures(e), dimensions)
 
 
 def _picture_names(e):
@@ -1881,11 +2100,26 @@ def entry_project(e):
 	return q_field(e, "Project") or task_project(None)
 
 
-def q_list(show_all=False, full=False, project=None, unassigned=False):
-	"""Print the open questions (and answered ones with show_all); project (10.9.0) keeps only that project's entries,
-	unassigned (10.10.0) only the entries without a `- Project:` line."""
+def q_list(show_all=False, full=False, project=None, unassigned=False, master=False):
+	"""List the author queue, pending master replies or all conversations, optionally filtering by project."""
 	ledger_hint()
 	head, opn, ans = q_load()
+	if master or show_all:
+		threads, author = conversations()
+		hits = 0
+		for n, block in author.items():
+			if (unassigned and not is_unassigned(block)) or (project and entry_project(block) != project):
+				continue
+			if master and threads[n]["turn"] != "master":
+				continue
+			hits += 1
+			print(block if full else f"Q{n} [{q_field(block, 'Status')}] {q_title(block)} · {entry_project(block)}")
+			if threads[n]["turn"] == "master":
+				print(reply_hint(n, threads[n]))
+		if master:
+			if not hits:
+				print("No questions waiting for master")
+			return
 	if unassigned:
 		opn = [e for e in opn if is_unassigned(e)]
 		ans = [e for e in ans if is_unassigned(e)]
@@ -1959,8 +2193,10 @@ def answer_type(text, default=None):
 	return "free-text"
 
 
-def q_answer(n, text, date=None, atype=None):
+def q_answer(n, text, date=None, atype=None, revision=None):
 	"""atype (10.2.0): answer type; detected from the text when not given."""
+	if not text.strip():
+		sys.exit("Answer cannot be empty")
 	head, opn, ans = q_load()
 	e = q_find(n, opn)
 	waiting = _waiting_tasks()
@@ -1969,14 +2205,15 @@ def q_answer(n, text, date=None, atype=None):
 		evs = ledger_events(False)
 		add = next((x for x in evs if x.get("kind") == "q" and x.get("event") == "add" and str(x.get("id")) == str(n)), {})
 		ledger_append([{"kind": "q", "id": n, "event": "answer", "date": d, "text": text, "answered_at": ts_now(),
-		                "answer_type": atype or answer_type(text, add.get("default") or M.q_default(e))}])
+		                **({"_revision": revision} if revision is not None else {}),
+		                "answer_type": atype or answer_type(text, M.q_default(e))}])
 		blocked = [t for t in (add.get("blocks") or []) if any(x.get("kind") == "t" and x.get("event") == "wait" and x.get("q") == n
 		                                                    and x.get("action") == "start" and str(x.get("id")) == str(t) for x in evs)]
 		if blocked:	# 10.2.0: the tasks this question blocked stop waiting
 			ledger_append([{"kind": "t", "id": t, "event": "wait", "action": "end", "reason": "question", "q": n, "date": d} for t in blocked])
 			write_view("t")
 	opn.remove(e)
-	e = re.sub(r"(?m)^- Status: .*$", f"- Status: answered {d}", e).rstrip("\n") + f"\n- Answer: {text}\n"
+	e = re.sub(r"(?m)^- Status: .*$", f"- Status: answered {d}", e).rstrip("\n") + f"\n- Answer: {_task_text(text)}\n"
 	ans.append(e)
 	q_save(head, opn, ans)
 	print(f"Q{n} answered {d} and moved to Answered")
