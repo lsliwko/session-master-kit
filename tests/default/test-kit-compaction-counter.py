@@ -177,7 +177,7 @@ class CompactionTests(unittest.TestCase):
 		panel = (assets / 'index.html').read_text(encoding='utf-8').split('data-panel="context"')[1].split('data-panel="efficiency"')[0]
 		self.assertIn('d-flex flex-wrap align-items-baseline', panel)
 		for row in ('c()', 'a'):
-			self.assertIn('x-show="%s.compaction_count != null"' % row, panel)
+			self.assertIn('x-show="%s.compaction_count != null && !(%s.compaction_count > 0 && %s.compaction_key)"' % (row, row, row), panel)
 			self.assertIn('x-text="compactionText(%s.compaction_count)"' % row, panel)
 			self.assertIn(':title="compactionTitle(%s.last_compaction)"' % row, panel)
 

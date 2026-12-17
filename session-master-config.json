@@ -1,7 +1,7 @@
 // Session Master Kit configuration (JSON5: comments, trailing commas and unquoted keys are allowed).
 //
 // Install: copy this file to <project>/session-master-kit/session-master-config.json and keep only the settings you change.
-// Every setting is optional. The value shown is an example; where the built-in default differs, the comment names it.
+// Every setting is optional, and settings shown behind // are examples that stay off until you remove the slashes. The value shown is an example; where the built-in default differs, the comment names it.
 // Load order: <project>/.claude/ first, then <project>/session-master-kit/; keys of the later file replace the same keys of the
 // earlier one. In each folder the first existing name wins: session-master-config.json, session-master.json,
 // session-master.example.json. Paths are relative to the project root unless they are absolute or start with "~".
@@ -12,17 +12,18 @@
 	// ---- State and file locations -------------------------------------------------------------------------------------
 
 	// Folder for the machine-local state (master lock, inbox, process registry, indexes, stats ledger).
-	// Default: ~/.cache/claude-master/<project folder name>, with a short hash added when another project of that name owns it. Env SESSION_MASTER_DIR overrides it.
-	state_dir: "~/.cache/claude-master/myproject",
+	// Default: ~/.cache/claude-master/<project folder name>, with a short hash added when another project of that name owns it, so two
+	// projects of the same name never share an inbox or copies. Env SESSION_MASTER_DIR overrides it. Set it only for a fixed location.
+	// state_dir: "~/.cache/claude-master/myproject",
 
 	// Files only the master session may write (hook-enforced). Path suffixes, relative to the project; a command line that mentions one and writes is blocked too.
 	protected_files: ["docs/handover.md", "docs/open-questions.md", "docs/open-tasks.md", "docs/ledger.jsonl"],
 
 	// Bash commands only the master may run: list of regular expressions matched against the command line.
-	master_only_commands: ["tools/build\\.sh", "tools/deploy\\.sh", "npm run (dev|start)"],
+	// master_only_commands: ["tools/build\\.sh", "tools/deploy\\.sh", "npm run (dev|start)"],
 
 	// Text that, when it appears in a master-only command, tells the block message how to opt in ("allowed with ..."). Default: none.
-	private_marker: "BUILD_DIR=",
+	// private_marker: "BUILD_DIR=",
 
 	// File every sub-agent brief must tell its agent to read first (checked by the brief hook). Default: docs/hard-rules.md.
 	hard_rules_file: "docs/hard-rules.md",
@@ -139,10 +140,11 @@
 	//   dir/glob: where the items are; target_field/saved_field: dotted paths of the item's target and save time;
 	//   actionable_fields/question_fields: fields (list length or number) that make an item OPEN / QUESTION;
 	//   verify: check command ({target}, {files} are filled in); verify_timeout: seconds.
+	// Example check command (none runs unless you set one): verify: "python3 tools/check.py {target} {files}".
 	feedback_ledger: {
 		dir: ".claude/feedback", glob: "*.json", target_field: "target", saved_field: "saved",
 		actionable_fields: ["issues"], question_fields: ["questions"],
-		verify: "python3 tools/check.py {target} {files}", verify_timeout: 600,
+		verify_timeout: 600,
 	},
 
 	// ---- Providers -----------------------------------------------------------------------------------------------------
@@ -223,7 +225,8 @@
 	// ignore: names or relative paths (fnmatch) left out of copies, besides .git, __pycache__ and .DS_Store.
 	// keep_both: names or relative paths (fnmatch) of files in which additions of both sides are always kept, equal entries once
 	//   (default: ["CHANGELOG*"], [] = none).
-	copies: { source: "../shared-lib", dir: "~/.cache/myproject/agents/{job}/repo", test: "python3 -m pytest -q", ignore: ["*.log", "node_modules"], keep_both: ["CHANGELOG*", "docs/commands.md"] },
+	// Example (all keys optional; without them the copy is made from the project into <state_dir>/copies/{job}/repo and no test runs):
+	// copies: { source: "../shared-lib", dir: "~/.cache/myproject/agents/{job}/repo", test: "python3 -m pytest -q", ignore: ["*.log", "node_modules"], keep_both: ["CHANGELOG*", "docs/commands.md"] },
 
 	// ---- Clean-up of finished agents' folders (`sweep-work`) -----------------------------------------------------------
 
@@ -241,11 +244,20 @@
 	// max_heavy_runs: heavy runs at the same time on the machine (default 1). max_agents: running agents of all projects together
 	// (default 0 = no limit). heavy_commands: regular expressions of commands that the hook blocks outside `master.py heavy run`
 	// while another project does a heavy run (default none).
-	machine: { max_heavy_runs: 1, max_agents: 0, heavy_commands: ["tests/run-all", "\\bbenchmark\\.py"] },
+	// Example: heavy_commands: ["tests/run-all", "\\bbenchmark\\.py"].
+	machine: { max_heavy_runs: 1, max_agents: 0 },
 	// Task loop starts ready work in isolated copies or on separate file sets. 0 (or omitted) means no project cap.
 	// completion_nudges: false disables the inbox check for quiet agents that may have finished.
 	// completion_quiet_seconds: how long output and process activity must be quiet before a nudge (default 300).
 	// task_loop: { max_parallel: 0 },
+	// Recurring tasks of the task loop (off unless configured): an entry adds one dated task when due, never while the previous one is open.
+	// every_hours (default 24, minimum 1) or window "09:00-11:00" (local time, one per day); text; optional project, priority, kind,
+	// enabled, ask_providers ("top" or ["claude", "gpt"]: the task text names the top model of each provider usable now).
+	// `preset: "kit-enhancements"` adds a daily round of kit improvements (releases still need the usual approval).
+	// `preset: "question-review"` posts a daily inbox nudge to go through the open questions (mode "questions": no task; min_age_hours 24,
+	// stale_days 7); close answered or obsolete ones with `master.py q-done N "reason"`.
+	// Check with `master.py recurring dry-run`.
+	// task_loop: { recurring: [ { preset: "kit-enhancements" }, { id: "review", text: "Review the open questions.", every_hours: 168 } ] },
 
 	// ---- Periodic maintenance (`maintenance`) --------------------------------------------------------------------------
 
@@ -268,7 +280,7 @@
 		// Processes that mean "a demo or dev server is open": exe (regex on the program name), regex (on the arguments),
 		// optional arg (index of the argument to test), game (true = counts for games-only checks) and scope ("machine" = also
 		// processes of other projects count; default: only those of this project).
-		busy: [{ exe: "node", regex: "dev-server[.]js" }],
+		// busy: [{ exe: "node", regex: "dev-server[.]js" }],
 		template: "session-master-kit/templates/brief-template.md",          // brief skeleton
 		handover_template: "session-master-kit/templates/handover-template.md", // named when the handover grows too big
 		briefs_dir: "session-master-kit/briefs",                              // where `brief JOB` writes briefs

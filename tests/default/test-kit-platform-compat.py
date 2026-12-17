@@ -674,6 +674,18 @@ class FilesAndPrograms(unittest.TestCase):
 			PC.move_exclusive(self.a, self.b)
 		self.assertFalse(os.path.exists(self.b))
 
+	def test_move_exclusive_atomic(self):
+		"""Atomic publication rejects platforms without hard links and uses exclusive rename on Windows."""
+		Path(self.a).write_bytes(b"source")
+		with mock.patch.object(PC, "is_windows", return_value=False), mock.patch.object(PC.os, "link", side_effect=OSError("no links")):
+			with self.assertRaises(OSError):
+				PC.move_exclusive(self.a, self.b, atomic=True)
+		self.assertEqual(Path(self.a).read_bytes(), b"source")
+		self.assertFalse(os.path.exists(self.b))
+		with mock.patch.object(PC, "is_windows", return_value=True), mock.patch.object(PC.os, "rename", side_effect=FileExistsError) as rename:
+			self.assertFalse(PC.move_exclusive(self.a, self.b, atomic=True))
+			rename.assert_called_once_with(self.a, self.b)
+
 	def test_find_program_order_and_folders(self):
 		"""$PATH, then $PACKAGES (nothing on Windows), then a folder, where Windows tries the launcher suffixes first."""
 		def search(have, platform):

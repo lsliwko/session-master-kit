@@ -134,7 +134,7 @@ def infer_tasks(name, what=""):
 	return (nums, src) if nums else ([], None)
 
 
-def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False, tasks=None, work_dir=None, job_kind=None, fresh=False, provider=None, model=None, effort=None, prompt="", brief_path=None, context_limit=None, continues=None):
+def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False, tasks=None, work_dir=None, job_kind=None, fresh=False, provider=None, model=None, effort=None, prompt="", brief_path=None, context_limit=None, continues=None, est=None):
 	"""tasks (10.2.0): task numbers the agent works on; kept from an earlier entry of the same agent when not given, else read from the
 	job name or the description (infer_tasks; entry field tasks_from). job_kind: the brief's kind (agent-done default kind).
 	work_dir: absolute path of the agent's work folder (`archive` removes it); kept from an earlier entry when not given.
@@ -213,6 +213,8 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 	payload = dict(agent=name, owner=owner, what=what, status=status, agent_id=entry.get("agent_id"), replaced=len(prev), status_path=status)
 	if tl:
 		payload["tasks"] = tl	# 10.2.0, only when linked (payload of unlinked agents unchanged)
+		if est:
+			payload["est"] = est	# estimate for linked tasks that have none
 	plugin_event("agent_add", **payload)
 
 
@@ -1767,6 +1769,9 @@ def status():
 	other = _submod("machine_runs").other_masters_line()
 	if other:
 		print(other)
+	if isinstance(CONFIG.get("task_loop"), dict) and "recurring" in CONFIG["task_loop"]:
+		for line in _submod("recurring_nudges").status_lines():
+			print(line)
 
 
 REPO = PROJECT

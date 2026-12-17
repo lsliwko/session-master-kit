@@ -137,6 +137,26 @@ def _context_rule(rule):
 	return out
 
 
+def _low_rule(rule):
+	"""Return the stored low-reserve fields of a provider rule: `low_below_pct` (0..100) and `low_instructions` (text). Raises
+	ValueError for a value that is not a percentage or a text. Empty values are dropped."""
+	out = {}
+	value = rule.get("low_below_pct")
+	if value is not None and value != "":
+		if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 100:
+			raise ValueError("Low below must be a percentage between 0 and 100")
+		out["low_below_pct"] = value
+	text = rule.get("low_instructions")
+	if text is not None:
+		if not isinstance(text, str):
+			raise ValueError("Low-reserve instructions must be a string")
+		if len(text.strip()) > _MAX_INSTRUCTIONS_LEN:
+			raise ValueError(f"Low-reserve instructions too long (max {_MAX_INSTRUCTIONS_LEN} chars)")
+		if text.strip():
+			out["low_instructions"] = text.strip()
+	return out
+
+
 def _normalize_provider_rules(raw_rules):
 	"""Ignore legacy task filters while preserving instructions and complexity (the provider's default unless the rule names one)."""
 	if not isinstance(raw_rules, dict):
@@ -153,8 +173,13 @@ def _normalize_provider_rules(raw_rules):
 			ctx = _context_rule(v)
 		except ValueError:
 			ctx = {}
-		if instr or "complexity" in v or ctx:
-			out[pid] = {"instructions": instr, "complexity": complexity, **ctx}
+		try:
+			_low_rule(v)
+		except ValueError:
+			v = {k: x for k, x in v.items() if not k.startswith("low_")}
+		low = _low_rule(v)
+		if instr or "complexity" in v or ctx or low:
+			out[pid] = {"instructions": instr, "complexity": complexity, **ctx, **low}
 	return out
 
 
@@ -385,6 +410,8 @@ def _read_general_settings(master_provider=None, usage_stats=None, native_provid
 			"offered_model_case_sensitive": prov.MODEL_ID_CASE_SENSITIVE,
 			"instructions": str(prule.get("instructions") or ""),
 			"complexity": P.rule_complexity(pid, prule),
+			"low_instructions": str(prule.get("low_instructions") or ""),
+			**(PQ.low_view(pid, q, M.CONFIG, {"provider_rules": merged_rules}) if PQ is not None and hasattr(PQ, "low_view") else {"low_below_pct": None, "low_now": ""}),
 			**P.context_limits(pid, M.CONFIG, raw),
 			"model_limits": _limit_rows,
 			"new_limits": [{"model": r["model"], "hard": r["recommended"], "soft": r["recommended_soft"]} for r in _limit_rows if r.get("new")],
@@ -563,7 +590,14 @@ def _save_general_settings_locked(
 					return False, {"error": f"provider_rules.{pid}.complexity must be a string"}
 			else:
 				complexity = prev_rule.get("complexity")
+			try:
+				low = _low_rule(dict(prev_rule, **v))
+			except ValueError as ex:
+				return False, {"error": str(ex)}
 			cur_rules[pid] = dict(prev_rule, instructions=instr, complexity=complexity, **ctx)
+			for field in ("low_below_pct", "low_instructions"):
+				cur_rules[pid].pop(field, None)
+			cur_rules[pid].update(low)
 			if complexity is None:
 				cur_rules[pid].pop("complexity")
 			if "master_soft" in v and v["master_soft"] is None:
@@ -1048,6 +1082,23 @@ def _task_excerpt(item, result=None):
 	return "\n".join(reversed(notes))[-600:]
 
 
+def _apply_started_progress(item):
+	"""Mark a task whose work began (`started`) and, when nobody gave an estimate or a percentage, show a bar from the median time of
+	similar finished tasks (progress_source "similar"). A typed estimate or percentage is never replaced; nothing is stored."""
+	state, elapsed = item.get("state"), int(item.get("elapsed_seconds") or 0)
+	item["started"] = state in ("in_progress", "review") or (state in ("paused", "blocked", "prerelease", "postrelease") and (elapsed > 0 or item.get("progress_source") != "none"
+	                                                                                           or any(h.get("state") in ("in_progress", "review") for h in item.get("history") or ())))
+	item["est_source"] = "typed" if item.get("est_seconds") else ""
+	if item["started"] and not item.get("est_seconds") and item.get("progress_source") == "none":
+		try:
+			est, scope = M._submod("reporting").similar_estimate(item.get("project"), item.get("category"))
+		except Exception:
+			return
+		item.update(est_seconds=est, est_source="similar", est_scope=scope, progress_source="similar", remaining_seconds=None if state != "in_progress" else max(0, est - elapsed))
+		item["progress_pct"] = max(0, min(99, int(round(elapsed * 100.0 / est))))
+	item["over_estimate"] = bool(item["started"] and item.get("est_seconds") and elapsed >= int(item["est_seconds"]) and state != "done")
+
+
 def _collect_tasks_detail(task_usage=None, dependencies=None, workers=()):
 	"""Merge open tasks from ledger/open-tasks.md with live progress, status, ETA, and history from task_progress.db."""
 	progress_by_id, history_by_id = _load_task_progress_db()
@@ -1131,9 +1182,10 @@ def _collect_tasks_detail(task_usage=None, dependencies=None, workers=()):
 			item["only_provider"] = fields.get("Only provider", "").strip().lower()
 			item["only_provider_blocked"] = ""
 			if item["only_provider"]:	# BLOCKED is derived: the provider cannot be used now; a state the user set stays
-				if item["only_provider"] not in block_reasons:
-					block_reasons[item["only_provider"]] = M._submod("ledger").task_block_reason(item["only_provider"])
-				item["only_provider_blocked"] = block_reasons[item["only_provider"]]
+				reason_key = (item["only_provider"], M._submod("ledger").ledger_category(item["ledger"]))	# a reserve may pass work of some kinds
+				if reason_key not in block_reasons:
+					block_reasons[reason_key] = M._submod("ledger").task_block_reason(item["only_provider"], tid, reason_key[1])
+				item["only_provider_blocked"] = block_reasons[reason_key]
 				if item["only_provider_blocked"] and item["state"] in ("idle", "in_progress"):
 					item["state"] = "blocked"
 					item["blocked_by_provider"] = True	# waits for the provider only, not for the user
@@ -1150,11 +1202,12 @@ def _collect_tasks_detail(task_usage=None, dependencies=None, workers=()):
 			_apply_task_usage(item, usage_by_id.get(tid))
 			if item["state"] == "review" and item.get("agent_elapsed_s"):
 				item["elapsed_seconds"] = max(item["elapsed_seconds"], item["agent_elapsed_s"])
+			_apply_started_progress(item)
 			ov_pm = model_overrides.get(str(tid)) or {}
 			item["override_provider"] = str(ov_pm.get("provider") or "")
 			item["override_model"] = str(ov_pm.get("model") or "")
 			# Detect a concurrent edit while a modal has paused auto-refresh.
-			item["edit_version"] = hashlib.sha256(json.dumps([block, item["importance"], item["est_seconds"],
+			item["edit_version"] = hashlib.sha256(json.dumps([block, item["importance"], None if item.get("est_source") == "similar" else item["est_seconds"],
 			                                               item["override_provider"], item["override_model"]]).encode()).hexdigest()
 			tasks_detail.append(item)
 		# Order open tasks by importance descending (critical > high > medium > low), then task id ascending
@@ -1253,7 +1306,7 @@ def _collect_questions_detail(dependencies=None):
 	other = []
 	try:
 		ledger = M._submod("ledger")
-		opn_q, answered, author, threads = ledger.question_snapshot(include_bookmarked_archives=True)
+		opn_q, answered, author, threads = ledger.question_snapshot(include_bookmarked_archives=True, include_exports=True)
 		can_bookmark = ledger.ledger_mode()
 		impacts = ledger.question_task_waits(dependencies)
 		for block in sorted(opn_q, key=M.q_num):
@@ -1261,9 +1314,10 @@ def _collect_questions_detail(dependencies=None):
 			open_questions.append(first.replace("### ", "", 1))
 			thread = threads[M.q_num(block)]
 			questions_detail.append(dict(_question_detail(block, impacts.get(M.q_num(block), ())),
-			                             starter="master", turn="author", revision=thread["revision"], can_bookmark=can_bookmark,
-			                             answer_handled=thread["answer_handled"],
+			                             starter=thread["starter"], turn="author", revision=thread["revision"], can_bookmark=can_bookmark,
+			                             answer_handled=thread["answer_handled"], read=thread["read"],
 			                             bookmarked=thread["bookmarked"], exchange_count=thread["exchange_count"],
+			                             **({"decision_export": thread["decision_export"]} if "decision_export" in thread else {}),
 			                             has_pictures=next(ledger.q_picture_entries(block), None) is not None))
 		for block in reversed(answered + list(author.values())):
 			n = M.q_num(block)
@@ -1272,8 +1326,9 @@ def _collect_questions_detail(dependencies=None):
 			              **({"project_id": thread.get("project_id", "home")} if M.PROJECTS else {}),
 			              "tasks": [int(x) for x in re.findall(r"T(\d+)", M.q_field(block, "Tasks"))],
 			              "topic": M.q_field(block, "Topic"),
+			              **({"decision_export": thread["decision_export"]} if "decision_export" in thread else {}),
 			              "title": M.q_title(block), "starter": thread["starter"], "turn": thread["turn"],
-			              "answer_handled": thread["answer_handled"],
+			              "answer_handled": thread["answer_handled"], "read": thread["read"],
 			              "can_bookmark": can_bookmark, "bookmarked": thread["bookmarked"], "exchange_count": thread["exchange_count"],
 			              "revision": thread["revision"], "asked": thread["messages"][-1]["time"][:10]})
 	except Exception:
@@ -1468,6 +1523,7 @@ _WORK_DIR_SIZES = {}	# work folder -> (checked at, size text)
 # Live sub-agent name -> {"transcript", "status"} file paths, refreshed by every snapshot. The paths stay on the server: the
 # /api/agent-output endpoint resolves a listed agent name to them, so a request can never name an arbitrary file.
 _AGENT_SOURCES = {}
+_COMPACTION_SOURCES = {}	# "master" or "agent:<name>" -> (provider, session id, transcript, hook log) of the sessions shown in the context panel
 _SNAP_CACHE = {}	# part name -> (key, value): results of the expensive snapshot parts, valid while their key is unchanged
 _SNAP_CACHE_LOCK = threading.Lock()
 
@@ -1513,6 +1569,32 @@ def agent_output(name):
 	if not src:
 		return None
 	return dict(_metrics.agent_output_tail(src["transcript"], src["status"]), name=name, generated_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+
+
+def compaction_history(key, limit=100):
+	"""Compactions of the session KEY ("master" or "agent:<name>") of the context panel, newest first, with a summary; None when
+	the session is unknown or its provider keeps no history. LIMIT caps the entries listed (the summary covers all of them)."""
+	if key not in _COMPACTION_SOURCES:
+		shared_snapshot()
+	src = _COMPACTION_SOURCES.get(key)
+	prov = P.get_provider(P.canonical_provider(src[0])) if src else None
+	events = prov.compaction_events(M.PROJECT, src[1], src[2], src[3]) if prov else None
+	if not events:
+		return None
+	entries = []
+	for e in events:
+		pre, post = e.get("pre_tokens"), e.get("post_tokens")
+		known = pre is not None and post is not None
+		entries.append(dict(e, reduction_tokens=pre - post if known else None,
+		                    reduction_pct=round(100.0 * (pre - post) / pre, 1) if known and pre else None))
+	pairs = [e for e in entries if e["reduction_tokens"] is not None]
+	summary = {"count": len(entries), "measured": len(pairs),
+	           "avg_pre_tokens": round(sum(e["pre_tokens"] for e in pairs) / len(pairs)) if pairs else None,
+	           "avg_post_tokens": round(sum(e["post_tokens"] for e in pairs) / len(pairs)) if pairs else None,
+	           "total_reduction_tokens": sum(e["reduction_tokens"] for e in pairs) if pairs else None,
+	           "approximate": any(e["approximate"] for e in pairs)}
+	entries.reverse()
+	return {"session": key, "provider": src[0], "summary": summary, "entries": entries[:limit], "truncated": len(entries) > limit}
 
 
 def shared_snapshot(live=None):
@@ -1660,6 +1742,13 @@ def _task_loop_status(lock, master_state):
 		return None
 	limit = TP._loop_settings(M.CONFIG)["max_parallel"]
 	status = {"max_parallel": limit, "label": str(limit) if limit else "no limit", "reason": None, "hints": []}
+	if isinstance(M.CONFIG.get("task_loop"), dict) and "recurring" in M.CONFIG["task_loop"]:	# only when configured
+		try:
+			status["recurring"] = [dict(r, next_text=("now" if r["next"] is not None and r["next"] <= time.time() else
+			                       time.strftime("%Y-%m-%d %H:%M", time.localtime(r["next"])) if r["next"] else ""))
+			                       for r in M._submod("recurring_nudges").describe()]
+		except Exception:
+			pass
 	if master_state == "alive" and lock.get("provider"):
 		api = SimpleNamespace(project_dir=M.REPO, state_dir=M.STATE,
 		                      state_path=lambda name: os.path.join(M.STATE, "plugins", "task_progress", name))
@@ -1704,14 +1793,18 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 	                          model=latest_model or None, state=M.STATE)	# the tuned limit of the master's model, as the hook uses it
 	log_path = os.path.join(M.STATE, CT.COMPACTIONS_FILE) if CT else None
 
-	def _compactions(prov_name, session_id, path):
-		"""Compaction fields for the session shown in a context gauge."""
+	sources = {}
+
+	def _compactions(prov_name, session_id, path, key):
+		"""Compaction fields for the session shown in a context gauge; the session is remembered under KEY for compaction_history()."""
 		prov = P.get_provider(P.canonical_provider(prov_name))
 		session_id = session_id if isinstance(session_id, str) else None
 		path = path if isinstance(path, str) else None
 		summary = prov.compaction_summary(M.PROJECT, session_id, path, log_path) if prov else None
 		count, last = summary if summary is not None else (None, None)
-		return {"compaction_count": count, "last_compaction": last}
+		if summary is not None:
+			sources[key] = (prov_name, session_id, path, log_path)
+		return {"compaction_count": count, "last_compaction": last, "compaction_key": key if summary is not None else None}
 
 	agent_stats = _active_agent_stats(active_agents, stats_rows + context_rows, lock)
 	unread_by_agent = _unread_by_agent(active_agents, *live["_inbox"])
@@ -1757,7 +1850,7 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 			"work_dir": _work_dir_info(reg.get("work_dir"))[0],
 			"work_dir_size": _work_dir_info(reg.get("work_dir"))[1],
 			"last_tokens": last_c,
-			**_compactions(prov, r.get("agent_id") or reg.get("agent_id"), r.get("file")),
+			**_compactions(prov, r.get("agent_id") or reg.get("agent_id"), r.get("file"), "agent:" + name),
 			"peak_tokens": peak_c,
 			"soft": int(cap * 0.75),
 			"cap": cap,
@@ -1769,10 +1862,10 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 			"state": "RUNNING",
 		})
 	master_row = latest_row if owner_found or not owner_id else {}
-	return {
+	context = {
 		"last_tokens": latest_ctx,
 		**_compactions(lock.get("provider") or master_row.get("provider") or P.DEFAULT_PROVIDER,
-		               owner_id or master_row.get("session"), master_row.get("file")),
+		               owner_id or master_row.get("session"), master_row.get("file"), "master"),
 		**latest_timing,
 		"soft": int(limits["master_soft"]),
 		"hard": int(limits["master_context"]),
@@ -1781,7 +1874,10 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 		"tuned": bool(limits.get("tuned")),
 		"tuning": _context_tuning_summary(),
 		"subagents": subagent_contexts[:50],
-	}, limits, agent_sources
+	}
+	_COMPACTION_SOURCES.clear()
+	_COMPACTION_SOURCES.update(sources)
+	return context, limits, agent_sources
 
 
 def _usage_totals(stats_rows, by_provider, pricing):
@@ -1869,6 +1965,7 @@ def project_snapshot(snapshot, key, panels=None):
 			view["tokens_by_task_group"] = [dict(row, project_id=key) for row in report["by_task_group"]]
 			view["tokens_by_agent"] = report["by_agent"]
 			view["tokens_by_agent_over_window"] = report["by_agent_over_window"]
+			view["token_totals"] = report["token_totals"]
 		if wants("efficiency"):
 			view["totals"] = _usage_totals(stats, _metrics._store_usage_totals(native, pricing)["all"], pricing)
 		if wants("activities"):
@@ -1978,6 +2075,7 @@ def _collect_snapshot(live=None):
 		"tokens_by_task_group": task_groups,
 		"tokens_by_agent": usage_reports["by_agent"],
 		"tokens_by_agent_over_window": usage_reports["by_agent_over_window"],
+		"token_totals": usage_reports["token_totals"],
 		"improvement_notes_detail": improvement_notes_detail,
 		"model_feedback": M._submod("model_feedback").table(stats_rows=stats_rows),
 		"provider_self_test": self_test,
@@ -2036,12 +2134,12 @@ def _agent_message_write(job, body):
 	return True, json.loads(proc.stdout.splitlines()[-1])
 
 
-def _question_write(action, n=None, text="", project=None, revision=None, topic=None, decision=None, bookmarked=None):
+def _question_write(action, n=None, text="", project=None, revision=None, topic=None, decision=None, bookmarked=None, read=None, auto=None):
 	"""Send data on stdin to the guarded ledger writer in the same environment as other dashboard actions."""
 	env, _ = _master_env()
 	payload = [action, n, text, project, revision]
-	if topic is not None or decision is not None or bookmarked is not None:
-		payload.append({"topic": topic, "decision": decision, "bookmarked": bookmarked})
+	if topic is not None or decision is not None or bookmarked is not None or read is not None or auto is not None:
+		payload.append({"topic": topic, "decision": decision, "bookmarked": bookmarked, "read": read, "auto": auto})
 	script = (
 		"import json, sys\n"
 		"sys.path.insert(0, sys.argv[1])\n"
@@ -2056,8 +2154,12 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 		"elif action == 'bookmark':\n"
 		"    ledger.set_question_bookmark(n, options['bookmarked'])\n"
 		"    print(json.dumps({'question_id': n, 'bookmarked': options['bookmarked']}))\n"
+		"elif action == 'read':\n"
+		"    ledger.set_question_read(n, options['read'], revision)\n"
+		"    print(json.dumps({'question_id': n, 'read': options['read']}))\n"
 		"elif action == 'export':\n"
-		"    try: print(json.dumps(master._submod('question_topics').export(n, revision)))\n"
+		"    topics, auto = master._submod('question_topics'), options.get('auto')\n"
+		"    try: print(json.dumps(topics.export(n, revision) if auto is None else topics.set_auto(n, auto == 'on', revision)))\n"
 		"    except OSError as ex: sys.exit('Could not export decisions: ' + str(ex))\n"
 		"else: print(json.dumps({'question_id': ledger.chat_write(action, n, text, project, revision, options.get('topic'))}))\n"
 	)
@@ -2071,7 +2173,7 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 	if action in ("answer", "review", "close-prompt"):
 		return True, {"question_id": n, "message": proc.stdout.strip()}
 	data = json.loads(proc.stdout.splitlines()[-1])
-	if action in ("export", "bookmark"):
+	if action in ("export", "bookmark", "read"):
 		return True, data
 	n = data["question_id"]
 	return True, {"question_id": n, "message": f"Q{n} saved"}

@@ -52,6 +52,9 @@
   .modal-body table, .panel-body table:not(:has(> thead.sticky-top)) { display: block; overflow-x: auto; }
   .card-table tr th, .card-table tr td { overflow-wrap: anywhere; padding-left: .4rem; padding-right: .4rem; }
 }
+/* Token totals line under the task-group table: same left edge as the first table column, room below. */
+.token-totals { padding: .5rem var(--tblr-card-spacer-x, 1.25rem) .75rem; }
+@media (max-width: 576px) { .token-totals { padding-left: 1rem; padding-right: 1rem; } }
 /* Overview strip, task filter bar and compact task rows. */
 .needs-strip { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; padding-top: .75rem; }
 .needs-strip strong { margin-right: .25rem; }
@@ -61,7 +64,8 @@
 .task-filter .text-secondary { flex: 0 0 100%; }
 .task-line { display: flex; flex-wrap: wrap; align-items: center; column-gap: .75rem; margin-top: .25rem; }
 .task-progress { display: flex; align-items: center; gap: .5rem; }
-.task-progress .progress { width: 6rem; }
+.task-progress .progress { width: 6rem; flex: none; }
+.task-progress > span { min-width: 0; }
 .task-line .task-note { flex: 1 1 14rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-line .text-danger { order: 1; flex: 0 0 100%; }
 @media (max-width: 576px) {

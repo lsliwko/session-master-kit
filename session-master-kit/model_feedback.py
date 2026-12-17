@@ -45,6 +45,23 @@ def table(kind=None, stats_rows=None, runs=None):
 	return [groups[key] for key in sorted(groups)]
 
 
+def project_table(kind, project=None, minimum=3, runs=None):
+	"""Return (rows, label) of the verdicts of PROJECT only, for ranking models in that project.
+
+	PROJECT None keeps the pooled ledger. Rows count only when the project has at least MINIMUM judged runs of the model and kind;
+	without any, the rows are empty and the label says that quota decides."""
+	if project is None:
+		rows = table(kind, runs=runs)
+		return rows, ""
+	source = M._jsonl(M.LEDGER) if runs is None else runs
+	rows = table(kind, runs=[r for r in source if r.get("project_id", "home") == project])
+	good = supported(rows, minimum)
+	if not good:
+		return [], "using quota, too few reviews"
+	judged = sum(r["judged"] for r in good)
+	return rows, "%d local review%s" % (judged, "" if judged == 1 else "s")
+
+
 def show(kind, as_json):
 	"""Print the model summary as JSON or one line per provider, model and job kind."""
 	rows = table(kind)

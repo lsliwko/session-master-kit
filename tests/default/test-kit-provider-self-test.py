@@ -89,19 +89,54 @@ with tempfile.TemporaryDirectory() as tmp:
 	keys = sorted(x["self_test_key"] for x in open_notes(notes))
 	check(keys == ["claude:allowance", "gpt:models"], "a different gap opens its own note: %s" % keys)
 
-	# 4. gap fixed: note resolved
+	# 4. gap fixed: the note closes after two healthy readings, not after one
 	catalog = [entry("claude"), entry("gpt"), entry("gemini", models=(), remaining=None)]
 	res = PST.evaluate(catalog, rows, notes, NOW + 180)
-	check(open_notes(notes) == [] and res["changed"], "gap fixed: notes resolved")
+	check(len(open_notes(notes)) == 2 and res["changed"], "first healthy reading: notes stay open")
+	res = PST.evaluate(catalog, rows, notes, NOW + 200)
+	check(len(open_notes(notes)) == 2, "a second reading within the healthy step counts as the same reading")
+	res = PST.evaluate(catalog, rows, notes, NOW + 180 + PST.HEALTHY_STEP + 1)
+	check(open_notes(notes) == [] and res["changed"], "second healthy reading: notes resolved")
 	done = [r for r in ledger_rows(notes) if r.get("event") == "done"]
 	check(len(done) == 2 and all(d["status"] == "done" and d.get("result") for d in done), "done events carry a result")
-	PST.evaluate(catalog, rows, notes, NOW + 240)
-	check(len(ledger_rows(notes)) == 4, "a passing run writes nothing")
+	size = len(ledger_rows(notes))
+	PST.evaluate(catalog, rows, notes, NOW + 900)
+	check(len(ledger_rows(notes)) == size, "a passing run writes nothing")
 
-	# gap returns after resolution: a new note opens
+	# gap returns after resolution: the same note reopens (one note per provider and gap)
 	catalog[0] = entry("claude", remaining=None)
-	PST.evaluate(catalog, rows, notes, NOW + 300)
-	check(len(open_notes(notes)) == 1 and open_notes(notes)[0]["note_id"] == "MI-0003", "gap returns: new note with the next id")
+	PST.evaluate(catalog, rows, notes, NOW + 1000)
+	check(len(open_notes(notes)) == 1 and open_notes(notes)[0]["note_id"] == "MI-0001", "gap returns: the closed note reopens")
+	check(len({r["note_id"] for r in ledger_rows(notes) if r.get("event") == "add"}) == 2, "no third note was added")
+
+	# a gap that stays: one note with a last-seen time, refreshed at most hourly; a healthy reading is reset by a gap
+	n1 = len(ledger_rows(notes))
+	PST.evaluate(catalog, rows, notes, NOW + 1100)
+	check(len(ledger_rows(notes)) == n1, "gap seen again within the hour writes nothing")
+	PST.evaluate(catalog, rows, notes, NOW + 1000 + PST.LAST_SEEN_STEP + 1)
+	note = open_notes(notes)[0]
+	check(len(ledger_rows(notes)) == n1 + 1 and note["last_seen_epoch"] == NOW + 1000 + PST.LAST_SEEN_STEP + 1, "last-seen time is refreshed on the same note")
+	good = [entry("claude"), entry("gpt")]
+	PST.evaluate(good, rows, notes, NOW + 6000)
+	check(open_notes(notes)[0]["healthy_readings"] == 1, "one healthy reading is recorded")
+	PST.evaluate(catalog, rows, notes, NOW + 7000)
+	check(open_notes(notes)[0]["healthy_readings"] == 0, "a gap resets the healthy readings")
+	PST.evaluate(good, rows, notes, NOW + 9000)
+	PST.evaluate(good, rows, notes, NOW + 9400)
+	check(open_notes(notes) == [], "alternating gap and healthy snapshots: two healthy readings in a row close it")
+
+	# a used provider missing from the catalogue is unknown: nothing opens, nothing closes
+	PST.evaluate(catalog, rows, notes, NOW + 10000)
+	check(len(open_notes(notes)) == 1, "gap reopens again")
+	res = PST.evaluate([entry("gpt")], rows, notes, NOW + 11000)
+	check(len(open_notes(notes)) == 1 and [p["status"] for p in res["providers"] if p["id"] == "claude"] == ["UNKNOWN"], "missing catalogue entry = unknown, note stays open")
+	check("claude UNKNOWN (no catalogue entry)" in PST.lines(res), "unknown provider has its own line")
+	res = PST.evaluate([entry("gpt")], [row("gpt")], notes, NOW + 12000)
+	check(open_notes(notes) == [], "unused provider: open note closed quietly")
+	before = len(ledger_rows(notes))
+	PST.evaluate([entry("gpt")], [row("gpt"), row("gemini", hours_ago=24 * 9)], notes, NOW + 13000)
+	check(len(ledger_rows(notes)) == before, "unused providers write nothing")
+	PST.evaluate(catalog, rows, notes, NOW + 14000)
 
 	# 5. unused provider: never checked; its open note is closed
 	res = PST.evaluate(catalog, [row("gpt")], notes, NOW + 360)
@@ -122,8 +157,10 @@ with tempfile.TemporaryDirectory() as tmp:
 	r2 = PST.run_throttled([entry("claude")], [row("claude")], thr, state, NOW + 60)
 	check(r1["changed"] and not r2["changed"] and r2["providers"][0]["status"] == "GAP" and len(open_notes(thr)) == 1, "throttled run reuses the stored result")
 	r3 = PST.run_throttled([entry("claude")], [row("claude")], thr, state, NOW + PST.THROTTLE_SECONDS + 1)
-	check(r3["providers"][0]["status"] == "OK" and open_notes(thr) == [], "after the interval the check runs again")
-	r4 = PST.run_throttled([entry("claude", remaining=None)], [row("claude")], thr, state, NOW + PST.THROTTLE_SECONDS + 2, force=True)
+	check(r3["providers"][0]["status"] == "OK" and len(open_notes(thr)) == 1, "after the interval the check runs again (first healthy reading)")
+	r3 = PST.run_throttled([entry("claude")], [row("claude")], thr, state, NOW + 2 * PST.THROTTLE_SECONDS + 2)
+	check(open_notes(thr) == [], "the second healthy reading closes the note")
+	r4 = PST.run_throttled([entry("claude", remaining=None)], [row("claude")], thr, state, NOW + 3 * PST.THROTTLE_SECONDS, force=True)
 	check(r4["providers"][0]["status"] == "GAP", "force bypasses the throttle")
 
 print("%d failure(s)" % len(failures))

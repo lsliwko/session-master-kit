@@ -122,6 +122,11 @@ def test_api_task_loop_status_and_hints():
 			status = F.api("/panels/tasks", fresh=True)["task_loop"]
 			assert (status["max_parallel"], status["label"]) == (limit, label), status
 			assert "task loop: waiting T1 — file conflict on shared.py held by test-owner" in status["hints"], status
+	assert "recurring" not in F.api("/panels/tasks", fresh=True)["task_loop"]
+	with F.changed_files({config: json.dumps(dict(F.CONFIG, task_loop={"recurring": [{"preset": "kit-enhancements"}, {"id": "off", "text": "t", "enabled": False}]}))}):
+		rows = {r["id"]: r for r in F.api("/panels/tasks", fresh=True)["task_loop"]["recurring"]}
+		assert (rows["kit-enhancements"]["state"], rows["kit-enhancements"]["task"], rows["off"]["state"]) == ("on", None, "off"), rows
+		assert rows["kit-enhancements"]["next_text"] == "now" and rows["off"]["next_text"] == "", rows
 	with F.changed_files({config: json.dumps(dict(F.CONFIG, plugins={"disabled": ["task_progress"]}))}):
 		status = F.api("/panels/tasks", fresh=True)["task_loop"]
 		assert status["label"] == "no limit" and status["reason"] == "task loop disabled" and not status["hints"], status

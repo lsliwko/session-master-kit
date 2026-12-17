@@ -1,6 +1,7 @@
 """Integration checks of the dashboard data over HTTP: fixture server vs independent recomputation, cross-panel consistency, sanity, live read-only run."""
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -181,6 +182,44 @@ def check_weekly_chart_labels():
 	return "PASS", "series %s..%s" % (labels[0], labels[-1])
 
 
+def check_decision_export_writers():
+	"""Separate master guards sharing one ledger publish both decisions to the same file."""
+	import itlib
+	f = D.fixture()
+	with tempfile.TemporaryDirectory(dir=f.TMP) as folder:
+		root = Path(folder)
+		ledger = root / "ledger.jsonl"
+		f.write_jsonl(ledger, [{"kind": "q", "event": "watermark", "id": 9000, "max_id": 9000}])
+		env = dict(f.ENV, MASTER_LEDGER_FILE=str(ledger), MASTER_QUESTIONS_FILE=str(root / "questions.md"),
+		           MASTER_TASKS_FILE=str(root / "tasks.md"))
+		base = [sys.executable, "-I", f.MASTER]
+		for command in (["q-add", "--title", "First", "--topic", "Shared", "First prompt"],
+		                ["q-add", "--title", "Second", "--topic", "Shared", "Second prompt"],
+		                ["q-export", "9001", "--auto", "on"]):
+			master_state = str(root / "writer-0")
+			rc, result = itlib.run(base + command, env=dict(env, SESSION_MASTER_DIR=master_state, CLAUDE_MASTER_DIR=master_state), cwd=f.PROJ)
+			assert rc == 0, result
+		path = Path(f.PROJ) / "decisions-Q9001.md"
+		processes = []
+		try:
+			for worker, answer in enumerate(("First decision", "Second decision")):
+				state = str(root / f"writer-{worker}")
+				processes.append(itlib.spawn(base + ["q-answer", str(9001 + worker), answer], cwd=f.PROJ,
+				                            env=dict(env, SESSION_MASTER_DIR=state, CLAUDE_MASTER_DIR=state),
+				                            stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+			for proc in processes:
+				out, err = proc.communicate(timeout=20)
+				assert proc.returncode == 0, (out, err)
+			text = path.read_text(encoding="utf-8")
+			assert "> First decision" in text and "> Second decision" in text, text
+			assert len(list(Path(f.PROJ).glob("decisions-Q9001*.md"))) == 1
+		finally:
+			for proc in processes:
+				itlib.kill(proc)
+			path.unlink(missing_ok=True)
+	return "PASS", "two writers, two decisions, one file"
+
+
 CHECKS = [
 	("dashboard_routes", check_routes),
 	("dashboard_totals_recomputed", check_totals_recomputed),
@@ -188,5 +227,6 @@ CHECKS = [
 	("dashboard_tasks_questions", check_tasks_questions),
 	("dashboard_sanity", check_sanity),
 	("dashboard_weekly_chart_labels", check_weekly_chart_labels),
+	("dashboard_decision_export_writers", check_decision_export_writers),
 	("dashboard_live_readonly", check_live_readonly),
 ]

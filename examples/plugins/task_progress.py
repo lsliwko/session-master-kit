@@ -1833,6 +1833,13 @@ def register(api):
 			error = error or failure
 		if skip not in ("paused", "task loop disabled"):
 			try:
+				recurring = (M._submod("recurring_nudges").loop_step(now)	# opt-in task_loop.recurring: one dated task per due entry
+				             if isinstance(M.CONFIG.get("task_loop"), dict) and "recurring" in M.CONFIG["task_loop"] else None)
+				if recurring:
+					api.log("task loop: " + recurring)
+			except Exception as ex:
+				api.log("task loop: recurring tasks failed (%s)" % _short_error(ex))
+			try:
 				_nudge_answers(M, lock["fence_token"], now, cfg["unhandled_answer_seconds"])
 			except Exception as ex:
 				error = error or "answer reminder failed (%s)" % _short_error(ex)
@@ -2431,8 +2438,8 @@ def register(api):
 		text = payload.get("text") or ""
 		est_sec = None
 		m = _INLINE_EST_RE.search(text)
-		if m:
-			raw = (m.group(1) or m.group(2) or "").strip()
+		raw = (m.group(1) or m.group(2) or "").strip() if m else str(payload.get("est") or "").strip()
+		if raw:
 			try:
 				est_sec = parse_duration(raw)
 			except ValueError:
@@ -2535,8 +2542,15 @@ def register(api):
 		if not tasks:
 			return
 		conn = _db()
+		est_raw = str(payload.get("est") or "").strip()
+		try:
+			est_sec = parse_duration(est_raw) if est_raw else None
+		except ValueError:
+			est_sec = None
+		missing = []
 		for tid in tasks:
 			row = _get_row(conn, tid)
+			has_est = bool(row and row.get("est_seconds"))
 			if row is None or row.get("state") == "idle":
 				upsert_task_progress(
 					conn,
@@ -2544,7 +2558,14 @@ def register(api):
 					state="in_progress",
 					actor=agent,
 					note=f"started by {agent}",
+					est_seconds=None if has_est else est_sec,
 				)
+			elif est_sec and not has_est:
+				upsert_task_progress(conn, tid, est_seconds=est_sec, actor=agent, note="estimate set by agent-add --est")
+			if not has_est and not est_sec:
+				missing.append("T%d" % int(tid))
+		if missing:
+			print("hint: %s has no estimate; add --est 30m (agent-add) or t-est N --est 30m, else the dashboard shows an estimate from similar tasks" % ", ".join(missing))
 
 	def on_agent_done(payload):
 		"""Reconcile the progress rows after an agent finished."""

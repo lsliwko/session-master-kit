@@ -112,6 +112,20 @@ function compactionTitle(last) {
   if (last.post_tokens != null) details.push(last.post_tokens.toLocaleString() + ' tokens after');
   return details.length ? 'Last compaction · ' + details.join(' · ') : null;
 }
+// One history row as display strings; unknown values show a dash, estimated sizes a leading "~".
+function compactionRow(e) {
+  const k = function (n) { return n == null ? '—' : (e.approximate ? '~' : '') + n.toLocaleString(); };
+  return { time: fmtStart(e.timestamp) || '—', before: k(e.pre_tokens), after: k(e.post_tokens),
+           drop: e.reduction_tokens == null ? '—' : (e.approximate ? '~' : '') + e.reduction_tokens.toLocaleString(),
+           pct: e.reduction_pct == null ? '—' : e.reduction_pct + '%', trigger: e.trigger || '—',
+           duration: e.duration_ms == null ? '—' : fmtDur(e.duration_ms / 1000) };
+}
+function compactionHeadline(d) {
+  const s = d.summary, head = s.count + (s.count === 1 ? ' compaction' : ' compactions');
+  if (!s.measured) return head + ' · sizes unknown';
+  return head + ' · average ' + fmtK(s.avg_pre_tokens) + ' → ' + fmtK(s.avg_post_tokens) + ' · ' + fmtK(s.total_reduction_tokens) + ' tokens dropped in total'
+    + (s.measured < s.count ? ' (' + s.measured + ' with known sizes)' : '') + (s.approximate ? ' · sizes estimated from token counts' : '');
+}
 // Time left until a quota reset: "resets in 2 d 19 h", "reset is due" when it has passed, '' when the time cannot be read.
 // The server writes its local time without a zone; a number is epoch seconds.
 function fmtIn(s, now) {
@@ -123,7 +137,7 @@ function fmtIn(s, now) {
   return 'resets in ' + (d ? d + ' d ' + h + ' h' : h ? h + ' h ' + m + ' min' : m + ' min');
 }
 // Where the percentage of a task comes from, in words.
-function sourceText(s) { return { 'estimate-derived': 'from the time estimate', time: 'from the time estimate', explicit: 'reported' }[s] || s; }
+function sourceText(s) { return { 'estimate-derived': 'from the time estimate', time: 'from the time estimate', explicit: 'reported', similar: 'est. from similar tasks' }[s] || s; }
 // Phone layout: every table cell carries the title of its column; app.css shows it when the rows are stacked.
 function labelCells(row) {
   const head = row.closest('table').tHead;
@@ -164,29 +178,27 @@ function fmtMs(ms) {
 // Fixed panel heights, whole card. Each is a multiple of one grid row (app.css), so panels stack without gaps and nothing has to be measured.
 const HEIGHTS = ['small', 'medium', 'large', 'extra_large'];
 
-// Page panels (cards). `data` is the API panel id; chart panels add range and provider from their options. `height` defaults to medium.
+// Page panels in default display order. `data` is the API panel id; chart panels add range and provider from their options. `height` defaults to medium.
 const PANELS = [
-  { id: 'context', title: 'Context window' },
+  { id: 'questions', title: 'Questions', height: 'large' },
+  { id: 'tasks', title: 'Tasks', height: 'large' },
+  { id: 'context', title: 'Context window', height: 'large' },
+  { id: 'providers', title: 'Providers', height: 'large' },
+  { id: 'usage-recent', title: 'Token Usage 1', data: 'usage', chart: true, range: '24h' },
+  { id: 'usage-history', title: 'Token Usage 2', data: 'usage', chart: true, range: '14d' },
+  { id: 'models', title: 'Agent results by model', hidden: true },	// hidden: true = hidden until shown, unless a hidden list is saved
   { id: 'efficiency', title: 'Efficiency', also: ['savings'] },	// also = further API panels shown inside this card
-  { id: 'providers', title: 'Providers', height: 'large', wide: true },
-  { id: 'usage-recent', title: 'Token Usage 1', data: 'usage', chart: true, range: '24h', wide: true },
-  { id: 'usage-history', title: 'Token Usage 2', height: 'large', data: 'usage', chart: true, range: '7d', wide: true },
   { id: 'task-groups', title: 'Tokens by task group' },
-  { id: 'agents', title: 'Tokens by agent' },
-  { id: 'activities', title: 'Activities' },
-  { id: 'tasks', title: 'Tasks', height: 'large', wide: true },
-  { id: 'questions', title: 'Questions' },
-  { id: 'notes', title: 'Self-improvement notes', height: 'small' },
-  { id: 'processes', title: 'Processes' },
-  { id: 'locks', title: 'File locks', height: 'small' },
   { id: 'sqlite', title: 'SQLite', wide: true },
-  { id: 'models', title: 'Agent results by model', wide: true },
-  { id: 'refusals', title: 'Safety refusals by agent', wide: true },
-  { id: 'test-timings', title: 'Test and CI durations', wide: true },
+  { id: 'activities', title: 'Activities' },
+  { id: 'refusals', title: 'Safety refusals by agent', hidden: true },
+  { id: 'agents', title: 'Tokens by agent' },
+  { id: 'notes', title: 'Self-improvement notes', height: 'small', hidden: true },
+  { id: 'test-timings', title: 'Test and CI durations', height: 'small', hidden: true },
+  { id: 'processes', title: 'Processes', height: 'small', hidden: true },
+  { id: 'locks', title: 'File locks', height: 'small', hidden: true },
 ];
 
-// Default panel order: what runs and what waits first, statistics below. A panel order saved in the browser wins.
-const ORDER = ['context', 'questions', 'tasks', 'processes', 'notes', 'locks', 'providers', 'efficiency', 'task-groups', 'agents', 'models', 'activities', 'usage-recent', 'usage-history', 'sqlite', 'refusals', 'test-timings'];
 const OVERVIEW = ['context', 'questions', 'tasks', 'providers'];	// panel data behind the strip at the top and the tab title; read also while such a panel is hidden
 
 // State filter of the Tasks panel.
@@ -326,7 +338,8 @@ document.addEventListener('alpine:init', function () {
       // ---- layout and theme (localStorage with project defaults) ----
       storageKey() { return 'smk-v2-layout-' + this.meta.project_key; },
       applyLayout(saved) {
-        this.layout = { order: [], hidden: [], opts: {}, refresh: this.meta.refresh_seconds, ...saved };
+        this.layout = { order: [], opts: {}, refresh: this.meta.refresh_seconds, ...saved };
+        if (!Array.isArray(this.layout.hidden)) this.layout.hidden = PANELS.filter(p => p.hidden).map(p => p.id);	// no saved list: the default one; a saved list, even empty, wins
       },
       loadLayout() {
         let saved = viewSettings.layout;
@@ -390,7 +403,7 @@ document.addEventListener('alpine:init', function () {
         this.queueView('layout', layout);
         this.schedule();
       },
-      resetLayout() { this.askConfirm('Reset layout', 'Show all panels in the default order and sizes? The page reloads.', 'Reset layout', () => this.doResetLayout()); },
+      resetLayout() { this.askConfirm('Reset layout', 'Restore the default panel order, visibility, options and refresh interval? The page reloads.', 'Reset layout', () => this.doResetLayout()); },
       async doResetLayout() {
         this.queueView('layout', '{}');
         try { await this.flushView(); } catch (e) { return; }
@@ -448,29 +461,36 @@ document.addEventListener('alpine:init', function () {
         this.refresh();
       },
       isWide(p) { return this.opt(p.id, 'wide', !!p.wide); },
+      runningOnly() { return this.opt('processes', 'runningOnly', true); },
       // Rows above the fold: running first, then the orphaned ones. Finished rows are folded, newest first ("Running only" leaves both out).
       processesShown() {
-        const only = this.opt('processes', 'runningOnly', false), data = this.d('processes'), rows = data ? data.rows : [];
+        const data = this.d('processes'), rows = data ? data.rows : [];
         const running = rows.filter(function (r) { return r.state === 'RUNNING'; });
-        return only ? running : running.concat(rows.filter(function (r) { return r.state !== 'RUNNING' && !/^DONE/.test(r.state); }));
+        return this.runningOnly() ? running : running.concat(rows.filter(function (r) { return r.state !== 'RUNNING' && !/^DONE/.test(r.state); }));
       },
       processesDone() {
         const data = this.d('processes');
-        return data && !this.opt('processes', 'runningOnly', false) ? data.rows.filter(function (r) { return /^DONE/.test(r.state); }).reverse() : [];
+        return data && !this.runningOnly() ? data.rows.filter(function (r) { return /^DONE/.test(r.state); }).reverse() : [];
       },
       panelHeight(p) { const height = this.opt(p.id, 'height'); return HEIGHTS.includes(height) ? height : p.height || 'medium'; },
-      panelClass(p) { return 'panel-' + this.panelHeight(p).replace('_', '-') + (this.isWide(p) ? ' panel-wide' : '') + (p.chart ? ' panel-chart' : '')
-        + (!this.error && !this.panels[this.panelKey(p)] ? ' panel-waiting' : ''); },	// no data yet: app.css shows "Loading…"
+      panelClass(id) {
+        const p = PANELS.find(p => p.id === id);
+        return 'panel-' + this.panelHeight(p).replace('_', '-') + (this.isWide(p) ? ' panel-wide' : '') + (p.chart ? ' panel-chart' : '')
+          + (!this.error && !this.panels[this.panelKey(p)] ? ' panel-waiting' : '');	// no data yet: app.css shows "Loading…"
+      },
       mountGrid() {
         const grid = document.getElementById('grid');
-        const order = Array.isArray(this.layout.order) ? this.layout.order.filter((id) => ORDER.includes(id)) : [];
-        (order.length ? new Set(order) : ORDER).forEach(function (id) { const el = grid.querySelector('[data-panel="' + id + '"]'); if (el) grid.appendChild(el); });
+        const panels = new Map(Array.from(grid.querySelectorAll(':scope > [data-panel]'), el => [el.dataset.panel, el]));
+        const defaults = PANELS.map(p => p.id);
+        const saved = Array.isArray(this.layout.order) ? this.layout.order.filter(id => defaults.includes(id)) : [];
+        const order = saved.length ? saved : [...defaults, ...panels.keys()];
+        new Set(order).forEach(id => { if (panels.has(id)) grid.appendChild(panels.get(id)); });
         Sortable.create(grid, {
           handle: '.card-header', draggable: '[data-panel]', animation: 150, filter: 'select,input,button,a,label', preventOnFilter: false,
           delay: 250, delayOnTouchOnly: true, touchStartThreshold: 5,	// touch: a swipe over a card header scrolls, a long press drags
           onEnd: () => {
             const ids = Array.from(grid.querySelectorAll(':scope > [data-panel]'), (el) => el.dataset.panel);
-            this.layout.order = [...new Set(ids.filter((id) => ORDER.includes(id)))];
+            this.layout.order = [...new Set(ids.filter(id => defaults.includes(id)))];
             this.saveLayout();
           },
         });
@@ -582,14 +602,15 @@ document.addEventListener('alpine:init', function () {
         const quotas = this.catalog().filter(function (p) { return (p.enabled || p.is_master) && p.quota_view.known; });
         const o = {
           questions: questions ? questions.open.length : null,
-          answers: questions ? (questions.other || []).filter(q => q.turn === 'answered').length : null,
+          unreadQuestions: questions ? questions.open.filter(q => q.read !== true).length : null,
+          answers: questions ? (questions.other || []).filter(q => q.turn === 'answered' && q.read !== true).length : null,
           blocked: tasks ? tasks.open.filter((t) => taskGroup(t) === 'blocked').length : null,
           running: tasks ? tasks.open.filter(function (t) { return t.state === 'in_progress'; }).length : null,
           agents: ctx ? (ctx.context.subagents || []).filter(function (a) { return a.state === 'RUNNING'; }).length : null,
           inbox: ctx ? ctx.master.inbox_unread || 0 : null,
           quota: quotas.reduce(function (low, p) { return low && low.quota_view.left_pct <= p.quota_view.left_pct ? low : p; }, null),
         };
-        o.needs = questions && tasks ? o.questions + o.blocked + o.answers : null;
+        o.needs = questions && tasks ? o.unreadQuestions + o.blocked + o.answers : null;
         return o;
       },
       countText(n, one, many) { return (n == null ? '—' : n) + ' ' + (n === 1 ? one : many); },
@@ -883,6 +904,7 @@ document.addEventListener('alpine:init', function () {
         const d = this.d('tasks');
         return d ? d.recent_done.filter((t) => this.inProject(t) && this.inSearch(t)) : [];
       },
+      recentOpen() { return this.opt('tasks', 'recentOpen', true); },
       questionsShown() {
         const d = this.d('questions');
         if (!d) return [];
@@ -890,14 +912,15 @@ document.addEventListener('alpine:init', function () {
         const closed = this.showClosed || onlyBookmarks ? other.filter(q => q.turn === 'closed').sort((a, b) => b.id - a.id) : [];
         const rows = this.showClosed && !onlyBookmarks ? closed
           : other.filter(q => q.turn === 'answered' || (!onlyBookmarks && q.answer_handled === false)).concat(d.open, other.filter(q => q.turn === 'master'));
-        if (onlyBookmarks) return rows.concat(closed).filter(q => q.bookmarked && this.inProject(q, 'questions'));
-        return rows.filter(q => this.inProject(q, 'questions'));
+        const visible = onlyBookmarks ? rows.concat(closed).filter(q => q.bookmarked) : rows;
+        return visible.filter(q => this.inProject(q, 'questions')).sort((a, b) => (a.read === true) - (b.read === true));
       },
       topicTask(topic) { return topic?.startsWith('T') ? this.dependencyId(topic) : 0; },
+      questionTopicKey(q) { return q?.topic ? JSON.stringify([this.projectOf(q), q.topic]) : ''; },
       questionGroups() {
         const groups = new Map();
         for (const q of this.limited(this.questionsShown(), 'questions')) {
-          const key = q.topic ? JSON.stringify([this.projectOf(q), q.topic]) : '';
+          const key = this.questionTopicKey(q);
           if (!groups.has(key)) groups.set(key, { key, topic: q.topic, rows: [] });
           groups.get(key).rows.push(q);
         }
@@ -906,7 +929,7 @@ document.addEventListener('alpine:init', function () {
       countTitle(label, shown, all) { return label + ' (' + (shown < all ? shown + ' of ' + all : all) + ')'; },
       taskPct(t) {
         const est = Number(t.est_seconds);
-        if (t.progress_source !== 'time' || ['in_progress', 'review'].indexOf(t.state) < 0 || !(est > 0)) return t.progress_pct || 0;
+        if (['time', 'similar'].indexOf(t.progress_source) < 0 || ['in_progress', 'review'].indexOf(t.state) < 0 || !(est > 0)) return t.progress_pct || 0;
         const elapsed = Number(t.elapsed_seconds || 0) + (this.now - (this.receivedAt['tasks' + this.projectParam('tasks')] || this.now)) / 1000;
         return Math.max(0, Math.min(99, Math.round(elapsed * 100 / est)));
       },
@@ -975,7 +998,7 @@ document.addEventListener('alpine:init', function () {
         }
         const used = Object.entries(t.tokens_models || {}).filter(function (kv) { return kv[0] && kv[0] !== '?'; }).sort(function (a, b) { return b[1] - a[1]; });
         if (used.length > 1) rows.push(['Models used', used.map(function (kv) { return kv[0] + ' ' + fmtK(kv[1]); }).join(' · ')]);
-        rows.push(['Estimate', t.est_seconds != null ? fmtDur(t.est_seconds) + (t.initial_est_seconds != null && t.initial_est_seconds !== t.est_seconds ? ' (initial ' + fmtDur(t.initial_est_seconds) + ')' : '') : 'no estimate']);
+        rows.push(['Estimate', t.est_source === 'similar' ? '~' + fmtDur(t.est_seconds) + ' (est. from similar tasks)' : t.est_seconds != null ? fmtDur(t.est_seconds) + (t.initial_est_seconds != null && t.initial_est_seconds !== t.est_seconds ? ' (initial ' + fmtDur(t.initial_est_seconds) + ')' : '') : 'no estimate']);
         rows.push(['Elapsed', fmtDur(t.elapsed_seconds || 0)]);
         rows.push(['Remaining', t.overdue && t.remaining_seconds != null ? 'Overdue +' + fmtDur(Math.abs(t.remaining_seconds)) : fmtDur(t.remaining_seconds)]);
         rows.push(['Est. completion', t.eta_display || t.eta_iso || '—']);
@@ -985,10 +1008,10 @@ document.addEventListener('alpine:init', function () {
       openTaskForm(task) {
         const t = task || {}, project = t.project || (task ? this.meta.project : this.defaultProjectChoice());
         this.openModal('taskForm', {
-          editing: task ? t.id : null, version: t.edit_version, est_seconds: t.est_seconds,
+          editing: task ? t.id : null, version: t.edit_version, est_seconds: t.est_source === 'similar' ? null : t.est_seconds,
           projects: this.projectNames(project, !task),
           form: { title: t.title || '', description: t.task || '', after: t.after || '', importance: t.importance || 'medium', category: t.category || '',
-            est: this.estText(t.est_seconds), project: project, new_project: '', provider: t.override_provider || '', model: t.override_model || '', only_provider: t.only_provider || '' },
+            est: this.estText(t.est_source === 'similar' ? null : t.est_seconds), project: project, new_project: '', provider: t.override_provider || '', model: t.override_model || '', only_provider: t.only_provider || '' },
         });
       },
       // Estimate in the form the field accepts (2h30m), so Edit shows the current value.
@@ -1051,6 +1074,24 @@ document.addEventListener('alpine:init', function () {
       questionState(q) {
         return { master: 'Waiting for master', answered: 'Answered', author: 'Your turn', closed: 'Closed' }[q.turn];
       },
+      questionReadLabel(q) { return q.read ? 'Mark as Unread' : 'Mark as Read'; },
+      async toggleQuestionRead(q, button) {
+        if (this.busy || q.read == null) return;
+        const revision = q.revision, read = !q.read, focused = button === document.activeElement;
+        const saved = await this.act('PATCH', '/questions/' + q.id + '/read', { read, revision },
+                                     read ? 'Marked as read' : 'Marked as unread');
+        if (!saved) {
+          this.refresh();
+          if (this.modal.question?.id === q.id) this.refreshQuestion(true);
+          return;
+        }
+        for (const item of [q, this.questionRow(q.id), this.modal.question]) {
+          if (item?.id === q.id && item.revision === revision) item.read = saved.read;
+        }
+        if (focused) this.$nextTick(() => {
+          if (document.activeElement === document.body) button.focus({ preventScroll: true });
+        });
+      },
       canWrite(q) { return (q.open && !q.approval) || (q.starter === 'author' && q.turn !== 'master'); },
       /** Share a saved bookmark between the list and any open dialog without touching its draft. */
       async toggleQuestionBookmark(q) {
@@ -1068,6 +1109,8 @@ document.addEventListener('alpine:init', function () {
         const q = m.question, row = this.questionRow(q.id);
         if (!force && row?.revision === q.revision && row.attachment_count === q.attachment_count) {
           q.bookmarked = row.bookmarked;
+          q.read = row.read;
+          q.decision_export = row.decision_export;
           return;
         }
         if (!force && !row && !q.bookmarked && !this.projectParam('questions')) return;
@@ -1087,13 +1130,22 @@ document.addEventListener('alpine:init', function () {
         m.error = '';
         const saved = await this.act('POST', '/questions/' + q.id + '/topic', { topic, revision }, 'Topic saved');
         if (this.modal === m && saved && m.question.revision === revision) {
-          if (m.topic.trim() === topic) m.topic = topic;
-          q.topic = topic;
-          q.revision++;
+          await this.refreshQuestion(true);
         }
       },
-      exportQuestionTopic(q) {
-        if (!this.busy) return this.act('POST', '/questions/' + q.id + '/export', { revision: q.revision });
+      decisionExportTitle(q) {
+        const info = q.decision_export;
+        return info ? ['Writes ' + info.path, info.warning].filter(Boolean).join(' · ') : 'Export topic decisions';
+      },
+      async toggleDecisionExport(q, box) {
+        if (this.busy) { box.checked = !!q.decision_export?.enabled; return; }
+        const key = this.questionTopicKey(q), auto = box.checked ? 'on' : 'off';
+        const saved = await this.act('POST', '/questions/' + q.id + '/export', { revision: q.revision, auto });
+        if (!saved) { box.checked = !!q.decision_export?.enabled; return; }
+        const panel = this.d('questions');
+        for (const item of [q, this.modal.question, ...(panel?.open || []), ...(panel?.other || [])]) {
+          if (this.questionTopicKey(item) === key) item.decision_export = saved.decision_export;
+        }
       },
       submitQuestionReview(action) {
         const m = this.modal, q = m.question, note = m.answer.trim();
@@ -1112,7 +1164,7 @@ document.addEventListener('alpine:init', function () {
           q.project = project;
           if (q.project_id) q.project_id = Object.hasOwn(this.meta.projects, project) ? project : 'home';
           q.revision++;
-          if (q.project_id) await this.refreshQuestion(true);
+          await this.refreshQuestion(true);
         } else if (!saved) {
           select.value = m.question.project;
           this.refresh();
@@ -1226,7 +1278,8 @@ document.addEventListener('alpine:init', function () {
       openRules(pc) {
         const dflt = (this.d('providers').settings.default_provider_rules || {})[pc.id] || {};
         const rule = { instructions: pc.instructions || '', complexity: pc.complexity || '', master_context: pc.master_context,
-          master_soft: pc.master_soft, agent_context: pc.agent_context, task_loop_enabled: !!pc.task_loop_enabled };
+          master_soft: pc.master_soft, agent_context: pc.agent_context, task_loop_enabled: !!pc.task_loop_enabled,
+          low_below_pct: pc.low_below_pct == null ? '' : pc.low_below_pct, low_instructions: pc.low_instructions || '' };
         const limits = (pc.model_limits || []).map(function (r) { return Object.assign({}, r, { orig_hard: r.hard, orig_soft: r.soft, is_new: !!r.new }); });
         this.openModal('rules', { pc: pc, dflt: dflt, rule: rule, orig: Object.assign({}, rule), limits: limits, note: '' });
         // Opening the dialog counts as seeing the recommendations: the badge on the provider row goes away.
@@ -1234,7 +1287,7 @@ document.addEventListener('alpine:init', function () {
       },
       newLimitsTitle(pc) {
         const k = function (n) { return Math.round(n / 1000) + 'k'; };
-        return 'New limit recommendations (open Rules to see them): ' + (pc.new_limits || []).map(function (x) { return x.model + ' ' + k(x.hard) + ' hard / ' + k(x.soft) + ' soft'; }).join('; ');
+        return 'New limit recommendations (open Limits to see them): ' + (pc.new_limits || []).map(function (x) { return x.model + ' ' + k(x.hard) + ' hard / ' + k(x.soft) + ' soft'; }).join('; ');
       },
       // Saves only what the user changed: provider-wide fields (PATCH /settings) and typed per-model limits (POST .../context-limits).
       async submitRules(clear) {
@@ -1242,9 +1295,10 @@ document.addEventListener('alpine:init', function () {
         Object.keys(m.rule).forEach(function (k) {
           let v = m.rule[k];
           if (k === 'master_context' || k === 'master_soft' || k === 'agent_context') v = (v === '' || v == null) ? null : Number(v);
-          if (v !== m.orig[k]) r[k] = v;
+          if (k === 'low_below_pct') v = (v === '' || v == null) ? null : Number(v);
+          if (v !== (k === 'low_below_pct' && m.orig[k] === '' ? null : m.orig[k])) r[k] = v;
         });
-        if (clear) { r.instructions = ''; r.complexity = ''; }
+        if (clear) { r.instructions = ''; r.complexity = ''; r.low_below_pct = null; r.low_instructions = ''; }
         const changed = m.limits.filter(function (x) { return Number(x.hard) !== x.orig_hard || Number(x.soft) !== x.orig_soft; });
         if (!Object.keys(r).length && !changed.length) { this.closeModal(); return; }
         this.busy = true;
@@ -1305,6 +1359,35 @@ document.addEventListener('alpine:init', function () {
       contextText(a) { return 'Context ' + fmtK(a.last_tokens) + ' / ' + fmtK(a.cap) + (a.peak_tokens > a.last_tokens ? ' (peak ' + fmtK(a.peak_tokens) + ')' : ''); },
       compactionText(n) { return n == null ? '' : n + (n === 1 ? ' compaction' : ' compactions'); },
       compactionTitle,
+      compactionRow,
+      compactionHeadline,
+      // Opens the compaction history of the master ("master") or of a sub-agent ("agent:NAME"); the list is fetched only now.
+      async openCompactions(key, label) {
+        this.openModal('compactions', { label: label, data: null, loading: true });
+        const m = this.modal;
+        try { m.data = await api('GET', '/compactions?limit=200&session=' + encodeURIComponent(key)); }
+        catch (e) { m.error = e.message; }
+        m.loading = false;
+        if (m.data) this.drawCompactionChart(m, 0);
+      },
+      // The dialog content is rendered by a template after the data arrives: wait until the chart box is there and has a width.
+      drawCompactionChart(m, tries) {
+        if (this.modal !== m) return;
+        const box = document.getElementById('chart-compactions');
+        if (!box || !box.clientWidth) { if (tries < 40) setTimeout(() => this.drawCompactionChart(m, tries + 1), 50); return; }
+        const data = m.data;
+        const entries = data.entries.slice().reverse();
+        const old = charts.get('chart-compactions');
+        if (old) { old.dispose(); charts.delete('chart-compactions'); }
+        this.chart('chart-compactions', {
+          tooltip: { trigger: 'axis', valueFormatter: function (v) { return v == null ? 'unknown' : fmtK(v); } }, legend: { top: 0, itemWidth: 14, itemGap: 8 },
+          grid: { left: 50, right: 10, top: 30, bottom: 30 },
+          xAxis: { type: 'category', data: entries.map(function (e, i) { return e.timestamp ? fmtStart(e.timestamp).slice(5) : '#' + (i + 1); }), axisLabel: { hideOverlap: true } },
+          yAxis: { type: 'value', axisLabel: { formatter: fmtK } },
+          series: [{ name: 'Before', type: 'bar', itemStyle: { color: '#4299e1' }, data: entries.map(function (e) { return e.pre_tokens; }) },
+                   { name: 'After', type: 'bar', itemStyle: { color: '#0ca678' }, data: entries.map(function (e) { return e.post_tokens; }) }],
+        });
+      },
       tokensText(a) { return 'Tokens used ' + fmtK(a.tokens_total) + (a.tokens_fresh ? ' (fresh ' + fmtK(a.tokens_fresh) + ')' : ''); },
       timesText(x) { return x ? [x.project, (/^Added/.test(x.started) ? '' : 'Started ') + x.started, 'Completed ' + x.completed, 'Total ' + x.total].join(' · ') : ''; },
       async openAgent(agent) {
@@ -1378,10 +1461,32 @@ document.addEventListener('alpine:init', function () {
       upgrade() {
         this.act('POST', '/kit/upgrade', { server_id: this.meta.server_id }).then((d) => { if (d) this.kitUpdate = Object.assign({}, this.kitUpdate, d); });
       },
-      limited(rows, id, key, dflt) { const n = this.opt(id, key || 'limit', dflt === undefined ? 25 : dflt); return n ? (rows || []).slice(0, n) : rows || []; },
+      rowLimit(id, key = 'limit', dflt = key === 'limit' && id === 'tasks' ? 0 : 25) { return this.opt(id, key, dflt); },
+      limited(rows, id, key, dflt) { const n = this.rowLimit(id, key, dflt); return n ? (rows || []).slice(0, n) : rows || []; },
       // "Showing N of M noun" when the row limit hides rows ("" otherwise).
+      // One line per window that says where the token total comes from; the title lists why rows were not counted again.
+      tokenTotals() {
+        const t = (this.d('task-groups') || {}).totals || {};
+        return [['daily', '24 h'], ['weekly', '7 d']].filter(([k]) => t[k]).map(([k, label]) => {
+          const x = t[k], dup = x.duplicates || {};
+          const why = Object.entries(dup.reasons || {}).map(([r, v]) => v.rows + ' × ' + r + ' (' + fmtK(v.tokens) + ')').join('; ');
+          return { label, text: label + ' · measured ' + fmtK(x.measured.tokens) + ' · estimated ' + fmtK(x.estimated.tokens) + ' · unassigned ' + fmtK(x.unassigned.tokens)
+            + (dup.rows ? ' · ' + dup.rows + ' duplicate' + (dup.rows > 1 ? 's' : '') + ' dropped' : ''),
+            title: 'Measured: transcripts (' + x.measured.runs + '). Estimated: ledger rows without a transcript (' + x.estimated.rows + '). Unassigned: no task'
+              + (x.unassigned.master_tokens ? ', of which master sessions ' + fmtK(x.unassigned.master_tokens) : '') + '.' + (why ? ' Not counted again: ' + why + '.' : '') };
+        });
+      },
+      // "Viewing B · Saving to A" beside Submit when the project filter of PANEL hides where the new item goes; empty when they agree.
+      saveNote(panel, target) {
+        const view = this.projectChoice(panel);
+        if (!view || target === '+' || target === this.UNDECIDED) return '';
+        const known = this.projectOptions().map(p => p.id).concat(this.meta.projects?.home ? ['home'] : [this.meta.project_folder, this.meta.project]);
+        const wanted = target === '' ? this.meta.default_project : target;
+        const to = known.find(id => id === wanted || this.displayProject(id) === wanted || this.projectLabel(id) === wanted) ?? wanted;
+        return !wanted || to === view ? '' : 'Viewing ' + this.projectLabel(view) + ' · Saving to ' + this.projectLabel(to);
+      },
       limitText(rows, id, noun, key, dflt) {
-        const n = this.opt(id, key || 'limit', dflt === undefined ? 25 : dflt), total = (rows || []).length;
+        const n = this.rowLimit(id, key, dflt), total = (rows || []).length;
         return n && total > n ? 'Showing ' + n + ' of ' + total + ' ' + noun : '';
       },
       sorted(rows, id) {

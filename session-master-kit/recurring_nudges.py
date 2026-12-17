@@ -1,0 +1,476 @@
+"""Recurring task nudges of the master's task loop (session-master kit submodule, lazy-loaded by master.py).
+
+An entry of `task_loop.recurring` adds one dated task to the ledger when it is due; the task loop then nudges the master about it like
+about any other pending task. Opt-in: without the config key nothing runs and nothing is written.
+
+Config (project config file):
+  "task_loop": {"recurring": [{"preset": "kit-enhancements"},
+                              {"id": "review", "title": "Weekly review", "text": "...", "every_hours": 168, "project": "Docs",
+                               "priority": "low", "kind": "docs", "ask_providers": ["claude", "gpt"]}]}
+  id            name of the entry (letters, digits, "." "_" "-"); the ledger source of its tasks is "recurring:<id>"
+  preset        start from a built-in entry (see PRESETS); keys of the entry replace the preset's
+  text          task text (required); title (default: the id) gets the date appended, e.g. "Weekly review (2026-01-31)"
+  every_hours   at least 1, default 24; or window "HH:MM-HH:MM" (local time, one run per day inside the window; "HH:MM" = from then
+                until the end of the day)
+  project, priority, kind   optional: ledger project, `[priority: X]` in the text, kind of the allowance reserve rules
+  ask_providers "top" (every enabled provider) or a list of provider ids: the task text names the top model of each provider that is
+                usable now (installation, enablement, allowance, reserve rules); the others are listed with the reason
+  enabled       false switches the entry off
+  mode          "tasks" (default) adds a ledger task; "questions" posts one nudge to the master's inbox that names the open questions
+                to review (no task, no agent; preset question-review, see question_review.py). Extra keys of this mode:
+                min_age_hours (default 24: only questions asked or changed longer ago are named), stale_days (default 7: hint
+                "asked more than N days ago"). Nothing is posted while there is no such question or while the previous nudge is unread.
+Rules: never a second open task of one entry; after a long sleep or a restart one catch-up task at most; the last run is kept in
+STATE/recurring-nudges.json (atomic write) under a lease, so several loops or sessions add one task; the loop calls `loop_step` only
+while it is neither paused nor disabled. An invalid entry is skipped with one warning.
+Python standard library only."""
+import contextlib
+import io
+import json
+import os
+import re
+import sys
+import time
+
+M = globals().get("M")	# injected by master._submod()
+
+DEFAULT_HOURS = 24.0
+MIN_HOURS = 1.0
+WARN_REPEAT_S = 7 * 86400
+ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+WINDOW_RE = re.compile(r"(\d{1,2}):(\d{2})(?:-(\d{1,2}):(\d{2}))?$")
+KNOWN_KEYS = ("id", "preset", "title", "text", "every_hours", "window", "project", "priority", "kind", "ask_providers", "enabled", "mode", "min_age_hours", "stale_days")
+
+KIT_ENHANCEMENTS_TEXT = (
+	"Daily improvement round for the Session Master Kit. 1. Ask the top model of each provider listed below for a few ranked, small, "
+	"testable improvements of the kit (read-only job, public kit content only: no project data). 2. Remove the duplicates of ideas that "
+	"are done, open or declined (search the ledger, the changelog and the open tasks first). 3. Choose the best ones within the "
+	"allowance of each provider. 4. Implement them in copies with tests and merge them. Publishing a release is NOT part of this task "
+	"and needs the usual approval.")
+QUESTION_REVIEW_TEXT = "Review of the open questions for relevance."
+PRESETS = {
+	"kit-enhancements": {"id": "kit-enhancements", "title": "Session Master Kit enhancements", "text": KIT_ENHANCEMENTS_TEXT,
+	                     "every_hours": 24, "project": "Session Master Kit", "priority": "low", "kind": "kit", "ask_providers": "top"},
+	"question-review": {"id": "question-review", "title": "Question review", "text": QUESTION_REVIEW_TEXT, "every_hours": 24,
+	                    "mode": "questions", "min_age_hours": 24, "stale_days": 7},
+}
+
+
+def _num(val):
+	"""Return VAL when it is a finite number (not a bool), else None."""
+	return val if isinstance(val, (int, float)) and not isinstance(val, bool) and val == val and abs(val) != float("inf") else None
+
+
+def parse_window(raw):
+	"""Return (start minute, end minute or None) of a window text "HH:MM-HH:MM" or "HH:MM", else None."""
+	m = WINDOW_RE.match(str(raw or "").strip())
+	if not m:
+		return None
+	nums = [int(x) if x is not None else None for x in m.groups()]
+	if nums[0] > 23 or nums[1] > 59 or (nums[2] is not None and (nums[2] > 23 or nums[3] > 59)):
+		return None
+	start = nums[0] * 60 + nums[1]
+	end = None if nums[2] is None else nums[2] * 60 + nums[3]
+	if end is not None and end <= start:
+		return None
+	return start, end
+
+
+def _entry(raw, index):
+	"""Return (entry dict, None) for the raw config item or (None, reason)."""
+	where = "task_loop.recurring[%d]" % index
+	if not isinstance(raw, dict):
+		return None, "%s is not an object" % where
+	base = {}
+	if "preset" in raw:
+		preset = PRESETS.get(raw["preset"]) if isinstance(raw["preset"], str) else None
+		if preset is None:
+			return None, "%s: unknown preset %r (known: %s)" % (where, raw["preset"], ", ".join(sorted(PRESETS)))
+		base = dict(preset)
+	e = dict(base, **{k: v for k, v in raw.items() if k != "preset"})
+	unknown = [k for k in e if k not in KNOWN_KEYS]
+	if unknown:
+		return None, "%s: unknown key %s" % (where, ", ".join(sorted(unknown)))
+	eid = e.get("id")
+	if not isinstance(eid, str) or not ID_RE.match(eid):
+		return None, "%s: id is missing or invalid (letters, digits, . _ -)" % where
+	where = "task_loop.recurring %s" % eid
+	mode = e.get("mode", "tasks")
+	if mode not in ("tasks", "questions"):
+		return None, "%s: mode must be \"tasks\" or \"questions\"" % where
+	text = e.get("text", QUESTION_REVIEW_TEXT if mode == "questions" else None)
+	if not isinstance(text, str) or not text.strip() or len(text) > 3500:
+		return None, "%s: text must be 1 to 3500 characters" % where
+	out = {"id": eid, "mode": mode, "text": text.strip(), "title": str(e.get("title") or eid).strip()[:120] or eid, "enabled": e.get("enabled") is not False}
+	if "enabled" in e and not isinstance(e["enabled"], bool):
+		return None, "%s: enabled must be true or false" % where
+	if "window" in e:
+		window = parse_window(e["window"])
+		if window is None:
+			return None, "%s: window must look like 09:00-11:00 or 09:00" % where
+		out["window"] = window
+	else:
+		hours = e.get("every_hours", DEFAULT_HOURS)
+		if _num(hours) is None or hours < MIN_HOURS:
+			return None, "%s: every_hours must be a number of at least %g" % (where, MIN_HOURS)
+		out["every_hours"] = float(hours)
+	for key, default in (("min_age_hours", 24.0), ("stale_days", 7.0)):
+		if key in e and mode != "questions":
+			return None, "%s: %s belongs to mode \"questions\"" % (where, key)
+		if mode == "questions":
+			val = e.get(key, default)
+			if _num(val) is None or val <= 0:
+				return None, "%s: %s must be a number above 0" % (where, key)
+			out[key] = float(val)
+	for key in ("project", "priority", "kind"):
+		if e.get(key) is not None:
+			if not isinstance(e[key], str) or not e[key].strip():
+				return None, "%s: %s must be a non-empty text" % (where, key)
+			out[key] = e[key].strip()
+	ask = e.get("ask_providers")
+	if ask is not None:
+		if ask != "top" and not (isinstance(ask, list) and ask and all(isinstance(x, str) and x.strip() for x in ask)):
+			return None, "%s: ask_providers must be \"top\" or a list of provider ids" % where
+		out["ask_providers"] = ask if ask == "top" else [x.strip() for x in ask]
+	return out, None
+
+
+def settings(config=None):
+	"""Return (entries, warnings) of the `task_loop.recurring` list; invalid entries and repeated ids are skipped with a warning."""
+	cfg = M.CONFIG if config is None else config
+	loop = cfg.get("task_loop") if isinstance(cfg, dict) else None
+	raw = loop.get("recurring") if isinstance(loop, dict) else None
+	if raw is None:
+		return [], []
+	if not isinstance(raw, list):
+		return [], ["task_loop.recurring must be a list"]
+	entries, warnings, seen = [], [], set()
+	for i, item in enumerate(raw):
+		e, why = _entry(item, i)
+		if e is None:
+			warnings.append(why)
+		elif e["id"] in seen:
+			warnings.append("task_loop.recurring: id %s is used twice, the second entry is ignored" % e["id"])
+		else:
+			seen.add(e["id"])
+			entries.append(e)
+	return entries, warnings
+
+
+def _state_path():
+	"""Return the path of the state file (last run per entry, warnings already shown)."""
+	return os.path.join(M.STATE, "recurring-nudges.json")
+
+
+def _read_state():
+	"""Return the state dict (empty when missing or unreadable)."""
+	try:
+		with open(_state_path(), encoding="utf-8") as f:
+			d = json.load(f)
+	except (OSError, ValueError):
+		return {}
+	return d if isinstance(d, dict) else {}
+
+
+def _write_state(st):
+	"""Write the state atomically; never raises."""
+	try:
+		os.makedirs(M.STATE, exist_ok=True)
+		M._write_state_json(_state_path(), st)
+		return True
+	except Exception:
+		return False
+
+
+def source_of(entry):
+	"""Return the ledger source text of the tasks of ENTRY."""
+	return "recurring:" + entry["id"]
+
+
+def open_task(entry, rec=None):
+	"""Return the number of the open task of ENTRY (paused ones count), or None. A "questions" entry has no task: it returns the
+	number of its last inbox post while the master has not read it (REC = its state record), else None."""
+	if entry.get("mode") == "questions":
+		post = _num((rec or {}).get("post"))
+		try:
+			return int(post) if post is not None and int(post) > M.read_inbox()[1] else None
+		except Exception:
+			return None
+	led = M._submod("ledger")
+	for block in led.t_load()[1]:
+		if led.q_field(block, "Source") == source_of(entry):
+			return led.t_num(block)
+	return None
+
+
+def _day_start(now, minute):
+	"""Epoch of local MINUTE of the day of NOW."""
+	t = time.localtime(now)
+	return time.mktime((t.tm_year, t.tm_mon, t.tm_mday, minute // 60, minute % 60, 0, 0, 0, -1))
+
+
+def decide(entry, last, task, now):
+	"""Return (due, text, next epoch or None): whether ENTRY runs at NOW, the reason in words, and the earliest next run.
+	LAST = epoch of the last run (None = never), TASK = number of its still open task (None = none)."""
+	if not entry["enabled"]:
+		return False, "off", None
+	if _num(last) is not None and last > now + 60:
+		last = now	# the clock went back: count from now
+	if "window" in entry:
+		start, end = entry["window"]
+		begin = _day_start(now, start)
+		if now < begin:
+			nxt = begin
+		elif last is not None and last >= begin:
+			nxt = _day_start(now + 86400, start)
+		elif end is not None and now > _day_start(now, end):
+			nxt = _day_start(now + 86400, start)
+		else:
+			nxt = now
+	else:
+		nxt = now if last is None else last + entry["every_hours"] * 3600
+	if task is not None:
+		return False, ("nudge #%d is still unread" if entry.get("mode") == "questions" else "T%d is still open") % task, max(nxt, now)
+	if nxt > now:
+		return False, "not due", nxt
+	return True, "due", now
+
+
+def provider_report(entry):
+	"""Return ([(provider id, top model)], [(provider id, reason)]): providers usable now and those left out, for entry["ask_providers"]."""
+	ask = entry.get("ask_providers")
+	if not ask:
+		return [], []
+	P, pq = M.P, M._submod("provider_quota")
+	cfg = M.CONFIG
+	settings_ = P.saved_settings(M.STATE, cfg)
+	try:
+		master = ((M.read_lock() or {}).get("provider") or "").lower() or None
+	except Exception:
+		master = None
+	if ask == "top":
+		listed = [p for p in settings_.get("enabled_providers") or [] if p in P.PROVIDERS]
+		ids = listed if listed and not settings_.get("follow_master_only", True) else [master or P.env_provider_hint() or P.DEFAULT_PROVIDER]
+		ids = [p.NAME for p in P.iter_providers(ids)]
+	else:
+		ids = list(dict.fromkeys(P.canonical_provider(x) for x in ask))
+	tiers = P.model_tiers(cfg, settings_)
+	used, left = [], []
+	for pid in ids:
+		top = (tiers.get(pid) or {}).get("top")
+		ok, why = pq.provider_usable(pid, M.STATE, cfg, settings_, master, kind=entry.get("kind"))
+		if not ok:
+			left.append((pid, why))
+		elif not top:
+			left.append((pid, "no top model is configured"))
+		else:
+			used.append((pid, top))
+	return used, left
+
+
+def compose(entry, now):
+	"""Return (title, text) of the task for ENTRY at NOW."""
+	title = "%s (%s)" % (entry["title"], time.strftime("%Y-%m-%d", time.localtime(now)))
+	text = entry["text"]
+	if entry.get("priority"):
+		text += " [priority: %s]" % entry["priority"]
+	if entry.get("ask_providers"):
+		used, left = provider_report(entry)
+		text += "\nProviders to ask (top model of each, usable now): " + (
+			"; ".join("%s: %s" % x for x in used) if used else "none is usable now, do the ranking yourself and say so")
+		if left:
+			text += "\nLeft out: " + "; ".join("%s (%s)" % x for x in left)
+	return title, text
+
+
+def add_now(entry, now):
+	"""Add the task of ENTRY to the ledger; return its number. Raises RuntimeError with the reason when the ledger refuses."""
+	title, text = compose(entry, now)
+	led = M._submod("ledger")
+	try:
+		with contextlib.redirect_stdout(io.StringIO()):
+			return led.t_add(text, title, source_of(entry), time.strftime("%Y-%m-%d", time.localtime(now)), project=entry.get("project"))
+	except SystemExit as ex:
+		raise RuntimeError(str(ex.code) if ex.code not in (None, 0, 1, 2) else "the ledger refused the task")
+
+
+def post_questions(entry, now):
+	"""Post the question-review nudge of ENTRY to the inbox; return its post number, or None when no question needs a look."""
+	qr = M._submod("question_review")
+	if not M._submod("ledger").ledger_mode():
+		return None
+	rows, total = qr.candidates(now, entry["min_age_hours"], entry["stale_days"])
+	if not rows:
+		return None
+	return M.post("task-loop", qr.compose(rows, total, entry["min_age_hours"]), quiet=True)
+
+
+def _warn_lines(warnings, st, now):
+	"""Return the warnings not shown within the last 7 days; mark them shown in ST."""
+	shown = st.setdefault("warned", {})
+	fresh = []
+	for w in warnings:
+		last = _num(shown.get(w))
+		if last is None or not 0 <= now - last < WARN_REPEAT_S:
+			fresh.append(w)
+			shown[w] = now
+	for w in [k for k in shown if k not in warnings]:
+		del shown[w]	# a fixed entry warns again when it breaks again
+	return fresh
+
+
+def run_due(now, only=None, force=False):
+	"""Add the due tasks under the lease. Return (log lines, state changed). ONLY = entry id to run; FORCE ignores the schedule."""
+	entries, warnings = settings()
+	st = _read_state()
+	lines = ["WARNING: " + w for w in _warn_lines(warnings, st, now)]
+	changed = bool(lines)
+	runs = st.setdefault("entries", {})
+	if not isinstance(runs, dict):
+		runs = st["entries"] = {}
+	for e in entries:
+		if only and e["id"] != only:
+			continue
+		rec = runs.get(e["id"]) if isinstance(runs.get(e["id"]), dict) else {}
+		try:
+			task = open_task(e, rec)
+			due, why, _ = decide(e, _num(rec.get("last")), task, now)
+			if force and e["enabled"] and task is None:
+				due = True
+			if not due:
+				continue
+			n = post_questions(e, now) if e["mode"] == "questions" else add_now(e, now)
+		except Exception as ex:
+			lines.append("WARNING: recurring %s failed (%s)" % (e["id"], str(ex) or type(ex).__name__))
+			continue
+		changed = True
+		if e["mode"] == "questions":	# a check without a question still counts as the run of the day
+			runs[e["id"]] = {"last": now, "post": n}
+			if n is not None:
+				lines.append("posted #%s: %s" % (n, e["title"]))
+		else:
+			runs[e["id"]] = {"last": now, "task": n}
+			lines.append("added T%s: %s" % (n, e["title"]))
+		if not _write_state(st):	# the open task still stops a second one
+			lines.append("WARNING: recurring state not saved")
+			changed = False
+	if changed:
+		_write_state(st)
+	return lines, changed
+
+
+def loop_step(now=None):
+	"""One round of the master's task loop (only while it is neither paused nor disabled): add the tasks of due entries.
+	Return one log line or None. Never raises. Without configuration nothing is read or written."""
+	try:
+		cfg = M.CONFIG.get("task_loop")
+		if not isinstance(cfg, dict) or "recurring" not in cfg:
+			return None
+		now = time.time() if now is None else now
+		try:
+			with M.lease(os.path.join(M.STATE, "recurring-nudges.lease"), 30, "recurring", timeout=5):
+				lines, _ = run_due(now)
+		except TimeoutError:
+			return None
+		return "recurring: " + " | ".join(lines) if lines else None
+	except Exception:
+		return None
+
+
+def describe(now=None):
+	"""Return one dict per configured entry: id, title, state ("on"/"off"), last, task (open), next (epoch or None), why."""
+	now = time.time() if now is None else now
+	entries, _ = settings()
+	runs = (_read_state().get("entries") or {})
+	out = []
+	for e in entries:
+		rec = runs.get(e["id"]) if isinstance(runs.get(e["id"]), dict) else {}
+		try:
+			task = open_task(e, rec)
+		except Exception:
+			task = None
+		due, why, nxt = decide(e, _num(rec.get("last")), task, now)
+		out.append({"id": e["id"], "title": e["title"], "state": "on" if e["enabled"] else "off", "last": _num(rec.get("last")),
+		            "task": None if e["mode"] == "questions" else task, "post": task if e["mode"] == "questions" else None,
+		            "next": nxt, "due": due, "why": why})
+	return out
+
+
+def _when(ts, now):
+	"""Return a short local time text for epoch TS ("now" when it is not later than NOW)."""
+	if ts is None:
+		return "-"
+	return "now" if ts <= now else time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+
+
+def status_lines(now=None):
+	"""Return the lines for `status`: empty when nothing is configured."""
+	try:
+		now = time.time() if now is None else now
+		return ["recurring %s: %s, last %s, next %s%s" % (r["id"], r["state"], _when(r["last"], now) if r["last"] else "never",
+		        _when(r["next"], now), " (%s)" % r["why"] if r["why"] not in ("due", "not due", "off") else "") for r in describe(now)]
+	except Exception:
+		return []
+
+
+USAGE = "usage: master.py recurring [list] | recurring dry-run [ID] | recurring run ID"
+
+
+def cli(args, out=print):
+	"""`master.py recurring [list | dry-run [ID] | run ID]`; return the exit code. `run` is master-only and adds the task of the entry
+	now (unless its previous task is still open)."""
+	sub = args[0] if args else "list"
+	rest = args[1:]
+	now = time.time()
+	entries, warnings = settings()
+	for w in warnings:
+		out("WARNING: " + w)
+	if sub == "list" and not rest:
+		rows = describe(now)
+		if not rows:
+			out("no recurring entries (config task_loop.recurring; built-in presets: %s)" % ", ".join(sorted(PRESETS)))
+		for r in rows:
+			out("%-22s %-3s last %-16s next %-16s %s" % (r["id"], r["state"], _when(r["last"], now) if r["last"] else "never",
+			                                               _when(r["next"], now), "T%d open" % r["task"] if r["task"] else
+			                                               "nudge #%d unread" % r["post"] if r.get("post") else ""))
+		return 0
+	if sub == "dry-run" and len(rest) <= 1:
+		shown = False
+		for e in entries:
+			if rest and e["id"] != rest[0]:
+				continue
+			shown = True
+			rec = (_read_state().get("entries") or {}).get(e["id"], {})
+			task = open_task(e, rec)
+			due, why, nxt = decide(e, _num(rec.get("last")), task, now)
+			if e["mode"] == "questions":
+				rows, total = M._submod("question_review").candidates(now, e["min_age_hours"], e["stale_days"])
+				out("%s: %s (next %s)" % (e["id"], "would post a nudge now" if due and rows else "would post nothing: " + (
+				    why if not due else "no open question older than %g h" % e["min_age_hours"]), _when(nxt, now)))
+				if rows:
+					out("  text: " + M._submod("question_review").compose(rows, total, e["min_age_hours"]).replace("\n", "\n        "))
+				continue
+			title, text = compose(e, now)
+			out("%s: %s (next %s)" % (e["id"], "would add a task now" if due else "would add nothing: " + why, _when(nxt, now)))
+			out("  project: %s" % (e.get("project") or "(default)"))
+			out("  title: " + title)
+			out("  text: " + text.replace("\n", "\n        "))
+		if not shown:
+			out("no such recurring entry: %s" % rest[0] if rest else "no recurring entries")
+			return 1 if rest else 0
+		return 0
+	if sub == "run" and len(rest) == 1:
+		if rest[0] not in [e["id"] for e in entries]:
+			out("no such recurring entry: " + rest[0])
+			return 1
+		owner = M.master_blocks(M.session_pid())
+		if owner:
+			out("BLOCKED (master lock): recurring run is master-only. Master is %s." % owner)
+			return 1
+		with M.lease(os.path.join(M.STATE, "recurring-nudges.lease"), 30, "recurring", timeout=10):
+			lines, _ = run_due(now, only=rest[0], force=True)
+		for line in lines or ["nothing added: its previous task or nudge is still open or unread, or the entry is off"]:
+			out(line)
+		return 0
+	sys.stderr.write(USAGE + "\n")
+	return 2

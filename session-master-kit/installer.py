@@ -1104,6 +1104,8 @@ def _setup(args, kit):
 	if not opts.mcp:
 		print("Optional search server: setup --mcp for", ", ".join(selected) or "selected providers")
 	print("Project:", root, "\nHook hosts:", ", ".join(hosts) or "none detected")
+	for line in resolved_folders(root, dest):
+		print(line)
 	print("Hooks execute project code. Review and approve trust separately in each host.")
 	if dest != kit:
 		for path in [dest / rel for rel in kit_payload()] + [root / rel for rel, _ in PROVIDER_HANDOVER_SKILLS.values()]:
@@ -1142,6 +1144,21 @@ def _setup(args, kit):
 	for path, (original, data) in changes.items():
 		_save_hooks(path, original, data)
 	return 0
+
+
+def resolved_folders(root, dest):
+	"""Return the lines `setup` prints for the folders PROJECT ROOT will use: state, inbox, copies (nothing is created)."""
+	cfg = M.P.load_config(str(root), str(dest))
+	state = M.P.state_dir(str(root), cfg)
+	copies = cfg.get("copies") if isinstance(cfg.get("copies"), dict) else {}
+	where = copies.get("dir")
+	if where:
+		where = os.path.expanduser(str(where))
+		where = where if "{job}" in where else os.path.join(where, "{job}")
+		where = os.path.normpath(where if os.path.isabs(where) else os.path.join(str(root), where))
+	else:
+		where = os.path.join(state, "copies", "{job}", "repo")
+	return ["State folder: " + state, "Inbox: " + os.path.join(state, "master-inbox.jsonl"), "Copies: " + where]
 
 
 def cli():

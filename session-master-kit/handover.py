@@ -67,10 +67,11 @@ def sections():
 			next_up.append(f"{title} (record or review result)")
 		else:
 			bound = L.q_field(task, "Only provider")
-			if bound and bound not in providers:
-				providers[bound] = L.task_block_reason(bound)
-			if providers.get(bound):
-				waiting.append(f"{title} ({providers[bound]})")
+			kind = L.ledger_category(L.q_field(task, "Ledger"))
+			if bound and (bound, kind) not in providers:
+				providers[(bound, kind)] = L.task_block_reason(bound, n, kind)
+			if providers.get((bound, kind)):
+				waiting.append(f"{title} ({providers[(bound, kind)]})")
 			else:
 				next_up.append(title)
 	return {"Running": running, "Waiting": waiting, "Next": next_up}

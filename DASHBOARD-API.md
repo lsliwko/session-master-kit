@@ -72,14 +72,17 @@ Error codes and statuses:
 | `GET /tasks` | `{open, recent_done, projects}` (list form, without `history`, `fields`, `task`, with `view`, see below) |
 | `GET /tasks/{id}` | one task (`12` or `T12`) with `history`, `fields`, `open`, `cli` (progress command) and `trace` (the `t-trace` data: `timeline`, `agents`, `files`, `release`, `missing`; null when the task has no ledger events). For answered questions missing from the live list, `archived_question_projects` maps archived question numbers to their project names. |
 | `GET /questions` | `{open, other}` for this endpoint and the Questions panel. Both lists include `topic`, `bookmarked`, `can_bookmark` and `exchange_count`. Only `open` contains questions awaiting the author, including `has_pictures` and `approval`. `other` holds author threads and closed summaries, including bookmarked archives. |
-| `GET /questions/{id}` | one open, answered or archived question (`3` or `Q3`) with `starter`, `turn`, `topic`, `revision`, `bookmarked`, `can_bookmark`, `exchange_count`, ordered `messages` (each has `side`, `time`, `text`), `open`, `pictures`, `approval` and, when open, `options` (quick answers parsed from `(a) ...`) and `cli`. Candidate pictures include an `option` letter. A review message includes `decision` with `action`, `note` and, for approvals, `option` and `picture`. |
+| `GET /questions/{id}` | one open, answered or archived question (`3` or `Q3`) with `starter`, `turn`, `topic`, `revision`, `bookmarked`, `can_bookmark`, `exchange_count`, ordered `messages` (each has `side`, `time`, `text`), `open`, `pictures`, `earlier_pictures`, `earlier_picture_count`, `picture_round`, `has_pictures`, `approval` and, when open, `options` (quick answers parsed from `(a) ...`) and `cli`. Candidate pictures include an `option` letter. `pictures` lists only the pictures that are new in the newest round (`new: true`, `round`: the round number, 1 before the first author answer); `earlier_pictures` lists the metadata of the others (`new: false`, `round` when known) without loading them, `earlier_picture_count` is their number and `has_pictures` is true when either list is not empty. A picture-approval question lists every option in `pictures`. All pictures keep their stable `index` for `GET /questions/{id}/pictures/{index}`. A review message includes `decision` with `action`, `note` and, for approvals, `option` and `picture`. |
 | `GET /questions/{id}/pictures/{index}` | original raster bytes with the matching image content type, `nosniff` and `no-store`; unavailable pictures or indices return `404` |
 | `GET /questions/{id}/file?reference=...` | URL-encode the exact `reference` from a question message part. Returns UTF-8 plain text (including HTML and SVG source), PNG/JPEG/GIF/WebP bytes, or a plain-text folder listing of up to 1,000 visible names. Hidden or secret-like paths, missing files, out-of-scope paths and references absent from the question return `404`. Unsupported files and files over 8 MiB return a plain-text explanation. Responses use `nosniff` and `no-store`. |
 | `GET /inbox?filter=all\|unread\|read&limit=N` | inbox posts newest first: `{items: [{id, ts, from, to, text, unread, corrupt}], counts: {all, unread, read}, total, filter, limit}`; `unread` = posts after the read cursor (the master line's `inbox_unread`); `limit` 1-500 (default 50), `total` = posts matching the filter; 400 on a bad `filter` or `limit`; read-only, never moves the cursor |
+| `GET /compactions?session=master\|agent:NAME&limit=N` | compaction history of the master (default) or of a running sub-agent, loaded when the Dashboard's compaction count is clicked: `{session, provider, summary, entries, truncated}`. `entries` are newest first, at most `limit` (1 to 1000, default 100); each has `timestamp`, `pre_tokens`, `post_tokens`, `reduction_tokens`, `reduction_pct`, `trigger` (`automatic`, `manual` or `null`), `duration_ms` and `approximate` (sizes read from the nearest Codex token counts); unknown values are `null`. `summary` has `count`, `measured` (entries with both sizes), `avg_pre_tokens`, `avg_post_tokens`, `total_reduction_tokens` and `approximate`. `400` for a bad `session` or `limit`, `404` when the provider keeps no history for the session. No transcript text is returned |
 | `GET /agents/{name}/output` | recent output lines of a live sub-agent |
 | `GET /agents/{name}/messages?run_id=...` | forwarding mode, availability and message history for one run. Omitting `run_id` selects the current registration |
 | `GET /sqlite/databases/{name}` | one database with tables, indexes and recent queries; `status` is `ok`, `warn` or `error` and `status_reasons` holds one sentence per reason (also in the `sqlite` panel rows) |
 | `GET /kit/update` | installed and latest kit version, queued upgrade task |
+
+Question detail and panel rows include `read`. It is `true` when the author has marked the latest master message as read, `false` when it is unread, and `null` when read receipts are unavailable.
 
 Question summaries and details include `answer_handled`. It is `false` when a tracked author answer is outstanding, `true` when all tracked answers were handled and `null` when tracking has no answer for this question. Tracked answer messages carry `handled`, with `handled_at` and `handled_by` when handled.
 
@@ -116,6 +119,7 @@ Panel specs: `context`, `efficiency`, `providers`, `task-groups`, `agents`, `mod
 content hashes, so a client that sends its known versions gets only the panels that changed. Reads within 2 seconds share one
 data collection; every write drops it.
 
+`task-groups` returns `{rows, totals}`. `totals.daily` and `totals.weekly` hold `measured` (`tokens`, `runs`), `estimated` (`tokens`, `rows`), `duplicates` (`tokens`, `rows`, `reasons`: text -> `{rows, tokens}`), `unassigned` (`tokens`, `runs`, `master_tokens`), `assigned.tokens` and `total` (= measured + estimated = assigned + unassigned), for the project filter of the request.
 `refusals` returns `{groups: [{project_id, agent, events: [{time, tool, gate}]}]}` with the newest refusal first within each group.
 `test-timings` returns `{rows: [{project_id, time, source, name, duration_s, result, ...}]}` in descending start-time order.
 `savings` returns `{savings: {...}, note}` with advisory counts and estimated `potential_tokens` and `potential_usd`. The dollar estimate is null when cost coverage is incomplete or unavailable.
@@ -128,7 +132,8 @@ when the task is no longer open).
 `context` and each row of `context.subagents` carry `compaction_count` for that session (`0` for a readable transcript with no compactions,
 `null` when the count is unavailable) and `last_compaction` (`null` or `{timestamp, pre_tokens, post_tokens}` with `null` for unknown fields).
 The timestamp is ISO 8601 and the sizes are token counts. Claude and Codex transcripts supply the count when readable. Kit `post`
-compaction hook records supply a fallback for the matching session.
+compaction hook records supply a fallback for the matching session. A row with a history also has `compaction_key` (`master` or
+`agent:<name>`), the value for `GET /compactions`; it is `null` without one.
 
 Agent usage rows include `efforts` when at least one reasoning effort was recorded in the displayed window.
 
@@ -156,12 +161,12 @@ Copilot's cached account quota may supply `plan`, `resets_at` and `windows` entr
 OpenCode reports a null percentage. The quota label is "No published limit" or "Rate limited" when a recent HTTP 429 is recorded.
 
 Task `view` (list form): `progress` `{pct, text, color, source}` (`text` is "—" without a progress signal; `source` is
-"reported" or "estimate-derived"), `parts` (project, estimate with its first value, elapsed/remaining/overdue/ETA by state,
+"reported", "estimate-derived" or "similar" = the estimate is the median time of similar finished tasks; `over` is true past the estimate while the bar stays at 99 %), `parts` (project, estimate with its first value, elapsed/remaining/overdue/ETA by state,
 agent elapsed and active time, last updater), `models` `[{label, strong, title}]` (contributing models, or the completing
 model with its tier, `strong` for top/deep tiers), `tokens` `{label, title}` or null (e.g. "1k tok (~$0.01)", "~" for
 session estimates), `chips` (quality and complexity). A held task has `state` `paused`, `prerelease` (DONE, PRE-RELEASE) or `postrelease` (PAUSED (POST-RELEASE), paused until the next release; `parts` reads "Paused (post-release)"); all three are resumable with `POST /tasks/{id}/resume`.
 
-The Tasks panel includes `task_loop` when supported by the installed plugin. It reports the configured `max_parallel` (0 for unlimited), its display `label`, a `reason` when checks are skipped, and current start and wait `hints`.
+The Tasks panel includes `task_loop` when supported by the installed plugin. It reports the configured `max_parallel` (0 for unlimited), its display `label`, a `reason` when checks are skipped, and current start and wait `hints`. When `task_loop.recurring` is configured it also carries `recurring`: one `{id, title, state ("on"/"off"), last, task (open task number or null), post (inbox post number of an unread question-review nudge or null), next (epoch or null), next_text, due, why}` per entry; the key is absent otherwise.
 
 Usage series rows: `{label, epoch, input, cache_creation, output, cache_read, fresh, requests}`; buckets are 15 minutes (24h
 with quarter-hour data), 1 hour or 1 day. Heatmap: `rows` (day labels, newest first) and `cells` `[hour, row, fresh, all, requests]`.
@@ -181,16 +186,17 @@ with quarter-hour data), 1 hour or 1 day. Heatmap: `rows` (day labels, newest fi
 | `POST /questions/{id}/project` | `project`, `revision` | `200` with `question_id`. Saves immediately and posts the new label to the master inbox. |
 | `POST /questions/{id}/topic` | `topic`, `revision` | `200` with `question_id`. An empty topic clears the label. |
 | `PATCH /questions/{id}/bookmark` | boolean `bookmarked` | `200` with `question_id` and `bookmarked`. Saves the bookmark independently of the conversation revision and inbox. |
-| `POST /questions/{id}/export` | `revision` | `200` with `path` (relative to the project root), `decisions` (count) and `message`. Writes a new file. |
+| `PATCH /questions/{id}/read` | boolean `read`, integer `revision` from the detail or panel row | `200` with `question_id` and `read`. Saves or clears the author's receipt for the current master message. A stale revision or unavailable receipt returns `409`. The question's turn, conversation revision and inbox are unaffected. |
+| `POST /questions/{id}/export` | `revision`, optional `auto` (`on` or `off`) | `200` with `path` (relative to the project root), `decisions` (count) and `message`. Omit `auto` for a new one-off file. Including it sets automatic export and returns `decision_export`. |
 | `POST /questions/{id}/review` | `action` (`approve` or `redo`), `revision`, `option` (required for approve), `note` (required for redo) | `200` with `question_id`. Records the decision and closes the approval question. |
 | `POST /questions/{id}/answer` | `answer`, optional `revision` | `200` for ordinary questions. Picture decisions use `/review`. |
 | `POST /questions/{id}/followup` | `text`, optional `revision` | `200` |
 | `POST /questions/{id}/close` | optional `revision`, optional `reason` for master questions only | `200` |
 | `POST /questions/{id}/open-path` | `reference` from a message part and `server_id` | `200` with `action` set to `opened` or `revealed` on dispatch to the host desktop. An unmentioned, missing or out-of-scope path returns `404`. A dispatch failure returns `503`. |
-| `PATCH /settings` | one or more of `enabled_providers`, `follow_master_only`, `quota_thresholds`, `model_tiers`, `provider_rules`, `delegation_instructions`, `apply_default_rules` | `200` with the new settings; a `provider_rules.{id}` object may hold `master_context`, `master_soft` (`null` removes it; at most `master_context`), `agent_context`, `task_loop_enabled`, `instructions`, `complexity`, and only the keys sent change |
+| `PATCH /settings` | one or more of `enabled_providers`, `follow_master_only`, `quota_thresholds`, `model_tiers`, `provider_rules`, `delegation_instructions`, `apply_default_rules` | `200` with the new settings; a `provider_rules.{id}` object may hold `master_context`, `master_soft` (`null` removes it; at most `master_context`), `agent_context`, `task_loop_enabled`, `instructions`, `complexity`, `low_below_pct` (0 to 100, `null` removes it) and `low_instructions` (text, at most 2000 characters), and only the keys sent change. The provider rows of `GET /providers` carry `low_instructions`, `low_below_pct` and `low_now` ("low now: 8 % left" or empty) |
 | `PATCH /view-settings` | `theme` (`light` or `dark`), `layout` (`order`, `hidden`, `opts`, `refresh`), or both | `200` with the saved view and a `dropped` array of JSON Pointers. Each accepted top-level field is replaced. `layout: {}` resets the layout. A non-object body or a patch with no valid settings gives `400`. |
 | `POST /providers/{id}/context-limits` | `models` `{model: {hard, soft} \| {recommended: true}}` | `200 {message, models, windows}`: makes the limits active for each model (applied limits win over the provider-wide ones and need no enabled tuning); `422` for invalid limits (not positive whole numbers, soft above hard, hard above the model window) or `recommended` without a recommendation, nothing is written then. `models` are the new `model_limits` rows; `windows` `[{path, model, old, new}]` lists the Claude native compaction windows that were moved (only when the settings file already holds one for the model) |
-| `POST /providers/{id}/context-limits-seen` | none | `200 {models}`: records the current recommendations of the provider's models as shown (`<state>/context-limits-seen.json`: provider, hard, soft, time); no limit changes. Sent when the Rules dialog opens |
+| `POST /providers/{id}/context-limits-seen` | none | `200 {models}`: records the current recommendations of the provider's models as shown (`<state>/context-limits-seen.json`: provider, hard, soft, time); no limit changes. Sent when the Limits dialog opens |
 | `PUT /providers/{id}/quota` | `remaining_pct`, `window`, `resets_at`, `note` | `200` |
 | `DELETE /providers/{id}/quota` | none | `200` |
 | `POST /notes/{note_id}/comments` | `text`, `fence` (from the `notes` panel), `server_id` | `201` |
@@ -203,7 +209,9 @@ When the detail response has `can_set_project: true`, either side can change a q
 
 With `can_bookmark: true`, a bookmark can be set in any turn, including for archived questions. The Questions panel stores its bookmark filter as the boolean `layout.opts.questions.onlyBookmarks` in the view settings. The `exchange_count` includes each initial question or follow-up and counts its reply in the same exchange.
 
-Question numbers are shared. `starter` and message `side` are `author` or `master`. Only `turn: "author"` has `open: true` and accepts an answer. An author question starts at `master`, moves to `answered` after a CLI reply and to `closed` on explicit close. A follow-up from either `answered` or `closed` returns it to `master`. Send the integer `revision` from the detail response to reject stale writes with HTTP 409. Message text must be nonblank and at most 4000 characters. Treat messages as plain text. Projects requiring approvals in chat still require them there.
+Questions with a topic expose `decision_export: {enabled, path, warning}` in the panel and detail responses. `enabled` defaults to false. `path` is the suggested filename before activation and the saved filename after activation. `warning` is an empty string on success and describes the last failed write otherwise. An enabled export is refreshed by the ledger writer even when no Dashboard is open. A failed export keeps the chat change, leaves the checkbox enabled and retries on the next topic change. Disabling export leaves its file in place.
+
+Question numbers are shared. `starter` and message `side` are `author` or `master`. Only `turn: "author"` has `open: true` and accepts an answer. An author question starts at `master`, moves to `answered` after a plain CLI reply and to `closed` on explicit close. A CLI reply with `--ask` or a CLI reopen moves it to `author`, with the master prompt in `question`. An answer or follow-up from that turn moves it back to `master`. A follow-up from `answered` or `closed` also returns it to `master`. Send the integer `revision` from the detail response to reject stale writes with HTTP 409. Message text must be nonblank and at most 4000 characters. Treat messages as plain text. Projects requiring approvals in chat still require them there.
 
 Task rows include `linked_questions` with each question's numeric `id` and `state` (`open` or `answered`). Opening a link loads the question by number even when the Questions panel selects another project.
 
@@ -223,7 +231,7 @@ or `python3 -I session-master-kit/doc-search.py index`. The two indexes can be u
 
 | REST endpoint | MCP tool | Parameters and result |
 |---|---|---|
-| `GET /index/code` | `search_code` | REST `q` and MCP `query` take the search text, symbol, class or outline file. `op` defaults to `q` and also accepts `def`, `outline`, `callers`, `callees`, `uses` and `hier`. |
+| `GET /index/code` | `search_code` | REST `q` and MCP `query` take the search text, symbol, class or outline file. `op` defaults to `q` and also accepts `def`, `outline`, `callers`, `callees`, `uses`, `hier`, `show` and `refs`. |
 | `GET /index/docs` | `search_docs` | REST `q` and MCP `query` take the search text. `op` defaults to `q`. For `op=section`, supply `file` and use `q` or `query` for the heading. |
 | `GET /index/{code\|docs}/status` | | `{index, files, age_seconds, stale}`. Age is measured from the last full scan. The CLI considers it stale after 15 seconds. |
 | `POST /index/{code\|docs}/update` | | Body contains `server_id` and optionally `paths` (1–100 files). Returns `{index, changed, reused, removed}` after the incremental scan. |
@@ -233,7 +241,9 @@ MCP calls with only `query` use the CLI's automatic refresh behavior and trim su
 The REST JSON envelope contains `data.index`, `data.op`, the CLI result count in `data.count` and CLI output in `data.text`. Counts include matches omitted
 by CLI display limits for operations such as `callers`. Use `format=text` for plain UTF-8 stdout. Errors always use JSON.
 Both transports accept an optional `limit` from 1 through 100. Pass a number to MCP. The limit sets the number of outline
-lines or the CLI `-k` or `-n` per result group. Outlines default to 100 lines, and other defaults match the CLI. A section
+lines or the CLI `-k` or `-n` per result group. Outlines default to 100 lines. For `refs`, the default limit is 100 entries per category.
+`show` accepts `pick` to select a numbered match and `lines` from 1 through 2000 to cap source output
+(default 120). `limit` also caps source lines for `show` when `lines` is absent. A section
 lookup returns one section. Each query value and path is limited to 512 characters.
 Supply project-relative file paths with forward slashes. Parent traversal and links outside the project are rejected.
 
@@ -245,7 +255,8 @@ reads, 240 seconds for updates). Updates run in a separate process without holdi
 ```sh
 origin=http://127.0.0.1:8765
 api="$origin/api/v2"
-curl -sS "$api/index/code?op=def&q=Widget&limit=5"
+curl -sS "$api/index/code?op=show&q=Widget&pick=1&lines=60"
+curl -sS "$api/index/code?op=refs&q=Widget&limit=20"
 curl -sS "$api/index/docs?op=section&file=README.md&q=Setup&format=text"
 curl -sS "$api/index/code/status"
 curl -sS "$api/index/docs/status"

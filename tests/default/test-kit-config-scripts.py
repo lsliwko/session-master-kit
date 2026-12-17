@@ -191,11 +191,12 @@ class ConfigFiles(Project):
 		path = os.path.join(ROOT, "session-master-config.json")
 		cfg = P.json5_load(path)
 		self.assertIsInstance(cfg, dict)
-		for key in ("state_dir", "protected_files", "model_tiers", "context_cap", "main_context", "tooling", "pricing", "provider_quotas"):
+		for key in ("protected_files", "model_tiers", "context_cap", "main_context", "tooling", "pricing", "provider_quotas"):
 			self.assertIn(key, cfg)
 		with open(path, encoding="utf-8") as f:
 			text = f.read()
 		self.assertGreater(text.count("//"), 40)
+		self.assertIn("// state_dir:", text)	# documented, but off in the sample
 		self.assertFalse(os.path.exists(os.path.join(ROOT, "session-master.example.json")))
 
 

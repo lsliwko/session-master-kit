@@ -166,9 +166,44 @@ class Projects(unittest.TestCase):
 			thread = ledger.question_snapshot(include_bookmarked_archives=True)[3][n]
 			self.assertTrue(thread["archived"] and thread["bookmarked"])
 			self.assertEqual((thread["project_id"], thread["topic"]), ("extra", "Decision"))
-			with mock.patch.object(m, "PROJECT", folder):
-				result = m._submod("question_topics").export(n)
-				self.assertIn("Project extra", (Path(folder) / result["path"]).read_text())
+			result = m._submod("question_topics").export(n)
+			export = self.code / result["path"]
+			self.addCleanup(export.unlink, missing_ok=True)
+			self.assertIn("Project extra", export.read_text(encoding="utf-8"))
+
+	def test_automatic_decisions(self):
+		"""Matching labels use their own project folders, and export failures leave answers saved."""
+		m = self.m
+		ledger, topics = m._submod("ledger"), m._submod("question_topics")
+		with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {
+			"MASTER_LEDGER_FILE": str(Path(folder) / "ledger.jsonl"), "MASTER_TASKS_FILE": str(Path(folder) / "tasks.md"),
+			"MASTER_QUESTIONS_FILE": str(Path(folder) / "questions.md")}), \
+		     mock.patch.object(m, "session_pid", return_value=os.getpid()), contextlib.redirect_stdout(io.StringIO()):
+			m.write_lock({"pid": os.getpid(), "name": "fixture", "lstart": m.proc_start_time(os.getpid())})
+			home = ledger.q_add("Home prompt", title="Home", project="home", topic="Review")
+			extra = ledger.q_add("Extra prompt", title="Extra", project="extra", topic="Review")
+			for n, root in ((home, self.home), (extra, self.code)):
+				self.assertEqual(topics.set_auto(n, True)["path"], f"decisions-Q{n}.md")
+				self.addCleanup((root / f"decisions-Q{n}.md").unlink, missing_ok=True)
+			home_file, extra_file = self.home / f"decisions-Q{home}.md", self.code / f"decisions-Q{extra}.md"
+			with mock.patch.object(topics, "_publish", side_effect=PermissionError("read-only folder")):
+				ledger.q_answer(extra, "First answer", track=False)
+				thread = ledger.question_snapshot(include_exports=True)[3][extra]
+				self.assertEqual(thread["messages"][-1]["text"], "First answer")
+				self.assertIn("read-only folder", thread["decision_export"]["warning"])
+				self.assertTrue(thread["decision_export"]["enabled"])
+			missing = Path(folder) / "missing project folder"
+			with mock.patch.dict(m.PROJECTS.rows["extra"], folder=str(missing)):
+				ledger.item_reopen("q", extra, text="Retry prompt")
+				ledger.q_answer(extra, "Second answer", track=False)
+				thread = ledger.question_snapshot(include_exports=True)[3][extra]
+				self.assertEqual(thread["messages"][-1]["text"], "Second answer")
+				self.assertIn(missing.name, thread["decision_export"]["warning"])
+				self.assertFalse(missing.exists())
+			ledger.q_add("Another extra prompt", title="Retry", project="extra", topic="Review")
+			self.assertIn("> Second answer", extra_file.read_text(encoding="utf-8"))
+			self.assertIn("No decisions recorded yet.", home_file.read_text(encoding="utf-8"))
+			self.assertEqual(ledger.question_snapshot(include_exports=True)[3][extra]["decision_export"]["warning"], "")
 
 	def test_project_question_links(self):
 		"""A linked question uses its registered folder for attachments and edited message links."""

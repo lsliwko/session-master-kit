@@ -2,9 +2,11 @@
 
 Chrome is driven over the DevTools protocol by a Node script with no npm packages. The view check blocks CDN requests.
 Checks skip without Node or Chrome. Panel rendering also needs the CDN libraries."""
+import atexit
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -13,6 +15,7 @@ from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dash_lib as D  # noqa: E402
 
+os.environ.setdefault("DASHFIX_PLUGINS", "task_progress")	# the tasks panel shows the task loop block (and the recurring rows) only with the plugin
 MARKER = "Refresh marker task"
 MASTER_SESSION = "browser-master"
 _RESULT = {}
@@ -30,10 +33,21 @@ const url = process.argv[2];
 const marker = process.argv[3];
 const viewOnly = process.argv.includes('--view-only');
 const screenshots = process.env.SMK_DASHBOARD_SCREENSHOTS;
+const readScreenshots = process.env.SMK_QUESTION_READ_SCREENSHOTS;
+const pictureScreenshots = process.env.SMK_QUESTION_PICTURE_SCREENSHOTS;
 const chromePath = ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(existsSync);
 if (!chromePath) { console.log('NOCHROME'); process.exit(3); }
 const profile = mkdtempSync(join(tmpdir(), 'smk-browser-'));
-const chrome = spawn(chromePath, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--disable-background-networking', '--disable-gpu', 'about:blank'], { stdio: 'ignore' });
+// The mock keychain and the basic password store keep Chrome away from the macOS keychain (no dialog). Chrome gets its own process group,
+// so one group kill ends it and its helpers; the group and the profile are removed on every exit path, also on a signal.
+const chrome = spawn(chromePath, ['--headless=new', '--use-mock-keychain', '--password-store=basic', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--disable-background-networking', '--disable-gpu', 'about:blank'], { stdio: 'ignore', detached: true });
+console.log(`CHROME ${chrome.pid} ${profile}`);
+function endChrome() {
+  try { process.kill(-chrome.pid, 'SIGKILL'); } catch (_) { try { chrome.kill('SIGKILL'); } catch (_) {} }
+  try { rmSync(profile, { recursive: true, force: true }); } catch (_) {}
+}
+process.on('exit', endChrome);
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => { endChrome(); process.exit(1); });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let ws; let seq = 0; const pending = new Map(); let loads = 0; let errors = [];
 const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
@@ -81,6 +95,18 @@ async function checkView() {
   }
   await loadView();
   check('view first visit starts with empty browser preferences', await js(`localStorage.length === 0`));
+  check('view leaves unlisted panels in their original order after the defaults', await js(`(() => {
+    window.Sortable = {create() {}};
+    const grid = document.getElementById('grid');
+    for (const id of ['plugin-first', 'plugin-second']) {
+      const panel = document.createElement('div');
+      panel.dataset.panel = id;
+      grid.prepend(panel);
+    }
+    view.mountGrid();
+    const ids = Array.from(grid.querySelectorAll(':scope > [data-panel]'), el => el.dataset.panel);
+    return ids[0] === 'questions' && ids.slice(-2).join() === 'plugin-second,plugin-first';
+  })()`));
   const seeded = await js(`fetch('/api/v2/view-settings', {method: 'PATCH', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({theme: 'dark', layout: {refresh: 0, hidden: ['models']}})}).then(r => r.ok)`);
   const fresh = await loadView();
@@ -190,6 +216,20 @@ async function checkPanels() {
   const loaded = await open(1280, 720);
   const notice = await js(`(() => { const n = document.getElementById('cdn-notice'); return n && !n.hidden ? n.textContent : ''; })()`);
   if (notice) { console.log('NOCDN ' + notice); return; }
+  const defaultLayout = {
+    order: await js(`Alpine.$data(document.body).PANELS.filter(p => !p.hidden).map(p => p.id)`),
+    hidden: ['models', 'refusals', 'test-timings', 'locks', 'processes', 'notes'].sort(),
+    heights: {questions: 'large', tasks: 'large', context: 'large', providers: 'large', 'usage-recent': 'medium', 'usage-history': 'medium',
+      efficiency: 'medium', 'task-groups': 'medium', sqlite: 'medium', activities: 'medium', agents: 'medium'},
+    wide: ['sqlite'], ranges: ['24h', '14d'], taskGroup: 'active', recentOpen: true, taskLimit: 0,
+    runningOnly: true, showAll: false, onlyBookmarks: false, refreshConfigured: true, filtersClear: true,
+  };
+  const fresh = await readLayout();
+  check('default layout: fresh panel order, widths and options', JSON.stringify(fresh) === JSON.stringify(defaultLayout), JSON.stringify(fresh));
+  check('default layout: opening the page does not save preferences', await js(`(async () => {
+    const {data} = await (await fetch('/api/v2/view-settings')).json();
+    return !Object.keys(data).length && !localStorage.getItem(Alpine.$data(document.body).storageKey());
+  })()`));
   const sizes = [[1280, 720], [390, 844]];
   for (const [w, h] of sizes) {
     const L = `${w}x${h}`;
@@ -197,8 +237,10 @@ async function checkPanels() {
     check(`${L}: page loads and fills the panels`, ok, ok ? '' : 'no task rows within 15 s');
     const ids = JSON.parse(await js(`JSON.stringify(Alpine.$data(document.body).PANELS.map(p => p.id))`));
     const shown = JSON.parse(await js(`JSON.stringify(${PANELS}.map(e => e.dataset.panel))`));
-    const missing = ids.filter(id => !shown.includes(id) && !id.startsWith('usage-'));
+    const startHidden = ['models', 'refusals', 'test-timings', 'locks', 'processes', 'notes'];
+    const missing = ids.filter(id => !shown.includes(id) && !id.startsWith('usage-') && !startHidden.includes(id));
     const usage = ids.filter(id => id.startsWith('usage-') && !shown.includes(id));
+    check(`${L}: panels hidden by default stay out of the page`, startHidden.every(id => !shown.includes(id)) && ids.length - shown.length === startHidden.length, shown.join(','));
     check(`${L}: every panel is rendered`, missing.length === 0 && usage.length === 0, 'missing: ' + missing.concat(usage).join(',') + ' of ' + ids.join(','));
     const text = id => js(`(document.querySelector('[data-panel="${id}"]') || {}).innerText || ''`);
     check(`${L}: tasks panel shows the fixture tasks`, /Alpha open task/.test(await text('tasks')) && /Eta open task with tokens/.test(await text('tasks')), (await text('tasks')).slice(0, 80).replace(/\n/g, ' '));
@@ -207,17 +249,6 @@ async function checkPanels() {
     check(`${L}: agents panel shows the fixture agents`, /t2-beta-job/.test(await text('agents')), (await text('agents')).slice(0, 80).replace(/\n/g, ' '));
     const bad = await js(`${PANELS}.filter(e => /NaN|undefined|\\[object/.test(e.innerText)).map(e => e.dataset.panel).join(',')`);
     check(`${L}: no NaN/undefined text in a panel`, bad === '', bad);
-    const tiles = await js(`(() => {
-      const r = Array.from(document.querySelectorAll('#grid > [data-panel]')).filter(e => e.offsetHeight).map(e => ({ id: e.dataset.panel, b: e.firstElementChild.getBoundingClientRect() }));
-      const bad = r.filter(x => innerWidth > 576 && ![224, 464, 704, 944].includes(Math.round(x.b.height))).map(x => x.id + ' height ' + Math.round(x.b.height));
-      // per column: each panel starts 16 px below the one above it (full-width panels belong to every column)
-      for (const x of new Set(r.map(p => Math.round(p.b.left) + 5))) {
-        const col = r.filter(p => p.b.left < x && p.b.right > x).sort((p, q) => p.b.top - q.b.top);
-        for (let i = 1; i < col.length; i++) if (Math.abs(col[i].b.top - col[i - 1].b.bottom - 16) > 1) bad.push(col[i - 1].id + ' -> ' + col[i].id + ' gap ' + Math.round(col[i].b.top - col[i - 1].b.bottom));
-      }
-      return bad.join(', ');
-    })()`);
-    check(`${L}: panels ${w > 576 ? 'have a fixed height and ' : ''}stack without gaps`, tiles === '', tiles);
     const originalTheme = await js(`document.documentElement.dataset.bsTheme`);
     if (w === 390) await js(`document.querySelector('.menu-toggle').click()`);
     for (const theme of ['light', 'dark']) {
@@ -236,13 +267,26 @@ async function checkPanels() {
       const wide = JSON.parse(wideRaw);
       check(`${L} ${theme}: no horizontal page overflow`, wide.theme === theme && wide.doc <= wide.win && wide.sticking === '',
         `theme ${wide.theme} document ${wide.doc} window ${wide.win} ${wide.sticking}`);
+      const tiles = await js(`(${panelLayout})(${w === 390 ? 1 : 2})`);
+      check(`${L} ${theme}: default layout panels stack in ${w === 390 ? 'one column' : 'two columns'} without gaps`, tiles === '', tiles);
       const clipped = await js(`(${selectorLayout})()`);
       check(`${L} ${theme}: project selector layout has no clipping or overlap`, clipped === '', clipped);
+      await checkDecisionExport(L, theme);
       await checkMasterModelWarning(L, theme);
+      await checkReadReceipt(w, L, theme);
+      await checkReplyAsks(w, L, theme);
+      await checkQuestionPictures(w, L, theme);
+      await checkCompactions(L, theme);
+      await checkSaveNote(L, theme);
+      await checkTokenTotals(L, theme);
+      await checkLimitsDialog(L, theme);
+      await checkRecurringRow(L, theme);
+      await checkTaskBars(L, theme);
     }
     if (w === 1280) {
       await checkProjects();
       await checkHomeName();
+      await checkLimitsReload();
     }
     await js(`document.documentElement.dataset.bsTheme = ${JSON.stringify(originalTheme)}`);
     check(`${L}: no script or console error`, errors.length === 0, errors.slice(0, 3).join(' ; '));
@@ -260,6 +304,183 @@ async function checkPanels() {
   const cleared = await waitFor(`!document.querySelector('[data-master-model-warning]')`, 10000);
   check('master model warning clears on refresh after a top request', beforeWarning && cleared && same === true);
   check('changed page: no script or console error', errors.length === 0, errors.slice(0, 3).join(' ; '));
+  await checkLayoutReset(defaultLayout);
+}
+
+function panelLayout(columns) {
+  const r = Array.from(document.querySelectorAll('#grid > [data-panel]')).filter(e => e.offsetHeight)
+    .map(e => ({id: e.dataset.panel, b: e.firstElementChild.getBoundingClientRect()}));
+  const bad = r.filter(x => columns === 2 && ![224, 464, 704, 944].includes(Math.round(x.b.height)))
+    .map(x => x.id + ' height ' + Math.round(x.b.height));
+  const lefts = new Set(r.map(p => Math.round(p.b.left) + 5));
+  if (lefts.size !== columns) bad.push('columns ' + lefts.size);
+  // Full-width panels belong to both columns.
+  for (const x of lefts) {
+    const col = r.filter(p => p.b.left < x && p.b.right > x).sort((p, q) => p.b.top - q.b.top);
+    if (col[0].b.top !== r[0].b.top) bad.push(col[0].id + ' starts below the top of the grid');
+    for (let i = 1; i < col.length; i++) {
+      const gap = col[i].b.top - col[i - 1].b.bottom;
+      if (Math.abs(gap - 16) > 1) bad.push(col[i - 1].id + ' -> ' + col[i].id + ' gap ' + Math.round(gap));
+    }
+  }
+  return bad.join(', ');
+}
+
+async function readLayout() {
+  return js(`(() => {
+    const v = Alpine.$data(document.body);
+    const cards = ${PANELS};
+    const panel = id => document.querySelector('[data-panel="' + id + '"]');
+    return {
+      order: cards.map(e => e.dataset.panel),
+      hidden: [...v.layout.hidden].sort(),
+      heights: Object.fromEntries(cards.map(e => [e.dataset.panel, (e.className.match(/panel-(small|medium|large|extra-large)/) || [])[1]])),
+      wide: cards.filter(e => e.classList.contains('panel-wide')).map(e => e.dataset.panel),
+      ranges: ['usage-recent', 'usage-history'].map(id => panel(id).querySelector('[aria-label="Range"]').value),
+      taskGroup: v.taskFilter(), recentOpen: panel('tasks').querySelector('details').open, taskLimit: v.rowLimit('tasks'),
+      runningOnly: panel('processes').querySelector('input').checked,
+      showAll: panel('providers').querySelector('input').checked, onlyBookmarks: v.opt('questions', 'onlyBookmarks', false),
+      refreshConfigured: v.refreshInterval() === v.meta.refresh_seconds,
+      filtersClear: Array.from(document.querySelectorAll('.project-select')).every(e => !e.value) &&
+        !v.opt('tasks', 'onlyProvider', '') && v.opt('activities', 'model', 'all') === 'all' &&
+        ['usage-recent', 'usage-history'].every(id => v.opt(id, 'provider', 'all') === 'all'),
+    };
+  })()`);
+}
+
+async function checkLayoutReset(defaultLayout) {
+  const layout = {
+    order: (await js(`Alpine.$data(document.body).PANELS.map(p => p.id)`)).reverse(), hidden: ['models'], refresh: 0,
+    opts: {tasks: {wide: true, limit: 10, group: 'all', recentOpen: false},
+      'usage-history': {range: '7d'}, processes: {runningOnly: false}},
+  };
+  const seeded = await js(`(async () => {
+    localStorage.removeItem(Alpine.$data(document.body).storageKey());
+    localStorage.removeItem('smk-v2-theme');
+    return (await fetch('/api/v2/view-settings', {method: 'PATCH', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({theme: 'dark', layout: ${JSON.stringify(layout)}})})).ok;
+  })()`);
+  const loaded = await open(1280, 720);
+  const saved = await readLayout();
+  check('default layout: saved order, visibility and options take precedence', seeded && loaded &&
+    JSON.stringify(saved.order) === JSON.stringify(layout.order.filter(id => !layout.hidden.includes(id))) &&
+    saved.wide.includes('tasks') && saved.ranges[1] === '7d' && saved.taskGroup === 'all' &&
+    !saved.recentOpen && saved.taskLimit === 10 && !saved.runningOnly && !saved.refreshConfigured, JSON.stringify(saved));
+  await js(`(() => {
+    window.layoutBeforeReset = true;
+    document.getElementById('dlg').addEventListener('shown.bs.modal', () => { window.resetReady = true; }, {once: true});
+    Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === 'Panels').click();
+    Array.from(document.querySelectorAll('button')).find(b => b.getAttribute('@click') === 'resetLayout()').click();
+  })()`);
+  const modal = await waitFor(`window.resetReady === true`, 3000);
+  if (modal) await js(`document.querySelector('#dlg button[x-text="modal.okLabel"]').click()`);
+  const reset = modal && await waitFor(`!window.layoutBeforeReset && !!window.Alpine &&
+    Array.from(document.querySelectorAll('#grid > [data-panel]'))[0]?.dataset.panel === 'questions' &&
+    !!document.querySelector('[data-panel="tasks"] .list-group-item')`, 15000);
+  const restored = reset && await readLayout();
+  check('default layout: Reset layout restores the fresh panel order, widths and options',
+    JSON.stringify(restored) === JSON.stringify(defaultLayout), reset ? JSON.stringify(restored) :
+      `confirmation shown: ${modal}; console: ${errors.slice(0, 3).join(', ')}`);
+  check('default layout: reset clears saved overrides and keeps the theme', reset && await js(`(async () => {
+    const {data} = await (await fetch('/api/v2/view-settings')).json();
+    return Object.keys(data.layout).length === 0 && data.theme === 'dark' &&
+      document.documentElement.dataset.bsTheme === 'dark';
+  })()`));
+  await checkHiddenDefaults(defaultLayout);
+}
+
+// Panels that start hidden: show one, a saved empty hidden list, 1280 and 390 px, both colour modes.
+async function checkHiddenDefaults(defaultLayout) {
+  const shownIds = () => js(`JSON.stringify(${PANELS}.map(e => e.dataset.panel).sort())`).then(JSON.parse);
+  const savedHidden = () => js(`(async () => (await (await fetch('/api/v2/view-settings')).json()).data.layout?.hidden ?? null)()`);
+  const start = [...defaultLayout.hidden];
+  const visible = [...defaultLayout.order].sort();
+  const gaps = async (w, label) => {
+    for (const theme of ['light', 'dark']) {
+      await js(`document.documentElement.dataset.bsTheme = '${theme}'`);
+      const tiles = await js(`(${panelLayout})(${w === 390 ? 1 : 2})`);
+      const overflow = await js(`document.documentElement.scrollWidth <= window.innerWidth`);
+      check(`default layout ${label} ${w} px ${theme}: panels stack without gaps or overflow`, tiles === '' && overflow === true, tiles);
+      if (screenshots) {	// the whole page, to look at gaps by eye
+        await js(`Alpine.$data(document.body).toasts = []`);
+        const shot = await send('Page.captureScreenshot', {format: 'png', captureBeyondViewport: true});
+        writeFileSync(join(screenshots, `t551-${label.replace(/ /g, '-')}-${w}-${theme}.png`), Buffer.from(shot.result.data, 'base64'));
+      }
+    }
+  };
+  // Fresh: the Panels menu lists the hidden panels unchecked; showing one leaves the other five hidden.
+  check('default layout: Panels menu lists every panel, the six hidden ones unchecked', await js(`(() => {
+    const boxes = Array.from(document.querySelectorAll('.dropdown-menu label.dropdown-item'));
+    const off = boxes.filter(l => !l.querySelector('input').checked).map(l => l.textContent.trim()).sort();
+    return boxes.length === Alpine.$data(document.body).PANELS.length &&
+      JSON.stringify(off) === JSON.stringify(Alpine.$data(document.body).PANELS.filter(p => p.hidden).map(p => p.title).sort());
+  })()`));
+  await js(`(() => { const l = Array.from(document.querySelectorAll('.dropdown-menu label.dropdown-item')).find(l => l.textContent.trim() === 'Processes'); l.querySelector('input').click(); })()`);
+  const one = await waitFor(`!!document.querySelector('[data-panel="processes"]')?.offsetParent && !document.querySelector('[data-panel="processes"]').classList.contains('panel-waiting')`, 8000);
+  const afterOne = await shownIds();
+  const expectOne = [...visible, 'processes'].sort();
+  await waitFor(`fetch('/api/v2/view-settings').then(r => r.json()).then(r => Array.isArray(r.data.layout?.hidden))`, 5000);
+  const hiddenOne = await savedHidden();
+  check('default layout: showing one hidden panel shows only that panel and saves the other five',
+    one && JSON.stringify(afterOne) === JSON.stringify(expectOne) &&
+    JSON.stringify([...(hiddenOne || [])].sort()) === JSON.stringify(start.filter(id => id !== 'processes').sort()),
+    JSON.stringify([afterOne, hiddenOne]));
+  await gaps(1280, 'one shown');
+  await js(`document.documentElement.dataset.bsTheme = 'dark'`);
+  const reloaded = await open(1280, 720);
+  const afterReload = await shownIds();
+  check('default layout: the shown panel stays shown after a reload', reloaded && JSON.stringify(afterReload) === JSON.stringify(expectOne), JSON.stringify(afterReload));
+  // Saved empty hidden list: everything visible, even the panels that start hidden.
+  const seeded = await js(`(async () => {
+    localStorage.removeItem(Alpine.$data(document.body).storageKey());
+    return (await fetch('/api/v2/view-settings', {method: 'PATCH', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({layout: {hidden: []}})})).ok;
+  })()`);
+  await open(1280, 720);
+  const everything = await js(`Alpine.$data(document.body).PANELS.map(p => p.id).sort()`);
+  const all = await shownIds();
+  const stored = await savedHidden();
+  check('default layout: a saved empty hidden list shows every panel', seeded && JSON.stringify(all) === JSON.stringify(everything) && Array.isArray(stored) && stored.length === 0, JSON.stringify(all));
+  await gaps(1280, 'empty hidden list');
+  await open(390, 844);
+  await gaps(390, 'empty hidden list');
+  // Back to the default: reset again, then the fresh default shows at 390 px.
+  await js(`(async () => { localStorage.removeItem(Alpine.$data(document.body).storageKey());
+    await fetch('/api/v2/view-settings', {method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({layout: {}})}); })()`);
+  await open(390, 844);
+  const narrow = await shownIds();
+  check('default layout 390 px: only the default panels are shown', JSON.stringify(narrow) === JSON.stringify(visible), JSON.stringify(narrow));
+  await gaps(390, 'fresh');
+}
+
+async function checkDecisionExport(size, theme) {
+  const name = `${size} ${theme}: decision export`;
+  const group = `[...document.querySelectorAll('[data-panel="questions"] label')].find(e => e.innerText.trim() === 'Export decisions' && e.title.includes('decisions-Q1.md'))`;
+  const dialog = `document.querySelector('.modal.show #conversation-topic')?.form.querySelector('input[type="checkbox"]')`;
+  const checked = (label, value) => `(${label})?.querySelector('input')?.checked === ${value}`;
+  const fits = `e => { const r = e?.getBoundingClientRect(); return !!r && r.width > 0 && r.left >= 0 && r.right <= innerWidth; }`;
+  const initial = await js(`(${checked(group, false)}) && (${group}).title.includes('decisions-Q1.md') && (${fits})(${group})`);
+  check(name + ' group defaults off and fits', initial === true, JSON.stringify(initial));
+  await js(`(${group})?.querySelector('input').click()`);
+  const link = `[...document.querySelectorAll('[data-panel="questions"] a')].find(e => e.textContent.includes('Ship it'))`;
+  await waitFor(`(${checked(group, true)}) && !(${group})?.querySelector('input').disabled`, 5000);
+  if (size.startsWith('1280') && theme === 'light') {
+    await open(1280, 720);
+    const restored = await waitFor(checked(group, true), 5000);
+    check(name + ' persists after reload', restored);
+    await js(`document.documentElement.dataset.bsTheme = 'light'`);
+  }
+  await js(`(${link})?.click()`);
+  const together = await waitFor(`(${dialog})?.checked === true && ${checked(group, true)}`, 5000);
+  const titleAndFit = await js(`(${dialog})?.closest('label').title === (${group})?.title && (${fits})((${dialog})?.closest('label'))`);
+  check(name + ' dialog shares the filename and checked state', together && titleAndFit === true);
+  await js(`(${dialog})?.click()`);
+  const off = await waitFor(`(${dialog})?.checked === false && ${checked(group, false)} && !(${dialog})?.disabled`, 5000);
+  check(name + ' turning off in dialog updates the group', off);
+  for (let i = 0; i < 4 && (await js(`!!document.querySelector('.modal.show, .modal-backdrop')`)); i++) {
+    await js(`document.querySelector('.modal.show .btn-close')?.click()`);
+    await waitFor(`!document.querySelector('.modal.show, .modal-backdrop')`, 1500);
+  }
 }
 
 async function checkMasterModelWarning(size, theme) {
@@ -296,6 +517,486 @@ async function checkMasterModelWarning(size, theme) {
     const shot = await send('Page.captureScreenshot', {format: 'png', captureBeyondViewport: false});
     writeFileSync(join(screenshots, `t499-providers-${size}-${theme}.png`), Buffer.from(shot.result.data, 'base64'));
   }
+}
+
+async function shoot(name) {
+  if (!screenshots) return;
+  await js(`Alpine.$data(document.body).toasts = []`);
+  await sleep(200);
+  const shot = await send('Page.captureScreenshot', {format: 'png', captureBeyondViewport: false});
+  writeFileSync(join(screenshots, name + '.png'), Buffer.from(shot.result.data, 'base64'));
+}
+
+// "Viewing B · Saving to A" beside Add task / Ask master: only when the project filter and the target differ.
+async function checkSaveNote(size, theme) {
+  const D = `Alpine.$data(document.body)`;
+  const note = `(document.querySelector('.modal.show .modal-footer .me-auto') || {}).offsetParent ? document.querySelector('.modal.show .modal-footer .me-auto').textContent.trim() : ''`;
+  async function modal(open) {
+    await js(`${D}.${open}`);
+    await waitFor(`!!document.querySelector('.modal.show .modal-footer')`, 4000);
+    await sleep(400);
+  }
+  async function pick(panel, filter, target, field) {
+    await js(`${D}.setOpt('${panel}', 'project', '${filter}')`);
+    await js(`${D}.${field} = '${target}'`);
+    await sleep(150);
+    return js(note);
+  }
+  await js(`${D}.setOpt('tasks', 'project', ''); ${D}.setOpt('questions', 'project', '')`);
+  await modal(`openTaskForm()`);
+  check(`${size} ${theme}: save note task form shows nothing without a filter`, await js(note) === '');
+  check(`${size} ${theme}: save note task form shows nothing for the same project`, await pick('tasks', 'other', 'other', 'modal.form.project') === '');
+  check(`${size} ${theme}: save note task form shows nothing for an unassigned target`, await pick('tasks', 'other', '(master decides)', 'modal.form.project') === '');
+  const text = await pick('tasks', 'other', 'home', 'modal.form.project');
+  check(`${size} ${theme}: save note task form names both projects`, /^Viewing other · Saving to .+/.test(text) && !/Saving to other/.test(text), text);
+  const fits = await js(`(() => {
+    const e = document.querySelector('.modal.show .modal-footer .me-auto'), m = document.querySelector('.modal.show .modal-content').getBoundingClientRect(), r = e.getBoundingClientRect();
+    const b = Array.from(document.querySelectorAll('.modal.show .modal-footer button')).map(x => x.getBoundingClientRect());
+    return r.left >= m.left && r.right <= m.right && innerWidth >= document.documentElement.scrollWidth && b.every(x => x.right <= m.right + 1 && x.left >= m.left - 1)
+      && b.every(x => x.bottom <= innerHeight) && e.scrollWidth <= e.clientWidth + 1;
+  })()`);
+  check(`${size} ${theme}: save note task form fits beside the buttons`, fits === true, String(fits));
+  await shoot(`t544-save-note-task-${size}-${theme}`);
+  const typed = await js(`${D}.modal.form.title = 'Typed draft'; ${D}.setOpt('tasks', 'project', 'home'); ${D}.modal.form.title`);
+  check(`${size} ${theme}: save note keeps the typed draft and target`, typed === 'Typed draft' && await js(`${D}.modal.form.project`) === 'home');
+  await js(`${D}.closeModal()`);
+  await sleep(500);
+  await modal(`openModal('addQuestion', { answer: '', project: 'home', topic: '' })`);
+  await js(`${D}.setOpt('questions', 'project', 'other')`);
+  await sleep(150);
+  const q = await js(note);
+  check(`${size} ${theme}: save note question form names both projects`, /^Viewing other · Saving to .+/.test(q), q);
+  await shoot(`t544-save-note-question-${size}-${theme}`);
+  check(`${size} ${theme}: save note question form shows nothing for the same project`, await pick('questions', 'home', 'home', 'modal.project') === '');
+  await js(`${D}.closeModal()`);
+  await sleep(500);
+  await js(`${D}.setOpt('tasks', 'project', ''); ${D}.setOpt('questions', 'project', '')`);
+}
+
+// Provider "Limits" dialog: low-reserve fields below Instructions, saved values, plain text, low mark, fit.
+function limitsConst() {
+  const d = `Alpine.$data(document.body)`;
+  return { text: 'only: art <b>bold</b> "quoted" & \'single\'', d, provider: `(${d}.providerRows().find(p => p.id === 'claude') || ${d}.providerRows()[0])` };
+}
+async function limitsApi(method, path, body) {
+  return js(`fetch('/api/v2${path}', {method: '${method}', headers: {'Content-Type': 'application/json'}, body: ${JSON.stringify(JSON.stringify(body || {}))}}).then(r => r.ok)`);
+}
+async function limitsPrepare(quota) {
+  const id = await js(`${limitsConst().provider}.id`);
+  await limitsApi('PATCH', '/settings', { provider_rules: { [id]: { low_below_pct: null, low_instructions: '' } } });
+  if (quota === null) await limitsApi('DELETE', `/providers/${id}/quota`);
+  else await limitsApi('PUT', `/providers/${id}/quota`, { remaining_pct: quota, window: await js(`${limitsConst().d}.meta.quota_windows[0]`) });
+  await js(`${limitsConst().d}.refresh()`);
+  await sleep(600);
+  return id;
+}
+async function limitsOpen() {
+  await js(`${limitsConst().d}.openRules(${limitsConst().provider})`);
+  await waitFor(`!!document.querySelector('.modal.show textarea')`, 4000);
+  await sleep(500);
+}
+async function limitsClose() {
+  await js(`${limitsConst().d}.closeModal()`);
+  await sleep(500);
+}
+async function limitsType(label, value) {
+  return js(`(() => {
+    const group = Array.from(document.querySelectorAll('.modal.show label.form-label')).find(l => l.textContent.trim() === ${JSON.stringify(label)}).parentElement;
+    const el = group.querySelector('input, textarea');
+    el.value = ${JSON.stringify(value)};
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    return el.value;
+  })()`);
+}
+async function checkLimitsDialog(size, theme) {
+  const id = await limitsPrepare(8);
+  await limitsOpen();
+  const m = `document.querySelector('.modal.show')`;
+  check(`${size} ${theme}: limits dialog opens from the Limits button`, await js(`!!Array.from(document.querySelectorAll('[data-panel="providers"] button')).find(b => b.textContent.trim() === 'Limits') && ${m}.querySelector('.modal-title').textContent.startsWith('Provider limits')`));
+  const order = await js(`(() => {
+    const top = t => { const l = Array.from(${m}.querySelectorAll('label.form-label')).find(x => x.textContent.trim() === t); return l ? l.getBoundingClientRect().top + ${m}.querySelector('.modal-body').scrollTop : null; };
+    const instr = top('Instructions'), low = top('Low below (%)'), text = top('Low-reserve instructions');
+    return {instr, low, text, ok: instr !== null && low !== null && text !== null && low > instr && text > instr};
+  })()`);
+  check(`${size} ${theme}: limits dialog shows both low-reserve fields below Instructions`, order.ok === true, JSON.stringify(order));
+  await limitsType('Low below (%)', '10');
+  const typed = await limitsType('Low-reserve instructions', limitsConst().text);
+  check(`${size} ${theme}: limits dialog keeps typed special characters as text`, typed === limitsConst().text, typed);
+  await js(`${m}.querySelector('.modal-footer .btn-primary').click()`);
+  await waitFor(`!document.querySelector('.modal.show')`, 5000);
+  const saved = await waitFor(`${limitsConst().provider}.low_below_pct === 10 && /low now/.test(${limitsConst().provider}.low_now || '')`, 6000);
+  check(`${size} ${theme}: limits saved values reach the provider row data`, saved && await js(`${limitsConst().provider}.low_instructions`) === limitsConst().text, saved ? '' : JSON.stringify(await js(`(({low_below_pct, low_now, low_instructions}) => ({low_below_pct, low_now, low_instructions}))(${limitsConst().provider})`)));
+  await limitsOpen();
+  const again = await js(`(() => {
+    const field = t => Array.from(${m}.querySelectorAll('label.form-label')).find(x => x.textContent.trim() === t).parentElement.querySelector('input, textarea');
+    return { pct: field('Low below (%)').value, text: field('Low-reserve instructions').value, bold: ${m}.querySelectorAll('b').length };
+  })()`);
+  check(`${size} ${theme}: limits dialog shows the saved values again`, again.pct === '10' && again.text === limitsConst().text && again.bold === 0, JSON.stringify(again));
+  check(`${size} ${theme}: limits text with markup is plain text on the provider row`, await js(`!document.querySelector('[data-panel="providers"] b')`));
+  const mark = await js(`(() => {
+    const e = Array.from(${m}.querySelectorAll('.text-danger')).find(x => /low now/.test(x.textContent));
+    if (!e) return null;
+    const r = e.getBoundingClientRect(), c = ${m}.querySelector('.modal-content').getBoundingClientRect(), field = e.parentElement.getBoundingClientRect();
+    return { text: e.textContent.trim(), visible: e.checkVisibility(), inside: r.left >= c.left && r.right <= c.right && r.right <= field.right + 1 };
+  })()`);
+  check(`${size} ${theme}: limits low mark shows for a provider below its value`, !!mark && mark.visible && mark.inside && /^low now: 8 % left$/.test(mark.text), JSON.stringify(mark));
+  const fit = await js(`(() => {
+    const c = ${m}.querySelector('.modal-content').getBoundingClientRect(), bad = [];
+    Array.from(${m}.querySelectorAll('.modal-body *')).forEach(e => {
+      if (!e.checkVisibility()) return;
+      const r = e.getBoundingClientRect();
+      if (r.width && (r.left < c.left - 1 || r.right > c.right + 1)) bad.push('outside ' + e.tagName + ' ' + e.textContent.trim().slice(0, 30));
+      if (/^(LABEL|BUTTON|H6|SPAN)$/.test(e.tagName) && e.scrollWidth > e.clientWidth + 1 && getComputedStyle(e).display !== 'inline') bad.push('cut ' + e.tagName + ' ' + e.textContent.trim().slice(0, 30));
+    });
+    ['Low below (%)', 'Low-reserve instructions'].forEach(t => { const l = Array.from(${m}.querySelectorAll('label.form-label')).find(x => x.textContent.trim() === t); const f = l.parentElement.querySelector('input, textarea'); if (f.scrollWidth > f.clientWidth + 1 && f.tagName === 'INPUT') bad.push('field ' + t); });
+    const foot = Array.from(${m}.querySelectorAll('.modal-footer button')).map(b => b.getBoundingClientRect());
+    foot.forEach(b => { if (b.right > c.right + 1 || b.left < c.left - 1) bad.push('footer button outside'); });
+    if (document.documentElement.scrollWidth > innerWidth) bad.push('page overflow');
+    return bad.join('; ');
+  })()`);
+  check(`${size} ${theme}: limits dialog has no overflow or cut labels`, fit === '', fit);
+  // the low fields and their help line in view for the screenshot
+  await js(`(async () => { const m = ${m}; const t = Array.from(m.querySelectorAll('label.form-label')).find(x => x.textContent.trim() === 'Low-reserve instructions'); t.scrollIntoView({block: 'center', behavior: 'instant'}); m.querySelector('.modal-body').scrollTop = m.querySelector('.modal-body').scrollHeight; await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); })()`);
+  await shoot(`t548-limits-${size}-${theme}`);
+  await js(`${m}.scrollTo && ${m}.scrollTo(0, 0); ${m}.querySelector('.modal-body').scrollTop = 0`);
+  await sleep(200);
+  await shoot(`t548-limits-top-${size}-${theme}`);
+  await limitsClose();
+  await limitsPrepare(null);
+  await js(`${limitsConst().d}.refresh()`);
+  await sleep(400);
+  check(`${size} ${theme}: limits dialog is clean again without values`, await js(`${limitsConst().provider}.low_below_pct == null && !${limitsConst().provider}.low_now && !!${limitsConst().d}.providerRows().length`), id);
+}
+
+// Recurring tasks row of the tasks panel (T549): shown when configured, inside the panel, nothing cut, readable in both themes.
+async function checkRecurringRow(size, theme) {
+  const row = await js(`(() => {
+    const panel = document.querySelector('[data-panel="tasks"]');
+    const el = panel && Array.from(panel.querySelectorAll('div')).find(e => e.children.length === 0 && /^Recurring kit-enhancements: /.test(e.textContent));
+    if (!el) return null;
+    const r = el.getBoundingClientRect(), c = panel.getBoundingClientRect();
+    return {text: el.textContent, visible: el.offsetParent !== null && r.width > 0, inside: r.left >= c.left - 1 && r.right <= c.right + 1, cut: el.scrollWidth > el.clientWidth + 1,
+      wrapped: r.height > 40, color: getComputedStyle(el).color, bg: getComputedStyle(panel).backgroundColor};
+  })()`);
+  check(`${size} ${theme}: recurring row shows on/off and the next run`, !!row && row.visible && /: on( · T\d+ open)?( · next [\d-]+ [\d:]+| · next now)?$/.test(row.text), JSON.stringify(row));
+  check(`${size} ${theme}: recurring row fits the panel (no overflow, no cut text)`, !!row && row.inside && !row.cut, JSON.stringify(row));
+  await js(`document.querySelector('[data-panel="tasks"]').scrollIntoView({block: 'start', behavior: 'instant'})`);
+  await sleep(300);
+  await shoot(`t549-recurring-${size}-${theme}`);
+}
+
+// The saved low-reserve values survive a real page reload.
+async function checkLimitsReload() {
+  await limitsPrepare(8);
+  await limitsOpen();
+  await limitsType('Low below (%)', '12');
+  await limitsType('Low-reserve instructions', limitsConst().text);
+  await js(`document.querySelector('.modal.show .modal-footer .btn-primary').click()`);
+  await waitFor(`!document.querySelector('.modal.show')`, 5000);
+  await sleep(500);
+  const ready = await open(1280, 720);
+  await waitFor(`${limitsConst().d}.providerRows().length > 0`, 8000);
+  await limitsOpen();
+  const v = await js(`(() => {
+    const field = t => Array.from(document.querySelectorAll('.modal.show label.form-label')).find(x => x.textContent.trim() === t).parentElement.querySelector('input, textarea');
+    return [field('Low below (%)').value, field('Low-reserve instructions').value];
+  })()`);
+  check('limits values are still shown after a page reload', ready && v[0] === '12' && v[1] === limitsConst().text, JSON.stringify(v));
+  await limitsClose();
+  await limitsPrepare(null);
+}
+
+// Token totals line under the task-group table: measured, estimated, unassigned, duplicates dropped.
+async function checkTokenTotals(size, theme) {
+  const sel = `document.querySelector('[data-panel="task-groups"]')`;
+  const found = await waitFor(`!!${sel} && /measured/.test(${sel}.innerText)`, 8000);
+  check(`${size} ${theme}: token totals line shows measured and estimated`, found && await js(`/measured .+ estimated .+ unassigned/.test(${sel}.innerText)`), found ? '' : 'no totals line');
+  if (!found) return;
+  const fit = await js(`(() => {
+    const body = ${sel}.querySelector('.panel-body'), card = ${sel}.getBoundingClientRect();
+    const lines = Array.from(body.querySelectorAll('div[title]')).filter(e => /measured/.test(e.textContent));
+    return lines.length > 0 && lines.every(e => { const r = e.getBoundingClientRect(); return r.right <= card.right + 1 && e.scrollWidth <= e.clientWidth + 1; });
+  })()`);
+  check(`${size} ${theme}: token totals line has no overflow`, fit === true, String(fit));
+  const edge = await js(`(() => {
+    const first = ${sel}.querySelector('tbody td'), line = Array.from(${sel}.querySelectorAll('div[title]')).find(e => /measured/.test(e.textContent)).parentElement;
+    const cell = first.getBoundingClientRect().left + parseFloat(getComputedStyle(first).paddingLeft);
+    const text = line.getBoundingClientRect().left + parseFloat(getComputedStyle(line).paddingLeft);
+    return {cell, text, below: parseFloat(getComputedStyle(line).paddingBottom)};
+  })()`);
+  check(`${size} ${theme}: token totals line starts at the table text edge`, Math.abs(edge.cell - edge.text) <= 1, JSON.stringify(edge));
+  check(`${size} ${theme}: token totals line keeps room below`, edge.below >= 8, JSON.stringify(edge));
+  await js(`(async () => { const b = ${sel}.querySelector('.panel-body'); b.scrollTop = b.scrollHeight; const line = Array.from(b.querySelectorAll('div[title]')).find(e => /measured/.test(e.textContent)); line.scrollIntoView({block: 'center', behavior: 'instant'}); await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); })()`);
+  await shoot(`t544-token-totals-${size}-${theme}`);
+}
+
+// Progress bars of the task rows: every started task (also without an estimate) shows its bar, a task not started shows none.
+async function checkTaskBars(size, theme) {
+  const name = `${size} ${theme}: task progress bar`;
+  await js(`(() => { const a = Alpine.$data(document.body); a.setOpt?.('tasks', 'limit', 100); a.setOpt?.('tasks', 'hidePaused', false); })()`);
+  const rowOf = (title) => `[...document.querySelectorAll('[data-panel="tasks"] .list-group-item')].find(e => e.querySelector('a.fw-bold')?.textContent.endsWith(${JSON.stringify(title)}))`;
+  const probe = async (title) => js(`(() => {
+    const row = ${rowOf(title)}; if (!row) return null;
+    const bar = row.querySelector('.task-progress'), fill = row.querySelector('.progress-bar');
+    const box = bar && bar.getBoundingClientRect(), card = row.getBoundingClientRect();
+    return {shown: !!bar && bar.offsetWidth > 0 && bar.offsetHeight > 0, text: bar ? bar.innerText.trim() : '', cls: fill ? fill.className : '',
+      width: fill ? fill.style.width : '', title: bar ? bar.title : '', fits: !box || box.width === 0 || (box.right <= card.right + 1 && box.left >= card.left - 1)};
+  })()`);
+  await waitFor(`!!(${rowOf('Bar started')})`, 8000);
+  const want = {
+    'Bar started': (r) => r.shown && /^0%|^[0-9]+%/.test(r.text) && /est\. from similar tasks/.test(r.text) && /blue/.test(r.cls),
+    'Bar review': (r) => r.shown && /purple/.test(r.cls) && /similar/.test(r.text),
+    'Bar paused': (r) => r.shown && /similar/.test(r.text),
+    'Bar blocked': (r) => r.shown && /similar/.test(r.text),
+    'Bar typed': (r) => r.shown && /from the time estimate/.test(r.text) && !/similar/.test(r.text),
+    'Bar over': (r) => r.shown && /over the estimate/.test(r.text) && parseInt(r.width) <= 99,
+    'Bar idle': (r) => !r.shown,
+  };
+  for (const [title, test] of Object.entries(want)) {
+    const r = await probe(title);
+    check(`${name}: ${title}`, r !== null && test(r) && r.fits, JSON.stringify(r));
+  }
+  await js(`${rowOf('Bar started')}?.scrollIntoView({block: 'center', behavior: 'instant'})`);
+  await shoot(`t555-task-bars-${size}-${theme}`);
+}
+
+async function keyPress(k) {
+  for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key: k, code: k, windowsVirtualKeyCode: k === 'Enter' ? 13 : 27, text: k === 'Enter' ? '\r' : undefined });
+}
+
+async function checkCompactions(size, theme) {
+  const name = `${size} ${theme}: compaction history`;
+  const button = `document.querySelector('[data-panel="context"] button[aria-label$="show history"]:not([aria-label*=" of "])')`;
+  const found = await waitFor(`!!${button} && ${button}.offsetWidth > 0`, 8000);
+  check(name + ' button replaces the count where a history exists', found && await js(`${button}.getAttribute('aria-label') === '61 compactions, show history'`));
+  if (!found) return;
+  await js(`${button}.focus()`);
+  await keyPress('Enter');
+  const shown = await waitFor(`!!document.querySelector('#dlg.show .modal-title')?.textContent.startsWith('Compactions') && !!document.querySelector('#dlg.show tbody tr')`, 6000);
+  await waitFor(`document.getElementById('dlg').contains(document.activeElement)`, 3000);	// the fade-in has ended
+  await sleep(400);
+  const info = shown ? await js(`(() => {
+    const dlg = document.querySelector('#dlg.show'), table = dlg.querySelector('.table-responsive'), box = dlg.querySelector('.modal-dialog').getBoundingClientRect();
+    const canvas = dlg.querySelector('#chart-compactions canvas');
+    return { rows: dlg.querySelectorAll('tbody tr').length, head: dlg.querySelector('[role=status]').textContent, first: dlg.querySelector('tbody tr').innerText,
+      scrolls: table.scrollHeight > table.clientHeight, fits: box.left >= 0 && box.right <= innerWidth + 1 && document.documentElement.scrollWidth <= innerWidth,
+      chart: !!canvas && canvas.width > 0, named: dlg.getAttribute('aria-label') };
+  })()`) : {};
+  check(name + ' opens with Enter: headline, chart, newest-first table that scrolls inside the dialog',
+    shown && info.rows === 61 && /^61 compactions · average .* → .* tokens dropped in total/.test(info.head) && info.scrolls && info.fits && info.chart && /^Compactions/.test(info.named),
+    JSON.stringify(info));
+  if (process.env.SMK_COMPACTION_SHOTS && shown) {
+    await js(`(() => { const d = document.getElementById('dlg'); d.style.transition = 'none'; d.style.opacity = '1';
+      d.querySelector('.modal-dialog').style.transition = 'none'; d.querySelector('.modal-dialog').style.transform = 'none';
+      document.querySelector('.smk-toasts').style.display = 'none'; })()`);
+    await sleep(300);
+    const shot = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    writeFileSync(join(process.env.SMK_COMPACTION_SHOTS, `t540-compactions-${size}-${theme}.png`), Buffer.from(shot.result.data, 'base64'));
+  }
+  await keyPress('Escape');
+  const closed = await waitFor(`!document.querySelector('#dlg.show')`, 3000);
+  const focused = closed && await waitFor(`document.activeElement === ${button}`, 3000);
+  check(name + ' closes with Escape and returns the focus to the button', closed && focused,
+    `closed ${closed} focus on ${closed ? await js(`document.activeElement.outerHTML.slice(0, 80)`) : ''}`);
+}
+
+async function checkReadReceipt(width, size, theme) {
+  const name = `${size} ${theme}: read receipt`;
+  const panel = 'document.querySelector(\'[data-panel="questions"]\')';
+  const title = JSON.stringify(`Reply for ${width} ${theme}`);
+  const row = `[...${panel}.querySelectorAll('.list-group-item')].find(e => e.querySelector('a.fw-bold')?.textContent.endsWith(${title}))`;
+  const action = `(${row})?.querySelector('button[aria-label^="Mark as"]')`;
+  const state = `(${row})?.querySelector('.question-state button')`;
+  const first = `(${row}) === (${row})?.parentElement.querySelector('.list-group-item:has(a.fw-bold)')`;
+  const counts = `JSON.stringify((({answers, questions, needs}) => [answers, questions, needs])(Alpine.$data(document.body).overview()))`;
+  const [answers, open, needs] = JSON.parse(await js(counts));
+  const tab = `Number(document.title.match(/^\\((\\d+)\\)/)?.[1] || 0)`;
+  const started = await js(`(() => {
+    const state = ${state};
+    if (!state?.classList.contains('btn-success') || !(${first})) return false;
+    ${panel}.scrollIntoView({block: 'start'});
+    state.scrollIntoView({block: 'nearest'});
+    state.focus();
+    return true;
+  })()`);
+  if (started) await key('Tab', 9);
+  const nameOK = started && await js(`document.activeElement === ${action} && /^Mark as Read for Q\\d+$/.test((${action}).ariaLabel)`);
+  check(name + ' row is reachable by Tab and has a question-specific name', nameOK);
+  if (!nameOK) return;
+  await key('Enter', 13);
+  const marked = await waitFor(`(${action})?.textContent === 'Mark as Unread' &&
+    (${state})?.classList.contains('btn-outline-secondary') && !(${first}) &&
+    ${counts} === '${JSON.stringify([answers - 1, open, needs - 1])}' && ${tab} === ${needs - 1}`, 6000);
+  check(name + ' Enter quiets Answered, moves it below unread and clears its counts', marked,
+    marked ? '' : await js(`JSON.stringify({text: (${action})?.textContent, first: ${first}, counts: ${counts},
+      expected: [${answers - 1}, ${open}, ${needs - 1}], tab: ${tab}, state: (${state})?.className})`));
+  if (!marked) return;
+  const rowFits = await js(`(() => {
+    const button = ${action}, bounds = (${row}).getBoundingClientRect(), r = button.getBoundingClientRect();
+    return r.left >= bounds.left && r.right <= Math.min(bounds.right, innerWidth) &&
+      r.top >= bounds.top && r.bottom <= bounds.bottom && button.scrollWidth <= button.clientWidth + 1;
+  })()`);
+  check(name + ' row action fits within the row', rowFits);
+  if (readScreenshots && width === 1280 && theme === 'light') await readScreenshot('questions-panel', action);
+
+  await js(`(() => {
+    window.readDialogShown = false;
+    document.querySelector('#dlg').addEventListener('shown.bs.modal', () => { window.readDialogShown = true; }, {once: true});
+    (${state}).click();
+  })()`);
+  const dialog = `document.querySelector('#dlg.show .modal-header')`;
+  const control = `[...(${dialog}?.querySelectorAll('button') || [])].find(b => b.innerText.startsWith('Mark as '))`;
+  const shown = await waitFor(`window.readDialogShown === true && (${dialog})?.innerText.includes('Answered') && (${control})?.innerText === 'Mark as Unread' &&
+    !!document.querySelector('#dlg.show textarea[aria-label="Message"]')?.offsetWidth`, 5000);
+  const dialogFits = shown && await js(`(() => {
+    const button = ${control}, h = (${dialog}).getBoundingClientRect(), r = button.getBoundingClientRect();
+    return r.left >= Math.max(0, h.left) && r.right <= Math.min(innerWidth, h.right) &&
+      r.top >= h.top && r.bottom <= h.bottom && button.scrollWidth <= button.clientWidth + 1;
+  })()`);
+  check(name + ' dialog opens read with a follow-up field and visible action', dialogFits);
+  if (shown) {
+    await js(`(${control}).focus()`);
+    await key(' ', 32, 'Space');
+    const undone = await waitFor(`(${control})?.innerText === 'Mark as Read' && document.activeElement === (${control}) &&
+      (${state})?.classList.contains('btn-success') && (${first}) && ${counts} === '${JSON.stringify([answers, open, needs])}'`, 6000);
+    check(name + ' Space marks unread in the dialog and restores row and counts', undone,
+      undone ? '' : await js(`JSON.stringify({text: (${control})?.innerText, focused: document.activeElement === (${control}),
+        row: (${state})?.className, first: ${first}, counts: ${counts}})`));
+    if (undone && readScreenshots && width === 1280 && theme === 'light') await readScreenshot('question-dialog', control);
+  }
+  await js(`document.querySelector('#dlg.show .btn-close')?.click()`);
+  await waitFor(`!Alpine.$data(document.body).modal.kind`, 4000);
+}
+
+async function key(value, virtual, code = value) {
+  const fields = { key: value, code, windowsVirtualKeyCode: virtual };
+  if (value === 'Tab') await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...fields });
+  else await send('Input.dispatchKeyEvent', { type: 'keyDown', text: value === 'Enter' ? '\r' : value, ...fields });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', ...fields });
+}
+
+async function readScreenshot(name, target) {
+  await js(`(() => {
+    const button = ${target}, options = {block: 'center', behavior: 'instant'};
+    button.scrollIntoView(options);
+    button.closest('[data-panel="questions"]')?.scrollIntoView(options);
+  })()`);
+  const visible = await waitFor(`(() => {
+    const button = ${target};
+    const r = button.getBoundingClientRect();
+    return r.top >= 0 && r.bottom <= innerHeight && button.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+  })()`, 3000);
+  if (!visible) throw new Error(name + ' control is outside the screenshot viewport');
+  const shot = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+  writeFileSync(join(readScreenshots, name + '.png'), Buffer.from(shot.result.data, 'base64'));
+}
+
+async function checkQuestionPictures(width, size, theme) {
+  const name = `${size} ${theme}: question pictures`;
+  const ids = JSON.parse(await js(`(async () => {
+    const {open} = await (await fetch('/api/v2/questions')).json().then(r => r.data);
+    const find = prefix => open.find(q => q.title === prefix + ' ${width} ${theme}')?.id;
+    return JSON.stringify({first: find('Pictures first'), second: find('Pictures second'), quiet: find('Pictures quiet')});
+  })()`));
+  const body = '#dlg.show .question-pictures';
+  const imgs = `[...document.querySelectorAll('#dlg.show .question-pictures img')]`;
+  const expected = {first: [2, 0], second: [1, 2], quiet: [0, 1]};
+  for (const [kind, [shown, earlierCount]] of Object.entries(expected)) {
+    await js(`Alpine.$data(document.body).openQuestion(${ids[kind]})`);
+    const opened = await waitFor(`!!document.querySelector('#dlg.show .modal-title') && Alpine.$data(document.body).modal.question?.id === ${ids[kind]}`, 4000);
+    check(name + ` ${kind} dialog opens`, opened);
+    if (!opened) continue;
+    const loaded = await waitFor(`(${imgs}).length === ${shown} && (${imgs}).every(i => i.complete && i.naturalWidth > 0)`, 5000);
+    check(name + ` ${kind} shows ${shown} new picture(s)`, loaded, JSON.stringify(await js(`(${imgs}).length`)));
+    const line = await js(`(() => {
+      const d = document.querySelector('#dlg.show details[data-test="earlier-pictures"]');
+      return d && d.offsetParent !== null ? {text: d.querySelector('summary').innerText, open: d.open, images: d.querySelectorAll('img').length} : null;
+    })()`);
+    if (earlierCount) {
+      check(name + ` ${kind} earlier line is closed and loads nothing`, !!line && line.text === `Earlier pictures (${earlierCount})` && !line.open && line.images === 0, JSON.stringify(line));
+    } else {
+      check(name + ` ${kind} has no earlier line`, line === null, JSON.stringify(line));
+    }
+    const fits = await js(`(() => {
+      const m = document.querySelector('#dlg.show .modal-dialog').getBoundingClientRect();
+      return m.left >= 0 && m.right <= innerWidth + 1 && document.documentElement.scrollWidth <= innerWidth + 1;
+    })()`);
+    check(name + ` ${kind} fits the viewport`, fits === true);
+    if (pictureScreenshots) await pictureShot(`${kind}-${size}-${theme}-closed`);
+    if (earlierCount) {
+      await js(`document.querySelector('#dlg.show details[data-test="earlier-pictures"] summary').click()`);
+      const all = await waitFor(`(${imgs}).length === ${shown + earlierCount} && (${imgs}).every(i => i.complete && i.naturalWidth > 0)`, 5000);
+      check(name + ` ${kind} opening the line loads the earlier pictures`, all, JSON.stringify(await js(`(${imgs}).length`)));
+      if (pictureScreenshots) await pictureShot(`${kind}-${size}-${theme}-open`);
+    }
+    await sleep(700);	// a dialog still fading in ignores hide()
+    await js(`Alpine.$data(document.body).closeModal()`);
+    const closed = await waitFor(`!document.querySelector('.modal.show, .modal-backdrop') && Alpine.$data(document.body).modal.kind === null`, 4000);
+    check(name + ` ${kind} dialog closes`, closed, closed ? '' : await js(`JSON.stringify({kind: Alpine.$data(document.body).modal.kind, cls: document.getElementById('dlg').className, hiding: Alpine.$data(document.body).hiding, bd: document.querySelectorAll('.modal-backdrop').length})`));
+  }
+  await js(`document.activeElement?.blur()`);
+}
+
+async function pictureShot(label) {
+  await sleep(300);
+  const shot = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+  writeFileSync(join(pictureScreenshots, label + '.png'), Buffer.from(shot.result.data, 'base64'));
+}
+
+async function checkReplyAsks(width, size, theme) {
+  const name = `${size} ${theme}: reply asks`;
+  const title = JSON.stringify(`Decision for ${width} ${theme}`);
+  const row = `[...document.querySelectorAll('[data-panel="questions"] .list-group-item')].find(e => e.querySelector('a.fw-bold')?.textContent.endsWith(${title}))`;
+  const counter = `document.querySelector('[title="Questions that wait for your answer"]')`;
+  const openCount = await js(`parseInt(${counter}.innerText, 10)`);
+  const tabCount = `Number(document.title.match(/^\\((\\d+)\\)/)?.[1] || 0)`;
+  const tabBefore = await js(tabCount);
+  const ready = await js(`(() => {
+    const row = ${row};
+    const answer = [...(row?.querySelectorAll('button') || [])].find(b => b.textContent === 'Answer' && b.offsetWidth);
+    if (!answer || !row.innerText.includes('Which format? (a) Brief (b) Detailed')) return false;
+    window.replyDialogShown = false;
+    document.querySelector('#dlg').addEventListener('shown.bs.modal', () => { window.replyDialogShown = true; }, {once: true});
+    answer.click();
+    return true;
+  })()`);
+  check(name + ' shows the active prompt and answer control', ready && openCount > 2 && tabBefore >= openCount, String(openCount));
+  if (!ready) return;
+  const dialog = '#dlg.show';
+  const shown = await waitFor(`window.replyDialogShown === true &&
+    !!document.querySelector('${dialog} .modal-title')?.textContent.endsWith(${title}) &&
+    !!document.querySelector('${dialog} [role="log"]')?.innerText.includes('Which format?')`, 4000);
+  const fits = shown && await js(`(() => {
+    const modal = document.querySelector('${dialog} .modal-dialog');
+    const bounds = modal.getBoundingClientRect();
+    const buttons = [...modal.querySelectorAll('button')].map(b => b.innerText);
+    return bounds.left >= 0 && bounds.right <= innerWidth + 1 &&
+      buttons.includes('Accept default (OK)') && buttons.includes('(b) Detailed');
+  })()`);
+  check(name + ' opens the transcript, options and default within the viewport', fits,
+    fits ? '' : await js(`JSON.stringify({shown: window.replyDialogShown, text: document.querySelector('#dlg.show')?.innerText.slice(0, 200),
+      error: Alpine.$data(document.body).modal.error})`));
+  if (!fits) {
+    await js(`document.querySelector('#dlg.show .btn-close')?.click()`);
+    return;
+  }
+  const readButton = `[...document.querySelectorAll('${dialog} .modal-header button')].find(b => b.innerText.startsWith('Mark as '))`;
+  const unreadOpen = await js(`Alpine.$data(document.body).overview().unreadQuestions`);
+  await js(`(${readButton})?.click()`);
+  const quiet = await waitFor(`(${readButton})?.innerText === 'Mark as Unread' &&
+    !!(${row})?.querySelector('button.btn-outline-secondary') && parseInt(${counter}.innerText, 10) === ${openCount} &&
+    ${tabCount} === ${tabBefore - 1} && Alpine.$data(document.body).overview().unreadQuestions === ${unreadOpen - 1}`, 6000);
+  check(name + ' read receipt quiets the author turn and preserves the open count', quiet);
+  await js(`(${readButton})?.click()`);
+  await waitFor(`(${readButton})?.innerText === 'Mark as Read' && ${tabCount} === ${tabBefore}`, 6000);
+  await js(`[...document.querySelectorAll('${dialog} button')].find(b => b.innerText === 'Accept default (OK)').click()`);
+  await js(`[...document.querySelectorAll('${dialog} button')].find(b => b.innerText === 'Submit answer').click()`);
+  const cleared = await waitFor(`parseInt(${counter}.innerText, 10) === ${openCount - 1} &&
+    ${tabCount} === ${tabBefore - 1} &&
+    !!(${row})?.innerText.includes('Waiting for master') && !Alpine.$data(document.body).modal.kind`, 6000);
+  check(name + ' clears the open and tab counters after submitting the answer', cleared,
+    cleared ? '' : await js(`JSON.stringify({counter: ${counter}.innerText, tab: document.title,
+      row: (${row})?.innerText, dialog: Alpine.$data(document.body).modal.kind, error: Alpine.$data(document.body).modal.error})`));
 }
 
 function selectorLayout() {
@@ -354,10 +1055,14 @@ async function checkProjects() {
   }`);
   const probe = expr => js(`(p => ${expr})(projectProbe)`);
   const wait = expr => waitFor(`(p => ${expr})(projectProbe)`, 3500);
+  // Six panels start hidden: show them all (in memory) for the selector checks.
+  await js(`(async () => { const v = Alpine.$data(document.body); v.layout.hidden = []; await v.refresh(); })()`);
+  await wait(`p.ids.every(id => !p.panel(id).classList.contains('panel-waiting') && p.panel(id).offsetParent !== null)`);
   const actual = await probe(`[...document.querySelectorAll('[data-panel] .project-select')].filter(e => e.offsetWidth).map(e => e.closest('[data-panel]').dataset.panel).sort()`);
   check('project selectors cover all 15 panels', JSON.stringify(actual) === JSON.stringify([...ids].sort()), (actual || []).join(', '));
   const initial = await probe(`Object.fromEntries(p.ids.map(id => [id, p.text(id)]))`);
-  const chartRanges = { 'usage-recent': '24h', 'usage-history': '7d' };
+  const chartRanges = await probe(`Object.fromEntries(['usage-recent', 'usage-history'].map(id =>
+    [id, p.panel(id).querySelector('[aria-label="Range"]').value]))`);
   const scopedCharts = {};
   for (const project of ['', 'home', 'other']) {
     scopedCharts[project] = await js(`(async () => Object.fromEntries(await Promise.all(
@@ -405,6 +1110,7 @@ async function checkProjects() {
     const ok = await wait(`p.top.value === '${project}' && ${expression}.length === 0`);
     check('project selectors global ' + (project || 'All'), ok, (await probe(expression)).join(', '));
   }
+  await js(`(() => { const v = Alpine.$data(document.body); v.layout.hidden = v.PANELS.filter(p => p.hidden).map(p => p.id); v.saveLayout(); })()`);
 }
 
 async function checkHomeName() {
@@ -422,7 +1128,7 @@ async function checkHomeName() {
     const selected = await waitFor(`[...document.querySelectorAll('.modal.show select')].some(e => e.selectedOptions[0]?.textContent === 'Fixture Home')`, 2500);
     check('home name defaults in ' + button + ' dialog', selected);
     await js(`document.querySelector('.modal.show .btn-close').click()`);
-    await waitFor(`!document.querySelector('.modal.show')`, 2500);
+    await waitFor(`!document.querySelector('.modal.show, .modal-backdrop')`, 4000);
   }
   const labels = await js(`(async () => {
     const task = await api('POST', '/tasks', {title: 'Default dashboard task'});
@@ -436,6 +1142,56 @@ async function checkHomeName() {
 """
 
 
+def _png(path, color, size=(160, 100)):
+	"""Write a small solid-colour PNG (stdlib only)."""
+	import struct
+	import zlib
+	raw = b"".join(b"\0" + bytes(color) * size[0] for _ in range(size[1]))
+	def chunk(kind, data):
+		"""Return one PNG chunk: length, type, data and CRC."""
+		return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff)
+	with open(path, "wb") as out:
+		out.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size[0], size[1], 8, 2, 0, 0, 0))
+		          + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+	return path
+
+
+def _picture_questions(f, width, theme):
+	"""Three questions for the picture rounds: first round, second round with new and old pictures, second round without new ones."""
+	tag = "%s-%s" % (width, theme)
+	colors = [(200, 60, 60), (60, 160, 70), (60, 90, 200), (220, 170, 40), (150, 70, 190), (40, 170, 170)]
+	names = []
+	for i, color in enumerate(colors):
+		names.append(os.path.basename(_png(os.path.join(f.PROJ, "pic-%s-%d.png" % (tag, i)), color)))
+	def add(title, *pics):
+		"""Create a question with the given pictures through the CLI and return its number."""
+		args = [x for p in pics for x in ("--picture", p)]
+		out = f.cli("q-add", "--title", "%s %s %s" % (title, width, theme), *args, "Which picture is better?", check=True)[1]
+		return int(out.split("added Q")[1].split(":")[0])
+	add("Pictures first", names[0], names[1])
+	second = add("Pictures second", names[2], names[3])
+	f.cli("q-answer", second, "ok", check=True)
+	f.cli("q-reopen", second, "--picture", names[4], "Second look?", check=True)
+	quiet = add("Pictures quiet", names[5])
+	f.cli("q-answer", quiet, "ok", check=True)
+	f.cli("q-reopen", quiet, "Again?", check=True)
+
+
+def _bar_tasks(f):
+	"""Tasks in every progress state that never got an estimate (plus a typed one and one past its estimate)."""
+	ids = {}
+	for title in ("Bar started", "Bar review", "Bar paused", "Bar blocked", "Bar typed", "Bar over", "Bar idle"):
+		out = f.cli("t-add", "--title", title, "text of " + title, check=True)[1]
+		ids[title] = int(out.split("added T")[1].split(":")[0])
+	for title, state in (("Bar started", "in_progress"), ("Bar review", "review"), ("Bar paused", "in_progress"), ("Bar typed", "in_progress"), ("Bar over", "in_progress")):
+		f.cli("t-est", ids[title], "--state", state, *(("--est", "1h") if title == "Bar typed" else ("--est", "1s") if title == "Bar over" else ()), check=True)
+	f.cli("t-pause", ids["Bar paused"], check=True)
+	f.cli("t-est", ids["Bar blocked"], "--state", "in_progress", check=True)	# work began, then it was blocked
+	f.cli("t-est", ids["Bar blocked"], "--state", "blocked", check=True)
+	import time
+	time.sleep(2)
+
+
 def _project_files(f):
 	"""Give both registered projects distinguishable fixture data in every scoped panel."""
 	ledger = f.ENV["MASTER_LEDGER_FILE"]
@@ -443,6 +1199,8 @@ def _project_files(f):
 		events = [json.loads(line) for line in stream if line.strip()]
 	for event in events:
 		event["project_id"] = "other" if event.get("kind") in ("t", "q") and str(event.get("id")) == "2" else "home"
+		if event.get("kind") == "q" and str(event.get("id")) == "1" and event.get("event") == "add":
+			event["topic"] = "Delivery"
 	procs_path = os.path.join(f.STATE, "procs.json")
 	with open(procs_path, encoding="utf-8") as stream:
 		procs = json.load(stream)
@@ -458,13 +1216,17 @@ def _project_files(f):
 		lock = json.load(stream)
 	lock["session_id"] = MASTER_SESSION
 	return {
-		os.path.join(f.KIT, "session-master-config.json"): json.dumps(dict(f.CONFIG, project_name="Fixture Home", projects={"other": {"folder": "../other"}})),
+		os.path.join(f.KIT, "session-master-config.json"): json.dumps(dict(f.CONFIG, project_name="Fixture Home", projects={"other": {"folder": "../other"}}, task_loop={"recurring": [{"preset": "kit-enhancements"}]})),
 		ledger: f.jsonl_text(events),
 		procs_path: json.dumps(procs),
 		os.path.join(f.STATE, "session-stats.jsonl"): f.jsonl_text(stats),
 		os.path.join(f.STATE, "dashboard-view-settings.json"): None,
 		lock_path: json.dumps(lock),
-		os.path.join(f.TMP, MASTER_SESSION + ".jsonl"): _master_model_request("claude-sonnet-5-5"),
+		os.path.join(f.TMP, MASTER_SESSION + ".jsonl"): _master_model_request("claude-sonnet-5-5") + "".join(
+			json.dumps({"type": "system", "subtype": "compact_boundary", "timestamp": "2026-12-14T%02d:%02d:00Z" % (i // 60 + 8, i % 60),
+			            "compactMetadata": {"trigger": "auto" if i % 3 else "manual", "preTokens": 150000 + i * 100, "postTokens": 20000 + i * 50,
+			                                "durationMs": 3000 + i}}) + "\n" for i in range(60)) + json.dumps(
+			{"type": "system", "subtype": "compact_boundary", "timestamp": "2026-12-14T10:00:00Z"}) + "\n",
 		os.path.join(f.STATE, "token-ledger.jsonl"): f.jsonl_text([
 			dict(project_id=p, provider="claude", agent=job, model=model, result="good", tokens=n)
 			for p, job, model, n in [("home", "t5-eps-job", "claude-sonnet-5-5", 5000), ("other", "t2-beta-job", "claude-opus-5-5", 1000)]]),
@@ -506,6 +1268,17 @@ def _run_browser(view_only=False):
 		try:
 			with f.changed_files(_project_files(f)), patch.dict(f.ENV, CLAUDE_TRANSCRIPTS_DIR=f.TMP):
 				try:
+					for width in (1280, 390):
+						for theme in ("light", "dark"):
+							topic = f"Plan {width} {theme}"
+							out = f.cli("q-ask", "--project", "home", "--topic", topic, f"Decision for {width} {theme}", check=True)[1]
+							n = out.splitlines()[-1].split()[0]
+							f.cli("q-reply", n, "--ask", "--default", "b", "Which format? (a) Brief (b) Detailed", check=True)
+							out = f.cli("q-ask", "--project", "home", "--topic", topic, f"Reply for {width} {theme}", check=True)[1]
+							n = out.splitlines()[-1].split()[0]
+							f.cli("q-reply", n, "The detailed format is ready to review.", check=True)
+							_picture_questions(f, width, theme)
+					_bar_tasks(f)
 					rows, err = _browser(node, False)
 				finally:
 					D.stop_server()
@@ -513,6 +1286,38 @@ def _run_browser(view_only=False):
 			os.unlink(index)
 	result.update(lines=rows, err=err)
 	return rows, err
+
+
+_CHROMES = {}	# pid -> profile folder of every Chrome the browser script reported and that may still run
+
+
+def end_chromes():
+	"""Kill the process group of every reported headless Chrome and remove its smk-browser profile (never any other Chrome)."""
+	for pid, profile in list(_CHROMES.items()):
+		try:
+			if hasattr(os, "killpg"):
+				os.killpg(pid, signal.SIGKILL)
+			else:
+				os.kill(pid, signal.SIGTERM)
+		except OSError:
+			pass
+		if os.path.basename(profile).startswith("smk-browser-"):
+			shutil.rmtree(profile, ignore_errors=True)
+		_CHROMES.pop(pid, None)
+
+
+def _end_on_signal(signum, frame):
+	"""End the Chromes, then die from the signal as before."""
+	end_chromes()
+	signal.signal(signum, signal.SIG_DFL)
+	os.kill(os.getpid(), signum)
+
+
+atexit.register(end_chromes)
+if threading.current_thread() is threading.main_thread():
+	for _sig in ("SIGTERM", "SIGHUP", "SIGINT"):
+		if hasattr(signal, _sig) and signal.getsignal(getattr(signal, _sig)) in (signal.SIG_DFL, signal.default_int_handler):
+			signal.signal(getattr(signal, _sig), _end_on_signal)
 
 
 def _browser(node, view_only):
@@ -524,7 +1329,7 @@ def _browser(node, view_only):
 		f.write(SCRIPT)
 	args = [node, path, base + "/", MARKER] + (["--view-only"] if view_only else [])
 	p = itlib.spawn(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-	timer = threading.Timer(150, p.kill)
+	timer = threading.Timer(300, lambda: (p.terminate(), end_chromes()))
 	timer.start()
 	rows = []
 	try:
@@ -534,7 +1339,10 @@ def _browser(node, view_only):
 				p.wait(10)
 				reason = "Chrome not installed" if line.startswith("NOCHROME") else "CDN libraries did not load: " + line[6:140]
 				return None, reason
-			if line == "CHANGE":
+			if line.startswith("CHROME "):
+				_, pid, profile = line.split(" ", 2)
+				_CHROMES[int(pid)] = profile
+			elif line == "CHANGE":
 				D.fixture().cli("t-add", "--title", MARKER, "refresh text", check=True)
 				with open(os.path.join(D.fixture().TMP, MASTER_SESSION + ".jsonl"), "a", encoding="utf-8") as transcript:
 					transcript.write(_master_model_request("claude-opus-5-5"))
@@ -546,12 +1354,57 @@ def _browser(node, view_only):
 	finally:
 		timer.cancel()
 		itlib.kill(p)
+		end_chromes()
 	if code or not rows:
 		err = "no output: " + p.stderr.read().decode("utf-8", "replace")[-300:]
 		return [], err
 	if getattr(itlib, "VERBOSE", False):
 		print("  Browser fixture: " + base + "\n" + "\n".join("  " + row for row in rows))
 	return rows, None
+
+
+def _chrome_gone():
+	"""Check that a terminated or killed browser run leaves no Chrome and no profile behind (PASS, SKIP without node or Chrome)."""
+	import itlib
+	import time
+	node = shutil.which("node")
+	if not node:
+		return "SKIP", "node not installed"
+	path = os.path.join(itlib.TMP, "dash_browser_kill.mjs")
+	with open(path, "w", encoding="utf-8") as f:
+		f.write(SCRIPT)
+	detail = []
+	for how in ("SIGTERM", "SIGKILL"):
+		p = itlib.spawn([node, path, "http://127.0.0.1:9/", MARKER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+		line = p.stdout.readline().decode("utf-8", "replace").strip()
+		if line.startswith("NOCHROME"):
+			return "SKIP", "Chrome not installed"
+		assert line.startswith("CHROME "), "no CHROME line: " + line
+		_, pid, profile = line.split(" ", 2)
+		pid = int(pid)
+		for _ in range(50):	# Chrome writes DevToolsActivePort once it runs
+			if os.path.exists(os.path.join(profile, "DevToolsActivePort")):
+				break
+			time.sleep(0.2)
+		p.send_signal(getattr(signal, how))
+		p.wait(10)
+		if how == "SIGKILL":	# node cannot clean up after SIGKILL: the Python side does it from the reported pid
+			_CHROMES[pid] = profile
+			end_chromes()
+		for _ in range(30):
+			try:
+				os.killpg(pid, 0)
+			except OSError:
+				break
+			time.sleep(0.2)
+		else:
+			os.killpg(pid, signal.SIGKILL)
+			return "FAIL", "Chrome group %d still alive after %s" % (pid, how)
+		if os.path.exists(profile):
+			shutil.rmtree(profile, ignore_errors=True)
+			return "FAIL", "profile %s left after %s" % (profile, how)
+		detail.append(how)
+	return "PASS", "no Chrome or profile left after " + " and ".join(detail)
 
 
 def _group(pattern, view_only=False):
@@ -571,16 +1424,29 @@ def _group(pattern, view_only=False):
 		if bad:
 			return "FAIL", "; ".join(b[5:220] for b in bad[:3]) + (" (+%d more)" % (len(bad) - 3) if len(bad) > 3 else "")
 		return "PASS", "%d browser results" % len(mine)
+	run.time_limit = 400	# the one shared browser run needs about two minutes, its own timer ends it at 300 s
 	return run
 
 
 CHECKS = [
+	("dashboard_browser_no_leftover_chrome", _chrome_gone),
 	("dashboard_browser_panels", _group("panel")),
+	("dashboard_browser_layout", _group("default layout")),
 	("dashboard_browser_errors", _group("error")),
 	("dashboard_browser_overflow", _group("overflow")),
 	("dashboard_browser_projects", _group("project selector")),
+	("dashboard_browser_decision_export", _group("decision export")),
 	("dashboard_browser_home_name", _group("home name")),
 	("dashboard_browser_master_model", _group("master model warning")),
+	("dashboard_browser_reply_asks", _group("reply asks")),
+	("dashboard_browser_compactions", _group("compaction history")),
+	("dashboard_browser_save_note", _group("save note")),
+	("dashboard_browser_token_totals", _group("token totals")),
+	("dashboard_browser_limits", _group("limits")),
+	("dashboard_browser_recurring", _group("recurring row")),
+	("dashboard_browser_task_bars", _group("task progress bar")),
+	("dashboard_browser_question_read", _group("read receipt")),
+	("dashboard_browser_question_pictures", _group("question pictures")),
 	("dashboard_browser_refresh", _group("refresh")),
 	("dashboard_browser_view", _group("view", view_only=True)),
 ]

@@ -196,18 +196,18 @@ class IndexLifecycle(Base):
     def test_full_index_counts(self):
         """First index reads every file; the second reads none (all reused) and stats shows the totals."""
         out = self.index()
-        self.assertRegex(out, r"indexed 7/7 files changed")
+        self.assertRegex(out, r"indexed 8/8 files changed")
         out = self.index()
-        self.assertIn("indexed 0/7 files changed", out)
+        self.assertIn("indexed 0/8 files changed", out)
         out = self.run_cs("stats")[0]
-        self.assertRegex(out, r"7 files \d+ symbols \d+ refs")
+        self.assertRegex(out, r"8 files \d+ symbols \d+ refs")
 
     def test_incremental_add_change_delete(self):
         """A new file is picked up, an edited file replaces its symbols, a deleted file disappears from every table."""
         self.index()
         self.write("src/com/x/Cat.java", "package com.x;\npublic class Cat extends Animal {\n    public void purr() { speak(); }\n}\n")
         out = self.index()
-        self.assertIn("indexed 1/8 files changed", out)
+        self.assertIn("indexed 1/9 files changed", out)
         self.assertIn("Cat.purr", self.q("def", "purr"))
         self.write("src/com/x/Cat.java", "package com.x;\npublic class Cat extends Animal {\n    public void meow() { speak(); }\n}\n")
         self.index()
@@ -215,7 +215,7 @@ class IndexLifecycle(Base):
         self.assertIn("Cat.meow", self.q("def", "meow"))
         os.remove(os.path.join(self.proj, "src/com/x/Cat.java"))
         out = self.index()
-        self.assertIn("indexed 0/7 files changed", out)
+        self.assertIn("indexed 0/8 files changed", out)
         self.assertIn("no definition", self.q("def", "meow"))
         c = self.db()
         for table in ("sym", "cls", "ref"):
@@ -232,7 +232,7 @@ class IndexLifecycle(Base):
         p = os.path.join(self.proj, "src/com/x/Dog.java")
         os.utime(p, (2000000, 2000000))
         out = self.index()
-        self.assertIn("indexed 1/7 files changed", out)
+        self.assertIn("indexed 1/8 files changed", out)
         self.assertEqual(self.db().execute("select count(*) from sym").fetchone()[0], before)
 
     def test_unchanged_mtime_is_not_reread(self):
@@ -279,7 +279,7 @@ class IndexLifecycle(Base):
         c.commit()
         c.close()
         out = self.index()
-        self.assertIn("indexed 7/7 files changed", out)
+        self.assertIn("indexed 8/8 files changed", out)
         self.assertIn("no definition", self.q("def", "GhostOnly"))
 
     def test_empty_project(self):
@@ -308,20 +308,27 @@ class IndexLifecycle(Base):
 
     def test_parse_error_counted_and_skipped(self):
         """A parser exception is printed as `parse error PATH`, the file is still recorded and other files stay indexed."""
-        with open(SCRIPT, encoding="utf-8") as f:
-            src = f.read()
         patched = os.path.join(self.tmp, "kit")
         spec = importlib.util.spec_from_file_location("kitcopy", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "kitcopy.py"))
         kitcopy = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(kitcopy)
         kitcopy.copy_kit(patched, KIT)	# the whole kit tree (scripts, providers/, ...)
-        with open(os.path.join(patched, "code-search.py"), "w", encoding="utf-8") as f:
-            f.write(src.replace('PARSERS = {".java": parse_java, ".py": parse_python}',
-                        'def _boom(src, rel, module):\n    if "Pet" in rel:\n        raise RuntimeError("boom")\n    return parse_java(src, rel, module)\n\n\nPARSERS = {".java": _boom, ".py": parse_python}'))
+        path = os.path.join(patched, "readers", "java.py")
+        with open(path, encoding="utf-8") as f:
+            src = f.read()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(src.replace("READER = JavaReader()", """
+class FailingReader(JavaReader):
+    def parse(self, source, options=Options()):
+        if "Pet" in source.path:
+            raise RuntimeError("boom")
+        return super().parse(source, options)
+
+READER = FailingReader()"""))
         r = subprocess.run([sys.executable, "-I", os.path.join(patched, "code-search.py"), "index"], cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("parse error src/com/x/Pet.java boom", r.stderr)
-        self.assertIn("indexed 7/7", r.stdout)
+        self.assertIn("indexed 8/8", r.stdout)
         self.assertIn("Animal", subprocess.run([sys.executable, "-I", os.path.join(patched, "code-search.py"), "def", "Animal", "--no-index"],
                                              cwd=self.proj, env=self.env, capture_output=True, text=True).stdout)
 
@@ -391,9 +398,20 @@ class Parsers(Base):
         out = self.q("def", "compute_total")
         self.assertIn("m Helper.compute_total", out)
         self.assertIn("Add the items up.", out)
-        self.assertIn("m sum_all", self.q("def", "sum_all"))
+        self.assertIn("f sum_all", self.q("def", "sum_all"))
         self.assertIn("lib/util.py", self.q("callees", "compute_total"))
         self.assertIn("sum_all", self.q("callees", "Helper.compute_total"))
+
+    def test_python_common_method_names(self):
+        """A common method name (get, add) lists its callers only when the project defines a function of that name."""
+        self.write("lib/store.py", "class Store:\n    def add(self, x):\n        return x\n\n\ndef fill(s, d):\n    s.add(1)\n    d.get(2)\n    d.update({})\n")
+        self.index()
+        out = self.q("callers", "add")
+        self.assertIn("lib/store.py:7  in fill", out)
+        self.assertIn("1 call sites", out)
+        self.assertIn("0 call sites", self.q("callers", "update"))
+        self.assertIn("add", self.q("callees", "fill"))
+        self.assertNotIn("update", self.q("callees", "fill"))
 
     def test_generic_language(self):
         """JavaScript through parse_generic: class extends, method owner, function, arrow function, `new` ref."""
@@ -498,6 +516,88 @@ class Parsers(Base):
         self.assertNotIn("Traceback", err)
         out, err = self.run_cs("def", rc=2)
         self.assertNotIn("Traceback", err)
+
+
+class SourceQueries(Base):
+    """Source-file queries: default and explicit patterns, `show` and `refs`."""
+    def test_project_reader(self):
+        """Route a configured language through every declaration and text query."""
+        self.write("src/tasks.recipe", "# task hidden\ntask batchSync\n")
+        self.set_config({"readers": [{"name": "invalid", "extensions": [".py"], "patterns": {"task": "target"}},
+                                     {"name": "recipe", "extensions": [".recipe"], "syntax": {"lines": ["#"]},
+                                      "patterns": {"task": "target"}}]})
+        _, err = self.run_cs("index")
+        self.assertIn("readers[0]", err)
+        for cmd in ("def", "show", "refs", "q"):
+            self.assertIn("tasks.recipe:2", self.q(cmd, "batchSync"))
+        self.assertIn("task batchSync", self.q("outline", "tasks.recipe"))
+        self.assertIn("no definition", self.q("def", "hidden"))
+
+
+    def test_default_and_explicit_patterns(self):
+        """Default patterns index the common source types and skip generated and oversized files; explicit settings override them."""
+        self.write("Makefile", "all: unique_target\n")
+        self.write("scripts/deploy.sh", "deploy() {\n  echo lineNectar\n}\n")
+        self.write("web/module.mjs", "export function startService() {}\n")
+        self.write("src/Model.scala", "object Galaxy {\n  def orbit() = 1\n}\n")
+        for path in ("build/log.sh", "vendor/log.sh", "web/code.min.js", ".env.example",
+                     "secrets.json", "package-lock.json", "web/large.js"):
+            self.write(path, "oversizedsecret " + "x" * 160)
+        self.set_config({"max_bytes": 150})
+        self.index()
+        with self.db() as db:
+            paths = {path for path, in db.execute("select path from files")}
+        self.assertTrue({"Makefile", "scripts/deploy.sh", "web/module.mjs", "src/Model.scala"} <= paths)
+        self.assertFalse({"build/log.sh", "vendor/log.sh", "web/code.min.js", ".env.example", "web/large.js",
+                          "secrets.json", "package-lock.json"} & paths)
+        self.assertIn("scripts/deploy.sh:2", self.q("q", "lineNectar"))
+        self.assertIn("Model.scala:2", self.q("def", "orbit"))
+        self.assertIn("module.mjs:1", self.q("def", "startService"))
+        self.assertIn("Makefile:1", self.q("q", "unique_target"))
+        self.write("scripts/custom.txt", "new source\n")
+        self.set_config({"roots": ["scripts"], "extensions": [".java"], "include_regex": ["ignored"],
+                         "include_patterns": ["^scripts/.+[.]txt$"], "exclude_regex": ["ignored"],
+                         "exclude_patterns": ["blocked"]})
+        self.assertIn("indexed 1/1", self.index())
+        self.assertIn("custom.txt:1", self.q("q", "new source"))
+
+    def test_bad_pattern_and_automatic_membership_update(self):
+        """An invalid pattern fails with a readable error and keeps the old index; a valid change updates membership without a full rebuild."""
+        self.write("web/add.sh", "added() { true; }\n")
+        self.set_config({"include_patterns": ["[.]java$"]})
+        self.index()
+        old_id = self.db().execute("select id from sym where name='Animal'").fetchone()
+        self.set_config({"include_patterns": ["[broken"]})
+        out, err = self.run_cs("index", rc=2)
+        self.assertIn("include_patterns", err)
+        self.assertIn("[broken", err)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("Animal", self.q("def", "Animal"))
+        self.set_config({"include_patterns": ["[.]java$", "[.]sh$"], "exclude_patterns": ["Dog"]})
+        self.assertIn("add.sh:1", self.run_cs("def", "added")[0])
+        self.assertIn("no definition", self.q("def", "Dog"))
+        self.assertEqual(self.metrics()[-2]["index"], {"reused": 4, "changed": 1, "removed": 1})
+        self.assertEqual(self.db().execute("select id from sym where name='Animal'").fetchone(), old_id)
+
+    def test_show_length_ambiguity_and_reference_groups(self):
+        """`show` honours the line limit and numbered picks, and `refs` groups references as defined, set, tested and used."""
+        self.write("scripts/first.sh", "launch() {\n  echo keeper\n  echo ending\n}\n")
+        self.write("scripts/second.sh", "launch() {\n  echo second\n}\n")
+        self.write("scripts/flags.sh", "flag=1\nif test \"${flag}\"; then echo ok; fi\necho 'in case' $flag\n")
+        self.write("data/app.properties", "hello.key=first\\\n    second\nother=entry\n")
+        self.set_config({"data_entries": True})
+        self.index()
+        self.assertIn("1. scripts/first.sh:1", self.q("show", "launch"))
+        self.assertIn("2. scripts/second.sh:1", self.q("show", "launch"))
+        self.assertIn("first.sh:1", self.q("show", "launch", "--pick", "1", "--lines", "1"))
+        self.assertIn("... more", self.q("show", "launch", "--pick", "1", "--lines", "1"))
+        self.assertIn("echo second", self.q("show", "launch", "--pick", "2"))
+        self.assertIn("second", self.q("show", "hello.key"))
+        self.assertNotIn("other=entry", self.q("show", "hello.key"))
+        groups = self.q("refs", "flag")
+        for category, line in (("set", 1), ("tested", 2), ("used", 3)):
+            self.assertIn(f"-- {category} (1) --\nscripts/flags.sh:{line}", groups)
+        self.assertIn("-- defined (2) --", self.q("refs", "launch"))
 
 
 class ConfigKeys(Base):
@@ -631,10 +731,10 @@ class ConfigKeys(Base):
         env = {k: v for k, v in self.env.items() if k not in ("CLAUDE_PROJECT_DIR",)}
         sub = os.path.join(self.proj, "src", "com")
         out, _ = self.run_cs("index", env=env, cwd=sub)
-        self.assertIn("indexed 7/7", out)
+        self.assertIn("indexed 8/8", out)
         env2 = dict(self.env)
         out, _ = self.run_cs("index", "--root", self.proj, env=env2, cwd=self.tmp)
-        self.assertIn("indexed 0/7", out)
+        self.assertIn("indexed 0/8", out)
 
 
 class Metrics(Base):
@@ -673,7 +773,7 @@ class Metrics(Base):
         self.run_cs("def", "Pet", env=env)
         row = self.metrics()[-1]
         self.assertEqual(row["via"], "x" * 16)
-        self.assertEqual(row["index"], {"reused": 6, "changed": 1, "removed": 0})
+        self.assertEqual(row["index"], {"reused": 7, "changed": 1, "removed": 0})
 
     def test_failed_command_row_is_not_ok(self):
         """A command that raises records ok=false."""

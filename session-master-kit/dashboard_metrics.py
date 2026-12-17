@@ -582,8 +582,10 @@ def _master_sessions(stats_rows):
 	return masters
 
 
-def _match_token_runs(stats_rows, ledger_rows, links=None, masters=None):
-	"""Match exact identities before time estimates. Return one job label per transcript and one transcript per ledger row."""
+def _match_token_runs(stats_rows, ledger_rows, links=None, masters=None, reasons=None):
+	"""Match exact identities before time estimates. Return one job label per transcript and one transcript per ledger row.
+
+	A dict passed as REASONS receives id(ledger row) -> match priority (see TOKEN_MATCH_REASONS) for every matched row."""
 	if links is None:
 		links = _run_links(stats_rows, ledger_rows)
 	if masters is None:
@@ -682,6 +684,8 @@ def _match_token_runs(stats_rows, ledger_rows, links=None, masters=None):
 		elif score[0] == 2 and _stats_fresh(sr) == M._num(lr.get("tokens")):
 			# Older summaries also recorded the same transcript under its task number.
 			ledger_matched[id(lr)] = sr
+			if reasons is not None:
+				reasons[id(lr)] = 2
 			continue
 		elif not (lr.get("agent") and lr.get("agent") == label.get("agent")
 				and (score[0] < 2 or (lr.get("run_id") and lr.get("run_id") == label.get("run_id")))):
@@ -689,10 +693,102 @@ def _match_token_runs(stats_rows, ledger_rows, links=None, masters=None):
 		elif links[id(lr)]["tasks"]:
 			label["tasks"] = list(dict.fromkeys(label["tasks"] + links[id(lr)]["tasks"]))
 		ledger_matched[id(lr)] = sr
+		if reasons is not None:
+			reasons[id(lr)] = score[0]
 	for sr in stats_rows:
 		if id(sr) in links:
 			stats_label.setdefault(id(sr), links[id(sr)])
 	return stats_label, ledger_matched
+
+
+TOKEN_MATCH_REASONS = {
+	0: "same transcript, agent or session id",
+	1: "same session or job name",
+	2: "older record of the same transcript under its task number",
+	3: "same model within the run time, same task",
+	4: "same model within the run time",
+}
+
+
+def token_totals(stats_rows, ledger_rows, project_id=None, lo=None, hi=None, window=None):
+	"""Explain the token totals of the window [LO, HI) (epoch seconds, None = open) for PROJECT_ID (None = all projects).
+
+	Used by the dashboard and by `report`, so both give the same numbers for the same filters.
+	measured = transcripts that overlap the window, with their recorded tokens;
+	estimated = token-ledger rows without a matching transcript (the number the agent reported);
+	duplicates = ledger rows dropped because a transcript in the window already carries the run, grouped by the reason of the match;
+	unassigned = the part of measured + estimated that no task owns (master sessions are listed apart).
+	measured + estimated = total = assigned + unassigned. A ledger row matches one transcript at most; runs are never merged."""
+	stats_rows = [r for r in stats_rows if project_id is None or r.get("project_id", "home") == project_id]
+	ledger_rows = [r for r in ledger_rows if project_id is None or r.get("project_id", "home") == project_id]
+	links = _run_links(stats_rows, ledger_rows)
+	masters = _master_sessions(stats_rows)
+	reasons = {}
+	labels, matched = _match_token_runs(stats_rows, ledger_rows, links, masters, reasons)
+	synthetic = _registry().synthetic_models()
+	out = {"measured": {"tokens": 0, "runs": 0}, "estimated": {"tokens": 0, "rows": 0},
+	       "duplicates": {"tokens": 0, "rows": 0, "reasons": {}}, "unassigned": {"tokens": 0, "runs": 0, "master_tokens": 0},
+	       "assigned": {"tokens": 0}, "total": 0}
+	in_window = set()
+	for row in stats_rows:
+		if row.get("model") in synthetic:
+			continue
+		measured = row.get("_native") or row.get("_request_windows")
+		if measured and window in measured:
+			if not measured[window]["sessions"]:
+				continue
+			tokens = int(measured[window]["fresh"])
+		else:
+			start, end = _run_span(row)
+			if start is None or (hi is not None and start >= hi) or (lo is not None and end < lo):
+				continue
+			tokens = _stats_fresh(row)
+		in_window.add(id(row))
+		out["measured"]["tokens"] += tokens
+		out["measured"]["runs"] += 1
+		if (labels.get(id(row)) or {}).get("tasks"):
+			out["assigned"]["tokens"] += tokens
+		else:
+			out["unassigned"]["tokens"] += tokens
+			out["unassigned"]["runs"] += 1
+			if id(row) in masters:
+				out["unassigned"]["master_tokens"] += tokens
+	for row in ledger_rows:
+		ts = M._epoch(row.get("time"))
+		if ts is None or (lo is not None and ts < lo) or (hi is not None and ts >= hi):
+			continue
+		tokens = int(M._num(row.get("tokens")))
+		if id(row) in matched and id(matched[id(row)]) in in_window:
+			bucket = out["duplicates"]
+			bucket["tokens"] += tokens
+			bucket["rows"] += 1
+			reason = out["duplicates"]["reasons"].setdefault(TOKEN_MATCH_REASONS.get(reasons.get(id(row)), "matched"), {"rows": 0, "tokens": 0})
+			reason["rows"] += 1
+			reason["tokens"] += tokens
+			continue
+		out["estimated"]["tokens"] += tokens
+		out["estimated"]["rows"] += 1
+		if links[id(row)]["tasks"]:
+			out["assigned"]["tokens"] += tokens
+		else:
+			out["unassigned"]["tokens"] += tokens
+			out["unassigned"]["runs"] += 1
+	out["total"] = out["measured"]["tokens"] + out["estimated"]["tokens"]
+	return out
+
+
+def token_totals_lines(totals):
+	"""Short text lines of a token_totals result (command line)."""
+	fmt = lambda n: format(int(n), ",")
+	m, e, d, u = totals["measured"], totals["estimated"], totals["duplicates"], totals["unassigned"]
+	lines = [f"token totals: {fmt(totals['total'])} = measured {fmt(m['tokens'])} ({m['runs']} transcripts) + estimated {fmt(e['tokens'])} ({e['rows']} ledger rows without a transcript)",
+	         f"  assigned to tasks {fmt(totals['assigned']['tokens'])}, unassigned {fmt(u['tokens'])} ({u['runs']} runs"
+	         + (f", {fmt(u['master_tokens'])} of it master sessions" if u["master_tokens"] else "") + ")"]
+	if d["rows"]:
+		lines.append(f"  not counted again: {d['rows']} ledger rows ({fmt(d['tokens'])} tokens) already in a transcript")
+		for text, r in sorted(d["reasons"].items()):
+			lines.append(f"    {r['rows']} x {text} ({fmt(r['tokens'])})")
+	return lines
 
 
 def _task_events_with_run_tokens(events, ledger_rows, ledger_matched, stats_rows, labels, links, window=None):
@@ -1116,6 +1212,8 @@ def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, ev
 		"ledger_fallback": ledger_fallback,
 		"by_agent": by_agent,
 		"by_agent_over_window": {"daily": over_window["daily_tokens"], "weekly": over_window["weekly_tokens"]},
+		"token_totals": {"daily": token_totals(stats_rows, ledger_rows, project_id, day_lo, hi, "24h"),
+		                 "weekly": token_totals(stats_rows, ledger_rows, project_id, week_lo, hi, "7d")},
 	}
 
 

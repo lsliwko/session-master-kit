@@ -122,8 +122,8 @@ def test_zzz_attach_and_display_pictures():
 	assert _q(F.fresh_snapshot())[qid]["has_pictures"] is True
 	detail = F.api("/questions/%d" % qid)
 	assert detail["pictures"] == [
-		{"index": 0, "name": "First picture.png", "available": True, "width": 1, "height": 1},
-		{"index": 1, "name": "second.gif", "available": True, "width": 1, "height": 1},
+		{"index": 0, "name": "First picture.png", "available": True, "width": 1, "height": 1, "new": True, "round": 1},
+		{"index": 1, "name": "second.gif", "available": True, "width": 1, "height": 1, "new": True, "round": 1},
 	], detail
 	assert all(f["key"] != "Pictures" for f in detail["fields"])
 	assert F.PROJ not in json.dumps(detail)
@@ -201,7 +201,7 @@ def test_zzz_late_attachment_survives_answer():
 	(Path(F.PROJ) / "later.png").unlink()
 	status, _, data = _picture(qid, later["index"])
 	assert status == 404 and "no longer exists" in json.loads(data)["error"]["message"]
-	assert F.api("/questions/%d" % qid)["pictures"] == [earlier, {"index": later["index"], "name": "later.png", "available": False}]
+	assert F.api("/questions/%d" % qid)["pictures"] == [earlier, {"index": later["index"], "name": "later.png", "available": False, "new": True, "round": 1}]
 
 
 def test_zzz_q_picture():

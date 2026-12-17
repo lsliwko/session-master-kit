@@ -42,6 +42,14 @@ def unassigned_line(rows):
 	return f"unassigned agents: {len(unl)} of {len(rows)} ({pct:.0f}% of the agent tokens); link one later with `master.py agent-done AGENT --task N`"
 
 
+def token_totals_lines(lo=None, hi=None, project_id=None):
+	"""Lines that explain the token totals of the window [LO, HI) for PROJECT_ID: measured, estimated, unassigned and the dropped duplicates.
+	The numbers come from the function the dashboard uses (dashboard_metrics.token_totals), with the same project and time filters."""
+	dm = M._submod("dashboard_metrics")
+	stats = _jsonl(os.path.join(M.STATE_DIR, "session-stats.jsonl"))
+	return dm.token_totals_lines(dm.token_totals(stats, _jsonl(M.LEDGER), project_id, lo, hi))
+
+
 def tokens_report(days=None, project_id=None):
 	"""Token ledger: total per kind and per model, and the 10 biggest agents."""
 	rows = _jsonl(M.LEDGER)
@@ -63,6 +71,8 @@ def tokens_report(days=None, project_id=None):
 		print(f"  on tasks: {sum(t for _, t, _, _ in task_rows):,}; unlinked agents: {len(unl)} ({sum(r.get('tokens', 0) for r in unl):,} tokens)")
 	if rows:
 		print(unassigned_line(rows))
+	for line in token_totals_lines(time.time() - float(days) * 86400 if days else None, None, project_id):
+		print(line)
 	if not rows:
 		return
 	for key in (("project_id", "kind", "model") if M.PROJECTS else ("kind", "model")):
@@ -436,6 +446,7 @@ def report(days=None, by=None, metric="tokens", top=10, md=False):
 		lrows = [r for r in _jsonl(M.LEDGER) if (r.get("time") or "") >= time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(lo))]
 		if lrows:
 			out.append(unassigned_line(lrows))
+		out.extend(token_totals_lines(lo or None, None, M.PROJECTS.selected if getattr(M, "PROJECTS", None) else None))
 		out.extend(_waste_lines(ov))
 		if ov["in"] or ov["rereads"] or ov["est_usd"] or ov["cold_spikes"]:
 			chr_pct = (ov["cache_read"] * 100.0 / ov["in"]) if ov["in"] else 0.0
@@ -591,6 +602,54 @@ def estimate_hint(category, est_seconds):
 			ratio = _median([r[4] / r[3] for r in sel])
 			return est_seconds * ratio, "expected %s = %.2fx the plan (median of %d similar tasks: %s)" % (M.fmt_dur(est_seconds * ratio), ratio, len(sel), what)
 	return None
+
+
+SIMILAR_MIN_TASKS = 3	# fewer finished tasks than this in a scope = the next wider scope
+SIMILAR_MAX_SECONDS = 4 * 3600	# a sample counts at most this long (outlier cap); the estimate is at least a minute
+SIMILAR_DEFAULT_SECONDS = 1800	# without any history
+_ACTIVE_CACHE = {}
+
+
+def active_rows():
+	"""[(project, category, active seconds)] of finished tasks with recorded active time. Cached per database and ledger modification time."""
+	db = os.path.join(M.STATE, "plugins", "task_progress", "task_progress.db")
+	if not os.path.isfile(db):
+		return []
+	try:
+		led = M.ledger_path()
+		key = (db, os.path.getmtime(db), led, os.path.getmtime(led) if os.path.exists(led) else 0)
+	except OSError:
+		return []
+	if key in _ACTIVE_CACHE:
+		return _ACTIVE_CACHE[key]
+	import sqlite3
+	from contextlib import closing
+	try:
+		with closing(sqlite3.connect(M.P.sqlite_ro_uri(db), uri=True, timeout=2)) as conn:
+			got = conn.execute("SELECT task_id, accumulated_seconds FROM task_progress WHERE state = 'done' AND accumulated_seconds > 0").fetchall()
+	except sqlite3.Error:
+		return []
+	try:
+		facts = M.task_facts(M.ledger_events(False)) if os.path.exists(M.ledger_path()) else {}
+	except Exception:
+		facts = {}
+	rows = [((facts.get(int(t)) or {}).get("project") or "", (facts.get(int(t)) or {}).get("category") or "", float(a)) for t, a in got]
+	_ACTIVE_CACHE.clear()
+	_ACTIVE_CACHE[key] = rows
+	return rows
+
+
+def similar_estimate(project="", category="", rows=None):
+	"""(seconds, scope) fallback estimate of a task nobody estimated: the median active time of finished tasks of the same project and
+	category, else the same category, else all tasks, each with at least SIMILAR_MIN_TASKS samples; each sample counts at most SIMILAR_MAX_SECONDS. No history: (SIMILAR_DEFAULT_SECONDS, "default"). Nothing is stored."""
+	rows = active_rows() if rows is None else rows
+	project, category = project or "", category or ""
+	scopes = (("project and category", [r for r in rows if category and project and r[0] == project and r[1] == category]),
+	          ("category", [r for r in rows if category and r[1] == category]), ("all tasks", list(rows)))
+	for what, sel in scopes:
+		if len(sel) >= SIMILAR_MIN_TASKS:
+			return max(60, int(round(_median([min(r[2], SIMILAR_MAX_SECONDS) for r in sel])))), what
+	return SIMILAR_DEFAULT_SECONDS, "default"
 
 
 def estimate_hint_task(task_id, est_seconds):

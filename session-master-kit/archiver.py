@@ -125,7 +125,7 @@ def _archive_ledger_locked(cutoff_ep, dry_run=False):
 
 	Events of an item whose last state is done, answered or superseded go to monthly archive files once its tracked answers are
 	handled. The ledger is rewritten with watermark events (highest used T and Q numbers) followed by the kept events, and the task and question views are
-	regenerated. Bookmark events stay in the active ledger for archive lookup. Return
+	regenerated. Bookmarks and read receipts stay in the active ledger for archive lookup. Return
 	{"archived_items", "archived_events", "kept_events", "files"}; nothing is written when `dry_run` is true.
 	"""
 	L = M._submod("ledger")
@@ -154,7 +154,11 @@ def _archive_ledger_locked(cutoff_ep, dry_run=False):
 		max_id[k] = max(max_id[k], nid)
 		e = ev.get("event")
 		key = (k, nid)
-		if e in ("add", "reopen"):
+		if e == "ask":
+			state[key] = "conversation"  # author conversations stay available for follow-ups
+		elif state.get(key) == "conversation":
+			continue
+		elif e in ("add", "reopen"):
 			state[key] = "open"
 			closed_ts.pop(key, None)
 		elif e in ("done", "answer", "superseded"):
@@ -185,8 +189,8 @@ def _archive_ledger_locked(cutoff_ep, dry_run=False):
 			key = (k, int(nid)) if (k in ("t", "q") and nid is not None) else None
 		except (TypeError, ValueError):
 			key = None
-		# The bookmarked archive can be found from the live ledger without scanning every archive on panel refresh.
-		if key in arch_keys and not (k == "q" and ev["event"] == "bookmark"):
+		# Keep author metadata available even when the question's conversation is archived.
+		if key in arch_keys and not (k == "q" and ev["event"] in ("bookmark", "read")):
 			ym = _month_of(closed_ts.get(key) or ev.get("ts"))
 			grouped.setdefault(ym, []).append(ev)
 			arch_ev_count += 1
@@ -208,6 +212,7 @@ def _archive_ledger_locked(cutoff_ep, dry_run=False):
 			arch_dir = os.path.join(os.path.dirname(lp) or M.REPO, "archive")
 			written = _append_jsonl_groups(arch_dir, "ledger", grouped)
 			_atomic_write_lines(lp, final_rows, L.ledger_damaged_lines())
+			M._submod("question_topics").refresh(events, archived=(n for kind, n in arch_keys if kind == "q"))
 			L.write_view("t")
 			L.write_view("q")
 			return written

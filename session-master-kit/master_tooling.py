@@ -297,6 +297,9 @@ def _brief_rule_kinds(kind):
 	return rules.parse_kinds(kind)
 
 
+LOW_INSTRUCTIONS = []	# lines quoting the low-reserve instructions of the providers below their floor (set by _recommend_brief)
+
+
 def _recommend_brief(provider, model, tasks, kind, previous=None):
 	"""Select a provider and model within task bindings, tier constraints and cached quota, with evidence for the first kind."""
 	kind = (kind or "").lower().split(",")[0] or (task_category(tasks) if tasks else None)
@@ -309,7 +312,11 @@ def _recommend_brief(provider, model, tasks, kind, previous=None):
 	master = session_provider() or P.env_provider_hint() or (read_lock() or {}).get("provider") or P.DEFAULT_PROVIDER
 	settings = P.saved_settings(STATE, CONFIG)
 	pq = _submod("provider_quota")
-	order, quotas = ([provider], {}) if provider else pq.cached_order(STATE, CONFIG, settings, master)
+	notes = []
+	order, quotas = ([provider], {}) if provider else pq.cached_order(STATE, CONFIG, settings, master, kind=kind, notes=notes)
+	LOW_INSTRUCTIONS[:] = [n for n in notes if "low-reserve instructions: " in n]
+	for note in notes:
+		print(f"# master.py brief: {note}" + (f"; next eligible: {order[0]}" if order and ("reserved" in note or "below" in note and "low-reserve" not in note) else ""), file=sys.stderr)
 	tiers = P.model_tiers(CONFIG, settings)
 	if not provider and model and model not in ("top", "deep", "mid", "light"):
 		target = P.infer_provider_from_model(model)
@@ -327,11 +334,13 @@ def _recommend_brief(provider, model, tasks, kind, previous=None):
 		order = [p for p in order if (rules.get(p) or {}).get("complexity", P.provider(p).DEFAULT_RULE.get("complexity"))
 		         in ("high", "very_high")]
 	if not order:
-		sys.exit("brief: no eligible provider with quota remaining for this job")
+		sys.exit("brief: no eligible provider with quota remaining for this job" + "".join(f"\n  {n}" for n in notes))
 	if provider:
 		return provider, request
 	feedback = _submod("model_feedback")
-	rows = feedback.supported(feedback.table(kind)) if kind else []
+	project = ((PROJECTS.selected or "home") if PROJECTS else None)
+	table, label = feedback.project_table(kind, project) if kind else ([], "")
+	rows = feedback.supported(table)
 	best = None
 	for p in order:
 		if quotas.get(p, {}).get("status") == "unknown" and p not in P.LOCAL_PROVIDERS and quotas.get(order[0], {}).get("status") == "ok":
@@ -351,10 +360,10 @@ def _recommend_brief(provider, model, tasks, kind, previous=None):
 	if previous and previous[0] == p and not model:
 		chosen = previous[1]
 		best = next((r for r in rows if r["provider"] == p and r["model"] == chosen), None)
-	evidence = "too few runs"
+	evidence = label if label and not best else "too few runs"
 	if best:
 		mix = ", ".join(f"{n} {key}" for key, n in best["counts"].items())
-		evidence = f"{kind} quality {best['quality']:.0%} over {best['judged']} judged runs ({mix})"
+		evidence = f"{kind} quality {best['quality']:.0%} over {best['judged']} judged runs ({mix})" + (f", {label}" if label else "")
 	print(f"# master.py brief: recommend {p} / {tiers[p].get(chosen, chosen)} by quality then quota "
 	      f"({evidence}, {pq.quota_label(p, quotas)})", file=sys.stderr)
 	return _brief_provider(p, tasks), chosen
@@ -797,6 +806,9 @@ def brief(job, model=None, board=None, owner=None, register=True, continues=None
 	if pit:
 		extra = "\n   PITFALLS (filled by master.py brief):\n" + "\n".join("   - " + p for p in pit) + "\n"
 		b = re.sub(r"(?m)^7\. REPORT:", lambda mm: extra.lstrip("\n") + "\n7. REPORT:", b, count=1)
+	if LOW_INSTRUCTIONS:
+		extra = "   LOW-RESERVE INSTRUCTIONS (follow them):\n" + "\n".join("   - " + n for n in LOW_INSTRUCTIONS) + "\n"
+		b = re.sub(r"(?m)^7\. REPORT:", lambda mm: extra + "\n7. REPORT:", b, count=1)
 	if key != "home":
 		b = PROJECTS.instructions(key) + b
 	left = sorted(set(re.findall(r"<[^<>\n]{2,60}>", b)))
@@ -1923,9 +1935,11 @@ def tooling_main(cmd, args):
 		parser.add_argument("number", metavar="N")
 		for flag, label in (("title", "T"), ("default", "D"), ("project", "NAME"), ("text", "QUESTION")):
 			parser.add_argument("--" + flag, metavar=label)
+		parser.add_argument("--picture", metavar="PATH", action="append", default=[], dest="pictures")
+		parser.add_argument("--add-picture", metavar="PATH", action="append", default=[], dest="add_pictures")
 		fields = vars(parser.parse_args(args))
 		number = fields.pop("number")
-		if not re.fullmatch(r"[Qq]?[0-9]+", number) or all(value is None for value in fields.values()):
+		if not re.fullmatch(r"[Qq]?[0-9]+", number) or all(value in (None, []) for value in fields.values()):
 			parser.error("provide a question number and at least one field to edit")
 		_submod("ledger").q_edit(item_number(number), **fields)
 	elif cmd in ("q-ask", "q-reply"):
@@ -1934,20 +1948,40 @@ def tooling_main(cmd, args):
 		if "--" in args:
 			cut = args.index("--")
 			args, literal = args[:cut], args[cut + 1:]
+		pictures = _picture_args(args, 'usage: master.py q-reply N [--picture PATH ...] "RESPONSE"') if cmd == "q-reply" else []
+		for flag in ("--project", "--topic" if cmd == "q-ask" else "--default"):
+			if _opt_value_missing(args, flag, lambda value: not value.startswith("--")):
+				sys.exit("missing value for " + flag)
 		project = _opt(args, "--project")
 		topic = _opt(args, "--topic") if cmd == "q-ask" else None
+		default = _opt(args, "--default") if cmd == "q-reply" else None
+		ask = cmd == "q-reply" and "--ask" in args
+		if ask:
+			args.remove("--ask")
+		if default is not None and not ask:
+			sys.exit("--default requires q-reply --ask.")
 		if any(a.startswith("--") for a in args):
 			sys.exit(f"Unknown option for {cmd}. Use -- before literal text.")
-		_submod("ledger").chat_write("reply" if n else "ask", n, " ".join(args + literal), project, topic=topic)
+		_submod("ledger").chat_write("reply" if n else "ask", n, " ".join(args + literal), project, topic=topic, ask=ask, default=default, pictures=pictures)
+	elif cmd == "q-read":
+		if not args or not re.fullmatch(r"[Qq]?[1-9][0-9]*", args[0]) or args[1:] not in ([], ["--undo"]):
+			sys.exit("usage: master.py q-read N [--undo]")
+		n, read = item_number(args[0]), len(args) == 1
+		_submod("ledger").set_question_read(n, read)
+		print(f"Q{n} marked as {'read' if read else 'unread'}")
 	elif cmd == "q-topic":
 		if len(args) != 2 or item_number(args[0]) is None:
 			sys.exit('usage: master.py q-topic N "LABEL"')
 		_submod("ledger").chat_write("set", item_number(args[0]), topic=args[1])
 	elif cmd == "q-export":
-		if len(args) != 1 or item_number(args[0]) is None:
-			sys.exit("usage: master.py q-export N")
+		usage = "usage: master.py q-export N [--auto on|off]"
+		auto = _opt(args, "--auto", usage=usage)
+		if len(args) != 1 or item_number(args[0]) is None or auto not in (None, "on", "off"):
+			sys.exit(usage)
 		try:
-			print(_submod("question_topics").export(item_number(args[0]))["message"])
+			topics, n = _submod("question_topics"), item_number(args[0])
+			result = topics.export(n) if auto is None else topics.set_auto(n, auto == "on")
+			print(result["message"])
 		except OSError as ex:
 			sys.exit(f"Could not export decisions: {ex}")
 	elif cmd == "q-review":
@@ -1985,7 +2019,10 @@ def tooling_main(cmd, args):
 		_submod("ledger").q_handled(dict.fromkeys(item_number(n) for n in args[0].split(",")), " ".join(args[1:]))
 	elif cmd == "q-done":
 		reason = args[2:] if args[1:2] == ["--"] else args[1:]
-		q_answer(item_number(args[0]), " ".join(reason).strip() or "closed", track=False)
+		reason = " ".join(reason).strip()
+		if reason and not reason.lower().startswith("closed by the master"):
+			reason = "Closed by the master: " + reason	# the reason stays visible in q-show, q-history and the closed list
+		q_answer(item_number(args[0]), reason or "closed", track=False)
 	elif cmd in ("q-history", "t-history", "q-reopen", "t-reopen") and args and args[0].lstrip("QqTt").isdigit():
 		k, act = cmd[0], cmd.split("-")[1]
 		n = int(args.pop(0).lstrip("QqTt"))
@@ -1995,11 +2032,15 @@ def tooling_main(cmd, args):
 			item_history(k, n)
 		else:
 			reason, note = _opt(args, "--reason"), _opt(args, "--note")	# 10.2.0
+			pictures = _picture_args(args, 'usage: master.py q-reopen N [--picture PATH ...] ["DETAILS"]') if k == "q" else []
+			if k == "q" and pictures and not args:
+				item_reopen(k, n, reason, note, pictures=pictures)
+				return True
 			if k == "q" and args:
 				default = _opt(args, "--default")
 				if not args or any(a.startswith("--") for a in args):
-					sys.exit('usage: master.py q-reopen N [--default TEXT] "DETAILS"')
-				item_reopen(k, n, reason, note, text=" ".join(args), default=default)
+					sys.exit('usage: master.py q-reopen N [--default TEXT] [--picture PATH ...] "DETAILS"')
+				item_reopen(k, n, reason, note, text=" ".join(args), default=default, pictures=pictures)
 				return True
 			if args:
 				sys.exit(f"usage: master.py {cmd} N [--reason {'|'.join(_submod('ledger').REWORK_REASONS)}] [--note TEXT]")
@@ -2017,7 +2058,7 @@ def tooling_main(cmd, args):
 	elif cmd == "ledger-import":
 		ledger_import()
 	elif cmd == "t-add":
-		usage = 'usage: master.py t-add --title "short title" [--source S] [--added YYYY-MM-DD] [--category C] [--batch ID] [--project NAME] [--only-provider PROVIDER] [--after DEPENDENCIES] "task"'
+		usage = 'usage: master.py t-add --title "short title" [--source S] [--added YYYY-MM-DD] [--category C] [--batch ID] [--project NAME] [--only-provider PROVIDER] [--after DEPENDENCIES] [--est DURATION] "task"'
 		literal = None
 		if "--" in args:	# everything after a bare "--" is task text, even if it starts with "-"
 			k = args.index("--")
@@ -2028,6 +2069,9 @@ def tooling_main(cmd, args):
 		project = _submod("ledger")._project_arg(project) if project else None
 		only_provider = _opt(args, "--only-provider", usage=usage)
 		after = _opt(args, "--after", usage=usage)
+		est = _opt(args, "--est", usage=usage)
+		if est and not re.fullmatch(r"[0-9][0-9a-zA-Z.]*", est):
+			sys.exit("usage: --est needs a duration such as 30m or 2h")
 		if only_provider and _submod("ledger")._only_provider_arg(only_provider) == "none":
 			sys.exit("usage: --only-provider needs a provider id (none only clears it with t-set)")
 		only_provider = _submod("ledger")._only_provider_arg(only_provider) if only_provider else None
@@ -2037,7 +2081,7 @@ def tooling_main(cmd, args):
 				sys.exit(missing_args_text(usage, title, args, "task text"))
 		elif not args or not title or args[0].startswith("-"):
 			sys.exit(missing_args_text(usage, title, args, "task text"))
-		t_add(" ".join(args), title, source, added, check_choice(category, _submod("ledger").T_CATEGORIES, "--category"), batch, project, only_provider, after=after)
+		t_add(" ".join(args), title, source, added, check_choice(category, _submod("ledger").T_CATEGORIES, "--category"), batch, project, only_provider, after=after, est=est)
 	elif cmd == "t-list":
 		project = _opt(args, "--project")	# 10.9.0
 		only_provider = _opt(args, "--only-provider")
@@ -2252,6 +2296,8 @@ def tooling_main(cmd, args):
 		sys.exit(_submod("work_sweep").cli(args))
 	elif cmd == "results":
 		sys.exit(_submod("job_results").cli(args))
+	elif cmd == "recurring":	# recurring task nudges of the task loop (recurring_nudges.py)
+		sys.exit(_submod("recurring_nudges").cli(args))
 	elif cmd == "maintenance":	# the periodic maintenance parts by hand (maintenance.py)
 		sys.exit(_submod("maintenance").cli(args))
 	elif cmd in ("heavy", "machine"):	# heavy runs and live masters of all projects on this machine (machine_runs.py)

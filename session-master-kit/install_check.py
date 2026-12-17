@@ -40,6 +40,9 @@ def load_modules(kit):
 	names = sorted(f for f in os.listdir(kit) if f.endswith(".py"))
 	prov = os.path.join(kit, "providers")
 	names += ["providers/" + f for f in sorted(os.listdir(prov), key=lambda f: (f != "base.py", f)) if f.endswith(".py")] if os.path.isdir(prov) else []
+	readers = os.path.join(kit, "readers")
+	if os.path.isdir(readers):
+		names.extend("readers/" + f for f in sorted(os.listdir(readers)) if f.endswith(".py"))
 	bad, sources = [], {}
 	for name in names:
 		try:
@@ -53,7 +56,7 @@ def load_modules(kit):
 	parts = [p.decode() + ".py" for p in re.findall(rb"(?m)^_include\(\"(\w+)\"\)", sources.get("master.py", b""))]
 	master = None
 	for name in sorted(names, key=lambda n: n != "master.py"):
-		if name in parts:
+		if name in parts or (name.startswith("readers/") and name != "readers/__init__.py"):
 			continue
 		mod_name = "smk_check_" + re.sub(r"\W", "_", name[:-3])
 		try:

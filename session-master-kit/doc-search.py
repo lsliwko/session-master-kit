@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """doc-search: section retrieval over markdown docs (SQLite FTS5, BM25, stdlib only, no server).
 
-Replaces whole-doc Reads: returns only the top matching sections.
+Returns the top matching documentation sections. For source definitions and references, use code-search.py show NAME or refs NAME.
 Root: --root, else $SESSION_MASTER_PROJECT_DIR or a provider alias, else the nearest directory with .git or a project-local provider folder, else the current directory.
 Indexing the home directory or one of its ancestors requires --force-root.
 
@@ -42,7 +42,22 @@ def _kit_loader():
 _KL = _kit_loader()
 PC = _KL.load("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"), shared=True)
 
-CHUNK = 1500  # soft split size for long sections (bytes)
+
+
+def _readers():
+    """Load the adjacent package once with the kit loader used by providers."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "readers", "__init__.py")
+    prev = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        return _KL.load("smk_readers_" + str(hash(path)), path, shared=True)
+    finally:
+        sys.dont_write_bytecode = prev
+
+
+READERS = _readers()
+
+DOCUMENT = READERS.get_reader("markdown")
 FRESH_SECONDS = 15  # q/section/toc run a quiet incremental index first when the last index is older than this (--no-index skips)
 STOP = set("a an and are as at be by do does for from how i in is it of on or the to what when where which who why with my we our you your can should this that there into use using need".split())
 
@@ -109,7 +124,7 @@ _CONF = PROJECTS.search_config(PROJECTS.current()) if PROJECTS else _load_kit_co
 STATE = PROJECTS.state if PROJECTS else _registry().state_dir(PROJECT, _CONF)
 RAG_DIR = PROJECTS.index(PROJECTS.current()) if PROJECTS else _registry().env_rag_dir() or os.path.join(STATE, "rag")	# 9.4.0: ONE index shared by the master and every agent
 CFG = _CONF.get("doc_search", {}) if isinstance(_CONF.get("doc_search", {}), dict) else {}
-DEFAULT_GLOBS = CFG.get("globs", _registry().instruction_files() + ["README.md", "docs/**/*.md"])
+DEFAULT_GLOBS = CFG.get("globs", _registry().instruction_files() + list(DOCUMENT.GLOBS))
 EXCLUDE = tuple(CFG.get("exclude", ["docs/agent-status/", "docs/open-questions.md", "docs/open-tasks.md"]))  # status files, master-only logs: noise
 
 
@@ -130,55 +145,6 @@ def connect(timeout=30):
     c.execute("create index if not exists chunks_path on chunks(path)")
     c.execute("create virtual table if not exists fts using fts5(heading, text, content='chunks', content_rowid='id', tokenize='porter unicode61')")
     return c
-
-
-def split_file(path):
-    """yield (l1, l2, heading_path, text) chunks."""
-    with open(path, encoding="utf-8", errors="replace") as f:
-        lines = f.read().split("\n")
-    stack = []  # (level, title)
-    cur_start, cur_head, buf = 1, os.path.basename(path), []
-    in_code = False
-    out = []
-
-    def flush(end):
-        """Close the section being collected at line END and add its chunks to the output."""
-        txt = "\n".join(buf).strip("\n")
-        if txt.strip():
-            out.extend(pieces(cur_start, end, cur_head, txt))
-
-    for i, ln in enumerate(lines, 1):
-        if ln.lstrip().startswith("```"):
-            in_code = not in_code
-        m = None if in_code else re.match(r"^(#{1,6})\s+(.*\S)\s*$", ln)
-        if m:
-            flush(i - 1)
-            lvl = len(m.group(1))
-            while stack and stack[-1][0] >= lvl:
-                stack.pop()
-            stack.append((lvl, m.group(2)))
-            cur_head = " > ".join(t for _, t in stack)
-            cur_start, buf = i, [ln]
-        else:
-            buf.append(ln)
-    flush(len(lines))
-    return out
-
-
-def pieces(l1, l2, head, txt):
-    """Split one section into chunks of about CHUNK bytes (at blank lines when possible); returns (l1, l2, heading, text) tuples."""
-    if len(txt) <= CHUNK * 1.4:
-        return [(l1, l2, head, txt)]
-    res, cur, cur_len, start = [], [], 0, l1
-    for k, ln in enumerate(txt.split("\n")):
-        cur.append(ln)
-        cur_len += len(ln) + 1
-        if cur_len >= CHUNK and (ln.strip() == "" or cur_len >= CHUNK * 1.4):
-            res.append((start, l1 + k, head, "\n".join(cur)))
-            start, cur, cur_len = l1 + k + 1, [], 0
-    if "".join(cur).strip():
-        res.append((start, l2, head, "\n".join(cur)))
-    return res
 
 
 def find_files(root, globs):
@@ -237,7 +203,9 @@ def _index_files(c, a, root, force_root, quiet, paths, allow_path):
             reused += 1
             continue
         drop(c, rel)
-        for l1, l2, head, txt in split_file(p):
+        with open(p, encoding="utf-8", errors="replace") as stream:
+            source = READERS.Source(rel, stream.read())
+        for l1, l2, head, txt in DOCUMENT.parse(source).chunks:
             cur = c.execute("insert into chunks(path,l1,l2,heading,text) values(?,?,?,?,?)", (rel, l1, l2, head, txt))
             c.execute("insert into fts(rowid,heading,text) values(?,?,?)", (cur.lastrowid, head, txt))
             n_chunks += 1

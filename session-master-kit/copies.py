@@ -1189,7 +1189,23 @@ def _test_counts(log):
 	return "%s PASS, %s FAIL" % found[-1] if found else ""
 
 
-def _report_tests(job, target, argv, out, det=None):
+def _record_check(attempt, ok, text):
+	"""Add one "check" event per task of the batch for a test run: scope (default pack or targeted), outcome and batch id.
+
+	The event names every job of the batch and never one culprit: a failing batch is a result of the whole batch."""
+	try:
+		led = M._submod("ledger")
+		jobs = attempt["jobs"]
+		tasks = {int(x) for e in M.read_procs() if e.get("kind") == "agent" and any(j in (e.get("agent"), e.get("agent_id")) for j in jobs)
+		         for x in e.get("tasks") or [] if str(x).lstrip("Tt").isdigit()}
+		if tasks and led.ledger_mode():
+			led.ledger_append([{"kind": "t", "id": n, "event": "check", "batch": attempt["batch"], "scope": attempt["scope"],
+			                    "outcome": "passed" if ok else "failed", "jobs": list(jobs), "tests": text} for n in sorted(tasks)])
+	except Exception as ex:
+		print("check event not recorded: %s" % ex, file=sys.stderr)
+
+
+def _report_tests(job, target, argv, out, det=None, attempt=None):
 	"""Run the tests for JOB; return (passed, "PASS (counts)" / "FAIL (counts)" text, or "" when no tests are configured).
 
 	A failure always prints the log tail through OUT; the passing line goes through DET (verbose output only, default OUT).
@@ -1200,6 +1216,8 @@ def _report_tests(job, target, argv, out, det=None):
 	ok, log, last = run_tests(target, argv, job)
 	counts = _test_counts(log)
 	text = ("PASS" if ok else "FAIL") + (" (%s)" % counts if counts else "")
+	if attempt:
+		_record_check(attempt, ok, text)
 	if ok:
 		det("  tests: %s (%s; log %s)" % ("PASS", " ".join(argv), log))
 	else:
@@ -1303,7 +1321,7 @@ def merge_one(job, target, argv, opts, reg, out):
 				det("%s: %s earlier, now resolved" % (job, "had conflicts" if last["state"] == "conflict" else "tests failed"))
 				tested = ""
 				if not opts["test_end"]:
-					ok, tested = _report_tests(job, target, argv, out, det)
+					ok, tested = _report_tests(job, target, argv, out, det, opts.get("attempt"))
 					if not ok:
 						update_registry(job, {"merge": dict(last, state="tests-failed", conflicts=[], ts=_now())})
 						raise MergeStop("%s: tests fail after the resolution; fix them, then run the same command again" % job)
@@ -1340,7 +1358,7 @@ def merge_one(job, target, argv, opts, reg, out):
 	det("  applied to %s" % target)
 	tested = ""
 	if not opts["test_end"]:
-		ok, tested = _report_tests(job, target, argv, out, det)
+		ok, tested = _report_tests(job, target, argv, out, det, opts.get("attempt"))
 		if not ok:
 			update_registry(job, {"merge": dict(rec, state="tests-failed")})
 			raise MergeStop("%s: tests fail after applying it; fix them in the target, then run the same command again" % job)
@@ -1378,12 +1396,15 @@ def merge_copies(jobs, target=None, test=None, no_test=False, test_end=False, dr
 			if owner:
 				raise MergeStop("BLOCKED (master lock): merge-copies is master-only. Master is %s." % owner)
 		argv = None if no_test else test_argv(test if test is not None else _cfg().get("test"))
+		scope = "targeted"
 		if not argv and not no_test and not dry and os.path.isfile(os.path.join(tgt, "tests", "test-kit.sh")):
+			scope = "default"
 			if shutil.which("bash"):
 				argv, test_end = ["bash", os.path.join("tests", "test-kit.sh"), "--summary"], True	# summary-only run once after the last copy
 			elif verbose:
 				out("  tests: tests/test-kit.sh skipped (bash not found)")
-		opts = {"force": force, "dry": dry, "test_end": test_end, "verbose": verbose, "keep_both": keep_both}
+		attempt = {"batch": time.strftime("%Y%m%d-%H%M%S-") + os.urandom(2).hex(), "scope": scope, "jobs": list(jobs)}
+		opts = {"force": force, "dry": dry, "test_end": test_end, "verbose": verbose, "keep_both": keep_both, "attempt": attempt}
 		out("merge-copies into %s%s: %s" % (tgt, " (dry run)" if dry else "", ", ".join(jobs)))
 		if not argv and not dry and verbose:
 			out("  tests: none (pass --test CMD or set copies.test in the config)")
@@ -1405,7 +1426,7 @@ def merge_copies(jobs, target=None, test=None, no_test=False, test_end=False, dr
 			out("dry run: %d of %d cop%s would not apply cleanly; nothing written" % (bad, len(jobs), "y" if len(jobs) == 1 else "ies"))
 			return 1 if bad else 0
 		if test_end and argv:
-			ok, tested = _report_tests("merge-copies", tgt, argv, out, out if verbose else (lambda line: None))
+			ok, tested = _report_tests("merge-copies", tgt, argv, out, out if verbose else (lambda line: None), attempt)
 			if not ok:
 				raise MergeStop("tests fail after the last copy; fix them in the target")
 			if not verbose:

@@ -188,6 +188,10 @@ def _run(opts, queued=()):
 	rules = b"" if follow_up else _ground_rules(outputs)
 	work.mkdir(parents=True, exist_ok=True)
 	index.mkdir(parents=True, exist_ok=True)
+	try:	# keep the earlier run's selected files before the report and log are cleared; never blocks the launch
+		M._submod("job_results").keep_run(opts.job, work)
+	except (OSError, ValueError) as exc:
+		print(f"results: earlier run not kept: {exc}", file=sys.stderr)
 	env = _environment(root, work, index)
 	if M.PROJECTS:
 		env["SESSION_MASTER_PROJECT_ID"] = key

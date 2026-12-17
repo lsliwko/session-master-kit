@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -110,6 +111,77 @@ class QuestionPictures(unittest.TestCase):
             with patch.object(QP, "_check_picture", return_value=("image/png", len(PNG))):
                 with self.assertRaisesRegex(ValueError, "picture changed during read"):
                     QP.read(str(path))
+
+
+class QuestionRounds(unittest.TestCase):
+    """Split resolved pictures into new and earlier ones from recorded events."""
+
+    def setUp(self):
+        """One project folder with three pictures."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.project = str(Path(temp.name).resolve())
+        for name, extra in (("a.png", b""), ("b.png", b"b"), ("c.png", b"c")):
+            Path(self.project, name).write_bytes(PNG + extra)
+        self.found = [(row, path) for row, path in QP.entries(self.project, "", ["a.png", "b.png", "c.png"])]
+        self.addCleanup(QP._roots.cache_clear)
+
+    def run_split(self, events, epoch=lambda ts: None):
+        """Names of the new and the earlier pictures."""
+        new, earlier, number = QP.split(self.project, self.found, events, epoch)
+        return [r["name"] for r in new], [r["name"] for r in earlier], number
+
+    def snap(self, *names):
+        """Recorded state of the named pictures."""
+        return QP.snapshot(self.project, "", list(names))
+
+    def test_no_events_and_no_author_message(self):
+        """Everything is new before the first answer and when no event is known."""
+        self.assertEqual(self.run_split([]), (["a.png", "b.png", "c.png"], [], 1))
+        self.assertEqual(self.run_split([{"event": "add"}, {"event": "reply"}])[:2], (["a.png", "b.png", "c.png"], []))
+
+    def test_recorded_state_decides(self):
+        """Only content absent from the baseline state is new; a newer master run moves the baseline."""
+        events = [{"event": "add"}, {"event": "answer", "snap": self.snap("a.png", "b.png")}, {"event": "reopen"}]
+        self.assertEqual(self.run_split(events), (["c.png"], ["a.png", "b.png"], 2))
+        events += [{"event": "answer", "snap": self.snap("a.png", "b.png", "c.png")}, {"event": "reopen"}, {"event": "reply"}]
+        self.assertEqual(self.run_split(events), ([], ["a.png", "b.png", "c.png"], 3))
+        Path(self.project, "a.png").write_bytes(PNG + b"changed")
+        self.assertEqual(self.run_split(events)[:2], (["a.png"], ["b.png", "c.png"]))
+
+    def test_answered_round_stays_and_rounds_are_numbered(self):
+        """A trailing author message does not change which master run is the newest one."""
+        events = [{"event": "add"}, {"event": "answer", "snap": self.snap("a.png")}, {"event": "reopen"},
+                  {"event": "followup", "snap": self.snap("a.png", "b.png", "c.png")}]
+        new, earlier, number = self.run_split(events)
+        self.assertEqual((new, earlier, number), (["b.png", "c.png"], ["a.png"], 2))
+
+    def test_explicit_names_and_missing_files(self):
+        """Explicit pictures after the baseline are new; unavailable ones are never new unless named."""
+        snap = self.snap("a.png", "b.png", "c.png")
+        events = [{"event": "add"}, {"event": "answer", "snap": snap}, {"event": "reopen", "pictures": [str(Path(self.project, "b.png")), 5, "../x.png"]}]
+        self.assertEqual(self.run_split(events)[:2], (["b.png"], ["a.png", "c.png"]))
+        Path(self.project, "c.png").unlink()
+        found = list(QP.entries(self.project, "", ["a.png", "b.png", "c.png"]))
+        new, earlier, _ = QP.split(self.project, found, events[:2] + [{"event": "reply"}], lambda ts: None)
+        self.assertEqual(([r["name"] for r in new], [r["name"] for r in earlier]), ([], ["a.png", "b.png", "c.png"]))
+
+    def test_file_time_fallback(self):
+        """Without a recorded state the modification time against the baseline time decides."""
+        old = time.time() - 1000
+        for name in ("a.png", "b.png"):
+            os.utime(Path(self.project, name), (old, old))
+        events = [{"event": "add"}, {"event": "answer", "ts": "T"}, {"event": "reopen"}]
+        self.assertEqual(self.run_split(events, lambda ts: time.time() - 500)[:2], (["c.png"], ["a.png", "b.png"]))
+        self.assertEqual(self.run_split(events)[:2], (["a.png", "b.png", "c.png"], []), "unknown time: all new")
+
+    def test_snapshot_records_path_size_and_hash(self):
+        """Snapshots hold project-relative paths, sizes and content hashes, and skip missing files."""
+        rows = QP.snapshot(self.project, "see a.png and gone.png", ["b.png"])
+        self.assertEqual([r["p"] for r in rows], ["a.png", "b.png"])
+        self.assertTrue(all(r["s"] > 8 and len(r["h"]) == 20 for r in rows))
+        self.assertIsNone(QP._content_id(str(Path(self.project, "gone.png"))))
+        self.assertEqual(QP._relative(self.project, "/elsewhere/x.png"), "/elsewhere/x.png")
 
 
 if __name__ == "__main__":

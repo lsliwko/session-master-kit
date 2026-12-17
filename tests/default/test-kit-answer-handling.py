@@ -138,6 +138,34 @@ class AnswerHandling(unittest.TestCase):
 		self.assertIn("archived 1 closed item", self.cli("archive-state", "--only", "ledger", "--older-than", 0))
 		self.assertEqual(len(self.ledger.unhandled_answers()), 12)
 
+	def test_reopen_or_ask_after_an_answer_is_not_reported(self):
+		"""An answer followed by a q-reopen or a q-reply --ask is not outstanding; a new answer after it is, until handled."""
+		self.cli("claim", "boss")
+		n = self.add("Reopen me")
+		warned = lambda: [l for l in self.cli("q-list").splitlines() if l.startswith("ANSWERED, NOT HANDLED")]
+		self.request(f"/{n}/answer", {"answer": "First"})
+		self.assertEqual(len(self.ledger.unhandled_answers()), 1)
+		self.assertEqual(len(warned()), 1)
+		self.cli("q-reopen", n, "Please decide again")
+		self.assertEqual(self.ledger.unhandled_answers(), [])
+		self.assertEqual(warned(), [])
+		self.request(f"/{n}/answer", {"answer": "Second"})
+		self.assertEqual([e["text"] for e in self.ledger.unhandled_answers()], ["Second"])
+		self.assertEqual(len(warned()), 1)
+		self.cli("q-handled", n)
+		self.assertEqual(self.ledger.unhandled_answers(), [])
+		self.assertEqual(warned(), [])
+		answer = lambda i, ref: {"kind": "q", "id": i, "event": "answer", "text": "A" + ref, "answer_id": ref, "answer_title": "T"}
+		ask = {"kind": "q", "id": 7, "event": "reply", "text": "decide again", "ask": True}
+		plain = {"kind": "q", "id": 7, "event": "reply", "text": "just a note"}
+		base = [{"kind": "q", "id": 7, "event": "add", "title": "T"}, answer(7, "a1")]
+		other = [{"kind": "q", "id": 8, "event": "add", "title": "U"}, answer(8, "b1")]
+		texts = lambda rows: sorted(e["text"] for e in self.ledger.unhandled_answers(rows))
+		self.assertEqual(texts(base + other), ["Aa1", "Ab1"])
+		self.assertEqual(texts(base + [plain] + other), ["Aa1", "Ab1"])
+		self.assertEqual(texts(base + [ask] + other), ["Ab1"])
+		self.assertEqual(texts(base + [ask, answer(7, "a2")]), ["Aa2"])
+
 	def test_reminder_age_fence_and_unread_post(self):
 		"""Check reminder age, master ownership, repeat limits and recovery from a missed inbox post."""
 		self.cli("claim", "first")

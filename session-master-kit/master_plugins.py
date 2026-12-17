@@ -33,7 +33,7 @@ BUILTIN_COMMANDS = frozenset((
 	# 10.9.0
 	"t-pause", "t-resume", "context-tune",
 	# 10.10.0
-	"t-prerelease", "t-postrelease", "t-block", "t-release", "t-project", "q-project", "push-record", "push-check", "t-provider-check", "compact-ready", "copy", "copies", "copy-refresh", "merge-copies", "sweep-work", "maintenance",
+	"t-prerelease", "t-postrelease", "t-block", "t-release", "t-project", "q-project", "push-record", "push-check", "t-provider-check", "compact-ready", "copy", "copies", "copy-refresh", "merge-copies", "sweep-work", "maintenance", "recurring",
 	"heavy", "machine", "helper", "rules", "handover-refresh", "ci-timings-import"))
 _PLUGIN_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _PLUGIN_EVENT_CUSTOM = re.compile(r"^plugin\.[A-Za-z][A-Za-z0-9_]*\.[a-z][a-z0-9_]*$")	# 10.1.0: api.emit / api.on custom events

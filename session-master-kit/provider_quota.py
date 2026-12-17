@@ -217,6 +217,150 @@ def clear_quota_override(state_dir, provider):
 	return True, f"cleared quota override for {prov}"
 
 
+RESERVE_STALE_HOURS = 24.0
+_LOW_FORM = re.compile(r"^\s*(only|not|use)\s*:\s*(.+?)\s*$", re.I)
+
+
+def parse_low_text(text):
+	"""Split low-reserve instructions into the forms the scorer applies and the rest.
+
+	Forms (one per line or separated by `;`): `only: art, video` (only these kinds of work may use the provider while it is low),
+	`not: code` (these kinds may not), `use: PROVIDER or MODEL` (leave the provider and prefer the named one). Any other text has no
+	effect on scoring; it is printed word for word in recommendations and briefs.
+	Returns {"only": [...], "not": [...], "use": [...], "rest": [text left over]}."""
+	out = {"only": [], "not": [], "use": [], "rest": []}
+	for part in re.split(r"[;\n]+", str(text or "")):
+		m = _LOW_FORM.match(part)
+		if not m:
+			if part.strip():
+				out["rest"].append(part.strip())
+			continue
+		key, value = m.group(1).lower(), m.group(2)
+		items = re.split(r"\s+or\s+", value, flags=re.I) if key == "use" else re.split(r",|\s+and\s+", value, flags=re.I)
+		out[key] += [i.strip().lower() for i in items if i.strip()]
+	return out
+
+
+def reserve_rules(config=None, settings=None):
+	"""Allowance reserves: {provider: {floor_pct, kinds, deny, use, text, hard_stop_pct, stale_hours, source}}.
+
+	One setting per provider. The config section `provider_quotas.reserve.<provider>` (`floor_pct`, `kinds`, optional `hard_stop_pct`,
+	`stale_hours`) is the default; the dashboard's Limits dialog (`provider_rules.<provider>.low_below_pct` and `low_instructions` in
+	SETTINGS) replaces its floor and, when it has text, its kinds. A dashboard value without text and without a config entry has no
+	effect. Entries that are not understood are ignored. Without any of them the result is empty and nothing changes."""
+	section = (config or {}).get("provider_quotas") if isinstance(config, dict) else None
+	raw = section.get("reserve") if isinstance(section, dict) else None
+	rules = {}
+	for prov, rule in (raw.items() if isinstance(raw, dict) else ()):
+		if not isinstance(rule, dict) or str(prov).strip().lower() not in P.PROVIDERS:
+			continue
+		try:
+			floor = max(0.0, min(100.0, float(rule["floor_pct"])))
+			stop = rule.get("hard_stop_pct")
+			stop = None if stop is None else max(0.0, min(100.0, float(stop)))
+			stale = float(rule.get("stale_hours", RESERVE_STALE_HOURS))
+		except (KeyError, TypeError, ValueError):
+			continue
+		kinds = rule.get("kinds") or []
+		kinds = [kinds] if isinstance(kinds, str) else kinds
+		rules[str(prov).strip().lower()] = dict(floor_pct=floor, hard_stop_pct=stop, stale_hours=stale, deny=[], use=[], text="",
+		                                        kinds=[str(k).strip().lower() for k in kinds if str(k).strip()], source="config")
+	dash = (settings or {}).get("provider_rules") if isinstance(settings, dict) else None
+	for prov, own in (dash.items() if isinstance(dash, dict) else ()):
+		prov = str(prov).strip().lower()
+		if prov not in P.PROVIDERS or not isinstance(own, dict) or type(own.get("low_below_pct")) not in (int, float):
+			continue
+		text = str(own.get("low_instructions") or "").strip()
+		rule = rules.get(prov)
+		if not text and not rule:
+			continue
+		rule = rule or dict(floor_pct=0.0, hard_stop_pct=None, stale_hours=RESERVE_STALE_HOURS, kinds=[], deny=[], use=[], text="", source="")
+		forms = parse_low_text(text)
+		rule.update(floor_pct=max(0.0, min(100.0, float(own["low_below_pct"]))), text=text, source="dashboard")
+		if text:
+			rule.update(kinds=forms["only"], deny=forms["not"], use=forms["use"])
+		rules[prov] = rule
+	return rules
+
+
+def _reset_text(quota, now):
+	"""Return ", resets in N days" for the reset time of a QUOTA snapshot, else ", no reset time known"."""
+	epoch = _parse_iso_epoch((quota or {}).get("resets_epoch") or (quota or {}).get("resets_at"))
+	if epoch is None or epoch <= now:
+		return ", no reset time known"
+	days = (epoch - now) / 86400.0
+	if days < 1:
+		return ", resets in %d hours" % max(1, round(days * 24))
+	days = int(round(days))
+	return ", resets in %d day%s" % (days, "" if days == 1 else "s")
+
+
+def reserve_state(provider, quota, rule, now):
+	"""Return (state, note): "low" (fresh reading below the floor), "ok", or "unsure" with the reason when the reading is missing,
+	older than the rule's `stale_hours`, or already past its reset (the reserve is then not applied)."""
+	q = quota if isinstance(quota, dict) else {}
+	rem = q.get("remaining_pct")
+	if rem is None:
+		return "unsure", f"{provider}: no allowance reading, reserve not applied"
+	reading = _parse_iso_epoch(q.get("reading_at"))
+	if reading is not None and now - reading > rule["stale_hours"] * 3600:
+		return "unsure", f"{provider}: reading is {int((now - reading) // 3600)} hours old, reserve not applied"
+	epoch = _parse_iso_epoch(q.get("resets_epoch") or q.get("resets_at"))
+	if epoch is not None and epoch <= now:
+		return "ok", ""
+	return ("low" if rem < rule["floor_pct"] else "ok"), ""
+
+
+def reserve_check(provider, quota, config=None, kind=None, now=None, rules=None):
+	"""Return (eligible, note) for a job of KIND on PROVIDER under the reserve rules (RULES, else those of CONFIG).
+
+	A provider below its floor is not eligible for general jobs, while a job of a designated kind (`only:`) stays eligible above the
+	hard stop; `not:` excludes only the listed kinds; `use:` excludes every kind; free text alone excludes nothing. A missing, stale or
+	already reset reading never excludes a provider: the note says so instead. Without a rule: (True, "")."""
+	prov = str(provider or "").strip().lower()
+	rule = (reserve_rules(config) if rules is None else rules).get(prov)
+	if not rule:
+		return True, ""
+	now = time.time() if now is None else float(now)
+	state, note = reserve_state(prov, quota, rule, now)
+	if state != "low":
+		return True, note
+	q = quota if isinstance(quota, dict) else {}
+	rem = q["remaining_pct"]
+	kind = str(kind or "").strip().lower()
+	head = f"{prov}: {rem:g}% left, below {rule['floor_pct']:g}%"
+	if kind and kind in rule["deny"]:
+		return False, f"{head}, not for {kind} work"
+	if rule["kinds"]:
+		if kind in rule["kinds"]:
+			stop = rule["hard_stop_pct"] if rule["hard_stop_pct"] is not None else resolve_thresholds(config)["block_below_pct"]
+			return rem > stop, ("" if rem > stop else f"{prov}: {rem:g}% left, at or below the hard stop of {stop:g}%")
+		return False, f"{prov}: {rem:g}% reserved for {', '.join(rule['kinds'])}{_reset_text(q, now)}"
+	if rule["use"]:
+		return False, f"{head}, use {' or '.join(rule['use'])}"
+	if rule["deny"] or (rule["text"] and rule["source"] == "dashboard"):
+		return True, ""
+	return False, f"{prov}: {rem:g}% reserved for nothing else{_reset_text(q, now)}"
+
+
+def low_line(provider, quota, rules, now):
+	"""Return the line that quotes the low-reserve instructions word for word while PROVIDER is below its floor, else ""."""
+	rule = (rules or {}).get(provider)
+	if not rule or not rule.get("text") or reserve_state(provider, quota, rule, now)[0] != "low":
+		return ""
+	return f"{provider} is low ({quota['remaining_pct']:g}% left, below {rule['floor_pct']:g}%), low-reserve instructions: {rule['text']}"
+
+
+def low_view(provider, quota, config, settings, now=None):
+	"""Return {"low_below_pct", "low_now"} of PROVIDER for the dashboard: the effective floor and a short "low now: 8 % left" mark."""
+	rule = reserve_rules(config, settings).get(provider)
+	if not rule:
+		return {"low_below_pct": None, "low_now": ""}
+	now = time.time() if now is None else float(now)
+	low = reserve_state(provider, quota, rule, now)[0] == "low"
+	return {"low_below_pct": rule["floor_pct"], "low_now": "low now: %g %% left" % quota["remaining_pct"] if low else ""}
+
+
 def resolve_thresholds(config=None, general_settings=None):
 	"""Quota thresholds from the defaults, then the `provider_quotas` config, then the dashboard settings."""
 	out = dict(DEFAULT_THRESHOLDS)
@@ -512,6 +656,8 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 				"window": win,
 				"resets_at": str(ov.get("resets_at") or ""),
 				"source": str(ov.get("source") or "manual"),
+				"reading_at": ov.get("updated_epoch"),
+				"resets_epoch": re_ep,
 				"detail": note or f"{rem:.0f}% {win} remaining (recorded {ov.get('updated_at') or ''})".strip(),
 			}
 
@@ -569,6 +715,8 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 		"used_7d_tokens": st["tokens_7d"],
 		"used_24h_usd": st["usd_24h"],
 		"used_7d_usd": st["usd_7d"],
+		"reading_at": probe.get("reading_at") if probe else None,
+		"resets_epoch": (probe.get("resets_epoch") or _parse_iso_epoch(probe.get("resets_at"))) if probe else None,
 		"has_override": bool(isinstance(ov, dict) and ov.get("remaining_pct") is not None),
 		"thresholds": thresholds,
 	}
@@ -635,8 +783,11 @@ def rank_providers_by_quota(providers, quotas, local_providers=None):
 	return sorted(providers, key=lambda p: provider_quota_rank_key(p, qmap.get(p), local_providers=local_providers))
 
 
-def cached_order(state, config, settings, master=None, backends=None, now=None):
-	"""Return usable providers and their snapshots in quota order. Helper backends have their own installation and enablement checks."""
+def cached_order(state, config, settings, master=None, backends=None, now=None, kind=None, notes=None):
+	"""Return usable providers and their snapshots in quota order. Helper backends have their own installation and enablement checks.
+
+	With `provider_quotas.reserve` configured, providers below their floor are left out for jobs of KIND (None = general work) and one
+	line per excluded or doubtful provider is appended to the list NOTES."""
 	pool = backends
 	if pool is None:
 		pool = [p for p in settings.get("enabled_providers") or [] if p in P.PROVIDERS]
@@ -653,9 +804,27 @@ def cached_order(state, config, settings, master=None, backends=None, now=None):
 		q = quotas.get(pid, {})
 		if q.get("status") == "exhausted":
 			continue
-		if backends is not None or pid == master or provider_usable(pid, state, config, settings, master, quota=q)[0]:
+		if backends is not None or pid == master or provider_usable(pid, state, config, settings, master, quota=q, reserve=False)[0]:
 			usable.append(pid)
-	return rank_providers_by_quota(usable, quotas), quotas
+	rules = reserve_rules(config, settings)
+	prefer = []
+	if rules:
+		now_ts = time.time() if now is None else now
+		kept = []
+		for pid in usable:
+			ok, note = reserve_check(pid, quotas.get(pid), config, kind, now_ts, rules)
+			quoted = low_line(pid, quotas.get(pid), rules, now_ts)
+			for line in (note, quoted):
+				if line and notes is not None:
+					notes.append(line)
+			if ok:
+				kept.append(pid)
+			elif rules[pid]["use"]:
+				prefer += [t for t in rules[pid]["use"] if t in P.PROVIDERS] + \
+				          [P.infer_provider_from_model(t) for t in rules[pid]["use"] if t not in P.PROVIDERS]
+		usable = kept
+	ranked = rank_providers_by_quota(usable, quotas)
+	return [p for p in dict.fromkeys(prefer) if p in ranked] + [p for p in ranked if p not in prefer], quotas
 
 
 def quota_label(pid, quotas):
@@ -676,7 +845,7 @@ def _provider_present(provider):
 		return False
 
 
-def provider_usable(provider, state_dir=None, config=None, general_settings=None, master_provider=None, now=None, quota=None):
+def provider_usable(provider, state_dir=None, config=None, general_settings=None, master_provider=None, now=None, quota=None, kind=None, reserve=True):
 	"""Return (True, "") when PROVIDER can run work now, else (False, reason). The one decision behind tasks bound to a provider.
 
 	Checks, in order: known provider; allowed by the Providers settings (follow-master-only: only the master's provider; an explicit list:
@@ -713,6 +882,9 @@ def provider_usable(provider, state_dir=None, config=None, general_settings=None
 			CACHE_ONLY[0] = prev
 	if isinstance(quota, dict) and quota.get("status") == "exhausted" and (quota.get("thresholds") or DEFAULT_THRESHOLDS).get("skip_exhausted", True):
 		return False, f"{prov} quota is used up ({quota.get('detail') or 'no quota left'})"
+	ok, note = reserve_check(prov, quota, config, kind, now, reserve_rules(config, settings)) if reserve else (True, "")
+	if not ok:
+		return False, f"{prov} allowance is held back: {note.split(': ', 1)[-1]}"
 	return True, ""
 
 

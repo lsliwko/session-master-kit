@@ -3,8 +3,10 @@
 A provider is "in use" when a session-ledger row shows activity within the last seven days. For each such
 provider the dashboard catalog entry must hold (a) a non-empty model list and (b) a remaining allowance
 (`quota.remaining_pct` is not None, which also covers a tokens/requests budget converted from a plan limit).
-Each gap opens exactly one improvement note in the append-only master improvement ledger; the note is closed
-with a `done` event as soon as the check passes again. Notes carry `self_test_key` ("<provider>:<gap>") for
+Each gap opens exactly one improvement note in the append-only master improvement ledger. A gap seen again only
+refreshes the note's last-seen time (or reopens the note it closed earlier); the note is closed with a `done` event after two
+healthy readings in a row. A provider without a catalogue entry is reported as unknown and its notes stay untouched; providers
+not in use stay quiet. Notes carry `self_test_key` ("<provider>:<gap>") for
 deduplication.
 """
 import json
@@ -33,6 +35,9 @@ IN_USE_DAYS = 7
 THROTTLE_SECONDS = 600
 GAPS = ("models", "allowance")
 STATE_FILE = "provider-self-test.json"
+LAST_SEEN_STEP = 3600	# a gap that is seen again refreshes last_seen of its note at most this often
+HEALTHY_TO_CLOSE = 2	# healthy readings in a row before a note is closed
+HEALTHY_STEP = 300	# readings closer together than this count as one
 OPEN_STATUSES = ("open", "doing", "blocked", "tasked")
 
 _DEFAULT_HINT = (	# a catalog entry's "quota_hint" (Provider.QUOTA_HINT) replaces this generic advice
@@ -149,9 +154,12 @@ def _locked(path, lock_path=None):
 
 
 def evaluate(catalog, stats_rows, notes_path, now=None, lock_path=None):
-	"""Run the self-test: open one note per new gap, close notes whose gap is fixed.
+	"""Run the self-test: keep one note per provider and gap, close it after two healthy readings.
 
-	Returns {"checked_at", "providers": [{"id", "status": "OK"|"GAP"|"UNUSED", "gaps", "notes": {gap: id}}], "changed"}.
+	A gap that is seen again only refreshes `last_seen` of its note (at most once per LAST_SEEN_STEP seconds) or reopens the
+	note it closed earlier. A used provider without a catalogue entry is UNKNOWN: its notes stay as they are. A provider that is
+	not in use stays quiet: no note is opened and its open notes are closed.
+	Returns {"checked_at", "providers": [{"id", "status": "OK"|"GAP"|"UNKNOWN", "gaps", "notes": {gap: id}}], "changed"}.
 	"""
 	now = time.time() if now is None else now
 	stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
@@ -160,45 +168,91 @@ def evaluate(catalog, stats_rows, notes_path, now=None, lock_path=None):
 	lock = _locked(notes_path, lock_path)
 	try:
 		rows = _read_rows(notes_path)
-		open_notes = {}
+		open_notes, closed_notes = {}, {}
 		for note in _replay(rows).values():
 			key = note.get("self_test_key")
-			if key and note.get("status", "open") in OPEN_STATUSES:
-				open_notes[key] = note["note_id"]
+			if not key:
+				continue
+			if note.get("status", "open") in OPEN_STATUSES:
+				open_notes[key] = note
+			elif note.get("status") == "done":
+				closed_notes[key] = note
 		changed = False
 		out = []
+
+		def write(row):
+			"""Append ROW to the ledger and to the rows in memory."""
+			_append(notes_path, row)
+			rows.append(row)
+
 		for pid in sorted(set(in_use) | {k.split(":")[0] for k in open_notes}):
 			entry = by_id.get(pid)
 			used = pid in in_use
-			gaps = check_provider(entry) if (entry and used) else []
+			if used and not entry:
+				out.append({"id": pid, "status": "UNKNOWN", "gaps": [], "notes": {g: open_notes["%s:%s" % (pid, g)]["note_id"]
+				            for g in GAPS if "%s:%s" % (pid, g) in open_notes}})
+				continue
+			gaps = check_provider(entry) if used else []
 			notes = {}
 			for gap in GAPS:
 				key = "%s:%s" % (pid, gap)
+				note = open_notes.get(key)
 				if gap in gaps:
-					if key not in open_notes:
+					if note is None and key in closed_notes:
+						ident = closed_notes[key]["note_id"]
+						write({"ts": stamp, "note_id": ident, "event": "reopen", "status": "open", "master": "provider-self-test",
+						       "last_seen": stamp, "last_seen_epoch": now, "healthy_readings": 0})
+						changed = True
+					elif note is None:
 						ident = _next_id(rows)
 						title, details, expected, rec = _note_text(entry, pid, gap)
-						row = {"ts": stamp, "note_id": ident, "event": "add", "status": "open", "created_at": stamp,
+						write({"ts": stamp, "note_id": ident, "event": "add", "status": "open", "created_at": stamp,
 						       "provider": pid, "provider_label": entry.get("label") or pid, "master": "provider-self-test",
 						       "kind": "improvement", "priority": "medium", "title": title, "details": details,
-						       "expected": expected, "recommendation": rec, "self_test_key": key}
-						_append(notes_path, row)
-						rows.append(row)
-						open_notes[key] = ident
+						       "expected": expected, "recommendation": rec, "self_test_key": key,
+						       "last_seen": stamp, "last_seen_epoch": now, "healthy_readings": 0})
 						changed = True
-					notes[gap] = open_notes[key]
-				elif key in open_notes:
-					ident = open_notes.pop(key)
-					row = {"ts": stamp, "note_id": ident, "event": "done", "status": "done", "master": "provider-self-test",
-					       "result": "self-test passes again (%s)" % ("provider no longer in use" if not used else "gap fixed")}
-					_append(notes_path, row)
-					rows.append(row)
-					changed = True
+					else:
+						ident = note["note_id"]
+						fields = {}
+						if note.get("healthy_readings"):
+							fields["healthy_readings"] = 0
+						if now - _num(note.get("last_seen_epoch")) >= LAST_SEEN_STEP:
+							fields.update(last_seen=stamp, last_seen_epoch=now)
+						if fields:
+							write(dict(fields, ts=stamp, note_id=ident, event="update", master="provider-self-test"))
+							changed = True
+					notes[gap] = ident
+				elif note is not None:
+					ident = note["note_id"]
+					count = int(_num(note.get("healthy_readings")))
+					if not used:
+						write({"ts": stamp, "note_id": ident, "event": "done", "status": "done", "master": "provider-self-test",
+						       "result": "self-test passes again (provider no longer in use)"})
+						changed = True
+					elif now - _num(note.get("healthy_epoch")) >= HEALTHY_STEP:
+						if count + 1 >= HEALTHY_TO_CLOSE:
+							write({"ts": stamp, "note_id": ident, "event": "done", "status": "done", "master": "provider-self-test",
+							       "result": "self-test passes again (gap fixed, %d healthy readings)" % HEALTHY_TO_CLOSE})
+						else:
+							write({"ts": stamp, "note_id": ident, "event": "update", "master": "provider-self-test",
+							       "healthy_readings": count + 1, "healthy_epoch": now})
+						changed = True
+					if used:
+						notes[gap] = ident
 			if used:
 				out.append({"id": pid, "status": "GAP" if gaps else "OK", "gaps": gaps, "notes": notes})
 	finally:
 		lock.close()
 	return {"checked_at": stamp, "providers": out, "changed": changed}
+
+
+def _num(value):
+	"""Return VALUE as a float, 0.0 when it is missing or not a number."""
+	try:
+		return float(value or 0)
+	except (TypeError, ValueError):
+		return 0.0
 
 
 def lines(result):
@@ -207,6 +261,8 @@ def lines(result):
 	for p in result.get("providers", []):
 		if p["status"] == "OK":
 			out.append("%s OK" % p["id"])
+		elif p["status"] == "UNKNOWN":
+			out.append("%s UNKNOWN (no catalogue entry)" % p["id"])
 		else:
 			out.append("%s %s" % (p["id"], " ".join("GAP %s (%s)" % (g, p["notes"].get(g, "?")) for g in p["gaps"])))
 	return out

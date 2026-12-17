@@ -216,6 +216,73 @@ class Conversations(unittest.TestCase):
 		for name in ("q-ask", "q-reply", "q-reopen"):
 			self.assertIn(name, F.cli(name, "--help", check=True)[1])
 
+	def test_reply_asking_for_decision(self):
+		"""The explicit master prompt enters the author queue until the user answers."""
+		n = self.call("", {"text": "What is planned?"}, 201)["question_id"]
+		path = "/%d" % n
+		prompt = "Which format? (a) Brief (b) Detailed"
+		for args in (("--default", "b"), ("--ask", "--default", "--ask"), ("--ask",)):
+			self.assertNotEqual(F.cli("q-reply", n, *args, prompt)[0], 0)
+		self.assertEqual(self.call(path)["revision"], 1)
+		F.cli("q-reply", n, "--project", "Planning", "--ask", "--default", "b", prompt, check=True)
+		detail = self.call(path)
+		self.assertEqual((detail["open"], detail["turn"], detail["starter"]), (True, "author", "author"))
+		self.assertEqual((detail["question"], detail["default"], detail["options"]),
+		                 (prompt, "(b) Detailed", ["(a) Brief", "(b) Detailed"]))
+		rows = self.call()
+		self.assertEqual(next(q["question"] for q in rows["open"] if q["id"] == n), prompt)
+		self.assertNotIn(n, [q["id"] for q in rows["other"]])
+		self.assertIn(prompt, F.cli("q-list", "--project", "Planning", check=True)[1])
+		self.assertIn("OK = (b) Detailed", F.cli("q-asked", n, check=True)[1])
+		F.cli("q-edit", n, "--default", "a", check=True)
+		self.assertEqual(self.call(path)["default"], "(a) Brief")
+		self.assertIn("is not closed (nothing to reopen)", F.cli("q-reopen", n, "Duplicate?")[1])
+		self.call(path + "/answer", {"answer": "OK", "revision": detail["revision"]}, 409)
+		self.call(path + "/answer", {"answer": "OK"})
+		current = self.call(path)
+		self.assertEqual((current["open"], current["turn"]), (False, "master"))
+		self.assertEqual([m["text"] for m in current["messages"]], ["What is planned?", prompt, "OK"])
+		self.assertIn("q-reply %d" % n, F.cli("q-list", "--master", check=True)[1])
+
+	def test_reopen_author_reply(self):
+		"""A plain reply only hints, and reopening promotes the latest or a replacement prompt."""
+		n = self.call("", {"text": "Which format is available?", "project": "Planning"}, 201)["question_id"]
+		path = "/%d" % n
+		prompt = "Choose a format:\n(a) Brief\n(b) Detailed"
+		reply = F.cli("q-reply", n, prompt, check=True)[1]
+		self.assertEqual(sum("--ask" in line for line in reply.splitlines()), 1)
+		self.assertEqual(self.call(path)["turn"], "answered")
+		self.assertNotIn(n, [q["id"] for q in self.call()["open"]])
+		F.cli("q-reopen", n, check=True)
+		self.assertEqual(self.call(path)["question"], prompt)
+		self.call(path + "/followup", {"text": "Can it have both?"})
+		self.assertEqual(self.call(path)["turn"], "master")
+		reply = F.cli("q-reply", n, "The available formats are (a) Brief (b) Detailed.\nCompleted.", check=True)[1]
+		self.assertNotIn("--ask", reply)
+		F.cli("q-reopen", n, "--default", "b", "Which layout? (a) Grid (b) List", check=True)
+		self.assertEqual(self.call(path)["default"], "(b) List")
+		F.cli("q-answer", n, "b", check=True)
+		self.assertEqual((self.call(path)["open"], self.call(path)["turn"]), (False, "master"))
+
+	def test_author_prompt_order_and_task_wait(self):
+		"""Replay uses the latest asked date and releases a linked task on a follow-up."""
+		events = [
+			dict(kind="q", id=1, event="ask", title="Chat", text="Original", ts="2020-01-01"),
+			dict(kind="q", id=2, event="add", title="Older prompt", text="Other", ts="2020-02-01"),
+			dict(kind="q", id=1, event="reply", text="Choose?", ask=True, ts="2020-03-01"),
+			dict(kind="q", id=1, event="asked", date="2020-04-01"),
+			dict(kind="t", id=1, event="add", title="Task", text="Work", ts="2020-01-01"),
+			dict(kind="t", id=1, event="block", on=["Q1"], ts="2020-03-01"),
+		]
+		opened, _ = self.ledger.ledger_replay("q", events)
+		queue = sorted(opened, key=lambda b: (self.ledger.q_asked_dates(b)[1], self.ledger.q_num(b)))
+		self.assertEqual([self.ledger.q_num(b) for b in queue], [2, 1])
+		self.assertEqual(self.ledger.q_asked_dates(queue[-1]), ("2020-01-01", "2020-04-01"))
+		self.ledger._check_task_wait(events[-1], events[:-1])
+		followup = dict(kind="q", id=1, event="followup", text="Can we wait?")
+		released = self.ledger._question_releases(events, [followup])
+		self.assertEqual(released[1]["answers"], {1: "Can we wait?"})
+
 	def test_handover(self):
 		"""A handover checks both queues even if optional inbox, progress or stats helpers are unavailable."""
 		path = Path(F.SRC) / "examples" / "plugins" / "fast_handover.py"

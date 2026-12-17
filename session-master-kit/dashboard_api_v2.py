@@ -107,7 +107,7 @@ def _provider_list():
 
 def _check_ledger():
 	"""Discard both snapshots after a CLI write. Called with the memo lock held, before starting a read."""
-	stamp = D._file_sig(D.M.ledger_path(), D.M.q_path(), D.M.t_path())
+	stamp = D._file_sig(D.M.ledger_path(), D.M.q_path(), D.M.t_path(), D.M._submod("question_topics").state_path())
 	if stamp != _MEMO.get("ledger"):
 		_MEMO["ledger"] = stamp
 		_MEMO["snap"] = _MEMO["live"] = None
@@ -266,7 +266,7 @@ def _panel_providers(snap, _args):
 
 def _panel_task_groups(snap, _args):
 	"""Token use per task group."""
-	return {"rows": snap.get("tokens_by_task_group") or []}
+	return {"rows": snap.get("tokens_by_task_group") or [], "totals": snap.get("token_totals") or {}}
 
 
 def _panel_agents(snap, _args):
@@ -345,15 +345,16 @@ def _task_view(t):
 	except (TypeError, ValueError):
 		pct = 0
 	overdue, rem, est, init_est = bool(t.get("overdue")), t.get("remaining_seconds"), t.get("est_seconds"), t.get("initial_est_seconds")
-	color = ("danger" if overdue or state == "failed" else "warning" if state in ("blocked", "paused", "postrelease")
-	         else "success" if state in ("done", "review", "prerelease") else "blue" if state == "in_progress" else "secondary")
-	est_txt = fmt_dur(est) if est is not None else "no est"
+	similar = source == "similar"
+	color = ("danger" if overdue or state == "failed" else "warning" if state in ("blocked", "paused", "postrelease") else "purple" if state == "review"
+	         else "success" if state in ("done", "prerelease") else "blue" if state == "in_progress" else "secondary")
+	est_txt = ("~" + fmt_dur(est) + " from similar tasks") if similar else fmt_dur(est) if est is not None else "no est"
 	if init_est is not None and est is not None and init_est != est:
 		est_txt += f" (was {fmt_dur(init_est)})"
 	parts = [_row_project(t), "Est " + est_txt]
 	if t.get("paused") and state in ("in_progress", "review"):
 		parts.append("Paused in ledger")
-	if est and state not in ("done", "failed", "review"):
+	if est and not similar and state not in ("done", "failed", "review"):
 		try:
 			hint = D.M._submod("reporting").estimate_hint(t.get("category"), est)
 		except Exception:
@@ -366,11 +367,15 @@ def _task_view(t):
 		parts.append("Actual " + fmt_dur(t.get("elapsed_seconds") or 0))
 	else:
 		parts.append("Elapsed " + fmt_dur(t.get("elapsed_seconds") or 0))
-		if state != "review" and overdue and rem is not None:
+		if t.get("over_estimate") and state != "review":
+			parts.append("Over the estimate")
+		if similar:
+			pass
+		elif state != "review" and overdue and rem is not None:
 			parts.append("Overdue +" + fmt_dur(abs(rem)))
 		elif state != "review" and rem is not None:
 			parts.append("Rem " + fmt_dur(rem))
-		if state != "review" and t.get("eta_display") and t["eta_display"] != "—":
+		if state != "review" and not similar and t.get("eta_display") and t["eta_display"] != "—":
 			parts.append("ETA " + str(t["eta_display"]))
 	if t.get("agent_elapsed_s"):
 		active = t.get("agent_active_s")
@@ -391,8 +396,9 @@ def _task_view(t):
 		tokens = {"label": label, "title": "Total: %s tokens · source: %s" % (format(total, ","), src)}
 	chips = ([f"Q: {t['quality']}/5"] if t.get("quality") is not None else []) + \
 		([str(t["complexity"]).replace("_", " ")] if t.get("complexity") else [])
-	return {"progress": {"pct": pct, "text": "—" if source == "none" and not pct else f"{pct}%", "color": color,
-	                     "source": {"explicit": "reported", "time": "estimate-derived"}.get(source, "")},
+	return {"progress": {"pct": pct, "text": "—" if not pct and not t.get("started") else f"{pct}%", "color": color,
+	                     "source": {"explicit": "reported", "time": "estimate-derived", "similar": "similar"}.get(source, ""),
+	                     "over": bool(t.get("over_estimate"))},
 	        "parts": parts, "models": _task_models(t), "tokens": tokens, "chips": chips}
 
 
@@ -843,11 +849,11 @@ def get_tasks(_ctx, _query):
 	return _panel_tasks(_scope(_live_snapshot(), _query, {"tasks"}), [])
 
 
-def _find_question(qid, detail=None):
+def _find_question(qid, detail=None, *, include_exports=False):
 	"""Reload an open, answered or archived question by number."""
 	n = _parse_id(qid, "Q")
 	ledger = D.M._submod("ledger")
-	opened, answered, author, threads = ledger.question_snapshot(archive_ids=(n,))
+	opened, answered, author, threads = ledger.question_snapshot(archive_ids=(n,), include_exports=include_exports)
 	if detail is not None:
 		detail.update(threads.get(n, {}))
 	if n in author:
@@ -872,21 +878,26 @@ def _question_paths(thread):
 def get_question(_ctx, query, qid):
 	"""One question, its linked message text, picture metadata and available answer controls."""
 	thread = {}
-	block, is_open = _find_question(qid, thread)
+	block, is_open = _find_question(qid, thread, include_exports=query is not None)
 	ledger = D.M._submod("ledger")
 	impact = ledger.question_task_waits().get(D.M.q_num(block), ()) if is_open else ()
 	q = D._question_detail(block, impact)
 	if D.M.PROJECTS:
 		q["project_id"] = thread.get("project_id", "home")
-	q.update({key: thread[key] for key in ("starter", "turn", "messages", "revision", "bookmarked", "exchange_count", "answer_handled")})
+	q.update({key: thread[key] for key in ("starter", "turn", "messages", "revision", "bookmarked", "exchange_count", "answer_handled", "read")})
+	if "decision_export" in thread:
+		q["decision_export"] = thread["decision_export"]
 	if query is not None:
 		paths, cache = _question_paths(thread), {}
 		if paths is not None:
 			q["messages"] = [dict(msg, parts=paths.parts(msg["text"], cache)) for msg in q["messages"]]
 	q["fields"] = [f for f in q["fields"] if f["key"] != "Conversation"]
-	pictures = [row for row, _ in ledger.q_picture_entries(block, dimensions=True)]
+	found = list(ledger.q_picture_entries(block, dimensions=True))
+	pictures, earlier = [row for row, _ in found], []
 	if q["approval"]:
 		pictures.sort(key=lambda row: row.get("option", "Z"))
+	elif found:
+		pictures, earlier, q["picture_round"] = ledger.q_picture_split(block, found)
 	options = []
 	if is_open and not q["approval"]:
 		for opt in re.findall(r"\([a-z]\)\s*[^()\n;]+", q["question"], re.I)[:6]:
@@ -897,7 +908,8 @@ def get_question(_ctx, query, qid):
 		cli = "python3 -I session-master-kit/master.py " + command
 	can_bookmark = ledger.ledger_mode()
 	return dict(q, open=is_open, can_bookmark=can_bookmark, can_set_project=can_bookmark and not thread.get("archived"),
-	            has_pictures=bool(pictures), pictures=pictures, options=options, cli=cli)
+	            has_pictures=bool(found), pictures=pictures, earlier_pictures=earlier, earlier_picture_count=len(earlier),
+	            options=options, cli=cli)
 
 
 def get_question_picture(_ctx, query, qid, index):
@@ -1019,6 +1031,20 @@ def get_agent_output(_ctx, _query, name):
 	payload = D.agent_output(urllib.parse.unquote(name))
 	if not payload:
 		raise ApiError(404, "not_found", "unknown agent")
+	return payload
+
+
+def get_compactions(_ctx, query):
+	"""Compaction history of the master (session=master, default) or of a running sub-agent (session=agent:NAME), newest first, with limit; loaded on demand only."""
+	session = (query.get("session") or ["master"])[0]
+	if session != "master" and not (session.startswith("agent:") and 6 < len(session) <= 200):
+		raise ApiError(400, "bad_request", "session must be master or agent:<name>")
+	limit = (query.get("limit") or ["100"])[0]
+	if not re.fullmatch(r"[0-9]{1,4}", limit) or not 1 <= int(limit) <= 1000:
+		raise ApiError(400, "bad_request", "limit must be a number from 1 to 1000")
+	payload = D.compaction_history(session, int(limit))
+	if payload is None:
+		raise ApiError(404, "not_found", "no compaction history for this session")
 	return payload
 
 
@@ -1148,6 +1174,19 @@ def patch_question_bookmark(_ctx, body, qid):
 	return _result(*D._question_write("bookmark", D.M.q_num(block), bookmarked=body["bookmarked"]))
 
 
+def patch_question_read(_ctx, body, qid):
+	"""Set a read receipt for the displayed conversation revision."""
+	if set(body) != {"read", "revision"} or type(body["read"]) is not bool or type(body["revision"]) is not int:
+		raise ApiError(400, "bad_request", "Provide read as true or false and the current revision")
+	thread = {}
+	block, _ = _find_question(qid, thread)
+	if body["revision"] != thread["revision"]:
+		raise ApiError(409, "conflict", "Question changed. Read the latest messages before marking it.")
+	if thread["read"] is None:
+		raise ApiError(409, "conflict", "A read receipt is unavailable for this question.")
+	return _result(*D._question_write("read", D.M.q_num(block), revision=body["revision"], read=body["read"]))
+
+
 def post_question_action(_ctx, body, qid, action):
 	"""Check the visible turn here and again under the ledger lock in the writer."""
 	q = get_question(None, None, qid)
@@ -1163,15 +1202,15 @@ def post_question_action(_ctx, body, qid, action):
 			raise ApiError(400, "bad_request", "Provide a topic and the current revision")
 		return _result(*D._question_write("set", q["id"], revision=rev, topic=body["topic"]))
 	if action == "export" and q["topic"]:
-		if set(body) != {"revision"}:
-			raise ApiError(400, "bad_request", "Provide the current revision")
-		return _result(*D._question_write("export", q["id"], revision=rev))
+		if "revision" not in body or set(body) - {"revision", "auto"} or ("auto" in body and body["auto"] not in ("on", "off")):
+			raise ApiError(400, "bad_request", "Provide the current revision and optionally auto as on or off")
+		return _result(*D._question_write("export", q["id"], revision=rev, auto=body.get("auto")))
 	if q["starter"] == "author":
-		if action == "followup" and q["turn"] in ("answered", "closed") and not set(body) - {"text", "revision"}:
+		if action == "followup" and q["turn"] in ("author", "answered", "closed") and not set(body) - {"text", "revision"}:
 			return _result(*D._question_write(action, q["id"], body.get("text"), revision=rev))
 		if action == "close" and q["turn"] == "answered" and not set(body) - {"revision"}:
 			return _result(*D._question_write(action, q["id"], revision=rev))
-	elif q["open"]:
+	if q["open"]:
 		if action == "review" and q["approval"]:
 			if not {"action", "revision"} <= body.keys() or set(body) - {"action", "revision", "option", "note"}:
 				raise ApiError(400, "bad_request", "Provide a review action and the current revision")
@@ -1365,6 +1404,7 @@ ROUTES = (
 	("GET", r"/questions/" + _SEG + r"/file", get_question_file),
 	("POST", r"/questions/" + _SEG + r"/open-path", post_question_open_path),
 	("PATCH", r"/questions/" + _SEG + r"/bookmark", patch_question_bookmark),
+	("PATCH", r"/questions/" + _SEG + r"/read", patch_question_read),
 	("POST", r"/questions/" + _SEG + r"/(answer|close|followup|project|topic|review|export)", post_question_action),
 	("PATCH", r"/settings", patch_settings),
 	("PUT", r"/providers/" + _SEG + r"/quota", put_quota),
@@ -1373,6 +1413,7 @@ ROUTES = (
 	("POST", r"/providers/" + _SEG + r"/context-limits-seen", post_context_limits_seen),
 	("POST", r"/notes/" + _SEG + r"/comments", post_note_comment),
 	("GET", r"/inbox", get_inbox),
+	("GET", r"/compactions", get_compactions),
 	("GET", r"/agents/" + _SEG + r"/output", get_agent_output),
 	("GET", r"/agents/" + _SEG + r"/messages", get_agent_messages),
 	("POST", r"/agents/" + _SEG + r"/messages", post_agent_message),

@@ -660,13 +660,18 @@ class GptProvider(Provider):
 		kind = record.get("type")
 		payload = record.get("payload")
 		payload = payload if isinstance(payload, dict) else {}
+		if kind == "event_msg" and payload.get("type") == "token_count":
+			info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
+			u = info.get("last_token_usage")
+			if isinstance(u, dict) and u.get("input_tokens"):	# context of one request: the sizes around a compaction come from its neighbours
+				return None, {"context": self.P._inclusive_input(u.get("input_tokens"), u.get("cached_input_tokens"))[0]}
 		if kind == "compacted" or (kind == "response_item" and payload.get("type") == "compaction"):
 			link = payload.get("compaction_response_id" if kind == "compacted" else "id")
 			return link if isinstance(link, str) else None, self._compaction_detail(record.get("timestamp"))
 		return None
 
-	def compaction_summary(self, project_dir, session_id, path=None, log_path=None):
-		"""Count compaction records in the Codex rollout for this session."""
+	def compaction_events(self, project_dir, session_id, path=None, log_path=None):
+		"""List the compaction records of the Codex rollout; sizes come from the nearest token counts and are approximate."""
 		if not path or not os.path.isabs(path):
 			folder = self._sessions_dir()
 			if folder and path:
@@ -678,14 +683,20 @@ class GptProvider(Provider):
 		if path:
 			rows = self._compaction_records(path, self._compaction_row)
 			if rows is not None:
-				events = {}
+				events, last, waiting = {}, None, []
 				for idx, (link, detail) in enumerate(rows):
-					key = link or idx
-					if key not in events or detail["timestamp"]:
-						events[key] = detail
-				latest = next(reversed(events.values()), None)
-				return len(events), dict(latest) if latest else None
-		return super().compaction_summary(project_dir, session_id, log_path=log_path)
+					if "context" in detail:
+						last = detail["context"]
+						for event in waiting:
+							event["post_tokens"] = last
+						waiting = []
+					elif (link or idx) not in events:
+						events[link or idx] = dict(detail, pre_tokens=last)
+						waiting.append(events[link or idx])
+					elif detail["timestamp"]:
+						events[link or idx]["timestamp"] = detail["timestamp"]
+				return [dict(e, approximate=e["pre_tokens"] is not None or e["post_tokens"] is not None) for e in events.values()]
+		return super().compaction_events(project_dir, session_id, log_path=log_path)
 
 	def _session_transcript(self, session_id, roots):
 		"""Find an exact Codex rollout in one of the allowed working folders."""
@@ -760,7 +771,7 @@ class GptProvider(Provider):
 				rtype = r.get("type")
 				payload = r.get("payload") if isinstance(r.get("payload"), dict) else {}
 				compaction = self._compaction_row(r)
-				if compaction is not None:
+				if compaction is not None and "context" not in compaction[1]:
 					link, _ = compaction
 					if not link or link not in compaction_links:
 						events.append({"kind": "compaction", "ts": ts})

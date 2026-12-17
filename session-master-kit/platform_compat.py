@@ -40,6 +40,11 @@ def is_windows():
 	return PLATFORM.startswith("win")
 
 
+def walk_needs_junction_check():
+	"""True when a directory walk can descend into junctions even with followlinks disabled."""
+	return is_windows()
+
+
 def has_proc():
 	"""True when /proc is available (Linux)."""
 	return PLATFORM.startswith("linux") and os.path.isdir("/proc/self")
@@ -1096,16 +1101,25 @@ def replace_atomic(src, dst, retries=5):
 			time.sleep(backoff(attempt, 0.02, 0.25))
 
 
-def move_exclusive(src, dst):
+def move_exclusive(src, dst, *, atomic=False):
 	"""Move the file SRC to DST unless DST exists; True = moved, False = DST exists (SRC stays). Other errors raise OSError.
 
 	A hard link makes the move atomic. Where the file system has no hard links, DST is created exclusively and filled with the bytes of SRC.
+	With atomic=True, Windows uses its exclusive rename and other platforms require a hard link.
 	"""
+	if atomic and is_windows():
+		try:
+			os.rename(src, dst)
+		except FileExistsError:
+			return False
+		return True
 	try:
 		os.link(src, dst)
 	except FileExistsError:
 		return False
-	except (OSError, AttributeError, NotImplementedError):
+	except (OSError, AttributeError, NotImplementedError) as ex:
+		if atomic:
+			raise OSError(f"Could not publish {dst} atomically: {ex}") from ex
 		with builtins.open(src, "rb") as f:
 			data = f.read()
 		try:

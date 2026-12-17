@@ -20,7 +20,7 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
   python3 -I session-master-kit/master.py ack N        # master: mark inbox posts up to N as read
   python3 -I session-master-kit/master.py proc-add --from NAME PID "WHAT IT DOES" [--log FILE] [--status FILE]
                                                  # register a long-running process (registry procs.json in the state dir)
-  python3 -I session-master-kit/master.py agent-add --from NAME AGENT "WHAT IT DOES" --status FILE [--task N[,N]] [--work-dir DIR | --no-work-dir]   # register a sub-agent
+  python3 -I session-master-kit/master.py agent-add --from NAME AGENT "WHAT IT DOES" --status FILE [--task N[,N]] [--est DURATION] [--work-dir DIR | --no-work-dir]   # register a sub-agent (--est: estimate for the linked tasks that have none)
   python3 -I session-master-kit/master.py agent-message send JOB "TEXT" | list [JOB] | forward N | forwarded N | failed N "REASON"
                                                  # (10.2.0: --task links it to tasks T<n>; its tokens go to them at agent-done)
   python3 -I session-master-kit/master.py index-use [JOB] [--json]   # search and whole-file read counts from agent transcripts
@@ -40,15 +40,16 @@ python3 -I session-master-kit/master.py after-demo [--pid N] [--from NAME] "COMM
 python3 -I session-master-kit/master.py after-demo-list | after-demo-clear | demo-open [--any]
 python3 -I session-master-kit/master.py q-add --title T [--topic LABEL] [--approval] [--picture PATH ...] [--board B] [--where "x,y"] [--asked D] [--default a|TEXT] [--supersedes N] "QUESTION"   # docs/open-questions.md; 9.9.0: label EVERY text option "(a) ... (b) ..."; --supersedes N closes Q N as superseded
 python3 -I session-master-kit/master.py q-picture N PATH [PATH ...]  # attach pictures to an open question without sending a notification
-python3 -I session-master-kit/master.py q-edit N [--title T] [--default D] [--project NAME] [--text "QUESTION"]  # edit supplied fields of an open question
-python3 -I session-master-kit/master.py q-list [--all|--master] [--full] | q-asked N | q-answer N "ANSWER" [--date D] | q-done N [REASON]
+python3 -I session-master-kit/master.py q-edit N [--title T] [--default D] [--project NAME] [--text "QUESTION"] [--picture PATH ...] [--add-picture PATH ...]  # edit supplied fields of an open question; --picture replaces its pictures, --add-picture adds; both count as new in this round
+python3 -I session-master-kit/master.py q-list [--all|--master] [--full] | q-asked N | q-answer N "ANSWER" [--date D] | q-done N [REASON]  # REASON is stored as "Closed by the master: REASON"
                                                # q-list shows unhandled answers; an answer entered by the master is marked handled
 python3 -I session-master-kit/master.py q-ask [--project NAME] [--topic LABEL] "QUESTION"  # start a question from the author
 python3 -I session-master-kit/master.py q-review N approve A|B|C [--note TEXT] | q-review N redo --note TEXT
 python3 -I session-master-kit/master.py q-handled N[,N] [NOTE]   # acknowledge answers after acting on them
-python3 -I session-master-kit/master.py q-topic N LABEL | q-export N  # set the topic (empty clears it), or export the topic's decisions
-python3 -I session-master-kit/master.py q-reply N [--project NAME] "RESPONSE"  # choose a project when the author left it to the master
-python3 -I session-master-kit/master.py q-reopen N [--default a|TEXT] ["MORE DETAILS?"]  # ask the author again on the same number
+python3 -I session-master-kit/master.py q-topic N LABEL | q-export N [--auto on|off]  # set the topic (empty clears it), export once, or turn automatic export on or off
+python3 -I session-master-kit/master.py q-reply N [--project NAME] [--ask [--default a|TEXT]] [--picture PATH ...] "RESPONSE"  # --ask waits for the author's answer; --picture names pictures new in this round
+python3 -I session-master-kit/master.py q-reopen N [--default a|TEXT] [--picture PATH ...] ["MORE DETAILS?"]  # ask the author again on the same number; --picture names pictures new in this round
+python3 -I session-master-kit/master.py q-read N [--undo]  # mark the latest master message read or unread
 python3 -I session-master-kit/master.py q-show N | t-show N | q-history N | t-history N | t-reopen N | t-trace N [--md|--json] | ledger-stats | ledger-import   # 9.9.0: append-only ledger (docs/ledger.jsonl) is the source of truth; the .md files are views
 python3 -I session-master-kit/master.py t-add --title T [--source S] [--only-provider P] [--after "T271, version 11.5.0"] "TASK"
 python3 -I session-master-kit/master.py t-list [--all] [--full | --flat] [--paused] [--only-provider P] | t-status N "doing: ..." | t-done N "RESULT" [--date D]
@@ -122,7 +123,12 @@ python3 -I session-master-kit/master.py sweep-work [--dry-run] [--grace-hours H]
                                                # removes work folders and project copies of finished agents (also at agent-done and once per
                                                # interval by the master's task loop); --dry-run lists every folder with size and reason;
                                                # config "work_sweep": enabled, interval_hours (24), grace_hours (24); master-only unless --dry-run
-python3 -I session-master-kit/master.py results [JOB]     # list saved job results with date, size and files, or list one job's files
+python3 -I session-master-kit/master.py results [JOB] [--run N]     # list saved job results and dated runs, or show one run
+python3 -I session-master-kit/master.py recurring [list] | recurring dry-run [ID] | recurring run ID
+                                               # opt-in recurring tasks of the task loop (config task_loop.recurring: id, every_hours or window, text, project,
+                                               # priority, kind, ask_providers, mode, or presets "kit-enhancements", "question-review"): list = last and next run; dry-run = what would be
+                                               # added; run = add the task now (master-only). Preset "question-review" posts one inbox nudge
+                                               # (open questions older than 24 h: close answered or obsolete ones with q-done N "reason")
 python3 -I session-master-kit/master.py maintenance [--dry-run] [--part NAME[,NAME]]
                                                # runs the maintenance parts now (hooks, archive including status closure, logs, temp, stale, health); the master's task loop
                                                # runs them once per interval; --dry-run lists what would be done and changes nothing;
@@ -273,7 +279,7 @@ def _usage_missing(cmd, a):
 				return (u, w)
 		return (u, "PID must be a number, got " + a[2]) if not _has_int(a[2]) else None
 	if cmd == "agent-add":
-		u = 'agent-add --from NAME AGENT "WHAT IT DOES" --status FILE [--task N[,N]] [--work-dir DIR | --no-work-dir]'
+		u = 'agent-add --from NAME AGENT "WHAT IT DOES" --status FILE [--task N[,N]] [--est DURATION] [--work-dir DIR | --no-work-dir]'
 		if a[:1] != ["--from"]:
 			return (u, "--from NAME")
 		for i, w in ((1, "NAME"), (2, "AGENT"), (3, "WHAT IT DOES")):
@@ -306,7 +312,7 @@ def _usage_missing(cmd, a):
 	if cmd == "q-ask" and not a:
 		return ('q-ask [--project NAME] [--topic LABEL] "QUESTION"', "the question")
 	if cmd in ("q-reply", "q-reopen") and (not a or not re.fullmatch(r"[Qq]?[1-9][0-9]*", a[0]) or (cmd == "q-reply" and len(a) < 2)):
-		return (cmd + (' N [--project NAME] "RESPONSE"' if cmd == "q-reply" else ' N [--default TEXT] ["DETAILS"]'), "question number or text")
+		return (cmd + (' N [--project NAME] [--ask [--default a|TEXT]] [--picture PATH ...] "RESPONSE"' if cmd == "q-reply" else ' N [--default TEXT] [--picture PATH ...] ["DETAILS"]'), "question number or text")
 	if cmd in ("q-asked", "q-answer", "q-done", "t-status", "t-done"):
 		u = {"q-asked": "q-asked N", "q-answer": 'q-answer N "ANSWER" [--date YYYY-MM-DD]', "t-status": 't-status N "STATUS TEXT"',
 		     "q-done": 'q-done N [REASON]',
@@ -676,6 +682,9 @@ def main():
 		wd_opts["no_work_dir"] = "--no-work-dir" in args
 		args[:] = [a for a in args if a != "--no-work-dir"]
 		wd_opts["work_dir"] = _opt(args, "--work-dir")
+		wd_opts["est"] = _opt(args, "--est")
+		if wd_opts["est"] and not re.fullmatch(r"[0-9][0-9a-zA-Z.]*", wd_opts["est"]):
+			sys.exit("agent-add: --est needs a duration such as 30m or 2h")
 	usage_gate(cmd, args[1:])
 	if cmd == "agent-run":
 		sys.exit(_submod("agent_run").main(args[1:]))
@@ -728,7 +737,7 @@ def main():
 		tasks = parse_tasks(args[8]) if len(args) == 9 else None	# 10.2.0
 		load_warnings(skip_agent=args[3])
 		wdir = make_work_dir(args[3], wd_opts.get("work_dir"), wd_opts.get("no_work_dir"))
-		agent_add(args[2], args[3], args[4], args[6], tasks=tasks, work_dir=wdir)
+		agent_add(args[2], args[3], args[4], args[6], tasks=tasks, work_dir=wdir, est=wd_opts.get("est"))
 		if wdir:
 			print(f"work dir: {wdir}")
 	elif cmd == "index-use":

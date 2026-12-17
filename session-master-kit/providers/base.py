@@ -264,21 +264,31 @@ class Provider(object):
 		"""Return (context tokens of the last request,) read from RECORD, or None to look at the previous record."""
 		return None
 
+	_SUMMARY_KEYS = ("timestamp", "pre_tokens", "post_tokens")
+
 	def compaction_summary(self, project_dir, session_id, path=None, log_path=None):
 		"""Return (count, latest detail) for a session, or None when there is no compaction source for it."""
+		events = self.compaction_events(project_dir, session_id, path, log_path)
+		if events is None:
+			return None
+		return len(events), ({k: events[-1][k] for k in self._SUMMARY_KEYS} if events else None)
+
+	def compaction_events(self, project_dir, session_id, path=None, log_path=None):
+		"""Return the compactions of a session, oldest first, as detail dicts (see _compaction_detail), or None without a source.
+
+		The base class reads the kit's own hook log; a provider with a transcript source overrides this and falls back to it."""
 		if not session_id or not log_path:
 			return None
-		count, before, latest = 0, None, None
-		for sid, event, ts, tokens in self._compaction_records(log_path, self._compaction_hook_row) or ():
+		events, before, trigger = [], None, None
+		for sid, event, ts, tokens, how in self._compaction_records(log_path, self._compaction_hook_row) or ():
 			if sid != session_id:
 				continue
 			if event == "pre":
-				before = tokens
+				before, trigger = tokens, how
 			else:
-				count += 1
-				latest = self._compaction_detail(ts, before)
-				before = None
-		return (count, latest) if count else None
+				events.append(self._compaction_detail(ts, before, trigger=how or trigger))
+				before, trigger = None, None
+		return events or None
 
 	def _compaction_hook_row(self, record):
 		"""Read the fields needed to pair a kit pre hook with a completed post hook."""
@@ -289,14 +299,19 @@ class Provider(object):
 				stamp = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).isoformat()
 			except (TypeError, ValueError, OverflowError, OSError):
 				stamp = None
-			return record["session_id"], event, stamp, record.get("context") or None
+			return record["session_id"], event, stamp, record.get("context") or None, record.get("trigger")
 		return None
 
-	def _compaction_detail(self, timestamp, before=None, after=None):
-		"""Provide the latest compaction time and known nonnegative token sizes."""
+	def _compaction_detail(self, timestamp, before=None, after=None, trigger=None, duration_ms=None, approximate=False):
+		"""Provide one compaction: time, known nonnegative token sizes, trigger and duration (unknown stays None)."""
+		def size(n):
+			"""Return N when it is a non-negative int, otherwise None."""
+			return n if type(n) is int and n >= 0 else None
+		trigger = trigger.strip().lower() if isinstance(trigger, str) else ""
 		return {"timestamp": timestamp if isinstance(timestamp, str) and timestamp else None,
-		        "pre_tokens": before if type(before) is int and before >= 0 else None,
-		        "post_tokens": after if type(after) is int and after >= 0 else None}
+		        "pre_tokens": size(before), "post_tokens": size(after),
+		        "trigger": {"auto": "automatic", "manual": "manual"}.get(trigger),
+		        "duration_ms": size(duration_ms), "approximate": bool(approximate)}
 
 	def _compaction_records(self, path, extract):
 		"""Cache extracted compaction records and scan only appended complete JSONL lines."""

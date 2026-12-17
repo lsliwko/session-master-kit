@@ -8,6 +8,49 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 11.9.0 - 2026-12-17
+
+### Added
+
+- Add the recurring preset `question-review` (`mode: "questions"`, opt-in via `task_loop.recurring`): once per interval the task loop posts one nudge to the master's inbox that names up to eight open questions asked or changed more than `min_age_hours` (24) ago, with hints from recorded facts (all linked tasks finished, newer open question on the same topic, asked more than `stale_days` (7) days ago, answered but not handled) and the instruction to close answered or obsolete ones with a reason. No task and no agent; nothing while the previous nudge is unread or the loop is paused. `q-done N "reason"` now stores "Closed by the master: reason", visible in `q-show`, `q-history` and the closed list.
+- A question dialog shows only the pictures added in the newest round (after the latest answer) and no longer reshows earlier ones; "Earlier pictures (N)" opens them on demand and loads nothing until then. Every question event records its pictures (relative path, size, content hash); old events fall back to the file time. `q-reply`, `q-reopen` and `q-edit` take a repeatable `--picture PATH` that counts as new in that round. The detail endpoint adds `earlier_pictures`, `earlier_picture_count` and `picture_round`; each picture gains `new` and `round`.
+- Add recurring tasks to the task loop (opt-in `task_loop.recurring`, preset `kit-enhancements`): an entry with `every_hours` (minimum 1, default 24) or a daily `window` adds one dated task to the ledger when due and the loop nudges the master as for any pending task. Never a second open task per entry, one catch-up after a sleep or restart, last run in `recurring-nudges.json` under a lease, nothing while the loop is paused or disabled, one warning for an invalid entry. `ask_providers` names the top model of each provider that is usable now (installation, enablement, allowance, reserve rules) and lists the others with the reason. `master.py recurring [list]`, `recurring dry-run [ID]` and `recurring run ID`; `status` and the Tasks panel show configured entries. Without the key nothing changes.
+- Run `python3 -I examples/tour.py` for a 90-second offline tour: invented events rendered like `t-trace`, each step linked to the kit file that does it; it needs no provider and writes nothing.
+- `setup` prints the state folder, inbox and copies folder the project will use.
+- Reserve scarce allowance with the opt-in `provider_quotas.reserve.<provider>` section (`floor_pct`, `kinds`, optional `hard_stop_pct` and `stale_hours`). A provider below its floor is left out of brief recommendations, helper backends and tasks bound to it for general work; the recommendation prints "13% reserved for art, resets in 5 days" and the next eligible provider. Jobs of a listed kind may still use it above the hard stop. A stale, missing or already reset reading never excludes a provider: the note says "reading is N hours old". Without the section nothing changes.
+- Set per provider, in the dashboard, a percentage below which the allowance counts as low (**Low below (%)**) and the instructions that apply then (**Low-reserve instructions**: `only: art`, `not: code`, `use: PROVIDER or MODEL`, or free text printed in the recommendation and the brief). The provider row shows "low now: N % left" while the reading is below the value. A value saved here replaces the floor of `provider_quotas.reserve` for that provider. The dashboard button **Rules** is now **Limits**.
+- Recommendations rank models by the verdicts of the selected project when a project registry exists, and print "N local reviews" or "using quota, too few reviews" (minimum of three judged runs).
+- Mark the latest master message in a question as read or unread from the dashboard, CLI or REST API.
+- Click the compaction count in the Dashboard's Context window panel to see the compaction history of the master or a sub-agent: before and after sizes, tokens dropped, trigger, duration, a chart and a table (`GET /api/v2/compactions`). Providers expose it through `compaction_events()`.
+- Use `q-reply --ask` or `q-reopen` to request a decision on a user-started question and return it to the open queue.
+- Index definitions in additional languages and build files with the new `readers` package. Add project readers through `code_search.readers`.
+- Configure which source paths to index with inclusion and exclusion patterns. Search individual lines in lightly indexed formats.
+- Use `show` to read a definition and `refs` to group a name's references through the CLI, MCP and dashboard REST API.
+- Explain token totals: measured transcripts, estimated ledger rows and unassigned tokens are listed apart, with the reason why ledger rows were matched to a transcript and dropped as duplicates. The Dashboard's task-group panel (`GET /api/v2/panels/task-groups`, field `totals`), `report` and `tokens` use one matching function (`dashboard_metrics.token_totals`) and the same project and time filters.
+- Show `Viewing B · Saving to A` beside the Add task and Ask master buttons when the project filter and the target project differ.
+- Keep each run's results: before `agent-run` (relaunch or follow-up) clears the report and log, the selected files of the earlier run are kept as a dated run by project, job and run number. `results JOB` lists the runs and `results JOB --run N` shows one with its report. A failing launch never replaces a kept report. `results.keep_runs` (default 10) and `results.keep_days` bound the runs, also in the periodic clean-up.
+- `t-trace` shows the deciding answer and the handling receipt of every question of a task once, also when the question was linked later with `t-link` or only waited on, and after an archive replay.
+- `merge-copies` records one `t-check` event per test run with scope (`default` pack or `targeted`), outcome and batch id on every task of the batch; the trace reports "batch ... failed, only targeted checks rerun" and never blames one job for a failed batch.
+
+### Changed
+
+- `q-edit N --picture PATH` now replaces the pictures of an open question and `--add-picture PATH` adds to them (both repeatable, same checks as `q-add --picture`). The edit is one ledger event; the history keeps the old pictures, and the views, dashboard and REST show the new ones as the newest round.
+- Shorten the README to an overview with the life of one job and an Engineering section. The details of briefs with working copies, provider choice, local paths in questions, model tier efforts and `q-handled` are in INSTRUCTIONS.md.
+- The sample `session-master-config.json` shows the state folder, the copies block, master-only commands and check commands as `//` examples, so a copy keeps the defaults.
+- The provider self-test keeps one note per provider and gap: a gap seen again refreshes the note's last-seen time or reopens the closed note, a note closes after two healthy readings, a provider without a catalogue entry is reported as unknown and its notes stay, unused providers stay quiet.
+- Replace the Dashboard's decision export buttons with an opt-in checkbox that keeps one Markdown file current per topic.
+- Update the dashboard's built-in and reset layout: Questions, Tasks, Context window and Providers first and large, a medium 14-day usage history, small Processes and Test and CI durations, open recent tasks and running processes only. Agent results by model, Safety refusals by agent, Test and CI durations, File locks, Processes and Self-improvement notes start hidden; a saved hidden list, also an empty one, takes precedence, and the Panels menu shows them.
+- CI: actions/checkout and actions/setup-python updated to v7 (Node.js 24 runtime; Node.js 20 is deprecated on GitHub Actions).
+- Python indexing uses the syntax tree and recovers declarations from incomplete files.
+
+### Fixed
+
+- An answer followed by a later `q-reopen` or `q-reply --ask` on the same question is no longer listed as "ANSWERED, NOT HANDLED" by `q-list`, `status-all` or the task loop; a new answer after the reopen is listed until it is handled. One shared place (`ledger._answer_records`) decides it.
+- Headless Chrome of the browser tests starts with `--use-mock-keychain` and `--password-store=basic` (no macOS keychain dialog), runs in its own process group and is ended, with its `smk-browser-*` profile, when a run fails, times out or receives SIGTERM, SIGINT or SIGHUP.
+- Keep commas and key-like text inside quoted JSON5 values intact.
+- Every started task (in progress, review, paused or blocked after work began) shows its progress bar in the dashboard again, also when nobody typed an estimate: the estimate falls back to the median active time of similar finished tasks (same project and category, then category, then all; progress source `similar`, "est. from similar tasks"), nothing is stored. A started task at 0 % shows an empty bar with "0%", past the estimate the bar stays at 99 % and says "over the estimate", review has its own colour. `t-add --est DURATION` and `agent-add --est DURATION` set an estimate; `agent-add` prints one hint line for a linked task without one.
+- The dashboard and `handover-refresh` judge a task pinned to a reserved provider by its own kind, so a task of a kind that may use the reserve is no longer shown as held back.
+
 ## 11.8.0 - 2026-12-17
 
 ### Added
@@ -754,4 +797,3 @@ Per-task token, time and model accounting, and the `report` command.
 - **Master session:** the newest session claims a master lock; if no master is alive, the youngest live session is elected.
 - **Durable inbox** for reports and questions, a **process and agent registry** with orphan and quiet detection, and a **hook** that keeps protected files and master-only commands to the master.
 - `session-procs.sh` lists what a session still has running.
-

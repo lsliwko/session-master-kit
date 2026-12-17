@@ -16,7 +16,8 @@ TOOLS = {
     "search_docs": ("docs", "Use `q` for ranked documentation excerpts or `section` for one heading in a project-relative `file`."),
     "search_code": ("code", "Use `q` for ranked symbol search, `def` to locate definitions, `outline` to list a class or file, "
                     "`callers` to find calls to a name, `callees` to find calls from a symbol, `uses` to find type references, "
-                    "or `hier` to inspect inheritance and interfaces."),
+                    "`hier` to inspect inheritance and interfaces, `show` for source at a definition (with `pick` and `lines`), "
+                    "or `refs` for grouped name references."),
 }
 
 
@@ -27,6 +28,9 @@ def schema(kind):
               "limit": {"type": "integer", "minimum": 1, "maximum": INDEX["MAX_LIMIT"]}}
     if kind == "docs":
         fields["file"] = {**string, "description": "Project-relative path with forward slashes, required for section only."}
+    else:
+        fields["pick"] = {"type": "integer", "minimum": 1, "maximum": INDEX["MAX_PICK"], "description": "Select a numbered show match."}
+        fields["lines"] = {"type": "integer", "minimum": 1, "maximum": INDEX["MAX_SOURCE_LINES"], "description": "Maximum source lines for show."}
     return {"type": "object", "required": ["query"], "additionalProperties": False, "properties": fields}
 
 

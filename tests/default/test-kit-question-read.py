@@ -1,0 +1,126 @@
+"""Socket-free checks for author read receipts, including an intervening ledger write."""
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import dashfix as F
+from dash_request import Client
+
+
+class QuestionRead(unittest.TestCase):
+	"""Read receipts of questions through the CLI, the dashboard REST API and the ledger."""
+	@classmethod
+	def setUpClass(cls):
+		"""Copy the kit into a fixture folder with a second project and open a client on it."""
+		shutil.copytree(Path(F.SRC) / "session-master-kit", F.KIT,
+		                ignore=shutil.ignore_patterns("__pycache__", ".state", "plugins"))
+		Path(F.ENV["HOME"]).mkdir()
+		(Path(F.TMP) / "other").mkdir()
+		(Path(F.KIT) / "session-master-config.json").write_text(
+			json.dumps(dict(F.CONFIG, project_name="Fixture", projects={"other": {"folder": "../other"}})),
+			encoding="utf-8")
+		F.write_jsonl(F.ENV["MASTER_LEDGER_FILE"], [])
+		os.environ.update(F.ENV)
+		cls.client = Client(F.KIT)
+		cls.ledger = cls.client.api.D.M._submod("ledger")
+
+	def request(self, path, body=None, status=200, method=None):
+		"""Send a request to the dashboard API, assert the status and return the data or error payload."""
+		code, _, raw = self.client.request(method or ("GET" if body is None else "PATCH"), "/api/v2" + path,
+			{"Content-Type": "application/json", "Origin": "http://127.0.0.1:8000"},
+			b"" if body is None else json.dumps(body).encode())
+		self.assertEqual(code, status, raw)
+		return json.loads(raw)["data" if code < 400 else "error"]
+
+	def test_cli_and_hub(self):
+		"""Marking a question read and unread works through the CLI and the API, and does not change the inbox."""
+		n = self.ledger.chat_write("ask", text="Which route?", project="other")
+		path = f"/questions/{n}"
+		q = self.request(path)
+		self.assertIsNone(q["read"])
+		self.request(path + "/read", {"read": True, "revision": q["revision"]}, 409)
+
+		self.ledger.chat_write("reply", n, "Use the main route.")
+		before = self.request(path)
+		self.assertEqual((before["turn"], before["read"]), ("answered", False))
+		inbox = self.ledger.M.read_inbox()
+		self.assertIn("marked as read", F.cli("q-read", f"Q{n}", check=True)[1])
+		self.assertIn("Read status: Read", F.cli("q-show", n, check=True)[1])
+		self.assertEqual(self.request(path), dict(before, read=True))
+		rows = self.request("/panels?ids=questions&project=other")["panels"]["questions"]["data"]["other"]
+		self.assertTrue(next(row for row in rows if row["id"] == n)["read"])
+		self.assertIn("marked as unread", F.cli("q-read", n, "--undo", check=True)[1])
+		self.assertEqual(self.request(path), before)
+		self.assertEqual(self.ledger.M.read_inbox(), inbox)
+
+	def test_rest_rejects_a_reply_racing_the_receipt(self):
+		"""A read receipt with a stale revision, or sent while a new reply arrives, is rejected with a conflict."""
+		n = self.ledger.chat_write("ask", text="First question")
+		self.ledger.chat_write("reply", n, "First reply")
+		path = f"/questions/{n}"
+		before = self.request(path)
+		receipt = {"read": True, "revision": before["revision"]}
+		for bad in ({"read": True}, {"read": 1, "revision": 2}, {"read": True, "revision": True}):
+			self.request(path + "/read", bad, 400)
+		self.assertEqual(self.request(path + "/read", receipt), {"question_id": n, "read": True})
+		self.request(path + "/followup", {"text": "One detail", "revision": before["revision"]}, method="POST")
+		self.request(path + "/read", receipt, 409)
+		waiting = self.request(path)
+		self.assertTrue(waiting["read"])
+		dashboard = self.client.api.D
+		write = dashboard._question_write
+
+		def with_new_reply(*args, **kwargs):
+			"""Add a reply to the question, then perform the original write, so the write meets a changed revision."""
+			self.ledger.chat_write("reply", n, "Second reply")
+			return write(*args, **kwargs)
+
+		with patch.object(dashboard, "_question_write", side_effect=with_new_reply):
+			self.request(path + "/read", {"read": True, "revision": waiting["revision"]}, 409)
+		current = self.request(path)
+		self.assertEqual((current["turn"], current["read"]), ("answered", False))
+		self.assertEqual(current["messages"][-1]["text"], "Second reply")
+		self.ledger.item_reopen("q", n, text="Which day?")
+		open_q = self.request(path)
+		self.assertTrue(open_q["open"])
+		self.assertFalse(open_q["read"])
+		self.ledger.set_question_read(n, True, open_q["revision"])
+		self.request(path + "/answer", {"answer": "Friday", "revision": open_q["revision"]}, method="POST")
+		self.ledger.chat_write("reply", n, "Which time?", ask=True)
+		self.assertEqual((self.request(path)["turn"], self.request(path)["read"]), ("author", False))
+
+	def test_read_revision_survives_edit_and_archive(self):
+		"""The read flag follows the question revision: an edit clears it, archiving keeps it."""
+		n = self.ledger.q_add("Draft prompt", title="Review")
+		path = f"/questions/{n}"
+		q = self.request(path)
+		self.ledger.set_question_read(n, True, q["revision"])
+		self.ledger.chat_write("set", n, topic="Planning")
+		self.assertTrue(self.request(path)["read"])
+		self.ledger.q_edit(n, text="Revised prompt")
+		q = self.request(path)
+		self.assertFalse(q["read"])
+		self.assertTrue(q["open"])
+		self.ledger.set_question_read(n, True, q["revision"])
+		self.assertEqual(self.ledger.ledger_events()[-1]["master_revision"], q["revision"])
+		self.ledger.set_question_bookmark(n, True)
+		self.ledger.q_answer(n, "Approved", track=False)
+		archive = self.ledger.M._submod("archiver")._archive_ledger(None)
+		self.assertGreaterEqual(archive["archived_items"], 1)
+		archived = self.request(path)
+		self.assertTrue(archived["read"])
+		self.assertFalse(archived["open"])
+		self.assertIn("Read status: Read", F.cli("q-show", n, check=True)[1])
+		self.request(path + "/read", {"read": False, "revision": archived["revision"]})
+		rows = self.request("/questions")["other"]
+		self.assertFalse(next(row for row in rows if row["id"] == n)["read"])
+		self.assertEqual(self.request(path), dict(archived, read=False))
+
+
+if __name__ == "__main__":
+	unittest.main()

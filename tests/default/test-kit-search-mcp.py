@@ -94,7 +94,7 @@ class Mcp(unittest.TestCase):
             self.assertEqual(t["inputSchema"]["required"], ["query"])
             self.assertFalse(t["inputSchema"]["additionalProperties"])
             self.assertEqual(t["inputSchema"]["properties"]["query"]["maxLength"], 512)
-        for kind, ops in (("code", ["q", "def", "outline", "callers", "callees", "uses", "hier"]),
+        for kind, ops in (("code", ["q", "def", "outline", "callers", "callees", "uses", "hier", "show", "refs"]),
                           ("docs", ["q", "section"])):
             tool = tools["search_" + kind]
             props = tool["inputSchema"]["properties"]
@@ -159,6 +159,17 @@ class Mcp(unittest.TestCase):
         text = r["result"]["content"][0]["text"]
         self.assertIn("mod.py:1", text)
         self.assertIn("gryphon_feeder", text)
+
+    def test_show_and_refs(self):
+        """The `show` and `refs` operations of the search tool return text, and `refs` rejects a pick."""
+        replies = self.serve(
+            self.call("search_code", {"query": "gryphon_feeder", "op": "show", "pick": 1, "lines": 1}, 1),
+            self.call("search_code", {"query": "gryphon_feeder", "op": "refs", "limit": 1}, 2),
+            self.call("search_code", {"query": "gryphon_feeder", "op": "refs", "pick": 1}, 3),
+        )
+        self.assertIn("1 | def gryphon_feeder", replies[0]["result"]["content"][0]["text"])
+        self.assertIn("-- defined (1) --", replies[1]["result"]["content"][0]["text"])
+        self.assert_error(replies[2], -32602, 3)
 
     def test_no_match_is_a_normal_result(self):
         """A query without hits is a regular result carrying the CLI message, not an error."""

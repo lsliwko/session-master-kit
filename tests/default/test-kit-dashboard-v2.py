@@ -118,14 +118,16 @@ for what, text, needles in (
 	("task state filter: groups, default Active, stored Hide paused = off shows all", APP, ["states: ['blocked']", "states: ['paused', 'postrelease']",
 	 "states: ['prerelease']", "this.opt('tasks', 'hidePaused') === false ? 'all' : 'active'"]),
 	("task filter bar: buttons with counts, search box, number of hidden tasks", PAGE, ["setOpt('tasks','group',g.id)", 'x-model="taskQuery"', "tasksHiddenText()", "showAllTasks()"]),
-	("overview strip and tab title use one function", APP + PAGE, ["this.overview().needs", "o: () => overview()", "document.title = tabTitle()", "o.questions + o.blocked"]),
+	("overview strip and tab title share unread counts while the open counter includes read questions", APP + PAGE,
+	 ["this.overview().needs", "o: () => overview()", "document.title = tabTitle()", "o.unreadQuestions + o.blocked",
+	  "o().unreadQuestions && 'bg-orange'", "countText(o().questions, 'open question'"]),
 	("the task filter and overview use the server's dependency list", APP, ["t.blocked_by?.length", "taskGroup(t) === 'blocked'"]),
 	("dependency waits are grouped together and link to task or question dialogs", APP + PAGE,
 	 ["label: DEPENDENCY_BLOCK_LABEL", "goToTasks('blocked')", "t.blocked_by", "modal.task.blocked_by", "openDependency(ref)",
 	  "this.openQuestion(id) : this.openTask(id)", "openDependency(location.hash.slice(1))", "x-model=\"modal.form.after\""]),
 	("question rows and dialogs link to blocked tasks, with a preview of what answering will release", PAGE,
 	 ["q.blocking_tasks", "modal.question.blocking_tasks", "openTask(n)", "modal.question.answer_impact", "' still waits for '", "'Frees T'"]),
-	("task row: progress bar only with progress, other actions in a menu that is not clipped", PAGE, ['class="task-progress" x-show="taskPct(t) > 0"', """data-bs-popper-config='{"strategy":"fixed"}'"""]),
+	("task row: progress bar for started tasks, other actions in a menu that is not clipped", PAGE, ['class="task-progress" x-show="t.started || taskPct(t) > 0"', """data-bs-popper-config='{"strategy":"fixed"}'"""]),
 	("processes: running first, finished ones folded with a count", APP + PAGE, ["running.concat(rows.filter", "'Finished (' + processesDone().length + ')'"]),
 	("pre-release task offers Resume (card and dialog)", PAGE, ["isResumable(t) ? 'resume' : 'pause'", "isResumable(modal.task) ? 'resume' : 'pause'"]),
 	("row limit says how many rows are hidden", PAGE, ["limitText(tasksShown(), 'tasks', 'open tasks')", "limitText(questionsShown(), 'questions', 'questions')", "'locks', 'locks'"]),
@@ -142,12 +144,13 @@ for what, text, needles in (
 	 APP + PAGE, ["modal.kind === 'confirm'", "confirmGo()", "askConfirm('Restart dashboard'", "askConfirm('Shut down dashboard'", "askConfirm('Reset layout'", "loadDefaultRules()",
 	              "'/server/restart', { server_id: this.meta.server_id }", "'/server/shutdown', { server_id: this.meta.server_id }", 'aria-label="Menu: theme, restart, shutdown"']),
 	("T273 item 14: equal messages merge with a count, errors stay until closed", APP + PAGE, ["t.count++", "if (kind === 'danger') return;", "dismissToast(t.id)", "' (x' + t.count + ')'", "Server not reachable. The page shows the data of"]),
-	("T273 item 5: Answer button, answer box before the folded details", PAGE, ["openQuestion(q.id)\">Answer</button>", "Details and command line"]),
+	("T273 item 5: Answer button, answer box before the folded details", PAGE,
+	 ["openQuestion(q.id)\" x-text=\"q.turn === 'author' ? 'Answer' : questionState(q)\"", "Details and command line"]),
 	("Question rows and dialogs can toggle bookmarks, and the saved filter includes closed questions", APP + PAGE,
 	 ["toggleQuestionBookmark(q)", "toggleQuestionBookmark(modal.question)", "'/bookmark'", "Only Bookmarks",
 	  "setOpt('questions','onlyBookmarks'", "rows.concat(closed).filter(q => q.bookmarked", "Conversations ("]),
 	("T273 item 10: task dialog folds ledger fields, progress reports and command line", APP + PAGE, ["Ledger fields, progress reports and command line", "'Progress source'"]),
-	("T273 item 16: estimate prefilled, close dialog names the item, quota date picker with offset", APP + PAGE, ["est: this.estText(t.est_seconds)", "modal.title ? ' ' + modal.title", 'type="datetime-local"', "isoWithOffset(modal.quota.resets_at)"]),
+	("T273 item 16: estimate prefilled, close dialog names the item, quota date picker with offset", APP + PAGE, ["est: this.estText(t.est_source === 'similar' ? null : t.est_seconds)", "modal.title ? ' ' + modal.title", 'type="datetime-local"', "isoWithOffset(modal.quota.resets_at)"]),
 	("sub-agent row: tasks, tokens, context, work folder", PAGE, ["a.tasks", "tokensText(a)", "contextText(a)", "a.work_dir_size"]),
 	("tier dialog: labeled effort and model controls, disabled Auto and offline warnings", PAGE,
 	 ["'tier-effort-' + tier", '<option value="" :selected="!modal.efforts[tier]">Auto</option>', 'This CLI has no effort setting',
@@ -158,11 +161,38 @@ for what, text, needles in (
 ):
 	ok(all(n in text for n in needles), "parity: " + what)
 
-# --- static: the default panel order names every panel once; the strip's panels exist
-panel_ids = re.findall(r"\bid: '([a-z-]+)'", APP[APP.index("const PANELS = ["):APP.index("];", APP.index("const PANELS = ["))])
-order, strip = (re.findall(r"'([a-z-]+)'", re.search(r"const %s = \[(.*?)\]" % name, APP).group(1)) for name in ("ORDER", "OVERVIEW"))
-ok(len(panel_ids) > 10 and sorted(order) == sorted(panel_ids), "default panel order names every panel once (%s)" % sorted(set(order) ^ set(panel_ids)))
-ok(order.index("tasks") < 3 and order.index("questions") < 3 and set(strip) <= set(panel_ids), "tasks and questions follow the context window; the strip reads known panels")
+# --- static: the panel table defines the default order and widths
+panels = re.search(r"const PANELS = \[([\s\S]*?)\n\];", APP).group(1)
+panel_ids = re.findall(r"\bid: '([a-z-]+)'", panels)
+expected = ("questions tasks context providers usage-recent usage-history models efficiency task-groups "
+            "sqlite activities refusals agents notes test-timings processes locks").split()
+ok(panel_ids[:len(expected)] == expected and len(panel_ids) == len(set(panel_ids))
+   and "const ORDER" not in APP and "const defaults = PANELS.map(p => p.id)" in APP,
+   "the panel table supplies the default order and names each panel once")
+strip = re.findall(r"'([a-z-]+)'", re.search(r"const OVERVIEW = \[(.*?)\]", APP).group(1))
+bindings = re.findall(r'''<div data-panel="([^"]+)" :class="panelClass\('([^']+)'\)"''', PAGE)
+chart_ids = re.findall(r"id: '([^']+)'[^\n]+chart: true", panels)
+ok(all(id == binding for id, binding in bindings) and sorted(id for id, _ in bindings) == sorted(set(panel_ids) - set(chart_ids))
+   and 'panelClass(p.id)' in PAGE and set(strip) <= set(panel_ids),
+   "cards and the overview resolve the correct panels by ID")
+ok(re.findall(r"id: '([^']+)'[^\n]*hidden: true", panels) == ["models", "refusals", "notes", "test-timings", "processes", "locks"]
+   and "PANELS.filter(p => p.hidden).map(p => p.id)" in APP and "!Array.isArray(this.layout.hidden)" in APP
+   and "const hidden = Array.isArray(this.layout.hidden) ? this.layout.hidden : [];" in APP,
+   "six panels start hidden from the panel table; a saved hidden list, also an empty one, wins")
+heights = dict(re.findall(r"id: '([^']+)'[^\n]*?height: '([a-z_]+)'", panels))
+ok(heights == {"questions": "large", "tasks": "large", "context": "large", "providers": "large", "notes": "small",
+               "test-timings": "small", "processes": "small", "locks": "small"},
+   "default heights: questions, tasks, context and providers large; usage history medium; processes and test timings small")
+ok(re.findall(r"id: '([^']+)'[^\n]+wide: true", panels) == ["sqlite"]
+   and re.search(r"id: 'usage-recent'[^\n]+range: '24h'", panels)
+   and re.search(r"id: 'usage-history'[^\n]+range: '14d'", panels),
+   "SQLite is full width and usage defaults to 24 hours and 14 days")
+ok("this.opt('tasks', 'recentOpen', true)" in APP and ':open="recentOpen()"' in PAGE
+   and "this.opt('processes', 'runningOnly', true)" in APP and ':checked="runningOnly()"' in PAGE
+   and "id === 'tasks' ? 0 : 25" in APP and "rowLimit(modal.pid)" in PAGE,
+   "new panel defaults drive the controls and row rendering")
+ok("refresh: this.meta.refresh_seconds, ...saved" in APP and "this.queueView('layout', '{}')" in APP,
+   "fresh and reset layouts use the server refresh interval and the same built-in defaults")
 
 # --- display views: model availability renderer, quota and task view rules
 _rs = importlib.util.spec_from_file_location("dashboard_render", os.path.join(KIT, "dashboard_render.py"))
@@ -187,7 +217,7 @@ tv = spec["_task_view"]({"state": "in_progress", "progress_source": "explicit", 
                          "agent_elapsed_s": 300, "agent_active_s": 200, "updated_by": "agent-x", "completed_model": "m-top",
                          "completed_tier": "top", "completed_by": "agent", "tokens_total": 1000, "tokens_est_usd": 0.01,
                          "tokens_source": "session", "quality": 4, "complexity": "very_high"})
-ok(tv["progress"] == {"pct": 40, "text": "40%", "color": "blue", "source": "reported"}, "task view: progress %s" % tv["progress"])
+ok(tv["progress"] == {"pct": 40, "text": "40%", "color": "blue", "source": "reported", "over": False}, "task view: progress %s" % tv["progress"])
 ok(tv["parts"][0] == "Unassigned" and any(p.startswith("Est ") and "(was " in p for p in tv["parts"]) and any(p.startswith("Rem ") for p in tv["parts"])
    and "ETA 12:00" in tv["parts"] and any(p.startswith("Agent elapsed ") and " · active " in p for p in tv["parts"]) and "by agent-x" in tv["parts"],
    "task view: est (was), remaining, ETA, agent elapsed/active (%s)" % tv["parts"])

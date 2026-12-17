@@ -67,7 +67,7 @@ def run_one(name, fn, timeout):
 			fn.process_timeout = timeout
 		work()
 		return box["r"]
-	timeout = 60 if timeout is None else timeout
+	timeout = getattr(fn, "time_limit", 60) if timeout is None else timeout	# a check may carry its own limit (the browser run takes about two minutes)
 	t = threading.Thread(target=work, daemon=True)
 	t.start()
 	t.join(timeout)

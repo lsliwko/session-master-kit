@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Recurring tasks through the real task_progress plugin: one loop pass (`task-loop run` with a master that dies after the first round)
+in a temporary project with a fixed clock. A paused or disabled loop adds nothing and writes no state; un-paused it adds exactly one
+task of the preset `kit-enhancements` with its project label and nudge text; the next pass adds nothing.
+Usage: python3 test-kit-recurring-loop.py KIT_FOLDER"""
+import atexit
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import fixture_cli
+
+SRC = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
+	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
+T = os.path.realpath(tempfile.mkdtemp(prefix="kitrecurloop-"))
+atexit.register(shutil.rmtree, T, ignore_errors=True)
+P = os.path.join(T, "proj")
+shutil.copytree(SRC, P, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store"))
+ST, HOME = os.path.join(T, "state"), os.path.join(T, "home")
+KIT = os.path.join(P, "session-master-kit")
+D = os.path.join(P, "docs")
+PLUG = os.path.join(ST, "plugins", "task_progress")
+for d in (os.path.join(P, ".claude"), os.path.join(HOME, ".claude"), D, ST, PLUG):
+	os.makedirs(d, exist_ok=True)
+CONF = os.path.join(P, ".claude", "session-master-config.json")
+STATE_FILE = os.path.join(ST, "recurring-nudges.json")
+ENV = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "SESSION_MASTER", "CODE_SEARCH"))}
+ENV.update(HOME=HOME, USERPROFILE=HOME, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=ST, SESSION_MASTER_DIR=ST,
+           CLAUDE_SESSION_PID=str(os.getppid()), SESSION_MASTER_PROVIDER="claude", MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1",
+           MASTER_TEST_LOAD="1", MASTER_NO_BUILD_CHECK="1", AFTER_DEMO_BUSY="[]", MASTER_QUESTIONS_FILE=os.path.join(D, "q.md"),
+           MASTER_TASKS_FILE=os.path.join(D, "t.md"), MASTER_LEDGER_FILE=os.path.join(D, "ledger.jsonl"),
+           SESSION_MASTER_KIT_LEDGER_OK="1", SESSION_MASTER_NO_TASK_LOOP="1", PYTHONIOENCODING="utf-8")
+M = os.path.join(KIT, "master.py")
+NOW = 1_800_000_000.0
+fails = 0
+
+PASS_SNIPPET = r'''
+import contextlib, importlib.util, os, sys
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+sys.path.insert(0, %(kit)r)
+import master as m
+spec = importlib.util.spec_from_file_location("tp_under_test", %(plugin)r)
+tp = importlib.util.module_from_spec(spec)
+sys.modules["tp_under_test"] = tp
+spec.loader.exec_module(tp)
+plug = %(plug)r
+api = Mock(project_dir=%(proj)r, state_dir=%(state)r, state_path=lambda name: os.path.join(plug, name))
+tp.register(api)
+cmd = next(a[1] for a, _ in api.command.call_args_list if a[0] == "task-loop")
+real_state, calls = m.owner_state, []
+def one_round(lock):
+	calls.append(1)
+	return real_state(lock) if len(calls) == 1 else "dead"
+m.owner_state = one_round
+m.proc_start_time = lambda pid: (m.read_lock() or {}).get("lstart")
+with patch.dict(sys.modules, {"__main__": m}), patch.object(tp.time, "sleep"), patch.object(tp.time, "time", lambda: %(now)r):
+	rc = cmd(["run"])
+print("RC", rc, [a[0] for a, _ in api.log.call_args_list if "recurring" in str(a[0])])
+'''
+
+
+def ok(cond, what, extra=""):
+	"""Print a PASS or FAIL line for COND."""
+	global fails
+	print(("PASS " if cond else "FAIL ") + what + ("" if cond else "\n" + str(extra)))
+	fails += 0 if cond else 1
+
+
+def run(*args, snippet=None):
+	"""Run master.py with ARGS (or the SNIPPET python source); return (exit code, stdout + stderr)."""
+	cmd = [sys.executable, "-I", M] + list(args)
+	if snippet:
+		cmd = [sys.executable, "-I", "-c", snippet]
+	r = fixture_cli.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=240)
+	return r.returncode, r.stdout.decode("utf-8", "replace").strip()
+
+
+def loop_pass():
+	"""One round of the real task loop at the fixed clock; return its output."""
+	return run(snippet=PASS_SNIPPET % {"kit": KIT, "plugin": os.path.join(P, "examples", "plugins", "task_progress.py"), "plug": PLUG,
+	                                   "proj": P, "state": ST, "now": NOW})[1]
+
+
+def tasks():
+	"""Open tasks as text."""
+	return run("t-list", "--full")[1]
+
+
+json.dump({"task_loop": {"recurring": [{"preset": "kit-enhancements"}]}}, open(CONF, "w"))
+ok(run("claim", "boss")[0] == 0, "claim")
+lock = json.load(open(os.path.join(ST, "master.lock"))) if os.path.exists(os.path.join(ST, "master.lock")) else {}
+
+# paused: a session pause of exactly this master session
+rc, out = run(snippet="import sys; sys.path.insert(0, %r); import master as m, json; l = m.read_lock(); print(json.dumps({k: l.get(k) for k in ('pid', 'lstart', 'fence_token')}))" % KIT)
+pause = json.loads(out.splitlines()[-1])
+json.dump(pause, open(os.path.join(PLUG, "task-loop-pause.json"), "w"))
+out = loop_pass()
+ok("RC 0" in out, "paused: the loop round ran", out)
+ok("recurring" not in tasks() and not os.path.exists(STATE_FILE), "paused: no task, no state file", tasks())
+
+# disabled in the provider settings
+os.remove(os.path.join(PLUG, "task-loop-pause.json"))
+json.dump({"provider_rules": {"claude": {"task_loop_enabled": False}}}, open(os.path.join(ST, "general-settings.json"), "w"))
+out = loop_pass()
+ok("RC 0" in out and "recurring:kit-enhancements" not in tasks() and not os.path.exists(STATE_FILE), "disabled: no task, no state file", out + tasks())
+
+# running: exactly one task with project label and the nudge text
+os.remove(os.path.join(ST, "general-settings.json"))
+out = loop_pass()
+txt = tasks()
+ok("RC 0" in out and "added T1" in out, "running: the loop adds a task", out)
+ok(txt.count("recurring:kit-enhancements") == 1 and "Session Master Kit" in txt and "Session Master Kit enhancements (" in txt, "one task with the project label", txt)
+ok("ranked, small, testable" in txt and "NOT part of this task" in txt and "[priority: low]" in txt, "task text carries the nudge", txt)
+ok(json.load(open(STATE_FILE))["entries"]["kit-enhancements"]["last"] == NOW, "last run recorded with the fixed clock")
+out = loop_pass()
+ok("RC 0" in out and "added" not in out and tasks().count("recurring:kit-enhancements") == 1, "the next pass adds nothing", out + tasks())
+
+# the question-review nudge goes through the same gates
+json.dump({"task_loop": {"recurring": [{"preset": "question-review"}]}}, open(CONF, "w"))
+os.remove(STATE_FILE)
+run("q-add", "--title", "Old one", "Is this still wanted?")
+INBOX = os.path.join(ST, "master-inbox.jsonl")
+nudges = lambda: sum("Question review:" in l for l in open(INBOX)) if os.path.exists(INBOX) else 0
+json.dump(pause, open(os.path.join(PLUG, "task-loop-pause.json"), "w"))
+loop_pass()
+ok(nudges() == 0 and not os.path.exists(STATE_FILE), "question review, paused: nothing posted, no state file")
+os.remove(os.path.join(PLUG, "task-loop-pause.json"))
+out = loop_pass()
+ok("posted #" in out and nudges() == 1, "question review, running: one nudge in the inbox", out)
+loop_pass()
+ok(nudges() == 1, "question review: the next pass adds nothing")
+
+print("fails=%d" % fails)
+sys.exit(1 if fails else 0)

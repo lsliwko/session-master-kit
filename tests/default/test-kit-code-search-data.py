@@ -5,6 +5,8 @@
 Each test builds a tiny fixture project in a temp dir with its own state/index folders and runs the script as a subprocess.
 Usage: test-kit-code-search-data.py [KIT_ROOT] (default: the repository root above this file).
 """
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -13,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.join(os.path.dirname(__file__), "..", ".."))
 KIT = os.path.join(ROOT, "session-master-kit")
@@ -312,6 +315,61 @@ class Behaviour(Base):
         self.assertFalse(os.path.exists(mp))
         self.cs("def", "host", "--data")
         self.assertTrue(os.path.exists(mp))
+
+
+class SourceHelpers(unittest.TestCase):
+    """Source reads, line search and displayed definitions of data_index called directly."""
+
+    def setUp(self):
+        """Load the module of the checkout and make a small project folder."""
+        modules = unittest.mock.patch.dict(sys.modules)
+        modules.start()
+        self.addCleanup(modules.stop)
+        loader = type(sys)("smk_kit_loader")
+        loader.__file__ = os.path.join(KIT, "kit_loader.py")
+        with open(loader.__file__, encoding="utf-8") as f:
+            exec(compile(f.read(), loader.__file__, "exec"), loader.__dict__)
+        sys.modules["smk_kit_loader"] = loader
+        self.di = loader.load("test_data_index", os.path.join(KIT, "data_index.py"))
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = os.path.realpath(self.tmp.name)
+        with open(os.path.join(self.root, "a.py"), "w", encoding="utf-8") as f:
+            f.write("def alpha():\n    return 1\n")
+        with open(os.path.join(self.root, "big.txt"), "wb") as f:
+            f.write(b"x" * 50)
+        with open(os.path.join(self.root, "bin.dat"), "wb") as f:
+            f.write(b"a\0b")
+
+    def test_read_source_limits(self):
+        """Missing, oversized, binary and escaping paths read as unavailable."""
+        read = lambda path, limit=1000: self.di.read_source(self.root, path, limit)
+        self.assertIn("alpha", read("a.py"))
+        self.assertIsNone(read("missing.py"))
+        self.assertIsNone(read("big.txt", 10))
+        self.assertIsNone(read("bin.dat"))
+        self.assertIsNone(read("../escape.py"))
+
+    def test_show_source_messages(self):
+        """An unreadable file and a line past the end of the file print a clear message and count no hit."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.di.show_source(self.root, ("gone.py", 1, "function", "gone"), 5, 1000), 0)
+            self.assertEqual(self.di.show_source(self.root, ("a.py", 99, "function", "alpha"), 5, 1000), 0)
+        self.assertIn("source unavailable", out.getvalue())
+        self.assertIn("indexed line is unavailable; run index", out.getvalue())
+
+    def test_line_hits(self):
+        """Exact-name hits come from the line index; without that table, or for a name without letters, nothing is returned."""
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        self.assertEqual(self.di.line_hits(db, "alpha"), [])
+        db.executescript(self.di.SOURCE_SCHEMA)
+        db.execute("insert into source_fts(rowid,text,path,line) values(1,'def alpha():','a.py',1)")
+        db.execute("insert into source_fts(rowid,text,path,line) values(2,'beta = alpha()','a.py',2)")
+        hits = self.di.line_hits(db, "alpha")
+        self.assertTrue(all(h[0] == "a.py" for h in hits))
+        self.assertEqual(self.di.line_hits(db, "!!"), [])
 
 
 if __name__ == "__main__":

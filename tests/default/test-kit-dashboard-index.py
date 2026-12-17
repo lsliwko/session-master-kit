@@ -118,6 +118,16 @@ class IndexAPI(unittest.TestCase):
 			self.assertEqual(self.call(update, body={"server_id": "test", "paths": [first]})["removed"], 1)
 			self.assertEqual(self.call(status)["files"], 2)
 
+	def test_show_and_refs(self):
+		"""The dashboard `show` and `refs` operations return text and reject an unsupported parameter."""
+		self.cli("code", "index")
+		show = self.call("code?op=show&q=Sample&pick=1&lines=1")
+		self.assertEqual(show["count"], 1)
+		self.assertIn("Sample.java:1", show["text"])
+		refs = self.call("code?op=refs&q=Sample&limit=1")
+		self.assertIn("-- defined (1) --", refs["text"])
+		self.assertEqual(self.call("code?op=refs&q=Sample&lines=10", 400), "bad_request")
+
 	def test_incomplete_and_outdated(self):
 		"""A partial update cannot clear an out-of-date code index or advance its parser version."""
 		self.state.mkdir()
@@ -194,6 +204,52 @@ class IndexAPI(unittest.TestCase):
 		with mock.patch.object(subprocess, "run", side_effect=OSError):
 			self.call("docs/update", 503, body)
 		self.assertFalse(self.api._INDEX_LOCK.locked())
+
+
+class QueryValidation(unittest.TestCase):
+	"""Option checks and project selection of the shared index worker, without a database."""
+
+	def setUp(self):
+		"""Load the worker module of the checkout."""
+		self.di = _kit_loader(ROOT / "session-master-kit").load("test_dashboard_index", str(ROOT / "session-master-kit" / "dashboard_index.py"))
+
+	def test_show_options(self):
+		"""`pick` and `lines` accept bounded whole numbers, digits in a REST query, and exclude `limit` with `lines`."""
+		op, options = self.di.query_options("code", {"op": "show", "q": "Sample", "pick": "3", "lines": "40"}, http=True)
+		self.assertEqual((op, options["pick"], options["lines"]), ("show", 3, 40))
+		for bad in ({"pick": "0"}, {"pick": 1000001}, {"lines": 2001}, {"lines": "x"}, {"pick": True}):
+			with self.assertRaises(ValueError):
+				self.di.query_options("code", dict(op="show", query="Sample", **bad))
+		with self.assertRaises(ValueError):
+			self.di.query_options("code", {"op": "show", "query": "Sample", "lines": 5, "limit": 5})
+
+	def test_project_selection(self):
+		"""One project, every project, and an unknown project, with the project name added to texts and errors."""
+		di = self.di
+		registry = SimpleNamespace(rows={"home": {}, "other": {}}, current=lambda: "home")
+		providers = SimpleNamespace(project_registry=lambda kit: registry)
+		seen = []
+
+		def fake_run(kind, op, options, resolve):
+			"""Record the project the worker would search and answer with one row."""
+			seen.append(os.environ["SESSION_MASTER_PROJECT_ID"])
+			if os.environ["SESSION_MASTER_PROJECT_ID"] == "other" and options.get("fail"):
+				return {"error": [400, "bad_request", "boom"]}
+			return {"index": kind, "op": op, "count": 2, "text": "row\n"}
+		loader = SimpleNamespace(load=lambda *args: providers)
+		with mock.patch.object(di, "_kit_loader", lambda: loader), mock.patch.object(di, "_run", fake_run), \
+		     mock.patch.dict(os.environ, {"SESSION_MASTER_PROJECT_ID": "keep"}):
+			one = di.run("code", "q", {"q": "x"})
+			self.assertEqual((one["project_id"], one["text"], seen), ("home", "[home]\nrow\n", ["home"]))
+			self.assertEqual(di.run("code", "q", {"q": "x", "project": "bogus"})["error"][1], "bad_request")
+			everything = di.run("code", "q", {"q": "x", "project": "all"})
+			self.assertEqual((everything["count"], [r["project_id"] for r in everything["projects"]]), (4, ["home", "other"]))
+			failed = di.run("code", "q", {"q": "x", "project": "all", "fail": True})
+			self.assertEqual(failed["error"][2], "[other] boom")
+			self.assertEqual(os.environ["SESSION_MASTER_PROJECT_ID"], "keep")
+		with mock.patch.object(di, "_kit_loader", lambda: SimpleNamespace(load=lambda *args: SimpleNamespace(project_registry=lambda kit: None))), \
+		     mock.patch.object(di, "_run", lambda *args: {"plain": True}):
+			self.assertEqual(di.run("code", "q", {"q": "x"}), {"plain": True})
 
 
 if __name__ == "__main__":

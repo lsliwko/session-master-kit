@@ -2,6 +2,7 @@
 # Line coverage of the kit modules over the kit test suite, including the subprocesses the tests start.
 # Uses `coverage` (Coverage.py) when it is found: $SMK_COVERAGE (the binary, or a venv folder holding bin/coverage or
 # Scripts/coverage.exe), else `coverage` on PATH. Without it the script prints "coverage not installed" and exits 0.
+# SMK_COVERAGE_MISSING=1 adds the uncovered line numbers to the report.
 # Usage: tests/coverage.sh [--min PERCENT] [--modules m1,m2,...] [-- TEST-COMMAND...]   (default test command: ./tests.sh --integration)
 #   --min PERCENT      exit 1 when any module of --modules is below PERCENT (default modules: master_lock,master_state,ledger,master_hooks)
 # How subprocesses are measured: a temporary `smk-coverage.pth` in the site-packages of the coverage interpreter calls
@@ -53,7 +54,7 @@ cat > "$W/coveragerc" <<RC
 [run]
 parallel = True
 data_file = $W/.coverage
-include = */session-master-kit/*.py, */session-master-kit/providers/*.py
+include = */session-master-kit/*.py, */session-master-kit/providers/*.py, */session-master-kit/readers/*.py
 omit = */tests/*, */examples/*, */__pycache__/*
 [paths]
 source =
@@ -71,7 +72,7 @@ PATH="$W/bin:$PATH" "${CMD[@]}"
 rc=$?
 unset COVERAGE_PROCESS_START
 "$COV" combine --rcfile="$W/coveragerc" --keep >/dev/null 2>&1 || "$COV" combine --rcfile="$W/coveragerc" >/dev/null 2>&1
-"$COV" report --rcfile="$W/coveragerc" --data-file="$W/.coverage" --sort=cover | tee "$W/report.txt"
+"$COV" report --rcfile="$W/coveragerc" --data-file="$W/.coverage" --sort=cover ${SMK_COVERAGE_MISSING:+--show-missing} | tee "$W/report.txt"
 "$COV" json --rcfile="$W/coveragerc" --data-file="$W/.coverage" -o "$W/cov.json" >/dev/null 2>&1
 if [ -n "$MIN" ]; then
 	"$PY" -I - "$W/cov.json" "$MIN" "$MODS" <<'PYEOF'

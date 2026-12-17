@@ -741,11 +741,12 @@ class ClaudeProvider(Provider):
 		metadata = self._compact_boundary(record)
 		if metadata is not None:
 			return bool(record.get("isSidechain")), self._compaction_detail(
-				record.get("timestamp"), metadata.get("preTokens"), metadata.get("postTokens"))
+				record.get("timestamp"), metadata.get("preTokens"), metadata.get("postTokens"),
+				metadata.get("trigger"), metadata.get("durationMs"))
 		return None
 
-	def compaction_summary(self, project_dir, session_id, path=None, log_path=None):
-		"""Count Claude boundaries in this session, with completed kit hooks as a fallback."""
+	def compaction_events(self, project_dir, session_id, path=None, log_path=None):
+		"""List the Claude boundaries of this session, with completed kit hooks as a fallback."""
 		folder = self.transcript_dir(project_dir)
 		if path:
 			path = os.path.join(folder, path)
@@ -757,9 +758,8 @@ class ClaudeProvider(Provider):
 			rows = self._compaction_records(path, self._compaction_boundary_row)
 			if rows is not None:
 				is_agent = self.is_agent_transcript(path)
-				events = [detail for sidechain, detail in rows if is_agent or not sidechain]
-				return len(events), dict(events[-1]) if events else None
-		return super().compaction_summary(project_dir, session_id, log_path=log_path)
+				return [dict(detail) for sidechain, detail in rows if is_agent or not sidechain]
+		return super().compaction_events(project_dir, session_id, log_path=log_path)
 
 	def model_from_record(self, fmt, r, main_only):
 		"""Model id of the transcript record R: a 1-tuple, or None to look at the previous record."""

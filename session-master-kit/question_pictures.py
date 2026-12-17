@@ -206,3 +206,115 @@ def read(path):
 	if len(body) != size or _media_type(body) != mime:
 		raise ValueError("picture changed during read")
 	return body, mime
+
+
+# ---- rounds: which pictures are new in the newest round of a question ----
+_MASTER_EVENTS = ("add", "reply", "reopen", "superseded")
+_AUTHOR_EVENTS = ("ask", "followup", "answer")
+SNAP_EVENTS = _MASTER_EVENTS + _AUTHOR_EVENTS + ("edit", "picture")
+_HASHES = {}
+
+
+def _content_id(path):
+	"""Return (size, short content hash) of a picture, cached by size and modification time; None when unreadable."""
+	try:
+		st = os.stat(path)
+		cache_key = (path, st.st_size, st.st_mtime_ns)
+		if cache_key not in _HASHES:
+			digest = hashlib.sha256()
+			with PC.picture_path(path) as f:
+				for chunk in iter(lambda: f.read(1 << 20), b""):
+					digest.update(chunk)
+			if len(_HASHES) > 512:
+				_HASHES.clear()
+			_HASHES[cache_key] = (st.st_size, digest.hexdigest()[:20])
+		return _HASHES[cache_key]
+	except (OSError, ValueError):
+		return None
+
+
+def _relative(project, path):
+	"""Project-relative path with forward slashes when inside the project, else the path itself."""
+	try:
+		project = os.path.realpath(project)
+		if os.path.normcase(os.path.commonpath([path, project])) == os.path.normcase(project):
+			return os.path.relpath(path, project).replace(os.sep, "/")
+	except ValueError:
+		pass
+	return path
+
+
+def snapshot(project, text, attached):
+	"""Record the available pictures of a question at this moment: relative path, size and content hash."""
+	rows = []
+	for row, path in entries(project, text, attached):
+		ident = _content_id(path) if row.get("available") else None
+		if ident:
+			rows.append({"p": _relative(project, path), "s": ident[0], "h": ident[1]})
+	return rows
+
+
+def _snap_keys(snap):
+	"""Return the set of (path, hash) pairs of the picture rows in a snapshot."""
+	return {(row.get("p"), row.get("h")) for row in snap if isinstance(row, dict)}
+
+
+def split(project, found, events, epoch):
+	"""Split FOUND [(row, path)] into (new rows, earlier rows, round number) for the question events EVENTS.
+
+	The newest round is the last run of consecutive master messages; it stays the newest
+	while the author answers it. Baseline = the state recorded with the author message
+	just before that run. A picture is new when its path and content are not in the baseline or when a later event
+	names it explicitly. Events without a recorded state fall back to the file time against the baseline time.
+	No author message before the newest round means every picture is new."""
+	sequence = [(i, ev) for i, ev in enumerate(events) if ev.get("event") in _MASTER_EVENTS + _AUTHOR_EVENTS]
+	last = next((pos for pos in range(len(sequence) - 1, -1, -1) if sequence[pos][1]["event"] in _MASTER_EVENTS), None)
+	start = last
+	while start:
+		if sequence[start - 1][1]["event"] not in _MASTER_EVENTS:
+			break
+		start -= 1
+	head = sequence[:start or 0]
+	round_no = 1 + sum(1 for _, ev in head if ev["event"] in _AUTHOR_EVENTS)
+	at = next((i for i, ev in reversed(head) if ev["event"] in _AUTHOR_EVENTS), None)
+	if last is None or at is None:
+		return [dict(row, new=True, round=round_no) for row, _ in found], [], round_no
+	baseline = events[at]
+	after = events[at + 1:]
+	explicit = set()
+	for ev in after:
+		for raw in ev.get("pictures") or ():
+			try:
+				explicit.add(_scoped_path(project, raw))
+			except (ValueError, TypeError):
+				continue
+	known = _snap_keys(baseline["snap"]) if isinstance(baseline.get("snap"), list) else None
+	since = epoch(baseline.get("ts"))
+	first = {}
+	number = 1
+	for ev in events:
+		if ev.get("event") in _AUTHOR_EVENTS:
+			number += 1
+		for key in _snap_keys(ev["snap"]) if isinstance(ev.get("snap"), list) else ():
+			first.setdefault(key, number)
+	new, earlier = [], []
+	for row, path in found:
+		ident = _content_id(path) if row.get("available") else None
+		key = (_relative(project, path), ident[1] if ident else None)
+		if path in explicit:
+			fresh = True
+		elif not ident:
+			fresh = False
+		elif known is not None:
+			fresh = key not in known
+		else:
+			try:
+				fresh = since is None or os.stat(path).st_mtime > since
+			except OSError:
+				fresh = False
+		if fresh:
+			new.append(dict(row, new=True, round=round_no))
+		else:
+			extra = {"round": first[key]} if key in first else {}
+			earlier.append(dict(row, new=False, **extra))
+	return new, earlier, round_no

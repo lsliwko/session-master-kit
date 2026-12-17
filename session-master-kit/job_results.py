@@ -16,7 +16,9 @@ REQUIRED = ("report.md", "brief.md", "*.patch", "*.diff")
 DEFAULT_PATTERNS = ("*.md", "*.markdown", "*.txt", "*.rst", "*.json", "*.csv", "*.tsv", "*.log")
 MARKER = ".smk-results"
 COPY_PATCH = "unmerged.patch"
-USAGE = "usage: master.py results [JOB]"
+RUNS = ".runs"
+RUN_MARKER = ".smk-run"
+USAGE = "usage: master.py results [JOB] [--run N]"
 
 
 def settings():
@@ -34,6 +36,13 @@ def settings():
 	patterns = conf.get("patterns")
 	patterns = tuple(p for p in patterns if isinstance(p, str)) if isinstance(patterns, list) else DEFAULT_PATTERNS
 	return root.resolve(), int(number("max_file_mb", 2) * MIB), int(number("max_job_mb", 16) * MIB), number("keep_days", 30), patterns
+
+
+def keep_runs():
+	"""Return how many dated runs of one job are kept (results.keep_runs, default 10, at least 1)."""
+	conf = M.CONFIG.get("results")
+	n = conf.get("keep_runs") if isinstance(conf, dict) else None
+	return int(n) if isinstance(n, (int, float)) and not isinstance(n, bool) and 1 <= n < 10000 else 10
 
 
 def _component(name):
@@ -297,14 +306,151 @@ def prune(now, dry):
 	"""Remove expired kit-owned result folders, preserving jobs on the keep-list."""
 	root, _, _, days, _ = settings()
 	expired = [p for p, stamp in _jobs(root) if stamp < now - days * 86400]
-	if not expired:
+	runs = [(r[3], r[1], r[4]) for r in _run_rows(root)]
+	old_runs = [(p, job) for p, job, stamp in runs if stamp < now - days * 86400]
+	limit = keep_runs()
+	per_job = {}
+	for p, job, _ in runs:
+		per_job.setdefault(p.parent, []).append(p)
+	surplus = [p for folder, ps in per_job.items() for p in sorted(ps, key=lambda x: int(x.name))[:max(len(ps) - limit, 0)]]
+	if not expired and not old_runs and not surplus:
 		return 0
-	keep = M.keep_jobs(known_jobs=[p.name for p in expired], strict=True)
+	keep = M.keep_jobs(known_jobs=[p.name for p in expired] + [j for _, j in old_runs], strict=True)
 	expired = [p for p in expired if not M.keep_match(p.name, keep)]
+	doomed = {p for p, job in old_runs if not M.keep_match(job, keep)} | set(surplus)
 	if not dry:
 		for p in expired:
 			shutil.rmtree(p)
-	return len(expired)
+		for p in sorted(doomed):
+			shutil.rmtree(p, ignore_errors=True)
+	return len(expired) + len(doomed)
+
+
+def _project_key():
+	"""Return the selected project id, or "home" without projects."""
+	selected = getattr(getattr(M, "PROJECTS", None), "selected", None) if getattr(M, "PROJECTS", None) else None
+	return selected if isinstance(selected, str) and _component(selected) else "home"
+
+
+def _run_dir(root, project, job):
+	"""Return the folder that holds the dated runs of PROJECT and JOB (separate from the flat folder of the old layout)."""
+	return root / RUNS / project / job
+
+
+def _run_numbers(folder):
+	"""Return {run number: folder} of the kept runs below FOLDER."""
+	found = {}
+	try:
+		for p in folder.iterdir():
+			if p.name.isdigit() and not p.is_symlink() and p.is_dir() and (p / RUN_MARKER).is_file():
+				found[int(p.name)] = p
+	except FileNotFoundError:
+		pass
+	return found
+
+
+def _digest(files):
+	"""Return one hash over relative names and contents."""
+	h = hashlib.sha256()
+	for rel in sorted(files):
+		h.update(rel.encode() + b"\0" + hashlib.sha256(files[rel]).digest())
+	return h.hexdigest()
+
+
+def _trim_runs(folder, limit):
+	"""Remove the oldest runs of one job beyond LIMIT; return the count."""
+	runs = _run_numbers(folder)
+	old = sorted(runs)[:max(len(runs) - limit, 0)]
+	for n in old:
+		shutil.rmtree(runs[n], ignore_errors=True)
+	return len(old)
+
+
+def keep_run(job, work):
+	"""Keep the selected files of the folder WORK as the next dated run of JOB before a relaunch or follow-up clears them.
+
+	Same size limits, exclusions and private-name rules as `save`. Empty files and a state equal to the latest kept run are skipped, so a
+	failing launch never replaces a kept report. Returns the run number, or None when nothing was kept."""
+	if not _component(job) or not Path(work).is_dir():
+		return None
+	root, per_file, per_job, _, patterns = settings()
+	files, total = {}, 0
+	report = Path(work) / "report.md"
+	if not report.is_file() or report.stat().st_size == 0:
+		return None
+	for rel, data in _selected(Path(work), per_file, patterns):
+		if data and rel != COPY_PATCH:
+			total += len(data)
+			if total > per_job:
+				raise ValueError("selected results exceed results.max_job_mb")
+			files[rel] = data
+	if not files:
+		return None
+	folder = _run_dir(root, _project_key(), job)
+	runs = _run_numbers(folder)
+	digest = _digest({"report.md": files["report.md"]})
+	if runs:
+		last = runs[max(runs)]
+		try:
+			if (last / RUN_MARKER).read_text(encoding="utf-8").split()[:1] == [digest]:
+				return None
+		except OSError:
+			pass
+	number = max(runs, default=0) + 1
+	dest = folder / str(number)
+	folder.mkdir(parents=True, exist_ok=True)
+	write = M.PC.state_files().write_file
+	stage = Path(M.P.temp_folder(M.PROJECT, "results", dir=str(folder)))
+	try:
+		for rel, data in files.items():
+			write(str(stage / rel), data)
+		write(str(stage / RUN_MARKER), ("%s %s\n" % (digest, time.strftime("%Y-%m-%d %H:%M:%S"))).encode())
+		M.PC.replace_atomic(stage, dest)
+	finally:
+		shutil.rmtree(stage, ignore_errors=True)
+	_trim_runs(folder, keep_runs())
+	return number
+
+
+def _run_files(run):
+	"""Yield (relative path, size) of one kept run without the marker."""
+	for rel, size in _files(run):
+		if rel != RUN_MARKER:
+			yield rel, size
+
+
+def _run_rows(root, job=None):
+	"""Yield (project, job, run number, folder, saved time) of the kept runs, oldest first per job."""
+	base = root / RUNS
+	try:
+		projects = sorted(p for p in base.iterdir() if p.is_dir() and not p.is_symlink() and _component(p.name))
+	except FileNotFoundError:
+		return
+	for proj in projects:
+		for jp in sorted(p for p in proj.iterdir() if p.is_dir() and not p.is_symlink() and _component(p.name)):
+			if job is not None and jp.name != job:
+				continue
+			for n, run in sorted(_run_numbers(jp).items()):
+				yield proj.name, jp.name, n, run, (run / RUN_MARKER).stat().st_mtime
+
+
+def _show_run(root, job, number):
+	"""Print the files of one kept run, and the text of its report."""
+	rows = [r for r in _run_rows(root, job) if r[2] == number]
+	if not rows:
+		print("results: no run %d of %s" % (number, job), file=sys.stderr)
+		return 1
+	for proj, _, n, run, stamp in rows:
+		files = list(_run_files(run))
+		print("%s run %d | %s | %s | %s,%d file(s)" % (job, n, proj, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp)),
+		                                          "%s bytes " % format(sum(s for _, s in files), ","), len(files)))
+		for rel, _ in files:
+			print("  " + rel)
+		report = run / "report.md"
+		if report.is_file() and report.stat().st_size <= 65536:
+			print("--- report.md ---")
+			print(report.read_text(encoding="utf-8", errors="replace"), end="")
+	return 0
 
 
 def cli(args):
@@ -312,11 +458,16 @@ def cli(args):
 	if args in (["-h"], ["--help"]):
 		print(USAGE)
 		return 0
-	if len(args) > 1 or (args and (args[0].startswith("-") or not _component(args[0]))):
+	run = None
+	if len(args) == 3 and args[1] == "--run" and args[2].isdigit():
+		run, args = int(args[2]), args[:1]
+	if len(args) > 1 or (args and (args[0].startswith("-") or not _component(args[0]))) or (run is not None and not args):
 		print(USAGE, file=sys.stderr)
 		return 2
 	try:
 		root, _, _, _, _ = settings()
+		if run is not None:
+			return _show_run(root, args[0], run)
 		found = False
 		for p, stamp in _jobs(root):
 			if args and p.name != args[0]:
@@ -327,6 +478,11 @@ def cli(args):
 			print(f"{p.name} | {date} | {sum(n for _, n in files):,} bytes | {len(files)} file(s)")
 			for rel, _ in files:
 				print(f"  {rel}")
+		for proj, name, n, folder, stamp in _run_rows(root, args[0] if args else None):
+			found = True
+			files = list(_run_files(folder))
+			print("  run %d | %s | %s | %s bytes | %d file(s) | %s" % (n, name, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp)),
+			                                                         format(sum(s for _, s in files), ","), len(files), proj))
 		if not found:
 			print(f"results: no saved files for {args[0]}" if args else "results: no saved jobs")
 	except (OSError, ValueError) as ex:
