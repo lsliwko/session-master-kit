@@ -69,10 +69,13 @@ def state_files():
 
 _AGENT_RESTART = re.compile(rb"^(?:- \d{4}-\d\d-\d\d \d\d:\d\d successor briefed: |"
                             rb"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d Follow-up started\.$)")
+_STATUS_MARKUP = re.compile(rb"(?:^[ \t]*(?:(?:[-+*]|\d+[.)])[ \t]+)?(?:\*{1,2}|_{1,2}|`)?[ \t]*|;[ \t]+)"
+                            rb"STATUS(?:\*{1,2}|_{1,2})?:[ \t]*(?:(?:\*{1,2}|_{1,2})[ \t]*)?")
+_FOLLOWUP = re.compile(rb"^[ \t]*(?:[-+*] )?(?:\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)? )?Follow-up started\b")
 
 
-def latest_agent_status(path):
-	"""Read backward to the latest line-start STATUS, recognizing the kit's existing restart records."""
+def latest_agent_status(path, decorated=False):
+	"""Read backward to the latest status. In decorated mode normalize markup and return restart records verbatim."""
 	try:
 		with open(path, "rb") as f:
 			end = f.seek(0, os.SEEK_END)
@@ -84,6 +87,12 @@ def latest_agent_status(path):
 				lines[-1] += partial
 				partial = lines.pop(0) if start else b""
 				for line in reversed(lines):
+					if decorated:
+						if _AGENT_RESTART.match(line.rstrip()) or _FOLLOWUP.match(line):
+							return line.decode("utf-8", "replace").strip()
+						match = _STATUS_MARKUP.search(line)
+						if match:
+							return "STATUS: " + line[match.end():].decode("utf-8", "replace").rstrip()
 					if line.startswith(b"STATUS:"):
 						return line.decode("utf-8", "replace").rstrip()
 					if _AGENT_RESTART.match(line.rstrip()):

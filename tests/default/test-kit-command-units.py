@@ -140,7 +140,7 @@ class DashboardCommands(unittest.TestCase):
 				self.assertTrue(close(*args)[0])
 				write, post = self.run_cmd.call_args_list[-2:]
 				if close is D._close_question:
-					self.assertEqual(json.loads(write.kwargs["input"]), ["answer", 3, expected, None, None])
+					self.assertEqual(json.loads(write.kwargs["input"]), ["close-prompt", 3, expected, None, None])
 				else:
 					self.assertEqual(write.args[0][-2:], ["--", expected])
 				self.assertIn("post", post.args[0])

@@ -73,8 +73,8 @@ def _atomic_write_lines(path, rows, raw=()):
 def _archive_inbox(cutoff_ep, dry_run=False):
 	"""Move acknowledged inbox posts older than `cutoff_ep` (all of them when None) into monthly archive files.
 
-	Unread posts are never archived. The inbox is rewritten atomically and the read cursor is reset to the kept acknowledged
-	posts. Lines that are not valid posts are first copied unchanged to archive/damaged-inbox-lines.jsonl: the rewritten inbox holds only
+	Unread posts and answer reminders in their repeat window stay in the inbox. The inbox is rewritten atomically and the read
+	cursor is reset to the kept acknowledged posts. Lines that are not valid posts are first copied unchanged to archive/damaged-inbox-lines.jsonl: the rewritten inbox holds only
 	their placeholders. Return {"archived", "kept", "files"}; nothing is written when `dry_run` is true.
 	"""
 	posts, cur = M.read_inbox()
@@ -84,7 +84,12 @@ def _archive_inbox(cutoff_ep, dry_run=False):
 	unread = posts[cur:]
 	to_arch, keep_acked = {}, []
 	arch_count = 0
+	now = time.time()
 	for p in acked:
+		reminded_at = p.get("answer_reminder_at")
+		if isinstance(reminded_at, (int, float)) and now - reminded_at < M.ANSWER_REMINDER_REPEAT_SECONDS:
+			keep_acked.append(p)
+			continue
 		ep = _parse_ts(p.get("ts"))
 		if cutoff_ep is None or (ep is not None and ep <= cutoff_ep):
 			ym = _month_of(p.get("ts"), ep)
@@ -118,8 +123,8 @@ def _archive_ledger(cutoff_ep, dry_run=False):
 def _archive_ledger_locked(cutoff_ep, dry_run=False):
 	"""Archive the events of closed tasks and questions older than `cutoff_ep` (all closed ones when None); the caller holds the ledger lock.
 
-	Events of an item whose last state is done, answered or superseded go to monthly archive files. The ledger is rewritten
-	with watermark events (highest used T and Q numbers) followed by the kept events, and the task and question views are
+	Events of an item whose last state is done, answered or superseded go to monthly archive files once its tracked answers are
+	handled. The ledger is rewritten with watermark events (highest used T and Q numbers) followed by the kept events, and the task and question views are
 	regenerated. Bookmark events stay in the active ledger for archive lookup. Return
 	{"archived_items", "archived_events", "kept_events", "files"}; nothing is written when `dry_run` is true.
 	"""
@@ -157,8 +162,9 @@ def _archive_ledger_locked(cutoff_ep, dry_run=False):
 			closed_ts[key] = ev.get("date") or ev.get("ts") or ""
 
 	arch_keys = set()
+	pending = {ev["id"] for ev in L.unhandled_answers(events)}
 	for key, st in state.items():
-		if st != "closed":
+		if st != "closed" or (key[0] == "q" and key[1] in pending):
 			continue
 		ep = _parse_ts(closed_ts.get(key))
 		if cutoff_ep is None or (ep is not None and ep <= cutoff_ep):
@@ -308,7 +314,7 @@ def _has_folder(e, copies):
 	return any(p and os.path.lexists(p) for p in paths)
 
 
-def _archive_procs(cutoff_ep, dry_run=False):
+def _archive_procs(cutoff_ep, dry_run=False, closed_statuses=None):
 	"""Move finished/archived registry entries older than CUTOFF_EP into monthly archive files; returns counts and written files.
 
 	An agent entry stays while its work folder or project copy exists."""
@@ -324,6 +330,11 @@ def _archive_procs(cutoff_ep, dry_run=False):
 		if not is_finished or _has_folder(e, copies):
 			kept.append(e)
 			continue
+		if closed_statuses is not None and e.get("kind") == "agent" and not e.get("archived"):
+			path = M._norm_status(e.get("status"))
+			if path and path not in closed_statuses and os.path.isfile(path) and not M._looks_finished(path):
+				kept.append(e)
+				continue
 		ts_raw = e.get("ended") or e.get("done") or e.get("archived") or e.get("added") or ""
 		ep = _parse_ts(ts_raw)
 		if cutoff_ep is None or (ep is not None and ep <= cutoff_ep):
@@ -414,7 +425,7 @@ def _caller_pid():
 	return M.session_pid()
 
 
-def archive_state(older_than_days=30, targets=None, dry_run=False):
+def archive_state(older_than_days=30, targets=None, dry_run=False, close_statuses=False, results_now=None):
 	"""Run archiving routines under GUARD lock (master-only + fencing-token enforced)."""
 	sel = tuple(targets) if targets else ALL_TARGETS
 	for t in sel:
@@ -437,9 +448,14 @@ def archive_state(older_than_days=30, targets=None, dry_run=False):
 		if "stats" in sel:
 			results["stats"] = _archive_stats(cutoff_ep, dry_run=dry_run)
 		if "procs" in sel:
-			results["procs"] = _archive_procs(cutoff_ep, dry_run=dry_run)
+			closed, warnings = M.close_proven_statuses(dry_run) if close_statuses else (None, [])
+			results["procs"] = _archive_procs(cutoff_ep, dry_run=dry_run, closed_statuses=closed)
+			if close_statuses:
+				results["procs"].update(closed_statuses=len(closed), warnings=warnings)
 		if "files" in sel:
 			results["files"] = _archive_files(cutoff_ep, dry_run=dry_run)
+		if results_now is not None:
+			results["expired_results"] = M._submod("job_results").prune(results_now, dry_run)
 	return results
 
 

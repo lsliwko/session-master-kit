@@ -160,7 +160,7 @@ class StatusLines(unittest.TestCase):
 		self.assertTrue(M._looks_finished(status("v-b", ["x", "STATUS: FAILED y", "TOKENS: 5", "TOKENS: 6"])))
 		self.assertTrue(M._looks_finished(status("v-c", ["log"] + REPORT)))
 		self.assertFalse(M._looks_finished(status("v-d", ["log"] + REPORT[:5])))
-		self.assertFalse(M._looks_finished(status("v-e", ["STATUS: DONE", "but more"])))
+		self.assertTrue(M._looks_finished(status("v-e", ["STATUS: DONE", "but more"])))
 		self.assertFalse(M._looks_finished(status("v-f", "")))
 		self.assertTrue(M._ends_with_report(REPORT))
 		self.assertFalse(M._ends_with_report(REPORT[::-1]))

@@ -1262,6 +1262,7 @@ def _collect_questions_detail(dependencies=None):
 			thread = threads[M.q_num(block)]
 			questions_detail.append(dict(_question_detail(block, impacts.get(M.q_num(block), ())),
 			                             starter="master", turn="author", revision=thread["revision"], can_bookmark=can_bookmark,
+			                             answer_handled=thread["answer_handled"],
 			                             bookmarked=thread["bookmarked"], exchange_count=thread["exchange_count"],
 			                             has_pictures=next(ledger.q_picture_entries(block), None) is not None))
 		for block in reversed(answered + list(author.values())):
@@ -1272,6 +1273,7 @@ def _collect_questions_detail(dependencies=None):
 			              "tasks": [int(x) for x in re.findall(r"T(\d+)", M.q_field(block, "Tasks"))],
 			              "topic": M.q_field(block, "Topic"),
 			              "title": M.q_title(block), "starter": thread["starter"], "turn": thread["turn"],
+			              "answer_handled": thread["answer_handled"],
 			              "can_bookmark": can_bookmark, "bookmarked": thread["bookmarked"], "exchange_count": thread["exchange_count"],
 			              "revision": thread["revision"], "asked": thread["messages"][-1]["time"][:10]})
 	except Exception:
@@ -2000,6 +2002,7 @@ def _master_env(allow_offline=False):
 	env = P.child_env(M.PROJECT, M.STATE)
 	env["MASTER_NO_CAFFEINE"] = "1"
 	env["MASTER_NO_STATS"] = "1"
+	env["SESSION_MASTER_DASHBOARD_WRITE"] = "1"
 	lock = M.read_lock()
 	if allow_offline and M.owner_state(lock) == "dead":
 		return env, None	# do not borrow a dead session's PID, identity or fence
@@ -2046,13 +2049,10 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 		"action, n, text, project, revision, *extra = json.load(sys.stdin)\n"
 		"options = extra[0] if extra else {}\n"
 		"ledger = master._submod('ledger')\n"
-		"if action == 'answer': ledger.q_answer(n, text, revision=revision)\n"
+		"if action == 'answer': ledger.q_answer(n, text, revision=revision, dashboard=True)\n"
+		"elif action == 'close-prompt': ledger.q_answer(n, text, revision=revision, track=False)\n"
 		"elif action == 'review':\n"
-		"    decision = options['decision']\n"
-		"    ledger.q_review(n, revision=revision, **decision)\n"
-		"    key = ledger.project_ids(ledger.ledger_events(False)).get(('q', str(n)), 'home')\n"
-		"    try: master.post('dashboard', f'Picture review for Q{n}: {decision[\"action\"]}. See master.py q-show {n}.', quiet=True, project_id=key)\n"
-		"    except OSError as ex: print(f'Q{n} saved. Inbox unavailable: {ex}', file=sys.stderr)\n"
+		"    ledger.q_review(n, revision=revision, dashboard=True, **options['decision'])\n"
 		"elif action == 'bookmark':\n"
 		"    ledger.set_question_bookmark(n, options['bookmarked'])\n"
 		"    print(json.dumps({'question_id': n, 'bookmarked': options['bookmarked']}))\n"
@@ -2068,7 +2068,7 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 		return False, f"Could not save question: {ex}"
 	if proc.returncode:
 		return False, (proc.stderr or proc.stdout).strip()
-	if action in ("answer", "review"):
+	if action in ("answer", "review", "close-prompt"):
 		return True, {"question_id": n, "message": proc.stdout.strip()}
 	data = json.loads(proc.stdout.splitlines()[-1])
 	if action in ("export", "bookmark"):
@@ -2077,7 +2077,7 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 	return True, {"question_id": n, "message": f"Q{n} saved"}
 
 
-def _answer_question(qid, answer, revision=None):
+def _answer_question(qid, answer, revision=None, *, close=False):
 	"""Validate an author answer and use the same locked write as q-answer."""
 	try:
 		n = int(str(qid).lstrip("Qq"))
@@ -2090,7 +2090,7 @@ def _answer_question(qid, answer, revision=None):
 		return False, "answer cannot be empty"
 	if len(text) > 4000:
 		return False, "answer exceeds 4000 chars"
-	return _question_write("answer", n, text, revision=revision)
+	return _question_write("close-prompt" if close else "answer", n, text, revision=revision)
 
 
 def _validated_task_override(provider, model):
@@ -2732,7 +2732,7 @@ def _close_task(tid, outcome="done", result=""):
 def _close_question(qid, reason="", revision=None):
 	"""Close open question Q<qid> via master.py q-answer and notify master inbox."""
 	clean_reason = re.sub(r"\s+", " ", str(reason or "")).strip() or "Closed from dashboard"
-	ok, msg = _answer_question(qid, clean_reason, revision)
+	ok, msg = _answer_question(qid, clean_reason, revision, close=True)
 	if not ok:
 		return False, msg
 	try:

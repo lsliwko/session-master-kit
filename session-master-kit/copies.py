@@ -138,18 +138,20 @@ def read_registry():
 	return M._read_state_json(registry_path(), dict)
 
 
-def update_registry(job, fields=None, drop=()):
+def update_registry(job, fields=None, drop=(), locked=False):
 	"""Merge FIELDS into the registry entry of JOB and remove the keys in DROP, under the state lock; return the new entry."""
 	os.makedirs(M.STATE, exist_ok=True)
-	with open(M.GUARD, "a+") as g:
-		M.lock_ex(g)
-		reg = read_registry()
-		entry = dict(reg.get(job) or {})
-		entry.update(fields or {})
-		for k in drop:
-			entry.pop(k, None)
-		reg[job] = entry
-		M._write_state_json(registry_path(), reg)
+	if not locked:
+		with open(M.GUARD, "a+") as g:
+			M.lock_ex(g)
+			return update_registry(job, fields, drop, locked=True)
+	reg = read_registry()
+	entry = dict(reg.get(job) or {})
+	entry.update(fields or {})
+	for k in drop:
+		entry.pop(k, None)
+	reg[job] = entry
+	M._write_state_json(registry_path(), reg)
 	return entry
 
 
@@ -158,10 +160,10 @@ def _now():
 	return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def default_source():
+def default_source(project=None):
 	"""Return the folder copies are made from: config copies.source, else the project folder."""
 	src = _cfg().get("source")
-	return _abs(src) if src else M.PROJECT
+	return _abs(src) if src else project or M.PROJECT
 
 
 def default_dest(job):
@@ -199,10 +201,10 @@ def base_files(job):
 
 
 @contextlib.contextmanager
-def _copy_lock(job):
+def _copy_lock(job, wait=COPY_LOCK_WAIT):
 	"""Context manager: only one merge-copies or copy-refresh works on the copy of JOB at a time; raise MergeStop when it stays busy."""
 	copy_info(job)
-	lock = PC.state_files().locked(os.path.join(copies_dir(), "base", job), COPY_LOCK_WAIT)
+	lock = PC.state_files().locked(os.path.join(copies_dir(), "base", job), wait)
 	try:
 		lock.__enter__()
 	except OSError as ex:
@@ -247,18 +249,25 @@ def _walk(top, exclude=()):
 				yield rel, p
 
 
-def _copy_sizes(top, exclude, clone):
+def _copy_sizes(top, exclude, clone, limit=None):
 	"""Return total file bytes and, for clones, an upper estimate for the ZIP and manifest."""
 	need, base_need = 0, 256 if clone else 0
 	for rel, path in _walk(top, exclude):
 		size = os.path.getsize(path)
 		need += size
+		if limit is not None and need > limit:
+			break
 		if clone:
 			# Allow for JSON escaping, ZIP headers, and deflate overhead for possible base text.
 			base_need += 512 + 12 * len(os.fsencode(rel))
 			if size <= BASE_TEXT_MAX:
 				base_need += size + size // 1000 + 32
 	return need, base_need
+
+
+def size_above(source, dest, limit, exclude=()):
+	"""Check the size of the files a copy would include, stopping at the limit."""
+	return _copy_sizes(source, [M.STATE, copies_dir(), dest, *exclude], False, limit)[0] > limit
 
 
 @contextlib.contextmanager
@@ -327,12 +336,12 @@ def _base_id(files):
 	return h.hexdigest()
 
 
-def _copy_tree(src, dst, archive, clone, need, reserve):
+def _copy_tree(src, dst, archive, clone, need, reserve, exclude=()):
 	"""Copy SRC into DST, save the base text into ARCHIVE and return the manifest and number of cloned files."""
 	files = {}
 	cloned = 0
 	budget = None if clone else _copy_budget(src, dst, need)
-	exclude = [M.STATE, copies_dir(), dst]
+	exclude = [M.STATE, copies_dir(), dst, *exclude]
 	with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as zf:
 		for rel, p in _walk(src, exclude):
 			st = os.stat(p)
@@ -379,7 +388,7 @@ def _copy_tree(src, dst, archive, clone, need, reserve):
 
 # ---- copy ----
 
-def make_copy(job, source=None, dest=None):
+def make_copy(job, source=None, dest=None, *, exclude=(), locked=False):
 	"""Copy the folder SOURCE into DEST for agent JOB and register it; return the exit code.
 
 	An existing registered copy is reported and kept (the command is idempotent). An existing folder at DEST that is not the
@@ -395,7 +404,7 @@ def make_copy(job, source=None, dest=None):
 	dst = _abs(dest) if dest else default_dest(job)
 	known = read_registry().get(job)
 	if os.path.exists(dst):
-		if known and _same(known.get("path"), dst):
+		if known and _same(known.get("path"), dst) and os.path.isdir(dst):
 			print("exists: %s (base %s of %s)" % (dst, _short(known.get("base")), known.get("source")))
 			return 0
 		sys.stderr.write("copy: %s exists and is not the registered copy of %s; choose another --dest\n" % (dst, job))
@@ -418,21 +427,24 @@ def make_copy(job, source=None, dest=None):
 	if _same(src, dst) or os.path.normcase(os.path.realpath(src)).startswith(os.path.normcase(os.path.realpath(dst)) + os.sep):
 		sys.stderr.write("copy: the destination %s contains the source\n" % dst)
 		return 1
-	os.makedirs(dst, exist_ok=True)
-	if os.path.exists(_next_base_path(job)):
-		os.remove(_next_base_path(job))	# left by a killed refresh of an earlier copy
+	os.makedirs(dst, exist_ok=False)
 	try:
+		if os.path.exists(_next_base_path(job)):
+			os.remove(_next_base_path(job))	# left by a killed refresh of an earlier copy
 		clone = _probe_clone(src, dst)
-		need, base_need = _copy_sizes(src, [M.STATE, copies_dir(), dst], clone)
+		need, base_need = _copy_sizes(src, [M.STATE, copies_dir(), dst, *exclude], clone)
 		base = os.path.dirname(_base_zip_path(job))
 		os.makedirs(base, exist_ok=True)
 		if clone and base_need > shutil.disk_usage(base).free:
 			raise MergeStop("base archive and manifest need up to %d bytes at %s" % (base_need, base))
 		reserve = base_need if clone and os.stat(base).st_dev == os.stat(dst).st_dev else 0
 		with _temporary_file(base, ".smk-copy-") as archive:
-			manifest, cloned = _copy_tree(src, dst, archive, clone, need, reserve)
+			manifest, cloned = _copy_tree(src, dst, archive, clone, need, reserve, exclude)
 			PC.state_files().write_file(_manifest_path(job), json.dumps(manifest))
 			PC.replace_atomic(archive, _base_zip_path(job))
+		n = len(manifest["files"])
+		update_registry(job, {"path": dst, "source": src, "base": manifest["id"], "created": _now(), "files": n},
+		                drop=("merge", "branch", "refresh"), locked=locked)
 	except MergeStop as ex:
 		shutil.rmtree(dst, ignore_errors=True)
 		sys.stderr.write("copy: %s\n" % ex)
@@ -440,8 +452,6 @@ def make_copy(job, source=None, dest=None):
 	except BaseException:	# disk full or interrupted: leave no partial copy behind
 		shutil.rmtree(dst, ignore_errors=True)
 		raise
-	n = len(manifest["files"])
-	update_registry(job, {"path": dst, "source": src, "base": manifest["id"], "created": _now(), "files": n}, drop=("merge", "branch", "refresh"))
 	method = (", cloned" if cloned == n else ", %d cloned" % cloned) if cloned else ""
 	print("copy: %s (base %s of %s, %d file(s)%s)" % (dst, _short(manifest["id"]), src, n, method))
 	print("work only in the copy; merge with: master.py merge-copies %s" % job)

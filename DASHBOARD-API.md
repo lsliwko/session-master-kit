@@ -36,13 +36,13 @@ optional `project` in the JSON body. MCP searches accept the same query selector
 | Topic | Rule |
 |---|---|
 | Base path | `/api/v2` |
-| Success (read) | `200 {"ok": true, "data": ..., "version": "<etag>"}` with header `ETag: <etag>` for JSON data; question pictures send raster bytes |
+| Success (read) | `200 {"ok": true, "data": ..., "version": "<etag>"}` with header `ETag: <etag>` for JSON data; question pictures and file previews send raw content |
 | Success (write) | `200`, `201` (created) or `202` (accepted) `{"ok": true, "data": ...}` |
-| Error | `{"ok": false, "error": {"code": "<code>", "message": "<text>"}}` |
+| Error | `{"ok": false, "error": {"code": "<code>", "message": "<text>"}}`; file preview path refusals use plain text |
 | Conditional read | `If-None-Match: <etag>` -> `304` without a body when the data has not changed |
 | Write body | JSON object, at most 16384 bytes, `Content-Type: application/json`; an empty body counts as `{}` |
 | Host | `Host` must be `127.0.0.1:<port>` or `localhost:<port>` (else `403`; DNS-rebinding guard) |
-| Origin | when sent, `Origin` must be this server (else `403`) |
+| Write Origin | when sent on a write request, `Origin` must be this server (else `403`) |
 | Protected actions | `POST /server/*`, `/kit/upgrade`, index updates, note comments and opening a question path need `Origin` = this server and `server_id` from `GET /meta` in the body |
 | Caching | every answer carries `Cache-Control: no-store` |
 
@@ -74,11 +74,14 @@ Error codes and statuses:
 | `GET /questions` | `{open, other}` for this endpoint and the Questions panel. Both lists include `topic`, `bookmarked`, `can_bookmark` and `exchange_count`. Only `open` contains questions awaiting the author, including `has_pictures` and `approval`. `other` holds author threads and closed summaries, including bookmarked archives. |
 | `GET /questions/{id}` | one open, answered or archived question (`3` or `Q3`) with `starter`, `turn`, `topic`, `revision`, `bookmarked`, `can_bookmark`, `exchange_count`, ordered `messages` (each has `side`, `time`, `text`), `open`, `pictures`, `approval` and, when open, `options` (quick answers parsed from `(a) ...`) and `cli`. Candidate pictures include an `option` letter. A review message includes `decision` with `action`, `note` and, for approvals, `option` and `picture`. |
 | `GET /questions/{id}/pictures/{index}` | original raster bytes with the matching image content type, `nosniff` and `no-store`; unavailable pictures or indices return `404` |
+| `GET /questions/{id}/file?reference=...` | URL-encode the exact `reference` from a question message part. Returns UTF-8 plain text (including HTML and SVG source), PNG/JPEG/GIF/WebP bytes, or a plain-text folder listing of up to 1,000 visible names. Hidden or secret-like paths, missing files, out-of-scope paths and references absent from the question return `404`. Unsupported files and files over 8 MiB return a plain-text explanation. Responses use `nosniff` and `no-store`. |
 | `GET /inbox?filter=all\|unread\|read&limit=N` | inbox posts newest first: `{items: [{id, ts, from, to, text, unread, corrupt}], counts: {all, unread, read}, total, filter, limit}`; `unread` = posts after the read cursor (the master line's `inbox_unread`); `limit` 1-500 (default 50), `total` = posts matching the filter; 400 on a bad `filter` or `limit`; read-only, never moves the cursor |
 | `GET /agents/{name}/output` | recent output lines of a live sub-agent |
 | `GET /agents/{name}/messages?run_id=...` | forwarding mode, availability and message history for one run. Omitting `run_id` selects the current registration |
-| `GET /sqlite/databases/{name}` | one database with tables, indexes and recent queries |
+| `GET /sqlite/databases/{name}` | one database with tables, indexes and recent queries; `status` is `ok`, `warn` or `error` and `status_reasons` holds one sentence per reason (also in the `sqlite` panel rows) |
 | `GET /kit/update` | installed and latest kit version, queued upgrade task |
+
+Question summaries and details include `answer_handled`. It is `false` when a tracked author answer is outstanding, `true` when all tracked answers were handled and `null` when tracking has no answer for this question. Tracked answer messages carry `handled`, with `handled_at` and `handled_by` when handled.
 
 Every task item (list and single form) carries `only_provider` (the one provider that may run the task, `""` when unbound) and
 `only_provider_blocked` (why that provider cannot be used now, `""` when it can). A bound task whose provider cannot be used has

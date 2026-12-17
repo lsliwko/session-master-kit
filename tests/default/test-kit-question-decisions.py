@@ -62,6 +62,7 @@ class QuestionDecisions(unittest.TestCase):
 		self.request(review, {"action": "approve", "option": "B", "revision": q["revision"], "note": "Readable"})
 		result = self.request(path)
 		self.assertFalse(result["open"])
+		self.assertFalse(result["answer_handled"])
 		self.assertEqual(result["messages"][-1]["decision"],
 		                 {"action": "approve", "option": "B", "picture": "B variant.gif", "note": "Readable"})
 		self.assertIn("Approved B (B variant.gif)", F.cli("q-show", n, check=True)[1])
@@ -81,6 +82,8 @@ class QuestionDecisions(unittest.TestCase):
 		F.cli("q-reopen", n, "Second prompt", check=True)
 		self.assertEqual(self.request(path)["exchange_count"], 2)
 		F.cli("q-answer", n, "--date", "2020-01-02", "Approved", check=True)
+		F.cli("claim", "reviewer", check=True)
+		F.cli("q-handled", n, check=True)
 		before = self.request(path)
 		self.assertIn("archived 1 closed item", F.cli("archive-state", "--only", "ledger", "--older-than", 1, check=True)[1])
 		archived = self.request(path)

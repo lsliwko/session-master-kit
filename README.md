@@ -8,7 +8,7 @@
 ![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-64748b)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-4f46e5)](LICENSE)
 
-**Version 11.7.0** · [Quick start](#quick-start) · [Dashboard](#dashboard) · [Manual](INSTRUCTIONS.md) · [Plugins](PLUGINS.md) · [Changelog](CHANGELOG.md)
+**Version 11.8.0** · [Quick start](#quick-start) · [Dashboard](#dashboard) · [Manual](INSTRUCTIONS.md) · [Plugins](PLUGINS.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
@@ -217,7 +217,7 @@ panel settings and colour scheme. A new browser or address starts with the view 
 - **See** the context size of the master and its agents, tokens by hour, task and agent, estimated cost, cache hit rate, search
   statistics, running processes and file locks.
 - **Act** on tasks and questions: add, start, prioritize, close, answer and comment. Use **After** to wait for a task or kit version, or **Block on question** to wait for an existing or new question. The Tasks panel groups these dependencies under **Blocked by** and links the task and question numbers.
-- **Open local paths** from a question or reply. Use an absolute path, a home-relative path such as `~/notes.txt`, or a path relative to the question's project. Quote paths with spaces or use Markdown links such as `[Draft](<docs/first draft.md>)`. The dashboard host opens folders in its file manager and files in their default viewer. Scripts and executables reveal their containing folder. The link target must exist inside the project or the dashboard user's home.
+- **Open local paths** from a question or reply. Use an absolute path, a home-relative path such as `~/notes.txt`, or a path relative to the question's project. Quote paths with spaces or use Markdown links such as `[Draft](<docs/first draft.md>)`. A regular click on the dashboard host opens folders in its file manager and files in their default viewer. Scripts and executables reveal their containing folder. Open the link in a new tab to preview text, raster images or folder contents in the browser. Browser previews exclude hidden and secret-like paths and limit files to 8 MiB. The link target must exist inside the project or the dashboard user's home.
 - **Configure** providers, model tiers, context limits and quota thresholds.
 
 The charts and provider cards include local GitHub Copilot CLI and OpenCode usage for the project. A signed-in GitHub CLI supplies
@@ -288,6 +288,16 @@ dashboard under **Providers Settings**.
 
 ### Delegation and agent results
 
+`brief JOB --copy [SOURCE]` prepares `copy/` inside the job's work folder and records the edit path, source, read-only Git rule
+and master merge command. `SOURCE` defaults to `copies.source` or the project's folder. A registered copy is reused, including
+on `brief JOB --continue`. If no work root is configured, copy briefs use `<state>/agents/JOB/`.
+
+Set `"brief": {"auto_copy_kinds": ["code"], "auto_copy_max_bytes": 2147483648}` in `session-master-config.json` to enable copies
+for selected brief kinds or linked task categories. The default kind list is empty. `--no-copy` skips the copy for one brief.
+Automatic copies use the copy ignore list and stop before registration if the source exceeds the limit (2 GiB by default).
+The command prints an explicit `brief ... --copy` invocation for proceeding. Explicit copies bypass this size limit.
+`brief-check` and `brief-launch` warn about missing copy folders and Git commands blocked by the agent guard.
+
 With multiple providers enabled, `brief` recommends a provider and model using cached quota. The task loop shows the
 provider order for unbound tasks. A known healthy quota ranks ahead of unknown cloud quota. Exhausted providers
 wait for reset. Use `--provider P` to choose explicitly. `helper_llm.backends` defaults to `auto` for quota order.
@@ -306,21 +316,26 @@ Missing verdicts count as unjudged, except that a handoff counts as partial. Aft
 fixed half a point, partial and bad zero. The score is the mean. See [agent statistics](INSTRUCTIONS.md#agent-results)
 for maintenance thresholds and proposed instructions.
 
+When `agent-done`, `sweep-work` or `archive` removes a job's work folder, it saves the selected files first.
+Use `results [JOB]` to find them. See [saved job results](INSTRUCTIONS.md#saved-job-results) for selection and retention settings.
+
 ## Commands worth knowing
 
 All of them start with `python3 -I session-master-kit/master.py`, for example `master.py helper status`.
 
 | Command | What it does |
 |---|---|
-| `status-all` | Active agents, orphans and tasks blocked on an open question |
+| `status-all [--full]` | Agents that need attention, tasks with unmet dependencies, unhandled answers, and counts of finished and unregistered reports. `--full` lists individual unregistered reports, handoffs and manual close suggestions. |
 | `agent-run JOB BRIEF_FILE` | Run a [foreground Codex job](INSTRUCTIONS.md#foreground-agent-jobs) with a workspace sandbox by default and print its report |
+| `results [JOB]` | List saved job results, or list the files of one job |
 | `q-ask`, `q-list --master`, `q-reply`, `q-reopen` | Either side can start a numbered conversation. Use **Add question** to choose a project or leave it to the master. Change projects in the conversation at any time. |
 | `q-add --approval`, `q-review` | Review up to three picture choices in the dashboard, approve a letter, or send a redo note. |
+| `q-handled N[,N] [NOTE]` | Record that the master acted on the answers to these questions. |
 | `q-topic`, `q-export` | Group question conversations by project and topic. Use **Export decisions** to write the topic's decisions to Markdown in the project. |
 | `t-list`, `q-list`, `t-history N`, `t-trace N` | Open tasks and questions, the ledger events of one task, its joined trace (agents, files, release) |
 | `post`, `inbox` | Messages between sessions, also across providers |
 | `report --weekly --by model` | Tokens, time and cost; `t-tokens` and `t-spend` add what the transcripts cannot show |
-| `maintenance --dry-run` | What the [periodic maintenance](INSTRUCTIONS.md#periodic-maintenance) would archive, rotate or remove |
+| `maintenance --dry-run` | What the [periodic maintenance](INSTRUCTIONS.md#periodic-maintenance) would close, archive, rotate or remove |
 | `install PROJECT --rollback` | Puts the [previous kit version](INSTRUCTIONS.md#self-test-and-rollback) back |
 | `copy JOB`, `copy-refresh JOB`, `merge-copies JOB...` | [Parallel working copies](INSTRUCTIONS.md#parallel-working-copies) with copy-on-write on supported volumes and a three-way merge |
 | `context-tune` | [Context limits](INSTRUCTIONS.md#context-limits-and-compaction) per model, computed from your own sessions |
@@ -328,6 +343,11 @@ All of them start with `python3 -I session-master-kit/master.py`, for example `m
 | `quota` | Remaining allowance per provider |
 | `plugins --check` | Checks the plugins in `session-master-kit/plugins/` |
 | `help <command>` | Options and examples of one command |
+
+`claim`, `status-all` and `q-list` show up to ten unhandled answers, newest first. The master can clear a warning with
+`q-handled` or by recording a later ledger event for a linked task. Answers the master records with
+`q-answer` or `q-review` are marked handled immediately. Inbox acknowledgement marks the post read. Answer tracking starts with
+answers saved by this version in ledger mode.
 
 ## Extend it
 

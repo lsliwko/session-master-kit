@@ -134,7 +134,7 @@ def infer_tasks(name, what=""):
 	return (nums, src) if nums else ([], None)
 
 
-def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False, tasks=None, work_dir=None, job_kind=None, fresh=False, provider=None, model=None, effort=None, prompt="", brief_path=None, context_limit=None):
+def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False, tasks=None, work_dir=None, job_kind=None, fresh=False, provider=None, model=None, effort=None, prompt="", brief_path=None, context_limit=None, continues=None):
 	"""tasks (10.2.0): task numbers the agent works on; kept from an earlier entry of the same agent when not given, else read from the
 	job name or the description (infer_tasks; entry field tasks_from). job_kind: the brief's kind (agent-done default kind).
 	work_dir: absolute path of the agent's work folder (`archive` removes it); kept from an earlier entry when not given.
@@ -156,7 +156,7 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 			name = prev[0]["agent"]
 		entry = {"kind": "agent", "agent": name, "pid": me, "lstart": start, "owner": owner, "what": what,
 		         "status": status, "added": time.strftime("%Y-%m-%d %H:%M:%S")}
-		final = bool(prev and status_final(status))
+		final = bool(prev and status_final(status, decorated=True))
 		restarting = bool(prev and (prev[0].get("done") or final))
 		aid = agent_id or next((p.get("agent_id") for p in prev if p.get("agent_id") and not fresh), None)
 		if aid:
@@ -191,6 +191,9 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 		bp = brief_path or next((p["brief_path"] for p in prev if p.get("brief_path")), None)
 		if bp:
 			entry["brief_path"] = bp
+		prior = continues if continues is not None else next((p["continues"] for p in prev if p.get("continues")), [])
+		if prior:
+			entry["continues"] = prior
 		if context_limit is None:
 			context_limit = P.brief_context_limit(prompt) or (prev[0].get("context_limit") if prev and not fresh else None)
 		if context_limit:
@@ -256,7 +259,7 @@ def _agent_done_unlock_files(name):
 		pass
 
 
-def finish_agent(job, reason, line=None, **event):
+def finish_agent(job, reason, line=None, *, decorated=False, **event):
 	"""The one end of the agent JOB (name or agent id) for every path; calling it again is harmless. Returns the entries it ended.
 
 	REASON and what it records in the registry entry:
@@ -277,7 +280,7 @@ def finish_agent(job, reason, line=None, **event):
 		if mine:
 			send = False
 		for e in mine:
-			final = status_final(e.get("status")) if reason == "status file" else None
+			final = status_final(e.get("status"), decorated) if reason == "status file" else None
 			if reason == "status file" and (e.get("done") or e.get("archived") or not final or foreground_launcher_alive(e)):
 				continue
 			if reason == "orphaned" and (e.get("ended") or agent_state(e) != "ORPHANED"):
@@ -537,14 +540,14 @@ def foreground_launcher_alive(e):
 	return bool(pid and (proc_alive(dict(pid=pid, lstart=start)) if start else PC.pid_alive(pid) is True))
 
 
-def agent_state(e):
+def agent_state(e, status_line=None):
 	"""RUNNING (owner session alive, not done), DONE, HANDOFF (stopped at its context limit, a successor continues the job), or ORPHANED
 	(owner session gone before done)."""
 	if foreground_launcher_alive(e):
 		return "RUNNING"
-	if e.get("done") or status_final(e.get("status")):
+	if e.get("done") or (status_final(e.get("status")) if status_line is None else STATUS_FINAL.match(status_line)):
 		return "DONE"
-	if status_handoff(e.get("status")):
+	if (status_handoff(e.get("status")) if status_line is None else re.match(r"STATUS: HANDOFF\b", status_line)):
 		return "HANDOFF"
 	if e.get("worker_exit"):
 		return "DONE"
@@ -590,9 +593,9 @@ def _status_lines(p, nbytes=16384):
 		return []
 
 
-def status_final(p):
+def status_final(p, decorated=False):
 	"""Return the latest STATUS line if it declares the agent finished."""
-	line = PC.latest_agent_status(status_abspath(p))
+	line = PC.latest_agent_status(status_abspath(p), decorated=decorated)
 	return line if line and STATUS_FINAL.match(line) else None
 
 
@@ -620,7 +623,7 @@ def status_last(p):
 	return (line or next((l.strip() for l in reversed(_status_lines(p)) if l.strip()), ""))[:140]
 
 
-def sync_status_done():
+def sync_status_done(decorated=False):
 	"""Mark agents whose latest STATUS is DONE, FAILED or PARTIAL and return the newly marked entries."""
 	procs = read_procs()
 	owners = {l.get("owner") for l in read_file_locks(prune=False).values() if isinstance(l, dict)} - {None, ""}
@@ -629,14 +632,14 @@ def sync_status_done():
 			for n in {e.get("agent"), e.get("agent_id")} & owners:
 				_agent_done_unlock_files(n)
 	cand = [e for e in procs if e.get("kind") == "agent" and not e.get("done") and not e.get("archived")
-	        and not foreground_launcher_alive(e) and status_final(e.get("status"))]
+	        and not foreground_launcher_alive(e) and status_final(e.get("status"), decorated)]
 	if not cand:
 		return []
 	newly = []
 	for e in cand:
-		newly += finish_agent(e.get("agent"), "status file")
+		newly += finish_agent(e.get("agent"), "status file", decorated=decorated)
 	try:
-		forward_done_reports()	# the current master gets the report once, also when the owner session is no longer master
+		forward_done_reports(decorated=decorated)	# the current master gets the report once, also when the owner session is no longer master
 	except Exception:
 		pass
 	return newly
@@ -654,7 +657,7 @@ def done_report_text(e, n=6):
 	return "\n".join(l[:300] for l in tail)
 
 
-def forward_done_reports(hours=6):
+def forward_done_reports(hours=6, decorated=False):
 	"""Post the final report of each agent whose latest STATUS is final (changed within HOURS) to the inbox of the
 	CURRENT master, once per agent (registry marker `reported`, set after the post; `reporting` = time of a post in progress, a claim older than 120 s is taken over, so a process killed before its post loses no report). Nothing is posted when the agent's owner is the current master (it
 	sees the report through proc-wait/status-all itself) or when no live named master exists; the marker is set in those cases too.
@@ -663,7 +666,7 @@ def forward_done_reports(hours=6):
 	cand = []
 	for e in read_procs():
 		if (e.get("kind") != "agent" or e.get("archived") or e.get("reported") or
-		    foreground_launcher_alive(e) or not status_final(e.get("status"))):
+		    foreground_launcher_alive(e) or not status_final(e.get("status"), decorated)):
 			continue
 		if now - float(e.get("reporting") or 0) < 120:
 			continue	# another process is posting it
@@ -881,44 +884,86 @@ def procs_list(show_all=False):
 	handover_stale_line()
 
 
-def status_all():
-	"""Print active agent status and tasks with unmet dependencies."""
-	for e in sync_status_done():
-		print(f"{e['agent']}: DONE (status file) | {e.get('final')}")
-	rows = [e for e in read_procs() if e.get("kind") == "agent" and not e.get("archived") and agent_state(e) != "DONE"]
-	unreg = unreg_lines()
-	if not rows and not unreg:
+def status_all(full=False):
+	"""Print agents that need attention, or the detailed agent and status-file list."""
+	newly = sync_status_done(decorated=True)
+	procs = read_procs()
+	agents = [e for e in procs if e.get("kind") == "agent" and not e.get("archived")]
+	closed = {t_num(t) for t in t_load()[2]}
+	succeeded = {(e.get("project_id", "home"), _norm_status(p)) for e in agents for p in e.get("continues", [])
+	             if _norm_status(p) != _norm_status(e.get("status"))}
+	rows = []
+	active_paths = set()
+	for e in agents:
+		path = _norm_status(e.get("status"))
+		line = PC.latest_agent_status(path, decorated=True) or ""
+		st = agent_state(e, line)
+		if not foreground_launcher_alive(e):
+			marker = re.match(r"^STATUS: (FAILED|PARTIAL|HANDOFF)\b", line)
+			if marker:
+				st = marker[1]
+			elif line and not line.startswith("STATUS:") and st in ("DONE", "HANDOFF"):
+				st = "RUNNING" if e.get("pid") is None or proc_alive(e) else "ORPHANED"
+		if st == "DONE":
+			continue
+		active_paths.add(path)
+		handoff_pending = st == "HANDOFF" and ((e.get("project_id", "home"), path) not in succeeded
+		                  and not _linked_tasks_closed(e.get("tasks"), closed))
+		if not full and st == "HANDOFF" and not handoff_pending:
+			continue
+		rows.append((e, st, line, handoff_hint(e) if handoff_pending else ""))
+	helpers = {} if full else None
+	reports = [r for r in unregistered_status_files(procs=procs, include_old_registered=True, helpers=helpers) if r[0] not in active_paths]
+	if full:
+		for e in newly:
+			if (e.get("final") or "").startswith("STATUS: DONE"):
+				print(f"{e['agent']}: DONE (status file) | {e.get('final')}")
+		unreg_lines(rows=reports)
+	if not rows and not reports:
 		print("no running agents")
-	for e in rows:
-		st = agent_state(e)
+	for e, st, line, hint in rows:
 		sp = status_abspath(e.get("status"))
 		if sp and os.path.exists(sp):
 			age = time.time() - os.path.getmtime(sp)
 			if st == "RUNNING" and age > 3600:
 				st = "QUIET"
-			print(f"{e['agent']} {st}{unassigned_tag(e)} ({e['owner']}), status {_ago(os.path.getmtime(sp))} old | {status_last(e['status'])}{handoff_hint(e) if st == 'HANDOFF' else ''}")
+			print(f"{e['agent']} {st}{unassigned_tag(e)} ({e['owner']}), status {_ago(os.path.getmtime(sp))} old | {(line or status_last(sp))[:140]}{hint}")
 		else:
 			print(f"{e['agent']} {st}{unassigned_tag(e)} ({e['owner']}), no status file{' ' + e['status'] if e.get('status') else ''}")
-	free = [e for e in rows if not e.get("tasks")]
+	free = [e for e, _, _, _ in rows if not e.get("tasks")]
 	if free:
 		print(f"unassigned: {len(free)} of {len(rows)} running agent(s) have no task (agent-add --from NAME AGENT WHAT --status FILE --task N)")
+	if not full:
+		proven = finished_without_status(agents, closed, reports)
+		unreg_lines(rows=[r for r in reports if r[3] == "NO STATUS LINE" and r[0] not in proven])
 	_submod("ledger").list_task_waits()
-	try:
-		close_lines()	# 9.6.0: NO STATUS LINE files whose work is over -> close-status command
-	except Exception:
-		pass
+	_submod("ledger").print_unhandled_answers()
+	if full:
+		for primary, notes in sorted(helpers.items()):
+			print(f"{os.path.splitext(os.path.basename(primary))[0]} helper files: {', '.join(sorted(notes))}")
+		try:
+			close_lines()
+		except Exception:
+			pass
+	plugin_print("status")
+	if not full:
+		print(f"{len(proven)} finished without a status line, {sum(r[3] == 'UNREGISTERED' for r in reports)} unregistered (status-all --full)")
 
 
-_STATUS_ANY = re.compile(r"\bSTATUS: (DONE|FAILED|PARTIAL)\b")
+def _linked_tasks_closed(tasks, closed):
+	"""Whether there is at least one linked task and every linked task is closed."""
+	return bool(tasks) and closed.issuperset(tasks)
 
 
 def _looks_finished(p):
-	"""Scan only for manual close suggestions. The last non-empty line, ignoring trailing `TOKENS:` lines, names
-	`STATUS: DONE|FAILED|PARTIAL` anywhere (agents sometimes write `...; STATUS: DONE`)."""
+	"""Recognize a terminal status or a complete legacy report."""
+	line = PC.latest_agent_status(status_abspath(p), decorated=True)
+	if line and (STATUS_FINAL.match(line) or not line.startswith("STATUS:") or line.startswith("STATUS: HANDOFF")):
+		return bool(STATUS_FINAL.match(line))
 	lines = [l.strip() for l in _status_lines(p) if l.strip()]
 	while lines and lines[-1].startswith("TOKENS:"):
 		lines.pop()
-	return bool(lines) and (bool(_STATUS_ANY.search(lines[-1])) or _ends_with_report(lines))
+	return _ends_with_report(lines)
 
 
 _REPORT_LABELS = ("DONE", "CHECKS", "JUDGEMENT CALLS", "RULES", "QUESTIONS", "COST")
@@ -937,26 +982,55 @@ def _ends_with_report(lines):
 	return False
 
 
-def unregistered_status_files(hours=24):
+def _status_entries(procs):
+	"""Group agent registry entries by normalized status path."""
+	entries = {}
+	for e in procs:
+		if e.get("kind") == "agent" and e.get("status"):
+			entries.setdefault(_norm_status(e["status"]), []).append(e)
+	return entries
+
+
+def _status_parent(p, entries):
+	"""Return the closest registered primary status file of a suffixed helper."""
+	p = _norm_status(p)
+	if p in entries:
+		return None
+	folder = os.path.dirname(p)
+	stem, ext = os.path.splitext(os.path.basename(p))
+	for i in range(len(stem) - 2, 0, -1):
+		if stem[i] in "-_.":
+			parent = os.path.join(folder, stem[:i] + ext)
+			if parent in entries:
+				return parent
+	return None
+
+
+def unregistered_status_files(hours=24, *, procs=None, include_old_registered=False, helpers=None):
 	"""9.3.0 (kit gap 1+2): agent status files (TOOLING["status_dir"]/*.md) changed in the last HOURS without a final
 	`STATUS: DONE|FAILED ...` line and with no live registry entry: "UNREGISTERED" (no entry at all: an agent started without agent-add
 	was invisible to claim/status-all) or "NO STATUS LINE" (the registry marks it done, the agent never wrote STATUS: died silently?).
 	Returns [(path, mtime, quiet, kind)], newest first, then by name; quiet = not updated for over 1 h."""
 	sdir = os.path.join(REPO, TOOLING.get("status_dir", "docs/agent-status"))
-	entries = {}
-	for e in read_procs():
-		if e.get("kind") == "agent" and e.get("status"):
-			entries.setdefault(_norm_status(e["status"]), []).append(e)
+	entries = _status_entries(read_procs() if procs is None else procs)
 	now = time.time()
 	out = []
 	for p in glob.glob(os.path.join(sdir, "*.md")):
+		p = _norm_status(p)
+		es = entries.get(p, [])
 		try:
 			t = os.path.getmtime(p)
 		except OSError:
 			continue
-		if now - t > hours * 3600 or _looks_finished(p):
+		if now - t > hours * 3600 and not (include_old_registered and es):
 			continue
-		es = entries.get(os.path.normpath(p), [])
+		parent = _status_parent(p, entries)
+		if parent:
+			if helpers is not None:
+				helpers.setdefault(parent, []).append(os.path.basename(p))
+			continue
+		if _looks_finished(p):
+			continue
 		if any(not e.get("done") and not e.get("archived") for e in es):
 			continue	# registered and not done: status-all shows it as RUNNING/QUIET/ORPHANED
 		if es and all(e.get("archived") for e in es):
@@ -965,9 +1039,46 @@ def unregistered_status_files(hours=24):
 	return sorted(out, key=lambda x: (-x[1], x[0]))
 
 
-def unreg_lines(claim_view=False):
+def finished_without_status(agents, closed_tasks, reports):
+	"""Map status files to done agents with a recorded result and only closed linked tasks."""
+	paths = {p for p, _, _, kind in reports if kind == "NO STATUS LINE"}
+	if not paths or not closed_tasks:
+		return {}
+	sf = PC.state_files()
+	try:
+		ledger_rows = sf.read_jsonl(LEDGER, sf.is_object, errors="replace")
+	except OSError as ex:
+		print("WARNING: could not read recorded agent results: %s" % ex, file=sys.stderr)
+		ledger_rows = []
+	runs = {}
+	for row in agent_runs([r for _, r, _ in ledger_rows if r]):
+		key = (row.get("project_id", "home"), row.get("agent"))
+		runs[key] = row
+		if row.get("run_id"):
+			runs[key + (row["run_id"],)] = row
+	finished = {}
+	known = _submod("agent_metadata").known
+	latest = {_norm_status(e.get("status")): e for e in agents if e.get("kind") == "agent" and not e.get("archived")}
+	for path, e in latest.items():
+		if path not in paths or not e.get("done"):
+			continue
+		line = PC.latest_agent_status(path, decorated=True)
+		if line and (not line.startswith("STATUS:") or line.startswith("STATUS: HANDOFF") or STATUS_FINAL.match(line)):
+			continue
+		key = (e.get("project_id", "home"), e.get("agent"))
+		run_id = e.get("run_id")
+		run = runs.get(key + (run_id,) if run_id else key, {})
+		if run and not run_id and run.get("time") and e.get("added") and run["time"] < e["added"]:
+			continue
+		tasks = set(e.get("tasks") or ()) | set(run.get("tasks") or ())
+		if known(e.get("result"), run.get("result")) and _linked_tasks_closed(tasks, closed_tasks):
+			finished[path] = e
+	return finished
+
+
+def unreg_lines(claim_view=False, rows=None):
 	"""Print the unregistered / no-STATUS status files (status-all: one line each; claim: one summary line). Returns how many."""
-	rows = unregistered_status_files()
+	rows = unregistered_status_files() if rows is None else rows
 	if not rows:
 		return 0
 	stem = lambda p: os.path.splitext(os.path.basename(p))[0]
@@ -985,7 +1096,8 @@ def unreg_lines(claim_view=False):
 		rel = PC.posix_path(rel_repo_path(p))
 		how = (f"not in the registry: `master.py agent-add --from OWNER JOB \"what\" --status {rel}`" if k == "UNREGISTERED" else
 		       "registry says done, but the agent never wrote its STATUS line: died silently? check its result, start a fresh agent if needed")
-		print(f"{stem(p)} {'QUIET > 1 h ' if q else ''}{k} ({how}), status {_ago(t)} old | {status_last(p)}")
+		line = PC.latest_agent_status(p, decorated=True) or status_last(p)
+		print(f"{stem(p)} {'QUIET > 1 h ' if q else ''}{k} ({how}), status {_ago(t)} old | {line[:140]}")
 	return len(rows)
 
 
@@ -1057,7 +1169,12 @@ def archive(names=(), before=None, keep_dir=False, force=False):
 		keep = keep_jobs() if dirs else {}
 		for agent, d in dirs:
 			why = keep_match(agent, keep)
-			print(f"work dir kept (keep-list: {'; '.join(why)}): {d}" if why else remove_work_dir(d))
+			if why:
+				print(f"work dir kept (keep-list: {'; '.join(why)}): {d}")
+				continue
+			with open(GUARD, "a+") as g:
+				lock_ex(g)
+				print(remove_work_dir(d, job=agent))
 
 
 # ---- handover age (warns when the handover file is stale after big changes) ----
@@ -1375,6 +1492,7 @@ def proc_wait(pids):
 
 
 _INBOX_WARNED = set()
+ANSWER_REMINDER_REPEAT_SECONDS = 6 * 60 * 60
 
 
 def read_inbox():
@@ -1530,7 +1648,7 @@ def file_locks_list():
 		print(f"{tag}{rp}  owner={info.get('owner')}  pid={info.get('pid')}  since={info.get('since')}")
 
 
-def post(sender, text, to=None, quiet=False, project_id=None):
+def post(sender, text, to=None, quiet=False, project_id=None, answer_id=None):
 	"""Append a post from SENDER (optionally addressed TO a session) to the inbox and print the follow-up hint; return its number.
 
 	The hint names the master to message, or says the poster is the master (nothing to forward). QUIET suppresses the hint."""
@@ -1542,6 +1660,8 @@ def post(sender, text, to=None, quiet=False, project_id=None):
 		entry["fence"] = ft
 	if to:
 		entry["to"] = to
+	if answer_id:
+		entry["answer_id"] = answer_id
 	with open(GUARD, "a+") as g:
 		lock_ex(g)
 		PC.state_files().append_jsonl(INBOX, [entry], ensure_ascii=False)	# a cut last line (writer killed mid-append) does not swallow this post

@@ -20,7 +20,7 @@ PLUGIN_RESERVED = ("dirs", "files", "enabled", "disabled")	# keys of the "plugin
 BUILTIN_COMMANDS = frozenset((
 	"claim", "status", "who", "am-i", "hook", "post", "inbox", "ack", "proc-add", "agent-add", "agent-run", "agent-message", "agent-done", "tokens", "procs",
 	"proc-wait", "after-demo", "after-demo-watch", "after-demo-list", "after-demo-clear", "demo-open", "q-add", "q-ask", "q-reply", "q-list", "q-asked",
-	"q-answer", "q-done", "q-history", "t-history", "t-trace", "q-reopen", "t-reopen", "ledger-stats", "ledger-import", "t-add", "t-amend", "t-list", "t-status",
+	"q-answer", "q-handled", "q-done", "q-history", "t-history", "t-trace", "q-reopen", "t-reopen", "ledger-stats", "ledger-import", "t-add", "t-amend", "t-list", "t-status",
 	"t-done", "brief", "brief-check", "brief-launch", "keep-list", "close-status", "q-note", "q-picture", "q-edit", "code-agents", "status-all", "archive", "start-load",
 	"handover-age", "agent-hook", "stop-hook", "version", "stats", "platform-check", "caffeine", "plugins", "plugin-api", "help", "install", "migrate",
 	"prompt-hook", "post-hook", "session-hook", "event-hook",

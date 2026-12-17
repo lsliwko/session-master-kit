@@ -377,17 +377,18 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         @change="setOpt('questions','onlyBookmarks',$event.target.checked)"><span class="form-check-label">Only Bookmarks</span></label>
     </div>
     <template x-for="group in questionGroups()" :key="group.key"><div class="list-group list-group-flush">
-      <div class="list-group-item px-0 py-2 d-flex flex-wrap gap-2 justify-content-between align-items-center" x-show.important="group.topic">
-        <h4 class="mb-0 question-row"><span x-text="group.topic"></span>
+      <div class="list-group-item px-0 pt-2 pb-0 border-bottom-0 d-flex gap-2 align-items-center" x-show.important="group.topic">
+        <h4 class="mb-0 flex-fill question-row"><a class="text-decoration-underline" :href="'#' + group.topic" x-show="topicTask(group.topic)" @click.prevent.stop="openTask(topicTask(group.topic))" x-text="group.topic"></a><span x-show="!topicTask(group.topic)" x-text="group.topic"></span>
           <span class="small text-secondary" x-text="' · ' + questionProject(group.rows[0])"></span></h4>
-        <button type="button" class="btn btn-sm" :disabled="busy" @click="exportQuestionTopic(group.rows[0])">Export decisions</button>
+        <button type="button" class="btn btn-sm flex-shrink-0" :disabled="busy" @click="exportQuestionTopic(group.rows[0])">Export decisions</button>
       </div>
-      <template x-for="q in group.rows" :key="q.id"><div class="list-group-item px-0 d-flex gap-2 align-items-start">
+      <template x-for="(q, i) in group.rows" :key="q.id"><div class="list-group-item px-0 pb-2 d-flex gap-2 align-items-start" :class="group.topic && i === 0 ? 'pt-0' : 'pt-2'">
         <div class="flex-fill question-row"><a href="#" class="fw-bold" @click.prevent="openQuestion(q.id)" x-text="'Q' + q.id + ' ' + q.title"></a>
+          <span x-show="q.answer_handled === false" class="badge bg-yellow-lt" title="Clears when the master records action on the answer">not handled yet</span>
           <span x-show="q.has_pictures" role="img" aria-label="Has pictures" title="Has pictures">🖼</span>
           <div class="small"><span class="text-secondary">Project </span><strong class="question-project" x-text="questionProject(q)"></strong>
             <span class="text-secondary" x-text="' · Conversations (' + q.exchange_count + ')'"></span></div>
-          <div class="small text-secondary" x-text="[q.starter === 'author' ? 'From you' : 'From master', (q.asked || '').replace(/^(.+) \(last: \1\)$/, '$1'), q.default ? 'default: ' + q.default : '', (q.tasks||[]).map(t => 'T' + t).join(' ')].filter(Boolean).join(' · ')"></div>
+          <div class="small text-secondary"><span x-text="[q.starter === 'author' ? 'From you' : 'From master', (q.asked || '').replace(/^(.+) \(last: \1\)$/, '$1'), q.default ? 'default: ' + q.default : ''].filter(Boolean).join(' · ')"></span><template x-for="(n, i) in (q.tasks || [])" :key="n"><span><span x-text="i ? ' ' : ' · '"></span><a :href="'#T' + n" @click.prevent.stop="openTask(n)" x-text="'T' + n"></a></span></template></div>
           <div class="small" x-show="(q.blocking_tasks || []).length">Blocks
             <template x-for="(n, i) in (q.blocking_tasks || [])" :key="n"><span><span x-text="i ? ', ' : ''"></span><a href="#" @click.prevent="openTask(n)" x-text="'T' + n"></a></span></template>
           </div></div>
@@ -521,7 +522,8 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <table class="table table-sm table-hover mt-2"><thead><tr><th>Database</th><th>Size</th><th>Rows</th><th>Wasted</th><th>Queries</th><th>Avg</th><th>p95</th><th>Status</th></tr></thead>
         <tbody><template x-for="db in sorted(q().dbs, 'sqlite')" :key="db.name"><tr class="cursor-pointer" @click="openDb(db.name)">
           <td><a href="#" @click.prevent.stop="openDb(db.name)" x-text="(db.shared ? '[Shared] ' : projectTag(db)) + db.name"></a></td><td x-text="fmtBytes(db.total_bytes)"></td><td x-text="fmtK(db.total_rows)"></td><td x-text="(db.wasted_pct || 0) + '%'"></td>
-          <td x-text="db.query_count || 0"></td><td x-text="fmtMs(db.avg_query_ms)"></td><td x-text="fmtMs(db.p95_query_ms)"></td><td><span class="badge" :class="'bg-' + dbColor(db.status) + '-lt'" :title="hint('database', db.status)" x-text="cap(db.status)"></span></td></tr></template></tbody></table>
+          <td x-text="db.query_count || 0"></td><td x-text="fmtMs(db.avg_query_ms)"></td><td x-text="fmtMs(db.p95_query_ms)"></td><td><span class="badge" :class="'bg-' + dbColor(db.status) + '-lt'" :title="dbReasons(db).join('\n') || hint('database', db.status)" x-text="cap(db.status)"></span></td></tr></template></tbody></table>
+      <template x-for="db in sorted(q().dbs, 'sqlite').filter(x => dbReasons(x).length)" :key="'why-' + db.name"><div class="small text-secondary mb-2"><b x-text="db.name + ' · ' + cap(db.status) + ': '"></b><span x-text="dbReasons(db).join(' ')"></span></div></template>
       <div class="small text-secondary mb-2" x-show="!(q().dbs || []).length">No databases.</div>
       <table class="table table-sm mb-0" x-show="Object.keys(q().rag_reads || {}).length"><thead><tr><th>RAG tool</th><th>Reads</th><th>Yield</th><th>Index reuse</th><th>Avg</th><th>Last refresh</th></tr></thead>
         <tbody><template x-for="(r, tool) in (q().rag_reads || {})" :key="tool"><tr><td x-text="tool"></td><td x-text="r.read_count"></td><td x-text="fmtPct(r.yield_pct)"></td>
@@ -724,7 +726,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           :class="msg.side === 'author' ? 'align-self-end bg-blue-lt' : 'align-self-start bg-secondary-lt'">
           <div class="d-flex gap-2 flex-wrap small mb-1"><strong x-text="msg.side === 'author' ? 'Author' : 'Master'"></strong>
             <time :datetime="msg.time" :title="msg.time" x-text="msg.time.replace('T',' ').slice(0,16)"></time></div>
-          <div class="pre-wrap text-body"><template x-for="(part,j) in (msg.parts || [{ text: msg.text }])" :key="j"><span><template x-if="part.reference"><a href="#" title="Open on the dashboard host" @click.prevent="openQuestionPath(part.reference)" x-text="part.text"></a></template><template x-if="!part.reference"><span x-text="part.text"></span></template></span></template></div>
+          <div class="pre-wrap text-body"><template x-for="(part,j) in (msg.parts || [{ text: msg.text }])" :key="j"><span><template x-if="part.reference"><a :href="questionFileUrl(part.reference)" target="_blank" rel="noopener" @click="openQuestionPath($event, part.reference)" x-text="part.text"></a></template><template x-if="!part.reference"><span x-text="part.text"></span></template></span></template></div>
         </div></template>
       </div>
       <div class="small mb-2" x-show="(modal.question.blocking_tasks || []).length">Blocks
@@ -933,6 +935,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
     <div class="modal-body">
       <div class="small text-secondary mb-2"><span x-text="(modal.db.path || '') + (modal.db.mtime ? ' · updated ' + modal.db.mtime : '')"></span>
         <span class="badge ms-1" :class="'bg-' + dbColor(modal.db.status || 'ok') + '-lt'" :title="hint('database', modal.db.status || 'ok')" x-text="cap(modal.db.status || 'ok')"></span></div>
+      <template x-for="why in dbReasons(modal.db)" :key="why"><div class="small mb-2" x-text="why"></div></template>
       <div class="mb-2" x-show="modal.db.description" x-text="modal.db.description"></div>
       <dl class="row g-0 small"><template x-for="r in dbRows(modal.db)" :key="r[0]"><div class="d-contents"><dt class="col-3" x-text="r[0]"></dt><dd class="col-9" :class="r[0] === 'Error' && 'text-danger'" x-text="r[1]"></dd></div></template></dl>
       <div class="row"><div class="col-md-6"><table class="table table-sm"><thead><tr><th>Table</th><th>Rows</th></tr></thead>

@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Status views and periodic status closure in an isolated project."""
+import importlib.util
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+
+ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
+
+
+class StatusList(unittest.TestCase):
+	"""Check status classification, handoff visibility and periodic closure in an isolated project."""
+	@classmethod
+	def setUpClass(cls):
+		"""Load the CLI with private registry and ledger paths."""
+		tmp = tempfile.TemporaryDirectory(prefix="kit-status-list-")
+		cls.addClassCleanup(tmp.cleanup)
+		cls.project = Path(tmp.name).resolve()
+		cls.state = cls.project / "state"
+		cls.status_dir = cls.project / "docs" / "agent-status"
+		cls.tasks = cls.project / "tasks.md"
+		cls.questions = cls.project / "questions.md"
+		cls.ledger = cls.project / "ledger.jsonl"
+		kit = cls.project / "session-master-kit"
+		shutil.copytree(ROOT / kit.name, kit, ignore=shutil.ignore_patterns(".state", "__pycache__"))
+		env = {k: v for k, v in os.environ.items() if not k.startswith(("SESSION_MASTER", "CLAUDE_", "MASTER_"))}
+		env.update(CLAUDE_PROJECT_DIR=str(cls.project), CLAUDE_MASTER_DIR=str(cls.state),
+		           CLAUDE_SESSION_PID=str(os.getpid()), MASTER_NO_PLUGINS="1", MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1",
+		           MASTER_TASKS_FILE=str(cls.tasks), MASTER_QUESTIONS_FILE=str(cls.questions), MASTER_LEDGER_FILE=str(cls.ledger),
+		           SESSION_MASTER_NO_TASK_LOOP="1", MASTER_TEST_LOAD="1")
+		env_patch = patch.dict(os.environ, env, clear=True)
+		env_patch.start()
+		cls.addClassCleanup(env_patch.stop)
+		spec = importlib.util.spec_from_file_location("kit_status_list", kit / "master.py")
+		cls.master = importlib.util.module_from_spec(spec)
+		sys.modules[spec.name] = cls.master
+		spec.loader.exec_module(cls.master)
+
+	def setUp(self):
+		"""Start with one open task and two closed tasks in the legacy task file."""
+		for folder in (self.state, self.status_dir):
+			shutil.rmtree(folder, ignore_errors=True)
+			folder.mkdir(parents=True)
+		self.tasks.write_text("# Tasks\n\n## Open\n\n### T3 open\n\n## Done\n\n### T1 done\n\n### T2 done\n", encoding="utf-8")
+		for path in (self.questions, self.ledger):
+			if path.exists():
+				path.unlink()
+
+	def status(self, name, contents=b"- started\n", age=0):
+		"""Write a report with an optional age well away from the display thresholds."""
+		path = self.status_dir / (name + ".md")
+		path.write_bytes(contents)
+		if age:
+			stamp = time.time() - age
+			os.utime(path, (stamp, stamp))
+		return path
+
+	def agent(self, name, **fields):
+		"""Build a registry row with a project-relative status path."""
+		return dict(kind="agent", agent=name, status="docs/agent-status/" + name + ".md", owner="lead", pid=None, **fields)
+
+	def view(self, *args):
+		"""Capture the normal status-all command."""
+		out = io.StringIO()
+		with redirect_stdout(out):
+			self.assertTrue(self.master.tooling_main("status-all", args))
+		return out.getvalue()
+
+	def test_terminal_markers_and_followups(self):
+		"""Read latest markers across later notes, token lines and Markdown."""
+		for marker in (b"STATUS: DONE (2025-04-05)", b"**STATUS: DONE**", b"- **STATUS:** DONE", b"2. STATUS: DONE"):
+			with self.subTest(marker=marker):
+				path = self.status("finished", marker + b"\r\n- recorded checks\r\nTOKENS: 9\r\n- support note\r\n")
+				self.assertTrue(self.master._looks_finished(str(path)))
+				with path.open("ab") as stream:
+					stream.write(b"- 2025-04-06 11:00 Follow-up started.\r\n- still working\r\n")
+				self.assertFalse(self.master._looks_finished(str(path)))
+				with path.open("ab") as stream:
+					stream.write(b"- STATUS: FAILED checks\r\n- recorded diagnostics\r\n")
+				self.assertTrue(self.master._looks_finished(str(path)))
+		self.assertFalse(self.master._looks_finished(str(self.status("reference", b'See "STATUS: DONE" in the instructions.\n'))))
+
+	def test_action_rows_and_full_view(self):
+		"""Show action rows first and keep standalone unregistered files in the full view."""
+		for name, contents, age in (
+			("working", b"STATUS: DONE\nFollow-up started\n- STATUS: RUNNING\n", 0),
+			("quiet", b"- paused\n", 7200), ("orphan", b"- lost owner\n", 0),
+			("failed", b"**STATUS: FAILED**\n- follow-up note\n", 0), ("finished", b"- **STATUS: DONE**\n- recorded checks\n", 0),
+			("working-notes", b"- scratch notes\n", 0), ("working-de", b"- helper report\n", 0),
+			("working-notes-other", b"- report of a separate job\n", 0), ("workingcopy", b"- standalone\n", 0),
+		):
+			self.status(name, contents, age)
+		agents = [self.agent(n) for n in ("working", "quiet", "orphan", "failed", "finished", "working-notes-other")]
+		agents[2]["pid"] = 123
+		self.master.write_procs(agents)
+		with patch.object(self.master, "proc_alive", return_value=False):
+			short = self.view()
+			full = self.view("--full")
+		for row in ("working RUNNING", "quiet QUIET", "orphan ORPHANED", "failed FAILED", "working-notes-other RUNNING"):
+			self.assertIn(row, short)
+		self.assertNotIn("workingcopy", short)
+		self.assertNotIn("finished RUNNING", short)
+		self.assertTrue(short.rstrip().endswith("0 finished without a status line, 1 unregistered (status-all --full)"))
+		self.assertIn("workingcopy UNREGISTERED", full)
+		self.assertIn("working helper files: working-de.md, working-notes.md", full)
+		self.assertNotIn("working-notes UNREGISTERED", full)
+		self.assertNotIn("working-de UNREGISTERED", full)
+		self.assertTrue(self.master.read_procs()[4]["done"])
+		self.master.agent_add("lead", "finished", "follow-up", "docs/agent-status/finished.md", quiet=True)
+		self.assertIn("finished RUNNING", self.view())
+		with self.assertRaisesRegex(SystemExit, "--full"):
+			self.view("--other")
+
+	def test_done_registry_needs_result_and_every_task_closed(self):
+		"""Use a matching ledger verdict or legacy result, while keeping unproven work visible."""
+		agents = [
+			self.agent("proven", done=True, tasks=[1], run_id="now"),
+			self.agent("legacy", done=True, tasks=[2]),
+			self.agent("missing-result", done=True, tasks=[1]),
+			self.agent("unknown-result", done=True, tasks=[1], result="?"),
+			self.agent("open-task", done=True, tasks=[1, 3], result="good"),
+			self.agent("unknown-task", done=True, tasks=[4], result="good"),
+			self.agent("unlinked", done=True, result="good"),
+			self.agent("old-verdict", done=True, tasks=[1], run_id="new"),
+			self.agent("restarted", done=True, tasks=[1], result="good"),
+		]
+		for agent in agents:
+			self.status(agent["agent"], age=2 * 86400)
+		self.status("restarted", b"STATUS: DONE\nFollow-up started\n- next steps\n")
+		self.master.write_procs(agents)
+		rows = [dict(agent="proven", run_id="now", tasks=[2]), dict(agent="proven", event="verdict", feedback={"result": "fixed"}),
+		        dict(agent="legacy", result="good"), dict(agent="old-verdict", run_id="old", result="good")]
+		Path(self.master.LEDGER).write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+		short = self.view()
+		for name in ("missing-result", "unknown-result", "open-task", "unknown-task", "unlinked", "old-verdict"):
+			self.assertIn(name + " QUIET > 1 h NO STATUS LINE", short)
+		self.assertIn("restarted RUNNING", short)
+		self.assertTrue(short.rstrip().endswith("2 finished without a status line, 0 unregistered (status-all --full)"))
+		self.assertIn("proven QUIET > 1 h NO STATUS LINE", self.view("--full"))
+
+	def test_handoffs_need_open_tasks_and_no_successor(self):
+		"""An open handoff stays visible until a successor is registered or all linked tasks close."""
+		for name in ("waiting", "replaced", "closed", "in-place"):
+			self.status(name, b"STATUS: HANDOFF\n- handed over the report\n")
+		self.status("in-place", b"STATUS: HANDOFF\n- 2025-04-06 11:00 successor briefed: continue.md\n")
+		self.master.write_procs([self.agent("waiting", tasks=[1, 3]), self.agent("replaced", tasks=[3]),
+		                         self.agent("closed", tasks=[1, 2]), self.agent("in-place", tasks=[3])])
+		self.assertIn("replaced HANDOFF", self.view())
+		with redirect_stdout(io.StringIO()):
+			self.master.tooling_main("brief", ["successor", "--continues", "replaced", "--task", "3", "--from", "lead",
+			                                  "--register-only", "--no-work-dir", "--provider", "claude", "--model", "sonnet"])
+			successor = self.master.read_procs()[-1]
+			self.master.agent_add("lead", successor["agent"], "continue", successor["status"], quiet=True, by="agent-hook")
+		short = self.view()
+		self.assertIn("waiting HANDOFF", short)
+		self.assertIn("brief waiting --continue", short)
+		self.assertIn("t3-successor RUNNING", short)
+		self.assertIn("in-place RUNNING", short)
+		self.assertNotIn("replaced HANDOFF", short)
+		self.assertNotIn("closed HANDOFF", short)
+		full = self.view("--full")
+		self.assertIn("closed HANDOFF", full)
+		self.assertIn("replaced HANDOFF", full)
+		self.assertNotIn("brief replaced --continue", full)
+
+	def test_periodic_closes_only_proven_inactive_unkept_reports(self):
+		"""Log the close count, keep live/held reports, and retry after the blockers clear."""
+		good = self.status("ready", b"- verified\r\n- complete", age=40 * 86400)
+		kept = self.status("held", b"- ready to install\n", age=2 * 86400)
+		helper_kept = self.status("held-helper")
+		self.status("held-helper-notes", b"- waiting for approval\n")
+		live = self.status("live", age=40 * 86400)
+		worker = self.status("worker")
+		unproven = self.status("unproven", age=40 * 86400)
+		ended = "2020-01-01 00:00:00"
+		agents = [self.agent(name, done=True, ended=ended, result="good", tasks=[1]) for name in ("ready", "held", "live", "worker")]
+		agents[3]["worker_pid"] = 32
+		agents.extend((self.agent("held-helper", done=True, ended=ended, result="good", tasks=[1]),
+		               self.agent("unproven", done=True, ended=ended, tasks=[1]),
+		               {"pid": 31, "owner": "lead", "status": "docs/agent-status/live-notes.md"}))
+		self.master.write_procs(agents)
+		module = self.master._submod("maintenance")
+		conf = dict(enabled=True, parts={part: part == "archive" for part in module.PARTS}, interval_hours=1, archive_days=365)
+		with patch.object(self.master.PC, "pid_alive", return_value=True), patch.object(module, "settings", return_value=conf):
+			self.assertIn("would close 1 finished status file(s)", module.part_archive(conf, True, 10000)[0])
+			self.assertFalse(good.read_bytes().endswith(b"STATUS: DONE\r\n"))
+			self.assertIn("closed 1 finished status file(s)", module.loop_step(now=10000))
+			for path in (kept, helper_kept, live, worker, unproven):
+				self.assertNotIn(b"STATUS: DONE", path.read_bytes())
+			self.assertTrue(good.read_bytes().endswith(b"\r\nSTATUS: DONE\r\n"))
+			self.assertIn("live", [row.get("agent") for row in self.master.read_procs()])
+			self.assertIn("unproven", [row.get("agent") for row in self.master.read_procs()])
+			with patch.object(self.master.PC, "pid_alive", return_value=False):
+				self.assertIn("closed 2 finished status file(s)", module.loop_step(now=13601))
+				self.assertIsNone(module.loop_step(now=17202))
+		self.assertEqual(good.read_bytes().count(b"STATUS: DONE"), 1)
+		self.assertNotIn(b"STATUS: DONE", kept.read_bytes())
+
+
+if __name__ == "__main__":
+	unittest.main(verbosity=2)

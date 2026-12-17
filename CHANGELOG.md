@@ -8,6 +8,21 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 11.8.0 - 2026-12-17
+
+### Added
+
+- Finished jobs keep their report, brief, patches and other small result files when their work folder is removed. `results [JOB]` lists them; `results.keep_days` sets how long they stay.
+- The task loop and `status-all` report answered questions that nobody has acted on.
+- `brief JOB --copy [SOURCE]` prepares a project copy and writes its path into the brief. `brief.auto_copy_kinds` does this for chosen kinds of job. `brief-check` warns about missing copies and Git commands that agents may not run.
+- The dashboard explains why a database shows Warn.
+- Question pages open linked project files.
+
+### Changed
+
+- `status-all` lists only agents that need attention and counts the rest. `status-all --full` shows every report. Maintenance closes status files of agents with a recorded result and closed tasks.
+- Dashboard question headings sit flush above their first question, and task references in headings and question details open the task dialog.
+
 ## 11.7.0 - 2026-12-16
 
 ### Added

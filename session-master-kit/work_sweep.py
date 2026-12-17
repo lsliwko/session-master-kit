@@ -351,7 +351,7 @@ def _remove_if_finished(job, path, root=None):
 		why = _process_reason(procs, rp)
 		if why:
 			return "work dir kept during recheck (%s): %s" % (why, path)
-		return M.remove_work_dir(path, root=root)
+		return M.remove_work_dir(path, root=root, job=job)
 
 
 def _remove_copy(ctx, item):
@@ -471,8 +471,9 @@ def loop_step(now=None):
 		items, _ = collect(ctx)
 		if not due:
 			items = [i for i in items if any(i["job"] == f or M._job_key(i["job"]) == M._job_key(f) for f in fresh)]
-		n, size, failed, _ = apply(ctx, items)
-		return summary_line(n, size, failed)
+		n, size, failed, lines = apply(ctx, items)
+		results = [line if line.startswith("work dir kept (results save failed:") else line.partition("\n")[2] for line in lines]
+		return "\n".join(filter(None, [summary_line(n, size, failed), *results])) or None
 	except Exception:
 		return None
 

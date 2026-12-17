@@ -149,6 +149,22 @@ def test_t145_15_mcp_without_index_info_shows_a_dash():
 	assert F.api("/panels/sqlite")["rag_reads"]["doc-search via MCP"]["reuse_pct"] is None
 
 
+def test_sqlite_status_reasons():
+	"""A status other than ok comes with one plain sentence per reason; a healthy database has none."""
+	sys.path.insert(0, F.KIT)
+	from dashboard_metrics import _sqlite_status
+	db = {"error_count": 0, "query_count": 9, "wasted_pct": 24.9, "wal_bytes": 0, "size_bytes": 1000}
+	assert _sqlite_status(db) == ("ok", [])
+	status, why = _sqlite_status(dict(db, wasted_pct=28.3))
+	assert status == "warn" and len(why) == 1 and why[0].startswith("28.3% of the file is unused space"), why
+	status, why = _sqlite_status(dict(db, error_count=2, wasted_pct=30.0, wal_bytes=5 * 1024 * 1024))
+	assert status == "warn" and len(why) == 3 and why[0].startswith("2 of 9 recorded queries failed"), why
+	status, why = _sqlite_status(dict(db, error="file is locked"))
+	assert status == "error" and why == ["The database cannot be read: file is locked"], why
+	row = F.api("/panels/sqlite")["dbs"][0]
+	assert row["status"] == "warn" and row["status_reasons"][0].startswith("1 of 4 recorded queries failed"), row
+
+
 def test_api_sqlite_rows_and_rag_tables():
 	"""/api/v2/panels/sqlite carries the database with its sort data, the error count, the table count and the RAG rows."""
 	d = F.api("/panels/sqlite")

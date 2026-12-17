@@ -360,7 +360,7 @@ def _recommend_brief(provider, model, tasks, kind, previous=None):
 	return _brief_provider(p, tasks), chosen
 
 
-def _brief_model(job, model, provider, reason, tasks, register, effort=None):
+def _brief_model(job, model, provider, reason, tasks, register, effort=None, *, record=True):
 	"""Return (model, text of the MODEL line, effort) for MODEL; a top or deep tier needs REASON and, with REGISTER, TASKS
 	in the ledger, where the reason is recorded."""
 	settings = P.saved_settings(STATE, CONFIG)
@@ -386,8 +386,9 @@ def _brief_model(job, model, provider, reason, tasks, register, effort=None):
 			known = {ev.get("id") for ev in ledger.ledger_events(False) if ev.get("kind") == "t" and ev.get("event") == "add"}
 			if any(n not in known for n in tasks):
 				sys.exit("Each top or deep sub-agent task must exist in the task ledger")
-			ledger_append([{"kind": "t", "event": "model_reason", "id": n, "agent": job, "provider": provider,
-			                "model": model, "tier": tier, "reason": reason} for n in tasks])
+			if record:
+				ledger_append([{"kind": "t", "event": "model_reason", "id": n, "agent": job, "provider": provider,
+				                "model": model, "tier": tier, "reason": reason} for n in tasks])
 	return model, f"{model} (reason: {reason})" if tier else model, effort
 
 
@@ -483,6 +484,47 @@ CONTINUE_BRIEF = """You continue the job {job} in the project {repo}. An earlier
 """
 
 
+BRIEF_COPY_LINE = re.compile(r"(?m)^[ \t]*(?:[-*] )?COPY(?: \([^\n)]*\))?:[ \t]*([^\n]+)", re.I)
+
+
+def _brief_copy_text(job, path, source=None):
+	"""Give the agent the edit path and the master the merge command."""
+	return (f"   COPY: {path}\n"
+	        + (f"   COPY SOURCE: {source}\n" if source else "")
+	        + "   Make all project edits in the copy. Git is read-only for agents.\n"
+	        + f"   Resolve the rules, brief and status paths from {REPO}. The master merges there with `master.py merge-copies {job}`.")
+
+
+def _brief_make_copy(job, wdir, source, default, max_bytes, retry, locked=False):
+	"""Create or reuse the registered copy before saving the brief or task."""
+	copies = _submod("copies")
+	try:
+		if not locked:
+			os.makedirs(STATE, exist_ok=True)
+			with open(GUARD, "a+") as guard:
+				lock_ex(guard)
+				return _brief_make_copy(job, wdir, source, default, max_bytes, retry, locked=True)
+		reg = copies.read_registry()
+		known = (reg.get(job) or {}).get("path")
+		if known and os.path.isdir(known):
+			info = copies.copy_info(job, reg)
+			if source and not copies._same(source, info.get("source")):
+				sys.exit(f"brief {job}: the existing copy was made from {info.get('source')}, requested {source}")
+			return info["path"], info["source"]
+		source = source or default
+		dest = os.path.join(wdir, "copy")
+		exclude = (_work_root(), wdir)
+		if max_bytes is not None and copies.size_above(source, dest, max_bytes, exclude):
+			command = " ".join(PC.quote_arg(a) for a in [*retry, "--copy", source])
+			sys.exit(f"brief {job}: automatic copy exceeds {max_bytes} bytes; run explicitly: "
+			         f"master.py brief {command}")
+		if copies.make_copy(job, source, dest, exclude=exclude, locked=True):
+			sys.exit(1)
+		return dest, source
+	except (OSError, copies.MergeStop) as ex:
+		sys.exit(f"brief {job}: copy failed ({ex})")
+
+
 def brief_continue(job, model=None, owner=None, register=True, tasks=None, provider=None, reason=None, write=None, kind=None, effort=None, context_limit=None):
 	"""Write the short brief of the agent that continues JOB after `STATUS: HANDOFF` (also FAILED, PARTIAL, or the owner session is gone).
 
@@ -549,11 +591,16 @@ def brief_continue(job, model=None, owner=None, register=True, tasks=None, provi
 	if key != "home":
 		rules = os.path.join(REPO, rules)
 		status = spath
+	copies = _submod("copies")
+	copy = (copies.read_registry().get(job) or {})
+	copy_path = copy.get("path")
 	text = CONTINUE_BRIEF.format(
 		job=job, repo=PROJECTS.folder(key) if PROJECTS else REPO, state=final or state, rules=rules, status=status, model=display,
 		original=(original if key != "home" else rel_repo_path(original)) if original else "<path of the original brief>", work_dir=wdir or "none",
-		copy=_submod("copies").copy_path(job) or "none (work in the project as the original brief says)",
+		copy=copy_path or "none (work in the project as the original brief says)",
 		tasks=", ".join("T%d" % t for t in tasks) or "none linked")
+	if copy_path:
+		text = BRIEF_COPY_LINE.sub(lambda _m: _brief_copy_text(job, copy_path, copy.get("source")), text, count=1)
 	text = _brief_effort_text(text, provider, model, effort)
 	limit = context.choose(provider, model, tasks, kind, manual, old.get("context_limit") or P.brief_context_limit(first))
 	text = _brief_context_text(text, provider, model, limit)
@@ -589,7 +636,7 @@ def brief_continue(job, model=None, owner=None, register=True, tasks=None, provi
 	print(f"# master.py brief: registered agent {job} (owner {owner}, status file {status}): start a fresh agent with this brief now", file=sys.stderr)
 
 
-def brief(job, model=None, board=None, owner=None, register=True, continues=None, tasks=None, provider=None, reason=None, repo=None, register_only=False, write=None, work_dir=None, no_work_dir=False, kind=None, effort=None, context_limit=None):
+def brief(job, model=None, board=None, owner=None, register=True, continues=None, tasks=None, provider=None, reason=None, repo=None, register_only=False, write=None, work_dir=None, no_work_dir=False, kind=None, effort=None, context_limit=None, copy=None, retry=None):
 	"""Create the brief skeleton for the sub-agent `job` from the brief template and, with `register`, register the agent.
 
 	The model tier is resolved for the target provider; top and deep tiers require `reason` and linked `tasks`, which are
@@ -602,6 +649,7 @@ def brief(job, model=None, board=None, owner=None, register=True, continues=None
 	allocating a task for a new label when no number was given.
 	"""
 	check_job_name(job)
+	retry = retry or [job]
 	context = _submod("agent_context")
 	manual = context.manual_limit(context_limit)
 	label, tasks = _brief_tasks(job, tasks)
@@ -617,10 +665,12 @@ def brief(job, model=None, board=None, owner=None, register=True, continues=None
 		sys.exit(f"--write {write}: file exists, not overwritten (nothing written, nothing registered)")
 	if repo and not os.path.isdir(os.path.abspath(os.path.expanduser(repo))):
 		sys.exit(f"--repo {os.path.abspath(os.path.expanduser(repo))}: no such folder")
+	prior_statuses = []
 	for c in [x for x in (continues or "").split(",") if x]:
 		cp = os.path.join(REPO, TOOLING.get("status_dir", "docs/agent-status"), c if c.endswith(".md") else c + ".md")
 		if not os.path.exists(cp):
 			sys.exit(f"--continues {c}: no status file {rel_repo_path(cp)}")
+		prior_statuses.append(rel_repo_path(cp))
 	kinds = _brief_rule_kinds(kind)
 	ledger = _submod("ledger")
 	project = key if PROJECTS else None
@@ -630,11 +680,10 @@ def brief(job, model=None, board=None, owner=None, register=True, continues=None
 			tasks = [existing]
 	if tasks:
 		job = _task_job(label, tasks)
-	if kind is None and tasks:
-		category = task_category(tasks)
-		if category in TEXT_KINDS:
-			kinds = _brief_rule_kinds(category)
-			kind = category
+	category = task_category(tasks) if kind is None and tasks else None
+	if category in TEXT_KINDS:
+		kinds = _brief_rule_kinds(category)
+		kind = category
 	compact = bool(kinds and TEXT_KINDS.issuperset(kinds))
 	provider, model = _recommend_brief(provider, model, tasks, kinds[0] if kinds else kind)
 	tpl_path = os.path.join(REPO, TOOLING.get("template") or KIT_REL + "/templates/brief-template.md")
@@ -646,12 +695,49 @@ def brief(job, model=None, board=None, owner=None, register=True, continues=None
 		if not m:
 			sys.exit(f"no ``` block in {tpl_path}")
 		template = m[1]
-	model, display, effort = _brief_model(job, model, provider, reason, tasks, register, effort)
+	brief_config = CONFIG.get("brief")
+	brief_config = brief_config if isinstance(brief_config, dict) else {}
+	auto_kinds = brief_config.get("auto_copy_kinds") or []
+	auto_copy = (copy is None and isinstance(auto_kinds, list) and not (register_only or no_work_dir) and
+	             any(k in auto_kinds for k in (kinds or [kind or category]) if k))
+	make_copy = bool(copy or auto_copy)
+	if make_copy and (register_only or no_work_dir):
+		sys.exit("--copy needs a brief and a work folder; remove --register-only or --no-work-dir")
+	max_bytes = brief_config.get("auto_copy_max_bytes", 2 << 30) if auto_copy else None
+	if auto_copy and (type(max_bytes) is not int or max_bytes < 0):
+		sys.exit("brief.auto_copy_max_bytes must be a non-negative integer")
+	requested_model = model
+	model, display, effort = _brief_model(job, model, provider, reason, tasks, register, effort, record=not make_copy)
+	wdir, copy_paths = None, None
+
+	def prepare_copy(name, locked=False):
+		"""Use the final job name for both the work folder and the copy registry."""
+		nonlocal wdir, copy_paths
+		copies = _submod("copies")
+		if not copies.JOB_NAME.fullmatch(name):
+			sys.exit(f"brief: invalid copy job name {name!r}")
+		previous = _submod("agent_messages")._entry(name) or {}
+		fallback = os.path.join(STATE, "agents", name) if not _work_root() else None
+		try:
+			wdir = make_work_dir(name, work_dir or previous.get("work_dir") or fallback)
+		except OSError as ex:
+			sys.exit(f"brief {name}: cannot create work folder ({ex})")
+		requested = copies._abs(copy) if isinstance(copy, str) else None
+		default = copies.default_source(os.path.abspath(os.path.expanduser(repo)) if repo else None)
+		copy_paths = _brief_make_copy(name, wdir, requested, default, max_bytes, retry, locked=locked)
+
 	if register and not tasks:
-		tasks = [ledger.t_add(label, label, source="brief", category=kinds[0] if kinds else None, project=project, reuse_brief=True)]
+		before_add = (lambda n: prepare_copy(_task_job(label, [n]), locked=True)) if make_copy else None
+		tasks = [ledger.t_add(label, label, source="brief", category=kinds[0] if kinds else None, project=project, reuse_brief=True,
+		                      before_add=before_add)]
 		job = _task_job(label, tasks)
 		_brief_provider(provider, tasks)
-	wdir = make_work_dir(job, work_dir, no_work_dir)
+	elif make_copy:
+		prepare_copy(job)
+		if register:
+			_brief_model(job, requested_model, provider, reason, tasks, True, effort)
+	if not make_copy:
+		wdir = make_work_dir(job, work_dir, no_work_dir)
 	rules = _submod("hard_rules").rules_file()
 	b = template.replace("docs/hard-rules.md", rules)
 	if compact:
@@ -671,9 +757,18 @@ def brief(job, model=None, board=None, owner=None, register=True, continues=None
 		repo = os.path.abspath(os.path.expanduser(repo))
 		if not os.path.isdir(repo):
 			sys.exit(f"--repo {repo}: no such folder")
-		b = b.replace("<Project> repo <absolute path>.", f"{os.path.basename(repo)} repo {repo} (work ONLY there; coordination project {REPO} holds the status file, registry and hard rules).")
+		scope = f"coordination project {REPO} holds the status file, registry and hard rules"
+		b = b.replace("<Project> repo <absolute path>.", f"{os.path.basename(repo)} repo {repo} ({scope if copy_paths else 'work ONLY there; ' + scope}).")
 		b = b.replace(f"Read {rules} first", f"Read {os.path.join(REPO, rules)} first", 1)
 		b = b.replace("Status file: docs/agent-status/", f"Status file: {os.path.join(REPO, TOOLING.get('status_dir', 'docs/agent-status'))}/", 1)
+	if copy_paths:
+		b = b.replace("<Project> repo <absolute path>.", f"{os.path.basename(REPO)} repo {REPO}.")
+		block = _brief_copy_text(job, *copy_paths)
+		work_line = re.search(r"(?m)^[ \t]*(?:6\. ENV: )?WORK DIR\b", b)
+		if work_line:
+			b = b[:work_line.start()] + block + "\n" + b[work_line.start():]
+		else:
+			b += "\n\n" + block
 	b = re.sub(r"<(?:top \| sonnet \| haiku(?: \| fable)?|mid \| light \| top \| deep)>", lambda _m: display, b)
 	b = _brief_effort_text(b, provider, model, effort)
 	limit = context.choose(provider, model, tasks, kinds[0] if kinds else kind, manual)
@@ -752,11 +847,33 @@ def brief(job, model=None, board=None, owner=None, register=True, continues=None
 	try:
 		agent_add(owner, job, f"brief {job} (registered by master.py brief, model {model})", status, quiet=True, tasks=tasks, work_dir=wdir,
 		          job_kind=kinds[0] if kinds else kind, provider=provider, model=model, effort=effort,
-		          brief_path=wpath, context_limit=limit)
+		          brief_path=wpath, context_limit=limit, continues=prior_statuses)
 		print(f"# master.py brief: registered agent {job} (owner {owner}, status file {status}"
 		      + (", tasks " + ",".join("T%d" % n for n in tasks) if tasks else "") + f"); `agent-done {job}` when it finishes", file=sys.stderr)
 	except Exception as ex:
 		print(f"# master.py brief: could not register {job} ({ex}): run agent-add by hand", file=sys.stderr)
+
+
+def _brief_check_warnings(text):
+	"""Warn about missing copies and Git commands the agent guard rejects."""
+	for match in BRIEF_COPY_LINE.finditer(text):
+		path = match[1].strip().strip("`\"'")
+		if path and path != "none" and not path.startswith("none (") and not os.path.isdir(os.path.join(REPO, os.path.expanduser(path))):
+			print(f"warning: brief copy folder does not exist: {path}", file=sys.stderr)
+	guard = _submod("git_guard")
+	prohibited = re.compile(r"\b(?:never|do not|don't|must not|avoid|blocked|forbidden|prohibited)\b", re.I)
+	command = re.compile(r"(?:^\s*(?:(?:[-*+$>]|\d+[.)])\s+)?|`|\b(?i:run|use|execute|then)\s+)(git(?:\.exe)?\s+[^`]+)")
+	for n, line in enumerate(text.splitlines(), 1):
+		for segment in re.split(r"&&|\|\||;\s+", line):
+			for cmd in command.finditer(segment):
+				if prohibited.search(segment[:cmd.start(1)]):
+					continue
+				try:
+					args = PC.split_command(cmd[1])
+				except ValueError:
+					continue
+				if not guard.allowed(args[1:]):
+					print(f"warning: brief line {n} asks for Git blocked for agents: {cmd[1].strip()}", file=sys.stderr)
 
 
 def brief_check(job, path=None):
@@ -769,6 +886,7 @@ def brief_check(job, path=None):
 			text = f.read()
 	except (OSError, UnicodeError) as ex:
 		sys.exit(f"cannot read brief {rel_repo_path(bpath)} ({ex}): run `master.py brief {job}` first or use --file FILE")
+	_brief_check_warnings(text)
 	# T80: only the skeleton's own tokens count (an email in angle brackets in a trailer line is not a placeholder)
 	try:
 		with open(os.path.join(REPO, TOOLING.get("template") or KIT_REL + "/templates/brief-template.md"), encoding="utf-8") as f:
@@ -817,7 +935,7 @@ def brief_launch(job, path=None, provider=None):
 	):
 		_brief_model(job, requested, provider, reason, tasks, True, effort)
 		kind = re.search(r"master\.py[\"']? rules --kind ([\w-]+)", text)
-		work = re.search(r"(?m)^\s*WORK DIR:? ([^\n]+)$", text)
+		work = re.search(r"(?m)^[ \t]*(?:6\. ENV: |5\. )?WORK DIR:? ([^\n]+?)(?: \(full job name;[^\n]*)?$", text)
 		owner = entry.get("owner") or (read_lock() or {}).get("name") or "master"
 		agent_add(owner, job, f"brief-launch {description}", status[1], quiet=True, tasks=tasks, brief_path=bpath,
 		          work_dir=work[1].strip() if work and work[1].strip() != "none" else None,
@@ -891,10 +1009,13 @@ def _dir_size_text(path, limit=200000):
 	return f"{n} files, {size / 1048576:.1f} MB"
 
 
-def remove_work_dir(path, root=None):
+def remove_work_dir(path, root=None, job=None):
 	"""Delete the agent work folder PATH when it is a real folder strictly inside the configured root (never the root, never through a
 	symlink, never the root of the filesystem, the home, the project or the state folder). Returns the line to print.
-	ROOT replaces the configured work root (the sweep uses it for project copies)."""
+	The caller holds GUARD. ROOT replaces the configured work root for project copies."""
+	from contextlib import ExitStack
+
+	copy_only = root is not None
 	root = root or _work_root()
 	if not root or not path:
 		return f"work dir kept (no configured root): {path}"
@@ -911,11 +1032,19 @@ def remove_work_dir(path, root=None):
 		if rp == pp or pp.startswith(rp.rstrip(os.sep) + os.sep):
 			return f"work dir kept (protected folder): {path}"
 	text = _dir_size_text(rp)
-	shutil.rmtree(rp)
-	return f"work dir removed: {path} ({text})"
+	with ExitStack() as locks:
+		try:
+			saved = _submod("job_results").save(job or os.path.basename(rp), rp, locks, copy_only=copy_only)
+		except Exception as ex:
+			return f"work dir kept (results save failed: {ex}): {path}"
+		try:
+			shutil.rmtree(rp)
+		except OSError as ex:
+			return f"work dir kept (delete failed: {ex}): {path}\n{saved}"
+	return f"work dir removed: {path} ({text})\n{saved}"
 
 
-def keep_jobs():
+def keep_jobs(known_jobs=(), strict=False):
 	"""9.6.0. Jobs whose work files must
 	survive any cleanup -> {job: [reasons]}:
 	  - every job named in an OPEN question of the questions file (dated names like foo-20261208, also inside paths; undated names of
@@ -924,6 +1053,7 @@ def keep_jobs():
 	    TOOLING["keep_patterns"] (default: NOT installed / ready to install / waiting)."""
 	sdir = os.path.join(REPO, TOOLING.get("status_dir", "docs/agent-status"))
 	known = {os.path.splitext(os.path.basename(p))[0] for p in glob.glob(os.path.join(sdir, "*.md"))}
+	known.update(known_jobs)
 	cd = _agent_cache_dir()
 	if cd and os.path.isdir(cd):
 		known |= {n for n in os.listdir(cd) if os.path.isdir(os.path.join(cd, n))}
@@ -933,6 +1063,8 @@ def keep_jobs():
 		threads, author = _submod("ledger").conversations()
 		opn.extend(block for n, block in author.items() if threads[n]["turn"] != "closed")
 	except Exception:
+		if strict:
+			raise
 		opn = []
 	for e in opn:
 		qn = "Q%d" % q_num(e)
@@ -985,24 +1117,74 @@ def keep_list(names_only=False):
 	      file=sys.stderr)
 
 
-def close_status(job, reason):
-	"""9.6.0: close a status file whose agent never wrote its final line: append a dated line + `STATUS: DONE`."""
+def close_status(job, reason, quiet=False):
+	"""Append a dated close entry and STATUS: DONE. Return whether the file changed."""
 	sdir = os.path.join(REPO, TOOLING.get("status_dir", "docs/agent-status"))
 	p = job if os.path.isfile(job) else os.path.join(sdir, job + ".md")
 	if not os.path.isfile(p):
 		sys.exit("close-status: no status file %s" % rel_repo_path(p))
-	if not _under(os.path.abspath(p), sdir):
+	if not _under(os.path.abspath(p), sdir) or not _under(os.path.realpath(p), os.path.realpath(sdir)):
 		sys.exit("close-status: %s is not inside the status folder %s" % (rel_repo_path(p), rel_repo_path(sdir)))
 	if _looks_finished(p):
-		print("close-status: %s already ends with a STATUS line: unchanged" % rel_repo_path(p))
-		return
+		if not quiet:
+			print("close-status: %s already ends with a STATUS line: unchanged" % rel_repo_path(p))
+		return False
 	with open(p, "rb") as f:
 		raw = f.read()
 	nl = "\r\n" if b"\r\n" in raw else "\n"
 	lead = "" if not raw or raw.endswith(b"\n") else nl
 	with open(p, "a", encoding="utf-8", newline="") as f:
 		f.write(lead + "- %s closed by the master (close-status): %s%sSTATUS: DONE%s" % (time.strftime("%Y-%m-%d %H:%M"), reason, nl, nl))
-	print("closed %s (STATUS: DONE)" % rel_repo_path(p))
+	if not quiet:
+		print("closed %s (STATUS: DONE)" % rel_repo_path(p))
+	return True
+
+
+def close_proven_statuses(dry):
+	"""Close reports backed by a recorded result and closed tasks. The caller holds the registry lock."""
+	procs = read_procs()
+	reports = unregistered_status_files(procs=procs, include_old_registered=True)
+	closed, warnings = set(), []
+	proven = finished_without_status(procs, {t_num(t) for t in t_load()[2]}, reports)
+	if not proven:
+		return closed, warnings
+	keep = keep_jobs()
+	sdir = os.path.join(REPO, TOOLING.get("status_dir", "docs/agent-status"))
+	sroot = os.path.realpath(sdir)
+	entries = _status_entries(procs)
+	held_parents = {_status_parent(os.path.join(sdir, job + ".md"), entries) for job in keep}
+	live_paths, live_names, live_details = set(), set(), []
+	for e in procs:
+		for field in ("pid", "launcher_pid", "worker_pid"):
+			pid = e.get(field)
+			start = e.get(field.replace("pid", "lstart"))
+			if pid and (proc_alive(dict(pid=pid, lstart=start)) if start else PC.pid_alive(pid) is not False):
+				if e.get("status"):
+					path = status_abspath(e["status"])
+					live_paths.add(os.path.realpath(_status_parent(path, entries) or path))
+				if e.get("kind") == "agent":
+					live_names.update((e.get("agent"), e.get("agent_id")))
+				else:
+					live_names.add(e.get("owner"))
+					live_details.append(" ".join(e.get(k) or "" for k in ("what", "log", "cmd")))
+				break
+	for p, e in proven.items():
+		job = e["agent"]
+		stem = os.path.splitext(os.path.basename(p))[0]
+		resolved = os.path.realpath(p)
+		if resolved in live_paths or {job, stem, e.get("agent_id") or job} & live_names:
+			continue
+		if live_details and any(re.search(r"(?<![\w-])(?:%s|%s)(?![\w-])" % (re.escape(job), re.escape(stem)), line)
+		                        for line in live_details):
+			continue
+		if p in held_parents or keep_match(job, keep) or keep_match(stem, keep) or os.path.islink(p) or not _under(resolved, sroot):
+			continue
+		try:
+			if dry or close_status(p, "recorded agent result and all linked tasks closed", quiet=True):
+				closed.add(p)
+		except (OSError, SystemExit) as ex:
+			warnings.append("could not close %s: %s" % (rel_repo_path(p), ex))
+	return closed, warnings
 
 
 _OLD_FINAL = re.compile(r"(?i)\bstatus:?\s*\**\s*(done|failed|partial)\b")
@@ -1014,10 +1196,7 @@ def close_candidates(days=None):
 	looks over: a DONE task in the tasks file names the job, or the file has been quiet for over 24 h. -> [(job, path, [why])]."""
 	days = float(TOOLING.get("close_scan_days", 14)) if days is None else days
 	sdir = os.path.join(REPO, TOOLING.get("status_dir", "docs/agent-status"))
-	entries = {}
-	for e in read_procs():
-		if e.get("kind") == "agent" and e.get("status"):
-			entries.setdefault(_norm_status(e["status"]), []).append(e)
+	entries = _status_entries(read_procs())
 	try:
 		done = t_load()[2]
 	except Exception:
@@ -1025,6 +1204,8 @@ def close_candidates(days=None):
 	now = time.time()
 	out = []
 	for p in glob.glob(os.path.join(sdir, "*.md")):
+		if _status_parent(p, entries):
+			continue
 		try:
 			t = os.path.getmtime(p)
 		except OSError:
@@ -1798,9 +1979,13 @@ def tooling_main(cmd, args):
 		if not text.strip() or not args:
 			sys.exit("usage: master.py q-answer N [--date D] [--type T] [--] ANSWER TEXT")
 		q_answer(item_number(args[0]), text, date, atype)
+	elif cmd == "q-handled":
+		if not args or not re.fullmatch(r"[Qq]?[1-9]\d*(?:,[Qq]?[1-9]\d*)*", args[0]):
+			sys.exit("usage: master.py q-handled N[,N] [NOTE]")
+		_submod("ledger").q_handled(dict.fromkeys(item_number(n) for n in args[0].split(",")), " ".join(args[1:]))
 	elif cmd == "q-done":
 		reason = args[2:] if args[1:2] == ["--"] else args[1:]
-		q_answer(item_number(args[0]), " ".join(reason).strip() or "closed")
+		q_answer(item_number(args[0]), " ".join(reason).strip() or "closed", track=False)
 	elif cmd in ("q-history", "t-history", "q-reopen", "t-reopen") and args and args[0].lstrip("QqTt").isdigit():
 		k, act = cmd[0], cmd.split("-")[1]
 		n = int(args.pop(0).lstrip("QqTt"))
@@ -2030,8 +2215,9 @@ def tooling_main(cmd, args):
 		for a, k, n in code_agents(args):
 			print("%s %s %s" % (a, k, ", ".join(n)))
 	elif cmd == "status-all":
-		status_all()
-		plugin_print("status")
+		if args not in ([], ["--full"]):
+			sys.exit("usage: master.py status-all [--full]")
+		status_all(full=bool(args))
 	elif cmd == "start-load":	# 9.7.0; --agents / --days N: measured base context + hints
 		start_load_report(args)
 	elif cmd == "rules":	# the hard rules for one or more kinds of job (hard_rules.py)
@@ -2064,6 +2250,8 @@ def tooling_main(cmd, args):
 		_submod("archiver").cli(args)
 	elif cmd == "sweep-work":	# periodic clean-up of finished agents' work folders and copies (work_sweep.py)
 		sys.exit(_submod("work_sweep").cli(args))
+	elif cmd == "results":
+		sys.exit(_submod("job_results").cli(args))
 	elif cmd == "maintenance":	# the periodic maintenance parts by hand (maintenance.py)
 		sys.exit(_submod("maintenance").cli(args))
 	elif cmd in ("heavy", "machine"):	# heavy runs and live masters of all projects on this machine (machine_runs.py)
@@ -2077,6 +2265,9 @@ def tooling_main(cmd, args):
 			pass
 		sys.exit(0)
 	elif cmd == "brief" and args and not args[0].startswith("-"):
+		retry = list(args)
+		if PROJECTS and PROJECTS.selected:
+			retry.extend(("--project", PROJECTS.selected))
 		job = args.pop(0)
 		reg = "--no-register" not in args
 		args = [a for a in args if a != "--no-register"]
@@ -2097,17 +2288,28 @@ def tooling_main(cmd, args):
 			sys.exit("--register-only with --no-register does nothing")
 		board, owner, continues = _opt(args, "--board"), _opt(args, "--from"), _opt(args, "--continues")
 		provider, repo, kind = _opt(args, "--provider"), _opt(args, "--repo"), _opt(args, "--kind")
+		copy = None
+		if "--no-copy" in args:
+			args.remove("--no-copy")
+			copy = False
+		if "--copy" in args:
+			if copy is False:
+				sys.exit("--copy and --no-copy exclude each other")
+			i = args.index("--copy")
+			args.pop(i)
+			copy = args.pop(i) if i < len(args) and not args[i].startswith("-") else True
 		if args:
 			sys.exit("usage: master.py brief JOB [options] (see master.py help brief); unknown argument(s): " + " ".join(args) + "; nothing registered")
 		if successor:
-			if board or continues or repo or register_only or wd_opt or no_wd:
+			if board or continues or repo or register_only or wd_opt or no_wd or copy is not None:
 				sys.exit("--continue keeps the job's status file, work folder, copy and tasks: only --model, --effort, --model-reason, --provider, --kind, "
 				         "--from, --task, --write, --no-register and --context-limit go with it; nothing registered")
 			brief_continue(job, model, owner, reg, parse_tasks(task) if task else None, provider=provider, reason=reason, write=write, kind=kind,
 			               effort=effort, context_limit=context_limit)
 			return True
 		brief(job, model, board, owner, reg, continues, parse_tasks(task) if task else None, provider=provider, reason=reason, repo=repo,
-		      register_only=register_only, write=write, work_dir=wd_opt, no_work_dir=no_wd, kind=kind, effort=effort, context_limit=context_limit)
+		      register_only=register_only, write=write, work_dir=wd_opt, no_work_dir=no_wd, kind=kind, effort=effort, context_limit=context_limit,
+		      copy=copy, retry=retry)
 	elif cmd in ("brief-check", "brief-launch") and args:
 		job = args.pop(0)
 		path = _opt(args, "--file")

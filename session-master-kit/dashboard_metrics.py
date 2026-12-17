@@ -353,6 +353,23 @@ def _guard_savings(project_id=None):
 	return totals
 
 
+def _sqlite_status(db):
+	"""Return the status of one database and a plain sentence for every reason behind it."""
+	if db.get("error"):
+		return "error", ["The database cannot be read: %s" % db["error"]]
+	reasons = []
+	if db["error_count"] > 0:
+		reasons.append("%d of %d recorded queries failed. The list of recent queries shows which tool ran them."
+			% (db["error_count"], db["query_count"]))
+	if db["wasted_pct"] >= 25.0:
+		reasons.append("%s%% of the file is unused space left by deleted rows (limit 25%%). "
+			"This is harmless: SQLite fills it with new rows, and VACUUM makes the file smaller." % db["wasted_pct"])
+	if db["wal_bytes"] > max(db["size_bytes"], 4 * 1024 * 1024):
+		reasons.append("The write-ahead log is larger than the database. "
+			"It shrinks when the programs that use the database close it; a process that keeps it open can hold it back.")
+	return ("warn" if reasons else "ok"), reasons
+
+
 def _collect_sqlite_stats(project_id=None):
 	"""Collect size, storage/PRAGMA, row counts, and query timing metrics for all SQLite DBs."""
 	metrics_by_db, all_ms, total_errors, rag_read_metrics, metric_rows = _read_sqlite_metrics(project_id) if project_id else _read_sqlite_metrics()
@@ -411,12 +428,7 @@ def _collect_sqlite_stats(project_id=None):
 			d["last_query_at"] = ""
 			d["query_source"] = "probe"
 			d["recent_queries"] = []
-		if d.get("error"):
-			d["status"] = "error"
-		elif d["wasted_pct"] >= 25.0 or d["error_count"] > 0 or d["wal_bytes"] > max(d["size_bytes"], 4 * 1024 * 1024):
-			d["status"] = "warn"
-		else:
-			d["status"] = "ok"
+		d["status"], d["status_reasons"] = _sqlite_status(d)
 		if getattr(M, "PROJECTS", None):
 			d["project_id"] = owner
 			d["shared"] = owner is None

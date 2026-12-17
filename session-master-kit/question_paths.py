@@ -6,6 +6,17 @@ import stat
 from urllib.parse import unquote
 
 PC = M.PC
+PREVIEW_MAX_BYTES = 8 * 1024 * 1024
+PREVIEW_MAX_NAMES = 1000
+PREVIEW_TEXT = "text/plain; charset=utf-8"
+_PRIVATE_NAME = re.compile(
+	r"(?:^|[ ._-])(?:secrets?|credentials?|passwords?|passwd|tokens?|"
+	r"(?:api|access|private)[ _-]?keys?|service[ _-]?accounts?)(?:$|[ ._-])", re.I
+)
+_PRIVATE_FILES = {"auth.json", "kubeconfig", "netrc", "shadow", "htpasswd", "id_dsa",
+                  "id_ecdsa", "id_ecdsa_sk", "id_ed25519", "id_ed25519_sk", "id_rsa"}
+_PRIVATE_SUFFIXES = {".env", ".key", ".pem", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk"}
+_BINARY_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0e-\x1f\x7f-\x9f]")
 
 _REFERENCE = re.compile(r"""(?P<link>!?\[(?P<label>[^\[\]\r\n]*)\]\(
 	[ \t]*(?P<dest><[^<>\r\n]+>|(?:[^\s()<>]|\([^\r\n()]*\))+)
@@ -44,6 +55,22 @@ def _inside(path, roots):
 		except ValueError:
 			continue
 	return False
+
+
+def _private_part(name):
+	"""Filter hidden and secret-like path components."""
+	return (name.startswith(".") and name != ".." or _PRIVATE_NAME.search(name) is not None
+	        or name.lower() in _PRIVATE_FILES or Path(name).suffix.lower() in _PRIVATE_SUFFIXES)
+
+
+def _scoped_parts(path, roots):
+	"""Include the matched scope and its descendants, excluding its parents."""
+	for root in roots:
+		try:
+			return (root.name, *path.relative_to(root).parts)
+		except ValueError:
+			continue
+	return path.parts
 
 
 class QuestionPaths:
@@ -85,6 +112,39 @@ class QuestionPaths:
 		if pos < len(text):
 			parts.append({"text": text[pos:]})
 		return parts
+
+	def preview(self, reference):
+		"""Read a bounded browser preview of a scoped path."""
+		result = self.resolve(reference)
+		if result is None:
+			raise ValueError("This path no longer exists or is unavailable.")
+		path, original = result
+		parts = _scoped_parts(original, (self.project, self.roots[0], self.home, self.roots[1]))
+		if any(_private_part(part) for part in (*parts, *_scoped_parts(path, self.roots))):
+			raise ValueError("This path is unavailable for browser preview.")
+		if path.is_dir():
+			with PC.picture_path(str(path), directory=True) as names:
+				names = sorted(name for name in names if not _private_part(name))
+			lines = [ascii(name) if _BINARY_CONTROLS.search(name) or "\n" in name or "\r" in name else name
+			         for name in names[:PREVIEW_MAX_NAMES]]
+			if len(names) > PREVIEW_MAX_NAMES:
+				lines.append("More names omitted.")
+			return ("\n".join(lines) + "\n" if lines else "This folder has no previewable entries.\n").encode(
+				"utf-8", "backslashreplace"), PREVIEW_TEXT
+		with PC.picture_path(str(path)) as stream:
+			size = os.fstat(stream.fileno()).st_size
+			body = stream.read(PREVIEW_MAX_BYTES + 1) if size <= PREVIEW_MAX_BYTES else None
+		if body is None or len(body) > PREVIEW_MAX_BYTES:
+			return b"This file exceeds the 8 MiB preview limit.\n", PREVIEW_TEXT
+		mime = M._submod("question_pictures").raster_type(path, body[:12])
+		if mime:
+			return body, mime
+		try:
+			if not _BINARY_CONTROLS.search(body.decode("utf-8")):
+				return body, PREVIEW_TEXT
+		except UnicodeDecodeError:
+			pass
+		return b"This file type is unavailable for browser preview.\n", PREVIEW_TEXT
 
 	def open(self, reference):
 		"""Recheck the path and open it, or show the folder containing a launchable target."""

@@ -255,9 +255,9 @@ ok(rc == 0 and not alive(os.path.join(ROOT, "fin-task")) and "work sweep: remove
 agent("locked-1")
 agent("locked-2")
 snippet = ("import os\nreal = m.remove_work_dir\n"
-           "def bad(path, root=None):\n"
+           "def bad(path, root=None, job=None):\n"
            "\tif path.endswith('locked-1'):\n\t\traise PermissionError('file is locked')\n"
-           "\treturn real(path, root=root)\n"
+           "\treturn real(path, root=root, job=job)\n"
            "m.remove_work_dir = bad\n"
            "print(m._submod('work_sweep').loop_step(now=%r))\n" % (NOW + 300 * 3600))
 rc, out = run(py=snippet)

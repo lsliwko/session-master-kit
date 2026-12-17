@@ -797,6 +797,7 @@ def claim(name, session_id=None):
 	posts, cur = read_inbox()
 	if len(posts) > cur and not os.environ.get("MASTER_NO_INBOX_HINT"):	# T80: handover-start prints the inbox block itself
 		print(f"INBOX: {len(posts) - cur} unread post(s) from older sessions -> master.py inbox")
+	_submod("ledger").print_unhandled_answers()
 	live = adopt(name)
 	if live:
 		print(f"ADOPTED {len(live)} running process(es)/agent(s) -> `master.py procs`; watch: Bash run_in_background `master.py proc-wait`")

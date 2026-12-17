@@ -194,7 +194,7 @@ def part_hooks(conf, dry, now):
 # ---- part: archive ----
 
 def part_archive(conf, dry, now):
-	"""Archive old inbox posts, statistics rows and finished registry entries; only count the ledger items and files that are due.
+	"""Close proven agent reports and archive old inbox posts, statistics rows and finished registry entries.
 
 	The ledger and the status and brief files are project documents: `archive-state` moves them by hand. The inbox waits while a post
 	is unread, because archiving renumbers the posts and the master may be about to acknowledge by number."""
@@ -202,14 +202,19 @@ def part_archive(conf, dry, now):
 	posts, cursor = M.read_inbox()
 	targets = ("stats", "procs") if cursor < len(posts) else ("inbox", "stats", "procs")
 	labels = {"inbox": "inbox post(s)", "stats": "statistics row(s)", "procs": "registry entries"}
-	res = A.archive_state(days, targets, dry_run=dry)
-	actions = ["%s %d %s" % ("would archive" if dry else "archived", res[t]["archived"], labels[t]) for t in targets if res[t]["archived"]]
+	res = A.archive_state(days, targets, dry_run=dry, close_statuses=True, results_now=now)
+	closed, warnings = res["procs"]["closed_statuses"], res["procs"]["warnings"]
+	actions = ["%s %d finished status file(s)" % ("would close" if dry else "closed", closed)] if closed else []
+	actions.extend("%s %d %s" % ("would archive" if dry else "archived", res[t]["archived"], labels[t]) for t in targets if res[t]["archived"])
+	if res["expired_results"]:
+		actions.append("%s %d expired job result(s)" % ("would remove" if dry else "removed", res["expired_results"]))
 	due = A.archive_state(days, ("ledger", "files"), dry_run=True)
 	items, files = due["ledger"]["archived_items"], due["files"]["archived"]
 	if not items and not files:
-		return actions, []
-	return actions, ["%d closed ledger item(s) and %d finished status or brief file(s) are older than %g days; by hand: "
-	                 "master.py archive-state --older-than %g --only ledger,files" % (items, files, days, days)]
+		return actions, warnings
+	warnings.append("%d closed ledger item(s) and %d finished status or brief file(s) are older than %g days; by hand: "
+	                "master.py archive-state --older-than %g --only ledger,files" % (items, files, days, days))
+	return actions, warnings
 
 
 # ---- part: health ----

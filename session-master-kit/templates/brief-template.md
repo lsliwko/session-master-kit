@@ -3,6 +3,7 @@
 Master: start every brief with `master.py brief JOB [--model M]` (fills the block below), then edit sections 1-4; never from
 memory. Agents started with the Agent tool are registered automatically (`agent-hook`) when the brief names the status file.
 Copy, fill every section, keep it tight. The master checks the result against sections 2-3 before any demo or "done".
+Use `master.py brief JOB --copy [SOURCE]` for isolated edits. Keep the generated copy path, source and merge instructions in the brief.
 
 **Token rules (save tokens, keep decision quality):**
 - MODEL: Choose `mid` for implementation and reviews, `light` for read-only lookups and mechanical sweeps.

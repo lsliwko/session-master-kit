@@ -889,10 +889,11 @@ document.addEventListener('alpine:init', function () {
         const other = d.other || [], onlyBookmarks = this.opt('questions', 'onlyBookmarks', false);
         const closed = this.showClosed || onlyBookmarks ? other.filter(q => q.turn === 'closed').sort((a, b) => b.id - a.id) : [];
         const rows = this.showClosed && !onlyBookmarks ? closed
-          : other.filter(q => q.turn === 'answered').concat(d.open, other.filter(q => q.turn === 'master'));
+          : other.filter(q => q.turn === 'answered' || (!onlyBookmarks && q.answer_handled === false)).concat(d.open, other.filter(q => q.turn === 'master'));
         if (onlyBookmarks) return rows.concat(closed).filter(q => q.bookmarked && this.inProject(q, 'questions'));
         return rows.filter(q => this.inProject(q, 'questions'));
       },
+      topicTask(topic) { return topic?.startsWith('T') ? this.dependencyId(topic) : 0; },
       questionGroups() {
         const groups = new Map();
         for (const q of this.limited(this.questionsShown(), 'questions')) {
@@ -1138,8 +1139,14 @@ document.addEventListener('alpine:init', function () {
       questionPictureUrl(picture) {
         return API + '/questions/' + this.modal.question.id + '/pictures/' + picture.index;
       },
+      questionFileUrl(reference) {
+        return API + '/questions/' + this.modal.question.id + '/file?reference=' + encodeURIComponent(reference);
+      },
       /** Open a saved path on the dashboard host without changing the question or its draft. */
-      async openQuestionPath(reference) {
+      async openQuestionPath(event, reference) {
+        if (event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+            !['localhost', '127.0.0.1', '::1', '[::1]'].includes(window.location.hostname)) return;
+        event.preventDefault();
         try {
           await api('POST', '/questions/' + this.modal.question.id + '/open-path', { reference, server_id: this.meta.server_id });
         } catch (e) { this.toast(e.message, 'danger'); }
@@ -1393,6 +1400,8 @@ document.addEventListener('alpine:init', function () {
         if (!pr) return [];
         return pr.providers.filter(function (p) { return pr.by_provider[p.id]; }).map(function (p) { return Object.assign({ id: p.id, label: p.label }, pr.by_provider[p.id]); });
       },
+      // Why a database is not 'ok'; the server sends one sentence per reason.
+      dbReasons(db) { return (db && db.status_reasons) || []; },
       dbRows(db) {
         const rows = [];
         rows.push(['Total size', fmtBytes(db.total_bytes) + ' (DB ' + fmtBytes(db.size_bytes) + ' · WAL ' + fmtBytes(db.wal_bytes) + ' · SHM ' + fmtBytes(db.shm_bytes) + ')']);

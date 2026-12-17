@@ -175,7 +175,10 @@ try:
 	st, r = post("q-answer", {"id": 1, "answer": "go with a"})
 	ok(good((st, r)), f"q-answer ok: {st} {r}")
 	rc, out = cli("q-list")
-	ok("Q1 " not in out and "Q2 " in out, "q-list no longer shows answered Q1 but still Q2")
+	queue, notice, answer = out.partition("\nANSWERED, NOT HANDLED: ")
+	ok(rc == 0 and "Q1 " not in queue and any(line.startswith("Q2 [asked ") for line in queue.splitlines()),
+	   "q-list open queue shows Q2 and excludes answered Q1")
+	ok(notice and answer.strip() == "Q1 Ship it: go with a", "q-list reports Q1 only in the separate unhandled-answer notice")
 	ok(rejected(post("q-answer", {"id": 1, "answer": "again"})), "answering an already answered question is rejected")
 	ok(rejected(post("q-answer", {"id": "x", "answer": "a"}), 400, 404), "q-answer with a non-numeric id is rejected")
 	ok(rejected(post("q-answer", {"id": 0, "answer": "a"}), 400, 404), "q-answer id 0 is rejected")

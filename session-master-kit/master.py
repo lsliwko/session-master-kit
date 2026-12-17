@@ -9,7 +9,7 @@ State dir: $SESSION_MASTER_DIR (provider-specific compatibility aliases are also
 Project config (optional): session-master-kit/session-master-config.json (older location .claude/session-master-config.json is read too; the
 kit-folder file wins per key), see INSTRUCTIONS.md.
 
-  python3 -I session-master-kit/master.py claim NAME   # this session becomes master (run at session start)
+  python3 -I session-master-kit/master.py claim NAME   # become master and show unhandled answers
   python3 -I session-master-kit/master.py status       # who is master, alive?, older sessions
   python3 -I session-master-kit/master.py who [--me NAME]  # live master name; no live master -> youngest repo session elected (--me: claim if it is me)
   python3 -I session-master-kit/master.py projects     # local registry, including home
@@ -17,7 +17,7 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
   python3 -I session-master-kit/master.py hook         # PreToolUse hook (.claude/settings.json): blocks master-only actions
   python3 -I session-master-kit/master.py post --from NAME "TEXT"   # durable copy of a report/question for the master; prints master name
   python3 -I session-master-kit/master.py inbox        # master: unread posts (numbered); survives master crashes/changes
-  python3 -I session-master-kit/master.py ack N        # master: posts up to N are handled (cursor in the state dir)
+  python3 -I session-master-kit/master.py ack N        # master: mark inbox posts up to N as read
   python3 -I session-master-kit/master.py proc-add --from NAME PID "WHAT IT DOES" [--log FILE] [--status FILE]
                                                  # register a long-running process (registry procs.json in the state dir)
   python3 -I session-master-kit/master.py agent-add --from NAME AGENT "WHAT IT DOES" --status FILE [--task N[,N]] [--work-dir DIR | --no-work-dir]   # register a sub-agent
@@ -42,8 +42,10 @@ python3 -I session-master-kit/master.py q-add --title T [--topic LABEL] [--appro
 python3 -I session-master-kit/master.py q-picture N PATH [PATH ...]  # attach pictures to an open question without sending a notification
 python3 -I session-master-kit/master.py q-edit N [--title T] [--default D] [--project NAME] [--text "QUESTION"]  # edit supplied fields of an open question
 python3 -I session-master-kit/master.py q-list [--all|--master] [--full] | q-asked N | q-answer N "ANSWER" [--date D] | q-done N [REASON]
+                                               # q-list shows unhandled answers; an answer entered by the master is marked handled
 python3 -I session-master-kit/master.py q-ask [--project NAME] [--topic LABEL] "QUESTION"  # start a question from the author
 python3 -I session-master-kit/master.py q-review N approve A|B|C [--note TEXT] | q-review N redo --note TEXT
+python3 -I session-master-kit/master.py q-handled N[,N] [NOTE]   # acknowledge answers after acting on them
 python3 -I session-master-kit/master.py q-topic N LABEL | q-export N  # set the topic (empty clears it), or export the topic's decisions
 python3 -I session-master-kit/master.py q-reply N [--project NAME] "RESPONSE"  # choose a project when the author left it to the master
 python3 -I session-master-kit/master.py q-reopen N [--default a|TEXT] ["MORE DETAILS?"]  # ask the author again on the same number
@@ -66,19 +68,20 @@ python3 -I session-master-kit/master.py q-cost N [--tokens T] [--usd X] | q-rule
                                                # --batch ID; q-asked N --reason TEXT; q-answer N TEXT --type default-ok|option|free-text|superseded
 python3 -I session-master-kit/master.py report [--daily|--weekly|--monthly|--days D] [--by task|category|kind|model|kit|activity|tool|file|questions|estimates] [--metric tokens|time|usd] [--top N] [--md]
                                                # 10.2.0: what consumes tokens / time / spend; trend vs the previous D days; --md writes a file
-python3 -I session-master-kit/master.py brief JOB [--provider P] [--model M] [--effort LEVEL] [--context-limit TOKENS] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]] [--register-only | --write FILE] [--work-dir DIR | --no-work-dir] [--kind K[,K]]   # Takes an open task number or creates a task for a new job label. Use the resulting tN-prefixed name for agent commands. Without --provider, recommend by kind and cached quota. --write FILE writes the skeleton to FILE (never overwrites). --kind: the agent reads only the hard rules of these kinds
+python3 -I session-master-kit/master.py brief JOB [--provider P] [--model M] [--effort LEVEL] [--context-limit TOKENS] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]] [--register-only | --write FILE] [--work-dir DIR | --no-work-dir] [--kind K[,K]] [--copy [SOURCE] | --no-copy]   # Takes an open task number or creates a task for a new job label. Use the resulting tN-prefixed name for agent commands. Without --provider, recommend by kind and cached quota. --write FILE writes the skeleton to FILE (never overwrites). --kind: the agent reads only the hard rules of these kinds
+                                               # --copy: prepare or reuse the job's copy; SOURCE defaults to copies.source or the project. Config brief.auto_copy_kinds enables copies by kind with brief.auto_copy_max_bytes (default 2 GiB). --no-copy skips the automatic copy.
 python3 -I session-master-kit/master.py brief JOB --continue [--model M] [--effort LEVEL] [--context-limit TOKENS] [--model-reason TEXT] [--provider P] [--kind K[,K]] [--from OWNER] [--task N[,N]] [--write FILE] [--no-register]   # the short brief of the agent that continues JOB after `STATUS: HANDOFF` (same status file, work folder, copy, tasks)
 python3 -I session-master-kit/master.py rules [--kind K[,K]] [--list]   # the hard rules for these kinds of job, word for word (tag `[for: art, board]` on a
                                                # rule or heading; kinds = task_categories); --list: one line per rule with its kinds
-python3 -I session-master-kit/master.py brief-check JOB [--file FILE]   # exit 1 while the brief file still has <placeholders>
-python3 -I session-master-kit/master.py brief-launch JOB [--file FILE] [--provider P]   # check and register a ready brief, print Agent input
+python3 -I session-master-kit/master.py brief-check JOB [--file FILE]   # exit 1 for <placeholders>; warn about missing copies and Git blocked for agents
+python3 -I session-master-kit/master.py brief-launch JOB [--file FILE] [--provider P]   # run brief-check, register a ready brief, print Agent input
 python3 -I session-master-kit/master.py keep-list [--names]   # 9.6.0: jobs no cleanup may delete (named in an OPEN question; status says NOT installed / ready to install / waiting)
 python3 -I session-master-kit/master.py close-status --all "REASON" [--min-hours 24] [--dry]   # 9.7.0: close every --list row quiet that long
-python3 -I session-master-kit/master.py close-status JOB "REASON" | close-status --list   # 9.6.0: append a dated line + STATUS: DONE (claim/status-all print it for finished jobs without a STATUS line)
+python3 -I session-master-kit/master.py close-status JOB "REASON" | close-status --list   # append a dated line + STATUS: DONE (claim/status-all --full show candidates)
 python3 -I session-master-kit/master.py q-note N[,N] | q-note N --picture PATH [--picture PATH ...]   # print demo turn-log text or attach pictures to one open question
 python3 -I session-master-kit/master.py code-agents [FILE ...]   # 9.6.0: RUNNING agents whose status/brief names FILE (build-stale.py prints WAIT for them)
-python3 -I session-master-kit/master.py status-all   # every not-done agent: status-file age + last STATUS/log line (1 line each);
-                                               # 9.3.0: + UNREGISTERED status files (24 h, no final STATUS line), QUIET > 1 h
+python3 -I session-master-kit/master.py status-all [--full]   # agents that need attention, blocked tasks, unhandled answers and counts of finished and unregistered reports
+                                               # --full shows individual unregistered reports, handoffs and manual close suggestions
 python3 -I session-master-kit/master.py archive AGENT... | archive --orphaned-before YYYY-MM-DD   # hide old/orphaned agents (kept; procs --all shows them)
 python3 -I session-master-kit/master.py start-load [--agents] [--days N]    # 9.7.0: chars / ~tokens of every file loaded at session start (CLAUDE.md chain, handover, hard rules, skills, memory index) + total
 python3 -I session-master-kit/master.py handover-age # minutes since the handover changed + files changed after it (HANDOVER STALE)
@@ -119,8 +122,9 @@ python3 -I session-master-kit/master.py sweep-work [--dry-run] [--grace-hours H]
                                                # removes work folders and project copies of finished agents (also at agent-done and once per
                                                # interval by the master's task loop); --dry-run lists every folder with size and reason;
                                                # config "work_sweep": enabled, interval_hours (24), grace_hours (24); master-only unless --dry-run
+python3 -I session-master-kit/master.py results [JOB]     # list saved job results with date, size and files, or list one job's files
 python3 -I session-master-kit/master.py maintenance [--dry-run] [--part NAME[,NAME]]
-                                               # runs the maintenance parts now (hooks, archive, logs, temp, stale, health); the master's task loop
+                                               # runs the maintenance parts now (hooks, archive including status closure, logs, temp, stale, health); the master's task loop
                                                # runs them once per interval; --dry-run lists what would be done and changes nothing;
                                                # config "maintenance": enabled, interval_hours (24), parts, limits; master-only unless --dry-run
 python3 -I session-master-kit/master.py heavy run [--what TEXT] [--minutes N] [--quiet] [--wait SECONDS | --no-wait] -- COMMAND...
@@ -317,7 +321,7 @@ def _usage_missing(cmd, a):
 	if cmd == "q-picture" and (len(a) < 2 or not re.fullmatch(r"[Qq]?[0-9]+", a[0])):
 		return ("q-picture N PATH [PATH ...]", "a question number and at least one picture path")
 	if cmd in ("brief", "brief-check", "brief-launch"):
-		options = {"brief": " [--provider P] [--model M] [--effort LEVEL] [--context-limit TOKENS] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2] [--task N[,N]] [--register-only | --write FILE] [--kind K[,K]] [--continue]",
+		options = {"brief": " [--provider P] [--model M] [--effort LEVEL] [--context-limit TOKENS] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2] [--task N[,N]] [--register-only | --write FILE] [--kind K[,K]] [--copy [SOURCE] | --no-copy] [--continue]",
 		           "brief-check": " [--file FILE]", "brief-launch": " [--file FILE] [--provider P]"}
 		return (cmd + " JOB" + options[cmd], "JOB") \
 			if not a or a[0].startswith("-") else None

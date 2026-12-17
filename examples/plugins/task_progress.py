@@ -1030,7 +1030,7 @@ def _loop_quota_snapshot(pq, prov, state, provider, config, threshold, now):
 
 
 LOOP_DEFAULTS = {"max_parallel": 0, "stop_gap_seconds": 30, "inbox_gap_seconds": 120, "interval_seconds": 30, "stall_seconds": 1200,
-                 "repeat_seconds": 1800, "completion_quiet_seconds": 300}
+                 "repeat_seconds": 1800, "completion_quiet_seconds": 300, "unhandled_answer_seconds": 600}
 WARN_GAP_SECONDS = 1800	# a "task loop warning" / "task loop error" line repeats at most this often
 HEAL_GAP_SECONDS = 60	# the prompt hook restarts a missing or hung loop at most this often
 
@@ -1054,7 +1054,7 @@ def _reload_config(M):
 def _loop_settings(config):
 	"""The `task_loop.*` settings from the kit config dict: max_parallel, stop_gap_seconds, inbox_gap_seconds (first repeat of an
 	inbox post), repeat_seconds (repeat of an unchanged inbox post), interval_seconds and stall_seconds. Zero max_parallel means
-	unlimited. Completion nudges can be switched off and have their own quiet period."""
+	unlimited. Completion nudges can be switched off and have their own quiet period. Unhandled answers use unhandled_answer_seconds."""
 	raw = (config or {}).get("task_loop") if isinstance(config, dict) else None
 	raw = raw if isinstance(raw, dict) else {}
 	out = {}
@@ -1064,6 +1064,33 @@ def _loop_settings(config):
 		out[key] = (int(val) if key == "max_parallel" else val) if ok and (key != "max_parallel" or val >= 1) else default
 	out["completion_nudges"] = raw.get("completion_nudges") is not False
 	return out
+
+
+def _nudge_answers(M, fence, now, age):
+	"""Post due answer reminders under the same guard as inbox acknowledgement."""
+	ledger = M._submod("ledger")
+	if not ledger.unhandled_answers():
+		return
+	with open(M.GUARD, "a+") as guard:
+		M.lock_ex(guard)
+		if (M.read_lock() or {}).get("fence_token") != fence:
+			return
+		posts, cursor = M.read_inbox()
+		unread = {p.get("answer_id") for p in posts[cursor:] if "answer_reminder_at" not in p}
+		last = {p["answer_id"]: p["answer_reminder_at"] for p in posts
+		        if isinstance(p.get("answer_id"), str) and isinstance(p.get("answer_reminder_at"), (int, float))}
+		reminders = []
+		for ev in ledger.unhandled_answers():
+			ref = ev["answer_id"]
+			answered = ledger._epoch(ev.get("answered_at"))
+			if (ref in unread or answered is None or now - answered < age
+			        or now - last.get(ref, float("-inf")) < M.ANSWER_REMINDER_REPEAT_SECONDS):
+				continue
+			reminders.append({"ts": ledger.ts_now(), "from": "task-loop", "pid": os.getpid(), "fence": fence,
+			                  "project_id": ev.get("project_id", "home"), "text": ledger.answer_warning(ev),
+			                  "answer_id": ref, "answer_reminder_at": now})
+		if reminders:
+			M.PC.state_files().append_jsonl(M.INBOX, reminders, ensure_ascii=False)
 
 
 def _agent_registry(procs_path, project_dir, agents=None):
@@ -1805,6 +1832,10 @@ def register(api):
 			api.log("task loop: " + failure)
 			error = error or failure
 		if skip not in ("paused", "task loop disabled"):
+			try:
+				_nudge_answers(M, lock["fence_token"], now, cfg["unhandled_answer_seconds"])
+			except Exception as ex:
+				error = error or "answer reminder failed (%s)" % _short_error(ex)
 			try:
 				M._submod("maintenance").master_model_step(lock, _post_master)
 			except Exception as ex:

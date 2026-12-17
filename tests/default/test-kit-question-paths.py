@@ -6,6 +6,7 @@ import shutil
 import sys
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dashfix as F
@@ -27,6 +28,18 @@ class QuestionPaths(unittest.TestCase):
 		cls.folder.mkdir()
 		cls.report = cls.folder / "status (final).md"
 		cls.report.write_text("status", encoding="utf-8")
+		cls.picture = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
+		(cls.folder / "sample.gif").write_bytes(cls.picture)
+		(cls.folder / "page.html").write_bytes(b"<script>alert(1)</script>")
+		(cls.folder / "vector.svg").write_bytes(b'<svg xmlns="http://www.w3.org/2000/svg"></svg>')
+		(cls.folder / "binary.bin").write_bytes(b"a\x00b")
+		with (cls.folder / "large.txt").open("wb") as stream:
+			stream.truncate(8 * 1024 * 1024 + 1)
+		(cls.folder / ".hidden.txt").write_text("hidden entry", encoding="utf-8")
+		(cls.folder / ".hidden").mkdir()
+		(cls.folder / ".hidden" / "visible.txt").write_text("hidden folder entry", encoding="utf-8")
+		(cls.folder / "API_KEY.txt").write_text("secret entry", encoding="utf-8")
+		(cls.folder / "release.env").write_text("secret entry", encoding="utf-8")
 		cls.absolute = cls.project / "absolute.txt"
 		cls.absolute.write_text("absolute", encoding="utf-8")
 		(cls.home / "home.txt").write_text("home", encoding="utf-8")
@@ -46,6 +59,9 @@ class QuestionPaths(unittest.TestCase):
 			{"kind": "q", "id": 1, "event": "ask", "text": cls.prompt},
 			{"kind": "q", "id": 1, "event": "reply", "text": cls.reply},
 			{"kind": "q", "id": 2, "event": "ask", "text": "See private.txt."},
+			{"kind": "q", "id": 3, "event": "ask",
+			 "text": "See docs/sample.gif docs/page.html docs/vector.svg docs/binary.bin docs/large.txt "
+			         "docs/.hidden.txt docs/.hidden docs/.hidden/visible.txt docs/API_KEY.txt docs/release.env docs/alias.txt."},
 		])
 		isolated_env = patch.dict(os.environ, F.ENV)
 		isolated_env.start()
@@ -111,6 +127,83 @@ class QuestionPaths(unittest.TestCase):
 		self.request("docs", 415, headers={"Content-Type": "text/plain"})
 		self.assertEqual(self.client.request("GET", "/api/v2/questions/1/open-path")[0], 405)
 		self.opened.assert_not_called()
+
+	def preview(self, reference, status=200, *, question=1):
+		"""Request the exact saved reference through the regular dashboard GET handler."""
+		query = urlencode({"reference": reference})
+		code, headers, raw = self.client.request("GET", f"/api/v2/questions/{question}/file?{query}")
+		self.assertEqual(code, status, raw)
+		self.assertEqual(headers["Cache-Control"], "no-store")
+		self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+		self.opened.assert_not_called()
+		return headers["Content-Type"], raw
+
+	def test_preview_text(self):
+		"""Serve relative, file URI and home-relative references as plain text."""
+		for ref, expected in (("docs/" + self.report.name, b"status"), (self.absolute.as_uri(), b"absolute"),
+		                      ("~/home.txt", b"home")):
+			with self.subTest(ref=ref):
+				self.assertEqual(self.preview(ref), ("text/plain; charset=utf-8", expected))
+
+	def test_preview_picture(self):
+		"""Serve a referenced GIF with its image media type and original bytes."""
+		self.assertEqual(self.preview("docs/sample.gif", question=3), ("image/gif", self.picture))
+
+	def test_preview_folder(self):
+		"""List visible folder entries as plain text."""
+		mime, body = self.preview("docs")
+		self.assertEqual(mime, "text/plain; charset=utf-8")
+		self.assertEqual(body.splitlines(), [
+			b"binary.bin", b"large.txt", b"page.html", b"sample.gif", b"status (final).md", b"vector.svg",
+		])
+
+	def test_preview_hidden_and_secret_names(self):
+		"""Reject hidden and secret paths even when the question references them."""
+		for ref in ("docs/.hidden.txt", "docs/.hidden", "docs/.hidden/visible.txt", "docs/API_KEY.txt", "docs/release.env"):
+			with self.subTest(ref=ref):
+				self.assertEqual(self.preview(ref, 404, question=3),
+				                 ("text/plain; charset=utf-8", b"This path is unavailable for browser preview.\n"))
+
+	def test_preview_unmentioned(self):
+		"""Reject previews for files absent from the selected question."""
+		self.assertIn(b"not in the question", self.preview("private.txt", 404)[1])
+
+	def test_preview_outside_scope(self):
+		"""Reject previews for referenced paths outside the permitted roots."""
+		self.assertIn(b"unavailable", self.preview(str(self.outside), 404)[1])
+
+	def test_preview_markup_as_text(self):
+		"""Serve HTML and SVG source bytes as plain text."""
+		for name in ("page.html", "vector.svg"):
+			with self.subTest(name=name):
+				self.assertEqual(self.preview("docs/" + name, question=3),
+				                 ("text/plain; charset=utf-8", (self.folder / name).read_bytes()))
+
+	def test_preview_binary_and_large_files(self):
+		"""Explain when a binary type or file size prevents a preview."""
+		for name, message in (("binary.bin", b"file type is unavailable"), ("large.txt", b"8 MiB preview limit")):
+			with self.subTest(name=name):
+				mime, body = self.preview("docs/" + name, question=3)
+				self.assertEqual(mime, "text/plain; charset=utf-8")
+				self.assertIn(message, body)
+
+	def test_preview_symlink_to_hidden_path(self):
+		"""Reject a visible symlink that resolves into a hidden directory."""
+		link = self.folder / "alias.txt"
+		try:
+			link.symlink_to(self.folder / ".hidden" / "visible.txt")
+		except OSError as ex:
+			self.skipTest("symlinks unavailable: %s" % ex)
+		self.addCleanup(link.unlink)
+		self.assertIn(b"unavailable", self.preview("docs/alias.txt", 404, question=3)[1])
+
+	def test_preview_invalid_query_and_host(self):
+		"""Reject malformed preview queries and unauthorized hosts."""
+		path = "/api/v2/questions/1/file"
+		for query in ("", "?reference=", "?reference=docs&reference=", "?reference=docs&other="):
+			with self.subTest(query=query):
+				self.assertEqual(self.client.request("GET", path + query)[0], 400)
+		self.assertEqual(self.client.request("GET", path + "?reference=docs", {"Host": "example.invalid"})[0], 403)
 
 	def test_reveals_launchable_paths(self):
 		"""Reveal the containing folders of known launchers, executable bits, scripts and packages."""

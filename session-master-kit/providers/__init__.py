@@ -509,10 +509,9 @@ def project_id(project):
 	return "%s-%s" % (name, hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()[:8])
 
 
-def temp_folder(project, purpose):
-	"""Create a folder for PURPOSE (lower-case letters) in the system temp folder and return its path: smk-<project_id>-<purpose>-XXXXXXXX.
-	The maintenance removes a forgotten one, and only for the project named in it."""
-	return tempfile.mkdtemp(prefix="smk-%s-%s-" % (project_id(project), purpose))
+def temp_folder(project, purpose, dir=None):
+	"""Create a project temp folder in DIR or the system temp folder."""
+	return tempfile.mkdtemp(prefix="smk-%s-%s-" % (project_id(project), purpose), dir=dir)
 
 
 def state_root():

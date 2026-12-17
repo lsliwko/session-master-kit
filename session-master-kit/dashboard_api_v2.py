@@ -878,7 +878,7 @@ def get_question(_ctx, query, qid):
 	q = D._question_detail(block, impact)
 	if D.M.PROJECTS:
 		q["project_id"] = thread.get("project_id", "home")
-	q.update({key: thread[key] for key in ("starter", "turn", "messages", "revision", "bookmarked", "exchange_count")})
+	q.update({key: thread[key] for key in ("starter", "turn", "messages", "revision", "bookmarked", "exchange_count", "answer_handled")})
 	if query is not None:
 		paths, cache = _question_paths(thread), {}
 		if paths is not None:
@@ -911,6 +911,30 @@ def get_question_picture(_ctx, query, qid, index):
 				except (OSError, ValueError):
 					break
 	raise ApiError(404, "not_found", "This picture no longer exists or is unavailable.")
+
+
+def get_question_file(_ctx, query, qid):
+	"""Return a read-only preview of a path referenced in the question."""
+	values = query.get("reference", [])
+	if set(query) != {"reference"} or len(values) != 1 or not 1 <= len(values[0]) <= 4000:
+		raise ApiError(400, "bad_request", "expected a single path reference")
+	reference = values[0]
+	thread = {}
+	_find_question(qid, thread)
+	paths = D.M._submod("question_paths")
+	if not any(reference == candidate for msg in thread["messages"]
+	           for _, _, _, candidate in paths.references(msg["text"])):
+		return 404, b"This path is not in the question.\n", paths.PREVIEW_TEXT
+	try:
+		scope = _question_paths(thread)
+		if scope is None:
+			raise ValueError("The question's project folder is unavailable.")
+		body, mime = scope.preview(reference)
+		return 200, body, mime
+	except ValueError as ex:
+		return 404, (str(ex) + "\n").encode("utf-8"), paths.PREVIEW_TEXT
+	except OSError:
+		return 404, b"This path is unavailable for browser preview.\n", paths.PREVIEW_TEXT
 
 
 def post_question_open_path(ctx, body, qid, handler=None):
@@ -1338,6 +1362,7 @@ ROUTES = (
 	("POST", r"/questions", post_question),
 	("GET", r"/questions/" + _SEG, get_question),
 	("GET", r"/questions/" + _SEG + r"/pictures/" + _SEG, get_question_picture),
+	("GET", r"/questions/" + _SEG + r"/file", get_question_file),
 	("POST", r"/questions/" + _SEG + r"/open-path", post_question_open_path),
 	("PATCH", r"/questions/" + _SEG + r"/bookmark", patch_question_bookmark),
 	("POST", r"/questions/" + _SEG + r"/(answer|close|followup|project|topic|review|export)", post_question_action),
@@ -1474,11 +1499,11 @@ def handle(handler, method, ctx):
 		if index and (len(split.query) > MAX_BODY or (method != "GET" and split.query)):
 			raise ApiError(400, "bad_request", "invalid index query string")
 		if method == "GET":
-			query = urllib.parse.parse_qs(split.query, keep_blank_values=index or fn is get_question_picture)
+			query = urllib.parse.parse_qs(split.query, keep_blank_values=index or fn in (get_question_picture, get_question_file))
 			data = fn(ctx, query, *args)
-			if fn is get_question_picture:
-				body, mime = data
-				_send(handler, 200, body, mime, {"Cross-Origin-Resource-Policy": "same-origin"})
+			if fn in (get_question_picture, get_question_file):
+				status, body, mime = (200, *data) if fn is get_question_picture else data
+				_send(handler, status, body, mime, {"Cross-Origin-Resource-Policy": "same-origin"})
 				return
 			plain = fn is get_index and query.get("format") == ["text"]
 			if plain:

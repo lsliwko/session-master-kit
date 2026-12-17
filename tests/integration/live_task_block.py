@@ -234,7 +234,15 @@ try:
 	run("t-block", "18", "--on", "Q13,Q14")
 	run("q-answer", "13", "--date", "2026-01-01", "retained")
 	run("archive-state", "--older-than", "30", "--only", "ledger")
-	ok(not any(e["kind"] == "q" and e["id"] == 13 for e in events()) and call("GET", "/questions/13")[1].get("open") is False,
+	ok(any(e["kind"] == "q" and e["id"] == 13 and e["event"] == "answer" for e in events()),
+	   "an unhandled answer stays in the active ledger")
+	ok(run("claim", "task-block-test")[0] == 0 and run("q-handled", "13")[0] == 0, "the master records that Q13 was handled")
+	ok(run("archive-state", "--older-than", "30", "--only", "ledger")[0] == 0, "archive the handled answer")
+	task = call("GET", "/tasks/18")[1]
+	code, question = call("GET", "/questions/13")
+	ok(not any(e["kind"] == "q" and e["id"] == 13 for e in events())
+	   and {"id": 13, "state": "answered"} in task.get("linked_questions", [])
+	   and code == 200 and question.get("open") is False and question["messages"][-1]["text"] == "retained",
 	   "an archived answered question remains accessible from the task")
 	run("q-answer", "14", "done")
 	ok(len(release_posts(18)) == 1 and "Q13 -> retained, Q14 -> done; start it" in release_posts(18)[0],

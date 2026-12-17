@@ -55,17 +55,22 @@ def _media_type(header):
 	return None
 
 
+def raster_type(path, header):
+	"""Return the raster MIME type when its signature matches its extension."""
+	expected = _TYPES.get(Path(path).suffix.lower())
+	return expected if expected == _media_type(header) else None
+
+
 def _check_picture(f, path):
 	"""Check the opened file and return its media type and size, with the stream at offset zero."""
-	expected = _TYPES.get(Path(path).suffix.lower())
-	if not expected:
+	if Path(path).suffix.lower() not in _TYPES:
 		raise ValueError("use a PNG, JPG, JPEG, GIF or WebP picture")
 	size = os.fstat(f.fileno()).st_size
 	if size > MAX_BYTES:
 		raise ValueError("picture exceeds 64 MB")
-	mime = _media_type(f.read(12))
+	mime = raster_type(path, f.read(12))
 	f.seek(0)
-	if mime != expected:
+	if not mime:
 		raise ValueError("file contents do not match the picture extension")
 	return mime, size
 

@@ -325,6 +325,7 @@ Points: `dict(payload)` copies the read-only mapping before JSON encoding; unkno
 | `inbox_gap_seconds` | 120 | the same background-loop inbox post is not repeated within this time |
 | `interval_seconds` | 30 | background-loop cycle |
 | `stall_seconds` | 1200 | an active task without update for this long is reported as stalled |
+| `unhandled_answer_seconds` | 600 | age at which an unhandled answer gets an inbox reminder. An unread original post suppresses reminders. A reminder can repeat after six hours |
 | `require_quota` | true | the loop pushes only with a fresh local quota snapshot (provider cache file, or `provider-quotas.json` under 300 s old) above `block_below_pct`. `false`: a provider without a snapshot (Claude Code keeps no local quota percentage) runs unless its local transcripts show an active rate limit; a fresh snapshot still decides |
 
 ## 6. Testing a plugin

@@ -103,6 +103,16 @@ for verb, tpl in calls:
 	ok(hit, "page call %s %s has a v2 route" % (verb, tpl))
 
 # --- static: client behaviour that the API alone cannot show
+questions = PAGE.split('data-panel="questions"', 1)[1].split('data-panel="notes"', 1)[0]
+ok(""":href="'#' + group.topic" x-show="topicTask(group.topic)" @click.prevent.stop="openTask(topicTask(group.topic))" """ in questions
+   and '<span x-show="!topicTask(group.topic)" x-text="group.topic"></span>' in questions
+   and "topic?.startsWith('T') ? this.dependencyId(topic) : 0" in APP,
+   "Question topic headings link task references and keep other labels as text")
+ok(re.search(r"""<template x-for="\(n, i\) in \(q.tasks \|\| \[\]\)"[^\n]*<a :href="'#T' \+ n" @click.prevent.stop="openTask\(n\)" """, questions),
+   "Question info links each task without propagating the click to the row")
+ok('pt-2 pb-0 border-bottom-0' in questions and "group.topic && i === 0 ? 'pt-0' : 'pt-2'" in questions,
+   "Topic headings have no bottom padding or divider and the first question has no top padding")
+
 for what, text, needles in (
 	("Labels of the task states idle and prerelease", APP, ["if (s === 'idle') return 'Not started'", "if (s === 'prerelease') return 'Done (pre-release)'"]),
 	("task state filter: groups, default Active, stored Hide paused = off shows all", APP, ["states: ['blocked']", "states: ['paused', 'postrelease']",

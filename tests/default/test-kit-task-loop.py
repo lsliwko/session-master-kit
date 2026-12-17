@@ -79,7 +79,8 @@ class Settings(unittest.TestCase):
 		"""Check: defaults."""
 		self.assertEqual(tp._loop_settings({}), {"max_parallel": 0, "stop_gap_seconds": 30, "inbox_gap_seconds": 120,
 		                                         "interval_seconds": 30, "stall_seconds": 1200, "repeat_seconds": 1800,
-		                                         "completion_quiet_seconds": 300, "completion_nudges": True})
+		                                         "completion_quiet_seconds": 300, "completion_nudges": True,
+		                                         "unhandled_answer_seconds": 600})
 		self.assertEqual(tp._loop_settings(None)["max_parallel"], 0)
 
 	def test_overrides_and_invalid(self):
