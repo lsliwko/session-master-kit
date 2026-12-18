@@ -201,7 +201,7 @@ class Progress(unittest.TestCase):
 			with patch.object(shared, "TP", tp), patch.object(tp, "_load_ledger_titles", return_value={1: {"open": True}}), \
 			     patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
 				rows, history = task_tokens._load_task_progress_db([agent])
-				self.assertEqual(rows[1]["state"], "idle")
+				self.assertEqual(rows[1]["state"], "review")
 				self.assertEqual(history[1][0]["state"], "in_progress")
 				self.assertEqual(connect.call_count, 1)
 				self.assertIn("mode=ro", connect.call_args.args[0])

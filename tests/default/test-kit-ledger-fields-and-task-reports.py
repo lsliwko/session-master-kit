@@ -177,8 +177,8 @@ run(P, E, "t-done", "4", "painted again", "--date", "2026-01-09")
 view = open(TF, newline="").read()
 b4 = block(view, 4)
 ok(re.search(r"- Ledger: category art; rework 2 \(taste, markup\); spend \$1\.50 \(elevenlabs \$0\.30; openai \$1\.20, 3 req, 1 redo\); "
-             r"wait (\d)s \(demo \1s\); links demo 204, review reviews/paint; size 2 files \+10/-1; checks 19 run, 19 passed, 0 failed, "
-             r"recheck yes\n", b4) is not None,  # t-wait start/end may fall in different seconds: wait 0s or 1s
+             r"wait (\d+\.\d{2}) s \(demo \1 s\); links demo 204, review reviews/paint; size 2 files \+10/-1; checks 19 run, 19 passed, 0 failed, "
+             r"recheck yes\n", b4) is not None,  # t-wait start/end may fall in different seconds: wait 0.00 s or 1.00 s
    "view: '- Ledger:' line with category, rework, spend, wait, links, size, checks")
 ok(b4.index("- Status: done 2026-01-09") < b4.index("- Ledger:") < b4.index("- Result: painted again"), "Ledger line after Status, before Result")
 run(P, E, "t-add", "--title", "Old", "Old way")
@@ -227,12 +227,12 @@ view = open(TF, newline="").read()
 ok(re.search(r"- Status: open \(2026-01-03\)\n- Tokens: 1\.2M, agent time: 1h2m \(3 agents, 1 manual\), open since %s; models: claude-opus-5-5 1\.2M, "
              r"claude-sonnet-5-5 1k, top 501, \? 5\n- Ledger: category code; links Q1\n" % TODAY, block(view, 1)), "view: Tokens line (time, open since, models) + Ledger line")
 rc, out, err = run(P, E, "t-list")
-ok(re.search(r"T1 \[open \(2026-01-03\)\] Build \| Build the thing \| tokens: 1\.2M, agent time: 1h2m \(3 agents, 1 manual\), open \d+s", out), "t-list: tokens + open time so far")
+ok(re.search(r"T1 \[open \(2026-01-03\)\] Build \| Build the thing \| tokens: 1\.2M, agent time: 1h2m \(3 agents, 1 manual\), open \d+\.\d{2} s", out), "t-list: tokens + open time so far")
 rc, out, err = run(P, E, "t-list", "--full")
 ok("- Tokens: 1.2M" in out and "- Ledger: category code" in out, "t-list --full shows Tokens + Ledger lines")
 run(P, E, "t-done", "2", "tested ok", "--date", "2026-01-07")
 b2 = block(open(TF, newline="").read(), 2)
-ok(re.search(r"- Status: done 2026-01-07\n- Tokens: 550, agent time: 1m \(2 agents\), open \d+s; models: top 500, \? 50\n- Result: tested ok\n", b2), "t-done entry keeps Tokens with open -> done time")
+ok(re.search(r"- Status: done 2026-01-07\n- Tokens: 550, agent time: 1m \(2 agents\), open \d+\.\d{2} s; models: top 500, \? 50\n- Result: tested ok\n", b2), "t-done entry keeps Tokens with open -> done time")
 rc, out, err = run(P, E, "t-list", "--all")
 ok("T2 DONE Test -> tested ok | tokens: 550" in out, "t-list --all: done line shows tokens")
 rc, out, err = run(P, E, "t-history", "1")

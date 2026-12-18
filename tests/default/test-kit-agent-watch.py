@@ -109,6 +109,7 @@ class TestWatchdogLiveSigns(Fx):
 		self.assertEqual(rc, 0, out)
 		for job, args in (("slow", ["--task", "1"]), ("other", [])):
 			self.run_k("agent-add", "--from", "tester", job, "work", "--status", self.status(job, ["working"], age=7200), *args)
+		self.assertEqual(self.run_k("t-est", "1", "--state", "in_progress")[0], 0)
 		rc, out = self.run_k("t-snooze", "1", "3600")
 		self.assertEqual(rc, 0, out)
 		out = self.run_k("prompt-hook", stdin=PAYLOAD)[1]

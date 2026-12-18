@@ -90,7 +90,7 @@ class file_lock:
 			pass
 		if not held:
 			self.__exit__()
-			raise PC.state_files().LockTimeout("%s is locked by another process (waited 2 s)" % self.path)
+			raise PC.state_files().LockTimeout("%s is locked by another process (waited %s)" % (self.path, PC.format_seconds(2)))
 		return self
 
 	def __exit__(self, *exc):

@@ -777,7 +777,7 @@ def rerank(cfg, state, query, docs, tool="search"):
 	explicit = mode == "chat" and bool(cfg.get("backends"))	# backends listed: each backend does its own reachability and skip marker
 	reason = None if explicit else down_reason(state, cfg)
 	if reason:
-		return None, "helper skipped (%s; retry after %ds)" % (reason, int(cfg["down_ttl"]))
+		return None, "helper skipped (%s; retry after %s)" % (reason, PC.format_seconds(cfg["down_ttl"]))
 	lock = try_lock(state, float(cfg["search_timeout"]) + 5.0)
 	if not lock:
 		log_event(state, "rerank", 0, False, mode=mode, tool=tool, n=len(docs), reason="busy")
@@ -930,7 +930,7 @@ def _print_status(d):
 	for key, label in (("model", "chat model"), ("embed_model", "embedding model")):
 		inst = d.get(key + "_installed")
 		print("  %-16s %s%s" % (label, d[key] or "-", "" if inst is None else ("  installed" if inst else "  NOT INSTALLED")))
-	print("  search rerank    %s (budget %gs)" % (d["search_mode"] or "off", d["search_timeout"]))
+	print("  search rerank    %s (budget %s)" % (d["search_mode"] or "off", PC.format_seconds(d["search_timeout"])))
 	if "reachable" in d:
 		print("  server           %s" % (("reachable, %d model(s), /api/tags %.0f ms" % (len(d["models"]), d["tags_ms"]))
 		                              if d["reachable"] else "NOT reachable: " + d.get("error", "")))
@@ -1063,7 +1063,7 @@ def cli(args, config, state, project):
 				unlock(lock)
 			ms = (time.monotonic() - t0) * 1000.0
 			log_event(state, "index", ms, True, n=len(texts))
-			print("helper index: %d text(s) embedded or cached with %s in %.1f s -> %s" % (len(texts), cfg["embed_model"], ms / 1000.0,
+			print("helper index: %d text(s) embedded or cached with %s in %s -> %s" % (len(texts), cfg["embed_model"], PC.format_seconds(ms / 1000.0),
 			      os.path.join(state, EMBED_DB)))
 			return 0
 		raise ValueError(sub)

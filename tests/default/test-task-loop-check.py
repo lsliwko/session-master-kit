@@ -398,13 +398,13 @@ class Hardening(unittest.TestCase):
 		"""A restart keeps the reminder history, a successor with the same job gets a new reminder."""
 		path = self.root / "procs.json"
 		job = dict(kind="agent", agent="slow", owner="lead", what="run tests", status="slow.md", run_id="first")
-		path.write_text(json.dumps([job, dict(job, agent="linked", tasks=[1]), dict(job, agent="ended", done=True),
+		path.write_text(json.dumps([dict(job, worker_pid=22, worker_lstart="start"), dict(job, agent="linked", tasks=[1]), dict(job, agent="ended", done=True),
 		                            dict(job, agent="gone", orphaned=True), dict(job, agent="idle", idle=True),
 		                            dict(job, agent="brief", provider="gpt", what="registered by master.py brief")]))
 		self.run_clock(["run"], until=1060, quota=False)
 		self.assertEqual(sum("unassigned" in p["text"] for p in self.inbox()), 1)
 		self.run_clock(["run"], start=100000, until=100030)
-		path.write_text(json.dumps([dict(job, run_id="second")]))
+		path.write_text(json.dumps([dict(job, run_id="second", worker_pid=23, worker_lstart="start")]))
 		self.run_clock(["run"], start=100030, until=100060)
 		posts = [p["text"] for p in self.inbox() if "unassigned" in p["text"]]
 		self.assertEqual(len(posts), 2)
@@ -422,12 +422,14 @@ class Hardening(unittest.TestCase):
 		(self.root / "task-loop.lease").write_text(json.dumps(lease))
 		self.master.lease = lambda *a, **kw: contextlib.nullcontext(lease)
 		self.master._submod = lambda name: SimpleNamespace(ledger_damaged_lines=lambda: [])
-		job = dict(kind="agent", agent="worker", tasks=[3], run_id="bound")
+		job = dict(kind="agent", agent="worker", tasks=[3], run_id="bound", worker_pid=22, worker_lstart="start")
 		path.write_text(json.dumps([job]))
 		tp.upsert_task_progress(db, 3, state="in_progress", actor="worker", origin="agent", owner_run="bound", now=900)
 		with patch.dict(os.environ, MASTER_NO_CAFFEINE="0"):
-			self.run_clock(["run"], until=1090, events={1030: lambda: path.write_text(json.dumps([dict(job, done=True)]))})
-			self.assertEqual(tp._get_row(db, 3)["state"], "idle")
+			self.run_clock(["run"], until=1090, events={1030: lambda: path.write_text(json.dumps([dict(job, done=True, worker_exit=1030)]))})
+			self.assertEqual(tp._get_row(db, 3)["state"], "review")
+			stamp = json.loads((self.root / "reconcile.json").read_text())
+			self.assertEqual((stamp["fence"], stamp["verified_at"]), (4, 1060))
 			self.assertEqual(db.execute("SELECT run_id, fence FROM task_progress_corrections").fetchall(), [("bound", 4)])
 			self.master.caffeine.assert_called_once_with(60, quiet=True)
 			path.write_text(json.dumps([dict(job, tasks=[])]))
@@ -534,10 +536,9 @@ class Hardening(unittest.TestCase):
 		"""LOOP-5: an agent whose session is gone does not count as running: its task is pending again and a nudge says so."""
 		(self.root / "procs.json").write_text(json.dumps([{"kind": "agent", "agent": "job-o", "pid": 777, "lstart": "x",
 		                                                    "tasks": [6]}]))
-		self.master.proc_alive = lambda e: True
 		lines = self.run_in(self.prompt, "hi", {})[0]
-		self.assertTrue(any("1 pending, 1 agents running, no limit: start T1 " in l for l in lines), lines)
-		self.master.proc_alive = lambda e: False
+		self.assertTrue(any("1 pending, 0 agents running, no limit: start T1 " in l for l in lines), lines)
+		self.master.owner_state.side_effect = lambda e: "dead" if e["pid"] == 777 else "alive"
 		lines = self.run_in(self.prompt, "hi", {})[0]
 		self.assertTrue(any("2 pending, 0 agents running, no limit: start T6, T1 " in l for l in lines), lines)
 		self.assertTrue(any(l.startswith("agent job-o orphaned") and "T6 still open" in l for l in lines), lines)

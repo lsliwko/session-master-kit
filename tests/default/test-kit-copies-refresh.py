@@ -43,6 +43,7 @@ def load_copies():
 		exec(compile(f.read(), mod.__file__, "exec"), mod.__dict__)
 	sf = mod.PC.state_files()
 	mod.M = types.SimpleNamespace(TOOLING={},
+		read_procs=lambda: [], collect_status=lambda *args, **kwargs: False,
 		CONFIG={}, STATE=STATE, PROJECT=PROJ, GUARD=os.path.join(STATE, "guard"), lock_ex=mod.PC.lock_ex, session_pid=os.getpid,
 		master_blocks=lambda pid: "", _read_state_json=lambda p, kind: json.loads(read(p).decode("utf-8")) if os.path.exists(p) else kind(),
 		_write_state_json=lambda p, data: sf.write_json(p, data))
@@ -291,18 +292,105 @@ class CloneCopy(unittest.TestCase):
 		state_patch.start()
 		self.addCleanup(state_patch.stop)
 
-	def copy(self, clone, free=None):
+	def copy(self, clone, free=None, tree=None):
 		"""Create a copy with a stubbed clone helper and optional free-space reading."""
 		output = io.StringIO()
 		usage = shutil.disk_usage(self.source)._replace(free=free) if free is not None else None
 		with contextlib.ExitStack() as stack:
 			self.clone = stack.enter_context(mock.patch.object(CM.PC, "clone_file", create=True, side_effect=clone))
+			self.tree = stack.enter_context(mock.patch.object(CM.PC, "clone_tree", side_effect=tree, return_value=False))
+			stack.enter_context(mock.patch.object(CM.PC, "supports_tree_clone", return_value=True))
 			if usage is not None:
 				stack.enter_context(mock.patch.object(shutil, "disk_usage", return_value=usage))
 			stack.enter_context(contextlib.redirect_stdout(output))
 			stack.enter_context(contextlib.redirect_stderr(output))
 			rc = CM.make_copy("j", self.source, self.dest)
 		return rc, output.getvalue()
+
+	def test_tree_snapshot(self):
+		"""One snapshot supplies the base even when the source changes. Excluded subtrees stay out."""
+		p = os.path.join(self.source, "dir", "a.txt")
+		write(p, b"old")
+		for name in (".git/head", "dir/file.pyc", "dir/.state/x", "docs/agent-status/log", "skip/data"):
+			write(os.path.join(self.source, name), b"ignored")
+
+		def snapshot(src, dst):
+			"""Model an atomic directory clone with a concurrent edit."""
+			shutil.copytree(src, dst)
+			write(p, b"new")
+			return True
+
+		with mock.patch.dict(CM.M.CONFIG, copies={"ignore": ["skip"]}):
+			rc, out = self.copy(lambda a, b: bool(shutil.copyfile(a, b)), tree=snapshot)
+		self.assertEqual(rc, 0, out)
+		self.assertEqual((self.clone.call_count, self.tree.call_count), (1, 1))
+		self.assertEqual(os.listdir(self.dest), ["dir"])
+		self.assertEqual(os.listdir(os.path.join(self.dest, "dir")), ["a.txt"])
+		with zipfile.ZipFile(CM._base_zip_path("j")) as archive:
+			self.assertEqual(archive.read("dir/a.txt"), b"old")
+		self.assertEqual(CM.scan_changes(CM.copy_info("j")), [])
+
+	def test_nested_destination(self):
+		"""Never clone a directory into itself, even when the volume supports cloning."""
+		write(os.path.join(self.source, "a"), b"base")
+		self.dest = os.path.join(self.source, "work")
+		rc, out = self.copy(lambda a, b: bool(shutil.copyfile(a, b)))
+		self.assertEqual(rc, 0, out)
+		self.tree.assert_not_called()
+		self.assertEqual(os.listdir(self.dest), ["a"])
+
+	@unittest.skipIf(os.name == "nt", "symlink privileges")
+	def test_tree_symlinks(self):
+		"""Pruning removes file and directory links without touching their targets."""
+		write(os.path.join(self.source, "a"), b"base")
+		target = os.path.join(os.path.dirname(self.source), "outside")
+		write(os.path.join(target, "keep"), b"untouched")
+		os.symlink(target, os.path.join(self.source, "folder"))
+		os.symlink(os.path.join(target, "keep"), os.path.join(self.source, "file"))
+		rc, out = self.copy(lambda a, b: bool(shutil.copyfile(a, b)),
+		                    tree=lambda a, b: bool(shutil.copytree(a, b, symlinks=True)))
+		self.assertEqual(rc, 0, out)
+		self.assertEqual(os.listdir(self.dest), ["a"])
+		self.assertEqual(read(os.path.join(target, "keep")), b"untouched")
+
+	@unittest.skipIf(os.name == "nt", "POSIX modes")
+	def test_readonly_links(self):
+		"""Link only declared non-writable files and catch a same-size write with restored mtime."""
+		for name in ("assets/a", "assets/edit", "assets-more/a"):
+			path = os.path.join(self.source, name)
+			write(path, b"old")
+			os.chmod(path, 0o644 if name.endswith("edit") else 0o444)
+			os.utime(path, (1600000000, 1600000000))
+		with mock.patch.object(CM.PC, "PLATFORM", "linux"), mock.patch.dict(
+				CM.M.CONFIG, copies={"hardlink_readonly": ["assets"]}):
+			rc, out = self.copy(lambda a, b: False)
+		self.assertEqual(rc, 0, out)
+		self.assertIn("1 read-only hard link", out)
+		for name in ("assets/a", "assets/edit", "assets-more/a"):
+			self.assertEqual(os.path.samefile(os.path.join(self.source, name), os.path.join(self.dest, name)), name == "assets/a")
+		info = CM.copy_info("j")
+		self.assertEqual(CM.scan_changes(info), [])
+		path = os.path.join(self.dest, "assets/a")
+		os.chmod(path, 0o644)
+		write(path, b"new")
+		os.chmod(path, 0o444)
+		os.utime(path, (1600000000, 1600000000))
+		with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(CM.MergeStop):
+			CM.scan_changes(info)
+		self.assertIn("WARNING: read-only hard link modified: assets/a", err.getvalue())
+
+	def test_link_refused(self):
+		"""Invalid roots fail closed and a failed link falls back to ordinary bytes."""
+		path = os.path.join(self.source, "a")
+		write(path, b"old")
+		with mock.patch.dict(CM.M.CONFIG, copies={"hardlink_readonly": ["../other"]}):
+			self.assertEqual(self.copy(lambda a, b: False)[0], 1)
+		with mock.patch.dict(CM.M.CONFIG, copies={"hardlink_readonly": ["a"]}), mock.patch.object(
+				CM.PC, "link_readonly", return_value=False) as link:
+			rc, out = self.copy(lambda a, b: False)
+		self.assertEqual(rc, 0, out)
+		link.assert_called_once()
+		self.assertFalse(os.path.samefile(path, os.path.join(self.dest, "a")))
 
 	def test_clone_snapshot_and_metadata(self):
 		"""The destination bytes, hash, size and archive agree even when the source changes after cloning."""

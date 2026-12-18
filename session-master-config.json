@@ -9,6 +9,17 @@
 	// Optional display name and default task and question label for the home project.
 	// project_name: "Workspace",
 
+	// External device names for agent tags. Hosts are SSH aliases, hostnames or adb serials.
+	// A lock file or directory owner marker must name the job. The label defaults to the device name.
+	devices: {
+		// "test-box": { label: "Test box", hosts: ["build", "box.local"], locks: ["locks/build.lock"] },
+		// Only allowed: true enables worker execution. See Test workers in INSTRUCTIONS.md.
+		// "local-tests": { allowed: true, transport: "local", max_workers: 2, max_load: 6, priority: 20,
+		//                  work_root: ".", lock_path: ".smk-workers/slot", pause_timeout: 5, freeze_seconds: 300 },
+		// "lab": { allowed: true, transport: "ssh", alias: "lab", hosts: ["lab"], work_root: "/srv/tests" },
+		// "isolated": { allowed: true, transport: "container", container: ["./enter-tests"], work_root: "/tests" },
+	},
+
 	// ---- State and file locations -------------------------------------------------------------------------------------
 
 	// Folder for the machine-local state (master lock, inbox, process registry, indexes, stats ledger).
@@ -211,8 +222,8 @@
 	// Set openrouter_free_requests to false to disable the optional daily request count on the OpenCode row.
 	provider_quotas: { codex_cache_ttl_seconds: 30, agy_cache_ttl_seconds: 60, openrouter_free_requests: true, probe_commands: {} },
 
-	// Dashboard: favicon = path of the page icon. Default: the kit's own.
-	// dashboard: { favicon: "docs/favicon.png" },
+	// Dashboard: favicon = path of the page icon (default: the kit's own); question_preview_lines = maximum collapsed prompt lines (default: 4).
+	// dashboard: { favicon: "docs/favicon.png", question_preview_lines: 4 },
 
 	// ---- Message texts -------------------------------------------------------------------------------------------------
 
@@ -227,6 +238,8 @@
 	// dir: folder of each copy, "{job}" is replaced by the job name (default: <state_dir>/copies/{job}/repo).
 	// test: command merge-copies runs in the target after each applied copy (string or argv list; default: none).
 	// ignore: names or relative paths (fnmatch) left out of copies, besides .git, __pycache__ and .DS_Store.
+	// hardlink_readonly: literal relative paths to immutable files or folders, e.g. ["build/resources"] (default []).
+	//   Linux without cloning links files with no write bits. A write through a shared inode also changes the source.
 	// keep_both: names or relative paths (fnmatch) of files in which additions of both sides are always kept, equal entries once
 	//   (default: ["CHANGELOG*"], [] = none).
 	// Example (all keys optional; without them the copy is made from the project into <state_dir>/copies/{job}/repo and no test runs):
@@ -301,6 +314,7 @@
 		tasks_file: "docs/open-tasks.md",                                     // view of the task ledger
 		ledger_file: "docs/ledger.jsonl",                                     // append-only task/question ledger
 		max_load: 12,                                                         // warn and defer task-loop starts above this 1-minute load
+		after_demo_timeout_seconds: 3600,                                     // execution time per command after the demo closes
 		max_heavy_agents: 0,                                                  // optional count warning for brief/agent-add; 0 disables it
 		// Further keys (defaults): skip_dirs [], agent_cache_dir null, keep_days 14, close_scan_days 14, code_exts null,
 		// build_check null (argv; exit 1 = build stale), build_cmd null (hint shown as "compile now"), pitfalls (list of brief lines).

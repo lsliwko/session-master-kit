@@ -8,6 +8,7 @@ from smk.dashboard import api_core
 from smk.dashboard import api_panels
 from smk.dashboard import api_views
 from smk.dashboard import kit_update
+from smk.dashboard import machine
 from smk.dashboard import provider_limits
 from smk.dashboard import questions
 from smk.dashboard import render
@@ -20,8 +21,11 @@ def get_meta(ctx, _query):
 	"""Page bootstrap data: project, versions, server id, providers, panels and the option lists of every form. Reads no snapshot, so
 	the page frame appears at once while the first data collection after a start is still running."""
 	name = api_panels._configured_name()
+	home, rows = machine.catalog()
+	installed = machine.names(home, rows)
+	local = {k: r["name"] for k, r in shared.M.PROJECTS.rows.items()} if getattr(shared.M, "PROJECTS", None) else {}
 	return {
-		"projects": {k: r["name"] for k, r in shared.M.PROJECTS.rows.items()} if getattr(shared.M, "PROJECTS", None) else {},
+		"projects": {**local, **installed} if rows else local, "machine_projects": installed, "machine_home": home,
 		"project": shared.P.home_project_name(shared.M.PROJECT, shared.M.CONFIG), "project_key": api_views._project_key(), "kit_version": ctx["kit_version"],
 		**({"project_name": name, "project_folder": os.path.basename(shared.M.PROJECT),
 		    "default_project": shared.ledger.dashboard_task_project()} if name else {}),
@@ -66,11 +70,12 @@ def get_panels(ctx, query):
 		except api_core.ApiError:
 			raise
 		except Exception as ex:	# one broken panel gets its own error entry; the others still answer
-			panels[spec] = {"version": "error", "error": "%s: %s" % (type(ex).__name__, ex)}
+			panels[spec] = {"version": "error", "error": api_core.internal_error("panel", ex)}
 			continue
 		ver = api_core.version_of(data)
 		panels[spec] = {"version": ver, "unchanged": True} if known.get(spec) == ver else {"version": ver, "data": data}
 	return {"generated_at": snap.get("generated_at"), "server_id": ctx.get("server_id"), "page_version": api_core._page_assets()[0],
+	        **({"machine_projects": machine.names(*machine.catalog())} if "tasks" in ids else {}),
 	        "restart_error": ctx.get("restart_error", ""), "panels": panels}
 
 
@@ -176,10 +181,7 @@ def get_question(_ctx, query, qid):
 			q["all_pictures"] = True
 	elif found:
 		pictures, earlier, q["picture_round"] = ledger.q_picture_split(block, found)
-	options = []
-	if is_open and not q["approval"]:
-		for opt in re.findall(r"\([a-z]\)\s*[^()\n;]+", q["question"], re.I)[:6]:
-			options.append(re.sub(r"[?.!,;\s]+$", "", opt.strip()))
+	options = questions.question_options(q["question"]) if is_open and not q["approval"] else []
 	cli = ""
 	if is_open:
 		command = f'q-review {q["id"]} approve A' if q["approval"] else f'q-answer {q["id"]} "answer text"'

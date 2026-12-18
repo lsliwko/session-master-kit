@@ -52,7 +52,7 @@ class CommandLines(unittest.TestCase):
 
 
 class IndexWatchAlive(unittest.TestCase):
-	"""Watcher liveness uses the process command line on Linux."""
+	"""Watcher ownership uses the process start time and command line on Linux."""
 
 	@classmethod
 	def setUpClass(cls):
@@ -63,19 +63,23 @@ class IndexWatchAlive(unittest.TestCase):
 	def test_proc_cmdline_without_ps(self):
 		"""A /proc cmdline naming this index-watch.py is alive, the watcher of another kit and another program are not; `ps` is never run."""
 		pc = self.W.PC
+		rec = dict(pid=42, lstart="123", role="index-watch", project=pc.folder_key(self.W.ROOT), generation="first")
 		own = self.W.SCRIPT.encode()
-		for text, want in ((b"python3\0-I\0" + own + b"\0run\0", True),
-		                   (b"python3\0-I\0/x/index-watch.py\0run\0", False), (b"sleep\0" + b"600\0", False)):
-			with mock.patch.object(pc, "pid_alive", return_value=True), \
-			     mock.patch.object(pc, "open", return_value=io.BytesIO(text), create=True), \
+		for text, want in ((b"python3\0-I\0" + own + b"\0run\0", "alive"), (b"python3\0-I\0/x/index-watch.py\0run\0", "unknown"),
+		                   (b"python3\0-I\0" + own + b"\0stop\0", "unknown"), (b"sleep\0" + b"600\0", "unknown")):
+			files = {"/proc/42/stat": io.BytesIO(b"42 (python3) S " + b"0 " * 18 + b"123"),
+			         "/proc/42/cmdline": io.BytesIO(text), "/proc/uptime": io.StringIO("100")}
+			with mock.patch.object(pc, "pid_alive", return_value=True), mock.patch.object(pc, "is_windows", return_value=False), \
+			     mock.patch.object(pc, "has_proc", return_value=True), mock.patch.object(os, "sysconf", create=True, return_value=100), \
+			     mock.patch.object(pc, "open", lambda path, *args: files[path], create=True), \
 			     mock.patch.object(self.W.subprocess, "run", side_effect=AssertionError("ps called")):
-				self.assertEqual(self.W.alive(42), want)
+				self.assertEqual(self.W.owner(rec), want)
 
 	def test_dead_pid(self):
 		"""A pid that does not exist is not alive."""
 		p = subprocess.Popen([sys.executable, "-c", "pass"])
 		p.wait()
-		self.assertFalse(self.W.alive(p.pid))
+		self.assertEqual(self.W.owner({"pid": p.pid}), "dead")
 
 
 @unittest.skipIf(WIN, "POSIX only")

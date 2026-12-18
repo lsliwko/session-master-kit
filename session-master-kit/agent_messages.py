@@ -51,6 +51,16 @@ def history(events=None):
 	return rows
 
 
+def _can_send(entry, state=None):
+	"""A native recipient or launcher can accept a message without a verified worker PID."""
+	state = state or M.agent_state(entry)
+	if entry.get("idle") or str(entry.get("state") or "running").upper() not in ("RUNNING", "ACTIVE", "WORKING", "IN_PROGRESS"):
+		return False
+	return (state in ("RUNNING", "WAITING") or
+	        (state == "UNKNOWN" and not entry.get("worker_pid") and bool(entry.get("agent_id"))) or
+	        (state == "REGISTERED" and bool(entry.get("launcher_pid")) and M.foreground_launcher_alive(entry)))
+
+
 def detail(job, run=None):
 	"""Keep history readable after the job finishes without switching a dialog to its successor."""
 	entry = _entry(job)
@@ -60,13 +70,14 @@ def detail(job, run=None):
 	current = entry and run_id(entry) == run
 	if not current and not rows:
 		return None
-	running = bool(current and M.active_agent(entry))
+	state = M.agent_state(entry) if current else None
+	running = bool(current and M.active_agent(entry, state))
 	route = _route(entry) if current else rows[0]
 	lock = M.read_lock() or {}
 	online = bool(lock.get("name") and M.owner_state(lock) == "alive")
 	messages = [dict({k: m[k] for k in ("id", "time", "text", "state", "reason", "mode")},
 	                 project_id=m["project_id"], automatic=m.get("automatic", False)) for m in rows]
-	return dict(run_id=run, running=running, master_online=online, mode=route["mode"], tool=route["tool"],
+	return dict(run_id=run, running=running, can_send=bool(current and _can_send(entry, state)), master_online=online, mode=route["mode"], tool=route["tool"],
 	            automatic=route.get("automatic", False), messages=messages)
 
 
@@ -85,7 +96,7 @@ def _ready(row, receipt=False):
 	if row.get("automatic"):
 		raise KitError("The foreground launcher delivers this message automatically when the run exits.")
 	if row["mode"] == "live":
-		if not same or not M.active_agent(entry) or any(row.get(k) != v for k, v in _route(entry).items()):
+		if not same or not _can_send(entry) or any(row.get(k) != v for k, v in _route(entry).items()):
 			raise KitError("Live recipient changed or stopped. Record a failure if it could not be reached.")
 	elif not same:
 		# An explicit follow-up reopens the same session with a new run ID.
@@ -100,7 +111,7 @@ def check_write(ev, automatic=False):
 	if ev["event"] == "send":
 		entry = _entry(ev["job"])
 		route = _route(entry) if entry else None
-		if not entry or not M.active_agent(entry) or run_id(entry) != ev["run_id"] or route["mode"] != ev["mode"]:
+		if not entry or not _can_send(entry) or run_id(entry) != ev["run_id"] or route["mode"] != ev["mode"]:
 			raise KitError("Agent changed or stopped. Reopen its details before sending.")
 		ev["route"] = route
 		del ev["mode"]
@@ -181,7 +192,7 @@ def cli(args):
 	"""Queue, inspect or confirm a manual handoff. Never launch a provider or change a process."""
 	if args[:1] == ["send"] and len(args) == 3:
 		d = detail(args[1])
-		if not d or not d["running"]:
+		if not d or not d["can_send"]:
 			raise KitError("Unknown or inactive agent.")
 		saved = send(args[1], args[2], d["run_id"], d["mode"])
 		waiting = "Queued for automatic follow-up" if d["automatic"] else (

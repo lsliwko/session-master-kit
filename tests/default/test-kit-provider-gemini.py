@@ -683,10 +683,10 @@ class Protocol(Env):
 	def test_normalize_session_fields(self):
 		"""Transcript path, conversation id, last input, continuation flag and event name are copied without overriding set keys."""
 		d = {"transcriptPath": "/t", "conversationId": "c1", "lastUserInput": "hi", "continuationActive": 0, "hookEventName": "PreInvocation"}
-		n = G.normalize("antigravity", d, {})
+		_, n = Q.P.normalize_hook_payload(d)
 		self.assertEqual((n["transcript_path"], n["session_id"], n["prompt"], n["stop_hook_active"], n["hook_event_name"]),
 			("/t", "c1", "hi", False, "PreInvocation"))
-		n = G.normalize("antigravity", dict(d, continuationActive=1), {"session_id": "mine", "prompt": "p"})
+		_, n = Q.P.normalize_hook_payload(dict(d, continuationActive=1, session_id="mine", prompt="p"))
 		self.assertEqual((n["session_id"], n["prompt"], n["stop_hook_active"]), ("mine", "p", True))
 
 	def test_emit_pre_tool(self):

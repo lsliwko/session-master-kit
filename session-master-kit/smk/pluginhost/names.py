@@ -105,6 +105,7 @@ OWNER = {
 	"_status_parent": "smk.agents.status_files",
 	"_status_res": "smk.agents.status_files",
 	"briefs_dir": "smk.agents.status_files",
+	"collect_status": "smk.agents.status_files",
 	"done_report_text": "smk.agents.status_files",
 	"handoff_hint": "smk.agents.status_files",
 	"recent_files": "smk.agents.status_files",

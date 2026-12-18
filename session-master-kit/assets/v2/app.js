@@ -32,11 +32,15 @@ function fmtK(n) {
   if (Math.abs(n) >= 1e3) return (n / 1e3).toFixed(1) + 'k';
   return String(Math.round(n));
 }
+function fmtSeconds(s, unit = true) {
+  return s == null || !isFinite(s) ? '—' : Number(s).toFixed(2) + (unit ? ' s' : '');
+}
 function fmtDur(s) {
   if (s == null || !isFinite(s)) return '—';
-  s = Math.max(0, Math.round(s));
+  if (s < 60) return fmtSeconds(Math.max(0, s));
+  s = Math.round(s);
   const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
-  return d ? d + 'd ' + h + 'h' : h ? h + 'h ' + m + 'm' : m ? m + 'm' : s + 's';
+  return d ? d + 'd ' + h + 'h' : h ? h + 'h ' + m + 'm' : m + 'm';
 }
 function fmtBytes(n) {
   n = Number(n || 0);
@@ -384,10 +388,36 @@ function startTour(view, button) {
 }
 
 document.addEventListener('alpine:init', function () {
+  Alpine.data('questionPreview', function () {
+    let observer;
+    return {
+      expanded: false, wraps: false, lines: 4,
+      init() {
+        this.$nextTick(() => {
+          const text = this.$refs.previewText;
+          if (!text?.isConnected) return;
+          observer = new ResizeObserver(() => this.measure());
+          observer.observe(text);
+        });
+      },
+      destroy() { observer?.disconnect(); },
+      setPreviewLines(lines) {
+        this.lines = lines;
+        this.$nextTick(() => this.measure());
+      },
+      isTruncated(q) { return this.wraps || (q.preview_question != null && q.preview_question !== (q.display_question ?? q.question)); },
+      // Measure the natural text height, including lines wrapped at the current panel width.
+      measure() {
+        const text = this.$refs.previewText;
+        if (!text?.isConnected) return;
+        this.wraps = text.getBoundingClientRect().height > this.lines * parseFloat(getComputedStyle(text).lineHeight) + 0.5;
+      }
+    };
+  });
   Alpine.data('dash', function () {
     return {
       TASK_GROUPS: TASK_GROUPS, taskQuery: '', showClosed: false,	// search text of the Tasks panel, not stored
-      PANELS: PANELS, SORTS: SORTS, cap: cap, hint: hint, fmtK: fmtK, fmtDur: fmtDur, fmtBytes: fmtBytes, fmtUsd: fmtUsd, fmtMs: fmtMs, fmtStart: fmtStart, fmtPct: fmtPct, total: total, HEIGHTS: HEIGHTS, LIMITED: LIMITED,
+      PANELS: PANELS, SORTS: SORTS, cap: cap, hint: hint, fmtK: fmtK, fmtDur: fmtDur, fmtSeconds: fmtSeconds, fmtBytes: fmtBytes, fmtUsd: fmtUsd, fmtMs: fmtMs, fmtStart: fmtStart, fmtPct: fmtPct, total: total, HEIGHTS: HEIGHTS, LIMITED: LIMITED,
       meta: { project: '', kit_version: '', providers: [], panels: [], usage_ranges: [], task_categories: [], task_priorities: [],
         task_outcomes: [], quota_windows: [], complexity_levels: [] },	// replaced by GET /meta
       panels: {}, receivedAt: {}, generatedAt: '', online: true, error: '', menuOpen: false, sourceText: sourceText, seq: 0, now: Date.now(),
@@ -397,12 +427,15 @@ document.addEventListener('alpine:init', function () {
       theme: document.documentElement.dataset.bsTheme,	// Tabler colour mode; set in the page head
       pending: false,	// a timed refresh came due while the tab was hidden; done when it becomes visible
       versionCheckedAt: null, newVersion: '', restartError: '',
+      machineKey: '', machineData: null,
 
       async init() {
         if (!window.bootstrap || !window.echarts || !window.Sortable) return;
         if (document.hidden) { document.addEventListener('visibilitychange', () => this.init(), { once: true }); return; }
         this.versionCheckedAt = performance.now();
         try { this.meta = await api('GET', '/meta'); } catch (e) { this.toast(e.message, 'danger'); setTimeout(() => this.init(), 5000); return; }	// retry: a failed first load must not leave the page dead
+        // The local filter and creation forms only route within the serving ledger.
+        for (const key of Object.keys(this.meta.machine_projects || {})) delete this.meta.projects[key];
         this.loadLayout();
         await this.restoreViewFilters().catch(function () {});
         this.$nextTick(() => this.mountGrid());
@@ -564,8 +597,9 @@ document.addEventListener('alpine:init', function () {
       // Rows above the fold: running first, then the orphaned ones. Finished rows are folded, newest first ("Running only" leaves both out).
       processesShown() {
         const data = this.d('processes'), rows = data ? data.rows : [];
-        const running = rows.filter(function (r) { return r.state === 'RUNNING'; });
-        return this.runningOnly() ? running : running.concat(rows.filter(function (r) { return r.state !== 'RUNNING' && !/^DONE/.test(r.state); }));
+        const active = r => ['RUNNING', 'WAITING', 'FINISHING'].includes(r.state);
+        const running = rows.filter(active);
+        return this.runningOnly() ? running : running.concat(rows.filter(r => !active(r) && !/^DONE/.test(r.state)));
       },
       processesDone() {
         const data = this.d('processes');
@@ -600,7 +634,45 @@ document.addEventListener('alpine:init', function () {
         const now = performance.now();
         if (document.hidden || this.planned || (this.versionCheckedAt !== null && now - this.versionCheckedAt < VERSION_CHECK_MS)) return;
         this.versionCheckedAt = now;
-        try { this.serverChanged(await api('GET', '/meta')); } catch (e) { /* retry at the next check */ }
+        try {
+          const meta = await api('GET', '/meta');
+          this.meta.machine_projects = meta.machine_projects;
+          this.serverChanged(meta);
+        } catch (e) { /* retry at the next check */ }
+      },
+      machineOptions() {
+        const rows = Object.entries(this.meta.machine_projects || {});
+        if (this.machineKey && !rows.some(([id]) => id === this.machineKey)) rows.push([this.machineKey, 'Project unavailable']);
+        return rows.map(([id, name]) => ({ id, label: rows.some(([k, n]) => k !== id && n === name) ? name + ' · ' + id.slice(-8) : name }));
+      },
+      machineName() {
+        return this.machineOptions().find(p => p.id === (this.machineKey || this.meta.machine_home))?.label || 'Project unavailable';
+      },
+      switchMachine(key) {
+        this.machineKey = key === this.meta.machine_home ? '' : key;
+        this.machineData = null;
+        this.error = this.generatedAt = '';
+        this.menuOpen = false;
+        this.refresh();
+      },
+      async refreshMachine(seq) {
+        try {
+          const result = await api('GET', '/panels?ids=context,tasks,questions&project=' + encodeURIComponent(this.machineKey));
+          if (seq !== this.seq || this.serverChanged(result)) return;
+          this.meta.machine_projects = result.machine_projects;
+          this.machineData = result.panels;
+          this.generatedAt = result.generated_at;
+          this.error = '';
+          this.online = true;
+        } catch (e) {
+          if (seq !== this.seq) return;
+          this.machineData = null;
+          this.error = e.message;
+          this.generatedAt = '';
+          this.online = e.status > 0;
+        } finally {
+          if (seq === this.seq) this.schedule();
+        }
       },
       spec(p) {
         return p.data === 'usage' ? 'usage:' + this.opt(p.id, 'range', p.range) + ':' + this.opt(p.id, 'provider', 'all') : (p.data || p.id);
@@ -621,6 +693,7 @@ document.addEventListener('alpine:init', function () {
         const specs = PANELS.filter(p => !this.isHidden(p.id) || OVERVIEW.includes(p.id)).map(p => p.id);
         const known = this.panels;
         const seq = ++this.seq;
+        if (this.machineKey) return this.refreshMachine(seq);
         const ok = await this.load(specs.filter((s) => LIVE.includes(s)), known, seq)
           && await this.load(specs.filter((s) => s === 'context' || !LIVE.includes(s)), known, seq);
         if (seq !== this.seq) return;
@@ -648,6 +721,7 @@ document.addEventListener('alpine:init', function () {
           const res = await api('GET', '/panels?ids=' + encodeURIComponent(specs.join(',')) + '&known=' + encodeURIComponent(known.join(',')) + query);
           if (seq !== this.seq) return false;	// an older answer must not overwrite a newer one
           if (this.serverChanged(res)) return false;
+          if (res.machine_projects) this.meta.machine_projects = res.machine_projects;
           Object.keys(res.panels).forEach((s) => {
             const p = res.panels[s];
             if (!p.unchanged) { this.panels[s + query] = p; this.receivedAt[s + query] = Date.now(); }
@@ -704,8 +778,8 @@ document.addEventListener('alpine:init', function () {
           unreadQuestions: questions ? questions.open.filter(q => q.read !== true).length : null,
           answers: questions ? (questions.other || []).filter(q => q.turn === 'answered' && q.read !== true).length : null,
           blocked: tasks ? tasks.open.filter((t) => taskGroup(t) === 'blocked').length : null,
-          running: tasks ? tasks.open.filter(function (t) { return t.state === 'in_progress'; }).length : null,
-          agents: ctx ? (ctx.context.subagents || []).filter(function (a) { return a.state === 'RUNNING'; }).length : null,
+          running: tasks ? tasks.open.filter(function (t) { return t.live_workers ? t.live_workers.length > 0 : t.state === 'in_progress'; }).length : null,
+          agents: ctx ? (ctx.context.subagents || []).filter(function (a) { return ['RUNNING', 'WAITING', 'FINISHING'].includes(a.state); }).length : null,
           inbox: ctx ? ctx.master.inbox_unread || 0 : null,
           quota: quotas.reduce(function (low, p) { return low && low.quota_view.left_pct <= p.quota_view.left_pct ? low : p; }, null),
         };
@@ -714,6 +788,7 @@ document.addEventListener('alpine:init', function () {
       },
       countText(n, one, many) { return (n == null ? '—' : n) + ' ' + (n === 1 ? one : many); },
       tabTitle() {
+        if (this.machineKey) return this.machineName() + ' · Session Master Kit';
         const n = this.overview().needs;
         return this.meta.project ? (n ? '(' + n + ') ' : '') + this.meta.project + ' · Session Master Kit' : 'Session Master Kit dashboard';
       },
@@ -1317,10 +1392,10 @@ document.addEventListener('alpine:init', function () {
         return String(text || '').split(/\b(Q\d+)\b/).filter(Boolean)
           .map((part) => ({ text: part, question: /^Q\d+$/.test(part) ? Number(part.slice(1)) : 0 }));
       },
-      async openQuestion(id) {
+      async openQuestion(id, answer = '') {
         try {
           const question = await api('GET', '/questions/' + id);
-          this.openModal('question', { question, answer: '', topic: question.topic, option: '' });
+          this.openModal('question', { question, answer: question.options.includes(answer) ? answer : '', topic: question.topic, option: '' });
         } catch (e) { this.toast(e.message, 'danger'); }
       },
 
@@ -1530,7 +1605,7 @@ document.addEventListener('alpine:init', function () {
       },
       async sendAgentMessage() {
         const m = this.modal;
-        if (!m.chat?.running || m.pollError || m.sending || !m.text.trim()) return;
+        if (!(m.chat?.can_send ?? m.chat?.running) || m.pollError || m.sending || !m.text.trim()) return;
         m.sending = true;
         m.revision++;
         try {

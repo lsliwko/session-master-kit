@@ -21,7 +21,7 @@ def active(entry, commands):
 	"""Treat unknown process identity and a command naming this job's files as live."""
 	from smk.agents import status_files
 	from smk.session import processes
-	for prefix in ("", "worker_", "launcher_"):
+	for prefix in ("worker_", "launcher_"):
 		pid = entry.get(prefix + "pid")
 		if pid and processes.owner_state(dict(pid=pid, lstart=entry.get(prefix + "lstart"))) != "dead":
 			return True
@@ -51,15 +51,17 @@ def reason(entry, rows, closed, now):
 	age = now - max(stamp, timefmt.parse_local(entry.get("added")) or 0)
 	if age < 1800:
 		return None
+	from smk.agents import registry
+	state = registry.agent_state(entry)
 	line = PC.latest_agent_status(path, decorated=True) or ""
 	done = bool(entry.get("tasks")) and closed.issuperset(entry["tasks"])
-	if re.match(r"STATUS: HANDOFF\b", line):
+	if state == "HANDOFF":
 		return "handoff" if done or successors(entry, rows) else None
-	if re.match(r"STATUS: DONE\b", line) and not entry.get("worker_rc"):
+	if state == "DONE":
 		return "done" if not entry.get("done") and (done or age >= 7200) else None
-	if re.match(r"STATUS: (BLOCKED|WAITING|PAUSED|STOPPED|CANCELLED)\b", line):
+	if state in ("BLOCKED", "WAITING", "PAUSED", "CANCELLED"):
 		return None
-	if re.match(r"STATUS: (FAILED|PARTIAL)\b", line) or entry.get("worker_rc"):
+	if state in ("FAILED", "PARTIAL"):
 		return "failed" if age >= 86400 else None
 	if line or entry.get("done") or (not entry.get("pid") and not entry.get("worker_exit") and not entry.get("ended")):
 		return None

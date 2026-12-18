@@ -134,7 +134,7 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 			if p_est.returncode != 0:
 				warnings.append(f"Check priority and estimate with t-est {tid}: " + (p_est.stderr or p_est.stdout or f"exit {p_est.returncode}").strip())
 		except Exception as ex:
-			warnings.append(f"Check priority and estimate with t-est {tid}: {ex}")
+			warnings.append(f"Check priority and estimate with t-est {tid}: {shared.PC.subprocess_error(ex)}")
 
 	# Route to master session inbox so master processes & decides
 	meta_bits = [f"priority={clean_imp}", f"project={project}"]

@@ -23,7 +23,7 @@ class CursorProvider(Provider):
 	SESSION_ID_ENVS = ("CURSOR_SESSION_ID",)
 	TIERS = {"top": "claude-4-sonnet", "mid": "cursor-fast", "light": "cursor-small", "deep": "claude-4-opus"}
 	EFFORT_LEVELS = ("low", "medium", "high")
-	SKILL_PATH = ".agents/skills/session-master-handover-cursor/SKILL.md"
+	SKILL_PATH = ".agents/skills/handover-session-master/SKILL.md"
 	SKILL_LABEL = "Cursor"
 	HOOK_TEMPLATE_HOSTS = {"cursor": "cursor"}	# installer --provider names -> this provider
 	DEFAULT_RULE = {"complexity": "medium", "instructions": "Interactive multi-file code edits and scoped refactoring."}
@@ -72,8 +72,6 @@ class CursorProvider(Provider):
 			norm["tool_name"] = canon
 			norm["raw_tool_name"] = raw_tool
 			norm["tool_input"] = inp
-		if data.get("conversation_id"):
-			norm.setdefault("session_id", data.get("conversation_id"))
 		if data.get("prompt"):
 			norm.setdefault("prompt", data.get("prompt"))
 		return norm

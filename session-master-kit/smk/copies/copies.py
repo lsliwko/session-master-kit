@@ -62,6 +62,7 @@ import zipfile
 
 from smk.base import timefmt
 from smk.base import platform_compat as PC
+from smk.project import folders
 
 M = globals().get("M")	# injected by master._submod()
 
@@ -238,12 +239,16 @@ def _walk(top, exclude=()):
 				yield rel, p
 
 
-def _copy_sizes(top, exclude, clone, limit=None):
+def _copy_sizes(top, exclude, clone, limit=None, allowed=None, readonly=()):
 	"""Return total file bytes and, for clones, an upper estimate for the ZIP and manifest."""
 	need, base_need = 0, 256 if clone else 0
 	for rel, path in _walk(top, exclude):
-		size = os.path.getsize(path)
-		need += size
+		st = os.stat(path)
+		size = st.st_size
+		if allowed is not None:
+			allowed.add(rel)
+		if not readonly or st.st_mode & 0o222 or not _declared(rel, readonly):
+			need += size
 		if limit is not None and need > limit:
 			break
 		if clone:
@@ -402,18 +407,87 @@ def _base_id(files):
 	return h.hexdigest()
 
 
-def _copy_tree(src, dst, archive, clone, need, reserve, exclude=()):
+def _readonly_paths():
+	"""Accept only explicit source-relative file and directory names, never the project root."""
+	paths = _cfg().get("hardlink_readonly", [])
+	if not isinstance(paths, list) or any(
+			not isinstance(p, str) or any(c in p for c in "\\:*?[]") or
+			any(part in ("", ".", "..") for part in p.split("/")) for p in paths):
+		raise MergeStop("copies.hardlink_readonly must list literal relative paths with / separators")
+	return paths
+
+
+def _declared(rel, paths):
+	"""Match a declared file or a descendant of a declared directory."""
+	return any(rel == p or rel.startswith(p + "/") for p in paths)
+
+
+def _prune_clone(folder, allowed, entries, prefix=""):
+	"""Keep only regular files selected by the source walk, sampling the clone for the manifest."""
+	st = os.lstat(folder)
+	if not stat.S_ISDIR(st.st_mode):
+		raise OSError("directory clone returned a non-directory")
+	PC.clear_clone_flags(folder, st)
+	if st.st_mode & 0o700 != 0o700:
+		os.chmod(folder, stat.S_IMODE(st.st_mode) | 0o700)
+	with os.scandir(folder) as children:
+		for child in list(children):
+			rel = prefix + child.name
+			st = child.stat(follow_symlinks=False)
+			if stat.S_ISDIR(st.st_mode):
+				before = len(entries)
+				_prune_clone(child.path, allowed, entries, rel + "/")
+				if len(entries) == before:
+					os.rmdir(child.path)
+			else:
+				PC.clear_clone_flags(child.path, st)
+				if stat.S_ISREG(st.st_mode) and rel in allowed:
+					entries.append((rel, child.path, st))
+				else:
+					os.unlink(child.path)
+
+
+def _directory_snapshot(src, dst, allowed):
+	"""Stage a whole clone privately. A failed system call leaves the per-file path available."""
+	if not allowed:
+		return None
+	stage = folders.temp_folder(getattr(M, "REPO", None) or src, "copy", dir=dst)
+	try:
+		tree = os.path.join(stage, "tree")
+		if not PC.clone_tree(src, tree):
+			return None
+		entries = []
+		try:
+			_prune_clone(tree, allowed, entries)
+		except OSError:
+			return None
+		if len(entries) != len(allowed):
+			return None
+		for name in os.listdir(tree):
+			os.rename(os.path.join(tree, name), os.path.join(dst, name))
+	finally:
+		shutil.rmtree(stage)
+	return entries
+
+
+def _copy_tree(src, dst, archive, clone, need, reserve, exclude=(), allowed=None, readonly=()):
 	"""Copy SRC into DST, save the base text into ARCHIVE and return the manifest and number of cloned files."""
 	files = {}
 	cloned = 0
-	budget = None if clone else _copy_budget(src, dst, need)
+	budget = None if clone else _copy_budget(src, dst, need, reserve)
 	exclude = [M.STATE, copies_dir(), dst, *exclude]
+	snapshot = _directory_snapshot(src, dst, allowed)
+	entries = snapshot if snapshot is not None else ((rel, p, os.stat(p)) for rel, p in _walk(src, exclude))
+	links = {}
 	with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as zf:
-		for rel, p in _walk(src, exclude):
-			st = os.stat(p)
+		for rel, p, st in entries:
 			out = os.path.join(dst, *rel.split("/"))
-			os.makedirs(os.path.dirname(out), exist_ok=True)
-			is_clone = clone and PC.clone_file(p, out)
+			if snapshot is None:
+				os.makedirs(os.path.dirname(out), exist_ok=True)
+			is_clone = snapshot is not None or (clone and PC.clone_file(p, out))
+			linked = not is_clone and readonly and _declared(rel, readonly) and PC.link_readonly(p, out, st)
+			if linked:
+				links[rel] = [st.st_dev, st.st_ino]
 			if is_clone:
 				cloned += 1
 			elif clone:
@@ -424,8 +498,8 @@ def _copy_tree(src, dst, archive, clone, need, reserve, exclude=()):
 			h = hashlib.sha256()
 			head = b""
 			kept, size = [], 0	# the bytes hashed and copied are the bytes archived (one read)
-			writer = contextlib.nullcontext() if is_clone else open(out, "xb")
-			with writer as fo, open(out if is_clone else p, "rb") as fi:
+			writer = contextlib.nullcontext() if is_clone or linked else open(out, "xb")
+			with writer as fo, open(out if is_clone or linked else p, "rb") as fi:
 				for chunk in iter(lambda: fi.read(CHUNK), b""):
 					if not head:
 						head = chunk
@@ -438,17 +512,19 @@ def _copy_tree(src, dst, archive, clone, need, reserve, exclude=()):
 					size += len(chunk)
 					if size <= BASE_TEXT_MAX:
 						kept.append(chunk)
-			if is_clone:
+			if is_clone and snapshot is None:
 				# Apply the sampled metadata without restoring source flags onto the clone.
 				os.chmod(out, stat.S_IMODE(st.st_mode))
 				os.utime(out, ns=(st.st_atime_ns, st.st_mtime_ns))
-			else:
+			elif not is_clone and not linked:
 				shutil.copystat(p, out)
 				st = os.stat(out)
 			files[rel] = [h.hexdigest(), size, st.st_mtime_ns, _mode(st)]
 			if size <= BASE_TEXT_MAX and _is_text(head):
 				zf.writestr(rel, b"".join(kept))
 	manifest = {"created_ns": time.time_ns(), "id": _base_id(files), "files": files}
+	if links:
+		manifest["hardlinks"] = links
 	return manifest, cloned
 
 
@@ -498,14 +574,18 @@ def make_copy(job, source=None, dest=None, *, exclude=(), locked=False):
 		if os.path.exists(_next_base_path(job)):
 			os.remove(_next_base_path(job))	# left by a killed refresh of an earlier copy
 		clone = _probe_clone(src, dst)
-		need, base_need = _copy_sizes(src, [M.STATE, copies_dir(), dst, *exclude], clone)
+		readonly = () if clone else _readonly_paths()
+		nested = os.path.realpath(dst).startswith(os.path.realpath(src).rstrip(os.sep) + os.sep)
+		allowed = set() if clone and not nested and PC.supports_tree_clone() else None
+		need, base_need = _copy_sizes(src, [M.STATE, copies_dir(), dst, *exclude], clone or bool(readonly),
+		                              allowed=allowed, readonly=readonly)
 		base = os.path.dirname(_base_zip_path(job))
 		os.makedirs(base, exist_ok=True)
-		if clone and base_need > shutil.disk_usage(base).free:
+		if base_need > shutil.disk_usage(base).free:
 			raise MergeStop("base archive and manifest need up to %d bytes at %s" % (base_need, base))
-		reserve = base_need if clone and os.stat(base).st_dev == os.stat(dst).st_dev else 0
+		reserve = base_need if base_need and os.stat(base).st_dev == os.stat(dst).st_dev else 0
 		with _temporary_file(base, ".smk-copy-") as archive:
-			manifest, cloned = _copy_tree(src, dst, archive, clone, need, reserve, exclude)
+			manifest, cloned = _copy_tree(src, dst, archive, clone, need, reserve, exclude, allowed, readonly)
 			PC.state_files().write_file(_manifest_path(job), json.dumps(manifest))
 			PC.replace_atomic(archive, _base_zip_path(job))
 		n = len(manifest["files"])
@@ -519,6 +599,8 @@ def make_copy(job, source=None, dest=None, *, exclude=(), locked=False):
 		shutil.rmtree(dst, ignore_errors=True)
 		raise
 	method = (", cloned" if cloned == n else ", %d cloned" % cloned) if cloned else ""
+	if manifest.get("hardlinks"):
+		method += ", %d read-only hard link(s)" % len(manifest["hardlinks"])
 	print("copy: %s (base %s of %s, %d file(s)%s)" % (dst, _short(manifest["id"]), src, n, method))
 	print("work only in the copy; merge with: master.py merge-copies %s" % job)
 	return 0
@@ -567,10 +649,16 @@ def scan_changes(info, exclude=(), where="the copy"):
 		if e is None:
 			out.append({"path": rel, "kind": "A", "sha": _sha_file(p), "mode": _mode(st)})
 			continue
-		if st.st_size == e[1] and st.st_mtime_ns == e[2] and e[2] < racy_ns and _mode(st) == e[3]:
+		identity = man.get("hardlinks", {}).get(rel)
+		if not identity and st.st_size == e[1] and st.st_mtime_ns == e[2] and e[2] < racy_ns and _mode(st) == e[3]:
 			continue
-		sha = _sha_file(p)
+		linked = identity == [st.st_dev, st.st_ino]
+		sha = None if linked and _mode(st) != e[3] else _sha_file(p)
 		if sha != e[0] or _mode(st) != e[3]:
+			if linked:
+				msg = "read-only hard link modified: %s in %s. Check the shared source before continuing" % (rel, info["path"])
+				sys.stderr.write("WARNING: " + msg + "\n")
+				raise MergeStop(msg)
 			out.append({"path": rel, "kind": "M", "sha": sha, "mode": _mode(st)})
 	for rel in files:
 		if rel not in seen and not _ignored(rel, rel.rsplit("/", 1)[-1]):
@@ -1268,7 +1356,7 @@ def run_tests(target, argv, job):
 		r = subprocess.run(argv, cwd=target, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=TEST_TIMEOUT_S)
 		rc, text = r.returncode, r.stdout.decode("utf-8", "replace")
 	except subprocess.TimeoutExpired as ex:
-		rc, text = 124, ((ex.stdout or b"").decode("utf-8", "replace") if isinstance(ex.stdout, bytes) else "") + "\ntest command timed out after %d s\n" % TEST_TIMEOUT_S
+		rc, text = 124, ((ex.stdout or b"").decode("utf-8", "replace") if isinstance(ex.stdout, bytes) else "") + "\ntest command timed out after %s\n" % PC.format_seconds(TEST_TIMEOUT_S)
 	except OSError as ex:
 		rc, text = 127, "cannot run %s: %s\n" % (argv[0], ex)
 	with open(log, "w", encoding="utf-8") as fh:
@@ -1537,7 +1625,15 @@ def merge_copies(jobs, target=None, test=None, no_test=False, test_end=False, dr
 		for job in jobs:
 			try:
 				with _copy_lock(job):
-					r = merge_one(job, tgt, argv, opts, read_registry(), out)
+					current = read_registry()
+					r = merge_one(job, tgt, argv, opts, current, out)
+					status = next((e.get("status") for e in M.read_procs() if e.get("agent") == job and e.get("kind") == "agent"), None)
+					status = status or os.path.join(M.TOOLING.get("status_dir", "docs/agent-status"), job + ".md")
+					try:
+						if M.collect_status(job, current[job]["path"], status, force=force, dry=dry):
+							out("%s: %s status to project" % (job, "would copy" if dry else "copied"))
+					except OSError as ex:
+						raise MergeStop("%s: status left in the copy: %s" % (job, ex))
 			except MergeStop as ex:
 				if not dry:
 					raise
@@ -1601,6 +1697,8 @@ def _adopt_base(job, done=None):
 					if rel in files and rel not in new:
 						out.writestr(rel, old.read(rel))
 	PC.replace_atomic(tmp, _base_zip_path(job))
+	for rel in new:
+		info["manifest"].get("hardlinks", {}).pop(rel, None)
 	M._write_state_json(_manifest_path(job), dict(info["manifest"], id=_base_id(files), files=files))
 	update_registry(job, {"base": _base_id(files), "files": len(files)}, drop=("merge",))
 	os.remove(_next_base_path(job))

@@ -214,7 +214,7 @@ def _running_agents():
 	"""Return [{agent, status, what}] of the registered sub-agents that are RUNNING now."""
 	out = []
 	for e in running.read_procs():
-		if e.get("kind") == "agent" and not e.get("archived") and registry.agent_state(e) == "RUNNING":
+		if e.get("kind") == "agent" and not e.get("archived") and registry.agent_state(e) in registry.execution.RESERVED:
 			out.append({"agent": e.get("agent"), "status": e.get("status"), "what": str(e.get("what") or "")[:80]})
 	return out
 

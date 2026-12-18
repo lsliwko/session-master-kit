@@ -8,7 +8,7 @@
 ![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-64748b)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-4f46e5)](LICENSE)
 
-**Version 12.2.0** · [Quick start](#quick-start) · [Dashboard](#dashboard) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md) · [Architecture](ARCHITECTURE.md) · [Plugins](PLUGINS.md) · [Changelog](CHANGELOG.md)
+**Version 12.3.0** · [Quick start](#quick-start) · [Dashboard](#dashboard) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md) · [Architecture](ARCHITECTURE.md) · [Plugins](PLUGINS.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
@@ -60,7 +60,8 @@ python3 -I session-master-kit/master.py report --weekly --by task
 and `smk dashboard` to open the dashboard.
 
 **Manual copy.** `python3 -I <kit>/session-master-kit/master.py install <project>` copies the kit into `<project>/session-master-kit/`
-and creates the takeover skills. Add `--dry-run` to list the files first. Your plugins, briefs and configuration are never replaced.
+and creates `handover-session-master` for each provider. In Aider, use `/read .aider/handover-session-master.md`.
+Add `--dry-run` to preview changes, including migration of older generated home skills. Your plugins, briefs and configuration are never replaced.
 Then merge the hook template of your agent from the [table below](#supported-agents).
 
 **Configuration and search.** Copy `session-master-config.json` to `session-master-kit/session-master-config.json` and change what

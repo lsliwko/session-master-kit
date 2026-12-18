@@ -496,6 +496,58 @@ class Provider(object):
 		"""Return the window the host settings file SETTINGS_PATH already holds for MODEL, or None (no file, no entry, no such setting)."""
 		return None
 
+	# Foreground execution. Header providers stream launch metadata, response providers start at exec.
+	AGENT_STARTUP = None
+	AGENT_DEFAULT = False
+	AGENT_SESSION_KEY = None
+	AGENT_OUTPUTS = ()
+	AGENT_REQUIRES_STATUS = False
+
+	def agent_prompt(self, work):
+		"""Select the prompt file before checking output collisions."""
+		return work / "prompt.md"
+
+	def agent_sandbox(self, config, workspace):
+		"""Return the permission mode to persist and reapply on resume."""
+		if workspace:
+			raise ValueError(f"{self.NAME}: workspace sandbox not supported")
+		return "default"
+
+	def agent_executable(self, program):
+		"""Resolve the worker program before changing job outputs."""
+		return self.P.PC.find_program(program)
+
+	def agent_resume(self, args, session, effort):
+		"""Address a saved conversation, preserving its effort."""
+		raise ValueError(f"{self.NAME}: resume not supported")
+
+	def agent_extra(self, args, extra):
+		"""Validate additional launch arguments."""
+		raise ValueError(f"{self.NAME}: extra arguments not supported")
+
+	def recover_session(self, work):
+		"""Read legacy provider metadata from an explicit work directory."""
+		return {}
+
+	def agent_startup(self, lines):
+		"""Read the startup header up to the first prompt."""
+		return {}
+
+	def agent_calls(self, lines):
+		"""Return command and search invocations from the worker log."""
+		return ()
+
+	def agent_metrics(self, lines):
+		"""Return additional per-run counters."""
+		return {}
+
+	def agent_quota(self, stats, quota, when):
+		"""Attach provider-specific window balances to run statistics."""
+
+	def run_agent(self, args, root, env, prompt, report, log, status, kind, session, record, deadline, check_quota, stop):
+		"""Run a response-based provider under the launcher's monotonic deadline."""
+		raise ValueError(f"{self.NAME}: response jobs not supported")
+
 	def agent_command(self, config, root, work, index, report, model=None, effort=None):
 		"""Build the foreground agent argv for a brief on stdin, with the final answer written to REPORT."""
 		raise ValueError(f"{self.NAME}: agent jobs not supported")

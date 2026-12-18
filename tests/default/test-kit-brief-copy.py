@@ -168,6 +168,37 @@ class BriefCopy(unittest.TestCase):
 		self.assertIn(f"COPY: {copy}", target.read_text(encoding="utf-8"))
 		self.assertEqual(self.records("procs.json")[0]["work_dir"], str(copy.parent))
 
+	def test_collect_final_status(self):
+		"""Copy one finished report, keeping unrelated files out and existing reports safe."""
+		self.config(copies={"source": str(self.source)})
+		self.master("brief", "collect", "--copy")
+		job = "t1-collect"
+		copy = Path(self.records()[job]["path"])
+		report = Path(self.records("procs.json")[0]["status"])
+		self.assertEqual(report.parent, copy / "docs/agent-status")
+		target = self.project / report.relative_to(copy)
+		report.parent.mkdir(parents=True, exist_ok=True)
+		report.with_name("other.md").write_bytes(b"STATUS: DONE\n")
+		report.write_bytes(b"STATUS: HANDOFF\n")
+		self.master("merge-copies", job, "--no-test")
+		self.assertFalse(target.exists())
+		report.write_bytes(b"details\r\nSTATUS: DONE\r\n")
+		self.master("merge-copies", job, "--dry-run")
+		self.assertFalse(target.exists())
+		self.master("agent-done", job)
+		self.assertEqual(target.read_bytes(), report.read_bytes())
+		self.assertFalse(target.with_name("other.md").exists())
+		target.write_bytes(b"keep me")
+		self.master("agent-done", job)
+		self.assertEqual(target.read_bytes(), b"keep me")
+		self.master("merge-copies", job, "--no-test", expected=1)
+		self.assertEqual(target.read_bytes(), b"keep me")
+		self.master("merge-copies", job, "--no-test", "--force")
+		self.assertEqual(target.read_bytes(), report.read_bytes())
+		target.write_bytes(b"older")
+		self.master("agent-done", job, "--force")
+		self.assertEqual(target.read_bytes(), report.read_bytes())
+
 	def test_check_and_launch_warn_without_rejecting_ready_brief(self):
 		"""Check that brief checks and launch warn about unsafe instructions and that launch still registers the brief."""
 		target = self.root / "ready.md"

@@ -178,7 +178,8 @@ def master_model_step(lock, post):
 
 
 def part_hooks(conf, dry, now):
-	"""Warn when the hooks of the master session are silent; remove heartbeat files older than state_days."""
+	"""Warn when the hooks of the master session are silent; remove expired heartbeat files and tier reminder records."""
+	from smk.session import tier_notice
 	text = hook_warning()
 	old = []
 	for path in glob.glob(os.path.join(glob.escape(os.path.dirname(M.hook_beat_path(""))), "*")):
@@ -189,7 +190,11 @@ def part_hooks(conf, dry, now):
 				old.append(path)
 		except OSError:
 			pass
-	return ["%s %d old hook heartbeat file(s)" % ("would remove" if dry else "removed", len(old))] if old else [], [text] if text else []
+	actions = ["%s %d old hook heartbeat file(s)" % ("would remove" if dry else "removed", len(old))] if old else []
+	count = tier_notice.sweep(M.STATE, now - conf["state_days"] * 86400, dry)
+	if count:
+		actions.append("%s %d old tier reminder record(s)" % ("would remove" if dry else "removed", count))
+	return actions, [text] if text else []
 
 
 def part_agents(conf, dry, now):

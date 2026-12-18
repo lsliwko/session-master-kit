@@ -145,6 +145,7 @@ def build():
 		entries = json.load(f)
 	for entry in entries:
 		entry["added"] = "2020-01-01 00:00:00"
+		entry.update(worker_pid=entry["pid"], worker_lstart=entry["lstart"])
 	with open(procs, "w", encoding="utf-8") as f:
 		json.dump(entries, f)
 	write_jsonl(os.path.join(STATE, "session-stats.jsonl"), stats_rows())

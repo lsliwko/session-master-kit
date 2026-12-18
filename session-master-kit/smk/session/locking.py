@@ -14,7 +14,7 @@ def lock_ex(f, wait=None):
 	sf = PC.state_files()
 	wait = wait if wait is not None else LOCK_WAIT if LOCK_WAIT is not None else sf.COMMAND_WAIT
 	if not PC.lock_ex(f, timeout=wait):
-		raise sf.LockTimeout("%s is locked by another process (waited %g s)" % (getattr(f, "name", "lock file"), wait))
+		raise sf.LockTimeout("%s is locked by another process (waited %s)" % (getattr(f, "name", "lock file"), PC.format_seconds(wait)))
 
 
 lock_try = PC.lock_try	# non-blocking; lock_un = release

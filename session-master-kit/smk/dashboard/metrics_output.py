@@ -1,6 +1,7 @@
 """Metrics: the tail of an agent transcript."""
 import json
 import os
+import re
 
 from smk.dashboard import metrics_sqlite
 
@@ -8,7 +9,9 @@ from smk.dashboard import metrics_sqlite
 AGENT_OUTPUT_MAX_LINES = 200
 AGENT_OUTPUT_MAX_BYTES = 65536
 _AGENT_OUTPUT_READ_BYTES = 393216
-_AGENT_OUTPUT_ARG_KEYS = ("file_path", "command", "pattern", "path", "description", "query", "url", "prompt", "name")
+_AGENT_OUTPUT_ARG_KEYS = ()  # Legacy facade. No arguments are public.
+_TOOL_NAMES = ("Bash", "Read", "Write", "Edit", "MultiEdit", "Grep", "Glob", "Agent", "shell", "exec_command", "apply_patch")
+_PRIVATE = re.compile(r"(?i)https?://\S*[@?]|\bbearer\s+|(?:password|token|authorization|api[_-]?key|secret)[\"']?\s*[:=]")
 
 
 def _tail_bytes(path, nbytes):
@@ -18,7 +21,7 @@ def _tail_bytes(path, nbytes):
 			f.seek(0, 2)
 			size = f.tell()
 			f.seek(max(0, size - nbytes))
-			raw = f.read()
+			raw = f.read(nbytes)
 	except OSError:
 		return []
 	lines = raw.decode("utf-8", "replace").splitlines()
@@ -27,22 +30,16 @@ def _tail_bytes(path, nbytes):
 
 def _clip(text, limit):
 	"""Return `text` with whitespace runs collapsed to single spaces and cut to `limit` characters."""
-	text = " ".join(str(text).split())
+	text = str(text)
+	if _PRIVATE.search(text):
+		return "[redacted]"
+	text = " ".join(text.split())
 	return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
 def _tool_summary(name, args):
-	"""Return a one-line summary `Name key-argument` of a tool call."""
-	if isinstance(args, str):
-		try:
-			args = json.loads(args)
-		except ValueError:
-			return _clip(f"{name} {args}", 200)
-	if isinstance(args, dict):
-		for key in _AGENT_OUTPUT_ARG_KEYS:
-			if args.get(key):
-				return _clip(f"{name} {args[key]}", 200)
-	return _clip(name or "tool", 200)
+	"""Show a known tool label only, even for malformed argument strings."""
+	return name if name in _TOOL_NAMES else "tool"
 
 
 def _record_entries(rec):
@@ -54,16 +51,19 @@ def _record_entries(rec):
 		out = []
 		for kind, name, value in items:
 			if kind == "text":
-				out.append(f"[{name}] {_clip(value, 600)}")
+				role = name if name in ("assistant", "user", "system", "model") else "message"
+				out.append(f"[{role}] {_clip(value, 600)}")
 			elif kind == "tool":
 				out.append(f"[tool] {_tool_summary(name, value)}")
 			else:
-				out.append("[result] (empty)" if value is None else f"[result] {len(value)} chars: {_clip(value, 160)}")
+				out.append("[result] (empty)" if value is None else f"[result] {len(value)} chars")
 		return out
-	for key in ("content", "text", "response", "message", "output"):
+	if any(key in rec for key in ("command", "arguments", "stderr", "stdout", "tool_input", "output")):
+		return ["[tool] activity"]
+	for key in ("content", "text", "response", "message"):
 		val = rec.get(key)
 		if isinstance(val, str) and val.strip():
-			return [f"[{str(rec.get('type') or 'event').lower()}] {_clip(val, 600)}"]
+			return [f"[{_clip(rec.get('type') or 'event', 48).lower()}] {_clip(val, 600)}"]
 	return []
 
 
@@ -81,7 +81,7 @@ def agent_output_tail(transcript, status, max_lines=AGENT_OUTPUT_MAX_LINES, max_
 			for raw in _tail_bytes(transcript, _AGENT_OUTPUT_READ_BYTES):
 				try:
 					rec = json.loads(raw)
-				except ValueError:
+				except (ValueError, RecursionError):
 					continue
 				entries.extend(_record_entries(rec))
 	status_tail = [_clip(l, 300) for l in _tail_bytes(status, 16384)[-40:]] if status and os.path.isfile(status) else []

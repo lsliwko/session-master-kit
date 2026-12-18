@@ -3,6 +3,7 @@
 import ast
 import contextlib
 import io
+import json
 from unittest.mock import patch
 import os, re, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
@@ -34,6 +35,7 @@ class Workflow(unittest.TestCase):
 		self.assertRegex(self.text, r"(?m)^  push:")
 		self.assertRegex(self.text, r"(?m)^  pull_request:")
 		required = self.text.split("\n  release:")[0]
+		self.assertEqual(required.count('PYTHONDONTWRITEBYTECODE: "1"'), 2)
 		self.assertEqual(re.findall(r"(?m)^ +run: (.*)$", required), ["./tests.sh --smoke", "tests.bat --smoke"])
 		self.assertNotIn("macos-latest", required)
 		optional = (WF.parent / "macos-smoke.yml").read_text(encoding="utf-8")
@@ -89,6 +91,36 @@ class Workflow(unittest.TestCase):
 			self.assertEqual(suite.call_count, 2)
 			self.assertEqual([[row[0] for row in call.args[0]] for call in timings.call_args_list],
 			                 [["smoke", "default"], ["smoke"], ["smoke", "default", "integration"]])
+			for key in ("CI", "GITHUB_ACTIONS"):
+				with patch.dict(os.environ, {key: "true"}):
+					self.assertEqual(packs.main(["--smoke"]), 0)
+			self.assertEqual(timings.call_count, 3)
+
+	def test_coverage_packages(self):
+		"""Use weighted package totals at 85 percent, even with a fully covered entry shim."""
+		script = (ROOT / "tests/coverage.sh").read_text(encoding="utf-8")
+		modules = re.search(r'(?m)^MODS="(.*)"$', script)[1]
+		self.assertEqual(modules, "smk/session,smk/ledger,smk/hooks")
+		report = script.split("<<'PYEOF'\n")[1].split("\nPYEOF")[0]
+		files = {"session-master-kit/ledger.py": {"summary": {"percent_covered": 100}}}
+		for package in modules.split(","):
+			files["session-master-kit/" + package + "/api.py"] = {"summary": dict(num_statements=80, covered_lines=80)}
+		with tempfile.TemporaryDirectory() as tmp:
+			path = Path(tmp) / "cov.json"
+			key = "/src/session-master-kit/smk/ledger/store.py"
+			for covered, expected in ((4, 1), (5, 0), (None, 1)):
+				if covered is None:
+					del files[key], files["session-master-kit/smk/ledger/api.py"]
+				else:
+					files[key] = {"summary": dict(num_statements=20, covered_lines=covered)}
+				path.write_text(json.dumps(dict(files=files)), encoding="utf-8")
+				result = subprocess.run([sys.executable, "-I", "-c", report, str(path), "85", modules],
+				                        capture_output=True, text=True, timeout=30)
+				self.assertEqual(result.returncode, expected, result.stderr)
+				if expected:
+					self.assertIn("BELOW 85%: smk/ledger", result.stdout)
+				if covered is None:
+					self.assertIn("no coverage data", result.stdout)
 
 	def test_timeouts_set(self):
 		"""Each test job has a timeout, so a hang cannot hold a runner for hours."""
@@ -108,7 +140,7 @@ class Workflow(unittest.TestCase):
 		"""With no coverage binary reachable, coverage.sh prints `coverage not installed` and exits 0 without running tests."""
 		d = tempfile.mkdtemp(prefix="kitcov-")
 		self.addCleanup(shutil.rmtree, d, ignore_errors=True)
-		env = {"PATH": "/usr/bin:/bin", "HOME": d}
+		env = {"PATH": "/usr/bin:/bin", "HOME": d, "TMPDIR": d}
 		env["SMK_COVERAGE"] = os.path.join(d, "nowhere")
 		r = subprocess.run(["bash", str(ROOT / "tests" / "coverage.sh"), "--", "false"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
 		                   timeout=60)

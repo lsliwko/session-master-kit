@@ -86,7 +86,7 @@ ok(rc == 0 and "ghost-live UNREGISTERED" in out and "step one" in out, "status-a
 ok("ghost-dead QUIET > 1 h UNREGISTERED" in out, "status-all: unregistered + not updated for 2 h -> QUIET > 1 h")
 ok("ghost-done" not in out and "ghost-old UNREGISTERED" not in out and "ghost-old QUIET" not in out,
    "status-all skips STATUS: DONE files and files older than 24 h (9.6.0: an old one only gets a close-status hint)")
-ok("reg-job RUNNING" in out and "reg-job UNREGISTERED" not in out, "registered agent is not UNREGISTERED")
+ok("reg-job UNKNOWN" in out and "reg-job UNREGISTERED" not in out, "registered agent is not UNREGISTERED")
 ok("no running agents" not in out, "status-all with unregistered files does not say 'no running agents'")
 rc, out = run("claim", "tester")
 q = out.split("QUIET > 1 h: ", 1)[1].split(" -> ")[0] if "QUIET > 1 h: " in out else ""

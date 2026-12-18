@@ -371,14 +371,17 @@ class RecordedProcesses(unittest.TestCase):
 		with mock.patch.dict(os.environ, {"SESSION_MASTER_DIR": os.path.join(T, "state-watch"), "SESSION_MASTER_PROJECT_DIR": A}):
 			watch = load("identity_watch", os.path.join(A, "session-master-kit", "index-watch.py"))
 		other = child(T, os.path.join(B, "session-master-kit", "index-watch.py"), "run")
-		with mock.patch.object(watch.PC, "command_line_of", return_value="python -I " + watch.SCRIPT + " run"):
-			self.assertTrue(watch.alive(other.pid))
-		with mock.patch.object(watch.PC, "command_line_of", return_value="python -I " + os.path.join(B, "session-master-kit", "index-watch.py") + " run"), \
-		     mock.patch.object(watch.PC, "stop_process_wait") as stop:
-			self.assertFalse(watch.alive(other.pid))
-			put(watch.STATE, {"pid": other.pid})
-			watch.cmd_stop(type("A", (), {"restart": False}))
-			self.assertIsNone(get(watch.STATE)["pid"])
+		rec = dict(pid=other.pid, lstart="birth", role="index-watch", project=watch.PC.folder_key(A), generation="first")
+		row = dict(pid=other.pid, start="birth", cmd="python -I " + watch.SCRIPT + " run")
+		with mock.patch.object(watch.PC, "fresh_process_row", return_value=row), mock.patch.object(watch.PC, "stop_process_wait") as stop:
+			self.assertEqual(watch.owner(rec), "alive")
+			row["cmd"] = "python -I " + os.path.join(B, "session-master-kit", "index-watch.py") + " run"
+			for foreign in (rec, {"pid": other.pid}):
+				self.assertEqual(watch.owner(foreign), "unknown")
+				put(watch.STATE, foreign)
+				with self.assertRaisesRegex(watch.KitError, "ownership unconfirmed"):
+					watch.cmd_stop(type("A", (), {"restart": False}))
+				self.assertEqual(get(watch.STATE), foreign)
 			stop.assert_not_called()
 		self.assertIsNone(other.poll())
 

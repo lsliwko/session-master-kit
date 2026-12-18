@@ -28,17 +28,31 @@ def cmd_proc_add(name, a):
 
 
 def cmd_agent_add(name, a):
-	"""agent-add --from NAME AGENT "WHAT IT DOES" --status FILE [--task N[,N]] [--est D] [--work-dir DIR | --no-work-dir]: register a sub-agent."""
+	"""agent-add --from NAME AGENT "WHAT IT DOES" --status FILE [--task N[,N]] [--device NAME] [--est D] [--work-dir DIR | --no-work-dir]: register a sub-agent."""
 	a, wd_opts = checks._agent_add_split(a)
 	if not (len(a) in (6, 8) and a[0] == "--from" and a[4] == "--status" and (len(a) == 6 or a[6] == "--task")):
 		return table.NO_MATCH
 	workdirs.check_job_name(a[2])
 	tasks = _submod("ledger").parse_tasks(a[7]) if len(a) == 8 else None	# 10.2.0
 	overview.load_warnings(skip_agent=a[2])
-	wdir = workdirs.make_work_dir(a[2], wd_opts.get("work_dir"), wd_opts.get("no_work_dir"))
-	registry.agent_add(a[1], a[2], a[3], a[5], tasks=tasks, work_dir=wdir, est=wd_opts.get("est"))
+	wdir = workdirs.make_work_dir(a[2], wd_opts.pop("work_dir"), wd_opts.pop("no_work_dir"))
+	registry.agent_add(a[1], a[2], a[3], a[5], tasks=tasks, work_dir=wdir, **wd_opts)
 	if wdir:
 		print(f"work dir: {wdir}")
+
+
+def cmd_worker(name, a):
+	"""Dispatch test commands with the registry of this master."""
+	from smk.base import flat
+	from smk.workers import cli
+	return cli.command(flat.MASTER, a)
+
+
+def cmd_agent_device(name, a):
+	"""agent-device JOB NAME|--clear: add a device or clear the job's manual tags."""
+	if len(a) != 2:
+		return table.NO_MATCH
+	registry.agent_device(a[0], None if a[1] == "--clear" else checks.device_name(a[1]))
 
 
 def cmd_agent_run(name, a):
@@ -62,7 +76,13 @@ def cmd_agent_done(name, a):
 		return table.NO_MATCH
 	opts = {}
 	rest = a[1:]
-	while len(rest) >= 2 and rest[0] in ("--tokens", "--model", "--kind", "--task", "--seconds", "--duration-ms", "--files", "--plus", "--minus", "--assets", "--result", "--rework", "--note"):
+	while rest:
+		if rest[0] == "--force":
+			opts["force"] = True
+			rest = rest[1:]
+			continue
+		if len(rest) < 2 or rest[0] not in ("--run-id", "--tokens", "--model", "--kind", "--task", "--seconds", "--duration-ms", "--files", "--plus", "--minus", "--assets", "--result", "--rework", "--note"):
+			break
 		opts[rest[0][2:].replace("-", "_")] = rest[1]
 		rest = rest[2:]
 	if rest:
@@ -156,6 +176,30 @@ def cmd_sweep_work(name, args):
 def cmd_results(name, args):
 	"""results [JOB] [--run N]: saved job results and dated runs."""
 	sys.exit(_submod("job_results").cli(args))
+
+
+def cmd_wait_load(name, args):
+	"""Wait for the one-minute load to fall below a positive limit."""
+	import math
+	import time
+	from smk.base import platform_compat as PC
+	from smk.base.errors import KitError
+	from smk.session import observations
+	try:
+		limit = float(args[0]) if len(args) == 1 else 0
+	except ValueError:
+		limit = 0
+	if not math.isfinite(limit) or limit <= 0:
+		raise KitError("usage: master.py wait-load LIMIT")
+	load = PC.load_average()
+	if load is not None and load < limit:
+		return
+	with observations.waiting("load below %g" % limit, retry=5):
+		while load is not None and load >= limit:
+			time.sleep(5)
+			load = PC.load_average()
+	if load is None:
+		raise KitError("load average unavailable")
 
 
 def cmd_machine_runs(name, args):

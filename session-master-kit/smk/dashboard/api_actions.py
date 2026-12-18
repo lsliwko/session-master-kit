@@ -210,7 +210,9 @@ def post_server_action(ctx, body, action, handler=None):
 	if shared.M.install_pending():
 		raise api_core.ApiError(409, "conflict", "a kit install is running or was interrupted; the current server keeps running")
 	try:
-		subprocess.run(ctx["command"] + ["--json"], stdout=subprocess.DEVNULL, timeout=60, check=True)
+		subprocess.run(ctx["command"] + ["--json"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=True)
+	except subprocess.TimeoutExpired as ex:
+		raise api_core.ApiError(503, "unavailable", "dashboard startup check " + shared.PC.subprocess_error(ex) + "; the current server keeps running")
 	except (OSError, subprocess.SubprocessError):
 		raise api_core.ApiError(503, "unavailable", "the new dashboard failed its startup check; the current server keeps running")
 	ctx["after"] = "restart"

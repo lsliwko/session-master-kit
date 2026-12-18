@@ -8,6 +8,7 @@ import shutil
 import sys
 import tempfile
 import types
+from unittest.mock import Mock
 
 KIT = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 KIT = os.path.join(KIT, "session-master-kit") if os.path.isdir(os.path.join(KIT, "session-master-kit")) else KIT
@@ -298,9 +299,9 @@ S.M.PC.spawn_detached = lambda argv, log: spawned.append(argv)
 try:
 	S._spawn_child()
 	check(spawned and spawned[0][-2:] == ["optimize", "--background"], "the child is started with `optimize --background`")
-	S.M.PC.spawn_detached = lambda argv, log: (_ for _ in ()).throw(OSError("no"))
+	S.M.PC.spawn_detached = Mock(side_effect=OSError("no"))
 	S._spawn_child()
-	check(True, "a failing spawn is ignored")
+	check(S.M.PC.spawn_detached.call_count == 1, "a failing spawn is attempted once and ignored")
 finally:
 	S.M.PC.spawn_detached = real_spawn
 

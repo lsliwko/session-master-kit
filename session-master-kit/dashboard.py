@@ -2,7 +2,7 @@
 """Zero-dependency local usage & orchestration dashboard for session-master-kit.
 
 Usage:
-  python3 -I session-master-kit/dashboard.py [--port N]             # run live HTTP dashboard (auto-refresh 5s)
+  python3 -I session-master-kit/dashboard.py [--port N]             # run live HTTP dashboard (auto-refresh 5.00 s)
   python3 -I session-master-kit/dashboard.py --json                 # print live JSON snapshot to stdout
   python3 -I session-master-kit/dashboard.py --self-test            # provider self-test: one line per provider in use, exit 1 on a gap
 """

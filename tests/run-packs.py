@@ -7,7 +7,6 @@ import importlib.util
 import os
 from pathlib import Path
 import re
-import signal
 import subprocess
 import sys
 import tempfile
@@ -117,13 +116,7 @@ def suite(pack, timeout=7200, jobs=None, barrier=None, cancel=None):
 			finally:
 				if proc.returncode is None:
 					# Give the pack supervisor time to reap its own workers.
-					if not pc.is_windows():
-						try:
-							os.killpg(proc.pid, signal.SIGTERM)
-							time.sleep(1)
-						except ProcessLookupError:
-							pass
-					pc.kill_tree(proc)
+					pc.kill_tree(proc, grace=1)
 					proc.wait()
 	if not counts["FAIL"] and (proc.returncode or not counts["PASS"] + counts["SKIP"]):
 		print("FAIL %s runner exited with code %d without a complete result" % (pack, proc.returncode))

@@ -2,6 +2,10 @@
 
 The entry file `ledger.py` registers one resolver; the ledger asks for a name when it needs it, so the package imports nothing from a higher layer."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+_read_scope = ContextVar("ledger_read_scope", default={})
 _resolver = None
 _loader = None
 provider_usable = check_message = message_reminders = None
@@ -14,8 +18,21 @@ def register(resolver, usable=None, check=None, reminders=None):
 	provider_usable, check_message, message_reminders = usable, check, reminders
 
 
+@contextmanager
+def read_scope(**values):
+	"""Resolve project-specific replay inputs for this request without changing the host of concurrent readers."""
+	token = _read_scope.set(values)
+	try:
+		yield
+	finally:
+		_read_scope.reset(token)
+
+
 def up(name):
 	"""The current value of the master name NAME."""
+	scope = _read_scope.get()
+	if name in scope:
+		return scope[name]
 	if _resolver is None:
 		raise RuntimeError("the ledger has no host: load it through ledger.py")
 	return _resolver(name)

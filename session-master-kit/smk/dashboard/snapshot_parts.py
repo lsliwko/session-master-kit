@@ -176,7 +176,7 @@ def _live_codex_stats(reg):
 		try:
 			if os.path.getmtime(log) + 1 >= (shared.ledger.epoch(reg.get("added")) or 0):
 				with open(log, encoding="utf-8", errors="replace") as stream:
-					sid = provider._agent_startup(stream.read(8192).splitlines()).get("agent_id")
+					sid = provider.agent_startup(stream.read(8192).splitlines()).get("agent_id")
 		except OSError:
 			pass
 	if not sid:
@@ -278,6 +278,7 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 			"requested_model": reg.get("requested_model") or (requested.group(1) if requested else ""),
 			"inbox_unread": unread_by_agent.get(name, 0),
 			"tasks": list(reg.get("tasks") or []),
+			"devices": reg.get("devices", []),
 			"work_dir": _work_dir_info(reg.get("work_dir"))[0],
 			"work_dir_size": _work_dir_info(reg.get("work_dir"))[1],
 			"last_tokens": last_c,
@@ -290,7 +291,7 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 			"tokens_total": int(r.get("total_in") or 0) + int(r.get("output") or 0) or None,
 			"tokens_fresh": int(r.get("fresh") or 0) or None,
 			**render._recorded_session_timing(r),
-			"state": "RUNNING",
+			"state": reg.get("execution", "RUNNING"),
 		})
 	master_row = latest_row if owner_found or not owner_id else {}
 	context = {

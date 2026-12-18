@@ -112,7 +112,7 @@ def _index_command(script, globs):
 			r = subprocess.run(cmd, cwd=M.PROJECT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
 			                   timeout=max(1.0, end - time.monotonic()), **M.P.PC.text_kwargs())
 		except subprocess.TimeoutExpired:
-			return "not finished after %d s" % REBUILD_S
+			return "not finished after %s" % M.P.PC.format_seconds(REBUILD_S)
 		except OSError as ex:
 			return str(ex)
 		if r.returncode == 0:
@@ -182,17 +182,10 @@ def check_indexes(dry):
 
 # ---- index watcher ----
 
-def _watcher_state(pid, script):
-	"""State of the recorded watcher PID: "dead", "alive" (its command line runs SCRIPT of this kit) or "unknown" (not provable)."""
-	exists = M.P.PC.pid_alive(pid) if pid else False
-	if not exists:
-		return "dead" if exists is False else "unknown"
-	cmd = M.P.PC.command_line_of(pid)
-	if not cmd:
-		return "unknown"
-	if re.search(re.escape(os.path.normcase(script)) + r"[\"']?\s+run\b", os.path.normcase(cmd.replace("\0", " "))):
-		return "alive"
-	return "unknown" if "index-watch.py" in cmd else "dead"	# another program: the pid was used again
+def _watcher_state(rec, script):
+	"""Use the same identity policy as the watcher command."""
+	from smk.session import identity
+	return "dead" if rec.get("pid") is None else identity.service_state(rec, "index-watch", M.PROJECT, script, "run")
 
 
 def _round_age(rec):
@@ -215,7 +208,7 @@ def _watch_command(script, *args):
 		                   stderr=subprocess.STDOUT, timeout=60, env=dict(os.environ, SESSION_MASTER_PROJECT_DIR=M.PROJECT), **M.P.PC.text_kwargs())
 		return " ".join(r.stdout.split())[-200:]
 	except (OSError, subprocess.SubprocessError) as ex:
-		return str(ex)
+		return M.P.PC.subprocess_error(ex)
 
 
 def check_watcher(dry):
@@ -239,7 +232,7 @@ def check_watcher(dry):
 			every = max(1, int(val))
 		except (TypeError, ValueError):
 			pass
-	state, age = _watcher_state(rec.get("pid"), script), _round_age(rec)
+	state, age = _watcher_state(rec, script), _round_age(rec)
 	stuck = age > max(STUCK_S, 10 * every)
 	if state != "dead" and not stuck:
 		return [], []
@@ -249,9 +242,8 @@ def check_watcher(dry):
 	what = "the index watcher (%s)" % ("it was not running" if state == "dead" else "no finished round for %d min" % (age / 60))
 	if dry:
 		return ["would start " + what], []
-	if state == "alive":
-		_watch_command(script, "stop", "--restart")
-	out = _watch_command(script, "start", "--every", str(every))
+	replace = ["--replace-generation", rec["generation"]] if state == "alive" else []
+	out = _watch_command(script, "start", "--automatic", "--every", str(every), *replace)
 	if re.search(r"(started|running) pid \d+", out):
 		return ["started " + what], []
 	return [], ["index watcher does not start (%s); by hand: python3 -I %s start" % (out or "no output", script)]

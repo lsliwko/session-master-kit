@@ -48,7 +48,7 @@ class GeminiProvider(Provider):
 	KNOWN_MODELS = ["gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-3.5-flash-lite"]
 	EXEMPT_AGENT_TYPES = ("research", "browser", "image-generator")
 	MODEL_KEYWORDS = ("gemini", "flash", "neon", "pro-high")
-	SKILL_PATH = ".gemini/skills/session-master-handover/SKILL.md"
+	SKILL_PATH = ".gemini/skills/handover-session-master/SKILL.md"
 	PROJECT_DIRS = (".agents", ".gemini")	# Antigravity, Gemini CLI
 	INSTRUCTION_FILES = ("GEMINI.md",)
 	SKILL_LABEL = "Gemini CLI / Antigravity"
@@ -117,6 +117,15 @@ class GeminiProvider(Provider):
 		"""Return the hook settings file of HOST: .gemini/settings.json for the Gemini CLI, HOOKS_FILE for Antigravity."""
 		return self._HOOK_HOST_FILES.get(host) or self.HOOKS_FILE
 
+	AGENT_STARTUP = "response"
+	AGENT_SESSION_KEY = "CONVERSATION"
+	AGENT_OUTPUTS = ("agy.json", "agy.err")
+	AGENT_REQUIRES_STATUS = True
+
+	def agent_executable(self, program):
+		"""Use the configured Antigravity executable."""
+		return self._find_agy_bin()
+
 	def agent_command(self, config, root, work, index, report, model=None, effort=None):
 		"""Use Antigravity's normal permission mode and a JSON response."""
 		args = ["agy", "--output-format", "json", "--add-dir", work, "--add-dir", index]
@@ -124,11 +133,11 @@ class GeminiProvider(Provider):
 			args += ["--model", model]
 		return args + self.effort_args(model, effort)
 
-	def _agent_resume(self, args, session, effort):
+	def agent_resume(self, args, session, effort):
 		"""Address only the saved conversation."""
 		return args + ["--conversation", session] + self.effort_args(None, effort)
 
-	def _agent_extra(self, args, extra):
+	def agent_extra(self, args, extra):
 		"""Refuse changes to default permissions, output protocol and conversation routing."""
 		for arg in extra:
 			flag = arg.split("=", 1)[0].lstrip("-")
@@ -139,7 +148,7 @@ class GeminiProvider(Provider):
 		return args + extra
 
 	@staticmethod
-	def _next_prompt(work):
+	def agent_prompt(work):
 		"""Keep the original brief and each continuation in submission order."""
 		path = work / "prompt.md"
 		n = 0
@@ -168,7 +177,7 @@ class GeminiProvider(Provider):
 			raise ValueError("invalid conversation ID")
 		return doc
 
-	def _recover_session(self, work):
+	def recover_session(self, work):
 		"""Read a saved response when a launcher exited before recording its conversation."""
 		path = work / "agy.json"
 		if not path.is_file():
@@ -177,7 +186,7 @@ class GeminiProvider(Provider):
 		return dict(agent_id=doc.get("conversation_id"), observed_model=doc.get("model"))
 
 	@staticmethod
-	def _agent_quota(stats, quota, when):
+	def agent_quota(stats, quota, when):
 		"""Store the remaining balances separately for each billing window."""
 		for window in quota.get("windows") or [quota]:
 			labels = {"gemini-5h": "five_hour", "5h": "five_hour", "gemini-weekly": "weekly", "weekly": "weekly"}
@@ -189,10 +198,9 @@ class GeminiProvider(Provider):
 					reset = window.get("resets_at")
 					print(f"Gemini 5h quota left: {pct:.2f}%" + (f" (refills {reset})" if reset else ""))
 
-	def _run_agent(self, args, root, env, prompt, report, log, status, kind, session, record, limit, check_quota):
+	def run_agent(self, args, root, env, prompt, report, log, status, kind, session, record, deadline, check_quota, stop):
 		"""Run bounded continuations under one deadline and return one combined usage record."""
 		pc = self.P.PC
-		deadline = time.monotonic() + limit * 60
 		stats = dict(tokens=None, commands=0, index_searches=0, greps=0, continued=0, status="UNFINISHED")
 		observed = {}
 		message = "Read the instructions in %s and carry them out. The job status file is %s." % (prompt, status)
@@ -200,13 +208,14 @@ class GeminiProvider(Provider):
 			args += ["--add-dir", os.path.dirname(status)]
 		with log.open("wb") as output:
 			for attempt in range(4):
+				stop()
 				if attempt:
 					try:
 						check_quota(self.NAME)
 					except ValueError as exc:
 						print(exc, file=sys.stderr)
 						return 3, observed, stats
-					self.P.write_atomic(str(self._next_prompt(prompt.parent)), message.encode("utf-8"))
+					self.P.write_atomic(str(self.agent_prompt(prompt.parent)), message.encode("utf-8"))
 				left = deadline - time.monotonic()
 				if left <= 0:
 					stats["status"] = "TIMEOUT"
@@ -214,19 +223,16 @@ class GeminiProvider(Provider):
 				cmd = args + ["-p", message, "--print-timeout", "%ds" % max(1, int(left))]
 				before = self._status_lines(status)
 				stats["continued"] = attempt
-				with subprocess.Popen(cmd, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-				                      stderr=subprocess.PIPE, **pc.group_kwargs()) as proc:
-					try:
+
+				try:
+					with pc.owned_process(cmd, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+					                      stderr=subprocess.PIPE) as proc:
 						record(worker_pid=proc.pid)
-						raw, errors = proc.communicate(timeout=max(0, deadline - time.monotonic()))
-					except subprocess.TimeoutExpired as exc:
-						pc.kill_tree(proc)
-						raw, errors = exc.output or b"", exc.stderr or b""
-						stats["status"] = "TIMEOUT"
-						print("agy: time limit reached, stopped process group", file=sys.stderr)
-					except BaseException:
-						pc.kill_tree(proc)
-						raise
+						raw, errors = pc.wait_worker(proc, deadline, stop, capture=True)
+				except subprocess.TimeoutExpired as exc:
+					raw, errors = exc.output or b"", exc.stderr or b""
+					stats["status"] = "TIMEOUT"
+					print("agy: time limit reached, stopped process group", file=sys.stderr)
 				stamp = os.urandom(6).hex()
 				for suffix, data in ((".err", errors), (".json", raw)):
 					path = log.with_suffix(suffix)
@@ -696,8 +702,6 @@ class GeminiProvider(Provider):
 			norm["tool_input"] = inp
 		if "transcriptPath" in data:
 			norm.setdefault("transcript_path", data.get("transcriptPath"))
-		if "conversationId" in data:
-			norm.setdefault("session_id", data.get("conversationId"))
 		if "lastUserInput" in data:
 			norm.setdefault("prompt", data.get("lastUserInput"))
 		if "continuationActive" in data:

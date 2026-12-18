@@ -95,7 +95,7 @@ run("t-add", "--title", "Batch two", "Second")
 for name, task, fname in (("agent-a", "2", "f.txt"), ("agent-b", "3", "g.txt")):
 	run("copy", name, "--source", TARGET)
 	open(os.path.join(STATE, "copies", name, "repo", fname), "w").write("two\n")
-	status = os.path.join(D, name + ".md")
+	status = os.path.join(P, name + ".md")
 	open(status, "w").write("STATUS: DONE\n")
 	run("agent-add", "--from", "me", name, "work", "--status", status, "--task", task, "--no-work-dir")
 if shutil.which("bash"):
@@ -119,7 +119,7 @@ else:
 run("t-add", "--title", "Batch three", "Third")
 run("copy", "agent-c", "--source", TARGET)
 open(os.path.join(STATE, "copies", "agent-c", "repo", "h.txt"), "w").write("new\n")
-status = os.path.join(D, "agent-c.md")
+status = os.path.join(P, "agent-c.md")
 open(status, "w").write("STATUS: DONE\n")
 run("agent-add", "--from", "me", "agent-c", "work", "--status", status, "--task", "4", "--no-work-dir")
 rc, out = run("merge-copies", "agent-c", "--target", TARGET, "--test", sys.executable + " -c pass")

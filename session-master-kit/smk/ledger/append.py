@@ -130,8 +130,8 @@ def _collect(w):
 	w.touched_tasks = [ev for ev in evs if w.actor and ev["kind"] == "t" and not ev.get("imported")
 	                   and ev["event"] not in ("wait_release", "watermark") and str(ev["id"]).isdigit()
 	                   and not (ev["event"] == "wait" and "q" in ev)]
-	questions_changed = any(ev["kind"] == "q" for ev in evs)
-	w.old = store.ledger_events(False) if (host.up("PROJECTS") or questions_changed or w.new_kind or w.require_question or w.closing or w.wait_changes or w.touched_tasks or any(ev.get("event") == "add" and not ev.get("imported") and not ev.get("batch") for ev in evs)) else []
+	check_items = any(ev["kind"] == "q" or ev["event"] == "dep_done" for ev in evs)
+	w.old = store.ledger_events(False) if (host.up("PROJECTS") or check_items or w.new_kind or w.require_question or w.closing or w.wait_changes or w.touched_tasks or any(ev.get("event") == "add" and not ev.get("imported") and not ev.get("batch") for ev in evs)) else []
 	w.receipts = _handled_events(w.old, w.handled, w.touched_tasks, w.actor) if w.handled or w.touched_tasks else []
 
 
@@ -168,6 +168,13 @@ def _check_author_read(w):
 
 def _check_blocks(w):
 	"""A task block needs a task that can wait; a required question must still be open."""
+	for ev in w.evs:
+		if ev["kind"] == "t" and ev["event"] == "dep_done":
+			waits = {}
+			n, key = ev["id"], ev["key"]
+			_blockable_task(n, replay.ledger_replay("t", w.old, dependencies=waits)[0])
+			if not any(ref.startswith("author ") and ref.split(" ", 2)[1] == key for ref in waits.get(n, {}).get("remaining", ())):
+				raise KitError(f"T{n} has no open author action {key}")
 	if w.question_block is not None or w.require_question is not None:
 		block = w.question_block if w.question_block is not None else w.evs[0]
 		_blockable_task(block["id"], replay.ledger_replay("t", w.old)[0])
@@ -418,7 +425,7 @@ def _check_task_wait(ev, events):
 	         if e.get("event") == "add" or (e.get("kind") == "q" and item_facts._asks_author(e))}
 	if f"T{n}" in refs:
 		raise KitError(f"T{n} cannot wait for itself")
-	bad = [x for x in refs if not x.startswith("version ") and x not in known]
+	bad = [x for x in refs if not x.startswith(("version ", "agent ", "date ", "author ")) and x not in known]
 	if bad:
 		raise KitError(f"no such question or task: {', '.join(bad)} (see q-list --all, t-list --all)")
 	if ev["event"] != "add":

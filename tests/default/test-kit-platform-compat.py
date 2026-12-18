@@ -100,6 +100,15 @@ class Branches(unittest.TestCase):
 				self.assertEqual(PC.platform_name(), name)
 				self.assertEqual(PC.is_windows(), win)
 
+	def test_seconds(self):
+		"""Use hundredths for seconds, including the remaining wait in subprocess exceptions."""
+		self.assertEqual(PC.format_seconds(0), "0.00 s")
+		self.assertEqual(PC.format_seconds(59.991), "59.99 s")
+		self.assertEqual(PC.format_seconds(120.236, unit=False), "120.24")
+		exc = subprocess.TimeoutExpired(["fixture"], 59.99995787499938)
+		self.assertEqual(PC.subprocess_error(exc), "timed out after 60.00 s")
+		self.assertEqual(PC.subprocess_error(OSError("unavailable")), "unavailable")
+
 	def test_replacement_handoff_and_timeout(self):
 		"""A matching readiness record keeps the child, and a timeout reaps it; both clean the handoff."""
 		with tempfile.TemporaryDirectory() as state:
@@ -123,7 +132,7 @@ class Branches(unittest.TestCase):
 				with self.assertRaisesRegex(OSError, "did not become ready"):
 					PC.start_replacement(["replacement"], state, "fixture-version", timeout=1)
 			child.kill.assert_called_once_with()
-			child.wait.assert_called_once_with()
+			child.wait.assert_called_once_with(timeout=5)
 			self.assertEqual(os.listdir(state), [])
 
 	def test_linux_process_numbers(self):
@@ -296,6 +305,36 @@ class Branches(unittest.TestCase):
 			PC.exec_replace(["py", "x"])
 			ev.assert_called_once_with(sys.executable, ["py", "x"])
 
+	def test_shell_timeout_reaps_private_group(self):
+		"""A timed command owns a private group and is reaped before the timeout escapes."""
+		proc = mock.Mock(returncode=None, stdin=None, stdout=None, stderr=None)
+		proc.wait.side_effect = [subprocess.TimeoutExpired("sample", 1), 1]
+		with mock.patch.object(PC.subprocess, "Popen", return_value=proc) as spawn, mock.patch.object(PC, "kill_tree") as kill:
+			with self.assertRaises(subprocess.TimeoutExpired):
+				PC.run_shell("sample", ".", None, timeout=0.1)
+			for key, value in PC.group_kwargs().items():
+				self.assertEqual(spawn.call_args.kwargs[key], value)
+			kill.assert_called_once_with(proc)
+			self.assertEqual(proc.wait.call_count, 2)
+			proc.returncode = 0
+			with PC.owned_process(["sample"]):
+				pass
+			kill.assert_called_once_with(proc)
+
+	def test_deferred_stop(self):
+		"""The handler only marks cancellation and leaves ignored signals and earlier handlers intact."""
+		handlers = {signal.SIGINT: signal.SIG_IGN, signal.SIGTERM: signal.SIG_DFL}
+		with mock.patch.object(signal, "getsignal", side_effect=handlers.get), \
+		     mock.patch.object(signal, "signal", side_effect=handlers.__setitem__):
+			with PC.stop_requests() as stop:
+				stop()
+				handlers[signal.SIGTERM](signal.SIGTERM, None)
+				with self.assertRaises(PC.StopRequested) as error:
+					stop()
+				self.assertEqual(error.exception.code, 128 + signal.SIGTERM)
+			self.assertEqual(handlers[signal.SIGTERM], signal.SIG_DFL)
+			self.assertEqual(handlers[signal.SIGINT], signal.SIG_IGN)
+
 	def test_kill_tree_per_os(self):
 		"""Windows: taskkill /T; POSIX: killpg of the process group; the process itself is killed too."""
 		proc = mock.Mock(pid=4242)
@@ -310,8 +349,9 @@ class Branches(unittest.TestCase):
 
 	def test_pid_alive_windows_never_signals(self):
 		"""On Windows the Win32 API answers, else the process table, and os.kill is never called."""
-		rows = [{"pid": os.getpid()}, {"pid": 77}]
-		with mock.patch.object(PC, "PLATFORM", "win32"), mock.patch.object(PC.os, "kill", side_effect=AssertionError("kill")):
+		rows = [{"pid": 76}, {"pid": 77}]
+		with mock.patch.object(PC, "PLATFORM", "win32"), mock.patch.object(PC.os, "getpid", return_value=76), \
+		     mock.patch.object(PC.os, "kill", side_effect=AssertionError("kill")):
 			with mock.patch.object(PC, "_win_start", side_effect=["100", ""]), mock.patch.object(PC, "_rows_win", side_effect=AssertionError("listing")):
 				self.assertTrue(PC.pid_alive(77))
 				self.assertFalse(PC.pid_alive(77))

@@ -6,7 +6,6 @@ import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
@@ -16,7 +15,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 KIT = os.path.join(ROOT, "session-master-kit")
 sys.path.insert(0, KIT)
 sys.dont_write_bytecode = True
-TMP = tempfile.mkdtemp(prefix="kit-integration-")
+TMP = tkit.load_path("integration_sandbox", os.path.join(ROOT, "tests", "run-parallel.py")).run_folder()
 STATE = os.path.join(TMP, "state")
 os.makedirs(STATE, exist_ok=True)
 PROCS = []
@@ -31,6 +30,9 @@ def configure(project):
 	PROJECT = os.path.abspath(project)
 	os.environ["SESSION_MASTER_PROJECT_DIR"] = PROJECT
 	os.environ["SESSION_MASTER_DIR"] = STATE
+	os.environ["SESSION_MASTER_STATE_ROOT"] = os.path.join(TMP, "root")
+	os.environ["HOME"] = os.environ["USERPROFILE"] = os.path.join(TMP, "home")
+	os.makedirs(os.environ["HOME"], exist_ok=True)
 	P, _PQ = modules()
 	CONFIG = P.load_config(PROJECT)
 

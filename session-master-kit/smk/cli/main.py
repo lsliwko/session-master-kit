@@ -43,6 +43,9 @@ def usage_gate(cmd, args):
 		sys.exit(2)
 
 
+_TASK_LOOP_HINT = "task-loop requires the optional task_progress.py plugin. Check `master.py plugins --check`."
+
+
 def unknown_command_text(cmd):
 	"""One compact line (+ did-you-mean) instead of the whole help dump for an unknown command or wrong arguments."""
 	import difflib
@@ -53,6 +56,8 @@ def unknown_command_text(cmd):
 	known = sorted(set(table.BUILTIN_COMMANDS) | set(loader.PLUGIN_CMDS) | {"help"})
 	if cmd in known:
 		return "master.py %s: missing or wrong arguments. Try: master.py help %s   (all commands: master.py --help)" % (cmd, cmd)
+	if cmd == "task-loop":
+		return "master.py: " + _TASK_LOOP_HINT
 	close = difflib.get_close_matches(cmd, known, n=3, cutoff=0.6)
 	return "master.py: unknown command '%s'.%s All commands: master.py --help" % (cmd, (" Did you mean: " + ", ".join(close) + "?") if close else "")
 
@@ -85,6 +90,8 @@ def help_command(topic=None):
 		line = f"python3 -I {home.KIT_REL}/master.py {t} {pc['args']}   # {pc['help']} (plugin {pc['rec']['name']})"
 		if line not in hits:	# usage_text() already lists the commands of loaded plugins
 			hits.append(line)
+	elif t == "task-loop":
+		hits.append(_TASK_LOOP_HINT)
 	if not hits:
 		print(f"no help entry for '{topic}'. Run `python3 -I {home.KIT_REL}/master.py --help` or `plugin-api`.")
 		return 1

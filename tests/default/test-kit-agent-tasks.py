@@ -74,7 +74,7 @@ def rows(job=None):
 
 def status_file(job, final=False):
 	"""Create the status file of JOB; return its path."""
-	p = os.path.join(D, job + ".md")
+	p = os.path.join(P, job + ".md")
 	open(p, "w").write("Hard rules read\n- step\n" + ("STATUS: DONE\n" if final else ""))
 	return p
 
@@ -106,9 +106,9 @@ ok("tasks" not in (entry("lonely") or {"tasks": 1}), "a job without any number s
 
 # unassigned markers
 rc, out = run("procs")
-ok("lonely RUNNING [unassigned]" in out and "t2-named RUNNING [unassigned]" not in out, "procs marks only the unlinked agents", out)
+ok("lonely UNKNOWN [unassigned]" in out and "t2-named REGISTERED [unassigned]" not in out, "procs marks only the unlinked agents", out)
 rc, out = run("status-all")
-ok("lonely RUNNING [unassigned]" in out and "unassigned: 2 of 6" in out, "status-all marks them and counts them", out)
+ok("lonely UNKNOWN [unassigned]" in out and "unassigned: 2 of 6" in out, "status-all marks them and counts them", out)
 
 # kind: from the task category; explicit wins
 run("agent-done", "described", "--tokens", "100", "--model", "sonnet")

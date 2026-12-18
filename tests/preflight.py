@@ -21,6 +21,31 @@ PACKS = ("smoke", "default", "integration")
 TREES = ("session-master-kit", "tests", "benchmark", "docs", "examples", ".github")
 
 
+def check_release_version(root, *, update_readme=False):
+	"""Check the latest release against VERSION and optionally refresh the README marker."""
+	version = (root / "VERSION").read_text(encoding="utf-8").strip()
+	if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+		raise ValueError("VERSION must contain a single MAJOR.MINOR.PATCH version")
+	lines = (root / "CHANGELOG.md").read_text(encoding="utf-8").splitlines()
+	headings = (line.rstrip() for line in lines if line.startswith("## "))
+	heading = next(headings, "")
+	if heading == "## Unreleased":
+		heading = next(headings, "")
+	if not re.fullmatch(r"## " + re.escape(version) + r" - \d{4}-\d{2}-\d{2}", heading):
+		raise ValueError(f"CHANGELOG.md must start its releases with '## {version} - YYYY-MM-DD'")
+
+	readme = root / "README.md"
+	original = readme.read_bytes()
+	updated, count = re.subn(rb"^\*\*Version \d+\.\d+\.\d+\*\*", f"**Version {version}**".encode(),
+	                         original, flags=re.MULTILINE)
+	if count != 1:
+		raise ValueError("README.md must have exactly one line starting with **Version X.Y.Z**")
+	if updated != original:
+		if not update_readme:
+			raise ValueError(f"README.md version differs from VERSION ({version})")
+		readme.write_bytes(updated)
+
+
 def digest(path):
 	"""Hash a regular file without loading the whole file."""
 	h = hashlib.sha256()
@@ -101,12 +126,12 @@ def execute(argv, log, timeout):
 		try:
 			return proc.wait(timeout)
 		except subprocess.TimeoutExpired:
-			pc.kill_tree(proc)
+			pc.kill_tree(proc, grace=3)
 			proc.wait()
 			stream.write(b"\nFAIL timed out\n")
 			return 124
 		except BaseException:
-			pc.kill_tree(proc)
+			pc.kill_tree(proc, grace=3)
 			proc.wait()
 			raise
 
@@ -146,6 +171,7 @@ def run(args):
 	jobs = getattr(args, "jobs", None)
 	if jobs is not None and not 1 <= jobs <= 99:
 		raise ValueError("--jobs must be between 1 and 99")
+	check_release_version(ROOT, update_readme=True)
 	out.mkdir(parents=True, exist_ok=True)
 	key = fingerprint(ROOT)
 	def lane(label, command):

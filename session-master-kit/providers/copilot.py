@@ -32,7 +32,7 @@ class CopilotProvider(Provider):
 	EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 	EFFORT_FLAG = "--reasoning-effort"
 	TIERS = {"top": "auto", "mid": "auto", "light": "auto", "deep": "auto"}	# the free plan offers automatic selection only; a saved tier replaces each default
-	SKILL_PATH = ".github/skills/session-master-handover/SKILL.md"
+	SKILL_PATH = ".github/skills/handover-session-master/SKILL.md"
 	SKILL_LABEL = "GitHub Copilot CLI"
 	COMPACT_COMMAND = "/compact"
 	COMPACT_SETTING = "no setting: Copilot CLI compacts at about 80-95 % of the window"
@@ -227,8 +227,6 @@ class CopilotProvider(Provider):
 
 	def normalize_extra(self, data, norm):
 		"""Copy the camelCase Copilot payload fields to the Claude-style keys in NORM."""
-		if data.get("sessionId") and not data.get("session_id"):
-			norm["session_id"] = data.get("sessionId")
 		if "toolResult" in data and "tool_response" not in data:
 			norm["tool_response"] = data.get("toolResult")
 		if data.get("initialPrompt") and not data.get("prompt"):

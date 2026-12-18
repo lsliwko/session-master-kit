@@ -51,14 +51,14 @@ def _fmt_k(n):
 
 
 def _fmt_dur(sec):
-	"""Format a duration in seconds as a short text (`45s`, `3m`, `2h 5m`); a dash for None."""
-	if shared.TP is not None:
-		return shared.TP.format_duration(sec)
+	"""Format a duration in seconds as a short text (`45.00 s`, `3m`, `2h 5m`); a dash for None."""
 	if sec is None:
 		return "—"
+	if abs(sec) < 60:
+		return shared.PC.format_seconds(sec)
+	if shared.TP is not None:
+		return shared.TP.format_duration(sec)
 	s = int(abs(sec))
-	if s < 60:
-		return f"{s}s"
 	h, rem = divmod(s, 3600)
 	m = rem // 60
 	return (f"{h}h {m}m" if h else f"{m}m")

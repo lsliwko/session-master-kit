@@ -113,8 +113,8 @@ class DashboardAccounting(unittest.TestCase):
 	def test_registered_brief_is_not_running(self):
 		"""A Codex brief is visible in Processes but stays out of running Context until there is a launch."""
 		brief = dict(kind="agent", agent="queued", provider="gpt", what="registered by master.py brief")
-		worker = dict(kind="agent", agent="worker", provider="gpt", what="foreground worker", launcher_pid=1)
-		with patch.object(M, "read_procs", return_value=[brief, worker]), patch.object(M, "agent_state", return_value="RUNNING"), \
+		worker = dict(kind="agent", agent="worker", provider="gpt", what="foreground worker", worker_pid=55, worker_lstart="start")
+		with patch.object(M, "read_procs", return_value=[brief, worker]), patch.object(M, "owner_state", return_value="alive"), \
 		     patch.object(M, "active_agent", side_effect=lambda e, state: state == "RUNNING"), \
 		     patch.object(M, "read_lock", return_value={}), patch.object(shared.reporting, "jsonl", return_value=[]), \
 		     patch.object(D, "_collect_task_usage_by_id", return_value={}), patch.object(D, "_collect_tasks_detail", return_value=([], [])), \

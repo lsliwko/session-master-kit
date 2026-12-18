@@ -32,7 +32,7 @@ The [import test](tests/default/test-kit-imports.py) assigns each package a leve
 |---|---|---|
 | 7 | `cli`, `hooks`, `dashboard`, `install` | Command dispatch and help, hook handlers, HTTP service, setup, migration, self-test and rollback |
 | 6 | `upkeep`, `pluginhost` | Maintenance, archiving, recurring tasks, plugin loading and compatibility |
-| 5 | `agents`, `copies`, `usage`, `search` | Agent registry and briefs, copy and merge, reports and quotas, indexes and helper model |
+| 5 | `agents`, `copies`, `usage`, `search`, `workers` | Agent registry and briefs, copy and merge, reports and quotas, indexes and helper model, test worker supervision |
 | 4 | `session` | Project context, master lock, leases, inbox, file locks and handover |
 | 3 | `ledger` | Task and question events, replay, views, history and token totals |
 | 2 | `providers`, `readers` | Provider registry and shared services, language and data readers |
@@ -57,11 +57,11 @@ The CLI and entry scripts print the diagnostic when present and exit with that s
 
 | Package | Modules |
 |---|---|
-| `agents` | `briefs`, `closing`, `demos`, `hints`, `launch`, `overview`, `registry`, `results`, `status_files`, `unregistered`, `workdirs` |
+| `agents` | `briefs`, `closing`, `demos`, `external`, `hints`, `launch`, `overview`, `registry`, `results`, `status_files`, `unregistered`, `workdirs` |
 | `base` | `entry`, `errors`, `flat`, `platform_compat`, `signals`, `state_files`, `timefmt` |
 | `cli` | `agent_commands`, `checks`, `claim`, `compact`, `context_tune`, `helptext`, `item_commands`, `kit_commands`, `main`, `options`, `session_commands`, `status`, `table` |
 | `copies` | `copies` |
-| `dashboard` | `actions_add`, `actions_core`, `actions_questions`, `actions_tasks`, `api_actions`, `api_core`, `api_panels`, `api_reads`, `api_routes`, `api_views`, `forward`, `index`, `kit_update`, `metrics_hourly`, `metrics_output`, `metrics_runs`, `metrics_sqlite`, `metrics_usage_rows`, `metrics_windows`, `names`, `provider_limits`, `questions`, `render`, `restart`, `server`, `settings`, `shared`, `snapshot`, `snapshot_cache`, `snapshot_live`, `snapshot_parts`, `task_tokens`, `tasks` |
+| `dashboard` | `actions_add`, `actions_core`, `actions_questions`, `actions_tasks`, `api_actions`, `api_core`, `api_panels`, `api_reads`, `api_routes`, `api_views`, `forward`, `index`, `kit_update`, `metrics_hourly`, `metrics_output`, `metrics_runs`, `metrics_sqlite`, `metrics_usage_rows`, `metrics_windows`, `names`, `ownership`, `provider_limits`, `questions`, `render`, `restart`, `server`, `settings`, `shared`, `snapshot`, `snapshot_cache`, `snapshot_live`, `snapshot_parts`, `task_tokens`, `tasks` |
 | `hooks` | `after_tool`, `agent`, `agent_brief`, `before_tool`, `codex_patch`, `common`, `context_cap`, `entry`, `events`, `main_context`, `prompt`, `reread_guard`, `session_start`, `statusline`, `stop`, `write_gate` |
 | `install` | `install_check`, `installer`, `retired` |
 | `ledger` | `api`, `append`, `archive`, `chat`, `entries`, `field_cmds`, `format`, `history`, `host`, `imports`, `item_facts`, `places`, `question_cmds`, `replay`, `stats`, `store`, `task_cmds`, `timing`, `token_sums`, `views` |
@@ -70,9 +70,10 @@ The CLI and entry scripts print the diagnostic when present and exit with that s
 | `providers` | `detection`, `discovery`, `environment`, `facade`, `files`, `limits`, `models`, `protocol`, `registry`, `transcripts`, `view` |
 | `readers` | `base`, `c`, `cfamily`, `cmake`, `cmdfile`, `cpp`, `csharp`, `css`, `dart`, `data`, `declared`, `docker`, `elixir`, `generic`, `go`, `gradle`, `graphql`, `groovy`, `haskell`, `htmltags`, `java`, `javascript`, `jsondata`, `kotlin`, `line`, `lua`, `make`, `mapping`, `markdown`, `markup`, `perl`, `php`, `plain`, `powershell`, `props`, `protobuf`, `python`, `r`, `ruby`, `rust`, `scala`, `scan`, `shell`, `sql`, `swift`, `syntax`, `terraform`, `typescript`, `yaml` |
 | `search` | `catalog`, `code_search`, `data_index`, `doc_search`, `helper_llm`, `index_use`, `index_watch`, `queries`, `search_mcp` |
-| `session` | `file_locks`, `guarded`, `handover`, `home`, `inbox`, `keepawake`, `leases`, `locking`, `master_lock`, `processes`, `running` |
+| `session` | `file_locks`, `guarded`, `handover`, `home`, `identity`, `inbox`, `keepawake`, `leases`, `locking`, `master_lock`, `processes`, `running` |
 | `upkeep` | `agent_completion`, `archiver`, `artifacts`, `maintenance`, `maintenance_files`, `maintenance_indexes`, `recurring_nudges`, `work_sweep` |
 | `usage` | `command_audit`, `context_tuning`, `model_feedback`, `model_quality`, `provider_quota`, `reporting`, `session_stats` |
+| `workers` | `cli`, `controller`, `records`, `runner` |
 
 </details>
 
@@ -82,13 +83,23 @@ The CLI and entry scripts print the diagnostic when present and exit with that s
 2. `smk.cli.main` looks up the built-in command in [`table.py`](session-master-kit/smk/cli/table.py). Each row names the handler, usage, help and options. Plugins register commands separately in `smk.pluginhost.loader.PLUGIN_CMDS`. Built-in names are reserved.
 3. `smk.cli.item_commands.cmd_t_add` calls `smk.ledger.task_cmds.t_add` through `ledger.py`. In ledger mode, `smk.ledger.append` assigns the task ID under lock and atomically replaces the ledger with the new event included. The handler then refreshes the task view.
 
+## Process ownership
+
+`smk.session.identity` reads fresh process start tokens through `smk.base.platform_compat`.
+The index watcher serializes transitions on its state lock. Dashboard parents hold a single
+transition lock across port selection and readiness. Each launched server reports its generation,
+process identity, server ID, project and bound port through a private file. Only the lock holder
+publishes the accepted record. A retired server compares its generation before cleanup or restart.
+
 ## Foreground agent jobs
 
 `agent_run.py` holds a per-job lock across launch and queued follow-ups. `smk/agents/launch.py` resolves task links and kind tiers, checks working-copy paths and quota, and imports earlier session metadata. The launcher writes the run ID and owner under the registry lock before spawning the worker. Later updates must match that run ID.
 
-`providers/gpt.py` reads the Codex startup header and command log. `providers/gemini.py` validates each JSON response, checks conversation identity and combines usage across attempts. Both use the process group operations in `smk/base/platform_compat.py`. A monotonic deadline covers worker startup and execution, including automatic continuations.
+`smk/agents/state.py` resolves a registry attempt for the CLI, dashboard, watchdog and task loop. The worker PID and start time identify execution. The owner and launcher identify responsibility. `smk/session/observations.py` maintains short-lived heartbeat and wait files keyed by job and run ID. The leased task loop writes a fenced verification snapshot in the task progress plugin's state folder. Readers never refresh the stamp.
 
-Each invocation appends one row to `agent-runs.jsonl` under the registry lock. A queued follow-up receives a new run ID and keeps the session ID. After the queue drains, the launcher releases its claim and passes successful final records to `smk/agents/results.py`. This path leaves the work folder available for inspection and resume.
+`providers/base.py` defines the foreground provider contract. Adapters declare the startup protocol, session key and output files, resolve the executable and sandbox, and build the launch and resume arguments. `providers/gpt.py` reads the Codex startup header and command log. `providers/gemini.py` validates each JSON response, checks conversation identity and combines usage across attempts. Both use the process group operations in `smk/base/platform_compat.py`. A monotonic deadline covers worker startup and execution, including automatic continuations.
+
+The launcher stages the exit record in the registry before appending it to history. Recovery checks the run ID before retrying an interrupted append. Each invocation appends one row to `agent-runs.jsonl` under the registry lock. A queued follow-up receives a new run ID and keeps the session ID. After the queue drains, the launcher releases its claim and passes successful final records to `smk/agents/results.py`. This path leaves the work folder available for inspection and resume.
 
 ## Providers and hooks
 
@@ -99,6 +110,10 @@ It exposes the registry from `smk/providers/`. The registry loads `providers/bas
 For hook commands without extra arguments, `master.py` uses its `HOOKS` map and a short lock timeout.
 Handlers fail open on internal exceptions. The `hook` handler retries during installation and can still deny a tool request.
 The optional `*-hook.py` scripts and `statusline.py` delegate to `smk/hooks/`.
+
+`smk/providers/protocol.py` normalizes hook session IDs before provider-specific tool fields. The first populated key in
+`session_id`, `codex_session_id`, `sessionId`, `conversationId`, `conversation_id`, `trajectory_id` supplies `session_id`.
+Command auditing uses the same lookup. Hooks can use the canonical key for session-scoped state; provider fields are retained.
 
 `smk/hooks/entry.py` records unexpected failures in `<state_dir>/hook-errors.log`. Each line contains only
 the UTC time, hook name and exception type. The log starts over when the next entry would exceed 64 KiB.

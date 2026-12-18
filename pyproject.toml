@@ -22,5 +22,8 @@ include-package-data = false
 [tool.setuptools.dynamic]
 version = { file = "session-master-kit/VERSION" }
 
+[tool.setuptools.data-files]
+"share/session-master-kit" = ["VERSION", "CHANGELOG.md"]
+
 [tool.setuptools.package-data]
 session_master_kit = ["*.py", "*.sh", "VERSION", "favicon.png", "templates/*.md", "templates/*.json", "providers/*.py", "smk/**/*.py", "assets/v2/*.js", "assets/v2/*.css", "assets/v2/*.html"]

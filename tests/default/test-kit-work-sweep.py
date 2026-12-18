@@ -181,7 +181,7 @@ for job, what in (("done-old", "REMOVE"), ("running-job", "KEEP"), ("keepme", "K
                   ("has-symlink-inside", "REMOVE")):
 	line = verdict(job)
 	ok(line.startswith(what) and " MB" in line, "dry run: %s -> %s (with size and reason)" % (job, what), line or dry)
-ok("not finished (RUNNING)" in verdict("running-job"), "reason: agent not finished", verdict("running-job"))
+ok("not finished (UNKNOWN)" in verdict("running-job"), "reason: agent not finished", verdict("running-job"))
 ok("keep-list" in verdict("keepme"), "reason: keep-list", verdict("keepme"))
 ok("T1" in verdict("task-open"), "reason: linked task open", verdict("task-open"))
 ok("changed" in verdict("recent-change") and "grace" in verdict("recent-change"), "reason: changed after completion within grace", verdict("recent-change"))
@@ -265,7 +265,7 @@ rc, out = run("agent-done", "t-bad", "--tokens", "0", "--model", "m", "--kind", 
 ok(rc == 0 and alive(os.path.join(ROOT, "t-bad")) and "bad" in out.strip().splitlines()[-1], "result bad: kept", out)
 agent("t-ho", final="STATUS: HANDOFF", ended_days=0, file_days=0, done="2026-12-17 10:00:00")
 rc, out = run("agent-done", "t-ho", "--tokens", "0", "--model", "m", "--kind", "code", "--result", "good")
-ok(rc == 0 and alive(os.path.join(ROOT, "t-ho")) and "not DONE" in out.strip().splitlines()[-1], "last STATUS is HANDOFF although the entry is closed: kept", out)
+ok(rc == 0 and alive(os.path.join(ROOT, "t-ho")) and "handed off" in out, "last STATUS is HANDOFF although the entry is closed: kept", out)
 agent("t-good", ended_days=0, file_days=0)
 rc, out = run("agent-done", "t-good", "--tokens", "0", "--model", "m", "--kind", "code", "--result", "good")
 last = out.strip().splitlines()[-1]

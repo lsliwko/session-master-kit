@@ -147,14 +147,13 @@ rc, out, err = run("q-request", "--title", "Non-master check", "--text", "Should
 check(rc == 0 and "QREQ-0003" in out, "request remains available for permission test", out, err)
 
 
-def refused(label, *args, env=None, reason=MASTER_NAME):
-	"""Verify the command error and every protected file after a refusal."""
+def refused(label, *args, env=None):
+	"""Verify the redacted command error and every protected file after a refusal."""
 	files = (NOTES, STATE / "plugins" / "master_notes" / "question-requests.jsonl", qfile)
 	before = [path.read_bytes() for path in files]
 	rc, out, err = run(*args, env=env)
-	expected = "plugin master_notes: command %s failed: ValueError: " % args[0]
-	check(rc != 0 and not out.strip() and err.strip().startswith(expected) and reason in err and
-	      [path.read_bytes() for path in files] == before, label, out, err)
+	expected = "plugin master_notes: command %s failed: ValueError" % args[0]
+	check(rc != 0 and not out.strip() and err.strip() == expected and [path.read_bytes() for path in files] == before, label, out, err)
 
 
 other = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
@@ -196,7 +195,7 @@ check("First instruction" in tasks and "Second <instruction>" in tasks, "linked 
 (STATE / "master.json").rename(STATE / "saved-master.json")
 for command in [("improvements", "comment", "MI-0003", "--text", "unowned"),
                 ("q-promote", "QREQ-0003"), ("q-dismiss", "QREQ-0003", "--reason", "unowned")]:
-	refused("unverified labels cannot authorize " + command[0], *command, "--master", MASTER_NAME, "--provider", "codex", reason="claim master")
+	refused("unverified labels cannot authorize " + command[0], *command, "--master", MASTER_NAME, "--provider", "codex")
 
 print("SUMMARY fails=%d temp=%s" % (fails, TMP))
 sys.exit(1 if fails else 0)

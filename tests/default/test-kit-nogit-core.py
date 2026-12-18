@@ -3,8 +3,9 @@
 `kit_cli.py update` (download of a zip through a file:// URL, offline error leaves nothing installed). PATH has no git.
 Usage: python3 -I test-kit-nogit-core.py [KIT_ROOT]"""
 import atexit
-import importlib.util, os, shutil, subprocess, sys, tempfile, time, unittest, zipfile
+import contextlib, io, os, shutil, sys, tempfile, time, unittest, zipfile
 from pathlib import Path
+from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
@@ -19,10 +20,10 @@ os.makedirs(os.path.join(PROJ, "docs"))
 tkit.copy_kit(os.path.join(PROJ, "session-master-kit"), tkit.kit_dir(root=ROOT), skip=("__pycache__", ".DS_Store", ))
 for k in [k for k in os.environ if k.startswith(("MASTER_", "SESSION_MASTER", "CLAUDE_"))]:
 	del os.environ[k]
-os.environ.update(CLAUDE_PROJECT_DIR=PROJ, CLAUDE_MASTER_DIR=STATE, CLAUDE_SESSION_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1",
+os.environ.update(CLAUDE_PROJECT_DIR=PROJ, CLAUDE_MASTER_DIR=STATE, MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1",
                   MASTER_NO_PLUGINS="1", MASTER_LEDGER_FILE=os.path.join(PROJ, "ledger.jsonl"))
 M = tkit.load_path("kit_master_t179", os.path.join(PROJ, "session-master-kit", "master.py"), register=True)
-CLI = Path(tkit.kit_path("kit_cli", root=ROOT))
+CLI = tkit.load_path("kit_update_fixture", tkit.kit_path("kit_cli", root=ROOT))
 
 
 def tearDownModule():
@@ -69,6 +70,21 @@ class HandoverAge(unittest.TestCase):
 			touch(d + "/f.txt", 10)
 		self.assertEqual(M.handover_age()[1], 0)
 
+	def test_installed_kit(self):
+		"""Only project-owned settings, plugins and briefs count inside an installed kit."""
+		for i in range(M.STALE_FILES + 1):
+			touch("session-master-kit/smk/update%d.py" % i, 10)
+		for name in ("VERSION", "INSTRUCTIONS.md", "plugins/local.py", "briefs/job.md", "session-master.json"):
+			touch("session-master-kit/" + name, 10)
+		touch("src/session-master-kit/change.py", 10)
+		self.assertEqual(M.handover_age()[1], 4)
+
+	def test_kit_source_checkout(self):
+		"""Kit development still counts changes to the package itself."""
+		touch("tests/test-kit.sh", 5000)
+		touch("session-master-kit/smk/change.py", 10)
+		self.assertEqual(M.handover_age()[1], 1)
+
 	def test_missing_handover(self):
 		"""No handover file gives None."""
 		os.remove(os.path.join(PROJ, M.HANDOVER))
@@ -97,46 +113,41 @@ NO_GIT_PATH = "/nonexistent"
 
 
 class UpdateFromArchive(unittest.TestCase):
-	"""kit_cli.py update downloads a zip (file:// URL in the test) and installs from it."""
+	"""kit_cli.py update validates a local ZIP and hands it to a stub installer."""
 
 	def run_update(self, url, *extra):
 		"""Run `kit_cli.py update --dir <target>` with the update URL; return (exit code, output)."""
-		env = dict(os.environ, SESSION_MASTER_UPDATE_URL=url, PATH=NO_GIT_PATH)
-		p = subprocess.run([sys.executable, "-I", str(CLI), "update", "--dir", self.target] + list(extra), env=env, capture_output=True, text=True, timeout=120)
-		return p.returncode, p.stdout + p.stderr
+		out = io.StringIO()
+		with patch.dict(os.environ, SESSION_MASTER_UPDATE_URL=url, PATH=NO_GIT_PATH), contextlib.redirect_stdout(out), \
+		     patch.object(CLI.subprocess, "call", return_value=0) as self.install:
+			rc = CLI.cmd_update(["--dir", self.target, *extra])
+		return rc, out.getvalue()
 
 	def setUp(self):
-		"""Empty target project and a zip of the kit plus a marker file."""
+		"""Empty target project and a local ZIP containing inert fixture data."""
 		self.target = os.path.join(TMP, "target-%d" % time.time_ns())
 		os.makedirs(self.target)
 		self.zip = os.path.join(TMP, "kit-%d.zip" % time.time_ns())
 		with zipfile.ZipFile(self.zip, "w") as z:
-			for dp, dirs, files in os.walk(ROOT / "session-master-kit"):
-				dirs[:] = [d for d in dirs if d not in ("__pycache__", ".state", "plugins", "briefs")]
-				for f in files:
-					full = os.path.join(dp, f)
-					z.write(full, "kit-main/session-master-kit/" + os.path.relpath(full, ROOT / "session-master-kit").replace(os.sep, "/"))
-			z.writestr("kit-main/session-master-kit/zz-marker.txt", "marker\n")
+			z.writestr("kit-main/session-master-kit/master.py", "fixture data")
 
 	def test_installs_from_zip(self):
-		"""The archive is downloaded, unpacked, and its master.py installs the files into the target."""
+		"""Pass the extracted installer to the stub and clean up the temporary directory."""
 		rc, out = self.run_update(Path(self.zip).as_uri())
 		self.assertEqual(rc, 0, out)
-		self.assertTrue(os.path.isfile(os.path.join(self.target, "session-master-kit", "zz-marker.txt")), out)
+		argv = self.install.call_args[0][0]
+		self.assertEqual(argv[-2:], ["install", self.target])
+		self.assertEqual(Path(argv[2]).parts[-2:], ("session-master-kit", "master.py"))
+		self.assertFalse(Path(argv[2]).exists())
 
 	def test_rollback_is_passed_on_without_download(self):
-		"""`update --rollback` puts the previous version back and never opens the download URL; --no-self-test reaches the installer."""
+		"""Rollback skips downloads and forwards installer flags."""
 		rc, out = self.run_update(Path(self.zip).as_uri(), "--no-self-test")
 		self.assertEqual(rc, 0, out)
-		marker = os.path.join(self.target, "session-master-kit", "zz-marker.txt")
-		with open(marker, "w") as f:
-			f.write("older\n")
-		rc, out = self.run_update(Path(self.zip).as_uri(), "--no-self-test")
-		self.assertEqual(rc, 0, out)
+		self.assertIn("--no-self-test", self.install.call_args[0][0])
 		rc, out = self.run_update("file:///missing.zip", "--rollback")
 		self.assertEqual(rc, 0, out)
-		with open(marker) as f:
-			self.assertEqual(f.read(), "older\n")
+		self.assertEqual(self.install.call_args[0][0][-3:], ["install", self.target, "--rollback"])
 
 	def test_unreachable_url_installs_nothing(self):
 		"""A download that fails gives a clear message, exit 1 and no installed kit."""

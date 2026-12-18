@@ -4,21 +4,24 @@
   python3 -I session-master-kit/kit_cli.py tasks-add  [--dir PROJECT] [--project LABEL] --title TITLE [--source S] [TEXT ...]
   python3 -I session-master-kit/kit_cli.py tasks-list [--dir PROJECT] [--project LABEL] [--all] [--full | --flat] [--paused] [--only-provider PROVIDER]
   python3 -I session-master-kit/kit_cli.py dashboard  [--dir PROJECT] [--port N] [--stop] [--foreground]
-  python3 -I session-master-kit/kit_cli.py update     [--dir PROJECT] [--no-pull] [--dry-run] [--no-self-test] [--rollback]
+  python3 -I session-master-kit/kit_cli.py update     [--dir PROJECT] [--sha256 HEX] [--no-pull] [--dry-run] [--no-self-test] [--rollback]
 
 PROJECT is the project the kit is installed in (default: $SESSION_MASTER_PROJECT_DIR, else the current directory). tasks-add, tasks-list and
 dashboard run the kit installed in PROJECT/session-master-kit/. update works from the kit checkout that contains this file: it
 downloads the newest kit archive (https://github.com/lsliwko/session-master-kit/archive/refs/heads/main.zip, or the URL in
 $SESSION_MASTER_UPDATE_URL; no git needed), unpacks it into a temporary folder and runs its `master.py install PROJECT`, which keeps
 the project's own configuration, plugins and briefs. --no-pull installs from this checkout as it is, without downloading.
+Use --sha256 or $SESSION_MASTER_UPDATE_SHA256 to pin a trusted download. A downloaded --dry-run checks the archive only.
 --no-self-test and --rollback are passed on to `install` (--rollback downloads nothing).
 """
+import hashlib
 import json
 import os
 import re
 import shutil
-import signal
 import socket
+import stat
+import struct
 import subprocess
 import sys
 import time
@@ -41,6 +44,8 @@ def _kit_loader():
 
 _KL = _kit_loader()
 PC = _KL.load("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"), shared=True)
+
+from smk.dashboard import ownership  # noqa: E402
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 CHECKOUT = os.path.dirname(KIT_DIR)
@@ -126,67 +131,35 @@ def _port_open(port):
 		return s.connect_ex(("127.0.0.1", port)) == 0
 
 
-def _page_ok(port, project=None):
-	"""Return True when 127.0.0.1:port answers like a dashboard (a plain web page does not count); with PROJECT only a dashboard of that project."""
-	try:
-		if project:
-			with urllib.request.urlopen("http://127.0.0.1:%d/api/v2/meta" % port, timeout=3) as r:
-				return json.loads(r.read().decode("utf-8"))["data"]["project_key"] == PC.folder_key(project)
-		with urllib.request.urlopen("http://127.0.0.1:%d/api/server-id" % port, timeout=3) as r:
-			return r.status == 200 and bool(json.loads(r.read().decode("utf-8")).get("server_id"))
-	except Exception:
-		return False
-
-
-def _own_dashboards(state):
-	"""Return [(port, pidfile)] for the pid files `dashboard-PORT.pid` in STATE, sorted by port."""
-	found = []
-	try:
-		names = os.listdir(state)
-	except OSError:
-		return found
-	for name in names:
-		m = re.match(r"dashboard-(\d+)\.pid$", name)
-		if m:
-			found.append((int(m.group(1)), os.path.join(state, name)))
-	return sorted(found)
-
-
 def _running_dashboard(state, project):
-	"""Return (port, pid) of a dashboard of PROJECT that still runs (live pid that is dashboard.py and serves PROJECT on its port), else None."""
-	for port, pidfile in _own_dashboards(state):
-		try:
-			with open(pidfile, encoding="utf-8") as f:
-				pid = int(f.read().strip())
-		except (OSError, ValueError):
-			continue
-		if PC.pid_alive(pid) is not False and "dashboard.py" in (PC.command_line_of(pid) or "") and _page_ok(port, project):
-			return port, pid
-	return None
+	"""Discover dashboards for read-only installation notices."""
+	return ownership.find(state, project)
 
 
 def _stop_dashboard(port, pidfile, project):
-	"""Stop the dashboard of PROJECT recorded in PIDFILE for PORT after checking that the pid still is a dashboard and the port serves PROJECT; print one line, return the exit code."""
-	try:
-		with open(pidfile, encoding="utf-8") as f:
-			pid = int(f.read().strip())
-		if _port_open(port) and not _page_ok(port, project):	# the port belongs to another program or project: the pid file is stale
-			os.remove(pidfile)
-			print("port %d is not served by a dashboard of this project; stale pid file removed, nothing stopped" % port)
-			return 1
-		dash = os.path.join(project, "session-master-kit", "dashboard.py")
-		cmd = PC.command_line_of(pid) if pid > 0 and PC.pid_alive(pid) else None
-		if not cmd or not any(PC.names_path(cmd, path) for path in (dash, os.path.realpath(dash))):
-			os.remove(pidfile)
-			print("no dashboard of this project confirmed for pid %d; stale pid file removed, nothing stopped" % pid)
-			return 1
-		PC.terminate(pid)
-		os.remove(pidfile)
-		print("dashboard on port %d stopped (pid %d)" % (port, pid))
-		return 0
-	except (OSError, ValueError):
+	"""Stop only the recorded incarnation, under the dashboard transition lock."""
+	rec = ownership.read(pidfile)
+	script = os.path.join(project, "session-master-kit", "dashboard.py")
+	state = ownership.state_of(rec, port, project, script)
+	if state == "dead":
+		ownership.clear(pidfile, rec)
 		print("no dashboard of this project recorded for port %d" % port)
 		return 1
+	if state != "alive" or not ownership.serving(port, project, rec):
+		print("dashboard ownership unconfirmed for port %d; nothing stopped" % port)
+		return 1
+	rec["stopping"] = True
+	ownership.publish(pidfile, rec)
+
+	def owned(pid):
+		"""Recheck fresh process evidence and the record even during escalation."""
+		return pid == rec["pid"] and ownership.read(pidfile) == rec and ownership.state_of(rec, port, project, script) == "alive"
+
+	if not PC.stop_process_wait(rec["pid"], still_owned=owned) or not ownership.clear(pidfile, rec):
+		print("dashboard exit unconfirmed for port %d" % port)
+		return 1
+	print("dashboard on port %d stopped (pid %d)" % (port, rec["pid"]))
+	return 0
 
 
 _CHILD_ENV = (
@@ -227,78 +200,143 @@ def cmd_dashboard(args):
 	dash = os.path.join(os.path.dirname(master), "dashboard.py")
 	state = os.path.join(os.path.dirname(master), ".state")
 	env = _child_env(os.path.dirname(master), project)
-	if opts.get("--stop"):
-		if port is not None:
-			return _stop_dashboard(port, os.path.join(state, "dashboard-%d.pid" % port), project)
-		found = _own_dashboards(state)
-		if not found:
-			print("no dashboard of this project recorded")
-			return 1
-		return max(_stop_dashboard(p, f, project) for p, f in found)
-	if opts.get("--foreground"):
-		if port is None:
-			return subprocess.call([sys.executable, "-I", dash], env=env)
-		print("dashboard: http://127.0.0.1:%d/v2/dashboard" % port)
-		return subprocess.call([sys.executable, "-I", dash, "--port", str(port)], env=env)
-	if port is None:
-		running = _running_dashboard(state, project)
-		if running:
-			print("dashboard already running (pid %d): http://127.0.0.1:%d/v2/dashboard" % (running[1], running[0]))
-			return 0
-	elif _port_open(port):
-		own = _page_ok(port, project)
-		print("port %d is already in use%s: http://127.0.0.1:%d/v2/dashboard" % (port, " by a dashboard of this project" if own else " by another project or program", port))
-		return 0 if own else 1
-	os.makedirs(state, exist_ok=True)
-	logpath = os.path.join(state, "dashboard-%s.log" % (port or "auto"))
-	kw = PC.detach_kwargs_visible()
+	if port is not None and not 1 <= port <= 65535:
+		sys.exit("--port must be between 1 and 65535")
 	argv = [sys.executable, "-I", dash] + (["--port", str(port)] if port is not None else [])
-	with open(logpath, "ab") as log:	# the child inherits the handle; the parent closes its copy
-		proc = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, **kw)
-	if port is not None:
-		with open(os.path.join(state, "dashboard-%d.pid" % port), "w", encoding="utf-8") as f:
-			f.write(str(proc.pid))
-	deadline = time.time() + 15
-	while time.time() < deadline:
-		if proc.poll() is not None:
-			print("dashboard exited with code %s; see %s" % (proc.returncode, logpath))
-			return 1
-		for found, pidfile in ([(port, None)] if port is not None else _own_dashboards(state)):
-			try:
-				mine = pidfile is None or open(pidfile, encoding="utf-8").read().strip() == str(proc.pid)
-			except OSError:
-				mine = False
-			if mine and _port_open(found):
-				print("dashboard started (pid %d): http://127.0.0.1:%d/v2/dashboard" % (proc.pid, found))
+	if opts.get("--foreground") and not opts.get("--stop"):
+		return subprocess.call(argv, env=env)
+	try:
+		with ownership.transition(state):
+			if opts.get("--stop"):
+				found = ownership.records(state) if port is None else [(port, ownership.marker(state, port))]
+				if not found:
+					print("no dashboard of this project recorded")
+					return 1
+				return max(_stop_dashboard(p, f, project) for p, f in found)
+			running = ownership.find(state, project, port, starting=True)
+			if not running and port is None:
+				running = ownership.find_shared(project, _KL.providers(KIT_DIR))
+			if running:
+				print("dashboard already running (pid %d): http://127.0.0.1:%d/v2/dashboard" % (running[1], running[0]))
 				return 0
-		time.sleep(0.2)
-	print("dashboard did not answer within 15 s; see %s" % logpath)
-	return 1
+			if port is not None and _port_open(port):
+				print("port %d is already in use" % port)
+				return 1
+			logpath = os.path.join(state, "dashboard-%s.log" % (port or "auto"))
+			with open(logpath, "ab") as log:
+				rec = ownership.launch(argv, state, project, port, timeout=15, env=env, stdin=subprocess.DEVNULL,
+				                       stdout=log, stderr=log, **PC.detach_kwargs_visible())
+			print("dashboard started (pid %d): http://127.0.0.1:%d/v2/dashboard" % (rec["pid"], rec["port"]))
+			return 0
+	except (OSError, subprocess.TimeoutExpired) as ex:
+		print("dashboard: %s" % ex)
+		return 1
 
 
 UPDATE_URL = "https://github.com/lsliwko/session-master-kit/archive/refs/heads/main.zip"
+MAX_DOWNLOAD = 32 << 20
+MAX_EXPANDED = 128 << 20
+MAX_MEMBER = 16 << 20
+MAX_MEMBERS = 4096
 
 
-def download_kit(url, dest):
+class _UpdateError(ValueError):
+	"""A fixed preflight diagnostic safe to print without disclosing the download location."""
+
+
+def _check_directory(path):
+	"""Bound the central directory before ZipFile allocates one object per member."""
+	with open(path, "rb") as src:
+		size = src.seek(0, os.SEEK_END)
+		src.seek(max(0, size - 65557))
+		tail = src.read(65557)
+	at = tail.rfind(b"PK\x05\x06")
+	if at < 0 or at + 22 > len(tail):
+		raise _UpdateError("invalid ZIP directory")
+	disk, start, entries, count, length, offset, comment = struct.unpack_from("<4H2IH", tail, at + 4)
+	if (disk or start or entries != count or count > MAX_MEMBERS or length > 2 << 20
+	        or at + 22 + comment != len(tail) or offset + length + 22 + comment != size):
+		raise _UpdateError("unsupported or oversized ZIP directory")
+	return count
+
+
+def _members(archive, count):
+	"""Validate portable member names, types, expansion and a unique installer before extraction."""
+	members, names, installers = [], set(), []
+	total = 0
+	if len(archive.infolist()) != count:
+		raise _UpdateError("inconsistent ZIP directory")
+	for item in archive.infolist():
+		name = item.filename
+		parts = (name[:-1] if item.is_dir() else name).split("/")
+		key = "/".join(parts).casefold()
+		if (name != item.orig_filename or len(name) > 1024 or len(parts) > 40 or key in names
+		        or any(not part or part.endswith((" ", ".")) or re.search(r'[\\:\x00-\x1f<>"|?*]', part)
+		               or re.fullmatch(r"(?i:con|prn|aux|nul|com[1-9]|lpt[1-9])", part.split(".")[0]) for part in parts)):
+			raise _UpdateError("unsafe or duplicate ZIP path")
+		names.add(key)
+		mode = stat.S_IFMT(item.external_attr >> 16)
+		if (mode not in (0, stat.S_IFDIR if item.is_dir() else stat.S_IFREG) or item.flag_bits & 1
+		        or item.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)):
+			raise _UpdateError("unsupported ZIP member")
+		total += item.file_size
+		if item.file_size > MAX_MEMBER or total > MAX_EXPANDED or (item.is_dir() and item.file_size):
+			raise _UpdateError("expanded archive too large")
+		if not item.is_dir():
+			members.append((item, parts))
+			if parts[-2:] == ["session-master-kit", "master.py"]:
+				installers.append(parts[:-1])
+	if len(installers) != 1:
+		raise _UpdateError("expected exactly one kit installer")
+	return members, installers[0]
+
+
+def download_kit(url, dest, sha256=None):
 	"""Download the zip archive at URL (http(s) or file://), unpack it into DEST and return the kit folder (the one with master.py) in it.
 	Raises OSError, zipfile.BadZipFile or ValueError; nothing outside DEST is written."""
+	if sha256 is not None and not re.fullmatch("[0-9a-fA-F]{64}", sha256):
+		raise _UpdateError("expected 64 hexadecimal SHA-256 digits")
+	if urllib.parse.urlsplit(url).scheme not in ("file", "https", "http"):
+		raise _UpdateError("unsupported download scheme")
 	zpath = os.path.join(dest, "kit.zip")
-	with PC.urlopen_https(url, 60) as r, open(zpath, "wb") as f:
+	digest = hashlib.sha256()
+	deadline = time.monotonic() + 60
+	received = 0
+	with PC.urlopen_https(url, 60) as r, open(zpath, "xb") as f:
 		while True:
-			chunk = r.read(1 << 16)
+			chunk = r.read(min(65536, MAX_DOWNLOAD - received + 1))
+			received += len(chunk)
+			if received > MAX_DOWNLOAD or time.monotonic() > deadline:
+				raise _UpdateError("download exceeds size or time limit")
 			if not chunk:
 				break
+			digest.update(chunk)
 			f.write(chunk)
-	root = os.path.realpath(os.path.join(dest, "unpacked"))
+	if sha256 is not None and digest.hexdigest() != sha256.lower():
+		raise _UpdateError("SHA-256 mismatch")
+	count = _check_directory(zpath)
+	root = os.path.join(dest, "unpacked")
 	with zipfile.ZipFile(zpath) as z:
-		for n in z.namelist():
-			if not os.path.realpath(os.path.join(root, n)).startswith(root + os.sep):
-				raise ValueError("unsafe path in the archive: %s" % n)
-		z.extractall(root)
-	for dirpath, _dirs, files in os.walk(root):
-		if os.path.basename(dirpath) == "session-master-kit" and "master.py" in files:
-			return dirpath
-	raise ValueError("the archive holds no session-master-kit/master.py")
+		members, kit = _members(z, count)
+		os.mkdir(root)
+		remaining = MAX_EXPANDED
+		for item, parts in members:
+			path = os.path.join(root, *parts)
+			os.makedirs(os.path.dirname(path), exist_ok=True)
+			written = 0
+			with z.open(item) as src, open(path, "xb") as dst:
+				while True:
+					chunk = src.read(min(65536, remaining + 1, item.file_size - written + 1))
+					if not chunk:
+						break
+					remaining -= len(chunk)
+					written += len(chunk)
+					if remaining < 0 or written > item.file_size:
+						raise _UpdateError("expanded archive too large")
+					dst.write(chunk)
+				if written != item.file_size:
+					raise _UpdateError("incomplete ZIP member")
+	return os.path.join(root, *kit)
 
 
 INSTALL_FLAGS = ("--dry-run", "--no-self-test", "--rollback")	# options of `update` that go to `master.py install` unchanged
@@ -306,9 +344,9 @@ INSTALL_FLAGS = ("--dry-run", "--no-self-test", "--rollback")	# options of `upda
 
 def cmd_update(args):
 	"""Update PROJECT's kit from the newest GitHub archive (unless --no-pull: from this checkout), then `master.py install PROJECT`."""
-	opts, rest = split_opts(args, ("--dir",), ("--no-pull",) + INSTALL_FLAGS)
-	if rest:
-		sys.exit("usage: update [--dir PROJECT] [--no-pull] [--dry-run] [--no-self-test] [--rollback]")
+	opts, rest = split_opts(args, ("--dir", "--sha256"), ("--no-pull",) + INSTALL_FLAGS)
+	if rest or ("--sha256" in opts and (opts.get("--no-pull") or opts.get("--rollback"))):
+		sys.exit("usage: update [--dir PROJECT] [--sha256 HEX] [--no-pull] [--dry-run] [--no-self-test] [--rollback]")
 	project = project_dir(opts.get("--dir"))
 	if os.path.realpath(project) == os.path.realpath(CHECKOUT):
 		sys.exit("%s is the kit checkout itself; give the installed project with --dir PROJECT" % project)
@@ -318,14 +356,18 @@ def cmd_update(args):
 		url = os.environ.get("SESSION_MASTER_UPDATE_URL") or UPDATE_URL
 		tmp = _KL.providers(KIT_DIR).temp_folder(project, "update")
 		try:
-			kit = download_kit(url, tmp)
+			kit = download_kit(url, tmp, opts.get("--sha256", os.environ.get("SESSION_MASTER_UPDATE_SHA256")))
 		except Exception as e:
 			shutil.rmtree(tmp, ignore_errors=True)
-			print("download of %s failed (%s); nothing installed. Check the network, or use --no-pull." % (url, e))
+			reason = str(e) if isinstance(e, _UpdateError) else "check the archive and network"
+			print("download failed (%s); nothing installed. Check the source or use --no-pull." % reason)
 			return 1
-		print("downloaded %s" % url)
+		print("downloaded and checked kit archive")
 	argv = [sys.executable, "-I", os.path.join(kit, "master.py"), "install", project] + [f for f in INSTALL_FLAGS if opts.get(f)]
 	try:
+		if tmp and opts.get("--dry-run"):
+			print("dry run: archive preflight complete, installer skipped")
+			return 0
 		return subprocess.call(argv)
 	finally:
 		if tmp:

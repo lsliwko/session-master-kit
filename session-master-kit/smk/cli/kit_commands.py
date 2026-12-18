@@ -5,6 +5,7 @@ import subprocess
 import sys
 
 from smk.agents import results
+from smk.base import platform_compat as PC
 from smk.base.flat import submod as _submod
 from smk.cli import helptext
 from smk.cli import main
@@ -80,11 +81,13 @@ def cmd_dashboard(name, args):
 		limit = float(os.environ.get("MASTER_DASHBOARD_TIMEOUT") or 120) if one_shot else None
 	except ValueError:
 		limit = 120.0
+	env = P.child_env(home.PROJECT, home.STATE)
+	if not P.env_state_dir():  # Passing the resolved state alone would isolate the dashboard from machine registration.
+		env["SESSION_MASTER_STATE_ROOT"] = P.state_root()
 	try:
-		rc = subprocess.run([sys.executable, "-I", dash] + args, timeout=limit,
-		                    env=P.child_env(home.PROJECT, home.STATE)).returncode
+		rc = subprocess.run([sys.executable, "-I", dash] + args, timeout=limit, env=env).returncode
 	except subprocess.TimeoutExpired:
-		sys.exit("dashboard: no result after %.0f s (MASTER_DASHBOARD_TIMEOUT); stopped" % limit)
+		sys.exit("dashboard: no result after %s (MASTER_DASHBOARD_TIMEOUT); stopped" % PC.format_seconds(limit))
 	sys.exit(rc)
 
 

@@ -55,7 +55,9 @@ def test_fmt_dur_works_unbound():
 	mod = tkit.load_path("dr_unbound", tkit.kit_path("dashboard_render", root=ROOT))
 	assert mod.TP is None
 	assert mod._fmt_dur(None) == "—"
-	assert mod._fmt_dur(45) == "45s"
+	assert mod._fmt_dur(45) == "45.00 s"
+	assert mod._fmt_dur(0.1251) == "0.13 s"
+	assert mod._fmt_dur(59.99995787499938) == "60.00 s"
 	assert mod._fmt_dur(125 * 60) == "2h 5m"
 
 

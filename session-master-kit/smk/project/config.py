@@ -266,11 +266,18 @@ def _insert_project_name(text, settings, name):
 
 
 def store_project_name(project, kit_dir):
-	"""Try to name the project under the claim guard. Return the name and path only after writing."""
+	"""Fill a missing project name in new or existing settings for explicit provider requests."""
+	return save_project_name(project, kit_dir, create_only=False)
+
+
+def save_project_name(project, kit_dir, *, create_only):
+	"""Return the saved name and path on success. With create_only, leave all existing settings intact."""
 	try:
 		if os.path.isfile(os.path.join(project, "tests", "run-packs.py")) and config_file(project):
 			return None  # source checkout, including the fixtures that copy it
 		paths = config_paths(project, kit_dir)
+		if create_only and paths:
+			return None
 		local = os.path.join(project, "session-master-kit")
 		path = next((p for p in reversed(paths) if path_inside(os.path.realpath(p), os.path.realpath(project))), None)
 		if not path:

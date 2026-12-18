@@ -6,6 +6,7 @@ import time
 
 from smk.base import timefmt
 from smk.dashboard import api_core
+from smk.dashboard import questions
 from smk.dashboard import render
 from smk.dashboard import shared
 
@@ -307,15 +308,28 @@ def _panel_tasks(snap, _args):
 	done = [_task_list_item(t, done_at) for t in snap.get("recent_done_tasks") or []]
 	projects = sorted({t.get("project") for t in open_ + done if t.get("project")})
 	panel = {"open": open_, "recent_done": done, "projects": projects}
+	if "verification" in snap:
+		panel["verification"] = snap["verification"]
 	if snap.get("task_loop") is not None:
 		panel["task_loop"] = snap["task_loop"]
 	return panel
 
 
 def _panel_questions(snap, _args):
-	"""Open questions."""
-	return {"open": [{k: v for k, v in q.items() if k != "fields"} for q in snap.get("questions_detail") or []],
-	        "other": snap.get("other_questions") or []}
+	"""Question list with a panel-only preview and the current answer choices."""
+	config = shared.M.CONFIG.get("dashboard")
+	lines = config.get("question_preview_lines", 4) if isinstance(config, dict) else 4
+	if type(lines) is not int or lines < 1:
+		lines = 4
+	rows = []
+	for q in snap.get("questions_detail") or []:
+		row = {k: v for k, v in q.items() if k != "fields"}
+		text = q.get("display_question", q.get("question"))
+		if text is not None:
+			row["preview_question"] = questions.question_preview(text, lines)
+			row["options"] = questions.question_options(q.get("question") or text) if not q.get("approval") else []
+		rows.append(row)
+	return {"open": rows, "other": snap.get("other_questions") or [], "preview_lines": lines}
 
 
 def _panel_notes(snap, _args):
@@ -325,8 +339,14 @@ def _panel_notes(snap, _args):
 
 
 def _panel_processes(snap, _args):
-	"""Registered processes and agents."""
-	return {"rows": snap.get("procs") or []}
+	"""Registered processes and agents, grouped by busy device after project filtering."""
+	rows = snap.get("procs") or []
+	busy = {}
+	for row in rows:
+		for device in row.get("devices", []):
+			busy.setdefault(device, []).append(row["name"])
+	return {"rows": rows, "busy_devices": [{"device": d, "agents": sorted(names)} for d, names in sorted(busy.items())],
+	        "verification": snap.get("verification"), "worker_capacity": snap.get("worker_capacity", [])}
 
 
 def _panel_locks(snap, _args):

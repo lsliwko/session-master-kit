@@ -118,7 +118,7 @@ class Watch(unittest.TestCase):
         self.assertTrue(pid_alive(pid))
         out = self.watch("status")
         self.assertIn("running pid %d" % pid, out)
-        self.assertIn("every 1 s", out)
+        self.assertIn("every 1.00 s", out)
         self.assertIn("stopped pid %d" % pid, self.watch("stop"))
         self.wait(lambda: not pid_alive(pid), "process exit")
         self.assertIn("not running", self.watch("status"))

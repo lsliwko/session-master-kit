@@ -31,12 +31,12 @@ def close_status(job, reason, quiet=False):
 		if not quiet:
 			print("close-status: %s already ends with a STATUS line: unchanged" % home.rel_repo_path(p))
 		return False
-	with open(p, "rb") as f:
-		raw = f.read()
-	nl = "\r\n" if b"\r\n" in raw else "\n"
-	lead = "" if not raw or raw.endswith(b"\n") else nl
-	with open(p, "a", encoding="utf-8", newline="") as f:
-		f.write(lead + "- %s closed by the master (close-status): %s%sSTATUS: DONE%s" % (timefmt.format_local(fmt="%Y-%m-%d %H:%M"), reason, nl, nl))
+	with PC.protected_append(p, create=False) as f:
+		f.seek(max(0, f.seek(0, os.SEEK_END) - 8192))
+		raw = f.read(8192)
+		nl = "\r\n" if b"\r\n" in raw else "\n"
+		lead = "" if not raw or raw.endswith(b"\n") else nl
+		f.write((lead + "- %s closed by the master (close-status): %s%sSTATUS: DONE%s" % (timefmt.format_local(fmt="%Y-%m-%d %H:%M"), reason, nl, nl)).encode())
 	if not quiet:
 		print("closed %s (STATUS: DONE)" % home.rel_repo_path(p))
 	return True
@@ -118,7 +118,7 @@ def close_candidates(days=None):
 		if any(_OLD_FINAL.search(l) for l in tail):
 			continue	# older files end with "Status: DONE" / "## Status: DONE ..." (before the STATUS: rule): finished
 		es = entries.get(os.path.normpath(p), [])
-		if any(not e.get("archived") and registry.agent_state(e) == "RUNNING" for e in es):
+		if any(not e.get("archived") and registry.agent_state(e) in registry.execution.RESERVED for e in es):
 			continue
 		if es and all(e.get("archived") for e in es):
 			continue

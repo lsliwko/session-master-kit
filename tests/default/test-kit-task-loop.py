@@ -63,8 +63,9 @@ class Lines(unittest.TestCase):
 
 	def test_stalled_text_uses_threshold(self):
 		"""Check: stalled text uses threshold."""
+		self.assertEqual(tp.format_duration(-2.375), "-2.38 s")
 		self.assertIn("T3 stalled >20 min", tp._loop_lines(tasks(stalled=[3]))[0])
-		self.assertIn("T3 stalled >90 s", tp._loop_lines(tasks(stalled=[3]), stall_seconds=90)[0])
+		self.assertIn("T3 stalled >90.00 s", tp._loop_lines(tasks(stalled=[3]), stall_seconds=90)[0])
 		self.assertIn("stalled >10 min", tp._loop_lines(tasks(stalled=[3]), stall_seconds=600)[0])
 
 	def test_blocking_lines(self):
@@ -182,9 +183,9 @@ class Registry(unittest.TestCase):
 		(self.dir / "st/a3.md").write_text("working\n")
 		self.procs = self.dir / "procs.json"
 		self.procs.write_text(json.dumps([
-			{"kind": "agent", "agent": "a1", "tasks": [1]},
+			{"kind": "agent", "agent": "a1", "worker_pid": 41, "worker_lstart": "one", "tasks": [1]},
 			{"kind": "agent", "agent": "a2", "status": "st/a2.md", "tasks": [2]},
-			{"kind": "agent", "agent": "a3", "status": "st/a3.md", "tasks": [3]},
+			{"kind": "agent", "agent": "a3", "worker_pid": 43, "worker_lstart": "three", "status": "st/a3.md", "tasks": [3]},
 			{"kind": "agent", "agent": "a4", "final": "STATUS: DONE", "archived": True, "tasks": [4]},
 			{"kind": "dashboard", "pid": 5},
 			{"kind": "agent", "agent": "a5", "ended": True, "tasks": [5]},
@@ -192,7 +193,9 @@ class Registry(unittest.TestCase):
 
 	def test_split(self):
 		"""Check: split."""
-		running, finished = tp._agent_registry(str(self.procs), str(self.dir))
+		tp._pc()
+		with patch("smk.session.identity.identity_state", return_value="alive"):
+			running, finished = tp._agent_registry(str(self.procs), str(self.dir))
 		self.assertEqual([e["agent"] for e in running], ["a1", "a3"])
 		self.assertEqual([e["agent"] for e in finished], ["a2"])
 
@@ -233,12 +236,12 @@ class Reconcile(unittest.TestCase):
 		return self.conn.execute("SELECT state, updated_by FROM task_progress WHERE task_id=?", (tid,)).fetchone()
 
 	def test_master_status_text_after_agent_start(self):
-		"""Agent started T120, the master wrote a status text, the agent finished -> idle."""
+		"""Agent started T120, the master wrote a status text, the agent finished -> review."""
 		tp.upsert_task_progress(self.conn, 120, state="in_progress", actor="job-f", origin="agent", owner_run="run", now=100)
 		tp.upsert_task_progress(self.conn, 120, actor="master", note="fixed in clone", now=200)
 		self.procs.write_text(json.dumps([{"kind": "agent", "agent": "job-f", "run_id": "run", "tasks": [120], "done": True}]))
 		self.assertEqual(tp.reconcile_owners(self.conn, str(self.procs), str(self.dir), now=300), [120])
-		self.assertEqual(self.state(120)[0], "idle")
+		self.assertEqual(self.state(120)[0], "review")
 
 	def test_master_started_task_kept(self):
 		"""The master set in_progress itself after the agent finished: kept."""
@@ -283,11 +286,14 @@ class Hooks(unittest.TestCase):
 		self.stop = self.api.on_stop.call_args.args[0]
 		P = SimpleNamespace(saved_settings=lambda *a: {}, context_limits=lambda *a: {"task_loop_enabled": True})
 		self.owner = dict(pid=1, lstart="s", provider="claude", fence_token=1)
-		self.master = SimpleNamespace(P=P, CONFIG={}, read_lock=lambda: self.owner, watchdog_lines=lambda: [])
+		self.master = SimpleNamespace(P=P, owner_state=lambda row: "alive", CONFIG={}, read_lock=lambda: self.owner, watchdog_lines=lambda: [])
 		self.now = 1000000000.0
 
 	def procs(self, entries):
 		"""Write the agent registry."""
+		for n, entry in enumerate(entries):
+			if entry.get("agent") in ("a1", "a2", "job-a", "new-job"):
+				entry.update(worker_pid=100 + n, worker_lstart="fixture")
 		(self.root / "procs.json").write_text(json.dumps(entries))
 
 	def call(self, hook, *args):

@@ -12,6 +12,8 @@ if not P._CONTEXT_TUNING_MODULE:
 
 # Installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
 from smk import project as _project  # noqa: E402
+from smk.providers.protocol import audit_ids
+from smk.session import tier_notice
 _REC = _project.build(KIT_DIR)
 PROJECT, _FULL_CFG = _REC.path, _REC.config
 CFG = _FULL_CFG.get("main_context")
@@ -362,9 +364,7 @@ def provider_policy_notice():
 		if routing_parts:
 			notices.append(f"PROVIDER ROUTING: {' | '.join(routing_parts)}.")
 	if enabled:
-		notices.append("SUB-AGENT MODEL TIERS: default mid for implementation and review, light for lookups and mechanical work. "
-		               "Use top for design and deep for research only with --task and --model-reason. "
-		               "Select the target with master.py brief JOB --provider P --model TIER.")
+		notices.append(tier_notice.NOTICE)
 	if local_unavailable:
 		notices.append(f"LOCAL MODELS UNAVAILABLE: {', '.join(local_unavailable)} has no locally installed models — do not delegate to it.")
 	deleg_instr = " ".join(str(gs.get("delegation_instructions") or "").split())[:1000]
@@ -485,6 +485,7 @@ def main():
 	raw = json.load(sys.stdin)
 	proto, data = P.normalize_hook_payload(raw)
 	sid = str(data.get("session_id") or "default")
+	tier_sid = audit_ids(data)[0]
 	nudges = P.pop_nudges(proto, STATE, sid)	# [] unless the protocol has "queued_nudges"
 	# some hosts fire the per-turn hook before every model call of a turn; evaluate the context size once per user turn
 	if P.repeat_invocation(proto, raw):
@@ -507,8 +508,11 @@ def main():
 			msg = "\n".join(x for x in (msg, guard_msg) if x)
 		state_msg = reinject_after_compaction(sid, ctx)
 		if state_msg:
+			tier_notice.reset(STATE, tier_sid)
 			msg = "\n".join(x for x in (state_msg, msg) if x)
 	inbox_msg = None if is_subagent else unread_inbox_notice(data.get("session_id"))
 	policy_msg = None if is_subagent else _time_boxed(provider_policy_notice, _policy_budget())
+	if policy_msg and tier_notice.NOTICE in policy_msg.splitlines() and not tier_notice.first_notice(STATE, tier_sid):
+		policy_msg = "\n".join(line for line in policy_msg.splitlines() if line != tier_notice.NOTICE)
 	combined = "\n".join([x for x in ([msg, inbox_msg, policy_msg, rag_msg] + nudges) if x])
 	P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", combined or None)

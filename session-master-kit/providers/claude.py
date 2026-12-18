@@ -67,7 +67,7 @@ class ClaudeProvider(Provider):
 		"instructions": "Deep refactoring, architecture changes, complex debugging, and careful code edits.",
 	}
 	HELPER_PRIORITY = 2
-	SKILL_PATH = ".claude/skills/session-master-handover/SKILL.md"
+	SKILL_PATH = ".claude/skills/handover-session-master/SKILL.md"
 	SKILL_LABEL = "Claude Code"
 	COMPACT_COMMAND = "/compact"
 	MODEL_SWITCH_COMMAND = "/model"

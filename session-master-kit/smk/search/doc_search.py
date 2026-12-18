@@ -229,7 +229,7 @@ def _index_files(c, a, root, force_root, quiet, paths, allow_path):
     tot = c.execute("select count(*) from chunks").fetchone()[0]
     if quiet:
         return
-    print(f"indexed {n_new}/{len(files)} files changed, +{n_chunks} chunks, total {tot} chunks, {time.time()-t0:.2f}s, db {os.path.getsize(db_path())//1024} KB")
+    print(f"indexed {n_new}/{len(files)} files changed, +{n_chunks} chunks, total {tot} chunks, {PC.format_seconds(time.time()-t0)}, db {os.path.getsize(db_path())//1024} KB")
 
 
 def drop(c, rel):

@@ -34,7 +34,7 @@ class OllamaProvider(Provider):
 		"llama": (0.0, 0.0, 0.0, 0.0),
 		"ollama": (0.0, 0.0, 0.0, 0.0),
 	}
-	SKILL_PATH = ".agents/skills/session-master-handover-ollama/SKILL.md"
+	SKILL_PATH = ".agents/skills/handover-session-master/SKILL.md"
 	SKILL_LABEL = "Ollama host agent"
 	SKILL_NOTE = "Ollama is a model backend; its host agent must load and follow these instructions."
 	MODEL_WINDOWS = {"qwen": 128000, "llama": 128000}

@@ -4,8 +4,10 @@ import html
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import urllib.parse
 
@@ -13,10 +15,13 @@ from smk.dashboard import api_actions
 from smk.dashboard import api_core
 from smk.dashboard import api_reads
 from smk.dashboard import api_views
+from smk.dashboard import machine
 from smk.dashboard import shared
 
 
 _INDEX_LOCK = threading.Lock()
+_INDEX_WORKERS = threading.BoundedSemaphore(4)
+_INDEX_BYTES = 8 * 1024 * 1024
 
 
 @contextlib.contextmanager
@@ -34,15 +39,24 @@ def _index_call(kind, op, **options):
 	"""Run one isolated search command against the dashboard project and state folder."""
 	env = shared.P.child_env(shared.M.PROJECT, shared.M.STATE)
 	env["SESSION_MASTER_SEARCH_VIA"] = "http"
+	if not _INDEX_WORKERS.acquire(blocking=False):
+		raise api_core.ApiError(503, "unavailable", "index workers busy")
 	try:
-		result = subprocess.run([sys.executable, "-I", "-X", "utf8", os.path.join(shared.KIT_DIR, "dashboard_index.py"), kind, op],
-		                        input=json.dumps(options).encode(), capture_output=True, cwd=shared.M.PROJECT, env=env,
-		                        timeout=240 if op == "update" else 35, check=True)
-		data = json.loads(result.stdout)
+		with tempfile.TemporaryFile() as output:
+			subprocess.run([sys.executable, "-I", "-X", "utf8", os.path.join(shared.KIT_DIR, "dashboard_index.py"), kind, op],
+			               input=json.dumps(options).encode(), stdout=output, stderr=subprocess.DEVNULL, cwd=shared.M.PROJECT,
+			               env=env, timeout=240 if op == "update" else 35, check=True)
+			output.seek(0)
+			raw = output.read(_INDEX_BYTES + 1)
+			if len(raw) > _INDEX_BYTES:
+				raise api_core.ApiError(503, "unavailable", "index result too large")
+			data = json.loads(raw)
 	except subprocess.TimeoutExpired:
 		raise api_core.ApiError(503, "unavailable", kind + " index command timed out")
 	except (OSError, subprocess.SubprocessError, ValueError):
 		raise api_core.ApiError(503, "unavailable", kind + " index command failed; check the search tools and index")
+	finally:
+		_INDEX_WORKERS.release()
 	if "error" in data:
 		raise api_core.ApiError(*data["error"])
 	return data
@@ -150,7 +164,10 @@ def _send(handler, status, body, content_type, headers=None):
 
 def _send_json(handler, status, payload, headers=None):
 	"""Write PAYLOAD as compact JSON."""
-	_send(handler, status, json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8"), "application/json; charset=utf-8", headers)
+	body = bytearray()
+	for chunk in api_core.json_chunks(payload):
+		body.extend(chunk)
+	_send(handler, status, body, "application/json; charset=utf-8", headers)
 
 
 def _send_error(handler, err):
@@ -194,32 +211,65 @@ def _serve_page(handler, route):
 
 def _read_body(handler):
 	"""Parsed JSON object body of a write ({} when empty); 400/413/415 ApiError on a bad body."""
-	try:
-		length = int(handler.headers.get("Content-Length") or "0")
-	except ValueError:
+	headers = handler.headers
+	lengths = headers.get_all("Content-Length", ["0"]) if hasattr(headers, "get_all") else [headers.get("Content-Length", "0")]
+	if "Transfer-Encoding" in headers or len(lengths) != 1 or not re.fullmatch("[0-9]{1,10}", lengths[0]):
 		raise api_core.ApiError(400, "bad_request", "invalid Content-Length")
-	if length < 0 or length > api_core.MAX_BODY:
+	length = int(lengths[0])
+	if length > api_core.MAX_BODY:
 		raise api_core.ApiError(413, "too_large", "body must be at most %d bytes" % api_core.MAX_BODY)
 	if length == 0:
 		return {}
 	if (handler.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() != "application/json":
 		raise api_core.ApiError(415, "unsupported_media_type","Content-Type must be application/json")
 	try:
-		data = json.loads(handler.rfile.read(length).decode("utf-8"))
-	except (ValueError, UnicodeDecodeError):
+		raw = handler.rfile.read(length)
+		if len(raw) != length:
+			raise api_core.ApiError(400, "bad_request", "incomplete request body")
+		data = json.loads(raw.decode("utf-8"))
+		json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")  # reject non-finite numbers and lone surrogates
+	except (socket.timeout, TimeoutError):
+		raise api_core.ApiError(408, "timeout", "request body timed out")
+	except (ValueError, RecursionError):
 		raise api_core.ApiError(400, "bad_request", "invalid JSON body")
 	if not isinstance(data, dict):
 		raise api_core.ApiError(400, "bad_request", "JSON object required")
 	return data
 
 
+def _project_read(fn, ctx, query, args):
+	"""Resolve the installation before reading any snapshot or looking up a local task or question number."""
+	if len(query["project"]) != 1:
+		raise api_core.ApiError(400, "bad_request", "Choose one project.")
+	key = query["project"][0]
+	if key == "all" or shared.M.PROJECTS and key in shared.M.PROJECTS.rows:
+		return fn(ctx, query, *args)
+	home, rows = machine.catalog()
+	selected = machine.resolve(key, home, rows)
+	if not selected:
+		query.pop("project")
+		return fn(ctx, query, *args)
+	row = rows[selected]
+	if fn is api_reads.get_panels:
+		return dict(machine.aggregate(ctx, query, row), machine_projects=machine.names(home, rows))
+	if fn in (api_reads.get_tasks, api_reads.get_questions, api_reads.get_panel):
+		spec = args[0] if args else "tasks" if fn is api_reads.get_tasks else "questions"
+		return machine.panels(row, [spec])[spec]
+	raise api_core.ApiError(400, "bad_request", "This read is unavailable for an independent project.")
+
+
 def handle(handler, method, ctx):
 	"""Answer one request for the v2 page or API. CTX: server_id, command, write_lock, restarting, shutting_down.
 
 	The caller has already checked the Host header. After a successful restart or shutdown the server is stopped here."""
-	split = urllib.parse.urlsplit(handler.path)
-	route = split.path
 	try:
+		try:
+			split = urllib.parse.urlsplit(handler.path)
+		except ValueError:
+			raise api_core.ApiError(400, "bad_request", "invalid request target")
+		route = split.path
+		if len(split.query) > api_core.MAX_BODY or split.query.count("&") >= 100:
+			raise api_core.ApiError(400, "bad_request", "query too large")
 		if not api_core.owns(route):
 			raise api_core.ApiError(404, "not_found", "not found")
 		if not route.startswith(api_core.PREFIX):
@@ -229,11 +279,11 @@ def handle(handler, method, ctx):
 			return
 		fn, args = _match(method, route[len(api_core.PREFIX):] or "/")
 		index = fn in (get_index, get_index_status, post_index_update)
-		if index and (len(split.query) > api_core.MAX_BODY or (method != "GET" and split.query)):
+		if index and method != "GET" and split.query:
 			raise api_core.ApiError(400, "bad_request", "invalid index query string")
 		if method == "GET":
 			query = urllib.parse.parse_qs(split.query, keep_blank_values=index or fn in (api_reads.get_question_picture, api_reads.get_question_file))
-			data = fn(ctx, query, *args)
+			data = _project_read(fn, ctx, query, args) if "project" in query and not index else fn(ctx, query, *args)
 			if fn in (api_reads.get_question_picture, api_reads.get_question_file):
 				status, body, mime = (200, *data) if fn is api_reads.get_question_picture else data
 				_send(handler, status, body, mime, {"Cross-Origin-Resource-Policy": "same-origin"})
@@ -255,6 +305,8 @@ def handle(handler, method, ctx):
 		if origin and origin not in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
 			raise api_core.ApiError(403, "forbidden", "cross-origin request blocked")
 		body = _read_body(handler)
+		if "project" in urllib.parse.parse_qs(split.query) or any(str(body.get(k, "")).startswith("machine:") for k in ("project", "project_id")):
+			raise api_core.ApiError(400, "bad_request", "Independent projects are read-only. Make changes in the owning project.")
 		call_ctx = dict(ctx)
 		with _index_write() if fn is post_index_update else ctx["write_lock"]:
 			if ctx["restarting"].is_set():
@@ -265,20 +317,24 @@ def handle(handler, method, ctx):
 			finally:	# a secondary write can fail after the ledger committed
 				if fn is not api_views.patch_view_settings:
 					api_core._invalidate()
-			_send_json(handler, status, {"ok": True, "data": data})
 			after = call_ctx.get("after")
 			if after:
-				handler.wfile.flush()
 				ctx["restarting"].set()	# rejects further writes; shutting_down also suppresses the re-exec
 				if after == "shutdown":
 					ctx["shutting_down"].set()
-					threading.Thread(target=handler.server.shutdown, daemon=True).start()
-				else:
-					handler.server.shutdown()
+		try:
+			_send_json(handler, status, {"ok": True, "data": data})
+			if after:
+				handler.wfile.flush()
+		except OSError:
+			return	# the write committed, never try a second response
+		finally:
+			if after:
+				handler.server.shutdown()
 	except api_core.ApiError as err:
 		_send_error(handler, err)
 	except Exception as ex:	# a bad state value must answer with a JSON error, not a closed connection
 		try:
-			_send_error(handler, api_core.ApiError(500, "internal_error", "%s: %s" % (type(ex).__name__, ex)))
+			_send_error(handler, api_core.ApiError(500, "internal_error", api_core.internal_error("request", ex)))
 		except Exception:
 			pass

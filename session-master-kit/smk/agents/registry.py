@@ -5,7 +5,7 @@ import sys
 
 from smk.base.errors import KitError
 from smk.base import timefmt
-from smk.agents import status_files
+from smk.agents import status_files, state as execution
 from smk.session import home
 from smk.session import locking
 from smk.session import master_lock
@@ -44,7 +44,7 @@ def proc_add(owner, pid, what, log=None, status=None, detached=None):
 	os.makedirs(os.path.dirname(running.PROCS), exist_ok=True)
 	with open(master_lock.GUARD, "a+") as g:
 		locking.lock_ex(g)
-		procs = [e for e in running.read_procs() if e["pid"] != pid or not processes.proc_alive(e)]
+		procs = [e for e in running.read_procs() if e.get("kind") == "agent" or e.get("pid") != pid or not processes.proc_alive(e)]
 		procs.append({"project_id": (home.PROJECTS.selected or running.agent_project(owner) or home.PROJECTS.of(processes.proc_cwd(pid) or os.getcwd()) or "home") if home.PROJECTS else "home",
 		              "pid": pid, "lstart": row["start"], "owner": owner, "what": what, "cmd": row["cmd"][:200],
 		              "log": os.path.abspath(log) if log else None, "status": status, "added": timefmt.format_local(),
@@ -70,8 +70,11 @@ def set_status_path(entry, path, rows):
 	root = os.path.abspath(os.path.join(home.REPO, home.TOOLING.get("status_dir", "docs/agent-status")))
 	full = status_files._norm_status(path)
 	if (not full or not full.endswith(".md") or os.path.dirname(full) != root or not os.path.isfile(full)
-	    or os.path.realpath(full) != full or any(other is not entry and status_files._norm_status(other.get("status")) == full
-	                                            for other in rows)):
+	    or any(other is not entry and status_files._norm_status(other.get("status")) == full for other in rows)):
+		return False
+	try:
+		PC.checked_write_path(full)
+	except OSError:
 		return False
 	entry["status"] = path
 	return True
@@ -91,7 +94,7 @@ def infer_tasks(name, what=""):
 	return (nums, src) if nums else ([], None)
 
 
-def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False, tasks=None, work_dir=None, job_kind=None, fresh=False, provider=None, model=None, effort=None, prompt="", brief_path=None, context_limit=None, continues=None, est=None):
+def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False, tasks=None, work_dir=None, job_kind=None, fresh=False, provider=None, model=None, effort=None, prompt="", brief_path=None, context_limit=None, continues=None, est=None, devices=None, *, run_id=None, worker_pid=None, worker_start=None, status_root=None):
 	"""tasks (10.2.0): task numbers the agent works on; kept from an earlier entry of the same agent when not given, else read from the
 	job name or the description (infer_tasks; entry field tasks_from). job_kind: the brief's kind (agent-done default kind).
 	work_dir: absolute path of the agent's work folder (`archive` removes it); kept from an earlier entry when not given.
@@ -100,33 +103,89 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 	Re-registering a finished job starts a new run and supersedes any final status from its previous run.
 	fresh: a new agent continues the job; the agent id and the start time of the earlier entry are not kept."""
 	status = status_files.clean_status_path(status)
+	if status:
+		status_root = status_root or _submod("copies").copy_path(name) or os.environ.get("AGENT_ROOT")
 	me = me or processes.session_pid()
 	if me is None and not quiet:
-		print("agent-add: the owning session process could not be detected; the agent stays RUNNING until its status file ends with STATUS", file=sys.stderr)
+		print("agent-add: the owning session process could not be detected; the agent has no verified worker yet", file=sys.stderr)
 	os.makedirs(os.path.dirname(running.PROCS), exist_ok=True)
 	start, inferred = processes.proc_start_time(me), ([], None) if tasks else infer_tasks(name, what)	# before the guard
 	with open(master_lock.GUARD, "a+") as g:
 		locking.lock_ex(g)
+		if run_id is not None and PC.state_files().load_json(running.PROCS, list)[0] not in ("missing", "ok"):
+			raise KitError("agent-add: cannot verify the process registry")
 		old = running.read_procs()
+		if status:
+			if not status_root:
+				# A later observation or the Agent hook may arrive without the launch environment.
+				status_root = next((e["status_root"] for e in old if e.get("status_root") and (
+					e.get("agent") == name or (by == "agent-hook" and e.get("brief_path")
+					and os.path.basename(e["status"]) == name + ".md"))), None)
+			copied = status_files.copy_status_path(name, status_root, status)
+			status = copied or status_files.validate_status(status, name)
 		prev = [e for e in old if _same_agent(e, name, status, agent_id)]
+		if len(prev) > 1 or (prev and prev[0].get("agent") != name and prev[0].get("agent_id") != name
+		                     and not (by == "agent-hook" and prev[0].get("brief_path"))):
+			raise KitError("agent-add: ambiguous job or status file")
 		procs = [e for e in old if not _same_agent(e, name, status, agent_id)]
+		prior_run = prev[0] if len(prev) == 1 else {}
+		if run_id is not None:
+			if (not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", run_id)
+			    or (prev and (prior_run.get("agent") != name or prior_run.get("run_id") != run_id
+			                 or prior_run.get("owner") != owner or prior_run.get("status") != status
+			                 or prior_run.get("archived") or prior_run.get("done") or prior_run.get("agent_run")))
+			    or any(e.get("run_id") == run_id for e in procs)):
+				raise KitError("agent-add: stale or ambiguous external run")
+			if worker_pid is not None or worker_start is not None:
+				if ((prior_run.get("worker_pid") and (worker_pid, worker_start) != (prior_run["worker_pid"], prior_run.get("worker_lstart")))
+				    or any(e.get("worker_pid") == worker_pid and e.get("worker_lstart") == worker_start
+				           and not (e.get("worker_exit") or e.get("done")) for e in procs)
+				    or processes.identity_state(worker_pid, worker_start) != "alive"):
+					raise KitError("agent-add: worker identity unconfirmed or changed")
+		elif worker_pid is not None or worker_start is not None:
+			raise KitError("agent-add: worker identity requires a run ID")
 		if by == "agent-hook" and prev and prev[0].get("brief_path"):
 			name = prev[0]["agent"]
 		entry = {"kind": "agent", "agent": name, "pid": me, "lstart": start, "owner": owner, "what": what,
 		         "status": status, "added": timefmt.format_local()}
+		if status:
+			full = status_files._norm_status(status)
+			if copied:
+				entry["status_root"] = os.path.abspath(status_root)
+			if by == "agent-hook" or brief_path:
+				folder = os.path.abspath(os.path.join(status_root if copied else home.REPO, home.TOOLING.get("status_dir", "docs/agent-status")))
+				if os.path.dirname(full) != folder or (by == "agent-hook" and prior_run.get("status")):
+					status_files.registered_status(full, prior_run)
+			PC.checked_write_path(full)
 		final = bool(prev and status_files.status_final(status, decorated=True))
 		restarting = bool(prev and (prev[0].get("done") or final))
+		if run_id is not None and restarting:
+			raise KitError("agent-add: cannot reopen a finished run with an observation")
 		aid = agent_id or next((p.get("agent_id") for p in prev if p.get("agent_id") and not fresh), None)
 		if aid:
 			entry["agent_id"] = aid
-		entry["run_id"] = (prev[0].get("run_id") if prev and not fresh and not restarting else None) or os.urandom(12).hex()
+		entry["run_id"] = run_id or (prev[0].get("run_id") if prev and not fresh and not restarting else None) or os.urandom(12).hex()
 		if prev and not fresh and not restarting:
 			entry["added"] = prev[0].get("added", entry["added"])
 			# A task link updates the same run. Keep the launch evidence used by model resolution and liveness checks.
-			for key in ("agent_run", "launcher_pid", "launcher_lstart", "worker_pid", "worker_lstart", "worker_exit",
-			            "log", "followup_from", "requested_model", "observed_model", "launch_effort", "observed_effort"):
+			for key in ("manual_devices", "agent_run", "launcher_pid", "launcher_lstart", "worker_pid", "worker_lstart", "worker_exit",
+			            "worker_rc", "worker_seconds", "worker_tokens", "pending_history", "external", "log", "followup_from", "requested_model", "observed_model", "launch_effort", "observed_effort"):
 				if key in prev[0]:
 					entry[key] = prev[0][key]
+			if entry.get("external") or run_id:
+				for key in ("owner", "pid", "lstart", "by", "model_id"):
+					if key in prior_run:
+						entry[key] = prior_run[key]
+		if run_id:
+			entry["external"] = True
+			if worker_pid is not None:
+				entry.update(worker_pid=worker_pid, worker_lstart=worker_start)
+			if model:
+				entry["observed_model"] = model
+			if effort:
+				entry["observed_effort"] = effort
+		if devices:
+			entry["manual_devices"] = list(dict.fromkeys(entry.get("manual_devices", []) + list(devices)))
 		for key, value in (("provider", provider), ("brief_model", model)):
 			value = value or (prev[0].get(key) if prev and not fresh else None)
 			if value:
@@ -145,6 +204,9 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 		if tl:
 			entry["tasks"] = tl
 		entry["project_id"] = project_for_tasks(tl, prev[0].get("project_id") if prev else None)
+		if entry.get("external") and prev and (entry["project_id"] != prior_run.get("project_id", "home")
+		                                       or name != prior_run.get("agent") or status != prior_run.get("status")):
+			raise KitError("agent-add: external run belongs to a different job or project")
 		jk = job_kind or next((p["job_kind"] for p in prev if p.get("job_kind")), None)
 		if jk:
 			entry["job_kind"] = jk
@@ -166,19 +228,43 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 		for key, value in (("provider", provider), ("brief_model", model), ("job_kind", jk)):
 			if value:
 				entry[key] = value
+		if entry.get("external") and entry == prior_run:
+			return
 		procs.append(entry)
 		if final:
-			status_files._append_agent_restart(status_files.status_abspath(status))
-		running.write_procs(procs)
+			status_files._append_agent_restart(status_files.status_abspath(status), prior_run)
+		if entry.get("external") and entry.get("worker_pid") and run_id:
+			from smk.agents import external
+			external.commit(procs, prior_run, entry)
+		else:
+			running.write_procs(procs)
 	if not quiet:
 		print(f"registered agent {name} of {owner} (session pid {me}): {what}" + (f" (replaced {len(prev)} earlier entry)" if prev else "")
 		      + (" (tasks %s)" % ",".join("T%d" % n for n in tl) if tl else ""))
 	payload = dict(agent=name, owner=owner, what=what, status=status, agent_id=entry.get("agent_id"), replaced=len(prev), status_path=status)
+	if entry.get("external"):
+		payload["run_id"] = entry["run_id"]
 	if tl:
 		payload["tasks"] = tl	# 10.2.0, only when linked (payload of unlinked agents unchanged)
 		if est:
 			payload["est"] = est	# estimate for linked tasks that have none
 	signals.emit("agent_add", **payload)
+
+
+def agent_device(job, name):
+	"""Append one manual device to the current run, or clear its manual tags with None."""
+	with open(master_lock.GUARD, "a+") as g:
+		locking.lock_ex(g)
+		rows = running.read_procs()
+		entry = next((e for e in reversed(rows) if e.get("kind") == "agent" and e.get("agent") == job and not e.get("archived")), None)
+		if not entry or entry.get("done"):
+			raise KitError(f"agent-device: no open agent named {job}")
+		if name is None:
+			entry.pop("manual_devices", None)
+		elif name not in entry.setdefault("manual_devices", []):
+			entry["manual_devices"].append(name)
+		running.write_procs(rows)
+	print(f"{job} manual devices: " + (", ".join(entry.get("manual_devices", [])) or "none"))
 
 
 LEDGER = os.path.join(os.path.dirname(running.PROCS), "token-ledger.jsonl")	# one line per finished agent
@@ -244,15 +330,8 @@ def token_ledger_append(name, row, tasks=None, dedupe=True):
 
 
 def active_agent(e, state=None):
-	"""The dashboard and message writer must agree even when a paused worker's owner is still alive."""
-	foreground = bool(e.get("launcher_pid") and not e.get("worker_exit"))
-	status = status_files.status_last(e.get("status"))
-	return (e.get("kind") == "agent" and not e.get("archived") and not e.get("idle") and
-	        not ("launcher_pid" in e and not foreground) and
-	        (state or agent_state(e)) == "RUNNING" and
-	        str(e.get("state") or "running").upper() in ("RUNNING", "ACTIVE", "WORKING", "IN_PROGRESS") and
-	        not re.match(r"^STATUS:\s*(IDLE|PAUSED|BLOCKED|WAITING|STOPPED|CANCELLED|ARCHIVED)\b", status, re.I) and
-	        (foreground or not status_files.STATUS_FINAL.match(status.upper())))
+	"""Count only verified execution, including a worker waiting for a resource."""
+	return e.get("kind") == "agent" and not e.get("archived") and (state or agent_state(e)) in execution.LIVE
 
 
 def foreground_launcher_alive(e):
@@ -262,19 +341,8 @@ def foreground_launcher_alive(e):
 
 
 def agent_state(e, status_line=None):
-	"""RUNNING (owner session alive, not done), DONE, HANDOFF (stopped at its context limit, a successor continues the job), or ORPHANED
-	(owner session gone before done)."""
-	if foreground_launcher_alive(e):
-		return "RUNNING"
-	if e.get("done") or (status_files.status_final(e.get("status")) if status_line is None else status_files.STATUS_FINAL.match(status_line)):
-		return "DONE"
-	if (status_files.status_handoff(e.get("status")) if status_line is None else re.match(r"STATUS: HANDOFF\b", status_line)):
-		return "HANDOFF"
-	if e.get("worker_exit"):
-		return "DONE"
-	if e.get("pid") is None:	# registered without a session pid (unsupported host): only the status file can end it
-		return "RUNNING"
-	return "RUNNING" if processes.proc_alive(e) else "ORPHANED"
+	"""Project the shared observation onto the legacy state string."""
+	return execution.resolve(e, home.REPO, home.STATE, line=status_line, probe=processes.owner_state)["state"]
 
 
 def tail(path, n=2):

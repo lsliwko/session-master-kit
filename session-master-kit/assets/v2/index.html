@@ -28,24 +28,24 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
 <div class="page" x-cloak x-show="meta">
 <header class="navbar navbar-expand-md d-print-none" id="top" :class="menuOpen && 'menu-open'">
   <div class="container-fluid gap-2 flex-wrap">
-    <span class="navbar-brand" x-text="'Session Master Kit — ' + meta.project"></span>
+    <span class="navbar-brand" x-text="machineKey ? 'Session Master Kit' : 'Session Master Kit — ' + meta.project"></span>
     <span class="badge bg-secondary-lt text-wrap text-start" id="kit-badge" title="Kit version loaded by the server, its repository and the time of the shown data"><span x-text="'kit ' + meta.kit_version"></span> · <a :href="meta.repository_url" target="_blank" rel="noopener" class="text-break" x-text="meta.repository_url"></a><span x-show="generatedAt" x-text="' · ' + generatedAt"></span></span>
     <span class="badge bg-danger-lt" x-show="error || !online" title="The last request failed; the page shows the last data it received" x-text="error || 'server not reachable'">server not reachable</span>
-    <span class="badge bg-warning-lt" role="status" x-show="restartError" x-text="restartError" title="The dashboard kept its previous server after a restart failed"></span>
+    <span class="badge bg-warning-lt" role="status" x-show="restartError" x-text="restartError" title="The current server is still running"></span>
     <span class="d-inline-flex gap-1 align-items-center" x-show.important="newVersion">
       <span class="badge bg-warning-lt" role="status" title="The dashboard page or server has changed">New version available</span>
       <button type="button" class="btn btn-sm" :disabled="reloadBlocked()" @click="reloadVersion(true)">Reload</button>
     </span>
     <button type="button" class="btn btn-sm menu-toggle" @click="menuOpen = !menuOpen" :aria-expanded="menuOpen" aria-controls="top" aria-label="Header controls" title="Header controls">☰</button>
     <div class="ms-auto d-flex gap-2 align-items-center flex-wrap">
-      <button class="btn btn-sm btn-success" x-show="kitUpdate && kitUpdate.available" @click="upgrade()" :disabled="busy || (kitUpdate && kitUpdate.task_id)"
+      <button class="btn btn-sm btn-success" x-show="!machineKey && kitUpdate && kitUpdate.available" @click="upgrade()" :disabled="busy || (kitUpdate && kitUpdate.task_id)"
               x-text="kitUpdate && kitUpdate.task_id ? 'Upgrade queued · T' + kitUpdate.task_id : 'Upgrade to ' + (kitUpdate ? kitUpdate.latest : '')"></button>
-      <select class="form-select form-select-sm project-select" aria-label="Project for all panels" title="Set the project on all panels" x-effect="syncProjectSelect($el)" @change="setGlobalProject($event.target.value)"><option value="">All projects</option></select>
+      <select class="form-select form-select-sm project-select" x-show="!machineKey" aria-label="Project for all panels" title="Set the project on all panels" x-effect="syncProjectSelect($el)" @change="setGlobalProject($event.target.value)"><option value="">All projects</option></select>
       <select class="form-select form-select-sm w-auto" aria-label="Refresh interval" :value="refreshInterval()" @change="layout.refresh = Number($event.target.value); saveLayout()">
-        <option value="0">Refresh off</option><option value="5">5 s</option><option value="10">10 s</option>
-        <option value="30">30 s</option><option value="60">60 s</option><option value="300">5 min</option>
+        <option value="0">Refresh off</option><option value="5" x-text="fmtSeconds(5)"></option><option value="10" x-text="fmtSeconds(10)"></option>
+        <option value="30" x-text="fmtSeconds(30)"></option><option value="60" x-text="fmtSeconds(60)"></option><option value="300">5 min</option>
       </select>
-      <div class="dropdown">
+      <div class="dropdown" x-show="!machineKey">
         <button class="btn btn-sm dropdown-toggle" data-bs-toggle="dropdown" data-bs-auto-close="outside">Panels</button>
         <div class="dropdown-menu dropdown-menu-end">
           <template x-for="p in PANELS" :key="p.id">
@@ -56,22 +56,73 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         </div>
       </div>
       <button class="btn btn-sm" @click="refresh()">Refresh</button>
-      <button type="button" class="btn btn-sm tour-button" @click="startTour($event)" aria-label="Start the guided tour" title="A short guided tour of the dashboard"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/></svg><span class="tour-label">Tour</span></button>
+      <button type="button" class="btn btn-sm tour-button" x-show="!machineKey" @click="startTour($event)" aria-label="Start the guided tour" title="A short guided tour of the dashboard"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/></svg><span class="tour-label">Tour</span></button>
       <div class="dropdown">
         <button class="btn btn-sm dropdown-toggle" data-bs-toggle="dropdown" aria-label="Menu: theme, restart, shutdown">Menu</button>
         <div class="dropdown-menu dropdown-menu-end">
           <button class="dropdown-item" @click="toggleTheme()" :title="'Switch to ' + (theme === 'dark' ? 'light' : 'dark') + ' theme'" x-text="theme === 'dark' ? 'Light theme' : 'Dark theme'"></button>
           <div class="dropdown-divider"></div>
-          <button class="dropdown-item" @click="restart()" :disabled="busy">Restart</button>
-          <button class="dropdown-item text-danger" @click="shutdown()" :disabled="busy">Shutdown</button>
+          <button class="dropdown-item" @click="restart()" :disabled="busy || machineKey">Restart</button>
+          <button class="dropdown-item text-danger" @click="shutdown()" :disabled="busy || machineKey">Shutdown</button>
         </div>
       </div>
     </div>
   </div>
 </header>
 
+<div class="container-fluid py-2" x-show="machineKey || machineOptions().length > 1">
+  <div class="d-flex flex-wrap gap-2 align-items-center">
+    <label for="machine-project" class="form-label m-0">Machine project</label>
+    <div class="machine-select form-select position-relative w-auto mw-100 text-wrap text-break">
+      <span aria-hidden="true" x-text="machineName()"></span>
+      <select id="machine-project" class="position-absolute top-0 start-0 w-100 h-100 opacity-0 cursor-pointer"
+              @change="switchMachine($event.target.value)">
+        <template x-for="p in machineOptions()" :key="p.id">
+          <option :value="p.id" :selected="p.id === (machineKey || meta.machine_home)" x-text="p.label"></option>
+        </template>
+      </select>
+    </div>
+    <span class="badge bg-blue-lt" x-show="machineKey" title="Edit in the owning project">Read only</span>
+    <template x-if="machineData"><div class="d-flex gap-2 align-items-center flex-wrap text-break" x-data="{ master: () => machineData.context.data.master }">
+      <span class="text-secondary">Master</span>
+      <strong x-text="master().name || 'None'"></strong>
+      <span class="badge" :class="master().alive ? 'bg-green-lt' : 'bg-secondary-lt'" title="Selected project's master status" x-text="master().alive ? 'Active' : master().state === 'unknown' ? 'Unknown' : 'Offline'"></span>
+      <span class="text-secondary" x-text="master().provider"></span>
+    </div></template>
+  </div>
+</div>
+<section class="container-fluid py-2" x-show="machineKey" aria-label="Project work">
+  <p role="status" x-show="!machineData" x-text="error || 'Loading project…'"></p>
+  <template x-if="machineData"><div class="row g-3">
+    <template x-for="kind in ['questions', 'tasks']" :key="kind">
+      <div class="col-12 col-lg-6" x-data="{ rows: () => machineData[kind].data, prefix: kind === 'tasks' ? 'T' : 'Q' }">
+        <div class="card">
+          <div class="card-body border-bottom d-flex align-items-center gap-2">
+            <h2 class="card-title mb-0" x-text="kind === 'tasks' ? 'Open tasks' : 'Open questions'"></h2>
+            <span class="badge bg-blue-lt" :title="'Number of open ' + kind" x-text="rows().open.length"></span>
+          </div>
+          <template x-for="group in ['open', kind === 'tasks' ? 'recent_done' : 'other']" :key="group">
+            <div class="list-group list-group-flush">
+              <p class="text-secondary m-3" x-show="group === 'open' && !rows()[group].length" x-text="'No open ' + kind"></p>
+              <h3 class="subheader m-3" x-show="group !== 'open' && rows()[group].length" x-text="kind === 'tasks' ? 'Recently completed' : 'Other questions'"></h3>
+              <template x-for="item in rows()[group]" :key="item.id">
+                <div class="list-group-item text-break">
+                  <strong class="text-primary me-2" x-text="prefix + item.id"></strong><strong x-text="item.title"></strong>
+                  <p class="mt-1 mb-1" x-text="item.task || item.question"></p>
+                  <p class="mb-1" x-show="item.answer || item.result" x-text="item.answer || item.result"></p>
+                  <span class="text-secondary small" x-text="item.status"></span>
+                </div>
+              </template>
+            </div>
+          </template>
+        </div>
+      </div>
+    </template>
+  </div></template>
+</section>
+
 <!-- What waits for the user, what runs, the lowest quota and the inbox; each button leads to its panel. -->
-<nav class="needs-strip container-fluid" aria-label="Overview" x-data="{ o: () => overview() }" x-show="generatedAt" x-effect="document.title = tabTitle()">
+<nav class="needs-strip container-fluid" aria-label="Overview" x-data="{ o: () => overview() }" x-show="!machineKey && generatedAt" x-effect="document.title = tabTitle()">
   <strong x-text="o().needs === 0 ? 'Nothing needs you' : 'Needs you'"></strong>
   <button type="button" class="btn btn-sm" @click="goToQuestions()" title="Questions that wait for your answer"><i class="needs-dot" :class="o().unreadQuestions && 'bg-orange'"></i><span x-text="countText(o().questions, 'open question', 'open questions')"></span></button>
   <button type="button" class="btn btn-sm" x-show="o().answers" @click="goToQuestions()"><i class="needs-dot bg-green"></i><span x-text="countText(o().answers, 'answer to read', 'answers to read')"></span></button>
@@ -82,7 +133,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
   <button type="button" class="btn btn-sm" @click="openInbox()" title="Opens the inbox: all messages to the master session, read and unread"><i class="needs-dot" :class="o().inbox && 'bg-azure'"></i><span x-text="'Inbox: ' + (o().inbox ?? '—') + ' unread'"></span></button>
 </nav>
 
-<div class="page-body"><div class="container-fluid">
+<div class="page-body" x-show="!machineKey"><div class="container-fluid">
 <div class="alert alert-danger mb-0 rounded-0" role="alert" x-show="!online && generatedAt" x-text="'Server not reachable. The page shows the data of ' + generatedAt + '.'"></div>
 <div class="alert alert-info" x-show="online && !generatedAt">Loading data. The first load after a start reads every session transcript and can take up to a minute.</div>
 <div class="panel-grid" id="grid">
@@ -111,8 +162,9 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         <div class="list-group list-group-flush">
         <template x-for="a in limited(c().subagents, 'context', 'subagentsLimit', 5)" :key="a.name"><div class="list-group-item px-0 cursor-pointer" @click="openAgent(a)" title="Show messages and recent output">
           <div class="d-flex gap-2 align-items-baseline flex-wrap"><a href="#" class="fw-bold text-break" @click.prevent.stop="openAgent(a)" x-text="projectTag(a) + a.name"></a><span class="small text-secondary" x-text="agentMeta(a)"></span>
-            <span class="badge bg-orange-lt" x-show="a.state === 'RUNNING' && !(a.tasks || []).length" title="No task linked">Unassigned</span>
-            <span class="badge ms-auto" :class="'bg-' + (a.state === 'RUNNING' ? 'blue' : 'secondary') + '-lt'" :title="hint('process', a.state)" x-text="cap(a.state)"></span></div>
+            <span class="badge bg-orange-lt" x-show="['RUNNING', 'WAITING', 'FINISHING'].includes(a.state) && !(a.tasks || []).length" title="No task linked">Unassigned</span>
+            <template x-for="device in (a.devices || [])" :key="device"><span class="badge device-chip" title="Device in use" x-text="'Device: ' + device"></span></template>
+            <span class="badge ms-auto" :class="'bg-' + (['RUNNING', 'WAITING', 'FINISHING'].includes(a.state) ? 'blue' : 'secondary') + '-lt'" :title="hint('process', a.state)" x-text="cap(a.state)"></span></div>
           <div role="progressbar" :aria-label="'Context used by ' + a.name" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="Math.round(a.pct || 0)" class="progress progress-sm my-1" :title="fmtK(a.last_tokens) + ' / ' + fmtK(a.cap)"><div class="progress-bar" :class="a.last_tokens >= a.cap ? 'bg-danger' : a.last_tokens >= a.soft ? 'bg-warning' : 'bg-success'" :style="'width:' + (a.pct || 0) + '%'"></div></div>
           <div class="small text-secondary" x-text="'Started ' + (fmtStart(a.start) || '—') + ' · span ' + fmtDur(a.duration_s) + ' · active ' + activeText(a)"></div>
           <div class="small text-secondary"><span x-text="contextText(a) + (a.tokens_total ? ' · ' + tokensText(a) : '')"></span>
@@ -301,14 +353,23 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         <template x-for="p in meta.providers" :key="p.id"><option :value="p.id" :selected="p.id === opt('tasks','onlyProvider','')" x-text="'Only ' + p.label"></option></template></select>
       <button class="btn btn-sm btn-primary" @click="openTaskForm(null)">+ Add task</button>
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'tasks' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+  <template x-if="d('tasks')?.verification"><div class="execution-check" x-data="{ check: () => d('tasks').verification }">
+    <time x-text="check().last_verified ? 'Last verified ' + new Date(check().last_verified * 1000).toLocaleString() : 'Not verified yet'"></time>
+    <strong x-show="check().last_verified && (check().stale || now / 1000 - check().last_verified > 120)">Stale</strong>
+    <details x-show="check().drift.length"><summary><strong x-text="'Drift · ' + check().drift.length"></strong></summary>
+      <template x-for="(item, i) in check().drift" :key="i"><div x-text="[item.task ? 'T' + item.task : '', item.agent, item.reason].filter(Boolean).join(' · ')"></div></template>
+    </details>
+  </div></template>
   <template x-if="d('tasks')?.task_loop"><div class="px-3 pt-2 small text-secondary" x-data="{ loop: () => d('tasks').task_loop }">
     <div x-text="'Project agent limit: ' + loop().label + (loop().reason ? ' · ' + loop().reason : '')"></div>
-    <template x-for="r in (loop().recurring || [])" :key="r.id"><div x-text="'Recurring ' + r.id + ': ' + r.state + (r.task ? ' · T' + r.task + ' open' : '') + (r.next_text ? ' · next ' + r.next_text : '')"></div></template>
+    <template x-for="r in (loop().recurring || [])" :key="r.id"><div x-text="'Recurring ' + r.id + ': ' + r.state + (r.task ? ' · T' + r.task + ' open' : '') + (r.error ? ' · ' + r.error + ' (' + r.failures + ')' : '') + (r.next_text ? ' · next ' + r.next_text : '')"></div></template>
     <template x-for="line in loop().hints" :key="line"><div><template x-for="(p, i) in questionParts(line)" :key="i"><span><span x-show="!p.question" x-text="p.text"></span><a href="#" class="question-project" x-show="p.question" title="Open the question and answer it" @click.prevent="openQuestion(p.question)" x-text="p.question && questionRef(p.question)"></a></span></template></div></template>
   </div></template>
   <div class="task-filter" x-show="d('tasks')">
     <div class="btn-list" role="group" aria-label="Task state" x-data="{ n: () => taskCounts() }">
       <template x-for="g in TASK_GROUPS" :key="g.id"><button type="button" class="btn btn-sm" :class="taskFilter() === g.id && 'active'" :aria-pressed="taskFilter() === g.id" :title="g.hint" @click="setOpt('tasks','group',g.id)" x-text="g.label + ' (' + n()[g.id] + ')'"></button></template></div>
+    <label class="form-check form-switch mb-0"><input type="checkbox" role="switch" class="form-check-input" :checked="!opt('tasks','showRecent',true)"
+      @change="setOpt('tasks','showRecent',!$event.target.checked)"><span class="form-check-label">Show non-closed only</span></label>
     <input type="search" class="form-control form-control-sm" placeholder="Search tasks" aria-label="Search tasks" title="Number, title, project, category, note or agent" x-model="taskQuery">
     <div class="small text-secondary" x-show="tasksHiddenText()"><span x-text="tasksHiddenText()"></span> · <a href="#" @click.prevent="showAllTasks()">Show all</a></div>
   </div>
@@ -318,15 +379,24 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         <div class="d-flex gap-2 align-items-start flex-wrap">
           <a href="#" class="fw-bold" @click.prevent="openTask(t.id)" x-text="'T' + t.id + ' ' + t.title"></a>
           <span class="badge" :class="'bg-' + taskStateColor(t) + '-lt'" :title="t.block_reason || t.waits_for || hint('state', t.state)">
-            <span x-text="taskStateLabel(t)"></span><template x-for="(ref, i) in (t.blocked_by || [])" :key="ref">
-              <span><span x-text="i ? ', ' : ' '"></span><a x-show="dependencyId(ref)" :href="'#' + ref" :title="ref[0] === 'Q' ? questionRef(dependencyId(ref)) : ref" @click.prevent="openDependency(ref)" x-text="ref"></a><span x-show="!dependencyId(ref)" x-text="ref"></span></span>
-            </template>
+            <span x-text="t.untracked_block && !(t.linked_questions || []).some(q => q.state === 'open') ? 'Blocked: no dependency, no agent' : t.blocked_by?.length ? 'Blocked' : taskStateLabel(t)"></span>
           </span>
+          <template x-for="dep in (t.dependencies || [])" :key="dep.ref">
+            <span class="badge text-wrap" :class="dep.state === 'open' ? 'bg-purple-lt' : 'bg-green-lt'" :title="dep.state === 'open' ? 'This dependency blocks the task' : 'This dependency is resolved'">
+              <span x-show="dep.state === 'open'">Waiting for </span>
+              <a x-show="dependencyId(dep.ref)" :href="'#' + dep.ref" :title="dep.ref[0] === 'Q' ? questionRef(dependencyId(dep.ref)) : dep.ref" @click.prevent="openDependency(dep.ref)" x-text="dep.ref"></a>
+              <span x-show="!dependencyId(dep.ref)" x-text="dep.ref"></span>
+              <span x-text="' (' + dep.state + ')'"></span>
+            </span>
+          </template>
+          <span class="badge bg-green-lt" x-show="t.ready" title="No dependencies block this task">Ready</span>
           <span class="badge" :class="'bg-' + prioColor(t.importance) + '-lt'" :title="hint('priority', t.importance)" x-text="cap(t.importance)"></span>
           <span class="badge bg-azure-lt" x-show="t.override_provider || t.override_model" title="Preferred provider and model" x-text="[t.override_provider, t.override_model].filter(Boolean).join(' · ')"></span>
           <span class="badge" :class="t.only_provider_blocked ? 'bg-red-lt' : 'bg-purple-lt'" x-show="t.only_provider" :title="t.only_provider_blocked ? 'Blocked: ' + t.only_provider_blocked : 'Only this provider may run the task'" x-text="'Only ' + providerLabel(t.only_provider)"></span>
           <span class="badge bg-secondary-lt" x-show="showCategory(t)" title="Category of the task" x-text="catLabel(t.category)"></span>
           <template x-for="m in t.view.models" :key="m.label"><span class="badge" :class="m.strong ? 'bg-orange-lt' : 'bg-indigo-lt'" :title="m.title || 'Model that worked on the task'" x-text="m.label"></span></template>
+          <template x-for="w in (t.live_workers || [])" :key="w.agent"><span class="badge device-chip" :title="w.run_id || w.agent" x-text="w.agent + ' · ' + cap(w.state) + (w.wait ? ' · ' + w.wait.resource : '')"></span></template>
+          <template x-for="device in (t.devices || [])" :key="device"><span class="badge device-chip" title="Device used by a running agent" x-text="'Device: ' + device"></span></template>
           <template x-for="c in t.view.chips" :key="c"><span class="badge bg-secondary-lt" :title="chipHint(c)" x-text="cap(c)"></span></template>
           <div class="ms-auto btn-list flex-nowrap">
             <button class="btn btn-sm" x-show="can(t,'start')" @click="taskAction(t.id,'start')" :disabled="busy">Start</button>
@@ -399,15 +469,24 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <template x-for="(q, i) in group.rows" :key="q.id"><div class="list-group-item px-0 pb-2 d-flex gap-2 align-items-start" :class="group.topic && i === 0 ? 'pt-0' : 'pt-2'">
         <div class="flex-fill question-row"><a href="#" class="fw-bold" @click.prevent="openQuestion(q.id)" x-text="'Q' + q.id + ' ' + q.title"></a>
           <span x-show="q.answer_handled === false" class="badge bg-yellow-lt" title="Clears when the master records action on the answer">not handled yet</span>
-          <span x-show="q.has_pictures" role="img" aria-label="Has pictures" title="Has pictures">🖼</span>
+          <a href="#" x-show="q.has_pictures" @click.prevent="openQuestion(q.id)" :aria-label="'View pictures for Q' + q.id" title="View pictures">🖼</a>
           <div class="small"><span class="text-secondary">Project </span><strong class="question-project" x-text="questionProject(q)"></strong>
             <span class="text-secondary" x-text="' · Conversations (' + q.exchange_count + ')'"></span></div>
           <div class="small text-secondary"><span x-text="[q.starter === 'author' ? 'From you' : 'From master', (q.asked || '').replace(/^(.+) \(last: \1\)$/, '$1'), q.default ? 'default: ' + q.default : ''].filter(Boolean).join(' · ')"></span><template x-for="(n, i) in (q.tasks || [])" :key="n"><span><span x-text="i ? ' ' : ' · '"></span><a :href="'#T' + n" @click.prevent.stop="openTask(n)" x-text="'T' + n"></a></span></template></div>
-          <div class="small pre-wrap" x-show="q.turn === 'author'" x-text="q.display_question ?? q.question"></div>
+          <template x-if="q.turn === 'author'"><div x-data="questionPreview" x-effect="setPreviewLines(d('questions')?.preview_lines || 4)">
+            <div class="small question-preview" :id="'question-preview-' + q.id" :class="{ 'question-preview-collapsed': !expanded }" :style="{ '--question-preview-lines': lines }">
+              <div class="pre-wrap" x-ref="previewText" x-text="expanded ? (q.display_question ?? q.question) : (q.preview_question ?? q.display_question ?? q.question)"></div>
+            </div>
+            <button type="button" class="btn btn-link btn-sm px-0 py-0" x-show="isTruncated(q)"
+                    :aria-expanded="expanded" :aria-controls="'question-preview-' + q.id" @click="expanded = !expanded" x-text="expanded ? 'Show less' : 'Show more'"></button>
+            <div class="btn-list mt-1 question-preview-options" x-show="isTruncated(q) && (q.options || []).length">
+              <template x-for="o in (q.options || [])" :key="o"><button type="button" class="btn btn-sm" :title="o" :aria-label="'Choose ' + o" @click="openQuestion(q.id, o)" x-text="o.length > 42 ? o.slice(0, 40) + '…' : o"></button></template>
+            </div>
+          </div></template>
           <div class="small" x-show="(q.blocking_tasks || []).length">Blocks
             <template x-for="(n, i) in (q.blocking_tasks || [])" :key="n"><span><span x-text="i ? ', ' : ''"></span><a href="#" @click.prevent="openTask(n)" x-text="'T' + n"></a></span></template>
           </div></div>
-        <button type="button" class="btn btn-sm px-2 flex-shrink-0" x-show="q.can_bookmark" :disabled="busy"
+        <button type="button" class="btn question-bookmark flex-shrink-0" x-show="q.can_bookmark" :disabled="busy"
                 :aria-label="'Bookmark Q' + q.id" :aria-pressed="q.bookmarked" :class="q.bookmarked ? 'btn-primary' : 'btn-ghost-secondary'"
                 :title="q.bookmarked ? 'Remove bookmark' : 'Add bookmark'" @click="toggleQuestionBookmark(q)" x-text="q.bookmarked ? '★' : '☆'"></button>
         <div class="question-state d-flex flex-column gap-1 align-items-end">
@@ -450,7 +529,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
     <tbody><template x-for="(r, i) in (d('models') ? d('models').rows : [])" :key="i"><tr>
       <td x-text="r.provider + ' / ' + r.model"></td><td x-text="r.kind"></td><td x-text="r.runs"></td><td x-text="r.judged"></td>
       <template x-for="k in ['good','fixed','partial','bad']" :key="k"><td x-text="r.judged ? Math.round(100 * r.shares[k]) + '%' : '–'"></td></template>
-      <td x-text="r.median_tokens ?? '–'"></td><td x-text="r.median_seconds ?? '–'"></td><td x-text="r.notes.join(' · ')"></td>
+      <td x-text="r.median_tokens ?? '–'"></td><td x-text="fmtSeconds(r.median_seconds, false)"></td><td x-text="r.notes.join(' · ')"></td>
     </tr></template></tbody></table>
     <div class="small text-secondary px-3 py-2">Record a verdict with <code>master.py agent-done JOB --result good|fixed|partial|bad</code>.</div>
   </div></div>
@@ -463,9 +542,24 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <label class="form-check m-0"><input type="checkbox" class="form-check-input" :checked="runningOnly()" @change="setOpt('processes','runningOnly',$event.target.checked)"><span class="form-check-label">Running only</span></label>
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'processes' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body p-0">
+    <template x-for="item in (d('processes')?.worker_capacity || [])" :key="item.device"><div class="d-flex flex-wrap align-items-center gap-2 px-3 py-1">
+      <span class="badge device-chip" :title="'Worker capacity on ' + item.device" x-text="item.label"></span><span class="small" x-text="item.used + ' / ' + item.max_workers + ' worker slots used'"></span>
+      <span class="badge bg-orange-lt" x-show="item.paused" title="No new workers can start on this device">Device paused</span>
+    </div></template>
+    <template x-for="item in (d('processes')?.busy_devices || [])" :key="item.device"><div class="d-flex flex-wrap align-items-center gap-2 px-3 py-1">
+      <span class="badge device-chip" title="Device in use" x-text="'Busy: ' + item.device"></span><span class="small text-break" x-text="item.agents.join(', ')"></span>
+    </div></template>
     <table class="table table-sm table-striped card-table mb-0"><thead class="sticky-top"><tr><th>Kind</th><th>Name</th><th>State</th><th>What</th></tr></thead>
       <tbody><template x-for="(r, i) in limited(processesShown(), 'processes')" :key="i"><tr>
-        <td x-text="r.kind"></td><td x-text="projectTag(r) + r.name"></td><td><span class="badge" :class="r.state === 'RUNNING' ? 'bg-blue-lt' : 'bg-secondary-lt'" :title="hint('process', r.state)" x-text="cap(r.state)"></span>
+        <td x-text="r.kind"></td><td><span x-text="projectTag(r) + r.name"></span>
+          <div class="small text-break" x-show="r.run_id" x-text="[(r.tasks || []).map(n => 'T' + n).join(', '), r.run_id].filter(Boolean).join(' · ')"></div>
+          <template x-for="device in (r.devices || [])" :key="device"><span class="badge device-chip" title="Device in use" x-text="'Device: ' + device"></span></template>
+          <template x-for="w in (r.workers || [])" :key="w.id"><div class="ms-3 mt-1 small">
+            <span x-text="(w.label || 'Worker') + ' · ' + w.id"></span> <span class="badge device-chip" title="Device assigned to this worker" x-text="w.device"></span> <strong x-text="w.state"></strong>
+          </div></template></td>
+        <td><span class="badge" :class="['RUNNING', 'WAITING', 'FINISHING'].includes(r.state) ? 'bg-blue-lt' : 'bg-secondary-lt'" :title="hint('process', r.state)" x-text="cap(r.state)"></span>
+          <div class="small" x-show="r.reason" x-text="r.reason"></div>
+          <div class="small" x-show="r.heartbeat_age != null" x-text="'Heartbeat ' + r.heartbeat_age + ' s ago'"></div>
           <span class="badge bg-orange-lt" x-show="r.unassigned" title="No task linked">Unassigned</span></td><td><span x-text="r.what"></span><span class="small text-secondary" x-show="r.effort" x-text="' · effort ' + r.effort"></span></td></tr></template></tbody></table>
     <div class="small text-secondary px-3 py-2" x-show="d('processes') && !processesShown().length" x-text="processesDone().length ? 'No running processes.' : 'No processes.'"></div>
     <div class="small text-secondary px-3 py-2" x-show="limitText(processesShown(), 'processes', 'processes')"><span x-text="limitText(processesShown(), 'processes', 'processes')"></span> · <a href="#" @click.prevent="openModal('panel', { pid: 'processes' })">⚙ settings</a></div>
@@ -473,7 +567,10 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <summary class="text-secondary px-3 py-2" x-text="'Finished (' + processesDone().length + ')'"></summary>
       <table class="table table-sm table-striped card-table mb-0"><thead class="sticky-top"><tr><th>Kind</th><th>Name</th><th>State</th><th>What</th></tr></thead>
         <tbody><template x-for="(r, i) in limited(processesDone(), 'processes')" :key="i"><tr>
-          <td x-text="r.kind"></td><td x-text="projectTag(r) + r.name"></td><td><span class="badge bg-secondary-lt" :title="hint('process', r.state)" x-text="cap(r.state)"></span></td><td><span x-text="r.what"></span><span class="small text-secondary" x-show="r.effort" x-text="' · effort ' + r.effort"></span></td></tr></template></tbody></table>
+          <td x-text="r.kind"></td><td><span x-text="projectTag(r) + r.name"></span>
+            <template x-for="w in (r.workers || [])" :key="w.id"><div class="ms-3 mt-1 small">
+              <span x-text="(w.label || 'Worker') + ' · ' + w.id"></span> <span class="badge device-chip" title="Device assigned to this worker" x-text="w.device"></span> <strong x-text="w.state"></strong>
+            </div></template></td><td><span class="badge bg-secondary-lt" :title="hint('process', r.state)" x-text="cap(r.state)"></span></td><td><span x-text="r.what"></span><span class="small text-secondary" x-show="r.effort" x-text="' · effort ' + r.effort"></span></td></tr></template></tbody></table>
       <div class="small text-secondary px-3 py-2" x-show="limitText(processesDone(), 'processes', 'finished processes')"><span x-text="limitText(processesDone(), 'processes', 'finished processes')"></span> · <a href="#" @click.prevent="openModal('panel', { pid: 'processes' })">⚙ settings</a></div>
     </details>
   </div></div>
@@ -523,7 +620,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           <td class="text-nowrap" x-text="fmtStart(r.time)"></td>
           <td x-text="({local_pack: 'Local pack', ci_pack: 'CI pack', ci_job: 'CI job'})[r.source]"></td>
           <td class="text-break"><span x-text="projectTag(r) + r.name"></span><span class="small text-secondary ms-1" x-text="r.workflow || [r.platform, r.python && 'Python ' + r.python].filter(Boolean).join(' · ')"></span></td>
-          <td class="text-nowrap" x-text="r.duration_s.toFixed(r.duration_s < 60 ? 2 : 1) + ' s'"></td>
+          <td class="text-nowrap" x-text="fmtSeconds(r.duration_s)"></td>
           <td><span x-text="r.result"></span><span class="small text-secondary ms-1" x-show="r.counts" x-text="r.counts ? r.counts.pass + ' pass · ' + r.counts.fail + ' fail · ' + r.counts.skip + ' skip' : ''"></span></td>
         </tr></template></tbody></table>
     </div></template>
@@ -948,16 +1045,16 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <div class="alert alert-danger" role="alert" x-show="modal.error || modal.pollError" x-text="modal.error || modal.pollError"></div>
       <template x-if="modal.chat"><section class="border-top py-3">
         <h4 class="mb-1">Messages</h4>
-        <div class="small text-secondary mb-2" id="agent-route" x-text="!modal.chat.running ? 'This run is no longer active.' :
+        <div class="small text-secondary mb-2" id="agent-route" x-text="!(modal.chat.can_send ?? modal.chat.running) ? 'This run cannot receive messages.' :
           modal.chat.mode === 'live' ? 'The master can forward your message during this run using ' + modal.chat.tool + '.' :
           modal.chat.automatic ? 'Your message will be sent as a follow-up when this run ends.' :
           'The master can forward your message after this run ends if the original session can resume.'"></div>
         <div class="small text-warning mb-2" role="status" x-show="!modal.chat.master_online && !modal.chat.automatic">Master offline. Messages wait in the queue.</div>
-        <div class="d-flex gap-2 align-items-end" x-show.important="modal.chat.running || modal.text">
+        <div class="d-flex gap-2 align-items-end" x-show.important="(modal.chat.can_send ?? modal.chat.running) || modal.text">
           <textarea class="form-control" rows="2" maxlength="4000" aria-label="Message to agent" aria-describedby="agent-route"
             placeholder="Write a message…" x-model="modal.text" :disabled="modal.sending"
             @keydown.ctrl.enter.prevent="sendAgentMessage()" @keydown.meta.enter.prevent="sendAgentMessage()"></textarea>
-          <button class="btn btn-primary" @click="sendAgentMessage()" :disabled="modal.sending || !modal.chat.running || modal.pollError || !modal.text.trim()" x-text="modal.sending ? 'Sending…' : 'Send'"></button>
+          <button class="btn btn-primary" @click="sendAgentMessage()" :disabled="modal.sending || !(modal.chat.can_send ?? modal.chat.running) || modal.pollError || !modal.text.trim()" x-text="modal.sending ? 'Sending…' : 'Send'"></button>
         </div>
         <div class="d-flex flex-column gap-2 agent-history" role="log" aria-label="Sent messages" :class="modal.chat.messages.length && 'mt-3'">
           <template x-for="msg in modal.chat.messages.slice().reverse()" :key="msg.id">
@@ -975,7 +1072,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       </section></template>
       <div class="border-top pt-3" x-show="modal.output || modal.chat?.running">
         <h4 class="mb-1">Recent output</h4>
-        <div class="small text-secondary mb-1" x-text="modal.outputError || (modal.output ? 'Source: ' + modal.output.source + (modal.output.truncated ? ' (recent lines only)' : '') + ' · ' + modal.output.generated_at + (modal.chat?.running ? ' · updates every 3 s' : '') : 'Loading…')"></div>
+        <div class="small text-secondary mb-1" x-text="modal.outputError || (modal.output ? 'Source: ' + modal.output.source + (modal.output.truncated ? ' (recent lines only)' : '') + ' · ' + modal.output.generated_at + (modal.chat?.running ? ' · updates every ' + fmtSeconds(3) : '') : 'Loading…')"></div>
         <pre class="console mb-0" x-text="modal.output ? modal.output.lines.join('\n') : ''"></pre>
       </div></div>
   </div></template>

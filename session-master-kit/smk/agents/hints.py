@@ -47,7 +47,7 @@ def code_agents(paths=()):
 			names.add(os.path.splitext(b)[0])
 	out = []
 	for e in running.read_procs():
-		if e.get("kind") != "agent" or e.get("archived") or registry.agent_state(e) != "RUNNING":
+		if e.get("kind") != "agent" or e.get("archived") or registry.agent_state(e) not in registry.execution.RESERVED:
 			continue
 		txt = _agent_texts(e)
 		hit = sorted(n for n in names if re.search(r"(?<![\w$])" + re.escape(n) + r"(?![\w$])", txt))
@@ -83,7 +83,7 @@ def build_hint():
 	try:
 		r = subprocess.run(list(cmd), cwd=home.REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
 	except Exception as ex:
-		print("build: check failed to run (%s)" % ex)
+		print("build: check failed to run (%s)" % PC.subprocess_error(ex))
 		return
 	if r.returncode == 1:
 		first = (r.stdout.decode("utf-8", "replace").strip().splitlines() or ["stale"])[0][:160]

@@ -49,7 +49,7 @@ def t_add(task, title, source="user", added=None, category=None, batch=None, pro
 	if only_provider and not use_ledger:
 		raise KitError("--only-provider needs the ledger: run `master.py ledger-import` once")
 	if after is not None and not places.ledger_mode():
-		raise KitError("--after needs the ledger: run `master.py ledger-import` once")
+		raise KitError("--on or --after needs the ledger: run `master.py ledger-import` once")
 	d = added or timefmt.format_local(fmt="%Y-%m-%d")
 	if use_ledger:
 		ev = {"kind": "t", "id": None, "event": "add", "title": title, "added": d, "source": source, "project": project, "text": task, **owner}
@@ -154,7 +154,8 @@ def t_list(show_all=False, full=False, project=None, paused_only=False, unassign
 	"""
 	views.ledger_hint()
 	active_waits = {}
-	head, opn, done = views.t_load(active_waits)
+	dependencies = {}
+	head, opn, done = views.t_load(active_waits, dependencies)
 	bound = archive.task_only_providers() if places.ledger_mode() else {}
 	if only_provider is not None:
 		opn = [e for e in opn if bound.get(entries.t_num(e)) == only_provider]
@@ -178,10 +179,13 @@ def t_list(show_all=False, full=False, project=None, paused_only=False, unassign
 	prog = item_facts.progress_states(blocked_notes=notes)
 	why, groups = {}, {}
 	for e in sorted(opn, key=lambda x: (replay.is_held(x), entries.t_num(x))):
+		wait = dependencies.get(entries.t_num(e), {})
+		refs = ", ".join(f"{ref} ({'open' if ref in wait['remaining'] else 'closed'})" for ref in wait.get("on", ()))
+		summary = " | waits: " + refs if refs else ""
 		if not (full or flat) and (replay.is_paused(e) or replay.is_prerelease(e) or replay.is_postrelease(e)):
 			reason = re.sub(r"\s*\(\d{4}-\d\d-\d\d\)$", "", entries.q_field(e, "Status"))
 			extra = f" (+{entries.amendment_count(e)} extra)" if entries.amendment_count(e) else ""
-			groups.setdefault(reason, []).append(f"T{entries.t_num(e)} {entries.q_title(e)[:40]}{extra}")
+			groups.setdefault(reason, []).append(f"T{entries.t_num(e)} {entries.q_title(e)[:40]}{extra}{summary}")
 			continue
 		state = prog.get(entries.t_num(e)) if entries.q_field(e, 'Status').lower().startswith('open') and entries.t_num(e) in prog else entries.q_field(e, 'Status')
 		block = ""
@@ -196,11 +200,11 @@ def t_list(show_all=False, full=False, project=None, paused_only=False, unassign
 			if full:
 				block = notes[entries.t_num(e)]
 		if full:
-			print(display + (f"- BLOCKED: {block}\n" if block else ""))
+			print(display + (f"- BLOCKED: {block}\n" if block else "") + (f"- waits: {refs}\n" if refs else ""))
 		else:
 			print(f"T{entries.t_num(e)} [{'blocked' if block else state}] {entries.q_title(e)} | {entries.q_field(e, 'Task')[:110]}"
 			      + (f" | +{entries.amendment_count(e)} extra instructions (t-show {entries.t_num(e)})" if entries.amendment_count(e) else "")
-			      + (f" | only provider {bound[entries.t_num(e)]}" + (f", BLOCKED: {block}" if block else "") if bound.get(entries.t_num(e)) else "") + tok(e))
+			      + (f" | only provider {bound[entries.t_num(e)]}" + (f", BLOCKED: {block}" if block else "") if bound.get(entries.t_num(e)) else "") + tok(e) + summary)
 	for reason, items in groups.items():
 		print(f"[{reason[:100]}] {len(items)}: " + "; ".join(items))
 	if show_all:
@@ -231,10 +235,10 @@ def t_pause(n, reason=""):
 
 
 def t_resume(n):
-	"""Resume paused task N (ledger event "resume"): Status returns to open. Exit with a message when the task is not paused.
-	On a task BLOCKED by t-block it ends the wait; a wait behind another state (PAUSED) stays and is printed."""
-	head, opn, done = views.t_load()
-	if not replay.is_held(append.t_find(n, opn)):
+	"""Resume a held task or clear its current wait, including a satisfied wait. A paused task retains its wait."""
+	dependencies = {}
+	head, opn, done = views.t_load(dependencies=dependencies)
+	if not replay.is_held(append.t_find(n, opn)) and n not in dependencies:
 		raise KitError(f"T{n} is not paused")
 	field_cmds.item_event("t", n, "resume", {})
 	left = replay.wait_reason(append.t_find(n, views.t_load()[1]))
@@ -242,7 +246,7 @@ def t_resume(n):
 
 
 def t_block(n, on, note="", question=None, require_question=None):
-	"""Let open task N wait for the questions, tasks and minimum kit versions ON (ledger event "block"). Replaces an earlier wait of N.
+	"""Let open task N wait for the dependencies ON (ledger event "block"). Replaces an earlier wait of N.
 	Exits for an unknown number, for N itself and for a wait in a circle. QUESTION is a (title, text) pair for a new question.
 	REQUIRE_QUESTION is a selected question that must still be open."""
 	if not places.ledger_mode():

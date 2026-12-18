@@ -1,6 +1,7 @@
 """Parsing and formatting of task numbers, token counts and durations; task categories."""
 import re
 from smk.base.errors import KitError
+from smk.base import platform_compat as PC
 from smk.base import timefmt
 from smk.ledger import host
 from smk.ledger import store
@@ -74,11 +75,11 @@ def parse_seconds(v):
 
 
 def fmt_dur(sec):
-	"""45s, 12m, 2h10m, 1d4h."""
-	sec = max(int(sec), 0)
+	"""45.00 s, 12m, 2h10m, 1d4h."""
+	sec = max(float(sec), 0)
 	if sec < 60:
-		return f"{sec}s"
-	m = sec // 60
+		return PC.format_seconds(sec)
+	m = int(sec) // 60
 	if m < 60:
 		return f"{m}m"
 	h, m = divmod(m, 60)

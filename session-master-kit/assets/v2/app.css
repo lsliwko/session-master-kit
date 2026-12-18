@@ -15,14 +15,24 @@
 .card-header { cursor: grab; flex-wrap: wrap; row-gap: .5rem; }
 .card-actions { min-width: 0; max-width: 100%; flex-wrap: wrap; }
 .project-select { width: auto; min-width: 0; max-width: min(16rem, 100%); text-overflow: ellipsis; }
+.machine-select:focus-within { outline: 2px solid var(--tblr-primary); outline-offset: 2px; }
 .sortable-ghost { opacity: .4; }
 .cursor-pointer { cursor: pointer; }
 .badge[title]:not(a) { cursor: help; }
+.badge.device-chip { max-width: 100%; min-width: 0; height: auto; white-space: normal; overflow-wrap: anywhere; line-height: 1.3; color: #11584f; background: #d6f6ef; }
+[data-bs-theme="dark"] .badge.device-chip { color: #a7f3e2; background: #15463f; }
+.execution-check { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; padding: .45rem 1rem; font-size: .875rem; }
+.execution-check time, .execution-check strong { padding: .2rem .5rem; border-radius: .35rem; overflow-wrap: anywhere; }
+.execution-check time { color: #193653; background: #e3effb; }
+.execution-check strong { color: #682c02; background: #ffe6bf; }
+[data-bs-theme="dark"] .execution-check time { color: #d6ebff; background: #193653; }
+[data-bs-theme="dark"] .execution-check strong { color: #ffe6bf; background: #60320f; }
 .kpi-label { font-size: .75rem; text-transform: uppercase; color: var(--tblr-secondary); }
 .chart { flex: 1 0 200px; }
 .chart-heat { flex: none; min-height: 60px; }
 .pre-wrap { white-space: pre-wrap; word-break: break-word; }
 .question-row, .question-message { min-width: 0; overflow-wrap: anywhere; }
+.question-preview-collapsed { max-height: calc(var(--question-preview-lines) * 1lh); overflow: hidden; }
 .question-project { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* The native select handles input while its visible value can wrap over several lines. */
 .question-select { min-width: 0; height: auto; }
@@ -31,8 +41,12 @@
 [data-panel="tasks"] .card-actions select { max-width: 100%; min-width: 0; }
 .question-message { max-width: 92%; }
 .agent-history { max-height: 32vh; overflow: auto; }
+/* Match the action button's height and extend the hit area below the star, away from the topic above. */
+.btn.question-bookmark { position: relative; width: 2.75rem; min-height: 2rem; padding: 0; font-size: 1.5rem; line-height: 1; }
+.question-bookmark::after { content: ""; position: absolute; inset: -1px -1px auto; height: 2.75rem; }
 .question-state { flex-shrink: 0; max-width: 40%; white-space: normal; }
 .question-body .btn-list .btn { white-space: normal; overflow-wrap: anywhere; }
+.question-preview-options .btn { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
 .question-pictures { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); gap: .5rem; }
 .question-picture { min-width: 0; }
 .question-picture a { display: block; padding: .25rem; border: 1px solid var(--tblr-border-color); border-radius: var(--tblr-border-radius); }
@@ -65,7 +79,7 @@
 .needs-strip strong { margin-right: .25rem; }
 .needs-dot { width: .5rem; height: .5rem; margin-right: .4rem; border-radius: 50%; background: var(--tblr-secondary); flex: none; }
 .task-filter { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; padding: .5rem var(--tblr-card-spacer-x, 1.25rem); border-bottom: 1px solid var(--tblr-border-color); }
-.task-filter input { flex: 0 1 14rem; width: auto; margin-left: auto; }
+.task-filter > input { flex: 0 1 14rem; width: auto; margin-left: auto; }
 .task-filter .text-secondary { flex: 0 0 100%; }
 .task-line { display: flex; flex-wrap: wrap; align-items: center; column-gap: .75rem; margin-top: .25rem; }
 .task-progress { display: flex; align-items: center; gap: .5rem; }
@@ -78,7 +92,7 @@
   .needs-strip strong { grid-column: 1 / -1; }
   .needs-strip .btn { justify-content: flex-start; text-align: left; }
   .needs-strip .btn > span { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
-  .task-filter input { flex: 1 1 100%; }
+  .task-filter > input { flex: 1 1 100%; }
 }
 /* T273: dialogs, messages */
 .smk-toasts { max-width: min(30rem, 100vw); max-height: 60vh; overflow-y: auto; }

@@ -140,7 +140,7 @@ class Conversations(unittest.TestCase):
 		self.assertIn("Grid - Keep <img> * Next", notice)
 		self.assertEqual(len(notice.splitlines()), 1)
 		page = (Path(F.KIT) / "assets/v2/index.html").read_text(encoding="utf-8")
-		self.assertRegex(page, r'class="small pre-wrap"[^>]*x-text="q.display_question \?\? q.question"')
+		self.assertIn('x-text="expanded ? (q.display_question ?? q.question) : (q.preview_question ?? q.display_question ?? q.question)"', page)
 		self.assertRegex(page, r'class="pre-wrap text-body".*x-text="part.text"')
 		self.assertNotIn("x-html", page.split('aria-label="Conversation"', 1)[1].split('aria-label="Message"', 1)[0])
 		self.assertRegex(page, r'(?s)<textarea [^>]*aria-label="Message"[^>]*@keydown.ctrl.enter.prevent="sendQuestion\(\)"[^>]*@keydown.meta.enter.prevent="sendQuestion\(\)"')

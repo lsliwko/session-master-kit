@@ -315,14 +315,35 @@ def is_unassigned(e):
 
 
 def _task_wait_refs(value, allow_clear=False):
-	"""Parse a dependency list like 'Q4, after T2, after version 11.5.0' into ordered ledger references."""
-	value = value.strip().lower()
-	if allow_clear and value in ("", "none"):
+	"""Parse ordered dependencies, keeping job names and author instructions case-sensitive."""
+	if allow_clear and value.strip().lower() in ("", "none"):
 		return []
-	value = re.sub(r"\bafter\s+(?=[qt][0-9]|version\s)", "", value)
-	value = re.sub(r"\bversion\s+(?=[^,\s])", "version=", value)
-	refs = list(dict.fromkeys("version " + x[8:] if x.startswith("version=") else x.upper() for x in re.split(r"[,\s]+", value) if x))
-	bad = [x for x in refs if not (re.fullmatch(r"[QT][1-9][0-9]*", x) or x.startswith("version ") and replay._release_version(x[8:]))]
+	refs, bad, keys = [], [], set()
+	for part in value.split(","):
+		part = re.sub(r"^after ", "", " ".join(part.split()), flags=re.I)
+		kind, _, arg = part.partition(" ")
+		kind = kind.lower()
+		if kind == "author":
+			key = arg.split(" ", 1)[0]
+			if key in keys or not re.fullmatch(r"[\w.-]+", key) or not arg.isprintable():
+				bad.append(part)
+			keys.add(key)
+			refs.append("author " + arg)
+		elif kind == "agent":
+			if not arg or " " in arg or not arg.isprintable():
+				bad.append(part)
+			refs.append("agent " + arg)
+		elif kind == "date":
+			if not re.fullmatch(r"\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d)?(?:Z|[+-]\d\d:\d\d)?)?", arg) or timefmt.parse_local(arg) is None:
+				bad.append(part)
+			refs.append("date " + arg)
+		else:
+			legacy = re.sub(r"\bafter (?=[qt][0-9]|version )", "", part.lower())
+			for token in re.sub(r"\bversion ", "version=", legacy).split():
+				ref = "version " + token[8:] if token.startswith("version=") else token.upper()
+				if not (re.fullmatch(r"[QT][1-9][0-9]*", ref) or ref.startswith("version ") and replay._release_version(ref[8:])):
+					bad.append(ref)
+				refs.append(ref)
 	if bad or not refs:
-		raise KitError("--on needs question or task numbers or versions such as Q416,T271,version 11.5.0" + (f" (not: {', '.join(bad)})" if bad else ""))
-	return refs
+		raise KitError("--on needs Qn, Tn, version X.Y.Z, agent JOB, date ISO, or author KEY TEXT" + (f" (not: {', '.join(bad)})" if bad else ""))
+	return list(dict.fromkeys(refs))

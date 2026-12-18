@@ -41,7 +41,7 @@ def import_session(provider, work):
 	"""Recover a pre-registry session from an explicitly selected work folder. Never execute shell assignments."""
 	path = work / "session.env"
 	if not path.is_file():
-		return provider._recover_session(work)
+		return provider.recover_session(work)
 	values = {}
 	for line in path.read_text(encoding="utf-8").splitlines():
 		key, sep, value = line.partition("=")
@@ -50,7 +50,7 @@ def import_session(provider, work):
 			if len(parts) != 1:
 				raise ValueError(f"invalid {key} in {path}")
 			values[key] = parts[0]
-	session = values.get("CONVERSATION" if provider.NAME == "gemini" else "SESSION", "")
+	session = values.get(provider.AGENT_SESSION_KEY, "")
 	if not re.fullmatch(r"[\w][\w-]*", session):
 		raise ValueError(f"invalid or missing {provider.NAME} session id in {path}")
 	return dict(agent_id=session, root=values.get("ROOT"), job_kind=values.get("KIND") or "code",

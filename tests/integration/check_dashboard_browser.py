@@ -192,7 +192,7 @@ async function checkView() {
   await loadView();
   await js(`(async () => {
     view.openModal = (kind, data) => {view.modal = {kind, ...data};};
-    window.fetch = async () => new Response(JSON.stringify({ok:true, data:{id:7, revision:2, topic:'new', messages:[]}}));
+    window.fetch = async () => new Response(JSON.stringify({ok:true, data:{id:7, revision:2, topic:'new', messages:[], options:[]}}));
     await view.restoreDialog();
   })()`);
   check('view reload restores unsent text but discards stale choices', await waitFor(
@@ -257,7 +257,7 @@ async function checkPanels() {
     hidden: ['models', 'refusals', 'test-timings', 'locks', 'processes', 'notes'].sort(),
     heights: {questions: 'large', tasks: 'large', context: 'large', providers: 'large', 'usage-recent': 'medium', 'usage-history': 'medium',
       efficiency: 'medium', 'task-groups': 'medium', sqlite: 'medium', activities: 'medium', agents: 'medium'},
-    wide: ['sqlite'], ranges: ['24h', '14d'], taskGroup: 'active', recentOpen: true, taskLimit: 0,
+    wide: ['sqlite'], ranges: ['24h', '14d'], taskGroup: 'active', recentOpen: true, taskLimit: 0, nonClosedOnly: false,
     runningOnly: true, showAll: false, onlyBookmarks: false, refreshConfigured: true, filtersClear: true,
   };
   const fresh = await readLayout();
@@ -307,6 +307,7 @@ async function checkPanels() {
       check(`${L} ${theme}: default layout panels stack in ${w === 390 ? 'one column' : 'two columns'} without gaps`, tiles === '', tiles);
       const clipped = await js(`(${selectorLayout})()`);
       check(`${L} ${theme}: project selector layout has no clipping or overlap`, clipped === '', clipped);
+      await checkPanelControls(L, theme);
       await checkDecisionExport(L, theme);
       await checkMasterModelWarning(L, theme);
       await checkReadReceipt(w, L, theme);
@@ -374,7 +375,8 @@ async function readLayout() {
       heights: Object.fromEntries(cards.map(e => [e.dataset.panel, (e.className.match(/panel-(small|medium|large|extra-large)/) || [])[1]])),
       wide: cards.filter(e => e.classList.contains('panel-wide')).map(e => e.dataset.panel),
       ranges: ['usage-recent', 'usage-history'].map(id => panel(id).querySelector('[aria-label="Range"]').value),
-      taskGroup: v.taskFilter(), recentOpen: panel('tasks').querySelector('details').open, taskLimit: v.rowLimit('tasks'),
+      taskGroup: v.taskFilter(), recentOpen: panel('tasks').querySelector('.panel-body details').open, taskLimit: v.rowLimit('tasks'),
+      nonClosedOnly: panel('tasks').querySelector('.task-filter [role="switch"]').checked,
       runningOnly: panel('processes').querySelector('input').checked,
       showAll: panel('providers').querySelector('input').checked, onlyBookmarks: v.opt('questions', 'onlyBookmarks', false),
       refreshConfigured: v.refreshInterval() === v.meta.refresh_seconds,
@@ -388,7 +390,7 @@ async function readLayout() {
 async function checkLayoutReset(defaultLayout) {
   const layout = {
     order: (await js(`Alpine.$data(document.body).PANELS.map(p => p.id)`)).reverse(), hidden: ['models'], refresh: 0,
-    opts: {tasks: {wide: true, limit: 10, group: 'all', recentOpen: false},
+    opts: {tasks: {wide: true, limit: 10, group: 'all', recentOpen: false, showRecent: false},
       'usage-history': {range: '7d'}, processes: {runningOnly: false}},
   };
   const seeded = await js(`(async () => {
@@ -402,7 +404,7 @@ async function checkLayoutReset(defaultLayout) {
   check('default layout: saved order, visibility and options take precedence', seeded && loaded &&
     JSON.stringify(saved.order) === JSON.stringify(layout.order.filter(id => !layout.hidden.includes(id))) &&
     saved.wide.includes('tasks') && saved.ranges[1] === '7d' && saved.taskGroup === 'all' &&
-    !saved.recentOpen && saved.taskLimit === 10 && !saved.runningOnly && !saved.refreshConfigured, JSON.stringify(saved));
+    !saved.recentOpen && saved.nonClosedOnly && saved.taskLimit === 10 && !saved.runningOnly && !saved.refreshConfigured, JSON.stringify(saved));
   await js(`(() => {
     window.layoutBeforeReset = true;
     document.getElementById('dlg').addEventListener('shown.bs.modal', () => { window.resetReady = true; }, {once: true});
@@ -577,6 +579,29 @@ async function shoot(name) {
   await sleep(200);
   const shot = await send('Page.captureScreenshot', {format: 'png', captureBeyondViewport: false});
   writeFileSync(join(screenshots, name + '.png'), Buffer.from(shot.result.data, 'base64'));
+}
+
+async function checkPanelControls(size, theme) {
+  const toggle = `document.querySelector('.task-filter [role="switch"]')`;
+  const recent = `document.querySelector('[data-panel="tasks"] .panel-body details')`;
+  const visible = `!${toggle}.checked && ${recent}.offsetHeight > 0`;
+  const shown = await waitFor(visible, 3000);
+  await js(`${toggle}.scrollIntoView({block: 'center', behavior: 'instant'}); ${toggle}.click()`);
+  const hidden = await waitFor(`${toggle}.checked && !${recent}.offsetHeight && Alpine.$data(document.body).opt('tasks', 'showRecent') === false`, 3000);
+  await shoot(`tasks-filter-${size}-${theme}`);
+  await js(`${toggle}.click()`);
+  const restored = await waitFor(visible, 3000);
+  check(`${size} ${theme}: tasks panel switch hides and restores completed tasks`, shown && hidden && restored, JSON.stringify({shown, hidden, restored}));
+  const aligned = await js(`(() => {
+    const star = document.querySelector('.question-bookmark');
+    star.scrollIntoView({block: 'center', behavior: 'instant'});
+    const box = star.getBoundingClientRect(), action = star.nextElementSibling.firstElementChild.getBoundingClientRect();
+    const hits = (x, y) => document.elementFromPoint(box.left + x, box.top + y) === star;
+    return box.width >= 44 && hits(1, 43) && hits(43, 43) && box.right <= action.left &&
+      Math.abs(box.top + box.height / 2 - action.top - action.height / 2) < 1;
+  })()`);
+  check(`${size} ${theme}: questions panel bookmark target fits beside the action`, aligned === true, JSON.stringify(aligned));
+  await shoot(`questions-bookmark-${size}-${theme}`);
 }
 
 // "Viewing B · Saving to A" beside Add task / Ask master: only when the project filter and the target differ.

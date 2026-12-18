@@ -44,7 +44,7 @@ class locked:
 		try:
 			while not PC.lock_try(f):
 				if time.monotonic() >= end:
-					raise LockTimeout("%s is locked by another process (waited %g s)" % (self.path, self.wait))
+					raise LockTimeout("%s is locked by another process (waited %s)" % (self.path, PC.format_seconds(self.wait)))
 				time.sleep(PC.backoff(n, 0.005, 0.1))
 				n += 1
 		except BaseException:

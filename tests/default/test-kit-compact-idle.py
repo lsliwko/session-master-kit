@@ -41,7 +41,7 @@ class ReadinessFunction(unittest.TestCase):
 		self.assertIn("handover stale", T.compact_readiness({"handover": {"stale": True, "minutes": 300, "tracked": 4}}, CFG_ON)["reasons"][0])
 		self.assertTrue(T.compact_readiness({"handover": {"stale": False, "minutes": 3, "tracked": 0}}, CFG_ON)["ready"])
 		self.assertIn("merge in progress", T.compact_readiness({"git_op": "merge"}, CFG_ON)["reasons"][0])
-		self.assertIn("5 s ago", T.compact_readiness({"idle_seconds": 5}, CFG_ON)["reasons"][0])
+		self.assertIn("5.00 s ago", T.compact_readiness({"idle_seconds": 5}, CFG_ON)["reasons"][0])
 		self.assertTrue(T.compact_readiness({"idle_seconds": 31}, CFG_ON)["ready"])
 		self.assertTrue(T.compact_readiness({"agents": ["a"], "inbox": 3}, dict(CFG_ON, require_idle=False))["ready"])
 		self.assertEqual(len(T.compact_readiness({"agents": ["a"], "inbox": 3, "git_op": "rebase"}, CFG_ON)["reasons"]), 3)

@@ -616,14 +616,15 @@ def _stale_records(dry, now):
 	        (os.path.join(M.STATE, "helper-llm.lock"), lambda: _drop_helper_lock(os.path.join(M.STATE, "helper-llm.lock"), dry)),
 	        (watch, lambda: _drop_pid_record(watch, lambda r: M.owner_state(r) == "dead", dry, M.AFTER_WATCH_LOCK)),
 	        (caff, lambda: _drop_pid_record(caff, awake_gone, dry, caff + ".lock")),
-	        (index, lambda: _drop_pid_record(index, gone_by("index-watch.py"), dry, index + ".lock"))]
+	        (index, lambda: _drop_pid_record(index, lambda r: not r.get("generation") and gone_by("index-watch.py")(r), dry, index + ".lock"))]
 	for path in (M.FILE_LOCKS + ".lease", os.path.join(plug, "task_progress", "task-loop.lease")):
 		jobs.append((path, lambda p=path: _drop_lease(p, dry)))
 	if _old_enough(awake, now):
 		jobs.append((awake, lambda: _drop_pid_record(awake, awake_gone, dry, awake + ".lock")))
 	for path in glob.glob(os.path.join(glob.escape(M.KIT_DIR), ".state", "dashboard-*.pid")):
 		if _old_enough(path, now):
-			jobs.append((path, lambda p=path: _drop_pid_record(p, gone_by("dashboard.py"), dry)))
+			jobs.append((path, lambda p=path: _drop_pid_record(p, lambda pid: not os.path.exists(p + ".json") and gone_by("dashboard.py")(pid),
+			                                                   dry, os.path.join(os.path.dirname(p), "dashboard.lock"))))
 	done, warnings = [], []
 	for path, job in jobs:
 		try:
@@ -708,6 +709,10 @@ def part_stale(conf, dry, now):
 		done, warnings = _stale_records(dry, now)
 		if done:
 			actions.append("%s %d record(s) of ended processes: %s" % ("would remove" if dry else "removed", len(done), ", ".join(os.path.basename(p) for p in done)))
+		from smk.agents import external
+		recovered, uncertain = external.recover(dry)
+		actions.extend(recovered)
+		warnings.extend(uncertain)
 		n = _mark_ended(dry)
 		if n:
 			actions.append("%s %d ended process(es) in the registry" % ("would mark" if dry else "marked", n))

@@ -42,6 +42,8 @@ API_MODULES = ("api_core", "api_panels", "api_views", "api_reads", "api_actions"
 PAGE, APP = read("assets", "v2", "index.html"), read("assets", "v2", "app.js")
 API_MOD = "\n".join(read("smk", "dashboard", name + ".py") for name in API_MODULES)
 
+ok("Number(s).toFixed(2)" in APP and "fmtSeconds(r.duration_s)" in PAGE and "fmtSeconds(r.median_seconds, false)" in PAGE,
+   "seconds have two decimals for test timings and model medians")
 fmt_usd = APP[APP.index("function fmtUsd("):APP.index("function total(")]
 ok("n == null || Number.isNaN(value)" in fmt_usd and "return '—'" in fmt_usd and "value.toLocaleString" in fmt_usd,
    "unknown prices use a dash and numeric prices keep currency formatting")
@@ -120,6 +122,8 @@ for what, text, needles in (
 	("task state filter: groups, default Active, stored Hide paused = off shows all", APP, ["states: ['blocked']", "states: ['paused', 'postrelease']",
 	 "states: ['prerelease']", "this.opt('tasks', 'hidePaused') === false ? 'all' : 'active'"]),
 	("task filter bar: buttons with counts, search box, number of hidden tasks", PAGE, ["setOpt('tasks','group',g.id)", 'x-model="taskQuery"', "tasksHiddenText()", "showAllTasks()"]),
+	("non-closed tasks switch mirrors the saved completed section, visible by default", PAGE,
+	 ["Show non-closed only", ":checked=\"!opt('tasks','showRecent',true)\"", "setOpt('tasks','showRecent',!$event.target.checked)", "opt('tasks','showRecent',true) && recentShown().length"]),
 	("overview strip and tab title share unread counts while the open counter includes read questions", APP + PAGE,
 	 ["this.overview().needs", "o: () => overview()", "document.title = tabTitle()", "o.unreadQuestions + o.blocked",
 	  "o().unreadQuestions && 'bg-orange'", "countText(o().questions, 'open question'"]),

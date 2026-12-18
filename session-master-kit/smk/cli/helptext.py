@@ -20,19 +20,27 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
 	"projects": """  python3 -I session-master-kit/master.py projects     # local registry, including home""",
 	"am-i": """  python3 -I session-master-kit/master.py am-i         # exit 0 = this session is master (or no live master)""",
 	"hook": """  python3 -I session-master-kit/master.py hook         # PreToolUse hook (.claude/settings.json): blocks master-only actions""",
+	"git-gate": """  python3 -I session-master-kit/master.py git-gate open [--for commit|push|both] [--minutes N]
+                                               # claimed master only, one home Git command (default commit, 5 minutes). Both permits either once.""",
 	"post": """  python3 -I session-master-kit/master.py post --from NAME "TEXT"   # durable copy of a report/question for the master; prints master name""",
 	"inbox": """  python3 -I session-master-kit/master.py inbox        # master: unread posts (numbered); survives master crashes/changes""",
 	"ack": """  python3 -I session-master-kit/master.py ack N        # master: mark inbox posts up to N as read""",
 	"proc-add": """  python3 -I session-master-kit/master.py proc-add --from NAME PID "WHAT IT DOES" [--log FILE] [--status FILE]
                                                  # register a long-running process (registry procs.json in the state dir)""",
-	"agent-add": """  python3 -I session-master-kit/master.py agent-add --from NAME AGENT "WHAT IT DOES" --status FILE [--task N[,N]] [--est DURATION] [--work-dir DIR | --no-work-dir]   # register a sub-agent (--est: estimate for the linked tasks that have none)""",
+	"agent-add": """  python3 -I session-master-kit/master.py agent-add --from NAME AGENT "WHAT IT DOES" --status FILE [--task N[,N]] [--device NAME]... [--run-id ID [--worker-pid PID --worker-start START] [--provider P] [--model M] [--effort LEVEL]] [--est DURATION] [--work-dir DIR | --no-work-dir]   # register a sub-agent (--est: estimate for the linked tasks that have none)""",
+	"agent-device": """  python3 -I session-master-kit/master.py agent-device JOB NAME|--clear   # add a device or clear all manual tags for this run""",
+	"worker": """  python3 -I session-master-kit/master.py worker start --device D [--job JOB] [--task N] [--label L] [--checkpoint-cmd CMD] [--continue-cmd CMD] -- COMMAND ...
+                  python3 -I session-master-kit/master.py worker list|status [ID]
+                  python3 -I session-master-kit/master.py worker pause|continue|freeze|thaw|stop ID
+                  python3 -I session-master-kit/master.py worker pause-device D [--reason R] [--until TIMESTAMP]
+                  python3 -I session-master-kit/master.py worker continue-device D""",
 	"agent-message": """  python3 -I session-master-kit/master.py agent-message send JOB "TEXT" | list [JOB] | forward N | forwarded N | failed N "REASON"
                                                  # (10.2.0: --task links it to tasks T<n>; its tokens go to them at agent-done)""",
 	"index-use": """  python3 -I session-master-kit/master.py index-use [JOB] [--json]   # search and whole-file read counts from agent transcripts""",
-	"agent-run": """  python3 -I session-master-kit/master.py agent-run JOB BRIEF_FILE [--provider P] [--model M] [--effort LEVEL] [--root DIR] [--task N] [--kind K] [--limit MINUTES]
+	"agent-run": """  python3 -I session-master-kit/master.py agent-run JOB BRIEF_FILE [--provider P] [--model M] [--effort LEVEL] [--root DIR] [--task N] [--kind K] [--limit MINUTES] [--startup-timeout SECONDS] [--run-id ID]
                                                  [--work-dir DIR] [--status FILE] [--ground-rules FILE] [--workspace] [--runs-log FILE] [--provider-arg=ARG ...]
                   python3 -I session-master-kit/master.py agent-run --follow-up JOB TEXT_FILE [--limit MINUTES]""",
-	"agent-done": """  python3 -I session-master-kit/master.py agent-done AGENT [--tokens N --model M --kind K] [--task N[,N]] [--seconds S | --duration-ms MS] [--result good|fixed|partial|bad] [--rework N] [--note TEXT]
+	"agent-done": """  python3 -I session-master-kit/master.py agent-done AGENT [--force] [--run-id ID] [--tokens N --model M --kind K] [--task N[,N]] [--seconds S | --duration-ms MS] [--result good|fixed|partial|bad] [--rework N] [--note TEXT]
                                                  [--files F --plus P --minus M --assets A]   # finished (+ token ledger line;
                                                  # 10.2.0: + "tokens" events (tokens, time, model id) of the linked tasks, split evenly)""",
 	"models": """  python3 -I session-master-kit/master.py models [--kind K] [--json]   # agent results by provider, model and kind, with medians and recent notes""",
@@ -58,11 +66,12 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
 	"q-reopen": """python3 -I session-master-kit/master.py q-reopen N [--newlines] [--default a|TEXT] [--picture PATH ...] ["MORE DETAILS?"]  # ask the author again on the same number; --picture names pictures new in this round""",
 	"q-read": """python3 -I session-master-kit/master.py q-read N [--undo]  # mark the latest master message read or unread""",
 	"q-show": """python3 -I session-master-kit/master.py q-show N | t-show N | q-history N | t-history N | t-reopen N | t-trace N [--md|--json] | ledger-stats | ledger-import   # 9.9.0: append-only ledger (docs/ledger.jsonl) is the source of truth; the .md files are views""",
-	"t-add": """python3 -I session-master-kit/master.py t-add --title T [--source S] [--only-provider P] [--after "T271, version 11.5.0"] "TASK\"""",
+	"t-add": """python3 -I session-master-kit/master.py t-add --title T [--source S] [--only-provider P] [--on DEPENDENCIES | --after DEPENDENCIES] "TASK\"""",
 	"t-list": """python3 -I session-master-kit/master.py t-list [--all] [--full | --flat] [--paused] [--only-provider P] | t-status N "doing: ..." | t-done N "RESULT" [--date D]""",
 	"t-amend": """python3 -I session-master-kit/master.py t-amend N "EXTRA INSTRUCTIONS"   # append to an open or paused task that is not started (original text kept); use it instead of a second t-add""",
 	"t-pause": """python3 -I session-master-kit/master.py t-pause N [REASON] | t-resume N | t-pause --project NAME [REASON] | t-resume --project NAME   # PAUSED task state: stays open, skipped by the task loop""",
-	"t-block": """python3 -I session-master-kit/master.py t-block N --on "Q416,T271,version 11.5.0" [NOTE]   # waits for each dependency; t-resume N ends the wait by hand""",
+	"t-dep-done": """python3 -I session-master-kit/master.py t-dep-done N KEY   # close the author action in --on "author KEY TEXT" """,
+	"t-block": """python3 -I session-master-kit/master.py t-block N --on "Q416,T271,version 11.5.0" [NOTE]   # also accepts agent JOB, date YYYY-MM-DD, author KEY TEXT. Use t-resume N to clear a wait.""",
 	"t-prerelease": """python3 -I session-master-kit/master.py t-prerelease N [NOTE] | t-postrelease N [NOTE] | t-release [--project NAME | --all-projects] [--dry-run] [N[,N...]] [NOTE]   # Close pre-release tasks and reopen post-release tasks in the current project by default. --dry-run previews both actions.""",
 	"t-list-2": """python3 -I session-master-kit/master.py t-list|q-list|t-pause|t-resume ... --unassigned | t-project N[,N] NAME | q-project N[,N] NAME | t-project|q-project --unassigned NAME   # 10.10.0: entries without a project label""",
 	"t-tokens": """python3 -I session-master-kit/master.py t-tokens N[,N] TOKENS [--seconds S] [--model M] [--agent A] [--kind K] [--note TEXT]   # 10.2.0: tokens + time
@@ -144,6 +153,7 @@ python3 -I session-master-kit/master.py report --baseline FROM..TO --current FRO
                                                # runs the maintenance parts now (hooks, archive including status closure, logs, temp, stale, health); the master's task loop
                                                # runs them once per interval; --dry-run lists what would be done and changes nothing;
                                                # config "maintenance": enabled, interval_hours (24), parts, limits; master-only unless --dry-run""",
+	"wait-load": """python3 -I session-master-kit/master.py wait-load LIMIT   # wait until the one-minute load falls below LIMIT""",
 	"heavy": """python3 -I session-master-kit/master.py heavy run [--what TEXT] [--minutes N] [--quiet] [--wait SECONDS | --no-wait] -- COMMAND...
                                                # runs a long test or benchmark in a machine-wide slot shared with the sessions of all projects:
                                                # waits for its turn (first come first served), passes the exit code on, 75 = not free in time;
@@ -158,6 +168,7 @@ python3 -I session-master-kit/master.py report --baseline FROM..TO --current FRO
 	"platform-check": """python3 -I session-master-kit/master.py platform-check   # v9: self-test of the OS helpers (locks, process table, keep-awake); exit 0 = OK""",
 	"plugins": """python3 -I session-master-kit/master.py plugins [--check]   # 9.10.0: loaded/failed/disabled plugins (session-master-kit/plugins/*.py); --check: exit 1 on any problem""",
 	"install": """python3 -I <kit checkout>/session-master-kit/master.py install PROJECT [--dry-run] [--prune]   # 10.0.0: install/upgrade into PROJECT/session-master-kit/ (keeps plugins/, briefs/, session-master-config.json); files that left the kit are listed, --prune moves them to .state/
+                                               # install runs without prompting. Preview with --dry-run first. Use installer.py setup PROJECT for an interactive hook merge.
                                                # the installed kit is tested (--no-self-test skips it); a failure puts the previous version back,
                                                # `install PROJECT --rollback` does so on request; exit 1 = failed, previous version back; 3 = incomplete""",
 	"migrate": """python3 -I session-master-kit/master.py migrate [--from DIR] [--update-settings] [--dry-run]   # 10.0.0: move an older install (tools/session-master/ or

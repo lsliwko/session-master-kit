@@ -19,11 +19,15 @@ def _collect_tasks_detail(task_usage=None, dependencies=None, workers=(), progre
 	usage_by_id = task_usage if isinstance(task_usage, dict) else {}
 	worker_starts = {}
 	worker_models = {}
+	worker_devices = {}
+	running_tasks = set()
 	now = time.time()
 	for worker in workers:
 		start = shared.ledger.epoch(worker.get("added"))
 		model = worker.get("observed_model") or worker.get("requested_model") or worker.get("brief_model")
 		for task in shared.ledger.task_ids(worker.get("tasks")):
+			worker_devices.setdefault(task, set()).update(worker.get("devices", []))
+			running_tasks.add(task)
 			if start:
 				worker_starts.setdefault(task, []).append(start)
 			if model and model != "?" and model not in worker_models.setdefault(task, []):
@@ -123,6 +127,11 @@ def _collect_tasks_detail(task_usage=None, dependencies=None, workers=(), progre
 				item["block_reason"] = item.get("note") or "No reason recorded"
 			wait = dependencies.get(tid, {})
 			item["after"] = ", ".join(wait.get("on", []))
+			item["dependencies"] = [{"ref": ref, "state": "open" if ref in wait["remaining"] else "closed"}
+			                        for ref in wait.get("on", ())]
+			item["ready"] = bool(item["dependencies"] and not wait["remaining"] and item["state"] == "idle" and tid not in running_tasks)
+			item["untracked_block"] = bool(item["state"] == "blocked" and not item["block_kind"] and not item["dependencies"]
+			                               and tid not in running_tasks)
 			item["waiting_questions"] = wait.get("questions", [])
 			item["answered_questions"] = wait.get("answered", [])
 			category = re.search(r"(?:^|; )category ([^;]+)", item["ledger"])
@@ -134,6 +143,7 @@ def _collect_tasks_detail(task_usage=None, dependencies=None, workers=(), progre
 			if item["state"] == "review" and item.get("agent_elapsed_s"):
 				item["elapsed_seconds"] = max(item["elapsed_seconds"], item["agent_elapsed_s"])
 			item["running_models"] = worker_models.get(tid, [])
+			item["devices"] = sorted(worker_devices.get(tid, ()))
 			task_tokens._apply_started_progress(item, min(starts) if starts else None)
 			ov_pm = model_overrides.get(str(tid)) or {}
 			item["override_provider"] = str(ov_pm.get("provider") or "")

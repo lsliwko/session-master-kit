@@ -155,6 +155,18 @@ class AgentRun(unittest.TestCase):
 		self.check_job(r, "danger-full-access", self.state, model)
 		self.assertIn("final answer", r.stdout)
 
+	def test_copy_root(self):
+		"""The launcher binds a pre-registered relative report to the worker's root."""
+		relative = "docs/agent-status/job.md"
+		self.env["AGENT_ROOT"] = str(self.state)
+		(self.state / "procs.json").write_text(json.dumps([dict(kind="agent", agent="job", status=relative)]))
+		self.fake("codex", 'from pathlib import Path\nprint("session id: sample")\n'
+		                   'Path("docs/agent-status/job.md").write_bytes(b"STATUS: DONE\\r\\n")\n')
+		result = self.run_job("job", self.brief)
+		self.assertEqual(result.returncode, 0, result.stderr)
+		self.assertEqual(self.registry()[0]["status"], str(self.state / relative))
+		self.assertEqual((self.root / relative).read_bytes(), b"STATUS: DONE\r\n")
+
 	def test_ground_rules_off(self):
 		"""The off switch passes the brief through byte for byte."""
 		result = self.run_job("job", self.brief, config={"agent_ground_rules": False})
@@ -260,6 +272,35 @@ class AgentRun(unittest.TestCase):
 		self.assertEqual(len(rows), 1)
 		self.assertIsNone(rows[0]["tokens"])
 		self.assertIsNone(rows[0]["session"])
+
+	def test_adapter_run_id(self):
+		"""Refuse stale invocations before truncating outputs and keep one ID through resume."""
+		self.fake("codex", 'import os\nprint("session id: sample")\nprint(os.environ["SESSION_MASTER_RUN_ID"])\n')
+		for run, flags in (("initial", []), ("next", ["--follow-up"])):
+			result = self.run_job(*flags, "job", self.brief, "--run-id", run)
+			self.assertEqual(result.returncode, 0, result.stderr)
+			entry = self.registry()[0]
+			self.assertEqual(entry["agent_run"]["startup"], "header")
+			self.assertEqual(entry["agent_run"]["follow_up"], bool(flags))
+			self.assertEqual(entry["run_id"], run)
+			self.assertEqual(self.stats()[-1]["run_id"], run)
+			self.assertEqual((self.work / "codex.log").read_text().splitlines()[-1], run)
+		for run in ("initial", "next", "bad id"):
+			self.assertEqual(self.run_job("job", self.brief, "--run-id", run).returncode, 2)
+		self.assertEqual((self.work / "codex.log").read_text().splitlines()[-1], "next")
+		self.assertEqual(len(self.stats()), 2)
+
+	def test_invalid_startup(self):
+		"""Reject an invalid deadline before launch and bound even a header without newlines."""
+		for value in ("0", "inf", "nan", "-1"):
+			self.assertEqual(self.run_job("job", self.brief, "--startup-timeout", value).returncode, 2)
+		self.assertFalse(self.work.exists())
+		self.fake("codex", 'print("a" * 65537, end="")\n')
+		result = self.run_job("job", self.brief)
+		self.assertEqual(result.returncode, 2)
+		self.assertIn("64 KiB", result.stderr)
+		self.assertIsNone(self.registry()[0]["launcher_pid"])
+		self.assertEqual(self.stats()[0]["status"], "INTERRUPTED")
 
 	def test_guard(self):
 		"""Only read commands reach git, including when global options precede the command."""

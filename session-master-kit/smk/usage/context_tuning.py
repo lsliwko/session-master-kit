@@ -221,7 +221,7 @@ def compact_readiness(facts, cfg):
 		reasons.append("%s in progress" % facts["git_op"])
 	idle = facts.get("idle_seconds")
 	if _is_num(idle) and idle < float(cfg.get("idle_seconds") or 0):
-		reasons.append("last activity %d s ago (idle needs %d s)" % (int(idle), int(cfg["idle_seconds"])))
+		reasons.append("last activity %s ago (idle needs %s)" % (PC.format_seconds(idle), PC.format_seconds(cfg["idle_seconds"])))
 	return {"ready": not reasons, "reasons": reasons}
 
 

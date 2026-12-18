@@ -195,7 +195,9 @@ def test_api_context_and_subagent_rows():
 def test_procs_registry_row():
 	"""The registry row of the running agent: kind agent, owner, state RUNNING, what and status path; the page lists it."""
 	s = F.snapshot()
-	assert s["procs"] == [{"kind": "agent", "name": "t9-running-job", "owner": "datafix", "state": "RUNNING", "what": "runs for the test",
+	row, = s["procs"]
+	assert row["run_id"] and row["worker_pid"] and row["source"] == "worker" and row["tasks"] == [7]
+	assert [{k: row[k] for k in ("kind", "name", "owner", "state", "what", "status")}] == [{"kind": "agent", "name": "t9-running-job", "owner": "datafix", "state": "RUNNING", "what": "runs for the test",
 	                       "status": "docs/agent-status/t9-running-job.md"}], s["procs"]
 	assert F.api("/panels/processes")["rows"] == s["procs"]
 
@@ -218,7 +220,7 @@ def test_t145_3_running_agent_without_label_matches_its_transcript():
 	registration belongs to it)."""
 	procs_path = os.path.join(F.STATE, "procs.json")
 	entries = json.load(open(procs_path, encoding="utf-8"))
-	entries.append({"kind": "agent", "agent": "t10-unlabelled-job", "pid": entries[0]["pid"], "lstart": entries[0]["lstart"], "owner": "datafix",
+	entries.append({"kind": "agent", "agent": "t10-unlabelled-job", "pid": entries[0]["pid"], "lstart": entries[0]["lstart"], "worker_pid": entries[0]["worker_pid"], "worker_lstart": entries[0]["worker_lstart"], "owner": "datafix",
 	                "what": "unlabelled", "status": "docs/agent-status/t9-running-job.md", "added": "2026-01-01 00:00:00"})
 	rows = F.stats_rows() + [F.session_row("agent-unl", "agent", "claude-sonnet-5-5", -120, 2000, 5000, agent_id="unl", last_context=33000,
 	                                       peak_context=34000, requests=7)]

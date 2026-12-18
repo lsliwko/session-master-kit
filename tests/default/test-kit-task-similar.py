@@ -158,8 +158,8 @@ def test_agent_add_est_and_hint():
 	rc, out = F.cli("agent-add", "--from", "me", "sim-b", "x", "--status", "docs/agent-status/sim-b.md", "--task", b)
 	assert rc == 0 and "hint: T%d has no estimate" % b in out, out
 	t = _tasks()
-	assert t[a]["est_seconds"] == 1200 and t[a]["est_source"] == "typed" and t[a]["state"] == "in_progress", t[a]
-	assert t[b]["est_source"] == "similar"
+	assert t[a]["est_seconds"] == 1200 and t[a]["est_source"] == "typed" and t[a]["state"] == "idle", t[a]
+	assert t[b]["state"] == "idle" and not t[b]["started"]
 	rc, out = F.cli("agent-add", "--from", "me", "sim-c", "x", "--status", "docs/agent-status/sim-c.md", "--est", "zz!")
 	assert rc != 0
 

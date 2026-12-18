@@ -26,6 +26,8 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Smoke tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
         run: ./tests.sh --smoke
 
   windows:
@@ -38,6 +40,8 @@ jobs:
         with:
           python-version: "3.12"
       - name: Smoke tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
         shell: cmd
         run: tests.bat --smoke
 

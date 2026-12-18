@@ -60,7 +60,7 @@ mkdir "$T/bin" && printf '#!/bin/sh\nexit 1\n' > "$T/bin/claude" && chmod +x "$T
 export PATH="$T/bin:$PATH"
 export TMPDIR="$T/tmp" TEMP="$T/tmp" TMP="$T/tmp"; mkdir -p "$TMPDIR"	# everything the tests create in the temp folder goes away with $T
 export HOME="$T/home" USERPROFILE="$T/home"; mkdir -p "$HOME"	# and so do the default state folders and everything else below the home folder
-unset SESSION_MASTER_STATE_ROOT
+unset SESSION_MASTER_STATE_ROOT AGENT_ROOT
 [ -n "$JOBS" ] || JOBS=$(python3 -I "$HERE/run-parallel.py" --default-jobs)
 # Keep a pristine copy for discovered Python files while shell checks mutate their project.
 cp -R "$P" "$T/pristine" || exit 1
@@ -101,10 +101,10 @@ M q-add "untitled?" >/dev/null 2>&1; [ $? != 0 ]; ok $? "q-add without --title r
 M q-add --title "first" "is it ok?" | grep -q "added Q1: first"; ok $? "q-add --title"
 printf 'Hard rules read: docs/hard-rules.md\n- 2026-12-03 10:00 step one\n' > "$P/docs/agent-status/job-a.md"
 echo '{"tool_name":"Agent","tool_input":{"description":"job a","prompt":"Read docs/hard-rules.md first. Status file: docs/agent-status/job-a.md"},"tool_response":{"status":"async_launched","agentId":"abc123"}}' | M agent-hook; ok $? "agent-hook exit 0"
-M procs | grep -q "agent job-a RUNNING"; ok $? "agent-hook registered job-a"
+M procs | grep -q "agent job-a UNKNOWN"; ok $? "agent-hook registered job-a"
 M agent-add --from me job-a "manual" --status docs/agent-status/job-a.md >/dev/null
 [ "$(grep -c '"agent": "job-a"' "$T/state/procs.json")" = 1 ]; ok $? "agent-add after hook: one entry"
-M status-all | grep -q "job-a RUNNING.*step one"; ok $? "status-all"
+M status-all | grep -q "job-a UNKNOWN.*No verified worker"; ok $? "status-all"
 printf 'STATUS: DONE\n' >> "$P/docs/agent-status/job-a.md"
 M procs | grep -q "job-a DONE (status file)"; ok $? "STATUS: DONE -> done"
 M agent-add --from me old-job "old" --status docs/agent-status/old.md >/dev/null

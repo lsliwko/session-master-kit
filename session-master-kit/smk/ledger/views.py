@@ -125,10 +125,10 @@ def q_load():
 	return _legacy_q_load()
 
 
-def _legacy_q_load():
+def _legacy_q_load(path=None):
 	"""Return (head, open entries, answered entries) parsed from the questions markdown file."""
 	try:
-		text = _read_markdown(places.q_path())
+		text = _read_markdown(path or places.q_path())
 	except FileNotFoundError:
 		text = Q_HEAD
 	head, _, rest = text.partition("\n## Open\n")
@@ -166,10 +166,10 @@ def t_load(active_waits=None, dependencies=None):
 	return _legacy_t_load()
 
 
-def _legacy_t_load():
+def _legacy_t_load(path=None):
 	"""Return (head, open entries, done entries) parsed from the tasks markdown file."""
 	try:
-		text = _read_markdown(places.t_path())
+		text = _read_markdown(path or places.t_path())
 	except FileNotFoundError:
 		text = T_HEAD
 	head, _, rest = text.partition("\n## Open\n")

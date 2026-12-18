@@ -8,6 +8,7 @@ P = _KL.providers(KIT_DIR)
 
 # Installed in <project>/session-master-kit/ -> the project is the folder above it
 from smk import project as _project  # noqa: E402
+from smk.session import tier_notice
 _REC = _project.build(KIT_DIR)
 PROJECT, CONFIG = _REC.path, _REC.config
 _TOOLING = CONFIG.get("tooling") if isinstance(CONFIG.get("tooling"), dict) else {}
@@ -112,7 +113,9 @@ def main():
 		if nh and model_hints:
 			hints.append(nh)
 		if hints:
-			return P.emit_pre_tool_context(proto, " ".join(hints))
+			return P.emit_pre_tool_context(proto, "\n".join([tier_notice.NOTICE, " ".join(hints)]))
+		if model_hints or proto == "codex":
+			return P.emit_context_injection(proto, "PreToolUse", tier_notice.NOTICE)
 		return P.emit_pre_tool_result(proto)
 	text = BLOCKED.format(rules=RULES, template=TEMPLATE)
 	try:

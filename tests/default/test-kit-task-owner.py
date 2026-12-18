@@ -1,4 +1,4 @@
-"""T83: a task started by an agent returns to idle when that agent finishes (task_progress plugin)."""
+"""T83: a task started by an agent goes to review when that agent finishes (task_progress plugin)."""
 import contextlib
 import io
 import json
@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
@@ -42,12 +42,17 @@ class Owner(unittest.TestCase):
 		self.h = {c.args[0]: c.args[1] for c in self.api.on.call_args_list}
 		self.cmd = {c.args[0]: c.args[1] for c in self.api.command.call_args_list}
 		self.procs = []
+		identity = patch.object(sys.modules["__main__"], "owner_state", return_value="alive", create=True)
+		identity.start()
+		self.addCleanup(identity.stop)
 
 	def write(self, procs):
 		"""Write PROCS as the process registry."""
 		(self.root / "procs.json").write_text(json.dumps(procs))
 
 	def agent(self, name, tasks, **kw):
+		if not kw:
+			kw.update(worker_pid=42, worker_lstart="fixture")
 		"""Build a registry row of an agent NAME working on TASKS."""
 		return dict(kind="agent", agent=name, tasks=tasks, run_id=name + "-run", status="docs/agent-status/%s.md" % name, **kw)
 
@@ -80,7 +85,7 @@ class Owner(unittest.TestCase):
 		self.write([self.agent("a1", [1], done=True, ended="x")])
 		self.tick()
 		st, by, note = self.row(1)
-		self.assertEqual(st, "idle")
+		self.assertEqual(st, "review")
 		self.assertIn("a1 finished", note)
 		self.assertIn("task still open", note)
 
@@ -90,15 +95,16 @@ class Owner(unittest.TestCase):
 		self.h["agent_add"]({"agent": "a2", "tasks": [2]})
 		(self.root / "docs/agent-status").mkdir()
 		(self.root / "docs/agent-status/a2.md").write_text("x\nSTATUS: DONE\n")
+		self.write([self.agent("a2", [2], worker_exit=200)])
 		with contextlib.redirect_stdout(io.StringIO()):
 			self.cmd["t-progress"]([])
 		self.assertEqual(self.row(2)[0], "in_progress")
 		self.assertEqual(self.tick(), [2])
 		self.assertEqual(self.tick(), [])
 		self.assertEqual(self.conn.execute("SELECT fence, run_id, before_state, after_state FROM task_progress_corrections").fetchall(),
-		                 [(7, "a2-run", "in_progress", "idle")])
+		                 [(7, "a2-run", "in_progress", "review")])
 		st, by, note = self.row(2)
-		self.assertEqual(st, "idle")
+		self.assertEqual(st, "review")
 		self.assertIn("STATUS: DONE", note)
 
 	def test_other_running_agent_keeps_in_progress(self):
@@ -110,7 +116,7 @@ class Owner(unittest.TestCase):
 		self.assertEqual(self.row(1)[0], "in_progress")
 		self.write([self.agent("a1", [1], done=True), self.agent("b1", [1], done=True)])
 		self.tick()
-		self.assertEqual(self.row(1)[0], "idle")
+		self.assertEqual(self.row(1)[0], "review")
 
 	def test_done_task_stays_done(self):
 		"""Check: done task stays done."""
@@ -142,7 +148,7 @@ class Owner(unittest.TestCase):
 		e = self.agent("a1", [1])
 		self.write([e])
 		self.h["agent_add"]({"agent": "a1", "tasks": [1]})
-		self.write([dict(e, done=True)])
+		self.write([dict(e, done=True, worker_exit=200)])
 		def restart():
 			"""Replace the row after planning."""
 			tp.upsert_task_progress(self.conn, 1, state="in_progress", actor="a1", note="manual")
@@ -172,6 +178,8 @@ class Owner(unittest.TestCase):
 		self.write([e])
 		self.h["agent_add"]({"agent": "a1", "tasks": [1]})
 		(self.root / "docs/agent-status").mkdir()
+		e.update(worker_exit=200)
+		self.write([e])
 		(self.root / e["status"]).write_text("**STATUS: BLOCKED**\n")
 		self.assertFalse(tp._agent_running(e, self.root))
 		self.assertFalse(tp._agents_done_tasks({1: {"open": True}}, [], [e], self.root))

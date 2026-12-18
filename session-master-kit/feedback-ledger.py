@@ -275,7 +275,7 @@ def verify(led, targets):
 		try:
 			r = PC.run_shell_capture(cmd, timeout=float(CFG.get("verify_timeout", 600)), cwd=PROJECT)
 		except Exception as ex:
-			print("%s: verify could not run: %s" % (t, ex))
+			print("%s: verify could not run: %s" % (t, PC.subprocess_error(ex)))
 			rc_all = 1
 			continue
 		bad = set()

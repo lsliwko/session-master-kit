@@ -8,6 +8,7 @@ import re
 import shutil
 import sys
 import tempfile
+import textwrap
 import time
 
 from smk.base import timefmt
@@ -110,6 +111,8 @@ def kit_payload(kit_dir=None):
 		else:
 			dirs[:] = [d for d in dirs if d not in _NOT_PAYLOAD]
 		for f in files:
+			if rel_root == "." and re.fullmatch(r"UPGRADE-(?:[0-9]+\.){2}[0-9]+-(?:[0-9]+\.){2}[0-9]+\.md", f):
+				continue	# Project upgrade history survives drift checks, pruning and rollback.
 			if f in _NOT_PAYLOAD or f.endswith((".pyc", ".pyo")) or (rel_root == "." and f in _PROJECT_OWNED):
 				continue
 			out.append(os.path.normpath(os.path.join(rel_root, f)))
@@ -208,9 +211,8 @@ def _provider_handover_skill(provider, label, notes=False):
 	"""Return the generated takeover skill text; step 5 names q-requests/improvements only when NOTES (master_notes installed) is true."""
 	step5 = ("5. At handover, whenever capacity opens, after each completion or blocker and before ending a turn, check `master.py t-list`."
 	         + (" With master_notes installed, review `q-requests` and promote or dismiss each request. Check `master.py improvements next` and run `master.py improvements queue` to link actionable notes to tasks before selecting work." if notes else ""))
-	rel = PROVIDER_HANDOVER_SKILLS.get(provider, ("", ""))[0]
-	# the frontmatter name of a SKILL.md equals its folder name (hosts list skills by folder)
-	name = os.path.basename(os.path.dirname(rel)) if rel.endswith("/SKILL.md") else "session-master-handover-" + provider
+	rel = PROVIDER_HANDOVER_SKILLS[provider][0]
+	name = os.path.basename(os.path.dirname(rel)) if rel.endswith("/SKILL.md") else os.path.splitext(os.path.basename(rel))[0]
 	return "\n".join((
 		"---", "name: " + name,
 		"description: Take over or hand off the session-master role safely in a multi-provider project.", "---",
@@ -228,6 +230,49 @@ def _provider_handover_skill(provider, label, notes=False):
 		""))
 
 
+def _skill_groups(home=False):
+	"""Group hosts by file. Home copies may also be in the provider's own skills directory."""
+	groups = {}
+	for provider, (rel, _) in PROVIDER_HANDOVER_SKILLS.items():
+		groups.setdefault(rel, []).append(provider)
+		if home and rel.endswith("/SKILL.md"):
+			for folder in _PM.provider(provider).DIRS:
+				if folder.startswith("~/"):
+					path = folder[2:] + "/skills/handover-session-master/SKILL.md"
+					if path != rel:
+						groups.setdefault(path, []).append(provider)
+	return groups
+
+
+def _old_skill_paths(rel):
+	if "handover-session-master" not in rel:
+		return
+	old = "session-master-handover"
+	yield rel.replace("handover-session-master", old)
+	if rel.endswith("/SKILL.md"):
+		for provider in PROVIDER_HANDOVER_SKILLS:
+			yield rel.replace("handover-session-master", old + "-" + provider)
+
+
+def _linked_skill(target, rel):
+	path = os.path.join(os.path.realpath(target), rel)
+	return os.path.realpath(path) != os.path.normpath(path)
+
+
+def _remove_skill(target, rel, expected, dry=False):
+	path = os.path.join(target, rel)
+	if _linked_skill(target, rel) or _read_text(path) != expected:
+		return	# another install or a user changed the file during migration
+	print("would remove" if dry else "remove", path)
+	if not dry:
+		os.unlink(path)
+		if rel.endswith("/SKILL.md"):
+			try:
+				os.rmdir(os.path.dirname(path))
+			except OSError:
+				pass	# leave any other files in place
+
+
 def install_provider_handover_skills(target, dry=False):
 	"""Create or refresh generated per-provider takeover skills without replacing user-authored files.
 
@@ -235,26 +280,36 @@ def install_provider_handover_skills(target, dry=False):
 	so files the project deleted stay away; a project without one gets the files of all providers."""
 	notes = _notes_plugin_installed(target)
 	wanted = _PM.load_config(target, os.path.join(target, "session-master-kit")).get("takeover_skills")
-	if not isinstance(wanted, list):
-		present = _generated_skills(target)
-		wanted = [p for p, (rel, _label) in PROVIDER_HANDOVER_SKILLS.items() if rel in present or not present]
+	_install_skills(target, dry, notes, wanted)
+	home = os.path.expanduser("~")
+	if os.path.isabs(home) and os.path.realpath(home) != os.path.realpath(target):
+		_install_skills(home, dry, False, None, home=True)
+
+
+def _install_skills(target, dry, notes, wanted, home=False):
+	present = _generated_skills(target, home)
 	skipped = []
-	for provider, (rel, label) in PROVIDER_HANDOVER_SKILLS.items():
+	for rel, hosts in _skill_groups(home).items():
+		old = [r for r in _old_skill_paths(rel) if r in present]
+		if home and not old:
+			continue	# never introduce a home skill for a project install
 		path = os.path.join(target, rel)
-		data = _provider_handover_skill(provider, label, notes)
-		exists = os.path.exists(path)
-		existing = _read_text(path)
-		if exists and PROVIDER_SKILL_MARK not in existing:
-			print("kept    %s (user-authored file; generated skill not installed)" % rel)
-			continue
-		if not exists and provider not in wanted:
-			skipped.append(provider)
-			continue
-		if existing == data:
-			continue
-		print("%s %s" % ("would update" if dry and exists else "would create" if dry else "update" if exists else "create", rel))
-		if not dry:
-			_atomic_write(path, data)
+		display = path if home else rel
+		create = any(p in wanted for p in hosts) if isinstance(wanted, list) else bool(old) or not present
+		if rel not in present and not create and not os.path.lexists(path):
+			skipped.extend(hosts)
+		elif _linked_skill(target, rel) or (os.path.lexists(path) and rel not in present):
+			print("kept    %s (user-authored file or link; generated skill not installed)" % display)
+		else:
+			label = ", ".join(PROVIDER_HANDOVER_SKILLS[p][1] for p in hosts)
+			data = _provider_handover_skill(hosts[0], label, notes)
+			action = "update" if rel in present else "create"
+			if rel not in present or present[rel][0] != data:
+				print(("would " if dry else "") + action, display)
+				if not dry:
+					_atomic_write(path, data)
+		for r in old:
+			_remove_skill(target, r, present[r][0], dry)
 	if skipped:
 		print("takeover skills not created for: %s (to add one, list the wanted providers in the config key \"takeover_skills\")" % ", ".join(skipped))
 
@@ -273,7 +328,7 @@ def install_manual(target, dry=False):
 
 def missing_hooks(target):
 	"""Print the hook entries of the kit's templates that the hook settings of the project TARGET do not have; hosts without a settings file are left out.
-	Returns True when settings were checked and nothing is missing."""
+	Return True for complete settings, False for missing entries, or None if no settings could be checked."""
 	checked = missing = False
 	for host, provider in _HOOK_HOSTS.items():
 		prov = _PM.provider(provider)
@@ -296,7 +351,7 @@ def missing_hooks(target):
 				print("  %s: %s" % (event, command))
 			print("  add them all (shows the changes and asks first): python3 -I %s setup %s --provider %s" % (
 				PC.quote_arg(os.path.join(M.KIT_DIR, "installer.py")), PC.quote_arg(target), host))
-	return checked and not missing
+	return not missing if checked else None
 
 
 def _plugin_diffs(target):
@@ -454,14 +509,17 @@ def _previous_dir(target, dest):
 	return os.path.join(M.P.state_dir(target, M.P.load_config(target, dest)), "kit-previous-" + key)
 
 
-def _generated_skills(target):
+def _generated_skills(target, home=False):
 	"""{path: [text, modification time in ns]} of the generated takeover skill files in the project TARGET."""
 	found = {}
-	for rel, _label in PROVIDER_HANDOVER_SKILLS.values():
-		path = os.path.join(target, rel)
-		text = _read_text(path)
-		if PROVIDER_SKILL_MARK in text:
-			found[rel] = [text, os.stat(path).st_mtime_ns]
+	for name in _skill_groups(home):
+		for rel in (name, *_old_skill_paths(name)):
+			path = os.path.join(target, rel)
+			if not os.path.isfile(path) or _linked_skill(target, rel):
+				continue
+			text = _read_text(path)
+			if re.search("^" + re.escape(PROVIDER_SKILL_MARK) + r"[ ;]", text, re.M):
+				found[rel] = [text, os.stat(path).st_mtime_ns]
 	return found
 
 
@@ -554,23 +612,19 @@ def retired_files(dest):
 
 
 def _remove_retired(dest, files, dry=False):
-	"""Move the retired FILES (kit paths) out of DEST (the previous version holds them for a rollback); DRY only lists them. One line per folder."""
-	groups = {}
+	"""Report each retired file in the preview or after removing its installed copy."""
 	for rel in files:
-		groups.setdefault(os.path.dirname(rel), []).append(rel)
-	for group, rels in sorted(groups.items()):
-		name = (group.replace(os.sep, "/") + "/") if group else rels[0].replace(os.sep, "/")
-		print("%s %s/%s (retired; %s unchanged%s)" % ("would move away" if dry else "moved away", M.KIT_FOLDER, name,
-		      "%d files" % len(rels) if group else "file", "" if dry else "; kept for --rollback"))
-	if dry:
-		return
-	for rel in files:
+		name = M.KIT_FOLDER + "/" + rel.replace(os.sep, "/")
+		if dry:
+			print("would move away %s (retired; file unchanged)" % name)
+			continue
 		path = os.path.join(dest, rel)
 		try:
 			os.remove(path)
 		except OSError as ex:
 			print("install: retired file %s stays (%s)" % (rel, ex), file=sys.stderr)
 			continue
+		print("moved away %s (retired; file unchanged; kept for --rollback)" % name)
 		folder = os.path.dirname(path)
 		while len(folder) > len(dest) and os.path.isdir(folder) and not os.listdir(folder):
 			os.rmdir(folder)
@@ -748,10 +802,21 @@ def _rollback(target, dest, marker):
 		print("install: version %s could NOT be restored completely; by hand:\n  %s" % (manifest["version"], "\n  ".join(problems)), file=sys.stderr)
 		return 3
 	current = _generated_skills(target)
-	for rel, (text, mtime) in (manifest.get("skills") or {}).items():
-		if rel in current and current[rel][0] != text:
-			_atomic_write(os.path.join(target, rel), text)
-			os.utime(os.path.join(target, rel), ns=(mtime, mtime))
+	previous = manifest.get("skills") or {}
+	for name in _skill_groups():
+		renamed = False
+		for rel in (name, *_old_skill_paths(name)):
+			if rel not in previous:
+				continue
+			path = os.path.join(target, rel)
+			text, mtime = previous[rel]
+			restore = rel != name and not os.path.lexists(path) and not _linked_skill(target, rel)
+			if restore or (rel in current and current[rel][0] != text):
+				_atomic_write(path, text)
+				os.utime(path, ns=(mtime, mtime))
+				renamed = renamed or restore
+		if renamed and name in current and name not in previous:
+			_remove_skill(target, name, current[name][0])
 	marker.seek(0)
 	marker.truncate()
 	print("rollback: %s: version %s -> %s (kept %s)" % (dest, version, manifest["version"], manifest.get("time", "?")))
@@ -803,6 +868,99 @@ def _with_marker(dest, action):
 				pass
 
 
+def _release_notes(changelog, old, new):
+	"""Collect releases in (old, new] in upgrade order, with migration instructions before other changes."""
+	releases = []
+	for section in re.split(r"(?m)^## ", changelog)[1:]:
+		title, _, body = section.partition("\n")
+		version = _version_tuple(title.lstrip("["))
+		if version and old < version <= new:
+			releases.append((version, body))
+	guides, notes, headlines = [], [], []
+	for version, body in sorted(releases):
+		label = ".".join(map(str, version))
+		instructions, changes = [], []
+		for block in re.split(r"(?m)(?=^### )", body):
+			block = block.strip()
+			if not block or re.fullmatch(r"\[Release artifacts\]\(.*\)", block):
+				continue
+			heading = block.split("\n", 1)[0].lower() if block.startswith("### ") else ""
+			guide = heading.startswith(("### upgrading", "### breaking", "### migration"))
+			if guide:
+				instructions.append(block)
+			elif heading == "### added":
+				# Additions can change existing defaults. Keep them available without obscuring migration steps.
+				changes.append("<details><summary>Added</summary>\n\n" + block.partition("\n")[2].strip() + "\n\n</details>")
+			else:
+				changes.append(block)
+			for line in re.findall(r"(?m)^(?:[-*]|\d+\.) (.+)", block):
+				if "breaking" in heading or "breaking" in line.lower():
+					priority = 0
+				elif guide:
+					priority = 1
+				elif re.search(r"(?i)\b(first (?:master )?claim|hook templates?|installer|install)\b", line):
+					priority = 2
+				elif re.search(r"(?i)\b(defaults?|no longer|requires?|removed)\b", line):
+					priority = 3
+				else:
+					priority = 4
+				summary = re.sub(r" \([^()]*\.json[^()]*\)", "", line.replace("**", ""))
+				headlines.append((priority, label, re.split(r"(?<=\.)\s", summary, 1)[0]))
+		if instructions:
+			guides.extend(["## " + label + " upgrade instructions"] + instructions)
+		if changes:
+			notes.extend(["## " + label] + changes)
+	return guides + notes, headlines, len(releases)
+
+
+def _upgrade_notes(target, previous, dry):
+	"""Preview or save one local upgrade guide and print up to four short highlights plus the version range."""
+	current = _kit_version(M.KIT_DIR)
+	if not all(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", v) for v in (previous, current)):
+		return
+	old, new = _version_tuple(previous), _version_tuple(current)
+	if old >= new:
+		return
+	root = os.path.dirname(M.KIT_DIR)
+	if os.path.basename(M.KIT_DIR) == "session_master_kit":
+		root = os.path.join(sys.prefix, "share", "session-master-kit")
+	changelog = _read_text(os.path.join(root, "CHANGELOG.md")) if _kit_version(root) == current else ""
+	notes, headlines, count = _release_notes(changelog, old, new)
+	path = os.path.join(target, M.KIT_FOLDER, "UPGRADE-%s-%s.md" % (previous, current))
+	title = "Upgrade from %s to %s" % (previous, current)
+	if not count:
+		notes.append("No matching release entries were available. Check CHANGELOG.md in the kit checkout.")
+	elif not notes:
+		notes.append("No upgrade instructions or changes were listed for this range.")
+	data = "\n\n".join(["# " + title] + notes) + "\n"
+	if os.path.lexists(path):
+		print("Upgrade notes: keeping existing file " + path)
+	elif dry:
+		print("Upgrade notes: would write " + path)
+	else:
+		try:
+			_atomic_write(path, data)
+		except OSError as ex:
+			print("WARNING: could not save upgrade notes to %s (%s). Check CHANGELOG.md in the kit checkout." % (path, ex), file=sys.stderr)
+		else:
+			print("Upgrade notes: " + path)
+	print("  - " + title + (" (%d releases)." % count if count > 1 else "."))
+	selected = {}
+	for priority, version, summary in sorted(headlines, key=lambda item: item[0]):
+		selected.setdefault((priority, version), summary)
+		if len(selected) == 4:
+			break
+	for (_, version), summary in selected.items():
+		print("  - %s  %s" % (version, textwrap.shorten(summary, 110, placeholder="...")))
+	if not selected:
+		print("  - " + (notes[0] if len(notes) == 1 else "Read the upgrade instructions in the notes file."))
+	if len(selected) < 2:
+		print("  - Check project plugins with master.py plugins --check.")
+	log = os.path.join(target, "docs", "smk-upgrade-log.md")
+	if os.path.isfile(log):
+		print("Project upgrade log: " + log)
+
+
 def install_kit(target, dry=False, prune=False, self_test=True, rollback=False, report_hooks=True):
 	"""Install or upgrade the kit into TARGET/session-master-kit/ from this folder. Kit files are copied (changed ones replaced
 	atomically; PRUNE moves installed files that are no longer part of the kit into <kit folder>/.state/pruned-<time>/ instead of only listing them);
@@ -828,10 +986,15 @@ def install_kit(target, dry=False, prune=False, self_test=True, rollback=False, 
 	if os.path.isdir(dest) and os.path.samefile(dest, M.KIT_DIR):
 		print("install: %s is this kit folder itself (run install from a kit checkout)" % dest, file=sys.stderr)
 		return 2
+	previous = _kit_version(dest)
+	if report_hooks:
+		print("install: preview only. Review the list before rerunning without --dry-run. The install runs without prompting." if dry else
+		      "install: applying changes without prompting. Use --dry-run first to preview changes.")
 	if dry:
 		_remove_stale_temp_files(dest, True)
 		_copy_kit(dest, True, prune)
 	else:
+		folder = None
 		if not M.P.env_state_dir():	# such a folder belongs to the calling session, not to TARGET
 			try:
 				folder, other = M.P.claim_state_dir(target, M.P.load_config(target, dest))
@@ -842,6 +1005,8 @@ def install_kit(target, dry=False, prune=False, self_test=True, rollback=False, 
 		code = _with_marker(dest, lambda marker: _install_checked(target, dest, prune, self_test, marker))
 		if code:
 			return code
+		if folder:
+			M._submod("machine_runs").register_project(target, folder)
 	old = [d for d in ("tools/session-master",) if os.path.isfile(os.path.join(target, d, "master.py"))
 	       and not is_forwarder(os.path.join(target, d, "master.py"))]
 	if old:
@@ -851,19 +1016,23 @@ def install_kit(target, dry=False, prune=False, self_test=True, rollback=False, 
 	plugin_differences(target, dry)
 	running_processes(target)
 	install_provider_handover_skills(target, dry=dry)
-	complete = missing_hooks(target) if report_hooks else False
-	if report_hooks:
-		print("Optional project search servers: python3 -I %s/installer.py setup %s --mcp --dry-run" % (M.KIT_FOLDER, PC.quote_arg(target)))
+	_upgrade_notes(target, previous, dry)
+	if not report_hooks:
+		return 0
+	complete = missing_hooks(target)
+	print("Optional project search servers: python3 -I %s/installer.py setup %s --mcp --dry-run" % (M.KIT_FOLDER, PC.quote_arg(target)))
+	if complete is not None:
+		if complete:
+			print("hooks: complete, nothing to merge")
+		return 0
 	try:
 		provider = M.session_provider()
 	except Exception:
 		provider = None
 	prov = _PM.provider(provider)
 	example = prov.HOOK_EXAMPLE if prov else ""
-	if complete:
-		print("hooks: complete, nothing to merge")
-	elif example:
-		print("hooks: " + example % {"kit": M.KIT_FOLDER, "target": target})
+	if example:
+		print("Optional hooks: " + example % {"kit": M.KIT_FOLDER, "target": target})
 	else:
 		hints = "; ".join(p.HOOK_HINT for p in _PM.providers() if p.HOOK_HINT)
 		print("hooks: provider examples are in %s/templates/; select the matching host configuration (%s)" % (M.KIT_FOLDER, hints))
@@ -1311,7 +1480,8 @@ def cli():
 	args = sys.argv[1:]
 	if not args or args[0] in ("-h", "--help"):
 		print("smk setup [PROJECT] [--dry-run] [--provider HOST] [--mcp] [--yes]\n"
-		      "smk install PROJECT [--dry-run] [--prune] [--no-self-test] [--rollback]\nsmk dashboard [OPTIONS]\n"
+		      "smk install PROJECT [--dry-run] [--prune] [--no-self-test] [--rollback]\n"
+		      "  install runs without prompting. Preview with --dry-run first. Use setup for an interactive hook merge.\nsmk dashboard [OPTIONS]\n"
 		      "smk COMMAND [ARGS...]   Run a master.py command in a trusted project. See smk help.")
 		return 0
 	if args[0] == "setup":

@@ -9,6 +9,7 @@ from smk.hooks import entry
 from smk.hooks import common
 from smk.pluginhost import loader
 from smk.session import file_locks
+from smk.session import git_gate
 from smk.session import guarded
 from smk.session import handover
 from smk.session import home
@@ -113,11 +114,73 @@ def _project_shell(data, command):
 	return False, None
 
 
+def _home_git(data, command, agent):
+	"""Apply the home policy after other checks. Only a single direct call can spend a permit."""
+	import shlex
+	denied = "BLOCKED: git policy for home"
+	lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>\n")
+	lexer.whitespace = " \t\r"
+	lexer.whitespace_split = True
+	lexer.commenters = ""
+	try:
+		words = list(lexer)
+	except ValueError:
+		return denied if re.search(r"\bgit\b", command, re.I) else None
+	parts = [[]]
+	for word in words:
+		if re.fullmatch(r"[;&|()<>\n]+", word):
+			parts.append([])
+		else:
+			parts[-1].append(word)
+	for part in parts:
+		for i, word in enumerate(part):
+			if os.path.basename(PC.posix_path(word)).lower() not in ("git", "git.exe"):
+				continue
+			args = part[i + 1:]
+			guard = _submod("git_guard")
+			if guard.allowed(args, home=True):
+				break
+			if agent or i or len(parts) != 1 or "$(" in command or "`" in command:
+				return denied
+			cwd = common._hook_cwd(data)
+			while args and args[0].startswith("-"):
+				if args[0] in guard.GLOBAL_FLAGS:
+					args.pop(0)
+					continue
+				if not args[0].startswith("-C"):
+					return denied
+				path = args.pop(0)[2:]
+				if not path and args:
+					path = args.pop(0)
+				if re.search(r"[$*?\[{}]", path):
+					return denied
+				cwd = os.path.realpath(os.path.join(cwd, os.path.expanduser(path)))
+			if not args or args[0] not in ("commit", "push") or not home.under(cwd, home.REPO):
+				return denied
+			return None if git_gate.consume(args[0], data.get("session_id")) else denied
+	return None
+
+
 def _hook_builtin_reason(data):
+	"""Check all other restrictions before consuming a one-shot Git permit."""
+	agent = P.hook_agent_id(data) or P.transcript_agent_id(str(data.get("transcript_path") or ""))
+	reason = _tool_restriction(data, agent)
+	if reason or data.get("tool_name") != "Bash" or not git_gate.enabled():
+		return reason
+	cmd = (data.get("tool_input") or {}).get("command", "")
+	try:
+		agent = agent or data.get("agent_id") or data.get("agentId")
+		if agent and re.search(r"\bmaster\.py\b.*\bgit-gate\b", cmd):
+			return "BLOCKED (agent): only the master can open the Git gate."
+		return _home_git(data, cmd, agent)
+	except Exception:
+		return "BLOCKED: cannot verify home Git policy"
+
+
+def _tool_restriction(data, agent):
 	"""Reason why the built-in rules block this tool call (protected files, file locks, master-only commands), else None."""
 	tool = data.get("tool_name", "")
 	inp = data.get("tool_input", {}) or {}
-	agent = P.hook_agent_id(data) or P.transcript_agent_id(str(data.get("transcript_path") or ""))
 	if agent:
 		handover_path = PC.path_key(os.path.join(home.REPO, handover.HANDOVER))
 		path = inp.get("file_path") or inp.get("notebook_path") or ""

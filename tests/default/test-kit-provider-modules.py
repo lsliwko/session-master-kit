@@ -45,7 +45,7 @@ class FakeProvider(Provider):
 	KNOWN_MODELS = ("fakemodel-1",)
 	CHART_LABEL = "Fake"
 	DEFAULT_RULE = {"complexity": "low", "instructions": "Fake work."}
-	SKILL_PATH = ".fake/skills/session-master-handover/SKILL.md"
+	SKILL_PATH = ".fake/skills/handover-session-master/SKILL.md"
 	SKILL_LABEL = "Fake Host CLI"
 	HOOK_TEMPLATE_HOSTS = {"fakehost": "fake"}
 	HELPER_CLI = {"bins": ("fakecli",), "model": "", "model_flag": ["-m"], "argv": ["run", "{prompt}"], "sub": 1}
@@ -337,7 +337,7 @@ def test_fake_provider_needs_one_file_and_one_registration():
 	assert r["ids"][-1] == "fake" and r["label"] == "Fake Host" and r["alias"] == "fake" and r["meta"], r
 	assert r["cmd"] is True and r["model"] == "fake" and r["known"] == ["fakemodel-1"], r
 	assert out["helper"]["order"][-1] == "fake" and out["helper"]["cli"] and out["helper"]["alias"] == "fake", out["helper"]
-	assert out["installer"] == {"host": "fake", "skill": [".fake/skills/session-master-handover/SKILL.md", "Fake Host CLI"]}, out["installer"]
+	assert out["installer"] == {"host": "fake", "skill": [".fake/skills/handover-session-master/SKILL.md", "Fake Host CLI"]}, out["installer"]
 	assert out["tuning"] == {"window": 64000, "compact": "/fake-compact"}, out["tuning"]
 	assert out["quota"] == {"stats": True, "pool": ["fake"]}, out["quota"]
 	d = out["dashboard"]

@@ -293,7 +293,7 @@ class Launcher(base.AgentRun):
 		out = self.agy("--ground-rules", rules, "--root", self.bin, "--work-dir", work)
 		self.assertEqual(out.returncode, 0, out.stderr)
 		self.assertIn("3840 tokens", out.stdout)
-		self.assertIn("seconds", out.stdout)
+		self.assertRegex(out.stdout, r"3840 tokens, \d+\.\d{2} s\b")
 		row, = self.stats()
 		self.assertEqual([row[k] for k in ("continued", "tokens_in", "tokens_out", "tokens_cached", "tokens_thinking",
 		                                  "tokens", "five_hour_before", "weekly_after")], [2, 3600, 240, 1500, 60, 3840, 85, 95])
@@ -394,6 +394,82 @@ class Launcher(base.AgentRun):
 		(self.work / "session.env").write_text("CONVERSATION='$(invalid)'\n")
 		self.assertEqual(self.agy("--work-dir", self.work, "--follow-up").returncode, 2)
 		self.assertEqual(self.registry(), [])
+
+	@unittest.skipIf(base.PC.is_windows(), "terminate does not deliver a catchable signal on Windows")
+	def test_launcher_signal(self):
+		"""Stop a disposable launcher and its private tree. Fail the queued message for that run."""
+		slow = r'''
+import os, pathlib, subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(20)"])
+print("session id: waiting", flush=True)
+pathlib.Path("ready").write_text(str(child.pid))
+time.sleep(20)
+'''
+		self.env["SMK_QUOTA_CACHE_ONLY"] = "1"
+		ledger = self.root / "messages.jsonl"
+		self.env["MASTER_LEDGER_FILE"] = str(ledger)
+		for name in ("codex", "agy"):
+			self.fake(name, slow)
+			ready = self.root / "ready"
+			command = self.command(name, self.brief, "--provider", name, "--run-id", name, "--limit", "0.25")
+			with subprocess.Popen(command, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env) as launcher:
+				deadline = time.monotonic() + 10
+				while time.monotonic() < deadline:
+					entry = next((e for e in self.registry() if e.get("run_id") == name), {})
+					if ready.exists() and ready.read_text() and entry.get("worker_pid"):
+						break
+					time.sleep(0.05)
+				self.assertTrue(ready.is_file())
+				pids = [entry["worker_pid"], int(ready.read_text())]
+				ready.unlink()
+				message = dict(kind="agent_message", id=1, event="send", ts="2026-01-01 10:00:00", job=name,
+				               run_id=name, text="continue", route=dict(mode="followup", automatic=True))
+				ledger.write_text(json.dumps(message) + "\n")
+				launcher.terminate()
+				_, err = launcher.communicate(timeout=10)
+				self.assertEqual(launcher.returncode, 143, err)
+			entry = next(e for e in self.registry() if e.get("run_id") == name)
+			self.assertIsNone(entry["launcher_pid"])
+			self.assertEqual(entry["worker_rc"], 143)
+			self.assertEqual(self.stats()[-1]["status"], "INTERRUPTED")
+			self.assertEqual(json.loads(ledger.read_text().splitlines()[-1])["event"], "failed")
+			deadline = time.monotonic() + 3
+			for pid in pids:
+				while base.PC.pid_alive(pid) and time.monotonic() < deadline:
+					time.sleep(0.05)
+				self.assertFalse(base.PC.pid_alive(pid))
+
+	def test_demo_command_timeout(self):
+		"""Bound an actual shell command and terminate its disposable descendants."""
+		script = self.root / "sleeping command.py"
+		script.write_text("""import os, subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(15)"])
+print(os.getpid(), child.pid, flush=True)
+time.sleep(15)
+""")
+		cmd = " ".join(base.PC.quote_arg(arg) for arg in (sys.executable, "-I", str(script)))
+		with (self.root / "log").open("w+") as log, base.mock.patch.dict(os.environ, MASTER_SHELL=""):
+			with self.assertRaises(subprocess.TimeoutExpired):
+				base.PC.run_shell(cmd, self.root, log, timeout=2)
+			log.seek(0)
+			pids = [int(part) for part in log.read().split()]
+		self.assertEqual(len(pids), 2)
+		deadline = time.monotonic() + 3
+		for pid in pids:
+			while base.PC.pid_alive(pid) and time.monotonic() < deadline:
+				time.sleep(0.05)
+			self.assertFalse(base.PC.pid_alive(pid))
+
+	def test_startup_budget(self):
+		"""A silent header times out separately. A ready worker can use its full job budget."""
+		self.env["SMK_QUOTA_CACHE_ONLY"] = "1"
+		self.fake("codex", 'import time\ntime.sleep(5)\n')
+		result = self.run_job("job", self.brief, "--startup-timeout", "0.25")
+		self.assertEqual(result.returncode, 124, result.stderr)
+		self.fake("codex", 'import time\nprint("session id: ready", flush=True)\ntime.sleep(1.5)\n')
+		result = self.run_job("job", self.brief, "--startup-timeout", "1")
+		self.assertEqual(result.returncode, 0, result.stderr)
+		self.assertEqual([row["exit"] for row in self.stats()], [124, 0])
 
 	def test_timeout(self):
 		"""Bound silent startup and output waits. A sibling process stays alive as the worker tree exits."""

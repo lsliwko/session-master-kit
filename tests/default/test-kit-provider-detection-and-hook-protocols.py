@@ -198,6 +198,47 @@ class TestProviderDetection(unittest.TestCase):
 			self.assertIn(pid, P.PROVIDER_METADATA)
 			self.assertIn(pid, P.DEFAULT_MODEL_TIERS)
 
+	def test_hook_session_aliases(self):
+		"""Every hook wire format and the command audit use the same session identifier."""
+		from smk.providers.protocol import audit_ids
+		cases = (
+			("claude", {"session_id": "claude-1", "hook_event_name": "PreToolUse"}, "claude-1"),
+			("codex", {"codex_session_id": "codex-1"}, "codex-1"),
+			("gemini-cli", {"session_id": "gemini-1", "hook_event_name": "BeforeTool"}, "gemini-1"),
+			("antigravity", {"conversationId": "gravity-1"}, "gravity-1"),
+			("cursor", {"conversation_id": "cursor-1", "cursor_version": "0.50"}, "cursor-1"),
+			("windsurf", {"trajectory_id": "windsurf-1", "agent_action_name": "pre_run_command"}, "windsurf-1"),
+			("copilot", {"sessionId": "copilot-1"}, "copilot-1"),
+			("devin-local", {"session_id": "devin-1", "hook_event_name": "PreToolUse", "prompt_id": "prompt-1"}, "devin-1"),
+		)
+		with mock.patch.dict(os.environ, {"DEVIN_PROJECT_DIR": _ISO}):
+			for expected, payload, sid in cases:
+				with self.subTest(protocol=expected):
+					original = dict(payload)
+					proto, norm = P.normalize_hook_payload(payload)
+					self.assertEqual((proto, norm.get("session_id")), (expected, sid))
+					self.assertEqual(audit_ids(payload)[0], sid)
+					self.assertEqual(audit_ids(norm)[0], sid)
+					self.assertEqual(payload, original)
+					self.assertEqual({k: norm[k] for k in original}, original)
+
+	def test_hook_session_alias_precedence(self):
+		"""A populated canonical key wins; empty keys fall through without inventing a session id."""
+		from smk.providers.protocol import audit_ids
+		aliases = {"codex_session_id": "codex", "sessionId": "copilot", "conversationId": "antigravity",
+		           "conversation_id": "cursor", "trajectory_id": "windsurf"}
+		for payload, sid in ((dict(aliases, session_id="canonical"), "canonical"),
+		                     (dict(aliases, session_id=""), "codex"),
+		                     ({"session_id": None, "conversationId": "antigravity"}, "antigravity"),
+		                     ({"conversation_id": "cursor"}, "cursor"),
+		                     ({"trajectory_id": "windsurf"}, "windsurf")):
+			with self.subTest(payload=payload):
+				_, norm = P.normalize_hook_payload(payload)
+				self.assertEqual(norm.get("session_id"), sid)
+				self.assertEqual(audit_ids(payload)[0], sid)
+		self.assertNotIn("session_id", P.normalize_hook_payload({})[1])
+		self.assertNotIn("session_id", P.normalize_hook_payload({"codex_session_id": ""})[1])
+
 	def test_cursor_windsurf_copilot_hook_protocols(self):
 		"""Cursor, Windsurf and Copilot payloads are recognized and normalized, and master.py hook answers in each host's format."""
 		# Cursor beforeShellExecution
@@ -358,6 +399,23 @@ class TestMultiProtocolHooks(unittest.TestCase):
 class TestMultiProviderTranscripts(unittest.TestCase):
 	"""Transcript format detection, token and context extraction for each provider's transcript layout."""
 
+	def test_codex_alias_reinjects_compaction(self):
+		"""The main-context hook reinjects a pending snapshot for an alias-only Codex session."""
+		with tempfile.TemporaryDirectory(dir=_ISO) as state:
+			transcript = os.path.join(state, "session.jsonl")
+			with open(transcript, "w", encoding="utf-8") as f:
+				f.write('{}\n')
+			snapshot = os.path.join(state, "compact-snapshot.json")
+			with open(snapshot, "w", encoding="utf-8") as f:
+				json.dump({"session_id": "codex-1", "pending": True, "post_ts": 1, "master": "fixture"}, f)
+			res = _run_hook(["main-context-hook.py"], {"codex_session_id": "codex-1", "transcript_path": transcript,
+			                                        "hook_event_name": "UserPromptSubmit"},
+			                {"SESSION_MASTER_DIR": state, "CLAUDE_MASTER_DIR": state})
+			self.assertEqual(res.returncode, 0, res.stderr)
+			self.assertIn("SESSION STATE AFTER COMPACTION", res.stdout)
+			with open(snapshot, encoding="utf-8") as f:
+				self.assertFalse(json.load(f)["pending"])
+
 	def test_antigravity_transcript_parse_and_context(self):
 		"""Check: antigravity transcript parse and context."""
 		with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as f:
@@ -487,6 +545,8 @@ class TestAgentModelCheck(unittest.TestCase):
 		self.assertEqual(r.returncode, 0)
 		r = _run_hook(["agent-brief-hook.py"], self._ev(base % "sonnet", model="sonnet"), env)
 		self.assertEqual(r.returncode, 0)
+		self.assertIn("SUB-AGENT MODEL TIERS:", r.stdout)
+		self.assertNotIn("permissionDecision", r.stdout)
 		self.assertNotIn("inherits", r.stdout)
 		r = _run_hook(["agent-brief-hook.py"], self._ev(base % "sonnet"), env)
 		self.assertEqual(r.returncode, 0)
@@ -502,6 +562,8 @@ class TestAgentModelCheck(unittest.TestCase):
 		event["tool_input"] = {"message": base + "gpt-6.2-sol", "model": "gpt-6.2-sol"}
 		r = _run_hook(["agent-brief-hook.py"], event, env)
 		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertIn("SUB-AGENT MODEL TIERS:", r.stdout)
+		self.assertNotIn("permissionDecision", r.stdout)
 		for model, tier in (("top", "top"), ("deep", "deep"), ("gpt-6.3-astra", "top")):
 			with self.subTest(model=model):
 				event["tool_input"] = {"message": base + "gpt-6.3-astra", "model": model}

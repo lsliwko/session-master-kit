@@ -205,7 +205,7 @@ class Registry(Fx):
 
 	def test_state_and_hint(self):
 		"""procs, status-all and proc-wait show HANDOFF with the next command; DONE, FAILED and a later line are no handoff."""
-		self.assertIn("RUNNING", self.m("procs"))
+		self.assertIn("REGISTERED", self.m("procs"))
 		self.end("STATUS: HANDOFF")
 		for cmd in (("procs",), ("status-all",)):
 			out = self.m(*cmd)
@@ -253,7 +253,7 @@ class Registry(Fx):
 		self.assertLess(len(text), 5000)
 		after = self.entry()
 		self.assertEqual((after["tasks"], after["status"], after["work_dir"]), (before["tasks"], before["status"], before["work_dir"]))
-		self.assertIn("RUNNING", self.m("procs"))
+		self.assertIn("REGISTERED", self.m("procs"))
 		with open(self.status, encoding="utf-8") as f:
 			status = f.read()
 		self.assertIn("step one done", status)
@@ -334,7 +334,7 @@ class Loop(Fx):
 		self.assertEqual(self.tp._handoff_lines([dict(self.agent, archived=True)], self.titles, self.P), [])
 		self.write("STATUS: HANDOFF\n- 2026-12-15 12:00 successor briefed: x")
 		self.assertEqual(self.tp._handoff_lines([self.agent], self.titles, self.P), [])
-		self.assertTrue(self.tp._agent_running(self.agent, self.P))
+		self.assertFalse(self.tp._agent_running(self.agent, self.P))
 
 	def test_not_finished(self):
 		"""The task gets no "all agents done" line; with STATUS: DONE it does."""
@@ -343,7 +343,7 @@ class Loop(Fx):
 		self.assertEqual(self.tp._agents_done_tasks(self.titles, [], [self.agent], self.P), [5])
 
 	def test_owner_stays(self):
-		"""reconcile_owners leaves the task in_progress for a handoff and sets it idle after DONE."""
+		"""reconcile_owners leaves the task in_progress for a handoff and sets it in review after DONE."""
 		procs = os.path.join(self.T, "procs.json")
 		with open(procs, "w", encoding="utf-8") as f:
 			json.dump([dict(self.agent, run_id="run")], f)

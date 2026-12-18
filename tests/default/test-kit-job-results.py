@@ -38,11 +38,12 @@ class JobResults(unittest.TestCase):
 		self.root = Path(tmp.name).resolve()
 		self.work = self.root / "work"
 		self.state = self.root / "state"
-		self.status = self.root / "status"
+		self.status = self.project / "status"
 		self.saved = self.state / "results"
 		self.config_path = Path(self.master).with_name("session-master-config.json")
 		for p in (self.work, self.state, self.status, self.root / "home"):
 			p.mkdir(parents=True)
+		self.addCleanup(shutil.rmtree, self.status)
 		self.env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "SESSION_MASTER", "MASTER_"))}
 		self.env.update(CLAUDE_PROJECT_DIR=str(self.project), SESSION_MASTER_PROJECT_DIR=str(self.project),
 		                CLAUDE_MASTER_DIR=str(self.state), SESSION_MASTER_DIR=str(self.state),

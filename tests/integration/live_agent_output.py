@@ -95,7 +95,7 @@ class EndpointTests(unittest.TestCase):
 		code, body = self.get("demo-agent")
 		self.assertEqual(code, 200, body)
 		self.assertEqual(body["source"], "transcript")
-		self.assertEqual(body["lines"], ["[assistant] hello from <script>alert(1)</script>", "[tool] Bash echo hi"])
+		self.assertEqual(body["lines"], ["[assistant] hello from <script>alert(1)</script>", "[tool] Bash"])
 
 	def test_unknown_and_malicious_names(self):
 		"""Unlisted names, paths and over-long names are answered with 404 and no file content."""

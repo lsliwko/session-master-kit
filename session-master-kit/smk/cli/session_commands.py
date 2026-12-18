@@ -15,6 +15,7 @@ from smk.cli import status
 from smk.cli import table
 from smk.pluginhost import loader
 from smk.session import file_locks
+from smk.session import git_gate
 from smk.session import handover
 from smk.session import home
 from smk.session import inbox
@@ -55,6 +56,19 @@ def cmd_who(name, a):
 		print("-> SendMessage the ListAgents row with the most recent 'started' (youngest): "
 		      + home.msg("elected"))
 		sys.exit(3)
+
+
+def cmd_git_gate(name, args):
+	"""Open a single, time-limited exception to the home Git policy."""
+	scope = options._opt(args, "--for", "commit")
+	try:
+		minutes = int(options._opt(args, "--minutes", "5"))
+	except ValueError:
+		return table.NO_MATCH
+	if args != ["open"] or scope not in ("commit", "push", "both") or minutes < 1:
+		return table.NO_MATCH
+	git_gate.open_gate(scope, minutes)
+	print(f"Home Git gate open for one {scope if scope != 'both' else 'commit or push'} within {minutes} min.")
 
 
 def cmd_post(name, a):

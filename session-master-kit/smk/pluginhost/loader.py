@@ -1,11 +1,13 @@
 """Plugin loading and events, the plugin API and the plugin command dispatch."""
 import ast
+import contextlib
 import glob
 import json
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 
 from smk.base.errors import KitError
@@ -17,9 +19,9 @@ from smk.session import inbox
 from smk.session import locking
 from smk.session import master_lock
 from smk.session import processes
+from smk.usage import command_audit
 from smk.base import signals
 from smk.pluginhost import names as _names
-from smk.session.home import P
 from smk.base import platform_compat as PC
 from smk.base.flat import KL as _KL
 from smk.base.flat import submod as _submod
@@ -31,7 +33,7 @@ open = PC.text_open  # text files are UTF-8 on every OS
 # "Plugins"). Plugins are local project code with the same trust as master.py; the kit never downloads plugins. A plugin that fails to
 # load is reported in one line (name + error) and skipped; an exception in a plugin callback is reported and never fails master.py.
 PLUGIN_API_VERSION = "10.2.0"	# 10.1.0: on_prompt (UserPromptSubmit), on_post_tool (PostToolUse); 10.2.0: t_tokens event
-PLUGIN_EVENTS = ("agent_add", "agent_done", "proc_add", "proc_end", "q_add", "q_answer", "t_add", "t_status", "t_done", "handover_check",
+PLUGIN_EVENTS = ("agent_add", "agent_done", "worker_started", "worker_exited", "proc_add", "proc_end", "q_add", "q_answer", "t_add", "t_status", "t_done", "handover_check",
                  # 10.1.0: kit actions
                  "master_claim", "inbox_post", "q_asked", "brief_written", "after_demo_queued", "after_demo_done",
                  # 10.2.0: task tokens, other ledger field events
@@ -98,9 +100,69 @@ def plugin_requires_ok(requires, have=PLUGIN_API_VERSION):
 	return True
 
 
+class _UnknownEvent(ValueError):
+	"""Signal a registration error without echoing the supplied event."""
+
+
 def _oneline(ex):
-	"""Exception as a single line `Type: message`, cut to 300 characters."""
-	return ("%s: %s" % (type(ex).__name__, ex)).replace("\n", " ")[:300]
+	"""Return an exception category without formatting a plugin's message or arguments."""
+	if isinstance(ex, _UnknownEvent):
+		return "ValueError: unknown event (custom events: plugin.<plugin>.<event>)"
+	import sqlite3
+	if type(ex) is sqlite3.OperationalError:
+		return "OperationalError"
+	return type(ex).__name__ if type(ex).__module__ == "builtins" else "Exception"
+
+
+_RUN_BYTES = 1024 * 1024
+
+
+def _drain(pipe, data):
+	"""Drain a child pipe through EOF, retaining a bounded prefix and one overflow byte."""
+	with pipe:
+		while True:
+			chunk = pipe.read(65536)
+			if not chunk:
+				return
+			data.extend(chunk[:_RUN_BYTES + 1 - len(data)])
+
+
+def _capture(process, timeout, result):
+	"""Read both pipes concurrently with one deadline for the process and inherited handles."""
+	deadline = time.monotonic() + timeout
+	out, err = bytearray(), bytearray()
+	readers = [threading.Thread(target=_drain, args=pair, daemon=True)
+	           for pair in ((process.stdout, out), (process.stderr, err))]
+	try:
+		for thread in readers:
+			thread.start()
+		for thread in readers:
+			thread.join(max(0, deadline - time.monotonic()))
+			if thread.is_alive():
+				raise subprocess.TimeoutExpired("plugin", timeout)
+		process.wait(timeout=max(0, deadline - time.monotonic()))
+	except subprocess.TimeoutExpired:
+		result["timed_out"] = True
+		PC.kill_tree(process)
+		process.wait(timeout=5)
+		for thread in readers:
+			thread.join(1)
+	except BaseException:
+		PC.kill_tree(process)
+		process.wait(timeout=5)
+		raise
+	return bytes(out), bytes(err)
+
+
+@contextlib.contextmanager
+def _locked_log(path):
+	"""Use the state-file lock convention with link checks for both files."""
+	path = PC.checked_write_path(path)
+	with PC.protected_append(path + ".lock") as lock:
+		if not PC.lock_ex(lock, PC.state_files().HOOK_WAIT):
+			raise OSError("plugin log busy")
+		with PC.protected_append(path) as log:
+			yield log
 
 
 def _as_lines(r):
@@ -194,7 +256,7 @@ class PluginAPI:
 	def on(self, event, func):
 		"""func(payload) for a lifecycle event (PLUGIN_EVENTS); payload is a read-only mapping with "event" and "time"."""
 		if event not in PLUGIN_EVENTS and not (isinstance(event, str) and _PLUGIN_EVENT_CUSTOM.match(event)):
-			raise ValueError("unknown event %r (custom events: plugin.<plugin>.<event>; kit events: %s)" % (event, ", ".join(PLUGIN_EVENTS)))
+			raise _UnknownEvent("unknown event (custom events: plugin.<plugin>.<event>)")
 		if not callable(func):
 			raise TypeError("on(%s): func is not callable" % event)
 		self._rec["events"].setdefault(event, []).append(func)
@@ -227,9 +289,15 @@ class PluginAPI:
 
 	def state_path(self, name):
 		"""Path of a file of this plugin under <state dir>/plugins/<plugin>/ (the folder is created)."""
+		leaf = os.path.basename(str(name))
+		if not _PLUGIN_NAME.fullmatch(self.name) or self.name != self._rec["name"] or leaf in ("", ".", ".."):
+			raise ValueError("invalid plugin state name")
 		d = os.path.join(home.STATE, "plugins", self.name)
+		path = os.path.join(d, leaf)
+		PC.checked_write_path(path)
 		os.makedirs(d, exist_ok=True)
-		return os.path.join(d, os.path.basename(str(name)))
+		PC.checked_write_path(path)
+		return path
 
 	def sqlite(self, name):
 		"""10.1.0: sqlite3 connection to <state dir>/plugins/<plugin>/<basename of NAME> (this plugin's private DB), set up for several
@@ -238,6 +306,8 @@ class PluginAPI:
 		like any callback error when not handled)."""
 		import sqlite3
 		path = self.state_path(name)
+		for suffix in ("-shm", "-wal", "-journal"):
+			PC.checked_write_path(path + suffix)
 		key = (self.name, path)
 		c = _SQLITE_CONNS.get(key)
 		if c is not None:
@@ -256,22 +326,19 @@ class PluginAPI:
 		_SQLITE_CONNS[key] = c
 		return c
 
-	# ---- 10.1.0 actions: each runs the same code as the CLI command, its stdout goes to plugin.log (never to a hook's stdout);
+	# ---- 10.1.0 actions: each runs the same code as the CLI command, its output is suppressed (never sent to a hook's stdout);
 	# any error or refusal (SystemExit, BLOCKED (master lock), exception) is logged and returns None / False. Plugins never start
 	# Claude agents: api.post / api.ask ask the master instead.
 	def _act(self, what, func, *a, **k):
-		"""Run FUNC for an api method, capturing its output; failures are logged and return None."""
-		import contextlib
-		import io
-		buf_out, buf_err = io.StringIO(), io.StringIO()
+		"""Run FUNC for an api method, logging only its outcome."""
 		try:
-			with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+			with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
 				r = func(*a, **k)
 		except (Exception, SystemExit) as ex:
-			msg_ = str(ex) if isinstance(ex, (KitError, SystemExit)) else _oneline(ex)
-			self.log(what, "FAILED:", msg_, buf_err.getvalue().strip())
+			blocked = isinstance(ex, (KitError, SystemExit)) and "BLOCKED (master lock)" in str(ex)
+			self.log(what, "FAILED:", "BLOCKED (master lock)" if blocked else _oneline(ex))
 			return None
-		self.log(what, buf_out.getvalue().strip(), buf_err.getvalue().strip())
+		self.log(what, "completed")
 		return r
 
 	def post(self, text):
@@ -305,11 +372,19 @@ class PluginAPI:
 		if not isinstance(argv, (list, tuple)) or not argv or not all(isinstance(x, str) for x in argv):
 			self.log("spawn FAILED: argv must be a non-empty list of strings")
 			return None
-		log = os.path.abspath(log_path) if log_path else self.state_path("spawn.log")
 
 		def go():
 			"""Start the detached process and register it as a process of the live master."""
-			pid = processes.spawn_detached(list(argv), log)
+			default = self.state_path("spawn.log")
+			log = PC.checked_write_path(os.path.join(home.PROJECT, os.path.expanduser(log_path))) if log_path else default
+			if not home.under(log, os.path.dirname(PC.checked_write_path(default))):
+				allowed = self.config().get("spawn_logs", [])
+				if not isinstance(allowed, list) or not any(
+				        isinstance(p, str) and log == PC.checked_write_path(os.path.join(home.PROJECT, os.path.expanduser(p)))
+				        for p in allowed):
+					raise ValueError("unregistered spawn log")
+			with PC.protected_append(log) as stream:
+				pid = processes.spawn_detached(list(argv), stream)
 			owner = (master_lock.live_lock() or {}).get("name") or "plugin:" + self.name
 			registry.proc_add(owner, pid, "%s (plugin %s)" % (what, self.name), log=log, detached=True)
 			return pid
@@ -318,7 +393,7 @@ class PluginAPI:
 	def after_demo(self, cmd):
 		"""Queue CMD like `master.py after-demo CMD` (same refusal: empty or starting with "-"). Queue number or None."""
 		if not isinstance(cmd, str) or not cmd.strip() or cmd.lstrip().startswith("-"):
-			self.log("after_demo FAILED: refused command %r" % (cmd,))
+			self.log("after_demo FAILED: refused command")
 			return None
 		owner = (master_lock.live_lock() or {}).get("name") or "plugin:" + self.name
 		return self._act("after_demo", demos.after_demo_add, cmd, None, owner)
@@ -326,43 +401,36 @@ class PluginAPI:
 	def lock(self, name, timeout=10.0):
 		"""Context manager: cross-process exclusive lock file <state dir>/plugins/<plugin>/<NAME>.lock (kit lock helpers, all OSes).
 		Yields True when held, False after TIMEOUT seconds without it (the block still runs; check the value)."""
-		import contextlib
 		api = self
 
 		@contextlib.contextmanager
 		def cm():
 			"""Context manager for api.lock: an exclusive named lock with timeout."""
-			f, got, n = None, False, 0
+			stack, got, n = contextlib.ExitStack(), False, 0
 			try:
-				f = open(api.state_path(os.path.basename(str(name)) + ".lock"), "a+")
+				f = stack.enter_context(PC.protected_append(api.state_path(os.path.basename(str(name)) + ".lock")))
 				end = time.time() + max(0.0, float(timeout))
 				while True:
 					if locking.lock_try(f):
 						got = True
 						break
 					if time.time() >= end:
-						api.log("lock", name, "timeout after", timeout)
+						api.log("lock timeout")
 						break
 					time.sleep(PC.backoff(n, 0.005, 0.1))
 					n += 1
 			except Exception as ex:
-				api.log("lock", name, "FAILED:", _oneline(ex))
+				api.log("lock FAILED:", _oneline(ex))
 			try:
 				yield got
 			finally:
-				if f is not None:
-					try:
-						if got:
-							locking.lock_un(f)
-						f.close()
-					except Exception:
-						pass
+				stack.close()
 		return cm()
 
 	def run(self, args, timeout=10, cwd=None, env=None):
 		"""Run a SHORT command: ARGS is a list (never a shell; a string is refused). The process (group) is killed after TIMEOUT
 		seconds. Returns a dict {rc, stdout, stderr, timed_out, ok, error, stdout_path, stderr_path}: stdout/stderr are cut to 4096
-		characters, the full text beyond the cap is saved under the plugin's state folder and named in *_path (else None). Logged to
+		characters, longer output (up to 1 MiB per stream) is saved under the plugin's state folder and named in *_path (else None). Logged to
 		plugin.log and to the config "plugin_command_log" file (JSON lines). Never raises; errors give ok False."""
 		res = {"rc": None, "stdout": "", "stderr": "", "timed_out": False, "ok": False, "error": None, "stdout_path": None,
 		       "stderr_path": None}
@@ -380,29 +448,23 @@ class PluginAPI:
 				e.update({str(k): str(v) for k, v in env.items()})
 			p = subprocess.Popen(list(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
 			                     cwd=cwd or home.PROJECT, env=e, **kw)
-			try:
-				out, err = p.communicate(timeout=to)
-			except subprocess.TimeoutExpired:
-				res["timed_out"] = True
-				PC.kill_tree(p)
-				try:
-					out, err = p.communicate(timeout=5)
-				except Exception:
-					out, err = b"", b""
+			out, err = _capture(p, to, res)
 			res["rc"] = p.returncode
 			stamp = time.strftime("%Y%m%d-%H%M%S") + "-%d" % p.pid
 			for k, data in (("stdout", out), ("stderr", err)):
-				txt = (data or b"").decode("utf-8", "replace")
+				txt = data[:_RUN_BYTES].decode("utf-8", "replace")
+				if len(data) > _RUN_BYTES:
+					txt += "\n...[capture limit reached]"
 				if len(txt) > PAYLOAD_STR_MAX:
 					path = self.state_path("run-%s.%s.txt" % (stamp, k))
-					with open(path, "w", encoding="utf-8") as f:
-						f.write(txt)
+					with PC.protected_append(path, exclusive=True) as f:
+						f.write(txt.encode())
 					res[k + "_path"] = path
-					txt = txt[:PAYLOAD_STR_MAX] + "\n...[truncated %d chars; full output: %s_path]" % (len(txt) - PAYLOAD_STR_MAX, k)
+					txt = txt[:PAYLOAD_STR_MAX] + "\n...[truncated %d chars; capture: %s_path]" % (len(txt) - PAYLOAD_STR_MAX, k)
 				res[k] = txt
 			res["ok"] = res["rc"] == 0 and not res["timed_out"]
 			if res["timed_out"]:
-				res["error"] = "timeout after %gs (process group killed)" % to
+				res["error"] = "timeout after %s (process group killed)" % PC.format_seconds(to)
 		except Exception as ex:
 			res["error"] = _oneline(ex)
 		self._run_log(args, cwd, res, t0)
@@ -410,8 +472,9 @@ class PluginAPI:
 
 	def _run_log(self, args, cwd, res, t0):
 		"""Log an api.run call (and append it to the optional command log)."""
-		cmd = " ".join(args) if isinstance(args, (list, tuple)) and all(isinstance(x, str) for x in args) else repr(args)
-		self.log("run", cmd[:300], "rc=%s ok=%s timed_out=%s %s" % (res["rc"], res["ok"], res["timed_out"], res["error"] or ""))
+		shape = command_audit._shape(args[0] if isinstance(args, (list, tuple)) and args else None)
+		seconds = round(time.time() - t0, 3)
+		self.log("run", shape, "rc=%s ok=%s timed_out=%s seconds=%s" % (res["rc"], res["ok"], res["timed_out"], PC.format_seconds(seconds, unit=False)))
 		pat = home.CONFIG.get("plugin_command_log")
 		if not pat or not isinstance(pat, str):
 			return
@@ -419,13 +482,14 @@ class PluginAPI:
 			path = os.path.expanduser(pat.replace("YYYY-MM-DD", timefmt.format_local(fmt="%Y-%m-%d")))
 			if not os.path.isabs(path):
 				path = os.path.join(home.PROJECT, path)
-			os.makedirs(os.path.dirname(path), exist_ok=True)
-			rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "tool": "plugin:" + self.name, "cwd": os.path.abspath(cwd or home.PROJECT),
-			       "command": cmd[:2000], "rc": res["rc"], "ok": res["ok"], "timed_out": res["timed_out"],
-			       "seconds": round(time.time() - t0, 3), "error": res["error"]}
-			sf = PC.state_files()
-			with sf.locked(path, sf.HOOK_WAIT):	# parallel writers lose no line (Windows appends are not atomic)
-				sf.append_jsonl(path, [rec], ensure_ascii=False)
+			rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "tool": "plugin:" + self.name, "shape": shape,
+			       "rc": res["rc"], "ok": res["ok"], "timed_out": res["timed_out"], "seconds": seconds}
+			with _locked_log(path) as f:
+				if f.seek(0, os.SEEK_END):
+					f.seek(-1, os.SEEK_END)
+					if f.read(1) != b"\n":
+						f.write(b"\n")
+				f.write(json.dumps(rec).encode() + b"\n")
 		except Exception:
 			pass
 
@@ -437,8 +501,8 @@ class PluginAPI:
 	def log(self, *parts):
 		"""Append one timestamped line to <state dir>/plugins/<plugin>/plugin.log."""
 		try:
-			with open(self.state_path("plugin.log"), "a", encoding="utf-8") as f:
-				f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + " ".join(str(p) for p in parts).replace("\n", " ") + "\n")
+			with PC.protected_append(self.state_path("plugin.log")) as f:
+				f.write((time.strftime("%Y-%m-%d %H:%M:%S ") + " ".join(str(p) for p in parts).replace("\n", " ") + "\n").encode())
 		except Exception:
 			pass
 
@@ -469,7 +533,9 @@ def _load_plugin(rec):
 			return
 		reg = getattr(mod, "register", None)
 		if not callable(reg):
-			raise TypeError("no register(api) function")
+			sys.modules.pop(modname, None)
+			rec["state"], rec["error"] = "failed", "TypeError: no register(api) function"
+			return
 		reg(PluginAPI(rec))
 	except (Exception, SystemExit) as ex:
 		sys.modules.pop(modname, None)
@@ -547,21 +613,21 @@ def loaded_plugins():
 
 
 def _plugin_error_log(rec, what, ex):
-	"""Append one line (time, plugin, hook, exception type, message) to STATE/plugin-errors.jsonl, trimmed to the last 200 lines
+	"""Append one line (time, plugin, hook, exception type) to STATE/plugin-errors.jsonl, trimmed to the last 200 lines
 	once it exceeds 400 lines; never raises."""
 	try:
 		path = os.path.join(home.STATE, "plugin-errors.jsonl")
-		os.makedirs(home.STATE, exist_ok=True)
-		line = json.dumps({"ts": time.time(), "plugin": rec["name"], "hook": what, "type": type(ex).__name__,
-		                   "message": _oneline(ex)[:300]})
-		sf = PC.state_files()
-		with sf.locked(path, sf.HOOK_WAIT):	# parallel writers lose no line (Windows appends are not atomic)
-			with open(path, "a", encoding="utf-8") as f:
-				f.write(line + "\n")
-			with open(path, encoding="utf-8") as f:
-				lines = f.read().splitlines()
-			if len(lines) > 400:
-				P.write_atomic(path, "\n".join(lines[-200:]) + "\n", fsync=False)
+		line = json.dumps({"ts": time.time(), "plugin": rec["name"], "hook": what, "type": _oneline(ex)})
+		with _locked_log(path) as f:
+			f.write(line.encode() + b"\n")
+			size = f.seek(0, os.SEEK_END)
+			f.seek(max(0, size - 262144))
+			lines = f.read(262144).decode("utf-8", "replace").splitlines()
+			if size > 262144:
+				lines = lines[1:]
+			if len(lines) > 400 or size > 262144:
+				f.truncate(0)
+				f.write(("\n".join(lines[-200:]) + "\n").encode())
 	except Exception:
 		pass
 

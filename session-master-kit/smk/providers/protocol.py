@@ -64,17 +64,23 @@ def canonical_tool_name(name):
 
 
 def normalize_hook_payload(data):
-	"""Return (protocol, normalized_dict) with Claude-compatible keys plus original fields preserved; a `tool_input` that is not a JSON
-	object (null, string, list) becomes {} so every hook can call .get() on it."""
+	"""Return (protocol, normalized_dict) with Claude-compatible keys (including session_id) and original provider fields;
+	a `tool_input` that is not a JSON object (null, string, list) becomes {} so every hook can call .get() on it."""
 	proto, norm = _normalize_hook_payload(data)
 	if "tool_input" in norm and not isinstance(norm["tool_input"], dict):
 		norm["tool_input"] = {}
 	return proto, norm
 
 
+def _hook_session_id(data):
+	"""Return the canonical session id or the first populated provider alias."""
+	return (data.get("session_id") or data.get("codex_session_id") or data.get("sessionId")
+	        or data.get("conversationId") or data.get("conversation_id") or data.get("trajectory_id"))
+
+
 def audit_ids(data):
 	"""Return session, agent and call identifiers without adding fields to the hook or plugin payload."""
-	session = data.get("session_id") or data.get("codex_session_id") or data.get("sessionId")
+	session = _hook_session_id(data)
 	call = (data.get("tool_use_id") or data.get("toolUseId") or data.get("tool_call_id")
 	        or data.get("toolCallId") or data.get("call_id"))
 	if not call and isinstance(data.get("toolCall"), dict):
@@ -106,6 +112,9 @@ def _normalize_hook_payload(data):
 		return _default_hook_provider().PROTOCOLS[0], {}
 	proto = detect_hook_protocol(data)
 	norm = dict(data)
+	session = _hook_session_id(data)
+	if session:
+		norm["session_id"] = session
 	norm["_protocol"] = proto
 	owner = protocol_owner(proto)
 	if owner is not None:

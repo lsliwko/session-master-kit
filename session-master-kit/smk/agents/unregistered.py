@@ -19,7 +19,7 @@ from smk.base.flat import submod as _submod
 open = PC.text_open  # text files are UTF-8 on every OS
 
 
-def sync_status_done(decorated=False):
+def sync_status_done(decorated=True):
 	"""Mark agents whose latest STATUS is DONE, FAILED or PARTIAL and return the newly marked entries."""
 	procs = running.read_procs()
 	owners = {l.get("owner") for l in file_locks.read_file_locks(prune=False).values() if isinstance(l, dict)} - {None, ""}
@@ -28,7 +28,8 @@ def sync_status_done(decorated=False):
 			for n in {e.get("agent"), e.get("agent_id")} & owners:
 				results._agent_done_unlock_files(n)
 	cand = [e for e in procs if e.get("kind") == "agent" and not e.get("done") and not e.get("archived")
-	        and not registry.foreground_launcher_alive(e) and status_files.status_final(e.get("status"), decorated)]
+	        and not registry.foreground_launcher_alive(e) and status_files.status_final(e.get("status"), decorated)
+	        and registry.agent_state(e) not in registry.execution.RESERVED]
 	if not cand:
 		return []
 	newly = []
@@ -50,7 +51,8 @@ def forward_done_reports(hours=6, decorated=False):
 	cand = []
 	for e in running.read_procs():
 		if (e.get("kind") != "agent" or e.get("archived") or e.get("reported") or
-		    registry.foreground_launcher_alive(e) or not status_files.status_final(e.get("status"), decorated)):
+		    registry.foreground_launcher_alive(e) or not status_files.status_final(e.get("status"), decorated)
+		    or registry.agent_state(e) in registry.execution.RESERVED):
 			continue
 		if now - float(e.get("reporting") or 0) < 120:
 			continue	# another process is posting it

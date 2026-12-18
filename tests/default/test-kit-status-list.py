@@ -150,10 +150,10 @@ class StatusList(unittest.TestCase):
 		agents = [self.agent(n) for n in ("working", "quiet", "orphan", "failed", "finished", "working-notes-other")]
 		agents[2]["pid"] = 123
 		self.master.write_procs(agents)
-		with patch.object(self.master, "proc_alive", return_value=False):
+		with patch.object(self.master, "owner_state", return_value="dead"):
 			short = self.view()
 			full = self.view("--full")
-		for row in ("working RUNNING", "quiet QUIET", "orphan ORPHANED", "failed FAILED", "working-notes-other RUNNING"):
+		for row in ("working UNKNOWN", "quiet UNKNOWN", "orphan ORPHANED", "failed FAILED", "working-notes-other UNKNOWN"):
 			self.assertIn(row, short)
 		self.assertNotIn("workingcopy", short)
 		self.assertNotIn("finished RUNNING", short)
@@ -164,7 +164,7 @@ class StatusList(unittest.TestCase):
 		self.assertNotIn("working-de UNREGISTERED", full)
 		self.assertTrue(self.master.read_procs()[4]["done"])
 		self.master.agent_add("lead", "finished", "follow-up", "docs/agent-status/finished.md", quiet=True)
-		self.assertIn("finished RUNNING", self.view())
+		self.assertIn("finished UNKNOWN", self.view())
 		with self.assertRaisesRegex(SystemExit, "--full"):
 			self.view("--other")
 
@@ -183,7 +183,7 @@ class StatusList(unittest.TestCase):
 		]
 		for agent in agents:
 			self.status(agent["agent"], age=2 * 86400)
-		self.status("restarted", b"STATUS: DONE\nFollow-up started\n- next steps\n")
+		self.status("restarted", b"STATUS: DONE\nFollow-up started\n- next steps\n", age=7200)
 		self.master.write_procs(agents)
 		rows = [dict(agent="proven", run_id="now", tasks=[2]), dict(agent="proven", event="verdict", feedback={"result": "fixed"}),
 		        dict(agent="legacy", result="good"), dict(agent="old-verdict", run_id="old", result="good")]
@@ -191,9 +191,11 @@ class StatusList(unittest.TestCase):
 		short = self.view()
 		for name in ("missing-result", "unknown-result", "open-task", "unknown-task", "unlinked", "old-verdict"):
 			self.assertIn(name + " QUIET > 1 h NO STATUS LINE", short)
-		self.assertIn("restarted RUNNING", short)
+		self.assertIn("restarted DONE", short)
+		self.assertNotIn("restarted QUIET", short)
+		self.assertIn("restarted DONE", self.view("--full"))
 		self.assertTrue(short.rstrip().endswith("2 finished without a status line, 0 unregistered (status-all --full)"))
-		self.assertIn("proven QUIET > 1 h NO STATUS LINE", self.view("--full"))
+		self.assertIn("proven DONE", self.view("--full"))
 
 	def test_handoffs_need_open_tasks_and_no_successor(self):
 		"""An open handoff stays visible until a successor is registered or all linked tasks close."""
@@ -211,8 +213,8 @@ class StatusList(unittest.TestCase):
 		short = self.view()
 		self.assertIn("waiting HANDOFF", short)
 		self.assertIn("brief waiting --continue", short)
-		self.assertIn("t3-successor RUNNING", short)
-		self.assertIn("in-place RUNNING", short)
+		self.assertIn("t3-successor UNKNOWN", short)
+		self.assertIn("in-place UNKNOWN", short)
 		self.assertNotIn("replaced HANDOFF", short)
 		self.assertNotIn("closed HANDOFF", short)
 		full = self.view("--full")

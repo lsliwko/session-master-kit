@@ -2,8 +2,9 @@
 import os
 import subprocess
 import sys
+import threading
 import time
-from http.server import ThreadingHTTPServer
+import traceback
 
 from smk.dashboard import shared
 from smk.dashboard import snapshot_cache
@@ -11,6 +12,7 @@ from smk.dashboard import snapshot_cache
 
 _AUTO_RESTART_SECONDS = 5
 _VERSION_CHECK_SECONDS = 30
+_BUSY = "Dashboard restart postponed (busy)"
 
 
 def _kit_signature():
@@ -40,7 +42,17 @@ def _check_restart(command, sources=()):
 	for path, _size, _mtime in sources:
 		with open(path, "rb") as f:
 			compile(f.read(), path, "exec")
-	subprocess.run(command + ["--json"], stdout=subprocess.DEVNULL, timeout=60, check=True)
+	subprocess.run(command + ["--json"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=True)
+
+
+def _postpone_if_busy(ctx):
+	"""Leave the candidate pending for the next watcher tick while the host exceeds its load limit."""
+	if not shared.M.load_limit_reason(shared.M.load_1min()):
+		return False
+	if ctx.get("restart_error") != _BUSY:
+		ctx["restart_error"] = _BUSY
+		print(_BUSY, file=sys.stderr, flush=True)
+	return True
 
 
 def _watch_kit_files(srv, ctx, attempted):
@@ -75,6 +87,8 @@ def _watch_kit_files(srv, ctx, attempted):
 			cur = _kit_signature()
 		else:
 			cur = None
+		if ctx.get("restart_error") == _BUSY and (installing or (not pending_version and cur == known)):
+			ctx.pop("restart_error")
 		if version is None:
 			if cur is None:
 				continue
@@ -86,11 +100,17 @@ def _watch_kit_files(srv, ctx, attempted):
 				continue
 		else:
 			cur = cur if cur is not None else _kit_signature()
+		if _postpone_if_busy(ctx):
+			continue
 		error = None
 		try:
 			_check_restart(ctx["command"], cur if version else ())
 		except (OSError, SyntaxError, ValueError, subprocess.SubprocessError) as ex:
-			error = str(ex)
+			if isinstance(ex, subprocess.TimeoutExpired) and _postpone_if_busy(ctx):
+				continue
+			error = shared.PC.subprocess_error(ex) if isinstance(ex, subprocess.TimeoutExpired) and ex.timeout is not None else "startup check failed"
+		if ctx.get("restart_error") == _BUSY:
+			ctx.pop("restart_error")
 		if shared.M.install_pending() or snapshot_cache._file_sig(*shared.M.VERSION_PATHS) != version_stamp or _kit_signature() != cur:
 			pending = pending_version = None
 			continue
@@ -100,17 +120,20 @@ def _watch_kit_files(srv, ctx, attempted):
 			_restart_error(ctx, version or "changed kit files", error)
 			known, pending = cur, None
 			continue
-		if not restarting.is_set() and not shutting_down.is_set():
+		with ctx.setdefault("write_lock", threading.Lock()):
+			if restarting.is_set() or shutting_down.is_set():
+				return
 			ctx["restart_version"] = version
 			restarting.set()
-			srv.shutdown()
+		srv.shutdown()
 		return
 
 
 def _handle_server_error(srv, request, client_address):
-	"""A closed browser tab is one short line, not a traceback; any other error keeps the full default report."""
+	"""Report disconnects briefly and other failures by stack line numbers only."""
 	exc = sys.exc_info()[1]
 	if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
 		print(f"dashboard: client {client_address[0]} disconnected ({type(exc).__name__})", file=sys.stderr)
 		return
-	ThreadingHTTPServer.handle_error(srv, request, client_address)
+	lines = [str(line) for _, line in traceback.walk_tb(exc.__traceback__)]
+	print("dashboard: request failed. Traceback (lines): " + " / ".join(lines[-12:]), file=sys.stderr)

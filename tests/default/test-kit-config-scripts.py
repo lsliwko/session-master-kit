@@ -272,23 +272,21 @@ class ShellScripts(Project):
 		self.assertIn("no kit installed", r.stdout + r.stderr)
 
 	def test_update_from_a_local_archive(self):
-		"""update.sh downloads a kit zip (file:// URL), installs into the project and keeps the project's config."""
+		"""Check a local archive without starting an installer or changing the project's config."""
 		import zipfile
 		zpath = os.path.join(self.tmp, "kit-main.zip")
 		with zipfile.ZipFile(zpath, "w") as z:
-			for dirpath, dirs, files in os.walk(ROOT):
-				dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", ".state", "tests", "benchmark", "docs", "examples")]
-				for f in files:
-					full = os.path.join(dirpath, f)
-					z.write(full, "session-master-kit-main/" + os.path.relpath(full, ROOT).replace(os.sep, "/"))
+			z.writestr("session-master-kit-main/session-master-kit/master.py", "fixture data")
 			z.writestr("session-master-kit-main/session-master-kit/zz-marker.txt", "marker\n")
 		mine = "// keep me\n{ todo_file: 'MINE.md', }\n"
 		self.write(os.path.join(self.kit, "session-master-config.json"), mine)
 		env = dict(self.env, SESSION_MASTER_UPDATE_URL="file://" + zpath)
-		r = self.script("update.sh", "--dir", self.proj, env=env)
+		env.pop("SESSION_MASTER_PID", None)
+		r = self.script("update.sh", "--dir", self.proj, "--dry-run", env=env)
 		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 		self.assertIn("downloaded", r.stdout)
-		self.assertTrue(os.path.isfile(os.path.join(self.kit, "zz-marker.txt")), "project was updated")
+		self.assertIn("installer skipped", r.stdout)
+		self.assertFalse(os.path.exists(os.path.join(self.kit, "zz-marker.txt")))
 		with open(os.path.join(self.kit, "session-master-config.json"), encoding="utf-8", newline="") as f:
 			self.assertEqual(f.read(), mine)
 

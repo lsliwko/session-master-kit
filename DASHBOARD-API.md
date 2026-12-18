@@ -1,12 +1,18 @@
 # Dashboard REST API v2
 
-The dashboard server (`session-master-kit/dashboard.py`, `http://127.0.0.1:PORT`, last bound port or first free port from 8765 unless `--port` is given) serves a versioned JSON API under
+The dashboard server (`session-master-kit/dashboard.py`, `http://127.0.0.1:PORT`) serves a versioned JSON API under
 `/api/v2` and a page that is a thin client of it, served at `/v2/dashboard`; `/`, `/index.html` and `/v2` answer `302` to that address, and the assets stay under `/v2/assets/`. `/api/server-id` (a liveness probe used by the
 `dashboard` command) and the favicon stay; every other path answers `404`.
 
 See the [dashboard architecture](ARCHITECTURE.md#dashboard), [route table](session-master-kit/smk/dashboard/api_routes.py) and [v2 contract tests](tests/default/test-kit-dashboard-v2.py).
 
 ## Project selection
+
+Without an explicit port, the launcher checks for a running local dashboard, then a verified shared dashboard listing this installation, before trying the project's last bound port or the first free port from 8765. The [migration instructions](INSTRUCTIONS.md#several-projects-on-one-machine) cover projects with independent `home` entries.
+
+`GET /meta` returns `machine_home` (the serving installation ID) and `machine_projects` (installation IDs mapped to full names). With multiple installations, `projects` also includes these `machine:` IDs alongside local keys. Use IDs from the latest response. A unique folder name is accepted as a shortcut when it does not conflict with a local key. Missing or ambiguous projects return HTTP 400.
+
+For another installation, use `GET /panels?ids=context,tasks,questions&project=ID`, `GET /panels/context?project=ID`, `GET /tasks?project=ID` or `GET /questions?project=ID`. These read-only summaries include the selected lock's `master`, ledger text and status in `open`, up to 20 tasks in `recent_done` and previous or author-started questions in `other`. Detail reads and writes by number stay with the owning installation. An unscoped request uses the serving ledger. The following filters apply within that ledger.
 
 With a local registry, `GET /meta` includes `projects`, a map of project IDs to
 display names. The existing `project_key` still identifies the dashboard instance.
@@ -43,6 +49,9 @@ optional `project` in the JSON body. MCP searches accept the same query selector
 | Error | `{"ok": false, "error": {"code": "<code>", "message": "<text>"}}`; file preview path refusals use plain text |
 | Conditional read | `If-None-Match: <etag>` -> `304` without a body when the data has not changed |
 | Write body | JSON object, at most 16384 bytes, `Content-Type: application/json`; an empty body counts as `{}` |
+| Connections | 16 concurrent requests, 10 s idle timeout and 20 s read budget. Excess connections close before dispatch. |
+| JSON responses | Up to 16 MiB after encoding. Ask for fewer panels or items if the response is too large. |
+| Query | At most 16384 characters and 100 fields. Four concurrent index workers, each with an 8 MiB response limit. |
 | Host | `Host` must be `127.0.0.1:<port>` or `localhost:<port>` (else `403`; DNS-rebinding guard) |
 | Write Origin | when sent on a write request, `Origin` must be this server (else `403`) |
 | Protected actions | `POST /server/*`, `/kit/upgrade`, index updates, note comments and opening a question path need `Origin` = this server and `server_id` from `GET /meta` in the body |
@@ -56,10 +65,12 @@ Error codes and statuses:
 | 403 | `forbidden` | foreign Host or Origin, server control without the dashboard origin |
 | 404 | `not_found` | unknown resource, task, question, provider, panel, agent or database |
 | 405 | `method_not_allowed` | known path, other method; `Allow` header lists the methods |
+| 408 | `timeout` | request body read timed out |
 | 409 | `conflict` | stale `version` or `server_id`, task not open (or open, for `reopen`), server restarting |
 | 413 | `too_large` | body over 16384 bytes |
 | 415 | `unsupported_media_type` | non-empty body without `Content-Type: application/json` |
 | 422 | `unprocessable` | the action was refused by its validation (empty title, blank answer, ...) |
+| 500 | `internal_error` | unexpected failure. Match the reference with the local dashboard log. |
 | 503 | `unavailable` | a helper command could not run (restart startup check, comment command) |
 
 ## Reads
@@ -73,13 +84,13 @@ Error codes and statuses:
 | `GET /usage/tokens?range=24h\|7d\|14d\|30d&provider=all\|<id>` | token usage: `{range, provider, providers, bucket, series, totals, heatmap}` |
 | `GET /tasks` | `{open, recent_done, projects}` (list form, without `history`, `fields`, `task`, with `view`, see below) |
 | `GET /tasks/{id}` | one task (`12` or `T12`) with `history`, `fields`, `open`, `cli` (progress command) and `trace` (the `t-trace` data: `timeline`, `agents`, `files`, `release`, `missing`; null when the task has no ledger events). For answered questions missing from the live list, `archived_question_projects` maps archived question numbers to their project names. |
-| `GET /questions` | `{open, other}` for this endpoint and the Questions panel. Both lists include `topic`, `bookmarked`, `can_bookmark` and `exchange_count`. Only `open` contains questions awaiting the author, including `has_pictures` and `approval`. `other` holds author threads and closed summaries, including bookmarked archives. |
+| `GET /questions` | `{open, other, preview_lines}` for this endpoint and the Questions panel. Both lists include `topic`, `bookmarked`, `can_bookmark` and `exchange_count`. Only `open` contains questions awaiting the author, including `has_pictures`, `approval`, `preview_question` and `options`. `other` holds author threads and closed summaries, including bookmarked archives. |
 | `GET /questions/{id}` | one open, answered or archived question (`3` or `Q3`) with `starter`, `turn`, `topic`, `revision`, `bookmarked`, `can_bookmark`, `exchange_count`, ordered `messages` (each has `side`, `time`, `text`), `open`, `pictures`, `earlier_pictures`, `earlier_picture_count`, `picture_round`, `has_pictures`, `approval` and, when open, `options` (quick answers parsed from `(a) ...`) and `cli`. Candidate pictures include an `option` letter. `pictures` lists only the pictures that are new in the newest round (`new: true`, `round`: the round number, 1 before the first author answer); `earlier_pictures` lists the metadata of the others (`new: false`, `round` when known) without loading them, `earlier_picture_count` is their number and `has_pictures` is true when either list is not empty. A picture-approval question lists every option in `pictures`. All pictures keep their stable `index` for `GET /questions/{id}/pictures/{index}`. A review message includes `decision` with `action`, `note` and, for individual approvals, `option` and `picture`. When `all_pictures: true`, a single approval covers the set and the decision lists its filenames in `pictures`. |
 | `GET /questions/{id}/pictures/{index}` | original raster bytes with the matching image content type, `nosniff` and `no-store`; unavailable pictures or indices return `404` |
 | `GET /questions/{id}/file?reference=...` | URL-encode the exact `reference` from a question message part. Returns UTF-8 plain text (including HTML and SVG source), PNG/JPEG/GIF/WebP bytes, or a plain-text folder listing of up to 1,000 visible names. Hidden or secret-like paths, missing files, out-of-scope paths and references absent from the question return `404`. Unsupported files and files over 8 MiB return a plain-text explanation. Responses use `nosniff` and `no-store`. |
 | `GET /inbox?filter=all\|unread\|read&limit=N` | inbox posts newest first: `{items: [{id, ts, from, to, text, unread, corrupt}], counts: {all, unread, read}, total, filter, limit}`; `unread` = posts after the read cursor (the master line's `inbox_unread`); `limit` 1-500 (default 50), `total` = posts matching the filter; 400 on a bad `filter` or `limit`; read-only, never moves the cursor |
 | `GET /compactions?session=master\|agent:NAME&limit=N` | compaction history of the master (default) or of a running sub-agent, loaded when the Dashboard's compaction count is clicked: `{session, provider, summary, entries, truncated}`. `entries` are newest first, at most `limit` (1 to 1000, default 100); each has `timestamp`, `pre_tokens`, `post_tokens`, `reduction_tokens`, `reduction_pct`, `trigger` (`automatic`, `manual` or `null`), `duration_ms` and `approximate` (sizes read from the nearest Codex token counts); unknown values are `null`. `summary` has `count`, `measured` (entries with both sizes), `avg_pre_tokens`, `avg_post_tokens`, `total_reduction_tokens` and `approximate`. `400` for a bad `session` or `limit`, `404` when the provider keeps no history for the session. No transcript text is returned |
-| `GET /agents/{name}/output` | recent output lines of a live sub-agent |
+| `GET /agents/{name}/output` | recent agent messages and status text, known tool names and result lengths. Tool arguments and result bodies are omitted. Messages and status files can contain private text. |
 | `GET /agents/{name}/messages?run_id=...` | forwarding mode, availability and message history for one run. Omitting `run_id` selects the current registration |
 | `GET /sqlite/databases/{name}` | one database with tables, indexes and recent queries; `status` is `ok`, `warn` or `error` and `status_reasons` holds one sentence per reason (also in the `sqlite` panel rows) |
 | `GET /kit/update` | installed and latest kit version, queued upgrade task |
@@ -103,6 +114,10 @@ A dependency-blocked task has `state` `blocked` and the actions `resume` (ends t
 Requests to start or pause answer `409` with the reason. `block_kind` is `question` when the active wait includes an open question,
 `task` for other dependency waits, `provider` for a provider block, and `""` otherwise. `blocking_questions` contains the numeric IDs
 of the open questions in the active wait, or an empty list.
+
+The ordered `dependencies` array contains a `ref` string and `state` (`open` or `closed`) for each saved dependency, including paused waits.
+`ready` marks an idle task with a satisfied list and no running worker. `untracked_block` marks a manual block without dependencies
+or a running worker. The task row suppresses the warning when `linked_questions` includes an open question.
 
 Task items also carry `waiting_questions` and `answered_questions`, the numeric question IDs in the current dependency list grouped by
 whether they are open or closed. These include a paused task's retained wait. Question items carry `blocking_tasks`, the numeric IDs
@@ -129,6 +144,14 @@ data collection; every write drops it.
 `savings` returns `{savings: {...}, note}` with advisory counts and estimated `potential_tokens` and `potential_usd`. The dollar estimate is null when cost coverage is incomplete or unavailable.
 `source` is `local_pack`, `ci_pack`, or `ci_job`. Pack rows include `platform`, `python` and `counts` (`pass`, `fail`, `skip`).
 CI job rows include `id`, `run_id` and `workflow`. Both panels support direct and aggregate reads without scanning session statistics.
+
+Rows in `context.subagents`, `tasks.open` and `processes.rows` include `devices`, a sorted array of distinct device labels (empty when unused).
+Open tasks combine the devices of all linked running agents. The Processes panel also returns `busy_devices`, for example
+`[{"device":"Tablet","agents":["check","verify"]}]`, scoped to the selected project.
+
+An agent row in `processes.rows` can include `workers` for that run. Each entry has `id`, `label`, `device` (display label), `task`, `state` and `heartbeat` (Unix seconds).
+The Processes panel also includes `worker_capacity` for allowed devices. Each entry has `device` (config key), `label`, `used`, `max_workers`, `paused` and `until` (Unix seconds or null).
+Reservations include paused and frozen workers. They are shared across projects in the same state directory, so project filtering affects agent rows only.
 
 Context panel: `{master, context}`; each row of `context.subagents` has its context (`last_tokens`, `peak_tokens`, `soft`, `cap`), `tokens_total` /
 `tokens_fresh` (null when unknown), `effort` (observed or selected reasoning effort when known), `work_dir` with `work_dir_size`, and `tasks` `[{id, title}]` (the tasks it was registered for; the title is empty
@@ -175,6 +198,8 @@ The `has_task_progress` flag requires a loaded `task_progress` plugin that regis
 
 The Tasks panel includes `task_loop` when supported by the enabled plugin. A disabled plugin may instead return a disabled reason with empty hints. The optional `warnings` array contains task loop diagnostics, including blocked progress without a reason. It reports the configured `max_parallel` (0 for unlimited), its display `label`, a `reason` when checks are skipped, and current start and wait `hints`. When `task_loop.recurring` is configured it also carries `recurring`: one `{id, title, state ("on"/"off"), last, task (open task number or null), post (inbox post number of an unread question-review nudge or null), next (epoch or null), next_text, due, why}` per entry; the key is absent otherwise.
 
+The Tasks and Processes panels expose `verification` with `last_verified` (Unix seconds or null), `stale` and `drift` (a list of reasons with agent or task identifiers). Agent rows include available `run_id`, `tasks`, `worker_pid`, `source`, `reason`, `heartbeat_age` in seconds and `wait` details. Count `RUNNING`, `WAITING` and `FINISHING` as live. Each open task lists its `live_workers` independently of any manual hold. In message details, `can_send` allows delivery to a known recipient even when execution is unverified.
+
 Usage series rows: `{label, epoch, input, cache_creation, output, cache_read, fresh, requests}`; buckets are 15 minutes (24h
 with quarter-hour data), 1 hour or 1 day. Heatmap: `rows` (day labels, newest first) and `cells` `[hour, row, fresh, all, requests]`.
 
@@ -215,6 +240,8 @@ Use the full URL-encoded agent `name` and `run_id` from the context panel. Agent
 When the detail response has `can_set_project: true`, either side can change a question’s project in any turn, including after closure. The label must be a single line of 1–120 characters. Send `(master decides)` to leave the choice to the master. Project changes advance `revision` without adding a message or changing the turn. Read the new revision before sending an answer or follow-up. A stale revision returns HTTP 409.
 
 With `can_bookmark: true`, a bookmark can be set in any turn, including for archived questions. The Questions panel stores its bookmark filter as the boolean `layout.opts.questions.onlyBookmarks` in the view settings. The `exchange_count` includes each initial question or follow-up and counts its reply in the same exchange.
+
+The question list returns `preview_lines` from `dashboard.question_preview_lines` (positive integer, default 4). Each open row includes `preview_question`, the first lines of its formatted prompt, and `options`, the available text answer choices. The page also limits wrapped lines to `preview_lines`. The existing `question` and `display_question` fields and the conversation detail retain the full prompt.
 
 Questions with a topic expose `decision_export: {enabled, path, warning}` in the panel and detail responses. `enabled` defaults to false. `path` is the suggested filename before activation and the saved filename after activation. `warning` is an empty string on success and describes the last failed write otherwise. An enabled export is refreshed by the ledger writer even when no Dashboard is open. A failed export keeps the chat change, leaves the checkbox enabled and retries on the next topic change. Disabling export leaves its file in place.
 
@@ -279,6 +306,8 @@ curl -sS -H "Origin: $origin" -H 'Content-Type: application/json' -d "{\"server_
 The page loads Tabler (Bootstrap 5), Alpine.js, ECharts and SortableJS from `cdn.jsdelivr.net`, each pinned to an exact version
 with a `sha384` integrity hash. When a library does not load, the page shows a notice and nothing else. Panel order, hidden
 panels, panel options and the refresh interval are stored in the browser (`localStorage` key `smk-v2-layout-<project_key>`).
+In Tasks, **Show non-closed only** hides **Recently completed**. It is off by default and is the inverse of
+**Show recently completed** in panel options (`layout.opts.tasks.showRecent`, default `true`).
 The page lists providers only from `GET /meta` and the providers panel; it has no provider names of its own.
 The overview row and the tab title count from the panel specs `context`, `questions`, `tasks` and `providers`, which the page
 requests also while those panels are hidden.
@@ -293,5 +322,5 @@ SHA-256 digests. When Web Crypto is unavailable, their labels stay in the browse
 `kit_version` is the version loaded by the running server. `page_version` hashes the installed kit version and the contents of `index.html`,
 `app.js` and `app.css`. The HTML embeds the same value in `meta[name="smk-page-version"]` and attaches it to the asset URLs. The page and local assets carry `Cache-Control: no-store`.
 An install in progress keeps serving the last cached page and assets.
-`restart_error` is empty until an automatic restart attempt fails. The visible page checks `/meta` at most once a minute in addition to checking panel responses.
+`restart_error` reports a failed automatic restart or a temporary `Dashboard restart postponed (busy)` notice while the one-minute load exceeds `tooling.max_load`. It is empty otherwise. The visible page checks `/meta` at most once a minute in addition to checking panel responses.
 It reloads on a changed page version or server id once per pair per tab, delaying for open dialogs or unsaved input.

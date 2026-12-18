@@ -491,14 +491,14 @@ def register(api):
 
 ## 12. Actions and storage
 
-Actions run the same code as the CLI command. Their console output goes to the plugin's `plugin.log` (never to a hook's stdout, so hook JSON stays valid). Every action fails open: a refusal or error is logged and the call returns None (False for `notify`); no action raises into the caller, and none blocks a hook.
+Actions run the same code as the CLI command. The plugin host suppresses console output and records the outcome in `plugin.log`. A refusal or error returns None (False for `notify`). Callback failures record the plugin, hook and exception category. Keep secrets out of explicit `api.log` and `api.notify` messages.
 
 | Call | Same as | Returns | Notes |
 |---|---|---|---|
 | `api.post(text)` | `master.py post --from plugin:<name> TEXT` | post number | works from any session; the inbox survives master changes |
 | `api.ask(title, text, options=None, default=None)` | `master.py q-add --title T [--default D] TEXT` | Q number | `options` (list) appended as `(a) ... (b) ...`; `default` = a letter (`"a"`) or text. Master-only: from a non-master session (a live master that is not this session) the CLI rule `BLOCKED (master lock)` applies and the call returns None (logged); use `api.post` for reports or master_notes q-request for reviewable numbered-question requests |
 | `api.task(title, text)` | `master.py t-add --title T --source plugin:<name> TEXT` | T number | master-only like `ask` |
-| `api.spawn(argv, what, log_path=None)` | `proc-add` of a detached process | pid | `argv` is a list (no shell). Output appended to `log_path` (default `state_path("spawn.log")`). Owner = the live master's name, else `plugin:<name>`; `procs`, `proc-wait`, `status-all` list it. Never for agents; keep spawned processes short-lived where possible |
+| `api.spawn(argv, what, log_path=None)` | `proc-add` of a detached process | pid | `argv` is a list (no shell). Output goes to the plugin state folder (default `state_path("spawn.log")`). Register external filenames in `plugins.<name>.spawn_logs` as a list of absolute or project-relative paths. Owner is the live master or `plugin:<name>`. Never for agents. |
 | `api.after_demo(cmd)` | `master.py after-demo CMD` | queue number | refused (None): empty command or one starting with `-` |
 | `api.lock(name, timeout=10.0)` | - | context manager yielding True/False | lock file `<state dir>/plugins/<plugin>/<name>.lock`, kit lock helpers (flock; Windows `msvcrt.locking`). False after `timeout` seconds: the block still runs, check the value |
 | `api.sqlite(name)` | - | `sqlite3.Connection` | see below |
@@ -509,9 +509,9 @@ Actions run the same code as the CLI command. Their console output goes to the p
 
 - **No shell.** `args` is a list of strings; a string (or anything else) is refused: `ok` False, `error` set, nothing runs. `cwd` defaults to the project; `env` entries are added to the current environment.
 - **Timeout.** After `timeout` seconds (default 10) the process group is killed (POSIX: new session + `killpg`; Windows: new process group + `taskkill /T /F`); `timed_out` True.
-- **Result** (a plain dict): `rc` (None when it never ran), `stdout`, `stderr` (text, each cut to 4096 characters with a `[truncated N chars ...]` marker), `stdout_path` / `stderr_path` (the full text, saved under `<state dir>/plugins/<plugin>/run-*.txt` only when it was cut, else None), `timed_out`, `ok` (`rc == 0` and no timeout), `error` (None or a one-line reason).
+- **Result** (a plain dict) includes `rc`, `stdout`, `stderr`, `stdout_path`, `stderr_path`, `timed_out`, `ok` and `error`. Each stream retains its first 1 MiB, with an overflow marker. Text over 4096 characters is shortened and the capture saved to `<state dir>/plugins/<plugin>/run-*.txt`. These files can contain sensitive output. Log maintenance keeps the newest 100 per plugin and every capture from the last hour.
 - **Never raises.** A missing program, bad `cwd` or any other error gives `ok` False with `error`.
-- **Logged.** One line per call in `plugin.log`, and one JSON line (`ts`, `tool` = `plugin:<name>`, `cwd`, `command`, `rc`, `ok`, `timed_out`, `seconds`, `error`) in the file named by the top-level config key `"plugin_command_log"` (`YYYY-MM-DD` in it is replaced by the date, `~` expanded, relative = project), when set. A project with a command log for its sessions points this key at the same file.
+- **Logged.** One line per call in `plugin.log` and an optional JSON line with `ts`, `tool` (`plugin:<name>`), `shape`, `rc`, `ok`, `timed_out` and `seconds`. Set `plugin_command_log` to its destination. Relative paths start at the project, `~` expands and `YYYY-MM-DD` becomes the date.
 - **Which call.** Short commands: `api.run`. Long ones: `api.spawn` (detached, registered, visible in `procs`). Never raw `subprocess` in hook callbacks: a hook has about 10 seconds and a hanging child blocks the tool call.
 
 ```python

@@ -1,9 +1,10 @@
 """Lease locks: a file with owner, heartbeat and time to live, reclaimed only from a dead owner."""
+import contextlib
 import json
 import os
 import time
 
-from smk.session import locking
+from smk.session import locking, observations
 from smk.session import processes
 from smk.session.home import P
 from smk.base import platform_compat as PC
@@ -74,6 +75,12 @@ def lease_acquire(path, ttl=None, holder="", timeout=None):
 	me = os.getpid()
 	my_start = processes.proc_start_time(me)	# once, not one lookup per retry
 	deadline = None if timeout is None else time.time() + timeout
+	with contextlib.ExitStack() as stack:
+		return _wait_lease(path, ttl, holder, deadline, me, my_start, stack)
+
+
+def _wait_lease(path, ttl, holder, deadline, me, my_start, stack):
+	"""Publish contention until acquisition or timeout."""
 	n = denied = 0
 	while True:
 		tok = {"pid": me, "lstart": my_start, "token": "%d-%d-%d" % (me, int(time.time() * 1000), n),
@@ -102,6 +109,8 @@ def lease_acquire(path, ttl=None, holder="", timeout=None):
 						continue
 		if deadline is not None and time.time() >= deadline:
 			raise TimeoutError("lease %s held by %s" % (path, (_lease_read(path) or {}).get("holder") or "unknown"))
+		if not n:
+			stack.enter_context(observations.waiting("lock:" + os.path.basename(path), (_lease_read(path) or {}).get("holder", ""), 0.25))
 		time.sleep(locking._backoff(n, 0.005, 0.25))
 		n += 1
 

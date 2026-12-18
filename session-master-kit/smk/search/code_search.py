@@ -492,7 +492,7 @@ def _index_files(c, a, root, force_root, quiet, paths, allow_path, limit):
               f"{sum('dentbig' in k for k in kinds)} skipped (> {dc['max_bytes']} bytes), {sum('dentbad' in k for k in kinds)} unparsable")
     if skipped:
         print(f"{skipped} source files skipped (> {limit} bytes)")
-    print(f"indexed {nf}/{len(cur)} files changed, +{ns} symbols/refs, total {tot} symbols, {time.time()-t0:.1f}s, db {os.path.getsize(db_path())//1024//1024} MB")
+    print(f"indexed {nf}/{len(cur)} files changed, +{ns} symbols/refs, total {tot} symbols, {PC.format_seconds(time.time()-t0)}, db {os.path.getsize(db_path())//1024//1024} MB")
 
 
 def fts_query(q):

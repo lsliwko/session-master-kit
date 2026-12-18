@@ -187,6 +187,18 @@ _PS_RE = re.compile(r"^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\w{3}\s+\w{3}\s+\d+\s+[\d:]+\
 _WIN_CACHE = [0.0, []]
 
 
+def format_seconds(value, unit=True):
+	"""Display a duration to hundredths of a second. Tables may supply the unit in the heading."""
+	return f"{float(value):.2f}" + (" s" if unit else "")
+
+
+def subprocess_error(exc):
+	"""Keep command arguments out of timeout messages and round the remaining wait reported by subprocess."""
+	if isinstance(exc, subprocess.TimeoutExpired) and exc.timeout is not None:
+		return "timed out after " + format_seconds(exc.timeout)
+	return str(exc)
+
+
 def etime_seconds(s):
 	"""Convert a `ps` elapsed time ([[dd-]hh:]mm:ss) to seconds."""
 	days, _, rest = s.strip().rpartition("-")
@@ -351,6 +363,12 @@ def process_row(pid):
 		return _row_proc(pid)
 	rows = _rows_ps(pid)
 	return rows[0] if rows else None
+
+
+def fresh_process_row(pid):
+	"""Bypass the Windows listing cache for a decision that may lead to a signal."""
+	_WIN_CACHE[0] = 0.0
+	return process_row(pid)
 
 
 def pid_alive(pid):
@@ -562,7 +580,7 @@ def _regular_picture(st):
 		raise OSError("not a single-link regular file")
 
 
-def _windows_picture_path(path, directory, stack):
+def _windows_picture_path(path, directory, stack, *, list_dir=True):
 	"""Pin each Windows directory, rejecting reparse points before using it."""
 	import ctypes
 	from ctypes import wintypes as w
@@ -605,21 +623,36 @@ def _windows_picture_path(path, directory, stack):
 				fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
 				own.pop_all()  # the descriptor now owns the handle
 				return fd
-	return os.listdir(path)
+	if list_dir:
+		return os.listdir(path)
+
+
+def _directory_fd(path, stack, create=False):
+	"""Pin an absolute POSIX directory without following links during the walk."""
+	flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+	parent = os.open(os.sep, flags)
+	stack.callback(os.close, parent)
+	for part in path.split(os.sep)[1:]:
+		if not part:
+			continue
+		try:
+			parent = os.open(part, flags, dir_fd=parent)
+		except FileNotFoundError:
+			if not create:
+				raise
+			with contextlib.suppress(FileExistsError):
+				os.mkdir(part, 0o700, dir_fd=parent)
+			parent = os.open(part, flags, dir_fd=parent)
+		stack.callback(os.close, parent)
+	return parent
 
 
 def _posix_picture_path(path, directory, stack):
 	"""Walk from the filesystem root using directory descriptors and no-follow opens."""
-	parts = path.split(os.sep)
-	flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-	parent = os.open(os.sep, flags)
-	stack.callback(os.close, parent)
-	for part in parts[1:] if directory else parts[1:-1]:
-		parent = os.open(part, flags, dir_fd=parent)
-		stack.callback(os.close, parent)
+	parent = _directory_fd(path if directory else os.path.dirname(path), stack)
 	if directory:
 		return os.listdir(parent)
-	name = parts[-1]
+	name = os.path.basename(path)
 	before = os.stat(name, dir_fd=parent, follow_symlinks=False)
 	_regular_picture(before)
 	fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
@@ -643,6 +676,62 @@ def picture_path(path, directory=False):
 			with os.fdopen(result, "rb") as f:
 				_regular_picture(os.fstat(f.fileno()))
 				yield f
+
+
+def checked_write_path(path):
+	"""Check a registered local destination before creating parents or opening a file."""
+	path = os.path.abspath(path)
+	if PLATFORM == "darwin" and path.startswith(("/var/", "/tmp/")):
+		path = "/private" + path
+	if is_windows():
+		from pathlib import Path
+		parts = Path(path).parts
+		if not re.fullmatch(r"[A-Za-z]:\\", parts[0]) or any(
+		        ":" in part or part.endswith((".", " ")) or Path(part).is_reserved() for part in parts[1:]):
+			raise OSError("invalid local write path")
+	if os.path.normcase(os.path.realpath(path)) != os.path.normcase(path):
+		raise OSError("redirected write path")
+	try:
+		_regular_picture(os.lstat(path))
+	except FileNotFoundError:
+		pass
+	return path
+
+
+@contextlib.contextmanager
+def protected_append(path, *, create=True, exclusive=False):
+	"""Open a single-link binary file for append, checking its identity before any write."""
+	path = checked_write_path(path)
+	folder, name = os.path.split(path)
+	with contextlib.ExitStack() as stack:
+		flags = os.O_RDWR | os.O_APPEND | O_BINARY
+		if is_windows():
+			if create:
+				os.makedirs(folder, exist_ok=True)
+			_windows_picture_path(folder, True, stack, list_dir=False)
+			target, parent = path, None
+		else:
+			parent = _directory_fd(folder, stack, create)
+			target = name
+			flags |= os.O_NOFOLLOW | os.O_NONBLOCK
+		try:
+			before = os.lstat(path)
+			_regular_picture(before)
+			if exclusive:
+				raise FileExistsError(path)
+		except FileNotFoundError:
+			if not create:
+				raise
+			before = None
+			flags |= os.O_CREAT | os.O_EXCL
+		fd = os.open(target, flags, 0o600, dir_fd=parent)
+		with os.fdopen(fd, "a+b") as f:
+			current = os.fstat(fd)
+			_regular_picture(current)
+			if not os.path.samestat(current, os.lstat(checked_write_path(path))) or (
+			        before is not None and not os.path.samestat(before, current)):
+				raise OSError("write destination changed")
+			yield f
 
 
 def strip_root(text, root):
@@ -772,12 +861,37 @@ def session_kwargs():
 	return {} if is_windows() else {"start_new_session": True}
 
 
-def kill_tree(proc):
+def worker_command(argv, priority):
+	"""Run a test command and its descendants at background priority in a private group."""
+	kw = group_kwargs()
+	if is_windows():
+		kw["creationflags"] |= subprocess.IDLE_PRIORITY_CLASS
+		return argv, kw
+	prefix = ["nice", "-n", str(priority if PLATFORM == "darwin" else min(priority, 19))]
+	if PLATFORM == "darwin":
+		prefix += ["/usr/sbin/taskpolicy", "-b"]
+	elif PLATFORM.startswith("linux") and shutil.which("ionice"):
+		prefix += ["ionice", "-c3"]
+	return prefix + argv, kw
+
+
+def suspend_worker(proc, freeze):
+	"""Only the target supervisor calls this, with its own unreaped group leader."""
+	if is_windows():
+		raise OSError("process group freeze unavailable, use a checkpoint")
+	os.killpg(proc.pid, signal.SIGSTOP if freeze else signal.SIGCONT)
+
+
+def kill_tree(proc, grace=0):
 	"""Kill the Popen PROC started with group_kwargs() and everything it started (Windows: taskkill /T, POSIX: its process group)."""
 	try:
 		if is_windows():
 			subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
 		else:
+			if grace:
+				# Give supervisors time to stop nested groups. Keep the leader unreaped until the final signal.
+				os.killpg(proc.pid, signal.SIGTERM)
+				time.sleep(grace)
 			os.killpg(proc.pid, signal.SIGKILL)
 	except Exception:
 		pass
@@ -789,7 +903,7 @@ def kill_tree(proc):
 
 _SPAWN_DETACHED = ("import subprocess,sys\n"
                    "kw={'creationflags':0x00000008|0x00000200|0x08000000} if sys.platform.startswith('win') else {'start_new_session':True}\n"
-                   "log=open(sys.argv[1],'a')\n"
+                   "log=open(sys.argv[1],'a') if sys.argv[1] else sys.stdin\n"
                    "p=subprocess.Popen(sys.argv[2:],stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,close_fds=True,**kw)\n"
                    "print(p.pid)\n")
 
@@ -798,22 +912,114 @@ def spawn_detached(argv, log):
 	"""Start ARGV fully DETACHED from this session: a short-lived middle process starts it in a new session (Windows: detached
 	process group) and exits at once, so its parent is init (POSIX) / gone (Windows) and it outlives the session that queued it.
 	Output -> LOG (appended). Returns the pid."""
-	os.makedirs(os.path.dirname(os.path.abspath(log)), exist_ok=True)
-	r = subprocess.run([sys.executable, "-I", "-c", _SPAWN_DETACHED, log] + list(argv), stdin=subprocess.DEVNULL,
+	# Pass a protected log through the launcher's unused stdin so it never reopens the path.
+	stream = hasattr(log, "fileno")
+	if not stream:
+		os.makedirs(os.path.dirname(os.path.abspath(log)), exist_ok=True)
+	r = subprocess.run([sys.executable, "-I", "-c", _SPAWN_DETACHED, "" if stream else log] + list(argv), stdin=log if stream else subprocess.DEVNULL,
 	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
 	return int(r.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
 
 
-def run_shell(cmd, cwd, out):
+class StopRequested(InterruptedError):
+	"""A stop signal observed between operations, outside the signal handler."""
+
+	def __init__(self, number):
+		"""Record the signal and its shell exit code."""
+		self.code = 128 + number
+		super().__init__("received signal %d" % number)
+
+
+@contextlib.contextmanager
+def stop_requests():
+	"""Defer termination until a safe point and restore the caller's handlers on exit."""
+	previous = {}
+	requested = []
+
+	def request(number, frame):
+		"""Remember only the first signal until the next safe point."""
+		if not requested:
+			requested.append(number)
+
+	def check():
+		"""Raise a pending stop request outside the signal handler."""
+		if requested:
+			raise StopRequested(requested[0])
+
+	try:
+		for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"):
+			number = getattr(signal, name, None)
+			if number is not None:
+				previous[number] = signal.getsignal(number)
+		on_stop_signals(request)
+		if previous.get(signal.SIGINT) != signal.SIG_IGN:
+			try:
+				signal.signal(signal.SIGINT, request)
+			except ValueError:  # not the main thread
+				pass
+		yield check
+	finally:
+		for number, handler in previous.items():
+			if signal.getsignal(number) is request:
+				signal.signal(number, handler)
+
+
+@contextlib.contextmanager
+def owned_process(args, **kwargs):
+	"""Keep the private group leader unreaped until cancellation has stopped the group."""
+	proc = subprocess.Popen(args, **kwargs, **group_kwargs())
+	try:
+		yield proc
+	finally:
+		if proc.returncode is None:
+			kill_tree(proc)
+			proc.wait(timeout=5)
+		for stream in (proc.stdin, proc.stdout, proc.stderr):
+			if stream is not None:
+				stream.close()
+
+
+def wait_worker(proc, deadline, stop, capture=False):
+	"""Check cancellation during long waits. Retrying communicate preserves accumulated output."""
+	wait = proc.communicate if capture else proc.wait
+	while True:
+		stop()
+		left = deadline - time.monotonic()
+		try:
+			return wait(timeout=max(0, min(left, 0.25)))
+		except subprocess.TimeoutExpired:
+			if left <= 0.25:
+				raise
+
+
+def group_gone(pid):
+	"""A surviving private group can outlive its leader. Never signal a stale group to stop it."""
+	if is_windows():
+		return pid_alive(pid) is False
+	try:
+		os.killpg(pid, 0)
+	except ProcessLookupError:
+		return True
+	except (OSError, ValueError, OverflowError):
+		pass
+	return False
+
+
+def run_shell(cmd, cwd, out, timeout=None, stop=None):
 	"""Run a queued command line, output into file OUT; returns the exit code. $MASTER_SHELL (path to bash) wins; else bash/sh on POSIX,
 	cmd.exe (shell=True) on Windows."""
 	kw = dict(cwd=cwd, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
 	sh = os.environ.get("MASTER_SHELL")
-	if sh:
-		return subprocess.run([sh, "-c", cmd], **kw).returncode
-	if is_windows():
-		return subprocess.run(cmd, shell=True, **kw).returncode
-	return subprocess.run([shutil.which("bash") or "/bin/sh", "-c", cmd], **kw).returncode
+	if not sh and is_windows():
+		args = cmd
+		kw["shell"] = True
+	else:
+		args = [sh or shutil.which("bash") or "/bin/sh", "-c", cmd]
+	if timeout is None:
+		return subprocess.run(args, **kw).returncode
+	deadline = time.monotonic() + timeout
+	with owned_process(args, **kw) as proc:
+		return wait_worker(proc, deadline, stop or (lambda: None))
 
 
 def run_shell_capture(cmd, timeout=5, cwd=None):
@@ -894,7 +1100,7 @@ def replacement_ready_file():
 	return os.environ.pop(_REPLACEMENT_READY, None)
 
 
-def start_replacement(argv, state, version, timeout=10):
+def start_replacement(argv, state, version, timeout=10, *, accept=None, **launch):
 	"""Start ARGV with inherited log handles and wait for VERSION to report readiness.
 
 	The caller releases the listener before calling. On a failed handoff the child is reaped so the caller can bind again.
@@ -902,7 +1108,10 @@ def start_replacement(argv, state, version, timeout=10):
 	import tempfile
 	with tempfile.TemporaryDirectory(prefix="dashboard-restart-", dir=state) as tmp:
 		ready = os.path.join(tmp, "ready")
-		proc = subprocess.Popen(argv, stdout=sys.stdout, stderr=sys.stderr, env=dict(os.environ, **{_REPLACEMENT_READY: ready}))
+		launch.setdefault("stdout", sys.stdout)
+		launch.setdefault("stderr", sys.stderr)
+		launch["env"] = dict(launch.get("env", os.environ), **{_REPLACEMENT_READY: ready})
+		proc = subprocess.Popen(argv, **launch)
 		started = False
 		try:
 			deadline = time.monotonic() + timeout
@@ -912,7 +1121,12 @@ def start_replacement(argv, state, version, timeout=10):
 					raise OSError("replacement exited with status %d" % code)
 				try:
 					with open(ready, encoding="utf-8") as f:
-						started = f.read() == version
+						data = f.read()
+					if accept:
+						result = accept(proc, data)
+						started = True
+						return result
+					started = data == version
 				except FileNotFoundError:
 					pass
 				if started:
@@ -921,8 +1135,13 @@ def start_replacement(argv, state, version, timeout=10):
 			raise OSError("replacement did not become ready")
 		finally:
 			if not started:
-				proc.kill()
-				proc.wait()
+				# The unreaped direct child (Windows process handle) belongs to this launch.
+				if proc.poll() is None:
+					proc.kill()
+				try:
+					proc.wait(timeout=5)
+				except subprocess.TimeoutExpired as ex:
+					raise OSError("replacement exit unconfirmed") from ex
 
 
 def folder_key(path):
@@ -1070,29 +1289,65 @@ def clone_metadata(path):
 	return st.st_mode, st.st_uid, st.st_gid, getattr(st, "st_flags", 0), attrs
 
 
+def _darwin_clone(src, dst):
+	"""Ask clonefile to create DST without following symlinks or copying ownership."""
+	import ctypes
+	clonefile = ctypes.CDLL(None).clonefile
+	clonefile.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32)
+	clonefile.restype = ctypes.c_int
+	a, b = os.fsencode(src), os.fsencode(dst)
+	return b"\0" not in a and b"\0" not in b and clonefile(a, b, 0x0003) == 0
+
+
+def supports_tree_clone():
+	"""Whether this OS can request a directory clone on a supported volume."""
+	return PLATFORM == "darwin"
+
+
+def clone_tree(src, dst):
+	"""Clone a directory into an absent path on macOS. Callers own the private staging folder."""
+	try:
+		return supports_tree_clone() and stat.S_ISDIR(os.lstat(src).st_mode) and _darwin_clone(src, dst)
+	except (OSError, AttributeError, ImportError, ValueError):
+		return False
+
+
+def clear_clone_flags(path, st):
+	"""Allow edits and cleanup of a clone without touching the flags on its source."""
+	if getattr(st, "st_flags", 0):
+		blocked = stat.UF_IMMUTABLE | stat.UF_APPEND | stat.SF_IMMUTABLE | stat.SF_APPEND
+		if st.st_flags & blocked:
+			os.chflags(path, st.st_flags & ~blocked, follow_symlinks=False)
+
+
+def link_readonly(src, dst, st):
+	"""Link a non-writable Linux file and verify the sampled inode before using the link."""
+	if not PLATFORM.startswith("linux") or not stat.S_ISREG(st.st_mode) or st.st_mode & 0o222:
+		return False
+	try:
+		os.link(src, dst, follow_symlinks=False)
+	except (OSError, NotImplementedError):
+		return False
+	now = os.lstat(dst)
+	if os.path.samestat(st, now) and now.st_mode == st.st_mode:
+		return True
+	os.unlink(dst)
+	return False
+
+
 def clone_file(src, dst):
 	"""Clone a regular file into a new DST. Return False on failure and remove any output created by this call."""
 	created = False
 	try:
 		if PLATFORM == "darwin":
-			import ctypes
-			clonefile = ctypes.CDLL(None).clonefile
-			clonefile.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32)
-			clonefile.restype = ctypes.c_int
-			encoded_dst = os.fsencode(dst)
-			if b"\0" in encoded_dst or not stat.S_ISREG(os.lstat(src).st_mode):
-				return False
-			# NOFOLLOW | NOOWNERCOPY. The system call leaves no destination on error.
-			if clonefile(os.fsencode(src), encoded_dst, 0x0003) != 0:
+			if not stat.S_ISREG(os.lstat(src).st_mode) or not _darwin_clone(src, dst):
 				return False
 			created = True
 			st = os.lstat(dst)
 			if not stat.S_ISREG(st.st_mode):
 				os.unlink(dst)
 				return False
-			blocked = stat.UF_IMMUTABLE | stat.UF_APPEND | stat.SF_IMMUTABLE | stat.SF_APPEND
-			if st.st_flags & blocked:
-				os.chflags(dst, st.st_flags & ~blocked)
+			clear_clone_flags(dst, st)
 		elif PLATFORM.startswith("linux"):
 			import fcntl
 			fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -1365,22 +1620,38 @@ def stop_process(pid):
 		pass
 
 
-def stop_process_wait(pid, grace=5.0, *, still_owned=None):
-	"""Stop process PID: SIGTERM, wait up to GRACE seconds for it to end, then SIGKILL (Windows: terminate again). True when it is gone."""
-	stop_process(pid)
-	end = time.time() + grace
-	while pid_alive(pid) is not False and time.time() < end:
-		time.sleep(0.05)
-	if pid_alive(pid) is False:
-		return True
-	if still_owned is not None and not still_owned(pid):
-		return False
-	try:
-		os.kill(int(pid), getattr(signal, "SIGKILL", signal.SIGTERM))
-	except OSError:
-		pass
-	time.sleep(0.2)
-	return pid_alive(pid) is False
+def stop_process_wait(pid, grace=5.0, *, still_owned, group=False):
+	"""Check ownership before each signal. Only a detached group leader can authorize a group stop."""
+	def send(force):
+		"""Return False without sending anything if the target cannot be verified."""
+		try:
+			if type(pid) is not int or pid <= 1 or pid == os.getpid() or not still_owned(pid):
+				return False
+			sig = getattr(signal, "SIGKILL", signal.SIGTERM) if force else signal.SIGTERM
+			if group and is_windows():
+				subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], timeout=grace + 1,
+				               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+			elif group:
+				if os.getpgid(pid) != pid:
+					return False
+				os.killpg(pid, sig)
+			else:
+				os.kill(pid, sig)
+			return True
+		except (OSError, subprocess.SubprocessError):
+			return False
+
+	for force, wait in ((False, grace), (True, 1.0)):
+		if not send(force):
+			return False
+		end = time.monotonic() + wait
+		while True:
+			if pid_alive(pid) is False:
+				return True
+			if time.monotonic() >= end:
+				break
+			time.sleep(0.05)
+	return False
 
 
 # ---- host numbers ----

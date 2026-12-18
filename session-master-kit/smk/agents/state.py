@@ -1,0 +1,118 @@
+"""One read-only decision about an agent attempt for CLI, dashboard, supervision and task progress."""
+import os
+import re
+import time
+
+from smk.base import platform_compat as PC
+from smk.session import observations
+
+LIVE = ("RUNNING", "WAITING", "FINISHING")
+RESERVED = LIVE + ("UNKNOWN", "REGISTERED")
+FINAL = ("DONE", "FAILED", "PARTIAL", "BLOCKED", "CANCELLED", "STOPPED")
+
+
+def resolve(entry, project, root=None, line=None, now=None, probe=None):
+	"""Separate observed execution from the reported result and the owner's session."""
+	now = time.time() if now is None else now
+	if probe is None:
+		from smk.session.identity import identity_state
+		probe = lambda row: identity_state(row.get("pid"), row.get("lstart"))
+	if line is None:
+		path = entry.get("status")
+		line = PC.latest_agent_status(os.path.join(project, path), decorated=True) if isinstance(path, str) and path else None
+	line = line or entry.get("final") or ""
+	match = re.match(r"^STATUS:\s*(\w+)\b", line, re.I)
+	report = match[1].upper() if match else entry.get("outcome")
+	exited = entry.get("worker_exit")
+	worker = entry.get("worker_pid")
+	start = entry.get("worker_lstart")
+	drift = []
+	facts = dict(line=line, drift=drift)
+
+	def result(state, source, reason=""):
+		"""Keep the proof and the classification together."""
+		return dict(facts, state=state, active=state in LIVE, source=source, reason=reason)
+
+	if entry.get("archived"):
+		return result("ARCHIVED", "registry")
+	if worker and not exited:
+		identity = probe(dict(pid=worker, lstart=start))
+		if identity == "alive" and start and start != "0":
+			beat = observations.read(root, entry, "beat")
+			if beat and isinstance(beat.get("at"), (float, int)) and beat.get("worker_pid") == worker:
+				facts["heartbeat_age"] = max(0, int(now - beat["at"]))
+				if facts["heartbeat_age"] >= 60:
+					drift.append("stale-heartbeat")
+			elif entry.get("agent_run"):
+				drift.append("missing-heartbeat")
+			if entry.get("done") or report in FINAL + ("HANDOFF",):
+				return result("FINISHING", "worker", line)
+			wait = observations.read(root, entry, "wait")
+			if wait.get("resource") and isinstance(wait.get("at"), (float, int)) and 0 <= now - wait["at"] < 60:
+				facts["wait"] = wait
+				return result("WAITING", "worker", str(wait["resource"]))
+			return result("RUNNING", "worker")
+		if identity != "dead":
+			drift.append("worker-unverified")
+			return result("UNKNOWN", "worker", "Cannot verify worker identity")
+		if not entry.get("done"):
+			drift.append("missing-exit")
+	if entry.get("worker_rc") and report not in ("FAILED", "PARTIAL", "CANCELLED", "BLOCKED", "HANDOFF"):
+		if report == "DONE":
+			drift.append("exit-conflict")
+		return result("FAILED", "exit", "Worker exit %s" % entry["worker_rc"])
+	if report in FINAL + ("HANDOFF",):
+		return result(report, "status", line)
+	if entry.get("done"):
+		if not entry.get("outcome"):
+			drift.append("missing-outcome")
+		return result("DONE", "registry", "No final status")
+	if exited or worker:
+		return result("STOPPED", "exit" if exited else "worker", "No final status")
+	if entry.get("orphaned"):
+		return result("ORPHANED", "registry")
+	if entry.get("ended"):
+		return result("STOPPED", "registry")
+	if entry.get("idle") or report in ("IDLE", "PAUSED"):
+		return result(report if report in ("IDLE", "PAUSED") else "IDLE", "registry")
+	if entry.get("launcher_pid"):
+		if probe(dict(pid=entry["launcher_pid"], lstart=entry.get("launcher_lstart"))) == "dead":
+			drift.append("missing-worker")
+			return result("STOPPED", "launcher")
+		return result("REGISTERED", "launcher", "Awaiting worker")
+	if entry.get("pid") and probe(entry) == "dead":
+		return result("ORPHANED", "owner")
+	if "registered by master.py brief" in str(entry.get("what")) and not entry.get("agent_id"):
+		return result("REGISTERED", "brief", "Awaiting worker")
+	drift.append("unverified")
+	return result("UNKNOWN", "registration", "No verified worker")
+
+
+def reconcile(entries, rows, titles, now, fence):
+	"""Compare measured execution and stored task disposition without changing either store."""
+	drift = []
+	live = set()
+	for entry, facts in entries:
+		if facts["state"] == "ARCHIVED":
+			continue
+		job = entry.get("agent")
+		for reason in facts["drift"]:
+			drift.append(dict(agent=job, reason=reason))
+		if not facts["active"]:
+			continue
+		tasks = entry.get("tasks") or []
+		if not tasks:
+			drift.append(dict(agent=job, reason="unassigned"))
+		for tid in tasks:
+			meta = titles.get(tid, {})
+			if not meta.get("open") or meta.get("project_id", "home") != entry.get("project_id", "home"):
+				drift.append(dict(agent=job, task=tid, reason="closed-or-unmatched"))
+			elif meta.get("ledger_status", "").lower().startswith(("paused", "blocked", "hold", "waiting", "done")):
+				drift.append(dict(agent=job, task=tid, reason="held-with-worker"))
+			live.add(tid)
+	for row in rows:
+		tid = row["task_id"]
+		if row.get("state") == "in_progress" and tid not in live:
+			reason = "closed-task" if titles.get(tid, {}).get("open") is False else "no-verified-worker"
+			drift.append(dict(task=tid, reason=reason))
+	return dict(verified_at=now, fence=fence, drift=drift)

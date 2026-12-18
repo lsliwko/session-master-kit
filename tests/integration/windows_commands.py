@@ -3,9 +3,22 @@ import json
 import subprocess
 import os
 import sys
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from windows_fixture import ENV, FAIL, M, P, PY, STATE, load_master, ok, sleeper
+
+
+def check_session_pid(m, pid):
+	"""Exercise the environment fallback even when a provider launched the tests."""
+	with patch.object(m, "ps", return_value=None), patch.dict(os.environ):
+		for provider in m.P.providers():
+			for key in provider.PID_ENVS:
+				os.environ.pop(key, None)
+		os.environ.pop("SESSION_MASTER_PID", None)
+		ok(m.session_pid() is None, "session_pid: no provider ancestor or PID variable")
+		os.environ["CLAUDE_SESSION_PID"] = str(pid)
+		ok(m.session_pid() == pid, "session_pid: $CLAUDE_SESSION_PID fallback (live pid)")
 
 
 def real_tests():
@@ -24,15 +37,7 @@ def real_tests():
 		ok(m.PC._win_start(s.pid) == r["start"], "process table: the Win32 start time equals the listed one (%s, %s)" % (m.PC._win_start(s.pid), r["start"]))
 	ok(r["ppid"] == os.getpid(), "process table: parent of the child")
 	ok(m.is_detached(os.getpid()) in (True, False), "is_detached runs")
-	# session-pid fallback: no claude ancestor -> $CLAUDE_SESSION_PID
-	base = m.session_pid()
-	if base is None:
-		ok(True, "session_pid: no claude ancestor -> None")
-		os.environ["CLAUDE_SESSION_PID"] = str(s.pid)
-		ok(m.session_pid() == s.pid, "session_pid: $CLAUDE_SESSION_PID fallback (live pid)")
-		del os.environ["CLAUDE_SESSION_PID"]
-	else:
-		ok(True, "session_pid: claude ancestor found (pid %d); fallback not testable here" % base)
+	check_session_pid(m, s.pid)
 	m.terminate(s.pid)
 	s.wait(timeout=10)
 	m._WIN_CACHE[0] = 0

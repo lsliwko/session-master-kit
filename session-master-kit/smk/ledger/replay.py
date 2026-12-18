@@ -1,6 +1,7 @@
 """Replay of the events into question threads and the markdown blocks of open and closed items."""
 import json
 import re
+import time
 from smk.base.errors import KitError
 from smk.base import timefmt
 from smk.ledger import host
@@ -141,6 +142,7 @@ def ledger_replay(kind, events, waits=None, active_waits=None, dependencies=None
 	AUTHOR receives the author-started conversations outside the open queue."""
 	blocks, base, state, closed, rawc = {}, {}, {}, [], set()
 	author_ids = set()
+	actions_done = {}
 	waits = {} if waits is None else waits
 	for ev in events:
 		if kind == "t" and ev.get("kind") == "q" and item_facts._asks_author(ev):
@@ -158,6 +160,8 @@ def ledger_replay(kind, events, waits=None, active_waits=None, dependencies=None
 		except Exception:
 			continue
 		d = ev.get("date") or str(ev.get("ts", ""))[:10]
+		if kind == "t" and "on" in ev:
+			actions_done.pop(n, None)
 		if kind == "q" and e == "ask" and n not in blocks:
 			author_ids.add(n)
 			state[n] = "chat"
@@ -211,6 +215,8 @@ def ledger_replay(kind, events, waits=None, active_waits=None, dependencies=None
 				waits[n] = ([str(x) for x in ev.get("on") or []], str(ev.get("reason") or ""), d)
 				if not is_held(b):	# a paused task stays paused; the wait shows when it is resumed
 					blocks[n] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: open ({d})", b)
+			elif kind == "t" and e == "dep_done" and n in waits:
+				actions_done.setdefault(n, set()).add(ev.get("key"))
 			elif kind == "t" and e == "wait_release" and announced is not None:
 				announced.add(n)
 			elif kind == "t" and e in ("pause", "resume", "prerelease", "postrelease"):
@@ -267,7 +273,7 @@ def ledger_replay(kind, events, waits=None, active_waits=None, dependencies=None
 		busy, open_questions = _open_numbers(events, blocks, state, waits)
 		owners = store.project_ids(events) if host.up("PROJECTS") else {}
 		for n, (on, note, d) in waits.items():
-			left = [x for x in on if busy(x)]
+			left = [x for x in on if busy(x, actions_done.get(n, ()))]
 			questions = [int(ref[1:]) for ref in left if ref in open_questions]
 			if dependencies is not None:
 				dependencies[n] = {"on": on, "remaining": left, "questions": questions,
@@ -334,6 +340,22 @@ def _with_project_id(block, key):
 	return block.replace("\n", "\n- Project ID: " + key + "\n", 1)
 
 
+def _finished_jobs(jobs):
+	"""Match the latest registration by exact job name, falling back to archived runs for removed jobs."""
+	from pathlib import Path
+	current = {e["agent"]: e for e in host.up("read_procs")() if isinstance(e, dict) and e.get("kind") == "agent"
+	           and isinstance(e.get("agent"), str) and e["agent"] in jobs}
+	finished = {job for job, e in current.items() if e.get("done") or e.get("final") or e.get("archived") or e.get("ended")
+	            or (isinstance(e.get("status"), str) and host.up("status_final")(e["status"], decorated=True))}
+	missing = jobs - current.keys()
+	if missing:
+		for path in (Path(host.up("STATE")) / "archive").glob("procs-*.jsonl"):
+			for _, e, _ in store.read_jsonl(str(path)):
+				if isinstance(e, dict) and e.get("kind") == "agent" and isinstance(e.get("agent"), str) and e["agent"] in missing:
+					finished.add(e["agent"])
+	return finished
+
+
 def _open_numbers(events, blocks, state, waits):
 	"""Return the dependency predicate and open question references. A task dependency lasts until pre-release or closure.
 	A number without events counts as closed when it was archived (watermark), else as open."""
@@ -341,9 +363,19 @@ def _open_numbers(events, blocks, state, waits):
 	known = {"%s%s" % (str(ev.get("kind")).upper(), ev.get("id")) for ev in events if ev.get("event") in ("add", "ask")}
 	marks = {str(ev.get("kind")).upper(): int(format._num(ev.get("max_id"))) for ev in events if ev.get("event") == "watermark"}
 	version = _release_version(host.up("kit_version")()) if any(ref.startswith("version ") for refs, _, _ in waits.values() for ref in refs) else None
+	jobs = {ref[6:] for refs, _, _ in waits.values() for ref in refs if ref.startswith("agent ")}
+	finished = _finished_jobs(jobs) if jobs else set()
+	now = time.time()
 
-	def is_open(ref):
-		"""True while REF is open or its minimum kit version is unmet."""
+	def is_open(ref, completed=()):
+		"""True while the referenced item, job, action, date or version is outstanding."""
+		if ref.startswith("author "):
+			return ref.split(" ", 2)[1] not in completed
+		if ref.startswith("agent "):
+			return ref[6:] not in finished
+		if ref.startswith("date "):
+			target = timefmt.parse_local(ref[5:])
+			return target is None or now < target
 		if ref.startswith("version "):
 			target = _release_version(ref[8:])
 			return target is None or version is None or version < target
@@ -437,7 +469,7 @@ def is_postrelease(block):
 
 def wait_reason(block):
 	"""Return "waits for Q416, T271: NOTE" when the Status line of the task block is the derived BLOCKED state of t-block, else ""."""
-	m = re.match(r"BLOCKED: (waits for (?:[QT]\d+|version [0-9]).*?)(?: \(\d{4}-\d\d-\d\d\))?$", entries.q_field(block, "Status") or "")
+	m = re.match(r"BLOCKED: (waits for (?:[QT]\d+|version [0-9]|agent |date |author ).*?)(?: \(\d{4}-\d\d-\d\d\))?$", entries.q_field(block, "Status") or "")
 	return m.group(1) if m else ""
 
 

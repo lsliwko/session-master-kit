@@ -16,7 +16,7 @@ ok = tkit.ok
 
 # Imports must stay in the same package or point to a lower layer.
 LEVELS = {"base": 0, "project": 1, "providers": 2, "readers": 2, "ledger": 3, "session": 4, "agents": 5, "copies": 5, "usage": 5, "search": 5,
-          "upkeep": 6, "pluginhost": 6, "hooks": 7, "dashboard": 7, "install": 7, "cli": 7}
+          "workers": 5, "upkeep": 6, "pluginhost": 6, "hooks": 7, "dashboard": 7, "install": 7, "cli": 7}
 
 
 def modules():

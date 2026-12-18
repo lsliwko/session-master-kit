@@ -45,7 +45,7 @@ st = lambda n: M.agent_state(next(e for e in M.read_procs() if e.get("agent") ==
 ok(st("a1") == "ORPHANED" and st("b1") == "ORPHANED", "owner session gone: agents ORPHANED before the claim")
 with redirect_stdout(io.StringIO()):
 	live = M.adopt("MASTER A")
-ok(st("a1") == "RUNNING", "same master name: agent re-owned, RUNNING")
+ok(st("a1") == "UNKNOWN", "same master name: agent re-owned, UNKNOWN")
 ok(st("b1") == "ORPHANED", "other owner: stays ORPHANED")
 ok(st("a2") == "DONE", "finished agent unchanged")
 ok(next(e for e in M.read_procs() if e.get("agent") == "a1")["pid"] != OLD.pid, "new session pid set")

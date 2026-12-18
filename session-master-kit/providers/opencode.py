@@ -31,7 +31,7 @@ class OpencodeProvider(Provider):
 	EFFORT_LEVELS = ("low", "medium", "high", "max")
 	TIERS = {"top": "opencode/deepseek-v4.1-flash-free", "mid": "opencode/hy4-flash-free", "light": "opencode/muse-ember-1.1-free",
 	         "deep": "opencode/deepseek-v4.1-flash-free"}	# free models only; a saved tier replaces each default
-	SKILL_PATH = ".opencode/skills/session-master-handover/SKILL.md"
+	SKILL_PATH = ".opencode/skills/handover-session-master/SKILL.md"
 	SKILL_LABEL = "OpenCode"
 	COMPACT_COMMAND = "/compact"
 	COMPACT_SETTING = "compaction.buffer in opencode.json (share of the window kept free)"

@@ -19,8 +19,9 @@ ST = os.path.join(T, "state")
 for d in (os.path.join(P, "docs", "agent-status"), os.path.join(P, ".claude"), ROOT):
 	os.makedirs(d, exist_ok=True)
 json.dump({"tooling": {"agent_cache_dir": ROOT}, "work_sweep": {"enabled": False}}, open(os.path.join(P, ".claude", "session-master-config.json"), "w"))
-ENV = dict(os.environ, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=ST, CLAUDE_SESSION_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1",
-           MASTER_NO_STATS="1", MASTER_TEST_LOAD="1", MASTER_NO_BUILD_CHECK="1", AFTER_DEMO_BUSY="[]", PYTHONIOENCODING="utf-8")
+ENV = tkit.clean_env(CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=ST, SESSION_MASTER_KIT_LEDGER_OK="1",
+                     MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_TEST_LOAD="1", MASTER_NO_BUILD_CHECK="1",
+                     AFTER_DEMO_BUSY="[]", PYTHONIOENCODING="utf-8")
 M = os.path.join(P, "session-master-kit", "master.py")
 
 
@@ -40,7 +41,6 @@ def entry(job):
 	return next((e for e in procs if e.get("agent") == job), None)
 
 
-run("claim", "boss")
 # brief: default dir under the root, recorded, placeholder filled
 rc, out = run("brief", "alpha")
 wd = os.path.join(ROOT, "t1-alpha")
@@ -61,14 +61,14 @@ ok(os.path.isdir(os.path.join(ROOT, "delta")) and entry("delta")["work_dir"] == 
 rc, out = run("agent-add", "--from", "boss", "eps", "what", "--status", os.path.join(os.path.dirname(st), "eps.md"), "--no-work-dir")
 ok(rc == 0 and "work_dir" not in entry("eps"), "agent-add --no-work-dir", out)
 ok(entry("eps")["status"] == os.path.join(P, "docs", "agent-status", "eps.md"), "status stays in the project when its path contains delta")
-# job names: whitespace, leading "-", "/" and ".." are refused with exit 2 (nothing registered, no folder)
-for bad in ("two words", "x --task 1", "-lead", "a/b", "a..b"):
+# Empty names, whitespace, leading "-", "/" and ".." are refused with exit 2 (nothing registered, no folder).
+for bad in ("", "two words", "x --task 1", "-lead", "a/b", "a..b"):
 	rc, out = run("brief", bad, "--register-only")
 	ok(rc == 2 and ("invalid job name" in out or bad.startswith("-")) and entry(bad) is None, "brief refuses job name %r" % bad, (rc, out))
 	rc, out = run("agent-add", "--from", "boss", bad, "what", "--status", st)
 	ok(rc == 2 and "invalid job name" in out and entry(bad) is None, "agent-add refuses job name %r" % bad, (rc, out))
-ok(sorted(os.listdir(ROOT)) == ["delta", "eps", "t1-alpha"] or True, "no folder for refused names")
-ok(not any(" " in n or n.startswith("-") for n in os.listdir(ROOT)), "work root has no folder of a refused name", os.listdir(ROOT))
+folders = sorted(os.listdir(ROOT))
+ok(folders == ["delta", "t1-alpha"], "no folder for refused names or --no-work-dir jobs", folders)
 # agent-done keeps
 open(os.path.join(wd, "deliver.patch"), "w").write("x" * 2048)
 rc, out = run("agent-done", "t1-alpha")

@@ -1,7 +1,7 @@
 """HTTP server, port choice, the request handler and the command line entry point."""
+import contextlib
 import json
 import os
-import re
 import socket
 import sys
 import threading
@@ -10,6 +10,8 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from smk.base.errors import KitError
+from smk.session import identity
+from smk.dashboard import ownership
 from smk.dashboard import render
 from smk.dashboard import restart
 from smk.dashboard import settings
@@ -22,6 +24,8 @@ from smk.dashboard import snapshot_parts
 
 DEFAULT_PORT = 8765
 PORT_SEARCH_COUNT = 100
+MAX_WORKERS = 16
+SOCKET_TIMEOUT = 10
 
 
 class _DashboardServer(ThreadingHTTPServer):
@@ -30,7 +34,7 @@ class _DashboardServer(ThreadingHTTPServer):
 
 	def __init__(self, address, handler):
 		"""Track requests independently of the daemon threads so restart can drain them with a deadline."""
-		self._active = set()
+		self._active = {}
 		self._request_done = threading.Condition()
 		self.ready = None
 		super().__init__(address, handler)
@@ -43,7 +47,11 @@ class _DashboardServer(ThreadingHTTPServer):
 	def process_request(self, request, address):
 		"""Register an accepted request before starting its worker."""
 		with self._request_done:
-			self._active.add(request)
+			if len(self._active) >= MAX_WORKERS:
+				request.close()
+				return
+			request.settimeout(SOCKET_TIMEOUT)
+			self._active[request] = time.monotonic() + 2 * SOCKET_TIMEOUT
 		try:
 			super().process_request(request, address)
 		except BaseException:
@@ -60,7 +68,7 @@ class _DashboardServer(ThreadingHTTPServer):
 	def _finished(self, request):
 		"""Wake a draining listener when a worker finishes."""
 		with self._request_done:
-			self._active.discard(request)
+			self._active.pop(request, None)
 			self._request_done.notify_all()
 
 	def drain(self, timeout=5):
@@ -76,7 +84,19 @@ class _DashboardServer(ThreadingHTTPServer):
 
 	def service_actions(self):
 		"""Signal readiness once the replacement has entered the request loop."""
-		if self.ready:
+		# A stream of short reads can keep resetting the idle timeout. Each connection
+		# carries one request. Closing the read half leaves long responses writable.
+		now = time.monotonic()
+		with self._request_done:
+			for request, deadline in self._active.items():
+				if deadline is not None and now >= deadline:
+					self._active[request] = None
+					with contextlib.suppress(OSError):
+						request.shutdown(socket.SHUT_RD)
+		if callable(self.ready):
+			self.ready()
+			self.ready = None
+		elif self.ready:
 			path, version = self.ready
 			shared.PC.state_files().write_file(path, version, fsync=False)
 			self.ready = None
@@ -109,9 +129,9 @@ def _port_holder(port):
 	import urllib.request
 	try:
 		with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v2/meta", timeout=1) as r:
-			name = json.loads(r.read().decode("utf-8"))["data"]["project"]
+			name = json.loads(r.read(65536).decode("utf-8"))["data"]["project"]
 		return f" (held by the dashboard of project {name})" if isinstance(name, str) and name else ""
-	except (OSError, ValueError, KeyError, TypeError):
+	except (OSError, ValueError, KeyError, TypeError, RecursionError):
 		return ""
 
 
@@ -145,22 +165,7 @@ def _bind_server(handler, port, remembered=None, restoring=False):
 
 def running_dashboard():
 	"""Return (port, pid) of a dashboard of this project that still runs (pid file, live pid that is dashboard.py, serves this project), else None."""
-	import glob
-	import urllib.request
-	for path in sorted(glob.glob(os.path.join(glob.escape(shared.KIT_DIR), ".state", "dashboard-*.pid"))):
-		m = re.match(r"dashboard-(\d+)\.pid$", os.path.basename(path))
-		try:
-			with open(path, encoding="utf-8") as f:
-				pid = int(f.read().strip())
-			if not m or shared.PC.pid_alive(pid) is False or "dashboard.py" not in (shared.PC.command_line_of(pid) or ""):
-				continue
-			port = int(m.group(1))
-			with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v2/meta", timeout=3) as r:
-				if json.loads(r.read().decode("utf-8"))["data"]["project_key"] == shared.PC.folder_key(shared.M.PROJECT):
-					return port, pid
-		except (OSError, ValueError, KeyError, TypeError):
-			continue
-	return None
+	return ownership.find(os.path.join(shared.KIT_DIR, ".state"), shared.M.PROJECT)
 
 
 def serve(port=None, args=()):
@@ -256,79 +261,141 @@ def serve(port=None, args=()):
 
 	port_path = os.path.join(shared.M.STATE, "dashboard-port")
 	attempted = set()
-	restoring = False
-	while True:
-		srv = _bind_server(Handler, port, _last_port(port_path) if port is None else None, restoring=restoring)
-		port = srv.server_port
+	state = os.path.join(shared.KIT_DIR, ".state")
+	args = list(args)
+	generation = None
+	if "--generation" in args:
+		i = args.index("--generation")
+		if not ready_file or i + 1 >= len(args):
+			raise KitError("dashboard: missing launch reservation")
+		generation = args[i + 1]
+		del args[i:i + 2]
+
+	def remember():
+		"""Publish the port only after the generation is accepted."""
 		try:
 			shared.PC.state_files().write_file(port_path, str(port) + "\n")
 		except OSError:
 			pass
+
+	def ready():
+		"""Report from the request loop. Only the parent publishes ownership during a handoff."""
+		if not os.path.isdir(os.path.dirname(ready_file)):
+			raise KitError("dashboard: launch expired")
+		shared.PC.state_files().write_file(ready_file, json.dumps(rec), fsync=False)
+		with ownership.transition(state):
+			if ownership.read(pidfile) != rec:
+				raise KitError("dashboard: launch superseded")
+			remember()
+
+	restoring = False
+	while True:
+		child = generation and not restoring
+		# A launched child's parent holds the lock until service_actions sends its receipt.
+		with contextlib.nullcontext() if child else ownership.transition(state):
+			if restoring and ownership.read(pidfile) != rec:
+				return
+			if not child and port is None and ownership.find(state, shared.M.PROJECT, starting=True):
+				return
+			srv = _bind_server(Handler, port, _last_port(port_path) if port is None else None, restoring=restoring)
+			port = srv.server_port
+			pidfile = ownership.marker(state, port)
+			try:
+				if not restoring:
+					rec = identity.process_identity(os.getpid(), "dashboard", shared.M.PROJECT)
+					rec.update(generation=generation or os.urandom(16).hex(), detached=bool(generation),
+					           version=kit_version, server_id=server_id, port=port)
+				if child:
+					srv.ready = ready
+				else:
+					old = ownership.read(pidfile)
+					if old != rec and ownership.state_of(old, port, shared.M.PROJECT, command[2]) != "dead":
+						raise KitError("dashboard: previous ownership unconfirmed")
+					ownership.publish(pidfile, rec)
+					remember()
+					if ready_file and not restoring:
+						srv.ready = (ready_file, kit_version)  # handoff from an older parent
+			except BaseException:
+				srv.server_close()
+				raise
 		srv.handle_error = lambda request, client_address: restart._handle_server_error(srv, request, client_address)
-		print(f"session-master dashboard listening on http://127.0.0.1:{port}{api_v2.PAGE_PATH}  (REST API: /api/v2; Ctrl-C to stop)", flush=True)
-		pidfile = os.path.join(shared.KIT_DIR, ".state", f"dashboard-{port}.pid")
 		try:
-			os.makedirs(os.path.dirname(pidfile), exist_ok=True)
-			with open(pidfile, "w", encoding="utf-8") as pf:
-				pf.write(str(os.getpid()))
-		except OSError:
-			pass
-		if ready_file:
-			srv.ready = (ready_file, v2_ctx["kit_version"])
-			ready_file = None
-		if shared.M.CONFIG.get("dashboard_auto_restart", True) and os.environ.get("SESSION_MASTER_DASHBOARD_AUTO_RESTART") != "0":
-			threading.Thread(target=restart._watch_kit_files, args=(srv, v2_ctx, attempted), daemon=True).start()
-		try:
+			print(f"session-master dashboard listening on http://127.0.0.1:{port}{api_v2.PAGE_PATH}  (REST API: /api/v2; Ctrl-C to stop)", flush=True)
+			if shared.M.CONFIG.get("dashboard_auto_restart", True) and os.environ.get("SESSION_MASTER_DASHBOARD_AUTO_RESTART") != "0":
+				threading.Thread(target=restart._watch_kit_files, args=(srv, v2_ctx, attempted), daemon=True).start()
 			srv.serve_forever()
 		except KeyboardInterrupt:
 			shutting_down.set()
 		finally:
 			srv.server_close()
 			srv.drain()
-			try:
-				with open(pidfile, encoding="utf-8") as pf:
-					owner = pf.read().strip()
-				if owner == str(os.getpid()):
-					os.remove(pidfile)
-			except OSError:
-				pass
+			if not restarting.is_set() or shutting_down.is_set():
+				with ownership.transition(state):
+					ownership.clear(pidfile, rec)
 		if not restarting.is_set() or shutting_down.is_set():
 			return
-		argv = command + list(args)
+		argv = command + args
 		if "--port" in args:
 			argv[len(command) + args.index("--port") + 1] = str(port)
 		else:
 			argv += ["--port", str(port)]
-		automatic = "restart_version" in v2_ctx
-		version = v2_ctx.pop("restart_version", None)
-		if shared.M.install_pending() or (automatic and snapshot_cache._file_sig(*shared.M.VERSION_PATHS) != v2_ctx["version_stamp"]):
-			attempted.discard(version)
-			restarting.clear()
-			restoring = True
-			continue
-		print("dashboard: restarting on port %s%s" % (port, " for kit " + version if version else ""), file=sys.stderr, flush=True)
-		if not version:
-			shared.PC.exec_replace(argv)
-			return
-		try:
-			shared.PC.start_replacement(argv, shared.M.STATE, version)
-			return
-		except OSError as ex:
-			restart._restart_error(v2_ctx, version, str(ex))
+		with ownership.transition(state):
+			if ownership.read(pidfile) != rec or rec.get("stopping"):
+				return
+			automatic = "restart_version" in v2_ctx
+			version = v2_ctx.pop("restart_version", None)
+			if shared.M.install_pending() or (automatic and snapshot_cache._file_sig(*shared.M.VERSION_PATHS) != v2_ctx["version_stamp"]):
+				attempted.discard(version)
+			else:
+				print("dashboard: restarting on port %s%s" % (port, " for kit " + version if version else ""), file=sys.stderr, flush=True)
+				try:
+					ownership.launch(argv, state, shared.M.PROJECT, port, version, previous=rec)
+					return
+				except OSError:
+					restart._restart_error(v2_ctx, version or "changed kit files", "replacement unavailable")
 			restarting.clear()
 			restoring = True
 
 
-USAGE = 'Zero-dependency local usage & orchestration dashboard for session-master-kit.\n\nUsage:\n  python3 -I session-master-kit/dashboard.py [--port N]             # run live HTTP dashboard (auto-refresh 5s)\n  python3 -I session-master-kit/dashboard.py --json                 # print live JSON snapshot to stdout\n  python3 -I session-master-kit/dashboard.py --self-test            # provider self-test: one line per provider in use, exit 1 on a gap\n'
+USAGE = 'Zero-dependency local usage & orchestration dashboard for session-master-kit.\n\nUsage:\n  python3 -I session-master-kit/dashboard.py [--port N]             # run live HTTP dashboard (auto-refresh 5.00 s)\n  python3 -I session-master-kit/dashboard.py --json                 # print live JSON snapshot to stdout\n  python3 -I session-master-kit/dashboard.py --self-test            # provider self-test: one line per provider in use, exit 1 on a gap\n'
+
+
+def _check_project(port):
+	"""Verify that this exact installation is selectable on a loopback dashboard, without starting a server."""
+	import http.client
+	key = "machine:" + shared.P.project_id(shared.M.PROJECT)
+	conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+	try:
+		conn.request("GET", "/api/v2/meta")
+		response = conn.getresponse()
+		meta = json.loads(response.read(1024 * 1024))["data"]
+		projects = meta.get("machine_projects")
+		if response.status == 200 and isinstance(projects, dict) and key in projects:
+			print(f"{projects[key]} is selectable on port {port} ({key}).")
+			return 0
+		print(f"Project {key} is not registered on port {port}. Check the dashboard version and state root, then run install or claim.")
+	except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError):
+		print(f"Cannot read dashboard metadata on port {port}.")
+	finally:
+		conn.close()
+	return 1
 
 
 def main(argv=None):
-	"""Command line entry point: `--json`, `--self-test` or serve on `--port` (default: last port, then search from 8765)."""
+	"""Print a snapshot, run a check or serve the dashboard on the selected port."""
 	a = list(sys.argv[1:] if argv is None else argv)
 	if "--help" in a or "-h" in a:
 		print("Session Master Kit " + shared.M.kit_version())
 		print(USAGE.strip())
+		print("  python3 -I session-master-kit/dashboard.py --check --port N     # verify this project's registration")
 		return 0
+	if "--check" in a:
+		if "--port" not in a or a.index("--port") + 1 >= len(a):
+			raise KitError("dashboard --check requires --port N")
+		value = a[a.index("--port") + 1]
+		if not value.isdecimal() or not 1 <= int(value) <= 65535:
+			raise KitError("dashboard --check needs a port between 1 and 65535")
+		return _check_project(int(value))
 	if "--self-test" in a:
 		result = snapshot_parts._provider_self_test(settings._read_general_settings(), shared.reporting.jsonl(os.path.join(shared.M.STATE, "session-stats.jsonl")), force=True)
 		if result.get("error"):
@@ -344,13 +411,16 @@ def main(argv=None):
 	if "--port" in a:
 		i = a.index("--port")
 		port = int(a[i + 1])
-	else:
-		running = running_dashboard()
+	elif "--generation" not in a:
+		running = running_dashboard() or ownership.find_shared(shared.M.PROJECT, shared.P)
 		if running:
 			print(f"dashboard already running (pid {running[1]}): http://127.0.0.1:{running[0]}/v2/dashboard")
 			return 0
 	snapshot_parts._FAST_COPIES_STATE["async"] = True
-	serve(port, a)
+	try:
+		serve(port, a)
+	except OSError as ex:
+		raise KitError("dashboard: " + str(ex)) from ex
 	return 0
 
 

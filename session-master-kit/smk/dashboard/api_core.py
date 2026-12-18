@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import threading
 import time
 
@@ -23,6 +24,7 @@ _PAGE_FILES = {name: os.path.join(ASSET_DIR, name) for name in ("index.html", *A
 _PAGE_CACHE_LOCK = threading.Lock()
 _PAGE_CACHE = (None, "", {})
 MAX_BODY = 16384
+MAX_JSON = 16 * 1024 * 1024
 SNAPSHOT_MAX_AGE_S = 2.0	# requests of one refresh round (aggregate read + chart reads) share one snapshot computation
 USAGE_RANGES = (("24h", "24 hours", 1), ("7d", "7 days", 7), ("14d", "14 days", 14), ("30d", "30 days", 30))
 TASK_PRIORITIES = ("low", "medium", "high", "critical")
@@ -55,6 +57,14 @@ class ApiError(Exception):
 		self.dropped = dropped
 
 
+def internal_error(area, error):
+	"""Correlate a public error with a local category without printing exception data."""
+	ref = os.urandom(6).hex()
+	category = type(error).__name__ if type(error).__module__ == "builtins" else "Exception"
+	print("dashboard: %s failed (%s, %s)" % (area, category, ref), file=sys.stderr)
+	return "%s failed (reference %s)" % (area, ref)
+
+
 def owns(path):
 	"""True when PATH belongs to the v2 page, its assets or the v2 API."""
 	route = path.split("?", 1)[0]
@@ -83,6 +93,8 @@ def _check_ledger():
 	db = os.path.join(shared.M.STATE, "plugins", "task_progress", "task_progress.db")
 	stamp = snapshot_cache._file_sig(shared.ledger.ledger_path(), shared.ledger.q_path(), shared.ledger.t_path(),
 	                               shared.submod("question_topics").state_path(), shared.M.PROCS, db, db + "-wal",
+	                               os.path.join(os.path.dirname(db), "reconcile.json"), os.path.join(shared.M.STATE, "observations"),
+	                               os.path.join(shared.M.STATE, "recurring-nudges.json"),
 	                               os.path.join(shared.M.STATE, "task-overrides.json"), os.path.join(shared.M.STATE, "task-priorities.json"))
 	if stamp != _MEMO.get("ledger"):
 		_MEMO["ledger"] = stamp
@@ -140,10 +152,23 @@ def _invalidate():
 		_retire_snapshots()
 
 
+def json_chunks(data, *, sort_keys=False):
+	"""Limit encoded JSON before sending headers or building an entire response."""
+	encoder = json.JSONEncoder(sort_keys=sort_keys, separators=(",", ":"), default=str)
+	remaining = MAX_JSON
+	for part in encoder.iterencode(data):
+		remaining -= len(part)  # ensure_ascii is on
+		if remaining < 0:
+			raise ApiError(503, "unavailable", "JSON response too large. Request fewer items.")
+		yield part.encode("ascii")
+
+
 def version_of(data):
 	"""Stable version tag (quoted, ETag form) of a JSON-serialisable value."""
-	raw = json.dumps(data, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
-	return '"' + hashlib.sha256(raw).hexdigest()[:20] + '"'
+	digest = hashlib.sha256()
+	for chunk in json_chunks(data, sort_keys=True):
+		digest.update(chunk)
+	return '"' + digest.hexdigest()[:20] + '"'
 
 
 def _page_assets():

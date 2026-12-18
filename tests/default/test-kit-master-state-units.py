@@ -427,7 +427,7 @@ class WorkSweep(unittest.TestCase):
 		self.add()
 		entry, = M.read_procs()
 		self.assertNotEqual(entry["run_id"], old_run)
-		self.assertEqual(M.agent_state(entry), "RUNNING")
+		self.assertEqual(M.agent_state(entry), "UNKNOWN")
 		self.assertEqual(quiet(M.sync_status_done)[0], [])
 		self.assertTrue(self.status.read_bytes().startswith(self.prior_report))
 		self.assertEqual(self.sweep.apply(ctx, items)[:3], (0, 0, 0))
@@ -442,7 +442,7 @@ class WorkSweep(unittest.TestCase):
 		entry, = M.read_procs()
 		entry.update(worker_pid=HOLDER.pid, worker_lstart=M.proc_start_time(HOLDER.pid))
 		M.write_procs([entry])
-		self.assertEqual(M.agent_state(entry), "DONE")
+		self.assertEqual(M.agent_state(entry), "FINISHING")
 		self.assertIsNone(self.sweep.loop_step())
 		self.assertTrue(self.work.is_dir())
 

@@ -118,16 +118,21 @@ class ProjectName(unittest.TestCase):
 		self.assertEqual(settings.read_bytes(), b'{"answer":42}')
 		self.assertFalse(self.settings.exists())
 
-	def test_claim_prints_name_once(self):
-		"""Read-only commands leave settings absent, the first claim writes, and a repeat keeps the label."""
+	def claim_fixture(self):
+		"""Give the temporary installation its own session and machine state."""
 		shutil.copytree(SOURCE_KIT, self.kit, dirs_exist_ok=True, ignore=shutil.ignore_patterns(
 			".state", "__pycache__", "plugins", "briefs", *P.CONFIG_NAMES))
 		env = {key: value for key, value in os.environ.items() if not key.startswith(
 			("SESSION_MASTER", "MASTER_", "CLAUDE", "CODEX", "GEMINI", "SMK_"))}
 		env.update(SESSION_MASTER_DIR=str(self.temp / "state"), SESSION_MASTER_PID=str(os.getpid()),
 		           HOME=str(self.temp), USERPROFILE=str(self.temp), MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1",
-		           MASTER_NO_PLUGINS="1")
+		           MASTER_NO_PLUGINS="1", SESSION_MASTER_STATE_ROOT=str(self.temp / "root"))
 		cmd = [sys.executable, "-I", "-X", "utf8", str(self.kit / "master.py")]
+		return cmd, env
+
+	def test_claim_prints_name_once(self):
+		"""Read-only commands leave settings absent, the first claim writes, and a repeat keeps the label."""
+		cmd, env = self.claim_fixture()
 		subprocess.run(cmd + ["version"], cwd=self.project, env=env, capture_output=True, check=True)
 		self.assertFalse(self.settings.exists())
 		for count in (1, 0):
@@ -137,6 +142,34 @@ class ProjectName(unittest.TestCase):
 			if count:
 				self.assertIn("Stored project name 'Field Notes'. Change project_name in %s." % self.settings, run.stdout)
 		self.assertEqual(json.loads(self.settings.read_bytes()), {"project_name": "Field Notes"})
+
+	def test_upgrade_with_live_master(self):
+		"""An upgrade changes the displayed version immediately and leaves legacy settings intact on claim."""
+		cmd, env = self.claim_fixture()
+		legacy = self.kit / "session-master.json"
+		original = b'{"answer":42}\r\n'
+		legacy.write_bytes(original)
+		(self.project / "README.md").write_bytes(b"# Obsolete title\n")
+		version = self.kit / "VERSION"
+		version.write_bytes(b"0.0.1\n")
+
+		def run(argv):
+			"""Run a command in this project and include its diagnostics on failure."""
+			result = subprocess.run(argv, cwd=self.project, env=env, capture_output=True, encoding="utf-8")
+			self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+			return result.stdout
+
+		run(cmd + ["claim", "test"])
+		run([sys.executable, "-IB", str(SOURCE_KIT / "installer.py"), "install", str(self.project), "--no-self-test"])
+		current = (SOURCE_KIT / "VERSION").read_text().strip()
+		self.assertEqual(version.read_text().strip(), current)
+		self.assertIn("kit " + current + ",", run(cmd + ["machine"]))
+		self.assertEqual(json.loads(run(cmd + ["machine", "--json"]))["masters"][0]["kit"], current)
+		record = self.temp / "root" / "machine" / "masters.json"
+		self.assertEqual(json.loads(record.read_bytes())["masters"][0]["kit"], "0.0.1")
+		self.assertNotIn("Stored project name", run(cmd + ["claim", "test"]))
+		self.assertEqual(legacy.read_bytes(), original)
+		self.assertFalse(self.settings.exists())
 
 
 if __name__ == "__main__":

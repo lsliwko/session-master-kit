@@ -177,9 +177,9 @@ class GuardLock(Case):
 	def test_index_watch_start(self):
 		"""index-watch.py start starts no watcher without the lock."""
 		W = load("index_watch_t", "session-master-kit", "index-watch.py")
-		with mock.patch.object(W.PC, "lock_ex", return_value=False), \
+		with mock.patch.object(W.PC.state_files().locked, "__enter__", side_effect=SF.LockTimeout("busy")), \
 		     mock.patch.object(sys, "argv", [W.SCRIPT, "start", "--every", "10"]), mock.patch.object(W.subprocess, "Popen") as popen:
-			with self.assertRaisesRegex(M.KitError, "index-watch: another start holds the lock"):
+			with self.assertRaisesRegex(M.KitError, "index-watch: busy"):
 				quiet(W.main)
 		popen.assert_not_called()
 

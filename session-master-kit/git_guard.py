@@ -11,18 +11,19 @@ READ_COMMANDS = frozenset("""
 	shortlog check-ignore for-each-ref name-rev diff-tree diff-index version help archive
 """.split())
 UNSAFE_OPTIONS = ("--output", "--ext-diff", "--textconv", "--open-files-in-pager", "--exec", "--upload-pack", "--remote")
+GLOBAL_FLAGS = ("--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs")
 BRANCH_FLAGS = frozenset("--show-current --list --all --remotes --verbose --no-color -a -r -v -vv -av -rv -avv -rvv".split())
 BRANCH_VALUES = ("--sort=", "--format=", "--color=", "--contains=", "--no-contains=", "--merged=", "--no-merged=", "--points-at=")
 
 
-def allowed(args):
+def allowed(args, home=False):
 	"""Accept known global options and read commands only. Reject output and external program options, including abbreviations."""
 	i = 0
 	while i < len(args) and args[i].startswith("-"):
 		arg = args[i]
 		if arg in ("-C", "--git-dir", "--work-tree"):
 			i += 2
-		elif arg in ("--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs") or arg.startswith(("--git-dir=", "--work-tree=", "-C")):
+		elif arg in GLOBAL_FLAGS or arg.startswith(("--git-dir=", "--work-tree=", "-C")):
 			i += 1
 		else:
 			return arg in ("--version", "-v", "--help", "-h") and i == len(args) - 1
@@ -31,12 +32,24 @@ def allowed(args):
 	if i > len(args):
 		return False
 	command, rest = args[i], args[i + 1:]
+	if home:
+		if command == "remote":
+			return rest in ([], ["-v"], ["--verbose"]) or rest[:1] == ["get-url"]
+		if command == "config":
+			return rest in (["--list"], ["-l"], ["list"]) or (
+				len(rest) == 2 and rest[0] in ("get", "--get", "--get-all", "--get-regexp") and not rest[1].startswith("-"))
+		if command == "worktree":
+			return rest[:1] == ["list"]
+		if command == "tag":
+			return not rest or (rest[0] in ("--list", "-l") and all(not a.startswith("-") for a in rest[1:]))
+		if command == "reflog" and (not rest or rest[0] == "show"):
+			command = "log"
 	if command == "branch":
 		return all(arg in BRANCH_FLAGS or arg.startswith(BRANCH_VALUES) or
 		           ("--list" in rest and not arg.startswith("-")) for arg in rest)
 	if command == "symbolic-ref":
 		return rest[-1:] == ["HEAD"] and all(arg in ("--short", "--quiet", "-q") for arg in rest[:-1])
-	if command not in READ_COMMANDS:
+	if command not in READ_COMMANDS and not (home and command in ("show-ref", "diff-files", "check-attr", "count-objects")):
 		return False
 	for arg in rest:
 		if arg.startswith("--") and arg != "--":

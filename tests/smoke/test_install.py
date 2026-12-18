@@ -12,7 +12,7 @@ sys.path.pop(0)
 
 ROOT = Path(__file__).resolve().parents[2]
 KIT = ROOT / "session-master-kit"
-PYTHON = [sys.executable, "-I", "-X", "utf8"]
+PYTHON = [sys.executable, "-I", "-B", "-X", "utf8"]
 
 
 class Install(unittest.TestCase):
@@ -41,16 +41,22 @@ class Install(unittest.TestCase):
 			raise ValueError("unguarded platform imports in " + ", ".join(bad))
 
 	def test_install(self):
-		"""Exercise the installed CLI without the full process-table self-test."""
+		"""Check a fresh installation and its version without the full process-table self-test."""
+		self.check_install(())
+
+	@staticmethod
+	def check_install(commands):
+		"""Install a temporary kit and run any extra integration commands before checking its version."""
 		with tempfile.TemporaryDirectory(prefix="kit smoke ") as tmp:
 			project = Path(tmp) / "project"
 			project.mkdir()
 			env = {k: v for k, v in os.environ.items() if not k.startswith(("SESSION_MASTER_", "CLAUDE_", "MASTER_"))}
 			env.update(PATH="", HOME=tmp, USERPROFILE=tmp, SESSION_MASTER_PROJECT_DIR=str(project),
 			           SESSION_MASTER_DIR=str(Path(tmp) / "state"), MASTER_NO_CAFFEINE="1")
-			subprocess.run(PYTHON + [Path(tkit.kit_path("master", folder=KIT)), "install", project, "--no-self-test"], cwd=project, env=env, check=True, timeout=150)
+			source = tkit.copy_kit(Path(tmp) / KIT.name)
+			subprocess.run(PYTHON + [source / "master.py", "install", project, "--no-self-test"], cwd=project, env=env, check=True, timeout=150)
 			cmd = PYTHON + [project / KIT.name / "master.py"]
-			for arg in ("q-list", "t-list"):
+			for arg in commands:
 				subprocess.run(cmd + [arg], cwd=project, env=env, check=True, timeout=30)
 			version = subprocess.check_output(cmd + ["version"], cwd=project, env=env, timeout=30).decode().strip()
 			print(version)

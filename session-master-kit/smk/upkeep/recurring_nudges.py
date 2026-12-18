@@ -29,6 +29,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from smk.base.errors import KitError
@@ -289,9 +290,26 @@ def compose(entry, now):
 	return title, text
 
 
-def add_now(entry, now):
+def add_now(entry, now, owner=None):
 	"""Add the task of ENTRY to the ledger; return its number. Raises RuntimeError with the reason when the ledger refuses."""
 	title, text = compose(entry, now)
+	if owner:
+		from smk.session import processes
+		if not owner.get("fence_token") or M.read_lock() != owner or processes.identity_state(owner.get("pid"), owner.get("lstart")) != "alive":
+			raise RuntimeError("master changed or unavailable")
+		env = M.P.child_env(M.PROJECT, M.STATE, pid=owner["pid"])
+		env["SESSION_MASTER_FENCE_TOKEN"] = str(owner["fence_token"])
+		if owner.get("session_id"):
+			env["SESSION_MASTER_SESSION_ID"] = str(owner["session_id"])
+		cmd = [sys.executable, "-I", os.path.join(M.KIT_DIR, "master.py"), "t-add", "--title", title,
+		       "--source", source_of(entry), "--added", timefmt.format_local(now, "%Y-%m-%d")]
+		if entry.get("project"):
+			cmd += ["--project", entry["project"]]
+		result = subprocess.run(cmd + ["--", text], cwd=M.REPO, env=env, capture_output=True, timeout=20, **M.PC.text_kwargs())
+		match = re.search(r"^added T(\d+):", result.stdout, re.M)
+		if result.returncode or not match:
+			raise RuntimeError("master lock rejected" if "master lock" in result.stderr else "master task write failed")
+		return int(match[1])
 	led = M._submod("ledger")
 	try:
 		with contextlib.redirect_stdout(io.StringIO()):
@@ -325,7 +343,7 @@ def _warn_lines(warnings, st, now):
 	return fresh
 
 
-def run_due(now, only=None, force=False):
+def run_due(now, only=None, force=False, owner=None):
 	"""Add the due tasks under the lease. Return (log lines, state changed). ONLY = entry id to run; FORCE ignores the schedule."""
 	entries, warnings = settings()
 	st = _read_state()
@@ -338,15 +356,26 @@ def run_due(now, only=None, force=False):
 		if only and e["id"] != only:
 			continue
 		rec = runs.get(e["id"]) if isinstance(runs.get(e["id"]), dict) else {}
+		fence = (owner or {}).get("fence_token")
+		if not force and rec.get("fence") == fence and (_num(rec.get("next_retry")) or 0) > now:
+			continue
 		try:
 			task = open_task(e, rec)
 			due, why, _ = decide(e, _num(rec.get("last")), task, now)
 			if force and e["enabled"] and task is None:
 				due = True
+			if task and rec.get("error"):
+				runs[e["id"]] = {"last": now, "last_attempt": rec["last_attempt"], "task": task}
+				changed = True
 			if not due:
 				continue
-			n = post_questions(e, now) if e["mode"] == "questions" else add_now(e, now)
+			n = post_questions(e, now) if e["mode"] == "questions" else add_now(e, now, owner)
 		except Exception as ex:
+			count = int(rec.get("failures") or 0) + 1
+			error = "master lock rejected" if "master lock" in str(ex) else "master task write failed" if isinstance(ex, RuntimeError) else type(ex).__name__
+			runs[e["id"]] = dict(rec, last_attempt=now, error=error, failures=count, fence=fence,
+			                     next_retry=now + min(3600, 60 * 2 ** min(6, count - 1)))
+			changed = True
 			lines.append("WARNING: recurring %s failed (%s)" % (e["id"], str(ex) or type(ex).__name__))
 			continue
 		changed = True
@@ -357,6 +386,7 @@ def run_due(now, only=None, force=False):
 		else:
 			runs[e["id"]] = {"last": now, "task": n}
 			lines.append("added T%s: %s" % (n, e["title"]))
+		runs[e["id"]]["last_attempt"] = now
 		if not _write_state(st):	# the open task still stops a second one
 			lines.append("WARNING: recurring state not saved")
 			changed = False
@@ -365,7 +395,7 @@ def run_due(now, only=None, force=False):
 	return lines, changed
 
 
-def loop_step(now=None):
+def loop_step(now=None, owner=None):
 	"""One round of the master's task loop (only while it is neither paused nor disabled): add the tasks of due entries.
 	Return one log line or None. Never raises. Without configuration nothing is read or written."""
 	try:
@@ -375,7 +405,7 @@ def loop_step(now=None):
 		now = time.time() if now is None else now
 		try:
 			with M.lease(os.path.join(M.STATE, "recurring-nudges.lease"), 30, "recurring", timeout=5):
-				lines, _ = run_due(now)
+				lines, _ = run_due(now, owner=owner)
 		except TimeoutError:
 			return None
 		return "recurring: " + " | ".join(lines) if lines else None
@@ -396,8 +426,12 @@ def describe(now=None):
 		except Exception:
 			task = None
 		due, why, nxt = decide(e, _num(rec.get("last")), task, now)
+		if rec.get("error") and e["enabled"] and not task:
+			nxt, why = rec.get("next_retry"), rec["error"]
+			due = now >= (nxt or 0)
 		out.append({"id": e["id"], "title": e["title"], "state": "on" if e["enabled"] else "off", "last": _num(rec.get("last")),
 		            "task": None if e["mode"] == "questions" else task, "post": task if e["mode"] == "questions" else None,
+		            **{k: rec[k] for k in ("last_attempt", "error", "failures", "next_retry") if k in rec},
 		            "next": nxt, "due": due, "why": why})
 	return out
 

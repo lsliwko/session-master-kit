@@ -38,7 +38,8 @@ class Backend:
 		try:
 			proc = self._run(["tmutil", *args], capture_output=True, text=True, timeout=COMMAND_TIMEOUT, stdin=subprocess.DEVNULL)
 		except (subprocess.SubprocessError, ValueError) as e:
-			raise OSError("tmutil " + args[0] + ": " + (str(e) or type(e).__name__))
+			from smk.base import platform_compat as PC
+			raise OSError("tmutil " + args[0] + ": " + (PC.subprocess_error(e) or type(e).__name__))
 		if proc.returncode != 0:
 			raise OSError("tmutil %s failed: %s" % (args[0], (proc.stderr or proc.stdout or "exit %d" % proc.returncode).strip()[:120]))
 		return proc.stdout or ""

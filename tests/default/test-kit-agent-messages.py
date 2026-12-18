@@ -51,6 +51,8 @@ class Messages(unittest.TestCase):
 	def test_live(self):
 		"""Only an explicit receipt changes the waiting state. Command hints contain no user data."""
 		text = '<img onerror="x">\n$(echo hi) "quoted" \u2603'
+		self.assertFalse(self.messages.detail("worker")["running"])
+		self.assertTrue(self.messages.detail("worker")["can_send"])
 		self.command("send", "worker", text)
 		hint = self.master.read_inbox()[0][0]["text"]
 		self.assertIn("agent-message forward 1", hint)
@@ -154,7 +156,7 @@ class Messages(unittest.TestCase):
 		self.master.write_procs([ended])
 		runner = self.master._submod("agent_run")
 		with patch.object(runner, "_run", return_value=(0, ended)) as run:
-			self.assertEqual(runner._run_chain(SimpleNamespace(job="worker")), 0)
+			self.assertEqual(runner._run_chain(SimpleNamespace(job="worker", stop=lambda: None, claim=None)), 0)
 			run.assert_called_once()
 		row = self.messages.history()[1]
 		self.assertEqual((row["state"], row["reason"]), ("failed", "The run did not report a resumable session ID."))

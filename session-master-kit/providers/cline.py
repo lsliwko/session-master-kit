@@ -23,7 +23,7 @@ class ClineProvider(Provider):
 	TIERS = {"top": "claude-sonnet-4", "mid": "deepseek-chat", "light": "claude-haiku-4", "deep": "claude-opus-4"}
 	EFFORT_LEVELS = ("none", "low", "medium", "high", "xhigh")
 	EFFORT_FLAG = "--thinking"
-	SKILL_PATH = ".agents/skills/session-master-handover-cline/SKILL.md"
+	SKILL_PATH = ".agents/skills/handover-session-master/SKILL.md"
 	SKILL_LABEL = "Cline / Roo Code"
 	DEFAULT_RULE = {"complexity": "medium", "instructions": "Autonomous edit-and-test coding loops."}
 	TOOL_ALIASES = {

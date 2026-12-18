@@ -254,9 +254,21 @@ def temp_dir(prefix="kit-"):
 	return path
 
 
+def isolate_home(folder):
+	"""Keep default and machine-wide state in the disposable test home, including for child CLIs."""
+	os.environ["HOME"] = os.environ["USERPROFILE"] = folder
+	for key in ("SESSION_MASTER_STATE_ROOT", "SMK_AGENT_JOB", "SMK_AGENT_RUN"):
+		os.environ.pop(key, None)
+
+
+if os.path.basename(sys.argv[0]).startswith(("test-kit-", "live_")):
+	isolate_home(temp_dir("kit-test-home-"))
+
+
 def clean_env(**extra):
 	"""Return os.environ without kit and provider variables (MASTER_*, SESSION_MASTER*, CLAUDE_*), plus EXTRA."""
-	env = {k: v for k, v in os.environ.items() if not k.startswith(("MASTER_", "SESSION_MASTER", "CLAUDE_"))}
+	env = {k: v for k, v in os.environ.items() if not k.startswith(("MASTER_", "SESSION_MASTER", "CLAUDE_", "SMK_AGENT_"))}
+	env.pop("AGENT_ROOT", None)
 	env.update(extra)
 	return env
 

@@ -45,7 +45,7 @@ def _reset_task(tid):
 			if result.returncode:
 				return False, f"T{n} reopened but progress could not be refreshed"
 	except (OSError, ValueError, subprocess.TimeoutExpired) as ex:
-		return False, f"Could not reset task: {ex}"
+		return False, f"Could not reset task: {shared.PC.subprocess_error(ex)}"
 	return True, f"T{n} reopened."
 
 
@@ -69,7 +69,7 @@ def _block_task_on_question(tid, qid=None, title=None, text=None):
 		proc = subprocess.run([sys.executable, "-I", "-c", script, shared.KIT_DIR], input=json.dumps([tid, qid, title, text]),
 		                      cwd=shared.M.PROJECT, env=env, capture_output=True, timeout=20, **shared.PC.text_kwargs())
 	except (OSError, subprocess.TimeoutExpired) as ex:
-		return False, f"Could not block task: {ex}"
+		return False, f"Could not block task: {shared.PC.subprocess_error(ex)}"
 	return proc.returncode == 0, (proc.stderr if proc.returncode and proc.stderr else proc.stdout).strip()
 
 
@@ -85,7 +85,7 @@ def _pause_task(tid, resume=False):
 	try:
 		result = subprocess.run(cmd, cwd=shared.M.PROJECT, env=env, capture_output=True, **shared.PC.text_kwargs(), timeout=20)
 	except (OSError, subprocess.TimeoutExpired) as ex:
-		return False, f"Could not {'resume' if resume else 'pause'} task: {ex}"
+		return False, f"Could not {'resume' if resume else 'pause'} task: {shared.PC.subprocess_error(ex)}"
 	if result.returncode:
 		return False, (result.stderr or result.stdout or "Failed").strip()
 	done = "resumed" if resume else "paused"
@@ -160,7 +160,7 @@ def _edit_task(tid, title, description, changes=None):
 		result = subprocess.run(cmd + ["t-set", str(n)] + fields,
 		                       cwd=shared.M.PROJECT, env=env, capture_output=True, **shared.PC.text_kwargs(), timeout=20)
 	except (OSError, ValueError, subprocess.TimeoutExpired) as ex:
-		return False, f"Could not edit task: {ex}"
+		return False, f"Could not edit task: {shared.PC.subprocess_error(ex)}"
 	if result.returncode:
 		return False, (result.stderr or result.stdout or "Edit failed").strip()
 	try:
@@ -175,7 +175,7 @@ def _edit_task(tid, title, description, changes=None):
 		if override is not None:
 			actions_core._save_task_model_override(n, *override)
 	except (OSError, ValueError, subprocess.TimeoutExpired) as ex:
-		return False, f"Task text saved, but settings update failed: {ex}"
+		return False, f"Task text saved, but settings update failed: {shared.PC.subprocess_error(ex)}"
 	return True, f"T{n} updated."
 
 
@@ -214,7 +214,7 @@ def _prioritize_task(tid):
 				cwd=shared.M.PROJECT, env=env, capture_output=True, **shared.PC.text_kwargs(), timeout=20,
 			)
 		except Exception as ex:
-			return False, {"error": f"failed to prioritize task: {ex}"}
+			return False, {"error": f"failed to prioritize task: {shared.PC.subprocess_error(ex)}"}
 		if proc.returncode != 0:
 			return False, {"error": (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()}
 	else:
@@ -359,7 +359,7 @@ def _close_task(tid, outcome="done", result=""):
 			cwd=shared.M.PROJECT, env=env, capture_output=True, **shared.PC.text_kwargs(), timeout=20,
 		)
 	except Exception as ex:
-		return False, f"failed to close task: {ex}"
+		return False, f"failed to close task: {shared.PC.subprocess_error(ex)}"
 	if proc.returncode != 0:
 		return False, (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
 	try:

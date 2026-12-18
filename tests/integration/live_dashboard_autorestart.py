@@ -64,6 +64,7 @@ class Dash:
 		                MASTER_LEDGER_FILE=os.path.join(docs, "l.jsonl"), SESSION_MASTER_KIT_LEDGER_OK="1", AGY_BIN="none",
 		                SMK_QUOTA_CACHE_ONLY="1", PYTHONIOENCODING="utf-8", **(extra_env or {}))
 		self.env.pop("MASTER_TASK_PROJECT", None)
+		self.env["MASTER_TEST_LOAD"] = "1"
 		self.kit = os.path.join(self.root, "session-master-kit")
 		if config is not None:
 			with open(os.path.join(self.kit, "session-master-config.json"), "w", encoding="utf-8") as f:
@@ -244,7 +245,7 @@ with open(path, encoding="utf-8", newline="") as f:
 with open(path, "w", encoding="utf-8", newline="") as f:
 	f.write(code.replace('if __name__ == "__main__":', 'if __name__ == "__main__":\n\tif "--json" not in sys.argv:\n\t\tsys.exit(41)', 1))
 a.version("90.5.0")
-ok(a.wait(lambda d: "status 41" in (d.meta().get("restart_error") or ""), 22) and a.server_id() == sid3,
+ok(a.wait(lambda d: "90.5.0 failed: replacement unavailable" in (d.meta().get("restart_error") or ""), 22) and a.server_id() == sid3,
    "failed replacement bind/start restores the original server on the same port")
 with open(a.log, encoding="utf-8") as f:
 	log = f.read()

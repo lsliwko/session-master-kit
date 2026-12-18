@@ -26,6 +26,7 @@ import sys
 import time
 
 from smk.base.errors import KitError
+from smk.session import identity
 from smk.base import platform_compat as PC
 try:
     import smk_kit_loader as _KL
@@ -66,35 +67,33 @@ LOG = os.path.join(state_dir(), "rag-index-watch.log")
 
 
 def read_state():
-    """The watcher state record, or {} when missing or unreadable."""
-    try:
-        with open(STATE, encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
+    """Only an absent record permits an unguarded first launch."""
+    status, rec, why = PC.state_files().load_json(STATE, dict)
+    if status == "missing":
         return {}
+    if status != "ok":
+        raise KitError("index-watch: cannot verify ownership: " + why)
+    return rec
 
 
 def write_state(rec):
-    """Write the state record atomically (temp file + rename)."""
-    os.makedirs(os.path.dirname(STATE), exist_ok=True)
-    tmp = STATE + ".tmp%d" % os.getpid()
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(rec, f)
-    PC.replace_atomic(tmp, STATE)
+    """Atomically replace the state while holding its transition lock."""
+    PC.state_files().write_file(STATE, json.dumps(rec))
 
 
-def alive(pid, allow_unknown=False):
-    """True when process PID exists and runs this index-watch.py (not the watcher of another project)."""
-    if type(pid) is not int or pid <= 0 or not PC.pid_alive(pid):
-        return False
-    cmd = PC.command_line_of(pid)
-    return allow_unknown if cmd is None else any(PC.names_path(cmd, p) for p in (SCRIPT, os.path.realpath(SCRIPT)))
+def owner(rec):
+    """Only the expected project, process incarnation and run command can own this record."""
+    if rec.get("pid") is None:
+        return "dead"
+    return identity.service_state(rec, "index-watch", ROOT, SCRIPT, "run")
 
 
-def running():
-    """PID of the live watcher, or None."""
-    pid = read_state().get("pid")
-    return pid if pid and alive(pid, allow_unknown=True) else None  # avoid duplicate starts when the command is hidden
+def running(rec):
+    """Do not start a second watcher while the last one may still be running."""
+    state = owner(rec)
+    if state == "unknown" or (state == "alive" and rec.get("stopping")):
+        raise KitError("index-watch: ownership or exit unconfirmed for pid %s" % rec.get("pid"))
+    return rec["pid"] if state == "alive" else None
 
 
 def log_error(text):
@@ -111,94 +110,138 @@ def log_error(text):
         pass
 
 
-def one_round():
+def one_round(stop):
     """Run every index script once; returns the error text, or "" when all succeeded."""
     env = dict(os.environ, SMK_SEARCH_NO_METRICS="1", SESSION_MASTER_PROJECT_DIR=ROOT)
     errs = []
     scope = ["--project", "all"] if _providers().project_registry(HERE) else []
     for s in SCRIPTS:
+        if stop:
+            break
         try:
             r = subprocess.run([sys.executable, "-I", os.path.join(HERE, s), "index", *scope], cwd=ROOT, env=env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600, **PC.text_kwargs())
             if r.returncode:
                 errs.append("%s exit %d: %s" % (s, r.returncode, (r.stderr or "").strip()[-300:]))
         except Exception as e:
-            errs.append("%s: %s" % (s, e))
+            errs.append("%s: %s" % (s, PC.subprocess_error(e)))
     return "; ".join(errs)
 
 
+def _record(pid, every, generation=None):
+    """Bind a new run to a process before the child can begin indexing."""
+    rec = identity.process_identity(pid, "index-watch", ROOT)
+    rec.update(generation=generation or os.urandom(16).hex(), detached=bool(generation), every=every,
+               started=time.time(), mono=time.monotonic(), last_round=None, last_ms=None, last_error="")
+    return rec
+
+
 def cmd_run(a):
-    """The loop: one round every A.every seconds until the state file names another pid (or none)."""
+    """A detached child may only consume the reservation its parent committed."""
     PC.lower_priority()
-    rec = {"pid": os.getpid(), "every": a.every, "started": time.time(), "mono": time.monotonic(), "last_round": None, "last_ms": None,
-           "last_error": ""}
-    write_state(rec)
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
-    while not stop:
-        if read_state().get("pid") != os.getpid():
-            break  # stopped or replaced
+    with PC.state_files().locked(STATE):
+        rec = read_state()
+        if a.generation:
+            if (rec.get("generation") != a.generation or rec.get("pid") != os.getpid()
+                    or rec.get("stopping") or owner(rec) != "alive"):
+                return
+        else:
+            if running(rec):
+                raise KitError("index-watch: already running")
+            rec = _record(os.getpid(), a.every)
+            write_state(rec)
+
+    def current():
+        """A stop or replacement cancels all outstanding work for this generation."""
+        cur = read_state()
+        return not cur.get("stopping") and all(cur.get(k) == rec[k] for k in ("pid", "lstart", "project", "role", "generation"))
+
+    def publish(**changes):
+        """Never wait behind a stop which is itself waiting for this process to exit."""
+        try:
+            with PC.state_files().locked(STATE, wait=0):
+                if current():
+                    rec.update(changes)
+                    write_state(rec)
+        except PC.state_files().LockTimeout:
+            pass
+
+    while not stop and current():
         t0 = time.time()
-        err = one_round()
+        err = one_round(stop)
         if err:
             log_error(err)
-        cur = read_state()
-        if cur.get("pid") != os.getpid():
-            break
-        cur.update(last_round=time.time(), mono=time.monotonic(), last_ms=int((time.time() - t0) * 1000), last_error=err)
-        write_state(cur)
+        publish(last_round=time.time(), mono=time.monotonic(), last_ms=int((time.time() - t0) * 1000), last_error=err)
         end = t0 + a.every
         while not stop and time.time() < end:
             time.sleep(min(1.0, max(0.05, end - time.time())))
-    if read_state().get("pid") == os.getpid():
-        cur = read_state()
-        cur["pid"] = None
-        write_state(cur)
+    publish(pid=None)
 
 
 def cmd_start(a):
-    """Start the detached watcher unless one runs; prints its pid."""
-    os.makedirs(os.path.dirname(STATE), exist_ok=True)
-    with open(STATE + ".lock", "a+") as guard:  # check and spawn under one lock: two starts never run two watchers
-        if not PC.lock_ex(guard, timeout=30):
-            raise KitError("index-watch: another start holds the lock for 30 s; nothing started")
-        pid = running()
-        if pid:
+    """Serialize starts, including replacement of the exact generation inspected by maintenance."""
+    with PC.state_files().locked(STATE):
+        rec = read_state()
+        if a.automatic and rec.get("stopped"):
+            raise KitError("index-watch: stopped by operator")
+        pid = running(rec)
+        if pid and a.replace_generation and a.replace_generation == rec.get("generation"):
+            _stop(rec, True)
+        elif pid:
             print("index-watch: running pid %s" % pid)
             return
-        p = subprocess.Popen([sys.executable, "-I", SCRIPT, "run", "--every", str(a.every)], cwd=ROOT,
-                             env=dict(os.environ, SESSION_MASTER_PROJECT_DIR=ROOT),
+        generation = os.urandom(16).hex()
+        p = subprocess.Popen([sys.executable, "-I", SCRIPT, "run", "--every", str(a.every), "--generation", generation],
+                             cwd=ROOT, env=dict(os.environ, SESSION_MASTER_PROJECT_DIR=ROOT),
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **PC.detach_kwargs())
-        if read_state().get("pid") != p.pid:  # the next start sees the new watcher at once, before it has written its own record
-            write_state({"pid": p.pid, "every": a.every, "started": time.time(), "last_round": None, "last_ms": None, "last_error": ""})
-        print("index-watch: started pid %d (every %d s)" % (p.pid, a.every))
+        rec = _record(p.pid, a.every, generation)
+        if p.poll() is not None or owner(rec) != "alive":
+            raise KitError("index-watch: child identity unconfirmed")
+        write_state(rec)
+        print("index-watch: started pid %d (every %s)" % (p.pid, PC.format_seconds(a.every)))
+
+
+def _stop(rec, restart):
+    """Keep the operator's intent and identity until the target has exited."""
+    state, pid = owner(rec), rec.get("pid")
+    if state == "unknown":
+        raise KitError("index-watch: ownership unconfirmed for pid %s" % pid)
+    rec.update(stopped=not restart)
+    if state == "alive":
+        rec["stopping"] = True
+        write_state(rec)
+
+        def owned(target):
+            """Check both the registry generation and fresh OS evidence before each signal."""
+            return target == pid and read_state() == rec and owner(rec) == "alive"
+
+        if not PC.stop_process_wait(pid, still_owned=owned, group=bool(rec.get("detached"))) or read_state() != rec:
+            raise KitError("index-watch: exit unconfirmed for pid %s" % pid)
+    rec.pop("stopping", None)
+    rec["pid"] = None
+    write_state(rec)
+    print("index-watch: stopped pid %s" % pid if state == "alive" else "index-watch: not running")
 
 
 def cmd_stop(a):
-    """Stop the watcher (SIGTERM and clear the pid in the state file); without A.restart the state says that it must stay stopped."""
-    rec = read_state()
-    pid = rec.get("pid")
-    rec.update(pid=None, stopped=not a.restart)
-    if os.path.exists(STATE):
-        write_state(rec)
-    if pid and alive(pid):
-        PC.stop_process_wait(pid, still_owned=alive)  # recheck identity before escalating after a slow round
-        print("index-watch: stopped pid %s" % pid)
-    else:
-        print("index-watch: not running")
+    """Serialize stop with starts, child publication and maintenance."""
+    with PC.state_files().locked(STATE):
+        _stop(read_state(), a.restart)
 
 
 def cmd_status(a):
     """Print pid, interval, age of the last round, its duration and the last error."""
     rec = read_state()
-    pid = running()
+    pid = running(rec)
     if not pid:
         print("index-watch: not running")
         return
     lr = rec.get("last_round")
-    age = "%.0f s ago" % (time.time() - lr) if lr else "none yet"
-    print("index-watch: running pid %s, every %s s, last round %s (%s ms)%s" % (
-        pid, rec.get("every"), age, rec.get("last_ms"), ", last error: " + rec["last_error"] if rec.get("last_error") else ""))
+    age = "%s ago" % PC.format_seconds(time.time() - lr) if lr else "none yet"
+    print("index-watch: running pid %s, every %s, last round %s (%s ms)%s" % (
+        pid, PC.format_seconds(rec["every"]) if rec.get("every") is not None else "unknown", age, rec.get("last_ms"), ", last error: " + rec["last_error"] if rec.get("last_error") else ""))
 
 
 def main():
@@ -208,13 +251,21 @@ def main():
     for name, f in (("start", cmd_start), ("run", cmd_run)):
         p = sp.add_parser(name)
         p.add_argument("--every", type=int, default=DEFAULT_EVERY)
+        if name == "run":
+            p.add_argument("--generation", help=argparse.SUPPRESS)
+        else:
+            p.add_argument("--automatic", action="store_true", help=argparse.SUPPRESS)
+            p.add_argument("--replace-generation", help=argparse.SUPPRESS)
         p.set_defaults(f=f)
     p = sp.add_parser("stop")
     p.add_argument("--restart", action="store_true", help="a start follows: the maintenance may start the watcher again")
     p.set_defaults(f=cmd_stop)
     sp.add_parser("status").set_defaults(f=cmd_status)
     a = ap.parse_args()
-    a.f(a)
+    try:
+        a.f(a)
+    except OSError as ex:
+        raise KitError("index-watch: " + str(ex)) from ex
 
 
 if __name__ == "__main__":

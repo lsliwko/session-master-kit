@@ -101,10 +101,14 @@ for mod in sys.argv[3].split(","):
 	if "/" in mod:	# a package folder: all its files together
 		hit = [v["summary"] for k, v in data.items() if "/session-master-kit/" + mod + "/" in "/" + k.replace(os.sep, "/")]	# keys may be relative
 		total = sum(h["num_statements"] for h in hit)
-		pct = 100.0 * sum(h["covered_lines"] for h in hit) / total if total else 0.0
+		pct = 100.0 * sum(h["covered_lines"] for h in hit) / total if total else None
 	else:
 		hit = [v for k, v in data.items() if os.path.basename(k) == mod + ".py"]
-		pct = hit[0]["summary"]["percent_covered"] if hit else 0.0
+		pct = hit[0]["summary"]["percent_covered"] if hit else None
+	if pct is None:
+		print("%-16s no coverage data" % mod)
+		low.append(mod)
+		continue
 	print("%-16s %5.1f%%" % (mod, pct))
 	if pct < float(sys.argv[2]):
 		low.append(mod)

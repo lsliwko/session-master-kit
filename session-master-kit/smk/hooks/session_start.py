@@ -4,11 +4,13 @@ import os
 from smk.agents import overview
 from smk.hooks import common
 from smk.pluginhost import loader
+from smk.providers.protocol import audit_ids
 from smk.session import handover
 from smk.session import home
 from smk.session import inbox
 from smk.session import master_lock
 from smk.session import processes
+from smk.session import tier_notice
 from smk.session.home import P
 from smk.base.flat import submod as _submod
 
@@ -50,6 +52,8 @@ def session_hook():
 	source = data.get("source") if isinstance(data.get("source"), str) else ""
 	extra = [resume_master(data)]	# before anything that elects a new master
 	if not data.get("agent_id"):
+		if source in ("startup", "clear", "compact"):
+			tier_notice.reset(home.STATE, audit_ids(data)[0])
 		inbox.recover_archive()
 	if source != "compact" and not data.get("agent_id"):
 		try:

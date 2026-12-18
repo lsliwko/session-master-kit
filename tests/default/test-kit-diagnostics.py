@@ -30,11 +30,33 @@ class Diagnostics(unittest.TestCase):
 		capture.__enter__()
 		self.addCleanup(capture.__exit__, None, None, None)
 
+	def test_release_version(self):
+		"""Require the checkout's README and first released heading to match VERSION."""
+		pf.check_release_version(pf.ROOT)
+
+	def test_release_drift(self):
+		"""Reject a stale first release even when a later heading matches VERSION."""
+		(self.root / "VERSION").write_bytes(b"2.0.0\n")
+		readme = self.root / "README.md"
+		readme.write_bytes(b"**Version 1.0.0**\n")
+		changelog = self.root / "CHANGELOG.md"
+		release = b"## 2.0.0 - 2025-01-01\n"
+		changelog.write_bytes(b"## Unreleased\n## 3.0.0 - 2025-02-01\n" + release)
+		with self.assertRaisesRegex(ValueError, "CHANGELOG.md"):
+			pf.check_release_version(self.root, update_readme=True)
+		changelog.write_bytes(release)
+		with self.assertRaisesRegex(ValueError, "README.md"):
+			pf.check_release_version(self.root)
+		self.assertEqual(readme.read_bytes(), b"**Version 1.0.0**\n")
+
 	def test_inventory_and_resume(self):
 		"""Reuse only intact successful runs with matching inputs."""
 		root = self.root / "source"
 		for name in pf.TREES:
 			(root / name).mkdir(parents=True)
+		(root / "VERSION").write_bytes(b"2.0.0\n")
+		(root / "CHANGELOG.md").write_bytes(b"## Unreleased\n\n## 2.0.0 - 2025-01-01\n")
+		(root / "README.md").write_bytes(b"**Version 1.0.0** [Manual](manual.md)\r\n")
 		file = root / "tests/test.py"
 		file.write_bytes(b"one")
 		args = SimpleNamespace(out=self.root / "out", pack=["smoke"], runner=None, timeout=10, resume=True)
@@ -46,6 +68,7 @@ class Diagnostics(unittest.TestCase):
 
 		with patch.object(pf, "ROOT", root), patch.object(pf, "execute", side_effect=execute) as run:
 			self.assertEqual(pf.run(args), 0)
+			self.assertEqual((root / "README.md").read_bytes(), b"**Version 2.0.0** [Manual](manual.md)\r\n")
 			file.touch()
 			(root / "benchmark/.cache").mkdir()
 			(root / "benchmark/.cache/generated").write_bytes(b"ignored")

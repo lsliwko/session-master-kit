@@ -23,7 +23,7 @@ class KiroProvider(Provider):
 	EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 	EFFORT_FLAG = "--effort"
 	EFFORT_CLI = "kiro-cli chat"
-	SKILL_PATH = ".kiro/skills/session-master-handover/SKILL.md"
+	SKILL_PATH = ".kiro/skills/handover-session-master/SKILL.md"
 	SKILL_LABEL = "Kiro / Amazon Q"
 	DEFAULT_RULE = {"complexity": "medium", "instructions": "Spec-driven implementation and verification."}
 	TOOL_ALIASES = {"execute_bash": "Bash", "fs_write": "Write", "fs_read": "Read"}

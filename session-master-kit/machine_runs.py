@@ -1,6 +1,7 @@
 """Coordination of the master sessions of ALL projects on one machine (session-master kit submodule, lazy-loaded by master.py).
 
-Two files in <state root>/machine (providers.state_root), the same for every project and provider:
+Shared files in <state root>/machine (providers.state_root), the same for every project and provider:
+  projects.json  Project and state folders by stable project ID, retained between master sessions.
   masters.json  {"masters": [entry]}: one entry per project, written by `claim`. An entry counts while its process lives and the lock of
                 its state folder still names that process.
   heavy.json    {"slots": [slot], "queue": [ticket]}: the heavy runs that run now and those that wait, first come first served.
@@ -30,6 +31,7 @@ import subprocess
 import sys
 import time
 from smk.base import timefmt
+from smk.session import observations
 from smk.base.errors import KitError
 
 MASTERS, HEAVY = "masters.json", "heavy.json"
@@ -107,6 +109,37 @@ def _name(entry):
 	return os.path.basename(M.PC.strip_trailing_sep(entry["project"])) or entry["project"]
 
 
+def register_project(project, state):
+	"""Publish an owned installation after a successful install or claim. Registration is independent of process lifetime."""
+	if not folder() or not state:
+		return
+	project, state = os.path.realpath(project), os.path.realpath(state)
+	if M.P.state_owner(state) != project:
+		return
+	key = M.P.project_id(project)
+	try:
+		_update("projects.json", lambda rows: {**rows, key: {"project": project, "state": state}}, wait=5)
+	except OSError as ex:
+		print("WARNING: dashboard project registration failed (%s). Retry with claim." % ex, file=sys.stderr)
+
+
+def projects():
+	"""Yield valid installations, including live masters that predate persistent registration."""
+	rows = _read("projects.json")
+	legacy = {e["project_id"]: e for e in _rows(_read(MASTERS), "masters")
+	          if isinstance(e.get("project_id"), str) and e["pid"] > 0}
+	for key, row in {**legacy, **rows}.items():
+		if not isinstance(row, dict):
+			continue
+		project, state = row.get("project"), row.get("state")
+		if not all(isinstance(p, str) and "\0" not in p and os.path.isabs(p) for p in (project, state)):
+			continue
+		if (M.P.project_id(project) == key and M.P.state_owner(state) == project
+		        and os.path.isfile(os.path.join(project, M.KIT_FOLDER, "master.py"))
+		        and (key in rows or _master_live(row))):
+			yield key, project, state
+
+
 # ---- masters ----
 
 def _master_live(entry):
@@ -121,6 +154,7 @@ def register(name, pid, start, provider):
 	"""Enter the master session NAME (process PID, start time START) of this project; entries of masters that are gone are dropped. Never raises."""
 	try:
 		if folder():
+			register_project(M.REPO, M.STATE)
 			entry = {"project": os.path.realpath(M.REPO), "project_id": M.P.project_id(M.REPO), "state": os.path.realpath(M.STATE), "name": name,
 			         "pid": pid, "lstart": start, "provider": provider, "kit": M.kit_version(), "since": timefmt.format_local()}
 			_update(MASTERS, lambda state: {"masters": [e for e in _rows(state, "masters") if not _is_own(e) and _master_live(e)] + [entry]}, wait=5)
@@ -146,7 +180,7 @@ def agents(entry):
 			if row.get("kind") != "agent" or row.get("archived") or row.get("ended"):
 				continue
 			status = row.get("status")	# relative to the project of the agent, not to this one
-			if M.agent_state(dict(row, status=os.path.join(entry["project"], status) if status else None)) == "RUNNING":
+			if M.agent_state(dict(row, status=os.path.join(entry["project"], status) if status else None)) in ("RUNNING", "WAITING", "FINISHING"):
 				found.append(str(row.get("agent") or row.get("agent_id") or row["pid"]))
 		except (AttributeError, KeyError, TypeError, ValueError):
 			continue
@@ -267,7 +301,8 @@ def _acquire(ticket, wait, owner=None):
 		left = None if end is None else end - time.monotonic()
 		if left is not None and left <= 0:
 			return False
-		time.sleep(_POLL if left is None else min(_POLL, left))
+		with observations.waiting("load:heavy slot", retry=_POLL):
+			time.sleep(_POLL if left is None else min(_POLL, left))
 		deep = time.monotonic() - checked >= _DEEP
 		if deep:
 			checked = time.monotonic()
@@ -434,10 +469,24 @@ def heavy_view():
 	        "queue": [dict(t, own=_is_own(t)) for t in _rows(state, "queue") if not _gone(t["pid"], t.get("lstart"))]}
 
 
+def _installed_version(entry):
+	"""Read this project's installed version, falling back to the version recorded at claim time."""
+	path = os.path.join(entry["project"], M.KIT_FOLDER, "VERSION")
+	try:
+		if os.path.isfile(path):
+			with open(path, encoding="utf-8") as stream:
+				version = stream.read(128).strip()
+			if version and version.isprintable():
+				return version
+	except (OSError, UnicodeError):
+		pass
+	return entry.get("kit")
+
+
 def machine_view():
 	"""Return {"masters", "heavy"} as `machine --json` prints them."""
 	rows = masters()
-	return {"masters": [dict(e, own=_is_own(e), agents=agents(e)) for e in rows], "heavy": heavy_view()}
+	return {"masters": [dict(e, kit=_installed_version(e), own=_is_own(e), agents=agents(e)) for e in rows], "heavy": heavy_view()}
 
 
 def _heavy_lines(view):

@@ -1,5 +1,5 @@
 ---
-name: handover-<project>
+name: handover-session-master
 description: "Start a session on <project>: load the handover notes, tools and working rules, then continue from the next step. Use at the start of a new session or when the user asks to pick up the work."
 ---
 

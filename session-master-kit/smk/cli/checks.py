@@ -56,13 +56,32 @@ def _post_args(a):
 	return list(a)
 
 
+def device_name(name):
+	"""Validate a manual device name before changing the registry."""
+	if not re.fullmatch(r"[\w][\w .-]*", name) or not name.strip("0123456789. "):
+		sys.exit("expected a device name, for example test-box")
+	return name.strip()
+
+
 def _agent_add_split(args):
-	"""Take the work-dir options off the arguments of agent-add: (remaining arguments, options); exits on a bad --est."""
+	"""Extract work-dir, estimate and repeatable device options from agent-add."""
 	args = list(args)
 	opts = {"no_work_dir": "--no-work-dir" in args}
+	while "--device" in args:
+		opts.setdefault("devices", []).append(device_name(options._opt(args, "--device")))
 	args = [a for a in args if a != "--no-work-dir"]
 	opts["work_dir"] = options._opt(args, "--work-dir")
 	opts["est"] = options._opt(args, "--est")
+	for key in ("run-id", "worker-pid", "worker-start", "provider", "model", "effort"):
+		value = options._opt(args, "--" + key)
+		if value is not None:
+			opts[key.replace("-", "_")] = value
+	if "worker_pid" in opts:
+		if not re.fullmatch(r"[0-9]+", opts["worker_pid"]):
+			sys.exit("agent-add: --worker-pid needs a number")
+		opts["worker_pid"] = int(opts["worker_pid"])
+	if any(k in opts for k in ("worker_pid", "worker_start", "provider", "model", "effort")) and not opts.get("run_id"):
+		sys.exit("agent-add: external observations require --run-id")
 	if opts["est"] and not re.fullmatch(r"[0-9][0-9a-zA-Z.]*", opts["est"]):
 		sys.exit("agent-add: --est needs a duration such as 30m or 2h")
 	return args, opts

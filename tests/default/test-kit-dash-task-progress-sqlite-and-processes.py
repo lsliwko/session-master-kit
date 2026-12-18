@@ -108,9 +108,9 @@ def test_procs_capped_and_done_without_status_flagged():
 	snap = D.collect_snapshot()
 	names = [(p["what"], p["state"]) for p in snap["procs"]]
 	assert len(names) == D.FINISHED_PROCS_MAX + 1, (len(names), names[-4:])
-	assert ("live", "RUNNING") in names, names[-5:]
+	assert ("live", "UNKNOWN") in names, names[-5:]
 	assert ("old 0", "DONE") not in names
-	assert any(st == "DONE (no STATUS line)" for _, st in names), names[-3:]
+	assert ("x", "DONE") in names and "missing-outcome" in snap["procs"][-1]["drift"], names[-3:]
 
 
 if __name__ == "__main__":

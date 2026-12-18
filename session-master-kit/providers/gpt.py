@@ -51,7 +51,7 @@ class GptProvider(Provider):
 		"o3": (2.0, 0.5, 2.0, 8.0),
 	}
 	EXEMPT_AGENT_TYPES = ("explorer", "read-only")
-	SKILL_PATH = ".agents/skills/session-master-handover-gpt/SKILL.md"
+	SKILL_PATH = ".agents/skills/handover-session-master/SKILL.md"
 	PROJECT_DIRS = (".codex",)
 	INSTRUCTION_FILES = ("AGENTS.md",)
 	SKILL_LABEL = "OpenAI Codex"
@@ -99,14 +99,26 @@ class GptProvider(Provider):
 		if match:
 			return "send_message", "target", match[1]
 
-	def _agent_sandbox_args(self, config, work, index):
-		"""Disable the Codex sandbox only for explicit agent_sandbox.gpt = off. Otherwise grant the two extra workspace folders."""
+	AGENT_DEFAULT = True
+	AGENT_STARTUP = "header"
+	AGENT_SESSION_KEY = "SESSION"
+
+	def agent_sandbox(self, config, workspace):
+		"""Disable the Codex sandbox only for explicit agent_sandbox.gpt = off."""
+		if workspace:
+			return "workspace"
 		settings = config.get("agent_sandbox", {})
 		mode = settings.get(self.NAME, "workspace") if isinstance(settings, dict) else None
 		if mode == "off":
-			return ["--sandbox", "danger-full-access"]
+			return mode
 		if mode != "workspace":
 			print("agent-run: invalid agent_sandbox.gpt (expected workspace or off), using workspace", file=sys.stderr)
+		return "workspace"
+
+	def _agent_sandbox_args(self, config, work, index):
+		"""Grant the two extra directories only in workspace mode."""
+		if self.agent_sandbox(config, False) == "off":
+			return ["--sandbox", "danger-full-access"]
 		return ["--sandbox", "workspace-write", "--add-dir", work, "--add-dir", index]
 
 	def effort_args(self, model, effort):
@@ -121,12 +133,12 @@ class GptProvider(Provider):
 			args += ["-m", model]
 		return args + self.effort_args(model, effort) + ["--color", "never", "-o", report, "-"]
 
-	def _agent_resume(self, args, session, effort):
+	def agent_resume(self, args, session, effort):
 		"""Resume an exact session using its observed reasoning effort and the original launch options."""
 		override = ["-c", "model_reasoning_effort=" + json.dumps(effort)] if effort else []
 		return args[:-1] + override + ["resume", session, args[-1]]
 
-	def _agent_extra(self, args, extra):
+	def agent_extra(self, args, extra):
 		"""Keep the sandbox, login shell, output files and session under launcher control."""
 		for arg in extra:
 			if (arg.split("=", 1)[0] in ("--", "resume", "review", "--model", "--sandbox", "--cd", "--config",
@@ -136,15 +148,15 @@ class GptProvider(Provider):
 				raise ValueError(f"unsupported Codex launch option {arg!r}")
 		return args[:-1] + extra + args[-1:]
 
-	def _recover_session(self, work):
+	def recover_session(self, work):
 		"""Recover metadata from the startup header of an interrupted text-mode run."""
 		path = work / "codex.log"
 		if not path.is_file():
 			return {}
 		with path.open(encoding="utf-8", errors="replace") as log:
-			return self._agent_startup(log)
+			return self.agent_startup(log)
 
-	def _agent_startup(self, lines):
+	def agent_startup(self, lines):
 		"""Read Codex's startup metadata before the prompt or any tool output enters the log."""
 		fields = {"model": "observed_model", "reasoning effort": "observed_effort", "session id": "agent_id", "workdir": "root"}
 		observed = {}
@@ -161,11 +173,11 @@ class GptProvider(Provider):
 					break
 		return observed
 
-	def _agent_metrics(self, lines):
+	def agent_metrics(self, lines):
 		"""Count nonzero command exits in a text-mode run."""
 		return dict(failed=sum(bool(re.match(r"^ exited [1-9]", line)) for line in lines))
 
-	def _agent_calls(self, lines):
+	def agent_calls(self, lines):
 		"""Yield shell and MCP invocations from one exec log, before Codex prints their results."""
 		command = None
 		for line in lines:

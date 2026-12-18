@@ -21,6 +21,17 @@ def question_display(text, choices, after_link=False):
 	return text[1:] if after_link else text
 
 
+def question_preview(text, lines):
+	"""Return the first configured number of formatted lines, preserving their whitespace."""
+	return "\n".join(text.split("\n")[:lines])
+
+
+def question_options(text):
+	"""Extract up to six answer choices from a question prompt."""
+	return [re.sub(r"[?.!,;\s]+$", "", opt.strip())
+	        for opt in re.findall(r"\([a-z]\)\s*[^()\n;]+", text, re.I)[:6]]
+
+
 def _parse_md_fields(block):
 	"""Parse '- Key: Value' bullet lines (including indented continuations) from a ledger markdown block."""
 	fields = {}

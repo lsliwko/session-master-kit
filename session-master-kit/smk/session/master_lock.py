@@ -9,6 +9,7 @@ import time
 
 from smk.base.errors import KitError
 from smk.base import timefmt
+from smk.project import config as project_config
 from smk.session import home
 from smk.session import locking
 from smk.session import processes
@@ -191,7 +192,9 @@ def take_lock(name, session_id=None):
 		except OSError as ex:
 			raise KitError("cannot read or write the fence token (%s). Lock unchanged." % ex)
 		write_lock({"name": name, "pid": me, "lstart": start, "fence_token": fence, "since": timefmt.format_local(), "previous": prev, **ids})
-		stored_name = P.store_project_name(home.PROJECT, home.KIT_DIR) if not session_id and "project_name" not in home.CONFIG else None
+		stored_name = None
+		if not session_id and "project_name" not in home.CONFIG:
+			stored_name = project_config.save_project_name(home.PROJECT, home.KIT_DIR, create_only=True)
 	print(f"MASTER = {name} (pid {me}, fence #{fence}" + (f", provider {prov}" if prov else "") + ")")
 	if stored_name:
 		project_name, settings_path = stored_name

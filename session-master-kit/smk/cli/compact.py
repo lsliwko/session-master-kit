@@ -47,7 +47,7 @@ def compact_ready_facts(transcript=None, now=None):
 		if e.get("archived"):
 			continue
 		if e.get("kind") == "agent":
-			if registry.agent_state(e) == "RUNNING":
+			if registry.agent_state(e) in registry.execution.RESERVED:
 				facts["agents"].append(e.get("agent"))
 		elif not e.get("done") and processes.proc_alive(e):
 			facts["procs"].append(str(e.get("what") or e.get("pid")))

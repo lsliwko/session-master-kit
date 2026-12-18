@@ -27,9 +27,9 @@ class AiderProvider(Provider):
 		"deepseek-chat": (0.27, 0.07, 0.27, 1.1),
 		"deepseek-r1": (0.55, 0.14, 0.55, 2.19),
 	}
-	SKILL_PATH = ".aider/session-master-handover.md"
+	SKILL_PATH = ".aider/handover-session-master.md"
 	SKILL_LABEL = "Aider"
-	SKILL_NOTE = "Aider must load this file with `/read .aider/session-master-handover.md` or `aider --read .aider/session-master-handover.md`."
+	SKILL_NOTE = "Aider must load this file with `/read .aider/handover-session-master.md` or `aider --read .aider/handover-session-master.md`."
 	HELPER_CLI = {"bins": ("aider",), "model": "", "model_flag": ["--model"],
 	              "argv": ["--no-git", "--no-auto-commits", "--no-check-update", "--no-show-release-notes", "--no-pretty", "--no-stream",
 	                       "--message", "{prompt}"]}

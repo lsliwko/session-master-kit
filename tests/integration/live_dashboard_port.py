@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -145,6 +146,8 @@ def start_and_stop(port, *args):
 block(BASE)
 srv1 = subprocess.Popen([sys.executable, "-I", tkit.kit_path("dashboard", folder=KIT)], env=ENV, cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 procs.append(srv1)
+# Reap foreground children while the separate --stop command waits for PID disappearance.
+threading.Thread(target=srv1.wait, daemon=True).start()
 ok(wait(lambda: server_id(BASE + 1), 60), "start port taken: the dashboard listens on the next port (%d)" % (BASE + 1))
 ok(pidfiles() == ["dashboard-%d.pid" % (BASE + 1)], "the pid file names the port in use")
 sid1 = server_id(BASE + 1)
@@ -197,8 +200,9 @@ with open(stale, "w", encoding="utf-8") as f:
 	f.write("999999")
 srv2 = subprocess.Popen([sys.executable, "-I", tkit.kit_path("dashboard", folder=KIT)], env=ENV, cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 procs.append(srv2)
+threading.Thread(target=srv2.wait, daemon=True).start()
 ok(wait(lambda: server_id(BASE + 3), 60), "a stale pid file for another port does not stop a new start (port %d)" % (BASE + 3))
-os.remove(stale)
+Path(stale).unlink(missing_ok=True)  # The launcher can already have cleared this dead PID.
 
 # 8. a second project whose pid file names the dashboard of the first one (reused pid): it is neither announced nor stopped
 root2 = os.path.join(T, "other", os.path.basename(root))

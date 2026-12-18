@@ -48,7 +48,7 @@ class Handover(unittest.TestCase):
 		for event in events:
 			event["date"] = "2026-01-01"
 		procs = [
-			{"kind": "agent", "agent": "worker", "tasks": [1], "owner": "lead", "status": "worker.md"},
+			{"kind": "agent", "agent": "worker", "tasks": [1], "owner": "lead", "status": "worker.md", "worker_pid": os.getpid(), "worker_lstart": M.proc_start_time(os.getpid())},
 			{"kind": "agent", "agent": "finished", "done": True, "tasks": [5]},
 			{"pid": 30, "what": "check", "owner": "lead"},
 		]

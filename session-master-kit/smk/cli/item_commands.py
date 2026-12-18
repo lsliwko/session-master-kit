@@ -271,7 +271,7 @@ def cmd_q_note(name, args):
 
 def cmd_t_add(name, args):
 	"""t-add --title T [options] "TASK": add an open task."""
-	usage = 'usage: master.py t-add --title "short title" [--source S] [--added YYYY-MM-DD] [--category C] [--batch ID] [--project NAME] [--only-provider PROVIDER] [--after DEPENDENCIES] [--est DURATION] "task"'
+	usage = 'usage: master.py t-add --title "short title" [--source S] [--added YYYY-MM-DD] [--category C] [--batch ID] [--project NAME] [--only-provider PROVIDER] [--on DEPENDENCIES | --after DEPENDENCIES] [--est DURATION] "task"'
 	literal = None
 	if "--" in args:	# everything after a bare "--" is task text, even if it starts with "-"
 		k = args.index("--")
@@ -281,7 +281,9 @@ def cmd_t_add(name, args):
 	project = options._opt(args, "--project", usage=usage)	# 10.9.0
 	project = _submod("ledger")._project_arg(project) if project else None
 	only_provider = options._opt(args, "--only-provider", usage=usage)
-	after = options._opt(args, "--after", usage=usage)
+	if "--on" in args and "--after" in args:
+		sys.exit(usage)
+	after = options._opt(args, "--on" if "--on" in args else "--after", usage=usage)
 	est = options._opt(args, "--est", usage=usage)
 	if est and not re.fullmatch(r"[0-9][0-9a-zA-Z.]*", est):
 		sys.exit("usage: --est needs a duration such as 30m or 2h")
@@ -360,6 +362,15 @@ def cmd_t_block(name, args):
 	if not on or not args or not args[0].lstrip("Tt").isdigit():
 		sys.exit('usage: master.py t-block N --on "Q416,T271,version 11.5.0" [NOTE]')
 	_submod("ledger").t_block(int(args[0].lstrip("Tt")), on, " ".join(args[1:]))
+
+
+def cmd_t_dep_done(name, args):
+	"""Close one author action on the task's current wait."""
+	if len(args) != 2 or not args[0].lstrip("Tt").isdigit() or not args[1]:
+		sys.exit("usage: master.py t-dep-done N KEY")
+	n, key = int(args[0].lstrip("Tt")), args[1]
+	_submod("ledger").item_event("t", n, "dep_done", {"key": key})
+	print(f"T{n} author action {key} closed")
 
 
 def cmd_t_release(name, args):

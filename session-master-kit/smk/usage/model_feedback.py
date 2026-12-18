@@ -4,6 +4,7 @@ import json
 import os
 import statistics
 import time
+from smk.base import platform_compat as PC
 from smk.base import timefmt
 
 M = globals().get("M")
@@ -73,7 +74,8 @@ def show(kind, as_json):
 	for r in rows:
 		values = [r[k] for k in ("provider", "model", "kind", "runs", "judged", "unjudged")]
 		values += ["-" if v is None else f"{v:.0%}" for v in r["shares"].values()]
-		values += [r[k] if r[k] is not None else "-" for k in ("median_tokens", "median_seconds")]
+		values.append(r["median_tokens"] if r["median_tokens"] is not None else "-")
+		values.append(PC.format_seconds(r["median_seconds"], unit=False) if r["median_seconds"] is not None else "-")
 		print(*values, " | ".join(" ".join(s.split()) for s in r["notes"]))
 
 

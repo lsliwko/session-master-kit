@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 
@@ -85,6 +86,7 @@ def _watcher_running():
 
 def after_demo_add(cmd, pid=None, owner="master"):
 	"""Queue CMD to run when the open demo (or the given PID) is gone, and start the detached watcher."""
+	_command_timeout()
 	os.makedirs(home.STATE_DIR, exist_ok=True)
 	if pid is not None and not processes.alive(pid):
 		raise KitError(f"pid {pid} is not running")
@@ -92,7 +94,8 @@ def after_demo_add(cmd, pid=None, owner="master"):
 		locking.lock_ex(g)
 		q = locking.read_json(AFTER_Q, [])
 		try:
-			last = int(open(AFTER_SEQ).read().strip() or 0)
+			with open(AFTER_SEQ) as counter:
+				last = int(counter.read().strip() or 0)
 		except Exception:
 			last = 0
 		sf = PC.state_files()
@@ -108,11 +111,18 @@ def after_demo_add(cmd, pid=None, owner="master"):
 		# 9.3.0 (kit gap 4): DETACHED (new session, parent = init, own log), so it outlives the session that queued it; registered as
 		# detached -> `claim` adopts it like other detached processes
 		spawned = processes.spawn_detached([sys.executable, "-I", os.path.join(home.KIT_DIR, "master.py"), "after-demo-watch"], AFTER_LOG)
-		time.sleep(0.5)
-		try:
-			registry.proc_add(owner, spawned, "after-demo queue watcher (runs queued commands when the open demo closes)", log=AFTER_LOG, detached=True)
-		except (KitError, SystemExit):
-			pass
+		deadline = time.monotonic() + 3
+		while time.monotonic() < deadline:
+			rec = locking.read_json(AFTER_WATCH_PID, {})
+			if isinstance(rec, dict) and rec.get("pid") == spawned and processes.identity_state(spawned, rec.get("lstart")) == "alive":
+				try:
+					registry.proc_add(owner, spawned, "after-demo queue watcher (runs queued commands when the open demo closes)", log=AFTER_LOG, detached=True)
+				except (KitError, SystemExit):
+					pass
+				break
+			if PC.pid_alive(spawned) is False or not locking.read_json(AFTER_Q, []):
+				break
+			time.sleep(0.05)
 	wait = f"pid {pid} ends" if pid else "no demo is open (" + ("a demo is open now" if busy_matches() else "none open now: starts at once") + ")"
 	print(f"queued #{seq} (position {pos}): {cmd!r}; runs when {wait}; log {AFTER_LOG}; watcher {'started DETACHED pid ' + str(spawned) if spawned else 'already running'}")
 	signals.emit("after_demo_queued", id=seq, command=cmd, pid=pid, owner=owner, position=pos, log_path=AFTER_LOG,
@@ -120,61 +130,105 @@ def after_demo_add(cmd, pid=None, owner="master"):
 	return seq
 
 
-def after_demo_watch():
-	"""Detached watcher: runs queued commands in order. Head entry waits for its PID, else for 'no demo open' for 2 polls in a row.
-	No time limit. Ends when the queue is empty (the next `after-demo` starts a new one)."""
-	poll = float(os.environ.get("AFTER_DEMO_POLL", "3"))
-	wait = float("inf")	# detached, nobody waits for it: a busy lock must not end it with commands left in the queue
-	wfd = open(AFTER_WATCH_LOCK, "a+")
-	for _ in range(10):
-		if locking.lock_try(wfd):
-			break
-		time.sleep(0.3)
-	else:
+def _command_timeout():
+	"""Reject invalid limits before queuing or claiming a command."""
+	value = home.TOOLING.get("after_demo_timeout_seconds", 3600)
+	if type(value) not in (int, float) or not 0 < value < float("inf"):
+		raise KitError("tooling.after_demo_timeout_seconds must be positive and finite")
+	return value
+
+
+def _watch_guard(g, stop):
+	"""Keep retrying a busy registry lock while allowing shutdown between attempts."""
+	while not PC.lock_ex(g, timeout=0.25):
+		stop()
+
+
+def _finish(e, q, rc, reason=None):
+	"""Write the result before dropping the durable start marker. Caller holds the guard."""
+	sf = PC.state_files()
+	if e.get("started") and reason == "watcher interrupted" and any(
+	        row and row.get("id") == e["id"] for _, row, _ in sf.read_jsonl(AFTER_DONE, sf.is_object, errors="replace")):
+		locking.write_json(AFTER_Q, q[1:])
 		return
-	locking.write_json(AFTER_WATCH_PID, {"pid": os.getpid(), "lstart": processes.proc_start_time(os.getpid())})
-	_log(f"watcher pid {os.getpid()} started")
+	row = dict(id=e["id"], cmd=e["cmd"], rc=rc, finished=timefmt.format_local())
+	if reason:
+		row.update(outcome="uncertain", reason=reason)
+		_log(f"#{e['id']} outcome uncertain ({reason}), review before retrying")
+	else:
+		_log(f"#{e['id']} finished rc={rc}")
+	sf.append_jsonl(AFTER_DONE, [row], fsync=True)
+	locking.write_json(AFTER_Q, [x for x in q if x["id"] != e["id"]])
+
+
+def after_demo_watch():
+	"""Run each command at most once. A cleared head or stop request cancels an outstanding wait."""
+	poll = float(os.environ.get("AFTER_DEMO_POLL", "3"))
+	timeout = _command_timeout()
+	with open(AFTER_WATCH_LOCK, "a+") as wfd, PC.stop_requests() as stop:
+		try:
+			for _ in range(10):
+				stop()
+				if locking.lock_try(wfd):
+					break
+				time.sleep(0.3)
+			else:
+				return
+			locking.write_json(AFTER_WATCH_PID, {"pid": os.getpid(), "lstart": processes.proc_start_time(os.getpid())})
+			_log(f"watcher pid {os.getpid()} started")
+			_watch_queue(wfd, stop, poll, timeout)
+		except PC.StopRequested:
+			_log("watcher stopped")
+
+
+def _watch_queue(wfd, stop, poll, timeout):
+	"""Recheck the queue head under the guard at every poll, including the claim."""
+	head, quiet = None, 0
 	while True:
+		stop()
 		with open(master_lock.GUARD, "a+") as g:
-			locking.lock_ex(g, wait)
+			_watch_guard(g, stop)
 			q = locking.read_json(AFTER_Q, [])
 			if not q:
 				locking.lock_un(wfd)	# released under the guard: an add that comes later starts a new watcher
-				wfd.close()
 				_log("queue empty, watcher ends")
 				return
 			e = q[0]
-		if e.get("pid"):
-			while processes.proc_alive(e):	# 10.8.1: same pid + same start time, TZ-independent
-				time.sleep(poll)
-		else:
-			quiet = 0
-			while quiet < 2:
+			if e.get("started"):
+				_finish(e, q, None, "watcher interrupted")
+				continue
+			if e["id"] != head:
+				head, quiet = e["id"], 0
+			if quiet >= 2:
+				stop()
+				e["started"] = timefmt.format_local()
+				locking.write_json(AFTER_Q, q)
+		if quiet < 2:
+			if e.get("pid"):
+				if not processes.proc_alive(e):
+					quiet = 2
+					continue
+			else:
 				quiet = 0 if busy_matches() else quiet + 1
-				time.sleep(poll)
-		with open(master_lock.GUARD, "a+") as g:
-			locking.lock_ex(g, wait)
-			q = locking.read_json(AFTER_Q, [])
-			cur = next((x for x in q if x["id"] == e["id"]), None)
-			if cur is None:	# cleared while it waited
-				_log(f"#{e['id']} cancelled (removed from the queue), not run")
-				continue
-			if cur.get("started"):	# a watcher that died while running it already started it
-				_log(f"#{e['id']} was started by an earlier watcher, not run again")
-				locking.write_json(AFTER_Q, [x for x in q if x["id"] != e["id"]])
-				continue
-			cur["started"] = timefmt.format_local()
-			locking.write_json(AFTER_Q, q)
+			stop()
+			time.sleep(poll)
+			continue
 		_log(f"#{e['id']} start: {e['cmd']}")
 		cwd = e["cwd"] if os.path.isdir(e.get("cwd", "")) else home.REPO
-		with open(AFTER_LOG, "a") as lf:
-			rc = processes.run_shell(e["cmd"], cwd, lf)
-		_log(f"#{e['id']} finished rc={rc}")
+		rc, reason = None, None
+		try:
+			stop()
+			with open(AFTER_LOG, "a") as lf:
+				rc = processes.run_shell(e["cmd"], cwd, lf, timeout=timeout, stop=stop)
+		except subprocess.TimeoutExpired:
+			rc, reason = 124, "command timeout"
+		except PC.StopRequested as exc:
+			rc, reason = exc.code, "stop requested"
+		except OSError as exc:
+			reason = str(exc)
 		with open(master_lock.GUARD, "a+") as g:
-			locking.lock_ex(g, wait)
-			q = [x for x in locking.read_json(AFTER_Q, []) if x["id"] != e["id"]]
-			locking.write_json(AFTER_Q, q)
-			PC.state_files().append_jsonl(AFTER_DONE, [{"id": e["id"], "cmd": e["cmd"], "rc": rc, "finished": timefmt.format_local()}])
+			_watch_guard(g, stop)
+			_finish(e, locking.read_json(AFTER_Q, []), rc, reason)
 		signals.emit("after_demo_done", id=e["id"], command=e["cmd"], rc=rc, owner=e.get("from"), log_path=AFTER_LOG,
 		             done_path=AFTER_DONE)	# 10.1.0 (in the detached watcher process)
 
@@ -195,6 +249,8 @@ def after_demo_clear():
 	"""Empty the after-demo queue."""
 	with open(master_lock.GUARD, "a+") as g:
 		locking.lock_ex(g)
-		n = len(locking.read_json(AFTER_Q, []))
-		locking.write_json(AFTER_Q, [])
+		q = locking.read_json(AFTER_Q, [])
+		started = [e for e in q if e.get("started")]
+		n = len(q) - len(started)
+		locking.write_json(AFTER_Q, started)
 	print(f"cleared {n} queued command(s) (a command already running continues)")

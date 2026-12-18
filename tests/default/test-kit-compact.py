@@ -593,6 +593,8 @@ class CompactionSafety(Project):
 	def test_claude_pre_and_session_start(self):
 		"""PreCompact prints summary instructions and saves the snapshot; SessionStart(compact) re-checks and re-injects once."""
 		tp = self.claude_transcript("m", 290000)
+		self.assertIn("SUB-AGENT MODEL TIERS:", self.prompt(tp))
+		self.assertNotIn("SUB-AGENT MODEL TIERS:", self.prompt(tp))
 		out = self.hook("master.py", {"session_id": "s1", "transcript_path": tp, "hook_event_name": "PreCompact", "trigger": "auto",
 		                              "custom_instructions": None}, "event-hook")
 		self.assertIn("MASTER `m-compact`", out)
@@ -616,7 +618,11 @@ class CompactionSafety(Project):
 		rows = [json.loads(l) for l in text(os.path.join(self.state, T.COMPACTIONS_FILE)).splitlines()]
 		self.assertEqual([r["event"] for r in rows], ["pre", "post", "reinject"])
 		# the prompt hook does not add it a second time
-		self.assertNotIn("SESSION STATE AFTER COMPACTION", self.prompt(self.claude_transcript("after", 60000)))
+		after = self.claude_transcript("after", 60000)
+		ctx = self.prompt(after)
+		self.assertNotIn("SESSION STATE AFTER COMPACTION", ctx)
+		self.assertIn("SUB-AGENT MODEL TIERS:", ctx)
+		self.assertNotIn("SUB-AGENT MODEL TIERS:", self.prompt(after))
 
 	def test_session_start_reports_a_lost_role(self):
 		"""When another live session holds the lock after the compaction, the text says the role is not confirmed."""
@@ -647,17 +653,23 @@ class CompactionSafety(Project):
 	def test_gemini_reinjects_on_the_next_prompt(self):
 		"""Gemini CLI: PreCompress saves the snapshot (no stdout); the next BeforeAgent prompt with a small context adds it back once."""
 		big = self.gemini_transcript("g1", 300000)
+		self.assertIn("SUB-AGENT MODEL TIERS:", self.prompt(big, sid="g1", event="BeforeAgent"))
 		out = self.hook("master.py", {"session_id": "g1", "transcript_path": big, "hook_event_name": "PreCompress", "trigger": "auto"}, "event-hook")
 		self.assertEqual(out.strip(), "")
 		self.assertTrue(self.snapshot()["pending"])
-		self.assertNotIn("SESSION STATE AFTER COMPACTION", self.prompt(big, sid="g1", event="BeforeAgent"))	# not compacted yet
+		ctx = self.prompt(big, sid="g1", event="BeforeAgent")	# not compacted yet
+		self.assertNotIn("SESSION STATE AFTER COMPACTION", ctx)
+		self.assertNotIn("SUB-AGENT MODEL TIERS:", ctx)
 		small = self.gemini_transcript("g1b", 80000)
 		ctx = self.prompt(small, sid="g1", event="BeforeAgent")
 		self.assertIn("SESSION STATE AFTER COMPACTION", ctx)
+		self.assertIn("SUB-AGENT MODEL TIERS:", ctx)
 		self.assertIn("m-compact", ctx)
 		self.assertIn("job-a", ctx)
 		self.assertFalse(self.snapshot()["pending"])
-		self.assertNotIn("SESSION STATE AFTER COMPACTION", self.prompt(small, sid="g1", event="BeforeAgent"))
+		ctx = self.prompt(small, sid="g1", event="BeforeAgent")
+		self.assertNotIn("SESSION STATE AFTER COMPACTION", ctx)
+		self.assertNotIn("SUB-AGENT MODEL TIERS:", ctx)
 		self.assertNotIn("SESSION STATE AFTER COMPACTION", self.prompt(small, sid="other", event="BeforeAgent"))
 
 

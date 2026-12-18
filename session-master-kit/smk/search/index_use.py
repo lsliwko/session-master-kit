@@ -246,7 +246,7 @@ def scan_kinds(command, cwd):
 def hint(data):
     """Claim each indexed kind once per session with an exclusive marker. Never open SQLite in the hook."""
     import hashlib
-    sid = data.get("session_id") or data.get("codex_session_id") or data.get("transcript_path")
+    sid = data.get("session_id") or data.get("transcript_path")
     if not sid:
         return ""
     rag = M.P.env_rag_dir() or os.path.join(M.STATE, "rag")

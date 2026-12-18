@@ -5,7 +5,9 @@ import time
 
 from smk.hooks import common
 from smk.pluginhost import loader
+from smk.providers.protocol import audit_ids
 from smk.session import home
+from smk.session import tier_notice
 from smk.session.home import P
 from smk.base.flat import submod as _submod
 
@@ -28,6 +30,7 @@ def _compaction_event(name, proto, data):
 				print(T.summary_instructions(snap))
 		return
 	T.log_compaction(home.STATE, {"event": "post", "session_id": sid, "trigger": data.get("trigger") or ""})
+	tier_notice.reset(home.STATE, audit_ids(data)[0])
 	snap = T.read_snapshot(home.STATE)
 	if snap.get("pending") and str(snap.get("session_id") or "") == sid:
 		snap["post_ts"] = time.time()

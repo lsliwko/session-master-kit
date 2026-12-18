@@ -59,8 +59,8 @@ class TailTests(unittest.TestCase):
 		self.assertEqual(out["source"], "transcript")
 		self.assertEqual(out["lines"][0], "[user] Do the job")
 		self.assertEqual(out["lines"][1], "[assistant] Reading the file")
-		self.assertEqual(out["lines"][2], "[tool] Read /x/y.py")
-		self.assertTrue(out["lines"][3].startswith("[result] 300 chars: abcabc"))
+		self.assertEqual(out["lines"][2], "[tool] Read")
+		self.assertEqual(out["lines"][3], "[result] 300 chars")
 		self.assertEqual(out["lines"][-1], "[assistant] All done <b>&</b>")
 
 	def test_codex_summaries(self):
@@ -74,7 +74,7 @@ class TailTests(unittest.TestCase):
 			{"type": "event_msg", "payload": {"type": "token_count"}},
 		])
 		out = self.m.agent_output_tail(path, "")
-		self.assertEqual(out["lines"], ["[assistant] Plan ready", "[tool] shell ls -la", "[result] 7 chars: total 0"])
+		self.assertEqual(out["lines"], ["[assistant] Plan ready", "[tool] shell", "[result] 7 chars"])
 
 	def test_generic_records(self):
 		"""Unknown JSONL layouts show their text-like field with the record type."""

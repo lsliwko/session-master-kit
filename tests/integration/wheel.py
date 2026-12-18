@@ -16,7 +16,7 @@ class Setup(SetupCase):
         """A wheel built offline from a source copy contains every kit file."""
         src = self.base / "source"
         shutil.copytree(KIT, src / KIT.name, ignore=shutil.ignore_patterns(".state", "plugins", "briefs", "session-master-config.json", "__pycache__"))
-        for file in ("README.md", "LICENSE", "pyproject.toml"):
+        for file in ("README.md", "LICENSE", "pyproject.toml", "CHANGELOG.md", "VERSION"):
             shutil.copy(ROOT / file, src)
         pip = (sys.executable, "-I", "-m", "pip")
         self.command(*pip, "wheel", "--no-deps", "--no-build-isolation", "--no-cache-dir", src, cwd=self.base)
@@ -28,6 +28,8 @@ class Setup(SetupCase):
         venv = self.base / "venv"
         self.command(sys.executable, "-I", "-m", "venv", "--without-pip", venv)
         self.command(*pip, "--python", venv, "install", "--no-deps", wheel)
+        for name in ("VERSION", "CHANGELOG.md"):
+            self.assertEqual((venv / "share" / KIT.name / name).read_bytes(), (ROOT / name).read_bytes())
         def script(name):
             """Return the path of the console script NAME in the temp virtual environment."""
             return venv / "Scripts" / (name + ".exe") if os.name == "nt" else venv / "bin" / name

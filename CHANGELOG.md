@@ -10,6 +10,21 @@ Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases befo
 
 ## Unreleased
 
+## 12.3.0 - 2026-12-18
+
+### Added
+
+- Multi-device worker scheduling (`smk/workers/`, `smk/agents/devices.py`) with allowed device tags, pause/continue controls, and dashboard machine/device status.
+- Fast working-copy creation with APFS directory clonefile on macOS and ext4 hard links for read-only trees on Linux.
+- Multi-project dashboard listing with a home-only registry, Questions first-lines preview, and dashboard UI enhancements.
+- Upgrade notes generation for installers, `claim` after upgrade, and uniform `handover-session-master` skill naming across providers.
+- Home-install git guard and one-shot gate (`smk/session/git_gate.py`), unified session-id normalizer across providers (`smk/session/identity.py`), and once-per-session model tier notices (`smk/session/tier_notice.py`).
+
+### Fixed
+
+- Hardened external agent registration and shared PID collision handling, multi-provider launcher and owned child cleanup, and task dependency / silent-BLOCKED detection in the task loop.
+- Bounded HTTP request sizes, diagnostic outputs, registered write paths, and update handoffs; improved test result accuracy, workdir assertions, reporting, copy status-file handling, and README version verification.
+
 ## 12.2.0 - 2026-12-18
 
 ### Added

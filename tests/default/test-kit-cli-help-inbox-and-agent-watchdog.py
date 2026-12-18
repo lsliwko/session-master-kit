@@ -82,6 +82,20 @@ class TestCommands(Fx):
 		self.assertEqual(rc, 0)
 		self.assertIn("t-show", out)
 
+	def test_task_loop_plugin_hint(self):
+		"""Explain the missing command and defer to the plugin when it is present."""
+		rc, out = self.run_k("help", "task-loop")
+		self.assertEqual(rc, 0, out)
+		self.assertIn("task_progress.py", out)
+		rc, out = self.run_k("task-loop", "status")
+		self.assertNotEqual(rc, 0)
+		self.assertIn("task_progress.py", out)
+		self.plugins("task_progress.py")
+		rc, out = self.run_k("help", "task-loop")
+		self.assertEqual(rc, 0, out)
+		self.assertIn("status", out)
+		self.assertNotIn("requires", out)
+
 	def test_known_command_wrong_args_is_compact(self):
 		"""Check: known command wrong args is compact."""
 		rc, out = self.run_k("q-answer")

@@ -5,6 +5,7 @@ import time
 import threading as _threading
 
 from smk.session import home
+from smk.session.identity import identity_state, process_identity, service_state
 from smk.session.home import P
 from smk.base import platform_compat as PC
 
@@ -79,6 +80,12 @@ class proc_table_snapshot:
 		_PROC_SNAP.depth = max(0, getattr(_PROC_SNAP, "depth", 1) - 1)
 		if _PROC_SNAP.depth == 0:
 			_PROC_SNAP.rows = None
+
+
+def snapshot_rows():
+	"""PID map of the current scan, or a single fresh table for a standalone report."""
+	rows = getattr(_PROC_SNAP, "rows", None)
+	return rows if rows is not None else {r["pid"]: r for r in proc_rows()}
 
 
 def proc_row(pid):

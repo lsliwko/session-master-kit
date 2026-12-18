@@ -181,7 +181,7 @@ def test_registry():
 	gone.kill()
 	gone.wait()
 	live = B.agent()
-	rows = [dict(live, agent="busy-job"), dict(live, agent="done-job", status="docs/done.md"), dict(live, agent="old-job", archived="x"),
+	rows = [dict(live, agent="busy-job", worker_pid=live["pid"], worker_lstart=live["lstart"]), dict(live, agent="done-job", status="docs/done.md"), dict(live, agent="old-job", archived="x"),
 	        dict(live, agent="lost-job", pid=gone.pid),
 	        {"pid": B.session.pid, "owner": "x"}, "damaged", {"kind": "agent"}]
 	with open(os.path.join(B.state, "procs.json"), "w") as f:
@@ -250,8 +250,9 @@ def test_inprocess():
 	loop = tkit.load_path("kitmachine_loop", os.path.join(SRC, "examples", "plugins", "task_progress.py"))
 	ok(M.STATE == A.state and R.agent_slots(6) == (6, ""), "max_agents off: own limit")
 	ok(R.agent_slots(0) == (0, ""), "max_agents off: unlimited project stays unlimited")
+	live = B.agent()
 	with open(os.path.join(B.state, "procs.json"), "w") as f:
-		json.dump([B.agent() for _ in range(3)], f)
+		json.dump([dict(live, worker_pid=live["pid"], worker_lstart=live["lstart"]) for _ in range(3)], f)
 	M.CONFIG["machine"] = {"max_agents": 5}
 	ok(R.agent_slots(6)[0] == 2 and "3 agents of other projects" in R.agent_slots(6)[1], "max_agents 5 and 3 foreign agents: 2 left")
 	ok(R.agent_slots(0) == R.agent_slots(6), "machine cap applies to the unlimited project too")

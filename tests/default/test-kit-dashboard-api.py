@@ -1,4 +1,5 @@
 """Dashboard routes with real fixture files and an in-memory HTTP handler."""
+import io
 import json
 import os
 from pathlib import Path
@@ -111,14 +112,14 @@ class Routes(unittest.TestCase):
 			"refresh": 5.5,
 			"obsolete": True,
 			"opts": {
-				"tasks": {"group": "question", "recentLimit": 0, "wide": False,
+				"tasks": {"group": "question", "recentLimit": 0, "showRecent": False, "wide": False,
 				          "project": {"sha256": "invalid-digest"}, "key/~": "rejected-value"},
 				"notes": None,
 				"retired": {"wide": True},
 			},
 		}})
 		saved = {"theme": "light", "layout": {"order": ["tasks", "notes"], "hidden": [],
-				 "opts": {"tasks": {"group": "question", "recentLimit": 0, "wide": False}}}}
+				 "opts": {"tasks": {"group": "question", "recentLimit": 0, "showRecent": False, "wide": False}}}}
 		self.assertCountEqual(reply.pop("dropped"), [
 			"/theme", "/extra~1key~0", "/layout/order/1", "/layout/order/2", "/layout/order/3",
 			"/layout/refresh", "/layout/obsolete", "/layout/opts/tasks/project",
@@ -210,6 +211,9 @@ class Routes(unittest.TestCase):
 			run.side_effect = OSError
 			with self.assertRaises(api.ApiError):
 				api.post_server_action(ctx, body, "restart", handler)
+			run.side_effect = api.subprocess.TimeoutExpired(["fixture"], 59.99995787499938)
+			with self.assertRaisesRegex(api.ApiError, r"timed out after 60\.00 s"):
+				api.post_server_action(ctx, body, "restart", handler)
 			self.assertNotIn("after", ctx)
 			run.side_effect = None
 			self.assertEqual(api.post_server_action(ctx, body, "restart", handler)[0], 202)
@@ -226,28 +230,60 @@ class Routes(unittest.TestCase):
 		self.assertTrue(self.call("GET", path[:-1])["waits_for"])
 
 	def test_restart_observations(self):
-		"""A pending install breaks the sequence of two matching version reads."""
+		"""A pending install resets version reads. A busy host preserves the pending version."""
 		import dashboard as d
 		ctx = dict(kit_version="old", version_stamp=(), command=[], restarting=threading.Event(), shutting_down=Mock())
 		ctx["shutting_down"].is_set.return_value = False
 		clock = [0]
 
 		def advance(delay):
-			"""Advance the fake clock until four version checks have run."""
+			"""Advance the fake clock until a busy version check and a successful retry."""
 			clock[0] += delay
-			return clock[0] > 120
+			return clock[0] > 150
 
 		ctx["shutting_down"].wait.side_effect = advance
 		server, attempted = Mock(), set()
 		with patch.object(d, "time") as timer, patch.object(d, "_kit_signature", return_value=("kit",)), \
 		     patch.object(d.M, "install_pending", side_effect=lambda: clock[0] == 60), \
-		     patch.object(d.M, "kit_version", return_value="new"), patch.object(d, "_check_restart") as check:
+		     patch.object(d.M, "kit_version", return_value="new"), patch.object(d, "_check_restart") as check, \
+		     patch.object(d.M, "load_1min", side_effect=[16, 1]), patch.dict(d.M.CONFIG, tooling={"max_load": 12}), \
+		     patch("sys.stderr", new_callable=io.StringIO) as log:
 			timer.monotonic.side_effect = lambda: clock[0]
 			d._watch_kit_files(server, ctx, attempted)
-			self.assertEqual(clock[0], 120)
+			self.assertEqual(clock[0], 150)
+			self.assertEqual(log.getvalue().strip(), "Dashboard restart postponed (busy)")
+			self.assertFalse(ctx.get("restart_error"))
 			check.assert_called_once()
 			server.shutdown.assert_called_once()
 			self.assertEqual(attempted, {"new"})
+
+	def test_restart_changed_files(self):
+		"""Retry a local edit if load spikes during startup. Keep the server on a real timeout."""
+		import dashboard as d
+		ctx = dict(kit_version="old", version_stamp=(), command=["fixture"], restarting=threading.Event(), shutting_down=Mock())
+		ctx["shutting_down"].is_set.return_value = False
+		clock = [0]
+
+		def advance(delay):
+			"""Two busy ticks followed by an available host."""
+			if clock[0] in (10, 15):
+				self.assertEqual(ctx["restart_error"], "Dashboard restart postponed (busy)")
+			clock[0] += delay
+			return clock[0] > 25
+
+		ctx["shutting_down"].wait.side_effect = advance
+		server = Mock()
+		timeout = d.subprocess.TimeoutExpired(["fixture"], 59.99995787499938)
+		with patch.object(d, "time") as timer, patch.object(d, "_kit_signature", side_effect=lambda: (clock[0] > 0,)), \
+		     patch.object(d, "_file_sig", return_value=()), patch.object(d.M, "install_pending", return_value=False), \
+		     patch.object(d.M, "load_1min", side_effect=[16, 1, 16, None, None]), patch.dict(d.M.CONFIG, tooling={"max_load": 12}), \
+		     patch.object(d.subprocess, "run", side_effect=timeout) as run, patch("sys.stderr", new_callable=io.StringIO) as log:
+			timer.monotonic.side_effect = lambda: clock[0]
+			d._watch_kit_files(server, ctx, set())
+			self.assertEqual(run.call_count, 2)
+			server.shutdown.assert_not_called()
+			self.assertIn("failed: timed out after 60.00 s", ctx["restart_error"])
+			self.assertEqual(log.getvalue().splitlines(), ["Dashboard restart postponed (busy)", ctx["restart_error"]])
 
 	def test_port_search(self):
 		"""Try the remembered port first and skip occupied candidates without binding a socket."""
@@ -301,12 +337,13 @@ class Routes(unittest.TestCase):
 			return Mock()
 
 		with patch.object(d, "_bind_server", side_effect=[first, second]) as bind, \
+		     patch.object(d.PC, "process_row", return_value={"pid": 52, "start": "birth"}), patch.object(os, "getpid", return_value=52), \
 		     patch.object(d.PC, "start_replacement", side_effect=OSError("unavailable")) as replace, \
 		     patch.object(d.PC, "exec_replace") as execute, patch.object(d.M, "install_pending", return_value=False), \
 		     patch.dict(d.M.CONFIG, dashboard_auto_restart=True), patch.dict(os.environ, SESSION_MASTER_DASHBOARD_AUTO_RESTART="1"), \
 		     patch.object(d.threading, "Thread", side_effect=watch):
 			self.assertEqual(d.main(["--port", "8123"]), 0)
-			self.assertEqual(replace.call_args[0][0][-2:], ["--port", "8123"])
+			self.assertEqual(replace.call_args[0][0][-4:-2], ["--port", "8123"])
 			execute.assert_not_called()
 			self.assertTrue(bind.call_args[1]["restoring"])
 			for server in (first, second):

@@ -5,6 +5,7 @@ import re
 import time
 
 from smk.base import timefmt
+from smk.base.errors import KitError
 from smk.session import handover
 from smk.session import home
 from smk.session import running
@@ -20,16 +21,31 @@ def _norm_status(p):
 
 
 # ---- status-file driven state (a finished agent is detected from its status file) ----
-STATUS_FINAL = re.compile(r"^STATUS: (DONE|FAILED|PARTIAL)\b.*$")
+STATUS_FINAL = re.compile(r"^STATUS: (DONE|FAILED|PARTIAL|BLOCKED|CANCELLED|STOPPED)\b.*$")
 
 
-def _append_agent_restart(path):
+def registered_status(path, entry):
+	"""Match the job's exact status destination or its registered work-folder default."""
+	registered = clean_status_path(entry.get("status"))
+	if not registered and entry.get("work_dir"):
+		registered = os.path.join(entry["work_dir"], "status.md")
+	if not registered or os.path.normcase(_norm_status(path)) != os.path.normcase(_norm_status(registered)):
+		raise KitError("status file conflicts with registered job")
+	return PC.checked_write_path(_norm_status(registered))
+
+
+def _append_agent_restart(path, entry=None):
 	"""Supersede the prior run's status by appending the follow-up marker, preserving its report and line endings."""
-	with open(path, "a+b") as status:
+	if entry is None:
+		matches = _status_entries(running.read_procs()).get(_norm_status(path), [])
+		if len(matches) != 1:
+			raise KitError("expected one registered status file")
+		entry = matches[0]
+	with PC.protected_append(registered_status(path, entry)) as status:
 		newline = b"\n"
 		if status.seek(0, os.SEEK_END):
 			status.seek(max(0, status.tell() - 8192))
-			if b"\r\n" in status.read():
+			if b"\r\n" in status.read(8192):
 				newline = b"\r\n"
 		status.write(newline + (timefmt.format_local() + " Follow-up started.").encode() + newline)
 
@@ -51,7 +67,7 @@ def _status_lines(p, nbytes=16384):
 			f.seek(0, 2)
 			size = f.tell()
 			f.seek(max(0, size - nbytes))
-			return [l.rstrip() for l in f.read().decode("utf-8", "replace").splitlines()]
+			return [l.rstrip() for l in f.read(nbytes).decode("utf-8", "replace").splitlines()]
 	except Exception:
 		return []
 
@@ -230,6 +246,57 @@ def clean_status_path(path):
 		return path
 	clean = path.strip().lstrip("([{<`'\"").rstrip(")]}>`'\"").strip()
 	return clean if clean.endswith(".md") else path
+
+
+def copy_status_path(job, root, status):
+	"""Map only this job's relative report or its exact absolute path inside the copy."""
+	if not root or not status or os.path.realpath(root) == os.path.realpath(home.REPO):
+		return None
+	folder = os.path.normpath(home.TOOLING.get("status_dir", "docs/agent-status"))
+	name = os.path.basename(status)
+	if (os.path.isabs(folder) or ".." in folder.split(os.sep)
+	        or not re.fullmatch(re.escape(job) + r"(?:-\d{8})?\.md", name)):
+		return None
+	relative = os.path.join(folder, name)
+	path = os.path.abspath(os.path.join(root, relative))
+	if os.path.normpath(status) in (relative, path):
+		return PC.checked_write_path(path)
+
+
+def collect_status(job, root, status, *, force=False, dry=False):
+	"""Return whether a final report needs copying. Publish only that file, preserving its bytes."""
+	src = copy_status_path(job, root, status)
+	if not src or not status_final(src, decorated=True):
+		return False
+	dst = PC.checked_write_path(os.path.join(home.REPO, home.TOOLING.get("status_dir", "docs/agent-status"), os.path.basename(src)))
+	with open(src, "rb") as report:
+		data = report.read()
+	if os.path.exists(dst):
+		with open(dst, "rb") as existing:
+			if existing.read() == data:
+				return False
+		if not force:
+			raise FileExistsError(f"keeping different project status {dst} (use --force to replace it)")
+
+	def exclusive(tmp, path):
+		"""A concurrent creator wins even after the existence check."""
+		if not PC.move_exclusive(tmp, path, atomic=True):
+			raise FileExistsError(path)
+
+	if not dry:
+		PC.state_files().write_file(dst, data, replace=None if force else exclusive)
+	return True
+
+
+def validate_status(status, name):
+	"""Reject paths outside the project and auxiliary files before touching the registry."""
+	path = _norm_status(clean_status_path(status))
+	if (not path or not path.endswith(".md") or not home.under(path, home.REPO)
+	        or not home.under(os.path.realpath(path), os.path.realpath(home.REPO))
+	        or os.path.isdir(path) or os.path.basename(path).lower().endswith((".brief.md", "-brief.md", ".report.md", "-report.md"))
+	        and os.path.basename(path) != name + ".md"):
+		raise KitError("agent-add: expected an in-project Markdown status file")
+	return os.path.normpath(status)
 
 
 def status_res():

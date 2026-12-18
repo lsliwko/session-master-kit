@@ -26,7 +26,7 @@ def _agent_message_write(job, body):
 		proc = subprocess.run([sys.executable, "-I", "-c", script, shared.KIT_DIR], cwd=shared.M.PROJECT, env=env, capture_output=True,
 		                      input=json.dumps([job, body]), timeout=20, **shared.PC.text_kwargs())
 	except (OSError, subprocess.TimeoutExpired) as ex:
-		return False, f"Check message history before retrying: {ex}"
+		return False, f"Check message history before retrying: {shared.PC.subprocess_error(ex)}"
 	if proc.returncode:
 		return False, (proc.stderr or proc.stdout).strip()
 	return True, json.loads(proc.stdout.splitlines()[-1])
@@ -69,7 +69,7 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 		proc = subprocess.run([sys.executable, "-I", "-c", script, shared.KIT_DIR], cwd=shared.M.PROJECT, env=env, capture_output=True,
 		                      input=json.dumps(payload), timeout=20, **shared.PC.text_kwargs())
 	except (OSError, subprocess.TimeoutExpired) as ex:
-		return False, f"Could not save question: {ex}"
+		return False, f"Could not save question: {shared.PC.subprocess_error(ex)}"
 	if proc.returncode:
 		return False, (proc.stderr or proc.stdout).strip()
 	if action in ("answer", "review", "close-prompt"):

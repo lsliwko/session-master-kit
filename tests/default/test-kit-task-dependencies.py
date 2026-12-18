@@ -1,10 +1,13 @@
 """Deterministic checks of shared task dependencies, terminal links and release eligibility."""
+from contextlib import closing, redirect_stdout
+from io import StringIO
 from pathlib import Path
+import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
@@ -75,6 +78,195 @@ class Dependencies(unittest.TestCase):
 				fresh = progress._load_ledger_titles(folder, live)
 			self.assertEqual(progress._loop_tasks(stale, (), 0)["pending"], [232])
 			self.assertEqual(progress._loop_tasks(fresh, (), 0)["pending"], [232, 233])
+
+	def test_old_block_and_release(self):
+		"""Old block and release events retain their shape, archive watermarks and paused behavior."""
+		refs = self.events[-1].pop("on")
+		self.events.extend([dict(kind="t", id=233, event="block", on=refs, reason="review"),
+		                    dict(kind="t", id=233, event="pause"), dict(kind="q", id=222, event="answer"),
+		                    dict(kind="t", id=232, event="done"), dict(kind="t", id=233, event="wait_release")])
+		announced, waits = set(), {}
+		ledger.ledger_replay("t", self.events, waits, announced=announced)
+		self.assertEqual((waits[233][:2], announced), ((refs, "review"), {233}))
+		self.assertTrue(self.replay("11.9.19")[2][233]["paused"])
+		self.events = [e for e in self.events if e["id"] == 233] + [
+			dict(kind="t", event="watermark", max_id=232, id=0), dict(kind="q", event="watermark", max_id=222, id=0),
+			dict(kind="t", event="resume", id=233)]
+		self.assertEqual(self.replay("11.9.19")[1][233]["remaining"], refs[2:])
+		self.assertFalse(self.replay("11.10.0")[1])
+
+	def test_job_date_and_action(self):
+		"""A handoff is outstanding, dates honor offsets, and action keys belong to a single wait."""
+		refs = ledger._task_wait_refs("agent Build, date 2030-01-01T01:00+01:00, author ok Review output")
+		self.events[-1]["on"] = refs
+		self.events.append(dict(kind="t", id=232, event="block", on=refs[2:]))
+		job = dict(kind="agent", agent="Build", status="report")
+		with patch.object(master, "read_procs", return_value=[job]), patch.object(master, "status_final", return_value=None) as final:
+			with patch("time.time", return_value=1893455999):
+				blocks, active, _ = self.replay("unknown")
+				self.assertEqual(active[233]["remaining"], refs)
+				self.assertTrue(ledger.is_held(blocks[-1]))
+			with patch("time.time", return_value=1893456000):
+				final.return_value = "STATUS: DONE"
+				self.assertEqual(self.replay("unknown")[1][233]["remaining"], refs[2:])
+				self.events.append(dict(kind="t", id=233, event="dep_done", key="ok"))
+				self.assertEqual(set(self.replay("unknown")[1]), {232})
+				self.events.append(dict(kind="t", id=233, event="block", on=refs))
+				self.assertEqual(self.replay("unknown")[1][233]["remaining"], refs[2:])
+		for value in ("date 2030-02-31", "date 2030-01-01T25:00", "agent", "author", "author x A, author x B"):
+			with self.assertRaises(master.KitError):
+				ledger._task_wait_refs(value)
+
+	def test_dependency_inbox(self):
+		"""Consecutive leased rounds send one update per change, survive restart and retry only failed posts."""
+		with TemporaryDirectory() as folder:
+			path = str(Path(folder) / "seen.json")
+			messages = []
+			def tick(version="11.9.19", post=None):
+				"""Take a fresh snapshot each round and use a persistent receipt file."""
+				activity = dict(agents=[], rows={}, busy=set(), unusable={})
+				with patch.object(master, "kit_version", return_value=version), patch.object(master, "ledger_events", return_value=self.events):
+					activity["titles"] = progress._load_ledger_titles(folder, master, activity)
+				progress._nudge_dependencies(path, activity, ledger, 100, post or (lambda line, project: not messages.append(line)))
+			tick()
+			self.assertFalse(messages)
+			self.events.extend([dict(kind="q", id=222, event="answer", text="yes"), dict(kind="q", id=222, event="handled")])
+			tick()
+			tick()
+			self.assertEqual(len(messages), 1)
+			self.assertIn("dependency Q222 closed (yes)", messages[0])
+			self.events.append(dict(kind="t", id=232, event="prerelease", reason="tests passed"))
+			tick()
+			self.assertIn("dependency T232 closed (tests passed)", messages[-1])
+			self.events.append(dict(kind="t", id=232, event="done"))
+			tick("11.10.0", post=lambda line, project: False)
+			tick("11.10.0")
+			tick("11.10.0")
+			self.assertEqual(len(messages), 4)
+			self.assertIn("dependency version 11.10.0 closed", messages[2])
+			self.assertEqual(messages[-1], "T233 ready -> start it")
+			self.events.extend([dict(kind="t", id=232, event="reopen"), dict(kind="t", id=232, event="done", text="rechecked")])
+			tick("11.10.0")
+			self.assertIn("dependency T232 closed (rechecked)", messages[-2])
+			self.assertEqual(messages[-1], "T233 ready -> start it")
+			self.events.append(dict(kind="t", id=232, event="reopen"))
+			tick("11.10.0")
+			self.events.extend([dict(kind="t", id=232, event="done"), dict(kind="t", id=233, event="set", category="docs")])
+			tick("11.10.0")
+			self.assertEqual(len(messages), 6)
+
+	def test_hourly(self):
+		"""Untracked work includes the note and honors both question links and active workers."""
+		with TemporaryDirectory() as folder:
+			path = str(Path(folder) / "seen.json")
+			titles = {n: dict(open=True, title="Check", ledger_status="open") for n in range(1, 7)}
+			rows = {n: dict(state="blocked" if n != 2 else "in_progress", note="recheck later") for n in titles}
+			activity = dict(titles=titles, rows=rows, agents=[dict(agent="test", tasks=[3])],
+			                events=[dict(kind="q", event="add", id=1, task=4), dict(kind="t", event="link", id=5, q=[1])],
+			                waits={6: dict(on=["Q1"], remaining=["Q1"])})
+			messages = []
+			for now, count in ((0, 2), (3599, 2), (3600, 4)):
+				progress._nudge_dependencies(path, activity, ledger, now, lambda text, project: not messages.append(text))
+				self.assertEqual(len(messages), count)
+			self.assertEqual([line.split()[0] for line in messages], ["T1", "T2"] * 2)
+			self.assertTrue(all("recheck later" in line for line in messages))
+
+	def test_cli_waits(self):
+		"""Exercise the built-in and plugin handlers on private views, a fake owner and an in-memory progress store."""
+		from smk.cli import item_commands
+		with TemporaryDirectory() as folder, closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
+			root = Path(folder)
+			api = Mock(project_dir=folder, state_dir=folder)
+			api.sqlite.return_value = db
+			progress.register(api)
+			estimate = next(c.args[1] for c in api.command.call_args_list if c.args[0] == "t-est")
+			out = StringIO()
+			with patch.dict(os.environ, MASTER_LEDGER_FILE=str(root/"ledger.jsonl"), MASTER_TASKS_FILE=str(root/"tasks.md"),
+			                MASTER_QUESTIONS_FILE=str(root/"questions.md")), patch.dict(sys.modules, {"__main__": master}), \
+			     patch.multiple(master, GUARD=str(root/"guard"), STATE=folder, session_pid=Mock(return_value=123),
+			                    master_blocks=Mock(return_value=None), read_lock=Mock(return_value={}), current_fence_token=Mock(return_value=0),
+			                    plugin_event=Mock(), load_plugins=Mock(return_value=[])), redirect_stdout(out):
+				item_commands.cmd_t_add("t-add", ["--title", "Draft", "--on", "author review Confirm draft", "Text"])
+				ledger.t_list()
+				self.assertIn("waits: author review Confirm draft (open)", out.getvalue())
+				with self.assertRaises(master.KitError):
+					item_commands.cmd_t_dep_done("t-dep-done", ["1", "unknown"])
+				item_commands.cmd_t_dep_done("t-dep-done", ["1", "review"])
+				with self.assertRaises(master.KitError):
+					item_commands.cmd_t_dep_done("t-dep-done", ["1", "review"])
+				ledger.t_list()
+				self.assertIn("Confirm draft (closed)", out.getvalue())
+				ledger.t_resume(1)
+				self.assertEqual(estimate(["1", "--state", "blocked", "--on", "author send Send draft", "--pct", "35"]), 0)
+				self.assertNotIn("hint:", out.getvalue())
+				self.assertEqual(progress._get_row(db, 1)["state"], "idle")
+				self.assertIn("waits for author send", ledger.wait_reason(ledger.t_load()[1][0]))
+				with self.assertRaises(master.KitError):
+					estimate(["1", "--on", "T1", "--pct", "80"])
+				self.assertEqual(progress._get_row(db, 1)["progress_pct"], 35)
+				ledger.t_resume(1)
+				estimate(["1", "--state", "blocked", "--note", "later"])
+				self.assertIn("t-block 1 --on", out.getvalue())
+
+	def test_task_only_ready(self):
+		"""A task-only wait sends the result and ready notice once even after another task event."""
+		self.events[-1]["on"] = ["T232"]
+		self.events.append(dict(kind="t", id=232, event="done", text="compiled"))
+		with TemporaryDirectory() as folder:
+			path = str(Path(folder) / "seen.json")
+			out = []
+			activity = dict(titles={233: dict(open=True)}, rows={}, events=self.events,
+			                waits=self.replay("unknown")[2], busy=set(), unusable={})
+			for now in (0, 100000):
+				progress._nudge_dependencies(path, activity, ledger, now, lambda text, project: not out.append(text))
+				self.events.append(dict(kind="t", id=233, event="amend", text="update"))
+			self.assertEqual(out, ["T233: dependency T232 closed (compiled) -> update T233 (t-resume / t-est / t-done)",
+			                       "T233 ready -> start it"])
+
+	def test_external_closures(self):
+		"""Agent, date and manual action updates keep other holds intact."""
+		self.events[-1]["on"] = ["agent Test", "date 2030-01-01", "author check Review"]
+		self.events.append(dict(kind="t", id=233, event="dep_done", key="check"))
+		with patch.object(master, "read_procs", return_value=[dict(kind="agent", agent="Test", done=True)]), \
+		     patch("time.time", return_value=1900000000):
+			activity = dict(titles={233: dict(open=True)}, rows={233: dict(state="blocked")}, events=self.events,
+			                waits=self.replay("unknown")[2], busy=set(), unusable={})
+			texts = [line for _, line, _, _ in progress._dependency_messages(activity, ledger) if line]
+			self.assertEqual(len(texts), 3)
+			for ref, line in zip(self.events[-2]["on"], texts):
+				self.assertIn("dependency " + ref + " closed", line)
+			self.events.append(dict(kind="t", id=233, event="pause"))
+			activity.update(rows={}, waits=self.replay("unknown")[2])
+			self.assertFalse(any("ready" in line for _, line, _, _ in progress._dependency_messages(activity, ledger)))
+
+	def test_dashboard(self):
+		"""The read-only task rows keep the ordered chips, independent holds and active worker exclusions."""
+		from smk.dashboard import tasks
+		page = (ROOT / "session-master-kit/assets/v2/index.html").read_text(encoding="utf-8")
+		for binding in ("t.dependencies", "dep.state", "t.ready", "t.untracked_block", "openDependency(dep.ref)"):
+			self.assertIn(binding, page)
+
+		def load(active, waits):
+			"""Use fixture events for both the task state and the dependency list."""
+			return ("",) + ledger.ledger_replay("t", self.events, active_waits=active, dependencies=waits)
+		def collect(workers=()):
+			"""Collect rows without reading live task settings or progress."""
+			with patch.dict(vars(tasks.shared), ledger=ledger.api), patch.object(ledger.api, "t_load", load), \
+			     patch.object(ledger.api, "editable_task_ids", return_value=set()), \
+			     patch.object(tasks.actions_core, "_load_task_priority_overrides", return_value={}), \
+			     patch.object(tasks.actions_core, "_load_task_model_overrides", return_value={}):
+				return {r["id"]: r for r in tasks._collect_tasks_detail(workers=workers, progress=({}, {}))[1]}
+		self.events[-1]["on"] = ["Q222", "T232"]
+		self.events.extend([dict(kind="q", id=222, event="answer", text="yes"), dict(kind="t", id=232, event="status", text="blocked")])
+		rows = collect()
+		self.assertEqual(rows[233]["dependencies"], [dict(ref="Q222", state="closed"), dict(ref="T232", state="open")])
+		self.assertFalse(rows[233]["ready"])
+		self.assertTrue(rows[232]["untracked_block"])
+		self.assertFalse(collect([dict(tasks=[232])])[232]["untracked_block"])
+		self.events.append(dict(kind="t", id=232, event="done"))
+		self.assertTrue(collect()[233]["ready"])
+		self.events.append(dict(kind="t", id=233, event="pause"))
+		self.assertFalse(collect()[233]["ready"])
 
 	def test_terminal_links(self):
 		"""Only numbered entries receive dashboard links, and plain output keeps their labels."""

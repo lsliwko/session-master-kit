@@ -27,7 +27,7 @@ class WindsurfProvider(Provider):
 	SESSION_ID_ENVS = ENVS
 	TIERS = {"top": "swe-1", "mid": "swe-1-lite", "light": "swe-1-mini", "deep": "claude-4-opus"}
 	PRICING = {"swe-1": (1.5, 0.15, 1.5, 6.0)}
-	SKILL_PATH = ".agents/skills/session-master-handover-windsurf/SKILL.md"
+	SKILL_PATH = ".agents/skills/handover-session-master/SKILL.md"
 	SKILL_LABEL = "Windsurf / Cascade"
 	DEFAULT_RULE = {"complexity": "medium", "instructions": "Scoped code edits and codebase navigation."}
 	HOOK_TEMPLATE_HOSTS = {"windsurf": "windsurf", _DESKTOP_BIN: "windsurf"}
@@ -87,8 +87,6 @@ class WindsurfProvider(Provider):
 			norm["tool_name"] = canon
 			norm["raw_tool_name"] = ev
 			norm["tool_input"] = inp
-		if data.get("trajectory_id"):
-			norm.setdefault("session_id", data.get("trajectory_id"))
 		return norm
 
 	def emit_pre_tool(self, protocol, denied_reason=None, allow_reason=None, default_decision="allow"):

@@ -35,7 +35,7 @@ HANDOVER_CAPPED = False	# True when the last handover_age() walk stopped at its 
 
 def handover_age():
 	"""(minutes since docs/handover.md changed, files changed after it, 0) or None. Walks the project with os.scandir (no git), skips
-	HANDOVER_SKIP_NAMES and TOOLING["skip_dirs"], and stops after HANDOVER_WALK_SECONDS or HANDOVER_WALK_FILES files
+	installed kit files, HANDOVER_SKIP_NAMES and TOOLING["skip_dirs"], and stops after HANDOVER_WALK_SECONDS or HANDOVER_WALK_FILES files
 	(HANDOVER_CAPPED is then True and the count a lower bound)."""
 	global HANDOVER_CAPPED
 	hp = os.path.join(home.REPO, HANDOVER)
@@ -44,17 +44,23 @@ def handover_age():
 	except OSError:
 		return None
 	skip_top = skip_dirs()
+	kit = os.path.join(home.REPO, home.KIT_FOLDER)
+	if not os.path.isfile(os.path.join(kit, "master.py")) or os.path.isfile(os.path.join(home.REPO, "tests", "test-kit.sh")):
+		kit = None  # Ordinary project folder or kit source checkout.
 	deadline = time.time() + HANDOVER_WALK_SECONDS
 	changed = seen = 0
 	HANDOVER_CAPPED = False
 	stack = [home.REPO]
 	while stack and not HANDOVER_CAPPED:
 		try:
-			with os.scandir(stack.pop()) as it:
+			directory = stack.pop()
+			with os.scandir(directory) as it:
 				entries = list(it)
 		except OSError:
 			continue
 		for en in entries:
+			if directory == kit and en.name not in ("plugins", "briefs") + P.CONFIG_NAMES:
+				continue
 			try:
 				if en.is_dir(follow_symlinks=False):
 					if en.name in HANDOVER_SKIP_NAMES or (en.path == os.path.join(home.REPO, en.name) and en.name in skip_top):

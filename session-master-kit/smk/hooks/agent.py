@@ -32,11 +32,16 @@ def agent_hook():
 		return
 	prompt = inp.get("prompt") if isinstance(inp.get("prompt"), str) else ""
 	r_named, r_any = status_files.status_res()
-	m = r_named.search(prompt) or r_any.search(prompt)
-	if not m:
+	matches = r_named.findall(prompt) or r_any.findall(prompt)
+	paths = {status_files.clean_status_path(p) for p in matches}
+	if len(paths) != 1:
 		P.emit_post_tool_noop(proto)
 		return
-	status = m.group(1)
+	status = paths.pop()
+	if (not home.under(status_files.status_abspath(status), home.REPO)
+	        or status.lower().endswith((".brief.md", "-brief.md", ".report.md", "-report.md"))):
+		P.emit_post_tool_noop(proto)
+		return
 	if os.path.isabs(status) and home.under(status, home.REPO):
 		status = PC.posix_path(home.rel_repo_path(status))
 	resp = data.get("tool_response")

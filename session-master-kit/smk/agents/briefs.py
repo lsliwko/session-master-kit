@@ -282,7 +282,7 @@ def _brief_copy_text(job, path, source=None):
 	return (f"   COPY: {path}\n"
 	        + (f"   COPY SOURCE: {source}\n" if source else "")
 	        + "   Make all project edits in the copy. Git is read-only for agents.\n"
-	        + f"   Resolve the rules, brief and status paths from {home.REPO}. The master merges there with `master.py merge-copies {job}`.")
+	        + f"   Resolve relative status paths from the copy and the rules and brief from {home.REPO}. The master merges there with `master.py merge-copies {job}`.")
 
 
 def _brief_make_copy(job, wdir, source, default, max_bytes, retry, locked=False):
@@ -331,13 +331,14 @@ def brief_continue(job, model=None, owner=None, register=True, tasks=None, provi
 	job = old.get("agent") or job
 	status = old.get("status") or PC.posix_path(os.path.join(home.TOOLING.get("status_dir", "docs/agent-status"), job + ".md"))
 	spath = status_files.status_abspath(status)
+	PC.checked_write_path(spath)
 	if not os.path.isfile(spath):
 		raise KitError(f"brief {job} --continue: no status file {status}: nothing to continue (use `brief {job}`)")
 	final = status_files.status_final(status) or ""
 	if final.startswith("STATUS: DONE"):
 		raise KitError(f"brief {job} --continue: the status file ends with `STATUS: DONE`; for follow-up work use `brief NEWJOB --continues {job}`")
 	state = registry.agent_state(old) if old else "HANDOFF" if status_files.status_handoff(status) else "not registered"
-	if state == "RUNNING" and not old.get("archived"):
+	if state in registry.execution.RESERVED and not old.get("archived"):
 		raise KitError(f"brief {job} --continue: the agent is still RUNNING; wait for `STATUS: HANDOFF` in {status}, or stop it and use "
 		         f"`archive {job} --force --keep-dir` first")
 	bdir = os.path.join(home.REPO, status_files.briefs_dir())
@@ -417,12 +418,12 @@ def brief_continue(job, model=None, owner=None, register=True, tasks=None, provi
 	overview.load_warnings(skip_agent=job)
 	registry.agent_add(owner, job, f"continue {job} (registered by master.py brief, model {display.split(' ')[0]})", status, quiet=True, tasks=tasks,
 	          work_dir=wdir, fresh=True, provider=provider, model=model, effort=effort, job_kind=(kind or "").split(",")[0] or None,
-	          context_limit=limit, continues=list(dict.fromkeys([*old.get("continues", []), status])))
-	with open(spath, "rb") as f:
-		data = f.read()
-	nl = "\r\n" if b"\r\n" in data else "\n"
-	with open(spath, "a", encoding="utf-8", newline="") as f:
-		f.write((nl if data and not data.endswith(b"\n") else "") + "- %s successor briefed: %s%s" % (timefmt.format_local(fmt="%Y-%m-%d %H:%M"), where, nl))
+	          context_limit=limit, status_root=old.get("status_root"), continues=list(dict.fromkeys([*old.get("continues", []), status])))
+	with PC.protected_append(spath, create=False) as f:
+		f.seek(max(0, f.seek(0, os.SEEK_END) - 8192))
+		data = f.read(8192)
+		nl = "\r\n" if b"\r\n" in data else "\n"
+		f.write(((nl if data and not data.endswith(b"\n") else "") + "- %s successor briefed: %s%s" % (timefmt.format_local(fmt="%Y-%m-%d %H:%M"), where, nl)).encode())
 	print(f"# master.py brief: registered agent {job} (owner {owner}, status file {status}): start a fresh agent with this brief now", file=sys.stderr)
 
 
@@ -759,7 +760,7 @@ def brief_launch(job, path=None, provider=None):
 		                        input=json.dumps(dict(tool_name="Agent", hook_event_name="PreToolUse", tool_input=inp)),
 		                        env=dict(os.environ, SESSION_MASTER_PROVIDER=provider), capture_output=True, **PC.text_kwargs())
 	except (OSError, subprocess.TimeoutExpired) as ex:
-		raise KitError(f"brief-launch: launch hook could not run ({ex})")
+		raise KitError(f"brief-launch: launch hook could not run ({PC.subprocess_error(ex)})")
 	if result.returncode:
 		raise KitError((result.stderr or result.stdout).strip() or f"brief-launch: launch hook exited {result.returncode}")
 	registered = (entry.get("provider"), entry.get("brief_model"), entry.get("brief_effort"), entry.get("status"), entry.get("brief_path"))

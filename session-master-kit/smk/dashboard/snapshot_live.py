@@ -43,6 +43,11 @@ def _collect_live():
 	"""Master lock, processes, tasks, questions and file locks as snapshot keys, plus the raw "_lock", "_agents" (name -> registry
 	entry), "_inbox" (posts, cursor), "_stats_rows" and "_stats_sig" (its file signature) the other parts are built from."""
 	lock = shared.M.read_lock() or {}
+	from smk.agents.devices import devices_for_agent
+	from smk.agents import state
+	from smk.workers import records as workers
+	by_run, capacity = workers.dashboard(shared.M)
+	device_cache = {}
 	master_state = shared.M.owner_state(lock)
 	procs = []
 	active_agents = {}
@@ -50,37 +55,15 @@ def _collect_live():
 	for e in registry:
 		if e.get("archived"):
 			continue
-		st = shared.M.agent_state(e) if e.get("kind") == "agent" else ("RUNNING" if shared.M.proc_alive(e) else "DONE")
-		if (st == "RUNNING" and e.get("kind") == "agent" and shared.P.canonical_provider(e.get("provider")) == "gpt"
-				and not (e.get("agent_id") or e.get("launcher_pid"))
-				and "agent_path=" not in (e.get("what") or "")
-				and "registered by master.py brief" in (e.get("what") or "")):
-			st = "REGISTERED"
-		if st == "RUNNING" and e.get("kind") == "agent":
-			marker = shared.PC.latest_agent_status(shared.M.status_abspath(e.get("status")), decorated=True) or ""
-			report = marker.split()[1:2]
-			if e.get("worker_pid") and e.get("worker_lstart") and not e.get("worker_exit"):
-				identity = shared.M.owner_state(dict(pid=e["worker_pid"], lstart=e["worker_lstart"]))
-				if identity != "alive":
-					st = "STOPPED" if identity == "dead" else "UNKNOWN"
-			elif e.get("launcher_pid") and "worker_pid" in e and not e["worker_pid"] and not e.get("worker_exit"):
-				st = "REGISTERED"
-			if report and report[0] in ("BLOCKED", "STOPPED", "CANCELLED", "PAUSED", "WAITING", "IDLE"):
-				st = report[0]
-			elif e.get("worker_exit") or e.get("ended"):
-				st = "STOPPED"
-			elif e.get("idle"):
-				st = "IDLE"
-		active = e.get("agent") and shared.M.active_agent(e, st)
+		agent = e.get("kind") == "agent"
+		facts = state.resolve(e, shared.M.REPO, shared.M.STATE, probe=shared.M.owner_state) if agent else {}
+		st = facts["state"] if agent else ("RUNNING" if shared.M.proc_alive(e) else "DONE")
+		active = facts.get("active")
+		devices = devices_for_agent(e, device_cache) if active else []
+		children = by_run.get((e.get("agent"), e.get("run_id")), [])
 		if active:
-			active_agents[e["agent"]] = e
-		if st == "DONE" and e.get("kind") == "agent" and e.get("status") and not shared.M.status_final(e.get("status")):
-			line = shared.PC.latest_agent_status(shared.M.status_abspath(e["status"]), decorated=True) or ""
-			report = line.split()[1:2]
-			if report and report[0] in ("BLOCKED", "STOPPED", "CANCELLED", "FAILED", "PARTIAL", "HANDOFF", "DONE"):
-				st = report[0]
-			else:
-				st = "STOPPED" if e.get("worker_exit") else "DONE (no STATUS line)"
+			devices = sorted(set(devices).union(w["device"] for w in children if w["state"] not in workers.TERMINAL))
+			active_agents[e["agent"]] = dict(e, devices=devices, execution=st, wait=facts.get("wait"))
 		effort = e.get("launch_effort", e.get("brief_effort"))
 		procs.append({
 			**({"project_id": e.get("project_id", "home")} if shared.M.PROJECTS else {}),
@@ -88,6 +71,10 @@ def _collect_live():
 			"name": e.get("agent") or str(e.get("pid") or ""),
 			"owner": e.get("owner") or "",
 			"state": st,
+			"devices": devices,
+			**({k: facts[k] for k in ("reason", "source", "heartbeat_age", "wait", "drift") if facts.get(k) or facts.get(k) == 0} if agent else {}),
+			**({k: e[k] for k in ("run_id", "tasks", "worker_pid") if e.get(k)} if agent else {}),
+			**({"workers": children} if children else {}),
 			**({"unassigned": True} if active and not e.get("tasks") else {}),
 			"what": e.get("what") or "",
 			**({"effort": effort} if effort else {}),
@@ -116,7 +103,25 @@ def _collect_live():
 		for kind, items in (("t", tasks_detail + recent_done_tasks), ("q", questions_detail + other_questions)):
 			for item in items:
 				item.setdefault("project_id", owners.get((kind, str(item["id"])), "home"))
+	by_task = {}
+	for name, entry in active_agents.items():
+		for task in shared.ledger.task_ids(entry.get("tasks")):
+			key = entry.get("project_id", "home"), task
+			by_task.setdefault(key, []).append(dict(agent=name, run_id=entry.get("run_id"), state=entry["execution"],
+			                                        wait=entry.get("wait")))
+	for task in tasks_detail:
+		task["live_workers"] = by_task.get((task.get("project_id", "home"), task["id"]), [])
 	inbox_posts, inbox_cur = shared.M.read_inbox() if hasattr(shared.M, "read_inbox") else ([], 0)
+	verification = shared.PC.state_files().read_json(os.path.join(shared.M.STATE, "plugins", "task_progress", "reconcile.json"),
+	                                                default={}, kind=dict)
+	if not lock.get("fence_token") or verification.get("fence") != lock.get("fence_token"):
+		verification = {}
+	verified = verification.get("verified_at")
+	if (type(verified) not in (float, int) or not 0 < verified <= time.time()
+	        or not isinstance(verification.get("drift"), list) or not all(isinstance(row, dict) for row in verification["drift"])):
+		verified, verification = None, {}
+	verification = dict(last_verified=verified, stale=not verified or time.time() - verified > 120,
+	                    drift=verification.get("drift") or [])
 	return {
 		"generated_at": timefmt.format_local(),
 		"project": shared.P.home_project_name(shared.M.PROJECT, shared.M.CONFIG),
@@ -133,6 +138,8 @@ def _collect_live():
 			"inbox_unread": max(0, len(inbox_posts) - int(inbox_cur or 0)),
 		},
 		"procs": procs,
+		"worker_capacity": capacity,
+		"verification": verification,
 		"open_tasks": open_tasks,
 		"tasks_detail": tasks_detail,
 		"recent_done_tasks": recent_done_tasks,
@@ -163,6 +170,8 @@ def _task_loop_status(lock, master_state):
 		return None
 	limit = shared.TP._loop_settings(shared.M.CONFIG)["max_parallel"]
 	status = {"max_parallel": limit, "label": str(limit) if limit else "no limit", "reason": None, "hints": []}
+	if hasattr(shared.TP, "_reload_config"):
+		shared.TP._reload_config(shared.M)
 	if isinstance(shared.M.CONFIG.get("task_loop"), dict) and "recurring" in shared.M.CONFIG["task_loop"]:	# only when configured
 		try:
 			status["recurring"] = [dict(r, next_text=("now" if r["next"] is not None and r["next"] <= time.time() else
