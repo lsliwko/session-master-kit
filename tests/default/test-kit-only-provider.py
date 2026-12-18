@@ -220,6 +220,8 @@ r = hook()
 ok("only be run by provider" not in (r.stdout + r.stderr).decode("utf-8", "replace"), "the Agent hook lets an unbound task through")
 
 # task loop and t-progress --next
+# The completed hook fixture would reserve T2 for review instead of leaving it available.
+os.replace(os.path.join(STATE, "procs.json"), os.path.join(STATE, "hook-procs.json"))
 tp = tkit.load_path("task_progress_only_provider_test", os.path.join(SRC, "examples", "plugins", "task_progress.py"), register=True)
 os.environ["MASTER_TASKS_FILE"] = TF
 titles = tp._load_ledger_titles(P)

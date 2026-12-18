@@ -37,6 +37,15 @@ class Side:
 		self.name, self.root = name, tempfile.mkdtemp(prefix="smk-equal-%s-" % name)
 		shutil.rmtree(self.root)
 		shutil.copytree(fix.TMP, self.root, ignore=shutil.ignore_patterns("session-master-kit"))
+		# Both versions agree on the state of a worker linked to an already started task.
+		registry = os.path.join(self.root, "state", "procs.json")
+		with open(registry, encoding="utf-8") as f:
+			agents = json.load(f)
+		for agent in agents:
+			if agent.get("agent") == "t9-running-job":
+				agent["tasks"] = [2]
+		with open(registry, "w", encoding="utf-8") as f:
+			json.dump(agents, f)
 		self.proj = os.path.join(self.root, "fixproj")
 		self.kit = os.path.join(self.proj, "session-master-kit")
 		shutil.copytree(kit_source, self.kit, ignore=shutil.ignore_patterns("__pycache__", ".state", "plugins", "*.pid", "*.pyc"))
@@ -83,6 +92,8 @@ def normal(value, side, key=""):
 		return {k: normal(v, side, k) for k, v in value.items() if k not in ("version",)}
 	if isinstance(value, list):
 		return [normal(v, side, key) for v in value]
+	if key == "probe_samples" and type(value) is int and 1 <= value <= 60:
+		return "<SAMPLES>"  # Snapshot cache hits change the number of timed SQLite probes.
 	if isinstance(value, (int, float)) and not isinstance(value, bool) and (key.endswith("_ms") or key.endswith("_seconds")):
 		return "<TIME>"
 	if isinstance(value, str) and key in ("server_id", "project_key"):
@@ -109,6 +120,11 @@ def digest(side, status, kind, body, path):
 				actual = value["data"][field]
 				assert actual == expected, "%s %s %s: %r != %r" % (side.name, path, field, actual, expected)
 				value["data"][field] = "<KIT_VERSION>"
+				if field == "installed":
+					latest = value["data"]["latest"]
+					available = bool(latest and tuple(map(int, latest.split("."))) > tuple(map(int, actual.split("."))))
+					assert value["data"]["available"] is available, (side.name, actual, latest)
+					value["data"]["available"] = "<CHECKED>"
 			return (status, normal(value, side))
 		except ValueError:
 			pass
@@ -151,7 +167,8 @@ def actions(first):
 	other = tids[1] if len(tids) > 1 else task
 	qids = ids(first, "/api/v2/questions")
 	q = qids[0] if qids else 1
-	return [("POST", "/api/v2/tasks", {"title": "Equality task", "description": "made by the check", "importance": "high", "est": "30m"}),
+	# Without a progress plugin, older dashboards silently discard estimates and priority overrides.
+	return [("POST", "/api/v2/tasks", {"title": "Equality task", "description": "made by the check"}),
 	        ("PATCH", "/api/v2/tasks/%s" % task, {"title": "Edited title", "description": "edited text"}),
 	        ("POST", "/api/v2/tasks/%s/pause" % task, {}), ("POST", "/api/v2/tasks/%s/resume" % task, {}),
 	        ("POST", "/api/v2/tasks/%s/prioritize" % task, {}), ("POST", "/api/v2/tasks/%s/start" % other, {}),
@@ -165,9 +182,9 @@ def actions(first):
 	        ("POST", "/api/v2/agents/nobody/messages", {"body": "hello"}), ("POST", "/api/v2/nothing", {})]
 
 
-# Changes of the kit since the reference release that are not part of the dashboard split: the page assets (with their hash)
-# and the fast-copies line of the context panel. Printed, not counted.
-KNOWN = ("/v2/dashboard[2]", "/v2/assets/", ".page_version", ".fast_copies: only in second")
+# Page hashes and additive fields since the reference release are printed separately.
+KNOWN = ("/v2/dashboard[2]", "/v2/assets/", ".page_version", ".fast_copies: only in second",
+         ".display_question: only in second", ".running_models: only in second", ".progress_elapsed_seconds: only in second")
 
 
 def compare(first, second):

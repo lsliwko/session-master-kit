@@ -97,8 +97,8 @@ class Mcp(unittest.TestCase):
             self.assertEqual(t["inputSchema"]["required"], ["query"])
             self.assertFalse(t["inputSchema"]["additionalProperties"])
             self.assertEqual(t["inputSchema"]["properties"]["query"]["maxLength"], 512)
-        for kind, ops in (("code", ["q", "def", "outline", "callers", "callees", "uses", "hier", "show", "refs"]),
-                          ("docs", ["q", "section"])):
+        for kind, ops in (("code", ["q", "def", "outline", "callers", "callees", "uses", "hier", "show", "refs", "writers", "local"]),
+                          ("docs", ["q", "section", "toc", "tool", "usage", "decision", "local"])):
             tool = tools["search_" + kind]
             props = tool["inputSchema"]["properties"]
             self.assertEqual(props["op"]["enum"], ops)
@@ -117,6 +117,9 @@ class Mcp(unittest.TestCase):
         invalid += [("docs", {"op": "section", "file": path})
                     for path in (None, 1, "", " ", "x" * 513, "x\0y", "../a.md")]
         invalid += [("docs", {"q": "alias"}), ("docs", {"format": "text"})]
+        invalid += [("docs", {"op": "toc", "query": "../file"}), ("docs", {"op": "tool", "adapter": "a"}),
+                    ("docs", {"op": "decision", "since": "2026-02-30"}), ("code", {"op": "writers", "no_init": "true"}),
+                    ("docs", {"op": "local", "adapter": "../other"}), ("code", {"op": "local", "adapter": "unlisted"})]
         replies = self.serve(*(self.call("search_" + kind, {"query": "Alpha", **options}, i)
                                for i, (kind, options) in enumerate(invalid)))
         self.assertEqual(len(replies), len(invalid))

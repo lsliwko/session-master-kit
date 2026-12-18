@@ -38,6 +38,12 @@ def has(name):
 	return True
 
 
+def progress_plugin():
+	"""Return the enabled progress implementation selected by the host, if available."""
+	return next((r["task_progress"] for r in get("load_plugins", list)()
+	             if r.get("state") == "loaded" and "task_progress" in r), None)
+
+
 def submod(name):
 	"""The file module NAME of the kit folder (question_pictures, agent_messages, ...), loaded on first use."""
 	return up("_submod")(name)

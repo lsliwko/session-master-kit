@@ -22,9 +22,12 @@ def live_snapshot():
 	use the recorded statistics and compactions use an incremental transcript cache. Keys starting with "_" are for collect_snapshot(live)."""
 	def build():
 		"""Collect the live part and the context gauges from the recorded statistics."""
+		ticket = snapshot_cache.source_ticket()
 		live = _collect_live()
 		known = list((metrics_usage_rows._HOURLY_CACHE.get(30) or {}).get("agents") or [])	# agent rows the last full snapshot found in transcripts
-		return dict(live, context=snapshot_parts._context_part(live, live["_stats_rows"], known, quick=True)[0])
+		context, _, agents, compactions = snapshot_parts._context_part(live, live["_stats_rows"], known, quick=True)
+		snapshot_cache.publish_sources(ticket, agents, compactions)
+		return dict(live, context=context)
 	return _with_proc_table(build)
 
 
@@ -43,7 +46,8 @@ def _collect_live():
 	master_state = shared.M.owner_state(lock)
 	procs = []
 	active_agents = {}
-	for e in shared.M.read_procs():
+	registry = shared.M.read_procs()
+	for e in registry:
 		if e.get("archived"):
 			continue
 		st = shared.M.agent_state(e) if e.get("kind") == "agent" else ("RUNNING" if shared.M.proc_alive(e) else "DONE")
@@ -52,10 +56,31 @@ def _collect_live():
 				and "agent_path=" not in (e.get("what") or "")
 				and "registered by master.py brief" in (e.get("what") or "")):
 			st = "REGISTERED"
-		if e.get("agent") and shared.M.active_agent(e, st):
+		if st == "RUNNING" and e.get("kind") == "agent":
+			marker = shared.PC.latest_agent_status(shared.M.status_abspath(e.get("status")), decorated=True) or ""
+			report = marker.split()[1:2]
+			if e.get("worker_pid") and e.get("worker_lstart") and not e.get("worker_exit"):
+				identity = shared.M.owner_state(dict(pid=e["worker_pid"], lstart=e["worker_lstart"]))
+				if identity != "alive":
+					st = "STOPPED" if identity == "dead" else "UNKNOWN"
+			elif e.get("launcher_pid") and "worker_pid" in e and not e["worker_pid"] and not e.get("worker_exit"):
+				st = "REGISTERED"
+			if report and report[0] in ("BLOCKED", "STOPPED", "CANCELLED", "PAUSED", "WAITING", "IDLE"):
+				st = report[0]
+			elif e.get("worker_exit") or e.get("ended"):
+				st = "STOPPED"
+			elif e.get("idle"):
+				st = "IDLE"
+		active = e.get("agent") and shared.M.active_agent(e, st)
+		if active:
 			active_agents[e["agent"]] = e
 		if st == "DONE" and e.get("kind") == "agent" and e.get("status") and not shared.M.status_final(e.get("status")):
-			st = "DONE (no STATUS line)"	# marked done without a final STATUS line in its status file
+			line = shared.PC.latest_agent_status(shared.M.status_abspath(e["status"]), decorated=True) or ""
+			report = line.split()[1:2]
+			if report and report[0] in ("BLOCKED", "STOPPED", "CANCELLED", "FAILED", "PARTIAL", "HANDOFF", "DONE"):
+				st = report[0]
+			else:
+				st = "STOPPED" if e.get("worker_exit") else "DONE (no STATUS line)"
 		effort = e.get("launch_effort", e.get("brief_effort"))
 		procs.append({
 			**({"project_id": e.get("project_id", "home")} if shared.M.PROJECTS else {}),
@@ -63,6 +88,7 @@ def _collect_live():
 			"name": e.get("agent") or str(e.get("pid") or ""),
 			"owner": e.get("owner") or "",
 			"state": st,
+			**({"unassigned": True} if active and not e.get("tasks") else {}),
 			"what": e.get("what") or "",
 			**({"effort": effort} if effort else {}),
 			"status": e.get("status") or "",
@@ -76,10 +102,11 @@ def _collect_live():
 	stats_path = os.path.join(shared.M.STATE, "session-stats.jsonl")
 	stats_sig = snapshot_cache._file_sig(stats_path)
 	stats_rows = shared.reporting.jsonl(stats_path)
-	task_usage =task_tokens._collect_task_usage_by_id(stats_rows=stats_rows)
+	progress = task_tokens._load_task_progress_db([e for e in registry if e.get("kind") == "agent"])
+	task_usage = task_tokens._collect_task_usage_by_id(stats_rows=stats_rows)
 	dependencies = {}
-	open_tasks, tasks_detail = tasks._collect_tasks_detail(task_usage=task_usage, dependencies=dependencies, workers=active_agents.values())
-	recent_done_tasks = tasks._collect_recent_done_tasks(task_usage=task_usage)
+	open_tasks, tasks_detail = tasks._collect_tasks_detail(task_usage=task_usage, dependencies=dependencies, workers=active_agents.values(), progress=progress)
+	recent_done_tasks = tasks._collect_recent_done_tasks(task_usage=task_usage, progress=progress)
 	open_questions, questions_detail, other_questions = questions._collect_questions_detail(dependencies)
 	ledger = shared.ledger
 	events = ledger.ledger_events(False)
@@ -112,15 +139,27 @@ def _collect_live():
 		"open_questions": open_questions,
 		"questions_detail": questions_detail,
 		"other_questions": other_questions,
-		"file_locks": shared.M.read_file_locks(prune=True) if hasattr(shared.M, "read_file_locks") else {},
+		"file_locks": _live_file_locks(),
 		"task_loop": _task_loop_status(lock, master_state),
 		"_lock": lock, "_agents": active_agents, "_inbox": (inbox_posts, inbox_cur), "_stats_rows": stats_rows, "_stats_sig": stats_sig,
 	}
 
 
+def _live_file_locks():
+	"""Filter expired claims in memory without pruning the shared registry on GET."""
+	if not hasattr(shared.M, "read_file_locks"):
+		return {}
+	locks = shared.M.read_file_locks(prune=False)
+	dead = {pid for pid in {v.get("pid") for v in locks.values()} if pid and shared.M.owner_state({"pid": pid}) == "dead"}
+	return {k: v for k, v in locks.items() if v.get("pid") not in dead}
+
+
 def _task_loop_status(lock, master_state):
 	"""Show the configured project cap and current start or wait hints without running the watchdog."""
-	if not hasattr(shared.TP, "WAITING_PREFIX"):
+	if ("task-loop" not in getattr(shared.TP, "_smk_progress_commands", ("task-loop",))
+	        or not all(hasattr(shared.TP, attr) for attr in ("WAITING_PREFIX", "_loop_settings", "_loop_snapshot", "_short_error"))):
+		if any(r.get("name") == "task_progress" and r.get("state") == "disabled" for r in getattr(shared.M, "load_plugins", list)()):
+			return dict(max_parallel=0, label="no limit", reason="task loop disabled", hints=[])
 		return None
 	limit = shared.TP._loop_settings(shared.M.CONFIG)["max_parallel"]
 	status = {"max_parallel": limit, "label": str(limit) if limit else "no limit", "reason": None, "hints": []}
@@ -135,9 +174,8 @@ def _task_loop_status(lock, master_state):
 		api = SimpleNamespace(project_dir=shared.M.REPO, state_dir=shared.M.STATE,
 		                      state_path=lambda name: os.path.join(shared.M.STATE, "plugins", "task_progress", name))
 		try:
-			if not any(p["name"] == "task_progress" and p["state"] == "loaded" for p in shared.M.load_plugins()):
-				return dict(status, reason="task loop disabled")
 			reason, lines = shared.TP._loop_snapshot(api, shared.M, lock, watchdog=False)
+			status["warnings"] = [line for line in lines if line.startswith(getattr(shared.TP, "WARNING_PREFIX", "task loop warning: "))]
 			status.update(reason=reason, hints=[line for line in lines if line.startswith(shared.TP.WAITING_PREFIX)
 			                                    or line.startswith("task loop: ") and " now IN PARALLEL " in line])
 		except Exception as ex:

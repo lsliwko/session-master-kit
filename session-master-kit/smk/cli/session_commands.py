@@ -127,6 +127,17 @@ def cmd_event_hook(name, a):
 	sys.exit(signals.run_hook(name))
 
 
+def cmd_command_audit(name, args):
+	"""Summarize retained command and permission events without changing the log."""
+	import json
+	from smk.usage import command_audit
+	if args not in ([], ["--json"]):
+		return table.NO_MATCH
+	report = command_audit.summary(home.STATE)
+	report["enabled"] = home.CONFIG.get("command_audit") is True
+	print(json.dumps(report) if args else command_audit.format_report(report))
+
+
 def cmd_caffeine(name, a):
 	"""caffeine [MINUTES|stop|status]: the keep-awake process of the master."""
 	x = a[0] if a else "60"

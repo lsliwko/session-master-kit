@@ -141,6 +141,8 @@ def recent_files(e, n=3):
 def _looks_finished(p):
 	"""Recognize a terminal status or a complete legacy report."""
 	line = PC.latest_agent_status(status_abspath(p), decorated=True)
+	if line and re.match(r"^STATUS: BLOCKED\b", line):
+		return True	# A reported blocker needs attention, not a missing-status close suggestion.
 	if line and (STATUS_FINAL.match(line) or not line.startswith("STATUS:") or line.startswith("STATUS: HANDOFF")):
 		return bool(STATUS_FINAL.match(line))
 	lines = [l.strip() for l in _status_lines(p) if l.strip()]
@@ -220,10 +222,21 @@ def unregistered_status_files(hours=24, *, procs=None, include_old_registered=Fa
 			continue
 		out.append((p, t, now - t > 3600, "NO STATUS LINE" if es else "UNREGISTERED"))
 	return sorted(out, key=lambda x: (-x[1], x[0]))
+
+
+def clean_status_path(path):
+	"""Remove surrounding brief markup without splitting quoted paths at spaces."""
+	if not isinstance(path, str):
+		return path
+	clean = path.strip().lstrip("([{<`'\"").rstrip(")]}>`'\"").strip()
+	return clean if clean.endswith(".md") else path
+
+
 def status_res():
 	"""(after 'Status file:', anywhere) regexes for <status_dir>/<job>.md in a brief (TOOLING["status_dir"])."""
 	sd = re.escape(home.TOOLING.get("status_dir", "docs/agent-status").strip("/"))
-	return (re.compile(r"[Ss]tatus file:?\s*`?((?:\S+/)?" + sd + r"/[\w.\-]+\.md)"), re.compile(r"((?:\S+/)?" + sd + r"/[\w.\-]+\.md)"))
+	path = r"""((?:[^\s`"'(\[{<]+/)?""" + sd + r"/[\w.\-]+\.md)"
+	return re.compile(r"""(?i)status file:?\s*[`"'(\[{<]*""" + path), re.compile(path)
 
 
 def briefs_dir():

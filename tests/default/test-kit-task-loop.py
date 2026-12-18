@@ -80,7 +80,7 @@ class Settings(unittest.TestCase):
 		self.assertEqual(tp._loop_settings({}), {"max_parallel": 0, "stop_gap_seconds": 30, "inbox_gap_seconds": 120,
 		                                         "interval_seconds": 30, "stall_seconds": 1200, "repeat_seconds": 1800,
 		                                         "completion_quiet_seconds": 300, "completion_nudges": True,
-		                                         "unhandled_answer_seconds": 600})
+		                                         "unhandled_answer_seconds": 600, "keep_awake": True})
 		self.assertEqual(tp._loop_settings(None)["max_parallel"], 0)
 
 	def test_overrides_and_invalid(self):
@@ -234,9 +234,9 @@ class Reconcile(unittest.TestCase):
 
 	def test_master_status_text_after_agent_start(self):
 		"""Agent started T120, the master wrote a status text, the agent finished -> idle."""
-		tp.upsert_task_progress(self.conn, 120, state="in_progress", actor="job-f", now=100)
+		tp.upsert_task_progress(self.conn, 120, state="in_progress", actor="job-f", origin="agent", owner_run="run", now=100)
 		tp.upsert_task_progress(self.conn, 120, actor="master", note="fixed in clone", now=200)
-		self.procs.write_text(json.dumps([{"kind": "agent", "agent": "job-f", "tasks": [120], "done": True}]))
+		self.procs.write_text(json.dumps([{"kind": "agent", "agent": "job-f", "run_id": "run", "tasks": [120], "done": True}]))
 		self.assertEqual(tp.reconcile_owners(self.conn, str(self.procs), str(self.dir), now=300), [120])
 		self.assertEqual(self.state(120)[0], "idle")
 
@@ -251,18 +251,18 @@ class Reconcile(unittest.TestCase):
 
 	def test_linked_agent_still_running_kept(self):
 		"""Another linked agent still runs: kept."""
-		tp.upsert_task_progress(self.conn, 8, state="in_progress", actor="job-f", now=100)
+		tp.upsert_task_progress(self.conn, 8, state="in_progress", actor="job-f", origin="agent", owner_run="run", now=100)
 		tp.upsert_task_progress(self.conn, 8, actor="master", note="x", now=200)
-		self.procs.write_text(json.dumps([{"kind": "agent", "agent": "job-f", "tasks": [8], "done": True},
+		self.procs.write_text(json.dumps([{"kind": "agent", "agent": "job-f", "run_id": "run", "tasks": [8], "done": True},
 		                                  {"kind": "agent", "agent": "job-g", "tasks": [8]}]))
 		self.assertEqual(tp.reconcile_owners(self.conn, str(self.procs), str(self.dir), now=300), [])
 
 	def test_corrupt_registry_entries(self):
-		"""Non-dict entries and a non-list `tasks` field do not break the reconcile."""
+		"""An invalid registry and a name without a run ID cannot prove ownership."""
 		tp.upsert_task_progress(self.conn, 9, state="in_progress", actor="job-f", now=100)
 		self.procs.write_text(json.dumps([1, "x", None, {"kind": "agent", "agent": "job-x", "tasks": 5},
 		                                  {"kind": "agent", "agent": "job-f", "tasks": [9], "done": True}]))
-		self.assertEqual(tp.reconcile_owners(self.conn, str(self.procs), str(self.dir), now=300), [9])
+		self.assertEqual(tp.reconcile_owners(self.conn, str(self.procs), str(self.dir), now=300), [])
 
 
 class Hooks(unittest.TestCase):

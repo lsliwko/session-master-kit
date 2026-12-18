@@ -23,7 +23,7 @@ import check_project_layouts as L  # noqa: E402
 MIN_EVENTS = 2000
 COMMANDS = 2800
 CATS = ["art", "code", "docs", "test"]
-_DUR = re.compile(r"\b\d+(\.\d+)?(ms|s|m|h|min)\b|\b[0-9a-f]{32}\b")
+_DUR = re.compile(r"\b\d+(\.\d+)?(ms|s|m|h|min)\b|(?<=median time to close )\d+(?:\.\d+)? h\b|\b[0-9a-f]{32}\b")
 
 
 def _n(text, base):

@@ -1,17 +1,20 @@
 """Foreground agent jobs, loaded by master.py with the kit module bound as M."""
 import argparse
+import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
 from smk.base import timefmt
+from smk.agents import launch, results, status_files
 
 
-def _ground_rules(outputs):
+def _ground_rules(outputs, override):
 	"""Read the configured rules and leave a blank line before the brief."""
 	default = Path(M.KIT_DIR) / "templates" / "agent-ground-rules.md"
-	setting = M.CONFIG.get("agent_ground_rules", str(default))
+	setting = override or M.CONFIG.get("agent_ground_rules", str(default))
 	if setting is False:
 		return b""
 	if not isinstance(setting, str) or not setting.strip():
@@ -50,27 +53,37 @@ def _record(job, fields, reopen=False, new_run=False, expected_run=None):
 		if entry is None or (expected_run and entry.get("run_id") != expected_run):
 			raise ValueError(f"agent record for {job} changed during the run")
 		if reopen:
-			path = Path(M.status_abspath(entry.get("status")) or Path(fields["work_dir"]) / "status.md")
+			path = Path(M.status_abspath(fields.get("status") or entry.get("status")) or Path(fields["work_dir"]) / "status.md")
 			path.parent.mkdir(parents=True, exist_ok=True)
-			M._append_agent_restart(path)
-			entry["status"] = str(path)
+			last = M.PC.latest_agent_status(path, decorated=True) or ""
+			if (fields.get("job_kind") != "sweep" or path.exists()) and not last.endswith("Follow-up started."):
+				M._append_agent_restart(path)
+			fields["status"] = str(path)
 			for key in list(entry):
 				if key.startswith("done") or key in ("ended", "final", "orphaned", "archived", "finished", "finished_tokens",
-				                                      "announced", "reported", "reporting"):
+				                                      "announced", "reported", "reporting", "held", "held_status", "released"):
 					del entry[key]
 		if new_run:
 			pid = M.session_pid()
+			for key in ("worker_seconds", "worker_tokens", "model_id"):
+				entry.pop(key, None)
 			entry.update(added=timefmt.format_local(), run_id=os.urandom(12).hex(),
 			             pid=pid, lstart=M.proc_start_time(pid))
 		entry.update(fields)
+		model = entry.get("observed_model") or entry.get("requested_model")
+		if model and entry.get("what"):
+			entry["what"] = re.sub(r"(registered by master\.py brief, model )[^()]+\)",
+			                       lambda match: match[1] + model + ")", entry["what"])
 		M.write_procs(rows)
 		return entry
 
 
-def _startup_lines(log, proc):
+def _startup_lines(log, proc, deadline):
 	"""Yield complete startup lines as Codex writes them to its combined log."""
 	while True:
 		running = proc.poll() is None
+		if running and time.monotonic() >= deadline:
+			raise subprocess.TimeoutExpired(proc.args, 0)
 		start = log.tell()
 		line = log.readline()
 		if line.endswith(b"\n") or (line and not running):
@@ -86,22 +99,26 @@ def _run_stats(provider, log):
 	"""Count commands and searches in this invocation's log using the index usage classifier."""
 	count_call = M._submod("index_use").count_call
 	counts = dict(cli=0, mcp=0, greps=0, whole_reads=0)
-	commands = 0
+	commands = line_reads = 0
 	with log.open(encoding="utf-8", errors="replace") as lines:
 		tokens = provider.agent_tokens(lines)
 		lines.seek(0)
 		for tool, args in provider._agent_calls(lines):
 			commands += tool == "Bash"
+			line_reads += "sed -n" in args.get("command", "")
 			count_call(counts, tool, args)
-	return dict(tokens=tokens, commands=commands, index_searches=counts["cli"] + counts["mcp"], greps=counts["greps"])
+		lines.seek(0)
+		return dict(provider._agent_metrics(lines), tokens=tokens, commands=commands, line_reads=line_reads,
+		            index_searches=counts["cli"] + counts["mcp"], greps=counts["greps"])
 
 
-def _launch_selection(opts, provider, brief, registered):
+def _launch_selection(opts, provider, brief, registered, kind):
 	"""Resolve explicit launch options, a matching brief, and applicable tier defaults in that order."""
 	pid = provider.NAME
 	settings = M.P.saved_settings(M.STATE, M.CONFIG)
 	brief_model, brief_effort = None, None
-	if registered.get("brief_model") and registered.get("provider") in (None, pid):
+	if registered.get("brief_model") and registered.get("provider") in (None, pid) and (
+	        not registered.get("agent_run") or registered.get("brief_effort") is not None):
 		brief_model, brief_effort = registered["brief_model"], registered.get("brief_effort")
 	# A prior run may have recorded only the model. An empty effort still means explicit Auto.
 	if brief_effort is None:
@@ -112,13 +129,13 @@ def _launch_selection(opts, provider, brief, registered):
 			if M.P.infer_provider_from_model(model) in (None, pid):
 				hint = M.BRIEF_EFFORT_LINE.match(text, line.end() + 1)
 				brief_model, brief_effort = model, hint[1] if hint else ""
-	requested = opts.model or "mid"
+	requested = opts.model or launch.kind_tier(kind, M.CONFIG)
 	model = brief_model if brief_model and not opts.model else M.P.resolve_model_tier(requested, pid, M.CONFIG, settings)
 	if opts.effort is not None or model == brief_model:
 		effort = M.P.validate_effort(pid, model, opts.effort if opts.effort is not None else brief_effort)
 	else:
 		effort = M.P.model_tier_efforts(M.CONFIG, settings).get(pid, {}).get(requested.strip().lower(), "")
-	return (model if opts.model or brief_model or effort else None), effort
+	return (model if opts.model or brief_model or effort or kind or pid == "gemini" else None), effort
 
 
 def _run(opts, queued=()):
@@ -130,30 +147,46 @@ def _run(opts, queued=()):
 	if source_run and (source_run != entry.get("run_id") or entry.get("launcher_pid") != os.getpid() or entry.get("archived")):
 		raise ValueError(f"agent record for {opts.job} changed before the follow-up")
 	previous = entry.get("agent_run") if follow_up else None
-	session = None
-	if follow_up:
-		if not previous:
-			raise ValueError(f"no earlier run of {opts.job}")
-		session = entry.get("agent_id")
-		if not session:
-			raise ValueError(f"the earlier run of {opts.job} has no session id")
 	name = previous["provider"] if previous else opts.provider or "gpt"
 	provider = M.P.get_provider(M.P.canonical_provider(name))
 	if not provider:
 		raise ValueError(f"unknown provider: {name}")
-	key = entry.get("project_id") or (M.project_for_tasks(M.infer_tasks(opts.job)[0]) if M.PROJECTS else "home")
+	if opts.provider and M.P.canonical_provider(opts.provider) != provider.NAME:
+		raise ValueError("provider conflicts with saved session")
+	cache = Path(M._work_root() or Path(M.STATE) / "agents")
+	work = Path(entry.get("work_dir") or opts.work_dir or cache / opts.job).expanduser().absolute()
+	if previous:
+		work = Path(previous["work"])
+	if opts.work_dir and opts.work_dir.expanduser().resolve() != work.resolve():
+		raise ValueError("work directory conflicts with registered job")
+	saved = entry
+	if follow_up and not previous:
+		if not (opts.provider and opts.work_dir and hasattr(provider, "_recover_session")):
+			raise ValueError(f"no earlier run of {opts.job}")
+		saved = launch.import_session(provider, work)
+	session = saved.get("agent_id") if follow_up else None
+	if follow_up and not session:
+		raise ValueError(f"the earlier run of {opts.job} has no session id")
+	warning = M._submod("provider_quota").login_warning(M.STATE, provider.NAME)
+	if warning:
+		raise ValueError(f"{provider.NAME}: {warning}")
+	if not math.isfinite(opts.limit * 60) or opts.limit <= 0:
+		raise ValueError("--limit requires a positive number of minutes")
+	tasks = launch.tasks_for(opts.job, opts.task, entry, follow_up)
+	key = M.project_for_tasks(tasks, entry.get("project_id"))
+	if entry.get("project_id", key) != key:
+		raise ValueError("task assignment conflicts with registered project")
 	if M.PROJECTS and M.PROJECTS.selected and key != M.PROJECTS.selected:
 		raise ValueError("project conflicts with registered job")
 	target = M.PROJECTS.folder(key) if M.PROJECTS else M.PROJECT
-	root = Path(previous["root"]) if previous else (opts.root or Path(target)).expanduser().absolute()
+	saved_root = (previous or saved).get("root") if follow_up else None
+	root = Path(saved_root or opts.root or target).expanduser().absolute()
 	if M.PROJECTS and (M.PROJECTS.of(str(root)) or "home") != key:
 		raise ValueError("working directory conflicts with registered project")
 	if not root.is_dir():
 		raise ValueError(f"no working directory: {root}")
 	brief = ("\n\n".join(row["text"] for row in queued).encode("utf-8") if queued else
 	         opts.brief.expanduser().read_bytes())
-	cache = Path(M._work_root() or Path(M.STATE) / "agents")
-	work = Path(previous["work"]) if previous else Path(entry.get("work_dir") or cache / opts.job).expanduser().absolute()
 	index = Path(previous["index"]) if previous else Path(M.P.env_rag_dir() or Path(M.STATE) / "rag").expanduser().absolute()
 	if M.PROJECTS:
 		index = Path(M.PROJECTS.index(key))
@@ -163,90 +196,167 @@ def _run(opts, queued=()):
 			header = M.PROJECTS.instructions(key).encode()
 			if not brief.startswith(header):
 				brief = header + brief
-	prompt, report = work / "prompt.md", work / "report.md"
-	if previous:
-		model, effort = entry.get("observed_model") or entry.get("requested_model"), entry.get("observed_effort")
+	text = brief.decode("utf-8-sig", errors="replace")
+	named = status_files.status_res()[0].search(text)
+	status = status_files.clean_status_path(entry.get("status"))
+	if opts.status:
+		if status and Path(M.status_abspath(status)).resolve() != opts.status.resolve():
+			raise ValueError("status file conflicts with registered job")
+		status = str(opts.status.absolute())
+	if named and not previous and not status:
+		status = named[1]
+		status_dir = Path(M.REPO, M.TOOLING.get("status_dir", "docs/agent-status")).resolve()
+		if Path(M.status_abspath(status)).resolve().parent != status_dir:
+			raise ValueError("brief status file is outside the configured status directory")
+	if not status and provider.NAME == "gemini":
+		status = os.path.join(M.TOOLING.get("status_dir", "docs/agent-status"), opts.job + ".md")
+	launch.check_copy(text, target, root, work, index, status, opts.job)
+	prompt = provider._next_prompt(work) if hasattr(provider, "_next_prompt") else work / "prompt.md"
+	report = work / "report.md"
+	if follow_up:
+		kind = saved.get("job_kind") or entry.get("job_kind")
+		model = saved.get("observed_model") or saved.get("requested_model")
+		effort = saved.get("observed_effort")
+		if not previous:
+			if not model:
+				settings = M.P.saved_settings(M.STATE, M.CONFIG)
+				model = M.P.resolve_model_tier(launch.kind_tier(kind, M.CONFIG), provider.NAME, M.CONFIG, settings)
+			effort = M.P.validate_effort(provider.NAME, model, effort)
 	else:
-		model, effort = _launch_selection(opts, provider, brief, entry)
+		kind = opts.kind or (None if entry.get("agent_run") else entry.get("job_kind"))
+		model, effort = _launch_selection(opts, provider, brief, entry, kind)
 		brief_text = brief.decode("utf-8-sig", errors="replace")
 		launch_text, limit = M._brief_run_context(brief_text, provider.NAME, model, entry.get("context_limit"))
 		if launch_text != brief_text:
 			brief = launch_text.encode("utf-8")
+	brief_text = "" if follow_up else brief.decode("utf-8-sig", errors="replace")
+	if not kind:
+		_, _, kind = M._submod("agent_metadata").Sources().resolve(
+			dict(agent=opts.job, provider=provider.NAME, model=model), entry, prompt=brief_text, use_transcript=False)
+	kind = kind or "code"
+	launch.check_model(provider.NAME, kind, model)
 	config = {"agent_sandbox": {provider.NAME: previous["sandbox"]}} if previous else M.CONFIG
-	args = provider.agent_command(config, str(root), str(work), str(index), str(report), model, None if previous else effort)
-	sandbox = "off" if args[args.index("--sandbox") + 1] == "danger-full-access" else "workspace"
+	if opts.workspace:
+		config = {"agent_sandbox": {"gpt": "workspace"}}
+	args = provider.agent_command(config, str(root), str(work), str(index), str(report), model, None if follow_up else effort)
+	if opts.provider_arg:
+		args = provider._agent_extra(args, opts.provider_arg)
+	sandbox = "default"
+	if "--sandbox" in args:
+		sandbox = "off" if args[args.index("--sandbox") + 1] == "danger-full-access" else "workspace"
 	if session:
 		args = provider._agent_resume(args, session, effort)
-	executable = M.PC.find_program(args[0])
+	executable = provider._find_agy_bin() if provider.NAME == "gemini" else M.PC.find_program(args[0])
 	if not executable:
 		raise ValueError(f"{args[0]} not found on PATH")
 	log = work / (args[0] + ".log")
 	outputs = {p.resolve() for p in (prompt, report, log)}
-	if previous:
-		outputs.add(Path(M.status_abspath(entry.get("status")) or work / "status.md").resolve())
+	if provider.NAME == "gemini":
+		outputs.update((work / name).resolve() for name in ("agy.json", "agy.err"))
+	if follow_up or status:
+		status_path = Path(M.status_abspath(status) or work / "status.md").resolve()
+		if status_path in outputs:
+			raise ValueError("status file conflicts with a job output")
+		outputs.add(status_path)
+	if opts.runs_log:
+		if opts.runs_log.resolve() in outputs:
+			raise ValueError("runs log conflicts with a job output")
+		outputs.add(opts.runs_log.resolve())
 	if not queued and opts.brief.expanduser().resolve() in outputs:
 		raise ValueError("brief file conflicts with a job output")
-	rules = b"" if follow_up else _ground_rules(outputs)
+	rules = b"" if follow_up else _ground_rules(outputs, opts.ground_rules)
+	before = launch.check_quota(provider.NAME)
 	work.mkdir(parents=True, exist_ok=True)
 	index.mkdir(parents=True, exist_ok=True)
-	try:	# keep the earlier run's selected files before the report and log are cleared; never blocks the launch
-		M._submod("job_results").keep_run(opts.job, work)
-	except (OSError, ValueError) as exc:
-		print(f"results: earlier run not kept: {exc}", file=sys.stderr)
+	if status:
+		Path(M.status_abspath(status)).parent.mkdir(parents=True, exist_ok=True)
+	# Never overwrite an earlier report if its results could not be saved.
+	M._submod("job_results").keep_run(opts.job, work)
 	env = _environment(root, work, index)
 	if M.PROJECTS:
 		env["SESSION_MASTER_PROJECT_ID"] = key
 		env["SESSION_MASTER_RAG_DIR"] = M.PROJECTS.rag
 	M.P.write_atomic(str(prompt), rules + brief)
-	M.P.write_atomic(str(report), b"")
+	if provider.NAME == "gemini":
+		if report.is_file():
+			report.replace(work / ("report-" + os.urandom(6).hex() + ".md"))
+	else:
+		M.P.write_atomic(str(report), b"")
 	M.P.write_atomic(str(log), b"")
-	brief_text = "" if previous else brief.decode("utf-8-sig", errors="replace")
-	kind = entry.get("job_kind")
-	if not kind:
-		_, _, kind = M._submod("agent_metadata").Sources().resolve(
-			dict(agent=opts.job, provider=provider.NAME, model=model), entry, prompt=brief_text, use_transcript=False)
+	pid = M.session_pid()
+	owner = entry.get("owner") or (M.session_owner_name(pid) if pid else "master")
 	if not entry:
-		M.agent_add(M.session_owner_name(M.session_pid()), opts.job, f"foreground agent {opts.job}", None,
+		M.agent_add(owner, opts.job, f"foreground agent {opts.job}", status, tasks=tasks,
 		            quiet=True, work_dir=str(work), provider=provider.NAME, model=model, job_kind=kind, prompt=brief_text)
-	launch = dict(provider=provider.NAME, root=str(root), work=str(work), index=str(index), sandbox=sandbox)
+	details = dict(provider=provider.NAME, root=str(root), work=str(work), index=str(index), sandbox=sandbox)
 	context = {"context_limit": limit} if not follow_up and (limit or entry.get("context_limit")) else {}
-	run = _record(opts.job, dict(agent_run=launch, provider=provider.NAME, work_dir=str(work), log=str(log),
-	                            agent_id=session, requested_model=model, observed_model=model if previous else None,
+	run = _record(opts.job, dict(agent_run=details, owner=owner, tasks=tasks, status=status, worker_rc=None, provider=provider.NAME, work_dir=str(work), log=str(log),
+	                            agent_id=session, requested_model=model, observed_model=model if follow_up or provider.NAME == "gemini" else None,
 	                            launcher_pid=os.getpid(), launcher_lstart=M.proc_start_time(os.getpid()),
 	                            worker_pid=None, worker_lstart=None, worker_exit=None, followup_from=source_run,
-	                            observed_effort=effort, launch_effort=effort, **context, **({"job_kind": kind} if kind else {})),
-	              reopen=follow_up or bool(entry.get("agent_run")), new_run=True,
+	                            observed_effort=effort, launch_effort=effort, job_kind=kind, **context),
+	              reopen=follow_up or bool(entry.get("agent_run") or entry.get("done") or (entry and status_files.status_final(status))),
+	              new_run=True,
 	              expected_run=entry.get("run_id"))["run_id"]
 	M.PC.lower_priority()
 	started = time.monotonic()
-	with prompt.open("rb") as src, log.open("wb") as out, log.open("rb") as tail:
-		with subprocess.Popen([os.path.abspath(executable), *args[1:]], cwd=root, env=env, stdin=src,
-		                      stdout=out, stderr=subprocess.STDOUT) as proc:
-			try:
-				_record(opts.job, dict(worker_pid=proc.pid, worker_lstart=M.proc_start_time(proc.pid)), expected_run=run)
-				observed = provider._agent_startup(_startup_lines(tail, proc))
-				if observed:
+	if hasattr(provider, "_run_agent"):
+		def record(**fields):
+			"""Record worker identity and observed metadata for this run only."""
+			if fields.get("worker_pid"):
+				fields["worker_lstart"] = M.proc_start_time(fields["worker_pid"])
+			_record(opts.job, fields, expected_run=run)
+
+		rc, observed, stats = provider._run_agent([os.path.abspath(executable), *args[1:]], root, env, prompt, report, log,
+		                                        M.status_abspath(status), kind, session, record, opts.limit, launch.check_quota)
+		provider._agent_quota(stats, before, "before")
+	else:
+		observed = {}
+		deadline = started + opts.limit * 60
+		with prompt.open("rb") as src, log.open("wb") as out, log.open("rb") as tail:
+			with subprocess.Popen([os.path.abspath(executable), *args[1:]], cwd=root, env=env, stdin=src,
+			                      stdout=out, stderr=subprocess.STDOUT, **M.PC.group_kwargs()) as proc:
+				try:
+					_record(opts.job, dict(worker_pid=proc.pid, worker_lstart=M.proc_start_time(proc.pid)), expected_run=run)
+					observed = provider._agent_startup(_startup_lines(tail, proc, deadline))
+					observed.pop("root", None)
 					if session and observed.get("agent_id", session) != session:
-						raise ValueError("provider reported a different session on resume")
-					if not model and observed.get("observed_model"):
-						observed["requested_model"] = observed["observed_model"]
-					_record(opts.job, observed, expected_run=run)
-				rc = proc.wait()
-			except BaseException:
-				if proc.poll() is None:
-					proc.kill()
-				raise
-	ended = _record(opts.job, dict(worker_exit=time.time()), expected_run=run)
+						if proc.poll() is None:
+							M.PC.kill_tree(proc)
+						print("codex: provider reported a different session on resume", file=sys.stderr)
+						observed = {}
+						rc = 1
+					else:
+						if not model and observed.get("observed_model"):
+							observed["requested_model"] = observed["observed_model"]
+						if observed:
+							_record(opts.job, observed, expected_run=run)
+						rc = proc.wait(timeout=max(0, deadline - time.monotonic()))
+				except subprocess.TimeoutExpired:
+					M.PC.kill_tree(proc)
+					print("codex: time limit reached, stopped process group", file=sys.stderr)
+					rc = 124
+				except BaseException:
+					if proc.poll() is None:
+						M.PC.kill_tree(proc)
+					raise
+		stats = _run_stats(provider, log)
+		stats["status"] = "TIMEOUT" if rc == 124 else "FAILED" if rc else "SUCCESS"
 	seconds = round(time.monotonic() - started, 3)
-	stats = _run_stats(provider, log)
 	tokens = stats["tokens"]
-	row = dict(stats, project_id=key, job=opts.job, kind=kind, provider=provider.NAME,
+	ended = _record(opts.job, dict(worker_exit=time.time(), worker_rc=rc, worker_seconds=seconds, worker_tokens=tokens), expected_run=run)
+	if hasattr(provider, "_agent_quota"):
+		provider._agent_quota(stats, launch.quota_snapshot(provider.NAME), "after")
+	row = dict(stats, ended=timefmt.format_utc(ended["worker_exit"]), run_id=run, owner=owner, tasks=tasks, project_id=key, job=opts.job, kind=kind, provider=provider.NAME,
 	           model=observed.get("observed_model", model), effort=observed.get("observed_effort", effort),
 	           seconds=seconds, exit=rc, follow_up=follow_up, session=observed.get("agent_id", session))
 	with open(M.GUARD, "a+") as guard:
 		M.lock_ex(guard)
-		M.PC.state_files().append_jsonl(Path(M.STATE) / "agent-runs.jsonl", [row])
-	print(f"{args[0]} exit {rc}, {tokens if tokens is not None else 'unknown'} tokens")
+		history = Path(M.STATE) / "agent-runs.jsonl"
+		M.PC.state_files().append_jsonl(history, [row])
+		if opts.runs_log and opts.runs_log.resolve() != history.resolve():
+			M.PC.state_files().append_jsonl(opts.runs_log, [row])
+	print(f"{args[0]} exit {rc}, {tokens if tokens is not None else 'unknown'} tokens, {seconds:.3f} seconds")
 	if report.is_file():
 		print(report.read_text(encoding="utf-8", errors="replace"), end="")
 	return rc, ended
@@ -277,7 +387,7 @@ def _run_chain(opts):
 		entry = messages._entry(opts.job) or {}
 		if entry.get("launcher_pid") == os.getpid():
 			run = entry["run_id"]
-			_record(opts.job, dict(worker_exit=time.time()), expected_run=run)
+			_record(opts.job, dict(worker_exit=time.time(), worker_rc=1), expected_run=run)
 			pending = messages.pending_followups(opts.job, run)
 			if entry.get("followup_from"):
 				pending.extend(messages.pending_followups(opts.job, entry["followup_from"]))
@@ -286,17 +396,33 @@ def _run_chain(opts):
 	finally:
 		entry = messages._entry(opts.job) or {}
 		if entry.get("launcher_pid") == os.getpid():
-			_record(opts.job, dict(launcher_pid=None), expected_run=entry["run_id"])
+			entry = _record(opts.job, dict(launcher_pid=None), expected_run=entry["run_id"])
+			path = M.status_abspath(entry.get("status"))
+			done = re.match(r"STATUS: DONE\b", M.PC.latest_agent_status(path, decorated=True) or "")
+			sweep = entry.get("job_kind") == "sweep" and not (path and os.path.exists(path))
+			if entry.get("worker_rc") == 0 and not entry.get("archived") and (done or sweep):
+				results.finish_agent(opts.job, "status file" if done else "agent-done", decorated=True, expected=entry,
+				                     model=entry.get("observed_model") or entry.get("requested_model"),
+				                     provider=entry["provider"], kind=entry["job_kind"], tokens=entry.get("worker_tokens"))
 
 
 def main(argv):
 	"""Parse agent-run arguments and report configuration and launch errors without a traceback."""
 	parser = argparse.ArgumentParser(prog="master.py agent-run", allow_abbrev=False,
-	                                 usage="%(prog)s JOB BRIEF_FILE [--provider P] [--model M] [--effort LEVEL] [--root DIR]\n"
+	                                 usage="%(prog)s JOB BRIEF_FILE [--provider P] [--model M] [--effort LEVEL] [--root DIR] [--task N] [--kind K] [--limit MINUTES]\n"
 	                                       "       %(prog)s --follow-up JOB TEXT_FILE")
 	parser.add_argument("job", metavar="JOB")
 	parser.add_argument("brief", type=Path, metavar="BRIEF_FILE")
 	parser.add_argument("--follow-up", action="store_true")
+	parser.add_argument("--task")
+	parser.add_argument("--kind")
+	parser.add_argument("--limit", type=float, default=180)
+	parser.add_argument("--work-dir", type=Path)
+	parser.add_argument("--status", type=Path)
+	parser.add_argument("--ground-rules")
+	parser.add_argument("--workspace", action="store_true", help="require the Codex workspace sandbox")
+	parser.add_argument("--runs-log", type=Path, help="also append each run to this JSONL file")
+	parser.add_argument("--provider-arg", action="append", default=[], help="one additional provider argument")
 	parser.add_argument("--provider")
 	parser.add_argument("--model")
 	parser.add_argument("--effort")
@@ -305,7 +431,7 @@ def main(argv):
 	M.check_job_name(opts.job)
 	if opts.job == "." or "/" in M.PC.posix_path(opts.job) or ":" in opts.job:
 		parser.error("invalid job name")
-	if opts.follow_up and any(v is not None for v in (opts.provider, opts.model, opts.effort, opts.root)):
+	if opts.follow_up and any(v is not None for v in (opts.model, opts.effort, opts.root, opts.task, opts.kind)):
 		parser.error("--follow-up uses the earlier run's provider, model, effort and working directory")
 	try:
 		locks = Path(M.STATE) / "agent-run-locks"
@@ -314,5 +440,8 @@ def main(argv):
 			if not M.lock_try(lock):
 				raise ValueError(f"job {opts.job} is still running")
 			return _run_chain(opts)
+	except launch.QuotaRefused as exc:
+		print(f"agent-run: {exc}", file=sys.stderr)
+		return 4
 	except (OSError, ValueError) as exc:
 		parser.error(str(exc))

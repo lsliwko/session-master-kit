@@ -247,7 +247,8 @@ class Runner:
 			os.makedirs(os.path.join(kit, "docs", "agent-status"), exist_ok=True)
 			env = self.sandbox_env(work)
 			py = sys.executable if os.name == "nt" else shutil.which("python3", path=env["PATH"]) or sys.executable
-			cmd = [py] + flags + [os.path.join(kit, "tests", self.folder, name)] + [kit if a == "$P" else a for a in args]
+			cmd = [py] + flags + [os.path.join(HERE, "guard_signals.py"), os.path.join(kit, "tests", self.folder, name)]
+			cmd += [kit if a == "$P" else a for a in args]
 			logf = open(os.path.join(work, "out.txt"), "wb")
 			try:
 				proc = subprocess.Popen(cmd, cwd=kit, env=env, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT,

@@ -22,19 +22,10 @@ sys.path.pop(0)
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.join(os.path.dirname(__file__), ".."))
 KIT = os.path.join(ROOT, "session-master-kit")
-WATCH = tkit.kit_path("index-watch", folder=KIT)
+pid_alive = tkit.load("platform_compat").pid_alive
 ENV_DROP = ("SESSION_MASTER_PROJECT_DIR", "CLAUDE_PROJECT_DIR", "GEMINI_PROJECT_DIR", "CODEX_PROJECT_DIR", "SESSION_MASTER_DIR",
             "CLAUDE_MASTER_DIR", "GEMINI_MASTER_DIR", "CODEX_MASTER_DIR", "CLAUDE_RAG_DIR", "CODE_SEARCH_DB", "SESSION_MASTER_SEARCH_VIA",
             "SMK_SEARCH_NO_METRICS", "MASTER_NO_PLUGINS")
-
-
-def pid_alive(pid):
-    """True when process PID is running."""
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
 
 
 class Watch(unittest.TestCase):
@@ -46,6 +37,8 @@ class Watch(unittest.TestCase):
         self.proj = os.path.join(self.tmp, "proj")
         os.makedirs(os.path.join(self.proj, "docs"))
         os.makedirs(os.path.join(self.proj, ".claude"))
+        self.script = tkit.kit_path("index-watch", root=self.tmp)
+        tkit.copy_kit(os.path.dirname(self.script), KIT)
         self.write("docs/a.md", "# Alpha\n\nalpha original text\n")
         self.write("src.py", "def first_function():\n    return 1\n")
         self.state = os.path.join(self.tmp, "state")
@@ -57,15 +50,12 @@ class Watch(unittest.TestCase):
     def tearDown(self):
         """Stop the watcher (and kill a leftover process) and remove the temp project."""
         self.watch("stop")
-        pids = set(self.pids) | {self.state_rec().get("pid")}
-        pids.discard(None)
         end = time.time() + 20
-        while time.time() < end and any(pid_alive(p) for p in pids):
+        while time.time() < end and any(pid_alive(p) for p in self.pids):
             time.sleep(0.2)
-        left = [p for p in pids if pid_alive(p)]
+        left = [p for p in self.pids if pid_alive(p)]
         for pid in left:
-            os.kill(pid, signal.SIGKILL)
-        shutil.which("pkill") and subprocess.run(["pkill", "-9", "-f", self.tmp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)	# any watcher left behind
+            tkit.signal_fixture(pid, getattr(signal, "SIGKILL", signal.SIGTERM), self.script)
         shutil.rmtree(self.tmp, ignore_errors=True)
         self.assertEqual(left, [], "watcher still alive after stop")
 
@@ -78,7 +68,7 @@ class Watch(unittest.TestCase):
 
     def watch(self, *args):
         """Run index-watch.py ARGS and return its stdout."""
-        r = subprocess.run([sys.executable, "-I", WATCH] + list(args), cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=60)
+        r = subprocess.run([sys.executable, "-I", self.script] + list(args), cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=60)
         self.pids.update(int(x) for x in re.findall(r"started pid (\d+)", r.stdout))
         return r.stdout + r.stderr
 
@@ -172,13 +162,15 @@ class Watch(unittest.TestCase):
         """A state file naming another pid stops the old watcher; a new start then runs one new watcher."""
         old = self.started()
         rec = self.state_rec()
-        rec["pid"] = 999999
+        gone = subprocess.Popen([sys.executable, "-I", "-c", "pass"])
+        gone.wait()
+        rec["pid"] = gone.pid
         with open(self.state_path(), "w", encoding="utf-8") as f:
             json.dump(rec, f)
         self.wait(lambda: not pid_alive(old), "old watcher exits")
         self.assertIn("not running", self.watch("status"))
         self.assertIn("started pid", self.watch("start", "--every", "1"))
-        self.wait(lambda: self.state_rec().get("pid") not in (999999, None), "new watcher registers")
+        self.wait(lambda: self.state_rec().get("pid") not in (gone.pid, None), "new watcher registers")
         new = self.state_rec()["pid"]
         self.assertNotEqual(new, old)
         self.assertTrue(pid_alive(new))
@@ -186,10 +178,17 @@ class Watch(unittest.TestCase):
 
     def test_sigterm_clears_pid(self):
         """SIGTERM ends the loop and clears the pid in the state file."""
-        pid = self.started()
-        os.kill(pid, signal.SIGTERM)
-        self.wait(lambda: not pid_alive(pid), "exit on SIGTERM")
-        self.wait(lambda: self.state_rec().get("pid") is None, "pid cleared")
+        # Own the child directly so the signal guard can verify its live Popen handle.
+        with subprocess.Popen([sys.executable, "-I", self.script, "run", "--every", "1"], cwd=self.proj, env=self.env) as child:
+            try:
+                self.wait(lambda: self.state_rec().get("last_round"), "first round")
+                self.assertEqual(self.state_rec()["pid"], child.pid)
+                self.assertTrue(tkit.signal_fixture(child.pid, signal.SIGTERM, self.script))
+                self.assertEqual(child.wait(timeout=60), 0)
+                self.assertIsNone(self.state_rec()["pid"])
+            finally:
+                if child.poll() is None:
+                    child.kill()
 
     def test_failing_round_reported(self):
         """A failing index script is reported in status and in the log; the loop keeps running."""
@@ -238,7 +237,6 @@ class Plugin(unittest.TestCase):
         """Stop the watcher and remove the temp project."""
         subprocess.run([sys.executable, "-I", os.path.join(self.proj, "session-master-kit", "index-watch.py"), "stop"],
                        cwd=self.proj, env=self.env, capture_output=True, timeout=60)
-        shutil.which("pkill") and subprocess.run(["pkill", "-9", "-f", self.tmp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)	# any watcher left behind
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def config(self, plugin_cfg):

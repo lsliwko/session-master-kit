@@ -237,7 +237,9 @@ class LoopPush(unittest.TestCase):
 		self.master.owner_state.return_value = "alive"
 		self.snapshot["probe"]["remaining_pct"] = 3
 		self.cache.write_text(json.dumps(self.snapshot))
-		self.assertEqual(self.run_in(self.prompt, "hi", {})[0], ["task loop: waiting T6, T1 — quota low or unconfirmed"])
+		self.assertEqual(self.run_in(self.prompt, "hi", {})[0], [
+			"task loop: waiting T6, T1 — quota low or unconfirmed",
+			"task loop warning: T5 blocked without a reason. Record one with t-est 5 --note REASON"])
 		self.assertIsNone(self.run_in(self.stop, {})[0])
 		self.snapshot["probe"]["remaining_pct"] = 80
 		self.cache.write_text(json.dumps(self.snapshot))
@@ -337,7 +339,7 @@ class Hardening(unittest.TestCase):
 		path = self.root / "inbox.jsonl"
 		return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
 
-	def run_clock(self, args, until, interval=None, start=1000, events=None):
+	def run_clock(self, args, until, interval=None, start=1000, events=None, quota=True):
 		"""Run `task-loop ARGS` with a clock that advances on every sleep; the master is alive until the clock reaches UNTIL.
 		EVENTS maps a clock time to a function that runs once when the clock reaches it."""
 		clock = [start]
@@ -353,10 +355,128 @@ class Hardening(unittest.TestCase):
 				events.pop(at)()
 		out = io.StringIO()
 		with patch.dict(sys.modules, {"__main__": self.master}), patch.object(tp.time, "time", side_effect=lambda: clock[0]), \
-		     patch.object(tp.time, "sleep", side_effect=sleep), patch.object(tp, "_loop_quota", return_value=True), \
+		     patch.object(tp.time, "sleep", side_effect=sleep), patch.object(tp, "_loop_quota", return_value=quota), \
 		     patch("subprocess.Popen", Mock()), contextlib.redirect_stdout(out):
 			rc = self.cmds["task-loop"](args)
 		return rc, out.getvalue()
+
+	def test_snooze_is_local_and_preserves_activity(self):
+		"""Snoozing T3 leaves its clock alone and T1 still stalls. A state change clears the deadline."""
+		db = sqlite3.connect(self.root / "task_progress.db", isolation_level=None)
+		self.addCleanup(db.close)
+		self.api.sqlite.return_value = db
+		tp.upsert_task_progress(db, 1, state="in_progress", now=-300)
+		rc, out = self.run_in(self.cmds["t-snooze"], ["T3", "60"])
+		self.assertEqual(rc, 0, out)
+		self.assertIn("snoozed until", self.run_in(self.cmds["t-progress"], [])[1])
+		rows = json.loads(self.run_in(self.cmds["t-progress"], ["--json"])[1])
+		row = next(r for r in rows if r["task_id"] == 3)
+		self.assertEqual((row["snooze_until"], row["updated_at"]), (1060, -300))
+		self.assertEqual(json.loads(self.run_in(self.command, [])[1])["stalled"], [1])
+		self.assertNotIn("T3 stalled", str(self.run_in(self.prompt, "hi", {})[0]))
+		self.assertEqual(tp._loop_tasks(tp._load_ledger_titles(self.root), rows, 1060)["stalled"], [1, 3])
+		self.assertIsNone(tp.compute_view(tp._get_row(db, 3), now=1060)["snooze_until"])
+		self.assertEqual(tp.upsert_task_progress(db, 3, note="still working", now=1010)["snooze_until"], 1060)
+		self.hooks["ledger_event"](dict(kind="t", type="pause", id=3))
+		self.assertIsNone(tp.upsert_task_progress(db, 3, state="in_progress", now=1020)["snooze_until"])
+
+	def test_snooze_checks_arguments_owner_and_task(self):
+		"""Reject invalid durations, held tasks, missing tasks and a stale master."""
+		db = sqlite3.connect(self.root / "task_progress.db", isolation_level=None)
+		self.addCleanup(db.close)
+		self.api.sqlite.return_value = db
+		with contextlib.redirect_stderr(io.StringIO()):
+			for value in ("0", "-1", "3.5", "x", "9" * 500):
+				self.assertEqual(self.run_in(self.cmds["t-snooze"], ["3", value])[0], 2)
+			for tid in ("2", "4", "8", "99"):
+				self.assertEqual(self.run_in(self.cmds["t-snooze"], [tid, "60"])[0], 1)
+			self.master.read_lock.side_effect = [self.owner, dict(self.owner, fence_token=5)]
+			self.assertEqual(self.run_in(self.cmds["t-snooze"], ["3", "60"])[0], 1)
+		self.assertIsNone(tp._get_row(db, 3)["snooze_until"])
+
+	def test_unassigned_once_per_run(self):
+		"""A restart keeps the reminder history, a successor with the same job gets a new reminder."""
+		path = self.root / "procs.json"
+		job = dict(kind="agent", agent="slow", owner="lead", what="run tests", status="slow.md", run_id="first")
+		path.write_text(json.dumps([job, dict(job, agent="linked", tasks=[1]), dict(job, agent="ended", done=True),
+		                            dict(job, agent="gone", orphaned=True), dict(job, agent="idle", idle=True),
+		                            dict(job, agent="brief", provider="gpt", what="registered by master.py brief")]))
+		self.run_clock(["run"], until=1060, quota=False)
+		self.assertEqual(sum("unassigned" in p["text"] for p in self.inbox()), 1)
+		self.run_clock(["run"], start=100000, until=100030)
+		path.write_text(json.dumps([dict(job, run_id="second")]))
+		self.run_clock(["run"], start=100030, until=100060)
+		posts = [p["text"] for p in self.inbox() if "unassigned" in p["text"]]
+		self.assertEqual(len(posts), 2)
+		self.assertIn("master.py agent-add --from lead slow", posts[0])
+		self.assertIn("--status slow.md --task N", posts[0])
+
+	def test_keep_awake_tracks_work_each_tick(self):
+		"""Renew for a running task, then a lone agent, and let the timer lapse when only pending and review tasks remain."""
+		self.master.caffeine = Mock()
+		db = sqlite3.connect(self.root / "task_progress.db", isolation_level=None)
+		self.addCleanup(db.close)
+		self.api.sqlite.return_value = db
+		path = self.root / "procs.json"
+		lease = {"token": "current"}
+		(self.root / "task-loop.lease").write_text(json.dumps(lease))
+		self.master.lease = lambda *a, **kw: contextlib.nullcontext(lease)
+		self.master._submod = lambda name: SimpleNamespace(ledger_damaged_lines=lambda: [])
+		job = dict(kind="agent", agent="worker", tasks=[3], run_id="bound")
+		path.write_text(json.dumps([job]))
+		tp.upsert_task_progress(db, 3, state="in_progress", actor="worker", origin="agent", owner_run="bound", now=900)
+		with patch.dict(os.environ, MASTER_NO_CAFFEINE="0"):
+			self.run_clock(["run"], until=1090, events={1030: lambda: path.write_text(json.dumps([dict(job, done=True)]))})
+			self.assertEqual(tp._get_row(db, 3)["state"], "idle")
+			self.assertEqual(db.execute("SELECT run_id, fence FROM task_progress_corrections").fetchall(), [("bound", 4)])
+			self.master.caffeine.assert_called_once_with(60, quiet=True)
+			path.write_text(json.dumps([dict(job, tasks=[])]))
+			self.run_clock(["run"], start=1090, until=1150)
+			self.assertEqual(self.master.caffeine.call_count, 3)
+			self.master.CONFIG = {"task_loop": {"keep_awake": False}}
+			self.run_clock(["run"], start=1150, until=1180)
+			self.assertEqual(self.master.caffeine.call_count, 3)
+
+	def test_repair_gates_and_registry(self):
+		"""Only an eligible lease holder repairs rows and completion checks read the shared registry."""
+		db = sqlite3.connect(self.root / "task_progress.db", isolation_level=None)
+		self.addCleanup(db.close)
+		self.api.sqlite.return_value = db
+		lease = {"token": "mine"}
+		self.master.lease = lambda *a, **kw: contextlib.nullcontext(lease)
+		self.master._submod = lambda name: SimpleNamespace(ledger_damaged_lines=lambda: [])
+		job = dict(kind="agent", agent="job", tasks=[3], run_id="bound", done=True)
+		(self.root / "procs.json").write_text(json.dumps([job]))
+		private = self.root / "private"
+		private.mkdir()
+		(private / "procs.json").write_text("[]")
+		self.api.state_path = lambda name: str((private if name == "procs.json" else self.root) / name)
+		tp.upsert_task_progress(db, 3, state="in_progress", origin="agent", owner_run="bound", now=900)
+		(self.root / "task-loop.lease").write_text(json.dumps(lease))
+		self.master.install_pending = lambda kit: True
+		with patch.object(tp, "_completion_nudges", return_value={}) as check:
+			self.run_clock(["run"], until=1030)
+			self.assertEqual(check.call_args.args[0], [job])
+		self.master.install_pending = lambda kit: False
+		(self.root / "task-loop.lease").write_text('{"token":"other"}')
+		self.run_clock(["run"], until=1030)
+		self.assertEqual(tp._get_row(db, 3)["state"], "in_progress")
+		self.api.sqlite.assert_not_called()
+
+	def test_keep_awake_solo_task_and_read_only_checks(self):
+		"""A solo running task keeps the machine awake only in the background loop."""
+		self.master.caffeine = Mock()
+		with patch.dict(os.environ, MASTER_NO_CAFFEINE="0"):
+			self.run_in(self.command, [])
+			self.run_in(self.prompt, "hi", {})
+			self.run_in(self.cmds["task-loop"], ["status"])
+			self.master.caffeine.assert_not_called()
+			self.run_clock(["run"], until=1060, quota=False)
+			self.assertEqual(self.master.caffeine.call_count, 2)
+			self.master.owner_state = Mock(return_value="alive")
+			self.assertEqual(self.run_in(self.command, ["--pause"])[0], 0)
+			self.run_clock(["run"], start=1060, until=1090)
+			self.assertEqual(self.master.caffeine.call_count, 2)
 
 	def test_loop1_corrupt_database_keeps_hooks_alive(self):
 		"""LOOP-1: a corrupt progress database gives a warning; the other lines and the inbox line still reach the master."""
@@ -544,6 +664,12 @@ class Hardening(unittest.TestCase):
 		popen = Mock()
 		self.assertIn("task loop started", self.run_in(self.cmds["task-loop"], ["start"], popen=popen)[1])
 		self.assertEqual(popen.call_count, 1)
+
+	def test_stop_without_start_time(self):
+		"""A recent heartbeat permits a pause marker but cannot authorize a signal."""
+		(self.root / "task-loop.pid.json").write_text(json.dumps({"pid": 99, "beat": 999, "fence_token": 4}))
+		self.assertEqual(self.run_in(self.cmds["task-loop"], ["stop"])[0], 0)
+		self.master.terminate.assert_not_called()
 
 	def test_loop14_failed_post_is_retried(self):
 		"""LOOP-14: a line whose inbox post failed is not recorded as pushed; the next round posts it."""

@@ -72,8 +72,10 @@ def main(args):
 	"""Run smoke first, then default and optionally integration, even after a failed pack."""
 	packs = {(): ("smoke", "default"), ("--smoke",): ("smoke",),
 	         ("--integration",): ("smoke", "default", "integration")}.get(tuple(args))
+	if len(args) == 2 and args[0] == "--pack" and args[1] in ("smoke", "default", "integration"):
+		packs = (args[1],)
 	if packs is None:
-		print("usage: tests.sh | tests.bat [--smoke | --integration]", file=sys.stderr)
+		print("usage: tests.sh | tests.bat [--smoke | --integration | --pack NAME]", file=sys.stderr)
 		return 2
 	failed = False
 	records = []

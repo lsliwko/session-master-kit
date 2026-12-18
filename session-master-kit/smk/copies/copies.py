@@ -12,7 +12,7 @@ source folder (git-free: any folder tree; Python standard library only) and reco
      copy -> nothing; both changed -> a 3-way line merge (difflib) where non-overlapping hunks merge and overlapping hunks become
      conflict markers. A file new on both sides with different content, a file the copy changed but the target deleted (or the
      reverse) and a binary or oversized file changed on both sides stop the merge before anything is written.
-     A rename counts as delete + add (no rename following).
+     A rename counts as delete + add. Case-only changes are applied together.
   4. test: the configured test command runs after each copy.
 
 Output is one line per copy (applied or skipped, files, test PASS/FAIL counts, keep-both hunks, conflicted files with their hunk
@@ -424,7 +424,7 @@ def _copy_tree(src, dst, archive, clone, need, reserve, exclude=()):
 			h = hashlib.sha256()
 			head = b""
 			kept, size = [], 0	# the bytes hashed and copied are the bytes archived (one read)
-			writer = contextlib.nullcontext() if is_clone else open(out, "wb")
+			writer = contextlib.nullcontext() if is_clone else open(out, "xb")
 			with writer as fo, open(out if is_clone else p, "rb") as fi:
 				for chunk in iter(lambda: fi.read(CHUNK), b""):
 					if not head:
@@ -1131,6 +1131,12 @@ def _target_problem(target, rel):
 	return ""
 
 
+def _case_alias(top, rel):
+	"""Look up a manifest path using the spelling stored on disk."""
+	name = PC.case_alias(top, os.path.join(*rel.split("/")))
+	return name.replace(os.sep, "/") if name else None
+
+
 def plan_merge(job, info, changes, target, keep_both=False, swap=False):
 	"""Decide for every change what the target gets; return (actions, state, totals). Writes nothing.
 
@@ -1140,6 +1146,7 @@ def plan_merge(job, info, changes, target, keep_both=False, swap=False):
 	copy but changed in the target, or changed on both sides and binary/oversized/without base text.
 	"""
 	base_files = info["manifest"]["files"]
+	deleted = {c["path"] for c in changes if c["kind"] == "D"}
 	actions, problems, plus, minus, state = [], [], 0, 0, "applied"
 	for c in changes:
 		rel = c["path"]
@@ -1148,7 +1155,11 @@ def plan_merge(job, info, changes, target, keep_both=False, swap=False):
 			problems.append("%s %s; nothing was written" % (rel, why))
 			continue
 		tpath = os.path.join(target, *rel.split("/"))
-		tdata = _read(tpath)
+		alias = _case_alias(target, rel)
+		if alias and c["kind"] == "A" and alias not in deleted:
+			problems.append("%s already exists as %s in the target" % (rel, alias))
+			continue
+		tdata = None if alias else _read(tpath)
 		bsha = (base_files.get(rel) or [None])[0]
 		mode = c["mode"]
 		if c["kind"] == "M" and tdata is not None and mode == base_files[rel][3]:
@@ -1192,10 +1203,32 @@ def plan_merge(job, info, changes, target, keep_both=False, swap=False):
 	return actions, state, {"files": len(changes), "plus": plus, "minus": minus}
 
 
+def _case_actions(target, actions):
+	"""Pair a write and deletion before either runs, regardless of lexical order."""
+	deletes = {a["path"].casefold(): a for a in actions if a["op"] == "delete"}
+	paired = set()
+	result = []
+	for a in actions:
+		rel = a["path"]
+		old = deletes.get(rel.casefold())
+		if old and a["op"] in ("write", "skip") and old["path"] != rel:
+			alias = _case_alias(target, rel)
+			if alias == old["path"] or (not os.path.lexists(os.path.join(target, rel))
+			                            and os.path.dirname(rel) == os.path.dirname(old["path"])):
+				a = dict(a, rename=old["path"])
+				paired.add(old["path"])
+		result.append(a)
+	return [a for a in result if a["path"] not in paired]
+
+
 def apply_actions(target, actions):
 	"""Write the planned actions into TARGET (files written, deleted; emptied folders removed)."""
-	for a in actions:
+	for a in _case_actions(target, actions):
 		p = os.path.join(target, *a["path"].split("/"))
+		if "rename" in a:
+			PC.rename_case(target, os.path.normpath(a["rename"]), os.path.normpath(a["path"]))
+			if a["op"] == "write" and _read(p) == a["data"] and _mode(os.stat(p)) == a["mode"]:
+				continue
 		if a["op"] == "write":
 			os.makedirs(os.path.dirname(p), exist_ok=True)
 			tmp = p + ".smk-tmp"	# written beside the target file, then renamed over it: a crash never leaves a truncated file
@@ -1203,7 +1236,7 @@ def apply_actions(target, actions):
 				fh.write(a["data"])
 			PC.apply_mode(tmp, a["mode"])
 			PC.replace_atomic(tmp, p)
-		elif a["op"] == "delete":
+		elif a["op"] == "delete" and not _case_alias(target, a["path"]):
 			os.remove(p)
 			d = os.path.dirname(p)
 			while os.path.normcase(os.path.abspath(d)) != os.path.normcase(os.path.abspath(target)):
@@ -1245,14 +1278,36 @@ def run_tests(target, argv, job):
 
 # ---- merge-copies ----
 
-def _test_counts(log):
-	"""Return "N PASS, M FAIL" from the last line of the test log that has both counts, else ""."""
+def _test_failures(output):
+	"""List up to ten distinct failed files and unittest names, including failures before the log tail."""
+	names = []
+	for line in output.splitlines():
+		line = line.strip()
+		match = (re.match(r"FAIL (\S+\.py)(?:\s|$)", line)
+		         or re.match(r"(?:FAIL|ERROR):\s+([\w.]+(?: \([\w.]+\))?)(?:$| [(\[])", line)
+		         or re.fullmatch(r"([\w.]+(?: \([\w.]+\))?) \.\.\. (?:FAIL|ERROR)", line))
+		if match:
+			name = _clip(match.group(1), 200)
+			if name not in names:
+				if len(names) == 10:
+					return ", ".join(names) + ", ..."
+				names.append(name)
+	return ", ".join(names)
+
+
+def _test_summary(ok, log):
+	"""Summarize the full log for the merge result and its check events."""
 	try:
 		with open(log, encoding="utf-8", errors="replace") as fh:
-			found = re.findall(r"(\d+)\s+PASS\D{0,12}?(\d+)\s+FAIL", fh.read())
+			output = fh.read()
 	except OSError:
-		return ""
-	return "%s PASS, %s FAIL" % found[-1] if found else ""
+		output = ""
+	found = re.findall(r"(\d+)\s+PASS\D{0,12}?(\d+)\s+FAIL", output)
+	text = ("PASS" if ok else "FAIL") + (" (%s PASS, %s FAIL)" % found[-1] if found else "")
+	if not ok:
+		names = _test_failures(output)
+		text += (" [%s]" % names if names else "") + " (log %s)" % log
+	return text
 
 
 def _record_check(attempt, ok, text):
@@ -1272,7 +1327,7 @@ def _record_check(attempt, ok, text):
 
 
 def _report_tests(job, target, argv, out, det=None, attempt=None):
-	"""Run the tests for JOB; return (passed, "PASS (counts)" / "FAIL (counts)" text, or "" when no tests are configured).
+	"""Run the tests for JOB and return (passed, summary), with an empty summary when no tests are configured.
 
 	A failure always prints the log tail through OUT; the passing line goes through DET (verbose output only, default OUT).
 	"""
@@ -1280,8 +1335,7 @@ def _report_tests(job, target, argv, out, det=None, attempt=None):
 		return True, ""
 	det = det or out
 	ok, log, last = run_tests(target, argv, job)
-	counts = _test_counts(log)
-	text = ("PASS" if ok else "FAIL") + (" (%s)" % counts if counts else "")
+	text = _test_summary(ok, log)
 	if attempt:
 		_record_check(attempt, ok, text)
 	if ok:
@@ -1297,7 +1351,7 @@ def _reverted(info, changes, target):
 	"""Return True when every change of the copy is absent from TARGET (each file is in its pre-merge state), e.g. after a revert."""
 	files = info["manifest"]["files"]
 	for c in changes:
-		t = _read(os.path.join(target, *c["path"].split("/")))
+		t = None if _case_alias(target, c["path"]) else _read(os.path.join(target, *c["path"].split("/")))
 		bsha = (files.get(c["path"]) or [None])[0]
 		same_as_base = t is not None and hashlib.sha256(t).hexdigest() == bsha
 		if c["kind"] == "A":
@@ -1390,7 +1444,7 @@ def merge_one(job, target, argv, opts, reg, out):
 					ok, tested = _report_tests(job, target, argv, out, det, opts.get("attempt"))
 					if not ok:
 						update_registry(job, {"merge": dict(last, state="tests-failed", conflicts=[], ts=_now())})
-						raise MergeStop("%s: tests fail after the resolution; fix them, then run the same command again" % job)
+						raise MergeStop("%s: tests failed after resolution. %s. Fix them and rerun the same command." % (job, tested))
 				update_registry(job, {"merge": dict(last, state="applied", conflicts=[], ts=_now())})
 				summary("%s earlier, now resolved%s" % ("had conflicts" if last["state"] == "conflict" else "tests failed",
 				                                        ", tests " + tested if tested else ""))
@@ -1403,8 +1457,12 @@ def merge_one(job, target, argv, opts, reg, out):
 		if left:
 			raise MergeStop("%s: the target %s has unresolved conflicts (%s); resolve them first" % (job, target, ", ".join(left)))
 	actions, state, tot = plan_merge(job, info, changes, target, keep_both=opts.get("keep_both", False))
+	actions = _case_actions(target, actions)
 	det("%s: %d file(s) +%d -%d from %s (base %s)" % (job, tot["files"], tot["plus"], tot["minus"], info["path"], _short(info["base"])))
 	for a in actions:
+		if "rename" in a:
+			out("  %scase-only rename: %s -> %s (record the rename in version control with git mv -f)" %
+			    ("would apply " if opts["dry"] else "", a["rename"], a["path"]))
 		for line in conflict_report(a["path"], a.get("details") or [], not opts["dry"]):
 			out(line)
 	if opts["dry"]:
@@ -1427,7 +1485,7 @@ def merge_one(job, target, argv, opts, reg, out):
 		ok, tested = _report_tests(job, target, argv, out, det, opts.get("attempt"))
 		if not ok:
 			update_registry(job, {"merge": dict(rec, state="tests-failed")})
-			raise MergeStop("%s: tests fail after applying it; fix them in the target, then run the same command again" % job)
+			raise MergeStop("%s: tests failed after applying the copy. %s. Fix them in the target and rerun the same command." % (job, tested))
 	update_registry(job, {"merge": dict(rec, state="applied")})
 	_record_merge(job, rec, changes)
 	summary("applied %d file(s) +%d -%d%s%s" % (tot["files"], tot["plus"], tot["minus"], ", %d hunk(s) kept both" % kept if kept else "",
@@ -1494,7 +1552,7 @@ def merge_copies(jobs, target=None, test=None, no_test=False, test_end=False, dr
 		if test_end and argv:
 			ok, tested = _report_tests("merge-copies", tgt, argv, out, out if verbose else (lambda line: None), attempt)
 			if not ok:
-				raise MergeStop("tests fail after the last copy; fix them in the target")
+				raise MergeStop("tests failed after the last copy. %s. Fix them in the target." % tested)
 			if not verbose:
 				out("tests after the last copy: %s" % tested)
 		out("done: %d file change(s) +%d -%d in %s; nothing committed. Review the changes in the target, then commit."
@@ -1507,10 +1565,10 @@ def merge_copies(jobs, target=None, test=None, no_test=False, test_end=False, dr
 
 # ---- copy-refresh ----
 
-def _sha_now(path):
-	"""Return the sha256 of the file PATH, or None when it does not exist."""
+def _sha_now(top, rel):
+	"""Return the sha256 of REL, or None when that exact spelling does not exist."""
 	try:
-		return _sha_file(path)
+		return None if _case_alias(top, rel) else _sha_file(os.path.join(top, *rel.split("/")))
 	except OSError:
 		return None
 
@@ -1526,7 +1584,7 @@ def _adopt_base(job, done=None):
 	tmp = _base_zip_path(job) + ".smk-tmp"
 	with zipfile.ZipFile(_next_base_path(job)) as nxt, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as out:
 		for rel, (entry, write, sha) in json.loads(nxt.read("next.json").decode("utf-8")).items():
-			if write and not (rel in done if done is not None else _sha_now(os.path.join(info["path"], *rel.split("/"))) == sha):
+			if write and not (rel in done if done is not None else _sha_now(info["path"], rel) == sha):
 				left.append(rel)
 				continue
 			new.add(rel)
@@ -1561,7 +1619,7 @@ def _plan_refresh(job, info, target, mine, new, keep_both):
 	nxt = {}
 	for rel in sorted(set(mine) | set(new)):
 		p = os.path.join(target, *rel.split("/"))
-		st = os.stat(p) if os.path.isfile(p) else None
+		st = os.stat(p) if os.path.isfile(p) and not _case_alias(target, rel) else None
 		data = _read(p) if st else None
 		want = new[rel]["sha"] if rel in new else (base.get(rel) or [None])[0]
 		if (hashlib.sha256(data).hexdigest() if data is not None else None) != want:
@@ -1642,11 +1700,26 @@ def _write_refresh(job, top, todo, nxt, rec):
 	Raise MergeStop when a file no longer has the content the plan was made for: before the first write nothing is changed, later the files
 	written so far stay refreshed and the same command continues with the rest.
 	"""
-	path = lambda a: os.path.join(top, *a["path"].split("/"))
-	changed = [a["path"] for a in todo if _sha_now(path(a)) != a["old"]]
+	before = {a["path"]: a["old"] for a in todo}
+	after = {a["path"]: hashlib.sha256(a["data"]).hexdigest() if a["op"] == "write" else None for a in todo}
+	todo = _case_actions(top, todo)
+
+	def changed_now(a):
+		"""Check both names of a rename before moving the old one."""
+		rel, old = a["path"], a.get("rename")
+		alias = _case_alias(top, rel)
+		if old:
+			# An earlier sibling may already have changed the parent folder's spelling.
+			actual = _case_alias(top, old) or old
+			if os.path.basename(actual) != os.path.basename(old) or _sha_now(top, actual) != before[old]:
+				return True
+			if alias or rel == actual:
+				return (alias or rel) != actual
+		return bool(alias) or _sha_now(top, rel) != before[rel]
+
+	changed = [a["path"] for a in todo if changed_now(a)]
 	if changed:
 		raise MergeStop("%s: changed in the copy during the refresh: %s; nothing was written, run the command again" % (job, ", ".join(changed)))
-	after = {a["path"]: hashlib.sha256(a["data"]).hexdigest() if a["op"] == "write" else None for a in todo}
 	tmp = _next_base_path(job) + ".smk-tmp"
 	with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as zf:
 		zf.writestr("next.json", json.dumps({rel: [e, rel in after, after.get(rel)] for rel, (e, _data) in nxt.items()}))
@@ -1658,13 +1731,15 @@ def _write_refresh(job, top, todo, nxt, rec):
 	done = set()
 	try:
 		for a in todo:
-			if _sha_now(path(a)) != a["old"]:
+			if changed_now(a):
 				raise MergeStop("%s: %s changed in the copy during the refresh; %d of %d file(s) were written, run the command again for the "
-				                "rest" % (job, a["path"], len(done), len(todo)))
+				                "rest" % (job, a["path"], len(done), len(after)))
 			apply_actions(top, [a])
 			done.add(a["path"])
+			if "rename" in a:
+				done.add(a["rename"])
 	except OSError as ex:
-		raise MergeStop("%s: cannot write %s (%s); %d of %d file(s) were written, run the command again for the rest" % (job, a["path"], ex, len(done), len(todo)))
+		raise MergeStop("%s: cannot write %s (%s); %d of %d file(s) were written, run the command again for the rest" % (job, a["path"], ex, len(done), len(after)))
 	finally:
 		_adopt_base(job, done)
 

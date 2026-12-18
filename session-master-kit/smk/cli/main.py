@@ -10,6 +10,7 @@ from smk.cli import options
 from smk.cli import table
 from smk.pluginhost import loader
 from smk.session import home
+from smk.session import inbox
 from smk.session import keepawake
 from smk.session import locking
 
@@ -141,6 +142,8 @@ def main():
 		home.PROJECTS.selected = key
 	if c is not None and c.hook:
 		locking.LOCK_WAIT = PC.state_files().HOOK_WAIT	# a hook never waits long: it skips its write
+	if "--dry-run" not in args:
+		inbox.recover_archive()
 	if c is None:
 		loader.plugin_report()	# one line per failed/skipped plugin (stderr)
 		if loader.plugin_command(cmd, args[1:]):

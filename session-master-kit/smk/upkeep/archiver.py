@@ -63,7 +63,7 @@ def _archive_inbox(cutoff_ep, dry_run=False):
 	cursor is reset to the kept acknowledged posts. Lines that are not valid posts are first copied unchanged to archive/damaged-inbox-lines.jsonl: the rewritten inbox holds only
 	their placeholders. Return {"archived", "kept", "files"}; nothing is written when `dry_run` is true.
 	"""
-	posts, cur = M.read_inbox()
+	posts, cur = M.read_inbox(locked=True, dry_run=dry_run)
 	if not posts or cur <= 0:
 		return {"archived": 0, "kept": len(posts), "files": []}
 	acked = posts[:cur]
@@ -87,13 +87,7 @@ def _archive_inbox(cutoff_ep, dry_run=False):
 		return {"archived": 0, "kept": len(posts), "files": []}
 	files = []
 	if not dry_run:
-		sf = M.PC.state_files()
-		damaged = [raw for _, p, raw in sf.read_jsonl(M.INBOX, sf.is_object) if p is None]
-		sf.append_jsonl(os.path.join(M.STATE, "archive", "damaged-inbox-lines.jsonl"), damaged, fsync=True)
-		files = _append_jsonl_groups(os.path.join(M.STATE, "archive"), "master-inbox", to_arch)
-		kept = keep_acked + unread
-		_atomic_write_lines(M.INBOX, kept)
-		M.P.write_atomic(M.CURSOR, str(len(keep_acked)))
+		files = M.archive_posts(to_arch, keep_acked + unread, cur, len(keep_acked))
 	return {"archived": arch_count, "kept": len(keep_acked) + len(unread), "files": files}
 
 

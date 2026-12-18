@@ -557,6 +557,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		env_t = dict(self.env)
 		env_t["GEMINI_HOME"] = gem_home
 		env_t["CODEX_HOME"] = codex_home
+		env_t["SMK_QUOTA_CACHE_ONLY"] = "1"  # Use fixture telemetry even when Codex is installed.
 		r_st = subprocess.run(
 			[sys.executable, "-I", os.path.join(self.kit, "provider_quota.py"), "status", "--json"],
 			cwd=self.proj, env=env_t, capture_output=True, text=True, timeout=10,

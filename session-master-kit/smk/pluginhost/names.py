@@ -481,6 +481,7 @@ OWNER = {
 	"_INBOX_WARNED": "smk.session.inbox",
 	"_inbox_own": "smk.session.inbox",
 	"ack": "smk.session.inbox",
+	"archive_posts": "smk.session.inbox",
 	"inbox": "smk.session.inbox",
 	"inbox_collapse": "smk.session.inbox",
 	"post": "smk.session.inbox",

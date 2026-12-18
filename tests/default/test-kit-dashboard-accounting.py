@@ -73,6 +73,13 @@ class DashboardAccounting(unittest.TestCase):
 		     patch.object(M, "read_procs", return_value=[]), patch.object(shared.ledger, "ledger_events", return_value=evs):
 			self.assertEqual(D._collect_task_usage_by_id(stats)[1]["tokens_total"], 50000)
 
+	def test_snooze_end_on_task_card(self):
+		"""The Tasks panel shows the local end time only while the snooze is active."""
+		row = dict(task_id=1, state="in_progress", snooze_until=NOW)
+		end = datetime.datetime.fromtimestamp(NOW).strftime("%Y-%m-%d %H:%M:%S")
+		self.assertIn("Stalls snoozed until " + end, API._task_view(TP.compute_view(row, NOW - 1))["parts"])
+		self.assertNotIn("snoozed", str(API._task_view(TP.compute_view(row, NOW))["parts"]))
+
 	def test_review_clock_and_migration(self):
 		"""Review freezes elapsed time and ETA, including review intervals in an existing database."""
 		with sqlite3.connect(":memory:", isolation_level=None) as conn:
@@ -117,6 +124,7 @@ class DashboardAccounting(unittest.TestCase):
 		     patch.object(shared.ledger, "ledger_events", return_value=[]):
 			live = D._collect_live()
 		self.assertEqual([row["state"] for row in live["procs"]], ["REGISTERED", "RUNNING"])
+		self.assertEqual([row["name"] for row in live["procs"] if row.get("unassigned")], ["worker"])
 		self.assertEqual(list(live["_agents"]), ["worker"])
 
 	def test_live_codex_reads_current_rollout(self):
@@ -161,6 +169,68 @@ class DashboardAccounting(unittest.TestCase):
 					self.assertEqual(report["windows"][key]["fresh"], tokens)
 					self.assertEqual(report["by_provider"]["claude"]["tokens_" + window], tokens)
 					self.assertAlmostEqual(report["by_provider"]["claude"]["usd_" + window], usd)
+
+	def task(self, view, workers=(), events=(), project="sample", estimate=1800):
+		"""Read a single open task with isolated ledger, registry and progress data."""
+		block = "### T1 | Pending\n- Status: open (2027-01-01)"
+		if project:
+			block += "\n- Project: " + project
+		with patch.object(shared.ledger, "ledger_events", return_value=list(events)), patch.object(shared.reporting, "jsonl", return_value=[]), \
+		     patch.object(shared.ledger, "editable_task_ids", return_value=set()), patch.object(M, "read_procs", return_value=[]), \
+		     patch.object(shared.reporting, "similar_estimate", return_value=(estimate, "category")), \
+		     patch.object(shared.ledger, "t_load", return_value=("", [block], [])), patch("time.time", return_value=NOW), \
+		     patch.object(D, "_load_task_progress_db", return_value=({1: view}, {})):
+			usage = D._collect_task_usage_by_id([]) if events else {}
+			return D._collect_tasks_detail(task_usage=usage, workers=workers)[1][0]
+
+	def test_new_agent_progress(self):
+		"""Neither short historical samples nor earlier work imply a nearly complete new run."""
+		worker = dict(agent="worker", tasks=[1], added=stamp(NOW - 120), agent_id="a")
+		for elapsed, estimate in ((120, 60), (7200, 1800)):
+			with self.subTest(elapsed=elapsed):
+				view = TP.compute_view(dict(task_id=1, state="in_progress", started_at=NOW - elapsed), now=NOW)
+				row = self.task(view, [worker], estimate=estimate)
+				self.assertEqual((row["progress_pct"], row["remaining_seconds"]), (7, 1680))
+				self.assertFalse(row["over_estimate"])
+				self.assertEqual(row["elapsed_seconds"], elapsed)
+		view.update(progress_source="explicit", progress_pct=93)
+		self.assertEqual(self.task(view, [worker])["progress_pct"], 93)
+
+	def test_running_models(self):
+		"""Live model chips precede any token report and distinguish observed and requested models."""
+		workers = [dict(agent="one", tasks=[1], provider="gpt", agent_id="a", observed_model="gpt-6.2-sol", brief_model="sonnet"),
+		           dict(agent="two", tasks=[1], provider="gpt", launcher_pid=10, requested_model="gpt-6.3-astra"),
+		           dict(agent="three", tasks=[2], brief_model="other")]
+		row = self.task(TP.compute_view(dict(task_id=1, state="in_progress")), workers + workers)
+		self.assertEqual([m["label"] for m in API._task_view(row)["models"]], ["gpt-6.2-sol", "gpt-6.3-astra"])
+		self.assertEqual((row["tokens_total"], row["completed_model"]), (0, ""))
+
+	def test_blocked_note(self):
+		"""A progress-only block names its reason without creating a dependency."""
+		row = self.task(TP.compute_view(dict(task_id=1, state="blocked", note="Need test data")))
+		self.assertEqual(row.get("block_reason"), "Need test data")
+		self.assertFalse(row["waits_for"])
+
+	def test_worker_after_resume(self):
+		"""A legacy pause note cannot override a later resume and agent link or clear a newer block."""
+		events = [dict(kind="t", id=1, event="status", text="paused until after review", ts=stamp(NOW - 800)),
+		          dict(kind="t", id=1, event="resume", ts=stamp(NOW - 400))]
+		worker = dict(agent="worker", tasks=[1], added=stamp(NOW - 120), agent_id="a")
+		view = TP.compute_view(dict(task_id=1, state="blocked", updated_at=NOW - 800, note=events[0]["text"]))
+		row = self.task(view, [worker], events)
+		self.assertEqual(row["state"], "in_progress")
+		self.assertNotIn("paused", row["note"].lower())
+		self.assertEqual(row["elapsed_seconds"], 120)
+		self.assertEqual(self.task(view, [], events)["state"], "idle")
+		self.assertEqual(self.task(view, [worker], events[:1])["state"], "blocked")
+		view.update(updated_at=NOW - 1, note="Need test data")
+		self.assertEqual(self.task(view, [worker], events)["state"], "blocked")
+
+	def test_missing_project(self):
+		"""Legacy tasks without a project belong in the unassigned filter, outside named projects."""
+		row = self.task(TP.compute_view(dict(task_id=1, state="idle")), project="")
+		self.assertEqual(row["project"], shared.ledger.PROJECT_UNDECIDED)
+		self.assertEqual(API._task_view(row)["parts"][0], shared.ledger.PROJECT_UNDECIDED)
 
 	def test_recorded_work_after_pause(self):
 		"""An older pause remains visible while the task displays its later review progress."""

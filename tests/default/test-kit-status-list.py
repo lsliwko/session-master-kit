@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import time
@@ -87,6 +88,54 @@ class StatusList(unittest.TestCase):
 					stream.write(b"- STATUS: FAILED checks\r\n- recorded diagnostics\r\n")
 				self.assertTrue(self.master._looks_finished(str(path)))
 		self.assertFalse(self.master._looks_finished(str(self.status("reference", b'See "STATUS: DONE" in the instructions.\n'))))
+
+	def test_blocked_status(self):
+		"""A registered job with a blocked report needs attention even after registry closure."""
+		self.status("waiting", b"STATUS: BLOCKED\n")
+		self.master.write_procs([self.agent("waiting", done=True, tasks=[3])])
+		for args in ((), ("--full",)):
+			out = self.view(*args)
+			self.assertIn("waiting BLOCKED", out)
+			self.assertNotIn("NO STATUS LINE", out)
+
+	def test_blocked_task_note(self):
+		"""A progress note explains a blocked task in the status report."""
+		self.tasks.write_text("# Tasks\n\n## Open\n\n### T3 | Verify\n- Status: open\n\n## Done\n", encoding="utf-8")
+		db = self.state / "plugins" / "task_progress" / "task_progress.db"
+		db.parent.mkdir(parents=True)
+		conn = sqlite3.connect(db, isolation_level=None)
+		try:
+			conn.execute("CREATE TABLE task_progress (task_id INTEGER, state TEXT, note TEXT, updated_at REAL)")
+			conn.execute("INSERT INTO task_progress VALUES (3, 'blocked', 'Needs sample data', 1000)")
+			self.assertNotIn("Needs sample data", self.view())
+			registered = patch.object(self.master, "load_plugins", return_value=[{"state": "loaded", "task_progress": object(), "status": [], "name": "task_progress", "warnings": []}])
+			registered.start()
+			self.addCleanup(registered.stop)
+			self.assertIn("T3 [blocked: Needs sample data]", self.view())
+			out = io.StringIO()
+			with redirect_stdout(out):
+				self.master.tooling_main("t-list", [])
+			self.assertIn("T3 [blocked: Needs sample data]", out.getvalue())
+			conn.execute("UPDATE task_progress SET note='paused until after review'")
+			events = [dict(kind="t", id=3, event="add", title="Verify", text="Check"),
+			          dict(kind="t", id=3, event="resume", ts="2025-01-01T00:00:00Z")]
+			self.ledger.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+			self.assertNotIn("paused until after review", self.view())
+		finally:
+			conn.close()
+
+	def test_relink_running_agent(self):
+		"""Adding a task link to a foreground run preserves its launch and observed model."""
+		entry = self.agent("worker", provider="gpt", brief_model="sonnet", requested_model="gpt-6.2-sol",
+		                   observed_model="gpt-6.3-astra", launcher_pid=os.getpid(), worker_pid=123,
+		                   launch_effort="high", run_id="run", agent_id="id", agent_run={"provider": "gpt"})
+		self.master.write_procs([entry])
+		self.master.agent_add("lead", "worker", "linked", entry["status"], tasks=[3], quiet=True)
+		row = self.master.read_procs()[0]
+		self.assertEqual(row["brief_model"], "gpt-6.3-astra")
+		for key in ("observed_model", "requested_model", "launcher_pid", "worker_pid", "agent_run", "launch_effort", "run_id"):
+			self.assertEqual(row[key], entry[key])
+		self.assertEqual(row["tasks"], [3])
 
 	def test_action_rows_and_full_view(self):
 		"""Show action rows first and keep standalone unregistered files in the full view."""

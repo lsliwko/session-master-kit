@@ -171,6 +171,42 @@ async function checkView() {
   check('view version probe reloads with automatic refresh off', versions.off === true);
   check('view cached page receives one automatic reload for a server value', !!versions.loop);
   check('view a changed server id also reloads', versions.server === true);
+  await loadView();
+  const filters = await js(`(() => {
+    view.meta.projects = {home: 'Home', other: 'Other'};
+    view.layout.opts.tasks = {group: 'paused', project: 'home'};
+    view.layout.opts.questions = {project: 'other'};
+    view.panels[view.panelKey({id:'tasks'})] = {data: {open: ['paused', 'postrelease', 'open', 'paused'].map((state, id) =>
+      ({id, state, project_id: id === 3 ? 'other' : 'home'}))}};
+    view.panels[view.panelKey({id:'questions'})] = {data: {open: [{id: 1, project_id: 'home'}, {id: 2, project_id: 'other'}],
+      other: [{id: 3, turn: 'closed', project_id: 'other', bookmarked: true}]}};
+    const ids = rows => rows.map(r => r.id).join();
+    const paused = ids(view.tasksShown()) === '0,1' && view.taskCounts().paused === 2 && view.tasksHiddenText().startsWith('2 of 4');
+    const open = ids(view.questionsShown());
+    view.layout.opts.questions.onlyBookmarks = true;
+    const chips = !view.showCategory({project: 'Code', category: 'code'}) && view.showCategory({project: 'Code', category: 'test'});
+    return {paused, chips, questions: open === '2' && ids(view.questionsShown()) === '3'};
+  })()`);
+  for (const key of ['paused', 'chips', 'questions']) check('view filtered rows ' + key, filters[key] === true, JSON.stringify(filters));
+  await js(`view.modal = {kind: 'question', question: {id: 7, revision: 1}, answer: 'unsent', topic: 'old', option: 'a'}; view.saveDialog()`);
+  await loadView();
+  await js(`(async () => {
+    view.openModal = (kind, data) => {view.modal = {kind, ...data};};
+    window.fetch = async () => new Response(JSON.stringify({ok:true, data:{id:7, revision:2, topic:'new', messages:[]}}));
+    await view.restoreDialog();
+  })()`);
+  check('view reload restores unsent text but discards stale choices', await waitFor(
+    `view.modal.question?.id === 7 && view.modal.answer === 'unsent' && view.modal.topic === 'new' &&
+      view.modal.option === '' && !sessionStorage.getItem(view.dialogKey())`, 3000));
+  await js(`(async () => {
+    let n = 0;
+    window.fetch = async url => new Response(JSON.stringify({ok:true, data:url.endsWith('/output')
+      ? {lines: Array.from({length: ++n}, (_, i) => 'line ' + i)} : {running: true}}));
+    await view.openAgent({name:'worker', run_id:'sample'});
+    view.modal.text = 'keep typing';
+  })()`);
+  check('view agent output grows without resetting the message draft', await waitFor(
+    `view.modal.output?.lines.slice(0, 2).join() === 'line 0,line 1' && view.modal.text === 'keep typing'`, 8000));
 }
 
 try {
@@ -1024,7 +1060,7 @@ async function checkReplyAsks(width, size, theme) {
   const ready = await js(`(() => {
     const row = ${row};
     const answer = [...(row?.querySelectorAll('button') || [])].find(b => b.textContent === 'Answer' && b.offsetWidth);
-    if (!answer || !row.innerText.includes('Which format? (a) Brief (b) Detailed')) return false;
+    if (!answer || !row.innerText.includes('Which format?\\n(a) Brief\\n(b) Detailed')) return false;
     window.replyDialogShown = false;
     document.querySelector('#dlg').addEventListener('shown.bs.modal', () => { window.replyDialogShown = true; }, {once: true});
     answer.click();
@@ -1035,7 +1071,7 @@ async function checkReplyAsks(width, size, theme) {
   const dialog = '#dlg.show';
   const shown = await waitFor(`window.replyDialogShown === true &&
     !!document.querySelector('${dialog} .modal-title')?.textContent.endsWith(${title}) &&
-    !!document.querySelector('${dialog} [role="log"]')?.innerText.includes('Which format?')`, 4000);
+    !!document.querySelector('${dialog} [role="log"]')?.innerText.includes('Which format?\\n(a) Brief\\n(b) Detailed')`, 4000);
   const fits = shown && await js(`(() => {
     const modal = document.querySelector('${dialog} .modal-dialog');
     const bounds = modal.getBoundingClientRect();
@@ -1367,10 +1403,8 @@ def end_chromes():
 	"""Kill the process group of every reported headless Chrome and remove its smk-browser profile (never any other Chrome)."""
 	for pid, profile in list(_CHROMES.items()):
 		try:
-			if hasattr(os, "killpg"):
-				os.killpg(pid, signal.SIGKILL)
-			else:
-				os.kill(pid, signal.SIGTERM)
+			if os.path.basename(profile).startswith("smk-browser-"):
+				D.tkit.signal_fixture(pid, getattr(signal, "SIGKILL", signal.SIGTERM), profile, group=hasattr(os, "killpg"))
 		except OSError:
 			pass
 		if os.path.basename(profile).startswith("smk-browser-"):
@@ -1382,7 +1416,7 @@ def _end_on_signal(signum, frame):
 	"""End the Chromes, then die from the signal as before."""
 	end_chromes()
 	signal.signal(signum, signal.SIG_DFL)
-	os.kill(os.getpid(), signum)
+	signal.raise_signal(signum)
 
 
 atexit.register(end_chromes)
@@ -1470,7 +1504,7 @@ def _chrome_gone():
 				break
 			time.sleep(0.2)
 		else:
-			os.killpg(pid, signal.SIGKILL)
+			D.tkit.signal_fixture(pid, signal.SIGKILL, profile, group=True)
 			return "FAIL", "Chrome group %d still alive after %s" % (pid, how)
 		if os.path.exists(profile):
 			shutil.rmtree(profile, ignore_errors=True)

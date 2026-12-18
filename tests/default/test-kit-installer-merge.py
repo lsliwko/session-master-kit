@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Settings merge, concurrent edits, migration and validation. Full setup runs in live-installer-setup."""
 import atexit
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -8,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
@@ -130,6 +133,87 @@ tkit.copy_kit(P13 / "session-master-kit", KIT, skip=("__pycache__", ".state", ))
 r = subprocess.run([sys.executable, "-I", str(P13 / "session-master-kit" / "master.py"), "migrate"], capture_output=True, env=dict(ENV, CLAUDE_PROJECT_DIR=str(P13), SESSION_MASTER_PROJECT_DIR=str(P13)), cwd=str(P13), timeout=120)
 out = (r.stdout + r.stderr).decode("utf-8", "replace")
 ok(r.returncode == 0 and "KEPT" in out and (P13 / "tools" / "session-master" / "session-master-config.json").read_text() == "{not json", "migrate keeps an invalid old config and says so: " + out[:160].strip())
+
+
+def migration_result(dry):
+	"""Capture migration actions and diagnostics without starting a command process."""
+	with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out):
+		code = inst.migrate(update_settings=True, dry=dry)
+	return code, [line for line in out.getvalue().splitlines() if not line.startswith(("migrate --dry-run", "migrate: tools/", "next:"))]
+
+
+for case, invalid in (("syntax", "{broken"), ("array", "[]")):
+	root = project("preflight-" + case)
+	kit = root / "session-master-kit"
+	kit.mkdir()
+	(kit / "master.py").write_text("# current")
+	dest = kit / "session-master-config.json"
+	dest.write_text(invalid)
+	old = root / "tools" / "session-master"
+	(old / "plugins").mkdir(parents=True)
+	(old / "briefs").mkdir()
+	(old / "plugins/p.py").write_text("# plugin")
+	(old / "briefs/job.md").write_text("job")
+	(old / "master.py").write_text("# old")
+	(old / "session-master.json").write_text('{"keep": 1, "old": true}')
+	(root / ".claude").mkdir()
+	settings = root / ".claude/settings.json"
+	settings.write_text('{"command": "tools/session-master/master.py hook"}')
+	inst.bind(SimpleNamespace(PROJECT=str(root), STATE=str(root / "state"), KIT_DIR=str(kit),
+	                          KIT_FOLDER=kit.name, CONFIG={}, P=inst._PM, _oneline=str))
+	before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+	preview = migration_result(True)
+	applied = migration_result(False)
+	ok(preview == applied and applied[0] != 0 and dest.name in " ".join(applied[1]),
+	   "dry run and apply both reject an invalid destination: " + invalid)
+	ok(before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} and not (root / "state").exists(),
+	   "failed preflight leaves all inputs in place without backups: " + invalid)
+	dest.write_text('{keep: 2,}')
+	preview = migration_result(True)
+	applied = migration_result(False)
+	ok(preview == applied and applied[0] == 0
+	   and inst._PM.json5_load(dest) == {"keep": 2, "old": True} and (kit / "briefs/job.md").is_file()
+	   and (kit / "plugins/p.py").is_file() and "session-master-kit/master.py" in settings.read_text(),
+	   "after repair, apply follows the preview and preserves destination keys: " + case)
+
+legacy = old / "session-master.json"
+legacy.write_text("[]")
+settings.write_text('{"command": "tools/session-master/master.py hook"')
+preview = migration_result(True)
+applied = migration_result(False)
+ok(preview == applied and applied[0] == 0 and sum(line.startswith("KEPT") for line in applied[1]) == 2
+   and legacy.is_file() and legacy.read_text() == "[]" and "tools/session-master" in settings.read_text(),
+   "both modes keep a non-object source and invalid hook settings")
+
+# A case-only update must survive both pruning and removal of added files on rollback.
+for prune in (False, True):
+	root = project("case-" + str(prune))
+	src, dest = root / "source", root / "kit"
+	src.mkdir()
+	dest.mkdir()
+	(dest / "module.py").write_bytes(b"old")
+	(src / "Module.py").write_bytes(b"new" if prune else b"old")
+	insensitive = (dest / "Module.py").exists()
+	inst.bind(SimpleNamespace(KIT_DIR=str(src), KIT_FOLDER="kit",
+	                          P=SimpleNamespace(state_dir=lambda *args: str(root), load_config=lambda *args: {})))
+	marker = io.StringIO()
+	with contextlib.redirect_stdout(io.StringIO()):
+		code = inst._install_checked(str(root), str(dest), prune, False, marker)
+	ok(code == 0 and "Module.py" in os.listdir(dest) and (dest / "Module.py").read_bytes() == (src / "Module.py").read_bytes()
+	   and (not (insensitive or prune) or "module.py" not in os.listdir(dest)), "case-only update with prune=" + str(prune))
+	with contextlib.redirect_stdout(io.StringIO()):
+		code = inst._rollback(str(root), str(dest), marker)
+	ok(code == 0 and inst.kit_payload(dest) == ["module.py"] and (dest / "module.py").read_bytes() == b"old",
+	   "rollback restores the old spelling and bytes with prune=" + str(prune))
+	if prune:
+		with contextlib.redirect_stdout(io.StringIO()):
+			inst._copy_kit(str(dest), retire=["module.py"])
+		ok(inst.kit_payload(dest) == ["Module.py"], "retirement leaves the renamed file in place")
+		store = inst._previous_dir(str(root), str(dest))
+		legacy = dict(inst._read_previous(store), added=["Module.py"])
+		problems = inst._restore_previous(store, str(dest), legacy)
+		ok(not problems and inst.kit_payload(dest) == ["module.py"] and (dest / "module.py").read_bytes() == b"old",
+		   "an older manifest listing the new spelling as added cannot remove the restored file")
 
 shutil.rmtree(T, ignore_errors=True)
 print("FAILS:", tkit.failures())

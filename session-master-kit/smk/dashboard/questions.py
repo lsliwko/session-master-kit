@@ -5,6 +5,22 @@ from smk.dashboard import shared
 from smk.dashboard import snapshot_cache
 
 
+def has_choices(text):
+	"""Recognize a set of option labels even when the choices include links."""
+	return len(set(re.findall(r"(?<!\S)\(([a-e])\)(?=\s)", text, re.I))) >= 2
+
+
+def question_display(text, choices, after_link=False):
+	"""Format plain text for pre-wrapped question rows and messages, leaving numbered lines intact."""
+	# A link occupies the preceding column. Its following text need not start a new line.
+	if after_link:
+		text = "x" + text
+	if choices:
+		text = re.sub(r"(?<=[^\s*-])[ \t]+(?=\([a-e]\)\s)", "\n", text, flags=re.I)
+	text = re.sub(r"^([ \t]*)[-*] ", r"\1• ", text, flags=re.M)
+	return text[1:] if after_link else text
+
+
 def _parse_md_fields(block):
 	"""Parse '- Key: Value' bullet lines (including indented continuations) from a ledger markdown block."""
 	fields = {}
@@ -14,7 +30,7 @@ def _parse_md_fields(block):
 		if line.startswith("- ") and ":" in line[2:]:
 			k, v = line[2:].split(":", 1)
 			k = k.strip()
-			v = v.strip()
+			v = v[1:] if k in ("Question", "Answer") and v.startswith(" ") else v.strip()
 			cur_key = k
 			if k in fields:
 				fields[k] = fields[k] + "\n" + v
@@ -22,14 +38,16 @@ def _parse_md_fields(block):
 				fields[k] = v
 				order.append(k)
 		elif cur_key is not None and (line.startswith("  ") or line.startswith("\t")):
-			# Remove the Markdown indent only. Task descriptions can contain nested lists and code.
-			fields[cur_key] = fields[cur_key] + "\n" + (line[2:] if cur_key in ("Task", "Extra instructions") and line.startswith("  ") else line.strip())
+			# Remove only the Markdown indent from descriptions and messages.
+			fields[cur_key] = fields[cur_key] + "\n" + (line[2:] if cur_key in ("Task", "Extra instructions", "Question", "Answer") and line.startswith("  ") else line.strip())
 	return fields, order
 
 
 def _question_detail(block, impact=()):
 	"""Structured fields of one question, shared by the panel and detail endpoint."""
 	fields, field_order = _parse_md_fields(block)
+	prompt = fields.get("Question", "")
+	display = question_display(prompt, has_choices(prompt))
 	return {
 		"id": shared.ledger.q_num(block),
 		"project": fields.get("Project") or shared.P.home_project_name(shared.M.PROJECT, shared.M.CONFIG),
@@ -37,7 +55,8 @@ def _question_detail(block, impact=()):
 		"approval": bool(fields.get("Approval options")),
 		"attachment_count": len(shared.ledger.q_attached_pictures(block)),
 		"title": shared.ledger.q_title(block),
-		"question": fields.get("Question", ""),
+		"question": prompt,
+		**({"display_question": display} if display != prompt else {}),
 		"asked": fields.get("Asked", ""),
 		"board": fields.get("Board", ""),
 		"where": fields.get("Where", ""),

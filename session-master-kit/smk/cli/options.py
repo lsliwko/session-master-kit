@@ -6,7 +6,7 @@ from smk.base.errors import KitError
 from smk.base.flat import submod as _submod
 
 
-_Q_OPT = re.compile(r"\(([a-e])\)\s*(.+?)(?=\s*[;,.]?\s*\([a-e]\)\s|$)", re.S)
+_Q_OPT = re.compile(r"\(([a-e])\)[ \t]*(.+?)(?=\([a-e]\)\s|$)", re.M)
 
 
 def q_options(text):
@@ -29,7 +29,7 @@ def q_ok(e):
 	d = q_default(e)
 	if d:
 		return "OK = " + d
-	if q_options(_submod("ledger").q_field(e, "Question")):
+	if q_options(_submod("ledger")._question_text(e)):
 		return "OK = ? (options, no default: ask for the letter)"
 	return ""
 
@@ -42,7 +42,7 @@ def q_note(nums):
 		e = next((x for x in opn if _submod("ledger").q_num(x) == n), None)
 		if not e:
 			continue
-		o = q_options(_submod("ledger").q_field(e, "Question"))
+		o = q_options(_submod("ledger")._question_text(e))
 		d = q_default(e)
 		letters = "/".join("(%s)" % k for k in sorted(o))
 		part = ""

@@ -77,7 +77,7 @@ def get_panels(ctx, query):
 def get_panel(_ctx, _query, spec):
 	"""One panel's data."""
 	spec = urllib.parse.unquote(spec)
-	return api_views.panel_data(_scope(api_core._live_snapshot() if spec in ("refusals", "test-timings") else api_core._snapshot(), _query, {spec.partition(":")[0]}), spec)
+	return api_views.panel_data(_scope(api_core._live_snapshot() if spec in api_views.LIVE_PANELS else api_core._snapshot(), _query, {spec.partition(":")[0]}), spec)
 
 
 def get_usage(_ctx, query):
@@ -160,8 +160,13 @@ def get_question(_ctx, query, qid):
 		q["decision_export"] = thread["decision_export"]
 	if query is not None:
 		paths, cache = _question_paths(thread), {}
-		if paths is not None:
-			q["messages"] = [dict(msg, parts=paths.parts(msg["text"], cache)) for msg in q["messages"]]
+		for msg in q["messages"]:
+			parts = paths.parts(msg["text"], cache) if paths is not None else [{"text": msg["text"]}]
+			choices = questions.has_choices(msg["text"])
+			for i, part in enumerate(parts):
+				if "reference" not in part:
+					part["text"] = questions.question_display(part["text"], choices, after_link=i > 0)
+			msg["parts"] = parts
 	q["fields"] = [f for f in q["fields"] if f["key"] != "Conversation"]
 	found = list(ledger.q_picture_entries(block, dimensions=True))
 	pictures, earlier = [row for row, _ in found], []
@@ -267,7 +272,7 @@ def get_inbox(_ctx, query):
 		raise api_core.ApiError(400, "bad_request", "limit must be a number from 1 to %d" % INBOX_MAX_LIMIT)
 	posts, cur = shared.M.read_inbox()
 	cur = min(max(int(cur or 0), 0), len(posts))
-	items = [{"id": i, "ts": p.get("ts") or "", "from": p.get("from") or "", "to": p.get("to") or "", "text": str(p.get("text") or ""),
+	items = [{"id": p.get("inbox_id", i), "ts": p.get("ts") or "", "from": p.get("from") or "", "to": p.get("to") or "", "text": str(p.get("text") or ""),
 	          "project_id": p.get("project_id", "home"), "unread": i > cur, "corrupt": bool(p.get("corrupt"))} for i, p in enumerate(posts, 1)]
 	key = query.get("project", [""])[0]
 	if key and key != "all":

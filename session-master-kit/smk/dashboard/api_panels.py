@@ -36,6 +36,9 @@ def _quota_view(q):
 	"""Display form of a provider quota: used and left percent, bar colour, short label and detail parts."""
 	q = q or {}
 	fmt_k, status, rem = render._fmt_k, q.get("status") or "unknown", q.get("remaining_pct")
+	if status == "login_required":
+		return {"known": False, "used_pct": None, "left_pct": None, "color": "danger", "label": "Login required",
+		        "details": [q["detail"]], "show_details": True}
 	u24, u7 = int(q.get("used_24h_tokens") or 0), int(q.get("used_7d_tokens") or 0)
 	usd24, usd7 = float(q.get("used_24h_usd") or 0.0), float(q.get("used_7d_usd") or 0.0)
 	windows = q.get("windows") or []
@@ -138,12 +141,13 @@ def _panel_activities(snap, _args):
 
 def _task_models(t):
 	"""Model chips of a task: contributing models, or the completing model with its tier ([top], [light], ...)."""
+	running = [{"label": model, "strong": False, "title": "Running agent"} for model in t.get("running_models", [])]
 	if not t.get("completed_by") and t.get("models"):
-		return [{"label": (str(m.get("provider")) + ":" if m.get("provider") else "") + str(m.get("model") or ""), "strong": False, "title": ""}
+		return running + [{"label": (str(m.get("provider")) + ":" if m.get("provider") else "") + str(m.get("model") or ""), "strong": False, "title": ""}
 		        for m in t["models"]]
 	model = str(t.get("completed_model") or "").strip()
 	if not model:
-		return []
+		return running
 	named = [m for m in (t.get("tokens_models") or {}) if m and m != "?"]
 	tier, by_agent = str(t.get("completed_tier") or ""), t.get("completed_by") == "agent"
 	label = (f"{model} +{len(named) - 1}" if len(named) > 1 else model) + (f" [{tier}]" if tier else "") + ("" if by_agent else " (master)")
@@ -152,7 +156,7 @@ def _task_models(t):
 		title.append("tier: " + tier)
 	if t.get("completed_provider"):
 		title.append("provider: " + str(t["completed_provider"]))
-	return [{"label": label, "strong": tier in ("top", "deep"), "title": " · ".join(title)}]
+	return [m for m in running if m["label"] != model] + [{"label": label, "strong": tier in ("top", "deep"), "title": " · ".join(title)}]
 
 
 def _configured_name():
@@ -195,6 +199,8 @@ def _task_view(t):
 	if init_est is not None and est is not None and init_est != est:
 		est_txt += f" (was {fmt_dur(init_est)})"
 	parts = [_row_project(t), "Est " + est_txt]
+	if t.get("snooze_until"):
+		parts.append("Stalls snoozed until " + timefmt.format_local(t["snooze_until"], "%Y-%m-%d %H:%M:%S"))
 	if t.get("paused") and state in ("in_progress", "review"):
 		parts.append("Paused in ledger")
 	if est and not similar and state not in ("done", "failed", "review"):

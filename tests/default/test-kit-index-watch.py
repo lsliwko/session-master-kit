@@ -34,7 +34,7 @@ class Watcher(unittest.TestCase):
 		"""Repeated starts share a PID. Only a deliberate stop suppresses a restart."""
 		w = self.w
 		with patch.object(w.subprocess, "Popen") as spawn, patch.object(w, "alive", return_value=True), \
-		     patch.object(w.PC, "stop_process") as stop:
+		     patch.object(w.PC, "stop_process_wait", return_value=True) as stop:
 			spawn.return_value.pid = 42
 			self.assertIn("not running", self.command("status"))
 			self.assertIn("started pid 42", self.command("start", "--every", "7"))
@@ -42,10 +42,29 @@ class Watcher(unittest.TestCase):
 			spawn.assert_called_once()
 			self.assertIn("every 7 s", self.command("status"))
 			self.assertIn("stopped pid 42", self.command("stop"))
-			stop.assert_called_once_with(42)
+			stop.assert_called_once_with(42, still_owned=w.alive)
 			self.assertTrue(w.read_state()["stopped"])
 			self.assertIn("not running", self.command("stop", "--restart"))
 			self.assertFalse(w.read_state()["stopped"])
+
+	def test_stop_requires_identity(self):
+		"""Unknown commands, process groups and unrelated commands cannot authorize a signal."""
+		w = self.w
+		with patch.object(w.PC, "pid_alive", return_value=True), patch.object(w.PC, "command_line_of") as cmd, \
+		     patch.object(w.PC, "stop_process_wait") as stop:
+			for pid, command in ((42, None), (42, "other.py"), (-1, w.SCRIPT), (True, w.SCRIPT)):
+				w.write_state({"pid": pid})
+				cmd.return_value = command
+				self.assertIn("not running", self.command("stop"))
+			stop.assert_not_called()
+
+	def test_reused_pid_during_stop(self):
+		"""A new command on the same PID during the grace period must never receive SIGKILL."""
+		w = self.w
+		with patch.object(w.PC, "pid_alive", return_value=True), patch.object(w.PC, "command_line_of", return_value="other.py"), \
+		     patch.object(w.PC.os, "kill") as kill:
+			self.assertFalse(w.PC.stop_process_wait(42, grace=0, still_owned=w.alive))
+			kill.assert_called_once_with(42, w.signal.SIGTERM)
 
 	def test_failure_and_signal(self):
 		"""One round records both failures, logs them and clears the PID on a simulated signal."""

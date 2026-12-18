@@ -72,6 +72,34 @@ def normalize_hook_payload(data):
 	return proto, norm
 
 
+def audit_ids(data):
+	"""Return session, agent and call identifiers without adding fields to the hook or plugin payload."""
+	session = data.get("session_id") or data.get("codex_session_id") or data.get("sessionId")
+	call = (data.get("tool_use_id") or data.get("toolUseId") or data.get("tool_call_id")
+	        or data.get("toolCallId") or data.get("call_id"))
+	if not call and isinstance(data.get("toolCall"), dict):
+		call = data["toolCall"].get("id")
+	return session, data.get("agent_id") or data.get("agentId") or "", call
+
+
+def permission_reason(data):
+	"""Return the reason or reason type supplied with a permission event for local classification."""
+	reason = (data.get("permission_decision_reason") or data.get("permissionDecisionReason")
+	          or data.get("decision_reason") or data.get("reason"))
+	return reason.get("type") if isinstance(reason, dict) else reason
+
+
+def tool_failed(data):
+	"""Recognize explicit failure events and structured failure indicators."""
+	result = data.get("tool_response") or data.get("toolResult") or data.get("toolResponse") or data.get("tool_result")
+	if not isinstance(result, dict):
+		result = {}
+	code = result.get("exit_code", result.get("exitCode", data.get("exit_code")))
+	return (data.get("hook_event_name") == "PostToolUseFailure" or result.get("is_error") is True
+	        or result.get("isError") is True or result.get("resultType") == "failure"
+	        or result.get("success") is False or (type(code) is int and code != 0))
+
+
 def _normalize_hook_payload(data):
 	"""Return (protocol, normalized_dict) with Claude-compatible keys plus original fields preserved."""
 	if not isinstance(data, dict):

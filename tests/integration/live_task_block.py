@@ -175,7 +175,7 @@ try:
 	for n, refs in ((11, "Q7,Q8"), (12, "Q7"), (14, "Q7"), (15, "Q7,T13"), (16, "Q9,Q10")):
 		run("t-block", str(n), "--on", refs)
 	for n in (11, 13, 14, 15):
-		run("t-est", str(n), "--state", "blocked", "--pct", "30", "--importance", "high" if n == 11 else "medium")
+		run("t-est", str(n), "--state", "idle" if n == 11 else "blocked", "--pct", "30", "--importance", "high" if n == 11 else "medium")
 	run("t-pause", "14")
 	question = call("GET", "/questions/7")[1]
 	ok(question.get("blocking_tasks") == [11, 12, 14, 15], "question detail links all dependent open tasks")
@@ -197,7 +197,7 @@ try:
 	ok(call("POST", "/questions/8/answer", {"answer": "a"})[0] == 200, "answer the last question")
 	t = call("GET", "/tasks/11")[1]
 	ok(t["state"] == "idle" and t["progress_pct"] == 30 and call("GET", "/tasks/13")[1]["state"] == "blocked",
-	   "only progress blocks with a fulfilled wait become idle and keep their progress")
+	   "a fulfilled wait preserves progress and leaves independent blocks in place")
 	next_tasks = run("t-progress", "--next")[1]
 	ok("T11" in next_tasks and "T13" not in next_tasks and "T14" not in next_tasks and
 	   "T11 [open" in run("t-list")[1], "released task is pending in CLI lists; unrelated and paused tasks are held")
@@ -210,8 +210,8 @@ try:
 	ok(len(release_posts(11)) == 1, "changing an answer does not announce the same wait again")
 	run("t-done", "13", "finished")
 	pending = offered(tp._read_progress_rows(os.path.join(STATE, "plugins", "task_progress", "task_progress.db")))
-	ok(len(release_posts(15)) == 1 and "Q7 -> b; start it" in release_posts(15)[0] and 15 in pending,
-	   "a task dependency that clears last releases the progress block and posts the earlier answer")
+	ok(len(release_posts(15)) == 1 and "Q7 -> b; progress is blocked" in release_posts(15)[0] and 15 not in pending,
+	   "clearing the last dependency posts the earlier answer and preserves the independent progress block")
 	ok(run("q-done", "10")[0] == 0 and not release_posts(16), "closing the second question first keeps the task waiting")
 	ok(run("q-answer", "9", "first")[0] == 0 and len(release_posts(16)) == 1
 	   and "Q9 -> first, Q10 -> closed; start it" in release_posts(16)[0], "the reverse order releases on the last answer and records the closure")

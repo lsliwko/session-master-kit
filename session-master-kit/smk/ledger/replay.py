@@ -88,7 +88,7 @@ def question_threads(events):
 def _transcript(thread):
 	"""Indent even field-like message lines so they cannot change the Markdown structure."""
 	return "- Conversation:\n" + "".join("  %s %s\n    %s\n" % (
-		m["side"].title(), m["time"], "\n    ".join(m["text"].splitlines())) for m in thread["messages"])
+		m["side"].title(), m["time"], entries._message_lines(m["text"], "    ")) for m in thread["messages"])
 
 
 def _with_question_fields(block, fields):
@@ -98,7 +98,7 @@ def _with_question_fields(block, fields):
 	if "project" in fields:
 		block = entries._with_project(block, fields["project"])
 	if "text" in fields:
-		line = "- Question: " + entries._task_text(fields["text"])
+		line = "- Question: " + entries._message_lines(fields["text"])
 		block, replaced = re.subn(r"(?m)^- Question:.*(?:\n[ \t].*)*", lambda m: line, block, count=1)
 		if not replaced:
 			block = item_facts._insert_after_status(block, [line])
@@ -246,7 +246,7 @@ def ledger_replay(kind, events, waits=None, active_waits=None, dependencies=None
 			elif kind == "q" and e in ("answer", "superseded"):
 				text = ev.get("text", "") if e == "answer" else f"superseded by Q{ev.get('by')}"
 				base[n] = b
-				blocks[n] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: answered {d}", b).rstrip("\n") + f"\n- Answer: {entries._task_text(text)}\n"
+				blocks[n] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: answered {d}", b).rstrip("\n") + f"\n- Answer: {entries._message_lines(text)}\n"
 				state[n] = "closed"
 				closed.append(n)
 			elif kind == "t" and e == "done":

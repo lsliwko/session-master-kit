@@ -88,6 +88,7 @@ def _collect_snapshot(live=None):
 
 	Reads the lock, the process registry, the inbox, the file locks and session-stats.jsonl; refreshes the statistics first.
 	"""
+	ticket = snapshot_cache.source_ticket()
 	snapshot_parts._maybe_refresh_stats()
 	if live is None:
 		live = snapshot_live._collect_live()
@@ -124,10 +125,7 @@ def _collect_snapshot(live=None):
 	token_usage_30d_all, token_usage_30d_by_prov = metrics_hourly._collect_hourly_tokens_24h(
 		stats_rows, window_days=30, agent_rows=context_rows, usage_events=usage_events, request_windows=request_windows, rolling_series=rolling)
 	as_of = rolling.get("now")
-	context, limits, agent_sources = snapshot_parts._context_part(live, stats_rows, context_rows)
-	for stale in [k for k in list(snapshot_cache._AGENT_SOURCES) if k not in agent_sources]:	# never an empty moment for /api/agent-output
-		snapshot_cache._AGENT_SOURCES.pop(stale, None)
-	snapshot_cache._AGENT_SOURCES.update(agent_sources)
+	context, limits, agent_sources, compactions = snapshot_parts._context_part(live, stats_rows, context_rows)
 
 	def window_breakdowns():
 		"""Use the same project links when deduplicating in the combined and filtered views."""
@@ -166,7 +164,7 @@ def _collect_snapshot(live=None):
 	self_test = snapshot_parts._provider_self_test(general_settings, stats_rows)
 	if self_test.get("changed"):
 		improvement_notes_detail = snapshot_parts._collect_improvement_notes_detail()	# the self-test opened or closed notes
-	return {
+	result = {
 		**({"_stats_rows": stats_rows, "_usage_events": usage_events, "_unread": unread} if shared.M.PROJECTS else {}),
 		**{k: v for k, v in live.items() if not k.startswith("_")},
 		"generated_at": timefmt.format_local(),
@@ -192,17 +190,21 @@ def _collect_snapshot(live=None):
 		"sqlite": sqlite_stats,
 		"guard_savings": metrics_sqlite._guard_savings(),
 	}
+	snapshot_cache.publish_sources(ticket, agent_sources, compactions)
+	return result
 
 
 def shared_snapshot(live=None):
 	"""10.8.1: single-flight snapshot for the HTTP server: a request that arrives while another request computes a snapshot waits
 	for that one and reuses it (N parallel page loads = one computation, not N). Nothing is cached after the computation ends.
 	LIVE = live_snapshot() result to build on when this request computes."""
-	with snapshot_cache._SNAP_FLIGHT["lock"]:
-		ev = snapshot_cache._SNAP_FLIGHT["event"]
+	flight = snapshot_cache._SNAP_FLIGHT
+	with flight["lock"]:
+		number = snapshot_cache.current_generation()
+		ev = flight["events"].get(number)
 		leader = ev is None
 		if leader:
-			ev = snapshot_cache._SNAP_FLIGHT["event"] = threading.Event()
+			ev = flight["events"][number] = threading.Event()
 			ev.result, ev.error = None, None
 	if not leader:
 		if ev.wait(120):
@@ -210,16 +212,18 @@ def shared_snapshot(live=None):
 				raise ev.error	# the leader's failure is this round's result: followers do not repeat the failing computation
 			if ev.result is not None:
 				return ev.result
-		return collect_snapshot(live)
+		with snapshot_cache.generation(number):
+			return collect_snapshot(live)
 	try:
-		ev.result = collect_snapshot(live)
+		with snapshot_cache.generation(number):
+			ev.result = collect_snapshot(live)
 		return ev.result
 	except BaseException as ex:
 		ev.error = ex
 		raise
 	finally:
-		with snapshot_cache._SNAP_FLIGHT["lock"]:
-			snapshot_cache._SNAP_FLIGHT["event"] = None
+		with flight["lock"]:
+			del flight["events"][number]
 		ev.set()
 
 
@@ -236,9 +240,10 @@ def agent_output(name):
 	"""Return the bounded recent-output payload for the live sub-agent `name`, or None when no such agent is listed."""
 	if not name:
 		return None
-	if name not in snapshot_cache._AGENT_SOURCES:
+	src = snapshot_cache.source("agent", name)
+	if not src:
 		shared_snapshot()
-	src = snapshot_cache._AGENT_SOURCES.get(name)
+		src = snapshot_cache.source("agent", name)
 	if not src:
 		return None
 	return dict(metrics_output.agent_output_tail(src["transcript"], src["status"]), name=name, generated_at=timefmt.format_local())
@@ -247,9 +252,10 @@ def agent_output(name):
 def compaction_history(key, limit=100):
 	"""Compactions of the session KEY ("master" or "agent:<name>") of the context panel, newest first, with a summary; None when
 	the session is unknown or its provider keeps no history. LIMIT caps the entries listed (the summary covers all of them)."""
-	if key not in snapshot_cache._COMPACTION_SOURCES:
+	src = snapshot_cache.source("compaction", key)
+	if not src:
 		shared_snapshot()
-	src = snapshot_cache._COMPACTION_SOURCES.get(key)
+		src = snapshot_cache.source("compaction", key)
 	prov = shared.P.get_provider(shared.P.canonical_provider(src[0])) if src else None
 	events = prov.compaction_events(shared.M.PROJECT, src[1], src[2], src[3]) if prov else None
 	if not events:

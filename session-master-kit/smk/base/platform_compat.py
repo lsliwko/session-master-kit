@@ -19,6 +19,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 PLATFORM = sys.platform  # tests monkeypatch this ("win32", "linux", "darwin")
@@ -1014,6 +1015,61 @@ def _ca_context(ssl, path):
 
 # ---- files ----
 
+def case_alias(root, rel):
+	"""Return the actual relative name if REL opens a differently spelled entry, else None.
+
+	Directory entries distinguish case aliases from two separate names, even hard links.
+	"""
+	if not os.path.lexists(os.path.join(root, rel)):
+		return None
+	parts = []
+	for part in rel.split(os.sep):
+		folder = os.path.join(root, *parts)
+		names = os.listdir(folder)
+		if part not in names:
+			path = os.path.join(folder, part)
+			part = next((n for n in names if n.casefold() == part.casefold()
+			             and os.path.samefile(path, os.path.join(folder, n))), part)
+		parts.append(part)
+	actual = os.path.join(*parts)
+	return actual if actual != rel else None
+
+
+def rename_case(root, old, new):
+	"""Change the spelling of an entry through a temporary sibling, restoring it on failure."""
+	for before, after in zip(old.split(os.sep), new.split(os.sep)):
+		src, dst = os.path.join(root, before), os.path.join(root, after)
+		if before != after:
+			names = os.listdir(root)
+			if before not in names and after in names and os.path.isdir(dst):	# a sibling already renamed this folder
+				root = dst
+				continue
+			if after in names:
+				raise FileExistsError(dst)
+			folder = tempfile.mkdtemp(prefix=".smk-case-", dir=root)
+			tmp = os.path.join(folder, "entry")
+			try:
+				replace_atomic(src, tmp)
+				try:
+					replace_atomic(tmp, dst)
+				except BaseException:
+					replace_atomic(tmp, src)
+					raise
+			finally:
+				# Keep the original recoverable if even the restore failed.
+				if not os.path.lexists(tmp):
+					os.rmdir(folder)
+		root = dst
+
+
+def clone_metadata(path):
+	"""Return comparable permissions, ownership, flags and extended attributes for cache clones."""
+	st = os.lstat(path)
+	attrs = tuple((k, os.getxattr(path, k, follow_symlinks=False))
+	              for k in sorted(os.listxattr(path, follow_symlinks=False))) if hasattr(os, "listxattr") else ()
+	return st.st_mode, st.st_uid, st.st_gid, getattr(st, "st_flags", 0), attrs
+
+
 def clone_file(src, dst):
 	"""Clone a regular file into a new DST. Return False on failure and remove any output created by this call."""
 	created = False
@@ -1309,7 +1365,7 @@ def stop_process(pid):
 		pass
 
 
-def stop_process_wait(pid, grace=5.0):
+def stop_process_wait(pid, grace=5.0, *, still_owned=None):
 	"""Stop process PID: SIGTERM, wait up to GRACE seconds for it to end, then SIGKILL (Windows: terminate again). True when it is gone."""
 	stop_process(pid)
 	end = time.time() + grace
@@ -1317,6 +1373,8 @@ def stop_process_wait(pid, grace=5.0):
 		time.sleep(0.05)
 	if pid_alive(pid) is False:
 		return True
+	if still_owned is not None and not still_owned(pid):
+		return False
 	try:
 		os.kill(int(pid), getattr(signal, "SIGKILL", signal.SIGTERM))
 	except OSError:

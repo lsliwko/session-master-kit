@@ -6,6 +6,7 @@ from smk.hooks import common
 from smk.pluginhost import loader
 from smk.session import handover
 from smk.session import home
+from smk.session import inbox
 from smk.session import master_lock
 from smk.session import processes
 from smk.session.home import P
@@ -48,6 +49,8 @@ def session_hook():
 	proto, data = P.normalize_hook_payload(raw)
 	source = data.get("source") if isinstance(data.get("source"), str) else ""
 	extra = [resume_master(data)]	# before anything that elects a new master
+	if not data.get("agent_id"):
+		inbox.recover_archive()
 	if source != "compact" and not data.get("agent_id"):
 		try:
 			extra.append(_submod("system_optimisations").session_line())	# opt-in, time-limited, fails open

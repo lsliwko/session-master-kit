@@ -69,7 +69,7 @@ def config(**block):
 
 def only(*names):
 	"""Return a `parts` block with just the parts NAMES switched on."""
-	return {p: p in names for p in ("hooks", "archive", "logs", "temp", "stale", "health")}
+	return {p: p in names for p in ("hooks", "agents", "archive", "logs", "temp", "stale", "health")}
 
 
 def step(now, before=""):

@@ -21,11 +21,10 @@ class AfterDemo(unittest.TestCase):
 	"""The watcher that runs commands after a demo."""
 	def _wait_gone(self, pid, secs=15):
 		"""Wait until process PID ends."""
+		pc = base.tkit.load("platform_compat")
 		end = time.time() + secs
 		while time.time() < end:
-			try:
-				os.kill(pid, 0)
-			except OSError:
+			if pc.pid_alive(pid) is False:
 				return True
 			time.sleep(0.2)
 		return False
@@ -49,14 +48,22 @@ class AfterDemo(unittest.TestCase):
 		P = Proj()
 		game = sleeper()
 		out = P.s("ran.txt")
-		P.run("after-demo", "--pid", game.pid, "echo ran >> '%s'; sleep 4" % out)
-		time.sleep(1.0)
-		watcher = next(e["pid"] for e in P.registry() if "after-demo queue watcher" in (e.get("what") or ""))
+		write(P.s("after-demo.seq"), "1")
+		write(P.s("after-demo-queue.json"), json.dumps([{"id": 1, "pid": game.pid,
+		      "cmd": "echo ran >> '%s'; sleep 4" % out, "cwd": P.root}]))
+		watcher = subprocess.Popen([sys.executable, "-I", os.path.join(P.kit, "master.py"), "after-demo-watch"],
+		                           cwd=P.root, env=P.env)
 		game.kill()
 		game.wait()
-		time.sleep(2.0)
-		self.assertEqual(read(out).count("ran"), 1)
-		os.kill(watcher, signal.SIGKILL)
+		try:
+			deadline = time.monotonic() + 10
+			while not read(out) and watcher.poll() is None and time.monotonic() < deadline:
+				time.sleep(0.1)
+			self.assertEqual(read(out).count("ran"), 1)
+			self.assertIsNone(watcher.poll())
+		finally:
+			watcher.kill()
+			watcher.wait(timeout=5)
 		time.sleep(0.5)
 		g2 = sleeper()
 		P.run("after-demo", "--pid", g2.pid, "true")

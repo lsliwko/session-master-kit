@@ -10,12 +10,11 @@ import sys
 import time
 
 from smk.dashboard import shared
+from smk.search import queries
+from smk.search.queries import MAX_LIMIT, MAX_QUERY_LENGTH, QUERY_OPS
 
 
 SCRIPTS = {"code": "code-search.py", "docs": "doc-search.py"}
-QUERY_OPS = {"code": ("q", "def", "outline", "callers", "callees", "uses", "hier", "show", "refs"), "docs": ("q", "section")}
-MAX_QUERY_LENGTH = 512
-MAX_LIMIT = 100
 MAX_SOURCE_LINES = 2000
 MAX_PICK = 1000000
 
@@ -27,22 +26,34 @@ def query_options(kind, params, *, http=False):
 		raise ValueError("invalid index operation or format" if http else "invalid index operation")
 	limit = params.get("limit")
 	if "limit" in params:
-		if http and re.fullmatch(r"[0-9]{1,3}", limit):
-			limit = int(limit)
-		if type(limit) is not int or not 1 <= limit <= MAX_LIMIT:
-			raise ValueError(f"limit must be 1-{MAX_LIMIT}")
+		limit = queries.limit(limit if http or type(limit) is int else None)
 	query_key = "q" if http else "query"
 	fields = {query_key, "file"} if op == "section" else {query_key}
 	optional = {"op", "limit"}
+	options = {"limit": limit}
+	if op == "local":
+		options["adapter"] = queries.adapter(params.get("adapter"))
+		optional.add("adapter")
+	if op == "decision" and "since" in params:
+		options["since"] = queries.date(params["since"])
+		optional.add("since")
+	if op == "writers" and "no_init" in params:
+		flag = params["no_init"]
+		if http and flag in ("true", "false"):
+			flag = flag == "true"
+		if type(flag) is not bool:
+			raise ValueError("no_init must be a boolean")
+		options["no_init"] = flag
+		optional.add("no_init")
 	if op == "show":
 		optional.update(("pick", "lines"))
-	if params.keys() - optional != fields or any(
-		not isinstance(params[key], str) or not params[key].strip() or len(params[key]) > MAX_QUERY_LENGTH or "\0" in params[key]
-		for key in fields):
+	if params.keys() - optional != fields:
 		raise ValueError(f"expected {query_key} and, for section only, file (1-{MAX_QUERY_LENGTH} characters each)")
-	options = {"q": params[query_key], "limit": limit}
+	options["q"] = queries.text(params[query_key])
+	if op in ("toc", "usage"):
+		queries.relative(options["q"])
 	if op == "section":
-		options["file"] = params["file"]
+		options["file"] = queries.text(params["file"])
 	if op == "show":
 		if "lines" in params and limit is not None:
 			raise ValueError("use either lines or limit for show")
@@ -69,7 +80,7 @@ def _inside(root, path):
 		return False
 
 
-def _query(tool, db, kind, op, allowed, q, limit, file=None, pick=None, lines=None):
+def _query(tool, db, kind, op, allowed, q, limit, file=None, pick=None, lines=None, no_init=False, since=None, adapter=None):
 	"""Call the same command functions as the CLI against one read-only WAL snapshot."""
 	allowed = functools.lru_cache(maxsize=1024)(allowed)
 
@@ -82,6 +93,10 @@ def _query(tool, db, kind, op, allowed, q, limit, file=None, pick=None, lines=No
 
 	db.row_factory = checked_row
 	argv = [op, "--no-index"]
+	if no_init:
+		argv.append("--no-init")
+	if since:
+		argv.extend(["--since", since])
 	if op == "show":
 		if pick is not None:
 			argv.extend(["--pick", str(pick)])
@@ -91,7 +106,7 @@ def _query(tool, db, kind, op, allowed, q, limit, file=None, pick=None, lines=No
 		argv.extend(["-n", str(limit or MAX_LIMIT)])
 	elif limit and op not in ("outline", "section"):
 		argv.extend(["-k" if op == "q" else "-n", str(limit)])
-	args = tool.parse_args(argv + ["--"] + ([file] if file else []) + [q])
+	args = tool.parse_args(argv + ["--"] + [x for x in (file, adapter, q) if x is not None])
 	if op == "outline":
 		args.limit = limit or MAX_LIMIT
 	if op == "show":
@@ -163,8 +178,10 @@ def _run(kind, op, options, resolve_project):
 	paths = set(options.get("paths", []))
 	if op == "section":
 		paths.add(options["file"])
-	if op == "outline":
+	if op in ("outline", "toc", "usage"):
 		paths.add(options["q"])
+	if op == "local" and options["adapter"] not in tool.CFG.get("queries", {}):
+		return {"error": [400, "bad_request", "unknown project query"]}
 	if not all(allowed(path) for path in paths):
 		return {"error": [400, "bad_request", "expected a relative path inside the project"]}
 	path = tool.db_path()

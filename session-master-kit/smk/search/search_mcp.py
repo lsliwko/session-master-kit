@@ -13,11 +13,13 @@ INDEX_WORKER = KIT / "dashboard_index.py"
 INDEX = runpy.run_path(str(INDEX_WORKER))
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 TOOLS = {
-    "search_docs": ("docs", "Use `q` for ranked documentation excerpts or `section` for one heading in a project-relative `file`."),
+    "search_docs": ("docs", "Use `q` for ranked excerpts, `section` for a heading in a project-relative file, "
+                    "`toc` for a file's headings, `tool` for tools, `usage` for examples by path, "
+                    "`decision` for decisions or `local` for a configured adapter."),
     "search_code": ("code", "Use `q` for ranked symbol search, `def` to locate definitions, `outline` to list a class or file, "
                     "`callers` to find calls to a name, `callees` to find calls from a symbol, `uses` to find type references, "
                     "`hier` to inspect inheritance and interfaces, `show` for source at a definition (with `pick` and `lines`), "
-                    "or `refs` for grouped name references."),
+                    "`refs` for grouped references, `writers` for Java assignments or `local` for a configured adapter."),
 }
 
 
@@ -26,9 +28,12 @@ def schema(kind):
     string = {"type": "string", "minLength": 1, "maxLength": INDEX["MAX_QUERY_LENGTH"]}
     fields = {"query": string, "project": string, "op": {"type": "string", "enum": INDEX["QUERY_OPS"][kind], "default": "q"},
               "limit": {"type": "integer", "minimum": 1, "maximum": INDEX["MAX_LIMIT"]}}
+    fields["adapter"] = {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$", "description": "Required for local only."}
     if kind == "docs":
+        fields["since"] = {"type": "string", "format": "date", "description": "Inclusive lower date bound for decision."}
         fields["file"] = {**string, "description": "Project-relative path with forward slashes, required for section only."}
     else:
+        fields["no_init"] = {"type": "boolean", "description": "Exclude declaration initializers from writers."}
         fields["pick"] = {"type": "integer", "minimum": 1, "maximum": INDEX["MAX_PICK"], "description": "Select a numbered show match."}
         fields["lines"] = {"type": "integer", "minimum": 1, "maximum": INDEX["MAX_SOURCE_LINES"], "description": "Maximum source lines for show."}
     return {"type": "object", "required": ["query"], "additionalProperties": False, "properties": fields}

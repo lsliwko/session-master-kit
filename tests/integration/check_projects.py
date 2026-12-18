@@ -20,8 +20,9 @@ def check_projects():
 			(root / "docs").mkdir(parents=True)
 			(root / "docs" / "guide.md").write_text("# Heading\n\nSharedWord " + text + "\n")
 			(root / "src").mkdir()
-			(root / "src" / "sample.py").write_text("def shared_symbol():\n    return '" + text + "'\n")
+			(root / "src" / "sample.py").write_text("# Catalog " + text + "\ndef shared_symbol():\n    return '" + text + "'\n")
 		config = {"project_name": "Fixture Home", "projects": {"extra": {"folder": str(code), "rules": ["rules.md"]}}, "code_search": {"roots": ["src"]}}
+		config["doc_search"] = {"catalog": {"tools": ["src/*.py"]}}
 		config_path = kit / "session-master.json"
 		config_path.write_text(json.dumps(config))
 		env = {k: v for k, v in os.environ.items() if not any(x in k for x in ("MASTER", "PROJECT_DIR", "RAG_DIR", "CODE_SEARCH", "SMK_", "SESSION_ID"))}
@@ -53,6 +54,9 @@ def check_projects():
 			assert all(p["count"] for p in result["projects"]), result
 			if kind == "docs":
 				assert "First" not in result["projects"][1]["text"] and "Second" not in result["projects"][0]["text"]
+				both = json.loads(run("dashboard_index", kind, "query", options={"params": {"op": "tool", "q": "Catalog"}, "project": "all"}))
+				first, second = (r["text"] for r in both["projects"])
+				assert "First" in first and "Second" not in first and "Second" in second and "First" not in second, both
 		assert sorted(str(p.relative_to(code).as_posix()) for p in code.rglob("*")) == ["docs", "docs/guide.md", "src", "src/sample.py"]
 		run("master", "t-add", "--title", "Home task", "details")
 		run("master", "q-add", "--title", "Home question", "details")

@@ -304,12 +304,10 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 		"provider": latest_prov,
 		"tuned": bool(limits.get("tuned")),
 		"tuning": _context_tuning_summary(),
-		"fast_copies": _fast_copies(),
+		"fast_copies": (_FAST_COPIES_STATE["answer"] or {"state": "unknown", "reason": "checking."}) if quick else _fast_copies(),
 		"subagents": subagent_contexts[:50],
 	}
-	snapshot_cache._COMPACTION_SOURCES.clear()
-	snapshot_cache._COMPACTION_SOURCES.update(sources)
-	return context, limits, agent_sources
+	return context, limits, agent_sources, sources
 
 
 def _usage_totals(stats_rows, by_provider, pricing):

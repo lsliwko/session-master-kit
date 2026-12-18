@@ -64,7 +64,8 @@ class RecordedProcesses(base.RecordedProcesses):
 			if not WIN:	# the process table of Windows may be one second old
 				self.assertTrue(M.same_start(rec["lstart"], start_of(rec["pid"])))
 		finally:
-			M.PC.stop_process(rec["pid"])
+			with mock.patch.object(M, "keepawake_argv", return_value=argv):
+				M.caffeine(0, quiet=True)
 
 	def test_plugin(self):
 		"""Parallel starts of the keep-awake plugin leave one process; a reused process id is not stopped."""

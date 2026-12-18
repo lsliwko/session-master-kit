@@ -56,7 +56,8 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 		if ov_parts else "Submitted via dashboard — awaiting master triage"
 	)
 
-	if shared.TP is not None and clean_est:
+	register = shared.TP is not None and clean_est and "t-reg" in getattr(shared.TP, "_smk_progress_commands", ("t-reg",))
+	if register:
 		cmd = [
 			sys.executable, "-I", master_py, "t-reg",
 			"--title", clean_title,
@@ -87,40 +88,53 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 
 	try:
 		proc = subprocess.run(cmd, cwd=shared.M.PROJECT, env=env, capture_output=True, **shared.PC.text_kwargs(), timeout=20)
+	except subprocess.TimeoutExpired as ex:
+		output = ex.stdout or ""
+		if isinstance(output, bytes):
+			output = output.decode("utf-8", "replace")
+		proc = subprocess.CompletedProcess(cmd, 1, output, "creation timed out. Check the task list before retrying")
 	except Exception as ex:
 		return False, {"error": f"failed to run task add: {ex}"}
-	if proc.returncode != 0:
-		err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-		return False, {"error": err}
 
-	out = (proc.stdout or "").strip()
-	m_tid = re.search(r"\bT(\d+)\b", out)
-	tid = int(m_tid.group(1)) if m_tid else None
-
-	warnings = []	# steps that failed without stopping the add
+	match = re.search(r"(?mi)^added T([1-9][0-9]*)\b", proc.stdout or "")
+	if not match:
+		error = (proc.stderr or proc.stdout or "Task ID unknown. Check the task list before retrying").strip()
+		return False, {"error": error}
+	tid = int(match.group(1))
+	warnings = []
+	if proc.returncode:
+		warnings.append(f"T{tid} was created. Check its progress and retry only missing fields with t-est {tid}. "
+		                + (proc.stderr or "").strip())
+	if shared.TP is None:
+		if clean_est:
+			warnings.append("Estimate not saved because task progress is unavailable")
+		if clean_imp != "medium":
+			try:
+				actions_core._save_task_priority_override(tid, clean_imp)
+			except OSError as ex:
+				warnings.append(f"Priority not saved: {ex}")
 	if tid is not None and (clean_prov or clean_model):
 		try:
 			actions_core._save_task_model_override(tid, clean_prov, clean_model)
 		except Exception as ex:
 			warnings.append(f"model override not saved: {ex}")
 
-	# When task_progress plugin is installed and user did not pass --est, still record importance & triage note
-	if shared.TP is not None and not clean_est and tid is not None:
+	# A custom plugin may provide t-est alone. Keep existing notes and any concurrent change of state.
+	if shared.TP is not None and not register:
 		try:
 			p_est = subprocess.run(
 				[
 					sys.executable, "-I", master_py, "t-est", str(tid),
-					"--state", "idle",
 					"--importance", clean_imp,
+					*(["--est", clean_est] if clean_est else []),
 					"--by", "dashboard",
-					"--note", triage_note,
 				],
 				cwd=shared.M.PROJECT, env=env, capture_output=True, **shared.PC.text_kwargs(), timeout=15,
 			)
 			if p_est.returncode != 0:
-				warnings.append("importance and triage note not saved: " + (p_est.stderr or p_est.stdout or f"exit {p_est.returncode}").strip())
+				warnings.append(f"Check priority and estimate with t-est {tid}: " + (p_est.stderr or p_est.stdout or f"exit {p_est.returncode}").strip())
 		except Exception as ex:
-			warnings.append(f"importance and triage note not saved: {ex}")
+			warnings.append(f"Check priority and estimate with t-est {tid}: {ex}")
 
 	# Route to master session inbox so master processes & decides
 	meta_bits = [f"priority={clean_imp}", f"project={project}"]

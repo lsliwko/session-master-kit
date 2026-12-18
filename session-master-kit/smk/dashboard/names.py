@@ -31,7 +31,7 @@ OWNED = {
 		),
 		'metrics_runs': (
 			'TOKEN_MATCH_REASONS _master_sessions _match_token_runs _run_links _run_model _run_span _run_tasks _session_keys _stats_fresh '
-			'_task_events_with_run_seconds _task_events_with_run_tokens _transcript_key token_totals token_totals_lines '
+			'_task_events_with_run_seconds _task_events_with_run_tokens _transcript_key cohort_runs token_totals token_totals_lines '
 		),
 		'metrics_sqlite': (
 			'_DISCOVER_CACHE _DISCOVER_TTL_S _SQLITE_INSPECT_CACHE _SQLITE_PROBE_HISTORY _SQLITE_RECOUNT_S _collect_sqlite_stats '
@@ -82,7 +82,7 @@ OWNED = {
 			'_context_tuning_summary _fast_copies _live_codex_stats _maybe_refresh_stats _provider_self_test _unread_by_agent _usage_totals '
 		),
 		'task_tokens': (
-			'FINISHED_PROCS_MAX _RECONCILE _RECONCILE_EVERY_S _TIER_RANK _apply_started_progress _apply_task_usage _collect_task_usage_by_id '
+			'FINISHED_PROCS_MAX _TIER_RANK _apply_started_progress _apply_task_usage _collect_task_usage_by_id '
 			'_infer_provider_from_model _load_task_progress_db _model_tier _task_excerpt '
 		),
 		'tasks': (
@@ -99,7 +99,7 @@ OWNED = {
 		),
 		'metrics_runs': (
 			'TOKEN_MATCH_REASONS _master_sessions _match_token_runs _run_links _run_model _run_span _run_tasks _session_keys _stats_fresh '
-			'_task_events_with_run_seconds _task_events_with_run_tokens _transcript_key token_totals token_totals_lines '
+			'_task_events_with_run_seconds _task_events_with_run_tokens _transcript_key cohort_runs token_totals token_totals_lines '
 		),
 		'metrics_sqlite': (
 			'_DISCOVER_CACHE _DISCOVER_TTL_S _SQLITE_INSPECT_CACHE _SQLITE_PROBE_HISTORY _SQLITE_RECOUNT_S _collect_sqlite_stats '

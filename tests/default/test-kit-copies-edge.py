@@ -76,6 +76,49 @@ class Copies(unittest.TestCase):
 		"""merge-copies JOBS into the target without tests."""
 		return run("merge-copies", *jobs, "--target", self.R, "--no-test", *extra)
 
+	def failed_check(self, job, scope, *args):
+		"""Return the task's check summary after verifying it appears on the stop line."""
+		from unittest.mock import patch
+		ledger = os.path.join(STATE, "ledger.jsonl")
+		write(os.path.join(STATE, "procs.json"), json.dumps([{"kind": "agent", "agent": job, "tasks": [1]}]))
+		with patch.dict(ENV, MASTER_LEDGER_FILE=ledger):
+			rc, out = run("merge-copies", job, "--target", self.R, *args)
+		self.assertEqual(rc, 1, out)
+		stop = out.strip().splitlines()[-1]
+		self.assertTrue(stop.startswith("STOPPED:"), out)
+		check = json.loads(read(ledger).splitlines()[-1])
+		self.assertEqual((check["event"], check["scope"], check["outcome"]), ("check", scope, "failed"))
+		self.assertIn(check["tests"], stop)
+		log = "merge-copies" if scope == "default" else job
+		self.assertIn(os.path.join(STATE, "copies", "logs", log + "-test.log"), check["tests"])
+		return check["tests"]
+
+	@unittest.skipUnless(shutil.which("bash"), "default checks require bash")
+	def test_failed_summary_before_tail(self):
+		"""Per-file totals push the failed file and method out of the last twelve lines."""
+		write(os.path.join(self.R, "tests", "test-kit.sh"),
+		      "echo 'FAIL test-kit-example.py (1 s)'\necho '  test_bad (__main__.Example) ... FAIL'\n"
+		      "echo '  FAIL: test_bad (__main__.Example)'\n" +
+		      "".join("echo 'file test-%d.py: 1 PASS, 0 FAIL'\n" % i for i in range(15)) +
+		      "echo '15 PASS, 1 FAIL: SOME FAILED'\nexit 1\n")
+		write(os.path.join(self.copy("summary"), "a.txt"), "changed\n")
+		summary = self.failed_check("summary", "default")
+		self.assertIn("15 PASS, 1 FAIL", summary)
+		self.assertIn("test-kit-example.py", summary)
+		self.assertEqual(summary.count("test_bad (__main__.Example)"), 1)
+		self.assertNotIn("test-0.py", summary)
+
+	def test_failed_targeted_check_and_retry(self):
+		"""Both attempts report the current method and log even without a pack summary."""
+		c = self.copy("targeted")
+		write(os.path.join(c, "check.py"), "print('ERROR: test_first (Example)')\nraise SystemExit(1)\n")
+		summary = self.failed_check("targeted", "targeted", "--test", "check.py")
+		self.assertIn("test_first", summary)
+		write(os.path.join(self.R, "check.py"), "print('test_retry (Example) ... FAIL')\nraise SystemExit(1)\n")
+		summary = self.failed_check("targeted", "targeted", "--test", "check.py")
+		self.assertIn("test_retry", summary)
+		self.assertNotIn("test_first", summary)
+
 	def test_dirty_target_unrelated_work_survives(self):
 		"""Staged and unstaged edits of the target to files the copy did not touch are still there byte-exact after the merge."""
 		c = self.copy("j1")
@@ -358,6 +401,22 @@ class MergeAlgorithm(unittest.TestCase):
 		"""Run merge3 on strings; return (merged text, conflicts)."""
 		m, n, _ = self.C.merge3(self.C._lines(base.encode()), self.C._lines(ours.encode()), self.C._lines(theirs.encode()), keep_both)
 		return b"".join(m).decode(), n
+
+	def test_failure_list_limit(self):
+		"""Only the first ten distinct file and method names fit in the summary."""
+		output = "FAIL tests/example.py (2 s)\n" + "".join("  FAIL: test_%d (Example)\n" % i for i in range(12))
+		names = self.C._test_failures(output)
+		self.assertIn("tests/example.py", names)
+		self.assertIn("test_8", names)
+		self.assertNotIn("test_9", names)
+		self.assertTrue(names.endswith("..."))
+
+	def test_check_summary_without_names(self):
+		"""An unrecognized failure still identifies its log. Passing checks retain the compact counts."""
+		log = write(os.path.join(T, "check.log"), "command failed\n")
+		self.assertEqual(self.C._test_summary(False, log), "FAIL (log %s)" % log)
+		write(log, "7 PASS, 0 FAIL\n")
+		self.assertEqual(self.C._test_summary(True, log), "PASS (7 PASS, 0 FAIL)")
 
 	def test_old_manifest_ignores_missing_caches(self):
 		"""Skipping a previously copied cache must never delete it from the target."""

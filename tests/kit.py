@@ -138,6 +138,25 @@ def load(name, root=None, alias=None, register=None, attrs=None, folder=None):
 	return load_path(alias or "kit_" + name.replace("/", "_").replace(".py", ""), kit_path(name, root, folder), register, attrs)
 
 
+def signal_fixture(pid, sig, marker, group=False):
+	"""Signal a detached test process only while its command still names this fixture's unique path."""
+	if type(pid) is not int or pid <= 0 or pid == os.getpid() or not os.path.isabs(marker):
+		return False
+	pc = load("platform_compat")
+	if not pc.names_path(pc.command_line_of(pid) or "", marker):
+		return False
+	try:
+		if group:
+			if os.getpgid(pid) != pid:
+				return False
+			os.killpg(pid, sig)
+		else:
+			os.kill(pid, sig)
+	except ProcessLookupError:
+		return False
+	return True
+
+
 def project_module(name):
 	"""Return the already imported module smk.project.<name> (the provider registry imports it); imports it when missing."""
 	import importlib

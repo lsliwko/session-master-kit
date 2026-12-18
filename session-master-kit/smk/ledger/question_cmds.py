@@ -44,12 +44,12 @@ def q_edit(n, title=None, default=None, project=None, text=None, pictures=(), ad
 	PICTURES replace the attached pictures (together with ADD_PICTURES, which are validated like q-add --picture); ADD_PICTURES alone add."""
 	if not places.ledger_mode():
 		raise KitError("q-edit needs the ledger. Run master.py ledger-import first.")
-	fields = {key: value.strip() for key, value in (("title", title), ("default", default),
+	fields = {key: value if key == "text" else value.strip() for key, value in (("title", title), ("default", default),
 	          ("project", project), ("text", text)) if value is not None}
 	if not fields and not pictures and not add_pictures:
 		raise KitError("q-edit needs at least one field.")
 	for key, value in fields.items():
-		if "\0" in value or (key != "text" and len(value.splitlines()) > 1) or (key != "default" and not value):
+		if "\0" in value or (key != "text" and len(value.splitlines()) > 1) or (key != "default" and not value.strip()):
 			raise KitError(f"Invalid value for --{key}.")
 	if "project" in fields:
 		fields["project"] = chat._project_arg(fields["project"])
@@ -133,7 +133,10 @@ def q_add(question, board="-", where="-", title=None, asked=None, default=None, 
 		print("WARNING: the question labels option (b) or later but no option (a): label EVERY option, also the default "
 		      '("(a) keep ... (b) ..."), so a reply "a" is never ambiguous', file=sys.stderr)
 	d = asked or timefmt.format_local(fmt="%Y-%m-%d")
-	title = title or (board + ": " + question[:50]).strip(": ")
+	title = title or (board + ": " + " ".join(question.split())[:50]).strip(": ")
+	for key, value in (("title", title), ("board", board), ("where", where), ("asked", d), ("default", default)):
+		if value and len((value + "\n").splitlines()) > 1:
+			raise KitError(f"Use a single line for --{key}")
 	opts = host.up("q_options")(question)
 	dval = None
 	if default:	# 9.6.0: what a bare "OK" means; a letter picks that option
@@ -321,7 +324,7 @@ def q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, da
 	if track and (dashboard or author_chat or (answer.get("answer_id") and not answer.get("recorded_by"))):
 		_notice_answer(n, text, answer, decision, dashboard)
 	opn.remove(e)
-	e = re.sub(r"(?m)^- Status: .*$", f"- Status: answered {d}", e).rstrip("\n") + f"\n- Answer: {entries._task_text(text)}\n"
+	e = re.sub(r"(?m)^- Status: .*$", f"- Status: answered {d}", e).rstrip("\n") + f"\n- Answer: {entries._message_lines(text)}\n"
 	ans.append(e)
 	views.q_save(head, opn, ans)
 	print(f"Q{n} answered {d}" + (" and is waiting for master" if author_chat else " and moved to Answered"))

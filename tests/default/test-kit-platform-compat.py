@@ -575,7 +575,9 @@ class OsHelpers(unittest.TestCase):
 		finally:
 			p.kill()
 			p.wait()
-		PC.stop_process(p.pid)
+		with mock.patch.object(PC.os, "kill", side_effect=ProcessLookupError) as kill:
+			PC.stop_process(p.pid)
+			kill.assert_called_once_with(p.pid, signal.SIGTERM)
 
 
 class FilesAndPrograms(unittest.TestCase):
@@ -586,6 +588,36 @@ class FilesAndPrograms(unittest.TestCase):
 		self.tmp = tempfile.TemporaryDirectory()
 		self.addCleanup(self.tmp.cleanup)
 		self.a, self.b = os.path.join(self.tmp.name, "a"), os.path.join(self.tmp.name, "b")
+
+	def test_case_rename_failure(self):
+		"""Failure on the second move restores the original entry and removes the staging folder."""
+		Path(self.a).write_bytes(b"original")
+		replace = PC.replace_atomic
+
+		def fail_second(src, dst):
+			"""Refuse just the new spelling."""
+			if os.path.basename(dst) == "A":
+				raise PermissionError(dst)
+			replace(src, dst)
+
+		with mock.patch.object(PC, "replace_atomic", side_effect=fail_second):
+			self.assertRaises(PermissionError, PC.rename_case, self.tmp.name, "a", "A")
+		self.assertEqual(os.listdir(self.tmp.name), ["a"])
+		self.assertEqual(Path(self.a).read_bytes(), b"original")
+
+	def test_case_alias(self):
+		"""Model a case-insensitive lookup on a case-sensitive volume, then two distinct entries."""
+		Path(self.a).write_bytes(b"original")
+		upper = os.path.join(self.tmp.name, "A")
+		if os.path.exists(upper):
+			self.assertEqual(PC.case_alias(self.tmp.name, "A"), "a")
+		else:
+			with mock.patch.object(os.path, "lexists", return_value=True), mock.patch.object(os.path, "samefile", return_value=True):
+				self.assertEqual(PC.case_alias(self.tmp.name, "A"), "a")
+			Path(upper).write_bytes(b"separate")
+			self.assertIsNone(PC.case_alias(self.tmp.name, "A"))
+			self.assertRaises(FileExistsError, PC.rename_case, self.tmp.name, "a", "A")
+			self.assertEqual(Path(upper).read_bytes(), b"separate")
 
 	def test_clone_unavailable(self):
 		"""Unsupported platforms and a missing macOS symbol leave the destination absent."""

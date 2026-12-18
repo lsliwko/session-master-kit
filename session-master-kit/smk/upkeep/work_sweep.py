@@ -19,11 +19,16 @@ Config (project config file):
   "work_sweep": {"enabled": true, "interval_hours": 24, "grace_hours": 24}
   enabled=false switches off the removal at agent-done and the periodic sweep (the command still works when called by hand).
 Python standard library only."""
+from contextlib import ExitStack
 import json
 import os
+from pathlib import Path
+import re
+import shutil
 import sys
 import time
 from smk.base import timefmt
+from smk.upkeep import agent_completion, artifacts
 
 M = globals().get("M")	# injected by master._submod()
 
@@ -143,12 +148,16 @@ class Context:
 		self.agents = _agents()
 		self.keep, self.keep_error = None, None
 		try:
-			self.keep = M.keep_jobs()
+			self.keep = M.keep_jobs(known_jobs=self.agents, strict=True)
+			for job in agent_completion.policy(M.CONFIG).get("keep", []):
+				self.keep.setdefault(job, []).append("maintenance.agents.keep")
 		except Exception as ex:
 			self.keep_error = str(ex) or type(ex).__name__
-		self.open_tasks, self.task_error = set(), None
+		self.open_tasks, self.closed_tasks, self.task_error = set(), set(), None
 		try:
-			self.open_tasks = {M.t_num(e) for e in M.t_load()[1]}
+			_, opened, closed = M.t_load()
+			self.open_tasks = {M.t_num(e) for e in opened}
+			self.closed_tasks = {M.t_num(e) for e in closed}
 		except Exception as ex:
 			self.task_error = str(ex) or type(ex).__name__
 		self.procs = []
@@ -158,10 +167,10 @@ class Context:
 			pass
 		from_copies = M._submod("copies")
 		self.copies_mod = from_copies
-		try:
-			self.copies = from_copies.read_registry()
-		except Exception:
-			self.copies = {}
+		state, copies, error = M.PC.state_files().load_json(from_copies.registry_path(), dict)
+		self.copy_error = None if state in ("ok", "missing") else error or state
+		self.copies = copies or {}
+		self.audit = artifacts.Audit(M, self.copies)
 		self.kept_copy_paths = []
 		self.sizes = {}
 
@@ -176,8 +185,12 @@ class Context:
 def _agent_state(e):
 	"""Return the agent state for cleanup, keeping a live worker even after its status reports completion."""
 	pid, start = e.get("worker_pid"), e.get("worker_lstart")
-	if pid and not e.get("worker_exit") and (M.proc_alive(dict(pid=pid, lstart=start)) if start else M.PC.pid_alive(pid) is True):
+	if pid and not e.get("worker_exit") and M.owner_state(dict(pid=pid, lstart=start)) != "dead":
 		return "RUNNING"
+	if e.get("held") and e.get("archived"):
+		return "DONE"  # release still requires the task and successor checks
+	if e.get("worker_rc") and (not e.get("done") or e.get("done_by") == "status file"):
+		return "FAILED"
 	return M.agent_state(e)
 
 
@@ -185,8 +198,10 @@ def _status_reason(entries):
 	"""Return a reason to keep when the last STATUS line of a status file of ENTRIES is not DONE (a hand-off or any other state)."""
 	from smk.agents import status_files
 	for e in entries:
-		line = status_files.PC.latest_agent_status(status_files.status_abspath(e.get("status"))) if e.get("status") else None
-		if line and not line.startswith("STATUS: DONE"):
+		if e.get("held"):
+			continue
+		line = status_files.PC.latest_agent_status(status_files.status_abspath(e.get("status")), decorated=True) if e.get("status") else None
+		if line and not re.match(r"STATUS: DONE\b", line):
 			return "last status is not DONE (%s)" % line[:60]
 	return None
 
@@ -204,12 +219,47 @@ def _result_reason(job):
 	return "result %s (job not finished)" % result if result in ("partial", "bad") else None
 
 
+def keep_reason(ctx, job, entries):
+	"""Respect both the registry name and any differently named status file."""
+	if ctx.keep_error is not None:
+		return "keep-list cannot be computed (%s)" % ctx.keep_error
+	names = {job} | {os.path.splitext(os.path.basename(e["status"]))[0] for e in entries if e.get("status")}
+	why = [r for name in sorted(names) for r in M.keep_match(name, ctx.keep)]
+	if why:
+		return "on the keep-list (%s)" % "; ".join(why)
+
+
+def _reference_reason(ctx, e, seen):
+	"""Keep every predecessor until all branches of its explicit handoff chain finish."""
+	job = e["agent"]
+	if job in seen:
+		return "cyclic handoff"
+	children = agent_completion.successors(e, (row for rows in ctx.agents.values() for row in rows))
+	if e.get("held"):
+		if M.PC.latest_agent_status(M.status_abspath(e.get("status")), decorated=True) != e.get("held_status"):
+			return "held status changed"
+		tasks = e.get("tasks") or []
+		if (not tasks and not children) or not ctx.closed_tasks.issuperset(tasks):
+			return "held for review"
+		if not hasattr(ctx, "commands"):
+			ctx.commands = "\n".join(row.get("cmd") or "" for row in M.PC.list_processes())
+		if not ctx.commands or agent_completion.active(e, ctx.commands):
+			return "held for a live process"
+	for child in children:
+		if child.get("released") and child.get("archived"):
+			continue
+		if (_agent_state(child) != "DONE" or (child.get("archived") and not child.get("held"))
+		    or _status_reason([child]) or keep_reason(ctx, child["agent"], [child])
+		    or ctx.open_tasks.intersection(child.get("tasks") or []) or _reference_reason(ctx, child, seen | {job})):
+			return "held for successor " + child["agent"]
+
+
 def _agent_reason(ctx, job, at_done=False):
 	"""Return (entries, reason to keep or None) for JOB, considering agent activity before the keep-list and linked tasks."""
 	entries = ctx.entries_of(job)
 	if not entries:
 		return [], "agent unknown (not in the agent registry)"
-	if any(e.get("archived") for e in entries):
+	if any(e.get("archived") and not e.get("held") for e in entries):
 		return entries, "agent archived (work dir kept on request)"
 	states = [_agent_state(e) for e in entries]
 	if any(s != "DONE" for s in states):
@@ -217,11 +267,15 @@ def _agent_reason(ctx, job, at_done=False):
 	why = _status_reason(entries) or (_result_reason(job) if at_done else None)
 	if why:
 		return entries, why
-	if ctx.keep_error is not None:
-		return entries, "keep-list cannot be computed (%s)" % ctx.keep_error
-	why = M.keep_match(job, ctx.keep)
+	if ctx.copy_error:
+		return entries, "copies registry cannot be read"
+	why = keep_reason(ctx, job, entries)
 	if why:
-		return entries, "on the keep-list (%s)" % "; ".join(why)
+		return entries, why
+	for e in entries:
+		why = _reference_reason(ctx, e, set())
+		if why:
+			return entries, why
 	if ctx.task_error is not None:
 		return entries, "tasks cannot be read (%s)" % ctx.task_error
 	tasks = sorted({t for e in entries for t in (e.get("tasks") or []) if t in ctx.open_tasks})
@@ -294,7 +348,7 @@ def decide(ctx, kind, job, path, entries=None):
 	"""The single decision for one folder. KIND is "work" or "copy". Return (True, "ok to remove: ...") or (False, reason to keep)."""
 	if not os.path.lexists(path):
 		return False, "already gone"
-	if os.path.islink(path):
+	if os.path.islink(path) or os.path.realpath(path) != os.path.abspath(path):
 		return False, "is a symlink"
 	entries = ctx.entries_of(job) if entries is None else entries
 	_, why = _agent_reason(ctx, job, getattr(ctx, "at_done", False))
@@ -331,6 +385,9 @@ def decide(ctx, kind, job, path, entries=None):
 	for cp in ctx.kept_copy_paths:
 		if _inside(cp, path):
 			return False, "holds a kept copy (%s)" % cp
+	why = ctx.audit.protect(path)
+	if why:
+		return False, why
 	return True, "finished, not kept, %s" % _mb(size)
 
 
@@ -387,13 +444,38 @@ def _remove_if_finished(job, path, root=None):
 		entries = [e for e in rows if e.get("kind") == "agent" and
 		           (M._job_key(e.get("agent")) == key or
 		            (e.get("work_dir") and (os.path.realpath(e["work_dir"]) == rp or _inside(e["work_dir"], rp))))]
-		if not entries or any(_agent_state(e) != "DONE" for e in entries):
+		current = Context()
+		if root is not None:
+			owned = (current.copies.get(job) or {}).get("path") == path
+		else:
+			owned = any(M._job_key(e.get("agent")) == key and
+			            (e.get("work_dir") or os.path.join(M._work_root() or "", e["agent"])) == path for e in entries)
+		if not owned or not entries or any(_agent_reason(current, e["agent"])[1] for e in entries):
 			return "work dir kept during recheck (agent state): %s" % path
 		procs = [e for e in rows if e.get("kind") != "agent" and e.get("pid") is not None and M.proc_alive(e)]
 		why = _process_reason(procs, rp)
 		if why:
 			return "work dir kept during recheck (%s): %s" % (why, path)
-		return M.remove_work_dir(path, root=root, job=job)
+		if root is None and any(c.get("path") and os.path.lexists(c["path"]) and
+		                        (_inside(c["path"], path) or os.path.realpath(c["path"]) == rp)
+		                        for c in current.copies.values()):
+			return "work dir kept during recheck (nested copy): %s" % path
+		if root is None:
+			why = current.audit.protect(path)
+			if why:
+				return "work dir kept during recheck (%s): %s" % (why, path)
+		line = M.remove_work_dir(path, root=root, job=job)
+		if line.startswith("work dir removed"):
+			changed = False
+			for e in entries:
+				if e.get("held") and not M._submod("archiver")._has_folder(e, current.copies):
+					del e["held"]
+					e.pop("held_status", None)
+					e["released"] = timefmt.format_local()
+					changed = True
+			if changed:
+				M.write_procs(rows)
+		return line
 
 
 def _remove_copy(ctx, item):
@@ -402,9 +484,14 @@ def _remove_copy(ctx, item):
 	root = _copies_root_of(ctx, path)
 	if root is None:
 		return "copy kept (not inside the copies folder): %s" % path
-	target = os.path.dirname(path) if os.path.basename(os.path.dirname(path)) == job and _inside(os.path.dirname(path), root) else path
-	line = _remove_if_finished(job, target, root=root)
+	line = _remove_if_finished(job, path, root=root)
 	if line.startswith("work dir removed"):
+		parent = os.path.dirname(path)
+		if os.path.basename(parent) == job and _inside(parent, root) and not any(e.get("work_dir") == parent for e in ctx.entries_of(job)):
+			try:
+				os.rmdir(parent)  # never recursively delete unexamined siblings
+			except OSError:
+				pass
 		for p in cm.base_files(job):
 			try:
 				os.remove(p)
@@ -524,10 +611,70 @@ def loop_step(now=None):
 		return None
 
 
+def _special(mode, dry, grace, out):
+	"""Run one explicit, mutually exclusive maintenance operation. Never fall through to full cleanup."""
+	with ExitStack() as locks:
+		if not dry:
+			guard = locks.enter_context(open(M.GUARD, "a+"))
+			M.lock_ex(guard)
+			if M.master_blocks(M.session_pid(), locked=True):
+				return 1
+		ctx = Context(grace_hours=grace)
+		if ctx.copy_error:
+			raise ValueError("unreadable copies registry")
+		items, _ = collect(ctx)
+		roots = []
+		disposable = ctx.audit.cfg.get("disposable", [])
+		if mode == "--disposable" and (not isinstance(disposable, list) or any(
+			not isinstance(d, str) or not all(p.lower() != ".git" and M._submod("job_results")._component(p)
+			                                  for p in d.split("/")) for d in disposable)):
+			raise ValueError("work_sweep.disposable must list literal relative directory paths")
+		for item in items:
+			path, job = Path(item["path"]), item["job"]
+			copy = item["kind"] == "copy"
+			if not path.is_dir() or path.resolve() != path or any(p == path or path in p.parents for p in
+			                                                  (Path.home().resolve(), Path(M.PROJECT).resolve(), Path(M.STATE).resolve())):
+				continue
+			if mode == "--audit":
+				if not copy and M._work_root() and _inside(path, M._work_root()):
+					for name, match in ctx.audit.scan(path):
+						out(f"MATCH {job}/{name} = {match}" if match else f"UNARCHIVED {job}/{name}")
+				continue
+			if not item["ok"] and not (mode == "--disposable" and item["reason"].startswith("unarchived artifact:")):
+				continue
+			if any(e.get("held") for e in ctx.entries_of(job)) or any(
+				e.get("work_dir") and _inside(e["work_dir"], path) for rows in ctx.agents.values() for e in rows):
+				continue
+			if not copy and any(c == path or c in path.parents for c in ctx.audit.excluded):
+				continue
+			if mode == "--dedupe":
+				if copy and not dry:
+					locks.enter_context(ctx.copies_mod._copy_lock(job, wait=0))
+				roots.append((path, ctx.audit.excluded))
+			elif not copy:
+				for name in disposable:
+					target = path / name
+					if not target.is_dir() or target.resolve() != target or not _inside(target, path):
+						continue
+					if any(c == target or c in target.parents or target in c.parents for c in ctx.audit.excluded):
+						continue
+					if any(os.path.ismount(p) for p in (target, *target.parents) if _inside(p, path)):
+						continue
+					if (path / "RESULTS").exists() or any(not match for _, match in ctx.audit.scan(target)):
+						continue
+					if not dry:
+						shutil.rmtree(target)
+					out(("would remove " if dry else "removed ") + str(target))
+		if mode == "--dedupe":
+			artifacts.dedupe(roots, dry, out)
+	return 0
+
+
 def cli(args, out=print):
 	"""`master.py sweep-work [--dry-run] [--grace-hours H]`; return the exit code. A real run is master-only."""
-	dry = "--dry-run" in args
-	rest = [a for a in args if a != "--dry-run"]
+	mode = next((a for a in args if a in ("--audit", "--dedupe", "--disposable")), None)
+	dry = "--dry-run" in args or mode == "--audit"
+	rest = [a for a in args if a not in ("--dry-run", mode)]
 	grace = None
 	if "--grace-hours" in rest:
 		i = rest.index("--grace-hours")
@@ -546,6 +693,12 @@ def cli(args, out=print):
 		owner = M.master_blocks(M.session_pid())
 		if owner:
 			out("BLOCKED (master lock): sweep-work is master-only. Master is %s." % owner)
+			return 1
+	if mode:
+		try:
+			return _special(mode, dry, grace, out)
+		except (OSError, ValueError, M._submod("copies").MergeStop) as exc:
+			out("sweep-work: " + str(exc))
 			return 1
 	line = run(dry=dry, grace_hours=grace, out=out)
 	if line:

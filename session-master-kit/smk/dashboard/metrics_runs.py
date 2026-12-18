@@ -250,6 +250,25 @@ TOKEN_MATCH_REASONS = {
 }
 
 
+def cohort_runs(stats_rows, ledger_rows, project_id):
+	"""Match once across both periods. Assign each run to its start, or its receipt time for estimates."""
+	stats = [r for r in stats_rows if project_id is None or r.get("project_id", "home") == project_id]
+	ledger = [r for r in ledger_rows if project_id is None or r.get("project_id", "home") == project_id]
+	labels, matched = _match_token_runs(stats, ledger)
+	synthetic = metrics_sqlite._registry().synthetic_models()
+	for row in stats:
+		if row.get("model") in synthetic:
+			continue
+		label = labels.get(id(row), {})
+		kind = label.get("job_kind") or label.get("kind") or row.get("job_kind")
+		if not kind or kind == "agent":
+			kind = str(row.get("kind") or "?").partition(":")[0]
+		yield _run_span(row)[0], kind, _stats_fresh(row), row
+	for row in ledger:
+		if id(row) not in matched and row.get("tokens") is not None:
+			yield shared.ledger.epoch(row.get("time")), row.get("kind") or "?", int(shared.ledger.num(row["tokens"])), None
+
+
 def token_totals(stats_rows, ledger_rows, project_id=None, lo=None, hi=None, window=None):
 	"""Explain the token totals of the window [LO, HI) (epoch seconds, None = open) for PROJECT_ID (None = all projects).
 

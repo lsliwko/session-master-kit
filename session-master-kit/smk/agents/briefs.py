@@ -56,6 +56,9 @@ def _brief_provider(provider, tasks):
 	provider = provider or processes.session_provider() or P.env_provider_hint() or (master_lock.read_lock() or {}).get("provider") or P.DEFAULT_PROVIDER
 	if provider not in P.PROVIDERS:
 		raise KitError("Unknown provider: " + str(provider))
+	warning = _submod("provider_quota").login_warning(home.STATE, provider)
+	if warning:
+		raise KitError(f"{provider}: {warning}")
 	for n in tasks or ():	# a task bound to one provider (t-set --only-provider) is briefed only for that provider, and only while it is usable
 		ok, why = _submod("ledger").task_provider_check(n, provider)
 		if not ok:
@@ -414,7 +417,7 @@ def brief_continue(job, model=None, owner=None, register=True, tasks=None, provi
 	overview.load_warnings(skip_agent=job)
 	registry.agent_add(owner, job, f"continue {job} (registered by master.py brief, model {display.split(' ')[0]})", status, quiet=True, tasks=tasks,
 	          work_dir=wdir, fresh=True, provider=provider, model=model, effort=effort, job_kind=(kind or "").split(",")[0] or None,
-	          context_limit=limit)
+	          context_limit=limit, continues=list(dict.fromkeys([*old.get("continues", []), status])))
 	with open(spath, "rb") as f:
 		data = f.read()
 	nl = "\r\n" if b"\r\n" in data else "\n"

@@ -304,7 +304,7 @@ class WorkSweep(unittest.TestCase):
 		mocks = ExitStack()
 		self.addCleanup(mocks.close)
 		mocks.enter_context(patch.dict(M.TOOLING, {"agent_cache_dir": str(self.root)}))
-		mocks.enter_context(patch.object(M, "t_load", return_value=([], [])))
+		mocks.enter_context(patch.object(M, "t_load", return_value=("", [], ["### T1 | closed"])))
 		self.status = Path(status("sweep-follow-up", ""))
 		self.add()
 		self.prior_report = b"previous report\r\nSTATUS: DONE\r\n"
@@ -314,6 +314,109 @@ class WorkSweep(unittest.TestCase):
 	def add(self):
 		"""Register the job with the owning session under the normal registry lock."""
 		return quiet(M.agent_add, "boss", "follow-up", "work", str(self.status), me=HOLDER.pid, tasks=[1], quiet=True)
+
+	def test_bracketed_status(self):
+		"""Both the brief and a direct registration accept wrapped status paths."""
+		from smk.agents import status_files
+		path = self.status.as_posix()
+		self.assertEqual(status_files.status_res()[0].search("STATUS FILE: {" + path + "}")[1], path)
+		quiet(M.agent_add, "boss", "follow-up", "work", "(`" + path + "`)", me=HOLDER.pid, quiet=True)
+		self.assertEqual(M.read_procs()[0]["status"], path)
+
+	def test_loop_event(self):
+		"""The host accepts the event and a disabled maintenance schedule still emits it."""
+		from smk.base import signals
+		from smk.pluginhost import loader
+		self.assertIn("loop_tick", loader.PLUGIN_EVENTS)
+		with patch.dict(M.CONFIG, maintenance={"enabled": False}), patch.object(signals, "emit") as emit:
+			M._submod("maintenance").loop_step(now=123)
+			emit.assert_called_once_with("loop_tick", now=123)
+
+	def test_completion(self):
+		"""Repair bracketed paths only on apply and retain failures, fresh reports and live workers."""
+		maintenance = M._submod("maintenance")
+		with patch.object(M.PC, "list_processes", return_value=[dict(cmd="unrelated")]):
+			rows = []
+			for name, marker in (("repair", "DONE"), ("failed", "FAILED"), ("recent", "DONE"),
+			                     ("blocked", "BLOCKED"), ("live", "DONE"), ("kept", "PARTIAL"), ("quiet", "")):
+				path = status(name, "STATUS: " + marker if marker else "started", age=0 if name == "recent" else 100000)
+				rows.append(dict(kind="agent", agent=name, status="(" + path + ")" if name == "repair" else path,
+				                 worker_pid=os.getpid() if name == "live" else None, ended="old" if name == "quiet" else None))
+			M.write_procs(rows)
+			with patch.dict(M.CONFIG, maintenance={"agents": {"keep": ["kept"]}}):
+				actions, warnings = maintenance.part_agents({}, True, time.time())
+				self.assertFalse(warnings)
+				self.assertEqual(len(actions), 4, actions)
+				self.assertEqual(rows, M.read_procs())
+				with patch("smk.session.inbox.post") as post:
+					maintenance.part_agents({}, False, time.time())
+					self.assertEqual(maintenance.part_agents({}, False, time.time()), ([], []))
+					self.assertEqual(post.call_count, 2)
+			new = M.read_procs()
+			self.assertTrue(new[0]["done"])
+			self.assertEqual(new[0]["status"], rows[0]["status"][1:-1])
+			self.assertEqual(new[1]["held"], "failed")
+			self.assertEqual(new[2:6], rows[2:6])
+			self.assertEqual(new[6]["held"], "quiet")
+
+	def test_handoff_chain(self):
+		"""An explicit successor protects the archived predecessor until its last branch finishes."""
+		self.status.write_text("STATUS: HANDOFF\n")
+		os.utime(self.status, (1, 1))
+		child = dict(kind="agent", agent="child", status=status("child", ""), continues=[str(self.status)])
+		M.write_procs([dict(kind="agent", agent="follow-up", status=str(self.status)), child])
+		with patch.object(M.PC, "list_processes", return_value=[dict(cmd="unrelated")]):
+			M._submod("maintenance").part_agents({}, False, time.time())
+			self.assertEqual(M.read_procs()[0]["held"], "handoff")
+			self.sweep.run(out=lambda line: None)
+			self.assertTrue(self.work.exists())
+			Path(child["status"]).write_text("STATUS: DONE\n")
+			self.sweep.run(out=lambda line: None)
+			self.assertFalse(self.work.exists())
+			self.assertNotIn("held", M.read_procs()[0])
+
+	def test_artifacts(self):
+		"""A content match can release unique work. Cache cleanup is explicit and scoped."""
+		source = Path(PROJ, "sources")
+		source.mkdir()
+		tool = self.work / "one.py"
+		tool.write_bytes(b"unique")
+		(source / "other.py").write_bytes(b"missed")
+		cache = self.work / "nested" / "build"
+		cache.mkdir(parents=True)
+		(cache / "x").write_bytes(b"data")
+		lines = []
+		cfg = dict(source_roots=["sources"], disposable=["nested/build"])
+		with patch.dict(M.CONFIG, work_sweep=cfg):
+			self.assertEqual(self.sweep.cli(["--audit"], out=lines.append), 0)
+			self.assertIn("UNARCHIVED follow-up/one.py", lines)
+			self.sweep.run(out=lines.append)
+			self.assertTrue(tool.exists())
+			self.assertEqual(self.sweep.cli(["--disposable", "--dry-run"], out=lines.append), 0)
+			self.assertTrue(cache.exists())
+			self.assertEqual(self.sweep.cli(["--disposable"], out=lines.append), 0)
+			self.assertFalse(cache.exists())
+			self.assertTrue(tool.exists())
+			cfg["disposable"] = ["../outside"]
+			self.assertEqual(self.sweep.cli(["--disposable"], out=lines.append), 1)
+			(source / "other.py").write_bytes(tool.read_bytes())
+			self.sweep.cli(["--audit"], out=lines.append)
+			self.assertTrue(any("MATCH follow-up/one.py" in line for line in lines), lines)
+			self.sweep.run(out=lines.append)
+			self.assertFalse(self.work.exists(), lines)
+
+	def test_dedupe(self):
+		"""Dry measurement writes nothing and an unavailable clone never removes a duplicate."""
+		for name in ("alpha", "beta"):
+			(self.work / name).write_bytes(b"same")
+		lines = []
+		with patch.object(M.PC, "clone_file", return_value=False) as clone:
+			self.sweep.cli(["--dedupe", "--dry-run"], out=lines.append)
+			clone.assert_not_called()
+			self.assertIn("1 duplicate file(s), 4 logical bytes", lines[-1])
+			self.sweep.cli(["--dedupe"], out=lines.append)
+			clone.assert_called_once()
+			self.assertEqual(sorted(p.name for p in self.work.iterdir()), ["alpha", "beta"])
 
 	def test_reregistration_protects_finished_jobs_folder(self):
 		"""Re-registering with the old report survives both a previously collected sweep and the next loop sweep."""

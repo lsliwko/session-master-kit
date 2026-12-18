@@ -21,6 +21,10 @@ def quota_check(provider):
 	q = PQ.probe_provider_quota(provider, state_dir=STATE, config=itlib.CONFIG, general_settings={}, force_refresh=True)
 	assert isinstance(q, dict), "probe returned %r" % (q,)
 	pct = q.get("remaining_pct")
+	if q.get("status") == "login_required":
+		assert pct is None and not q.get("windows") and not q.get("plan"), "login failure exposed a cached balance"
+		assert q.get("detail"), "missing sign-in instructions"
+		raise Skip(q["detail"])
 	assert pct is None or 0 <= float(pct) <= 100, "remaining_pct out of range: %r" % pct
 	if q.get("resets_at"):
 		assert PQ._parse_iso_epoch(q["resets_at"]), "resets_at not parseable: %r" % q["resets_at"]

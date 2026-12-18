@@ -135,10 +135,12 @@ for dp, _dn, fn in os.walk(os.path.join(SRC, "session-master-kit")):
 		if n.endswith(".py"):
 			text = open(os.path.join(dp, n), encoding="utf-8", errors="replace").read()
 			bare += [n + ": " + x for x in re.findall(r".*(?:mkdtemp|TemporaryDirectory)\(.*", text) if "def temp_folder" not in x]
-# platform_compat is loaded by providers and must stay independent. Its restart folder belongs to the project state.
+# platform_compat must stay independent of providers. A case rename needs a sibling on the same filesystem.
 restart_call = 'platform_compat.py: \twith tempfile.TemporaryDirectory(prefix="dashboard-restart-", dir=state) as tmp:'
-ok(bare.count(restart_call) == 1 and sorted(x.split(":")[0] for x in bare if x != restart_call) == ["folders.py", "helper_llm.py"],
-   "the kit uses providers.temp_folder except for the standalone helper and the state-local restart handoff", bare)
+case_call = 'platform_compat.py: \t\t\tfolder = tempfile.mkdtemp(prefix=".smk-case-", dir=root)'
+ok(bare.count(restart_call) == bare.count(case_call) == 1 and
+   sorted(x.split(":")[0] for x in bare if x not in (restart_call, case_call)) == ["folders.py", "helper_llm.py"],
+   "only the standalone helper, restart handoff and case rename use local temporary folders", bare)
 
 # ---- temp: what goes and what stays ----
 goes = [folder(OWN + "abcd1234"), folder(OWN.replace("-sweep-", "-helper-") + "ab_d1234")]

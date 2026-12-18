@@ -5,6 +5,7 @@ Usage: python3 -I test-kit-provider-quota-edge.py [KIT_ROOT]"""
 import atexit
 import contextlib, importlib.util, io, json, os, shutil, sys, tempfile, time, unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
@@ -19,6 +20,7 @@ os.environ["PATH"] = os.path.join(TMP, "nobin")	# no provider CLI (codex, agy) i
 os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(TMP, "claude")
 os.environ["GEMINI_HOME"] = os.path.join(TMP, "gemini")
 Q = tkit.load_path("kit_provider_quota_edge", tkit.kit_path("provider_quota", root=ROOT), register=True)
+Q.P.PC.PACKAGE_BIN_DIRS = ()	# keep the fallback CLI search inside the fixture too
 
 
 def tearDownModule():
@@ -93,6 +95,208 @@ class TranscriptScan(unittest.TestCase):
 		gp = os.path.join(os.environ["GEMINI_HOME"], "antigravity", "brain", "b1", ".system_generated", "logs", "transcript.jsonl")
 		write_lines(gp, [{"type": "api_error", "error": "usage limit reached"}])
 		self.assertEqual(Q._probe_recent_rate_limit_errors("gemini")["source"], "gemini-transcript-error")
+
+
+class ProviderLogin(unittest.TestCase):
+	"""Authentication failures take precedence over all balance estimates."""
+
+	def setUp(self):
+		"""Use an isolated state folder and no external commands."""
+		folder = tempfile.TemporaryDirectory(dir=TMP)
+		self.addCleanup(folder.cleanup)
+		self.state = folder.name
+		self.addCleanup(Q.set_cache_only, False)
+
+	def test_codex_rpc_error_and_recovery(self):
+		"""Exercise the stdio reader, cache, CLI, dashboard row and routing with a rejected account request."""
+		from smk.dashboard.api_panels import _quota_view
+		gpt = Q.P.provider("gpt")
+		settings = {"quota_thresholds": {"skip_exhausted": False}}
+		def server(reply):
+			"""Return a fake app server with initialization and quota replies."""
+			return Mock(stdout=io.StringIO(json.dumps({"id": 1, "result": {}}) + "\n" + json.dumps(dict(reply, id=2))))
+		error = {"error": {"code": -32000, "data": {"status": 401}, "message": "token_expired private-value"}}
+		with patch.object(Q.P.PC, "find_program", return_value="fixture"), patch("subprocess.Popen") as start, \
+		     patch.object(gpt, "_probe_codex_native", return_value={"remaining_pct": 92, "source": "codex-telemetry"}) as old:
+			start.return_value = server(error)
+			q = Q.probe_provider_quota("gpt", self.state, {}, now=1000)
+			old.assert_not_called()
+			self.assertEqual((q["status"], q["remaining_pct"], q["windows"], q["plan"]), ("login_required", None, [], ""))
+			view = _quota_view(q)
+			self.assertEqual((view["known"], view["left_pct"], view["color"], view["show_details"]), (False, None, "danger", True))
+			self.assertIn("codex login", " ".join(view["details"]))
+			for path in Path(self.state).glob("*.json"):
+				self.assertNotIn("private-value", path.read_text(encoding="utf-8"))
+			Q.save_quota_override(self.state, "gpt", 100)
+			Q.set_cache_only()
+			order, quotas = Q.cached_order(self.state, {}, settings, backends=["gpt"], now=9000)
+			self.assertEqual(order, [])
+			self.assertEqual(quotas["gpt"]["status"], "login_required")
+			start.assert_called_once()
+			with patch.object(Q.P, "detect_provider_available", return_value=True):
+				self.assertFalse(Q.provider_usable("gpt", self.state, {}, settings, "gpt")[0])
+			with patch.object(Q, "probe_all_providers", return_value=quotas):
+				self.assertIn("codex login", cli("status")[1])
+				self.assertNotIn("%", cli("status")[1])
+				self.assertEqual(cli("check", "gpt")[0], 2)
+			Q.set_cache_only(False)
+			start.return_value = server({"error": {"message": "timeout"}})
+			self.assertEqual(Q.probe_provider_quota("gpt", self.state, {}, now=9000)["status"], "login_required")
+			start.return_value = server({"result": {"rateLimits": {"primary": {"usedPercent": 20}}}})
+			self.assertEqual(Q.probe_provider_quota("gpt", self.state, {}, now=9001, force_refresh=True)["remaining_pct"], 80)
+			self.assertFalse(Q.login_warning(self.state, "gpt"))
+			start.return_value = Mock(stdout=io.StringIO(json.dumps({"id": 1, "error": {"message": "401"}})))
+			self.assertEqual(Q.probe_provider_quota("gpt", self.state, {}, now=9002, force_refresh=True)["status"], "login_required")
+
+	def test_retry_failed_custom_probe(self):
+		"""A higher-priority balance must not prevent rechecking the command that reported a login failure."""
+		cfg = {"provider_quotas": {"probe_commands": {"gpt": "fixture"}}}
+		with patch.object(Q.P.provider("gpt"), "quota_live", return_value=None) as live, patch.object(Q.PC, "run_shell_capture") as run:
+			run.return_value = Mock(returncode=1, stdout="", stderr="not logged in")
+			self.assertEqual(Q.probe_provider_quota("gpt", self.state, cfg)["status"], "login_required")
+			live.return_value = {"source": "codex-app-server", "remaining_pct": 90}
+			run.return_value = Mock(returncode=0, stdout="52%", stderr="")
+			self.assertEqual(Q.probe_provider_quota("gpt", self.state, cfg)["remaining_pct"], 52)
+			self.assertFalse(Q.login_warning(self.state, "gpt"))
+
+	def failed_command(self):
+		"""Record a custom login failure beside an independent provider's refusal."""
+		self.errors = Path(self.state, "provider-login-errors.json")
+		self.errors.write_text('{"gemini": "agy-usage"}', encoding="utf-8")
+		self.cfg = {"provider_quotas": {"probe_commands": {"gpt": "old"}}}
+		self.gpt = Q.P.provider("gpt")
+		self.reply = {"rateLimits": {"primary": {"usedPercent": 20}}}
+		with patch.object(self.gpt, "quota_live", return_value=None), patch.object(Q.PC, "run_shell_capture") as run:
+			run.return_value = Mock(returncode=1, stdout="", stderr="not logged in")
+			self.assertEqual(Q.probe_provider_quota("gpt", self.state, self.cfg)["status"], "login_required")
+		self.assertEqual(Q._login_source(self.state, "gpt"), "probe-cmd")
+		project = patch.object(Q, "_resolve_project_and_config", return_value=(TMP, self.state, self.cfg))
+		project.start()
+		self.addCleanup(project.stop)
+
+	def test_retire_removed_command(self):
+		"""Only an explicit retirement can use a fresh account response after removal."""
+		self.failed_command()
+		with patch.object(Q.P.PC, "find_program", return_value="fixture"), \
+		     patch.object(self.gpt, "_request_codex_rate_limits", return_value=self.reply) as request:
+			self.assertNotEqual(cli("retire-probe", "gpt")[0], 0)
+			self.cfg.clear()
+			q = Q.probe_provider_quota("gpt", self.state, self.cfg, force_refresh=True)
+			self.assertEqual(q["status"], "login_required")
+			self.assertIn("retire-probe gpt", q["detail"])
+			for args in ((), ("unknown",), ("gemini",), ("gpt", "gemini")):
+				self.assertNotEqual(cli("retire-probe", *args)[0], 0)
+			Q.set_cache_only()
+			self.assertNotEqual(cli("retire-probe", "gpt")[0], 0)
+			Q.set_cache_only(False)
+			request.assert_not_called()
+			self.assertEqual(cli("retire-probe", "gpt")[0], 0)
+			request.assert_called_once()
+			self.assertEqual(json.loads(self.errors.read_text(encoding="utf-8")), {"gemini": "agy-usage"})
+
+	def test_renamed_probe_needs_fresh_evidence(self):
+		"""A command moved to another key, a cached success and local estimates cannot sign in."""
+		self.failed_command()
+		self.cfg["provider_quotas"] = {"probe_commands": {"cursor": "old"}, "budgets": {"gpt": {"daily_token_budget": 100}}}
+		Q.save_quota_override(self.state, "gpt", 99)
+		with patch.object(Q.P.PC, "find_program", return_value="fixture"), patch.object(Q.PC, "run_shell_capture") as run, \
+		     patch.object(self.gpt, "_request_codex_rate_limits", side_effect=[self.reply, None, {"error": "401"}, self.reply]) as request, \
+		     patch.object(self.gpt, "_probe_codex_native", return_value={"source": "codex-telemetry", "remaining_pct": 80}), \
+		     patch.object(Q.time, "time", return_value=1000) as clock:
+			self.gpt.quota_live(Q, self.state, self.cfg, 999)
+			for _ in range(2):
+				self.assertNotEqual(cli("retire-probe", "gpt")[0], 0)
+				self.assertTrue(Q.login_warning(self.state, "gpt"))
+				clock.return_value += 1
+			self.assertEqual(cli("retire-probe", "gpt")[0], 0)
+			self.assertEqual(request.call_count, 4)
+			run.assert_not_called()
+
+	def test_retirement_conflict(self):
+		"""An independent block written during the account request wins."""
+		self.failed_command()
+		self.cfg.clear()
+		def replace_source(*args):
+			"""Simulate a second writer reporting a different failure."""
+			Q.P.locked_json_update(str(self.errors), lambda data: data.update(gpt="codex-app-server"), hook=False)
+			return self.reply
+		with patch.object(Q.P.PC, "find_program", return_value="fixture"), \
+		     patch.object(self.gpt, "_request_codex_rate_limits", side_effect=replace_source):
+			self.assertNotEqual(cli("retire-probe", "gpt")[0], 0)
+			self.assertEqual(Q._login_source(self.state, "gpt"), "codex-app-server")
+
+	def test_login_lock_refusal(self):
+		"""Both recovery paths stay blocked until the locked write succeeds."""
+		self.failed_command()
+		files = Q.PC.state_files()
+		before = self.errors.read_bytes()
+		with patch.object(files, "COMMAND_WAIT", 0), patch.object(files, "HOOK_WAIT", 0), \
+		     patch.object(files.PC, "lock_try", return_value=False), patch.object(Q.PC, "run_shell_capture") as run, \
+		     patch.object(Q.P.PC, "find_program", return_value="fixture"), \
+		     patch.object(self.gpt, "_request_codex_rate_limits", return_value=self.reply):
+			run.return_value = Mock(returncode=0, stdout="52%", stderr="")
+			q = Q.probe_provider_quota("gpt", self.state, self.cfg)
+			self.assertEqual((q["status"], q["remaining_pct"]), ("login_required", None))
+			self.cfg.clear()
+			rc, _, err = cli("retire-probe", "gpt")
+			self.assertNotEqual(rc, 0)
+			self.assertIn("lock", err)
+			self.assertEqual(self.errors.read_bytes(), before)
+
+	def test_retirement_write_retry(self):
+		"""An interrupted replacement leaves the refusal intact and the next attempt probes again."""
+		self.failed_command()
+		self.cfg.clear()
+		before = self.errors.read_bytes()
+		replace = Q.PC.replace_atomic
+		def interrupt(tmp, dst):
+			"""Allow the quota cache write and fail only the login state replacement."""
+			if Path(dst) == self.errors:
+				raise OSError("interrupted")
+			replace(tmp, dst)
+		with patch.object(Q.P.PC, "find_program", return_value="fixture"), \
+		     patch.object(self.gpt, "_request_codex_rate_limits", return_value=self.reply) as request:
+			with patch.object(Q.PC, "replace_atomic", side_effect=interrupt), patch.object(Q.time, "time", return_value=1000):
+				rc, _, err = cli("retire-probe", "gpt")
+				self.assertNotEqual(rc, 0)
+				self.assertIn("interrupted", err)
+				self.assertEqual(self.errors.read_bytes(), before)
+			self.assertEqual(cli("retire-probe", "gpt")[0], 0)
+			self.assertEqual(request.call_count, 2)
+
+	def test_native_retirement(self):
+		"""A failed refresh can return an old usage window, even within the same clock tick."""
+		Path(self.state, "provider-login-errors.json").write_text('{"claude":"probe-cmd"}', encoding="utf-8")
+		doc = {"fetched_at": 1000, "source": "claude-usage", "windows": [{"slot": "five_hour", "used_pct": 20}]}
+		Path(self.state, "claude-statusline.json").write_text(json.dumps(doc), encoding="utf-8")
+		with patch("shutil.which", return_value="fixture"), patch.object(Q.PC, "run_shell_capture") as run, \
+		     patch.object(Q.time, "time", return_value=1000) as clock:
+			run.return_value = Mock(stdout="", stderr="timeout")
+			self.assertFalse(Q.retire_probe(self.state, {}, "claude")[0])
+			clock.return_value = 1001
+			self.assertFalse(Q.retire_probe(self.state, {}, "claude")[0])
+			self.assertTrue(Q.login_warning(self.state, "claude"))
+			clock.return_value = 1002
+			run.return_value = Mock(stdout='{"result":"Current session: 30% used"}', stderr="")
+			self.assertTrue(Q.retire_probe(self.state, {}, "claude")[0])
+			self.assertFalse(Q.login_warning(self.state, "claude"))
+
+	def test_cli_failures(self):
+		"""Provider commands can report a failure on stderr or in a JSON result."""
+		with patch("shutil.which", return_value="fixture"), patch.object(Q.P.PC, "find_program", return_value="fixture"), \
+		     patch.object(Q.P.provider("gemini"), "_find_agy_bin", return_value="fixture"), patch("subprocess.run") as run:
+			for pid, command, message in (("copilot", "gh auth login", "HTTP 401"), ("gemini", "agy", "not logged in"),
+			                              ("claude", "claude auth login", "token_expired")):
+				run.return_value = Mock(returncode=1, stderr=message, stdout="")
+				q = Q.probe_provider_quota(pid, self.state, {}, now=9000)
+				self.assertEqual(q["status"], "login_required", pid)
+				self.assertIn(command, q["detail"])
+			cfg = {"provider_quotas": {"probe_commands": {"cursor": "fixture"}}}
+			run.return_value = Mock(returncode=0, stdout='{"error":{"code":401}}', stderr="")
+			self.assertEqual(Q.probe_provider_quota("cursor", self.state, cfg)["status"], "login_required")
+			run.return_value = Mock(returncode=0, stdout='{"remaining_pct":52,"tokens":401}', stderr="")
+			self.assertEqual(Q.probe_provider_quota("cursor", self.state, cfg)["remaining_pct"], 52)
+			self.assertFalse(Q._auth_error("HTTP 429", "HTTP 500", "connection refused"))
 
 
 class Ranking(unittest.TestCase):

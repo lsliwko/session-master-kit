@@ -35,7 +35,7 @@ def chat_write(action, n=None, text="", project=None, revision=None, topic=None,
 	if action not in ("close", "set"):
 		if not isinstance(text, str) or not text.strip() or len(text) > 4000 or "\0" in text:
 			raise KitError("A message needs 1 to 4000 characters.")
-		ev["text"] = text.strip()
+		ev["text"] = text
 	elif action == "close" and text:
 		ev["text"] = text
 	if ask:
@@ -49,7 +49,7 @@ def chat_write(action, n=None, text="", project=None, revision=None, topic=None,
 		ev["topic"] = host.submod("question_topics").topic_arg(topic)
 	if action == "ask":
 		ev.update(entries._named_home_owner(project))
-		ev.update(title=ev["text"].splitlines()[0][:90], project=entries.dashboard_task_project() if project is None else _project_arg(project))
+		ev.update(title=text.strip().splitlines()[0][:90], project=entries.dashboard_task_project() if project is None else _project_arg(project))
 		n = append.ledger_append([ev], new_kind="q")
 		ev["id"] = n
 	else:
@@ -71,7 +71,7 @@ def chat_write(action, n=None, text="", project=None, revision=None, topic=None,
 			print(f"Q{n} saved. Inbox unavailable: {ex}", file=sys.stderr)
 	print(f"Q{n} saved")
 	if action == "reply" and not ask:
-		tail = re.split(r"\n[ \t]*\n", ev["text"])[-1]
+		tail = re.split(r"\n[ \t]*\n", ev["text"].rstrip())[-1]
 		options = host.up("q_options")(tail)
 		if "a" in options and "b" in options and re.search(r"\([b-e]\)\s*\S", tail.splitlines()[-1]):
 			print(f"Hint: use q-reply {n} --ask to request a decision, or q-reopen {n} to ask with this reply.")
@@ -152,9 +152,8 @@ def question_snapshot(archive_ids=(), include_bookmarked_archives=False, include
 		for block in opened + answered:
 			messages = [{"side": "master", "time": q_asked_dates(block)[0], "text": entries._question_text(block)}]
 			if block in answered:
-				answer = re.search(r"(?m)^- Answer: (.*(?:\n[ \t].*)*)", block)
 				messages.append({"side": "author", "time": views._field_date(block, "Status") or "",
-				                 "text": answer[1].replace("\n  ", "\n") if answer else ""})
+				                 "text": entries._question_text(block, "Answer")})
 			threads[replay.q_num(block)] = {"starter": "master", "turn": "author" if block in opened else "closed",
 			                         "messages": messages, "revision": len(messages)}
 	exports = host.submod("question_topics").statuses(threads) if include_exports else {}

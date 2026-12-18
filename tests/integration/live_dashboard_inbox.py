@@ -24,13 +24,14 @@ KIT = os.path.join(SRC, "session-master-kit")
 T = tempfile.mkdtemp(prefix="kitdashinbox-")
 atexit.register(shutil.rmtree, T, ignore_errors=True)
 P = os.path.join(T, "proj")
+STATE = os.path.join(T, "state.jsonl.pending")
 
 
 ok = tkit.ok
 
 
-ENV = dict(os.environ, CLAUDE_PROJECT_DIR=P, SESSION_MASTER_PROJECT_DIR=P, CLAUDE_MASTER_DIR=os.path.join(T, "state"),
-           SESSION_MASTER_DIR=os.path.join(T, "state"), CLAUDE_SESSION_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1",
+ENV = dict(os.environ, CLAUDE_PROJECT_DIR=P, SESSION_MASTER_PROJECT_DIR=P, CLAUDE_MASTER_DIR=STATE,
+           SESSION_MASTER_DIR=STATE, CLAUDE_SESSION_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1",
            MASTER_NO_STATS="1", MASTER_QUESTIONS_FILE=os.path.join(T, "docs", "q.md"), MASTER_TASKS_FILE=os.path.join(T, "docs", "t.md"),
            MASTER_LEDGER_FILE=os.path.join(T, "docs", "l.jsonl"), SESSION_MASTER_KIT_LEDGER_OK="1", AGY_BIN="none",
            SMK_QUOTA_CACHE_ONLY="1", PYTHONIOENCODING="utf-8")
@@ -69,7 +70,7 @@ def call(path):
 
 def find_inbox():
 	"""Path of the project's inbox file (found under the state folder after the first post)."""
-	for root, _d, files in os.walk(os.path.join(T, "state")):
+	for root, _d, files in os.walk(STATE):
 		if "master-inbox.jsonl" in files:
 			return os.path.join(root, "master-inbox.jsonl")
 	return None
@@ -106,7 +107,7 @@ try:
 	ok(box is not None, "inbox file exists after posts")
 	with open(box, "a", encoding="utf-8") as f:
 		f.write("{broken json\n")
-	cursor = box.replace(".jsonl", ".cursor")
+	cursor = os.path.join(os.path.dirname(box), "master-inbox.cursor")
 	before = (open(cursor).read(), open(box, "rb").read())
 
 	st, body = call("/api/v2/inbox")

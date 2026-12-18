@@ -113,12 +113,14 @@ def test_api_task_loop_status_and_hints():
 	assert F.snapshot()["task_loop"]["label"] == "no limit"
 	config = os.path.join(F.KIT, "session-master-config.json")
 	claims = os.path.join(F.STATE, "file-locks.json")
-	tasks_view = F.ENV["MASTER_TASKS_FILE"]
-	with open(tasks_view, encoding="utf-8") as f:
-		tasks = f.read().replace("- Task: alpha text", "- Task: alpha text\n  Files: shared.py")
+	ledger = F.ENV["MASTER_LEDGER_FILE"]
+	with open(ledger, encoding="utf-8") as f:
+		events = [json.loads(line) for line in f]
+	next(e for e in events if e["kind"] == "t" and e["event"] == "add" and e["id"] == 1)["text"] += "\nFiles: shared.py"
+	tasks = "".join(json.dumps(e) + "\n" for e in events)
 	for limit, label in ((0, "no limit"), (2, "2")):
 		with F.changed_files({config: json.dumps(dict(F.CONFIG, task_loop={"max_parallel": limit, "require_quota": False})),
-		                      claims: json.dumps({"shared.py": {"owner": "test-owner", "pid": os.getpid()}}), tasks_view: tasks}):
+		                      claims: json.dumps({"shared.py": {"owner": "test-owner", "pid": os.getpid()}}), ledger: tasks}):
 			status = F.api("/panels/tasks", fresh=True)["task_loop"]
 			assert (status["max_parallel"], status["label"]) == (limit, label), status
 			assert "task loop: waiting T1 — file conflict on shared.py held by test-owner" in status["hints"], status

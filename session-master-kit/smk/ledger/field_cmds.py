@@ -296,7 +296,7 @@ def item_reopen(kind, n, reason=None, note=None, text=None, default=None, pictur
 	if text is not None:
 		if not text.strip() or len(text) > 4000 or "\0" in text:
 			raise KitError("A message needs 1 to 4000 characters.")
-		ev["text"] = text.strip()
+		ev["text"] = text
 		replay._set_prompt_default(ev, default)
 	if pictures and kind == "q":
 		ev["pictures"] = chat._event_pictures(n, pictures)

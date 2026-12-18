@@ -236,7 +236,11 @@ def test_subagent_work_folder_in_context_panel():
 	entries[0]["work_dir"] = wd
 	with F.changed_files({procs_path: json.dumps(entries)}):
 		sub = F.fresh_snapshot()["context"]["subagents"][0]
-		api_sub = F.api("/panels/context", fresh=True)["context"]["subagents"][0]
+		live = F.api("/panels/context", fresh=True)["context"]["subagents"][0]
+		full = F.api("/panels?ids=context,providers", fresh=True)["panels"]["context"]["data"]
+		api_sub = full["context"]["subagents"][0]
+	# A cold live request returns the path without scanning the work folder.
+	assert live["work_dir"] == wd and live["work_dir_size"] == "", live
 	assert sub["work_dir"] == wd and "files" in sub["work_dir_size"], sub
 	assert api_sub["work_dir"] == wd and api_sub["work_dir_size"] == sub["work_dir_size"], api_sub
 

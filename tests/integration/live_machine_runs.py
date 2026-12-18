@@ -222,7 +222,9 @@ def test_killed():
 	p.wait()
 	code, _, _ = B.run("heavy", "run", "--no-wait", "--", sys.executable, JOB, "never", "0")
 	ok(code == 75, "a command that outlives its runner keeps the slot")
-	os.kill(command, signal.SIGTERM)
+	# The orphan is no longer a direct child. Use the fixture's own completion file.
+	ok(PC.names_path(PC.command_line_of(command) or "", JOB), "the orphan still runs this fixture's job")
+	open(os.path.join(T, "killed.end"), "w").close()
 	code, _, err = B.run("heavy", "run", "--wait", "30", "--", sys.executable, JOB, "after", "0")
 	ok(code == 0, "the slot is free when the command is gone: " + err)
 	waiting = A.run("heavy", "start", "--what", "hold")[0], B.job("waiter", 0)
@@ -244,8 +246,7 @@ def test_interrupt():
 		p = A.spawn("heavy", "run", "--", "%s %s stopped 900; echo" % (sys.executable, JOB))
 		until(lambda: "start stopped" in open(LOG).read() and held() and held()[0].get("cmd_pid"))
 		command = held()[0]["cmd_pid"]
-		if number == signal.SIGINT:
-			os.kill(command, number)	# a terminal sends Ctrl-C to both
+		# Exercise the runner's own child cleanup after its interrupt grace period.
 		p.send_signal(number)
 		ok(p.wait(30) == code and held() == [], "signal %d: exit code %d, slot free" % (number, code))
 		ok(until(lambda: PC.process_row(command) is None, 10), "signal %d: the command is stopped" % number)

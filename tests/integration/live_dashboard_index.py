@@ -19,16 +19,43 @@ urlencode = base.urlencode
 
 class IndexAPI(base.IndexAPI):
 	"""Compare index responses across the CLI, HTTP and MCP and check path handling."""
+	def search_fixture(self):
+		"""Build the same project-local catalog for all three transports."""
+		(self.project / ".claude").mkdir(exist_ok=True)
+		adapters = {"label": ["labels.jsonl"]}
+		conf = {"doc_search": {"catalog": True, "queries": adapters}, "code_search": {"queries": adapters}}
+		(self.project / ".claude/session-master-config.json").write_text(json.dumps(conf), encoding="utf-8")
+		(self.project / "tools").mkdir()
+		(self.project / "tools/a.py").write_text('"""Verify bundles."""\n', encoding="utf-8")
+		(self.project / "docs/tools.md").write_text("Run tools/a.py --fast\n", encoding="utf-8")
+		(self.project / "docs/decisions.md").write_text("2025-01-01: Verify bundles locally\n", encoding="utf-8")
+		(self.project / "labels.jsonl").write_text('{"name":"greeting","text":"bonjour"}\n', encoding="utf-8")
+		(self.project / "Counter.java").write_text("class Counter {\n int total = 0;\n void grow() { total++; }\n"
+		                                           " void set(int[] slots) { slots[0] = total; }\n}\n", encoding="utf-8")
+
 	def test_cli_parity(self):
 		"""Compare every operation to the tool, including formatting, limits and empty results."""
+		self.search_fixture()
 		for kind in SCRIPTS:
 			self.cli(kind, "index")
 		for kind, op, term in (("code", "def", "Sample"), ("code", "q", "Sample"), ("code", "outline", "Sample"),
 		                       ("code", "callers", "ping"), ("code", "uses", "Sample"), ("code", "hier", "Sample"),
-		                       ("code", "callees", "run"), ("docs", "q", "sample"), ("docs", "section", "Guide")):
+		                       ("code", "callees", "run"), ("docs", "q", "sample"), ("docs", "section", "Guide"),
+		                       ("code", "writers", "Counter.total"), ("docs", "toc", "a.md"), ("docs", "tool", "bundles"),
+		                       ("docs", "usage", "tools/a.py"), ("docs", "decision", "bundles"),
+		                       ("code", "local", "greeting"), ("docs", "local", "greeting")):
 			with self.subTest(op=op, kind=kind):
 				params = {"op": op, "q": term}
 				args = [op, "--no-index"]
+				if op == "local":
+					params["adapter"] = "label"
+					args.append("label")
+				if op == "writers":
+					params["no_init"] = "true"
+					args.append("--no-init")
+				if op == "decision":
+					params["since"] = "2025-01-01"
+					args.extend(["--since", params["since"]])
 				if op == "section":
 					params["file"] = "docs/a.md"
 					args.append("docs/a.md")
@@ -45,6 +72,24 @@ class IndexAPI(base.IndexAPI):
 		self.assertEqual(self.call("docs?q=--help")["count"], 0)
 		data = self.call("docs?q=sample")
 		self.call("docs?q=sample", 304, headers={"If-None-Match": self.api.version_of(data)})
+		self.assertEqual(self.call("code?op=writers&q=total")["count"], 2)
+		self.assertEqual(self.call("code?op=writers&q=total&no_init=true")["count"], 1)
+		write = self.call("code?op=writers&q=Counter.slots&no_init=true")
+		self.assertEqual(write["count"], 1)
+		self.assertIn("Counter.java:4  in Counter.set", write["text"])
+		self.assertIn("slots[0] = total", write["text"])
+		self.call("code?op=writers&q=total&no_init=1", 400)
+		self.call("docs?op=local&q=test&adapter=missing", 400)
+		self.call("docs?op=decision&q=x&since=yesterday", 400)
+		self.assertEqual(self.call("docs?op=toc&q=a.md&limit=1")["count"], 1)
+		(self.project / "tools/a.py").write_text('"""Inspect snapshots."""\n', encoding="utf-8")
+		self.assertEqual(self.call("docs/update", body={"server_id": "test", "paths": ["tools/a.py"]})["changed"], 1)
+		self.assertEqual(self.call("docs?op=tool&q=snapshots")["count"], 1)
+		self.assertEqual(self.call("docs?op=tool&q=bundles")["count"], 0)
+		metrics = (self.state / "sqlite-metrics.jsonl").read_text(encoding="utf-8")
+		self.assertNotIn("snapshots", metrics)
+		self.assertTrue(any(r["op"] == "tool" and r.get("via") == "http" and r["result_count"] == 1
+		                    for r in map(json.loads, metrics.splitlines())))
 
 	def test_paths(self):
 		"""Reject traversal and symlinks on reads and writes, also during full scans."""
@@ -69,6 +114,7 @@ class IndexAPI(base.IndexAPI):
 
 	def test_mcp_http_parity(self):
 		"""Send every search op to MCP over stdin and to a live loopback dashboard."""
+		self.search_fixture()
 		(self.project / ".git").mkdir()
 		(self.project / "docs/b.md").write_text("# Other\n\nA sample résumé.\n", encoding="utf-8")
 		for kind in SCRIPTS:
@@ -85,6 +131,13 @@ class IndexAPI(base.IndexAPI):
 			("code", "run", {"op": "callees"}, "ping"),
 			("code", "Sample", {"op": "uses"}, "Sample.java"),
 			("code", "Sample", {"op": "hier"}, "Sample"),
+			("code", "total", {"op": "writers", "no_init": True}, "1 assignment of total"),
+			("code", "greeting", {"op": "local", "adapter": "label"}, "bonjour"),
+			("docs", "greeting", {"op": "local", "adapter": "label"}, "bonjour"),
+			("docs", "docs/a.md", {"op": "toc", "limit": 1}, "Guide"),
+			("docs", "bundles", {"op": "tool"}, "tools/a.py"),
+			("docs", "tools/a.py", {"op": "usage"}, "--fast"),
+			("docs", "bundles", {"op": "decision", "since": "2024-12-31"}, "locally"),
 			("docs", "sample", {"op": "q"}, "docs/a.md"),
 			("docs", "sample", {"limit": 1}, "docs/"),
 			("docs", "résumé", {"op": "q"}, "résumé"),
@@ -112,7 +165,8 @@ class IndexAPI(base.IndexAPI):
 				self.assertEqual(len(replies), len(cases))
 				for i, ((kind, term, options, match), reply) in enumerate(zip(cases, replies)):
 					with self.subTest(kind=kind, options=options):
-						query = urlencode({"q": term, "format": "text", **options})
+						params = {k: str(v).lower() if isinstance(v, bool) else v for k, v in options.items()}
+						query = urlencode({"q": term, "format": "text", **params})
 						with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=10)) as client:
 							client.request("GET", f"/api/v2/index/{kind}?{query}")
 							response = client.getresponse()

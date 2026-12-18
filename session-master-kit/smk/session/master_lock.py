@@ -23,7 +23,7 @@ LOCK = os.path.join(home.STATE, "master.json")
 GUARD = LOCK + ".flock"
 FENCE_FILE = os.path.join(home.STATE, "master-fence.token")
 INBOX = os.path.join(home.STATE, "master-inbox.jsonl")
-CURSOR = INBOX.replace(".jsonl", ".cursor")
+CURSOR = os.path.splitext(INBOX)[0] + ".cursor"
 
 
 UNREADABLE_LOCK_NAME = "unreadable master lock"

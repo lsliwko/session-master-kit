@@ -7,11 +7,13 @@ Per symbol (class, method, ctor, field, function): file:line, signature, 1-line 
 resolution: a name match, so common names are noisy), class -> superclass/interfaces, `X.TYPE`-style uses, optional data-file refs.
 Readers index declarations, calls and structured entries. Python uses AST with declaration recovery on syntax errors.
 
-  code-search.py index [--root DIR] [--config FILE]   incremental by file mtime
+  code-search.py index [--root DIR] [--config FILE]   incremental by timestamp, size and content
   code-search.py q "text" [-k 12] [--code|--data] [--helper|--no-helper]   symbols matching words (camelCase split, BM25; name > owner > doc)
   code-search.py def NAME [--code|--data]             definitions (`Owner.name` narrows)
   code-search.py show NAME [--pick N] [--lines 120]    source behind a definition (lists choices if ambiguous)
   code-search.py refs NAME [-n N]                     literal references grouped as defined, set, tested and used
+  code-search.py writers NAME [--no-init] [-n 30]     Java assignments by name, optionally excluding initializers
+  code-search.py local ADAPTER TEXT [-k 10]           project-defined records
   code-search.py outline CLASS|FILE [REGEX]           members of a class (or the entries of a data file): line, signature (instead of reading the file)
   code-search.py callers NAME [-n 30] [--module P]    methods that call NAME (by name), file:line of the call
   code-search.py callees SYMBOL [-n 40]               names called from a method / class (`Owner.method` or `method`)
@@ -52,6 +54,7 @@ import argparse, bisect, json, os, re, sqlite3, sys, time
 from smk.base.errors import KitError
 from smk import readers as READERS
 from smk.base import platform_compat as PC
+from smk.search import catalog, queries
 try:
     import smk_kit_loader as _KL
 except ImportError:
@@ -163,19 +166,11 @@ def data_cfg():
 
 def parser_sig():
     """Hash extraction sources so changed readers invalidate the index."""
-    import hashlib
-    h = hashlib.sha1()
     folder = os.path.dirname(os.path.abspath(__file__))
     package = os.path.join(KIT_DIR, "smk", "readers")
     sources = [os.path.abspath(__file__), os.path.join(folder, "data_index.py")]
     sources.extend(os.path.join(package, name) for name in sorted(os.listdir(package)) if name.endswith(".py"))
-    for p in sources:
-        try:
-            with open(p, "rb") as f:
-                h.update(f.read())
-        except OSError:
-            h.update(b"-")
-    return h.hexdigest()[:16]
+    return catalog.parser_signature(*sources)
 
 
 def project_config(root):
@@ -382,40 +377,40 @@ def cmd_index(a, quiet=False, paths=None, allow_path=None, timeout=30):
     from contextlib import closing
     m = data_module()
     limit = m.source_limit(CFG)
-    files = find_files(root)  # Validate patterns even if the index is empty or the scan is partial.
     with closing(connect(timeout=timeout)) as c:
-        return _index_files(c, a, root, force_root, quiet, paths, allow_path, files, limit)
+        return _index_files(c, a, root, force_root, quiet, paths, allow_path, limit)
 
 
-def _index_files(c, a, root, force_root, quiet, paths, allow_path, files, limit):
+def _index_files(c, a, root, force_root, quiet, paths, allow_path, limit):
     """Apply a full or partial update in one write transaction."""
     c.execute("begin immediate")
     # 9.4.0: the shared index belongs to one root; indexing another folder into it would drop every file of the project (a test
     # with a temp repo once replaced a whole project index this way)
     had = c.execute("select v from meta where k='root'").fetchone()
-    if had and os.path.normcase(os.path.realpath(had[0])) != os.path.normcase(os.path.realpath(root)) and not force_root:
+    root = os.path.realpath(root)
+    same_root = had and os.path.normcase(os.path.realpath(had[0])) == os.path.normcase(root)
+    if had and not same_root and not force_root:
         raise KitError(f"refused: the shared index {db_path()} belongs to {had[0]}, not {root}. Index that project, set SESSION_MASTER_RAG_DIR "
               f"(or CODE_SEARCH_DB) for a separate index, or pass --force-root to replace it.", code=2)
-    c.execute("insert or replace into meta values('root', ?)", (root,))
+    files = find_files(root)  # Validate patterns even if the index is empty or the scan is partial.
     t0 = time.time()
     sig = index_signature()
     old = (c.execute("select v from meta where k='config'").fetchone() or (None,))[0]
     old_cfg, version = stored_config(old)
     psig = parser_sig()
     parser_changed = (c.execute("select v from meta where k='parser_sig'").fetchone() or [None])[0] != psig
-    if paths is not None and (old != sig or parser_changed):
-        raise ValueError("full scan required after a configuration or parser change")
-    if old and (version != SCHEMA or content_settings(old_cfg) != content_settings(CFG)
-                or (had and os.path.normcase(os.path.realpath(had[0])) != os.path.normcase(os.path.realpath(root)))):
+    if paths is not None and (not same_root or old != sig or parser_changed):
+        raise ValueError("full scan required after a root, configuration or parser change")
+    catalog.ensure_file_stamps(c)
+    if not same_root or version != SCHEMA or parser_changed or content_settings(old_cfg) != content_settings(CFG):
         for t in ("files", "sym", "cls", "ref", "fts", "dent", "dfts", "source_span", "source_fts"):
             c.execute("delete from " + t)
+    c.execute("insert or replace into meta values('root', ?)", (root,))
     c.execute("insert or replace into meta values('config', ?)", (sig,))
     if paths is None:
         c.execute("insert or replace into meta values('config_file', ?)", (os.path.abspath(a.config) if a.config else "",))
-    known = {path: (mtime, kind) for path, mtime, kind in c.execute("select path, mtime, kind from files")}
+    known = {path: (stamp, kind) for path, stamp, kind in c.execute("select path, stamp, kind from files")}
     known_all = set(known)
-    if parser_changed:
-        known = {}  # parser code changed: re-parse every file once (unchanged mtimes would keep rows of the old parser)
     files = list(files)
     if paths is not None:
         files = [(f, kind) for f, kind in files if f in paths]
@@ -437,22 +432,20 @@ def _index_files(c, a, root, force_root, quiet, paths, allow_path, files, limit)
         if stat.st_size > limit:
             skipped += 1
             continue
-        cur.add(rel)
-        mt = stat.st_mtime
-        old_file = known.get(rel)
-        if old_file and old_file[0] == mt and old_file[1].replace("dentbad", "dent").replace("dentbig", "dent") == kind:
-            reused += 1
-            continue
-        drop(c, rel)
         try:
             with open(path, "rb") as fh:
                 raw = fh.read(limit + 1)
         except OSError:
-            cur.remove(rel)
             continue
         if len(raw) > limit or b"\0" in raw:
-            cur.remove(rel)
             continue
+        cur.add(rel)
+        stamp = catalog.file_stamp(stat, raw)
+        old_file = known.get(rel)
+        if old_file and old_file[0] == stamp and old_file[1].replace("dentbad", "dent").replace("dentbig", "dent") == kind:
+            reused += 1
+            continue
+        drop(c, rel)
         src = m.decode_source(raw, rel)
         reader = m.registry.source(rel)
         source = READERS.Source(rel, src, raw)
@@ -477,7 +470,7 @@ def _index_files(c, a, root, force_root, quiet, paths, allow_path, files, limit)
                     kind = kind.replace("dent", "dentbad")
                 else:
                     ns += store_entries(c, rel, result.data)
-        c.execute("insert or replace into files values(?,?,?)", (rel, mt, kind))
+        c.execute("insert or replace into files values(?,?,?,?)", (rel, stat.st_mtime, kind, stamp))
         nf += 1
     removed = known_all - cur
     for rel in removed:
@@ -486,8 +479,10 @@ def _index_files(c, a, root, force_root, quiet, paths, allow_path, files, limit)
     c.execute("insert or replace into meta values('parser_sig', ?)", (psig,))
     if paths is None:
         c.execute("insert or replace into meta values('last_index', ?)", (str(time.time()),))
-    c.commit()
     a.index_metrics = {"reused": reused, "changed": nf, "removed": len(removed)}
+    catalog.update(c, root, PROJECTS.current() if PROJECTS else "home", catalog.settings(CFG, False),
+                   paths, allow_path, a.index_metrics)
+    c.commit()
     tot = c.execute("select count(*) from sym").fetchone()[0]
     if quiet:
         return
@@ -763,6 +758,34 @@ def cmd_refs(a, c=None):
     return data_module().print_source_refs(groups, a.n)
 
 
+def cmd_local(a, c):
+    """Search an allowlisted adapter in the current code index."""
+    return catalog.search(a, c, ROOT, PROJECTS.current() if PROJECTS else "home", catalog.settings(CFG, False))
+
+
+def cmd_writers(a, c):
+    """Report lexical Java writes with enclosing symbol and bounded source excerpts."""
+    name = a.query.rsplit(".", 1)[-1]
+    where = "where r.name=? and " + ("r.kind='write'" if a.no_init else "r.kind in ('write','init')")
+    total = c.execute("select count(*) from ref r " + where, (name,)).fetchone()[0]
+    print(f"{total} assignment{'s' if total != 1 else ''} of {name} (by name, receiver type unresolved)")
+    root = source_root(c)
+    previous = None
+    for path, line, kind, owner, symbol in c.execute(
+            "select r.path,r.line,r.kind,s.owner,s.name from ref r left join sym s on s.id=r.caller "
+            + where + " order by r.path,r.line,r.rowid limit ?", (name, a.n)):
+        if path != previous:
+            source = data_module().read_source(root, path, data_module().source_limit(CFG)) if root else None
+            lines = source.splitlines() if source else []
+            previous = path
+        excerpt = lines[line - 1].strip()[:120] if 0 < line <= len(lines) else ""
+        who = ".".join(x for x in (owner, symbol) if x) or "-"
+        print(f"{path}:{line}  in {who}" + ("  (init)" if kind == "init" else "") + ("   | " + excerpt if excerpt else ""))
+    if total > a.n:
+        print(f"... {total-a.n} more")
+    return total
+
+
 def positive_number(value):
     """Parse VALUE as an integer for argparse; raises ArgumentTypeError when it is below 1."""
     n = int(value)
@@ -951,6 +974,8 @@ def parse_args(argv=None):
     p.add_argument("--helper", dest="helper", action="store_true", default=None, help="rerank with the helper LLM (helper_llm.enabled must be on)")
     p.add_argument("--no-helper", dest="helper", action="store_false", help="keyword order only"); p.set_defaults(f=cmd_q)
     add_source_commands(sp)
+    queries.add(sp, "writers", cmd_writers, 30)
+    queries.add(sp, "local", cmd_local, 10)
     p = sp.add_parser("def"); p.add_argument("name"); p.add_argument("-n", type=int, default=15); add_data_filter(p); p.set_defaults(f=cmd_def)
     p = sp.add_parser("outline"); p.add_argument("cls"); p.add_argument("regex", nargs="?"); p.set_defaults(f=cmd_outline)
     p = sp.add_parser("callers"); p.add_argument("name"); p.add_argument("-n", type=int, default=30); p.add_argument("--module"); p.set_defaults(f=cmd_callers)
@@ -988,7 +1013,7 @@ def main(argv=None):
     finally:
         _record_sqlite_metric(a.cmd, (time.perf_counter() - t0) * 1000.0, ok=ok,
                               result_count=result_count, index_metrics=getattr(a, "index_metrics", None))
-    if a.cmd in ("q", "def", "outline", "callers", "callees", "uses", "hier", "show", "refs") and (result_count or 0) < (0 if a.cmd == "hier" else 1):
+    if a.cmd in queries.QUERY_OPS["code"] and (result_count or 0) < (0 if a.cmd == "hier" else 1):
         raise KitError(code=1)  # nothing found
 
 

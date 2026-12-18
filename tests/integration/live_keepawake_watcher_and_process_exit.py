@@ -17,7 +17,6 @@ io = base.io
 json = base.json
 kit_copy = base.kit_copy
 load = base.load
-sleeper = base.sleeper
 subprocess = base.subprocess
 time = base.time
 write = base.write
@@ -27,7 +26,7 @@ class Plugins(base.Plugins):
 	"""Check that keep-awake cleanup leaves unrelated processes alone."""
 	def test_d2_keep_awake_never_signals_an_unrelated_process(self):
 		"""A stored pid that belongs to some other process is not stopped by `keep-awake stop`."""
-		other = sleeper()
+		other = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"])
 		try:
 			state = fresh("ka-state")
 			api = FakeApi(state, fresh("ka-proj"))

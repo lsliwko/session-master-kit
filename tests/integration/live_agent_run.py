@@ -15,6 +15,61 @@ time = base.time
 
 class AgentRun(base.AgentRun):
 	"""Exercise foreground agent configuration and session ownership."""
+	def test_launch_policy(self):
+		"""Refuse exhausted quota and copy escapes before writing outputs, and retain task links."""
+		self.env.update(TASK="17", SMK_QUOTA_CACHE_ONLY="1")
+		quota = self.state / "provider-quotas.json"
+		quota.write_text(json.dumps({"gpt": {"remaining_pct": 2}}))
+		self.assertIn("launch refused", self.run_job("job", self.brief).stderr)
+		quota.write_text(json.dumps({"gpt": {"remaining_pct": 10}}))
+		self.brief.write_text("Edit " + str(self.root / "src" / "a.py"))
+		self.assertIn("original project", self.run_job("job", self.brief, "--root", self.state).stderr)
+		self.assertFalse(self.work.exists())
+		self.brief.write_bytes(b"Do the job.\r\n")
+		config = {"model_tiers": {"gpt": {"light": "gpt-test, high"}}, "agent_kind_tiers": {"scan": "light"}}
+		result = self.run_job("job", self.brief, "--kind", "scan", config=config)
+		self.check_job(result, "workspace-write", self.root, "gpt-test", "high")
+		self.assertIn("10%", result.stderr)
+		self.assertEqual(self.registry()[0]["tasks"], [17])
+		self.assertEqual(self.stats()[0]["tasks"], [17])
+		self.assertTrue(self.stats()[0]["ended"].endswith("Z"))
+
+	def test_gemini(self):
+		"""One dashboard row per run, bounded resume and no permission overrides."""
+		self.env.update(SMK_QUOTA_CACHE_ONLY="1", AGY_BIN=str(self.bin / ("agy.cmd" if os.name == "nt" else "agy")))
+		self.fake("agy", r'''
+import json, os, pathlib, shutil, sys
+work = pathlib.Path(sys.argv[sys.argv.index("--add-dir") + 1])
+assert pathlib.Path(shutil.which("git")).parent == work / ".git-guard"
+assert "--mode" not in sys.argv and "--settings" not in sys.argv
+status = pathlib.Path("docs/agent-status/job.md")
+if "--conversation" in sys.argv:
+	assert sys.argv[sys.argv.index("--conversation")+1] == "saved"
+	if not os.environ.get("EARLY"):
+		with status.open("a") as f:
+			f.write("STATUS: DONE\n")
+else:
+	with status.open("a") as f:
+		f.write("progress\n")
+print(json.dumps(dict(conversation_id="saved", status="SUCCESS", response="answer",
+                      usage=dict(total_tokens=7, commands=2), model="gemini-test")))
+sys.exit(3 if os.environ.get("EARLY") else 0)
+''')
+		status = self.root / "docs" / "agent-status" / "job.md"
+		status.parent.mkdir(parents=True)
+		status.write_text("STATUS: DONE\n")
+		result = self.run_job("job", self.brief, "--provider", "gemini")
+		self.assertEqual(result.returncode, 0, result.stderr)
+		self.assertIn("answer", result.stdout)
+		self.assertEqual(self.registry()[0]["agent_id"], "saved")
+		self.assertEqual(self.stats()[0]["tokens"], 14)
+		self.assertEqual(self.stats()[0]["commands"], 4)
+		self.env["EARLY"] = "1"
+		result = self.run_job("--follow-up", "job", self.brief)
+		self.assertEqual(result.returncode, 3, result.stderr)
+		self.assertEqual([r["continued"] for r in self.stats()], [1, 3])
+		self.assertEqual(self.registry()[0]["worker_rc"], 3)
+
 	def test_effort(self):
 		"""Codex receives the tier or brief effort, with Auto omitting the argument."""
 		self.env["CODEX_HOME"] = str(self.root)
@@ -144,5 +199,230 @@ class AgentRun(base.AgentRun):
 		self.assertEqual([(row["text"], row["state"]) for row in rows], [(t, "forwarded") for t in texts])
 
 
+AGY = r'''
+import json, os, pathlib, sys, time
+args = sys.argv[1:]
+if args == ["usage", "--json"]:
+	buckets = [{"id": "gemini-weekly", "remaining_fraction": 0.95},
+	           {"id": "gemini-5h", "remaining_fraction": float(os.environ.get("BALANCE", "0.85")),
+	            "reset_time": "2099-01-01T00:00:00Z"}]
+	print("Reading usage...\n" + json.dumps({"command": {"data": {"groups": [{"buckets": buckets}]}}}))
+	sys.exit()
+work = pathlib.Path(args[args.index("--add-dir") + 1])
+assert args[args.index("--output-format") + 1] == "json"
+assert "--print-timeout" in args
+rows = json.loads((pathlib.Path(os.environ["SESSION_MASTER_DIR"]) / "procs.json").read_text())
+row = next(r for r in rows if r["work_dir"] == str(work))
+assert row["owner"] and row["requested_model"] == args[args.index("--model") + 1]
+assert not row.get("done") and row.get("worker_rc") is None
+calls = work / "args.jsonl"
+attempt = len(calls.read_text().splitlines()) if calls.exists() else 0
+with calls.open("a") as f:
+	f.write(json.dumps(args) + "\n")
+modes = os.environ.get("STEPS", "DONE").split(",")
+mode = modes[min(attempt, len(modes) - 1)]
+if mode in ("empty", "broken", "array", "wrong"):
+	print({"empty": "", "broken": "{", "array": "[]", "wrong": '{"response": 7}'}[mode])
+	sys.exit()
+if mode == "delay":
+	time.sleep(0.3)
+if mode in ("DONE", "BLOCKED", "FAILED", "HANDOFF"):
+	path = pathlib.Path(row["status"])
+	path.parent.mkdir(parents=True, exist_ok=True)
+	with path.open("a") as f:
+		f.write("STATUS: " + mode + "\n")
+print("Processing...\n" + json.dumps(dict(conversation_id=os.environ.get("CID", "saved"),
+      status="SUCCESS", response="  " if mode == "blank" else work.name,
+      usage=dict(input_tokens=1200, output_tokens=80, thinking_tokens=20, cache_read_tokens=500, total_tokens=1280))))
+'''
+
+
+class Launcher(base.AgentRun):
+	"""Run real foreground commands against temporary executables and registry files."""
+
+	def setUp(self):
+		"""Only the fake usage command may supply live quota data."""
+		super().setUp()
+		self.fake("agy", AGY)
+		self.env.update(AGY_BIN=base.shutil.which("agy", path=self.env["PATH"]), GEMINI_HOME=str(self.bin),
+		                CODEX_HOME=str(self.bin), SMK_QUOTA_CACHE_ONLY="0")
+		self.env.pop("TASK", None)
+		self.config = {"model_tiers": {"gemini": {"mid": "normal", "light": "small", "top": "large"}}}
+
+	def agy(self, *args, job="job"):
+		"""Use a unique status path in the isolated project."""
+		return self.run_job(job, self.brief, "--provider", "gemini", "--status", self.root / (job + ".md"),
+		                    *args, config=self.config)
+
+	def test_mapping_and_registry(self):
+		"""Check all standard kinds and a model override against the startup record and the run log."""
+		for i, kind in enumerate(("code", "hard", "fix", "review", "sweep", "translate"), 1):
+			job = f"t{i}a-test"
+			result = self.agy("--kind", kind, job=job)
+			self.assertEqual(result.returncode, 0, result.stderr)
+			row = next(r for r in self.registry() if r["agent"] == job)
+			model = {"hard": "large", "sweep": "small"}.get(kind, "normal")
+			self.assertEqual((row["job_kind"], row["requested_model"], row["tasks"]), (kind, model, [i]))
+			self.assertTrue(row["done"])
+			self.assertEqual(row["owner"], self.stats()[-1]["owner"])
+		self.assertEqual(self.agy("--model", "explicit").returncode, 0)
+		self.assertEqual(self.stats()[-1]["model"], "explicit")
+
+	def test_quota_and_flags(self):
+		"""Reject permission changes and low quota before writing any job files."""
+		for flag in ("--dangerously-skip-permissions", "--mode", "-mode=auto", "--settings=file", "-settings"):
+			self.assertEqual(self.agy("--provider-arg=" + flag).returncode, 2)
+		self.env["BALANCE"] = "0.0499"
+		refusal = self.agy()
+		self.assertEqual(refusal.returncode, 4, refusal.stderr)
+		self.assertRegex(refusal.stderr, r"Reset time 20\d\d-")
+		self.assertFalse(self.work.exists())
+		self.assertEqual(self.registry(), [])
+		self.env["BALANCE"] = "0.05"
+		result = self.agy()
+		self.assertEqual(result.returncode, 0, result.stderr)
+		self.assertIn("5.00%", result.stdout)
+
+	def test_continuations_and_resume(self):
+		"""Keep the first prompt, reject stale status, count each part and pin the conversation."""
+		(self.root / "job.md").write_bytes(b"STATUS: DONE\r\n")
+		self.env["STEPS"] = "blank,missing,DONE"
+		rules = self.root / "rules"
+		rules.write_bytes(b"rules")
+		work = self.root / "custom work"
+		out = self.agy("--ground-rules", rules, "--root", self.bin, "--work-dir", work)
+		self.assertEqual(out.returncode, 0, out.stderr)
+		self.assertIn("3840 tokens", out.stdout)
+		self.assertIn("seconds", out.stdout)
+		row, = self.stats()
+		self.assertEqual([row[k] for k in ("continued", "tokens_in", "tokens_out", "tokens_cached", "tokens_thinking",
+		                                  "tokens", "five_hour_before", "weekly_after")], [2, 3600, 240, 1500, 60, 3840, 85, 95])
+		self.brief.write_bytes(b"follow-up")
+		resumed = self.agy("--follow-up")
+		self.assertEqual(resumed.returncode, 0, resumed.stderr)
+		self.assertEqual((work / "prompt.md").read_bytes(), b"rules\n\nDo the job.\r\n")
+		for n in (1, 2):
+			self.assertIn("Continue the unfinished job", (work / f"prompt-{n}.md").read_text())
+		self.assertEqual((work / "prompt-3.md").read_bytes(), b"follow-up")
+		calls = [json.loads(line) for line in (work / "args.jsonl").read_text().splitlines()]
+		self.assertEqual(len(calls), 4)
+		self.assertNotIn("--conversation", calls[0])
+		for args in calls[1:]:
+			self.assertEqual(args[args.index("--conversation") + 1], "saved")
+		self.env["CID"] = "different"
+		self.assertEqual(self.agy("--follow-up").returncode, 1)
+		self.assertEqual(self.registry()[0]["agent_id"], "saved")
+		self.assertFalse(self.registry()[0].get("done"))
+
+	def test_incomplete_and_malformed(self):
+		"""Retain diagnostics and never close a blocked, invalid or exhausted job."""
+		for mode in ("empty", "broken", "array", "wrong", "BLOCKED", "HANDOFF", "FAILED", "missing"):
+			self.env["STEPS"] = mode
+			out = self.agy(job=mode)
+			row = self.stats()[-1]
+			if mode in ("empty", "broken", "array", "wrong"):
+				self.assertEqual(out.returncode, 1, out.stderr)
+				self.assertIn("invalid JSON", out.stderr)
+				self.assertEqual(row["status"], "BROKEN_JSON")
+				self.assertFalse((self.work.parent / mode / "report.md").exists())
+			else:
+				self.assertEqual(out.returncode, 3, out.stderr)
+			self.assertEqual(row["continued"], 3 if mode == "missing" else 0)
+			for filename in ("agy.log", "agy.err", "agy.json"):
+				self.assertTrue((self.work.parent / mode / filename).exists())
+		self.assertFalse(any(r.get("done") for r in self.registry()))
+		self.env["STEPS"] = "blank,missing"
+		self.assertEqual(self.agy("--kind", "sweep").returncode, 0)
+		self.assertEqual(self.stats()[-1]["continued"], 1)
+
+	def test_parallel_sweeps(self):
+		"""Two launchers share the history file and keep distinct reports and sessions."""
+		cmd = self.command("--provider", "gemini", "--kind", "sweep", config=self.config)
+		jobs = ("first", "second")
+		children = [subprocess.Popen([*cmd, job, self.brief], cwd=self.root, env=dict(self.env, STEPS="delay", CID=job),
+		                             stdout=subprocess.PIPE, stderr=subprocess.PIPE) for job in jobs]
+		for child in children:
+			with child:
+				_, err = child.communicate(timeout=30)
+				self.assertEqual(child.returncode, 0, err)
+		self.assertEqual(sorted((r["job"], r["session"]) for r in self.stats()), [(j, j) for j in jobs])
+		for job in jobs:
+			self.assertEqual((self.work.parent / job / "report.md").read_text(), job)
+
+	def test_legacy_session(self):
+		"""Read shell-quoted metadata without executing it and preserve the interrupted run's root."""
+		self.work.mkdir(parents=True)
+		path = self.work / "session.env"
+		path.write_text("CONVERSATION='saved'\nROOT='%s'\nKIND=translate\nMODEL=old\n" % self.bin)
+		result = self.agy("--work-dir", self.work, "--follow-up")
+		self.assertEqual(result.returncode, 0, result.stderr)
+		self.assertEqual(self.registry()[0]["agent_run"]["root"], str(self.bin))
+		self.assertEqual(self.stats()[0]["model"], "old")
+		self.assertEqual(self.stats()[0]["kind"], "translate")
+
+	def test_interrupted_session(self):
+		"""Import each provider's startup or response file if the earlier launcher could not save session.env."""
+		self.work.mkdir(parents=True)
+		(self.work / "agy.json").write_text(json.dumps(dict(response="partial", conversation_id="saved")))
+		result = self.agy("--work-dir", self.work, "--follow-up")
+		self.assertEqual(result.returncode, 0, result.stderr)
+		self.assertIn("--conversation", (self.work / "args.jsonl").read_text())
+		self.env["SMK_QUOTA_CACHE_ONLY"] = "1"
+		work = self.root / "other"
+		work.mkdir()
+		log = work / "codex.log"
+		log.write_text(f"workdir: {self.bin}\nmodel: sample\nreasoning effort: high\nsession id: {SESSION}\nuser\n")
+		out = self.run_job("other", self.brief, "--work-dir", work, "--provider", "codex", "--follow-up")
+		self.assertEqual(out.returncode, 0, out.stderr)
+		self.assertIn('"resume", "' + SESSION + '"', log.read_text())
+		self.assertEqual(self.stats()[-1]["session"], SESSION)
+		self.env["FAKE_SESSION"] = "other-id"
+		result = self.run_job("other", self.brief, "--follow-up")
+		self.assertEqual(result.returncode, 1, result.stderr)
+		self.assertEqual((self.stats()[-1]["session"], self.stats()[-1]["exit"]), (SESSION, 1))
+		self.assertEqual(next(r for r in self.registry() if r["agent"] == "other")["agent_id"], SESSION)
+
+	def test_preflight(self):
+		"""Validate fractional limits, model policy, output collisions and malformed legacy state before a worker starts."""
+		for limit in ("-1", "0", "nan", "inf"):
+			self.assertEqual(self.agy("--limit", limit).returncode, 2)
+		self.config["agent_block_light"] = {"gemini": ["fix"]}
+		self.assertEqual(self.agy("--kind", "fix", "--model", "light").returncode, 2)
+		self.assertEqual(self.agy("--runs-log", self.work / "agy.json").returncode, 2)
+		self.assertFalse(self.work.exists())
+		self.work.mkdir(parents=True)
+		(self.work / "session.env").write_text("CONVERSATION='$(invalid)'\n")
+		self.assertEqual(self.agy("--work-dir", self.work, "--follow-up").returncode, 2)
+		self.assertEqual(self.registry(), [])
+
+	def test_timeout(self):
+		"""Bound silent startup and output waits. A sibling process stays alive as the worker tree exits."""
+		slow = r'''
+import pathlib, subprocess, sys, time
+if "usage" in sys.argv:
+	sys.exit()
+child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(15)"])
+pathlib.Path("child").write_text(str(child.pid))
+time.sleep(15)
+'''
+		self.env["SMK_QUOTA_CACHE_ONLY"] = "1"
+		for name in ("agy", "codex"):
+			self.fake(name, slow)
+			with subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(30)"]) as sibling:
+				try:
+					out = self.run_job(name, self.brief, "--provider", name, "--limit", "0.04")
+					self.assertEqual(out.returncode, 124, out.stderr)
+					self.assertEqual(self.stats()[-1]["exit"], 124)
+					self.assertIsNone(sibling.poll())
+					pid = int((self.root / "child").read_text())
+					(self.root / "child").unlink()
+					deadline = time.monotonic() + 3
+					while base.PC.pid_alive(pid) and time.monotonic() < deadline:
+						time.sleep(0.05)
+					self.assertFalse(base.PC.pid_alive(pid))
+				finally:
+					sibling.kill()
+
+
 if __name__ == "__main__":
-	cases.run(AgentRun)
+	cases.run(AgentRun, Launcher)

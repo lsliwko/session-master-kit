@@ -12,7 +12,6 @@ TMP = base.TMP
 WIN = base.WIN
 json = base.json
 py = base.py
-signal = base.signal
 time = base.time
 
 
@@ -57,7 +56,7 @@ print(n)
 		self.assertEqual(p.stdout.readline().strip(), "ready")
 		hb = json.load(open(lp))["heartbeat"]
 		self.assertEqual(M.lease_state(lp, now=hb + 0.1), "held")
-		os.kill(p.pid, signal.SIGKILL)
+		p.kill()
 		p.wait()
 		self.assertEqual(M.lease_state(lp, now=hb + ttl / 2), "held", "not reclaimable before the TTL has passed")
 		tok = M.lease_acquire(lp, 5, "heir", timeout=30)

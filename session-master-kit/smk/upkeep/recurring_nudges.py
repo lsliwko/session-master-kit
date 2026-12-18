@@ -195,7 +195,11 @@ def open_task(entry, rec=None):
 	if entry.get("mode") == "questions":
 		post = _num((rec or {}).get("post"))
 		try:
-			return int(post) if post is not None and int(post) > M.read_inbox()[1] else None
+			if post is not None:
+				posts, cur = M.read_inbox()
+				if any(p.get("inbox_id", i) == int(post) for i, p in enumerate(posts[cur:], cur + 1)):
+					return int(post)
+			return None
 		except Exception:
 			return None
 	led = M._submod("ledger")

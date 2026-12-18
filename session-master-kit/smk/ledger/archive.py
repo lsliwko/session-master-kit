@@ -57,17 +57,7 @@ def _question_releases(old, closing):
 
 
 def _finish_question_releases(releases, released_at):
-	"""Clear stale progress blocks and post the answers for each newly released wait."""
-	import sqlite3
-	from contextlib import closing
-	path = os.path.join(host.up("STATE"), "plugins", "task_progress", "task_progress.db")
-	if os.path.isfile(path):
-		try:
-			with closing(sqlite3.connect(path, timeout=10)) as conn, conn:
-				conn.executemany("UPDATE task_progress SET state='idle' WHERE task_id=? AND state='blocked' AND updated_at<=?",
-				                 [(n, released_at) for n in releases])
-		except sqlite3.Error as ex:
-			print(f"WARNING: could not clear released task progress: {ex}", file=sys.stderr)
+	"""Report the derived release. Independent progress holds belong to the progress plugin."""
 	states = item_facts.progress_states(include_terminal=True)
 	providers = task_only_providers()
 	for n, wait in sorted(releases.items()):

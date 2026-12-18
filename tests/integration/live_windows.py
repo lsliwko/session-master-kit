@@ -70,15 +70,19 @@ try:
 	rc, out = M("caffeine", "1")
 	ok(rc == 0, 'keep-awake: start')
 	rc2, out2 = M("caffeine", "status")
-	ok(rc2 == 0 and "on until" in out2, "keep-awake: status on")
-	pid = json.load(open(os.path.join(STATE, "caffeine.json")))["pid"]
-	time.sleep(1.5)
-	ok(subprocess.run([PY, "-I", "-c", "import importlib.util,sys\nsp=importlib.util.spec_from_file_location('m',sys.argv[1]);m=importlib.util.module_from_spec(sp);sp.loader.exec_module(m)\nsys.exit(0 if m.keepawake_alive(int(sys.argv[2])) else 1)", MASTER, str(pid)], env=ENV).returncode == 0,
-	   "keep-awake: process alive and recognised")
-	ok(M("caffeine", "stop")[0] == 0, "keep-awake: stop")
-	time.sleep(2.5)
-	ok(subprocess.run([PY, "-I", "-c", "import importlib.util,sys\nsp=importlib.util.spec_from_file_location('m',sys.argv[1]);m=importlib.util.module_from_spec(sp);sp.loader.exec_module(m)\nsys.exit(1 if m.alive(int(sys.argv[2])) else 0)", MASTER, str(pid)], env=ENV).returncode == 0,
-	   "keep-awake: stopped")
+	if not m.keepawake_argv(60):
+		ok(rc2 == 0 and "caffeine: off" in out2 and not os.path.exists(os.path.join(STATE, "caffeine.json")),
+		   "keep-awake: no-op without a system tool")
+	else:
+		ok(rc2 == 0 and "on until" in out2, "keep-awake: status on")
+		pid = json.load(open(os.path.join(STATE, "caffeine.json")))["pid"]
+		time.sleep(1.5)
+		ok(subprocess.run([PY, "-I", "-c", "import importlib.util,sys\nsp=importlib.util.spec_from_file_location('m',sys.argv[1]);m=importlib.util.module_from_spec(sp);sp.loader.exec_module(m)\nsys.exit(0 if m.keepawake_alive(int(sys.argv[2])) else 1)", MASTER, str(pid)], env=ENV).returncode == 0,
+		   "keep-awake: process alive and recognised")
+		ok(M("caffeine", "stop")[0] == 0, "keep-awake: stop")
+		time.sleep(2.5)
+		ok(subprocess.run([PY, "-I", "-c", "import importlib.util,sys\nsp=importlib.util.spec_from_file_location('m',sys.argv[1]);m=importlib.util.module_from_spec(sp);sp.loader.exec_module(m)\nsys.exit(1 if m.alive(int(sys.argv[2])) else 0)", MASTER, str(pid)], env=ENV).returncode == 0,
+		   "keep-awake: stopped")
 	w = sleeper(3)
 	done = os.path.join(T, "ran.txt")
 	rc, out = M("after-demo", "--pid", str(w.pid), "echo ran> " + '"' + done + '"')

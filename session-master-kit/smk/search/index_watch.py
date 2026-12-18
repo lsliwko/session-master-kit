@@ -83,18 +83,18 @@ def write_state(rec):
     PC.replace_atomic(tmp, STATE)
 
 
-def alive(pid):
+def alive(pid, allow_unknown=False):
     """True when process PID exists and runs this index-watch.py (not the watcher of another project)."""
-    if not PC.pid_alive(pid):
+    if type(pid) is not int or pid <= 0 or not PC.pid_alive(pid):
         return False
     cmd = PC.command_line_of(pid)
-    return True if cmd is None else any(PC.names_path(cmd, p) for p in (SCRIPT, os.path.realpath(SCRIPT)))
+    return allow_unknown if cmd is None else any(PC.names_path(cmd, p) for p in (SCRIPT, os.path.realpath(SCRIPT)))
 
 
 def running():
     """PID of the live watcher, or None."""
     pid = read_state().get("pid")
-    return pid if pid and alive(pid) else None
+    return pid if pid and alive(pid, allow_unknown=True) else None  # avoid duplicate starts when the command is hidden
 
 
 def log_error(text):
@@ -182,7 +182,7 @@ def cmd_stop(a):
     if os.path.exists(STATE):
         write_state(rec)
     if pid and alive(pid):
-        PC.stop_process_wait(pid)  # a round in progress delays the exit: wait, then kill
+        PC.stop_process_wait(pid, still_owned=alive)  # recheck identity before escalating after a slow round
         print("index-watch: stopped pid %s" % pid)
     else:
         print("index-watch: not running")

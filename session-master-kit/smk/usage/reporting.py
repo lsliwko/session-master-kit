@@ -649,9 +649,51 @@ def estimate_hint_task(task_id, est_seconds):
 	return estimate_hint(cat, est_seconds)
 
 
-def report_cmd(args):
+def cohort_report(args, cohort_runs):
+	"""Compare per-run samples by kind from the recorded statistics and token ledger."""
+	usage = "usage: master.py report --baseline FROM..TO --current FROM..TO (ordered UTC dates YYYY-MM-DD, exclusive ends)"
+	ranges = [M._opt(args, opt, usage=usage) for opt in ("--baseline", "--current")]
+	windows = []
+	for span in ranges:
+		start, _, end = (span or "").partition("..")
+		lo, hi = (timefmt.parse_utc(day, "%Y-%m-%d") for day in (start, end))
+		if args or lo is None or hi is None or lo >= hi or (windows and lo < windows[0][1]):
+			raise KitError(usage, code=2)
+		windows.append((lo, hi))
+	stats = _jsonl(os.path.join(M.STATE_DIR, "session-stats.jsonl"))
+	project = M.PROJECTS.selected if M.PROJECTS else None
+	groups = {}
+	for ts, kind, tokens, measured in cohort_runs(stats, _jsonl(M.LEDGER), project):
+		for i, (lo, hi) in enumerate(windows):
+			if ts is not None and lo <= ts < hi:
+				groups.setdefault(kind, [[], []])[i].append((tokens, measured))
+
+	def context(rows, field):
+		"""Show the denominator when context is available for only some runs."""
+		values = [M._num(r.get(field)) for _, r in rows if r and M._num(r.get(field)) > 0]
+		return f"{_median(values):g} ({len(values)})" if values else "-"
+
+	print(f"UTC [start, end)   baseline {ranges[0]}   current {ranges[1]}")
+	print("kind | period | measured | estimated | total tokens | median tokens | change | median base (n) | median peak (n)")
+	for kind, pair in sorted(groups.items()):
+		base = None
+		for period, rows in zip(("baseline", "current"), pair):
+			values = [tokens for tokens, _ in rows]
+			estimated = sum(row is None for _, row in rows)
+			median = _median(values) if values else None
+			change = _trend(median, base) if median is not None and base else "-"
+			print(f"{kind} | {period} | {len(rows) - estimated} | {estimated} | {sum(values)} | "
+			      f"{median if values else '-'} | {change} | {context(rows, 'base_context')} | {context(rows, 'peak_context')}")
+			base = median
+	if not groups:
+		print("(no recorded runs in either period)")
+
+
+def report_cmd(args, cohort_runs=None):
 	"""Parse `master.py report` arguments and run report(); a wrong argument prints the usage and exits 2."""
 	args = list(args)
+	if "--baseline" in args or "--current" in args:
+		return cohort_report(args, cohort_runs)
 	usage = ("usage: master.py report [--daily|--weekly|--monthly|--days D] [--by " + "|".join(REPORT_SECTIONS) + "] [--metric tokens|time|usd] [--top N] [--md]")
 	md = "--md" in args
 	args = [a for a in args if a != "--md"]

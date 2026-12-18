@@ -11,6 +11,9 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402
+sys.path.pop(0)
 
 
 def wait_for_server(origin, previous=None):
@@ -46,11 +49,7 @@ def stop_restarted(kit, port, first):
 		pid = int((kit / ".state" / ("dashboard-%d.pid" % port)).read_text(encoding="utf-8").split()[0])
 	except (OSError, ValueError, IndexError):
 		return
-	if pid != first:
-		try:
-			os.kill(pid, signal.SIGTERM)
-		except OSError:
-			return
+	if pid != first and tkit.signal_fixture(pid, signal.SIGTERM, str(kit / "dashboard.py")):
 		time.sleep(2)	# Windows frees the working folder of an ended process a moment later
 
 

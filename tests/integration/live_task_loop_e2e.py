@@ -10,7 +10,6 @@ and checks that none is left. Run via integration/run.py --only live-task-loop-e
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -178,11 +177,8 @@ class Fixture:
 			if p.poll() is None:
 				p.kill()
 			p.wait()
-		for pid in self.procs():
-			try:
-				os.kill(pid, signal.SIGKILL)
-			except OSError:
-				pass
+		# The detached loop notices master death on its next fence check.
+		wait_for(lambda: not self.procs(), 15)
 		shutil.rmtree(self.root, ignore_errors=True)
 
 
@@ -233,6 +229,21 @@ class LoopE2E(unittest.TestCase):
 		self.assertTrue(wait_for(lambda: [p for p in self.fx.inbox() if "T1" in str(p.get("text"))], 20), self.fx.inbox())
 		time.sleep(2)
 		self.assertEqual(self.fx.loops(), [pid])
+
+	def test_link_unassigned_agent_and_snooze(self):
+		"""The master's inbox suggests a command that links the existing run and starts a snoozable task."""
+		self.one_loop(self.claim(self.a, "alpha"))
+		args = ("agent-add", "--from", "alpha", "worker", "checks", "--status", "worker.md")
+		rc, out, err = self.a.run(*args)
+		self.assertEqual(rc, 0, out + err)
+		command = "master.py " + " ".join(args) + " --task N"
+		self.assertTrue(wait_for(lambda: any(command in p["text"] for p in self.fx.inbox())), self.fx.inbox())
+		rc, out, err = self.a.run(*args, "--task", "1")
+		self.assertEqual(rc, 0, out + err)
+		rc, out, err = self.a.run("t-snooze", "1", "3600")
+		self.assertEqual(rc, 0, out + err)
+		self.assertIn("snoozed until", self.a.run("t-progress")[1])
+		self.assertEqual(sum(command in p["text"] for p in self.fx.inbox()), 1)
 
 	def test_loop_runs_maintenance(self):
 		"""The first round archives old statistics and logs the result without posting it to the master inbox."""
@@ -345,7 +356,17 @@ class LoopE2E(unittest.TestCase):
 		"""A killed loop (stale pid record) is restarted by the next prompt hook once the start is no longer fresh."""
 		fence = self.claim(self.a, "alpha")
 		pid = self.one_loop(fence)
-		os.kill(pid, signal.SIGKILL)
+		self.a.run("task-loop", "stop")
+		self.assertTrue(wait_for(lambda: pid not in self.fx.loops(), 15))
+		os.unlink(os.path.join(self.fx.plugin_state, "task-loop-pause.json"))
+		# Own the replacement so the crash is injected into a verified child.
+		loop = subprocess.Popen([sys.executable, "-I", self.fx.master, "task-loop", "run"],
+		                        cwd=self.fx.project, env=dict(self.fx.env, CLAUDE_SESSION_PID=str(self.a.pid)))
+		self.fx.extra.append(loop)
+		pid = self.one_loop(fence)
+		self.assertEqual(pid, loop.pid)
+		loop.kill()
+		loop.wait(timeout=5)
 		self.assertTrue(wait_for(lambda: pid not in self.fx.loops(), 10))
 		wanted = self.fx.pstate("task-loop-wanted.json")
 		self.assertEqual(wanted.get("fence_token"), fence)

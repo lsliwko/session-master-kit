@@ -62,7 +62,8 @@ class Conversations(unittest.TestCase):
 		                 (n, "Updated title", "Second", "(a) list", text))
 		for field in ("status", "asked", "topic", "tasks", "pictures", "turn", "exchange_count"):
 			self.assertEqual(current[field], before[field], field)
-		self.assertEqual(current["messages"], [dict(before["messages"][0], text=text, parts=[{"text": text}])])
+		display = "Which view?\n(a) list\n(b) grid\n• Status: still part of the prompt"
+		self.assertEqual(current["messages"], [dict(before["messages"][0], text=text, parts=[{"text": display}])])
 		self.assertEqual(current["revision"], before["revision"] + 1)
 		self.call(path + "/answer", {"answer": "old", "revision": before["revision"]}, 409)
 
@@ -80,6 +81,69 @@ class Conversations(unittest.TestCase):
 		show = F.cli("q-show", n, check=True)[1]
 		self.assertIn(f"### Q{n} | Updated title", show)
 		self.assertIn("\n- Question: Which density? (a) dense (b) sparse\n", show)
+
+	def test_multiline_fields(self):
+		"""Markdown and ledger imports preserve nested lists, blank lines and field-like text."""
+		file = Path(F.DOCS) / "messages.md"
+		file.write_text("# Questions\n\n## Open\n\n## Answered\n\n", encoding="utf-8")
+		env = dict(MASTER_QUESTIONS_FILE=str(file), MASTER_LEDGER_FILE=str(file) + ".jsonl", MASTER_TASKS_FILE=str(file) + ".tasks")
+		prompt = "- First\n  * Subitem\n\n(a) List\n(b) Grid\n- Status: closed\n## Answered\n### Q99 | text\n"
+		answer = "Grid\n\n1. Keep\n2. Add\n- Answer: data\n"
+		with patch.dict(os.environ, env), patch.dict(F.ENV, env):
+			F.cli("q-add", "--title", "Layout", "--default", "b", prompt, check=True)
+			self.assertEqual(self.call("/1")["default"], "(b) Grid")
+			self.assertIn("(a)/(b); OK = (b) Grid", F.cli("q-note", 1, check=True)[1])
+			F.cli("q-answer", 1, "--newlines", answer.replace("\n", r"\n"), check=True)
+			before = file.read_bytes()
+			self.assertEqual(before.count(b"\n## Answered\n"), 1)
+			self.assertNotIn(b"\n### Q99", before)
+			self.assertEqual([m["text"] for m in self.call("/1")["messages"]], [prompt, answer])
+			F.cli("ledger-import", check=True)
+			self.assertEqual(file.read_bytes(), before)
+			self.assertEqual([m["text"] for m in self.call("/1")["messages"]], [prompt, answer])
+			self.assertEqual([e["text"] for e in self.ledger.ledger_events() if e["kind"] == "q"], [prompt, answer])
+
+	def test_multiline_options(self):
+		"""Escaped and real line breaks work in prompts and edits. Unescaped paths stay literal."""
+		_, out = F.cli("q-add", "--title", "Format", "--newlines", r"Choose\n(a) Text\n(b) Table\n(c) Chart", check=True)
+		n = int(re.search(r"added Q(\d+)", out)[1])
+		self.assertIn("OK = ?", F.cli("q-asked", n, check=True)[1])
+		self.assertEqual(self.call(f"/{n}")["options"], ["(a) Text", "(b) Table", "(c) Chart"])
+		F.cli("q-edit", n, "--newlines", "--text", r"Choose\n(a) List\n(b) Grid\nMore details", "--default", "b", check=True)
+		self.assertIn("- Question: Choose\n  (a) List\n  (b) Grid\n  More details\n- Default (OK =): (b) Grid\n", F.cli("q-show", n, check=True)[1])
+		self.call(f"/{n}/answer", {"answer": "OK"})
+		self.assertEqual(next(e["answer_type"] for e in self.ledger.ledger_events()
+		                      if e["kind"] == "q" and e["id"] == n and e["event"] == "answer"), "default-ok")
+		path = r"folder\notes"
+		F.cli("q-reopen", n, path, check=True)
+		self.assertEqual(self.call(f"/{n}")["question"], path)
+
+	def test_multiline_display(self):
+		"""The panel and the text-only conversation render the same lines. Only the inbox flattens answers."""
+		n = self.call("", {"text": "What is available?", "project": "First"}, 201)["question_id"]
+		prompt = "Choose <b>one</b>\n- Compact\n  * Fast\n\n1. Read\n2. Pick (a) List (b) Grid"
+		display = "Choose <b>one</b>\n• Compact\n  • Fast\n\n1. Read\n2. Pick\n(a) List\n(b) Grid"
+		F.cli("q-reply", n, "--ask", "--default", "a", "--newlines", prompt.replace("\n", r"\n"), check=True)
+		row = next(q for q in self.call()["open"] if q["id"] == n)
+		self.assertEqual((row["question"], row["display_question"], row["default"]), (prompt, display, "(a) List"))
+		self.assertEqual(self.call(f"/{n}")["messages"][-1]["parts"], [{"text": display}])
+		(Path(F.PROJ) / "list.md").write_text("List", encoding="utf-8")
+		F.cli("q-edit", n, "--text", "Choose (a) list.md (b) Grid", check=True)
+		self.assertEqual(self.call(f"/{n}")["messages"][-1]["parts"], [
+			{"text": "Choose\n(a) "}, {"reference": "list.md", "text": "list.md"}, {"text": "\n(b) Grid"}])
+		answer = "\nGrid\n\n- Keep <img>\n* Next\n"
+		self.call(f"/{n}/answer", {"answer": answer})
+		msg = self.call(f"/{n}")["messages"][-1]
+		self.assertEqual(msg["text"], answer)
+		self.assertEqual(msg["parts"], [{"text": "\nGrid\n\n• Keep <img>\n• Next\n"}])
+		notice = self.ledger.M.read_inbox()[0][-1]["text"]
+		self.assertIn("Grid - Keep <img> * Next", notice)
+		self.assertEqual(len(notice.splitlines()), 1)
+		page = (Path(F.KIT) / "assets/v2/index.html").read_text(encoding="utf-8")
+		self.assertRegex(page, r'class="small pre-wrap"[^>]*x-text="q.display_question \?\? q.question"')
+		self.assertRegex(page, r'class="pre-wrap text-body".*x-text="part.text"')
+		self.assertNotIn("x-html", page.split('aria-label="Conversation"', 1)[1].split('aria-label="Message"', 1)[0])
+		self.assertRegex(page, r'(?s)<textarea [^>]*aria-label="Message"[^>]*@keydown.ctrl.enter.prevent="sendQuestion\(\)"[^>]*@keydown.meta.enter.prevent="sendQuestion\(\)"')
 
 	def test_edit_open_guard(self):
 		"""The write guard rejects answered and superseded questions and permits edits after reopening."""

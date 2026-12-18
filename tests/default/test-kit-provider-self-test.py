@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Tests for the provider self-test (session-master-kit/provider_self_test.py): notes per gap, dedupe, resolve, in-use rule."""
 
+import itertools
 import json
 import os
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
+from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
@@ -50,6 +53,19 @@ def row(pid, hours_ago=1, kind="session"):
 	"""Return a session-ledger row of PID that started HOURS_AGO hours before NOW (UTC start, as the stats ledger writes it)."""
 	t = time.strftime("%Y-%m-%dT%H:%M", time.gmtime(NOW - hours_ago * 3600))
 	return {"provider": pid, "kind": kind, "start": t, "duration_s": 60}
+
+
+def check_refusal(write, label):
+	"""Simulate a busy writer for the entire lock timeout without sleeping."""
+	sf = PST.PC.state_files()
+	with patch.object(sf.PC, "lock_try", return_value=False), patch.object(time, "monotonic", side_effect=itertools.count(0, 60)), \
+	     patch.object(PST, "_read_rows", wraps=PST._read_rows) as read:
+		try:
+			write()
+		except sf.LockTimeout:
+			check(not read.called, label + " defers before reading notes")
+		else:
+			check(False, label + " must report the lock timeout")
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -174,6 +190,30 @@ with tempfile.TemporaryDirectory() as tmp:
 	check(open_notes(thr) == [], "the second healthy reading closes the note")
 	r4 = PST.run_throttled([entry("claude", remaining=None)], [row("claude")], thr, state, NOW + 3 * PST.THROTTLE_SECONDS, force=True)
 	check(r4["providers"][0]["status"] == "GAP", "force bypasses the throttle")
+
+	# Both writers must retry from the current ledger after a missed lock.
+	project = os.path.join(tmp, "retry")
+	notes = os.path.join(project, "docs", "master-improvement-ledger.jsonl")
+	due = NOW + 4 * PST.THROTTLE_SECONDS
+	clock = os.path.join(state, PST.STATE_FILE)
+	with open(clock, "rb") as f:
+		before = f.read()
+	gap = [entry("gpt", models=())]
+	check_refusal(lambda: PST.run_throttled(gap, [row("gpt")], notes, state, due), "self-test")
+	with open(clock, "rb") as f:
+		check(f.read() == before and not os.path.exists(notes), "lock refusal preserves the success clock and ledger")
+	retry = PST.run_throttled(gap, [row("gpt")], notes, state, due + 1)
+	check(retry["changed"] and len(ledger_rows(notes)) == 1, "the next self-test retries immediately")
+
+	host = SimpleNamespace(CONFIG={}, PROJECT=project, STATE=state, LEDGER=thr, _submod=lambda name: PST)
+	feedback = tkit.load("model_feedback", root=ROOT, attrs={"M": host})
+	with patch.object(feedback, "table", return_value=[]), patch.object(feedback, "patterns", return_value=[
+	        ("key", {"provider": "gpt", "model": "m1", "kind": "code"}, "details", "proposal")]):
+		preview = feedback.maintain(True, due)
+		check_refusal(lambda: feedback.maintain(False, due), "model feedback")
+		check(len(ledger_rows(notes)) == 1, "neither preview nor a refused feedback write appends a note")
+		check(feedback.maintain(False, due) == preview and len(preview) == 1 and not feedback.maintain(False, due),
+		      "feedback retry applies the preview exactly once")
 
 print("%d failure(s)" % len(failures))
 sys.exit(1 if failures else 0)

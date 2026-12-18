@@ -139,12 +139,8 @@ def _append(path, row):
 
 
 def _locked(path, lock_path=None):
-	"""Return an open exclusive lock file for the ledger PATH, LOCK_PATH when given (best effort; released on close)."""
-	lock_path = lock_path or path + ".self-test.lock"
-	os.makedirs(os.path.dirname(lock_path), exist_ok=True)
-	f = open(lock_path, "a+")
-	PC.lock_best_effort(f)
-	return f
+	"""Require the notes writer lock before reading the ledger or allocating an ID."""
+	return PC.state_files().locked(lock_path or path + ".self-test.lock", suffix="")
 
 
 def evaluate(catalog, stats_rows, notes_path, now=None, lock_path=None):
@@ -159,8 +155,7 @@ def evaluate(catalog, stats_rows, notes_path, now=None, lock_path=None):
 	stamp = timefmt.format_utc(now)
 	in_use = providers_in_use(stats_rows, now)
 	by_id = {c["id"]: c for c in catalog}
-	lock = _locked(notes_path, lock_path)
-	try:
+	with _locked(notes_path, lock_path):
 		rows = _read_rows(notes_path)
 		open_notes, closed_notes = {}, {}
 		for note in _replay(rows).values():
@@ -236,8 +231,6 @@ def evaluate(catalog, stats_rows, notes_path, now=None, lock_path=None):
 						notes[gap] = ident
 			if used:
 				out.append({"id": pid, "status": "GAP" if gaps else "OK", "gaps": gaps, "notes": notes})
-	finally:
-		lock.close()
 	return {"checked_at": stamp, "providers": out, "changed": changed}
 
 

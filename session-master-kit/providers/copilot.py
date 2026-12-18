@@ -23,6 +23,7 @@ class CopilotProvider(Provider):
 	CHART_LABEL = "GitHub Copilot CLI"
 	HOOKS_FILE = ".github/hooks/session-master.json"
 	BINS = ("copilot",)
+	LOGIN_COMMAND = "gh auth login"
 	DIRS = ("~/.copilot", "~/.config/gh-copilot")
 	ENVS = ("COPILOT_SESSION_ID", "GITHUB_COPILOT_SESSION_ID")
 	SESSION_ENVS = ENVS
@@ -110,14 +111,14 @@ class CopilotProvider(Provider):
 				recent, probe = self._cached_quota(path, quota, now, ttl)
 				if recent:
 					return probe
-				probe, resets = self._request_quota(cli)
+				probe, resets = self._request_quota(cli, quota)
 				entry = {"fetched_at": now, "probe": probe, "reset_epochs": resets, "error": probe is None}
 				self.P.write_atomic(path, json.dumps(entry))
 				return probe if self.quota_resets_ok(entry, now) else None
 		except OSError:
 			return None
 
-	def _request_quota(self, cli):
+	def _request_quota(self, cli, quota):
 		"""Read only plan and allowance fields from the authenticated GitHub CLI."""
 		projection = ("{copilot_plan,access_type_sku,quota_reset_date,quota_reset_date_utc,quota_snapshots:"
 		              "(.quota_snapshots | if type == \"object\" then with_entries("
@@ -128,6 +129,8 @@ class CopilotProvider(Provider):
 		try:
 			result = subprocess.run([cli, "api", "--hostname", "github.com", "/copilot_internal/user", "--jq", projection],
 			                        capture_output=True, encoding="utf-8", timeout=3, env=env)
+			if quota._auth_error(result.stderr, result.stdout):
+				return self.login_required("github-cli"), []
 			return self._parse_quota(json.loads(result.stdout)) if result.returncode == 0 else (None, [])
 		except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
 			return None, []

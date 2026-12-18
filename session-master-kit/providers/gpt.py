@@ -25,6 +25,7 @@ class GptProvider(Provider):
 	LABEL = "OpenAI / Codex (GPT)"
 	HOOKS_FILE = ".codex/hooks.json"
 	BINS = ("codex", "codex-cli")
+	LOGIN_COMMAND = "codex login"
 	DIRS = ("~/.codex",)
 	ENVS = ("CODEX_SESSION_ID", "OPENAI_SESSION_ID", "OPENAI_API_KEY")
 	SESSION_ENVS = ("CODEX_SESSION_ID", "OPENAI_SESSION_ID", "CODEX_SESSION_PID")
@@ -125,9 +126,27 @@ class GptProvider(Provider):
 		override = ["-c", "model_reasoning_effort=" + json.dumps(effort)] if effort else []
 		return args[:-1] + override + ["resume", session, args[-1]]
 
+	def _agent_extra(self, args, extra):
+		"""Keep the sandbox, login shell, output files and session under launcher control."""
+		for arg in extra:
+			if (arg.split("=", 1)[0] in ("--", "resume", "review", "--model", "--sandbox", "--cd", "--config",
+			                              "--output-last-message", "--json", "--full-auto", "--yolo", "--profile",
+			                              "--dangerously-bypass-approvals-and-sandbox")
+			        or arg.startswith(("-c", "-C", "-s", "-o", "-m", "-p"))):
+				raise ValueError(f"unsupported Codex launch option {arg!r}")
+		return args[:-1] + extra + args[-1:]
+
+	def _recover_session(self, work):
+		"""Recover metadata from the startup header of an interrupted text-mode run."""
+		path = work / "codex.log"
+		if not path.is_file():
+			return {}
+		with path.open(encoding="utf-8", errors="replace") as log:
+			return self._agent_startup(log)
+
 	def _agent_startup(self, lines):
 		"""Read Codex's startup metadata before the prompt or any tool output enters the log."""
-		fields = {"model": "observed_model", "reasoning effort": "observed_effort", "session id": "agent_id"}
+		fields = {"model": "observed_model", "reasoning effort": "observed_effort", "session id": "agent_id", "workdir": "root"}
 		observed = {}
 		for line in lines:
 			line = line.rstrip("\r\n")
@@ -141,6 +160,10 @@ class GptProvider(Provider):
 				if key == "session id":
 					break
 		return observed
+
+	def _agent_metrics(self, lines):
+		"""Count nonzero command exits in a text-mode run."""
+		return dict(failed=sum(bool(re.match(r"^ exited [1-9]", line)) for line in lines))
 
 	def _agent_calls(self, lines):
 		"""Yield shell and MCP invocations from one exec log, before Codex prints their results."""
@@ -279,7 +302,7 @@ class GptProvider(Provider):
 			params["cursor"] = cursor
 		return None
 
-	def _with_codex_app_server(self, codex_bin, request, timeout):
+	def _with_codex_app_server(self, codex_bin, request, timeout, include_errors=False):
 		"""Run one metadata request through Codex app-server without handling auth tokens."""
 		proc = None
 		lines = queue.Queue()
@@ -319,15 +342,16 @@ class GptProvider(Provider):
 					except (TypeError, ValueError):
 						continue
 					if isinstance(message, dict) and message.get("id") == request_id:
-						return message if "error" not in message else None
+						return message if include_errors or "error" not in message else None
 				return None
 
 			_send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
 				"clientInfo": {"name": "session-master-provider-quota", "title": "Session Master provider quota", "version": "1.0.0"},
 				"capabilities": {},
 			}})
-			if _receive(1) is None:
-				return None
+			initialized = _receive(1)
+			if initialized is None or "error" in initialized:
+				return initialized
 			_send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
 			return request(_send, _receive, timeout)
 		except Exception:
@@ -367,18 +391,22 @@ class GptProvider(Provider):
 		return models
 
 	def _request_codex_rate_limits(self, codex_bin, timeout=10):
-		"""Ask the Codex app-server for the account rate limits; the raw result dict or None."""
+		"""Return the account limits, a JSON-RPC error or None if the server is unavailable."""
 		def _read(send, receive, _timeout):
 			"""Send the rate-limit request and return its result object, else None."""
 			send({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}})
 			response = receive(2)
+			if isinstance(response, dict) and "error" in response:
+				return {"error": response["error"]}
 			return response.get("result") if isinstance(response, dict) and isinstance(response.get("result"), dict) else None
-		return self._with_codex_app_server(codex_bin, _read, timeout)
+		return self._with_codex_app_server(codex_bin, _read, timeout, include_errors=True)
 
 	def _parse_codex_rate_limits_response(self, quota, response, now=None):
 		"""Normalize the authenticated app-server account/rateLimits/read response."""
 		if not isinstance(response, dict):
 			return None
+		if "error" in response:
+			return self.login_required("codex-app-server") if quota._auth_error(response["error"]) else None
 		now_ts = time.time() if now is None else float(now)
 		by_limit = response.get("rateLimitsByLimitId") or response.get("rate_limits_by_limit_id") or {}
 		limits = (by_limit.get("codex") if isinstance(by_limit, dict) else None) or response.get("rateLimits") or response.get("rate_limits") or {}

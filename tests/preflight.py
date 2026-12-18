@@ -1,0 +1,198 @@
+"""Local developer checks, installed kit verification and release-note drafts."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+KIT = ROOT / "session-master-kit"
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(KIT))
+from smk.base import platform_compat as pc  # noqa: E402
+from smk.install.installer import kit_payload  # noqa: E402
+sys.path.pop(0)
+
+PACKS = ("smoke", "default", "integration")
+TREES = ("session-master-kit", "tests", "benchmark", "docs", "examples", ".github")
+
+
+def digest(path):
+	"""Hash a regular file without loading the whole file."""
+	h = hashlib.sha256()
+	with path.open("rb") as src:
+		for block in iter(lambda: src.read(65536), b""):
+			h.update(block)
+	return h.hexdigest()
+
+
+def fingerprint(root):
+	"""Include root files, runtime, test inputs, path changes and executable bits."""
+	files = [p for p in root.iterdir() if p.is_file() and p.name != ".DS_Store"]
+	for tree in TREES:
+		for folder, dirs, names in os.walk(root / tree, onerror=raise_error):
+			dirs[:] = [d for d in dirs if d not in ("__pycache__", ".state")
+			           and Path(folder, d) not in (root / "benchmark/results", root / "benchmark/.cache")]
+			files.extend(Path(folder, n) for n in names if n != ".DS_Store" and not n.endswith((".pyc", ".pyo")))
+	items = [(p.relative_to(root).as_posix(), p.stat().st_mode & 0o111, digest(p)) for p in sorted(files)]
+	return hashlib.sha256(json.dumps([sys.version, sys.platform, sys.executable, str(root), items]).encode()).hexdigest()
+
+
+def raise_error(error):
+	"""Refuse a partial file inventory."""
+	raise error
+
+
+def verify(source, installed):
+	"""Use the installer's project exclusions and compare every payload path by content."""
+	if (installed / KIT.name).is_dir():
+		installed = installed / KIT.name
+	if not (source / "master.py").is_file() or not (source / "VERSION").is_file() or not installed.is_dir():
+		raise ValueError("expected a source kit and an installed kit directory")
+	expected, actual = set(kit_payload(source)), set(kit_payload(installed))
+	changed = sorted(p for p in expected & actual if digest(source / p) != digest(installed / p))
+	for label, paths in (("missing", sorted(expected - actual)), ("changed", changed), ("extra", sorted(actual - expected))):
+		for path in paths:
+			print(label, path)
+	print("Source", (source / "VERSION").read_text(encoding="utf-8").strip(), "-", len(expected), "payload files")
+	return int(bool(changed or expected != actual))
+
+
+def draft(version, paths):
+	"""Collect Markdown list entries with their continuation lines in stable file order."""
+	entries = {}
+	for path in sorted(set(paths)):
+		active, item = False, []
+		for line in path.read_text(encoding="utf-8").splitlines() + ["##"]:
+			heading = re.match(r"^#{1,2}(?:\s|$)", line)
+			bullet = re.match(r"^[-*+]\s+(.+)", line)
+			if heading or bullet:
+				if item:
+					entries["\n".join(item).rstrip()] = None
+					item = []
+				if heading:
+					active = line.strip() == "## CHANGELOG " + version
+				elif active:
+					item = ["- " + bullet[1].rstrip()]
+			elif item and line.startswith((" ", "\t")):
+				item.append(line.rstrip())
+			elif item:
+				entries["\n".join(item)] = None
+				item = []
+	if not entries:
+		raise ValueError("no matching CHANGELOG list entries")
+	print("##", version, "(draft)")
+	print("\n".join(entries))
+
+
+def execute(argv, log, timeout):
+	"""Capture one pack. Exit 77 indicates an unavailable external runner."""
+	with log.open("wb") as stream:
+		try:
+			proc = subprocess.Popen(argv, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stream,
+			                        stderr=subprocess.STDOUT, **pc.group_kwargs())
+		except FileNotFoundError:
+			stream.write(b"SKIP runner executable unavailable\n")
+			return 77
+		try:
+			return proc.wait(timeout)
+		except subprocess.TimeoutExpired:
+			pc.kill_tree(proc)
+			proc.wait()
+			stream.write(b"\nFAIL timed out\n")
+			return 124
+		except BaseException:
+			pc.kill_tree(proc)
+			proc.wait()
+			raise
+
+
+def result(pack, log, code, external):
+	"""Require a complete pack summary before accepting or caching a pass."""
+	if external and code == 77:
+		return "SKIP"
+	if code:
+		return "FAIL"
+	summary = re.compile(pack + r": (\d+) PASS, (\d+) FAIL, (\d+) SKIP(?: \(\d+(?:\.\d+)?s\))?")
+	with log.open(encoding="utf-8", errors="replace") as stream:
+		rows = [line.rstrip() for line in stream if line.startswith(pack + ":")]
+	match = summary.fullmatch(rows[0]) if len(rows) == 1 else None
+	if not match:
+		return "FAIL"
+	passed, failed, skipped = map(int, match.groups())
+	if failed or not (passed or skipped):
+		return "FAIL"
+	return "SKIP" if skipped else "PASS"
+
+
+def run(args):
+	"""Resume complete local passes only. Always repeat integration and external checks."""
+	out = args.out.resolve()
+	if ROOT == out or ROOT in out.parents or args.timeout < 1:
+		raise ValueError("use a results directory outside the checkout and a positive timeout")
+	runner = json.loads(args.runner) if args.runner is not None else None
+	if args.runner is not None and not (isinstance(runner, list) and runner and all(isinstance(x, str) and x for x in runner)):
+		raise ValueError("--runner needs a nonempty JSON array of command arguments")
+	out.mkdir(parents=True, exist_ok=True)
+	key = fingerprint(ROOT)
+	failed = False
+	for pack in dict.fromkeys(args.pack or ["smoke", "default"]):
+		for external in ([False, True] if runner else [False]):
+			name = ("external-" if external else "") + pack
+			log, receipt = out / (name + ".log"), out / (name + ".json")
+			reusable = not external and pack != "integration"
+			if args.resume and reusable and receipt.exists() and log.exists():
+				try:
+					record = json.loads(receipt.read_text(encoding="utf-8"))
+				except ValueError:
+					record = None
+				if record == dict(pack=pack, fingerprint=key, status="PASS", code=0, log=digest(log)):
+					print("PASS", name, "(resumed)", log)
+					continue
+			receipt.unlink(missing_ok=True)
+			argv = runner + [pack] if external else [sys.executable, "-I", "tests/run-packs.py", "--pack", pack]
+			code = execute(argv, log, args.timeout)
+			status = result(pack, log, code, external)
+			if fingerprint(ROOT) != key:
+				raise ValueError("inputs changed during " + name + ", rerun preflight")
+			record = dict(pack=pack, fingerprint=key, status=status, code=code, log=digest(log))
+			receipt.write_text(json.dumps(record) + "\n", encoding="utf-8")
+			print(status, name, "exit", code, log, flush=True)
+			failed |= status == "FAIL"
+	if not runner:
+		print("SKIP external runner (none configured)")
+	return int(failed)
+
+
+def main():
+	"""Dispatch only explicitly requested checks."""
+	parser = argparse.ArgumentParser(description=__doc__)
+	sub = parser.add_subparsers(dest="command", required=True)
+	checks = sub.add_parser("run")
+	checks.add_argument("--out", type=Path, required=True)
+	checks.add_argument("--pack", choices=PACKS, action="append")
+	checks.add_argument("--resume", action="store_true")
+	checks.add_argument("--runner", help="trusted JSON argv prefix, receives the pack name")
+	checks.add_argument("--timeout", type=int, default=1800)
+	check = sub.add_parser("verify")
+	check.add_argument("installed", type=Path)
+	check.add_argument("--source", type=Path, default=KIT)
+	notes = sub.add_parser("draft")
+	notes.add_argument("version")
+	notes.add_argument("files", nargs="+", type=Path)
+	args = parser.parse_args()
+	try:
+		if args.command == "verify":
+			return verify(args.source, args.installed)
+		if args.command == "draft":
+			return draft(args.version, args.files)
+		return run(args)
+	except (OSError, ValueError) as exc:
+		parser.error(str(exc))
+
+
+if __name__ == "__main__":
+	sys.exit(main())

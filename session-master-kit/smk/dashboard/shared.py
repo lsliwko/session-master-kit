@@ -49,21 +49,11 @@ _load = _load_file	# the name tests replace; the project context uses _load_file
 
 
 def _load_task_progress_plugin():
-	"""Load the task_progress plugin module when it is installed, else None."""
-	path = os.path.join(KIT_DIR, "plugins", "task_progress.py")
-	if not os.path.exists(path):
+	"""Use only the implementation that successfully registered its commands with this master."""
+	master = globals()["M"]
+	if not hasattr(master, "flat"):
 		return None
-	prev = sys.dont_write_bytecode
-	sys.dont_write_bytecode = True
-	try:
-		spec = _KL.spec("smk_plugin_task_progress", path)
-		mod = importlib.util.module_from_spec(spec)
-		spec.loader.exec_module(mod)
-		return mod
-	except Exception:
-		return None
-	finally:
-		sys.dont_write_bytecode = prev
+	return master.flat.submod("ledger").api.progress_plugin()
 
 
 def _optional(name):

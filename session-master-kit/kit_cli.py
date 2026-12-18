@@ -174,9 +174,11 @@ def _stop_dashboard(port, pidfile, project):
 			os.remove(pidfile)
 			print("port %d is not served by a dashboard of this project; stale pid file removed, nothing stopped" % port)
 			return 1
-		if PC.pid_alive(pid) and "dashboard.py" not in (PC.command_line_of(pid) or ""):	# the pid was reused by another program
+		dash = os.path.join(project, "session-master-kit", "dashboard.py")
+		cmd = PC.command_line_of(pid) if pid > 0 and PC.pid_alive(pid) else None
+		if not cmd or not any(PC.names_path(cmd, path) for path in (dash, os.path.realpath(dash))):
 			os.remove(pidfile)
-			print("pid %d is not a dashboard; stale pid file removed, nothing stopped" % pid)
+			print("no dashboard of this project confirmed for pid %d; stale pid file removed, nothing stopped" % pid)
 			return 1
 		PC.terminate(pid)
 		os.remove(pidfile)

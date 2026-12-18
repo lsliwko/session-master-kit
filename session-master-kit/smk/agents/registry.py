@@ -65,6 +65,18 @@ def _same_agent(e, name, status, agent_id=None):
 	return bool(status) and not e.get("done") and status_files._norm_status(e.get("status")) == status_files._norm_status(status)
 
 
+def set_status_path(entry, path, rows):
+	"""Correct an unambiguous agent status path in the caller's locked registry snapshot."""
+	root = os.path.abspath(os.path.join(home.REPO, home.TOOLING.get("status_dir", "docs/agent-status")))
+	full = status_files._norm_status(path)
+	if (not full or not full.endswith(".md") or os.path.dirname(full) != root or not os.path.isfile(full)
+	    or os.path.realpath(full) != full or any(other is not entry and status_files._norm_status(other.get("status")) == full
+	                                            for other in rows)):
+		return False
+	entry["status"] = path
+	return True
+
+
 def infer_tasks(name, what=""):
 	"""Task numbers an agent serves, read from its job name (`t12-t15-...` prefix; else from the description `T12`), and only those that
 	exist in the tasks ledger (all of them when the ledger cannot be read). Returns (numbers, "name" | "description" | None)."""
@@ -87,6 +99,7 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 	context_limit: an assigned token cap and reason. An empty mapping clears a prior assignment.
 	Re-registering a finished job starts a new run and supersedes any final status from its previous run.
 	fresh: a new agent continues the job; the agent id and the start time of the earlier entry are not kept."""
+	status = status_files.clean_status_path(status)
 	me = me or processes.session_pid()
 	if me is None and not quiet:
 		print("agent-add: the owning session process could not be detected; the agent stays RUNNING until its status file ends with STATUS", file=sys.stderr)
@@ -109,6 +122,11 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 		entry["run_id"] = (prev[0].get("run_id") if prev and not fresh and not restarting else None) or os.urandom(12).hex()
 		if prev and not fresh and not restarting:
 			entry["added"] = prev[0].get("added", entry["added"])
+			# A task link updates the same run. Keep the launch evidence used by model resolution and liveness checks.
+			for key in ("agent_run", "launcher_pid", "launcher_lstart", "worker_pid", "worker_lstart", "worker_exit",
+			            "log", "followup_from", "requested_model", "observed_model", "launch_effort", "observed_effort"):
+				if key in prev[0]:
+					entry[key] = prev[0][key]
 		for key, value in (("provider", provider), ("brief_model", model)):
 			value = value or (prev[0].get(key) if prev and not fresh else None)
 			if value:

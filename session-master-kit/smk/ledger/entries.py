@@ -6,17 +6,22 @@ from smk.ledger import host
 from smk.ledger import store
 
 
+def _message_lines(text, indent="  "):
+	"""Indent every continuation, including a final empty line, inside its Markdown field."""
+	return ("\n" + indent).join((text + "\n").splitlines())
+
+
 def _q_block(n, title, asked, board, where, question, default, project=None, tasks=None, pictures=None, topic="", approval=0, all_pictures=False):
 	"""Markdown entry of an open question; `project` (10.9.0) adds the `- Project:` line below the header like a task entry,
 	`tasks` (10.10.0) the `- Tasks: T1, T2` line of the tasks the question comes from."""
-	dline = ("- Default (OK =): %s\n" % default) if default else ""
+	dline = ("- Default (OK =): %s\n" % default.splitlines()[0]) if default else ""
 	pline = ("- Project: %s\n" % project) if project else ""
 	pline += ("- Tasks: %s\n" % tasks_text(tasks)) if tasks else ""
 	pline += ("- Pictures: %s\n" % json.dumps(pictures)) if pictures else ""
 	pline += ("- Approval options: %d\n" % approval) if approval else ""
 	pline += "- All pictures: yes\n" if all_pictures else ""
 	pline += ("- Topic: %s\n" % topic) if topic else ""
-	return f"### Q{n} | {title}\n{pline}- Asked: {asked} (last: {asked})\n- Board: {board}\n- Where: {where}\n- Question: {_task_text(question)}\n{dline}- Status: open\n"
+	return f"### Q{n} | {title}\n{pline}- Asked: {asked} (last: {asked})\n- Board: {board}\n- Where: {where}\n- Question: {_message_lines(question)}\n{dline}- Status: open\n"
 
 
 def task_ids(value):
@@ -157,7 +162,7 @@ def editable_task_ids(imported_paused=False):
 			ids.discard(n)
 	# Progress-only starts do not emit a ledger status. Check the full history, not the UI's recent slice.
 	db = os.path.join(host.up("STATE"), "plugins", "task_progress", "task_progress.db")
-	if ids and os.path.isfile(db):
+	if ids and os.path.isfile(db) and host.progress_plugin() is not None:
 		import sqlite3
 		from contextlib import closing
 		try:
@@ -195,6 +200,8 @@ def q_field(e, name):
 def _question_text(e, field="Question"):
 	"""Read the Question or Answer field, including indented continuation lines."""
 	m = re.search(r"(?m)^- " + field + r": (.*(?:\n[ \t].*)*)", e)
+	if m and field in ("Question", "Answer"):
+		return re.sub(r"\n(?:  |[ \t])", "\n", m[1])
 	return "\n".join(line.strip() for line in m.group(1).splitlines()) if m else ""
 
 

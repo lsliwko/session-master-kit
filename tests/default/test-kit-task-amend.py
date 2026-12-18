@@ -142,6 +142,8 @@ db.execute("CREATE TABLE task_progress_history (task_id INTEGER, state TEXT, pro
 db.execute("INSERT INTO task_progress VALUES (?, 'in_progress', 10, 5)", (last + 1,))
 db.commit()
 db.close()
+os.makedirs(os.path.join(KIT, "plugins"), exist_ok=True)
+shutil.copy(os.path.join(SRC, "examples", "plugins", "task_progress.py"), os.path.join(KIT, "plugins"))
 rc, out = run("t-amend", str(last + 1), "x")
 ok(rc != 0 and "already started" in out, "a task with progress in the database is refused: " + out)
 

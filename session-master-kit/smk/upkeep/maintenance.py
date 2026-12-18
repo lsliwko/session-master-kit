@@ -4,13 +4,13 @@ A fail-safe for what a hook or a hand-started command normally does. The master'
 the parts at most once per interval, and once in the first round after a new master claim. `master.py maintenance [--dry-run]
 [--part NAME[,NAME]]` runs the same parts by hand.
 
-Parts, in this order: hooks (the host session works, but its kit hooks leave no heartbeat), archive (old inbox posts, statistics and
+Parts, in this order: hooks (missing hook heartbeats), agents (inactive jobs), archive (old inbox posts, statistics and
 registry entries go to archive files), logs, temp, stale (maintenance_files.py) and health (ledger, databases, state folder, disk
 space: warnings only; search indexes: maintenance_indexes.py rebuilds a damaged one and starts a dead watcher again). Every part is `part_NAME(conf, dry, now) -> (actions, warnings)`: two lists of one-line texts. DRY changes nothing
 and the actions say what would be done. A part that fails becomes one warning, the other parts still run.
 
 Config (project config file):
-  "maintenance": {"enabled": true, "interval_hours": 24, "parts": {"hooks": true, "archive": true, "logs": true, "temp": true,
+  "maintenance": {"enabled": true, "interval_hours": 24, "parts": {"hooks": true, "agents": true, "archive": true, "logs": true, "temp": true,
                   "stale": true, "health": true}, "archive_days": 30, "log_max_mb": 5, "log_keep": 3, "temp_days": 2, "state_days": 30,
                   "disk_min_gb": 10}
   enabled=false switches off the periodic run and the hook warning of `status` and `claim` (the command still works).
@@ -22,11 +22,11 @@ import shutil
 import sys
 import tempfile
 import time
-from smk.base import timefmt
+from smk.base import signals, timefmt
 
 M = globals().get("M")	# injected by master._submod()
 
-PARTS = ("hooks", "archive", "logs", "temp", "stale", "health")
+PARTS = ("hooks", "agents", "archive", "logs", "temp", "stale", "health")
 FILE_PARTS = ("logs", "temp", "stale")	# implemented in maintenance_files.py
 DEFAULTS = {"interval_hours": 24.0, "archive_days": 30.0, "log_max_mb": 5.0, "log_keep": 3, "temp_days": 2.0, "state_days": 30.0,
             "disk_min_gb": 10.0}
@@ -192,6 +192,12 @@ def part_hooks(conf, dry, now):
 	return ["%s %d old hook heartbeat file(s)" % ("would remove" if dry else "removed", len(old))] if old else [], [text] if text else []
 
 
+def part_agents(conf, dry, now):
+	"""Repair status paths and retire inactive jobs without deleting their folders."""
+	from smk.upkeep import agent_completion
+	return agent_completion.run(M, dry, now)
+
+
 # ---- part: archive ----
 
 def part_archive(conf, dry, now):
@@ -352,6 +358,7 @@ def loop_step(now=None):
 
 	Return one summary line, or None when nothing was done and no warning is new (an unchanged warning counts as new again after 7 days).
 	The state is written before the work, so a crash or a slow part is not repeated every round; OSError when it cannot be written."""
+	signals.emit("loop_tick", now=time.time() if now is None else now)
 	conf = settings()
 	if not conf["enabled"]:
 		return None

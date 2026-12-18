@@ -22,6 +22,7 @@ class ClaudeProvider(Provider):
 	ALIASES = ("claude-code",)
 	HOOKS_FILE = ".claude/settings.json"
 	BINS = ("claude",)
+	LOGIN_COMMAND = "claude auth login"
 	DIRS = ("~/.claude",)
 	ENVS = ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_PID", "ANTHROPIC_API_KEY")
 	SESSION_ENVS = ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_PID")	# variables that only a running Claude Code session sets
@@ -374,7 +375,9 @@ class ClaudeProvider(Provider):
 
 	def quota_native(self, quota, state_dir, config, now, force_refresh=False):
 		"""Return (answer, recovered note): the /usage snapshot, else the rate-limit records of the transcripts (no extra error scan)."""
-		self._refresh_claude_usage(quota, state_dir, config, now, force_refresh)
+		failure = self._refresh_claude_usage(quota, state_dir, config, now, force_refresh)
+		if failure:
+			return failure, ""
 		probe = self._probe_claude_usage(quota, state_dir=state_dir, config=config, now=now, force_refresh=force_refresh)
 		note = ""
 		native = self._probe_claude_native(quota, now=now) if probe is None else None
@@ -622,11 +625,16 @@ class ClaudeProvider(Provider):
 		if not force_refresh and 0.0 <= now - last < ttl:
 			return
 		windows = []
+		failure = None
 		try:
 			os.makedirs(state_dir, exist_ok=True)
 			argv = [cli, "-p", "/usage", "--output-format", "json", "--no-session-persistence", "--safe-mode"]
 			proc = quota.PC.run_shell_capture(argv, 20, cwd=state_dir)
-			windows = self._parse_usage_text(json.loads(proc.stdout).get("result"), now)
+			if quota._auth_error(getattr(proc, "stderr", ""), proc.stdout):
+				failure = self.login_required("claude-usage")
+				doc = {}
+			else:
+				windows = self._parse_usage_text(json.loads(proc.stdout).get("result"), now)
 		except Exception:
 			pass
 		if windows:
@@ -637,6 +645,7 @@ class ClaudeProvider(Provider):
 			self.P.write_atomic(path, json.dumps(doc))
 		except OSError:
 			pass
+		return failure
 
 	def _probe_claude_usage(self, quota, state_dir=None, config=None, now=None, force_refresh=False):
 		"""Read the Claude plan windows (5h/weekly used %, reset) from <state dir>/claude-statusline.json (statusline.py or _refresh_claude_usage).

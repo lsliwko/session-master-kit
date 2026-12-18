@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
@@ -70,12 +71,6 @@ def env_for(proj, state, rag):
 	env.update(CLAUDE_PROJECT_DIR=proj, SESSION_MASTER_PROJECT_DIR=proj, CLAUDE_MASTER_DIR=state, SESSION_MASTER_DIR=state, CLAUDE_RAG_DIR=rag,
 	           MASTER_NO_STATS="1", PYTHONIOENCODING="utf-8")
 	return env
-
-
-def sleeper(marker=""):
-	"""Start a process that sleeps; its command line carries MARKER."""
-	return subprocess.Popen([sys.executable, "-c", "import time;time.sleep(60)  # " + marker], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-	                        stderr=subprocess.DEVNULL)
 
 
 class FakeApi:
@@ -262,22 +257,25 @@ class Plugins(unittest.TestCase):
 
 	def test_d20_rag_index_checks_the_watcher_without_starting_python(self):
 		"""With a live index-watch.py pid in the state file the plugin starts nothing."""
-		other = sleeper(os.path.join(kit_copy(), "index-watch.py"))
-		try:
+		pc = tkit.load("platform_compat", folder=kit_copy())
+		# Use a live PID without racing a newly spawned process's command line.
+		watcher = os.path.join(kit_copy(), "index-watch.py")
+		pc.command_line_of = lambda pid: "python3\0-I\0" + watcher + "\0run\0"
+		with patch.dict(sys.modules, smk_platform_compat=pc):
 			state = fresh("ri-state")
 			sf = os.path.join(state, "rag-index-watch.json")
-			write(sf, json.dumps({"pid": other.pid}))
+			write(sf, json.dumps({"pid": os.getpid()}))
 			mod = load("rag_index_t256", os.path.join(kit_copy(), "plugins", "rag_index.py"))
 			calls = []
 			mod.subprocess = type("S", (), {"run": staticmethod(lambda *a, **k: calls.append(a)), "DEVNULL": subprocess.DEVNULL})
 			mod.ensure(10, sf)
 			self.assertEqual(calls, [])
+			pc.command_line_of = lambda pid: None  # no /proc or ps
+			mod.ensure(10, sf)
+			self.assertEqual(calls, [])
 			write(sf, json.dumps({"pid": 2147483000}))
 			mod.ensure(10, sf)
 			self.assertEqual(len(calls), 1)
-		finally:
-			other.kill()
-			other.wait()
 
 
 class Stats(unittest.TestCase):

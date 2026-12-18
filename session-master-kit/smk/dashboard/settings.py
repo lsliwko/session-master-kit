@@ -87,9 +87,9 @@ def _read_general_settings(master_provider=None, usage_stats=None, native_provid
 		}
 		if pid in native_providers:
 			q["store_usage"] = True
-		if pid in effective and q.get("status") in ("exhausted", "low"):
+		if pid in effective and q.get("status") in ("exhausted", "low", "login_required"):
 			lbl = provider_limits._PROVIDER_LABELS.get(pid, pid)
-			skip = q["status"] == "exhausted" and thresholds.get("skip_exhausted", True)
+			skip = q["status"] == "login_required" or (q["status"] == "exhausted" and thresholds.get("skip_exhausted", True))
 			pct_s = f"{q['remaining_pct']:.0f}%" if q.get("remaining_pct") is not None else ""
 			win_s = f" {q['window']}" if q.get("window") else ""
 			if q.get("remaining_pct") is None:
@@ -142,7 +142,7 @@ def _read_general_settings(master_provider=None, usage_stats=None, native_provid
 		"""Sort key of a provider card: enabled first, then detected, not exhausted, quota rank, master, configured order."""
 		q = c.get("quota") or {}
 		q_rk = shared.PQ.provider_quota_rank_key(c["id"], q) if (shared.PQ is not None and hasattr(shared.PQ, "provider_quota_rank_key")) else (1, 0.0, 0)
-		is_exh = 1 if q.get("status") == "exhausted" else 0
+		is_exh = 1 if q.get("status") in ("exhausted", "login_required") else 0
 		return (
 			0 if c["enabled"] else (1 if c["detected"] else 2),
 			is_exh,

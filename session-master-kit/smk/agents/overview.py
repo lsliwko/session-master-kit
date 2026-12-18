@@ -112,7 +112,7 @@ def status_all(full=False):
 		line = PC.latest_agent_status(path, decorated=True) or ""
 		st = registry.agent_state(e, line)
 		if not registry.foreground_launcher_alive(e):
-			marker = re.match(r"^STATUS: (FAILED|PARTIAL|HANDOFF)\b", line)
+			marker = re.match(r"^STATUS: (FAILED|PARTIAL|HANDOFF|BLOCKED)\b", line)
 			if marker:
 				st = marker[1]
 			elif line and not line.startswith("STATUS:") and st in ("DONE", "HANDOFF"):
@@ -350,16 +350,33 @@ def agent_live_signs(e, window):
 	return signs
 
 
+def _watchdog_snoozes():
+	"""Read task deadlines once per watchdog check. The progress plugin and column are optional."""
+	import sqlite3
+	from contextlib import closing
+	path = os.path.join(home.STATE, "plugins", "task_progress", "task_progress.db")
+	if not os.path.isfile(path):
+		return {}
+	try:
+		with closing(sqlite3.connect(home.P.sqlite_ro_uri(path), uri=True, timeout=0)) as db:
+			return {tid: end for tid, end in db.execute(
+				"SELECT task_id, snooze_until FROM task_progress WHERE state = 'in_progress' AND snooze_until IS NOT NULL"
+			) if isinstance(end, (int, float))}
+	except (OSError, sqlite3.Error):
+		return {}
+
+
 def agents_stalled(minutes=None):
 	"""Watchdog: [(agent, why, key)] for RUNNING agents with no status file for MINUTES (default TOOLING["watchdog_minutes"], else task_loop stall_seconds, 1200 s) since
 	registration, or whose status file has no new line for MINUTES. A quiet status file is NOT reported while the agent shows live signs
 	(agent_live_signs: running processes, recently changed work files) until TOOLING["watchdog_live_minutes"] (default 60) have passed.
-	key changes when the status file changes."""
+	The key changes when the status file changes or a task snooze expires."""
 	if minutes is None:
 		minutes = home.TOOLING.get("watchdog_minutes") or (home.CONFIG.get("task_loop") or {}).get("stall_seconds", 1200) / 60.0
 	minutes = float(minutes)
 	live_limit = max(float(home.TOOLING.get("watchdog_live_minutes", 60)), minutes)
 	now = time.time()
+	snoozes = None
 	out = []
 	for e in running.read_procs():
 		if e.get("kind") != "agent" or e.get("archived") or registry.agent_state(e) != "RUNNING":
@@ -371,11 +388,19 @@ def agents_stalled(minutes=None):
 		if sp and os.path.exists(sp):
 			mt = os.path.getmtime(sp)
 			if now - mt >= minutes * 60:
+				until = 0
+				if isinstance(e.get("tasks"), list) and e["tasks"]:
+					if snoozes is None:
+						snoozes = _watchdog_snoozes()
+					until = max((snoozes.get(t, 0) for t in e["tasks"] if isinstance(t, int)), default=0)
+					if until > now:
+						continue
 				live = agent_live_signs(e, minutes * 60)
 				if live and now - mt < live_limit * 60:
 					continue
 				why = "status file has no new line for %d min" % ((now - mt) // 60)
-				out.append((e["agent"], why, "%s@%d" % (e["agent"], mt)))
+				key = "%s@%d" % (e["agent"], mt)
+				out.append((e["agent"], why, f"{key}@{until}" if until else key))
 		elif now - since >= minutes * 60:
 			out.append((e["agent"], "no status file %d min after start" % ((now - since) // 60), "%s@none" % e["agent"]))
 	return out

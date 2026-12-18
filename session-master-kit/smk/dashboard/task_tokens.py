@@ -9,14 +9,10 @@ from smk.dashboard import shared
 
 
 FINISHED_PROCS_MAX = 50	# finished process/agent rows shown in the Processes panel
-_RECONCILE = {"at": 0.0}
-_RECONCILE_EVERY_S = 30.0	# owner reconciliation writes to the DB: not on every read-only page load
 
 
-def _load_task_progress_db():
-	"""Read task_progress + task_progress_history from SQLite read-only when task_progress plugin is active.
-
-	Owners of finished agents are reconciled through a separate writable connection at most every 30 s."""
+def _load_task_progress_db(agents=None):
+	"""Read current rows and their history from one read-only SQLite snapshot."""
 	now = time.time()
 	progress_by_id = {}
 	history_by_id = {}
@@ -24,22 +20,14 @@ def _load_task_progress_db():
 	if shared.TP is not None and os.path.exists(db_path):
 		conn = None
 		try:
-			if now - _RECONCILE["at"] >= _RECONCILE_EVERY_S:
-				_RECONCILE["at"] = now
-				try:	# revert tasks still in_progress for a finished agent (best effort, own writable connection)
-					w = sqlite3.connect(db_path, timeout=2.0, isolation_level=None)
-					try:
-						shared.TP._remove_review_time(w)
-						shared.TP.reconcile_owners(w, os.path.join(shared.M.STATE, "procs.json"), shared.M.REPO)
-					finally:
-						w.close()
-				except Exception:
-					pass
-			conn = sqlite3.connect(shared.P.sqlite_ro_uri(db_path), uri=True, timeout=2.0)	# 10.8.1: percent-encoded file URI
+			conn = sqlite3.connect(shared.P.sqlite_ro_uri(db_path), uri=True, timeout=2.0)
+			conn.execute("BEGIN")
 			cur = conn.execute("SELECT * FROM task_progress")
 			cols = [d[0] for d in cur.description]
-			for row in cur.fetchall():
-				d = dict(zip(cols, row))
+			rows = [dict(zip(cols, row)) for row in cur.fetchall()]
+			if callable(getattr(shared.TP, "current_progress", None)):
+				rows = shared.TP.current_progress(rows, shared.M, agents)
+			for d in rows:
 				progress_by_id[int(d["task_id"])] = shared.TP.compute_view(d, now=now)
 			hcur = conn.execute(
 				"SELECT task_id, ts, actor, state, progress_pct, est_seconds, remaining_seconds, note "
@@ -204,6 +192,7 @@ def _collect_task_usage_by_id(stats_rows=None):
 			"agents": [],
 			"charges": [],
 			"paused_at": None,
+			"resumed_at": None,
 			"latest_agent_start": None,
 		})
 		etype = ev.get("event")
@@ -215,6 +204,7 @@ def _collect_task_usage_by_id(stats_rows=None):
 			st["paused_at"] = shared.ledger.epoch(ev.get("ts"))
 		elif etype == "resume":
 			st["paused_at"] = None
+			st["resumed_at"] = shared.ledger.epoch(ev.get("ts"))
 		elif etype == "tokens":
 			tok = int(ev.get("tokens") or 0)
 			sec = int(ev.get("seconds") or 0)
@@ -321,6 +311,7 @@ def _collect_task_usage_by_id(stats_rows=None):
 			"agent_elapsed_s": (agent_time.get(tid) or {}).get("elapsed"),
 			"agent_active_s": (agent_time.get(tid) or {}).get("active"),
 			"paused_at": st["paused_at"],
+			"resumed_at": st["resumed_at"],
 			"worked_after_pause": (st["paused_at"] is not None and st["latest_agent_start"] is not None
 			                       and st["latest_agent_start"] > st["paused_at"]),
 		}
@@ -369,7 +360,7 @@ def _task_excerpt(item, result=None):
 	return "\n".join(reversed(notes))[-600:]
 
 
-def _apply_started_progress(item):
+def _apply_started_progress(item, worker_start=None):
 	"""Mark a task whose work began (`started`) and, when nobody gave an estimate or a percentage, show a bar from the median time of
 	similar finished tasks (progress_source "similar"). A typed estimate or percentage is never replaced; nothing is stored."""
 	state, elapsed = item.get("state"), int(item.get("elapsed_seconds") or 0)
@@ -381,6 +372,12 @@ def _apply_started_progress(item):
 			est, scope = shared.reporting.similar_estimate(item.get("project"), item.get("category"))
 		except Exception:
 			return
+		if worker_start and state == "in_progress":
+			# Earlier attempts count towards total time, but not towards the current run's fallback bar.
+			elapsed = min(elapsed, max(0, int(time.time() - worker_start)))
+			item["progress_elapsed_seconds"] = elapsed
+			if est < shared.reporting.SIMILAR_DEFAULT_SECONDS:
+				est, scope = shared.reporting.SIMILAR_DEFAULT_SECONDS, "default"
 		item.update(est_seconds=est, est_source="similar", est_scope=scope, progress_source="similar", remaining_seconds=None if state != "in_progress" else max(0, est - elapsed))
 		item["progress_pct"] = max(0, min(99, int(round(elapsed * 100.0 / est))))
 	item["over_estimate"] = bool(item["started"] and item.get("est_seconds") and elapsed >= int(item["est_seconds"]) and state != "done")

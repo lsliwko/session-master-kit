@@ -9,9 +9,7 @@ import cases
 base = cases.fixture("test-kit-build-stale-quotes-statusline-and-cli")
 PROJ = base.PROJ
 TMP = base.TMP
-re = base.re
 run = base.run
-shutil = base.shutil
 subprocess = base.subprocess
 time = base.time
 
@@ -27,18 +25,26 @@ class SmallScripts(base.SmallScripts):
 		self.assertEqual(rc, 0)
 		if os.name == "nt":
 			return
+		pc = base.tkit.load("platform_compat")
 		sess = subprocess.Popen([sys.executable, "-c", "import subprocess,time; subprocess.Popen(['sleep','60']); time.sleep(60)"],
-		                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)	# the orphaned `sleep` must not keep a pipe of this test open
+		                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **pc.group_kwargs())
 		tag = "kitsmalljob%d" % os.getpid()
 		other = os.path.join(TMP, "other-project")	# has its own kit: its job of the same name is not listed
 		os.makedirs(os.path.join(other, "session-master-kit"))
 		open(os.path.join(other, "session-master-kit", "master.py"), "w").close()
 		outside = os.path.join(TMP, "outside")
 		os.makedirs(outside)
-		for mark, cwd in (("-own", PROJ), ("-other", other), ("-outside", outside)):
-			subprocess.run(["sh", "-c", "%s -c 'import time; time.sleep(60)' %s >/dev/null 2>&1 &" % (sys.executable, tag + mark)], cwd=cwd,
-			               env={k: v for k, v in os.environ.items() if not k.startswith(("SESSION_MASTER", "PWD", "OLDPWD"))})
+		marker = os.path.join(TMP, "detached.running")
+		open(marker, "w").close()
 		try:
+			for mark, cwd in (("-own", PROJ), ("-other", other), ("-outside", outside)):
+				# Keep the job name visible in short process listings on both Linux and macOS.
+				name = tag + mark + ".py"
+				with open(os.path.join(cwd, name), "w") as f:
+					f.write("import os, sys, time\nfor _ in range(600):\n"
+					        "    if not os.path.exists(sys.argv[1]): break\n    time.sleep(0.1)\n")
+				subprocess.check_call(["sh", "-c", '"$@" >/dev/null 2>&1 &', "sh", sys.executable, name, marker],
+				                      cwd=cwd, env={k: v for k, v in os.environ.items() if not k.startswith(("SESSION_MASTER", "PWD", "OLDPWD"))})
 			time.sleep(1.0)
 			rc, o, _ = run("session-procs.py", [str(sess.pid), tag])
 			self.assertEqual(rc, 1)
@@ -47,15 +53,10 @@ class SmallScripts(base.SmallScripts):
 			self.assertEqual({k: len(v) for k, v in lines.items()}, {"-own": 1, "-other": 0, "-outside": 1}, o)
 			self.assertNotIn("outside this project", lines["-own"][0])
 			self.assertIn("outside this project", lines["-outside"][0])
-			for m in re.finditer(r"DETACHED\s+(\d+)", o):
-				try:
-					os.kill(int(m.group(1)), 15)
-				except OSError:
-					pass
 		finally:
-			sess.kill()
+			pc.kill_tree(sess)
 			sess.wait()
-			shutil.which("pkill") and subprocess.run(["pkill", "-f", tag])
+			os.unlink(marker)
 		rc, o, _ = run("session-procs.py", [str(sess.pid), tag])
 		self.assertIn("gone", o)
 

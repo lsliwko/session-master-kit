@@ -5,10 +5,14 @@ Returns the top matching documentation sections. For source definitions and refe
 Root: --root, else $SESSION_MASTER_PROJECT_DIR or a provider alias, else the nearest directory with .git or a project-local provider folder, else the current directory.
 Indexing the home directory or one of its ancestors requires --force-root.
 
-  doc-search.py index [--root DIR] [--glob PAT ...]      incremental by mtime (default root: the project; --default-globs: back to the configured globs)
+  doc-search.py index [--root DIR] [--glob PAT ...]      incremental by timestamp, size and content (--default-globs restores the configured globs)
   doc-search.py q "question" [-k 3] [--cap 1500] [--helper|--no-helper]   top sections (heading path, file:lines, text)
   doc-search.py section FILE "Heading" [--cap N]          one section (heading substring, case-insensitive)
-  doc-search.py toc FILE                                  headings with line numbers and sizes
+  doc-search.py toc FILE [-n 100]                         headings with line numbers and sizes
+  doc-search.py tool TEXT [-k 8]                          find a tool by purpose
+  doc-search.py usage PATH [-n 8]                         tool header and documented examples
+  doc-search.py decision TEXT [--since YYYY-MM-DD] [-k 10]  dated decisions and ledger answers
+  doc-search.py local ADAPTER TEXT [-k 10]                project-defined records
   doc-search.py stats                                     db path, size, chunk count
 
 q/section/toc first run a quiet incremental index when the last index is older than 15 s (~0.3 s; same root and globs as the
@@ -28,6 +32,7 @@ import argparse, glob, json, os, re, sqlite3, sys, time
 from smk.base.errors import KitError
 from smk import readers as READERS
 from smk.base import platform_compat as PC
+from smk.search import catalog, queries
 try:
     import smk_kit_loader as _KL
 except ImportError:
@@ -140,23 +145,42 @@ def cmd_index(a, quiet=False, paths=None, allow_path=None, timeout=30):
         return _index_files(c, a, root, force_root, quiet, paths, allow_path)
 
 
+def parser_sig():
+    """Fingerprint the Markdown reader and the code that stores its chunks."""
+    package = os.path.join(KIT_DIR, "smk", "readers")
+    return catalog.parser_signature(__file__, os.path.join(package, "base.py"), os.path.join(package, "markdown.py"))
+
+
 def _index_files(c, a, root, force_root, quiet, paths, allow_path):
     """Apply a full or partial index update using the caller's open database."""
     # 9.4.0: the shared index belongs to one root; indexing another folder into it would drop every doc of the project
+    c.execute("begin immediate")
     c.execute("create table if not exists meta(k text primary key, v text)")
-    had = c.execute("select v from meta where k='root'").fetchone()
-    if had and os.path.normcase(os.path.realpath(had[0])) != os.path.normcase(os.path.realpath(root)) and not force_root:
-        raise KitError(f"refused: the shared index {db_path()} belongs to {had[0]}, not {root}. Index that project, set SESSION_MASTER_RAG_DIR "
+    meta = dict(c.execute("select k, v from meta"))
+    root = os.path.realpath(root)
+    had = meta.get("root")
+    same_root = had and os.path.normcase(os.path.realpath(had)) == os.path.normcase(root)
+    if had and not same_root and not force_root:
+        raise KitError(f"refused: the shared index {db_path()} belongs to {had}, not {root}. Index that project, set SESSION_MASTER_RAG_DIR "
               f"for a separate index, or pass --force-root to replace it.", code=2)
-    stored = c.execute("select v from meta where k='globs'").fetchone()
-    custom = bool(a.glob) or bool(stored and not getattr(a, "default_globs", False))  # a plain run keeps the globs of the last explicit run
-    globs = a.glob or (json.loads(stored[0]) if custom else None) or DEFAULT_GLOBS
+    stored = json.loads(meta["globs"]) if same_root and meta.get("globs") else None
+    custom = a.glob or (None if getattr(a, "default_globs", False) else stored)
+    globs = custom or DEFAULT_GLOBS
+    sig = json.dumps([DEFAULT_GLOBS, EXCLUDE, CFG], sort_keys=True)
+    psig = parser_sig()
+    rebuild = not same_root or meta.get("config") != sig or meta.get("parser_sig") != psig
+    if paths is not None and (rebuild or custom != stored):
+        raise ValueError("full scan required after a root, configuration or parser change")
+    catalog.ensure_file_stamps(c)
+    if rebuild:
+        c.execute("insert into fts(fts) values('delete-all')")
+        c.execute("delete from chunks")
+        c.execute("delete from files")
     files = find_files(root, globs)
     if paths is not None:
         files = [f for f in files if f in paths]
     t0 = time.time()
-    c.execute("begin immediate")  # the old rows are read inside the write transaction: parallel runs do not index the same files twice
-    known = {r[0]: r[1] for r in c.execute("select path, mtime from files")}
+    known = dict(c.execute("select path, stamp from files"))
     n_new = n_chunks = 0
     reused = 0
     current = set()
@@ -165,18 +189,20 @@ def _index_files(c, a, root, force_root, quiet, paths, allow_path):
             continue
         current.add(rel)
         p = os.path.join(root, rel)
-        mt = os.path.getmtime(p)
-        if known.get(rel) == mt:
+        with open(p, encoding="utf-8", errors="replace") as stream:
+            stat = os.fstat(stream.fileno())
+            text = stream.read()
+        stamp = catalog.file_stamp(stat, text.encode())
+        if known.get(rel) == stamp:
             reused += 1
             continue
         drop(c, rel)
-        with open(p, encoding="utf-8", errors="replace") as stream:
-            source = READERS.Source(rel, stream.read())
+        source = READERS.Source(rel, text)
         for l1, l2, head, txt in DOCUMENT.parse(source).chunks:
             cur = c.execute("insert into chunks(path,l1,l2,heading,text) values(?,?,?,?,?)", (rel, l1, l2, head, txt))
             c.execute("insert into fts(rowid,heading,text) values(?,?,?)", (cur.lastrowid, head, txt))
             n_chunks += 1
-        c.execute("insert or replace into files values(?,?,?)", (rel, mt, os.path.getsize(p)))
+        c.execute("insert or replace into files values(?,?,?,?)", (rel, stat.st_mtime, stat.st_size, stamp))
         n_new += 1
     removed = set(known) - current
     if paths is not None:
@@ -188,14 +214,18 @@ def _index_files(c, a, root, force_root, quiet, paths, allow_path):
         drop(c, rel)
         c.execute("delete from files where path=?", (rel,))
     c.execute("insert or replace into meta values('root', ?)", (root,))
+    c.execute("insert or replace into meta values('config', ?)", (sig,))
+    c.execute("insert or replace into meta values('parser_sig', ?)", (psig,))
     if paths is None:
         c.execute("insert or replace into meta values('last_index', ?)", (str(time.time()),))
     if custom:  # an explicit --glob set is remembered for the automatic refresh; without one the configured defaults apply
         c.execute("insert or replace into meta values('globs', ?)", (json.dumps(globs),))
     else:
         c.execute("delete from meta where k='globs'")
-    c.commit()
     a.index_metrics = {"reused": reused, "changed": n_new, "removed": len(removed)}
+    catalog.update(c, root, PROJECTS.current() if PROJECTS else "home", catalog.settings(CFG, True),
+                   paths, allow_path, a.index_metrics)
+    c.commit()
     tot = c.execute("select count(*) from chunks").fetchone()[0]
     if quiet:
         return
@@ -270,11 +300,11 @@ def refresh_index(a, c):
     """
     c.execute("create table if not exists meta(k text primary key, v text)")
     meta = dict(c.execute("select k, v from meta").fetchall())
-    built = c.execute("select count(*) from files").fetchone()[0] > 0
+    built = "last_index" in meta or "catalog" in meta or c.execute("select 1 from files limit 1").fetchone()
     if built and time.time() - float(meta.get("last_index") or 0) > FRESH_SECONDS:
         root = meta.get("root") or PROJECT
         if os.path.isdir(root) and not _registry().is_home_or_parent(root):
-            args = argparse.Namespace(root=root, glob=json.loads(meta["globs"]) if meta.get("globs") else None)
+            args = argparse.Namespace(root=root, glob=None)
             cmd_index(args, quiet=True)
             a.index_metrics = args.index_metrics
 
@@ -360,12 +390,18 @@ def cmd_section(a, c=None):
 def cmd_toc(a, c=None):
     """`toc FILE`: print the headings of a document with their line ranges and sizes; returns the heading count."""
     c = c or ready(a)
-    name = a.file.replace(os.sep, "/")
-    rows = c.execute("select heading, min(l1), max(l2), sum(length(text)) from chunks where (path=? or path like ?) group by heading order by min(l1)",
-                     (name, "%/" + name)).fetchall()
-    for h, l1, l2, n in rows:
-        print(f"{l1:>6}-{l2:<6} {n:>7}B  {h}")
+    name = a.query
+    rows = c.execute("select path, heading, min(l1), max(l2), sum(length(text)) from chunks "
+                     "where path=? or substr(path,-length(?)-1)='/' || ? group by path,heading order by path,min(l1) limit ?",
+                     (name, name, name, a.n)).fetchall()
+    for _, h, l1, l2, n in rows:
+        print(f"{l1:>6}-{l2:<6} {n:>7}B  {h[:512]}")
     return len(rows)
+
+
+def cmd_catalog(a, c):
+    """Search the selected project's configured sources."""
+    return catalog.search(a, c, PROJECT, PROJECTS.current() if PROJECTS else "home", catalog.settings(CFG, True))
 
 
 def cmd_stats(a, c=None):
@@ -416,9 +452,11 @@ def parse_args(argv=None):
     p.add_argument("--helper", dest="helper", action="store_true", default=None, help="rerank with the helper LLM (helper_llm.enabled must be on)")
     p.add_argument("--no-helper", dest="helper", action="store_false", help="keyword order only"); p.set_defaults(f=cmd_q)
     p = sp.add_parser("section"); p.add_argument("file"); p.add_argument("heading"); p.add_argument("--cap", type=int, default=6000); p.set_defaults(f=cmd_section)
-    p = sp.add_parser("toc"); p.add_argument("file"); p.set_defaults(f=cmd_toc)
+    queries.add(sp, "toc", cmd_toc, queries.MAX_LIMIT)
+    for name, default in (("tool", 8), ("usage", 8), ("decision", 10), ("local", 10)):
+        queries.add(sp, name, cmd_catalog, default)
     p = sp.add_parser("stats"); p.set_defaults(f=cmd_stats)
-    for name in ("q", "section", "toc"):
+    for name in queries.QUERY_OPS["docs"]:
         sp.choices[name].add_argument("--no-index", action="store_true", help="skip the automatic quick index before the query")
     return ap.parse_args(argv)
 
@@ -445,7 +483,7 @@ def main():
     finally:
         _record_sqlite_metric(a.cmd, (time.perf_counter() - t0) * 1000.0, ok=ok,
                               result_count=result_count, index_metrics=getattr(a, "index_metrics", None))
-    if a.cmd in ("q", "section", "toc") and not result_count:
+    if a.cmd in queries.QUERY_OPS["docs"] and not result_count:
         raise KitError(code=1)  # nothing found
 
 

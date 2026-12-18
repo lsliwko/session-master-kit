@@ -8,6 +8,35 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## Unreleased
+
+## 12.1.0 - 2026-12-18
+
+### Added
+
+- `maintenance --part agents` repairs bracketed status paths, closes inactive jobs and holds handed-off work until its references clear. Plugins can observe `loop_tick`.
+- `sweep-work --audit` reports unarchived artifacts. Normal sweeps retain unique files outside the results selection. Explicit `--disposable` and `--dedupe` modes clean configured cache directories or clone verified duplicates.
+- `agent-run` launches and resumes Codex and Gemini jobs with configurable model tiers by kind, automatic registration, quota checks, working-copy validation and process-group timeouts. Run history includes elapsed seconds and token totals across bounded Gemini continuations.
+- Find tools by purpose, read usage examples and search dated decisions or ledger answers with the opt-in [project catalog](INSTRUCTIONS.md#project-catalog). Both indexes support named queries over project-supplied JSONL records.
+- Find Java assignments with `code-search.py writers NAME`. Use `--no-init` to exclude declaration initializers. MCP and the dashboard expose these searches and document headings (`toc`) through the existing index endpoints.
+- Optional [command audit](INSTRUCTIONS.md#command-audit) pairs shell calls and groups permission requests, reported denials and kit blocks by cause and command shape. The local log excludes command text and tool output. Provider settings and permission decisions stay unchanged.
+- Compare recorded usage and context by job kind with `report --baseline FROM..TO --current FROM..TO`.
+- Run resumable test packs, verify installed files and collect changelog drafts with `tests/preflight.py`. Inspect saved or hosted workflow runs with `tests/ci_summary.py`.
+- Compare search, hook and dashboard performance on seeded projects with `benchmark/compare.py`. Manual browser checks cover unsent answers, filters and agent output.
+- Use `master.py t-snooze N SECONDS` to defer stall and quiet-agent warnings for a running task. The deadline appears in `t-progress` and the dashboard. Changing the task state cancels the snooze.
+- The task loop posts a linking command once per unassigned agent run. The dashboard marks these agents **Unassigned**.
+- The background task loop renews the one-hour keep-awake request while tasks or agents are running. Set `task_loop.keep_awake` to `false` to disable renewal.
+
+### Fixed
+
+- Dashboard reads use the enabled progress plugin and leave progress and file claims unchanged. The task loop checks run ownership before correcting progress and records each correction with its history. Update the project copy of `examples/plugins/task_progress.py` to enable these checks.
+- Dashboard refreshes after a write no longer reuse a pending pre-write snapshot or its agent output and compaction sources. Task creation reports a known task number even if saving progress fails.
+- When merge tests fail, `merge-copies` now includes up to ten failing files and unittest names plus the log path in the `STOPPED` line and the task's check event. This applies to both batch and per-copy checks.
+- The Providers panel and `provider_quota.py status` show a sign-in command when a quota probe reports an expired or missing login. The kit hides stale balances and blocks new jobs for that provider until a successful check.
+- The task loop keeps the plugin's database connection open so later ticks can reconcile tasks when agents finish.
+- Dashboard task cards show running models and progress block reasons. Fallback progress for a running agent uses the current run and a minimum estimate of 30 minutes. A resumed task ignores an earlier pause note, and named label filters exclude unassigned tasks.
+- `agent-add` preserves launch details when linking a running agent. `status-all` recognizes blocked reports, and both `status-all` and `t-list` include progress block notes.
+
 ## 12.0.0 - 2026-12-18
 
 ### Upgrading from 11.9

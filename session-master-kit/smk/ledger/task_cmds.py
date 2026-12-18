@@ -131,13 +131,17 @@ def task_block_info(wait, blocked_by_provider=False):
 
 
 def list_task_waits():
-	"""Print one line for each task with an unmet dependency."""
+	"""Print unmet dependencies and the reasons for progress blocks."""
 	active_waits = {}
+	notes = {}
+	item_facts.progress_states(blocked_notes=notes)
 	for e in views.t_load(active_waits)[1]:
 		n = entries.t_num(e)
 		display = history._display_task_block(e, active_waits.get(n))
 		if display != e:
 			print(f"T{n} [{entries.q_field(display, 'Status')}] {entries.q_title(e)}")
+		elif notes.get(n) and not replay.is_held(e):
+			print(f"T{n} [blocked: {notes[n]}] {entries.q_title(e)}")
 
 
 def t_list(show_all=False, full=False, project=None, paused_only=False, unassigned=False, only_provider=None, flat=False):
@@ -170,7 +174,8 @@ def t_list(show_all=False, full=False, project=None, paused_only=False, unassign
 		evs = store.ledger_events(False)
 		summ, spans = token_sums.task_token_summary(evs), timing.task_spans(evs)
 	tok = lambda e: (" | tokens: " + timing.tokens_note(summ[entries.t_num(e)], timing.span_text(spans.get(entries.t_num(e))))) if entries.t_num(e) in summ else ""
-	prog = item_facts.progress_states()
+	notes = {}
+	prog = item_facts.progress_states(blocked_notes=notes)
 	why, groups = {}, {}
 	for e in sorted(opn, key=lambda x: (replay.is_held(x), entries.t_num(x))):
 		if not (full or flat) and (replay.is_paused(e) or replay.is_prerelease(e) or replay.is_postrelease(e)):
@@ -186,6 +191,10 @@ def t_list(show_all=False, full=False, project=None, paused_only=False, unassign
 		display = history._display_task_block(e, active_waits.get(entries.t_num(e)), links=True)
 		if display != e:
 			state = entries.q_field(display, "Status")
+		elif state == "blocked" and notes.get(entries.t_num(e)):
+			state = "blocked: " + notes[entries.t_num(e)]
+			if full:
+				block = notes[entries.t_num(e)]
 		if full:
 			print(display + (f"- BLOCKED: {block}\n" if block else ""))
 		else:

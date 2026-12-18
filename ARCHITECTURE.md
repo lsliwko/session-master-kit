@@ -57,7 +57,7 @@ The CLI and entry scripts print the diagnostic when present and exit with that s
 
 | Package | Modules |
 |---|---|
-| `agents` | `briefs`, `closing`, `demos`, `hints`, `overview`, `registry`, `results`, `status_files`, `unregistered`, `workdirs` |
+| `agents` | `briefs`, `closing`, `demos`, `hints`, `launch`, `overview`, `registry`, `results`, `status_files`, `unregistered`, `workdirs` |
 | `base` | `entry`, `errors`, `flat`, `platform_compat`, `signals`, `state_files`, `timefmt` |
 | `cli` | `agent_commands`, `checks`, `claim`, `compact`, `context_tune`, `helptext`, `item_commands`, `kit_commands`, `main`, `options`, `session_commands`, `status`, `table` |
 | `copies` | `copies` |
@@ -69,10 +69,10 @@ The CLI and entry scripts print the diagnostic when present and exit with that s
 | `project` | `config`, `folders`, `record`, `registry` |
 | `providers` | `detection`, `discovery`, `environment`, `facade`, `files`, `limits`, `models`, `protocol`, `registry`, `transcripts`, `view` |
 | `readers` | `base`, `c`, `cfamily`, `cmake`, `cmdfile`, `cpp`, `csharp`, `css`, `dart`, `data`, `declared`, `docker`, `elixir`, `generic`, `go`, `gradle`, `graphql`, `groovy`, `haskell`, `htmltags`, `java`, `javascript`, `jsondata`, `kotlin`, `line`, `lua`, `make`, `mapping`, `markdown`, `markup`, `perl`, `php`, `plain`, `powershell`, `props`, `protobuf`, `python`, `r`, `ruby`, `rust`, `scala`, `scan`, `shell`, `sql`, `swift`, `syntax`, `terraform`, `typescript`, `yaml` |
-| `search` | `code_search`, `data_index`, `doc_search`, `helper_llm`, `index_use`, `index_watch`, `search_mcp` |
+| `search` | `catalog`, `code_search`, `data_index`, `doc_search`, `helper_llm`, `index_use`, `index_watch`, `queries`, `search_mcp` |
 | `session` | `file_locks`, `guarded`, `handover`, `home`, `inbox`, `keepawake`, `leases`, `locking`, `master_lock`, `processes`, `running` |
-| `upkeep` | `archiver`, `maintenance`, `maintenance_files`, `maintenance_indexes`, `recurring_nudges`, `work_sweep` |
-| `usage` | `context_tuning`, `model_feedback`, `model_quality`, `provider_quota`, `reporting`, `session_stats` |
+| `upkeep` | `agent_completion`, `archiver`, `artifacts`, `maintenance`, `maintenance_files`, `maintenance_indexes`, `recurring_nudges`, `work_sweep` |
+| `usage` | `command_audit`, `context_tuning`, `model_feedback`, `model_quality`, `provider_quota`, `reporting`, `session_stats` |
 
 </details>
 
@@ -81,6 +81,14 @@ The CLI and entry scripts print the diagnostic when present and exit with that s
 1. Running `master.py t-add --title "Review" "Check the draft"` installs the loader. During CLI startup, `smk.session.home` loads the provider registry and calls `smk.project.build(KIT_DIR)`.
 2. `smk.cli.main` looks up the built-in command in [`table.py`](session-master-kit/smk/cli/table.py). Each row names the handler, usage, help and options. Plugins register commands separately in `smk.pluginhost.loader.PLUGIN_CMDS`. Built-in names are reserved.
 3. `smk.cli.item_commands.cmd_t_add` calls `smk.ledger.task_cmds.t_add` through `ledger.py`. In ledger mode, `smk.ledger.append` assigns the task ID under lock and atomically replaces the ledger with the new event included. The handler then refreshes the task view.
+
+## Foreground agent jobs
+
+`agent_run.py` holds a per-job lock across launch and queued follow-ups. `smk/agents/launch.py` resolves task links and kind tiers, checks working-copy paths and quota, and imports earlier session metadata. The launcher writes the run ID and owner under the registry lock before spawning the worker. Later updates must match that run ID.
+
+`providers/gpt.py` reads the Codex startup header and command log. `providers/gemini.py` validates each JSON response, checks conversation identity and combines usage across attempts. Both use the process group operations in `smk/base/platform_compat.py`. A monotonic deadline covers worker startup and execution, including automatic continuations.
+
+Each invocation appends one row to `agent-runs.jsonl` under the registry lock. A queued follow-up receives a new run ID and keeps the session ID. After the queue drains, the launcher releases its claim and passes successful final records to `smk/agents/results.py`. This path leaves the work folder available for inspection and resume.
 
 ## Providers and hooks
 

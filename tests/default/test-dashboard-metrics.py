@@ -188,9 +188,10 @@ class TaskProjects(unittest.TestCase):
              patch.object(shared.ledger, "ledger_events", return_value=[]):
             _, rows = dashboard._collect_tasks_detail()
             done = dashboard._collect_recent_done_tasks()
-        self.assertEqual([row["project"] for row in rows], ["", 'Kit & "Tools"'])
-        self.assertEqual(done[0]["project"], rows[1]["project"])
-        self.assertEqual([api._task_view(row)["parts"][0] for row in rows], [api._repo_name(), 'Kit & "Tools"'])
+        labels = [shared.ledger.PROJECT_UNDECIDED, 'Kit & "Tools"']
+        self.assertEqual([row["project"] for row in rows], labels)
+        self.assertEqual([row["project"] for row in done], labels[::-1])
+        self.assertEqual([api._task_view(row)["parts"][0] for row in rows], labels)
 
     def test_dashboard_submission(self):
         """Check: dashboard submission."""

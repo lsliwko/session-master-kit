@@ -481,6 +481,7 @@ def _keep_previous(store, dest, files, added):
 	for old in glob.glob(glob.escape(store) + ".tmp-*"):	# left by an interrupted install
 		shutil.rmtree(old, ignore_errors=True)
 	tmp = store + ".tmp-%d" % os.getpid()
+	os.makedirs(tmp, exist_ok=True)	# a case-sensitive target may have only additions and no replacements
 	manifest = {"version": _kit_version(dest), "kit": dest, "time": timefmt.format_local(), "files": {}, "added": sorted(added),
 	            "skills": _generated_skills(os.path.dirname(dest))}
 	for rel in files:
@@ -500,9 +501,13 @@ def _restore_previous(store, dest, manifest):
 	"""Put the files of MANIFEST back from STORE into DEST (only differing ones, with their old times), remove the files the install added
 	and compare the result -> [problem text], empty when DEST is the previous version again."""
 	problems = []
+	installed = set(kit_payload(dest))
 	for rel, sha in sorted(manifest["files"].items(), key=lambda kv: (os.path.lexists(os.path.join(dest, kv[0])), -copy_rank(kv[0]), kv[0])):	# files that were moved away first (the old entry files need them), then entry files ... package last
 		src, dst = os.path.join(store, "files", rel), os.path.join(dest, rel)
 		try:
+			alias = PC.case_alias(dest, rel) if rel not in installed else None
+			if alias:
+				PC.rename_case(dest, alias, rel)
 			if os.path.isfile(dst) and _sha256(dst) == sha:
 				continue
 			if _sha256(src) != sha:
@@ -517,7 +522,7 @@ def _restore_previous(store, dest, manifest):
 			problems.append("copy %s to %s (%s)" % (src, dst, ex))
 	for rel in sorted(manifest["added"], key=lambda r: (-copy_rank(r), r)):
 		path = os.path.join(dest, rel)
-		if rel in manifest["files"] or not os.path.lexists(path):
+		if rel in manifest["files"] or not os.path.lexists(path) or PC.case_alias(dest, rel):
 			continue
 		try:
 			os.remove(path)
@@ -578,8 +583,16 @@ def _copy_kit(dest, dry=False, prune=False, retire=None):
 	(None: DRY lists the unchanged ones, a real copy leaves them)."""
 	counts = {"new": 0, "updated": 0, "same": 0}
 	staged = []
-	for rel in sorted(kit_payload(), key=lambda r: (copy_rank(r), r)):
+	payload, installed = set(kit_payload()), set(kit_payload(dest))
+	for rel in sorted(payload, key=lambda r: (copy_rank(r), r)):
 		src, dst = os.path.join(M.KIT_DIR, rel), os.path.join(dest, rel)
+		alias = PC.case_alias(dest, rel) if rel not in installed else None
+		if alias:
+			if alias not in installed or alias in payload:
+				raise OSError("cannot install %s over %s" % (rel, alias))
+			print("%scase-only rename: %s -> %s" % ("would apply " if dry else "", alias, rel))
+			if not dry:
+				PC.rename_case(dest, alias, rel)
 		if os.path.exists(dst) and _same_file(src, dst):
 			counts["same"] += 1
 			continue
@@ -603,12 +616,13 @@ def _copy_kit(dest, dry=False, prune=False, retire=None):
 	if dry and retire is None and os.path.isdir(dest):
 		retire = retired_files(dest)[0]
 	if retire:
+		retire = [r for r in retire if r not in payload and PC.case_alias(dest, r) not in payload]
 		_remove_retired(dest, retire, dry)
 	if not dry:
 		shutil.rmtree(os.path.join(dest, ".state", "pycache"), ignore_errors=True)	# compiled code of the previous version (kit_loader.py)
 	print("install%s: %s -> %s (%d new, %d updated, %d unchanged; plugins/, briefs/, configuration file kept)" % (
 		" --dry-run" if dry else "", M.KIT_DIR, dest, counts["new"], counts["updated"], counts["same"]))
-	stale = sorted(set(kit_payload(dest)) - set(kit_payload())) if os.path.isdir(dest) else []
+	stale = sorted(set(kit_payload(dest)) - payload) if os.path.isdir(dest) else []
 	if dry and retire:
 		stale = [r for r in stale if r not in retire]
 	if stale:
@@ -657,6 +671,9 @@ def _install_checked(target, dest, prune, self_test, marker):
 	again, so a killed install is recognized by the next one and by install_pending()."""
 	_remove_stale_temp_files(dest)
 	store, new, installed = _previous_dir(target, dest), kit_payload(), kit_payload(dest)
+	added = set(new) - set(installed)
+	renamed = {r: PC.case_alias(dest, r) for r in added}
+	renamed = {r: old for r, old in renamed.items() if old}
 	marker.seek(0)
 	unfinished = marker.read().strip()
 	kept = _read_previous(store) if unfinished == "upgrade" else None
@@ -665,18 +682,18 @@ def _install_checked(target, dest, prune, self_test, marker):
 	if not installed:
 		before = {"version": "none", "files": {}, "added": new}
 		shutil.rmtree(store, ignore_errors=True)	# kept for an earlier installation in the same folder
-	elif not unfinished and not retire and not (prune and set(installed) - set(new)) and all(_same_file(os.path.join(M.KIT_DIR, r), os.path.join(dest, r)) for r in new):
+	elif not unfinished and not added and not retire and not (prune and set(installed) - set(new)) and all(_same_file(os.path.join(M.KIT_DIR, r), os.path.join(dest, r)) for r in new):
 		_copy_kit(dest)	# nothing differs: only the report
 		return 0
 	else:
-		added = [r for r in new if r not in installed]
+		added.difference_update(renamed)
 		try:
 			if kept:	# an interrupted upgrade: DEST is a mix of versions, the version kept by that upgrade stays the previous one
 				before = dict(kept, added=sorted(set(kept["added"]) | set(added)))
 				_atomic_write(os.path.join(store, "manifest.json"), json.dumps(before, indent=1))
 				retire = [r for r in retire if r.replace(os.sep, "/") in before["files"] or r in before["files"]]	# only files the kept version holds
 			else:
-				before = _keep_previous(store, dest, [r for r in installed if prune or r in new or r in retire], added)
+				before = _keep_previous(store, dest, [r for r in installed if prune or r in new or r in retire or r in renamed.values()], added)
 		except OSError as ex:
 			shutil.rmtree(store + ".tmp-%d" % os.getpid(), ignore_errors=True)
 			print("install: the previous version cannot be kept in %s (%s); no kit file was changed" % (store, ex), file=sys.stderr)
@@ -808,7 +825,7 @@ def install_kit(target, dry=False, prune=False, self_test=True, rollback=False, 
 			return 2
 		_preload()	# this may be the installed kit, whose files the rollback replaces and removes
 		return _with_marker(dest, lambda marker: _rollback(target, dest, marker))
-	if os.path.normcase(os.path.abspath(dest)) == os.path.normcase(M.KIT_DIR):
+	if os.path.isdir(dest) and os.path.samefile(dest, M.KIT_DIR):
 		print("install: %s is this kit folder itself (run install from a kit checkout)" % dest, file=sys.stderr)
 		return 2
 	if dry:
@@ -899,7 +916,7 @@ def migrate(src=None, update_settings=False, dry=False):
 	"""Move an older install (default tools/session-master/; --from DIR for a forked folder such as an older tools folder) into this kit
 	folder: plugins/ and briefs/ files, the configuration file (+ the one in .claude/) merged into session-master-kit/
 	session-master-config.json, kit scripts at the old paths replaced by forwarders, every replaced file backed up under the state dir.
-	Files of the old folder that are not kit files stay where they are. Exit 0 = done (or nothing to do), 2 = usage error."""
+	Files of the old folder that are not kit files stay where they are. Exit 0 = done (or nothing to do), 2 = invalid input."""
 	if os.path.basename(M.KIT_DIR) != M.KIT_FOLDER:
 		print("migrate: run it with the installed %s/master.py (this one is in %s)" % (M.KIT_FOLDER, M.KIT_DIR), file=sys.stderr)
 		return 2
@@ -909,7 +926,7 @@ def migrate(src=None, update_settings=False, dry=False):
 		return 0
 	rel_src = os.path.relpath(os.path.join(M.PROJECT, srcs[0]), M.PROJECT).replace(os.sep, "/").rstrip("/")
 	old = os.path.join(M.PROJECT, rel_src)
-	if not os.path.isdir(old) or os.path.normcase(os.path.abspath(old)) == os.path.normcase(M.KIT_DIR):
+	if not os.path.isdir(old) or os.path.samefile(old, M.KIT_DIR):
 		print("migrate: not a folder (or this kit folder): " + rel_src, file=sys.stderr)
 		return 2
 	stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -937,6 +954,8 @@ def migrate(src=None, update_settings=False, dry=False):
 				a = os.path.join(root, f)
 				b = os.path.join(d, os.path.relpath(a, s))
 				r = os.path.relpath(a, M.PROJECT).replace(os.sep, "/")
+				if os.path.exists(b) and os.path.samefile(a, b):
+					continue
 				if os.path.exists(b) and not _same_file(a, b):
 					acts.append(("KEPT", "%s (a different %s exists; compare by hand)" % (r, os.path.relpath(b, M.PROJECT).replace(os.sep, "/"))))
 					continue
@@ -948,24 +967,25 @@ def migrate(src=None, update_settings=False, dry=False):
 						shutil.copy2(a, b)
 					os.remove(a)
 
-	move_tree("plugins")
-	cbd = (M.CONFIG.get("tooling") or {}).get("briefs_dir") if isinstance(M.CONFIG.get("tooling"), dict) else None
-	if not cbd or PC.posix_path(cbd).rstrip("/") == rel_src + "/briefs":	# briefs in the old default place -> kit folder
-		move_tree("briefs")
 	# config: old folder's session-master-config.json (or older session-master.json) and the one in .claude/ -> kit folder (kit-folder keys win); paths into the
 	# old folder are rewritten to the kit folder
 	new_cfg_path = M.P.config_file(M.KIT_DIR) or os.path.join(M.KIT_DIR, M.P.CONFIG_NAMES[0])
 	merged = {}
 	sources = [p for p in (M.P.config_file(os.path.join(M.PROJECT, M.P.default_project_dir())), M.P.config_file(old), new_cfg_path)
-	           if p and os.path.isfile(p)]
+	           if p and os.path.lexists(p)]
 	for p in sources:
 		try:
-			with open(p, encoding="utf-8") as f:
-				d = M.P.json5_loads(f.read())
-			if isinstance(d, dict):
-				merged.update(d)
+			if not os.path.isfile(p):
+				raise ValueError("expected a regular file")
+			d = M.P.json5_load(p)
+			if not isinstance(d, dict):
+				raise ValueError("expected a configuration object")
+			merged.update(d)
 		except Exception as ex:
-			acts.append(("KEPT", "%s (not valid JSON: %s; merge by hand)" % (os.path.relpath(p, M.PROJECT), M._oneline(ex))))
+			if p == new_cfg_path:
+				print("migrate: cannot merge into %s (%s). No files changed." % (os.path.relpath(p, M.PROJECT), M._oneline(ex)), file=sys.stderr)
+				return 2
+			acts.append(("KEPT", "%s (%s; merge by hand)" % (os.path.relpath(p, M.PROJECT), M._oneline(ex))))
 			sources = [x for x in sources if x != p]
 
 	def repath(v):
@@ -978,7 +998,11 @@ def migrate(src=None, update_settings=False, dry=False):
 			return {k: repath(x) for k, x in v.items()}
 		return v
 	merged = repath(merged)
-	old_cfgs = [p for p in sources if p != new_cfg_path]
+	old_cfgs = [p for p in sources if not os.path.exists(new_cfg_path) or not os.path.samefile(p, new_cfg_path)]
+	move_tree("plugins")
+	cbd = (M.CONFIG.get("tooling") or {}).get("briefs_dir") if isinstance(M.CONFIG.get("tooling"), dict) else None
+	if not cbd or PC.posix_path(cbd).rstrip("/") == rel_src + "/briefs":	# briefs in the old default place -> kit folder
+		move_tree("briefs")
 	if old_cfgs:
 		acts.append(("config", "%s -> %s" % (" + ".join(os.path.relpath(p, M.PROJECT).replace(os.sep, "/") for p in sources),
 		                                      os.path.relpath(new_cfg_path, M.PROJECT).replace(os.sep, "/"))))
@@ -996,7 +1020,7 @@ def migrate(src=None, update_settings=False, dry=False):
 			continue
 		r = rel_src + "/" + f
 		if f not in payload:
-			if f not in ("session-master.json", "session-master-config.json"):
+			if f not in M.P.CONFIG_NAMES:
 				acts.append(("stays", r + " (not a kit file)"))
 			continue
 		if is_forwarder(p):
@@ -1022,14 +1046,14 @@ def migrate(src=None, update_settings=False, dry=False):
 			continue
 		names = sorted(set(m.group(1) for m in hits))
 		if update_settings:
+			new = pat.sub(lambda m: (M.KIT_FOLDER + "/" + m.group(1)) if m.group(1) in payload else m.group(0), txt)
+			try:
+				json.loads(new)
+			except Exception as ex:
+				acts.append(("KEPT", "%s (result would not be valid JSON: %s)" % (os.path.relpath(sp, M.PROJECT), M._oneline(ex))))
+				continue
 			acts.append(("settings", "%s: %d path(s) %s/{%s} -> %s/" % (os.path.relpath(sp, M.PROJECT), len(hits), rel_src, ",".join(names), M.KIT_FOLDER)))
 			if not dry:
-				new = pat.sub(lambda m: (M.KIT_FOLDER + "/" + m.group(1)) if m.group(1) in payload else m.group(0), txt)
-				try:
-					json.loads(new)
-				except Exception as ex:
-					acts.append(("KEPT", "%s (result would not be valid JSON: %s)" % (os.path.relpath(sp, M.PROJECT), M._oneline(ex))))
-					continue
 				backup(sp)
 				_atomic_write(sp, new)
 		else:

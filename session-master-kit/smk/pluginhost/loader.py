@@ -39,7 +39,7 @@ PLUGIN_EVENTS = ("agent_add", "agent_done", "proc_add", "proc_end", "q_add", "q_
                  # 10.1.0: Claude Code hook events (stop-hook, session-hook, event-hook)
                  "stop", "session_start", "subagent_stop", "pre_compact", "notification", "session_end",
                  # 10.9.0: after a compaction (Claude Code / Codex PostCompact)
-                 "post_compact")
+                 "post_compact", "loop_tick")
 HOOK_EVENT_NAMES = {"Stop": "stop", "SessionStart": "session_start", "SubagentStop": "subagent_stop", "PreCompact": "pre_compact",
                     "Notification": "notification", "SessionEnd": "session_end",
                     "PostCompact": "post_compact", "PreCompress": "pre_compact"}	# hook_event_name -> plugin event (PreCompress: Gemini CLI)
@@ -120,6 +120,7 @@ class PluginAPI:
 		self.name = rec["name"]
 		self.version = PLUGIN_API_VERSION
 		self.kit_version = home.kit_version()
+		self.kit_dir = home.KIT_DIR
 		self.project_dir = home.PROJECT
 		self.state_dir = home.STATE
 		self.platform = PC.platform_name()
@@ -487,6 +488,9 @@ def _load_plugin(rec):
 		rec["commands"].append(name)
 	rec["pending_cmds"] = {}
 	rec["state"] = "loaded"
+	if rec["name"] == "task_progress" and "t-est" in rec["commands"] and callable(getattr(mod, "compute_view", None)):
+		mod._smk_progress_commands = frozenset(rec["commands"])
+		rec["task_progress"] = mod	# use the registered implementation, including a custom plugin directory
 
 
 def load_plugins(force=False):

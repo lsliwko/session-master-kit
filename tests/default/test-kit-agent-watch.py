@@ -98,6 +98,25 @@ class TestWatchdogLiveSigns(Fx):
 		self.assertIn("WATCHDOG", out)
 		self.assertIn("quietjob", out)
 
+	def test_snooze_silences_only_linked_quiet_agents(self):
+		"""The prompt hook still reports other quiet agents, and resumes on a progress state change."""
+		self.env["SESSION_MASTER_NO_TASK_LOOP"] = "1"
+		plugins = os.path.join(self.P, "session-master-kit", "plugins")
+		os.makedirs(plugins, exist_ok=True)
+		shutil.copy(os.path.join(ROOT, "examples", "plugins", "task_progress.py"), plugins)
+		self.run_k("claim", "tester")
+		rc, out = self.run_k("t-add", "--title", "Slow task", "Run checks")
+		self.assertEqual(rc, 0, out)
+		for job, args in (("slow", ["--task", "1"]), ("other", [])):
+			self.run_k("agent-add", "--from", "tester", job, "work", "--status", self.status(job, ["working"], age=7200), *args)
+		rc, out = self.run_k("t-snooze", "1", "3600")
+		self.assertEqual(rc, 0, out)
+		out = self.run_k("prompt-hook", stdin=PAYLOAD)[1]
+		self.assertIn("WATCHDOG: agent other", out)
+		self.assertNotIn("WATCHDOG: agent slow", out)
+		self.run_k("t-est", "1", "--state", "review")
+		self.assertIn("WATCHDOG: agent slow", self.run_k("prompt-hook", stdin=PAYLOAD)[1])
+
 	def test_recent_work_file_suppresses_the_nag(self):
 		"""Check: recent work file suppresses the nag."""
 		self.stalled_agent("filejob")

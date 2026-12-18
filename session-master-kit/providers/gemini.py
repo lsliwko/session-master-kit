@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 
 from provider_base import Provider
@@ -115,6 +116,186 @@ class GeminiProvider(Provider):
 	def hook_file(self, host):
 		"""Return the hook settings file of HOST: .gemini/settings.json for the Gemini CLI, HOOKS_FILE for Antigravity."""
 		return self._HOOK_HOST_FILES.get(host) or self.HOOKS_FILE
+
+	def agent_command(self, config, root, work, index, report, model=None, effort=None):
+		"""Use Antigravity's normal permission mode and a JSON response."""
+		args = ["agy", "--output-format", "json", "--add-dir", work, "--add-dir", index]
+		if model:
+			args += ["--model", model]
+		return args + self.effort_args(model, effort)
+
+	def _agent_resume(self, args, session, effort):
+		"""Address only the saved conversation."""
+		return args + ["--conversation", session] + self.effort_args(None, effort)
+
+	def _agent_extra(self, args, extra):
+		"""Refuse changes to default permissions, output protocol and conversation routing."""
+		for arg in extra:
+			flag = arg.split("=", 1)[0].lstrip("-")
+			if ("dangerously-skip-permissions" in arg or flag in
+			        ("", "mode", "settings", "permission-mode", "approval-mode", "yolo", "y", "model", "m",
+			         "effort", "output-format", "o", "print-timeout", "p", "prompt", "conversation", "resume")):
+				raise ValueError(f"unsupported agy launch option {arg!r} (default permissions only)")
+		return args + extra
+
+	@staticmethod
+	def _next_prompt(work):
+		"""Keep the original brief and each continuation in submission order."""
+		path = work / "prompt.md"
+		n = 0
+		while path.exists():
+			n += 1
+			path = work / f"prompt-{n}.md"
+		return path
+
+	@staticmethod
+	def _agent_json(raw):
+		"""Accept one response object, optionally preceded by progress lines."""
+		text = raw.decode("utf-8-sig").strip()
+		if not text.startswith("{"):
+			start = re.search(r"(?m)^[ \t]*\{", text)
+			if not start or text.startswith("["):
+				raise ValueError("missing response")
+			text = text[start.start():]
+		doc = json.loads(text)
+		if not isinstance(doc, dict) or not isinstance(doc.get("response"), str):
+			raise ValueError("missing response")
+		doc["response"].encode("utf-8")
+		if doc.get("model") is not None and not isinstance(doc["model"], str):
+			raise ValueError("invalid model")
+		cid = doc.get("conversation_id")
+		if cid is not None and (not isinstance(cid, str) or (cid and not re.fullmatch(r"\w[\w-]*", cid))):
+			raise ValueError("invalid conversation ID")
+		return doc
+
+	def _recover_session(self, work):
+		"""Read a saved response when a launcher exited before recording its conversation."""
+		path = work / "agy.json"
+		if not path.is_file():
+			return {}
+		doc = self._agent_json(path.read_bytes())
+		return dict(agent_id=doc.get("conversation_id"), observed_model=doc.get("model"))
+
+	@staticmethod
+	def _agent_quota(stats, quota, when):
+		"""Store the remaining balances separately for each billing window."""
+		for window in quota.get("windows") or [quota]:
+			labels = {"gemini-5h": "five_hour", "5h": "five_hour", "gemini-weekly": "weekly", "weekly": "weekly"}
+			key = labels.get(window.get("slot")) or labels.get(window.get("window"))
+			pct = window.get("remaining_pct")
+			if key and pct is not None:
+				stats[key + "_" + when] = pct
+				if when == "after" and key == "five_hour":
+					reset = window.get("resets_at")
+					print(f"Gemini 5h quota left: {pct:.2f}%" + (f" (refills {reset})" if reset else ""))
+
+	def _run_agent(self, args, root, env, prompt, report, log, status, kind, session, record, limit, check_quota):
+		"""Run bounded continuations under one deadline and return one combined usage record."""
+		pc = self.P.PC
+		deadline = time.monotonic() + limit * 60
+		stats = dict(tokens=None, commands=0, index_searches=0, greps=0, continued=0, status="UNFINISHED")
+		observed = {}
+		message = "Read the instructions in %s and carry them out. The job status file is %s." % (prompt, status)
+		if not pc.path_under(pc.path_key(status), pc.path_key(str(root))) and os.path.isdir(os.path.dirname(status)):
+			args += ["--add-dir", os.path.dirname(status)]
+		with log.open("wb") as output:
+			for attempt in range(4):
+				if attempt:
+					try:
+						check_quota(self.NAME)
+					except ValueError as exc:
+						print(exc, file=sys.stderr)
+						return 3, observed, stats
+					self.P.write_atomic(str(self._next_prompt(prompt.parent)), message.encode("utf-8"))
+				left = deadline - time.monotonic()
+				if left <= 0:
+					stats["status"] = "TIMEOUT"
+					return 124, observed, stats
+				cmd = args + ["-p", message, "--print-timeout", "%ds" % max(1, int(left))]
+				before = self._status_lines(status)
+				stats["continued"] = attempt
+				with subprocess.Popen(cmd, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+				                      stderr=subprocess.PIPE, **pc.group_kwargs()) as proc:
+					try:
+						record(worker_pid=proc.pid)
+						raw, errors = proc.communicate(timeout=max(0, deadline - time.monotonic()))
+					except subprocess.TimeoutExpired as exc:
+						pc.kill_tree(proc)
+						raw, errors = exc.output or b"", exc.stderr or b""
+						stats["status"] = "TIMEOUT"
+						print("agy: time limit reached, stopped process group", file=sys.stderr)
+					except BaseException:
+						pc.kill_tree(proc)
+						raise
+				stamp = os.urandom(6).hex()
+				for suffix, data in ((".err", errors), (".json", raw)):
+					path = log.with_suffix(suffix)
+					if path.is_file():
+						path.replace(path.with_name("agy-" + stamp + suffix))
+					self.P.write_atomic(str(path), data)
+				output.write(errors + raw + b"\n")
+				output.flush()
+				if stats["status"] == "TIMEOUT":
+					return 124, observed, stats
+				try:
+					doc = self._agent_json(raw)
+				except ValueError:
+					stats["status"] = "BROKEN_JSON"
+					print("agy: invalid JSON response", file=sys.stderr)
+					return proc.returncode or 1, observed, stats
+				answer = doc["response"]
+				cid = doc.get("conversation_id") or session
+				if cid:
+					if session and cid != session:
+						stats["status"] = "SESSION_MISMATCH"
+						print("agy: invalid or changed conversation ID", file=sys.stderr)
+						return 1, observed, stats
+					if not session:
+						args += ["--conversation", cid]
+					session = observed["agent_id"] = cid
+				self.P.write_atomic(str(report), answer.encode())
+				if isinstance(doc.get("model"), str) and doc["model"]:
+					observed["observed_model"] = doc["model"]
+				record(**observed)
+				usage = doc.get("usage")
+				if isinstance(usage, dict):
+					for key, field in (("tokens", "total_tokens"), ("commands", "commands"), ("tokens_in", "input_tokens"),
+					                   ("tokens_out", "output_tokens"), ("tokens_cached", "cache_read_tokens"),
+					                   ("tokens_thinking", "thinking_tokens")):
+						if type(usage.get(field)) is int and usage[field] >= 0:
+							stats[key] = (stats.get(key) or 0) + usage[field]
+				if proc.returncode not in (0, 3):
+					stats["status"] = "FAILED"
+					return proc.returncode, observed, stats
+				if not proc.returncode and str(doc.get("status")).upper() != "SUCCESS":
+					stats["status"] = "FAILED"
+					return 1, observed, stats
+				after = self._status_lines(status)
+				line = after[-1] if after and after != before else ""
+				if re.match(r"STATUS: (BLOCKED|HANDOFF|FAILED|PARTIAL|STOPPED|CANCELLED|PAUSED|WAITING)\b", line or ""):
+					stats["status"] = line.split()[1]
+					return 3, observed, stats
+				if not proc.returncode and answer.strip() and (re.match(r"STATUS: DONE\b", line or "") or (kind == "sweep" and after is None)):
+					stats["status"] = "SUCCESS"
+					return 0, observed, stats
+				if not session or attempt == 3:
+					break
+				message = ("Continue the unfinished job from %s. Read %s if present. Preserve completed work. "
+				           "End the status file with STATUS: DONE, BLOCKED or HANDOFF and return a report.") % (prompt, status)
+				print(f"agy: continuing unfinished job ({attempt + 1}/3)")
+		print(f"agy: unfinished job after {stats['continued']} continuations, work retained", file=sys.stderr)
+		return 3, observed, stats
+
+	@staticmethod
+	def _status_lines(path):
+		"""Require a fresh status declaration, even when progress touches a previous report."""
+		try:
+			with open(path, encoding="utf-8", errors="replace") as stream:
+				return [line.strip() for line in stream if line.lstrip().startswith("STATUS:")]
+		except FileNotFoundError:
+			return None
+		except OSError:
+			return []
 
 	# ---- quota ----
 
@@ -220,7 +401,7 @@ class GeminiProvider(Provider):
 			if frac is None:
 				continue
 			try:
-				rem_pct = round(max(0.0, min(100.0, float(frac) * 100.0)), 1)
+				rem_pct = round(max(0.0, min(100.0, float(frac) * 100.0)), 2)
 			except (TypeError, ValueError):
 				continue
 			used_pct = round(max(0.0, min(100.0, 100.0 - rem_pct)), 1)
@@ -293,7 +474,9 @@ class GeminiProvider(Provider):
 		parsed = None
 		try:
 			proc = subprocess.run([agy_bin, "usage", "--json"], capture_output=True, timeout=10, **self.P.PC.text_kwargs())
-			if proc.returncode == 0 and (proc.stdout or "").strip():
+			if quota._auth_error(getattr(proc, "stderr", ""), proc.stdout):
+				parsed = self.login_required("agy-usage")
+			elif proc.returncode == 0 and (proc.stdout or "").strip():
 				parsed = self._parse_agy_usage_json(quota, proc.stdout, now_ts)
 		except Exception:
 			parsed = None

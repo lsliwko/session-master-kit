@@ -108,6 +108,7 @@ class Provider(object):
 	TRANSCRIPT_EXCLUSIVE_OVERRIDE = False	# with only this provider's override set, discovery looks at this provider alone
 
 	# ---- quota ----
+	LOGIN_COMMAND = ""	# interactive sign-in command for a rejected account probe
 	QUOTA_SOURCE = ""	# source label of a quota answer that only carries a recovered note
 	QUOTA_HINT = ""	# self-test advice where to find this host's remaining allowance ("" = the generic advice)
 	QUOTA_UNKNOWN_LABEL = ""	# display label when the provider has no published percentage
@@ -557,6 +558,12 @@ class Provider(object):
 		return ""
 
 	# ---- quota (QUOTA = the provider_quota module, which holds the shared quota helpers) ----
+	def login_required(self, source):
+		"""Return a quota warning without copying any of the provider's error output."""
+		command = self.LOGIN_COMMAND or (self.BINS[0] if self.BINS else self.NAME)
+		return {"status": "login_required", "remaining_pct": None, "window": "", "resets_at": "", "source": source,
+		        "detail": f"Login expired or missing. Run `{command}` to sign in."}
+
 	def quota_live(self, quota, state_dir, config, now, force_refresh=False):
 		"""Return a live account quota answer that comes before manual overrides, or None."""
 		return None

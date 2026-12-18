@@ -89,8 +89,8 @@ def _answer_question(qid, answer, revision=None, *, close=False):
 		return False, "invalid question id"
 	if n <= 0:
 		return False, "question id must be positive"
-	text = answer.strip() if isinstance(answer, str) else ""
-	if not text:
+	text = answer if isinstance(answer, str) else ""
+	if not text.strip():
 		return False, "answer cannot be empty"
 	if len(text) > 4000:
 		return False, "answer exceeds 4000 chars"

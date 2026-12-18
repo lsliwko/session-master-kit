@@ -346,10 +346,10 @@ class Loop(Fx):
 		"""reconcile_owners leaves the task in_progress for a handoff and sets it idle after DONE."""
 		procs = os.path.join(self.T, "procs.json")
 		with open(procs, "w", encoding="utf-8") as f:
-			json.dump([self.agent], f)
+			json.dump([dict(self.agent, run_id="run")], f)
 		with contextlib.closing(sqlite3.connect(os.path.join(self.T, "p.db"), isolation_level=None)) as db:
 			self.tp._init_db(db)
-			self.tp.upsert_task_progress(db, 5, state="in_progress", actor=JOB, now=1000)
+			self.tp.upsert_task_progress(db, 5, state="in_progress", actor=JOB, origin="agent", owner_run="run", now=1000)
 			self.assertEqual(self.tp.reconcile_owners(db, procs, self.P, now=2000), [])
 			self.write("STATUS: DONE")
 			self.assertEqual(self.tp.reconcile_owners(db, procs, self.P, now=2000), [5])

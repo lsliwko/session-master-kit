@@ -81,8 +81,11 @@ ok(rd(Tk) == T_MD, "tasks view after the import is byte-identical to the source"
 ok("differs from the old file" not in err, "no 'differs' warning after the import")
 ok("extra sub-bullet line" in rd(Q) and "answer detail line" in rd(Q) and "result detail line" in rd(Tk), "extra lines of open and closed entries are kept")
 evs = [json.loads(l) for l in open(L, encoding="utf-8") if l.strip()]
-ok(sum(1 for e in evs if e.get("raw")) == 4 and not any(e.get("raw") for e in evs if e["id"] in (2, 4) and e["kind"] == "q"),
-   "only entries that events cannot rebuild carry the verbatim text")
+raw_ids = [(e["kind"], e["id"]) for e in evs if e.get("raw")]
+ok(sorted(raw_ids) == [("q", 1), ("t", 1), ("t", 3)],
+   "only entries that events cannot rebuild carry the verbatim text: %s" % raw_ids)
+ok(any(e["kind"] == "q" and e["id"] == 3 and e.get("text") == "yes\n- answer detail line" for e in evs),
+   "the answer event preserves the continuation line")
 rc, out, err = run(P, E, "q-asked", "1")
 ok(rc == 0 and "- Asked: 2026-01-01 (last: " in rd(Q) and "  - extra sub-bullet line" in rd(Q), "a later write on a verbatim open entry keeps its extra lines")
 rc, out, err = run(P, E, "q-add", "--title", "New", "Next?")

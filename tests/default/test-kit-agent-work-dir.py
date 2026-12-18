@@ -12,7 +12,7 @@ if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md"
 	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = os.path.realpath(tempfile.mkdtemp(prefix="kitwd-"))
 atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
-P = os.path.join(T, "proj")
+P = os.path.join(T, "proj-delta")
 shutil.copytree(SRC, P, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store"))
 ROOT = os.path.join(T, "agents")
 ST = os.path.join(T, "state")
@@ -58,8 +58,9 @@ ok(rc == 0 and not os.path.exists(os.path.join(ROOT, "t3-gamma")) and "work_dir"
 st = os.path.join(P, "docs", "agent-status", "delta.md")
 rc, out = run("agent-add", "--from", "boss", "delta", "what", "--status", st)
 ok(os.path.isdir(os.path.join(ROOT, "delta")) and entry("delta")["work_dir"] == os.path.join(ROOT, "delta"), "agent-add creates and records", out)
-rc, out = run("agent-add", "--from", "boss", "eps", "what", "--status", st.replace("delta", "eps"), "--no-work-dir")
+rc, out = run("agent-add", "--from", "boss", "eps", "what", "--status", os.path.join(os.path.dirname(st), "eps.md"), "--no-work-dir")
 ok(rc == 0 and "work_dir" not in entry("eps"), "agent-add --no-work-dir", out)
+ok(entry("eps")["status"] == os.path.join(P, "docs", "agent-status", "eps.md"), "status stays in the project when its path contains delta")
 # job names: whitespace, leading "-", "/" and ".." are refused with exit 2 (nothing registered, no folder)
 for bad in ("two words", "x --task 1", "-lead", "a/b", "a..b"):
 	rc, out = run("brief", bad, "--register-only")

@@ -131,7 +131,7 @@ def _edit_task(tid, title, description, changes=None):
 	if "est" in changes:
 		est = str(changes["est"]).strip()
 		try:
-			if shared.TP is None or len(est) > 30 or not est or shared.TP.parse_duration(est) > 2**63 - 1:
+			if not callable(getattr(shared.TP, "parse_duration", None)) or len(est) > 30 or not est or shared.TP.parse_duration(est) > 2**63 - 1:
 				return False, "Enter an estimate such as 30m or 2h"
 		except (ValueError, OverflowError):
 			return False, "Invalid estimate"
@@ -210,7 +210,6 @@ def _prioritize_task(tid):
 					sys.executable, "-I", master_py, "t-est", str(n),
 					"--importance", nxt,
 					"--by", "dashboard",
-					"--note", f"Prioritized from dashboard ({cur} -> {nxt})",
 				],
 				cwd=shared.M.PROJECT, env=env, capture_output=True, **shared.PC.text_kwargs(), timeout=20,
 			)
@@ -267,35 +266,20 @@ def _start_task(tid):
 	master_py = os.path.join(shared.KIT_DIR, "master.py")
 	warnings = []	# steps that failed without stopping the start
 
-	if shared.TP is not None:
-		try:
-			proc = subprocess.run(
-				[
-					sys.executable, "-I", master_py, "t-est", str(n),
-					"--state", "in_progress",
-					"--by", "dashboard",
-					"--note", "Started from dashboard",
-				],
-				cwd=shared.M.PROJECT, env=env, capture_output=True, **shared.PC.text_kwargs(), timeout=20,
-			)
-		except Exception as ex:
-			return False, {"error": f"failed to start task: {ex}"}
-		if proc.returncode != 0:
-			return False, {"error": (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()}
-
+	# The committed status event drives the progress callback. Never pre-start a held task in SQLite.
 	try:
 		p_st = subprocess.run(
 			[sys.executable, "-I", master_py, "t-status", str(n), "doing: started from dashboard"],
 			cwd=shared.M.PROJECT, env=env, capture_output=True, **shared.PC.text_kwargs(), timeout=20,
 		)
-		if p_st.returncode != 0 and shared.TP is None:
-			return False, {"error": (p_st.stderr or p_st.stdout or f"exit {p_st.returncode}").strip()}
-		if p_st.returncode != 0:
-			warnings.append("ledger status not updated: " + (p_st.stderr or p_st.stdout or f"exit {p_st.returncode}").strip())
-	except Exception as ex:
-		if shared.TP is None:
-			return False, {"error": f"failed to update task status: {ex}"}
-		warnings.append(f"ledger status not updated: {ex}")
+	except subprocess.TimeoutExpired:
+		return False, {"error": f"T{n} start timed out. Check its status before retrying."}
+	except OSError as ex:
+		return False, {"error": f"failed to update task status: {ex}"}
+	if p_st.returncode:
+		return False, {"error": (p_st.stderr or p_st.stdout or f"exit {p_st.returncode}").strip()}
+	if shared.TP is not None and task_tokens._load_task_progress_db()[0].get(n, {}).get("state") != "in_progress":
+		warnings.append(f"Status saved. Check progress before retrying t-est {n} --state in_progress")
 
 	ov_bits = []
 	if task.get("override_provider"):

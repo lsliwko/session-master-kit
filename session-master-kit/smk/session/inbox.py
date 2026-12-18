@@ -1,4 +1,7 @@
 """The master inbox: posts, cursor, acknowledge and collapse."""
+import base64
+import hashlib
+import json
 import os
 import re
 import sys
@@ -20,9 +23,149 @@ _INBOX_WARNED = set()
 ANSWER_REMINDER_REPEAT_SECONDS = 6 * 60 * 60
 
 
-def read_inbox():
-	"""Posts (one JSON object per line) + the ack cursor. 10.8.1: a corrupt line (interrupted post) becomes a placeholder post with a
-	one-time warning, so post numbers and the cursor stay aligned and inbox/claim/archive-state keep working."""
+def _offset():
+	"""Number of archived posts. Unread posts are contiguous above the physical cursor plus this offset."""
+	try:
+		with locking._open_retry(master_lock.INBOX + ".offset") as f:
+			value = int(f.read())
+	except FileNotFoundError:
+		return 0
+	except ValueError:
+		raise KitError("Invalid inbox archive offset.") from None
+	if value < 0:
+		raise KitError("Invalid inbox archive offset.")
+	return value
+
+
+def _cursor():
+	"""Return the number of acknowledged rows in the live file."""
+	try:
+		with locking._open_retry(master_lock.CURSOR) as f:
+			return int(f.read().strip() or 0)
+	except (FileNotFoundError, ValueError):
+		return 0
+
+
+def _append_at(path, start, data):
+	"""Complete an archive append at its recorded byte offset, including a partially written last row."""
+	with open(path, "a+b") as f:
+		if f.seek(0, 2) < start:
+			raise KitError("Inbox archive is shorter than its recorded position.")
+		if start:
+			f.seek(start - 1)
+			if f.read(1) != b"\n":
+				data = b"\n" + data
+		f.seek(start)
+		tail = f.read(len(data) + 1)
+		if not data.startswith(tail):
+			raise KitError("Inbox archive changed during recovery.")
+		if len(tail) < len(data):
+			f.write(data[len(tail):])
+		f.flush()
+		os.fsync(f.fileno())
+
+
+def _finish_archive(plan):
+	"""Replay a durable archive plan under GUARD. Renaming the staged file consumes the commit marker.
+
+	The cursor changes only after staging. With the new cursor, a missing stage proves replacement
+	even if later arrivals have recreated the original inbox byte for byte.
+	"""
+	path = master_lock.INBOX
+	stage = path + ".staged"
+	cur = _cursor()
+	if cur not in (plan["old_cursor"], plan["new_cursor"]):
+		raise KitError("Inbox cursor changed during archive recovery.")
+	kept = base64.b64decode(plan["kept"], validate=True)
+	with locking._open_retry(path, "rb") as f:
+		live = f.read()
+	if cur == plan["old_cursor"] or os.path.exists(stage):
+		size = plan["size"]
+		if hashlib.sha256(live[:size]).hexdigest() != plan["sha256"]:
+			raise KitError("Inbox changed during archive recovery.")
+		folder = os.path.join(os.path.dirname(path), "archive")
+		os.makedirs(folder, exist_ok=True)
+		for name, start, rows in plan["appends"]:
+			if not re.fullmatch(r"(?:damaged-inbox-lines|master-inbox-\d{4}-\d{2})\.jsonl", name):
+				raise KitError("Invalid inbox archive destination.")
+			_append_at(os.path.join(folder, name), start, base64.b64decode(rows, validate=True))
+		# A writer may have completed a cut line before appending its first new post.
+		tail = live[size:]
+		if live[size - 1:size] != b"\n" and tail.startswith(b"\n"):
+			tail = tail[1:]
+		P.write_atomic(stage, kept + tail)
+		P.write_atomic(master_lock.CURSOR, str(plan["new_cursor"]))
+		P.replace_retry(stage, path)
+	elif not live.startswith(kept):
+		raise KitError("Compacted inbox changed during archive recovery.")
+	P.write_atomic(path + ".offset", str(plan["offset"]))
+	P.unlink_retry(path + ".pending")
+
+
+def recover_archive(locked=False, dry_run=False):
+	"""Finish an interrupted archive before using the inbox. A dry run leaves all files untouched."""
+	pending = master_lock.INBOX + ".pending"
+	if not locked:
+		if os.path.exists(pending):
+			with open(master_lock.GUARD, "a+") as g:
+				locking.lock_ex(g)
+				recover_archive(locked=True, dry_run=dry_run)
+		return
+	status, plan, why = PC.state_files().load_json(pending, dict)
+	if status == "missing":
+		return
+	if dry_run:
+		raise KitError("Inbox archive recovery is pending. Run inbox before the dry run.")
+	if status != "ok":
+		raise KitError("Cannot read the inbox archive plan: " + why)
+	try:
+		_finish_archive(plan)
+	except (KeyError, ValueError, TypeError) as ex:
+		raise KitError("Invalid inbox archive plan.") from ex
+
+
+def archive_posts(groups, kept, old_cursor, new_cursor):
+	"""Record the exact monthly appends and compacted rows before changing any inbox data under GUARD."""
+	path = master_lock.INBOX
+	with locking._open_retry(path, "rb") as f:
+		raw = f.read()
+	sf = PC.state_files()
+	damaged = [line for _, p, line in sf.parse_jsonl(raw, sf.is_object) if p is None]
+	folder = os.path.join(os.path.dirname(path), "archive")
+	batches = [(os.path.join(folder, "master-inbox-%s.jsonl" % ym), groups[ym]) for ym in sorted(groups)]
+	files = [dest for dest, _ in batches]
+	if damaged:
+		batches.insert(0, (os.path.join(folder, "damaged-inbox-lines.jsonl"), damaged))
+
+	def encode(rows):
+		"""Keep the exact bytes, including invalid UTF-8 in damaged rows."""
+		data = b"".join((r if isinstance(r, bytes) else json.dumps(r, ensure_ascii=False).encode("utf-8")) + b"\n" for r in rows)
+		return base64.b64encode(data).decode("ascii")
+
+	appends = []
+	for dest, rows in batches:
+		try:
+			start = os.path.getsize(dest)
+		except FileNotFoundError:
+			start = 0
+		appends.append([os.path.basename(dest), start, encode(rows)])
+	plan = {"old_cursor": old_cursor, "new_cursor": new_cursor, "offset": _offset() + sum(map(len, groups.values())),
+	        "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest(), "kept": encode(kept), "appends": appends}
+	sf.write_json(path + ".pending", plan)
+	_finish_archive(plan)
+	return files
+
+
+def read_inbox(locked=False, dry_run=False):
+	"""Read posts and their physical cursor together. Keep corrupt lines as numbered placeholders."""
+	if not locked:
+		if not os.path.exists(master_lock.INBOX):
+			return [], 0
+		with open(master_lock.GUARD, "a+") as g:
+			locking.lock_ex(g)
+			return read_inbox(locked=True, dry_run=dry_run)
+	recover_archive(locked=True, dry_run=dry_run)
+	offset = _offset()
 	posts = []
 	sf = PC.state_files()
 	for i, p, raw in sf.read_jsonl(master_lock.INBOX, sf.is_object, errors="replace"):
@@ -34,13 +177,9 @@ def read_inbox():
 			p = {"ts": "", "from": "?", "pid": None, "text": "(unreadable post, inbox line %d)" % i, "corrupt": True, "raw": l[:2000]}
 		if home.PROJECTS:
 			p.setdefault("project_id", "home")
+		p.setdefault("inbox_id", offset + len(posts) + 1)
 		posts.append(p)
-	try:
-		with locking._open_retry(master_lock.CURSOR) as f:
-			cur = int(f.read().strip() or 0)
-	except Exception:
-		cur = 0
-	return posts, cur
+	return posts, _cursor()
 
 
 def post(sender, text, to=None, quiet=False, project_id=None, answer_id=None):
@@ -59,9 +198,11 @@ def post(sender, text, to=None, quiet=False, project_id=None, answer_id=None):
 		entry["answer_id"] = answer_id
 	with open(master_lock.GUARD, "a+") as g:
 		locking.lock_ex(g)
+		recover_archive(locked=True)
+		offset = _offset()
 		PC.state_files().append_jsonl(master_lock.INBOX, [entry], ensure_ascii=False)	# a cut last line (writer killed mid-append) does not swallow this post
 		with open(master_lock.INBOX, "rb") as cf:	# bytes: one invalid UTF-8 byte must not fail the post after it is stored
-			n = cf.read().count(b"\n")
+			n = offset + sum(1 for line in cf if line.strip())
 	try:
 		lock = master_lock.live_lock()
 	except OSError:	# the post is stored: a busy lock must not make the caller post it again
@@ -111,7 +252,7 @@ def inbox_collapse(unread, full=False, lock=None):
 def inbox(recipient=None, full=False):
 	"""Print the unread inbox posts (optionally only those for RECIPIENT; FULL shows whole texts)."""
 	posts, cur = read_inbox()
-	unread = list(enumerate(posts[cur:], cur + 1))
+	unread = [(p["inbox_id"], p) for p in posts[cur:]]
 	if recipient:
 		unread = [(i, e) for i, e in unread if e.get("to") == recipient]
 	own, lines = inbox_collapse(unread, full, master_lock.read_lock())
@@ -122,7 +263,7 @@ def inbox(recipient=None, full=False):
 		print(l)
 	if own:
 		print(f"({own} own post(s) skipped; inbox --full shows all)")
-	print(home.msg("inbox_act", n=len(posts)))
+	print(home.msg("inbox_act", n=posts[-1]["inbox_id"]))
 
 
 def ack(n):
@@ -134,7 +275,8 @@ def ack(n):
 		owner = master_lock.master_blocks(me, locked=True)
 		if owner:
 			raise KitError(f"BLOCKED (master lock): inbox ack is master-only. Master is {owner}.")
-		posts, cur = read_inbox()
-		n = max(cur, min(n, len(posts)))
-		P.write_atomic(master_lock.CURSOR, str(n))	# 10.8.1: fsync + replace_retry
-	print(f"handled up to #{n}; unread {len(posts) - n}")
+		posts, cur = read_inbox(locked=True)
+		offset = _offset()
+		cur = max(cur, min(n - offset, len(posts)))
+		P.write_atomic(master_lock.CURSOR, str(cur))	# 10.8.1: fsync + replace_retry
+	print(f"handled up to #{cur + offset}; unread {len(posts) - cur}")

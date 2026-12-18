@@ -54,6 +54,13 @@ M = tkit.load_path("smk_rollback_master", str(V1 / "master.py"), register=True)
 check = M._submod("install_check")
 sys.stdin = open(os.devnull)	# a hook script without a guard reads its event while it loads
 ok(check.load_modules(str(V1)) == [], "every module of a good kit loads")
+out = subprocess.check_output([sys.executable, "-I", str(V1 / "install_check.py"), str(V1)],
+                              stdin=subprocess.DEVNULL, cwd=T, env=ENV, timeout=60)
+ok(json.loads(out) == [], "the standalone installer check loads a clean package and prints only JSON")
+probe = ("import sys, json; sys.path.insert(0, sys.argv[1]); import install_check; "
+         "print(json.dumps(install_check.package_files(sys.argv[1])))")
+out = subprocess.check_output([sys.executable, "-I", "-c", probe, str(V1)], cwd=T, env=ENV, timeout=60)
+ok(json.loads(out) == check.package_files(str(V1)), "a cold import exposes the same installer checks as the master")
 loose = T / "loose"
 (loose / "providers").mkdir(parents=True)
 (loose / "master.py").write_text("X = 1\n")

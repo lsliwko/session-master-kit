@@ -8,6 +8,15 @@ from smk.cli import options
 from smk.cli import table
 
 
+def _message_text(args, literal=()):
+	"""Decode literal backslash-n only when requested, leaving ordinary paths alone."""
+	expand = "--newlines" in args
+	if expand:
+		args.remove("--newlines")
+	text = " ".join([*args, *literal])
+	return text.replace(r"\n", "\n") if expand else text
+
+
 def cmd_q_add(name, args):
 	"""q-add --title T [options] "QUESTION": add an open question to the questions file."""
 	usage = ('usage: master.py q-add --title "short title" [--board B] [--where "x,y"] [--asked YYYY-MM-DD] [--default a|TEXT] [--supersedes N]\n'
@@ -23,7 +32,8 @@ def cmd_q_add(name, args):
 		kw["all_pictures"] = True
 	pv = {k: options._opt(args, "--" + k, usage=usage) for k in ("task", "agent", "session", "model", "source", "category", "blocks", "batch")}	# 10.2.0
 	project = options._opt(args, "--project", usage=usage)	# 10.9.0: validated by q_add
-	if not args or not kw.get("title") or args[0].startswith("-"):
+	question = _message_text(args)
+	if not args or not kw.get("title") or (args[0].startswith("-") and not args[0].startswith("- ")):
 		sys.exit(options.missing_args_text(usage, kw.get("title"), args, "question text"))
 	if kw.get("supersedes"):
 		try:
@@ -37,7 +47,7 @@ def cmd_q_add(name, args):
 	        "model": pv["model"], "source": pv["source"], "category": pv["category"],
 	        "blocks": _submod("ledger").parse_tasks(pv["blocks"]) if pv["blocks"] else None}
 	kw["pictures"] = pictures
-	_submod("ledger").q_add(" ".join(args), prov=prov, batch=pv["batch"], project=project, **{k: v for k, v in kw.items() if v})
+	_submod("ledger").q_add(question, prov=prov, batch=pv["batch"], project=project, **{k: v for k, v in kw.items() if v})
 
 
 def cmd_q_picture(name, args):
@@ -50,11 +60,14 @@ def cmd_q_edit(name, args):
 	import argparse
 	parser = argparse.ArgumentParser(prog="master.py q-edit", add_help=False, allow_abbrev=False)
 	parser.add_argument("number", metavar="N")
+	parser.add_argument("--newlines", action="store_true")
 	for flag, label in (("title", "T"), ("default", "D"), ("project", "NAME"), ("text", "QUESTION")):
 		parser.add_argument("--" + flag, metavar=label)
 	parser.add_argument("--picture", metavar="PATH", action="append", default=[], dest="pictures")
 	parser.add_argument("--add-picture", metavar="PATH", action="append", default=[], dest="add_pictures")
 	fields = vars(parser.parse_args(args))
+	if fields.pop("newlines") and fields["text"] is not None:
+		fields["text"] = fields["text"].replace(r"\n", "\n")
 	number = fields.pop("number")
 	if not re.fullmatch(r"[Qq]?[0-9]+", number) or all(value in (None, []) for value in fields.values()):
 		parser.error("provide a question number and at least one field to edit")
@@ -80,9 +93,10 @@ def cmd_q_chat(name, args):
 		args.remove("--ask")
 	if default is not None and not ask:
 		sys.exit("--default requires q-reply --ask.")
+	text = _message_text(args, literal)
 	if any(x.startswith("--") for x in args):
 		sys.exit(f"Unknown option for {name}. Use -- before literal text.")
-	_submod("ledger").chat_write("reply" if n else "ask", n, " ".join(args + literal), project, topic=topic, ask=ask, default=default, pictures=pictures)
+	_submod("ledger").chat_write("reply" if n else "ask", n, text, project, topic=topic, ask=ask, default=default, pictures=pictures)
 
 
 def cmd_q_read(name, args):
@@ -154,7 +168,7 @@ def cmd_q_answer(name, args):
 		args, literal = args[:cut], args[cut + 1:]
 	date = options._opt(args, "--date")
 	atype = _submod("ledger").check_choice(options._opt(args, "--type"), _submod("ledger").ANSWER_TYPES, "--type")	# 10.2.0
-	text = " ".join(args[1:] + literal)
+	text = _message_text(args[1:], literal)
 	if not text.strip() or not args:
 		sys.exit("usage: master.py q-answer N [--date D] [--type T] [--] ANSWER TEXT")
 	_submod("ledger").q_answer(checks.item_number(args[0]), text, date, atype)
@@ -199,9 +213,10 @@ def cmd_reopen(name, args):
 		return
 	if k == "q" and args:
 		default = options._opt(args, "--default")
+		text = _message_text(args)
 		if not args or any(x.startswith("--") for x in args):
 			sys.exit('usage: master.py q-reopen N [--default TEXT] [--picture PATH ...] "DETAILS"')
-		_submod("ledger").item_reopen(k, n, reason, note, text=" ".join(args), default=default, pictures=pictures)
+		_submod("ledger").item_reopen(k, n, reason, note, text=text, default=default, pictures=pictures)
 		return
 	if args:
 		sys.exit(f"usage: master.py {name} N [--reason {'|'.join(_submod('ledger').REWORK_REASONS)}] [--note TEXT]")
@@ -227,7 +242,7 @@ def cmd_ledger_field(name, args):
 
 def cmd_report(name, args):
 	"""report [--daily|--weekly|--monthly|--days D] [--by X] [--metric M] [--top N] [--md]: what consumes tokens, time and spend."""
-	_submod("reporting").report_cmd(args)
+	_submod("reporting").report_cmd(args, lambda *rows: _submod("dashboard_metrics").cohort_runs(*rows))
 
 
 def cmd_ledger_stats(name, args):

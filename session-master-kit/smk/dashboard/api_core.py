@@ -71,13 +71,22 @@ def _provider_list():
 	return [{"id": pid, "label": provider_limits._PROVIDER_LABELS.get(pid) or pid} for pid in registered_providers()]
 
 
+def _retire_snapshots():
+	"""Retire both responses and the live reader lock together under the memo lock."""
+	_MEMO["snap"] = _MEMO["live"] = None
+	_MEMO["live_lock"] = threading.Lock()
+	_MEMO["writes"] = snapshot_cache.invalidate_sources()
+
+
 def _check_ledger():
 	"""Discard both snapshots after a CLI write. Called with the memo lock held, before starting a read."""
-	stamp = snapshot_cache._file_sig(shared.ledger.ledger_path(), shared.ledger.q_path(), shared.ledger.t_path(), shared.submod("question_topics").state_path())
+	db = os.path.join(shared.M.STATE, "plugins", "task_progress", "task_progress.db")
+	stamp = snapshot_cache._file_sig(shared.ledger.ledger_path(), shared.ledger.q_path(), shared.ledger.t_path(),
+	                               shared.submod("question_topics").state_path(), shared.M.PROCS, db, db + "-wal",
+	                               os.path.join(shared.M.STATE, "task-overrides.json"), os.path.join(shared.M.STATE, "task-priorities.json"))
 	if stamp != _MEMO.get("ledger"):
 		_MEMO["ledger"] = stamp
-		_MEMO["snap"] = _MEMO["live"] = None
-		_MEMO["writes"] += 1
+		_retire_snapshots()
 
 
 def _memo(name, at):
@@ -93,10 +102,11 @@ def _snapshot():
 		snap, live, writes = _memo("snap", "at"), _memo("live", "live_at"), _MEMO["writes"]
 	if snap is not None:
 		return snap
-	if live is None:
-		snap = snapshot.shared_snapshot()
-	else:	# the computation joined here can be older than the live part: the live values win
-		snap = dict(snapshot.shared_snapshot(live), **{k: v for k, v in live.items() if k not in ("context", "generated_at") and not k.startswith("_")})
+	with snapshot_cache.generation(writes):
+		if live is None:
+			snap = snapshot.shared_snapshot()
+		else:
+			snap = dict(snapshot.shared_snapshot(live), **{k: v for k, v in live.items() if k not in ("context", "generated_at") and not k.startswith("_")})
 	with _MEMO["lock"]:
 		if _MEMO["writes"] == writes:	# a write that ran meanwhile makes this snapshot stale: do not keep it
 			_MEMO["snap"], _MEMO["at"] = snap, time.time()
@@ -106,23 +116,28 @@ def _snapshot():
 def _live_snapshot():
 	"""The quick part of the snapshot (LIVE_PANELS and single tasks or questions need no more), reused like _snapshot(); never waits
 	for a statistics computation."""
-	with _MEMO["live_lock"]:	# requests that arrive together share one collection
+	while True:
 		with _MEMO["lock"]:
 			_check_ledger()
-			snap, writes = _memo("snap", "at") or _memo("live", "live_at"), _MEMO["writes"]
-		if snap is None:
-			snap = snapshot_live.live_snapshot()
+			lock = _MEMO["live_lock"]
+		with lock:
 			with _MEMO["lock"]:
-				if _MEMO["writes"] == writes:
-					_MEMO["live"], _MEMO["live_at"] = snap, time.time()
-	return snap
+				if lock is not _MEMO["live_lock"]:
+					continue
+				snap, writes = _memo("snap", "at") or _memo("live", "live_at"), _MEMO["writes"]
+			if snap is None:
+				with snapshot_cache.generation(writes):
+					snap = snapshot_live.live_snapshot()
+				with _MEMO["lock"]:
+					if _MEMO["writes"] == writes:
+						_MEMO["live"], _MEMO["live_at"] = snap, time.time()
+			return snap
 
 
 def _invalidate():
 	"""Drop the reused snapshots after a write so the next read shows the change."""
 	with _MEMO["lock"]:
-		_MEMO["snap"] = _MEMO["live"] = None
-		_MEMO["writes"] += 1
+		_retire_snapshots()
 
 
 def version_of(data):

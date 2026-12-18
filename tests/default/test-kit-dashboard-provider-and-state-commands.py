@@ -64,7 +64,7 @@ class DashboardCommands(unittest.TestCase):
 		other.write_text("broken")
 		self.addCleanup(other.unlink)
 		meta = {"data": {"project_key": CLI.PC.folder_key(str(PROJECT))}}
-		with patch.object(CLI, "_port_open", return_value=True), patch.object(CLI.PC, "pid_alive", return_value=True), \
+		with patch.object(CLI, "_port_open", return_value=True), patch.object(CLI.PC, "pid_alive", return_value=True) as alive, \
 		     patch.object(CLI.PC, "command_line_of", return_value="dashboard.py") as command, \
 		     patch.object(CLI.PC, "terminate") as stop, patch.object(CLI.subprocess, "Popen") as spawn, \
 		     patch.object(CLI.urllib.request, "urlopen", side_effect=lambda *a, **k: io.BytesIO(json.dumps(meta).encode())):
@@ -76,9 +76,11 @@ class DashboardCommands(unittest.TestCase):
 			self.assertEqual(CLI.cmd_dashboard(["--stop", "--port", "8101"]), 1)
 			self.assertFalse(record.exists())
 			meta["data"]["project_key"] = CLI.PC.folder_key(str(PROJECT))
-			record.write_text("42")
-			command.return_value = "other.py"
-			self.assertEqual(CLI.cmd_dashboard(["--stop", "--port", "8101"]), 1)
+			for pid, live, cmd in ((42, True, "other.py"), (42, True, "/other/dashboard.py"),
+			                       (42, None, D.__file__), (42, False, D.__file__), (-1, True, D.__file__)):
+				record.write_text(str(pid))
+				alive.return_value, command.return_value = live, cmd
+				self.assertEqual(CLI.cmd_dashboard(["--stop", "--port", "8101"]), 1)
 			stop.assert_not_called()
 			spawn.assert_not_called()
 
@@ -92,7 +94,7 @@ class DashboardCommands(unittest.TestCase):
 			self.assertEqual(CLI.cmd_dashboard(["--port", "8102"]), 0)
 			self.assertEqual(spawn.call_args.args[0][-2:], ["--port", "8102"])
 			with patch.object(CLI.PC, "terminate") as stop, patch.object(CLI.PC, "pid_alive", return_value=True), \
-			     patch.object(CLI.PC, "command_line_of", return_value="dashboard.py"), patch.object(CLI, "_port_open", return_value=False):
+			     patch.object(CLI.PC, "command_line_of", return_value=spawn.call_args.args[0][2]), patch.object(CLI, "_port_open", return_value=False):
 				self.assertEqual(CLI.cmd_dashboard(["--stop"]), 0)
 				stop.assert_called_once_with(72)
 				self.assertEqual(CLI.cmd_dashboard(["--stop"]), 1)

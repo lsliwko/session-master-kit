@@ -116,6 +116,8 @@ Question picture entries carry a numeric `index`, file `name`, `available` flag 
 
 Question messages also carry ordered `parts` for display. Each part has plain `text` and eligible local links include a `reference` for the open request. Render labels as text. The original `text` on the message is unchanged.
 
+Question rows and details include `display_question` when the panel text differs from `question`. Use `display_question` if present and `question` otherwise. Panel text and message parts use bullet characters for list markers and place labelled options on separate lines. Render both as plain text with whitespace preserved.
+
 Panel specs: `context`, `efficiency`, `providers`, `task-groups`, `agents`, `models`, `activities`, `tasks`, `questions`, `notes`,
 `processes`, `locks`, `savings`, `sqlite`, `refusals`, `test-timings`, and `usage:<range>:<provider>` (same data as `GET /usage/tokens`). Versions are
 content hashes, so a client that sends its known versions gets only the panels that changed. Reads within 2 seconds share one
@@ -169,7 +171,9 @@ agent elapsed and active time, last updater), `models` `[{label, strong, title}]
 model with its tier, `strong` for top/deep tiers), `tokens` `{label, title}` or null (e.g. "1k tok (~$0.01)", "~" for
 session estimates), `chips` (quality and complexity). A held task has `state` `paused`, `prerelease` (DONE, PRE-RELEASE) or `postrelease` (PAUSED (POST-RELEASE), paused until the next release; `parts` reads "Paused (post-release)"); all three are resumable with `POST /tasks/{id}/resume`.
 
-The Tasks panel includes `task_loop` when supported by the installed plugin. It reports the configured `max_parallel` (0 for unlimited), its display `label`, a `reason` when checks are skipped, and current start and wait `hints`. When `task_loop.recurring` is configured it also carries `recurring`: one `{id, title, state ("on"/"off"), last, task (open task number or null), post (inbox post number of an unread question-review nudge or null), next (epoch or null), next_text, due, why}` per entry; the key is absent otherwise.
+The `has_task_progress` flag requires a loaded `task_progress` plugin that registered `t-est` and provides `compute_view`. A database left behind by a disabled plugin supplies no progress data. Task and question reads leave the progress database unchanged. When a dashboard write invalidates a snapshot, later requests collect fresh data independently of earlier pending requests. The server publishes agent output and compaction sources together after a successful collection.
+
+The Tasks panel includes `task_loop` when supported by the enabled plugin. A disabled plugin may instead return a disabled reason with empty hints. The optional `warnings` array contains task loop diagnostics, including blocked progress without a reason. It reports the configured `max_parallel` (0 for unlimited), its display `label`, a `reason` when checks are skipped, and current start and wait `hints`. When `task_loop.recurring` is configured it also carries `recurring`: one `{id, title, state ("on"/"off"), last, task (open task number or null), post (inbox post number of an unread question-review nudge or null), next (epoch or null), next_text, due, why}` per entry; the key is absent otherwise.
 
 Usage series rows: `{label, epoch, input, cache_creation, output, cache_read, fresh, requests}`; buckets are 15 minutes (24h
 with quarter-hour data), 1 hour or 1 day. Heatmap: `rows` (day labels, newest first) and `cells` `[hour, row, fresh, all, requests]`.
@@ -234,11 +238,13 @@ or `python3 -I session-master-kit/doc-search.py index`. The two indexes can be u
 
 | REST endpoint | MCP tool | Parameters and result |
 |---|---|---|
-| `GET /index/code` | `search_code` | REST `q` and MCP `query` take the search text, symbol, class or outline file. `op` defaults to `q` and also accepts `def`, `outline`, `callers`, `callees`, `uses`, `hier`, `show` and `refs`. |
-| `GET /index/docs` | `search_docs` | REST `q` and MCP `query` take the search text. `op` defaults to `q`. For `op=section`, supply `file` and use `q` or `query` for the heading. |
+| `GET /index/code` | `search_code` | REST `q` and MCP `query` take the search text, symbol, class or outline file. `op` defaults to `q` and also accepts `def`, `outline`, `callers`, `callees`, `uses`, `hier`, `show`, `refs`, `writers` and `local`. For Java `writers`, `no_init=true` excludes initializers. Use a boolean in MCP. |
+| `GET /index/docs` | `search_docs` | REST `q` and MCP `query` take the search text. `op` defaults to `q`. For `section`, supply `file` and use the query for the heading. For `toc` or `usage`, use the query for the project-relative file. Use `tool`, `decision` or `local` for catalog searches. Only `decision` accepts `since=YYYY-MM-DD` (inclusive). |
 | `GET /index/{code\|docs}/status` | | `{index, files, age_seconds, stale}`. Age is measured from the last full scan. The CLI considers it stale after 15 seconds. |
 | `POST /index/{code\|docs}/update` | | Body contains `server_id` and optionally `paths` (1–100 files). Returns `{index, changed, reused, removed}` after the incremental scan. |
 
+For `op=local`, supply `adapter` with a name configured in that project's [query allowlist](INSTRUCTIONS.md#project-catalog).
+Index updates count each catalog source role separately. Status counts primary index files.
 REST queries and MCP calls with search options read a committed snapshot like the CLI with `--no-index`, even during an update.
 MCP calls with only `query` use the CLI's automatic refresh behavior and trim surrounding whitespace from the output.
 The REST JSON envelope contains `data.index`, `data.op`, the CLI result count in `data.count` and CLI output in `data.text`. Counts include matches omitted

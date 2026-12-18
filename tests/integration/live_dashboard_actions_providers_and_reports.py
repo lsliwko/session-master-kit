@@ -339,6 +339,23 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 		with open(quota_path, "w", encoding="utf-8") as qf:
 			json.dump(original_quota_overrides, qf)
 
+		# A rejected account request supersedes both the successful cache and the old rollout.
+		fake_provider(no_codex, "codex",
+		              "import json, sys\n"
+		              "for line in sys.stdin:\n"
+		              " m=json.loads(line)\n"
+		              " if 'id' not in m: continue\n"
+		              " reply={'result':{}} if m['id']==1 else {'error':{'message':'HTTP 401 token_expired'}}\n"
+		              " print(json.dumps(dict(reply, id=m['id'])), flush=True)\n")
+		rejected = self.run_kit("provider_quota.py", "check", "gpt", "--refresh", "--json", env_extra=env_c)
+		self.assertEqual(rejected.returncode, 2, rejected.stdout + rejected.stderr)
+		self.assertIsNone(json.loads(rejected.stdout)["quota"]["remaining_pct"])
+		for args in (("brief", "blocked-job", "--provider", "gpt", "--no-register"),
+		             ("agent-run", "blocked-job", quota_path, "--provider", "codex")):
+			result = self.run_kit("master.py", *args, env_extra=env_c)
+			self.assertNotEqual(result.returncode, 0)
+			self.assertIn("codex login", result.stderr + result.stdout)
+
 		# 4. Enable multi-provider (claude, gemini, gpt) -> main-context-hook must emit QUOTA SKIP for claude & QUOTA LOW for gemini
 		with open(os.path.join(self.state, "general-settings.json"), "w", encoding="utf-8") as gf:
 			json.dump({
@@ -356,6 +373,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 		self.assertIn("claude (1% weekly left)", r_hook.stdout)
 		self.assertIn("QUOTA LOW WARNING", r_hook.stdout)
 		self.assertIn("gemini (12% daily left)", r_hook.stdout)
+		self.assertIn("codex login", r_hook.stdout)
 
 		# 5. Dashboard /api/v2 provider quota & thresholds persistence
 		sock = socket.socket()
@@ -374,7 +392,12 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 				except Exception:
 					time.sleep(0.1)
 
-			claude_row = next(r for r in v2_data(port, "/panels/providers", timeout=15 if os.name == "nt" else 3)["providers"] if r["id"] == "claude")
+			panel = v2_data(port, "/panels/providers", timeout=15 if os.name == "nt" else 3)
+			gpt_row = next(r for r in panel["providers"] if r["id"] == "gpt")
+			self.assertFalse(gpt_row["quota_view"]["known"])
+			self.assertIn("codex login", " ".join(gpt_row["quota_view"]["details"]))
+			self.assertIn("codex login", " ".join(panel["settings"]["quota_warnings"]))
+			claude_row = next(r for r in panel["providers"] if r["id"] == "claude")
 			self.assertIn("99% used", claude_row["quota_view"]["label"])
 
 			code, body = v2_call(port, "PATCH", "/settings", {
@@ -1345,10 +1368,10 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 		self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
 		st1 = json.loads(r1.stdout)
 
-		# Gemini reflects authoritative agy usage weekly (4.9% left / 95.1% used) + 5h (18.6% left)
+		# The weekly fraction 0.04907 rounds to 4.91% at the provider's two-decimal precision.
 		gq = st1["gemini"]
 		self.assertEqual(gq["source"], "agy-usage")
-		self.assertEqual(gq["remaining_pct"], 4.9)
+		self.assertEqual(gq["remaining_pct"], 4.91)
 		self.assertEqual(gq["window"], "weekly")
 		self.assertEqual(gq["status"], "exhausted")
 		self.assertEqual(len(gq["windows"]), 2)

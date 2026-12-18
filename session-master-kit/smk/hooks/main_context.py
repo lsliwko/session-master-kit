@@ -281,8 +281,12 @@ def provider_policy_notice():
 	usable = []
 	skipped = []
 	lows = []
+	notices = []
 	for pid in enabled:
 		q = quotas.get(pid)
+		if q and q.get("status") == "login_required":
+			notices.append(f"LOGIN REQUIRED: do not delegate to {pid}. {q['detail']}")
+			continue
 		if q and q.get("status") == "exhausted":
 			pct = q.get("remaining_pct")
 			win = q.get("window") or "quota"
@@ -301,7 +305,6 @@ def provider_policy_notice():
 		usable = pq.rank_providers_by_quota(usable, quotas)
 
 	is_multi = (not follow_only) and (len(enabled) > 1 or (enabled and master_prov and enabled != [master_prov]))
-	notices = []
 	local_unavailable = []
 	if is_multi:
 		cfg_tiers = P.model_tiers(_FULL_CFG, gs)
@@ -406,26 +409,16 @@ def unread_inbox_notice(session_id=None):
 	inbox_path = os.path.join(STATE, "master-inbox.jsonl")
 	if not os.path.isfile(inbox_path) or not _is_master_session(session_id):
 		return None
-	posts = []
 	try:
-		with open(inbox_path, encoding="utf-8", errors="replace") as f:
-			for line in f:
-				if not line.strip():
-					continue
-				try:
-					posts.append(json.loads(line))
-				except ValueError:
-					posts.append({})	# a corrupt line keeps its position so the read cursor stays aligned
-	except Exception:
+		sf = P.PC.state_files()
+		with sf.locked(os.path.join(STATE, "master.json"), sf.HOOK_WAIT, suffix=".flock"):
+			if os.path.exists(inbox_path + ".pending"):
+				return "MASTER INBOX: run `master.py inbox` to finish archive recovery and check unread posts."
+			posts = [p or {} for _, p, _ in sf.read_jsonl(inbox_path, sf.is_object, errors="replace")]
+			cur = sf.read_json(os.path.join(STATE, "master-inbox.cursor"), 0, int)
+			offset = sf.read_json(inbox_path + ".offset", 0, int)
+	except OSError:
 		return None
-	if not posts:
-		return None
-	cur = 0
-	try:
-		with open(os.path.join(STATE, "master-inbox.cursor"), encoding="utf-8") as f:
-			cur = int(f.read().strip() or 0)
-	except Exception:
-		cur = 0
 	if len(posts) <= cur:
 		return None
 	unread = posts[cur:]
@@ -433,8 +426,8 @@ def unread_inbox_notice(session_id=None):
 	sender = str(latest.get("from") or "unknown")
 	snip = " ".join(str(latest.get("text") or "").split())[:160]
 	return (
-		f'MASTER INBOX: {len(unread)} unread post(s) (#{cur + 1}..#{len(posts)}; latest from {sender}: "{snip}") '
-		f'— run `python3 -I session-master-kit/master.py inbox` to process & decide, then `master.py ack {len(posts)}`.'
+		f'MASTER INBOX: {len(unread)} unread post(s) (#{offset + cur + 1}..#{offset + len(posts)}; latest from {sender}: "{snip}") '
+		f'— run `python3 -I session-master-kit/master.py inbox` to process & decide, then `master.py ack {offset + len(posts)}`.'
 	)
 
 

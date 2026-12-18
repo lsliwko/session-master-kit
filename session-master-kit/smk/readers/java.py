@@ -8,6 +8,26 @@ from .syntax import CALL_RE, QUAL_RE, NEW_RE, KEYWORDS, short, doc_text, simple_
 from .scan import Block, Quote, Syntax, mask, braces
 
 CLASS_RE = re.compile(r"(?:^|[\s)])(class|interface|enum|record|@interface)\s+([A-Za-z_]\w*)")
+WRITE_RE = re.compile(r"(?<![\w$])(?!(?:return|yield|else|do|assert)\b)([\w$]+)"
+                      r"(?=(?:\s*\[[^\[\]\n]{0,80}\])*\s*(=(?!=)|(?:>>>|>>|<<|[+\-*/%&|^])=|\+\+|--))"
+                      r"|(?:\+\+|--)\s*(?:[\w$]+\s*\.\s*)*([\w$]+)(?![\w$]|\s*\.)")
+PREVIOUS = re.compile(r"([\w$]+|]|(?<!-)>)\s*$")
+
+
+def assignments(text, enclosing, line_of):
+    """Find named writes in masked Java. A preceding type distinguishes a declaration initializer."""
+    for match in WRITE_RE.finditer(text):
+        group = 1 if match[1] else 3
+        name = match[group]
+        if name in KEYWORDS or name[0].isdigit():
+            continue
+        pos = match.start(group)
+        kind = "write"
+        if match[2] == "=":
+            previous = PREVIOUS.search(text, max(0, pos - 100), pos)
+            if previous and previous[1] not in ("return", "throw", "case", "yield", "else", "do", "assert"):
+                kind = "init"
+        yield Reference(line_of(pos), kind, name, enclosing(pos))
 
 
 def _parse(reader, src, limit):
@@ -148,6 +168,7 @@ def _parse(reader, src, limit):
         return None
     for mm in TYPE_RE.finditer(text):
         refs.append(Reference(line_of(mm.start()), "type", mm.group(1), enclosing(mm.start())))
+    refs.extend(assignments(text, enclosing, line_of))
     refs.extend(reader.extra(text, enclosing, line_of))
     seen = set()
     for mm in QUAL_RE.finditer(text):
@@ -162,7 +183,7 @@ class JavaReader(Reader):
     """Extract Java symbols and their references."""
     NAME, LABEL = "java", "Java"
     EXTENSIONS = ('.java',)
-    SUPPORTS = Reader.SUPPORTS + ("callers", "callees", "hier")
+    SUPPORTS = Reader.SUPPORTS + ("callers", "callees", "hier", "writers")
     INDEX_LINES = False
     SYNTAX = Syntax(("//",), (Block("/*", "*/"),), (Quote('"""', multiline=True), Quote('"'), Quote("'")))
 

@@ -11,9 +11,10 @@ Zero-dependency Python 3.8+ module. Checks remaining provider quota before cross
 
 CLI usage:
   python3 -I session-master-kit/provider_quota.py status [--json]
-  python3 -I session-master-kit/provider_quota.py check <provider> [--json]   # exit 0=ok/unknown, 1=low, 2=exhausted
+  python3 -I session-master-kit/provider_quota.py check <provider> [--json]   # exit 0=ok/unknown, 1=low, 2=blocked
   python3 -I session-master-kit/provider_quota.py set <provider> --remaining-pct N [--window weekly|daily|5h] [--resets-at ISO] [--note TEXT]
   python3 -I session-master-kit/provider_quota.py clear <provider>
+  python3 -I session-master-kit/provider_quota.py retire-probe <provider>
 """
 import json
 import os
@@ -509,13 +510,97 @@ def _probe_recent_rate_limit_errors(provider, now=None, lookback_seconds=3600):
 	return None
 
 
-def _run_probe_command(cmd, timeout=5):
+_AUTH_ERROR = re.compile(
+	r"\b(?:token[_ -]expired|(?:access |refresh )?token (?:has )?expired|not[_ -]logged[_ -]in|not signed in|"
+	r"not authenticated|authentication required|please (?:log|sign) in|bad credentials|please run: gh auth login)\b|"
+	r"(?:^|(?:http(?:/\d(?:\.\d)?)?|status(?:[_ ]?code)?|code|error|message)[\"']?[\s:=]+[\"']?)401\b|\b401\s+unauthorized\b",
+	re.I | re.M)
+
+
+def _auth_error(*parts):
+	"""Match login diagnostics in quota replies without mistaking a usage count of 401 for an HTTP status."""
+	return any(_AUTH_ERROR.search(str(part)) for part in parts if part)
+
+
+def _login_source(state_dir, provider):
+	"""Return the source of the last unresolved sign-in failure, independent of the quota cache TTL."""
+	if not state_dir:
+		return None
+	return PC.state_files().read_json(os.path.join(state_dir, "provider-login-errors.json"), default={}, kind=dict).get(provider)
+
+
+def login_warning(state_dir, provider):
+	"""Return the cached reason to refuse a job, without running a probe."""
+	source = _login_source(state_dir, provider)
+	return P.provider(provider).login_required(source)["detail"] if source and P.provider(provider) else ""
+
+
+def _update_login_source(state_dir, provider, expected, failed):
+	"""Change only the refusal observed before probing. A missed write cannot confirm recovery."""
+	def update(errors):
+		"""Check the provider again under the file lock."""
+		if errors.get(provider) != expected:
+			raise OSError("the saved login failure changed during the check")
+		if failed:
+			errors[provider] = failed
+		else:
+			errors.pop(provider)
+	P.locked_json_update(os.path.join(state_dir, "provider-login-errors.json"), update, hook=cache_only() and bool(failed))
+
+
+def _probe_command(config, provider):
+	"""Return the configured quota command for this provider, if any."""
+	section = config.get("provider_quotas") if isinstance(config, dict) else None
+	commands = section.get("probe_commands") if isinstance(section, dict) else None
+	return commands.get(provider) if isinstance(commands, dict) else None
+
+
+def retire_probe(state_dir, config, provider):
+	"""Retire a removed custom command only after a new authenticated account reading for this provider."""
+	prov = str(provider).strip().lower()
+	pobj = P.provider(prov)
+	if not pobj or _login_source(state_dir, prov) != "probe-cmd":
+		return False, f"{prov}: no saved custom probe failure"
+	if _probe_command(config, prov):
+		return False, f"{prov}: the custom probe is still configured"
+	if cache_only():
+		return False, f"{prov}: retirement requires a live quota check"
+	if not pobj.QUOTA_CACHE and prov != "claude":
+		return False, f"{prov}: no account probe available. Restore the custom command and retry it."
+
+	# A forced refresh may still return an earlier snapshot or fall back to local telemetry.
+	# Account probes stamp their successful writes with the exact time supplied by the caller.
+	name = pobj.QUOTA_CACHE[0] if pobj.QUOTA_CACHE else "claude-statusline.json"
+	path = os.path.join(state_dir, name)
+	previous = PC.state_files().read_json(path, default={}, kind=dict).get("fetched_at")
+	now = time.time()
+	probe = pobj.quota_live(_QUOTA, state_dir, config, now, force_refresh=True)
+	if probe is None:
+		probe, _ = pobj.quota_native(_QUOTA, state_dir, config, now, force_refresh=True)
+	snapshot = PC.state_files().read_json(path, default={}, kind=dict)
+	if pobj.QUOTA_CACHE:
+		matches = snapshot.get("probe") == probe
+	else:
+		matches = snapshot.get("source") == (probe or {}).get("source") == "claude-usage"
+	if (not probe or not probe.get("source") or probe.get("status") == "login_required" or not matches
+	        or snapshot.get("error") or previous == now or snapshot.get("fetched_at") != now):
+		return False, f"{prov}: no fresh account reading. The custom probe failure remains in effect."
+	try:
+		_update_login_source(state_dir, prov, "probe-cmd", None)
+	except OSError as ex:
+		return False, f"{prov}: could not retire the custom probe: {ex}"
+	return True, f"{prov}: retired the custom probe after a fresh reading from {probe['source']}"
+
+
+def _run_probe_command(cmd, timeout=5, provider=None):
 	"""Run an optional user-configured quota probe command returning JSON or a percentage number."""
 	if not cmd:
 		return None
 	try:
 		# a string command runs through the platform shell (cmd.exe on Windows, which has no `sh`)
 		proc = PC.run_shell_capture(cmd, timeout)
+		if provider is not None and _auth_error(proc.stderr, proc.stdout):
+			return provider.login_required("probe-cmd")
 		if proc.returncode != 0:
 			return None
 		out = (proc.stdout or "").strip()
@@ -606,12 +691,15 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 	probe = None
 	recovered_note = ""
 	pobj = P.provider(prov)
+	blocked = _login_source(state_dir, prov) if pobj is not None else None
 	# A live authenticated account snapshot (provider quota_live) supersedes local/manual snapshots when available.
-	if pobj is not None:
+	if blocked and cache_only():
+		probe = pobj.login_required(blocked)
+	elif pobj is not None and blocked != "probe-cmd":
 		probe = pobj.quota_live(_QUOTA, state_dir, config, now_ts, force_refresh=force_refresh)
 	# 1. Manual/CLI override (unless expired past resets_epoch)
 	ov = overrides.get(prov)
-	if probe is None and isinstance(ov, dict) and ov.get("remaining_pct") is not None:
+	if probe is None and not blocked and isinstance(ov, dict) and ov.get("remaining_pct") is not None:
 		re_ep = _parse_iso_epoch(ov.get("resets_epoch") or ov.get("resets_at"))
 		try:
 			value = float(ov["remaining_pct"])
@@ -644,18 +732,30 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 			pass
 
 	# 2. Optional user-configured CLI probe command
-	if probe is None and isinstance(config, dict) and not cache_only():
-		pq_cfg = config.get("provider_quotas")
-		cmds = pq_cfg.get("probe_commands") if isinstance(pq_cfg, dict) else None
-		if isinstance(cmds, dict) and cmds.get(prov):
-			probe = _run_probe_command(cmds.get(prov))
+	command = _probe_command(config, prov)
+	if probe is None and blocked in (None, "probe-cmd") and command and not cache_only():
+		probe = _run_probe_command(command, provider=pobj)
 
 	# 3. Provider-native quota signals (provider quota_native; unregistered providers: the recent rate-limit error scan).
-	if probe is None:
+	if probe is None and blocked != "probe-cmd":
 		if pobj is not None:
 			probe, recovered_note = pobj.quota_native(_QUOTA, state_dir, config, now_ts, force_refresh=force_refresh)
 		else:
 			probe = _probe_recent_rate_limit_errors(prov, now=now_ts)
+
+	# Only a successful reading from the failed probe can clear its block. Never save raw diagnostics.
+	if blocked and (not probe or probe["source"] != blocked):
+		probe, recovered_note = pobj.login_required(blocked), ""
+	if blocked == "probe-cmd" and not command:
+		probe["detail"] = f"Custom quota command missing. Restore it or run `provider_quota.py retire-probe {prov}`."
+	failed = probe["source"] if probe and probe.get("status") == "login_required" else None
+	if state_dir and failed != blocked:
+		try:
+			_update_login_source(state_dir, prov, blocked, failed)
+		except OSError:
+			failed = _login_source(state_dir, prov) or blocked or failed
+			probe, recovered_note = pobj.login_required(failed), ""
+			probe["detail"] += " Could not update the saved login state. Retry the check."
 
 	# 4. Local rolling budget fallback (session-stats.jsonl vs configured budgets)
 	if probe is None:
@@ -680,7 +780,7 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 		"plan": (probe.get("plan") or "") if probe else "",
 		"windows": (probe.get("windows") or []) if probe else [],
 		"recovered_note": recovered_note,
-		"extra_detail": pobj.quota_extra(_QUOTA, state_dir, config, now_ts) if pobj is not None else "",
+		"extra_detail": pobj.quota_extra(_QUOTA, state_dir, config, now_ts) if pobj is not None and not failed else "",
 		"used_24h_tokens": st["tokens_24h"],
 		"used_7d_tokens": st["tokens_7d"],
 		"used_24h_usd": st["usd_24h"],
@@ -736,6 +836,8 @@ def provider_quota_rank_key(provider, quota, local_providers=None):
 	locs = getattr(P, "LOCAL_PROVIDERS", ()) if local_providers is None else local_providers
 	is_local = prov in locs
 
+	if status == "login_required":
+		return (4, 0.0, 0)
 	if status == "exhausted":
 		return (3, -(rem if rem is not None else 0.0), 0)
 	if status == "low":
@@ -772,6 +874,10 @@ def cached_order(state, config, settings, master=None, backends=None, now=None, 
 	usable = []
 	for pid in dict.fromkeys(pool):
 		q = quotas.get(pid, {})
+		if q.get("status") == "login_required":
+			if notes is not None:
+				notes.append(f"{pid}: {q['detail']}")
+			continue
 		if q.get("status") == "exhausted":
 			continue
 		if backends is not None or pid == master or provider_usable(pid, state, config, settings, master, quota=q, reserve=False)[0]:
@@ -850,6 +956,8 @@ def provider_usable(provider, state_dir=None, config=None, general_settings=None
 			quota = None
 		finally:
 			CACHE_ONLY[0] = prev
+	if isinstance(quota, dict) and quota.get("status") == "login_required":
+		return False, f"{prov}: {quota['detail']}"
 	if isinstance(quota, dict) and quota.get("status") == "exhausted" and (quota.get("thresholds") or DEFAULT_THRESHOLDS).get("skip_exhausted", True):
 		return False, f"{prov} quota is used up ({quota.get('detail') or 'no quota left'})"
 	ok, note = reserve_check(prov, quota, config, kind, now, reserve_rules(config, settings)) if reserve else (True, "")
@@ -868,12 +976,14 @@ def check_delegation(provider, state_dir=None, config=None, general_settings=Non
 	th = q["thresholds"]
 	# 10.8.1: without an enabled list only providers that are installed here (CLI / config dir, local server answering) are suggested
 	full_pool = [p for p in (enabled_providers or [x for x in P.provider_ids() if x == prov or _provider_present(x)]) if p in all_q]
-	ranked_all = rank_providers_by_quota(full_pool, all_q)
+	ranked_all = rank_providers_by_quota([p for p in full_pool if all_q[p]["status"] != "login_required"], all_q)
 	pool = [p for p in ranked_all if p != prov]
 	alts = [p for p in pool if all_q[p]["status"] in ("ok", "unknown")]
 	if not alts:
 		alts = [p for p in pool if all_q[p]["status"] == "low"]
 
+	if q["status"] == "login_required":
+		return {"allowed": False, "provider": prov, "status": q["status"], "quota": q, "reason": q["detail"], "alternatives": alts, "ranked_providers": ranked_all}
 	if q["status"] == "exhausted" and th.get("skip_exhausted", True):
 		why = f"{q['remaining_pct']}% {q['window']} <= {th['block_below_pct']}% threshold" if q["remaining_pct"] is not None else q["detail"]
 		reason = f"{prov} quota exhausted ({why})"
@@ -896,7 +1006,7 @@ def main(argv=None):
 		pass
 
 	if not args or args[0] in ("-h", "--help"):
-		print("usage: provider_quota.py status [--json] | check <provider> [--json] | set <provider> --remaining-pct N [--window weekly|daily|5h] [--resets-at ISO] [--note TEXT] | clear <provider>")
+		print("usage: provider_quota.py status [--json] | check <provider> [--json] | set <provider> --remaining-pct N [--window weekly|daily|5h] [--resets-at ISO] [--note TEXT] | clear <provider> | retire-probe <provider>")
 		return 0
 
 	cmd = args[0]
@@ -953,13 +1063,17 @@ def main(argv=None):
 		print(f"{prov}: recorded {payload['remaining_pct']:.0f}% {payload['window']} remaining")
 		return 0
 
-	if cmd == "clear" and len(args) >= 2:
-		ok, msg = clear_quota_override(state_dir, args[1])
+	if cmd == "retire-probe" and len(args) != 2:
+		print("usage: provider_quota.py retire-probe <provider>", file=sys.stderr)
+		return 1
+
+	if cmd in ("clear", "retire-probe") and len(args) >= 2:
+		ok, msg = retire_probe(state_dir, cfg, args[1]) if cmd == "retire-probe" else clear_quota_override(state_dir, args[1])
 		if not ok:
 			print(f"error: {msg}", file=sys.stderr)
 			return 1
 		print(msg)
 		return 0
 
-	print("error: unknown subcommand (use status, check, set, clear)", file=sys.stderr)
+	print("error: unknown subcommand (use status, check, set, clear, retire-probe)", file=sys.stderr)
 	return 1

@@ -3,11 +3,13 @@
 Usage: python3 -I test-kit-parallel-test-runner.py [KIT_ROOT]"""
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
@@ -35,6 +37,46 @@ class Parallel(unittest.TestCase):
 	def runner(self, out=None, timeout=20):
 		"""Return a Runner over the fake kit with its root inside self.tmp."""
 		return RP.Runner(self.kit, 2, timeout, out, self.tmp)
+
+	def test_signal_guard(self):
+		"""Only a live child can reach the signal sender, even when its PID is retained after wait."""
+		guard = tkit.load_path("guard_signals", os.path.join(HERE, "guard_signals.py"))
+		with patch.object(os, "kill") as send, patch.object(subprocess.Popen, "__init__", subprocess.Popen.__init__):
+			guard.install()
+			for pid in (42, os.getpid(), 0, -1):
+				with self.assertRaises(AssertionError):
+					os.kill(pid, signal.SIGTERM)
+			send.assert_not_called()
+			with subprocess.Popen([sys.executable, "-I", "-c", "input()"], stdin=subprocess.PIPE) as child:
+				os.kill(child.pid, signal.SIGTERM)
+				child.communicate(b"\n")
+				with self.assertRaises(AssertionError):
+					os.kill(child.pid, signal.SIGTERM)
+				send.assert_called_once_with(child.pid, signal.SIGTERM)
+
+	def test_detached_fixture_signal(self):
+		"""A detached PID needs a current command naming this exact fixture."""
+		pc = tkit.load("platform_compat")
+		pid = os.getpid() + 1
+		with patch.object(tkit, "load", return_value=pc), patch.object(pc, "command_line_of") as command, \
+		     patch.object(os, "kill") as send:
+			for cmd in (None, self.tmp + "-other"):
+				command.return_value = cmd
+				self.assertFalse(tkit.signal_fixture(pid, signal.SIGTERM, self.tmp))
+			send.assert_not_called()
+			command.return_value = "python " + os.path.join(self.tmp, "watch.py")
+			self.assertTrue(tkit.signal_fixture(pid, signal.SIGTERM, self.tmp))
+			send.assert_called_once_with(pid, signal.SIGTERM)
+
+	def test_runner_installs_signal_guard(self):
+		"""An out-of-range PID is safe even if a runner omits the guard."""
+		with open(os.path.join(self.kit, "tests", "signal-check.py"), "w") as f:
+			f.write("import os, signal\nos.kill(1 << 64, signal.SIGTERM)\n")
+		r = self.runner()
+		self.addCleanup(r.cleanup)
+		rc, _, output = r.run_one("signal-check.py", ["-I"], [])
+		self.assertNotEqual(rc, 0)
+		self.assertIn("not a live test child", output)
 
 	def test_parse_suite(self):
 		"""python3 calls with $P / $HERE paths, flags and arguments are found; comments, repeats and the runner itself are not."""

@@ -46,7 +46,7 @@ def _agent_done_unlock_files(name):
 		pass
 
 
-def finish_agent(job, reason, line=None, *, decorated=False, **event):
+def finish_agent(job, reason, line=None, *, decorated=False, expected=None, **event):
 	"""The one end of the agent JOB (name or agent id) for every path; calling it again is harmless. Returns the entries it ended.
 
 	REASON and what it records in the registry entry:
@@ -64,6 +64,8 @@ def finish_agent(job, reason, line=None, *, decorated=False, **event):
 		locking.lock_ex(g)
 		procs = running.read_procs()
 		mine = [e for e in procs if e.get("kind") == "agent" and job in (e.get("agent"), e.get("agent_id"))]
+		if expected is not None and mine != [expected]:
+			return []
 		if mine:
 			send = False
 		for e in mine:
@@ -163,7 +165,7 @@ def _done_tokens(a):
 	kind, model, name, reg, tasks, tokens = a.kind, a.model, a.name, a.reg, a.tasks, a.tokens
 	from_stats = False
 	stats_key = None
-	if tokens is None:	# 9.1.0: no --tokens -> take them from the session-stats ledger (best effort)
+	if tokens is None and a.stats:	# 9.1.0: no --tokens -> take them from the session-stats ledger (best effort)
 		try:
 			ids = [e.get("agent_id") for e in running.read_procs() if e.get("kind") == "agent" and name in (e.get("agent"), e.get("agent_id")) and e.get("agent_id")]
 			run_stats(["record"], quiet=True)
@@ -265,7 +267,7 @@ def _done_finish(a):
 	"""Last steps: index use, clean-up of the work folder, stats brief, build hint."""
 	handoff, name, reg = a.handoff, a.name, a.reg
 	_submod("index_use").done(name, reg)
-	if os.environ.get("MASTER_NO_STATS") != "1":
+	if a.stats and os.environ.get("MASTER_NO_STATS") != "1":
 		try:
 			run_stats(["brief"])
 		except Exception:
@@ -278,11 +280,11 @@ def _done_finish(a):
 		signals.complete(name)	# removes the work folder and the copy of this agent when nothing keeps them; its decision is the last line
 
 
-def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None, duration_ms=None, files=None, plus=None, minus=None, assets=None, result=None, rework=None, note=None):
+def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None, duration_ms=None, files=None, plus=None, minus=None, assets=None, result=None, rework=None, note=None, *, stats=True):
 	"""task (10.2.0): "N[,N]" task numbers; explicit wins, else the tasks of the registry entry (agent-add/brief --task). With known
 	tokens or time, every linked task gets a "tokens" event in the tasks ledger (task_tokens_add). Time (10.2.0): --seconds /
 	--duration-ms, else registration -> now of the registry entry. Model (10.2.0): the exact id is resolved when only an alias is given."""
-	a = types.SimpleNamespace(name=name, tokens=tokens, model=model, kind=kind, task=task, seconds=seconds, duration_ms=duration_ms, files=files, plus=plus, minus=minus, assets=assets, result=result, rework=rework, note=note)
+	a = types.SimpleNamespace(stats=stats, name=name, tokens=tokens, model=model, kind=kind, task=task, seconds=seconds, duration_ms=duration_ms, files=files, plus=plus, minus=minus, assets=assets, result=result, rework=rework, note=note)
 	_done_parse(a)
 	_done_registry(a)
 	_done_tokens(a)

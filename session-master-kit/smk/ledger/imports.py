@@ -42,7 +42,7 @@ def ledger_import():
 		if a != "?" and l != a:
 			evs.append({"kind": "q", "id": n, "event": "asked", "date": l, "imported": True})
 	for e in qa:	# closing events in the order of the Answered section, so the regenerated view keeps that order
-		evs.append({"kind": "q", "id": replay.q_num(e), "event": "answer", "date": views._field_date(e, "Status"), "text": entries.q_field(e, "Answer"), "imported": True})
+		evs.append({"kind": "q", "id": replay.q_num(e), "event": "answer", "date": views._field_date(e, "Status"), "text": entries._question_text(e, "Answer"), "imported": True})
 	_, to, td = views._legacy_t_load()
 	for e in sorted(to + td, key=entries.t_num):
 		n = entries.t_num(e)

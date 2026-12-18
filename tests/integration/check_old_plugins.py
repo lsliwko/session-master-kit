@@ -23,6 +23,7 @@ STEPS = [("master", c, None) for c in (
 	["host-telemetry", "status"], ["t-list"], ["status"], ["inbox"])]
 NOTE_LINE = re.compile(r"(?m)^NOTE     .*\n")
 VARIABLE = [(re.compile(r"[0-9.]+ [GM]iB free / [0-9.]+ [GM]iB"), "<disk>"),	# free disk space, installation ids and process tokens differ per run
+            (re.compile(r"(?m)^((?:Host uptime|Observer process uptime \(diagnostic\)|Provider process uptime|Age since latest master claim|CPU snapshot|Memory snapshot): )\d+(?:\.\d+)?(?= \()"), r"\1<sample>"),
             (re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"), "<uuid>")]
 BINARY = (".sqlite3", ".db", ".lease")	# files that hold times, ids or pids
 

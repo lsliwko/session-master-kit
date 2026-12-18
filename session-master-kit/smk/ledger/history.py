@@ -79,6 +79,8 @@ def item_show(kind, n):
 		evs = [e for e in store.ledger_events(False) if e.get("kind") == kind and str(e.get("id")) == str(n)]
 		for e in evs[-3:]:
 			rest = " ".join(f"{k}={str(v)[:80]}" for k, v in e.items() if k not in ("ts", "session", "kind", "id", "event"))
+			if kind == "q":
+				rest = " ".join(rest.splitlines())
 			print(f"  {e.get('ts')} {e.get('event')} {rest}".rstrip())
 
 

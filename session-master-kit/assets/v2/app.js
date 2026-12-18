@@ -923,7 +923,7 @@ document.addEventListener('alpine:init', function () {
         if (value === null) select.selectedIndex = select.options.length - 1;
         else select.value = value;
       },
-      UNDECIDED: '(master decides)',	// label of a task or question added without a project (ledger.PROJECT_UNDECIDED); shown under every project filter
+      UNDECIDED: '(master decides)',	// ledger.PROJECT_UNDECIDED
       projectParam(id, first = false) {
         const key = PROJECT_PANELS.includes(id) && this.projectChoice(id);
         return key && Object.hasOwn(this.meta.projects || {}, key) ? (first ? '?' : '&') + 'project=' + encodeURIComponent(key) : '';
@@ -936,7 +936,7 @@ document.addEventListener('alpine:init', function () {
       projectOf(x) { return x.project_id || this.displayProject(x.project) || this.meta.project; },
       inProject(x, panel = 'tasks') {
         const p = this.projectChoice(panel);
-        return !p || this.projectOf(x) === p || this.projectOf(x) === this.UNDECIDED;
+        return !p || this.projectOf(x) === p || (panel === 'questions' && this.projectOf(x) === this.UNDECIDED);
       },
       catLabel(c) { return c === 'kit' ? 'Session Master Kit' : cap(c); },
       // The category chip is left out when the project tag already says the same.
@@ -1029,8 +1029,8 @@ document.addEventListener('alpine:init', function () {
       countTitle(label, shown, all) { return label + ' (' + (shown < all ? shown + ' of ' + all : all) + ')'; },
       taskPct(t) {
         const est = Number(t.est_seconds);
-        if (['time', 'similar'].indexOf(t.progress_source) < 0 || ['in_progress', 'review'].indexOf(t.state) < 0 || !(est > 0)) return t.progress_pct || 0;
-        const elapsed = Number(t.elapsed_seconds || 0) + (this.now - (this.receivedAt['tasks' + this.projectParam('tasks')] || this.now)) / 1000;
+        if (['time', 'similar'].indexOf(t.progress_source) < 0 || t.state !== 'in_progress' || !(est > 0)) return t.progress_pct || 0;
+        const elapsed = Number(t.progress_elapsed_seconds ?? t.elapsed_seconds ?? 0) + (this.now - (this.receivedAt['tasks' + this.projectParam('tasks')] || this.now)) / 1000;
         return Math.max(0, Math.min(99, Math.round(elapsed * 100 / est)));
       },
       dbColor(status) { return { ok: 'green', warn: 'yellow' }[status] || 'red'; },
@@ -1074,7 +1074,8 @@ document.addEventListener('alpine:init', function () {
         const src = sourceText(t.progress_source) || 'none';
         if (t.times) rows.push(['Project', t.times.project], ['Started', t.times.started], ['Completed', t.times.completed], ['Total time', t.times.total]);
         if (src !== 'none' || pct) rows.push(['Progress source', cap(src)]);
-        if (t.waits_for) rows.push(['Blocked', t.waits_for]);
+        if (t.waits_for || t.block_reason) rows.push(['Blocked', t.waits_for || t.block_reason]);
+        if (t.running_models?.length) rows.push(['Running models', t.running_models.join(', ')]);
         if (t.only_provider) rows.push(['Only provider', this.providerLabel(t.only_provider) + (t.only_provider_blocked ? ' (BLOCKED: ' + t.only_provider_blocked + ')' : ' (no other provider runs this task)')]);
         if (t.override_provider || t.override_model) rows.push(['Model override', [t.override_provider, t.override_model].filter(Boolean).join(' / ') + ' (overrides Providers settings routing)']);
         if (t.completed_model) {
@@ -1271,8 +1272,8 @@ document.addEventListener('alpine:init', function () {
         }
       },
       async sendQuestion(close = false) {
-        const m = this.modal, q = m.question, text = m.answer.trim();
-        if (this.busy || this.hiding || (!close && !text)) return;
+        const m = this.modal, q = m.question, text = m.answer;
+        if (this.busy || this.hiding || (!close && !text.trim())) return;
         if (m.kind === 'addQuestion') {
           if (await this.act('POST', '/questions', { text, project: m.project || undefined, topic: m.topic || undefined })) {
             this.showClosed = false;

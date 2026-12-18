@@ -8,7 +8,7 @@ Features:
 - Inspect progress bars & ETAs in CLI or JSON:
     python3 -I session-master-kit/master.py t-progress [--all] [--json] [--history N]
 - Auto-hooks: t_add (initializes idle row + parses inline [est: ...]), t_done (marks done 100%),
-  agent_add (auto-starts idle linked tasks -> in_progress), agent_done / lazy reconcile (agent finished -> its in_progress task back to idle), brief_pitfalls (instructs sub-agents on t-est).
+  agent_add (auto-starts idle linked tasks -> in_progress), task-loop reconciliation (agent finished -> its in_progress task back to idle), brief_pitfalls (instructs sub-agents on t-est).
 """
 
 import importlib.util
@@ -96,7 +96,7 @@ STATE_ALIASES = {
 _DUR_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(days|day|d|hours|hour|hrs|hr|h|minutes|minute|mins|min|m|seconds|second|secs|sec|s)(?![a-zA-Z])", re.IGNORECASE)
 _INLINE_EST_RE = re.compile(r"(?:\[\s*est\s*[:=]\s*([^\]]+)\]|(?<!\w)est\s*[:=]\s*([0-9][0-9a-zA-Z.]*))", re.IGNORECASE)
 _INLINE_IMP_RE = re.compile(r"(?:\[\s*(?:imp|importance|priority)\s*[:=]\s*([^\]]+)\]|(?<!\w)(?:imp|importance|priority)\s*[:=]\s*([a-zA-Z0-9]+))", re.IGNORECASE)
-_ADDED_TASK_RE = re.compile(r"\badded T(\d+):", re.IGNORECASE)
+_ADDED_TASK_RE = re.compile(r"^added T([1-9][0-9]*):", re.IGNORECASE | re.MULTILINE)
 
 
 def normalize_importance(raw):
@@ -206,6 +206,7 @@ def _init_db(conn):
 			started_at REAL,
 			completed_at REAL,
 			eta_epoch REAL,
+			snooze_until REAL,
 			updated_at REAL NOT NULL,
 			updated_by TEXT NOT NULL DEFAULT 'master',
 			note TEXT NOT NULL DEFAULT ''
@@ -229,7 +230,7 @@ def _init_db(conn):
 		)
 		"""
 	)
-	# Idempotent schema upgrade for existing DBs created before importance/progress provenance columns
+	# Idempotent schema upgrade for existing databases.
 	if not (_has_cols(conn, "task_progress") and _has_cols(conn, "task_progress_history")):
 		conn.execute("BEGIN IMMEDIATE")	# check + ALTER in one write transaction: a second opener waits and then sees the new columns
 		try:
@@ -238,6 +239,10 @@ def _init_db(conn):
 		except Exception:
 			conn.execute("ROLLBACK")
 			raise
+	conn.execute("""CREATE TABLE IF NOT EXISTS task_progress_corrections (
+		history_id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL, ts REAL NOT NULL,
+		project_id TEXT NOT NULL, fence INTEGER, run_id TEXT, rule TEXT NOT NULL,
+		before_state TEXT NOT NULL, after_state TEXT NOT NULL)""")
 	conn.execute("CREATE INDEX IF NOT EXISTS idx_tph_task ON task_progress_history(task_id, ts)")
 	_remove_review_time(conn)
 
@@ -282,13 +287,21 @@ def _remove_review_time(conn):
 
 
 def _has_cols(conn, table):
-	"""True when TABLE has the importance and progress_is_explicit columns."""
-	return {"importance", "progress_is_explicit"} <= {r[1] for r in conn.execute("PRAGMA table_info(%s)" % table).fetchall()}
+	"""True when TABLE has all the columns added by schema upgrades."""
+	required = {"importance", "progress_is_explicit"}
+	if table == "task_progress":
+		required.update(("snooze_until", "owner_run", "origin", "revision"))
+	return required <= {r[1] for r in conn.execute("PRAGMA table_info(%s)" % table)}
 
 
 def _upgrade_schema(conn):
-	"""Add the columns that databases created before importance/progress provenance lack."""
+	"""Add missing progress columns without changing existing estimates."""
 	tp_cols = {r[1] for r in conn.execute("PRAGMA table_info(task_progress)").fetchall()}
+	for name in ("owner_run", "origin", "revision"):
+		if name not in tp_cols:
+			conn.execute("ALTER TABLE task_progress ADD COLUMN " + name + (" INTEGER" if name == "revision" else " TEXT"))
+	if "snooze_until" not in tp_cols:
+		conn.execute("ALTER TABLE task_progress ADD COLUMN snooze_until REAL")
 	if "importance" not in tp_cols:
 		conn.execute("ALTER TABLE task_progress ADD COLUMN importance TEXT NOT NULL DEFAULT 'medium'")
 	if "progress_is_explicit" not in tp_cols:
@@ -394,9 +407,12 @@ def compute_view(row, now=None):
 		eta_display = "not started" if state == "idle" and not has_elapsed_basis else ("paused" if state in ("idle", "blocked") else "—")
 
 	imp = row.get("importance") or "medium"
+	until = _num(row.get("snooze_until"), 0)
 	return {
 		"task_id": int(row["task_id"]),
+		"origin": row.get("origin"),
 		"state": state,
+		"snooze_until": until if state == "in_progress" and until > now else None,
 		"importance": imp,
 		"importance_rank": importance_rank(imp),
 		"progress_pct": pct,
@@ -440,6 +456,11 @@ def _upsert_task_progress(
 	note=None,
 	is_registration=False,
 	reopened=False,
+	origin=None,
+	owner_run=None,
+	expected=None,
+	correction=None,
+	validate=None,
 	now=None,
 ):
 	"""Insert or update the progress row of a task and return the new row."""
@@ -447,7 +468,20 @@ def _upsert_task_progress(
 	tid = int(task_id)
 	cur_row = _get_row(conn, tid)
 
+	if (expected is not None and cur_row != expected) or (validate and not validate()):
+		conn.execute("ROLLBACK")
+		return None
+	if correction and (not cur_row.get("revision") or cur_row["revision"] != conn.execute(
+	        "SELECT MAX(id) FROM task_progress_history WHERE task_id=?", (tid,)).fetchone()[0]):
+		conn.execute("ROLLBACK")
+		return None
 	prev_state = cur_row["state"] if cur_row else "idle"
+	if state is None and cur_row:
+		origin, owner_run = cur_row.get("origin"), cur_row.get("owner_run")
+		if note is not None and origin == "pause":
+			origin = "manual"
+	else:
+		origin = origin or "manual"
 	new_state = normalize_state(state) if state is not None else prev_state
 	prev_imp = (cur_row.get("importance") or "medium") if cur_row else "medium"
 	new_imp = normalize_importance(importance) if importance is not None else prev_imp
@@ -547,7 +581,9 @@ def _upsert_task_progress(
 				acc, started_at, completed_at, eta_epoch, now, str(actor or "master"), str(new_note or ""),
 			),
 		)
-		conn.execute(
+		if cur_row and cur_row.get("snooze_until") and (new_state != prev_state or reopened):
+			conn.execute("UPDATE task_progress SET snooze_until = NULL WHERE task_id = ?", (tid,))
+		history = conn.execute(
 			"""
 			INSERT INTO task_progress_history
 				(task_id, ts, actor, state, importance, progress_pct, progress_is_explicit, est_seconds, remaining_seconds, note)
@@ -555,6 +591,12 @@ def _upsert_task_progress(
 			""",
 			(tid, now, str(actor or "master"), new_state, new_imp, new_pct, int(progress_is_explicit), new_est, rem_for_hist, str(new_note or "")),
 		)
+		conn.execute("UPDATE task_progress SET owner_run=?, origin=?, revision=? WHERE task_id=?",
+		             (owner_run, origin, history.lastrowid, tid))
+		if correction:
+			rule, project, fence = correction
+			conn.execute("INSERT INTO task_progress_corrections VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			             (history.lastrowid, tid, now, project, fence, cur_row.get("owner_run"), rule, prev_state, new_state))
 		conn.execute("COMMIT")
 	except Exception:
 		conn.execute("ROLLBACK")
@@ -565,10 +607,10 @@ def _upsert_task_progress(
 
 def _status_final_line(project_dir, path, states="DONE|FAILED|PARTIAL"):
 	"""The latest STATUS when it names one of STATES."""
-	if not path:
+	if not path or not isinstance(path, (str, os.PathLike)):
 		return None
 	p = path if os.path.isabs(path) else os.path.join(project_dir, path)
-	line = _pc().latest_agent_status(p)
+	line = _pc().latest_agent_status(p, decorated=True)
 	return line if line and re.match(r"^STATUS: (%s)\b" % states, line) else None
 
 
@@ -666,6 +708,7 @@ def _handoff_lines(agents, titles, project_dir):
 def _agent_running(entry, project_dir):
 	"""True while a registry ENTRY still runs: not archived, done, ended or orphaned, and no final or handoff STATUS line."""
 	return not (entry.get("archived") or entry.get("done") or entry.get("ended") or entry.get("orphaned")
+	            or entry.get("worker_exit") or entry.get("idle") or _reported_hold(entry, project_dir)
 	            or _agent_final(entry, project_dir) or _agent_handoff(entry, project_dir))
 
 
@@ -784,7 +827,7 @@ def _completion_nudges(agents, project_dir, master, now, quiet):
 	ends_with_report = getattr(master, "_ends_with_report", lambda lines: False)
 	for e in agents:
 		job = e.get("agent") or e.get("agent_id")
-		if not job or any(e.get(k) for k in ("done", "ended", "archived", "orphaned", "idle")) or _agent_handoff(e, project_dir):
+		if not job or any(e.get(k) for k in ("done", "ended", "archived", "orphaned", "idle")) or _agent_handoff(e, project_dir) or _reported_hold(e, project_dir):
 			continue
 		activity = _agent_activity(e, project_dir)
 		stopped = e.get("native_stop")
@@ -813,47 +856,135 @@ def _completion_nudges(agents, project_dir, master, now, quiet):
 	return nudges
 
 
-def _run_starter(conn, tid):
-	"""The actor that started the current active run of task TID: the oldest entry of the newest unbroken run of active states in
-	its history. None when the history does not end in an active state."""
-	starter = None
-	for actor, state in conn.execute(
-		"SELECT actor, state FROM task_progress_history WHERE task_id = ? ORDER BY ts DESC, id DESC", (int(tid),)):
-		if state not in ACTIVE_STATES:
-			break
-		starter = actor
-	return starter
+def _reported_hold(entry, project_dir):
+	"""A stopped or blocked worker is neither a running worker nor evidence of success."""
+	return _status_final_line(project_dir, entry.get("status"), "BLOCKED|STOPPED|CANCELLED|PAUSED|WAITING|IDLE")
 
 
-def reconcile_owners(conn, procs_path, project_dir, titles=None, now=None):
-	"""T83: an in_progress task goes back to idle ("AGENT finished (STATUS ...); task still open") when no linked agent runs any more
-	(linked: the task is in the agent's `tasks`, or the agent wrote the row) and either the row's owner (updated_by) is one of
-	those finished agents, or a finished agent started the current in_progress run (task history) and the master only wrote
-	status texts since. Never touches done tasks or a run the master or the user started. -> the reverted task ids."""
-	rows = [r for r in _all_rows(conn) if r.get("state") == "in_progress"]
-	if not rows:
-		return []
-	agents = _agent_entries(procs_path)
-	if not agents:
-		return []
-	changed = []
-	for r in rows:
-		tid, owner = r["task_id"], str(r.get("updated_by") or "")
-		meta = (titles or {}).get(tid)
-		if meta is not None and not meta["open"]:
+def current_progress(rows, master, agents=None):
+	"""Project a read-only set of rows for CLI and dashboard consumers."""
+	if agents is None:
+		agents = _agent_entries(os.path.join(master.STATE, "procs.json"))
+	return project_progress(rows, _load_ledger_titles(master.REPO, master), agents, master.REPO, master)
+
+
+def project_progress(rows, titles, agents, project_dir, master):
+	"""Resolve run outcomes and measured progress without writing. Explicit holds survive new workers."""
+	result = _rows_by_id(rows)
+	for tid, row in list(result.items()):
+		meta = titles.get(tid, {})
+		status = meta.get("ledger_status", "").lower()
+		if meta and not meta.get("open"):
+			result[tid] = dict(row, state="done", started_at=None)
 			continue
-		own = [e for e in agents if _agent_named(e, owner)]
-		if not own:
-			starter = _run_starter(conn, tid)
-			own = [e for e in agents if _agent_named(e, starter)]
-			if not own:
+		plan = _repair(row, agents, project_dir, meta)
+		if plan:
+			_, state, actor, note = plan
+			start = row.get("started_at")
+			elapsed = float(row.get("accumulated_seconds") or 0)
+			if start:
+				elapsed += max(0, time.time() - start)
+			result[tid] = dict(row, state=state, started_at=None, accumulated_seconds=elapsed, updated_by=actor, note=note, origin="loop")
+		elif not meta.get("open"):
+			continue
+		elif status.startswith(("blocked", "waiting", "hold", "on hold", "on_hold")) and not status.startswith("blocked: waits for "):
+			result[tid] = dict(row, state="blocked", note=meta["ledger_status"])
+		elif row["state"] == "in_progress" and row.get("origin") == "agent" and row.get("owner_run"):
+			linked = [e for e in agents if tid in _tasks_of(e)]
+			if len(linked) == 1 and linked[0].get("run_id") == row["owner_run"] and not _active_worker(master, linked[0]):
+				result[tid] = dict(row, state="review", started_at=None, note="Worker activity unconfirmed. Check the run.")
+		elif row["state"] == "idle" and row.get("origin") != "loop" and status.startswith(("doing", "working", "in_progress", "in progress", "started", "active")):
+			result[tid] = dict(row, state="in_progress")
+		elif (not row.get("origin") and meta.get("resumed_at") and (row.get("updated_at") or 0) <= meta["resumed_at"]
+		      and row["state"] in ("blocked", "idle") and (row.get("note") or "").lower().startswith("paused")):
+			result[tid] = dict(row, state="idle", note="")
+	for tid, meta in titles.items():
+		if not meta.get("open") or tid in result:
+			continue
+		status = meta.get("ledger_status", "").lower()
+		if status.startswith(("doing", "working", "in_progress", "in progress", "started", "active")):
+			result[tid] = dict(task_id=tid, state="in_progress", updated_by="ledger")
+		elif status.startswith(("blocked", "waiting", "hold", "on hold", "on_hold")):
+			result[tid] = dict(task_id=tid, state="blocked", note=meta["ledger_status"], updated_by="ledger", origin="ledger")
+	for e in agents:
+		if e.get("kind") != "agent" or not _tasks_of(e) or not _agent_running(e, project_dir) or not _active_worker(master, e):
+			continue
+		for tid in _tasks_of(e):
+			meta = titles.get(tid, {})
+			if not meta.get("open") or meta.get("project_id", "home") != e.get("project_id", "home"):
 				continue
-			owner = starter
-		if any(_agent_running(e, project_dir) or _agent_handoff(e, project_dir) for e in own + [e for e in agents if tid in _tasks_of(e)]):
+			if meta.get("ledger_status", "").lower().startswith(HELD_STATUS):
+				continue
+			row = result.get(tid, {"task_id": tid, "state": "idle"})
+			if row["state"] == "idle" and not (meta.get("resumed_at") and (_epoch_of(e.get("added")) or 0) < meta["resumed_at"]):
+				result[tid] = dict(row, state="in_progress", started_at=_epoch_of(e.get("added")), updated_by=e.get("agent"))
+	return list(result.values())
+
+
+def _repair(row, agents, project_dir, meta):
+	"""Plan a change only for a generated pause or a uniquely identified, finished run."""
+	if not meta.get("open") or meta.get("ledger_status", "").lower().startswith(HELD_STATUS):
+		return
+	if (row.get("origin") == "pause" and meta.get("resumed_at") and row["state"] in ("idle", "blocked")
+	        and int(row.get("updated_at") or 0) <= meta["resumed_at"]):
+		return "resume", "idle", "master", ""
+	run = row.get("owner_run")
+	if row["state"] != "in_progress" or not run or row.get("origin") != "agent":
+		return
+	linked = [e for e in agents if row["task_id"] in _tasks_of(e)]
+	owners = [e for e in linked if e.get("run_id") == run]
+	if len(owners) != 1 or any(e.get("project_id", "home") != meta.get("project_id", "home") for e in linked):
+		return
+	owner = owners[0]
+	if not owner.get("agent") or sum(e.get("agent") == owner["agent"] for e in linked) != 1:
+		return
+	hold = final = None
+	for e in linked:
+		if e.get("launcher_pid") or e.get("orphaned") or _agent_handoff(e, project_dir):
+			return
+		if e.get("worker_pid") and not e.get("worker_exit"):
+			return
+		report, stopped = _agent_final(e, project_dir), _reported_hold(e, project_dir)
+		if not (e.get("done") or e.get("worker_exit") or report or stopped):
+			return
+		hold = hold or stopped
+		if e is owner:
+			final = report
+	job = owner["agent"]
+	if hold:
+		return "worker-hold", "blocked", job, hold
+	if any(e.get("worker_exit") and not (e.get("done") or _agent_final(e, project_dir)) for e in linked):
+		return "worker-exit", "review", job, f"{job} exited without a final report"
+	return "worker-finished", "idle", job, f"{job} finished ({final or 'agent-done'}); task still open"
+
+
+def reconcile_owners(conn, procs_path, project_dir, titles=None, now=None, fence=None, valid=None):
+	"""Compare registry evidence twice and commit the correction, history and audit row together."""
+	raw = _read_json(procs_path)
+	if not isinstance(raw, list) or any(not isinstance(e, dict) or (e.get("kind") == "agent" and "tasks" in e
+	        and (not isinstance(e["tasks"], list) or len(_tasks_of(e)) != len(e["tasks"]))) for e in raw):
+		return []
+	agents = [e for e in raw if e.get("kind") == "agent"]
+	changed = []
+	for row in _all_rows(conn):
+		tid = row["task_id"]
+		meta = titles.get(tid, {}) if titles is not None else {"open": True}
+		plan = _repair(row, agents, project_dir, meta)
+		if not plan:
 			continue
-		fin = next((_agent_final(e, project_dir) for e in reversed(own) if _agent_final(e, project_dir)), None) or "STATUS: DONE (agent-done)"
-		upsert_task_progress(conn, tid, state="idle", actor=owner, note=f"{owner} finished ({fin}); task still open", now=now)
-		changed.append(tid)
+		if valid and not valid():
+			break
+		current = _agent_entries(procs_path)
+		if current != agents or _repair(row, current, project_dir, meta) != plan:
+			continue
+		rule, state, actor, note = plan
+		def unchanged():
+			"""Recheck after SQLite has granted the write transaction."""
+			return (not valid or valid()) and _read_json(procs_path) == raw and _repair(row, agents, project_dir, meta) == plan
+
+		if upsert_task_progress(conn, tid, state=state, actor=actor, note=note, now=now, expected=row, validate=unchanged,
+		                        origin="loop", correction=(rule, meta.get("project_id", "home"), fence)):
+			changed.append(tid)
 	return changed
 
 
@@ -896,14 +1027,36 @@ def _tasks_md(project_dir, master=None):
 
 
 def _load_ledger_titles(project_dir, master=None):
-	"""Read the task view, refreshing statuses in memory when a kit upgrade can satisfy a version wait."""
-	tasks_md = _tasks_md(project_dir, master)
+	"""Prefer replay, including version waits, over a potentially stale generated task file."""
+	main = master or sys.modules.get("__main__")
 	out = {}
+	if callable(getattr(main, "t_load", None)):
+		_, opened, closed = main.t_load()
+		for is_open, blocks in ((True, opened), (False, closed)):
+			for block in blocks:
+				tid = main.t_num(block)
+				meta = {"open": is_open, "title": block.splitlines()[0].partition("|")[2].strip(),
+				        "ledger_status": main.q_field(block, "Status") or ""}
+				only = main.q_field(block, "Only provider")
+				if only:
+					meta["only_provider"] = only.strip().lower()
+				for line in block.splitlines():
+					if line.startswith(("- Task: Files: ", "  Files: ")):
+						meta.setdefault("files", []).extend(p.strip() for p in line.split("Files: ", 1)[1].split(",") if p.strip())
+				out[tid] = meta
+		if callable(getattr(main, "ledger_events", None)):
+			for event in main.ledger_events(False):
+				if event.get("kind") == "t" and event.get("id") in out:
+					meta = out[event["id"]]
+					meta["project_id"] = event.get("project_id", "home")
+					if event.get("event") == "resume":
+						meta["resumed_at"] = main._submod("ledger")._epoch(event.get("ts"))
+		return out
+	tasks_md = _tasks_md(project_dir, master)
 	if not os.path.exists(tasks_md):
 		return out
 	section = "open"
 	cur_id = None
-	has_version_wait = False
 	with open(tasks_md, encoding="utf-8", errors="replace") as f:
 		for line in f:
 			# Indented lines belong to the task description, even if they look like headings.
@@ -924,16 +1077,9 @@ def _load_ledger_titles(project_dir, master=None):
 				out[cur_id]["ledger_status"] = s[len("- Status:"):].strip()
 			elif cur_id is not None and s.startswith("- Only provider:"):
 				out[cur_id]["only_provider"] = s[len("- Only provider:"):].strip().lower()
-			elif cur_id is not None and s.startswith("- After: ") and "version " in s and section == "open":
-				has_version_wait = True
 			elif cur_id is not None and s.startswith(("- Task: Files: ", "  Files: ")):
 				files = out[cur_id].setdefault("files", [])
 				files.extend(p.strip() for p in s.split("Files: ", 1)[1].split(",") if p.strip())
-	main = master or sys.modules.get("__main__")
-	if has_version_wait and callable(getattr(main, "t_load", None)):
-		for block in main.t_load()[1]:
-			if main.t_num(block) in out:
-				out[main.t_num(block)]["ledger_status"] = main.q_field(block, "Status")
 	return out
 
 
@@ -969,6 +1115,8 @@ def _format_task_line(view, title=""):
 	else:
 		rem_str = format_duration(view["remaining_seconds"]) if view["remaining_seconds"] is not None else "—"
 		time_part = f"est {est_str} | elapsed {elapsed_str} | rem {rem_str} | ETA {view['eta_display']}"
+	if view.get("snooze_until"):
+		time_part += " | stalls snoozed until " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(view["snooze_until"]))
 	by_part = f" | by {view['updated_by']}" if view.get("updated_by") else ""
 	note_part = f" — {view['note']}" if view.get("note") else ""
 	title_part = f" {title}" if title else ""
@@ -986,15 +1134,20 @@ def _loop_owner(master):
 	return lock
 
 
+_KIT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
 def _loop_quota(state, provider, config, settings, now):
 	"""True when the loop may push work for `provider`. A fresh local snapshot (cache file or quota override) decides when there
 	is one. Without one, a provider that has a snapshot source (Provider.QUOTA_CACHE) or `task_loop.require_quota: true`
 	(strict mode) gives False; otherwise (no snapshot source, or `require_quota: false`) only local signals (Provider.quota_offline,
 	e.g. an active rate-limit marker in the provider's transcripts) block. Never starts a provider CLI or a network probe."""
-	path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "provider_quota.py")
+	path = os.path.join(_KIT_DIR, "provider_quota.py")
 	spec = importlib.util.spec_from_file_location("task_loop_quota", path)
 	pq = importlib.util.module_from_spec(spec)
 	spec.loader.exec_module(pq)
+	if pq.login_warning(state, provider):
+		return False
 	prov = pq.P.get_provider(provider)	# None for a provider outside the registry (a plugin provider): generic checks only
 	threshold = pq.resolve_thresholds(config, settings)["block_below_pct"]
 	snapshot = _loop_quota_snapshot(pq, prov, state, provider, config, threshold, now)
@@ -1063,6 +1216,7 @@ def _loop_settings(config):
 		ok = isinstance(val, (int, float)) and not isinstance(val, bool) and 0 < val < float("inf")
 		out[key] = (int(val) if key == "max_parallel" else val) if ok and (key != "max_parallel" or val >= 1) else default
 	out["completion_nudges"] = raw.get("completion_nudges") is not False
+	out["keep_awake"] = raw.get("keep_awake") is not False
 	return out
 
 
@@ -1075,7 +1229,7 @@ def _nudge_answers(M, fence, now, age):
 		M.lock_ex(guard)
 		if (M.read_lock() or {}).get("fence_token") != fence:
 			return
-		posts, cursor = M.read_inbox()
+		posts, cursor = M.read_inbox(locked=True)
 		unread = {p.get("answer_id") for p in posts[cursor:] if "answer_reminder_at" not in p}
 		last = {p["answer_id"]: p["answer_reminder_at"] for p in posts
 		        if isinstance(p.get("answer_id"), str) and isinstance(p.get("answer_reminder_at"), (int, float))}
@@ -1122,7 +1276,8 @@ def _finished_lines(finished, running, titles, rows):
 	for e in finished:
 		job = e.get("agent") or e.get("agent_id")
 		open_ids = [t for t in _tasks_of(e) if (titles.get(t) or {}).get("open") and t not in busy
-		            and progress.get(t, {}).get("state", "idle") in ACTIVE_STATES | {"idle"}]
+		            and (progress.get(t, {}).get("state", "idle") in ACTIVE_STATES | {"idle"}
+		                 or progress.get(t, {}).get("origin") == "ledger")]
 		if job and open_ids:
 			lines.append("agent %s finished; %s still open: review its report, t-done or start the follow-up" % (
 				job, ", ".join("T%d" % t for t in open_ids)))
@@ -1174,7 +1329,7 @@ def _loop_tasks(titles, rows, now, stall_seconds=1200, agents=None, project_dir=
 			pending.append((-importance_rank(row.get("importance")), tid))
 		elif state in TERMINAL_STATES:
 			unclosed.append(tid)
-		elif state == "in_progress":
+		elif state == "in_progress" and _num(row.get("snooze_until"), 0) <= now:
 			linked = _linked_agents(tid, row, meta, agents)
 			alive = [e for e in linked if _agent_running(e, project_dir)]
 			if linked and not alive:
@@ -1183,6 +1338,12 @@ def _loop_tasks(titles, rows, now, stall_seconds=1200, agents=None, project_dir=
 			if now - max(t for t in last if t is not None) >= stall_seconds:
 				stalled.append(tid)
 	return {"pending": [tid for _, tid in sorted(pending)], "stalled": sorted(stalled), "unclosed": sorted(unclosed)}
+
+
+def _busy_tasks(agents, project_dir):
+	"""Tasks reserved for a current or interrupted run need a decision before another start."""
+	return {t for e in agents if _agent_running(e, project_dir) or _agent_handoff(e, project_dir) or _reported_hold(e, project_dir)
+	        or e.get("idle") or (e.get("worker_exit") and not e.get("done")) for t in _tasks_of(e)}
 
 
 def _agents_done_tasks(titles, rows, agents, project_dir):
@@ -1201,7 +1362,8 @@ def _agents_done_tasks(titles, rows, agents, project_dir):
 		if row.get("state", "idle") not in ("idle", "in_progress"):
 			continue
 		linked = _linked_agents(tid, row, meta, agents)
-		if linked and not any(_agent_running(e, project_dir) or e.get("orphaned") or _agent_handoff(e, project_dir) for e in linked):
+		if linked and not any(_agent_running(e, project_dir) or e.get("orphaned") or _agent_handoff(e, project_dir)
+		                          or _reported_hold(e, project_dir) or e.get("idle") or (e.get("worker_exit") and not (e.get("done") or _agent_final(e, project_dir))) for e in linked):
 			out.append(tid)
 	return sorted(out)
 
@@ -1305,7 +1467,7 @@ def _inbox_line(M, owner):
 			own = lambda e, lock: me is not None and e.get("from") == owner.get("name") and e.get("pid") == me
 		else:
 			own = getattr(M, "_inbox_own", None)
-		unread = [(i, e) for i, e in enumerate(posts[cur:], cur + 1) if isinstance(e, dict) and not (own and own(e, owner))]
+		unread = [(e.get("inbox_id", i), e) for i, e in enumerate(posts[cur:], cur + 1) if isinstance(e, dict) and not (own and own(e, owner))]
 	except Exception:
 		return None
 	if not unread:
@@ -1366,8 +1528,27 @@ def _loop_start_limit(master, project_dir):
 	return ""
 
 
-def _loop_snapshot(api, master, owner, now=None, watchdog=True):
-	"""-> (skip reason or None, lines). Observes only: pause file, provider settings, local task state and local quota snapshots.
+def _active_worker(master, entry):
+	"""Match the dashboard's running agents, excluding briefs that have only been registered."""
+	if entry.get("idle") or entry.get("worker_exit") or entry.get("archived") or entry.get("ended") or entry.get("orphaned"):
+		return False
+	if entry.get("worker_pid") and entry.get("worker_lstart") and hasattr(master, "owner_state"):
+		if master.owner_state(dict(pid=entry["worker_pid"], lstart=entry["worker_lstart"])) != "alive":
+			return False
+	if entry.get("launcher_pid") and "worker_pid" in entry and not entry["worker_pid"]:
+		return False
+	what = str(entry.get("what") or "")
+	if ("registered by master.py brief" in what and "agent_path=" not in what
+	        and not (entry.get("agent_id") or entry.get("launcher_pid"))
+	        and master.P.canonical_provider(entry.get("provider")) == "gpt"):
+		return False
+	active = getattr(master, "active_agent", None)
+	return not active or active(entry)
+
+
+def _loop_snapshot(api, master, owner, now=None, watchdog=True, activity=None, repair=None):
+	"""-> (skip reason or None, lines). Observe local state. Only the leased background tick supplies REPAIR.
+	When supplied, ACTIVITY receives the running agents and task activity for the background tick, even at low quota.
 	Fails open: an unreadable source (pause file, provider settings, progress database, ledger, registry, quota check) gives a
 	safe default plus a non-blocking "task loop warning: ..." line, so a broken file is visible and never silences the loop."""
 	now = time.time() if now is None else now
@@ -1399,17 +1580,37 @@ def _loop_snapshot(api, master, owner, now=None, watchdog=True):
 		titles = {}
 		warnings.append(WARNING_PREFIX + "task ledger unreadable (%s)" % _short_error(ex))
 	try:
+		if repair and not warnings and rows and titles and repair(titles, rows):
+			rows = _read_progress_rows(api.state_path("task_progress.db"))
+	except Exception as ex:
+		warnings.append(WARNING_PREFIX + "progress repair deferred (%s)" % _short_error(ex))
+	for row in rows:
+		tid = row.get("task_id")
+		if row.get("state") == "blocked" and not str(row.get("note") or "").strip() and titles.get(tid, {}).get("open") and "note" in row:
+			warnings.append(WARNING_PREFIX + f"T{tid} blocked without a reason. Record one with t-est {tid} --note REASON")
+	try:
 		quota_ok = _loop_quota(api.state_dir, owner["provider"], master.CONFIG, settings, now)
 	except Exception as ex:
 		quota_ok = False
 		warnings.append(WARNING_PREFIX + "quota check failed (%s); no task pushes until it works" % _short_error(ex))
 	agents = _mark_orphans(_agent_entries(os.path.join(api.state_dir, "procs.json")), project_dir,
 	                       getattr(master, "proc_alive", None))
+	rows = project_progress(rows, titles, agents, project_dir, master)
 	unusable = _unusable_providers(titles, master, api.state_dir, owner["provider"])
 	tasks = _loop_tasks(titles, rows, now, cfg["stall_seconds"], agents, project_dir, owner["provider"],
 	                    unusable)
 	running, finished = _agent_registry(None, project_dir, agents)
-	busy = {t for e in agents if e in running or _agent_handoff(e, project_dir) for t in _tasks_of(e)}
+	working = [e for e in running if _active_worker(master, e)]
+	if activity is not None:
+		activity["registered"] = {e["agent"] for e in agents if isinstance(e.get("agent"), str)}
+		activity["agents"] = working
+		progress = _rows_by_id(rows)
+		activity["tasks"] = any(
+			meta.get("open") and not meta["ledger_status"].lower().startswith(HELD_STATUS)
+			and (progress[tid].get("state") == "in_progress" if tid in progress
+			     else meta["ledger_status"].lower().startswith(("in progress", "in_progress", "doing", "running")))
+			for tid, meta in titles.items())
+	busy = _busy_tasks(agents, project_dir)
 	try:
 		closing_ids = _agents_done_tasks(titles, rows, agents, project_dir)
 		close_lines = _close_lines(closing_ids, agents, titles, rows, project_dir)
@@ -1450,7 +1651,7 @@ def _loop_snapshot(api, master, owner, now=None, watchdog=True):
 	# Handoffs without linked tasks still surface.
 	end_lines = (_handoff_lines(agents, nudge_titles, project_dir) + close_lines + _finished_lines(finished, running, nudge_titles, rows)
 	             + _orphan_lines(agents, running, nudge_titles))
-	lines = _loop_lines(tasks, len(running), slots, cfg["stall_seconds"], end_lines, limit_note)
+	lines = _loop_lines(tasks, len(working), slots, cfg["stall_seconds"], end_lines, limit_note)
 	if lines and lines[0].startswith("task loop: %d pending," % len(tasks["pending"])) and hasattr(master, "_submod"):
 		try:
 			pq = master._submod("provider_quota")
@@ -1459,7 +1660,7 @@ def _loop_snapshot(api, master, owner, now=None, watchdog=True):
 			if hint:
 				lines[0] += ". Provider order for unbound tasks within capability limits: " + hint
 			else:
-				lines = _loop_lines(tasks, len(running), 0, cfg["stall_seconds"], end_lines, "no eligible provider with quota remaining")
+				lines = _loop_lines(tasks, len(working), 0, cfg["stall_seconds"], end_lines, "no eligible provider with quota remaining")
 		except Exception as ex:
 			warnings.append(WARNING_PREFIX + "provider ranking failed (%s)" % _short_error(ex))
 	try:
@@ -1472,18 +1673,17 @@ def _loop_snapshot(api, master, owner, now=None, watchdog=True):
 
 def register(api):
 	"""Register the task-progress commands and hooks with the master plugin API."""
-	project_dir =getattr(api, "project_dir", None) or os.getcwd()
-	kit_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+	global _KIT_DIR
+	project_dir = getattr(api, "project_dir", None) or os.getcwd()
+	if isinstance(getattr(api, "kit_dir", None), str):
+		_KIT_DIR = api.kit_dir
+	kit_dir = _KIT_DIR
 	master_py = os.path.join(kit_dir, "master.py")
 
 	def _db():
 		"""Open the progress database."""
 		conn = api.sqlite("task_progress.db")
 		_init_db(conn)
-		try:	# T83: lazily revert tasks still "in_progress" for an agent that has finished
-			reconcile_owners(conn, os.path.join(api.state_dir, "procs.json"), project_dir)
-		except Exception:
-			pass
 		return conn
 
 	def cmd_loop_check(args):
@@ -1555,9 +1755,10 @@ def register(api):
 		agents = _mark_orphans(_agent_entries(os.path.join(api.state_dir, "procs.json")), project_dir,
 		                       getattr(master, "proc_alive", None))
 		titles = _load_ledger_titles(project_dir, master)
+		rows = project_progress(rows, titles, agents, project_dir, master)
 		tasks = _loop_tasks(titles, rows, now, _loop_settings(master.CONFIG)["stall_seconds"], agents, project_dir, provider,
 		                    _unusable_providers(titles, master, api.state_dir, provider))
-		busy = {t for e in agents if _agent_running(e, project_dir) or _agent_handoff(e, project_dir) for t in _tasks_of(e)}
+		busy = _busy_tasks(agents, project_dir) | set(_agents_done_tasks(titles, rows, agents, project_dir))
 		tasks["pending"] = [t for t in tasks["pending"] if t not in busy]
 		if not _loop_quota(api.state_dir, provider, master.CONFIG, settings, now):
 			print("skipped: quota low or unconfirmed")
@@ -1732,7 +1933,8 @@ def register(api):
 	def _stop_loop_process(rec):
 		"""Terminate the loop process of record REC (only after its pid and start time were matched); never raises."""
 		try:
-			_main().terminate(rec["pid"])
+			if rec.get("lstart"):  # a fresh heartbeat alone cannot identify a reused PID
+				_main().terminate(rec["pid"])
 		except Exception:
 			pass
 
@@ -1766,7 +1968,26 @@ def register(api):
 			return False	# being rewritten by the heartbeat: not lost
 		return not isinstance(saved, dict) or saved.get("token") != tok["token"]
 
-	def _loop_tick(M, lock, since):
+	def _nudge_unassigned(activity, fence):
+		"""Post once per unassigned run, including across loop restarts. Only the lease holder writes this file."""
+		path = api.state_path("task-loop-unassigned.json")
+		seen = _read_json(path)
+		seen = seen if isinstance(seen, dict) else {}
+		seen = {job: run for job, run in seen.items() if job in activity["registered"]}
+		for e in activity["agents"]:
+			job = e.get("agent")
+			if not job or _tasks_of(e):
+				continue
+			run = e.get("run_id") or [e.get("added"), e.get("agent_id")]
+			if seen.get(job) != run:
+				args = [e.get("owner") or "NAME", job, e.get("what") or "WHAT", e.get("status") or "FILE"]
+				command = "master.py agent-add --from %s %s %s --status %s --task N" % tuple(_pc().quote_arg(str(a)) for a in args)
+				if not _post_master(f"task loop: unassigned agent {job} has no task. Link it with {command}", fence):
+					return
+				seen[job] = run
+				_write_json(path, seen)
+
+	def _loop_tick(M, lock, since, lease):
 		"""One loop round: revert tasks of finished agents, post due work and log routine notices. SINCE maps each line of
 		the previous round to the time it (re)appeared (None in the first round: every line counts as present all along). A
 		line already posted since it appeared repeats at most every repeat_seconds (an unchanged state); a new line, or one that
@@ -1776,18 +1997,48 @@ def register(api):
 		_reload_config(M)
 		cfg = _loop_settings(M.CONFIG)
 		now = time.time()
-		try:
-			conn = _db()
+		def repair(titles, rows):
+			"""Serialize registry and ledger checks with their writers. Skip ambiguous or stale inputs."""
+			procs = os.path.join(api.state_dir, "procs.json")
+			fence = lock["fence_token"]
+
+			def valid():
+				"""Verify the actual lease, current master, pause and installation gates again."""
+				saved = _read_json(api.state_path("task-loop.lease"))
+				return (isinstance(saved, dict) and isinstance(lease, dict) and lease.get("token")
+				        and saved.get("token") == lease["token"] and not _install_pending()
+				        and _pause_state(api.state_path(PAUSE_FILE), lock) is False and _owner_verdict(M, fence)[0] == "ok")
+
+			if not any(r.get("owner_run") or r.get("origin") == "pause" for r in rows) or not valid():
+				return False
+			with open(M.GUARD, "a+") as guard:
+				M.lock_ex(guard)
+				registry = _read_json(procs)
+				if not isinstance(registry, list) or any(not isinstance(e, dict) or
+				        (e.get("kind") == "agent" and "tasks" in e and
+				         (not isinstance(e["tasks"], list) or len(_tasks_of(e)) != len(e["tasks"]))) for e in registry):
+					raise ValueError("incomplete agent registry")
+				if not valid() or M._submod("ledger").ledger_damaged_lines() or titles != _load_ledger_titles(project_dir, M):
+					return False
+				if not any(_repair(row, registry, project_dir, titles.get(row["task_id"], {})) for row in rows):
+					return False
+				return reconcile_owners(_db(), procs, project_dir, titles, now=now, fence=fence, valid=valid)
+
+		activity = {}
+		skip, lines = _loop_snapshot(api, M, lock, activity=activity, repair=repair)
+		if cfg["keep_awake"] and os.environ.get("MASTER_NO_CAFFEINE") != "1" and (activity.get("tasks") or activity.get("agents")):
 			try:
-				conn.close()
-			except Exception:
-				pass
-		except Exception:
-			pass
-		skip, lines = _loop_snapshot(api, M, lock)
+				M.caffeine(60, quiet=True)
+			except Exception as ex:
+				lines.append(WARNING_PREFIX + "keep-awake failed (%s)" % _short_error(ex))
+		if activity.get("agents"):
+			try:
+				_nudge_unassigned(activity, lock["fence_token"])
+			except Exception as ex:
+				lines.append(WARNING_PREFIX + "unassigned agent check failed (%s)" % _short_error(ex))
 		if cfg["completion_nudges"] and skip not in ("paused", "task loop disabled"):
 			try:
-				agents = _agent_entries(api.state_path("procs.json"))
+				agents = _agent_entries(os.path.join(api.state_dir, "procs.json"))
 				nudges = _completion_nudges(agents, project_dir, M, now, cfg["completion_quiet_seconds"])
 				lines = [line for line in lines if not any(line.startswith(f"agent {job} ") for job in nudges)]
 				lines.extend(nudges.values())
@@ -1890,7 +2141,7 @@ def register(api):
 						if _loop_stopped(pause):
 							return 0
 						try:
-							rec["skip"], _, rec["error"], since = _loop_tick(M, lock, since)
+							rec["skip"], _, rec["error"], since = _loop_tick(M, lock, since, tok)
 						except Exception as ex:
 							rec["error"] = _short_error(ex)
 							print("task-loop: %s" % rec["error"], file=sys.stderr)
@@ -2220,9 +2471,14 @@ def register(api):
 			sub += ["--after", after]
 		sub += (["--"] if sep else []) + [" ".join(args)]
 
-		proc = subprocess.run(sub, capture_output=True, **_main().PC.text_kwargs())
+		try:
+			proc = subprocess.run(sub, capture_output=True, timeout=20, **_main().PC.text_kwargs())
+		except subprocess.TimeoutExpired:
+			print("Task creation timed out. Check t-list before retrying. Use t-est on an existing task.", file=sys.stderr)
+			return 1
 		if proc.stdout:
 			sys.stdout.write(proc.stdout)
+			sys.stdout.flush()	# preserve the committed ID if registration times out
 		if proc.stderr:
 			sys.stderr.write(proc.stderr)
 		if proc.returncode != 0:
@@ -2230,22 +2486,16 @@ def register(api):
 
 		m = _ADDED_TASK_RE.search(proc.stdout or "")
 		if not m:
-			sys.stderr.write("error: could not parse task id from t-add output\n")
+			sys.stderr.write("error: task ID unknown. Check t-list before retrying\n")
 			return 1
 		tid = int(m.group(1))
 
-		conn = _db()
-		view = upsert_task_progress(
-			conn,
-			tid,
-			state=norm_state,
-			importance=norm_imp,
-			est_seconds=est_sec,
-			progress_pct=pct_val,
-			actor=actor,
-			note=note,
-			is_registration=True,
-		)
+		try:
+			view = upsert_task_progress(_db(), tid, state=norm_state, importance=norm_imp, est_seconds=est_sec,
+			                            progress_pct=pct_val, actor=actor, note=note, is_registration=True)
+		except Exception as ex:
+			print(f"T{tid} created. Retry only progress with t-est {tid} --est {est_raw} ({_short_error(ex)})", file=sys.stderr)
+			return 1
 		print(_format_task_line(view, title=title))
 		return 0
 
@@ -2314,6 +2564,39 @@ def register(api):
 				print("  " + hint[1])
 		return 0
 
+	def cmd_t_snooze(args):
+		"""Delay stall warnings for a running task without recording a progress update."""
+		try:
+			if len(args) != 2 or not args[1].isdecimal():
+				raise ValueError
+			tid, seconds = _parse_task_id(args[0]), int(args[1])
+			if not 0 < tid < 2 ** 63 or seconds <= 0:
+				raise ValueError
+			until = time.time() + seconds
+			end = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(until))
+		except (ValueError, OverflowError, OSError):
+			print("usage: master.py t-snooze N SECONDS (positive integers)", file=sys.stderr)
+			return 2
+		master = _main()
+		owner = _loop_owner(master)
+		if not owner:
+			print("t-snooze requires the verified master", file=sys.stderr)
+			return 1
+		conn = _db()
+		with open(master.GUARD, "a+") as guard:
+			master.lock_ex(guard)
+			if _loop_owner(master) != owner:
+				print("t-snooze: master changed", file=sys.stderr)
+				return 1
+			meta = _load_ledger_titles(project_dir, master).get(tid, {})
+			if (not meta.get("open") or meta["ledger_status"].lower().startswith(HELD_STATUS)
+			        or not conn.execute("UPDATE task_progress SET snooze_until = ? WHERE task_id = ? AND state = 'in_progress'",
+			                            (until, tid)).rowcount):
+				print(f"t-snooze: T{tid} is not in progress", file=sys.stderr)
+				return 1
+		print(f"T{tid} stalls snoozed until {end}")
+		return 0
+
 	def cmd_t_progress(raw_args):
 		"""Print task progress (options --all, --json, --next, --history N); returns the exit code."""
 		args = list(raw_args)
@@ -2327,7 +2610,7 @@ def register(api):
 			sys.stderr.write(f"error: {ex}\n")
 			return 2
 
-		conn = _db()
+		path = api.state_path("task_progress.db")
 		titles = _load_ledger_titles(project_dir)
 
 		if hist_raw is not None:
@@ -2336,12 +2619,14 @@ def register(api):
 			except ValueError as ex:
 				sys.stderr.write(f"error: {ex}\n")
 				return 2
-			cur = conn.execute(
-				"SELECT ts, actor, state, importance, progress_pct, est_seconds, remaining_seconds, note "
-				"FROM task_progress_history WHERE task_id = ? ORDER BY id ASC",
-				(tid,),
-			)
-			rows = cur.fetchall()
+			rows = []
+			if os.path.isfile(path):
+				import sqlite3
+				from contextlib import closing
+				with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+					rows = conn.execute(
+						"SELECT ts, actor, state, importance, progress_pct, est_seconds, remaining_seconds, note "
+						"FROM task_progress_history WHERE task_id = ? ORDER BY id ASC", (tid,)).fetchall()
 			if as_json:
 				out = [
 					{
@@ -2370,7 +2655,8 @@ def register(api):
 				print(f"  {tstr} | {actor:16s} | {(imp or 'medium'):8s} | {st:11s} | {pstr} | est {format_duration(est_s):>7s} | rem {format_duration(rem_s):>7s}{nstr}")
 			return 0
 
-		stored = {r["task_id"]: r for r in _all_rows(conn)}
+		agents = _agent_entries(os.path.join(api.state_dir, "procs.json"))
+		stored = _rows_by_id(project_progress(_read_progress_rows(path), titles, agents, project_dir, _main()))
 		all_ids = sorted(set(stored.keys()) | set(titles.keys()))
 		now = time.time()
 		views = []
@@ -2402,14 +2688,13 @@ def register(api):
 		views.sort(key=lambda v: (0 if v["open"] else 1, -v["importance_rank"], v["task_id"]))
 
 		if next_only:
-			paused = lambda v: str((titles.get(v["task_id"]) or {}).get("ledger_status", "")).lower().startswith(("paused", "done, pre-release", "blocked: waits for "))
 			here = (_main().read_lock() or {}).get("provider") or _main().P.env_provider_hint() or _main().P.DEFAULT_PROVIDER
 			unusable = _unusable_providers(titles, _main(), api.state_dir, here)
-			other = lambda v: bool((titles.get(v["task_id"]) or {}).get("only_provider")) and (
-				titles[v["task_id"]]["only_provider"] != here or titles[v["task_id"]]["only_provider"] in unusable)	# bound to another or an unusable provider
-			pending = [v for v in views if v["open"] and v["state"] == "idle" and not paused(v) and not other(v)]
-			if not pending:
-				pending = [v for v in views if v["open"] and v["state"] not in TERMINAL_STATES and not paused(v) and not other(v)]
+			rows = list(stored.values())
+			eligible = _loop_tasks(titles, rows, now, agents=agents, project_dir=project_dir, provider=here, unusable=unusable)
+			held = _busy_tasks(agents, project_dir) | set(_agents_done_tasks(titles, rows, agents, project_dir))
+			ready = set(eligible["pending"]) - held
+			pending = [v for v in views if v["task_id"] in ready]
 			views = pending[:1]
 
 		if as_json:
@@ -2494,7 +2779,7 @@ def register(api):
 			tid,
 			state=new_state,
 			actor="master",
-			note=_truncate_note(txt, 160),
+			note=_truncate_note(txt, 160), origin="pause" if low.startswith("paused") else "status",
 		)
 
 	def on_t_done(payload):
@@ -2523,16 +2808,18 @@ def register(api):
 		elif payload.get("type") in ("pause", "postrelease"):
 			conn = _db()
 			if (_get_row(conn, payload["id"]) or {}).get("state") in ACTIVE_STATES:
-				upsert_task_progress(conn, payload["id"], state="idle", actor="master", note="Paused")
+				upsert_task_progress(conn, payload["id"], state="idle", actor="master", note="Paused", origin="pause")
 		elif payload.get("type") == "block":
 			conn = _db()
 			state = (_get_row(conn, payload["id"]) or {}).get("state") or "idle"
-			if state != "idle":
+			if state not in ("idle", "blocked"):
 				upsert_task_progress(conn, payload["id"], state="idle", actor="master", reopened=state in TERMINAL_STATES)
 		elif payload.get("type") == "resume":
 			conn = _db()
 			row = _get_row(conn, payload["id"])
-			if row is not None and row.get("state") == "done":
+			if row and row.get("origin") == "pause":
+				upsert_task_progress(conn, payload["id"], state="idle", note="", expected=row, origin="resume")
+			elif row is not None and row.get("state") == "done":
 				upsert_task_progress(conn, payload["id"], state="idle", reopened=True, note="Resumed")
 
 	def on_agent_add(payload):
@@ -2548,34 +2835,41 @@ def register(api):
 		except ValueError:
 			est_sec = None
 		missing = []
+		entries = _agent_entries(os.path.join(api.state_dir, "procs.json"))
 		for tid in tasks:
+			matches = [e for e in entries if e.get("agent") == agent and tid in _tasks_of(e)]
+			if len(matches) != 1:
+				continue
+			entry = matches[0]
 			row = _get_row(conn, tid)
 			has_est = bool(row and row.get("est_seconds"))
-			if row is None or row.get("state") == "idle":
+			what = entry.get("what") or ""
+			reserved = what.startswith("foreground agent ") or ("registered by master.py brief" in what
+			           and not entry.get("agent_id") and "agent_path=" not in what)
+			if (not reserved and entry.get("run_id") and _agent_running(entry, project_dir)
+			        and (row is None or row.get("state") == "idle")):
 				upsert_task_progress(
 					conn,
 					tid,
 					state="in_progress",
 					actor=agent,
-					note=f"started by {agent}",
+					note=f"started by {agent}", origin="agent", owner_run=entry["run_id"], expected=row,
+					validate=lambda: _get_row(conn, tid) == row and entries == _agent_entries(os.path.join(api.state_dir, "procs.json")),
 					est_seconds=None if has_est else est_sec,
 				)
 			elif est_sec and not has_est:
-				upsert_task_progress(conn, tid, est_seconds=est_sec, actor=agent, note="estimate set by agent-add --est")
+				upsert_task_progress(conn, tid, est_seconds=est_sec, actor=agent)
 			if not has_est and not est_sec:
 				missing.append("T%d" % int(tid))
 		if missing:
 			print("hint: %s has no estimate; add --est 30m (agent-add) or t-est N --est 30m, else the dashboard shows an estimate from similar tasks" % ", ".join(missing))
 
-	def on_agent_done(payload):
-		"""Reconcile the progress rows after an agent finished."""
-		_db()	# T83: reconcile (registry already marks the agent done before this event)
-
 	def status_summary():
 		"""Return the task progress lines for the status output."""
-		conn = _db()
 		titles = _load_ledger_titles(project_dir)
-		stored = {r["task_id"]: r for r in _all_rows(conn)}
+		rows = _read_progress_rows(api.state_path("task_progress.db"))
+		stored = _rows_by_id(project_progress(rows, titles, _agent_entries(os.path.join(api.state_dir, "procs.json")),
+		                                     project_dir, _main()))
 		now = time.time()
 		active = []
 		for tid in sorted(stored):
@@ -2626,6 +2920,7 @@ def register(api):
 		args="[--all] [--json] [--next] [--history N]",
 		min_args=0,
 	)
+	api.command("t-snooze", cmd_t_snooze, args="N SECONDS", help="delay stall and quiet-agent warnings for a running task (master only)", min_args=2)
 	api.command("task-loop-check", cmd_loop_check, args="[--pause | --resume]", help="check pending tasks and progress stalls (task_loop.stall_seconds) once using local quota")
 	api.command("task-loop", cmd_task_loop, args="start | stop | status", help="background loop that pushes the master (inbox) about pending and stalled tasks; stop = off until start (also across re-claims)")
 	api.on_prompt(on_prompt_loop)
@@ -2636,6 +2931,5 @@ def register(api):
 	api.on("t_done", on_t_done)
 	api.on("ledger_event", on_ledger_event)
 	api.on("agent_add", on_agent_add)
-	api.on("agent_done", on_agent_done)
 	api.on_status(status_summary)
 	api.brief_pitfalls(brief_pitfall)

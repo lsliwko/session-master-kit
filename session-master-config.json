@@ -56,6 +56,7 @@
 	// Foreground jobs only (master.py agent-run). To disable the sandbox in a trusted project use agent_sandbox: { gpt: "off" }.
 	// With off the agent can write everywhere and use the internet. The git guard only prevents accidents.
 	agent_sandbox: { gpt: "workspace" },
+	agent_kind_tiers: { code: "mid", hard: "top", fix: "mid", review: "mid", sweep: "light", translate: "mid" },
 
 	// Dashboard-level defaults (tier choices, provider rules); values saved in the dashboard (general-settings.json in the
 	// state folder) replace these per key. Default: {}.
@@ -115,6 +116,9 @@
 
 	// Large tool-output guard: tool results over threshold_bytes get a hint to use a compact wrapper.
 	large_output_guard: { enabled: true, threshold_bytes: 16384 },
+
+	// Record shell and permission event metadata locally for master.py command-audit. Default: off.
+	// command_audit: true,
 
 	// Suggest an available search index on recursive scans once per session and index. Set false to disable.
 	index_hints: true,

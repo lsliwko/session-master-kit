@@ -9,8 +9,8 @@ if "M" not in globals():
     from smk.base.flat import MASTER as M
 
 WARNING_AT = 10
-SEARCHES = {"doc-search.py": {"q", "section", "toc"},
-            "code-search.py": {"q", "def", "outline", "callers", "callees", "uses", "hier", "str", "writers"}}
+SEARCHES = {"doc-search.py": {"q", "section", "toc", "tool", "usage", "decision", "local"},
+            "code-search.py": {"q", "def", "outline", "callers", "callees", "uses", "hier", "str", "writers", "local"}}
 RANGES = ("offset", "limit", "StartLine", "EndLine", "start_line", "end_line", "pages", "range")
 
 

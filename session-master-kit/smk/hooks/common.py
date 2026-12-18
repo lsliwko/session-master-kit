@@ -21,8 +21,19 @@ from smk.base.flat import submod as _submod
 open = PC.text_open  # text files are UTF-8 on every OS
 
 
+def audit_command(data, event, gate=None):
+	"""Observe the normalized payload without affecting the host response or any gate."""
+	if home.CONFIG.get("command_audit") is True:
+		try:
+			from smk.usage import command_audit
+			command_audit.record(home.STATE, data, event, gate)
+		except Exception:
+			pass
+
+
 def _record_refusal(data, gate):
 	"""Keep the original deny response even if the history module cannot load."""
+	audit_command(data, "blocked", gate)
 	try:
 		_submod("run_history").record_refusal(P, home.STATE, data, gate)
 	except Exception:

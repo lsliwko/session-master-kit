@@ -24,6 +24,14 @@ EXTRA_NORM = ([	# values that differ from run to run: random run ids, hashes of 
 	(re.compile(r"(?m)^python3 -I session-master-kit/master\.py optimize .*\n"), ""),	# `optimize` was added after 11.9.0: an extra command in the help
 	(re.compile(r"\[--approval \[--all-pictures\]\]"), "[--approval]"),
 	(re.compile(r"q-review N approve \[A\|B\|C\]"), "q-review N approve A|B|C"),
+	# Compare the shared syntax while retaining every command and event from the older kit.
+	(re.compile(r" \[--task N\] \[--kind K\] \[--limit MINUTES\]\n +\[--work-dir DIR\].*\n +python3 -I session-master-kit/master\.py agent-run --follow-up .*"), ""),
+	(re.compile(r" \[--newlines\]"), ""),
+	(re.compile(r'9\.9\.0: label (?:EVERY text option "\(a\) \.\.\. \(b\) \.\.\."|each option \(a\), \(b\), … on its own line\. --newlines expands \\n in the question);'), "9.9.0: label options;"),
+	(re.compile(r"(?m)^python3 -I session-master-kit/master\.py report --baseline .*\n +# Compare usage and context .*\n"), ""),
+	(re.compile(r"(?m)^python3 -I session-master-kit/master\.py command-audit .*\n"), ""),
+	(re.compile(r" \[--audit \| --disposable \| --dedupe\]"), ""),
+	(re.compile(r"(?m)post_compact, loop_tick$"), "post_compact"),
 	(re.compile(r"WARNING: 1-minute load[^\n]*\n?"), ""),	# only on a busy machine, and only in the run that started then
 ])
 

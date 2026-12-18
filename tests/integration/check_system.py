@@ -69,13 +69,8 @@ def _c_index_watch():
 	finally:
 		rc, out = run([sys.executable, "-I", script, "stop"], env=env, cwd=proj)
 		time.sleep(1)
-		if pid:
-			try:
-				os.kill(pid, 0)
-				os.kill(pid, 15)
-				raise AssertionError("watcher pid %d survived `stop`" % pid)
-			except ProcessLookupError:
-				pass
+		if pid and itlib.tkit.signal_fixture(pid, 15, script):
+			raise AssertionError("watcher pid %d survived `stop`" % pid)
 
 
 def _c_keep_awake():

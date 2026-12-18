@@ -303,7 +303,8 @@ try:
 	good, payload = D._start_task(nid)
 finally:
 	subprocess.run = real_run
-ok(good and "forced failure" in json.dumps(payload), "D33 a failed t-status is reported in the start answer")
+ok(not good and "forced failure" in json.dumps(payload) and D._load_task_progress_db()[0][nid]["state"] == "idle",
+   "D33 a failed t-status leaves progress idle")
 subprocess.run = failing("t-est")
 try:
 	good, payload = D._add_task("Added with failing t-est")

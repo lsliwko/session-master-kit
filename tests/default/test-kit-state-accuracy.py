@@ -1,0 +1,280 @@
+"""Offline dashboard state, plugin capability and write-generation regressions."""
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "session-master-kit"))
+import dashboard
+M = dashboard.M
+from smk.dashboard import actions_add, actions_core, actions_tasks, api_core, api_reads, shared, snapshot, snapshot_cache, snapshot_live, task_tokens
+from smk.pluginhost import loader
+
+
+class Reads(unittest.TestCase):
+	"""Force the relevant request order without sleeps, a web server or process probes."""
+
+	def setUp(self):
+		"""Start with an empty memo and no project file probes."""
+		ledger = patch.object(api_core, "_check_ledger")
+		ledger.start()
+		self.addCleanup(ledger.stop)
+		api_core._invalidate()
+
+	def test_overlapping_write(self):
+		"""A new reader must finish while the old leader is still collecting."""
+		entered, release = threading.Event(), threading.Event()
+		results = []
+		def collect(live):
+			"""Delay publication of the pre-write collection until the fresh one has returned."""
+			ticket = snapshot_cache.source_ticket()
+			old = not entered.is_set()
+			if old:
+				entered.set()
+				release.wait()
+			key = "old" if old else "new"
+			snapshot_cache.publish_sources(ticket, {key: 1}, {key: 2})
+			return {"key": key}
+		with patch.object(snapshot, "collect_snapshot", collect):
+			thread = threading.Thread(target=lambda: results.append(api_core._snapshot()))
+			thread.start()
+			try:
+				self.assertTrue(entered.wait(10))
+				api_core._invalidate()
+				with patch.object(threading.Event, "wait", side_effect=AssertionError("joined a stale flight")):
+					self.assertEqual(api_core._snapshot(), {"key": "new"})
+			finally:
+				release.set()
+				thread.join()
+			self.assertEqual(results, [{"key": "old"}])
+			self.assertEqual(api_core._snapshot(), {"key": "new"})
+			self.assertEqual(snapshot_cache._AGENT_SOURCES, {"new": 1})
+			self.assertEqual(snapshot_cache._COMPACTION_SOURCES, {"new": 2})
+			self.assertFalse(snapshot_cache._SNAP_FLIGHT["events"])
+
+	def test_live_write(self):
+		"""A fresh panel read does not wait on a pre-write collection or trigger full statistics."""
+		entered, release = threading.Event(), threading.Event()
+		def collect():
+			"""Allow the second generation to finish first."""
+			if entered.is_set():
+				return {"questions_detail": [{"id": 42}]}
+			entered.set()
+			release.wait(10)
+			return {"questions_detail": []}
+		with patch.object(snapshot_live, "live_snapshot", side_effect=collect), patch.object(api_core, "_snapshot", side_effect=AssertionError):
+			old = threading.Thread(target=api_core._live_snapshot)
+			old.start()
+			try:
+				self.assertTrue(entered.wait(10))
+				before = api_core._MEMO["live_lock"]
+				api_core._invalidate()
+				self.assertIsNot(api_core._MEMO["live_lock"], before)
+				self.assertEqual(api_reads.get_panel({}, {}, "questions")["open"], [{"id": 42}])
+			finally:
+				release.set()
+				old.join()
+			self.assertEqual(api_core._live_snapshot()["questions_detail"], [{"id": 42}])
+
+	def test_claims_read_only(self):
+		"""Filtering a stale claim in a GET never prunes the shared file."""
+		claims = {"old": {"pid": 41}, "new": {"pid": 42}}
+		with patch.object(M, "read_file_locks", return_value=claims) as read, \
+		     patch.object(M, "owner_state", side_effect=lambda entry: "unknown" if entry["pid"] == 42 else "dead"):
+			self.assertEqual(snapshot_live._live_file_locks(), {"new": {"pid": 42}})
+			read.assert_called_once_with(prune=False)
+			self.assertIn("old", claims)
+
+	def test_follower_paths(self):
+		"""An error is shared. A timed-out follower can collect without dropping the leader."""
+		event = Mock(error=ValueError("failed"))
+		flights = snapshot_cache._SNAP_FLIGHT["events"]
+		with patch.dict(flights, {snapshot_cache.current_generation(): event}), patch.object(snapshot, "collect_snapshot", return_value=7) as collect:
+			with self.assertRaisesRegex(ValueError, "failed"):
+				snapshot.shared_snapshot()
+			collect.assert_not_called()
+			event.wait.return_value = False
+			self.assertEqual(snapshot.shared_snapshot(), 7)
+			self.assertIn(event, flights.values())
+		with patch.object(snapshot, "collect_snapshot", side_effect=ValueError("leader")):
+			with self.assertRaisesRegex(ValueError, "leader"):
+				snapshot.shared_snapshot()
+		self.assertFalse(flights)
+
+	def test_publish_order(self):
+		"""An invalidation before flight registration and an out-of-order completion retire old sources."""
+		old = snapshot_cache.current_generation()
+		api_core._invalidate()
+		with snapshot_cache.generation(old):
+			snapshot_cache.publish_sources(snapshot_cache.source_ticket(), {"old": 1}, {"old": 2})
+		self.assertFalse(snapshot_cache._AGENT_SOURCES)
+		first, second = snapshot_cache.source_ticket(), snapshot_cache.source_ticket()
+		snapshot_cache.publish_sources(second, {"live": 1}, {"live": 2})
+		snapshot_cache.publish_sources(first, {"old": 1}, {"old": 2})
+		self.assertEqual(snapshot_cache.source("agent", "live"), 1)
+		self.assertEqual(snapshot_cache.source("compaction", "live"), 2)
+
+
+class Progress(unittest.TestCase):
+	"""Use real plugin registration and a private database with a decoy disabled registration."""
+
+	def setUp(self):
+		"""Point both readers at the same private progress database."""
+		tmp = tempfile.TemporaryDirectory()
+		self.addCleanup(tmp.cleanup)
+		self.root = Path(tmp.name)
+		self.db = self.root / "plugins/task_progress/task_progress.db"
+		self.db.parent.mkdir(parents=True)
+		for guard in (patch.object(M, "STATE", str(self.root)), patch.object(M, "REPO", str(self.root)),
+		              patch.object(M, "PROCS", str(self.root / "procs.json")), patch.object(M, "PROJECTS", None),
+		              patch.object(loader, "_PLUGINS", None), patch.dict(loader.PLUGIN_CMDS, clear=True),
+		              patch.dict(os.environ, MASTER_NO_PLUGINS=""), patch.dict(sys.modules)):
+			guard.start()
+			self.addCleanup(guard.stop)
+
+	def plugin(self, path, **config):
+		"""Load the file through the host, then ask the dashboard what was enabled."""
+		with patch.object(loader, "_plugin_conf", return_value=dict(dirs=[str(path)], **config)):
+			M.load_plugins(force=True)
+			return shared._load_task_progress_plugin()
+
+	def test_custom_disabled_failed(self):
+		"""Custom plugin folders work, refused commands and failed or disabled plugins provide no capability."""
+		path = self.root / "task_progress.py"
+		path.write_text('def register(api): api.command("t-est", print)\ndef compute_view(row, now): return row\n')
+		self.assertIsNone(self.plugin(self.root, disabled=["task_progress"]))
+		self.assertIsNone(self.plugin(self.root, enabled=[]))
+		self.assertEqual(Path(self.plugin(self.root).__file__), path)
+		self.assertIs(shared.ledger.progress_plugin(), shared._load_task_progress_plugin())
+		with patch.dict(os.environ, MASTER_NO_PLUGINS="1"):
+			self.assertIsNone(self.plugin(self.root))
+		path.write_text('def register(api): raise ValueError("failed")\n')
+		self.assertIsNone(self.plugin(self.root))
+		path.write_text('def register(api): pass\ndef compute_view(row, now): return row\n')
+		self.assertIsNone(self.plugin(self.root))
+
+	def test_custom_commands(self):
+		"""A custom installation with t-est alone must never run an unrelated t-reg."""
+		path = self.root / "task_progress.py"
+		path.write_text('def register(api): api.command("t-est", print)\ndef compute_view(row, now): return row\n')
+		with patch.object(shared, "TP", self.plugin(self.root)), patch.object(actions_core, "_master_env", return_value=({}, {})), \
+		     patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "added T3: title", "")) as run:
+			self.assertTrue(actions_add._add_task("title", project="Example", est="5m")[0])
+			self.assertIn("t-add", run.call_args_list[0].args[0])
+			self.assertIn("t-est", run.call_args_list[1].args[0])
+			self.assertIn("5m", run.call_args_list[1].args[0])
+
+	def test_stopped_worker(self):
+		"""A live owner cannot keep a missing worker active or authorize a durable repair."""
+		tp = self.plugin(ROOT / "examples/plugins", enabled=["task_progress"])
+		worker = dict(kind="agent", agent="job", tasks=[1], run_id="first", worker_pid=123, worker_lstart="fake")
+		row = dict(task_id=1, state="in_progress", origin="agent", owner_run="first", started_at=2)
+		ledger = {1: dict(open=True, ledger_status="doing")}
+		with patch.object(M, "owner_state", return_value="dead") as identity, patch.object(M, "active_agent", return_value=True):
+			self.assertEqual(tp.project_progress([row], ledger, [worker], self.root, M)[0]["state"], "review")
+			identity.return_value = "unknown"
+			self.assertEqual(tp.project_progress([row], ledger, [worker], self.root, M)[0]["state"], "review")
+			identity.return_value = "alive"
+			self.assertEqual(tp.project_progress([row], ledger, [worker], self.root, M)[0]["state"], "in_progress")
+			self.assertIsNone(tp._repair(row, [worker], self.root, ledger[1]))
+		self.assertEqual(tp.project_progress([row], {1: dict(open=False)}, [], self.root, M)[0]["state"], "done")
+		self.assertEqual(tp.project_progress([], ledger, [], self.root, M)[0]["state"], "in_progress")
+		self.assertEqual(row["state"], "in_progress")
+
+	def test_read_only(self):
+		"""A read can project the current run's exit without modifying schema, history or stored state."""
+		tp = self.plugin(ROOT / "examples/plugins", enabled=["task_progress"])
+		with closing(sqlite3.connect(str(self.db), isolation_level=None)) as db:
+			tp._init_db(db)
+			tp.upsert_task_progress(db, 1, state="in_progress", actor="job", origin="agent", owner_run="first", now=10)
+			db.execute("PRAGMA user_version=0")
+			before = list(db.iterdump())
+			agent = dict(kind="agent", agent="job", run_id="first", tasks=[1], done=True)
+			with patch.object(shared, "TP", tp), patch.object(tp, "_load_ledger_titles", return_value={1: {"open": True}}), \
+			     patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
+				rows, history = task_tokens._load_task_progress_db([agent])
+				self.assertEqual(rows[1]["state"], "idle")
+				self.assertEqual(history[1][0]["state"], "in_progress")
+				self.assertEqual(connect.call_count, 1)
+				self.assertIn("mode=ro", connect.call_args.args[0])
+			self.assertEqual(before, list(db.iterdump()))
+			self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (0,))
+			with patch.object(shared, "TP", None), patch.object(sqlite3, "connect", side_effect=AssertionError):
+				self.assertEqual(task_tokens._load_task_progress_db(), ({}, {}))
+
+	def test_release_keeps_manual_block(self):
+		"""A dependency release does not alter an independent progress hold."""
+		tp = self.plugin(ROOT / "examples/plugins", enabled=["task_progress"])
+		ledger = shared.submod("ledger")
+		with closing(sqlite3.connect(str(self.db), isolation_level=None)) as db:
+			tp._init_db(db)
+			tp.upsert_task_progress(db, 1, state="blocked", note="manual", now=1)
+			with patch.object(M, "post") as post, patch.object(tp, "_load_ledger_titles", return_value={1: {"open": True}}):
+				ledger._finish_question_releases({1: dict(announce=True, answers={1: "yes"}, paused=False)}, 2)
+				self.assertIn("progress is blocked", post.call_args.args[1])
+			self.assertEqual(tp._get_row(db, 1)["state"], "blocked")
+
+	def test_ledger_projection(self):
+		"""A stale task view cannot schedule work or hide an outstanding answer after a wait clears."""
+		tp = self.plugin(ROOT / "examples/plugins", enabled=["task_progress"])
+		path = self.root / "ledger.jsonl"
+		view = self.root / "tasks.md"
+		view.write_text("## Open\n### T1 | Old\n- Status: open\n")
+		events = [dict(kind="q", id=3, event="add", title="Choose", text="Which?"),
+		          dict(kind="t", id=1, event="add", title="New", text="Work", on=["Q3"])]
+		def save():
+			"""Replace the isolated ledger with the next fixture revision."""
+			path.write_text("".join(json.dumps(e) + "\n" for e in events))
+		with patch.dict(os.environ, MASTER_LEDGER_FILE=str(path), MASTER_TASKS_FILE=str(view)):
+			save()
+			titles = tp._load_ledger_titles(self.root, M)
+			self.assertEqual(titles[1]["title"], "New")
+			self.assertEqual(tp._loop_tasks(titles, [], 1)["pending"], [])
+			events.append(dict(kind="q", id=3, event="answer", text="Yes", answer_id="reply"))
+			save()
+			self.assertEqual(tp._loop_tasks(tp._load_ledger_titles(self.root, M), [], 1)["pending"], [1])
+			self.assertFalse(shared.ledger.question_snapshot()[3][3]["answer_handled"])
+			events.append(dict(kind="q", id=3, event="handled", by="master", answer_id="reply"))
+			save()
+			self.assertTrue(shared.ledger.question_snapshot()[3][3]["answer_handled"])
+
+	def test_wal_invalidates_both_views(self):
+		"""An independent progress commit invalidates cached task data before its TTL expires."""
+		with patch.object(api_core, "_check_ledger", wraps=api_core._check_ledger), \
+		     patch.object(snapshot, "shared_snapshot", side_effect=[{"id": 1}, {"id": 2}]):
+			self.db.touch()
+			api_core._invalidate()
+			self.assertEqual(api_core._snapshot(), {"id": 1})
+			Path(str(self.db) + "-wal").write_bytes(b"commit")
+			self.assertEqual(api_core._snapshot(), {"id": 2})
+			self.assertEqual(api_core._live_snapshot(), {"id": 2})
+
+	def test_partial_writes(self):
+		"""Keep a committed ID on registration failure and never prewrite progress on a refused start."""
+		with patch.object(shared, "TP", object()), patch.object(actions_core, "_master_env", return_value=({}, {})), \
+		     patch.object(subprocess, "run") as run:
+			run.side_effect = [subprocess.CompletedProcess([], 1, "added T42: Title\n", "progress failed"),
+			                   subprocess.CompletedProcess([], 0, "posted #1", "")]
+			ok, result = actions_add._add_task("Title", project="Example", est="5m")
+			self.assertTrue(ok)
+			self.assertEqual(result["task_id"], 42)
+			self.assertIn("t-est 42", result["warnings"][0])
+			run.side_effect = subprocess.TimeoutExpired([], 20)
+			self.assertIn("before retrying", actions_add._add_task("Title", project="Example")[1]["error"])
+			run.reset_mock()
+			with patch.object(actions_tasks, "_lookup_open_task", return_value=({"id": 1}, None)):
+				self.assertFalse(actions_tasks._start_task(1)[0])
+				self.assertEqual(run.call_count, 1)
+				self.assertIn("t-status", run.call_args.args[0])
+
+
+if __name__ == "__main__":
+	unittest.main()

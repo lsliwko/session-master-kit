@@ -455,6 +455,69 @@ class Refresh(unittest.TestCase):
 		os.remove(os.path.join(self.R, "sub", "t.txt"))
 		os.remove(os.path.join(self.C, "sub", "s.txt"))
 
+	def test_case_rename_only(self):
+		"""Equal bytes still require a rename, even when the add sorts before the delete."""
+		os.rename(os.path.join(self.C, "a.txt"), os.path.join(self.C, "stage"))
+		os.rename(os.path.join(self.C, "stage"), os.path.join(self.C, "A.txt"))
+		self.merge()
+		self.assertEqual(tree(self.R), tree(self.C))
+		self.merge(force=True)
+		self.assertEqual(tree(self.R), tree(self.C))
+
+	def test_case_rename_folder(self):
+		"""A refresh changes a shared parent once and preserves both files."""
+		os.rename(os.path.join(self.R, "sub"), os.path.join(self.R, "stage"))
+		os.rename(os.path.join(self.R, "stage"), os.path.join(self.R, "Sub"))
+		self.edit(self.R, "Sub/t.txt", "t", "changed")
+		self.refresh()
+		self.assertEqual(tree(self.C), tree(self.R))
+		self.assertEqual(self.changed(), [])
+
+	def test_case_rename_merge(self):
+		"""Both sort orders, with and without edits, dry run, replay and revert."""
+		for old, new in (("sub/s.txt", "sub/S.txt"), ("CHANGELOG.md", "changelog.md")):
+			os.rename(os.path.join(self.C, old), os.path.join(self.C, "stage"))
+			os.rename(os.path.join(self.C, "stage"), os.path.join(self.C, new))
+		write(os.path.join(self.C, "changelog.md"), b"edited\r\n")
+		before = tree(self.R)
+		dry = self.merge(dry=True)
+		self.assertEqual(tree(self.R), before)
+		out = self.merge()
+		self.assertEqual(tree(self.R), tree(self.C))
+		for report in (dry, out):
+			self.assertIn("sub/s.txt -> sub/S.txt", report)
+			self.assertIn("CHANGELOG.md -> changelog.md", report)
+			self.assertIn("git mv -f", report)
+		self.assertIn("already applied", self.merge())
+		for rel in ("sub/S.txt", "changelog.md"):
+			os.remove(os.path.join(self.R, rel))
+		for rel in ("sub/s.txt", "CHANGELOG.md"):
+			write(os.path.join(self.R, rel), before[rel][0])
+		self.merge()
+		self.assertEqual(tree(self.R), tree(self.C))
+
+	def test_case_rename_refresh(self):
+		"""The old spelling leaves the base even after an interrupted refresh."""
+		os.rename(os.path.join(self.R, "a.txt"), os.path.join(self.R, "stage"))
+		os.rename(os.path.join(self.R, "stage"), os.path.join(self.R, "A.txt"))
+		with mock.patch.object(CM, "_adopt_base", side_effect=KeyboardInterrupt):
+			self.assertRaises(KeyboardInterrupt, self.refresh)
+		self.refresh()
+		self.assertEqual(tree(self.C), tree(self.R))
+		self.assertEqual(self.changed(), [])
+		self.edit(self.C, "A.txt", "line 1", "edited")
+		self.merge()
+		self.assertEqual(tree(self.C), tree(self.R))
+
+	def test_case_rename_preserves_target_edits(self):
+		"""A conflicting edit to the old path still stops the whole merge."""
+		os.rename(os.path.join(self.C, "a.txt"), os.path.join(self.C, "stage"))
+		os.rename(os.path.join(self.C, "stage"), os.path.join(self.C, "A.txt"))
+		self.edit(self.R, "a.txt", "line 1", "edited")
+		before = tree(self.R)
+		self.merge(1)
+		self.assertEqual(tree(self.R), before)
+
 	def test_refresh_then_merge_equals_direct_merge(self):
 		"""Text, CRLF, no final newline, binary, new, deleted and changelog files: same target with and without a refresh; mtimes are used safely."""
 		self.both_sides()

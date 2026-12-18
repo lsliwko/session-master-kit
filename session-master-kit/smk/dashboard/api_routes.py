@@ -260,9 +260,11 @@ def handle(handler, method, ctx):
 			if ctx["restarting"].is_set():
 				raise api_core.ApiError(409, "conflict", "dashboard is restarting")
 			extra = {"handler": handler} if fn in _NEEDS_HANDLER else {}
-			status, data = fn(call_ctx, body, *args, **extra)
-			if fn is not api_views.patch_view_settings:
-				api_core._invalidate()
+			try:
+				status, data = fn(call_ctx, body, *args, **extra)
+			finally:	# a secondary write can fail after the ledger committed
+				if fn is not api_views.patch_view_settings:
+					api_core._invalidate()
 			_send_json(handler, status, {"ok": True, "data": data})
 			after = call_ctx.get("after")
 			if after:

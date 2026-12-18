@@ -157,6 +157,7 @@ Effect: **observe** = return value ignored; **context** = returned text is added
 | `ledger_event` | `t-set`, `t-redo`, `t-spend`, `t-wait`, `t-link`, `t-size`, `t-check`, `q-cost`, `q-rule`, the size flags of `agent-done` | `kind` (`t`/`q`), `id`, `type` (ledger event name: `set`, `rework`, `spend`, `wait`, `link`, `size`, `check`, `cost`, `rule`), `fields` (JSON of the event fields), `tasks_path` or `questions_path`, `ledger_path` | observe | spend alarm, mirror checks to CI |
 | `handover_check` | `claim`, `procs`, `handover-age` | `file`, `handover_path`, `minutes`, `tracked`, `untracked`, `stale` | observe | warn when the handover is stale |
 | `master_claim` | `claim` (after the lock is written) | `name`, `pid`, `previous_master`, `older_sessions` (names), `lock_path`, `inbox_path` | observe | log master changes, notify |
+| `loop_tick` | Each task-loop round that reaches maintenance, before its interval check | `now` (epoch seconds) | observe | check whether a scheduled job is due |
 | `inbox_post` | `post`, `api.post` | `n`, `sender`, `text`, `master`, `inbox_path` | observe | desktop notification for a new post |
 | `brief_written` | `brief JOB` (skeleton file written) | `job`, `model`, `board`, `placeholders`, `brief_path` | observe | lint the brief file |
 | `after_demo_queued` | `after-demo`, `api.after_demo` | `id`, `command`, `pid`, `owner`, `position`, `log_path`, `queue_path` | observe | show the queue length |

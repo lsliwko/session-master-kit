@@ -196,7 +196,7 @@ class IndexLifecycle(Base):
     """index: full, incremental, delete, mtime-only touch, configuration and root changes."""
 
     def test_full_index_counts(self):
-        """First index reads every file; the second reads none (all reused) and stats shows the totals."""
+        """The second scan reuses every indexed file and stats shows the totals."""
         out = self.index()
         self.assertRegex(out, r"indexed 8/8 files changed")
         out = self.index()
@@ -237,8 +237,8 @@ class IndexLifecycle(Base):
         self.assertIn("indexed 1/8 files changed", out)
         self.assertEqual(self.db().execute("select count(*) from sym").fetchone()[0], before)
 
-    def test_unchanged_mtime_is_not_reread(self):
-        """A content change with the identical mtime is not seen (documented mtime rule)."""
+    def test_size_change_with_preserved_mtime(self):
+        """A larger source replaces the old symbols even when its timestamp is restored."""
         self.index()
         p = os.path.join(self.proj, "src/com/x/Pet.java")
         mt = os.path.getmtime(p)
@@ -246,8 +246,8 @@ class IndexLifecycle(Base):
             f.write("package com.x;\npublic interface Pet {\n    String ownerRenamed();\n}\n")
         os.utime(p, (mt, mt))
         self.index()
-        self.assertIn("Pet.owner", self.q("def", "owner"))
-        self.assertIn("no definition", self.q("def", "ownerRenamed"))
+        self.assertIn("no definition", self.q("def", "owner"))
+        self.assertIn("Pet.ownerRenamed", self.q("def", "ownerRenamed"))
 
     def test_config_change_forces_full_reread(self):
         """Changing the code_search configuration re-reads every file on the next `index`."""
