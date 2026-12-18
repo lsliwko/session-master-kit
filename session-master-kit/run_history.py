@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+from smk.base.errors import KitError
 
 REFUSALS = "command-refusals.json"
 TEST_PACKS = "test-pack-timings.json"
@@ -136,7 +137,7 @@ def timings(files, state, project_id=None):
 def import_ci(args):
 	"""Import job timing exports from local files without contacting the CI server."""
 	if not args or any(arg.startswith("-") for arg in args):
-		sys.exit("usage: master.py ci-timings-import JOBS.json [JOBS.json ...]")
+		raise KitError("usage: master.py ci-timings-import JOBS.json [JOBS.json ...]")
 	try:
 		rows = []
 		for path in args:
@@ -147,5 +148,5 @@ def import_ci(args):
 				row["project_id"] = M.PROJECTS.current() if M.PROJECTS else "home"
 			_append(M.PC.state_files(), os.path.join(M.STATE, CI_JOBS), rows, key="id")
 	except (OSError, ValueError) as ex:
-		sys.exit(str(ex))
+		raise KitError(str(ex))
 	print(f"CI timing records imported: {len({r['id'] for r in rows})}")

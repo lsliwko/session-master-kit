@@ -9,25 +9,22 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
 KIT = SRC / "session-master-kit"
-INSTALLER = KIT / "installer.py"
+INSTALLER = Path(tkit.kit_path("installer", folder=KIT))
 T = Path(tempfile.mkdtemp(prefix="kitinstmerge-"))
 atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 HOME = T / "home"
 (HOME / ".claude").mkdir(parents=True)
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_", "SESSION_MASTER", "MASTER_"))}
 ENV.update(HOME=str(HOME), USERPROFILE=str(HOME), MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", PYTHONIOENCODING="utf-8")
-fails = 0
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 def project(name):
@@ -147,9 +144,7 @@ if hasattr(os, "symlink") and os.name != "nt":
 else:
 	print("SKIP symlinked settings (Windows)")
 
-spec = importlib.util.spec_from_file_location("smk_installer_test", INSTALLER)
-inst = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(inst)
+inst = tkit.load_path("smk_installer_test", INSTALLER)
 # ---- 8. kill mid-install, rerun repairs
 P8 = project("killed install")
 code = ("import os,sys,importlib.util\n"
@@ -192,5 +187,5 @@ ok(rc == 0 and (P10 / ".mcp.json").read_bytes() == before, "--mcp twice changes 
 rc, out = setup(P10, "--yes", "--mcp")
 ok(rc != 0 and "cannot merge" in out and (P10 / ".mcp.json").read_text() == '{"mcpServers": []}', "--mcp refuses a non-object mcpServers and leaves the file")
 shutil.rmtree(T, ignore_errors=True)
-print("FAILS:", fails)
-sys.exit(1 if fails else 0)
+print("FAILS:", tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

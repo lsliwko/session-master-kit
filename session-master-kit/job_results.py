@@ -9,6 +9,7 @@ import shutil
 import stat
 import sys
 import time
+from smk.base import timefmt
 
 M = globals().get("M")
 MIB = 1024 * 1024
@@ -404,7 +405,7 @@ def keep_run(job, work):
 	try:
 		for rel, data in files.items():
 			write(str(stage / rel), data)
-		write(str(stage / RUN_MARKER), ("%s %s\n" % (digest, time.strftime("%Y-%m-%d %H:%M:%S"))).encode())
+		write(str(stage / RUN_MARKER), ("%s %s\n" % (digest, timefmt.format_local())).encode())
 		M.PC.replace_atomic(stage, dest)
 	finally:
 		shutil.rmtree(stage, ignore_errors=True)
@@ -442,7 +443,7 @@ def _show_run(root, job, number):
 		return 1
 	for proj, _, n, run, stamp in rows:
 		files = list(_run_files(run))
-		print("%s run %d | %s | %s | %s,%d file(s)" % (job, n, proj, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp)),
+		print("%s run %d | %s | %s | %s,%d file(s)" % (job, n, proj, timefmt.format_local(stamp),
 		                                          "%s bytes " % format(sum(s for _, s in files), ","), len(files)))
 		for rel, _ in files:
 			print("  " + rel)
@@ -474,14 +475,14 @@ def cli(args):
 				continue
 			found = True
 			files = list(_files(p))
-			date = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp))
+			date = timefmt.format_local(stamp)
 			print(f"{p.name} | {date} | {sum(n for _, n in files):,} bytes | {len(files)} file(s)")
 			for rel, _ in files:
 				print(f"  {rel}")
 		for proj, name, n, folder, stamp in _run_rows(root, args[0] if args else None):
 			found = True
 			files = list(_run_files(folder))
-			print("  run %d | %s | %s | %s bytes | %d file(s) | %s" % (n, name, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp)),
+			print("  run %d | %s | %s | %s bytes | %d file(s) | %s" % (n, name, timefmt.format_local(stamp),
 			                                                         format(sum(s for _, s in files), ","), len(files), proj))
 		if not found:
 			print(f"results: no saved files for {args[0]}" if args else "results: no saved jobs")

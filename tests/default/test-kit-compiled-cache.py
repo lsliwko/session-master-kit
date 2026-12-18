@@ -7,12 +7,14 @@ _kit_loader() in every file.
 Usage: python3 -I test-kit-compiled-cache.py KIT_PROJECT_ROOT"""
 import ast
 import atexit
-import importlib.util
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
@@ -22,16 +24,11 @@ atexit.register(shutil.rmtree, T, ignore_errors=True)
 PR = os.path.join(T, "proj")
 KIT = os.path.join(PR, "session-master-kit")
 CACHE = os.path.join(KIT, ".state", "pycache")
-MASTER = os.path.join(KIT, "master.py")
+MASTER = tkit.kit_path("master", folder=KIT)
 SKIP = shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", ".state", "plugins", "session-master-config.json")
-fails = 0
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	fails += not cond
+ok = tkit.ok
 
 
 def run(script, *args, project=PR, flags=("-I",)):
@@ -77,10 +74,7 @@ def swap(path, old, new):
 
 def loader(path=None):
 	"""A fresh instance of kit_loader.py."""
-	sp = importlib.util.spec_from_file_location("kl_test", path or os.path.join(KIT, "kit_loader.py"))
-	mod = importlib.util.module_from_spec(sp)
-	sp.loader.exec_module(mod)
-	return mod
+	return tkit.load_path("kl_test", path or tkit.kit_path("kit_loader", folder=KIT))
 
 
 sys.dont_write_bytecode = True	# this test loads kit_loader.py with the standard loader
@@ -109,7 +103,7 @@ KL = loader()
 hits = []
 real = KL._Loader.source_to_code
 KL._Loader.source_to_code = lambda self, *a, **k: hits.append(a) or real(self, *a, **k)
-KL.code(os.path.join(KIT, "platform_compat.py"))
+KL.code(tkit.kit_path("platform_compat", folder=KIT))
 ok(not hits, "an unchanged file is not compiled again")
 for n in ("write-gate-hook.py", "reread-guard-hook.py", "agent-brief-hook.py", "main-context-hook.py", "context-cap-hook.py", "statusline.py"):
 	run(os.path.join(KIT, n))
@@ -118,12 +112,12 @@ ok(not pycaches() and snap(PR) == before, "hook scripts and the status line leav
 # changed source, same size and same time
 swap(os.path.join(PLUG, "demo.py"), b"word-one", b"word-two")
 ok("word-two" in run(MASTER, "demo-say")[1], "a plugin changed with the same size and time takes effect at once")
-M1 = os.path.join(KIT, "mod_a.py")
+M1 = tkit.kit_path("mod_a", folder=KIT)
 write(M1, b"VALUE = 1\n")
 a = KL.load("mod_a", M1).VALUE
 swap(M1, b"1", b"2")
 ok((a, KL.load("mod_a", M1).VALUE) == (1, 2), "a module changed with the same size and time takes effect at once")
-PART = os.path.join(KIT, "master_state.py")
+PART = tkit.master_source("def lock_files(", folder=KIT)
 part = read(PART)
 write(PART, part + b"\nprint('part-one')\n")
 p1 = run(MASTER, "version")[1]
@@ -218,15 +212,15 @@ ok(res[0] == 0 and os.path.isfile(os.path.join(T, "copy-a", "session-master-kit"
 # installer
 P2 = os.path.join(T, "target")
 os.makedirs(os.path.join(P2, "docs"))
-KM = os.path.join(KIT, "master.py")
+KM = tkit.kit_path("master", folder=KIT)
 h0 = snap(P2, False)
 res = run(KM, "install", P2, "--dry-run")
 ok(res[0] == 0 and snap(P2, False) == h0, "install --dry-run into a new project writes nothing")
 res = run(KM, "install", P2)
 K2 = os.path.join(P2, "session-master-kit")
 C2 = os.path.join(K2, ".state", "pycache")
-ok(res[0] == 0 and os.path.isfile(os.path.join(K2, "kit_loader.py")) and not os.path.exists(C2), "install copies the loader and no cache")
-run(os.path.join(K2, "master.py"), "version", project=P2)
+ok(res[0] == 0 and os.path.isfile(tkit.kit_path("kit_loader", folder=K2)) and not os.path.exists(C2), "install copies the loader and no cache")
+run(tkit.kit_path("master", folder=K2), "version", project=P2)
 write(os.path.join(C2, "old.py.bin"), b"x")
 h1 = snap(P2, False)
 res = run(KM, "install", P2, "--dry-run")
@@ -251,5 +245,5 @@ ok(not missing and sorted(len(v) for v in copies.values())[:-1] == [1] and [v fo
    "_kit_loader() is the same in every file (providers/ looks one folder up), no other platform_compat loader: %s" % [len(v) for v in copies.values()])
 ok(not pycaches(), "no __pycache__ after all runs")
 
-print("ALL PASS" if not fails else "%d FAILED" % fails)
-sys.exit(1 if fails else 0)
+print("ALL PASS" if not tkit.failures() else "%d FAILED" % tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

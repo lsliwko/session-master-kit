@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+from smk.base.errors import KitError
 
 HEADINGS = {"Running": "Running", "Waiting": "Waiting",
             "Waiting for the user": "Waiting", "Next": "Next"}
@@ -133,7 +134,7 @@ def _require_master(me):
 def cli(args):
 	"""Preview the document or update it atomically while holding the master guard."""
 	if args not in ([], ["--preview"]):
-		sys.exit("usage: master.py handover-refresh [--preview]")
+		raise KitError("usage: master.py handover-refresh [--preview]")
 	path = Path(M.REPO) / M.HANDOVER
 
 	def read():
@@ -161,4 +162,4 @@ def cli(args):
 		print(f"{M.HANDOVER}: " + ("refreshed" if after != before else "already current"))
 		M.handover_size_line()
 	except (OSError, ValueError) as ex:
-		sys.exit(str(ex))
+		raise KitError(str(ex))

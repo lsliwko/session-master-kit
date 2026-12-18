@@ -10,6 +10,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import fixture_cli
@@ -35,9 +38,8 @@ ENV.update(HOME=HOME, USERPROFILE=HOME, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=
            MASTER_TEST_LOAD="1", MASTER_NO_BUILD_CHECK="1", AFTER_DEMO_BUSY="[]", MASTER_QUESTIONS_FILE=os.path.join(D, "q.md"),
            MASTER_TASKS_FILE=os.path.join(D, "t.md"), MASTER_LEDGER_FILE=os.path.join(D, "ledger.jsonl"),
            SESSION_MASTER_KIT_LEDGER_OK="1", SESSION_MASTER_NO_TASK_LOOP="1", PYTHONIOENCODING="utf-8")
-M = os.path.join(KIT, "master.py")
+M = tkit.kit_path("master", folder=KIT)
 NOW = 1_800_000_000.0
-fails = 0
 
 PASS_SNIPPET = r'''
 import contextlib, importlib.util, os, sys
@@ -65,11 +67,7 @@ print("RC", rc, [a[0] for a, _ in api.log.call_args_list if "recurring" in str(a
 '''
 
 
-def ok(cond, what, extra=""):
-	"""Print a PASS or FAIL line for COND."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what + ("" if cond else "\n" + str(extra)))
-	fails += 0 if cond else 1
+ok = tkit.ok
 
 
 def run(*args, snippet=None):
@@ -136,5 +134,5 @@ ok("posted #" in out and nudges() == 1, "question review, running: one nudge in 
 loop_pass()
 ok(nudges() == 1, "question review: the next pass adds nothing")
 
-print("fails=%d" % fails)
-sys.exit(1 if fails else 0)
+print("fails=%d" % tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

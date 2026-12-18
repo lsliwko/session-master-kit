@@ -1,5 +1,4 @@
 """Offline tests for the task loop's master-model warning."""
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -7,6 +6,10 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 
 KIT = Path(__file__).resolve().parents[2] / "session-master-kit"
@@ -14,10 +17,7 @@ KIT = Path(__file__).resolve().parents[2] / "session-master-kit"
 
 def load(name, path):
 	"""Load a kit module from its file without running the CLI."""
-	spec = importlib.util.spec_from_file_location(name, KIT / path)
-	mod = importlib.util.module_from_spec(spec)
-	spec.loader.exec_module(mod)
-	return mod
+	return tkit.load_path(name, KIT / path)
 
 
 P = load("test_master_model_providers", "providers/__init__.py")
@@ -208,6 +208,7 @@ class MasterModelWarning(unittest.TestCase):
 		master.load_config = Mock(return_value=master.CONFIG)
 		master.read_lock = Mock(return_value=self.lock)
 		master._submod = Mock(side_effect={"maintenance": self.mod, "context_tuning": TUNING}.__getitem__)
+		master.flat = SimpleNamespace(submod=master._submod)
 		api.bind({"M": master, "P": P, "_view": view, "_PROVIDER_LABELS": {}})
 		snapshot = {"master": dict(self.lock, alive=True)}
 		with patch.object(api, "_snapshot", return_value=snapshot):

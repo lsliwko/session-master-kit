@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Settings merge, concurrent edits, migration and validation. Full setup runs in live-installer-setup."""
 import atexit
-import importlib.util
 import json
 import os
 import shutil
@@ -9,25 +8,22 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
 KIT = SRC / "session-master-kit"
-INSTALLER = KIT / "installer.py"
+INSTALLER = Path(tkit.kit_path("installer", folder=KIT))
 T = Path(tempfile.mkdtemp(prefix="kitinstmerge-"))
 atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 HOME = T / "home"
 (HOME / ".claude").mkdir(parents=True)
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_", "SESSION_MASTER", "MASTER_"))}
 ENV.update(HOME=str(HOME), USERPROFILE=str(HOME), MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", PYTHONIOENCODING="utf-8")
-fails = 0
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 def project(name):
@@ -48,9 +44,7 @@ FOREIGN = {"permissions": {"allow": ["Bash(ls)"]}, "env": {"NAME": "Zoë"},
                      "Stop": [{"hooks": [{"type": "command", "command": "echo foreign-stop"}]}]}}
 
 # ---- 7. file changed between preview and write
-spec = importlib.util.spec_from_file_location("smk_installer_test", INSTALLER)
-inst = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(inst)
+inst = tkit.load_path("smk_installer_test", INSTALLER)
 p = project("race")
 f = p / "settings.json"
 f.write_bytes(b'{"a": 1}\n')
@@ -98,7 +92,7 @@ ok(json.loads('{"a": {"b": 1}, "c": [{"b": 2}]}', object_pairs_hook=inst._unique
 
 # ---- 12. migrate: repath, invalid old config, --update-settings
 P12 = project("migrate me")
-shutil.copytree(KIT, P12 / "session-master-kit", ignore=shutil.ignore_patterns("__pycache__", ".state"))
+tkit.copy_kit(P12 / "session-master-kit", KIT, skip=("__pycache__", ".state", ))
 old = P12 / "tools" / "session-master"
 (old / "plugins").mkdir(parents=True)
 (old / "plugins" / "p.py").write_text("# plugin\n")
@@ -130,7 +124,7 @@ ok(rc == 0 and "session-master-kit/master.py hook" in (P12 / ".claude" / "settin
 rc, out = migrate()
 ok(rc == 0, "migrate twice is harmless (exit %d)" % rc)
 P13 = project("migrate invalid")
-shutil.copytree(KIT, P13 / "session-master-kit", ignore=shutil.ignore_patterns("__pycache__", ".state"))
+tkit.copy_kit(P13 / "session-master-kit", KIT, skip=("__pycache__", ".state", ))
 (P13 / "tools" / "session-master").mkdir(parents=True)
 (P13 / "tools" / "session-master" / "session-master-config.json").write_text("{not json")
 r = subprocess.run([sys.executable, "-I", str(P13 / "session-master-kit" / "master.py"), "migrate"], capture_output=True, env=dict(ENV, CLAUDE_PROJECT_DIR=str(P13), SESSION_MASTER_PROJECT_DIR=str(P13)), cwd=str(P13), timeout=120)
@@ -138,5 +132,5 @@ out = (r.stdout + r.stderr).decode("utf-8", "replace")
 ok(r.returncode == 0 and "KEPT" in out and (P13 / "tools" / "session-master" / "session-master-config.json").read_text() == "{not json", "migrate keeps an invalid old config and says so: " + out[:160].strip())
 
 shutil.rmtree(T, ignore_errors=True)
-print("FAILS:", fails)
-sys.exit(1 if fails else 0)
+print("FAILS:", tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

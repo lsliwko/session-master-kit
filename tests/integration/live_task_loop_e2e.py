@@ -16,6 +16,9 @@ import sys
 import tempfile
 import time
 import unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = os.path.abspath(sys.argv.pop(1)) if len(sys.argv) > 1 and os.path.isdir(sys.argv[1]) else \
 	os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -96,7 +99,7 @@ class Fixture:
 		self.root = os.path.realpath(tempfile.mkdtemp(prefix="kitloop-e2e-"))
 		self.project = os.path.join(self.root, "proj")
 		kit = os.path.join(self.project, "session-master-kit")
-		shutil.copytree(os.path.join(SRC, "session-master-kit"), kit, ignore=shutil.ignore_patterns("__pycache__", ".DS_Store", "plugins"))
+		tkit.copy_kit(kit, tkit.kit_dir(root=SRC), skip=("__pycache__", ".DS_Store", "plugins", ))
 		os.makedirs(os.path.join(kit, "plugins"))
 		shutil.copy(os.path.join(SRC, "examples", "plugins", "task_progress.py"), os.path.join(kit, "plugins"))
 		with open(os.path.join(kit, "session-master-config.json"), "w", encoding="utf-8") as f:

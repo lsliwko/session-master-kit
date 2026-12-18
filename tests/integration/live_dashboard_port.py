@@ -16,6 +16,9 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
@@ -23,7 +26,6 @@ if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md"
 T = tempfile.mkdtemp(prefix="kitdashport-")
 procs, socks = [], []
 root = KIT = ENV = None
-fails = 0
 
 
 def cleanup():
@@ -38,7 +40,7 @@ def cleanup():
 			pass
 	if os.path.isdir(KIT):
 		for _ in range(3):	# a dashboard started detached by kit_cli.py
-			subprocess.run([sys.executable, "-I", os.path.join(KIT, "kit_cli.py"), "dashboard", "--dir", root, "--stop"], env=ENV, cwd=root,
+			subprocess.run([sys.executable, "-I", tkit.kit_path("kit_cli", folder=KIT), "dashboard", "--dir", root, "--stop"], env=ENV, cwd=root,
 			               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 	shutil.rmtree(T, ignore_errors=True)
 
@@ -46,12 +48,7 @@ def cleanup():
 atexit.register(cleanup)
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 def free_run(n):
@@ -146,7 +143,7 @@ def start_and_stop(port, *args):
 
 # 1. the start port is taken by another program: the next one is bound
 block(BASE)
-srv1 = subprocess.Popen([sys.executable, "-I", os.path.join(KIT, "dashboard.py")], env=ENV, cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+srv1 = subprocess.Popen([sys.executable, "-I", tkit.kit_path("dashboard", folder=KIT)], env=ENV, cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 procs.append(srv1)
 ok(wait(lambda: server_id(BASE + 1), 60), "start port taken: the dashboard listens on the next port (%d)" % (BASE + 1))
 ok(pidfiles() == ["dashboard-%d.pid" % (BASE + 1)], "the pid file names the port in use")
@@ -182,7 +179,7 @@ sid3 = wait(lambda: server_id(BASE + 3), 30)
 ok(bool(sid3) and pidfiles() == ["dashboard-%d.pid" % (BASE + 3)], "detached dashboard answers and records its port")
 
 # 6. restart keeps the port (changed kit file)
-path = os.path.join(KIT, "dashboard.py")
+path = os.path.join(KIT, "smk", "dashboard", "server.py")
 with open(path, encoding="utf-8", newline="") as f:
 	code_text = f.read()
 old = '{"server_id": server_id}'
@@ -198,7 +195,7 @@ ok(code == 0 and wait(lambda: server_id(BASE + 3) is None, 20), "stop after the 
 stale = os.path.join(PIDDIR, "dashboard-%d.pid" % (BASE + 5))
 with open(stale, "w", encoding="utf-8") as f:
 	f.write("999999")
-srv2 = subprocess.Popen([sys.executable, "-I", os.path.join(KIT, "dashboard.py")], env=ENV, cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+srv2 = subprocess.Popen([sys.executable, "-I", tkit.kit_path("dashboard", folder=KIT)], env=ENV, cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 procs.append(srv2)
 ok(wait(lambda: server_id(BASE + 3), 60), "a stale pid file for another port does not stop a new start (port %d)" % (BASE + 3))
 os.remove(stale)
@@ -235,5 +232,5 @@ for broken in (b"\xff", b"not a port", b"70000", b"0"):
 		f.write(broken)
 	start_and_stop(BASE + 3)
 
-print("FAILS: %d" % fails)
-sys.exit(1 if fails else 0)
+print("FAILS: %d" % tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

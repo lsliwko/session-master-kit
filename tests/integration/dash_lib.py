@@ -9,6 +9,9 @@ import subprocess
 import sys
 import time
 import urllib.request
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -32,14 +35,7 @@ def fixture():
 	return _STATE["fix"]
 
 
-def free_port():
-	"""A free TCP port on 127.0.0.1 that is not 8765."""
-	while True:
-		with socket.socket() as s:
-			s.bind(("127.0.0.1", 0))
-			port = s.getsockname()[1]
-		if port != 8765:
-			return port
+free_port = tkit.free_port
 
 
 def server():

@@ -1,0 +1,356 @@
+"""HTTP server, port choice, the request handler and the command line entry point."""
+import json
+import os
+import re
+import socket
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from smk.base.errors import KitError
+from smk.dashboard import render
+from smk.dashboard import restart
+from smk.dashboard import settings
+from smk.dashboard import shared
+from smk.dashboard import snapshot
+from smk.dashboard import snapshot_cache
+from smk.dashboard import snapshot_live
+from smk.dashboard import snapshot_parts
+
+
+DEFAULT_PORT = 8765
+PORT_SEARCH_COUNT = 100
+
+
+class _DashboardServer(ThreadingHTTPServer):
+	"""ThreadingHTTPServer whose port bind is exclusive on every platform (Windows would otherwise let two servers share a port)."""
+	allow_reuse_address = not shared.PC.is_windows()
+
+	def __init__(self, address, handler):
+		"""Track requests independently of the daemon threads so restart can drain them with a deadline."""
+		self._active = set()
+		self._request_done = threading.Condition()
+		self.ready = None
+		super().__init__(address, handler)
+
+	def server_bind(self):
+		"""Bind exclusively (see platform_compat.exclusive_bind)."""
+		shared.PC.exclusive_bind(self.socket)
+		super().server_bind()
+
+	def process_request(self, request, address):
+		"""Register an accepted request before starting its worker."""
+		with self._request_done:
+			self._active.add(request)
+		try:
+			super().process_request(request, address)
+		except BaseException:
+			self._finished(request)
+			raise
+
+	def process_request_thread(self, request, address):
+		"""Release the request from the restart drain after the response or disconnect."""
+		try:
+			super().process_request_thread(request, address)
+		finally:
+			self._finished(request)
+
+	def _finished(self, request):
+		"""Wake a draining listener when a worker finishes."""
+		with self._request_done:
+			self._active.discard(request)
+			self._request_done.notify_all()
+
+	def drain(self, timeout=5):
+		"""Give requests time to finish once the listener is closed, then release any remaining connections."""
+		with self._request_done:
+			self._request_done.wait_for(lambda: not self._active, timeout=timeout)
+			for request in self._active:
+				try:
+					request.shutdown(socket.SHUT_RDWR)
+				except OSError:
+					pass
+				request.close()
+
+	def service_actions(self):
+		"""Signal readiness once the replacement has entered the request loop."""
+		if self.ready:
+			path, version = self.ready
+			shared.PC.state_files().write_file(path, version, fsync=False)
+			self.ready = None
+
+
+def _start_port():
+	"""First port of the search: $SESSION_MASTER_DASHBOARD_START_PORT (tests), else 8765."""
+	try:
+		return int(os.environ.get("SESSION_MASTER_DASHBOARD_START_PORT") or DEFAULT_PORT)
+	except ValueError:
+		return DEFAULT_PORT
+
+
+def _last_port(path):
+	"""Read the last bound port, ignoring missing, damaged and out-of-range values."""
+	try:
+		with open(path, "rb") as f:
+			raw = f.read(17)
+		if len(raw) <= 16 and raw.strip().isdigit():
+			port = int(raw)
+			if 1 <= port <= 65535:
+				return port
+	except OSError:
+		pass
+	return None
+
+
+def _port_holder(port):
+	"""Text " (held by the dashboard of project NAME)" when the answer on 127.0.0.1:PORT tells the project of a dashboard, else "". Waits at most 1 second."""
+	import urllib.request
+	try:
+		with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v2/meta", timeout=1) as r:
+			name = json.loads(r.read().decode("utf-8"))["data"]["project"]
+		return f" (held by the dashboard of project {name})" if isinstance(name, str) and name else ""
+	except (OSError, ValueError, KeyError, TypeError):
+		return ""
+
+
+def _bind_server(handler, port, remembered=None, restoring=False):
+	"""Return a bound server. PORT None: try REMEMBERED, then search from the start port (at most 100 search candidates). A given PORT is
+	retried for $SESSION_MASTER_DASHBOARD_BIND_WAIT seconds (default 3, the old process of a restart may still hold it), then the
+	function raises KitError with status 1. RESTORING keeps retrying the previously bound port."""
+	if port is None:
+		first = _start_port()
+		candidates = [remembered] if remembered is not None else []
+		candidates.extend(p for p in range(first, first + PORT_SEARCH_COUNT) if p != remembered)
+		for candidate in candidates:
+			try:
+				return _DashboardServer(("127.0.0.1", candidate), handler)
+			except OSError:
+				continue
+		raise KitError(f"dashboard: no free port from {first} to {first + PORT_SEARCH_COUNT - 1}")
+	try:
+		wait = float(os.environ.get("SESSION_MASTER_DASHBOARD_BIND_WAIT") or 3)
+	except ValueError:
+		wait = 3.0
+	deadline = time.time() + wait
+	while True:
+		try:
+			return _DashboardServer(("127.0.0.1", port), handler)
+		except OSError as ex:
+			if not restoring and time.time() >= deadline:
+				raise KitError(f"dashboard: port {port} is already in use or cannot be bound ({ex}){_port_holder(port)}; give another --port or none to take the next free one")
+			time.sleep(0.2)
+
+
+def running_dashboard():
+	"""Return (port, pid) of a dashboard of this project that still runs (pid file, live pid that is dashboard.py, serves this project), else None."""
+	import glob
+	import urllib.request
+	for path in sorted(glob.glob(os.path.join(glob.escape(shared.KIT_DIR), ".state", "dashboard-*.pid"))):
+		m = re.match(r"dashboard-(\d+)\.pid$", os.path.basename(path))
+		try:
+			with open(path, encoding="utf-8") as f:
+				pid = int(f.read().strip())
+			if not m or shared.PC.pid_alive(pid) is False or "dashboard.py" not in (shared.PC.command_line_of(pid) or ""):
+				continue
+			port = int(m.group(1))
+			with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v2/meta", timeout=3) as r:
+				if json.loads(r.read().decode("utf-8"))["data"]["project_key"] == shared.PC.folder_key(shared.M.PROJECT):
+					return port, pid
+		except (OSError, ValueError, KeyError, TypeError):
+			continue
+	return None
+
+
+def serve(port=None, args=()):
+	"""Run the dashboard HTTP server until shut down or restarted; PORT None tries the last port before searching from 8765.
+
+	Serves the page at `/v2/dashboard` (`/` and `/v2` redirect there) and the REST API `/api/v2`, plus `/api/server-id` and the favicon; requests with a foreign Host header are refused.
+	"""
+	server_id = os.urandom(16).hex()
+	restarting = threading.Event()
+	shutting_down = threading.Event()
+	write_lock = threading.Lock()
+	command = [sys.executable, "-I", os.path.join(shared.KIT_DIR, "dashboard.py")]
+	ready_file = shared.PC.replacement_ready_file()
+	if ready_file and shared.M.install_pending():
+		raise KitError("dashboard: installation resumed before the replacement could start")
+	version_stamp, kit_version = snapshot_cache._file_sig(*shared.M.VERSION_PATHS), shared.M.kit_version()
+	api_v2 = shared._load("dashboard_api_v2")	# the page + /api/v2 REST API (DASHBOARD-API.md)
+	api_v2.bind(globals())
+	v2_ctx = {"server_id": server_id, "kit_version": kit_version, "version_stamp": version_stamp, "command": command, "write_lock": write_lock,
+	          "restarting": restarting, "shutting_down": shutting_down}
+
+	class Handler(BaseHTTPRequestHandler):
+		"""Request handler of the dashboard: the page, the REST API and the favicon."""
+
+		def log_message(self, fmt, *args):
+			"""Silence the per-request access log."""
+			pass
+
+		def _send_json(self, code, payload):
+			"""Send PAYLOAD as compact JSON with the status CODE."""
+			body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+			self.send_response(code)
+			self.send_header("Content-Type", "application/json; charset=utf-8")
+			self.send_header("Content-Length", str(len(body)))
+			self.end_headers()
+			self.wfile.write(body)
+
+		def _host_ok(self):
+			# F2: refuse DNS-rebinding Host headers
+			"""Return True when the Host header names this server; otherwise answer 403 (DNS-rebinding guard)."""
+			port_ = self.server.server_port
+			if self.headers.get("Host") in (f"127.0.0.1:{port_}", f"localhost:{port_}"):
+				return True
+			self._send_json(403, {"ok": False, "error": "unexpected Host header"})
+			return False
+
+		def do_GET(self):
+			"""Answer GET requests: the v2 page and API, the server id and the favicon."""
+			if not self._host_ok():
+				return
+			if api_v2.owns(self.path):
+				api_v2.handle(self, "GET", v2_ctx)
+				return
+			if self.path == "/api/server-id":
+				self._send_json(200, {"server_id": server_id})
+				return
+			if self.path in ("/favicon.ico", "/favicon.png", "/favicon.svg"):
+				body, mime, _uri = render._load_favicon()
+				self.send_response(200)
+				self.send_header("Content-Type", mime)
+				self.send_header("Cache-Control", "public, max-age=86400")
+				self.send_header("Content-Length", str(len(body)))
+				self.end_headers()
+				self.wfile.write(body)
+				return
+			self._send_json(404, {"ok": False, "error": "not found"})
+
+		def _v2_write(self, method):
+			"""PUT, PATCH and DELETE exist only in API v2 (dashboard_api_v2 answers 404 for any other path)."""
+			if self._host_ok():
+				api_v2.handle(self, method, v2_ctx)
+
+		def do_PUT(self):
+			"""API v2 PUT."""
+			self._v2_write("PUT")
+
+		def do_PATCH(self):
+			"""API v2 PATCH."""
+			self._v2_write("PATCH")
+
+		def do_DELETE(self):
+			"""API v2 DELETE."""
+			self._v2_write("DELETE")
+
+		def do_POST(self):
+			"""API v2 POST."""
+			if not self._host_ok():
+				return
+			if api_v2.owns(self.path):
+				api_v2.handle(self, "POST", v2_ctx)
+				return
+			self._send_json(404, {"ok": False, "error": "not found"})
+
+	port_path = os.path.join(shared.M.STATE, "dashboard-port")
+	attempted = set()
+	restoring = False
+	while True:
+		srv = _bind_server(Handler, port, _last_port(port_path) if port is None else None, restoring=restoring)
+		port = srv.server_port
+		try:
+			shared.PC.state_files().write_file(port_path, str(port) + "\n")
+		except OSError:
+			pass
+		srv.handle_error = lambda request, client_address: restart._handle_server_error(srv, request, client_address)
+		print(f"session-master dashboard listening on http://127.0.0.1:{port}{api_v2.PAGE_PATH}  (REST API: /api/v2; Ctrl-C to stop)", flush=True)
+		pidfile = os.path.join(shared.KIT_DIR, ".state", f"dashboard-{port}.pid")
+		try:
+			os.makedirs(os.path.dirname(pidfile), exist_ok=True)
+			with open(pidfile, "w", encoding="utf-8") as pf:
+				pf.write(str(os.getpid()))
+		except OSError:
+			pass
+		if ready_file:
+			srv.ready = (ready_file, v2_ctx["kit_version"])
+			ready_file = None
+		if shared.M.CONFIG.get("dashboard_auto_restart", True) and os.environ.get("SESSION_MASTER_DASHBOARD_AUTO_RESTART") != "0":
+			threading.Thread(target=restart._watch_kit_files, args=(srv, v2_ctx, attempted), daemon=True).start()
+		try:
+			srv.serve_forever()
+		except KeyboardInterrupt:
+			shutting_down.set()
+		finally:
+			srv.server_close()
+			srv.drain()
+			try:
+				with open(pidfile, encoding="utf-8") as pf:
+					owner = pf.read().strip()
+				if owner == str(os.getpid()):
+					os.remove(pidfile)
+			except OSError:
+				pass
+		if not restarting.is_set() or shutting_down.is_set():
+			return
+		argv = command + list(args)
+		if "--port" in args:
+			argv[len(command) + args.index("--port") + 1] = str(port)
+		else:
+			argv += ["--port", str(port)]
+		automatic = "restart_version" in v2_ctx
+		version = v2_ctx.pop("restart_version", None)
+		if shared.M.install_pending() or (automatic and snapshot_cache._file_sig(*shared.M.VERSION_PATHS) != v2_ctx["version_stamp"]):
+			attempted.discard(version)
+			restarting.clear()
+			restoring = True
+			continue
+		print("dashboard: restarting on port %s%s" % (port, " for kit " + version if version else ""), file=sys.stderr, flush=True)
+		if not version:
+			shared.PC.exec_replace(argv)
+			return
+		try:
+			shared.PC.start_replacement(argv, shared.M.STATE, version)
+			return
+		except OSError as ex:
+			restart._restart_error(v2_ctx, version, str(ex))
+			restarting.clear()
+			restoring = True
+
+
+USAGE = 'Zero-dependency local usage & orchestration dashboard for session-master-kit.\n\nUsage:\n  python3 -I session-master-kit/dashboard.py [--port N]             # run live HTTP dashboard (auto-refresh 5s)\n  python3 -I session-master-kit/dashboard.py --json                 # print live JSON snapshot to stdout\n  python3 -I session-master-kit/dashboard.py --self-test            # provider self-test: one line per provider in use, exit 1 on a gap\n'
+
+
+def main(argv=None):
+	"""Command line entry point: `--json`, `--self-test` or serve on `--port` (default: last port, then search from 8765)."""
+	a = list(sys.argv[1:] if argv is None else argv)
+	if "--help" in a or "-h" in a:
+		print("Session Master Kit " + shared.M.kit_version())
+		print(USAGE.strip())
+		return 0
+	if "--self-test" in a:
+		result = snapshot_parts._provider_self_test(settings._read_general_settings(), shared.reporting.jsonl(os.path.join(shared.M.STATE, "session-stats.jsonl")), force=True)
+		if result.get("error"):
+			print("self-test failed: " + result["error"])
+			return 2
+		for line in shared.PST.lines(result):
+			print(line)
+		return 1 if any(p["status"] == "GAP" for p in result["providers"]) else 0
+	if "--json" in a or "--once" in a:	# --once: the startup check a server of kit 10.10.0 or older runs on this file before it restarts
+		print(json.dumps(snapshot.collect_snapshot(), indent=2))
+		return 0
+	port = None
+	if "--port" in a:
+		i = a.index("--port")
+		port = int(a[i + 1])
+	else:
+		running = running_dashboard()
+		if running:
+			print(f"dashboard already running (pid {running[1]}): http://127.0.0.1:{running[0]}/v2/dashboard")
+			return 0
+	snapshot_parts._FAST_COPIES_STATE["async"] = True
+	serve(port, a)
+	return 0
+
+

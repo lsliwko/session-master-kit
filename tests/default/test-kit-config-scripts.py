@@ -2,7 +2,6 @@
 """10.9.0 tests: JSON5 configuration (parser, file names and precedence, install keeps the user's file, shipped example) and the
 root-folder scripts tasks-add, tasks-list, dashboard and update (.sh on POSIX, .bat on Windows). Everything runs in temp folders with an isolated
 state directory. Usage: python3 test-kit-config-scripts.py [KIT_PROJECT_ROOT] [-v]"""
-import importlib.util
 import json
 import os
 import shutil
@@ -13,6 +12,9 @@ import tempfile
 import unittest
 import urllib.request
 from unittest import mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
@@ -21,10 +23,7 @@ KIT = os.path.join(ROOT, "session-master-kit")
 WINDOWS = os.name == "nt"
 _IGNORE = shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "plugins", "briefs", ".state", "session-master*.json")
 
-_spec = importlib.util.spec_from_file_location("kit_cfg_providers", os.path.join(KIT, "providers", "__init__.py"))
-P = importlib.util.module_from_spec(_spec)
-sys.modules["kit_cfg_providers"] = P
-_spec.loader.exec_module(P)
+P = tkit.load_path("kit_cfg_providers", tkit.kit_path("providers", folder=KIT), register=True)
 
 
 def scrubbed_env(**extra):
@@ -169,7 +168,7 @@ class ConfigFiles(Project):
 		old = '{"todo_file": "OLD.md"}'
 		self.write(os.path.join(target, "session-master-kit", "session-master-config.json"), mine)
 		self.write(os.path.join(target, "session-master-kit", "session-master.json"), old)
-		r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "master.py"), "install", target, "--no-self-test"], cwd=self.tmp, env=self.env, capture_output=True, text=True, timeout=120)
+		r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT), "install", target, "--no-self-test"], cwd=self.tmp, env=self.env, capture_output=True, text=True, timeout=120)
 		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 		with open(os.path.join(target, "session-master-kit", "session-master-config.json"), encoding="utf-8", newline="") as f:
 			self.assertEqual(f.read(), mine)
@@ -181,7 +180,7 @@ class ConfigFiles(Project):
 		"""A fresh install creates no configuration file."""
 		target = os.path.join(self.tmp, "fresh")
 		os.makedirs(target)
-		r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "master.py"), "install", target, "--no-self-test"], cwd=self.tmp, env=self.env, capture_output=True, text=True, timeout=120)
+		r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT), "install", target, "--no-self-test"], cwd=self.tmp, env=self.env, capture_output=True, text=True, timeout=120)
 		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 		names = os.listdir(os.path.join(target, "session-master-kit"))
 		self.assertFalse([n for n in names if n.startswith("session-master") and n.endswith(".json")], names)

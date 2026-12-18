@@ -6,6 +6,9 @@ Usage: python3 -I test-kit-clock-skew.py [KIT_ROOT]"""
 import atexit
 import glob, importlib.util, json, os, shutil, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 TMP = tempfile.mkdtemp(prefix="kitskew-")
@@ -13,7 +16,7 @@ atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed r
 PROJ = os.path.join(TMP, "proj")
 STATE = os.path.join(TMP, "state")
 os.makedirs(os.path.join(PROJ, ".claude"))
-shutil.copytree(ROOT / "session-master-kit", os.path.join(PROJ, "session-master-kit"), ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
+tkit.copy_kit(os.path.join(PROJ, "session-master-kit"), tkit.kit_dir(root=ROOT), skip=("__pycache__", ".DS_Store", ))
 MASTER = os.path.join(PROJ, "session-master-kit", "master.py")
 ENV = dict(os.environ, CLAUDE_PROJECT_DIR=PROJ, CLAUDE_MASTER_DIR=STATE, CLAUDE_SESSION_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1",
            MASTER_NO_STATS="1", MASTER_NO_INBOX_HINT="1", PYTHONIOENCODING="utf-8")
@@ -116,8 +119,7 @@ class Skew(unittest.TestCase):
 
 	def test_etime_seconds_formats(self):
 		"""etime_seconds parses ps elapsed times mm:ss, hh:mm:ss and dd-hh:mm:ss, with padding."""
-		spec = importlib.util.spec_from_file_location("kit_lock", os.path.join(PROJ, "session-master-kit", "platform_compat.py"))
-		src = Path(spec.origin).read_text(encoding="utf-8")
+		src = tkit.kit_text("platform_compat", root=PROJ)
 		start = src.index("def etime_seconds")
 		ns = {}
 		exec(src[start:src.index("\n\n\n", start)], ns)

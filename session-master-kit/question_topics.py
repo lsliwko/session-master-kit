@@ -7,12 +7,13 @@ import stat
 import sys
 import tempfile
 import uuid
+from smk.base.errors import KitError
 
 
 def topic_arg(value):
 	"""Return a single-line topic label. An empty label removes the topic."""
 	if not isinstance(value, str) or len(value.strip()) > 120 or len(value.splitlines()) > 1 or "\0" in value:
-		sys.exit("Topic must be a single line of up to 120 characters.")
+		raise KitError("Topic must be a single line of up to 120 characters.")
 	return value.strip()
 
 
@@ -84,9 +85,9 @@ def _select(threads, n, revision):
 	seed = threads.get(n)
 	key = _key(seed)
 	if key is None:
-		sys.exit(f"Q{n} has no topic to export.")
+		raise KitError(f"Q{n} has no topic to export.")
 	if revision is not None and seed["revision"] != revision:
-		sys.exit(f"Q{n} changed. Check its topic before exporting.")
+		raise KitError(f"Q{n} changed. Check its topic before exporting.")
 	return key
 
 
@@ -94,7 +95,7 @@ def _write_locked(operation):
 	"""Use the same master guard and ledger lock order as question writes."""
 	ledger = M._submod("ledger")
 	if not ledger.ledger_mode():
-		sys.exit("Topic exports need the ledger. Run master.py ledger-import first.")
+		raise KitError("Topic exports need the ledger. Run master.py ledger-import first.")
 	me = ledger.master_only_write("topic decisions")
 	def guarded():
 		"""Recheck the master fence after acquiring the locks."""

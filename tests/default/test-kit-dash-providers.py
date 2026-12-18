@@ -2,22 +2,21 @@
 """Offline test: the dashboard Providers panel shows the Claude row with usage and known models, and states a missing quota source."""
 
 import atexit
-import importlib.util
 import os
 import shutil
 import sys
 import tempfile
 from unittest import mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def _load(name, path):
 	"""Import the kit module from its file and return it."""
-	spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, path))
-	module = importlib.util.module_from_spec(spec)
-	spec.loader.exec_module(module)
-	return module
+	return tkit.load_path(name, os.path.join(ROOT, path))
 
 
 D = _load("dash_providers_test", "session-master-kit/dashboard.py")

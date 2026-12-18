@@ -15,6 +15,9 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = sys.argv[1]
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
@@ -59,14 +62,9 @@ DAY = 86400
 REAL = time.time()
 NOW = REAL + 3 * DAY	# the parts see a clock three days ahead, so everything made here is old unless `fresh` touches it
 CONF = {"log_max_mb": 0.001, "log_keep": 3, "temp_days": 2, "state_days": 30}
-fails = 0
 
 
-def ok(cond, what, extra=""):
-	"""Print a PASS or FAIL line for COND."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what + ("" if cond else "\n" + str(extra)))
-	fails += 0 if cond else 1
+ok = tkit.ok
 
 
 def put(path, text="x"):
@@ -193,4 +191,4 @@ ok(not acts and any("in use" in x for x in warns) and nums == list(range(len(num
 F.BUSY_S = 5.0
 F.SETTLE_S = 0.05
 
-sys.exit(1 if fails else 0)
+sys.exit(1 if tkit.failures() else 0)

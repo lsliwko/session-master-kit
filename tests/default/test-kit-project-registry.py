@@ -1,6 +1,5 @@
 """Two synthetic code folders share one private coordination home. No live providers."""
 import contextlib
-import importlib.util
 import io
 import json
 import os
@@ -12,14 +11,14 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 
 def load(path):
 	"""Load a module from the private kit copy without changing sys.path."""
-	spec = importlib.util.spec_from_file_location("fixture_" + path.stem, path)
-	module = importlib.util.module_from_spec(spec)
-	spec.loader.exec_module(module)
-	return module
+	return tkit.load_path("fixture_" + path.stem, path)
 
 
 class Projects(unittest.TestCase):
@@ -257,8 +256,9 @@ class Projects(unittest.TestCase):
 		               for sid, cwd, amount in (("a", self.code, 3), ("b", self.state, 51)))
 		snap = dict(_stats_rows=stats, _usage_events=native, token_usage_30d_by_provider={"absent": []},
 		            token_usage_24h_15min_by_provider={"absent": []})
-		with mock.patch.object(m, "ledger_path", return_value=__file__), mock.patch.object(m, "ledger_events", return_value=events), \
-		     mock.patch.object(m, "_jsonl", side_effect=lambda p: ledger if p == m.LEDGER else []), \
+		from smk.dashboard import shared
+		with mock.patch.object(shared.ledger, "ledger_path", return_value=__file__), mock.patch.object(shared.ledger, "ledger_events", return_value=events), \
+		     mock.patch.object(shared.reporting, "jsonl", side_effect=lambda p: ledger if p == m.LEDGER else []), \
 		     mock.patch.object(d.P, "discover_sessions", side_effect=lambda p: [{"files": [(path, "agent")]}] if p == str(self.home) else []), \
 		     mock.patch.object(d.P, "detect_transcript_format", return_value="stub"), mock.patch.object(d.P, "has_usage_lines", return_value=True), \
 		     mock.patch.object(d._metrics, "_claude_usage_rows", return_value=[(now, 33, 0, 0, 0)]) as parsed, \
@@ -299,7 +299,8 @@ class Projects(unittest.TestCase):
 				with contextlib.closing(sqlite3.connect(path)) as db:
 					db.execute("create table sample(id integer)")
 			metrics = [dict(db="code.sqlite", ms=ms, project_id=key) for key, ms in (("extra", 5), ("home", 3))]
-			with mock.patch.object(d._metrics, "_discover_sqlite_dbs", return_value=files), mock.patch.object(m, "_jsonl", return_value=metrics):
+			from smk.dashboard import shared
+			with mock.patch.object(d._metrics, "_discover_sqlite_dbs", return_value=files), mock.patch.object(shared.reporting, "jsonl", return_value=metrics):
 				snap = {"sqlite": d._collect_sqlite_stats()}
 				self.assertEqual(snap["sqlite"]["db_count"], 5)
 				for key, ms in (("extra", 5), ("home", 3)):

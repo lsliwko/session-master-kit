@@ -5,9 +5,12 @@ import atexit
 import shutil
 import importlib.util, json, os, signal, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
-MASTER = str(ROOT / "session-master-kit/master.py")
+MASTER = tkit.kit_path("master", root=ROOT)
 TMP = tempfile.mkdtemp(prefix="kitlease-")
 atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed run
 ENV = dict(os.environ, CLAUDE_MASTER_DIR=os.path.join(TMP, "state"), CLAUDE_PROJECT_DIR=TMP, MASTER_NO_CAFFEINE="1")
@@ -20,10 +23,7 @@ def py(code, *args, **kw):
 	return subprocess.Popen([sys.executable, "-I", "-c", HEADER + code, *args], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kw)
 
 
-spec = importlib.util.spec_from_file_location("lease_master", MASTER)
-M = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = M
-spec.loader.exec_module(M)
+M = tkit.load_path("lease_master", MASTER, register=True)
 
 
 class Lease(unittest.TestCase):
@@ -38,7 +38,7 @@ class Lease(unittest.TestCase):
 		proj = os.path.join(TMP, "ledgerproj")
 		os.makedirs(os.path.join(proj, ".claude"))
 		import shutil
-		shutil.copytree(ROOT / "session-master-kit", os.path.join(proj, "session-master-kit"), ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
+		tkit.copy_kit(os.path.join(proj, "session-master-kit"), tkit.kit_dir(root=ROOT), skip=("__pycache__", ".DS_Store", ))
 		env = dict(ENV, CLAUDE_PROJECT_DIR=proj, CLAUDE_MASTER_DIR=os.path.join(proj, "st"), MASTER_LEDGER_FILE=os.path.join(proj, "ledger.jsonl"),
 		           MASTER_QUESTIONS_FILE=os.path.join(proj, "q.md"))
 		env.pop("MASTER_TASKS_FILE", None)	# kit.sh exports an existing tasks file = legacy (non-ledger) mode

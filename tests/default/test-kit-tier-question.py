@@ -3,28 +3,24 @@
 question with a recommendation per missing tier; no repeat while open or after an answer for the same tier set; disabled providers,
 empty lists and the default configuration add nothing. Usage: python3 test-kit-tier-question.py KIT_PROJECT_ROOT"""
 import atexit
-import importlib.util
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
 	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kittierq-")
 atexit.register(shutil.rmtree, T, ignore_errors=True)
-fails = 0
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 PR = os.path.join(T, "proj")
@@ -73,9 +69,7 @@ def claim():
 
 
 # --- unit: tier_gaps
-spec = importlib.util.spec_from_file_location("tq_providers", os.path.join(SRC, "session-master-kit", "providers", "__init__.py"))
-P = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(P)
+P = tkit.load_path("tq_providers", tkit.kit_path("providers", root=SRC))
 ok(P.tier_gaps("claude") == {}, "default tiers of claude are all in its known list: no gap")
 ok(P.tier_gaps("claude", settings={"model_tiers": {"claude": {"top": "opus-9", "light": "haiku-9"}}})
    == {"top": "claude-opus-5-5", "light": "claude-haiku-5-5"}, "names not in the list: gaps with the family recommendation")
@@ -125,5 +119,5 @@ before = len(tier_qs())
 claim()
 ok(len(tier_qs()) == before, "configured empty list: no question")
 
-print("FAILS: %d" % fails)
-sys.exit(1 if fails else 0)
+print("FAILS: %d" % tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

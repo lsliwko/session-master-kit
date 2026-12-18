@@ -11,13 +11,16 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 TMP = tempfile.mkdtemp(prefix="kitstatscli-")
 atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed run
 PROJ = os.path.join(TMP, "proj")
 os.makedirs(os.path.join(PROJ, ".claude"))
-shutil.copytree(ROOT / "session-master-kit", os.path.join(PROJ, "session-master-kit"), ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
+tkit.copy_kit(os.path.join(PROJ, "session-master-kit"), tkit.kit_dir(root=ROOT), skip=("__pycache__", ".DS_Store", ))
 KIT = os.path.join(PROJ, "session-master-kit")
 TD = os.path.join(TMP, "transcripts")
 STATE = os.path.join(TMP, "state")
@@ -33,7 +36,7 @@ ENV = dict(os.environ, CLAUDE_PROJECT_DIR=PROJ, SESSION_MASTER_DIR=STATE, CLAUDE
 def ss(*args, transcripts=TD):
 	"""Run session-stats.py ARGS; return (exit code, stdout, stderr)."""
 	env = dict(ENV, CLAUDE_TRANSCRIPTS_DIR=transcripts)
-	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "session-stats.py")] + list(args), stdout=subprocess.PIPE,
+	r = subprocess.run([sys.executable, "-I", tkit.kit_path("session-stats", folder=KIT)] + list(args), stdout=subprocess.PIPE,
 	                   stderr=subprocess.PIPE, env=env, cwd=PROJ, timeout=120)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 

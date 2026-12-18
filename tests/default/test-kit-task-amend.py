@@ -10,6 +10,9 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import fixture_cli
@@ -17,15 +20,9 @@ import fixture_cli
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 T = tempfile.mkdtemp(prefix="kittaskamend-")
 atexit.register(shutil.rmtree, T, ignore_errors=True)
-fails = 0
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 HOME, STATE, P = os.path.join(T, "home"), os.path.join(T, "state"), os.path.join(T, "proj")
@@ -48,7 +45,7 @@ KIT = os.path.join(P, "session-master-kit")
 
 def run(*args, env=ENV):
 	"""Run master.py with ARGS in the isolated project; return (exit code, stdout + stderr)."""
-	r = fixture_cli.run([sys.executable, "-I", os.path.join(KIT, "master.py")] + list(args), stdout=subprocess.PIPE,
+	r = fixture_cli.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT)] + list(args), stdout=subprocess.PIPE,
 	                    stderr=subprocess.PIPE, env=env, cwd=P, timeout=120)
 	return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
@@ -95,7 +92,7 @@ probe = ("import importlib.util, json, sys\n"
          " s = importlib.util.spec_from_file_location(n, p); m = importlib.util.module_from_spec(s); sys.modules[n] = m; s.loader.exec_module(m); return m\n"
          "d = load('dashboard', sys.argv[1])\n"
          "print(json.dumps(d._parse_md_fields(sys.stdin.read())[0]))\n")
-r = subprocess.run([sys.executable, "-I", "-c", probe, os.path.join(KIT, "dashboard.py")], input=show.encode(), stdout=subprocess.PIPE,
+r = subprocess.run([sys.executable, "-I", "-c", probe, tkit.kit_path("dashboard", folder=KIT)], input=show.encode(), stdout=subprocess.PIPE,
                    stderr=subprocess.PIPE, env=ENV, cwd=P, timeout=60)
 fields = json.loads(r.stdout or b"{}")
 ok("Second addition" in fields.get("Extra instructions", "") and fields.get("Task") == "Add CSV export to the report view",
@@ -168,5 +165,5 @@ rc, out = run("t-amend", "99", "x")
 ok(rc != 0 and "T99 is not open" in out, "an unknown task is refused: " + out)
 ok(run("t-amend", "1")[0] == 2 and "too late" not in view() and "still late" not in view(), "usage error; refusals write nothing")
 
-print("ALL PASS" if not fails else "%d FAILED" % fails)
-sys.exit(1 if fails else 0)
+print("ALL PASS" if not tkit.failures() else "%d FAILED" % tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

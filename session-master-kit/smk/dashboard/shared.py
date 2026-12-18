@@ -1,0 +1,122 @@
+"""The project context of the dashboard: the master facade, the provider registry and the optional helper modules.
+
+The names M, P, PQ, MQ, PST, TP, CT and PC are built on first use, so importing a module of the package costs nothing until it needs the project.
+A name that a caller has set before that (a test, a stand-in) stays."""
+import importlib.util
+import os
+import sys
+
+KIT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+KIT = KIT_DIR
+_NAMES = ("PC", "M", "P", "PQ", "MQ", "PST", "TP", "CT")
+_built = [False]
+_made = set()	# the names _build created itself
+
+
+def loader_module():
+	"""Return kit_loader.py (module loader with the compiled-code cache) of this folder, run once per process."""
+	mod = sys.modules.get("smk_kit_loader")
+	if mod is None:
+		path = os.path.join(KIT_DIR, "kit_loader.py")
+		spec = importlib.util.spec_from_file_location("smk_kit_loader", path)
+		mod = importlib.util.module_from_spec(spec)
+		sys.modules["smk_kit_loader"] = mod
+		spec.loader.exec_module(mod)
+		sys.modules["smk_kit_loader"] = mod
+	return mod
+
+
+_kit_loader = loader_module	# the name the old dashboard files had
+_KL = loader_module()
+
+
+def _load_file(name):
+	"""Load the kit module NAME from this folder under a private name, without writing bytecode."""
+	prev = sys.dont_write_bytecode
+	sys.dont_write_bytecode = True
+	try:
+		spec = _KL.spec("smk_" + name, os.path.join(KIT_DIR, name + ".py"))
+		mod = importlib.util.module_from_spec(spec)
+		spec.loader.exec_module(mod)
+		if hasattr(mod, "attach_facade"):	# master.py: assignments reach the modules that own the names
+			mod.attach_facade(mod)
+		return mod
+	finally:
+		sys.dont_write_bytecode = prev
+
+
+_load = _load_file	# the name tests replace; the project context uses _load_file
+
+
+def _load_task_progress_plugin():
+	"""Load the task_progress plugin module when it is installed, else None."""
+	path = os.path.join(KIT_DIR, "plugins", "task_progress.py")
+	if not os.path.exists(path):
+		return None
+	prev = sys.dont_write_bytecode
+	sys.dont_write_bytecode = True
+	try:
+		spec = _KL.spec("smk_plugin_task_progress", path)
+		mod = importlib.util.module_from_spec(spec)
+		spec.loader.exec_module(mod)
+		return mod
+	except Exception:
+		return None
+	finally:
+		sys.dont_write_bytecode = prev
+
+
+def _optional(name):
+	"""The kit module NAME when its file exists in this folder, else None."""
+	return _load_file(name) if os.path.isfile(os.path.join(KIT_DIR, name + ".py")) else None
+
+
+def _providers():
+	"""The provider registry loaded from this folder, for a project context that has no master facade with one."""
+	return _KL.providers(KIT_DIR)
+
+
+def _build():
+	"""Create the project context once; names that a caller has set before stay."""
+	_built[0] = True
+	g = globals()
+	before = {n for n in _NAMES if n in g}
+	from smk.base import platform_compat
+	g.setdefault("PC", platform_compat)
+	g.setdefault("M", _load_file("master"))
+	if "P" not in g:
+		g["P"] = getattr(g["M"], "P", None) or _providers()
+	g.setdefault("PQ", _optional("provider_quota"))
+	g.setdefault("MQ", _optional("model_quality"))
+	g.setdefault("PST", _optional("provider_self_test"))
+	g.setdefault("TP", _load_task_progress_plugin())
+	g.setdefault("CT", _optional("context_tuning"))
+	_made.update(n for n in _NAMES if n in g and n not in before)
+
+
+def set_by_caller():
+	"""The context names that a caller set (a test, a stand-in), not the ones built here."""
+	return {n: globals()[n] for n in _NAMES if n in globals() and n not in _made}
+
+
+def bound(name):
+	"""The project context name NAME (M, P, ...) when a caller or an earlier use has set it, else None; never builds the context."""
+	return globals().get(name)
+
+
+def __getattr__(name):
+	"""PEP 562: the first read of a context name builds the whole context."""
+	if name in ("submod", "ledger", "reporting"):
+		if "M" not in globals():
+			_build()
+		submod = globals()["M"].flat.submod  # keep the project's loader when another master is loaded
+		if name == "ledger":
+			globals()[name] = submod("ledger").api
+		else:
+			globals()[name] = submod if name == "submod" else submod("reporting")
+		return globals()[name]
+	if name in _NAMES and not _built[0]:
+		_build()
+		if name in globals():
+			return globals()[name]
+	raise AttributeError("module %r has no attribute %r" % (__name__, name))

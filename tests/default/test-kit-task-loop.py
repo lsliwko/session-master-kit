@@ -1,6 +1,5 @@
 """Task loop (task_progress plugin): parallel slot math, push line texts, stop blocking, gaps, finished-agent nudge, config."""
 import contextlib
-import importlib.util
 import json
 import os
 import sqlite3
@@ -11,12 +10,13 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(__file__).resolve().parents[2]
 os.environ.pop("MASTER_TASKS_FILE", None)	# the fixtures write their own docs/open-tasks.md (tests/test-kit.sh sets this variable)
-spec =importlib.util.spec_from_file_location("task_progress_under_test", ROOT / "examples/plugins/task_progress.py")
-tp = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(tp)
+tp = tkit.load_path("task_progress_under_test", ROOT / "examples/plugins/task_progress.py")
 
 
 def tasks(pending=(), stalled=()):
@@ -354,9 +354,7 @@ class Hooks(unittest.TestCase):
 		self.assertEqual(self.call(self.prompt, "hi", {}), ["task loop: waiting T1 — 1-minute load 18 > 12"])
 		self.assertIsNone(self.call(self.stop, {}))
 		self.master.load_limit_reason = lambda value: ""
-		spec = importlib.util.spec_from_file_location("disk_test", ROOT / "examples/plugins/disk_space_guard.py")
-		disk = importlib.util.module_from_spec(spec)
-		spec.loader.exec_module(disk)
+		disk = tkit.load_path("disk_test", ROOT / "examples/plugins/disk_space_guard.py")
 		self.master.CONFIG = {"plugins": {"disk_space_guard": {"min_free_gb": 6}}}
 		with patch.dict(sys.modules, {"session_master_plugin_disk_space_guard": disk}), \
 		     patch.object(disk, "_free_gib", return_value=(5, 100)):

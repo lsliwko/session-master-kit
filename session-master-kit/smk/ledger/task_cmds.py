@@ -1,0 +1,496 @@
+"""Task commands: add, amend, list, status, pause, block, release, push limit, done."""
+import json
+import os
+import re
+import sys
+from smk.base.errors import KitError
+from smk.base import timefmt
+from smk.base import platform_compat as PC
+from smk.ledger import host
+from smk.ledger import places
+from smk.ledger import store
+from smk.ledger import entries
+from smk.ledger import format
+from smk.ledger import timing
+from smk.ledger import token_sums
+from smk.ledger import item_facts
+from smk.ledger import replay
+from smk.ledger import views
+from smk.ledger import archive
+from smk.ledger import append
+from smk.ledger import chat
+from smk.ledger import history
+field_cmds = host.lazy("field_cmds")  # loaded when a command needs it: listing tasks does not
+question_cmds = host.lazy("question_cmds")
+open = PC.text_open  # text files are UTF-8 on every OS
+
+
+def _load_model_quality(path):
+	"""Load model_quality.py from PATH without writing bytecode into the kit folder."""
+	import importlib.util
+	prev, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+	try:
+		spec = sys.modules["smk_kit_loader"].spec("smk_model_quality", path)
+		mq = importlib.util.module_from_spec(spec)
+		spec.loader.exec_module(mq)
+		return mq
+	finally:
+		sys.dont_write_bytecode = prev
+
+
+def t_add(task, title, source="user", added=None, category=None, batch=None, project=None, only_provider=None, after=None, reuse_brief=False, before_add=None, est=None):
+	"""category, batch (10.2.0): optional ledger fields (ledger mode). project (10.9.0): target project label; default
+	MASTER_TASK_PROJECT, then the configured home name for home tasks. only_provider: the provider that may run the task (ledger mode).
+	AFTER is a dependency list stored atomically with the new task.
+	With reuse_brief, return the existing open task for the brief label when present. BEFORE_ADD runs under the allocation lock."""
+	owner = entries._named_home_owner(project)
+	project = chat._project_arg(project)
+	use_ledger = places.ledger_mode()
+	if only_provider and not use_ledger:
+		raise KitError("--only-provider needs the ledger: run `master.py ledger-import` once")
+	if after is not None and not places.ledger_mode():
+		raise KitError("--after needs the ledger: run `master.py ledger-import` once")
+	d = added or timefmt.format_local(fmt="%Y-%m-%d")
+	if use_ledger:
+		ev = {"kind": "t", "id": None, "event": "add", "title": title, "added": d, "source": source, "project": project, "text": task, **owner}
+		ev.update({k: v for k, v in (("category", category), ("batch", batch), ("only_provider", only_provider)) if v})
+		if after is not None:
+			ev["on"] = field_cmds._task_wait_refs(after)
+		n = append.ledger_append([ev], new_kind="t", reuse_brief_task=reuse_brief, before_add=before_add)
+		views.write_view("t")
+	else:
+		path = places.t_path()
+		me = store.master_only_write(places.rel_repo(path))
+		os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+		with open(host.up("GUARD"), "a+") as guard:
+			host.up("lock_ex")(guard)
+			store.master_only_write(places.rel_repo(path), locked=True, me=me)
+			with PC.state_files().locked(path, PC.state_files().COMMAND_WAIT):
+				head, opn, done = views._legacy_t_load()
+				match = append._brief_task_number(opn, title, project) if reuse_brief else None
+				n = match if match is not None else max([entries.t_num(e) for e in opn + done] + [0]) + 1
+				if before_add:
+					before_add(n)
+				if match is not None:
+					return match
+				opn.append(entries._with_project(entries._t_block(n, title, d, source, task), project))
+				store._atomic_write_bytes(path, (head + "\n## Open\n\n" + "\n".join(opn) + "\n## Done\n\n" + "\n".join(done)).encode("utf-8"))
+	if not reuse_brief:
+		print(f"added T{n}: {title}")
+	if not reuse_brief or not use_ledger or ev.get("id") == n:
+		host.up("plugin_event")("t_add", id=n, title=title, source=source, added=d, project=project, text=task, **({"est": est} if est else {}), **chat._qt_paths(places.t_path(), "tasks_path"))
+	if not reuse_brief:
+		_print_similar(n, title, task)
+	return n
+
+
+def _print_similar(n, title, task):
+	"""After t-add: name the similar open tasks that are not started, with the t-amend command."""
+	opened = views.t_load()[1]
+	project = next((append.entry_project(e) for e in opened if entries.t_num(e) == n), None)
+	opn = [e for e in opened if entries.t_num(e) != n and append.entry_project(e) == project]
+	if not opn:
+		return
+	if places.ledger_mode():
+		idle = entries.not_started_task_ids()
+	else:
+		idle = {entries.t_num(e) for e in opn if entries.q_field(e, "Status").lower().startswith("open")} - entries._agent_task_ids()
+	for num, name in entries.similar_tasks(title, task, [e for e in opn if entries.t_num(e) in idle]):
+		print(f'similar task not started: T{num} {name}\n  to extend it instead: master.py t-amend {num} "extra instructions"')
+
+
+def t_amend(n, text):
+	"""Append extra instructions to open task N that is not started (ledger event "amend"); the original text stays."""
+	text = str(text).strip()
+	if not text or len(text) > 4000:
+		raise KitError("Extra instructions need 1 to 4000 characters.")
+	head, opn, done = views.t_load()
+	e = next((x for x in opn if entries.t_num(x) == n), None)
+	if e is None:
+		if any(entries.t_num(x) == n for x in done):
+			raise KitError(f"T{n} is closed: add a new task with t-add")
+		raise KitError(f"T{n} is not open (see t-list)")
+	if replay.is_prerelease(e):
+		raise KitError(entries._amend_refusal(n))
+	d = timefmt.format_local(fmt="%Y-%m-%d")
+	if places.ledger_mode():
+		append.ledger_append([{"kind": "t", "id": n, "event": "amend", "date": d, "text": text}])	# refuses a started task
+	elif not entries.q_field(e, "Status").lower().startswith("open") or n in entries._agent_task_ids():
+		raise KitError(entries._amend_refusal(n))
+	opn[opn.index(e)] = entries._with_amendment(e, d, text)
+	views.t_save(head, opn, done)
+	print(f"T{n} amended: {entries.q_title(e)}")
+	host.up("plugin_event")("ledger_event", kind="t", id=n, type="amend", fields=json.dumps({"text": text}), **chat._qt_paths(places.t_path(), "tasks_path"))
+
+
+def task_block_info(wait, blocked_by_provider=False):
+	"""Return the active dependency references and the existing question and block-kind fields."""
+	refs, questions = (wait["remaining"], wait["questions"]) if wait else ([], [])
+	return {"block_kind": "question" if questions else "task" if refs else "provider" if blocked_by_provider else "",
+	        "blocking_questions": questions, "blocked_by": refs}
+
+
+def list_task_waits():
+	"""Print one line for each task with an unmet dependency."""
+	active_waits = {}
+	for e in views.t_load(active_waits)[1]:
+		n = entries.t_num(e)
+		display = history._display_task_block(e, active_waits.get(n))
+		if display != e:
+			print(f"T{n} [{entries.q_field(display, 'Status')}] {entries.q_title(e)}")
+
+
+def t_list(show_all=False, full=False, project=None, paused_only=False, unassigned=False, only_provider=None, flat=False):
+	"""Print the open tasks (active first, then the paused ones) and, with show_all, the done tasks.
+
+	project keeps only that project's entries; paused_only lists just the paused open tasks; unassigned (10.10.0) keeps only
+	the entries without a project (see is_unassigned); only_provider keeps only the tasks bound to that provider (`- Only provider:` line).
+	A task bound to a provider that cannot be used now is listed as BLOCKED with the reason (derived, not stored).
+	Paused and pre-release tasks are grouped under their reason (one line with short titles); flat keeps one line per task, full prints every field.
+	"""
+	views.ledger_hint()
+	active_waits = {}
+	head, opn, done = views.t_load(active_waits)
+	bound = archive.task_only_providers() if places.ledger_mode() else {}
+	if only_provider is not None:
+		opn = [e for e in opn if bound.get(entries.t_num(e)) == only_provider]
+		done = [e for e in done if bound.get(entries.t_num(e)) == only_provider]
+	if unassigned:
+		opn = [e for e in opn if field_cmds.is_unassigned(e)]
+		done = [e for e in done if field_cmds.is_unassigned(e)]
+	if project is not None:
+		opn = [e for e in opn if append.entry_project(e) == project]
+		done = [e for e in done if append.entry_project(e) == project]
+	if paused_only:
+		opn, show_all = [e for e in opn if replay.is_paused(e)], False
+	if not opn:
+		print("no paused tasks" if paused_only else "no open tasks")
+	summ, spans = {}, {}
+	if places.ledger_mode():	# 10.2.0: tokens/time of tasks with tokens events; open time counted up to now
+		evs = store.ledger_events(False)
+		summ, spans = token_sums.task_token_summary(evs), timing.task_spans(evs)
+	tok = lambda e: (" | tokens: " + timing.tokens_note(summ[entries.t_num(e)], timing.span_text(spans.get(entries.t_num(e))))) if entries.t_num(e) in summ else ""
+	prog = item_facts.progress_states()
+	why, groups = {}, {}
+	for e in sorted(opn, key=lambda x: (replay.is_held(x), entries.t_num(x))):
+		if not (full or flat) and (replay.is_paused(e) or replay.is_prerelease(e) or replay.is_postrelease(e)):
+			reason = re.sub(r"\s*\(\d{4}-\d\d-\d\d\)$", "", entries.q_field(e, "Status"))
+			extra = f" (+{entries.amendment_count(e)} extra)" if entries.amendment_count(e) else ""
+			groups.setdefault(reason, []).append(f"T{entries.t_num(e)} {entries.q_title(e)[:40]}{extra}")
+			continue
+		state = prog.get(entries.t_num(e)) if entries.q_field(e, 'Status').lower().startswith('open') and entries.t_num(e) in prog else entries.q_field(e, 'Status')
+		block = ""
+		if bound.get(entries.t_num(e)) and not replay.is_held(e) and not state.lower().startswith(("review", "blocked")):
+			why.setdefault((bound[entries.t_num(e)], entries.t_num(e)), archive.task_block_reason(bound[entries.t_num(e)], entries.t_num(e)))
+			block = why[(bound[entries.t_num(e)], entries.t_num(e))]
+		display = history._display_task_block(e, active_waits.get(entries.t_num(e)), links=True)
+		if display != e:
+			state = entries.q_field(display, "Status")
+		if full:
+			print(display + (f"- BLOCKED: {block}\n" if block else ""))
+		else:
+			print(f"T{entries.t_num(e)} [{'blocked' if block else state}] {entries.q_title(e)} | {entries.q_field(e, 'Task')[:110]}"
+			      + (f" | +{entries.amendment_count(e)} extra instructions (t-show {entries.t_num(e)})" if entries.amendment_count(e) else "")
+			      + (f" | only provider {bound[entries.t_num(e)]}" + (f", BLOCKED: {block}" if block else "") if bound.get(entries.t_num(e)) else "") + tok(e))
+	for reason, items in groups.items():
+		print(f"[{reason[:100]}] {len(items)}: " + "; ".join(items))
+	if show_all:
+		for e in done:
+			print(f"T{entries.t_num(e)} DONE {entries.q_title(e)} -> {entries.q_field(e, 'Result')[:110]}{tok(e)}")
+
+
+def t_status(n, text):
+	"""Set the progress status text of open task N and record it in the ledger."""
+	head, opn, done = views.t_load()
+	e = append.t_find(n, opn)
+	d = timefmt.format_local(fmt="%Y-%m-%d")
+	if places.ledger_mode():
+		append.ledger_append([{"kind": "t", "id": n, "event": "status", "date": d, "text": text}])
+	opn[opn.index(e)] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: {text} ({d})", e)
+	views.t_save(head, opn, done)
+	print(f"T{n}: {text}")
+	host.up("plugin_event")("t_status", id=n, title=entries.q_title(e), date=d, text=text, **chat._qt_paths(places.t_path(), "tasks_path"))
+
+
+def t_pause(n, reason=""):
+	"""Pause open task N (ledger event "pause"): it stays in the open list with Status PAUSED and the reason."""
+	head, opn, done = views.t_load()
+	append.t_find(n, opn)
+	reason = " ".join(str(reason).split())[:300]
+	field_cmds.item_event("t", n, "pause", {"reason": reason})
+	print(f"T{n} paused" + (f": {reason}" if reason else ""))
+
+
+def t_resume(n):
+	"""Resume paused task N (ledger event "resume"): Status returns to open. Exit with a message when the task is not paused.
+	On a task BLOCKED by t-block it ends the wait; a wait behind another state (PAUSED) stays and is printed."""
+	head, opn, done = views.t_load()
+	if not replay.is_held(append.t_find(n, opn)):
+		raise KitError(f"T{n} is not paused")
+	field_cmds.item_event("t", n, "resume", {})
+	left = replay.wait_reason(append.t_find(n, views.t_load()[1]))
+	print(f"T{n} resumed" + (f", still BLOCKED: {left}" if left else ""))
+
+
+def t_block(n, on, note="", question=None, require_question=None):
+	"""Let open task N wait for the questions, tasks and minimum kit versions ON (ledger event "block"). Replaces an earlier wait of N.
+	Exits for an unknown number, for N itself and for a wait in a circle. QUESTION is a (title, text) pair for a new question.
+	REQUIRE_QUESTION is a selected question that must still be open."""
+	if not places.ledger_mode():
+		raise KitError("t-block needs the ledger: run `master.py ledger-import` once")
+	head, opn, done = views.t_load()
+	task = append._blockable_task(n, opn)
+	if question is not None:
+		title, text = question
+		qid = question_cmds.q_add(text, title=title, project=append.entry_project(task) if host.up("PROJECTS") else entries.q_field(task, "Project") or None,
+		            question_block={"kind": "t", "id": n, "event": "block", "date": timefmt.format_local(fmt="%Y-%m-%d")})
+		print(f"T{n} waits for Q{qid}")
+		return
+	refs = field_cmds._task_wait_refs(on)
+	field_cmds.item_event("t", n, "block", {"on": refs, "reason": " ".join(str(note).split())[:300]}, require_question=require_question)
+	e = append.t_find(n, views.t_load()[1])
+	print(f"T{n} BLOCKED: {replay.wait_reason(e)}" if replay.wait_reason(e) else f"T{n} waits for {', '.join(refs)}: " + (
+		"shown when it is resumed (" + entries.q_field(e, "Status") + ")" if replay.is_held(e) else "not blocked, nothing of it is open"))
+
+
+def t_prerelease(n, note=""):
+	"""Mark open task N as finished but unreleased (ledger event "prerelease"): it stays in the open list with Status
+	DONE, PRE-RELEASE (+ note) and is skipped like a paused task. t-release closes it; t-resume / t-status reopen it."""
+	head, opn, done = views.t_load()
+	append.t_find(n, opn)
+	note = " ".join(str(note).split())[:300]
+	field_cmds.item_event("t", n, "prerelease", {"reason": note})
+	print(f"T{n} {replay.PRERELEASE_STATUS}" + (f": {note}" if note else ""))
+	question_cmds._print_freed({entries.t_num(e) for e in opn if replay.wait_reason(e)} - {n})
+
+
+def t_postrelease(n, note=""):
+	"""Pause open task N until the next release is completed (ledger event "postrelease"): it stays in the open list with Status
+	PAUSED (POST-RELEASE) (+ note) and is skipped like a paused task. t-release reopens it; t-resume / t-status reopen it by hand."""
+	head, opn, done = views.t_load()
+	append.t_find(n, opn)
+	note = " ".join(str(note).split())[:300]
+	field_cmds.item_event("t", n, "postrelease", {"reason": note})
+	print(f"T{n} {replay.POSTRELEASE_STATUS}" + (f": {note}" if note else ""))
+
+
+def t_release(project=None, note="", *, numbers=None, all_projects=False, dry_run=False):
+	"""Close the selected pre-release tasks and reopen post-release tasks in the project scope. Return the IDs closed or previewed."""
+	name = None if all_projects else field_cmds._project_scope(project)
+	scope = f" of project {name}" if name else ""
+	_, opn, _ = views.t_load()
+	hit = sorted(entries.t_num(e) for e in opn if replay.is_prerelease(e) and (name is None or (append.entry_project(e) if host.up("PROJECTS") else entries.q_field(e, "Project")) == name))
+	if numbers is not None:
+		selected = set(numbers)
+		invalid = sorted(selected.difference(hit))
+		if invalid:
+			raise KitError(f"{entries.tasks_text(invalid)} must be open and {replay.PRERELEASE_STATUS} in the release scope{scope}")
+		hit = [n for n in hit if n in selected]
+	if not dry_run:
+		host.up("plugin_report")()
+		for n in hit:
+			t_done(n, note or "released")
+			if places.ledger_mode():	# T282: link to the pushed commit and kit version for t-trace
+				pushes = [e.get("hash") for e in store.ledger_events(False) if e.get("kind") == "push"]
+				ver = host.up("kit_version")()
+				append.ledger_append([{"kind": "t", "id": n, "event": "release", "push": pushes[-1] if pushes else "", "version": ver, "note": note or "released"}])
+		_, opn, _ = views.t_load()
+	print(f"{'would close' if dry_run else 'released'} {len(hit)} task(s){scope}" + (": " + ", ".join(f"T{n}" for n in hit) if hit else ""))
+	post = sorted(entries.t_num(e) for e in opn if replay.is_postrelease(e) and (name is None or (append.entry_project(e) if host.up("PROJECTS") else entries.q_field(e, "Project")) == name))
+	if not dry_run:
+		for n in post:
+			t_resume(n)
+	if dry_run or post:
+		print(f"{'would reopen' if dry_run else 'reopened'} {len(post)} PAUSED (POST-RELEASE) task(s){scope}" + (": " + ", ".join(f"T{n}" for n in post) if post else ""))
+	return hit
+
+
+def t_pause_project(project, reason="", resume=False, unassigned=False):
+	"""Pause (or, with resume, resume) every open task of the Project label PROJECT (unassigned, 10.10.0: every open task without a
+	label); print each affected task and return their numbers."""
+	head, opn, done = views.t_load()
+	name = "(unassigned)" if unassigned else field_cmds._project_scope(project)
+	hit = [entries.t_num(e) for e in sorted(opn, key=entries.t_num) if ((field_cmds.is_unassigned(e)) if unassigned else (append.entry_project(e) if host.up("PROJECTS") else entries.q_field(e, "Project") or "") == name) and (replay.is_paused(e) if resume else not replay.is_held(e) or replay.wait_reason(e))]
+	for n in hit:
+		t_resume(n) if resume else t_pause(n, reason)
+	print(f"{'resumed' if resume else 'paused'} {len(hit)} task(s) of project {name}" + (": " + ", ".join(f"T{n}" for n in hit) if hit else ""))
+	return hit
+
+
+PUSH_LIMIT_DEFAULT = 3
+
+
+def push_limit(override=None):
+	"""Return the daily push limit: OVERRIDE, else config `push_limit_per_day`, else 3 (0 = no limit)."""
+	for v in (override, host.get("CONFIG", {}).get("push_limit_per_day")):
+		if v is not None and str(v).strip() != "":
+			try:
+				return max(0, int(v))
+			except (TypeError, ValueError):
+				raise KitError("push limit must be a whole number (0 = off): %r" % (v,))
+	return PUSH_LIMIT_DEFAULT
+
+
+def pushes_today(events=None):
+	"""Return the ledger push events (dicts) recorded on the local date of today, oldest first."""
+	today = timefmt.format_local(fmt="%Y-%m-%d")
+	return [e for e in (events if events is not None else store.ledger_events(False)) if e.get("kind") == "push" and str(e.get("ts", ""))[:10] == today]
+
+
+def push_record(commit):
+	"""Append a ledger event for one pushed commit hash (7-64 hex digits; a hash already recorded is not added twice)."""
+	commit = (commit or "").strip().lower()
+	if not re.fullmatch(r"[0-9a-f]{7,64}", commit):
+		raise KitError("usage: master.py push-record HASH   (HASH = 7-64 hex digits of the pushed commit)")
+	if any(e.get("kind") == "push" and str(e.get("hash", "")).startswith(commit[:7]) and (str(e["hash"]).startswith(commit) or commit.startswith(str(e["hash"])))
+	       for e in store.ledger_events(False)):
+		print("push %s already recorded" % commit)
+		return
+	append.ledger_append([{"kind": "push", "id": 0, "event": "push", "hash": commit}])
+	print("push %s recorded (%d today)" % (commit, len(pushes_today())))
+
+
+def push_check(limit=None):
+	"""Print the pushes used today against the daily limit; return 0 when one more push fits (or the limit is off), else 1."""
+	lim = push_limit(limit)
+	used = len(pushes_today())
+	if lim == 0:
+		print("pushes today: %d (no daily limit)" % used)
+		return 0
+	left = lim - used
+	print("pushes today: %d of %d%s" % (used, lim, "; next push allowed" if left > 0 else "; LIMIT REACHED, the next push would exceed it"))
+	return 0 if left > 0 else 1
+
+
+def _task_start_epoch(n):
+	"""Epoch seconds of task N's first non-idle status event, else of its add event (ts, then added date), else None."""
+	add = start = None
+	for ev in store.ledger_events(False):
+		if ev.get("kind") != "t" or str(ev.get("id")) != str(n):
+			continue
+		if ev.get("event") == "add" and add is None:
+			add = format._epoch(ev.get("ts")) if not ev.get("imported") else None
+			add = add if add is not None else format._epoch(ev.get("added"))
+		elif ev.get("event") == "status" and start is None and not str(ev.get("text")).lower().startswith(("open", "idle")):
+			start = format._epoch(ev.get("ts"))
+	return start if start is not None else add
+
+
+def _write_log_size(n):
+	"""11.0.0: return (files, plus, minus) summed from STATE/write-log.jsonl (written by the PreToolUse hook) since task N started, or None."""
+	path = os.path.join(host.up("STATE"), "write-log.jsonl")
+	since = _task_start_epoch(n) or 0
+	owner = store.project_ids(store.ledger_events(False)).get(("t", str(n)), "home") if host.up("PROJECTS") else None
+	files, plus, minus = set(), 0, 0
+	for r in PC.state_files().read_rows(path):
+		try:
+			if owner and r.get("project_id", "home") != owner:
+				continue
+			if float(r["ts"]) >= since:
+				files.add(str(r["file"]))
+				plus += int(r.get("plus") or 0)
+				minus += int(r.get("minus") or 0)
+		except (ValueError, KeyError, TypeError):
+			continue
+	return (len(files), plus, minus) if files else None
+
+
+def _current_session_model_provider():
+	"""Best-effort (model, provider) for the current session from session-stats.jsonl and the master lock; the model is attributed only when the lock holds the session or thread id."""
+	prov = ""
+	try:
+		prov = (host.up("session_provider")() or "").strip().lower()
+	except Exception:
+		pass
+	if not prov:
+		try:
+			lk = host.up("read_lock")() or {}
+			prov = (lk.get("provider") or "").strip().lower()
+		except Exception:
+			pass
+	model = ""
+	try:
+		stats_path = os.path.join(host.up("STATE"), "session-stats.jsonl")
+		if os.path.isfile(stats_path):
+			lk = host.up("read_lock")() or {}
+			owner_id = lk.get("thread_id") or lk.get("session_id")
+			with open(stats_path, encoding="utf-8") as f:
+				for line in f:
+					line = line.strip()
+					if not line:
+						continue
+					try:
+						r = json.loads(line)
+					except Exception:
+						continue
+					if not isinstance(r, dict) or r.get("kind") != "session":
+						continue
+					rm = str(r.get("model") or "").strip()
+					if not rm:
+						continue
+					rp = str(r.get("provider") or "").strip().lower()
+					sid = str(r.get("session") or "").strip()
+					# Codex transcript keys end in the thread UUID. Never credit an unrelated provider session.
+					# Without the lock's session or thread id nothing is attributed: a session NAME is user-chosen and can collide with another transcript key.
+					matches = host.up("P").is_session_key(sid, owner_id)
+					if matches:
+						model = rm
+						if rp:
+							prov = rp
+	except Exception:
+		pass
+	return model, prov
+
+
+def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=None, auto_size=False, models=None, complexity="", quality=None, confidence="", confidence_note=""):
+	"""outcome (10.2.0): done|failed|superseded|cancelled|duplicate (stored only when given; --superseded-by / --duplicate-of imply it).
+	auto_size (10.5.0): when True, sums the hook's write log since the task started (files/plus/minus) and records a size event."""
+	head, opn, done = views.t_load()
+	e = append.t_find(n, opn)
+	d = date or timefmt.format_local(fmt="%Y-%m-%d")
+	outcome = outcome or ("superseded" if superseded_by else "duplicate" if duplicate_of else None)
+	# Resolve attribution before ledger_mode: the quality store below also records outcomes in legacy mode.
+	cur_model, cur_prov = _current_session_model_provider()
+	if places.ledger_mode():
+		evs_to_add = []
+		if auto_size:
+			sz = _write_log_size(n)
+			if sz:
+				evs_to_add.append({"kind": "t", "id": n, "event": "size", "files": sz[0], "plus": sz[1], "minus": sz[2], "date": d})
+		ev = {"kind": "t", "id": n, "event": "done", "date": d, "text": text}
+		try:
+			mq_path = os.path.join(host.up("KIT_DIR"), "model_quality.py")
+			if os.path.isfile(mq_path):
+				mq = _load_model_quality(mq_path)
+				resolved_models = mq.normalize_models(models if models is not None else ([{"provider": cur_prov, "model": cur_model}] if cur_model else []))
+			else:
+				resolved_models = models or ([{"provider": cur_prov, "model": cur_model}] if cur_model else [])
+		except Exception:
+			resolved_models = models or ([{"provider": cur_prov, "model": cur_model}] if cur_model else [])
+		if resolved_models:
+			ev["models"] = resolved_models
+		for key, value in (("complexity", complexity), ("quality", quality), ("confidence", confidence), ("confidence_note", confidence_note)):
+			if value not in (None, ""):
+				ev[key] = value
+		if cur_model:
+			ev["model"] = cur_model
+		if cur_prov:
+			ev["provider"] = cur_prov
+		ev.update({k: v for k, v in (("outcome", outcome), ("superseded_by", superseded_by), ("duplicate_of", duplicate_of)) if v})
+		evs_to_add.append(ev)
+		append.ledger_append(evs_to_add)
+	if any(v not in (None, "") for v in (quality, complexity, confidence, confidence_note, models)):
+		try:
+			mq = _load_model_quality(os.path.join(host.up("KIT_DIR"), "model_quality.py"))
+			persist_models = models if models is not None else ([{"provider": cur_prov, "model": cur_model}] if cur_model else [])
+			mq.record_task_outcome(host.up("PROJECT"), n, persist_models, complexity, quality, confidence, confidence_note,
+			                       category="", title=entries.q_title(e), note=text, config=host.up("CONFIG"))
+		except Exception:
+			pass
+	opn.remove(e)
+	e = re.sub(r"(?m)^- Status: .*$", f"- Status: done {d}", e).rstrip("\n") + f"\n- Result: {text}\n"
+	done.append(e)
+	views.t_save(head, opn, done)
+	print(f"T{n} done {d} and moved to Done")
+	question_cmds._print_freed({entries.t_num(x) for x in opn if replay.wait_reason(x)})
+	host.up("plugin_event")("t_done", id=n, title=entries.q_title(e), date=d, text=text, **chat._qt_paths(places.t_path(), "tasks_path"))

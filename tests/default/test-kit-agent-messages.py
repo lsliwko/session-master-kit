@@ -62,7 +62,7 @@ class Messages(unittest.TestCase):
 		self.assertEqual(self.messages.history()[1]["state"], "waiting")
 		self.command("forwarded", "1")
 		self.assertEqual(self.messages.history()[1]["state"], "forwarded")
-		with self.assertRaises(SystemExit):
+		with self.assertRaises(self.master.KitError):
 			self.command("failed", "1", "late")
 		self.assertEqual(self.command("list"), "")
 
@@ -71,9 +71,9 @@ class Messages(unittest.TestCase):
 		self.lock = None
 		self.assertIn("offline", self.command("send", "worker", "One"))
 		self.assertFalse(self.messages.detail("worker")["master_online"])
-		with self.assertRaises(SystemExit):
+		with self.assertRaises(self.master.KitError):
 			self.command("forward", "1")
-		with self.assertRaises(SystemExit):
+		with self.assertRaises(self.master.KitError):
 			self.command("forwarded", "1")
 		self.lock = {"name": "other", "pid": 3}
 		self.master.ack(1)
@@ -97,7 +97,7 @@ class Messages(unittest.TestCase):
 		self.assertEqual(self.messages.detail("worker")["mode"], "followup")
 		self.command("send", "worker", "follow-up")
 		for cmd in ("forward", "forwarded"):
-			with self.assertRaises(SystemExit):
+			with self.assertRaises(self.master.KitError):
 				self.command(cmd, "2")
 		self.master.write_procs([dict(self.entry, done=True)])
 		self.assertIn("follow-up", self.command("forward", "2"))
@@ -115,9 +115,9 @@ class Messages(unittest.TestCase):
 		for fields in (dict(done=True), dict(idle=True), dict(state="paused"), dict(run_id="b"), dict(archived=True),
 		               dict(agent="other"), dict(provider="other")):
 			self.master.write_procs([dict(self.entry, **fields)])
-			with self.assertRaises(SystemExit):
+			with self.assertRaises(self.master.KitError):
 				self.messages.send("worker", "Late", "a", "live")
-			with self.assertRaises(SystemExit):
+			with self.assertRaises(self.master.KitError):
 				self.command("forward", "1")
 		self.assertEqual(len(self.messages.history()), 1)
 		self.command("failed", "1", "Recipient stopped")
@@ -133,12 +133,12 @@ class Messages(unittest.TestCase):
 		rows = self.messages.pending_followups("worker", "a")
 		self.assertEqual([r["text"] for r in rows], ["First", "Second"])
 		self.assertEqual(self.messages.pending_followups("worker", "wrong"), [])
-		with self.assertRaises(SystemExit):
+		with self.assertRaises(self.master.KitError):
 			self.messages.finish_followups(rows)
 		self.master.write_procs([dict(self.entry, run_id="b", followup_from="a", worker_exit=1)])
-		with self.assertRaises(SystemExit):
+		with self.assertRaises(self.master.KitError):
 			self.messages.send("worker", "Late", "a", "followup")
-		with self.assertRaises(SystemExit):
+		with self.assertRaises(self.master.KitError):
 			self.command("forwarded", "1")
 		with patch.object(self.master, "master_blocks", return_value="other"):
 			self.messages.finish_followups(rows)
@@ -162,13 +162,13 @@ class Messages(unittest.TestCase):
 	def test_limits(self):
 		"""Message text and failure reasons use the same limit."""
 		for value in ("", " \n", None, "a\0", "\ud800", "a" * 4001):
-			with self.assertRaises(SystemExit):
+			with self.assertRaises(self.master.KitError):
 				self.messages.send("worker", value, "a", "live")
 		self.command("send", "worker", "x" * 4000)
-		with self.assertRaises(SystemExit):
+		with self.assertRaises(self.master.KitError):
 			self.command("failed", "1", " ")
 		with patch.object(self.master, "master_blocks", return_value="other"):
-			with self.assertRaises(SystemExit):
+			with self.assertRaises(self.master.KitError):
 				self.command("failed", "1", "denied")
 		self.assertEqual(self.messages.history()[1]["state"], "waiting")
 

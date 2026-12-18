@@ -1,0 +1,258 @@
+"""Shared helper of the kit's test files; it is the one place that knows where kit files are.
+
+A test file reaches it without a package and without leaving a trace on `sys.path` (`python3 -I` does not put the tests folder on the
+path, and the file also runs from a sandbox copy or an unpacked release):
+
+    import os, sys
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    import kit as tkit  # noqa: E402
+    sys.path.pop(0)
+
+The file is no test: the runners only take `test*` files from tests/default and the integration runner lists its own files.
+Standard library only, Python 3.8 syntax. Plain functions, no framework.
+
+    load("master")                  fresh module object of a kit module, by its public name
+    load_path(name, path)           the same for any file (plugins, examples, files of a kit copy)
+    kit_text("master")              source text of a kit file; kit_path(...) its path
+    master_files() / master_text()  every source file that makes up the module `master`, and their text (the module's code is spread over
+                                    several files; a test never names one of them)
+    master_source(needle)           the path of the master source file that contains NEEDLE (to read or to patch a piece of code)
+    temp_project(prefix)            a temporary project with a state folder and a clean environment
+    copy_kit(dest)                  copy of the kit tree; copy_modules(dest, names) copies single modules
+    ok(cond, what) / failures()     PASS / FAIL lines, count of failed checks
+    run_script(path, args, ...)     run a Python file in isolated mode; free_port(), write(), read()
+"""
+import atexit
+import importlib.util
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+
+TESTS = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(TESTS)
+KIT_FOLDER = "session-master-kit"
+KIT = os.path.join(ROOT, KIT_FOLDER)
+
+# Public module name -> file below the kit folder, for names that are not simply NAME.py (the single place to change when files move).
+_FILES = {"providers": "providers/__init__.py", "readers": "readers/__init__.py"}
+# Modules that moved into the package smk: the new place is used when the kit folder has it (a folder of an older version has the old one).
+_MOVED = {"platform_compat": "smk/base/platform_compat.py", "state_files": "smk/base/state_files.py", "readers": "smk/readers/__init__.py"}
+# Project-owned or generated entries of a kit folder: never copied (a test creates its own plugins/, state and configuration).
+_SKIP = ("__pycache__", ".state", "plugins", "briefs", "*.pyc", "session-master-config.json", "session-master.json",
+         "session-master.example.json", ".DS_Store")
+_failures = [0]
+
+
+def kit_dir(root=None, folder=None):
+	"""Return the kit folder: FOLDER when given, else the kit folder of the checkout ROOT, else the one of this file's checkout."""
+	if folder is not None:
+		return str(folder)
+	return os.path.join(str(root), KIT_FOLDER) if root is not None else KIT
+
+
+def kit_path(name, root=None, folder=None):
+	"""Return the path of the kit file NAME as a string: a public module name ("master", "providers"), a file name ("master.py") or a
+	relative path ("providers/claude.py"), below the kit folder FOLDER or of the checkout ROOT (default: this file's checkout)."""
+	rel = _FILES.get(name)
+	if rel is None:
+		rel = name if name.endswith(".py") or "/" in name else name + ".py"
+	base = kit_dir(root, folder)
+	moved = _MOVED.get(name if name in _MOVED else rel[:-3])
+	if moved and os.path.isfile(os.path.join(base, *moved.split("/"))):
+		rel = moved
+	elif rel.startswith("readers/") and os.path.isdir(os.path.join(base, "smk", "readers")):
+		rel = "smk/" + rel
+	return os.path.join(base, *rel.split("/"))
+
+
+# Kit folders that are not part of the module `master` (provider registry, readers, installer data, platform code).
+_NOT_MASTER = ("smk/readers/", "smk/project/", "smk/install/", "smk/copies/", "smk/usage/", "smk/search/", "smk/upkeep/",
+               "smk/base/entry.py", "smk/base/platform_compat.py", "smk/base/state_files.py", "smk/__init__.py")
+
+
+def master_files(root=None, folder=None):
+	"""Return the paths (sorted, as strings) of every source file of the module `master` in the kit folder: master.py, the parts
+	master_*.py of a tree that still has them, and the modules below smk/ that carry master's code. The one place that knows the layout."""
+	base = kit_dir(root, folder)
+	found = [os.path.join(base, n) for n in sorted(os.listdir(base)) if n == "master.py" or (n.startswith("master_") and n.endswith(".py"))]
+	smk = os.path.join(base, "smk")
+	for d, dirs, files in os.walk(smk):
+		dirs[:] = sorted(x for x in dirs if x != "__pycache__")
+		for n in sorted(files):
+			rel = os.path.relpath(os.path.join(d, n), base).replace(os.sep, "/")
+			if n.endswith(".py") and not rel.startswith(_NOT_MASTER):
+				found.append(os.path.join(d, n))
+	return found
+
+
+def master_text(root=None, folder=None):
+	"""Return the source text of the whole module `master` (the files of master_files, one after the other)."""
+	texts = []
+	for path in master_files(root, folder):
+		with open(path, encoding="utf-8") as f:
+			texts.append(f.read())
+	return "\n".join(texts)
+
+
+def master_source(needle, root=None, folder=None):
+	"""Return the path of the master source file that contains the text NEEDLE; fail when no file or more than one file has it."""
+	hits = []
+	for path in master_files(root, folder):
+		with open(path, encoding="utf-8") as f:
+			if needle in f.read():
+				hits.append(path)
+	if len(hits) != 1:
+		raise AssertionError("%d master source files contain %r: %s" % (len(hits), needle, ", ".join(hits) or "none"))
+	return hits[0]
+
+
+def kit_text(name, root=None, folder=None):
+	"""Return the source text of the kit file NAME (see kit_path)."""
+	with open(kit_path(name, root, folder), encoding="utf-8") as f:
+		return f.read()
+
+
+def load_path(name, path, register=None, attrs=None, package=None):
+	"""Execute the Python file PATH as a fresh module object NAME and return it; module state is built anew at every call.
+
+	REGISTER: True puts it into sys.modules under NAME before it runs, a string registers it under that key, None does not register.
+	ATTRS: attributes set on the module before its code runs. PACKAGE: search locations when the file is a package's __init__."""
+	spec = importlib.util.spec_from_file_location(name, str(path), submodule_search_locations=package)
+	mod = importlib.util.module_from_spec(spec)
+	if register:
+		sys.modules[name if register is True else register] = mod
+	for key, value in (attrs or {}).items():
+		setattr(mod, key, value)
+	spec.loader.exec_module(mod)
+	if hasattr(mod, "attach_facade"):	# master.py: its names live in modules of the package; the loader gives the module its facade
+		mod.attach_facade(mod)
+	return mod
+
+
+def load(name, root=None, alias=None, register=None, attrs=None, folder=None):
+	"""Return a fresh module object of the kit module NAME (public name); ALIAS is its module name (default kit_NAME).
+	The kit folder is FOLDER, or that of the checkout ROOT, or that of this file's checkout."""
+	return load_path(alias or "kit_" + name.replace("/", "_").replace(".py", ""), kit_path(name, root, folder), register, attrs)
+
+
+def project_module(name):
+	"""Return the already imported module smk.project.<name> (the provider registry imports it); imports it when missing."""
+	import importlib
+	return importlib.import_module("smk.project." + name)
+
+
+def kit_loader(path=None, name="smk_kit_loader"):
+	"""Return the `kit_loader` bootstrap module (file PATH, default: this checkout's) as module NAME, executed without touching sys.path."""
+	path = str(path or kit_path("kit_loader"))
+	mod = type(sys)(name)
+	mod.__file__ = path
+	with open(path, "rb") as f:
+		exec(compile(f.read(), path, "exec"), mod.__dict__)
+	return mod
+
+
+def ok(cond, what, detail="", extra=""):
+	"""Print PASS or FAIL for one check and count the failures; DETAIL or EXTRA (for example command output) is printed only on FAIL."""
+	print(("PASS " if cond else "FAIL ") + str(what))
+	if not cond:
+		_failures[0] += 1
+		if detail or extra:
+			print("    " + str(detail or extra).replace("\n", "\n    "))
+
+
+def failures():
+	"""Return the number of failed checks so far."""
+	return _failures[0]
+
+
+def free_port(avoid=(8765,)):
+	"""Return a free TCP port on 127.0.0.1 that is not in AVOID."""
+	while True:
+		with socket.socket() as s:
+			s.bind(("127.0.0.1", 0))
+			port = s.getsockname()[1]
+		if port not in avoid:
+			return port
+
+
+def temp_dir(prefix="kit-"):
+	"""Create a temporary folder that is removed when the process ends, also after a failed run; return its path."""
+	path = tempfile.mkdtemp(prefix=prefix)
+	atexit.register(shutil.rmtree, path, ignore_errors=True)
+	return path
+
+
+def clean_env(**extra):
+	"""Return os.environ without kit and provider variables (MASTER_*, SESSION_MASTER*, CLAUDE_*), plus EXTRA."""
+	env = {k: v for k, v in os.environ.items() if not k.startswith(("MASTER_", "SESSION_MASTER", "CLAUDE_"))}
+	env.update(extra)
+	return env
+
+
+class Project:
+	"""A temporary project: folders `tmp`, `proj` (with .claude) and `state`, and `env`, a clean environment that points the kit at them."""
+
+	def __init__(self, prefix="kit-"):
+		"""Create a temporary project and isolate its environment."""
+		self.tmp = temp_dir(prefix)
+		self.proj = os.path.join(self.tmp, "proj")
+		self.state = os.path.join(self.tmp, "state")
+		os.makedirs(os.path.join(self.proj, ".claude"))
+		self.env = clean_env(CLAUDE_SESSION_PID=str(os.getpid()), CLAUDE_PROJECT_DIR=self.proj, CLAUDE_MASTER_DIR=self.state,
+		                     MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1")
+
+	def run(self, script, *args, **kw):
+		"""Run the kit script SCRIPT (name or path) with ARGS in this project; see run_script for the options and the result."""
+		kw.setdefault("env", self.env)
+		kw.setdefault("cwd", self.proj)
+		return run_script(script if os.path.isabs(script) else kit_path(script), *args, **kw)
+
+
+def temp_project(prefix="kit-"):
+	"""Return a new Project."""
+	return Project(prefix)
+
+
+def run_script(script, *args, **kw):
+	"""Run the Python file SCRIPT with ARGS in isolated mode; return (exit code, stdout, stderr) as text.
+
+	Keywords: env, cwd, stdin (text), timeout (default 120 s)."""
+	stdin = kw.get("stdin")
+	r = subprocess.run([sys.executable, "-I", str(script)] + [str(a) for a in args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+	                   input=stdin.encode() if stdin is not None else None, env=kw.get("env"), cwd=kw.get("cwd"), timeout=kw.get("timeout", 120))
+	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
+
+
+def copy_kit(dest, src=None, skip=None):
+	"""Copy the kit folder SRC (default: this checkout's) into DEST, merging into an existing DEST; return DEST.
+
+	SKIP: file name patterns left out instead of the default ones (project-owned entries: plugins, briefs, configuration, caches)."""
+	shutil.copytree(src or KIT, dest, ignore=shutil.ignore_patterns(*(_SKIP if skip is None else skip)), dirs_exist_ok=True)
+	return dest
+
+
+def copy_modules(dest, names, root=None):
+	"""Copy the kit files NAMES (see kit_path) into the folder DEST, creating it; return DEST."""
+	os.makedirs(dest, exist_ok=True)
+	for name in names:
+		shutil.copy2(kit_path(name, root), dest)
+	return dest
+
+
+def write(path, data):
+	"""Write DATA (str or bytes) to PATH, creating folders; return PATH."""
+	folder = os.path.dirname(path)
+	if folder:
+		os.makedirs(folder, exist_ok=True)
+	with open(path, "wb") as f:
+		f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+	return path
+
+
+def read(path):
+	"""Return the text of PATH."""
+	with open(path, encoding="utf-8") as f:
+		return f.read()

@@ -1,0 +1,22 @@
+# Names of the provider registry that differ from the 11.9.0 tree. One name per line, then ' # reason'; a name in the first block is absent now, in the second it is new, in the third it has another signature.
+[absent]
+_CONFIG_WARNED # project registry moved to the package smk.project
+_Json5Parser # project registry moved to the package smk.project
+_claim_folder # project registry moved to the package smk.project
+_insert_project_name # project registry moved to the package smk.project
+_lock_pid # project registry moved to the package smk.project
+_project_gone # project registry moved to the package smk.project
+_project_registry_module # project registry moved to the package smk.project
+_running_owner # project registry moved to the package smk.project
+_same_project # project registry moved to the package smk.project
+[new]
+_LAZY # standard modules read on demand
+_OwnPackage # finder of the modules smk.providers.* of this folder
+_attach # module class of the registry
+attach_facade # called by kit_loader.load
+_default_host # project registry in smk.project
+_project_config # project registry in smk.project
+_project_folders # project registry in smk.project
+_project_record # project registry in smk.project
+[signature]
+project_registry # new parameter home=None

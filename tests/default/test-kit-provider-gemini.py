@@ -9,6 +9,9 @@ import hashlib, importlib.util, io, json, os, shutil, subprocess, sys, tempfile,
 import contextlib
 from unittest import mock
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 TMP = tempfile.mkdtemp(prefix="kitgemini-")
@@ -22,10 +25,7 @@ os.environ["USERPROFILE"] = HOME
 os.environ["PATH"] = os.path.join(TMP, "nobin")	# no agy / gemini CLI is found
 for _k in ("AGY_BIN", "GEMINI_HOME", "ANTIGRAVITY_BRAIN_DIR", "GEMINI_TRANSCRIPTS_DIR", "GEMINI_CLI_TRANSCRIPTS_DIR", "SMK_QUOTA_CACHE_ONLY"):
 	os.environ.pop(_k, None)
-spec = importlib.util.spec_from_file_location("kit_provider_quota_gem", str(ROOT / "session-master-kit" / "provider_quota.py"))
-Q = importlib.util.module_from_spec(spec)
-sys.modules["kit_provider_quota_gem"] = Q
-spec.loader.exec_module(Q)
+Q = tkit.load_path("kit_provider_quota_gem", tkit.kit_path("provider_quota", root=ROOT), register=True)
 G = Q.P.get_provider("gemini")
 NOW = 1_800_000_000.0
 STATE = os.path.join(TMP, "state-dir")

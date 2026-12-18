@@ -275,8 +275,9 @@ async function checkPanels() {
       await checkMasterModelWarning(L, theme);
       await checkReadReceipt(w, L, theme);
       await checkReplyAsks(w, L, theme);
-      await checkQuestionPictures(w, L, theme);
+      await checkQuestionPictures(L, theme);
       await checkCompactions(L, theme);
+      await checkFastCopies(L, theme);
       await checkSaveNote(L, theme);
       await checkTokenTotals(L, theme);
       await checkLimitsDialog(L, theme);
@@ -454,6 +455,15 @@ async function checkHiddenDefaults(defaultLayout) {
 }
 
 async function checkDecisionExport(size, theme) {
+  const shootRow = async (tag, expr) => {	// a clip of the row around the control, only with SMK_DASHBOARD_SCREENSHOTS
+    if (!screenshots) return;
+    await js(`(${expr})?.scrollIntoView({block: 'center'})`);
+    await sleep(500);
+    const r = await js(`(() => { const e = ${expr}; const b = (e?.closest('form') || e?.parentElement)?.getBoundingClientRect(); return b ? JSON.stringify({x: Math.max(0, b.left + scrollX - 8), y: Math.max(0, b.top + scrollY - 8), width: Math.min(innerWidth, b.width + 16), height: b.height + 16}) : null; })()`);
+    if (!r) return;
+    const shot = await send('Page.captureScreenshot', {format: 'png', clip: {...JSON.parse(r), scale: 1}});
+    writeFileSync(join(screenshots, `export-${size}-${theme}-${tag}.png`), Buffer.from(shot.result.data, 'base64'));
+  };
   const name = `${size} ${theme}: decision export`;
   const group = `[...document.querySelectorAll('[data-panel="questions"] label')].find(e => e.innerText.trim() === 'Export decisions' && e.title.includes('decisions-Q1.md'))`;
   const dialog = `document.querySelector('.modal.show #conversation-topic')?.form.querySelector('input[type="checkbox"]')`;
@@ -461,9 +471,13 @@ async function checkDecisionExport(size, theme) {
   const fits = `e => { const r = e?.getBoundingClientRect(); return !!r && r.width > 0 && r.left >= 0 && r.right <= innerWidth; }`;
   const initial = await js(`(${checked(group, false)}) && (${group}).title.includes('decisions-Q1.md') && (${fits})(${group})`);
   check(name + ' group defaults off and fits', initial === true, JSON.stringify(initial));
+  const sw = await js(`(${group})?.classList.contains('form-switch') && (${group})?.querySelector('input').getAttribute('role') === 'switch'`);
+  check(name + ' is a switch', sw === true, JSON.stringify(sw));
+  await shootRow('group-off', group);
   await js(`(${group})?.querySelector('input').click()`);
   const link = `[...document.querySelectorAll('[data-panel="questions"] a')].find(e => e.textContent.includes('Ship it'))`;
   await waitFor(`(${checked(group, true)}) && !(${group})?.querySelector('input').disabled`, 5000);
+  await shootRow('group-on', group);
   if (size.startsWith('1280') && theme === 'light') {
     await open(1280, 720);
     const restored = await waitFor(checked(group, true), 5000);
@@ -472,10 +486,12 @@ async function checkDecisionExport(size, theme) {
   }
   await js(`(${link})?.click()`);
   const together = await waitFor(`(${dialog})?.checked === true && ${checked(group, true)}`, 5000);
+  await shootRow('dialog-on', dialog);
   const titleAndFit = await js(`(${dialog})?.closest('label').title === (${group})?.title && (${fits})((${dialog})?.closest('label'))`);
   check(name + ' dialog shares the filename and checked state', together && titleAndFit === true);
   await js(`(${dialog})?.click()`);
   const off = await waitFor(`(${dialog})?.checked === false && ${checked(group, false)} && !(${dialog})?.disabled`, 5000);
+  await shootRow('dialog-off', dialog);
   check(name + ' turning off in dialog updates the group', off);
   for (let i = 0; i < 4 && (await js(`!!document.querySelector('.modal.show, .modal-backdrop')`)); i++) {
     await js(`document.querySelector('.modal.show .btn-close')?.click()`);
@@ -764,6 +780,38 @@ async function keyPress(k) {
   for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key: k, code: k, windowsVirtualKeyCode: k === 'Enter' ? 13 : 27, text: k === 'Enter' ? '\r' : undefined });
 }
 
+async function checkFastCopies(size, theme) {
+  const name = `${size} ${theme}: fast copies label`;
+  const label = `document.querySelector('[data-panel="context"] .fast-copies')`;
+  const found = await waitFor(`!!${label} && ${label}.offsetWidth > 0`, 8000);
+  check(name + ' is shown next to the compaction count', found && await js(`/^Fast copies: (on|off|unknown)$/.test(${label}.textContent.trim())`), found ? await js(`${label}.textContent`) : 'missing');
+  if (!found) return;
+  const info = await js(`(() => {
+    const l = ${label}, r = l.getBoundingClientRect(), panel = l.closest('.panel-body').getBoundingClientRect();
+    const peer = Array.from(l.parentElement.querySelectorAll('.badge')).find(b => b !== l && b.offsetWidth > 0);
+    return { tip: l.title, focusable: l.tabIndex === 0, fits: r.left >= panel.left - 1 && r.right <= Math.min(panel.right, innerWidth) + 1 && document.documentElement.scrollWidth <= innerWidth,
+      sameSize: !peer || getComputedStyle(peer).fontSize === getComputedStyle(l).fontSize, aria: l.getAttribute('aria-label') };
+  })()`);
+  check(name + ' has the copy-on-write tooltip, takes the focus, matches its neighbour and fits the panel',
+    /copy-on-write/.test(info.tip) && /Needs APFS/.test(info.tip) && info.focusable && info.fits && info.sameSize && /^Fast copies: /.test(info.aria), JSON.stringify(info));
+  for (const state of [{ state: 'on', reason: '' }, { state: 'off', reason: 'the copies folder is on another volume, so agents get full copies.' }, { state: 'unknown', reason: '' }]) {
+    const out = await js(`(async () => {
+      const ctx = Alpine.$data(document.querySelector('[data-panel="context"]')).panels.context.data.context;
+      ctx.fast_copies = ${JSON.stringify(state)};
+      await new Promise(r => setTimeout(r, 100));
+      const l = ${label}, r = l.getBoundingClientRect();
+      return { text: l.textContent.trim(), tip: l.title, fits: r.right <= innerWidth + 1 && document.documentElement.scrollWidth <= innerWidth };
+    })()`);
+    const want = 'Fast copies: ' + state.state;
+    check(`${name} ${state.state}: text, reason in the tooltip, no overflow`,
+      out && out.text === want && out.fits && (state.state !== 'off' || out.tip.includes('Off: ' + state.reason)), JSON.stringify(out));
+    if (process.env.SMK_FAST_SHOTS && state.state !== 'unknown') {
+      const shot = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+      writeFileSync(join(process.env.SMK_FAST_SHOTS, `fast-copies-${size}-${theme}-${state.state}.png`), Buffer.from(shot.result.data, 'base64'));
+    }
+  }
+}
+
 async function checkCompactions(size, theme) {
   const name = `${size} ${theme}: compaction history`;
   const button = `document.querySelector('[data-panel="context"] button[aria-label$="show history"]:not([aria-label*=" of "])')`;
@@ -891,16 +939,17 @@ async function readScreenshot(name, target) {
   writeFileSync(join(readScreenshots, name + '.png'), Buffer.from(shot.result.data, 'base64'));
 }
 
-async function checkQuestionPictures(width, size, theme) {
+async function checkQuestionPictures(size, theme) {
   const name = `${size} ${theme}: question pictures`;
   const ids = JSON.parse(await js(`(async () => {
     const {open} = await (await fetch('/api/v2/questions')).json().then(r => r.data);
-    const find = prefix => open.find(q => q.title === prefix + ' ${width} ${theme}')?.id;
-    return JSON.stringify({first: find('Pictures first'), second: find('Pictures second'), quiet: find('Pictures quiet')});
+    const find = title => open.find(q => q.title === title)?.id;
+    return JSON.stringify({first: find('Pictures first'), second: find('Pictures second'), quiet: find('Pictures quiet'),
+      two: find('Two alternatives'), three: find('Three alternatives'), all: find('One proposal')});
   })()`));
   const body = '#dlg.show .question-pictures';
   const imgs = `[...document.querySelectorAll('#dlg.show .question-pictures img')]`;
-  const expected = {first: [2, 0], second: [1, 2], quiet: [0, 1]};
+  const expected = {first: [2, 0], second: [1, 2], quiet: [0, 1], two: [2, 0], three: [3, 0], all: [2, 0]};
   for (const [kind, [shown, earlierCount]] of Object.entries(expected)) {
     await js(`Alpine.$data(document.body).openQuestion(${ids[kind]})`);
     const opened = await waitFor(`!!document.querySelector('#dlg.show .modal-title') && Alpine.$data(document.body).modal.question?.id === ${ids[kind]}`, 4000);
@@ -908,6 +957,27 @@ async function checkQuestionPictures(width, size, theme) {
     if (!opened) continue;
     const loaded = await waitFor(`(${imgs}).length === ${shown} && (${imgs}).every(i => i.complete && i.naturalWidth > 0)`, 5000);
     check(name + ` ${kind} shows ${shown} new picture(s)`, loaded, JSON.stringify(await js(`(${imgs}).length`)));
+    if (['two', 'three', 'all'].includes(kind)) {
+      const hint = "document.querySelector('#dlg.show #review-hint')";
+      const choices = "[...document.querySelectorAll('#dlg.show .question-picture button')].filter(b => b.offsetWidth)";
+      const approve = `(${hint}).nextElementSibling`;
+      const state = await js(`(() => {
+        const h = ${hint}, b = ${approve}, buttons = ${choices};
+        const fits = e => {
+          const r = e.getBoundingClientRect(), grid = e.closest('.question-pictures');
+          return e.offsetWidth && e.scrollWidth <= e.clientWidth && r.right <= innerWidth &&
+            (!grid || r.bottom <= grid.getBoundingClientRect().bottom + 1);
+        };
+        return [b.disabled, h.offsetWidth ? h.innerText : '', buttons.map(e => e.innerText).join(), [b, ...buttons].every(fits)];
+      })()`);
+      const want = kind === 'all' ? [false, '', '', true] : [true, 'Choose a picture first', 'Choose A,Choose B,Choose C'.split(',').slice(0, shown).join(), true];
+      check(name + ` ${kind} approval controls`, JSON.stringify(state) === JSON.stringify(want), JSON.stringify(state));
+      if (kind !== 'all') {
+        await js(`${choices}[1]?.click()`);
+        check(name + ` ${kind} choosing B enables approval`, await waitFor(`!(${approve}).disabled && !(${hint}).offsetWidth && ${choices}[1]?.innerText === 'Selected B'`, 2000));
+        await js("Alpine.$data(document.body).modal.option = ''");
+      }
+    }
     const line = await js(`(() => {
       const d = document.querySelector('#dlg.show details[data-test="earlier-pictures"]');
       return d && d.offsetParent !== null ? {text: d.querySelector('summary').innerText, open: d.open, images: d.querySelectorAll('img').length} : null;
@@ -1156,18 +1226,20 @@ def _png(path, color, size=(160, 100)):
 	return path
 
 
-def _picture_questions(f, width, theme):
-	"""Three questions for the picture rounds: first round, second round with new and old pictures, second round without new ones."""
-	tag = "%s-%s" % (width, theme)
+def _picture_questions(f):
+	"""Share read-only picture cases across viewports so read-receipt rows fit in the first 25 questions."""
 	colors = [(200, 60, 60), (60, 160, 70), (60, 90, 200), (220, 170, 40), (150, 70, 190), (40, 170, 170)]
 	names = []
 	for i, color in enumerate(colors):
-		names.append(os.path.basename(_png(os.path.join(f.PROJ, "pic-%s-%d.png" % (tag, i)), color)))
-	def add(title, *pics):
+		names.append(os.path.basename(_png(os.path.join(f.PROJ, "preview-%d.png" % i), color)))
+	def add(title, *pics, flags=()):
 		"""Create a question with the given pictures through the CLI and return its number."""
 		args = [x for p in pics for x in ("--picture", p)]
-		out = f.cli("q-add", "--title", "%s %s %s" % (title, width, theme), *args, "Which picture is better?", check=True)[1]
+		out = f.cli("q-add", "--title", title, *flags, *args, "Review these pictures.", check=True)[1]
 		return int(out.split("added Q")[1].split(":")[0])
+	add("Two alternatives", *names[:2], flags=("--approval",))
+	add("Three alternatives", *names[:3], flags=("--approval",))
+	add("One proposal", *names[:2], flags=("--approval", "--all-pictures"))
 	add("Pictures first", names[0], names[1])
 	second = add("Pictures second", names[2], names[3])
 	f.cli("q-answer", second, "ok", check=True)
@@ -1277,7 +1349,7 @@ def _run_browser(view_only=False):
 							out = f.cli("q-ask", "--project", "home", "--topic", topic, f"Reply for {width} {theme}", check=True)[1]
 							n = out.splitlines()[-1].split()[0]
 							f.cli("q-reply", n, "The detailed format is ready to review.", check=True)
-							_picture_questions(f, width, theme)
+					_picture_questions(f)
 					_bar_tasks(f)
 					rows, err = _browser(node, False)
 				finally:
@@ -1440,6 +1512,7 @@ CHECKS = [
 	("dashboard_browser_master_model", _group("master model warning")),
 	("dashboard_browser_reply_asks", _group("reply asks")),
 	("dashboard_browser_compactions", _group("compaction history")),
+	("dashboard_browser_fast_copies", _group("fast copies")),
 	("dashboard_browser_save_note", _group("save note")),
 	("dashboard_browser_token_totals", _group("token totals")),
 	("dashboard_browser_limits", _group("limits")),

@@ -12,7 +12,6 @@ Usage: python3 -I tests/default/test-kit-provider-modules.py [REPO_ROOT]
 """
 
 import ast
-import importlib.util
 import json
 import os
 import re
@@ -22,6 +21,9 @@ import sys
 import tempfile
 import types
 from unittest import mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].startswith("--") else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 KIT = os.path.join(ROOT, "session-master-kit")
@@ -60,12 +62,7 @@ PROVIDER = FakeProvider()
 '''
 
 
-def _load(name, path):
-	"""Import the Python file PATH as module NAME and return it."""
-	spec = importlib.util.spec_from_file_location(name, path)
-	module = importlib.util.module_from_spec(spec)
-	spec.loader.exec_module(module)
-	return module
+_load = tkit.load_path
 
 
 def _clean_env(**extra):
@@ -75,7 +72,7 @@ def _clean_env(**extra):
 	return env
 
 
-P = _load("smk_provider_modules_test", os.path.join(KIT, "providers", "__init__.py"))
+P = _load("smk_provider_modules_test", tkit.kit_path("providers", folder=KIT))
 
 
 def _base():
@@ -93,7 +90,7 @@ def test_folder_layout():
 	no top-level providers.py next to it."""
 	files = {f[:-3] for f in os.listdir(P.PROVIDER_DIR) if f.endswith(".py")}
 	assert os.path.abspath(P.__file__) == os.path.join(P.PROVIDER_DIR, "__init__.py")
-	assert not os.path.exists(os.path.join(KIT, "providers.py"))
+	assert not os.path.exists(tkit.kit_path("providers.py", folder=KIT))
 	assert {"base", "__init__"} <= files and files - {"base", "__init__"} == set(P.PROVIDERS), sorted(files ^ set(P.PROVIDERS))
 	assert list(P.PROVIDER_INSTANCES) == list(P.PROVIDERS), "a registered provider file failed to load"
 
@@ -204,15 +201,17 @@ _PROVIDER_MARKERS = re.compile(
 # (file, marker text) pairs that are no provider code, and the entry scripts only one host starts.
 _HOST_SCRIPTS = ("statusline.py", "codex-patch-hook.py")
 _MARKERS_ALLOWED = {
-	("dashboard.py", "subagents"), ("dashboard_api_v2.py", "subagents"),	# key of the dashboard's own JSON
-	("session-stats.py", "cache_read_input_tokens"), ("session-stats.py", "cache_creation_input_tokens"),	# names of its own counters
-	("master_tooling.py", "autoCompactWindow"),	# text printed by `context-tune --apply-claude`
-	("helper_llm.py", "/api/tags"),	# text printed by `helper status`
+	("dashboard.py", "subagents"), ("dashboard_api_v2.py", "subagents"), ("smk/dashboard/api_panels.py", "subagents"), ("smk/dashboard/snapshot.py", "subagents"), ("smk/dashboard/snapshot_parts.py", "subagents"),	# key of the dashboard's own JSON
+	("smk/usage/session_stats.py", "cache_read_input_tokens"), ("smk/usage/session_stats.py", "cache_creation_input_tokens"),	# names of its own counters
+	("smk/search/helper_llm.py", "/api/tags"),	# text printed by `helper status`
 }
 _OS_MODULES = ("ctypes", "fcntl", "msvcrt", "platform", "pwd", "grp", "resource", "termios", "winreg")
 _OS_CALLS = {"sys.platform", "sys.getwindowsversion", "os.name", "os.uname", "os.kill", "os.killpg", "os.setsid", "os.getpgid", "os.nice",
              "os.link", "os.replace", "os.startfile", "os.getloadavg", "os.sysconf", "os.O_BINARY"}
 _OS_KEYWORDS = ("creationflags", "start_new_session", "preexec_fn", "startupinfo")
+
+
+MASTER_RELS = {os.path.relpath(p, KIT).replace(os.sep, "/") for p in tkit.master_files(folder=KIT)}	# the files of the module `master`
 
 
 def _kit_sources(skip):
@@ -238,16 +237,16 @@ def _code_strings(tree):
 def test_provider_formats_stay_in_provider_files():
 	"""No file outside providers/ names an endpoint, transcript field, settings key or hook answer field of one host."""
 	hits = []
-	for rel, tree in _kit_sources(("providers/",) + _HOST_SCRIPTS):
+	for rel, tree in _kit_sources(("providers/", "smk/providers/") + _HOST_SCRIPTS):
 		for line, text in _code_strings(tree):
-			hits += ["%s:%d %s" % (rel, line, m.group(0)) for m in _PROVIDER_MARKERS.finditer(text) if (rel, m.group(0)) not in _MARKERS_ALLOWED]
+			hits += ["%s:%d %s" % (rel, line, m.group(0)) for m in _PROVIDER_MARKERS.finditer(text) if (rel, m.group(0)) not in _MARKERS_ALLOWED and not (m.group(0) == "autoCompactWindow" and rel in MASTER_RELS)]	# text printed by `context-tune --apply-claude`
 	assert not hits, "%d marker(s) outside providers/: %s" % (len(hits), "; ".join(hits))
 
 
 def test_os_calls_stay_in_platform_compat():
-	"""No file but platform_compat.py asks for the OS, imports an OS-only module or uses a call that differs between systems."""
+	"""No file but platform_compat.py and its companion platform_optimise.py asks for the OS, imports an OS-only module or uses a call that differs between systems."""
 	hits = []
-	for rel, tree in _kit_sources(("platform_compat.py",)):
+	for rel, tree in _kit_sources(("smk/base/platform_compat.py", "platform_optimise.py")):
 		for node in ast.walk(tree):
 			found = []
 			if isinstance(node, ast.Import):
@@ -259,7 +258,7 @@ def test_os_calls_stay_in_platform_compat():
 			elif isinstance(node, ast.keyword):
 				found = [node.arg] if node.arg in _OS_KEYWORDS else []
 			hits += ["%s:%d %s" % (rel, getattr(node, "lineno", 0) or getattr(getattr(node, "value", None), "lineno", 0), n) for n in found]
-	assert not hits, "%d OS call(s) outside platform_compat.py: %s" % (len(hits), "; ".join(hits))
+	assert not hits, "%d OS call(s) outside platform_compat.py and platform_optimise.py: %s" % (len(hits), "; ".join(hits))
 
 
 # ---- fake provider in a temp kit copy (run in a child process with a clean environment) ----
@@ -312,16 +311,13 @@ def _fake_driver(kit):
 
 def test_fake_provider_needs_one_file_and_one_registration():
 	"""A new providers/fake.py plus its id in PROVIDERS reaches every consumer of the registry."""
-	spec = importlib.util.spec_from_file_location("kitcopy", os.path.join(ROOT, "tests", "kitcopy.py"))
-	kitcopy = importlib.util.module_from_spec(spec)
-	spec.loader.exec_module(kitcopy)
 	tmp = tempfile.mkdtemp(prefix="kitprovmod-")
 	try:
 		proj = os.path.join(tmp, "proj")
-		kit = kitcopy.copy_kit(os.path.join(proj, "session-master-kit"), KIT)
+		kit = tkit.copy_kit(os.path.join(proj, "session-master-kit"), KIT)
 		with open(os.path.join(kit, "providers", "fake.py"), "w", encoding="utf-8") as f:
 			f.write(FAKE_PROVIDER)
-		path = os.path.join(kit, "providers", "__init__.py")
+		path = os.path.join(kit, "smk", "providers", "registry.py")
 		with open(path, encoding="utf-8") as f:
 			src = f.read()
 		last = '\t"%s",\n)' % P.PROVIDERS[-1]

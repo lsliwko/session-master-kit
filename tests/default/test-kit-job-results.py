@@ -1,6 +1,5 @@
 """Exercise result saves, cleanup guards, listing and retention without network or delays."""
 import errno
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -10,6 +9,9 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import fixture_cli
@@ -26,7 +28,7 @@ class JobResults(unittest.TestCase):
 		cls.addClassCleanup(tmp.cleanup)
 		cls.project = Path(tmp.name).resolve() / "project"
 		local = cls.project / "session-master-kit"
-		shutil.copytree(KIT, local, ignore=shutil.ignore_patterns(".state", "__pycache__", "plugins", "briefs"))
+		tkit.copy_kit(local, KIT, skip=(".state", "__pycache__", "plugins", "briefs", ))
 		cls.master = str(local / "master.py")
 
 	def setUp(self):
@@ -60,10 +62,7 @@ class JobResults(unittest.TestCase):
 		"""Run a fixture CLI command, optionally inject a write error and check its exit status."""
 		def entry():
 			"""Run the fixture CLI with an injected failure for staged report writes."""
-			spec = importlib.util.spec_from_file_location("master", self.master)
-			master = importlib.util.module_from_spec(spec)
-			sys.modules["master"] = master
-			spec.loader.exec_module(master)
+			master = tkit.load_path("master", self.master, register=True)
 			state_files = master.PC.state_files()
 			write = state_files.write_file
 

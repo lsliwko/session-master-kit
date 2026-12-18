@@ -2,7 +2,6 @@
 """dashboard_metrics helpers that need no dashboard state: incremental Claude usage-row cache (appends, partial lines, truncation,
 replacement, eviction, the saved copy in the state folder), parsed-event cache, ISO timestamp parsing, percentile.
 Usage: python3 -I test-kit-dash-metrics-helpers.py [KIT_ROOT]"""
-import importlib.util
 import json
 import os
 import sys
@@ -10,12 +9,13 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 sys.dont_write_bytecode = True
-_spec = importlib.util.spec_from_file_location("dm_helpers_under_test", ROOT / "session-master-kit" / "dashboard_metrics.py")
-DM = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(DM)
+DM = tkit.load_path("dm_helpers_under_test", Path(tkit.kit_path("dashboard_metrics", root=ROOT)))
 
 
 def line(mid, ts="2026-12-14T10:00:00Z", inp=1, cc=2, out=3, cr=4, typ="assistant"):

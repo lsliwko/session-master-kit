@@ -1,0 +1,59 @@
+"""The hook after the Agent tool."""
+import json
+import os
+import sys
+
+from smk.agents import registry
+from smk.agents import status_files
+from smk.session import home
+from smk.session import keepawake
+from smk.session import master_lock
+from smk.session import processes
+from smk.session.home import P
+from smk.base import platform_compat as PC
+from smk.base.flat import submod as _submod
+
+
+# ---- hooks (kit v7 / 10.4.0 multi-provider): both FAIL OPEN, never block, never error the tool call ----
+AGENT_HOOK_EXEMPT = set(P.DEFAULT_EXEMPT_AGENT_TYPES)
+
+
+def agent_hook():
+	"""PostToolUse hook on Agent/invoke_subagent: registers the started agent when its brief names a status file
+	docs/agent-status/<job>.md. Name = <job>; agent id kept as agent_id. A sync agent that already completed is not registered."""
+	raw = json.load(sys.stdin)
+	proto, data = P.normalize_hook_payload(raw)
+	if data.get("tool_name") != "Agent":
+		P.emit_post_tool_noop(proto)
+		return
+	inp = data.get("tool_input") or {}
+	if str(inp.get("subagent_type")) in AGENT_HOOK_EXEMPT:
+		P.emit_post_tool_noop(proto)
+		return
+	prompt = inp.get("prompt") if isinstance(inp.get("prompt"), str) else ""
+	r_named, r_any = status_files.status_res()
+	m = r_named.search(prompt) or r_any.search(prompt)
+	if not m:
+		P.emit_post_tool_noop(proto)
+		return
+	status = m.group(1)
+	if os.path.isabs(status) and home.under(status, home.REPO):
+		status = PC.posix_path(home.rel_repo_path(status))
+	resp = data.get("tool_response")
+	if isinstance(resp, dict) and str(resp.get("status", "")).lower() in ("completed", "complete", "done"):
+		P.emit_post_tool_noop(proto)
+		return
+	job = os.path.splitext(os.path.basename(status))[0]
+	me = processes.session_pid()
+	prov = P.protocol_owner(proto)
+	effort = inp.get("effort")
+	registry.agent_add(master_lock.session_owner_name(me), job, (inp.get("description") or job)[:120], status, agent_id=registry.find_agent_id(resp), me=me,
+	          by="agent-hook", quiet=True, provider=prov.NAME if prov else None,
+	          model=_submod("agent_metadata").known(inp.get("model")) or None, prompt=prompt,
+	          effort=effort if prov and effort in prov.EFFORT_LEVELS else None)
+	if os.environ.get("MASTER_NO_CAFFEINE") != "1":
+		try:
+			keepawake.caffeine(60, quiet=True)
+		except Exception:
+			pass
+	P.emit_post_tool_noop(proto)

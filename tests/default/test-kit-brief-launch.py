@@ -8,6 +8,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 
 KIT = Path(__file__).resolve().parents[2] / "session-master-kit"
@@ -22,7 +25,7 @@ class BriefLaunch(unittest.TestCase):
 		self.addCleanup(tmp.cleanup)
 		self.root = Path(tmp.name)
 		self.kit = self.root / "session-master-kit"
-		shutil.copytree(KIT, self.kit, ignore=shutil.ignore_patterns(".state", "briefs", "__pycache__", "session-master*.json"))
+		tkit.copy_kit(self.kit, KIT, skip=(".state", "briefs", "__pycache__", "session-master*.json", ))
 		self.state = self.root / "state"
 		self.state.mkdir()
 		self.env = dict(os.environ, SESSION_MASTER_PROJECT_DIR=str(self.root), SESSION_MASTER_DIR=str(self.state),

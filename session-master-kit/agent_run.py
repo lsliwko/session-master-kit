@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from smk.base import timefmt
 
 
 def _ground_rules(outputs):
@@ -59,7 +60,7 @@ def _record(job, fields, reopen=False, new_run=False, expected_run=None):
 					del entry[key]
 		if new_run:
 			pid = M.session_pid()
-			entry.update(added=time.strftime("%Y-%m-%d %H:%M:%S"), run_id=os.urandom(12).hex(),
+			entry.update(added=timefmt.format_local(), run_id=os.urandom(12).hex(),
 			             pid=pid, lstart=M.proc_start_time(pid))
 		entry.update(fields)
 		M.write_procs(rows)

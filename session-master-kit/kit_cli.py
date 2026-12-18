@@ -97,7 +97,7 @@ def cmd_tasks_add(args):
 	if env.get("MASTER_TASK_PROJECT"):
 		return subprocess.call(argv, env=env)
 	kit = os.path.dirname(master)
-	providers = _KL.load("session_master_providers", os.path.join(KIT_DIR, "providers", "__init__.py"), shared=True)
+	providers = _KL.providers(KIT_DIR)
 	if providers.configured_project_name(providers.load_config(os.path.dirname(kit), kit)):
 		return subprocess.call(argv, env=env)
 	env["MASTER_TASK_PROJECT"] = "(master decides)"	# ledger.PROJECT_UNDECIDED
@@ -187,20 +187,28 @@ def _stop_dashboard(port, pidfile, project):
 		return 1
 
 
+_CHILD_ENV = (
+	"import importlib.util, json, os, sys\n"
+	"kit, project = sys.argv[1], sys.argv[2]\n"
+	"sys.dont_write_bytecode = True\n"
+	"spec = importlib.util.spec_from_file_location('smk_kit_cli_registry', os.path.join(kit, 'providers', '__init__.py'))\n"
+	"mod = importlib.util.module_from_spec(spec)\n"
+	"spec.loader.exec_module(mod)\n"
+	"sys.stdout.write(json.dumps(mod.child_env(project)))\n")
+
+
 def _child_env(kit_dir, project):
-	"""Return the environment for a process of the kit in KIT_DIR: the registry's child_env(PROJECT), else only the neutral project variable."""
+	"""Return the environment for a process of the kit in KIT_DIR: the registry's child_env(PROJECT), else only the neutral project variable.
+	The registry of the other kit folder runs in a process of its own: a process holds one copy of the package smk."""
 	try:
-		import importlib.util
-		spec = _KL.spec("smk_kit_cli_registry", os.path.join(kit_dir, "providers", "__init__.py"))
-		mod = importlib.util.module_from_spec(spec)
-		prev, sys.dont_write_bytecode = sys.dont_write_bytecode, True
-		try:
-			spec.loader.exec_module(mod)
-		finally:
-			sys.dont_write_bytecode = prev
-		return mod.child_env(project)
+		out = subprocess.run([sys.executable, "-I", "-c", _CHILD_ENV, kit_dir, project], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+		                     stdin=subprocess.DEVNULL, timeout=30, check=True).stdout
+		env = json.loads(out.decode("utf-8"))
+		if isinstance(env, dict):
+			return env
 	except Exception:
-		return dict(os.environ, SESSION_MASTER_PROJECT_DIR=project)
+		pass
+	return dict(os.environ, SESSION_MASTER_PROJECT_DIR=project)
 
 
 def cmd_dashboard(args):
@@ -306,7 +314,7 @@ def cmd_update(args):
 	tmp = None
 	if not opts.get("--no-pull") and not opts.get("--rollback"):
 		url = os.environ.get("SESSION_MASTER_UPDATE_URL") or UPDATE_URL
-		tmp = _KL.load("smk_kit_cli_providers", os.path.join(KIT_DIR, "providers", "__init__.py")).temp_folder(project, "update")
+		tmp = _KL.providers(KIT_DIR).temp_folder(project, "update")
 		try:
 			kit = download_kit(url, tmp)
 		except Exception as e:

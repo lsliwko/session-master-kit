@@ -5,6 +5,9 @@ brief pitfalls, hook decisions (deny wins), config sections, state paths, `plugi
 Usage: python3 test-kit-plugins.py KIT_FOLDER_OR_ZIP"""
 import atexit
 import json, os, shutil, subprocess, sys, tempfile, time, zipfile
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
@@ -27,15 +30,9 @@ M = os.path.join(P, "session-master-kit", "master.py")
 PD = os.path.join(P, "session-master-kit", "plugins")
 os.makedirs(PD, exist_ok=True)
 CFG = os.path.join(P, ".claude", "session-master-config.json")
-fails = 0
 
 
-def ok(cond, what):
-	"""Print a PASS or FAIL line for COND and count the failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 def run(*args, stdin=None, env=None):
@@ -115,6 +112,7 @@ plugin("c_clash", COMMON + '''version = "0.1"
 def register(api):
 	_order(api)
 	api.command("claim", lambda a: print("should never run"))
+	api.command("results", lambda a: print("should never run"))
 	api.command("c-cmd", lambda a: print("c-cmd ran"))
 ''')
 plugin("d_old", COMMON + '''requires = ">=99.0"
@@ -153,6 +151,7 @@ ok("plugin b_broken: failed: RuntimeError: broken on purpose" in err, "broken pl
 ok(len([l for l in err.splitlines() if "b_broken" in l]) == 1, "broken plugin: exactly one line")
 ok("plugin d_old: skipped: requires >=99.0" in err, "requires mismatch: skipped with a message")
 ok("plugin c_clash: command 'claim' refused: a built-in master.py command has this name" in err, "built-in name clash refused with a clear message")
+ok("plugin c_clash: command 'results' refused: a built-in master.py command has this name" in err, "built-in `results` (dispatched in master_tooling) cannot be replaced by a plugin")
 ok("plugin g_dupcmd: command 'shared-cmd' refused: already registered by plugin a_first" in err, "clash between plugins: first by name keeps it")
 ok("plugin h_badevent: failed: ValueError: unknown event 'no_such_event'" in err, "unknown event: plugin fails at register")
 ok("plugin i_noregister: failed: TypeError: no register(api) function" in err, "plugin without register(): failed")
@@ -303,5 +302,5 @@ ins = open(os.path.join(P, "INSTRUCTIONS.md"), encoding="utf-8").read()
 ok("## Plugins" in ins and "register(api)" in ins and "hook_check" in ins and "never downloads" in ins, "INSTRUCTIONS has the Plugins section")
 ok(all(e in ins for e in ("agent_add", "agent_done", "proc_add", "proc_end", "q_add", "q_answer", "t_add", "t_done", "handover_check")), "INSTRUCTIONS lists every event")
 shutil.rmtree(T, ignore_errors=True)
-print("ALL PASS" if not fails else "%d FAILED" % fails)
-sys.exit(1 if fails else 0)
+print("ALL PASS" if not tkit.failures() else "%d FAILED" % tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

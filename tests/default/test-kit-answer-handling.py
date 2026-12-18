@@ -1,5 +1,4 @@
 """Offline checks for answer delivery, handling receipts and reminders."""
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -8,15 +7,16 @@ import shutil
 import sys
 import unittest
 from unittest.mock import patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests"))
 import dashfix as F
 from dash_request import Client
 
-spec = importlib.util.spec_from_file_location("task_progress", ROOT / "examples/plugins/task_progress.py")
-tp = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(tp)
+tp = tkit.load_path("task_progress", ROOT / "examples/plugins/task_progress.py")
 
 
 class AnswerHandling(unittest.TestCase):
@@ -25,7 +25,7 @@ class AnswerHandling(unittest.TestCase):
 	@classmethod
 	def setUpClass(cls):
 		"""Load the dashboard client and ledger from a temporary kit copy."""
-		shutil.copytree(ROOT / "session-master-kit", F.KIT, ignore=shutil.ignore_patterns(".state", "__pycache__", "plugins"))
+		tkit.copy_kit(F.KIT, tkit.kit_dir(root=ROOT), skip=(".state", "__pycache__", "plugins", ))
 		Path(F.ENV["HOME"]).mkdir()
 		os.environ.update(F.ENV)
 		cls.client = Client(F.KIT)
@@ -146,13 +146,17 @@ class AnswerHandling(unittest.TestCase):
 		self.request(f"/{n}/answer", {"answer": "First"})
 		self.assertEqual(len(self.ledger.unhandled_answers()), 1)
 		self.assertEqual(len(warned()), 1)
+		self.assertIs(self.request(f"/{n}")["answer_handled"], False)
 		self.cli("q-reopen", n, "Please decide again")
 		self.assertEqual(self.ledger.unhandled_answers(), [])
+		self.assertIs(self.request(f"/{n}")["answer_handled"], None)
 		self.assertEqual(warned(), [])
 		self.request(f"/{n}/answer", {"answer": "Second"})
 		self.assertEqual([e["text"] for e in self.ledger.unhandled_answers()], ["Second"])
 		self.assertEqual(len(warned()), 1)
+		self.assertIs(self.request(f"/{n}")["answer_handled"], False)
 		self.cli("q-handled", n)
+		self.assertIs(self.request(f"/{n}")["answer_handled"], True)
 		self.assertEqual(self.ledger.unhandled_answers(), [])
 		self.assertEqual(warned(), [])
 		answer = lambda i, ref: {"kind": "q", "id": i, "event": "answer", "text": "A" + ref, "answer_id": ref, "answer_title": "T"}

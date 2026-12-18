@@ -1,0 +1,195 @@
+"""The PreToolUse hook."""
+import json
+import os
+import re
+import sys
+import time
+
+from smk.hooks import entry
+from smk.hooks import common
+from smk.pluginhost import loader
+from smk.session import file_locks
+from smk.session import guarded
+from smk.session import handover
+from smk.session import home
+from smk.session import master_lock
+from smk.session import processes
+from smk.session.home import P
+from smk.base import platform_compat as PC
+from smk.base.flat import submod as _submod
+
+
+def hook():
+	"""PreToolUse hook: read the payload from stdin and print a deny decision when the master lock, a file lock or a plugin blocks the call; fails open."""
+	try:
+		raw = json.load(sys.stdin)
+	except Exception:
+		return 0
+	if not isinstance(raw, dict):
+		return 0
+	proto, data = P.normalize_hook_payload(raw)
+	if home.PROJECTS:
+		data["project_id"] = home.PROJECTS.of(common._hook_cwd(data)) or "home"
+		paths = common._edit_paths(data)
+		if paths:
+			data["project_id"] = home.PROJECTS.of(paths[0]) or "home"
+	deny, allow = [], []
+	try:	# 9.10.0: plugin hook_check decisions; a deny blocks for every session, deny wins over allow
+		deny, allow = loader.plugin_hook_checks(data)
+	except Exception:
+		pass
+	if deny:
+		common._record_refusal(data, "Plugin check")
+		return P.emit_pre_tool_result(proto, denied_reason="BLOCKED (plugin): " + "; ".join(deny))
+	blocked = _hook_builtin_reason(data)
+	if blocked:
+		gate = re.match(r"BLOCKED \((master lock|file lock)\)", blocked)
+		common._record_refusal(data, gate[1].capitalize() if gate else "Built-in check")
+		return P.emit_pre_tool_result(proto, denied_reason=blocked)
+	try:
+		common.record_file_write(data)
+	except Exception:
+		pass
+	default_dec = P.shell_default(proto, data, home.CONFIG) or "allow"
+	command = (data.get("tool_input") or {}).get("command")
+	if data.get("tool_name") == "Bash" and home.CONFIG.get("index_hints", True) and isinstance(command, str) and re.search(r"\b(?:[ef]?grep|rg)\s", command):
+		try:
+			hint = _submod("index_use").hint(data)
+			if hint:
+				return _submod("index_use").emit_hint(proto, hint, allow, default_dec)
+		except Exception:
+			pass
+	return P.emit_pre_tool_result(proto, allow_reason=("plugin " + "; ".join(allow)) if allow else None, default_decision=default_dec)
+
+
+def _protected_targets(key):
+	"""Canonical names of the master-only files of one registered folder."""
+	row = home.PROJECTS.rows[key]
+	files = list(row.get("protected_files", guarded.PROTECTED_FILES))
+	if row.get("handover"):
+		files.append(row["handover"])
+	return {PC.path_key(os.path.realpath(os.path.join(row["folder"], p))) for p in files}
+
+
+def _project_shell(data, command):
+	"""Check the working folder and every named path, including cd and git -C."""
+	import shlex
+	cwd = common._hook_cwd(data)
+	for stmt in re.split(r"&&|\|\||[;|\n]", command):
+		try:
+			words = shlex.split(re.sub(r"([<>]+)", r" \1 ", stmt))
+		except ValueError:
+			words = stmt.split()
+		if not words:
+			continue
+		if words[0] == "cd" and len(words) > 1:
+			cwd = os.path.realpath(os.path.join(cwd, os.path.expanduser(words[-1])))
+			continue
+		operands = [w.split("=", 1)[-1] for w in words]
+		# Quoted filenames in a script argument are not separate shell words.
+		operands.extend(re.findall(r"""["']([^"']+)["']""", stmt))
+		paths = [os.path.realpath(os.path.join(cwd, os.path.expanduser(PC.posix_path(w)))) for w in operands]
+		keys = {home.PROJECTS.of(p) for p in paths + [cwd]} - {None}
+		for key in sorted(keys):
+			row = home.PROJECTS.rows[key]
+			if key != "home":
+				allowed = row.get("allowed_commands", home.CONFIG.get("allowed_commands"))
+				if allowed is not None and not any(re.search(p, stmt.strip()) for p in allowed):
+					return True, "command outside allowed_commands for " + key
+				for i, word in enumerate(words):
+					if os.path.basename(word).lower() in ("git", "git.exe"):
+						if row.get("git") == "deny" or not _submod("git_guard").allowed(words[i + 1:]):
+							return True, "git policy for " + key
+			protected = _protected_targets(key)
+			targets = {i for i, path in enumerate(paths) if PC.path_key(path) in protected}
+			if targets:
+				redirect = any(0 < i < len(words) and words[i - 1] in (">", ">>") for i in targets)
+				copy = "cp" in words and len(words) - 1 in targets
+				if redirect or copy or guarded.WRITE_HINT_OTHER.search(stmt) or re.search(r"\b(mv|rm|unlink|truncate|touch|chmod)\b", stmt):
+					return False, home.msg("blocked_protected", file=key)
+			if any(re.search(p, stmt) for p in row.get("master_only_commands", [])):
+				return False, home.msg("blocked_master_only", marker="")
+	return False, None
+
+
+def _hook_builtin_reason(data):
+	"""Reason why the built-in rules block this tool call (protected files, file locks, master-only commands), else None."""
+	tool = data.get("tool_name", "")
+	inp = data.get("tool_input", {}) or {}
+	agent = P.hook_agent_id(data) or P.transcript_agent_id(str(data.get("transcript_path") or ""))
+	if agent:
+		handover_path = PC.path_key(os.path.join(home.REPO, handover.HANDOVER))
+		path = inp.get("file_path") or inp.get("notebook_path") or ""
+		cmd = inp.get("command") or ""
+		preview = re.fullmatch(r"\s*[^;&|<>\n]+\bmaster\.py[\"']?\s+handover-refresh\s+--preview\s*", cmd)
+		if ((tool in ("Edit", "Write", "MultiEdit", "NotebookEdit") and path
+		     and PC.path_key(os.path.join(home.REPO, PC.posix_path(path))) == handover_path)
+		    or (tool == "Bash" and (guarded.writes_protected(cmd, (handover.HANDOVER,))
+		        or re.search(r"\bmaster\.py\b[\"']?\s+handover-refresh\b", cmd)
+		        and not preview))):
+			return "BLOCKED (master lock): only the master session can refresh or edit the handover."
+	reason = None
+	if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"):
+		paths = common._edit_paths(data) if home.PROJECTS else [inp.get("file_path", "") or inp.get("notebook_path", "")]
+		for path in paths:
+			if not path:
+				continue
+			rp = file_locks.norm_lock_path(path)
+			flocks = file_locks.read_file_locks(prune=True)
+			fl = flocks.get(rp)
+			me_fl = processes.session_pid()
+			hook_sid = str(data.get("session_id") or "")
+			if fl:
+				diff_sid = bool(fl.get("session_id") and hook_sid and fl["session_id"] != hook_sid)
+				diff_pid = bool(fl.get("pid") and me_fl and fl["pid"] != me_fl)
+				if diff_sid or diff_pid or not common._hook_agent_owns(data, fl):
+					return f"BLOCKED (file lock): {rp} is claimed by {fl.get('owner')} (pid {fl.get('pid')}). Coordinate via master.py post or unlock-files."
+			protected = PC.path_key(path) in _protected_targets(home.PROJECTS.of(path) or "home") if home.PROJECTS else guarded.is_protected_path(path)
+			if protected:
+				reason = f"{path} is written only by the master session"
+	elif tool == "Bash":
+		cmd = inp.get("command", "")
+		if home.PROJECTS:
+			deny, reason = _project_shell(data, cmd)
+			if deny:
+				return "BLOCKED: " + reason
+		if not home.PROJECTS and guarded.writes_protected(cmd):
+			reason = home.msg("blocked_protected", file=next((p for p in guarded.PROTECTED_FILES if p in cmd), guarded.PROTECTED_FILES[0]))
+		elif guarded.MAIN_CACHE_TOOLS and guarded.MAIN_CACHE_TOOLS.search(cmd) and not (guarded.PRIVATE_MARKER and guarded.PRIVATE_MARKER in cmd):
+			custom = "blocked_master_only" in (home.CONFIG.get("messages") or {})
+			reason = home.msg("blocked_master_only", marker=guarded.PRIVATE_MARKER) + (
+				f" (allowed with {guarded.PRIVATE_MARKER} = your own build folder)" if guarded.PRIVATE_MARKER and not custom else "")
+		if not reason and (home.CONFIG.get("machine") or {}).get("heavy_commands"):
+			try:
+				busy = _submod("machine_runs").hook_reason(cmd)
+			except Exception:
+				busy = None
+			if busy:
+				return busy
+	if not reason:
+		return None
+	if home.PROJECTS and (P.hook_agent_id(data) or os.environ.get("SESSION_MASTER_PROJECT_ID")):
+		return "BLOCKED (agent): " + reason
+	me = processes.session_pid()
+	try:
+		owner = master_lock.master_blocks(me, session_id=data.get("session_id"))
+	except OSError as ex:	# no answer is not a permission
+		owner = "UNKNOWN (%s; retry)" % ex
+	if not owner:
+		return None
+	return (f"BLOCKED (master lock): {reason}. Master is {owner}. Send it what you need instead. "
+	        + home.msg("blocked_rules"))
+
+
+def pre_tool_hook():
+	"""The PreToolUse hook as the `hook` command runs it: fails open, but retries while the kit files are being replaced."""
+	import io
+	payload = sys.stdin.read()	# kept, so that a retry during an install sees the same payload
+	for attempt in range(10):
+		sys.stdin = io.StringIO(payload)
+		try:
+			return hook()
+		except Exception:
+			if attempt == 9 or not home.install_pending():	# fail open, but not while the kit files are being replaced
+				return entry.fail_open("pre_tool_hook")
+			time.sleep(0.3)

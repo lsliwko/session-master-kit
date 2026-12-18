@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Installer-generated provider handover files and Codex session detection (stdlib only)."""
 import contextlib
-import importlib.util
 import io
 import json
 import os
@@ -9,6 +8,9 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
@@ -16,17 +18,12 @@ if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
 KIT = os.path.join(ROOT, "session-master-kit")
 
 
-def load(name, path):
-	"""Import the module NAME from PATH and return it."""
-	spec = importlib.util.spec_from_file_location(name, path)
-	mod = importlib.util.module_from_spec(spec)
-	spec.loader.exec_module(mod)
-	return mod
+load = tkit.load_path
 
 
-installer = load("session_master_installer", os.path.join(KIT, "installer.py"))
-providers = load("session_master_providers", os.path.join(KIT, "providers", "__init__.py"))
-master = load("session_master_under_test", os.path.join(KIT, "master.py"))
+installer = load("session_master_installer", tkit.kit_path("installer", folder=KIT))
+providers = load("session_master_providers", tkit.kit_path("providers", folder=KIT))
+master = load("session_master_under_test", tkit.kit_path("master", folder=KIT))
 
 
 class TestProviderHandoverSkills(unittest.TestCase):
@@ -92,7 +89,7 @@ class TestProviderHandoverSkills(unittest.TestCase):
 				if provider not in ("claude", "aider"):
 					with open(path, encoding="utf-8") as f:
 						content = f.read()
-						self.assertIn("%s %s; edits" % (installer.PROVIDER_SKILL_MARK, installer._kit_version(os.path.dirname(os.path.abspath(installer.__file__)))), content, provider)
+						self.assertIn("%s %s; edits" % (installer.PROVIDER_SKILL_MARK, installer._kit_version(KIT)), content, provider)
 						self.assertNotIn("q-requests", content, provider)
 						self.assertNotIn("improvements next", content, provider)
 						self.assertIn('m() { python3 -I session-master-kit/master.py "$@"; }', content, provider)

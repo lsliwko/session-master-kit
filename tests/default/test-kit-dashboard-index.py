@@ -17,6 +17,9 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 from urllib.parse import urlencode
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]).resolve()
 HOST = "127.0.0.1:8765"
@@ -26,10 +29,7 @@ SCRIPTS = {"code": "code-search.py", "docs": "doc-search.py"}
 def _kit_loader(kit):
 	"""Load the copy's loader without writing bytecode."""
 	path = kit / "kit_loader.py"
-	mod = type(sys)("smk_kit_loader")
-	mod.__file__ = str(path)
-	exec(compile(path.read_bytes(), str(path), "exec"), mod.__dict__)
-	return mod
+	return tkit.kit_loader(path)
 
 
 class IndexAPI(unittest.TestCase):
@@ -41,7 +41,7 @@ class IndexAPI(unittest.TestCase):
 		self.addCleanup(tmp.cleanup)
 		base = Path(tmp.name).resolve()
 		self.project, self.state, self.kit = base / "project", base / "state", base / "session-master-kit"
-		shutil.copytree(ROOT / "session-master-kit", self.kit, ignore=shutil.ignore_patterns(".state", "__pycache__", "plugins"))
+		tkit.copy_kit(self.kit, tkit.kit_dir(root=ROOT), skip=(".state", "__pycache__", "plugins", ))
 		(self.project / "docs").mkdir(parents=True)
 		(self.project / "docs/a.md").write_text("# Guide\n\nA sample document.\n\n## More\n\nMore sample text.\n", encoding="utf-8")
 		(self.project / "Sample.java").write_text("class Sample {\n void run() { ping(); new Sample(); }\n void ping() {}\n}\n", encoding="utf-8")
@@ -211,7 +211,7 @@ class QueryValidation(unittest.TestCase):
 
 	def setUp(self):
 		"""Load the worker module of the checkout."""
-		self.di = _kit_loader(ROOT / "session-master-kit").load("test_dashboard_index", str(ROOT / "session-master-kit" / "dashboard_index.py"))
+		self.di = _kit_loader(ROOT / "session-master-kit").load("test_dashboard_index", tkit.kit_path("dashboard_index", root=ROOT))
 
 	def test_show_options(self):
 		"""`pick` and `lines` accept bounded whole numbers, digits in a REST query, and exclude `limit` with `lines`."""
@@ -236,7 +236,7 @@ class QueryValidation(unittest.TestCase):
 			if os.environ["SESSION_MASTER_PROJECT_ID"] == "other" and options.get("fail"):
 				return {"error": [400, "bad_request", "boom"]}
 			return {"index": kind, "op": op, "count": 2, "text": "row\n"}
-		loader = SimpleNamespace(load=lambda *args: providers)
+		loader = SimpleNamespace(providers=lambda kit: providers)
 		with mock.patch.object(di, "_kit_loader", lambda: loader), mock.patch.object(di, "_run", fake_run), \
 		     mock.patch.dict(os.environ, {"SESSION_MASTER_PROJECT_ID": "keep"}):
 			one = di.run("code", "q", {"q": "x"})
@@ -247,7 +247,7 @@ class QueryValidation(unittest.TestCase):
 			failed = di.run("code", "q", {"q": "x", "project": "all", "fail": True})
 			self.assertEqual(failed["error"][2], "[other] boom")
 			self.assertEqual(os.environ["SESSION_MASTER_PROJECT_ID"], "keep")
-		with mock.patch.object(di, "_kit_loader", lambda: SimpleNamespace(load=lambda *args: SimpleNamespace(project_registry=lambda kit: None))), \
+		with mock.patch.object(di, "_kit_loader", lambda: SimpleNamespace(providers=lambda kit: SimpleNamespace(project_registry=lambda kit: None))), \
 		     mock.patch.object(di, "_run", lambda *args: {"plain": True}):
 			self.assertEqual(di.run("code", "q", {"q": "x"}), {"plain": True})
 

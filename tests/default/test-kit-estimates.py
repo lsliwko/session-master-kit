@@ -2,7 +2,6 @@
 """Tests of the planned-against-actual estimate statistics in reporting.py: size bands, groups with the "too few data" limit,
 `report --by estimates` lines and the derived expectation (same category and size, else same category, else all tasks).
 Usage: python3 -I tests/default/test-kit-estimates.py [KIT_ROOT]"""
-import importlib.util
 import os
 import shutil
 import sqlite3
@@ -10,6 +9,9 @@ import sys
 import tempfile
 import types
 import unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 sys.dont_write_bytecode = True
 ROOT = os.path.abspath(sys.argv.pop(1)) if len(sys.argv) > 1 and os.path.isdir(sys.argv[1]) else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -26,10 +28,7 @@ def load_reporting(state, cats):
 	m.ledger_path = lambda: os.path.join(state, "none.jsonl")
 	m.task_facts = lambda _e: {t: {"category": c} for t, c in cats.items() if c}
 	m.fmt_dur = lambda s: "%ds" % int(s)
-	spec = importlib.util.spec_from_file_location("smk_reporting_est", os.path.join(KIT, "reporting.py"))
-	mod = importlib.util.module_from_spec(spec)
-	mod.M = m
-	spec.loader.exec_module(mod)
+	mod = tkit.load_path("smk_reporting_est", tkit.kit_path("reporting", folder=KIT), attrs={'M': m})
 	m.ledger_path = lambda: os.path.join(state, "ledger.jsonl")
 	open(m.ledger_path(), "w").close()
 	return mod

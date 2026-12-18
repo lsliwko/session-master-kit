@@ -1,0 +1,203 @@
+"""Question conversations: replies, bookmarks, read receipts, pictures of follow-ups, snapshots."""
+import json
+import re
+import sys
+from smk.base.errors import KitError
+from smk.ledger import host
+from smk.ledger import places
+from smk.ledger import store
+from smk.ledger import entries
+from smk.ledger import replay
+from smk.ledger import views
+from smk.ledger import archive
+from smk.ledger import append
+
+
+def reply_hint(n, thread):
+	"""Keep message and project text out of hook commands, including when the master must choose a project."""
+	choose = " --project NAME" if thread["project"] == entries.PROJECT_UNDECIDED else ""
+	return (f"Author question Q{n} (revision {thread['revision']}): read master.py q-show {n}, "
+	        f'reply with python3 -I {host.up("KIT_REL")}/master.py q-reply {n}{choose} "response"')
+
+
+def pending_questions():
+	"""Pending master turns survive inbox acknowledgement and a change of master."""
+	events = store.ledger_events(False)
+	hints = [reply_hint(n, t) for n, t in replay.question_threads(events).items() if t["turn"] == "master"]
+	return hints + host.message_reminders(events)
+
+
+def chat_write(action, n=None, text="", project=None, revision=None, topic=None, *, ask=False, default=None, pictures=()):
+	"""Write a message, close or change a project or topic. Notify the master of conversation and project updates."""
+	if not places.ledger_mode():
+		raise KitError("Conversations need the ledger. Run master.py ledger-import first.")
+	ev = {"kind": "q", "event": action, "id": n}
+	if action not in ("close", "set"):
+		if not isinstance(text, str) or not text.strip() or len(text) > 4000 or "\0" in text:
+			raise KitError("A message needs 1 to 4000 characters.")
+		ev["text"] = text.strip()
+	elif action == "close" and text:
+		ev["text"] = text
+	if ask:
+		ev["ask"] = True
+		replay._set_prompt_default(ev, default)
+	if pictures and action in ("reply", "followup"):
+		ev["pictures"] = _event_pictures(n, pictures)
+	if revision is not None:
+		ev["_revision"] = revision
+	if topic is not None:
+		ev["topic"] = host.submod("question_topics").topic_arg(topic)
+	if action == "ask":
+		ev.update(entries._named_home_owner(project))
+		ev.update(title=ev["text"].splitlines()[0][:90], project=entries.dashboard_task_project() if project is None else _project_arg(project))
+		n = append.ledger_append([ev], new_kind="q")
+		ev["id"] = n
+	else:
+		if (action == "set" and topic is None) or (action == "reply" and project is not None):
+			ev["project"] = _project_arg(project)
+		append.ledger_append([ev])
+	_item_event_saved(ev)
+	if action in ("ask", "followup") or (action == "set" and "project" in ev):
+		try:
+			if action == "set":
+				notice = f"Q{n} project changed to {ev['project']} in the dashboard."
+				if ev["project"] == entries.PROJECT_UNDECIDED:
+					notice += f" Choose a project with master.py q-project {n} NAME."
+			else:
+				turn = replay.question_threads(store.ledger_events(False))[n]
+				notice = reply_hint(n, turn) + f" (project: {turn['project']})"
+			host.up("post")("dashboard", notice, quiet=True, project_id=store.project_ids(store.ledger_events(False)).get(("q", str(n))))
+		except OSError as ex:
+			print(f"Q{n} saved. Inbox unavailable: {ex}", file=sys.stderr)
+	print(f"Q{n} saved")
+	if action == "reply" and not ask:
+		tail = re.split(r"\n[ \t]*\n", ev["text"])[-1]
+		options = host.up("q_options")(tail)
+		if "a" in options and "b" in options and re.search(r"\([b-e]\)\s*\S", tail.splitlines()[-1]):
+			print(f"Hint: use q-reply {n} --ask to request a decision, or q-reopen {n} to ask with this reply.")
+	return n
+
+
+def question_bookmarks(events):
+	"""Replay question bookmark flags independently of the conversation turns."""
+	bookmarked = set()
+	for ev in events:
+		if ev["kind"] == "q" and ev["event"] == "bookmark" and str(ev["id"]).isdigit():
+			if ev.get("bookmarked") is True:
+				bookmarked.add(int(ev["id"]))
+			else:
+				bookmarked.discard(int(ev["id"]))
+	return bookmarked
+
+
+def set_question_bookmark(n, bookmarked):
+	"""Set the durable bookmark without changing the revision, views or master inbox."""
+	if not places.ledger_mode():
+		raise KitError("Bookmarks need the ledger. Run master.py ledger-import first.")
+	if type(bookmarked) is not bool:
+		raise KitError("Bookmarked must be true or false.")
+	append.ledger_append([{"kind": "q", "id": n, "event": "bookmark", "bookmarked": bookmarked}])
+
+
+def set_question_read(n, read, revision=None):
+	"""Mark the displayed master message revision as read, or clear its receipt."""
+	if not places.ledger_mode():
+		raise KitError("Read receipts need the ledger. Run master.py ledger-import first.")
+	if type(read) is not bool:
+		raise KitError("Read must be true or false.")
+	if revision is None:
+		thread = question_snapshot(archive_ids=(n,))[3].get(n)
+		if not thread:
+			raise KitError(f"Q{n} not found")
+		revision = thread["revision"]
+	append.ledger_append([{"kind": "q", "id": n, "event": "read", "_read": read, "_revision": revision}])
+
+
+def _item_event_saved(ev):
+	"""Regenerate the item's view and notify plugins after an item event was appended."""
+	kind, n, event = ev["kind"], ev["id"], ev["event"]
+	views.write_view(kind)
+	host.up("plugin_event")("ledger_event", kind=kind, id=n, type=event, fields=json.dumps({k: v for k, v in ev.items() if k not in ("kind", "id", "event")}),
+	             **_qt_paths(places.t_path() if kind == "t" else places.q_path(), "tasks_path" if kind == "t" else "questions_path"))
+
+
+def _project_arg(value):
+	"""Return the validated project label for VALUE (default label when empty); exit 2 with usage when it is invalid."""
+	try:
+		return entries.task_project(value)
+	except ValueError as ex:
+		raise KitError(f"usage: {ex}", code=2)
+
+
+def question_snapshot(archive_ids=(), include_bookmarked_archives=False, include_exports=False):
+	"""Read conversation blocks and turns, optionally including requested or bookmarked archives."""
+	bookmarks = set()
+	receipts = {}
+	if places.ledger_mode():
+		events = store.ledger_events()
+		author = {}
+		threads = replay.question_threads(events)
+		opened, answered = replay.ledger_replay("q", events, author=author, threads=threads)
+		bookmarks = question_bookmarks(events)
+		receipts = {int(ev["id"]): ev.get("master_revision") for ev in events
+		            if ev["kind"] == "q" and ev["event"] == "read" and str(ev["id"]).isdigit()}
+		wanted = set(archive_ids) | (bookmarks if include_bookmarked_archives else set())
+		archived = archive.archived_questions(wanted - threads.keys(), threads)
+		answered.extend(archived.values())
+		for n in archived:
+			threads[n]["archived"] = True
+	else:
+		_, opened, answered = views._legacy_q_load()
+		threads, author = {}, {}
+		for block in opened + answered:
+			messages = [{"side": "master", "time": q_asked_dates(block)[0], "text": entries._question_text(block)}]
+			if block in answered:
+				answer = re.search(r"(?m)^- Answer: (.*(?:\n[ \t].*)*)", block)
+				messages.append({"side": "author", "time": views._field_date(block, "Status") or "",
+				                 "text": answer[1].replace("\n  ", "\n") if answer else ""})
+			threads[replay.q_num(block)] = {"starter": "master", "turn": "author" if block in opened else "closed",
+			                         "messages": messages, "revision": len(messages)}
+	exports = host.submod("question_topics").statuses(threads) if include_exports else {}
+	for n, thread in threads.items():
+		if n in exports:
+			thread["decision_export"] = exports[n]
+		thread["bookmarked"] = n in bookmarks
+		thread["read"] = receipts.get(n) == thread["master_revision"] if "master_revision" in thread else None
+		handled = [m["handled"] for m in thread["messages"] if "handled" in m and not m.get("reopened")]
+		thread["answer_handled"] = all(handled) if handled else None
+		thread["exchange_count"] = sum(m["side"] == thread["starter"] and not m.get("superseded")
+		                               for m in thread["messages"])
+	return opened, answered, author, threads
+
+
+def _validate_pictures(pictures, project):
+	"""Report attachment errors before any question is written."""
+	try:
+		root = host.up("PROJECTS").folder(project) if host.up("PROJECTS") else host.up("PROJECT")
+		return host.submod("question_pictures").validate(root, pictures)
+	except ValueError as ex:
+		raise KitError(str(ex))
+
+
+def _event_pictures(n, pictures):
+	"""Validate the pictures named by a follow-up message of question N before anything is written."""
+	if not pictures:
+		return []
+	return _validate_pictures(pictures, store.project_ids(store.ledger_events(False)).get(("q", str(n)), "home"))
+
+
+def q_asked_dates(e):
+	"""Return (first asked, last asked) dates of the question entry E, or ('?', '?')."""
+	m = re.match(r"(\S+) \(last: (\S+)\)", entries.q_field(e, "Asked"))
+	return (m.group(1), m.group(2)) if m else ("?", "?")
+
+
+def _qt_paths(view, key="questions_path"):
+	"""10.1.0 payload paths of a question/task event: the view file and, in ledger mode, the ledger."""
+	out = {key: view}
+	try:
+		if places.ledger_mode():
+			out["ledger_path"] = places.ledger_path()
+	except Exception:
+		pass
+	return out

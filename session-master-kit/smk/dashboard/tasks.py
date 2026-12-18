@@ -1,0 +1,185 @@
+"""Task rows of the snapshot (open, finished) and their links to questions."""
+import hashlib
+import json
+import re
+
+from smk.dashboard import actions_core
+from smk.dashboard import questions
+from smk.dashboard import shared
+from smk.dashboard import task_tokens
+
+
+def _collect_tasks_detail(task_usage=None, dependencies=None, workers=()):
+	"""Merge open tasks from ledger/open-tasks.md with live progress, status, ETA, and history from task_progress.db."""
+	progress_by_id, history_by_id = task_tokens._load_task_progress_db()
+	prio_overrides = actions_core._load_task_priority_overrides() if shared.TP is None else {}
+	model_overrides = actions_core._load_task_model_overrides()
+	imp_rank_map = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+	usage_by_id = task_usage if isinstance(task_usage, dict) else {}
+	worker_starts = {}
+	for worker in workers:
+		if worker.get("agent_id") or worker.get("launcher_pid"):
+			start = shared.ledger.epoch(worker.get("added")) or 0
+			for task in worker.get("tasks") or ():
+				worker_starts[task] = max(worker_starts.get(task, 0), start)
+
+	open_tasks = []
+	tasks_detail = []
+	block_reasons = {}
+	try:
+		active_waits = {}
+		dependencies = {} if dependencies is None else dependencies
+		ledger = shared.ledger
+		_, opn_t, _ = ledger.t_load(active_waits, dependencies)
+		editable = ledger.editable_task_ids()
+		for block in sorted(opn_t, key=ledger.t_num):
+			first = block.splitlines()[0] if block else ""
+			open_tasks.append(first.replace("### ", "", 1))
+			tid = ledger.t_num(block)
+			title = ledger.q_title(block)
+			ledger_status = ledger.q_field(block, "Status")
+			fields, field_order = questions._parse_md_fields(block)
+			view = progress_by_id.get(tid)
+			if view is None:
+				ls_low = (ledger_status or "").lower()
+				inferred = "idle" if tid in active_waits else "in_progress" if ls_low.startswith(("doing", "in_progress", "in progress")) else (
+					"blocked" if ls_low.startswith(("blocked", "waiting", "paused", "hold")) else "idle"
+				)
+				ov_imp = prio_overrides.get(str(tid), "medium")
+				if ov_imp not in imp_rank_map:
+					ov_imp = "medium"
+				view = {
+					"task_id": tid,
+					"state": inferred,
+					"importance": ov_imp,
+					"importance_rank": imp_rank_map[ov_imp],
+					"progress_pct": 0,
+					"progress_source": "none",
+					"est_seconds": None,
+					"initial_est_seconds": None,
+					"elapsed_seconds": 0,
+					"remaining_seconds": None,
+					"eta_epoch": None,
+					"eta_iso": None,
+					"eta_display": "no estimate",
+					"overdue": False,
+					"updated_at": None,
+					"updated_by": "",
+					"note": "",
+				}
+			item = dict(view)
+			if ledger.is_held(block):
+				item["state"] = "prerelease" if ledger.is_prerelease(block) else "postrelease" if ledger.is_postrelease(block) else "blocked" if ledger.wait_reason(block) else "paused"
+				item["paused"] = True
+				usage = usage_by_id.get(tid) or {}
+				paused_at = usage.get("paused_at")
+				if (item["state"] == "paused" and view.get("state") in ("in_progress", "review")
+						and (usage.get("worked_after_pause") or (paused_at is not None and worker_starts.get(tid, 0) > paused_at))):
+					item["state"] = view["state"]
+				if item["state"] == "prerelease":	# finished work, also without a progress report
+					item.update(progress_pct=100, progress_source="ledger")
+			item["id"] = tid
+			item["editable"] = tid in editable and view.get("state") == "idle"
+			item["title"] = title
+			item["ledger_status"] = ledger_status
+			item["waits_for"] = ledger.wait_reason(block)	# "waits for Q416, T271: NOTE" while t-block holds the task
+			item["task"] = fields.get("Task", "")
+			item["extra_instructions"] = fields.get("Extra instructions", "")
+			item["project"] = fields.get("Project", "")
+			item["added"] = fields.get("Added", "")
+			item["source"] = fields.get("Source", "")
+			item["ledger"] = fields.get("Ledger", "")
+			item["only_provider"] = fields.get("Only provider", "").strip().lower()
+			item["only_provider_blocked"] = ""
+			if item["only_provider"]:	# BLOCKED is derived: the provider cannot be used now; a state the user set stays
+				reason_key = (item["only_provider"], ledger.ledger_category(item["ledger"]))	# a reserve may pass work of some kinds
+				if reason_key not in block_reasons:
+					block_reasons[reason_key] = ledger.task_block_reason(item["only_provider"], tid, reason_key[1])
+				item["only_provider_blocked"] = block_reasons[reason_key]
+				if item["only_provider_blocked"] and item["state"] in ("idle", "in_progress"):
+					item["state"] = "blocked"
+					item["blocked_by_provider"] = True	# waits for the provider only, not for the user
+			item.update(ledger.task_block_info(active_waits.get(tid), item.get("blocked_by_provider")))
+			wait = dependencies.get(tid, {})
+			item["after"] = ", ".join(wait.get("on", []))
+			item["waiting_questions"] = wait.get("questions", [])
+			item["answered_questions"] = wait.get("answered", [])
+			category = re.search(r"(?:^|; )category ([^;]+)", item["ledger"])
+			item["category"] = category.group(1) if category else ""
+			item["fields"] = [{"key": k, "value": fields[k]} for k in field_order]
+			item["history"] = history_by_id.get(tid, [])
+			item["excerpt"] = task_tokens._task_excerpt(item)
+			task_tokens._apply_task_usage(item, usage_by_id.get(tid))
+			if item["state"] == "review" and item.get("agent_elapsed_s"):
+				item["elapsed_seconds"] = max(item["elapsed_seconds"], item["agent_elapsed_s"])
+			task_tokens._apply_started_progress(item)
+			ov_pm = model_overrides.get(str(tid)) or {}
+			item["override_provider"] = str(ov_pm.get("provider") or "")
+			item["override_model"] = str(ov_pm.get("model") or "")
+			# Detect a concurrent edit while a modal has paused auto-refresh.
+			item["edit_version"] = hashlib.sha256(json.dumps([block, item["importance"], None if item.get("est_source") == "similar" else item["est_seconds"],
+			                                               item["override_provider"], item["override_model"]]).encode()).hexdigest()
+			tasks_detail.append(item)
+		# Order open tasks by importance descending (critical > high > medium > low), then task id ascending
+		# Paused tasks come after the active ones.
+		tasks_detail.sort(key=lambda t: (bool(t.get("paused")), -int(t.get("importance_rank") or 2), int(t.get("id") or 0)))
+	except Exception:
+		pass
+	return open_tasks, tasks_detail
+
+
+def _collect_recent_done_tasks(limit=50, task_usage=None):
+	"""Collect recently completed tasks with progress/timing metadata so the dashboard stays informative when open_tasks == 0."""
+	progress_by_id, history_by_id = task_tokens._load_task_progress_db()
+	model_overrides = actions_core._load_task_model_overrides()
+	usage_by_id = task_usage if isinstance(task_usage, dict) else {}
+	done_events = {}
+	try:
+		for ev in shared.ledger.ledger_events(False):
+			if ev.get("kind") == "t" and ev.get("event") == "done": done_events[str(ev.get("id"))] = ev
+	except Exception:
+		pass
+	done_detail = []
+	try:
+		_, _, done_t = shared.ledger.t_load()
+		for block in reversed(done_t[-limit:]):
+			tid = shared.ledger.t_num(block)
+			title = shared.ledger.q_title(block)
+			ledger_status = shared.ledger.q_field(block, "Status")
+			fields, field_order = questions._parse_md_fields(block)
+			view = progress_by_id.get(tid) or {
+				"task_id": tid, "state": "done", "importance": "medium", "importance_rank": 2,
+				"progress_pct": 100, "progress_source": "ledger", "est_seconds": None,
+				"initial_est_seconds": None, "elapsed_seconds": 0, "remaining_seconds": 0,
+				"eta_epoch": None, "eta_iso": None, "eta_display": "done", "overdue": False,
+				"updated_at": None, "updated_by": "ledger", "note": fields.get("Result", ""),
+			}
+			item = dict(view)
+			item["state"] = "done"
+			item.update(block_kind="", blocking_questions=[], blocked_by=[], after="", waiting_questions=[], answered_questions=[])
+			item["excerpt"] = task_tokens._task_excerpt(item, done_events.get(str(tid), {}).get("text") or fields.get("Result", ""))
+			if fields.get("Result") and len(fields["Result"]) > len(item.get("note") or ""):
+				item["note"] = fields["Result"]
+			item["id"] = tid
+			done_ev = done_events.get(str(tid), {})
+			for key in ("models", "complexity", "quality", "confidence", "confidence_note"):
+				if key in done_ev: item[key] = done_ev[key]
+			item["title"] = title
+			item["ledger_status"] = ledger_status
+			item["task"] = fields.get("Task", "")
+			item["extra_instructions"] = fields.get("Extra instructions", "")
+			item["project"] = fields.get("Project", "")
+			item["added"] = fields.get("Added", "")
+			item["source"] = fields.get("Source", "")
+			item["ledger"] = fields.get("Ledger", "")
+			item["only_provider"] = fields.get("Only provider", "").strip().lower()
+			item["fields"] = [{"key": k, "value": fields[k]} for k in field_order]
+			item["history"] = history_by_id.get(tid, [])
+			task_tokens._apply_task_usage(item, usage_by_id.get(tid))
+			ov_pm = model_overrides.get(str(tid)) or {}
+			item["override_provider"] = str(ov_pm.get("provider") or "")
+			item["override_model"] = str(ov_pm.get("model") or "")
+			done_detail.append(item)
+	except Exception:
+		pass
+	return done_detail

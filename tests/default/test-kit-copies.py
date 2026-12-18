@@ -12,25 +12,20 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
 	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kitcopies-")
 atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
-fails = 0
 PASS_CMD = [sys.executable, "-c", "import sys; sys.exit(0)"]
 FAIL_CMD = [sys.executable, "-c", "import sys; print('boom'); sys.exit(3)"]
 
 
-def ok(cond, what, detail=""):
-	"""Print PASS/FAIL for one check (DETAIL, e.g. the command output, only on FAIL) and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
-		if detail:
-			print("    " + detail.replace("\n", "\n    "))
+ok = tkit.ok
 
 
 def project():
@@ -73,10 +68,7 @@ def write(path, text, mode="w"):
 		f.write(text)
 
 
-def read(path):
-	"""Return the text of PATH."""
-	with open(path, encoding="utf-8") as f:
-		return f.read()
+read = tkit.read
 
 
 def readb(path):
@@ -109,6 +101,9 @@ write(os.path.join(R, "docs", "x.md"), "# x\n")
 write(os.path.join(R, "keep.txt"), "keep\n")
 write(os.path.join(R, ".git", "HEAD"), "ref: refs/heads/main\n")
 write(os.path.join(R, "old.log"), "ignored at copy time\n")
+caches = ("session-master-kit/.state/session-project-cache.json", ".state/pycache/x", "lib/__pycache__/x", "lib/x.pyc", "lib/y.pyo")
+for cache in caches:
+	write(os.path.join(R, cache), "target\n")
 cfg = os.path.join(P, "session-master-kit", "session-master-config.json")
 write(cfg, json.dumps({"copies": {"ignore": ["*.log"]}}))
 
@@ -117,6 +112,7 @@ rc, out = run("copy", "job1", "--source", R)
 C1 = os.path.join(STATE, "copies", "job1", "repo")
 ok(rc == 0 and "copy: " + C1 in out and os.path.isfile(os.path.join(C1, "lib", "a.py")), "copy JOB copies the source into <state>/copies/JOB/repo", out)
 ok(not os.path.exists(os.path.join(C1, ".git")) and not os.path.exists(os.path.join(C1, "old.log")), "the ignore list (.git, config *.log) is left out of the copy")
+ok(all(not os.path.exists(os.path.join(C1, cache)) for cache in caches), "state and bytecode are excluded from copies")
 e = registry().get("job1") or {}
 ok(e.get("base") and os.path.realpath(e.get("source")) == os.path.realpath(R) and e.get("path") == C1 and e.get("files") == 4, "registry records path, source, base id and file count")
 ok(os.path.isfile(os.path.join(STATE, "copies", "base", "job1.json")) and os.path.isfile(os.path.join(STATE, "copies", "base", "job1.zip")), "base manifest and text archive are kept in <state>/copies/base/")
@@ -152,12 +148,15 @@ ok(rc == 0 and all(j + ": " in out for j in ("job1", "job2", "job3", "job4")) an
 write(os.path.join(C1, "lib", "a.py"), LINES.replace("line 2\n", "line 2 job1\n"))
 write(os.path.join(C1, "lib", "new1.py"), "new1\n")
 write(os.path.join(C1, "img.bin"), bytes(range(256)) * 4)
+for cache in caches:
+	write(os.path.join(C1, cache), "copy\n")
 write(os.path.join(C1, "debug.log"), "ignored\n")
 write(os.path.join(C1, ".git", "x"), "ignored\n")
 write(os.path.join(C1, "docs", "agent-status", "job1.md"), "- step\n")
 rc, out = run("merge-copies", "job1", "--target", R, "--test", " ".join('"%s"' % a for a in PASS_CMD))
 ok(rc == 0 and "tests: PASS" in out and "nothing committed" in out and "3 file(s)" in out, "merge-copies applies job1 and runs the tests", out)
 ok(os.path.isfile(os.path.join(R, "lib", "new1.py")) and "line 2 job1" in read(os.path.join(R, "lib", "a.py")), "changed and new files arrive in the target")
+ok(all(read(os.path.join(R, cache)) == "target\n" for cache in caches), "merge leaves target state and bytecode untouched")
 ok(not os.path.exists(os.path.join(R, "debug.log")) and not os.path.exists(os.path.join(R, ".git", "x")), "ignored files of the copy are not merged")
 ok(not os.path.exists(os.path.join(R, "docs", "agent-status")), "agent status files written inside the copy are not merged")
 ok(readb(os.path.join(R, "img.bin")) == bytes(range(256)) * 4, "binary file arrives byte-exact")
@@ -301,9 +300,9 @@ rc, out = run("merge-copies", "nojob", "--target", R)
 ok(rc == 1 and "no copy for nojob" in out, "an unknown job stops with a clear message")
 rc, out = run("help", "merge-copies")
 ok(rc == 0 and "merge-copies JOB..." in out, "help merge-copies")
-src_text = read(os.path.join(P, "session-master-kit", "copies.py"))
+src_text = tkit.kit_text("smk/copies/copies.py", root=P)
 ok('"git"' not in src_text and '"bash"' in src_text and 'shutil.which("bash")' in src_text, "copies.py has no git call and uses bash only behind shutil.which")
 
 shutil.rmtree(T, ignore_errors=True)
-print("ALL PASS" if not fails else "%d FAILED" % fails)
-sys.exit(1 if fails else 0)
+print("ALL PASS" if not tkit.failures() else "%d FAILED" % tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

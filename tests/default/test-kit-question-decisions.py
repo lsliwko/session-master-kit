@@ -210,6 +210,24 @@ class QuestionDecisions(unittest.TestCase):
 		self.assertIn(f"Picture review for Q{n}: approve", F.cli("inbox", check=True)[1])
 		self.request(review, {"action": "redo", "note": "Late", "revision": q["revision"]}, 409)
 
+	def test_all_pictures(self):
+		"""A single decision covers the proposal, with no individual choice or partial approval."""
+		flags = ("--title", "Proposal", "--picture", "A variant.gif", "--picture", "B variant.gif")
+		self.assertNotEqual(F.cli("q-add", *flags, "--all-pictures", "Review?")[0], 0)
+		_, out = F.cli("q-add", *flags, "--approval", "--all-pictures", "Review?", check=True)
+		self.assertIn("all pictures together", out)
+		n = int(re.search(r"added Q(\d+)", out)[1])
+		q = self.request(f"/{n}")
+		self.assertTrue(q["all_pictures"])
+		self.assertTrue(q["cli"].endswith(f"q-review {n} approve"))
+		body = {"action": "approve", "revision": q["revision"]}
+		self.request(f"/{n}/review", dict(body, option="A"), 422)
+		self.request(f"/{n}/review", body)
+		self.assertEqual(self.request(f"/{n}")["messages"][-1]["decision"],
+		                 {"action": "approve", "pictures": ["A variant.gif", "B variant.gif"], "note": ""})
+		_, out = F.cli("q-add", *flags, "--approval", "Pick one.", check=True)
+		self.assertIn("choose one picture (A/B)", out)
+
 	def test_bookmark_archive(self):
 		"""A master question stays available through archiving, unbookmarking and bookmarking again."""
 		n = self.add("Archived bookmark", "Initial prompt")

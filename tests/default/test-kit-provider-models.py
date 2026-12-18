@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Offline regression tests for verified provider model discovery."""
 
-import importlib.util
 import io
 import json
 import os
@@ -12,16 +11,16 @@ import tempfile
 import time
 import urllib.request
 from unittest import mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def _load(name, path):
 	"""Import the kit module from its file and return it."""
-	spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, path))
-	module = importlib.util.module_from_spec(spec)
-	spec.loader.exec_module(module)
-	return module
+	return tkit.load_path(name, os.path.join(ROOT, path))
 
 
 P = _load("provider_models_test", "session-master-kit/providers/__init__.py")

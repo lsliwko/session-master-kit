@@ -14,6 +14,9 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
@@ -37,24 +40,12 @@ def cleanup():
 
 
 atexit.register(cleanup)
-fails = 0
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
-def free_port():
-	"""Return a free TCP port on 127.0.0.1."""
-	s = socket.socket()
-	s.bind(("127.0.0.1", 0))
-	port = s.getsockname()[1]
-	s.close()
-	return port
+free_port = tkit.free_port
 
 
 class Dash:
@@ -77,7 +68,7 @@ class Dash:
 		if config is not None:
 			with open(os.path.join(self.kit, "session-master-config.json"), "w", encoding="utf-8") as f:
 				json.dump(config, f)
-		path = os.path.join(self.kit, "dashboard.py")
+		path = os.path.join(self.kit, "smk", "dashboard", "restart.py")
 		with open(path, encoding="utf-8", newline="") as f:
 			code = f.read()
 		with open(path, "w", encoding="utf-8", newline="") as f:
@@ -119,8 +110,8 @@ class Dash:
 		return (self.get("/api/server-id") or {}).get("marker")
 
 	def patch(self, text):
-		"""Edit dashboard.py of this copy so the server id answer carries marker TEXT: a restart then shows the new code."""
-		path = os.path.join(self.kit, "dashboard.py")
+		"""Edit smk/dashboard/server.py of this copy so the server id answer carries marker TEXT: a restart then shows the new code."""
+		path = os.path.join(self.kit, "smk", "dashboard", "server.py")
 		with open(path, encoding="utf-8", newline="") as f:
 			code = f.read()
 		old = '{"server_id": server_id}' if '"marker"' not in code else '"marker": "%s"' % self.last
@@ -262,5 +253,5 @@ ok("restarting on port %d for kit 90.2.0" % a.port in log and "90.5.0 failed" in
 with open(os.path.join(a.state, "dashboard-port"), encoding="utf-8") as f:
 	ok(int(f.read()) == a.port, "restart and failed handoff preserve the remembered port")
 
-print("FAILS: %d" % fails)
-sys.exit(1 if fails else 0)
+print("FAILS: %d" % tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

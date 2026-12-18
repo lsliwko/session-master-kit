@@ -5,6 +5,9 @@ corrupt last line, concurrent appends.
 Usage: python3 test-kit-ledger.py KIT_FOLDER"""
 import atexit
 import json, os, shutil, subprocess, sys, tempfile
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import fixture_cli
@@ -14,17 +17,11 @@ if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md"
 	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kit99l-")
 atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
-fails = 0
 EMPTY_Q = "# Open questions\n\n## Open\n\n## Answered\n\n"
 EMPTY_T = "# Open tasks\n\n## Open\n\n## Done\n\n"
 
 
-def ok(cond, what):
-	"""Print a PASS or FAIL line for COND and count the failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 def project(name, md=True):
@@ -183,5 +180,5 @@ view = open(TI).read()
 ok(view.count("- Project: Other") == 1 and "- Project: Kit Tools" not in view and "category code" in view,
    "project and category survive close and reopen")
 shutil.rmtree(T, ignore_errors=True)
-print("ALL PASS" if not fails else "%d FAILED" % fails)
-sys.exit(1 if fails else 0)
+print("ALL PASS" if not tkit.failures() else "%d FAILED" % tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

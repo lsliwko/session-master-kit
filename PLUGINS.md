@@ -108,7 +108,7 @@ Module-level metadata (all optional):
 
 | Call | Signature of `func` | When called | Return value, errors |
 |---|---|---|---|
-| `api.command(name, func, help="", args="", min_args=0)` | `func(args_list)` | `master.py NAME ARGS...` | `func` returns the exit code (None = 0; a non-zero int exits with it). `api.command` returns True, or False when refused (warning, plugin still loads): invalid name (lower-case letters, digits, `-`), a built-in command name, a name already taken by another plugin or by this plugin, `func` not callable. Fewer than `min_args` arguments: one usage line, exit 2. Exception in `func`: one stderr line `plugin NAME: command X failed: ...`, exit 1 |
+| `api.command(name, func, help="", args="", min_args=0)` | `func(args_list)` | `master.py NAME ARGS...` | `func` returns the exit code (None = 0; a non-zero int exits with it). `api.command` returns True, or False when refused (warning, plugin still loads): invalid name (lower-case letters, digits, `-`), a built-in command name, a name already taken by another plugin or by this plugin, `func` not callable. Fewer than `min_args` arguments: one usage line, exit 2. See [Error isolation](#47-error-isolation) for exceptions in `func`. |
 | `api.on_claim(func)` | `func()` | `claim` | returns a string or a list of lines (empty/None = nothing); printed with the prefix `[plugin name] ` |
 | `api.on_status(func)` | `func()` | `status` and `status-all` | same as `on_claim` |
 | `api.brief_pitfalls(func)` | `func(job, model, board)` | `brief JOB` | string or list of lines, appended to the PITFALLS block (after `tooling.pitfalls`), no prefix |
@@ -221,7 +221,8 @@ api.on_status(lambda: None)                                        # None or "" 
 | `requires` does not match | `SKIPPED`, nothing registered |
 | refused `api.command` | `WARNING` in `plugins`; counts as a problem for `plugins --check`; the rest of the plugin loads |
 | exception in `on_claim`, `on_status`, `brief_pitfalls`, event callback | one stderr line `plugin NAME: ... failed: ...`; the command carries on |
-| exception in a command `func` | one stderr line, exit 1 |
+| `KitError` from a kit library call in a command `func` | the CLI prints the diagnostic on stderr if present and exits with the error's `code` |
+| other exception in a command `func` | one stderr line `plugin NAME: command X failed: ...`, exit 1 |
 
 ### 4.8 Load order and discovery
 
@@ -413,7 +414,8 @@ Notes for the move:
 
 ## 8. Installing a newer kit with plugins
 
-- Run `python3 -I <new kit>/session-master-kit/master.py install <project>`. It replaces the kit files, both `VERSION` files included. The `plugins/` folder is not part of the kit and stays as it is.
+- Run `python3 -I <new kit>/session-master-kit/master.py install <project>`. It updates the installed kit and its `VERSION` file while preserving `plugins/`, `briefs/` and the project configuration.
+- **Plugins written for 11.9 can keep using the plugin API.** The [compatibility layer](ARCHITECTURE.md#compatibility) also forwards legacy `master.py` attributes for reads, assignments and patching. `plugins` and `plugins --check` report `M.name`, `master.name` and `main.name` references to forwarded or unknown names. These `NOTE` lines leave the exit code unchanged. Use `api.*` for new plugins.
 - Run `master.py plugins --check` after every install. A plugin whose `requires` does not match the new `api.version` is `SKIPPED` with a message; the other plugins keep working.
 - A new built-in command with the same name as a plugin command takes precedence; the plugin command is refused with a warning (`plugins --check` exits 1) and needs a new name.
 - MINOR kit releases only add to the plugin API; the CHANGELOG of a MAJOR release lists the changes to adapt.
@@ -429,6 +431,7 @@ Notes for the move:
 | `DISABLED` | name in `"disabled"`, or `"enabled"` exists and does not list it |
 | nothing listed | wrong folder: the first line of `plugins` shows the folders and `(missing)`; or `MASTER_NO_PLUGINS=1` is set; or the file name starts with `_` |
 | `plugin NAME: event X failed: ...`, `on_claim failed`, `hook_check failed` | an exception in a callback. The command itself still worked. Fix the plugin |
+| a hook returns no decision and stderr is empty | Check `<state_dir>/hook-errors.log` for an unexpected failure in the hook handler. Each entry gives the UTC time, hook name and exception type. A busy or unwritable log can leave gaps. |
 | a tool call is blocked: `BLOCKED (plugin): NAME: reason` | a `hook_check` of that plugin denied it; the reason names the plugin. Test it with `MASTER_NO_PLUGINS=1` to rule the plugin in or out. A deny applies to every session |
 | a plugin allow skips a prompt you wanted | `allow` decisions print `permissionDecision: "allow"`; narrow the match or return None |
 | a hook check never fires | the PreToolUse matcher in `settings.json` does not include that tool (default: `Edit\|Write\|MultiEdit\|Bash`), or the `master.py hook` entry is missing |

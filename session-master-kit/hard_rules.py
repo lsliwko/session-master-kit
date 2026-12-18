@@ -8,6 +8,7 @@ without its closing bracket. A file that cannot be split safely (unclosed code f
 import os
 import re
 import sys
+from smk.base.errors import KitError
 
 _TAG = re.compile(r"\[\s*for\s*:([^\]]*)(\]?)", re.I)
 _ID = r"\d+(?:\.\d+)*[A-Za-z0-9]*"
@@ -31,9 +32,8 @@ def parse_kinds(text):
 	kinds = [k for k in re.split(r"[,\s]+", text.lower()) if k]
 	bad = [k for k in kinds if k not in known_kinds()]
 	if bad or not kinds:
-		sys.stderr.write("--kind: %s; kinds: %s (without --kind: every rule; or read %s whole)\n" % (
-			"unknown kind " + ", ".join(bad) if bad else "a kind is missing", ", ".join(known_kinds()), rules_file()))
-		sys.exit(2)
+		raise KitError("--kind: %s; kinds: %s (without --kind: every rule; or read %s whole)" % (
+			"unknown kind " + ", ".join(bad) if bad else "a kind is missing", ", ".join(known_kinds()), rules_file()), code=2)
 	return list(dict.fromkeys(kinds))
 
 
@@ -153,7 +153,7 @@ def read_rules():
 		with open(path, encoding="utf-8-sig", errors="replace") as f:
 			return f.read()
 	except OSError as ex:
-		sys.exit("rules: cannot read %s (%s)" % (path, ex.strerror or ex))
+		raise KitError("rules: cannot read %s (%s)" % (path, ex.strerror or ex))
 
 
 def summary(blocks, left, problem, kinds):

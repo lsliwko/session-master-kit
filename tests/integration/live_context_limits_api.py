@@ -14,6 +14,9 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
@@ -22,22 +25,12 @@ T = tempfile.mkdtemp(prefix="kitctxapi-")
 atexit.register(shutil.rmtree, T, ignore_errors=True)
 P = os.path.join(T, "proj")
 STATE = os.path.join(T, "state")
-fails = 0
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
-def free_port():
-	"""Return a free TCP port on 127.0.0.1."""
-	with socket.socket() as s:
-		s.bind(("127.0.0.1", 0))
-		return s.getsockname()[1]
+free_port = tkit.free_port
 
 
 shutil.copytree(SRC, P, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "tests", "benchmark", "plugins", "session-master-config.json"))
@@ -229,5 +222,5 @@ finally:
 			proc.wait()
 	subprocess.run([sys.executable, "-I", MASTER, "release"], env=ENV, cwd=P, capture_output=True, timeout=60)
 	shutil.rmtree(T, ignore_errors=True)
-print("FAILS:", fails)
-sys.exit(1 if fails else 0)
+print("FAILS:", tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Status views and periodic status closure in an isolated project."""
-import importlib.util
 import io
 import json
 import os
@@ -12,6 +11,9 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
@@ -40,10 +42,7 @@ class StatusList(unittest.TestCase):
 		env_patch = patch.dict(os.environ, env, clear=True)
 		env_patch.start()
 		cls.addClassCleanup(env_patch.stop)
-		spec = importlib.util.spec_from_file_location("kit_status_list", kit / "master.py")
-		cls.master = importlib.util.module_from_spec(spec)
-		sys.modules[spec.name] = cls.master
-		spec.loader.exec_module(cls.master)
+		cls.master = tkit.load_path("kit_status_list", kit / "master.py", register=True)
 
 	def setUp(self):
 		"""Start with one open task and two closed tasks in the legacy task file."""

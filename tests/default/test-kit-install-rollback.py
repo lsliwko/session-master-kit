@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Installer self-test primitives. Complete installs run in live-install-transactions."""
 import atexit
-import importlib.util
 import json
 import os
 import shutil
@@ -10,6 +9,9 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
 KIT = SRC / "session-master-kit"
@@ -22,21 +24,15 @@ LEDGER.write_text("{}\n")
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_", "SESSION_MASTER", "MASTER_"))}
 ENV.update(HOME=str(HOME), USERPROFILE=str(HOME), SESSION_MASTER_DIR=str(STATE), MASTER_LEDGER_FILE=str(LEDGER), MASTER_NO_CAFFEINE="1",
            MASTER_NO_STATS="1", PYTHONIOENCODING="utf-8")
-fails = 0
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 def source(name, version, files=None, append=None, remove=()):
 	"""Make a kit checkout NAME with VERSION: FILES {path: text} replaced or added, APPEND {path: text} added at the end, REMOVE deleted."""
 	kit = T / "src" / name / "session-master-kit"
-	shutil.copytree(KIT, kit, ignore=shutil.ignore_patterns("__pycache__", ".DS_Store", ".state"))
+	tkit.copy_kit(kit, KIT, skip=("__pycache__", ".DS_Store", ".state", ))
 	(kit / "VERSION").write_text(version + "\n")
 	for rel, text in (files or {}).items():
 		(kit / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -53,10 +49,7 @@ V1 = source("v1", "1.0.0", {"gone_later.py": '"""Old module."""\n'})
 
 os.environ.update({k: v for k, v in ENV.items() if k.startswith(("SESSION_MASTER", "MASTER_"))})
 sys.argv = ["master.py"]
-spec = importlib.util.spec_from_file_location("smk_rollback_master", str(V1 / "master.py"))
-M = importlib.util.module_from_spec(spec)
-sys.modules["smk_rollback_master"] = M
-spec.loader.exec_module(M)
+M = tkit.load_path("smk_rollback_master", str(V1 / "master.py"), register=True)
 # ---- 9. the parts of the self-test on their own
 check = M._submod("install_check")
 sys.stdin = open(os.devnull)	# a hook script without a guard reads its event while it loads
@@ -79,5 +72,5 @@ ok(check._judge_hook("write-gate-hook.py", "{broken").startswith("invalid JSON")
    and check._judge_hook("statusline.py", "{broken") == "" and check._judge_hook("write-gate-hook.py", '{"decision": "block"}').startswith("a harmless event"),
    "the output of a hook is judged: broken JSON and a block fail, plain text and the status line pass")
 
-print("FAILS: %d" % fails)
-sys.exit(1 if fails else 0)
+print("FAILS: %d" % tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

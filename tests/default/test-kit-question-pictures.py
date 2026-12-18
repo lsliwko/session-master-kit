@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Offline tests of question-picture validation, metadata and discovery."""
-import importlib.util
 import os
 from pathlib import Path
 import sys
@@ -9,16 +8,16 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 
 KIT = Path(__file__).resolve().parents[2] / "session-master-kit"
 sys.path.insert(0, str(KIT))
 import platform_compat as PC
 
-_spec = importlib.util.spec_from_file_location("question_pictures_test", KIT / "question_pictures.py")
-QP = importlib.util.module_from_spec(_spec)
-QP.M = SimpleNamespace(PC=PC, P=SimpleNamespace(is_home_or_parent=lambda path: Path(path) in Path.home().parents or Path(path) == Path.home()))
-_spec.loader.exec_module(QP)
+QP = tkit.load_path("question_pictures_test", Path(tkit.kit_path("question_pictures", folder=KIT)), attrs={'M': SimpleNamespace(PC=PC, P=SimpleNamespace(is_home_or_parent=lambda path: Path(path) in Path.home().parents or Path(path) == Path.home()))})
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\0\0\0\rIHDR" + b"\0\0\0\x13\0\0\0\x0b"
 GIF = b"GIF89a\x13\0\x0b\0"

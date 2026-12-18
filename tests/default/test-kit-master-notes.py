@@ -8,9 +8,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
-KIT = SRC / "session-master-kit" if (SRC / "session-master-kit" / "master.py").is_file() else SRC
+KIT = SRC / "session-master-kit" if (Path(tkit.kit_path("master", root=SRC))).is_file() else SRC
 EXAMPLE = Path(__file__).resolve().parents[2] / "examples" / "plugins" / "master_notes.py"
 TMP = Path(tempfile.mkdtemp(prefix="kit-master-notes-"))
 atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed run

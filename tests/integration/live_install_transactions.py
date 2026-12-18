@@ -10,6 +10,9 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
 KIT = SRC / "session-master-kit"
@@ -22,21 +25,15 @@ LEDGER.write_text("{}\n")
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_", "SESSION_MASTER", "MASTER_"))}
 ENV.update(HOME=str(HOME), USERPROFILE=str(HOME), SESSION_MASTER_DIR=str(STATE), MASTER_LEDGER_FILE=str(LEDGER), MASTER_NO_CAFFEINE="1",
            MASTER_NO_STATS="1", PYTHONIOENCODING="utf-8")
-fails = 0
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 def source(name, version, files=None, append=None, remove=()):
 	"""Make a kit checkout NAME with VERSION: FILES {path: text} replaced or added, APPEND {path: text} added at the end, REMOVE deleted."""
 	kit = T / "src" / name / "session-master-kit"
-	shutil.copytree(KIT, kit, ignore=shutil.ignore_patterns("__pycache__", ".DS_Store", ".state"))
+	tkit.copy_kit(kit, KIT, skip=("__pycache__", ".DS_Store", ".state", ))
 	(kit / "VERSION").write_text(version + "\n")
 	for rel, text in (files or {}).items():
 		(kit / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -181,11 +178,12 @@ ok(rc == 2 and "usage" in out, "an unknown option is a usage error")
 # ---- 6. a killed install, and parallel installs (in a child process with a patched replace function)
 CHILD = ("import importlib.util,os,sys\nkit,proj,mode=sys.argv[1:4]\nsys.argv=['master.py']\n"
          "s=importlib.util.spec_from_file_location('smk_t',os.path.join(kit,'master.py'))\nM=importlib.util.module_from_spec(s)\nsys.modules['smk_t']=M\ns.loader.exec_module(M)\n"
-         "I=M._submod('installer')\nreal=I.PC.replace_atomic\nn=[0]\n"
+         "I=M._submod('installer')\nreal=I.PC.replace_atomic\nn=[0]\nbad=[]\n"
          "def rep(a,b,**k):\n n[0]+=1\n"
          " if mode=='kill' and n[0]>3: os._exit(9)\n"
-         " if mode in ('busy','stuck') and os.path.basename(b)=='platform_compat.py': raise PermissionError(13,'file in use',b)\n"
-         " if mode=='stuck' and n[0]>3 and os.path.basename(b)=='VERSION': raise PermissionError(13,'file in use',b)\n"
+         " if mode=='busy' and os.path.basename(b)=='platform_compat.py': raise PermissionError(13,'file in use',b)\n"
+         " if mode=='stuck' and os.path.basename(b)=='VERSION': bad.append(1); raise PermissionError(13,'file in use',b)\n"
+         " if mode=='stuck' and bad and os.path.basename(b)=='ledger.py': raise PermissionError(13,'file in use',b)\n"
          " return real(a,b,**k)\n"
          "I.PC.replace_atomic=rep\n"
          "if mode=='hold':\n f=open(os.path.join(proj,'session-master-kit','.state','install.pending'),'a+'); assert M.lock_try(f)\n print('held',flush=True); sys.stdin.read(); sys.exit(0)\n"
@@ -254,5 +252,5 @@ try:
 finally:
 	holder.communicate(timeout=30)
 
-print("FAILS: %d" % fails)
-sys.exit(1 if fails else 0)
+print("FAILS: %d" % tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

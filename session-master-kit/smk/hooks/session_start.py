@@ -1,0 +1,65 @@
+"""The SessionStart hook and the resume of a restarted master."""
+import os
+
+from smk.agents import overview
+from smk.hooks import common
+from smk.pluginhost import loader
+from smk.session import handover
+from smk.session import home
+from smk.session import master_lock
+from smk.session import processes
+from smk.session.home import P
+from smk.base.flat import submod as _submod
+
+
+def resume_master(data):
+	"""Give a restarted or resumed master session its role back: the hook payload DATA carries the session id of the lock and the process
+	of the lock is proven dead. Returns the line for the session, or None when nothing changed. Hook input of a sub-agent (it carries the
+	session id of its main session) never claims."""
+	import contextlib
+	import io
+	sid, lock = data.get("session_id"), master_lock.read_lock() or {}
+	if not isinstance(sid, str) or not sid.strip() or lock.get("session_id") != sid or data.get("agent_id") or P.hook_agent_id(data) \
+	   or P.transcript_agent_id(str(data.get("transcript_path") or "")) or processes.owner_state(lock) != "dead":
+		return None
+	try:
+		with contextlib.redirect_stdout(io.StringIO()):	# the stdout of a hook is its JSON answer
+			me, start, prov, _prev = master_lock.take_lock(lock.get("name"), session_id=sid)	# inside a hook: no hints, little time
+			overview.adopt(lock.get("name"))
+			_submod("machine_runs").register(lock.get("name"), me, start, prov)
+	except (Exception, SystemExit):	# refused, or stopped after the lock was written: the lock tells
+		pass
+	new = master_lock.read_lock() or {}
+	if new.get("fence_token") == lock.get("fence_token") or new.get("session_id") != sid or new.get("pid") != processes.session_pid():
+		return None
+	return ("Master role: RECLAIMED. This session was restarted (same session id, its old process %s is gone) and is MASTER `%s` again: pid %s, fence #%s."
+	        % (lock.get("pid"), new.get("name"), new.get("pid"), new.get("fence_token")))
+
+
+def session_hook():
+	"""10.1.0 / 10.4.0: SessionStart hook. Fires session_start plugin event + on_session_start callbacks.
+
+	A restarted master session gets its role back first (resume_master). With source `compact` the master state is added back
+	(compaction_reinject_text) for the master session.
+	"""
+	raw = common._read_hook_json()
+	if raw is None:
+		return 0
+	proto, data = P.normalize_hook_payload(raw)
+	source = data.get("source") if isinstance(data.get("source"), str) else ""
+	extra = [resume_master(data)]	# before anything that elects a new master
+	if source != "compact" and not data.get("agent_id"):
+		try:
+			extra.append(_submod("system_optimisations").session_line())	# opt-in, time-limited, fails open
+		except Exception:
+			pass
+	if home.PROJECTS and not data.get("agent_id") and not os.environ.get("SESSION_MASTER_PROJECT_ID"):
+		extra.append(home.PROJECTS.handovers(handover.HANDOVER))
+	loader.plugin_hook_event("session_start", data)
+	if source == "compact" and not data.get("agent_id"):
+		try:
+			extra.append(common.compaction_reinject_text(data))
+		except Exception:
+			pass
+	common._context_hook("session", "SessionStart", source, data, protocol=proto, extra=extra)
+	return 0

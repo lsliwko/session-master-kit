@@ -1,0 +1,183 @@
+"""Dashboard REST API v2: panel table and the saved view settings."""
+import json
+import os
+import re
+
+from smk.dashboard import api_core
+from smk.dashboard import api_panels
+from smk.dashboard import shared
+
+
+PANELS = (
+	("context", "Context window", api_panels._panel_context),
+	("efficiency", "Efficiency", api_panels._panel_efficiency),
+	("providers", "Providers", api_panels._panel_providers),
+	("usage", "Token usage", api_panels._usage),
+	("task-groups", "Tokens by task group", api_panels._panel_task_groups),
+	("agents", "Tokens by agent", api_panels._panel_agents),
+	("activities", "Activities", api_panels._panel_activities),
+	("tasks", "Tasks", api_panels._panel_tasks),
+	("questions", "Open questions", api_panels._panel_questions),
+	("notes", "Self-improvement notes", api_panels._panel_notes),
+	("models", "Agent results by model", lambda snap, args: {"rows": snap.get("model_feedback") or []}),
+	("processes", "Processes", api_panels._panel_processes),
+	("locks", "File locks", api_panels._panel_locks),
+	("savings", "Guard savings", api_panels._panel_savings),
+	("sqlite", "SQLite", api_panels._panel_sqlite),
+	("refusals", "Safety refusals by agent", api_panels._panel_refusals),
+	("test-timings", "Test and CI durations", api_panels._panel_test_timings),
+)
+_PANEL_BY_ID = {pid: fn for pid, _title, fn in PANELS}
+LIVE_PANELS = ("context", "tasks", "questions", "processes", "locks", "refusals", "test-timings")
+_VIEW_PANELS = (set(_PANEL_BY_ID) - {"usage", "savings"}) | {"usage-recent", "usage-history"}
+_PROJECT_PANELS = _VIEW_PANELS - {"providers", "notes"}
+_VIEW_OPTIONS = {
+	"height": ("small", "medium", "large", "extra_large"), "wide": bool, "limit": int,
+	"sortBy": ("weekly", "daily", "group", "agent", "provider", "est_usd", "fresh", "total_in", "sessions",
+	           "bytes", "avg_ms", "queries", "rows", "name"),
+}
+_USAGE_VIEW_OPTIONS = {"range": tuple(row[0] for row in api_core.USAGE_RANGES), "provider": "providers", "mode": ("fresh", "all")}
+_PANEL_VIEW_OPTIONS = {
+	"context": {"subagentsLimit": int, "inboxLimit": int, "showSubagents": bool},
+	"efficiency": {"showDetails": bool, "showColdCache": bool, "showSavings": bool},
+	"providers": {"showAll": bool, "settingsOpen": bool, "showUsage": bool},
+	"usage-recent": _USAGE_VIEW_OPTIONS, "usage-history": _USAGE_VIEW_OPTIONS,
+	"activities": {"range": ("24h", "7d", "30d", "all"), "model": "digest"},
+	"tasks": {"group": ("active", "blocked", "question", "waiting", "paused", "prerelease", "all"),
+	          "onlyProvider": "providers", "showRecent": bool, "recentOpen": bool, "recentLimit": int, "hidePaused": bool},
+	"questions": {"onlyBookmarks": bool},
+	"processes": {"runningOnly": bool, "doneOpen": bool},
+}
+
+
+def _valid_view_option(rule, value):
+	"""Match a view control's type or fixed choices. Text labels are represented by SHA-256 digests."""
+	if rule is bool:
+		return type(value) is bool
+	if rule is int:
+		return type(value) is int and 0 <= value <= 86400
+	if rule == "providers":
+		return isinstance(value, str) and (value in ("", "all", "*") or value in api_core.registered_providers())
+	if rule == "digest":
+		if isinstance(value, dict) and value.keys() == {"sha256"}:
+			digest = value["sha256"]
+			return isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+		return value in ("", "all")
+	return isinstance(rule, tuple) and value in rule
+
+
+def _view_pointer(path, key):
+	"""Append a key or index to a JSON Pointer."""
+	return path + "/" + str(key).replace("~", "~0").replace("/", "~1")
+
+
+def _clean_view(settings):
+	"""Return the valid settings and the JSON Pointers of rejected entries."""
+	dropped = []
+
+	def fields(obj, path, validate):
+		"""Keep valid keys, including explicitly empty objects used to reset settings."""
+		if not isinstance(obj, dict):
+			dropped.append(path)
+			return None
+		result = {}
+		for key, value in obj.items():
+			child = validate(key, value, _view_pointer(path, key))
+			if child is not None:
+				result[key] = child
+		return result if result or not obj else None
+
+	def option(rule, value, path):
+		"""Keep a typed option or record its path."""
+		if _valid_view_option(rule, value):
+			return value
+		dropped.append(path)
+
+	def panel_options(panel, values, path):
+		"""Validate the options of a known panel."""
+		if panel not in _VIEW_PANELS:
+			dropped.append(path)
+			return None
+		rules = {**_VIEW_OPTIONS, **_PANEL_VIEW_OPTIONS.get(panel, {})}
+		if panel in _PROJECT_PANELS:
+			rules["project"] = "digest"
+		return fields(values, path, lambda key, value, child: option(rules.get(key), value, child))
+
+	def panel_ids(value, path):
+		"""Keep the first occurrence of each valid panel id."""
+		if not isinstance(value, list):
+			dropped.append(path)
+			return None
+		ids, seen = [], set()
+		for index, panel in enumerate(value):
+			if isinstance(panel, str) and panel in _VIEW_PANELS and panel not in seen:
+				ids.append(panel)
+				seen.add(panel)
+			else:
+				dropped.append(_view_pointer(path, index))
+		return ids if ids or not value else None
+
+	def layout_field(key, value, path):
+		"""Validate one collection or setting inside a layout."""
+		if key in ("order", "hidden"):
+			return panel_ids(value, path)
+		if key == "opts":
+			return fields(value, path, panel_options)
+		return option(int if key == "refresh" else None, value, path)
+
+	def view_field(key, value, path):
+		"""Validate the theme or layout and discard unknown fields."""
+		if key == "layout":
+			return fields(value, path, layout_field)
+		return option(("light", "dark") if key == "theme" else None, value, path)
+
+	return fields(settings, "", view_field) or {}, dropped
+
+
+def _view_path():
+	"""The view preferences file in the project state folder."""
+	return os.path.join(shared.M.STATE, "dashboard-view-settings.json")
+
+
+def get_view_settings(_ctx, _query):
+	"""Read the bounded preferences file for the API and the initial page."""
+	try:
+		with open(_view_path(), "rb") as f:
+			raw = f.read(api_core.MAX_BODY + 1)
+		if len(raw) <= api_core.MAX_BODY:
+			return _clean_view(json.loads(raw))[0]
+	except (OSError, ValueError, RecursionError):
+		pass
+	return {}
+
+
+def patch_view_settings(_ctx, body):
+	"""Atomically replace the accepted view fields and report discarded paths."""
+	clean, dropped = _clean_view(body)
+	if not clean:
+		raise api_core.ApiError(400, "bad_request", "invalid dashboard view settings", dropped=dropped)
+	settings = shared.PC.state_files().update_json(_view_path(), lambda old: {**_clean_view(old)[0], **clean},
+	                                            tag="damaged", separators=(",", ":"))
+	return 200, {**settings, "dropped": dropped}
+
+
+def panel_data(snap, spec):
+	"""Data of the panel SPEC ("id" or "id:arg:arg", e.g. "usage:7d:all")."""
+	parts = spec.split(":")
+	fn = _PANEL_BY_ID.get(parts[0])
+	if fn is None:
+		raise api_core.ApiError(404, "not_found", "unknown panel " + parts[0])
+	return fn(snap, parts[1:])
+
+
+def _project_key():
+	"""Short stable key of the project folder (browser storage namespace)."""
+	return shared.PC.folder_key(shared.M.PROJECT)
+
+
+def _task_categories():
+	"""Task categories of the ledger (configured fallback when the ledger module has none)."""
+	try:
+		return list(shared.ledger.T_CATEGORIES)
+	except Exception:
+		return list(shared.M.CONFIG.get("task_categories") or ("code", "ui", "test", "docs", "ops", "kit"))

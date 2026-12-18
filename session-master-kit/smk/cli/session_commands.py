@@ -1,0 +1,231 @@
+"""Handlers of the commands about the master session: claim, status, who, posts and inbox, hooks, keep-awake, demos, file locks, handover, context."""
+import sys
+
+from smk.base import signals
+from smk.agents import demos
+from smk.agents import workdirs
+from smk.base import platform_compat as PC
+from smk.base.flat import submod as _submod
+from smk.cli import checks
+from smk.cli import claim
+from smk.cli import compact
+from smk.cli import context_tune
+from smk.cli import options
+from smk.cli import status
+from smk.cli import table
+from smk.pluginhost import loader
+from smk.session import file_locks
+from smk.session import handover
+from smk.session import home
+from smk.session import inbox
+from smk.session import keepawake
+from smk.session import master_lock
+from smk.session import processes
+
+
+def cmd_claim(name, a):
+	"""claim NAME: become master."""
+	if len(a) != 1:
+		return table.NO_MATCH
+	claim.claim(a[0])
+
+
+def cmd_status(name, a):
+	"""status: who is master, and the lines of the plugins."""
+	status.status()
+	loader.plugin_print("status")
+
+
+def cmd_who(name, a):
+	"""who [--me NAME]: the live master's name. No live master -> the youngest repo session is elected; if that is the caller
+	and --me is given, it claims at once. Exit 0 = name printed, 3 = elected but unnamed, 1 = no session."""
+	me_name = a[1] if len(a) == 2 and a[0] == "--me" else None
+	lock = master_lock.live_lock(record=False)	# read-only: the election is recorded by `claim` or a protected write
+	if not lock:
+		print("NONE")
+		sys.exit(1)
+	if processes.owner_state(lock) != "alive":
+		print("UNKNOWN (cannot verify master process, retry with host process access)")
+		sys.exit(4)
+	if not lock.get("name") and me_name and lock["pid"] == processes.session_pid():
+		claim.claim(me_name)
+		return
+	print(master_lock.lock_label(lock))
+	if not lock.get("name"):
+		print("-> SendMessage the ListAgents row with the most recent 'started' (youngest): "
+		      + home.msg("elected"))
+		sys.exit(3)
+
+
+def cmd_post(name, a):
+	"""post --from NAME [--to TARGET] "TEXT": durable copy of a report for the master."""
+	a = checks._post_args(a)
+	if len(a) < 3 or a[0] != "--from":
+		return table.NO_MATCH
+	rest = list(a[2:])
+	to_target = None
+	if len(rest) >= 2 and rest[0] == "--to":
+		to_target = rest[1]
+		rest = rest[2:]
+	if not rest or rest[0].startswith("-"):	# 9.3.0: an unknown flag is a usage error, not the post text
+		sys.exit('usage: master.py post --from NAME [--to TARGET] "TEXT"  (unknown flag ' + (rest[0] if rest else "--to") + '; nothing posted)')
+	inbox.post(a[1], " ".join(rest), to=to_target)
+
+
+def cmd_inbox(name, a):
+	"""inbox [--for NAME] [--full]: unread posts for the master."""
+	rec = a[a.index("--for") + 1] if "--for" in a and a.index("--for") + 1 < len(a) else None
+	inbox.inbox(recipient=rec, full="--full" in a)
+
+
+def cmd_ack(name, a):
+	"""ack N: mark inbox posts up to N as read."""
+	if len(a) != 1:
+		return table.NO_MATCH
+	inbox.ack(int(a[0]))
+
+
+def cmd_am_i(name, a):
+	"""am-i: exit 0 when this session is master (or no live master)."""
+	owner = master_lock.master_blocks(processes.session_pid())
+	print("yes" if not owner else f"no, master is {owner}")
+	sys.exit(0 if not owner else 1)
+
+
+def cmd_hook(name, a):
+	"""hook: the PreToolUse hook; fails open, but retries while the kit files are being replaced."""
+	sys.exit(signals.run_hook(name))
+
+
+def cmd_agent_hook(name, a):
+	"""agent-hook: PostToolUse hook on the Agent tool (auto agent-add); fails open."""
+	sys.exit(signals.run_hook(name))
+
+
+def cmd_stop_hook(name, a):
+	"""stop-hook: Stop hook (a question without a Q<n> -> reminder); fails open."""
+	sys.exit(signals.run_hook(name))
+
+
+def cmd_prompt_hook(name, a):
+	"""prompt-hook: UserPromptSubmit hook (plugin texts); fails open."""
+	sys.exit(signals.run_hook(name))
+
+
+def cmd_post_hook(name, a):
+	"""post-hook: PostToolUse hook (plugin callbacks, large-output nudge); fails open."""
+	sys.exit(signals.run_hook(name))
+
+
+def cmd_session_hook(name, a):
+	"""session-hook: SessionStart hook; fails open."""
+	sys.exit(signals.run_hook(name))
+
+
+def cmd_event_hook(name, a):
+	"""event-hook: observe-only lifecycle events for plugins and compaction; fails open."""
+	sys.exit(signals.run_hook(name))
+
+
+def cmd_caffeine(name, a):
+	"""caffeine [MINUTES|stop|status]: the keep-awake process of the master."""
+	x = a[0] if a else "60"
+	if x == "status":
+		keepawake.caffeine_status()
+	else:
+		keepawake.caffeine(0 if x == "stop" else float(x))
+
+
+def cmd_after_demo(name, a):
+	"""after-demo [--pid N] [--from NAME] "COMMAND": queue a command that runs when the open demo is gone."""
+	pid = options._opt(a, "--pid")
+	owner = options._opt(a, "--from", "master")
+	if not a or a[0].startswith("-"):	# 9.3.0 (kit gap 3): `after-demo --list` must not queue "--list" as a command
+		sys.exit('usage: master.py after-demo [--pid N] [--from NAME] "command"  (nothing queued; to see the queue: master.py after-demo-list)')
+	demos.after_demo_add(" ".join(a), int(pid) if pid else None, owner)
+
+
+def cmd_after_demo_watch(name, a):
+	"""after-demo-watch: internal; the detached watcher that after-demo starts."""
+	PC.state_files()	# the watcher runs for hours and keeps the code it has: it loads the package modules it uses now, not after an update replaced them
+	demos.after_demo_watch()
+
+
+def cmd_after_demo_list(name, a):
+	"""after-demo-list: the queue of after-demo commands."""
+	demos.after_demo_list()
+
+
+def cmd_after_demo_clear(name, a):
+	"""after-demo-clear: empty the after-demo queue."""
+	demos.after_demo_clear()
+
+
+def cmd_demo_open(name, a):
+	"""demo-open [--any]: exit 0 when a demo GAME process is open (not just a demo script); prints it."""
+	m = demos.busy_matches(games_only="--any" not in a)
+	print(f"open: {m[0][1]}" if m else "none open")
+	sys.exit(0 if m else 1)
+
+
+def cmd_lock_files(name, args):
+	"""lock-files JOB PATH... [--session ID]: advisory file claims between agents."""
+	if len(args) < 2:
+		return table.NO_MATCH
+	sid = options._opt(args, "--session")
+	file_locks.lock_files(args[0], args[1:], session_id=sid)
+
+
+def cmd_unlock_files(name, args):
+	"""unlock-files JOB [PATH...]: release the file claims of a job."""
+	if len(args) < 1:
+		return table.NO_MATCH
+	file_locks.unlock_files(args[0], args[1:] or None)
+
+
+def cmd_file_locks(name, args):
+	"""file-locks: the advisory file claims."""
+	file_locks.file_locks_list()
+
+
+def cmd_keep_list(name, args):
+	"""keep-list [--names]: jobs whose work files no cleanup may delete."""
+	workdirs.keep_list("--names" in args)
+
+
+def cmd_start_load(name, args):
+	"""start-load [--agents] [--days N]: size of every file loaded at session start."""
+	handover.start_load_report(args)
+
+
+def cmd_rules(name, args):
+	"""rules [--kind K[,K]] [--list]: the hard rules for these kinds of job."""
+	sys.exit(_submod("hard_rules").cli(args))
+
+
+def cmd_handover_age(name, args):
+	"""handover-age: minutes since the handover changed."""
+	if not handover.handover_age():
+		print("no handover file")
+	else:
+		handover.handover_stale_line(always=True)
+
+
+def cmd_handover_refresh(name, args):
+	"""handover-refresh [--preview]: generate Running, Waiting and Next from the current project state."""
+	_submod("handover").cli(args)
+
+
+def cmd_fence(name, args):
+	"""fence: the current fencing token of the master lock."""
+	print(master_lock.current_fence_token())
+
+
+def cmd_context_tune(name, args):
+	"""context-tune [options]: per-model master context limits from the session statistics."""
+	sys.exit(context_tune.context_tune_cmd(args))
+
+
+def cmd_compact_ready(name, args):
+	"""compact-ready [--json] [--transcript FILE]: READY or DEFERRED for the hard-limit compaction."""
+	sys.exit(compact.compact_ready_cmd(args))

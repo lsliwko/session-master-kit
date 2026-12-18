@@ -6,7 +6,7 @@ import unittest
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "session-master-kit"))
-import readers
+from smk import readers
 
 
 # Each row provides a file, its contents and the ordered expected names.

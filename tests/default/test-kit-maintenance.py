@@ -13,6 +13,9 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import fixture_cli
@@ -32,7 +35,7 @@ for d in (os.path.join(P, ".claude"), D, ST, HOME, TR, ROOT):
 CONF = os.path.join(P, ".claude", "session-master-config.json")
 SETTINGS = os.path.join(P, ".claude", "settings.json")
 LEDGER = os.path.join(D, "ledger.jsonl")
-FILE_PARTS = os.path.join(KIT, "maintenance_files.py")
+FILE_PARTS = tkit.kit_path("maintenance_files", folder=KIT)
 SID = "11111111-2222-3333-4444-555555555555"
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "SESSION_MASTER", "CODE_SEARCH"))}
 ENV.update(HOME=HOME, USERPROFILE=HOME, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=ST, SESSION_MASTER_DIR=ST, CLAUDE_TRANSCRIPTS_DIR=TR,
@@ -40,17 +43,12 @@ ENV.update(HOME=HOME, USERPROFILE=HOME, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=
            MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_TEST_LOAD="1", MASTER_NO_BUILD_CHECK="1", AFTER_DEMO_BUSY="[]",
            MASTER_QUESTIONS_FILE=os.path.join(D, "q.md"), MASTER_TASKS_FILE=os.path.join(D, "t.md"), MASTER_LEDGER_FILE=LEDGER,
            SESSION_MASTER_KIT_LEDGER_OK="1", SESSION_MASTER_NO_TASK_LOOP="1", PYTHONIOENCODING="utf-8")
-M = os.path.join(KIT, "master.py")
+M = tkit.kit_path("master", folder=KIT)
 NOW = time.time()
 DAY = 86400
-fails = 0
 
 
-def ok(cond, what, extra=""):
-	"""Print a PASS or FAIL line for COND."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what + ("" if cond else "\n" + str(extra)))
-	fails += 0 if cond else 1
+ok = tkit.ok
 
 
 def run(*args, py=None, data=None):
@@ -428,7 +426,7 @@ damaged = content(DOCS)
 out = health()
 ok("rebuilt" not in out and content(DOCS) == damaged, "a damaged index that is being written is not moved", out)
 holder.close()
-script = os.path.join(KIT, "doc-search.py")
+script = tkit.kit_path("doc-search", folder=KIT)
 good_script = content(script)
 with open(script, "w") as f:
 	f.write("import sys\nsys.exit('no index today')\n")
@@ -491,5 +489,5 @@ watcher(mono=time.monotonic())	# written by this kit's watcher; the pid belongs 
 before = snapshot()
 out = health("--dry-run")
 ok("would start the index watcher (it was not running)" in out and snapshot() == before, "dead watcher, dry run", out)
-print("ALL PASS" if not fails else "%d FAILED" % fails)
-sys.exit(1 if fails else 0)
+print("ALL PASS" if not tkit.failures() else "%d FAILED" % tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

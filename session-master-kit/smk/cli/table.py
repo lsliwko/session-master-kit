@@ -1,0 +1,183 @@
+"""The command table: one row per built-in subcommand. Handlers and checks are named as text (`module:function`) and loaded when the command
+runs, so a hook or `version` imports neither."""
+
+from smk.base import flat
+from smk.pluginhost import facade
+
+
+NO_MATCH = object()	# handler result: the arguments fit no form of the command
+
+
+def _resolve(ref):
+	"""A function named as text "module:function" is looked up in its module on every call (a replaced function is seen at once); a function or None stays."""
+	if isinstance(ref, str):
+		mod, _, func = ref.partition(":")
+		return getattr(facade.module(mod, flat.MASTER), func)	# the modules of THIS master, whatever a master loaded later put into sys.modules
+	return ref
+
+
+class Command:
+	"""One built-in subcommand of master.py.
+
+	name            the word after master.py
+	handler         handler(name, args) -> NO_MATCH | anything else; the table names it as text "module:function", which is imported when the command runs
+	usage           one line: the command with its arguments (shown in usage errors)
+	help            keys of the HELP blocks that `help NAME` prints (several commands may share a block)
+	check           optional (named as text like the handler) check(args) -> what is missing or wrong (text) or None; runs before the handler (usage error, exit 2)
+	hook            a hook entry: waits only briefly for locks, has no `--help` form
+	report_plugins  print the one-line report of failed plugins first (False: the command is cheap or never loads plugins)
+	project_option  accepts `--project NAME` to pick one project of the local registry
+	keep_awake      refreshes the keep-awake process of the master before it runs
+	help_flag       `NAME --help` prints the help of NAME instead of running it
+	"""
+	__slots__ = ("name", "_handler", "usage", "help", "_check", "hook", "report_plugins", "project_option", "keep_awake", "help_flag")
+
+	def __init__(self, name, handler, usage, help, check=None, hook=False, report_plugins=True, project_option=False, keep_awake=False,
+	             help_flag=True):
+		"""Store the fields of one table row."""
+		self.name, self._handler, self.usage, self.help, self._check = name, handler, usage, tuple(help), check
+		self.hook, self.report_plugins, self.project_option, self.keep_awake = hook, report_plugins, project_option, keep_awake
+		self.help_flag = help_flag and not hook
+
+	@property
+	def handler(self):
+		"""The handler function."""
+		return _resolve(self._handler)
+
+	@property
+	def check(self):
+		"""The check function, or None."""
+		return _resolve(self._check)
+
+
+COMMANDS = (
+	Command('install', "smk.cli.kit_commands:cmd_install", 'install PROJECT [--dry-run] [--prune] [--no-self-test] [--rollback]', ('install-intro', 'install'), report_plugins=False),
+	Command('migrate', "smk.cli.kit_commands:cmd_migrate", 'migrate [--from DIR] [--update-settings] [--dry-run]', ('install-intro', 'migrate'), report_plugins=False),
+	Command('claim', "smk.cli.session_commands:cmd_claim", 'claim NAME', ('claim',), check="smk.cli.checks:_check_claim", keep_awake=True),
+	Command('status', "smk.cli.session_commands:cmd_status", 'status', ('status', 'status-all')),
+	Command('who', "smk.cli.session_commands:cmd_who", 'who [--me NAME]', ('who',)),
+	Command('projects', "smk.cli.kit_commands:cmd_projects", 'projects', ('projects',), report_plugins=False),
+	Command('am-i', "smk.cli.session_commands:cmd_am_i", 'am-i', ('am-i',)),
+	Command('hook', "smk.cli.session_commands:cmd_hook", 'hook', ('hook',), hook=True, report_plugins=False),
+	Command('post', "smk.cli.session_commands:cmd_post", 'post --from NAME "TEXT"', ('post', 'post-hook'), check="smk.cli.checks:_check_post", project_option=True, keep_awake=True, help_flag=False),
+	Command('inbox', "smk.cli.session_commands:cmd_inbox", 'inbox', ('inbox',)),
+	Command('ack', "smk.cli.session_commands:cmd_ack", 'ack N', ('ack',), check="smk.cli.checks:_check_ack"),
+	Command('proc-add', "smk.cli.agent_commands:cmd_proc_add", 'proc-add --from NAME PID "WHAT IT DOES" [--log FILE] [--status FILE]', ('proc-add',), check="smk.cli.checks:_check_proc_add", project_option=True, keep_awake=True),
+	Command('agent-add', "smk.cli.agent_commands:cmd_agent_add", 'agent-add --from NAME AGENT "WHAT IT DOES" --status FILE [--task N[,N]] [--est DURATION] [--work-dir DIR | --no-work-dir]', ('agent-add',), check="smk.cli.checks:_check_agent_add", project_option=True, keep_awake=True),
+	Command('agent-message', "smk.cli.agent_commands:cmd_agent_message", 'agent-message send JOB "TEXT"', ('agent-message',)),
+	Command('index-use', "smk.cli.agent_commands:cmd_index_use", 'index-use [JOB] [--json]', ('index-use',)),
+	Command('agent-run', "smk.cli.agent_commands:cmd_agent_run", 'agent-run JOB BRIEF_FILE [--provider P] [--model M] [--effort LEVEL] [--root DIR]', ('agent-run',), project_option=True),
+	Command('agent-done', "smk.cli.agent_commands:cmd_agent_done", 'agent-done AGENT [--tokens N] [--model M] [--kind K] [--task N[,N]] [--seconds S | --duration-ms MS] [--result good|fixed|partial|bad] [--rework N] [--note TEXT]', ('agent-done',), check="smk.cli.checks:_check_agent_done"),
+	Command('models', "smk.cli.agent_commands:cmd_models", 'models [--kind K] [--json]', ('models',)),
+	Command('tokens', "smk.cli.agent_commands:cmd_tokens_report", 'tokens [--days D]', ('tokens',), check="smk.cli.checks:_check_tokens", project_option=True),
+	Command('procs', "smk.cli.agent_commands:cmd_procs", 'procs [--all]', ('procs',)),
+	Command('proc-wait', "smk.cli.agent_commands:cmd_proc_wait", 'proc-wait [PID ...]', ('proc-wait',), check="smk.cli.checks:_check_proc_wait", keep_awake=True),
+	Command('after-demo', "smk.cli.session_commands:cmd_after_demo", 'after-demo [--pid N] [--from NAME] "COMMAND"', ('after-demo', 'after-demo-list', 'after-demo-watch'), check="smk.cli.checks:_check_after_demo", keep_awake=True),
+	Command('after-demo-clear', "smk.cli.session_commands:cmd_after_demo_clear", 'after-demo-clear', ('after-demo-list',)),
+	Command('after-demo-list', "smk.cli.session_commands:cmd_after_demo_list", 'after-demo-list', ('after-demo-list',)),
+	Command('demo-open', "smk.cli.session_commands:cmd_demo_open", 'demo-open [--any]', ('after-demo-list',)),
+	Command('q-add', "smk.cli.item_commands:cmd_q_add", 'q-add --title T [--topic LABEL] [--approval [--all-pictures]] [--picture PATH ...] [--board B] [--where "x,y"] [--asked D] [--default a|TEXT] [--supersedes N] "QUESTION"', ('q-add',)),
+	Command('q-picture', "smk.cli.item_commands:cmd_q_picture", 'q-picture N PATH [PATH ...]', ('q-picture',), check="smk.cli.checks:_check_q_picture"),
+	Command('q-edit', "smk.cli.item_commands:cmd_q_edit", 'q-edit N [--title T] [--default D] [--project NAME] [--text "QUESTION"] [--picture PATH ...] [--add-picture PATH ...]', ('q-edit',)),
+	Command('q-answer', "smk.cli.item_commands:cmd_q_answer", 'q-answer N "ANSWER" [--date YYYY-MM-DD]', ('q-list',), check="smk.cli.checks:_check_q_number_text"),
+	Command('q-asked', "smk.cli.item_commands:cmd_q_asked", 'q-asked N', ('q-list',), check="smk.cli.checks:_check_q_number"),
+	Command('q-done', "smk.cli.item_commands:cmd_q_done", 'q-done N [REASON]', ('q-list',), check="smk.cli.checks:_check_q_number"),
+	Command('q-list', "smk.cli.item_commands:cmd_q_list", 'q-list [--all|--master] [--full]', ('q-list',)),
+	Command('q-ask', "smk.cli.item_commands:cmd_q_chat", 'q-ask [--project NAME] [--topic LABEL] "QUESTION"', ('q-ask',), check="smk.cli.checks:_check_q_ask"),
+	Command('q-review', "smk.cli.item_commands:cmd_q_review", 'q-review N approve [A|B|C] [--note TEXT]', ('q-review',)),
+	Command('q-handled', "smk.cli.item_commands:cmd_q_handled", 'q-handled N[,N] [NOTE]', ('q-handled',)),
+	Command('q-export', "smk.cli.item_commands:cmd_q_export", 'q-export N [--auto on|off]', ('q-topic',)),
+	Command('q-topic', "smk.cli.item_commands:cmd_q_topic", 'q-topic N LABEL', ('q-topic',)),
+	Command('q-reply', "smk.cli.item_commands:cmd_q_chat", 'q-reply N [--project NAME] [--ask [--default a|TEXT]] [--picture PATH ...] "RESPONSE"', ('q-reply',), check="smk.cli.checks:_check_q_reply"),
+	Command('q-reopen', "smk.cli.item_commands:cmd_reopen", 'q-reopen N [--default TEXT] [--picture PATH ...] ["DETAILS"]', ('q-reopen',), check="smk.cli.checks:_check_q_reopen"),
+	Command('q-read', "smk.cli.item_commands:cmd_q_read", 'q-read N [--undo]', ('q-read',)),
+	Command('ledger-import', "smk.cli.item_commands:cmd_ledger_import", 'ledger-import', ('q-show',)),
+	Command('ledger-stats', "smk.cli.item_commands:cmd_ledger_stats", 'ledger-stats', ('q-show',)),
+	Command('q-history', "smk.cli.item_commands:cmd_history", 'q-history N', ('q-show',)),
+	Command('q-show', "smk.cli.item_commands:cmd_show", 'q-show N', ('q-show',), check="smk.cli.checks:_check_q_one"),
+	Command('t-history', "smk.cli.item_commands:cmd_history", 't-history N', ('q-show',)),
+	Command('t-reopen', "smk.cli.item_commands:cmd_reopen", 't-reopen N', ('q-show',)),
+	Command('t-show', "smk.cli.item_commands:cmd_show", 't-show N', ('q-show',), check="smk.cli.checks:_check_t_one"),
+	Command('t-trace', "smk.cli.item_commands:cmd_t_trace", 't-trace N [--md|--json]', ('q-show',)),
+	Command('t-add', "smk.cli.item_commands:cmd_t_add", 't-add --title T [--source S] [--only-provider P] [--after "T271, version 11.5.0"] "TASK"', ('t-add',)),
+	Command('t-done', "smk.cli.item_commands:cmd_t_done", 't-done N "RESULT" [--date YYYY-MM-DD]', ('t-list',), check="smk.cli.checks:_check_t_number_text"),
+	Command('t-list', "smk.cli.item_commands:cmd_t_list", 't-list [--all] [--full | --flat] [--paused] [--only-provider P]', ('t-list', 't-list-2')),
+	Command('t-status', "smk.cli.item_commands:cmd_t_status", 't-status N "STATUS TEXT"', ('t-list',), check="smk.cli.checks:_check_t_number_text"),
+	Command('t-amend', "smk.cli.item_commands:cmd_t_amend", 't-amend N "EXTRA INSTRUCTIONS"', ('t-amend',), check="smk.cli.checks:_check_t_amend"),
+	Command('t-pause', "smk.cli.item_commands:cmd_t_pause", 't-pause N [REASON]', ('t-pause',)),
+	Command('t-resume', "smk.cli.item_commands:cmd_t_pause", 't-resume N', ('t-pause',)),
+	Command('t-block', "smk.cli.item_commands:cmd_t_block", 't-block N --on "Q416,T271,version 11.5.0" [NOTE]', ('t-block',)),
+	Command('t-postrelease', "smk.cli.item_commands:cmd_t_postrelease", 't-postrelease N [NOTE]', ('t-prerelease',)),
+	Command('t-prerelease', "smk.cli.item_commands:cmd_t_prerelease", 't-prerelease N [NOTE]', ('t-prerelease',)),
+	Command('t-release', "smk.cli.item_commands:cmd_t_release", 't-release [--project NAME]', ('t-prerelease',), report_plugins=False),
+	Command('q-project', "smk.cli.item_commands:cmd_project_label", 'q-project N[,N] NAME', ('t-list-2',)),
+	Command('t-project', "smk.cli.item_commands:cmd_project_label", 't-project N[,N] NAME', ('t-list-2',)),
+	Command('t-tokens', "smk.cli.item_commands:cmd_t_tokens", 't-tokens N[,N] TOKENS [--seconds S] [--model M] [--agent A] [--kind K] [--note TEXT]', ('t-tokens',)),
+	Command('t-provider-check', "smk.cli.item_commands:cmd_t_provider_check", 't-provider-check --provider P N[,N]', ('t-set',)),
+	Command('t-redo', "smk.cli.item_commands:cmd_ledger_field", 't-redo N --reason R [--note T]', ('t-set',)),
+	Command('t-set', "smk.cli.item_commands:cmd_ledger_field", 't-set N --category C', ('t-set',)),
+	Command('t-spend', "smk.cli.item_commands:cmd_ledger_field", 't-spend N --usd X [--provider P] [--requests R] [--redos K]', ('t-set',)),
+	Command('t-link', "smk.cli.item_commands:cmd_ledger_field", 't-link N [--q N[,N]] [--demo ID] [--review PATH]', ('t-wait',)),
+	Command('t-wait', "smk.cli.item_commands:cmd_ledger_field", 't-wait N start|end [--reason question|demo|review|other]', ('t-wait',)),
+	Command('t-check', "smk.cli.item_commands:cmd_ledger_field", 't-check N [--run R] [--passed P] [--failed F] [--recheck yes|no]', ('t-size',)),
+	Command('t-size', "smk.cli.item_commands:cmd_ledger_field", 't-size N [--files F] [--plus P] [--minus M] [--assets A]', ('t-size',)),
+	Command('q-cost', "smk.cli.item_commands:cmd_ledger_field", 'q-cost N [--tokens T] [--usd X]', ('q-cost',)),
+	Command('q-rule', "smk.cli.item_commands:cmd_ledger_field", 'q-rule N --doc PATH', ('q-cost',)),
+	Command('report', "smk.cli.item_commands:cmd_report", 'report [--daily|--weekly|--monthly|--days D] [--by task|category|kind|model|kit|activity|tool|file|questions|estimates] [--metric tokens|time|usd] [--top N] [--md]', ('report',)),
+	Command('brief', "smk.cli.agent_commands:cmd_brief", 'brief JOB [--provider P] [--model M] [--effort LEVEL] [--context-limit TOKENS] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2] [--task N[,N]] [--register-only | --write FILE] [--kind K[,K]] [--copy [SOURCE] | --no-copy] [--continue]', ('brief', 'brief-2', 'brief-check', 'brief-launch'), check="smk.cli.checks:_check_job_first", project_option=True, keep_awake=True),
+	Command('rules', "smk.cli.session_commands:cmd_rules", 'rules [--kind K[,K]] [--list]', ('rules',)),
+	Command('brief-check', "smk.cli.agent_commands:cmd_brief_check_launch", 'brief-check JOB [--file FILE]', ('brief-check',), check="smk.cli.checks:_check_job_first"),
+	Command('brief-launch', "smk.cli.agent_commands:cmd_brief_check_launch", 'brief-launch JOB [--file FILE] [--provider P]', ('brief-launch',), check="smk.cli.checks:_check_job_first"),
+	Command('keep-list', "smk.cli.session_commands:cmd_keep_list", 'keep-list [--names]', ('keep-list',)),
+	Command('close-status', "smk.cli.agent_commands:cmd_close_status", 'close-status --all "REASON" [--min-hours H] [--dry]', ('close-status', 'close-status-2'), check="smk.cli.checks:_check_close_status"),
+	Command('q-note', "smk.cli.item_commands:cmd_q_note", 'q-note N[,N]', ('q-note',)),
+	Command('code-agents', "smk.cli.agent_commands:cmd_code_agents", 'code-agents [FILE ...]', ('code-agents',)),
+	Command('status-all', "smk.cli.agent_commands:cmd_status_all", 'status-all [--full]', ('status-all',)),
+	Command('archive', "smk.cli.agent_commands:cmd_archive", 'archive JOB [JOB ...] [--keep-dir] | archive --orphaned-before DATE [--keep-dir]', ('archive', 'archive-state'), check="smk.cli.checks:_check_archive"),
+	Command('start-load', "smk.cli.session_commands:cmd_start_load", 'start-load [--agents] [--days N]', ('start-load',)),
+	Command('handover-age', "smk.cli.session_commands:cmd_handover_age", 'handover-age', ('handover-age',)),
+	Command('handover-refresh', "smk.cli.session_commands:cmd_handover_refresh", 'handover-refresh [--preview]', ('handover-refresh',)),
+	Command('ci-timings-import', "smk.cli.kit_commands:cmd_ci_timings_import", 'ci-timings-import JOBS.json [JOBS.json ...]', ('ci-timings-import',)),
+	Command('archive-state', "smk.cli.agent_commands:cmd_archive_state", 'archive-state [--older-than DAYS] [--dry-run] [--only inbox,ledger,stats,procs,files]', ('archive-state',)),
+	Command('agent-hook', "smk.cli.session_commands:cmd_agent_hook", 'agent-hook', ('agent-hook',), hook=True, report_plugins=False),
+	Command('stop-hook', "smk.cli.session_commands:cmd_stop_hook", 'stop-hook', ('stop-hook',), hook=True, report_plugins=False),
+	Command('prompt-hook', "smk.cli.session_commands:cmd_prompt_hook", 'prompt-hook', ('prompt-hook',), hook=True, report_plugins=False),
+	Command('post-hook', "smk.cli.session_commands:cmd_post_hook", 'post-hook', ('post-hook',), hook=True, report_plugins=False),
+	Command('event-hook', "smk.cli.session_commands:cmd_event_hook", 'event-hook', ('session-hook',), hook=True, report_plugins=False),
+	Command('session-hook', "smk.cli.session_commands:cmd_session_hook", 'session-hook', ('session-hook',), hook=True, report_plugins=False),
+	Command('file-locks', "smk.cli.session_commands:cmd_file_locks", 'file-locks', ('lock-files',)),
+	Command('lock-files', "smk.cli.session_commands:cmd_lock_files", 'lock-files JOB PATH... [--session ID]', ('lock-files',), project_option=True),
+	Command('unlock-files', "smk.cli.session_commands:cmd_unlock_files", 'unlock-files JOB [PATH...]', ('lock-files',), project_option=True),
+	Command('fence', "smk.cli.session_commands:cmd_fence", 'fence', ('fence',)),
+	Command('caffeine', "smk.cli.session_commands:cmd_caffeine", 'caffeine [MINUTES|stop|status]', ('caffeine',), check="smk.cli.checks:_check_caffeine"),
+	Command('dashboard', "smk.cli.kit_commands:cmd_dashboard", 'dashboard [--port N] [--json]', ('dashboard',)),
+	Command('after-demo-watch', "smk.cli.session_commands:cmd_after_demo_watch", 'after-demo-watch', ('after-demo-watch',)),
+	Command('version', "smk.cli.kit_commands:cmd_version", 'version', ('version',)),
+	Command('help', "smk.cli.kit_commands:cmd_help", 'help [CMD]', ('help',), report_plugins=False, help_flag=False),
+	Command('plugin-api', "smk.cli.kit_commands:cmd_plugin_api", 'plugin-api', ('plugin-api',), report_plugins=False),
+	Command('stats', "smk.cli.kit_commands:cmd_stats", 'stats [show|record|backfill|summary [--days N]|brief|agent-tokens AGENT]', ('stats',)),
+	Command('push-check', "smk.cli.item_commands:cmd_push_check", 'push-check [--limit N]', ('push-record',)),
+	Command('push-record', "smk.cli.item_commands:cmd_push_record", 'push-record HASH', ('push-record',)),
+	Command('context-tune', "smk.cli.session_commands:cmd_context_tune", 'context-tune [--json] [--dry-run] [--ledger FILE] [--apply MODEL] [--apply-claude [--settings FILE]]', ('context-tune',)),
+	Command('compact-ready', "smk.cli.session_commands:cmd_compact_ready", 'compact-ready [--json] [--transcript FILE]', ('compact-ready',)),
+	Command('copies', "smk.cli.agent_commands:cmd_copies", 'copies [--overlap]', ('copy',)),
+	Command('copy', "smk.cli.agent_commands:cmd_copies", 'copy JOB [--source DIR] [--dest DIR]', ('copy', 'copy-refresh')),
+	Command('copy-refresh', "smk.cli.agent_commands:cmd_copies", 'copy-refresh JOB [--target DIR] [--keep-both] [--write-markers]', ('copy-refresh',)),
+	Command('merge-copies', "smk.cli.agent_commands:cmd_copies", 'merge-copies JOB... [--target DIR] [--test CMD | --no-test] [--test-end] [--dry-run] [--force] [--keep-both] [--verbose]', ('merge-copies',)),
+	Command('optimize', "smk.cli.kit_commands:cmd_optimize", 'optimize [--list|--dry-run|--apply|--undo]', ('optimize',)),
+	Command('sweep-work', "smk.cli.agent_commands:cmd_sweep_work", 'sweep-work [--dry-run] [--grace-hours H]', ('sweep-work',)),
+	Command('results', "smk.cli.agent_commands:cmd_results", 'results [JOB] [--run N]', ('results',)),
+	Command('recurring', "smk.cli.kit_commands:cmd_recurring", 'recurring [list]', ('recurring',)),
+	Command('maintenance', "smk.cli.kit_commands:cmd_maintenance", 'maintenance [--dry-run] [--part NAME[,NAME]]', ('maintenance',)),
+	Command('heavy', "smk.cli.agent_commands:cmd_machine_runs", 'heavy run [--what TEXT] [--minutes N] [--quiet] [--wait SECONDS | --no-wait] -- COMMAND... | start|end|list', ('heavy', 'heavy-2')),
+	Command('machine', "smk.cli.agent_commands:cmd_machine_runs", 'machine [--json]', ('machine',)),
+	Command('helper', "smk.cli.kit_commands:cmd_helper", 'helper status [--json]', ('helper',)),
+	Command('platform-check', "smk.cli.kit_commands:cmd_platform_check", 'platform-check', ('platform-check',)),
+	Command('plugins', "smk.cli.kit_commands:cmd_plugins", 'plugins [--check]', ('plugins',), report_plugins=False),
+)
+
+
+BUILTIN_COMMANDS = frozenset(c.name for c in COMMANDS)	# names a plugin may not take
+
+
+_BY_NAME = {c.name: c for c in COMMANDS}

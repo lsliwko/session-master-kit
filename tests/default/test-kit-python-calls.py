@@ -7,6 +7,9 @@ import atexit
 import importlib.util, os, shutil, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 TMP = tempfile.mkdtemp(prefix="kitpc-")
@@ -14,17 +17,14 @@ atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed r
 PROJ = os.path.join(TMP, "proj")
 STATE = os.path.join(TMP, "state")
 os.makedirs(os.path.join(PROJ, ".claude"))
-shutil.copytree(ROOT / "session-master-kit", os.path.join(PROJ, "session-master-kit"), ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
+tkit.copy_kit(os.path.join(PROJ, "session-master-kit"), tkit.kit_dir(root=ROOT), skip=("__pycache__", ".DS_Store", ))
 for k in [k for k in os.environ if k.startswith(("MASTER_", "SESSION_MASTER", "CLAUDE_"))]:
 	del os.environ[k]
 os.environ.update(CLAUDE_PROJECT_DIR=PROJ, CLAUDE_MASTER_DIR=STATE, MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1",
                   MASTER_LEDGER_FILE=os.path.join(PROJ, "ledger.jsonl"), MASTER_QUESTIONS_FILE=os.path.join(PROJ, "q.md"),
                   MASTER_TASKS_FILE=os.path.join(PROJ, "t.md"))
 KIT = os.path.join(PROJ, "session-master-kit")
-spec = importlib.util.spec_from_file_location("kit_master_pc", os.path.join(KIT, "master.py"))
-M = importlib.util.module_from_spec(spec)
-sys.modules["kit_master_pc"] = M
-spec.loader.exec_module(M)
+M = tkit.load_path("kit_master_pc", tkit.kit_path("master", folder=KIT), register=True)
 WIN = sys.platform.startswith("win")
 
 
@@ -58,9 +58,7 @@ class IndexWatchAlive(unittest.TestCase):
 	def setUpClass(cls):
 		"""Load index-watch.py from the temp project."""
 		os.environ["SESSION_MASTER_PROJECT_DIR"] = PROJ
-		sp = importlib.util.spec_from_file_location("kit_index_watch_pc", os.path.join(KIT, "index-watch.py"))
-		cls.W = importlib.util.module_from_spec(sp)
-		sp.loader.exec_module(cls.W)
+		cls.W = tkit.load_path("kit_index_watch_pc", tkit.kit_path("index-watch", folder=KIT))
 
 	def test_proc_cmdline_without_ps(self):
 		"""A /proc cmdline naming this index-watch.py is alive, the watcher of another kit and another program are not; `ps` is never run."""
@@ -72,7 +70,7 @@ class IndexWatchAlive(unittest.TestCase):
 				p = os.path.join(TMP, "cmdline")
 				return real_open(p, *a, **k)
 			return real_open(path, *a, **k)
-		own = os.path.join(KIT, "index-watch.py").encode()
+		own = tkit.kit_path("index-watch", folder=KIT).encode()
 		for text, want in ((b"python3\0-I\0" + own + b"\0run\0", True), (b"python3\0-I\0/x/index-watch.py\0run\0", False), (b"sleep\0600\0", False)):
 			with real_open(os.path.join(TMP, "cmdline"), "wb") as f:
 				f.write(text)

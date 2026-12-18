@@ -1,0 +1,451 @@
+"""Handlers of the question and task commands and of the ledger."""
+import re
+import sys
+
+from smk.base.flat import submod as _submod
+from smk.cli import checks
+from smk.cli import options
+from smk.cli import table
+
+
+def cmd_q_add(name, args):
+	"""q-add --title T [options] "QUESTION": add an open question to the questions file."""
+	usage = ('usage: master.py q-add --title "short title" [--board B] [--where "x,y"] [--asked YYYY-MM-DD] [--default a|TEXT] [--supersedes N]\n'
+	         '        [--task N[,N]] [--agent JOB] [--session NAME] [--model ID] [--source chat|demo|review|agent-report] [--category C] [--blocks N[,N]] [--batch ID] [--project NAME] [--topic LABEL] [--approval [--all-pictures]] [--picture PATH ...] "question"\n'
+	         '(--title is required; nothing was added)')
+	pictures = options._picture_args(args, usage)
+	kw = {k: options._opt(args, "--" + k, usage=usage) for k in ("board", "where", "title", "asked", "default", "supersedes", "topic")}
+	if "--approval" in args:
+		args.remove("--approval")
+		kw["approval"] = True
+	if "--all-pictures" in args:
+		args.remove("--all-pictures")
+		kw["all_pictures"] = True
+	pv = {k: options._opt(args, "--" + k, usage=usage) for k in ("task", "agent", "session", "model", "source", "category", "blocks", "batch")}	# 10.2.0
+	project = options._opt(args, "--project", usage=usage)	# 10.9.0: validated by q_add
+	if not args or not kw.get("title") or args[0].startswith("-"):
+		sys.exit(options.missing_args_text(usage, kw.get("title"), args, "question text"))
+	if kw.get("supersedes"):
+		try:
+			kw["supersedes"] = int(str(kw["supersedes"]).lstrip("Qq"))
+		except ValueError:
+			sys.exit(usage)
+	_submod("ledger").check_choice(pv["source"], _submod("ledger").Q_SOURCES, "--source")
+	_submod("ledger").check_choice(pv["category"], _submod("ledger").Q_CATEGORIES, "--category")
+	qtasks = _submod("ledger").parse_tasks(pv["task"]) if pv["task"] else []	# 10.10.0: one or several tasks the question comes from
+	prov = {"task": (qtasks[0] if len(qtasks) == 1 else qtasks) if qtasks else None, "agent": pv["agent"], "session_name": pv["session"],
+	        "model": pv["model"], "source": pv["source"], "category": pv["category"],
+	        "blocks": _submod("ledger").parse_tasks(pv["blocks"]) if pv["blocks"] else None}
+	kw["pictures"] = pictures
+	_submod("ledger").q_add(" ".join(args), prov=prov, batch=pv["batch"], project=project, **{k: v for k, v in kw.items() if v})
+
+
+def cmd_q_picture(name, args):
+	"""q-picture N PATH [PATH ...]: attach pictures to an open question."""
+	_submod("ledger").q_add_pictures(checks.item_number(args[0]), args[1:])
+
+
+def cmd_q_edit(name, args):
+	"""q-edit N [--title T] [--default D] [--project NAME] [--text Q] [--picture PATH ...] [--add-picture PATH ...]: edit an open question."""
+	import argparse
+	parser = argparse.ArgumentParser(prog="master.py q-edit", add_help=False, allow_abbrev=False)
+	parser.add_argument("number", metavar="N")
+	for flag, label in (("title", "T"), ("default", "D"), ("project", "NAME"), ("text", "QUESTION")):
+		parser.add_argument("--" + flag, metavar=label)
+	parser.add_argument("--picture", metavar="PATH", action="append", default=[], dest="pictures")
+	parser.add_argument("--add-picture", metavar="PATH", action="append", default=[], dest="add_pictures")
+	fields = vars(parser.parse_args(args))
+	number = fields.pop("number")
+	if not re.fullmatch(r"[Qq]?[0-9]+", number) or all(value in (None, []) for value in fields.values()):
+		parser.error("provide a question number and at least one field to edit")
+	_submod("ledger").q_edit(checks.item_number(number), **fields)
+
+
+def cmd_q_chat(name, args):
+	"""q-ask [--project NAME] [--topic LABEL] "QUESTION" | q-reply N [--project NAME] [--ask [--default D]] [--picture PATH ...] "RESPONSE"."""
+	n = checks.item_number(args.pop(0)) if name == "q-reply" else None
+	literal = []
+	if "--" in args:
+		cut = args.index("--")
+		args, literal = args[:cut], args[cut + 1:]
+	pictures = options._picture_args(args, 'usage: master.py q-reply N [--picture PATH ...] "RESPONSE"') if name == "q-reply" else []
+	for flag in ("--project", "--topic" if name == "q-ask" else "--default"):
+		if checks._opt_value_missing(args, flag, lambda value: not value.startswith("--")):
+			sys.exit("missing value for " + flag)
+	project = options._opt(args, "--project")
+	topic = options._opt(args, "--topic") if name == "q-ask" else None
+	default = options._opt(args, "--default") if name == "q-reply" else None
+	ask = name == "q-reply" and "--ask" in args
+	if ask:
+		args.remove("--ask")
+	if default is not None and not ask:
+		sys.exit("--default requires q-reply --ask.")
+	if any(x.startswith("--") for x in args):
+		sys.exit(f"Unknown option for {name}. Use -- before literal text.")
+	_submod("ledger").chat_write("reply" if n else "ask", n, " ".join(args + literal), project, topic=topic, ask=ask, default=default, pictures=pictures)
+
+
+def cmd_q_read(name, args):
+	"""q-read N [--undo]: mark the latest master message of a question read or unread."""
+	if not args or not re.fullmatch(r"[Qq]?[1-9][0-9]*", args[0]) or args[1:] not in ([], ["--undo"]):
+		sys.exit("usage: master.py q-read N [--undo]")
+	n, read = checks.item_number(args[0]), len(args) == 1
+	_submod("ledger").set_question_read(n, read)
+	print(f"Q{n} marked as {'read' if read else 'unread'}")
+
+
+def cmd_q_topic(name, args):
+	"""q-topic N LABEL: set the topic of a question (empty clears it)."""
+	if len(args) != 2 or checks.item_number(args[0]) is None:
+		sys.exit('usage: master.py q-topic N "LABEL"')
+	_submod("ledger").chat_write("set", checks.item_number(args[0]), topic=args[1])
+
+
+def cmd_q_export(name, args):
+	"""q-export N [--auto on|off]: export the decisions of a topic once, or switch automatic export."""
+	usage = "usage: master.py q-export N [--auto on|off]"
+	auto = options._opt(args, "--auto", usage=usage)
+	if len(args) != 1 or checks.item_number(args[0]) is None or auto not in (None, "on", "off"):
+		sys.exit(usage)
+	try:
+		topics, n = _submod("question_topics"), checks.item_number(args[0])
+		result = topics.export(n) if auto is None else topics.set_auto(n, auto == "on")
+		print(result["message"])
+	except OSError as ex:
+		sys.exit(f"Could not export decisions: {ex}")
+
+
+def cmd_q_review(name, args):
+	"""q-review N approve [A|B|C] [--note TEXT] | q-review N redo --note TEXT."""
+	usage = "usage: master.py q-review N approve [A|B|C] [--note TEXT] | q-review N redo --note TEXT"
+	note = options._opt(args, "--note", "", usage=usage)
+	if len(args) not in (2, 3) or checks.item_number(args[0]) is None:
+		sys.exit(usage)
+	option = args[2].upper() if len(args) == 3 else None
+	_submod("ledger").q_review(checks.item_number(args[0]), args[1], option, note)
+
+
+def cmd_q_list(name, args):
+	"""q-list [--all|--master] [--full] [--project NAME | --unassigned]: the open questions."""
+	project = options._opt(args, "--project")	# 10.9.0
+	if ((project and "--unassigned" in args) or ("--master" in args and "--all" in args)
+	        or set(args) - {"--unassigned", "--master", "--full", "--all"}):
+		sys.exit("usage: master.py q-list [--all|--master] [--full] [--project NAME | --unassigned]")
+	_submod("ledger").q_list("--all" in args, "--full" in args, _submod("ledger")._project_arg(project) if project else None, unassigned="--unassigned" in args, master="--master" in args)
+
+
+def cmd_q_asked(name, args):
+	"""q-asked N [--reason TEXT]: record that the author was asked."""
+	if not args:
+		return table.NO_MATCH
+	reason = options._opt(args, "--reason")	# 10.2.0
+	if len(args) != 1:
+		sys.exit('usage: master.py q-asked N [--reason "why asked again"]')
+	_submod("ledger").q_asked(checks.item_number(args[0]), reason)
+
+
+def cmd_q_answer(name, args):
+	"""q-answer N [--date D] [--type T] [--] ANSWER TEXT: record the author's answer."""
+	if len(args) < 2:
+		return table.NO_MATCH
+	literal = []
+	if "--" in args:	# everything after a bare `--` is the answer text, even when it starts with a dash or names an option
+		cut = args.index("--")
+		args, literal = args[:cut], args[cut + 1:]
+	date = options._opt(args, "--date")
+	atype = _submod("ledger").check_choice(options._opt(args, "--type"), _submod("ledger").ANSWER_TYPES, "--type")	# 10.2.0
+	text = " ".join(args[1:] + literal)
+	if not text.strip() or not args:
+		sys.exit("usage: master.py q-answer N [--date D] [--type T] [--] ANSWER TEXT")
+	_submod("ledger").q_answer(checks.item_number(args[0]), text, date, atype)
+
+
+def cmd_q_handled(name, args):
+	"""q-handled N[,N] [NOTE]: acknowledge answers after acting on them."""
+	if not args or not re.fullmatch(r"[Qq]?[1-9]\d*(?:,[Qq]?[1-9]\d*)*", args[0]):
+		sys.exit("usage: master.py q-handled N[,N] [NOTE]")
+	_submod("ledger").q_handled(dict.fromkeys(checks.item_number(n) for n in args[0].split(",")), " ".join(args[1:]))
+
+
+def cmd_q_done(name, args):
+	"""q-done N [REASON]: close a question without an answer."""
+	reason = args[2:] if args[1:2] == ["--"] else args[1:]
+	reason = " ".join(reason).strip()
+	if reason and not reason.lower().startswith("closed by the master"):
+		reason = "Closed by the master: " + reason	# the reason stays visible in q-show, q-history and the closed list
+	_submod("ledger").q_answer(checks.item_number(args[0]), reason or "closed", track=False)
+
+
+def cmd_history(name, args):
+	"""q-history N | t-history N: all stored events of one question or task."""
+	if not args or not args[0].lstrip("QqTt").isdigit():
+		return table.NO_MATCH
+	n = int(args.pop(0).lstrip("QqTt"))
+	if args:
+		sys.exit(f"usage: master.py {name} N")
+	_submod("ledger").item_history(name[0], n)
+
+
+def cmd_reopen(name, args):
+	"""q-reopen N [options] ["DETAILS"] | t-reopen N [--reason R] [--note TEXT]: reopen a closed item."""
+	if not args or not args[0].lstrip("QqTt").isdigit():
+		return table.NO_MATCH
+	k = name[0]
+	n = int(args.pop(0).lstrip("QqTt"))
+	reason, note = options._opt(args, "--reason"), options._opt(args, "--note")	# 10.2.0
+	pictures = options._picture_args(args, 'usage: master.py q-reopen N [--picture PATH ...] ["DETAILS"]') if k == "q" else []
+	if k == "q" and pictures and not args:
+		_submod("ledger").item_reopen(k, n, reason, note, pictures=pictures)
+		return
+	if k == "q" and args:
+		default = options._opt(args, "--default")
+		if not args or any(x.startswith("--") for x in args):
+			sys.exit('usage: master.py q-reopen N [--default TEXT] [--picture PATH ...] "DETAILS"')
+		_submod("ledger").item_reopen(k, n, reason, note, text=" ".join(args), default=default, pictures=pictures)
+		return
+	if args:
+		sys.exit(f"usage: master.py {name} N [--reason {'|'.join(_submod('ledger').REWORK_REASONS)}] [--note TEXT]")
+	_submod("ledger").item_reopen(k, n, _submod("ledger").check_choice(reason, _submod("ledger").REWORK_REASONS, "--reason") if k == "t" else reason, note)
+
+
+def cmd_t_trace(name, args):
+	"""t-trace N [--md|--json]: the whole stored history of one task."""
+	_submod("task_trace").command(args)
+
+
+def cmd_show(name, args):
+	"""q-show N | t-show N: one question or task with its facts."""
+	if len(args) != 1 or not args[0].lstrip("QqTt").isdigit():
+		return table.NO_MATCH
+	_submod("ledger").item_show(name[0], int(args[0].lstrip("QqTt")))	# T80
+
+
+def cmd_ledger_field(name, args):
+	"""t-set | t-redo | t-spend | t-wait | t-link | t-size | t-check | q-cost | q-rule: one ledger field of a task or question."""
+	_submod("ledger").ledger_field_cmd(name, args)
+
+
+def cmd_report(name, args):
+	"""report [--daily|--weekly|--monthly|--days D] [--by X] [--metric M] [--top N] [--md]: what consumes tokens, time and spend."""
+	_submod("reporting").report_cmd(args)
+
+
+def cmd_ledger_stats(name, args):
+	"""ledger-stats: counts of the ledger."""
+	_submod("ledger").ledger_stats()
+
+
+def cmd_ledger_import(name, args):
+	"""ledger-import: read the older question and task files into the ledger."""
+	_submod("ledger").ledger_import()
+
+
+def cmd_q_note(name, args):
+	"""q-note N[,N] | q-note N --picture PATH [--picture PATH ...]: demo turn-log text, or attach pictures to one open question."""
+	if not args:
+		return table.NO_MATCH
+	usage = "usage: master.py q-note N[,N] | q-note N --picture PATH [--picture PATH ...]"
+	pictures = options._picture_args(args, usage)
+	if pictures:
+		if len(args) != 1 or not re.fullmatch(r"[Qq]?[0-9]+", args[0]):
+			sys.exit(usage)
+		_submod("ledger").q_add_pictures(checks.item_number(args[0]), pictures)
+	else:
+		options.q_note([int(x) for x in re.findall(r"\d+", " ".join(args))])
+
+
+def cmd_t_add(name, args):
+	"""t-add --title T [options] "TASK": add an open task."""
+	usage = 'usage: master.py t-add --title "short title" [--source S] [--added YYYY-MM-DD] [--category C] [--batch ID] [--project NAME] [--only-provider PROVIDER] [--after DEPENDENCIES] [--est DURATION] "task"'
+	literal = None
+	if "--" in args:	# everything after a bare "--" is task text, even if it starts with "-"
+		k = args.index("--")
+		literal, args = args[k + 1:], args[:k]
+	title, source, added = options._opt(args, "--title", usage=usage), options._opt(args, "--source", "user", usage), options._opt(args, "--added", usage=usage)
+	category, batch = options._opt(args, "--category", usage=usage), options._opt(args, "--batch", usage=usage)	# 10.2.0
+	project = options._opt(args, "--project", usage=usage)	# 10.9.0
+	project = _submod("ledger")._project_arg(project) if project else None
+	only_provider = options._opt(args, "--only-provider", usage=usage)
+	after = options._opt(args, "--after", usage=usage)
+	est = options._opt(args, "--est", usage=usage)
+	if est and not re.fullmatch(r"[0-9][0-9a-zA-Z.]*", est):
+		sys.exit("usage: --est needs a duration such as 30m or 2h")
+	if only_provider and _submod("ledger")._only_provider_arg(only_provider) == "none":
+		sys.exit("usage: --only-provider needs a provider id (none only clears it with t-set)")
+	only_provider = _submod("ledger")._only_provider_arg(only_provider) if only_provider else None
+	if literal is not None:
+		args = args + literal
+		if not args or not title:
+			sys.exit(options.missing_args_text(usage, title, args, "task text"))
+	elif not args or not title or args[0].startswith("-"):
+		sys.exit(options.missing_args_text(usage, title, args, "task text"))
+	_submod("ledger").t_add(" ".join(args), title, source, added, _submod("ledger").check_choice(category, _submod("ledger").T_CATEGORIES, "--category"), batch, project, only_provider, after=after, est=est)
+
+
+def cmd_t_list(name, args):
+	"""t-list [--all] [--full | --flat] [--paused] [--project NAME | --unassigned] [--only-provider P]: the open tasks."""
+	project = options._opt(args, "--project")	# 10.9.0
+	only_provider = options._opt(args, "--only-provider")
+	if project and "--unassigned" in args:
+		sys.exit("usage: master.py t-list [--all] [--full | --flat] [--paused] [--project NAME | --unassigned] [--only-provider PROVIDER]")
+	_submod("ledger").t_list("--all" in args, "--full" in args, _submod("ledger")._project_arg(project) if project else None,
+	       paused_only="--paused" in args, unassigned="--unassigned" in args,
+	       only_provider=_submod("ledger")._only_provider_arg(only_provider) if only_provider else None, flat="--flat" in args)
+
+
+def cmd_t_provider_check(name, args):
+	"""t-provider-check --provider P N[,N]: exit 1 with the reason when P may not run one of the tasks (bound to another provider, or blocked)."""
+	provider = options._opt(args, "--provider")
+	if not provider or len(args) != 1 or not re.fullmatch(r"[Tt]?\d+(,[Tt]?\d+)*", args[0]):
+		sys.exit("usage: master.py t-provider-check --provider PROVIDER N[,N]")
+	for n in [int(x.lstrip("Tt")) for x in args[0].split(",")]:
+		ok, why = _submod("ledger").task_provider_check(n, provider.strip().lower())
+		if not ok:
+			sys.exit(why)
+	print("ok")
+
+
+def cmd_project_label(name, args):
+	"""t-project N[,N] NAME | q-project N[,N] NAME: set the project label of items."""
+	_submod("ledger").project_cmd(name, args)
+
+
+def cmd_push_record(name, args):
+	"""push-record HASH: count one push in the daily push counter."""
+	if len(args) != 1:
+		sys.exit("usage: master.py push-record HASH")
+	_submod("ledger").push_record(args[0])
+
+
+def cmd_push_check(name, args):
+	"""push-check [--limit N]: exit 1 when the next push would exceed the daily limit."""
+	lim = options._opt(args, "--limit")
+	if args:
+		sys.exit("usage: master.py push-check [--limit N]   (exit 1 when the next push would exceed the daily limit)")
+	sys.exit(_submod("ledger").push_check(lim))
+
+
+def cmd_t_prerelease(name, args):
+	"""t-prerelease N [NOTE]: finished, waits for the release commit."""
+	if not args or not args[0].lstrip("Tt").isdigit():
+		sys.exit("usage: master.py t-prerelease N [NOTE]")
+	_submod("ledger").t_prerelease(int(args[0].lstrip("Tt")), " ".join(args[1:]))
+
+
+def cmd_t_postrelease(name, args):
+	"""t-postrelease N [NOTE]: paused until the next release is completed."""
+	if not args or not args[0].lstrip("Tt").isdigit():
+		sys.exit("usage: master.py t-postrelease N [NOTE]")
+	_submod("ledger").t_postrelease(int(args[0].lstrip("Tt")), " ".join(args[1:]))
+
+
+def cmd_t_block(name, args):
+	"""t-block N --on "Q416,T271,version 11.5.0" [NOTE]: the task waits for each dependency."""
+	on = options._opt(args, "--on")
+	if not on or not args or not args[0].lstrip("Tt").isdigit():
+		sys.exit('usage: master.py t-block N --on "Q416,T271,version 11.5.0" [NOTE]')
+	_submod("ledger").t_block(int(args[0].lstrip("Tt")), on, " ".join(args[1:]))
+
+
+def cmd_t_release(name, args):
+	"""t-release [--project NAME | --all-projects] [--dry-run] [N[,N...]] [NOTE]: close pre-release tasks, reopen post-release tasks."""
+	usage = "usage: master.py t-release [--project NAME | --all-projects] [--dry-run] [N[,N...]] [NOTE]"
+	if checks._opt_value_missing(args, "--project", lambda x: not x.startswith("--")):
+		sys.exit(usage + "\n  --project requires a project name")
+	project = options._opt(args, "--project")
+	all_projects, dry_run = "--all-projects" in args, "--dry-run" in args
+	if project is not None and all_projects:
+		sys.exit(usage + "\n  --project and --all-projects are mutually exclusive")
+	args = [x for x in args if x not in ("--all-projects", "--dry-run")]
+	numbers = None
+	if args and re.fullmatch(r"[Tt]?[0-9]+(,[Tt]?[0-9]+)*", args[0]):
+		numbers = [int(n.lstrip("Tt")) for n in args.pop(0).split(",")]
+	elif args and re.match(r"[Tt]?[0-9]+,", args[0]):
+		sys.exit(usage + "\n  expected comma-separated task numbers")
+	_submod("ledger").t_release(project, " ".join(args), numbers=numbers, all_projects=all_projects, dry_run=dry_run)
+
+
+def cmd_t_pause(name, args):
+	"""t-pause N [REASON] | t-pause --project NAME [REASON] | t-pause --unassigned [REASON] (and the same for t-resume): paused tasks stay open and are skipped by the task loop."""
+	usage = ('usage: master.py t-pause N [REASON] | t-pause --project NAME [REASON] | t-pause --unassigned [REASON]' if name == "t-pause"
+	         else 'usage: master.py t-resume N | t-resume --project NAME | t-resume --unassigned')
+	lg = _submod("ledger")
+	unassigned = "--unassigned" in args
+	args = [x for x in args if x != "--unassigned"]
+	project = options._opt(args, "--project")
+	if unassigned:
+		if project is not None or (args and (name == "t-resume" or args[0].lstrip("Tt").isdigit())):
+			sys.exit(usage + "\n  --unassigned replaces N and --project")
+		lg.t_pause_project(None, " ".join(args), resume=name == "t-resume", unassigned=True)
+	elif project is not None:
+		if (args and name == "t-resume") or (args and args[0].lstrip("Tt").isdigit()):
+			sys.exit(usage + "\n  --project replaces N")
+		lg.t_pause_project(project, " ".join(args), resume=name == "t-resume")
+	elif not args or not args[0].lstrip("Tt").isdigit() or (name == "t-resume" and len(args) != 1):
+		sys.exit(usage)
+	elif name == "t-pause":
+		lg.t_pause(int(args[0].lstrip("Tt")), " ".join(args[1:]))
+	else:
+		lg.t_resume(int(args[0].lstrip("Tt")))
+
+
+def cmd_t_amend(name, args):
+	"""t-amend N "EXTRA INSTRUCTIONS": append to an open or paused task that is not started (original text kept)."""
+	if len(args) < 2 or checks.item_number(args[0]) is None:
+		return table.NO_MATCH
+	k = args.index("--") if "--" in args else len(args)	# everything after a bare "--" is literal text
+	options, text = args[1:k], args[1:k] + args[k + 1:]
+	if not text or "-h" in options or "--help" in options:
+		sys.exit('usage: master.py t-amend N "EXTRA INSTRUCTIONS"')
+	_submod("ledger").t_amend(checks.item_number(args[0]), " ".join(text))
+
+
+def cmd_t_status(name, args):
+	"""t-status N "doing: ...": set the status text of a task."""
+	if len(args) < 2:
+		return table.NO_MATCH
+	_submod("ledger").t_status(checks.item_number(args[0]), " ".join(args[1:]))
+
+
+def cmd_t_done(name, args):
+	"""t-done N "RESULT" [--note TEXT] [--date D] [--outcome O] [--superseded-by M] [--duplicate-of M] [--auto-size]: close a task."""
+	if len(args) < 2:
+		return table.NO_MATCH
+	literal = None
+	if "--" in args:	# 10.8.1: everything after a bare "--" is result text, even if it starts with "-"
+		k = args.index("--")
+		literal, args = args[k + 1:], args[:k]
+	auto_size = "--auto-size" in args
+	args = [x for x in args if x != "--auto-size"]
+	date = options._opt(args, "--date")
+	outcome, sup, dup = options._opt(args, "--outcome"), options._opt(args, "--superseded-by"), options._opt(args, "--duplicate-of")	# 10.2.0
+	note_opt = options._opt(args, "--note")
+	rest = args[1:]
+	if rest and rest[0].startswith("-"):
+		sys.exit('usage: master.py t-done N "RESULT" [--note TEXT] [--date YYYY-MM-DD] [--outcome O] [--superseded-by M] [--duplicate-of M] [--auto-size]\n'
+		         f'  unknown flag: {rest[0]}')
+	result_text = " ".join(rest + (literal or [])).strip()
+	if note_opt:
+		result_text = f"{result_text} — {note_opt}".strip(" —") if result_text else note_opt.strip()
+	if not result_text:
+		sys.exit('usage: master.py t-done N "RESULT" [--note TEXT] [--date YYYY-MM-DD] [--auto-size]\n  missing result text')
+	_submod("ledger").t_done(checks.item_number(args[0]), result_text, date, _submod("ledger").check_choice(outcome, _submod("ledger").T_OUTCOMES, "--outcome"),
+	       _submod("ledger").parse_tasks(sup)[0] if sup else None, _submod("ledger").parse_tasks(dup)[0] if dup else None, auto_size=auto_size)
+
+
+def cmd_t_tokens(name, args):
+	"""t-tokens N[,N] TOKENS [--seconds S] [--model M] [--agent A] [--kind K] [--note TEXT]: tokens and time spent on tasks (manual entry)."""
+	usage = ("usage: master.py t-tokens N[,N] TOKENS [--seconds S] [--model M] [--agent A] [--kind K] [--note TEXT]\n"
+	         "       correction: master.py t-tokens N [--agent A] --note REASON -- -TOKENS")
+	literal = []
+	if "--" in args:	# 10.8.1: a negative TOKENS (correction record) comes after a bare "--"
+		k = args.index("--")
+		literal, args = args[k + 1:], args[:k]
+	kw = {k: options._opt(args, "--" + k, usage=usage) for k in ("model", "agent", "kind", "note", "seconds")}
+	args = args + literal
+	if len(args) != 2 or args[0].startswith("-") or (args[1].startswith("-") and not literal):
+		sys.stderr.write(usage + "\n  missing or wrong: %s\n" % ("N and TOKENS" if len(args) < 2 else
+		                 "extra arguments " + " ".join(args[2:]) if len(args) > 2 else "a negative TOKENS goes after a bare --"))
+		sys.exit(2)
+	_submod("ledger").task_tokens_add(_submod("ledger").parse_tasks(args[0]), _submod("ledger").parse_count(args[1], allow_negative=bool(literal)), agent=kw["agent"], model=kw["model"], agent_kind=kw["kind"], note=kw["note"],
+	                seconds=_submod("ledger").parse_seconds(kw["seconds"]) if kw["seconds"] is not None else None)

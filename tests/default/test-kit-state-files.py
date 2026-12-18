@@ -18,6 +18,9 @@ import time
 import types
 import unittest
 from unittest import mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 sys.dont_write_bytecode = True
 ROOT = os.path.abspath(sys.argv.pop(1)) if len(sys.argv) > 1 and os.path.isdir(sys.argv[1]) else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -27,11 +30,7 @@ BASE = os.path.realpath(tempfile.mkdtemp(prefix="smk-state-files-"))
 
 def load(name, filename):
 	"""Load the kit file FILENAME as the module NAME."""
-	spec = importlib.util.spec_from_file_location(name, os.path.join(KIT, filename))
-	mod = importlib.util.module_from_spec(spec)
-	sys.modules[name] = mod
-	spec.loader.exec_module(mod)
-	return mod
+	return tkit.load_path(name, tkit.kit_path(filename, folder=KIT), register=True)
 
 
 PC = load("smk_platform_compat", "platform_compat.py")
@@ -261,7 +260,7 @@ class Parallel(Case):
 
 	def run_workers(self, mode, path, workers=4, n=25):
 		"""Run WORKERS processes that write N times each."""
-		procs = [subprocess.Popen([sys.executable, "-I", "-c", WORKER, os.path.join(KIT, "platform_compat.py"), mode, path, "w%d" % w, str(n)],
+		procs = [subprocess.Popen([sys.executable, "-I", "-c", WORKER, tkit.kit_path("platform_compat", folder=KIT), mode, path, "w%d" % w, str(n)],
 			stderr=subprocess.PIPE) for w in range(workers)]
 		for p in procs:
 			err = p.communicate(timeout=120)[1]
@@ -344,11 +343,8 @@ class Callers(Case):
 	@classmethod
 	def setUpClass(cls):
 		"""Load the provider registry the way the kit scripts do."""
-		spec = importlib.util.spec_from_file_location("smk_providers", os.path.join(KIT, "providers", "__init__.py"),
-			submodule_search_locations=[os.path.join(KIT, "providers")])
-		cls.P = importlib.util.module_from_spec(spec)
-		sys.modules["smk_providers"] = cls.P
-		spec.loader.exec_module(cls.P)
+		cls.P = tkit.load_path("smk_providers", tkit.kit_path("providers", folder=KIT), register=True,
+			package=[os.path.join(KIT, "providers")])
 
 	def test_providers_update_for_hooks_and_commands(self):
 		"""providers.locked_json_update skips the write without the lock; with hook=False it raises."""

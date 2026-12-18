@@ -29,6 +29,8 @@ import re
 import subprocess
 import sys
 import time
+from smk.base import timefmt
+from smk.base.errors import KitError
 
 MASTERS, HEAVY = "masters.json", "heavy.json"
 RUN_ENV = "SESSION_MASTER_HEAVY_RUN"	# id of the slot a command runs under: a heavy run inside it takes no second slot
@@ -120,7 +122,7 @@ def register(name, pid, start, provider):
 	try:
 		if folder():
 			entry = {"project": os.path.realpath(M.REPO), "project_id": M.P.project_id(M.REPO), "state": os.path.realpath(M.STATE), "name": name,
-			         "pid": pid, "lstart": start, "provider": provider, "kit": M.kit_version(), "since": time.strftime("%Y-%m-%d %H:%M:%S")}
+			         "pid": pid, "lstart": start, "provider": provider, "kit": M.kit_version(), "since": timefmt.format_local()}
 			_update(MASTERS, lambda state: {"masters": [e for e in _rows(state, "masters") if not _is_own(e) and _master_live(e)] + [entry]}, wait=5)
 	except Exception:
 		pass
@@ -169,7 +171,7 @@ def _tell(text):
 		rows = others()
 	except Exception:
 		return
-	entry = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "from": "heavy-run " + os.path.basename(M.REPO), "pid": os.getpid(), "text": text}
+	entry = {"ts": timefmt.format_local(), "from": "heavy-run " + os.path.basename(M.REPO), "pid": os.getpid(), "text": text}
 	for e in rows:
 		try:
 			with open(os.path.join(e["state"], "master.json.flock"), "a+") as guard:	# the lock that `post` of that project uses
@@ -228,7 +230,7 @@ def _ticket(kind, opt, what):
 	"""Return the queue ticket of this process for a run of KIND with the options OPT."""
 	pid = os.getpid()
 	return {"id": os.urandom(4).hex(), "kind": kind, "quiet": opt["quiet"], "project": os.path.realpath(M.REPO), "state": os.path.realpath(M.STATE),
-	        "what": " ".join(what.split())[:100], "minutes": opt["minutes"], "since": time.strftime("%Y-%m-%d %H:%M:%S"), "ts": time.time(),
+	        "what": " ".join(what.split())[:100], "minutes": opt["minutes"], "since": timefmt.format_local(), "ts": time.time(),
 	        "pid": pid, "lstart": M.proc_start_time(pid)}
 
 
@@ -247,7 +249,7 @@ def _acquire(ticket, wait, owner=None):
 		behind = queue[ids.index(ticket["id"]) + 1:] if ticket["id"] in ids else []
 		result.update(held=held, ahead=ahead, taken=free)
 		if free:
-			now = {"since": time.strftime("%Y-%m-%d %H:%M:%S"), "ts": time.time()}
+			now = {"since": timefmt.format_local(), "ts": time.time()}
 			return {"slots": held + [dict(ticket, **dict(now, **(owner or {})))], "queue": ahead + behind}
 		if wait == 0 or ticket["id"] in ids:
 			return None
@@ -334,7 +336,7 @@ def _stop_command(proc, grace):
 
 def _stopped(number, _frame):
 	"""Signal handler: leave through the clean-up code with the exit code of the signal NUMBER."""
-	sys.exit(128 + number)
+	raise KitError(code=128 + number)
 
 
 def _run(opt, command):
@@ -366,7 +368,7 @@ def _run(opt, command):
 	except KeyboardInterrupt:
 		code = 130
 		return code
-	except SystemExit as ex:
+	except (KitError, SystemExit) as ex:
 		code = ex.code
 		raise
 	finally:

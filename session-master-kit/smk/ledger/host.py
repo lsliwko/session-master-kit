@@ -1,0 +1,67 @@
+"""The names the ledger reads from the layers above it (project record, locks, inbox, plugin events, optional file modules).
+
+The entry file `ledger.py` registers one resolver; the ledger asks for a name when it needs it, so the package imports nothing from a higher layer."""
+
+_resolver = None
+_loader = None
+provider_usable = check_message = message_reminders = None
+
+
+def register(resolver, usable=None, check=None, reminders=None):
+	"""Register master name lookup and callbacks for quota checks and agent messages."""
+	global _resolver, provider_usable, check_message, message_reminders
+	_resolver = resolver
+	provider_usable, check_message, message_reminders = usable, check, reminders
+
+
+def up(name):
+	"""The current value of the master name NAME."""
+	if _resolver is None:
+		raise RuntimeError("the ledger has no host: load it through ledger.py")
+	return _resolver(name)
+
+
+def get(name, default=None):
+	"""The value of the master name NAME, DEFAULT when master has no such name."""
+	try:
+		return up(name)
+	except AttributeError:
+		return default
+
+
+def has(name):
+	"""True when master has the name NAME."""
+	try:
+		up(name)
+	except AttributeError:
+		return False
+	return True
+
+
+def submod(name):
+	"""The file module NAME of the kit folder (question_pictures, agent_messages, ...), loaded on first use."""
+	return up("_submod")(name)
+
+
+def set_loader(loader):
+	"""Set LOADER, a function that imports the module `smk.ledger.NAME` of this copy of the package and returns it."""
+	global _loader
+	_loader = loader
+
+
+class _Lazy:
+	"""Stands for the module NAME of the package; the module is loaded when the first attribute is read."""
+
+	def __init__(self, name):
+		"""Remember NAME."""
+		self._name = name
+
+	def __getattr__(self, attr):
+		"""Load the module and return its attribute ATTR."""
+		mod = _loader(self._name) if _loader is not None else __import__("smk.ledger." + self._name, fromlist=["x"])
+		return getattr(mod, attr)
+
+
+def lazy(name):
+	"""The module NAME of the package, loaded on first use (a command that never needs it does not read the file)."""
+	return _Lazy(name)

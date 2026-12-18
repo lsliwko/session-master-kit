@@ -106,6 +106,7 @@ def who_edits(paths):
 		spec = _kit_loader().spec("session_master", os.path.join(os.path.dirname(os.path.abspath(__file__)), "master.py"))
 		m = importlib.util.module_from_spec(spec)
 		spec.loader.exec_module(m)
+		m.attach_facade(m)
 		rows = m.code_agents(paths)
 	except Exception:
 		return

@@ -56,6 +56,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         </div>
       </div>
       <button class="btn btn-sm" @click="refresh()">Refresh</button>
+      <button type="button" class="btn btn-sm tour-button" @click="startTour($event)" aria-label="Start the guided tour" title="A short guided tour of the dashboard"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/></svg><span class="tour-label">Tour</span></button>
       <div class="dropdown">
         <button class="btn btn-sm dropdown-toggle" data-bs-toggle="dropdown" aria-label="Menu: theme, restart, shutdown">Menu</button>
         <div class="dropdown-menu dropdown-menu-end">
@@ -97,8 +98,10 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
     <template x-if="d('context')"><div x-data="{ c: () => d('context').context, m: () => d('context').master }">
       <div class="d-flex flex-wrap align-items-baseline column-gap-2 row-gap-1"><div class="h1 m-0" x-text="fmtK(c().last_tokens)"></div>
         <div class="text-secondary text-break" x-text="'of ' + fmtK(c().hard) + ' (soft ' + fmtK(c().soft) + ') · ' + (c().model || '')"></div>
-        <span class="badge bg-secondary-lt text-nowrap" x-show="c().compaction_count != null && !(c().compaction_count > 0 && c().compaction_key)" :title="compactionTitle(c().last_compaction)" x-text="compactionText(c().compaction_count)"></span>
-        <button type="button" class="p-0 border-0 bg-transparent cursor-pointer" x-show="c().compaction_count > 0 && c().compaction_key" @click="openCompactions(c().compaction_key, 'Master')" :aria-label="compactionText(c().compaction_count) + ', show history'"><span class="badge bg-secondary-lt text-nowrap" :title="(compactionTitle(c().last_compaction) || '') + ' Click for the history.'" x-text="compactionText(c().compaction_count)"></span></button></div>
+        <span class="d-inline-flex flex-nowrap align-items-baseline column-gap-2">
+          <span class="badge bg-secondary-lt text-nowrap" x-show="c().compaction_count != null && !(c().compaction_count > 0 && c().compaction_key)" :title="compactionTitle(c().last_compaction)" x-text="compactionText(c().compaction_count)"></span>
+        <button type="button" class="p-0 border-0 bg-transparent cursor-pointer" x-show="c().compaction_count > 0 && c().compaction_key" @click="openCompactions(c().compaction_key, 'Master')" :aria-label="compactionText(c().compaction_count) + ', show history'"><span class="badge bg-secondary-lt text-nowrap" :title="(compactionTitle(c().last_compaction) || '') + ' Click for the history.'" x-text="compactionText(c().compaction_count)"></span></button>
+        <span class="badge bg-secondary-lt text-nowrap fast-copies" tabindex="0" role="note" x-show="c().fast_copies" :title="fastCopiesTitle(c().fast_copies)" :aria-label="fastCopiesText(c().fast_copies) + '. ' + fastCopiesTitle(c().fast_copies)" x-text="fastCopiesText(c().fast_copies)"></span></span></div>
       <div role="progressbar" aria-label="Context used" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="Math.min(100, Math.round(100 * (c().last_tokens || 0) / (c().hard || 1)))" class="progress progress-sm my-2"><div class="progress-bar" :style="'width:' + Math.min(100, 100 * (c().last_tokens || 0) / (c().hard || 1)) + '%'"
         :class="c().last_tokens >= c().hard ? 'bg-danger' : c().last_tokens >= c().soft ? 'bg-warning' : 'bg-success'"></div></div>
       <div class="small text-secondary" x-text="'Started ' + (fmtStart(c().start) || '—') + ' · span ' + fmtDur(c().duration_s) + ' · active ' + fmtDur(c().active_s) + (c().tuned ? ' · tuned limits' : '')"></div>
@@ -384,8 +387,8 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <div class="list-group-item px-0 pt-2 pb-0 border-bottom-0 d-flex flex-wrap gap-2 align-items-center" x-show.important="group.topic">
         <h4 class="mb-0 flex-fill question-row"><a class="text-decoration-underline" :href="'#' + group.topic" x-show="topicTask(group.topic)" @click.prevent.stop="openTask(topicTask(group.topic))" x-text="group.topic"></a><span x-show="!topicTask(group.topic)" x-text="group.topic"></span>
           <span class="small text-secondary" x-text="' · ' + questionProject(group.rows[0])"></span></h4>
-        <label class="form-check small mb-0 flex-shrink-0" x-show="group.rows[0].decision_export" :title="decisionExportTitle(group.rows[0])">
-          <input type="checkbox" class="form-check-input" :checked="group.rows[0].decision_export?.enabled" :disabled="busy"
+        <label class="form-check form-switch small mb-0 py-1 ms-2 me-1 flex-shrink-0 text-nowrap" x-show="group.rows[0].decision_export" :title="decisionExportTitle(group.rows[0])">
+          <input type="checkbox" role="switch" class="form-check-input" :checked="group.rows[0].decision_export?.enabled" :disabled="busy"
                  @change="toggleDecisionExport(group.rows[0], $event.target)">
           <span class="form-check-label">Export decisions</span>
           <span class="text-warning" role="img" x-show="group.rows[0].decision_export?.warning" :aria-label="group.rows[0].decision_export?.warning">⚠</span>
@@ -733,8 +736,8 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         <div class="d-flex flex-wrap gap-2">
           <input id="conversation-topic" class="form-control w-auto flex-grow-1" maxlength="120" x-model="modal.topic" :readonly="!modal.question.can_set_project">
           <button class="btn btn-sm" x-show="modal.question.can_set_project" :disabled="busy || modal.topic.trim() === modal.question.topic">Save topic</button>
-          <label class="form-check small mb-0 align-self-center flex-shrink-0" x-show="modal.question.decision_export" :title="decisionExportTitle(modal.question)">
-            <input type="checkbox" class="form-check-input" :checked="modal.question.decision_export?.enabled" :disabled="busy"
+          <label class="form-check form-switch small mb-0 py-1 ms-2 me-1 align-self-center flex-shrink-0 text-nowrap" x-show="modal.question.decision_export" :title="decisionExportTitle(modal.question)">
+            <input type="checkbox" role="switch" class="form-check-input" :checked="modal.question.decision_export?.enabled" :disabled="busy"
                    @change="toggleDecisionExport(modal.question, $event.target)">
             <span class="form-check-label">Export decisions</span>
             <span class="text-warning" role="img" x-show="modal.question.decision_export?.warning" :aria-label="modal.question.decision_export?.warning">⚠</span>
@@ -764,11 +767,11 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
             </div>
             <template x-if="p.option">
               <div class="d-flex align-items-center gap-2 mt-1">
-                <button type="button" class="btn btn-sm" x-show="modal.question.open"
+                <button type="button" class="btn btn-sm flex-shrink-0" x-show="modal.question.open && !modal.question.all_pictures"
                         :class="modal.option === p.option ? 'btn-primary' : ''" :aria-pressed="modal.option === p.option"
                         :aria-label="'Choose ' + p.option + ' · ' + p.name" :disabled="missing || busy"
-                        @click="modal.option = p.option" x-text="p.option"></button>
-                <strong x-show="!modal.question.open" x-text="p.option"></strong>
+                        @click="modal.option = p.option" x-text="(modal.option === p.option ? 'Selected ' : 'Choose ') + p.option"></button>
+                <strong x-show="!modal.question.open || modal.question.all_pictures" x-text="p.option"></strong>
                 <span class="small text-break" x-show="!missing" x-text="p.name"></span>
               </div>
             </template>
@@ -820,7 +823,12 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
               x-text="modal.question.open ? 'Submit answer' : modal.question.turn === 'closed' ? 'Reopen and send' : 'Send follow-up'"></button></div>
     <div class="modal-footer" x-show="modal.question.open && modal.question.approval">
       <button type="button" class="btn btn-outline-secondary" :disabled="busy || !modal.answer.trim()" @click="submitQuestionReview('redo')">Redo</button>
-      <button type="button" class="btn btn-primary" :disabled="busy || !modal.option" @click="submitQuestionReview('approve')">Approve</button>
+      <div class="d-flex align-items-center gap-2">
+        <span id="review-hint" class="small text-secondary" role="status" x-show="!modal.question.all_pictures && !modal.option">Choose a picture first</span>
+        <button type="button" class="btn btn-primary" :disabled="busy || (!modal.question.all_pictures && !modal.option)"
+                :aria-describedby="!modal.question.all_pictures && !modal.option ? 'review-hint' : null"
+                @click="submitQuestionReview('approve')" x-text="modal.question.all_pictures ? 'Approve all pictures' : 'Approve'"></button>
+      </div>
     </div>
   </div></template>
 

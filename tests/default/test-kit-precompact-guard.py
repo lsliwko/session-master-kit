@@ -3,12 +3,15 @@
 under the soft limit -> allow; stop_hook_active -> no second block; missing files -> fail open. Run: python3 -I tests/default/test-kit-precompact-guard.py [KIT_ROOT]"""
 import atexit
 import json, os, shutil, subprocess, sys, tempfile, time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TMP = tempfile.mkdtemp(prefix="kitguard-")
 atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed run
 PROJ = os.path.join(TMP, "proj")
 os.makedirs(os.path.join(PROJ, "docs"))
-shutil.copytree(os.path.join(ROOT, "session-master-kit"), os.path.join(PROJ, "session-master-kit"), ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
+tkit.copy_kit(os.path.join(PROJ, "session-master-kit"), tkit.kit_dir(root=ROOT), skip=("__pycache__", ".DS_Store", ))
 KIT = os.path.join(PROJ, "session-master-kit")
 STATE = os.path.join(TMP, "state")
 os.makedirs(STATE)
@@ -32,7 +35,7 @@ def transcript(ctx):
 
 def hook(cmd, payload):
 	"""Run master.py CMD with PAYLOAD on stdin; return (exit code, stdout)."""
-	r =subprocess.run([sys.executable, "-I", os.path.join(KIT, "master.py"), cmd], input=json.dumps(payload).encode(), stdout=subprocess.PIPE,
+	r =subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT), cmd], input=json.dumps(payload).encode(), stdout=subprocess.PIPE,
 	                   stderr=subprocess.PIPE, env=ENV, cwd=PROJ, timeout=60)
 	return r.returncode, r.stdout.decode()
 

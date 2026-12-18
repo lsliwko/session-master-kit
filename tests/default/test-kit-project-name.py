@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """First-claim project names, configuration precedence and safe persistence."""
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -10,12 +9,13 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 SOURCE_KIT = ROOT / "session-master-kit"
-SPEC = importlib.util.spec_from_file_location("project_name_providers", SOURCE_KIT / "providers" / "__init__.py")
-P = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(P)
+P = tkit.load_path("project_name_providers", Path(tkit.kit_path("providers", folder=SOURCE_KIT)))
 
 
 class ProjectName(unittest.TestCase):
@@ -102,7 +102,7 @@ class ProjectName(unittest.TestCase):
 		"""An atomic replace denied by the filesystem leaves the settings and directory intact."""
 		original = b'{"answer": 42}\n'
 		self.settings.write_bytes(original)
-		with mock.patch.object(P, "replace_retry", side_effect=PermissionError("read-only location")) as replace:
+		with mock.patch.object(tkit.project_module("config").PC, "replace_atomic", side_effect=PermissionError("read-only location")) as replace:
 			self.assertIsNone(self.store())
 		replace.assert_called_once()
 		self.assertEqual(self.settings.read_bytes(), original)

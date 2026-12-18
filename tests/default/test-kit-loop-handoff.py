@@ -5,6 +5,9 @@ STATE/plugin-errors.jsonl and counted by `master.py plugins`.
 Usage: python3 test-kit-loop-handoff.py KIT_ROOT"""
 import atexit
 import json, os, shutil, subprocess, sys, tempfile
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
@@ -29,15 +32,9 @@ def register(api):
 	api.on_stop(lambda data: "LOOPPROBE-STOP-TEXT")
 	api.on_prompt(lambda prompt, data: 1 / 0)
 ''')
-fails = 0
 
 
-def ok(cond, what):
-	"""Print a PASS or FAIL line for COND and count the failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 def run(*args, stdin=None):
@@ -52,7 +49,7 @@ ok("LOOPPROBE-STOP-TEXT" in out, "item 1: stop text shown without transcript_pat
 rc, out, err = run("stop-hook", stdin=json.dumps({"hook_event_name": "Stop", "transcript_path": os.path.join(T, "missing.jsonl")}))
 ok("LOOPPROBE-STOP-TEXT" in out, "item 1: stop text shown with a missing transcript file")
 
-src = open(os.path.join(SRC, "session-master-kit", "master_plugins.py"), encoding="utf-8").read()
+src = tkit.master_text(root=SRC)
 ok("never twice in a row" not in src and "stop-chain.json" in src, "item 2: on_stop doc describes the stop chain")
 
 rc, out, err = run("prompt-hook", stdin=json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "hi"}))
@@ -68,5 +65,5 @@ run("prompt-hook", stdin=json.dumps({"hook_event_name": "UserPromptSubmit", "pro
 n = sum(1 for _ in open(log))
 ok(n <= 210, "item 3: log trimmed (%d lines)" % n)
 shutil.rmtree(T, ignore_errors=True)
-print("%s" % ("ALL PASS" if not fails else "%d FAIL" % fails))
-sys.exit(1 if fails else 0)
+print("%s" % ("ALL PASS" if not tkit.failures() else "%d FAIL" % tkit.failures()))
+sys.exit(1 if tkit.failures() else 0)

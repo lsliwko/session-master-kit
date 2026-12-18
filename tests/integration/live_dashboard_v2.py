@@ -9,7 +9,6 @@ Content-Type, JSON, size, method), server-control guards and a final shutdown th
 Run via integration/run.py --only live-dashboard-v2"""
 import atexit
 import http.client
-import importlib.util
 import json
 import os
 import re
@@ -22,6 +21,9 @@ import time
 import types
 import urllib.parse
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
@@ -30,22 +32,12 @@ KIT = os.path.join(SRC, "session-master-kit")
 T = tempfile.mkdtemp(prefix="kitdashv2-")
 atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 P = os.path.join(T, "proj")
-fails = 0
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
-def free_port():
-	"""Return a free TCP port on 127.0.0.1."""
-	with socket.socket() as s:
-		s.bind(("127.0.0.1", 0))
-		return s.getsockname()[1]
+free_port = tkit.free_port
 
 
 def read(*parts):
@@ -441,5 +433,5 @@ finally:
 			proc.kill()
 	shutil.rmtree(T, ignore_errors=True)
 
-print("dashboard v2: %s" % ("OK" if not fails else "%d FAIL" % fails))
-sys.exit(1 if fails else 0)
+print("dashboard v2: %s" % ("OK" if not tkit.failures() else "%d FAIL" % tkit.failures()))
+sys.exit(1 if tkit.failures() else 0)

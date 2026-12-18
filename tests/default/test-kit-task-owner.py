@@ -1,6 +1,5 @@
 """T83: a task started by an agent returns to idle when that agent finishes (task_progress plugin)."""
 import contextlib
-import importlib.util
 import io
 import json
 import sqlite3
@@ -10,16 +9,17 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 def load():
 	"""Import the task_progress plugin from the examples."""
-	spec = importlib.util.spec_from_file_location("tp_t83", ROOT / "examples/plugins/task_progress.py")
-	m = importlib.util.module_from_spec(spec)
-	spec.loader.exec_module(m)
-	return m
+	return tkit.load_path("tp_t83", ROOT / "examples/plugins/task_progress.py")
 
 
 tp = load()

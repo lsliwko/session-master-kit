@@ -14,21 +14,18 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
 	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kittaskact-")
 atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
-fails = 0
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 HOME = os.path.join(T, "home")
@@ -55,13 +52,13 @@ KIT = os.path.join(P, "session-master-kit")
 
 def run(*args, env=None):
 	"""Run master.py with ARGS in the isolated project (ENV plus the optional EXTRA environment); return (exit code, stdout + stderr)."""
-	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "master.py")] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+	r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT)] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
 	                   env=dict(ENV, **(env or {})), cwd=P, timeout=120)
 	return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
 
 os.makedirs(os.path.join(KIT, "plugins"), exist_ok=True)
-shutil.copy(os.path.join(SRC, "examples", "plugins", "task_progress.py"), os.path.join(KIT, "plugins", "task_progress.py"))
+shutil.copy(os.path.join(SRC, "examples", "plugins", "task_progress.py"), tkit.kit_path("plugins/task_progress.py", folder=KIT))
 with open(os.path.join(STATE, "general-settings.json"), "w") as f:
 	json.dump({"follow_master_only": False, "enabled_providers": ["claude", "gpt"]}, f)
 with socket.socket() as s_:
@@ -110,7 +107,7 @@ run("t-add", "--title", "midway", "text")
 run("t-est", str(MIDWAY), "--state", "in_progress", "--pct", "40")
 
 log = open(os.path.join(T, "dashboard.log"), "wb")
-srv = subprocess.Popen([sys.executable, "-I", os.path.join(KIT, "dashboard.py"), "--port", str(PORT)], env=ENV, cwd=P, stdout=log, stderr=log)
+srv = subprocess.Popen([sys.executable, "-I", tkit.kit_path("dashboard", folder=KIT), "--port", str(PORT)], env=ENV, cwd=P, stdout=log, stderr=log)
 try:
 	for _ in range(120):
 		try:
@@ -156,4 +153,4 @@ finally:
 	srv.wait(30)
 	log.close()
 
-sys.exit(1 if fails else 0)
+sys.exit(1 if tkit.failures() else 0)

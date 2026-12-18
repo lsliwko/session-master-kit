@@ -1,5 +1,4 @@
 """Exercise watcher commands with an isolated state file and no child processes."""
-import importlib.util
 import io
 import os
 from pathlib import Path
@@ -8,6 +7,9 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 
 class Watcher(unittest.TestCase):
@@ -18,10 +20,8 @@ class Watcher(unittest.TestCase):
 		tmp = tempfile.TemporaryDirectory()
 		self.addCleanup(tmp.cleanup)
 		root = Path(__file__).resolve().parents[2]
-		spec = importlib.util.spec_from_file_location("watch_fixture", root / "session-master-kit" / "index-watch.py")
-		self.w = importlib.util.module_from_spec(spec)
 		with patch.dict(os.environ, SESSION_MASTER_PROJECT_DIR=str(root), SESSION_MASTER_DIR=tmp.name):
-			spec.loader.exec_module(self.w)
+			self.w = tkit.load_path("watch_fixture", tkit.kit_path("index-watch", root=root))
 		self.assertEqual(Path(self.w.STATE).parent, Path(tmp.name))
 
 	def command(self, *args):

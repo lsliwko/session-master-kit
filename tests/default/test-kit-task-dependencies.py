@@ -1,20 +1,21 @@
 """Deterministic checks of shared task dependencies, terminal links and release eligibility."""
-import importlib.util
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "session-master-kit"))
 import master
 
 ledger = master._submod("ledger")
-spec = importlib.util.spec_from_file_location("task_progress", ROOT / "examples/plugins/task_progress.py")
-progress = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(progress)
+progress = tkit.load_path("task_progress", ROOT / "examples/plugins/task_progress.py")
 
 
 class Dependencies(unittest.TestCase):
@@ -52,11 +53,11 @@ class Dependencies(unittest.TestCase):
 		"""Add, edit and block accept the same syntax and reject invalid dependencies."""
 		self.assertEqual(ledger._task_wait_refs("after q222, after T232, after version 11.10.0, T232"),
 		                 self.events[-1]["on"])
-		with self.assertRaisesRegex(SystemExit, "not: version 11.10"):
+		with self.assertRaisesRegex(master.KitError, "not: version 11.10"):
 			ledger._task_wait_refs("after version 11.10")
-		with self.assertRaisesRegex(SystemExit, "no such question or task: T999"):
+		with self.assertRaisesRegex(master.KitError, "no such question or task: T999"):
 			ledger._check_task_wait({"kind": "t", "event": "add", "id": None, "on": ["T999"]}, self.events)
-		with self.assertRaisesRegex(SystemExit, "T232 -> T233 -> T232"):
+		with self.assertRaisesRegex(master.KitError, "T232 -> T233 -> T232"):
 			ledger._check_task_wait({"kind": "t", "event": "set", "id": 232, "on": ["T233"]}, self.events)
 		self.events.append({"kind": "t", "event": "set", "id": 233, "on": ledger._task_wait_refs("none", allow_clear=True)})
 		self.assertFalse(self.replay("11.9.19")[1])

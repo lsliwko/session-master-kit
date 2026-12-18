@@ -5,7 +5,6 @@ pause / resume / status on a waiting task, archived numbers, an older ledger, th
 Run via integration/run.py --only live-task-block"""
 import atexit
 from concurrent.futures import ThreadPoolExecutor
-import importlib.util
 import json
 import os
 import re
@@ -17,21 +16,18 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
 	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kittaskblk-")
 atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
-fails = 0
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 HOME = os.path.join(T, "home")
@@ -58,13 +54,13 @@ KIT = os.path.join(P, "session-master-kit")
 
 def run(*args, env=None):
 	"""Run master.py with ARGS in the isolated project (ENV plus the optional EXTRA environment); return (exit code, stdout + stderr)."""
-	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "master.py")] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+	r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT)] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
 	                   env=dict(ENV, **(env or {})), cwd=P, timeout=120)
 	return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
 
 os.makedirs(os.path.join(KIT, "plugins"), exist_ok=True)
-shutil.copy(os.path.join(SRC, "examples", "plugins", "task_progress.py"), os.path.join(KIT, "plugins", "task_progress.py"))
+shutil.copy(os.path.join(SRC, "examples", "plugins", "task_progress.py"), tkit.kit_path("plugins/task_progress.py", folder=KIT))
 with open(os.path.join(STATE, "general-settings.json"), "w") as f:
 	json.dump({"follow_master_only": False, "enabled_providers": ["claude", "gpt"]}, f)
 with socket.socket() as s_:
@@ -95,10 +91,7 @@ def events():
 	return [json.loads(l) for l in open(LEDGER, encoding="utf-8") if l.strip()]
 
 
-tp_spec = importlib.util.spec_from_file_location("task_progress_block_test", os.path.join(SRC, "examples", "plugins", "task_progress.py"))
-tp = importlib.util.module_from_spec(tp_spec)
-sys.modules[tp_spec.name] = tp
-tp_spec.loader.exec_module(tp)
+tp = tkit.load_path("task_progress_block_test", os.path.join(SRC, "examples", "plugins", "task_progress.py"), register=True)
 os.environ.update(MASTER_TASKS_FILE=TF, MASTER_LEDGER_FILE=LEDGER)
 
 
@@ -130,7 +123,7 @@ run("t-add", "--title", "Manual status", "text")
 run("t-status", "10", "BLOCKED: waits for Q4")
 ok("Blocked by:" not in run("t-show", "10")[1], "manual status text cannot create a dependency wait")
 log = open(os.path.join(T, "dashboard.log"), "wb")
-srv = subprocess.Popen([sys.executable, "-I", os.path.join(KIT, "dashboard.py"), "--port", str(PORT)], env=ENV, cwd=P, stdout=log, stderr=log)
+srv = subprocess.Popen([sys.executable, "-I", tkit.kit_path("dashboard", folder=KIT), "--port", str(PORT)], env=ENV, cwd=P, stdout=log, stderr=log)
 try:
 	for _ in range(120):
 		try:
@@ -270,4 +263,4 @@ finally:
 	srv.wait(30)
 	log.close()
 
-sys.exit(1 if fails else 0)
+sys.exit(1 if tkit.failures() else 0)

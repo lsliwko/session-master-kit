@@ -10,6 +10,9 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 KIT = ROOT / "session-master-kit"
@@ -17,16 +20,13 @@ KIT = ROOT / "session-master-kit"
 
 def _kit_loader():
 	"""Load the checkout's module loader for the guard policy tests."""
-	path = KIT / "kit_loader.py"
-	mod = type(sys)("smk_kit_loader")
-	mod.__file__ = str(path)
-	exec(compile(path.read_bytes(), str(path), "exec"), mod.__dict__)
-	return mod
+	path = Path(tkit.kit_path("kit_loader", folder=KIT))
+	return tkit.kit_loader(path)
 
 
 KL = _kit_loader()
-GUARD = KL.load("test_guard", str(KIT / "git_guard.py"))
-PC = KL.load("test_platform", str(KIT / "platform_compat.py"))
+GUARD = KL.load("test_guard", tkit.kit_path("git_guard", folder=KIT))
+PC = KL.load("test_platform", tkit.kit_path("platform_compat", folder=KIT))
 
 SESSION = "12ab3456-1234-4567-89ab-0123456789ab"
 FAKE = r'''
@@ -75,7 +75,7 @@ class AgentRun(unittest.TestCase):
 		self.bin = self.root / "bin"
 		self.bin.mkdir()
 		self.kit = self.root / "session-master-kit"
-		shutil.copytree(KIT, self.kit, ignore=shutil.ignore_patterns(".state", "plugins", "session-master*.json", "__pycache__"))
+		tkit.copy_kit(self.kit, KIT, skip=(".state", "plugins", "session-master*.json", "__pycache__", ))
 		self.state = self.root / "state"
 		self.state.mkdir()
 		self.work = self.state / "agents" / "job"

@@ -3,7 +3,6 @@
 the HANDOFF state in the registry and the task loop, and `master.py brief JOB --continue`.
 Usage: python3 test-kit-agent-handoff.py [KIT_PROJECT_ROOT]"""
 import contextlib
-import importlib.util
 import json
 import os
 import shutil
@@ -12,6 +11,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
@@ -23,14 +25,10 @@ OPUS, HAIKU = "claude-opus-5-5", "claude-haiku-4-5"
 
 def load(name, path):
 	"""Import the module file PATH as NAME."""
-	spec = importlib.util.spec_from_file_location(name, path)
-	mod = importlib.util.module_from_spec(spec)
-	sys.modules[name] = mod
-	spec.loader.exec_module(mod)
-	return mod
+	return tkit.load_path(name, path, register=True)
 
 
-P = load("handoff_providers", os.path.join(KIT, "providers", "__init__.py"))
+P = load("handoff_providers", tkit.kit_path("providers", folder=KIT))
 
 
 class Limits(unittest.TestCase):
@@ -76,7 +74,7 @@ class Fx(unittest.TestCase):
 		os.makedirs(os.path.join(self.P, "docs", "agent-status"))
 		os.makedirs(self.state)
 		self.kit = os.path.join(self.P, "session-master-kit")
-		shutil.copytree(KIT, self.kit, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "briefs", "plugins", ".state", "session-master-config.json", "session-master.json"))
+		tkit.copy_kit(self.kit, KIT, skip=(".git", "__pycache__", ".DS_Store", "briefs", "plugins", ".state", "session-master-config.json", "session-master.json", ))
 		self.env = dict(os.environ, CLAUDE_PROJECT_DIR=self.P, SESSION_MASTER_PROJECT_DIR=self.P, CLAUDE_MASTER_DIR=self.state, CLAUDE_RAG_DIR=self.state,
 		                CLAUDE_SESSION_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", PYTHONIOENCODING="utf-8",
 		                HOME=self.T, USERPROFILE=self.T)

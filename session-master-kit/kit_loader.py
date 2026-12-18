@@ -7,6 +7,8 @@ Cache file: key (Python's bytecode magic number, hash of path + source text), ha
 read at every load and the key is compared, not a size or time: a changed source never runs old code. A cache file that is missing,
 damaged or made for other source, and a folder that cannot be written, mean compiling as without a cache. Only files of this kit
 folder are cached, and only in a folder named session-master-kit (not in site-packages). Nothing is written next to a source file.
+The package `smk` of this folder is found by PackageFinder (install() puts it on sys.meta_path) and cached the same way; it is the same
+for every script of the process, and a process holds one package: the first kit folder that calls install() owns the name `smk`.
 Python's -B flag does not switch the cache off: it is about __pycache__ folders, and Apple's /usr/bin/python3 always has it set.
 Keep this file small: it is the one kit module that is compiled at every start.
 """
@@ -85,13 +87,70 @@ def spec(name, path):
 	return importlib.util.spec_from_file_location(name, path, loader=_Loader(name, path))
 
 
-def load(name, path, shared=False):
-	"""Run the Python file PATH as module NAME and return it; SHARED keeps one instance per process in sys.modules."""
+def load(name, path, shared=False, attrs=None):
+	"""Run the Python file PATH as module NAME and return it; SHARED keeps one instance per process in sys.modules; ATTRS are set on the module before it runs."""
 	if shared and name in sys.modules:
 		return sys.modules[name]
 	sp = spec(name, path)
 	mod = importlib.util.module_from_spec(sp)
+	for key, value in (attrs or {}).items():
+		setattr(mod, key, value)
 	if shared:
 		sys.modules[name] = mod
 	sp.loader.exec_module(mod)
-	return mod
+	if hasattr(mod, "attach_facade"):	# master.py: the module object is known only here
+		mod.attach_facade(mod)
+	return sys.modules.get(name, mod) if shared else mod	# a module that replaces itself in sys.modules (a re-export file) hands out its target
+
+
+def providers(kit=None):
+	"""The provider registry (providers/__init__.py) of the kit folder KIT (default: this folder): run once per process, whoever asks."""
+	prev, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+	try:
+		kit = kit or KIT_DIR
+		return load("session_master_providers:" + kit, os.path.join(kit, "providers", "__init__.py"), shared=True)
+	finally:
+		sys.dont_write_bytecode = prev
+
+
+class PackageFinder:
+	"""Finds the modules of the package smk in the kit folder KIT and gives them the loader with the compiled-code cache."""
+
+	def __init__(self, kit):
+		"""Search for modules under the supplied kit directory."""
+		self.kit = kit
+
+	def find_spec(self, name, path=None, target=None):
+		"""Spec of the module NAME when it is smk or below, else None."""
+		if name != "smk" and not name.startswith("smk."):
+			return None
+		base = os.path.join(self.kit, *name.split("."))
+		init = os.path.join(base, "__init__.py")
+		if os.path.isfile(init):
+			return importlib.util.spec_from_file_location(name, init, loader=_Loader(name, init), submodule_search_locations=[base])
+		return spec(name, base + ".py") if os.path.isfile(base + ".py") else None
+
+
+def install():
+	"""Make `import smk...` work in this process with the package of this folder. A process holds one package: when the finder of another
+	folder is in place and that folder still has its package, it stays."""
+	for finder in sys.meta_path:
+		if type(finder).__name__ == "PackageFinder":	# another copy of this file has its own class
+			if finder.kit == KIT_DIR or "smk" in sys.modules or os.path.isfile(os.path.join(finder.kit, "smk", "__init__.py")):
+				return
+			sys.meta_path.remove(finder)	# its folder is gone
+			break
+	sys.meta_path.insert(0, PackageFinder(KIT_DIR))
+
+
+def claim(prefix):
+	"""Make the modules of the package PREFIX (such as "smk.dashboard") come from this folder: modules of the package loaded from another
+	folder are dropped and this folder's finder goes first. A process of one kit folder never needs this."""
+	own = os.path.join(KIT_DIR, "smk")
+	for name in [n for n in sys.modules if n == prefix or n.startswith(prefix + ".")]:
+		if not (getattr(sys.modules[name], "__file__", None) or "").startswith(own + os.sep):
+			del sys.modules[name]
+	for finder in sys.meta_path:
+		if type(finder).__name__ == "PackageFinder" and finder.kit == KIT_DIR:
+			return
+	sys.meta_path.insert(0, PackageFinder(KIT_DIR))

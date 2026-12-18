@@ -5,6 +5,9 @@ Usage: python3 -I test-kit-provider-quota-edge.py [KIT_ROOT]"""
 import atexit
 import contextlib, importlib.util, io, json, os, shutil, sys, tempfile, time, unittest
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 TMP = tempfile.mkdtemp(prefix="kitquotaedge-")
@@ -15,10 +18,7 @@ os.makedirs(os.path.join(TMP, "nobin"))
 os.environ["PATH"] = os.path.join(TMP, "nobin")	# no provider CLI (codex, agy) is found, so nothing live is probed
 os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(TMP, "claude")
 os.environ["GEMINI_HOME"] = os.path.join(TMP, "gemini")
-spec = importlib.util.spec_from_file_location("kit_provider_quota_edge", str(ROOT / "session-master-kit" / "provider_quota.py"))
-Q = importlib.util.module_from_spec(spec)
-sys.modules["kit_provider_quota_edge"] = Q
-spec.loader.exec_module(Q)
+Q = tkit.load_path("kit_provider_quota_edge", tkit.kit_path("provider_quota", root=ROOT), register=True)
 
 
 def tearDownModule():

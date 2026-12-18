@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """Tests for the dashboard savings panel note when guard advisories are missing."""
-import importlib.util
 import os
 import sys
 import unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 KIT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "..", "session-master-kit")
 sys.path.insert(0, KIT)
 sys.dont_write_bytecode = True
-_spec = importlib.util.spec_from_file_location("dashboard_render_t", os.path.join(KIT, "dashboard_render.py"))
-R = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(R)
+R = tkit.load_path("dashboard_render_t", tkit.kit_path("dashboard_render", folder=KIT))
 
 
 class SavingsNote(unittest.TestCase):

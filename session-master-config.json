@@ -235,6 +235,13 @@
 	// stays that long (default 24).
 	work_sweep: { enabled: true, interval_hours: 24, grace_hours: 24 },
 
+	// ---- System optimisations at the session start (`optimize --list`) ---------------------------------------------------
+
+	// Off unless enabled (or answered with yes in `setup`). Touches only the work and copies folders: cache tag file, Time Machine
+	// exclusion (macOS), not-indexed attribute (Windows), disk-space warning. disabled: item names to leave out, for example ["disk"].
+	// disk_warn_pct / disk_warn_gb: warn under this percentage or number of gigabytes free (defaults 10 and 20).
+	// system_optimisations: { enabled: true, disabled: [], disk_warn_pct: 10, disk_warn_gb: 20 },
+
 	// Providers that get a takeover skill file from `install`, for example ["claude", "gpt"]. Not set: all of them at the first
 	// install; later only the files that are still there are refreshed.
 	// takeover_skills: ["claude"],

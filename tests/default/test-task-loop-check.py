@@ -1,6 +1,5 @@
 """Isolated task-loop-check command tests, without provider or process probes."""
 import contextlib
-import importlib.util
 import io
 import json
 import os
@@ -13,6 +12,9 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 os.environ.pop("MASTER_TASKS_FILE", None)	# the fixtures write their own docs/open-tasks.md (tests/test-kit.sh sets this variable)
 
@@ -22,10 +24,7 @@ def load(name):
 	path = kit / (name + ".py")
 	if not path.is_file():
 		path = kit / name / "__init__.py"	# a package such as providers/
-	spec = importlib.util.spec_from_file_location(name, path)
-	module = importlib.util.module_from_spec(spec)
-	spec.loader.exec_module(module)
-	return module
+	return tkit.load_path(name, path)
 
 
 def setUpModule():
@@ -36,10 +35,7 @@ def setUpModule():
 	root = Path(__file__).resolve().parents[2]
 	kit = Path(tmp.name) / "session-master-kit"
 	(kit / "plugins").mkdir(parents=True)
-	spec = importlib.util.spec_from_file_location("kitcopy", root / "tests" / "kitcopy.py")
-	kitcopy = importlib.util.module_from_spec(spec)
-	spec.loader.exec_module(kitcopy)
-	kitcopy.copy_kit(str(kit))	# the whole kit tree (a new module or providers/<name>.py needs no test edit)
+	tkit.copy_kit(str(kit))	# the whole kit tree (a new module or providers/<name>.py needs no test edit)
 	shutil.copy(root / "examples/plugins/task_progress.py", kit / "plugins")
 	tp = load("plugins/task_progress")
 	providers = load("providers")

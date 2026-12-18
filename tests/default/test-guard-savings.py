@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Offline tests for guard telemetry. Copies kit scripts and assets into a disposable project."""
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -9,6 +8,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 
 KIT = Path(__file__).resolve().parents[2] / "session-master-kit"
@@ -23,10 +25,7 @@ class GuardSavings(unittest.TestCase):
         self.root = Path(tmp.name)
         self.kit = self.root / "session-master-kit"
         self.kit.mkdir()
-        spec = importlib.util.spec_from_file_location("kitcopy", Path(__file__).resolve().parents[1] / "kitcopy.py")
-        kitcopy = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(kitcopy)
-        kitcopy.copy_kit(str(self.kit), str(KIT))	# the whole kit tree (scripts, providers/, assets/, templates/)
+        tkit.copy_kit(str(self.kit), str(KIT))	# the whole kit tree (scripts, providers/, assets/, templates/)
         self.env = dict(PATH=os.environ["PATH"], HOME=tmp.name, USERPROFILE=tmp.name, MASTER_NO_STATS="1",
                         SESSION_MASTER_DIR=tmp.name + "/state", CLAUDE_RAG_DIR=tmp.name + "/rag",
                         CONTEXT_CAP_TOKENS="100", REREAD_GUARD_THRESHOLD="2",

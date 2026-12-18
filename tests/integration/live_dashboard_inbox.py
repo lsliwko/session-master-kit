@@ -13,6 +13,9 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
@@ -21,15 +24,9 @@ KIT = os.path.join(SRC, "session-master-kit")
 T = tempfile.mkdtemp(prefix="kitdashinbox-")
 atexit.register(shutil.rmtree, T, ignore_errors=True)
 P = os.path.join(T, "proj")
-fails = 0
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 ENV = dict(os.environ, CLAUDE_PROJECT_DIR=P, SESSION_MASTER_PROJECT_DIR=P, CLAUDE_MASTER_DIR=os.path.join(T, "state"),
@@ -147,5 +144,5 @@ finally:
 		proc.kill()
 		proc.wait()
 
-print("FAILED: %d" % fails if fails else "all inbox dialog checks passed")
-sys.exit(1 if fails else 0)
+print("FAILED: %d" % tkit.failures() if tkit.failures() else "all inbox dialog checks passed")
+sys.exit(1 if tkit.failures() else 0)

@@ -15,6 +15,9 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
@@ -59,14 +62,9 @@ DAY = 86400
 REAL = time.time()
 NOW = REAL + 3 * DAY	# the parts see a clock three days ahead, so everything made here is old unless `fresh` touches it
 CONF = {"log_max_mb": 0.001, "log_keep": 3, "temp_days": 2, "state_days": 30}
-fails = 0
 
 
-def ok(cond, what, extra=""):
-	"""Print a PASS or FAIL line for COND."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what + ("" if cond else "\n" + str(extra)))
-	fails += 0 if cond else 1
+ok = tkit.ok
 
 
 def put(path, text="x"):
@@ -139,7 +137,7 @@ for dp, _dn, fn in os.walk(os.path.join(SRC, "session-master-kit")):
 			bare += [n + ": " + x for x in re.findall(r".*(?:mkdtemp|TemporaryDirectory)\(.*", text) if "def temp_folder" not in x]
 # platform_compat is loaded by providers and must stay independent. Its restart folder belongs to the project state.
 restart_call = 'platform_compat.py: \twith tempfile.TemporaryDirectory(prefix="dashboard-restart-", dir=state) as tmp:'
-ok(bare.count(restart_call) == 1 and sorted(x.split(":")[0] for x in bare if x != restart_call) == ["__init__.py", "helper_llm.py"],
+ok(bare.count(restart_call) == 1 and sorted(x.split(":")[0] for x in bare if x != restart_call) == ["folders.py", "helper_llm.py"],
    "the kit uses providers.temp_folder except for the standalone helper and the state-local restart handoff", bare)
 
 # ---- temp: what goes and what stays ----
@@ -313,7 +311,7 @@ tempfile.tempdir = TMP
 # ---- the project records its path ----
 ENV = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_MASTER_DIR", "SESSION_MASTER_DIR")}
 for _ in range(2):
-	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "master.py"), "claim", "tester"], env=ENV, cwd=P, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+	r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT), "claim", "tester"], env=ENV, cwd=P, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
 rec = F._load(os.path.join(SR, "proj", m.P.OWNER_FILE))
 ok(rec == {"path": os.path.realpath(P)}, "claim records the project folder in its default state folder", (rec, r.stdout))
 
@@ -460,12 +458,12 @@ put(m.PROCS, "{damaged")
 acts, warns = F.part_stale(CONF, False, NOW)
 ok(open(m.PROCS).read() == "{damaged", "a damaged registry is left as it is", (acts, warns))
 os.remove(m.PROCS)
-row = {"pid": 999999, "ppid": 1, "cmd": "python3 -I %s run" % os.path.join(KIT, "index-watch.py"), "start": "x", "age": 7200}
+row = {"pid": 999999, "ppid": 1, "cmd": "python3 -I %s run" % tkit.kit_path("index-watch", folder=KIT), "start": "x", "age": 7200}
 blind, m.proc_rows = m.proc_rows, lambda: [row, dict(row, pid=999998, age=10), dict(row, pid=999997, cmd=row["cmd"].replace("index-watch", "dashboard")), dict(row, pid=999996, cmd="python3 other.py")]
 ok(F._ownerless_processes() == [999999], "a long-running kit script without parent and record is reported; young ones, dashboards and other programs are not", F._ownerless_processes())
 put(INDEX, {"pid": 999999})
 ok(F._ownerless_processes() == [], "a recorded kit process is not reported")
 m.proc_rows = blind
 
-print("ALL PASS" if not fails else "%d FAILED" % fails)
-sys.exit(1 if fails else 0)
+print("ALL PASS" if not tkit.failures() else "%d FAILED" % tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

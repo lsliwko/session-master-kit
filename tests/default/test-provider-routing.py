@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Isolated model routing, role limits and OpenCode metadata regressions."""
 import contextlib
-import importlib.util
 import io
 import json
 import os
@@ -11,16 +10,17 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 KIT = Path(__file__).resolve().parents[2] / "session-master-kit"
 
 
 def load(name):
     """Import the kit module NAME from its file."""
-    spec = importlib.util.spec_from_file_location("fixture_" + name, KIT / (name + ".py"))
-    obj = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(obj)
-    return obj
+    return tkit.load_path("fixture_" + name, KIT / (name + ".py"))
 
 
 class TestRouting(unittest.TestCase):
@@ -109,9 +109,9 @@ class TestRouting(unittest.TestCase):
             m.brief("normal", provider="claude", register=False)
             self.assertIn("MODEL: sonnet", (self.root / "briefs/normal.md").read_text())
             for model in ("top", "deep", "opus", "fable", "claude-opus-4"):
-                with self.assertRaises(SystemExit):
+                with self.assertRaises(m.KitError):
                     m.brief("denied", model=model, provider="claude", tasks=[1])
-            with self.assertRaises(SystemExit):
+            with self.assertRaises(m.KitError):
                 m.brief("denied", model="top", provider="gpt", tasks=[1,2], reason=reason)
             self.assertEqual(len(path.read_text().splitlines()), 1)
             for model in ("mid", "gpt-6.2-sol"):
@@ -121,7 +121,7 @@ class TestRouting(unittest.TestCase):
                 self.assertIn("MODEL: gpt-6.2-sol", brief)
                 self.assertNotIn("MODEL: gpt-6.2-sol (reason:", brief)
             for model in ("top", "deep", "gpt-6.3-astra"):
-                with self.subTest(model=model), self.assertRaisesRegex(SystemExit, "--model-reason"):
+                with self.subTest(model=model), self.assertRaisesRegex(m.KitError, "--model-reason"):
                     m.brief("denied", model=model, provider="gpt", tasks=[1])
             for tier in ("top", "deep"):
                 m.brief("design-" + tier, model=tier, provider="gpt", tasks=[1], reason=reason)

@@ -2,7 +2,6 @@
 """Per-model context limits and compaction safety: the limit formula on a fixture statistics ledger, `master.py context-tune`, the
 main-context hook at and below the limits per provider, the Claude Code auto-compact window, and the master state written before a
 compaction and added back after it. Usage: python3 test-kit-compact.py [KIT_PROJECT_ROOT] [-v]"""
-import importlib.util
 import json
 import os
 import shutil
@@ -11,6 +10,9 @@ import sys
 import tempfile
 import time
 import unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
@@ -20,15 +22,11 @@ KIT = os.path.join(ROOT, "session-master-kit")
 
 def load(name, path):
 	"""Import the Python file `path` as module `name` and return it."""
-	spec = importlib.util.spec_from_file_location(name, path)
-	mod = importlib.util.module_from_spec(spec)
-	sys.modules[name] = mod
-	spec.loader.exec_module(mod)
-	return mod
+	return tkit.load_path(name, path, register=True)
 
 
-T = load("kitcompact_tuning", os.path.join(KIT, "context_tuning.py"))
-P = load("kitcompact_providers", os.path.join(KIT, "providers", "__init__.py"))
+T = load("kitcompact_tuning", tkit.kit_path("context_tuning", folder=KIT))
+P = load("kitcompact_providers", tkit.kit_path("providers", folder=KIT))
 
 
 def scrubbed_env(**extra):
@@ -343,7 +341,7 @@ class StartRequests(unittest.TestCase):
 
 	def test_first_twenty_requests_recorded(self):
 		"""A 25-request Claude transcript -> start_requests holds the first 20 [input, cache_read, cache_creation, output]."""
-		S = load("kitcompact_stats", os.path.join(KIT, "session-stats.py"))
+		S = load("kitcompact_stats", tkit.kit_path("session-stats", folder=KIT))
 		with tempfile.TemporaryDirectory() as d:
 			p = os.path.join(d, "s.jsonl")
 			with open(p, "w") as f:
@@ -373,8 +371,7 @@ class Project(unittest.TestCase):
 		self.addCleanup(shutil.rmtree, self.tmp, True)
 		self.proj = os.path.join(self.tmp, "proj")
 		os.makedirs(os.path.join(self.proj, "docs", "agent-status"))
-		shutil.copytree(KIT, os.path.join(self.proj, "session-master-kit"),
-		                ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "plugins", "briefs", ".state", "session-master-config.json"))
+		tkit.copy_kit(os.path.join(self.proj, "session-master-kit"), KIT, skip=(".git", "__pycache__", ".DS_Store", "plugins", "briefs", ".state", "session-master-config.json", ))
 		if self.CONFIG is not None:
 			with open(os.path.join(self.proj, "session-master-kit", "session-master-config.json"), "w") as f:
 				json.dump(self.CONFIG, f)

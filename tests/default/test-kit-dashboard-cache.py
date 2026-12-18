@@ -5,13 +5,15 @@ Covered: a changed file gives new data on the next read (also the same size with
 mutates its result does not change the cache, the minute bucket of the 24 h / 7 d windows rolls over, two threads, a failing key
 falls back to computing, and the snapshot with the cache equals the snapshot without it (fixture project, live fields excluded).
 Usage: python3 test-kit-dashboard-cache.py KIT_PROJECT_ROOT"""
-import importlib.util
 import json
 import os
 import sys
 import tempfile
 import threading
 import time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 os.environ.setdefault("DASHFIX_PLUGINS", "")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -26,9 +28,7 @@ def dash():
 		F.build()
 		os.environ.update(F.ENV)
 		sys.path.insert(0, F.KIT)
-		spec = importlib.util.spec_from_file_location("dash_cache_test", F.DASH)
-		mod = importlib.util.module_from_spec(spec)
-		spec.loader.exec_module(mod)
+		mod = tkit.load_path("dash_cache_test", F.DASH)
 		_D.append(mod)
 	return _D[0]
 
@@ -148,16 +148,17 @@ def test_ledger_invalidates_both_snapshots():
 	d = dash()
 	api = d._load("dashboard_api_v2")
 	api.bind(vars(d))
+	from smk.dashboard import shared
 	with tempfile.TemporaryDirectory() as tmp, mock.patch.object(api, "time") as clock, \
-	     mock.patch.object(d.M, "ledger_path", return_value=os.path.join(tmp, "ledger.jsonl")), \
+	     mock.patch.object(shared.ledger, "ledger_path", return_value=os.path.join(tmp, "ledger.jsonl")), \
 	     mock.patch.object(d, "live_snapshot", side_effect=[{"id": 1}, {"id": 3}]) as live, \
 	     mock.patch.object(d, "shared_snapshot", side_effect=[{"id": 2}, {"id": 4}]) as full:
 		clock.time.return_value = 100
 		assert api._live_snapshot() == api._live_snapshot() == {"id": 1}
-		with open(d.M.ledger_path(), "w") as f:
+		with open(shared.ledger.ledger_path(), "w") as f:
 			f.write("{}\n")
 		assert api._snapshot() == api._live_snapshot() == {"id": 2}
-		with open(d.M.ledger_path(), "a") as f:
+		with open(shared.ledger.ledger_path(), "a") as f:
 			f.write("{}\n")
 		assert api._live_snapshot() == {"id": 3}
 		assert api._snapshot()["id"] == 3

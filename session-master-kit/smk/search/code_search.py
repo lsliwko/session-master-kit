@@ -1,0 +1,996 @@
+#!/usr/bin/env python3
+"""code-search: local code index (SQLite FTS5 + small call/hierarchy graph, stdlib only, no server, no network unless the optional
+helper LLM reranks `q` results: "helper_llm" in the configuration, off by default, see helper_llm.py; keyword order is the fallback).
+Part of the session-master kit 9.2.0. Generic: works in any repo; project specifics come from configuration, not code.
+
+Per symbol (class, method, ctor, field, function): file:line, signature, 1-line doc comment. Graph: caller -> callee NAME (no type
+resolution: a name match, so common names are noisy), class -> superclass/interfaces, `X.TYPE`-style uses, optional data-file refs.
+Readers index declarations, calls and structured entries. Python uses AST with declaration recovery on syntax errors.
+
+  code-search.py index [--root DIR] [--config FILE]   incremental by file mtime
+  code-search.py q "text" [-k 12] [--code|--data] [--helper|--no-helper]   symbols matching words (camelCase split, BM25; name > owner > doc)
+  code-search.py def NAME [--code|--data]             definitions (`Owner.name` narrows)
+  code-search.py show NAME [--pick N] [--lines 120]    source behind a definition (lists choices if ambiguous)
+  code-search.py refs NAME [-n N]                     literal references grouped as defined, set, tested and used
+  code-search.py outline CLASS|FILE [REGEX]           members of a class (or the entries of a data file): line, signature (instead of reading the file)
+  code-search.py callers NAME [-n 30] [--module P]    methods that call NAME (by name), file:line of the call
+  code-search.py callees SYMBOL [-n 40]               names called from a method / class (`Owner.method` or `method`)
+  code-search.py uses TYPE [-n 30]                    `TYPE.TYPE` / `new TYPE(` / `TYPE.member` uses + data-file refs naming TYPE
+  code-search.py hier CLASS                           superclass chain, interfaces, direct subclasses/implementors
+  code-search.py stats
+
+Every query subcommand first runs a quiet incremental index when the last one is older than 15 s (same root as the last `index`;
+`--no-index` skips it). `index-watch.py` keeps the index fresh in the background (every 10 s); its rounds set
+SMK_SEARCH_NO_METRICS=1 so they write no query metrics. Run `index` once. CLI refresh applies schema and path-pattern changes.
+
+Root: --root, else $SESSION_MASTER_PROJECT_DIR or a provider alias, else the nearest directory with .git or a project-local provider folder, else the current directory.
+Indexing the home directory or one of its ancestors requires --force-root.
+Configuration (optional): <project>/session-master-kit/session-master-config.json (or .claude/session-master-config.json) "code_search" (or --config
+FILE with the same keys, or the object itself):
+  "roots":              ["."]            folders (globs, relative to the root) to scan, e.g. ["services/*/src", "lib"]
+  "extensions":         [".java", ".py", ".ts", ...]   legacy file types; default includes common code and data formats
+  "include_patterns":   ["^src/.*", "[Mm]akefile$"]    regexes on project-relative paths; replaces extensions and include_regex
+  "exclude_patterns":   ["^generated/"]               regexes on project-relative paths, added to exclude_regex and built-in exclusions
+  "max_bytes":          2000000                        maximum bytes per source file
+  "exclude_dirs":       ["node_modules", ".git", "build", ...]   directory NAMES never entered (default list: build/vendor/VCS/IDE dirs)
+  "exclude_regex":      ["generated/"]   regexes on the relative path (forward slashes); matching files are skipped
+  "include_regex":      []               legacy filter applied with extensions
+  "skip_fts_owners":    ["Strings"]      field symbols of these classes stay out of `q` (e.g. thousands of constants); `def` still finds them
+  "data_files":         {"include_regex": "\\.xml$", "exclude_regex": "", "roots": ["."], "ref_regex": "<[\\w-]*attribute[\\w-]*\\b[^>]*>\\s*([A-Z]\\w*)"}
+                        optional: scan non-code files and record every first capture group as a reference (shown by `uses TYPE`)
+  "data_entries":      {"extensions": [".xml", ".properties", ".json", ".yaml"], "xml": {"elements": [{"tag": "item", "name_attr": "id"}]}}
+                        optional (off unless the key is present): index data files as key/value ENTRIES (`dent` + FTS `dfts`, separate from code
+                        symbols): XML (one entry per file + one per configured element), .properties, JSON/JSON5, YAML. `q` and `def`
+                        also search them (`--code` code only, `--data` data only), `outline FILE.xml` lists a file's entries. All keys: data_index.py.
+  "db":                 "path"           index file (default <state dir>/rag/code.sqlite)
+State dir = $SESSION_MASTER_DIR / $CLAUDE_MASTER_DIR / $GEMINI_MASTER_DIR / $CODEX_MASTER_DIR, else config "state_dir", else ~/.cache/claude-master/<project folder name> (the kit's state dir;
+$CODE_SEARCH_DB overrides the file).
+Run with `python3 -I`.
+"""
+import argparse, bisect, json, os, re, sqlite3, sys, time
+
+from smk.base.errors import KitError
+from smk import readers as READERS
+from smk.base import platform_compat as PC
+try:
+    import smk_kit_loader as _KL
+except ImportError:
+    import kit_loader as _KL
+
+KIT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+STOP = set("a an and are as at be by do does for from how i in is it of on or the to what when where which who why with my we our "
+           "you your can should this that there into use using need get".split())
+FRESH_SECONDS = 15  # queries run a quiet incremental index first when the last index is older than this (--no-index skips)
+SCHEMA = 3
+PATTERN_KEYS = ("include_patterns", "exclude_patterns")
+DEFAULT_EXCLUDE_DIRS = [".git", ".hg", ".svn", ".idea", ".vscode", ".gradle", "node_modules", "bower_components", "vendor", "third_party",
+                        "build", "dist", "out", "target", "bin", "obj", "__pycache__", ".venv", "venv", "env", ".tox", ".mypy_cache", ".cache",
+                        ".next", "coverage", "site-packages", "output", "outputs", "third-party", "vendors", "external", "deps"]
+CFG = {}
+ROOT = "."
+_DATA_MODULE = []
+
+
+_PROVIDERS_MODULE = []
+
+
+def _registry():
+    """Return the providers registry (providers/__init__.py in the kit folder), executed once per process and reused."""
+    if not _PROVIDERS_MODULE:
+        _PROVIDERS_MODULE.append(_KL.providers(KIT_DIR))
+    return _PROVIDERS_MODULE[0]
+
+
+DEFAULT_EXCLUDE_DIRS += [d for d in _registry().project_dirs() if d not in DEFAULT_EXCLUDE_DIRS]	# the hosts' own project folders (.claude, ...)
+
+
+PROJECTS = _registry().project_registry(KIT_DIR)
+if PROJECTS and __name__ == "__main__":
+    PROJECTS.search_cli(os.path.join(KIT_DIR, "code-search.py"), sys.argv)
+
+
+def find_project():
+    """Return the project root using the shared provider registry."""
+    return PROJECTS.folder(PROJECTS.current()) if PROJECTS else _registry().find_project()
+
+
+def main_repo(root):
+    """9.4.0: a git worktree (`.git` file "gitdir: <main>/.git/worktrees/<name>") maps to its main checkout, so agents started in a
+    worktree share the main project's index instead of building their own."""
+    if PROJECTS:
+        return root
+    try:
+        with open(os.path.join(root, ".git"), encoding="utf-8") as f:
+            g = f.read().strip()
+        if g.startswith("gitdir:"):
+            gd = os.path.normpath(os.path.join(root, g[7:].strip()))
+            parts = PC.posix_path(gd).split("/.git/worktrees/")
+            if len(parts) == 2:
+                return os.path.normpath(parts[0])
+    except OSError:
+        pass
+    return root
+
+
+def rag_dir(root):
+    """9.4.0: ONE index per project, shared by the master and every agent: $SESSION_MASTER_RAG_DIR (alias $CLAUDE_RAG_DIR), else <state dir>/rag; state dir =
+    $SESSION_MASTER_DIR (or a provider's *_MASTER_DIR) or ~/.cache/claude-master/<main checkout folder name> (worktrees resolve to the main checkout)."""
+    env = _registry().env_rag_dir()
+    if env:
+        return env
+    main = main_repo(root)
+    sd = project_config(main).get("state_dir")	# 10.0.0: config "state_dir"
+    st = _registry().state_dir(main, {"state_dir": sd})
+    return os.path.join(st, "rag")
+
+
+def _load_kit_config(project, kit_dir):
+    """Return the merged kit configuration (JSON5 allowed; session-master-config.json first) via providers/__init__.py in the kit folder.
+
+    The providers module is executed once per process and reused."""
+    try:
+        return _registry().load_config(project, kit_dir)
+    except Exception:
+        return {}
+
+
+def data_module():
+    """The data_index module next to this script (executed once per process, no bytecode written), or None when it cannot be loaded."""
+    import importlib.util
+    if not _DATA_MODULE:
+        prev = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec = _KL.spec("session_master_data_index", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_index.py"))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _DATA_MODULE.append(mod)
+        except Exception:
+            _DATA_MODULE.append(None)
+        finally:
+            sys.dont_write_bytecode = prev
+    return _DATA_MODULE[0]
+
+
+def data_cfg():
+    """Effective "data_entries" settings (see data_index.normalize), or None when the key is absent, disabled or the module is missing."""
+    m = data_module()
+    if m is None or "data_entries" not in CFG:
+        return None
+    return m.normalize(CFG["data_entries"])
+
+
+def parser_sig():
+    """Hash extraction sources so changed readers invalidate the index."""
+    import hashlib
+    h = hashlib.sha1()
+    folder = os.path.dirname(os.path.abspath(__file__))
+    package = os.path.join(KIT_DIR, "smk", "readers")
+    sources = [os.path.abspath(__file__), os.path.join(folder, "data_index.py")]
+    sources.extend(os.path.join(package, name) for name in sorted(os.listdir(package)) if name.endswith(".py"))
+    for p in sources:
+        try:
+            with open(p, "rb") as f:
+                h.update(f.read())
+        except OSError:
+            h.update(b"-")
+    return h.hexdigest()[:16]
+
+
+def project_config(root):
+    """10.0.0: <root>/.claude/session-master-config.json, then <root>/session-master-kit/session-master-config.json on top (that one wins per key)."""
+    if PROJECTS:
+        return PROJECTS.search_config(PROJECTS.current())
+    return _load_kit_config(root, os.path.join(root, "session-master-kit"))
+
+
+def load_config(root, cfg_file=None):
+    """Load the `code_search` settings from CFG_FILE, or from the project configuration when no file is given; sets CFG and ROOT."""
+    global CFG, ROOT
+    ROOT = root
+    CFG = {}
+    if not cfg_file:
+        CFG = project_config(root).get("code_search", {})
+        data_module().configure(READERS, data_cfg(), CFG.get("readers", []))
+        return
+    try:
+        with open(cfg_file, encoding="utf-8") as f:
+            d = json.load(f)
+        CFG = d.get("code_search", d)
+        data_module().configure(READERS, data_cfg(), CFG.get("readers", []))
+    except Exception:
+        raise KitError(f"cannot read config {cfg_file}", code=2)
+
+
+def db_path():
+    """Path of the code index database ($CODE_SEARCH_DB, the configured `db`, else code.sqlite in the shared rag folder); creates its folder."""
+    if PROJECTS and PROJECTS.current() != "home":
+        p = os.path.join(PROJECTS.index(PROJECTS.current()), "code.sqlite")
+    elif os.environ.get("CODE_SEARCH_DB"):
+        p = os.environ["CODE_SEARCH_DB"]
+    elif CFG.get("db"):
+        p = os.path.join(ROOT, CFG["db"])
+    else:
+        p = os.path.join(rag_dir(os.path.abspath(ROOT)), "code.sqlite")
+    os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+    return p
+
+
+def connect(create=True, timeout=30):
+    """Open the index database (WAL mode) and create its tables on first use."""
+    if not CFG and ROOT == ".":
+        load_config(find_project())
+    c = sqlite3.connect(db_path(), timeout=timeout)
+    # 9.4.0: one index shared by the master and all agents: WAL lets searches read while another agent re-indexes
+    c.execute("pragma journal_mode=wal")
+    c.executescript("""
+    create table if not exists files(path text primary key, mtime real, kind text);
+    create table if not exists sym(id integer primary key, path text, module text, line int, kind text, name text, owner text, sig text, doc text);
+    create index if not exists sym_name on sym(name);
+    create index if not exists sym_owner on sym(owner);
+    create index if not exists sym_path on sym(path);
+    create table if not exists cls(sym int, name text, path text, super text, ifaces text);
+    create index if not exists cls_name on cls(name);
+    create index if not exists cls_super on cls(super);
+    create table if not exists ref(kind text, name text, caller int, path text, line int);
+    create index if not exists ref_name on ref(name, kind);
+    create index if not exists ref_path on ref(path);
+    create index if not exists ref_caller on ref(caller);
+    create table if not exists meta(k text primary key, v text);
+    create virtual table if not exists fts using fts5(name, owner, sig, doc, tokenize='unicode61');
+    create table if not exists dent(id integer primary key, path text, module text, line int, dkind text, ctype text, name text, owner text, sig text);
+    create index if not exists dent_lname on dent(lower(name));
+    create index if not exists dent_path on dent(path);
+    create virtual table if not exists dfts using fts5(name, owner, sig, text, tokenize='unicode61');
+    """)
+    c.executescript(data_module().SOURCE_SCHEMA)
+    return c
+
+
+def words(s):
+    """Split a camelCase or snake_case identifier into lower-case words."""
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", s)
+    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", s)
+    return s.lower().replace("_", " ")
+
+
+def module_of(rel):
+    """Module of a relative path: its first folder, or an empty string at the top level."""
+    return rel.split("/", 1)[0] if "/" in rel else ""
+
+
+def find_files(root):
+    """Discover each path once, with all of the parsers requested for it."""
+    m = data_module()
+    dirs = {d.lower() for d in CFG.get("exclude_dirs", DEFAULT_EXCLUDE_DIRS)} | {".git", ".hg", ".svn"}
+    excludes = m.source_excludes(CFG)
+    selection = m.source_selection(CFG)
+    roots = CFG.get("roots", ["."])
+    data = CFG.get("data_files") or {}
+    dc = data_cfg()
+    dsel = dinc = dexc = dcrefs = None
+    if data.get("ref_regex"):
+        dinc = m.compile_patterns(data, "include_regex", "code_search.data_files")
+        dexc = m.compile_patterns(data, "exclude_regex", "code_search.data_files")
+        dcrefs = m.compile_patterns(data, "ref_regex", "code_search.data_files")
+        if len(dcrefs) != 1 or not dcrefs[0].groups:
+            raise m.SearchConfigError("code_search.data_files.ref_regex must have a capture group")
+        dsel = {ext.lower() for ext in (data.get("extensions") or READERS.REFERENCE_EXTENSIONS)}
+    einc = m.compile_patterns(dc, "include_regex", "code_search.data_entries") if dc else []
+    eexc = m.compile_patterns(dc, "exclude_regex", "code_search.data_entries") if dc else []
+    files = {path: "code" for path in m.walk_sources(root, roots, selection, dirs, excludes)}
+    if dsel is not None:
+        for path in m.walk_sources(root, data.get("roots", roots), (dsel, (), dinc), dirs, excludes + dexc):
+            files[path] = files[path] + "+data" if path in files else "data"
+    if dc:
+        for path in m.walk_sources(root, dc["roots"] or roots, (set(dc["extensions"]), (), einc), dirs, excludes + eexc):
+            if m.wanted_name(path, dc):
+                files[path] = files[path] + "+dent" if path in files else "dent"
+    return files.items()
+
+
+def drop(c, rel):
+    """Delete the symbols, classes, references and index rows of the file REL."""
+    ids = [r[0] for r in c.execute("select id from sym where path=?", (rel,))]
+    c.executemany("delete from fts where rowid=?", [(i,) for i in ids])
+    c.execute("delete from cls where path=?", (rel,))
+    c.execute("delete from ref where path=?", (rel,))
+    c.execute("delete from sym where path=?", (rel,))
+    c.execute("delete from dfts where rowid in (select id from dent where path=?)", (rel,))
+    c.execute("delete from dent where path=?", (rel,))
+    data_module().drop_source_lines(c, rel)
+
+
+def store_file(c, rel, result):
+    """Map file-local definition numbers to SQLite ids and write the graph."""
+    mod = module_of(rel)
+    ids = {}
+    for key, s in enumerate(result.definitions):
+        cur = c.execute("insert into sym(path,module,line,kind,name,owner,sig,doc) values(?,?,?,?,?,?,?,?)",
+                        (rel, mod, s.line, s.kind, s.name, s.owner, s.signature, s.doc))
+        ids[key] = cur.lastrowid
+        if s.owner in CFG.get("skip_fts_owners", []) and s.kind == "field":
+            continue  # e.g. thousands of string constants would swamp every free-text query; `def NAME` still finds them
+        if s.doc_only:
+            continue
+        c.execute("insert into fts(rowid,name,owner,sig,doc) values(?,?,?,?,?)",
+                  (cur.lastrowid, s.name.lower() + " " + words(s.name), words(s.owner) + " " + s.owner.lower(),
+                   words(s.signature), s.doc))
+    c.executemany("insert into cls values(?,?,?,?,?)",
+                  ((ids[h.key], result.definitions[h.key].name, rel, h.parent, ",".join(h.interfaces))
+                   for h in result.hierarchy))
+    c.executemany("insert into ref values(?,?,?,?,?)",
+                  ((r.kind, r.name, ids.get(r.caller), rel, r.line) for r in result.references))
+    return len(result.definitions)
+
+
+def store_data(c, rel, src):
+    """Store the references found in a data file by the configured `ref_regex`; returns their count."""
+    rx = re.compile(CFG.get("data_files", {}).get("ref_regex", ""))
+    n = 0
+    for m in rx.finditer(src):
+        c.execute("insert into ref values('xml',?,NULL,?,?)", (m.group(1), rel, src.count("\n", 0, m.start()) + 1))
+        n += 1
+    return n
+
+
+def store_entries(c, rel, entries):
+    """Map structured reader records to the data and full-text tables."""
+    m = data_module()
+    mod = module_of(rel)
+    n = 0
+    for e in entries:
+        cur = c.execute("insert into dent(path,module,line,dkind,ctype,name,owner,sig) values(?,?,?,?,?,?,?,?)",
+                        (rel, mod, e.line, e.format, e.kind, e.name, e.owner, e.signature))
+        c.execute("insert into dfts(rowid,name,owner,sig,text) values(?,?,?,?,?)",
+                  (cur.lastrowid, e.name.lower() + " " + m.words_of(e.name), m.words_of(e.owner) + " " + e.owner.lower(),
+                   m.words_of(e.signature), e.text))
+        n += 1
+    return n
+
+
+def index_signature():
+    """Signature of the index schema and the loaded configuration; a change of it forces a full re-read on the next `index`."""
+    return json.dumps(CFG, sort_keys=True) + "|" + str(SCHEMA)
+
+
+def stored_config(signature):
+    """Split a stored `json|version` settings signature into (settings, version); returns (None, None) when it is malformed."""
+    try:
+        value, version = (signature or "").rsplit("|", 1)
+        return json.loads(value), int(version)
+    except (ValueError, TypeError):
+        return None, None
+
+
+def content_settings(settings):
+    """Return the settings without the path-membership keys, so a change to those alone keeps the indexed content rows."""
+    # These two filters only change path membership. Keep rows for files that still match.
+    return {key: value for key, value in settings.items() if key not in PATTERN_KEYS}
+
+
+def cmd_index(a, quiet=False, paths=None, allow_path=None, timeout=30):
+    """Index changed files, optionally restricted to PATHS. Only a full scan advances last_index."""
+    root = os.path.abspath(a.root or main_repo(find_project()))	# 9.4.0: a worktree agent refreshes the shared main index
+    if PROJECTS and os.path.realpath(root) != find_project():
+        raise KitError("index root must match the selected project")
+    force_root = getattr(a, "force_root", False)
+    if not force_root and _registry().is_home_or_parent(root):
+        raise KitError(f"refused: {root} is the home directory or one of its ancestors. Pass --force-root to index it.", code=2)
+    load_config(root, a.config)
+    from contextlib import closing
+    m = data_module()
+    limit = m.source_limit(CFG)
+    files = find_files(root)  # Validate patterns even if the index is empty or the scan is partial.
+    with closing(connect(timeout=timeout)) as c:
+        return _index_files(c, a, root, force_root, quiet, paths, allow_path, files, limit)
+
+
+def _index_files(c, a, root, force_root, quiet, paths, allow_path, files, limit):
+    """Apply a full or partial update in one write transaction."""
+    c.execute("begin immediate")
+    # 9.4.0: the shared index belongs to one root; indexing another folder into it would drop every file of the project (a test
+    # with a temp repo once replaced a whole project index this way)
+    had = c.execute("select v from meta where k='root'").fetchone()
+    if had and os.path.normcase(os.path.realpath(had[0])) != os.path.normcase(os.path.realpath(root)) and not force_root:
+        raise KitError(f"refused: the shared index {db_path()} belongs to {had[0]}, not {root}. Index that project, set SESSION_MASTER_RAG_DIR "
+              f"(or CODE_SEARCH_DB) for a separate index, or pass --force-root to replace it.", code=2)
+    c.execute("insert or replace into meta values('root', ?)", (root,))
+    t0 = time.time()
+    sig = index_signature()
+    old = (c.execute("select v from meta where k='config'").fetchone() or (None,))[0]
+    old_cfg, version = stored_config(old)
+    psig = parser_sig()
+    parser_changed = (c.execute("select v from meta where k='parser_sig'").fetchone() or [None])[0] != psig
+    if paths is not None and (old != sig or parser_changed):
+        raise ValueError("full scan required after a configuration or parser change")
+    if old and (version != SCHEMA or content_settings(old_cfg) != content_settings(CFG)
+                or (had and os.path.normcase(os.path.realpath(had[0])) != os.path.normcase(os.path.realpath(root)))):
+        for t in ("files", "sym", "cls", "ref", "fts", "dent", "dfts", "source_span", "source_fts"):
+            c.execute("delete from " + t)
+    c.execute("insert or replace into meta values('config', ?)", (sig,))
+    if paths is None:
+        c.execute("insert or replace into meta values('config_file', ?)", (os.path.abspath(a.config) if a.config else "",))
+    known = {path: (mtime, kind) for path, mtime, kind in c.execute("select path, mtime, kind from files")}
+    known_all = set(known)
+    if parser_changed:
+        known = {}  # parser code changed: re-parse every file once (unchanged mtimes would keep rows of the old parser)
+    files = list(files)
+    if paths is not None:
+        files = [(f, kind) for f, kind in files if f in paths]
+        known_all.intersection_update(paths)
+    dc = data_cfg()
+    nf = ns = 0
+    reused = 0
+    cur = set()
+    m = data_module()
+    skipped = 0
+    for rel, kind in files:
+        if allow_path and not allow_path(rel):
+            continue
+        path = os.path.join(root, rel)
+        try:
+            stat = os.stat(path)
+        except OSError:
+            continue
+        if stat.st_size > limit:
+            skipped += 1
+            continue
+        cur.add(rel)
+        mt = stat.st_mtime
+        old_file = known.get(rel)
+        if old_file and old_file[0] == mt and old_file[1].replace("dentbad", "dent").replace("dentbig", "dent") == kind:
+            reused += 1
+            continue
+        drop(c, rel)
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read(limit + 1)
+        except OSError:
+            cur.remove(rel)
+            continue
+        if len(raw) > limit or b"\0" in raw:
+            cur.remove(rel)
+            continue
+        src = m.decode_source(raw, rel)
+        reader = m.registry.source(rel)
+        source = READERS.Source(rel, src, raw)
+        if "code" in kind and reader.ROLE == "code":
+            try:
+                result = reader.parse(source)
+            except Exception as error:
+                print("parse error", rel, error, file=sys.stderr)
+            else:
+                ns += store_file(c, rel, result)
+        if "data" in kind:
+            ns += store_data(c, rel, src)
+        if reader.INDEX_LINES:
+            m.store_source_lines(c, rel, src)
+        if "dent" in kind:
+            if len(raw) > dc["max_bytes"]:
+                kind = kind.replace("dent", "dentbig")
+            else:
+                try:
+                    result = m.registry.entries(rel).parse(source, READERS.Options(dc["sig_cap"]))
+                except Exception:
+                    kind = kind.replace("dent", "dentbad")
+                else:
+                    ns += store_entries(c, rel, result.data)
+        c.execute("insert or replace into files values(?,?,?)", (rel, mt, kind))
+        nf += 1
+    removed = known_all - cur
+    for rel in removed:
+        drop(c, rel)
+        c.execute("delete from files where path=?", (rel,))
+    c.execute("insert or replace into meta values('parser_sig', ?)", (psig,))
+    if paths is None:
+        c.execute("insert or replace into meta values('last_index', ?)", (str(time.time()),))
+    c.commit()
+    a.index_metrics = {"reused": reused, "changed": nf, "removed": len(removed)}
+    tot = c.execute("select count(*) from sym").fetchone()[0]
+    if quiet:
+        return
+    if dc:
+        kinds = [r[0] for r in c.execute("select kind from files")]
+        print(f"data {c.execute('select count(*) from dent').fetchone()[0]} entries from {sum('dent' in k for k in kinds)} files, "
+              f"{sum('dentbig' in k for k in kinds)} skipped (> {dc['max_bytes']} bytes), {sum('dentbad' in k for k in kinds)} unparsable")
+    if skipped:
+        print(f"{skipped} source files skipped (> {limit} bytes)")
+    print(f"indexed {nf}/{len(cur)} files changed, +{ns} symbols/refs, total {tot} symbols, {time.time()-t0:.1f}s, db {os.path.getsize(db_path())//1024//1024} MB")
+
+
+def fts_query(q):
+    """Turn a question into an OR query of its words and camelCase identifiers (stop words dropped)."""
+    terms = []
+    for w in re.findall(r"[A-Za-z0-9]+", q):
+        for p in words(w).split():
+            p = p.lower()
+            if p not in STOP and len(p) > 1 and p not in terms:
+                terms.append(p)
+        lw = w.lower()
+        if lw not in STOP and len(lw) > 3 and lw not in terms and re.search(r"[a-z][A-Z]", w):
+            terms.append(lw)
+    return " OR ".join('"%s"' % t for t in terms)
+
+
+def fmt(r):
+    """One output line of a symbol row: location, kind, owner.name, signature and first doc sentence."""
+    owner = (r["owner"] + ".") if r["owner"] else ""
+    return f"{r['path']}:{r['line']}  {r['kind'][0]} {owner}{r['name']}  {r['sig'][:110]}" + (f"  // {r['doc'][:90]}" if r["doc"] else "")
+
+
+def rows(c, sql, args=()):
+    """Run SQL and return the result rows as dicts."""
+    cur = c.execute(sql, args)
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+def _helper_setup(use):
+    """Return (helper module, helper settings, state dir, full config) when `q` may rerank with the helper LLM, else None.
+
+    USE is True (--helper), False (--no-helper) or None (the configuration decides). The helper module is only loaded when
+    "helper_llm" is configured or switched on by env.
+    """
+    if use is False:
+        return None
+    main = main_repo(os.path.abspath(ROOT))
+    conf = project_config(main)
+    if not (conf.get("helper_llm") or os.environ.get("SESSION_MASTER_HELPER_LLM")):
+        return None
+    import importlib.util
+    prev = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = _KL.spec("session_master_helper_llm", os.path.join(os.path.dirname(os.path.abspath(__file__)), "helper_llm.py"))
+        H = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(H)
+    except Exception:
+        return None
+    finally:
+        sys.dont_write_bytecode = prev
+    cfg = H.helper_config(conf, H.state_dir(main, conf))
+    if use:
+        cfg["search"] = True
+    if H.search_mode(cfg) is None:
+        return None
+    return H, cfg, H.state_dir(main, conf), conf
+
+
+def fmt_data(r):
+    """One output line of a data entry: location, kind/ctype, signature."""
+    return f"{r['path']}:{r['line']}  {r['dkind']}/{r['ctype']}  {r['sig'][:130]}"
+
+
+def data_q(c, text, k):
+    """Data entries matching the words of TEXT (all words first, any word when fewer than K): rows of `dent`, best first."""
+    fq = fts_query(text)
+    out = []
+    for fqq in (fq.replace(" OR ", " AND "), fq):
+        if not fqq or len(out) >= k:
+            continue
+        out = rows(c, "select d.*, bm25(dfts, 10.0, 3.0, 2.0, 1.0) sc from dfts join dent d on d.id=dfts.rowid where dfts match ? "
+                      "order by sc limit ?", (fqq, k))
+    return out
+
+
+def cmd_q(a, c=None):
+    """Print the symbols best matching the words of a.text (BM25, optionally reranked by the helper LLM), then matching data entries
+    (`--code` / `--data` restrict to one kind); return the count."""
+    c = c or ready(a)
+    fq = fts_query(a.text)
+    if not fq:
+        print("no terms")
+        return 0
+    only_data, only_code = getattr(a, "data", False), getattr(a, "code", False)
+    ds = [] if only_code else data_q(c, a.text, a.k if only_data else min(a.k, 6))
+    if only_data:
+        if not ds:
+            print("no match (run `index`?)")
+        for r in ds:
+            print(fmt_data(r))
+        return len(ds)
+    hs = _helper_setup(getattr(a, "helper", None))
+    pool = max(a.k, hs[1]["rerank_top_n"]) if hs else a.k
+    rs = rows(c, "select s.*, bm25(fts, 8.0, 3.0, 1.0, 2.0) sc from fts join sym s on s.id=fts.rowid where fts match ? "
+                 "order by sc + case s.kind when 'class' then -2 when 'field' then 1 else 0 end limit ?", (fq, pool))
+    if hs and len(rs) > 1:
+        H, cfg, state, _conf = hs
+        order, note = H.rerank(cfg, state, a.text, [H.code_symbol_text(r["kind"], r["owner"], r["name"], r["sig"], r["doc"]) for r in rs],
+                               tool="code-search")
+        if note:
+            print("(" + note + ")", file=sys.stderr)
+        if order:
+            rs = [rs[i] for i in order]
+    rs = rs[:a.k]
+    lines = data_module().search_source_lines(c, a.text, a.k - len(rs))
+    if not rs and not ds and not lines:
+        print("no match (run `index`?)")
+    for r in rs:
+        print(fmt(r))
+    if ds:
+        print(f"-- data ({len(ds)}; --data for data only, --code for code only) --")
+        for r in ds:
+            print(fmt_data(r))
+    for path, line, text in lines:
+        print(f"{path}:{line}  line  {text.strip()[:160]}")
+    return len(rs) + len(ds) + len(lines)
+
+
+def split_name(n):
+    """Split `Owner.name` into (owner, name); a plain name gives (None, name)."""
+    return n.split(".", 1) if "." in n else (None, n)
+
+
+def cmd_def(a, c=None):
+    """`def NAME`: print where a class, method or field is defined."""
+    c = c or ready(a)
+    ow, nm = split_name(a.name)
+    only_data, only_code = getattr(a, "data", False), getattr(a, "code", False)
+    rs = []
+    if not only_data:
+        sql = "select * from sym where name=?" + (" and owner=?" if ow else "") + " order by (kind='class') desc, path limit ?"
+        rs = rows(c, sql, (nm, ow, a.n) if ow else (nm, a.n))
+        if not rs and not ow:
+            rs = rows(c, "select * from sym where lower(name)=lower(?) limit ?", (nm, a.n))
+    if ow and not only_data and not rs:
+        rs = rows(c, "select * from sym where name=? order by path, line limit ?", (a.name, a.n))
+    ds = [] if only_code else rows(c, "select * from dent where lower(name)=lower(?) or lower(owner || '.' || name)=lower(?) order by path, line limit ?",
+                                   (a.name, a.name, a.n if only_data or not rs else min(a.n, 8)))
+    for r in rs:
+        print(fmt(r))
+    if ds:
+        if rs:
+            print(f"-- data ({len(ds)}) --")
+        for r in ds:
+            print(fmt_data(r))
+    if not rs and not ds:
+        print("no definition")
+    return len(rs) + len(ds)
+
+
+def cmd_outline(a, c=None):
+    """`outline CLASS [REGEX]`: print the members of a class (line and signature), optionally filtered by a regex."""
+    c = c or ready(a)
+    limit = getattr(a, "limit", None)
+    if ("/" in a.cls or data_module().registry.reader_for(a.cls)
+            or c.execute("select 1 from files where path=? or substr(path, -length(?) - 1)='/' || ? limit 1",
+                         (a.cls, a.cls, a.cls)).fetchone()):
+        p = a.cls[2:] if a.cls.startswith("./") else a.cls  # a file: its entries or symbols with their lines
+        ds = rows(c, "select * from dent where path=? or path like ? order by path, line, id", (p, "%/" + p))
+        if ds:
+            rx = re.compile(a.regex, re.I) if a.regex else None
+            shown = [r for r in ds if rx is None or rx.search(r["name"] + " " + r["sig"])][:limit or 400]
+            many = len({r["path"] for r in ds}) > 1
+            for r in shown:
+                print(f"{r['line']:>5}: {r['ctype']}  {r['sig'][:130]}" + (f"   [{r['path']}]" if many else ""))
+            return len(shown)
+        ss = rows(c, "select * from sym where path=? or path like ? order by line, id", (p, "%/" + p))
+        if ss:  # a source file: its symbols
+            rx = re.compile(a.regex, re.I) if a.regex else None
+            shown = [r for r in ss if rx is None or rx.search(r["name"] + " " + r["sig"])][:limit or 400]
+            many = len({r["path"] for r in ss}) > 1
+            for r in shown:
+                print(f"{r['line']:>5}: {r['sig'][:130]}" + (f"   [{r['path']}]" if many else ""))
+            return len(shown)
+    cl = rows(c, "select * from sym where kind='class' and name=?", (a.cls,))
+    if not cl:
+        print("no such class")
+        return 0
+    result_count = 0
+    for k in cl[:3]:
+        if result_count == limit:
+            break
+        print(f"== {k['path']}:{k['line']}  {k['sig']}")
+        result_count += 1
+        rs = rows(c, "select * from sym where path=? and owner=? order by line", (k["path"], a.cls))
+        rx = re.compile(a.regex, re.I) if a.regex else None
+        for r in rs:
+            if result_count == limit:
+                break
+            line = f"{r['line']:>5}: {r['sig'][:130]}"
+            if r["kind"] == "class" or (rx is None or rx.search(r["name"] + " " + r["sig"])):
+                print(line)
+                result_count += 1
+    return result_count
+
+
+def definition_hits(c, name):
+    """Return (path, line, kind, signature) rows for symbols and data entries matching NAME or `owner.member`, deduplicated by location."""
+    owner, separator, member = name.rpartition(".")
+    hits = c.execute(
+        "select path,line,kind,sig from sym where name=? or (name=? and owner=?) "
+        "order by (kind='class') desc,path,line,id",
+        (name, member if separator else name, owner),
+    ).fetchall()
+    hits += c.execute(
+        "select path,line,dkind,sig from dent where lower(name)=lower(?) "
+        "or (lower(name)=lower(?) and lower(owner)=lower(?)) order by path,line,id",
+        (name, member if separator else name, owner),
+    ).fetchall()
+    return list({(hit[0], hit[1]): hit for hit in reversed(hits)}.values())[::-1]
+
+
+def source_root(c):
+    """Return the real path of the indexed source root stored in the index, or None when none is recorded."""
+    record = c.execute("select v from meta where k='root'").fetchone()
+    return os.path.realpath(record[0]) if record else None
+
+
+def cmd_show(a, c=None):
+    """Show a definition's source, or enumerate the matches for --pick."""
+    c = c or ready(a)
+    root = source_root(c)
+    hits = definition_hits(c, a.name)
+    if not hits:
+        hits = data_module().line_hits(c, a.name)
+    if not hits:
+        name = a.name[2:] if a.name.startswith("./") else a.name
+        hits = [(path, 1, "file", "file") for path, in c.execute(
+            "select path from files where path=? or substr(path, -length(?) - 1)='/' || ? order by (path=?) desc,path",
+            (name, name, name, name))]
+    if not hits or root is None:
+        print("no definition or indexed file")
+        return 0
+    if a.pick is None and len(hits) > 1:
+        print("Several matches. Select one with --pick N.")
+        options = hits[:getattr(a, "choice_limit", None)]
+        for i, (path, line, kind, signature) in enumerate(options, 1):
+            print(f"{i}. {path}:{line}  {kind}  {signature}")
+        if len(options) < len(hits):
+            print(f"... {len(hits) - len(options)} more")
+        return len(options)
+    pick = (a.pick or 1) - 1
+    if pick >= len(hits):
+        print(f"pick must be 1-{len(hits)}")
+        return 0
+    return data_module().show_source(root, hits[pick], a.lines, data_module().source_limit(CFG))
+
+
+def cmd_refs(a, c=None):
+    """Group each indexed source location that refers to the requested name."""
+    c = c or ready(a)
+    root = source_root(c)
+    if root is None:
+        print("no indexed files")
+        return 0
+    positions = {}
+    for path, line, _, _ in definition_hits(c, a.name):
+        positions.setdefault(path, {}).setdefault(line, set()).add("defined")
+    paths = (path for path, in c.execute("select path from files order by path"))
+    groups = data_module().find_source_refs(root, paths, a.name, positions, data_module().source_limit(CFG))
+    return data_module().print_source_refs(groups, a.n)
+
+
+def positive_number(value):
+    """Parse VALUE as an integer for argparse; raises ArgumentTypeError when it is below 1."""
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return n
+
+
+def add_source_commands(parsers):
+    """Register the `show` and `refs` subcommands on the given subparsers."""
+    p = parsers.add_parser("show", help="display source at a definition")
+    p.add_argument("name")
+    p.add_argument("--pick", type=positive_number, help="select the numbered match")
+    p.add_argument("--lines", "-n", type=positive_number, default=120, help="maximum source lines (default 120)")
+    p.set_defaults(f=cmd_show)
+    p = parsers.add_parser("refs", help="group references across the indexed files")
+    p.add_argument("name")
+    p.add_argument("-n", type=positive_number, help="maximum results per group")
+    p.set_defaults(f=cmd_refs)
+
+
+def limited(lines, n):
+    """Print the first N lines and a note with the number of lines left out."""
+    for l in lines[:n]:
+        print(l)
+    if len(lines) > n:
+        print(f"... {len(lines)-n} more (raise -n)")
+
+
+def cmd_callers(a, c=None):
+    """`callers NAME`: print the methods that call NAME (by name) with the file and line of the call."""
+    c = c or ready(a)
+    rs = rows(c, "select r.line cl, r.path, r.kind rk, s.owner, s.name, s.kind from ref r left join sym s on s.id=r.caller "
+                 "where r.name=? and (r.kind in ('call','new') or (r.kind='callx' and exists (select 1 from sym d where d.name=r.name "
+                 "and d.kind in ('function','method','ctor','class')))) order by r.path, r.line", (a.name,))
+    if a.module:
+        rs = [r for r in rs if r["path"].startswith(a.module)]
+    out = []
+    for r in rs:
+        who = f"{r['owner']}.{r['name']}" if r["owner"] else (r["name"] or "-")
+        out.append(f"{r['path']}:{r['cl']}  in {who}" + ("  (new)" if r["rk"] == "new" else ""))
+    print(f"{len(out)} call sites of {a.name}() (by name; receiver type not resolved)")
+    limited(out, a.n)
+    return len(out)
+
+
+def cmd_callees(a, c=None):
+    """`callees SYMBOL`: print the names called from a method or class."""
+    c = c or ready(a)
+    ow, nm = split_name(a.sym)
+    sql = "select s.id, s.owner, s.name, s.path, s.line from sym s where s.name=? and s.kind in ('method','ctor','class','function')" + (" and s.owner=?" if ow else "")
+    ss = rows(c, sql, (nm, ow) if ow else (nm,))
+    for s in ss[:5]:
+        names = [r[0] for r in c.execute("select name from ref r where caller=? and (kind='call' or (kind='callx' and exists (select 1 from sym d where d.name=r.name "
+            "and d.kind in ('function','method','ctor','class')))) group by name order by min(line)", (s["id"],))]
+        print(f"{s['path']}:{s['line']}  {s['owner']}.{s['name']}  calls: " + ", ".join(names[:a.n]) + (" ..." if len(names) > a.n else ""))
+    if not ss:
+        print("no such method")
+    return min(len(ss), 5)
+
+
+def cmd_uses(a, c=None):
+    """`uses TYPE`: print the `TYPE.TYPE`, `new TYPE(` and `TYPE.member` uses and the data-file references naming TYPE."""
+    c = c or ready(a)
+    rs = rows(c, "select r.line cl, r.path, r.kind rk, s.owner, s.name from ref r left join sym s on s.id=r.caller "
+                 "where r.name=? and r.kind in ('type','new','qual') order by r.kind, r.path, r.line", (a.type,))
+    out = [f"{r['path']}:{r['cl']}  {r['rk'] if r['rk']!='type' else 'TYPE'} in " + (f"{r['owner']}.{r['name']}" if r["owner"] else (r["name"] or "-")) for r in rs]
+    xs = rows(c, "select path, count(*) n, min(line) l from ref where kind='xml' and name=? group by path order by path", (a.type,))
+    print(f"{len(rs)} Java uses, {len(xs)} XML files with attribute {a.type}")
+    limited(out, a.n)
+    limited([f"{x['path']}:{x['l']}  xml x{x['n']}" for x in xs], a.n)
+    return len(rs) + len(xs)
+
+
+def cmd_hier(a, c=None):
+    """`hier CLASS`: print the superclass chain, the interfaces and the direct subclasses and implementors."""
+    c = c or ready(a)
+    cl = rows(c, "select * from cls where name=?", (a.cls,))
+    if not cl:
+        print("no such class")
+        return 0
+    chain, seen = [], set()
+    cur = cl[0]
+    print(f"{cl[0]['path']}  extends {cl[0]['super'] or '-'}  implements {cl[0]['ifaces'] or '-'}")
+    nm = cur["super"]
+    while nm and nm not in seen:
+        seen.add(nm)
+        r = rows(c, "select * from cls where name=? limit 1", (nm,))
+        chain.append(nm + (f" ({r[0]['path']})" if r else " (external)"))
+        nm = r[0]["super"] if r else None
+    print("super chain: " + " > ".join(chain))
+    sub = rows(c, "select name, path from cls where super=? or (',' || ifaces || ',') like ? order by name", (a.cls, f"%,{a.cls},%"))
+    limited([f"{s['name']}  {s['path']}" for s in sub], a.n)
+    print(f"{len(sub)} direct subclasses/implementors")
+    return 1 + len(sub)
+
+
+def cmd_stats(a, c=None):
+    """`stats`: print the index location and its file, symbol and reference counts."""
+    c = c or ready(a)
+    print(db_path(), os.path.getsize(db_path()) // 1024 // 1024, "MB",
+          c.execute("select count(*) from files").fetchone()[0], "files",
+          c.execute("select count(*) from sym").fetchone()[0], "symbols",
+          c.execute("select count(*) from ref").fetchone()[0], "refs",
+          c.execute("select count(*) from dent").fetchone()[0], "data entries")
+
+
+def _record_sqlite_metric(op, ms, ok=True, result_count=None, index_metrics=None):
+    """Record timing and counts only; never persist search text or returned source content.
+
+    Nothing is written when SMK_SEARCH_NO_METRICS is set (the background rounds of index-watch.py)."""
+    if os.environ.get("SMK_SEARCH_NO_METRICS"):
+        return
+    try:
+        main = main_repo(find_project())
+        sd = project_config(main).get("state_dir")
+        st = PROJECTS.state if PROJECTS else _registry().state_dir(main, {"state_dir": sd})
+        os.makedirs(st, exist_ok=True)
+        mp = os.path.join(st, "sqlite-metrics.jsonl")
+        try:
+            rel = PC.posix_path(os.path.relpath(db_path(), st))
+            if rel.startswith(".."):
+                rel = os.path.basename(db_path())
+        except Exception:
+            rel = "rag/code.sqlite"
+        rec = {"ts": round(time.time(), 3), "db": rel, "tool": "code-search", "op": str(op), "ms": round(float(ms), 3), "ok": bool(ok)}
+        if PROJECTS:
+            rec["project_id"] = PROJECTS.current()
+        if os.environ.get("SESSION_MASTER_SEARCH_VIA"):
+            rec["via"] = os.environ["SESSION_MASTER_SEARCH_VIA"][:16]
+        if index_metrics is not None:
+            rec["index"] = index_metrics
+        if result_count is not None:
+            rec["result_count"] = max(0, int(result_count))
+        sf = PC.state_files()
+        with sf.locked(mp, sf.HOOK_WAIT):  # parallel writers lose no line (Windows appends are not atomic)
+            with open(mp, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+            PC.trim_jsonl_by_kind(mp)  # over 256 KB: last 1000 rows of every (tool, via) kind
+    except Exception:
+        pass
+
+
+def ready(a):
+    """Open the index for a search, allowing a read-only copy in restricted environments."""
+    if not CFG and ROOT == ".":
+        load_config(find_project())
+    usage = _KL.load("smk_index_use", os.path.join(os.path.dirname(__file__), "index_use.py"), shared=True)
+    return usage.query_connection(db_path(), connect, refresh, a)
+
+
+def refresh(a, c):
+    """Apply new path patterns or schema changes, and refresh stale results."""
+    meta = dict(c.execute("select k, v from meta"))
+    if not meta.get("last_index"):
+        return
+    root = meta.get("root") or main_repo(find_project())
+    if not os.path.isdir(root) or _registry().is_home_or_parent(root):
+        return
+    cfg_file = meta.get("config_file") or None
+    load_config(root, cfg_file)
+    old, version = stored_config(meta.get("config"))
+    if old is None or content_settings(old) != content_settings(CFG):
+        return  # Other existing configuration changes still use the explicit index command.
+    if version == SCHEMA and old == CFG and meta.get("parser_sig") == parser_sig() and time.time() - float(meta["last_index"]) <= FRESH_SECONDS:
+        return
+    args = argparse.Namespace(root=root, config=cfg_file, force_root=False)
+    cmd_index(args, quiet=True)
+    a.index_metrics = args.index_metrics
+
+
+def add_data_filter(p):
+    """Add the mutually exclusive --code (code symbols only) and --data (data entries only) flags to the parser P."""
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--code", action="store_true", help="code symbols only")
+    g.add_argument("--data", action="store_true", help="data entries only (needs code_search.data_entries)")
+
+
+def parse_args(argv=None):
+    """Resolve the command, arguments and defaults shared by CLI and dashboard searches."""
+    labels = ", ".join(r.LABEL for r in READERS.iter_readers() if "callers" in r.SUPPORTS)
+    ap = argparse.ArgumentParser(description=__doc__ + "\nCallers by name: " + labels, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    p = sp.add_parser("index"); p.add_argument("--root"); p.add_argument("--config"); p.add_argument("--force-root", action="store_true"); p.set_defaults(f=cmd_index)
+    p = sp.add_parser("q"); p.add_argument("text"); p.add_argument("-k", type=int, default=12); add_data_filter(p)
+    p.add_argument("--helper", dest="helper", action="store_true", default=None, help="rerank with the helper LLM (helper_llm.enabled must be on)")
+    p.add_argument("--no-helper", dest="helper", action="store_false", help="keyword order only"); p.set_defaults(f=cmd_q)
+    add_source_commands(sp)
+    p = sp.add_parser("def"); p.add_argument("name"); p.add_argument("-n", type=int, default=15); add_data_filter(p); p.set_defaults(f=cmd_def)
+    p = sp.add_parser("outline"); p.add_argument("cls"); p.add_argument("regex", nargs="?"); p.set_defaults(f=cmd_outline)
+    p = sp.add_parser("callers"); p.add_argument("name"); p.add_argument("-n", type=int, default=30); p.add_argument("--module"); p.set_defaults(f=cmd_callers)
+    p = sp.add_parser("callees"); p.add_argument("sym"); p.add_argument("-n", type=int, default=40); p.set_defaults(f=cmd_callees)
+    p = sp.add_parser("uses"); p.add_argument("type"); p.add_argument("-n", type=int, default=30); p.set_defaults(f=cmd_uses)
+    p = sp.add_parser("hier"); p.add_argument("cls"); p.add_argument("-n", type=int, default=30); p.set_defaults(f=cmd_hier)
+    p = sp.add_parser("stats"); p.set_defaults(f=cmd_stats)
+    for name, sub in sp.choices.items():
+        if name not in ("index", "stats"):
+            sub.add_argument("--no-index", action="store_true", help="skip the automatic quick index before the query")
+    return ap.parse_args(argv)
+
+
+def main(argv=None):
+    """Parse ARGV (default: the command line), run the subcommand and record its timing in sqlite-metrics.jsonl."""
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # source text may hold characters a cp1252 output cannot encode
+    except Exception:
+        pass
+    a = parse_args(argv)
+    t0 = time.perf_counter()
+    ok = False
+    result_count = None
+    try:
+        # Search commands return only a count so telemetry measures yield without storing query or result text.
+        if a.cmd == "index":
+            result_count = a.f(a)
+        else:
+            from contextlib import closing
+            with closing(ready(a)) as c:
+                result_count = a.f(a, c)
+        ok = True
+    except data_module().SearchConfigError as ex:
+        raise KitError(str(ex), code=2)
+    finally:
+        _record_sqlite_metric(a.cmd, (time.perf_counter() - t0) * 1000.0, ok=ok,
+                              result_count=result_count, index_metrics=getattr(a, "index_metrics", None))
+    if a.cmd in ("q", "def", "outline", "callers", "callees", "uses", "hier", "show", "refs") and (result_count or 0) < (0 if a.cmd == "hier" else 1):
+        raise KitError(code=1)  # nothing found
+
+
+if __name__ == "__main__":
+    main()

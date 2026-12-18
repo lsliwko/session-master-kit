@@ -7,6 +7,9 @@ Usage: python3 -I test-kit-copies-edge.py [KIT_ROOT]"""
 import atexit
 import hashlib, json, os, shutil, stat, subprocess, sys, tempfile, unittest
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 T = tempfile.mkdtemp(prefix="kitcopyedge-")
@@ -14,7 +17,7 @@ atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 PROJ = os.path.join(T, "proj")
 STATE = os.path.join(T, "state")
 os.makedirs(os.path.join(PROJ, ".claude"))
-shutil.copytree(ROOT / "session-master-kit", os.path.join(PROJ, "session-master-kit"), ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
+tkit.copy_kit(os.path.join(PROJ, "session-master-kit"), tkit.kit_dir(root=ROOT), skip=("__pycache__", ".DS_Store", ))
 ENV = dict(os.environ, CLAUDE_PROJECT_DIR=PROJ, CLAUDE_MASTER_DIR=STATE, SESSION_MASTER_DIR=STATE, CLAUDE_SESSION_PID=str(os.getpid()),
            MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1", PYTHONIOENCODING="utf-8")
 LINES = "".join("line %d\n" % i for i in range(1, 21))
@@ -27,11 +30,7 @@ def run(*args):
 	return r.returncode, r.stdout.decode("utf-8", "replace")
 
 
-def write(path, data):
-	"""Write DATA (str or bytes) to PATH, creating folders."""
-	os.makedirs(os.path.dirname(path), exist_ok=True)
-	with open(path, "wb") as f:
-		f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+write = tkit.write
 
 
 def read(path):
@@ -344,10 +343,7 @@ class Copies(unittest.TestCase):
 def _load_copies():
 	"""Import the kit's copies.py as a plain module (pure functions only)."""
 	import importlib.util
-	spec = importlib.util.spec_from_file_location("smk_copies_under_test", str(ROOT / "session-master-kit" / "copies.py"))
-	mod = importlib.util.module_from_spec(spec)
-	spec.loader.exec_module(mod)
-	return mod
+	return tkit.load_path("smk_copies_under_test", tkit.kit_path("copies", root=ROOT))
 
 
 class MergeAlgorithm(unittest.TestCase):
@@ -362,6 +358,12 @@ class MergeAlgorithm(unittest.TestCase):
 		"""Run merge3 on strings; return (merged text, conflicts)."""
 		m, n, _ = self.C.merge3(self.C._lines(base.encode()), self.C._lines(ours.encode()), self.C._lines(theirs.encode()), keep_both)
 		return b"".join(m).decode(), n
+
+	def test_old_manifest_ignores_missing_caches(self):
+		"""Skipping a previously copied cache must never delete it from the target."""
+		files = {path: ["hash", 1, 0, 0] for path in ("kit/.state/session-project-cache.json", "lib/__pycache__/index")}
+		with tempfile.TemporaryDirectory() as root:
+			self.assertEqual(self.C.scan_changes({"path": root, "manifest": {"files": files}}), [])
 
 	def test_identical_line_runs_do_not_swallow_a_deletion(self):
 		"""base }}} : target changes the first line, copy deletes one line: never the clean (wrong) result with three lines."""

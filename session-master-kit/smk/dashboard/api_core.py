@@ -1,0 +1,182 @@
+"""Dashboard REST API v2: constants, snapshot access and the provider list."""
+import hashlib
+import json
+import os
+import re
+import threading
+import time
+
+from smk.dashboard import provider_limits
+from smk.dashboard import shared
+from smk.dashboard import snapshot
+from smk.dashboard import snapshot_cache
+from smk.dashboard import snapshot_live
+
+
+ASSET_DIR = os.path.join(shared.KIT_DIR, "assets", "v2")
+PREFIX = "/api/v2"
+PAGE_PATH = "/v2/dashboard"
+REDIRECT_PATHS = ("/", "/index.html", "/v2", "/v2/", PAGE_PATH + "/")	# answered with a redirect to PAGE_PATH
+ASSET_PREFIX = "/v2/assets/"
+ASSET_TYPES = {"app.js": "application/javascript; charset=utf-8", "app.css": "text/css; charset=utf-8"}
+_PAGE_FILES = {name: os.path.join(ASSET_DIR, name) for name in ("index.html", *ASSET_TYPES)}
+_PAGE_CACHE_LOCK = threading.Lock()
+_PAGE_CACHE = (None, "", {})
+MAX_BODY = 16384
+SNAPSHOT_MAX_AGE_S = 2.0	# requests of one refresh round (aggregate read + chart reads) share one snapshot computation
+USAGE_RANGES = (("24h", "24 hours", 1), ("7d", "7 days", 7), ("14d", "14 days", 14), ("30d", "30 days", 30))
+TASK_PRIORITIES = ("low", "medium", "high", "critical")
+TASK_OUTCOMES = ("done", "cancelled", "superseded", "duplicate", "failed")
+QUOTA_WINDOWS = ("weekly", "daily", "5h", "rolling", "monthly")
+# What an open task allows in each state: the page shows these buttons, POST /tasks/{id}/{action} answers 409 for the others.
+TASK_STATE_ACTIONS = {
+	"in_progress": ("pause", "prioritize", "close"),
+	"review": ("pause", "prioritize", "close"),
+	"done": ("close",),	# progress says done, the ledger entry is still open
+	"paused": ("start", "resume", "prioritize", "close"),
+	"postrelease": ("resume", "prioritize", "close"),
+	"prerelease": ("resume", "close"),
+	"waiting": ("resume", "prioritize", "close"),	# state blocked by t-block (`waits_for`): resume ends the wait
+}
+TASK_DEFAULT_ACTIONS = ("start", "pause", "prioritize", "close")	# idle, blocked, failed
+TASK_LIST_OMIT = ("history", "fields", "task", "extra_instructions")	# long fields: served by GET /tasks/{id} only
+SETTINGS_KEYS = ("enabled_providers", "follow_master_only", "quota_thresholds", "model_tiers", "provider_rules",
+                 "delegation_instructions", "apply_default_rules")
+_MEMO = {"lock": threading.Lock(), "at": 0.0, "snap": None, "writes": 0, "live_lock": threading.Lock(), "live_at": 0.0, "live": None}
+
+
+class ApiError(Exception):
+	"""An API failure: HTTP status, machine-readable code and a message for people."""
+
+	def __init__(self, status, code, message, headers=None, *, dropped=()):
+		"""Keep the error response metadata and any discarded settings paths."""
+		Exception.__init__(self, message)
+		self.status, self.code, self.message, self.headers = status, code, message, headers or {}
+		self.dropped = dropped
+
+
+def owns(path):
+	"""True when PATH belongs to the v2 page, its assets or the v2 API."""
+	route = path.split("?", 1)[0]
+	return route == PAGE_PATH or route in REDIRECT_PATHS or route.startswith(ASSET_PREFIX) or route == PREFIX or route.startswith(PREFIX + "/")
+
+
+def registered_providers():
+	"""Provider ids in registration order, from the provider registry's iterator (the one place this module lists providers)."""
+	return [str(p.NAME) for p in shared.P.iter_providers()]
+
+
+def _provider_list():
+	"""[{id, label}] for every registered provider."""
+	return [{"id": pid, "label": provider_limits._PROVIDER_LABELS.get(pid) or pid} for pid in registered_providers()]
+
+
+def _check_ledger():
+	"""Discard both snapshots after a CLI write. Called with the memo lock held, before starting a read."""
+	stamp = snapshot_cache._file_sig(shared.ledger.ledger_path(), shared.ledger.q_path(), shared.ledger.t_path(), shared.submod("question_topics").state_path())
+	if stamp != _MEMO.get("ledger"):
+		_MEMO["ledger"] = stamp
+		_MEMO["snap"] = _MEMO["live"] = None
+		_MEMO["writes"] += 1
+
+
+def _memo(name, at):
+	"""The reused snapshot NAME ("snap" or "live") while it is younger than SNAPSHOT_MAX_AGE_S, else None. The caller holds the lock."""
+	return _MEMO[name] if _MEMO[name] is not None and time.time() - _MEMO[at] < SNAPSHOT_MAX_AGE_S else None
+
+
+def _snapshot():
+	"""The dashboard snapshot, reused for SNAPSHOT_MAX_AGE_S so one refresh round computes it once. The live part read just before
+	is not collected again."""
+	with _MEMO["lock"]:
+		_check_ledger()
+		snap, live, writes = _memo("snap", "at"), _memo("live", "live_at"), _MEMO["writes"]
+	if snap is not None:
+		return snap
+	if live is None:
+		snap = snapshot.shared_snapshot()
+	else:	# the computation joined here can be older than the live part: the live values win
+		snap = dict(snapshot.shared_snapshot(live), **{k: v for k, v in live.items() if k not in ("context", "generated_at") and not k.startswith("_")})
+	with _MEMO["lock"]:
+		if _MEMO["writes"] == writes:	# a write that ran meanwhile makes this snapshot stale: do not keep it
+			_MEMO["snap"], _MEMO["at"] = snap, time.time()
+	return snap
+
+
+def _live_snapshot():
+	"""The quick part of the snapshot (LIVE_PANELS and single tasks or questions need no more), reused like _snapshot(); never waits
+	for a statistics computation."""
+	with _MEMO["live_lock"]:	# requests that arrive together share one collection
+		with _MEMO["lock"]:
+			_check_ledger()
+			snap, writes = _memo("snap", "at") or _memo("live", "live_at"), _MEMO["writes"]
+		if snap is None:
+			snap = snapshot_live.live_snapshot()
+			with _MEMO["lock"]:
+				if _MEMO["writes"] == writes:
+					_MEMO["live"], _MEMO["live_at"] = snap, time.time()
+	return snap
+
+
+def _invalidate():
+	"""Drop the reused snapshots after a write so the next read shows the change."""
+	with _MEMO["lock"]:
+		_MEMO["snap"] = _MEMO["live"] = None
+		_MEMO["writes"] += 1
+
+
+def version_of(data):
+	"""Stable version tag (quoted, ETag form) of a JSON-serialisable value."""
+	raw = json.dumps(data, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+	return '"' + hashlib.sha256(raw).hexdigest()[:20] + '"'
+
+
+def _page_assets():
+	"""Return the page version and source bytes. Unchanged file sizes and mtimes reuse the cached hash and sources."""
+	global _PAGE_CACHE
+	with _PAGE_CACHE_LOCK:
+		stamp = snapshot_cache._file_sig(*_PAGE_FILES.values(), *shared.M.VERSION_PATHS)
+		if stamp != _PAGE_CACHE[0] and (_PAGE_CACHE[0] is None or not shared.M.install_pending()):
+			digest = hashlib.sha256(shared.M.kit_version().encode("utf-8"))
+			files = {}
+			for name, path in _PAGE_FILES.items():
+				try:
+					with open(path, "rb") as f:
+						files[name] = f.read()
+				except OSError:
+					continue
+				digest.update(name.encode("ascii") + hashlib.sha256(files[name]).digest())
+			_PAGE_CACHE = stamp, digest.hexdigest(), files
+		return _PAGE_CACHE[1:]
+
+
+def _parse_id(raw, prefix):
+	"""Positive integer id from "12" or "<prefix>12"; 400 otherwise."""
+	text = str(raw or "").strip()
+	if text[:1].upper() == prefix:
+		text = text[1:]
+	if not re.fullmatch(r"[1-9][0-9]{0,8}", text):
+		raise ApiError(400, "bad_request", "invalid id " + str(raw))
+	return int(text)
+
+
+def _result(ok, payload, status=200):
+	"""Turn a dashboard action result (ok, message-or-payload) into API data or an ApiError."""
+	if isinstance(payload, dict):
+		message = payload.get("message") or payload.get("error") or ""
+		data = {k: v for k, v in payload.items() if k not in ("ok", "error")}
+	else:
+		message, data = str(payload or ""), {"message": str(payload or "")}
+	if not ok:
+		code = 409 if "changed" in message.lower() or "restarting" in message.lower() else 422
+		raise ApiError(code, "conflict" if code == 409 else "unprocessable", message or "request rejected")
+	return status, data
+
+
+def _require_server(ctx, handler, body):
+	"""Require this dashboard's Origin and a matching body.server_id for sensitive actions."""
+	host = handler.headers.get("Host") or ""
+	if (handler.headers.get("Origin") or "") != "http://" + host:
+		raise ApiError(403, "forbidden", "this action requires the dashboard origin")
+	if body.get("server_id") != ctx["server_id"]:
+		raise ApiError(409, "conflict", "dashboard restarted; reload the page")

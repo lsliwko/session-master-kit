@@ -194,7 +194,9 @@ def trace(n, events=None, procs=None):
 				rows.append({"time": _when(e), "kind": "Q%s %s%s" % (q, e["event"], " (deciding)" if e is ans else ""), "text": str(text)[:200]})
 		if ans is not None:
 			out["questions"].append({"id": q, "answered": _when(ans), "answer": str(ans.get("text") or "")[:200],
-			                         "handled_by": (receipt or {}).get("by", ""), "handled_at": _when(receipt) if receipt else ""})
+			                         "handled_by": (receipt or {}).get("by", ""), "handled_at": _when(receipt) if receipt else "",
+			                         "reopened": any(e.get("kind") == "q" and e.get("id") == q and (e["event"] == "reopen" or _led()._asks_author(e))
+			                                         for e in events[events.index(ans) + 1:])})
 		else:
 			out["questions"].append({"id": q, "answered": "", "answer": "", "handled_by": "", "handled_at": ""})
 	tokens = {}
@@ -249,7 +251,7 @@ def render(t, md=False):
 	lines.append(h("Questions"))
 	lines += [("- " if md else "  ") + "Q%s %s%s" % (q["id"], ("answered %s: %s" % (q["answered"], q["answer"])) if q["answered"] else "open",
 	                                               (", handled by %s %s" % (q.get("handled_by"), q.get("handled_at"))) if q.get("handled_by") else
-	                                               (", not handled yet" if q["answered"] else "")) for q in t["questions"]] or ["  none"]
+	                                               (", not handled yet" if q["answered"] and not q.get("reopened") else "")) for q in t["questions"]] or ["  none"]
 	lines.append(h("Agents"))
 	for a in t["agents"]:
 		lines.append(("- " if md else "  ") + "%s model=%s %s -> %s tokens=%s status=%s last=%s" % (
@@ -276,11 +278,12 @@ def render(t, md=False):
 
 def command(args):
 	"""`t-trace N [--md|--json]`: print the trace of task N."""
+	from smk.base.errors import KitError
 	md, js = "--md" in args, "--json" in args
 	args = [a for a in args if a not in ("--md", "--json")]
 	if len(args) != 1 or not args[0].lstrip("Tt").isdigit() or (md and js):
-		raise SystemExit("usage: master.py t-trace N [--md|--json]")
+		raise KitError("usage: master.py t-trace N [--md|--json]")
 	t = trace(int(args[0].lstrip("Tt")))
 	if t is None:
-		raise SystemExit("no events for T%s (see t-list --all)" % args[0].lstrip("Tt"))
+		raise KitError("no events for T%s (see t-list --all)" % args[0].lstrip("Tt"))
 	print(json.dumps(t, indent=1, ensure_ascii=False) if js else render(t, md))

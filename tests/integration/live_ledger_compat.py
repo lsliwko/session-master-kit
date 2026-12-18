@@ -1,23 +1,20 @@
 """Compare CLI output with reference views and imported, unversioned and legacy ledgers."""
 import atexit
 import json, os, re, shutil, subprocess, sys, tempfile, time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = sys.argv[1]
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
 	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kit1020-")
 atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
-fails = 0
 VERSION = open(os.path.join(SRC, "VERSION")).read().strip()
 TODAY = time.strftime("%Y-%m-%d")
 
 
-def ok(cond, what):
-	"""Print a PASS or FAIL line for COND and count the failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 def project(name, md=False):
@@ -87,7 +84,8 @@ from unittest.mock import patch
 sys.path.insert(0, sys.argv[1])
 import master
 ledger = master._submod("ledger")
-with patch.object(ledger, "ts_now", return_value="2026-01-01T00:00:00+00:00"):
+store = ledger.ledger_append.__globals__["store"]	# the module that defines ts_now: ledger_append calls it there
+with patch.object(store, "ts_now", return_value="2026-01-01T00:00:00+00:00"):
 	ledger.ledger_append([dict(event="add", kind="t", id=1, batch="first")])
 	for offset in (20, 21):
 		with patch.object(ledger.time, "time", return_value=1767225600 + offset):
@@ -133,5 +131,5 @@ rc, out, err = run(P4, E4, "agent-done", "x", "--tokens", "100", "--task", "1")
 ok(rc == 0 and "ledger-import" in err and not os.path.exists(L4), "legacy mode: agent-done marks done, warns, writes no ledger")
 
 shutil.rmtree(T, ignore_errors=True)
-print("ALL PASS" if not fails else "%d FAILED" % fails)
-sys.exit(1 if fails else 0)
+print("ALL PASS" if not tkit.failures() else "%d FAILED" % tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

@@ -1,0 +1,279 @@
+"""Shared parts of the hooks: payload, beat, edit paths, file-write record, reminders, compaction facts and fail-open."""
+import json
+import os
+import re
+import sys
+import time
+
+from smk.hooks.entry import run as fail_open
+from smk.agents import overview
+from smk.agents import registry
+from smk.pluginhost import loader
+from smk.session import handover
+from smk.session import home
+from smk.session import locking
+from smk.session import master_lock
+from smk.session import processes
+from smk.session import running
+from smk.session.home import P
+from smk.base import platform_compat as PC
+from smk.base.flat import submod as _submod
+open = PC.text_open  # text files are UTF-8 on every OS
+
+
+def _record_refusal(data, gate):
+	"""Keep the original deny response even if the history module cannot load."""
+	try:
+		_submod("run_history").record_refusal(P, home.STATE, data, gate)
+	except Exception:
+		pass
+
+
+WRITE_LOG_MAX_BYTES = 1000000	# write-log.jsonl is cut to its newest half past this size
+
+
+def _text_lines(text):
+	"""Number of lines in TEXT (0 for anything that is not a non-empty string)."""
+	return len(text.splitlines()) if isinstance(text, str) and text else 0
+
+
+def _patch_counts(patch, path):
+	"""(plus, minus) of the apply_patch section for PATH, else of the whole PATCH when no section matches."""
+	sections, cur = {}, None
+	for line in patch.replace("\r\n", "\n").split("\n"):
+		m = re.match(r"\*\*\* (?:Add|Update|Delete) File: (.+)$", line)
+		if m:
+			cur = sections.setdefault(m.group(1).strip(), [0, 0])
+		elif cur is not None and line[:1] in ("+", "-") and not line.startswith(("+++", "---")):
+			cur[0 if line[0] == "+" else 1] += 1
+	norm = PC.posix_path(path)
+	for name, pm in sections.items():
+		if norm.endswith(PC.posix_path(name)):
+			return pm[0], pm[1]
+	return (sum(v[0] for v in sections.values()), sum(v[1] for v in sections.values()))
+
+
+def record_file_write(data):
+	"""11.0.0: append {ts, file, plus, minus} to STATE/write-log.jsonl for an Edit/Write/MultiEdit/apply_patch call (line counts from
+	the tool input); `t-done --auto-size` sums these records. The file is cut to its newest half past WRITE_LOG_MAX_BYTES."""
+	if data.get("tool_name") not in ("Edit", "Write", "MultiEdit", "apply_patch"):
+		return
+	inp = data.get("tool_input") or {}
+	path = inp.get("file_path") or inp.get("path") or ""
+	if not isinstance(path, str) or not path:	# patch only (codex payloads normalize to Edit with an empty path): the first file header names the path
+		patch = inp.get("command") or inp.get("input") or inp.get("patch")
+		m = re.search(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", patch if isinstance(patch, str) else "", re.M)
+		path = m.group(1).strip() if m else ""
+	if not isinstance(path, str) or not path:
+		return
+	if isinstance(inp.get("edits"), list):	# MultiEdit
+		plus = sum(_text_lines(e.get("new_string")) for e in inp["edits"] if isinstance(e, dict))
+		minus = sum(_text_lines(e.get("old_string")) for e in inp["edits"] if isinstance(e, dict))
+	elif isinstance(inp.get("content"), str):	# Write: the old file length is the removed side when known
+		plus, minus = _text_lines(inp["content"]), 0
+		try:
+			with open(path, encoding="utf-8", errors="replace") as f:
+				minus = _text_lines(f.read())
+		except OSError:
+			pass
+	elif "new_string" in inp or "old_string" in inp:
+		plus, minus = _text_lines(inp.get("new_string")), _text_lines(inp.get("old_string"))
+	else:	# apply_patch: the patch text
+		patch = inp.get("command") or inp.get("input") or inp.get("patch")
+		plus, minus = _patch_counts(patch, path) if isinstance(patch, str) else (0, 0)
+	log = os.path.join(home.STATE, "write-log.jsonl")
+	os.makedirs(home.STATE, exist_ok=True)
+	sf = PC.state_files()
+	try:
+		with sf.locked(log, sf.HOOK_WAIT):	# append and cut under one lock: parallel writers lose no line
+			with open(log, "a", encoding="utf-8") as f:
+				f.write(json.dumps({"ts": round(time.time(), 1), "project_id": data.get("project_id", "home"), "file": path, "plus": plus, "minus": minus}) + "\n")
+			if os.path.getsize(log) > WRITE_LOG_MAX_BYTES:
+				with open(log, encoding="utf-8", errors="replace") as f:
+					lines = f.readlines()
+				tmp = log + ".tmp%d" % os.getpid()
+				with open(tmp, "w", encoding="utf-8") as f:
+					f.writelines(lines[len(lines) // 2:])
+				PC.replace_atomic(tmp, log)
+	except sf.LockTimeout:	# a hook goes on without its record
+		pass
+
+
+def _hook_agent_owns(data, fl):
+	"""False when the hook input names a sub-agent (P.hook_agent_id) that is not the owner of the file claim FL (its id, or the registered
+	agent name of that id); True for the session itself (no agent id), so only the owner passes a claim of an agent."""
+	aid = P.hook_agent_id(data)
+	if not aid:
+		return True
+	names = {aid}
+	try:
+		names.update(e.get("agent") for e in running.read_procs() if e.get("kind") == "agent" and e.get("agent_id") == aid)
+	except Exception:
+		pass
+	return fl.get("owner") in names
+
+
+def _hook_cwd(data):
+	"""Resolve relative tool paths against the host's real working directory."""
+	inp = data.get("tool_input") or {}
+	cwd = inp.get("workdir") or inp.get("cwd") or data.get("cwd") or os.getcwd()
+	return os.path.realpath(os.path.join(home.REPO, cwd)) if isinstance(cwd, str) else home.REPO
+
+
+def _edit_paths(data):
+	"""Include every patch target and rename destination, even for a pathless tool call."""
+	if data.get("tool_name") not in ("Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"):
+		return []
+	inp = data.get("tool_input") or {}
+	path = inp.get("file_path") or inp.get("path") or inp.get("notebook_path")
+	paths = [path] if isinstance(path, str) and path else []
+	patch = inp.get("patch") or inp.get("input") or inp.get("command")
+	if isinstance(patch, str):
+		paths.extend(re.findall(r"^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$", patch, re.M))
+	return [os.path.realpath(os.path.join(_hook_cwd(data), PC.posix_path(p.strip()))) for p in paths]
+
+
+
+def _read_hook_json():
+	"""The hook's JSON object from stdin, or None (bad JSON, not an object)."""
+	try:
+		data = json.load(sys.stdin)
+	except Exception:
+		return None
+	return data if isinstance(data, dict) else None
+
+
+def question_reminders(data):
+	"""Return pending reply commands only to a verified master, never to a sub-agent."""
+	try:
+		if not data.get("agent_id") and (master_lock.read_lock() or {}).get("name") and not master_lock.master_blocks(processes.session_pid()):
+			return _submod("ledger").pending_questions()
+	except Exception:
+		pass
+	return []
+
+
+def _context_hook(kind, hook_event, first_arg, data, protocol=None, extra=None):
+	"""Run every loaded plugin's KIND callbacks (func(FIRST_ARG, data)); emit EXTRA texts plus the joined plugin texts in PROTOCOL's
+	native format (default: providers.default_protocol())."""
+	import types
+	protocol = protocol or P.default_protocol()
+	recs = [r for r in loader.loaded_plugins() if r[kind]]
+	texts = [t for t in (extra or []) if t]
+	if kind in ("prompt", "session"):
+		texts.extend(question_reminders(data))
+	if kind == "prompt":	# T80: stalled-agent watchdog, only for the verified master session
+		try:
+			if not master_lock.master_blocks(processes.session_pid()):
+				texts.extend(overview.watchdog_lines())
+		except Exception:
+			pass
+	if not recs:
+		P.emit_context_injection(protocol, hook_event, "\n".join(texts) if texts else None)
+		return
+	ro = types.MappingProxyType(dict(data))
+	for rec in recs:
+		for f in rec[kind]:
+			t = loader.prompt_text(loader.plugin_call(rec, "on_" + {"prompt": "prompt", "session": "session_start"}[kind], f, first_arg, ro))
+			if t:
+				texts.append(t)
+	P.emit_context_injection(protocol, hook_event, "\n".join(texts) if texts else None)
+
+
+def hook_beat_path(sid):
+	"""Path of the heartbeat file (its mtime counts) the prompt and post hooks of host session SID leave in the state folder."""
+	return os.path.join(home.STATE, "hook-beats", re.sub(r"[^\w-]", "_", str(sid or "default"))[:80])
+
+
+def _hook_beat(sid):
+	"""Refresh the heartbeat of host session SID, at most once per minute (else only one stat call); never raises."""
+	path = hook_beat_path(sid)
+	try:
+		if not 0 <= time.time() - os.stat(path).st_mtime < 60:
+			os.utime(path)
+	except OSError:
+		try:
+			os.makedirs(os.path.dirname(path), exist_ok=True)
+			open(path, "a").close()
+		except OSError:
+			pass
+
+
+def _running_agents():
+	"""Return [{agent, status, what}] of the registered sub-agents that are RUNNING now."""
+	out = []
+	for e in running.read_procs():
+		if e.get("kind") == "agent" and not e.get("archived") and registry.agent_state(e) == "RUNNING":
+			out.append({"agent": e.get("agent"), "status": e.get("status"), "what": str(e.get("what") or "")[:80]})
+	return out
+
+
+def compaction_snapshot(data):
+	"""Return (is_master, snapshot) for the session of hook payload DATA: master lock facts, running agents, handover, context."""
+	lock = master_lock.read_lock() or {}
+	is_master = bool(lock.get("name")) and not master_lock.lock_unreadable(lock) and not master_lock.master_blocks(processes.session_pid())
+	tp = os.path.expanduser(str(data.get("transcript_path") or ""))
+	ctx = P.last_context_tokens(tp, main_only=True) if tp and os.path.isfile(tp) else 0
+	snap = {"session_id": str(data.get("session_id") or ""), "trigger": data.get("trigger") or "", "master": lock.get("name"),
+	        "pid": lock.get("pid"), "fence": lock.get("fence_token"), "agents": _running_agents(), "handover": handover.HANDOVER,
+	        "context": ctx, "provider": lock.get("provider") or ""}
+	if is_master:
+		snap["master_questions"] = question_reminders(data)
+	return is_master, snap
+
+
+def compaction_reinject_text(data):
+	"""Return the state text for a session that just compacted (SessionStart source `compact`), or None for a non-master session.
+
+	Re-checks the lock live: the role is reported KEPT only when this session still owns the master lock; the agent list is the
+	live registry, and agents that finished since the PreCompact snapshot are named.
+	"""
+	T = _submod("context_tuning")
+	snap = T.read_snapshot(home.STATE)
+	sid = str(data.get("session_id") or "")
+	own_snap = bool(snap) and snap.get("pending") and str(snap.get("session_id") or "") == sid
+	lock = master_lock.read_lock() or {}
+	blocks = master_lock.master_blocks(processes.session_pid())
+	if lock.get("name") and not master_lock.lock_unreadable(lock) and not blocks:
+		line = ("Master role: KEPT. This session is still MASTER `%s` (lock verified: pid %s, fence #%s)."
+		        % (lock["name"], lock.get("pid"), lock.get("fence_token")))
+	elif own_snap:
+		line = ("Master role: NOT CONFIRMED (lock now: %s). Do not write master-only files; run `python3 -I %s/master.py who` and "
+		        "`claim` again only if no other master is alive." % (blocks or "no live master", home.KIT_REL))
+	else:
+		return None
+	text = T.reinject_text(snap if own_snap else {"handover": handover.HANDOVER}, line, _running_agents(), home.KIT_REL)
+	if own_snap:
+		T.mark_reinjected(home.STATE, P.write_atomic)
+	T.log_compaction(home.STATE, {"event": "reinject", "session_id": sid, "via": "session_start"})
+	return text
+
+
+def guard_reasons(data):
+	"""10.10.0: why the master's handover/memory is stale while the context is over the soft limit (list, [] = fine, fails open)."""
+	try:
+		G = _submod("precompact_guard")
+		tp = os.path.expanduser(str(data.get("transcript_path") or ""))
+		if not tp or not os.path.isfile(tp):
+			return []
+		lim = P.context_limits(P.provider_of_transcript(tp), home.CONFIG, P.saved_settings(home.STATE, home.CONFIG), model=P.last_model(tp) or None, state=home.STATE)
+		return G.stale_reasons(home.PROJECT, home.STATE, home.CONFIG, handover.HANDOVER, data, lim["master_soft"],
+		                       lambda path: P.last_context_tokens(path, main_only=True), since_of=P.context_over_since)
+	except Exception:
+		return []
+
+
+def _record_native_stop(data):
+	"""Record a stop attempt for a known native agent without closing its registration."""
+	agent_id = P.hook_agent_id(data)
+	pid = processes.session_pid() if agent_id else None
+	if not pid:
+		return
+	with open(master_lock.GUARD, "a+") as guard:
+		locking.lock_ex(guard, PC.state_files().HOOK_WAIT)
+		rows = running.read_procs()
+		entry = next((e for e in reversed(rows) if e.get("kind") == "agent" and e.get("by") == "agent-hook"
+		              and e.get("agent_id") == agent_id and e.get("pid") == pid), None)
+		if entry and not (entry.get("done") or entry.get("archived") or entry.get("ended")):
+			entry["native_stop"] = {"time": time.time(), "transcript": data.get("agent_transcript_path")}
+			running.write_procs(rows)

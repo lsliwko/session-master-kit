@@ -12,6 +12,9 @@ import sys
 import tempfile
 import threading
 import time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import fixture_cli
@@ -38,17 +41,12 @@ ENV.update(HOME=HOME, USERPROFILE=HOME, CODEX_HOME=os.path.join(HOME, ".codex"),
            MASTER_QUESTIONS_FILE=os.path.join(D, "q.md"), MASTER_TASKS_FILE=os.path.join(D, "t.md"),
            MASTER_LEDGER_FILE=os.path.join(D, "ledger.jsonl"), SESSION_MASTER_KIT_LEDGER_OK="1", SESSION_MASTER_NO_TASK_LOOP="1",
            PYTHONIOENCODING="utf-8")
-M = os.path.join(KIT, "master.py")
+M = tkit.kit_path("master", folder=KIT)
 NOW = 1_800_000_000.0	# a fixed instant: tests never read the clock
 H = 3600
-fails = 0
 
 
-def ok(cond, what, extra=""):
-	"""Print a PASS or FAIL line for COND."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what + ("" if cond else "\n" + str(extra)))
-	fails += 0 if cond else 1
+ok = tkit.ok
 
 
 def run(*args, py=None):
@@ -193,5 +191,5 @@ rc, out = run("recurring", "list")
 ok(" off " in out, "disabled entry shows off", out)
 ok(step(later + 500 * 24 * H) == "None" and count("recurring:off") == 0, "disabled entry adds nothing")
 
-print("fails=%d" % fails)
-sys.exit(1 if fails else 0)
+print("fails=%d" % tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

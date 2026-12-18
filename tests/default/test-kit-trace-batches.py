@@ -10,21 +10,18 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
 	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kittracebatch-")
 atexit.register(shutil.rmtree, T, ignore_errors=True)
-fails = 0
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 HOME, STATE, P, D = (os.path.join(T, x) for x in ("home", "state", "proj", "docs"))
@@ -47,7 +44,7 @@ KIT = os.path.join(P, "session-master-kit")
 
 def run(*args):
 	"""Run master.py with ARGS in the isolated project; return (exit code, stdout + stderr)."""
-	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "master.py")] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+	r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT)] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
 	                   env=ENV, cwd=P, timeout=120)
 	return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
@@ -129,4 +126,4 @@ rc, out = run("merge-copies", "agent-c", "--target", TARGET, "--test", sys.execu
 j4 = json.loads(run("t-trace", "4", "--json")[1])
 ok(rc == 0 and j4["checks"] and j4["checks"][0]["scope"] == "targeted" and j4["checks"][0]["outcome"] == "passed", "targeted pass recorded: " + out.strip()[-80:])
 ok(not j4["missing"] or "no checks recorded" not in j4["missing"], "checks no longer reported missing")
-sys.exit(1 if fails else 0)
+sys.exit(1 if tkit.failures() else 0)

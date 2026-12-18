@@ -3,13 +3,15 @@
 the dashboard fields of started tasks (progress_source "similar", started, est_source, over_estimate), typed values that win, and
 t-add / agent-add --est.
 Usage: python3 -I tests/default/test-kit-task-similar.py [KIT_ROOT]"""
-import importlib.util
 import json
 import os
 import sqlite3
 import sys
 import tempfile
 import types
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 os.environ.setdefault("DASHFIX_PLUGINS", "task_progress")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -26,11 +28,7 @@ def load_reporting(rows_state=None):
 	m.ledger_events = lambda _a: []
 	m.ledger_path = lambda: os.path.join(m.STATE, "none.jsonl")
 	m.task_facts = lambda _e: {}
-	spec = importlib.util.spec_from_file_location("smk_reporting_sim", os.path.join(KIT, "reporting.py"))
-	mod = importlib.util.module_from_spec(spec)
-	mod.M = m
-	spec.loader.exec_module(mod)
-	return mod
+	return tkit.load_path("smk_reporting_sim", tkit.kit_path("reporting", folder=KIT), attrs={'M': m})
 
 
 R = load_reporting()

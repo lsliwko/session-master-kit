@@ -2,19 +2,18 @@
 """Claude Code autoCompactWindow buffer: `context_tuning.compact_buffer` (default 45000) is added to the hard limit by
 `claude_windows`, a configured value is honoured, 0 keeps the unbuffered window and a dry run writes nothing.
 Usage: python3 test-kit-compact-margin.py [KIT_PROJECT_ROOT] [-v]"""
-import importlib.util
 import json
 import os
 import shutil
 import sys
 import tempfile
 import unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-_spec = importlib.util.spec_from_file_location("kitcompact_base", os.path.join(ROOT, "tests", "default", "test-kit-compact.py"))
-BASE = importlib.util.module_from_spec(_spec)
-sys.modules["kitcompact_base"] = BASE
-_spec.loader.exec_module(BASE)
+BASE = tkit.load_path("kitcompact_base", os.path.join(ROOT, "tests", "default", "test-kit-compact.py"), register=True)
 T = BASE.T
 P = BASE.P
 MODEL = "claude-opus-5-5"

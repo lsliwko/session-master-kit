@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Offline regression tests for the Session Master host telemetry plugin."""
 
-import importlib.util
 import json
 import os
 import platform
@@ -13,10 +12,13 @@ import tempfile
 import time
 from types import MappingProxyType
 from unittest import mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 KIT = os.path.join(ROOT, "session-master-kit")
-PLUGIN_PATH = os.path.join(KIT, "plugins", "host_telemetry.py")
+PLUGIN_PATH = tkit.kit_path("plugins/host_telemetry.py", folder=KIT)
 if not os.path.exists(PLUGIN_PATH):
 	# The portable distribution ships optional plugins as examples. Exercise an isolated installation.
 	example = os.path.join(ROOT, "examples", "plugins", "host_telemetry.py")
@@ -25,15 +27,13 @@ if not os.path.exists(PLUGIN_PATH):
 	previous_kit = KIT
 	KIT = os.path.join(ROOT, "session-master-kit")
 	shutil.copytree(previous_kit, KIT, ignore=shutil.ignore_patterns("session-master-config.json", ".state", "plugins", "briefs", "__pycache__"))
-	PLUGIN_PATH = os.path.join(KIT, "plugins", "host_telemetry.py")
+	PLUGIN_PATH = tkit.kit_path("plugins/host_telemetry.py", folder=KIT)
 	os.makedirs(os.path.dirname(PLUGIN_PATH))
 	shutil.copyfile(example, PLUGIN_PATH)
 _prev = sys.dont_write_bytecode
 sys.dont_write_bytecode = True
 try:
-	_spec = importlib.util.spec_from_file_location("host_telemetry_test_mod", PLUGIN_PATH)
-	T = importlib.util.module_from_spec(_spec)
-	_spec.loader.exec_module(T)
+	T = tkit.load_path("host_telemetry_test_mod", PLUGIN_PATH)
 finally:
 	sys.dont_write_bytecode = _prev
 
@@ -261,7 +261,7 @@ def test_real_hook_dispatch_and_privacy():
 		for cmd, event in (("session-hook", {"hook_event_name": "SessionStart", "source": "resume"}),
 		                   ("event-hook", {"hook_event_name": "SessionEnd", "reason": "timeout"})):
 			event.update(session_id="opaque-id", prompt="sensitive", code="sensitive")
-			subprocess.run([sys.executable, "-I", os.path.join(KIT, "master.py"), cmd], cwd=ROOT,
+			subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT), cmd], cwd=ROOT,
 			               env=env, input=json.dumps(event), capture_output=True, text=True, timeout=20, check=True)
 		view = T.audit(tmp)
 		assert [r["event"] for r in view["recent"]] == ["session_end", "session_resume"]
@@ -308,13 +308,13 @@ def test_cli_registration_and_record_command():
 		env = dict(os.environ)
 		env["SMK_HOST_TELEMETRY_CACHE_DIR"] = tmp
 		result = subprocess.run(
-			[sys.executable, "-I", os.path.join(KIT, "master.py"), "host-telemetry", "record"],
+			[sys.executable, "-I", tkit.kit_path("master", folder=KIT), "host-telemetry", "record"],
 			cwd=ROOT, env=env, capture_output=True, text=True, timeout=20, check=True,
 		)
 		assert "recorded" in result.stdout
 		assert len(T._records(tmp)) == 1
 		audit = subprocess.run(
-			[sys.executable, "-I", os.path.join(KIT, "master.py"), "host-telemetry", "--json"],
+			[sys.executable, "-I", tkit.kit_path("master", folder=KIT), "host-telemetry", "--json"],
 			cwd=ROOT, env=env, capture_output=True, text=True, timeout=20, check=True,
 		)
 		view = json.loads(audit.stdout)

@@ -2,7 +2,6 @@
 """Fast handover generation, refusal attribution and test/CI dashboard history checks."""
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
-import importlib.util
 import io
 import json
 import os
@@ -12,23 +11,21 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 KIT = ROOT / "session-master-kit"
 
 
-def load(name, path):
-	"""Import a kit module for in-process testing."""
-	spec = importlib.util.spec_from_file_location(name, path)
-	module = importlib.util.module_from_spec(spec)
-	spec.loader.exec_module(module)
-	return module
+load = tkit.load_path
 
 
-M = load("test_handover_master", KIT / "master.py")
+M = load("test_handover_master", Path(tkit.kit_path("master", folder=KIT)))
 H = M._submod("handover")
 R = M._submod("run_history")
-API = load("test_history_api", KIT / "dashboard_api_v2.py")
+API = load("test_history_api", Path(tkit.kit_path("dashboard_api_v2", folder=KIT)))
 
 
 class Handover(unittest.TestCase):
@@ -79,11 +76,11 @@ class Handover(unittest.TestCase):
 				H.cli(["--preview"])
 				self.assertIn("Q2 Waiting", out.getvalue())
 				self.assertEqual(path.read_bytes(), before)
-				with self.assertRaisesRegex(SystemExit, "master-only"):
+				with self.assertRaisesRegex(M.KitError, "master-only"):
 					H.cli([])
 				self.assertEqual(path.read_bytes(), before)
 				lock.return_value = None
-				with self.assertRaisesRegex(SystemExit, "Claim the master"):
+				with self.assertRaisesRegex(M.KitError, "Claim the master"):
 					H.cli([])
 				lock.return_value = {"name": "lead", "pid": 12}
 				H.cli([])

@@ -1,0 +1,119 @@
+"""Time a task was open and active: spans, merged agent intervals, status-file activity."""
+import os
+import re
+import time
+from smk.base import timefmt
+from smk.base import platform_compat as PC
+from smk.ledger import host
+from smk.ledger import format
+open = PC.text_open  # text files are UTF-8 on every OS
+
+
+def task_spans(events):
+	"""{task number: {"start", "end" (None while open), "since" (date)}} from add/done/reopen events of kind "t". Real timestamps
+	(`ts`) for live events, the recorded dates for imported ones."""
+	sp = {}
+	for ev in events:
+		if ev.get("kind") != "t":
+			continue
+		try:
+			n, e = int(ev["id"]), ev["event"]
+		except Exception:
+			continue
+		if e == "add" and n not in sp:
+			t = None if ev.get("imported") else format._epoch(ev.get("ts"))
+			t = t if t is not None else format._epoch(ev.get("added") or str(ev.get("ts", ""))[:10])
+			if t is not None:
+				sp[n] = {"start": t, "end": None, "since": timefmt.format_local(t, "%Y-%m-%d")}
+		elif n in sp and e == "done":
+			t = None if ev.get("imported") else format._epoch(ev.get("ts"))
+			sp[n]["end"] = t if t is not None else format._epoch(ev.get("date") or str(ev.get("ts", ""))[:10])
+		elif n in sp and e == "reopen":
+			sp[n]["end"] = None
+	return sp
+
+
+def span_text(sp, view=False, now=None):
+	"""'open 1d4h' (open -> done, or open so far), 'open since YYYY-MM-DD' (view of an open task: no text that changes by itself)."""
+	if not sp:
+		return ""
+	if sp.get("end") is not None:
+		return "open " + format.fmt_dur(sp["end"] - sp["start"])
+	return ("open since " + sp["since"]) if view else ("open " + format.fmt_dur((now or time.time()) - sp["start"]))
+
+
+def tokens_note(s, span=""):
+	"""'1.2M, agent time: 2h10m (3 agents, 1 manual), open 1d4h; models: claude-opus-5-5 1.1M, ? 100k' from one task_token_summary
+	entry (the models part only when an event names a model; '?' = events without one)."""
+	ag, man = s["agents"], s["manual"]
+	parts = ([f"{len(ag)} agent{'s' if len(ag) != 1 else ''}"] if ag else []) + ([f"{man} manual"] if man else [])
+	atime = ", agent time: " + format.fmt_dur(s["seconds"]) if s["seconds"] else ""
+	if s.get("elapsed") and s.get("active") is not None and s["active"] < s["elapsed"]:
+		atime += f" [elapsed {format.fmt_dur(s['elapsed'])}, active {format.fmt_dur(s['active'])}]"	# union of overlapping agents; idle gaps removed
+	head = format.fmt_tokens(s["tokens"]) + atime
+	models = s.get("models") or {}
+	mtxt = ("; models: " + ", ".join(f"{m} {format.fmt_tokens(t)}" for m, t in sorted(models.items(), key=lambda kv: (-kv[1], kv[0])))
+	        if any(m != "?" for m in models) else "")
+	return f"{head} ({', '.join(parts)})" + (", " + span if span else "") + mtxt
+
+
+IDLE_GAP_SECONDS = 600	# 10.7.2: a gap without activity longer than this is idle (not active) time
+
+
+def merge_intervals(iv):
+	"""Union of [start, end] epoch pairs (overlapping agents are counted once)."""
+	out = []
+	for a, b in sorted(x for x in iv if x[1] > x[0]):
+		if out and a <= out[-1][1]:
+			out[-1][1] = max(out[-1][1], b)
+		else:
+			out.append([a, b])
+	return out
+
+
+def active_seconds(interval, activity, idle=IDLE_GAP_SECONDS):
+	"""Active seconds of one [start, end] interval: gaps between consecutive activity points (start, end included) longer than IDLE
+	are dropped. None when no activity point lies inside (nothing to measure from; never estimated)."""
+	a, b = interval
+	pts = sorted(t for t in activity if a < t < b)
+	if not pts:
+		return None
+	pts = [a] + pts + [b]
+	return int(sum(y - x for x, y in zip(pts, pts[1:]) if y - x <= idle))
+
+
+def status_activity(agent):
+	"""Epoch times of the '- YYYY-MM-DD HH:MM' milestone lines in the agent's status file (best effort, [] when missing).
+	10.8.1: the status file registered for the agent (procs.json "status", e.g. docs/agent-status/<job>-YYYYMMDD.md) first, then
+	<status_dir>/<agent>.md."""
+	for path in _status_paths(agent):
+		try:
+			with open(path) as f:
+				return [t for t in (format._epoch(m.group(1)) for m in re.finditer(r"^- (\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d)?)", f.read(), re.M)) if t]
+		except Exception:
+			continue
+	return []
+
+
+_STATUS_PATHS = {}
+
+
+def _status_paths(agent):
+	"""Candidate status files of AGENT (registry lookups cached for 60 s per agent name)."""
+	key = str(agent)
+	hit = _STATUS_PATHS.get(key)
+	if hit and time.time() - hit[0] < 60:
+		return hit[1]
+	out = []
+	try:
+		for e in reversed(host.up("read_procs")()):
+			if e.get("kind") == "agent" and key in (e.get("agent"), e.get("agent_id")) and e.get("status"):
+				p = e["status"]
+				p = p if os.path.isabs(p) else os.path.join(host.up("REPO"), p)
+				if p not in out:
+					out.append(p)
+	except Exception:
+		pass
+	out.append(os.path.join(host.up("REPO"), host.up("TOOLING").get("status_dir", "docs/agent-status"), key + ".md"))
+	_STATUS_PATHS[key] = (time.time(), out)
+	return out

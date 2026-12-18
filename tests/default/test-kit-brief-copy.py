@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Brief copy creation, handoff and preflight in temporary projects."""
 from contextlib import redirect_stderr, redirect_stdout
-import importlib.util
 import io
 import json
 import os
@@ -12,6 +11,9 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 
 KIT = Path(__file__).resolve().parents[2] / "session-master-kit"
@@ -26,7 +28,7 @@ class BriefCopy(unittest.TestCase):
 		cls.addClassCleanup(tmp.cleanup)
 		cls.project = Path(tmp.name).resolve() / "project"
 		cls.kit = cls.project / "session-master-kit"
-		shutil.copytree(KIT, cls.kit, ignore=shutil.ignore_patterns(".state", "briefs", "__pycache__", "session-master*.json"))
+		tkit.copy_kit(cls.kit, KIT, skip=(".state", "briefs", "__pycache__", "session-master*.json", ))
 
 	def setUp(self):
 		"""Create isolated state and source folders and arrange cleanup of generated files."""
@@ -60,11 +62,8 @@ class BriefCopy(unittest.TestCase):
 		path = self.kit / "master.py"
 		with patch.dict(os.environ, self.env), patch.object(sys, "argv", [str(path), *map(str, args)]), redirect_stdout(stdout), redirect_stderr(stderr):
 			if self.module is None:
-				spec = importlib.util.spec_from_file_location("brief_copy_master", path)
-				self.module = importlib.util.module_from_spec(spec)
-				sys.modules[spec.name] = self.module
-				self.addCleanup(sys.modules.pop, spec.name)
-				spec.loader.exec_module(self.module)
+				self.addCleanup(sys.modules.pop, "brief_copy_master", None)
+				self.module = tkit.load_path("brief_copy_master", path, register=True)
 			code = 0
 			try:
 				self.module.main()

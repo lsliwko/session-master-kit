@@ -16,10 +16,13 @@ import sys
 import tempfile
 import unittest
 import unittest.mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.join(os.path.dirname(__file__), "..", ".."))
 KIT = os.path.join(ROOT, "session-master-kit")
-SCRIPT = os.path.join(KIT, "code-search.py")
+SCRIPT = tkit.kit_path("code-search", folder=KIT)
 ENV_DROP = ("SESSION_MASTER_PROJECT_DIR", "CLAUDE_PROJECT_DIR", "GEMINI_PROJECT_DIR", "CODEX_PROJECT_DIR", "SESSION_MASTER_DIR",
             "CLAUDE_MASTER_DIR", "GEMINI_MASTER_DIR", "CODEX_MASTER_DIR", "CLAUDE_RAG_DIR", "CODE_SEARCH_DB", "SESSION_MASTER_SEARCH_VIA",
             "SMK_SEARCH_NO_METRICS")
@@ -326,11 +329,11 @@ class SourceHelpers(unittest.TestCase):
         modules.start()
         self.addCleanup(modules.stop)
         loader = type(sys)("smk_kit_loader")
-        loader.__file__ = os.path.join(KIT, "kit_loader.py")
+        loader.__file__ = tkit.kit_path("kit_loader", folder=KIT)
         with open(loader.__file__, encoding="utf-8") as f:
             exec(compile(f.read(), loader.__file__, "exec"), loader.__dict__)
         sys.modules["smk_kit_loader"] = loader
-        self.di = loader.load("test_data_index", os.path.join(KIT, "data_index.py"))
+        self.di = loader.load("test_data_index", tkit.kit_path("data_index", folder=KIT))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = os.path.realpath(self.tmp.name)

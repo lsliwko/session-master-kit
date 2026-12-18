@@ -12,17 +12,17 @@ import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 def _kit_loader():
 	"""Load the kit bootstrap without modifying the import path."""
-	path = ROOT / "session-master-kit/kit_loader.py"
-	mod = type(sys)("smk_kit_loader")
-	mod.__file__ = str(path)
-	exec(compile(path.read_bytes(), str(path), "exec"), mod.__dict__)
-	return mod
+	path = Path(tkit.kit_path("kit_loader", root=ROOT))
+	return tkit.kit_loader(path)
 
 
 class Feedback(unittest.TestCase):
@@ -37,7 +37,7 @@ class Feedback(unittest.TestCase):
 		self.addCleanup(temp.cleanup)
 		self.root = Path(temp.name).resolve()
 		self.kit = self.root / "session-master-kit"
-		shutil.copytree(ROOT / "session-master-kit", self.kit, ignore=shutil.ignore_patterns(".state", "plugins", "briefs", "__pycache__"))
+		tkit.copy_kit(self.kit, tkit.kit_dir(root=ROOT), skip=(".state", "plugins", "briefs", "__pycache__", ))
 		self.state = self.root / "state"
 		self.state.mkdir()
 		self.docs = self.root / "docs"

@@ -1,0 +1,434 @@
+"""Appending events to the ledger under the write lock, with the checks that belong to a write."""
+import json
+import os
+import re
+import time
+from smk.base.errors import KitError
+from smk.base import platform_compat as PC
+from smk.ledger import host
+from smk.ledger import places
+from smk.ledger import store
+from smk.ledger import entries
+from smk.ledger import format
+from smk.ledger import item_facts
+from smk.ledger import replay
+from smk.ledger import archive
+open = PC.text_open  # text files are UTF-8 on every OS
+
+
+class _Write:
+	"""State of one ledger write: the arguments of `ledger_append` and what the steps work out under the lock."""
+
+	def __init__(self, evs, new_kind, question_block, require_question, automatic_receipt, reuse_brief_task, dashboard_answer, before_add):
+		"""Keep the arguments and the checks that need no lock."""
+		self.evs, self.new_kind, self.question_block, self.require_question = evs, new_kind, question_block, require_question
+		self.automatic_receipt, self.reuse_brief_task, self.dashboard_answer, self.before_add = automatic_receipt, reuse_brief_task, dashboard_answer, before_add
+		self.author_read = len(evs) == 1 and (evs[0]["kind"], evs[0]["event"]) == ("q", "read")
+		self.author_write = dashboard_answer or self.author_read
+		self.me = None if automatic_receipt or self.author_write else store.master_only_write(places.rel_repo(places.ledger_path()))
+		self.lp = places.ledger_path()
+		self.closing = [ev for ev in evs if not ev.get("imported") and (ev["kind"], ev["event"]) in
+		                (("q", "answer"), ("q", "superseded"), ("q", "followup"), ("q", "close"), ("t", "done"), ("t", "prerelease"))]
+		self.releases, self.release_time = {}, None
+		self.session = self.actor = self.cur_fence = self.old = self.receipts = self.nid = self.prior_count = None
+		self.turns = self.wait_changes = self.bookmarks = self.edits = self.handled = self.touched_tasks = None
+
+
+def ledger_append(evs, new_kind=None, question_block=None, require_question=None, automatic_receipt=False, reuse_brief_task=False, dashboard_answer=False, before_add=None):
+	"""Atomically append events under GUARD + co-located ledger flock (temp file + fsync + os.replace).
+	With new_kind the first event gets the next free id of that kind, which is returned. QUESTION_BLOCK is a task block event
+	to append in the same write as a new question, with its assigned Q number. REQUIRE_QUESTION must still be open at the write.
+	Automatic receipts are restricted to the foreground launcher and its own completed run. A reusable brief task is looked up
+	under the same locks as allocation. BEFORE_ADD receives its selected task ID under those locks, before any ledger write."""
+	store.kit_checkout_guard(places.ledger_path())
+	if automatic_receipt and any(ev["kind"] != "agent_message" or ev["event"] not in ("forwarded", "failed") for ev in evs):
+		raise ValueError("Only agent message receipts can be written by a foreground launcher")
+	if dashboard_answer and ((evs[0]["kind"], evs[0]["event"]) != ("q", "answer") or any(
+	        (ev["kind"], ev["event"], ev.get("action"), ev.get("q")) != ("t", "wait", "end", evs[0]["id"]) for ev in evs[1:])):
+		raise ValueError("A dashboard answer can only answer one question")
+	w = _Write(evs, new_kind, question_block, require_question, automatic_receipt, reuse_brief_task, dashboard_answer, before_add)
+	os.makedirs(os.path.dirname(w.lp) or ".", exist_ok=True)
+	with open(host.up("GUARD"), "a+") as g:
+		host.up("lock_ex")(g)
+		nid = store._with_ledger_lock(lambda: _do_append(w))
+	if w.releases:
+		archive._finish_question_releases(w.releases, w.release_time)
+	return nid
+
+
+def _do_append(w):
+	"""Append the events with the lock held: assign the next id and batch id, stamp the metadata, rewrite the file atomically."""
+	_check_owner(w)
+	_check_stale_edits(w)
+	_collect(w)
+	for ev in w.wait_changes:
+		_check_task_wait(ev, w.old)
+	_check_bookmarks(w)
+	_check_author_read(w)
+	if w.reuse_brief_task:
+		match = _brief_task_number(replay.ledger_replay("t", w.old)[0], w.evs[0]["title"], w.evs[0]["project"])
+		if match is not None:
+			if w.before_add:
+				w.before_add(match)
+			return match
+	_check_blocks(w)
+	_prepare_answers_and_edits(w)
+	_check_turns(w)
+	_plan_releases(w)
+	_next_id(w)
+	_assign_batch(w)
+	chunks, saved_questions = _compose(w)
+	if w.before_add:
+		w.before_add(w.nid)
+	store._atomic_write_bytes(w.lp, b"".join(chunks))
+	if saved_questions:
+		host.submod("question_topics").refresh(w.old[:w.prior_count], saved_questions)
+	if w.reuse_brief_task:
+		w.evs[0]["id"] = w.nid
+	return w.nid
+
+
+def _check_owner(w):
+	"""Check who may write (the master lock) and work out the session name and the acting master."""
+	if w.author_write:
+		# An author answer or read receipt is checked against the question revision without borrowing a session fence.
+		if host.up("owner_state")(host.up("read_lock")()) == "unknown":
+			raise KitError("BLOCKED (master lock): cannot verify the current owner. Retry after claim.")
+	elif not w.automatic_receipt:
+		store.master_only_write(places.rel_repo(w.lp), locked=True, me=w.me)
+	lock = host.up("read_lock")() or {}
+	w.session = "dashboard" if w.dashboard_answer else "author" if w.author_read else lock.get("name") or "master"
+	w.actor = (lock.get("name") if w.me and w.me == lock.get("pid") and not os.environ.get("SESSION_MASTER_DASHBOARD_WRITE")
+	           and host.up("owner_state")(lock) == "alive" else None)
+
+
+def _check_stale_edits(w):
+	"""Check under the write lock so a stale dashboard cannot replace work already started."""
+	for ev in w.evs:
+		if ev["kind"] == "agent_message":
+			host.check_message(ev, automatic=w.automatic_receipt)
+	for ev in w.evs:
+		if ev.get("kind") == "t" and ev.get("event") == "set" and ("title" in ev or "text" in ev):
+			if int(ev["id"]) not in entries.editable_task_ids():
+				raise KitError("Only open tasks that have never started can be edited")
+		if ev.get("kind") == "t" and ev.get("event") == "amend" and int(ev["id"]) not in entries.not_started_task_ids():
+			raise KitError(entries._amend_refusal(int(ev["id"])))
+		if ev.get("kind") == "q" and ev.get("event") == "picture":
+			q_find(int(ev["id"]), replay.ledger_replay("q", store.ledger_events(False))[0])
+
+
+def _collect(w):
+	"""Sort the events into the groups the later steps check, read the ledger when a step needs it and build the receipts."""
+	evs = w.evs
+	w.cur_fence = host.up("current_fence_token")() if host.has("current_fence_token") else 0
+	w.turns = [ev for ev in evs if ev["kind"] == "q" and not ev.get("imported") and
+	           ev["event"] in ("reply", "close", "followup", "reopen", "answer", "set")]
+	w.wait_changes = [ev for ev in evs if ev.get("kind") == "t" and "on" in ev and not ev.get("imported")]
+	w.bookmarks = [ev for ev in evs if ev["kind"] == "q" and ev["event"] == "bookmark"]
+	w.edits = [ev for ev in evs if ev["kind"] == "q" and ev["event"] == "edit"]
+	w.handled = {ev["id"]: ev for ev in evs if ev["kind"] == "q" and ev["event"] == "handled"}
+	w.touched_tasks = [ev for ev in evs if w.actor and ev["kind"] == "t" and not ev.get("imported")
+	                   and ev["event"] not in ("wait_release", "watermark") and str(ev["id"]).isdigit()
+	                   and not (ev["event"] == "wait" and "q" in ev)]
+	questions_changed = any(ev["kind"] == "q" for ev in evs)
+	w.old = store.ledger_events(False) if (host.up("PROJECTS") or questions_changed or w.new_kind or w.require_question or w.closing or w.wait_changes or w.touched_tasks or any(ev.get("event") == "add" and not ev.get("imported") and not ev.get("batch") for ev in evs)) else []
+	w.receipts = _handled_events(w.old, w.handled, w.touched_tasks, w.actor) if w.handled or w.touched_tasks else []
+
+
+def _check_bookmarks(w):
+	"""A bookmark needs its question in the ledger or the archive; a bookmark in the archive takes the project of that question."""
+	for ev in w.bookmarks:
+		n = ev["id"]
+		if not any(row["kind"] == "q" and row["event"] in ("add", "ask") and str(row["id"]) == str(n) for row in w.old):
+			archived = archive.archived_questions({n}).get(n)
+			if not archived:
+				raise KitError(f"Q{n} not found")
+			if host.up("PROJECTS"):
+				ev["project_id"] = entry_project(archived)
+
+
+def _check_author_read(w):
+	"""A read receipt of the author must name the latest revision of a question that has a master message."""
+	if not w.author_read:
+		return
+	ev = w.evs[0]
+	n = ev["id"]
+	threads = replay.question_threads(w.old)
+	if n not in threads:
+		archive.archived_questions({n}, threads)
+	thread = threads.get(n)
+	if not thread or ev.pop("_revision") != thread["revision"]:
+		raise KitError(f"Q{n} changed. Read the latest conversation with master.py q-show {n}.")
+	if "master_revision" not in thread:
+		raise KitError(f"Q{n} has no master message.")
+	ev["master_revision"] = thread["master_revision"] if ev.pop("_read") else None
+	if host.up("PROJECTS"):
+		ev["project_id"] = thread["project_id"]
+
+
+def _check_blocks(w):
+	"""A task block needs a task that can wait; a required question must still be open."""
+	if w.question_block is not None or w.require_question is not None:
+		block = w.question_block if w.question_block is not None else w.evs[0]
+		_blockable_task(block["id"], replay.ledger_replay("t", w.old)[0])
+	if w.require_question is not None:
+		q_find(w.require_question, replay.ledger_replay("q", w.old)[0])
+
+
+def _prepare_answers_and_edits(w):
+	"""Link every answer to its tasks and write the handling receipt; turn the default of an edit into its option text."""
+	answers = [ev for ev in w.closing if ev["kind"] == "q" and ev["event"] == "answer"]
+	if w.edits or answers:
+		opened = replay.ledger_replay("q", w.old)[0]
+		for ev in w.edits + answers:
+			block = q_find(ev["id"], opened)
+			if ev.get("answer_id"):
+				_record_answer_links(ev, block, w.old)
+				if w.actor:
+					ev["recorded_by"] = w.actor
+					w.receipts.append(_handled_event(ev, w.actor))
+			if ev["event"] == "edit" and ev.get("default"):
+				if approval_options(block):
+					raise KitError(f"Q{ev['id']} requires an explicit picture choice.")
+				letter = ev["default"].strip("()").lower()
+				options = host.up("q_options")(ev.get("text", entries._question_text(block)))
+				if letter in options:
+					ev["default"] = f"({letter}) " + " ".join(options[letter].splitlines())
+
+
+def _check_turns(w):
+	"""Check every conversation turn against the thread and snapshot the tasks that do not wait for an asking turn."""
+	if not w.turns:
+		return
+	threads = replay.question_threads(w.old)
+	for ev in w.turns:
+		_check_turn(ev, threads)
+		if item_facts._asks_author(ev):
+			# Snapshot exceptions once. Later progress must not change the result of replay.
+			waits = {}
+			replay.ledger_replay("t", w.old, waits)
+			idle = entries.editable_task_ids()
+			ev["skip_tasks"] = [tid for tid, (refs, _, _) in waits.items() if tid not in idle and "Q%d" % ev["id"] in refs]
+
+
+def _plan_releases(w):
+	"""Closing events release the tasks that wait for them."""
+	if w.closing and any(ev["kind"] == "t" and "on" in ev for ev in w.old):
+		w.releases = archive._question_releases(w.old, w.evs)
+		if w.releases:
+			w.release_time = time.time()
+
+
+def _next_id(w):
+	"""The next free number of the kind NEW_KIND (also above the watermark of archived items)."""
+	w.nid = None
+	if w.new_kind:
+		wm_ids = [int(e.get("max_id") or 0) for e in w.old if e.get("event") == "watermark" and e.get("kind") == w.new_kind]
+		ev_ids = [int(e["id"]) for e in w.old if e.get("kind") == w.new_kind and str(e.get("id")).isdigit()]
+		w.nid = max(ev_ids + wm_ids + [0]) + 1
+	w.prior_count = len(w.old)
+
+
+def _assign_batch(w):
+	"""10.2.0: batch id of new items: the batch of this session's previous add when it is <= 20 s old, else a new one."""
+	for ev in w.evs:
+		if ev.get("event") == "add" and not ev.get("imported") and not ev.get("batch"):
+			prev = next((e for e in reversed(w.old) if e.get("event") == "add" and e.get("session") == w.session and not e.get("imported")), None)
+			pt = format._epoch((prev or {}).get("ts"))
+			ev["batch"] = prev["batch"] if prev and prev.get("batch") and pt is not None and time.time() - pt <= store.BATCH_SECONDS \
+				else "B" + time.strftime("%Y%m%d-%H%M%S")
+			w.old.append(dict(ev, session=w.session, ts=store.ts_now()))
+
+
+def _compose(w):
+	"""The new content of the ledger file as chunks, and the question events written."""
+	try:
+		with store._open_read(w.lp, "rb") as rf:
+			existing = rf.read()
+	except FileNotFoundError:
+		existing = b""
+	prefix = b"\n" if (existing and not existing.endswith(b"\n")) else b""
+	chunks = [existing, prefix]
+	if w.question_block is not None:
+		w.question_block["on"] = [f"Q{w.nid}"]
+	extra = [w.question_block] if w.question_block is not None else []
+	extra.extend({"kind": "t", "id": n, "event": "wait_release"} for n, wait in w.releases.items() if wait["announce"])
+	owners = store.project_ids(w.old)
+	saved_questions = []
+	for i, ev in enumerate([*(ev for ev in w.evs if ev["event"] != "handled"), *extra, *w.receipts]):
+		d = {"ts": store.ts_now(), "session": w.session, "kit": host.up("kit_version")()}	# 10.2.0: ISO time with the UTC offset (+HH:MM); kit version
+		if w.cur_fence > 0:
+			d["fence"] = w.cur_fence
+		d.update(ev)
+		if w.nid is not None and i == 0:
+			d["id"] = w.nid
+		ref = (d["kind"], str(d["id"]))
+		key = d.get("project_id") or owners.get(ref, "home")
+		if host.up("PROJECTS") and not d.get("imported") and "project" in d and not d.get("project_id"):
+			key = d["project"] if d["project"] in host.up("PROJECTS").rows else "home"
+		owners[ref] = d["project_id"] = key
+		if d["kind"] == "q" and d.get("event") in host.submod("question_pictures").SNAP_EVENTS and not d.get("imported"):
+			snap = _picture_snapshot(d, w.old)
+			if snap is not None:
+				d["snap"] = snap
+		chunks.append((json.dumps(d, ensure_ascii=False) + "\n").encode("utf-8"))
+		if d["kind"] == "q":
+			saved_questions.append(d)
+	return chunks, saved_questions
+
+
+def _check_turn(ev, threads):
+	"""Validate a write against the ledger read inside the append lock, including stale browser submissions."""
+	n = ev["id"]
+	thread = threads.get(n)
+	action = ev["event"]
+	author_started = thread and thread["starter"] == "author"
+	allowed = {"reply": ("master",), "followup": ("author", "answered", "closed"), "close": ("author", "answered"),
+	           "reopen": ("closed",), "answer": ("author",)}
+	if author_started:
+		allowed["reopen"] = ("answered", "closed")
+	if (not thread or ev.pop("_revision", thread["revision"]) != thread["revision"]
+	        or (action != "set" and (thread["turn"] not in allowed[action]
+	                                 or (not author_started and action in ("reply", "followup", "close"))))):
+		raise KitError(f"Q{n} changed or cannot accept {action} now. Read the latest conversation with master.py q-show {n}.")
+	if action == "reply" or (action == "reopen" and author_started):
+		if ev.get("project", thread["project"]) == entries.PROJECT_UNDECIDED:
+			raise KitError(f"Choose a project with q-reply {n} --project NAME or q-project {n} NAME first.")
+		if "project" in ev and thread["project"] not in (None, entries.PROJECT_UNDECIDED, ev["project"]):
+			raise KitError(f"Q{n} already has a project. Check q-show {n} and use q-project {n} NAME to change it.")
+
+
+def approval_options(block):
+	"""Map fixed approval letters to the original explicit attachments."""
+	count = entries.q_field(block, "Approval options")
+	return dict(zip("ABC"[:int(count)], replay.q_attached_pictures(block))) if count in ("1", "2", "3") else {}
+
+
+def _question_events(events, n):
+	"""The ledger events of question N in order."""
+	return [ev for ev in events if ev.get("kind") == "q" and str(ev.get("id")) == str(n)]
+
+
+def _picture_snapshot(d, old):
+	"""Pictures the question has when event D is written (path, size, content hash); None when they cannot be listed."""
+	try:
+		n = d.get("id")
+		if not str(n).isdigit():
+			return None
+		events = _question_events(old, n) + [d]
+		thread = replay.question_threads(events).get(int(n))
+		text = "\n".join(m["text"] for m in thread["messages"]) if thread else str(d.get("text") or "")
+		attached = []
+		for ev in events:
+			if ev.get("replace_pictures"):
+				attached = []
+			attached += [p for p in ev.get("pictures") or () if isinstance(p, str)]
+		key = d.get("project_id") or "home"
+		if host.up("PROJECTS") and key not in host.up("PROJECTS").rows:
+			return None
+		root = host.up("PROJECTS").folder(key) if host.up("PROJECTS") else host.up("PROJECT")
+		return host.submod("question_pictures").snapshot(root, text, attached)
+	except Exception:
+		return None
+
+
+def entry_project(e):
+	"""Project label of a question/task entry (10.9.0); entries without a `- Project:` line belong to the default project."""
+	if host.up("PROJECTS"):
+		return entries.q_field(e, "Project ID") or "home"
+	return entries.q_field(e, "Project") or entries.task_project(None)
+
+
+def q_find(n, opn):
+	"""Return the open question entry number N from OPN, or exit when it is not open."""
+	for e in opn:
+		if replay.q_num(e) == n:
+			return e
+	raise KitError(f"Q{n} is not open (see q-list)")
+
+
+def _record_answer_links(ev, block, events):
+	"""Record the task links present at the answer, including tasks waiting on it."""
+	n = ev["id"]
+	tasks = [int(t) for t in re.findall(r"T(\d+)", entries.q_field(block, "Tasks"))]
+	tasks.extend(t for t, facts in item_facts.task_facts(events).items() if n in entries.task_ids(facts.get("q")))
+	if any(e["kind"] == "t" and "on" in e for e in events):
+		waits = {}
+		replay.ledger_replay("t", events, waits=waits)
+		tasks.extend(t for t, (refs, _, _) in waits.items() if f"Q{n}" in refs)
+	ev.update(answer_title=entries.q_title(block), answer_tasks=list(dict.fromkeys(tasks)), answered_at=store.ts_now())
+
+
+def _handled_event(answer, actor, **fields):
+	"""Build a handling receipt with the answer identifiers, actor and extra fields."""
+	return dict(kind="q", id=answer["id"], event="handled", answer_id=answer["answer_id"], by=actor, **fields)
+
+
+def _handled_events(events, requested, task_events, actor):
+	"""Build explicit and linked-task receipts while the ledger is locked."""
+	if requested and not actor:
+		raise KitError("q-handled needs the claimed master session.")
+	answers = replay._answer_records(events)
+	unknown = requested.keys() - {ev["id"] for ev in answers.values()}
+	if unknown:
+		raise KitError("No tracked answer for " + ", ".join(f"Q{n}" for n in sorted(unknown)))
+	tasks = {int(e["id"]) for e in task_events}
+	result = []
+	for ev in answers.values():
+		if ev.get("handled_by"):
+			continue
+		if ev["id"] in requested:
+			result.append(_handled_event(ev, actor, note=requested[ev["id"]].get("note", "")))
+		else:
+			linked = tasks.intersection(ev.get("answer_tasks", ()))
+			linked.update(int(e["id"]) for e in task_events if (e["event"] == "link" and ev["id"] in entries.task_ids(e.get("q")))
+			              or f"Q{ev['id']}" in (e.get("on") or ()))
+			if linked:
+				result.append(_handled_event(ev, actor, task=min(linked)))
+	return result
+
+
+def t_find(n, opn):
+	"""Return the open task entry number N from OPN, or exit when it is not open."""
+	for e in opn:
+		if entries.t_num(e) == n:
+			return e
+	raise KitError(f"T{n} is not open (see t-list)")
+
+
+def _brief_task_number(open_tasks, title, project):
+	"""Find an open task created for this brief label in the same project."""
+	return next((entries.t_num(e) for e in open_tasks if entries.q_field(e, "Source") == "brief" and
+	             entries.q_field(e, "Project") == project and (not host.up("PROJECTS") or entry_project(e) == (project if project in host.up("PROJECTS").rows else "home"))
+	             and e.splitlines()[0].partition(" | ")[2] == title), None)
+
+
+def _blockable_task(n, opened):
+	"""Return task N if it can wait for a dependency, else exit."""
+	block = t_find(n, opened)
+	if replay.is_prerelease(block):
+		raise KitError(f"T{n} is {replay.PRERELEASE_STATUS}: t-resume {n} reopens it first")
+	return block
+
+
+def _check_task_wait(ev, events):
+	"""Check dependency targets and cycles against the ledger held under the write lock."""
+	n, refs, waits = ev["id"], ev["on"], {}
+	known = {"%s%s" % (str(e.get("kind")).upper(), e.get("id")) for e in events
+	         if e.get("event") == "add" or (e.get("kind") == "q" and item_facts._asks_author(e))}
+	if f"T{n}" in refs:
+		raise KitError(f"T{n} cannot wait for itself")
+	bad = [x for x in refs if not x.startswith("version ") and x not in known]
+	if bad:
+		raise KitError(f"no such question or task: {', '.join(bad)} (see q-list --all, t-list --all)")
+	if ev["event"] != "add":
+		_blockable_task(n, replay.ledger_replay("t", events, waits)[0])
+		paths, seen = [[x] for x in refs if x.startswith("T")], set()
+		while paths:
+			path = paths.pop()
+			for x in waits.get(int(path[-1][1:]), ((),))[0]:
+				if x == f"T{n}":
+					raise KitError(f"T{n} cannot wait in a circle: " + " -> ".join([x] + path + [x]))
+				if x.startswith("T") and x not in seen:
+					seen.add(x)
+					paths.append(path + [x])

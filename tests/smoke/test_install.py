@@ -6,6 +6,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(__file__).resolve().parents[2]
 KIT = ROOT / "session-master-kit"
@@ -45,7 +48,7 @@ class Install(unittest.TestCase):
 			env = {k: v for k, v in os.environ.items() if not k.startswith(("SESSION_MASTER_", "CLAUDE_", "MASTER_"))}
 			env.update(PATH="", HOME=tmp, USERPROFILE=tmp, SESSION_MASTER_PROJECT_DIR=str(project),
 			           SESSION_MASTER_DIR=str(Path(tmp) / "state"), MASTER_NO_CAFFEINE="1")
-			subprocess.run(PYTHON + [KIT / "master.py", "install", project, "--no-self-test"], cwd=project, env=env, check=True, timeout=150)
+			subprocess.run(PYTHON + [Path(tkit.kit_path("master", folder=KIT)), "install", project, "--no-self-test"], cwd=project, env=env, check=True, timeout=150)
 			cmd = PYTHON + [project / KIT.name / "master.py"]
 			for arg in ("q-list", "t-list"):
 				subprocess.run(cmd + [arg], cwd=project, env=env, check=True, timeout=30)

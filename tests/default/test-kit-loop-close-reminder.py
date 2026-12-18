@@ -1,18 +1,18 @@
 """Task loop close reminder: an open task whose linked agents all finished gets one "all agents done -> close it" line in the
 prompt hook, the stop hook and the snapshot; running agents, held and terminal tasks and silenced states get none. ROOT = argv[1]."""
 import contextlib
-import importlib.util
 import json
 import os
 import sqlite3
 import sys
 import unittest
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 HERE = Path(__file__).resolve().parent
-spec = importlib.util.spec_from_file_location("loop_check_base", HERE / "test-task-loop-check.py")
-base = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(base)
+base = tkit.load_path("loop_check_base", HERE / "test-task-loop-check.py")
 base.setUpModule()
 tp = base.tp
 MARK = "all agents done"

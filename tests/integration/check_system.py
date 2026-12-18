@@ -105,4 +105,38 @@ def _c_windows():
 	return "process table, commands and hook pipes"
 
 
-CHECKS = [("windows_commands", wrap(_c_windows)), ("process_table", wrap(_c_process_table)), ("platform_check", wrap(_c_platform_check)), ("push_counter", wrap(_c_push_counter)), ("index_watch", wrap(_c_index_watch)), ("keep_awake", wrap(_c_keep_awake))]
+def _c_system_optimisations():
+	"""Real system calls of platform_optimise on a temporary folder: macOS tmutil exclusion, Windows not-content-indexed attribute (set, read, clear), disk_free everywhere."""
+	import tempfile
+	import kit_loader
+	po = kit_loader.load("smk_platform_optimise_it", os.path.join(KIT, "platform_optimise.py"))
+	free, total = po.disk_free(TMP)
+	assert 0 < free <= total, "disk_free %r/%r" % (free, total)
+	be = po.Backend()
+	if not (be.backup_supported() or be.index_supported()):
+		return "disk_free ok; no per-folder system call on this system"
+	home = os.path.expanduser("~")
+	folder = tempfile.mkdtemp(prefix="smk-optimise-", dir=home if be.backup_supported() else None)	# the default temp folder of macOS is excluded already
+	try:
+		if be.backup_supported():
+			assert not be.backup_excluded(folder), "new folder already excluded"
+			be.backup_exclude(folder)
+			assert be.backup_excluded(folder), "exclusion not visible"
+			be.backup_include(folder)
+			assert not be.backup_excluded(folder), "exclusion not removed"
+			return "tmutil exclusion set, seen and removed; disk_free ok"
+		assert not be.index_excluded(folder)
+		be.index_exclude(folder)
+		assert be.index_excluded(folder), "attribute not set"
+		child = os.path.join(folder, "new-file.txt")
+		with open(child, "w") as fh:
+			fh.write("x")
+		assert be.index_excluded(child), "a new file does not inherit the attribute"
+		be.index_include(folder)
+		assert not be.index_excluded(folder), "attribute not cleared"
+		return "not-content-indexed attribute set, inherited by a new file, cleared; disk_free ok"
+	finally:
+		shutil.rmtree(folder, ignore_errors=True)
+
+
+CHECKS = [("windows_commands", wrap(_c_windows)), ("process_table", wrap(_c_process_table)), ("platform_check", wrap(_c_platform_check)), ("push_counter", wrap(_c_push_counter)), ("index_watch", wrap(_c_index_watch)), ("keep_awake", wrap(_c_keep_awake)), ("system_optimisations", wrap(_c_system_optimisations))]

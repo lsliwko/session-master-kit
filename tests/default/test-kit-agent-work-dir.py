@@ -3,6 +3,9 @@
 Usage: python3 test-kit-agent-work-dir.py KIT_FOLDER"""
 import atexit
 import importlib.util, json, os, shutil, subprocess, sys, tempfile, time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
@@ -19,14 +22,9 @@ json.dump({"tooling": {"agent_cache_dir": ROOT}, "work_sweep": {"enabled": False
 ENV = dict(os.environ, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=ST, CLAUDE_SESSION_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1",
            MASTER_NO_STATS="1", MASTER_TEST_LOAD="1", MASTER_NO_BUILD_CHECK="1", AFTER_DEMO_BUSY="[]", PYTHONIOENCODING="utf-8")
 M = os.path.join(P, "session-master-kit", "master.py")
-fails = 0
 
 
-def ok(cond, what, extra=""):
-	"""Print a PASS or FAIL line for COND."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what + ("" if cond else "\n" + str(extra)))
-	fails += 0 if cond else 1
+ok = tkit.ok
 
 
 def run(*args):
@@ -96,9 +94,7 @@ rc, out = run("archive", "evil1", "evil2", "evil3", "evil4", "evil5", "--force")
 ok(rc == 0 and os.path.isdir(outside) and os.path.exists(os.path.join(outside, "keep.txt")) and os.path.isdir(ROOT) and os.path.isdir(os.path.expanduser("~"))
    and out.count("work dir kept") == 5 and "removed" not in out.replace("archived", ""), "guard refuses outside root, root, symlink, home, /", out)
 # stall check sees the dir (registry work_dir is a sign of life)
-spec = importlib.util.spec_from_file_location("tp_wd", os.path.join(P, "examples", "plugins", "task_progress.py"))
-tp = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(tp)
+tp = tkit.load_path("tp_wd", os.path.join(P, "examples", "plugins", "task_progress.py"))
 work = os.path.join(ROOT, "delta")
 old = time.time() - 5000
 open(os.path.join(work, "live.log"), "w").write("x")
@@ -110,5 +106,5 @@ os.utime(os.path.join(work, "live.log"), None)
 a1 = tp._agent_activity(e, P)
 ok(a0 is not None and a1 is not None and a1 > a0 + 3000, "stall check: fresh file in the registry work_dir counts", (a0, a1))
 shutil.rmtree(T, ignore_errors=True)
-print("ALL PASS" if not fails else "%d FAILED" % fails)
-sys.exit(1 if fails else 0)
+print("ALL PASS" if not tkit.failures() else "%d FAILED" % tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

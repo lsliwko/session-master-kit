@@ -1,0 +1,53 @@
+"""Hooks from the session and agent code up to the plugin host: events, claim/status lines and brief pitfalls.
+
+The entry file registers the host functions with register(); without a host (before it, or in a process that never loads plugins)
+emit() and show() do nothing and lines() returns an empty list."""
+
+_HOST = {}
+
+
+def register(event=None, show=None, lines=None, commands=None, hook=None, complete=None, totals=None):
+	"""Set callbacks for plugin events, display, built-in commands, hooks, agent cleanup and usage totals."""
+	_HOST.update(event=event, show=show, lines=lines, commands=commands, hook=hook, complete=complete, totals=totals)
+
+
+def emit(event, **fields):
+	"""Send the plugin event EVENT with FIELDS to the host."""
+	func = _HOST.get("event")
+	if func:
+		func(event, **fields)
+
+
+def show(kind):
+	"""Print the plugin lines of KIND ("claim", "status")."""
+	func = _HOST.get("show")
+	if func:
+		func(kind)
+
+
+def lines(kind, *args, **options):
+	"""Plugin lines of KIND ("claim", "status", "pitfalls"), as a list."""
+	func = _HOST.get("lines")
+	return func(kind, *args, **options) if func else []
+
+
+def commands():
+	"""Names of the built-in commands (empty without a registered function: a plugin may not take these names)."""
+	func = _HOST.get("commands")
+	return func() if func else frozenset()
+
+
+def run_hook(name):
+	"""Run a hook by command name through the entry point."""
+	return _HOST["hook"](name)
+
+
+def complete(name):
+	"""Notify the registered cleanup service after an agent finishes."""
+	if _HOST.get("complete"):
+		_HOST["complete"](name)
+
+
+def token_totals_lines(stats, ledger, project_id, lo, hi):
+	"""Render usage totals through the host's shared dashboard calculation."""
+	return _HOST["totals"](stats, ledger, project_id, lo, hi)

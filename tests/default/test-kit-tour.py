@@ -9,6 +9,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from setup_fixture import KIT, ROOT, SetupCase
@@ -82,11 +85,7 @@ class SampleConfig(SetupCase):
 def importlib_spec():
 	"""Load the providers package of the kit under a private name."""
 	import importlib.util
-	spec = importlib.util.spec_from_file_location("kit_tour_providers", str(KIT / "providers" / "__init__.py"))
-	mod = importlib.util.module_from_spec(spec)
-	sys.modules["kit_tour_providers"] = mod
-	spec.loader.exec_module(mod)
-	return mod
+	return tkit.load_path("kit_tour_providers", str(KIT / "providers" / "__init__.py"), register=True)
 
 
 class Tour(unittest.TestCase):

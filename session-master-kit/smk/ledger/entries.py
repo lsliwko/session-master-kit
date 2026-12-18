@@ -1,0 +1,208 @@
+"""Markdown entries of questions and tasks: field readers, project label, task text, amendments, editable tasks."""
+import json
+import os
+import re
+from smk.ledger import host
+from smk.ledger import store
+
+
+def _q_block(n, title, asked, board, where, question, default, project=None, tasks=None, pictures=None, topic="", approval=0, all_pictures=False):
+	"""Markdown entry of an open question; `project` (10.9.0) adds the `- Project:` line below the header like a task entry,
+	`tasks` (10.10.0) the `- Tasks: T1, T2` line of the tasks the question comes from."""
+	dline = ("- Default (OK =): %s\n" % default) if default else ""
+	pline = ("- Project: %s\n" % project) if project else ""
+	pline += ("- Tasks: %s\n" % tasks_text(tasks)) if tasks else ""
+	pline += ("- Pictures: %s\n" % json.dumps(pictures)) if pictures else ""
+	pline += ("- Approval options: %d\n" % approval) if approval else ""
+	pline += "- All pictures: yes\n" if all_pictures else ""
+	pline += ("- Topic: %s\n" % topic) if topic else ""
+	return f"### Q{n} | {title}\n{pline}- Asked: {asked} (last: {asked})\n- Board: {board}\n- Where: {where}\n- Question: {_task_text(question)}\n{dline}- Status: open\n"
+
+
+def task_ids(value):
+	"""Return the task numbers of a stored `task` field (None, one number or a list of numbers) as a list of ints, order kept."""
+	if value in (None, "", []):
+		return []
+	out = []
+	for x in (value if isinstance(value, (list, tuple)) else [value]):
+		try:
+			if int(x) not in out:
+				out.append(int(x))
+		except (TypeError, ValueError):
+			continue
+	return out
+
+
+def tasks_text(value):
+	"""Return 'T1, T2' for the task numbers of VALUE (see task_ids); '' when there are none."""
+	return ", ".join("T%d" % n for n in task_ids(value))
+
+
+def _with_tasks(block, tasks):
+	"""Return the question entry `block` with a `- Tasks: T1, T2` line (replaced in place, else below the Project line or the header)."""
+	line = "- Tasks: " + tasks_text(tasks)
+	if q_field(block, "Tasks"):
+		return re.sub(r"(?m)^- Tasks: .*$", lambda m: line, block, count=1)
+	if q_field(block, "Project"):
+		return re.sub(r"(?m)^(- Project: .*)$", lambda m: m.group(1) + "\n" + line, block, count=1)
+	return re.sub(r"(?m)^### [TQ]\d+ .*?$", lambda m: m.group(0) + "\n" + line, block, count=1)
+
+
+PROJECT_UNDECIDED = "(master decides)"	# label of a task or question added without a project: the master sets the real one
+
+
+def task_project(value=None):
+	"""Target label only. Never use a task project as a checkout path."""
+	if value is None:
+		key = host.up("PROJECTS").current() if host.up("PROJECTS") else "home"
+		name = host.up("P").configured_project_name(host.up("CONFIG")) if key == "home" else None
+		value = os.environ.get("MASTER_TASK_PROJECT") or name or (key if host.up("PROJECTS") else os.path.basename(host.up("PROJECT")))
+	if not isinstance(value, str) or not value.strip() or len(value.strip()) > 120 or len(value.strip().splitlines()) != 1 or "\0" in value:
+		raise ValueError("project must be a single line of 1 to 120 characters")
+	return value.strip()
+
+
+def _named_home_owner(value):
+	"""Give an implicit home label the home ID even if that label is also another project's ID."""
+	if (value is None and host.up("PROJECTS") and host.up("PROJECTS").current() == "home"
+	        and not os.environ.get("MASTER_TASK_PROJECT") and host.up("P").configured_project_name(host.up("CONFIG"))):
+		return {"project_id": "home"}
+	return {}
+
+
+def dashboard_task_project():
+	"""Keep the unassigned choice as the dashboard default until a home name is configured."""
+	return task_project() if host.up("P").configured_project_name(host.up("CONFIG")) else PROJECT_UNDECIDED
+
+
+def _with_project(block, project):
+	"""Return the task or question entry `block` with its `- Project:` line set to `project` (replaced in place, else below the header)."""
+	line = "- Project: " + project
+	# A verbatim import can already have the field. Keep its original position.
+	if q_field(block, "Project"):
+		return re.sub(r"(?m)^- Project: .*$", lambda m: line, block, count=1)
+	# Keep Status, Tokens, Ledger and Result contiguous for existing readers.
+	return re.sub(r"(?m)^### [TQ]\d+ .*?$", lambda m: m.group(0) + "\n" + line, block, count=1)
+
+
+def _task_text(text):
+	"""Indent continuations so multiline descriptions stay inside the Task field."""
+	return "\n  ".join(text.splitlines())
+
+
+def _t_block(n, title, added, source, task):
+	"""Return the markdown entry of a new open task."""
+	return f"### T{n} | {title}\n- Added: {added}\n- Source: {source}\n- Task: {_task_text(task)}\n- Status: open ({added})\n"
+
+
+AMEND_KEY = "Extra instructions"	# field of the text appended by t-amend; the Task field keeps the original text
+
+
+def _with_amendment(block, date, text):
+	"""Task block with one more `- Extra instructions:` line above the Status line."""
+	line = f"- {AMEND_KEY}: ({date}) {_task_text(text)}\n"
+	return re.sub(r"(?m)^- Status: ", lambda m: line + m.group(0), block, count=1)
+
+
+def amendment_count(block):
+	"""Number of t-amend additions in a task block."""
+	return len(re.findall(r"(?m)^- " + AMEND_KEY + ": ", block))
+
+
+_SIMILAR_SKIP = frozenset("add and are bug but can fix for from has have into new not now one should task that the then this use when will with".split())
+
+
+def _words(text):
+	"""Set of lower-case words of 3 or more characters, without filler words."""
+	return set(re.findall(r"\w{3,}", str(text).lower())) - _SIMILAR_SKIP
+
+
+def similar_tasks(title, task, entries, limit=3):
+	"""[(number, title)] of the task blocks ENTRIES whose words overlap the new TITLE or TITLE + TASK text, best first.
+
+	Similar: at least 2 shared title words that are half of the shorter title, or at least 3 shared words of title and
+	text that are half of the shorter text."""
+	new_title, new_all = _words(title), _words(title + " " + task)
+	plain = lambda s: re.findall(r"\w+", s.lower())
+	found = []
+	for e in entries:
+		old_title = _words(q_title(e))
+		old_all = old_title | _words(_question_text(e, "Task"))
+		best = 1.0 if plain(title) and plain(title) == plain(q_title(e)) else 0.0	# the same title, also a single word
+		for a, b, need in ((new_title, old_title, 2), (new_all, old_all, 3)):
+			shared = len(a & b)
+			if shared >= need and shared * 2 >= min(len(a), len(b)):
+				best = max(best, shared / min(len(a), len(b)))
+		if best:
+			found.append((-best, t_num(e), q_title(e)))
+	return [(n, t) for _, n, t in sorted(found)[:limit]]
+
+
+def editable_task_ids(imported_paused=False):
+	"""Exclude previous work even after a task is paused, marked idle or reopened. With imported_paused a task that
+	ledger-import read as PAUSED counts as not started."""
+	ids = set()
+	idle = ("open", "idle")
+	for ev in store.ledger_events(False):
+		if ev.get("kind") != "t" or not str(ev.get("id")).isdigit():
+			continue
+		n, event = int(ev["id"]), ev.get("event")
+		if event == "add":
+			status = q_field(ev.get("raw") or "", "Status")
+			if not status or status.lower().startswith(idle + (("paused",) if imported_paused and ev.get("imported") else ())):
+				ids.add(n)
+		elif event in ("done", "prerelease", "reopen", "tokens", "spend", "check", "size") or (
+			event == "status" and not str(ev.get("text")).lower().startswith(
+				idle + (("paused",) if imported_paused and ev.get("imported") else ()))):
+			ids.discard(n)
+	# Progress-only starts do not emit a ledger status. Check the full history, not the UI's recent slice.
+	db = os.path.join(host.up("STATE"), "plugins", "task_progress", "task_progress.db")
+	if ids and os.path.isfile(db):
+		import sqlite3
+		from contextlib import closing
+		try:
+			with closing(sqlite3.connect(host.up("P").sqlite_ro_uri(db), uri=True, timeout=2)) as conn:	# 10.8.1: encoded URI
+				ids.difference_update(row[0] for row in conn.execute(
+					"SELECT task_id FROM task_progress WHERE state != 'idle' OR progress_pct > 0 OR accumulated_seconds > 0 "
+					"UNION SELECT task_id FROM task_progress_history WHERE state != 'idle' OR progress_pct > 0"))
+		except sqlite3.Error:
+			return set()
+	return ids
+
+
+def not_started_task_ids():
+	"""Open or paused tasks without any recorded work: editable_task_ids() minus the tasks of a registered agent."""
+	return editable_task_ids(imported_paused=True) - _agent_task_ids()
+
+
+def _agent_task_ids():
+	"""Task numbers that have an agent in the process registry or its archives."""
+	return {int(str(t).lstrip("Tt")) for e in host.submod("task_trace")._all_procs() for t in e.get("tasks") or []
+	        if str(t).lstrip("Tt").isdigit()}
+
+
+def _amend_refusal(n):
+	"""Message for a task that t-amend must not change."""
+	return f"T{n} has already started or finished: t-amend only changes a task that is not started; add a new task with t-add"
+
+
+def q_field(e, name):
+	"""Return the text of the `- NAME:` line of the entry E, or ''."""
+	m = re.search(r"(?m)^- " + name + r": (.*)$", e)
+	return m.group(1).strip() if m else ""
+
+
+def _question_text(e, field="Question"):
+	"""Read the Question or Answer field, including indented continuation lines."""
+	m = re.search(r"(?m)^- " + field + r": (.*(?:\n[ \t].*)*)", e)
+	return "\n".join(line.strip() for line in m.group(1).splitlines()) if m else ""
+
+
+def q_title(e):
+	"""Return the title of the markdown entry E."""
+	return e.split("\n", 1)[0].split("|", 1)[1].strip()
+
+
+def t_num(e):
+	"""Return the task number of the markdown entry E."""
+	return int(re.match(r"### T(\d+) ", e).group(1))

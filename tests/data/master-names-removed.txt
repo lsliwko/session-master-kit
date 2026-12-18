@@ -1,0 +1,7 @@
+# Names that may be absent from master although a list of a released tree has them. One name per line, then ' # reason'.
+_HELP_SKIP # replaced by the command table of step 3
+_include # the parts master_*.py are modules of the package smk now; nothing is run inside master.py's namespace
+_SELF_PROXY # file modules get the master module itself (or a facade stand-in) as M
+_SelfProxy # see _SELF_PROXY
+_lazy_forwarder # the lazy functions are answered by the facade
+_s # loop variable of the UTF-8 stream setup

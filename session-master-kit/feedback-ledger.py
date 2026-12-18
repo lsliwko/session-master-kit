@@ -74,18 +74,10 @@ def _providers():
 	"""Return the providers/__init__.py module next to this script (loaded once), or None when it cannot be loaded."""
 	if _PROVIDERS:
 		return _PROVIDERS[0]
-	import importlib.util
-	prev = sys.dont_write_bytecode
-	sys.dont_write_bytecode = True
-	mod = None
 	try:
-		spec = _KL.spec("session_master_providers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers", "__init__.py"))
-		mod = importlib.util.module_from_spec(spec)
-		spec.loader.exec_module(mod)
+		mod = _KL.providers(os.path.dirname(os.path.abspath(__file__)))
 	except Exception:
 		mod = None
-	finally:
-		sys.dont_write_bytecode = prev
 	_PROVIDERS.append(mod)
 	return mod
 

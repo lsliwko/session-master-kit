@@ -8,7 +8,7 @@
 ![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-64748b)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-4f46e5)](LICENSE)
 
-**Version 11.9.0** · [Quick start](#quick-start) · [Dashboard](#dashboard) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md) · [Plugins](PLUGINS.md) · [Changelog](CHANGELOG.md)
+**Version 12.0.0** · [Quick start](#quick-start) · [Dashboard](#dashboard) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md) · [Architecture](ARCHITECTURE.md) · [Plugins](PLUGINS.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
@@ -25,6 +25,52 @@ any supported provider, continues where the last one stopped.
 <img src="docs/dashboard-overview.png" alt="Dashboard: open questions, open tasks, context window with sub-agents, and token usage" width="100%">
 
 <p align="center"><sub>The local dashboard, shown with demo data.</sub></p>
+
+## Quick start
+
+Ask your agent to "install from https://github.com/lsliwko/session-master-kit", or do it yourself.
+
+**1. Install into your project.** The installer lists every file and hook setting it would change, then asks.
+
+```sh
+git clone https://github.com/lsliwko/session-master-kit.git
+python3 -I session-master-kit/session-master-kit/installer.py setup /path/to/project
+```
+
+**2. Add your rules.** In the project, copy `session-master-kit/templates/hard-rules.md` to `docs/hard-rules.md`, and paste the
+[agent rules](INSTRUCTIONS.md#project-rules-to-paste) into `AGENTS.md` or `CLAUDE.md`.
+
+**3. Start working.** Your agent runs these commands itself once the rules are in place:
+
+```sh
+python3 -I session-master-kit/master.py claim my-session       # become master
+python3 -I session-master-kit/master.py t-add --title "Login page" "Add a login page"
+python3 -I session-master-kit/master.py t-amend 1 "Add a reset link"   # more instructions for a task not started yet
+python3 -I session-master-kit/master.py brief login-page --task 1
+python3 -I session-master-kit/master.py t-done 1 "Login page added, tests pass"
+python3 -I session-master-kit/master.py report --weekly --by task
+```
+
+<details>
+<summary><b>Other ways to install</b>: global command, manual copy, MCP search</summary>
+
+<br>
+
+**Global command.** `pipx install /path/to/session-master-kit` adds `smk`. Run `smk setup .` in a project (`--dry-run` previews it)
+and `smk dashboard` to open the dashboard.
+
+**Manual copy.** `python3 -I <kit>/session-master-kit/master.py install <project>` copies the kit into `<project>/session-master-kit/`
+and creates the takeover skills. Add `--dry-run` to list the files first. Your plugins, briefs and configuration are never replaced.
+Then merge the hook template of your agent from the [table below](#supported-agents).
+
+**Configuration and search.** Copy `session-master-config.json` to `session-master-kit/session-master-config.json` and change what
+you need; the file is JSON5 and explains every setting. `smk setup --mcp` registers the `search_docs` and `search_code` tools for
+your agent; agents without MCP can use the [HTTP search](DASHBOARD-API.md#code-and-docs-indexes) of the dashboard.
+
+Details: [Interactive setup and CLI](INSTRUCTIONS.md#interactive-setup-and-cli), [Install into a project](INSTRUCTIONS.md#install-into-a-project),
+[MCP server](INSTRUCTIONS.md#mcp-server), [root-folder scripts](INSTRUCTIONS.md#root-folder-scripts) (`dashboard.sh`, `update.sh`, ...).
+
+</details>
 
 ## What you get
 
@@ -75,68 +121,6 @@ stateDiagram-v2
 4. The agent ends with a six-line report and the status line `STATUS: DONE`. An agent that runs out of context ends with `STATUS: HANDOFF`, and `brief --continue` starts its successor.
 5. The master reviews the result, merges the copy with `merge-copies` (your tests run after each merge) and closes the task (`t-done`).
 6. Tokens, time and changed files stay joined to the task (`t-trace`). The handover tells the next session where things stand.
-
-## Try it first: a 90-second offline tour
-
-One task is blocked, a decision arrives, and a second session finishes it. The events are invented, the output comes from the same
-renderer as `master.py t-trace`, and every step names the kit file that does the work. It needs no install, provider or network and writes nothing.
-
-```sh
-python3 -I examples/tour.py
-```
-
-```text
-Step 2. The agent is blocked and a question is asked
-  code: session-master-kit/master_tooling.py (t-block, q-add)
-  2031-03-04 09:20:00  task block  on=['Q1'] reason=needs a decision on the column separator
-  2031-03-04 09:20:30  Q1 add  Comma or semicolon as the separator?
-```
-
-## Quick start
-
-Ask your agent to "install from https://github.com/lsliwko/session-master-kit", or do it yourself.
-
-**1. Install into your project.** The installer lists every file and hook setting it would change, then asks.
-
-```sh
-git clone https://github.com/lsliwko/session-master-kit.git
-python3 -I session-master-kit/session-master-kit/installer.py setup /path/to/project
-```
-
-**2. Add your rules.** In the project, copy `session-master-kit/templates/hard-rules.md` to `docs/hard-rules.md`, and paste the
-[agent rules](INSTRUCTIONS.md#project-rules-to-paste) into `AGENTS.md` or `CLAUDE.md`.
-
-**3. Start working.** Your agent runs these commands itself once the rules are in place:
-
-```sh
-python3 -I session-master-kit/master.py claim my-session       # become master
-python3 -I session-master-kit/master.py t-add --title "Login page" "Add a login page"
-python3 -I session-master-kit/master.py t-amend 1 "Add a reset link"   # more instructions for a task not started yet
-python3 -I session-master-kit/master.py brief login-page --task 1
-python3 -I session-master-kit/master.py t-done 1 "Login page added, tests pass"
-python3 -I session-master-kit/master.py report --weekly --by task
-```
-
-<details>
-<summary><b>Other ways to install</b>: global command, manual copy, MCP search</summary>
-
-<br>
-
-**Global command.** `pipx install /path/to/session-master-kit` adds `smk`. Run `smk setup .` in a project (`--dry-run` previews it)
-and `smk dashboard` to open the dashboard.
-
-**Manual copy.** `python3 -I <kit>/session-master-kit/master.py install <project>` copies the kit into `<project>/session-master-kit/`
-and creates the takeover skills. Add `--dry-run` to list the files first. Your plugins, briefs and configuration are never replaced.
-Then merge the hook template of your agent from the [table below](#supported-agents).
-
-**Configuration and search.** Copy `session-master-config.json` to `session-master-kit/session-master-config.json` and change what
-you need; the file is JSON5 and explains every setting. `smk setup --mcp` registers the `search_docs` and `search_code` tools for
-your agent; agents without MCP can use the [HTTP search](DASHBOARD-API.md#code-and-docs-indexes) of the dashboard.
-
-Details: [Interactive setup and CLI](INSTRUCTIONS.md#interactive-setup-and-cli), [Install into a project](INSTRUCTIONS.md#install-into-a-project),
-[MCP server](INSTRUCTIONS.md#mcp-server), [root-folder scripts](INSTRUCTIONS.md#root-folder-scripts) (`dashboard.sh`, `update.sh`, ...).
-
-</details>
 
 ## Dashboard
 
@@ -250,8 +234,8 @@ Put a Python file into `session-master-kit/plugins/` to add commands, react to e
 
 ## Engineering
 
-- **Standard library only.** No packages, Git, Node.js or other installed programs. Operating-system specific code lives in one
-  module, `platform_compat.py`, so macOS, Linux and Windows share the rest.
+- **Standard library only.** No packages, Git, Node.js or other installed programs. Operating-system specific code lives in
+  `smk/base/platform_compat.py` and `platform_optimise.py`, so macOS, Linux and Windows share the rest.
 - **A ledger, not a database.** Tasks and questions are appended to a JSONL ledger, the single source of truth. The Markdown
   files you read are views generated from it, and a hand edit of a view is detected.
 - **One master at a time.** The master lock carries a monotonic fencing token, and master-only commands
@@ -259,7 +243,7 @@ Put a Python file into `session-master-kit/plugins/` to add commands, react to e
 - **Careful state writes.** Whole files are written to a temporary file, flushed and replaced atomically; read-modify-write
   cycles and ledger appends run under a file lock. A damaged JSON file is copied aside before it is rewritten, and a damaged JSONL line is skipped and kept.
 - **One file per provider.** Each agent host is a class in `session-master-kit/providers/` behind one interface, so supporting
-  another host means adding one file ([how to](INSTRUCTIONS.md#how-to-add-a-provider)). Plugins extend the kit through a
+  another host means adding a file and [registering its ID](INSTRUCTIONS.md#how-to-add-a-provider). Plugins extend the kit through a
   documented API.
 - **Updates that can be undone.** An update copies the previous version aside, tests the new files in a temporary project, and
   restores the previous version when a check fails.
@@ -280,8 +264,9 @@ supported agent. Limits per system: [Known limits](INSTRUCTIONS.md#known-limits)
 | Path | Content |
 |---|---|
 | `session-master-kit/` | The folder that is installed into a project. Inside it: |
-| `master.py`, `dashboard.py` | Command line entry (the `master_*.py` files are its parts); dashboard server and page |
-| `platform_compat.py`, `state_files.py` | All operating-system code; reading, writing and locking of state files |
+| `master.py`, `dashboard.py` | [Command dispatch](ARCHITECTURE.md#how-a-command-runs) and [dashboard server](ARCHITECTURE.md#dashboard) |
+| `smk/` | [Package layout and module inventory](ARCHITECTURE.md#layers) |
+| `platform_compat.py`, `state_files.py`, `platform_optimise.py` | The first two forward to `smk/base/`. The third implements platform operations for `optimize`. |
 | `providers/`, `templates/` | One file per supported agent; hard rules, brief, handover and hook templates |
 | `examples/`, `benchmark/`, `tests/` | Example plugins and hook settings, benchmark scripts, tests |
 
@@ -289,6 +274,6 @@ supported agent. Limits per system: [Known limits](INSTRUCTIONS.md#known-limits)
 
 ## Documentation and licence
 
-[**INSTRUCTIONS.md**](INSTRUCTIONS.md) full manual · [**PLUGINS.md**](PLUGINS.md) plugin guide ·
+[**INSTRUCTIONS.md**](INSTRUCTIONS.md) full manual · [**ARCHITECTURE.md**](ARCHITECTURE.md) code structure · [**PLUGINS.md**](PLUGINS.md) plugin guide ·
 [**DASHBOARD-API.md**](DASHBOARD-API.md) REST API · [**CHANGELOG.md**](CHANGELOG.md) releases ·
 [**benchmark/README.md**](benchmark/README.md) benchmarks · Licence: [MIT](LICENSE)

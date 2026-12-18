@@ -72,7 +72,7 @@ class RecordedProcesses(base.RecordedProcesses):
 		os.makedirs(state, exist_ok=True)
 		code = """import importlib.util as u,json,os,sys
 def load(n,p):
-	s=u.spec_from_file_location(n,p);m=u.module_from_spec(s);sys.modules[n]=m;s.loader.exec_module(m);return m
+	s=u.spec_from_file_location(n,p);m=u.module_from_spec(s);sys.modules[n]=m;s.loader.exec_module(m);return sys.modules[n]
 pc=load("smk_platform_compat",os.path.join(sys.argv[1],"platform_compat.py"))
 pc.keepawake_python_argv=lambda s:[sys.executable,"-c","import time;time.sleep(60)  # "+pc.KEEPAWAKE_MARKER]
 cmds={}

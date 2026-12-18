@@ -15,6 +15,9 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = os.path.abspath(sys.argv.pop(1)) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 T = os.path.realpath(tempfile.mkdtemp(prefix="kitident-"))
@@ -27,11 +30,7 @@ KIDS = []
 
 def load(name, path):
 	"""Load the module file PATH as NAME."""
-	spec = importlib.util.spec_from_file_location(name, path)
-	mod = importlib.util.module_from_spec(spec)
-	sys.modules[name] = mod
-	spec.loader.exec_module(mod)
-	return mod
+	return tkit.load_path(name, path, register=True)
 
 
 def put(path, data):
@@ -52,8 +51,7 @@ def get(path):
 
 def kit(project):
 	"""Copy the kit into PROJECT and return PROJECT."""
-	shutil.copytree(os.path.join(SRC, "session-master-kit"), os.path.join(project, "session-master-kit"),
-	                ignore=shutil.ignore_patterns(".state", "__pycache__", ".DS_Store"))
+	tkit.copy_kit(os.path.join(project, "session-master-kit"), tkit.kit_dir(root=SRC), skip=(".state", "__pycache__", ".DS_Store", ))
 	return project
 
 
@@ -240,7 +238,7 @@ class StateFolder(unittest.TestCase):
 		"""`claim` that finds the folder taken after its start runs again with the folder of its project."""
 		with mock.patch.object(M, "STATE", self.base), mock.patch.object(M, "PROJECT", A), mock.patch.object(M.subprocess, "call", return_value=7) as call:
 			put(os.path.join(self.base, P.OWNER_FILE), {"path": B})
-			with self.assertRaises(SystemExit) as end:
+			with self.assertRaises(M.KitError) as end:
 				M._claim_state()
 			self.assertEqual(end.exception.code, 7)
 			self.assertIn(os.path.join(A, "session-master-kit", "master.py"), call.call_args[0][0])

@@ -1,20 +1,18 @@
 #!/usr/bin/env python3
 """Tests for the provider self-test (session-master-kit/provider_self_test.py): notes per gap, dedupe, resolve, in-use rule."""
 
-import importlib.util
 import json
 import os
 import sys
 import tempfile
 import time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-spec = importlib.util.spec_from_file_location("pst_under_test", os.path.join(ROOT, "session-master-kit", "provider_self_test.py"))
-PST = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(PST)
-_pspec = importlib.util.spec_from_file_location("pst_providers", os.path.join(ROOT, "session-master-kit", "providers", "__init__.py"))
-P = importlib.util.module_from_spec(_pspec)
-_pspec.loader.exec_module(P)
+PST = tkit.load_path("pst_under_test", tkit.kit_path("provider_self_test", root=ROOT))
+P = tkit.load_path("pst_providers", tkit.kit_path("providers", root=ROOT))
 
 NOW = time.mktime(time.strptime("2026-12-14T12:00", "%Y-%m-%dT%H:%M"))
 failures = []
@@ -49,8 +47,8 @@ def entry(pid, models=("m1",), remaining=50.0):
 
 
 def row(pid, hours_ago=1, kind="session"):
-	"""Return a session-ledger row of PID that started HOURS_AGO hours before NOW."""
-	t = time.strftime("%Y-%m-%dT%H:%M", time.localtime(NOW - hours_ago * 3600))
+	"""Return a session-ledger row of PID that started HOURS_AGO hours before NOW (UTC start, as the stats ledger writes it)."""
+	t = time.strftime("%Y-%m-%dT%H:%M", time.gmtime(NOW - hours_ago * 3600))
 	return {"provider": pid, "kind": kind, "start": t, "duration_s": 60}
 
 
@@ -61,6 +59,20 @@ with tempfile.TemporaryDirectory() as tmp:
 
 	check(PST.providers_in_use(rows, NOW) == ["claude", "gpt"], "in use = ledger activity within 7 days (old and rollup rows ignored)")
 	check(PST.providers_in_use([dict(row("gemini", hours_ago=24 * 8), duration_s=24 * 3600 * 2)], NOW) == ["gemini"], "activity end (start + duration) counts")
+
+	if hasattr(time, "tzset"):	# the stats ledger writes UTC: the reader must not depend on the local zone
+		old_tz = os.environ.get("TZ")
+		try:
+			os.environ["TZ"] = "XXX-10"	# UTC+10 without a tz database
+			time.tzset()
+			edge = row("gpt", hours_ago=24 * 7 - 5)	# 5 h inside the 7-day window; read as local time it would fall outside
+			check(PST.providers_in_use([edge], NOW) == ["gpt"], "UTC start is read as UTC under a non-UTC TZ")
+		finally:
+			if old_tz is None:
+				os.environ.pop("TZ", None)
+			else:
+				os.environ["TZ"] = old_tz
+			time.tzset()
 
 	# 1. in use with models + allowance: no note
 	catalog = [entry("claude"), entry("gpt"), entry("gemini", models=(), remaining=None)]

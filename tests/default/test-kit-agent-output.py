@@ -2,7 +2,6 @@
 """Tests for the dashboard sub-agent console: transcript tail summaries for the Claude, Codex and generic JSONL layouts, the
 line and byte bounds, the status-file fallback, and the read-only `GET /api/v2/agents/NAME/output` endpoint (known agent, unknown agent,
 path-injection attempts). Usage: python3 test-kit-agent-output.py [KIT_PROJECT_ROOT]"""
-import importlib.util
 import json
 import os
 import shutil
@@ -14,6 +13,9 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
@@ -23,10 +25,7 @@ KIT = os.path.join(ROOT, "session-master-kit")
 
 def load_metrics():
 	"""Import dashboard_metrics.py as a standalone module."""
-	spec = importlib.util.spec_from_file_location("kit_agent_out_metrics", os.path.join(KIT, "dashboard_metrics.py"))
-	mod = importlib.util.module_from_spec(spec)
-	spec.loader.exec_module(mod)
-	return mod
+	return tkit.load_path("kit_agent_out_metrics", tkit.kit_path("dashboard_metrics", folder=KIT))
 
 
 def jsonl(path, records):

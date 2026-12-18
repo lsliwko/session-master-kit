@@ -1,0 +1,226 @@
+"""Dashboard REST API v2: handlers of POST, PATCH, PUT and DELETE."""
+import os
+import re
+import subprocess
+
+from smk.dashboard import actions_core
+from smk.dashboard import actions_add
+from smk.dashboard import actions_questions
+from smk.dashboard import actions_tasks
+from smk.dashboard import api_core
+from smk.dashboard import api_panels
+from smk.dashboard import api_reads
+from smk.dashboard import kit_update
+from smk.dashboard import provider_limits
+from smk.dashboard import settings
+from smk.dashboard import shared
+
+
+def _open_task_or_404(tid):
+	"""Id of an open task; 404 when the task is not open."""
+	task, is_open = api_reads._find_task(api_core._live_snapshot(), tid)
+	if not is_open:
+		raise api_core.ApiError(409, "conflict", "task T%s is not open" % task.get("id"))
+	return task["id"]
+
+
+def post_task(_ctx, body):
+	"""Create a task (201)."""
+	return api_core._result(*actions_add._add_task(body.get("title"), description=body.get("description") or "", importance=body.get("importance") or "medium",
+	                            est=body.get("est") or "", category=body.get("category") or "", project=body.get("project"),
+	                            provider=body.get("provider") or "", model=body.get("model") or "",
+	                            only_provider=body.get("only_provider") or "", after=body.get("after", "")), status=201)
+
+
+def patch_task(_ctx, body, tid):
+	"""Edit a never-started open task; body.version must be the task's edit_version."""
+	n = _open_task_or_404(tid)
+	return api_core._result(*actions_tasks._edit_task(n, body.get("title"), body.get("description", ""), body))
+
+
+def post_task_action(_ctx, body, tid, action):
+	"""Start, pause, resume, prioritize, reopen, close or block an open task on a question."""
+	if action == "reopen":
+		task, is_open = api_reads._find_task(api_core._live_snapshot(), tid)
+		if is_open:
+			raise api_core.ApiError(409, "conflict", "task T%s is open" % task.get("id"))
+		return api_core._result(*actions_tasks._reset_task(task["id"]))
+	n = _open_task_or_404(tid)
+	task = api_reads._find_task(api_core._live_snapshot(), tid)[0]
+	if action not in api_panels._task_actions(task):
+		why = "BLOCKED (%s)" % task["waits_for"] if task.get("waits_for") else "BLOCKED (%s)" % task["only_provider_blocked"] if action == "start" and task.get("only_provider_blocked") else str(task.get("state")).replace("_", " ")
+		raise api_core.ApiError(409, "conflict", "T%s is %s: %s is not possible" % (n, why, action))
+	if action == "start":
+		return api_core._result(*actions_tasks._start_task(n))
+	if action == "prioritize":
+		return api_core._result(*actions_tasks._prioritize_task(n))
+	if action in ("pause", "resume"):
+		return api_core._result(*actions_tasks._pause_task(n, resume=action == "resume"))
+	if action == "block-on-question":
+		if set(body) == {"question_id"}:
+			qid = api_core._parse_id(body["question_id"], "Q")
+			if not api_reads._find_question(qid)[1]:
+				raise api_core.ApiError(409, "conflict", f"Q{qid} is no longer open")
+			return api_core._result(*actions_tasks._block_task_on_question(n, qid=qid))
+		if set(body) != {"title", "text"} or any(not isinstance(body[k], str) or not body[k].strip() for k in body):
+			raise api_core.ApiError(400, "bad_request", "provide question_id or a question title and text")
+		title, text = " ".join(body["title"].split()), body["text"].strip()
+		if len(title) > 200 or len(text) > 4000:
+			raise api_core.ApiError(400, "bad_request", "question title and text must be at most 200 and 4000 characters")
+		return api_core._result(*actions_tasks._block_task_on_question(n, title=title, text=text))
+	outcome = body.get("outcome") or "done"
+	if outcome not in api_core.TASK_OUTCOMES:
+		raise api_core.ApiError(400, "bad_request", "outcome must be one of " + ", ".join(api_core.TASK_OUTCOMES))
+	return api_core._result(*actions_tasks._close_task(n, outcome=outcome, result=body.get("result") or ""))
+
+
+def post_question(_ctx, body):
+	"""Create an author question on the shared sequence."""
+	if set(body) - {"text", "project", "topic"} or any(not isinstance(body[key], str) for key in {"project", "topic"} & body.keys()):
+		raise api_core.ApiError(400, "bad_request", "Provide text and an optional project and topic")
+	return api_core._result(*actions_questions._question_write("ask", text=body.get("text"), project=body.get("project"), topic=body.get("topic")), status=201)
+
+
+def patch_question_bookmark(_ctx, body, qid):
+	"""Set one bookmark independently of the displayed conversation revision."""
+	if set(body) != {"bookmarked"} or type(body["bookmarked"]) is not bool:
+		raise api_core.ApiError(400, "bad_request", "Provide bookmarked as true or false")
+	block, _ = api_reads._find_question(qid)
+	return api_core._result(*actions_questions._question_write("bookmark", shared.ledger.q_num(block), bookmarked=body["bookmarked"]))
+
+
+def patch_question_read(_ctx, body, qid):
+	"""Set a read receipt for the displayed conversation revision."""
+	if set(body) != {"read", "revision"} or type(body["read"]) is not bool or type(body["revision"]) is not int:
+		raise api_core.ApiError(400, "bad_request", "Provide read as true or false and the current revision")
+	thread = {}
+	block, _ = api_reads._find_question(qid, thread)
+	if body["revision"] != thread["revision"]:
+		raise api_core.ApiError(409, "conflict", "Question changed. Read the latest messages before marking it.")
+	if thread["read"] is None:
+		raise api_core.ApiError(409, "conflict", "A read receipt is unavailable for this question.")
+	return api_core._result(*actions_questions._question_write("read", shared.ledger.q_num(block), revision=body["revision"], read=body["read"]))
+
+
+def post_question_action(_ctx, body, qid, action):
+	"""Check the visible turn here and again under the ledger lock in the writer."""
+	q = api_reads.get_question(None, None, qid)
+	rev = body.get("revision", q["revision"])
+	if type(rev) is not int or rev != q["revision"]:
+		raise api_core.ApiError(409, "conflict", "Question changed. Read the latest messages before sending.")
+	if action == "project" and q["can_set_project"]:
+		if set(body) != {"project", "revision"} or not isinstance(body["project"], str):
+			raise api_core.ApiError(400, "bad_request", "Provide a project and the current revision")
+		return api_core._result(*actions_questions._question_write("set", q["id"], project=body["project"], revision=rev))
+	if action == "topic" and q["can_set_project"]:
+		if set(body) != {"topic", "revision"} or not isinstance(body["topic"], str):
+			raise api_core.ApiError(400, "bad_request", "Provide a topic and the current revision")
+		return api_core._result(*actions_questions._question_write("set", q["id"], revision=rev, topic=body["topic"]))
+	if action == "export" and q["topic"]:
+		if "revision" not in body or set(body) - {"revision", "auto"} or ("auto" in body and body["auto"] not in ("on", "off")):
+			raise api_core.ApiError(400, "bad_request", "Provide the current revision and optionally auto as on or off")
+		return api_core._result(*actions_questions._question_write("export", q["id"], revision=rev, auto=body.get("auto")))
+	if q["starter"] == "author":
+		if action == "followup" and q["turn"] in ("author", "answered", "closed") and not set(body) - {"text", "revision"}:
+			return api_core._result(*actions_questions._question_write(action, q["id"], body.get("text"), revision=rev))
+		if action == "close" and q["turn"] == "answered" and not set(body) - {"revision"}:
+			return api_core._result(*actions_questions._question_write(action, q["id"], revision=rev))
+	if q["open"]:
+		if action == "review" and q["approval"]:
+			if not {"action", "revision"} <= body.keys() or set(body) - {"action", "revision", "option", "note"}:
+				raise api_core.ApiError(400, "bad_request", "Provide a review action and the current revision")
+			return api_core._result(*actions_questions._question_write("review", q["id"], revision=rev,
+			                                  decision={key: val for key, val in body.items() if key != "revision"}))
+		if action == "answer" and not q["approval"]:
+			return api_core._result(*actions_questions._answer_question(qid, body.get("answer"), rev))
+		if action == "close":
+			return api_core._result(*actions_questions._close_question(qid, reason=body.get("reason") or "", revision=rev))
+	raise api_core.ApiError(409, "conflict", "This action is unavailable for the current question.")
+
+
+def patch_settings(_ctx, body):
+	"""Change provider settings; only the keys present in the body change."""
+	unknown = sorted(set(body) - set(api_core.SETTINGS_KEYS))
+	if unknown or not body:
+		raise api_core.ApiError(400, "bad_request", "body needs one or more of " + ", ".join(api_core.SETTINGS_KEYS) + (" (unknown: " + ", ".join(unknown) + ")" if unknown else ""))
+	ok, payload = settings._save_general_settings(**{k: body[k] for k in api_core.SETTINGS_KEYS if k in body})
+	if not ok:
+		raise api_core.ApiError(422, "unprocessable", payload["error"])
+	status, data = api_core._result(ok, payload)
+	return status, data.get("general_settings", data)
+
+
+def put_quota(_ctx, body, provider):
+	"""Record an observed remaining-quota figure for a provider."""
+	_known_provider(provider)
+	window = body.get("window") or "weekly"
+	return api_core._result(*settings._update_provider_quota(provider, remaining_pct=body.get("remaining_pct"), window=window,
+	                                         resets_at=body.get("resets_at") or "", note=body.get("note") or ""))
+
+
+def delete_quota(_ctx, _body, provider):
+	"""Remove the recorded quota override of a provider."""
+	_known_provider(provider)
+	return api_core._result(*settings._update_provider_quota(provider, clear=True))
+
+
+def post_context_limits(_ctx, body, provider):
+	"""Make per-model master context limits active; body {"models": {model: {"hard": N, "soft": N} | {"recommended": true}}}."""
+	_known_provider(provider)
+	return api_core._result(*provider_limits._save_model_limits(provider, body.get("models")))
+
+
+def post_context_limits_seen(_ctx, _body, provider):
+	"""Mark the limit recommendations of PROVIDER as shown (its rules dialog was opened); no limit changes."""
+	_known_provider(provider)
+	return api_core._result(*provider_limits._mark_limits_seen(provider))
+
+
+def _known_provider(provider):
+	"""404 unless PROVIDER is registered."""
+	if provider not in api_core.registered_providers():
+		raise api_core.ApiError(404, "not_found", "unknown provider " + provider)
+
+
+def post_note_comment(ctx, body, note_id, handler=None):
+	"""Comment on a self-improvement note (needs server_id and the current master fence)."""
+	api_core._require_server(ctx, handler, body)
+	text = body.get("text")
+	if not re.fullmatch(r"MI-\d+", note_id) or not isinstance(text, str) or not 1 <= len(text.strip()) <= 4000:
+		raise api_core.ApiError(400, "bad_request", "a note id MI-<n> and a comment of 1-4000 characters are required")
+	env, lock = actions_core._master_env()
+	if not lock or not lock.get("fence_token") or body.get("fence") != lock["fence_token"]:
+		raise api_core.ApiError(409, "conflict", "master changed; reload before commenting")
+	try:
+		result = subprocess.run(ctx["command"][:2] + [os.path.join(shared.KIT_DIR, "master.py"), "improvements", "comment", note_id, "--text=" + text],
+		                        cwd=shared.M.PROJECT, env=env, capture_output=True, timeout=20)
+	except (OSError, subprocess.SubprocessError):
+		raise api_core.ApiError(503, "unavailable", "could not run the comment command; check the improvement ledger")
+	if result.returncode:
+		raise api_core.ApiError(409, "conflict", "cannot save; check the master lock, note id and master_notes plugin")
+	return 201, {"note_id": note_id}
+
+
+def post_server_action(ctx, body, action, handler=None):
+	"""restart | shutdown the dashboard server (202)."""
+	api_core._require_server(ctx, handler, body)
+	if action == "shutdown":
+		ctx["after"] = "shutdown"
+		return 202, {"action": "shutdown"}
+	if shared.M.install_pending():
+		raise api_core.ApiError(409, "conflict", "a kit install is running or was interrupted; the current server keeps running")
+	try:
+		subprocess.run(ctx["command"] + ["--json"], stdout=subprocess.DEVNULL, timeout=60, check=True)
+	except (OSError, subprocess.SubprocessError):
+		raise api_core.ApiError(503, "unavailable", "the new dashboard failed its startup check; the current server keeps running")
+	ctx["after"] = "restart"
+	return 202, {"action": "restart"}
+
+
+def post_kit_upgrade(ctx, body, handler=None):
+	"""Queue a kit upgrade task."""
+	api_core._require_server(ctx, handler, body)
+	ok, payload = kit_update._queue_kit_upgrade()
+	if not ok:
+		raise api_core.ApiError(409, "conflict", payload.get("error") or payload.get("message") or "upgrade not queued")
+	return 200, {k: v for k, v in payload.items() if k != "ok"}

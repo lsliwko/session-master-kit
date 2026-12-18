@@ -1,6 +1,5 @@
 """Deterministic conversation tests with real ledger files, CLI processes and an in-memory dashboard."""
 from concurrent.futures import ThreadPoolExecutor
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -9,6 +8,9 @@ import subprocess
 import sys
 import unittest
 from unittest.mock import Mock, patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import dashfix as F
@@ -106,7 +108,8 @@ class Conversations(unittest.TestCase):
 		snap = {"tasks_detail": [task], "other_questions": [{"id": 3}]}
 		label = "Release planning " + "x" * 100
 		blocks = {41: "### Q41 | Old\n- Project: " + label + "\n", 42: "### Q42 | Legacy\n"}
-		with patch.object(api, "_live_snapshot", return_value=snap), patch.object(self.ledger, "archived_questions", return_value=blocks) as lookup:
+		from smk.dashboard import shared
+		with patch.object(api, "_live_snapshot", return_value=snap), patch.object(shared.ledger, "archived_questions", return_value=blocks) as lookup:
 			detail = api.get_task(None, None, "1")
 		lookup.assert_called_once_with({41, 42})
 		self.assertEqual(detail["archived_question_projects"], {"41": label, "42": "fixproj"})
@@ -286,9 +289,7 @@ class Conversations(unittest.TestCase):
 	def test_handover(self):
 		"""A handover checks both queues even if optional inbox, progress or stats helpers are unavailable."""
 		path = Path(F.SRC) / "examples" / "plugins" / "fast_handover.py"
-		spec = importlib.util.spec_from_file_location("fixture_handover", str(path))
-		plugin = importlib.util.module_from_spec(spec)
-		spec.loader.exec_module(plugin)
+		plugin = tkit.load_path("fixture_handover", str(path))
 		api = Mock(project_dir=F.PROJ)
 		plugin.register(api)
 		command = api.command.call_args[0][1]
@@ -320,9 +321,9 @@ class Conversations(unittest.TestCase):
 			self.assertEqual(self.ledger.q_load()[1], [block])
 			self.assertEqual(self.call("/41")["messages"][0]["text"], "Line\ntwo")
 			self.assertEqual(self.call("/41")["project"], "fixproj")
-			with self.assertRaises(SystemExit):
+			with self.assertRaises(self.client.api.D.M.KitError):
 				self.ledger.chat_write("ask", text="Needs import")
-			with self.assertRaisesRegex(SystemExit, "ledger-import"):
+			with self.assertRaisesRegex(self.client.api.D.M.KitError, "ledger-import"):
 				self.ledger.q_edit(41, title="Needs import")
 			events = [{"kind": "q", "event": "add", "id": 41, "title": "Original", "asked": "2020-02-03", "text": "Line\ntwo"}]
 			F.write_jsonl(env["MASTER_LEDGER_FILE"], events)
@@ -389,7 +390,7 @@ class Conversations(unittest.TestCase):
 		self.call(path + "/project", {"project": "Second"}, 400)
 		self.call(path + "/project", {"project": "Second", "revision": 2})
 		self.call(path + "/project", {"project": "Stale", "revision": 2}, 409)
-		with self.assertRaises(SystemExit):
+		with self.assertRaises(self.client.api.D.M.KitError):
 			self.ledger.chat_write("set", n, project="Stale", revision=2)
 		self.assertEqual(self.call(path)["messages"], q["messages"])
 		self.assertEqual(next(r["project"] for r in self.call()["other"] if r["id"] == n), "Second")
@@ -429,7 +430,7 @@ class Conversations(unittest.TestCase):
 			try:
 				self.ledger.chat_write(action, n, "More" if action == "followup" else "", revision=2)
 				return True
-			except SystemExit:
+			except self.client.api.D.M.KitError:
 				return False
 		with ThreadPoolExecutor(2) as pool:
 			self.assertEqual(sum(pool.map(write, ("close", "followup"))), 1)

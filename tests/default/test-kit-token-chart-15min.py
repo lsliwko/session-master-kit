@@ -3,12 +3,14 @@
 serving them (longer ranges keep their daily bars).
 Usage: python3 test-kit-token-chart-15min.py [KIT_PROJECT_ROOT]"""
 import calendar
-import importlib.util
 import os
 import sys
 import time
 import types
 import unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 and os.path.isdir(sys.argv[1]) else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if len(sys.argv) > 1 and os.path.isdir(sys.argv[1]):
@@ -22,10 +24,7 @@ sys.path.insert(0, os.path.join(ROOT, "session-master-kit"))
 
 def load(name):
 	"""Import a kit module by file name."""
-	spec = importlib.util.spec_from_file_location("smk_" + name, os.path.join(ROOT, "session-master-kit", name + ".py"))
-	mod = importlib.util.module_from_spec(spec)
-	spec.loader.exec_module(mod)
-	return mod
+	return tkit.load_path("smk_" + name, os.path.join(ROOT, "session-master-kit", name + ".py"))
 
 
 R = load("dashboard_render")

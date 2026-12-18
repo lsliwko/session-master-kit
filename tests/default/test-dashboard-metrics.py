@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Offline checks for dashboard search and session metrics. Uses temporary indexes."""
-import importlib.util
 import json
 import os
 import shutil
@@ -9,17 +8,17 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 KIT = Path(__file__).resolve().parents[2] / "session-master-kit"
 
 
 def load(name):
     """Import the dashboard module NAME from the kit folder."""
-    spec = importlib.util.spec_from_file_location(name, KIT / (name + ".py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return tkit.load_path(name, KIT / (name + ".py"))
 
 
 dashboard = load("dashboard")
@@ -70,7 +69,8 @@ class DashboardFilters(unittest.TestCase):
     def test_version_compare_and_failures(self):
         """Check: version compare and failures."""
         d = dashboard
-        with patch.object(d.M, "kit_version", return_value="10.7.0"), patch.object(d.M, "t_load", return_value=("", [], [])), \
+        from smk.dashboard import shared
+        with patch.object(d.M, "kit_version", return_value="10.7.0"), patch.object(shared.ledger, "t_load", return_value=("", [], [])), \
              patch.object(d, "_fetch_kit_version") as fetch:
             for latest, avail in (("10.7.1", True), ("10.7.0", False), ("10.6.9", False), ("10.10.0", True), (None, False), ("junk", False)):
                 d._KIT_VERSION_CACHE.clear()
@@ -109,9 +109,8 @@ class DashboardFilters(unittest.TestCase):
                {"kind": "t", "id": 8, "event": "tokens", "tokens": 0, "model": "haiku", "agent": "a3"},
                {"kind": "t", "id": 8, "event": "done", "model": "opus"},
                {"kind": "t", "id": 9, "event": "done", "model": "opus"}]
-        fake = MagicMock()
-        fake.ledger_events.return_value = evs
-        with patch.object(d.M, "_submod", return_value=fake):
+        from smk.dashboard import shared
+        with patch.object(shared.ledger, "ledger_events", return_value=evs):
             usage = d._collect_task_usage_by_id(stats_rows=[])
         self.assertEqual(usage[7]["completed_model"], "opus")
         self.assertEqual(usage[7]["completed_tier"], "top")
@@ -133,7 +132,8 @@ class DashboardFilters(unittest.TestCase):
     def test_upgrade(self):
         """Check: upgrade."""
         d = dashboard
-        with patch.object(d.M, "kit_version", return_value="10.9.0"), patch.object(d.M, "t_load", return_value=("", [], [])) as tasks, \
+        from smk.dashboard import shared
+        with patch.object(d.M, "kit_version", return_value="10.9.0"), patch.object(shared.ledger, "t_load", return_value=("", [], [])) as tasks, \
              patch.object(d, "_fetch_kit_version") as fetch, patch.object(d, "_add_task", return_value=(True, {"task_id": 6})) as add:
             for target in ("10.9.0", "10.7.4", None, "10.9.1 extra", "invalid"):
                 d._KIT_VERSION_CACHE.clear()
@@ -180,11 +180,12 @@ class TaskProjects(unittest.TestCase):
     def test_task_cards(self):
         """Check: task cards."""
         tasks = ["### T1 | Old\n- Task: Legacy", '### T2 | New\n- Project: Kit & "Tools"']
-        with patch.object(dashboard.M, "t_load", return_value=("", tasks, tasks)), \
+        from smk.dashboard import shared
+        with patch.object(shared.ledger, "t_load", return_value=("", tasks, tasks)), \
              patch.object(dashboard, "_load_task_progress_db", return_value=({}, {})), \
              patch.object(dashboard, "_load_task_priority_overrides", return_value={}), \
              patch.object(dashboard, "_load_task_model_overrides", return_value={}), \
-             patch.object(dashboard.M._submod("ledger"), "ledger_events", return_value=[]):
+             patch.object(shared.ledger, "ledger_events", return_value=[]):
             _, rows = dashboard._collect_tasks_detail()
             done = dashboard._collect_recent_done_tasks()
         self.assertEqual([row["project"] for row in rows], ["", 'Kit & "Tools"'])
@@ -215,7 +216,7 @@ class TaskControls(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.kit = self.root / "session-master-kit"
-        shutil.copytree(KIT, self.kit, ignore=shutil.ignore_patterns(".state", "plugins", "briefs", "__pycache__"))
+        tkit.copy_kit(self.kit, KIT, skip=(".state", "plugins", "briefs", "__pycache__", ))
         (self.kit / "plugins").mkdir()
         shutil.copy(KIT.parent / "examples/plugins/task_progress.py", self.kit / "plugins")
         self.state = self.root / "state"
@@ -456,7 +457,7 @@ class AgentTimeAndShutdown(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env = dict(os.environ, CLAUDE_RAG_DIR=tmp, CLAUDE_MASTER_DIR=tmp, MASTER_LEDGER_FILE=os.path.join(tmp, "l.jsonl"),
                        MASTER_TASKS_FILE=os.path.join(tmp, "t.md"), MASTER_QUESTIONS_FILE=os.path.join(tmp, "q.md"))
-            run = lambda *a: subprocess.run([sys.executable, "-I", str(KIT / "master.py"), "t-add", *a], env=env, cwd=tmp,
+            run = lambda *a: subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT), "t-add", *a], env=env, cwd=tmp,
                                             capture_output=True, text=True, timeout=30)
             self.assertNotEqual(run("--title", "x", "-fix it").returncode, 0)
             r = run("--title", "x", "--", "-fix it")

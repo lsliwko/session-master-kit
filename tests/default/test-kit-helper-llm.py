@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Helper configuration, parsing, locking and address selection. Real HTTP requests run in live-helper-llm."""
 import http.server
-import importlib.util
 import json
 import os
 import shutil
@@ -14,6 +13,9 @@ import threading
 import time
 import unittest
 from unittest import mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.join(os.path.dirname(__file__), "..", ".."))
 KIT = os.path.join(ROOT, "session-master-kit")
@@ -108,10 +110,7 @@ class HelperTest(unittest.TestCase):
 		self.state = os.path.join(self.tmp, "state")
 		self.kit = os.path.join(self.proj, "session-master-kit")	# a copy: master.py takes its project from its own folder
 		os.makedirs(self.kit)
-		spec = importlib.util.spec_from_file_location("kitcopy", os.path.join(ROOT, "tests", "kitcopy.py"))
-		kitcopy = importlib.util.module_from_spec(spec)
-		spec.loader.exec_module(kitcopy)
-		kitcopy.copy_kit(self.kit, KIT)	# the whole kit tree (a new module or providers/<name>.py needs no test edit)
+		tkit.copy_kit(self.kit, KIT)	# the whole kit tree (a new module or providers/<name>.py needs no test edit)
 		os.makedirs(os.path.join(self.proj, "docs"))
 		os.makedirs(self.state)
 
@@ -215,7 +214,7 @@ class HelperTest(unittest.TestCase):
 
 	def test_hooks_never_use_helper(self):
 		"""No hook script and no hook code of master.py loads the helper module."""
-		names = [n for n in os.listdir(KIT) if n.endswith("-hook.py")] + ["master_hooks.py", "platform_compat.py"]
+		names = [n for n in os.listdir(KIT) if n.endswith("-hook.py")] + [os.path.relpath(tkit.master_source("def hook():", folder=KIT), KIT), "platform_compat.py"]
 		names += [os.path.join("providers", n) for n in sorted(os.listdir(os.path.join(KIT, "providers"))) if n.endswith(".py")]	# the registry and the provider files; hooks load them
 		for n in names:
 			with open(os.path.join(KIT, n), encoding="utf-8") as f:

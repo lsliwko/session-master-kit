@@ -10,6 +10,11 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -21,13 +26,8 @@ class QuotaGate(unittest.TestCase):
 		self.tmp = Path(tempfile.mkdtemp(prefix="kitloopquota-"))
 		(self.tmp / "plugins").mkdir()
 		shutil.copy(ROOT / "examples/plugins/task_progress.py", self.tmp / "plugins/task_progress.py")
-		spec = importlib.util.spec_from_file_location("kitcopy", ROOT / "tests" / "kitcopy.py")
-		kitcopy = importlib.util.module_from_spec(spec)
-		spec.loader.exec_module(kitcopy)
-		kitcopy.copy_kit(str(self.tmp))	# the whole kit tree (a new module or providers/<name>.py needs no test edit)
-		spec = importlib.util.spec_from_file_location("task_progress_quota_test", self.tmp / "plugins/task_progress.py")
-		self.tp = importlib.util.module_from_spec(spec)
-		spec.loader.exec_module(self.tp)
+		tkit.copy_kit(str(self.tmp))	# the whole kit tree (a new module or providers/<name>.py needs no test edit)
+		self.tp = tkit.load_path("task_progress_quota_test", self.tmp / "plugins/task_progress.py")
 		self.state = self.tmp / "state"
 		self.state.mkdir()
 		self.now = time.time()
@@ -115,9 +115,7 @@ class InboxLine(unittest.TestCase):
 
 	def setUp(self):
 		"""Load the plugin module."""
-		spec = importlib.util.spec_from_file_location("task_progress_inbox_test", ROOT / "examples/plugins/task_progress.py")
-		self.tp = importlib.util.module_from_spec(spec)
-		spec.loader.exec_module(self.tp)
+		self.tp = tkit.load_path("task_progress_inbox_test", ROOT / "examples/plugins/task_progress.py")
 
 	def master(self, posts, cur, own=lambda e, lock: False):
 		"""A stand-in for the master namespace with `read_inbox` and `_inbox_own`."""

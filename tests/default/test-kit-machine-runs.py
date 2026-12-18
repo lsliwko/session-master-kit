@@ -16,16 +16,14 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 T = os.path.realpath(tempfile.mkdtemp(prefix="kitconc-"))
 atexit.register(shutil.rmtree, T, ignore_errors=True)
-spec = importlib.util.spec_from_file_location("kitcopy", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "kitcopy.py"))
-kitcopy = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(kitcopy)
-spec = importlib.util.spec_from_file_location("kitmachine_platform", os.path.join(SRC, "session-master-kit", "platform_compat.py"))
-PC = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(PC)
+PC = tkit.load_path("kitmachine_platform", tkit.kit_path("platform_compat", root=SRC))
 
 ROOT = os.path.join(T, "root")	# the state root of this test
 SHARED = os.path.join(ROOT, "machine")
@@ -47,16 +45,10 @@ with open(CLI, "w") as f:
 	        "spec = importlib.util.spec_from_file_location('kitmachine_cli', sys.argv[1])\n"
 	        "M = sys.modules['kitmachine_cli'] = importlib.util.module_from_spec(spec)\n"
 	        "spec.loader.exec_module(M)\nM.detect_provider_cmd = lambda cmd: None\ndel sys.argv[1]\nM.main()\n")
-fails = 0
 CHILDREN = []
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + str(what))
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 def start(args, **kw):
@@ -95,7 +87,7 @@ class Project:
 		"""Create the project folder NAME whose session runs under PROVIDER."""
 		self.name, self.provider = name, provider
 		self.path, self.state = os.path.join(T, name), os.path.join(T, "state of " + name)
-		self.kit = kitcopy.copy_kit(os.path.join(self.path, "session-master-kit"), os.path.join(SRC, "session-master-kit"))
+		self.kit = tkit.copy_kit(os.path.join(self.path, "session-master-kit"), os.path.join(SRC, "session-master-kit"))
 		self.config()
 		self.session = sleeper()
 		self.env = {k: v for k, v in os.environ.items() if not k.startswith(("SESSION_MASTER", "CLAUDE", "MASTER_", "CODEX", "GEMINI", "CURSOR"))}
@@ -252,15 +244,10 @@ def test_inprocess():
 	os.environ.update(A.environ(CLAUDE_PROJECT_DIR=A.path))
 	for name in ("SESSION_MASTER_DIR", "CLAUDE_MASTER_DIR"):	# the test runners set a state folder
 		os.environ.pop(name, None)
-	s = importlib.util.spec_from_file_location("kitmachine_master", os.path.join(A.kit, "master.py"))
-	M = importlib.util.module_from_spec(s)
-	sys.modules["kitmachine_master"] = M
-	s.loader.exec_module(M)
+	M = tkit.load_path("kitmachine_master", os.path.join(A.kit, "master.py"), register=True)
 	M.detect_provider_cmd = lambda cmd: None
 	R = M._submod("machine_runs")
-	s = importlib.util.spec_from_file_location("kitmachine_loop", os.path.join(SRC, "examples", "plugins", "task_progress.py"))
-	loop = importlib.util.module_from_spec(s)
-	s.loader.exec_module(loop)
+	loop = tkit.load_path("kitmachine_loop", os.path.join(SRC, "examples", "plugins", "task_progress.py"))
 	ok(M.STATE == A.state and R.agent_slots(6) == (6, ""), "max_agents off: own limit")
 	ok(R.agent_slots(0) == (0, ""), "max_agents off: unlimited project stays unlimited")
 	with open(os.path.join(B.state, "procs.json"), "w") as f:
@@ -358,5 +345,5 @@ finally:
 			child.kill()
 		child.wait()
 
-print("machine runs: %s" % ("all passed" if not fails else "%d FAILED" % fails))
-sys.exit(1 if fails else 0)
+print("machine runs: %s" % ("all passed" if not tkit.failures() else "%d FAILED" % tkit.failures()))
+sys.exit(1 if tkit.failures() else 0)

@@ -16,16 +16,14 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 T = os.path.realpath(tempfile.mkdtemp(prefix="kitconc-"))
 atexit.register(shutil.rmtree, T, ignore_errors=True)
-spec = importlib.util.spec_from_file_location("kitcopy", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "kitcopy.py"))
-kitcopy = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(kitcopy)
-spec = importlib.util.spec_from_file_location("kitmachine_platform", os.path.join(SRC, "session-master-kit", "platform_compat.py"))
-PC = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(PC)
+PC = tkit.load_path("kitmachine_platform", tkit.kit_path("platform_compat", root=SRC))
 
 ROOT = os.path.join(T, "root")	# the state root of this test
 SHARED = os.path.join(ROOT, "machine")
@@ -47,20 +45,16 @@ with open(CLI, "w") as f:
 	        "spec = importlib.util.spec_from_file_location('kitmachine_cli', sys.argv[1])\n"
 	        "M = sys.modules['kitmachine_cli'] = importlib.util.module_from_spec(spec)\n"
 	        "spec.loader.exec_module(M)\nM.detect_provider_cmd = lambda cmd: None\ndel sys.argv[1]\nM.main()\n")
-fails = 0
 CHILDREN = []
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + str(what))
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 def start(args, **kw):
 	"""Start a process that is stopped at the end of the test."""
+	if os.name != "nt":	# a test started in the background inherits "ignore SIGINT": the child must see Ctrl-C as a terminal sends it
+		kw.setdefault("preexec_fn", lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
 	p = subprocess.Popen(args, **kw)
 	CHILDREN.append(p)
 	return p
@@ -103,7 +97,7 @@ class Project:
 		"""Create the project folder NAME whose session runs under PROVIDER."""
 		self.name, self.provider = name, provider
 		self.path, self.state = os.path.join(T, name), os.path.join(T, "state of " + name)
-		self.kit = kitcopy.copy_kit(os.path.join(self.path, "session-master-kit"), os.path.join(SRC, "session-master-kit"))
+		self.kit = tkit.copy_kit(os.path.join(self.path, "session-master-kit"), os.path.join(SRC, "session-master-kit"))
 		self.config()
 		self.session = sleeper()
 		self.env = {k: v for k, v in os.environ.items() if not k.startswith(("SESSION_MASTER", "CLAUDE", "MASTER_", "CODEX", "GEMINI", "CURSOR"))}
@@ -325,5 +319,5 @@ finally:
 			child.kill()
 		child.wait()
 
-print("machine runs: %s" % ("all passed" if not fails else "%d FAILED" % fails))
-sys.exit(1 if fails else 0)
+print("machine runs: %s" % ("all passed" if not tkit.failures() else "%d FAILED" % tkit.failures()))
+sys.exit(1 if tkit.failures() else 0)

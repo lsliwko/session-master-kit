@@ -1,0 +1,404 @@
+"""General settings of the dashboard: read, normalise and save, provider quota updates."""
+import json
+import math
+import os
+import re
+
+from smk.base import timefmt
+from smk.dashboard import provider_limits
+from smk.dashboard import shared
+
+
+def _read_general_settings(master_provider=None, usage_stats=None, native_providers=()):
+	"""Load project general settings (allowed session providers, per-provider task rules & instructions)."""
+	lock = shared.M.read_lock() or {}
+	mp = (master_provider or lock.get("provider") or shared.P.env_provider_hint() or shared.P.DEFAULT_PROVIDER).strip().lower()
+	if mp not in shared.P.PROVIDERS:
+		mp = shared.P.DEFAULT_PROVIDER
+
+	raw = {}
+	merged_rules = {}
+	cfg_gs = shared.M.CONFIG.get("general_settings")
+	if isinstance(cfg_gs, dict):
+		raw.update(cfg_gs)
+		merged_rules.update(provider_limits._normalize_provider_rules(cfg_gs.get("provider_rules")))
+	try:
+		with open(provider_limits._general_settings_path(), encoding="utf-8") as f:
+			doc = json.load(f)
+		if isinstance(doc, dict):
+			raw.update(doc)
+			if "provider_rules" in doc and isinstance(doc.get("provider_rules"), dict):
+				merged_rules = provider_limits._normalize_provider_rules(doc.get("provider_rules"))
+	except Exception:
+		pass
+
+	follow_master_only = bool(raw.get("follow_master_only", True))
+	saved_provs = [p for p in (raw.get("enabled_providers") or []) if p in shared.P.PROVIDERS]
+	saved_provs = list(dict.fromkeys(saved_provs))
+	if follow_master_only or not saved_provs:
+		effective = [mp]
+		follow_master_only = True
+	else:
+		effective = saved_provs
+
+	delegation_instructions = str(raw.get("delegation_instructions") or "").strip()[:provider_limits._MAX_INSTRUCTIONS_LEN]
+
+	cross_provider_allowed = (len(effective) > 1) or (effective != [mp])
+	cfg_tiers = shared.P.model_tiers(shared.M.CONFIG, raw)
+	cfg_efforts = shared.P.model_tier_efforts(shared.M.CONFIG, raw)
+	quotas = shared.PQ.probe_all_providers(state_dir=shared.M.STATE, config=shared.M.CONFIG, general_settings=raw, usage_stats=usage_stats,
+	                               measured_usage=usage_stats is not None) if shared.PQ is not None else {}
+	thresholds = (
+		shared.PQ.resolve_thresholds(config=shared.M.CONFIG, general_settings=raw)
+		if shared.PQ is not None else {"warn_below_pct": 20.0, "block_below_pct": 5.0, "skip_exhausted": True}
+	)
+	quota_warnings = []
+	catalog = []
+	try:	# 10.8.1: one quality summary per snapshot (was re-read once per provider inside the loop)
+		quality_by_provider = (shared.MQ.summarize_by_provider_and_model(shared.M.PROJECT, shared.M.CONFIG).get("by_provider") or {}) if shared.MQ else {}
+	except Exception:
+		quality_by_provider = {}
+	for prov in shared.P.iter_providers():
+		pid = prov.NAME
+		tiers = cfg_tiers.get(pid) if isinstance(cfg_tiers.get(pid), dict) else shared.P.DEFAULT_MODEL_TIERS.get(pid, {})
+		is_local = bool(prov.LOCAL)
+		installed_models = []
+		live = None if is_local else prov.live_models(shared.PQ)
+		if is_local:
+			model_discovery, installed = prov.local_models()
+			installed_models = list(installed)
+			models = installed_models
+		elif live is not None:
+			model_discovery, models = live[0], list(live[1])
+		elif shared.P.known_models(pid, shared.M.CONFIG):
+			# No live listing exists for this provider's CLI: show the known models, flagged as unverified by model_discovery.
+			models = shared.P.known_models(pid, shared.M.CONFIG)
+			model_discovery = "known"
+		else:
+			# Configured tiers are suggestions, not proof that this account can use a model.
+			models = []
+			model_discovery = "unsupported"
+		models_detail = [{"name": m, "available": True} for m in models]
+		avail_models = list(models)
+		q = quotas.get(pid) or {
+			"provider": pid, "remaining_pct": None, "status": "unknown", "window": "",
+			"resets_at": "", "source": "none", "detail": "", "used_24h_tokens": 0, "used_7d_tokens": 0,
+			"used_24h_usd": 0.0, "used_7d_usd": 0.0, "has_override": False,
+		}
+		if pid in native_providers:
+			q["store_usage"] = True
+		if pid in effective and q.get("status") in ("exhausted", "low"):
+			lbl = provider_limits._PROVIDER_LABELS.get(pid, pid)
+			skip = q["status"] == "exhausted" and thresholds.get("skip_exhausted", True)
+			pct_s = f"{q['remaining_pct']:.0f}%" if q.get("remaining_pct") is not None else ""
+			win_s = f" {q['window']}" if q.get("window") else ""
+			if q.get("remaining_pct") is None:
+				quota_warnings.append(f"{'Auto-skip ' if skip else ''}{lbl} ({q['detail']})")
+			elif skip:
+				quota_warnings.append(f"Auto-skip {lbl} ({pct_s}{win_s} left <= {thresholds['block_below_pct']:.0f}%)")
+			else:
+				quota_warnings.append(f"Low quota: {lbl} ({pct_s}{win_s} left)")
+		if pid in effective and is_local and not avail_models:
+			lbl = provider_limits._PROVIDER_LABELS.get(pid, pid)
+			quota_warnings.append(f"No local models installed for {lbl}" if model_discovery == "empty" else f"Model probe unavailable for {lbl}")
+		prule = merged_rules.get(pid) or {}
+		_limit_rows = provider_limits._model_limit_rows(pid, raw)
+		catalog.append({
+			"id": pid,
+			"label": provider_limits._PROVIDER_LABELS.get(pid, pid),
+			"hooks_file": (shared.P.PROVIDER_METADATA.get(pid, {}) or {}).get("hooks_file", ""),
+			"models": models,
+			"models_detail": models_detail,
+			"available_models": avail_models,
+			"model_discovery": model_discovery,
+			"configured_models": [] if is_local else list(dict.fromkeys(str(v).strip() for v in tiers.values() if str(v or "").strip())),
+			"installed_models": installed_models,
+			"is_local": is_local,
+			"detected": provider_limits._detect_provider_available(pid),
+			"selected_model": prov.selected_model(),
+			"model_list_note": prov.MODEL_LIST_NOTES.get(model_discovery, ""),
+			"quota_hint": prov.QUOTA_HINT,
+			"is_master": pid == mp,
+			"enabled": pid in effective,
+			"quota": q,
+			"model_tiers": tiers,
+			"model_tier_efforts": cfg_efforts.get(pid, {}),
+			"effort_levels": prov.EFFORT_LEVELS,
+			"effort_levels_by_model": prov.model_effort_levels(),
+			"offered_models": prov.offered_models(),
+			"offered_model_case_sensitive": prov.MODEL_ID_CASE_SENSITIVE,
+			"instructions": str(prule.get("instructions") or ""),
+			"complexity": shared.P.rule_complexity(pid, prule),
+			"low_instructions": str(prule.get("low_instructions") or ""),
+			**(shared.PQ.low_view(pid, q, shared.M.CONFIG, {"provider_rules": merged_rules}) if shared.PQ is not None and hasattr(shared.PQ, "low_view") else {"low_below_pct": None, "low_now": ""}),
+			**shared.P.context_limits(pid, shared.M.CONFIG, raw),
+			"model_limits": _limit_rows,
+			"new_limits": [{"model": r["model"], "hard": r["recommended"], "soft": r["recommended_soft"]} for r in _limit_rows if r.get("new")],
+			"quality_summary": quality_by_provider.get(pid) if shared.MQ else None,
+		})
+	# Order: enabled first, then detected, then remaining — within each group prefer remaining quota and deprioritize low/exhausted
+	order_idx = {pid: idx for idx, pid in enumerate(shared.P.PROVIDERS)}
+	def _catalog_sort_key(c):
+		"""Sort key of a provider card: enabled first, then detected, not exhausted, quota rank, master, configured order."""
+		q = c.get("quota") or {}
+		q_rk = shared.PQ.provider_quota_rank_key(c["id"], q) if (shared.PQ is not None and hasattr(shared.PQ, "provider_quota_rank_key")) else (1, 0.0, 0)
+		is_exh = 1 if q.get("status") == "exhausted" else 0
+		return (
+			0 if c["enabled"] else (1 if c["detected"] else 2),
+			is_exh,
+			q_rk,
+			0 if c["is_master"] else 1,
+			order_idx.get(c["id"], 999),
+		)
+	catalog.sort(key=_catalog_sort_key)
+	return {
+		"master_provider": mp,
+		"follow_master_only": follow_master_only,
+		"enabled_providers": effective,
+		"cross_provider_allowed": cross_provider_allowed,
+		"provider_rules": merged_rules,
+		"default_model_tiers": shared.P.model_tiers(shared.M.CONFIG),
+		"default_model_tier_efforts": shared.P.model_tier_efforts(shared.M.CONFIG),
+		"model_tiers": cfg_tiers,
+		"model_tier_efforts": cfg_efforts,
+		"default_provider_rules": provider_limits._DEFAULT_PROVIDER_RULES,
+		"complexity_levels": [{"id": key, "label": label} for key, label in provider_limits._COMPLEXITY_LEVELS],
+		"delegation_instructions": delegation_instructions,
+		"quota_thresholds": thresholds,
+		"quota_warnings": quota_warnings,
+		"updated_at": str(raw.get("updated_at") or ""),
+		"providers_catalog": catalog,
+	}
+
+
+def _save_general_settings(*args, **kwargs):
+	"""Persist the general settings under a file lock (parallel saves do not lose each other's change); see _save_general_settings_locked."""
+	try:
+		with shared.PC.state_files().locked(provider_limits._general_settings_path()):
+			return _save_general_settings_locked(*args, **kwargs)
+	except OSError as ex:
+		return False, {"error": f"settings not saved: {ex}"}
+
+
+def _save_general_settings_locked(
+	enabled_providers=None,
+	follow_master_only=None,
+	quota_thresholds=None,
+	provider_rules=None,
+	delegation_instructions=None,
+	apply_default_rules=None,
+	model_tiers=None,
+):
+	"""Persist allowed session providers, per-provider task rules, free-text instructions & quota thresholds."""
+	lock = shared.M.read_lock() or {}
+	mp = (lock.get("provider") or shared.P.env_provider_hint() or shared.P.DEFAULT_PROVIDER).strip().lower()
+	if mp not in shared.P.PROVIDERS:
+		mp = shared.P.DEFAULT_PROVIDER
+
+	existing = {}
+	damaged = None
+	try:
+		with open(provider_limits._general_settings_path(), encoding="utf-8") as f:
+			d = json.load(f)
+		if isinstance(d, dict):
+			existing = d
+	except ValueError:
+		damaged = shared.P.keep_damaged(provider_limits._general_settings_path())	# never overwrite an unreadable file with defaults
+	except FileNotFoundError:
+		pass
+
+	doc = dict(existing)
+	cfg_gs = shared.M.CONFIG.get("general_settings")
+	if isinstance(cfg_gs, dict):
+		for key in ("follow_master_only", "enabled_providers", "provider_rules", "model_tiers"):
+			if key in cfg_gs:
+				doc.setdefault(key, cfg_gs[key])
+	if follow_master_only is True:
+		doc["follow_master_only"] = True
+		doc["enabled_providers"] = []
+	elif enabled_providers is not None:
+		if not isinstance(enabled_providers, list):
+			return False, {"error": "enabled_providers must be a list"}
+		clean = []
+		for p in enabled_providers:
+			ps = str(p or "").strip().lower()
+			if ps not in shared.P.PROVIDERS:
+				return False, {"error": f"unknown provider: {ps}"}
+			if ps not in clean:
+				clean.append(ps)
+		if not clean:
+			return False, {"error": "select at least one provider"}
+		is_default = (clean == [mp])
+		doc["follow_master_only"] = is_default
+		doc["enabled_providers"] = [] if is_default else clean
+	elif "follow_master_only" not in doc:
+		doc["follow_master_only"] = True
+		doc["enabled_providers"] = []
+
+	# Merge only the submitted tiers so other providers and partial overrides survive.
+	if model_tiers is not None:
+		if not isinstance(model_tiers, dict):
+			return False, {"error": "model_tiers must be an object"}
+		saved_tiers = dict(doc["model_tiers"]) if isinstance(doc.get("model_tiers"), dict) else {}
+		defaults = shared.P.model_tiers(shared.M.CONFIG)
+		default_efforts = shared.P.model_tier_efforts(shared.M.CONFIG)
+		for pid, changes in model_tiers.items():
+			if pid not in shared.P.PROVIDERS or not isinstance(changes, dict):
+				return False, {"error": "Invalid provider or tier mapping"}
+			values = dict(saved_tiers[pid]) if isinstance(saved_tiers.get(pid), dict) else {}
+			for tier, value in changes.items():
+				model, effort = shared.P.parse_model_tier(value) if isinstance(value, str) else ("", "")
+				if tier not in defaults.get(pid, {}) or not re.fullmatch(r"[\w./:@+_-]{1,120}", model):
+					return False, {"error": f"Invalid model ID for {pid} {tier}"}
+				try:
+					effort = shared.P.validate_effort(pid, model, effort)
+				except ValueError as exc:
+					return False, {"error": str(exc)}
+				# Inherit defaults after reset, including later project configuration changes.
+				if model == defaults[pid][tier] and effort == default_efforts[pid][tier]:
+					values.pop(tier, None)
+				else:
+					values[tier] = f"{model}, {effort}" if effort else model
+			if values:
+				saved_tiers[pid] = values
+			else:
+				saved_tiers.pop(pid, None)
+		doc["model_tiers"] = saved_tiers
+
+	# Retain legacy metadata on disk. Activity labels are for reporting only.
+	cur_rules = dict(doc["provider_rules"]) if isinstance(doc.get("provider_rules"), dict) else {}
+	if provider_rules is not None:
+		if not isinstance(provider_rules, dict):
+			return False, {"error": "provider_rules must be an object"}
+		for k, v in provider_rules.items():
+			pid = str(k or "").strip().lower()
+			if pid not in shared.P.PROVIDERS:
+				return False, {"error": f"unknown provider: {pid}"}
+			if v is None:
+				cur_rules.pop(pid, None)
+				continue
+			if not isinstance(v, dict):
+				return False, {"error": f"provider_rules.{pid} must be an object"}
+			prev_rule = cur_rules[pid] if isinstance(cur_rules.get(pid), dict) else {}
+			try:
+				ctx = provider_limits._context_rule(dict(prev_rule, **v))
+			except ValueError as ex:
+				return False, {"error": str(ex)}
+			if "instructions" in v:
+				raw_instr = v.get("instructions")
+				if raw_instr is None:
+					instr = ""
+				elif isinstance(raw_instr, str):
+					instr = raw_instr.strip()
+					if len(instr) > provider_limits._MAX_INSTRUCTIONS_LEN:
+						return False, {"error": f"instructions too long (max {provider_limits._MAX_INSTRUCTIONS_LEN} chars)"}
+				else:
+					return False, {"error": f"provider_rules.{pid}.instructions must be a string"}
+			else:
+				instr = str(prev_rule.get("instructions") or "")
+			if "complexity" in v:
+				raw_complexity = v.get("complexity")
+				if raw_complexity is None:
+					complexity = None	# back to the provider's default
+				elif isinstance(raw_complexity, str):
+					complexity_key = raw_complexity.strip().lower().replace("-", "_").replace(" ", "_")
+					if complexity_key and complexity_key not in provider_limits._COMPLEXITY_LABELS:
+						return False, {"error": f"unknown complexity: {raw_complexity.strip()}"}
+					complexity = complexity_key
+				else:
+					return False, {"error": f"provider_rules.{pid}.complexity must be a string"}
+			else:
+				complexity = prev_rule.get("complexity")
+			try:
+				low = provider_limits._low_rule(dict(prev_rule, **v))
+			except ValueError as ex:
+				return False, {"error": str(ex)}
+			cur_rules[pid] = dict(prev_rule, instructions=instr, complexity=complexity, **ctx)
+			for field in ("low_below_pct", "low_instructions"):
+				cur_rules[pid].pop(field, None)
+			cur_rules[pid].update(low)
+			if complexity is None:
+				cur_rules[pid].pop("complexity")
+			if "master_soft" in v and v["master_soft"] is None:
+				cur_rules[pid].pop("master_soft", None)
+		doc["provider_rules"] = cur_rules
+
+	if apply_default_rules:
+		if isinstance(apply_default_rules, list):
+			targets = [str(p or "").strip().lower() for p in apply_default_rules if str(p or "").strip().lower() in shared.P.PROVIDERS]
+			overwrite = False
+		else:
+			eff = [mp] if (doc.get("follow_master_only") or not doc.get("enabled_providers")) else list(doc.get("enabled_providers") or [])
+			targets = [p for p in eff if p != mp] or list(eff)
+			overwrite = True
+		for pid in targets:
+			prev = cur_rules[pid] if isinstance(cur_rules.get(pid), dict) else {}
+			if pid in provider_limits._DEFAULT_PROVIDER_RULES and (overwrite or not (prev.get("instructions") or prev.get("complexity"))):
+				cur_rules[pid] = dict(prev, **provider_limits._DEFAULT_PROVIDER_RULES[pid])
+		doc["provider_rules"] = cur_rules
+
+	if delegation_instructions is not None:
+		if not isinstance(delegation_instructions, str):
+			return False, {"error": "delegation_instructions must be a string"}
+		clean_di = delegation_instructions.strip()
+		if len(clean_di) > provider_limits._MAX_INSTRUCTIONS_LEN:
+			return False, {"error": f"delegation_instructions too long (max {provider_limits._MAX_INSTRUCTIONS_LEN} chars)"}
+		doc["delegation_instructions"] = clean_di
+
+	if quota_thresholds is not None:
+		if not isinstance(quota_thresholds, dict):
+			return False, {"error": "quota_thresholds must be an object"}
+		cur_th = dict(doc.get("quota_thresholds") or {})
+		try:
+			if "warn_below_pct" in quota_thresholds:
+				w = float(quota_thresholds["warn_below_pct"])
+				if not math.isfinite(w) or w < 0 or w > 100:
+					return False, {"error": "warn_below_pct must be 0..100"}
+				cur_th["warn_below_pct"] = round(w, 1)
+			if "block_below_pct" in quota_thresholds:
+				b = float(quota_thresholds["block_below_pct"])
+				if not math.isfinite(b) or b < 0 or b > 100:
+					return False, {"error": "block_below_pct must be 0..100"}
+				cur_th["block_below_pct"] = round(b, 1)
+			if "skip_exhausted" in quota_thresholds:
+				cur_th["skip_exhausted"] = bool(quota_thresholds["skip_exhausted"])
+		except (TypeError, ValueError):
+			return False, {"error": "quota threshold values must be numbers"}
+		doc["quota_thresholds"] = cur_th
+
+	doc["updated_at"] = timefmt.format_local()
+
+	path = provider_limits._general_settings_path()
+	try:
+		os.makedirs(os.path.dirname(path), exist_ok=True)
+		shared.P.write_atomic(path, json.dumps(doc, indent=2))
+	except OSError as ex:
+		return False, {"error": f"failed to write general settings: {ex}"}
+
+	gs = _read_general_settings(master_provider=mp)
+	if damaged:
+		return True, {"ok": True, "general_settings": gs, "warning": "the old settings file was unreadable and is kept as " + os.path.basename(damaged)}
+	return True, {"ok": True, "general_settings": gs}
+
+
+def _update_provider_quota(provider, remaining_pct=None, window="weekly", resets_at="", note="", clear=False):
+	"""Record or clear a provider's remaining quota % from the dashboard."""
+	if shared.PQ is None:
+		return False, {"error": "provider_quota module not available"}
+	if clear:
+		ok, msg = shared.PQ.clear_quota_override(shared.M.STATE, provider)
+		if not ok:
+			return False, {"error": msg}
+		gs = _read_general_settings()
+		return True, {"ok": True, "message": msg, "general_settings": gs}
+	ok, payload = shared.PQ.save_quota_override(
+		shared.M.STATE, provider, remaining_pct=remaining_pct, window=window, resets_at=resets_at, note=note, source="dashboard",
+	)
+	if not ok:
+		return False, {"error": payload}
+	gs = _read_general_settings()
+	return True, {
+		"ok": True,
+		"message": f"{provider}: recorded {payload['remaining_pct']:.0f}% {payload['window']} remaining.",
+		"general_settings": gs,
+	}

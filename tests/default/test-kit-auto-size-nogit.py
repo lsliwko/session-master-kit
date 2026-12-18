@@ -6,6 +6,9 @@ import atexit
 import shutil
 import json, os, subprocess, sys, tempfile
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
 TMP = tempfile.mkdtemp(prefix="kitautosize-")
@@ -17,16 +20,11 @@ ENV = {k: v for k, v in os.environ.items() if not k.startswith(("MASTER_", "SESS
 ENV["PATH"] = "/nonexistent"	# no git (or any tool) on PATH: the auto-size path must not need it
 ENV.update(CLAUDE_SESSION_PID=str(os.getpid()), CLAUDE_PROJECT_DIR=PROJ, CLAUDE_MASTER_DIR=STATE, MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1",
            MASTER_LEDGER_FILE=os.path.join(PROJ, "l.jsonl"), MASTER_TASKS_FILE=os.path.join(PROJ, "t.md"))
-MASTER = str(ROOT / "session-master-kit" / "master.py")
+MASTER = tkit.kit_path("master", root=ROOT)
 LOG = os.path.join(STATE, "write-log.jsonl")
-fails = 0
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	fails += not cond
+ok = tkit.ok
 
 
 def run(*args, inp=None):
@@ -84,5 +82,5 @@ hook("Edit", file_path=a, old_string="", new_string="last\n")
 after = os.path.getsize(LOG)
 rr = records()
 ok(before > 1000000 and after < before * 0.6 and rr[-1]["file"] == a, "log over 1 MB is cut to its newest half (%d -> %d bytes, newest kept)" % (before, after))
-print("auto-size-nogit: %s" % ("PASS" if not fails else "FAIL %d" % fails))
-sys.exit(1 if fails else 0)
+print("auto-size-nogit: %s" % ("PASS" if not tkit.failures() else "FAIL %d" % tkit.failures()))
+sys.exit(1 if tkit.failures() else 0)

@@ -12,6 +12,9 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 KIT = ROOT / "session-master-kit"
@@ -19,11 +22,8 @@ KIT = ROOT / "session-master-kit"
 
 def _kit_loader():
     """Load the kit's source loader for direct unit tests."""
-    path = KIT / "kit_loader.py"
-    mod = type(sys)("smk_kit_loader")
-    mod.__file__ = str(path)
-    exec(compile(path.read_bytes(), str(path), "exec"), mod.__dict__)
-    return mod
+    path = Path(tkit.kit_path("kit_loader", folder=KIT))
+    return tkit.kit_loader(path)
 
 
 class IndexUse(unittest.TestCase):
@@ -40,7 +40,7 @@ class IndexUse(unittest.TestCase):
         self.rag = self.state / "rag"
         self.rag.mkdir(parents=True)
         self.kit = self.project / KIT.name
-        shutil.copytree(KIT, self.kit, ignore=shutil.ignore_patterns(".state", "__pycache__", "plugins", "session-master*.json"))
+        tkit.copy_kit(self.kit, KIT, skip=(".state", "__pycache__", "plugins", "session-master*.json", ))
         self.home = self.base / "home"
         self.home.mkdir()
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("SESSION_MASTER", "MASTER_", "CLAUDE_", "GEMINI_", "CODEX_", "CODE_SEARCH_"))}

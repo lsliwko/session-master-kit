@@ -10,6 +10,9 @@ import sys
 import tempfile
 import time
 import zipfile
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
 FAIL = [0]
@@ -58,10 +61,7 @@ def sleeper(sec=60):
 def load_master(env):
 	"""Import master.py as a module (PROJECT/STATE from the process env, so set env first)."""
 	os.environ.update(env)
-	spec = importlib.util.spec_from_file_location("master_under_test", MASTER)
-	m = importlib.util.module_from_spec(spec)
-	spec.loader.exec_module(m)
-	return m
+	return tkit.load_path("master_under_test", MASTER)
 
 
 m = load_master(ENV)

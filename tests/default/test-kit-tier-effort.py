@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Offline model-tier effort tests."""
-import importlib.util
 from contextlib import redirect_stderr
 import io
 import json
@@ -12,12 +11,13 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 
 KIT = Path(__file__).resolve().parents[2] / "session-master-kit"
-SPEC = importlib.util.spec_from_file_location("test_tier_providers", KIT / "providers" / "__init__.py")
-P = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(P)
+P = tkit.load_path("test_tier_providers", Path(tkit.kit_path("providers", folder=KIT)))
 
 
 class TierEffort(unittest.TestCase):

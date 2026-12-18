@@ -4,7 +4,6 @@
 Every test builds a tiny fixture project in a temp dir with its own state/index folders and runs the CLI entry point.
 Usage: test-kit-code-search.py [KIT_ROOT] (default: the repository root above this file).
 """
-import importlib.util
 import json
 import os
 import shutil
@@ -14,13 +13,16 @@ import sys
 import tempfile
 import threading
 import unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import fixture_cli
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.join(os.path.dirname(__file__), "..", ".."))
 KIT = os.path.join(ROOT, "session-master-kit")
-SCRIPT = os.path.join(KIT, "code-search.py")
+SCRIPT = tkit.kit_path("code-search", folder=KIT)
 ENV_DROP = ("SESSION_MASTER_PROJECT_DIR", "CLAUDE_PROJECT_DIR", "GEMINI_PROJECT_DIR", "CODEX_PROJECT_DIR", "SESSION_MASTER_DIR",
             "CLAUDE_MASTER_DIR", "GEMINI_MASTER_DIR", "CODEX_MASTER_DIR", "CLAUDE_RAG_DIR", "CODE_SEARCH_DB", "SESSION_MASTER_SEARCH_VIA",
             "SESSION_MASTER_HELPER_LLM")
@@ -309,11 +311,8 @@ class IndexLifecycle(Base):
     def test_parse_error_counted_and_skipped(self):
         """A parser exception is printed as `parse error PATH`, the file is still recorded and other files stay indexed."""
         patched = os.path.join(self.tmp, "kit")
-        spec = importlib.util.spec_from_file_location("kitcopy", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "kitcopy.py"))
-        kitcopy = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(kitcopy)
-        kitcopy.copy_kit(patched, KIT)	# the whole kit tree (scripts, providers/, ...)
-        path = os.path.join(patched, "readers", "java.py")
+        tkit.copy_kit(patched, KIT)	# the whole kit tree (scripts, providers/, ...)
+        path = os.path.join(patched, "smk", "readers", "java.py")
         with open(path, encoding="utf-8") as f:
             src = f.read()
         with open(path, "w", encoding="utf-8") as f:

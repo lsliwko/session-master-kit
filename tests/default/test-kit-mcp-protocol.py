@@ -6,14 +6,19 @@ stubs in a temp copy of the kit. Usage: python3 -I test-kit-mcp-protocol.py [KIT
 import atexit
 import json, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 TMP = tempfile.mkdtemp(prefix="kitmcp-")
 atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed run
 KIT = os.path.join(TMP, "kit")
 os.makedirs(KIT)
-shutil.copy(ROOT / "session-master-kit" / "search-mcp.py", KIT)
-shutil.copy(ROOT / "session-master-kit" / "dashboard_index.py", KIT)
+shutil.copy(Path(tkit.kit_path("search-mcp", root=ROOT)), KIT)
+shutil.copy(Path(tkit.kit_path("dashboard_index", root=ROOT)), KIT)
+shutil.copy(Path(tkit.kit_path("kit_loader", root=ROOT)), KIT)	# the index worker is a thin file over the package smk
+shutil.copytree(os.path.join(os.path.dirname(tkit.kit_path("kit_loader", root=ROOT)), "smk"), os.path.join(KIT, "smk"), ignore=shutil.ignore_patterns("__pycache__"))
 SERVER = os.path.join(KIT, "search-mcp.py")
 STUB = "import sys\nq = sys.argv[-1]\n%s\n"
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_", "SESSION_MASTER", "MASTER_"))}

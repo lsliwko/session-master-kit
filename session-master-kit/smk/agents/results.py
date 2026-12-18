@@ -1,0 +1,291 @@
+"""Agent completion: run statistics, finish and agent-done."""
+import os
+import re
+import subprocess
+import sys
+import time
+import types
+
+from smk.base.errors import KitError
+from smk.base import timefmt
+from smk.agents import hints
+from smk.agents import registry
+from smk.agents import status_files
+from smk.session import file_locks
+from smk.session import home
+from smk.session import locking
+from smk.session import master_lock
+from smk.session import running
+from smk.base import signals
+from smk.session.home import P
+from smk.base import platform_compat as PC
+from smk.base.flat import submod as _submod
+open = PC.text_open  # text files are UTF-8 on every OS
+
+
+def run_stats(args, quiet=False):
+	"""Run session-stats.py (same folder) with ARGS; returns its stdout. Best effort: never raises, never fails the caller.
+	Not quiet: prints the output (prefixed lines `stats: ...`)."""
+	try:
+		path = os.path.join(home.KIT_DIR, "session-stats.py")
+		r = subprocess.run([sys.executable, "-I", path] + list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=90,
+		                   env=P.child_env(home.PROJECT, home.STATE))
+		out = r.stdout.decode("utf-8", "replace")
+	except Exception:
+		return ""
+	if not quiet and out.strip():
+		print(out.rstrip())
+	return out
+
+
+def _agent_done_unlock_files(name):
+	"""Release the file locks of a finished agent (best effort)."""
+	try:
+		file_locks.unlock_files(name, quiet=True)
+	except Exception:
+		pass
+
+
+def finish_agent(job, reason, line=None, *, decorated=False, **event):
+	"""The one end of the agent JOB (name or agent id) for every path; calling it again is harmless. Returns the entries it ended.
+
+	REASON and what it records in the registry entry:
+	  "agent-done"   done + ended (an existing end time stays)
+	  "status file"  the same + done_by / final; only when the latest STATUS is final and the entry is not done
+	  "archived"     nothing more (the caller has set the `archived` stamp)
+	  "orphaned"     ended + orphaned, only when the session is gone; the work is not finished, so no event and no marker
+	Then the file claims under the job name and the agent id are released, LINE is printed and the `agent_done` plugin event (fields
+	EVENT) is sent once per agent: the marker `finished` (time of the event) prevents a second one. Only the first known token count
+	after an event without one is sent too, with `update` true. An entry that was done before it had a marker gets the event from
+	`agent-done` only. Work folders are not touched here: callers that may delete them do it afterwards."""
+	now = timefmt.format_local()
+	names, ended, send, update = {job}, [], reason == "agent-done", False
+	with open(master_lock.GUARD, "a+") as g:
+		locking.lock_ex(g)
+		procs = running.read_procs()
+		mine = [e for e in procs if e.get("kind") == "agent" and job in (e.get("agent"), e.get("agent_id"))]
+		if mine:
+			send = False
+		for e in mine:
+			final = status_files.status_final(e.get("status"), decorated) if reason == "status file" else None
+			if reason == "status file" and (e.get("done") or e.get("archived") or not final or registry.foreground_launcher_alive(e)):
+				continue
+			if reason == "orphaned" and (e.get("ended") or registry.agent_state(e) != "ORPHANED"):
+				continue
+			if reason == "archived" and not e.get("archived"):
+				continue
+			if reason != "orphaned":
+				if not e.get("finished"):
+					if reason == "agent-done" or not e.get("done"):
+						send, e["finished"] = True, now
+				elif event.get("tokens") is not None and not e.get("finished_tokens"):
+					send = update = True
+				if send and event.get("tokens") is not None:
+					e["finished_tokens"] = True
+			if reason in ("agent-done", "status file"):
+				if final:
+					e.update(done_by=reason, final=final)
+				e["done"] = True
+				provider, model_id, kind = _submod("agent_metadata").Sources().resolve(
+					{key: event.get(key) for key in ("provider", "model_id", "model", "kind", "tasks", "tokens")}, e)
+				for key, value in (("provider", provider), ("model_id", model_id), ("job_kind", kind)):
+					if value:
+						e[key] = value
+				if e.pop("orphaned", None):
+					e.pop("ended", None)	# an orphaned agent that resumed and finished: the end is now, not the time it was orphaned
+					e.pop("announced", None)
+			if reason != "archived" and not e.get("ended"):
+				e["ended"] = now
+			if reason == "orphaned":
+				e["orphaned"] = True
+			names.update((e.get("agent"), e.get("agent_id")))
+			ended.append(e)
+		if ended:
+			running.write_procs(procs)
+	if ended or not mine:
+		for n in names - {None, ""}:
+			_agent_done_unlock_files(n)
+	if line:
+		print(line)
+	if send:
+		tasks = event.pop("tasks", None)
+		payload = dict(dict(agent=job, tokens=None, model=None, kind=None, ledger_path=registry.LEDGER, reason=reason), **event)
+		tasks = tasks or next((list(e["tasks"]) for e in reversed(ended) if e.get("tasks")), None)
+		if tasks:
+			payload["tasks"] = tasks	# 10.2.0, only when linked
+		if update:
+			payload["update"] = True
+		signals.emit("agent_done", **payload)
+	return ended
+
+
+def _done_parse(a):
+	"""Check the options and read the numbers (tasks, tokens, seconds)."""
+	duration_ms, result, rework, seconds, task, tokens = a.duration_ms, a.result, a.rework, a.seconds, a.task, a.tokens
+	if result is not None and result not in ("good", "fixed", "partial", "bad"):
+		raise KitError("--result must be good, fixed, partial or bad")
+	if rework is not None and not re.fullmatch(r"[0-9]+", str(rework)):
+		raise KitError("--rework must be a nonnegative integer")
+	tasks = _submod("ledger").parse_tasks(task) if task else []
+	if tokens is not None:
+		tokens = _submod("ledger").parse_count(tokens)
+	if seconds is not None:
+		seconds = _submod("ledger").parse_seconds(seconds)
+	elif duration_ms is not None:
+		seconds = int(round(_submod("ledger").parse_count(duration_ms) / 1000.0))
+	a.seconds, a.tasks, a.tokens = seconds, tasks, tokens
+
+
+def _done_registry(a):
+	"""Find the registry entries of the agent: its tasks, a hand-off to a successor and the running time."""
+	name, result, seconds, tasks = a.name, a.result, a.seconds, a.tasks
+	reg = []
+	try:
+		reg = [e for e in running.read_procs() if e.get("kind") == "agent" and name in (e.get("agent"), e.get("agent_id"))]
+	except Exception:
+		pass
+	if not tasks:
+		tasks = next((list(e["tasks"]) for e in reversed(reg) if e.get("tasks")), [])
+	handoff = next((e for e in reversed(reg) if not e.get("archived") and registry.agent_state(e) == "HANDOFF"), None)	# a successor continues its job
+	if handoff:
+		result = "partial"
+	stopped = status_files._status_mtime(handoff) if handoff else None
+	if seconds is None:
+		ent = next((e for e in reversed(reg) if e.get("added") and (not e.get("ended") or e.get("done_by") == "status file" or e.get("orphaned"))), None)
+		t0 = timefmt.parse_local(ent["added"]) if ent is not None else None
+		if t0 is not None:	# an agent already closed through its status file ran from registration to that close
+			seconds = max(int(((None if ent.get("orphaned") else timefmt.parse_local(ent.get("ended"))) or stopped or time.time()) - t0), 0)
+	a.handoff, a.reg, a.result, a.seconds, a.stopped, a.tasks = handoff, reg, result, seconds, stopped, tasks
+
+
+def _done_tokens(a):
+	"""Take missing tokens from the stats ledger or an earlier ledger row and resolve provider, model and kind."""
+	kind, model, name, reg, tasks, tokens = a.kind, a.model, a.name, a.reg, a.tasks, a.tokens
+	from_stats = False
+	stats_key = None
+	if tokens is None:	# 9.1.0: no --tokens -> take them from the session-stats ledger (best effort)
+		try:
+			ids = [e.get("agent_id") for e in running.read_procs() if e.get("kind") == "agent" and name in (e.get("agent"), e.get("agent_id")) and e.get("agent_id")]
+			run_stats(["record"], quiet=True)
+			job = re.match(r"t\d+", name.lower())	# stats rows are named by task ("agent:T136 ..."), the job by "t136-..."
+			for key in ids + [name] + ([job.group(0)] if job else []):
+				out = run_stats(["agent-tokens", str(key)], quiet=True).split()
+				if len(out) >= 1 and out[0].isdigit():
+					tokens, model, from_stats = int(out[0]), model or (out[1] if len(out) > 1 else None), True
+					stats_key = key
+					break
+		except Exception:
+			pass
+	dedupe = not reg or any(e.get("finished_tokens") for e in reg)	# the tokens of this run are already in the ledger
+	if tokens is None and tasks:	# a late link of a finished agent: its ledger row gets the tasks, its tokens go to them
+		old = registry.token_ledger_append(name, None, tasks, dedupe)
+		if old and "tokens" in old:
+			tokens, model, from_stats = int(old.get("tokens", 0)), model or old.get("model"), False
+	entry = reg[-1] if reg else {}
+	metadata = _submod("agent_metadata")
+	provider, model_id, kind = metadata.Sources().resolve(
+		dict(agent=name, model=model, kind=kind, tasks=tasks, tokens=tokens, agent_id=stats_key), entry)
+	model = metadata.known(model, model_id, entry.get("brief_model")) or None
+	a.dedupe, a.entry, a.from_stats, a.kind, a.model, a.model_id, a.provider, a.stats_key, a.tokens = dedupe, entry, from_stats, kind, model, model_id, provider, stats_key, tokens
+
+
+def _done_record(a):
+	"""Write the row of this agent into the token ledger."""
+	dedupe, entry, from_stats, kind, model, model_id, name, note, provider, result, rework, seconds, stats_key, tasks, tokens = a.dedupe, a.entry, a.from_stats, a.kind, a.model, a.model_id, a.name, a.note, a.provider, a.result, a.rework, a.seconds, a.stats_key, a.tasks, a.tokens
+	record = tokens is not None or model is not None or result is not None or note is not None or rework is not None
+	if record:
+		row = {"project_id": entry.get("project_id") or registry.project_for_tasks(tasks),
+		       "time": timefmt.format_local(), "agent": name, "provider": provider or "?",
+		       "model": model or "?", "kind": kind or "?"}
+		effort = entry.get("launch_effort", entry.get("brief_effort"))
+		if effort:
+			row["effort"] = effort
+		if entry.get("run_id"):
+			row["run_id"] = entry["run_id"]
+		if tokens is not None:
+			row["tokens"] = int(tokens)
+		if result:
+			row["result"] = result
+		if rework is not None:
+			row["rework"] = int(rework)
+		if note is not None:
+			row["note"] = note
+		if tasks:
+			row["tasks"] = tasks	# 10.2.0: linked rows; rows without "tasks" are the unlinked agents of ledger-stats / tokens
+		if seconds is not None:
+			row["seconds"] = seconds	# 10.2.0
+		if model_id and model_id != model:
+			row["model_id"] = model_id	# 10.2.0
+		if entry.get("agent_id"):
+			row["agent_id"] = entry["agent_id"]
+		if from_stats and stats_key:
+			row["from_stats"] = True	# the dashboard counts the matching session-stats row once
+			row["agent_id"] = stats_key
+			row["transcript"] = "agent-%s" % stats_key
+		old = registry.token_ledger_append(name, row, tasks, dedupe)
+		if old and "tokens" in old:	# a repeated agent-done: the ledger row stays single, a late --task links the existing row
+			print(f"NOTE: the token ledger already holds {int(old.get('tokens', 0)):,} tokens of agent {name}: not added again"
+			      + (f"; linked to {','.join('T%d' % n for n in tasks)}" if tasks and not old.get("tasks") else ""))
+			tokens, model, kind = int(old.get("tokens", 0)), model or old.get("model"), kind or old.get("kind")
+	a.kind, a.model, a.tokens = kind, model, tokens
+
+
+def _done_close(a):
+	"""Print the result, close the agent in the registry and record tokens and change size on the linked tasks."""
+	assets, files, from_stats, handoff, kind, minus, model, model_id, name, plus, provider, reg, seconds, stopped, tasks, tokens = a.assets, a.files, a.from_stats, a.handoff, a.kind, a.minus, a.model, a.model_id, a.name, a.plus, a.provider, a.reg, a.seconds, a.stopped, a.tasks, a.tokens
+	if not reg:
+		print(f"WARNING: agent {name} is not in the registry (nothing to close; check the name)", file=sys.stderr)
+	line = f"agent {name} {'handed off, its job stays open' if handoff else 'marked done'}" + (f" ({int(tokens):,} tokens{' from the stats ledger' if from_stats else ''}, {model or '?'}, {kind or '?'})" if tokens is not None else "")
+	ledger_name = name
+	if handoff:	# not done: no end in the registry, no event; its own name in the tasks ledger, so the successor's tokens count too
+		ledger_name = "%s handoff %s" % (handoff["agent"], handoff.get("agent_id") or time.strftime("%m%d-%H%M%S", time.localtime(stopped)))
+		print(line + status_files.handoff_hint(handoff))
+	else:
+		finish_agent(name, "agent-done", line, tokens=int(tokens) if tokens is not None else None, model=model, kind=kind or None,
+		             provider=provider or None, model_id=model_id or None, tasks=tasks)
+	if tasks:
+		if tokens is None:
+			print("tasks %s: no token count known (no --tokens, nothing in the stats ledger); add it with `master.py t-tokens %s TOKENS --agent %s`"
+			      % (",".join("T%d" % n for n in tasks), ",".join(str(n) for n in tasks), name))
+		if tokens is not None or seconds is not None:
+			try:
+				_submod("ledger").task_tokens_add(tasks, int(tokens) if tokens is not None else None, agent=ledger_name, model=model or model_id, agent_kind=kind,
+				                strict=False, seconds=seconds, skip_recorded=True)	# 10.8.1: no second record after t-tokens --agent
+			except (KitError, SystemExit) as ex:	# never fail agent-done over the tasks ledger
+				print(f"WARNING: tokens not written to the tasks ledger: {ex}", file=sys.stderr)
+		size = {k: int(_submod("ledger").parse_count(v)) for k, v in (("files", files), ("plus", plus), ("minus", minus), ("assets", assets)) if v is not None}
+		if size:	# 10.2.0: change size goes to the first linked task (no split)
+			try:
+				_submod("ledger").item_event("t", tasks[0], "size", dict(size, agent=name))
+			except (KitError, SystemExit) as ex:
+				print(f"WARNING: change size not written to the tasks ledger: {ex}", file=sys.stderr)
+
+
+def _done_finish(a):
+	"""Last steps: index use, clean-up of the work folder, stats brief, build hint."""
+	handoff, name, reg = a.handoff, a.name, a.reg
+	_submod("index_use").done(name, reg)
+	if os.environ.get("MASTER_NO_STATS") != "1":
+		try:
+			run_stats(["brief"])
+		except Exception:
+			pass
+	try:
+		hints.build_hint()	# 9.6.0: last code agent done + build stale -> "compile now"
+	except Exception:
+		pass
+	if not handoff:
+		signals.complete(name)	# removes the work folder and the copy of this agent when nothing keeps them; its decision is the last line
+
+
+def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None, duration_ms=None, files=None, plus=None, minus=None, assets=None, result=None, rework=None, note=None):
+	"""task (10.2.0): "N[,N]" task numbers; explicit wins, else the tasks of the registry entry (agent-add/brief --task). With known
+	tokens or time, every linked task gets a "tokens" event in the tasks ledger (task_tokens_add). Time (10.2.0): --seconds /
+	--duration-ms, else registration -> now of the registry entry. Model (10.2.0): the exact id is resolved when only an alias is given."""
+	a = types.SimpleNamespace(name=name, tokens=tokens, model=model, kind=kind, task=task, seconds=seconds, duration_ms=duration_ms, files=files, plus=plus, minus=minus, assets=assets, result=result, rework=rework, note=note)
+	_done_parse(a)
+	_done_registry(a)
+	_done_tokens(a)
+	_done_record(a)
+	_done_close(a)
+	_done_finish(a)

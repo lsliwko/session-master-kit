@@ -5,19 +5,16 @@ Usage: python3 test-kit-dashboard-hints.py KIT_PROJECT_ROOT"""
 import os
 import re
 import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
 	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
-fails = 0
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 def read(*parts):
@@ -51,5 +48,5 @@ for kind, known in (("state", states), ("priority", {"critical", "high", "medium
 ok(re.search(r"prerelease: '[^']*waits for the next release", table) is not None, "Pre-release: finished, waits for the next release")
 ok(".badge[title]:not(a) { cursor: help; }" in read("session-master-kit", "assets", "v2", "app.css"), "help cursor on tags with a tooltip")
 
-print("%d FAIL" % fails)
-sys.exit(1 if fails else 0)
+print("%d FAIL" % tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

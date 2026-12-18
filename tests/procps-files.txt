@@ -2,26 +2,26 @@
 # Selection rule: with /proc (every Linux) the kit reads the process table without `ps`, so the image differs only for a test file that
 #   - starts or looks for `ps` / `pkill` itself, or tests the `ps` fallback of the process table (_rows_ps, proc_table_snapshot, has_proc), or
 #   - exercises process lifecycle code: locks and leases, keep-awake, maintenance, work sweep, task loop, crash safety, machine runs, agent watch.
-# A test file that starts a child process but does not look at the process table or `ps` is not listed. tests/default/test-kit-parallel.py checks the names.
+# A test file that starts a child process but does not look at the process table or `ps` is not listed. tests/default/test-kit-parallel-test-runner.py checks the names.
 test-kit-agent-watch.py
-test-kit-concurrency.py
+test-kit-concurrent-stats-and-log-appends.py
 test-kit-crash-safety.py
-test-kit-dash-fix-t255.py
-test-kit-fixes-256.py
-test-kit-gaps.py
+test-kit-dash-settings-panel-errors-and-snapshots.py
+test-kit-search-index-plugins-and-session-stats.py
+test-kit-agent-registration-and-cli-validation.py
 test-kit-handover-skills.py
 test-kit-lock-lease.py
 test-kit-machine-runs.py
 test-kit-maintenance-files.py
 test-kit-maintenance.py
 test-kit-master-lock-edge.py
-test-kit-one-source.py
-test-kit-ownership.py
+test-kit-shared-model-tiers-and-provider-paths.py
+test-kit-master-election-and-write-ownership.py
 test-kit-platform-compat.py
 test-kit-plugins-e2e.py
 test-kit-project-identity.py
 test-kit-python-calls.py
-test-kit-small-scripts.py
+test-kit-build-stale-quotes-statusline-and-cli.py
 test-kit-task-loop-quota.py
 test-kit-task-loop.py
 test-kit-windows.py

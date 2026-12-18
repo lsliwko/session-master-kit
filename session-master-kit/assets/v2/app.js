@@ -284,6 +284,105 @@ function withoutDroppedLayout(layout, sent, dropped) {
   return clean(layout, sent, '/layout');
 }
 
+// ---- guided tour (the Tour button in the top bar) ----
+// One list, most useful first. `sel` is a CSS selector of the highlighted area, `menu` marks a header area that is only visible while the narrow-screen menu is open.
+// A step whose target is not visible (panel hidden or absent) is skipped. The tour changes no data, setting or layout.
+const TOUR_STEPS = [
+  { sel: '#top', title: 'Welcome', text: 'This page follows one project: its master session, questions, tasks and quota. It refreshes by itself.' },
+  { sel: '.needs-strip', title: 'What needs you', text: 'Open questions, answers to read, blocked and running tasks, agents, quota and the inbox. Click a button to jump there.' },
+  { sel: '[data-panel="questions"]', title: 'Questions', text: 'Questions the master asks you. Open one to answer, take the default OK, reply or mark it as read. Add question writes to the master.' },
+  { sel: '[data-panel="tasks"]', title: 'Tasks', text: 'The work queue. Add a task, start it, pause it or set an estimate from the row buttons. Search and the filters narrow the list.' },
+  { sel: '[data-panel="context"]', title: 'Context window and agents', text: 'How full the master context is, how often it was compacted, and the sub-agents that run now. Click an agent for its messages.' },
+  { sel: '[data-panel="providers"]', title: 'Providers and quota', text: 'The AI providers, how much quota is left, and the limits and model tiers. Change the limits here.' },
+  { sel: '[data-panel="usage-recent"]', title: 'Token usage', text: 'Tokens used over time and by hour of day, so you can see when the work happened. The panel options pick the range.' },
+  { sel: '#top .ms-auto', menu: true, title: 'Make it yours', text: 'Pick a project, the refresh interval, which panels show, and the dark or light theme. Drag a panel header to move it.' },
+];
+const TOUR = { active: null };
+
+// Start the tour from `button`; a second call does nothing. `view` is the page data (its narrow-screen menu is opened for header steps and put back).
+function startTour(view, button) {
+  if (TOUR.active) return;
+  const tour = {
+    view: view, opener: button, scroll: [window.scrollX, window.scrollY], menu: view.menuOpen, index: -1, steps: [], timer: null
+  };
+  const el = (tag, cls, attrs) => { const e = document.createElement(tag); e.className = cls; Object.assign(e, attrs || {}); return e; };
+  const dim = el('div', 'tour-dim'), ring = el('div', 'tour-ring'), card = el('div', 'tour-card');
+  card.setAttribute('role', 'dialog'); card.setAttribute('aria-modal', 'true'); card.setAttribute('aria-labelledby', 'tour-title'); card.setAttribute('aria-describedby', 'tour-text'); card.tabIndex = -1;
+  const title = el('h4', 'tour-title', { id: 'tour-title' }), text = el('p', 'tour-text', { id: 'tour-text' }), count = el('span', 'tour-count text-secondary small');
+  const back = el('button', 'btn btn-sm', { type: 'button', textContent: 'Back' }), next = el('button', 'btn btn-sm btn-primary', { type: 'button' }), close = el('button', 'btn btn-sm btn-ghost-secondary', { type: 'button', textContent: 'Close' });
+  back.setAttribute('aria-label', 'Previous step'); close.setAttribute('aria-label', 'Close the tour');
+  const row = el('div', 'tour-buttons'); row.append(count, back, next, close);
+  card.append(title, text, row);
+  const target = (step) => { const e = document.querySelector(step.sel); return e && e.getClientRects().length && e.getBoundingClientRect().height ? e : null; };
+  const available = (step) => !!target(step) || (!!step.menu && !!document.querySelector(step.sel));
+
+  // Put the card beside the area (right, left, below, above); when none fits, dock it at the bottom and clip the ring to what stays visible above it.
+  function place() {
+    const step = tour.steps[tour.index], e = target(step), vw = document.documentElement.clientWidth, vh = window.innerHeight, gap = 12;
+    if (!e) { ring.style.display = 'none'; return; }
+    const r = e.getBoundingClientRect(), cw = card.offsetWidth, ch = card.offsetHeight;
+    let left, top, bottom = r.bottom;
+    const fits = [[vw - r.right - gap * 2 >= cw, () => [r.right + gap, Math.max(gap, Math.min(r.top, vh - ch - gap))]],
+      [r.left - gap * 2 >= cw, () => [r.left - gap - cw, Math.max(gap, Math.min(r.top, vh - ch - gap))]],
+      [vh - r.bottom - gap * 2 >= ch, () => [Math.max(gap, Math.min(r.left, vw - cw - gap)), r.bottom + gap]],
+      [r.top - gap * 2 >= ch, () => [Math.max(gap, Math.min(r.left, vw - cw - gap)), r.top - gap - ch]]].find((f) => f[0]);
+    if (fits) [left, top] = fits[1]();
+    else { left = Math.max(gap, (vw - cw) / 2); top = vh - ch - gap; bottom = Math.min(bottom, top - gap); }
+    card.style.left = left + 'px'; card.style.top = top + 'px';
+    const t = Math.max(0, r.top), b = Math.max(t, Math.min(bottom, vh));
+    Object.assign(ring.style, { display: 'block', left: r.left + 'px', top: t + 'px', width: r.width + 'px', height: (b - t) + 'px' });
+  }
+  function show(i) {
+    const step = tour.steps[i];
+    tour.index = i;
+    view.menuOpen = !!step.menu || tour.menu;
+    title.textContent = step.title; text.textContent = step.text;
+    count.textContent = (i + 1) + ' of ' + tour.steps.length;
+    back.disabled = i === 0; next.textContent = i === tour.steps.length - 1 ? 'Done' : 'Next';
+    const reveal = () => {
+      if (tour.steps[tour.index] !== step) return;
+      const e = document.querySelector(step.sel);
+      if (!e) return;
+      const r = e.getBoundingClientRect(), vh = window.innerHeight, narrow = window.innerWidth <= 576;
+      const top = window.scrollY + r.top, room = narrow ? vh - card.offsetHeight - 40 : vh;	// a phone keeps the start of the area above the docked card
+      window.scrollTo({ left: window.scrollX, top: Math.max(0, r.height <= room - 24 ? top - (room - r.height) / 2 : top - 12), behavior: 'instant' });
+      place();
+    };
+    view.$nextTick(reveal);
+    setTimeout(reveal, 150);	// once more after the page settled (menu opened, charts drawn)
+  }
+  const go = (d) => { const i = tour.index + d; if (i >= tour.steps.length) finish(); else if (i >= 0) show(i); };
+  function finish() {
+    clearInterval(tour.timer);
+    document.removeEventListener('keydown', keys, true); window.removeEventListener('resize', place); window.removeEventListener('scroll', place);
+    dim.remove(); ring.remove(); card.remove();
+    view.menuOpen = tour.menu;
+    window.scrollTo({ left: tour.scroll[0], top: tour.scroll[1], behavior: 'instant' });
+    TOUR.active = null;
+    if (tour.opener && tour.opener.focus) tour.opener.focus({ preventScroll: true });
+  }
+  function keys(ev) {
+    const onButton = ev.target.closest && ev.target.closest('.tour-card button');
+    if (ev.key === 'Escape') finish();
+    else if (ev.key === 'ArrowRight' || (ev.key === 'Enter' && !onButton)) go(1);
+    else if (ev.key === 'ArrowLeft') go(-1);
+    else if (ev.key === 'Tab') {	// focus stays in the card
+      const items = [back, next, close].filter((b) => !b.disabled), at = items.indexOf(document.activeElement);
+      items[(at + (ev.shiftKey ? items.length - 1 : 1)) % items.length].focus();
+    } else return;
+    ev.preventDefault(); ev.stopPropagation();
+  }
+  back.addEventListener('click', () => go(-1)); next.addEventListener('click', () => go(1)); close.addEventListener('click', finish);
+  tour.steps = TOUR_STEPS.filter(available);
+  if (!tour.steps.length) return;
+  TOUR.active = tour;
+  document.body.append(dim, ring, card);
+  document.addEventListener('keydown', keys, true); window.addEventListener('resize', place); window.addEventListener('scroll', place, { passive: true });
+  tour.timer = setInterval(() => { if (tour.index >= 0) place(); }, 250);	// a data refresh may resize the area
+  show(0);
+  next.focus({ preventScroll: true });
+}
+
 document.addEventListener('alpine:init', function () {
   Alpine.data('dash', function () {
     return {
@@ -618,6 +717,7 @@ document.addEventListener('alpine:init', function () {
         const n = this.overview().needs;
         return this.meta.project ? (n ? '(' + n + ') ' : '') + this.meta.project + ' · Session Master Kit' : 'Session Master Kit dashboard';
       },
+      startTour(ev) { startTour(this, ev.currentTarget); },
       goTo(id) {
         if (this.isHidden(id)) this.toggleHidden(id);
         setTimeout(function () {	// x-show displays a panel that was hidden one frame later
@@ -1149,9 +1249,9 @@ document.addEventListener('alpine:init', function () {
       },
       submitQuestionReview(action) {
         const m = this.modal, q = m.question, note = m.answer.trim();
-        if (this.busy || this.hiding || !q.open || (action === 'approve' ? !m.option : !note)) return;
+        if (this.busy || this.hiding || !q.open || (action === 'approve' ? !q.all_pictures && !m.option : !note)) return;
         return this.submitModal('POST', '/questions/' + q.id + '/review', {
-          action, note, revision: q.revision, option: action === 'approve' ? m.option : undefined
+          action, note, revision: q.revision, option: action === 'approve' && !q.all_pictures ? m.option : undefined
         });
       },
       async changeQuestionProject(select) {
@@ -1357,6 +1457,16 @@ document.addEventListener('alpine:init', function () {
       activeText(a) { return fmtDur(a.active_s) + ({ partial: ' (so far)', estimate: ' (est.)' }[a.active_basis] || ''); },
       // Current context size of the agent's session (last request) against its limit; tokens used in total (left out when unknown).
       contextText(a) { return 'Context ' + fmtK(a.last_tokens) + ' / ' + fmtK(a.cap) + (a.peak_tokens > a.last_tokens ? ' (peak ' + fmtK(a.peak_tokens) + ')' : ''); },
+      // Fast copies label of the Context window panel: copy-on-write clones for agent copies.
+      fastCopiesText(f) { return 'Fast copies: ' + ((f && f.state) || 'unknown'); },
+      fastCopiesTitle(f) {
+        const what = 'Agent copies of the project share disk blocks with the original until a file changes (copy-on-write). They take almost no time or space, and editing a copy never changes the original.';
+        const need = 'Needs APFS (macOS), or Btrfs / XFS (Linux), on one volume.';
+        const state = f && f.state;
+        if (state === 'on') return what + '\n' + need + '\nOn: agent copies are clones.';
+        if (state === 'off') return what + '\n' + need + '\nOff: ' + ((f.reason || 'agents get full copies.')) ;
+        return what + '\n' + need + '\nUnknown: ' + ((f && f.reason) || 'the check has not run.');
+      },
       compactionText(n) { return n == null ? '' : n + (n === 1 ? ' compaction' : ' compactions'); },
       compactionTitle,
       compactionRow,

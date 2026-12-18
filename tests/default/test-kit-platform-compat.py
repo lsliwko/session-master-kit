@@ -10,12 +10,12 @@ import stat
 from pathlib import Path, PureWindowsPath
 from contextlib import ExitStack
 from unittest import mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
-_spec = importlib.util.spec_from_file_location("kit_platform_compat_t", str(ROOT / "session-master-kit" / "platform_compat.py"))
-PC = importlib.util.module_from_spec(_spec)
-sys.modules["kit_platform_compat_t"] = PC
-_spec.loader.exec_module(PC)
+PC = tkit.load_path("kit_platform_compat_t", tkit.kit_path("platform_compat", root=ROOT), register=True)
 POSIX = os.name == "posix"
 SLEEP = [sys.executable, "-I", "-c", "import time;time.sleep(60)"]
 

@@ -10,23 +10,18 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
 	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kitbench-")
 atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
-fails = 0
 
 
-def ok(cond, what, detail=""):
-	"""Print PASS/FAIL for one check (DETAIL only on FAIL) and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
-		if detail:
-			print("    " + detail.replace("\n", "\n    "))
+ok = tkit.ok
 
 
 KIT = os.path.join(T, "kit")
@@ -96,5 +91,5 @@ with open(os.path.join(KIT, ".gitignore"), encoding="utf-8") as f:
 ok("benchmark/.cache/" in gi and "benchmark/results/" in gi, ".gitignore ignores output inside the checkout")
 
 shutil.rmtree(T, ignore_errors=True)
-print("ALL PASS" if not fails else "%d FAILED" % fails)
-sys.exit(1 if fails else 0)
+print("ALL PASS" if not tkit.failures() else "%d FAILED" % tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

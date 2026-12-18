@@ -11,6 +11,9 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
@@ -48,16 +51,11 @@ ENV = dict(os.environ, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=ST, SESSION_MASTE
            MASTER_QUESTIONS_FILE=os.path.join(D, "q.md"), MASTER_TASKS_FILE=os.path.join(D, "t.md"),
            MASTER_LEDGER_FILE=os.path.join(D, "ledger.jsonl"), SESSION_MASTER_KIT_LEDGER_OK="1", PYTHONIOENCODING="utf-8")
 M = os.path.join(P, "session-master-kit", "master.py")
-fails = 0
 NOW = time.time()
 DAY = 86400
 
 
-def ok(cond, what, extra=""):
-	"""Print a PASS or FAIL line for COND."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what + ("" if cond else "\n" + str(extra)))
-	fails += 0 if cond else 1
+ok = tkit.ok
 
 
 def run(*args, py=None):
@@ -251,6 +249,42 @@ rc, out = run("t-done", "1", "reviewed")
 rc, out = run("sweep-work")
 ok(rc == 0 and not alive(os.path.join(ROOT, "fin-task")) and "work sweep: removed" in out, "after t-done the sweep removes it", out)
 
+# --- the folder stays for an unfinished job (result, last status, open task, shared folder); last line = the decision ---
+rc, out = run("t-add", "--title", "second open task", "work that stays open")
+ok(rc == 0, "t-add for the unfinished-job cases", out)
+agent("t-part", tasks=[3], ended_days=0, file_days=0, work_dir=os.path.join(ROOT, "other-name-part"))
+rc, out = run("agent-done", "t-part", "--tokens", "0", "--model", "m", "--kind", "code", "--result", "partial")
+ok(rc == 0 and alive(os.path.join(ROOT, "other-name-part")) and out.strip().splitlines()[-1].startswith("work dir kept: " + os.path.join(ROOT, "other-name-part")),
+   "different folder name, open task, partial: kept, decision is the last line", out)
+agent("t-res", ended_days=0, file_days=0)
+rc, out = run("agent-done", "t-res", "--tokens", "0", "--model", "m", "--kind", "code", "--result", "partial")
+last = out.strip().splitlines()[-1]
+ok(rc == 0 and alive(os.path.join(ROOT, "t-res")) and last.startswith("work dir kept: ") and "partial" in last, "result partial: kept without any open task", out)
+agent("t-bad", ended_days=0, file_days=0)
+rc, out = run("agent-done", "t-bad", "--tokens", "0", "--model", "m", "--kind", "code", "--result", "bad")
+ok(rc == 0 and alive(os.path.join(ROOT, "t-bad")) and "bad" in out.strip().splitlines()[-1], "result bad: kept", out)
+agent("t-ho", final="STATUS: HANDOFF", ended_days=0, file_days=0, done="2026-12-17 10:00:00")
+rc, out = run("agent-done", "t-ho", "--tokens", "0", "--model", "m", "--kind", "code", "--result", "good")
+ok(rc == 0 and alive(os.path.join(ROOT, "t-ho")) and "not DONE" in out.strip().splitlines()[-1], "last STATUS is HANDOFF although the entry is closed: kept", out)
+agent("t-good", ended_days=0, file_days=0)
+rc, out = run("agent-done", "t-good", "--tokens", "0", "--model", "m", "--kind", "code", "--result", "good")
+last = out.strip().splitlines()[-1]
+ok(rc == 0 and not alive(os.path.join(ROOT, "t-good")) and last.startswith("work dir removed: " + os.path.join(ROOT, "t-good")) and "files" in last,
+   "good result, DONE, no open task: removed, decision is the last line", out)
+shared = os.path.join(ROOT, "shared-dir")
+agent("share-a", work_dir=shared, ended_days=3, file_days=4)
+agent("share-b", work_dir=shared, tasks=[3], ended_days=3, file_days=4)
+rc, out = run("sweep-work", "--dry-run")
+line = next((l for l in out.splitlines() if " share-a " in l), "")
+ok(line.startswith("KEEP") and "shared with job share-b" in line and "T3" in line, "folder used by another registered job with an open task: kept", out)
+rc, out = run("sweep-work")
+ok(alive(shared), "sweep keeps the shared folder", out)
+rc, out = run("t-done", "3", "closed")
+rc, out = run("sweep-work")
+ok(rc == 0 and not alive(shared, os.path.join(ROOT, "other-name-part")), "after t-done the sweep removes the kept folders (also with another folder name)", out)
+rc, out = run("sweep-work")
+ok(alive(os.path.join(ROOT, "t-ho")), "a last status HANDOFF keeps the folder in the sweep too", out)
+
 # --- delete errors never stop the loop ---
 agent("locked-1")
 agent("locked-2")
@@ -279,5 +313,5 @@ ok("grace-zero" in out and "KEEP" in next(l for l in out.splitlines() if "grace-
 rc, out = run("sweep-work", "--dry-run", "--grace-hours", "0")
 ok("REMOVE" in next(l for l in out.splitlines() if "grace-zero" in l), "--grace-hours 0 lets it go", out)
 
-print("ALL PASS" if not fails else "%d FAILED" % fails)
-sys.exit(1 if fails else 0)
+print("ALL PASS" if not tkit.failures() else "%d FAILED" % tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

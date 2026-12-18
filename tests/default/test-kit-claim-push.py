@@ -11,22 +11,19 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
 	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kitclaimpush-")
 atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
-fails = 0
 SLEEPERS = []
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 def project():
@@ -77,10 +74,7 @@ try:
 	                  SESSION_MASTER_CLAUDE_SESSIONS_DIR=ENV["SESSION_MASTER_CLAUDE_SESSIONS_DIR"], MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1")
 	for k in ("SESSION_MASTER_FENCE_TOKEN", "CLAUDE_CODE_SESSION_ID", "SESSION_MASTER_SESSION_ID", "CLAUDE_CODE_MESSAGING_SOCKET"):
 		os.environ.pop(k, None)
-	spec = importlib.util.spec_from_file_location("kitclaimpush_master", os.path.join(P, "session-master-kit", "master.py"))
-	M = importlib.util.module_from_spec(spec)
-	sys.modules["kitclaimpush_master"] = M
-	spec.loader.exec_module(M)
+	M = tkit.load_path("kitclaimpush_master", os.path.join(P, "session-master-kit", "master.py"), register=True)
 	cur = [None]
 	M.session_pid_and_provider = lambda start=None: (cur[0], "claude")
 
@@ -174,5 +168,5 @@ finally:
 	for p in SLEEPERS:
 		p.kill()
 	shutil.rmtree(T, ignore_errors=True)
-print("FAILED %d" % fails if fails else "ALL PASS")
-sys.exit(1 if fails else 0)
+print("FAILED %d" % tkit.failures() if tkit.failures() else "ALL PASS")
+sys.exit(1 if tkit.failures() else 0)

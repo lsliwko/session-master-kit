@@ -2,11 +2,13 @@
 """Check smoke-only workflows, pack selection, local Windows parity and optional harnesses."""
 import ast
 import contextlib
-import importlib.util
 import io
 from unittest.mock import patch
 import os, re, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 WF = ROOT / ".github" / "workflows" / "tests.yml"
@@ -64,9 +66,7 @@ class Workflow(unittest.TestCase):
 
 	def test_selection(self):
 		"""Check defaults, both flags, failure propagation and removed arguments without starting nested test runs."""
-		spec = importlib.util.spec_from_file_location("packs", ROOT / "tests" / "run-packs.py")
-		packs = importlib.util.module_from_spec(spec)
-		spec.loader.exec_module(packs)
+		packs = tkit.load_path("packs", ROOT / "tests" / "run-packs.py")
 		with patch.object(packs, "smoke", return_value=packs.Counter(PASS=1)) as smoke, \
 		     patch.object(packs, "suite", side_effect=lambda p: packs.Counter(FAIL=int(p == "default"))) as suite, \
 		     patch.object(packs, "record_timings") as timings, \
@@ -120,9 +120,7 @@ class Workflow(unittest.TestCase):
 
 	def test_local_windows_mirror_matches_workflow(self):
 		"""tests/ci-local-windows.py generates a .bat that runs the smoke command of the windows job, in order."""
-		spec = importlib.util.spec_from_file_location("ci_local_windows", ROOT / "tests" / "ci-local-windows.py")
-		mod = importlib.util.module_from_spec(spec)
-		spec.loader.exec_module(mod)
+		mod = tkit.load_path("ci_local_windows", ROOT / "tests" / "ci-local-windows.py")
 		steps = mod.windows_steps(self.text)
 		cmds = [c for _, cs, _ in steps for c in cs]
 		self.assertEqual(cmds, ["tests.bat --smoke"])

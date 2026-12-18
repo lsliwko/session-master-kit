@@ -1,0 +1,416 @@
+"""Process list, adoption, status of all agents, waiting and archive."""
+import os
+import re
+import signal
+import sys
+import time
+
+from smk.base import timefmt
+from smk.agents import closing
+from smk.agents import registry
+from smk.agents import results
+from smk.agents import status_files
+from smk.agents import unregistered
+from smk.agents import workdirs
+from smk.session import handover
+from smk.session import home
+from smk.session import locking
+from smk.session import master_lock
+from smk.session import processes
+from smk.session import running
+from smk.base import signals
+from smk.base import platform_compat as PC
+from smk.base.flat import submod as _submod
+open = PC.text_open  # text files are UTF-8 on every OS
+
+
+def adopt(master):
+	"""Master takes over every live registered process; prints them."""
+	with open(master_lock.GUARD, "a+") as g:
+		locking.lock_ex(g)
+		procs = running.read_procs()
+		live = []
+		with processes.proc_table_snapshot():	# read after the registry: it holds every registered process that still runs
+			for e in procs:
+				if e.get("kind") == "agent":
+					if registry.agent_state(e) != "DONE" and not e.get("archived"):
+						if e.get("owner") == master and registry.agent_state(e) == "ORPHANED" and processes.session_pid():	# restarted session of the same master: re-own
+							e["pid"], e["lstart"] = processes.session_pid(), processes.proc_start_time(processes.session_pid())
+						live.append(e)
+					continue
+				if processes.proc_alive(e):
+					if e["owner"] != master:
+						e.setdefault("adopted_from", []).append(e["owner"])
+						e["owner"] = master
+					live.append(e)
+				else:
+					e["ended"] = e.get("ended") or timefmt.format_local()
+		running.write_procs(procs)
+	return live
+
+
+def procs_list(show_all=False):
+	"""Print the registered processes and agents (state, owner, status file, copy folder, recent files); show_all adds finished ones."""
+	for e in unregistered.sync_status_done():
+		print(f"agent {e['agent']} DONE (status file): {e.get('final')} -> master.py agent-done {e['agent']} --tokens N --model M --kind K (ledger)")
+	procs = running.read_procs()
+	if not procs:
+		print("no registered processes")
+	for e in procs:
+		tag = "[" + e.get("project_id", "home") + "] " if home.PROJECTS else ""
+		if e.get("archived") and not show_all:
+			continue
+		if e.get("kind") == "agent":
+			st = registry.agent_state(e)
+			if st == "DONE" and not show_all:
+				continue
+			sp = status_files.status_abspath(e.get("status"))
+			hint = " -> owner session gone: start a FRESH agent from its status file" if st == "ORPHANED" else status_files.handoff_hint(e) if st == "HANDOFF" else ""
+			if st == "RUNNING" and sp and os.path.exists(sp) and time.time() - os.path.getmtime(sp) > 3600:
+				hint = " -> QUIET > 1 h: ask the owner session"
+			if e.get("archived"):
+				hint += f" [archived {e['archived']}]"
+			mt = ""
+			if sp and os.path.exists(sp):
+				mt = f", status file updated {int((time.time() - os.path.getmtime(sp)) / 60)} min ago"
+			print(f"{tag}agent {e['agent']} {st}{registry.unassigned_tag(e)} owner {e['owner']} (session pid {e['pid']}){mt}: {e['what']}{hint}")
+			if e.get("status"):
+				print(f"    status file: {e['status']}")
+			cp = _submod("copies").copy_path(e["agent"]) if os.path.isfile(os.path.join(home.STATE, "copies.json")) else None	# 10.10.0
+			if cp:
+				print(f"    copy: {cp}")
+			if st == "RUNNING":
+				rf = status_files.recent_files(e)
+				if rf:
+					print("    recent: " + ", ".join(f"{p} ({timefmt.ago(t)} ago)" for t, p in rf))
+			continue
+		up = processes.proc_alive(e)
+		if not up and not show_all:
+			continue
+		state = "RUNNING" if up else f"ended {e.get('ended', '?')}"
+		print(f"{tag}pid {e['pid']} {state} owner {e['owner']}{' (adopted from ' + ','.join(e['adopted_from']) + ')' if e.get('adopted_from') else ''}"
+		      f"{' detached' if e.get('detached') else ' CHILD of a session (dies with it)'}: {e['what']}")
+		for l in registry.tail(e["log"]) if e.get("log") else []:
+			print(f"    log| {l}")
+		if e.get("status"):
+			print(f"    status file: {e['status']}")
+	handover.handover_stale_line()
+
+
+def status_all(full=False):
+	"""Print agents that need attention, or the detailed agent and status-file list."""
+	newly = unregistered.sync_status_done(decorated=True)
+	procs = running.read_procs()
+	agents = [e for e in procs if e.get("kind") == "agent" and not e.get("archived")]
+	closed = {_submod("ledger").t_num(t) for t in _submod("ledger").t_load()[2]}
+	succeeded = {(e.get("project_id", "home"), status_files._norm_status(p)) for e in agents for p in e.get("continues", [])
+	             if status_files._norm_status(p) != status_files._norm_status(e.get("status"))}
+	rows = []
+	active_paths = set()
+	for e in agents:
+		path = status_files._norm_status(e.get("status"))
+		line = PC.latest_agent_status(path, decorated=True) or ""
+		st = registry.agent_state(e, line)
+		if not registry.foreground_launcher_alive(e):
+			marker = re.match(r"^STATUS: (FAILED|PARTIAL|HANDOFF)\b", line)
+			if marker:
+				st = marker[1]
+			elif line and not line.startswith("STATUS:") and st in ("DONE", "HANDOFF"):
+				st = "RUNNING" if e.get("pid") is None or processes.proc_alive(e) else "ORPHANED"
+		if st == "DONE":
+			continue
+		active_paths.add(path)
+		handoff_pending = st == "HANDOFF" and ((e.get("project_id", "home"), path) not in succeeded
+		                  and not registry._linked_tasks_closed(e.get("tasks"), closed))
+		if not full and st == "HANDOFF" and not handoff_pending:
+			continue
+		rows.append((e, st, line, status_files.handoff_hint(e) if handoff_pending else ""))
+	helpers = {} if full else None
+	reports = [r for r in status_files.unregistered_status_files(procs=procs, include_old_registered=True, helpers=helpers) if r[0] not in active_paths]
+	if full:
+		for e in newly:
+			if (e.get("final") or "").startswith("STATUS: DONE"):
+				print(f"{e['agent']}: DONE (status file) | {e.get('final')}")
+		unregistered.unreg_lines(rows=reports)
+	if not rows and not reports:
+		print("no running agents")
+	for e, st, line, hint in rows:
+		sp = status_files.status_abspath(e.get("status"))
+		if sp and os.path.exists(sp):
+			age = time.time() - os.path.getmtime(sp)
+			if st == "RUNNING" and age > 3600:
+				st = "QUIET"
+			print(f"{e['agent']} {st}{registry.unassigned_tag(e)} ({e['owner']}), status {timefmt.ago(os.path.getmtime(sp))} old | {(line or status_files.status_last(sp))[:140]}{hint}")
+		else:
+			print(f"{e['agent']} {st}{registry.unassigned_tag(e)} ({e['owner']}), no status file{' ' + e['status'] if e.get('status') else ''}")
+	free = [e for e, _, _, _ in rows if not e.get("tasks")]
+	if free:
+		print(f"unassigned: {len(free)} of {len(rows)} running agent(s) have no task (agent-add --from NAME AGENT WHAT --status FILE --task N)")
+	if not full:
+		proven = unregistered.finished_without_status(agents, closed, reports)
+		unregistered.unreg_lines(rows=[r for r in reports if r[3] == "NO STATUS LINE" and r[0] not in proven])
+	_submod("ledger").list_task_waits()
+	_submod("ledger").print_unhandled_answers()
+	if full:
+		for primary, notes in sorted(helpers.items()):
+			print(f"{os.path.splitext(os.path.basename(primary))[0]} helper files: {', '.join(sorted(notes))}")
+		try:
+			closing.close_lines()
+		except Exception:
+			pass
+	signals.show("status")
+	if not full:
+		print(f"{len(proven)} finished without a status line, {sum(r[3] == 'UNREGISTERED' for r in reports)} unregistered (status-all --full)")
+
+
+def load_warnings(skip_agent=None):
+	"""Warn about high 1-minute load or a configured heavy-agent count. Never blocks."""
+	ld = processes.load_1min()
+	if ld is None:
+		print("# load check: no load average available on this system: skipped", file=sys.stderr)
+	elif reason := processes.load_limit_reason(ld):
+		print(f"WARNING: {reason}: start no further heavy agent now (wait, or lower the priority and run one heavy job)", file=sys.stderr)
+	maxa = int(home.TOOLING.get("max_heavy_agents", 0))
+	if maxa <= 0:
+		return
+	try:
+		run = [e for e in running.read_procs() if e.get("kind") == "agent" and not e.get("archived") and e.get("agent") != skip_agent
+		       and registry.agent_state(e) == "RUNNING"]
+	except Exception:
+		run = []
+	if len(run) >= maxa:
+		print(f"WARNING: {len(run)} agents registered RUNNING (limit {maxa} heavy agents): "
+		      + ", ".join(e.get("agent", "?") for e in run[:8]) + " -> wait for one to finish", file=sys.stderr)
+
+
+def archive(names=(), before=None, keep_dir=False, force=False):
+	"""Mark agents archived (kept in the registry; procs/status-all/proc-wait skip them, `procs --all` shows them).
+	names: agent names/ids; before: archive every ORPHANED agent added before this date (YYYY-MM-DD[ HH:MM]).
+	A RUNNING agent is refused unless FORCE; the work folder of a job on the keep-list (keep_match) is never removed."""
+	stamp = timefmt.format_local()
+	done = []
+	dirs = []
+	matched = set()
+	refused = []
+	with open(master_lock.GUARD, "a+") as g:
+		locking.lock_ex(g)
+		procs = running.read_procs()
+		for e in procs:
+			if e.get("kind") != "agent" or e.get("archived"):
+				continue
+			nm = e.get("agent", "")
+			base = re.sub(r"-\d{8}$", "", nm)	# "job" also matches "job-YYYYMMDD"
+			hit = nm in names or base in names or (e.get("agent_id") and e.get("agent_id") in names)
+			if hit:
+				matched.update(n for n in names if n in (nm, base, e.get("agent_id")))
+			if not hit and before and e.get("added", "9999") < before and registry.agent_state(e) == "ORPHANED":
+				hit = True
+			if hit and not force and registry.agent_state(e) == "RUNNING":
+				refused.append(e["agent"])
+				continue
+			if hit:
+				e["archived"] = stamp
+				done.append(e["agent"])
+				if e.get("work_dir"):
+					dirs.append((e["agent"], e["work_dir"]))
+		running.write_procs(procs)
+	for agent in done:
+		results.finish_agent(agent, "archived")
+	missing = [n for n in names if n not in matched]
+	print(f"archived {len(done)} agent(s): {', '.join(done) or '-'}" + (f"; not found/already archived: {', '.join(missing)}" if missing else ""))
+	if refused:
+		print(f"not archived (RUNNING, use --force): {', '.join(refused)}")
+	if not keep_dir:
+		keep = workdirs.keep_jobs() if dirs else {}
+		for agent, d in dirs:
+			why = workdirs.keep_match(agent, keep)
+			if why:
+				print(f"work dir kept (keep-list: {'; '.join(why)}): {d}")
+				continue
+			with open(master_lock.GUARD, "a+") as g:
+				locking.lock_ex(g)
+				print(workdirs.remove_work_dir(d, job=agent))
+
+
+def proc_wait(pids):
+	"""Block until one of the processes ends (default: all live registered ones); print which.
+	9.9.0: start it with Bash run_in_background and timeout 7200000 (the harness stops a background command at its default 30 min limit).
+	A SIGTERM (e.g. that limit) prints a re-arm hint and exits 143."""
+	def _stopped(signum, frame):
+		"""SIGTERM handler: print the re-arm hint and exit with 143."""
+		print("proc-wait stopped by a signal while work may still be running: re-arm: start proc-wait again "
+		      "(Bash run_in_background, timeout 7200000)")
+		sys.stdout.flush()
+		os._exit(143)
+	try:
+		signal.signal(signal.SIGTERM, _stopped)
+	except Exception:
+		pass
+	while True:
+		unregistered.sync_status_done()
+		cutoff = time.time() - 6 * 3600	# an agent closed through its status file is announced once, also when another command noticed the end first
+		newly = [e for e in running.read_procs() if e.get("kind") == "agent" and e.get("done_by") == "status file" and not e.get("announced")
+		         and not e.get("archived") and (not pids or e["pid"] in pids) and (timefmt.parse_local(e.get("ended")) or 0) >= cutoff]
+		if newly:
+			with open(master_lock.GUARD, "a+") as g:
+				locking.lock_ex(g)
+				cur = running.read_procs()
+				for c in cur:
+					if any(c.get("agent") == e.get("agent") and c.get("added") == e.get("added") for e in newly):
+						c["announced"] = timefmt.format_local()
+				running.write_procs(cur)
+			for e in newly:
+				print(f"AGENT {e['agent']} DONE (status file) ({e.get('owner')}): {e['what']} | {e.get('final')}")
+				print(f"    -> read status file {e['status']}; master.py agent-done {e['agent']} --tokens N --model M --kind K")
+				signals.emit("proc_end", kind="agent", pid=e.get("pid"), agent=e.get("agent"), owner=e.get("owner"), what=e.get("what"),
+				             state="DONE", status=e.get("status"), final=e.get("final"), status_path=e.get("status"))
+			return
+		procs = running.read_procs()
+		watch = [e for e in procs if (not pids or e["pid"] in pids) and not e.get("ended") and not e.get("archived")
+		         and not (e.get("handoff_seen") and e["handoff_seen"] == status_files._status_mtime(e))]	# each handoff is announced once
+		ended = [e for e in watch if (registry.agent_state(e) != "RUNNING" if e.get("kind") == "agent" else not processes.proc_alive(e))]
+		if pids and not watch:
+			ended = [{"pid": p, "what": "(unregistered)", "owner": "?"} for p in pids if not processes.alive(p)]
+		if ended or (not watch and not (pids and any(processes.alive(p) for p in pids))):	# a live unregistered pid is waited for
+			with open(master_lock.GUARD, "a+") as g:
+				locking.lock_ex(g)
+				cur = running.read_procs()
+				for e in cur:
+					if e.get("kind") != "agent" and not e.get("ended") and not processes.proc_alive(e):
+						e["ended"] = timefmt.format_local()
+					elif e.get("kind") == "agent" and any(o.get("agent") == e.get("agent") for o in ended) and registry.agent_state(e) == "HANDOFF":
+						e["handoff_seen"] = status_files._status_mtime(e)
+				running.write_procs(cur)
+			for e in cur:
+				if e.get("kind") == "agent" and not e.get("ended") and registry.agent_state(e) == "ORPHANED":
+					results.finish_agent(e.get("agent"), "orphaned")
+			for e in ended:
+				if e.get("kind") == "agent":
+					print(f"AGENT {e['agent']} {registry.agent_state(e)} ({e.get('owner')}): {e['what']}"
+					      f"{' -> start a FRESH agent from its status file' if registry.agent_state(e) == 'ORPHANED' else status_files.handoff_hint(e) if registry.agent_state(e) == 'HANDOFF' else ''}")
+				else:
+					print(f"ENDED pid {e['pid']} ({e.get('owner')}): {e['what']}")
+				for l in registry.tail(e.get("log"), 5) if e.get("log") else []:
+					print(f"    log| {l}")
+				if e.get("status"):
+					print(f"    -> read status file {e['status']}")
+				ag = e.get("kind") == "agent"
+				signals.emit("proc_end", kind="agent" if ag else "proc", pid=e.get("pid"), agent=e.get("agent"), owner=e.get("owner"),
+				             what=e.get("what"), state=registry.agent_state(e) if ag else "ENDED", status=e.get("status"), log=e.get("log"),
+				             status_path=e.get("status"), log_path=e.get("log"))
+			if not watch:
+				print("nothing to watch (register processes/agents first, then start proc-wait again: re-arm)")
+			return
+		time.sleep(30)
+
+
+def agent_live_signs(e, window):
+	"""Reasons an agent registered as E is still working although its status file is quiet: a registered live process of its owner or
+	naming the agent, a process whose command line names its job folder (`tools/<job>/`, `agents/<job>`) or the status file
+	(not the process of another project with a job of the same name), or a file
+	under tools/<job>/ (or named in its status file) changed within WINDOW seconds. Empty list = no sign of life."""
+	name = e.get("agent") or ""
+	stem = os.path.splitext(os.path.basename(e.get("status") or ""))[0]
+	jobs = [j for j in {name, stem} if j]
+	signs = []
+	for p in running.read_procs():
+		if p.get("kind") == "agent" or p.get("ended") or not processes.proc_alive(p):
+			continue
+		blob = "%s %s %s" % (p.get("what") or "", p.get("log") or "", p.get("status") or "")
+		if any(j in blob for j in jobs) or (e.get("status") and e["status"] == p.get("status")):
+			signs.append("registered process pid %s" % p.get("pid"))
+	needles = ["tools/%s/" % j for j in jobs] + ["agents/%s" % j for j in jobs] + ([e["status"]] if e.get("status") else [])
+	if needles:
+		folders = None
+		for row in processes.command_rows():
+			line = row["cmd"]
+			if any(n in line for n in needles) and not any(w in line for w in ("master.py", "ps -axo")):
+				folders = folders or workdirs.own_folders([os.path.expanduser(e[k]) for k in ("work_dir", "workdir", "cache") if isinstance(e.get(k), str) and e[k]])
+				if PC.row_in_folders(row, folders) is False:
+					continue
+				signs.append("running command: %s" % line.strip()[:80])
+				break
+	now = time.time()
+	for key in ("transcript", "output", "log", "cache", "workdir", "work_dir"):
+		path = e.get(key)
+		try:
+			if isinstance(path, str) and path:
+				path = os.path.expanduser(path)
+				t = os.path.getmtime(path if os.path.isabs(path) else os.path.join(home.PROJECT, path))
+				if now - t < window:
+					signs.append("%s changed %d min ago" % (key, (now - t) // 60))
+		except (OSError, ValueError):
+			pass
+	try:
+		for t, path in status_files.recent_files(e, 1):
+			if now - t < window:
+				signs.append("file changed %d min ago: %s" % ((now - t) // 60, path))
+	except Exception:
+		pass
+	return signs
+
+
+def agents_stalled(minutes=None):
+	"""Watchdog: [(agent, why, key)] for RUNNING agents with no status file for MINUTES (default TOOLING["watchdog_minutes"], else task_loop stall_seconds, 1200 s) since
+	registration, or whose status file has no new line for MINUTES. A quiet status file is NOT reported while the agent shows live signs
+	(agent_live_signs: running processes, recently changed work files) until TOOLING["watchdog_live_minutes"] (default 60) have passed.
+	key changes when the status file changes."""
+	if minutes is None:
+		minutes = home.TOOLING.get("watchdog_minutes") or (home.CONFIG.get("task_loop") or {}).get("stall_seconds", 1200) / 60.0
+	minutes = float(minutes)
+	live_limit = max(float(home.TOOLING.get("watchdog_live_minutes", 60)), minutes)
+	now = time.time()
+	out = []
+	for e in running.read_procs():
+		if e.get("kind") != "agent" or e.get("archived") or registry.agent_state(e) != "RUNNING":
+			continue
+		since = timefmt.parse_local(e.get("added"), "%Y-%m-%d %H:%M:%S")
+		if since is None:
+			continue
+		sp = status_files.status_abspath(e.get("status"))
+		if sp and os.path.exists(sp):
+			mt = os.path.getmtime(sp)
+			if now - mt >= minutes * 60:
+				live = agent_live_signs(e, minutes * 60)
+				if live and now - mt < live_limit * 60:
+					continue
+				why = "status file has no new line for %d min" % ((now - mt) // 60)
+				out.append((e["agent"], why, "%s@%d" % (e["agent"], mt)))
+		elif now - since >= minutes * 60:
+			out.append((e["agent"], "no status file %d min after start" % ((now - since) // 60), "%s@none" % e["agent"]))
+	return out
+
+
+def watchdog_lines(minutes=None, mark=True):
+	"""T80: one line per stalled agent, each only ONCE per state (STATE/watchdog.json); for the master's prompt hook / task-loop push."""
+	path = os.path.join(home.STATE, "watchdog.json")
+	try:
+		unregistered.forward_done_reports()	# finished agents: report to the current master once
+	except Exception:
+		pass
+	stalled = agents_stalled(minutes)
+	lines = []
+
+	def update(seen):
+		"""Collect the stalled agents not announced yet (and record them when MARK)."""
+		fresh = {}
+		for agent, why, key in stalled:
+			if key not in seen:
+				fresh[key] = time.time()
+				lines.append("WATCHDOG: agent %s: %s -> check it (master.py status-all)" % (agent, why))
+		if fresh and mark:
+			seen.update(fresh)
+			return dict(sorted(seen.items(), key=lambda kv: kv[1])[-200:])
+		return None
+	sf = PC.state_files()
+	try:
+		if mark:
+			locking.locked_json_update(path, update, wait=sf.HOOK_WAIT)
+		else:
+			update(sf.read_json(path, {}, dict))
+	except sf.LockTimeout:
+		pass	# nothing was recorded: the next call announces it
+	except Exception:
+		if not lines:	# state dir unwritable: still report
+			update(sf.read_json(path, {}, dict))
+	return lines

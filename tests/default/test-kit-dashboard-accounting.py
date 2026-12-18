@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Offline regressions for dashboard pricing, task clocks and request-time usage."""
 import datetime
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -9,22 +8,24 @@ import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
+import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 def load(path):
 	"""Load a kit file without installing it or interacting with a live session."""
-	spec = importlib.util.spec_from_file_location(path.stem, path)
-	module = importlib.util.module_from_spec(spec)
-	spec.loader.exec_module(module)
-	return module
+	return tkit.load_path(path.stem, path)
 
 
-D = load(ROOT / "session-master-kit/dashboard.py")
+D = load(Path(tkit.kit_path("dashboard", root=ROOT)))
 M, DM = D.M, D._metrics
 API = D._load("dashboard_api_v2")
 API.bind(vars(D))
+from smk.dashboard import shared  # noqa: E402
 TP = load(ROOT / "examples/plugins/task_progress.py")
 NOW = 1800000432
 
@@ -56,8 +57,8 @@ class DashboardAccounting(unittest.TestCase):
 		stats = [dict(agent_id="worker", kind="agent", start=stamp(NOW - 300), model=model,
 		              input=10000, cache_read=100000, cache_creation=20000, output=30000)]
 		runs = [dict(agent="worker", time=stamp(NOW), agent_id="worker", tasks=[1, 2], model=model, tokens=60000)]
-		with patch.object(M, "_jsonl", side_effect=lambda p: runs if p == M.LEDGER else []), \
-		     patch.object(M, "read_procs", return_value=[]), patch.object(M._submod("ledger"), "ledger_events", return_value=[]):
+		with patch.object(shared.reporting, "jsonl", side_effect=lambda p: runs if p == M.LEDGER else []), \
+		     patch.object(M, "read_procs", return_value=[]), patch.object(shared.ledger, "ledger_events", return_value=[]):
 			tasks = D._collect_task_usage_by_id(stats)
 		for task in tasks.values():
 			self.assertEqual((task["tokens_total"], task["tokens_output"], task["tokens_est_usd"]), (30000, 15000, .38))
@@ -68,8 +69,8 @@ class DashboardAccounting(unittest.TestCase):
 		stats = [dict(kind="session", provider="gpt", model=model, start=stamp(NOW - 810), duration_s=7, fresh=500)]
 		run = dict(agent="worker", time=stamp(NOW), tasks=[1], model=model, tokens=50000, seconds=800)
 		evs = [dict(kind="t", event="tokens", id=1, agent="worker", ts=stamp(NOW), model=model, tokens=50000, seconds=800)]
-		with patch.object(M, "_jsonl", side_effect=lambda p: [run] if p == M.LEDGER else []), \
-		     patch.object(M, "read_procs", return_value=[]), patch.object(M._submod("ledger"), "ledger_events", return_value=evs):
+		with patch.object(shared.reporting, "jsonl", side_effect=lambda p: [run] if p == M.LEDGER else []), \
+		     patch.object(M, "read_procs", return_value=[]), patch.object(shared.ledger, "ledger_events", return_value=evs):
 			self.assertEqual(D._collect_task_usage_by_id(stats)[1]["tokens_total"], 50000)
 
 	def test_review_clock_and_migration(self):
@@ -97,7 +98,7 @@ class DashboardAccounting(unittest.TestCase):
 		        for ago, duration in ((0, 10), (1000, 20), (2000, 30))]
 		events = [dict(kind="t", event="tokens", id=1, agent="worker", ts=stamp(NOW + offset), seconds=duration)
 		          for offset, duration in ((0, 10), (1980, 2000))]
-		with patch.object(M, "_jsonl", side_effect=lambda p: runs if p.endswith("codex-runs.jsonl") else []):
+		with patch.object(shared.reporting, "jsonl", side_effect=lambda p: runs if p.endswith("codex-runs.jsonl") else []):
 			fixed = DM._task_events_with_run_seconds(events)
 		self.assertEqual(sum(row["seconds"] for row in fixed), 60)
 		self.assertEqual(M.task_token_summary(fixed)[1]["elapsed"], 60)
@@ -108,12 +109,12 @@ class DashboardAccounting(unittest.TestCase):
 		worker = dict(kind="agent", agent="worker", provider="gpt", what="foreground worker", launcher_pid=1)
 		with patch.object(M, "read_procs", return_value=[brief, worker]), patch.object(M, "agent_state", return_value="RUNNING"), \
 		     patch.object(M, "active_agent", side_effect=lambda e, state: state == "RUNNING"), \
-		     patch.object(M, "read_lock", return_value={}), patch.object(M, "_jsonl", return_value=[]), \
+		     patch.object(M, "read_lock", return_value={}), patch.object(shared.reporting, "jsonl", return_value=[]), \
 		     patch.object(D, "_collect_task_usage_by_id", return_value={}), patch.object(D, "_collect_tasks_detail", return_value=([], [])), \
 		     patch.object(D, "_collect_recent_done_tasks", return_value=[]), patch.object(D, "_collect_questions_detail", return_value=([], [], [])), \
 		     patch.object(D, "_add_task_question_links"), patch.object(D, "_task_loop_status", return_value={}), \
 		     patch.object(M, "read_file_locks", return_value={}), patch.object(M, "read_inbox", return_value=([], 0)), \
-		     patch.object(M._submod("ledger"), "ledger_events", return_value=[]):
+		     patch.object(shared.ledger, "ledger_events", return_value=[]):
 			live = D._collect_live()
 		self.assertEqual([row["state"] for row in live["procs"]], ["REGISTERED", "RUNNING"])
 		self.assertEqual(list(live["_agents"]), ["worker"])
@@ -148,8 +149,8 @@ class DashboardAccounting(unittest.TestCase):
 			              start=stamp(requests[0][0]), duration_s=2 * 86400, fresh=30000)]
 			discovered = [dict(provider="claude", sid="session", files=[(str(path), "session")])]
 			with patch.object(D.P, "discover_sessions", return_value=discovered), patch.object(M, "PROJECTS", None), \
-			     patch.object(M, "_jsonl", return_value=[]), patch.object(M, "read_procs", return_value=[]), \
-			     patch.object(M, "read_lock", return_value={}), patch.object(M, "ledger_path", return_value=str(path.parent / "missing")), \
+			     patch.object(shared.reporting, "jsonl", return_value=[]), patch.object(M, "read_procs", return_value=[]), \
+			     patch.object(M, "read_lock", return_value={}), patch.object(shared.ledger, "ledger_path", return_value=str(path.parent / "missing")), \
 			     patch.object(DM, "_load_usage_rows"), patch.object(DM, "_save_usage_rows"), patch.object(DM.time, "time", return_value=NOW):
 				windows, rolling = {}, {}
 				DM._collect_hourly_tokens_24h(stats, now=NOW, window_days=30, usage_events=(),
@@ -167,9 +168,8 @@ class DashboardAccounting(unittest.TestCase):
 		events = [dict(kind="t", event="pause", id=1, ts=stamp(NOW - 600)),
 		          dict(kind="t", event="tokens", id=1, ts=stamp(NOW), seconds=120, agent="worker")]
 		view = dict(state="review", importance="medium", est_seconds=600, elapsed_seconds=100, progress_pct=100)
-		ledger = M._submod("ledger")
-		with patch.object(ledger, "ledger_events", return_value=events), patch.object(M, "_jsonl", return_value=[]), \
-		     patch.object(M, "read_procs", return_value=[]), patch.object(M, "t_load", return_value=("", [block], [])), \
+		with patch.object(shared.ledger, "ledger_events", return_value=events), patch.object(shared.reporting, "jsonl", return_value=[]), \
+		     patch.object(M, "read_procs", return_value=[]), patch.object(shared.ledger, "t_load", return_value=("", [block], [])), \
 		     patch.object(D, "_load_task_progress_db", return_value=({1: view}, {})):
 			_, rows = D._collect_tasks_detail(task_usage=D._collect_task_usage_by_id([]))
 		self.assertEqual((rows[0]["state"], rows[0]["paused"], rows[0]["elapsed_seconds"]), ("review", True, 120))

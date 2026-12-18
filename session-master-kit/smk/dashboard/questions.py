@@ -1,0 +1,116 @@
+"""Question rows of the snapshot (detail, impact, links to tasks)."""
+import re
+
+from smk.dashboard import shared
+from smk.dashboard import snapshot_cache
+
+
+def _parse_md_fields(block):
+	"""Parse '- Key: Value' bullet lines (including indented continuations) from a ledger markdown block."""
+	fields = {}
+	order = []
+	cur_key = None
+	for line in (block or "").splitlines()[1:]:
+		if line.startswith("- ") and ":" in line[2:]:
+			k, v = line[2:].split(":", 1)
+			k = k.strip()
+			v = v.strip()
+			cur_key = k
+			if k in fields:
+				fields[k] = fields[k] + "\n" + v
+			else:
+				fields[k] = v
+				order.append(k)
+		elif cur_key is not None and (line.startswith("  ") or line.startswith("\t")):
+			# Remove the Markdown indent only. Task descriptions can contain nested lists and code.
+			fields[cur_key] = fields[cur_key] + "\n" + (line[2:] if cur_key in ("Task", "Extra instructions") and line.startswith("  ") else line.strip())
+	return fields, order
+
+
+def _question_detail(block, impact=()):
+	"""Structured fields of one question, shared by the panel and detail endpoint."""
+	fields, field_order = _parse_md_fields(block)
+	return {
+		"id": shared.ledger.q_num(block),
+		"project": fields.get("Project") or shared.P.home_project_name(shared.M.PROJECT, shared.M.CONFIG),
+		"topic": fields.get("Topic", ""),
+		"approval": bool(fields.get("Approval options")),
+		"attachment_count": len(shared.ledger.q_attached_pictures(block)),
+		"title": shared.ledger.q_title(block),
+		"question": fields.get("Question", ""),
+		"asked": fields.get("Asked", ""),
+		"board": fields.get("Board", ""),
+		"where": fields.get("Where", ""),
+		"default": fields.get("Default (OK =)", ""),
+		"status": fields.get("Status", "open"),
+		# 10.10.0: task numbers the question comes from (the `- Tasks: T1, T2` line)
+		"tasks": [int(x) for x in re.findall(r"T(\d+)", fields.get("Tasks", ""))],
+		"blocking_tasks": [row["task_id"] for row in impact],
+		"answer_impact": list(impact),
+		"fields": [{"key": k, "value": fields[k]} for k in field_order if k != "Pictures"],
+	}
+
+
+def _collect_questions_detail(dependencies=None):
+	"""Collect question rows with their exchanges and bookmark state, including bookmarked archives."""
+	open_questions = []
+	questions_detail = []
+	other = []
+	try:
+		ledger = shared.ledger
+		opn_q, answered, author, threads = ledger.question_snapshot(include_bookmarked_archives=True, include_exports=True)
+		can_bookmark = ledger.ledger_mode()
+		impacts = ledger.question_task_waits(dependencies)
+		for block in sorted(opn_q, key=shared.ledger.q_num):
+			first = block.splitlines()[0] if block else ""
+			open_questions.append(first.replace("### ", "", 1))
+			thread = threads[shared.ledger.q_num(block)]
+			questions_detail.append(dict(_question_detail(block, impacts.get(shared.ledger.q_num(block), ())),
+			                             starter=thread["starter"], turn="author", revision=thread["revision"], can_bookmark=can_bookmark,
+			                             answer_handled=thread["answer_handled"], read=thread["read"],
+			                             bookmarked=thread["bookmarked"], exchange_count=thread["exchange_count"],
+			                             **({"decision_export": thread["decision_export"]} if "decision_export" in thread else {}),
+			                             has_pictures=next(ledger.q_picture_entries(block), None) is not None))
+		for block in reversed(answered + list(author.values())):
+			n = shared.ledger.q_num(block)
+			thread = threads[n]
+			other.append({"id": n, "project": shared.ledger.q_field(block, "Project") or shared.P.home_project_name(shared.M.PROJECT, shared.M.CONFIG),
+			              **({"project_id": thread.get("project_id", "home")} if shared.M.PROJECTS else {}),
+			              "tasks": [int(x) for x in re.findall(r"T(\d+)", shared.ledger.q_field(block, "Tasks"))],
+			              "topic": shared.ledger.q_field(block, "Topic"),
+			              **({"decision_export": thread["decision_export"]} if "decision_export" in thread else {}),
+			              "title": shared.ledger.q_title(block), "starter": thread["starter"], "turn": thread["turn"],
+			              "answer_handled": thread["answer_handled"], "read": thread["read"],
+			              "can_bookmark": can_bookmark, "bookmarked": thread["bookmarked"], "exchange_count": thread["exchange_count"],
+			              "revision": thread["revision"], "asked": thread["messages"][-1]["time"][:10]})
+	except Exception:
+		pass
+	return open_questions, questions_detail, other
+
+
+def _add_task_question_links(tasks, opened, other, events):
+	"""Attach the current state of each distinct linked or dependency question to its task."""
+	if not tasks:
+		return
+	ledger = shared.ledger
+
+	def archived_links():
+		"""Index archived question IDs and task provenance once per archive revision."""
+		adds = [ev for ev in ledger.archived_question_events() if ev["event"] == "add"]
+		return {int(ev["id"]): "answered" for ev in adds}, {
+			n: facts["q"] for n, facts in ledger.task_facts(adds).items()
+		}
+
+	paths = ledger.archived_question_paths() if ledger.ledger_mode() else []
+	states, archive_links = snapshot_cache._cached_part("task_question_archives", snapshot_cache._file_sig(*paths), archived_links) if paths else ({}, {})
+	links = {}
+	for q in opened + other:
+		states[q["id"]] = "open" if q["turn"] in ("author", "master") else "answered"
+		for n in q.get("tasks", []):
+			links.setdefault(n, set()).add(q["id"])
+	facts = ledger.task_facts(events)
+	for task in tasks:
+		n = task["id"]
+		ids = links.get(n, set()).union(archive_links.get(n, ()), task["waiting_questions"], task["answered_questions"])
+		ids.update(int(q) for q in facts.get(n, {}).get("q", []) if str(q).isdigit())
+		task["linked_questions"] = [{"id": q, "state": states[q]} for q in sorted(ids) if q in states]

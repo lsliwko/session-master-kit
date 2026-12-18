@@ -7,6 +7,9 @@ temp project with a temp HOME and real `python3 -I session-master-kit/master.py 
 Usage: python3 test-kit-plugins-e2e.py KIT_FOLDER_OR_ZIP"""
 import atexit
 import hashlib, json, os, shutil, subprocess, sys, tempfile, time, zipfile
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
@@ -31,15 +34,9 @@ M = os.path.join(R, "session-master-kit", "master.py")
 PD = os.path.join(R, "session-master-kit", "plugins")
 STATE = os.path.join(HOME, ".cache", "claude-master", "repo")	# documented default: ~/.cache/claude-master/<project folder name>/
 CFG = os.path.join(R, ".claude", "session-master-config.json")
-fails = 0
 
 
-def ok(cond, what):
-	"""Print a PASS or FAIL line for COND and count the failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 def run(*args, stdin=None):
@@ -172,14 +169,15 @@ ok(rc == 1, "5 plugins --check exit 1 while a plugin is broken")
 os.remove(os.path.join(PD, "broken_syntax.py"))
 os.remove(os.path.join(PD, "future_only.py"))
 # ---- 6. migration: a command of a forked master.py moves into a plugin
-kit_master = open(M, encoding="utf-8").read()
-fork = kit_master.replace('\telif cmd == "hook":\n', '\telif cmd == "release-note" and len(args) >= 2:\t# local fork command\n'
-                          '\t\tprint("RELEASE NOTE: " + " ".join(args[1:]))\n\telif cmd == "hook":\n', 1)
+MC = tkit.master_source("\tif c is None:\n\t\tloader.plugin_report()", folder=os.path.dirname(M))	# the dispatch lives in the command table module
+kit_master = open(MC, encoding="utf-8").read()
+fork = kit_master.replace('\tif c is None:\n\t\tloader.plugin_report()', '\tif cmd == "release-note" and len(args) >= 2:\t# local fork command\n'
+                          '\t\tprint("RELEASE NOTE: " + " ".join(args[1:]))\n\t\treturn\n\tif c is None:\n\t\tloader.plugin_report()', 1)
 ok(fork != kit_master, "6 forked master.py prepared")
-with open(M, "w", encoding="utf-8") as f:
+with open(MC, "w", encoding="utf-8") as f:
 	f.write(fork)
 rc_f, out_f, err_f = run("release-note", "fixed", "the", "build")
-with open(M, "w", encoding="utf-8") as f:	# back to the unmodified kit master.py
+with open(MC, "w", encoding="utf-8") as f:	# back to the unmodified kit master_commands.py
 	f.write(kit_master)
 with open(os.path.join(PD, "release_note.py"), "w", encoding="utf-8") as f:
 	f.write('version = "1.0.0"\nrequires = ">=9.10"\ndef register(api):\n\tdef cmd(args):\n'
@@ -211,5 +209,5 @@ rc, out, err = run("release-note", "after", "upgrade")
 ok(rc == 0 and "RELEASE NOTE: after upgrade" in out, "7 plugin command works after the upgrade")
 run("keep-awake", "stop")
 shutil.rmtree(T, ignore_errors=True)
-print("ALL PASS" if not fails else "%d FAILED" % fails)
-sys.exit(1 if fails else 0)
+print("ALL PASS" if not tkit.failures() else "%d FAILED" % tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

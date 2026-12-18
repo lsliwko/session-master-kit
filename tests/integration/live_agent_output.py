@@ -2,6 +2,9 @@
 import os
 import sys
 import unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cases
@@ -18,11 +21,7 @@ time = base.time
 urllib = base.urllib
 
 
-def free_port():
-	"""Return an unused TCP port on 127.0.0.1."""
-	with socket.socket() as s:
-		s.bind(("127.0.0.1", 0))
-		return s.getsockname()[1]
+free_port = tkit.free_port
 
 class EndpointTests(unittest.TestCase):
 	"""GET /api/v2/agents/NAME/output of a dashboard server started on a fixture project with one registered running agent."""

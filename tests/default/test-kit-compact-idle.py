@@ -2,20 +2,19 @@
 """Idle-and-ready compaction: `master.py compact-ready` (READY and each deferral reason on fixtures), the pure readiness function,
 the configuration defaults, the hard-limit hook (deferred line, READY line, require_idle off, failed check) and the Claude Code
 auto-compact window staying above the hard limit. Usage: python3 test-kit-compact-idle.py [KIT_PROJECT_ROOT] [-v]"""
-import importlib.util
 import json
 import os
 import subprocess
 import sys
 import time
 import unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 HERE = os.path.join(ROOT, "tests", "default", "test-kit-compact.py")
-_spec = importlib.util.spec_from_file_location("kitcompact_base", HERE)
-BASE = importlib.util.module_from_spec(_spec)
-sys.modules["kitcompact_base"] = BASE
-_spec.loader.exec_module(BASE)
+BASE = tkit.load_path("kitcompact_base", HERE, register=True)
 T = BASE.T
 CFG_ON = {"require_idle": True, "check_handover": True, "idle_seconds": 30}
 

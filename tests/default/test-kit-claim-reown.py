@@ -6,31 +6,26 @@ import atexit
 import importlib.util, io, json, os, shutil, subprocess, sys, tempfile
 from contextlib import redirect_stdout
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
 TMP = tempfile.mkdtemp(prefix="kitreown-")
 atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed run
 PROJ, STATE = os.path.join(TMP, "proj"), os.path.join(TMP, "state")
 os.makedirs(os.path.join(PROJ, ".claude"))
-shutil.copytree(ROOT / "session-master-kit", os.path.join(PROJ, "session-master-kit"), ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
+tkit.copy_kit(os.path.join(PROJ, "session-master-kit"), tkit.kit_dir(root=ROOT), skip=("__pycache__", ".DS_Store", ))
 for k in [k for k in os.environ if k.startswith(("MASTER_", "SESSION_MASTER", "CLAUDE_"))]:
 	del os.environ[k]
 OLD = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
 NEW = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
 os.environ.update(CLAUDE_PROJECT_DIR=PROJ, CLAUDE_MASTER_DIR=STATE, CLAUDE_SESSION_PID=str(NEW.pid), MASTER_NO_CAFFEINE="1",
                   MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1", MASTER_LEDGER_FILE=os.path.join(PROJ, "l.jsonl"))
-spec = importlib.util.spec_from_file_location("kit_master_reown", os.path.join(PROJ, "session-master-kit", "master.py"))
-M = importlib.util.module_from_spec(spec)
-sys.modules["kit_master_reown"] = M
-spec.loader.exec_module(M)
-fails = 0
+M = tkit.load_path("kit_master_reown", os.path.join(PROJ, "session-master-kit", "master.py"), register=True)
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	fails += not cond
+ok = tkit.ok
 
 
 def add(owner, name, pid):
@@ -56,4 +51,4 @@ ok(st("a2") == "DONE", "finished agent unchanged")
 ok(next(e for e in M.read_procs() if e.get("agent") == "a1")["pid"] != OLD.pid, "new session pid set")
 NEW.kill()
 shutil.rmtree(TMP, ignore_errors=True)
-sys.exit(1 if fails else 0)
+sys.exit(1 if tkit.failures() else 0)

@@ -5,7 +5,6 @@ and exempt agents), stop-hook question reminder and stop chain, plugin deny/allo
 Hook entry points run as subprocesses. Direct tests use the same temporary kit and isolated state.
 Usage: python3 -I test-kit-hooks-edge.py [KIT_ROOT]"""
 import atexit
-import importlib.util
 import io
 import json
 import os
@@ -17,6 +16,9 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 TMP = tempfile.mkdtemp(prefix="kithooksedge-")
@@ -25,7 +27,7 @@ PROJ = os.path.join(TMP, "proj")
 STATE = os.path.join(TMP, "state")
 os.makedirs(os.path.join(PROJ, ".claude"))
 os.makedirs(os.path.join(PROJ, "docs", "agent-status"))
-shutil.copytree(ROOT / "session-master-kit", os.path.join(PROJ, "session-master-kit"), ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
+tkit.copy_kit(os.path.join(PROJ, "session-master-kit"), tkit.kit_dir(root=ROOT), skip=("__pycache__", ".DS_Store", ))
 KIT = os.path.join(PROJ, "session-master-kit")
 HOLDER = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
 
@@ -42,7 +44,7 @@ def env(pid, **extra):
 
 def master(args, payload=None, pid=None, **extra):
 	"""Run master.py ARGS (optionally with a JSON PAYLOAD on stdin); return (rc, stdout, stderr)."""
-	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "master.py")] + args, input=(json.dumps(payload) if payload is not None else "").encode(),
+	r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT)] + args, input=(json.dumps(payload) if payload is not None else "").encode(),
 	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env(pid or os.getpid(), **extra), cwd=PROJ, timeout=120)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
@@ -59,9 +61,7 @@ class DirectHooks(unittest.TestCase):
 	def setUpClass(cls):
 		"""Load the master with the fixture environment."""
 		with patch.dict(os.environ, env(os.getpid())):
-			spec = importlib.util.spec_from_file_location("hooks_master", os.path.join(KIT, "master.py"))
-			cls.m = importlib.util.module_from_spec(spec)
-			spec.loader.exec_module(cls.m)
+			cls.m = tkit.load_path("hooks_master", tkit.kit_path("master", folder=KIT))
 
 	def test_agent_response(self):
 		"""A nested id can follow unrelated values, including other lists."""

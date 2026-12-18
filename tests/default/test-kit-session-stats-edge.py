@@ -8,6 +8,9 @@ import importlib.util, io, json, os, shutil, sys, tempfile, time, unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 TMP = tempfile.mkdtemp(prefix="kitsse-")
@@ -17,14 +20,11 @@ STATE = os.path.join(TMP, "state")
 TD = os.path.join(TMP, "tr")
 os.makedirs(os.path.join(PROJ, ".claude"))
 os.makedirs(TD)
-shutil.copytree(ROOT / "session-master-kit", os.path.join(PROJ, "session-master-kit"), ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
+tkit.copy_kit(os.path.join(PROJ, "session-master-kit"), tkit.kit_dir(root=ROOT), skip=("__pycache__", ".DS_Store", ))
 for k in [k for k in os.environ if k.startswith(("MASTER_", "SESSION_MASTER", "CLAUDE_", "GEMINI_", "CODEX_"))]:
 	del os.environ[k]
 os.environ.update(CLAUDE_PROJECT_DIR=PROJ, SESSION_MASTER_DIR=STATE, CLAUDE_TRANSCRIPTS_DIR=TD)
-spec = importlib.util.spec_from_file_location("kit_stats_edge", os.path.join(PROJ, "session-master-kit", "session-stats.py"))
-S = importlib.util.module_from_spec(spec)
-sys.modules["kit_stats_edge"] = S
-spec.loader.exec_module(S)
+S = tkit.load_path("kit_stats_edge", os.path.join(PROJ, "session-master-kit", "session-stats.py"), register=True)
 
 
 def tearDownModule():
@@ -104,12 +104,12 @@ class Helpers(unittest.TestCase):
 		os.makedirs(os.path.join(p2, ".git", "deep"))
 		old = os.getcwd()
 		try:
-			with mock.patch.object(S, "KIT_DIR", os.path.join(TMP, "elsewhere")), mock.patch.object(S.P, "env_project_dir", return_value=None):
+			with mock.patch.object(S, "KIT_DIR", os.path.join(TMP, "elsewhere")), mock.patch.object(tkit.project_module("folders"), "env_project_dir", return_value=None):
 				os.chdir(os.path.join(p2, ".git", "deep"))
 				self.assertEqual(os.path.realpath(S.find_project()), os.path.realpath(p2))
 				os.chdir(TMP)
 				self.assertTrue(S.find_project())
-			with mock.patch.object(S, "KIT_DIR", os.path.join(TMP, "elsewhere")), mock.patch.object(S.P, "env_project_dir", return_value="/e"):
+			with mock.patch.object(S, "KIT_DIR", os.path.join(TMP, "elsewhere")), mock.patch.object(tkit.project_module("folders"), "env_project_dir", return_value="/e"):
 				self.assertEqual(S.find_project(), "/e")
 		finally:
 			os.chdir(old)

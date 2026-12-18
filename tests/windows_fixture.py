@@ -59,5 +59,6 @@ def load_master(env):
 	os.environ.update(env)
 	spec = importlib.util.spec_from_file_location("master_under_test", MASTER)
 	m = importlib.util.module_from_spec(spec)
+	sys.modules["master_under_test"] = m
 	spec.loader.exec_module(m)
 	return m

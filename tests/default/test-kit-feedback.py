@@ -4,6 +4,9 @@ block-once then summary, stop_hook_active), short usage errors of master.py, con
 Usage: python3 test-kit-feedback.py KIT_FOLDER_OR_ZIP"""
 import atexit
 import json, os, shutil, subprocess, sys, tempfile, zipfile
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
@@ -25,15 +28,9 @@ M = os.path.join(P, "session-master-kit", "master.py")
 FL = os.path.join(P, "session-master-kit", "feedback-ledger.py")
 FB = os.path.join(P, ".claude", "feedback")
 os.makedirs(FB)
-fails = 0
 
 
-def ok(cond, what):
-	"""Print a PASS or FAIL line for COND and count the failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 def run(script, *args, stdin=None):
@@ -116,5 +113,5 @@ rc, out, err = run(M, "agent-done", "hk", "--tokens", "1234", "--model", "haiku"
 rc, out, err = run(M, "tokens")
 ok("haiku" in out and "1,234" in out, "token ledger accepts model haiku")
 shutil.rmtree(T, ignore_errors=True)
-print("ALL PASS" if not fails else "%d FAILED" % fails)
-sys.exit(1 if fails else 0)
+print("ALL PASS" if not tkit.failures() else "%d FAILED" % tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

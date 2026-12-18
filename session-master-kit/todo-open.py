@@ -31,18 +31,10 @@ KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 root = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
 def _load_kit_config(project, kit_dir):
 	"""Return the merged kit configuration (JSON5 allowed; session-master-config.json first) via providers/__init__.py next to this script."""
-	import importlib.util
-	prev = sys.dont_write_bytecode
-	sys.dont_write_bytecode = True
 	try:
-		spec = _kit_loader().spec("session_master_providers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers", "__init__.py"))
-		mod = importlib.util.module_from_spec(spec)
-		spec.loader.exec_module(mod)
-		return mod.load_config(project, kit_dir)
+		return _kit_loader().providers(os.path.dirname(os.path.abspath(__file__))).load_config(project, kit_dir)
 	except Exception:
 		return {}
-	finally:
-		sys.dont_write_bytecode = prev
 
 _cfg_todo = _load_kit_config(root, KIT_DIR).get("todo_file")
 name = _cfg_todo or "TODO.md"

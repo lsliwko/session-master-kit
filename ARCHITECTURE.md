@@ -1,0 +1,133 @@
+# Architecture
+
+Session Master Kit runs on Python 3.8+ with the standard library on macOS, Linux and Windows.
+Commands and hooks share files and can run without a server. The [dashboard](DASHBOARD-API.md) and
+[search server](INSTRUCTIONS.md#mcp-server) are optional.
+
+## Repository
+
+Install [session-master-kit/](session-master-kit/) into a project with [`master.py install PROJECT`](INSTRUCTIONS.md#install-into-a-project).
+The checkout also contains [examples](examples/), [benchmarks](benchmark/), the [smoke](tests/smoke/),
+[default](tests/default/) and [integration](tests/integration/) test packs, and [command shortcuts](INSTRUCTIONS.md#root-folder-scripts).
+
+## The kit folder
+
+Paths below are relative to `session-master-kit/`. [`kit_loader.py`](session-master-kit/kit_loader.py) makes
+`smk` importable under `python3 -I` and caches compiled code in `.state/pycache/`.
+
+| Path | Purpose |
+|---|---|
+| `master.py` | Master commands and hooks |
+| `kit_cli.py` | Helper for the task, dashboard and update scripts in the checkout |
+| `dashboard.py`, `assets/v2/` | HTTP server entry point and browser assets |
+| `code-search.py`, `doc-search.py`, `index-watch.py`, `search-mcp.py` | Index queries, background indexing and MCP |
+| `providers/`, `templates/` | Provider implementations and templates for hooks, rules, briefs and handover |
+| `plugins/`, `briefs/`, `session-master-config.json` | Project files preserved across upgrades |
+
+## Layers
+
+The [import test](tests/default/test-kit-imports.py) assigns each package a level.
+
+| Level | Packages under [`smk/`](session-master-kit/smk/) | Responsibilities |
+|---|---|---|
+| 7 | `cli`, `hooks`, `dashboard`, `install` | Command dispatch and help, hook handlers, HTTP service, setup, migration, self-test and rollback |
+| 6 | `upkeep`, `pluginhost` | Maintenance, archiving, recurring tasks, plugin loading and compatibility |
+| 5 | `agents`, `copies`, `usage`, `search` | Agent registry and briefs, copy and merge, reports and quotas, indexes and helper model |
+| 4 | `session` | Project context, master lock, leases, inbox, file locks and handover |
+| 3 | `ledger` | Task and question events, replay, views, history and token totals |
+| 2 | `providers`, `readers` | Provider registry and shared services, language and data readers |
+| 1 | `project` | Folder selection, JSON5 configuration, project registry and `Project` record |
+| 0 | `base` | Platform operations, safe file writes, timestamps, command errors, module loading and callbacks |
+
+Modules import from their own package or a lower layer. The import test checks syntax trees without an exception list.
+Named service calls through the compatibility loader can cross package boundaries at the same level.
+
+Entry files register callbacks for work that requires a higher layer. `master.py` registers plugin callbacks
+with `smk.base.signals`. `ledger.py` registers a resolver with `smk.ledger.host` for access to the active project's
+settings, locks and events.
+
+`smk.base.timefmt` handles local registry timestamps and UTC session statistics. An explicit offset takes precedence.
+Library code raises `smk.base.errors.KitError` with a numeric status and an optional diagnostic.
+The CLI and entry scripts print the diagnostic when present and exit with that status.
+
+<details>
+<summary>Module inventory</summary>
+
+`smk/` and each package below contain `__init__.py`. The table lists the other Python files without the `.py` suffix.
+
+| Package | Modules |
+|---|---|
+| `agents` | `briefs`, `closing`, `demos`, `hints`, `overview`, `registry`, `results`, `status_files`, `unregistered`, `workdirs` |
+| `base` | `entry`, `errors`, `flat`, `platform_compat`, `signals`, `state_files`, `timefmt` |
+| `cli` | `agent_commands`, `checks`, `claim`, `compact`, `context_tune`, `helptext`, `item_commands`, `kit_commands`, `main`, `options`, `session_commands`, `status`, `table` |
+| `copies` | `copies` |
+| `dashboard` | `actions_add`, `actions_core`, `actions_questions`, `actions_tasks`, `api_actions`, `api_core`, `api_panels`, `api_reads`, `api_routes`, `api_views`, `forward`, `index`, `kit_update`, `metrics_hourly`, `metrics_output`, `metrics_runs`, `metrics_sqlite`, `metrics_usage_rows`, `metrics_windows`, `names`, `provider_limits`, `questions`, `render`, `restart`, `server`, `settings`, `shared`, `snapshot`, `snapshot_cache`, `snapshot_live`, `snapshot_parts`, `task_tokens`, `tasks` |
+| `hooks` | `after_tool`, `agent`, `agent_brief`, `before_tool`, `codex_patch`, `common`, `context_cap`, `entry`, `events`, `main_context`, `prompt`, `reread_guard`, `session_start`, `statusline`, `stop`, `write_gate` |
+| `install` | `install_check`, `installer`, `retired` |
+| `ledger` | `api`, `append`, `archive`, `chat`, `entries`, `field_cmds`, `format`, `history`, `host`, `imports`, `item_facts`, `places`, `question_cmds`, `replay`, `stats`, `store`, `task_cmds`, `timing`, `token_sums`, `views` |
+| `pluginhost` | `facade`, `loader`, `names` |
+| `project` | `config`, `folders`, `record`, `registry` |
+| `providers` | `detection`, `discovery`, `environment`, `facade`, `files`, `limits`, `models`, `protocol`, `registry`, `transcripts`, `view` |
+| `readers` | `base`, `c`, `cfamily`, `cmake`, `cmdfile`, `cpp`, `csharp`, `css`, `dart`, `data`, `declared`, `docker`, `elixir`, `generic`, `go`, `gradle`, `graphql`, `groovy`, `haskell`, `htmltags`, `java`, `javascript`, `jsondata`, `kotlin`, `line`, `lua`, `make`, `mapping`, `markdown`, `markup`, `perl`, `php`, `plain`, `powershell`, `props`, `protobuf`, `python`, `r`, `ruby`, `rust`, `scala`, `scan`, `shell`, `sql`, `swift`, `syntax`, `terraform`, `typescript`, `yaml` |
+| `search` | `code_search`, `data_index`, `doc_search`, `helper_llm`, `index_use`, `index_watch`, `search_mcp` |
+| `session` | `file_locks`, `guarded`, `handover`, `home`, `inbox`, `keepawake`, `leases`, `locking`, `master_lock`, `processes`, `running` |
+| `upkeep` | `archiver`, `maintenance`, `maintenance_files`, `maintenance_indexes`, `recurring_nudges`, `work_sweep` |
+| `usage` | `context_tuning`, `model_feedback`, `model_quality`, `provider_quota`, `reporting`, `session_stats` |
+
+</details>
+
+## How a command runs
+
+1. Running `master.py t-add --title "Review" "Check the draft"` installs the loader. During CLI startup, `smk.session.home` loads the provider registry and calls `smk.project.build(KIT_DIR)`.
+2. `smk.cli.main` looks up the built-in command in [`table.py`](session-master-kit/smk/cli/table.py). Each row names the handler, usage, help and options. Plugins register commands separately in `smk.pluginhost.loader.PLUGIN_CMDS`. Built-in names are reserved.
+3. `smk.cli.item_commands.cmd_t_add` calls `smk.ledger.task_cmds.t_add` through `ledger.py`. In ledger mode, `smk.ledger.append` assigns the task ID under lock and atomically replaces the ledger with the new event included. The handler then refreshes the task view.
+
+## Providers and hooks
+
+`kit_loader.providers(KIT_DIR)` loads `providers/__init__.py` once per kit folder per process.
+It exposes the registry from `smk/providers/`. The registry loads `providers/base.py` and each
+`providers/<id>.py` by path. Provider instances use `self.P` to access shared helpers.
+
+For hook commands without extra arguments, `master.py` uses its `HOOKS` map and a short lock timeout.
+Handlers fail open on internal exceptions. The `hook` handler retries during installation and can still deny a tool request.
+The optional `*-hook.py` scripts and `statusline.py` delegate to `smk/hooks/`.
+
+`smk/hooks/entry.py` records unexpected failures in `<state_dir>/hook-errors.log`. Each line contains only
+the UTC time, hook name and exception type. The log starts over when the next entry would exceed 64 KiB.
+If the lock is busy or the log is unwritable, the hook skips the entry without waiting for the lock.
+
+## Dashboard
+
+In `smk/dashboard/`, `server.py` serves HTTP and [`api_routes.py`](session-master-kit/smk/dashboard/api_routes.py)
+routes v2 requests to handlers in `api_reads.py`, `api_actions.py` and related modules. Snapshots combine cached data with live updates.
+Actions can run master commands such as `t-pause` or call [`smk.ledger.api`](session-master-kit/smk/ledger/api.py)
+in a child process. `names.py` and `forward.py` map names from `dashboard.py`, `dashboard_metrics.py`,
+`dashboard_render.py`, `dashboard_api_v2.py` and `dashboard_index.py` to their implementations.
+
+## State
+
+The [state folder](INSTRUCTIONS.md#project-and-state-folder) defaults to `~/.cache/claude-master/<project folder name>/`.
+It holds the master lock, inbox and agent registry. A new claim advances the fencing token used to reject stale writes.
+The [ledger](INSTRUCTIONS.md#ledger) defaults to `docs/ledger.jsonl` in the project. Replaying events rebuilds the task and question views.
+
+## Where to add things
+
+| Extension | Implementation |
+|---|---|
+| [Provider](INSTRUCTIONS.md#how-to-add-a-provider) | Add `providers/<id>.py` and register the ID in `PROVIDERS` in [`registry.py`](session-master-kit/smk/providers/registry.py) |
+| [Built-in reader](INSTRUCTIONS.md#how-to-add-a-reader) | Add a module in `smk/readers/` and its instance to `READERS` in [`__init__.py`](session-master-kit/smk/readers/__init__.py) |
+| Built-in command | Add a handler, a row in `smk/cli/table.py` and help in `smk/cli/helptext.py` |
+| Hook behavior | Edit the event handler in `smk/hooks/` |
+| Project-specific behavior | Register a [plugin](PLUGINS.md) through `PluginAPI` |
+| Platform support | Add operations to [`smk/base/platform_compat.py`](session-master-kit/smk/base/platform_compat.py) |
+
+## Compatibility
+
+Keep existing entry paths in scripts and hook settings. `smk/` is internal. `smk.base.entry` loads moved modules for
+files such as `archiver.py` and `index-watch.py`. For 11.9 plugins,
+`smk.pluginhost.facade` forwards legacy `master.py` names. [`plugins --check`](PLUGINS.md#8-installing-a-newer-kit-with-plugins)
+reports legacy and unknown names.
+
+`installer.py` delegates to `smk.install.installer`. Updates copy the package before the loader and write `VERSION` last.
+The installer compares retired files with [release hashes](session-master-kit/smk/install/retired.py), saves matching files
+for [rollback](INSTRUCTIONS.md#self-test-and-rollback) and reports local edits. `install PROJECT --rollback` restores the previous kit.

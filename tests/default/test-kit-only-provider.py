@@ -5,7 +5,6 @@ disabled, not installed, quota used up; usable again = runnable; unknown quota d
 `t-provider-check` (the agent brief hook), the task loop, `t-progress --next`, the dashboard (task data, start, add, edit) and API v2.
 Usage: python3 test-kit-only-provider.py KIT_PROJECT_ROOT"""
 import atexit
-import importlib.util
 import json
 import os
 import shutil
@@ -13,21 +12,18 @@ import subprocess
 import sys
 import tempfile
 import types
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
 	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kitonlyprov-")
 atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
-fails = 0
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 HOME = os.path.join(T, "home")
@@ -54,7 +50,7 @@ KIT = os.path.join(P, "session-master-kit")
 
 def run(*args, env=None):
 	"""Run master.py with ARGS in the isolated project (ENV plus the optional EXTRA environment); return (exit code, stdout + stderr)."""
-	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "master.py")] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+	r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT)] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
 	                   env=dict(ENV, **(env or {})), cwd=P, timeout=120)
 	return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
@@ -134,9 +130,7 @@ ok(len(opn) == 2 and not any("Only provider" in b for b in opn), "a ledger witho
 ok(lg.task_facts(old)[2].get("only_provider") is None, "task_facts of an old ledger has no only_provider")
 
 # derived BLOCKED state: every reason, usable again, unknown quota
-spec = importlib.util.spec_from_file_location("only_provider_quota_test", os.path.join(KIT, "provider_quota.py"))
-pq = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(pq)
+pq = tkit.load_path("only_provider_quota_test", tkit.kit_path("provider_quota", folder=KIT))
 usable = lambda prov, **kw: pq.provider_usable(prov, STATE, {}, **kw)
 os.environ.update(HOME=HOME, USERPROFILE=HOME, AGY_BIN="none", SMK_QUOTA_CACHE_ONLY="1")
 ok(usable("gpt", master_provider="claude") == (True, ""), "usable: installed, listed, no quota data (unknown quota does not block)")
@@ -215,7 +209,7 @@ os.makedirs(os.path.join(P, "docs", "agent-status"), exist_ok=True)
 run("agent-add", "--from", "tester", "t2-hookjob", "hook test", "--status", "docs/agent-status/t2-hookjob.md", "--task", "2")
 payload = json.dumps({"tool_name": "Agent", "tool_input": {"description": "T2 hook", "model": "sonnet", "subagent_type": "general-purpose",
                       "prompt": "Read docs/hard-rules.md first. Status file: docs/agent-status/t2-hookjob.md"}, "hook_event_name": "PreToolUse"})
-hook = lambda: subprocess.run([sys.executable, "-I", os.path.join(KIT, "agent-brief-hook.py")], input=payload.encode(), stdout=subprocess.PIPE,
+hook = lambda: subprocess.run([sys.executable, "-I", tkit.kit_path("agent-brief-hook", folder=KIT)], input=payload.encode(), stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, env=ENV, cwd=P, timeout=60)
 r = hook()
 ok("can only be run by provider gpt" in (r.stdout + r.stderr).decode("utf-8", "replace"), "the Agent hook denies a claude agent for a gpt-only task: " + (r.stdout + r.stderr).decode("utf-8", "replace")[:160])
@@ -226,10 +220,7 @@ r = hook()
 ok("only be run by provider" not in (r.stdout + r.stderr).decode("utf-8", "replace"), "the Agent hook lets an unbound task through")
 
 # task loop and t-progress --next
-tp_spec = importlib.util.spec_from_file_location("task_progress_only_provider_test", os.path.join(SRC, "examples", "plugins", "task_progress.py"))
-tp = importlib.util.module_from_spec(tp_spec)
-sys.modules[tp_spec.name] = tp
-tp_spec.loader.exec_module(tp)
+tp = tkit.load_path("task_progress_only_provider_test", os.path.join(SRC, "examples", "plugins", "task_progress.py"), register=True)
 os.environ["MASTER_TASKS_FILE"] = TF
 titles = tp._load_ledger_titles(P)
 ok(titles[2].get("only_provider") == "gpt" and not titles[1].get("only_provider"), "the loop reads the `- Only provider:` line of the tasks view")
@@ -250,7 +241,7 @@ bad = tp._unusable_providers(titles, types.SimpleNamespace(CONFIG={}, _submod=la
 ok(list(bad) == ["gpt"] and "quota is used up" in bad["gpt"], "_unusable_providers names the provider and the reason: %s" % bad)
 pq.clear_quota_override(STATE, "gpt")
 os.makedirs(os.path.join(KIT, "plugins"), exist_ok=True)
-shutil.copy(os.path.join(SRC, "examples", "plugins", "task_progress.py"), os.path.join(KIT, "plugins", "task_progress.py"))
+shutil.copy(os.path.join(SRC, "examples", "plugins", "task_progress.py"), tkit.kit_path("plugins/task_progress.py", folder=KIT))
 run("t-pause", "1", "park it")
 rc, out = run("t-progress", "--next")
 ok(rc == 0 and "T2" not in out, "t-progress --next of a claude master never picks the gpt-only task: " + out)
@@ -301,5 +292,5 @@ ok(item["only_provider"] == "gpt" and item["only_provider_blocked"] == "gpt quot
    "the API task list item keeps both fields and shows blocked in the warning colour")
 
 shutil.rmtree(T, ignore_errors=True)
-print("ALL PASS" if not fails else "%d FAILED" % fails)
-sys.exit(1 if fails else 0)
+print("ALL PASS" if not tkit.failures() else "%d FAILED" % tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

@@ -42,6 +42,11 @@
   max-height: calc(2 * var(--question-picture-height) + 1.5rem + 4px);
   overflow: auto;
 }
+.question-pictures:has(> .question-picture .btn) {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 6rem), 1fr));
+  max-height: none;
+}
+.question-picture:has(.btn) .d-flex { flex-wrap: wrap; }
 .question-pictures:has(> .question-picture ~ .question-picture) img { height: var(--question-picture-height); }
 .console { max-height: 60vh; overflow: auto; white-space: pre-wrap; font-size: .75rem; }
 @media (max-width:576px){.card-header{flex-wrap:wrap;row-gap:.5rem}.card-actions{flex-wrap:wrap;justify-content:flex-end}}
@@ -98,3 +103,15 @@
   .panel-body tr td:not(:first-child)::before, .modal-body tr td:not(:first-child)::before { content: attr(data-label) ' '; color: var(--tblr-secondary); }
   .panel-body tr td:empty, .modal-body tr td:empty { display: none; }
 }
+/* Guided tour: dimmed page, one ring around the area, a card beside it. The dimming is the ring's shadow; the layer under it blocks clicks. */
+.tour-button { display: inline-flex; align-items: center; }
+.tour-button .tour-label { margin-left: .4rem; }
+@media (min-width: 577px) and (max-width: 991px) { .tour-button .tour-label { display: none; } }
+.tour-dim { position: fixed; inset: 0; z-index: 1090; }
+.tour-ring { position: fixed; z-index: 1091; display: none; pointer-events: none; border-radius: 6px; outline: 2px solid var(--tblr-primary); box-shadow: 0 0 0 100vmax rgba(0, 0, 0, .6); }
+.tour-card { position: fixed; z-index: 1092; width: min(22rem, calc(100vw - 1.5rem)); padding: 1rem; border-radius: 8px; background: var(--tblr-bg-surface); color: var(--tblr-body-color); border: 1px solid var(--tblr-border-color); box-shadow: 0 .5rem 1.5rem rgba(0, 0, 0, .4); }
+.tour-card:focus { outline: none; }
+.tour-title { margin: 0 0 .35rem; font-size: 1rem; }
+.tour-text { margin: 0 0 .75rem; font-size: .875rem; }
+.tour-buttons { display: flex; align-items: center; gap: .4rem; }
+.tour-count { margin-right: auto; }

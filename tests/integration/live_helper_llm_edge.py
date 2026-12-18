@@ -2,6 +2,9 @@
 import os
 import sys
 import unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cases
@@ -19,13 +22,7 @@ threading = base.threading
 time = base.time
 
 
-def free_port():
-	"""A local TCP port nobody listens on."""
-	s = socket.socket()
-	s.bind(("127.0.0.1", 0))
-	p = s.getsockname()[1]
-	s.close()
-	return p
+free_port = tkit.free_port
 
 class Edge(base.Edge):
 	"""Exercise HTTP failures and model responses with a local helper server."""

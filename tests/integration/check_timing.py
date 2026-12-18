@@ -1,13 +1,14 @@
 """Manual scenarios requiring real ports, process scheduling or more time than the CI suite allows."""
-import importlib.util
 import os
 from pathlib import Path
 
 import itlib
+import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
-_spec = importlib.util.spec_from_file_location("parallel", os.path.join(itlib.ROOT, "tests", "run-parallel.py"))
-parallel = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(parallel)
+parallel = tkit.load_path("parallel", os.path.join(itlib.ROOT, "tests", "run-parallel.py"))
 
 
 class Sandbox(parallel.Runner):
@@ -26,8 +27,8 @@ def scenario(path):
 	def body():
 		"""Report the failed assertions as well as the end of the output."""
 		if os.name == "nt" and path.stem in (
-			"live_index_watch", "live_task_loop_e2e", "live_parallel", "live_helper_clis",
-			"live_installer_setup", "live_1010", "live_gaps", "live_small_scripts", "live_probe",
+			"live_index_watch", "live_task_loop_e2e", "live_test_runner_sandbox_cleanup", "live_helper_clis",
+			"live_installer_setup", "live_plugin_actions_and_run", "live_after_demo_watcher_registration", "live_session_procs", "live_provider_quota_probe_timeout",
 		):
 			raise itlib.Skip("requires POSIX processes or shell scripts")
 		runner = Sandbox(itlib.ROOT, 1, check.process_timeout, None, itlib.TMP)

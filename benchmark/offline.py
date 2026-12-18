@@ -9,7 +9,7 @@ Reads ~/.claude/projects/<encoded project path>/*.jsonl (and <session>/subagents
   2. ESTIMATED  start-load tokens: the files auto-loaded at session start (same file set as `master.py start-load`).
   3. ESTIMATED  counterfactual savings of the kit's hooks replayed over the recorded tool calls:
                 reread-guard (session-master-kit/reread-guard-hook.py), large-file tip, large-output warning
-                (master_plugins.py) and code-search / doc-search calls versus the whole-file Read they replace.
+                (smk/hooks/after_tool.py) and code-search / doc-search calls versus the whole-file Read they replace.
 
 Every row says whether it is `measured` (taken from transcripts as recorded) or `estimated` (needs an assumption).
 Text sizes use ONE estimator: tokens = ceil(chars / 4) (the kit's own, providers.record_guard_event).
@@ -262,7 +262,7 @@ def _kit_config(project):
 
 def start_load(project, memory_index=None):
     """Files auto-loaded at session start: CLAUDE.md/GEMINI.md/AGENTS.md chains (with @imports), handover, hard rules,
-    skills, memory index. Mirrors master_state.start_load; tokens = ceil(chars / 4) (estimated)."""
+    skills, memory index. Mirrors smk.session.handover.start_load; tokens = ceil(chars / 4) (estimated)."""
     cfg = _kit_config(project)
     scfg = cfg.get("start_load") if isinstance(cfg.get("start_load"), dict) else {}
     handover = "docs/handover.md"

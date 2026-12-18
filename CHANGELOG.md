@@ -8,6 +8,46 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 12.0.0 - 2026-12-18
+
+### Upgrading from 11.9
+
+- **Keep your scripts and hooks.** The entry files still work at their existing paths, including `master.py`, `ledger.py`, `dashboard.py`, the search scripts, `*-hook.py` and `statusline.py`. Commands, hook payloads, configuration and state files keep their existing formats.
+- **Keep your plugins.** The 11.9 plugin API remains available. A compatibility layer forwards legacy `master.py` names. Run `master.py plugins --check` to find references to forwarded or unknown names. These notes do not affect the exit code.
+- **Update with `master.py install PROJECT`.** The installer preserves project plugins, briefs and configuration. It copies the package first, writes `VERSION` last and tests the installed modules in a temporary project. A failed self-test triggers automatic rollback. Use `master.py install PROJECT --rollback` to restore the previous kit manually.
+- **Check local changes to retired files.** The installer saves unchanged copies of the old `master_*.py` parts, `project_registry.py` and `readers/` files for rollback and removes them from the installation. It reports modified copies and leaves them in place unless you pass `--prune`, which moves them to `.state/pruned-<time>/`.
+
+### Added
+
+- Use `q-add --approval --all-pictures` for a single decision on a set of pictures. For alternatives, the dashboard labels each choice and explains why **Approve** is disabled until a picture is selected.
+- The [architecture guide](ARCHITECTURE.md) maps the packages, traces a command and explains where to add extensions.
+- Add a **Tour** button to the dashboard top bar: a guided tour of eight steps (overview, Questions, Tasks, Context window, Providers, Token Usage, header controls) with a dimmed page, a ring around the area and a small card; keyboard control (Enter/Right, Left, Escape), steps with a hidden target are skipped, no data, setting or layout changes. The default test `test-kit-dashboard-tour.py` checks the steps against the page; `tests/integration/check_dashboard_tour.py` runs the tour in headless Chrome at 1280x720 and 390x844, dark and light.
+- Add `master.py optimize [--list|--dry-run|--apply|--undo]` and the opt-in config section `system_optimisations`: a pack of reversible measures on the kit's own work and copies folders at every session start (standard `CACHEDIR.TAG` file, Time Machine exclusion on macOS, "not content indexed" attribute on Windows, free-space warning with the largest removable folders, start of the folder clean-up when due, fast-copies report). The session start checks within 0.8 s and prints at most one line; commands and folder sizes run in a detached low-priority child. `setup` asks once; without an answer it stays off. `--undo` takes back what the kit set.
+- Show **Fast copies: on / off / unknown** next to the compaction count in the Context window panel, with a tooltip on copy-on-write clones and the reason when off. A background probe clones one temporary file from the state folder into the copies folder, once per pair of volumes every few hours; `context.fast_copies` carries `{state, reason}` in the API and `dashboard.py --json`.
+
+### Changed
+
+- The CLI, project and session management, agents, plugin loader, ledger, dashboard, provider registry and hooks now live in [`session-master-kit/smk/`](ARCHITECTURE.md#layers) alongside platform helpers, readers, working copies, usage reports, search, maintenance and installation. The wheel includes the same package. Provider implementations remain in `providers/<id>.py`. Use the entry files and plugin API for integrations because internal modules may move.
+- The import test enforces package boundaries and flags process exits outside the CLI in `smk`.
+- The ledger, session statistics, reports and dashboard share local and UTC timestamp handling.
+- Library functions report command failures through `KitError`. Hooks record unexpected errors in `<state_dir>/hook-errors.log` without saving payloads.
+- When `sqlite-metrics.jsonl` exceeds 256 KiB, the kit keeps the latest 1,000 rows per tool and access method so command-line traffic does not displace MCP and REST usage.
+- `index-watch.py stop` waits up to five seconds for the watcher to exit before forcing it to stop.
+- `kit_cli.py dashboard` loads the installed project's provider registry in a child process. `after-demo-watch` loads the state file module at startup.
+- If the state folder is unwritable, `master.py` exits with code 1 and names the folder and the `SESSION_MASTER_DIR` and `state_dir` overrides. Hooks exit silently with code 0.
+- `agent-done` reports whether it kept or removed the work folder and keeps it for partial or bad results. Both `agent-done` and `sweep-work` protect folders with unfinished status files, open linked tasks or another job that still needs them.
+- Render the "Export decisions" option of the Questions panel and the question dialog as a toggle switch (`form-switch`, `role="switch"`) with horizontal padding and no text wrap.
+
+### Fixed
+
+- Include legacy token ledger rows with a parenthesized note after the date or time in reports and dashboard totals.
+- Keep category totals stable across reports by resolving ties between equally frequent agent categories in ledger order.
+- Exclude `.state` folders and Python bytecode caches from working copies, refreshes and merges, including entries in older manifests.
+- Count an answer followed by a reopen or an ask as handled by that action in the question list and the task trace: the "not handled yet" badge (`answer_handled`) now follows the same rule as `unhandled_answers`, and shows only for the newest answer without a handling receipt.
+- Reserve the built-in names `index-use`, `models`, `projects`, `q-export`, `q-read`, `q-review`, `q-topic` and `results` so plugins cannot replace them.
+- Read the UTC `start` timestamps of the session-stats ledger as UTC in the provider self-test (they were read as local time, shifting the 7-day in-use window by the zone offset).
+- `tests/coverage.sh` includes relative file paths when calculating package coverage with `--modules`.
+
 ## 11.9.0 - 2026-12-17
 
 ### Added
@@ -243,7 +283,7 @@ Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases befo
 - `task-loop status` shows `starting` for 30 seconds after the loop was spawned, until its first heartbeat.
 - The dashboard page title starts with the project name when it did not contain it.
 - **Dashboard:** an open page reloads itself at its next refresh when the server was restarted or upgraded from outside (`server_id` in the answer of `GET /panels`); an open dialog or unsaved input delays the reload.
-- **Restarted master session:** a resumed session (same session id and provider, old process proven dead) gets the master role back with a new fence token in `session-hook` or `prompt-hook`, with one line that says so. Never from a live or unknown owner, by name alone, or for a sub-agent. Tests in `tests/test-kit-ownership.py`.
+- **Restarted master session:** a resumed session (same session id and provider, old process proven dead) gets the master role back with a new fence token in `session-hook` or `prompt-hook`, with one line that says so. Never from a live or unknown owner, by name alone, or for a sub-agent. Tests in `tests/default/test-kit-master-election-and-write-ownership.py`.
 
 ### Changed
 - The inbox button in the dashboard header reads `Inbox: N unread`.
@@ -339,7 +379,7 @@ Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases befo
 ### Fixed
 - **Session id of a nested session:** `env_session_ids` with a known provider reads only that provider's session id variables (a Codex session started from a Claude session no longer stores the Claude id; `lock-files` passes the session's provider). An unknown provider keeps the first-variable rule.
 - **Claude settings file written by parallel writers:** `apply_compact_windows` holds the settings file's lock from read to write and compares the bytes again before the replace (retried up to 5 times), so concurrent updates of different models are all kept.
-- **Sessions of nested or look-alike projects:** Codex sessions count for a project by `session_meta.payload.cwd` (the project or a folder inside it, the deepest known kit project wins); Gemini CLI sessions in a folder named by a 64-digit hash count only for the project with that hash; Claude transcripts in a shared encoded folder (`app-b`, `app_b`, `app/b`) are filtered by their first `cwd`. A session without such data counts only when it names this project and no other known project (the owner files `project.json` of the default state folders). The project-mention cache key is now `v4`. Test `tests/test-kit-clashes.py`.
+- **Sessions of nested or look-alike projects:** Codex sessions count for a project by `session_meta.payload.cwd` (the project or a folder inside it, the deepest known kit project wins); Gemini CLI sessions in a folder named by a 64-digit hash count only for the project with that hash; Claude transcripts in a shared encoded folder (`app-b`, `app_b`, `app/b`) are filtered by their first `cwd`. A session without such data counts only when it names this project and no other known project (the owner files `project.json` of the default state folders). The project-mention cache key is now `v4`. Test `tests/default/test-kit-session-and-project-isolation.py`.
 - **Guard hook during an install:** a hook run that fails while `install_pending()` is repeated (0.3 s apart, at most 10 runs) before it fails open.
 - **`auto_compact.claude_settings`:** a leading `~` is expanded to the home folder.
 - **Keep-awake:** the record holds the start time of the process, so `caffeine stop` and the `keep_awake` plugin never end another process that got the same process id; parallel starts of the plugin leave one process.
@@ -356,7 +396,7 @@ Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases befo
 - **End of an agent (`agent-done`):** the token-ledger row is appended under the registry lock with `state_files.append_jsonl`; a repeated `agent-done` with a token count no longer adds a second row; an orphaned agent that resumes and finishes gets a new end time (correct duration, announced by `proc-wait`). Tests in `tests/test-kit-agent-tasks.py`.
 - **`merge-copies`:** permission bits changed only in the target are kept when the copy changed the content of the same file; `--keep-both` keeps CRLF line endings, and a missing final newline alone is no conflict.
 - **Agent kinds and briefs:** a category is found only at the start of a word of the agent kind (`build` is no longer `ui`, `latest` no longer `test`); `master.py brief` names the configured `hard_rules_file` instead of `docs/hard-rules.md`, so the brief hook accepts it.
-- **State and lock bugs:** the guard lock has a time limit on macOS and Linux too (command 30 s, then an error; hook 2 s, then no write); a lost or damaged `master-fence.token` never leads to a fence token that was used before; `improvements`, the activity log and the model-quality store keep working with damaged or cut lines; `archive-state` keeps damaged inbox lines unchanged in `archive/damaged-inbox-lines.jsonl`; stalled-agent and close-status hints are not repeated after a missed lock; a failed install leaves no temp file; `dashboard --stop` finds a dashboard started by hand; maintenance limits the output files of plugin commands; all test temp folders have a kit prefix. Test `tests/test-kit-state-bugs.py`.
+- **State and lock bugs:** the guard lock has a time limit on macOS and Linux too (command 30 s, then an error; hook 2 s, then no write); a lost or damaged `master-fence.token` never leads to a fence token that was used before; `improvements`, the activity log and the model-quality store keep working with damaged or cut lines; `archive-state` keeps damaged inbox lines unchanged in `archive/damaged-inbox-lines.jsonl`; stalled-agent and close-status hints are not repeated after a missed lock; a failed install leaves no temp file; `dashboard --stop` finds a dashboard started by hand; maintenance limits the output files of plugin commands; all test temp folders have a kit prefix. Test `tests/default/test-kit-lock-timeouts-fences-and-damaged-records.py`.
 - **Task loop:** the "all N slots busy" notice is no longer posted to the master inbox, where the unread post blocked the Stop hook; it still appears in the prompt context.
 - **Dashboard provider switch:** a refused switch-off of the only enabled provider is put back to its real state.
 - **Dashboard 24 h / 7 d token numbers:** a run counts in every window its span `[start, start + duration]` overlaps (before: only when it started inside the window), in the agent table, the task-group table and the Efficiency window rows; the column and row headers say so in a tooltip. `report_data(lo, hi, overlap=False)` takes the new option; `master.py report` is unchanged.
@@ -382,7 +422,7 @@ Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases befo
 - **Dashboard page:** the offline badge shows the API error message; a failed `/meta` load is retried every 5 s; the server's `refresh_seconds` applies when the browser has no saved interval; an older `/panels` answer never replaces a newer one.
 - **Dashboard data:** the history of every task keeps its newest 20 rows (the 200-row cut over all tasks gave old tasks no history and a wrong start time); a torn line in `master-improvement-ledger.jsonl` or in the activity log is skipped instead of emptying the panel or log; the Start and Add task answers list failed side steps (`warnings`: ledger status, importance and triage note, model override).
 - **Plugins:** the provider self-test appends under the lock of the `master_notes` plugin (one lock for both writers of the improvement ledger, no duplicate `MI-` ids); `improvements show` prints the `observation` field; `handover-start` uses `api.project_dir` and reports a file scan cut at 20000 files.
-- Test `tests/test-kit-dash-fix-t255.py`.
+- Test `tests/default/test-kit-dash-settings-panel-errors-and-snapshots.py`.
 - **code-search.py:** a dangling link or a file deleted during the walk is skipped instead of aborting the index run; `outline FILE.py` lists the symbols of a source file; `outline .github/x.yml` keeps the leading dot (only a `./` prefix is removed).
 - **doc-search.py:** `index` takes the write transaction before it reads the old rows, so two parallel runs no longer damage the full-text table; a plain `index` keeps the globs of the last explicit `--glob` run (the background watcher no longer drops those files); `index --default-globs` returns to the configured globs.
 - **keep_awake plugin:** a stored pid is signalled only when its command line is a keep-awake process of the kit (`platform_compat.pid_is_keepawake`); the macOS keep-awake child carries the marker.
@@ -394,7 +434,7 @@ Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases befo
 - **index-watch.py:** `start` checks and spawns under one lock and records the new pid at once, so two starts run one watcher.
 - **model_quality.py:** `qwen3:8b` is one model name (a size tag after a colon, left side no provider id); the command line applies `model_quality.file`.
 - **providers:** the transcript sort of the gemini and gpt providers no longer fails on a vanished file (`platform_compat.safe_mtime`); the gpt provider finds `codex` in the package manager folders like gemini finds `agy`; a configuration file that cannot be parsed prints one warning on stderr.
-- **Test suite:** `test-kit-small-scripts.py` no longer leaves an orphaned `sleep` holding the output pipe (the step took about 62 s); `test-kit-one-source.py` runs in the suite; the suite fails when a `tests/test-kit-*.py` file is not listed (`test-kit-fixture.py` is the one helper). New `tests/test-kit-fixes-256.py`.
+- **Test suite:** `test-kit-build-stale-quotes-statusline-and-cli.py` no longer leaves an orphaned `sleep` holding the output pipe (the step took about 62 s); `test-kit-shared-model-tiers-and-provider-paths.py` runs in the suite; the suite fails when a `tests/test-kit-*.py` file is not listed (`test-kit-fixture.py` is the one helper). New `tests/default/test-kit-search-index-plugins-and-session-stats.py`.
 - **File claims of agents in one session:** `lock-files` refuses a path held by another owner even in the same session and process; the PreToolUse hook compares the sub-agent id of the hook input (`Provider.hook_agent_id`, `providers.hook_agent_id`) with the claim owner (agent id or registered job name). The session itself, with no agent id, and an owner re-locking its own file still pass. Claim paths accept backslashes.
 - **`archive`:** a RUNNING agent is refused unless `--force`; a work folder of a job on the keep list is kept (`work dir kept (keep-list: ...)`).
 - **Inbox:** `post` counts the posts as bytes, so one invalid UTF-8 byte no longer fails it after the post is stored (the report forwarder re-posted on every prompt); `inbox` looks up the session process once instead of once per post.
@@ -462,7 +502,7 @@ This is a major version because the original dashboard page, its API routes and 
 - `dashboard.py --help` prints the usage instead of starting a server.
 - **Pre-compaction guard:** the soft limit counts as passed at the request that passed it, not at the next hook call, so a handover or memory file written in the same turn is fresh.
 - `record_file_write` (the write log for `t-done --auto-size`) also records `apply_patch` calls with patch-only inputs (no `file_path`); the path is taken from the first `*** Add/Update/Delete File:` header.
-- **Test suite:** a stand-in `claude` is first on `PATH`, so no test starts the installed CLI; the "calls in comments/strings are not indexed" check in `tests/test-kit-features.py` uses a unique call name.
+- **Test suite:** a stand-in `claude` is first on `PATH`, so no test starts the installed CLI; the "calls in comments/strings are not indexed" check in `tests/default/test-kit-session-stats-search-and-context-cap.py` uses a unique call name.
 
 ## 10.10.0 - 2026-12-14
 
@@ -570,7 +610,7 @@ Support for 11 coding-agent providers.
 
 ### Fixed
 - **CI:** the optional macOS run is its own `macos` job (`timeout-minutes: 20`, `continue-on-error`) that `release` does not need; a macOS runner that never started no longer cancels the `unix` job and skips `release`.
-- `tests/test-kit-1020.py` accepts `wait 0s` or `wait 1s` in the task `- Ledger:` line.
+- `tests/default/test-kit-ledger-fields-and-task-reports.py` accepts `wait 0s` or `wait 1s` in the task `- Ledger:` line.
 
 ## 10.5.0 - 2026-12-10
 

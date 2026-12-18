@@ -12,21 +12,18 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
 	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 T = tempfile.mkdtemp(prefix="kittaskact-")
 atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
-fails = 0
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 HOME = os.path.join(T, "home")
@@ -53,13 +50,13 @@ KIT = os.path.join(P, "session-master-kit")
 
 def run(*args, env=None):
 	"""Run master.py with ARGS in the isolated project (ENV plus the optional EXTRA environment); return (exit code, stdout + stderr)."""
-	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "master.py")] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+	r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT)] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
 	                   env=dict(ENV, **(env or {})), cwd=P, timeout=120)
 	return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
 
 os.makedirs(os.path.join(KIT, "plugins"), exist_ok=True)
-shutil.copy(os.path.join(SRC, "examples", "plugins", "task_progress.py"), os.path.join(KIT, "plugins", "task_progress.py"))
+shutil.copy(os.path.join(SRC, "examples", "plugins", "task_progress.py"), tkit.kit_path("plugins/task_progress.py", folder=KIT))
 with open(os.path.join(STATE, "general-settings.json"), "w") as f:
 	json.dump({"follow_master_only": False, "enabled_providers": ["claude", "gpt"]}, f)
 
@@ -81,7 +78,7 @@ code, out = run("t-est", str(MIDWAY), "--state", "paused")
 ok(code == 0 and "stored as 'blocked'" in out and "t-pause %d" % MIDWAY in out and "BLOCKED" in out, "t-est --state paused: stored as blocked, the note names t-pause")
 
 # Without the progress plugin a pre-release task is not editable either.
-os.remove(os.path.join(KIT, "plugins", "task_progress.py"))
+os.remove(tkit.kit_path("plugins/task_progress.py", folder=KIT))
 shutil.rmtree(os.path.join(STATE, "plugins", "task_progress"), ignore_errors=True)
 run("t-add", "--title", "fresh", "text")
 run("t-add", "--title", "finished", "text")
@@ -91,5 +88,5 @@ r = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, 
 ids = json.loads(r.stdout.decode() or "[]")
 ok(MIDWAY + 1 in ids and MIDWAY + 2 not in ids, "without the progress plugin: a new task is editable, a pre-release task is not")
 
-print("ALL PASS" if not fails else "%d FAIL" % fails)
-sys.exit(1 if fails else 0)
+print("ALL PASS" if not tkit.failures() else "%d FAIL" % tkit.failures())
+sys.exit(1 if tkit.failures() else 0)

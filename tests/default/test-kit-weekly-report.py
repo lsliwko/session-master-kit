@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Tests of the weekly report additions: one name per model, question wait line, waste lines."""
-import importlib.util
 import os
 import sys
 import types
 import unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 REPO_ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
@@ -13,9 +15,7 @@ KIT = os.path.join(REPO_ROOT, "session-master-kit")
 sys.path.insert(0, KIT)
 import providers as P  # noqa: E402
 
-spec = importlib.util.spec_from_file_location("smk_reporting_test", os.path.join(KIT, "reporting.py"))
-R = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(R)
+R = tkit.load_path("smk_reporting_test", tkit.kit_path("reporting", folder=KIT))
 R.bind(types.SimpleNamespace(P=P, fmt_tokens=lambda v: "%dk" % (v // 1000), fmt_dur=lambda s: "%ds" % s))
 
 

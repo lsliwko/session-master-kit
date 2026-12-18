@@ -35,6 +35,7 @@ M = importlib.util.module_from_spec(_spec)
 _prev_bytecode = sys.dont_write_bytecode
 sys.dont_write_bytecode = True
 _spec.loader.exec_module(M)
+M.attach_facade(M)
 sys.dont_write_bytecode = _prev_bytecode
 
 WORK = ("java", "python", "curl", "nohup", ".sh", "node") + M.PC.KEEPAWAKE_NAMES

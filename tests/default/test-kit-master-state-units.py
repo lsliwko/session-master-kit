@@ -8,6 +8,9 @@ import importlib.util, io, json, os, shutil, subprocess, sys, tempfile, time, un
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 TMP = tempfile.mkdtemp(prefix="kitmsu-")
@@ -15,17 +18,14 @@ atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed r
 PROJ = os.path.join(TMP, "proj")
 STATE = os.path.join(TMP, "state")
 os.makedirs(os.path.join(PROJ, ".claude"))
-shutil.copytree(ROOT / "session-master-kit", os.path.join(PROJ, "session-master-kit"), ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
+tkit.copy_kit(os.path.join(PROJ, "session-master-kit"), tkit.kit_dir(root=ROOT), skip=("__pycache__", ".DS_Store", ))
 for k in [k for k in os.environ if k.startswith(("MASTER_", "SESSION_MASTER", "CLAUDE_"))]:
 	del os.environ[k]
 HOLDER = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)	# the "session" process: a claim needs a live pid other than the test process itself
 os.environ.update(CLAUDE_PROJECT_DIR=PROJ, CLAUDE_MASTER_DIR=STATE, CLAUDE_SESSION_PID=str(HOLDER.pid), MASTER_NO_CAFFEINE="1",
                   MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1", MASTER_LEDGER_FILE=os.path.join(PROJ, "ledger.jsonl"),
                   MASTER_QUESTIONS_FILE=os.path.join(PROJ, "q.md"), MASTER_TASKS_FILE=os.path.join(PROJ, "t.md"), MASTER_NO_INBOX_HINT="1")
-spec = importlib.util.spec_from_file_location("kit_master_t139", os.path.join(PROJ, "session-master-kit", "master.py"))
-M = importlib.util.module_from_spec(spec)
-sys.modules["kit_master_t139"] = M
-spec.loader.exec_module(M)
+M = tkit.load_path("kit_master_t139", os.path.join(PROJ, "session-master-kit", "master.py"), register=True)
 SD = os.path.join(PROJ, "docs", "agent-status")
 REPORT = ["DONE: a", "CHECKS: b", "JUDGEMENT CALLS: c", "RULES: d", "QUESTIONS: e", "COST: f"]
 

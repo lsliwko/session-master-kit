@@ -16,10 +16,13 @@ import sys
 import tempfile
 import time
 import unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.join(os.path.dirname(__file__), ".."))
 KIT = os.path.join(ROOT, "session-master-kit")
-WATCH = os.path.join(KIT, "index-watch.py")
+WATCH = tkit.kit_path("index-watch", folder=KIT)
 ENV_DROP = ("SESSION_MASTER_PROJECT_DIR", "CLAUDE_PROJECT_DIR", "GEMINI_PROJECT_DIR", "CODEX_PROJECT_DIR", "SESSION_MASTER_DIR",
             "CLAUDE_MASTER_DIR", "GEMINI_MASTER_DIR", "CODEX_MASTER_DIR", "CLAUDE_RAG_DIR", "CODE_SEARCH_DB", "SESSION_MASTER_SEARCH_VIA",
             "SMK_SEARCH_NO_METRICS", "MASTER_NO_PLUGINS")
@@ -157,7 +160,7 @@ class Watch(unittest.TestCase):
         mp = os.path.join(self.state, "sqlite-metrics.jsonl")
         self.assertFalse(os.path.exists(mp), "rounds must not record metrics")
         self.watch("stop")
-        r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "code-search.py"), "def", "first_function"], cwd=self.proj, env=self.env,
+        r = subprocess.run([sys.executable, "-I", tkit.kit_path("code-search", folder=KIT), "def", "first_function"], cwd=self.proj, env=self.env,
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(os.path.exists(mp))
@@ -221,7 +224,7 @@ class Plugin(unittest.TestCase):
         os.makedirs(os.path.join(self.proj, "docs"))
         os.makedirs(os.path.join(self.proj, ".claude"))
         os.makedirs(os.path.join(self.proj, ".git"))
-        shutil.copytree(KIT, os.path.join(self.proj, "session-master-kit"), ignore=shutil.ignore_patterns("__pycache__", ".state"))
+        tkit.copy_kit(os.path.join(self.proj, "session-master-kit"), KIT, skip=("__pycache__", ".state", ))
         os.makedirs(os.path.join(self.proj, "session-master-kit", "plugins"), exist_ok=True)
         shutil.copy(os.path.join(ROOT, "examples", "plugins", "rag_index.py"), os.path.join(self.proj, "session-master-kit", "plugins", "rag_index.py"))
         with open(os.path.join(self.proj, "docs", "a.md"), "w", encoding="utf-8") as f:

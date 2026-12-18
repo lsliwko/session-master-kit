@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """MCP search metrics (`via`), dashboard CLI/MCP split, `smk setup --mcp` merge and reread-guard `search_dir`."""
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -10,6 +9,9 @@ import sys
 import tempfile
 import time
 import unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]).resolve()
 KIT = ROOT / "session-master-kit"
@@ -31,10 +33,7 @@ class McpVia(unittest.TestCase):
         (self.proj / "docs/a.md").write_text("# Alpha\n\nalpha searchable text\n")
         self.kit = self.proj / "session-master-kit"
         self.kit.mkdir()
-        spec = importlib.util.spec_from_file_location("kitcopy", Path(__file__).resolve().parents[1] / "kitcopy.py")
-        kitcopy = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(kitcopy)
-        kitcopy.copy_kit(str(self.kit), str(KIT))	# the whole kit tree (scripts, providers/, assets/, templates/)
+        tkit.copy_kit(str(self.kit), str(KIT))	# the whole kit tree (scripts, providers/, assets/, templates/)
         self.env = {k: v for k, v in os.environ.items() if k not in ENV_DROP}
         self.env.update(CLAUDE_PROJECT_DIR=str(self.proj), CLAUDE_MASTER_DIR=str(self.tmp / "state"),
                         CLAUDE_RAG_DIR=str(self.tmp / "rag"), MASTER_NO_STATS="1")
@@ -84,7 +83,7 @@ class McpVia(unittest.TestCase):
         target = self.tmp / "target"
         target.mkdir()
         (target / ".mcp.json").write_text(json.dumps({"mcpServers": {"other": {"command": "x"}}}))
-        cmd = [sys.executable, "-I", str(KIT / "installer.py"), "setup", str(target), "--mcp", "--yes", "--provider", "claude"]
+        cmd = [sys.executable, "-I", tkit.kit_path("installer", folder=KIT), "setup", str(target), "--mcp", "--yes", "--provider", "claude"]
         env = dict(self.env, HOME=str(self.tmp))
         for _ in range(2):
             subprocess.run(cmd, cwd=self.tmp, env=env, capture_output=True, text=True, timeout=120, check=True)

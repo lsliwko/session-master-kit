@@ -9,6 +9,9 @@ import sys
 import tempfile
 import time
 import unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 KIT = ROOT / "session-master-kit"
@@ -37,7 +40,7 @@ class RunResults(unittest.TestCase):
 		self.bin = self.root / "bin"
 		self.bin.mkdir()
 		self.kit = self.root / "session-master-kit"
-		shutil.copytree(KIT, self.kit, ignore=shutil.ignore_patterns(".state", "plugins", "session-master*.json", "__pycache__"))
+		tkit.copy_kit(self.kit, KIT, skip=(".state", "plugins", "session-master*.json", "__pycache__", ))
 		self.state = self.root / "state"
 		self.state.mkdir()
 		self.work = self.state / "agents" / "job"

@@ -4,6 +4,9 @@ Usage: python3 -I test-kit-claude-allowance.py [KIT_ROOT]"""
 import atexit
 import importlib.util, json, os, shutil, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 TMP = tempfile.mkdtemp(prefix="kitclaudeallow-")
@@ -11,11 +14,8 @@ atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed r
 os.environ["SESSION_MASTER_DIR"] = os.path.join(TMP, "state")
 os.environ["PATH"] = os.path.join(TMP, "nobin")  # the real claude CLI is never started
 os.environ.pop("SMK_QUOTA_CACHE_ONLY", None)
-SL = ROOT / "session-master-kit" / "statusline.py"
-spec = importlib.util.spec_from_file_location("kit_provider_quota_ca", str(ROOT / "session-master-kit" / "provider_quota.py"))
-Q = importlib.util.module_from_spec(spec)
-sys.modules["kit_provider_quota_ca"] = Q
-spec.loader.exec_module(Q)
+SL = Path(tkit.kit_path("statusline", root=ROOT))
+Q = tkit.load_path("kit_provider_quota_ca", tkit.kit_path("provider_quota", root=ROOT), register=True)
 CLAUDE = Q.P.get_provider("claude")
 NOW = time.time()
 

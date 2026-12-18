@@ -1,6 +1,5 @@
 """Check draft reminders and background notice routing without running live agents."""
 import contextlib
-import importlib.util
 import io
 import json
 from pathlib import Path
@@ -9,6 +8,10 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(__file__).resolve().parents[2]
 KIT = ROOT / "session-master-kit"
@@ -17,11 +20,7 @@ sys.dont_write_bytecode = True
 
 def load(name, path):
 	"""Load a kit script from its checkout path."""
-	spec = importlib.util.spec_from_file_location(name, path)
-	mod = importlib.util.module_from_spec(spec)
-	sys.modules[name] = mod
-	spec.loader.exec_module(mod)
-	return mod
+	return tkit.load_path(name, path, register=True)
 
 
 class DraftReminder(unittest.TestCase):
@@ -32,7 +31,7 @@ class DraftReminder(unittest.TestCase):
 		tmp = tempfile.TemporaryDirectory()
 		self.addCleanup(tmp.cleanup)
 		self.state = Path(tmp.name)
-		self.master = load("draft_test_master", KIT / "master.py")
+		self.master = load("draft_test_master", Path(tkit.kit_path("master", folder=KIT)))
 		self.hook = self.master.post_hook
 		config = {"large_output_guard": False, "brief_hook_exempt_types": ["Explore"]}
 		settings = patch.multiple(self.master, CONFIG=config, REPO=str(self.state), STATE=str(self.state),

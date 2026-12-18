@@ -18,13 +18,16 @@ import types
 import unittest
 import zipfile
 from unittest import mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = os.path.abspath(sys.argv.pop(1) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".."))
 T = tempfile.mkdtemp(prefix="kitcopyrefresh-")
 atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 PROJ, STATE = os.path.join(T, "proj"), os.path.join(T, "state")
 os.makedirs(os.path.join(PROJ, ".claude"))
-shutil.copytree(os.path.join(ROOT, "session-master-kit"), os.path.join(PROJ, "session-master-kit"), ignore=shutil.ignore_patterns("__pycache__", ".DS_Store", ".state"))
+tkit.copy_kit(os.path.join(PROJ, "session-master-kit"), tkit.kit_dir(root=ROOT), skip=("__pycache__", ".DS_Store", ".state", ))
 KIT = os.path.join(PROJ, "session-master-kit")
 ENV = dict(os.environ, CLAUDE_PROJECT_DIR=PROJ, CLAUDE_MASTER_DIR=STATE, SESSION_MASTER_DIR=STATE, CLAUDE_SESSION_PID=str(os.getpid()),
            MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1", PYTHONIOENCODING="utf-8")
@@ -35,7 +38,7 @@ LOG = "# Changes\n\n## Unreleased\n\n### Added\n\n- old one\n\n### Fixed\n\n- ol
 def load_copies():
 	"""Return copies.py as a module with the few functions of the kit it needs (state folder STATE, config CFG)."""
 	mod = types.ModuleType("copies_under_test")
-	mod.__file__ = os.path.join(KIT, "copies.py")
+	mod.__file__ = tkit.kit_path("copies", folder=KIT)
 	with open(mod.__file__, encoding="utf-8") as f:
 		exec(compile(f.read(), mod.__file__, "exec"), mod.__dict__)
 	sf = mod.PC.state_files()
@@ -48,16 +51,12 @@ def load_copies():
 
 def run(*args):
 	"""Run master.py ARGS in the temp project; return (exit code, stdout + stderr)."""
-	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "master.py")] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+	r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT)] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
 	                   env=ENV, cwd=PROJ, timeout=300)
 	return r.returncode, r.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
 
 
-def write(path, data):
-	"""Write DATA (str or bytes) to PATH, creating folders."""
-	os.makedirs(os.path.dirname(path), exist_ok=True)
-	with open(path, "wb") as f:
-		f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+write = tkit.write
 
 
 def read(path):
@@ -647,7 +646,7 @@ class Refresh(unittest.TestCase):
 		CM.COPY_LOCK_WAIT, wait = 0.05, CM.COPY_LOCK_WAIT
 		try:
 			with CM._copy_lock("j"):
-				r = subprocess.run([sys.executable, "-I", "-c", LOCK_PROBE, os.path.join(KIT, "platform_compat.py"), os.path.join(STATE, "copies", "base", "j.lock")],
+				r = subprocess.run([sys.executable, "-I", "-c", LOCK_PROBE, tkit.kit_path("platform_compat", folder=KIT), os.path.join(STATE, "copies", "base", "j.lock")],
 				                   stdout=subprocess.PIPE, timeout=60)
 				self.assertEqual(r.stdout.strip(), b"busy")
 				self.assertIn("in use by another", self.refresh(1))

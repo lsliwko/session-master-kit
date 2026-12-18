@@ -5,6 +5,9 @@ Usage: python3 -I test-kit-nogit-core.py [KIT_ROOT]"""
 import atexit
 import importlib.util, os, shutil, subprocess, sys, tempfile, time, unittest, zipfile
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 TMP = tempfile.mkdtemp(prefix="kitnogitcore-")
@@ -13,16 +16,13 @@ PROJ = os.path.join(TMP, "proj")
 STATE = os.path.join(TMP, "state")
 os.makedirs(os.path.join(PROJ, ".claude"))
 os.makedirs(os.path.join(PROJ, "docs"))
-shutil.copytree(ROOT / "session-master-kit", os.path.join(PROJ, "session-master-kit"), ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
+tkit.copy_kit(os.path.join(PROJ, "session-master-kit"), tkit.kit_dir(root=ROOT), skip=("__pycache__", ".DS_Store", ))
 for k in [k for k in os.environ if k.startswith(("MASTER_", "SESSION_MASTER", "CLAUDE_"))]:
 	del os.environ[k]
 os.environ.update(CLAUDE_PROJECT_DIR=PROJ, CLAUDE_MASTER_DIR=STATE, CLAUDE_SESSION_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1",
                   MASTER_NO_PLUGINS="1", MASTER_LEDGER_FILE=os.path.join(PROJ, "ledger.jsonl"))
-spec = importlib.util.spec_from_file_location("kit_master_t179", os.path.join(PROJ, "session-master-kit", "master.py"))
-M = importlib.util.module_from_spec(spec)
-sys.modules["kit_master_t179"] = M
-spec.loader.exec_module(M)
-CLI = ROOT / "session-master-kit" / "kit_cli.py"
+M = tkit.load_path("kit_master_t179", os.path.join(PROJ, "session-master-kit", "master.py"), register=True)
+CLI = Path(tkit.kit_path("kit_cli", root=ROOT))
 
 
 def tearDownModule():

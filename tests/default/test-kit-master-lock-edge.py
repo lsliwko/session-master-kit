@@ -7,6 +7,9 @@ import atexit
 import importlib.util, json, os, shutil, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 TMP = tempfile.mkdtemp(prefix="kitmle-")
@@ -14,16 +17,13 @@ atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed r
 PROJ = os.path.join(TMP, "proj")
 STATE = os.path.join(TMP, "state")
 os.makedirs(os.path.join(PROJ, ".claude"))
-shutil.copytree(ROOT / "session-master-kit", os.path.join(PROJ, "session-master-kit"), ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
+tkit.copy_kit(os.path.join(PROJ, "session-master-kit"), tkit.kit_dir(root=ROOT), skip=("__pycache__", ".DS_Store", ))
 for k in [k for k in os.environ if k.startswith(("MASTER_", "SESSION_MASTER", "CLAUDE_"))]:
 	del os.environ[k]
 os.environ.update(CLAUDE_PROJECT_DIR=PROJ, CLAUDE_MASTER_DIR=STATE, MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1",
                   MASTER_LEDGER_FILE=os.path.join(PROJ, "ledger.jsonl"), MASTER_QUESTIONS_FILE=os.path.join(PROJ, "q.md"),
                   MASTER_TASKS_FILE=os.path.join(PROJ, "t.md"))
-spec = importlib.util.spec_from_file_location("kit_master_mle", os.path.join(PROJ, "session-master-kit", "master.py"))
-M = importlib.util.module_from_spec(spec)
-sys.modules["kit_master_mle"] = M
-spec.loader.exec_module(M)
+M = tkit.load_path("kit_master_mle", os.path.join(PROJ, "session-master-kit", "master.py"), register=True)
 LEASE = os.path.join(TMP, "x.lease")
 PROT = "/".join(["docs", "handover.md"])
 
@@ -288,7 +288,7 @@ class Misc(unittest.TestCase):
 		proj = os.path.join(TMP, "p2")
 		os.makedirs(os.path.join(proj, ".git", "sub"))
 		old = os.getcwd()
-		with mock.patch.object(M, "KIT_DIR", os.path.join(TMP, "elsewhere")), mock.patch.object(M.P, "env_project_dir", return_value=None):
+		with mock.patch.object(M, "KIT_DIR", os.path.join(TMP, "elsewhere")), mock.patch.object(tkit.project_module("folders"), "env_project_dir", return_value=None):
 			try:
 				os.chdir(os.path.join(proj, ".git", "sub"))
 				self.assertEqual(os.path.realpath(M.find_project()), os.path.realpath(proj))
@@ -296,7 +296,7 @@ class Misc(unittest.TestCase):
 				self.assertTrue(M.find_project())
 			finally:
 				os.chdir(old)
-		with mock.patch.object(M, "KIT_DIR", os.path.join(TMP, "elsewhere")), mock.patch.object(M.P, "env_project_dir", return_value="/envproj"):
+		with mock.patch.object(M, "KIT_DIR", os.path.join(TMP, "elsewhere")), mock.patch.object(tkit.project_module("folders"), "env_project_dir", return_value="/envproj"):
 			self.assertEqual(M.find_project(), "/envproj")
 
 	def test_lock_file_reads_and_fence(self):

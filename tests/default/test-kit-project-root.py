@@ -13,6 +13,9 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest import mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -110,8 +113,8 @@ class ProjectRootTests(unittest.TestCase):
     def test_installed_and_relocated_callers(self):
         """Master, statistics and hooks share the fallback in a relocated kit."""
         kit = self.base / "relocated"
-        shutil.copytree(ROOT / "session-master-kit", kit, ignore=shutil.ignore_patterns(".state", "__pycache__"))
-        probe = "import runpy, sys\nprint(runpy.run_path(sys.argv[1])[sys.argv[2]])"
+        tkit.copy_kit(kit, tkit.kit_dir(root=ROOT), skip=(".state", "__pycache__", ))
+        probe = "import runpy, sys\nns = runpy.run_path(sys.argv[1])\nprint(ns[sys.argv[2]] if sys.argv[2] in ns else ns['__getattr__'](sys.argv[2]))"  # master.py answers its names through __getattr__
         for script, key in (("master.py", "PROJECT"), ("session-stats.py", "CWD"), ("reread-guard-hook.py", "PROJECT")):
             with self.subTest(tool=script):
                 result = self.run_python("-c", probe, kit / script, key)
@@ -125,7 +128,7 @@ class ProjectRootTests(unittest.TestCase):
     def test_marker_precedence_and_configured_root(self):
         """Git files remain markers at home and above it, and project-local provider folders still win."""
         probe = "import runpy, sys; print(runpy.run_path(sys.argv[1])['find_project']())"
-        args = ["-c", probe, ROOT / "session-master-kit" / "code-search.py"]
+        args = ["-c", probe, Path(tkit.kit_path("code-search", root=ROOT))]
         marker = self.home.parent / ".git"
         marker.touch()
         project = self.start.parent
@@ -141,7 +144,7 @@ class ProjectRootTests(unittest.TestCase):
     def test_windows_home_and_case(self):
         """Windows uses USERPROFILE and compares paths case insensitively across drive boundaries."""
         with mock.patch.dict(os.environ, self.env, clear=True):
-            providers = runpy.run_path(str(ROOT / "session-master-kit" / "providers" / "__init__.py"))
+            providers = runpy.run_path(tkit.kit_path("providers", root=ROOT))
             guard = providers["is_home_or_parent"]
             windows_path = mock.Mock(wraps=ntpath)
             windows_path.realpath.side_effect = ntpath.normpath

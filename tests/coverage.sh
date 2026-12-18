@@ -4,13 +4,13 @@
 # Scripts/coverage.exe), else `coverage` on PATH. Without it the script prints "coverage not installed" and exits 0.
 # SMK_COVERAGE_MISSING=1 adds the uncovered line numbers to the report.
 # Usage: tests/coverage.sh [--min PERCENT] [--modules m1,m2,...] [-- TEST-COMMAND...]   (default test command: ./tests.sh --integration)
-#   --min PERCENT      exit 1 when any module of --modules is below PERCENT (default modules: master_lock,master_state,ledger,master_hooks)
+#   --min PERCENT      exit 1 when any module of --modules is below PERCENT (default modules: smk/session,ledger,smk/hooks; a name with a slash is a package folder of the kit, measured over all its files)
 # How subprocesses are measured: a temporary `smk-coverage.pth` in the site-packages of the coverage interpreter calls
 # coverage.process_startup() (also under `python -I`); the interpreter is put first on PATH as `python3`. The .pth is removed at the end.
 HERE="$(cd "$(dirname "$0")" && pwd)"
 KIT="$(cd "$HERE/.." && pwd)"
 MIN=""
-MODS="master_lock,master_state,ledger,master_hooks"
+MODS="smk/session,ledger,smk/hooks"
 CMD=()
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -54,7 +54,7 @@ cat > "$W/coveragerc" <<RC
 [run]
 parallel = True
 data_file = $W/.coverage
-include = */session-master-kit/*.py, */session-master-kit/providers/*.py, */session-master-kit/readers/*.py
+include = */session-master-kit/*.py, */session-master-kit/providers/*.py, */session-master-kit/smk/*/*.py, */session-master-kit/smk/*.py
 omit = */tests/*, */examples/*, */__pycache__/*
 [paths]
 source =
@@ -80,8 +80,13 @@ import json, os, sys
 data = json.load(open(sys.argv[1]))["files"]
 low = []
 for mod in sys.argv[3].split(","):
-	hit = [v for k, v in data.items() if os.path.basename(k) == mod + ".py"]
-	pct = hit[0]["summary"]["percent_covered"] if hit else 0.0
+	if "/" in mod:	# a package folder: all its files together
+		hit = [v["summary"] for k, v in data.items() if "/session-master-kit/" + mod + "/" in "/" + k.replace(os.sep, "/")]	# keys may be relative
+		total = sum(h["num_statements"] for h in hit)
+		pct = 100.0 * sum(h["covered_lines"] for h in hit) / total if total else 0.0
+	else:
+		hit = [v for k, v in data.items() if os.path.basename(k) == mod + ".py"]
+		pct = hit[0]["summary"]["percent_covered"] if hit else 0.0
 	print("%-16s %5.1f%%" % (mod, pct))
 	if pct < float(sys.argv[2]):
 		low.append(mod)

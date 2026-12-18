@@ -3,7 +3,6 @@
 Usage: python3 test-kit-dashboard-v2.py KIT_PROJECT_ROOT"""
 import atexit
 import http.client
-import importlib.util
 import json
 import os
 import re
@@ -12,10 +11,14 @@ import socket
 import subprocess
 import sys
 import tempfile
+import importlib
 import time
 import types
 import urllib.parse
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if os.path.isdir(SRC) and not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
@@ -24,15 +27,9 @@ KIT = os.path.join(SRC, "session-master-kit")
 T = tempfile.mkdtemp(prefix="kitdashv2-")
 atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 P = os.path.join(T, "proj")
-fails = 0
 
 
-def ok(cond, what):
-	"""Print PASS/FAIL for one check and count failures."""
-	global fails
-	print(("PASS " if cond else "FAIL ") + what)
-	if not cond:
-		fails += 1
+ok = tkit.ok
 
 
 def read(*parts):
@@ -41,7 +38,9 @@ def read(*parts):
 		return f.read()
 
 
-PAGE, APP, API_MOD = read("assets", "v2", "index.html"), read("assets", "v2", "app.js"), read("dashboard_api_v2.py")
+API_MODULES = ("api_core", "api_panels", "api_views", "api_reads", "api_actions", "api_routes")	# the code of the old dashboard_api_v2.py
+PAGE, APP = read("assets", "v2", "index.html"), read("assets", "v2", "app.js")
+API_MOD = "\n".join(read("smk", "dashboard", name + ".py") for name in API_MODULES)
 
 fmt_usd = APP[APP.index("function fmtUsd("):APP.index("function total(")]
 ok("n == null || Number.isNaN(value)" in fmt_usd and "return '—'" in fmt_usd and "value.toLocaleString" in fmt_usd,
@@ -62,8 +61,11 @@ for tag in external:
 ok("could not load from" in APP and "check the network" in APP, "page shows a notice when CDN libraries are missing")
 
 # --- static: every API call of the page names a v2 route
-spec = {"__file__": os.path.join(KIT, "dashboard_api_v2.py")}
-exec(compile(API_MOD, "dashboard_api_v2.py", "exec"), spec)
+_loader = tkit.kit_loader(tkit.kit_path("kit_loader", folder=KIT))
+_loader.install()
+spec = {}
+for _name in API_MODULES:
+	spec.update(vars(importlib.import_module("smk.dashboard." + _name)))
 routes = [(verb, pattern) for verb, pattern, _fn in spec["ROUTES"]]
 
 
@@ -195,11 +197,9 @@ ok("refresh: this.meta.refresh_seconds, ...saved" in APP and "this.queueView('la
    "fresh and reset layouts use the server refresh interval and the same built-in defaults")
 
 # --- display views: model availability renderer, quota and task view rules
-_rs = importlib.util.spec_from_file_location("dashboard_render", os.path.join(KIT, "dashboard_render.py"))
-RENDER = importlib.util.module_from_spec(_rs)
-_rs.loader.exec_module(RENDER)
-RENDER.TP = None	# unbound renderer: its own duration format (bind() sets the progress module in the server)
-spec["D"] = types.SimpleNamespace(_view=RENDER)
+_shared = importlib.import_module("smk.dashboard.shared")
+_shared.TP = None	# unbound renderer: its own duration format (the server sets the progress module)
+_shared.M = types.SimpleNamespace(CONFIG={})	# a dashboard without a project: names it cannot find fall back to "Unassigned"
 models, note = spec["_models_view"]({"configured_models": ["m-top", "m-light"], "is_local": False, "model_list_note": "no live model listing"})
 ok(models == ["m-top", "m-light"] and note.startswith("Built-in tier map, not verified for this account"),
    "provider with a built-in tier map: models listed + note (%s / %s)" % (models, note))
@@ -288,7 +288,7 @@ ok("fmtStart(c().start)" in PAGE and "fmtStart(a.start)" in PAGE and "fmtStart(m
 ok("LIMITED.indexOf(modal.pid) >= 0" in PAGE and "const LIMITED = ['task-groups', 'agents', 'activities', 'tasks', 'questions', 'processes', 'locks']" in APP,
    "T271: Rows shown is offered only for panels that apply it")
 ok(".modal-body.row { margin-left: 0; margin-right: 0; }" in CSS and "table:not(:has(> thead.sticky-top)) { display: block; overflow-x: auto; }" in CSS, "T271: tables scroll in their own box and row dialogs do not grow sideways at 390 px")
-ok('class="progress progress-sm flex-fill"><div class="progress-bar" :class="\'bg-\' + (modal.task.view' in PAGE and "view=_task_view(task)" in API_MOD, "T271: task dialog bar has the list colour and the percentage beside it")
+ok('class="progress progress-sm flex-fill"><div class="progress-bar" :class="\'bg-\' + (modal.task.view' in PAGE and "view=api_panels._task_view(task)" in API_MOD, "T271: task dialog bar has the list colour and the percentage beside it")
 ok('<dl class="row g-0 small"><template x-for="f in (modal.question.fields' in PAGE and "options || []).length ? 'Answer, or pick an option above'" in PAGE, "T271: question dialog fields align and the placeholder names options only when there are some")
 ok("dbColor(db.status)" in PAGE and "dbColor(modal.db.status || 'ok')" in PAGE and "cap(db.status)" in PAGE and "dbColor(status) { return { ok: 'green', warn: 'yellow' }[status] || 'red'; }" in APP,
    "T271: database status is green, yellow or red and written the same in list and dialog")
@@ -317,8 +317,8 @@ ok("UNDECIDED: '(master decides)'" in APP and "(task ? this.meta.project : this.
    "Add Task uses the configured default and falls back to (master decides)")
 ok("catLabel(c) { return c === 'kit' ? 'Session Master Kit'" in APP and "showCategory(t)" in PAGE, "T212: category kit is shown as Session Master Kit, not repeated next to that project")
 ok("tokensText(a)" in PAGE and "contextText(a)" in PAGE and "a.tokens_total" in PAGE, "T213: sub-agent row and details show tokens used and context size (tokens left out when unknown)")
-ok("tokens_total" in read("dashboard.py"), "T213: snapshot sub-agent rows carry tokens_total and tokens_fresh")
+ok("tokens_total" in read("smk", "dashboard", "snapshot_parts.py"), "T213: snapshot sub-agent rows carry tokens_total and tokens_fresh")
 ok("times" in PAGE and "timesText(t.times)" in PAGE and "'Total time'" in APP, "completed list and task dialog show project, started, completed, total time")
 
-print("dashboard v2: %s" % ("OK" if not fails else "%d FAIL" % fails))
-sys.exit(1 if fails else 0)
+print("dashboard v2: %s" % ("OK" if not tkit.failures() else "%d FAIL" % tkit.failures()))
+sys.exit(1 if tkit.failures() else 0)

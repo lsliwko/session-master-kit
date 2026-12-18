@@ -6,15 +6,15 @@ import atexit
 import importlib.util, json, os, shutil, stat, sys, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 TMP = tempfile.mkdtemp(prefix="kitquota-")
 atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed run
 os.environ["SESSION_MASTER_DIR"] = os.path.join(TMP, "state")
-spec = importlib.util.spec_from_file_location("kit_provider_quota_t", str(ROOT / "session-master-kit" / "provider_quota.py"))
-Q = importlib.util.module_from_spec(spec)
-sys.modules["kit_provider_quota_t"] = Q
-spec.loader.exec_module(Q)
+Q = tkit.load_path("kit_provider_quota_t", tkit.kit_path("provider_quota", root=ROOT), register=True)
 GPT, GEMINI, CLAUDE = (Q.P.get_provider(n) for n in ("gpt", "gemini", "claude"))
 NOW = 1_800_000_000.0
 AGY_DOC = {"command": {"data": {"groups": [

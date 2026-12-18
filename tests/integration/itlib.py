@@ -7,6 +7,9 @@ import socket
 import subprocess
 import sys
 import tempfile
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 KIT = os.path.join(ROOT, "session-master-kit")
@@ -66,14 +69,7 @@ def kill(p):
 			p.wait(5)
 
 
-def free_port():
-	"""Return a free TCP port on 127.0.0.1 (never 8765)."""
-	while True:
-		with socket.socket() as s:
-			s.bind(("127.0.0.1", 0))
-			port = s.getsockname()[1]
-		if port != 8765:
-			return port
+free_port = tkit.free_port
 
 
 def temp_project(name="proj"):
@@ -81,17 +77,14 @@ def temp_project(name="proj"):
 	proj = os.path.join(TMP, name)
 	if not os.path.isdir(proj):
 		os.makedirs(proj)
-		shutil.copytree(KIT, os.path.join(proj, "session-master-kit"), ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
+		tkit.copy_kit(os.path.join(proj, "session-master-kit"), KIT, skip=("__pycache__", ".DS_Store", ))
 	return proj
 
 
 def master_mod():
 	"""Load master.py as a module (its helpers are included into that namespace); needs the environment set by main()."""
 	import importlib.util
-	spec = importlib.util.spec_from_file_location("kit_master_it", os.path.join(KIT, "master.py"))
-	mod = importlib.util.module_from_spec(spec)
-	spec.loader.exec_module(mod)
-	return mod
+	return tkit.load_path("kit_master_it", tkit.kit_path("master", folder=KIT))
 
 
 def modules():

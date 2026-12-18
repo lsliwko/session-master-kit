@@ -1,0 +1,156 @@
+"""Per-kind evidence from the agent ledger and advisory updates to the improvement ledger."""
+from contextlib import nullcontext
+import json
+import os
+import statistics
+import time
+from smk.base import timefmt
+
+M = globals().get("M")
+RESULTS = ("good", "fixed", "partial", "bad")
+
+
+def table(kind=None, stats_rows=None, runs=None):
+	"""Group the supplied project runs or the entire ledger before computing shares and medians."""
+	groups = {}
+	metadata = M._submod("agent_metadata")
+	sources = metadata.Sources(stats_rows)
+	for index, row in enumerate(M._jsonl(M.LEDGER) if runs is None else runs):
+		if kind and metadata.known(row.get("kind")) not in ("", kind):
+			continue
+		provider, model, job = (value or metadata.NOT_RECORDED for value in sources.resolve(row))
+		if kind and job != kind:
+			continue
+		key = provider, model, job
+		group = groups.setdefault(key, dict(provider=provider, model=model, kind=job, runs=0, judged=0,
+		                                   counts=dict.fromkeys(RESULTS, 0), notes=[], tokens=[], seconds=[], last=-1))
+		group["runs"] += 1
+		if row.get("result") in RESULTS:
+			group["counts"][row["result"]] += 1
+			group["judged"] += 1
+			group["last"] = index
+		if row.get("note"):
+			group["notes"] = (group["notes"] + [str(row["note"])])[-3:]
+		for field in ("tokens", "seconds"):
+			value = row.get(field)
+			if type(value) in (int, float) and value >= 0:
+				group[field].append(value)
+	for group in groups.values():
+		for field in ("tokens", "seconds"):
+			values = group.pop(field)
+			group["median_" + field] = statistics.median(values) if values else None
+		n, counts = group["judged"], group["counts"]
+		group["unjudged"] = group["runs"] - n
+		group["shares"] = {k: v / n if n else None for k, v in counts.items()}
+		group["quality"] = (counts["good"] + counts["fixed"] / 2) / n if n else None
+	return [groups[key] for key in sorted(groups)]
+
+
+def project_table(kind, project=None, minimum=3, runs=None):
+	"""Return (rows, label) of the verdicts of PROJECT only, for ranking models in that project.
+
+	PROJECT None keeps the pooled ledger. Rows count only when the project has at least MINIMUM judged runs of the model and kind;
+	without any, the rows are empty and the label says that quota decides."""
+	if project is None:
+		rows = table(kind, runs=runs)
+		return rows, ""
+	source = M._jsonl(M.LEDGER) if runs is None else runs
+	rows = table(kind, runs=[r for r in source if r.get("project_id", "home") == project])
+	good = supported(rows, minimum)
+	if not good:
+		return [], "using quota, too few reviews"
+	judged = sum(r["judged"] for r in good)
+	return rows, "%d local review%s" % (judged, "" if judged == 1 else "s")
+
+
+def show(kind, as_json):
+	"""Print the model summary as JSON or one line per provider, model and job kind."""
+	rows = table(kind)
+	if as_json:
+		print(json.dumps(rows, ensure_ascii=False))
+		return
+	print("provider model kind runs judged not-judged good fixed partial bad median-tokens median-seconds last notes")
+	for r in rows:
+		values = [r[k] for k in ("provider", "model", "kind", "runs", "judged", "unjudged")]
+		values += ["-" if v is None else f"{v:.0%}" for v in r["shares"].values()]
+		values += [r[k] if r[k] is not None else "-" for k in ("median_tokens", "median_seconds")]
+		print(*values, " | ".join(" ".join(s.split()) for s in r["notes"]))
+
+
+def supported(rows, minimum=3):
+	"""Return rows with enough judged evidence and a known model and kind."""
+	known = M._submod("agent_metadata").known
+	return [r for r in rows if r["judged"] >= minimum and all(known(r[k]) for k in ("kind", "model", "provider"))]
+
+
+def patterns(rows, config):
+	"""Propose at most one instruction per affected model and kind, comparing against the latest judged model."""
+	minimum = config.get("min_judged", 3)
+	threshold = config.get("failure_share", 0.5)
+	gap = config.get("quality_gap", 0.25)
+	if type(minimum) is not int or minimum < 1:
+		minimum = 3
+	if type(threshold) not in (int, float) or not 0 < threshold <= 1:
+		threshold = 0.5
+	if type(gap) not in (int, float) or not 0 < gap <= 1:
+		gap = 0.25
+	eligible = supported(rows, minimum)
+	current, best = {}, {}
+	for r in rows:
+		k = r["kind"]
+		if r["judged"] and (k not in current or current[k]["last"] < r["last"]):
+			current[k] = r
+	for r in eligible:
+		k = r["kind"]
+		if k not in best or best[k]["quality"] < r["quality"]:
+			best[k] = r
+	for r in eligible:
+		p, m, k, n = r["provider"], r["model"], r["kind"], r["judged"]
+		key = json.dumps([p, m, k])
+		failures = r["counts"]["partial"] + r["counts"]["bad"]
+		winner = best[k]
+		details = f"{p}/{m} on {k} jobs had {failures}/{n} partial or bad results and {r['quality']:.1%} quality."
+		proposal = ""
+		if failures / n >= threshold:
+			proposal = f"Require an independent check of {k} jobs assigned to {p}/{m} before acceptance."
+		if current[k] is r and winner is not r and winner["quality"] - r["quality"] >= gap:
+			target = f"{winner['provider']}/{winner['model']}"
+			details += f" {target} scored {winner['quality']:.1%} over {winner['judged']} judged runs."
+			proposal = f"Prefer {target} for {k} jobs when quota and capability requirements allow."
+		yield key, r, details, proposal
+
+
+def maintain(dry, now):
+	"""Reconcile model observations under the MI writer lock. Missing evidence never closes a note."""
+	config = M.CONFIG.get("model_feedback") or {}
+	if not os.path.isfile(M.LEDGER) or not isinstance(config, dict) or config.get("enabled") is False:
+		return []
+	mi = M._submod("provider_self_test")
+	path = os.path.join(M.PROJECT, "docs", "master-improvement-ledger.jsonl")
+	lock = os.path.join(M.STATE, "plugins", "master_notes", "master-notes-ledgers.lock")
+	stamp = timefmt.format_utc(now)
+	actions = []
+	with nullcontext() if dry else mi._locked(path, lock):
+		events = mi._read_rows(path)
+		notes = {v["feedback_key"]: v for v in mi._replay(events).values() if v.get("feedback_key")}
+		for key, r, details, proposal in patterns(table(), config):
+			old = notes.get(key, {})
+			active = old.get("status") in mi.OPEN_STATUSES
+			if not proposal and not active:
+				continue
+			if active and proposal and old.get("details") == details and old.get("recommendation") == proposal:
+				continue
+			event = dict(ts=stamp, note_id=old.get("note_id") or mi._next_id(events), master="model-feedback", details=details)
+			if not proposal:
+				event.update(event="done", status="done", result="Model feedback no longer meets the alert threshold.")
+			elif old:
+				event.update(event="update" if active else "reopen", status=old["status"] if active else "open", recommendation=proposal)
+			else:
+				event.update(event="add", status="open", created_at=stamp, provider=r["provider"], feedback_key=key,
+				             kind="improvement", priority="medium", title=f"Review {r['provider']}/{r['model']} for {r['kind']}",
+				             recommendation=proposal)
+			if not dry:
+				mi._append(path, event)
+			events.append(event)
+			actions.append(f"{event['event']} {event['note_id']} ({details})")
+	return actions

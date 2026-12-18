@@ -31,6 +31,8 @@ def _kit_loader():
 _KL = _kit_loader()
 PC = _KL.load("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"), shared=True)
 
+from smk.base import timefmt  # noqa: E402
+
 IN_USE_DAYS = 7
 THROTTLE_SECONDS = 600
 GAPS = ("models", "allowance")
@@ -52,15 +54,7 @@ _MODEL_HINT = (
 )
 
 
-def _parse_ts(text):
-	"""Return the epoch seconds of a ledger timestamp such as 2026-12-14T15:07, or None."""
-	text = str(text or "")[:19]
-	for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"):
-		try:
-			return time.mktime(time.strptime(text, fmt))
-		except ValueError:
-			continue
-	return None
+_parse_ts = timefmt.parse_utc
 
 
 def providers_in_use(stats_rows, now=None, days=IN_USE_DAYS):
@@ -162,7 +156,7 @@ def evaluate(catalog, stats_rows, notes_path, now=None, lock_path=None):
 	Returns {"checked_at", "providers": [{"id", "status": "OK"|"GAP"|"UNKNOWN", "gaps", "notes": {gap: id}}], "changed"}.
 	"""
 	now = time.time() if now is None else now
-	stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+	stamp = timefmt.format_utc(now)
 	in_use = providers_in_use(stats_rows, now)
 	by_id = {c["id"]: c for c in catalog}
 	lock = _locked(notes_path, lock_path)

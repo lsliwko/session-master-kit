@@ -9,6 +9,9 @@ import sys
 import tempfile
 import threading
 import unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.join(ROOT, "session-master-kit"))
@@ -78,8 +81,7 @@ class OllamaHostTest(unittest.TestCase):
 	def test_config_without_project_variable(self):
 		"""Without a project variable the configuration of the project above the installed kit folder is used (ollama_host, ipv4_only)."""
 		shutil.rmtree(os.path.join(self.tmp, "session-master-kit"))
-		shutil.copytree(os.path.join(ROOT, "session-master-kit"), os.path.join(self.tmp, "session-master-kit"),
-			ignore=shutil.ignore_patterns("__pycache__", ".state", "session-master*.json"))
+		tkit.copy_kit(os.path.join(self.tmp, "session-master-kit"), tkit.kit_dir(root=ROOT), skip=("__pycache__", ".state", "session-master*.json", ))
 		self.write_config('{ollama_host: "http://gpu-box.local", helper_llm: {ipv4_only: true}}')
 		env = {k: v for k, v in os.environ.items() if k not in ENV_KEYS}
 		code = ("import sys; sys.path.insert(0, sys.argv[1]); import providers as P; "

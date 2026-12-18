@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Fast transcript fixtures for activity rules and compaction-aware cost weight."""
 import contextlib
-import importlib.util
 import io
 import json
 from pathlib import Path
@@ -9,11 +8,13 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location("kit_stats_weight", ROOT / "session-master-kit" / "session-stats.py")
-stats = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(stats)
+stats = tkit.load_path("kit_stats_weight", Path(tkit.kit_path("session-stats", root=ROOT)))
 
 
 def claude_request(mid, context, command=None):

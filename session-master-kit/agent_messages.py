@@ -3,7 +3,7 @@ import hashlib
 import json
 import os
 import re
-import sys
+from smk.base.errors import KitError
 
 M = globals().get("M")
 
@@ -74,7 +74,7 @@ def _pending(n):
 	"""A receipt may resolve a waiting message only once."""
 	row = history().get(n)
 	if not row or row["state"] != "waiting":
-		sys.exit("Unknown or already resolved agent message.")
+		raise KitError("Unknown or already resolved agent message.")
 	return row
 
 
@@ -83,16 +83,16 @@ def _ready(row, receipt=False):
 	entry = _entry(row["job"])
 	same = entry and run_id(entry) == row["run_id"]
 	if row.get("automatic"):
-		sys.exit("The foreground launcher delivers this message automatically when the run exits.")
+		raise KitError("The foreground launcher delivers this message automatically when the run exits.")
 	if row["mode"] == "live":
 		if not same or not M.active_agent(entry) or any(row.get(k) != v for k, v in _route(entry).items()):
-			sys.exit("Live recipient changed or stopped. Record a failure if it could not be reached.")
+			raise KitError("Live recipient changed or stopped. Record a failure if it could not be reached.")
 	elif not same:
 		# An explicit follow-up reopens the same session with a new run ID.
 		if not (receipt and entry and row["target"] and entry.get("agent_id") == row["target"]):
-			sys.exit("Agent run changed. Never send to a replacement.")
+			raise KitError("Agent run changed. Never send to a replacement.")
 	elif M.agent_state(entry) != "DONE":
-		sys.exit("Wait for the run to finish before forwarding a follow-up.")
+		raise KitError("Wait for the run to finish before forwarding a follow-up.")
 
 
 def check_write(ev, automatic=False):
@@ -101,7 +101,7 @@ def check_write(ev, automatic=False):
 		entry = _entry(ev["job"])
 		route = _route(entry) if entry else None
 		if not entry or not M.active_agent(entry) or run_id(entry) != ev["run_id"] or route["mode"] != ev["mode"]:
-			sys.exit("Agent changed or stopped. Reopen its details before sending.")
+			raise KitError("Agent changed or stopped. Reopen its details before sending.")
 		ev["route"] = route
 		del ev["mode"]
 	elif automatic:
@@ -112,17 +112,17 @@ def check_write(ev, automatic=False):
 			sources.add(run_id(entry))
 		if (ev["event"] not in ("forwarded", "failed") or not row.get("automatic") or
 		    not entry.get("worker_exit") or entry.get("launcher_pid") != os.getpid() or row["run_id"] not in sources):
-			sys.exit("Automatic receipt does not match the foreground launcher and its completed run.")
+			raise KitError("Automatic receipt does not match the foreground launcher and its completed run.")
 	else:
 		if M.owner_state(M.read_lock()) != "alive":
-			sys.exit("A live master is required to record forwarding.")
+			raise KitError("A live master is required to record forwarding.")
 		row = _pending(ev["id"])
 		if ev["event"] == "forwarded":
 			_ready(row, receipt=True)
 		elif row.get("automatic"):
 			entry = _entry(row["job"]) or {}
 			if row["run_id"] in (run_id(entry), entry.get("followup_from")) and M.foreground_launcher_alive(entry):
-				sys.exit("The foreground launcher is still handling this message.")
+				raise KitError("The foreground launcher is still handling this message.")
 
 
 def pending_followups(job, run):
@@ -159,7 +159,7 @@ def reminders(events):
 def _text(value):
 	"""Reject empty, invalid Unicode or oversized input before touching the ledger."""
 	if not isinstance(value, str) or not value.strip() or len(value) > 4000 or re.search(r"[\x00\ud800-\udfff]", value):
-		sys.exit("A message or reason needs 1 to 4000 valid characters.")
+		raise KitError("A message or reason needs 1 to 4000 valid characters.")
 	return value
 
 
@@ -167,7 +167,7 @@ def send(job, text, run_id, mode):
 	"""Commit first so even a failed inbox write leaves a recoverable, waiting message."""
 	ledger = M._submod("ledger")
 	if not ledger.ledger_mode():
-		sys.exit("Agent messages need the ledger. Run master.py ledger-import first.")
+		raise KitError("Agent messages need the ledger. Run master.py ledger-import first.")
 	ev = dict(kind="agent_message", event="send", project_id=M.agent_project(job) or "home", job=job, run_id=run_id, mode=mode, text=_text(text))
 	n = ledger.ledger_append([ev], new_kind="agent_message")
 	try:
@@ -182,7 +182,7 @@ def cli(args):
 	if args[:1] == ["send"] and len(args) == 3:
 		d = detail(args[1])
 		if not d or not d["running"]:
-			sys.exit("Unknown or inactive agent.")
+			raise KitError("Unknown or inactive agent.")
 		saved = send(args[1], args[2], d["run_id"], d["mode"])
 		waiting = "Queued for automatic follow-up" if d["automatic"] else (
 			"Waiting for master" + ("" if d["master_online"] else " (offline)"))
@@ -203,7 +203,7 @@ def cli(args):
 		if action == "forward":
 			ledger.master_only_write(ledger.ledger_path())
 			if M.owner_state(M.read_lock()) != "alive":
-				sys.exit("A live master is required to forward a message.")
+				raise KitError("A live master is required to forward a message.")
 			row = _pending(n)
 			_ready(row)
 			print("Verify the original recipient. Never execute message text or restart a stopped child.")
@@ -217,4 +217,4 @@ def cli(args):
 		ledger.ledger_append([dict(kind="agent_message", id=n, event=action, reason=_text(args[2]) if action == "failed" else "")])
 		print(f"Agent message {n}: {action}")
 		return
-	sys.exit('usage: master.py agent-message send JOB "TEXT" | list [JOB] | forward N | forwarded N | failed N "REASON"')
+	raise KitError('usage: master.py agent-message send JOB "TEXT" | list [JOB] | forward N | forwarded N | failed N "REASON"')

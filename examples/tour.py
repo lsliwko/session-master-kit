@@ -34,8 +34,8 @@ PROCS = [
 # (first event index, last event index + 1, headline, kit file that does it)
 STEPS = [
 	(0, 2, "A task is added and an agent starts on it", "session-master-kit/ledger.py (append-only ledger), session-master-kit/agent_run.py"),
-	(2, 5, "The agent is blocked and a question is asked", "session-master-kit/master_tooling.py (t-block, q-add)"),
-	(5, 6, "The decision arrives; the first session is already gone", "session-master-kit/master_lock.py (inbox), session-master-kit/ledger.py"),
+	(2, 5, "The agent is blocked and a question is asked", "session-master-kit/smk/cli/item_commands.py (t-block, q-add)"),
+	(5, 6, "The decision arrives; the first session is already gone", "session-master-kit/smk/session/inbox.py (inbox), session-master-kit/ledger.py"),
 	(6, 10, "A second session finishes the task", "session-master-kit/copies.py (merge-copies), session-master-kit/ledger.py"),
 ]
 
@@ -45,6 +45,15 @@ def _load(name, stub):
 	spec = importlib.util.spec_from_file_location("tour_" + name, os.path.join(KIT, name + ".py"))
 	mod = importlib.util.module_from_spec(spec)
 	mod.M = stub
+	if name == "ledger":	# the ledger loads the package smk through the kit loader: the tour must not write its compiled-code cache
+		loader = sys.modules.get("smk_kit_loader")
+		if loader is None:
+			loader = types.ModuleType("smk_kit_loader")
+			loader.__file__ = os.path.join(KIT, "kit_loader.py")
+			with open(os.path.join(KIT, "kit_loader.py"), encoding="utf-8") as f:
+				exec(compile(f.read(), os.path.join(KIT, "kit_loader.py"), "exec"), loader.__dict__)
+			sys.modules["smk_kit_loader"] = loader
+		loader.CACHE_WRITES = False
 	spec.loader.exec_module(mod)
 	return mod
 

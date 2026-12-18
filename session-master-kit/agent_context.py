@@ -5,7 +5,7 @@ import os
 import re
 import sqlite3
 from statistics import median
-import sys
+from smk.base.errors import KitError
 
 M = globals().get("M")
 
@@ -16,7 +16,7 @@ def manual_limit(value):
 		return None
 	value = M.P.safe_int(value, 0) if re.fullmatch(r"[0-9]+", str(value)) else 0
 	if value <= 0:
-		sys.exit("--context-limit needs a positive integer token count")
+		raise KitError("--context-limit needs a positive integer token count")
 	return value
 
 

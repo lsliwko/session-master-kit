@@ -2,6 +2,9 @@
 import os
 import sys
 import unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cases
@@ -11,11 +14,7 @@ socket = base.socket
 urllib = base.urllib
 
 
-def free_port():
-	"""Return a TCP port on 127.0.0.1 that is free now."""
-	with socket.socket() as s:
-		s.bind(("127.0.0.1", 0))
-		return s.getsockname()[1]
+free_port = tkit.free_port
 
 class ShellScripts(base.ShellScripts):
 	"""Start and stop the dashboard through the shell wrapper."""

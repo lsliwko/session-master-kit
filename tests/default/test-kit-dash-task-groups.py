@@ -4,11 +4,13 @@
 import atexit
 import shutil
 import datetime
-import importlib.util
 import json
 import os
 import sys
 import tempfile
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TMP = tempfile.mkdtemp(prefix="smk-taskgroups-")
@@ -26,10 +28,7 @@ sys.path.insert(0, os.path.join(ROOT, "session-master-kit"))
 
 def _load(name, path):
 	"""Import the kit module from its file and return it."""
-	spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, path))
-	module = importlib.util.module_from_spec(spec)
-	spec.loader.exec_module(module)
-	return module
+	return tkit.load_path(name, os.path.join(ROOT, path))
 
 
 DM = _load("task_groups_dm", "session-master-kit/dashboard_metrics.py")

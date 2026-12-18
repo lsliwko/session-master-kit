@@ -94,6 +94,9 @@ class AgentRun(base.AgentRun):
 			dict(kind="agent", agent="job", status=str(status), owner="test", what="test foreground run")]))
 		ledger = self.root / "messages.jsonl"
 		self.env["MASTER_LEDGER_FILE"] = str(ledger)
+		self.env["SESSION_MASTER_PID"] = str(os.getpid())
+		if sys.platform == "darwin":
+			self.env["PATH"] += os.pathsep + os.defpath	# ps verifies the master PID
 		command = self.command("job", self.brief, "--root", self.state, config={"agent_sandbox": {"gpt": "off"}})
 		texts = ["First\n$(literal) ☃", "Second"]
 
@@ -102,6 +105,8 @@ class AgentRun(base.AgentRun):
 			return subprocess.run([*command[:3], *args], cwd=self.root, env=self.env, capture_output=True,
 			                      encoding="utf-8", timeout=20)
 
+		claim = cli("claim", "test")
+		self.assertEqual(claim.returncode, 0, claim.stderr)
 		with subprocess.Popen(command, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
 		                      env=dict(self.env, PAUSE="1"), text=True) as running:
 			try:
