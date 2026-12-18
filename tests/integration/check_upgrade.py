@@ -104,7 +104,7 @@ def _upgrade(version):
 	if len(skills) == 2:
 		_write(USER_SKILL, proj, skills[1])
 
-	out = master(KIT, "install", proj)
+	out = master(os.path.join(itlib.temp_project("source"), "session-master-kit"), "install", proj)
 	assert "self-test: the installed kit works" in out, "%s: no self-test line: %s" % (version, out[-400:])
 	if old_layout:
 		assert "OLDER INSTALL found" in out, "%s: the older install is not reported: %s" % (version, out[-400:])

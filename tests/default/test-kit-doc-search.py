@@ -598,6 +598,9 @@ class StateDir(Base):
         self.assertIn("indexed 4/4", out)
 
 
+load_tests = tkit.load_shard
+
+
 if __name__ == "__main__":
     sys.argv = [sys.argv[0]] + [a for a in sys.argv[1:] if a.startswith("-")]
     unittest.main(verbosity=2)

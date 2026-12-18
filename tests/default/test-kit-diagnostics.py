@@ -69,6 +69,19 @@ class Diagnostics(unittest.TestCase):
 				pf.run(args)
 			self.assertFalse((args.out / "smoke.json").exists())
 
+	def test_device_receipts(self):
+		"""Keep one log and verdict per target, and propagate failure from any device."""
+		args = SimpleNamespace(out=self.root / "out", pack=["smoke"], runner=None, timeout=10, resume=False,
+		                       jobs=2, device_runner=['["one"]', '["two"]'])
+		def execute(argv, log, timeout):
+			"""Simulate two independent targets and one local pack."""
+			log.write_text("smoke: 1 PASS, 0 FAIL, 0 SKIP\n", encoding="utf-8")
+			return int(argv[0] == "two")
+		with patch.object(pf, "execute", side_effect=execute), patch.object(pf, "fingerprint", return_value="same"):
+			self.assertEqual(pf.run(args), 1)
+		receipts = {p.stem: json.loads(p.read_text())["status"] for p in args.out.glob("*.json")}
+		self.assertEqual(receipts, {"smoke": "PASS", "device-1-smoke": "PASS", "device-2-smoke": "FAIL"})
+
 	def test_partial_and_skipped(self):
 		"""Distinguish unavailable runners from incomplete or failing runs."""
 		log = self.root / "output"

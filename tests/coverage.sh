@@ -3,21 +3,23 @@
 # Uses `coverage` (Coverage.py) when it is found: $SMK_COVERAGE (the binary, or a venv folder holding bin/coverage or
 # Scripts/coverage.exe), else `coverage` on PATH. Without it the script prints "coverage not installed" and exits 0.
 # SMK_COVERAGE_MISSING=1 adds the uncovered line numbers to the report.
-# Usage: tests/coverage.sh [--min PERCENT] [--modules m1,m2,...] [-- TEST-COMMAND...]   (default test command: ./tests.sh --integration)
-#   --min PERCENT      exit 1 when any module of --modules is below PERCENT (default modules: smk/session,ledger,smk/hooks; a name with a slash is a package folder of the kit, measured over all its files)
-# How subprocesses are measured: a temporary `smk-coverage.pth` in the site-packages of the coverage interpreter calls
-# coverage.process_startup() (also under `python -I`); the interpreter is put first on PATH as `python3`. The .pth is removed at the end.
+# Usage: tests/coverage.sh [--jobs N] [--min PERCENT] [--modules m1,m2,...] [-- TEST-COMMAND...]   (default test command: ./tests.sh --integration)
+#   --min PERCENT      exit 1 when any module of --modules is below PERCENT (default modules: smk/session,smk/ledger,smk/hooks; a name with a slash is a package folder of the kit, measured over all its files)
+#   --modules all      check every top-level module, provider and smk package
+# A private interpreter environment starts coverage even under python -I. Each process writes a separate data file.
 HERE="$(cd "$(dirname "$0")" && pwd)"
 KIT="$(cd "$HERE/.." && pwd)"
 MIN=""
-MODS="smk/session,ledger,smk/hooks"
+MODS="smk/session,smk/ledger,smk/hooks"
 CMD=()
+JOBS=""
 while [ $# -gt 0 ]; do
 	case "$1" in
+		--jobs) JOBS="${2:-}"; case "$JOBS" in [1-9]|[1-9][0-9]) ;; *) echo "invalid --jobs" >&2; exit 2 ;; esac; shift 2 ;;
 		--min) MIN="$2"; shift 2 ;;
 		--modules) MODS="$2"; shift 2 ;;
 		--) shift; CMD=("$@"); break ;;
-		*) echo "usage: coverage.sh [--min PERCENT] [--modules m1,m2] [-- TEST-COMMAND...]"; exit 2 ;;
+		*) echo "usage: coverage.sh [--jobs N] [--min PERCENT] [--modules m1,m2] [-- TEST-COMMAND...]"; exit 2 ;;
 	esac
 done
 find_cov() {
@@ -37,19 +39,21 @@ fi
 PY="$(dirname "$COV")/python3"
 [ -x "$PY" ] || PY="$(dirname "$COV")/python"
 [ -x "$PY" ] || PY="$(command -v python3)"
-SITE="$("$PY" -c 'import coverage,site,sys; print([p for p in site.getsitepackages() if p.endswith("site-packages")][0])' 2>/dev/null)"
+SITE="$("$PY" -B -c 'import coverage,os; print(os.path.dirname(os.path.dirname(coverage.__file__)))' 2>/dev/null)"
 if [ -z "$SITE" ]; then
 	echo "coverage not installed for $PY (import coverage failed)"
 	exit 0
 fi
 TMPROOT="${TMPDIR:-/tmp}"
-W="$(mktemp -d "${TMPROOT%/}/kitcov-run-XXXXXXXX")"
-PTH="$SITE/smk-coverage.pth"
-cleanup() { rm -f "$PTH"; rm -rf "$W"; }
+W="$(mktemp -d "${TMPROOT%/}/kitcov-run-XXXXXXXX")" || exit 1
+cleanup() { rm -rf "$W"; }
 trap cleanup EXIT
-mkdir -p "$W/bin"
-printf '#!/bin/sh\nexec "%s" "$@"\n' "$PY" > "$W/bin/python3"
-chmod +x "$W/bin/python3"
+"$PY" -I -B -m venv --without-pip "$W/python" || exit 1
+BIN="$W/python/bin"
+[ -x "$BIN/python" ] || BIN="$W/python/Scripts"
+PRIVATE="$("$BIN/python" -I -B -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" || exit 1
+PTH="$PRIVATE/smk-coverage.pth"
+printf '%s\n' "$SITE" > "$PTH" || exit 1
 cat > "$W/coveragerc" <<RC
 [run]
 parallel = True
@@ -64,17 +68,31 @@ source =
 skip_empty = True
 ignore_errors = True
 RC
-echo "import os; exec('import coverage; coverage.process_startup()') if os.environ.get('COVERAGE_PROCESS_START') else None" > "$PTH"
-[ ${#CMD[@]} -gt 0 ] || CMD=("$KIT/tests.sh" --integration)
+echo "import os; exec('import coverage; coverage.process_startup()') if os.environ.get('COVERAGE_PROCESS_START') else None" >> "$PTH" || exit 1
+if [ ${#CMD[@]} -eq 0 ]; then
+	CMD=("$KIT/tests.sh" --integration)
+	[ -z "$JOBS" ] || CMD+=(--jobs "$JOBS")
+elif [ -n "$JOBS" ]; then
+	echo "pass --jobs to the custom test command after --" >&2
+	exit 2
+fi
 echo "coverage: $COV ($("$COV" --version | head -1)); running: ${CMD[*]}"
 export COVERAGE_PROCESS_START="$W/coveragerc"
-PATH="$W/bin:$PATH" "${CMD[@]}"
+PATH="$BIN:$PATH" "${CMD[@]}"
 rc=$?
 unset COVERAGE_PROCESS_START
-"$COV" combine --rcfile="$W/coveragerc" --keep >/dev/null 2>&1 || "$COV" combine --rcfile="$W/coveragerc" >/dev/null 2>&1
-"$COV" report --rcfile="$W/coveragerc" --data-file="$W/.coverage" --sort=cover ${SMK_COVERAGE_MISSING:+--show-missing} | tee "$W/report.txt"
-"$COV" json --rcfile="$W/coveragerc" --data-file="$W/.coverage" -o "$W/cov.json" >/dev/null 2>&1
+"$COV" combine --rcfile="$W/coveragerc" "$W" > "$W/combine.log" || { cat "$W/combine.log"; exit 1; }
+"$COV" report --rcfile="$W/coveragerc" --data-file="$W/.coverage" --sort=cover ${SMK_COVERAGE_MISSING:+--show-missing} || exit 1
+"$COV" json --rcfile="$W/coveragerc" --data-file="$W/.coverage" -o "$W/cov.json" >/dev/null || exit 1
 if [ -n "$MIN" ]; then
+	if [ "$MODS" = all ]; then
+		MODS=$("$PY" -I -B -c 'from pathlib import Path
+import sys
+kit = Path(sys.argv[1])
+rows = [p.stem for pattern in ("*.py", "providers/*.py") for p in kit.glob(pattern)]
+rows.extend("smk/" + p.name for p in (kit / "smk").iterdir() if p.is_dir() and p.name != "__pycache__")
+print(",".join(sorted(set(rows))))' "$KIT/session-master-kit") || exit 1
+	fi
 	"$PY" -I - "$W/cov.json" "$MIN" "$MODS" <<'PYEOF'
 import json, os, sys
 data = json.load(open(sys.argv[1]))["files"]

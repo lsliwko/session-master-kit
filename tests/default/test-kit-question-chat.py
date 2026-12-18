@@ -269,6 +269,41 @@ class Conversations(unittest.TestCase):
 		self.assertIn("notes.md", F.cli("q-show", n, check=True)[1])
 		F.cli("q-reply", n, "All done", check=True)
 
+	def test_latest_reply_first(self):
+		"""Each master reply returns the thread to the front of the unread answers, even on an older question."""
+		n = self.ledger.chat_write("ask", text="Which format?", project="First")
+		path = f"/{n}"
+		F.cli("q-reply", n, "Text", check=True)
+		self.ledger.set_question_read(n, True, self.call(path)["revision"])
+		other = self.ledger.chat_write("ask", text="When?", project="First")
+		self.ledger.chat_write("reply", other, "Today")
+		self.call(path + "/followup", {"text": "Which kind?"})
+		waiting = self.call(path)
+		self.assertEqual((waiting["turn"], waiting["status"]), ("master", "Waiting for master"))
+		F.cli("q-reply", n, "Plain text", check=True)
+		q = self.call(path)
+		self.assertEqual((q["turn"], q["status"], q["read"]), ("answered", "Answered", False))
+		rows = [row["id"] for row in self.call()["other"] if row["turn"] == "answered" and not row["read"]]
+		self.assertEqual(rows[:2], [n, other])
+
+	def test_consecutive_followups(self):
+		"""Each follow-up advances the same conversation and posts one fresh inbox notice."""
+		n = self.ledger.chat_write("ask", text="Which route?", project="First")
+		self.ledger.chat_write("reply", n, "The main route")
+		path = f"/{n}"
+		start = len(self.ledger.M.read_inbox()[0])
+		for revision, text in enumerate(("How far?", "And how long?"), 2):
+			self.call(path + "/followup", {"text": text, "revision": revision})
+			q = self.call(path)
+			self.assertEqual((q["turn"], q["revision"]), ("master", revision + 1))
+		self.call(path + "/followup", {"text": "Stale", "revision": 3}, 409)
+		self.call(path + "/close", {"revision": 4}, 409)
+		self.assertEqual([m["text"] for m in q["messages"][-2:]], ["How far?", "And how long?"])
+		notices = self.ledger.M.read_inbox()[0][start:]
+		self.assertEqual(len(notices), 2)
+		for revision, notice in enumerate(notices, 3):
+			self.assertIn(f"Q{n} (revision {revision})", notice["text"])
+
 	def test_guards(self):
 		"""Reject malformed bodies, unknown switches and replies sent to the wrong side."""
 		self.call("", {"text": "bad", "side": "master"}, 400)

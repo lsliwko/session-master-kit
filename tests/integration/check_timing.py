@@ -32,6 +32,7 @@ def scenario(path):
 		):
 			raise itlib.Skip("requires POSIX processes or shell scripts")
 		runner = Sandbox(itlib.ROOT, 1, check.process_timeout, None, itlib.TMP)
+		runner.cancel = itlib.STOP
 		try:
 			rc, _, output = runner.run_one(os.path.join("integration", path.name), ["-I"], ["$P"])
 			if getattr(itlib, "VERBOSE", False) and output:

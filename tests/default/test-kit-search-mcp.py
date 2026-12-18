@@ -283,6 +283,9 @@ class Mcp(unittest.TestCase):
         self.assertEqual(r.stdout.count(b"\n"), 1)
 
 
+load_tests = tkit.load_shard
+
+
 if __name__ == "__main__":
     sys.argv = [sys.argv[0]] + [a for a in sys.argv[1:] if a.startswith("-")]
     unittest.main(verbosity=2)

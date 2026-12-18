@@ -19,7 +19,9 @@ class Leases(base.Leases):
 		"""`with lease(...)` holds the lease inside the block, the heartbeat thread refreshes it, the file is gone afterwards."""
 		with M.lease(LEASE, ttl=0.3, holder="cm"):
 			t0 = self._hb()
-			time.sleep(0.5)
+			deadline = time.monotonic() + 2
+			while self._hb() <= t0 and time.monotonic() < deadline:
+				time.sleep(0.02)
 			self.assertGreater(self._hb(), t0)
 		self.assertFalse(os.path.exists(LEASE))
 

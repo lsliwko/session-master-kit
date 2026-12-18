@@ -76,16 +76,17 @@ def _compare(old, kinds, say=print):
 		C.STEPS = saved
 
 
-def _check():
+def _check(kinds=KINDS):
 	"""Both layouts: the older kit and this kit answer every provider payload of every hook alike, and write the same state files."""
 	from check_update_package import _old_root
 	lines = []
-	total = _compare(_old_root(), KINDS, lines.append)
+	total = _compare(_old_root(), kinds, lines.append)
 	assert not total, "\n".join(lines)
 	return "%d layouts, %d hook runs each (%d payloads, %d hooks), output and state folders equal to the older kit" % (len(KINDS), len(STEPS), len(PAYLOADS), len(HOOKS))
 
 
 _run = _wrap(_check)
+_run.shards = {kind: _wrap(lambda k=kind: _check([k])) for kind in KINDS}
 _run.time_limit = 1800 if os.name == "nt" else 900	# two kits and two layouts, over 3,700 subprocesses
 CHECKS = [("hook_providers", _run)]
 

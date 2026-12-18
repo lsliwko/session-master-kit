@@ -7,7 +7,7 @@ a failure, a timeout, Ctrl-C or SIGTERM; the next run removes what a killed run 
 An explicit --suite can still supply a custom shell fixture.
 
 Usage:
-  run-parallel.py --default-jobs                       print the default worker count (CPU count, at most 6)
+  run-parallel.py --default-jobs                       print the worker count for this device
   run-parallel.py --run-folder PID                     create the temp folder of a test run and print its path (used by test-kit.sh)
   run-parallel.py [--kit ROOT] [--jobs N] [--timeout S] [--only a.py,b.py] [--windows] [--out DIR]
     --out DIR   write DIR/<file>.out and DIR/<file>.rc (rc is written last)
@@ -16,7 +16,6 @@ Without --out the results print as `PASS file` / `FAIL file` lines (failures wit
 every file passed.
 """
 import argparse
-import importlib.util
 import os
 import re
 import shutil
@@ -29,20 +28,23 @@ import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.dont_write_bytecode = True
+sys.path.insert(0, HERE)
+import kit as tkit  # noqa: E402
+sys.path.pop(0)
+pc = tkit.load("platform_compat")
 ORPHAN_S = 3600  # age from which a run folder without a process id counts as left over
 DEFAULT_TIMEOUT = 600  # seconds per file: a hang fails that file instead of the whole run
-MAX_JOBS = 6
 
 # Files that cannot share the machine with other files: they run one after another after the parallel batch (reason each).
 SOLO = {}
 
-# Files that run the slowest start first, so that the last worker is not left with one long file (longest first; wall times measured on
-# Windows and macOS with four to six workers, files not listed keep alphabetical order).
-SLOW_FIRST = (
-	"test-kit-install-rollback.py", "test-kit-maintenance-files.py", "test-kit-code-search.py",
-	"test-kit-maintenance.py", "test-kit-doc-search.py", "test-kit-provider-context-mailbox-and-file-locks.py", "test-kit-dash-settings-panel-errors-and-snapshots.py",
-	"test-kit-copies-refresh.py", "test-kit-lock-timeouts-fences-and-damaged-records.py", "test-kit-concurrent-stats-and-log-appends.py", "test-kit-plugins-e2e.py", "test-kit-file-claims-inbox-and-protected-paths.py",
-)
+TIMINGS = tkit.timings("default")
+SLOW_FIRST = sorted(TIMINGS, key=TIMINGS.get, reverse=True)
+SHARDS = {"test-kit-" + name + ".py": 2 for name in (
+	"search-ways", "search-mcp", "doc-search", "code-search", "copies-refresh", "compact",
+	"agent-run", "cli-help-inbox-and-agent-watchdog", "session-stats-search-and-context-cap",
+)}
 
 # Windows exclusions. The real Windows checks are split between smoke and integration.
 NOT_PORTABLE = {
@@ -100,8 +102,8 @@ def annotations(name, output):
 
 
 def default_jobs():
-	"""Return the default worker count: the CPU count, at most MAX_JOBS, at least 1."""
-	return max(1, min(MAX_JOBS, os.cpu_count() or 1))
+	"""Return the common device budget."""
+	return tkit.worker_count()
 
 
 def discover(kit):
@@ -143,13 +145,17 @@ def _rmtree(path):
 	shutil.rmtree(path, onerror=fix)
 
 
+_PROVIDER_LOCK = threading.Lock()
+
+
 def _providers():
 	"""Return the provider registry of this checkout (project identifier, process check)."""
-	sys.dont_write_bytecode = True
-	spec = importlib.util.spec_from_file_location("run_parallel_providers", os.path.join(os.path.dirname(HERE), "session-master-kit", "providers", "__init__.py"))
-	mod = importlib.util.module_from_spec(spec)
-	spec.loader.exec_module(mod)
-	return mod
+	# Importing the registry replaces smk.providers in sys.modules. Live sandboxes start on different threads.
+	with _PROVIDER_LOCK:
+		if "smk_kit_loader" not in sys.modules:
+			sys.modules["smk_kit_loader"] = tkit.kit_loader()
+			sys.modules["smk_kit_loader"].CACHE_WRITES = False
+		return sys.modules["smk_kit_loader"].providers(tkit.KIT)
 
 
 def run_folder(root=None, pid=None):
@@ -184,13 +190,8 @@ def run_folder(root=None, pid=None):
 
 def _kill_group(proc):
 	"""Kill PROC and every process it started in its own session / group (best effort)."""
-	try:
-		if os.name == "posix":
-			os.killpg(proc.pid, signal.SIGKILL)
-		else:
-			proc.kill()
-	except (OSError, ProcessLookupError):
-		pass
+	if proc.returncode is None or not pc.is_windows():
+		pc.kill_tree(proc)
 
 
 def _ignore(directory, names):
@@ -209,15 +210,17 @@ class Runner:
 		self.verbose, self.folder = verbose, folder
 		self.kit, self.jobs, self.timeout, self.out = kit, jobs, timeout, out
 		self.root = run_folder(tmp_root)
-		self.running = {}  # file name -> Popen
+		self.running = {}  # (file name, shard) -> Popen
+		self.cancel = None
 		self.lock = threading.Lock()
 		self.stopping = False
 		self.results = []  # (name, rc, seconds, output)
 
 	def sandbox_env(self, work):
 		"""Return the environment of one sandbox rooted at WORK (state, home, temp, fake claude, the variables test-kit.sh exports)."""
-		env = dict(os.environ)
-		env.pop("SESSION_MASTER_STATE_ROOT", None)  # the default state root lies in the sandbox's home folder
+		env = tkit.clean_env(SESSION_MASTER_DASHBOARD_START_PORT=str(tkit.free_port()))
+		env.pop("SMK_UNIT_SHARD", None)
+		env.pop("SMK_TEST_MAX_LOAD", None)
 		kit = os.path.join(work, "kit")
 		bindir = os.path.join(work, "bin")
 		for d in ("home", "tmp", "state", "bin"):
@@ -236,27 +239,34 @@ class Runner:
 		env.setdefault("CLAUDE_SESSION_PID", str(os.getpid()))
 		return env
 
-	def run_one(self, name, flags, args):
+	def run_one(self, name, flags, args, shard=None):
 		"""Run one test file in a fresh sandbox; return (rc, seconds, output). The sandbox is deleted afterwards."""
 		work = tempfile.mkdtemp("", "w", self.root)	# a neutral name: tests find their own processes by command-line text
-		start = time.time()
+		start = time.monotonic()
 		try:
 			kit = os.path.join(work, "kit")
 			shutil.copytree(self.kit, kit, ignore=_ignore)
 			os.makedirs(os.path.join(kit, ".claude"), exist_ok=True)
 			os.makedirs(os.path.join(kit, "docs", "agent-status"), exist_ok=True)
 			env = self.sandbox_env(work)
+			if shard:
+				env["SMK_UNIT_SHARD"] = shard
 			py = sys.executable if os.name == "nt" else shutil.which("python3", path=env["PATH"]) or sys.executable
 			cmd = [py] + flags + [os.path.join(HERE, "guard_signals.py"), os.path.join(kit, "tests", self.folder, name)]
 			cmd += [kit if a == "$P" else a for a in args]
 			logf = open(os.path.join(work, "out.txt"), "wb")
 			try:
 				proc = subprocess.Popen(cmd, cwd=kit, env=env, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT,
-				                        start_new_session=(os.name == "posix"))
+				                        **pc.group_kwargs())
 				with self.lock:
-					self.running[name] = proc
+					self.running[name, shard] = proc
 				try:
-					rc = proc.wait(timeout=self.timeout)
+					deadline = time.monotonic() + self.timeout
+					while self.cancel is not None and proc.poll() is None and time.monotonic() < deadline:
+						if self.cancel.wait(0.1):
+							_kill_group(proc)
+							break
+					rc = proc.wait(timeout=max(0, deadline - time.monotonic()))
 					note = ""
 				except subprocess.TimeoutExpired:
 					rc, note = 124, "\nTIMEOUT: killed after %d s\n" % self.timeout
@@ -270,11 +280,11 @@ class Runner:
 				proc.wait()
 			finally:
 				with self.lock:
-					self.running.pop(name, None)
+					self.running.pop((name, shard), None)
 				logf.close()
 			with open(os.path.join(work, "out.txt"), "rb") as f:
 				output = f.read().decode("utf-8", "replace") + note
-			return rc, time.time() - start, output
+			return rc, time.monotonic() - start, output
 		finally:
 			_rmtree(work)
 
@@ -290,7 +300,7 @@ class Runner:
 				f.write(str(rc))
 			os.replace(tmp, os.path.join(self.out, name + ".rc"))
 		else:
-			print("%s %s (%.0f s)" % ("PASS" if rc == 0 else "FAIL", name, secs), flush=True)
+			print("%s %s (%.2f s)" % ("PASS" if rc == 0 else "FAIL", name, secs), flush=True)
 			if self.verbose or rc != 0:
 				print("\n".join("  " + l for l in output.splitlines()), flush=True)
 			if rc != 0 and os.environ.get("GITHUB_ACTIONS") == "true":
@@ -299,9 +309,12 @@ class Runner:
 	def run(self, jobs):
 		"""Run JOBS (parallel ones with a worker pool, then the SOLO ones one at a time); return True when every file passed."""
 		parallel = [j for j in jobs if j[0] not in SOLO]
-		parallel.sort(key=lambda j: SLOW_FIRST.index(j[0]) if j[0] in SLOW_FIRST else len(SLOW_FIRST))
 		solo = [j for j in jobs if j[0] in SOLO]
-		queue = list(parallel)
+		queue, pending = [], {}
+		for name, flags, args in parallel:
+			count = SHARDS.get(name, 1) if self.folder == "default" and self.jobs > 1 else 1
+			queue.extend((name, flags, args, i, count) for i in range(count))
+		queue.sort(key=lambda j: (-TIMINGS.get(j[0], 0) / j[4], SLOW_FIRST.index(j[0]) if j[0] in SLOW_FIRST else len(SLOW_FIRST)))
 		qlock = threading.Lock()
 
 		def worker():
@@ -310,11 +323,26 @@ class Runner:
 				with qlock:
 					if not queue:
 						return
-					name, flags, args = queue.pop(0)
+					name, flags, args, i, count = queue.pop(0)
+				tkit.wait_for_capacity(lambda: self.stopping)
+				if self.stopping:
+					return
+				with qlock:
+					start, parts = pending.setdefault(name, (time.monotonic(), {}))
 				try:
-					rc, secs, output = self.run_one(name, flags, args)
+					shard = "%d/%d" % (i, count) if count > 1 else None
+					rc, secs, output = self.run_one(name, flags, args, shard)
 				except Exception as exc:  # a sandbox that cannot be built fails that file only
 					rc, secs, output = 1, 0.0, "runner error: %r\n" % (exc,)
+				with qlock:
+					parts[i] = (rc, output)
+					if len(parts) != count:
+						continue
+					del pending[name]
+				if count > 1:
+					rc = next((parts[k][0] for k in range(count) if parts[k][0]), 0)
+					output = "".join(parts[k][1] for k in range(count))
+					secs = time.monotonic() - start
 				self.finish(name, rc, secs, output)
 
 		threads = [threading.Thread(target=worker) for _ in range(max(1, self.jobs))]
@@ -353,7 +381,7 @@ def main(argv):
 	ap.add_argument("--run-folder", type=int, metavar="PID", help="create the temp folder of the test run with process id PID, print it and exit")
 	ap.add_argument("--kit", default=os.path.dirname(HERE), help="kit checkout root (default: the folder above tests/)")
 	ap.add_argument("--suite", help="use a custom shell fixture instead of tests/default")
-	ap.add_argument("--jobs", type=int, default=0, help="workers (default: CPU count, at most %d)" % MAX_JOBS)
+	ap.add_argument("--jobs", type=int, default=None, help="workers (default: available CPUs, capped per device)")
 	ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds per file")
 	ap.add_argument("--only", default="", help="comma-separated file names to run")
 	ap.add_argument("--verbose", action="store_true", help="print all output and Windows exclusions")
@@ -361,6 +389,8 @@ def main(argv):
 	ap.add_argument("--out", default="", help="folder for NAME.out / NAME.rc result files")
 	ap.add_argument("--list", action="store_true", help="print the files (with SOLO / NOT_PORTABLE marks) and exit")
 	a = ap.parse_args(argv)
+	if a.jobs is not None and a.jobs < 1:
+		ap.error("--jobs must be positive")
 	if a.default_jobs:
 		print(default_jobs())
 		return 0

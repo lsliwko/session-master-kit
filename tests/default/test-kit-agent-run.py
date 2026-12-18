@@ -309,5 +309,8 @@ class BriefTemplates(unittest.TestCase):
 				self.assertIn(text, body)
 
 
+load_tests = tkit.load_shard
+
+
 if __name__ == "__main__":
 	unittest.main()

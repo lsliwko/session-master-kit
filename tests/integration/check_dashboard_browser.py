@@ -1099,10 +1099,14 @@ async function checkReplyAsks(width, size, theme) {
   await js(`[...document.querySelectorAll('${dialog} button')].find(b => b.innerText === 'Submit answer').click()`);
   const cleared = await waitFor(`parseInt(${counter}.innerText, 10) === ${openCount - 1} &&
     ${tabCount} === ${tabBefore - 1} &&
-    !!(${row})?.innerText.includes('Waiting for master') && !Alpine.$data(document.body).modal.kind`, 6000);
-  check(name + ' clears the open and tab counters after submitting the answer', cleared,
+    !!(${row})?.innerText.includes('Waiting for master') &&
+    !!document.querySelector('${dialog} textarea[aria-label="Message"]')?.offsetWidth &&
+    [...document.querySelectorAll('${dialog} button')].some(b => b.offsetWidth && b.innerText === 'Send follow-up')`, 6000);
+  check(name + ' clears the counters and keeps the conversation ready for a follow-up', cleared,
     cleared ? '' : await js(`JSON.stringify({counter: ${counter}.innerText, tab: document.title,
       row: (${row})?.innerText, dialog: Alpine.$data(document.body).modal.kind, error: Alpine.$data(document.body).modal.error})`));
+  await js(`document.querySelector('#dlg.show .btn-close')?.click()`);
+  await waitFor(`!Alpine.$data(document.body).modal.kind`, 4000);
 }
 
 function selectorLayout() {
@@ -1531,6 +1535,7 @@ def _group(pattern, view_only=False):
 			return "FAIL", "; ".join(b[5:220] for b in bad[:3]) + (" (+%d more)" % (len(bad) - 3) if len(bad) > 3 else "")
 		return "PASS", "%d browser results" % len(mine)
 	run.time_limit = 400	# the one shared browser run needs about two minutes, its own timer ends it at 300 s
+	run.fixture_group = ("browser", view_only)
 	return run
 
 

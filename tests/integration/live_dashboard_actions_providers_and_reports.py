@@ -123,8 +123,13 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 
 			# Add a question, then close both task and question via the POST endpoints
 			self.assertEqual(self.run_kit("master.py", "q-add", "--title", "Use TLS?", "--default", "Yes", "Enable TLS?").returncode, 0)
-			time.sleep(2.2)	# the API reuses one snapshot for 2 s; the question was added through the CLI
-			self.assertEqual([q["id"] for q in v2_data(port, "/panels/questions")["open"]], [1])
+			deadline = time.monotonic() + 10
+			while True:
+				ids = [q["id"] for q in v2_data(port, "/panels/questions")["open"]]
+				if ids or time.monotonic() >= deadline:
+					break
+				time.sleep(0.1)
+			self.assertEqual(ids, [1])
 
 			status, cbody = v2_call(port, "POST", "/tasks/1/close", {"outcome": "cancelled", "result": "No longer needed"})
 			self.assertEqual(status, 200)

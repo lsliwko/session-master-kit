@@ -10,6 +10,18 @@ Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases befo
 
 ## Unreleased
 
+## 12.2.0 - 2026-12-18
+
+### Added
+
+- Parallel integration test runner with isolated worker processes, layout and ledger replay shards, `SOLO` exclusion, optional load-gated scheduling (`SMK_TEST_MAX_LOAD`), and measured timing hints (`tests/timings.json`, `tests/save-timings.py`, `tests/README.md`).
+
+### Fixed
+
+- Plain `q-reply` returns an author thread to unread `Answered` at the front of the queue using ledger order; consecutive author follow-ups keep the dialog open and each emit an inbox notice.
+- Isolated coverage startup and combine in `tests/coverage.sh`, cleared inherited `MASTER_NO_STATS` in stats checks, added parent/child Time Machine exclusion verification in `tests/integration/check_system.py`, and hardened watcher, lock-timeout, project-identity, and master-notes test fixtures.
+- Propagated ledger replay thread exceptions, enforced `MIN_EVENTS` before reporting `PASS`, and aligned the README version banner with `VERSION`.
+
 ## 12.1.0 - 2026-12-18
 
 ### Added

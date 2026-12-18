@@ -24,12 +24,14 @@ Standard library only, Python 3.8 syntax. Plain functions, no framework.
 """
 import atexit
 import importlib.util
+import json
 import os
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TESTS)
@@ -185,6 +187,54 @@ def ok(cond, what, detail="", extra=""):
 def failures():
 	"""Return the number of failed checks so far."""
 	return _failures[0]
+
+
+def worker_count():
+	"""Use the CPUs available to this device, with a lower ceiling for Windows process creation."""
+	cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+	if hasattr(os, "sched_getaffinity"):
+		cpus = min(cpus, len(os.sched_getaffinity(0)))
+	return max(1, min(cpus, 8 if os.name == "nt" else 12))
+
+
+def wait_for_capacity(stopping):
+	"""Optionally hold new work on busy shared hosts, outside the test's timeout."""
+	limit = os.environ.get("SMK_TEST_MAX_LOAD")
+	if limit and hasattr(os, "getloadavg"):
+		try:
+			limit = float(limit)
+		except ValueError:
+			return
+		while not stopping() and os.getloadavg()[0] >= limit > 0:
+			time.sleep(0.5)
+
+
+def timings(pack):
+	"""Read optional scheduling hints. A missing or stale entry never excludes a test."""
+	try:
+		with open(os.path.join(TESTS, "timings.json"), encoding="utf-8") as f:
+			return json.load(f)[pack]
+	except (OSError, ValueError, KeyError):
+		return {}
+
+
+def load_shard(loader, tests, pattern):
+	"""unittest load_tests hook for files whose cases have independent fixtures."""
+	import unittest
+	part = os.environ.pop("SMK_UNIT_SHARD", "")
+	if not part:
+		return tests
+	index, count = map(int, part.split("/"))
+
+	def cases(suite):
+		"""Flatten the loader's stable class and method order."""
+		for case in suite:
+			if isinstance(case, unittest.TestSuite):
+				yield from cases(case)
+			else:
+				yield case
+
+	return unittest.TestSuite(list(cases(tests))[index::count])
 
 
 def free_port(avoid=(8765,)):

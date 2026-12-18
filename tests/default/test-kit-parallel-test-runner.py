@@ -85,8 +85,42 @@ class Parallel(unittest.TestCase):
 		self.assertEqual(RP.parse_suite(text), [("a.py", ["-I"], ["$P", "-v"]), ("b.py", [], ["$P", "--mock"])])
 
 	def test_default_jobs(self):
-		"""The default worker count is between 1 and 6."""
-		self.assertTrue(1 <= RP.default_jobs() <= 6)
+		"""Limit the pool to the device budget."""
+		self.assertTrue(1 <= RP.default_jobs() <= (8 if os.name == "nt" else 12))
+		self.assertEqual(RP.default_jobs(), tkit.worker_count())
+
+	def test_shared_registry(self):
+		"""Starting another sandbox must not replace the registry used by a running one."""
+		registry = RP._providers()
+		self.assertIs(RP._providers(), registry)
+
+	def test_load_gate(self):
+		"""Do not charge a busy device's wait to the next file."""
+		with patch.dict(os.environ, SMK_TEST_MAX_LOAD="4"), \
+		     patch.object(os, "getloadavg", create=True, side_effect=[(4, 0, 0), (3, 0, 0)]), \
+		     patch.object(time, "sleep") as pause:
+			tkit.wait_for_capacity(lambda: False)
+			pause.assert_called_once()
+			tkit.wait_for_capacity(lambda: True)
+
+	def test_unit_shards(self):
+		"""Partition nested suites without losing or repeating methods and aggregate a failure once."""
+		suite = unittest.defaultTestLoader.loadTestsFromTestCase(type(self))
+		cases = []
+		for part in ("0/2", "1/2"):
+			with patch.dict(os.environ, SMK_UNIT_SHARD=part):
+				cases.extend(tkit.load_shard(None, unittest.TestSuite([suite]), None))
+		self.assertCountEqual(cases, list(suite))
+		self.assertTrue(set(RP.SHARDS) <= set(self.suite_names()))
+		runner = self.runner()
+		self.addCleanup(runner.cleanup)
+		runner.folder = "default"
+		name = next(iter(RP.SHARDS))
+		with patch.object(runner, "run_one", side_effect=lambda n, f, a, part: (int(part[0]), 1, part)):
+			self.assertFalse(runner.run([(name, [], [])]))
+		self.assertEqual(len(runner.results), 1)
+		self.assertEqual(runner.results[0][:2], (name, 1))
+		self.assertEqual(runner.results[0][3], "0/21/2")
 
 	def test_copy_skips_results_and_state(self):
 		"""benchmark/results, .git, __pycache__ and .state are not copied into a sandbox."""

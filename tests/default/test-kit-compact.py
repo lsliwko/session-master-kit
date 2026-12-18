@@ -896,5 +896,8 @@ class ApplyCommandAndHook(Project):
 		self.assertGreater(len(T.read_history(self.state, 0)), 3)	# the hook did recompute
 
 
+load_tests = tkit.load_shard
+
+
 if __name__ == "__main__":
 	unittest.main()

@@ -145,16 +145,27 @@ check(rc == 0 and "dismissed QREQ-0002" in out, "master can dismiss a request wi
 rc, out, err = run("q-request", "--title", "Non-master check", "--text", "Should this be asked?",
                    "--provider", "cline", "--from", "cline-agent")
 check(rc == 0 and "QREQ-0003" in out, "request remains available for permission test", out, err)
+
+
+def refused(label, *args, env=None, reason=MASTER_NAME):
+	"""Verify the command error and every protected file after a refusal."""
+	files = (NOTES, STATE / "plugins" / "master_notes" / "question-requests.jsonl", qfile)
+	before = [path.read_bytes() for path in files]
+	rc, out, err = run(*args, env=env)
+	expected = "plugin master_notes: command %s failed: ValueError: " % args[0]
+	check(rc != 0 and not out.strip() and err.strip().startswith(expected) and reason in err and
+	      [path.read_bytes() for path in files] == before, label, out, err)
+
+
 other = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
 try:
 	other_env = dict(ENV, SESSION_MASTER_PID=str(other.pid), SESSION_MASTER_PROVIDER="cline")
-	rc, out, err = run("improvements", "add", "--kind", "bug", "--provider", "cline", "--master", "cline-agent",
-	                   "--title", "Should be refused", "--details", "A non-master must not write the master ledger.", env=other_env)
-	check(rc != 0 and MASTER_NAME in err and sum(1 for line in NOTES.read_text(encoding="utf-8").splitlines() if json.loads(line).get("event") == "add") == 7,
-	      "a different session PID cannot add a master improvement note", out, err)
-	rc, out, err = run("q-promote", "QREQ-0003", "--provider", "cline", "--master", "cline-agent", env=other_env)
-	check(rc != 0 and MASTER_NAME in err,
-	      "a different session PID cannot promote a question request", out, err)
+	refused("a different session PID cannot add a master improvement note",
+	        "improvements", "add", "--kind", "bug", "--provider", "cline", "--master", "cline-agent",
+	        "--title", "Should be refused", "--details", "A non-master must not write the master ledger.", env=other_env)
+	check([json.loads(line) for line in NOTES.read_text(encoding="utf-8").splitlines()] == all_rows, "all seven original notes are intact")
+	refused("a different session PID cannot promote a question request",
+	        "q-promote", "QREQ-0003", "--provider", "cline", "--master", "cline-agent", env=other_env)
 finally:
 	other.terminate()
 	other.wait(timeout=5)
@@ -185,8 +196,7 @@ check("First instruction" in tasks and "Second <instruction>" in tasks, "linked 
 (STATE / "master.json").rename(STATE / "saved-master.json")
 for command in [("improvements", "comment", "MI-0003", "--text", "unowned"),
                 ("q-promote", "QREQ-0003"), ("q-dismiss", "QREQ-0003", "--reason", "unowned")]:
-	rc, out, err = run(*command, "--master", MASTER_NAME, "--provider", "codex")
-	check(rc != 0 and "claim master" in err, "unverified labels cannot authorize " + command[0], out, err)
+	refused("unverified labels cannot authorize " + command[0], *command, "--master", MASTER_NAME, "--provider", "codex", reason="claim master")
 
 print("SUMMARY fails=%d temp=%s" % (fails, TMP))
 sys.exit(1 if fails else 0)

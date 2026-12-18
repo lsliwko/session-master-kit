@@ -845,6 +845,9 @@ class QueryRefresh(Base):
         self.assertIn("database", r.stderr.lower())
 
 
+load_tests = tkit.load_shard
+
+
 if __name__ == "__main__":
     sys.argv = [sys.argv[0]] + [a for a in sys.argv[1:] if a.startswith("-")]
     unittest.main(verbosity=2)

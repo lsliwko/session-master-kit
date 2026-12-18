@@ -1,18 +1,28 @@
 #!/usr/bin/env python3
 """Select test packs and report their results. Both platform launchers call this file."""
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import importlib.util
 import os
 from pathlib import Path
+import re
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import traceback
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-PYTHON = [sys.executable, "-I", "-X", "utf8"]
+PYTHON = [sys.executable, "-I", "-B", "-X", "utf8"]
+sys.dont_write_bytecode = True
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+sys.path.insert(0, str(ROOT / "session-master-kit"))
+from smk.base import platform_compat as pc  # noqa: E402
+sys.path.pop(0)
 
 
 def record_timings(records):
@@ -21,6 +31,8 @@ def record_timings(records):
 	spec = importlib.util.spec_from_file_location("smk_pack_loader", kit / "kit_loader.py")
 	loader = importlib.util.module_from_spec(spec)
 	spec.loader.exec_module(loader)
+	loader.CACHE_WRITES = False
+	sys.modules.setdefault("smk_kit_loader", loader)
 	providers = loader.load("session_master_providers", str(kit / "providers" / "__init__.py"))
 	history = loader.load("session_master_run_history", str(kit / "run_history.py"))
 	config = providers.load_config(str(ROOT), str(kit))
@@ -42,26 +54,77 @@ def smoke():
 	return Counter(PASS=max(0, result.testsRun - failures - len(result.skipped)), FAIL=failures, SKIP=len(result.skipped))
 
 
-def suite(pack):
+def stream_lines(proc, stream, timeout, cancel=None):
+	"""Read complete log lines without blocking on a silent child or an inherited output pipe."""
+	deadline = time.monotonic() + timeout
+	while proc.poll() is None:
+		remaining = deadline - time.monotonic()
+		if remaining <= 0 or cancel and cancel.is_set():
+			raise subprocess.TimeoutExpired(proc.args, timeout)
+		try:
+			proc.wait(timeout=min(0.1, remaining))
+		except subprocess.TimeoutExpired:
+			pass
+		while time.monotonic() < deadline:
+			pos = stream.tell()
+			line = stream.readline()
+			if not line.endswith(b"\n"):
+				stream.seek(pos)
+				break
+			yield line
+	yield from stream
+
+
+def suite(pack, timeout=7200, jobs=None, barrier=None, cancel=None):
 	"""Stream the existing suites. Only unindented result lines count towards the pack total."""
 	counts = Counter()
 	if pack == "integration":
 		cmd = PYTHON + ["tests/integration/run.py", "--verbose"]
-	elif os.name == "nt":
+		if barrier:
+			cmd.extend(["--wait-for", str(barrier)])
+	elif pc.is_windows():
 		print("SKIP tests/default/test-kit.sh shell checks: require POSIX and Bash", flush=True)
 		counts["SKIP"] += 1
 		cmd = PYTHON + ["tests/run-parallel.py", "--windows", "--verbose"]
 	else:
 		cmd = ["bash", "tests/default/test-kit.sh"]
+	if jobs:
+		cmd.extend(["--jobs", str(jobs)])
 	env = os.environ.copy()
-	env.pop("TEST_KIT_ONLY_FILE", None)
-	with subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-	                      encoding="utf-8", errors="replace") as proc:
-		for line in proc.stdout:
-			print(line, end="", flush=True)
-			status = line.partition(" ")[0]
-			if status in ("PASS", "FAIL", "SKIP"):
-				counts[status] += 1
+	for key in ("TEST_KIT_ONLY_FILE", "MASTER_TASKS_FILE", "MASTER_QUESTIONS_FILE", "MASTER_LEDGER_FILE",
+	            "SESSION_MASTER_PROJECT_DIR", "SESSION_MASTER_STATE_ROOT", "SESSION_MASTER_DIR", "CLAUDE_MASTER_DIR"):
+		env.pop(key, None)
+	with tempfile.TemporaryDirectory() as tmp:
+		env.update(TMPDIR=tmp, TMP=tmp, TEMP=tmp)
+		log = Path(tmp) / "pack.log"
+		with log.open("wb") as output, log.open("rb") as stream:
+			proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT, **pc.group_kwargs())
+			try:
+				for raw in stream_lines(proc, stream, timeout, cancel):
+					line = raw.decode("utf-8", "replace").rstrip("\r\n")
+					print(line, flush=True)
+					status = line.partition(" ")[0]
+					if status in ("PASS", "FAIL", "SKIP"):
+						counts[status] += 1
+					elif pack == "integration" and status == "TOTAL":
+						# Failure details can contain their own unindented PASS or FAIL lines.
+						total = re.fullmatch(r"TOTAL (\d+) PASS, (\d+) FAIL, (\d+) SKIP", line)
+						if total:
+							counts = Counter(dict(zip(("PASS", "FAIL", "SKIP"), map(int, total.groups()))))
+			except subprocess.TimeoutExpired:
+				print("FAIL %s timeout after %s s" % (pack, timeout))
+				counts["FAIL"] += 1
+			finally:
+				if proc.returncode is None:
+					# Give the pack supervisor time to reap its own workers.
+					if not pc.is_windows():
+						try:
+							os.killpg(proc.pid, signal.SIGTERM)
+							time.sleep(1)
+						except ProcessLookupError:
+							pass
+					pc.kill_tree(proc)
+					proc.wait()
 	if not counts["FAIL"] and (proc.returncode or not counts["PASS"] + counts["SKIP"]):
 		print("FAIL %s runner exited with code %d without a complete result" % (pack, proc.returncode))
 		counts["FAIL"] += 1
@@ -69,36 +132,71 @@ def suite(pack):
 
 
 def main(args):
-	"""Run smoke first, then default and optionally integration, even after a failed pack."""
+	"""Overlap independent packs within one device budget and record history in pack order."""
+	args = list(args)
+	jobs = None
+	if "--jobs" in args:
+		i = args.index("--jobs")
+		if i + 1 >= len(args) or not args[i + 1].isdigit() or not 1 <= int(args[i + 1]) <= 99:
+			print("--jobs needs an integer from 1 to 99", file=sys.stderr)
+			return 2
+		jobs = int(args[i + 1])
+		del args[i:i + 2]
 	packs = {(): ("smoke", "default"), ("--smoke",): ("smoke",),
 	         ("--integration",): ("smoke", "default", "integration")}.get(tuple(args))
 	if len(args) == 2 and args[0] == "--pack" and args[1] in ("smoke", "default", "integration"):
 		packs = (args[1],)
 	if packs is None:
-		print("usage: tests.sh | tests.bat [--smoke | --integration | --pack NAME]", file=sys.stderr)
+		print("usage: tests.sh | tests.bat [--jobs N] [--smoke | --integration | --pack NAME]", file=sys.stderr)
 		return 2
-	failed = False
-	records = []
-	for name in packs:
+	if not jobs and len(packs) > 1:
+		sys.path.insert(0, str(ROOT / "tests"))
+		import kit
+		sys.path.pop(0)
+		jobs = kit.worker_count()
+	cancel = threading.Event()
+
+	def run(name, slots, barrier):
+		"""Keep counting the other packs on failure."""
 		print("== %s ==" % name, flush=True)
 		started = datetime.now(timezone.utc).isoformat(timespec="seconds")
 		start = time.monotonic()
 		try:
-			counts = smoke() if name == "smoke" else suite(name)
+			counts = smoke() if name == "smoke" else suite(name, jobs=slots, barrier=barrier, cancel=cancel)
 		except Exception:
 			traceback.print_exc()
 			counts = Counter(FAIL=1)
 		duration = time.monotonic() - start
 		print("%s: %d PASS, %d FAIL, %d SKIP (%.2fs)" %
 		      (name, counts["PASS"], counts["FAIL"], counts["SKIP"], duration), flush=True)
-		records.append((name, started, duration, counts))
-		failed |= bool(counts["FAIL"])
-	try:
-		record_timings(records)
-	except (OSError, ValueError) as ex:
-		print("WARNING: could not save test pack timings: %s" % ex, file=sys.stderr)
+		return name, started, duration, counts
+
+	if len(packs) == 1 or jobs == 1:
+		records = [run(name, jobs, None) for name in packs]
+	else:
+		with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=min(len(packs), jobs)) as pool:
+			barrier = Path(tmp) / "other-packs"
+			barrier.touch()
+			shared = "integration" in packs
+			default_jobs = max(1, jobs // 3) if shared else jobs
+			futures = [pool.submit(run, "smoke", None, None), pool.submit(run, "default", default_jobs, None)]
+			if shared:
+				futures.append(pool.submit(run, "integration", jobs - default_jobs, barrier))
+			try:
+				records = [f.result() for f in futures[:2]]
+				barrier.unlink()
+				records.extend(f.result() for f in futures[2:])
+			finally:
+				cancel.set()
+	failed = any(row[3]["FAIL"] for row in records)
+	if not any(os.environ.get(key, "").lower() in ("1", "true", "yes") for key in ("CI", "GITHUB_ACTIONS")):
+		try:
+			record_timings(records)
+		except (OSError, ValueError) as ex:
+			print("WARNING: could not save test pack timings: %s" % ex, file=sys.stderr)
 	return int(failed)
 
 
 if __name__ == "__main__":
+	pc.on_stop_signals(lambda signum, frame: sys.exit(128 + signum))
 	sys.exit(main(sys.argv[1:]))

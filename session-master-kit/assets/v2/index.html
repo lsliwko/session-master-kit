@@ -822,7 +822,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <div class="alert alert-danger mt-2 mb-0" x-show="modal.error" x-text="modal.error"></div>
     </div>
     <div class="modal-footer" x-show="canWrite(modal.question)">
-      <button class="btn btn-outline-danger" x-show="modal.question.turn !== 'closed'" :disabled="busy || !!modal.answer.trim()" @click="sendQuestion(true)">Close question</button>
+      <button class="btn btn-outline-danger" x-show="modal.question.open || modal.question.turn === 'answered'" :disabled="busy || !!modal.answer.trim()" @click="sendQuestion(true)">Close question</button>
       <button class="btn btn-primary" :disabled="busy || !modal.answer.trim()" @click="sendQuestion()"
               x-text="modal.question.open ? 'Submit answer' : modal.question.turn === 'closed' ? 'Reopen and send' : 'Send follow-up'"></button></div>
     <div class="modal-footer" x-show="modal.question.open && modal.question.approval">

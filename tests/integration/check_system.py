@@ -31,7 +31,8 @@ def _c_process_table():
 
 def _c_platform_check():
 	"""`master.py platform-check` (locks, process table, keep-awake) exits 0 on this OS."""
-	rc, out = run([sys.executable, "-I", os.path.join(KIT, "master.py"), "platform-check"], env=env_for(temp_project()), timeout=90)
+	proj = temp_project()
+	rc, out = run([sys.executable, "-I", os.path.join(proj, "session-master-kit", "master.py"), "platform-check"], env=env_for(proj), timeout=90)
 	assert rc == 0, "platform-check rc=%d %s" % (rc, out[-300:])
 	return out.strip().splitlines()[-1][:100] if out.strip() else "ok"
 
@@ -61,8 +62,12 @@ def _c_index_watch():
 	try:
 		rc, out = run([sys.executable, "-I", script, "start", "--every", "30"], env=env, cwd=proj)
 		assert rc == 0, "start rc=%d %s" % (rc, out[-200:])
-		time.sleep(1.5)
-		rc, out = run([sys.executable, "-I", script, "status"], env=env, cwd=proj)
+		deadline = time.monotonic() + 10
+		while True:
+			rc, out = run([sys.executable, "-I", script, "status"], env=env, cwd=proj)
+			if "running pid" in out or time.monotonic() >= deadline:
+				break
+			time.sleep(0.1)
 		assert rc == 0 and "running pid" in out, "status: " + out[-200:]
 		pid = int(out.split("running pid")[1].split(",")[0])
 		return out.strip()[:100]
@@ -103,8 +108,7 @@ def _c_windows():
 def _c_system_optimisations():
 	"""Real system calls of platform_optimise on a temporary folder: macOS tmutil exclusion, Windows not-content-indexed attribute (set, read, clear), disk_free everywhere."""
 	import tempfile
-	import kit_loader
-	po = kit_loader.load("smk_platform_optimise_it", os.path.join(KIT, "platform_optimise.py"))
+	po = sys.modules["smk_kit_loader"].load("smk_platform_optimise_it", os.path.join(KIT, "platform_optimise.py"))
 	free, total = po.disk_free(TMP)
 	assert 0 < free <= total, "disk_free %r/%r" % (free, total)
 	be = po.Backend()
@@ -114,7 +118,9 @@ def _c_system_optimisations():
 	folder = tempfile.mkdtemp(prefix="smk-optimise-", dir=home if be.backup_supported() else None)	# the default temp folder of macOS is excluded already
 	try:
 		if be.backup_supported():
-			assert not be.backup_excluded(folder), "new folder already excluded"
+			if be.backup_excluded(folder):
+				assert be.backup_excluded(home), "new folder already excluded under an included home"
+				raise Skip("disk_free ok, temporary home already excluded from Time Machine")
 			be.backup_exclude(folder)
 			assert be.backup_excluded(folder), "exclusion not visible"
 			be.backup_include(folder)

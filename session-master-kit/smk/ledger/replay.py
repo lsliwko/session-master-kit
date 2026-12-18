@@ -16,7 +16,7 @@ def question_threads(events):
 	"""Return messages, topic and turn by Q number. Edits advance the revision without adding a message."""
 	threads, raw_answers = {}, {}
 	answers = _answer_records(events)
-	for ev in events:
+	for order, ev in enumerate(events):
 		if ev.get("kind") != "q" or not str(ev.get("id")).isdigit():
 			continue
 		n, action = int(ev["id"]), ev.get("event")
@@ -80,8 +80,11 @@ def question_threads(events):
 			thread["turn"] = "author"
 		elif action in ("ask", "followup") or (action == "answer" and thread["starter"] == "author"):
 			thread["turn"] = "master"
+		elif action == "reply":
+			thread["turn"] = "answered"
+			thread["reply_order"] = order
 		else:
-			thread["turn"] = "answered" if action == "reply" else "closed"
+			thread["turn"] = "closed"
 	return threads
 
 

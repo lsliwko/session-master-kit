@@ -283,7 +283,7 @@ def _check_turn(ev, threads):
 	thread = threads.get(n)
 	action = ev["event"]
 	author_started = thread and thread["starter"] == "author"
-	allowed = {"reply": ("master",), "followup": ("author", "answered", "closed"), "close": ("author", "answered"),
+	allowed = {"reply": ("master",), "followup": ("master", "author", "answered", "closed"), "close": ("author", "answered"),
 	           "reopen": ("closed",), "answer": ("author",)}
 	if author_started:
 		allowed["reopen"] = ("answered", "closed")

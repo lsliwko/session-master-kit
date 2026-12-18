@@ -41,7 +41,8 @@ def report():
 def benchmark():
 	"""Run both sides on the checkout to test hits, counts and timings without speed gates."""
 	script = Path(itlib.ROOT) / "benchmark/compare.py"
-	code, out = itlib.run([sys.executable, "-I", str(script), itlib.KIT, itlib.KIT, "--repeats", "2"], cwd=itlib.TMP)
+	kit = str(Path(itlib.temp_project()) / "session-master-kit")
+	code, out = itlib.run([sys.executable, "-I", str(script), kit, kit, "--repeats", "2"], cwd=itlib.TMP)
 	assert not code, out
 	data = json.loads(out)
 	for name in ("baseline", "current"):

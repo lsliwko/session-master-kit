@@ -60,7 +60,7 @@ def _register_quota_checks():
 
 def _c_claude_allowance():
 	"""statusline.py (real script, sample JSON) writes the state file and provider_quota reads it as the Claude allowance."""
-	sl = os.path.join(KIT, "statusline.py")
+	sl = os.path.join(temp_project(), "session-master-kit", "statusline.py")
 	if not os.path.isfile(sl):
 		raise Skip("statusline.py missing")
 	_P, PQ = modules()

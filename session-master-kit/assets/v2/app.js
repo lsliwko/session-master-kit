@@ -1193,7 +1193,7 @@ document.addEventListener('alpine:init', function () {
           if (document.activeElement === document.body) button.focus({ preventScroll: true });
         });
       },
-      canWrite(q) { return (q.open && !q.approval) || (q.starter === 'author' && q.turn !== 'master'); },
+      canWrite(q) { return q.open ? !q.approval : q.starter === 'author'; },
       /** Share a saved bookmark between the list and any open dialog without touching its draft. */
       async toggleQuestionBookmark(q) {
         if (this.busy || !q.can_bookmark) return;
@@ -1286,8 +1286,16 @@ document.addEventListener('alpine:init', function () {
         const revision = q.revision;
         if (close && q.open) return this.openClose('question', q.id, q.title);
         if (close) return this.submitModal('POST', '/questions/' + q.id + '/close', { revision });
-        if (q.open) return this.submitModal('POST', '/questions/' + q.id + '/answer', { answer: text, revision });
-        return this.submitModal('POST', '/questions/' + q.id + '/followup', { text, revision });
+        m.error = '';
+        const saved = q.open
+          ? await this.act('POST', '/questions/' + q.id + '/answer', { answer: text, revision })
+          : await this.act('POST', '/questions/' + q.id + '/followup', { text, revision });
+        if (!saved || this.modal !== m) return;
+        if (q.starter !== 'author') return this.closeModal();
+        if (m.answer === text) m.answer = '';
+        this.busy = true;
+        try { await this.refreshQuestion(true); }
+        finally { this.busy = false; }
       },
       questionPictureUrl(picture) {
         return API + '/questions/' + this.modal.question.id + '/pictures/' + picture.index;

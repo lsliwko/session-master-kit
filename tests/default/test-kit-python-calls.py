@@ -4,7 +4,7 @@
 command without a `sleep` binary.
 Usage: python3 -I test-kit-python-calls.py [KIT_ROOT]"""
 import atexit
-import importlib.util, os, shutil, subprocess, sys, tempfile, time, unittest
+import importlib.util, io, os, shutil, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -52,7 +52,7 @@ class CommandLines(unittest.TestCase):
 
 
 class IndexWatchAlive(unittest.TestCase):
-	"""index-watch.py alive(): /proc/PID/cmdline decides on Linux."""
+	"""Watcher liveness uses the process command line on Linux."""
 
 	@classmethod
 	def setUpClass(cls):
@@ -62,21 +62,14 @@ class IndexWatchAlive(unittest.TestCase):
 
 	def test_proc_cmdline_without_ps(self):
 		"""A /proc cmdline naming this index-watch.py is alive, the watcher of another kit and another program are not; `ps` is never run."""
-		real_open = open
-
-		def fake_open(path, *a, **k):
-			"""Serve /proc/<pid>/cmdline from a temp file."""
-			if str(path).startswith("/proc/") and str(path).endswith("/cmdline"):
-				p = os.path.join(TMP, "cmdline")
-				return real_open(p, *a, **k)
-			return real_open(path, *a, **k)
-		own = tkit.kit_path("index-watch", folder=KIT).encode()
-		for text, want in ((b"python3\0-I\0" + own + b"\0run\0", True), (b"python3\0-I\0/x/index-watch.py\0run\0", False), (b"sleep\0600\0", False)):
-			with real_open(os.path.join(TMP, "cmdline"), "wb") as f:
-				f.write(text)
-			with mock.patch.object(self.W.os, "kill"), mock.patch("builtins.open", fake_open), \
+		pc = self.W.PC
+		own = self.W.SCRIPT.encode()
+		for text, want in ((b"python3\0-I\0" + own + b"\0run\0", True),
+		                   (b"python3\0-I\0/x/index-watch.py\0run\0", False), (b"sleep\0" + b"600\0", False)):
+			with mock.patch.object(pc, "pid_alive", return_value=True), \
+			     mock.patch.object(pc, "open", return_value=io.BytesIO(text), create=True), \
 			     mock.patch.object(self.W.subprocess, "run", side_effect=AssertionError("ps called")):
-				self.assertEqual(self.W.alive(os.getpid()), want)
+				self.assertEqual(self.W.alive(42), want)
 
 	def test_dead_pid(self):
 		"""A pid that does not exist is not alive."""

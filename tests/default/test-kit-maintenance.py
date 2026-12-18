@@ -485,7 +485,7 @@ def watcher(**change):
 ok(health() == "health   nothing to do" and not os.path.exists(WSTATE), "no watcher is started in a project that uses none")
 watcher(pid=os.getpid(), every=3600, started=NOW - 60)
 ok(health() == "health   nothing to do" and watcher()["pid"] == os.getpid(), "the state of another tool's watcher starts nothing")
-watcher(mono=time.monotonic())	# written by this kit's watcher; the pid belongs to another program now
+watcher(pid=None, stopped=False, mono=time.monotonic())
 before = snapshot()
 out = health("--dry-run")
 ok("would start the index watcher (it was not running)" in out and snapshot() == before, "dead watcher, dry run", out)

@@ -1,0 +1,33 @@
+# Running the test packs
+
+Use `./tests.sh --smoke` or `tests.bat --smoke` for the fast CI checks. The default launcher runs smoke and default. Add `--integration` to include the manual checks. Both launchers accept `--pack NAME` for one pack and `--jobs N` for the Python test workers. For example, run `./tests.sh --integration --jobs 8` on an eight-thread machine.
+
+The default budget follows available CPUs and process affinity, capped at 12 on Unix and 8 on Windows. Use a lower number on a busy machine. With one worker the packs run in sequence. With multiple workers smoke can run alongside the file tests. When both larger packs run, default gets a third of the slots (at least one) and integration gets the remainder. The shell checks and smoke have their own lightweight supervisors. Integration waits for both other packs before starting the checks in `SOLO`. The parent writes pack history once, in selection order.
+
+On a shared Unix host set `SMK_TEST_MAX_LOAD` to a positive one-minute load threshold to hold new test starts while the host is busy. Running checks finish normally. The wait counts toward the outer pack timeout.
+
+## Repeat a result
+
+- `python3 -I tests/integration/run.py --list` prints the public names.
+- `python3 -I tests/integration/run.py --jobs 1 --only project_layouts,hook_providers,ledger_equal --json` runs the comparisons in sequence. Supply a local reference checkout in `SMK_OLD_KIT`. Set `SMK_REFERENCE_KIT` for the dashboard comparison. Use the same reference and project for both runs.
+- `python3 -I tests/run-parallel.py --jobs 2 --only test-kit-doc-search.py,test-kit-search-mcp.py` runs selected default files. Use `--windows` on Windows. Use `--pack default` on the launcher to include the shell checks on Unix.
+- Compare integration JSON by name and status, and default logs by file and status. Text results arrive as each unit completes. A failing part fails the entire check or file. The JSON order follows discovery. An explicit integration timeout applies to each independent worker invocation.
+
+Each independent check runs with private home, temporary files and state. Browser topic results share a single browser visit per mode. Layout comparisons keep their original command sequence within each layout. Each ledger replay keeps all writes in order, snapshots the files and then executes all reads. The parent compares the two full replays. Keep checks with tight wall-clock assertions or a contiguous port range in `tests/integration/run.py`'s `SOLO` map with a reason. Reserve ephemeral loopback ports with `kit.free_port()`. Keep waits for negative assertions long enough to observe the condition.
+
+## Update the schedule
+
+The runners use measured seconds in `tests/timings.json` as hints. To refresh them, capture complete text logs with one worker per pack, run `python3 -I tests/save-timings.py DEFAULT_LOG INTEGRATION_LOG` and review its JSON before replacing the timing file. A single combined text log works too. Missing estimates leave checks enabled. Only output from passing checks is used. Keep the file free of machine paths and test details.
+
+For an independent unittest file, register its part count in `SHARDS` and set `load_tests = tkit.load_shard` before the unittest entry point. Verify that the union of the parts has exactly the original cases, including skips. Keep dependent steps in the same part. The serial file runner ignores sharding.
+
+## Release precheck
+
+Use the same immutable candidate on each device. Give each device its own writable temporary directory, working copy, state and logs. Limit the pool to that device's capacity. Two guests on one host share its resource limit. Keep them sequential if they use the same device lock.
+
+1. Start the local `./tests.sh --integration`, an independent Linux coverage run and a Windows `tests.bat --smoke` run together. Keep any additional platform checks required for the release. A local-only run can use `bash tests/coverage.sh --jobs 8 --min 85 --modules all` to run all three packs under coverage. Avoid concurrent full runs on one machine because the timing checks require an idle machine.
+2. Coverage uses an existing Coverage.py interpreter from `SMK_COVERAGE` or PATH. The wrapper creates a private temporary Python environment without pip, starts coverage in each subprocess and combines the data after all workers exit. Missing coverage prints a skip notice. For a custom command put its own worker flags after `--`. A time limit, missing result, failed combine or below-threshold row requires investigation.
+3. Wait for every leg and inspect its summary and skips before accepting the candidate. Keep coverage totals and module rows with the per-device test logs. Repeat failed checks with one worker and the same fixtures.
+
+For matching pack lists on multiple devices, `python3 -I tests/preflight.py run --out RESULTS --pack smoke --pack default --jobs 4 --device-runner '["REMOTE_WRAPPER","linux"]' --device-runner '["REMOTE_WRAPPER","windows"]'` starts one independent lane per wrapper alongside local checks. Replace the example prefixes with trusted commands. Each receives one extra pack name and must relay the target's pack summary and exit code. Exit 77 means unavailable. Each lane has its own logs and receipts. The legacy `--runner` may share the local device and runs sequentially. Resume reuses verified local passes only.
+

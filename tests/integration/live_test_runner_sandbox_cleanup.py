@@ -1,5 +1,6 @@
 """Live scenarios for test-kit-parallel-test-runner.py. Run via integration/run.py."""
 import os
+from pathlib import Path
 import sys
 import unittest
 
@@ -19,7 +20,7 @@ class Parallel(base.Parallel):
 		"""Add the hanging child only in the timeout and signal tests."""
 		super().setUp()
 		with open(os.path.join(self.kit, "tests", "c-hang.py"), "w") as f:
-			f.write("import time\ntime.sleep(60)\n")
+			f.write("import time\nprint('ready', flush=True)\ntime.sleep(60)\n")
 
 	def test_pass_fail_timeout_and_cleanup(self):
 		"""Exit codes and output are kept, a hang is killed with rc 124, the sandbox root is empty after each file, results land in --out."""
@@ -51,10 +52,13 @@ class Parallel(base.Parallel):
 		p = subprocess.Popen([sys.executable, "-I", os.path.join(HERE, "run-parallel.py"), "--kit", self.kit, "--suite", suite], env=env,
 		                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 		for _ in range(100):
-			if [d for d in os.listdir(self.tmp) if d.startswith("smkt-")]:
+			if any(b"ready" in log.read_bytes() for log in Path(self.tmp).glob("smkt-*/w*/out.txt")):
 				break
 			time.sleep(0.1)
-		time.sleep(1)
+		else:
+			p.terminate()
+			p.communicate(timeout=30)
+			self.fail("hanging child never started")
 		p.send_signal(signal.SIGTERM)
 		p.communicate(timeout=30)
 		self.assertEqual(os.listdir(self.tmp), [])

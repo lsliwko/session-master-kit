@@ -90,7 +90,8 @@ def _collect_questions_detail(dependencies=None):
 			                             bookmarked=thread["bookmarked"], exchange_count=thread["exchange_count"],
 			                             **({"decision_export": thread["decision_export"]} if "decision_export" in thread else {}),
 			                             has_pictures=next(ledger.q_picture_entries(block), None) is not None))
-		for block in reversed(answered + list(author.values())):
+		by_reply = sorted(author, key=lambda n: threads[n].get("reply_order", -1) if threads[n]["turn"] == "answered" else -1)
+		for block in reversed(answered + [author[n] for n in by_reply]):
 			n = shared.ledger.q_num(block)
 			thread = threads[n]
 			other.append({"id": n, "project": shared.ledger.q_field(block, "Project") or shared.P.home_project_name(shared.M.PROJECT, shared.M.CONFIG),

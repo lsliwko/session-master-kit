@@ -1,5 +1,6 @@
 """Local developer checks, installed kit verification and release-note drafts."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -133,15 +134,26 @@ def run(args):
 	out = args.out.resolve()
 	if ROOT == out or ROOT in out.parents or args.timeout < 1:
 		raise ValueError("use a results directory outside the checkout and a positive timeout")
-	runner = json.loads(args.runner) if args.runner is not None else None
-	if args.runner is not None and not (isinstance(runner, list) and runner and all(isinstance(x, str) and x for x in runner)):
-		raise ValueError("--runner needs a nonempty JSON array of command arguments")
+	def prefix(raw):
+		"""Require an argument vector, never a shell command."""
+		argv = json.loads(raw)
+		if not (isinstance(argv, list) and argv and all(isinstance(x, str) and x for x in argv)):
+			raise ValueError("runner needs a nonempty JSON array of command arguments")
+		return argv
+
+	runner = prefix(args.runner) if args.runner is not None else None
+	devices = [prefix(raw) for raw in getattr(args, "device_runner", [])]
+	jobs = getattr(args, "jobs", None)
+	if jobs is not None and not 1 <= jobs <= 99:
+		raise ValueError("--jobs must be between 1 and 99")
 	out.mkdir(parents=True, exist_ok=True)
 	key = fingerprint(ROOT)
-	failed = False
-	for pack in dict.fromkeys(args.pack or ["smoke", "default"]):
-		for external in ([False, True] if runner else [False]):
-			name = ("external-" if external else "") + pack
+	def lane(label, command):
+		"""Serialize packs on one target. The legacy runner may share the local device."""
+		failed = False
+		for pack in dict.fromkeys(args.pack or ["smoke", "default"]):
+			external = command is not None
+			name = label + pack
 			log, receipt = out / (name + ".log"), out / (name + ".json")
 			reusable = not external and pack != "integration"
 			if args.resume and reusable and receipt.exists() and log.exists():
@@ -153,7 +165,9 @@ def run(args):
 					print("PASS", name, "(resumed)", log)
 					continue
 			receipt.unlink(missing_ok=True)
-			argv = runner + [pack] if external else [sys.executable, "-I", "tests/run-packs.py", "--pack", pack]
+			argv = command + [pack] if external else [sys.executable, "-I", "tests/run-packs.py", "--pack", pack]
+			if jobs and not external:
+				argv += ["--jobs", str(jobs)]
 			code = execute(argv, log, args.timeout)
 			status = result(pack, log, code, external)
 			if fingerprint(ROOT) != key:
@@ -162,7 +176,16 @@ def run(args):
 			receipt.write_text(json.dumps(record) + "\n", encoding="utf-8")
 			print(status, name, "exit", code, log, flush=True)
 			failed |= status == "FAIL"
-	if not runner:
+		return failed
+
+	with ThreadPoolExecutor(max_workers=max(1, len(devices))) as pool:
+		pending = [pool.submit(lane, "device-%d-" % i, cmd) for i, cmd in enumerate(devices, 1)]
+		failed = lane("", None)
+		if runner:
+			failed |= lane("external-", runner)
+		for future in pending:
+			failed |= future.result()
+	if not runner and not devices:
 		print("SKIP external runner (none configured)")
 	return int(failed)
 
@@ -176,6 +199,8 @@ def main():
 	checks.add_argument("--pack", choices=PACKS, action="append")
 	checks.add_argument("--resume", action="store_true")
 	checks.add_argument("--runner", help="trusted JSON argv prefix, receives the pack name")
+	checks.add_argument("--device-runner", action="append", default=[], help="independent device argv prefix (JSON), repeat once per device")
+	checks.add_argument("--jobs", type=int, help="local worker budget")
 	checks.add_argument("--timeout", type=int, default=1800)
 	check = sub.add_parser("verify")
 	check.add_argument("installed", type=Path)

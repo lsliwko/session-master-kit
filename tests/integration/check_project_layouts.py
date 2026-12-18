@@ -279,16 +279,17 @@ def kit_folder(root):
 KINDS = ["default", "configured", "json5", "old", "broken", "several", "env", "outside", "spaces", "taken", "worktree", "readonly"]
 
 
-def _check():
+def _check(kinds=KINDS):
 	"""Integration check: this kit and the released flat kit (as for the update check) give the same results on all layouts."""
 	from check_update_package import _old_root
 	lines = []
-	total = compare(kit_folder(_old_root()), KINDS, lines.append)
+	total = compare(kit_folder(_old_root()), kinds, lines.append)
 	assert not total, "\n".join(lines)
 	return "%d layouts, %d commands each, state folders identical to the released kit" % (len(KINDS), len(STEPS))
 
 
 _run = _wrap(_check)
+_run.shards = {kind: _wrap(lambda k=kind: _check([k])) for kind in KINDS}
 _run.time_limit = 900 if os.name == "nt" else 400	# twelve layouts of 38 commands with two kits
 CHECKS = [("project_layouts", _run)]
 

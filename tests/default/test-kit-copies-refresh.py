@@ -818,5 +818,8 @@ class Commands(unittest.TestCase):
 		self.assertIn("copy-refresh JOB", run("help", "copy-refresh")[1])
 
 
+load_tests = tkit.load_shard
+
+
 if __name__ == "__main__":
 	unittest.main(verbosity=2)

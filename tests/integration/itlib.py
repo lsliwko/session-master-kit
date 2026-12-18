@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
@@ -19,6 +20,7 @@ TMP = tempfile.mkdtemp(prefix="kit-integration-")
 STATE = os.path.join(TMP, "state")
 os.makedirs(STATE, exist_ok=True)
 PROCS = []
+STOP = threading.Event()
 PROJECT = ROOT
 CONFIG = {}
 
@@ -77,7 +79,7 @@ def temp_project(name="proj"):
 	proj = os.path.join(TMP, name)
 	if not os.path.isdir(proj):
 		os.makedirs(proj)
-		tkit.copy_kit(os.path.join(proj, "session-master-kit"), KIT, skip=("__pycache__", ".DS_Store", ))
+		tkit.copy_kit(os.path.join(proj, "session-master-kit"), KIT, skip=("__pycache__", ".state", ".DS_Store"))
 	return proj
 
 

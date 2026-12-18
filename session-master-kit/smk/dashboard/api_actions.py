@@ -121,7 +121,7 @@ def post_question_action(_ctx, body, qid, action):
 			raise api_core.ApiError(400, "bad_request", "Provide the current revision and optionally auto as on or off")
 		return api_core._result(*actions_questions._question_write("export", q["id"], revision=rev, auto=body.get("auto")))
 	if q["starter"] == "author":
-		if action == "followup" and q["turn"] in ("author", "answered", "closed") and not set(body) - {"text", "revision"}:
+		if action == "followup" and not set(body) - {"text", "revision"}:
 			return api_core._result(*actions_questions._question_write(action, q["id"], body.get("text"), revision=rev))
 		if action == "close" and q["turn"] == "answered" and not set(body) - {"revision"}:
 			return api_core._result(*actions_questions._question_write(action, q["id"], revision=rev))

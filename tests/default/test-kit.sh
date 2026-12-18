@@ -3,7 +3,7 @@
 # platform helpers (locks, process table, session-procs.py), Windows code paths (mock), no names.
 # Usage: tests/default/test-kit.sh [--summary] [--jobs N] [KIT_FOLDER|ZIP]   (default: the folder above tests/)   (touches nothing outside its temp folder; Linux: also runs in Docker)
 #   --summary: print only FAIL lines (with every failed check and the last 20 lines of the output above), per-test-file totals and one final count line.
-#   --jobs N: run the Python files in N isolated sandboxes (default: up to 6). One worker runs after the shell checks.
+#   --jobs N: run the Python files in N isolated sandboxes (default: device budget). One worker runs after the shell checks.
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 ARGS=()
 SUMMARY=0

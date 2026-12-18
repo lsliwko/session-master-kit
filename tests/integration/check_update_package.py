@@ -10,11 +10,10 @@ import shutil
 import subprocess
 import sys
 import tarfile
-from itlib import Skip, TMP, ROOT, wrap
+from itlib import Skip, TMP, ROOT, temp_project, wrap
 
 RELEASE_COMMIT = "87a8097"	# 11.9.0, the last flat layout
 GIT_REPO = os.environ.get("SMK_GIT_REPO") or ROOT
-NEW = ROOT
 KILLS = (1, 3, 40, 60, 66, 70, 75)	# os.replace calls after which the install is killed
 
 
@@ -36,6 +35,7 @@ def _old_root():
 def _update_package():
 	"""Run all update checks; raise AssertionError naming the failed ones."""
 	OLD = _old_root()
+	NEW = temp_project("source")
 	T = os.path.join(TMP, "update-package")
 	os.makedirs(T + "/home")
 	ENV = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_", "SESSION_MASTER", "MASTER_"))}

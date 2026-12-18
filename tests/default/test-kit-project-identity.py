@@ -3,9 +3,7 @@
 State folder: owner file, moved project, damaged owner file, parallel claims, shared configured folder, git worktree. Processes: jobs, busy
 rules, sessions, keep-awake and the index watcher of the other project are left alone.
 Usage: python3 test-kit-project-identity.py [KIT_PROJECT_ROOT] (any OS, Python 3.8+, stdlib only)"""
-import contextlib
 import importlib.util
-import io
 import json
 import os
 import shutil
@@ -373,12 +371,15 @@ class RecordedProcesses(unittest.TestCase):
 		with mock.patch.dict(os.environ, {"SESSION_MASTER_DIR": os.path.join(T, "state-watch"), "SESSION_MASTER_PROJECT_DIR": A}):
 			watch = load("identity_watch", os.path.join(A, "session-master-kit", "index-watch.py"))
 		other = child(T, os.path.join(B, "session-master-kit", "index-watch.py"), "run")
-		own = child(T, os.path.join(A, "session-master-kit", "index-watch.py"), "run")
-		self.assertEqual([watch.alive(p.pid) for p in (other, own)], [False, True])
-		put(watch.STATE, {"pid": other.pid})
-		with contextlib.redirect_stdout(io.StringIO()) as out:
+		with mock.patch.object(watch.PC, "command_line_of", return_value="python -I " + watch.SCRIPT + " run"):
+			self.assertTrue(watch.alive(other.pid))
+		with mock.patch.object(watch.PC, "command_line_of", return_value="python -I " + os.path.join(B, "session-master-kit", "index-watch.py") + " run"), \
+		     mock.patch.object(watch.PC, "stop_process_wait") as stop:
+			self.assertFalse(watch.alive(other.pid))
+			put(watch.STATE, {"pid": other.pid})
 			watch.cmd_stop(type("A", (), {"restart": False}))
-		self.assertIn("not running", out.getvalue())
+			self.assertIsNone(get(watch.STATE)["pid"])
+			stop.assert_not_called()
 		self.assertIsNone(other.poll())
 
 	def test_stale_keep_awake_records(self):

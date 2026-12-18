@@ -7,12 +7,13 @@ sequence of write commands (tasks, questions, answers, tokens, pauses, blocks, r
 then the read commands (lists, shows, histories, statistics, reports) run, and the state trees (ledger, views, chats) are compared.
 Times, process ids and temporary names are normalised as in check_project_layouts.
 """
+from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 import random
 import re
 import sys
 import tempfile
-import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -87,12 +88,12 @@ def _run_one(kind_dir, kit_src, cmds, result):
 	for sub in ("root", "w/other", "w/proj/docs"):
 		p = os.path.join(kind_dir, sub)
 		if os.path.isdir(p):
-			trees[sub] = {k: _DUR.sub("<dur>", v.decode("utf-8", "replace")).encode("utf-8") for k, v in L.tree(p, kind_dir).items()}
+			trees[sub] = {k: _DUR.sub("<dur>", v.decode("utf-8", "replace")) for k, v in L.tree(p, kind_dir).items()}
 	events = 0
 	for sub in trees.values():
 		for rel, data in sub.items():
 			if rel.endswith("ledger.jsonl"):
-				events += data.count(b"\n")
+				events += data.count("\n")
 	result["failed"] = [(c, e[:80]) for c, rc, o, e in out if rc]
 	result.update(out=out, trees=trees, events=events)
 
@@ -107,51 +108,66 @@ def _where(a, b):
 	return "at %d\n  old: %r\n  new: %r" % (i, a[max(0, i - 60):i + 120], b[max(0, i - 60):i + 120])
 
 
-def compare(old_kit, say=print, count=COMMANDS):
-	"""Run the sequence with both kits (side by side); return the number of differences."""
-	cmds = sequence(count=count)
+def _side(src, count=COMMANDS):
+	"""One independent replay. Preserve every write dependency and snapshot before the read pass."""
+	import subprocess
 	with tempfile.TemporaryDirectory(prefix="smk-led-") as tmp:
-		tmp = os.path.realpath(tmp)
-		res = {"old": {}, "new": {}}
-		threads = []
-		for label, src in (("old", old_kit), ("new", NEW)):
-			base = os.path.join(tmp, label)
-			os.makedirs(base)
-			t = threading.Thread(target=_run_one, args=(base, src, cmds, res[label]))
-			t.start()
-			threads.append(t)
-		for t in threads:
-			t.join()
-		# the read commands run in a second pass, after the counts of the first one are known
-		tail = reads(max(4, int(count * 0.12)))
-		for label, src in (("old", old_kit), ("new", NEW)):
-			base = os.path.join(tmp, label)
-			proj, extras = os.path.join(base, "w", "proj"), {"SESSION_MASTER_STATE_ROOT": os.path.join(base, "root")}
-			import subprocess
-			env = L.env_for(base, extras)
-			for args in tail:
-				r = subprocess.run([sys.executable, "-I", os.path.join(proj, "session-master-kit", "master.py")] + args,
-				                   cwd=proj, env=env, text=True, capture_output=True, timeout=120, errors="replace")
-				res[label]["out"].append((" ".join(args), r.returncode, _n(r.stdout, base), _n(L.trace_end(r.stderr), base)))
-		diffs = []
-		for a, b in zip(res["old"]["out"], res["new"]["out"]):
-			if a[1:] != b[1:]:
-				diffs.append("command %s: exit %s/%s out %s\n  err %s" % (a[0], a[1], b[1], _where(a[2], b[2]), _where(a[3], b[3])))
-		for sub in sorted(set(res["old"]["trees"]) | set(res["new"]["trees"])):
-			fo, fn = res["old"]["trees"].get(sub, {}), res["new"]["trees"].get(sub, {})
-			for rel in sorted(set(fo) | set(fn)):
-				if rel.startswith(("pycache/", ".state/")) or rel.endswith(".views.json"):	# the views file holds hashes of views that carry times
-					continue
-				if fo.get(rel) != fn.get(rel):
-					diffs.append("file %s/%s: %s" % (sub, rel, "only old" if rel not in fn else "only new" if rel not in fo else "differs " + _where(fo[rel], fn[rel])))
-		events = res["new"]["events"]
-		say("%s ledger equal: %d commands, %d events, %d differences" % ("PASS" if not diffs else "FAIL", len(res["new"]["out"]), events, len(diffs)))
-		if events < MIN_EVENTS:
-			diffs.append("only %d events (need %d): raise COMMANDS" % (events, MIN_EVENTS))
-		for d in diffs[:12]:
-			say("    " + d.replace("\n", "\n    "))
-		L.unreadonly(tmp)
+		base = os.path.realpath(tmp)
+		result = {}
+		_run_one(base, src, sequence(count=count), result)
+		proj = os.path.join(base, "w", "proj")
+		env = L.env_for(base, {"SESSION_MASTER_STATE_ROOT": os.path.join(base, "root")})
+		for args in reads(max(4, int(count * 0.12))):
+			r = subprocess.run([sys.executable, "-I", os.path.join(proj, "session-master-kit", "master.py")] + args,
+			                   cwd=proj, env=env, text=True, capture_output=True, timeout=120, errors="replace")
+			result["out"].append((" ".join(args), r.returncode, _n(r.stdout, base), _n(L.trace_end(r.stderr), base)))
+		return result
+
+
+def compare(old_kit, say=print, count=COMMANDS):
+	"""Run both standalone replays and propagate errors from either one."""
+	with ThreadPoolExecutor(2) as pool:
+		old = pool.submit(_side, old_kit, count)
+		new = pool.submit(_side, NEW, count)
+		return _differences({"old": old.result(), "new": new.result()}, say)
+
+
+def _differences(res, say):
+	"""Compare every command, state file and the minimum event count."""
+	diffs = []
+	if len(res["old"]["out"]) != len(res["new"]["out"]):
+		diffs.append("different command counts")
+	for a, b in zip(res["old"]["out"], res["new"]["out"]):
+		if a[1:] != b[1:]:
+			diffs.append("command %s: exit %s/%s out %s\n  err %s" % (a[0], a[1], b[1], _where(a[2], b[2]), _where(a[3], b[3])))
+	for sub in sorted(set(res["old"]["trees"]) | set(res["new"]["trees"])):
+		fo, fn = res["old"]["trees"].get(sub, {}), res["new"]["trees"].get(sub, {})
+		for rel in sorted(set(fo) | set(fn)):
+			if rel.startswith(("pycache/", ".state/")) or rel.endswith(".views.json"):	# the views file holds hashes of views that carry times
+				continue
+			if fo.get(rel) != fn.get(rel):
+				diffs.append("file %s/%s: %s" % (sub, rel, "only old" if rel not in fn else "only new" if rel not in fo else "differs " + _where(fo[rel], fn[rel])))
+	events = res["new"]["events"]
+	if events < MIN_EVENTS:
+		diffs.append("only %d events (need %d): raise COMMANDS" % (events, MIN_EVENTS))
+	say("%s ledger equal: %d commands, %d events, %d differences" % ("PASS" if not diffs else "FAIL", len(res["new"]["out"]), events, len(diffs)))
+	for d in diffs[:12]:
+		say("    " + d.replace("\n", "\n    "))
 	return len(diffs)
+
+
+def _shard(label):
+	"""Return the normalized replay for the parent comparison."""
+	from check_update_package import _old_root
+	old = L.kit_folder(_old_root())
+	return json.dumps(_side(old if label == "old" else NEW))
+
+
+def _merge(parts):
+	"""Reconstruct the single public result after both replays have succeeded."""
+	lines = []
+	total = _differences({k: json.loads(v) for k, v in parts.items()}, lines.append)
+	return ("FAIL", "\n".join(lines)) if total else ("PASS", lines[0])
 
 
 def _check():
@@ -164,6 +180,8 @@ def _check():
 
 
 _run = _wrap(_check)
+_run.shards = {label: _wrap(lambda key=label: _shard(key)) for label in ("old", "new")}
+_run.merge = _merge
 _run.time_limit = 1500 if os.name == "nt" else 1200	# about 2800 commands with each kit, side by side
 CHECKS = [("ledger_equal", _run)]
 

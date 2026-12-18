@@ -145,5 +145,8 @@ class SearchWays(unittest.TestCase):
 			self.assertGreaterEqual(reads[name]["read_count"], 1, name)
 
 
+load_tests = tkit.load_shard
+
+
 if __name__ == "__main__":
 	unittest.main(argv=[sys.argv[0]])

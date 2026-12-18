@@ -344,5 +344,8 @@ class TestDriftAndNudge(Fx):
 		self.assertEqual(P.pop_antigravity_nudges(d, "s3"), ["legacy string"])
 
 
+load_tests = tkit.load_shard
+
+
 if __name__ == "__main__":
 	unittest.main()

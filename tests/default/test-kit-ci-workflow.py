@@ -68,18 +68,20 @@ class Workflow(unittest.TestCase):
 		"""Check defaults, both flags, failure propagation and removed arguments without starting nested test runs."""
 		packs = tkit.load_path("packs", ROOT / "tests" / "run-packs.py")
 		with patch.object(packs, "smoke", return_value=packs.Counter(PASS=1)) as smoke, \
-		     patch.object(packs, "suite", side_effect=lambda p: packs.Counter(FAIL=int(p == "default"))) as suite, \
+		     patch.dict(os.environ, CI="", GITHUB_ACTIONS=""), \
+		     patch.object(packs, "suite", side_effect=lambda p, **kw: packs.Counter(FAIL=int(p == "default"))) as suite, \
 		     patch.object(packs, "record_timings") as timings, \
 		     contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
 			self.assertEqual(packs.main([]), 1)
 			smoke.assert_called_once_with()
-			suite.assert_called_once_with("default")
+			self.assertEqual([c.args[0] for c in suite.call_args_list], ["default"])
 			self.assertIn("default: 0 PASS, 1 FAIL", out.getvalue())
 			suite.reset_mock()
 			self.assertEqual(packs.main(["--smoke"]), 0)
 			suite.assert_not_called()
-			self.assertEqual(packs.main(["--integration"]), 1)
-			self.assertEqual([c.args[0] for c in suite.call_args_list], ["default", "integration"])
+			self.assertEqual(packs.main(["--integration", "--jobs", "8"]), 1)
+			self.assertCountEqual([c.args[0] for c in suite.call_args_list], ["default", "integration"])
+			self.assertEqual(sum(c.kwargs["jobs"] for c in suite.call_args_list), 8)
 			for args in (["--short"], ["--long"], ["--sho"], ["--integration", "--smoke"]):
 				self.assertEqual(packs.main(args), 2)
 			self.assertIn("usage:", err.getvalue())
