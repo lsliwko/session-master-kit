@@ -115,7 +115,7 @@ def hard_message(ctx, hard, banner, prov, path=None):
 
 
 def retune_if_stale(now=None):
-	"""Recompute the tuned limits when the cached result is stale (cheap stat calls otherwise); sync Claude windows when configured.
+	"""Recompute the tuned limits when the cached result is stale (cheap stat calls otherwise); sync native compaction settings when configured.
 
 	Returns the new tuning document, or None when nothing was recomputed. Never raises.
 	"""
@@ -127,6 +127,10 @@ def retune_if_stale(now=None):
 		if target:
 			path = target if os.path.isabs(target) else os.path.join(PROJECT, target)
 			T.apply_claude_windows(path, T.claude_windows(doc, _FULL_CFG, P.saved_settings(STATE, _FULL_CFG), P, STATE), P.write_atomic)
+		target = T.compact_config(CFG)["gemini_settings"]
+		if target:
+			path = target if os.path.isabs(target) else os.path.join(PROJECT, target)
+			T.apply_gemini_windows(path, T.gemini_windows(doc, _FULL_CFG, P.saved_settings(STATE, _FULL_CFG)), P.write_atomic)
 		return doc
 	except Exception:
 		return None
@@ -421,13 +425,16 @@ def unread_inbox_notice(session_id=None):
 		return None
 	if len(posts) <= cur:
 		return None
-	unread = posts[cur:]
-	latest = unread[-1] if isinstance(unread[-1], dict) else {}
+	unread = [(i, p) for i, p in enumerate(posts[cur:], offset + cur + 1) if not p.get("handled")]
+	if not unread:
+		return None
+	first_id, last_id = unread[0][0], unread[-1][0]
+	latest = unread[-1][1]
 	sender = str(latest.get("from") or "unknown")
 	snip = " ".join(str(latest.get("text") or "").split())[:160]
 	return (
-		f'MASTER INBOX: {len(unread)} unread post(s) (#{offset + cur + 1}..#{offset + len(posts)}; latest from {sender}: "{snip}") '
-		f'— run `python3 -I session-master-kit/master.py inbox` to process & decide, then `master.py ack {offset + len(posts)}`.'
+		f'MASTER INBOX: {len(unread)} unread post(s) (#{first_id}..#{last_id}; latest from {sender}: "{snip}") '
+		f'— run `python3 -I session-master-kit/master.py inbox` to process & decide, then `master.py ack {last_id}`.'
 	)
 
 

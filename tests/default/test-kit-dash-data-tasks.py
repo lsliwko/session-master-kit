@@ -129,6 +129,16 @@ def test_api_task_loop_status_and_hints():
 		rows = {r["id"]: r for r in F.api("/panels/tasks", fresh=True)["task_loop"]["recurring"]}
 		assert (rows["kit-enhancements"]["state"], rows["kit-enhancements"]["task"], rows["off"]["state"]) == ("on", None, "off"), rows
 		assert rows["kit-enhancements"]["next_text"] == "now" and rows["off"]["next_text"] == "", rows
+		with open(os.path.join(F.STATE, "master.json"), encoding="utf-8") as f:
+			fence = json.load(f)["fence_token"]
+		recurring = os.path.join(F.STATE, "recurring-nudges.json")
+		failure = json.dumps({"entries": {"kit-enhancements": {"last_attempt": 100, "attempt_fence": fence,
+		                         "error": "BLOCKED (master lock)", "error_category": "master_lock", "failure_count": 2, "next_retry": 220}}})
+		with F.changed_files({recurring: failure}):
+			row = F.api("/panels/tasks", fresh=True)["task_loop"]["recurring"][0]
+			assert (row["last"], row["last_attempt"], row["failure_count"], row["error_category"], row["next_retry"]) == (None, 100, 2, "master_lock", 220), row
+			assert row["error"] == "BLOCKED (master lock)" and row["last_attempt_text"] and row["next_retry_text"] == "now", row
+			assert open(recurring, encoding="utf-8").read() == failure
 	with F.changed_files({config: json.dumps(dict(F.CONFIG, plugins={"disabled": ["task_progress"]}))}):
 		status = F.api("/panels/tasks", fresh=True)["task_loop"]
 		assert status["label"] == "no limit" and status["reason"] == "task loop disabled" and not status["hints"], status

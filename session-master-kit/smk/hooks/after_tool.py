@@ -75,6 +75,32 @@ def _agent_draft_nudge(data, raw):
 	return None
 
 
+def _copy_head_nudge():
+	"""Report changed source commits once per open copy and new source HEAD."""
+	if not os.path.isfile(os.path.join(home.STATE, "copies.json")):
+		return None
+	from smk.base.flat import submod
+	try:
+		copies = submod("copies")
+		warnings = [warning for job, entry in copies.read_registry().items()
+		            if os.path.isdir(entry.get("path") or "") and (entry.get("merge") or {}).get("state") != "applied"
+		            for warning in [copies.source_advance_warning(job, entry)] if warning]
+		if not warnings:
+			return None
+		sf = PC.state_files()
+		fresh = []
+
+		def record(seen):
+			"""Persist the current warnings and return only newly observed ones."""
+			fresh.extend(warning for warning in warnings if warning not in seen)
+			return {warning: True for warning in warnings} if fresh else None
+
+		sf.update_json(os.path.join(home.STATE, "copy-head-warnings.json"), record, wait=sf.HOOK_WAIT, fsync=False)
+		return "\n".join(fresh)
+	except Exception:
+		return None
+
+
 def _maybe_auto_reindex(tool, tool_input):
 	"""Opt-in debounced background re-index of doc-search.py / code-search.py after Edit/Write."""
 	ar = home.CONFIG.get("auto_reindex")
@@ -151,7 +177,7 @@ def post_hook():
 	lg = home.CONFIG.get("large_output_guard")
 	lg_enabled = (lg.get("enabled", True) is not False) if isinstance(lg, dict) else (lg is not False)
 	lg_bytes = int(lg.get("threshold_bytes", 16384)) if isinstance(lg, dict) else 16384
-	nudges = [_agent_draft_nudge(data, raw)]
+	nudges = [_agent_draft_nudge(data, raw), _copy_head_nudge()]
 	if lg_enabled and tool in ("Bash", "Read") and lg_bytes > 0:
 		out_sz = _tool_output_bytes(data, raw)
 		if out_sz >= lg_bytes:

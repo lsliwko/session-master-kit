@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 from smk.base import signals, timefmt
-from smk.session import observations, processes, running
+from smk.session import identity, observations, processes, running
 from smk.agents import launch, results, status_files
 
 
@@ -43,6 +43,8 @@ def _environment(root, work, index):
 	env = M.P.child_env(root, M.STATE)
 	env["SESSION_MASTER_GUARD_PYTHON"] = sys.executable
 	env["SESSION_MASTER_RAG_DIR"] = str(index)
+	env["SMK_AGENT_WORK"] = str(work)
+	env["SMK_AGENT_RUN_TOKEN"] = os.urandom(16).hex()
 	env["PATH"] = str(guard) + os.pathsep + env.get("PATH", "")
 	return env
 
@@ -247,7 +249,7 @@ def _run(opts, queued=()):
 			raise ValueError(f"no earlier run of {opts.job}")
 		saved = launch.import_session(provider, work)
 	session = saved.get("agent_id") if follow_up else None
-	if session and (not isinstance(session, str) or not re.fullmatch(r"[\w][\w-]*", session)):
+	if session and not identity.normalize_session_id(session):
 		raise ValueError("invalid saved session id")
 	if follow_up and not session:
 		raise ValueError(f"the earlier run of {opts.job} has no session id")
@@ -412,6 +414,8 @@ def _run(opts, queued=()):
 	if provider.AGENT_STARTUP == "response":
 		rc, observed, stats = provider.run_agent(command, root, env, prompt, report, log, M.status_abspath(status),
 		                                         kind, session, record, deadline, launch.check_quota, opts.stop)
+		if "tokens" not in stats:
+			stats = dict(_run_stats(provider, log), **stats)
 		provider.agent_quota(stats, before, "before")
 	else:
 		observed = {}
@@ -518,7 +522,7 @@ def main(argv):
 	parser.add_argument("--follow-up", action="store_true")
 	parser.add_argument("--task")
 	parser.add_argument("--kind")
-	parser.add_argument("--limit", type=float, default=180)
+	parser.add_argument("--limit", type=float, default=60)
 	parser.add_argument("--startup-timeout", type=float, default=60, help="maximum seconds for a startup header")
 	parser.add_argument("--run-id", help="fresh invocation ID supplied by a launch adapter")
 	parser.add_argument("--work-dir", type=Path)

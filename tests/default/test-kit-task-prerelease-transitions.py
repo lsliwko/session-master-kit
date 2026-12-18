@@ -85,6 +85,9 @@ lines = [l for l in out.splitlines() if l.startswith("T")]
 ok(lines[-1].startswith("T1 [DONE, PRE-RELEASE: merged in the clone") and lines[0].startswith("T2 "), "t-list --flat shows the state and sorts it after the active tasks: " + out)
 rc, out, _ = run("t-list")
 ok(out.splitlines()[0].startswith("T2 ") and out.splitlines()[-1].startswith("[DONE, PRE-RELEASE: merged in the clone] 1: T1 "), "t-list groups the pre-release task under its reason after the active ones: " + out)
+for mode in ("--active", "--no-prerelease"):
+	rc, out, _ = run("t-list", "--state", "open", mode)
+	ok(rc == 0 and "T2 " in out and "T1 " not in out and "PRE-RELEASE" not in out, "t-list " + mode + " skips prerelease tasks")
 rc, out, err = run("t-prerelease", "99")
 ok(rc != 0 and "T99" in (out + err), "unknown task is refused")
 rc, out, err = run("t-prerelease")
@@ -129,6 +132,18 @@ ok(rc == 0 and "released 0 task(s)" in out, "t-release with nothing to close is 
 run("t-prerelease", "2")
 rc, out, _ = run("t-done", "2", "single")
 ok(rc == 0 and "### T2" in view().partition("## Done")[2], "t-done on a pre-release task works")
+
+run("t-add", "--title", "Batch one", "text")
+run("t-add", "--title", "Batch two", "text")
+run("t-add", "--title", "Batch dependent", "text", "--on", "T6,T7")
+before = Path(LEDGER).read_bytes()
+rc, out, err = run("t-done", "6,99", "batch")
+ok(rc != 0 and "T99" in err + out and Path(LEDGER).read_bytes() == before, "t-done refuses an invalid batch without closing any task")
+rc, out, err = run("t-done", "T6,7,6", "batch result", "--date", "2026-01-01", "--outcome", "done")
+batch = [json.loads(line) for line in Path(LEDGER).read_bytes()[len(before):].splitlines()]
+closed = [e for e in batch if e["event"] == "done"]
+ok(rc == 0 and [e["id"] for e in closed] == [6, 7] and all(e["text"] == "batch result" and e["date"] == "2026-01-01" and e["outcome"] == "done" for e in closed), "t-done closes each selected task once with the shared fields")
+ok("no longer blocked: T8" in out and "### T6" in view().partition("## Done")[2] and "### T7" in view().partition("## Done")[2], "batch closure refreshes the view and releases the dependent task")
 
 # legacy ledger without the event still reads
 events = [json.loads(l) for l in open(LEDGER, encoding="utf-8") if l.strip()]

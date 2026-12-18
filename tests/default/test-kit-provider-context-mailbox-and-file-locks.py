@@ -425,6 +425,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertEqual(self.run_kit("master.py", "t-add", "--title", "Open Task", "Keep open").returncode, 0)
 		self.assertEqual(self.run_kit("master.py", "q-add", "--title", "Done Q", "Yes or no?").returncode, 0)
 		self.assertEqual(self.run_kit("master.py", "q-answer", "1", "Yes").returncode, 0)
+		self.assertEqual(self.run_kit("master.py", "q-handled", "1").returncode, 0)
 		self.assertEqual(self.run_kit("master.py", "q-add", "--title", "Open Q", "Still open?").returncode, 0)
 
 		# 3. Seed stats: 2 old rows
@@ -444,14 +445,14 @@ class TestV1050Enhancements(unittest.TestCase):
 		# Dry-run leaves everything intact
 		r_dry = self.run_kit("master.py", "archive-state", "--older-than", "0", "--dry-run")
 		self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
-		self.assertIn("[DRY-RUN] inbox: archived 2, kept 1", r_dry.stdout)
+		self.assertIn("[DRY-RUN] inbox: archived 2, kept 2", r_dry.stdout)
 		self.assertIn("[DRY-RUN] ledger: archived 2 closed item(s)", r_dry.stdout)
 		self.assertTrue(os.path.isfile(st_file))
 
 		# Real archive run
 		r_arch = self.run_kit("master.py", "archive-state", "--older-than", "0")
 		self.assertEqual(r_arch.returncode, 0, r_arch.stderr)
-		self.assertIn("inbox: archived 2, kept 1", r_arch.stdout)
+		self.assertIn("inbox: archived 2, kept 2", r_arch.stdout)
 		self.assertIn("ledger: archived 2 closed item(s)", r_arch.stdout)
 		self.assertIn("stats: archived 2 row(s) into 1 monthly rollup(s)", r_arch.stdout)
 		self.assertIn("files: archived 2 finished status/brief file(s)", r_arch.stdout)

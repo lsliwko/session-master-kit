@@ -2,8 +2,8 @@
 
   part_logs   rotates the kit's log files above "log_max_mb": the old content goes to NAME.1.gz (NAME.2.gz is older, ...), "log_keep"
               generations stay.
-  part_temp   removes the project's abandoned temp folders and dashboard restart folders ("temp_days"), and state folders of projects
-              that no longer exist ("state_days"); counts work folders that no registry knows (never deleted).
+  part_temp   removes the project's abandoned temp folders, dashboard restart folders and state left by ended test fixtures ("temp_days"),
+              and state folders of projects that no longer exist ("state_days"); counts work folders that no registry knows (never deleted).
   part_stale  removes leases, locks and pid records of ended processes, marks ended processes in the registry, and names agents and kit
               processes without an owner (never stopped).
 
@@ -455,9 +455,34 @@ def _state_live(folder):
 	return any(isinstance(e, dict) and e.get("pid") and not e.get("ended") and M.owner_state(e) != "dead" for e in entries)
 
 
-def _state_folders(root):
+def _vanished_test(owner, temp):
+	"""Recognise an ended runner sandbox or a known legacy fixture below the system temp folder."""
+	# The runner also accepts a custom temporary root. Its full sandbox path identifies the fixture there.
+	owner = os.path.realpath(owner)
+	runner_name = r"smkt-[0-9a-f]{8}-[a-z0-9_]{8}"
+	run, worker = os.path.split(os.path.dirname(owner))
+	if (os.path.basename(owner) == "kit" and re.fullmatch(r"w[a-z0-9_]{8}", worker)
+	        and re.fullmatch(runner_name, os.path.basename(run))):
+		while run != os.path.dirname(run):  # an outer runner may have removed a nested run's parent too
+			if re.fullmatch(runner_name, os.path.basename(run)) and _gone(run):
+				return True
+			run = os.path.dirname(run)
+	try:
+		parts = os.path.relpath(owner, temp).split(os.sep)
+	except ValueError:  # different drives on Windows
+		return False
+	if len(parts) < 2:
+		return False
+	run = parts[0]
+	if not (re.fullmatch(r"smkt-(?:[0-9a-f]{8}|direct)-[a-z0-9_]{8}", run)
+	        or (len(parts) == 2 and parts[1] == "proj" and re.fullmatch(r"kit(?:watch|plug|1080)-[a-z0-9_]{8}", run))):
+		return False
+	return _gone(os.path.join(temp, run))
+
+
+def _state_folders(root, test_temp=None):
 	"""Return the state folders in ROOT whose owner (providers.state_owner) is gone and that name no live process. A folder without an owner
-	file is never returned."""
+	file is never returned. With TEST_TEMP, select only state belonging to a vanished test fixture there."""
 	out = []
 	try:
 		names = sorted(os.listdir(root))
@@ -470,7 +495,13 @@ def _state_folders(root):
 		owner = M.P.state_owner(path)
 		if not owner or not os.path.isabs(owner) or (_load(os.path.join(path, M.P.OWNER_FILE)) or {}).get("mount"):	# a disk may be unplugged
 			continue
-		if _gone(owner) and not _state_live(path):
+		if test_temp is not None:
+			if (os.path.islink(os.path.join(path, M.P.OWNER_FILE)) or name not in (os.path.basename(owner), M.P.project_id(owner))
+			        or name == M.P.MACHINE_FOLDER or not _vanished_test(owner, test_temp)):
+				continue
+		elif not _gone(owner):
+			continue
+		if not _state_live(path):
 			out.append(path)
 	return out
 
@@ -514,7 +545,12 @@ def part_temp(conf, dry, now):
 		own = r"smk-%s-[a-z]+-[A-Za-z0-9_]{8}(?:\.del)?" % re.escape(M.P.project_id(M.REPO))
 		a, w = _clean("temp folders", _temp_folders(temp, limit, own), limit, dry, deadline)
 		actions, warnings = actions + a, warnings + w
-		a, w = _clean("state of vanished projects", _state_folders(M.P.state_root()), now - _num(conf, "state_days", 30) * 86400, dry, deadline)
+		root = M.P.state_root()
+		test_states = _state_folders(root, test_temp=temp)
+		a, w = _clean("stale test state", test_states, limit, dry, deadline)
+		actions, warnings = actions + a, warnings + w
+		a, w = _clean("state of vanished projects", [p for p in _state_folders(root) if p not in test_states],
+		              now - _num(conf, "state_days", 30) * 86400, dry, deadline)
 		actions, warnings = actions + a, warnings + w
 	if os.path.isdir(M.STATE) and not _unsafe_root(M.STATE):
 		restart_limit = min(limit, now - PID_MIN_AGE_S)	# allow a handoff to finish even when temp_days is zero

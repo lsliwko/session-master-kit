@@ -89,14 +89,50 @@ class StatusList(unittest.TestCase):
 				self.assertTrue(self.master._looks_finished(str(path)))
 		self.assertFalse(self.master._looks_finished(str(self.status("reference", b'See "STATUS: DONE" in the instructions.\n'))))
 
-	def test_blocked_status(self):
-		"""A registered job with a blocked report needs attention even after registry closure."""
-		self.status("waiting", b"STATUS: BLOCKED\n")
-		self.master.write_procs([self.agent("waiting", done=True, tasks=[3])])
+	def test_reported_outcomes_after_registry_closure(self):
+		"""Exceptional reports remain visible even after registry closure."""
+		agents = []
+		expected = []
+		for outcome in ("FAILED", "BLOCKED", "HANDOFF", "PARTIAL"):
+			for form in ("STATUS: %s: details", "**STATUS: %s**"):
+				name = outcome.lower() + ("-plain" if form.startswith("STATUS:") else "-marked")
+				self.status(name, (form % outcome + "\r\nTOKENS: 9\r\n").encode(), age=7200)
+				agents.append(self.agent(name, done=True, tasks=[3]))
+				expected.append(name + " " + outcome)
+		self.master.write_procs(agents)
 		for args in ((), ("--full",)):
 			out = self.view(*args)
-			self.assertIn("waiting BLOCKED", out)
+			for row in expected:
+				self.assertIn(row, out)
+			self.assertIn("brief handoff-plain --continue", out)
 			self.assertNotIn("NO STATUS LINE", out)
+
+	def test_old_terminal_reports_are_never_quiet(self):
+		"""Terminal status markers remain authoritative after the quiet threshold."""
+		markers = ("DONE", "FAILED", "BLOCKED", "HANDOFF", "PARTIAL")
+		agents = []
+		for marker in markers:
+			name = marker.lower() + "-report"
+			contents = ("- **STATUS:** " + marker + "\n- recorded details\n").encode()
+			self.status(name, contents, age=7200)
+			self.status("unregistered-" + name, contents, age=7200)
+			agents.append(self.agent(name, tasks=[3]))
+			foreground = "launcher-" + name
+			self.status(foreground, contents, age=7200)
+			agents.append(self.agent(foreground, tasks=[3], launcher_pid=os.getpid()))
+		self.master.write_procs(agents)
+		for args in ((), ("--full",)):
+			out = self.view(*args)
+			self.assertNotIn("QUIET", out)
+			for marker in markers:
+				name = marker.lower() + "-report"
+				if marker != "DONE" or args:
+					self.assertIn("launcher-" + name + " " + marker, out)
+				if marker != "DONE":
+					self.assertIn(name + " " + marker, out)
+			self.assertEqual(any(line.startswith("done-report ") for line in out.splitlines()), bool(args))
+			if args:
+				self.assertIn("unregistered-handoff-report UNREGISTERED", out)
 
 	def test_blocked_task_note(self):
 		"""A progress note explains a blocked task in the status report."""
@@ -180,22 +216,25 @@ class StatusList(unittest.TestCase):
 			self.agent("unlinked", done=True, result="good"),
 			self.agent("old-verdict", done=True, tasks=[1], run_id="new"),
 			self.agent("restarted", done=True, tasks=[1], result="good"),
+			self.agent("stale-running", done=True, tasks=[3], launcher_pid=os.getpid()),
 		]
 		for agent in agents:
 			self.status(agent["agent"], age=2 * 86400)
 		self.status("restarted", b"STATUS: DONE\nFollow-up started\n- next steps\n", age=7200)
+		self.status("stale-running", b"STATUS: RUNNING\n", age=7200)
 		self.master.write_procs(agents)
 		rows = [dict(agent="proven", run_id="now", tasks=[2]), dict(agent="proven", event="verdict", feedback={"result": "fixed"}),
 		        dict(agent="legacy", result="good"), dict(agent="old-verdict", run_id="old", result="good")]
 		Path(self.master.LEDGER).write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 		short = self.view()
-		for name in ("missing-result", "unknown-result", "open-task", "unknown-task", "unlinked", "old-verdict"):
-			self.assertIn(name + " QUIET > 1 h NO STATUS LINE", short)
-		self.assertIn("restarted DONE", short)
-		self.assertNotIn("restarted QUIET", short)
-		self.assertIn("restarted DONE", self.view("--full"))
+		for name in ("missing-result", "unknown-result", "open-task", "unknown-task", "unlinked", "old-verdict", "restarted", "stale-running"):
+			self.assertIn(name + " DONE NO STATUS LINE", short)
+		self.assertNotIn("QUIET", short)
 		self.assertTrue(short.rstrip().endswith("2 finished without a status line, 0 unregistered (status-all --full)"))
-		self.assertIn("proven DONE", self.view("--full"))
+		full = self.view("--full")
+		for name in ("proven", "restarted", "stale-running"):
+			self.assertIn(name + " DONE NO STATUS LINE", full)
+		self.assertNotIn("QUIET", full)
 
 	def test_handoffs_need_open_tasks_and_no_successor(self):
 		"""An open handoff stays visible until a successor is registered or all linked tasks close."""

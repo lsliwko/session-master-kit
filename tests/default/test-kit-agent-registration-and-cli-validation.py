@@ -80,7 +80,7 @@ t0 = time.time() - 2 * 3600
 os.utime(os.path.join(SD, "died-job.md"), (t0, t0))
 rc, out = run("status-all")
 ok("inline-done" not in out, "status-all: `...; STATUS: DONE` + trailing TOKENS line counts as finished")
-ok("died-job QUIET > 1 h NO STATUS LINE" in out, "status-all: agent marked done without a STATUS line, quiet 2 h -> QUIET > 1 h NO STATUS LINE")
+ok("died-job DONE NO STATUS LINE" in out and "died-job QUIET" not in out, "status-all: agent marked done without a STATUS line, quiet 2 h -> DONE NO STATUS LINE")
 rc, out = run("status-all", "--full")
 ok(rc == 0 and "ghost-live UNREGISTERED" in out and "step one" in out, "status-all lists an unregistered status file")
 ok("ghost-dead QUIET > 1 h UNREGISTERED" in out, "status-all: unregistered + not updated for 2 h -> QUIET > 1 h")

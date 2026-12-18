@@ -298,10 +298,14 @@ class TestBrief(Fx):
 		self.assertIn("--kind has no effect", err)
 
 	def test_hook_accepts_both_forms_only(self):
-		"""The file name or the rules command passes; neither, or only the listing, is blocked."""
-		self.assertEqual(self.hook("Read docs/hard-rules.md first (whole)."), 0)
-		self.assertEqual(self.hook("Run `python3 -I session-master-kit/master.py rules --kind code` first."), 0)
-		self.assertEqual(self.hook('Run `python3 -I "/a b/session-master-kit/master.py" rules --kind code,test` first. Then --list files.'), 0)
+		"""Code and full-rules briefs require a nonempty line naming the stopping point."""
+		for brief in ("Read docs/hard-rules.md first (whole).",
+		              "Run `python3 -I session-master-kit/master.py rules --kind code` first.",
+		              'Run `python3 -I "/a b/session-master-kit/master.py" rules --kind code,test` first. Then --list files.'):
+			self.assertEqual(self.hook(brief), 2)
+			self.assertEqual(self.hook(brief + "\nSTOP AFTER:   \n"), 2)
+			self.assertEqual(self.hook(brief + "\nSTOP AFTER: targeted checks and report."), 0)
+		self.assertEqual(self.hook("Run `master.py rules --kind story` first."), 0)
 		for bad in ("Do the job.", "Follow the rules --kind code", "Run `master.py rules --list`", "Run `master.py rules --kind code --list`", "Run `master.py rules --kind`"):
 			self.assertEqual(self.hook(bad), 2, bad)
 

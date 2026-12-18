@@ -3,6 +3,7 @@
 
 Blocks starting a sub-agent whose brief (prompt) does not mention the project's hard-rules file (the text of `hard_rules_file`)
 or the command `master.py rules --kind K` that prints the rules for the job.
+Code, test and full-rules briefs also require a nonempty `STOP AFTER:` line.
 Config (optional) in session-master-kit/session-master-config.json (or the older .claude/session-master-config.json):
   "hard_rules_file": "docs/hard-rules.md"                 (text that must appear in every brief)
   "brief_hook_exempt_types": ["web-fetch", "claude-code-guide", "statusline-setup", "Explore"]   (read-only agent types)

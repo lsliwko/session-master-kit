@@ -55,13 +55,13 @@ plug = %(plug)r
 api = Mock(project_dir=%(proj)r, state_dir=%(state)r, state_path=lambda name: os.path.join(plug, name))
 tp.register(api)
 cmd = next(a[1] for a, _ in api.command.call_args_list if a[0] == "task-loop")
-real_state, calls = m.owner_state, []
+real_state, ended = m.owner_state, []
 def one_round(lock):
-	calls.append(1)
-	return real_state(lock) if len(calls) == 1 else "dead"
+	return "dead" if ended else real_state(lock)
 m.owner_state = one_round
+m.session_pid = lambda *args: None  # detached task loop has no master session ancestor
 m.proc_start_time = lambda pid: (m.read_lock() or {}).get("lstart")
-with patch.dict(sys.modules, {"__main__": m}), patch.object(tp.time, "sleep"), patch.object(tp.time, "time", lambda: %(now)r):
+with patch.dict(sys.modules, {"__main__": m}), patch.object(tp.time, "sleep", side_effect=lambda _: ended.append(True)), patch.object(tp.time, "time", lambda: %(now)r):
 	rc = cmd(["run"])
 print("RC", rc, [a[0] for a, _ in api.log.call_args_list if "recurring" in str(a[0])])
 '''

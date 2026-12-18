@@ -103,6 +103,8 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 	Re-registering a finished job starts a new run and supersedes any final status from its previous run.
 	fresh: a new agent continues the job; the agent id and the start time of the earlier entry are not kept."""
 	status = status_files.clean_status_path(status)
+	if status is not None and (not isinstance(status, str) or not status.endswith(".md") or any(c in status for c in "\0\r\n")):
+		raise KitError("agent status must be a Markdown file path")
 	if status:
 		status_root = status_root or _submod("copies").copy_path(name) or os.environ.get("AGENT_ROOT")
 	me = me or processes.session_pid()

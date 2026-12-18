@@ -351,6 +351,18 @@ class Workers(unittest.TestCase):
 		self.assertNotIn("private", json.dumps(panel))
 		self.assertNotIn("host", worker)
 		self.assertNotIn("checkpoint", worker)
+		self.assertEqual(worker["action"], "pause")
+		self.store.control(self.wid, "pause")
+		self.assertEqual(records.dashboard(M)[0][("verify", "a")][0]["action"], "continue")
+		self.store.device("box", {"until": None})
+		self.assertNotIn("action", records.dashboard(M)[0][("verify", "a")][0])
+		self.store.device("box", None)
+		self.store.control(self.wid, "run")
+		self.assertEqual(records.dashboard(M)[0][("verify", "a")][0]["action"], "pause")
+		self.store.control(self.wid, "stop")
+		self.assertNotIn("action", records.dashboard(M)[0][("verify", "a")][0])
+		controller.update(self.store, self.wid, state="done")
+		self.assertNotIn("action", records.dashboard(M)[0][("verify", "a")][0])
 
 
 if __name__ == "__main__":

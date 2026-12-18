@@ -60,8 +60,10 @@
 	// Use "model, effort" to set reasoning effort for a tier, e.g. "opus, high". Omit the effort or use "auto" for the provider default.
 	model_tiers: {
 		claude: { top: "opus", mid: "sonnet", light: "haiku", deep: "fable" },
-		gemini: { top: "pro", mid: "flash", light: "flash_lite", deep: "pro-high" },
+		gemini: { top: "gemini-4-neon-high", mid: "gemini-helium-high", light: "gemini-helium-low", deep: "gemini-4-carbon-high" },
 		gpt: { top: "gpt-6.3-astra", mid: "gpt-6.2-sol", light: "gpt-6-luna", deep: "gpt-6.3-astra" },
+		// Kimi Code: "default" uses its configured model; other values are CLI model aliases.
+		kimi: { top: "default", mid: "default", light: "default", deep: "default" },
 	},
 
 	// Foreground jobs only (master.py agent-run). To disable the sandbox in a trusted project use agent_sandbox: { gpt: "off" }.
@@ -102,6 +104,7 @@
 	// not stale when check_handover, no merge/rebase, no model request for idle_seconds); until then one "compaction deferred" line.
 	// native_margin: the Claude Code autoCompactWindow written by `context-tune --apply-claude` stays this far above hard + 35000.
 	// ready_timeout: seconds the hook waits for the check (error or timeout = READY). claude_settings: file for --apply-claude.
+	// gemini_settings: file for --apply-gemini (default .gemini/settings.json); setting the path also enables periodic threshold updates.
 	//   auto_compact: { enabled: false, require_idle: true, check_handover: true, idle_seconds: 30, native_margin: 15000, ready_timeout: 6 },
 	main_context: {
 		soft: 200000, hard: 300000, enabled: true, banner: "TIME FOR NEW SESSION!",

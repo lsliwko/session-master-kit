@@ -2,7 +2,7 @@
 """Integration checks for external dependencies, long tests and timing-sensitive scenarios (real sockets, process lifetimes, deadlines and load).
 
 Run by hand on a developer machine before every release; NOT part of tests/test-kit.sh and NOT run by CI.
-Usage: python3 -I tests/integration/run.py [--jobs N] [--list] [--only NAME[,NAME]] [--json] [--timeout S] [--project DIR]
+Usage: python3 -I tests/integration/run.py [--jobs N] [--list] [--only NAME[,NAME]] [--json] [--timeout S] [--project DIR] [--tmpfs]
 One line per check: `PASS|FAIL|SKIP name: detail`, then a total; exit 1 on any FAIL.
 Checks are discovered from `check_*.py` modules in this folder: each exposes CHECKS = [(name, func), ...], func() -> (status, detail)
 with status PASS|FAIL|SKIP (an exception or timeout is a FAIL). Helpers: itlib.py.
@@ -266,37 +266,42 @@ def main():
 	ap.add_argument("--timeout", type=int, default=None)
 	ap.add_argument("--project")
 	ap.add_argument("--jobs", type=int, default=itlib.tkit.worker_count())
+	ap.add_argument("--tmpfs", action="store_true", help="use RAM-backed temporary storage when available")
 	ap.add_argument("--wait-for", type=Path, help=argparse.SUPPRESS)
 	ap.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
 	a = ap.parse_args()
 	if a.jobs < 1:
-		shutil.rmtree(itlib.TMP, ignore_errors=True)
 		ap.error("--jobs must be positive")
-	itlib.VERBOSE = a.verbose and not a.json
-	itlib.configure(a.project or os.environ.get("SESSION_MASTER_PROJECT_DIR") or itlib.ROOT)
-	discover()
-	names = [n for n, _ in CHECKS]
-	if a.list:
-		print("\n".join(names))
-		shutil.rmtree(itlib.TMP, ignore_errors=True)
-		return 0
-	if a.only:
-		want = [w.strip() for w in a.only.split(",") if w.strip()]
-		unknown = [w for w in want if w not in names]
-		if unknown:
-			print("unknown check(s): " + ", ".join(unknown), file=sys.stderr)
-			shutil.rmtree(itlib.TMP, ignore_errors=True)
-			return 2
-	else:
-		want = names
+	with itlib.tkit.test_temp_storage(a.tmpfs and not a.worker and not a.list):
+		return run_selected(a)
+
+
+def run_selected(a):
+	"""Create the integration state and discover fixtures inside the selected temporary storage."""
 	try:
+		itlib.VERBOSE = a.verbose and not a.json
+		itlib.configure(a.project or os.environ.get("SESSION_MASTER_PROJECT_DIR") or itlib.ROOT)
+		discover()
+		names = [n for n, _ in CHECKS]
+		if a.list:
+			print("\n".join(names))
+			return 0
+		if a.only:
+			want = [w.strip() for w in a.only.split(",") if w.strip()]
+			unknown = [w for w in want if w not in names]
+			if unknown:
+				print("unknown check(s): " + ", ".join(unknown), file=sys.stderr)
+				return 2
+		else:
+			want = names
 		if a.worker:
 			return serve(a.worker)
 		results = run_checks([(n, f) for n, f in CHECKS if n in want], a)
 	finally:
 		for p in itlib.PROCS:
 			itlib.kill(p)
-		shutil.rmtree(itlib.TMP, ignore_errors=True)
+		if itlib.TMP:
+			shutil.rmtree(itlib.TMP, ignore_errors=True)
 	n = {s: sum(1 for r in results if r["status"] == s) for s in ("PASS", "FAIL", "SKIP")}
 	if a.json:
 		print(json.dumps({"results": results, "total": n}, indent=1))

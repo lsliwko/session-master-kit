@@ -170,21 +170,22 @@ COMPACT_READY_DEFAULTS = {
 
 
 def compact_config(main_cfg):
-	"""Return the `auto_compact` settings of the `main_context` config: mode ("compact" | "new_session"), claude_settings path and the
+	"""Return the `auto_compact` settings of the `main_context` config: mode ("compact" | "new_session"), provider settings paths and the
 	readiness settings (require_idle, check_handover, idle_seconds, native_margin, ready_timeout; COMPACT_READY_DEFAULTS).
 
 	Opt-in: without `auto_compact` the hard limit keeps the hand-over banner. `"auto_compact": true` or `{"enabled": true}` (or
 	`{"mode": "compact"}`) switches it to compaction.
 	"""
 	raw = main_cfg.get("auto_compact") if isinstance(main_cfg, dict) else None
-	out = dict(COMPACT_READY_DEFAULTS, mode="new_session", claude_settings=None)
+	out = dict(COMPACT_READY_DEFAULTS, mode="new_session", claude_settings=None, gemini_settings=None)
 	if raw is True:
 		out["mode"] = "compact"
 	elif isinstance(raw, dict):
 		if raw.get("mode") == "compact" or (raw.get("enabled") is True and raw.get("mode") != "new_session"):
 			out["mode"] = "compact"
-		if isinstance(raw.get("claude_settings"), str) and raw["claude_settings"].strip():
-			out["claude_settings"] = os.path.expanduser(raw["claude_settings"].strip())
+		for key in ("claude_settings", "gemini_settings"):
+			if isinstance(raw.get(key), str) and raw[key].strip():
+				out[key] = os.path.expanduser(raw[key].strip())
 		for key in ("require_idle", "check_handover"):
 			if isinstance(raw.get(key), bool):
 				out[key] = raw[key]
@@ -598,6 +599,29 @@ def claude_windows(doc, config, settings, P, state=None):
 	return compact_windows("claude", doc, config, settings, P, state)
 
 
+def gemini_windows(doc, config, settings):
+	"""Return {model: compression threshold} for Gemini models with a known context window."""
+	tune = tune_config(config)
+	rules = (settings or {}).get("provider_rules")
+	rule = rules.get("gemini") if isinstance(rules, dict) else None
+	fixed = rule.get("master_context") if isinstance(rule, dict) else None
+	if type(fixed) is not int or fixed <= 0:
+		fixed = None
+	out = {}
+	for model, entry in (doc.get("models") or {}).items():
+		if not isinstance(entry, dict) or entry.get("provider") != "gemini":
+			continue
+		window = model_window(model, tune["model_windows"])
+		if not window:
+			continue
+		active = entry.get("hard")
+		hard = active if entry.get("applied") is True else fixed
+		if not hard:
+			hard = active if tune["enabled"] and active else entry.get("ceiling") or 300000
+		out[model] = min(1.0, (int(hard) + int(tune["compact_buffer"])) / window)
+	return out
+
+
 def tuned_path(state):
 	"""Return the path of the cached tuning result in the state dir STATE."""
 	return os.path.join(state, TUNED_FILE)
@@ -840,6 +864,11 @@ def claude_window(hard, agent_cap, native_margin=None):
 def apply_claude_windows(settings_path, windows, write_atomic, dry_run=False):
 	"""Return the changes of Provider.apply_compact_windows() of the provider "claude"."""
 	return _providers().get_provider("claude").apply_compact_windows(settings_path, windows, write_atomic, dry_run)
+
+
+def apply_gemini_windows(settings_path, windows, write_atomic, dry_run=False):
+	"""Return the changes to the shared Gemini CLI compression threshold."""
+	return _providers().get_provider("gemini").apply_compact_windows(settings_path, windows, write_atomic, dry_run)
 
 
 def native_window_update(project, config, provider, model, hard, P):

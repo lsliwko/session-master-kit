@@ -76,7 +76,7 @@ class TestRouting(unittest.TestCase):
     def test_limits(self):
         """Check: limits."""
         gs = self.d._read_general_settings()
-        self.assertEqual(len(gs["providers_catalog"]), 11)
+        self.assertEqual(len(gs["providers_catalog"]), 12)
         self.assertTrue(all(p["task_loop_enabled"] for p in gs["providers_catalog"]))
         for bad in ({"master_context": 0}, {"agent_context": -2}, {"master_context": True}, {"task_loop_enabled": "false"}):
             self.assertFalse(self.d._save_general_settings(provider_rules={"gpt": bad})[0])

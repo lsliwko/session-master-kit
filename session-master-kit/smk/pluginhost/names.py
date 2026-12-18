@@ -68,7 +68,6 @@ OWNER = {
 	"load_warnings": "smk.agents.overview",
 	"proc_wait": "smk.agents.overview",
 	"procs_list": "smk.agents.overview",
-	"status_all": "smk.agents.overview",
 	"watchdog_lines": "smk.agents.overview",
 	# smk.agents.registry
 	"LEDGER": "smk.agents.registry",
@@ -308,6 +307,7 @@ OWNER = {
 	"q_options": "smk.cli.options",
 	# smk.cli.status
 	"status": "smk.cli.status",
+	"status_all": "smk.cli.agent_commands",
 	# smk.hooks.after_tool
 	"_agent_draft_nudge": "smk.hooks.after_tool",
 	"_maybe_auto_reindex": "smk.hooks.after_tool",
@@ -481,6 +481,7 @@ OWNER = {
 	"ANSWER_REMINDER_REPEAT_SECONDS": "smk.session.inbox",
 	"_INBOX_WARNED": "smk.session.inbox",
 	"_inbox_own": "smk.session.inbox",
+	"ack_matching": "smk.session.inbox",
 	"ack": "smk.session.inbox",
 	"archive_posts": "smk.session.inbox",
 	"inbox": "smk.session.inbox",
@@ -544,6 +545,7 @@ OWNER = {
 	"repo_sessions": "smk.session.master_lock",
 	"session_owner_name": "smk.session.master_lock",
 	"take_lock": "smk.session.master_lock",
+	"verify_owner_fence": "smk.session.master_lock",
 	"write_lock": "smk.session.master_lock",
 	# smk.session.processes
 	"KEEPAWAKE_MARKER": "smk.session.processes",

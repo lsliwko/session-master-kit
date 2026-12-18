@@ -184,5 +184,6 @@ def unreg_lines(claim_view=False, rows=None):
 		how = (f"not in the registry: `master.py agent-add --from OWNER JOB \"what\" --status {rel}`" if k == "UNREGISTERED" else
 		       "registry says done, but the agent never wrote its STATUS line: died silently? check its result, start a fresh agent if needed")
 		line = PC.latest_agent_status(p, decorated=True) or status_files.status_last(p)
-		print(f"{stem(p)} {'QUIET > 1 h ' if q else ''}{k} ({how}), status {timefmt.ago(t)} old | {line[:140]}")
+		label = "DONE " if k == "NO STATUS LINE" else "QUIET > 1 h " if q else ""
+		print(f"{stem(p)} {label}{k} ({how}), status {timefmt.ago(t)} old | {line[:140]}")
 	return len(rows)

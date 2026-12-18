@@ -272,8 +272,9 @@ def print_unhandled_answers(project=None, unassigned=False):
 	events = store.ledger_events(False)
 	pending = unhandled_answers(events)
 	if pending and (project is not None or unassigned):
-		opened, closed = replay.ledger_replay("q", events)
-		visible = {replay.q_num(b) for b in opened + closed if (field_cmds.is_unassigned(b) if unassigned else append.entry_project(b) == project)}
+		author = {}
+		opened, closed = replay.ledger_replay("q", events, author=author)
+		visible = {replay.q_num(b) for b in opened + closed + list(author.values()) if (field_cmds.is_unassigned(b) if unassigned else append.entry_project(b) == project)}
 		pending = [ev for ev in pending if ev["id"] in visible]
 	for ev in pending[:10]:
 		print(answer_warning(ev))
@@ -300,6 +301,7 @@ def q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, da
 	answer = {"kind": "q", "id": n, "event": "answer", "date": d, "text": text, "answered_at": store.ts_now(),
 	          "answer_type": atype or answer_type(text, host.up("q_default")(e))}
 	author_chat = False
+	blocked = []
 	if places.ledger_mode():
 		evs = store.ledger_events(False)
 		add = next((x for x in evs if x.get("kind") == "q" and x.get("event") in ("add", "ask") and str(x.get("id")) == str(n)), {})
@@ -313,16 +315,16 @@ def q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, da
 			answer["decision"] = decision
 		if revision is not None:
 			answer["_revision"] = revision
-		if track and not author_chat:
+		if track:
 			answer["answer_id"] = os.urandom(16).hex()
 		blocked = [t for t in (add.get("blocks") or []) if any(x.get("kind") == "t" and x.get("event") == "wait" and x.get("q") == n
 		                                                    and x.get("action") == "start" and str(x.get("id")) == str(t) for x in evs)]
 		ends = [{"kind": "t", "id": t, "event": "wait", "action": "end", "reason": "question", "q": n, "date": d} for t in blocked]
 		append.ledger_append([answer, *ends], dashboard_answer=dashboard)
-		if blocked:	# 10.2.0: the tasks this question blocked stop waiting
-			views.write_view("t")
-	if track and (dashboard or author_chat or (answer.get("answer_id") and not answer.get("recorded_by"))):
+	if track and (dashboard or answer.get("answer_id")):
 		_notice_answer(n, text, answer, decision, dashboard)
+	if blocked:	# 10.2.0: the tasks this question blocked stop waiting
+		views.write_view("t")
 	opn.remove(e)
 	e = re.sub(r"(?m)^- Status: .*$", f"- Status: answered {d}", e).rstrip("\n") + f"\n- Answer: {entries._message_lines(text)}\n"
 	ans.append(e)

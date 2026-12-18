@@ -86,7 +86,8 @@ def main():
     log = share / "kit-ci.log"
     log.write_text("")
     bat = work / "kit-ci.bat"
-    bat.write_text(build_bat(steps, ws + "\\kit-ci\\kit", ws + "\\kit-ci.log", a.step_timeout), newline="")
+    with bat.open("w", newline="") as stream:
+        stream.write(build_bat(steps, ws + "\\kit-ci\\kit", ws + "\\kit-ci.log", a.step_timeout))
     shutil.copy(bat, share / "kit-ci.bat")
     n = sum(len(c) for _, c, _ in steps)
     print("steps: %d (%d commands)" % (len(steps), n))

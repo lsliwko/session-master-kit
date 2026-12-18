@@ -38,11 +38,13 @@ def _load_model_quality(path):
 		sys.dont_write_bytecode = prev
 
 
-def t_add(task, title, source="user", added=None, category=None, batch=None, project=None, only_provider=None, after=None, reuse_brief=False, before_add=None, est=None):
+def t_add(task, title, source="user", added=None, category=None, batch=None, project=None, only_provider=None, after=None, reuse_brief=False, before_add=None, est=None, recurring_owner=None):
 	"""category, batch (10.2.0): optional ledger fields (ledger mode). project (10.9.0): target project label; default
 	MASTER_TASK_PROJECT, then the configured home name for home tasks. only_provider: the provider that may run the task (ledger mode).
 	AFTER is a dependency list stored atomically with the new task.
 	With reuse_brief, return the existing open task for the brief label when present. BEFORE_ADD runs under the allocation lock."""
+	if recurring_owner is not None and not source.startswith("recurring:"):
+		raise ValueError("A recurring owner fence can only add a recurring task")
 	owner = entries._named_home_owner(project)
 	project = chat._project_arg(project)
 	use_ledger = places.ledger_mode()
@@ -56,15 +58,18 @@ def t_add(task, title, source="user", added=None, category=None, batch=None, pro
 		ev.update({k: v for k, v in (("category", category), ("batch", batch), ("only_provider", only_provider)) if v})
 		if after is not None:
 			ev["on"] = field_cmds._task_wait_refs(after)
-		n = append.ledger_append([ev], new_kind="t", reuse_brief_task=reuse_brief, before_add=before_add)
+		n = append.ledger_append([ev], new_kind="t", reuse_brief_task=reuse_brief, before_add=before_add, recurring_owner=recurring_owner)
 		views.write_view("t")
 	else:
 		path = places.t_path()
-		me = store.master_only_write(places.rel_repo(path))
+		me = store.master_only_write(places.rel_repo(path)) if recurring_owner is None else None
 		os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
 		with open(host.up("GUARD"), "a+") as guard:
 			host.up("lock_ex")(guard)
-			store.master_only_write(places.rel_repo(path), locked=True, me=me)
+			if recurring_owner is None:
+				store.master_only_write(places.rel_repo(path), locked=True, me=me)
+			else:
+				host.up("verify_owner_fence")(recurring_owner)
 			with PC.state_files().locked(path, PC.state_files().COMMAND_WAIT):
 				head, opn, done = views._legacy_t_load()
 				match = append._brief_task_number(opn, title, project) if reuse_brief else None
@@ -144,7 +149,7 @@ def list_task_waits():
 			print(f"T{n} [blocked: {notes[n]}] {entries.q_title(e)}")
 
 
-def t_list(show_all=False, full=False, project=None, paused_only=False, unassigned=False, only_provider=None, flat=False):
+def t_list(show_all=False, full=False, project=None, paused_only=False, unassigned=False, only_provider=None, flat=False, active=False, no_prerelease=False):
 	"""Print the open tasks (active first, then the paused ones) and, with show_all, the done tasks.
 
 	project keeps only that project's entries; paused_only lists just the paused open tasks; unassigned (10.10.0) keeps only
@@ -168,6 +173,10 @@ def t_list(show_all=False, full=False, project=None, paused_only=False, unassign
 		done = [e for e in done if append.entry_project(e) == project]
 	if paused_only:
 		opn, show_all = [e for e in opn if replay.is_paused(e)], False
+	if active:
+		opn, show_all = [e for e in opn if not replay.is_held(e)], False
+	elif no_prerelease:
+		opn = [e for e in opn if not replay.is_prerelease(e)]
 	if not opn:
 		print("no paused tasks" if paused_only else "no open tasks")
 	summ, spans = {}, {}
@@ -458,19 +467,18 @@ def _current_session_model_provider():
 def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=None, auto_size=False, models=None, complexity="", quality=None, confidence="", confidence_note=""):
 	"""outcome (10.2.0): done|failed|superseded|cancelled|duplicate (stored only when given; --superseded-by / --duplicate-of imply it).
 	auto_size (10.5.0): when True, sums the hook's write log since the task started (files/plus/minus) and records a size event."""
+	numbers = [n] if isinstance(n, int) else list(dict.fromkeys(n))
+	if not numbers:
+		raise KitError("t-done needs at least one task number", code=2)
 	head, opn, done = views.t_load()
-	e = append.t_find(n, opn)
+	selected = [append.t_find(n, opn) for n in numbers]
 	d = date or timefmt.format_local(fmt="%Y-%m-%d")
 	outcome = outcome or ("superseded" if superseded_by else "duplicate" if duplicate_of else None)
 	# Resolve attribution before ledger_mode: the quality store below also records outcomes in legacy mode.
 	cur_model, cur_prov = _current_session_model_provider()
 	if places.ledger_mode():
 		evs_to_add = []
-		if auto_size:
-			sz = _write_log_size(n)
-			if sz:
-				evs_to_add.append({"kind": "t", "id": n, "event": "size", "files": sz[0], "plus": sz[1], "minus": sz[2], "date": d})
-		ev = {"kind": "t", "id": n, "event": "done", "date": d, "text": text}
+		ev = {"kind": "t", "event": "done", "date": d, "text": text}
 		try:
 			mq_path = os.path.join(host.up("KIT_DIR"), "model_quality.py")
 			if os.path.isfile(mq_path):
@@ -490,20 +498,39 @@ def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=No
 		if cur_prov:
 			ev["provider"] = cur_prov
 		ev.update({k: v for k, v in (("outcome", outcome), ("superseded_by", superseded_by), ("duplicate_of", duplicate_of)) if v})
-		evs_to_add.append(ev)
+		for n in numbers:
+			if auto_size:
+				sz = _write_log_size(n)
+				if sz:
+					evs_to_add.append({"kind": "t", "id": n, "event": "size", "files": sz[0], "plus": sz[1], "minus": sz[2], "date": d})
+			evs_to_add.append(dict(ev, id=n))
 		append.ledger_append(evs_to_add)
-	if any(v not in (None, "") for v in (quality, complexity, confidence, confidence_note, models)):
-		try:
-			mq = _load_model_quality(os.path.join(host.up("KIT_DIR"), "model_quality.py"))
-			persist_models = models if models is not None else ([{"provider": cur_prov, "model": cur_model}] if cur_model else [])
-			mq.record_task_outcome(host.up("PROJECT"), n, persist_models, complexity, quality, confidence, confidence_note,
-			                       category="", title=entries.q_title(e), note=text, config=host.up("CONFIG"))
-		except Exception:
-			pass
-	opn.remove(e)
-	e = re.sub(r"(?m)^- Status: .*$", f"- Status: done {d}", e).rstrip("\n") + f"\n- Result: {text}\n"
-	done.append(e)
-	views.t_save(head, opn, done)
-	print(f"T{n} done {d} and moved to Done")
+		views.write_view("t")
+	else:
+		path = places.t_path()
+		me = store.master_only_write(places.rel_repo(path))
+		with open(host.up("GUARD"), "a+") as guard:
+			host.up("lock_ex")(guard)
+			store.master_only_write(places.rel_repo(path), locked=True, me=me)
+			with PC.state_files().locked(path, PC.state_files().COMMAND_WAIT):
+				head, opn, done = views._legacy_t_load()
+				selected = [append.t_find(n, opn) for n in numbers]
+				for e in selected:
+					opn.remove(e)
+					done.append(re.sub(r"(?m)^- Status: .*$", f"- Status: done {d}", e).rstrip("\n") + f"\n- Result: {text}\n")
+				store._atomic_write_bytes(path, (head + "\n## Open\n\n" + "\n".join(opn) + "\n## Done\n\n" + "\n".join(done)).encode("utf-8"))
+	for n, e in zip(numbers, selected):
+		if any(v not in (None, "") for v in (quality, complexity, confidence, confidence_note, models)):
+			try:
+				mq = _load_model_quality(os.path.join(host.up("KIT_DIR"), "model_quality.py"))
+				persist_models = models if models is not None else ([{"provider": cur_prov, "model": cur_model}] if cur_model else [])
+				mq.record_task_outcome(host.up("PROJECT"), n, persist_models, complexity, quality, confidence, confidence_note,
+				                       category="", title=entries.q_title(e), note=text, config=host.up("CONFIG"))
+			except Exception:
+				pass
+		print(f"T{n} done {d} and moved to Done")
+	if not places.ledger_mode() and host.has("ack_matching"):
+		host.up("ack_matching")("task-loop", f"T{n}")
 	question_cmds._print_freed({entries.t_num(x) for x in opn if replay.wait_reason(x)})
-	host.up("plugin_event")("t_done", id=n, title=entries.q_title(e), date=d, text=text, **chat._qt_paths(places.t_path(), "tasks_path"))
+	for n, e in zip(numbers, selected):
+		host.up("plugin_event")("t_done", id=n, title=entries.q_title(e), date=d, text=text, **chat._qt_paths(places.t_path(), "tasks_path"))

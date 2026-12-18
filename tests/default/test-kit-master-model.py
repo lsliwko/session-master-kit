@@ -1,4 +1,6 @@
-"""Offline tests for the task loop's master-model warning."""
+"""Offline tests for the master-model warning and its display paths."""
+from contextlib import ExitStack, redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -151,6 +153,35 @@ class MasterModelWarning(unittest.TestCase):
 				self.assertIsNone(line)
 		self.assertEqual(self.post.call_count, 1)
 
+	def test_shared_premium_alias_and_specific_lower_tier(self):
+		"""A shared model is premium, but a more specific lower-tier choice still warns."""
+		self.mod.M.CONFIG["model_tiers"] = {"claude": {"top": "sonnet", "mid": "sonnet", "light": "claude-sonnet-lite"}}
+		self.record("claude-sonnet-4-5")
+		self.assertIsNone(self.tick())
+		self.record("claude-sonnet-lite-4-5")
+		self.assertIn("(light tier)", self.tick())
+		self.record("claude-haiku-4-5")
+		self.assertIn("(light tier)", self.tick())
+
+	def test_configured_premium_models_take_precedence_over_family(self):
+		"""A recognized model outside the configured premium choices warns even if its family is premium."""
+		self.mod.M.CONFIG["model_tiers"] = {"claude": {"top": "custom-top", "deep": "custom-deep"}}
+		self.record("claude-opus-4-5")
+		self.assertIn("Expected a top or deep model (custom-top or custom-deep)", self.tick())
+		self.record("custom-deep")
+		self.assertIsNone(self.tick())
+
+	def test_missing_premium_tiers_or_transcript(self):
+		"""Skip a missing tier table or inaccessible transcript without a display or inbox warning."""
+		self.record("claude-sonnet-4-5")
+		with patch.object(P, "model_tiers", return_value={}):
+			self.assertIsNone(self.tick())
+		with patch.object(P, "model_tiers", return_value={"claude": {"top": "auto", "deep": "auto"}}):
+			self.assertIsNone(self.tick())
+		with patch.object(P.get_provider("claude"), "request_transcript", side_effect=OSError):
+			self.assertIsNone(self.tick())
+		self.post.assert_not_called()
+
 	def test_no_master_or_other_session(self):
 		"""Never use a transcript from another session or post in the absence of a lock."""
 		self.record("claude-sonnet-4-5", path=self.root / "old.jsonl")
@@ -232,6 +263,86 @@ class MasterModelWarning(unittest.TestCase):
 			self.assertFalse(any("master_model_warning" in row for row in api.get_panel({}, {}, "providers")["providers"]))
 		self.assertFalse((master.STATE / "master-model.json").exists())
 		self.post.assert_not_called()
+
+
+class StatusAndPrompt(unittest.TestCase):
+	"""Exercise the live CLI views and the native prompt context without a task-loop tick."""
+	@classmethod
+	def setUpClass(cls):
+		cls.master = tkit.load_path("test_master_model_cli", KIT / "master.py", register=True)
+
+	def setUp(self):
+		stack = ExitStack()
+		self.addCleanup(stack.close)
+		self.root = Path(stack.enter_context(TemporaryDirectory()))
+		stack.enter_context(patch.dict(os.environ, CLAUDE_TRANSCRIPTS_DIR=str(self.root), CODEX_TRANSCRIPTS_DIR=str(self.root), MASTER_NO_PLUGINS="1"))
+		for key in ("SESSION_MASTER_SESSION_ID", "SESSION_MASTER_FENCE_TOKEN", "CODEX_SESSION_ID", "CODEX_THREAD_ID"):
+			os.environ.pop(key, None)
+		self.lock = {"name": "lead", "pid": 123, "session_id": "main", "provider": "claude", "fence_token": 11}
+		self.read_lock = stack.enter_context(patch.object(self.master, "read_lock", return_value=self.lock))
+		self.owner_state = stack.enter_context(patch.object(self.master, "owner_state", return_value="alive"))
+		self.pid = stack.enter_context(patch.object(self.master, "session_pid", return_value=123))
+		stack.enter_context(patch.object(self.master, "CONFIG", {}))
+		stack.enter_context(patch.object(self.master, "master_blocks", return_value="lead"))
+		stack.enter_context(patch.object(self.master._submod("maintenance"), "hook_warning_line"))
+		stack.enter_context(patch.object(self.master._submod("machine_runs"), "other_masters_line", return_value=None))
+		self.warning = "WARNING: Master is using"
+
+	def record(self, model):
+		(self.root / "main.jsonl").write_text(json.dumps({"type": "assistant", "message": {"model": model}}) + "\n", encoding="utf-8")
+
+	def status(self, command, *args):
+		with redirect_stdout(io.StringIO()) as out:
+			self.assertTrue(self.master.tooling_main(command, args))
+		return out.getvalue()
+
+	def prompt(self, **fields):
+		payload = dict(hook_event_name="UserPromptSubmit", prompt="hi", session_id="main")
+		payload.update(fields)
+		with patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), redirect_stdout(io.StringIO()) as out:
+			self.assertEqual(self.master.prompt_hook(), 0)
+		return json.loads(out.getvalue())["hookSpecificOutput"]["additionalContext"] if out.getvalue() else ""
+
+	def test_views_follow_live_model_without_inbox_state(self):
+		for model, enabled, warns in (("claude-sonnet-4-5", True, True), ("claude-opus-4-5", True, False),
+		                             ("claude-fable-5-2", True, False), ("mystery-v1", True, False),
+		                             ("claude-haiku-4-5", False, False), ("claude-haiku-4-5", True, True)):
+			with self.subTest(model=model, enabled=enabled):
+				self.record(model)
+				self.master.CONFIG["task_loop"] = {"master_model_check": enabled}
+				for output in (self.status("status"), self.status("status-all"), self.status("status-all", "--full"), self.prompt()):
+					self.assertEqual(self.warning in output, warns)
+					if warns:
+						self.assertIn(model, output)
+		self.assertFalse((Path(self.master.STATE) / "master-model.json").exists())
+
+	def test_prompt_only_warns_the_verified_master(self):
+		self.record("claude-sonnet-4-5")
+		self.assertIn(self.warning, self.prompt())
+		self.assertNotIn(self.warning, self.prompt(agent_id="worker"))
+		self.assertNotIn(self.warning, self.prompt(transcript_path=str(self.root / "main" / "subagents" / "agent-1.jsonl")))
+		self.assertNotIn(self.warning, self.prompt(session_id="other"))
+		self.pid.return_value = 456
+		self.assertNotIn(self.warning, self.prompt())
+		self.pid.return_value = 123
+		self.owner_state.return_value = "unknown"
+		self.assertNotIn(self.warning, self.prompt())
+		self.assertNotIn(self.warning, self.status("status"))
+		self.assertNotIn(self.warning, self.status("status-all"))
+		self.read_lock.return_value = None
+		self.owner_state.return_value = "none"
+		self.assertNotIn(self.warning, self.status("status"))
+		self.assertNotIn(self.warning, self.status("status-all"))
+		self.assertNotIn(self.warning, self.prompt())
+
+	def test_codex_prompt_uses_locked_thread(self):
+		self.lock.update(provider="gpt", thread_id="locked")
+		for sid, model in (("locked", "gpt-6.2-sol"), ("other", "gpt-6.3-astra")):
+			(self.root / ("rollout-date-%s.jsonl" % sid)).write_text(json.dumps({"type": "turn_context", "payload": {"model": model}}) + "\n", encoding="utf-8")
+		with patch.dict(os.environ, CODEX_THREAD_ID="locked"):
+			self.assertIn("gpt-6.2-sol (mid tier)", self.prompt(provider="gpt"))
+		with patch.dict(os.environ, CODEX_THREAD_ID="other"):
+			self.assertNotIn(self.warning, self.prompt(provider="gpt"))
 
 
 if __name__ == "__main__":

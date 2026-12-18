@@ -23,6 +23,7 @@ PROVIDERS = (
 	"aider",
 	"copilot",
 	"kiro",
+	"kimi",
 	"ollama",
 )
 DEFAULT_PROVIDER = PROVIDERS[0]	# the provider assumed when nothing names one; its first hook protocol is the default wire format

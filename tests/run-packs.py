@@ -22,10 +22,13 @@ os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 sys.path.insert(0, str(ROOT / "session-master-kit"))
 from smk.base import platform_compat as pc  # noqa: E402
 sys.path.pop(0)
+sys.path.insert(0, str(ROOT / "tests"))
+import kit as tkit  # noqa: E402
+sys.path.pop(0)
 
 
 def record_timings(records):
-	"""Send completed pack results to the checkout's dashboard state in one pass."""
+	"""Send completed pack results to an already claimed checkout's dashboard state in one pass."""
 	kit = ROOT / "session-master-kit"
 	spec = importlib.util.spec_from_file_location("smk_pack_loader", kit / "kit_loader.py")
 	loader = importlib.util.module_from_spec(spec)
@@ -36,6 +39,9 @@ def record_timings(records):
 	history = loader.load("session_master_run_history", str(kit / "run_history.py"))
 	config = providers.load_config(str(ROOT), str(kit))
 	state = providers.state_dir(str(ROOT), config)
+	owner = providers.state_owner(state)
+	if not owner or providers.PC.path_key(os.path.realpath(owner)) != providers.PC.path_key(os.path.realpath(ROOT)):
+		return
 	registry = providers.project_registry(str(kit), config, state)
 	for name, started, duration, counts in records:
 		history.record_pack(providers.PC, state, name, started, duration, counts, registry.current() if registry else "home")
@@ -124,9 +130,66 @@ def suite(pack, timeout=7200, jobs=None, barrier=None, cancel=None):
 	return counts
 
 
+def worker_dir():
+	"""Find the worker root, shared by all checkouts and invocations of that worker."""
+	explicit = os.environ.get("SMK_AGENT_WORK")
+	if explicit:
+		return Path(explicit).expanduser().resolve()
+	for path in (ROOT, Path.cwd()):
+		parts = path.resolve().parts
+		for i in range(len(parts) - 2, -1, -1):
+			if parts[i] == "agents":
+				return Path(*parts[:i + 2])
+	return None
+
+
+def mac_full_guard(work, integration=False, modules=""):
+	"""Refuse expensive macOS worker runs before starting any test."""
+	if work and sys.platform == "darwin" and (integration or modules == "all") and os.environ.get("SMK_ALLOW_MAC_FULL") != "1":
+		print("Full integration or all-module coverage in a macOS agent work directory requires SMK_ALLOW_MAC_FULL=1.", file=sys.stderr)
+		return 2
+	return 0
+
+
+def reserve_full_run(work):
+	"""Atomically reserve one of two full pack starts for this worker, even across concurrent invocations."""
+	if not work or os.environ.get("SMK_ALLOW_FULL_PACKS") == "1":
+		return 0
+	for slot in (1, 2):
+		try:
+			(work / (".smk-full-pack-%d" % slot)).mkdir()
+			return 0
+		except FileExistsError:
+			continue
+		except OSError as exc:
+			print("Cannot reserve a full pack run: %s" % exc, file=sys.stderr)
+			return 2
+	print("Worker full pack limit reached (2 starts). Use targeted tests or set SMK_ALLOW_FULL_PACKS=1.", file=sys.stderr)
+	return 2
+
+
+def coverage_guard(modules, jobs, command):
+	"""Validate coverage options before coverage discovery or environment setup."""
+	integration = not command or "--integration" in command or any(
+		a == "--pack" and b == "integration" for a, b in zip(command, command[1:]))
+	smoke_only = "--smoke" in command or any(a == "--pack" and b == "smoke" for a, b in zip(command, command[1:]))
+	full = integration or modules == "all" or (
+		"--only" not in command and not any(a.startswith("--only=") for a in command)
+		and not smoke_only and any(Path(a).name in ("tests.sh", "tests.bat", "run-packs.py", "run-parallel.py", "test-kit.sh")
+		                                      for a in command))
+	serial = jobs == "1" or "--jobs=1" in command or any(a == "--jobs" and b == "1" for a, b in zip(command, command[1:]))
+	if full and serial and os.environ.get("SMK_ALLOW_SERIAL_COVERAGE") != "1":
+		print("Full coverage with --jobs 1 requires SMK_ALLOW_SERIAL_COVERAGE=1.", file=sys.stderr)
+		return 2
+	return mac_full_guard(worker_dir(), integration, modules)
+
+
 def main(args):
 	"""Overlap independent packs within one device budget and record history in pack order."""
 	args = list(args)
+	tmpfs = "--tmpfs" in args
+	if tmpfs:
+		args.remove("--tmpfs")
 	jobs = None
 	if "--jobs" in args:
 		i = args.index("--jobs")
@@ -140,13 +203,21 @@ def main(args):
 	if len(args) == 2 and args[0] == "--pack" and args[1] in ("smoke", "default", "integration"):
 		packs = (args[1],)
 	if packs is None:
-		print("usage: tests.sh | tests.bat [--jobs N] [--smoke | --integration | --pack NAME]", file=sys.stderr)
+		print("usage: tests.sh | tests.bat [--jobs N] [--tmpfs] [--smoke | --integration | --pack NAME]", file=sys.stderr)
+		return 2
+	work = worker_dir()
+	if mac_full_guard(work, "integration" in packs):
+		return 2
+	if any(name != "smoke" for name in packs) and reserve_full_run(work):
 		return 2
 	if not jobs and len(packs) > 1:
-		sys.path.insert(0, str(ROOT / "tests"))
-		import kit
-		sys.path.pop(0)
-		jobs = kit.worker_count()
+		jobs = tkit.worker_count()
+	with tkit.test_temp_storage(tmpfs and any(name != "smoke" for name in packs)):
+		return run_packs(packs, jobs)
+
+
+def run_packs(packs, jobs):
+	"""Run all selected packs before releasing their shared temporary storage."""
 	cancel = threading.Event()
 
 	def run(name, slots, barrier):
@@ -192,4 +263,6 @@ def main(args):
 
 if __name__ == "__main__":
 	pc.on_stop_signals(lambda signum, frame: sys.exit(128 + signum))
+	if len(sys.argv) >= 4 and sys.argv[1] == "--coverage-guard":
+		sys.exit(coverage_guard(sys.argv[2], sys.argv[3], sys.argv[4:]))
 	sys.exit(main(sys.argv[1:]))

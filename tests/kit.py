@@ -23,15 +23,22 @@ Standard library only, Python 3.8 syntax. Plain functions, no framework.
     run_script(path, args, ...)     run a Python file in isolated mode; free_port(), write(), read()
 """
 import atexit
+from contextlib import contextmanager, ExitStack
 import importlib.util
 import json
 import os
+import plistlib
+import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import uuid
+from xml.parsers.expat import ExpatError
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TESTS)
@@ -265,16 +272,181 @@ if os.path.basename(sys.argv[0]).startswith(("test-kit-", "live_")):
 	isolate_home(temp_dir("kit-test-home-"))
 
 
+def _storage_command(*args):
+	"""Run a native storage command outside the test process group."""
+	return subprocess.run(args, check=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+	                      stderr=subprocess.PIPE, timeout=60, start_new_session=True).stdout
+
+
+@contextmanager
+def _defer_storage_signals():
+	"""Finish acquiring or releasing a mount before delivering a stop signal."""
+	handlers, pending = {}, []
+	if threading.current_thread() is threading.main_thread():
+		for number in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", signal.SIGTERM)):
+			handler = signal.getsignal(number)
+			if handler != signal.SIG_IGN and number not in handlers:
+				handlers[number] = handler
+				signal.signal(number, lambda signum, frame: pending.append((signum, frame)))
+	try:
+		yield
+	finally:
+		for number, handler in handlers.items():
+			signal.signal(number, handler)
+		if pending:
+			number, frame = pending[0]
+			handler = handlers[number]
+			if callable(handler):
+				handler(number, frame)
+			else:
+				raise SystemExit(128 + number)
+
+
+def _tmpfs_parent():
+	"""Find a writable, executable tmpfs with room for test sandboxes (including container mounts)."""
+	try:
+		with open("/proc/self/mountinfo", encoding="utf-8") as stream:
+			mounts = []
+			for line in stream:
+				left, right = line.split(" - ", 1)
+				fields = left.split()
+				path = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[4])
+				mounts.append((path, right.split()[0], fields[5].split(",")))
+	except (OSError, ValueError, IndexError):
+		return None
+	for candidate in (tempfile.gettempdir(), "/tmp", "/dev/shm"):
+		path = os.path.realpath(candidate)
+		covering = [m for m in mounts if os.path.commonpath((m[0], path)) == m[0]]
+		if not covering:
+			continue
+		_, kind, options = max(covering, key=lambda m: len(m[0]))
+		if kind == "tmpfs" and "noexec" not in options and "ro" not in options:
+			try:
+				if os.access(path, os.W_OK | os.X_OK) and shutil.disk_usage(path).free >= 256 * 1024**2:
+					return path
+			except OSError:
+				pass
+	return None
+
+
+def _release_storage(command, retry):
+	"""Release only a mount created by this run, retrying if the normal detach fails."""
+	try:
+		_storage_command(*command)
+	except (OSError, subprocess.SubprocessError):
+		try:
+			_storage_command(*retry)
+		except (OSError, subprocess.SubprocessError) as ex:
+			print("WARNING: could not release test storage: %s" % ex, file=sys.stderr)
+			return False
+	return True
+
+
+def _unmount_test_tmpfs(path):
+	"""Remove the mount point only after the tmpfs has been unmounted."""
+	if _release_storage(("umount", path), ("umount", "-l", path)):
+		os.rmdir(path)
+
+
+def _linux_test_storage(owned):
+	"""Use an existing tmpfs, or try a private 2 GiB mount (no privilege escalation)."""
+	parent = _tmpfs_parent()
+	if parent:
+		root = tempfile.mkdtemp(prefix="smk-ram-", dir=parent)
+		owned.callback(shutil.rmtree, root, ignore_errors=True)
+		return root
+	root = tempfile.mkdtemp(prefix="smk-ram-")
+	try:
+		_storage_command("mount", "-t", "tmpfs", "-o", "size=2g,mode=0700,uid=%d,gid=%d,exec" %
+		                 (os.getuid(), os.getgid()), "tmpfs", root)
+	except (OSError, subprocess.SubprocessError):
+		if os.path.ismount(root):
+			_unmount_test_tmpfs(root)
+		else:
+			os.rmdir(root)
+		raise
+	owned.callback(_unmount_test_tmpfs, root)
+	return root
+
+
+def _mac_test_storage(owned):
+	"""Attach a private 2 GiB RAM disk and find its actual volume mount point."""
+	output = _storage_command("hdiutil", "attach", "-nomount", "ram://4194304")
+	device = output.decode("utf-8", "replace").split()
+	if not device or not re.fullmatch(r"/dev/disk\d+", device[0]):
+		raise ValueError("hdiutil did not return a disk device")
+	device = device[0]
+	owned.callback(_release_storage, ("hdiutil", "detach", device), ("hdiutil", "detach", "-force", device))
+	_storage_command("diskutil", "eraseVolume", "HFS+", "SMK-" + uuid.uuid4().hex[:12], device)
+	try:
+		info = plistlib.loads(_storage_command("diskutil", "info", "-plist", device))
+	except (plistlib.InvalidFileException, ExpatError) as ex:
+		raise ValueError("diskutil did not return volume information") from ex
+	parent = info.get("MountPoint") if isinstance(info, dict) else None
+	if not parent or not os.path.isabs(parent):
+		raise ValueError("RAM disk has no mount point")
+	root = tempfile.mkdtemp(prefix="smk-", dir=parent)
+	owned.callback(shutil.rmtree, root, ignore_errors=True)
+	return root
+
+
+@contextmanager
+def test_temp_storage(enabled):
+	"""Opt into RAM-backed temp files for the lifetime of a runner and its children."""
+	if not enabled:
+		yield
+		return
+	owned = ExitStack()
+	root = None
+	previous = {key: os.environ.get(key) for key in ("TMPDIR", "TEMP", "TMP")}
+	previous_cache = tempfile.tempdir
+	try:
+		with _defer_storage_signals():
+			try:
+				if sys.platform.startswith("linux"):
+					root = _linux_test_storage(owned)
+				elif sys.platform == "darwin":
+					root = _mac_test_storage(owned)
+				else:
+					raise OSError("RAM-backed test storage is unavailable on this platform")
+			except (OSError, ValueError, subprocess.SubprocessError) as ex:
+				owned.close()
+				print("WARNING: --tmpfs unavailable (%s), using normal temporary storage" % ex, file=sys.stderr)
+			if root:
+				os.environ.update({key: root for key in previous})
+				tempfile.tempdir = root
+				print("Using RAM-backed test storage: %s" % root, file=sys.stderr)
+		yield
+	finally:
+		with _defer_storage_signals():
+			if root:
+				for key, value in previous.items():
+					if value is None:
+						os.environ.pop(key, None)
+					else:
+						os.environ[key] = value
+				tempfile.tempdir = previous_cache
+			owned.close()
+
+
 def clean_env(**extra):
-	"""Return os.environ without kit and provider variables (MASTER_*, SESSION_MASTER*, CLAUDE_*), plus EXTRA."""
-	env = {k: v for k, v in os.environ.items() if not k.startswith(("MASTER_", "SESSION_MASTER", "CLAUDE_", "SMK_AGENT_"))}
+	"""Return os.environ without kit variables or provider project, state and index directory overrides, plus EXTRA."""
+	env = {k: v for k, v in os.environ.items() if not k.startswith(("MASTER_", "SESSION_MASTER", "CLAUDE_", "SMK_AGENT_"))
+	       and not k.endswith(("_MASTER_DIR", "_PROJECT_DIR", "_RAG_DIR"))}
 	env.pop("AGENT_ROOT", None)
 	env.update(extra)
 	return env
 
 
+def fixture_env(root, **extra):
+	"""Return a clean environment with a private home under the fixture's temporary root."""
+	home = os.path.join(root, "home")
+	os.makedirs(home, exist_ok=True)
+	return clean_env(**dict({"HOME": home, "USERPROFILE": home}, **extra))
+
+
 class Project:
-	"""A temporary project: folders `tmp`, `proj` (with .claude) and `state`, and `env`, a clean environment that points the kit at them."""
+	"""A temporary project with `proj`, `state`, `home` and a clean environment pointing the kit at them."""
 
 	def __init__(self, prefix="kit-"):
 		"""Create a temporary project and isolate its environment."""
@@ -282,8 +454,8 @@ class Project:
 		self.proj = os.path.join(self.tmp, "proj")
 		self.state = os.path.join(self.tmp, "state")
 		os.makedirs(os.path.join(self.proj, ".claude"))
-		self.env = clean_env(CLAUDE_SESSION_PID=str(os.getpid()), CLAUDE_PROJECT_DIR=self.proj, CLAUDE_MASTER_DIR=self.state,
-		                     MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1")
+		self.env = fixture_env(self.tmp, CLAUDE_SESSION_PID=str(os.getpid()), CLAUDE_PROJECT_DIR=self.proj, CLAUDE_MASTER_DIR=self.state,
+		                       MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1")
 
 	def run(self, script, *args, **kw):
 		"""Run the kit script SCRIPT (name or path) with ARGS in this project; see run_script for the options and the result."""
@@ -337,3 +509,19 @@ def read(path):
 	"""Return the text of PATH."""
 	with open(path, encoding="utf-8") as f:
 		return f.read()
+
+
+def _isolate_direct_test():
+	"""Give directly invoked default files the same private fallback home and temp directory as the runner."""
+	if os.path.dirname(os.path.abspath(sys.argv[0])) != os.path.join(TESTS, "default") or os.environ.get("SMK_TEST_SANDBOX"):
+		return
+	root = temp_dir("smkt-direct-")
+	tmp = os.path.join(root, "tmp")
+	os.mkdir(tmp)
+	env = fixture_env(root, TMPDIR=tmp, TEMP=tmp, TMP=tmp, SMK_TEST_SANDBOX=root)
+	os.environ.clear()
+	os.environ.update(env)
+	tempfile.tempdir = tmp
+
+
+_isolate_direct_test()

@@ -57,7 +57,7 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
 	"q-picture": """python3 -I session-master-kit/master.py q-picture N PATH [PATH ...]  # attach pictures to an open question without sending a notification""",
 	"q-edit": """python3 -I session-master-kit/master.py q-edit N [--newlines] [--title T] [--default D] [--project NAME] [--text "QUESTION"] [--picture PATH ...] [--add-picture PATH ...]  # edit supplied fields of an open question; --picture replaces its pictures, --add-picture adds; both count as new in this round""",
 	"q-list": """python3 -I session-master-kit/master.py q-list [--all|--master] [--full] | q-asked N | q-answer N [--newlines] "ANSWER" [--date D] | q-done N [REASON]  # REASON is stored as "Closed by the master: REASON"
-                                               # q-list shows unhandled answers; an answer entered by the master is marked handled""",
+                                               # q-list shows unhandled answers; use q-handled after acting on them""",
 	"q-ask": """python3 -I session-master-kit/master.py q-ask [--newlines] [--project NAME] [--topic LABEL] "QUESTION"  # start a question from the author""",
 	"q-review": """python3 -I session-master-kit/master.py q-review N approve [A|B|C] [--note TEXT] | q-review N redo --note TEXT""",
 	"q-handled": """python3 -I session-master-kit/master.py q-handled N[,N] [NOTE]   # acknowledge answers after acting on them""",
@@ -67,7 +67,8 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
 	"q-read": """python3 -I session-master-kit/master.py q-read N [--undo]  # mark the latest master message read or unread""",
 	"q-show": """python3 -I session-master-kit/master.py q-show N | t-show N | q-history N | t-history N | t-reopen N | t-trace N [--md|--json] | ledger-stats | ledger-import   # 9.9.0: append-only ledger (docs/ledger.jsonl) is the source of truth; the .md files are views""",
 	"t-add": """python3 -I session-master-kit/master.py t-add --title T [--source S] [--only-provider P] [--on DEPENDENCIES | --after DEPENDENCIES] "TASK\"""",
-	"t-list": """python3 -I session-master-kit/master.py t-list [--all] [--full | --flat] [--paused] [--only-provider P] | t-status N "doing: ..." | t-done N "RESULT" [--date D]""",
+	"t-list": """python3 -I session-master-kit/master.py t-list [--all | --state open] [--full | --flat] [--paused | --active] [--no-prerelease] [--only-provider P] | t-status N "doing: ..." | t-done N[,N] "RESULT" [--date D]
+                                               # --active skips held tasks; --no-prerelease only skips DONE, PRE-RELEASE tasks. t-done closes selected tasks together.""",
 	"t-amend": """python3 -I session-master-kit/master.py t-amend N "EXTRA INSTRUCTIONS"   # append to an open or paused task that is not started (original text kept); use it instead of a second t-add""",
 	"t-pause": """python3 -I session-master-kit/master.py t-pause N [REASON] | t-resume N | t-pause --project NAME [REASON] | t-resume --project NAME   # PAUSED task state: stays open, skipped by the task loop""",
 	"t-dep-done": """python3 -I session-master-kit/master.py t-dep-done N KEY   # close the author action in --on "author KEY TEXT" """,
@@ -87,9 +88,9 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
                                                # 10.2.0: what consumes tokens / time / spend; trend vs the previous D days; --md writes a file
 python3 -I session-master-kit/master.py report --baseline FROM..TO --current FROM..TO
                                                # Compare usage and context by kind over two UTC date ranges (exclusive ends).""",
-	"brief": """python3 -I session-master-kit/master.py brief JOB [--provider P] [--model M] [--effort LEVEL] [--context-limit TOKENS] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]] [--register-only | --write FILE] [--work-dir DIR | --no-work-dir] [--kind K[,K]] [--copy [SOURCE] | --no-copy]   # Takes an open task number or creates a task for a new job label. Use the resulting tN-prefixed name for agent commands. Without --provider, recommend by kind and cached quota. --write FILE writes the skeleton to FILE (never overwrites). --kind: the agent reads only the hard rules of these kinds
+	"brief": """python3 -I session-master-kit/master.py brief JOB [--provider P] [--model M] [--effort LEVEL] [--context-limit TOKENS] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]] [--register-only | --write FILE | --out FILE] [--work-dir DIR | --no-work-dir] [--kind K[,K]] [--copy [SOURCE] | --no-copy]   # Takes an open task number or creates a task for a new job label. Use the resulting tN-prefixed name for agent commands. Without --provider, recommend by kind and cached quota. --write FILE (alias --out FILE) writes the skeleton to FILE (never overwrites). --kind: the agent reads only the hard rules of these kinds
                                                # --copy: prepare or reuse the job's copy; SOURCE defaults to copies.source or the project. Config brief.auto_copy_kinds enables copies by kind with brief.auto_copy_max_bytes (default 2 GiB). --no-copy skips the automatic copy.""",
-	"brief-2": """python3 -I session-master-kit/master.py brief JOB --continue [--model M] [--effort LEVEL] [--context-limit TOKENS] [--model-reason TEXT] [--provider P] [--kind K[,K]] [--from OWNER] [--task N[,N]] [--write FILE] [--no-register]   # the short brief of the agent that continues JOB after `STATUS: HANDOFF` (same status file, work folder, copy, tasks)""",
+	"brief-2": """python3 -I session-master-kit/master.py brief JOB --continue [--model M] [--effort LEVEL] [--context-limit TOKENS] [--model-reason TEXT] [--provider P] [--kind K[,K]] [--from OWNER] [--task N[,N]] [--write FILE | --out FILE] [--no-register]   # the short brief of the agent that continues JOB after `STATUS: HANDOFF` (same status file, work folder, copy, tasks)""",
 	"rules": """python3 -I session-master-kit/master.py rules [--kind K[,K]] [--list]   # the hard rules for these kinds of job, word for word (tag `[for: art, board]` on a
                                                # rule or heading; kinds = task_categories); --list: one line per rule with its kinds""",
 	"brief-check": """python3 -I session-master-kit/master.py brief-check JOB [--file FILE]   # exit 1 for <placeholders>; warn about missing copies and Git blocked for agents""",
@@ -123,18 +124,24 @@ python3 -I session-master-kit/master.py report --baseline FROM..TO --current FRO
 	"plugin-api": """python3 -I session-master-kit/master.py plugin-api  # concise Plugin API cheat sheet (events, api.* methods, hooks)""",
 	"stats": """python3 -I session-master-kit/master.py stats [show|record|backfill|summary [--days N]|brief|agent-tokens AGENT]   # 9.1.0: token statistics of sessions + agents (session-stats.py); no args = record + 3-line summary; `claim` and `agent-done` run it automatically""",
 	"push-record": """python3 -I session-master-kit/master.py push-record HASH | push-check [--limit N]   # 10.10.0: daily push counter (ledger events; config push_limit_per_day, default 3, 0 = off); push-check exits 1 when the next push would exceed the limit""",
-	"context-tune": """python3 -I session-master-kit/master.py context-tune [--json] [--dry-run] [--ledger FILE] [--apply MODEL] [--apply-claude [--settings FILE]]   # 10.9.0: per-model
+	"context-tune": """python3 -I session-master-kit/master.py context-tune [--json] [--dry-run] [--ledger FILE] [--apply MODEL] [--apply-claude | --apply-gemini] [--settings FILE]   # 10.9.0: per-model
                                                # master context limits from the session statistics incl. the restart cost (formula:
                                                # context_tuning.py; opt-in "context_tuning" for the hooks); --apply-claude writes Claude
-                                               # Code's per-model autoCompactWindow; --apply MODEL makes the recommendation active; `--history [N] [--model M]` prints the trend""",
+                                               # Code's per-model autoCompactWindow; --apply-gemini writes Gemini CLI's compressionThreshold;
+                                               # --apply MODEL makes the recommendation active; `--history [N] [--model M]` prints the trend""",
 	"compact-ready": """python3 -I session-master-kit/master.py compact-ready [--json] [--transcript FILE]   # 10.10.0: READY / DEFERRED + reasons (running agents or processes,
                                                # unread inbox, stale handover, git merge in progress, recent activity) for the hard-limit compaction""",
 	"copy": """python3 -I session-master-kit/master.py copy JOB [--source DIR] [--dest DIR] | copies [--overlap]   # 10.10.0: own local copy per agent (any
                                                # folder, no git; registry <state>/copies.json; config "copies": source, dir, test, ignore,
                                                # keep_both); --overlap: files changed in more than one open copy""",
+	"copy-prewarm": """python3 -I session-master-kit/master.py copy-prewarm JOB... [--source DIR]
+                                               # prepare copies using the final job names (e.g. t12-parser); brief JOB --copy reuses them.""",
 	"copy-refresh": """python3 -I session-master-kit/master.py copy-refresh JOB [--target DIR] [--keep-both] [--write-markers]
                                                # brings the newer state of the target into an open copy and makes it the copy's base;
                                                # conflicts are listed and nothing is written, unless --write-markers""",
+	"release-check": """python3 -I session-master-kit/master.py release-check [DIR] [--forbid TERM]...
+                                               # developer checkout checks: version files, README, CHANGELOG, staged and unstaged diff whitespace;
+                                               # repeat --forbid for case-insensitive literal terms in tracked and unignored text files. Git unavailable = SKIP and exit 1.""",
 	"merge-copies": """python3 -I session-master-kit/master.py merge-copies JOB... [--target DIR] [--test CMD | --no-test] [--test-end] [--dry-run] [--force] [--keep-both] [--verbose]
                                                # 10.10.0: each copy's changes -> three-way merge into the target, in order (no git);
                                                # tests after each; stops at the first conflict/failure; rerun = resume; no commit""",

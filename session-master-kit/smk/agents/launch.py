@@ -7,7 +7,7 @@ import sys
 from smk.agents import registry, status_files
 from smk.base import platform_compat as PC
 from smk.base.flat import submod
-from smk.session import home
+from smk.session import home, identity
 
 
 KIND_TIERS = dict(code="mid", hard="top", fix="mid", review="mid", sweep="light", translate="mid")
@@ -51,7 +51,7 @@ def import_session(provider, work):
 				raise ValueError(f"invalid {key} in {path}")
 			values[key] = parts[0]
 	session = values.get(provider.AGENT_SESSION_KEY, "")
-	if not re.fullmatch(r"[\w][\w-]*", session):
+	if not identity.normalize_session_id(session):
 		raise ValueError(f"invalid or missing {provider.NAME} session id in {path}")
 	return dict(agent_id=session, root=values.get("ROOT"), job_kind=values.get("KIND") or "code",
 	            observed_model=values.get("MODEL"), observed_effort=values.get("EFFORT"))

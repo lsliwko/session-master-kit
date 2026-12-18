@@ -1,5 +1,5 @@
 """Code of agent-brief-hook.py: the script is a thin entry point that loads this module."""
-import json, os, sys
+import json, os, re, sys
 
 
 KIT_DIR = globals().get("KIT_DIR") or sys.modules["smk_kit_loader"].KIT_DIR	# the hook script sets the kit folder before this module runs
@@ -22,8 +22,16 @@ BLOCKED = ('Blocked: every agent brief must start with "Read {rules} first (whol
 
 def names_rules(prompt):
 	"""True when PROMPT names the hard-rules file or the command that prints the rules for a kind of job (--list only names them)."""
-	import re
 	return RULES in prompt or bool(re.search(r"""master\.py["']?\s+rules\s+--kind\s+\w(?![^\n`]*--list)""", prompt))
+
+
+def needs_stop_after(prompt):
+	"""Code, test and full-rules briefs must name a concrete stopping point."""
+	kinds = re.search(r"""master\.py["']?\s+rules\s+--kind\s+([\w,-]+)""", prompt)
+	if not kinds:
+		kinds = re.search(r"(?im)^[ \t]*KIND:[ \t]*([\w,-]+)", prompt)
+	return not kinds or bool({"code", "test", "hard"} & set(kinds[1].lower().split(",")))
+
 
 def task_name_hint(inp):
 	"""Non-blocking hint when the Agent description lacks T<n> of the tasks the brief's registered agent serves (never raises)."""
@@ -89,6 +97,10 @@ def main():
 	if str(inp.get("subagent_type")) in EXEMPT:
 		return P.emit_pre_tool_result(proto)
 	if names_rules(str(inp.get("prompt") or "")):
+		prompt = inp["prompt"]
+		if needs_stop_after(prompt) and not re.search(r"(?m)^[ \t]*STOP AFTER:[ \t]*\S[^\r\n]*", prompt):
+			return P.emit_pre_tool_result(proto, denied_reason=(
+				"Blocked: code and full-rules agent briefs require a STOP AFTER: line naming the final checks and report."))
 		# model check: coding briefs should run on the mid tier unless the brief records a reason (MODEL: X (reason: ...))
 		model = str(inp.get("model") or "").strip()
 		prov = P.env_provider_hint() or P.DEFAULT_PROVIDER

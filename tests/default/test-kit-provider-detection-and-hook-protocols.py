@@ -173,6 +173,8 @@ class TestProviderDetection(unittest.TestCase):
 		self.assertEqual(P.detect_provider_cmd("/usr/local/bin/copilot"), "copilot")
 		self.assertEqual(P.detect_provider_cmd("/usr/local/bin/kiro-cli chat"), "kiro")
 		self.assertEqual(P.detect_provider_cmd("q chat --trust-all-tools"), "kiro")
+		self.assertEqual(P.detect_provider_cmd("/opt/homebrew/bin/kimi -p prompt"), "kimi")
+		self.assertEqual(P.detect_provider_cmd("node /usr/lib/@moonshot-ai/kimi-code/dist/cli.js"), "kimi")
 		self.assertEqual(P.detect_provider_cmd("/opt/homebrew/bin/ollama serve"), "ollama")
 		self.assertIsNone(P.detect_provider_cmd("/usr/bin/python3 server.py"))
 
@@ -181,9 +183,12 @@ class TestProviderDetection(unittest.TestCase):
 		self.assertEqual(P.resolve_model_tier("top", provider="claude"), "opus")
 		self.assertEqual(P.resolve_model_tier("mid", provider="claude"), "sonnet")
 		self.assertEqual(P.resolve_model_tier("light", provider="claude"), "haiku")
-		self.assertEqual(P.resolve_model_tier("top", provider="gemini"), "pro")
-		self.assertEqual(P.resolve_model_tier("mid", provider="gemini"), "flash")
-		self.assertEqual(P.resolve_model_tier("light", provider="gemini"), "flash_lite")
+		self.assertEqual(P.resolve_model_tier("top", provider="gemini"), "gemini-4-neon-high")
+		self.assertEqual(P.resolve_model_tier("mid", provider="gemini"), "gemini-helium-high")
+		self.assertEqual(P.resolve_model_tier("light", provider="gemini"), "gemini-helium-low")
+		self.assertEqual(P.resolve_model_tier("deep", provider="gemini"), "gemini-4-carbon-high")
+		config = P.json5_load(os.path.join(PROJECT_DIR, "session-master-config.json"))
+		self.assertEqual(config["model_tiers"]["gemini"], P.DEFAULT_MODEL_TIERS["gemini"])
 		self.assertEqual(P.resolve_model_tier("top", provider="gpt"), "gpt-6.3-astra")
 		self.assertEqual(P.resolve_model_tier("mid", provider="gpt"), "gpt-6.2-sol")
 		self.assertEqual(P.resolve_model_tier("light", provider="gpt"), "gpt-6-luna")
@@ -238,6 +243,12 @@ class TestProviderDetection(unittest.TestCase):
 				self.assertEqual(audit_ids(payload)[0], sid)
 		self.assertNotIn("session_id", P.normalize_hook_payload({})[1])
 		self.assertNotIn("session_id", P.normalize_hook_payload({"codex_session_id": ""})[1])
+
+	def test_gemini_model_keywords(self):
+		"""Recognize Gemini model families even without the provider prefix."""
+		for model in ("helium-high", "helium-low", "hydrogen", "carbon-high", "neon-high", "flash_lite", "pro-high"):
+			with self.subTest(model=model):
+				self.assertEqual(P.infer_provider_from_model(model), "gemini")
 
 	def test_cursor_windsurf_copilot_hook_protocols(self):
 		"""Cursor, Windsurf and Copilot payloads are recognized and normalized, and master.py hook answers in each host's format."""
@@ -323,6 +334,8 @@ class TestMultiProtocolHooks(unittest.TestCase):
 		         "tool_name": "spawn_agent", "tool_input": {"message": "Do work", "task_name": "demo"}}
 		self.assertEqual(_run_hook(["agent-brief-hook.py"], event).returncode, 2)
 		event["tool_input"]["message"] = "Read docs/hard-rules.md first. Status file: docs/agent-status/demo.md"
+		self.assertEqual(_run_hook(["agent-brief-hook.py"], event).returncode, 2)
+		event["tool_input"]["message"] += "\nSTOP AFTER: targeted checks and report."
 		self.assertEqual(_run_hook(["agent-brief-hook.py"], event).returncode, 0)
 		with tempfile.TemporaryDirectory() as state:
 			event.update(hook_event_name="PostToolUse", tool_response={"agent_id": "codex-example"})
@@ -352,7 +365,7 @@ class TestMultiProtocolHooks(unittest.TestCase):
 		self.assertEqual(bad.returncode, 2)
 		self.assertIn("docs/hard-rules.md", bad.stderr)
 
-		ok = _run_hook(["agent-brief-hook.py"], {"tool_name": "Agent", "tool_input": {"subagent_type": "general-purpose", "prompt": "Read docs/hard-rules.md first."}})
+		ok = _run_hook(["agent-brief-hook.py"], {"tool_name": "Agent", "tool_input": {"subagent_type": "general-purpose", "prompt": "Read docs/hard-rules.md first.\nSTOP AFTER: targeted checks."}})
 		self.assertEqual(ok.returncode, 0)
 
 	def test_agent_brief_hook_antigravity(self):
@@ -363,7 +376,7 @@ class TestMultiProtocolHooks(unittest.TestCase):
 		self.assertEqual(out["decision"], "deny")
 		self.assertIn("docs/hard-rules.md", out["reason"])
 
-		ok = _run_hook(["agent-brief-hook.py"], {"toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Role": "Coder", "Prompt": "Read docs/hard-rules.md first."}}})
+		ok = _run_hook(["agent-brief-hook.py"], {"toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Role": "Coder", "Prompt": "Read docs/hard-rules.md first.\nSTOP AFTER: targeted checks."}}})
 		self.assertEqual(ok.returncode, 0)
 		self.assertEqual(json.loads(ok.stdout)["decision"], "allow")
 
@@ -537,7 +550,7 @@ class TestAgentModelCheck(unittest.TestCase):
 	def test_model_policy(self):
 		"""Check: model policy."""
 		env = {"SESSION_MASTER_PROVIDER": "claude"}
-		base = "Read docs/hard-rules.md first. MODEL: %s"
+		base = "Read docs/hard-rules.md first.\nSTOP AFTER: targeted checks.\nMODEL: %s"
 		r = _run_hook(["agent-brief-hook.py"], self._ev(base % "opus", model="opus"), env)
 		self.assertEqual(r.returncode, 2)
 		self.assertIn("mid tier", r.stderr)
@@ -557,7 +570,7 @@ class TestAgentModelCheck(unittest.TestCase):
 	def test_codex_model_policy(self):
 		"""Allow the Codex mid model and require a reason for both premium tiers and their shared ID."""
 		env = {"SESSION_MASTER_PROVIDER": "gpt"}
-		base = "Read docs/hard-rules.md first. MODEL: "
+		base = "Read docs/hard-rules.md first.\nSTOP AFTER: targeted checks.\nMODEL: "
 		event = {"turn_id": "turn", "hook_event_name": "PreToolUse", "tool_name": "spawn_agent"}
 		event["tool_input"] = {"message": base + "gpt-6.2-sol", "model": "gpt-6.2-sol"}
 		r = _run_hook(["agent-brief-hook.py"], event, env)

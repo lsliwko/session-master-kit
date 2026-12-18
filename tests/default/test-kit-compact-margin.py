@@ -64,5 +64,80 @@ class CompactBuffer(unittest.TestCase):
 		self.assertEqual(T.apply_claude_windows(path, wins, P.write_atomic), [])
 
 
+class GeminiThreshold(unittest.TestCase):
+	"""Gemini CLI uses one fractional threshold and preserves other settings."""
+
+	def test_thresholds(self):
+		model = "gemini-2.5-pro"
+		doc = {"models": {model: {"provider": "gemini", "hard": 200000, "ceiling": 300000},
+		                  "unknown": {"provider": "gemini", "hard": 200000}, MODEL: DOC["models"][MODEL]}}
+		self.assertEqual(T.gemini_windows(doc, {}, {}), {model: 0.345})
+		cfg = {"context_tuning": {"enabled": True, "compact_buffer": 50000, "model_windows": {model: 500000}}}
+		self.assertEqual(T.gemini_windows(doc, cfg, {}), {model: 0.5})
+		settings = {"provider_rules": {"gemini": {"master_context": 400000}}}
+		self.assertEqual(T.gemini_windows(doc, cfg, settings), {model: 0.9})
+		doc["models"][model]["applied"] = True
+		self.assertEqual(T.gemini_windows(doc, {}, settings), {model: 0.245})
+		cfg["context_tuning"]["model_windows"][model] = 200000
+		self.assertEqual(T.gemini_windows(doc, cfg, {}), {model: 1.0})
+		self.assertEqual(T.gemini_windows(doc, {"context_tuning": {"compact_buffer": 0}}, {}), {model: 0.2})
+
+	def test_settings_merge(self):
+		with tempfile.TemporaryDirectory() as tmp:
+			path = os.path.join(tmp, ".gemini", "settings.json")
+			wins = {"gemini-2.5-pro": 0.245, "gemini-2.5-flash": 0.345}
+			self.assertEqual(T.apply_gemini_windows(path, {}, P.write_atomic), [])
+			self.assertEqual(T.apply_gemini_windows(path, wins, P.write_atomic, dry_run=True), [("gemini-2.5-pro", None, 0.245)])
+			self.assertFalse(os.path.exists(os.path.dirname(path)))
+			T.apply_gemini_windows(path, wins, P.write_atomic)
+			self.assertEqual(BASE.jload(path), {"model": {"compressionThreshold": 0.245}})
+			original = {"model": {"name": "gemini-2.5-pro", "compressionThreshold": 0.8}, "hooks": {"BeforeAgent": []}, "other": 1}
+			P.write_atomic(path, json.dumps(original))
+			self.assertEqual(T.apply_gemini_windows(path, wins, P.write_atomic, dry_run=True), [("gemini-2.5-pro", 0.8, 0.245)])
+			self.assertEqual(BASE.jload(path), original)
+			T.apply_gemini_windows(path, wins, P.write_atomic)
+			original["model"]["compressionThreshold"] = 0.245
+			self.assertEqual(BASE.jload(path), original)
+			self.assertEqual(T.apply_gemini_windows(path, wins, P.write_atomic), [])
+			for invalid in ("{", "[]", '{"model": []}', '{"other": 1, "other": 2}'):
+				P.write_atomic(path, invalid)
+				with self.assertRaises(ValueError):
+					T.apply_gemini_windows(path, wins, P.write_atomic)
+				self.assertEqual(BASE.text(path), invalid)
+
+
+class GeminiCommand(BASE.Project):
+	"""Apply the Gemini threshold from a real fixture ledger through the CLI."""
+
+	def test_apply_gemini(self):
+		P.write_atomic(os.path.join(self.state, "session-stats.jsonl"), json.dumps(BASE.session_row("gemini-2.5-pro", 40000, 140000, 50, provider="gemini")) + "\n")
+		path = os.path.join(self.proj, ".gemini", "settings.json")
+		rc, out, err = self.run_k("master.py", "context-tune", "--apply-gemini", "--dry-run")
+		self.assertEqual(rc, 0, err)
+		self.assertIn("compressionThreshold unset -> 0.345 (dry run)", out)
+		self.assertFalse(os.path.exists(path))
+		self.assertFalse(os.path.exists(T.tuned_path(self.state)))
+		rc, out, err = self.run_k("master.py", "context-tune", "--apply-gemini")
+		self.assertEqual(rc, 0, err)
+		self.assertEqual(BASE.jload(path)["model"]["compressionThreshold"], 0.345)
+		cfg = {"context_tuning": {"enabled": True, "compact_buffer": 0}, "main_context": {"auto_compact": {"gemini_settings": "custom.json"}}}
+		P.write_atomic(os.path.join(self.proj, "session-master-kit", "session-master-config.json"), json.dumps(cfg))
+		rc, out, err = self.run_k("master.py", "context-tune", "--apply-gemini", "--settings", "override.json")
+		self.assertEqual(rc, 0, err)
+		self.assertEqual(BASE.jload(os.path.join(self.proj, "override.json"))["model"]["compressionThreshold"], 0.3)
+		self.assertFalse(os.path.exists(os.path.join(self.proj, "custom.json")))
+		rc, out, err = self.run_k("master.py", "context-tune", "--apply-gemini")
+		self.assertEqual(rc, 0, err)
+		self.assertEqual(BASE.jload(os.path.join(self.proj, "custom.json"))["model"]["compressionThreshold"], 0.3)
+		self.assertEqual(BASE.jload(path)["model"]["compressionThreshold"], 0.345)
+		self.assertEqual(T.compact_config({"auto_compact": {"gemini_settings": " ~/.gemini/settings.json "}})["gemini_settings"],
+		                 os.path.expanduser("~/.gemini/settings.json"))
+		cfg["context_tuning"]["compact_buffer"] = 50000
+		P.write_atomic(os.path.join(self.proj, "session-master-kit", "session-master-config.json"), json.dumps(cfg))
+		os.remove(T.tuned_path(self.state))
+		self.prompt(self.gemini_transcript("g", 40000), event="BeforeAgent")
+		self.assertEqual(BASE.jload(os.path.join(self.proj, "custom.json"))["model"]["compressionThreshold"], 0.35)
+
+
 if __name__ == "__main__":
 	unittest.main()

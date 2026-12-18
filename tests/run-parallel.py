@@ -12,6 +12,7 @@ Usage:
   run-parallel.py [--kit ROOT] [--jobs N] [--timeout S] [--only a.py,b.py] [--windows] [--out DIR]
     --out DIR   write DIR/<file>.out and DIR/<file>.rc (rc is written last)
     --windows   run only the files that do not need POSIX tools (NOT_PORTABLE lists the others with the reason)
+    --tmpfs     opt into RAM-backed temporary storage, falling back to normal disk
 Without --out the results print as `PASS file` / `FAIL file` lines (failures with their output) and the exit code is 0 only when
 every file passed.
 """
@@ -230,6 +231,7 @@ class Runner:
 				f.write("#!/bin/sh\nexit 1\n")
 			os.chmod(os.path.join(bindir, "claude"), 0o755)
 		env.update({
+			"SMK_TEST_SANDBOX": work,
 			"HOME": os.path.join(work, "home"), "USERPROFILE": os.path.join(work, "home"),
 			"TMPDIR": os.path.join(work, "tmp"), "TEMP": os.path.join(work, "tmp"), "TMP": os.path.join(work, "tmp"),
 			"CLAUDE_PROJECT_DIR": kit, "CLAUDE_MASTER_DIR": os.path.join(work, "state"), "MASTER_NO_CAFFEINE": "1",
@@ -262,10 +264,14 @@ class Runner:
 					self.running[name, shard] = proc
 				try:
 					deadline = time.monotonic() + self.timeout
-					while self.cancel is not None and proc.poll() is None and time.monotonic() < deadline:
-						if self.cancel.wait(0.1):
+					while proc.poll() is None and time.monotonic() < deadline:
+						if self.stopping or (self.cancel is not None and self.cancel.is_set()):
 							_kill_group(proc)
 							break
+						try:
+							proc.wait(timeout=min(0.1, max(0, deadline - time.monotonic())))
+						except subprocess.TimeoutExpired:
+							pass
 					rc = proc.wait(timeout=max(0, deadline - time.monotonic()))
 					note = ""
 				except subprocess.TimeoutExpired:
@@ -346,11 +352,18 @@ class Runner:
 				self.finish(name, rc, secs, output)
 
 		threads = [threading.Thread(target=worker) for _ in range(max(1, self.jobs))]
-		for t in threads:
-			t.start()
-		for t in threads:
-			while t.is_alive():
-				t.join(0.5)
+		try:
+			for t in threads:
+				t.start()
+			for t in threads:
+				while t.is_alive():
+					t.join(0.5)
+		except BaseException:
+			self.stop()
+			for t in threads:
+				if t.ident is not None:
+					t.join()
+			raise
 		for name, flags, args in solo:
 			if self.stopping:
 				break
@@ -387,6 +400,7 @@ def main(argv):
 	ap.add_argument("--verbose", action="store_true", help="print all output and Windows exclusions")
 	ap.add_argument("--windows", action="store_true", help="skip the files in NOT_PORTABLE")
 	ap.add_argument("--out", default="", help="folder for NAME.out / NAME.rc result files")
+	ap.add_argument("--tmpfs", action="store_true", help="use RAM-backed temporary storage when available")
 	ap.add_argument("--list", action="store_true", help="print the files (with SOLO / NOT_PORTABLE marks) and exit")
 	a = ap.parse_args(argv)
 	if a.jobs is not None and a.jobs < 1:
@@ -395,6 +409,8 @@ def main(argv):
 		print(default_jobs())
 		return 0
 	if a.run_folder:
+		if a.tmpfs:
+			ap.error("--run-folder inherits TMPDIR from its supervisor")
 		print(run_folder(pid=a.run_folder))
 		return 0
 	if a.suite:
@@ -420,19 +436,26 @@ def main(argv):
 		for name, flags, args in jobs:
 			print(name, "SOLO: " + SOLO[name] if name in SOLO else "", "NOT PORTABLE: " + NOT_PORTABLE[name] if name in NOT_PORTABLE else "")
 		return 0
+	with tkit.test_temp_storage(a.tmpfs):
+		return run_tests(a, jobs)
+
+
+def run_tests(a, jobs):
+	"""Keep ownership of the temporary storage until the test workers have stopped."""
 	kit = os.path.abspath(a.kit)
 	if a.out:
 		os.makedirs(a.out, exist_ok=True)
 	runner = Runner(kit, a.jobs or default_jobs(), a.timeout, a.out or None, os.environ.get("TMPDIR") or None, verbose=a.verbose, folder="" if a.suite else "default")
+	interrupted = False
 
 	def on_signal(signum, _frame):
-		"""Ctrl-C / SIGTERM: stop the tests; the finally block below deletes the sandboxes."""
-		runner.stop()
-		raise KeyboardInterrupt
+		"""Let the workers stop and join before the supervisor releases storage."""
+		nonlocal interrupted
+		interrupted = True
+		runner.stopping = True
 
 	signal.signal(signal.SIGINT, on_signal)
-	if hasattr(signal, "SIGTERM"):
-		signal.signal(signal.SIGTERM, on_signal)
+	pc.on_stop_signals(on_signal)
 	ok = False
 	try:
 		ok = runner.run(jobs)
@@ -445,6 +468,9 @@ def main(argv):
 		runner.cleanup()
 		if a.out:
 			open(os.path.join(a.out, "all.done"), "w").close()
+	if interrupted:
+		print("interrupted", file=sys.stderr)
+		return 130
 	if not a.out:
 		bad = [r[0] for r in runner.results if r[1] != 0]
 		print("%d files, %d FAIL%s" % (len(jobs), len(bad), ": " + " ".join(bad) if bad else ""))
@@ -452,4 +478,5 @@ def main(argv):
 
 
 if __name__ == "__main__":
+	pc.on_stop_signals(lambda signum, frame: sys.exit(128 + signum))
 	sys.exit(main(sys.argv[1:]))

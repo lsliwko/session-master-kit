@@ -8,10 +8,10 @@ import it as `providers` or load this file by path (providers/__init__.py); prov
 helpers as `self.P.<name>`. A name assigned on this module also reaches the module of the package that holds it.
 
 Supports: Claude Code, Gemini / Antigravity, GPT / Codex, Cursor, Windsurf / Cascade,
-Cline / Roo Code, OpenCode, Aider, GitHub Copilot CLI, Kiro / Amazon Q, and Ollama / local OpenAI-compatible.
+Cline / Roo Code, OpenCode, Aider, GitHub Copilot CLI, Kiro / Amazon Q, Kimi Code, and Ollama / local OpenAI-compatible.
 
 Python 3.8+ standard library only. Keeps Claude Code 100% backward compatible while enabling:
-  - Process, CLI, and environment detection across all 11 coding-agent providers
+  - Process, CLI, and environment detection across all 12 coding-agent providers
   - Hook wire-protocol auto-detection, tool-call normalization, and native response formatting
   - Transcript discovery and parsing (Claude JSONL, Antigravity `transcript.jsonl`, Gemini CLI JSON, Codex/GPT JSONL)
   - Provider-aware model tiering (`top`, `mid`, `light`, `deep`) and neutral environment variable aliases

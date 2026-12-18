@@ -15,7 +15,7 @@ import dashfix as F  # noqa: E402
 
 XFAIL = {}
 CFG = os.path.join(F.KIT, "session-master-config.json")
-EXPECTED_PROVIDERS = ["claude", "ollama", "gemini", "opencode", "copilot", "gpt", "cursor", "windsurf", "cline", "aider", "kiro"]
+EXPECTED_PROVIDERS = ["claude", "ollama", "gemini", "opencode", "copilot", "gpt", "cursor", "windsurf", "cline", "aider", "kiro", "kimi"]
 
 
 def _row(snap, pid="claude"):
@@ -34,7 +34,7 @@ def _with_budget(budget):
 
 
 def test_catalog_providers_and_flags():
-	"""All eleven providers are listed (the master first); only Claude is enabled and the master; the settings follow the master provider."""
+	"""All twelve providers are listed (the master first); only Claude is enabled and the master; the settings follow the master provider."""
 	s = F.snapshot()
 	gs = s["general_settings"]
 	assert sorted(r["id"] for r in gs["providers_catalog"]) == sorted(EXPECTED_PROVIDERS), [r["id"] for r in gs["providers_catalog"]]
@@ -43,6 +43,7 @@ def test_catalog_providers_and_flags():
 	assert [r["id"] for r in gs["providers_catalog"] if r["is_master"]] == ["claude"]
 	assert [r["id"] for r in gs["providers_catalog"] if r["enabled"]] == ["claude"]
 	assert s["master"]["provider"] == "claude" and s["master"]["name"] == "datafix" and s["master"]["alive"] is True
+	assert _row(s, "kimi")["label"] == "Kimi Code" and _row(s, "kimi")["model_tiers"]["mid"] == "default"
 
 
 def test_claude_models_and_tiers():
@@ -114,6 +115,20 @@ def test_api_provider_row_exhausted():
 	with _with_budget(140000):
 		row = next(r for r in F.api("/panels/providers", fresh=True)["providers"] if r["id"] == "claude")
 	assert row["quota"]["status"] == "exhausted" and row["quota_view"]["label"].startswith("EXHAUSTED \u00b7 98% used"), row["quota_view"]
+
+
+def test_api_kimi_quota_windows():
+	"""The Kimi row displays the most restrictive plan limit and all cached allowance windows."""
+	windows = [{"window": w, "remaining_pct": pct, "used_pct": 100 - pct, "detail": f"{w}: {pct}% left"}
+	           for w, pct in (("5h", 80), ("weekly", 4), ("monthly", 60))]
+	probe = dict(windows[1], source="kimi-code-usage", resets_at="", windows=windows)
+	path = os.path.join(F.STATE, "kimi-quota-cache.json")
+	with F.changed_files({path: json.dumps({"fetched_at": F.NOW, "reset_epochs": [], "probe": probe})}):
+		row = next(r for r in F.api("/panels/providers", fresh=True)["providers"] if r["id"] == "kimi")
+	assert row["quota"]["status"] == "exhausted", row
+	view = row["quota_view"]
+	assert view["left_pct"] == 4 and view["color"] == "danger" and view["show_details"], view
+	assert view["details"] == [w["detail"] for w in windows] + ["kimi-code-usage"], view
 
 
 def test_self_test_ok_with_budget():

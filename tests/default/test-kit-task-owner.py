@@ -34,6 +34,9 @@ class Owner(unittest.TestCase):
 		self.root = Path(t.name)
 		(self.root / "docs").mkdir()
 		(self.root / "docs/open-tasks.md").write_text("## Open\n" + "".join(f"### T{i} | task\n- Status: open\n" for i in (1, 2, 3)) + "## Done\n")
+		ledger_env = patch.dict(os.environ, MASTER_TASKS_FILE=str(self.root / "docs/open-tasks.md"))
+		ledger_env.start()
+		self.addCleanup(ledger_env.stop)
 		self.conn = sqlite3.connect(self.root / "task_progress.db", isolation_level=None)
 		self.addCleanup(self.conn.close)
 		self.api = Mock(project_dir=str(self.root), state_dir=str(self.root), state_path=self.root.joinpath)
@@ -107,6 +110,32 @@ class Owner(unittest.TestCase):
 		self.assertEqual(st, "review")
 		self.assertIn("STATUS: DONE", note)
 
+	def test_clean_worker_review_with_report(self):
+		"""A successful exact run pauses its clock and records the final report once."""
+		tp._init_db(self.conn)
+		folder = self.root / "docs/agent-status"
+		folder.mkdir()
+		for questions in ("NoNe.", "", "none"):
+			with self.subTest(questions=questions):
+				entry = self.agent("a1", [1], worker_exit=200, worker_rc=0)
+				(folder / "a1.md").write_text("DONE: finished\nCHECKS: passed\nJUDGEMENT CALLS: none\nRULES: read\nQUESTIONS: " + questions + "\nCOST: 0\nSTATUS: DONE\n")
+				self.write([entry])
+				tp.upsert_task_progress(self.conn, 1, state="in_progress", actor="a1", origin="agent", owner_run=entry["run_id"], now=100)
+				self.assertEqual(self.tick(now=200), [1])
+				self.assertEqual(self.tick(now=201), [])
+				state, _, note = self.row(1)
+				self.assertEqual(state, "review")
+				self.assertTrue(note.startswith(tp.REVIEW_PREFIX))
+				self.assertIn("CHECKS: passed\nJUDGEMENT CALLS: none", note)
+				self.assertEqual(self.conn.execute("SELECT started_at, accumulated_seconds FROM task_progress WHERE task_id=1").fetchone()[0], None)
+				self.assertEqual(self.conn.execute("SELECT rule FROM task_progress_corrections ORDER BY history_id DESC LIMIT 1").fetchone()[0], "worker-clean")
+		# A master-set active row can be reconciled while this exact run still owns the work.
+		tp.upsert_task_progress(self.conn, 1, state="in_progress", now=150)
+		self.assertEqual(self.tick(now=200), [1])
+		tp.upsert_task_progress(self.conn, 1, state="in_progress", now=201)
+		self.assertEqual(self.tick(now=202), [])
+		self.assertEqual(self.row(1)[0], "in_progress")
+
 	def test_other_running_agent_keeps_in_progress(self):
 		"""Check: other running agent keeps in progress."""
 		self.write([self.agent("a1", [1]), self.agent("b1", [1])])
@@ -122,10 +151,94 @@ class Owner(unittest.TestCase):
 		"""Check: done task stays done."""
 		self.write([self.agent("a1", [3])])
 		self.h["agent_add"]({"agent": "a1", "tasks": [3]})
+		(self.root / "docs/open-tasks.md").write_text("## Open\n## Done\n### T3 | task\n- Status: done\n")
 		self.h["t_done"]({"id": 3, "text": "ok"})
 		self.write([self.agent("a1", [3], done=True)])
 		self.tick()
 		self.assertEqual(self.row(3)[0], "done")
+
+	def test_late_progress_and_hooks_refused_until_reopen(self):
+		"""A closed ledger task accepts neither late reports nor delayed start hooks."""
+		self.h["t_add"]({"id": 1, "text": "[est: 10m]"})
+		path = self.root / "docs/open-tasks.md"
+		path.write_text("## Open\n### T2 | task\n- Status: DONE, PRE-RELEASE\n## Done\n### T1 | task\n- Status: done\n")
+		self.h["t_done"]({"id": 1, "text": "finished"})
+		self.h["ledger_event"]({"kind": "t", "id": 2, "type": "prerelease"})
+		before = tp._all_rows(self.conn)
+		history = self.conn.execute("SELECT * FROM task_progress_history").fetchall()
+		with contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()):
+			for tid in (1, 2, 99):
+				for args in (["--state", "in_progress", "--pct", "100"], ["--state", "done"], ["--remaining", "1m"], ["--note", "late"]):
+					self.assertEqual(self.cmd["t-est"]([str(tid), *args]), 1)
+			self.assertIn("not open for progress updates", err.getvalue())
+			self.write([self.agent("a1", [1, 2])])
+			self.h["agent_add"]({"agent": "a1", "tasks": [1, 2], "est": "1h"})
+			self.h["t_status"]({"id": 1, "text": "doing"})
+			self.h["ledger_event"]({"kind": "t", "id": 1, "type": "reopen"})
+		self.assertEqual(tp._all_rows(self.conn), before)
+		self.assertEqual(self.conn.execute("SELECT * FROM task_progress_history").fetchall(), history)
+		path.write_text("## Open\n### T1 | task\n- Status: open\n### T2 | task\n- Status: open\n## Done\n")
+		self.h["ledger_event"]({"kind": "t", "id": 1, "type": "reopen"})
+		self.h["ledger_event"]({"kind": "t", "id": 2, "type": "resume"})
+		with contextlib.redirect_stdout(io.StringIO()):
+			for tid in (1, 2):
+				self.assertEqual(self.cmd["t-est"]([str(tid), "--state", "in_progress", "--pct", "10"]), 0)
+				self.assertEqual(self.row(tid)[0], "in_progress")
+
+	def test_ledger_lock_checks_latest_status(self):
+		"""A close committed before the ledger lock is acquired invalidates the update."""
+		self.h["t_add"]({"id": 1})
+		before = tp._get_row(self.conn, 1)
+		block = "### T1 | task\n- Status: done\n"
+		ledger = Mock()
+		ledger.ledger_damaged_lines.return_value = []
+		master = SimpleNamespace(t_load=Mock(return_value=("", [block], [])), t_num=lambda b: 1,
+		                         q_field=lambda b, f: "done" if f == "Status" else "", _submod=lambda name: ledger)
+		def lock(action):
+			master.t_load.return_value = ("", [], [block])
+			return action()
+		ledger._with_ledger_lock.side_effect = lock
+		with patch.dict(sys.modules, {"__main__": master}), contextlib.redirect_stderr(io.StringIO()):
+			self.assertEqual(self.cmd["t-est"](["1", "--state", "in_progress"]), 1)
+		ledger._with_ledger_lock.assert_called_once()
+		self.assertEqual(tp._get_row(self.conn, 1), before)
+
+	def test_repair_closed_progress(self):
+		"""Repair corrects legacy and current rows, preserves measurements, and adds one audit row per correction."""
+		tp._init_db(self.conn)
+		tp.upsert_task_progress(self.conn, 1, state="in_progress", est_seconds=600, progress_pct=100, now=100)
+		tp.upsert_task_progress(self.conn, 2, state="in_progress", est_seconds=1200, now=100)
+		tp.upsert_task_progress(self.conn, 3, state="in_progress", now=100)
+		self.conn.execute("UPDATE task_progress SET revision=NULL WHERE task_id=2")
+		self.conn.execute("UPDATE task_progress SET snooze_until=999 WHERE task_id=1")
+		open_row = tp._get_row(self.conn, 3)
+		(self.root / "docs/open-tasks.md").write_text("## Open\n### T3 | task\n- Status: open\n## Done\n### T1 | task\n### T2 | task\n")
+		with contextlib.redirect_stdout(io.StringIO()) as out:
+			self.assertEqual(self.cmd["t-progress"](["--repair"]), 0)
+			self.assertEqual(self.cmd["t-progress"](["--repair"]), 0)
+		self.assertIn("T1, T2", out.getvalue())
+		self.assertIn("none", out.getvalue())
+		for tid, est in ((1, 600), (2, 1200)):
+			row = tp._get_row(self.conn, tid)
+			self.assertEqual((row["state"], row["progress_pct"], row["started_at"], row["snooze_until"]), ("done", 100, None, None))
+			self.assertEqual((row["est_seconds"], row["initial_est_seconds"], row["accumulated_seconds"]), (est, est, 0))
+		self.assertEqual(tp._get_row(self.conn, 3), open_row)
+		self.assertEqual(self.conn.execute("SELECT task_id, rule, before_state, after_state FROM task_progress_corrections ORDER BY task_id").fetchall(),
+		                 [(1, "ledger-closed", "in_progress", "done"), (2, "ledger-closed", "in_progress", "done")])
+		self.assertEqual(self.conn.execute("SELECT count(*) FROM task_progress_history").fetchone(), (5,))
+
+	def test_repair_respects_sql_revision_and_closure_time(self):
+		"""A stale revision is skipped, and repair accrues work only until ledger closure."""
+		tp._init_db(self.conn)
+		tp.upsert_task_progress(self.conn, 1, state="in_progress", now=100)
+		tp.upsert_task_progress(self.conn, 2, state="in_progress", now=100)
+		self.conn.execute("UPDATE task_progress SET revision=999 WHERE task_id=2")
+		titles = {tid: {"open": False, "closed_at": 150} for tid in (1, 2)}
+		with patch.object(tp.time, "time", return_value=1000):
+			self.assertEqual(tp.repair_closed_progress(self.conn, titles), ([1], [2]))
+		row = tp._get_row(self.conn, 1)
+		self.assertEqual((row["completed_at"], row["accumulated_seconds"], row["updated_at"]), (150, 50, 1000))
+		self.assertEqual(self.row(2)[0], "in_progress")
 
 	def test_run_and_scope(self):
 		"""Name reuse, unrelated projects, ambiguous evidence and a lost lease cannot authorize a reset."""

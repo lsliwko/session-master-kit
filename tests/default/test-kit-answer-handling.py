@@ -35,8 +35,9 @@ class AnswerHandling(unittest.TestCase):
 	def setUp(self):
 		"""Reset the ledger, inbox, cursor and ownership files before each test."""
 		F.write_jsonl(F.ENV["MASTER_LEDGER_FILE"], [])
-		for path in (self.master.INBOX, self.master.CURSOR, self.master.LOCK, self.master.FENCE_FILE):
+		for path in (self.master.INBOX, self.master.INBOX + ".offset", self.master.CURSOR, self.master.LOCK, self.master.FENCE_FILE):
 			Path(path).unlink(missing_ok=True)
+		shutil.rmtree(Path(self.master.INBOX).parent / "archive", ignore_errors=True)
 
 	def cli(self, *args):
 		"""Run a fixture CLI command and return its output after checking success."""
@@ -74,6 +75,7 @@ class AnswerHandling(unittest.TestCase):
 		self.assertIn(f"Answer for Q{n}: Proceed", self.cli("inbox"))
 		posts, _ = self.master.read_inbox()
 		self.assertEqual(len(posts), 1)
+		self.assertEqual(posts[0]["answer_id"], self.ledger.unhandled_answers()[0]["answer_id"])
 		self.assertIn(f"ANSWERED, NOT HANDLED: Q{n} Routing: Proceed", self.cli("claim", "next"))
 		self.cli("ack", 1)
 		self.assertIn("inbox empty", self.cli("inbox"))
@@ -89,7 +91,7 @@ class AnswerHandling(unittest.TestCase):
 		self.assertEqual([(e["id"], e["note"]) for e in events], [(n, "Applied the answer")])
 
 	def test_unclaimed_and_linked_task_events(self):
-		"""Check that only qualifying master actions handle answers and that direct master answers skip the inbox."""
+		"""Check that linked task changes leave answers pending until explicitly handled by the master."""
 		self.cli("t-add", "--title", "Linked work", "Work")
 		self.cli("t-add", "--title", "Other work", "Work")
 		a = self.add("Provenance", "--task", "T1")
@@ -109,18 +111,65 @@ class AnswerHandling(unittest.TestCase):
 			self.cli("t-status", 1, "Dashboard task action")
 		self.assertEqual([e["id"] for e in self.ledger.unhandled_answers()], [b, a])
 		self.cli("t-status", 1, "Acted on both answers")
+		self.assertEqual([e["id"] for e in self.ledger.unhandled_answers()], [b, a])
+		self.cli("q-handled", f"{a},{b}")
 		self.assertEqual(self.ledger.unhandled_answers(), [])
 		self.assertTrue(self.request(f"/{a}")["answer_handled"])
 		self.assertTrue(self.request(f"/{b}")["answer_handled"])
 		linked = self.add("Linked after answer")
 		self.request(f"/{linked}/answer", {"answer": "Use T2"})
 		self.cli("t-link", 2, "--q", linked)
+		self.assertFalse(self.request(f"/{linked}")["answer_handled"])
+		self.cli("q-handled", linked)
 		self.assertTrue(self.request(f"/{linked}")["answer_handled"])
+
+	def test_claimed_cli_answer_and_inbox_deduplication(self):
+		"""A claimed master recording an answer must receive one notice and explicitly handle the answer."""
+		self.cli("claim", "worker")
 		n = self.add("From chat")
-		posts_before = self.master.read_inbox()
 		self.cli("q-answer", n, "Recorded by the master")
+		self.assertFalse(self.request(f"/{n}")["answer_handled"])
+		self.assertIn(f"ANSWERED, NOT HANDLED: Q{n}", self.cli("q-list"))
+		answer, = self.ledger.unhandled_answers()
+		post, = self.master.read_inbox()[0]
+		self.assertEqual((post["from"], post["answer_id"]), ("question-answer", answer["answer_id"]))
+		self.assertIn(f"Answer for Q{n}: Recorded by the master", post["text"])
+		self.assertNotEqual(F.cli("q-answer", n, "Duplicate")[0], 0)
+		self.ledger._notice_answer(n, answer["text"], answer, None, False)
+		self.assertEqual(self.master.read_inbox()[0], [post])
+		self.cli("ack", post["inbox_id"])
+		self.ledger._notice_answer(n, answer["text"], answer, None, False)
+		self.assertEqual(self.master.read_inbox(), ([post], 1))
+		self.assertIn("archived 1", self.cli("archive-state", "--only", "inbox", "--older-than", 0))
+		self.ledger._notice_answer(n, answer["text"], answer, None, False)
+		self.assertEqual(self.master.read_inbox()[0], [])
+		self.assertFalse(self.request(f"/{n}")["answer_handled"])
+		self.cli("q-handled", n)
 		self.assertTrue(self.request(f"/{n}")["answer_handled"])
-		self.assertEqual(self.master.read_inbox(), posts_before)
+		self.cli("q-reopen", n, "Decide again")
+		self.cli("q-answer", n, "New answer")
+		new, = self.ledger.unhandled_answers()
+		self.assertNotEqual(new["answer_id"], answer["answer_id"])
+		self.assertEqual([p["answer_id"] for p in self.master.read_inbox()[0]], [new["answer_id"]])
+		self.assertFalse(self.request(f"/{n}")["answer_handled"])
+		closed = self.add("No decision needed")
+		self.cli("q-done", closed, "Obsolete")
+		self.assertIsNone(self.request(f"/{closed}")["answer_handled"])
+		self.assertEqual([p["answer_id"] for p in self.master.read_inbox()[0]], [new["answer_id"]])
+
+	def test_answer_to_author_conversation_prompt(self):
+		"""An answer to a master prompt within an author conversation is tracked too."""
+		self.cli("claim", "worker")
+		n = self.request("", {"text": "Question for master", "project": "General"}, 201)["question_id"]
+		self.cli("q-reply", n, "--ask", "Choose a value")
+		self.request(f"/{n}/answer", {"answer": "One"})
+		answer, = self.ledger.unhandled_answers()
+		self.assertEqual(answer["id"], n)
+		self.assertFalse(self.request(f"/{n}")["answer_handled"])
+		self.assertIn(f"ANSWERED, NOT HANDLED: Q{n}", self.cli("q-list", "--project", "General"))
+		self.assertEqual(self.master.read_inbox()[0][-1]["answer_id"], answer["answer_id"])
+		self.cli("q-handled", n)
+		self.assertTrue(self.request(f"/{n}")["answer_handled"])
 
 	def test_warning_limit_and_old_ledgers(self):
 		"""Check warning order, truncation and limits while legacy answers remain untracked."""

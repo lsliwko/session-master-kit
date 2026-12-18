@@ -307,7 +307,8 @@ def _panel_tasks(snap, _args):
 	open_ = [dict(_task_list_item(t, done_at), actions=_task_actions(t)) for t in snap.get("tasks_detail") or []]
 	done = [_task_list_item(t, done_at) for t in snap.get("recent_done_tasks") or []]
 	projects = sorted({t.get("project") for t in open_ + done if t.get("project")})
-	panel = {"open": open_, "recent_done": done, "projects": projects}
+	panel = {"open": open_, "recent_done": done, "projects": projects,
+	         "ready_to_merge": sum(t.get("state") == "review" for t in open_)}
 	if "verification" in snap:
 		panel["verification"] = snap["verification"]
 	if snap.get("task_loop") is not None:

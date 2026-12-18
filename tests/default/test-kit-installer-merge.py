@@ -93,6 +93,36 @@ except ValueError:
 ok(json.loads('{"a": {"b": 1}, "c": [{"b": 2}]}', object_pairs_hook=inst._unique_object) == {"a": {"b": 1}, "c": [{"b": 2}]},
    "_unique_object keeps unique and repeated nested keys in different objects")
 
+# Gemini CLI upgrade merges just the compaction hooks into existing settings.
+root = project("gemini upgrade")
+inst.bind(SimpleNamespace(KIT_DIR=str(KIT)))
+gemini = root / ".gemini/settings.json"
+inst._sync_gemini_compaction_hooks(str(root))
+ok(not gemini.parent.exists(), "Gemini sync leaves projects without Gemini settings alone")
+gemini.parent.mkdir()
+original = {"model": {"name": "gemini-2.5-pro", "compressionThreshold": 0.345}, "extra": 23,
+            "hooks": {"PreCompress": [{"hooks": [{"type": "command", "command": "custom", "timeout": 123}]}],
+                      "BeforeTool": [{"hooks": [{"command": "other"}]}]}}
+raw = json.dumps(original).encode()
+gemini.write_bytes(raw)
+inst._sync_gemini_compaction_hooks(str(root), True)
+ok(gemini.read_bytes() == raw and not backups(gemini.parent), "Gemini sync dry run leaves settings and backups alone")
+inst._sync_gemini_compaction_hooks(str(root))
+merged = json.loads(gemini.read_bytes())
+ok(merged["model"] == original["model"] and merged["extra"] == 23 and merged["hooks"]["BeforeTool"] == original["hooks"]["BeforeTool"],
+   "Gemini sync preserves unrelated settings and hooks")
+pre = merged["hooks"]["PreCompress"][0]["hooks"]
+ok(pre[0] == original["hooks"]["PreCompress"][0]["hooks"][0] and "master.py\" event-hook" in pre[1]["command"],
+   "Gemini sync adds the PreCompress hook alongside the custom hook")
+ok("main-context-hook.py" in merged["hooks"]["BeforeAgent"][0]["hooks"][0]["command"], "Gemini sync adds the BeforeAgent hook")
+installed = gemini.read_bytes()
+inst._sync_gemini_compaction_hooks(str(root))
+ok(gemini.read_bytes() == installed and gemini.with_suffix(".json.bak").read_bytes() == raw and len(backups(gemini.parent)) == 1,
+   "Gemini sync backs up the original once and is idempotent")
+gemini.write_bytes(b'{"hooks": []}')
+inst._sync_gemini_compaction_hooks(str(root))
+ok(gemini.read_bytes() == b'{"hooks": []}' and len(backups(gemini.parent)) == 1, "Gemini sync keeps malformed settings")
+
 # ---- 12. migrate: repath, invalid old config, --update-settings
 P12 = project("migrate me")
 tkit.copy_kit(P12 / "session-master-kit", KIT, skip=("__pycache__", ".state", ))

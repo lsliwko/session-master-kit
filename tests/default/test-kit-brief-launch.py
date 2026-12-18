@@ -56,7 +56,7 @@ class BriefLaunch(unittest.TestCase):
 		self.assertLess(len(brief.splitlines()), 20)
 		for expected in ("rules --kind story", "Trim the ending.", "Keep the original voice.", "Preserve the final line.", "changed text in context"):
 			self.assertIn(expected, brief)
-		for unwanted in ("INSTALL:", "SHOWCASE", "zoom", "demo", "board", "<"):
+		for unwanted in ("INSTALL:", "PRODUCT ACCURACY RULE", "zoom", "demo", "board", "<"):
 			self.assertNotIn(unwanted, brief)
 		self.assertIn("ready.md: OK", self.master("brief-check", "t1").stdout)
 

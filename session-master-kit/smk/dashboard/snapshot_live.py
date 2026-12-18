@@ -1,6 +1,7 @@
 """Snapshot cache, live part and the full collection of one snapshot."""
 import copy
 import os
+import re
 import threading
 import time
 from types import SimpleNamespace
@@ -135,7 +136,7 @@ def _collect_live():
 			"alive": master_state == "alive",
 			"state": master_state,
 			"since": lock.get("since") or "",
-			"inbox_unread": max(0, len(inbox_posts) - int(inbox_cur or 0)),
+			"inbox_unread": sum(not p.get("handled") for p in inbox_posts[int(inbox_cur or 0):]),
 		},
 		"procs": procs,
 		"worker_capacity": capacity,
@@ -175,7 +176,9 @@ def _task_loop_status(lock, master_state):
 	if isinstance(shared.M.CONFIG.get("task_loop"), dict) and "recurring" in shared.M.CONFIG["task_loop"]:	# only when configured
 		try:
 			status["recurring"] = [dict(r, next_text=("now" if r["next"] is not None and r["next"] <= time.time() else
-			                       timefmt.format_local(r["next"], "%Y-%m-%d %H:%M") if r["next"] else ""))
+			                       timefmt.format_local(r["next"], "%Y-%m-%d %H:%M") if r["next"] else ""),
+			                       last_attempt_text=timefmt.format_local(r["last_attempt"], "%Y-%m-%d %H:%M") if r["last_attempt"] is not None else "",
+			                       next_retry_text=("now" if r["next_retry"] <= time.time() else timefmt.format_local(r["next_retry"], "%Y-%m-%d %H:%M")) if r["next_retry"] is not None else "")
 			                       for r in shared.submod("recurring_nudges").describe()]
 		except Exception:
 			pass

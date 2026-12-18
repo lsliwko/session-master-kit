@@ -33,7 +33,7 @@ QUOTA_WINDOWS = ("weekly", "daily", "5h", "rolling", "monthly")
 # What an open task allows in each state: the page shows these buttons, POST /tasks/{id}/{action} answers 409 for the others.
 TASK_STATE_ACTIONS = {
 	"in_progress": ("pause", "prioritize", "close"),
-	"review": ("pause", "prioritize", "close"),
+	"review": ("pause", "prioritize", "approve-close", "close"),
 	"done": ("close",),	# progress says done, the ledger entry is still open
 	"paused": ("start", "resume", "prioritize", "close"),
 	"postrelease": ("resume", "prioritize", "close"),

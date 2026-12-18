@@ -14,6 +14,8 @@ import shutil
 import subprocess
 import sys
 import time
+import contextlib
+import pathlib
 
 from provider_base import Provider
 
@@ -36,7 +38,7 @@ class GeminiProvider(Provider):
 	EFFORT_LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
 	EFFORT_FLAG = "--effort"
 	EFFORT_CLI = "agy"
-	TIERS = {"top": "pro", "mid": "flash", "light": "flash_lite", "deep": "pro-high"}
+	TIERS = {"top": "gemini-4-neon-high", "mid": "gemini-helium-high", "light": "gemini-helium-low", "deep": "gemini-4-carbon-high"}
 	PRICING = {
 		"gemini-4": (2.5, 0.25, 2.5, 15.0),
 		"gemini-2.5-pro": (1.25, 0.31, 1.25, 10.0),
@@ -45,15 +47,17 @@ class GeminiProvider(Provider):
 		"flash": (0.3, 0.075, 0.3, 1.2),
 		"pro": (2.5, 0.25, 2.5, 15.0),
 	}
-	KNOWN_MODELS = ["gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-3.5-flash-lite"]
+	KNOWN_MODELS = ["gemini-4-neon-high", "gemini-helium-high", "gemini-helium-low", "gemini-4-carbon-high",
+	                "gemini-4-neon-xhigh", "gemini-3.5-flash-lite"]
 	EXEMPT_AGENT_TYPES = ("research", "browser", "image-generator")
-	MODEL_KEYWORDS = ("gemini", "flash", "neon", "pro-high")
+	MODEL_KEYWORDS = ("gemini", "flash", "neon", "pro-high", "helium", "hydrogen", "carbon")
 	SKILL_PATH = ".gemini/skills/handover-session-master/SKILL.md"
 	PROJECT_DIRS = (".agents", ".gemini")	# Antigravity, Gemini CLI
 	INSTRUCTION_FILES = ("GEMINI.md",)
 	SKILL_LABEL = "Gemini CLI / Antigravity"
 	COMPACT_COMMAND = "/compress"
-	COMPACT_SETTING = "model.compressionThreshold = <hard / model window> in the Gemini CLI settings.json (fraction; restart needed)"
+	COMPACT_SETTING = "model.compressionThreshold = <(hard + compact_buffer) / model window> in .gemini/settings.json (`context-tune --apply-gemini`; restart needed)"
+	COMPACT_SETTINGS_FILE = os.path.join(".gemini", "settings.json")
 	MODEL_WINDOWS = {"gemini": 1000000}
 	HELPER_CLI = {"bins": ("gemini",), "model": "", "model_flag": ["-m"], "argv": ["-p", "{prompt}"]}
 	ALIASES = ("agy", "antigravity")
@@ -116,6 +120,50 @@ class GeminiProvider(Provider):
 	def hook_file(self, host):
 		"""Return the hook settings file of HOST: .gemini/settings.json for the Gemini CLI, HOOKS_FILE for Antigravity."""
 		return self._HOOK_HOST_FILES.get(host) or self.HOOKS_FILE
+
+	def apply_compact_windows(self, settings_path, windows, write_atomic, dry_run=False):
+		"""Write the smallest threshold in WINDOWS to the shared model.compressionThreshold setting."""
+		if not windows:
+			return []
+		model = min(sorted(windows), key=windows.get)
+		threshold = windows[model]
+		path = pathlib.Path(settings_path)
+
+		def read_bytes():
+			"""Read the settings bytes, or None when the file is missing."""
+			try:
+				return path.read_bytes()
+			except FileNotFoundError:
+				return None
+
+		def unique_object(pairs):
+			"""Reject duplicate keys before an update could discard their values."""
+			obj = dict(pairs)
+			if len(obj) != len(pairs):
+				raise ValueError("%s: duplicate JSON key" % path)
+			return obj
+
+		lock = contextlib.nullcontext() if dry_run else self.P.PC.state_files().locked(str(path))
+		with lock:
+			for _ in range(5):
+				before = read_bytes()
+				doc = json.loads(before, object_pairs_hook=unique_object) if before is not None else {}
+				if not isinstance(doc, dict):
+					raise ValueError("%s is not a JSON object" % path)
+				settings = doc.setdefault("model", {})
+				if not isinstance(settings, dict):
+					raise ValueError("%s: model is not an object" % path)
+				old = settings.get("compressionThreshold")
+				if type(old) in (int, float) and old == threshold:
+					return []
+				changes = [(model, old, threshold)]
+				if dry_run:
+					return changes
+				settings["compressionThreshold"] = threshold
+				if read_bytes() == before:
+					write_atomic(str(path), json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
+					return changes
+			raise OSError("%s keeps changing; not written" % path)
 
 	AGENT_STARTUP = "response"
 	AGENT_SESSION_KEY = "CONVERSATION"
@@ -218,6 +266,7 @@ class GeminiProvider(Provider):
 					self.P.write_atomic(str(self.agent_prompt(prompt.parent)), message.encode("utf-8"))
 				left = deadline - time.monotonic()
 				if left <= 0:
+					pc.kill_agent_children(env.get("SMK_AGENT_RUN_TOKEN"))
 					stats["status"] = "TIMEOUT"
 					return 124, observed, stats
 				cmd = args + ["-p", message, "--print-timeout", "%ds" % max(1, int(left))]

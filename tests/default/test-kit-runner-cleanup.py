@@ -59,6 +59,7 @@ class Runners(unittest.TestCase):
 		smoke = tests / "smoke"
 		smoke.mkdir(parents=True)
 		shutil.copy(TESTS / "run-packs.py", tests)
+		shutil.copy(TESTS / "kit.py", tests)
 		platform = self.root / "session-master-kit/smk/base"
 		platform.mkdir(parents=True)
 		shutil.copy(tkit.kit_path("platform_compat"), platform)
@@ -115,7 +116,7 @@ class Runners(unittest.TestCase):
 	def test_check_deadline(self):
 		"""A timeout discards the worker, reaps it and preserves the sandbox's native skip path."""
 		runner = tkit.load_path("integration", TESTS / "integration/run.py")
-		self.addCleanup(shutil.rmtree, runner.itlib.TMP, ignore_errors=True)
+		runner.itlib.TMP = str(self.root)
 		runner.itlib.VERBOSE = False
 		worker = runner.Worker()
 		proc = Mock()

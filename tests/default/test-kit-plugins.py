@@ -22,10 +22,9 @@ if os.path.isdir(SRC):
 else:
 	zipfile.ZipFile(SRC).extractall(P)
 STATE = os.path.join(T, "state")
-ENV = dict(os.environ, SESSION_MASTER_PROVIDER="claude", CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=STATE, CLAUDE_SESSION_PID=str(os.getpid()),
-           MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_QUESTIONS_FILE=os.path.join(T, "q.md"),
-           MASTER_TASKS_FILE=os.path.join(T, "t.md"), PYTHONIOENCODING="utf-8")
-ENV.pop("MASTER_NO_PLUGINS", None)
+ENV = tkit.fixture_env(T, SESSION_MASTER_PROVIDER="claude", CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=STATE, CLAUDE_SESSION_PID=str(os.getpid()),
+                       MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_QUESTIONS_FILE=os.path.join(T, "q.md"),
+                       MASTER_TASKS_FILE=os.path.join(T, "t.md"), SESSION_MASTER_KIT_LEDGER_OK="1", PYTHONIOENCODING="utf-8")
 M = os.path.join(P, "session-master-kit", "master.py")
 PD = os.path.join(P, "session-master-kit", "plugins")
 os.makedirs(PD, exist_ok=True)

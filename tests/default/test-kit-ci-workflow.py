@@ -70,6 +70,7 @@ class Workflow(unittest.TestCase):
 		"""Check defaults, both flags, failure propagation and removed arguments without starting nested test runs."""
 		packs = tkit.load_path("packs", ROOT / "tests" / "run-packs.py")
 		with patch.object(packs, "smoke", return_value=packs.Counter(PASS=1)) as smoke, \
+		     patch.object(packs, "worker_dir", return_value=None), \
 		     patch.dict(os.environ, CI="", GITHUB_ACTIONS=""), \
 		     patch.object(packs, "suite", side_effect=lambda p, **kw: packs.Counter(FAIL=int(p == "default"))) as suite, \
 		     patch.object(packs, "record_timings") as timings, \

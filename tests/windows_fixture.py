@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+import kit as tkit
 
 ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
 FAIL = [0]
@@ -35,9 +36,8 @@ else:
 	zipfile.ZipFile(src).extractall(P)
 MASTER = os.path.join(P, "session-master-kit", "master.py")
 STATE = os.path.join(T, "state")
-ENV = dict(os.environ, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=STATE, MASTER_NO_CAFFEINE="1", MASTER_QUESTIONS_FILE=os.path.join(T, "q.md"),
-           MASTER_TASKS_FILE=os.path.join(T, "t.md"), AFTER_DEMO_POLL="0.5")
-ENV.pop("CLAUDE_SESSION_PID", None)
+ENV = tkit.fixture_env(T, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=STATE, MASTER_NO_CAFFEINE="1", MASTER_QUESTIONS_FILE=os.path.join(T, "q.md"),
+                       MASTER_TASKS_FILE=os.path.join(T, "t.md"), AFTER_DEMO_POLL="0.5")
 PY = sys.executable
 
 

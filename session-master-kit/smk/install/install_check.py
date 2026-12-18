@@ -129,7 +129,7 @@ def hook_event(script, args, project):
 	"""A harmless event (dict) for the hook SCRIPT with ARGS in the folder PROJECT."""
 	tool, tool_input = "Bash", {"command": "echo self-test"}
 	if script == "agent-brief-hook.py" or "agent-hook" in args:
-		tool, tool_input = "Agent", {"description": "self-test", "prompt": "Read docs/hard-rules.md first. Reply with OK."}
+		tool, tool_input = "Agent", {"description": "self-test", "prompt": "Read docs/hard-rules.md first.\nSTOP AFTER: Reply with OK."}
 	elif script == "codex-patch-hook.py":
 		tool, tool_input = "apply_patch", {"command": "*** Begin Patch\n*** Add File: self-test.txt\n+OK\n*** End Patch"}
 	return {"session_id": "self-test", "cwd": project, "prompt": "self-test", "tool_name": tool, "tool_input": tool_input,

@@ -208,7 +208,7 @@ ok(rc != 0 and "usage" in out, "t-provider-check without --provider prints usage
 os.makedirs(os.path.join(P, "docs", "agent-status"), exist_ok=True)
 run("agent-add", "--from", "tester", "t2-hookjob", "hook test", "--status", "docs/agent-status/t2-hookjob.md", "--task", "2")
 payload = json.dumps({"tool_name": "Agent", "tool_input": {"description": "T2 hook", "model": "sonnet", "subagent_type": "general-purpose",
-                      "prompt": "Read docs/hard-rules.md first. Status file: docs/agent-status/t2-hookjob.md"}, "hook_event_name": "PreToolUse"})
+                      "prompt": "Read docs/hard-rules.md first. Status file: docs/agent-status/t2-hookjob.md\nSTOP AFTER: targeted checks."}, "hook_event_name": "PreToolUse"})
 hook = lambda: subprocess.run([sys.executable, "-I", tkit.kit_path("agent-brief-hook", folder=KIT)], input=payload.encode(), stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, env=ENV, cwd=P, timeout=60)
 r = hook()

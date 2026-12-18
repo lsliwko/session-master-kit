@@ -127,6 +127,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
   <button type="button" class="btn btn-sm" @click="goToQuestions()" title="Questions that wait for your answer"><i class="needs-dot" :class="o().unreadQuestions && 'bg-orange'"></i><span x-text="countText(o().questions, 'open question', 'open questions')"></span></button>
   <button type="button" class="btn btn-sm" x-show="o().answers" @click="goToQuestions()"><i class="needs-dot bg-green"></i><span x-text="countText(o().answers, 'answer to read', 'answers to read')"></span></button>
   <button type="button" class="btn btn-sm" @click="goToTasks('blocked')" title="Tasks blocked on dependencies"><i class="needs-dot" :class="o().blocked && 'bg-purple'"></i><span x-text="countText(o().blocked, 'task blocked', 'tasks blocked')"></span></button>
+  <span class="badge bg-purple-lt" title="Tasks awaiting review approval" x-text="'Ready-to-merge: ' + (o().readyToMerge ?? '—')"></span>
   <button type="button" class="btn btn-sm" @click="goToTasks('active')" title="Tasks in progress"><i class="needs-dot" :class="o().running && 'bg-blue'"></i><span x-text="countText(o().running, 'task running', 'tasks running')"></span></button>
   <button type="button" class="btn btn-sm" @click="goTo('context')" title="Running sub-agents of the master session"><i class="needs-dot" :class="o().agents && 'bg-blue'"></i><span x-text="countText(o().agents, 'agent running', 'agents running')"></span></button>
   <button type="button" class="btn btn-sm" @click="goTo('providers')" title="Lowest remaining quota of the enabled providers"><i class="needs-dot" :class="o().quota && 'bg-' + o().quota.quota_view.color"></i><span x-text="o().quota ? o().quota.label + ' ' + Math.round(o().quota.quota_view.left_pct) + '% left' : 'No quota data'"></span></button>
@@ -345,6 +346,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
   <div class="card"><div class="card-header"><h3 class="card-title">
     <span x-text="countTitle('Open tasks', tasksShown().length, d('tasks') ? d('tasks').open.length : 0)"></span>
     <span class="badge bg-purple-lt" title="Open tasks blocked on dependencies" x-show="d('tasks')" x-text="'Blocked ' + overview().blocked"></span>
+    <span class="badge bg-purple-lt" title="Tasks awaiting review approval" x-show="d('tasks')" x-text="'Ready-to-merge: ' + overview().readyToMerge"></span>
   </h3>
     <div class="card-actions d-flex gap-2 align-items-center">
       <select class="form-select form-select-sm project-select" aria-label="Project" x-show="projectPanels().includes('tasks')" x-effect="syncProjectSelect($el, 'tasks')" @change="setOpt('tasks','project',$event.target.value)"></select>
@@ -362,7 +364,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
   </div></template>
   <template x-if="d('tasks')?.task_loop"><div class="px-3 pt-2 small text-secondary" x-data="{ loop: () => d('tasks').task_loop }">
     <div x-text="'Project agent limit: ' + loop().label + (loop().reason ? ' · ' + loop().reason : '')"></div>
-    <template x-for="r in (loop().recurring || [])" :key="r.id"><div x-text="'Recurring ' + r.id + ': ' + r.state + (r.task ? ' · T' + r.task + ' open' : '') + (r.error ? ' · ' + r.error + ' (' + r.failures + ')' : '') + (r.next_text ? ' · next ' + r.next_text : '')"></div></template>
+    <template x-for="r in (loop().recurring || [])" :key="r.id"><div :class="{ 'text-danger': r.error }" x-text="'Recurring ' + r.id + ': ' + r.state + (r.task ? ' · T' + r.task + ' open' : '') + (r.next_text ? ' · next ' + r.next_text : '') + (r.error ? ' · ' + r.failure_count + ' failed attempt(s) · last attempt ' + r.last_attempt_text + ' · ' + r.error + (r.next_retry_text ? ' · retry ' + r.next_retry_text : '') : '')"></div></template>
     <template x-for="line in loop().hints" :key="line"><div><template x-for="(p, i) in questionParts(line)" :key="i"><span><span x-show="!p.question" x-text="p.text"></span><a href="#" class="question-project" x-show="p.question" title="Open the question and answer it" @click.prevent="openQuestion(p.question)" x-text="p.question && questionRef(p.question)"></a></span></template></div></template>
   </div></template>
   <div class="task-filter" x-show="d('tasks')">
@@ -401,6 +403,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           <div class="ms-auto btn-list flex-nowrap">
             <button class="btn btn-sm" x-show="can(t,'start')" @click="taskAction(t.id,'start')" :disabled="busy">Start</button>
             <button class="btn btn-sm" x-show="can(t,'pause') || can(t,'resume')" @click="taskAction(t.id, isResumable(t) ? 'resume' : 'pause')" :disabled="busy" x-text="isResumable(t) ? 'Resume' : 'Pause'"></button>
+            <button class="btn btn-sm btn-success" x-show="can(t,'approve-close')" @click="taskAction(t.id,'approve-close')" :disabled="busy" title="Approve and mark task done">Approve &amp; Close</button>
             <div class="dropdown"><button type="button" class="btn btn-sm" data-bs-toggle="dropdown" data-bs-popper-config='{"strategy":"fixed"}' aria-haspopup="true" :aria-label="'More actions for T' + t.id" title="More actions">⋯</button>
               <div class="dropdown-menu dropdown-menu-end">
                 <button type="button" class="dropdown-item" x-show="can(t,'prioritize')" @click="taskAction(t.id,'prioritize')" :disabled="busy">Prioritize</button>
@@ -556,8 +559,9 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           <template x-for="device in (r.devices || [])" :key="device"><span class="badge device-chip" title="Device in use" x-text="'Device: ' + device"></span></template>
           <template x-for="w in (r.workers || [])" :key="w.id"><div class="ms-3 mt-1 small">
             <span x-text="(w.label || 'Worker') + ' · ' + w.id"></span> <span class="badge device-chip" title="Device assigned to this worker" x-text="w.device"></span> <strong x-text="w.state"></strong>
+            <button class="btn btn-sm" x-show="w.action" @click="workerAction(w)" :disabled="busy" :title="w.action === 'pause' ? 'Pause worker' : 'Resume worker'" x-text="w.action === 'pause' ? 'Pause' : 'Resume'"></button>
           </div></template></td>
-        <td><span class="badge" :class="['RUNNING', 'WAITING', 'FINISHING'].includes(r.state) ? 'bg-blue-lt' : 'bg-secondary-lt'" :title="hint('process', r.state)" x-text="cap(r.state)"></span>
+        <td><span class="badge" :class="({RUNNING: 'bg-blue-lt', WAITING: 'bg-blue-lt', FINISHING: 'bg-blue-lt', FAILED: 'bg-red-lt', BLOCKED: 'bg-orange-lt', HANDOFF: 'bg-yellow-lt', PARTIAL: 'bg-yellow-lt'})[r.state] || 'bg-secondary-lt'" :title="hint('process', r.state)" x-text="cap(r.state)"></span>
           <div class="small" x-show="r.reason" x-text="r.reason"></div>
           <div class="small" x-show="r.heartbeat_age != null" x-text="'Heartbeat ' + r.heartbeat_age + ' s ago'"></div>
           <span class="badge bg-orange-lt" x-show="r.unassigned" title="No task linked">Unassigned</span></td><td><span x-text="r.what"></span><span class="small text-secondary" x-show="r.effort" x-text="' · effort ' + r.effort"></span></td></tr></template></tbody></table>
@@ -730,6 +734,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         <button class="btn" x-show="can(modal.task,'prioritize')" @click="taskAction(modal.task.id,'prioritize')" :disabled="busy">Prioritize</button>
         <button class="btn" x-show="can(modal.task,'block-on-question')" @click="openTaskBlock(modal.task)" :disabled="busy">Block on question</button>
         <button class="btn" x-show="can(modal.task,'pause') || can(modal.task,'resume')" @click="taskAction(modal.task.id, isResumable(modal.task) ? 'resume' : 'pause')" :disabled="busy" x-text="isResumable(modal.task) ? 'Resume' : 'Pause'"></button>
+        <button class="btn btn-success" x-show="can(modal.task,'approve-close')" @click="taskAction(modal.task.id,'approve-close')" :disabled="busy" title="Approve and mark task done">Approve &amp; Close</button>
         <button class="btn btn-outline-danger" @click="openClose('task', modal.task.id, modal.task.title)">Close task</button></div></template>
       <template x-if="!modal.task.open"><button class="btn" @click="reopenTask(modal.task)" :disabled="busy">Reopen</button></template>
     </div></div></template>

@@ -2,6 +2,11 @@
 """Tests for tests/run-parallel.py: suite parsing, sandbox isolation, clean-up after pass / fail / timeout, result files, --jobs handling.
 Usage: python3 -I test-kit-parallel-test-runner.py [KIT_ROOT]"""
 import os
+import json
+from pathlib import Path
+import contextlib
+import io
+import plistlib
 import shutil
 import signal
 import subprocess
@@ -9,13 +14,61 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, mock_open, patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RP = tkit.load_path("run_parallel", os.path.join(HERE, "run-parallel.py"))
+PACKS = tkit.load_path("pack_guards", os.path.join(HERE, "run-packs.py"))
+
+
+class PackGuards(unittest.TestCase):
+	"""Worker pack and coverage policies without starting a suite or coverage."""
+
+	def test_mac_worker_limits(self):
+		"""Integration and all-module coverage require an explicit Mac override."""
+		with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"SMK_AGENT_WORK": tmp}, clear=True), \
+		     patch.object(PACKS.sys, "platform", "darwin"), patch.object(PACKS, "suite") as suite, \
+		     patch.object(PACKS, "smoke") as smoke:
+			self.assertEqual(PACKS.main(["--integration"]), 2)
+			self.assertEqual(PACKS.main(["--pack", "integration"]), 2)
+			self.assertEqual(PACKS.coverage_guard("all", "", ["custom"]), 2)
+			self.assertEqual(PACKS.coverage_guard("module", "", []), 2)
+			self.assertEqual(PACKS.coverage_guard("module", "1", ["custom"]), 0)
+			suite.assert_not_called()
+			smoke.assert_not_called()
+			with patch.dict(os.environ, SMK_ALLOW_MAC_FULL="1"):
+				self.assertEqual(PACKS.coverage_guard("all", "", []), 0)
+				self.assertEqual(PACKS.coverage_guard("all", "1", []), 2)
+				with patch.dict(os.environ, SMK_ALLOW_SERIAL_COVERAGE="1"):
+					self.assertEqual(PACKS.coverage_guard("all", "1", []), 0)
+
+	def test_worker_budget_is_shared_across_checkouts(self):
+		"""Two full starts reserve durable slots and a third start is refused; smoke is free."""
+		with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True), \
+		     patch.object(PACKS.sys, "platform", "linux"), patch.object(PACKS, "suite", return_value=PACKS.Counter(PASS=1)) as suite, \
+		     patch.object(PACKS, "smoke", return_value=PACKS.Counter(PASS=1)), patch.object(PACKS, "record_timings"):
+			work = Path(tmp) / "agents" / "worker"
+			work.mkdir(parents=True)
+			with patch.object(PACKS, "ROOT", work / "copy"):
+				self.assertEqual(PACKS.worker_dir(), work.resolve())
+				self.assertEqual(PACKS.main(["--pack", "default"]), 0)
+				self.assertEqual(PACKS.main(["--smoke"]), 0)
+			with patch.object(PACKS, "ROOT", work / "another-copy"):
+				self.assertEqual(PACKS.main(["--pack", "default"]), 0)
+				self.assertEqual(PACKS.main(["--pack", "default"]), 2)
+				self.assertEqual(suite.call_count, 2)
+				with patch.dict(os.environ, SMK_ALLOW_FULL_PACKS="1"):
+					self.assertEqual(PACKS.main(["--pack", "default"]), 0)
+
+	def test_serial_coverage_custom_command(self):
+		"""A custom full pack gets the same serial guard, but a targeted file is allowed."""
+		with patch.dict(os.environ, {}, clear=True), patch.object(PACKS, "worker_dir", return_value=None):
+			self.assertEqual(PACKS.coverage_guard("module", "", ["tests.sh", "--jobs", "1"]), 2)
+			self.assertEqual(PACKS.coverage_guard("module", "", ["run-parallel.py", "--jobs", "1", "--only", "test.py"]), 0)
+			self.assertEqual(PACKS.coverage_guard("module", "", ["tests.sh", "--pack", "smoke", "--jobs", "1"]), 0)
 
 
 class Parallel(unittest.TestCase):
@@ -133,6 +186,60 @@ class Parallel(unittest.TestCase):
 		self.assertEqual(rc, 0)
 		self.assertIn("TOP True False []", output)
 
+	def test_sandbox_removes_inherited_state_overrides(self):
+		"""Every provider's state override is removed before setting the sandbox's state and home."""
+		r = self.runner()
+		self.addCleanup(r.cleanup)
+		work = os.path.join(r.root, "work")
+		with patch.dict(os.environ, SESSION_MASTER_STATE_ROOT=self.base, SESSION_MASTER_DIR=self.base,
+		                CODEX_MASTER_DIR=self.base, GEMINI_MASTER_DIR=self.base):
+			env = r.sandbox_env(work)
+		for key in ("SESSION_MASTER_STATE_ROOT", "SESSION_MASTER_DIR", "CODEX_MASTER_DIR", "GEMINI_MASTER_DIR"):
+			self.assertNotIn(key, env)
+		self.assertEqual(env["CLAUDE_MASTER_DIR"], os.path.join(work, "state"))
+		self.assertEqual(env["HOME"], os.path.join(work, "home"))
+		self.assertEqual(env["USERPROFILE"], env["HOME"])
+
+	def test_direct_test_home_is_removed(self):
+		"""A directly invoked file using the shared helper gets a disposable fallback home even without the runner."""
+		default = os.path.join(self.kit, "tests", "default")
+		os.makedirs(default)
+		shutil.copy2(os.path.join(HERE, "kit.py"), os.path.dirname(default))
+		script = os.path.join(default, "probe.py")
+		tkit.write(script, "import os, sys\nsys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))\nimport kit\n"
+		           "assert 'SESSION_MASTER_STATE_ROOT' not in os.environ\nassert 'CODEX_MASTER_DIR' not in os.environ\n"
+		           "home = os.path.expanduser('~')\nos.makedirs(os.path.join(home, '.cache', 'claude-master', 'proj'))\nprint(home)\n")
+		caller = os.path.join(self.base, "caller")
+		os.mkdir(caller)
+		env = dict(os.environ, HOME=caller, USERPROFILE=caller, TMPDIR=self.tmp, TMP=self.tmp, TEMP=self.tmp,
+		           SESSION_MASTER_STATE_ROOT=caller, CODEX_MASTER_DIR=caller)
+		env.pop("SMK_TEST_SANDBOX", None)
+		r = subprocess.run([sys.executable, "-I", script], env=env, capture_output=True, text=True, timeout=20)
+		self.assertEqual(r.returncode, 0, r.stderr)
+		home = r.stdout.strip()
+		self.assertEqual(os.path.realpath(os.path.dirname(os.path.dirname(home))), os.path.realpath(self.tmp))
+		self.assertFalse(os.path.exists(os.path.dirname(home)))
+		self.assertEqual(os.listdir(caller), [])
+
+	def test_pack_history_requires_an_owned_state(self):
+		"""Pack results remain visible in existing project state without creating state for temporary checkouts."""
+		packs = tkit.load_path("packs", os.path.join(HERE, "run-packs.py"))
+		p = RP._providers()
+		root = os.path.join(self.base, "state-root")
+		env = tkit.clean_env(SESSION_MASTER_STATE_ROOT=root)
+		with patch.dict(os.environ, env, clear=True):
+			state = Path(p.state_dir(str(packs.ROOT)))
+			records = [("default", "2026-01-01T00:00:00+00:00", 1, packs.Counter(PASS=1))]
+			packs.record_timings(records)
+			self.assertFalse(os.path.exists(root))
+			state.mkdir(parents=True)
+			history = state / "test-pack-timings.json"
+			packs.record_timings(records)
+			self.assertFalse(history.exists())
+			(state / "project.json").write_text(json.dumps({"path": str(packs.ROOT)}), encoding="utf-8")
+			packs.record_timings(records)
+			self.assertEqual(json.loads(history.read_text(encoding="utf-8"))[0]["counts"]["pass"], 1)
+
 	def test_run_folder_option(self):
 		"""--run-folder PID creates the folder, records PID and prints the path."""
 		r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "run-parallel.py"), "--run-folder", "1"],
@@ -179,6 +286,156 @@ class Parallel(unittest.TestCase):
 		"""test-kit.sh refuses a --jobs value that is not a number."""
 		r = subprocess.run(["bash", os.path.join(HERE, "test-kit.sh"), "--jobs", "x"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 		self.assertEqual(r.returncode, 2)
+
+
+class TempStorage(unittest.TestCase):
+	"""Exercise both RAM backends without mounting a real filesystem."""
+
+	def setUp(self):
+		self.base = os.path.realpath(tempfile.mkdtemp(prefix="kitram-"))
+		self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
+		self.env = {key: os.environ.get(key) for key in ("TMPDIR", "TEMP", "TMP")}
+		self.cache = tempfile.tempdir
+
+	def assert_restored(self):
+		self.assertEqual({key: os.environ.get(key) for key in self.env}, self.env)
+		self.assertEqual(tempfile.tempdir, self.cache)
+
+	def test_tmpfs_detection(self):
+		"""Honor a container's temporary mount, including spaces and nested mount options."""
+		parent = os.path.join(self.base, "ram disk")
+		os.makedirs(os.path.join(parent, "nested"))
+		mount = parent.replace(" ", r"\040")
+		info = "1 0 0:1 / / rw - ext4 disk rw\n2 1 0:2 / %s rw - tmpfs tmpfs rw\n" % mount
+		info += "3 2 0:3 / %s/nested rw,noexec - tmpfs tmpfs rw\n" % mount
+		with patch("builtins.open", mock_open(read_data=info)), \
+		     patch.object(tempfile, "gettempdir", return_value=parent) as temp, \
+		     patch.object(shutil, "disk_usage", return_value=Mock(free=1024**3)) as space:
+			self.assertEqual(tkit._tmpfs_parent(), parent)
+			temp.return_value = os.path.join(parent, "nested")
+			self.assertIsNone(tkit._tmpfs_parent())
+			temp.return_value = parent
+			space.return_value.free = 64 * 1024**2
+			self.assertIsNone(tkit._tmpfs_parent())
+
+	def test_existing_tmpfs_and_parallel_entry(self):
+		"""Give the default runner a private root on an existing mount and keep that mount intact."""
+		with patch.object(sys, "platform", "linux"), patch.object(tkit, "_tmpfs_parent", return_value=self.base), \
+		     patch.object(tkit, "_storage_command") as command, patch.object(RP, "discover", return_value=[("fake.py", [], [])]), \
+		     patch.object(RP, "Runner") as runner, patch.object(signal, "signal"), contextlib.redirect_stderr(io.StringIO()):
+			runner.return_value.run.return_value = True
+			runner.return_value.results = [("fake.py", 0, 0, "")]
+			def cleanup():
+				self.assertTrue(os.path.isdir(tempfile.gettempdir()))
+				self.assertEqual(tempfile.gettempdir(), os.environ["TMPDIR"])
+			runner.return_value.cleanup.side_effect = cleanup
+			self.assertEqual(RP.main(["--tmpfs", "--jobs", "1"]), 0)
+			root = runner.call_args.args[4]
+			self.assertEqual(os.path.dirname(root), self.base)
+			self.assertFalse(os.path.exists(root))
+			command.assert_not_called()
+		self.assertTrue(os.path.isdir(self.base))
+		self.assert_restored()
+
+	def test_private_tmpfs_unmounts_after_interrupt(self):
+		"""A mounted root is released even when a run is interrupted."""
+		with patch.object(sys, "platform", "linux"), patch.object(tkit, "_tmpfs_parent", return_value=None), \
+		     patch.object(tkit, "_storage_command") as command, contextlib.redirect_stderr(io.StringIO()):
+			with self.assertRaises(KeyboardInterrupt), tkit.test_temp_storage(True):
+				root = tempfile.gettempdir()
+				self.assertTrue(os.path.isdir(root))
+				self.assertTrue(all(os.environ[key] == root for key in self.env))
+				raise KeyboardInterrupt
+			self.assertEqual(command.call_args_list[0].args[:4], ("mount", "-t", "tmpfs", "-o"))
+			self.assertEqual(command.call_args_list[0].args[-1], root)
+			self.assertEqual(command.call_args_list[1].args, ("umount", root))
+			self.assertFalse(os.path.exists(root))
+		self.assert_restored()
+
+	def test_linux_mount_denied(self):
+		"""Lack of mount permission leaves the original temporary directory usable."""
+		with patch.object(sys, "platform", "linux"), patch.object(tkit, "_tmpfs_parent", return_value=None), \
+		     patch.object(tkit, "_storage_command", side_effect=PermissionError("mount denied")) as command, \
+		     contextlib.redirect_stderr(io.StringIO()) as err:
+			with tkit.test_temp_storage(True):
+				self.assert_restored()
+			self.assertIn("using normal temporary storage", err.getvalue())
+			self.assertFalse(os.path.exists(command.call_args.args[-1]))
+
+	def test_mac_disk_and_detach(self):
+		"""Use the actual mount point reported by diskutil and detach the device after a failed run."""
+		responses = [b"/dev/disk99\n", b"", plistlib.dumps({"MountPoint": self.base}), b""]
+		with patch.object(sys, "platform", "darwin"), patch.object(tkit, "_storage_command", side_effect=responses) as command, \
+		     contextlib.redirect_stderr(io.StringIO()):
+			with self.assertRaises(RuntimeError), tkit.test_temp_storage(True):
+				root = tempfile.gettempdir()
+				self.assertEqual(os.path.dirname(root), self.base)
+				with open(os.path.join(root, "test.tmp"), "w") as stream:
+					stream.write("fixture")
+				raise RuntimeError("failed test")
+			self.assertEqual(command.call_args_list[0].args, ("hdiutil", "attach", "-nomount", "ram://4194304"))
+			self.assertEqual(command.call_args_list[1].args[:3], ("diskutil", "eraseVolume", "HFS+"))
+			self.assertEqual(command.call_args_list[1].args[-1], "/dev/disk99")
+			self.assertEqual(command.call_args_list[2].args, ("diskutil", "info", "-plist", "/dev/disk99"))
+			self.assertEqual(command.call_args_list[3].args, ("hdiutil", "detach", "/dev/disk99"))
+			self.assertFalse(os.path.exists(root))
+		self.assert_restored()
+
+	def test_mac_format_failure_and_detach_retry(self):
+		"""After attach, even a formatting failure must dispose of the disk before falling back."""
+		error = subprocess.CalledProcessError(1, ["diskutil"])
+		busy = subprocess.CalledProcessError(1, ["hdiutil"])
+		with patch.object(sys, "platform", "darwin"), \
+		     patch.object(tkit, "_storage_command", side_effect=[b"/dev/disk99\n", error, busy, b""]) as command, \
+		     contextlib.redirect_stderr(io.StringIO()) as err:
+			with tkit.test_temp_storage(True):
+				self.assert_restored()
+				self.assertEqual(command.call_args.args, ("hdiutil", "detach", "-force", "/dev/disk99"))
+			self.assertIn("using normal temporary storage", err.getvalue())
+
+	def test_pack_supervisor_passes_temp_root(self):
+		"""The pack subprocesses receive separate directories under the supervisor's RAM root."""
+		with patch.dict(os.environ, CI="true"), patch.object(sys, "platform", "linux"), \
+		     patch.object(tkit, "_tmpfs_parent", return_value=self.base), patch.object(tkit, "_storage_command") as command, \
+		     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+			packs = tkit.load_path("ram_test_packs", os.path.join(HERE, "run-packs.py"))
+			process = Mock(returncode=0)
+			with patch.object(packs.subprocess, "Popen", return_value=process) as popen, \
+			     patch.object(packs, "worker_dir", return_value=Path(self.base)), \
+			     patch.object(packs, "stream_lines", return_value=[b"PASS fixture\n"]):
+				for name in ("default", "integration"):
+					self.assertEqual(packs.main(["--tmpfs", "--pack", name, "--jobs", "1"]), 0)
+					child = popen.call_args.kwargs["env"]
+					self.assertEqual(child["TMPDIR"], child["TMP"])
+					self.assertEqual(child["TMPDIR"], child["TEMP"])
+					root = os.path.dirname(child["TMPDIR"])
+					self.assertEqual(os.path.dirname(root), self.base)
+					self.assertFalse(os.path.exists(root))
+			command.assert_not_called()
+		self.assert_restored()
+
+	def test_integration_configures_inside_ram_root(self):
+		"""Integration state and fixture discovery occur after the parent selects storage."""
+		with patch.object(sys, "path", sys.path[:]), patch.dict(sys.modules), patch.dict(os.environ), \
+		     patch.object(sys, "platform", "linux"), patch.object(tkit, "_tmpfs_parent", return_value=self.base), \
+		     patch.object(tkit, "_storage_command") as command, contextlib.redirect_stdout(io.StringIO()), \
+		     contextlib.redirect_stderr(io.StringIO()):
+			runner = tkit.load_path("ram_test_integration", os.path.join(HERE, "integration", "run.py"))
+			def discover():
+				root = tempfile.gettempdir()
+				self.assertEqual(os.path.dirname(root), self.base)
+				self.assertEqual(os.path.dirname(runner.itlib.TMP), root)
+				self.assertTrue(os.path.isdir(runner.itlib.STATE))
+				runner.CHECKS.append(("fixture", None))
+			with patch.object(runner.itlib, "modules", return_value=(Mock(), None)), \
+			     patch.object(runner, "discover", side_effect=discover), \
+			     patch.object(runner, "run_checks", return_value=[{"status": "PASS"}]), \
+			     patch.object(sys, "argv", ["run.py", "--tmpfs", "--jobs", "1", "--only", "fixture"]):
+				self.assertEqual(runner.main(), 0)
+			self.assertFalse(os.path.exists(runner.itlib.TMP))
+			self.assertFalse(os.path.exists(os.path.dirname(runner.itlib.TMP)))
+			command.assert_not_called()
+		self.assert_restored()
 
 
 if __name__ == "__main__":

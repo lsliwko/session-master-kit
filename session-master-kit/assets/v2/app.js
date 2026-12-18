@@ -80,6 +80,9 @@ const HINTS = {
     running: 'The process or agent is running', done: 'The agent is finished, or the process is no longer running',
     'done (no status line)': 'The agent is marked as done, but its status file has no final STATUS line',
     orphaned: 'The session that started the agent ended before the agent was done',
+    failed: 'The agent reported a failure',
+    blocked: 'The agent reported a blocker',
+    partial: 'The agent reported partial completion',
     handoff: 'The agent stopped at its context limit; a new agent continues its job',
   },
   note: { open: 'The note waits for somebody to work on it', doing: 'Somebody works on the note', blocked: 'The note cannot go on until its problem is solved', done: 'The note is finished' },
@@ -778,12 +781,13 @@ document.addEventListener('alpine:init', function () {
           unreadQuestions: questions ? questions.open.filter(q => q.read !== true).length : null,
           answers: questions ? (questions.other || []).filter(q => q.turn === 'answered' && q.read !== true).length : null,
           blocked: tasks ? tasks.open.filter((t) => taskGroup(t) === 'blocked').length : null,
+          readyToMerge: tasks ? tasks.ready_to_merge : null,
           running: tasks ? tasks.open.filter(function (t) { return t.live_workers ? t.live_workers.length > 0 : t.state === 'in_progress'; }).length : null,
           agents: ctx ? (ctx.context.subagents || []).filter(function (a) { return ['RUNNING', 'WAITING', 'FINISHING'].includes(a.state); }).length : null,
           inbox: ctx ? ctx.master.inbox_unread || 0 : null,
           quota: quotas.reduce(function (low, p) { return low && low.quota_view.left_pct <= p.quota_view.left_pct ? low : p; }, null),
         };
-        o.needs = questions && tasks ? o.unreadQuestions + o.blocked + o.answers : null;
+        o.needs = questions && tasks ? o.unreadQuestions + o.blocked + o.answers + o.readyToMerge : null;
         return o;
       },
       countText(n, one, many) { return (n == null ? '—' : n) + ' ' + (n === 1 ? one : many); },
@@ -1129,6 +1133,7 @@ document.addEventListener('alpine:init', function () {
       can(t, action) { return (t.actions || []).indexOf(action) >= 0 && !(action === 'prioritize' && t.importance === 'critical'); },
       isResumable(t) { return this.can(t, 'resume'); },
       taskAction(id, action) { return this.act('POST', '/tasks/' + id + '/' + action, {}).then((ok) => { if (ok && this.modal.kind === 'task') this.closeModal(); }); },
+      workerAction(w) { return this.act('POST', '/workers/' + w.id + '/' + w.action, {}); },
       async openTaskBlock(t) {
         try {
           const { open } = await api('GET', '/questions');

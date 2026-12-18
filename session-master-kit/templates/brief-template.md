@@ -55,12 +55,14 @@ Use `master.py brief JOB --copy [SOURCE]` for isolated edits. Keep the generated
    - <visual/quality check: what to look at, at what zoom>
    - <acceptance check the master reruns and result to inspect>
 
+   STOP AFTER: the acceptance checks above and the final status report. Report any unrun checks there.
+
 3a. STOP POINT (optional; delete this field when unused): <an assumption this job rests on>. MEASURE it first (<how>). If the measurement contradicts it, stop
    BEFORE the costly part and report the measurement + options to the master as a question: (a) ... (b) ... (c) ..., cost of each,
    default (what a bare OK means). Label every option, the default too.
 
 4. OUT OF SCOPE (do not touch): <other files/areas, things other agents work on>.
-   SHOWCASE RULE (screenshots, demos, marketing material): show only what a real user can do in the real product; never
+   PRODUCT ACCURACY RULE (screenshots, demos, marketing material): show only what a real user can do in the real product; never
    add test data, test abilities/items, cheats or fake states to get a better picture. If the wanted shot is impossible without one,
    stop and put it under QUESTIONS (or, if you still did it, name it in JUDGEMENT CALLS).
 
@@ -99,4 +101,5 @@ Read docs/hard-rules.md first (whole). You review, you change nothing. Job: <job
 User's words: "<quote>". Check the installed result against them and against the hard rules: look at the output closely (zoomed crops /
 diffs / test runs), read the status file's steps for forbidden steps, rerun the acceptance checks. Report 5-10 lines: PASS/FAIL per
 point with evidence (coordinates, numbers, file:line).
+STOP AFTER: the acceptance checks and review report.
 ```

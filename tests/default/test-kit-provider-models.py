@@ -142,7 +142,7 @@ def test_provider_task_defaults():
 		assert "activities_catalog" not in settings
 		assert all("activities" not in pc for pc in settings["providers_catalog"])
 		defaults = settings["default_provider_rules"]
-		assert len(defaults) == 11 and set(defaults) == set(D.P.PROVIDERS)
+		assert len(defaults) == 12 and set(defaults) == set(D.P.PROVIDERS)
 		for pid, rule in defaults.items():
 			assert "activities" not in rule
 			assert rule["complexity"] == {"claude": "very_high", "gemini": "very_high", "ollama": "very_low", "gpt": "high"}.get(pid, "medium")

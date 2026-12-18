@@ -303,11 +303,17 @@ def cmd_t_list(name, args):
 	"""t-list [--all] [--full | --flat] [--paused] [--project NAME | --unassigned] [--only-provider P]: the open tasks."""
 	project = options._opt(args, "--project")	# 10.9.0
 	only_provider = options._opt(args, "--only-provider")
+	state = options._opt(args, "--state")
+	if state is not None and (state != "open" or "--all" in args):
+		sys.exit("t-list: --state open selects open tasks; use --all for closed tasks too")
+	if "--active" in args and "--paused" in args:
+		sys.exit("t-list: --active and --paused exclude each other")
 	if project and "--unassigned" in args:
 		sys.exit("usage: master.py t-list [--all] [--full | --flat] [--paused] [--project NAME | --unassigned] [--only-provider PROVIDER]")
 	_submod("ledger").t_list("--all" in args, "--full" in args, _submod("ledger")._project_arg(project) if project else None,
 	       paused_only="--paused" in args, unassigned="--unassigned" in args,
-	       only_provider=_submod("ledger")._only_provider_arg(only_provider) if only_provider else None, flat="--flat" in args)
+	       only_provider=_submod("ledger")._only_provider_arg(only_provider) if only_provider else None, flat="--flat" in args,
+	       active="--active" in args, no_prerelease="--no-prerelease" in args)
 
 
 def cmd_t_provider_check(name, args):
@@ -455,7 +461,8 @@ def cmd_t_done(name, args):
 		result_text = f"{result_text} — {note_opt}".strip(" —") if result_text else note_opt.strip()
 	if not result_text:
 		sys.exit('usage: master.py t-done N "RESULT" [--note TEXT] [--date YYYY-MM-DD] [--auto-size]\n  missing result text')
-	_submod("ledger").t_done(checks.item_number(args[0]), result_text, date, _submod("ledger").check_choice(outcome, _submod("ledger").T_OUTCOMES, "--outcome"),
+	numbers = list(dict.fromkeys(checks.item_number(n) for n in args[0].split(",")))
+	_submod("ledger").t_done(numbers[0] if len(numbers) == 1 else numbers, result_text, date, _submod("ledger").check_choice(outcome, _submod("ledger").T_OUTCOMES, "--outcome"),
 	       _submod("ledger").parse_tasks(sup)[0] if sup else None, _submod("ledger").parse_tasks(dup)[0] if dup else None, auto_size=auto_size)
 
 

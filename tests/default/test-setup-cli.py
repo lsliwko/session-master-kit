@@ -25,6 +25,12 @@ class Setup(SetupCase):
         initial = json.dumps({"extra": 23, "hooks": {"PreToolUse": [existing]}}).encode()
         self.settings.parent.mkdir()
         self.settings.write_bytes(initial)
+        gemini = self.project / ".gemini/settings.json"
+        gemini.parent.mkdir()
+        custom = {"hooks": [{"type": "command", "command": "custom-compress", "timeout": 123}]}
+        gemini_initial = {"model": {"compressionThreshold": 0.345, "name": "gemini-2.5-pro"},
+                          "hooks": {"PreCompress": [custom]}, "extra": 17}
+        gemini.write_text(json.dumps(gemini_initial))
         args = [value for host in ("claude", "codex", "cursor", "gemini-cli", "antigravity", "windsurf", "copilot")
                 for value in ("--provider", host)]
         self.setup(*args, stdin="yes\n")
@@ -37,8 +43,15 @@ class Setup(SetupCase):
         for rel in (".codex/hooks.json", ".cursor/hooks.json", ".gemini/settings.json", ".agents/hooks.json",
                     ".windsurf/hooks.json", ".github/hooks/session-master.json"):
             self.assertIn("master.py", (self.project / rel).read_text())
+        gemini_merged = json.loads(gemini.read_bytes())
+        self.assertEqual(gemini_merged["model"], gemini_initial["model"])
+        self.assertEqual(gemini_merged["extra"], 17)
+        self.assertEqual(gemini_merged["hooks"]["PreCompress"][0]["hooks"][0], custom["hooks"][0])
+        self.assertIn("master.py\" event-hook", gemini_merged["hooks"]["PreCompress"][0]["hooks"][1]["command"])
+        self.assertIn("main-context-hook.py", gemini_merged["hooks"]["BeforeAgent"][0]["hooks"][0]["command"])
+        self.assertEqual(json.loads(gemini.with_suffix(".json.bak").read_bytes()), gemini_initial)
         self.assertEqual(self.setup(*args, "--yes").count("unchanged /" if os.name != "nt" else "unchanged "), 7)
-        self.assertEqual(len(list(self.project.rglob("*.bak*"))), 1)
+        self.assertEqual(len(list(self.project.rglob("*.bak*"))), 2)
 
     def test_invalid_files_remain_untouched(self):
         """Check: invalid files remain untouched."""

@@ -60,6 +60,58 @@ class Routes(unittest.TestCase):
 		self.assertTrue(self.call("GET", path)["open"])
 		self.call("POST", "/tasks/999/start", {}, 404)
 
+	def test_approve_close(self):
+		"""Approve only a review task and commit exactly one done event through the ledger writer."""
+		from smk.dashboard import api_core, task_tokens
+		tid = self.call("POST", "/tasks", {"title": "Review work"}, 201)["task_id"]
+		path = "/tasks/%s" % tid
+		idle = self.call("GET", path)
+		self.assertNotIn("approve-close", idle["actions"])
+		self.call("POST", path + "/approve-close", {}, 409)
+		review = dict(idle, state="review", progress_pct=100)
+		self.addCleanup(api_core._invalidate)
+		with patch.object(task_tokens, "_load_task_progress_db", return_value=({tid: review}, {})):
+			api_core._invalidate()
+			panel = self.call("GET", "/tasks")
+			self.assertEqual(panel["ready_to_merge"], 1)
+			self.assertIn("approve-close", next(t for t in panel["open"] if t["id"] == tid)["actions"])
+			self.assertIn("approve-close", self.call("GET", path)["actions"])
+			self.call("POST", path + "/approve-close", {"outcome": "failed"}, 400)
+			self.call("POST", path + "/approve-close", {})
+			self.assertFalse(self.call("GET", path)["open"])
+			self.assertEqual(self.call("GET", "/tasks")["ready_to_merge"], 0)
+			self.call("POST", path + "/approve-close", {}, 409)
+		events = [json.loads(line) for line in (Path(F.DOCS) / "l.jsonl").read_text().splitlines()]
+		done = [e for e in events if e.get("kind") == "t" and e.get("id") == tid and e.get("event") == "done"]
+		self.assertEqual([(e["outcome"], e["text"]) for e in done], [("done", "Approved from dashboard")])
+
+	def test_worker_actions(self):
+		"""Record controller requests without a real worker and respect device holds and terminal states."""
+		from smk.workers import records
+		store = records.Records(self.client.api.D.M)
+		wid = "0123456789abcdef"
+		row = dict(id=wid, job="test", run_id="fake", label="suite", task=1, device="desk", state="running", heartbeat=0, want="run")
+		store.save(row)
+		self.addCleanup(Path(store.path(wid)).unlink)
+		self.addCleanup(store.device, "desk", None)
+		path = "/workers/" + wid
+		self.call("POST", "/workers/invalid/pause", {}, 400)
+		self.call("POST", "/workers/ffffffffffffffff/pause", {}, 404)
+		self.call("POST", path + "/pause", {"want": "stop"}, 400)
+		self.assertEqual(self.call("POST", path + "/pause", {}, 202)["worker_id"], wid)
+		requested = store.read(wid)
+		self.assertEqual((requested["want"], requested["state"], requested["revision"]), ("pause", "running", 1))
+		store.device("desk", {"until": None})
+		self.call("POST", path + "/continue", {}, 409)
+		self.assertEqual(store.read(wid)["want"], "pause")
+		store.device("desk", None)
+		self.call("POST", path + "/continue", {}, 202)
+		row = store.read(wid)
+		self.assertEqual(row["want"], "run")
+		store.save(dict(row, state="done"))
+		self.call("POST", path + "/pause", {}, 409)
+		self.call("POST", path + "/continue", {}, 409)
+
 	def test_preferences_and_guards(self):
 		"""Settings, conditional reads and validation use the same handler as the dashboard."""
 		self.call("PATCH", "/view-settings", {"theme": "dark"})

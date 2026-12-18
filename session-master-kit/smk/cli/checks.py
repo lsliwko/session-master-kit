@@ -195,6 +195,15 @@ def _check_t_amend(a):
 	return "a task number and the text" if len(a) < 2 or item_number(a[0]) is None else None
 
 
+def _check_t_done(a):
+	"""Accept the single-task form or comma-separated task numbers."""
+	if a and "," in a[0]:
+		if not all(item_number(n) is not None for n in a[0].split(",")):
+			return "N[,N] (comma-separated task numbers)"
+		return "the text" if len(a) < 2 else None
+	return _check_t_number_text(a)
+
+
 def _single_number(letter):
 	"""Check for `NAME N`: exactly one question/task number."""
 	def check(a):

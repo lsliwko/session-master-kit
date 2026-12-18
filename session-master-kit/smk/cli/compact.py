@@ -52,7 +52,7 @@ def compact_ready_facts(transcript=None, now=None):
 		elif not e.get("done") and processes.proc_alive(e):
 			facts["procs"].append(str(e.get("what") or e.get("pid")))
 	posts, cur = inbox.read_inbox()
-	facts["inbox"] = max(0, len(posts) - cur)
+	facts["inbox"] = sum(not p.get("handled") for p in posts[cur:])
 	try:
 		a = handover.handover_age()
 	except Exception:

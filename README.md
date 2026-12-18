@@ -8,12 +8,12 @@
 ![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-64748b)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-4f46e5)](LICENSE)
 
-**Version 12.3.0** · [Quick start](#quick-start) · [Dashboard](#dashboard) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md) · [Architecture](ARCHITECTURE.md) · [Plugins](PLUGINS.md) · [Changelog](CHANGELOG.md)
+**Version 12.4.0** · [Quick start](#quick-start) · [Dashboard](#dashboard) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md) · [Architecture](ARCHITECTURE.md) · [Plugins](PLUGINS.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
 **Session Master Kit coordinates several AI coding sessions on one project.** One session is the **master**: it plans, writes
-briefs and reviews results. Sub-agents, from Claude Code, Codex, Gemini, GitHub Copilot and other providers, do the work.
+briefs and reviews results. Sub-agents, from Claude Code, Codex, Gemini, GitHub Copilot, Kimi Code and other providers, do the work.
 
 **The problem.** When two or more AI sessions work on one project, they lose track of each other. They repeat work, forget
 decisions once their context is compacted, and the next session starts from nothing.
@@ -184,10 +184,10 @@ reason that is stored with the task. Change the models in `session-master-config
 
 | Tier | Use it for | Claude | Gemini | GPT |
 |---|---|---|---|---|
-| `light` | Scans and mechanical work | haiku | flash_lite | gpt-6-luna |
-| `mid` | Default coding and review | sonnet | flash | gpt-6.2-sol |
-| `top` | Master session and complex coding | opus | pro | gpt-6.3-astra |
-| `deep` | Architecture and design | fable | pro-high | gpt-6.3-astra |
+| `light` | Scans and mechanical work | haiku | gemini-helium-low | gpt-6-luna |
+| `mid` | Default coding and review | sonnet | gemini-helium-high | gpt-6.2-sol |
+| `top` | Master session and complex coding | opus | gemini-4-neon-high | gpt-6.3-astra |
+| `deep` | Architecture and design | fable | gemini-4-carbon-high | gpt-6.3-astra |
 
 **Delegation.** `brief JOB --copy` gives an agent a private copy of the project, and `merge-copies` merges the results. With
 several providers enabled, `brief` recommends the provider and model from the remaining quota and from the verdicts recorded with

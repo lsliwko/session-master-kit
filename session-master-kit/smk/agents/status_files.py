@@ -78,9 +78,9 @@ def status_final(p, decorated=False):
 	return line if line and STATUS_FINAL.match(line) else None
 
 
-def status_handoff(p):
+def status_handoff(p, decorated=False):
 	"""True when the latest STATUS declares a handoff."""
-	return bool(re.match(r"STATUS: HANDOFF\b", PC.latest_agent_status(status_abspath(p)) or ""))
+	return bool(re.match(r"STATUS: HANDOFF\b", PC.latest_agent_status(status_abspath(p), decorated=decorated) or ""))
 
 
 def _status_mtime(e):
@@ -211,7 +211,7 @@ def unregistered_status_files(hours=24, *, procs=None, include_old_registered=Fa
 	"""9.3.0 (kit gap 1+2): agent status files (TOOLING["status_dir"]/*.md) changed in the last HOURS without a final
 	`STATUS: DONE|FAILED ...` line and with no live registry entry: "UNREGISTERED" (no entry at all: an agent started without agent-add
 	was invisible to claim/status-all) or "NO STATUS LINE" (the registry marks it done, the agent never wrote STATUS: died silently?).
-	Returns [(path, mtime, quiet, kind)], newest first, then by name; quiet = not updated for over 1 h."""
+	Returns [(path, mtime, quiet, kind)], newest first, then by name; quiet = unregistered and not updated for over 1 h, without a handoff."""
 	sdir = os.path.join(home.REPO, home.TOOLING.get("status_dir", "docs/agent-status"))
 	entries = _status_entries(running.read_procs() if procs is None else procs)
 	now = time.time()
@@ -236,7 +236,8 @@ def unregistered_status_files(hours=24, *, procs=None, include_old_registered=Fa
 			continue	# registered and not done: status-all shows it as RUNNING/QUIET/ORPHANED
 		if es and all(e.get("archived") for e in es):
 			continue
-		out.append((p, t, now - t > 3600, "NO STATUS LINE" if es else "UNREGISTERED"))
+		quiet = not es and now - t > 3600 and not status_handoff(p, decorated=True)
+		out.append((p, t, quiet, "NO STATUS LINE" if es else "UNREGISTERED"))
 	return sorted(out, key=lambda x: (-x[1], x[0]))
 
 
@@ -244,7 +245,7 @@ def clean_status_path(path):
 	"""Remove surrounding brief markup without splitting quoted paths at spaces."""
 	if not isinstance(path, str):
 		return path
-	clean = path.strip().lstrip("([{<`'\"").rstrip(")]}>`'\"").strip()
+	clean = path.lstrip(" \t\r\n([{<`'\"*").rstrip(" \t\r\n)]}>`'\"*.,;:")
 	return clean if clean.endswith(".md") else path
 
 
@@ -290,20 +291,36 @@ def collect_status(job, root, status, *, force=False, dry=False):
 
 def validate_status(status, name):
 	"""Reject paths outside the project and auxiliary files before touching the registry."""
-	path = _norm_status(clean_status_path(status))
-	if (not path or not path.endswith(".md") or not home.under(path, home.REPO)
-	        or not home.under(os.path.realpath(path), os.path.realpath(home.REPO))
-	        or os.path.isdir(path) or os.path.basename(path).lower().endswith((".brief.md", "-brief.md", ".report.md", "-report.md"))
-	        and os.path.basename(path) != name + ".md"):
-		raise KitError("agent-add: expected an in-project Markdown status file")
-	return os.path.normpath(status)
+	status = validate_status_path(status)
+	if status is None or (os.path.basename(status).lower().endswith((".brief.md", "-brief.md", ".report.md", "-report.md"))
+	        and os.path.basename(status) != name + ".md"):
+		raise KitError("agent-add: expected a Markdown status file")
+	return status
+
+
+def validate_status_path(path):
+	"""Clean a declared report path; allow a missing file and an explicitly configured external status directory."""
+	if path is None:
+		return None
+	path = clean_status_path(path)
+	if not isinstance(path, str) or not path.endswith(".md") or any(c in path for c in "\0\r\n"):
+		raise KitError("agent status must be a Markdown file path")
+	full = _norm_status(path)
+	root = os.path.abspath(home.REPO)
+	status_dir = os.path.abspath(os.path.join(root, home.TOOLING.get("status_dir", "docs/agent-status")))
+	roots = [root] if home.under(status_dir, root) else [root, status_dir]
+	if os.path.isdir(full) or not any(home.under(full, base) and home.under(os.path.realpath(full), os.path.realpath(base)) for base in roots):
+		raise KitError("agent status must be a file inside the project or configured status directory")
+	return os.path.normpath(path).replace(os.sep, "/")
 
 
 def status_res():
 	"""(after 'Status file:', anywhere) regexes for <status_dir>/<job>.md in a brief (TOOLING["status_dir"])."""
-	sd = re.escape(home.TOOLING.get("status_dir", "docs/agent-status").strip("/"))
-	path = r"""((?:[^\s`"'(\[{<]+/)?""" + sd + r"/[\w.\-]+\.md)"
-	return re.compile(r"""(?i)status file:?\s*[`"'(\[{<]*""" + path), re.compile(path)
+	sd = PC.posix_path(home.TOOLING.get("status_dir", "docs/agent-status")).rstrip("/")
+	absolute = re.escape(PC.posix_path(os.path.join(home.REPO, sd)))
+	prefix = r"""(?:[^\s`"'(\[{<*]+/)?""" + re.escape(sd.strip("/"))
+	path = r"""((?:%s|%s)/[\w.\-]+\.md)(?=[)`"'\]}>*.,;:]*(?:\s|$))""" % (absolute, prefix)
+	return re.compile(r"""(?i)status file:?\s*[`"'(\[{<* \t]*""" + path), re.compile(path)
 
 
 def briefs_dir():

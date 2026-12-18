@@ -26,7 +26,7 @@ class OwnerTest(unittest.TestCase):
 		stack = contextlib.ExitStack()
 		self.addCleanup(stack.close)
 		tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-		stack.enter_context(patch.dict(os.environ, {"MASTER_LEDGER_FILE": str(tmp / "ledger.jsonl")}, clear=True))
+		stack.enter_context(patch.dict(os.environ, {"HOME": str(tmp), "USERPROFILE": str(tmp), "MASTER_LEDGER_FILE": str(tmp / "ledger.jsonl")}, clear=True))
 		stack.enter_context(patch.multiple(M, LOCK=str(tmp / "master.json"), FENCE_FILE=str(tmp / "fence"),
 		                                GUARD=str(tmp / "guard"), REPO=str(tmp)))
 		self.lock = {"pid": 4567, "lstart": "first", "name": "original", "fence_token": 10, "provider": "gpt",

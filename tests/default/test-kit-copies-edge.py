@@ -23,10 +23,10 @@ ENV = dict(os.environ, CLAUDE_PROJECT_DIR=PROJ, CLAUDE_MASTER_DIR=STATE, SESSION
 LINES = "".join("line %d\n" % i for i in range(1, 21))
 
 
-def run(*args):
+def run(*args, stdin=None):
 	"""Run master.py ARGS in the temp project; return (exit code, stdout+stderr)."""
 	r = subprocess.run([sys.executable, "-I", os.path.join(PROJ, "session-master-kit", "master.py")] + list(args), stdout=subprocess.PIPE,
-	                   stderr=subprocess.STDOUT, env=ENV, cwd=PROJ, timeout=300)
+	                   stderr=subprocess.STDOUT, env=ENV, cwd=PROJ, timeout=300, input=stdin)
 	return r.returncode, r.stdout.decode("utf-8", "replace")
 
 
@@ -75,6 +75,41 @@ class Copies(unittest.TestCase):
 	def merge(self, *jobs, extra=()):
 		"""merge-copies JOBS into the target without tests."""
 		return run("merge-copies", *jobs, "--target", self.R, "--no-test", *extra)
+
+	def test_source_commit_advance(self):
+		"""Copy records the full base commit; the hook warns once and merge warns even in a dry run."""
+		first, second = "a" * 40, "b" * 40
+		meta = Path(self.R) / ".git"
+		write(meta / "HEAD", "ref: refs/heads/main\n")
+		write(meta / "packed-refs", first + " refs/heads/main\n")
+		copy = self.copy("worker")
+		registry = json.loads(read(os.path.join(STATE, "copies.json")))
+		self.assertEqual(registry["worker"]["base_commit"], first)
+		self.assertFalse((Path(copy) / ".git").exists())
+		write(meta / "refs/heads/main", second + "\n")
+		payload = json.dumps({"hook_event_name": "PostToolUse", "tool_name": "Read", "tool_input": {"file_path": "a.txt"}}).encode()
+		rc, out = run("post-hook", stdin=payload)
+		self.assertEqual(rc, 0, out)
+		self.assertIn("source HEAD advanced", out)
+		self.assertNotIn("source HEAD advanced", run("post-hook", stdin=payload)[1])
+		rc, out = self.merge("worker", extra=("--dry-run",))
+		self.assertEqual(rc, 0, out)
+		self.assertIn(first[:12] + " to " + second[:12], out)
+		rc, out = run("copy-refresh", "worker")
+		self.assertEqual(rc, 0, out)
+		self.assertEqual(json.loads(read(os.path.join(STATE, "copies.json")))["worker"]["base_commit"], second)
+
+	def test_worktree_base_commit(self):
+		"""The worktree HEAD resolves through its common packed refs without an external command."""
+		commit = "c" * 64
+		common = Path(T) / "metadata"
+		worktree = common / "worktrees" / "test"
+		write(Path(self.R) / ".git", "gitdir: " + str(worktree) + "\n")
+		write(worktree / "HEAD", "ref: refs/heads/main\n")
+		write(worktree / "commondir", "../..\n")
+		write(common / "packed-refs", commit + " refs/heads/main\n")
+		self.copy("worktree")
+		self.assertEqual(json.loads(read(os.path.join(STATE, "copies.json")))["worktree"]["base_commit"], commit)
 
 	def failed_check(self, job, scope, *args):
 		"""Return the task's check summary after verifying it appears on the stop line."""

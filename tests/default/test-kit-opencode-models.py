@@ -26,7 +26,4 @@ class OpenCodeModels(unittest.TestCase):
 
 
 if __name__ == "__main__":
-	try:
-		unittest.main(argv=sys.argv[:1])
-	finally:
-		shutil.rmtree(models.TMP)
+	unittest.main(argv=sys.argv[:1])

@@ -31,7 +31,8 @@ ENV = dict(os.environ, CLAUDE_PROJECT_DIR=PROJ, SESSION_MASTER_PROJECT_DIR=PROJ,
            MASTER_QUESTIONS_FILE=os.path.join(DOCS, "q.md"), MASTER_TASKS_FILE=os.path.join(DOCS, "t.md"),
            MASTER_LEDGER_FILE=os.path.join(DOCS, "l.jsonl"), SESSION_MASTER_KIT_LEDGER_OK="1", AGY_BIN="none",
            SMK_QUOTA_CACHE_ONLY="1", PYTHONIOENCODING="utf-8")
-ENV.update(HOME=os.path.join(TMP, "home"), USERPROFILE=os.path.join(TMP, "home"), CODEX_HOME=os.path.join(TMP, "home", ".codex"))	# no machine state
+ENV.update(HOME=os.path.join(TMP, "home"), USERPROFILE=os.path.join(TMP, "home"), CODEX_HOME=os.path.join(TMP, "home", ".codex"),
+           SESSION_MASTER_STATE_ROOT="", SESSION_MASTER_RAG_DIR="")	# no machine state
 for _k in ("MASTER_TASK_PROJECT", "CLAUDE_RAG_DIR"):
 	ENV.pop(_k, None)
 MASTER = os.path.join(KIT, "master.py")

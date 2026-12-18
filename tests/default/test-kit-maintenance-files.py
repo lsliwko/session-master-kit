@@ -308,6 +308,46 @@ acts, warns = F.part_temp(CONF, False, LATE)
 ok(not any(os.path.exists(d) for d in gone_dirs), "state removed: the owner is gone", (acts, warns))
 for why, p in sorted(kept.items()):
 	ok(os.path.lexists(p), "state kept: " + why, (acts, warns))
+
+# ---- stale state from ended test fixtures ----
+test_owner = os.path.join(TMP2, "kitwatch-abcd1234", "proj")
+runner_owner = os.path.join(WS, "smkt-1234abcd-abcdefgh", "tmp", "smkt-5678abcd-ijklmnop", "wabcdefgh", "kit")
+direct_owner = os.path.join(TMP2, "smkt-direct-abcdefgh", "tmp", "proj")
+gone_tests = [state(m.P.project_id(owner), owner) for owner in (test_owner, runner_owner, direct_owner)]
+active_owner = os.path.join(TMP2, "kitwatch-live1234", "proj")
+os.makedirs(active_owner)
+live_owner = os.path.join(TMP2, "kitwatch-pid12345", "proj")
+recent_owner = os.path.join(TMP2, "kitplug-new12345", "proj")
+mount_owner = os.path.join(TMP2, "kitwatch-mnt12345", "proj")
+ordinary_owner = os.path.join(WS, "ordinary")
+recent_test = state(m.P.project_id(recent_owner), recent_owner)
+os.utime(os.path.join(recent_test, "master.json"), (NOW - 60, NOW - 60))
+kept_tests = {
+	"active fixture": state(m.P.project_id(active_owner), active_owner),
+	"live process": state(m.P.project_id(live_owner), live_owner, procs=[ALIVE]),
+	"recent state": recent_test,
+	"real project": state(m.P.project_id(ordinary_owner), ordinary_owner),
+	"no owner record": state("proj-1234abcd"),
+	"different state name": state("unrelated", test_owner),
+	"mount owner": state(m.P.project_id(mount_owner), project={"path": mount_owner, "mount": True}),
+}
+if LINKS:
+	linked = os.path.join(SR, "kit")
+	os.symlink(gone_tests[1], linked)
+	kept_tests["symlink"] = linked
+	linked_owner = state("proj")
+	os.symlink(os.path.join(gone_tests[0], "project.json"), os.path.join(linked_owner, "project.json"))
+	kept_tests["symlinked owner record"] = linked_owner
+snap = snapshot(HOME)
+acts, warns = F.part_temp(CONF, True, NOW)
+ok(snapshot(HOME) == snap and any("stale test state: would remove 3 folder(s)" in a for a in acts),
+   "test state dry run reports only the three abandoned fixtures", (acts, warns))
+acts, warns = F.part_temp(CONF, False, REAL)
+ok(all(os.path.isdir(p) for p in gone_tests), "test state younger than temp_days stays", (acts, warns))
+acts, warns = F.part_temp(CONF, False, NOW)
+ok(all(not os.path.exists(p) for p in gone_tests), "test state of ended fixtures removed after temp_days", (acts, warns))
+for why, p in kept_tests.items():
+	ok(os.path.lexists(p), "test state kept: " + why, (acts, warns))
 tempfile.tempdir = TMP
 
 # ---- the project records its path ----

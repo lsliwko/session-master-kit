@@ -33,8 +33,9 @@ def claim(name):
 		print(f"older session still alive: {shown} pid {p['pid']}{ids}{arch} -> tell it you are master; close it via "
 		      + home.msg("older_session_close", pid=p["pid"]))
 	posts, cur = inbox.read_inbox()
-	if len(posts) > cur and not os.environ.get("MASTER_NO_INBOX_HINT"):	# T80: handover-start prints the inbox block itself
-		print(f"INBOX: {len(posts) - cur} unread post(s) from older sessions -> master.py inbox")
+	unread = sum(not p.get("handled") for p in posts[cur:])
+	if unread and not os.environ.get("MASTER_NO_INBOX_HINT"):	# T80: handover-start prints the inbox block itself
+		print(f"INBOX: {unread} unread post(s) from older sessions -> master.py inbox")
 	_submod("ledger").print_unhandled_answers()
 	live = overview.adopt(name)
 	if live:

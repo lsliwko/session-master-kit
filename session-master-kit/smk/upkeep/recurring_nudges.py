@@ -20,7 +20,7 @@ Config (project config file):
                 to review (no task, no agent; preset question-review, see question_review.py). Extra keys of this mode:
                 min_age_hours (default 24: only questions asked or changed longer ago are named), stale_days (default 7: hint
                 "asked more than N days ago"). Nothing is posted while there is no such question or while the previous nudge is unread.
-Rules: never a second open task of one entry; after a long sleep or a restart one catch-up task at most; the last run is kept in
+Rules: never a second open task of one entry; after a long sleep or a restart one catch-up task at most; the last run and failed attempts are kept in
 STATE/recurring-nudges.json (atomic write) under a lease, so several loops or sessions add one task; the loop calls `loop_step` only
 while it is neither paused nor disabled. An invalid entry is skipped with one warning.
 Python standard library only."""
@@ -29,7 +29,6 @@ import io
 import json
 import os
 import re
-import subprocess
 import sys
 import time
 from smk.base.errors import KitError
@@ -40,6 +39,8 @@ M = globals().get("M")	# injected by master._submod()
 DEFAULT_HOURS = 24.0
 MIN_HOURS = 1.0
 WARN_REPEAT_S = 7 * 86400
+RETRY_MIN_S = 60
+RETRY_MAX_S = 3600
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 WINDOW_RE = re.compile(r"(\d{1,2}):(\d{2})(?:-(\d{1,2}):(\d{2}))?$")
 KNOWN_KEYS = ("id", "preset", "title", "text", "every_hours", "window", "project", "priority", "kind", "ask_providers", "enabled", "mode", "min_age_hours", "stale_days")
@@ -190,19 +191,16 @@ def source_of(entry):
 	return "recurring:" + entry["id"]
 
 
-def open_task(entry, rec=None):
+def open_task(entry, rec=None, dry_run=False):
 	"""Return the number of the open task of ENTRY (paused ones count), or None. A "questions" entry has no task: it returns the
 	number of its last inbox post while the master has not read it (REC = its state record), else None."""
 	if entry.get("mode") == "questions":
 		post = _num((rec or {}).get("post"))
-		try:
-			if post is not None:
-				posts, cur = M.read_inbox()
-				if any(p.get("inbox_id", i) == int(post) for i, p in enumerate(posts[cur:], cur + 1)):
-					return int(post)
-			return None
-		except Exception:
-			return None
+		if post is not None:
+			posts, cur = M.read_inbox(dry_run=dry_run)
+			if any(p.get("inbox_id", i) == int(post) and not p.get("handled") for i, p in enumerate(posts[cur:], cur + 1)):
+				return int(post)
+		return None
 	led = M._submod("ledger")
 	for block in led.t_load()[1]:
 		if led.q_field(block, "Source") == source_of(entry):
@@ -293,32 +291,15 @@ def compose(entry, now):
 def add_now(entry, now, owner=None):
 	"""Add the task of ENTRY to the ledger; return its number. Raises RuntimeError with the reason when the ledger refuses."""
 	title, text = compose(entry, now)
-	if owner:
-		from smk.session import processes
-		if not owner.get("fence_token") or M.read_lock() != owner or processes.identity_state(owner.get("pid"), owner.get("lstart")) != "alive":
-			raise RuntimeError("master changed or unavailable")
-		env = M.P.child_env(M.PROJECT, M.STATE, pid=owner["pid"])
-		env["SESSION_MASTER_FENCE_TOKEN"] = str(owner["fence_token"])
-		if owner.get("session_id"):
-			env["SESSION_MASTER_SESSION_ID"] = str(owner["session_id"])
-		cmd = [sys.executable, "-I", os.path.join(M.KIT_DIR, "master.py"), "t-add", "--title", title,
-		       "--source", source_of(entry), "--added", timefmt.format_local(now, "%Y-%m-%d")]
-		if entry.get("project"):
-			cmd += ["--project", entry["project"]]
-		result = subprocess.run(cmd + ["--", text], cwd=M.REPO, env=env, capture_output=True, timeout=20, **M.PC.text_kwargs())
-		match = re.search(r"^added T(\d+):", result.stdout, re.M)
-		if result.returncode or not match:
-			raise RuntimeError("master lock rejected" if "master lock" in result.stderr else "master task write failed")
-		return int(match[1])
 	led = M._submod("ledger")
 	try:
 		with contextlib.redirect_stdout(io.StringIO()):
-			return led.t_add(text, title, source_of(entry), timefmt.format_local(now, "%Y-%m-%d"), project=entry.get("project"))
+			return led.t_add(text, title, source_of(entry), timefmt.format_local(now, "%Y-%m-%d"), project=entry.get("project"), recurring_owner=owner)
 	except (KitError, SystemExit) as ex:
 		raise RuntimeError(str(ex) if str(ex) and str(ex) not in ("0", "1", "2") else "the ledger refused the task")
 
 
-def post_questions(entry, now):
+def post_questions(entry, now, owner=None):
 	"""Post the question-review nudge of ENTRY to the inbox; return its post number, or None when no question needs a look."""
 	qr = M._submod("question_review")
 	if not M._submod("ledger").ledger_mode():
@@ -326,7 +307,7 @@ def post_questions(entry, now):
 	rows, total = qr.candidates(now, entry["min_age_hours"], entry["stale_days"])
 	if not rows:
 		return None
-	return M.post("task-loop", qr.compose(rows, total, entry["min_age_hours"]), quiet=True)
+	return M.post("task-loop", qr.compose(rows, total, entry["min_age_hours"]), quiet=True, owner=owner)
 
 
 def _warn_lines(warnings, st, now):
@@ -343,6 +324,24 @@ def _warn_lines(warnings, st, now):
 	return fresh
 
 
+def _retry_at(rec, now, fence):
+	"""Back off within the same master fence; a new owner or a clock rollback can retry immediately."""
+	if rec.get("attempt_fence", rec.get("fence")) == fence and (_num(rec.get("last_attempt")) or 0) <= now + 60:
+		return _num(rec.get("next_retry"))
+	return None
+
+
+def _failure(rec, entry, now, fence, ex):
+	"""Keep the last successful run and record a bounded exponential retry for consecutive failures."""
+	count = int(_num(rec.get("failure_count", rec.get("failures"))) or 0) + 1
+	message = str(ex) or type(ex).__name__
+	retry = now + min(RETRY_MAX_S, RETRY_MIN_S * 2 ** min(6, max(0, count - 1)))
+	_, _, nxt = decide(entry, _num(rec.get("last")), None, retry)
+	return dict(rec, last_attempt=now, attempt_fence=fence, error=message,
+	            error_category="master_lock" if "BLOCKED (master lock)" in message else "execution",
+	            failure_count=count, failures=count, next_retry=nxt)
+
+
 def run_due(now, only=None, force=False, owner=None):
 	"""Add the due tasks under the lease. Return (log lines, state changed). ONLY = entry id to run; FORCE ignores the schedule."""
 	entries, warnings = settings()
@@ -352,46 +351,42 @@ def run_due(now, only=None, force=False, owner=None):
 	runs = st.setdefault("entries", {})
 	if not isinstance(runs, dict):
 		runs = st["entries"] = {}
+	fence = owner.get("fence_token") if owner is not None else M.current_fence_token()
 	for e in entries:
 		if only and e["id"] != only:
 			continue
 		rec = runs.get(e["id"]) if isinstance(runs.get(e["id"]), dict) else {}
-		fence = (owner or {}).get("fence_token")
-		if not force and rec.get("fence") == fence and (_num(rec.get("next_retry")) or 0) > now:
+		retry = _retry_at(rec, now, fence)
+		due, _, _ = decide(e, _num(rec.get("last")), None, now)
+		if not e["enabled"] or (not force and (not due or (retry is not None and retry > now))):
 			continue
+		key = "post" if e["mode"] == "questions" else "task"
 		try:
 			task = open_task(e, rec)
-			due, why, _ = decide(e, _num(rec.get("last")), task, now)
-			if force and e["enabled"] and task is None:
-				due = True
-			if task and rec.get("error"):
-				runs[e["id"]] = {"last": now, "last_attempt": rec["last_attempt"], "task": task}
-				changed = True
-			if not due:
-				continue
-			n = post_questions(e, now) if e["mode"] == "questions" else add_now(e, now, owner)
+			if task is not None:
+				if not rec.get("error"):
+					continue
+				# A write may have committed before a later step failed. Reuse the open task.
+				runs[e["id"]] = {"last": rec.get("last_attempt", now), "last_attempt": rec.get("last_attempt", now), key: task}
+				lines.append("recovered recurring %s (existing %s %s)" % (e["id"], key, task))
+			else:
+				n = post_questions(e, now, owner) if e["mode"] == "questions" else add_now(e, now, owner)
+				runs[e["id"]] = {"last": now, "last_attempt": now, key: n}
+				if e["mode"] == "tasks":
+					lines.append("added T%s: %s" % (n, e["title"]))
+				elif n is not None:
+					lines.append("posted #%s: %s" % (n, e["title"]))
 		except Exception as ex:
-			count = int(rec.get("failures") or 0) + 1
-			error = "master lock rejected" if "master lock" in str(ex) else "master task write failed" if isinstance(ex, RuntimeError) else type(ex).__name__
-			runs[e["id"]] = dict(rec, last_attempt=now, error=error, failures=count, fence=fence,
-			                     next_retry=now + min(3600, 60 * 2 ** min(6, count - 1)))
-			changed = True
-			lines.append("WARNING: recurring %s failed (%s)" % (e["id"], str(ex) or type(ex).__name__))
-			continue
+			runs[e["id"]] = _failure(rec, e, now, fence, ex)
+			lines.append("WARNING: recurring %s failed (%s)" % (e["id"], runs[e["id"]]["error"]))
 		changed = True
-		if e["mode"] == "questions":	# a check without a question still counts as the run of the day
-			runs[e["id"]] = {"last": now, "post": n}
-			if n is not None:
-				lines.append("posted #%s: %s" % (n, e["title"]))
-		else:
-			runs[e["id"]] = {"last": now, "task": n}
-			lines.append("added T%s: %s" % (n, e["title"]))
 		runs[e["id"]]["last_attempt"] = now
 		if not _write_state(st):	# the open task still stops a second one
 			lines.append("WARNING: recurring state not saved")
 			changed = False
-	if changed:
-		_write_state(st)
+	if changed and not _write_state(st):
+		lines.append("WARNING: recurring state not saved")
+		changed = False
 	return lines, changed
 
 
@@ -409,8 +404,8 @@ def loop_step(now=None, owner=None):
 		except TimeoutError:
 			return None
 		return "recurring: " + " | ".join(lines) if lines else None
-	except Exception:
-		return None
+	except Exception as ex:
+		return "recurring: WARNING: %s" % (str(ex) or type(ex).__name__)
 
 
 def describe(now=None):
@@ -418,21 +413,26 @@ def describe(now=None):
 	now = time.time() if now is None else now
 	entries, _ = settings()
 	runs = (_read_state().get("entries") or {})
+	if not isinstance(runs, dict):
+		runs = {}
+	fence = M.current_fence_token()
 	out = []
 	for e in entries:
 		rec = runs.get(e["id"]) if isinstance(runs.get(e["id"]), dict) else {}
 		try:
-			task = open_task(e, rec)
+			task = open_task(e, rec, dry_run=True)
 		except Exception:
 			task = None
 		due, why, nxt = decide(e, _num(rec.get("last")), task, now)
-		if rec.get("error") and e["enabled"] and not task:
-			nxt, why = rec.get("next_retry"), rec["error"]
-			due = now >= (nxt or 0)
+		retry = _retry_at(rec, now, fence)
+		if due and retry is not None and retry > now:
+			due, why, nxt = False, "retry pending", retry
 		out.append({"id": e["id"], "title": e["title"], "state": "on" if e["enabled"] else "off", "last": _num(rec.get("last")),
 		            "task": None if e["mode"] == "questions" else task, "post": task if e["mode"] == "questions" else None,
-		            **{k: rec[k] for k in ("last_attempt", "error", "failures", "next_retry") if k in rec},
-		            "next": nxt, "due": due, "why": why})
+		            "next": nxt, "due": due, "why": why, "last_attempt": _num(rec.get("last_attempt", rec.get("last"))),
+		            "error": rec.get("error"), "error_category": rec.get("error_category"),
+		            "failure_count": _num(rec.get("failure_count", rec.get("failures"))) or 0,
+		            "failures": _num(rec.get("failure_count", rec.get("failures"))) or 0, "next_retry": retry})
 	return out
 
 
@@ -448,7 +448,8 @@ def status_lines(now=None):
 	try:
 		now = time.time() if now is None else now
 		return ["recurring %s: %s, last %s, next %s%s" % (r["id"], r["state"], _when(r["last"], now) if r["last"] else "never",
-		        _when(r["next"], now), " (%s)" % r["why"] if r["why"] not in ("due", "not due", "off") else "") for r in describe(now)]
+		        _when(r["next"], now), " (%s)" % r["why"] if r["why"] not in ("due", "not due", "off") else "") +
+		        (" (%s failures, last attempt %s: %s)" % (r["failure_count"], timefmt.format_local(r["last_attempt"]), r["error"]) if r["error"] else "") for r in describe(now)]
 	except Exception:
 		return []
 
@@ -473,16 +474,18 @@ def cli(args, out=print):
 			out("%-22s %-3s last %-16s next %-16s %s" % (r["id"], r["state"], _when(r["last"], now) if r["last"] else "never",
 			                                               _when(r["next"], now), "T%d open" % r["task"] if r["task"] else
 			                                               "nudge #%d unread" % r["post"] if r.get("post") else ""))
+			if r["error"]:
+				out("  %s failures, last attempt %s: %s" % (r["failure_count"], timefmt.format_local(r["last_attempt"]), r["error"]))
 		return 0
 	if sub == "dry-run" and len(rest) <= 1:
 		shown = False
+		described = {r["id"]: r for r in describe(now)}
 		for e in entries:
 			if rest and e["id"] != rest[0]:
 				continue
 			shown = True
-			rec = (_read_state().get("entries") or {}).get(e["id"], {})
-			task = open_task(e, rec)
-			due, why, nxt = decide(e, _num(rec.get("last")), task, now)
+			r = described[e["id"]]
+			due, why, nxt = r["due"], r["why"], r["next"]
 			if e["mode"] == "questions":
 				rows, total = M._submod("question_review").candidates(now, e["min_age_hours"], e["stale_days"])
 				out("%s: %s (next %s)" % (e["id"], "would post a nudge now" if due and rows else "would post nothing: " + (
@@ -511,6 +514,6 @@ def cli(args, out=print):
 			lines, _ = run_due(now, only=rest[0], force=True)
 		for line in lines or ["nothing added: its previous task or nudge is still open or unread, or the entry is off"]:
 			out(line)
-		return 0
+		return int(any(line.startswith("WARNING: recurring ") for line in lines))
 	sys.stderr.write(USAGE + "\n")
 	return 2

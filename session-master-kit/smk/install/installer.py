@@ -10,6 +10,7 @@ import sys
 import tempfile
 import textwrap
 import time
+from contextlib import nullcontext
 
 from smk.base import timefmt
 from smk.base import platform_compat as PC
@@ -966,7 +967,7 @@ def install_kit(target, dry=False, prune=False, self_test=True, rollback=False, 
 	atomically; PRUNE moves installed files that are no longer part of the kit into <kit folder>/.state/pruned-<time>/ instead of only listing them);
 	plugins/, briefs/ and the configuration file (session-master-config.json or the older session-master.json) of the target are never touched.
 	The replaced version is kept in the state folder and comes back when the copy or the self-test (install_check.py; SELF_TEST False skips
-	it) fails; ROLLBACK only puts that version back; REPORT_HOOKS lists missing hook entries. Exit code 0, 1 = failed and the previous version is back, 2 = usage error, 3 = failed
+	it) fails; ROLLBACK only puts that version back; REPORT_HOOKS merges Gemini compaction hooks and lists missing hook entries. Exit code 0, 1 = failed and the previous version is back, 2 = usage error, 3 = failed
 	and the kit folder is incomplete."""
 	target = os.path.abspath(os.path.expanduser(target))
 	if not os.path.isdir(target):
@@ -1019,6 +1020,7 @@ def install_kit(target, dry=False, prune=False, self_test=True, rollback=False, 
 	_upgrade_notes(target, previous, dry)
 	if not report_hooks:
 		return 0
+	_sync_gemini_compaction_hooks(target, dry)
 	complete = missing_hooks(target)
 	print("Optional project search servers: python3 -I %s/installer.py setup %s --mcp --dry-run" % (M.KIT_FOLDER, PC.quote_arg(target)))
 	if complete is not None:
@@ -1240,7 +1242,7 @@ def migrate(src=None, update_settings=False, dry=False):
 # ==== end install / migrate ====
 
 
-# Project-local hook setup. Only the explicit setup command writes provider settings.
+# Project-local hook setup and Gemini compaction hook updates.
 _HOOK_HOSTS = {host: p.NAME for p in _PM.providers() for host in p.HOOK_TEMPLATE_HOSTS}	# `--provider` names -> provider ids
 
 
@@ -1331,6 +1333,34 @@ def _save_hooks(path, original, data):
 	finally:
 		if os.path.exists(tmp):
 			os.unlink(tmp)
+
+
+def _sync_gemini_compaction_hooks(target, dry=False):
+	"""Merge the compaction hooks into existing Gemini CLI settings during install/upgrade."""
+	from pathlib import Path
+	prov = _PM.provider("gemini")
+	path = Path(target) / prov.hook_file("gemini-cli")
+	if not path.exists():
+		return
+	try:
+		if path.resolve() != path:
+			raise ValueError("refusing linked settings")
+		template = Path(M.KIT_DIR) / "templates" / ("hooks." + prov.hook_template("gemini-cli") + ".example.json")
+		events = json.loads(template.read_text(encoding="utf-8"))["hooks"]
+		definitions = {"hooks": {event: events[event] for event in ("BeforeAgent", "PreCompress")}}
+		lock = nullcontext() if dry else PC.state_files().locked(str(path))
+		with lock:
+			original = path.read_bytes()
+			settings = json.loads(original, object_pairs_hook=_unique_object)
+			merged = _merge_hooks(settings, definitions)
+			if merged == json.loads(original):
+				return
+			data = (json.dumps(merged, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode()
+			print("would merge" if dry else "merge and back up", path)
+			if not dry:
+				_save_hooks(path, original, data)
+	except (OSError, ValueError, KeyError) as ex:
+		print("hooks: %s not changed: %s" % (path, ex), file=sys.stderr)
 
 
 def _merge_mcp_entry(settings, host="claude"):

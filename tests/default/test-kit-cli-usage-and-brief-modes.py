@@ -112,6 +112,19 @@ class BriefModes(Iso):
 		r = self.run_master("brief", "jobx", "--register-only", "--write", os.path.join(self.tmp.name, "x.md"))
 		self.assertNotEqual(r.returncode, 0)
 
+	def test_out_file(self):
+		"""--out is a compact explicit write even when a brief already exists."""
+		target = os.path.join(self.tmp.name, "out.md")
+		r = self.run_master("brief", "jobout", "--no-register", "--out", target)
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertLessEqual(len(r.stdout.strip().splitlines()), 2)
+		self.assertIn(target, r.stdout)
+		self.assertIn("STATUS: DONE", self.read(target))
+		original = self.read(target)
+		self.assertNotEqual(self.run_master("brief", "jobout", "--out", target).returncode, 0)
+		self.assertEqual(self.read(target), original)
+		self.assertNotEqual(self.run_master("brief", "jobout", "--register-only", "--out", target + "2").returncode, 0)
+
 	def test_default_unchanged(self):
 		"""Without the new options the skeleton is written or printed as before."""
 		leaked = os.path.join(os.path.dirname(MASTER), "briefs", "t1-jobd.md")	# the brief goes to the kit's own briefs/ folder
@@ -123,6 +136,26 @@ class BriefModes(Iso):
 		finally:
 			if not existed and os.path.exists(leaked):
 				os.remove(leaked)
+
+
+class LegacyBatch(Iso):
+	def test_close_tasks(self):
+		"""A legacy Markdown task list validates all IDs before moving any entry."""
+		path = self.env["MASTER_TASKS_FILE"]
+		with open(path, "w") as f:
+			f.write("# Open tasks\n\n## Open\n\n## Done\n\n")
+		for title in ("one", "two"):
+			r = self.run_master("t-add", "--title", title, "task")
+			self.assertEqual(r.returncode, 0, r.stderr)
+		before = self.read(path)
+		self.assertNotEqual(self.run_master("t-done", "1,99", "result").returncode, 0)
+		self.assertEqual(self.read(path), before)
+		r = self.run_master("t-done", "1,2", "result")
+		self.assertEqual(r.returncode, 0, r.stderr)
+		opened, _, closed = self.read(path).partition("## Done")
+		self.assertNotIn("### T", opened)
+		self.assertEqual(closed.count("- Result: result"), 2)
+		self.assertFalse(os.path.exists(self.env["MASTER_LEDGER_FILE"]))
 
 
 class TodoOpenMissingFile(unittest.TestCase):

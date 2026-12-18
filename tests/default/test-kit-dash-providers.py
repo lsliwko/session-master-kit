@@ -86,10 +86,11 @@ def test_unknown_quota_text_and_usage():
 def test_gemini_models_known():
 	"""The Gemini row lists the built-in known models; config provider_models replaces them."""
 	gs = _catalog({})
-	D.P.known_models  # attribute exists
-	assert D.P.known_models("gemini", {}) == ["gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-3.5-flash-lite"]
+	models = ["gemini-4-neon-high", "gemini-helium-high", "gemini-helium-low", "gemini-4-carbon-high",
+	          "gemini-4-neon-xhigh", "gemini-3.5-flash-lite"]
+	assert D.P.known_models("gemini", {}) == models
 	assert D.P.known_models("gemini", {"provider_models": {"gemini": ["g-x"]}}) == ["g-x"]
-	assert gs["providers_catalog"]
+	assert _row(gs, "gemini")["models"] == models
 
 
 def test_plan_budget_gives_allowance():

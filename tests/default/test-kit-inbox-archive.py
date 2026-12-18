@@ -184,6 +184,33 @@ class InboxArchive(unittest.TestCase):
 			self.m.ack(3)
 		self.assertIsNone(nudges.open_task({"mode": "questions"}, {"post": 3}))
 
+	def test_individual_ack_and_consumers(self):
+		"""Selective acknowledgements survive a gap, keep stable IDs and hide from every unread view."""
+		from smk.dashboard import api_reads
+		from smk.hooks import main_context
+		tp = tkit.load_path("task_progress", ROOT / "examples/plugins/task_progress.py")
+		self.sf.rewrite_jsonl(str(self.live), [ROW, ROW, ROW, dict(ROW, **{"from": "task-loop", "text": "T5 and T6"}),
+		                                      dict(ROW, **{"from": "dashboard", "text": "Author question Q7 (revision 1)"})])
+		self.m.ack_matching("dashboard", "Q7")
+		self.m.ack_matching("task-loop", "T5")
+		posts, cur = self.m.read_inbox()
+		self.assertEqual(cur, 2)
+		self.assertFalse(posts[3]["handled"])
+		self.assertTrue(posts[4]["handled"])
+		self.m.ack_matching("task-loop", "T6")
+		self.assertIn("1 unread post(s) (#3..#3", main_context.unread_inbox_notice())
+		self.assertIn("1 unread post(s) #3-#3", tp._inbox_line(self.m, {}))
+		with patch.dict(vars(api_reads.shared), M=self.m):
+			result = api_reads.get_inbox(None, {})
+			self.assertEqual(result["counts"], {"all": 5, "read": 4, "unread": 1})
+			self.assertEqual([(p["id"], p["unread"]) for p in result["items"]], [(5, False), (4, False), (3, True), (2, False), (1, False)])
+		with contextlib.redirect_stdout(io.StringIO()):
+			self.m.ack(3)
+		self.assertEqual(self.m.read_inbox()[1], 5)
+		self.assertIsNone(main_context.unread_inbox_notice())
+		self.assertIsNone(tp._inbox_line(self.m, {}))
+		self.assertEqual(self.compact()["archived"], 5)
+
 
 if __name__ == "__main__":
 	unittest.main(verbosity=2)

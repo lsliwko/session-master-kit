@@ -18,9 +18,10 @@ def successors(entry, rows):
 
 
 def active(entry, commands):
-	"""Treat unknown process identity and a command naming this job's files as live."""
+	"""Check worker and launcher identity and commands naming the job's files."""
 	from smk.agents import status_files
 	from smk.session import processes
+	# The registry's pid and lstart identify the owning session.
 	for prefix in ("worker_", "launcher_"):
 		pid = entry.get(prefix + "pid")
 		if pid and processes.owner_state(dict(pid=pid, lstart=entry.get(prefix + "lstart"))) != "dead":

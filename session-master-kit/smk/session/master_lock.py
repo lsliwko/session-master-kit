@@ -284,6 +284,17 @@ def master_blocks(me, session_id=None, fence_token=None, locked=False):
 	return owner_mismatch(lock, me, session_id, fence_token)
 
 
+def verify_owner_fence(expected):
+	"""Verify a background operation's captured owner under GUARD, without electing or borrowing a session identity."""
+	lock = read_lock() or {}
+	if not (isinstance(expected, dict) and lock.get("pid") and lock.get("lstart") not in (None, "", "0")
+	        and type(lock.get("fence_token")) is int and lock["fence_token"] > 0
+	        and all(lock.get(k) == expected.get(k) for k in ("pid", "lstart", "fence_token"))
+	        and processes.owner_state(lock) == "alive"):
+		raise KitError("BLOCKED (master lock): recurring owner fence changed or cannot be verified")
+	return lock
+
+
 def owner_mismatch(lock, me, session_id=None, fence_token=None):
 	"""Apply the same identity and fence checks to status and protected writes."""
 	cur_fence = lock.get("fence_token")

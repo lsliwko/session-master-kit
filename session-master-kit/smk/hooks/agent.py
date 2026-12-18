@@ -5,6 +5,7 @@ import sys
 
 from smk.agents import registry
 from smk.agents import status_files
+from smk.base.errors import KitError
 from smk.session import home
 from smk.session import keepawake
 from smk.session import master_lock
@@ -32,14 +33,18 @@ def agent_hook():
 		return
 	prompt = inp.get("prompt") if isinstance(inp.get("prompt"), str) else ""
 	r_named, r_any = status_files.status_res()
-	matches = r_named.findall(prompt) or r_any.findall(prompt)
+	path_text = prompt.replace(os.sep, "/")
+	matches = r_named.findall(path_text) or r_any.findall(path_text)
 	paths = {status_files.clean_status_path(p) for p in matches}
 	if len(paths) != 1:
 		P.emit_post_tool_noop(proto)
 		return
-	status = paths.pop()
-	if (not home.under(status_files.status_abspath(status), home.REPO)
-	        or status.lower().endswith((".brief.md", "-brief.md", ".report.md", "-report.md"))):
+	try:
+		status = status_files.validate_status_path(paths.pop())
+	except KitError:
+		P.emit_post_tool_noop(proto)
+		return
+	if status.lower().endswith((".brief.md", "-brief.md", ".report.md", "-report.md")):
 		P.emit_post_tool_noop(proto)
 		return
 	if os.path.isabs(status) and home.under(status, home.REPO):

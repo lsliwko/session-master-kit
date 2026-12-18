@@ -48,6 +48,7 @@ class TestProviderHandoverSkills(unittest.TestCase):
 		self.assertIn("master.py claim <session-name>", content)
 		self.assertIn("q-requests", content)
 		self.assertIn("improvements next", content)
+		self.assertEqual(installer.PROVIDER_HANDOVER_SKILLS["kimi"], (".kimi-code/skills/handover-session-master/SKILL.md", "Kimi Code"))
 
 	def test_codex_hook_example_does_not_require_undocumented_project_env(self):
 		"""Check: codex hook example does not require undocumented project env."""
@@ -71,7 +72,7 @@ class TestProviderHandoverSkills(unittest.TestCase):
 			buf = io.StringIO()
 			with contextlib.redirect_stdout(buf):
 				installer.install_provider_handover_skills(root, dry=True)
-			self.assertEqual(buf.getvalue().count("would create "), 7)
+			self.assertEqual(buf.getvalue().count("would create "), 8)
 			self.assertEqual(os.listdir(root), [])
 
 			manual_rel = installer.PROVIDER_HANDOVER_SKILLS["claude"][0]
@@ -156,7 +157,7 @@ class TestProviderHandoverSkills(unittest.TestCase):
 			extra.write_text("keep")
 			self.assertEqual(run(True).count("would remove "), len(old))
 			self.assertTrue(all(path.exists() for path in old))
-			self.assertEqual(run().count("create "), 14)
+			self.assertEqual(run().count("create "), 16)
 			self.assertFalse(any(path.exists() for path in old))
 			self.assertEqual(extra.read_text(), "keep")
 			for base in (project, self.home):

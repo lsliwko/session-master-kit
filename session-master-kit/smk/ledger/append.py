@@ -19,34 +19,38 @@ open = PC.text_open  # text files are UTF-8 on every OS
 class _Write:
 	"""State of one ledger write: the arguments of `ledger_append` and what the steps work out under the lock."""
 
-	def __init__(self, evs, new_kind, question_block, require_question, automatic_receipt, reuse_brief_task, dashboard_answer, before_add):
+	def __init__(self, evs, new_kind, question_block, require_question, automatic_receipt, reuse_brief_task, dashboard_answer, before_add, recurring_owner=None):
 		"""Keep the arguments and the checks that need no lock."""
 		self.evs, self.new_kind, self.question_block, self.require_question = evs, new_kind, question_block, require_question
 		self.automatic_receipt, self.reuse_brief_task, self.dashboard_answer, self.before_add = automatic_receipt, reuse_brief_task, dashboard_answer, before_add
 		self.author_read = len(evs) == 1 and (evs[0]["kind"], evs[0]["event"]) == ("q", "read")
 		self.author_write = dashboard_answer or self.author_read
-		self.me = None if automatic_receipt or self.author_write else store.master_only_write(places.rel_repo(places.ledger_path()))
+		self.recurring_owner = recurring_owner
+		self.me = None if automatic_receipt or self.author_write or recurring_owner is not None else store.master_only_write(places.rel_repo(places.ledger_path()))
 		self.lp = places.ledger_path()
 		self.closing = [ev for ev in evs if not ev.get("imported") and (ev["kind"], ev["event"]) in
 		                (("q", "answer"), ("q", "superseded"), ("q", "followup"), ("q", "close"), ("t", "done"), ("t", "prerelease"))]
 		self.releases, self.release_time = {}, None
 		self.session = self.actor = self.cur_fence = self.old = self.receipts = self.nid = self.prior_count = None
-		self.turns = self.wait_changes = self.bookmarks = self.edits = self.handled = self.touched_tasks = None
+		self.turns = self.wait_changes = self.bookmarks = self.edits = self.handled = None
 
 
-def ledger_append(evs, new_kind=None, question_block=None, require_question=None, automatic_receipt=False, reuse_brief_task=False, dashboard_answer=False, before_add=None):
+def ledger_append(evs, new_kind=None, question_block=None, require_question=None, automatic_receipt=False, reuse_brief_task=False, dashboard_answer=False, before_add=None, recurring_owner=None):
 	"""Atomically append events under GUARD + co-located ledger flock (temp file + fsync + os.replace).
 	With new_kind the first event gets the next free id of that kind, which is returned. QUESTION_BLOCK is a task block event
 	to append in the same write as a new question, with its assigned Q number. REQUIRE_QUESTION must still be open at the write.
 	Automatic receipts are restricted to the foreground launcher and its own completed run. A reusable brief task is looked up
 	under the same locks as allocation. BEFORE_ADD receives its selected task ID under those locks, before any ledger write."""
 	store.kit_checkout_guard(places.ledger_path())
+	if recurring_owner is not None and (new_kind != "t" or len(evs) != 1 or evs[0].get("kind") != "t"
+	        or evs[0].get("event") != "add" or not evs[0].get("source", "").startswith("recurring:")):
+		raise ValueError("A recurring owner fence can only add one recurring task")
 	if automatic_receipt and any(ev["kind"] != "agent_message" or ev["event"] not in ("forwarded", "failed") for ev in evs):
 		raise ValueError("Only agent message receipts can be written by a foreground launcher")
 	if dashboard_answer and ((evs[0]["kind"], evs[0]["event"]) != ("q", "answer") or any(
 	        (ev["kind"], ev["event"], ev.get("action"), ev.get("q")) != ("t", "wait", "end", evs[0]["id"]) for ev in evs[1:])):
 		raise ValueError("A dashboard answer can only answer one question")
-	w = _Write(evs, new_kind, question_block, require_question, automatic_receipt, reuse_brief_task, dashboard_answer, before_add)
+	w = _Write(evs, new_kind, question_block, require_question, automatic_receipt, reuse_brief_task, dashboard_answer, before_add, recurring_owner)
 	os.makedirs(os.path.dirname(w.lp) or ".", exist_ok=True)
 	with open(host.up("GUARD"), "a+") as g:
 		host.up("lock_ex")(g)
@@ -81,6 +85,10 @@ def _do_append(w):
 	if w.before_add:
 		w.before_add(w.nid)
 	store._atomic_write_bytes(w.lp, b"".join(chunks))
+	if w.me and host.has("ack_matching"):
+		for ev in w.evs:
+			if not ev.get("imported") and (ev["kind"], ev["event"]) in (("q", "reply"), ("t", "done"), ("t", "prerelease")):
+				host.up("ack_matching")("dashboard" if ev["kind"] == "q" else "task-loop", ev["kind"].upper() + str(ev["id"]), locked=True)
 	if saved_questions:
 		host.submod("question_topics").refresh(w.old[:w.prior_count], saved_questions)
 	if w.reuse_brief_task:
@@ -94,6 +102,8 @@ def _check_owner(w):
 		# An author answer or read receipt is checked against the question revision without borrowing a session fence.
 		if host.up("owner_state")(host.up("read_lock")()) == "unknown":
 			raise KitError("BLOCKED (master lock): cannot verify the current owner. Retry after claim.")
+	elif w.recurring_owner is not None:
+		host.up("verify_owner_fence")(w.recurring_owner)
 	elif not w.automatic_receipt:
 		store.master_only_write(places.rel_repo(w.lp), locked=True, me=w.me)
 	lock = host.up("read_lock")() or {}
@@ -127,12 +137,9 @@ def _collect(w):
 	w.bookmarks = [ev for ev in evs if ev["kind"] == "q" and ev["event"] == "bookmark"]
 	w.edits = [ev for ev in evs if ev["kind"] == "q" and ev["event"] == "edit"]
 	w.handled = {ev["id"]: ev for ev in evs if ev["kind"] == "q" and ev["event"] == "handled"}
-	w.touched_tasks = [ev for ev in evs if w.actor and ev["kind"] == "t" and not ev.get("imported")
-	                   and ev["event"] not in ("wait_release", "watermark") and str(ev["id"]).isdigit()
-	                   and not (ev["event"] == "wait" and "q" in ev)]
 	check_items = any(ev["kind"] == "q" or ev["event"] == "dep_done" for ev in evs)
-	w.old = store.ledger_events(False) if (host.up("PROJECTS") or check_items or w.new_kind or w.require_question or w.closing or w.wait_changes or w.touched_tasks or any(ev.get("event") == "add" and not ev.get("imported") and not ev.get("batch") for ev in evs)) else []
-	w.receipts = _handled_events(w.old, w.handled, w.touched_tasks, w.actor) if w.handled or w.touched_tasks else []
+	w.old = store.ledger_events(False) if (host.up("PROJECTS") or check_items or w.new_kind or w.require_question or w.closing or w.wait_changes or any(ev.get("event") == "add" and not ev.get("imported") and not ev.get("batch") for ev in evs)) else []
+	w.receipts = _handled_events(w.old, w.handled, w.actor) if w.handled else []
 
 
 def _check_bookmarks(w):
@@ -168,6 +175,11 @@ def _check_author_read(w):
 
 def _check_blocks(w):
 	"""A task block needs a task that can wait; a required question must still be open."""
+	closing_tasks = [ev["id"] for ev in w.closing if ev["kind"] == "t" and ev["event"] == "done"]
+	if closing_tasks:
+		opened = replay.ledger_replay("t", w.old)[0]
+		for n in closing_tasks:
+			t_find(n, opened)
 	for ev in w.evs:
 		if ev["kind"] == "t" and ev["event"] == "dep_done":
 			waits = {}
@@ -183,7 +195,7 @@ def _check_blocks(w):
 
 
 def _prepare_answers_and_edits(w):
-	"""Link every answer to its tasks and write the handling receipt; turn the default of an edit into its option text."""
+	"""Link every answer to its tasks; turn the default of an edit into its option text."""
 	answers = [ev for ev in w.closing if ev["kind"] == "q" and ev["event"] == "answer"]
 	if w.edits or answers:
 		opened = replay.ledger_replay("q", w.old)[0]
@@ -193,7 +205,6 @@ def _prepare_answers_and_edits(w):
 				_record_answer_links(ev, block, w.old)
 				if w.actor:
 					ev["recorded_by"] = w.actor
-					w.receipts.append(_handled_event(ev, w.actor))
 			if ev["event"] == "edit" and ev.get("default"):
 				if approval_options(block):
 					raise KitError(f"Q{ev['id']} requires an explicit picture choice.")
@@ -371,28 +382,16 @@ def _handled_event(answer, actor, **fields):
 	return dict(kind="q", id=answer["id"], event="handled", answer_id=answer["answer_id"], by=actor, **fields)
 
 
-def _handled_events(events, requested, task_events, actor):
-	"""Build explicit and linked-task receipts while the ledger is locked."""
+def _handled_events(events, requested, actor):
+	"""Build explicit answer handling receipts while the ledger is locked."""
 	if requested and not actor:
 		raise KitError("q-handled needs the claimed master session.")
 	answers = replay._answer_records(events)
 	unknown = requested.keys() - {ev["id"] for ev in answers.values()}
 	if unknown:
 		raise KitError("No tracked answer for " + ", ".join(f"Q{n}" for n in sorted(unknown)))
-	tasks = {int(e["id"]) for e in task_events}
-	result = []
-	for ev in answers.values():
-		if ev.get("handled_by"):
-			continue
-		if ev["id"] in requested:
-			result.append(_handled_event(ev, actor, note=requested[ev["id"]].get("note", "")))
-		else:
-			linked = tasks.intersection(ev.get("answer_tasks", ()))
-			linked.update(int(e["id"]) for e in task_events if (e["event"] == "link" and ev["id"] in entries.task_ids(e.get("q")))
-			              or f"Q{ev['id']}" in (e.get("on") or ()))
-			if linked:
-				result.append(_handled_event(ev, actor, task=min(linked)))
-	return result
+	return [_handled_event(ev, actor, note=requested[ev["id"]].get("note", "")) for ev in answers.values()
+	        if ev["id"] in requested and not ev.get("handled_by")]
 
 
 def t_find(n, opn):

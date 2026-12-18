@@ -545,7 +545,7 @@ class Provider(object):
 		"""Attach provider-specific window balances to run statistics."""
 
 	def run_agent(self, args, root, env, prompt, report, log, status, kind, session, record, deadline, check_quota, stop):
-		"""Run a response-based provider under the launcher's monotonic deadline."""
+		"""Run a response-based provider under the launcher's monotonic deadline; omit tokens from stats to count from the log."""
 		raise ValueError(f"{self.NAME}: response jobs not supported")
 
 	def agent_command(self, config, root, work, index, report, model=None, effort=None):

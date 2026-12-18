@@ -2,9 +2,19 @@
 
 Use `./tests.sh --smoke` or `tests.bat --smoke` for the fast CI checks. The default launcher runs smoke and default. Add `--integration` to include the manual checks. Both launchers accept `--pack NAME` for one pack and `--jobs N` for the Python test workers. For example, run `./tests.sh --integration --jobs 8` on an eight-thread machine.
 
-The default budget follows available CPUs and process affinity, capped at 12 on Unix and 8 on Windows. Use a lower number on a busy machine. With one worker the packs run in sequence. With multiple workers smoke can run alongside the file tests. When both larger packs run, default gets a third of the slots (at least one) and integration gets the remainder. The shell checks and smoke have their own lightweight supervisors. Integration waits for both other packs before starting the checks in `SOLO`. The parent writes pack history once, in selection order.
+The default budget follows available CPUs and process affinity, capped at 12 on Unix and 8 on Windows. Use a lower number on a busy machine. With one worker the packs run in sequence. With multiple workers smoke can run alongside the file tests. When both larger packs run, default gets a third of the slots (at least one) and integration gets the remainder. The shell checks and smoke have their own lightweight supervisors. Integration waits for both other packs before starting the checks in `SOLO`. The parent writes pack history once, in selection order, when the checkout already owns its state directory.
+
+Agent work directories (`SMK_AGENT_WORK` or a checkout under `agents/JOB/`) allow two full default or integration pack starts per worker. Set `SMK_ALLOW_FULL_PACKS=1` to override the limit. On macOS, integration and all-module coverage in a worker require `SMK_ALLOW_MAC_FULL=1`. Full coverage with one worker requires `SMK_ALLOW_SERIAL_COVERAGE=1`. Targeted default checks and smoke remain available.
 
 On a shared Unix host set `SMK_TEST_MAX_LOAD` to a positive one-minute load threshold to hold new test starts while the host is busy. Running checks finish normally. The wait counts toward the outer pack timeout.
+
+## RAM-backed temporary storage
+
+Add `--tmpfs` to `./tests.sh`, `tests.bat`, `tests/run-parallel.py` or `tests/integration/run.py` to opt into RAM storage for test runs. For example, `./tests.sh --pack default --tmpfs --jobs 4` puts the shell fixtures, Python sandboxes and their temporary files on the same RAM-backed storage. The pack supervisor shares one allocation across its child packs.
+
+On Linux, the runner first looks for a writable, executable tmpfs with at least 256 MiB free at the normal temporary directory, `/tmp` or `/dev/shm`. Docker and Podman can provide one at container startup with `--tmpfs /tmp:rw,exec,size=2g`. If needed, the runner attempts a private 2 GiB tmpfs mount using its current privileges. It removes its private directories and unmounts its own mount on exit.
+
+On macOS, `--tmpfs` requests a private 2 GiB RAM disk using `hdiutil` and `diskutil`. The runner detaches the disk when its workers finish, including after interruption. On either platform, if setup fails, a warning is printed and the run continues using the normal temporary directory. Results requested with `--out` stay in the supplied directory. Ensure sufficient free RAM for the worker budget and fixtures.
 
 ## Repeat a result
 

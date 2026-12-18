@@ -243,8 +243,14 @@ class Formula(unittest.TestCase):
 		"""Tier aliases of the provider table decide, then family words; unknown models get the default tier."""
 		self.assertEqual(T.model_tier("claude-opus-5-5", "claude", TIERS), "top")
 		self.assertEqual(T.model_tier("claude-fable-5-2", "claude", TIERS), "deep")
-		self.assertEqual(T.model_tier("gemini-2.5-flash-lite", "gemini", TIERS), "light")
-		self.assertEqual(T.model_tier("gemini-2.5-flash", "gemini", TIERS), "mid")
+		self.assertEqual(T.model_tier("gemini-4-neon-high", "gemini", TIERS), "top")
+		self.assertEqual(T.model_tier("gemini-helium-high", "gemini", TIERS), "mid")
+		self.assertEqual(T.model_tier("gemini-helium-low", "gemini", TIERS), "light")
+		self.assertEqual(T.model_tier("gemini-4-carbon-high", "gemini", TIERS), "deep")
+		self.assertEqual(T.model_tier("gemini-2.5-flash", "gemini", TIERS), "light")
+		legacy_tiers = P.model_tiers({"model_tiers": {"gemini": {"mid": "flash", "light": "flash_lite"}}})
+		self.assertEqual(T.model_tier("gemini-2.5-flash-lite", "gemini", legacy_tiers), "light")
+		self.assertEqual(T.model_tier("gemini-2.5-flash", "gemini", legacy_tiers), "mid")
 		self.assertEqual(T.model_tier("mystery-model-1", "claude", TIERS), "default")
 
 	def test_disabled_by_default(self):

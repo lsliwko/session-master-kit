@@ -5,6 +5,7 @@ Usage: python3 -I tests/default/test-kit-state-env.py [KIT_ROOT]"""
 import os
 import re
 import sys
+from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
@@ -25,8 +26,7 @@ ok(len(names) >= 4 and "CLAUDE_MASTER_DIR" in names, "the provider modules name 
 for name in names:
 	proj = tkit.temp_project("kit-stateenv-")
 	state = os.path.join(proj.tmp, "state-" + name.lower())
-	home = os.path.join(proj.tmp, "home")
-	os.makedirs(home)
+	home = proj.env["HOME"]
 	env = tkit.clean_env(HOME=home, USERPROFILE=home, CLAUDE_PROJECT_DIR=proj.proj, MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1",
 	                     SESSION_MASTER_PID=str(os.getpid()), **{name: state})
 	code, out, err = proj.run(master, "claim", "alpha", env=env)
@@ -34,6 +34,18 @@ for name in names:
 	ok(os.path.isdir(state) and os.listdir(state), "%s: the state is written into the named folder" % name, os.listdir(proj.tmp))
 	default = os.path.join(home, ".cache", "claude-master")
 	ok(not os.path.exists(default), "%s: nothing is written to the default state folder" % name, os.listdir(default) if os.path.isdir(default) else "")
+
+outside = tkit.temp_dir("kit-state-parent-")
+with patch.dict(os.environ, HOME=outside, USERPROFILE=outside, SESSION_MASTER_STATE_ROOT=outside,
+                SESSION_MASTER_DIR=outside, GEMINI_MASTER_DIR=outside, CODEX_MASTER_DIR=outside):
+	proj = tkit.temp_project("kit-state-fallback-")
+	env = dict(proj.env)
+	env.pop("CLAUDE_MASTER_DIR")
+	kit = tkit.copy_kit(os.path.join(proj.proj, "session-master-kit"), src=KIT)
+	code, out, err = proj.run(os.path.join(kit, "master.py"), "claim", "alpha", env=env)
+	default = os.path.join(env["HOME"], ".cache", "claude-master", "proj")
+	ok(code == 0 and os.path.isfile(os.path.join(default, "project.json")), "fallback state stays inside the temporary project", out + err)
+	ok(env["HOME"] == env["USERPROFILE"] and not os.listdir(outside), "the inherited home and state overrides are untouched")
 
 print("FAILS: %d" % tkit.failures())
 sys.exit(1 if tkit.failures() else 0)

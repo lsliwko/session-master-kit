@@ -212,7 +212,7 @@ class Registry(unittest.TestCase):
 		self.assertEqual(tp._finished_lines(finished, running, {2: dict(titles[2], open=False)}, []), [])
 		self.assertEqual(len(tp._finished_lines(finished, running, titles, [{"task_id": 2, "state": "in_progress"}])), 1,
 		                 "in_progress with only finished agents: nobody works on it, so it is nudged (it is not 'stalled')")
-		for state in ("blocked", "done", "failed"):
+		for state in ("blocked", "review", "done", "failed"):
 			self.assertEqual(tp._finished_lines(finished, running, titles, [{"task_id": 2, "state": state}]), [])
 		self.assertEqual(tp._finished_lines(finished, running + [{"agent": "b", "tasks": [2]}], titles, []), [])
 		self.assertEqual(tp._finished_lines(finished, running, {}, []), [])
@@ -368,6 +368,10 @@ class Hooks(unittest.TestCase):
 		with patch.object(tp, "_loop_quota", return_value=False):
 			reason, lines = tp._loop_snapshot(self.api, self.master, self.owner)
 		self.assertEqual((reason, lines), ("quota low or unconfirmed", ["task loop: waiting T1 — quota low or unconfirmed"]))
+		self.master.watchdog_lines = lambda: ["WATCHDOG: agent worker: active process tree running >45m"]
+		with patch.object(tp, "_loop_quota", return_value=False):
+			_, lines = tp._loop_snapshot(self.api, self.master, self.owner)
+		self.assertIn("WATCHDOG: agent worker: active process tree running >45m", lines)
 
 	def test_no_pending_no_block(self):
 		"""Check: no pending no block."""
@@ -485,6 +489,37 @@ class Hooks(unittest.TestCase):
 		second = self.call(self.prompt, "hi", {})
 		self.assertEqual(len(second), 1, "the agent nudge once; the close reminder stays like a stalled line, never stalled itself")
 		self.assertNotIn("stalled", second[0])
+
+	def test_clean_worker_review_is_informational(self):
+		"""Show the report at the next prompt without a Stop block or finished-agent nudge."""
+		self.ledger((120, "in progress"))
+		report = "DONE: finished\nCHECKS: passed\nJUDGEMENT CALLS: none\nRULES: read\nQUESTIONS: None.\nCOST: 0\nSTATUS: DONE\n"
+		self.procs([dict(kind="agent", agent="job-f", tasks=[120], run_id="run-f",
+		                 status=self.status_file("f.md", report, 10), worker_exit=self.now, worker_rc=0)])
+		with contextlib.closing(sqlite3.connect(self.root / "task_progress.db", isolation_level=None)) as db:
+			tp.upsert_task_progress(db, 120, state="in_progress", actor="job-f", origin="agent", owner_run="run-f", now=self.now - 100)
+		self.assertIsNone(self.call(self.stop, {}))
+		lines = self.call(self.prompt, "hi", {})
+		self.assertEqual(len(lines), 1)
+		self.assertTrue(lines[0].startswith(tp.REVIEW_PREFIX + "T120"))
+		self.assertIn(report.rsplit("STATUS:", 1)[0].strip(), lines[0])
+		self.assertIsNone(self.call(self.prompt, "hi", {}))
+
+	def test_worker_questions_and_failures_still_nudge(self):
+		"""An exit failure, a blocker or an actual question still needs the master."""
+		self.ledger((120, "in progress"))
+		with contextlib.closing(sqlite3.connect(self.root / "task_progress.db", isolation_level=None)) as db:
+			tp.upsert_task_progress(db, 120, state="in_progress", actor="job-f", origin="agent", owner_run="run-f", now=self.now - 100)
+		for rc, report in ((0, "QUESTIONS: Which option?\nSTATUS: DONE"), (1, "QUESTIONS: none\nSTATUS: DONE"),
+		                                  (0, "QUESTIONS: none\nSTATUS: BLOCKED"), (0, "QUESTIONS: none\nSTATUS: FAILED"),
+		                                  (0, "QUESTIONS:\n- Which option?\nCOST: 0\nSTATUS: DONE"), (0, "STATUS: DONE\nMore work")):
+			with self.subTest(report=report, rc=rc):
+				self.procs([dict(kind="agent", agent="job-f", tasks=[120], run_id="run-f", worker_exit=self.now, worker_rc=rc,
+				                 status=self.status_file("f.md", report + "\n", 10))])
+				with patch.dict(sys.modules, {"__main__": self.master}), patch.object(tp, "_loop_quota", return_value=True):
+					_, lines = tp._loop_snapshot(self.api, self.master, self.owner, now=self.now)
+				self.assertFalse(any(line.startswith(tp.REVIEW_PREFIX) for line in lines))
+				self.assertTrue(any("agent job-f finished; T120 still open" in line for line in lines), lines)
 
 	def test_stop_chain_blocks_only_on_new_lines(self):
 		"""stop_hook_active: block again only with a line not blocked yet in this chain (new inbox post); repeats never block."""

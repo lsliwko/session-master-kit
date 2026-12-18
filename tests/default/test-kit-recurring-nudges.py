@@ -191,5 +191,76 @@ rc, out = run("recurring", "list")
 ok(" off " in out, "disabled entry shows off", out)
 ok(step(later + 500 * 24 * H) == "None" and count("recurring:off") == 0, "disabled entry adds nothing")
 
+# A detached caller may only add a recurring task through the captured live owner fence.
+config(dict(ENTRY, id="retry"), dict(ENTRY, id="partial"), dict(ENTRY, id="unknown"))
+rc, out = run(py='''
+from unittest.mock import patch
+from smk.base.errors import KitError
+r = m._submod("recurring_nudges")
+led = m._submod("ledger")
+now = %r
+old = m.read_lock()
+st = r._read_state()
+st["entries"]["retry"] = {"last": now - 48 * 3600, "task": 1}
+r._write_state(st)
+with patch.object(m, "session_pid", return_value=None):
+    lines, _ = r.run_due(now, only="retry")
+    assert "BLOCKED (master lock)" in lines[0], lines
+    saved = r._read_state()
+    rec = saved["entries"]["retry"]
+    assert rec["last"] == now - 48 * 3600 and rec["last_attempt"] == now, rec
+    assert (rec["failure_count"], rec["next_retry"], rec["error_category"]) == (1, now + 60, "master_lock"), rec
+    row = next(e for e in r.describe(now + 1) if e["id"] == "retry")
+    assert not row["due"] and row["next"] == now + 60 and row["error"] == rec["error"], row
+    assert r.run_due(now + 59, only="retry") == ([], False) and r._read_state() == saved
+    r.run_due(now + 60, only="retry")
+    rec = r._read_state()["entries"]["retry"]
+    assert rec["failure_count"] == 2 and rec["next_retry"] == now + 180, rec
+    assert not r.open_task(next(e for e in r.settings()[0] if e["id"] == "retry"))
+    owner = dict(old, fence_token=old["fence_token"] + 1)
+    m.write_lock(owner)
+    lines, _ = r.run_due(now + 180, only="retry", owner=old)
+    assert "BLOCKED (master lock)" in lines[0], lines
+    assert r._read_state()["entries"]["retry"]["failure_count"] == 3
+    # A new live fence can retry immediately, even though the detached caller is not the master.
+    lines, _ = r.run_due(now + 180, only="retry", owner=owner)
+    assert lines[0].startswith("added T"), lines
+    row = next(e for e in r.describe(now + 180) if e["id"] == "retry")
+    assert row["last"] == now + 180 and row["last_attempt"] == now + 180 and row["failure_count"] == 0 and not row["error"] and row["next_retry"] is None, row
+    assert any(e.get("source") == "recurring:retry" and e.get("fence") == owner["fence_token"] for e in led.ledger_events())
+    assert r.run_due(now + 181, only="retry", owner=owner) == ([], False)
+    with patch.object(m, "owner_state", return_value="unknown"):
+        lines, _ = r.run_due(now, only="unknown", owner=owner)
+    assert "BLOCKED (master lock)" in lines[0], lines
+    assert not any(e.get("source") == "recurring:unknown" for e in led.ledger_events())
+    try:
+        led.t_add("ordinary", "ordinary")
+    except KitError as ex:
+        assert "BLOCKED (master lock)" in str(ex), ex
+    else:
+        raise AssertionError("ordinary write accepted from a detached caller")
+    try:
+        led.t_add("ordinary", "ordinary", recurring_owner=owner)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("recurring fence accepted for an ordinary task")
+    # A failure after the ledger write must not create another task during retry.
+    original = led.t_add
+    def commit_then_fail(*args, **kwargs):
+        original(*args, **kwargs)
+        raise RuntimeError("view update failed")
+    with patch.object(led, "t_add", side_effect=commit_then_fail):
+        lines, _ = r.run_due(now, only="partial", owner=owner)
+    assert "view update failed" in lines[0], lines
+    assert r._read_state()["entries"]["partial"]["error_category"] == "execution"
+    lines, _ = r.run_due(now + 60, only="partial", owner=owner)
+    assert lines[0].startswith("recovered recurring partial"), lines
+    assert not next(e for e in r.describe(now + 60) if e["id"] == "partial")["error"]
+print("retry, fencing and replay passed")
+''' % NOW)
+ok(rc == 0 and "retry, fencing and replay passed" in out, "denied recurring writes persist backoff, recover on new fence and retain ordinary write protection", out)
+ok(count("recurring:retry") == 1 and count("recurring:partial") == 1, "recovery keeps exactly one open task per rule")
+
 print("fails=%d" % tkit.failures())
 sys.exit(1 if tkit.failures() else 0)

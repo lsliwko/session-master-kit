@@ -347,6 +347,49 @@ class Branches(unittest.TestCase):
 			PC.kill_tree(proc)
 			kg.assert_called_once_with(4242, 9)
 
+	def test_agent_timeout_kills_separate_groups_and_orphans(self):
+		"""Kill the agent group and only its still-owned children, including an inherited-token orphan."""
+		proc = mock.Mock(pid=4242, returncode=None)
+		rows = [{"pid": 4242, "ppid": 1, "start": "a"},
+		        {"pid": 4243, "ppid": 4242, "start": "b"},
+		        {"pid": 4244, "ppid": 4243, "start": "c"},
+		        {"pid": 4245, "ppid": 1, "start": "d"}]
+		current = [rows[1], dict(rows[2], start="reused"), rows[3]]
+		with mock.patch.object(PC, "PLATFORM", "darwin"), \
+		     mock.patch.object(PC, "list_processes", side_effect=[rows, current]), \
+		     mock.patch.object(PC, "kill_tree") as group, \
+		     mock.patch.object(PC, "_agent_run_pids", return_value=[4245]) as orphans, \
+		     mock.patch.object(PC, "process_environment", return_value="SMK_AGENT_RUN_TOKEN=unique"), \
+		     mock.patch.object(PC.os, "kill") as kill:
+			PC.kill_agent_tree(proc, "unique")
+			group.assert_called_once_with(proc)
+			proc.poll.assert_not_called()
+			orphans.assert_called_once_with("unique")
+			self.assertEqual(kill.call_args_list, [mock.call(4243, signal.SIGKILL), mock.call(4245, signal.SIGKILL)])
+
+	def test_mac_agent_token_exact_match(self):
+		"""A detached child matches only its own token, and other jobs stay untouched."""
+		with mock.patch.object(PC, "PLATFORM", "darwin"), mock.patch.object(PC, "has_proc", return_value=False), \
+		     mock.patch.object(PC.subprocess, "run", return_value=types.SimpleNamespace(
+			     stdout=" 50 python SMK_AGENT_RUN_TOKEN=abc other=1\n 51 python SMK_AGENT_RUN_TOKEN=abcd\n 52 python\n")):
+			self.assertEqual(PC._agent_run_pids("abc"), [50])
+
+	@unittest.skipUnless(POSIX, "POSIX process environments identify independently detached children")
+	def test_agent_token_discovers_real_child(self):
+		"""The native process-environment reader finds and stops an owned process in its own session."""
+		token = os.urandom(16).hex()
+		with subprocess.Popen([sys.executable, "-I", "-c", "import sys; print('ready', flush=True); sys.stdin.read()"],
+		                      env=dict(os.environ, SMK_AGENT_RUN_TOKEN=token), stdin=subprocess.PIPE,
+		                      stdout=subprocess.PIPE, **PC.group_kwargs()) as child:
+			try:
+				self.assertEqual(child.stdout.readline(), b"ready\n")
+				self.assertIn(child.pid, PC._agent_run_pids(token))
+				PC.kill_agent_children(token)
+				self.assertEqual(child.wait(timeout=5), -signal.SIGKILL)
+			finally:
+				if child.poll() is None:
+					child.kill()
+
 	def test_pid_alive_windows_never_signals(self):
 		"""On Windows the Win32 API answers, else the process table, and os.kill is never called."""
 		rows = [{"pid": 76}, {"pid": 77}]

@@ -60,7 +60,8 @@ mkdir "$T/bin" && printf '#!/bin/sh\nexit 1\n' > "$T/bin/claude" && chmod +x "$T
 export PATH="$T/bin:$PATH"
 export TMPDIR="$T/tmp" TEMP="$T/tmp" TMP="$T/tmp"; mkdir -p "$TMPDIR"	# everything the tests create in the temp folder goes away with $T
 export HOME="$T/home" USERPROFILE="$T/home"; mkdir -p "$HOME"	# and so do the default state folders and everything else below the home folder
-unset SESSION_MASTER_STATE_ROOT AGENT_ROOT
+unset SESSION_MASTER_STATE_ROOT AGENT_ROOT SESSION_MASTER_DIR SESSION_MASTER_PROJECT_DIR CODEX_MASTER_DIR GEMINI_MASTER_DIR CODEX_PROJECT_DIR GEMINI_PROJECT_DIR
+unset SESSION_MASTER_RAG_DIR CLAUDE_RAG_DIR MASTER_LEDGER_FILE MASTER_TASKS_FILE
 [ -n "$JOBS" ] || JOBS=$(python3 -I "$HERE/run-parallel.py" --default-jobs)
 # Keep a pristine copy for discovered Python files while shell checks mutate their project.
 cp -R "$P" "$T/pristine" || exit 1
@@ -118,7 +119,7 @@ echo 'garbage' | M stop-hook; ok $? "stop-hook fails open"
 MASTER_LEDGER_FILE="$T/brief-ledger.jsonl" MASTER_TASKS_FILE="$T/brief-tasks.md" SESSION_MASTER_PROVIDER=claude M brief jobx 2>/dev/null | grep -q "skeleton written to session-master-kit/briefs/t1-jobx.md"; ok $? "brief writes the brief file (9.4.0)"
 grep -q "STATUS: DONE" "$P/session-master-kit/briefs/t1-jobx.md"; ok $? "brief has STATUS: DONE rule"
 grep -q "Edit tool" "$P/session-master-kit/briefs/t1-jobx.md"; ok $? "brief has Edit-tool pitfall"
-grep -q "SHOWCASE RULE" "$P/session-master-kit/briefs/t1-jobx.md"; ok $? "brief has showcase rule (9.4.0)"
+grep -q "PRODUCT ACCURACY RULE" "$P/session-master-kit/briefs/t1-jobx.md"; ok $? "brief has product accuracy rule (9.4.0)"
 MASTER_LEDGER_FILE="$T/brief-ledger.jsonl" MASTER_TASKS_FILE="$T/brief-tasks.md" SESSION_MASTER_PROVIDER=claude M brief jobx 2>&1 | grep -q "NOT overwritten"; ok $? "brief never overwrites an existing brief (9.4.0)"
 M brief-check t1-jobx >/dev/null 2>&1; [ $? = 1 ]; ok $? "brief-check fails while placeholders are left (9.4.0)"
 grep -q "MODEL: sonnet" "$P/session-master-kit/briefs/t1-jobx.md"; ok $? "brief uses the default mid model"

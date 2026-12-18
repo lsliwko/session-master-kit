@@ -111,7 +111,7 @@ def _master_model_key(lock, config=None):
 
 
 def master_model_warning(lock):
-	"""Return the last active model warning of the live lock holder for status output."""
+	"""Return the last delivered model warning of the lock holder."""
 	key = _master_model_key(lock)
 	if not key:
 		return None
@@ -124,22 +124,35 @@ def master_model_warning(lock):
 def _master_model_observation(provider, sid, config):
 	"""Return the latest observed model, its tier and any warning for the exact main session."""
 	prov = M.P.get_provider(provider)
-	transcript = prov.request_transcript(M.PROJECT, sid) if prov else None
+	try:
+		transcript = prov.request_transcript(M.PROJECT, sid) if prov else None
+	except OSError:
+		transcript = None
 	model = M.P.last_model(transcript[0], main_only=True, fmt=transcript[1]) if transcript else ""
 	if not model:
 		return model, None, None
 	tiers = M.P.model_tiers(config, M.P.saved_settings(M.STATE, config))
 	choices = tiers.get(provider, {})
-	top, mid = (choices.get(t, "").lower().replace("_", "-") for t in ("top", "mid"))
-	expected = list(dict.fromkeys(choices[t] for t in ("top", "deep") if choices.get(t)))
-	if not expected or (top and top == mid):
+	expected = list(dict.fromkeys(choices[t] for t in ("top", "deep") if choices.get(t) and choices[t].lower() != "auto"))
+	if not expected:
 		return model, None, None
-	tier = M._submod("context_tuning").model_tier(model, provider, tiers)
-	if tier not in ("mid", "light"):
+	# The longest configured alias wins; a shared premium/cheaper alias is still a valid master model.
+	name = model.lower().replace("_", "-")
+	aliases = {t: value.lower().replace("_", "-") for t, value in choices.items() if value}
+	tier = max((t for t in ("top", "deep", "mid", "light") if aliases.get(t) and aliases[t] in name),
+	           key=lambda t: len(aliases[t]), default=None)
+	if tier in ("top", "deep"):
 		return model, tier, None
+	if tier is None:
+		family = M.P.family_tier(model)
+		if not family and model.lower() not in (m.lower() for m in M.P.known_models(provider, config)):
+			return model, None, None
+		if family in ("mid", "light"):
+			tier = family
 	switch = ("Use %s to switch models." % prov.MODEL_SWITCH_COMMAND if prov.MODEL_SWITCH_COMMAND
 	          else "Switch models in the provider's model selector.")
-	line = "Master is using %s (%s tier). Expected a top or deep model (%s). %s" % (model, tier, " or ".join(expected), switch)
+	label = " (%s tier)" % tier if tier else ""
+	line = "Master is using %s%s. Expected a top or deep model (%s). %s" % (model, label, " or ".join(expected), switch)
 	return model, tier, " ".join(line.split())
 
 
@@ -149,8 +162,15 @@ def current_master_model_warning(lock, config):
 	return _master_model_observation(*identity, config)[2] if identity else None
 
 
+def master_model_warning_line(lock):
+	"""Print the current model warning for a verified live master."""
+	warning = current_master_model_warning(lock, M.CONFIG)
+	if warning:
+		print("WARNING: " + warning)
+
+
 def master_model_step(lock, post):
-	"""Check the live lock holder each task-loop tick and post once per observed run on a mid or light model."""
+	"""Check the live lock holder each task-loop tick and post once per observed run on a non-premium model."""
 	identity = _master_model_key(lock)
 	if not identity:
 		return

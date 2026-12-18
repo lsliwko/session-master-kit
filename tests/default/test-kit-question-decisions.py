@@ -313,6 +313,8 @@ class QuestionDecisions(unittest.TestCase):
 		self.request(path + "/review", {"action": "redo", "note": " ", "revision": q["revision"]}, 422)
 		F.cli("q-review", n, "redo", "--note", "Use a wider margin", check=True)
 		self.assertEqual(self.request(path)["messages"][-1]["decision"], {"action": "redo", "note": "Use a wider margin"})
+		self.assertFalse(self.request(path)["answer_handled"])
+		self.assertIn(f"Picture review for Q{n}: redo", F.cli("inbox", check=True)[1])
 		self.assertNotIn("BLOCKED", F.cli("t-show", 1, check=True)[1])
 		self.assertNotEqual(F.cli("q-add", "--title", "No choices", "--approval", "Review?")[0], 0)
 
@@ -321,6 +323,7 @@ class QuestionDecisions(unittest.TestCase):
 		topic = "Plan [spring]"
 		n = self.add("Earlier question", "Archived prompt", "--topic", topic, "--project", "First")
 		F.cli("q-answer", n, "--date", "2020-01-02", "Archived answer", check=True)
+		F.cli("q-handled", n, check=True)
 		F.cli("archive-state", "--only", "ledger", "--older-than", 1, check=True)
 		other = self.add("Outside group", "Other project prompt", "--topic", topic, "--project", "Second")
 		F.cli("q-answer", other, "Other project answer", check=True)

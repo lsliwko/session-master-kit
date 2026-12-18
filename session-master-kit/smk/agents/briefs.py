@@ -270,6 +270,7 @@ CONTINUE_BRIEF = """You continue the job {job} in the project {repo}. An earlier
    TASKS: {tasks}
 6. When you finish: the report in the original brief's format; the LAST line of the status file is `STATUS: DONE` (or
    `STATUS: FAILED <why>`; `STATUS: HANDOFF` when you reach the context limit yourself).
+   STOP AFTER: the remaining acceptance checks in the original brief and the final status report.
 7. MODEL: {model}
 """
 
@@ -313,6 +314,30 @@ def _brief_make_copy(job, wdir, source, default, max_bytes, retry, locked=False)
 		return dest, source
 	except (OSError, copies.MergeStop) as ex:
 		raise KitError(f"brief {job}: copy failed ({ex})")
+
+
+def copy_prewarm(jobs, source=None):
+	"""Prepare the copies of final job names without creating tasks, briefs or agent registrations."""
+	copies = _submod("copies")
+	prepared = []
+	for job in jobs:
+		workdirs.check_job_name(job)
+		if not copies.JOB_NAME.fullmatch(job):
+			raise KitError(f"invalid copy job name {job!r}", code=2)
+		label, tasks = _brief_tasks(job, None)
+		name = _task_job(label, tasks) if tasks else job
+		key = registry.project_for_tasks(tasks) if home.PROJECTS else "home"
+		default = copies.default_source(home.PROJECTS.folder(key) if home.PROJECTS else None)
+		prepared.append((name, default))
+	source = copies._abs(source) if source else None
+	if source and not os.path.isdir(source):
+		raise KitError(f"copy-prewarm: source {source} is not a folder")
+	for job, default in dict.fromkeys(prepared):
+		previous = _submod("agent_messages")._entry(job) or {}
+		fallback = os.path.join(home.STATE, "agents", job) if not workdirs._work_root() else None
+		wdir = workdirs.make_work_dir(job, previous.get("work_dir") or fallback)
+		path, _ = _brief_make_copy(job, wdir, source, default, None, None)
+		print(f"ready: {job} -> {path}")
 
 
 def brief_continue(job, model=None, owner=None, register=True, tasks=None, provider=None, reason=None, write=None, kind=None, effort=None, context_limit=None):
@@ -404,8 +429,11 @@ def brief_continue(job, model=None, owner=None, register=True, tasks=None, provi
 		where = "printed above"
 	else:
 		os.makedirs(os.path.dirname(wpath), exist_ok=True)
-		with open(wpath, "w", encoding="utf-8") as f:
-			f.write(text)
+		try:
+			with open(wpath, "x", encoding="utf-8") as f:
+				f.write(text)
+		except FileExistsError:
+			raise KitError(f"{wpath}: file exists, not overwritten")
 		where = write or home.rel_repo_path(wpath)
 		print(f"# master.py brief: brief of the successor written to {where}")
 	if not original:

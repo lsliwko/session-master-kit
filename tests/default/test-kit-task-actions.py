@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -77,12 +78,50 @@ for who in ("t", "modal.task"):
 code, out = run("t-est", str(MIDWAY), "--state", "paused")
 ok(code == 0 and "stored as 'blocked'" in out and "t-pause %d" % MIDWAY in out and "BLOCKED" in out, "t-est --state paused: stored as blocked, the note names t-pause")
 
+# A master progress command handles only its own task's nudges, even behind other unread posts.
+inbox_path = os.path.join(STATE, "master-inbox.jsonl")
+def nudge(sender, text):
+	with open(inbox_path, "a", encoding="utf-8") as f:
+		f.write(json.dumps(dict(ts="2026-12-01 00:00", **{"from": sender}, text=text)) + "\n")
+
+nudge("dashboard", "Keep me unread")
+for state in ("review", "in_progress", "blocked"):
+	message = f"task loop: task T{MIDWAY} needs {state}"
+	nudge("task-loop", message)
+	code, out = run("t-est", str(MIDWAY), "--state", state)
+	ok(code == 0 and message not in run("inbox")[1], "t-est " + state + " acknowledges matching task nudge")
+nudge("task-loop", "task loop: start T1, T2 now")
+nudge("task-loop", "task loop: task T10 stalled")
+nudge("task-loop", "task loop: T1 still open")
+code, out = run("t-done", str(MIDWAY), "complete")
+unread = run("inbox")[1]
+ok(code == 0 and "T1 still open" not in unread and "start T1, T2" in unread and "T10 stalled" in unread and "Keep me unread" in unread,
+   "t-done acknowledges the matching task and leaves other notices unread")
+
+# The ledger remains authoritative even when the progress database contains an older active row.
+code, out = run("t-est", str(MIDWAY), "--state", "in_progress", "--pct", "100")
+ok(code == 1 and "not open for progress updates" in out, "late progress is rejected: " + out)
+db = sqlite3.connect(os.path.join(STATE, "plugins", "task_progress", "task_progress.db"))
+ok(db.execute("SELECT state, progress_pct FROM task_progress WHERE task_id=?", (MIDWAY,)).fetchone() == ("done", 100), "closed SQL row stays done")
+db.execute("UPDATE task_progress SET state='in_progress' WHERE task_id=?", (MIDWAY,))
+db.commit()
+code, out = run("t-progress", "--repair")
+ok(code == 0 and f"T{MIDWAY}" in out, "repair closed task progress: " + out)
+ok(db.execute("SELECT state, progress_pct FROM task_progress WHERE task_id=?", (MIDWAY,)).fetchone() == ("done", 100), "repair restores SQL closure")
+db.close()
+code, out = run("t-reopen", str(MIDWAY))
+ok(code == 0, "reopen the task through the ledger: " + out)
+code, out = run("t-est", str(MIDWAY), "--state", "in_progress", "--pct", "20")
+ok(code == 0 and "20%" in out, "progress accepted after reopening: " + out)
+
 # Without the progress plugin a pre-release task is not editable either.
 os.remove(tkit.kit_path("plugins/task_progress.py", folder=KIT))
 shutil.rmtree(os.path.join(STATE, "plugins", "task_progress"), ignore_errors=True)
 run("t-add", "--title", "fresh", "text")
 run("t-add", "--title", "finished", "text")
+nudge("task-loop", "task loop: T3 still open")
 run("t-prerelease", str(MIDWAY + 2), "ready")
+ok("T3 still open" not in run("inbox")[1], "t-prerelease acknowledges the matching task without the progress plugin")
 r = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import master; print(sorted(master._submod('ledger').editable_task_ids()))", KIT],
                    env=ENV, cwd=P, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 ids = json.loads(r.stdout.decode() or "[]")

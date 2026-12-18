@@ -99,7 +99,7 @@ class T(unittest.TestCase):
 		"""Run the Agent brief hook for a task-linked brief with the agent description `desc` and return the process result."""
 		self.add_task("a")
 		self.run_k("brief", "t1-job", "--task", "1")
-		prompt = "Read docs/hard-rules.md first. Status file: docs/agent-status/t1-job.md"
+		prompt = "Read docs/hard-rules.md first. Status file: docs/agent-status/t1-job.md\nSTOP AFTER: targeted checks."
 		inp = {"hook_event_name": "PreToolUse", "tool_name": "Agent", "tool_input": {"description": desc, "prompt": prompt, "model": "sonnet"}}
 		r = subprocess.run([sys.executable, "-I", os.path.join(self.P, "session-master-kit", "agent-brief-hook.py")], input=json.dumps(inp),
 		                   capture_output=True, text=True, cwd=self.P, env=self.env, timeout=60)

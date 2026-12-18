@@ -901,6 +901,90 @@ def kill_tree(proc, grace=0):
 		pass
 
 
+def descendant_rows(rows, roots):
+	"""Return (depth, row) for each live root and its descendants."""
+	children = {}
+	for row in rows:
+		if row["pid"] != row["ppid"]:
+			children.setdefault(row["ppid"], []).append(row)
+	depths = {}
+	todo = [(0, row) for row in rows if row["pid"] in roots]
+	while todo:
+		depth, row = todo.pop()
+		pid = row["pid"]
+		if pid in depths and depth <= depths[pid]:
+			continue
+		depths[pid] = depth
+		todo.extend((depth + 1, child) for child in children.get(pid, []))
+	return [(depths[row["pid"]], row) for row in rows if row["pid"] in depths]
+
+
+def _agent_run_pids(token):
+	"""Find processes still carrying the unique launch token, even after reparenting."""
+	if not token or is_windows():
+		return []
+	marker = "SMK_AGENT_RUN_TOKEN=" + token
+	if has_proc():
+		found = []
+		for name in os.listdir("/proc"):
+			if name.isdigit():
+				try:
+					with open("/proc/%s/environ" % name, "rb") as f:
+						if marker.encode() in f.read().split(b"\0"):
+							found.append(int(name))
+				except OSError:
+					pass
+		return found
+	try:
+		out = subprocess.run(["ps", "axeww", "-o", "pid=,command="], capture_output=True,
+		                     **text_kwargs(), timeout=10).stdout
+	except (OSError, subprocess.TimeoutExpired):
+		return []
+	return [int(line.split(None, 1)[0]) for line in out.splitlines()
+	        if re.search(r"(?:^|\s)" + re.escape(marker) + r"(?:\s|$)", line) and line.split()[0].isdigit()]
+
+
+def kill_agent_children(token):
+	"""Stop orphaned descendants carrying the unique launch token."""
+	for pid in _agent_run_pids(token):
+		marker = "SMK_AGENT_RUN_TOKEN=" + token
+		if marker not in process_environment(pid, "").split():
+			continue
+		try:
+			os.kill(pid, signal.SIGKILL)
+		except OSError:
+			pass
+
+
+def kill_agent_tree(proc, token):
+	"""Kill a timed-out agent group, separate child groups, and detached children of this launch."""
+	if proc.returncode is not None:
+		kill_agent_children(token)
+		return
+	if is_windows():
+		kill_tree(proc)
+		return
+	# Keep an exited group leader unreaped until its group is killed.
+	try:
+		rows = descendant_rows(list_processes(), {proc.pid})
+	except OSError:
+		rows = []
+	kill_tree(proc)
+	# Recheck identities before signalling children that may have left the group.
+	try:
+		current = {r["pid"]: r["start"] for r in list_processes()} if rows else {}
+	except OSError:
+		current = {}
+	for _depth, row in rows:
+		if current.get(row["pid"]) == row["start"] and row["pid"] != proc.pid:
+			try:
+				os.kill(row["pid"], signal.SIGKILL)
+			except OSError:
+				pass
+	# A double-forked process may no longer have any ancestor in the agent group.
+	kill_agent_children(token)
+
+
 _SPAWN_DETACHED = ("import subprocess,sys\n"
                    "kw={'creationflags':0x00000008|0x00000200|0x08000000} if sys.platform.startswith('win') else {'start_new_session':True}\n"
                    "log=open(sys.argv[1],'a') if sys.argv[1] else sys.stdin\n"
@@ -967,13 +1051,19 @@ def stop_requests():
 @contextlib.contextmanager
 def owned_process(args, **kwargs):
 	"""Keep the private group leader unreaped until cancellation has stopped the group."""
+	token = (kwargs.get("env") or {}).get("SMK_AGENT_RUN_TOKEN")
 	proc = subprocess.Popen(args, **kwargs, **group_kwargs())
 	try:
 		yield proc
 	finally:
 		if proc.returncode is None:
-			kill_tree(proc)
+			if token:
+				kill_agent_tree(proc, token)
+			else:
+				kill_tree(proc)
 			proc.wait(timeout=5)
+		elif token:
+			kill_agent_children(token)
 		for stream in (proc.stdin, proc.stdout, proc.stderr):
 			if stream is not None:
 				stream.close()

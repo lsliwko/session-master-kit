@@ -77,7 +77,9 @@ ok(P.tier_gaps("claude", settings={"model_tiers": {"claude": {"top": "opus-9"}}}
 ok(P.tier_gaps("claude", settings={"model_tiers": {"claude": {"top": "opus-9"}}}, models=["foo"])
    == {"top": "", "mid": "", "light": "", "deep": ""}, "no model fits: gap with an empty recommendation")
 ok(set(P.tier_gaps("no-such-provider", models=["claude-opus-5-5"])) == {"top", "mid", "light", "deep"}, "tier table without names: every tier missing")
-ok(P.tier_gaps("gemini").get("light") is None, "alias flash_lite matches gemini-3.5-flash-lite (underscore read as hyphen)")
+ok(P.tier_gaps("gemini") == {}, "default tiers of gemini are all in its known list: no gap")
+ok(P.tier_gaps("gemini", settings={"model_tiers": {"gemini": {"light": "flash_lite"}}}).get("light") is None,
+   "alias flash_lite matches gemini-3.5-flash-lite (underscore read as hyphen)")
 
 # --- claim: default configuration adds nothing
 ok(claim() == 0 and not tier_qs(), "default configuration: no question")
@@ -102,11 +104,15 @@ claim()
 ok(len(tier_qs()) == 2, "a different missing set asks again")
 
 # --- disabled provider: gemini session, claude enabled only
-settings({"follow_master_only": False, "enabled_providers": ["claude"]})
+missing_gemini_tier = {"model_tiers": {"gemini": {"top": "gemini-missing-model"}}}
+settings(dict(missing_gemini_tier, follow_master_only=False, enabled_providers=["claude"]))
 before = len(tier_qs())
 run("claim", "tq", SESSION_MASTER_PROVIDER="gemini")
 ok(len(tier_qs()) == before, "provider that is not enabled (gemini) adds no question")
 settings({})
+run("claim", "tq", SESSION_MASTER_PROVIDER="gemini")
+ok(len(tier_qs()) == before, "enabled gemini with default tiers adds no question")
+settings(missing_gemini_tier)
 run("claim", "tq", SESSION_MASTER_PROVIDER="gemini")
 ok(len(tier_qs()) == before + 1 and "tier-models:gemini:" in open(QV, encoding="utf-8").read(), "enabled gemini with names outside its list asks")
 

@@ -265,7 +265,7 @@ INBOX_DEFAULT_LIMIT, INBOX_MAX_LIMIT = 50, 500
 
 def get_inbox(_ctx, query):
 	"""Inbox posts, newest first: ?filter=all|unread|read&limit=N (default 50, cap 500). Read-only: the ack cursor never moves.
-	Unread = every post after the cursor, the number of the master line's inbox_unread."""
+	Unread = posts after the cursor that have not been individually handled."""
 	flt = query.get("filter", ["all"])[0]
 	if flt not in INBOX_FILTERS:
 		raise api_core.ApiError(400, "bad_request", "filter must be one of " + ", ".join(INBOX_FILTERS))
@@ -275,13 +275,13 @@ def get_inbox(_ctx, query):
 	posts, cur = shared.M.read_inbox()
 	cur = min(max(int(cur or 0), 0), len(posts))
 	items = [{"id": p.get("inbox_id", i), "ts": p.get("ts") or "", "from": p.get("from") or "", "to": p.get("to") or "", "text": str(p.get("text") or ""),
-	          "project_id": p.get("project_id", "home"), "unread": i > cur, "corrupt": bool(p.get("corrupt"))} for i, p in enumerate(posts, 1)]
+	          "project_id": p.get("project_id", "home"), "unread": i > cur and not p.get("handled"), "corrupt": bool(p.get("corrupt"))} for i, p in enumerate(posts, 1)]
 	key = query.get("project", [""])[0]
 	if key and key != "all":
 		if not shared.M.PROJECTS or key not in shared.M.PROJECTS.rows:
 			raise api_core.ApiError(400, "bad_request", "unknown project")
 		items = [item for item in items if item["project_id"] == key]
-		cur = sum(not item["unread"] for item in items)
+	cur = sum(not item["unread"] for item in items)
 	counts = {"all": len(items), "unread": len(items) - cur, "read": cur}
 	picked = [x for x in items if flt == "all" or (flt == "unread") == x["unread"]]
 	total = len(picked)

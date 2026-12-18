@@ -159,6 +159,7 @@ class Projects(unittest.TestCase):
 			ledger.q_answer(n, "Approved A", decision={"action": "approve", "option": "A"})
 			self.assertEqual(post.call_args.kwargs["project_id"], "extra")
 			self.assertEqual(m.project_for_tasks([t]), "extra")
+			ledger.q_handled([n])
 			m._submod("archiver")._archive_ledger(None)
 			ledger.set_question_bookmark(n, True)
 			self.assertEqual(m.ledger_events()[-1]["project_id"], "extra")

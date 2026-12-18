@@ -269,6 +269,31 @@ class Conversations(unittest.TestCase):
 		self.assertIn("notes.md", F.cli("q-show", n, check=True)[1])
 		F.cli("q-reply", n, "All done", check=True)
 
+	def test_reply_ack_and_inline_preview(self):
+		"""A reply handles its notices, including past an unrelated unread post."""
+		m = self.ledger.M
+		posts, _ = m.read_inbox()
+		if posts:
+			F.cli("ack", posts[-1]["inbox_id"], check=True)
+		text = "Latest author text\n\twith spacing " + "x" * 450
+		n = self.call("", {"text": text, "project": "Second"}, 201)["question_id"]
+		other = m.post("dashboard", "Unrelated notice", quiet=True)
+		m.post("dashboard", f"Q{n} project changed", quiet=True)
+		m.post("dashboard", f"Q{n}0 separate question", quiet=True)
+		m.post("dashboard", f"Answer for Q{n}: see also Q{n}0", quiet=True)
+		preview = " ".join(text.split())[:397] + "..."
+		self.assertIn("author: " + preview, json.loads(self.hook("prompt-hook", prompt="next"))["hookSpecificOutput"]["additionalContext"])
+		F.cli("q-reply", n, "Received", check=True)
+		posts, cur = m.read_inbox()
+		self.assertEqual([p["inbox_id"] for p in posts[cur:] if not p.get("handled")], [other, other + 2])
+		self.assertNotIn(f"Q{n} project changed", F.cli("inbox", check=True)[1])
+		self.assertNotIn(f"Author question Q{n} (", self.hook("stop-hook"))
+		self.call(f"/{n}/followup", {"text": "New message\nnext line"})
+		self.assertIn("author: New message next line", self.hook("prompt-hook", prompt="next"))
+		F.cli("q-reply", n, "Received again", check=True)
+		F.cli("ack", other, check=True)
+		self.assertEqual(m.read_inbox()[1], cur + 2)
+
 	def test_latest_reply_first(self):
 		"""Each master reply returns the thread to the front of the unread answers, even on an older question."""
 		n = self.ledger.chat_write("ask", text="Which format?", project="First")

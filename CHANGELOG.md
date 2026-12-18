@@ -10,6 +10,23 @@ Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases befo
 
 ## Unreleased
 
+## 12.4.0 - 2026-12-18
+
+### Added
+
+- Kimi Code (`kimi`) provider adapter (`providers/kimi.py`) with CLI/config/session detection, foreground stream-JSON jobs, handover skill support, and read-only quota tracking (5h/weekly/monthly limits, reset times, 300s cache).
+- Master-session token-saving automations: auto-acknowledging matching inbox posts on `q-reply`/`t-done`/`t-est`, automatic `REVIEW` transition for clean `STATUS: DONE` workers, and inlining the latest author message (up to 400 chars) in pending question hooks.
+- Compact CLI and batch commands: `t-list --state open --active` / `--no-prerelease`, `brief --out FILE`, atomic multi-ID `t-done` and transactional `t-est N[,N] --state S`, `copy-prewarm`, and read-only `release-check`.
+- Dashboard state-change controls: one-click Approve & Close on eligible `REVIEW` tasks, Pause/Resume controls on registered workers, and live Ready-to-merge counters with tooltips.
+- Automatic worker overrun guardrails: pack/coverage start caps, 60-minute default foreground wall-clock limit with child cleanup, required `STOP AFTER` brief line, >45m active-child watchdog warnings, and stale copy base-SHA warnings.
+- RAM-backed temporary test runs (`--tmpfs` in Docker, RAM disk on macOS), displayed warning when the master session runs below top/deep model tier, and automated Gemini compaction limits & pre-compaction hooks.
+
+### Fixed
+
+- Updated Gemini default model tiers in kit defaults and aligned provider CLI effort expectations.
+- Fixed `status-all` reporting `FAILED`/`BLOCKED` agents as `DONE` or finished agents as `QUIET`, `agent_completion.active()` counting the owner PID, late progress writes reopening closed tasks, leading `(` in hook-registered status paths, and silent master-lock rejections on recurring rules.
+- Isolated kit test state folders and added verified stale-test-state cleanup in periodic maintenance; ensured immediate `not handled yet` tagging and inbox notice on user question answers; verified Python 3.8 compatibility across all kit modules.
+
 ## 12.3.0 - 2026-12-18
 
 ### Added

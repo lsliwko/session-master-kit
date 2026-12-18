@@ -22,6 +22,7 @@ while [ $# -gt 0 ]; do
 		*) echo "usage: coverage.sh [--jobs N] [--min PERCENT] [--modules m1,m2] [-- TEST-COMMAND...]"; exit 2 ;;
 	esac
 done
+python3 -I -B "$HERE/run-packs.py" --coverage-guard "$MODS" "$JOBS" "${CMD[@]}" || exit $?
 find_cov() {
 	local c="${SMK_COVERAGE:-}"
 	if [ -n "$c" ]; then

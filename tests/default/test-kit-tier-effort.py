@@ -85,7 +85,7 @@ class TierEffort(unittest.TestCase):
 			"claude": ["--effort", "high"], "gpt": ["-c", 'model_reasoning_effort="high"'],
 			"gemini": ["--effort", "high"], "copilot": ["--reasoning-effort", "high"], "kiro": ["--effort", "high"],
 			"ollama": ["--think=high"], "cline": ["--thinking", "high"], "aider": ["--reasoning-effort", "high"],
-			"cursor": ["--model", "model[effort=high]"], "opencode": ["--model", "model#high"], "windsurf": [],
+			"cursor": ["--model", "model[effort=high]"], "opencode": ["--model", "model#high"], "windsurf": [], "kimi": [],
 		}
 		self.assertEqual(set(P.PROVIDERS), set(expected))
 		for pid, args in expected.items():

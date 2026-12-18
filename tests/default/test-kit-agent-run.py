@@ -32,6 +32,8 @@ SESSION = "12ab3456-1234-4567-89ab-0123456789ab"
 FAKE = r'''
 import json, os, pathlib, shutil, subprocess, sys, time
 work = pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).parent
+assert pathlib.Path(os.environ["SMK_AGENT_WORK"]) == work
+assert len(os.environ["SMK_AGENT_RUN_TOKEN"]) == 32
 assert pathlib.Path.cwd() == pathlib.Path(sys.argv[sys.argv.index("-C") + 1])
 resume = "resume" in sys.argv
 print("OpenAI Codex v0.0.0\n--------\nmodel: actual-model\nreasoning effort: high", flush=True)
@@ -255,6 +257,46 @@ class AgentRun(unittest.TestCase):
 			self.assertEqual(tuple(row[k] for k in ("job", "kind", "provider", "model", "effort", "tokens", "session")),
 			                 ("job", "code", "gpt", "actual-model", "high", 1234, SESSION))
 			self.assertGreater(row["seconds"], 0)
+
+	def test_kimi_run_and_resume(self):
+		"""Launch and follow up through the CLI with Kimi's actual JSON-lines protocol."""
+		self.env["KIMI_CODE_BASE_URL"] = "https://example.invalid/coding/v1"
+		self.fake("kimi", r'''
+import json, os, pathlib, sys
+args = sys.argv[1:]
+assert args[args.index("--output-format") + 1] == "stream-json"
+assert "--auto" not in args and "--continue" not in args
+assert args[args.index("-m") + 1] == "kimi-code/k3"
+work = pathlib.Path(args[args.index("--add-dir") + 1])
+assert str(work / "prompt.md") in args[args.index("-p") + 1]
+sid = os.environ["FAKE_SESSION"]
+resume = "-S" in args
+if resume:
+	assert args[args.index("-S") + 1] == sid
+	assert (work / "prompt.md").read_bytes() == b"Follow up.\r\n"
+else:
+	assert (work / "prompt.md").read_bytes().endswith(b"Do the job.\r\n")
+	assert args[args.index("--skills-dir") + 1] == "skills"
+print(json.dumps({"role": "assistant", "tool_calls": [{"type": "function", "id": "cmd", "function": {
+	"name": "Bash", "arguments": json.dumps({"command": "python3 -I tools/code-search.py def needle"})}}]}))
+print(json.dumps({"role": "tool", "tool_call_id": "cmd", "content": "found"}))
+print(json.dumps({"role": "assistant", "content": "follow-up report" if resume else "initial report"}))
+print(json.dumps({"role": "meta", "type": "session.resume_hint", "session_id": sid}))
+print("diagnostic output", file=sys.stderr)
+''')
+		first = self.run_job("job", self.brief, "--provider", "kimi-code", "--model", "kimi-code/k3",
+		                     "--provider-arg=--skills-dir", "--provider-arg=skills")
+		self.assertEqual(first.returncode, 0, first.stderr)
+		self.assertIn("initial report", first.stdout)
+		self.assertEqual(self.registry()[0]["agent_id"], SESSION)
+		self.assertEqual((self.work / "kimi.stderr.log").read_text().strip(), "diagnostic output")
+		self.brief.write_bytes(b"Follow up.\r\n")
+		second = self.run_job("--follow-up", "job", self.brief)
+		self.assertEqual(second.returncode, 0, second.stderr)
+		self.assertEqual((self.work / "report.md").read_text(), "follow-up report")
+		for row, follow_up in zip(self.stats(), (False, True)):
+			self.assertEqual((row["provider"], row["session"], row["model"], row["tokens"], row["commands"], row["index_searches"], row["follow_up"]),
+			                 ("kimi", SESSION, "kimi-code/k3", None, 1, 1, follow_up))
 
 	def test_follow_up_errors(self):
 		"""Refuse absent and unresumable runs without replacing job outputs."""

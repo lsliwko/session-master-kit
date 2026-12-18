@@ -106,7 +106,7 @@ def _unread_by_agent(active_agents, inbox_posts, inbox_cur):
 	counts = {}
 	for post in inbox_posts[inbox_cur:]:
 		to = post.get("to")
-		if to in active_agents:
+		if to in active_agents and not post.get("handled"):
 			counts[to] = counts.get(to, 0) + 1
 	return counts
 

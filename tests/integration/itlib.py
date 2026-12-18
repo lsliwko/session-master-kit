@@ -15,9 +15,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 KIT = os.path.join(ROOT, "session-master-kit")
 sys.path.insert(0, KIT)
 sys.dont_write_bytecode = True
-TMP = tkit.load_path("integration_sandbox", os.path.join(ROOT, "tests", "run-parallel.py")).run_folder()
-STATE = os.path.join(TMP, "state")
-os.makedirs(STATE, exist_ok=True)
+TMP = STATE = None
 PROCS = []
 STOP = threading.Event()
 PROJECT = ROOT
@@ -26,7 +24,10 @@ CONFIG = {}
 
 def configure(project):
 	"""Set PROJECT and CONFIG (the project's kit configuration) and the environment the kit modules read."""
-	global PROJECT, CONFIG
+	global PROJECT, CONFIG, TMP, STATE
+	TMP = tkit.load_path("integration_sandbox", os.path.join(ROOT, "tests", "run-parallel.py")).run_folder()
+	STATE = os.path.join(TMP, "state")
+	os.makedirs(STATE, exist_ok=True)
 	PROJECT = os.path.abspath(project)
 	os.environ["SESSION_MASTER_PROJECT_DIR"] = PROJECT
 	os.environ["SESSION_MASTER_DIR"] = STATE

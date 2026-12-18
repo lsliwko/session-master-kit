@@ -121,8 +121,10 @@ def status_all(full=False):
 		path = status_files._norm_status(e.get("status"))
 		facts = registry.execution.resolve(e, home.REPO, home.STATE, probe=processes.owner_state)
 		st, line = facts["state"], facts["reason"] or facts["line"]
-		if st == "DONE" and not full and (not facts["line"] or facts["line"].startswith("STATUS:")):
+		if st == "DONE" and not full:
 			continue
+		if st == "RUNNING" and not re.match(r"^STATUS: (DONE|FAILED|PARTIAL|HANDOFF|BLOCKED)\b", facts["line"]) and time.time() - status_files._status_mtime(e) > 3600:
+			st = "QUIET"
 		active_paths.add(path)
 		handoff_pending = st == "HANDOFF" and ((e.get("project_id", "home"), path) not in succeeded
 		                  and not registry._linked_tasks_closed(e.get("tasks"), closed))
@@ -137,15 +139,17 @@ def status_all(full=False):
 		print("no running agents")
 	cache = {}
 	for e, st, line, hint in rows:
-		tags = _agent_tags(e, st, cache)
+		tags = _agent_tags(e, "RUNNING" if st == "QUIET" else st, cache)
 		sp = status_files.status_abspath(e.get("status"))
 		if sp and os.path.exists(sp):
+			if st == "DONE" and e.get("done") and not status_files._looks_finished(sp):
+				st = "DONE NO STATUS LINE"
 			print(f"{e['agent']} {st}{tags} ({e['owner']}), status {timefmt.ago(os.path.getmtime(sp))} old | {(line or status_files.status_last(sp))[:140]}{hint}")
 		else:
 			print(f"{e['agent']} {st}{tags} ({e['owner']}), no status file{' ' + e['status'] if e.get('status') else ''}{' | ' + line[:140] if line else ''}{hint}")
-	free = [e for e, st, _, _ in rows if st in registry.execution.RESERVED and not e.get("tasks")]
+	free = [e for e, st, _, _ in rows if st in registry.execution.RESERVED + ("QUIET",) and not e.get("tasks")]
 	if free:
-		print(f"unassigned: {len(free)} of {sum(st in registry.execution.RESERVED for _, st, _, _ in rows)} reserved agent(s) have no task (agent-add --from NAME AGENT WHAT --status FILE --task N)")
+		print(f"unassigned: {len(free)} of {sum(st in registry.execution.RESERVED + ('QUIET',) for _, st, _, _ in rows)} reserved agent(s) have no task (agent-add --from NAME AGENT WHAT --status FILE --task N)")
 	if not full:
 		proven = unregistered.finished_without_status(agents, closed, reports)
 		unregistered.unreg_lines(rows=[r for r in reports if r[3] == "NO STATUS LINE" and r[0] not in proven])
@@ -366,6 +370,37 @@ def _watchdog_snoozes():
 		return {}
 
 
+def active_child(e, rows, registered):
+	"""Find the deepest live process of this job and the oldest runtime in its process tree."""
+	by_pid = {r["pid"]: r for r in rows}
+	roots = set()
+	for key in ("launcher", "worker"):
+		row = by_pid.get(e.get(key + "_pid"))
+		if row and processes.same_start(e.get(key + "_lstart"), row["start"]):
+			roots.add(row["pid"])
+	job = e["agent"]
+	for p in registered:
+		row = by_pid.get(p.get("pid"))
+		if p.get("kind") != "agent" and not p.get("ended") and row and processes.same_start(p.get("lstart"), row["start"]):
+			if any(job in str(p.get(k) or "") for k in ("what", "log", "status")):
+				roots.add(row["pid"])
+	folders = workdirs.own_folders([e.get("work_dir")])
+	for row in rows:
+		cmd = row["cmd"]
+		if any(PC.names_path(cmd, path) for path in ("agents/" + job, "tools/" + job, e.get("status") or "")):
+			if "master.py" not in cmd and PC.row_in_folders(row, folders) is not False:
+				roots.add(row["pid"])
+	if not roots and e.get("work_dir"):
+		for row in rows:
+			if "master.py" not in row["cmd"] and PC.row_in_folders(row, [e["work_dir"]]) is True:
+				roots.add(row["pid"])
+	tree = PC.descendant_rows(rows, roots)
+	if not tree:
+		return None, 0
+	deepest = max(tree, key=lambda item: (item[0], item[1]["age"]))[1]
+	return deepest, max(row["age"] for _depth, row in tree)
+
+
 def agents_stalled(minutes=None):
 	"""Watchdog: [(agent, why, key)] for RUNNING agents with no status file for MINUTES (default TOOLING["watchdog_minutes"], else task_loop stall_seconds, 1200 s) since
 	registration, or whose status file has no new line for MINUTES. A quiet status file is NOT reported while the agent shows live signs
@@ -378,15 +413,33 @@ def agents_stalled(minutes=None):
 	now = time.time()
 	snoozes = None
 	out = []
-	for e in running.read_procs():
-		if e.get("kind") != "agent" or e.get("archived") or registry.agent_state(e) not in ("RUNNING", "UNKNOWN", "REGISTERED"):
+	registered = running.read_procs()
+	rows = None
+	for e in registered:
+		if e.get("kind") != "agent" or e.get("archived"):
+			continue
+		st = registry.agent_state(e)
+		if st not in registry.execution.RESERVED:
 			continue
 		since = timefmt.parse_local(e.get("added"), "%Y-%m-%d %H:%M:%S")
 		if since is None:
 			continue
 		sp = status_files.status_abspath(e.get("status"))
-		if sp and os.path.exists(sp):
-			mt = os.path.getmtime(sp)
+		mt = os.path.getmtime(sp) if sp and os.path.exists(sp) else None
+		child, age = None, 0
+		if now - since > 45 * 60 or now - (mt if mt is not None else since) >= minutes * 60:
+			if rows is None:
+				rows = PC.list_processes()
+			child, age = active_child(e, rows, registered)
+		detail = ("; deepest active child pid %s (%d min): %s" %
+		          (child["pid"], child["age"] // 60, " ".join(child["cmd"].split())[:240])) if child else ""
+		if age > 45 * 60:
+			out.append((e["agent"], "WARNING: active process tree running >45m (%d min)%s" % (age // 60, detail),
+			            "%s@overrun@%s" % (e["agent"], e.get("run_id") or since)))
+			continue
+		if st not in ("RUNNING", "UNKNOWN", "REGISTERED"):
+			continue
+		if mt is not None:
 			if now - mt >= minutes * 60:
 				until = 0
 				if isinstance(e.get("tasks"), list) and e["tasks"]:
@@ -400,9 +453,9 @@ def agents_stalled(minutes=None):
 					continue
 				why = "status file has no new line for %d min" % ((now - mt) // 60)
 				key = "%s@%d" % (e["agent"], mt)
-				out.append((e["agent"], why, f"{key}@{until}" if until else key))
+				out.append((e["agent"], why + detail, f"{key}@{until}" if until else key))
 		elif now - since >= minutes * 60:
-			out.append((e["agent"], "no status file %d min after start" % ((now - since) // 60), "%s@none" % e["agent"]))
+			out.append((e["agent"], "no status file %d min after start%s" % ((now - since) // 60, detail), "%s@none" % e["agent"]))
 	return out
 
 

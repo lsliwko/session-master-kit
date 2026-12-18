@@ -61,6 +61,82 @@ def cmd_version(name, a):
 	print(home.kit_version())
 
 
+def cmd_release_check(name, a):
+	"""Read-only developer checks of a release checkout; Git is optional outside this command."""
+	import argparse
+	import re
+	from pathlib import Path
+	parser = argparse.ArgumentParser(prog="master.py release-check")
+	parser.add_argument("dir", nargs="?", default=".")
+	parser.add_argument("--forbid", action="append", default=[], metavar="TERM", help="reject a case-insensitive literal term in checkout text files (repeatable)")
+	args = parser.parse_args(a)
+	if any(not term.strip() for term in args.forbid):
+		parser.error("--forbid requires a non-empty term")
+	root = Path(args.dir).expanduser().resolve()
+	passed = True
+
+	def report(ok, label):
+		nonlocal passed
+		passed = passed and ok
+		print(("PASS " if ok else "FAIL ") + label)
+
+	def read(relative):
+		try:
+			return (root / relative).read_text(encoding="utf-8")
+		except (OSError, UnicodeError) as ex:
+			report(False, f"{relative}: {ex}")
+			return ""
+
+	version = read("VERSION").strip()
+	installed_version = read("session-master-kit/VERSION").strip()
+	report(bool(version) and version == installed_version, "VERSION matches session-master-kit/VERSION")
+	banner = re.search(r"(?m)^\*\*Version ([^*\n]+)\*\*", read("README.md"))
+	report(bool(version and banner and banner[1] == version), "README.md version banner matches VERSION")
+	heading = re.search(r"(?m)^## " + re.escape(version) + r"(?:\s|$)", read("CHANGELOG.md"))
+	report(bool(version and heading), "CHANGELOG.md heading for VERSION")
+
+	def git(*argv):
+		return subprocess.run(["git", *argv], cwd=str(root), capture_output=True, timeout=30)
+
+	try:
+		for diff_args in ((), ("--cached",)):
+			result = git("diff", "--check", "--no-ext-diff", "--no-textconv", *diff_args)
+			report(result.returncode == 0, "git diff --check" + (" (staged)" if diff_args else ""))
+			if result.returncode:
+				print((result.stdout + result.stderr).decode("utf-8", "replace").strip())
+		if args.forbid:
+			result = git("ls-files", "-z", "--cached", "--others", "--exclude-standard")
+			if result.returncode:
+				report(False, "forbidden terms: cannot list checkout files")
+			else:
+				hits = 0
+				terms = [term.casefold() for term in args.forbid]
+				for relative in dict.fromkeys(os.fsdecode(p) for p in result.stdout.split(b"\0") if p):
+					path = root / relative
+					if path.is_symlink() or not path.is_file():
+						continue
+					try:
+						with path.open("rb") as f:
+							if b"\0" in f.read(8192):
+								continue
+							f.seek(0)
+							for line_no, line in enumerate(f, 1):
+								if any(term in line.decode("utf-8", "replace").casefold() for term in terms):
+									print(f"forbidden term: {relative}:{line_no}")
+									hits += 1
+					except OSError as ex:
+						report(False, f"{relative}: {ex}")
+				report(hits == 0, f"forbidden terms ({hits} matching lines)")
+		else:
+			print("SKIP forbidden terms (no --forbid terms supplied)")
+	except FileNotFoundError:
+		print("SKIP Git checks (Git or checkout folder unavailable)")
+		passed = False
+	except (OSError, subprocess.TimeoutExpired) as ex:
+		report(False, f"Git checks: {ex}")
+	sys.exit(0 if passed else 1)
+
+
 def cmd_stats(name, a):
 	"""stats [show|record|summary|brief|agent-tokens ...]: no arguments = record the newest session + a 3-line summary."""
 	results.run_stats(a or ["brief"])

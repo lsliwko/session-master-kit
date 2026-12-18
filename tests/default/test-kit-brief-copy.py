@@ -121,6 +121,61 @@ class BriefCopy(unittest.TestCase):
 		self.assertEqual(Path(entry["path"]), self.state / "agents" / "isolated" / "copy")
 		self.assertTrue((Path(entry["path"]) / "project.txt").is_file())
 
+	def test_prewarm(self):
+		"""Prepare two isolated copies, then reuse one in a brief without losing edits."""
+		self.config(copies={"source": str(self.source)})
+		self.master("t-add", "--title", "First", "text")
+		self.master("t-add", "--title", "Second", "text")
+		ledger = (self.state / "ledger.jsonl").read_bytes()
+		self.master("copy-prewarm", "t1-first", "t2-second")
+		self.assertEqual((self.state / "ledger.jsonl").read_bytes(), ledger)
+		self.assertIsNone(self.records("procs.json"))
+		registry = self.records()
+		first, second = (Path(registry[j]["path"]) for j in ("t1-first", "t2-second"))
+		(first / "code.txt").write_bytes(b"changed\r\n")
+		self.assertEqual((second / "code.txt").read_bytes(), b"old\r\n")
+		self.master("copy-prewarm", "t1-first", "t2-second")
+		self.master("brief", "first", "--task", "1", "--copy", "--out", self.root / "first.md")
+		self.assertEqual((first / "code.txt").read_bytes(), b"changed\r\n")
+		self.assertIn(f"COPY: {first}", (self.root / "first.md").read_text(encoding="utf-8"))
+		self.assertEqual(self.records(), registry)
+		self.master("copy-prewarm", "unused", "../bad", expected=2)
+		self.assertEqual(self.records(), registry)
+
+	def test_release_check(self):
+		"""Release checks use local metadata and a simulated read-only Git command."""
+		self.config()
+		self.master("version")
+		root = self.root / "release"
+		(root / "session-master-kit").mkdir(parents=True)
+		for path in ("VERSION", "session-master-kit/VERSION"):
+			(root / path).write_text("2.3.4\n", encoding="utf-8")
+		(root / "README.md").write_text("**Version 2.3.4**\n", encoding="utf-8")
+		(root / "CHANGELOG.md").write_text("## Unreleased\n\n## 2.3.4 - 2026-01-01\n", encoding="utf-8")
+		(root / "notes.txt").write_text("Private fixture phrase\n", encoding="utf-8")
+		clean = SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+		listing = SimpleNamespace(returncode=0, stdout=b"notes.txt\0", stderr=b"")
+		with patch("subprocess.run", side_effect=[clean, clean, listing]) as git:
+			result = self.master("release-check", root, "--forbid", "unrelated")
+			self.assertIn("PASS forbidden terms", result.stdout)
+			self.assertEqual(git.call_count, 3)
+			self.assertEqual(git.call_args_list[0].args[0][:3], ["git", "diff", "--check"])
+			self.assertEqual(git.call_args_list[1].args[0][-1], "--cached")
+		with patch("subprocess.run", side_effect=[clean, clean, listing]):
+			result = self.master("release-check", root, "--forbid", "private FIXTURE", expected=1)
+			self.assertIn("notes.txt:1", result.stdout)
+		(root / "session-master-kit/VERSION").write_text("2.3.3\n", encoding="utf-8")
+		(root / "README.md").write_text("**Version 2.3.3**\n", encoding="utf-8")
+		(root / "CHANGELOG.md").write_text("## 2.3.3 - 2026-01-01\n", encoding="utf-8")
+		dirty = SimpleNamespace(returncode=2, stdout=b"trailing whitespace\n", stderr=b"")
+		with patch("subprocess.run", side_effect=[dirty, clean]):
+			result = self.master("release-check", root, expected=1)
+			for label in ("VERSION matches", "README.md version", "CHANGELOG.md heading", "git diff --check"):
+				self.assertIn("FAIL " + label, result.stdout)
+		with patch("subprocess.run", side_effect=FileNotFoundError):
+			result = self.master("release-check", root, expected=1)
+			self.assertIn("SKIP Git checks", result.stdout)
+
 	def test_auto_by_task_category_and_no_copy_override(self):
 		"""Check that the configured task category triggers copying and the no-copy option overrides it."""
 		self.config(brief={"auto_copy_kinds": ["code"]}, copies={"source": str(self.source)})
@@ -202,7 +257,7 @@ class BriefCopy(unittest.TestCase):
 	def test_check_and_launch_warn_without_rejecting_ready_brief(self):
 		"""Check that brief checks and launch warn about unsafe instructions and that launch still registers the brief."""
 		target = self.root / "ready.md"
-		target.write_text("Read docs/hard-rules.md first.\nStatus file: docs/agent-status/check.md\nMODEL: mid\n"
+		target.write_text("Read docs/hard-rules.md first.\nStatus file: docs/agent-status/check.md\nMODEL: mid\nSTOP AFTER: targeted checks.\n"
 		                  f"6. ENV: WORK DIR {self.work} (full job name; the master creates it before launch;\n"
 		                  "COPY: `missing folder`\nRun `git -C \"some folder\" clone example`.\n"
 		                  "```sh\ngit diff --output=out\ngit branch --show-current\n```\n"

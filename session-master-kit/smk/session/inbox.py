@@ -1,5 +1,6 @@
 """The master inbox: posts, cursor, acknowledge and collapse."""
 import base64
+import glob
 import hashlib
 import json
 import os
@@ -24,7 +25,7 @@ ANSWER_REMINDER_REPEAT_SECONDS = 6 * 60 * 60
 
 
 def _offset():
-	"""Number of archived posts. Unread posts are contiguous above the physical cursor plus this offset."""
+	"""Number of archived posts, added to the physical cursor when reporting its position."""
 	try:
 		with locking._open_retry(master_lock.INBOX + ".offset") as f:
 			value = int(f.read())
@@ -182,10 +183,26 @@ def read_inbox(locked=False, dry_run=False):
 	return posts, _cursor()
 
 
-def post(sender, text, to=None, quiet=False, project_id=None, answer_id=None):
+def _answer_post_id(answer_id):
+	"""Find an existing answer post under GUARD, including acknowledged and archived posts."""
+	posts, _ = read_inbox(locked=True)
+	for post in posts:
+		if post.get("answer_id") == answer_id:
+			return post["inbox_id"]
+	folder = os.path.join(os.path.dirname(master_lock.INBOX), "archive")
+	sf = PC.state_files()
+	for path in glob.iglob(os.path.join(glob.escape(folder), "master-inbox-*.jsonl")):
+		for _, post, _ in sf.read_jsonl(path, sf.is_object, errors="replace"):
+			if post and post.get("answer_id") == answer_id:
+				return post["inbox_id"]
+	return None
+
+
+def post(sender, text, to=None, quiet=False, project_id=None, answer_id=None, owner=None):
 	"""Append a post from SENDER (optionally addressed TO a session) to the inbox and print the follow-up hint; return its number.
 
-	The hint names the master to message, or says the poster is the master (nothing to forward). QUIET suppresses the hint."""
+	The hint names the master to message, or says the poster is the master (nothing to forward). QUIET suppresses the hint.
+	ANSWER_ID makes answer delivery idempotent, returning the number of an existing post on retry."""
 	os.makedirs(os.path.dirname(master_lock.INBOX), exist_ok=True)
 	entry = {"ts": timefmt.format_local(), "from": sender, "pid": processes.session_pid(), "text": text}
 	entry["project_id"] = project_id or ((home.PROJECTS.selected or running.agent_project(sender) or home.PROJECTS.current()) if home.PROJECTS else "home")
@@ -198,13 +215,19 @@ def post(sender, text, to=None, quiet=False, project_id=None, answer_id=None):
 		entry["answer_id"] = answer_id
 	with open(master_lock.GUARD, "a+") as g:
 		locking.lock_ex(g)
+		if owner is not None:
+			entry["fence"] = master_lock.verify_owner_fence(owner)["fence_token"]
 		recover_archive(locked=True)
+		if answer_id:
+			existing = _answer_post_id(answer_id)
+			if existing is not None:
+				return existing
 		offset = _offset()
 		PC.state_files().append_jsonl(master_lock.INBOX, [entry], ensure_ascii=False)	# a cut last line (writer killed mid-append) does not swallow this post
 		with open(master_lock.INBOX, "rb") as cf:	# bytes: one invalid UTF-8 byte must not fail the post after it is stored
 			n = offset + sum(1 for line in cf if line.strip())
 	try:
-		lock = master_lock.live_lock()
+		lock = master_lock.read_lock() if owner is not None else master_lock.live_lock()
 	except OSError:	# the post is stored: a busy lock must not make the caller post it again
 		lock = master_lock.read_lock()
 	if not quiet:
@@ -252,7 +275,7 @@ def inbox_collapse(unread, full=False, lock=None):
 def inbox(recipient=None, full=False):
 	"""Print the unread inbox posts (optionally only those for RECIPIENT; FULL shows whole texts)."""
 	posts, cur = read_inbox()
-	unread = [(p["inbox_id"], p) for p in posts[cur:]]
+	unread = [(p["inbox_id"], p) for p in posts[cur:] if not p.get("handled")]
 	if recipient:
 		unread = [(i, e) for i, e in unread if e.get("to") == recipient]
 	own, lines = inbox_collapse(unread, full, master_lock.read_lock())
@@ -266,6 +289,54 @@ def inbox(recipient=None, full=False):
 	print(home.msg("inbox_act", n=posts[-1]["inbox_id"]))
 
 
+def _advance_handled(posts, cur):
+	"""Extend a contiguous acknowledgement through individually handled posts."""
+	while cur < len(posts) and posts[cur].get("handled"):
+		cur += 1
+	return cur
+
+
+def ack_matching(sender, ref, locked=False):
+	"""Acknowledge matching notices after a successful master action, preserving other unread posts and their numbers."""
+	if os.environ.get("SESSION_MASTER_DASHBOARD_WRITE") or not os.path.exists(master_lock.INBOX):
+		return
+	try:
+		if not locked:
+			with open(master_lock.GUARD, "a+") as g:
+				locking.lock_ex(g)
+				return ack_matching(sender, ref, locked=True)
+		if master_lock.master_blocks(processes.session_pid(), locked=True):
+			return
+		recover_archive(locked=True)
+		sf = PC.state_files()
+		rows = sf.read_jsonl(master_lock.INBOX, sf.is_object)
+		posts = [p or {} for _, p, _ in rows]
+		cur = max(0, min(_cursor(), len(posts)))
+		updated = []
+		changed = False
+		for i, (_, p, raw) in enumerate(rows):
+			if i >= cur and p and p.get("from") == sender and not p.get("handled") and not p.get("answer_id"):
+				body = str(p.get("text", ""))
+				primary = re.match(r"(?:Author question |Answer for |Picture review for |Question )?(Q\d+)\b", body) if sender == "dashboard" else None
+				refs = {primary[1]} if primary else set(re.findall(r"\b" + ref[0] + r"\d+\b", body))
+				if ref in refs:
+					previous = p.get("handled_refs")
+					handled = {r for r in previous if isinstance(r, str)} if isinstance(previous, list) else set()
+					handled.add(ref)
+					p["handled_refs"] = sorted(handled)
+					p["handled"] = refs <= handled
+					posts[i] = p
+					raw, changed = p, True
+			updated.append(raw)
+		if changed:
+			sf.rewrite_jsonl(master_lock.INBOX, updated, ensure_ascii=False)
+		end = _advance_handled(posts, cur)
+		if end != cur:
+			P.write_atomic(master_lock.CURSOR, str(end))
+	except (OSError, KitError) as ex:
+		print(f"Inbox auto-ack unavailable: {ex}", file=sys.stderr)
+
+
 def ack(n):
 	"""Advance the inbox read cursor to post number `n` (never backwards, never past the last post); master only."""
 	os.makedirs(os.path.dirname(master_lock.GUARD), exist_ok=True)
@@ -277,6 +348,6 @@ def ack(n):
 			raise KitError(f"BLOCKED (master lock): inbox ack is master-only. Master is {owner}.")
 		posts, cur = read_inbox(locked=True)
 		offset = _offset()
-		cur = max(cur, min(n - offset, len(posts)))
+		cur = _advance_handled(posts, max(cur, min(n - offset, len(posts))))
 		P.write_atomic(master_lock.CURSOR, str(cur))	# 10.8.1: fsync + replace_retry
-	print(f"handled up to #{cur + offset}; unread {len(posts) - cur}")
+	print(f"handled up to #{cur + offset}; unread {sum(not p.get('handled') for p in posts[cur:])}")

@@ -83,7 +83,7 @@ class LoopCheck(unittest.TestCase):
 	def test_installed_command(self):
 		"""Check: installed command."""
 		result = subprocess.run([sys.executable, "-IB", str(kit / "master.py"), "task-loop-check", "--help"],
-		                        cwd=kit.parent, env={"SESSION_MASTER_DIR": str(self.root)},
+		                        cwd=kit.parent, env={"SESSION_MASTER_DIR": str(self.root), "HOME": str(self.root), "USERPROFILE": str(self.root)},
 		                        capture_output=True, text=True, timeout=10)
 		self.assertEqual(result.returncode, 0, result.stderr)
 		self.assertIn("task-loop-check [--pause | --resume]", result.stderr + result.stdout)

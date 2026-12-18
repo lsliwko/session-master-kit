@@ -1,4 +1,5 @@
 """Handlers of the commands about agents and processes: registry, briefs, results, closing, archive, copies."""
+import os
 import sys
 
 from smk.agents import briefs
@@ -7,12 +8,15 @@ from smk.agents import hints
 from smk.agents import overview
 from smk.agents import registry
 from smk.agents import results
+from smk.agents import status_files
 from smk.agents import workdirs
 from smk.base.flat import submod as _submod
 from smk.cli import checks
 from smk.cli import options
 from smk.cli import table
 from smk.session import home
+from smk.session import master_lock
+from smk.session import processes
 
 
 def cmd_proc_add(name, a):
@@ -33,10 +37,14 @@ def cmd_agent_add(name, a):
 	if not (len(a) in (6, 8) and a[0] == "--from" and a[4] == "--status" and (len(a) == 6 or a[6] == "--task")):
 		return table.NO_MATCH
 	workdirs.check_job_name(a[2])
+	status = status_files.clean_status_path(a[5])
+	root = _submod("copies").copy_path(a[2]) or os.environ.get("AGENT_ROOT")
+	if not status_files.copy_status_path(a[2], root, status):
+		status = status_files.validate_status(status, a[2])
 	tasks = _submod("ledger").parse_tasks(a[7]) if len(a) == 8 else None	# 10.2.0
 	overview.load_warnings(skip_agent=a[2])
 	wdir = workdirs.make_work_dir(a[2], wd_opts.pop("work_dir"), wd_opts.pop("no_work_dir"))
-	registry.agent_add(a[1], a[2], a[3], a[5], tasks=tasks, work_dir=wdir, **wd_opts)
+	registry.agent_add(a[1], a[2], a[3], status, tasks=tasks, work_dir=wdir, **wd_opts)
 	if wdir:
 		print(f"work dir: {wdir}")
 
@@ -145,11 +153,19 @@ def cmd_code_agents(name, args):
 		print("%s %s %s" % (a, k, ", ".join(n)))
 
 
+def status_all(full=False):
+	"""Print the live master's model warning and the agent status overview."""
+	lock = master_lock.read_lock()
+	if processes.owner_state(lock) == "alive":
+		_submod("maintenance").master_model_warning_line(lock)
+	overview.status_all(full=full)
+
+
 def cmd_status_all(name, args):
 	"""status-all [--full]: agents that need attention, blocked tasks, unhandled answers, counts of reports."""
 	if args not in ([], ["--full"]):
 		sys.exit("usage: master.py status-all [--full]")
-	overview.status_all(full=bool(args))
+	status_all(full=bool(args))
 
 
 def cmd_archive(name, args):
@@ -212,6 +228,14 @@ def cmd_copies(name, args):
 	sys.exit(_submod("copies").cli(name, args))
 
 
+def cmd_copy_prewarm(name, args):
+	"""copy-prewarm JOB... [--source DIR]: prepare the copies that brief --copy will reuse."""
+	source = options._opt(args, "--source")
+	if not args or any(a.startswith("-") for a in args):
+		return table.NO_MATCH
+	briefs.copy_prewarm(args, source)
+
+
 def cmd_brief(name, args):
 	"""brief JOB [options] | brief JOB --continue [options]: write the brief skeleton of a job and register it."""
 	if not args or args[0].startswith("-"):
@@ -232,6 +256,12 @@ def cmd_brief(name, args):
 	successor = "--continue" in args
 	args = [x for x in args if x not in ("--register-only", "--no-work-dir", "--continue")]
 	wd_opt = options._opt(args, "--work-dir")
+	if "--out" in args and "--write" in args:
+		sys.exit("--out and --write exclude each other")
+	if "--out" in args:
+		if checks._opt_value_missing(args, "--out", lambda v: bool(v) and not v.startswith("--")):
+			sys.exit("--out requires a file path")
+		args[args.index("--out")] = "--write"
 	write = options._opt(args, "--write")
 	if register_only and write:
 		sys.exit("--register-only and --write exclude each other")

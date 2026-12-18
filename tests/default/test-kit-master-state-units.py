@@ -320,8 +320,31 @@ class WorkSweep(unittest.TestCase):
 		from smk.agents import status_files
 		path = self.status.as_posix()
 		self.assertEqual(status_files.status_res()[0].search("STATUS FILE: {" + path + "}")[1], path)
-		quiet(M.agent_add, "boss", "follow-up", "work", "(`" + path + "`)", me=HOLDER.pid, quiet=True)
+		quiet(M.agent_add, "boss", "follow-up", "work", " ( `" + path + "` ). ", me=HOLDER.pid, quiet=True)
 		self.assertEqual(M.read_procs()[0]["status"], path)
+		self.status.write_text("STATUS: DONE\n", encoding="utf-8")
+		self.assertEqual(M.agent_state(M.read_procs()[0]), "DONE")
+
+	def test_invalid_status_registration(self):
+		"""Invalid reports cannot replace a registry entry. Missing reports may be registered before work starts."""
+		from smk.base.errors import KitError
+		before = M.read_procs()
+		directory = self.status.parent / "directory.md"
+		directory.mkdir()
+		self.addCleanup(directory.rmdir)
+		for path in ("", "docs/agent-status/wrong.txt", "docs/agent-status/wrong.md.bak", "../outside.md",
+		             os.path.join(TMP, "outside.md"), "docs/agent-status/invalid\0.md", str(directory)):
+			with self.subTest(path=path), self.assertRaises(KitError):
+				quiet(M.agent_add, "boss", "follow-up", "work", path, me=HOLDER.pid, quiet=True)
+			self.assertEqual(M.read_procs(), before)
+		path = "docs/agent-status/new report.md"
+		quiet(M.agent_add, "boss", "new", "work", "[ `" + path + "` ];", me=HOLDER.pid, quiet=True)
+		self.assertEqual(M.read_procs()[-1]["status"], path)
+		self.assertEqual(M.agent_state(M.read_procs()[-1]), "UNKNOWN")
+		with patch.dict(M.TOOLING, status_dir=str(self.root)):
+			path = (self.root / "external.md").as_posix()
+			quiet(M.agent_add, "boss", "external", "work", "(" + path + ")", me=HOLDER.pid, quiet=True)
+			self.assertEqual(M.read_procs()[-1]["status"], path)
 
 	def test_loop_event(self):
 		"""The host accepts the event and a disabled maintenance schedule still emits it."""
@@ -341,6 +364,7 @@ class WorkSweep(unittest.TestCase):
 			                     ("blocked", "BLOCKED"), ("live", "DONE"), ("kept", "PARTIAL"), ("quiet", "")):
 				path = status(name, "STATUS: " + marker if marker else "started", age=0 if name == "recent" else 100000)
 				rows.append(dict(kind="agent", agent=name, status="(" + path + ")" if name == "repair" else path,
+				                 pid=HOLDER.pid, lstart=M.proc_start_time(HOLDER.pid),
 				                 worker_pid=os.getpid() if name == "live" else None, ended="old" if name == "quiet" else None))
 			M.write_procs(rows)
 			with patch.dict(M.CONFIG, maintenance={"agents": {"keep": ["kept"]}}):
@@ -359,12 +383,34 @@ class WorkSweep(unittest.TestCase):
 			self.assertEqual(new[2:6], rows[2:6])
 			self.assertEqual(new[6]["held"], "quiet")
 
+	def test_completion_activity(self):
+		"""Only job-specific process identities and command paths indicate activity."""
+		from smk.session import processes
+		from smk.upkeep import agent_completion
+		entry = dict(pid=HOLDER.pid, lstart="owner-start", work_dir=str(self.work),
+		             status=str(self.status), brief_path=str(self.root / "brief.md"))
+		with patch.object(processes, "owner_state") as state:
+			self.assertFalse(agent_completion.active(entry, "unrelated"))
+			state.assert_not_called()
+			for path in (entry["work_dir"], entry["status"], entry["brief_path"]):
+				self.assertTrue(agent_completion.active(entry, 'worker "' + path + '"'))
+			state.assert_not_called()
+			for prefix in ("worker_", "launcher_"):
+				job = dict(entry, **{prefix + "pid": 123, prefix + "lstart": "job-start"})
+				for identity in ("alive", "unknown", "dead"):
+					with self.subTest(prefix=prefix, identity=identity):
+						state.reset_mock()
+						state.return_value = identity
+						self.assertEqual(agent_completion.active(job, "unrelated"), identity != "dead")
+						state.assert_called_once_with(dict(pid=123, lstart="job-start"))
+
 	def test_handoff_chain(self):
 		"""An explicit successor protects the archived predecessor until its last branch finishes."""
 		self.status.write_text("STATUS: HANDOFF\n")
 		os.utime(self.status, (1, 1))
 		child = dict(kind="agent", agent="child", status=status("child", ""), continues=[str(self.status)])
-		M.write_procs([dict(kind="agent", agent="follow-up", status=str(self.status)), child])
+		M.write_procs([dict(kind="agent", agent="follow-up", status=str(self.status),
+		                    pid=HOLDER.pid, lstart=M.proc_start_time(HOLDER.pid)), child])
 		with patch.object(M.PC, "list_processes", return_value=[dict(cmd="unrelated")]):
 			M._submod("maintenance").part_agents({}, False, time.time())
 			self.assertEqual(M.read_procs()[0]["held"], "handoff")

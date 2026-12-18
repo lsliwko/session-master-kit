@@ -10,7 +10,7 @@ from smk.session.home import P
 from smk.base.flat import submod as _submod
 
 
-CONTEXT_TUNE_USAGE = ("usage: master.py context-tune [--json] [--dry-run] [--ledger FILE] [--apply MODEL] [--apply-claude [--settings FILE]]\n"
+CONTEXT_TUNE_USAGE = ("usage: master.py context-tune [--json] [--dry-run] [--ledger FILE] [--apply MODEL] [--apply-claude | --apply-gemini] [--settings FILE]\n"
                       "       master.py context-tune --history [N] [--model MODEL] [--json]\n")
 
 
@@ -97,21 +97,31 @@ def context_tune_cmd(args):
 	<state>/context-limits.json plus one history line per model unless --dry-run. --history [N] prints the newest N history lines
 	and the recommendation trend instead. The tuning only recommends: `--apply MODEL` makes the recommended hard and soft limit of MODEL its active
 	limit (also when the tuning is off; a native Claude window that is already set in the settings file moves with it). --apply-claude also writes `modelSettings.<model>.autoCompactWindow` for the Claude models into the Claude
-	settings file (default: main_context.auto_compact.claude_settings, else .claude/settings.local.json).
+	settings file (default: main_context.auto_compact.claude_settings, else .claude/settings.local.json). --apply-gemini writes
+	model.compressionThreshold (default: main_context.auto_compact.gemini_settings, else .gemini/settings.json).
 	Returns the exit code (2 = bad arguments or unwritable settings file).
 	"""
 	T = _submod("context_tuning")
-	known = ("--json", "--dry-run", "--apply", "--apply-claude", "--ledger", "--settings", "--history", "--model")
+	known = ("--json", "--dry-run", "--apply", "--apply-claude", "--apply-gemini", "--ledger", "--settings", "--history", "--model")
 	bad = [a for i, a in enumerate(args) if a.startswith("-") and a not in known]
 	if bad:
 		sys.stderr.write(CONTEXT_TUNE_USAGE + "  unknown option: %s\n" % bad[0])
 		return 2
 	if "--history" in args:
 		return _context_tune_history(T, args)
+	if "--apply-claude" in args and "--apply-gemini" in args:
+		sys.stderr.write(CONTEXT_TUNE_USAGE + "  select one provider to apply\n")
+		return 2
 	dry = "--dry-run" in args
 	main_cfg = home.CONFIG.get("main_context") if isinstance(home.CONFIG.get("main_context"), dict) else {}
 	ledger = options._opt(args, "--ledger")
 	apply_model = options._opt(args, "--apply", usage=CONTEXT_TUNE_USAGE)
+	gemini_target = None
+	if "--apply-gemini" in args:
+		gemini_target = options._opt(args, "--settings", usage=CONTEXT_TUNE_USAGE)
+		if gemini_target and gemini_target.startswith("--"):
+			sys.stderr.write(CONTEXT_TUNE_USAGE + "  missing: a value after --settings\n")
+			return 2
 	doc = T.run_tune(home.STATE, home.CONFIG, P, ledger=ledger, save=not dry)
 	if "--json" in args:
 		print(json.dumps(doc, indent=1, sort_keys=True))
@@ -176,4 +186,19 @@ def context_tune_cmd(args):
 			print("apply-claude: %s autoCompactWindow %s -> %d%s" % (model, old if old is not None else "unset", new, " (dry run)" if dry else ""))
 		if windows and not changes:
 			print("apply-claude: %s already up to date" % path)
+	if "--apply-gemini" in args:
+		target = os.path.expanduser(gemini_target or T.compact_config(main_cfg)["gemini_settings"] or P.provider("gemini").COMPACT_SETTINGS_FILE)
+		path = target if os.path.isabs(target) else os.path.join(home.PROJECT, target)
+		windows = T.gemini_windows(doc, home.CONFIG, P.saved_settings(home.STATE, home.CONFIG))
+		try:
+			changes = T.apply_gemini_windows(path, windows, P.write_atomic, dry_run=dry)
+		except (OSError, ValueError) as ex:
+			sys.stderr.write("context-tune: %s not changed: %s\n" % (path, ex))
+			return 2
+		if not windows:
+			print("apply-gemini: no Gemini model with a known context window in the statistics yet; nothing written")
+		for model, old, new in changes:
+			print("apply-gemini: %s compressionThreshold %s -> %s%s" % (model, old if old is not None else "unset", new, " (dry run)" if dry else ""))
+		if windows and not changes:
+			print("apply-gemini: %s already up to date" % path)
 	return 0

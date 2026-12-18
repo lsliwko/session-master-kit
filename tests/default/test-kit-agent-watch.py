@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 import warnings
+from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
@@ -50,10 +51,8 @@ class Fx(unittest.TestCase):
 		os.makedirs(os.path.join(self.P, "docs", "agent-status"))
 		tkit.copy_kit(os.path.join(self.P, "session-master-kit"), KIT, skip=(".git", "__pycache__", ".DS_Store", "briefs", "plugins", ".state", "session-master-config.json", ))
 		self.state = os.path.join(self.T, "state")
-		self.env = dict(os.environ, CLAUDE_PROJECT_DIR=self.P, SESSION_MASTER_PROJECT_DIR=self.P, CLAUDE_MASTER_DIR=self.state, CLAUDE_RAG_DIR=self.state,
-		                CLAUDE_SESSION_PID=str(os.getppid()), MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", PYTHONIOENCODING="utf-8")
-		for k in ("MASTER_NO_PLUGINS", "SESSION_MASTER_PROVIDER", "MASTER_LEDGER_FILE", "MASTER_TASKS_FILE", "MASTER_QUESTIONS_FILE", "MASTER_PROJECT_ONLY"):
-			self.env.pop(k, None)
+		self.env = tkit.fixture_env(self.T, CLAUDE_PROJECT_DIR=self.P, SESSION_MASTER_PROJECT_DIR=self.P, CLAUDE_MASTER_DIR=self.state, CLAUDE_RAG_DIR=self.state,
+		                            CLAUDE_SESSION_PID=str(os.getppid()), MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", PYTHONIOENCODING="utf-8")
 		self.M = os.path.join(self.P, "session-master-kit", "master.py")
 
 	def run_k(self, *args, stdin=None):
@@ -97,6 +96,35 @@ class TestWatchdogLiveSigns(Fx):
 		rc, out = self.run_k("prompt-hook", stdin=PAYLOAD)
 		self.assertIn("WATCHDOG", out)
 		self.assertIn("quietjob", out)
+
+	def test_overrun_reports_deepest_child_even_with_fresh_status(self):
+		"""Use a synthetic process tree and old registration, without a real long-running child."""
+		self.stalled_agent("longworker")
+		self.status("longworker", ["working"])
+		reg = os.path.join(self.state, "procs.json")
+		entries = json.loads(open(reg).read())
+		entries[0].update(worker_pid=10001, worker_lstart="worker")
+		put_json(reg, entries)
+		rows = [
+			dict(pid=10001, ppid=1, start="worker", age=2800, cmd="provider"),
+			dict(pid=10002, ppid=10001, start="shell", age=2790, cmd="bash tests.sh"),
+			dict(pid=10003, ppid=10002, start="test", age=2701, cmd="python3 tests/run-parallel.py"),
+			dict(pid=10004, ppid=1, start="other", age=5000, cmd="unrelated process"),
+		]
+		def check():
+			"""Load the real watchdog in the fixture, then substitute the process table."""
+			tkit.load_path("watchdog_master", self.M, register=True)
+			from smk.agents import overview
+			with mock.patch.object(overview.PC, "list_processes", return_value=rows):
+				for state in ("RUNNING", "WAITING", "FINISHING"):
+					with mock.patch.object(overview.registry, "agent_state", return_value=state):
+						lines = overview.watchdog_lines(mark=False)
+					self.assertEqual(len(lines), 1, lines)
+					self.assertIn(">45m", lines[0])
+					self.assertIn("python3 tests/run-parallel.py", lines[0])
+					self.assertNotIn("unrelated", lines[0])
+		result = fixture_cli.run([sys.executable, "-I", self.M], cwd=self.P, env=self.env, entry=check, capture_output=True, text=True)
+		self.assertEqual(result.returncode, 0, result.stderr)
 
 	def test_snooze_silences_only_linked_quiet_agents(self):
 		"""The prompt hook still reports other quiet agents, and resumes on a progress state change."""

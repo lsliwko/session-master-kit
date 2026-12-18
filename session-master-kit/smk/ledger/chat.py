@@ -23,7 +23,15 @@ def reply_hint(n, thread):
 def pending_questions():
 	"""Pending master turns survive inbox acknowledgement and a change of master."""
 	events = store.ledger_events(False)
-	hints = [reply_hint(n, t) for n, t in replay.question_threads(events).items() if t["turn"] == "master"]
+	hints = []
+	for n, thread in replay.question_threads(events).items():
+		if thread["turn"] != "master":
+			continue
+		latest = next((m["text"] for m in reversed(thread["messages"]) if m["side"] == "author"), "")
+		preview = " ".join(latest.split())
+		if len(preview) > 400:
+			preview = preview[:397] + "..."
+		hints.append(reply_hint(n, thread) + f" — author: {preview}")
 	return hints + host.message_reminders(events)
 
 

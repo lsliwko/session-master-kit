@@ -39,7 +39,7 @@ def patch_task(_ctx, body, tid):
 
 
 def post_task_action(_ctx, body, tid, action):
-	"""Start, pause, resume, prioritize, reopen, close or block an open task on a question."""
+	"""Start, pause, resume, prioritize, approve, reopen, close or block a task."""
 	if action == "reopen":
 		task, is_open = api_reads._find_task(api_core._live_snapshot(), tid)
 		if is_open:
@@ -56,6 +56,10 @@ def post_task_action(_ctx, body, tid, action):
 		return api_core._result(*actions_tasks._prioritize_task(n))
 	if action in ("pause", "resume"):
 		return api_core._result(*actions_tasks._pause_task(n, resume=action == "resume"))
+	if action == "approve-close":
+		if body:
+			raise api_core.ApiError(400, "bad_request", "approval requires an empty body")
+		return api_core._result(*actions_tasks._close_task(n, outcome="done", result="Approved from dashboard"))
 	if action == "block-on-question":
 		if set(body) == {"question_id"}:
 			qid = api_core._parse_id(body["question_id"], "Q")
@@ -72,6 +76,25 @@ def post_task_action(_ctx, body, tid, action):
 	if outcome not in api_core.TASK_OUTCOMES:
 		raise api_core.ApiError(400, "bad_request", "outcome must be one of " + ", ".join(api_core.TASK_OUTCOMES))
 	return api_core._result(*actions_tasks._close_task(n, outcome=outcome, result=body.get("result") or ""))
+
+
+def post_worker_action(_ctx, body, wid, action):
+	"""Send a pause or continue request through the worker controller's record."""
+	from smk.workers import records
+	if body or not re.fullmatch(r"[0-9a-f]{16}", wid):
+		raise api_core.ApiError(400, "bad_request", "expected a worker ID and an empty body")
+	store = records.Records(shared.M)
+	try:
+		try:
+			store.read(wid)
+		except ValueError:
+			raise api_core.ApiError(404, "not_found", "unknown worker")
+		store.control(wid, "run" if action == "continue" else "pause")
+	except ValueError as ex:
+		raise api_core.ApiError(409, "conflict", str(ex))
+	except OSError:
+		raise api_core.ApiError(503, "unavailable", "worker state unavailable")
+	return 202, {"worker_id": wid, "message": ("Resume" if action == "continue" else "Pause") + " requested"}
 
 
 def post_question(_ctx, body):

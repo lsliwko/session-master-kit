@@ -162,5 +162,7 @@ def dashboard(master):
 	for r in rows:
 		item = {k: r[k] for k in ("id", "label", "task", "state", "heartbeat")}
 		item["device"] = config.get(r["device"], {}).get("label") or r["device"]
+		if r["state"] not in TERMINAL and r["want"] != "stop" and r["device"] not in holds:
+			item["action"] = "pause" if r["want"] == "run" else "continue"
 		grouped.setdefault((r["job"], r["run_id"]), []).append(item)
 	return grouped, capacity

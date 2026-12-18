@@ -95,7 +95,7 @@ def path_template(text, start):
 	return "".join(parts).split("?", 1)[0]
 
 
-SAMPLES = ("1", "start", "close", "answer", "MI-1", "a.sqlite", "name")
+SAMPLES = ("1", "start", "close", "answer", "pause", "MI-1", "a.sqlite", "name")
 calls = [(m.group(1), path_template(m.group(0) + (APP + PAGE)[m.end():], len(m.group(0))))
          for m in re.finditer(r"\b(?:api|act|submitModal)\(\s*'(GET|POST|PUT|PATCH|DELETE)',\s*", APP + PAGE)]
 ok(len(calls) >= 20, "page API calls found (%d)" % len(calls))
@@ -105,6 +105,14 @@ for verb, tpl in calls:
 	              ([()] if not holes else ([(a,) for a in SAMPLES] if holes == 1 else [(a, b) for a in SAMPLES for b in SAMPLES]))]
 	hit = any(v == verb and re.fullmatch(p, c) for v, p in routes for c in candidates)
 	ok(hit, "page call %s %s has a v2 route" % (verb, tpl))
+
+approve_buttons = re.findall(r'<button\b[^>]*>Approve &amp; Close</button>', PAGE)
+ok(len(approve_buttons) == 2 and all("approve-close" in b and 'title="Approve and mark task done"' in b and ':disabled="busy"' in b for b in approve_buttons)
+   and "can(t,'approve-close')" in PAGE and "can(modal.task,'approve-close')" in PAGE, "review approval buttons in task row and detail have tooltips and use the allowed action")
+ok(PAGE.count('title="Tasks awaiting review approval"') == 2 and PAGE.count("'Ready-to-merge: '") == 2
+   and "readyToMerge: tasks ? tasks.ready_to_merge : null" in APP, "overview and tasks header show the live review count with tooltips")
+ok('@click="workerAction(w)"' in PAGE and 'x-show="w.action"' in PAGE and ':title="w.action === \'pause\' ? \'Pause worker\' : \'Resume worker\'"' in PAGE
+   and "'/workers/' + w.id + '/' + w.action" in APP, "worker pause and resume use the controller action and tooltips")
 
 # --- static: client behaviour that the API alone cannot show
 questions = PAGE.split('data-panel="questions"', 1)[1].split('data-panel="notes"', 1)[0]

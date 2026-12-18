@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
@@ -66,8 +67,12 @@ def test_prerelease_marks_row_done_and_resume_reopens():
 	TP.register(Api())
 	TP._init_db(conn)
 	TP.upsert_task_progress(conn, 7, state="in_progress", actor="agent")
+	with open(os.environ["MASTER_TASKS_FILE"], "w", encoding="utf-8") as tasks:
+		tasks.write("## Open\n### T7 | task\n- Status: DONE, PRE-RELEASE\n## Done\n")
 	handlers["ledger_event"]({"kind": "t", "id": 7, "type": "prerelease"})
 	assert TP._get_row(conn, 7)["state"] == "done"
+	with open(os.environ["MASTER_TASKS_FILE"], "w", encoding="utf-8") as tasks:
+		tasks.write("## Open\n### T7 | task\n- Status: open\n## Done\n")
 	handlers["ledger_event"]({"kind": "t", "id": 7, "type": "resume"})
 	assert TP._get_row(conn, 7)["state"] == "idle"
 
@@ -111,6 +116,31 @@ def test_procs_capped_and_done_without_status_flagged():
 	assert ("live", "UNKNOWN") in names, names[-5:]
 	assert ("old 0", "DONE") not in names
 	assert ("x", "DONE") in names and "missing-outcome" in snap["procs"][-1]["drift"], names[-3:]
+
+
+def test_agent_reported_outcomes():
+	"""The Processes data preserves report outcomes for completed agents and handoffs."""
+	D = _load("dashfixc_dash", "session-master-kit/dashboard.py")
+	D.M = M
+	entries, expected = [], {}
+	for outcome in ("FAILED", "BLOCKED", "HANDOFF", "PARTIAL", "DONE"):
+		for index, form in enumerate(("STATUS: %s", "STATUS: %s: details", "**STATUS: %s**")):
+			for run, fields in enumerate((dict(done=True), dict(worker_exit="now"), {})):
+				name = "%s-%d-%d" % (outcome, index, run)
+				status = os.path.join(TMP, name + ".md")
+				with open(status, "wb") as f:
+					f.write((form % outcome + "\r\nTOKENS: 9\r\n").encode())
+				entries.append(dict(kind="agent", agent=name, status=status, **fields))
+				expected[name] = outcome
+	status = os.path.join(TMP, "restarted.md")
+	with open(status, "w", encoding="utf-8") as f:
+		f.write("STATUS: FAILED last run\nFollow-up started\nSTATUS: RUNNING\n")
+	entries.append(dict(kind="agent", agent="restarted", status=status, worker_pid=123, worker_lstart="known-start"))
+	expected["restarted"] = "RUNNING"
+	with patch.object(M, "read_procs", return_value=entries), patch.object(M, "owner_state", return_value="alive"):
+		live = D._collect_live()
+	assert {row["name"]: row["state"] for row in live["procs"]} == expected, live["procs"]
+	assert list(live["_agents"]) == ["restarted"], live["_agents"]
 
 
 if __name__ == "__main__":

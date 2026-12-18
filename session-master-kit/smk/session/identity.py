@@ -6,6 +6,11 @@ import sys
 from smk.base import platform_compat as PC
 
 
+def normalize_session_id(value):
+	"""Return an opaque, safe CLI session identifier, preserving its case, or None."""
+	return value if isinstance(value, str) and re.fullmatch(r"[\w][\w-]*", value) else None
+
+
 def process_identity(pid, role, project):
 	"""Capture a fresh process start token. Never promote an incomplete observation to ownership."""
 	if type(pid) is not int or pid <= 1:

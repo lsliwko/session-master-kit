@@ -29,7 +29,7 @@ ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].sta
 KIT = os.path.join(ROOT, "session-master-kit")
 # Variables a live host session sets: cleared so the kit copy never resolves the caller's project or session.
 _ENV_DROP_PREFIXES = ("SESSION_MASTER_", "CLAUDE_", "CODEX_", "GEMINI_", "ANTIGRAVITY_", "CURSOR_", "WINDSURF_", "CLINE_",
-                      "OPENCODE_", "AIDER_", "COPILOT_", "KIRO_", "OLLAMA_", "MASTER_")
+                      "OPENCODE_", "AIDER_", "COPILOT_", "KIRO_", "KIMI_", "OLLAMA_", "MASTER_")
 
 FAKE_PROVIDER = '''"""Test-only provider: a host named "fake"."""
 from provider_base import Provider
@@ -412,6 +412,10 @@ def test_equivalence_with_pre_split_kit():
 	finally:
 		shutil.rmtree(tmp, ignore_errors=True)
 	old, new = out["orig"], out["new"]
+	if "kimi" not in old["providers"]:
+		new["providers"] = [pid for pid in new["providers"] if pid != "kimi"]
+		for key in ("tiers", "known"):
+			new[key].pop("kimi", None)
 	for key in old:
 		if key == "helper_aliases":
 			assert all(new[key].get(k) == v for k, v in old[key].items()), (key, old[key], new[key])

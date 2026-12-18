@@ -50,6 +50,7 @@ import fnmatch
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import shlex
 import shutil
@@ -530,6 +531,49 @@ def _copy_tree(src, dst, archive, clone, need, reserve, exclude=(), allowed=None
 
 # ---- copy ----
 
+def source_head(source):
+	"""Read the current commit from local repository metadata, including packed refs and worktrees."""
+	if not source:
+		return None
+	try:
+		git_dir = Path(source) / ".git"
+		if git_dir.is_file():
+			line = git_dir.read_text(encoding="utf-8").strip()
+			if not line.startswith("gitdir:"):
+				return None
+			git_dir = git_dir.parent / line[7:].strip()
+		common_dir = git_dir
+		if (git_dir / "commondir").is_file():
+			common_dir = git_dir / (git_dir / "commondir").read_text(encoding="utf-8").strip()
+		value = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+		seen = set()
+		while value.startswith("ref: "):
+			ref = value[5:]
+			if not ref.startswith("refs/") or ".." in Path(ref).parts or ref in seen:
+				return None
+			seen.add(ref)
+			for folder in (git_dir, common_dir):
+				if (folder / ref).is_file():
+					value = (folder / ref).read_text(encoding="utf-8").strip()
+					break
+			else:
+				value = next((line.split()[0] for line in (common_dir / "packed-refs").read_text(encoding="utf-8").splitlines()
+				              if line.split()[1:] == [ref]), "")
+		return value.lower() if re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", value) else None
+	except (OSError, ValueError):
+		return None
+
+
+def source_advance_warning(job, entry):
+	"""Warn when a registered copy's source HEAD changed since its recorded base."""
+	base = entry.get("base_commit")
+	current = source_head(entry.get("source")) if base else None
+	if current and base != current:
+		return ("WARNING: copy %s source HEAD advanced from %s to %s while the copy was open. "
+		        "Review source changes before merging." % (job, base[:12], current[:12]))
+	return None
+
+
 def make_copy(job, source=None, dest=None, *, exclude=(), locked=False):
 	"""Copy the folder SOURCE into DEST for agent JOB and register it; return the exit code.
 
@@ -571,6 +615,7 @@ def make_copy(job, source=None, dest=None, *, exclude=(), locked=False):
 		return 1
 	os.makedirs(dst, exist_ok=False)
 	try:
+		base_commit = source_head(src)
 		if os.path.exists(_next_base_path(job)):
 			os.remove(_next_base_path(job))	# left by a killed refresh of an earlier copy
 		clone = _probe_clone(src, dst)
@@ -589,7 +634,7 @@ def make_copy(job, source=None, dest=None, *, exclude=(), locked=False):
 			PC.state_files().write_file(_manifest_path(job), json.dumps(manifest))
 			PC.replace_atomic(archive, _base_zip_path(job))
 		n = len(manifest["files"])
-		update_registry(job, {"path": dst, "source": src, "base": manifest["id"], "created": _now(), "files": n},
+		update_registry(job, {"path": dst, "source": src, "base": manifest["id"], "base_commit": base_commit, "created": _now(), "files": n},
 		                drop=("merge", "branch", "refresh"), locked=locked)
 	except MergeStop as ex:
 		shutil.rmtree(dst, ignore_errors=True)
@@ -618,7 +663,8 @@ def copy_info(job, reg=None):
 			manifest = json.load(fh)
 	except (OSError, ValueError):
 		raise MergeStop("copy of %s has no base manifest (%s); make it again with `copy`" % (job, _manifest_path(job)))
-	return {"path": e["path"], "base": e.get("base") or manifest.get("id"), "source": e.get("source"), "manifest": manifest}
+	return {"path": e["path"], "base": e.get("base") or manifest.get("id"), "source": e.get("source"),
+	        "base_commit": e.get("base_commit"), "manifest": manifest}
 
 
 # ---- scan the copy against its base ----
@@ -1500,6 +1546,9 @@ def merge_one(job, target, argv, opts, reg, out):
 			out("%s: %s" % (job, text))
 
 	info = copy_info(job, reg)
+	warning = source_advance_warning(job, reg[job])
+	if warning:
+		out(warning)
 	if os.path.exists(_next_base_path(job)):
 		raise MergeStop("%s: a refresh of the copy was interrupted; run copy-refresh %s to finish it" % (job, job))
 	_check_refresh_markers(job, info["path"], reg)
@@ -1700,7 +1749,11 @@ def _adopt_base(job, done=None):
 	for rel in new:
 		info["manifest"].get("hardlinks", {}).pop(rel, None)
 	M._write_state_json(_manifest_path(job), dict(info["manifest"], id=_base_id(files), files=files))
-	update_registry(job, {"base": _base_id(files), "files": len(files)}, drop=("merge",))
+	fields = {"base": _base_id(files), "files": len(files)}
+	refresh = (read_registry().get(job) or {}).get("refresh") or {}
+	if not left and _same(refresh.get("target"), info["source"]) and "base_commit" in refresh:
+		fields["base_commit"] = refresh["base_commit"]
+	update_registry(job, fields, drop=("merge",))
 	os.remove(_next_base_path(job))
 	return sorted(left)
 
@@ -1763,12 +1816,15 @@ def refresh_copy(job, target=None, keep_both=False, write_markers=False, out=pri
 			if last.get("state") in ("conflict", "tests-failed"):
 				raise MergeStop("%s: its merge into %s is not finished (%s); finish it with merge-copies first" % (job, last.get("target"), last["state"]))
 			_check_refresh_markers(job, info["path"], reg)
+			base_commit = source_head(tgt)
 			mine = scan_changes(info)
 			new = scan_changes(dict(info, path=tgt), [M.STATE, copies_dir(), info["path"]], "the target")
 			left = _unresolved(job, tgt, sorted(set(c["path"] for c in mine + new)))
 			if left:
 				raise MergeStop("%s: the target %s has unresolved conflicts (%s); resolve them first" % (job, tgt, _described(left, tgt)))
 			if not new:
+				if _same(tgt, info["source"]) and base_commit != info["base_commit"]:
+					update_registry(job, {"base_commit": base_commit})
 				out("%s: already up to date with %s" % (job, tgt))
 				return 0
 			actions, todo, nxt = _plan_refresh(job, info, tgt, mine, new, keep_both)
@@ -1779,7 +1835,8 @@ def refresh_copy(job, target=None, keep_both=False, write_markers=False, out=pri
 			if bad and not write_markers:
 				raise MergeStop("%s: the copy and the target changed the same lines in %s; nothing was written. Change the copy so that the lines "
 				                "agree, or use --write-markers to get the conflict markers (ours = the copy) into the copy" % (job, ", ".join(bad)))
-			_write_refresh(job, info["path"], todo, nxt, {"target": tgt, "ts": _now(), "files": len(new), "conflicts": bad})
+			_write_refresh(job, info["path"], todo, nxt, {"target": tgt, "ts": _now(), "files": len(new), "conflicts": bad,
+			                                           "base_commit": base_commit})
 			kept = _report_kept(actions, out)
 			out("%s: refreshed from %s: %d changed file(s) there, %d written into the copy%s" % (
 			    job, tgt, len(new), len(todo), ", %d hunk(s) kept both" % kept if kept else ""))

@@ -199,6 +199,30 @@ class Reporting(unittest.TestCase):
 		self.assertEqual(tp._get_row(self.conn, 9)["state"], "done")
 		self.assertFalse(tp.reconcile_owners(self.conn, self.procs, self.root, self.titles))
 
+	def test_batch_state(self):
+		"""One transaction changes all selected tasks and their history; closed or missing tasks leave no partial updates."""
+		tp.upsert_task_progress(self.conn, 1, state="in_progress", est_seconds=300, now=NOW-10)
+		trace = []
+		self.conn.set_trace_callback(trace.append)
+		with redirect_stdout(StringIO()) as out:
+			self.assertEqual(self.commands["t-est"](["T1,2,1", "--state", "review", "--note", "ready"]), 0)
+		self.assertIn("T1", out.getvalue())
+		self.assertIn("T2", out.getvalue())
+		self.assertEqual(trace.count("BEGIN IMMEDIATE"), 1)
+		self.assertEqual(trace.count("COMMIT"), 1)
+		self.assertEqual(tp._get_row(self.conn, 1)["est_seconds"], 300)
+		self.assertEqual([tp._get_row(self.conn, n)["state"] for n in (1, 2)], ["review", "review"])
+		before = list(self.conn.iterdump())
+		with redirect_stderr(StringIO()):
+			for ids in ("1,9", "1,999"):
+				self.assertEqual(self.commands["t-est"]([ids, "--state", "idle"]), 1)
+			self.assertEqual(self.commands["t-est"](["1,", "--state", "idle"]), 2)
+		self.assertEqual(before, list(self.conn.iterdump()))
+		self.conn.execute("CREATE TRIGGER reject_second BEFORE UPDATE ON task_progress WHEN NEW.task_id=2 BEGIN SELECT RAISE(ABORT, 'reject'); END")
+		with self.assertRaises(sqlite3.IntegrityError):
+			tp.upsert_task_progress_batch(self.conn, [(1, {"state": "idle"}), (2, {"state": "idle"})])
+		self.assertEqual(tp._get_row(self.conn, 1)["state"], "review")
+
 	def test_wait_and_heartbeat_expiry(self):
 		"""A lock helper clears on timeout. Stale or foreign signals never suppress alerts."""
 		e = self.agent(1, worker_pid=42, worker_lstart="s")
@@ -280,14 +304,16 @@ class Reporting(unittest.TestCase):
 		rules = M._submod("recurring_nudges")
 		with patch.dict(M.CONFIG, task_loop=dict(recurring=[dict(id="daily", text="Review")])), \
 		     patch.object(rules, "open_task", return_value=None), \
+		     patch.object(M, "current_fence_token", return_value=1) as fence, \
 		     patch.object(rules, "add_now", side_effect=[RuntimeError("master lock"), 4]) as add:
 			rules.run_due(NOW, owner=dict(fence_token=1))
 			row, = rules.describe(NOW)
 			self.assertEqual((row["failures"], row["next_retry"], row["last_attempt"]), (1, NOW+60, NOW))
 			rules.run_due(NOW+1, owner=dict(fence_token=1))
 			self.assertEqual(add.call_count, 1)
+			fence.return_value = 2
 			rules.run_due(NOW+2, owner=dict(fence_token=2))
-			self.assertNotIn("error", rules.describe(NOW+2)[0])
+			self.assertIsNone(rules.describe(NOW+2)[0]["error"])
 			rules.run_due(NOW+3, owner=dict(fence_token=2))
 			self.assertEqual(add.call_count, 2)
 

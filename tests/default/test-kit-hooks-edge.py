@@ -89,12 +89,28 @@ class DirectHooks(unittest.TestCase):
 			m.agent_hook()
 			add.assert_not_called()
 			data["tool_response"] = {"task_id": "job-4"}
+			for invalid in (os.path.join(TMP, status), status + ".bak", "../" + status):
+				data["tool_input"]["prompt"] = "Status file: (" + invalid + ")."
+				sys.stdin.seek(0)
+				m.agent_hook()
+			add.assert_not_called()
+			keep.assert_not_called()
+			data["tool_input"]["prompt"] = "Status file: ( `" + os.path.join(PROJ, status) + "` )."
 			sys.stdin.seek(0)
 			m.agent_hook()
 			self.assertEqual(add.call_args[0][1:4], ("example", "example", status))
 			self.assertEqual(add.call_args[1]["agent_id"], "job-4")
 			keep.assert_called_once()
-			self.assertEqual(reply.call_count, 3)
+			self.assertEqual(reply.call_count, 6)
+
+	def test_agent_add_invalid_status(self):
+		"""The CLI refuses an invalid status before creating a work directory."""
+		from smk.base.errors import KitError
+		from smk.cli import agent_commands
+		with patch.object(agent_commands.workdirs, "make_work_dir") as make:
+			with self.assertRaises(KitError):
+				agent_commands.cmd_agent_add("agent-add", ["--from", "boss", "example", "work", "--status", "../outside.md"])
+			make.assert_not_called()
 
 	def test_stop_text(self):
 		"""A broken callback does not hide another plugin's reminder. Ignore quotes and code."""
@@ -163,8 +179,9 @@ class HooksEdge(unittest.TestCase):
 		self.assertEqual(call("Status file: docs/agent-status/ja-20261214.md", {"result": [{"x": {"agentId": "nested-id-1"}}]}, effort="high")[0], 0)
 		self.assertEqual(jobs()["ja-20261214"]["agent_id"], "nested-id-1")
 		self.assertEqual(jobs()["ja-20261214"]["brief_effort"], "high")
-		call("Status file: " + os.path.join(PROJ, "docs/agent-status/jb-20261214.md"), "agent_id: text-id-22")
+		call("Status file: ( `" + os.path.join(PROJ, "docs/agent-status/jb-20261214.md") + "` ).", "agent_id: text-id-22")
 		self.assertEqual(jobs()["jb-20261214"]["agent_id"], "text-id-22")
+		self.assertEqual(jobs()["jb-20261214"]["status"], "docs/agent-status/jb-20261214.md")
 		call("Status file: docs/agent-status/jc-20261214.md", [{"agent_id": "list-id-3"}])
 		self.assertEqual(jobs()["jc-20261214"]["agent_id"], "list-id-3")
 		call("Status file: docs/agent-status/jd-20261214.md", {"status": "completed"})
